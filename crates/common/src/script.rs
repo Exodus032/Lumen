@@ -36,6 +36,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug)]
 pub struct ResourceTiming {
     pub url: String,
+    /// What the document may read of the response.
+    pub tainting: crate::net::Tainting,
     /// `PerformanceResourceTiming.initiatorType`: `script`, `link`, `img`,
     /// `css`, `fetch`, `xmlhttprequest`, `other`.
     pub initiator: String,
@@ -107,6 +109,7 @@ impl ResourceTiming {
         let now = Instant::now();
         ResourceTiming {
             url: url.into(),
+            tainting: Default::default(),
             initiator: initiator.into(),
             start: now,
             end: now,
@@ -549,6 +552,12 @@ pub trait ScriptHost {
         None
     }
 
+    /// `document.write` made `nodes`: the scripts among them count as the
+    /// parser's for content security policies.
+    fn scripts_written(&mut self, nodes: &[NodeId]) {
+        let _ = nodes;
+    }
+
     /// Of `roots`, the `<script>` elements an insertion just connected that
     /// run during the insertion (HTML "prepare the script element": an
     /// inline classic script executes immediately, before the inserting call
@@ -709,6 +718,14 @@ pub trait ScriptHost {
     /// The tab the document is in, as a page or a frame.
     fn tab(&self) -> Option<TabId> {
         None
+    }
+
+    /// Whether the `<link>` element `link` has its style sheet; `false`: it
+    /// is not what `integrity` asks for; `None`: not finished, refused or not
+    /// found. Hosts that load none let script fetch what it reads.
+    fn link_sheet(&mut self, link: NodeId) -> Option<bool> {
+        let _ = link;
+        Some(true)
     }
 
     /// Navigate the browsing context named `target` (a name or `_parent` …)
@@ -1391,8 +1408,9 @@ pub trait ScriptContext {
 
     /// Run a module script (`<script type=module>`); static imports are
     /// fetched synchronously through the fetcher (`Destination::Script`),
-    /// dynamic `import()` asynchronously.
-    fn run_module(&mut self, source: &str, url: &Url, element: Option<NodeId>);
+    /// dynamic `import()` asynchronously. `false`: one of the former could
+    /// not be loaded, so nothing ran.
+    fn run_module(&mut self, source: &str, url: &Url, element: Option<NodeId>) -> bool;
 
     /// Evaluate a `javascript:` URL activated by the user (link click).
     fn run_javascript_url(&mut self, url: &Url);
@@ -1559,6 +1577,13 @@ pub trait ScriptContext {
     /// dynamic imports) uses the merged map. Default: ignored.
     fn register_import_map(&mut self, json: &str, base: &Url) {
         let _ = (json, base);
+    }
+
+    /// The `integrity` member of the import map `json`: module URLs and
+    /// their metadata (`<script type=module src>` obeys it, too).
+    fn import_map_integrity(&self, json: &str, base: &Url) -> Vec<(String, String)> {
+        let _ = (json, base);
+        Vec::new()
     }
 
     /// Media element `element` became connected (`<video>`, `<audio>`, or a

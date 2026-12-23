@@ -14,7 +14,7 @@ use lumen_common::dom::{Document, ElementData, NodeId};
 use lumen_common::net::Destination;
 use lumen_common::style::Stylesheet;
 
-use crate::loader::{Asker, FetchCx};
+use crate::loader::{Asker, FetchCx, InsertedBy};
 
 /// Deepest `@import` nesting followed below a top-level sheet.
 pub(crate) const MAX_IMPORT_DEPTH: usize = 4;
@@ -117,7 +117,13 @@ pub(crate) fn sheet_decls(
                     None => {
                         let css = doc.text_content(id);
                         if let Some(csp) = &doc.csp
-                            && !csp.allows_style(id, &css, doc.usable_nonce(id), doc.url.as_str())
+                            && !csp.allows_style(
+                                id,
+                                &css,
+                                doc.usable_nonce(id),
+                                parsed,
+                                doc.url.as_str(),
+                            )
                         {
                             continue;
                         }
@@ -136,7 +142,15 @@ pub(crate) fn sheet_decls(
                     scope,
                     url,
                     media,
-                    asker: Asker::of(doc, id, parsed),
+                    asker: Asker::of(
+                        doc,
+                        id,
+                        if parsed {
+                            InsertedBy::Parser
+                        } else {
+                            InsertedBy::Script
+                        },
+                    ),
                 });
             }
         }

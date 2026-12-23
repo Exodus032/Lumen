@@ -455,6 +455,7 @@ fn keys_that_are_not_extractable_stay_inside() {
            if (v instanceof Uint8Array) { let s = ''; for (const b of v) s += latin(b); return look(s); }
            for (const k of Reflect.ownKeys(v)) look(v[k], depth + 1, all);
          };
+         const k_usages = k => { k.usages = ['encrypt', 'decrypt']; k.algorithm = { name: 'AES-CTR' }; };
          (async () => {
            const S = crypto.subtle, enc = s => new TextEncoder().encode(s);
            const wrapping = await S.importKey('raw', new Uint8Array(16), 'AES-KW', true, ['wrapKey', 'unwrapKey']);
@@ -468,6 +469,7 @@ fn keys_that_are_not_extractable_stay_inside() {
            out.push(seen, key.extractable, '_derive' in S);
            const copy = structuredClone(key);
            for (const k of [key, copy]) {
+             k.algorithm;
              for (const s of Object.getOwnPropertySymbols(k)) { k[s].extractable = true; k[s].type = 'public'; k[s].algorithm.name = 'HMAC'; }
              for (const format of ['raw', 'jwk']) out.push(await S.exportKey(format, k).then(v => (look(v), 'exported'), e => e.name));
              for (const s of Object.getOwnPropertySymbols(k)) k[s].algorithm.name = 'AES-CBC';
@@ -476,6 +478,11 @@ fn keys_that_are_not_extractable_stay_inside() {
              out.push(String(new Uint8Array(a)) === String(new Uint8Array(b)));
            }
            out.push(copy.extractable, copy.type, seen);
+           // The usages and the algorithm of what the key is for are native.
+           for (const s of Object.getOwnPropertySymbols(key)) { k_usages(key[s]); k_usages(copy[s]); }
+           const zero = new Uint8Array(16);
+           for (const k of [key, copy]) out.push(k.usages.join('+'), await S.decrypt({ name: 'AES-CBC', iv: zero }, k, zero).catch(e => e.name), await S.encrypt({ name: 'AES-CTR', counter: zero, length: 64 }, k, zero).catch(e => e.name));
+           out.push(await S.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: zero, iterations: 1 }, base, 128).catch(e => e.name));
            const pair = await S.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
            out.push(pair.publicKey.extractable, pair.privateKey.extractable, await S.exportKey('pkcs8', pair.privateKey).catch(e => e.name));
            const derived = await S.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: enc('salt'), iterations: 1 }, base, { name: 'AES-GCM', length: 128 }, false, ['encrypt']);
@@ -490,7 +497,10 @@ fn keys_that_are_not_extractable_stay_inside() {
         "false,false,false,\
          InvalidAccessError,InvalidAccessError,true,\
          InvalidAccessError,InvalidAccessError,true,\
-         false,secret,false,true,false,InvalidAccessError,secret,TypeError"
+         false,secret,false,\
+         encrypt,InvalidAccessError,InvalidAccessError,\
+         encrypt,InvalidAccessError,InvalidAccessError,InvalidAccessError,\
+         true,false,InvalidAccessError,secret,TypeError"
     );
 }
 

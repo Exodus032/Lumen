@@ -354,7 +354,7 @@ class Request {
     let base = {};
     if (input instanceof Request) {
       const k = input[KEY];
-      base = { url: k.url, method: k.method, headers: new Headers(k.headers), mode: k.mode, credentials: k.credentials, cache: k.cache, redirect: k.redirect, signal: k.signal, body: k.body };
+      base = { url: k.url, method: k.method, headers: new Headers(k.headers), mode: k.mode, credentials: k.credentials, cache: k.cache, redirect: k.redirect, signal: k.signal, body: k.body, integrity: k.integrity };
     } else {
       const href = N.resolve(String(input));
       if (href == null) throw new TypeError(`Failed to construct 'Request': Invalid URL '${input}'`);
@@ -372,6 +372,7 @@ class Request {
       redirect: init.redirect || base.redirect,
       signal: init.signal !== undefined ? init.signal : base.signal,
       body: base.body,
+      integrity: init.integrity !== undefined ? String(init.integrity) : base.integrity || '',
     };
     if (init.body !== undefined && init.body !== null) {
       if (k.method === 'GET' || k.method === 'HEAD') throw new TypeError('Request with GET/HEAD method cannot have body.');
@@ -390,6 +391,7 @@ class Request {
   get credentials() { return this[KEY].credentials; }
   get cache() { return this[KEY].cache; }
   get redirect() { return this[KEY].redirect; }
+  get integrity() { return this[KEY].integrity || ''; }
   get signal() { return this[KEY].signal || (this[KEY].signal = newSignal()); }
   get referrer() { return 'about:client'; }
   get destination() { return this[KEY].destination || ''; }
@@ -487,7 +489,7 @@ function describe(k, extra) {
   let body = null, bodyBytes = null;
   if (b.text != null) body = b.text;
   else if (b.bytes) bodyBytes = b.bytes;
-  return Object.assign({ url: k.url, method: k.method, headers: flatHeaders(k.headers), body, bodyBytes, mode: k.mode, credentials: k.credentials, cache: k.cache, redirect: k.redirect }, extra);
+  return Object.assign({ url: k.url, method: k.method, headers: flatHeaders(k.headers), body, bodyBytes, mode: k.mode, credentials: k.credentials, cache: k.cache, redirect: k.redirect, integrity: k.integrity || undefined }, extra);
 }
 
 // Streaming fetches (main realm only; workers fall back to `N.netStart`).
@@ -549,7 +551,8 @@ async function fetch(input, init = undefined) {
     }
   }
   const desc = describe(k, {});
-  const startStream = N.netStreamStart;
+  // (What `integrity` checks is the whole body.)
+  const startStream = !k.integrity && N.netStreamStart;
   return new Promise((resolve, reject) => {
     if (startStream) {
       const id = N.netStreamStart(desc);
@@ -1384,7 +1387,8 @@ I.getters(ResizeObserverEntry.prototype, Object.fromEntries(
 // them after the task that recorded the entry).
 // Chrome's supported entry types. `element` and `long-animation-frame` are
 // accepted, but never recorded.
-I.observeVitals = types => { I.loadChunk('vitals'); I.observeVitals(types); };
+// (`vitals` may be here already: a page touched `LayoutShift` first.)
+I.observeVitals ??= types => { I.loadChunk('vitals'); I.observeVitals(types); };
 //# part observer
 const PERF_TYPES = ['element', 'event', 'first-input', 'largest-contentful-paint', 'layout-shift',
   'long-animation-frame', 'longtask', 'mark', 'measure', 'navigation', 'paint', 'resource', 'visibility-state'];
@@ -6205,31 +6209,46 @@ const hashName = a => {
   if (!HASH_LEN[n]) throw domErr('NotSupportedError', `Unrecognized algorithm name '${n}'.`);
   return n;
 };
-// `this[KEY]` has the algorithm, the usages and `key`: a native object with
-// the type, `extractable` and the key material, which only natives open. The
+// `this[KEY]` has `key`: a native object with everything about the key, whose
+// material only natives open, for what the key is for (`N.keyOpen`). The
 // material goes from native to native as a string and never through the
-// page's builtins, unless the page may have it.
+// page's builtins, unless the page may have it. (`algorithm`: the object the
+// page was shown.)
 class CryptoKey { constructor() { illegal(); } }
 getters(CryptoKey.prototype, {
   type() { return N.keyType(this[KEY].key); },
   extractable() { return N.keyExtractable(this[KEY].key); },
-  algorithm() { return this[KEY].algorithm; },
-  usages() { return this[KEY].usages.slice(); },
+  algorithm() { const k = this[KEY]; return k.algorithm || (k.algorithm = algorithmOf(k.key)); },
+  usages() { return N.keyUsages(this[KEY].key); },
 });
 class SubtleCrypto { constructor() { illegal(); } }
 Object.defineProperty(SubtleCrypto.prototype, Symbol.toStringTag, { value: 'SubtleCrypto', configurable: true });
 const newSubtle = () => Object.create(SubtleCrypto.prototype);
 // A key with `material` (a Latin-1 string: raw bytes, SPKI or PKCS#8), or
 // with what natives sealed already.
-const keyWith = (key, algorithm, usages) => {
+const keyWith = key => {
   const k = Object.create(CryptoKey.prototype);
-  k[KEY] = { key, algorithm, usages: [...usages].map(String) };
+  k[KEY] = { key, algorithm: null };
   return k;
 };
-const makeKey = (type, extractable, algorithm, usages, material) => keyWith(N.keySeal(type, !!extractable, material), algorithm, usages);
-const materialOf = key => {
+// An algorithm as the native object keeps it, and back.
+const keyParts = a => [a.name, a.hash ? a.hash.name : '', String(a.modulusLength || a.length || ''), a.namedCurve || '', a.publicExponent ? latinOf(a.publicExponent) : ''];
+const algorithmOf = key => {
+  const [name, hash, bits, namedCurve, exponent] = N.keyAlgorithm(key);
+  if (namedCurve) return { name, namedCurve };
+  if (exponent) return { name, modulusLength: +bits, publicExponent: bytesOfLatin(exponent), hash: { name: hash } };
+  if (hash) return { name, hash: { name: hash }, length: +bits };
+  return bits ? { name, length: +bits } : { name };
+};
+const makeKey = (type, extractable, algorithm, usages, material) => keyWith(N.keySeal(type, !!extractable, material, keyParts(algorithm), usages));
+const pairWith = (pair, algorithm, publicUsages, privateUsages) => {
+  N.keyDescribe(pair[0], keyParts(algorithm), publicUsages);
+  N.keyDescribe(pair[1], keyParts(algorithm), privateUsages);
+  return { publicKey: keyWith(pair[0]), privateKey: keyWith(pair[1]) };
+};
+const sealed = key => {
   if (!key || !(key instanceof CryptoKey)) throw new TypeError("The provided key is not a CryptoKey.");
-  return N.keyMaterial(key[KEY].key);
+  return key[KEY].key;
 };
 const checkUsages = (alg, usages) => {
   const allowed = alg === 'HMAC' ? ['sign', 'verify']
@@ -6246,17 +6265,8 @@ const checkUsages = (alg, usages) => {
 const isRsaName = n => n === 'RSASSA-PKCS1-v1_5' || n === 'RSA-PSS' || n === 'RSA-OAEP';
 const isEcName = n => n === 'ECDSA' || n === 'ECDH';
 const CURVE_BITS = { 'P-256': 256, 'P-384': 384, 'P-521': 521 };
-const derOf = key => {
-  const material = materialOf(key);
-  if (N.keyType(key[KEY].key) === 'secret') throw domErr('InvalidAccessError', 'The key does not hold asymmetric key material.');
-  return material;
-};
 const b64bytes = v => bytesOfLatin(N.atob(String(v).replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(String(v).length / 4) * 4, '=')));
 const syncHash = (h, data) => bytesOfLatin(N.subtleDigest(hashName(h), latinOf(toBytes(data))));
-const pointOf = (wrapped) => {
-  if (!(wrapped instanceof CryptoKey) || wrapped.type !== 'public') throw new TypeError('An ECDH public key is required.');
-  return derOf(wrapped);
-};
 const rsaAlg = (name, modulusLength, publicExponent, hash) => ({ name, modulusLength, publicExponent: publicExponent || Uint8Array.of(1, 0, 1), hash: { name: hashName(hash) } });
 const ecAlg = (name, curve) => ({ name, namedCurve: curve });
 const asymGenerate = (alg, extractable, usages) => {
@@ -6268,7 +6278,7 @@ const asymGenerate = (alg, extractable, usages) => {
     const algorithm = rsaAlg(name, bits, undefined, alg.hash);
     const pub = name === 'RSA-OAEP' ? usages.filter(u => u === 'encrypt' || u === 'wrapKey') : usages.filter(u => u === 'verify');
     const priv = name === 'RSA-OAEP' ? usages.filter(u => u === 'decrypt' || u === 'unwrapKey') : usages.filter(u => u === 'sign');
-    return { publicKey: keyWith(pair[0], algorithm, pub), privateKey: keyWith(pair[1], algorithm, priv) };
+    return pairWith(pair, algorithm, pub, priv);
   }
   if (isEcName(name)) {
     const curve = String(alg.namedCurve);
@@ -6276,8 +6286,8 @@ const asymGenerate = (alg, extractable, usages) => {
     const pair = N.subtleEcGenerate(curve, !!extractable);
     const algorithm = ecAlg(name, curve);
     const pub = name === 'ECDSA' ? usages.filter(u => u === 'verify') : [];
-    const priv = name === 'ECDSA' ? usages.filter(u => u === 'sign') : [];
-    return { publicKey: keyWith(pair[0], algorithm, pub), privateKey: keyWith(pair[1], algorithm, priv) };
+    const priv = usages.filter(u => name === 'ECDSA' ? u === 'sign' : u === 'deriveKey' || u === 'deriveBits');
+    return pairWith(pair, algorithm, pub, priv);
   }
   return null;
 };
@@ -6285,11 +6295,7 @@ const subtle = SubtleCrypto.prototype;
 const bufOf = latin => bytesOfLatin(latin).buffer;
 const async = fn => { try { return Promise.resolve(fn()); } catch (e) { return Promise.reject(e); } };
 const b64url = bytes => N.btoa(latinOf(bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-const exportable = key => {
-  const material = materialOf(key);
-  if (!N.keyExtractable(key[KEY].key)) throw domErr('InvalidAccessError', 'The key is not extractable.');
-  return material;
-};
+const exportable = key => N.keyOpen(sealed(key), '', 'export');
 const aesIv = alg => {
   if (!alg.iv) throw domErr('OperationError', 'A required parameter (iv) was missing.');
   return toBytes(alg.iv);
@@ -6297,17 +6303,15 @@ const aesIv = alg => {
 // (Data and result: Latin-1 strings.)
 const aesRun = (alg, op, key, data) => {
   const name = algName(alg);
-  const keyAlg = key[KEY].algorithm.name;
-  if (keyAlg !== name) throw domErr('InvalidAccessError', `The key algorithm ${keyAlg} does not match ${name}.`);
-  if (!key[KEY].usages.includes(op)) throw domErr('InvalidAccessError', 'The key does not support this operation.');
+  const material = N.keyOpen(sealed(key), name, op);
   const encrypt = op === 'encrypt' || op === 'wrapKey';
-  if (name === 'AES-KW') return N.subtleAesKw(encrypt, materialOf(key), data);
+  if (name === 'AES-KW') return N.subtleAesKw(encrypt, material, data);
   const iv = name === 'AES-CTR'
     ? (alg.counter ? toBytes(alg.counter) : (() => { throw domErr('OperationError', 'A required parameter (counter) was missing.'); })())
     : aesIv(alg);
   const aad = alg.additionalData ? toBytes(alg.additionalData) : new Uint8Array(0);
   if (name === 'AES-GCM' && alg.tagLength !== undefined && alg.tagLength !== 128) throw domErr('NotSupportedError', 'Only 128-bit AES-GCM tags are supported.');
-  return N.subtleAes(name, encrypt, materialOf(key), latinOf(iv), data, latinOf(aad));
+  return N.subtleAes(name, encrypt, material, latinOf(iv), data, latinOf(aad));
 };
 // Key data as a Latin-1 string: a BufferSource, or what was unwrapped.
 const given = v => typeof v === 'string' ? v : latinOf(toBytes(v));
@@ -6357,7 +6361,7 @@ const importKey = (format, keyData, alg, extractable, usages) => {
   }
   if (format === 'raw') {
     const bytes = given(keyData);
-    if (name === 'HMAC') return makeKey('secret', extractable, { name: 'HMAC', hash: { name: hashName(alg.hash) } }, checkUsages(name, usages), bytes);
+    if (name === 'HMAC') return makeKey('secret', extractable, { name: 'HMAC', hash: { name: hashName(alg.hash) }, length: bytes.length * 8 }, checkUsages(name, usages), bytes);
     if (name === 'AES-KW' || name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
       if (![16, 24, 32].includes(bytes.length)) throw domErr('DataError', 'AES key data must be 128, 192 or 256 bits.');
       return makeKey('secret', extractable, { name, length: bytes.length * 8 }, checkUsages(name, usages), bytes);
@@ -6368,7 +6372,7 @@ const importKey = (format, keyData, alg, extractable, usages) => {
   if (format === 'jwk') {
     if (!keyData || typeof keyData !== 'object' || keyData.kty !== 'oct' || typeof keyData.k !== 'string') throw domErr('DataError', 'The JWK is not an octet sequence key.');
     const bytes = latinOf(b64bytes(keyData.k));
-    if (name === 'HMAC') return makeKey('secret', extractable, { name: 'HMAC', hash: { name: hashName(alg.hash) } }, checkUsages(name, usages), bytes);
+    if (name === 'HMAC') return makeKey('secret', extractable, { name: 'HMAC', hash: { name: hashName(alg.hash) }, length: bytes.length * 8 }, checkUsages(name, usages), bytes);
     if (name === 'AES-KW' || name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
       if (![16, 24, 32].includes(bytes.length)) throw domErr('DataError', 'AES key data must be 128, 192 or 256 bits.');
       return makeKey('secret', extractable, { name, length: bytes.length * 8 }, checkUsages(name, usages), bytes);
@@ -6378,6 +6382,15 @@ const importKey = (format, keyData, alg, extractable, usages) => {
   // spki/pkcs8 need ASN.1 key types (RSA/EC); not exposed yet.
   throw domErr('NotSupportedError', `Unsupported key format '${format}'.`);
 };
+// What `sign` and `verify` work with. (ECDSA names its hash per call.)
+const signing = (alg, key, usage) => {
+  const name = algName(alg);
+  if (name !== 'HMAC' && name !== 'ECDSA' && name !== 'RSASSA-PKCS1-v1_5' && name !== 'RSA-PSS') throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
+  const material = N.keyOpen(sealed(key), name, usage);
+  return { name, hash: name === 'ECDSA' ? hashName(alg.hash) : N.keyAlgorithm(key[KEY].key)[1], material };
+};
+const saltOf = (alg, hash) => alg.saltLength !== undefined ? Number(alg.saltLength) : HASH_LEN[hash];
+const labelOf = alg => latinOf(alg.label ? toBytes(alg.label) : new Uint8Array(0));
 defineProps(subtle, {
   digest(alg, data) {
     return async(() => bufOf(N.subtleDigest(hashName(alg), latinOf(toBytes(data)))));
@@ -6390,7 +6403,7 @@ defineProps(subtle, {
       usages = checkUsages(name, usages);
       if (name === 'HMAC') {
         const h = hashName(alg.hash);
-        return makeKey('secret', extractable, { name: 'HMAC', hash: { name: h } }, usages, N.randomLatin(HASH_LEN[h]));
+        return makeKey('secret', extractable, { name: 'HMAC', hash: { name: h }, length: HASH_LEN[h] * 8 }, usages, N.randomLatin(HASH_LEN[h]));
       }
       if (name === 'AES-KW' || name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
         const bits = Number(alg.length);
@@ -6403,7 +6416,7 @@ defineProps(subtle, {
   importKey(format, keyData, alg, extractable, usages) { return async(() => importKey(format, typeof keyData === 'string' ? toBytes(keyData) : keyData, alg, extractable, usages)); },
   exportKey(format, key) {
     return async(() => {
-      const material = exportable(key), k = { type: key.type, extractable: true, algorithm: key[KEY].algorithm, usages: key[KEY].usages };
+      const material = exportable(key), k = { type: key.type, extractable: true, algorithm: algorithmOf(key[KEY].key), usages: key.usages };
       if (k.type !== 'secret' && (isRsaName(k.algorithm.name) || isEcName(k.algorithm.name))) {
         const rsa = isRsaName(k.algorithm.name);
         if (format === 'spki' || format === 'pkcs8' || (format === 'raw' && !rsa && k.type === 'public')) {
@@ -6444,91 +6457,52 @@ defineProps(subtle, {
   },
   sign(alg, key, data) {
     return async(() => {
-      const k = key[KEY];
-      if (k.algorithm.name === 'RSASSA-PKCS1-v1_5' || k.algorithm.name === 'RSA-PSS') {
-        if (!k.usages.includes('sign')) throw domErr('InvalidAccessError', 'The key does not support signing.');
-        const h = syncHash(k.algorithm.hash.name, data);
-        const salt = alg.saltLength !== undefined ? Number(alg.saltLength) : HASH_LEN[k.algorithm.hash.name];
-        return bufOf(N.subtleRsaSign(materialOf(key), k.algorithm.hash.name, latinOf(h), k.algorithm.name === 'RSA-PSS', salt));
-      }
-      if (k.algorithm.name === 'ECDSA') {
-        if (!k.usages.includes('sign')) throw domErr('InvalidAccessError', 'The key does not support signing.');
-        const h = syncHash(alg.hash, data);
-        return bufOf(N.subtleEcSign(materialOf(key), latinOf(h)));
-      }
-      if (key.type !== 'secret' || k.algorithm.name !== 'HMAC') throw domErr('NotSupportedError', 'Only HMAC signing is supported.');
-      if (!k.usages.includes('sign')) throw domErr('InvalidAccessError', 'The key does not support signing.');
-      return bufOf(N.subtleHmac(k.algorithm.hash.name, materialOf(key), latinOf(toBytes(data))));
+      const { name, hash, material } = signing(alg, key, 'sign');
+      if (name === 'HMAC') return bufOf(N.subtleHmac(hash, material, latinOf(toBytes(data))));
+      const h = latinOf(syncHash(hash, data));
+      if (name === 'ECDSA') return bufOf(N.subtleEcSign(material, h));
+      return bufOf(N.subtleRsaSign(material, hash, h, name === 'RSA-PSS', saltOf(alg, hash)));
     });
   },
   verify(alg, key, signature, data) {
     return async(() => {
-      const k = key[KEY];
-      if (k.algorithm.name === 'RSASSA-PKCS1-v1_5' || k.algorithm.name === 'RSA-PSS') {
-        if (!k.usages.includes('verify')) throw domErr('InvalidAccessError', 'The key does not support verification.');
-        const h = syncHash(k.algorithm.hash.name, data);
-        const salt = alg.saltLength !== undefined ? Number(alg.saltLength) : HASH_LEN[k.algorithm.hash.name];
-        return N.subtleRsaVerify(materialOf(key), k.algorithm.hash.name, latinOf(h), latinOf(toBytes(signature)), k.algorithm.name === 'RSA-PSS', salt);
-      }
-      if (k.algorithm.name === 'ECDSA') {
-        if (!k.usages.includes('verify')) throw domErr('InvalidAccessError', 'The key does not support verification.');
-        const h = syncHash(alg.hash, data);
-        return N.subtleEcVerify(materialOf(key), latinOf(h), latinOf(toBytes(signature)));
-      }
-      if (key.type !== 'secret' || k.algorithm.name !== 'HMAC') throw domErr('NotSupportedError', 'Only HMAC verification is supported.');
-      if (!k.usages.includes('verify')) throw domErr('InvalidAccessError', 'The key does not support verification.');
-      const a = bytesOfLatin(N.subtleHmac(k.algorithm.hash.name, materialOf(key), latinOf(toBytes(data))));
+      const { name, hash, material } = signing(alg, key, 'verify');
       const b = toBytes(signature);
-      if (a.length !== b.length) return false;
-      let d = 0;
-      for (let i = 0; i < a.length; i++) d |= a[i] ^ b[i];
-      return d === 0;
+      if (name === 'HMAC') {
+        const a = bytesOfLatin(N.subtleHmac(hash, material, latinOf(toBytes(data))));
+        if (a.length !== b.length) return false;
+        let d = 0;
+        for (let i = 0; i < a.length; i++) d |= a[i] ^ b[i];
+        return d === 0;
+      }
+      const h = latinOf(syncHash(hash, data));
+      if (name === 'ECDSA') return N.subtleEcVerify(material, h, latinOf(b));
+      return N.subtleRsaVerify(material, hash, h, latinOf(b), name === 'RSA-PSS', saltOf(alg, hash));
     });
   },
   encrypt(alg, key, data) {
     return async(() => {
-      const k = key[KEY];
-      if (k.algorithm.name === 'RSA-OAEP') {
-        if (!k.usages.includes('encrypt')) throw domErr('InvalidAccessError', 'The key does not support encryption.');
-        const label = alg.label ? toBytes(alg.label) : new Uint8Array(0);
-        return bufOf(N.subtleRsaEncrypt(materialOf(key), k.algorithm.hash.name, latinOf(label), latinOf(toBytes(data))));
-      }
-      return bufOf(aesRun(alg, 'encrypt', key, latinOf(toBytes(data))));
+      if (algName(alg) !== 'RSA-OAEP') return bufOf(aesRun(alg, 'encrypt', key, latinOf(toBytes(data))));
+      const material = N.keyOpen(sealed(key), 'RSA-OAEP', 'encrypt');
+      return bufOf(N.subtleRsaEncrypt(material, N.keyAlgorithm(key[KEY].key)[1], labelOf(alg), latinOf(toBytes(data))));
     });
   },
   decrypt(alg, key, data) {
     return async(() => {
-      const k = key[KEY];
-      if (k.algorithm.name === 'RSA-OAEP') {
-        if (!k.usages.includes('decrypt')) throw domErr('InvalidAccessError', 'The key does not support decryption.');
-        const label = alg.label ? toBytes(alg.label) : new Uint8Array(0);
-        return bufOf(N.subtleRsaDecrypt(materialOf(key), k.algorithm.hash.name, latinOf(label), latinOf(toBytes(data))));
-      }
-      return bufOf(aesRun(alg, 'decrypt', key, latinOf(toBytes(data))));
+      if (algName(alg) !== 'RSA-OAEP') return bufOf(aesRun(alg, 'decrypt', key, latinOf(toBytes(data))));
+      const material = N.keyOpen(sealed(key), 'RSA-OAEP', 'decrypt');
+      return bufOf(N.subtleRsaDecrypt(material, N.keyAlgorithm(key[KEY].key)[1], labelOf(alg), latinOf(toBytes(data))));
     });
   },
   deriveBits(alg, baseKey, length) {
     return async(() => {
-      const name = algName(alg);
-      if (name === 'ECDH') {
-        const curve = baseKey[KEY].algorithm.namedCurve;
-        const bits = length == null ? CURVE_BITS[curve] : Number(length);
-        if (!(bits > 0) || bits % 8 !== 0 || bits > CURVE_BITS[curve]) throw domErr('OperationError', 'Invalid ECDH derived length.');
-        return bufOf(N.subtleEcdh(derOf(baseKey), derOf(alg.public), bits / 8));
-      }
-      const bits = Number(length);
-      if (!(bits > 0) || bits % 8 !== 0) throw domErr('OperationError', 'The length must be a positive multiple of 8 bits.');
-      const h = hashName(alg.hash);
-      const ikm = materialOf(baseKey);
-      if (name === 'PBKDF2') {
-        const iter = Number(alg.iterations);
-        if (!(iter > 0)) throw domErr('OperationError', 'PBKDF2 requires at least one iteration.');
-        return bufOf(N.subtlePbkdf2(h, ikm, latinOf(toBytes(alg.salt || new ArrayBuffer(0))), iter, bits / 8));
-      }
-      if (name === 'HKDF') {
-        return bufOf(N.subtleHkdf(h, ikm, latinOf(alg.salt ? toBytes(alg.salt) : new Uint8Array(0)), latinOf(alg.info ? toBytes(alg.info) : new Uint8Array(0)), bits / 8));
-      }
-      throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
+      let bits = Number(length);
+      if (algName(alg) === 'ECDH') {
+        const most = CURVE_BITS[N.keyAlgorithm(sealed(baseKey))[3]];
+        if (length == null) bits = most;
+        if (!(bits > 0) || bits % 8 !== 0 || bits > most) throw domErr('OperationError', 'Invalid ECDH derived length.');
+      } else if (!(bits > 0) || bits % 8 !== 0) throw domErr('OperationError', 'The length must be a positive multiple of 8 bits.');
+      return bufOf(derive(alg, baseKey, bits, 'deriveBits'));
     });
   },
   deriveKey(alg, baseKey, derivedKeyType, extractable, usages) {
@@ -6540,7 +6514,7 @@ defineProps(subtle, {
       if (name === 'HMAC') {
         const h = hashName(derivedKeyType.hash);
         bits = HASH_LEN[h] * 8;
-        algorithm = { name: 'HMAC', hash: { name: h } };
+        algorithm = { name: 'HMAC', hash: { name: h }, length: bits };
       } else if (name === 'AES-KW' || name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
         bits = Number(derivedKeyType.length);
         if (![128, 192, 256].includes(bits)) throw domErr('OperationError', 'AES key length must be 128, 192 or 256 bits.');
@@ -6549,7 +6523,7 @@ defineProps(subtle, {
         throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
       }
       // Compute the bits with the base algorithm, then wrap as a key.
-      const bytes = derive(alg, baseKey, bits);
+      const bytes = derive(alg, baseKey, bits, 'deriveKey');
       return makeKey('secret', extractable, algorithm, usages, bytes);
     });
   },
@@ -6566,20 +6540,18 @@ defineProps(subtle, {
   },
 });
 // `deriveKey` needs synchronously computed bits from the base algorithm.
-const derive = (alg, baseKey, bits) => {
+const derive = (alg, baseKey, bits, usage) => {
   const name = algName(alg);
-  if (name === 'ECDH') return N.subtleEcdh(derOf(baseKey), derOf(alg.public), bits / 8);
+  if (name !== 'ECDH' && name !== 'PBKDF2' && name !== 'HKDF') throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
+  const ikm = N.keyOpen(sealed(baseKey), name, usage);
+  if (name === 'ECDH') return N.subtleEcdh(ikm, N.keyOpen(sealed(alg.public), name, 'public'), bits / 8);
   const h = hashName(alg.hash);
-  const ikm = materialOf(baseKey);
   if (name === 'PBKDF2') {
     const iter = Number(alg.iterations);
     if (!(iter > 0)) throw domErr('OperationError', 'PBKDF2 requires at least one iteration.');
     return N.subtlePbkdf2(h, ikm, latinOf(toBytes(alg.salt || new ArrayBuffer(0))), iter, bits / 8);
   }
-  if (name === 'HKDF') {
-    return N.subtleHkdf(h, ikm, latinOf(alg.salt ? toBytes(alg.salt) : new Uint8Array(0)), latinOf(alg.info ? toBytes(alg.info) : new Uint8Array(0)), bits / 8);
-  }
-  throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
+  return N.subtleHkdf(h, ikm, latinOf(alg.salt ? toBytes(alg.salt) : new Uint8Array(0)), latinOf(alg.info ? toBytes(alg.info) : new Uint8Array(0)), bits / 8);
 };
 I.CryptoKey = CryptoKey;
 //# end part
@@ -7224,14 +7196,16 @@ const fetchFields = (fetch, sent, response) => ({
 class PerformanceResourceTiming extends PerformanceEntry {
   constructor(token, row) {
     if (token !== PE) illegal();
-    const [id, url, initiator, start, duration, transfer, encoded, decoded, fetch, allowed] = row;
+    const [id, url, initiator, start, duration, transfer, encoded, decoded, fetch, allowed, status, type] = row;
     super(PE, url, 'resource', start, duration, null);
     // (Another origin's resource shows only when it started and ended.)
     const sent = allowed ? fetch ? fetch[1] : start : 0;
     Object.assign(this[KEY], fetchFields(fetch, sent, allowed ? fetch ? fetch[2] : start + duration : 0), {
       id, initiatorType: initiator, fetchStart: start, responseEnd: start + duration,
-      transferSize: transfer, encodedBodySize: encoded, decodedBodySize: decoded,
+      transferSize: transfer, encodedBodySize: encoded, decodedBodySize: decoded, responseStatus: status, contentType: type,
     });
+    // (The redirects took until the last request.)
+    if (fetch && fetch[6]) Object.assign(this[KEY], { redirectStart: start, redirectEnd: sent, fetchStart: sent });
   }
   toJSON() {
     const o = { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration };
@@ -8521,8 +8495,11 @@ function ensureRules(s) {
   if (s.rules) return s.rules;
   let text = s.src;
   if (s.kind === 'link') {
+    const unread = () => domErr('SecurityError', "Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules");
+    // (What the document may not use, or not yet, script does not read.)
+    if (s.owner != null && !W.linkSheet(s.owner)) throw unread();
     if (s.linkText === undefined) s.linkText = W.linkText(s.href, s.owner == null ? null : N.getAttr(s.owner, 'crossorigin'));
-    if (s.linkText === null) throw domErr('SecurityError', "Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules");
+    if (s.linkText === null) throw unread();
     text = s.linkText;
   }
   s.rules = [];
@@ -8587,7 +8564,7 @@ function sheetOf(el) {
   if (!N.connected(id) && !(el.getRootNode() instanceof Document)) return null;
   const name = N.name(id);
   if (name === 'link' && !/(^|\s)stylesheet(\s|$)/i.test(N.getAttr(id, 'rel') || '')) return null;
-  if (name === 'style' && !W.styleAllowed(id)) return null;
+  if (name === 'style' ? !W.styleAllowed(id) : W.linkSheet(id) === false) return null;
   return memo(el, 'sheet', () => newSheet(name === 'link'
     ? { owner: id, kind: 'link', href: N.resolve(N.getAttr(id, 'href') || '') ?? '' }
     : { owner: id, kind: 'style', src: N.text(id) }));
@@ -11943,7 +11920,14 @@ I.svgKit = { lengthOf, cssPx, PER_UNIT, viewBoxOf, transformListOf, SVGLength, S
 // Attribute members of the element classes, lengths with units: loaded when
 // one of them is read.
 Object.setPrototypeOf(SVGElement.prototype, I.Element.prototype);
-I.lazyLayer(SVGElement.prototype, 'svgparts', ' x y width height x1 y1 x2 y2 cx cy r rx ry fx fy fr dx dy rotate viewBox preserveAspectRatio href target pathLength textLength gradientTransform patternTransform refX refY markerWidth markerHeight markerUnits orientType orientAngle setOrientToAuto setOrientToAngle offset crossOrigin decoding async type media title sheet disabled startOffset method spacing side zoomAndPan createSVGLength getIntersectionList getEnclosureList checkIntersection checkEnclosure suspendRedraw unsuspendRedraw unsuspendRedrawAll dataset nonce autofocus download ping rel relList hreflang referrerPolicy requiredExtensions systemLanguage ');
+// Not in a layer: scripts read these descriptors off the prototype
+// (Transcend's airgap.js), which loads no layer.
+for (const k of ['dataset', 'nonce', 'autofocus']) {
+  const html = () => { I.loadChunk('dom'); return Object.getOwnPropertyDescriptor(I.HTMLElement.prototype, k); };
+  const get = function () { return html().get.call(this); };
+  getters(SVGElement.prototype, { [k]: k === 'dataset' ? get : [get, function (v) { html().set.call(this, v); }] });
+}
+I.lazyLayer(SVGElement.prototype, 'svgparts', ' x y width height x1 y1 x2 y2 cx cy r rx ry fx fy fr dx dy rotate viewBox preserveAspectRatio href target pathLength textLength gradientTransform patternTransform refX refY markerWidth markerHeight markerUnits orientType orientAngle setOrientToAuto setOrientToAngle offset crossOrigin decoding async type media title sheet disabled startOffset method spacing side zoomAndPan createSVGLength getIntersectionList getEnclosureList checkIntersection checkEnclosure suspendRedraw unsuspendRedraw unsuspendRedrawAll download ping rel relList hreflang referrerPolicy requiredExtensions systemLanguage ');
 ({ SVGPoint, SVGMatrix, SVGTransform, SVGTransformList, SVGAnimatedTransformList, SVGLength, SVGAnimatedLength, SVGAnimatedRect, SVGRect, SVGAnimatedString, SVGAnimatedNumber, SVGAnimatedEnumeration, SVGPreserveAspectRatio });
 }
 //# chunk idb

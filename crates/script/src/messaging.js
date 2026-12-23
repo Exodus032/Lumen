@@ -204,7 +204,8 @@ function clone(value, transfer, where, source, many) {
       }
       if (tag === 'CryptoKey' || I.CryptoKey && v instanceof I.CryptoKey) {
         const type = N.keyType(k.key), material = `"${N.btoa(N.keyMaterial(k.key))}"`, secret = type === 'secret';
-        return `["CK",${text(type)},${N.keyExtractable(k.key) ? 1 : 0},${ser(k.algorithm)},${all(k.usages.length, i => text(k.usages[i]))},${secret ? material : null},${secret ? null : material}]`;
+        const about = N.keyAlgorithm(k.key), usages = N.keyUsages(k.key);
+        return `["CK",${text(type)},${N.keyExtractable(k.key) ? 1 : 0},${all(about.length, i => text(about[i]))},${all(usages.length, i => text(usages[i]))},${secret ? material : null},${secret ? null : material}]`;
       }
       cannot(`${classOf(v)} object`);
     }
@@ -332,7 +333,7 @@ function deserialize(text, ports) {
       }
       case 'CK': return late(() => {
         const o = create(cryptoKey().prototype);
-        o[KEY] = { key: N.keySeal(w[1], !!w[2], N.atob(w[5] ?? w[6])), algorithm: de(w[3]), usages: w[4] };
+        o[KEY] = { key: N.keySeal(w[1], !!w[2], N.atob(w[5] ?? w[6]), w[3], w[4]), algorithm: null };
         return o;
       });
       case 'port': return put(ports.get(w[1]));

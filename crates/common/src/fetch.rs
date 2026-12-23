@@ -178,6 +178,9 @@ pub struct Walk<'a> {
     /// tainted origin"): the initiator's origin is no longer vouched for.
     origin_tainted: bool,
     redirects: u32,
+    /// Fetch "timing allow check": every response so far was the
+    /// initiator's own or named its origin in `Timing-Allow-Origin`.
+    pub timing_allowed: bool,
 }
 
 impl<'a> Walk<'a> {
@@ -193,6 +196,7 @@ impl<'a> Walk<'a> {
             crossed_origin: false,
             origin_tainted: false,
             redirects: 0,
+            timing_allowed: true,
         };
         request.check_policies()?;
         walk.enter()?;
@@ -390,7 +394,16 @@ impl<'a> Walk<'a> {
 
     /// The response of this hop, redirects included, against the CORS
     /// check when it needs one.
-    pub fn check_response(&self, headers: &Headers) -> Result<()> {
+    pub fn check_response(&mut self, headers: &Headers) -> Result<()> {
+        if self.tainting != Tainting::Basic {
+            let origin = self.serialized_origin();
+            self.timing_allowed &= headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("timing-allow-origin"))
+                .flat_map(|(_, v)| v.split(','))
+                .map(str::trim)
+                .any(|o| o == "*" || o == origin);
+        }
         if self.tainting != Tainting::Cors || self.url.scheme() == "file" {
             return Ok(());
         }

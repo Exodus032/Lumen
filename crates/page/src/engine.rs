@@ -19,6 +19,7 @@ use lumen_common::msg::{
     DialogReply, Disposition, EngineCommand, EngineEvent, EventSink, Frame, InputEvent,
     PrintSettings, SessionEntry, TabId, TabMemory,
 };
+use lumen_common::net::Initiator;
 use lumen_common::script::{
     DomEvent, EventTarget, ResourceTiming, ScriptContext, ScriptHost, ViewportInfo, Vital,
 };
@@ -464,6 +465,10 @@ pub(crate) struct Engine {
     /// Finished subresource fetches, handed to the script context as
     /// `PerformanceResourceTiming` entries.
     pub(crate) resource_timings: Arc<Mutex<Vec<ResourceTiming>>>,
+    /// Who navigated here to the document shown.
+    pub(crate) document_initiator: Option<Initiator>,
+    /// Console errors about subresources (`FetchCx::notes`).
+    pub(crate) resource_notes: Arc<Mutex<Vec<String>>>,
     /// When the navigation to the document loading or shown started.
     pub(crate) navigation_start: Instant,
     /// Requests the script realm finished (autofill's script sign-ins).
@@ -523,7 +528,7 @@ pub(crate) struct Engine {
     pub(crate) sandbox: Sandbox,
     /// Markup for the frame's initial `about:srcdoc` navigation (consumed by
     /// the pipeline instead of a fetch).
-    pub(crate) frame_srcdoc: Option<String>,
+    pub(crate) frame_srcdoc: Option<Arc<str>>,
     /// Its browsing context among the tab's.
     pub(crate) place: crate::targets::Place,
     /// This frame engine's parent link for `postMessage`/frame scripting.
@@ -596,6 +601,8 @@ impl Engine {
             scroll_pending: false,
             time_origin: Instant::now(),
             resource_timings: Arc::new(Mutex::new(Vec::new())),
+            resource_notes: Arc::default(),
+            document_initiator: None,
             navigation_start: Instant::now(),
             net_done: Arc::default(),
             content: Content::Blank,
@@ -1359,6 +1366,13 @@ impl Engine {
     /// `PerformanceResourceTiming` entries. Rows stay buffered until the
     /// document has a context (stylesheets/scripts load before it exists).
     fn deliver_resource_timings(&mut self) {
+        let notes = match self.resource_notes.lock() {
+            Ok(mut notes) => std::mem::take(&mut *notes),
+            Err(_) => Vec::new(),
+        };
+        for note in notes {
+            self.console_error(note);
+        }
         let Content::Page(page) = &self.content else {
             return;
         };
@@ -1650,7 +1664,15 @@ impl Engine {
                 Some(Task::Script(script)) => {
                     let node = Some(script.node);
                     let base = state.borrow().doc.base_url();
-                    self.with_script(|ctx| {
+                    if script.kind == crate::scripts::ScriptKind::ImportMap {
+                        let found =
+                            self.with_script(|ctx| ctx.import_map_integrity(&script.source, &base));
+                        let map = &mut state.borrow_mut().module_integrity;
+                        for (url, integrity) in found.unwrap_or_default() {
+                            map.entry(url).or_insert(integrity);
+                        }
+                    }
+                    let fetched = self.with_script(|ctx| {
                         if script.muted {
                             ctx.mute_script(&script.url);
                         }
@@ -1661,12 +1683,13 @@ impl Engine {
                             &script.url,
                             node,
                             &base,
-                        );
+                        )
                     });
-                    if script.external {
+                    let fetched = fetched.unwrap_or(true);
+                    if script.external || !fetched {
                         self.dispatch(
                             EventTarget::Node(script.node),
-                            DomEvent::simple("load", false, false),
+                            DomEvent::simple(if fetched { "load" } else { "error" }, false, false),
                         );
                     }
                 }

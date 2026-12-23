@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use lumen_common::EngineServices;
 use lumen_common::Url;
-use lumen_common::csp::Directive;
+use lumen_common::csp::{Csp, Directive};
 use lumen_common::fetch::method_name;
 use lumen_common::net::{
     Client, Destination, EventSourceConn, EventSourceRequest, FetchStream, Fetcher, Method,
@@ -87,7 +87,7 @@ struct RegState {
     module: bool,
     /// The text the current worker runs (`None`: restored, not fetched yet);
     /// `update()` compares.
-    source: Option<String>,
+    source: Option<Script>,
     /// Counts the workers this registration had: each is its own
     /// `ServiceWorker` object.
     version: u32,
@@ -103,7 +103,16 @@ struct RegState {
 }
 
 /// A worker's script, module flag, text and version.
-type Replaced = (Url, bool, Option<String>, u32);
+type Replaced = (Url, bool, Option<Script>, u32);
+
+/// A fetched worker script.
+#[derive(Clone)]
+struct Script {
+    text: String,
+    /// The headers of its response that make the worker's content security
+    /// policies.
+    policies: Vec<(String, String)>,
+}
 
 /// A `register()`/`update()` call: the client and its id for the promise.
 #[derive(Clone, Copy, Debug)]
@@ -257,7 +266,7 @@ impl Registration {
     /// for a new worker, its `install` event dispatched). `fresh` holds the
     /// fetched script of a new worker, which installs and activates;
     /// otherwise the current one is resumed for an event.
-    fn start(self: &Arc<Self>, fresh: Option<String>) -> std::result::Result<(), Rejection> {
+    fn start(self: &Arc<Self>, fresh: Option<Script>) -> std::result::Result<(), Rejection> {
         let failed = |message: &str| ("TypeError", message.to_owned());
         let manager = self
             .manager
@@ -294,12 +303,17 @@ impl Registration {
         if let Some(previous) = previous {
             previous.stop();
         }
+        let csp = Csp::of_response(&source.policies, &script_url, 200);
         let (to_tx, to_rx) = mpsc::channel();
         let (from_tx, from_rx) = mpsc::channel();
         let (start_tx, start_rx) = mpsc::channel();
         let terminate = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let options = WorkerOptions {
-            source: Some(Ok(worker::TopScript::new(source, script_url.clone(), None))),
+            source: Some(Ok(worker::TopScript::new(
+                source.text,
+                script_url.clone(),
+                csp.map(Arc::new),
+            ))),
             url: script_url.clone(),
             module,
             name: String::new(),
@@ -685,7 +699,7 @@ impl ServiceWorkers {
                 (st.script_url.clone(), st.source.clone())
             };
             let source = manager.fetch(&url, &reg.scope)?;
-            if old.is_none_or(|old| old == source) {
+            if old.is_none_or(|old| old.text == source.text) {
                 manager.finish(&reg, job);
                 return Ok(());
             }
@@ -727,7 +741,7 @@ impl ServiceWorkers {
             .map_err(|e| ("TypeError", format!("cannot start the service worker: {e}")))
     }
 
-    fn fetch(&self, url: &Url, scope: &Url) -> std::result::Result<String, Rejection> {
+    fn fetch(&self, url: &Url, scope: &Url) -> std::result::Result<Script, Rejection> {
         let services = self
             .worker_services()
             .ok_or_else(|| ("TypeError", "service workers are not available".to_owned()))?;
@@ -744,7 +758,7 @@ impl ServiceWorkers {
     fn install(
         &self,
         reg: &Arc<Registration>,
-        (script_url, module, source): (Url, bool, String),
+        (script_url, module, source): (Url, bool, Script),
         job: Job,
     ) -> std::result::Result<(), Rejection> {
         {
@@ -1311,7 +1325,7 @@ fn fetch_script(
     services: &EngineServices,
     url: &Url,
     scope: &Url,
-) -> std::result::Result<String, Rejection> {
+) -> std::result::Result<Script, Rejection> {
     let failed = |name, why: String| {
         Err((
             name,
@@ -1366,7 +1380,17 @@ fn fetch_script(
             ),
         );
     }
-    Ok(worker::script_text(&response.body))
+    Ok(Script {
+        text: worker::script_text(&response.body),
+        policies: response
+            .headers
+            .into_iter()
+            .filter(|(k, _)| {
+                let k = k.to_ascii_lowercase();
+                k.starts_with("content-security-policy") || k == "reporting-endpoints"
+            })
+            .collect(),
+    })
 }
 
 /// The widest scope path a script may control: its `Service-Worker-Allowed`
@@ -1441,8 +1465,8 @@ impl Fetcher for ServiceWorkerFetcher {
         self.inner.fetch_stream(request, out)
     }
 
-    fn timing(&self, url: &Url) -> Option<lumen_common::net::FetchTiming> {
-        self.inner.timing(url)
+    fn timing(&self, request: &Request) -> Option<lumen_common::net::FetchTiming> {
+        self.inner.timing(request)
     }
 
     fn register_blob(&self, url: &Url, content_type: &str, bytes: Vec<u8>) {
