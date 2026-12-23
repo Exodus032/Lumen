@@ -490,12 +490,16 @@ fn the_navigate_event_sees_and_stops_navigations() {
         "push /#c 1111|error AbortError #b"
     );
     // A cross-document link the page takes over keeps the document.
-    t.eval("plan = e => e.intercept({ handler: async () => { seen.push('handler ' + location.pathname); } }); 0");
+    t.eval("plan = e => e.intercept({ focusReset: 'manual', handler: async () => { seen.push('handler ' + location.pathname); } }); 0");
     let at = point_of(&t.h, t.doc.element_by_id("in-a").unwrap());
     click(&t.h, at);
     t.log();
     // (The handler's promise settles in a later turn.)
-    while t.eval("seen.at(-1)").0 != "success" {}
+    for _ in 0..50 {
+        if t.eval("seen.at(-1)").0 == "success" {
+            break;
+        }
+    }
     assert_eq!(
         t.eval("take() + ' ' + location.pathname + ' ' + history.length")
             .0,

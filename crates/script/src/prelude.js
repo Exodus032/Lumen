@@ -1149,8 +1149,8 @@ function htmlClass(name) {
     if (init) init(C.prototype);
     // (A layer of its own: `'sandbox' in iframe` must see what the chunk
     // adds to this prototype.)
-    else if (FORM_CLASSES.includes(' ' + name + ' ')) { if (!loaded.has('forms')) lazyLayer(C.prototype, 'forms'); }
-    else if (!loaded.has('dom')) lazyLayer(C.prototype, 'dom');
+    else if (FORM_CLASSES.includes(' ' + name + ' ')) { if (!('forms' in loaded)) lazyLayer(C.prototype, 'forms'); }
+    else if (!('dom' in loaded)) lazyLayer(C.prototype, 'dom');
   }
   return C;
 }
@@ -1670,7 +1670,7 @@ const layers = [];
 // `only`: the names (between spaces) that load it.
 function lazyLayer(upper, chunk, only) {
   const lower = Object.getPrototypeOf(upper);
-  const missing = k => typeof k === 'string' && !loaded.has(chunk) && (!only || only.includes(` ${k} `)) && !(k in lower);
+  const missing = k => typeof k === 'string' && !(chunk in loaded) && (!only || only.includes(` ${k} `)) && !(k in lower);
   const layer = new Proxy(lower, {
     get(t, k, r) { if (missing(k)) { loadChunk(chunk); return r[k]; } return Reflect.get(t, k, r); },
     set(t, k, v, r) { if (missing(k)) { loadChunk(chunk); r[k] = v; return true; } return Reflect.set(t, k, v, r); },
@@ -1680,10 +1680,11 @@ function lazyLayer(upper, chunk, only) {
   layers.push([upper, lower, chunk, layer]);
   Object.setPrototypeOf(upper, layer);
 }
-const loaded = new Set();
+// (No `Set`: the page may have replaced its methods.)
+const loaded = { __proto__: null };
 function loadChunk(name) {
-  if (loaded.has(name)) return;
-  loaded.add(name);
+  if (name in loaded) return;
+  loaded[name] = true;
   const exports = N.chunk(name, I, N);
   // Chunks must never replace a global that already exists: the page may
   // have overridden a lazy API (keeping its own reference), or an earlier
@@ -1729,7 +1730,7 @@ function loadChunk(name) {
     },
     has(t, k) {
       const chunk = lazy(k);
-      return (chunk && (!loaded.has(chunk) || Object.prototype.hasOwnProperty.call(G, k))) || Reflect.has(t, k);
+      return (chunk && (!(chunk in loaded) || Object.prototype.hasOwnProperty.call(G, k))) || Reflect.has(t, k);
     },
     getPrototypeOf() { return lower; },
   }));
