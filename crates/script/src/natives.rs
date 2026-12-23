@@ -49,6 +49,8 @@ const WASM: &str = include_str!("wasm.js");
 /// The WebSocket/EventSource chunk (its own file: only pages that use them
 /// pay for it).
 const WS: &str = include_str!("ws.js");
+/// The WebRTC chunk (its own file: only pages that connect to peers use it).
+const RTC: &str = include_str!("rtc.js");
 /// The software WebGL 1.0 chunk (its own file: large and only for pages that
 /// use 3D or shader canvases).
 const WEBGL: &str = include_str!("webgl.js");
@@ -68,6 +70,7 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "canvas" => CANVAS,
         "wasm" => WASM,
         "ws" => WS,
+        "rtc" => RTC,
         "webgl" => WEBGL,
         "sw" | "swglobal" => SW,
         "worker" => MESSAGING,
@@ -4028,6 +4031,10 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     // (see `socket.rs`).
     def!("ws", |sh, ctx: Ctx<'js>| -> Result<Object<'js>> {
         crate::socket::install(&ctx, &sh)
+    });
+    // WebRTC natives, built when the `rtc` chunk first loads (see `rtc.rs`).
+    def!("rtc", |sh, ctx: Ctx<'js>| -> Result<Object<'js>> {
+        crate::rtc::install(&ctx, &sh)
     });
     // Trusted Types natives, built when the `trusted` chunk first loads (see
     // `trusted.rs`).

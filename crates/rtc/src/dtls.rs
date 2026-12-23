@@ -119,7 +119,8 @@ struct Replay {
 
 impl Replay {
     fn fresh(&self, seq: u64) -> bool {
-        seq >= self.next || (self.next - 1 - seq < 64 && self.seen >> (self.next - 1 - seq) & 1 == 0)
+        seq >= self.next
+            || (self.next - 1 - seq < 64 && self.seen >> (self.next - 1 - seq) & 1 == 0)
     }
 
     fn mark(&mut self, seq: u64) {
@@ -323,7 +324,11 @@ impl Dtls {
 
     /// The peer's certificate, once it proved to own it.
     pub fn peer_certificate(&self) -> &[u8] {
-        if self.connected() { &self.peer_der } else { &[] }
+        if self.connected() {
+            &self.peer_der
+        } else {
+            &[]
+        }
     }
 
     pub fn poll_out(&mut self) -> Option<Vec<u8>> {
@@ -649,7 +654,13 @@ impl Dtls {
     /// Append a handshake message to the flight and the transcript.
     fn push(&mut self, epoch: u16, kind: u8, body: &[u8]) {
         let mut whole = Vec::with_capacity(body.len() + 12);
-        whole.extend(Self::header(kind, body.len(), self.message_out, 0, body.len()));
+        whole.extend(Self::header(
+            kind,
+            body.len(),
+            self.message_out,
+            0,
+            body.len(),
+        ));
         whole.extend_from_slice(body);
         self.message_out += 1;
         self.transcript.extend_from_slice(&whole);
@@ -754,7 +765,11 @@ impl Dtls {
         };
         let key = agreement::EphemeralPrivateKey::generate(algorithm, &SystemRandom::new())
             .map_err(|_| NO_KEY)?;
-        let public = key.compute_public_key().map_err(|_| NO_KEY)?.as_ref().to_vec();
+        let public = key
+            .compute_public_key()
+            .map_err(|_| NO_KEY)?
+            .as_ref()
+            .to_vec();
         self.ephemeral = Some((group, key, public.clone()));
         Ok(public)
     }
@@ -939,7 +954,12 @@ impl Dtls {
         agreement::agree_ephemeral(key, &peer, |secret| {
             if self.extended {
                 let hash = digest::digest(&digest::SHA256, &self.transcript);
-                prf(secret, b"extended master secret", &[hash.as_ref()], &mut master);
+                prf(
+                    secret,
+                    b"extended master secret",
+                    &[hash.as_ref()],
+                    &mut master,
+                );
             } else {
                 let seed: [&[u8]; 2] = [&self.client_random, &self.server_random];
                 prf(secret, b"master secret", &seed, &mut master);
@@ -1085,7 +1105,10 @@ pub(crate) mod tests {
         assert_eq!(a.poll_event(), Some(Event::Connected));
         assert_eq!(b.poll_event(), Some(Event::Connected));
         let (ka, kb) = (a.srtp_keys().unwrap(), b.srtp_keys().unwrap());
-        assert_eq!((ka.profile, &ka.local, &ka.remote), (7, &kb.remote, &kb.local));
+        assert_eq!(
+            (ka.profile, &ka.local, &ka.remote),
+            (7, &kb.remote, &kb.local)
+        );
         assert_ne!(ka.local, ka.remote);
         a.send(b"ping");
         let d = a.poll_out().unwrap();
@@ -1094,8 +1117,14 @@ pub(crate) mod tests {
         assert_eq!(b.poll_event(), Some(Event::Data(b"ping".to_vec())));
         assert_eq!(b.poll_event(), None);
         // Plaintext neither closes nor speaks on a finished connection.
-        a.handle(&[ALERT, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 99, 0, 2, 2, 0], now);
-        a.handle(&[APPLICATION, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 99, 0, 1, 7], now);
+        a.handle(
+            &[ALERT, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 99, 0, 2, 2, 0],
+            now,
+        );
+        a.handle(
+            &[APPLICATION, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 99, 0, 1, 7],
+            now,
+        );
         assert_eq!(a.poll_event(), None);
         b.close();
         a.handle(&b.poll_out().unwrap(), now);
@@ -1125,7 +1154,11 @@ pub(crate) mod tests {
             }
             run(&mut a, &mut b, &mut now, |_| false);
             assert!(!a.connected() && !b.connected());
-            let (x, y) = if client { (&mut a, &mut b) } else { (&mut b, &mut a) };
+            let (x, y) = if client {
+                (&mut a, &mut b)
+            } else {
+                (&mut b, &mut a)
+            };
             assert_eq!(x.poll_event(), Some(Event::Failed(BAD_CERTIFICATE)));
             assert_eq!(
                 y.poll_event(),
@@ -1142,7 +1175,11 @@ pub(crate) mod tests {
             let mut x = seed.wrapping_mul(2_654_435_761) | 1;
             for _ in 0..12 {
                 for turn in 0..2 {
-                    let (from, to) = if turn == 0 { (&mut a, &mut b) } else { (&mut b, &mut a) };
+                    let (from, to) = if turn == 0 {
+                        (&mut a, &mut b)
+                    } else {
+                        (&mut b, &mut a)
+                    };
                     while let Some(mut d) = from.poll_out() {
                         to.handle(&d[..d.len() / 2], now);
                         for _ in 0..3 {

@@ -128,7 +128,10 @@ impl Media {
     pub fn is_data(&self) -> bool {
         self.kind == "application"
             && self.protocol.ends_with("DTLS/SCTP")
-            && self.formats.first().is_some_and(|f| f == "webrtc-datachannel")
+            && self
+                .formats
+                .first()
+                .is_some_and(|f| f == "webrtc-datachannel")
     }
 }
 
@@ -200,8 +203,11 @@ impl Description {
                 if out.media.len() == MAX_MEDIA {
                     return fail(line, "Too many media sections.");
                 }
-                let formats: Vec<String> =
-                    words.take(MAX_LIST).filter(|w| !w.is_empty()).map(str::to_owned).collect();
+                let formats: Vec<String> = words
+                    .take(MAX_LIST)
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_owned)
+                    .collect();
                 let mut media = Media {
                     kind: kind.to_owned(),
                     port,
@@ -310,7 +316,8 @@ impl Description {
 fn transport_line(t: &mut Transport, name: &str, value: &str) -> Result<(), &'static str> {
     let ice = |v: &str, min: usize| {
         (min..=256).contains(&v.len())
-            && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='))
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='))
     };
     match name {
         "ice-ufrag" if ice(value, 4) => value.clone_into(&mut t.ufrag),
@@ -351,7 +358,9 @@ fn media_line(media: &mut Media, name: &str, value: &str) -> Result<(), &'static
             media.sctp_port = Some(value.parse().map_err(|_| "Invalid value: sctp-port")?);
         }
         "max-message-size" => {
-            media.max_message = value.parse().map_err(|_| "Invalid SCTP max message size.")?;
+            media.max_message = value
+                .parse()
+                .map_err(|_| "Invalid SCTP max message size.")?;
         }
         "rtpmap" => {
             let (payload, rest) = payload_line(value).ok_or("Expects at least 2 fields.")?;
@@ -368,7 +377,11 @@ fn media_line(media: &mut Media, name: &str, value: &str) -> Result<(), &'static
         }
         "fmtp" => {
             let (payload, rest) = payload_line(value).ok_or("Expects at least 2 fields.")?;
-            if let Some(c) = media.codecs.iter_mut().find(|c| c.payload.to_string() == payload) {
+            if let Some(c) = media
+                .codecs
+                .iter_mut()
+                .find(|c| c.payload.to_string() == payload)
+            {
                 c.params = rest;
             }
         }
@@ -396,7 +409,10 @@ fn media_line(media: &mut Media, name: &str, value: &str) -> Result<(), &'static
             let id: u32 = id.parse().map_err(|_| "Invalid value: ")?;
             let at = media.ssrcs.iter().position(|s| s.id == id).or_else(|| {
                 (media.ssrcs.len() < MAX_LIST).then(|| {
-                    media.ssrcs.push(Ssrc { id, cname: String::new() });
+                    media.ssrcs.push(Ssrc {
+                        id,
+                        cname: String::new(),
+                    });
                     media.ssrcs.len() - 1
                 })
             });
@@ -605,7 +621,10 @@ mod tests {
         assert_eq!(w.finish(), CHROME_DATA);
         let with = with_candidates(CHROME_DATA, "0", &["candidate:1 x".into()], false);
         assert!(with.contains("c=IN IP4 0.0.0.0\r\na=candidate:1 x\r\na=ice-ufrag:6lt2\r\n"));
-        assert_eq!(with_candidates(CHROME_DATA, "1", &["x".into()], false), CHROME_DATA);
+        assert_eq!(
+            with_candidates(CHROME_DATA, "1", &["x".into()], false),
+            CHROME_DATA
+        );
     }
 
     #[test]
@@ -621,10 +640,19 @@ mod tests {
         .unwrap();
         assert!(d.ice_lite);
         let [a, v] = &d.media[..] else { panic!() };
-        assert_eq!((a.direction, v.direction), (Direction::SendOnly, Direction::RecvOnly));
-        assert_eq!((a.transport.ufrag.as_str(), a.mid.as_str(), v.mid.as_str()), ("abcd", "a", "1"));
+        assert_eq!(
+            (a.direction, v.direction),
+            (Direction::SendOnly, Direction::RecvOnly)
+        );
+        assert_eq!(
+            (a.transport.ufrag.as_str(), a.mid.as_str(), v.mid.as_str()),
+            ("abcd", "a", "1")
+        );
         assert_eq!(a.codecs[0].param("useinbandfec"), Some("1"));
-        assert_eq!((a.codecs[0].channels, a.codecs[1].name.as_str()), (2, "PCMU"));
+        assert_eq!(
+            (a.codecs[0].channels, a.codecs[1].name.as_str()),
+            (2, "PCMU")
+        );
         assert_eq!(a.codecs[1].feedback, ["nack"]);
         assert_eq!(a.msids, [("s".to_owned(), "t".to_owned())]);
         assert_eq!(a.extensions, [(3, "urn:x".to_owned())]);

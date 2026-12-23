@@ -225,7 +225,11 @@ impl Turn {
         let key = self.key.as_ref().map(|k| &k[..]);
         let data = stun::encode(Class::Request, method, &tx, &attrs, key, false);
         self.out.push_back(data.clone());
-        let wait = if self.stream() { STREAM_WAIT } else { FIRST_RETRY };
+        let wait = if self.stream() {
+            STREAM_WAIT
+        } else {
+            FIRST_RETRY
+        };
         self.pending.push(Pending {
             tx,
             ask,
@@ -411,8 +415,7 @@ impl Turn {
                     return;
                 };
                 self.relayed = Some(relayed);
-                self.events
-                    .push_back(Event::Allocated(relayed, m.mapped()));
+                self.events.push_back(Event::Allocated(relayed, m.mapped()));
             }
             Ask::Channel(number, _) => {
                 if let Some(c) = self.channels.iter_mut().find(|c| c.number == number) {
@@ -535,8 +538,19 @@ pub(crate) mod tests {
                 _ => None,
             });
             let refuse = |code, nonce: &[u8]| {
-                let attrs = [Attr::Error(code, b"No"), Attr::Realm(b"realm"), Attr::Nonce(nonce)];
-                Out::Reply(stun::encode(Class::Error, m.method, &m.tx, &attrs, None, false))
+                let attrs = [
+                    Attr::Error(code, b"No"),
+                    Attr::Realm(b"realm"),
+                    Attr::Nonce(nonce),
+                ];
+                Out::Reply(stun::encode(
+                    Class::Error,
+                    m.method,
+                    &m.tx,
+                    &attrs,
+                    None,
+                    false,
+                ))
             };
             if !m.verify(&key) {
                 return refuse(401, &self.nonce);
@@ -570,7 +584,14 @@ pub(crate) mod tests {
                 }
                 other => panic!("method {other}"),
             }
-            Out::Reply(stun::encode(Class::Success, m.method, &m.tx, &attrs, Some(&key), false))
+            Out::Reply(stun::encode(
+                Class::Success,
+                m.method,
+                &m.tx,
+                &attrs,
+                Some(&key),
+                false,
+            ))
         }
 
         /// A peer's packet to the relayed address, as the client gets it.
@@ -583,7 +604,14 @@ pub(crate) mod tests {
             }
             self.permitted.contains(&peer.ip()).then(|| {
                 let attrs = [Attr::XorPeer(peer), Attr::Data(data)];
-                stun::encode(Class::Indication, stun::DATA, &stun::new_tx(), &attrs, None, false)
+                stun::encode(
+                    Class::Indication,
+                    stun::DATA,
+                    &stun::new_tx(),
+                    &attrs,
+                    None,
+                    false,
+                )
             })
         }
     }
@@ -598,7 +626,11 @@ pub(crate) mod tests {
         }
     }
 
-    fn exchange(turn: &mut Turn, server: &mut FakeServer, now: Instant) -> Vec<(SocketAddr, Vec<u8>)> {
+    fn exchange(
+        turn: &mut Turn,
+        server: &mut FakeServer,
+        now: Instant,
+    ) -> Vec<(SocketAddr, Vec<u8>)> {
         let client = "198.51.100.1:4000".parse().unwrap();
         let mut relayed = Vec::new();
         while let Some(d) = turn.poll_out() {
@@ -633,7 +665,10 @@ pub(crate) mod tests {
             turn.permit(peer.ip(), now);
             exchange(&mut turn, &mut server, now);
             turn.send(peer, b"one");
-            assert_eq!(exchange(&mut turn, &mut server, now), [(peer, b"one".to_vec())]);
+            assert_eq!(
+                exchange(&mut turn, &mut server, now),
+                [(peer, b"one".to_vec())]
+            );
             let inbound = server.inbound(peer, b"two").unwrap();
             turn.handle(&inbound, now);
             assert_eq!(turn.poll_event(), Some(Event::Data(peer, b"two".to_vec())));
@@ -643,7 +678,10 @@ pub(crate) mod tests {
             exchange(&mut turn, &mut server, now);
             turn.send(peer, b"three");
             assert_eq!(turn.out[0][0] >> 6, 1);
-            assert_eq!(exchange(&mut turn, &mut server, now), [(peer, b"three".to_vec())]);
+            assert_eq!(
+                exchange(&mut turn, &mut server, now),
+                [(peer, b"three".to_vec())]
+            );
             let mut inbound = server.inbound(peer, b"four").unwrap();
             if turn.stream() {
                 inbound.resize(inbound.len().next_multiple_of(4), 0);

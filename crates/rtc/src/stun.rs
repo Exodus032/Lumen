@@ -238,7 +238,12 @@ fn put_xor(out: &mut Vec<u8>, at: SocketAddr, tx: &TxId) {
             put16(out, 2);
             put16(out, port);
             let key = COOKIE.to_be_bytes();
-            out.extend(ip.octets().iter().zip(key.iter().chain(tx)).map(|(a, k)| a ^ k));
+            out.extend(
+                ip.octets()
+                    .iter()
+                    .zip(key.iter().chain(tx))
+                    .map(|(a, k)| a ^ k),
+            );
         }
     }
 }
@@ -400,7 +405,9 @@ mod tests {
     #[test]
     fn messages_round_trip_and_damage_is_refused() {
         let v4 = "192.0.2.1:32853".parse().unwrap();
-        let v6 = "[2001:db8:1234:5678:11:2233:4455:6677]:32853".parse().unwrap();
+        let v6 = "[2001:db8:1234:5678:11:2233:4455:6677]:32853"
+            .parse()
+            .unwrap();
         let attrs = [
             Attr::XorMapped(v4),
             Attr::XorPeer(v6),
@@ -422,7 +429,10 @@ mod tests {
             assert!(Message::parse(&raw[..i]).is_none());
             let mut bad = raw.clone();
             bad[i] ^= 0x10;
-            assert!(Message::parse(&bad).is_none_or(|m| !m.verify(b"key")), "{i}");
+            assert!(
+                Message::parse(&bad).is_none_or(|m| !m.verify(b"key")),
+                "{i}"
+            );
         }
     }
 }

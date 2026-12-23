@@ -24,3 +24,5 @@ wat = "1.264.0"
 lumen-media.workspace = true
 # The real CSSOM declaration-block model for the inline/rule style tests.
 lumen-css.workspace = true
+# The real WebRTC engine: two connections of one page over loopback.
+lumen-rtc.workspace = true

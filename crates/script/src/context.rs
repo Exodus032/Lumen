@@ -759,7 +759,13 @@ impl JsContext {
     /// finished fetch.
     fn deliver_sockets<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
         let s = &self.shared;
+        let started = Instant::now();
         loop {
+            // A fast peer must not keep the page from input and rendering.
+            if started.elapsed() >= TIMER_BUDGET {
+                s.wake();
+                break;
+            }
             let Some((name, args)) = crate::socket::next_call(ctx, &mut s.sockets.borrow_mut())
             else {
                 break;
@@ -1516,8 +1522,7 @@ impl ScriptContext for JsContext {
                 || s.events_waiting()
                 || crate::audio::live(s)
                 || s.sw_client.borrow().as_ref().is_some_and(|c| c.pending())
-                || !sockets.ws.is_empty()
-                || !sockets.sources.is_empty()
+                || !sockets.is_empty()
         };
         let poll = helpers.then(|| after(NET_POLL));
         [timer, media, poll].into_iter().flatten().min()

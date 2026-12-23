@@ -116,7 +116,7 @@ fn key(sh: &Shared, name: PermissionName) -> Option<String> {
     if allowed { site(sh) } else { None }
 }
 
-fn state_of(sh: &Shared, name: PermissionName) -> PermissionState {
+pub(crate) fn state_of(sh: &Shared, name: PermissionName) -> PermissionState {
     match key(sh, name) {
         Some(origin) => sh.perms.store.state(&origin, name),
         // (`persist()` refuses there; Chrome's query does not say so.)

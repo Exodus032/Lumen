@@ -59,10 +59,13 @@ pub(crate) fn next_call<'js>(
             }
         };
     }
-    let (id, event) = sockets
+    let source = sockets
         .sources
         .iter()
-        .find_map(|(&id, c)| Some((id, c.events.try_recv().ok()?)))?;
+        .find_map(|(&id, c)| Some((id, c.events.try_recv().ok()?)));
+    let Some((id, event)) = source else {
+        return sockets.rtc.next_call(ctx);
+    };
     match event {
         EventSourceEvent::Open => call!("esOpen", id),
         EventSourceEvent::Message {

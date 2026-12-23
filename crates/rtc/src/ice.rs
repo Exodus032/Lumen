@@ -236,6 +236,43 @@ impl Ice {
         self.pairs.iter().find(|p| Some(p.id) == self.selected)
     }
 
+    /// The pair in use as candidate lines, hidden addresses left out.
+    pub fn selected_lines(&self) -> Option<(String, String)> {
+        let pair = self.selected()?;
+        let line = |foundation: &str, priority: u32, address: &str, port: u16, kind: Kind| {
+            let kind = kind.as_str();
+            format!("candidate:{foundation} 1 udp {priority} {address} {port} typ {kind}")
+        };
+        let local = match pair.via {
+            Via::Socket(s) => {
+                let (at, name) = self.base(s)?;
+                let ip = at.ip().to_string();
+                let own = foundation(Kind::Host, at.ip(), None);
+                let address = name.unwrap_or(&ip);
+                line(&own, pair.local_priority, address, at.port(), Kind::Host)
+            }
+            Via::Relay(r) => {
+                let (at, protocol, _) = self.relay(r)?;
+                let own = foundation(Kind::Relay, at.ip(), Some(protocol));
+                let address = at.ip().to_string();
+                line(&own, pair.local_priority, &address, at.port(), Kind::Relay)
+            }
+        };
+        let r = &pair.remote;
+        let address = if r.known {
+            r.addr.ip().to_string()
+        } else {
+            "redacted-ip.invalid".to_owned() // libwebrtc's word for it
+        };
+        let own = if r.foundation.is_empty() {
+            "0"
+        } else {
+            &r.foundation
+        };
+        let remote = line(own, r.priority, &address, r.addr.port(), r.kind);
+        Some((local, remote))
+    }
+
     /// Base address and mDNS name of a socket.
     pub fn base(&self, socket: usize) -> Option<(SocketAddr, Option<&str>)> {
         let base = self.bases.get(socket)?.as_ref()?;
@@ -491,7 +528,9 @@ impl Ice {
     fn local_priority(&self, via: Via) -> u32 {
         match via {
             Via::Socket(s) => {
-                let ip = self.bases[s].as_ref().map_or(IpAddr::from([0; 4]), |b| b.addr.ip());
+                let ip = self.bases[s]
+                    .as_ref()
+                    .map_or(IpAddr::from([0; 4]), |b| b.addr.ip());
                 priority(Kind::Host, ip, None)
             }
             Via::Relay(r) => {
@@ -561,11 +600,12 @@ impl Ice {
         data: &[u8],
         now: Instant,
     ) -> Option<Vec<u8>> {
-        let udp_turn = |t: &Turn| t.config.protocol == RelayProtocol::Udp && t.config.server == from;
+        let udp_turn =
+            |t: &Turn| t.config.protocol == RelayProtocol::Udp && t.config.server == from;
         if let Some(relay) = self.turns.iter().position(udp_turn) {
             // (The same server may also answer the reflexive probe.)
-            let probe = Message::parse(data)
-                .is_some_and(|m| self.probes.iter().any(|p| p.tx == m.tx));
+            let probe =
+                Message::parse(data).is_some_and(|m| self.probes.iter().any(|p| p.tx == m.tx));
             if !probe {
                 self.turns[relay].handle(data, now);
                 return self.from_relay(relay, now);
@@ -635,7 +675,13 @@ impl Ice {
         }
     }
 
-    fn receive(&mut self, via: Via, from: SocketAddr, data: &[u8], now: Instant) -> Option<Vec<u8>> {
+    fn receive(
+        &mut self,
+        via: Via,
+        from: SocketAddr,
+        data: &[u8],
+        now: Instant,
+    ) -> Option<Vec<u8>> {
         if !stun::is_stun(data) {
             // Only from an address that proved to be the peer's.
             let pair = self
@@ -674,8 +720,8 @@ impl Ice {
         let turn = &mut self.turns[relay];
         let udp = turn.config.protocol == RelayProtocol::Udp;
         let server = turn.config.server;
-        let socket = (0..self.bases.len())
-            .find(|s| base_family(&self.bases, *s) == Some(server.is_ipv4()));
+        let socket =
+            (0..self.bases.len()).find(|s| base_family(&self.bases, *s) == Some(server.is_ipv4()));
         while let Some(data) = turn.poll_out() {
             if !udp {
                 self.out.push_back(Transmit::Stream(relay, data));
@@ -765,7 +811,9 @@ impl Ice {
         let Some(remote) = self.remotes.iter().find(|r| r.addr == from).cloned() else {
             return;
         };
-        let use_it = m.find(|a| (*a == Attr::UseCandidate).then_some(())).is_some();
+        let use_it = m
+            .find(|a| (*a == Attr::UseCandidate).then_some(()))
+            .is_some();
         let controlling = self.controlling;
         let Some(pair) = self.pair(via, remote).map(|at| &mut self.pairs[at]) else {
             return;
@@ -853,9 +901,10 @@ impl Ice {
 
     /// Pick the pair to use and update the state.
     fn choose(&mut self, now: Instant) {
-        let nominated = self.pairs.iter().any(|p| {
-            p.nominated && p.state == PairState::Succeeded && !p.stale(now)
-        });
+        let nominated = self
+            .pairs
+            .iter()
+            .any(|p| p.nominated && p.state == PairState::Succeeded && !p.stale(now));
         let best = self
             .pairs
             .iter()
@@ -992,7 +1041,12 @@ impl Ice {
                 || pair
                     .answered
                     .is_none_or(|a| now.saturating_duration_since(a) > KEEP_ALIVE * 2);
-            pair.next_at = now + if late || wait == KEEP_ALIVE { HURRY } else { wait };
+            pair.next_at = now
+                + if late || wait == KEEP_ALIVE {
+                    HURRY
+                } else {
+                    wait
+                };
         } else {
             pair.state = PairState::Checking;
             let wait = RETRIES[pair.attempts.min(RETRIES.len() - 1)];
@@ -1057,13 +1111,7 @@ impl Ice {
             }
             self.drain_turn(relay);
         }
-        if self.gathering && self.unresolved == 0 && self.probes.is_empty() {
-            let busy = |t: &Turn| t.relayed.is_none() && t.timeout().is_some();
-            if !self.turns.iter().any(busy) {
-                self.gathering = false;
-                self.events.push_back(Event::GatheringDone);
-            }
-        }
+        self.finish_gathering();
         for p in &mut self.pairs {
             if p.next_at > now {
                 continue;
@@ -1094,6 +1142,20 @@ impl Ice {
             }
         }
         self.choose(now);
+    }
+
+    /// Say so once every server answered or was given up; call after any
+    /// change.
+    pub fn finish_gathering(&mut self) {
+        let busy = |t: &Turn| t.relayed.is_none() && t.timeout().is_some();
+        if self.gathering
+            && self.unresolved == 0
+            && self.probes.is_empty()
+            && !self.turns.iter().any(busy)
+        {
+            self.gathering = false;
+            self.events.push_back(Event::GatheringDone);
+        }
     }
 
     /// Give the relays back.
@@ -1167,7 +1229,10 @@ mod tests {
                 }
             };
             Net {
-                sides: [side(true, "192.0.2.10:1000"), side(false, "192.0.2.20:2000")],
+                sides: [
+                    side(true, "192.0.2.10:1000"),
+                    side(false, "192.0.2.20:2000"),
+                ],
                 now,
                 blocked: Vec::new(),
                 relay: None,
@@ -1199,7 +1264,9 @@ mod tests {
                         match e {
                             Event::State(s) => self.sides[i].states.push(s),
                             Event::Candidate(c) => {
-                                if self.trickle && let Some(r) = remote_of(&c) {
+                                if self.trickle
+                                    && let Some(r) = remote_of(&c)
+                                {
                                     self.sides[1 - i].ice.add_remote(r, self.now);
                                 }
                                 self.sides[i].candidates.push(c);
@@ -1278,7 +1345,10 @@ mod tests {
         assert!(net.sides[1].ice.selected().unwrap().nominated);
         net.run(SECOND * 120);
         assert!(net.ping(), "consent stays fresh");
-        assert_eq!(net.sides[0].states.len(), 2 + usize::from(net.sides[0].states.contains(&State::Connected)));
+        assert_eq!(
+            net.sides[0].states.len(),
+            2 + usize::from(net.sides[0].states.contains(&State::Connected))
+        );
     }
 
     #[test]
@@ -1334,7 +1404,10 @@ mod tests {
         net.signal();
         net.run(SECOND * 5);
         assert!(net.ping());
-        assert!(matches!(net.sides[0].ice.state(), State::Completed | State::Connected));
+        assert!(matches!(
+            net.sides[0].ice.state(),
+            State::Completed | State::Connected
+        ));
     }
 
     #[test]
@@ -1349,7 +1422,11 @@ mod tests {
         net.signal();
         net.run(SECOND * 2);
         assert!(net.ping());
-        assert!(net.sides.iter().all(|s| !s.states.contains(&State::Disconnected)));
+        assert!(
+            net.sides
+                .iter()
+                .all(|s| !s.states.contains(&State::Disconnected))
+        );
     }
 
     #[test]

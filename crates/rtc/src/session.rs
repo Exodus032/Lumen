@@ -18,8 +18,8 @@ use crate::candidate::Remote;
 use crate::cert::{Certificate, DEFAULT_LIFETIME, Fingerprint};
 use crate::dtls::Role;
 use crate::ice::Credentials;
-use crate::sdp::{Description, Media, Setup, Transport, Writer, with_candidates};
 use crate::sctp::MAX_MESSAGE;
+use crate::sdp::{Description, Media, Setup, Transport, Writer, with_candidates};
 use crate::wire::random_array;
 
 pub(crate) type Waker = Option<Arc<dyn Fn() + Send + Sync>>;
@@ -280,7 +280,8 @@ impl Session {
             .iter()
             .map(|m| {
                 let bundled = Some(m.mid.as_str()) == main
-                    || offer.bundled(m) && main.is_some_and(|a| offer.bundle.iter().any(|b| b == a));
+                    || offer.bundled(m)
+                        && main.is_some_and(|a| offer.bundle.iter().any(|b| b == a));
                 // (Inside a group a zero port only means "bundled".)
                 let open = m.port != 0 || m.transport.ufrag.is_empty() && offer.bundled(m);
                 let accept = acceptable(m) && bundled && open && !data;
@@ -506,8 +507,8 @@ impl Session {
                 );
             }
         } else {
-            let same = d.media.len() == old.len()
-                && d.media.iter().zip(&old).all(|(m, o)| m.kind == o.0);
+            let same =
+                d.media.len() == old.len() && d.media.iter().zip(&old).all(|(m, o)| m.kind == o.0);
             if !same {
                 return fail(
                     "The order of m-lines in answer doesn't match order in offer. Rejecting \
@@ -519,7 +520,9 @@ impl Session {
                 .iter()
                 .any(|m| m.port != 0 && m.transport.setup == Some(Setup::ActPass))
             {
-                return fail("Answerer must use either active or passive value for setup attribute.".into());
+                return fail(
+                    "Answerer must use either active or passive value for setup attribute.".into(),
+                );
             }
         }
         Ok(())
@@ -544,7 +547,11 @@ impl Session {
             // As the answerer we choose when the answer is made.
             self.role = None;
         }
-        if self.remote.as_ref().is_none_or(|r| r.ufrag != transport.ufrag) {
+        if self
+            .remote
+            .as_ref()
+            .is_none_or(|r| r.ufrag != transport.ufrag)
+        {
             self.remote_done = false;
         }
         self.remote = Some(transport);
@@ -557,7 +564,11 @@ impl Session {
             .media
             .iter()
             .filter(|m| m.port != 0)
-            .flat_map(|m| m.candidates.iter().map(|c| (c.clone(), m.transport.ufrag.clone())))
+            .flat_map(|m| {
+                m.candidates
+                    .iter()
+                    .map(|c| (c.clone(), m.transport.ufrag.clone()))
+            })
             .collect();
         for (line, ufrag) in candidates {
             if let Some(c) = Remote::parse(&line) {
@@ -573,7 +584,10 @@ impl Session {
         // Until both descriptions are applied the transport has no use for it.
         let ready = matches!(self.signaling, Signaling::Stable)
             && self.handle.is_some()
-            && self.remote.as_ref().is_some_and(|r| ufrag.is_empty() || r.ufrag == ufrag);
+            && self
+                .remote
+                .as_ref()
+                .is_some_and(|r| ufrag.is_empty() || r.ufrag == ufrag);
         if ready {
             self.command(Command::Candidate(c));
         } else if self.waiting.len() < MAX_WAITING {
@@ -668,7 +682,9 @@ impl Peer for Session {
             _ => false,
         };
         let creds = if restarted {
-            self.next_creds.get_or_insert_with(Credentials::random).clone()
+            self.next_creds
+                .get_or_insert_with(Credentials::random)
+                .clone()
         } else {
             self.creds.clone()
         };
@@ -690,7 +706,10 @@ impl Peer for Session {
             _ => SdpKind::Offer,
         });
         if kind == SdpKind::Rollback {
-            if !matches!(self.signaling, Signaling::LocalOffer | Signaling::RemoteOffer) {
+            if !matches!(
+                self.signaling,
+                Signaling::LocalOffer | Signaling::RemoteOffer
+            ) {
                 return error(
                     "InvalidStateError",
                     format!(
@@ -706,7 +725,10 @@ impl Peer for Session {
         let allowed = if offer {
             matches!(self.signaling, Signaling::Stable | Signaling::LocalOffer)
         } else {
-            matches!(self.signaling, Signaling::RemoteOffer | Signaling::LocalPranswer)
+            matches!(
+                self.signaling,
+                Signaling::RemoteOffer | Signaling::LocalPranswer
+            )
         };
         if !allowed {
             return self.wrong_state("local", kind);
@@ -719,7 +741,11 @@ impl Peer for Session {
         } else {
             self.create_answer()?
         };
-        let made = if offer { &self.last_offer } else { &self.last_answer };
+        let made = if offer {
+            &self.last_offer
+        } else {
+            &self.last_answer
+        };
         let parsed = Description::parse(&text).map_err(|m| RtcError::new("OperationError", m))?;
         let ours = Description::parse(made).unwrap_or_default();
         let same = parsed.media.len() == ours.media.len()
@@ -753,7 +779,11 @@ impl Peer for Session {
                 rejected: m.port == 0,
             })
             .collect();
-        let main = parsed.media.iter().find(|m| m.port != 0).map(|m| m.transport.clone());
+        let main = parsed
+            .media
+            .iter()
+            .find(|m| m.port != 0)
+            .map(|m| m.transport.clone());
         let applied = Applied {
             kind,
             text,
@@ -802,7 +832,10 @@ impl Peer for Session {
     fn set_remote(&mut self, kind: SdpKind, sdp: &str) -> Result<()> {
         self.check_open()?;
         if kind == SdpKind::Rollback {
-            if !matches!(self.signaling, Signaling::LocalOffer | Signaling::RemoteOffer) {
+            if !matches!(
+                self.signaling,
+                Signaling::LocalOffer | Signaling::RemoteOffer
+            ) {
                 return self.wrong_state("remote", kind);
             }
             self.rollback();
@@ -817,7 +850,10 @@ impl Peer for Session {
                 Signaling::Stable | Signaling::RemoteOffer | Signaling::LocalOffer
             )
         } else {
-            matches!(self.signaling, Signaling::LocalOffer | Signaling::RemotePranswer)
+            matches!(
+                self.signaling,
+                Signaling::LocalOffer | Signaling::RemotePranswer
+            )
         };
         if !allowed {
             return self.wrong_state("remote", kind);
@@ -863,7 +899,10 @@ impl Peer for Session {
         ufrag: Option<&str>,
     ) -> Result<()> {
         self.check_open()?;
-        let remote = self.pending_remote.as_ref().or(self.current_remote.as_ref());
+        let remote = self
+            .pending_remote
+            .as_ref()
+            .or(self.current_remote.as_ref());
         let Some(remote) = remote else {
             return error("InvalidStateError", "The remote description was null");
         };
@@ -943,7 +982,10 @@ impl Peer for Session {
     }
 
     fn can_trickle(&self) -> Option<bool> {
-        let remote = self.pending_remote.as_ref().or(self.current_remote.as_ref())?;
+        let remote = self
+            .pending_remote
+            .as_ref()
+            .or(self.current_remote.as_ref())?;
         Some(
             remote
                 .text
@@ -957,10 +999,7 @@ impl Peer for Session {
         if let Some(stream) = init.negotiated
             && self.channels.values().any(|c| c.stream == Some(stream))
         {
-            return error(
-                "OperationError",
-                "RTCDataChannel creation failed",
-            );
+            return error("OperationError", "RTCDataChannel creation failed");
         }
         self.next_channel += 1;
         let id = self.next_channel;
@@ -1008,9 +1047,10 @@ impl Peer for Session {
     fn request_stats(&mut self, request: u32) {
         match &self.handle {
             Some(h) => h.send(Command::Stats(request)),
-            None => self
-                .events
-                .push_back(Event::Stats(request, vec![agent::certificate_stat(&self.cert)])),
+            None => self.events.push_back(Event::Stats(
+                request,
+                vec![agent::certificate_stat(&self.cert)],
+            )),
         }
     }
 

@@ -54,7 +54,9 @@ pub(crate) fn is_name(name: &str) -> bool {
     name.strip_suffix(".local").is_some_and(|label| {
         !label.is_empty()
             && label.len() <= 63
-            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     })
 }
 

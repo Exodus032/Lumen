@@ -13,9 +13,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lumen_common::rtc::{
-    Candidate, ChannelInit, Configuration, Event, Shown, Stat, StatValue,
-};
+use lumen_common::rtc::{Candidate, ChannelInit, Configuration, Event, Shown, Stat, StatValue};
 
 use crate::candidate::{self, Kind, RelayProtocol, Remote};
 use crate::cert::{Certificate, Fingerprint, hex};
@@ -343,7 +341,7 @@ impl Agent {
             sctp: None,
             sctp_state: "connecting",
             channels: HashMap::new(),
-            incoming: 0x8000_0000,
+            incoming: 0x4000_0000,
             opened: 0,
             closed: 0,
             connection: "new",
@@ -1009,14 +1007,21 @@ impl Agent {
             (false, false) => (PPID_BINARY, data),
             (text, true) => {
                 c.overhead += 1;
-                let ppid = if text { PPID_TEXT_EMPTY } else { PPID_BINARY_EMPTY };
+                let ppid = if text {
+                    PPID_TEXT_EMPTY
+                } else {
+                    PPID_BINARY_EMPTY
+                };
                 (ppid, vec![0])
             }
         };
         let how = Delivery {
             unordered: c.init.unordered && c.confirmed,
             max_retransmits: c.init.max_retransmits,
-            lifetime: c.init.max_lifetime.map(|ms| Duration::from_millis(ms.into())),
+            lifetime: c
+                .init
+                .max_lifetime
+                .map(|ms| Duration::from_millis(ms.into())),
         };
         sctp.send(*stream, ppid, data, how, now);
     }
@@ -1049,6 +1054,7 @@ impl Agent {
 
     /// Move everything the layers have to say until all are quiet.
     fn pump(&mut self, now: Instant) {
+        self.ice.finish_gathering();
         loop {
             self.dtls_events(now);
             self.sctp_events(now);
@@ -1104,7 +1110,12 @@ impl Agent {
                 }));
                 self.update_connection();
             }
-            ice::Event::Selected => self.start_dtls(now),
+            ice::Event::Selected => {
+                self.start_dtls(now);
+                if let Some((local, remote)) = self.ice.selected_lines() {
+                    self.emit(Event::Selected(local, remote));
+                }
+            }
             ice::Event::ServerError(url, code, text) => {
                 self.emit(Event::CandidateError { url, code, text });
             }
@@ -1164,10 +1175,7 @@ impl Agent {
                 ("bytesSent", Number(pair.sent.1 as f64)),
                 ("packetsReceived", Number(pair.received.0 as f64)),
                 ("bytesReceived", Number(pair.received.1 as f64)),
-                (
-                    "totalRoundTripTime",
-                    Number(pair.total_rtt.as_secs_f64()),
-                ),
+                ("totalRoundTripTime", Number(pair.total_rtt.as_secs_f64())),
                 ("requestsReceived", Number(pair.requests as f64)),
                 ("requestsSent", Number(pair.requests_sent as f64)),
                 ("responsesReceived", Number(pair.responses as f64)),
@@ -1290,22 +1298,6 @@ impl Agent {
             kind: "transport",
             values: transport,
         });
-        if let Some(sctp) = &self.sctp {
-            let (cwnd, unacked, rtt) = sctp.congestion();
-            let mut values = vec![
-                ("transportId", Text("T01".into())),
-                ("congestionWindow", Number(cwnd as f64)),
-                ("unackData", Number(unacked as f64)),
-            ];
-            if let Some(rtt) = rtt {
-                values.push(("smoothedRoundTripTime", Number(rtt.as_secs_f64())));
-            }
-            out.push(Stat {
-                id: "SCTP".into(),
-                kind: "sctp-transport",
-                values,
-            });
-        }
         for (stream, c) in &self.channels {
             out.push(Stat {
                 id: format!("D{}", c.id),

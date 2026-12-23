@@ -90,9 +90,8 @@ impl Certificate {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
             .expect("key generation fails only without system randomness");
-        let key =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
-                .expect("ring reads the key it wrote");
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .expect("ring reads the key it wrote");
         let now = SystemTime::now();
         let expires = now + lifetime.min(MAX_LIFETIME);
 
@@ -103,7 +102,10 @@ impl Certificate {
         let cn = der(0x0c, &[b"WebRTC"]);
         let name = der(
             0x30,
-            &[&der(0x31, &[&der(0x30, &[&[0x06, 0x03, 0x55, 0x04, 0x03], &cn])])],
+            &[&der(
+                0x31,
+                &[&der(0x30, &[&[0x06, 0x03, 0x55, 0x04, 0x03], &cn])],
+            )],
         );
         let validity = der(
             0x30,

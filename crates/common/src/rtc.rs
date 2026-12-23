@@ -191,6 +191,8 @@ pub enum Event {
     },
     /// `RTCIceConnectionState`.
     Ice(&'static str),
+    /// The pair in use, as candidate lines: ours and the peer's.
+    Selected(String, String),
     /// `RTCPeerConnectionState`.
     Connection(&'static str),
     /// `RTCDtlsTransportState`, with the peer's certificate once connected.

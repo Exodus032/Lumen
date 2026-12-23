@@ -65,7 +65,10 @@ pub(crate) enum Event {
     /// Our direction of the stream is closed.
     ResetDone(u16),
     /// Bytes of the stream's queue were sent (or given up) for the first time.
-    Sent { stream: u16, bytes: usize },
+    Sent {
+        stream: u16,
+        bytes: usize,
+    },
     Closed(&'static str),
 }
 
@@ -367,11 +370,6 @@ impl Sctp {
 
     fn window(&self) -> usize {
         WINDOW.saturating_sub(self.held + self.backlog)
-    }
-
-    /// The peer accepted data that was sent (bytes in flight, round trip).
-    pub fn congestion(&self) -> (usize, usize, Option<Duration>) {
-        (self.cwnd, self.flying, self.rtt.map(|r| r.0))
     }
 
     pub fn timeout(&self) -> Option<Instant> {
@@ -1500,11 +1498,13 @@ mod tests {
     #[test]
     fn both_sides_open_and_exchange_messages() {
         let mut net = Net::new(1, 0);
-        net.a.send(1, 51, b"early".to_vec(), Delivery::default(), net.now);
+        net.a
+            .send(1, 51, b"early".to_vec(), Delivery::default(), net.now);
         net.run(MINUTE);
         let big: Vec<u8> = (0..200_000u32).map(|i| (i * 7 / 3) as u8).collect();
         net.b.send(2, 53, big.clone(), Delivery::default(), net.now);
-        net.b.send(4, 53, b"between".to_vec(), Delivery::default(), net.now);
+        net.b
+            .send(4, 53, b"between".to_vec(), Delivery::default(), net.now);
         net.run(MINUTE);
         assert_eq!(net.got[0][0], Event::Connected);
         assert_eq!(net.got[1][0], Event::Connected);
@@ -1528,18 +1528,27 @@ mod tests {
             for i in 0..60u32 {
                 let size = (net.random() % 9000 + 1) as usize;
                 let data: Vec<u8> = (0..size).map(|j| (i as usize + j) as u8).collect();
-                net.a.send((i % 3) as u16, 53, data, Delivery::default(), net.now);
+                net.a
+                    .send((i % 3) as u16, 53, data, Delivery::default(), net.now);
             }
             net.run(10 * MINUTE);
             let got = net.messages(1);
             assert_eq!(got.len(), 60, "seed {seed}");
             for stream in 0..3 {
-                let firsts: Vec<u8> = got.iter().filter(|m| m.0 == stream).map(|m| m.1[0]).collect();
+                let firsts: Vec<u8> = got
+                    .iter()
+                    .filter(|m| m.0 == stream)
+                    .map(|m| m.1[0])
+                    .collect();
                 let want: Vec<u8> = (0..60).filter(|i| i % 3 == stream as u8).collect();
                 assert_eq!(firsts, want, "seed {seed}");
             }
             for (_, data) in got {
-                assert!(data.iter().enumerate().all(|(j, b)| *b == (data[0] as usize + j) as u8));
+                assert!(
+                    data.iter()
+                        .enumerate()
+                        .all(|(j, b)| *b == (data[0] as usize + j) as u8)
+                );
             }
             assert_eq!((net.a.flying, net.b.held), (0, 0));
         }
@@ -1562,7 +1571,8 @@ mod tests {
             }
             net.run(MINUTE);
             net.loss = 0;
-            net.a.send(3, 53, b"end".to_vec(), Delivery::default(), net.now);
+            net.a
+                .send(3, 53, b"end".to_vec(), Delivery::default(), net.now);
             net.run(MINUTE);
             let got = net.messages(1);
             assert_eq!(got.last().unwrap().1, b"end", "seed {seed}");
@@ -1595,14 +1605,22 @@ mod tests {
     fn streams_reset_after_their_data_and_can_be_reused() {
         for seed in 0..20 {
             let mut net = Net::new(seed, 40);
-            net.a.send(5, 53, vec![1; 50_000], Delivery::default(), net.now);
+            net.a
+                .send(5, 53, vec![1; 50_000], Delivery::default(), net.now);
             net.a.reset(5, net.now);
-            net.a.send(5, 53, b"never".to_vec(), Delivery::default(), net.now);
+            net.a
+                .send(5, 53, b"never".to_vec(), Delivery::default(), net.now);
             net.run(10 * MINUTE);
-            let at = net.got[1].iter().position(|e| *e == Event::PeerReset(5)).unwrap();
-            assert!(matches!(&net.got[1][at - 1], Event::Message { data, .. } if data.len() == 50_000));
+            let at = net.got[1]
+                .iter()
+                .position(|e| *e == Event::PeerReset(5))
+                .unwrap();
+            assert!(
+                matches!(&net.got[1][at - 1], Event::Message { data, .. } if data.len() == 50_000)
+            );
             assert!(net.got[0].contains(&Event::ResetDone(5)));
-            net.a.send(5, 53, b"again".to_vec(), Delivery::default(), net.now);
+            net.a
+                .send(5, 53, b"again".to_vec(), Delivery::default(), net.now);
             net.run(10 * MINUTE);
             assert_eq!(net.messages(1).last().unwrap().1, b"again");
         }
@@ -1614,7 +1632,8 @@ mod tests {
         net.run(MINUTE);
         net.b.set_backlog(WINDOW, net.now);
         for _ in 0..20 {
-            net.a.send(0, 53, vec![9; 100_000], Delivery::default(), net.now);
+            net.a
+                .send(0, 53, vec![9; 100_000], Delivery::default(), net.now);
         }
         net.run(Duration::from_secs(20));
         // (The chunk after the last one is always taken, see `on_data`.)
@@ -1635,7 +1654,14 @@ mod tests {
                 let mut p = Vec::new();
                 put16(&mut p, PORT);
                 put16(&mut p, PORT);
-                put32(&mut p, if net.random() % 8 == 0 { 0 } else { net.b.my_tag });
+                put32(
+                    &mut p,
+                    if net.random() % 8 == 0 {
+                        0
+                    } else {
+                        net.b.my_tag
+                    },
+                );
                 put32(&mut p, 0);
                 for _ in 0..net.random() % 4 + 1 {
                     let kinds = [0, 0, 0, 1, 2, 3, 3, 4, 6, 7, 10, 11, 130, 192];
@@ -1649,7 +1675,10 @@ mod tests {
                         RE_CONFIG => 13 << 16 | 20,
                         _ => net.b.received as u32,
                     };
-                    put32(&mut body, near.wrapping_add(net.random() % 5).wrapping_sub(1));
+                    put32(
+                        &mut body,
+                        near.wrapping_add(net.random() % 5).wrapping_sub(1),
+                    );
                     if kind == RE_CONFIG {
                         put32(&mut body, net.b.peer_request_seq);
                     }

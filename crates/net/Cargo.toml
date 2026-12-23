@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 lumen-common.workspace = true
+# WebRTC (`Fetcher::rtc`); no code runs before a page opens a connection.
+lumen-rtc.workspace = true
 ureq.workspace = true
 tungstenite.workspace = true
 # Parsing `Set-Cookie` (lifetime attributes) for the persistent cookie file;

@@ -29,6 +29,7 @@ fn member_names() -> String {
         include_str!("../src/sw.js"),
         include_str!("../src/wasm.js"),
         include_str!("../src/ws.js"),
+        include_str!("../src/rtc.js"),
         include_str!("../src/webgl.js"),
         include_str!("../src/worker.js"),
     ];

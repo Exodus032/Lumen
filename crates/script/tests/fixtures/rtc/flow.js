@@ -1,0 +1,42 @@
+(async()=>{
+ const log=[]; const L=(...a)=>log.push(a.join(' '));
+ const a=new RTCPeerConnection(), b=new RTCPeerConnection();
+ const watch=(n,pc)=>{
+  pc.onnegotiationneeded=()=>L(n,'negotiationneeded');
+  pc.onsignalingstatechange=()=>L(n,'signaling',pc.signalingState);
+  pc.onicegatheringstatechange=()=>L(n,'gathering',pc.iceGatheringState);
+  pc.oniceconnectionstatechange=()=>L(n,'ice',pc.iceConnectionState);
+  pc.onconnectionstatechange=()=>L(n,'connection',pc.connectionState);
+  pc.ondatachannel=e=>{L(n,'datachannel',e.channel.label,e.channel.readyState,e.channel.id,e.channel.ordered,e.channel.maxRetransmits,e.channel.protocol,e.channel.negotiated);chan(n+'<',e.channel);(got[e.channel.label]=e.channel)};
+ };
+ const got={};
+ const chan=(n,c)=>{for(const t of ['open','closing','close','error','bufferedamountlow'])c['on'+t]=e=>L(n,c.label,t,c.readyState,c.bufferedAmount,e.error?e.error.errorDetail+' '+e.error.sctpCauseCode+' '+e.error.message:'');
+  c.onmessage=e=>L(n,c.label,'message',typeof e.data==='string'?JSON.stringify(e.data):e.data.constructor.name+' '+(e.data.byteLength??e.data.size),e.isTrusted)};
+ const until=async f=>{for(let i=0;i<1500&&!f();i++)await new Promise(r=>setTimeout(r,20));if(!f())throw new Error('timeout '+f+' '+log.join('\n'))};
+ watch('a',a);watch('b',b);
+ a.onicecandidate=e=>b.addIceCandidate(e.candidate).catch(e=>L('bad',e.message));
+ b.onicecandidate=e=>a.addIceCandidate(e.candidate).catch(e=>L('bad',e.message));
+ const c=a.createDataChannel('chat',{maxRetransmits:9,protocol:'p'});chan('a>',c);
+ L('before',c.id,c.readyState,a.sctp);
+ await a.setLocalDescription();L('sld',a.signalingState,a.localDescription.type,a.sctp.state,a.sctp.maxMessageSize);
+ await b.setRemoteDescription(a.localDescription);L('srd',b.signalingState);
+ await b.setLocalDescription();L('answer',b.signalingState,b.localDescription.type,/a=setup:(\w+)/.exec(b.localDescription.sdp)[1]);
+ await a.setRemoteDescription(b.localDescription);L('stable',a.signalingState,c.id,a.sctp.maxMessageSize);
+ await until(()=>c.readyState==='open'&&got.chat);
+ await until(()=>a.connectionState==='connected'&&b.connectionState==='connected');
+ L('up',a.sctp.state,a.sctp.transport.state,a.sctp.transport.iceTransport.role,b.sctp.transport.iceTransport.role,a.sctp.transport.getRemoteCertificates().length);
+ const d=got.chat;
+ c.send('hello');c.send('');c.send(new Uint8Array(3));c.send(new ArrayBuffer(0));c.send('\u20ac\ud83d\ude00');L('buffered',c.bufferedAmount);
+ await until(()=>log.filter(l=>l.startsWith('b< chat message')).length===5);
+ d.binaryType='blob'; c.send(new Blob(['abcd']));
+ await until(()=>log.filter(l=>l.startsWith('b< chat message')).length===6);
+ c.bufferedAmountLowThreshold=10;c.send(new Uint8Array(200000));L('buffered',c.bufferedAmount);await until(()=>c.bufferedAmount===0);
+ await until(()=>log.filter(l=>l.startsWith('b< chat message')).length===7);
+ let e1;try{c.send(new Uint8Array(262145))}catch(e){e1=e.name+' '+e.message}L(e1);
+ d.send('back');await until(()=>log.some(l=>l.startsWith('a> chat message')));
+ const n2=b.createDataChannel('two',{ordered:false});chan('b>',n2);await until(()=>got.two&&n2.readyState==='open');
+ d.close();L('closing',d.readyState);await until(()=>c.readyState==='closed'&&d.readyState==='closed');
+ const st=await a.getStats();const types=new Set([...st.values()].map(s=>s.type));L([...types].sort().join());
+ a.close();L('closed',a.connectionState,got.two.readyState,a.localDescription&&a.localDescription.type);
+ await until(()=>n2.readyState==='closed');await new Promise(r=>setTimeout(r,100));
+ return log})()

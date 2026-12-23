@@ -160,8 +160,8 @@ pub(crate) fn run_stream(
                 Ok(ip) => ServerName::IpAddress(ip.into()),
                 Err(_) => ServerName::try_from(host.to_owned()).map_err(std::io::Error::other)?,
             };
-            let mut tls = ClientConnection::new(Arc::clone(&TLS), name)
-                .map_err(std::io::Error::other)?;
+            let mut tls =
+                ClientConnection::new(Arc::clone(&TLS), name).map_err(std::io::Error::other)?;
             socket.set_read_timeout(Some(CONNECT))?;
             while tls.is_handshaking() {
                 tls.complete_io(&mut socket)?;
@@ -225,7 +225,15 @@ mod tests {
             p("turns:[2001:db8::1]"),
             Some(("2001:db8::1".into(), 5349, Some(RelayProtocol::Tls)))
         );
-        for bad in ["stun:", "http:x", "stun:a:b", "turn:a?transport=x", "stun:a b", "stun:[x]", "turn"] {
+        for bad in [
+            "stun:",
+            "http:x",
+            "stun:a:b",
+            "turn:a?transport=x",
+            "stun:a b",
+            "stun:[x]",
+            "turn",
+        ] {
             assert_eq!(p(bad), None, "{bad}");
         }
         assert!(!ServerUrl::parse("stun:a:25").unwrap().port_allowed());

@@ -1458,6 +1458,10 @@ impl Fetcher for ServiceWorkerFetcher {
     ) -> lumen_common::Result<EventSourceConn> {
         self.inner.clone().event_source(request)
     }
+
+    fn rtc(&self) -> Option<&dyn lumen_common::rtc::RtcService> {
+        self.inner.rtc()
+    }
 }
 
 // ---------------------------------------------------------------------------

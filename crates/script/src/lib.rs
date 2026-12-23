@@ -139,6 +139,7 @@ mod permissions;
 mod precompile;
 mod profile;
 mod shared;
+mod rtc;
 mod socket;
 mod storage;
 mod sw;

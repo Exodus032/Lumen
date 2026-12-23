@@ -282,6 +282,8 @@ pub(crate) struct EsConn {
 pub(crate) struct SocketState {
     pub ws: HashMap<u32, WsConn>,
     pub sources: HashMap<u32, EsConn>,
+    /// WebRTC connections and what waits for their page (`rtc.rs`).
+    pub rtc: crate::rtc::RtcState,
     next_id: u32,
 }
 
@@ -292,7 +294,7 @@ impl SocketState {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ws.is_empty() && self.sources.is_empty()
+        self.ws.is_empty() && self.sources.is_empty() && self.rtc.is_empty()
     }
 
     /// The realm is going away: a polite `away` close, then the senders die
@@ -306,6 +308,7 @@ impl SocketState {
             });
         }
         self.sources.clear();
+        self.rtc = crate::rtc::RtcState::default();
     }
 }
 
