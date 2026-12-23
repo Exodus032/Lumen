@@ -1406,6 +1406,9 @@ fn depth_and_stencil_match() {
     for (i, d) in frame.depth.iter_mut().enumerate() {
         *d = (i % 17) as f32 / 16.0;
     }
+    for (i, s) in frame.stencil.iter_mut().enumerate() {
+        *s = [3, 0x13, 0x43, 1][i % 7 % 4];
+    }
     for round in 0..40 {
         let fs = [CONFETTI_FS, with_depth, sometimes][round % 3];
         let func = funcs[round % 8];
@@ -1435,6 +1438,12 @@ fn depth_and_stencil_match() {
                 face.fail = pick(&ops);
                 face.zfail = pick(&ops);
                 face.zpass = pick(&ops);
+                if round % 5 == 1 {
+                    // As maps clip their tiles: replacing what is equal.
+                    face.func = g::EQUAL;
+                    (face.fail, face.zfail, face.zpass) = (g::KEEP, g::KEEP, g::REPLACE);
+                    face.value_mask = if round % 2 == 0 { 0x0F } else { 0x3F };
+                }
             }
         });
         let (mut old, mut new) = (frame.clone(), frame.clone());
