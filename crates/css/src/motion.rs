@@ -954,6 +954,17 @@ impl Motion {
         }
     }
 
+    /// Cancel the animations that their element's style does not name.
+    pub(crate) fn drop_undeclared(&mut self, styles: &lumen_common::style::StyleMap) {
+        let nodes: Vec<NodeId> = self.anims.keys().copied().collect();
+        for node in nodes {
+            if let Some(style) = styles.get(node) {
+                let named = style.animations.as_deref().unwrap_or(&[]);
+                self.retain_anims(node, |name| named.iter().any(|r| &*r.name == name));
+            }
+        }
+    }
+
     /// `node` names another element from now on.
     pub(crate) fn forget(&mut self, node: NodeId) {
         self.anims.remove(&node);

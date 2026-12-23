@@ -795,8 +795,11 @@ pub(crate) fn run(
     let damage = t.damage;
     if probe.is_none() {
         let mut motion = motion.borrow_mut();
-        if (force_all || tree_changed || t.hidden) && !motion.is_empty() {
-            motion.sweep(doc, styles);
+        if !motion.is_empty() {
+            motion.drop_undeclared(styles);
+            if force_all || tree_changed || t.hidden {
+                motion.sweep(doc, styles);
+            }
         }
         styles.extend_motion(motion.take_events());
         svg_filters.append(&mut t.svg_filters);

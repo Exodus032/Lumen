@@ -827,6 +827,8 @@ impl DocState {
             .services
             .style
             .tick_motion(&input, &mut self.styles, nodes);
+        // (It may be the pass that sees a changed attribute.)
+        self.motion.extend(self.styles.take_motion());
         self.apply_style_damage(damage);
     }
 
