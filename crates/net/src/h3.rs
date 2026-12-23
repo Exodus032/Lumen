@@ -10,18 +10,20 @@
 //! strings are decoded with [`crate::huffman`].
 
 use crate::huffman;
-use crate::quic::{read_varint, write_varint};
+use crate::quic::write_varint;
 
 /// HTTP/3 frame types we care about (RFC 9114 §7.2).
 pub(crate) const FRAME_DATA: u64 = 0x00;
 pub(crate) const FRAME_HEADERS: u64 = 0x01;
 pub(crate) const FRAME_SETTINGS: u64 = 0x04;
-pub(crate) const FRAME_GOAWAY: u64 = 0x07;
 
 /// SETTINGS identifiers (RFC 9114 §7.2.4, RFC 9204 §5).
 pub(crate) const SETTINGS_QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
 pub(crate) const SETTINGS_MAX_FIELD_SECTION_SIZE: u64 = 0x06;
 pub(crate) const SETTINGS_QPACK_BLOCKED_STREAMS: u64 = 0x07;
+
+/// The largest header list we accept, as [`settings_payload`] announces.
+pub(crate) const MAX_FIELD_SECTION: usize = 256 * 1024;
 
 /// The QPACK static table (RFC 9204 Appendix A): 99 `(name, value)` entries.
 pub(crate) static STATIC_TABLE: [(&str, &str); 99] = [
@@ -135,41 +137,6 @@ pub(crate) static STATIC_TABLE: [(&str, &str); 99] = [
     ("x-frame-options", "sameorigin"),
 ];
 
-/// One HTTP/3 frame borrowed from the stream buffer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum H3Frame<'a> {
-    Data(&'a [u8]),
-    Headers(&'a [u8]),
-    Settings(&'a [u8]),
-    GoAway(u64),
-    Other { kind: u64, payload: &'a [u8] },
-}
-
-/// Try to take one complete HTTP/3 frame off the front of `buf`.
-/// Returns the frame and its total encoded length.
-pub(crate) fn read_frame(buf: &[u8]) -> Option<(H3Frame<'_>, usize)> {
-    let mut pos = 0;
-    let kind = read_varint(buf, &mut pos)?;
-    let len = read_varint(buf, &mut pos)? as usize;
-    let start = pos;
-    let end = start.checked_add(len)?;
-    if end > buf.len() {
-        return None;
-    }
-    let payload = &buf[start..end];
-    let frame = match kind {
-        FRAME_DATA => H3Frame::Data(payload),
-        FRAME_HEADERS => H3Frame::Headers(payload),
-        FRAME_SETTINGS => H3Frame::Settings(payload),
-        FRAME_GOAWAY => {
-            let mut p = 0;
-            H3Frame::GoAway(read_varint(payload, &mut p)?)
-        }
-        _ => H3Frame::Other { kind, payload },
-    };
-    Some((frame, end))
-}
-
 /// Encode one HTTP/3 frame (type, length, payload).
 pub(crate) fn write_frame(kind: u64, payload: &[u8], out: &mut Vec<u8>) {
     write_varint(kind, out);
@@ -183,7 +150,7 @@ pub(crate) fn settings_payload() -> Vec<u8> {
     let mut out = Vec::new();
     for (id, value) in [
         (SETTINGS_QPACK_MAX_TABLE_CAPACITY, 65_536),
-        (SETTINGS_MAX_FIELD_SECTION_SIZE, 256 * 1024),
+        (SETTINGS_MAX_FIELD_SECTION_SIZE, MAX_FIELD_SECTION as u64),
         (SETTINGS_QPACK_BLOCKED_STREAMS, 100),
         // Chromium also sends these; they do not force behaviour on us (we
         // never issue extended CONNECT or request HTTP datagrams).
@@ -233,6 +200,8 @@ pub(crate) struct QpackDecoder {
     /// Approximate size of all entries (name + value + 32, RFC 9204 §3.2.1).
     size: usize,
     capacity: usize,
+    /// The capacity we advertised, which `capacity` never exceeds.
+    max_capacity: usize,
 }
 
 /// Result of decoding a field section.
@@ -247,50 +216,50 @@ impl QpackDecoder {
     pub(crate) fn new(capacity: usize) -> QpackDecoder {
         QpackDecoder {
             capacity,
+            max_capacity: capacity,
             ..QpackDecoder::default()
         }
     }
 
     fn max_entries(&self) -> u64 {
-        (self.capacity / 32) as u64
+        (self.max_capacity / 32) as u64
     }
 
     fn entry_size(name: &str, value: &str) -> usize {
         name.len() + value.len() + 32
     }
 
-    fn set_capacity(&mut self, capacity: usize) {
-        self.capacity = capacity;
-        self.evict();
+    fn set_capacity(&mut self, capacity: u64) -> Result<(), ()> {
+        self.capacity = usize::try_from(capacity)
+            .ok()
+            .filter(|c| *c <= self.max_capacity)
+            .ok_or(())?;
+        self.evict(0);
+        Ok(())
     }
 
-    fn evict(&mut self) {
-        while self.size > self.capacity {
-            match self.entries.pop_front() {
-                Some((name, value)) => {
-                    self.size -= Self::entry_size(&name, &value);
-                    self.first_abs += 1;
-                }
-                None => {
-                    self.size = 0;
-                    break;
-                }
-            }
-        }
-    }
-
-    fn insert(&mut self, name: String, value: String) {
-        let size = Self::entry_size(&name, &value);
-        while self.size + size > self.capacity {
-            let Some((old_name, old_value)) = self.entries.pop_front() else {
+    /// Evict the oldest entries until `extra` more bytes fit.
+    fn evict(&mut self, extra: usize) {
+        while self.size + extra > self.capacity {
+            let Some((name, value)) = self.entries.pop_front() else {
                 break;
             };
-            self.size -= Self::entry_size(&old_name, &old_value);
+            self.size -= Self::entry_size(&name, &value);
             self.first_abs += 1;
         }
+    }
+
+    /// An entry larger than the table is an error (RFC 9204 §3.2.2).
+    fn insert(&mut self, name: String, value: String) -> Result<(), ()> {
+        let size = Self::entry_size(&name, &value);
+        if size > self.capacity {
+            return Err(());
+        }
+        self.evict(size);
         self.entries.push_back((name, value));
         self.size += size;
         self.inserts += 1;
+        Ok(())
     }
 
     fn get_abs(&self, abs: u64) -> Option<(&str, &str)> {
@@ -302,7 +271,8 @@ impl QpackDecoder {
             .map(|(n, v)| (n.as_str(), v.as_str()))
     }
 
-    /// Decode a field section that may reference the dynamic table.
+    /// Decode a field section that may reference the dynamic table; one of
+    /// more than [`MAX_FIELD_SECTION`] is an error.
     pub(crate) fn decode(&self, bytes: &[u8]) -> Result<Section, ()> {
         let mut pos = 0;
         let encoded = read_prefixed_int(bytes, &mut pos, 8).ok_or(())?;
@@ -339,6 +309,16 @@ impl QpackDecoder {
         };
 
         let mut fields = Vec::new();
+        let mut size = 0;
+        // Before anything is copied: one byte can name an entry of 64 KiB.
+        let mut fits = |name: &str, value: &str| {
+            size += Self::entry_size(name, value);
+            if size > MAX_FIELD_SECTION {
+                Err(())
+            } else {
+                Ok(())
+            }
+        };
         while pos < bytes.len() {
             let first = bytes[pos];
             if first & 0x80 != 0 {
@@ -346,53 +326,48 @@ impl QpackDecoder {
                 let static_ref = first & 0x40 != 0;
                 let index = read_prefixed_int(bytes, &mut pos, 6).ok_or(())?;
                 let (name, value) = if static_ref {
-                    let (n, v) = STATIC_TABLE.get(index as usize).ok_or(())?;
-                    ((*n).to_owned(), (*v).to_owned())
+                    *STATIC_TABLE.get(index as usize).ok_or(())?
                 } else {
                     let abs = base.checked_sub(index + 1).ok_or(())?;
-                    let (n, v) = self.get_abs(abs).ok_or(())?;
-                    (n.to_owned(), v.to_owned())
+                    self.get_abs(abs).ok_or(())?
                 };
-                fields.push((name, value));
+                fits(name, value)?;
+                fields.push((name.to_owned(), value.to_owned()));
             } else if first & 0xC0 == 0x40 {
                 // Literal Field Line With Name Reference: 01 N T index(4+).
                 let static_ref = first & 0x10 != 0;
                 let index = read_prefixed_int(bytes, &mut pos, 4).ok_or(())?;
                 let name = if static_ref {
-                    STATIC_TABLE.get(index as usize).ok_or(())?.0.to_owned()
+                    STATIC_TABLE.get(index as usize).ok_or(())?.0
                 } else {
                     let abs = base.checked_sub(index + 1).ok_or(())?;
-                    self.get_abs(abs).ok_or(())?.0.to_owned()
+                    self.get_abs(abs).ok_or(())?.0
                 };
-                let value = read_string(bytes, &mut pos).ok_or(())?;
-                fields.push((name, value));
+                let value = read_string(bytes, &mut pos)?.ok_or(())?;
+                fits(name, &value)?;
+                fields.push((name.to_owned(), value));
             } else if first & 0xE0 == 0x20 {
                 // Literal Field Line With Literal Name: 001 N H name-len(3+).
-                let huffman_name = first & 0x08 != 0;
-                let name_len = read_prefixed_int(bytes, &mut pos, 3).ok_or(())? as usize;
-                let raw = read_bytes(bytes, &mut pos, name_len).ok_or(())?;
-                let decoded = if huffman_name {
-                    huffman::decode(raw).ok_or(())?
-                } else {
-                    raw.to_vec()
-                };
-                let name = String::from_utf8_lossy(&decoded).into_owned();
-                let value = read_string(bytes, &mut pos).ok_or(())?;
+                let name = read_coded(bytes, &mut pos, 3, first & 0x08 != 0)?.ok_or(())?;
+                let value = read_string(bytes, &mut pos)?.ok_or(())?;
+                fits(&name, &value)?;
                 fields.push((name, value));
             } else if first & 0xF0 == 0x10 {
                 // Indexed Field Line With Post-Base Index: 0001 index(4+).
                 let index = read_prefixed_int(bytes, &mut pos, 4).ok_or(())?;
                 let abs = base.checked_add(index).ok_or(())?;
-                let (n, v) = self.get_abs(abs).ok_or(())?;
-                fields.push((n.to_owned(), v.to_owned()));
+                let (name, value) = self.get_abs(abs).ok_or(())?;
+                fits(name, value)?;
+                fields.push((name.to_owned(), value.to_owned()));
             } else {
                 // Literal Field Line With Post-Base Name Reference:
                 // 0000 N index(3+).
                 let index = read_prefixed_int(bytes, &mut pos, 3).ok_or(())?;
                 let abs = base.checked_add(index).ok_or(())?;
-                let name = self.get_abs(abs).ok_or(())?.0.to_owned();
-                let value = read_string(bytes, &mut pos).ok_or(())?;
-                fields.push((name, value));
+                let name = self.get_abs(abs).ok_or(())?.0;
+                let value = read_string(bytes, &mut pos)?.ok_or(())?;
+                fits(name, &value)?;
+                fields.push((name.to_owned(), value));
             }
         }
         Ok(Section::Decoded(FieldSection { fields }))
@@ -409,6 +384,10 @@ impl QpackDecoder {
             pos += used;
         }
         buffer.drain(..pos);
+        // No instruction that fits the table is this long.
+        if buffer.len() > 4 * self.max_capacity {
+            return Err(());
+        }
         Ok(())
     }
 
@@ -441,43 +420,29 @@ impl QpackDecoder {
                     None => return Err(()),
                 }
             };
-            let value = match read_string(b, &mut pos) {
+            let value = match read_string(b, &mut pos)? {
                 Some(value) => value,
                 None => return Ok(None),
             };
-            self.insert(name, value);
+            self.insert(name, value)?;
         } else if first & 0x40 != 0 {
             // Insert With Literal Name: 01 H name-len(5+), name, value.
-            let huffman_name = first & 0x20 != 0;
-            let name_len = match read_prefixed_int(b, &mut pos, 5) {
-                Some(len) => len as usize,
+            let name = match read_coded(b, &mut pos, 5, first & 0x20 != 0)? {
+                Some(name) => name,
                 None => return Ok(None),
             };
-            let raw = match read_bytes(b, &mut pos, name_len) {
-                Some(raw) => raw,
-                None => return Ok(None),
-            };
-            let decoded = if huffman_name {
-                match huffman::decode(raw) {
-                    Some(decoded) => decoded,
-                    None => return Ok(None),
-                }
-            } else {
-                raw.to_vec()
-            };
-            let name = String::from_utf8_lossy(&decoded).into_owned();
-            let value = match read_string(b, &mut pos) {
+            let value = match read_string(b, &mut pos)? {
                 Some(value) => value,
                 None => return Ok(None),
             };
-            self.insert(name, value);
+            self.insert(name, value)?;
         } else if first & 0x20 != 0 {
             // Set Dynamic Table Capacity: 001 capacity(5+).
             let capacity = match read_prefixed_int(b, &mut pos, 5) {
                 Some(capacity) => capacity,
                 None => return Ok(None),
             };
-            self.set_capacity(capacity as usize);
+            self.set_capacity(capacity)?;
         } else {
             // Duplicate: 000 index(5+).
             let index = match read_prefixed_int(b, &mut pos, 5) {
@@ -492,7 +457,7 @@ impl QpackDecoder {
                 Some((name, value)) => (name.to_owned(), value.to_owned()),
                 None => return Err(()),
             };
-            self.insert(name, value);
+            self.insert(name, value)?;
         }
         Ok(Some(pos))
     }
@@ -583,17 +548,29 @@ fn write_string(value: &str, out: &mut Vec<u8>) {
     out.extend_from_slice(value.as_bytes());
 }
 
-fn read_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
-    let first = *bytes.get(*pos)?;
-    let huffman_coded = first & 0x80 != 0;
-    let len = read_prefixed_int(bytes, pos, 7)? as usize;
-    let raw = read_bytes(bytes, pos, len)?;
-    let decoded = if huffman_coded {
-        huffman::decode(raw)?
-    } else {
-        raw.to_vec()
+fn read_string(bytes: &[u8], pos: &mut usize) -> Result<Option<String>, ()> {
+    let huffman_coded = bytes.get(*pos).is_some_and(|first| first & 0x80 != 0);
+    read_coded(bytes, pos, 7, huffman_coded)
+}
+
+/// A string whose length has an `n`-bit prefix: `Ok(None)` when it is cut
+/// off, `Err` when it does not decode.
+fn read_coded(
+    bytes: &[u8],
+    pos: &mut usize,
+    n: u8,
+    huffman_coded: bool,
+) -> Result<Option<String>, ()> {
+    let Some(raw) = read_prefixed_int(bytes, pos, n)
+        .and_then(|len| read_bytes(bytes, pos, usize::try_from(len).ok()?))
+    else {
+        return Ok(None);
     };
-    Some(String::from_utf8_lossy(&decoded).into_owned())
+    Ok(Some(if huffman_coded {
+        String::from_utf8_lossy(&huffman::decode(raw).ok_or(())?).into_owned()
+    } else {
+        String::from_utf8_lossy(raw).into_owned()
+    }))
 }
 
 fn read_bytes<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u8]> {
@@ -606,15 +583,10 @@ fn read_bytes<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u
     Some(&bytes[start..end])
 }
 
-/// Encoded size of a frame with this type and payload length (tests).
-#[cfg(test)]
-pub(crate) fn frame_len(kind: u64, payload_len: usize) -> usize {
-    crate::quic::varint_len(kind) + crate::quic::varint_len(payload_len as u64) + payload_len
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quic::read_varint;
 
     fn decode(section: &[u8]) -> FieldSection {
         match QpackDecoder::new(65_536).decode(section).expect("decode") {
@@ -726,23 +698,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn frame_round_trip() {
-        let mut buf = Vec::new();
-        write_frame(FRAME_DATA, b"hello", &mut buf);
-        write_frame(FRAME_HEADERS, b"\x00\x00", &mut buf);
-        write_frame(FRAME_SETTINGS, b"\x01\x00", &mut buf);
-        let (first, used) = read_frame(&buf).unwrap();
-        assert_eq!(first, H3Frame::Data(b"hello"));
-        assert_eq!(used, frame_len(FRAME_DATA, 5));
-        let (second, used2) = read_frame(&buf[used..]).unwrap();
-        assert_eq!(second, H3Frame::Headers(b"\x00\x00"));
-        let (third, _) = read_frame(&buf[used + used2..]).unwrap();
-        assert_eq!(third, H3Frame::Settings(b"\x01\x00"));
-        // An incomplete frame is not consumed.
-        assert_eq!(read_frame(&buf[..3]), None);
-    }
-
     /// Encoder-stream bytes: Insert With Literal Name "x-a" = "1".
     fn insert_x_a() -> Vec<u8> {
         let mut out = vec![0x40 | 3];
@@ -792,6 +747,74 @@ mod tests {
             decoder.decode(&dynamic_section()),
             Ok(Section::Decoded(_))
         ));
+    }
+
+    /// Encoder-stream bytes inserting an entry of `size` table bytes.
+    fn insert_large(size: usize) -> Vec<u8> {
+        let mut out = vec![0x40 | 1, b'n'];
+        write_string(&"v".repeat(size - 33), &mut out);
+        out
+    }
+
+    /// One byte can name a large table entry: the decoded size counts.
+    #[test]
+    fn field_sections_are_limited_by_their_decoded_size() {
+        let mut decoder = QpackDecoder::new(65_536);
+        decoder.feed_encoder(&mut insert_large(60_000)).unwrap();
+        let section = |references: usize| {
+            let mut bytes = vec![0x02, 0x00];
+            bytes.resize(2 + references, 0x80);
+            bytes
+        };
+        assert!(matches!(
+            decoder.decode(&section(4)),
+            Ok(Section::Decoded(section)) if section.fields.len() == 4
+        ));
+        assert!(decoder.decode(&section(5)).is_err());
+    }
+
+    #[test]
+    fn the_table_never_exceeds_the_advertised_capacity() {
+        let capacity = |bytes: u64| {
+            let mut out = Vec::new();
+            write_prefixed_int(0x20, 5, bytes, &mut out);
+            out
+        };
+        let feed = |mut bytes: Vec<u8>| QpackDecoder::new(65_536).feed_encoder(&mut bytes);
+        assert!(feed(capacity(65_536)).is_ok());
+        assert!(feed(capacity(65_537)).is_err());
+        // An entry that does not fit is an error, not a silent insert.
+        assert!(feed(insert_large(65_536)).is_ok());
+        assert!(feed(insert_large(65_537)).is_err());
+        // Duplicates evict what they replace.
+        let mut decoder = QpackDecoder::new(65_536);
+        decoder.feed_encoder(&mut insert_large(60_000)).unwrap();
+        decoder.feed_encoder(&mut vec![0; 1000]).unwrap();
+        assert_eq!((decoder.entries.len(), decoder.size), (1, 60_000));
+        // The required insert count is encoded with the advertised maximum,
+        // whatever the encoder uses of it (RFC 9204 §4.5.1.1).
+        let mut decoder = QpackDecoder::new(65_536);
+        decoder.feed_encoder(&mut capacity(64)).unwrap();
+        for _ in 0..5 {
+            decoder.feed_encoder(&mut insert_x_a()).unwrap();
+        }
+        assert!(matches!(
+            decoder.decode(&[0x06, 0x00, 0x80]),
+            Ok(Section::Decoded(_))
+        ));
+    }
+
+    #[test]
+    fn encoder_streams_with_endless_or_broken_strings_fail() {
+        let mut decoder = QpackDecoder::new(65_536);
+        let mut endless = Vec::new();
+        write_prefixed_int(0x40, 5, 1 << 40, &mut endless);
+        assert!(decoder.feed_encoder(&mut endless.clone()).is_ok());
+        endless.resize(300_000, b'a');
+        assert!(decoder.feed_encoder(&mut endless).is_err());
+        // 32 one bits are not Huffman code.
+        let mut broken = vec![0x40 | 0x20 | 4, 0xff, 0xff, 0xff, 0xff, 0];
+        assert!(decoder.feed_encoder(&mut broken).is_err());
     }
 
     #[test]

@@ -303,8 +303,7 @@ fn zstd_raw(data: &[u8]) -> Vec<u8> {
 }
 
 /// Every coding of Chrome's `Accept-Encoding` (`gzip, deflate, br, zstd`)
-/// is decoded on HTTP/1.1: ureq decodes gzip and br, the fetcher deflate
-/// and zstd.
+/// is decoded on HTTP/1.1.
 #[test]
 fn every_advertised_content_coding_is_decoded() {
     let text = b"Hello, compressed world! Hello, compressed world!";
@@ -990,6 +989,103 @@ fn put_delete_patch_options_reach_the_server() {
             String::from_utf8_lossy(&body.unwrap_or_default())
         );
         assert_eq!(res.body, expected.as_bytes(), "{name}");
+    }
+}
+
+/// A frame of another site (`localhost`) in a page of the server's.
+fn foreign_frame(server: &Server) -> Client {
+    let page = server.url("/page");
+    let mut frame = page.clone();
+    frame.set_host(Some("localhost")).unwrap();
+    Client {
+        top_level: page,
+        ..Client::top(frame)
+    }
+}
+
+/// A page and a frame of another site in it share no cache entries: neither
+/// reads what the other's cookies produced, nor chooses what it gets. The
+/// site's own pages share them.
+#[test]
+fn cache_entries_belong_to_the_site_that_asks() {
+    let server = Server::start(|req| match req.path.as_str() {
+        "/login" => reply(200, &[("Set-Cookie", "sid=1; SameSite=Lax; Path=/")], b""),
+        _ => reply(
+            200,
+            &[("Cache-Control", "private, max-age=600")],
+            req.header("cookie").unwrap_or("nobody").as_bytes(),
+        ),
+    });
+    let fetcher = NetFetcher::new();
+    fetcher.fetch(&get(server.url("/login"))).unwrap();
+    let load = |client: &Client, path: &str| {
+        let request = Request::from_client(server.url(path), Destination::Script, client);
+        String::from_utf8(fetcher.fetch(&request).unwrap().body).unwrap()
+    };
+    let page = Client::top(server.url("/page"));
+    let frame = foreign_frame(&server);
+
+    assert_eq!(load(&page, "/me.js"), "sid=1");
+    assert_eq!(load(&frame, "/me.js"), "nobody");
+    assert_eq!(load(&frame, "/lib.js"), "nobody");
+    assert_eq!(load(&page, "/lib.js"), "sid=1");
+
+    // From now on both are cached for both, also for the site's other pages
+    // and a frame of its own.
+    let other_page = Client::top(server.url("/other"));
+    let own_frame = Client {
+        top_level: server.url("/page"),
+        ..Client::top(server.url("/frame"))
+    };
+    for client in [&page, &frame, &other_page, &own_frame] {
+        load(client, "/me.js");
+        load(client, "/lib.js");
+    }
+    assert_eq!((server.hits("/me.js"), server.hits("/lib.js")), (2, 2));
+}
+
+#[test]
+fn responses_to_authorized_requests_are_not_cached() {
+    let server = Server::start(|req| {
+        reply(
+            200,
+            &[("Cache-Control", "max-age=600")],
+            req.header("authorization").unwrap_or("nobody").as_bytes(),
+        )
+    });
+    let fetcher = NetFetcher::new();
+    let mut authorized = get(server.url("/api"));
+    authorized.headers = vec![("Authorization".into(), "secret".into())];
+    assert_eq!(fetcher.fetch(&authorized).unwrap().body, b"secret");
+    let plain = get(server.url("/api"));
+    assert_eq!(fetcher.fetch(&plain).unwrap().body, b"nobody");
+    assert_eq!(fetcher.fetch(&authorized).unwrap().body, b"secret");
+    assert_eq!(server.hits("/api"), 3);
+}
+
+/// The largest `max-age` there is (it overflowed) is only a long one.
+#[test]
+fn a_huge_max_age_is_cached() {
+    let server = Server::start(|_| {
+        let header = [("Cache-Control", "max-age=18446744073709551615")];
+        reply(200, &header, b"v")
+    });
+    let fetcher = NetFetcher::new();
+    for _ in 0..2 {
+        assert_eq!(fetcher.fetch(&get(server.url("/"))).unwrap().body, b"v");
+    }
+    assert_eq!(server.hits("/"), 1);
+}
+
+#[test]
+fn bad_ports_are_not_fetched() {
+    let fetcher = NetFetcher::new();
+    for port in [25, 6667] {
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        assert!(matches!(
+            fetcher.fetch(&get(url)),
+            Err(lumen_common::Error::Blocked(_))
+        ));
     }
 }
 
