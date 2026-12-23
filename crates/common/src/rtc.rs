@@ -7,9 +7,11 @@
 //! run on a thread that starts when a description is applied; what happens
 //! there arrives as [`Event`]s.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::msg::TabId;
 use crate::tracks::Track;
 
 /// Direction of a transceiver or media section.
@@ -414,4 +416,40 @@ pub trait RtcService: Send + Sync {
 
     /// A new ECDSA P-256 certificate (`RTCPeerConnection.generateCertificate`).
     fn generate_certificate(&self, lifetime: Duration) -> Arc<dyn Certificate>;
+}
+
+// --- tabs in use --------------------------------------------------------------
+
+/// Connected peers by tab: such a tab is not discarded in the background.
+fn connected() -> MutexGuard<'static, HashMap<TabId, u32>> {
+    static CONNECTED: LazyLock<Mutex<HashMap<TabId, u32>>> = LazyLock::new(Mutex::default);
+    CONNECTED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Is `tab` connected to a peer?
+pub fn in_use(tab: TabId) -> bool {
+    connected().contains_key(&tab)
+}
+
+/// A connection of a tab, until dropped.
+#[derive(Debug)]
+pub struct InUse(TabId);
+
+impl InUse {
+    pub fn new(tab: TabId) -> InUse {
+        *connected().entry(tab).or_default() += 1;
+        InUse(tab)
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        let mut all = connected();
+        if let Some(n) = all.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                all.remove(&self.0);
+            }
+        }
+    }
 }

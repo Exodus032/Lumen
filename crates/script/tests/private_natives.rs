@@ -13,7 +13,7 @@ use support::*;
 /// native object of a document or worker realm, and each chunk's natives.
 const MARKERS: &str = "loadChunk chunk __initN bitmapFromPixels texData createMse checkedAmong \
      readClipboard wavShape sheetOwners portPair sendBinary asciiCompare numResolved \
-     memoryGeneration registrations swInfo importScript doctypeIds rejects";
+     memoryGeneration registrations swInfo importScript doctypeIds rejects dropCertificate";
 
 /// Every member name platform scripts use on a capitalised (private) object:
 /// a page accessor on `Object.prototype` for such a name would see that
@@ -138,7 +138,7 @@ fn spy() -> String {
 const TOUCH_DOCUMENT: &str = "\
     const chunks = 'ReadableStream AudioParam caches URL MutationObserver customElements Intl \
       ImageData WebAssembly Range Worker DOMRect MediaError RadioNodeList PermissionStatus CSS \
-      SVGRect XPathResult trustedTypes URLPattern Touch SVGAngle indexedDB WebSocket WebGLRenderingContext ServiceWorker'.split(/ +/); \
+      SVGRect XPathResult trustedTypes URLPattern Touch SVGAngle indexedDB WebSocket WebGLRenderingContext ServiceWorker RTCPeerConnection'.split(/ +/); \
     globalThis.kinds = ''; \
     for (let i = 0; i < chunks.length; i++) kinds += typeof globalThis[chunks[i]] + ' '; \
     document.queryCommandSupported('copy'); \
@@ -152,6 +152,9 @@ const TOUCH_DOCUMENT: &str = "\
     localStorage.setItem('a', '1'); (12.5).toLocaleString(); new Date(0).toLocaleDateString(); \
     new MessageChannel().port1.postMessage({ a: [1] }); structuredClone({ a: new Map([[1, 2]]) }); \
     try { new WebSocket('wss://example.com/x'); } catch (_) {} \
+    try { const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:x' }] }); pc.createDataChannel('x'); \
+      pc.addTransceiver('audio'); pc.setLocalDescription(); pc.getStats(); } catch (_) {} \
+    RTCPeerConnection.generateCertificate({ name: 'ECDSA', namedCurve: 'P-256' }).catch(() => {}); RTCRtpSender.getCapabilities('audio'); \
     document.createElement('video').canPlayType('video/mp4'); \
     try { new AudioContext(); } catch (_) {} \
     fetch('/none').catch(() => {}); new Blob(['x']).text(); crypto.getRandomValues(new Uint8Array(4)); \

@@ -5,16 +5,18 @@
 //!
 //! [`Fetcher::rtc`]: lumen_common::net::Fetcher::rtc
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use lumen_common::msg::TabId;
 use lumen_common::permissions::{PermissionName, PermissionState};
 use lumen_common::rtc::{
     Certificate, ChannelInit, CodecInfo, Configuration, Direction, Encoding, Event, IceServer,
-    MediaKind, Peer, RtcError, SdpKind, Shown, Stat, StatValue, Transceiver, TransceiverInit,
-    Which,
+    InUse, MediaKind, Peer, RtcError, SdpKind, Shown, Stat, StatValue, Transceiver,
+    TransceiverInit, Which,
 };
 use rquickjs::prelude::Rest;
 use rquickjs::{Array, ArrayBuffer, Ctx, Exception, Function, IntoJs, Object, Result, Value};
@@ -35,7 +37,9 @@ pub(crate) struct RtcState {
     /// The connection whose turn it is, so that a busy one cannot starve
     /// the others.
     turn: u32,
-    queue: VecDeque<(u32, Event)>,
+    /// Connections with a peer, which keep the tab from being discarded.
+    in_use: BTreeMap<u32, InUse>,
+    tab: Option<TabId>,
 }
 
 type Call<'js> = (&'static str, Result<Vec<Value<'js>>>);
@@ -51,22 +55,23 @@ impl RtcState {
             self.tasks -= 1;
             return Some(("rtcTask", Ok(Vec::new())));
         }
-        if self.queue.is_empty() {
-            let after: Vec<u32> = self
-                .peers
-                .range(self.turn + 1..)
-                .chain(self.peers.range(..=self.turn))
-                .map(|(id, _)| *id)
-                .collect();
-            for id in after {
-                if let Some(event) = self.peers.get_mut(&id).and_then(|p| p.next_event()) {
-                    self.turn = id;
-                    self.queue.push_back((id, event));
-                    break;
-                }
+        let mut next = |range: (Bound<u32>, Bound<u32>)| {
+            self.peers
+                .range_mut(range)
+                .find_map(|(id, p)| Some((*id, p.next_event()?)))
+        };
+        let (id, event) = next((Bound::Excluded(self.turn), Bound::Unbounded))
+            .or_else(|| next((Bound::Unbounded, Bound::Included(self.turn))))?;
+        self.turn = id;
+        match (&event, self.tab) {
+            (Event::Connection("connected"), Some(tab)) => {
+                self.in_use.entry(id).or_insert_with(|| InUse::new(tab));
             }
+            (Event::Connection("failed" | "closed"), _) => {
+                self.in_use.remove(&id);
+            }
+            _ => {}
         }
-        let (id, event) = self.queue.pop_front()?;
         Some(("rtcEvent", event_args(ctx, id, event)))
     }
 }
@@ -230,8 +235,10 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         let Some(service) = sh.services.fetcher.rtc() else {
             return 0;
         };
+        let tab = sh.host.borrow().tab();
         let mut sockets = sh.sockets.borrow_mut();
         let state = &mut sockets.rtc;
+        state.tab = tab;
         if state.peers.len() >= MAX_PEERS {
             return -1;
         }
@@ -247,7 +254,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     def!("release", |sh, id: u32| {
         let mut sockets = sh.sockets.borrow_mut();
         sockets.rtc.peers.remove(&id);
-        sockets.rtc.queue.retain(|(of, _)| *of != id);
+        sockets.rtc.in_use.remove(&id);
     });
     def!("configure", |sh,
                        id: u32,

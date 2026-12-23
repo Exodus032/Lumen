@@ -146,8 +146,8 @@ fn transceivers_negotiate_like_chrome() {
     let lines = |log: &str| -> Vec<String> {
         let muted = |l: &str| {
             ["live", "ended"].iter().fold(l.to_owned(), |l, state| {
-                l.replace(&format!("/true/{state}/"), &format!("/{state}/"))
-                    .replace(&format!("/false/{state}/"), &format!("/{state}/"))
+                l.replace(&format!("/true/{state}/"), &format!("/_/{state}/"))
+                    .replace(&format!("/false/{state}/"), &format!("/_/{state}/"))
             })
         };
         log.lines().filter(skip).map(muted).collect()

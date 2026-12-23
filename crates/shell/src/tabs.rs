@@ -24,6 +24,7 @@ use lumen_common::msg::{
     Frame, InputEvent, KeyEvent, LoadKind, PostData, TabId, TabMemory, TabSpawner, TextInputState,
 };
 use lumen_common::net::{Destination, Initiator, is_internal_page};
+use lumen_common::rtc;
 use lumen_common::script::PostedMessage;
 use lumen_common::security::Sandbox;
 use lumen_common::style::{ColorScheme, Cursor};
@@ -1496,7 +1497,7 @@ impl TabManager {
                 } else {
                     t.hidden_since
                 },
-                audible: t.audible || capture_use::of(t.id).any(),
+                audible: t.audible || capture_use::of(t.id).any() || rtc::in_use(t.id),
             })
             .collect()
     }
