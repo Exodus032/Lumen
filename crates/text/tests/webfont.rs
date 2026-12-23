@@ -266,7 +266,10 @@ fn variable_faces_take_sizes_and_settings() {
         let g = text.shape("a", &d).glyphs[0];
         let image = text.rasterize_glyph(&GlyphKey::new(g.font, g.glyph_id, size, 0));
         // The box of `a` is its advance less 0.05 em on each side.
-        (g.x_advance, image.expect("an image").width as f32 + 0.1 * size)
+        (
+            g.x_advance,
+            image.expect("an image").width as f32 + 0.1 * size,
+        )
     };
     for (settings, advance) in [
         (None, 24.0),
