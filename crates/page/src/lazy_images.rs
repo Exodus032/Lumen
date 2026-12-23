@@ -26,6 +26,11 @@ pub(crate) struct LazyImages {
 }
 
 impl LazyImages {
+    /// Boxes moved: look at all of them again.
+    pub(crate) fn moved(&mut self) {
+        self.seen = None;
+    }
+
     pub(crate) fn forget(&mut self, node: NodeId) {
         self.waiting.remove(&node);
         self.near.remove(&node);
@@ -72,7 +77,12 @@ impl DocState {
         if lazy.seen == Some(key) {
             return false;
         }
-        let near = self.near_viewport(scroll.y - MARGIN, scroll.y + size.height + MARGIN);
+        let near = self.near_images(&Rect::new(
+            scroll.x - MARGIN,
+            scroll.y - MARGIN,
+            size.width + 2.0 * MARGIN,
+            size.height + 2.0 * MARGIN,
+        ));
         for img in &near {
             self.lazy_images.waiting.remove(img);
         }
@@ -83,28 +93,27 @@ impl DocState {
         any
     }
 
-    /// The waiting images between `top` and `bottom` (document px). What a
-    /// transform, an inner scroller or a fixed or sticky position may move
-    /// into view counts as a whole.
-    fn near_viewport(&self, top: f32, bottom: f32) -> Vec<NodeId> {
+    /// The waiting images painted in or at `area` (document px).
+    /// What a fixed or sticky position keeps in view counts as a whole.
+    fn near_images(&self, area: &Rect) -> Vec<NodeId> {
         let waiting = &self.lazy_images.waiting;
-        let within = |r: &Rect| r.y <= bottom && r.max_y() >= top;
+        // (An image is empty until it is in.)
+        let within = |r: &Rect| {
+            r.y <= area.max_y()
+                && r.max_y() >= area.y
+                && r.x <= area.max_x()
+                && r.max_x() >= area.x
+        };
         let mut near = Vec::new();
         let mut whole = 0;
         for (i, f) in self.layout.fragments.iter().enumerate() {
             if let Some(node) = f.node
                 && waiting.contains(&node)
-                && (i < whole || within(&f.rect))
+                && (i < whole || within(&self.layout.painted_rect_in(i, &self.geometry)))
             {
                 near.push(node);
             }
-            let s = &f.style;
-            let moves = matches!(s.position, Position::Fixed | Position::Sticky)
-                || (s.transform.is_some()
-                    || s.transform_matrix.is_some()
-                    || self.layout.is_scroll_container(i))
-                    && within(&f.rect);
-            if i >= whole && moves {
+            if i >= whole && matches!(f.style.position, Position::Fixed | Position::Sticky) {
                 whole = self.layout.subtree_end(i);
             }
         }

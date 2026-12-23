@@ -1162,6 +1162,7 @@ impl DocState {
     /// geometry is recomputed on the next query.
     pub(crate) fn geometry_changed(&mut self) {
         self.geometry = GeometryTables::default();
+        self.lazy_images.moved();
         self.motion_plan.stale = true;
     }
 
