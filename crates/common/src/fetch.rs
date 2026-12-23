@@ -39,7 +39,7 @@ pub fn check_local(initiator: &Initiator, url: &Url, destination: Destination) -
         "blob" => match initiator {
             Initiator::Origin(origin) => {
                 let owner = url.origin();
-                owner == *origin || !(owner.is_tuple() || origin.is_tuple())
+                *origin == owner || !(owner.is_tuple() || origin.is_tuple())
             }
             Initiator::Browser | Initiator::LocalFile => true,
         },
@@ -194,6 +194,7 @@ impl<'a> Walk<'a> {
             origin_tainted: false,
             redirects: 0,
         };
+        request.check_policies()?;
         walk.enter()?;
         Ok(walk)
     }
@@ -319,7 +320,7 @@ impl<'a> Walk<'a> {
         }
         // Referrer policy `strict-origin-when-cross-origin`.
         let downgrade = matches!(&self.request.initiator,
-            Initiator::Origin(url::Origin::Tuple(scheme, ..)) if scheme == "https")
+            Initiator::Origin(source) if matches!(&source.origin, url::Origin::Tuple(scheme, ..) if scheme == "https"))
             && self.url.scheme() != "https";
         Some(if downgrade {
             "null".to_owned()
@@ -458,6 +459,11 @@ impl<'a> Walk<'a> {
         }
         self.redirects += 1;
         let mut next = self.url.join(location)?;
+        for check in &self.request.checks {
+            if let Some(secure) = check.csp.upgraded(&next) {
+                next = secure;
+            }
+        }
         // §10.5: web content must not reach `about:`/`file:` (or any other
         // local scheme) through a server redirect.
         if !matches!(next.scheme(), "http" | "https") {
@@ -486,6 +492,7 @@ impl<'a> Walk<'a> {
             self.crossed_origin = true;
             self.origin_tainted |= !self.request.initiator.same_origin(&self.url);
         }
+        self.request.check_hop(&next, Some(&self.request.url))?;
         self.url = next;
         self.enter()?;
         Ok(true)

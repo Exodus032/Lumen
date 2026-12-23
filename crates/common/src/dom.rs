@@ -54,9 +54,11 @@
 //! every flat-tree helper then equals its light-tree counterpart.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Url;
+use crate::csp::{Csp, Directive, FetchCheck, Inline, is_handler_attribute};
 use crate::forms::ControlState;
 
 pub mod xml;
@@ -185,9 +187,13 @@ impl ElementState {
     /// The element has custom states (`:state(x)`); logged as changed for
     /// every change of the set ([`Document::set_custom_states`]).
     pub const CUSTOM_STATES: ElementState = ElementState(1 << 21);
+    /// The document's content security policy refused the `style`
+    /// attribute: it stays readable but declares nothing (no
+    /// pseudo-class; see [`ElementData::inline_style`]).
+    pub const STYLE_REFUSED: ElementState = ElementState(1 << 22);
 
     /// Number of flag bits (per-bit tables are this long).
-    pub const COUNT: usize = 22;
+    pub const COUNT: usize = 23;
 
     pub const fn bits(self) -> u32 {
         self.0
@@ -278,6 +284,12 @@ impl ElementData {
                 value,
             }),
         }
+    }
+
+    /// The `style` attribute, unless a content security policy refused it.
+    pub fn inline_style(&self) -> Option<&str> {
+        self.attr("style")
+            .filter(|_| !self.state.contains(ElementState::STYLE_REFUSED))
     }
 
     /// The `id` attribute.
@@ -521,8 +533,11 @@ pub struct Document {
     /// loaded; `None` for others (`DOMParser`, tests), which are of their
     /// URL's origin. Read the origin through [`Self::origin`].
     pub security: Option<Box<crate::security::DocSecurity>>,
-    /// `Content-Security-Policy` response header values.
-    pub csp: Vec<String>,
+    /// Its content security policies, if it has any: from the response, its
+    /// `<meta>`s ([`Self::declare_meta_policy`]) or its creator.
+    pub csp: Option<Arc<Csp>>,
+    /// The HTTP status of its response (0: none).
+    pub status: u16,
     pub quirks_mode: QuirksMode,
     /// Web fonts registered for this document with
     /// `TextSystem::register_web_font`; the page sets a fresh
@@ -559,6 +574,9 @@ pub struct Document {
     /// of its own, not connected to the document.
     template_contents: HashMap<NodeId, NodeId>,
     template_hosts: HashMap<NodeId, NodeId>,
+    /// `nonce` where it differs from the attribute (set by script, or
+    /// hidden: see [`Self::hide_nonce`]).
+    nonces: HashMap<NodeId, String>,
     /// XML-only node facts (see [`xml`]); `None` on ordinary pages.
     xml: Option<Box<xml::XmlTables>>,
     /// See [`Self::tree_version`].
@@ -576,7 +594,8 @@ impl Document {
             url,
             fallback_base: None,
             security: None,
-            csp: Vec::new(),
+            csp: None,
+            status: 0,
             quirks_mode: QuirksMode::NoQuirks,
             font_scope: crate::text::FontScope::NONE,
             pointer_focus: false,
@@ -593,6 +612,7 @@ impl Document {
             shadow_roots: HashMap::new(),
             template_contents: HashMap::new(),
             template_hosts: HashMap::new(),
+            nonces: HashMap::new(),
             xml: None,
             // Distinct ranges, so a version never matches another document's.
             tree_version: NEXT_VERSIONS.fetch_add(1 << 40, Ordering::Relaxed),
@@ -600,18 +620,183 @@ impl Document {
         }
     }
 
-    /// The document's content security policies: its response's headers and
-    /// the `<meta http-equiv>` elements in its head.
-    pub fn csp_policies(&self) -> impl Iterator<Item = &str> {
-        let metas = self.head().into_iter().flat_map(|h| self.children(h));
-        let metas = metas.filter_map(|n| {
-            let e = self.element(n).filter(|e| e.is("meta"))?;
-            e.attr("http-equiv")?
-                .trim()
-                .eq_ignore_ascii_case("content-security-policy")
-                .then(|| e.attr("content"))?
-        });
-        self.csp.iter().map(String::as_str).chain(metas)
+    /// Put the policies of the `<meta http-equiv>`s the parser put into the
+    /// head in force.
+    pub fn declare_meta_policies(&mut self) {
+        let Some(head) = self.head() else { return };
+        let metas: Vec<NodeId> = self
+            .descendants(head)
+            .filter(|&n| self.meta_policy(n).is_some())
+            .collect();
+        for meta in metas {
+            self.declare_meta_policy(meta, true);
+        }
+    }
+
+    /// Ask the policies about the inline styles and event handlers of the
+    /// elements the parser just made at and below `roots`, and hide their
+    /// nonces. (Scripts and `<style>`s are asked about when they are used,
+    /// handlers again when they are compiled.) `context`: script had the
+    /// markup parsed as the content of this element.
+    pub fn vet_parsed(&mut self, roots: &[NodeId], context: Option<NodeId>) {
+        let Some(csp) = self.csp.clone() else { return };
+        let of = |tag: &str| {
+            context
+                .and_then(|c| self.element(c))
+                .is_some_and(|e| e.is(tag))
+        };
+        let inert = of("template") || context.is_some_and(|c| self.is_inert(c));
+        // (`DOMParser` fills the root element of a new document, which has no
+        // policies.)
+        if inert && of("html") {
+            return;
+        }
+        let nodes: Vec<NodeId> = roots
+            .iter()
+            .flat_map(|&r| std::iter::once(r).chain(self.shadow_including_descendants(r)))
+            .collect();
+        for id in nodes {
+            let Some(e) = self.element(id) else { continue };
+            let mut refused = false;
+            for a in &e.attrs {
+                if a.name == "style" {
+                    refused = !csp.allows_inline(
+                        Inline::StyleAttribute,
+                        &a.value,
+                        "",
+                        Some(id),
+                        self.url.as_str(),
+                    );
+                } else if !inert && a.name.starts_with("on") && is_handler_attribute(&a.name) {
+                    let file = context.map_or("", |_| self.url.as_str());
+                    csp.allows_inline(Inline::Handler, &a.value, "", Some(id), file);
+                }
+            }
+            if refused {
+                self.set_element_state(id, ElementState::STYLE_REFUSED, true);
+            }
+            if csp.hides_nonces() {
+                self.hide_nonce(id);
+            }
+        }
+    }
+
+    /// Element `id` is in the content of a template or in a document script
+    /// made, where no event handler ever runs.
+    pub fn is_inert(&self, id: NodeId) -> bool {
+        let root = self.ancestors(id).last().unwrap_or(id);
+        self.template_host(root).is_some() || self.element(root).is_some_and(|e| e.has_attr("#doc"))
+    }
+
+    /// Report the document's `<base>` if the policies refuse it
+    /// ([`Self::base_url`] ignores it then).
+    pub fn vet_base(&self) {
+        if let Some(csp) = &self.csp
+            && self.has_base
+            && let Some(base) = self.declared_base()
+        {
+            let mut check = FetchCheck::new(csp.clone(), Directive::BaseUri);
+            check.source.0 = self.url.to_string();
+            check.allows(&base, None);
+        }
+    }
+
+    /// The URL of the first `<base href>`.
+    fn declared_base(&self) -> Option<Url> {
+        let href = self
+            .elements_by_tag("base")
+            .find_map(|id| self.element(id)?.attr("href"))?;
+        let fallback = self.fallback_base.as_ref().unwrap_or(&self.url);
+        fallback.join(href.trim()).ok()
+    }
+
+    /// `(content, report-only)` of a `<meta>` with a policy.
+    fn meta_policy(&self, id: NodeId) -> Option<(&str, bool)> {
+        let e = self.element(id).filter(|e| e.is("meta"))?;
+        let kind = e.attr("http-equiv")?.trim();
+        let report_only = kind.eq_ignore_ascii_case("content-security-policy-report-only");
+        if !report_only && !kind.eq_ignore_ascii_case("content-security-policy") {
+            return None;
+        }
+        Some((e.attr("content")?.trim(), report_only))
+    }
+
+    /// Put the policy of the connected element `id` in force if it is a
+    /// `<meta http-equiv=content-security-policy>` in the head; whether it
+    /// was a new one. `parsed`: the parser inserted it, what comes before it
+    /// is not subject to it.
+    pub fn declare_meta_policy(&mut self, id: NodeId, parsed: bool) -> bool {
+        let Some((content, report_only)) = self
+            .meta_policy(id)
+            .filter(|(content, _)| !content.is_empty())
+        else {
+            return false;
+        };
+        let content = content.to_owned();
+        let head = self.head();
+        let in_head = self.ancestors(id).any(|a| Some(a) == head);
+        let csp = self
+            .csp
+            .get_or_insert_with(|| Arc::new(Csp::of_document(&self.url, self.status)));
+        if report_only {
+            csp.note_meta(&content, format!("The report-only Content Security Policy '{content}' was delivered via a <meta> element, which is disallowed. The policy has been ignored."));
+            return false;
+        }
+        if !in_head {
+            csp.note_meta(&content, format!("The Content Security Policy '{content}' was delivered via a <meta> element outside the document's <head>, which is disallowed. The policy has been ignored."));
+            return false;
+        }
+        let since = if parsed { id } else { NodeId::ROOT };
+        // (`'self'` of a document without an address is its creator.)
+        let own = self
+            .fallback_base
+            .as_ref()
+            .filter(|_| self.url.scheme() == "about")
+            .unwrap_or(&self.url);
+        csp.add_meta(&content, own, since)
+    }
+
+    /// The nonce of element `id` (`""`: none).
+    pub fn nonce(&self, id: NodeId) -> &str {
+        match self.nonces.get(&id) {
+            Some(nonce) => nonce,
+            None => self.element(id).and_then(|e| e.attr("nonce")).unwrap_or(""),
+        }
+    }
+
+    /// [`Self::nonce`] as a policy may use it: not of a tag that swallowed
+    /// the start of another one (`<script src=evil a="<script nonce=…>`).
+    pub fn usable_nonce(&self, id: NodeId) -> &str {
+        let nonce = self.nonce(id);
+        let dangling = |s: &str| {
+            s.contains('<') && {
+                let s = s.to_ascii_lowercase();
+                s.contains("<script") || s.contains("<style")
+            }
+        };
+        let swallowed = !nonce.is_empty()
+            && self.element(id).is_some_and(|e| {
+                e.attrs
+                    .iter()
+                    .any(|a| dangling(&a.name) || dangling(&a.value))
+            });
+        if swallowed { "" } else { nonce }
+    }
+
+    /// `element.nonce = nonce`: the attribute does not follow.
+    pub fn set_nonce(&mut self, id: NodeId, nonce: String) {
+        self.nonces.insert(id, nonce);
+    }
+
+    /// Empty the `nonce` attribute of an element that becomes connected
+    /// (HTML "nonce-containing elements": selectors must not read it).
+    pub fn hide_nonce(&mut self, id: NodeId) {
+        let nonce = self.element(id).and_then(|e| e.attr("nonce"));
+        let Some(nonce) = nonce.filter(|n| !n.is_empty()).map(str::to_owned) else {
+            return;
+        };
+        self.set_attribute(id, "nonce", "");
+        self.nonces.insert(id, nonce);
     }
 
     /// The restrictions of the sandboxed frame it is in.
@@ -803,12 +988,15 @@ impl Document {
     fn copy_node(&mut self, id: NodeId) -> NodeId {
         let data = match &self.node(id).data {
             NodeData::Element(e) => NodeData::Element(ElementData {
-                state: Default::default(),
+                state: ElementState(e.state.0 & ElementState::STYLE_REFUSED.0),
                 ..e.clone()
             }),
             other => other.clone(),
         };
         let copy = self.create_node(data);
+        if let Some(nonce) = self.nonces.get(&id).cloned() {
+            self.nonces.insert(copy, nonce);
+        }
         self.copy_xml_node(id, copy);
         copy
     }
@@ -1019,6 +1207,9 @@ impl Document {
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: impl Into<String>) {
         let tracking = self.changes.is_some();
         let value = value.into();
+        if name == "nonce" {
+            self.nonces.remove(&id);
+        }
         if let Some(e) = self.nodes[id.index()].as_element_mut() {
             let old = tracked_old_value(tracking, e, name);
             let was_value_mode = input_type_change(e, name);
@@ -1126,6 +1317,7 @@ impl Document {
                 }
             }
             self.controls.remove(&n);
+            self.nonces.remove(&n);
             self.top_layer.retain(|e| e.node != n);
             if let Some(x) = &mut self.xml {
                 x.forget(n);
@@ -1463,9 +1655,8 @@ impl Document {
         if !self.has_base {
             return fallback.clone();
         }
-        self.elements_by_tag("base")
-            .find_map(|id| self.element(id)?.attr("href"))
-            .and_then(|href| fallback.join(href.trim()).ok())
+        self.declared_base()
+            .filter(|base| self.csp.as_ref().is_none_or(|csp| csp.allows_base(base)))
             .unwrap_or_else(|| fallback.clone())
     }
 

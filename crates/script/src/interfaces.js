@@ -192,10 +192,12 @@ I.fixLengths(XPathExpression.prototype, 'evaluate:1');
 {
 // Trusted Types. The brand of the values, the CSP and the `eval` check are
 // native (`trusted.rs`). Where the document's CSP requires trusted types,
-// `enforce` puts a check before each injection sink.
+// `enforce` puts a check before each injection sink. (Workers use the first
+// part.)
 const { I, N } = this;
 const { KEY, ID, NS, wrap, getters, defineProps } = I;
 const G = globalThis;
+//# part trustedtypes
 const T = N.trusted();
 const HTML = 1, SCRIPT = 2, URL = 3;
 const NAMES = [, 'TrustedHTML', 'TrustedScript', 'TrustedScriptURL'];
@@ -249,7 +251,7 @@ tag(TrustedTypePolicy, 'TrustedTypePolicy');
 const created = new Set();
 let defaultPolicy = null, emptyHTML, emptyScript;
 const HTML_SINKS = ['innerHTML', 'outerHTML'];
-const isHandler = name => name.startsWith('on') && (name in I.HTMLElement.prototype || name in G);
+const isHandler = name => name.startsWith('on') && ((I.HTMLElement && name in I.HTMLElement.prototype) || name in G);
 // The kind an attribute of an element needs, 0 for none.
 function attributeKind(local, attr, uri, attrUri) {
   if (!attrUri && isHandler(attr)) return SCRIPT;
@@ -287,7 +289,7 @@ class TrustedTypePolicyFactory {
     }
     const exists = created.has(name);
     const [reason, csp] = T.rejects(name, exists);
-    if (reason) violation('trusted-types', 'trusted-types-policy', name, csp, null);
+    if (reason) N.trustedViolation(csp, 'policy', name.slice(0, 40), name, null);
     if (reason === 'disallowed') throw new TypeError(on + `Policy "${name}" disallowed.`);
     if (reason || (exists && name === 'default')) throw new TypeError(on + `Policy with name "${name}" already exists.`);
     created.add(name);
@@ -313,16 +315,8 @@ getters(TrustedTypePolicyFactory.prototype, {
 });
 tag(TrustedTypePolicyFactory, 'TrustedTypePolicyFactory');
 const trustedTypes = Object.create(TrustedTypePolicyFactory.prototype);
-I.loadChunk('util');
-I.fixLengths(TrustedTypePolicyFactory.prototype, 'createPolicy:1');
 
 // --- enforcement ------------------------------------------------------------
-const later = G.setTimeout;
-function violation(directive, blockedURI, sample, originalPolicy, el) {
-  const target = el && el.isConnected ? el : I.document;
-  const init = { bubbles: true, composed: true, documentURI: I.document.URL, referrer: I.document.referrer, blockedURI, violatedDirective: directive, effectiveDirective: directive, originalPolicy, disposition: 'enforce', statusCode: 200, sample };
-  later(() => I.dispatch(target, new G.SecurityPolicyViolationEvent('securitypolicyviolation', init)), 0);
-}
 const required = T.required();
 // `text` through the default policy: the approved text, or null after the
 // violation was reported; `why` receives the reason.
@@ -332,7 +326,7 @@ function byDefault(kind, text, sink, el, why) {
   if (r != null) return String(r);
   if (why) why.text = !defaultPolicy ? '' : rule ? " and the 'default' policy failed to execute" : ` and no 'default' policy for '${NAMES[kind]}' has been defined`;
   const shown = sink === 'Function' ? text.replace(/^\((?:async )?function\*? anonymous/, '') : text;
-  violation('require-trusted-types-for', 'trusted-types-sink', `${sink}|${shown.slice(0, 40)}`, required, el);
+  N.trustedViolation(required, 'sink', `${sink}|${shown.slice(0, 40)}`, NAMES[kind], el && el.isConnected ? el[ID] : null);
   return null;
 }
 // The text a sink may use, or a TypeError (`on`: its first words).
@@ -344,14 +338,18 @@ function trust(kind, v, sink, on, el) {
   if (r === null) throw new TypeError(`${on}This document requires '${NAMES[kind]}' assignment${why.text}.`);
   return r;
 }
+const checkEval = source => {
+  const compiled = /^\((?:async )?function\*? anonymous\(/.test(source) && source.endsWith('\n})');
+  const r = byDefault(SCRIPT, source, compiled ? 'Function' : 'eval', null);
+  if (r === null) throw new EvalError("Evaluating a string as JavaScript violates this document's Trusted Type assignment requirements.");
+  return r;
+};
+//# end part
+I.loadChunk('util');
+I.fixLengths(TrustedTypePolicyFactory.prototype, 'createPolicy:1');
 function enforce() {
   I.loadChunk('dom');
-  T.hook(source => {
-    const compiled = /^\((?:async )?function\*? anonymous\(/.test(source) && source.endsWith('\n})');
-    const r = byDefault(SCRIPT, source, compiled ? 'Function' : 'eval', null);
-    if (r === null) throw new EvalError("Evaluating a string as JavaScript violates this document's Trusted Type assignment requirements.");
-    return r;
-  });
+  T.hook(checkEval);
   // The platform's own code: handler attributes and `javascript:` URLs that
   // passed their own check.
   I.trustedFunction = (...params) => {
@@ -453,7 +451,8 @@ function enforce() {
     defineProps(G, { [member]: { [member](handler, ...rest) {
       if (typeof handler !== 'function') {
         const code = make(SCRIPT, trust(SCRIPT, handler, `Window ${member}`, execute('Window', member)));
-        handler = () => evaluate(code);
+        // (The policies' answer about `eval` comes first, as in `addTimer`.)
+        handler = N.cspTimer(String(code)) ? () => { N.evalPass(); evaluate(code); } : () => {};
       }
       return timer(handler, ...rest);
     } }[member] });

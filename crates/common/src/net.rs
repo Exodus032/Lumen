@@ -5,8 +5,10 @@
 //! futures state); tab threads may use `std::thread::scope` to fetch several
 //! subresources concurrently.
 
+use std::sync::Arc;
 use std::time::Instant;
 
+use crate::csp::{Csp, Directive, FetchCheck};
 use crate::{Error, Origin, Result, Url};
 
 /// Lumen's own `User-Agent`: a plain Lumen token, because a Chrome-shaped UA
@@ -198,6 +200,19 @@ impl Destination {
     pub fn is_navigation(self) -> bool {
         matches!(self, Destination::Document | Destination::Frame)
     }
+
+    /// The directive for its requests; callers that know better
+    /// (workers, media) [amend](Request::amend_checks) it.
+    fn directive(self) -> Directive {
+        match self {
+            Destination::Document | Destination::Frame => Directive::FrameSrc,
+            Destination::Style => Directive::StyleSrcElem,
+            Destination::Image => Directive::ImgSrc,
+            Destination::Script => Directive::ScriptSrcElem,
+            Destination::Font => Directive::FontSrc,
+            Destination::Other => Directive::ConnectSrc,
+        }
+    }
 }
 
 /// Cache behaviour for one request.
@@ -265,7 +280,52 @@ pub enum Initiator {
     /// load other local files.
     LocalFile,
     /// Web content of this origin (opaque: sandboxed frames, `data:`).
-    Origin(Origin),
+    Origin(Source),
+}
+
+/// Web content as an [`Initiator`]: its origin (all that comparisons look
+/// at) and what a navigation takes along from the document.
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub origin: Origin,
+    /// The document's policies, for a document it opens that has no
+    /// response of its own (`about:blank`, `blob:`, `data:`).
+    pub csp: Option<Arc<Csp>>,
+    /// The navigation submits a form of the document at this URL:
+    /// `form-action` applies on every hop.
+    pub form: Option<Arc<str>>,
+}
+
+impl From<Origin> for Source {
+    fn from(origin: Origin) -> Source {
+        Source {
+            origin,
+            csp: None,
+            form: None,
+        }
+    }
+}
+
+impl std::ops::Deref for Source {
+    type Target = Origin;
+
+    fn deref(&self) -> &Origin {
+        &self.origin
+    }
+}
+
+impl PartialEq for Source {
+    fn eq(&self, other: &Source) -> bool {
+        self.origin == other.origin
+    }
+}
+
+impl Eq for Source {}
+
+impl PartialEq<Origin> for Source {
+    fn eq(&self, other: &Origin) -> bool {
+        self.origin == *other
+    }
 }
 
 impl Initiator {
@@ -277,13 +337,21 @@ impl Initiator {
         }
         match url.scheme() {
             "file" => Initiator::LocalFile,
-            _ => Initiator::Origin(url.origin()),
+            _ => Initiator::Origin(url.origin().into()),
         }
     }
 
     /// Whether `url` has this initiator's origin.
     pub fn same_origin(&self, url: &Url) -> bool {
         matches!(self, Initiator::Origin(origin) if origin.is_tuple() && *origin == url.origin())
+    }
+
+    /// The policies of the document it is (see [`Source::csp`]).
+    pub fn csp(&self) -> Option<&Arc<Csp>> {
+        match self {
+            Initiator::Origin(source) => source.csp.as_ref(),
+            Initiator::Browser | Initiator::LocalFile => None,
+        }
     }
 
     /// The `Origin` header value.
@@ -316,9 +384,20 @@ pub struct Client {
     /// request from here is a first-party one, even back to the top-level
     /// site.
     pub cross_site_ancestor: bool,
+    /// Its content security policies.
+    pub csp: Option<Arc<Csp>>,
 }
 
 impl Client {
+    /// Its policies are `csp`: for its requests, and for the documents it
+    /// opens.
+    pub fn set_policies(&mut self, csp: Option<Arc<Csp>>) {
+        if let Initiator::Origin(source) = &mut self.initiator {
+            source.csp.clone_from(&csp);
+        }
+        self.csp = csp;
+    }
+
     /// A top-level document at `url`.
     pub fn top(url: Url) -> Client {
         Client {
@@ -326,6 +405,7 @@ impl Client {
             top_level: url.clone(),
             url,
             cross_site_ancestor: false,
+            csp: None,
         }
     }
 }
@@ -366,6 +446,8 @@ pub struct Request {
     /// A navigation whose document will be sandboxed into an opaque origin:
     /// no service worker handles it.
     pub sandboxed: bool,
+    /// The policies every hop must pass.
+    pub checks: Vec<FetchCheck>,
 }
 
 impl Request {
@@ -388,23 +470,62 @@ impl Request {
             cache: CacheMode::Default,
             mode,
             credentials,
-            initiator: Initiator::Origin(Origin::new_opaque()),
+            initiator: Initiator::Origin(Origin::new_opaque().into()),
             unsafe_request: false,
             redirect: Redirect::Follow,
             top_level: None,
             cross_site_ancestor: false,
             sandboxed: false,
+            checks: Vec::new(),
         }
     }
 
-    /// [`Request::get`] made by `client`.
+    /// [`Request::get`] made by `client`, subject to its policies.
     pub fn from_client(url: Url, destination: Destination, client: &Client) -> Request {
+        let checks = client
+            .csp
+            .iter()
+            .map(|csp| FetchCheck {
+                source: (client.url.to_string(), 0, 0),
+                ..FetchCheck::new(csp.clone(), destination.directive())
+            })
+            .collect();
+        let url = client
+            .csp
+            .as_ref()
+            .and_then(|csp| csp.upgraded(&url))
+            .unwrap_or(url);
         Request {
+            checks,
             referrer: Some(client.url.clone()),
             initiator: client.initiator.clone(),
             top_level: Some(client.top_level.clone()),
             cross_site_ancestor: client.cross_site_ancestor,
             ..Request::get(url, destination)
+        }
+    }
+
+    /// Change what the policies are asked about.
+    pub fn amend_checks(&mut self, change: impl Fn(&mut FetchCheck)) {
+        self.checks.iter_mut().for_each(change);
+    }
+
+    /// Ask the policies about the request's URL, for whoever answers it
+    /// without a [`crate::fetch::Walk`].
+    pub fn check_policies(&self) -> Result<()> {
+        self.check_hop(&self.url, None)
+    }
+
+    /// Ask the policies about going to `url`, redirected from `from`.
+    pub(crate) fn check_hop(&self, url: &Url, from: Option<&Url>) -> Result<()> {
+        let mut allowed = true;
+        for check in &self.checks {
+            allowed &= check.allows(url, from);
+        }
+        if allowed {
+            Ok(())
+        } else {
+            Err(Error::Blocked(POLICY_REFUSAL.to_owned()))
         }
     }
 
@@ -416,6 +537,11 @@ impl Request {
         }
     }
 }
+
+/// Message of a request a content security policy refused. (The policies tell
+/// the page and the console why: whoever logs failures leaves it out.)
+pub const POLICY_REFUSAL: &str =
+    "Refused to connect because it violates the document's Content Security Policy.";
 
 /// Fetch "response tainting": what the initiator may learn from a response.
 /// It never improves along a redirect chain (own origin → other → own stays

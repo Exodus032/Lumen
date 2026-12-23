@@ -21,11 +21,11 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = pathlib.Path(__file__).parent
-CASES = ["reflect", "elements", "internals", "rules", "typed", "matrix", "observable", "navigation", "vitals", "xpath", "xml", "urlpattern", "trusted", "trusted-open", "violations", "interfaces"]
+CASES = ["reflect", "elements", "internals", "rules", "typed", "matrix", "observable", "reporting", "navigation", "vitals", "xpath", "xml", "urlpattern", "trusted", "trusted-open", "violations", "interfaces"]
 # Tables that list what each browser has, compared as sets.
 LISTS = ["names", "members"]
 POLICY = {"Content-Security-Policy": "require-trusted-types-for 'script'; trusted-types a b default 'allow-duplicates'"}
-HEADERS = {"trusted": POLICY, "violations": POLICY, "timed": {"Server-Timing": 'db;dur=5.5;desc="a \\"b\\", c", cache;desc=hit;dur=x, , miss'}}
+HEADERS = {"trusted": POLICY, "violations": POLICY, "reporting": {"Content-Security-Policy": "img-src 'none'"}, "timed": {"Server-Timing": 'db;dur=5.5;desc="a \\"b\\", c", cache;desc=hit;dur=x, , miss'}}
 FIXTURE = """<!doctype html><html><head><title>case</title></head><body>
 <div id="main" class="box wide"><p class="lead">Hello <b>big</b> world</p><p>second</p><!--note-->
 <ul id="list"><li>one</li><li class="on">two</li><li>three</li><li>4</li></ul>

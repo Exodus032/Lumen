@@ -8,7 +8,8 @@ use std::rc::Rc;
 
 use lumen_common::Url;
 use lumen_common::net::{
-    EventSourceEvent, EventSourceRequest, WebSocketCommand, WebSocketEvent, WebSocketRequest,
+    Destination, EventSourceEvent, EventSourceRequest, Request, WebSocketCommand, WebSocketEvent,
+    WebSocketRequest,
 };
 use rquickjs::{ArrayBuffer, Ctx, Exception, Function, IntoJs, Object, Result, Value};
 
@@ -85,6 +86,18 @@ pub(crate) fn install<'js, R: NetRealm>(ctx: &Ctx<'js>, s: &Rc<R>) -> Result<Obj
     let n = crate::natives::private_object(ctx)?;
 
     // `open(url, "p1,p2")` → connection id.
+    // `upgrade-insecure-requests` for a socket URL.
+    {
+        let sh = s.clone();
+        n.set(
+            "upgraded",
+            Function::new(ctx.clone(), move |href: String| -> String {
+                let csp = sh.client().csp;
+                let url = csp.and_then(|csp| csp.upgraded(&Url::parse(&href).ok()?));
+                url.map_or(href, String::from)
+            })?,
+        )?;
+    }
     {
         let sh = s.clone();
         n.set(
@@ -98,10 +111,16 @@ pub(crate) fn install<'js, R: NetRealm>(ctx: &Ctx<'js>, s: &Rc<R>) -> Result<Obj
                     } else {
                         protocols.split(',').map(str::to_owned).collect()
                     };
+                    let client = sh.client();
+                    // (The policies' answer is an `error` event.)
+                    let probe = Request::from_client(url, Destination::Other, &client);
+                    if probe.check_policies().is_err() {
+                        return Ok(0);
+                    }
                     let request = WebSocketRequest {
-                        url,
+                        url: probe.url,
                         protocols,
-                        client: sh.client(),
+                        client,
                         waker: sh.waker(),
                     };
                     let conn = sh

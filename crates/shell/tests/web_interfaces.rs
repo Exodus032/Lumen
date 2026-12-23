@@ -165,3 +165,17 @@ fn custom_highlights_paint_their_ranges() {
     painted(&page, back, text, false);
     page.close();
 }
+
+#[test]
+fn policy_violations_are_reported_to_observers() {
+    let page = Page::open(
+        "<!doctype html><meta http-equiv=Content-Security-Policy content=\"img-src 'none'\"><img src=https://a.example/early.png>",
+    );
+    page.eval("seen = []; new ReportingObserver(l => seen.push(...l), { buffered: true }).observe(); new Image().src = 'https://a.example/late.png'; 0");
+    until(
+        &page,
+        "seen.map(r => [r.type, r.body.effectiveDirective, r.body.blockedURL].join(' ')).join()",
+        "csp-violation img-src https://a.example/early.png,csp-violation img-src https://a.example/late.png",
+    );
+    page.close();
+}

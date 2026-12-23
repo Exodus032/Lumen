@@ -377,6 +377,12 @@ impl Tab {
     }
 }
 
+/// The window a page opens: its handle there and its `window.name`.
+struct OpenedWindow {
+    handle: u32,
+    name: String,
+}
+
 /// Owns all tabs. Indices refer to tab-strip order.
 pub struct TabManager {
     spawner: Arc<dyn TabSpawner>,
@@ -1022,11 +1028,13 @@ impl TabManager {
     fn open_popup_tab(
         &mut self,
         url: Url,
+        post: Option<Arc<PostData>>,
         at: usize,
-        handle: u32,
+        window: OpenedWindow,
         initiator: Initiator,
         now: Instant,
     ) {
+        let OpenedWindow { handle, name } = window;
         let opener = self.tabs[at].id;
         let origin = self.tabs[at].origin.ascii_serialization();
         let sandbox = self.tabs[at].sandbox;
@@ -1048,11 +1056,15 @@ impl TabManager {
         tab.opener = Some((opener, handle));
         tab.opener_origin = Some(origin);
         tab.sandbox = sandbox;
+        tab.deferred_post = post;
         self.tabs.insert(idx, tab);
         if let Some(o) = self.tabs.iter_mut().find(|t| t.id == opener) {
             o.popups.push((handle, id));
         }
         self.activate(idx, now);
+        if !name.is_empty() {
+            self.tabs[idx].send(EngineCommand::SetWindowName(name));
+        }
         if let Some(script) = script {
             self.tabs[idx].send(script);
         }
@@ -1772,12 +1784,15 @@ impl TabManager {
             EngineEvent::OpenPopup {
                 url,
                 handle,
+                name,
+                post,
                 initiator,
             } => {
                 if refused(tab, &initiator, &url) {
                     return false;
                 }
-                self.open_popup_tab(url, idx, handle, initiator, now);
+                let window = OpenedWindow { handle, name };
+                self.open_popup_tab(url, post, idx, window, initiator, now);
                 true
             }
             EngineEvent::WindowMessage {
@@ -1806,12 +1821,13 @@ impl TabManager {
             EngineEvent::NavigatePopup {
                 handle,
                 url,
+                post,
                 initiator,
             } => {
                 if let Some(p) = self.popup_index(idx, handle)
                     && !refused(tab, &initiator, &url)
                 {
-                    self.navigate_tab(p, url, None, initiator);
+                    self.navigate_tab(p, url, post, initiator);
                 }
                 false
             }
@@ -2329,6 +2345,8 @@ mod tests {
             EngineEvent::OpenPopup {
                 url: u("https://auth.test/login"),
                 handle: 7,
+                name: String::new(),
+                post: None,
                 initiator: lumen_common::net::Initiator::Browser,
             },
             h.now,
@@ -2471,6 +2489,8 @@ mod tests {
             EngineEvent::OpenPopup {
                 url: u("https://friend.test/"),
                 handle: 7,
+                name: String::new(),
+                post: None,
                 initiator: site("https://evil.test/"),
             },
         );
@@ -2541,6 +2561,8 @@ mod tests {
             EngineEvent::OpenPopup {
                 url: u("https://friend.test/"),
                 handle: 7,
+                name: String::new(),
+                post: None,
                 initiator: site("https://slow.test/"),
             },
         );
@@ -2576,6 +2598,8 @@ mod tests {
             EngineEvent::OpenPopup {
                 url: script.clone(),
                 handle: 7,
+                name: String::new(),
+                post: None,
                 initiator: site("https://app.test/"),
             },
         );
@@ -2594,6 +2618,7 @@ mod tests {
                 EngineEvent::NavigatePopup {
                     handle: 7,
                     url: u(url),
+                    post: None,
                     initiator: site("https://app.test/"),
                 },
             );
@@ -2648,6 +2673,8 @@ mod tests {
             EngineEvent::OpenPopup {
                 url: u("about:blank"),
                 handle: 7,
+                name: String::new(),
+                post: None,
                 initiator: site("https://app.test/"),
             },
         );
@@ -2710,6 +2737,8 @@ mod tests {
             EngineEvent::OpenPopup {
                 url: u("about:blank"),
                 handle: 7,
+                name: String::new(),
+                post: None,
                 initiator: site("https://app.test/"),
             },
         );
@@ -2733,6 +2762,7 @@ mod tests {
                     EngineEvent::NavigatePopup {
                         handle: 7,
                         url: u("about:history"),
+                        post: None,
                         initiator: site("https://app.test/"),
                     }
                 },
@@ -2769,7 +2799,7 @@ mod tests {
                 url: u("https://app.test/user"),
                 disposition: Disposition::NewForegroundTab,
                 post: None,
-                initiator: Initiator::Origin(Origin::new_opaque()),
+                initiator: Initiator::Origin(Origin::new_opaque().into()),
                 sandbox,
             },
         );
@@ -2839,7 +2869,7 @@ mod tests {
         h.open("https://app.test/", OpenMode::Foreground);
         h.loaded();
         let sandbox = Sandbox::parse("allow-scripts");
-        let frame = Initiator::Origin(Origin::new_opaque());
+        let frame = Initiator::Origin(Origin::new_opaque().into());
         h.mgr
             .open_link(u("https://app.test/user"), frame.clone(), sandbox, h.now);
         h.activate(1);

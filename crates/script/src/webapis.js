@@ -1331,3 +1331,71 @@ for (const C of [Subscriber, Observable]) {
 defineProps(Observable, { from: Observable.from });
 ({ Observable, Subscriber });
 }
+//# chunk reporting
+'use strict';
+{
+const { I } = this;
+I.loadChunk('win');
+// Reports to script: what the content security policy stopped (the only
+// kind this browser makes).
+const { KEY, getters, report } = I;
+const G = globalThis;
+const illegal = name => { throw new TypeError(`Failed to construct '${name}': Illegal constructor`); };
+class ReportBody { constructor() { illegal('ReportBody'); } toJSON() { return {}; } }
+class CSPViolationReportBody extends ReportBody {
+  constructor() { illegal('CSPViolationReportBody'); }
+  toJSON() { const o = {}; for (const k of FIELDS) o[k] = this[k]; return o; }
+}
+const FIELDS = ['sourceFile', 'lineNumber', 'columnNumber', 'documentURL', 'referrer', 'blockedURL', 'effectiveDirective', 'originalPolicy', 'sample', 'disposition', 'statusCode'];
+getters(CSPViolationReportBody.prototype, Object.fromEntries(FIELDS.map(k => [k, function () { return this[KEY][k]; }])));
+class Report { constructor() { illegal('Report'); } toJSON() { return { type: this.type, url: this.url, body: this.body ? this.body.toJSON() : null }; } }
+getters(Report.prototype, { type() { return this[KEY].type; }, url() { return this[KEY].url; }, body() { return this[KEY].body; } });
+const make = init => {
+  const body = Object.create(CSPViolationReportBody.prototype);
+  body[KEY] = {
+    documentURL: init.documentURI, referrer: init.referrer || '', blockedURL: init.blockedURI, effectiveDirective: init.effectiveDirective, originalPolicy: init.originalPolicy,
+    // (A place without a line is none.)
+    sourceFile: (init.lineNumber && init.sourceFile) || null, sample: init.sample, disposition: init.disposition, statusCode: init.statusCode, lineNumber: init.lineNumber || null, columnNumber: init.columnNumber || null,
+  };
+  const r = Object.create(Report.prototype);
+  r[KEY] = { type: 'csp-violation', url: init.documentURI, body };
+  return r;
+};
+const kept = (I.violations || []).splice(0).map(make), observers = new Set();
+const queue = (o, reports) => {
+  const k = o[KEY];
+  reports = reports.filter(r => !k.types.length || k.types.includes(r.type));
+  if (!reports.length) return;
+  k.records.push(...reports);
+  if (k.records.length > reports.length) return;
+  I.addTimer(() => {
+    const records = k.records.splice(0);
+    if (records.length) try { k.callback.call(o, records, o); } catch (e) { report(e); }
+  }, 0, [], false);
+};
+I.violated = init => {
+  const r = make(init);
+  if (kept.length >= 100) kept.shift();
+  kept.push(r);
+  for (const o of observers) queue(o, [r]);
+};
+class ReportingObserver {
+  constructor(callback, options) {
+    if (typeof callback !== 'function') throw new TypeError(arguments.length ? "Failed to construct 'ReportingObserver': parameter 1 is not of type 'Function'." : "Failed to construct 'ReportingObserver': 1 argument required, but only 0 present.");
+    const { types, buffered } = options || {};
+    this[KEY] = { callback, types: types === undefined ? [] : [...types].map(String), buffered: !!buffered, records: [] };
+  }
+  observe() {
+    if (observers.has(this)) return;
+    observers.add(this);
+    if (this[KEY].buffered) { this[KEY].buffered = false; queue(this, kept); }
+  }
+  disconnect() { observers.delete(this); this[KEY].records = []; }
+  takeRecords() { return this[KEY].records.splice(0); }
+}
+for (const C of [ReportBody, CSPViolationReportBody, Report, ReportingObserver]) {
+  for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(C.prototype))) if (k !== 'constructor') Object.defineProperty(C.prototype, k, { ...d, enumerable: true });
+  Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+}
+({ ReportingObserver, ReportBody, CSPViolationReportBody });
+}

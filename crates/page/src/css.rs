@@ -14,7 +14,7 @@ use lumen_common::dom::{Document, ElementData, NodeId};
 use lumen_common::net::Destination;
 use lumen_common::style::Stylesheet;
 
-use crate::loader::FetchCx;
+use crate::loader::{Asker, FetchCx};
 
 /// Deepest `@import` nesting followed below a top-level sheet.
 pub(crate) const MAX_IMPORT_DEPTH: usize = 4;
@@ -33,6 +33,7 @@ pub(crate) enum SheetDecl {
         scope: NodeId,
         url: Url,
         media: Vec<String>,
+        asker: Asker,
     },
 }
 
@@ -74,10 +75,13 @@ impl SheetDecl {
 /// then those of each connected shadow tree (by shadow root id; scopes do
 /// not cascade against each other). A `<style>` with a CSSOM override
 /// (`overrides`: element → (its text when overridden, sheet CSS), see
-/// `ScriptHost::set_sheet_override`) declares the override's CSS.
+/// `ScriptHost::set_sheet_override`) declares the override's CSS; one the
+/// content security policy refuses declares nothing. `parsed`: the parser
+/// made the links.
 pub(crate) fn sheet_decls(
     doc: &Document,
     overrides: &HashMap<NodeId, (String, String)>,
+    parsed: bool,
 ) -> Vec<SheetDecl> {
     let mut decls = Vec::new();
     let mut scopes = vec![doc.root()];
@@ -108,13 +112,22 @@ pub(crate) fn sheet_decls(
                 if el.attr("type").is_some_and(|t| !is_css_type(t)) {
                     continue;
                 }
+                let css = match overrides.get(&id) {
+                    Some((_, css)) => css.clone(),
+                    None => {
+                        let css = doc.text_content(id);
+                        if let Some(csp) = &doc.csp
+                            && !csp.allows_style(id, &css, doc.usable_nonce(id), doc.url.as_str())
+                        {
+                            continue;
+                        }
+                        css
+                    }
+                };
                 decls.push(SheetDecl::Inline {
                     element: id,
                     scope,
-                    css: overrides
-                        .get(&id)
-                        .map(|(_, css)| css.clone())
-                        .unwrap_or_else(|| doc.text_content(id)),
+                    css,
                     media,
                 });
             } else if let Some(url) = stylesheet_link(doc, el) {
@@ -123,6 +136,7 @@ pub(crate) fn sheet_decls(
                     scope,
                     url,
                     media,
+                    asker: Asker::of(doc, id, parsed),
                 });
             }
         }
@@ -179,18 +193,30 @@ fn at_charset(bytes: &[u8]) -> Option<&'static Encoding> {
     })
 }
 
+/// The sheet of the `<link>` `asker` and its imports.
+pub(crate) fn fetch_link(
+    cx: &FetchCx,
+    asker: &Asker,
+    url: &Url,
+    media: &[String],
+    fallback: &'static Encoding,
+) -> Vec<Arc<dyn Stylesheet>> {
+    fetch_tree(cx, asker, url, media, fallback, &mut vec![url.clone()], 0)
+}
+
 /// Fetch, decode and parse the sheet at `url` under `media`, preceded by
 /// its imports (depth-first). `chain` holds the URLs of the importing
 /// sheets (cycle detection); `depth` is this sheet's import depth.
-pub(crate) fn fetch_tree(
+fn fetch_tree(
     cx: &FetchCx,
+    asker: &Asker,
     url: &Url,
     media: &[String],
     fallback: &'static Encoding,
     chain: &mut Vec<Url>,
     depth: usize,
 ) -> Vec<Arc<dyn Stylesheet>> {
-    let Some(response) = cx.get(url, Destination::Style) else {
+    let Some(response) = cx.get_for(asker, url, Destination::Style) else {
         return Vec::new();
     };
     let (css, encoding) = decode_css(&response.body, response.charset(), fallback);
@@ -225,7 +251,16 @@ pub(crate) fn imports_of(
         let mut combined = media.to_vec();
         combined.extend(media_list(import.media.as_deref()));
         chain.push(import.url.clone());
-        let mut fetched = fetch_tree(cx, &import.url, &combined, fallback, chain, depth + 1);
+        // (An import does not have its importer's nonce.)
+        let mut fetched = fetch_tree(
+            cx,
+            &Asker::default(),
+            &import.url,
+            &combined,
+            fallback,
+            chain,
+            depth + 1,
+        );
         if let Some(layer) = &import.layer {
             fetched = fetched
                 .into_iter()
