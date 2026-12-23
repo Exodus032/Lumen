@@ -2746,7 +2746,7 @@ impl App {
                 url,
                 initiator,
                 sandbox,
-            } => self.tabs.open_link(url, initiator, sandbox, now),
+            } => self.tabs.open_link(url, *initiator, sandbox, now),
             MenuAction::CopyAddress(url) => self.tabs.copy_to_clipboard(url.as_str()),
             MenuAction::Search(query) => {
                 let url = omnibox::search_url(&query, self.settings.search_template());

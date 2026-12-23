@@ -596,9 +596,8 @@ impl SourceList {
                         out.nonces.push(nonce[6..].to_owned());
                     } else if let Some(hash) = quoted.and_then(Digest::parse) {
                         out.hashes.push(hash);
-                    } else if let Some(source) = Some(word)
-                        .filter(|_| quoted.is_none())
-                        .and_then(Source::parse)
+                    } else if let Some(source) =
+                        quoted.is_none().then(|| Source::parse(word)).flatten()
                     {
                         out.sources.push(source);
                     } else {

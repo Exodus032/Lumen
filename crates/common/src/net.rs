@@ -292,7 +292,7 @@ pub struct Source {
     pub csp: Option<Arc<Csp>>,
     /// The navigation submits a form of the document at this URL:
     /// `form-action` applies on every hop.
-    pub form: Option<Url>,
+    pub form: Option<Arc<str>>,
 }
 
 impl From<Origin> for Source {

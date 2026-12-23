@@ -37,7 +37,7 @@ pub enum MenuAction {
     /// Open in a background tab, for the document it is in.
     OpenInNewTab {
         url: Url,
-        initiator: Initiator,
+        initiator: Box<Initiator>,
         sandbox: Sandbox,
     },
     /// Put the URL on the clipboard.
@@ -149,7 +149,7 @@ pub fn build_items(
             None,
             MenuAction::OpenInNewTab {
                 url: url.clone(),
-                initiator: req.initiator.clone(),
+                initiator: Box::new(req.initiator.clone()),
                 sandbox: req.sandbox,
             },
         ));
