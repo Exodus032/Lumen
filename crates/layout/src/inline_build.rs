@@ -6,14 +6,16 @@ use std::sync::Arc;
 
 use lumen_common::dom::NodeId as DomId;
 use lumen_common::style::{
-    ComputedStyle, Direction, LineHeight, OverflowWrap, Position, TextTransform, VerticalAlign, WhiteSpace,
-    WordBreak,
+    ComputedStyle, Direction, LineHeight, OverflowWrap, Position, TextTransform, VerticalAlign,
+    WhiteSpace, WordBreak,
 };
 use lumen_common::text::{FontDescriptor, FontMetrics, ShapedGlyph, TextSystem};
 use taffy::NodeId;
 
 use crate::bidi;
-use crate::inline::{Fallback, FirstLine, FontInfo, InlineBox, InlineContent, Item, Seg, TextRun, Wrap};
+use crate::inline::{
+    Fallback, Fallbacks, FirstLine, FontInfo, InlineBox, InlineContent, Item, Seg, TextRun, Wrap,
+};
 
 /// Spaces between tab stops: `tab-size`, a length as the nearest number of
 /// spaces.
@@ -315,7 +317,11 @@ impl<'t> RunBuilder<'t> {
                     '\r' => {}
                     '\t' => {
                         let size = *tabs.get_or_insert_with(|| tab_size(self.text, style));
-                        let n = if size == 0 { 0 } else { size - self.column % size };
+                        let n = if size == 0 {
+                            0
+                        } else {
+                            size - self.column % size
+                        };
                         for _ in 0..n {
                             emit(&mut out, &mut map, ' ', i);
                         }
@@ -715,7 +721,7 @@ impl TextRun {
             glyphs: glyphs.into_boxed_slice(),
             prefix: prefix.into_boxed_slice(),
             metrics,
-            fallbacks: Box::default(),
+            fallbacks: None,
             segs: Box::default(),
             level,
         };
@@ -749,7 +755,7 @@ impl TextRun {
                 _ => {}
             }
         }
-        self.fallbacks = out.into_boxed_slice();
+        self.fallbacks = (!out.is_empty()).then(|| Box::new(Fallbacks(out)));
         self
     }
 

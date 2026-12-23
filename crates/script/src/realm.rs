@@ -39,7 +39,11 @@ pub(crate) fn set_hook<'js>(
             hook.as_raw(),
         )
     };
-    if set < 0 { Err(Error::Exception) } else { Ok(()) }
+    if set < 0 {
+        Err(Error::Exception)
+    } else {
+        Ok(())
+    }
 }
 
 /// The engine asks the hook of `node`'s owner about functions called on it.

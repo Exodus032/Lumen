@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(script_fallback('你', FontScript::Common), CHINESE);
         assert_eq!(script_fallback('あ', FontScript::Common), JAPANESE);
         assert_eq!(script_fallback('한', FontScript::Common), KOREAN);
-        assert!(script_fallback('a').is_empty());
+        assert!(script_fallback('a', FontScript::Common).is_empty());
         assert_eq!(generic_names(&FontFamily::SansSerif).unwrap()[0], "Arial");
         assert_eq!(
             generic_names(&FontFamily::Monospace).unwrap()[0],

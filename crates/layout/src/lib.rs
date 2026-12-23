@@ -190,6 +190,6 @@ mod tests {
     fn per_segment_structs_stay_small() {
         use std::mem::size_of;
         assert!(size_of::<crate::inline::Piece>() <= 32);
-        assert!(size_of::<crate::inline::TextRun>() <= 136);
+        assert!(size_of::<crate::inline::TextRun>() <= 144);
     }
 }

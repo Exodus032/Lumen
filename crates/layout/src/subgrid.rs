@@ -10,8 +10,7 @@
 use lumen_common::style::ComputedStyle;
 use taffy::{
     AvailableSpace, DetailedLayoutInfo, GridTemplateComponent, LayoutOutput, Line, MaybeResolve,
-    NodeId, ResolveOrZero, RunMode, compute_grid_layout,
-    style_helpers,
+    NodeId, ResolveOrZero, RunMode, compute_grid_layout, style_helpers,
 };
 
 use crate::tree::{BoxKind, BoxNode, BoxTree, TaffyInput, fit_content, is_out_of_flow};
@@ -26,7 +25,9 @@ struct Subgridded {
 fn subgridded(tree: &BoxTree, id: NodeId) -> Subgridded {
     let node = tree.node(id);
     let is = |style: &ComputedStyle, name| {
-        style.property_text(name).is_some_and(|t| t.starts_with("subgrid"))
+        style
+            .property_text(name)
+            .is_some_and(|t| t.starts_with("subgrid"))
     };
     // (An independent formatting context has no subgridded axes.)
     let can = matches!(node.kind, BoxKind::Grid)
@@ -44,7 +45,12 @@ fn items_of(tree: &BoxTree, id: NodeId) -> Vec<NodeId> {
         let s = &tree.node(c).taffy;
         !is_out_of_flow(s) && s.display != taffy::Display::None
     };
-    tree.node(id).children.iter().copied().filter(shown).collect()
+    tree.node(id)
+        .children
+        .iter()
+        .copied()
+        .filter(shown)
+        .collect()
 }
 
 /// An item's place: the first and last grid line in both axes, from 0.
@@ -94,7 +100,9 @@ struct Measured {
 fn edges(tree: &BoxTree, id: NodeId, width: Option<f32>) -> taffy::Rect<f32> {
     let s = &tree.node(id).taffy;
     let calc = |v, b| taffy::LayoutPartialTree::resolve_calc_value(tree, v, b);
-    let margin = s.margin.map(|m| m.maybe_resolve(width, calc).unwrap_or(0.0));
+    let margin = s
+        .margin
+        .map(|m| m.maybe_resolve(width, calc).unwrap_or(0.0));
     margin + s.padding.resolve_or_zero(width, calc) + s.border.resolve_or_zero(width, calc)
 }
 
@@ -133,7 +141,10 @@ fn expand(
     // have its tracks already.)
     let template = {
         let s = &tree.node(id).taffy;
-        (s.grid_template_columns.clone(), s.grid_template_rows.clone())
+        (
+            s.grid_template_columns.clone(),
+            s.grid_template_rows.clone(),
+        )
     };
     if own.columns {
         tree.node_mut(id).taffy.grid_template_columns = auto_tracks(nc);
@@ -164,7 +175,11 @@ fn expand(
             let (s, t) = (a.columns.0.min(nc), a.columns.1.min(nc));
             at.columns = (area.columns.0 + s, area.columns.0 + t);
             space.left = if s == 0 { around.left + e.left } else { across };
-            space.right = if t == nc { around.right + e.right } else { across };
+            space.right = if t == nc {
+                around.right + e.right
+            } else {
+                across
+            };
         } else {
             space.left += e.left;
             space.right += e.right;
@@ -173,7 +188,11 @@ fn expand(
             let (s, t) = (a.rows.0.min(nr), a.rows.1.min(nr));
             at.rows = (area.rows.0 + s, area.rows.0 + t);
             space.top = if s == 0 { around.top + e.top } else { down };
-            space.bottom = if t == nr { around.bottom + e.bottom } else { down };
+            space.bottom = if t == nr {
+                around.bottom + e.bottom
+            } else {
+                down
+            };
         } else {
             space.top += e.top;
             space.bottom += e.bottom;
@@ -272,15 +291,17 @@ fn gutters(tree: &BoxTree, parent: NodeId, id: NodeId, rows: bool) -> (f32, f32)
 /// less its own edges, and with the gutters it wants.
 fn own_tracks(tree: &mut BoxTree, parent: NodeId, id: NodeId, sizes: &[f32], rows: bool) {
     let e = edges(tree, id, None);
-    let (before, after) = if rows { (e.top, e.bottom) } else { (e.left, e.right) };
+    let (before, after) = if rows {
+        (e.top, e.bottom)
+    } else {
+        (e.left, e.right)
+    };
     let (own, less) = gutters(tree, parent, id, rows);
     let last = sizes.len().saturating_sub(1);
     let tracks: Vec<f32> = sizes
         .iter()
         .enumerate()
-        .map(|(i, s)| {
-            s - if i == 0 { before } else { less } - if i == last { after } else { less }
-        })
+        .map(|(i, s)| s - if i == 0 { before } else { less } - if i == last { after } else { less })
         .collect();
     let s = &mut tree.node_mut(id).taffy;
     if rows {
@@ -315,7 +336,10 @@ pub(crate) fn compute(
     let placed = measure(tree, id, inputs)?;
     let template = {
         let s = &tree.node(id).taffy;
-        (s.grid_template_columns.clone(), s.grid_template_rows.clone())
+        (
+            s.grid_template_columns.clone(),
+            s.grid_template_rows.clone(),
+        )
     };
     for rows in [false, true] {
         let sub = |k: &Subgridded| if rows { k.rows } else { k.columns };
@@ -356,4 +380,3 @@ pub(crate) fn compute(
     (s.grid_template_columns, s.grid_template_rows) = template;
     Some(out)
 }
-

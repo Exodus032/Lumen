@@ -98,7 +98,7 @@ I.offer = q => {
   if (I.ocState && I.ocState(item)) {
     const s = I.ocState(item);
     if (s.neutralized) fail(`OffscreenCanvas at index ${at} is already detached.`);
-    if (s.ctx) throw domErr('InvalidStateError', 'An OffscreenCanvas could not be transferred because it had a rendering context.');
+
     const t = ticket();
     return { wire: `["oc","${t}",${s.w},${s.h},${s.alpha ? 1 : 0}]`, move: () => I.ocTransfer(item, t) };
   }

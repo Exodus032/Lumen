@@ -1764,12 +1764,7 @@ impl<'a> Builder<'a> {
                     self.emit(
                         clip,
                         DisplayItem::Rect {
-                            rect: Rect::new(
-                                span.x0,
-                                underline,
-                                span.x1 - span.x0,
-                                thickness,
-                            ),
+                            rect: Rect::new(span.x0, underline, span.x1 - span.x0, thickness),
                             color: span.color.with_opacity(op),
                             radii: CornerRadii::ZERO,
                         },
@@ -2412,7 +2407,12 @@ fn subtree_bounds(tree: &LayoutTree, i: usize) -> Rect {
         shadows.fold(f.rect, |a, s| {
             let reach = s.spread + 1.5 * s.blur;
             let r = f.rect.inflate(&EdgeSizes::all(reach));
-            a.union(&Rect::new(r.x + s.offset_x, r.y + s.offset_y, r.width, r.height))
+            a.union(&Rect::new(
+                r.x + s.offset_x,
+                r.y + s.offset_y,
+                r.width,
+                r.height,
+            ))
         })
     };
     let subtree = &tree.fragments[i..end];

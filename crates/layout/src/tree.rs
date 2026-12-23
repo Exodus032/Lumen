@@ -274,8 +274,7 @@ impl BoxTree {
         // layout iteration). Then the contents are laid out inside.
         let node = &self.nodes[usize::from(id)];
         if node.style.containment.size
-            && (inputs.known_dimensions.width.is_none()
-                || inputs.known_dimensions.height.is_none())
+            && (inputs.known_dimensions.width.is_none() || inputs.known_dimensions.height.is_none())
             && matches!(
                 node.kind,
                 BoxKind::Block
@@ -287,12 +286,11 @@ impl BoxTree {
         {
             let (w, h) = node.style.containment.intrinsic;
             let calc = |v, b| self.resolve_calc_value(v, b);
-            let own = taffy::compute_leaf_layout(inputs, &node.taffy, calc, |known, _| {
-                taffy::Size {
+            let own =
+                taffy::compute_leaf_layout(inputs, &node.taffy, calc, |known, _| taffy::Size {
                     width: known.width.unwrap_or(w),
                     height: known.height.unwrap_or(h),
-                }
-            });
+                });
             inputs.known_dimensions = inputs.known_dimensions.or(own.size.map(Some));
             if inputs.run_mode == RunMode::ComputeSize {
                 return LayoutOutput::from_outer_size(own.size);

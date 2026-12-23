@@ -42,7 +42,10 @@ fn centered_rows_and_grids_shrink_to_fit() {
     check(
         &page,
         &[
-            ("box('a').split(',')[0] + ' ' + box('a').split(',')[2]", "0 600"),
+            (
+                "box('a').split(',')[0] + ' ' + box('a').split(',')[2]",
+                "0 600",
+            ),
             ("box('g').split(',')[2]", "600"),
             // Not below what cannot shrink.
             ("box('w').split(',')[2]", "900"),
@@ -113,8 +116,14 @@ fn contained_boxes_ignore_their_contents() {
     check(
         &page,
         &[
-            ("['a', 'b', 'c', 'd'].map(size).join()", "600x0,600x70,600x0,600x0"),
-            ("getComputedStyle(document.getElementById('d')).display", "block"),
+            (
+                "['a', 'b', 'c', 'd'].map(size).join()",
+                "600x0,600x70,600x0,600x0",
+            ),
+            (
+                "getComputedStyle(document.getElementById('d')).display",
+                "block",
+            ),
             // Margins do not collapse through a formatting context.
             ("size('e')", "560x52"),
         ],
@@ -136,7 +145,10 @@ fn table_rects_include_captions() {
         &[
             ("box('a') + ' ' + box('td')", "5,5,26,52 10,30,16,22"),
             ("size('b')", "26x52"),
-            ("t = document.getElementById('a'); [t.offsetHeight, t.clientHeight, t.clientTop].join()", "52,52,2"),
+            (
+                "t = document.getElementById('a'); [t.offsetHeight, t.clientHeight, t.clientTop].join()",
+                "52,52,2",
+            ),
         ],
     );
     page.close();
@@ -149,7 +161,7 @@ fn inline_details_match() {
     let page = page(
         "#p::before{content:'';position:absolute;left:300px;top:200px;width:50px;height:50px}",
         "<div id=a style=display:flex>one<br>two</div>\
-         <p style='tab-size:4;white-space:pre;margin:0'><span id=t>\ta\tb</span></p><a id=p>link</a>",
+         <p style='tab-size:4;white-space:pre;margin:0'><span id=t>&#9;a&#9;b</span></p><a id=p>link</a>",
     );
     check(
         &page,
@@ -179,11 +191,26 @@ fn font_families_resolve_as_on_windows() {
     check(
         &page,
         &[
-            ("w('font-family:ui-sans-serif,system-ui') === w('font-family:Segoe UI')", "true"),
-            ("w('font-family:-apple-system,Menlo,Impact') === w('font-family:Impact')", "true"),
-            ("w('font-family:sans-serif', 'lang=ja') === w('font-family:Yu Gothic')", "true"),
-            ("w('font-family:sans-serif', 'lang=en') === w('font-family:Arial')", "true"),
-            ("w('font-family:monospace', 'lang=ru') === w('font-family:Courier New')", "true"),
+            (
+                "w('font-family:ui-sans-serif,system-ui') === w('font-family:Segoe UI')",
+                "true",
+            ),
+            (
+                "w('font-family:-apple-system,Menlo,Impact') === w('font-family:Impact')",
+                "true",
+            ),
+            (
+                "w('font-family:sans-serif', 'lang=ja') === w('font-family:Yu Gothic')",
+                "true",
+            ),
+            (
+                "w('font-family:sans-serif', 'lang=en') === w('font-family:Arial')",
+                "true",
+            ),
+            (
+                "w('font-family:monospace', 'lang=ru') === w('font-family:Courier New')",
+                "true",
+            ),
             ("w('font-family:L'); 0", "0"),
         ],
     );
@@ -210,7 +237,10 @@ fn fallback_fonts_widen_normal_lines() {
         "<div id=a>abc</div><div id=b lang=ja>\u{65e5}\u{672c}</div>\
          <div id=c lang=ja style=line-height:20px>\u{65e5}\u{672c}</div>",
     );
-    check(&page, &[("['a', 'b', 'c'].map(size).join()", "600x18,600x26,600x20")]);
+    check(
+        &page,
+        &[("['a', 'b', 'c'].map(size).join()", "600x18,600x26,600x20")],
+    );
     page.close();
 }
 

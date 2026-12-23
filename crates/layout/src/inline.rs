@@ -11,8 +11,7 @@ use std::sync::Arc;
 use lumen_common::dom::NodeId as DomId;
 use lumen_common::style::{
     BorderStyle, ComputedStyle, Direction, LengthPercentage, LengthPercentageAuto, Overflow,
-    TextAlign, TextEdgeOver, TextEdgeUnder, TextOverflow, TextWrapStyle,
-    VerticalAlign, WhiteSpace,
+    TextAlign, TextEdgeOver, TextEdgeUnder, TextOverflow, TextWrapStyle, VerticalAlign, WhiteSpace,
 };
 use lumen_common::text::{FontMetrics, ShapedGlyph, ShapedText};
 use taffy::{
@@ -163,11 +162,15 @@ pub(crate) struct TextRun {
     pub metrics: FontMetrics,
     /// Processed bytes in fallback fonts, with the extents of those fonts
     /// around the baseline: they widen lines of `line-height: normal`.
-    pub fallbacks: Box<[Fallback]>,
+    pub fallbacks: Option<Box<Fallbacks>>,
     pub segs: Box<[Seg]>,
     /// UAX #9 embedding level (odd = right-to-left).
     pub level: u8,
 }
+
+/// (A box of its own: one pointer for the many runs without any.)
+#[derive(Debug)]
+pub(crate) struct Fallbacks(pub Vec<Fallback>);
 
 /// See [`TextRun::fallbacks`].
 #[derive(Clone, Copy, Debug)]
@@ -1325,9 +1328,9 @@ fn line_extent(
                 let r = &texts[run as usize];
                 let f = r.font();
                 include(ic.edge_root(r.parent), r.shift, f.above(), f.below());
-                if !r.fallbacks.is_empty() {
+                if let Some(fallbacks) = &r.fallbacks {
                     let seg = r.segs[seg as usize];
-                    for f in &r.fallbacks {
+                    for f in &fallbacks.0 {
                         if f.start < seg.end && f.end > seg.start {
                             include(ic.edge_root(r.parent), r.shift, f.above, f.below);
                         }
@@ -1449,8 +1452,7 @@ fn box_offsets(ic: &InlineContent, content_w: f32) -> Vec<(f32, f32)> {
 /// font's `text-box-edge` (`cap`: its cap height; `alphabetic`: the
 /// baseline; `text`/`auto`: its ascent/descent).
 fn text_box_trims(ic: &InlineContent, lines: &[LineOut]) -> (f32, f32) {
-    let (Some(first), Some(last), true) =
-        (lines.first(), lines.last(), ic.trim != (false, false))
+    let (Some(first), Some(last), true) = (lines.first(), lines.last(), ic.trim != (false, false))
     else {
         return (0.0, 0.0);
     };

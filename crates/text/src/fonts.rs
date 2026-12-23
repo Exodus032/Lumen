@@ -12,8 +12,7 @@ use lumen_common::style::{
 };
 use lumen_common::text::{
     ControlCharWidths, FontDescriptor, FontKey, FontMetrics, FontScope, FontScript, GlyphImage,
-    GlyphKey,
-    GlyphOutline, OutlineVerb, ShapedGlyph, ShapedText,
+    GlyphKey, GlyphOutline, OutlineVerb, ShapedGlyph, ShapedText,
 };
 use skrifa::font::Blob;
 use skrifa::font::glyph::outline::DrawOptions;
@@ -272,9 +271,12 @@ impl FontState {
             .find_map(|f| {
                 let font = self.system_base(f.id)?;
                 let full = font.names().get(StringId::FULL_NAME)?;
-                let is_named = full
-                    .iter()
-                    .any(|n| n.name().chars().flat_map(char::to_lowercase).eq(wanted.chars()));
+                let is_named = full.iter().any(|n| {
+                    n.name()
+                        .chars()
+                        .flat_map(char::to_lowercase)
+                        .eq(wanted.chars())
+                });
                 is_named.then_some(font)
             })
     }
@@ -831,7 +833,9 @@ impl FontState {
                 return Some(key);
             }
         }
-        if let Some(key) = self.first_covering(fallback::script_fallback(c, script), c, weight, style) {
+        if let Some(key) =
+            self.first_covering(fallback::script_fallback(c, script), c, weight, style)
+        {
             return Some(key);
         }
         if let Some(key) = self.first_covering(fallback::GENERAL, c, weight, style) {
@@ -851,7 +855,10 @@ impl FontState {
         let given = face.overrides;
         let size = size * given.size_adjust;
         let scale = size / f32::from(m.units_per_em.max(1));
-        let own = face.installed.then(|| directwrite_line(&face.font)).flatten();
+        let own = face
+            .installed
+            .then(|| directwrite_line(&face.font))
+            .flatten();
         let (ascent, descent, line_gap) = own.unwrap_or_else(|| {
             let line = m.h_line().unwrap_or_default();
             (
@@ -860,9 +867,8 @@ impl FontState {
                 line.line_gap.to_f32(),
             )
         });
-        let pixels = |given: Option<f32>, own: f32| {
-            given.map_or(own * scale, |g| g * size).round().max(0.0)
-        };
+        let pixels =
+            |given: Option<f32>, own: f32| given.map_or(own * scale, |g| g * size).round().max(0.0);
         let (underline_offset, underline_thickness) = match face.font.style_metrics().underline {
             Some(d) if d.thickness.to_f32() > 0.0 => {
                 (-d.position.to_f32() * scale, d.thickness.to_f32() * scale)

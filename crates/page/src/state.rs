@@ -438,15 +438,12 @@ impl DocState {
                 .map(|f| f.content_box());
         let mut out: Vec<Rect> = own.into_iter().filter(|r| r.width > 0.0).collect();
         for b in blocks {
-            for r in self
-                .layout
-                .document_rects_in(
-                    b,
-                    self.styles.get(b),
-                    self.viewport.scroll,
-                    &self.geometry,
-                )
-            {
+            for r in self.layout.document_rects_in(
+                b,
+                self.styles.get(b),
+                self.viewport.scroll,
+                &self.geometry,
+            ) {
                 out.push(match container {
                     Some(c) => Rect::new(c.x, r.y, c.width, r.height),
                     None => r,
@@ -2606,12 +2603,9 @@ impl DocState {
         let target = crate::svg::hit_target(&self.doc, hit.node, &chain)?;
         // `pointer-events: none` on the shape (e.g. `svg * { … }`) leaves
         // the hit on the `<svg>`.
-        let ignored = self
-            .styles
-            .get(target)
-            .is_some_and(|s| {
-                s.pointer_events != lumen_common::style::PointerEvents::Auto || s.inert
-            });
+        let ignored = self.styles.get(target).is_some_and(|s| {
+            s.pointer_events != lumen_common::style::PointerEvents::Auto || s.inert
+        });
         (!ignored).then_some(target)
     }
 
@@ -2675,7 +2669,9 @@ impl DocState {
 
     /// The first box of `element` itself, not of its pseudo-elements.
     fn own_fragment(&self, element: NodeId) -> Option<&lumen_common::layout::Fragment> {
-        let i = self.layout.own_fragment(element, self.styles.get(element))?;
+        let i = self
+            .layout
+            .own_fragment(element, self.styles.get(element))?;
         self.layout.fragments.get(i)
     }
 
@@ -3283,7 +3279,10 @@ impl ScriptHost for DocState {
         self.update_style_query();
         self.flush_layout();
         let at = DocState::caret_at(self, point, self.viewport.scroll)?;
-        self.doc.text(at.node).is_some().then_some((at.node, at.offset))
+        self.doc
+            .text(at.node)
+            .is_some()
+            .then_some((at.node, at.offset))
     }
 
     fn element_scroll(&mut self, element: NodeId) -> Option<ElementScroll> {

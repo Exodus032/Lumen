@@ -10,11 +10,11 @@ use lumen_common::fakes::FixedWidthText;
 use lumen_common::geom::{Edges, Size};
 use lumen_common::style::{
     AppliedDecoration, BorderStyle, CalcLength, Color, ColorScheme, ComputedStyle, CornerRadius,
-    Cursor, DecorationThickness, Display,
-    Float, FontFamily, FontStyle, FontWeight, GridLine, LengthPercentage, LengthPercentageAuto,
-    LineHeight, ListStyleType, MediaContext, Overflow, PointerEvents, Position, StyleEngine,
-    StyleInput, StyleMap, Stylesheet, TextAlign, TextDecorationLine, TextDecorationStyle, TrackSize,
-    Transform, TransformOrigin, UnderlinePosition, VerticalAlign, WhiteSpace,
+    Cursor, DecorationThickness, Display, Float, FontFamily, FontStyle, FontWeight, GridLine,
+    LengthPercentage, LengthPercentageAuto, LineHeight, ListStyleType, MediaContext, Overflow,
+    PointerEvents, Position, StyleEngine, StyleInput, StyleMap, Stylesheet, TextAlign,
+    TextDecorationLine, TextDecorationStyle, TrackSize, Transform, TransformOrigin,
+    UnderlinePosition, VerticalAlign, WhiteSpace,
 };
 use lumen_css::CssEngine;
 

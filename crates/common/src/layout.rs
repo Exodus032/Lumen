@@ -15,8 +15,8 @@ use crate::geom::{Affine, AxisTransform, EdgeSizes, Edges, Point, Rect, Size};
 use crate::image::ImageRef;
 use crate::media::{VideoMap, VideoSurfaceRef};
 use crate::style::{
-    BlendMode, ComputedStyle, ContainerSize, Display, Float, Overflow, PointerEvents,
-    Position, StyleMap, Visibility, transform_affine,
+    BlendMode, ComputedStyle, ContainerSize, Display, Float, Overflow, PointerEvents, Position,
+    StyleMap, Visibility, transform_affine,
 };
 use crate::text::{FontKey, FontMetrics, TextSystem};
 
@@ -521,7 +521,10 @@ impl LayoutTree {
             .enumerate()
             .filter(|(_, f)| f.node == Some(node) && Arc::ptr_eq(&f.style, style))
             .map(|(i, _)| {
-                let rect = shift_rect(&self.element_rect(i), shifts.as_ref().and_then(|s| s.get(i)));
+                let rect = shift_rect(
+                    &self.element_rect(i),
+                    shifts.as_ref().and_then(|s| s.get(i)),
+                );
                 acc.as_ref().map_or(rect, |a| a[i].apply_rect(&rect))
             })
             .collect()
@@ -610,9 +613,7 @@ impl LayoutTree {
             match style {
                 Some(style) if !Arc::ptr_eq(&f.style, style) => {
                     // (A table's grid box is not positioned: its wrapper is.)
-                    if f.style.position == style.position
-                        || is_table(style) && is_table(&f.style)
-                    {
+                    if f.style.position == style.position || is_table(style) && is_table(&f.style) {
                         first.get_or_insert(i);
                     }
                 }
@@ -891,8 +892,8 @@ impl LayoutTree {
             {
                 return None;
             }
-            let clips_children = af.style.clips_contents()
-                || matches!(af.kind, FragmentKind::Control(..));
+            let clips_children =
+                af.style.clips_contents() || matches!(af.kind, FragmentKind::Control(..));
             if clips_children
                 && route.clips(&af.style)
                 && !af.padding_box().contains(ancestor_point)
@@ -1168,7 +1169,10 @@ impl LayoutTree {
             overflow_areas(&self.fragments, fixed.as_deref(), self.root)
         });
         let (area, padding) = (areas.get(i)?, self.fragments[i].padding_box());
-        Some(Size::new(area.max_x() - padding.x, area.max_y() - padding.y))
+        Some(Size::new(
+            area.max_x() - padding.x,
+            area.max_y() - padding.y,
+        ))
     }
 
     /// The scroll range of inner scroll-container `node`: the largest
@@ -1796,7 +1800,9 @@ impl ClipRoute {
     fn clips(self, style: &ComputedStyle) -> bool {
         match self {
             ClipRoute::Normal => true,
-            ClipRoute::Absolute => style.position != Position::Static || style.contains_out_of_flow(),
+            ClipRoute::Absolute => {
+                style.position != Position::Static || style.contains_out_of_flow()
+            }
             ClipRoute::Fixed => style.contains_out_of_flow(),
         }
     }
@@ -1908,9 +1914,9 @@ pub fn overflow_areas(
     }
     let root = root.map(FragmentId::index);
     // The body's overflow is the viewport's unless the root has its own.
-    let propagates = root
-        .and_then(|r| frags.get(r))
-        .is_some_and(|f| f.style.overflow_x == Overflow::Visible && f.style.overflow_y == Overflow::Visible);
+    let propagates = root.and_then(|r| frags.get(r)).is_some_and(|f| {
+        f.style.overflow_x == Overflow::Visible && f.style.overflow_y == Overflow::Visible
+    });
     let is_fixed = |i: usize| fixed.and_then(|v| v.get(i)).copied().unwrap_or(false);
     let transform_of = |f: &Fragment| {
         let inline = matches!(f.kind, FragmentKind::Box) && f.style.display == Display::Inline;
@@ -1919,7 +1925,9 @@ pub fn overflow_areas(
         }
         match (&f.style.transform_matrix, f.style.transform) {
             (Some(ops), _) => Some(transform_affine(ops, f.style.transform_origin, &f.rect)),
-            (None, Some(t)) => Some(Affine::of_axis(&t.resolve(f.style.transform_origin, &f.rect))),
+            (None, Some(t)) => Some(Affine::of_axis(
+                &t.resolve(f.style.transform_origin, &f.rect),
+            )),
             (None, None) => None,
         }
     };
@@ -1935,9 +1943,12 @@ pub fn overflow_areas(
         let s = &f.style;
         let is_box = matches!(f.kind, FragmentKind::Box);
         let viewport = Some(i) == root || (propagates && root == Some(parent[i]));
-        let scrolls = |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
+        let scrolls =
+            |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
         let container = is_box && !viewport && (scrolls(s.overflow_x) || scrolls(s.overflow_y));
-        let all = container || (is_box && s.containment.paint) || matches!(f.kind, FragmentKind::Control(..));
+        let all = container
+            || (is_box && s.containment.paint)
+            || matches!(f.kind, FragmentKind::Control(..));
         let clip_x = all || (is_box && !viewport && s.overflow_x == Overflow::Clip);
         let clip_y = all || (is_box && !viewport && s.overflow_y == Overflow::Clip);
 
@@ -1974,8 +1985,8 @@ pub fn overflow_areas(
         let Some(direct) = Some(parent[i]).filter(|&p| p != usize::MAX) else {
             continue;
         };
-        let out_of_flow =
-            !matches!(f.kind, FragmentKind::Text(_)) && matches!(s.position, Position::Absolute | Position::Fixed);
+        let out_of_flow = !matches!(f.kind, FragmentKind::Text(_))
+            && matches!(s.position, Position::Absolute | Position::Fixed);
         // An absolutely positioned box's overflow belongs to its containing
         // block: scroll containers between it and that block do not get it
         // (Wikipedia's suggestion footer, positioned against the menu, made
