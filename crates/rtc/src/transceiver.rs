@@ -16,9 +16,10 @@ use crate::sdp::{Codec, Media, Ssrc};
 use crate::wire::random_array;
 
 /// Header extensions this side understands, with Chrome's numbers.
-const EXTENSIONS: [(u8, &str, bool); 3] = [
+const EXTENSIONS: [(u8, &str, bool); 4] = [
     (1, rtp::AUDIO_LEVEL, false),
     (2, rtp::ABS_SEND_TIME, true),
+    (3, rtp::TRANSPORT_SEQ, true),
     (4, rtp::MID, true),
 ];
 
@@ -44,7 +45,7 @@ fn codec(
 fn local_codecs(kind: MediaKind) -> Vec<Codec> {
     match kind {
         MediaKind::Audio => vec![
-            codec(111, "opus", 48_000, 2, "minptime=10", &[]),
+            codec(111, "opus", 48_000, 2, "minptime=10", &["transport-cc"]),
             codec(0, "PCMU", 8_000, 0, "", &[]),
             codec(8, "PCMA", 8_000, 0, "", &[]),
         ],
@@ -55,7 +56,7 @@ fn local_codecs(kind: MediaKind) -> Vec<Codec> {
                 90_000,
                 0,
                 "",
-                &["goog-remb", "ccm fir", "nack", "nack pli"],
+                &["goog-remb", "transport-cc", "ccm fir", "nack", "nack pli"],
             ),
             codec(97, "rtx", 90_000, 0, "apt=96", &[]),
         ],
@@ -460,11 +461,20 @@ impl Transceiver {
             track_id: self.track_id.clone(),
             info: Arc::clone(&self.info),
         });
+        let mut ids = ExtensionIds::new(&n.extensions);
+        if !n
+            .codecs
+            .iter()
+            .any(|c| c.feedback.iter().any(|f| f == "transport-cc"))
+        {
+            // Numbers nobody would report on.
+            ids.transport_seq = 0;
+        }
         Some(MediaConfig {
             transceiver: self.id,
             mid,
             kind: self.kind,
-            ids: ExtensionIds::new(&n.extensions),
+            ids,
             cname: cname.to_owned(),
             send,
             receive,
@@ -524,7 +534,7 @@ mod tests {
         assert_eq!(
             got,
             [
-                codec(120, "VP8", 90_000, 0, "", &["nack"]),
+                codec(120, "VP8", 90_000, 0, "", &["transport-cc", "nack"]),
                 codec(121, "rtx", 90_000, 0, "apt=120", &[]),
             ]
         );

@@ -3,6 +3,7 @@
 //! threads of their own ([`voice`], [`picture`]); everything here runs on
 //! the connection's thread.
 
+pub(crate) mod feedback;
 pub(crate) mod picture;
 pub(crate) mod voice;
 
@@ -11,10 +12,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use self::feedback::{Arrivals, Departures};
 use lumen_common::rtc::{MediaKind, SourceInfo, Stat, StatValue};
 use lumen_common::tracks::{Track, TrackSource, now_us};
 
-use crate::rtp::{ExtensionIds, Header, Packet, Report, Rtcp, packetize_vp8, parse_vp8};
+use crate::rtp::{ExtensionIds, Header, Packet, Report, Rtcp, packetize_vp8, parse_vp8, stamp};
 use crate::wire::random_array;
 use picture::{VideoReceiver, VideoSender};
 use voice::{AudioCodec, AudioPacket, AudioReceiver, AudioSender};
@@ -287,19 +289,27 @@ pub(crate) struct Media {
     feed: Arc<dyn Fn(u32, u32, Feed) -> bool + Send + Sync>,
     out: VecDeque<Out>,
     /// Video packets waiting for their turn (sender, packet).
-    pace: VecDeque<Vec<u8>>,
+    pace: VecDeque<(Vec<u8>, ExtensionIds)>,
+    /// Sound and repetitions, which do not wait (and whether SRTP saw the
+    /// packet before).
+    first: VecDeque<(Vec<u8>, ExtensionIds, bool)>,
     next_paced: Instant,
     next_report: Instant,
     own_ssrc: u32,
     /// Send bitrate for everything, and the peer's own limit.
     target: f64,
     limit: Option<u64>,
-    /// Start and bytes of the current measurement, and the bitrate sent
-    /// during the one before.
+    /// Start and bytes of the current measurement, and the bitrates sent
+    /// during the ones before.
     sent: (Instant, u64),
-    sending: f64,
+    rates: [f64; 4],
     rtt: Option<Duration>,
+    /// The way to us, or with [`Feedback`](feedback::Feedback) from the
+    /// peer the way to it.
     estimate: Estimate,
+    way_out: Estimate,
+    departures: Departures,
+    arrivals: Arrivals,
 }
 
 /// What a media thread reports.
@@ -334,15 +344,19 @@ impl Media {
             feed,
             out: VecDeque::new(),
             pace: VecDeque::new(),
+            first: VecDeque::new(),
             next_paced: now,
             next_report: now + REPORT,
             own_ssrc: u32::from_be_bytes(random_array()).max(1),
             target: START_RATE.into(),
             limit: None,
             sent: (now, 0),
-            sending: 0.0,
+            rates: [0.0; 4],
             rtt: None,
             estimate: Estimate::new(now),
+            way_out: Estimate::new(now),
+            departures: Departures::default(),
+            arrivals: Arrivals::new(now),
         }
     }
 
@@ -524,7 +538,6 @@ impl Media {
                 timestamp,
                 ssrc: s.config.ssrc,
                 mid: &config.mid,
-                send_time: send_time(now_us()),
                 audio_level: frame.level,
             };
             let packet = header.packet(&config.ids, &[&payload]);
@@ -542,9 +555,9 @@ impl Media {
                     packet: packet.clone(),
                     at: now,
                 });
-                self.pace.push_back(packet);
+                self.pace.push_back((packet, config.ids));
             } else {
-                self.out.push_back(Out::Rtp(packet));
+                self.first.push_back((packet, config.ids, false));
             }
             s.seq = s.seq.wrapping_add(1);
         }
@@ -559,16 +572,20 @@ impl Media {
 
     pub fn poll_out(&mut self, now: Instant) -> Option<Out> {
         if let Some(out) = self.out.pop_front() {
-            if let Out::Rtp(packet) = &out {
-                self.count(packet.len(), now);
-            }
             return Some(out);
+        }
+        if let Some((mut packet, ids, again)) = self.first.pop_front() {
+            self.leave(&mut packet, &ids, now);
+            return Some(match again {
+                true => Out::Repeat(packet),
+                false => Out::Rtp(packet),
+            });
         }
         if self.next_paced > now {
             return None;
         }
-        let packet = self.pace.pop_front()?;
-        self.count(packet.len(), now);
+        let (mut packet, ids) = self.pace.pop_front()?;
+        self.leave(&mut packet, &ids, now);
         // Two and a half times the target, so that a key frame does not
         // arrive as one burst (nor late).
         let rate = (self.target * 2.5).max(500_000.0);
@@ -579,13 +596,25 @@ impl Media {
         Some(Out::Rtp(packet))
     }
 
-    fn count(&mut self, bytes: usize, now: Instant) {
-        self.sent.1 += bytes as u64;
+    /// A packet leaves now (waiting here was not the network's queue).
+    fn leave(&mut self, packet: &mut [u8], ids: &ExtensionIds, now: Instant) {
+        let size = packet.len();
+        stamp(packet, ids, send_time(now_us()), || {
+            self.departures.packet(size, now)
+        });
+        self.sent.1 += size as u64;
         let span = (now - self.sent.0).as_secs_f64();
         if span >= 0.5 {
-            self.sending = self.sent.1 as f64 * 8.0 / span;
+            self.rates.rotate_left(1);
+            self.rates[3] = self.sent.1 as f64 * 8.0 / span;
             self.sent = (now, 0);
         }
+    }
+
+    /// The bitrate that was sent all the time lately (a key frame is only a
+    /// burst).
+    fn sending(&self) -> f64 {
+        self.rates.iter().copied().fold(f64::MAX, f64::min)
     }
 
     pub fn timeout(&self) -> Option<Instant> {
@@ -603,10 +632,16 @@ impl Media {
             .filter(|(_, r)| r.need_key && r.inbound.is_some() && r.wanted)
             .map(|(_, r)| r.asked.map_or(self.next_report, |at| at + GIVE_UP))
             .min();
-        [Some(self.next_report), paced, nack, key]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            Some(self.next_report),
+            paced,
+            nack,
+            key,
+            self.arrivals.timeout(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn receivers(&self) -> impl Iterator<Item = (&MediaConfig, &Receiver)> {
@@ -620,6 +655,9 @@ impl Media {
             return;
         }
         self.chase(now);
+        if let Some(message) = self.arrivals.poll(self.report_ssrc(), now) {
+            self.out.push_back(Out::Rtcp(message));
+        }
         if self.next_report <= now {
             self.next_report = now + REPORT;
             self.report(now);
@@ -757,6 +795,7 @@ impl Media {
         }
         .encode(&mut out, from);
         if !videos.is_empty()
+            && !self.arrivals.active()
             && let Some(bitrate) = self.estimate.due(now)
         {
             Rtcp::Remb {
@@ -813,7 +852,9 @@ impl Media {
             return;
         };
         let video = self.streams[at].config.kind == MediaKind::Video;
-        if video {
+        if let Some(seq) = p.transport_seq {
+            self.arrivals.packet(seq, p.ssrc, now);
+        } else if video {
             self.estimate.packet(p.send_time, data.len(), now);
         }
         let Some(r) = &mut self.streams[at].receiver else {
@@ -1040,8 +1081,17 @@ impl Media {
                     // Receivers do not grant much more than what arrives:
                     // while there is little to send, that is no limit of
                     // the network.
-                    self.limit = (bitrate as f64 <= self.sending * 1.2)
-                        .then_some(bitrate.max(MIN_RATE.into()));
+                    self.limit =
+                        ((bitrate as f64) < self.sending()).then_some(bitrate.max(MIN_RATE.into()));
+                    self.share_rate();
+                }
+                Rtcp::Arrivals(f) => {
+                    let way = &mut self.way_out;
+                    self.departures.feedback(&f, now, |sent, size, arrival| {
+                        let since = sent.saturating_duration_since(way.start).as_micros();
+                        way.packet(Some(send_time(since as i64)), size, arrival);
+                    });
+                    self.limit = Some(way.rate as u64);
                     self.share_rate();
                 }
                 Rtcp::Bye(list) => {
@@ -1106,17 +1156,16 @@ impl Media {
                         timestamp: kept.timestamp,
                         ssrc,
                         mid: &config.mid,
-                        send_time: send_time(now_us()),
                         audio_level: None,
                     };
                     s.rtx_seq = s.rtx_seq.wrapping_add(1);
                     let parts = [&kept.seq.to_be_bytes()[..], &kept.payload];
-                    Out::Rtp(header.packet(&config.ids, &parts))
+                    (header.packet(&config.ids, &parts), config.ids, false)
                 }
-                None => Out::Repeat(kept.packet.clone()),
+                None => (kept.packet.clone(), config.ids, true),
             });
         }
-        self.out.extend(again);
+        self.first.extend(again);
     }
 
     fn on_reports(&mut self, reports: &[Report], now: Instant) {
@@ -1143,7 +1192,7 @@ impl Media {
         if let Some(loss) = loss {
             if loss > 0.1 {
                 self.target *= 1.0 - 0.5 * loss;
-            } else if loss < 0.02 && self.sending > self.target * 0.6 {
+            } else if loss < 0.02 && self.sending() > self.target * 0.6 {
                 self.target = self.target * 1.05 + 1000.0;
             }
             let top = self

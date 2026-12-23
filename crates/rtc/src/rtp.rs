@@ -1,6 +1,7 @@
 //! RTP and RTCP packets (RFC 3550, RFC 4585, RFC 5104, REMB) and the VP8
 //! payload format (RFC 7741).
 
+use crate::media::feedback::Feedback;
 use crate::wire::{Reader, put16, put24, put32};
 
 /// Media bytes per packet, so that a datagram stays within 1200 bytes.
@@ -12,6 +13,7 @@ pub(crate) struct ExtensionIds {
     pub mid: u8,
     pub abs_send_time: u8,
     pub audio_level: u8,
+    pub transport_seq: u8,
     pub rid: u8,
     pub repaired_rid: u8,
 }
@@ -19,6 +21,8 @@ pub(crate) struct ExtensionIds {
 pub(crate) const MID: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
 pub(crate) const ABS_SEND_TIME: &str = "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time";
 pub(crate) const AUDIO_LEVEL: &str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level";
+pub(crate) const TRANSPORT_SEQ: &str =
+    "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
 pub(crate) const RID: &str = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id";
 pub(crate) const REPAIRED_RID: &str = "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id";
 
@@ -29,6 +33,7 @@ impl ExtensionIds {
             mid: id(MID),
             abs_send_time: id(ABS_SEND_TIME),
             audio_level: id(AUDIO_LEVEL),
+            transport_seq: id(TRANSPORT_SEQ),
             rid: id(RID),
             repaired_rid: id(REPAIRED_RID),
         }
@@ -48,6 +53,8 @@ pub(crate) struct Packet {
     pub send_time: Option<u32>,
     /// Voice activity and level (0 loudest … 127 silent).
     pub audio_level: Option<(bool, u8)>,
+    /// Number among all packets of the connection.
+    pub transport_seq: Option<u16>,
     pub payload: Vec<u8>,
 }
 
@@ -70,6 +77,7 @@ impl Packet {
             mid: None,
             send_time: None,
             audio_level: None,
+            transport_seq: None,
             payload: Vec::new(),
         };
         if first & 0x10 != 0 {
@@ -95,6 +103,8 @@ impl Packet {
                     out.mid = std::str::from_utf8(value).ok().map(str::to_owned);
                 } else if id == ids.abs_send_time && len == 3 {
                     out.send_time = Reader::new(value).u24();
+                } else if id == ids.transport_seq {
+                    out.transport_seq = Reader::new(value).u16();
                 } else if id == ids.audio_level {
                     out.audio_level = value.first().map(|v| (v & 128 != 0, v & 127));
                 }
@@ -118,7 +128,6 @@ pub(crate) struct Header<'a> {
     pub timestamp: u32,
     pub ssrc: u32,
     pub mid: &'a str,
-    pub send_time: u32,
     pub audio_level: Option<(bool, u8)>,
 }
 
@@ -138,8 +147,10 @@ impl Header<'_> {
                 ext.extend_from_slice(value);
             }
         };
+        // First, where `stamp` finds them.
+        push(ids.abs_send_time, &[0; 3]);
+        push(ids.transport_seq, &[0; 2]);
         push(ids.mid, self.mid.as_bytes());
-        push(ids.abs_send_time, &self.send_time.to_be_bytes()[1..]);
         if let Some((voice, level)) = self.audio_level {
             push(ids.audio_level, &[u8::from(voice) << 7 | level]);
         }
@@ -154,6 +165,28 @@ impl Header<'_> {
             out.extend_from_slice(p);
         }
         out
+    }
+}
+
+/// Give a packet that [`Header::packet`] made with these `ids` the time it
+/// leaves and, if packets are numbered, its number.
+pub(crate) fn stamp(
+    packet: &mut [u8],
+    ids: &ExtensionIds,
+    send_time: u32,
+    number: impl FnOnce() -> u16,
+) {
+    let mut at = 16;
+    if (1..15).contains(&ids.abs_send_time) {
+        if let Some(to) = packet.get_mut(at + 1..at + 4) {
+            to.copy_from_slice(&send_time.to_be_bytes()[1..]);
+        }
+        at += 4;
+    }
+    if (1..15).contains(&ids.transport_seq)
+        && let Some(to) = packet.get_mut(at + 1..at + 3)
+    {
+        to.copy_from_slice(&number().to_be_bytes());
     }
 }
 
@@ -214,6 +247,8 @@ pub(crate) enum Rtcp {
         bitrate: u64,
         media: Vec<u32>,
     },
+    /// When packets arrived (made by [`Arrivals`](crate::media::feedback)).
+    Arrivals(Feedback),
 }
 
 impl Rtcp {
@@ -306,6 +341,10 @@ impl Rtcp {
                 }
                 Some(Rtcp::Nack { media, seqs })
             }
+            (205, 15) => {
+                r.u64()?;
+                Feedback::parse(&mut r).map(Rtcp::Arrivals)
+            }
             (206, 1) => {
                 r.u32()?;
                 Some(Rtcp::PictureLoss(r.u32()?))
@@ -338,6 +377,9 @@ impl Rtcp {
     }
 
     pub fn encode(&self, out: &mut Vec<u8>, from: u32) {
+        if let Rtcp::Arrivals(_) = self {
+            return;
+        }
         let at = out.len();
         let mut start = |count: usize, kind: u8| {
             out.extend([0x80 | count as u8, kind, 0, 0]);
@@ -428,6 +470,7 @@ impl Rtcp {
                 put24(out, (exp << 18) as usize | (bitrate >> exp) as usize);
                 media.iter().for_each(|s| put32(out, *s));
             }
+            Rtcp::Arrivals(_) => {}
         }
         let words = ((out.len() - at) / 4 - 1) as u16;
         out[at + 2..at + 4].copy_from_slice(&words.to_be_bytes());
@@ -512,6 +555,7 @@ mod tests {
             mid: 4,
             abs_send_time: 2,
             audio_level: 1,
+            transport_seq: 3,
             ..ExtensionIds::default()
         };
         let h = Header {
@@ -521,10 +565,10 @@ mod tests {
             timestamp: 7,
             ssrc: 99,
             mid: "video1",
-            send_time: 0x01_02_03,
             audio_level: Some((true, 30)),
         };
-        let raw = h.packet(&ids, &[b"abc", b"def"]);
+        let mut raw = h.packet(&ids, &[b"abc", b"def"]);
+        stamp(&mut raw, &ids, 0x01_02_03, || 0x04_05);
         let p = Packet::parse(&raw, &ids).unwrap();
         assert_eq!(
             p,
@@ -537,6 +581,7 @@ mod tests {
                 mid: Some("video1".into()),
                 send_time: Some(0x01_02_03),
                 audio_level: Some((true, 30)),
+                transport_seq: Some(0x04_05),
                 payload: b"abcdef".to_vec(),
             }
         );

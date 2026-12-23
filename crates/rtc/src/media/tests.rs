@@ -40,6 +40,7 @@ fn config(
         ids: ExtensionIds {
             mid: 4,
             abs_send_time: 2,
+            transport_seq: 3,
             ..ExtensionIds::default()
         },
         cname: "c".into(),
@@ -226,6 +227,9 @@ fn lost_video_packets_are_sent_again() {
         for (i, n) in got.iter().enumerate() {
             assert!(n.abs_diff(i as u8 + 1) <= 1, "{got:?}");
         }
+        // The receiver told when packets arrived.
+        assert!(link.a.media.way_out.last.is_some());
+        assert!(link.a.media.departures.waiting() < 200);
     }
 }
 
@@ -278,7 +282,7 @@ fn feedback_controls_the_bitrate() {
     // Unused bandwidth says nothing about more of it.
     link.a.media.on_reports(&[report(0)], now);
     assert_eq!(link.a.media.target, start);
-    link.a.media.sending = start;
+    link.a.media.rates = [start; 4];
     link.a.media.on_reports(&[report(0)], now);
     assert!(link.a.media.target > start);
     link.a.media.on_reports(&[report(128)], now);
@@ -294,7 +298,7 @@ fn feedback_controls_the_bitrate() {
     assert!(link.a.media.target < 110_001.0);
     // A receiver that grants a little more than the little it gets does not
     // hold a later, larger picture back.
-    link.a.media.sending = 50_000.0;
+    link.a.media.rates[1] = 50_000.0;
     link.a.media.rtcp(&remb, now);
     assert_eq!(link.a.media.limit, None);
     link.run(Duration::from_millis(10));
@@ -350,7 +354,6 @@ fn sound_is_decoded_and_paced() {
             timestamp: u32::from(n) * 960,
             ssrc: 5,
             mid: "0",
-            send_time: 0,
             audio_level: None,
         };
         let ids = ExtensionIds {

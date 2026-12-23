@@ -540,6 +540,6 @@ fn an_offer_from_chrome_gets_a_matching_answer() {
     assert!(has("m=audio 9 UDP/TLS/RTP/SAVPF 111 0 8"), "{answer}");
     assert!(has("m=video 9 UDP/TLS/RTP/SAVPF 96 97"));
     assert!(has("a=group:BUNDLE 0 1") && has("a=setup:active") && has("a=rtpmap:96 VP8/90000"));
-    assert!(has("a=rtcp-fb:96 nack pli") && !answer.contains("transport-cc"));
+    assert!(has("a=rtcp-fb:96 nack pli") && has("a=rtcp-fb:96 transport-cc"));
     assert_eq!(answer.lines().filter(|l| *l == "a=recvonly").count(), 2);
 }
