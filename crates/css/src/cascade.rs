@@ -5851,17 +5851,17 @@ mod tests {
         f.assert_fresh(&map);
     }
 
-    /// Pressing the button changes the state of every element around it:
-    /// only what a rule for that element says something about is restyled.
+    /// A state restyles what a rule can style because of it, not everything
+    /// its last selector part names: here there is no toolbar.
     #[test]
-    fn a_state_restyles_only_below_elements_its_rules_name() {
+    fn a_state_restyles_only_where_the_whole_selector_can_match() {
         let mut f = Fixture::new();
         let base = Url::parse("https://example.com/").unwrap();
-        let css = ".button:active span { color: red } span { color: blue }";
+        let css = ".toolbar .panel:active span { color: red } span { color: blue }";
         f.sheets = vec![f.engine.parse_stylesheet(css, &base, &[])];
         let div = f.doc.node(f.spans()[3]).parent().unwrap();
         let body = f.doc.node(div).parent().unwrap();
-        f.doc.set_attribute(div, "class", "button");
+        f.doc.set_attribute(body, "class", "panel");
         f.doc.take_changes();
         let mut map = f.compute();
         styled();
@@ -5870,7 +5870,7 @@ mod tests {
         }
         f.restyle(&mut map);
         let n = styled();
-        assert!(n <= 4, "{n} elements restyled for one button");
+        assert!(n <= 4, "{n} elements restyled");
         f.assert_fresh(&map);
     }
 
