@@ -151,10 +151,17 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     // Whether script may read what the player plays.
     def!("readable", |sh, id: u32| -> bool {
         let media = sh.media.borrow();
-        media.players.get(&id).is_none_or(|s| s.player.origin_clean())
+        media
+            .players
+            .get(&id)
+            .is_none_or(|s| s.player.origin_clean())
     });
     // Track ids (`video` 0: none).
-    def!("streamTracks", |sh, id: u32, video: u32, audio: Vec<u32>| -> () {
+    def!("streamTracks", |sh,
+                          id: u32,
+                          video: u32,
+                          audio: Vec<u32>|
+     -> () {
         let video = crate::mstream::track(&sh, video);
         let audio = audio
             .iter()

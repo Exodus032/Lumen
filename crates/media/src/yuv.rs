@@ -5,7 +5,11 @@ use lumen_common::tracks::{PixelFormat, VideoFrame};
 
 /// `(kr, kb)` of the luma weights.
 fn weights(bt709: bool) -> (f32, f32) {
-    if bt709 { (0.2126, 0.0722) } else { (0.299, 0.114) }
+    if bt709 {
+        (0.2126, 0.0722)
+    } else {
+        (0.299, 0.114)
+    }
 }
 
 /// Pictures without a stated matrix are read as BT.709 from this height on,
@@ -45,7 +49,10 @@ pub fn to_rgba(frame: &VideoFrame, out: &mut Vec<u8>) {
         let chroma = &chroma[y / 2 * cw * step..];
         for (x, px) in row.chunks_exact_mut(4).enumerate() {
             let at = x / 2 * step;
-            let (u, v) = (i32::from(chroma[at]) - 128, i32::from(chroma[at + v_at]) - 128);
+            let (u, v) = (
+                i32::from(chroma[at]) - 128,
+                i32::from(chroma[at + v_at]) - 128,
+            );
             let l = (i32::from(luma[x]) - 16) * y_scale + 128;
             px[0] = ((l + r_v * v) >> 8).clamp(0, 255) as u8;
             px[1] = ((l - g_u * u - g_v * v) >> 8).clamp(0, 255) as u8;

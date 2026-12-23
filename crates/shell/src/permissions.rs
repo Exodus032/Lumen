@@ -32,8 +32,8 @@ use std::time::Duration;
 use lumen_common::msg::TabId;
 use lumen_common::permissions::{
     Answer, CaptureCallback, CaptureRequest, ClipboardCallback, DeviceServices, DevicesCallback,
-    FormatsCallback, GeoError, NotificationRequest, PermissionName, PermissionPrompt, PermissionState, PermissionStore,
-    Position, PositionCallback, display_origin,
+    FormatsCallback, GeoError, NotificationRequest, PermissionName, PermissionPrompt,
+    PermissionState, PermissionStore, Position, PositionCallback, display_origin,
 };
 use lumen_common::{Point, Rect};
 use lumen_media::capture;

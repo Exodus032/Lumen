@@ -5485,11 +5485,11 @@ defineProps(MediaCapabilities.prototype, {
   async encodingInfo(cfg) {
     const what = "Failed to execute 'encodingInfo' on 'MediaCapabilities': ";
     if (!cfg || cfg.type === undefined) throw new TypeError(what + "Failed to read the 'type' property from 'MediaEncodingConfiguration': Required member is undefined.");
-    if (cfg.type !== 'record' && cfg.type !== 'webrtc') throw new TypeError(what + `The provided value '${cfg.type}' is not a valid enum value of type MediaEncodingType.`);
+    if (cfg.type !== 'webrtc') throw new TypeError(what + `The provided value '${cfg.type}' is not a valid enum value of type MediaEncodingType.`);
     const types = [cfg.video, cfg.audio].filter(Boolean).map(c => String(c.contentType));
     if (!types.length) throw new TypeError(what + 'The configuration dictionary has neither |video| nor |audio| specified and needs at least one of them.');
-    I.loadChunk('mstream');
-    const supported = cfg.type === 'record' && types.every(t => I.T.recorderType(t, false, false) !== null);
+    // What a peer connection can send.
+    const supported = typeof G.RTCPeerConnection === 'function' && types.every(t => /^(video\/vp8|audio\/(opus|pcmu|pcma))\s*(;|$)/i.test(t));
     return { supported, smooth: supported, powerEfficient: false };
   },
 });

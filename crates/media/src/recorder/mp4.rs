@@ -49,12 +49,24 @@ impl Mp4 {
             &[w << 16, h << 16],
         ]
         .concat();
-        let scale = if video.is_some() { VIDEO_SCALE } else { AUDIO_SCALE };
+        let scale = if video.is_some() {
+            VIDEO_SCALE
+        } else {
+            AUDIO_SCALE
+        };
         // Language `und`.
         let mdhd = words(&[0, 0, 0, scale, 0, 0x55C4_0000]);
         let (handler, name, media) = match video {
-            Some(_) => (b"vide", &b"VideoHandler\0"[..], boxed(b"vmhd", &[&words(&[1, 0, 0])])),
-            None => (b"soun", &b"SoundHandler\0"[..], boxed(b"smhd", &[&words(&[0, 0])])),
+            Some(_) => (
+                b"vide",
+                &b"VideoHandler\0"[..],
+                boxed(b"vmhd", &[&words(&[1, 0, 0])]),
+            ),
+            None => (
+                b"soun",
+                &b"SoundHandler\0"[..],
+                boxed(b"smhd", &[&words(&[0, 0])]),
+            ),
         };
         let hdlr = [&words(&[0, 0])[..], handler, &[0; 12], name].concat();
         let dref = boxed(
@@ -103,7 +115,12 @@ impl Mp4 {
             &descriptor(5, config),
         ]
         .concat();
-        let es = [&[0, 0, 0][..], &descriptor(4, &decoder), &descriptor(6, &[2])].concat();
+        let es = [
+            &[0, 0, 0][..],
+            &descriptor(4, &decoder),
+            &descriptor(6, &[2]),
+        ]
+        .concat();
         let esds = boxed(b"esds", &[&[0; 4], &descriptor(3, &es)]);
         let format = [
             &[0, 0, 0, 0, 0, 0, 0, 1][..],
@@ -267,7 +284,8 @@ mod tests {
         ]));
         file.extend(mp4.fragment(vec![frame(true, false, 90_000, 10_000, &[4])]));
         let movie = {
-            let (start, end) = crate::mp4::boxes::child_range(&file, 0, file.len(), b"moov").unwrap();
+            let (start, end) =
+                crate::mp4::boxes::child_range(&file, 0, file.len(), b"moov").unwrap();
             crate::mp4::moov::parse_moov_payload(&file[start..end]).unwrap()
         };
         assert_eq!(movie.duration, 2.5);
@@ -298,7 +316,14 @@ mod tests {
             .iter()
             .map(|s| {
                 let us = |t: f64| (t * 1e6).round() as i64;
-                (s.track_id, us(s.pts), us(s.dur), s.keyframe, s.data[0], s.data.len())
+                (
+                    s.track_id,
+                    us(s.pts),
+                    us(s.dur),
+                    s.keyframe,
+                    s.data[0],
+                    s.data.len(),
+                )
             })
             .collect();
         assert_eq!(

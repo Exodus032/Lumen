@@ -597,12 +597,17 @@ impl Writer {
         }
         let count = samples.len() / usize::from(*coded);
         self.sound_frames += count as i64;
-        self.end = self.end.max(self.sound_start + frames_us(self.sound_frames));
+        self.end = self
+            .end
+            .max(self.sound_start + frames_us(self.sound_frames));
         let packets = sound.encode(&samples, expected)?;
         let frame = sound.frame().unwrap_or(count as i64);
         self.coded_audio(packets, frame);
         // Without pictures nothing else ends a fragment.
-        let old = self.frames.first().is_some_and(|f| self.end - f.time_us >= FRAGMENT_US);
+        let old = self
+            .frames
+            .first()
+            .is_some_and(|f| self.end - f.time_us >= FRAGMENT_US);
         if !self.wants.0 && old {
             self.write();
         }

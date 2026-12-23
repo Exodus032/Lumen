@@ -3,12 +3,12 @@
 use super::coders::delay_ns;
 use super::mux::{AudioCoding, Frame, Muxer, Tracks, VideoCoding};
 use crate::webm::{
-    ID_AUDIO, ID_BIT_DEPTH, ID_CHANNELS, ID_CLUSTER, ID_CLUSTER_TIMECODE, ID_CODEC_DELAY, ID_CODEC_ID, ID_CODEC_PRIVATE,
-    ID_CUE_CLUSTER_POSITION, ID_CUE_POINT, ID_CUE_TIME, ID_CUE_TRACK, ID_CUE_TRACK_POSITIONS,
-    ID_CUES, ID_DOC_TYPE, ID_DURATION, ID_EBML, ID_INFO, ID_PIXEL_HEIGHT, ID_PIXEL_WIDTH,
-    ID_SAMPLING_FREQUENCY, ID_SEEK, ID_SEEK_HEAD, ID_SEEK_ID, ID_SEEK_POSITION, ID_SEGMENT,
-    ID_SIMPLE_BLOCK, ID_TIMECODE_SCALE, ID_TRACK_ENTRY, ID_TRACK_NUMBER, ID_TRACK_TYPE, ID_TRACKS,
-    ID_VIDEO,
+    ID_AUDIO, ID_BIT_DEPTH, ID_CHANNELS, ID_CLUSTER, ID_CLUSTER_TIMECODE, ID_CODEC_DELAY,
+    ID_CODEC_ID, ID_CODEC_PRIVATE, ID_CUE_CLUSTER_POSITION, ID_CUE_POINT, ID_CUE_TIME,
+    ID_CUE_TRACK, ID_CUE_TRACK_POSITIONS, ID_CUES, ID_DOC_TYPE, ID_DURATION, ID_EBML, ID_INFO,
+    ID_PIXEL_HEIGHT, ID_PIXEL_WIDTH, ID_SAMPLING_FREQUENCY, ID_SEEK, ID_SEEK_HEAD, ID_SEEK_ID,
+    ID_SEEK_POSITION, ID_SEGMENT, ID_SIMPLE_BLOCK, ID_TIMECODE_SCALE, ID_TRACK_ENTRY,
+    ID_TRACK_NUMBER, ID_TRACK_TYPE, ID_TRACKS, ID_VIDEO,
 };
 
 const ID_TRACK_UID: u32 = 0x73C5;
@@ -199,7 +199,11 @@ impl Muxer for Webm {
 
     fn trailer(&self) -> Vec<u8> {
         let front = self.front(Some(0)).len() as u64;
-        let track = if self.tracks.video.is_some() { VIDEO } else { AUDIO };
+        let track = if self.tracks.video.is_some() {
+            VIDEO
+        } else {
+            AUDIO
+        };
         let points: Vec<u8> = self
             .clusters
             .iter()
@@ -267,7 +271,12 @@ mod tests {
 
         let scan = crate::webm::scan(&file).expect("valid");
         assert!((scan.header.duration.unwrap() - 40.05).abs() < 1e-9);
-        let codecs: Vec<_> = scan.header.tracks.iter().map(|t| t.codec().unwrap()).collect();
+        let codecs: Vec<_> = scan
+            .header
+            .tracks
+            .iter()
+            .map(|t| t.codec().unwrap())
+            .collect();
         assert_eq!(
             codecs,
             [
@@ -301,7 +310,14 @@ mod tests {
         let rows: Vec<_> = out
             .samples
             .iter()
-            .map(|s| (s.track_id, (s.pts * 1000.0).round() as i64, s.keyframe, s.data.len()))
+            .map(|s| {
+                (
+                    s.track_id,
+                    (s.pts * 1000.0).round() as i64,
+                    s.keyframe,
+                    s.data.len(),
+                )
+            })
             .collect();
         assert_eq!(
             rows,

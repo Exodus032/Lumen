@@ -145,9 +145,7 @@ impl Track {
                 rate: self.sample_rate.max(8000),
                 channels: self.channels.max(1),
             }),
-            "V_MPEG4/ISO/AVC" => {
-                crate::mp4::moov::parse_avcc(self.codec_private.as_deref()?).ok()
-            }
+            "V_MPEG4/ISO/AVC" => crate::mp4::moov::parse_avcc(self.codec_private.as_deref()?).ok(),
             "A_AAC" => Some(Codec::Aac {
                 asc: self.codec_private.clone()?,
                 rate: self.sample_rate.max(8000),

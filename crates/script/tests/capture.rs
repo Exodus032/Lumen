@@ -190,13 +190,22 @@ fn constraints_choose_what_chrome_chooses() {
         ("{ width: 1280, height: 720 }", "1280,720,20,none"),
         ("{ width: { exact: 641 } }", "641,361,20,crop-and-scale"),
         ("{ width: { max: 100 } }", "96,96,20,none"),
-        ("{ width: { min: 1000 }, height: { ideal: 100 } }", "1000,100,20,crop-and-scale"),
+        (
+            "{ width: { min: 1000 }, height: { ideal: 100 } }",
+            "1000,100,20,crop-and-scale",
+        ),
         ("{ frameRate: { max: 5 } }", "640,480,5,none"),
         ("{ aspectRatio: 1 }", "480,480,20,crop-and-scale"),
         ("{ width: 100, height: 700 }", "100,700,20,crop-and-scale"),
         ("{ resizeMode: 'none', width: 500 }", "640,480,20,none"),
-        ("{ resizeMode: 'crop-and-scale', width: 500 }", "500,375,20,crop-and-scale"),
-        ("{ advanced: [{ width: 5000 }, { height: 240 }] }", "320,240,20,none"),
+        (
+            "{ resizeMode: 'crop-and-scale', width: 500 }",
+            "500,375,20,crop-and-scale",
+        ),
+        (
+            "{ advanced: [{ width: 5000 }, { height: 240 }] }",
+            "320,240,20,none",
+        ),
         ("{ width: -5 }", "3840,2160,20,none"),
         ("{ height: 200 }", "267,200,20,crop-and-scale"),
     ] {
@@ -375,12 +384,20 @@ fn a_canvas_capture_shows_what_is_drawn_until_it_is_tainted() {
          globalThis.s = c.captureStream(); globalThis.v = document.createElement('video'); v.muted = true; v.srcObject = s; await v.play(); return ''",
     );
     assert_eq!(
-        p.f.eval("[s.getTracks()[0], s.getTracks()[0].canvas === c, v.videoWidth, v.videoHeight].join()"),
+        p.f.eval(
+            "[s.getTracks()[0], s.getTracks()[0].canvas === c, v.videoWidth, v.videoHeight].join()"
+        ),
         "[object CanvasCaptureMediaStreamTrack],true,64,48"
     );
     for (value, message) in [
-        ("-1", "NotSupportedError::Failed to execute 'captureStream' on 'HTMLCanvasElement': Given frame rate is not supported."),
-        ("NaN", "TypeError::Failed to execute 'captureStream' on 'HTMLCanvasElement': The provided double value is non-finite."),
+        (
+            "-1",
+            "NotSupportedError::Failed to execute 'captureStream' on 'HTMLCanvasElement': Given frame rate is not supported.",
+        ),
+        (
+            "NaN",
+            "TypeError::Failed to execute 'captureStream' on 'HTMLCanvasElement': The provided double value is non-finite.",
+        ),
     ] {
         assert_eq!(p.answer(&format!("c.captureStream({value})")), message);
     }
@@ -455,6 +472,10 @@ fn a_recorder_offers_only_what_it_can_encode() {
     assert_eq!(
         p.answer("new MediaRecorder(new MediaStream(), { mimeType: 'audio/ogg' })"),
         "NotSupportedError::Failed to construct 'MediaRecorder': Failed to initialize native MediaRecorder the type provided (audio/ogg) is not supported."
+    );
+    assert_eq!(
+        p.answer("await navigator.mediaCapabilities.encodingInfo({ type: 'record', audio: { contentType: 'audio/webm' } })"),
+        "TypeError::Failed to execute 'encodingInfo' on 'MediaCapabilities': The provided value 'record' is not a valid enum value of type MediaEncodingType."
     );
 }
 

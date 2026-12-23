@@ -187,9 +187,7 @@ impl SoundEncoder {
                 encoder.encode(samples, at, &mut packets)?;
                 Ok(packets.into_iter().map(|p| p.data).collect())
             }
-            SoundEncoder::Pcm => Ok(vec![
-                samples.iter().flat_map(|s| s.to_le_bytes()).collect(),
-            ]),
+            SoundEncoder::Pcm => Ok(vec![samples.iter().flat_map(|s| s.to_le_bytes()).collect()]),
             SoundEncoder::Opus(opus) => opus.encode(samples),
         }
     }
@@ -204,8 +202,8 @@ impl SoundEncoder {
             SoundEncoder::Pcm => Ok(Vec::new()),
             SoundEncoder::Opus(opus) => {
                 // What is still inside the encoder, up to a whole packet.
-                let inside = opus.waiting.len() / opus.channels
-                    + opus.encoder.lookahead().unwrap_or(0);
+                let inside =
+                    opus.waiting.len() / opus.channels + opus.encoder.lookahead().unwrap_or(0);
                 let whole = inside.next_multiple_of(SoundEncoder::OPUS_FRAME);
                 let silence = whole * opus.channels - opus.waiting.len();
                 opus.encode(&vec![0.0; silence])

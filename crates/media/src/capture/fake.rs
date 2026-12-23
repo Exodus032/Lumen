@@ -232,7 +232,11 @@ mod tests {
             let mut rgba = Vec::new();
             crate::yuv::to_rgba(&f, &mut rgba);
             let px = |x: usize, y: usize| &rgba[(y * 320 + x) * 4..][..3];
-            assert!(px(0, 0)[1] > 200 && px(0, 0)[0] < 50, "green {:?}", px(0, 0));
+            assert!(
+                px(0, 0)[1] > 200 && px(0, 0)[0] < 50,
+                "green {:?}",
+                px(0, 0)
+            );
             assert!(px(319, 0)[0] > 200 && px(319, 0)[1] < 50, "red");
             assert!(px(0, 239)[2] > 200 && px(0, 239)[0] < 50, "blue");
         }

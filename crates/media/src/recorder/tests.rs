@@ -64,7 +64,13 @@ fn samples(file: &[u8]) -> Vec<(Kind, i64, bool)> {
     let kind = |id| init.tracks.iter().find(|t| t.id == id).unwrap().kind;
     out.samples
         .iter()
-        .map(|s| (kind(s.track_id), (s.pts * 1000.0).round() as i64, s.keyframe))
+        .map(|s| {
+            (
+                kind(s.track_id),
+                (s.pts * 1000.0).round() as i64,
+                s.keyframe,
+            )
+        })
         .collect()
 }
 
@@ -77,17 +83,36 @@ fn types_are_those_with_an_encoder() {
             "video/mp4;codecs=\"avc1.42E01E,mp4a.40.2\"",
             "video/mp4;codecs=avc1,mp4a.40.2",
         ),
-        ("video/mp4;codecs=avc1.64001F", "video/mp4;codecs=avc1,mp4a.40.2"),
+        (
+            "video/mp4;codecs=avc1.64001F",
+            "video/mp4;codecs=avc1,mp4a.40.2",
+        ),
         ("video/webm", "video/webm;codecs=vp8,opus"),
         ("video/webm;codecs=vp8", "video/webm;codecs=vp8,opus"),
-        ("video/webm;codecs=h264", "video/x-matroska;codecs=avc1,opus"),
-        ("video/webm;codecs=\"vp8, pcm\"", "video/webm;codecs=vp8,pcm"),
+        (
+            "video/webm;codecs=h264",
+            "video/x-matroska;codecs=avc1,opus",
+        ),
+        (
+            "video/webm;codecs=\"vp8, pcm\"",
+            "video/webm;codecs=vp8,pcm",
+        ),
         ("VIDEO/WEBM;foo=bar", "video/webm;codecs=vp8,opus"),
-        ("video/webm; codecs=\"h264, pcm\"", "video/x-matroska;codecs=avc1,pcm"),
-        ("video/x-matroska;codecs=avc1", "video/x-matroska;codecs=avc1,opus"),
+        (
+            "video/webm; codecs=\"h264, pcm\"",
+            "video/x-matroska;codecs=avc1,pcm",
+        ),
+        (
+            "video/x-matroska;codecs=avc1",
+            "video/x-matroska;codecs=avc1,opus",
+        ),
     ];
     for (mime, actual) in yes {
-        assert_eq!(recorder_type(mime, true, true).as_deref(), Some(actual), "{mime}");
+        assert_eq!(
+            recorder_type(mime, true, true).as_deref(),
+            Some(actual),
+            "{mime}"
+        );
     }
     for mime in [
         "video/webm;codecs=vp9,opus",
@@ -106,9 +131,18 @@ fn types_are_those_with_an_encoder() {
     }
     let audio = |mime| recorder_type(mime, false, true);
     assert_eq!(audio("").as_deref(), Some("audio/webm;codecs=opus"));
-    assert_eq!(audio("audio/mp4").as_deref(), Some("audio/mp4;codecs=mp4a.40.2"));
-    assert_eq!(audio("audio/webm").as_deref(), Some("audio/webm;codecs=opus"));
-    assert_eq!(audio("audio/webm;codecs=pcm").as_deref(), Some("audio/webm;codecs=pcm"));
+    assert_eq!(
+        audio("audio/mp4").as_deref(),
+        Some("audio/mp4;codecs=mp4a.40.2")
+    );
+    assert_eq!(
+        audio("audio/webm").as_deref(),
+        Some("audio/webm;codecs=opus")
+    );
+    assert_eq!(
+        audio("audio/webm;codecs=pcm").as_deref(),
+        Some("audio/webm;codecs=pcm")
+    );
     assert_eq!(audio("audio/webm;codecs=h264"), None);
     assert_eq!(recorder_type("audio/mp4", true, true), None);
 }
@@ -137,7 +171,11 @@ fn a_recording_has_every_frame_at_its_time_without_the_pause() {
     let sound = all.iter().filter(|s| s.0 == Kind::Audio).count();
     assert!((18..=21).contains(&sound), "0.4 s in {sound} packets");
     let movie = crate::mp4::Movie::parse(&file).expect("movie");
-    assert!(movie.fragmented && movie.duration >= 0.4, "{}", movie.duration);
+    assert!(
+        movie.fragmented && movie.duration >= 0.4,
+        "{}",
+        movie.duration
+    );
 
     assert_eq!(recorded_time(&[(10, 20), (30, i64::MAX)], 5), Some(5));
     assert_eq!(recorded_time(&[(10, 20), (30, i64::MAX)], 10), None);
@@ -257,6 +295,10 @@ fn a_webm_recording_decodes_to_what_was_recorded() {
         let n = sound.decode_float(&s.data, &mut out).expect("Opus");
         pcm.extend_from_slice(&out[..n]);
     }
-    let loudest = pcm.iter().skip(4_800).take(9_600).fold(0.0f32, |m, s| m.max(s.abs()));
+    let loudest = pcm
+        .iter()
+        .skip(4_800)
+        .take(9_600)
+        .fold(0.0f32, |m, s| m.max(s.abs()));
     assert!((0.4..0.6).contains(&loudest), "level {loudest}");
 }

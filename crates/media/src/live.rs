@@ -17,9 +17,7 @@ use lumen_common::media::{
     AppendError, AppendResult, AudioTap, ControlsState, MAX_VIDEO_FRAME, MediaPlayer, PlayerEvent,
     PlayerState, ReadyState, SourceBufferId, VideoSurface, VideoSurfaceRef,
 };
-use lumen_common::tracks::{
-    AUDIO_RATE, Sample, Track, TrackNotify, TrackReader, VideoFrame,
-};
+use lumen_common::tracks::{AUDIO_RATE, Sample, Track, TrackNotify, TrackReader, VideoFrame};
 
 use crate::surface::Surface;
 use crate::sys::AudioOut;
@@ -375,7 +373,9 @@ impl Voice {
     fn read(&mut self) {
         while let Some(Sample::Audio(block)) = self.reader.try_next() {
             match block.channels {
-                1 => self.waiting.extend(block.samples.iter().flat_map(|&s| [s, s])),
+                1 => self
+                    .waiting
+                    .extend(block.samples.iter().flat_map(|&s| [s, s])),
                 _ => self.waiting.extend(&block.samples),
             }
         }
@@ -434,8 +434,15 @@ fn run(shared: &Arc<Shared>) {
         }
         let changed = state.version != seen;
         seen = state.version;
-        let see = state.video.clone().filter(|_| state.playing || !state.ready);
-        let hear = if state.audible() { state.audio.clone() } else { Vec::new() };
+        let see = state
+            .video
+            .clone()
+            .filter(|_| state.playing || !state.ready);
+        let hear = if state.audible() {
+            state.audio.clone()
+        } else {
+            Vec::new()
+        };
         let (volume, tap) = (state.volume, state.tap.clone());
         drop(state);
         if changed {
@@ -549,7 +556,9 @@ mod tests {
         wait_until("subscribes again", || source.wanted());
         source.push_video(picture(96, 16));
         wait_until("resize", || {
-            player.take_events().contains(&PlayerEvent::VideoSize(96, 48))
+            player
+                .take_events()
+                .contains(&PlayerEvent::VideoSize(96, 48))
         });
         let surface = player.surface();
         assert_eq!(surface.current_frame().unwrap().pixels[..3], [0, 0, 0]);

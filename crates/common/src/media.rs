@@ -234,8 +234,7 @@ pub trait MediaPlayer {
     }
     /// `captureStream()`: also push what this player plays into these
     /// sources (`None` stops). Unreadable media is held back.
-    fn set_capture(&mut self, _video: Option<Arc<TrackSource>>, _audio: Option<Arc<TrackSource>>) {
-    }
+    fn set_capture(&mut self, _video: Option<Arc<TrackSource>>, _audio: Option<Arc<TrackSource>>) {}
 }
 
 /// What `new MediaRecorder` and `start()` ask for.
