@@ -719,9 +719,15 @@ fn bench_scenes() {
             120,
         ));
     }
-    for (name, scene) in ["map line", "map line 2", "map line 3", "map fill", "map outline"]
-        .into_iter()
-        .zip(map_draws(490, 327))
+    for (name, scene) in [
+        "map line",
+        "map line 2",
+        "map line 3",
+        "map fill",
+        "map outline",
+    ]
+    .into_iter()
+    .zip(map_draws(490, 327))
     {
         table.push((name, vec![scene], 490, 327));
     }

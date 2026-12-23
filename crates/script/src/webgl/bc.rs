@@ -401,9 +401,9 @@ fn bc7(block: &[u8], out: &mut [[u8; 4]; 16]) {
         }
     }
     let mut indices = [[0i32; 16]; 2];
-    for i in 0..16 {
+    for (i, index) in indices[0].iter_mut().enumerate() {
         let short = subset(m.subsets, shape, i).1;
-        indices[0][i] = bits.take(m.index - u32::from(short));
+        *index = bits.take(m.index - u32::from(short));
     }
     if m.second > 0 {
         for (i, index) in indices[1].iter_mut().enumerate() {
@@ -534,6 +534,7 @@ fn unquantize(v: i32, bits: u32, signed: bool) -> i32 {
 }
 
 /// Which of two subsets each texel of a block is in (bit = texel).
+#[rustfmt::skip]
 const TWO: [u16; 64] = [
     0xCCCC, 0x8888, 0xEEEE, 0xECC8, 0xC880, 0xFEEC, 0xFEC8, 0xEC80,
     0xC800, 0xFFEC, 0xFE80, 0xE800, 0xFFE8, 0xFF00, 0xFFF0, 0xF000,
@@ -545,6 +546,7 @@ const TWO: [u16; 64] = [
     0x9336, 0x9CC6, 0x817E, 0xE718, 0xCCF0, 0x0FCC, 0x7744, 0xEE22,
 ];
 /// The texel of the second subset whose index is a bit shorter.
+#[rustfmt::skip]
 const TWO_ANCHOR: [u8; 64] = [
     15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
     15, 2, 8, 2, 2, 8, 8, 15, 2, 8, 2, 2, 8, 8, 2, 2,
@@ -552,6 +554,7 @@ const TWO_ANCHOR: [u8; 64] = [
     6, 2, 6, 8, 15, 15, 2, 2, 15, 15, 15, 15, 15, 2, 2, 15,
 ];
 /// Which of three subsets each texel is in (two bits each).
+#[rustfmt::skip]
 const THREE: [u32; 64] = [
     0xAA68_5050, 0x6A5A_5040, 0x5A5A_4200, 0x5450_A0A8, 0xA5A5_0000, 0xA0A0_5050,
     0x5555_A0A0, 0x5A5A_5050, 0xAA55_0000, 0xAA55_5500, 0xAAAA_5500, 0x9090_9090,
@@ -566,6 +569,7 @@ const THREE: [u32; 64] = [
     0x4080_4080, 0xA9A8_A9A8, 0xAAAA_AA44, 0x2A4A_5254,
 ];
 /// The texels of the second and third subset with a shorter index.
+#[rustfmt::skip]
 const THREE_ANCHORS: [[u8; 64]; 2] = [
     [
     3, 3, 15, 15, 8, 3, 15, 15, 8, 8, 6, 6, 6, 5, 3, 3,
@@ -582,6 +586,7 @@ const THREE_ANCHORS: [[u8; 64]; 2] = [
 ];
 /// Where the endpoint bits of each BC6H mode go, from the first bit after
 /// the mode on: component × 4 + endpoint, lowest bit, number of bits.
+#[rustfmt::skip]
 const FIELDS: [&[(u8, u8, u8)]; 14] = [
     &[(6, 4, 1), (10, 4, 1), (11, 4, 1), (0, 0, 10), (4, 0, 10), (8, 0, 10), (1, 0, 5), (7, 4, 1), (6, 0, 4), (5, 0, 5), (11, 0, 1), (7, 0, 4), (9, 0, 5), (11, 1, 1), (10, 0, 4), (2, 0, 5), (11, 2, 1), (3, 0, 5), (11, 3, 1)],
     &[(6, 5, 1), (7, 4, 1), (7, 5, 1), (0, 0, 7), (11, 0, 1), (11, 1, 1), (10, 4, 1), (4, 0, 7), (10, 5, 1), (11, 2, 1), (6, 4, 1), (8, 0, 7), (11, 3, 1), (11, 5, 1), (11, 4, 1), (1, 0, 6), (6, 0, 4), (5, 0, 6), (7, 0, 4), (9, 0, 6), (10, 0, 4), (2, 0, 6), (3, 0, 6)],

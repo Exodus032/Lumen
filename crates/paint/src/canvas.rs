@@ -235,13 +235,7 @@ impl CanvasStore {
         let (width, height, alpha, tainted, pixels) = {
             let s = self.surfaces.get(&handle)?;
             let p = s.pixmap.as_ref()?;
-            (
-                p.width(),
-                p.height(),
-                s.alpha,
-                s.tainted,
-                p.data().to_vec(),
-            )
+            (p.width(), p.height(), s.alpha, s.tainted, p.data().to_vec())
         };
         let copy = self.create(width, height, alpha)?;
         if let Some(s) = self.surfaces.get_mut(&copy) {
@@ -375,10 +369,7 @@ impl CanvasService for PaintCanvas {
     }
 
     fn origin_clean(&self, handle: u32) -> bool {
-        self.lock()
-            .surfaces
-            .get(&handle)
-            .is_none_or(|s| !s.tainted)
+        self.lock().surfaces.get(&handle).is_none_or(|s| !s.tainted)
     }
 
     fn snapshot(&self, handle: u32) -> Option<CanvasImage> {
@@ -1625,7 +1616,12 @@ impl OpCtx<'_> {
         let inside = |s: f32, size: f32, d: f32, to: f32, limit: u32| {
             let (start, end) = (s.max(0.0), (s + size).min(limit as f32));
             let scale = to / size;
-            (start, end - start, d + (start - s) * scale, (end - start) * scale)
+            (
+                start,
+                end - start,
+                d + (start - s) * scale,
+                (end - start) * scale,
+            )
         };
         let (sx, sw, dx, dw) = inside(sx, sw, dx, dw, source.width);
         let (sy, sh, dy, dh) = inside(sy, sh, dy, dh, source.height);

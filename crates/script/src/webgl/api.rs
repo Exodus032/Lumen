@@ -364,13 +364,7 @@ pub fn buffer_data(
     }
 }
 
-pub fn buffer_sub_data(
-    sh: &Realm,
-    handle: u32,
-    target: u32,
-    offset: f64,
-    data: Value<'_>,
-) -> bool {
+pub fn buffer_sub_data(sh: &Realm, handle: u32, target: u32, offset: f64, data: Value<'_>) -> bool {
     let Some(mut ctx) = context(sh, handle) else {
         return false;
     };
@@ -730,10 +724,8 @@ fn upload_compressed(
             return Err(g::INVALID_VALUE);
         }
         // Whole blocks, except at the far edges.
-        let blocks = whole(x)
-            && whole(y)
-            && (whole(w) || x + w == slot.w)
-            && (whole(h) || y + h == slot.h);
+        let blocks =
+            whole(x) && whole(y) && (whole(w) || x + w == slot.w) && (whole(h) || y + h == slot.h);
         if !blocks {
             return Err(g::INVALID_OPERATION);
         }

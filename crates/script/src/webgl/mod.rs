@@ -227,16 +227,16 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
             })
         })
     });
-    def!("compressedTexData", |sh,
-                               handle: u32,
-                               nums: Vec<f64>,
-                               data: Value<'js>| {
-        gpu_work(&sh, || {
-            metered(&sh, handle, || {
-                api::compressed_tex_data(&sh, handle, &nums, data);
+    def!(
+        "compressedTexData",
+        |sh, handle: u32, nums: Vec<f64>, data: Value<'js>| {
+            gpu_work(&sh, || {
+                metered(&sh, handle, || {
+                    api::compressed_tex_data(&sh, handle, &nums, data);
+                });
             });
-        });
-    });
+        }
+    );
     def!("readPixels", |sh,
                         ctx: Ctx<'js>,
                         handle: u32,

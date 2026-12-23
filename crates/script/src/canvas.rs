@@ -441,9 +441,11 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
 
     def!(
         "imageData",
-        |sh, ctx: Ctx<'js>, handle: u32, premultiplied: Opt<bool>| -> Result<
-            Readable<Nullable<Object<'js>>>,
-        > {
+        |sh,
+         ctx: Ctx<'js>,
+         handle: u32,
+         premultiplied: Opt<bool>|
+         -> Result<Readable<Nullable<Object<'js>>>> {
             if !sh.may_use(handle) {
                 return Ok(Readable::Yes(Nullable(None)));
             }

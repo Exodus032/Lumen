@@ -1157,7 +1157,10 @@ impl GlContext {
             return g::FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
         }
         let samples = self.framebuffer_samples(id);
-        if fb.attachments().any(|a| self.attachment_samples(a) != samples) {
+        if fb
+            .attachments()
+            .any(|a| self.attachment_samples(a) != samples)
+        {
             return g::FRAMEBUFFER_INCOMPLETE_MULTISAMPLE;
         }
         g::FRAMEBUFFER_COMPLETE

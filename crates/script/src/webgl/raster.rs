@@ -983,8 +983,7 @@ impl<'a> FragCtx<'a> {
         let state = req.state;
         let offsets = msaa::offsets(targets.samples);
         // Fragments can lose samples after the shader ran.
-        let masks =
-            offsets.len() > 1 && (state.sample_alpha_to_coverage || state.sample_coverage);
+        let masks = offsets.len() > 1 && (state.sample_alpha_to_coverage || state.sample_coverage);
         let fs = req.program.fs.as_ref().expect("linked program");
         let early = !fs.writes_frag_depth;
         let stencil_writes = state.stencil_test

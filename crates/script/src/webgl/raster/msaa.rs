@@ -364,9 +364,8 @@ impl FragShader<'_> {
                     let (px, py) = (cx + *ox as f32 / 256.0, cy + *oy as f32 / 256.0);
                     let along = px * ux + py * uy;
                     let across = px * uy - py * ux;
-                    let inside = along >= 0.0
-                        && along < length
-                        && (-HALF_LINE..HALF_LINE).contains(&across);
+                    let inside =
+                        along >= 0.0 && along < length && (-HALF_LINE..HALF_LINE).contains(&across);
                     cover |= u8::from(inside) << i;
                 }
                 if cover == 0 {
@@ -396,7 +395,10 @@ impl FragShader<'_> {
         let (bx0, by0, bx1, by1) = self.ctx.bounds;
         let source = Source::Point(v);
         self.begin(band, source);
-        let (x0, y0) = ((left.floor() as i32).max(bx0), (bottom.floor() as i32).max(by0));
+        let (x0, y0) = (
+            (left.floor() as i32).max(bx0),
+            (bottom.floor() as i32).max(by0),
+        );
         let (x1, y1) = (
             ((left + size).ceil() as i32).min(bx1),
             ((bottom + size).ceil() as i32).min(by1),

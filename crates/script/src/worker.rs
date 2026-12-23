@@ -1713,11 +1713,9 @@ fn fetch_top_script(
 
 /// Fetch an `importScripts()` script and whether its errors are muted: any
 /// origin, but only a JavaScript MIME type.
-fn fetch_import(
-    shared: &WorkerShared,
-    url: &Url,
-) -> std::result::Result<(String, bool), String> {
-    let (source, _, mime, muted) = fetch_classic(&shared.services, &shared.client, Mode::NoCors, url)?;
+fn fetch_import(shared: &WorkerShared, url: &Url) -> std::result::Result<(String, bool), String> {
+    let (source, _, mime, muted) =
+        fetch_classic(&shared.services, &shared.client, Mode::NoCors, url)?;
     if matches!(url.scheme(), "http" | "https") && !is_js_mime(&mime) {
         return Err(wrong_mime(&mime));
     }

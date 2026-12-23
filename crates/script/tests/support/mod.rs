@@ -1324,10 +1324,7 @@ impl CanvasService for TestCanvas {
     }
 
     fn origin_clean(&self, handle: u32) -> bool {
-        self.lock()
-            .surfaces
-            .get(&handle)
-            .is_none_or(|s| !s.tainted)
+        self.lock().surfaces.get(&handle).is_none_or(|s| !s.tainted)
     }
 
     fn snapshot(&self, handle: u32) -> Option<CanvasImage> {
