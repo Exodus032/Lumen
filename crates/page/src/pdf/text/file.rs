@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use super::cid;
 use super::crypt::{ObjectKey, Refusal, Security};
 use super::filter;
 use super::object::{Dict, Lexer, Obj, Stream, is_space};
@@ -34,7 +35,7 @@ const OBJECT_STREAM_CACHE: usize = 8 << 20;
 
 /// Where an object is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Entry {
+pub(super) enum Entry {
     Free,
     At(usize),
     /// Entry `index` of object stream `stream`.
@@ -54,21 +55,23 @@ struct ObjectStream {
 #[derive(Default)]
 struct Scan {
     entries: HashMap<u32, Entry>,
-    root: Option<Obj>,
+    /// `trailer.root` is any catalog found when no trailer names one.
     trailer: Trailer,
 }
 
 /// What the newest trailer that has them says besides the catalog.
 #[derive(Clone, Default)]
-struct Trailer {
-    encrypt: Obj,
-    id: Obj,
-    info: Obj,
+pub(super) struct Trailer {
+    pub root: Obj,
+    pub encrypt: Obj,
+    pub id: Obj,
+    pub info: Obj,
 }
 
 impl Trailer {
     fn fill(&mut self, dict: &Dict) {
         for (own, key) in [
+            (&mut self.root, "Root"),
             (&mut self.encrypt, "Encrypt"),
             (&mut self.id, "ID"),
             (&mut self.info, "Info"),
@@ -110,13 +113,13 @@ pub(super) struct File {
     /// Offset of the `%PDF` header (offsets count from it).
     base: usize,
     entries: HashMap<u32, Entry>,
-    root: Obj,
     trailer: Trailer,
     /// Where the newest cross-reference section is, if it was usable.
     sections_at: Option<usize>,
     security: Option<Security>,
     scanned: OnceCell<Scan>,
     scanning: Cell<bool>,
+    cid_tables: cid::Tables,
     objects: RefCell<(HashMap<u32, Obj>, usize)>,
     object_streams: RefCell<(HashMap<u32, Rc<ObjectStream>>, usize)>,
     /// Objects being loaded right now (a cycle reads as null).
@@ -150,12 +153,12 @@ impl File {
             bytes,
             base,
             entries: HashMap::new(),
-            root: Obj::Null,
             trailer: Trailer::default(),
             sections_at: None,
             security: None,
             scanned: OnceCell::new(),
             scanning: Cell::new(false),
+            cid_tables: cid::Tables::default(),
             objects: RefCell::default(),
             object_streams: RefCell::default(),
             loading: RefCell::default(),
@@ -169,11 +172,9 @@ impl File {
             // No usable cross-reference data.
             file.sections_at = None;
             let scan = file.scan();
-            let (root, found) = (scan.root.clone(), scan.entries.clone());
-            let trailer = scan.trailer.clone();
-            file.root = root.ok_or(OpenError::NoPdf)?;
-            file.entries.extend(found);
+            let (trailer, found) = (scan.trailer.clone(), scan.entries.clone());
             file.trailer = trailer;
+            file.entries.extend(found);
             file.unlock(password)?;
             if file.catalog().is_none() {
                 // Object streams of an encrypted file could not be read
@@ -212,6 +213,47 @@ impl File {
         self.security = Some(security);
         self.forget();
         Ok(())
+    }
+
+    /// The trailer, and the newest cross-reference section if it is of use:
+    /// where it is and whether it is a stream.
+    pub fn trailer(&self) -> (&Trailer, Option<(usize, bool)>) {
+        let section = self.sections_at.map(|at| {
+            let mut lexer = Lexer::new(self.data(), at);
+            lexer.skip_space();
+            (at, !self.data()[lexer.pos..].starts_with(b"xref"))
+        });
+        (&self.trailer, section)
+    }
+
+    /// A number no object has.
+    pub fn first_free(&self) -> u32 {
+        self.entries.keys().max().map_or(1, |n| n + 1)
+    }
+
+    /// The generation of object `number` (0 for a new one).
+    pub fn generation(&self, number: u32) -> u32 {
+        match self.entries.get(&number) {
+            Some(&Entry::At(offset)) => {
+                let mut lexer = Lexer::new(self.data(), offset);
+                let own = lexer.object().and_then(|o| o.index()) == Some(number as usize);
+                let generation = lexer.object().filter(|_| own).and_then(|o| o.index());
+                generation.map_or(0, |g| g.min(65_535) as u32)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Every object there is, with its generation.
+    pub fn all_entries(&self) -> impl Iterator<Item = (u32, (Entry, u32))> + '_ {
+        self.entries
+            .iter()
+            .filter(|(_, e)| **e != Entry::Free)
+            .map(|(&n, &e)| (n, (e, self.generation(n))))
+    }
+
+    pub fn cid_tables(&self) -> &cid::Tables {
+        &self.cid_tables
     }
 
     pub fn security(&self) -> Option<&Security> {
@@ -266,7 +308,7 @@ impl File {
 
     /// The document catalog, if it leads to pages.
     pub fn catalog(&self) -> Option<Rc<Dict>> {
-        let root = self.resolve(&self.root);
+        let root = self.resolve(&self.trailer.root);
         let root = root.dict()?;
         self.value(root, "Pages").dict()?;
         Some(root.clone())
@@ -487,15 +529,12 @@ impl File {
             let Some(trailer) = self.read_section(offset) else {
                 continue;
             };
-            if self.root == Obj::Null {
-                self.root = trailer.get("Root").clone();
-            }
             self.trailer.fill(&trailer);
             // The hybrid file's stream comes before the older sections.
             queue.extend(trailer.get("Prev").index());
             queue.extend(trailer.get("XRefStm").index());
         }
-        (self.root != Obj::Null).then_some(start)
+        (self.trailer.root != Obj::Null).then_some(start)
     }
 
     /// The section at `offset` (its entries fill gaps); its trailer.
@@ -637,8 +676,8 @@ impl File {
                     scan.add_trailer(dict);
                 } else if kind.is_name("ObjStm") {
                     streams.push(number);
-                } else if kind.is_name("Catalog") && scan.root.is_none() {
-                    scan.root = Some(Obj::Ref(number));
+                } else if kind.is_name("Catalog") && scan.trailer.root == Obj::Null {
+                    scan.trailer.root = Obj::Ref(number);
                 }
             }
             for number in streams {
@@ -765,13 +804,11 @@ impl File {
 
 impl Scan {
     fn add_trailer(&mut self, dict: &Dict) {
-        if *dict.get("Root") != Obj::Null {
-            self.root = Some(dict.get("Root").clone());
-        }
         // The last one counts.
         let older = std::mem::take(&mut self.trailer);
         self.trailer.fill(dict);
         for (own, old) in [
+            (&mut self.trailer.root, older.root),
             (&mut self.trailer.encrypt, older.encrypt),
             (&mut self.trailer.id, older.id),
             (&mut self.trailer.info, older.info),

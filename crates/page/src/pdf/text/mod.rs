@@ -6,6 +6,7 @@
 //! No text: scanned pages, and files whose password is not known.
 
 mod assemble;
+mod cid;
 mod cmap;
 mod content;
 mod crypt;
@@ -15,6 +16,7 @@ mod font;
 mod links;
 mod object;
 mod tables;
+mod update;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -25,6 +27,7 @@ use file::{File, MAX_STREAM, Page};
 pub(crate) use crypt::Refusal;
 pub(crate) use file::OpenError;
 pub(super) use links::{Link, Target};
+use update::Update;
 
 /// Stands for the hyphen at the end of a line inside a word: not part of
 /// the text when searching and copying.
@@ -82,6 +85,27 @@ impl Reader {
             numbers,
             fonts: Fonts::default(),
         })
+    }
+
+    /// What Windows' renderer needs appended to the file to load it, if
+    /// anything: usable cross-reference data, keys in a form it knows. The
+    /// flag says whether the password still has to go with it.
+    pub fn repairs(&self) -> (Vec<u8>, bool) {
+        let mut update = Update::new(&self.file);
+        let encrypt = self
+            .file
+            .security()
+            .filter(|s| s.revision == 6)
+            .and_then(|s| s.as_revision_5());
+        let own_key = encrypt.is_some();
+        if let Some(dict) = encrypt {
+            update.set_encrypt(dict);
+        }
+        let whole = !self.file.sound();
+        if update.is_empty() && !whole {
+            return (Vec::new(), true);
+        }
+        (update.finish(whole), !own_key)
     }
 
     pub fn page_count(&self) -> usize {

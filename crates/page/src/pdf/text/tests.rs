@@ -235,6 +235,110 @@ fn foreign_files_have_no_text() {
     assert_eq!(strings(classic(&image, "")), [""]);
 }
 
+/// The same document by other programs, with revisions 2 (RC4, 40 bits), 3
+/// (RC4, 128 bits), 4 (AES-128, in object streams), 5 and 6 (AES-256).
+const ENCRYPTED: [&[u8]; 5] = [
+    include_bytes!("fixtures/r2.pdf"),
+    include_bytes!("fixtures/r3.pdf"),
+    include_bytes!("fixtures/r4.pdf"),
+    include_bytes!("fixtures/r5.pdf"),
+    include_bytes!("fixtures/r6.pdf"),
+];
+
+#[test]
+fn encrypted_files_open_with_either_password() {
+    for bytes in ENCRYPTED {
+        let bytes = Arc::new(bytes.to_vec());
+        for password in ["user", "owner"] {
+            let mut r = Reader::open(bytes.clone(), password).unwrap();
+            let page = r.page(0);
+            assert_eq!(string(&page), "Secret");
+            // Strings are encrypted too.
+            assert_eq!(
+                page.links[0].target,
+                Target::Url("https://example.com/a".into())
+            );
+        }
+        for wrong in ["", "User", "a much longer password than any algorithm pads"] {
+            assert_eq!(
+                Reader::open(bytes.clone(), wrong).err(),
+                Some(OpenError::Encrypted(Refusal::Password))
+            );
+        }
+        // Damaged anywhere: no panic, and never without the password.
+        for i in (0..bytes.len()).step_by(7) {
+            let mut changed = bytes.to_vec();
+            changed[i] ^= 0x15;
+            if let Ok(mut r) = Reader::open(Arc::new(changed), "user") {
+                r.page(0);
+            }
+        }
+    }
+}
+
+/// `bytes` with what the reader wants appended for Windows' renderer, and
+/// whether it needs the password.
+fn repaired(bytes: &[u8], password: &str) -> (Vec<u8>, bool) {
+    let r = Reader::open(Arc::new(bytes.to_vec()), password).unwrap();
+    let (update, needs_password) = r.repairs();
+    ([bytes, &update].concat(), needs_password)
+}
+
+#[test]
+fn repairs_make_files_other_readers_open() {
+    // Revision 6 becomes 5 with an empty password; the others stay.
+    let (file, needs_password) = repaired(ENCRYPTED[4], "owner");
+    assert!(!needs_password);
+    let mut r = Reader::open(Arc::new(file), "").unwrap();
+    assert_eq!(r.file.security().unwrap().revision, 5);
+    assert_eq!(string(&r.page(0)), "Secret");
+    assert_eq!(repaired(ENCRYPTED[3], "user"), (ENCRYPTED[3].to_vec(), true));
+
+    // Lost cross-reference data is written again, for either form.
+    let objects = document(&TWO);
+    let sound = classic(&objects, "");
+    assert_eq!(repaired(&sound, "").0, sound);
+    for file in [sound, compressed(&objects)] {
+        let end = file.windows(9).rposition(|w| w == b"startxref").unwrap();
+        let (fixed, _) = repaired(&file[..end], "");
+        let r = Reader::open(Arc::new(fixed.clone()), "").unwrap();
+        assert!(r.file.sound());
+        assert_eq!(strings(fixed), ["Hello", "World"]);
+    }
+}
+
+/// The text of a page showing `codes` (hexadecimal) in a composite font.
+fn composite(encoding: &str, ordering: &str, codes: &str) -> PageText {
+    let mut objects = document(&[&format!("BT /F1 10 Tf 10 50 Td <{codes}> Tj ET")]);
+    objects[2] = format!(
+        "<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /{encoding}
+        /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /DW 1000 /W [34 [600] 264 [500]]
+        /CIDSystemInfo << /Registry (Adobe) /Ordering ({ordering}) /Supplement 2 >> >>] >>"
+    )
+    .into_bytes();
+    read(classic(&objects, "")).remove(0)
+}
+
+#[test]
+fn predefined_cmaps_and_collections_have_text() {
+    let text = |encoding, ordering, codes| string(&composite(encoding, ordering, codes));
+    assert_eq!(text("Identity-H", "Japan1", "0022034B04B0"), "Aあ一");
+    assert_eq!(text("Identity-H", "GB1", "002211CF"), "A中");
+    assert_eq!(text("Identity-H", "Korea1", "0022043E"), "A가");
+    assert_eq!(text("90ms-RKSJ-H", "Japan1", "93FA967B41"), "日本A");
+    assert_eq!(text("H", "Japan1", "467C4B5C"), "日本");
+    assert_eq!(text("GBK-EUC-H", "GB1", "D6D061"), "中a");
+    assert_eq!(text("UniCNS-UTF16-H", "CNS1", "4E2D0041"), "中A");
+    // Widths go by CID: `A` is proportional in one, half-width in the other.
+    let width = |encoding, codes| {
+        let c = composite(encoding, "Japan1", codes).chars[0];
+        (f64::from(c.x1 - c.x0) / 65_535.0 * 200.0 * 100.0).round() as i32
+    };
+    assert_eq!(width("UniJIS-UTF16-H", "0041"), 600);
+    assert_eq!(width("90ms-RKSJ-H", "41"), 500);
+    assert_eq!(width("90msp-RKSJ-H", "41"), 600);
+}
+
 /// The text of one page showing `content`.
 fn shown(content: &str) -> String {
     strings(classic(&document(&[content]), "")).remove(0)
