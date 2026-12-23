@@ -43,6 +43,7 @@ use crate::forms::{self, Kind};
 use crate::frames::FrameBridge;
 use crate::images::{self, ImageSource};
 use crate::loader::{FetchCx, Loader, Payload, Target, Work};
+use crate::motion::Asked;
 use crate::scripts::{self, FragmentMarks};
 use crate::svg;
 
@@ -666,7 +667,7 @@ impl DocState {
     /// style computation after sheet/media changes or log overflow), then
     /// image source selection and the title.
     pub fn update_style(&mut self) {
-        self.restyle(true);
+        self.restyle(None);
         self.check_images();
         self.check_css_images();
         self.check_svgs();
@@ -683,13 +684,19 @@ impl DocState {
     /// from the last frame (they advance once per frame, as in the HTML
     /// event loop's "update animations" step).
     pub fn update_style_query(&mut self) {
-        self.restyle(false);
+        self.restyle(Some(Asked::Boxes));
     }
 
-    fn restyle(&mut self, frame: bool) {
+    /// [`Self::update_style_query`] for a question about one node.
+    fn update_node_style(&mut self, node: NodeId) {
+        self.restyle(Some(Asked::Node(node)));
+    }
+
+    /// `asked`: for a question from script instead of a frame.
+    fn restyle(&mut self, asked: Option<Asked>) {
         let started = std::time::Instant::now();
         let full = self.restyle_all || self.pending.overflowed || self.sheets_dirty;
-        self.restyle_inner(frame);
+        self.restyle_inner(asked);
         if *crate::engine::TRACE_ENGINE && started.elapsed().as_millis() >= 20 {
             eprintln!(
                 "lumen-engine: style {} {} ms",
@@ -699,7 +706,7 @@ impl DocState {
         }
     }
 
-    fn restyle_inner(&mut self, frame: bool) {
+    fn restyle_inner(&mut self, asked: Option<Asked>) {
         self.collect_changes();
         if std::mem::take(&mut self.sheets_dirty) {
             self.rebuild_sheets();
@@ -768,31 +775,31 @@ impl DocState {
         }
         self.motion_plan.stale |= !nodes.is_empty();
         // Running CSS animations and transitions advance once per frame; the
-        // ones nobody sees when script asks for a value (once per task, as
-        // Chrome's timeline stands still inside one: a read/write loop must
-        // not re-cascade each time).
-        if !frame && self.motion_plan.behind(now, self.viewport.visible) {
-            // What shows keeps the values of the last frame.
-            nodes.extend(self.motion_plan.hidden());
+        // ones nobody sees when script asks for a value that depends on them
+        // (once per task, as Chrome's timeline stands still inside one: a
+        // read/write loop must not re-cascade each time).
+        let visible = self.viewport.visible;
+        if asked.is_some() && !visible && self.motion_plan.behind(now) {
+            self.motion_plan.settle(now);
+            self.tick_motion(None);
+            self.motion_plan.ticked(now, false);
+            return;
+        }
+        if let Some(asked) = asked {
             nodes.extend(self.motion_plan.settle(now));
+            if visible {
+                // What shows keeps the values of the last frame.
+                nodes.extend(self.motion_plan.take_behind(asked, &self.doc, now));
+            }
+        } else if visible {
+            nodes.extend(self.motion_plan.due(now));
+        }
+        if !nodes.is_empty() {
             nodes.sort_unstable();
             nodes.dedup();
-            let only = self.viewport.visible.then_some(&nodes[..]);
-            self.tick_motion(only);
-            self.motion_plan.ticked(now, false);
-        } else {
-            if !frame {
-                nodes.extend(self.motion_plan.settle(now));
-            } else if self.viewport.visible {
-                nodes.extend(self.motion_plan.due(now));
-            }
-            if !nodes.is_empty() {
-                nodes.sort_unstable();
-                nodes.dedup();
-                self.tick_motion(Some(&nodes));
-                if frame {
-                    self.motion_plan.ticked(now, true);
-                }
+            self.tick_motion(Some(&nodes));
+            if asked.is_none() {
+                self.motion_plan.ticked(now, true);
             }
         }
     }
@@ -3080,7 +3087,7 @@ impl ScriptHost for DocState {
         element: NodeId,
         pseudo: Option<PseudoElement>,
     ) -> Option<Arc<ComputedStyle>> {
-        self.update_style_query();
+        self.update_node_style(element);
         if !self.doc.is_connected(element) {
             return None;
         }
@@ -3107,7 +3114,7 @@ impl ScriptHost for DocState {
     }
 
     fn layout_rects(&mut self, node: NodeId) -> Vec<Rect> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         let rects = self.layout.document_rects_in(
             node,
@@ -3119,7 +3126,7 @@ impl ScriptHost for DocState {
     }
 
     fn text_rects(&mut self, node: NodeId, bytes: std::ops::Range<usize>) -> Vec<Rect> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         self.layout
             .document_text_rects(node, bytes, self.viewport.scroll, &self.geometry)
@@ -3129,20 +3136,20 @@ impl ScriptHost for DocState {
         &mut self,
         node: NodeId,
     ) -> Option<(lumen_common::geom::EdgeSizes, lumen_common::geom::EdgeSizes)> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         self.layout.used_edges(node, self.styles.get(node))
     }
 
     fn layout_box(&mut self, node: NodeId) -> Option<Rect> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         let i = self.layout.own_fragment(node, self.styles.get(node))?;
         Some(self.layout.element_rect(i))
     }
 
     fn offset_box(&mut self, node: NodeId) -> Option<(Rect, Rect)> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         let found = self.layout.own_fragment(node, self.styles.get(node));
         let is_inline = found.is_none_or(|i| {
@@ -3218,7 +3225,7 @@ impl ScriptHost for DocState {
     }
 
     fn svg_transform(&mut self, node: NodeId) -> Option<lumen_common::geom::Affine> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         let svg = svg::outermost_svg_of(&self.doc, node).filter(|&s| s != node)?;
         let size = unscaled_svg_size(&self.doc, &self.layout, svg);
@@ -3226,7 +3233,7 @@ impl ScriptHost for DocState {
     }
 
     fn layout_insets(&mut self, node: NodeId) -> Option<lumen_common::geom::Edges<Option<f32>>> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         self.layout.resolved_insets(node)
     }
@@ -3297,7 +3304,7 @@ impl ScriptHost for DocState {
     }
 
     fn grid_tracks(&mut self, node: NodeId) -> Option<lumen_common::layout::GridTracks> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         self.layout.grid_tracks.get(&node).cloned()
     }
@@ -3376,7 +3383,7 @@ impl ScriptHost for DocState {
     }
 
     fn custom_property(&mut self, element: NodeId, name: &str) -> Option<String> {
-        self.update_style_query();
+        self.update_node_style(element);
         if !self.doc.is_connected(element) {
             return None;
         }
