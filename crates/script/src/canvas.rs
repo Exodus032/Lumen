@@ -708,7 +708,7 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
         (sh.paint)();
         true
     });
-    def!("pixels", |sh, ctx: Ctx<'js>, data: Value<'js>, kind: u8| -> Result<rquickjs::TypedArray<'js, u8>> {
+    def!("pixels", |_sh, ctx: Ctx<'js>, data: Value<'js>, kind: u8| -> Result<rquickjs::TypedArray<'js, u8>> {
         let bytes = js_bytes(data).and_then(|b| pixels::stored(b, kind));
         rquickjs::TypedArray::new(ctx, bytes.unwrap_or_default())
     });

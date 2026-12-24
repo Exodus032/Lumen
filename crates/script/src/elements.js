@@ -9,7 +9,7 @@ const { I, N } = this;
 const G = globalThis;
 const { ID, KEY, getters, defineProps, memo, domErr, setAttr, removeAttr, nid, wrap, liveElements, insertNode, removeNode, document, HTML_CLASSES, htmlInits, HTMLElement, tokenList } = I;
 const attrOf = (el, a) => N.getAttr(nid(el), a);
-const constants = I.constants = (C, prefix, names, from = 0) => names.split(' ').forEach((k, i) => { for (const o of [C, C.prototype]) Object.defineProperty(o, prefix + k, { value: i + from, enumerable: true, configurable: true }); });
+const constants = I.constants = (C, prefix, names, from = 0) => names.split(' ').forEach((k, i) => { for (const o of [C, C.prototype]) Object.defineProperty(o, prefix + k, { value: i + from, enumerable: true }); });
 const setterError = (C, k, why) => `Failed to set the '${k}' property on '${C}': ${why}`;
 
 // --- reflection -------------------------------------------------------------

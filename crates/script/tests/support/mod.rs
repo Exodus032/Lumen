@@ -1550,6 +1550,16 @@ pub fn fixture_canvas() -> Fixture {
     fixture
 }
 
+/// [`fixture`] that draws and measures with the real painter and fonts (on
+/// an `OffscreenCanvas`; elements have no bitmap).
+pub fn fixture_painting() -> Fixture {
+    let mut f = fixture();
+    f.services.canvas = Arc::new(PaintCanvas::new());
+    f.services.text = Arc::new(lumen_text::LumenTextSystem::new());
+    f.ctx = ScriptEngine::new().create_context(f.host.clone(), &f.services);
+    f
+}
+
 /// [`fixture`] whose host offers a waker like the shell's, so worker-originated
 /// repaint notifications can be observed (`host.wake_count()`).
 pub fn fixture_waking() -> Fixture {

@@ -4272,7 +4272,7 @@ function onPlayerEvents(el, s, events) {
       maybePlaying(el, s);
     } else if (tag === 'ended') onEnded(el, s);
     else if (tag === 'error') {
-      if (e[1] === 4 && s.readyState === HAVE_NOTHING) unplayable(el, s, e[2]);
+      if (e[1] === 4 && s.readyState === HAVE_NOTHING) unplayable(el, s, 'MEDIA_ELEMENT_ERROR: Format error');
       else fail(el, s, e[1], e[2]);
     }
   }
@@ -5017,7 +5017,8 @@ I.mediaAttr = (id, name) => {
       if (s.networkState === NET_NO_SOURCE || s.networkState === NET_EMPTY) startLoad(wrap(media));
       return;
     }
-    if (name !== 'src') return;
+    // (Without `src` it goes on with what it has.)
+    if (name !== 'src' || value === null) return;
     const el = wrap(id);
     if (el) startLoad(el);
   };
@@ -6084,7 +6085,7 @@ defineProps(MediaSession.prototype, {
     if (!SESSION_ACTIONS.includes(String(action))) throw new TypeError(`${what}The provided value '${action}' is not a valid enum value of type MediaSessionAction.`);
     if (handler != null && typeof handler !== 'function') throw new TypeError(what + "parameter 2 is not of type 'Function'.");
   },
-  setPositionState(state) {
+  setPositionState(state = undefined) {
     const no = why => { throw new TypeError("Failed to execute 'setPositionState' on 'MediaSession': " + why); };
     const o = state ?? {}, has = k => o[k] !== undefined;
     if (!has('duration')) { if (has('position') || has('playbackRate')) no('The duration must be provided.'); return; }
@@ -6171,8 +6172,41 @@ const legacyMedia = (got, name, c, ok, err) => {
   I.mstream.getUserMedia(c, 'Navigator').then(s => ok(s), e => err(e));
 };
 class MediaCapabilities { constructor() { illegal(); } }
-const capabilityInfo = cfg => {
-  const parts = ['video', 'audio'].filter(kind => cfg && cfg[kind]).map(kind => [kind, String(cfg[kind].contentType)]);
+// `MediaDecodingConfiguration`, its members in Web IDL's order: the kinds
+// it has, with what matters of each.
+const decodingConfig = (args, what) => {
+  if (!args.length) throw new TypeError(what + '1 argument required, but only 0 present.');
+  const cfg = args[0] ?? {}, isDictionary = v => typeof v === 'object' || typeof v === 'function';
+  if (!isDictionary(cfg)) throw new TypeError(what + "The provided value is not of type 'MediaDecodingConfiguration'.");
+  const parts = [];
+  for (const [kind, name] of [['audio', 'AudioConfiguration'], ['video', 'VideoConfiguration']]) {
+    const c = cfg[kind], at = `${what}Failed to read the '${kind}' property from 'MediaConfiguration': `;
+    if (c === undefined) continue;
+    if (c !== null && !isDictionary(c)) throw new TypeError(`${at}The provided value is not of type '${name}'.`);
+    const part = { kind };
+    for (const [k, number] of kind === 'audio' ? [['contentType']] : [['bitrate', 1], ['contentType'], ['framerate', 1], ['hdrMetadataType'], ['height', 1], ['transferFunction'], ['width', 1]]) {
+      const v = c?.[k], from = `${at}Failed to read the '${k}' property from '${name}': `;
+      if (v === undefined) {
+        if (k === 'hdrMetadataType' || k === 'transferFunction') continue;
+        throw new TypeError(from + 'Required member is undefined.');
+      }
+      part[k] = number ? Number(v) : String(v);
+      if (k === 'framerate' && !isFinite(part[k])) throw new TypeError(from + 'The provided double value is non-finite.');
+    }
+    parts.push(part);
+  }
+  const from = "Failed to read the 'type' property from 'MediaDecodingConfiguration': ";
+  if (cfg.type === undefined) throw new TypeError(`${what}${from}Required member is undefined.`);
+  const type = String(cfg.type);
+  if (!['file', 'media-source', 'webrtc'].includes(type)) throw new TypeError(`${what}${from}The provided value '${type}' is not a valid enum value of type MediaDecodingType.`);
+  if (!parts.length) throw new TypeError(what + 'The configuration dictionary has neither |video| nor |audio| specified and needs at least one of them.');
+  for (const p of parts) {
+    const [major, minor] = p.contentType.split(';')[0].trim().toLowerCase().split('/');
+    if (!minor || major !== p.kind && major !== 'application' || p.kind === 'video' && !(p.framerate > 0)) throw new TypeError(`${what}The ${p.kind} configuration dictionary is not valid.`);
+  }
+  return [type, parts];
+};
+const capabilityInfo = ([source, parts]) => {
   I.loadChunk('media');
   // Each type names one codec of its kind, with its profile.
   const names = (kind, type) => {
@@ -6185,13 +6219,19 @@ const capabilityInfo = cfg => {
     const mime = type.split(';')[0].trim().toLowerCase();
     return G.RTCRtpReceiver.getCapabilities(kind).codecs.some(c => c.mimeType.toLowerCase() === mime);
   };
-  const plays = type => (cfg.type === 'file' ? G.document.createElement('video').canPlayType(type) !== '' : G.MediaSource.isTypeSupported(type));
-  const supported = parts.length > 0 && parts.every(([kind, type]) => (cfg.type === 'webrtc' ? received(kind, type) : names(kind, type) && plays(type)));
-  const powerEfficient = supported && cfg.type !== 'webrtc' && parts.every(([, type]) => I.M.powerEfficient(type));
-  return Promise.resolve({ powerEfficient, smooth: supported, supported, keySystemAccess: null });
+  const plays = p => {
+    // (High dynamic range is not converted to the screen's.)
+    if (p.hdrMetadataType !== undefined || ['pq', 'hlg'].includes(p.transferFunction)) return false;
+    const sized = p.kind === 'video' ? `${p.contentType}; width=${p.width}; height=${p.height}; framerate=${p.framerate}` : p.contentType;
+    if (I.M.isTypeSupported(sized)) return true;
+    return source === 'file' && !I.M.isTypeSupported(p.contentType) && I.M.canPlayType(p.contentType) !== '';
+  };
+  const supported = parts.every(p => (source === 'webrtc' ? received(p.kind, p.contentType) : names(p.kind, p.contentType) && plays(p)));
+  const powerEfficient = supported && source !== 'webrtc' && parts.every(p => I.M.powerEfficient(p.contentType));
+  return { powerEfficient, smooth: supported, supported, keySystemAccess: null };
 };
 defineProps(MediaCapabilities.prototype, {
-  decodingInfo(cfg) { return capabilityInfo(cfg); },
+  async decodingInfo(cfg) { return capabilityInfo(decodingConfig(arguments, "Failed to execute 'decodingInfo' on 'MediaCapabilities': ")); },
   async encodingInfo(cfg) {
     const what = "Failed to execute 'encodingInfo' on 'MediaCapabilities': ";
     if (!cfg || cfg.type === undefined) throw new TypeError(what + "Failed to read the 'type' property from 'MediaEncodingConfiguration': Required member is undefined.");
@@ -7851,24 +7891,30 @@ const permissions = Object.create(Permissions.prototype);
 // --- Notifications ----------------------------------------------------------
 const notes = new Map();
 const absUrl = u => { if (u === undefined || u === null || u === '') return ''; try { return new G.URL(String(u), G.document.baseURI).href; } catch (_) { return ''; } };
-class Notification extends EventTarget {
-  constructor(title, options) {
-    needArgs(arguments.length, 1, 'Notification');
-    super();
+// `reg`: the service worker registration it belongs to, if any.
+function showNote(note, title, options, reg, what) {
     const o = options == null ? {} : options;
-    const err = m => new TypeError(`Failed to construct 'Notification': ${m}`);
-    if (o.actions !== undefined && [...o.actions].length) throw err('Actions are only supported for persistent notifications shown using ServiceWorkerRegistration.showNotification().');
+    const err = m => new TypeError(what + m);
+    if (o.actions !== undefined && [...o.actions].length && !reg) throw err('Actions are only supported for persistent notifications shown using ServiceWorkerRegistration.showNotification().');
     if (o.silent && o.vibrate !== undefined) throw err('Silent notifications must not specify vibration patterns.');
     if (o.renotify && !o.tag) throw err('Notifications which set the renotify flag must specify a non-empty tag.');
-    const k = this[KEY] = {
-      title: String(title), dir: ['ltr', 'rtl'].includes(o.dir) ? o.dir : 'auto', lang: String(o.lang ?? ''), body: String(o.body ?? ''), tag: String(o.tag ?? ''),
+    const k = note[KEY] = {
+      reg, title: String(title), dir: ['ltr', 'rtl'].includes(o.dir) ? o.dir : 'auto', lang: String(o.lang ?? ''), body: String(o.body ?? ''), tag: String(o.tag ?? ''),
       icon: absUrl(o.icon), image: absUrl(o.image), badge: absUrl(o.badge), timestamp: o.timestamp === undefined ? Date.now() : Number(o.timestamp),
       renotify: !!o.renotify, silent: !!o.silent, requireInteraction: !!o.requireInteraction, data: o.data ?? null, id: 0,
     };
     k.id = P.notify(k.title, k.body, k.icon, k.tag, (k.silent ? 1 : 0) | (k.requireInteraction ? 2 : 0));
-    if (k.id) notes.set(k.id, this);
+    // (One of the same tag is replaced.)
+    if (k.tag && reg) for (const [id, n] of notes) if (n[KEY].reg === reg && n[KEY].tag === k.tag) notes.delete(id);
+    if (k.id) notes.set(k.id, note);
+}
+class Notification extends EventTarget {
+  constructor(title, options) {
+    needArgs(arguments.length, 1, 'Notification');
+    super();
+    showNote(this, title, options, null, "Failed to construct 'Notification': ");
     // Without permission the notification fails to show (Chrome: `error`).
-    G.setTimeout(() => dispatch(this, new Event(k.id ? 'show' : 'error')), 0);
+    G.setTimeout(() => dispatch(this, new Event(this[KEY].id ? 'show' : 'error')), 0);
   }
   static get permission() { const s = P.state('notifications'); return s === 'prompt' ? 'default' : s; }
   static get maxActions() { return 2; }
@@ -7892,6 +7938,20 @@ getters(Notification.prototype, {
   renotify() { return this[KEY].renotify; }, silent() { return this[KEY].silent; }, requireInteraction() { return this[KEY].requireInteraction; }, data() { return this[KEY].data; }, actions() { return Object.freeze([]); },
 });
 onProps(Notification, ['click', 'close', 'error', 'show']);
+// `ServiceWorkerRegistration.showNotification()` and `getNotifications()`.
+I.registrationNotes = {
+  async show(reg, args) {
+    const what = "Failed to execute 'showNotification' on 'ServiceWorkerRegistration': ";
+    if (!args.length) throw new TypeError(what + '1 argument required, but only 0 present.');
+    if (!reg.active) throw new TypeError(what + 'No active registration available on the ServiceWorkerRegistration.');
+    if (Notification.permission !== 'granted') throw new TypeError(what + 'No notification permission has been granted for this origin.');
+    showNote(Reflect.construct(EventTarget, [], Notification), args[0], args[1], reg, what);
+  },
+  async list(reg, filter) {
+    const tag = filter == null || filter.tag === undefined ? '' : String(filter.tag);
+    return [...notes.values()].filter(n => n[KEY].reg === reg && (!tag || n[KEY].tag === tag));
+  },
+};
 I.notificationEvent = (id, click) => {
   const n = notes.get(id);
   if (!n) return;

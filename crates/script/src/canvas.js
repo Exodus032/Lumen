@@ -1609,14 +1609,17 @@ function latin1(u8) {
 // Attribute changes reset the bitmap and the context state (HTML §4.12.5.1).
 I.canvasAttr = (id, name) => { name = String(name).toLowerCase(); if ((name === 'width' || name === 'height') && N.name(id) === 'canvas') I.canvasResized(I.wrap(id)); };
 
-function createImageBitmap(source, ...rest) {
-  return new Promise(resolve => {
-    if (arguments.length < 1) count(arguments.length, 1, BITMAP);
-    if (rest.length > 1 && rest.length < 4) throw new TypeError(BITMAP + 'Overload resolution failed.');
-    const crop = rest.length > 1 ? rest.slice(0, 4).map(v => enforce(v, BITMAP)) : null;
-    resolve(makeImageBitmapFrom(source, crop, crop ? rest[4] : rest[0]));
-  });
-}
+// (A method, not a constructor.)
+const { createImageBitmap } = {
+  createImageBitmap(source, ...rest) {
+    return new Promise(resolve => {
+      if (arguments.length < 1) count(arguments.length, 1, BITMAP);
+      if (rest.length > 1 && rest.length < 4) throw new TypeError(BITMAP + 'Overload resolution failed.');
+      const crop = rest.length > 1 ? rest.slice(0, 4).map(v => enforce(v, BITMAP)) : null;
+      resolve(makeImageBitmapFrom(source, crop, crop ? rest[4] : rest[0]));
+    });
+  },
+};
 
 I.canvasHas2D = el => STATES.has(el);
 I.canvasSourceInfo = sourceInfo;

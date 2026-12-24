@@ -51,6 +51,8 @@ class ServiceWorkerRegistration extends EventTarget {
   }
   update() { return request(job => SWN.update(job, this[KEY].id)); }
   unregister() { return Promise.resolve(SWN.unregister(this[KEY].id)); }
+  getNotifications(filter = undefined) { I.loadChunk('perm'); return I.registrationNotes.list(this, filter); }
+  showNotification(title, options = undefined) { I.loadChunk('perm'); return I.registrationNotes.show(this, arguments); }
 }
 handlers(ServiceWorkerRegistration, ['updatefound']);
 tag(ServiceWorkerRegistration, 'ServiceWorkerRegistration');

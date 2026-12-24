@@ -156,7 +156,6 @@ fn classify(codec: &str) -> Option<CodecName> {
     if let Some(rest) = codec.strip_prefix("av01.") {
         return av1(rest);
     }
-    let codec = codec.to_ascii_lowercase();
     if let Some(rest) = codec.strip_prefix("avc1.") {
         if rest.len() != 6 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
@@ -179,7 +178,7 @@ fn classify(codec: &str) -> Option<CodecName> {
         }
         return None;
     }
-    if codec == "vp8" {
+    if codec == "vp8" || codec == "vp8.0" {
         return Some(CodecName::Vp8);
     }
     if codec == "vp9" {

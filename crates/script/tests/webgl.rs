@@ -831,3 +831,94 @@ fn contexts_share_the_memory_of_the_tab() {
         "0"
     );
 }
+
+/// The errors and defaults of Chromium.
+#[test]
+fn state_errors_match_chromium() {
+    let mut f = fixture();
+    f.run(
+        r#"globalThis.g = document.createElement('canvas').getContext('webgl');
+        globalThis.why = f => { try { f(); return g.getError(); } catch (e) { return e.name + ': ' + e.message; } };
+        globalThis.errors = [() => g.lineWidth(0), () => g.lineWidth(5), () => g.clearColor(2, NaN, -1, 1), () => g.blendFunc(g.CONSTANT_COLOR, g.CONSTANT_ALPHA),
+          () => g.blendFunc(5, 1), () => g.stencilFunc(1, 2, 3), () => g.stencilOp(1, 2, 3), () => g.cullFace(1), () => g.frontFace(1), () => g.depthFunc(1), () => g.depthRange(1, 0),
+          () => g.hint(1, 2), () => g.uniform1f(null, 1), () => g.getParameter(0x9245)].map(why).join();"#,
+    );
+    assert_eq!(
+        f.eval("errors"),
+        "1281,0,0,1282,1280,1280,1280,1280,1280,1280,1282,1280,0,1280"
+    );
+    for (js, want) in [
+        ("[...g.getParameter(g.COLOR_CLEAR_VALUE)].join()", "2,0,-1,1"),
+        ("[g.getParameter(g.IMPLEMENTATION_COLOR_READ_FORMAT) === g.RGBA, g.getParameter(g.IMPLEMENTATION_COLOR_READ_TYPE) === g.UNSIGNED_BYTE].join()", "true,true"),
+        ("(e => [Object.getOwnPropertyNames(e).length, String(e), e === g.getExtension('WEBGL_DEBUG_RENDERER_INFO'), typeof g.getParameter(e.UNMASKED_RENDERER_WEBGL)].join())(g.getExtension('WEBGL_debug_renderer_info'))", "0,[object WebGLDebugRendererInfo],true,string"),
+        ("why(() => g.shaderSource(null, ''))", "TypeError: Failed to execute 'shaderSource' on 'WebGLRenderingContext': parameter 1 is not of type 'WebGLShader'."),
+        ("why(() => g.bindBuffer(g.ARRAY_BUFFER, {}))", "TypeError: Failed to execute 'bindBuffer' on 'WebGLRenderingContext': parameter 2 is not of type 'WebGLBuffer'."),
+        ("why(() => g.enable())", "TypeError: Failed to execute 'enable' on 'WebGLRenderingContext': 1 argument required, but only 0 present."),
+        ("why(() => WebGLRenderingContext.prototype.getError())", "TypeError: Illegal invocation"),
+        // An object of another context, and a deleted one.
+        ("why(() => g.bindTexture(g.TEXTURE_2D, document.createElement('canvas').getContext('webgl').createTexture()))", "1282"),
+        ("why(() => { const b = g.createBuffer(); g.deleteBuffer(b); g.bindBuffer(g.ARRAY_BUFFER, b); })", "1282"),
+        ("document.createElement('canvas').getContext('WebGL')", "null"),
+        ("why(() => document.createElement('canvas').getContext('webgl', { powerPreference: 'x' }))", "TypeError: Failed to execute 'getContext' on 'HTMLCanvasElement': Failed to read the 'powerPreference' property from 'CanvasContextCreationAttributesModule': The provided value 'x' is not a valid enum value of type CanvasPowerPreference."),
+    ] {
+        assert_eq!(f.eval(js), want, "{js}");
+    }
+}
+
+/// `drawingBufferStorage()` changes the drawing buffer, not the canvas; a new
+/// canvas size leaves viewport and scissor box alone (as in Chromium).
+#[test]
+fn drawing_buffer_has_its_own_storage() {
+    let mut f = fixture();
+    f.run(
+        r#"globalThis.make = (type, o, w = 30, h = 20) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c.getContext(type, o); };
+        globalThis.size = g => [g.getError(), g.drawingBufferWidth, g.drawingBufferHeight, g.canvas.width, g.drawingBufferFormat].join();
+        globalThis.g = make('webgl2');"#,
+    );
+    for (js, want) in [
+        ("size(g)", "0,30,20,30,32856"),
+        ("make('webgl', { alpha: false }).drawingBufferFormat", "32849"),
+        ("size(make('webgl', {}, 0, 0))", "0,1,1,0,32856"),
+        ("(g.canvas.width = 50, [...g.getParameter(g.VIEWPORT), ...g.getParameter(g.SCISSOR_BOX)].join())", "0,0,30,20,0,0,30,20"),
+        ("(g.drawingBufferStorage(g.RGBA8, 10, 12), size(g))", "0,10,12,50,32856"),
+        ("(g.drawingBufferStorage(5, 1, 1), size(g))", "1280,10,12,50,32856"),
+        ("(g.drawingBufferStorage(g.RGBA8, 0, 1), size(g))", "1281,10,12,50,32856"),
+        ("(g.drawingBufferStorage(g.RGBA16F, 4, 4), size(g))", "1280,10,12,50,32856"),
+        ("(g.getExtension('EXT_color_buffer_float'), g.drawingBufferStorage(g.RGBA16F, 4, 4), size(g))", "0,4,4,50,34842"),
+        // It holds what a byte cannot.
+        ("(g.clearColor(2.5, 0, 0, 1), g.clear(g.COLOR_BUFFER_BIT), (p => (g.readPixels(3, 3, 1, 1, g.RGBA, g.FLOAT, p), p[0]))(new Float32Array(4)))", "2.5"),
+        ("(g.canvas.height = 8, size(g))", "0,50,8,50,34842"),
+    ] {
+        assert_eq!(f.eval(js), want, "{js}");
+    }
+}
+
+/// `WEBGL_lose_context`: the errors, events and the fresh state of Chromium.
+#[test]
+fn a_page_can_lose_and_restore_its_context() {
+    let mut f = fixture();
+    f.run(
+        r#"globalThis.g = document.createElement('canvas').getContext('webgl'); globalThis.log = [];
+        g.canvas.addEventListener('webglcontextlost', e => { log.push(e.type); if (globalThis.want) e.preventDefault(); });
+        g.canvas.addEventListener('webglcontextrestored', e => log.push(e.type, g.isContextLost()));
+        globalThis.x = g.getExtension('WEBGL_lose_context');
+        globalThis.old = g.createBuffer(); g.enable(g.BLEND);
+        x.restoreContext(); log.push(g.getError());
+        want = true; x.loseContext(); x.loseContext(); log.push(g.isContextLost(), g.getError(), g.getError(), g.getError(), g.drawingBufferWidth, g.getContextAttributes());
+        setTimeout(() => x.restoreContext(), 5); setTimeout(() => { console.log('done'); }, 60);"#,
+    );
+    f.pump_until(std::time::Duration::from_secs(5), |f| f.host.borrow().logs().len() == 1);
+    assert_eq!(
+        f.eval("log.map(String).join()"),
+        "1282,true,37442,1282,0,0,null,webglcontextlost,webglcontextrestored,false"
+    );
+    assert_eq!(
+        f.eval("[g.drawingBufferWidth, g.isEnabled(g.BLEND), g.isBuffer(old), (g.bindBuffer(g.ARRAY_BUFFER, old), g.getError()), g.isBuffer(g.createBuffer())].join()"),
+        "300,false,false,1282,false"
+    );
+    // Without `preventDefault()` it stays lost.
+    f.run("want = false; x.loseContext(); setTimeout(() => { g.getError(); x.restoreContext(); log = [g.getError(), g.isContextLost()]; console.log('done'); }, 20);");
+    f.pump_until(std::time::Duration::from_secs(5), |f| f.host.borrow().logs().len() == 2);
+    assert_eq!(f.eval("log.join()"), "1282,true");
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}

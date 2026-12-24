@@ -657,6 +657,7 @@ impl Graph {
             AudioCommand::InitParam { node, param, value } => {
                 if let Some(p) = self.param_mut(node, param) {
                     p.auto.init_value(value);
+                    p.sets = p.sets.wrapping_add(1);
                     p.publish();
                 }
             }

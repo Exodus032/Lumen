@@ -641,3 +641,23 @@ fn shape_cache_distinguishes_directions() {
         rtl
     );
 }
+
+/// `font-stretch` picks a face of that width, or sets the `wdth` axis of a
+/// variable font (Bahnschrift comes with Windows 10).
+#[test]
+fn font_stretch_narrows_a_variable_font() {
+    let Some(system) = system_with(&["Bahnschrift"]) else {
+        return;
+    };
+    let width = |stretch| {
+        let families = [FontFamily::Named("Bahnschrift".into())];
+        let mut font = desc(&families, 40.0, FontWeight::NORMAL, FontStyle::Normal);
+        font.settings = Some(Arc::new(lumen_common::text::FontSettings {
+            stretch,
+            ..Default::default()
+        }));
+        system.shape("Hamburg", &font).width
+    };
+    assert!(width(750) < width(0) * 0.9, "{} {}", width(750), width(0));
+    assert_eq!(width(1000), width(0));
+}

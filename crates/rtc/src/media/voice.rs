@@ -282,7 +282,7 @@ impl AudioReceiver {
 }
 
 /// Packets kept for later.
-const MAX_WAITING: usize = 150;
+const MAX_WAITING: usize = 250;
 
 /// Reorders packets and decides when each is played.
 #[derive(Default)]
@@ -295,6 +295,10 @@ pub(crate) struct JitterBuffer {
     /// Consecutive frames without a packet.
     gap: u32,
     long: u32,
+    /// Sound to have in hand at least (`jitterBufferTarget`), and packets
+    /// played since there was less.
+    pub hold_ms: f64,
+    short: u32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -331,7 +335,9 @@ impl JitterBuffer {
 
     /// Sound to have in hand before playing.
     fn target_ms(&self) -> f64 {
-        (20.0 + 3.0 * self.jitter).clamp(40.0, 400.0)
+        (20.0 + 3.0 * self.jitter)
+            .clamp(40.0, 400.0)
+            .max(self.hold_ms)
     }
 
     pub fn waiting_ms(&self) -> f64 {
@@ -347,13 +353,23 @@ impl JitterBuffer {
             self.next = self.waiting.keys().next().copied();
             return self.pull();
         };
+        if self.waiting_ms() + 20.0 < self.hold_ms {
+            // Stretch the sound until enough is in hand.
+            self.short += 1;
+            if self.short >= 5 {
+                self.short = 0;
+                return Play::Conceal;
+            }
+        }
         if let Some(p) = self.waiting.remove(&next) {
             self.gap = 0;
             self.next = Some(next + 1);
             // Too much in hand for a second: skip a frame to catch up.
-            if self.waiting_ms() > self.target_ms() + 60.0 {
+            let excess = self.waiting_ms() - self.target_ms();
+            if excess > 60.0 {
                 self.long += 1;
-                if self.long >= 50 {
+                // (Far too much, after the hold was let go: sooner.)
+                if self.long >= if excess > 400.0 { 5 } else { 50 } {
                     self.long = 0;
                     if self.waiting.remove(&(next + 1)).is_some() {
                         self.next = Some(next + 2);
@@ -417,6 +433,7 @@ fn play(source: &TrackSource, rx: &Receiver<AudioPacket>, stats: &AudioStats) {
             at
         };
         let mut channels = 2;
+        buffer.hold_ms = source.hold().as_secs_f64() * 1000.0;
         let n = match buffer.pull() {
             Play::Nothing => {
                 // Look again with the next packet, unless some are waiting.
@@ -522,6 +539,35 @@ mod tests {
             Play::Conceal => None,
             Play::Nothing => Some(255),
         }
+    }
+
+    /// `jitterBufferTarget`: the sound waits, also when asked for later, and
+    /// catches up when it is no longer.
+    #[test]
+    fn the_jitter_buffer_holds_what_it_is_asked_to() {
+        let mut b = JitterBuffer {
+            hold_ms: 200.0,
+            ..JitterBuffer::default()
+        };
+        let mut seq = 0;
+        let mut run = |b: &mut JitterBuffer, frames: usize| {
+            let mut played = 0;
+            for _ in 0..frames {
+                b.push(packet(seq), 20.0 * seq as f64);
+                seq += 1;
+                played += usize::from(matches!(b.pull(), Play::Packet(..)));
+            }
+            played
+        };
+        assert_eq!(run(&mut b, 9), 0);
+        run(&mut b, 20);
+        assert!((180.0..=200.0).contains(&b.waiting_ms()));
+        b.hold_ms = 400.0;
+        run(&mut b, 100);
+        assert!((360.0..=400.0).contains(&b.waiting_ms()), "{}", b.waiting_ms());
+        b.hold_ms = 0.0;
+        run(&mut b, 1000);
+        assert!(b.waiting_ms() <= 120.0, "{}", b.waiting_ms());
     }
 
     #[test]

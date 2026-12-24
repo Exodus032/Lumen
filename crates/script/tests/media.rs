@@ -929,7 +929,8 @@ fn decoding_info_agrees_with_the_other_answers() {
     let mut f = media_fixture(FakeMedia::new());
     f.run(
         "var out = [];
-         const good = { contentType: 'video/mp4; codecs=\"avc1.64001f\"' }, bad = { contentType: 'video/mp4; codecs=\"av01.0.05M.08\"' };
+         const size = { width: 640, height: 360, bitrate: 1e6, framerate: 30 };
+         const good = { contentType: 'video/mp4; codecs=\"avc1.64001f\"', ...size }, bad = { contentType: 'video/mp4; codecs=\"av01.0.05M.08\"', ...size };
          const mute = { contentType: 'audio/webm; codecs=\"opus\"' };
          (async () => {
            for (const type of ['file', 'media-source'])
@@ -958,4 +959,112 @@ fn media_source_objects_have_handler_attributes() {
         f.eval("ms.onsourceopen + typeof ms.onsourceended"),
         "nullfunction"
     );
+}
+
+/// The checks and defaults of Chromium.
+#[test]
+fn media_members_check_like_chromium() {
+    let media = FakeMedia::new();
+    loaded(&media);
+    let mut f = media_fixture(media.clone());
+    f.run(
+        "var log = []; var v = document.createElement('video');
+         var why = f => { try { return String(f()); } catch (e) { return e.name + ': ' + e.message; } };
+         v.onratechange = () => log.push(v.playbackRate + ' ' + v.defaultPlaybackRate); 0",
+    );
+    let rate = "Failed to set the 'playbackRate' property on 'HTMLMediaElement'";
+    for (js, want) in [
+        ("v.playbackRate = 17".to_owned(), format!("NotSupportedError: {rate}: The provided playback rate (17) is not in the supported playback range.")),
+        ("v.playbackRate = NaN".to_owned(), format!("TypeError: {rate}: The provided double value is non-finite.")),
+        ("(v.defaultPlaybackRate = 20, v.defaultPlaybackRate)".to_owned(), "1".to_owned()),
+        ("(v.currentTime = -1, v.currentTime)".to_owned(), "-1".to_owned()),
+        ("v.buffered.start(0)".to_owned(), "IndexSizeError: Failed to execute 'start' on 'TimeRanges': The index provided (0) is greater than or equal to the maximum bound (0).".to_owned()),
+        ("[v.webkitDecodedFrameCount, v.webkitDroppedFrameCount, v.webkitAudioDecodedByteCount, v.webkitVideoDecodedByteCount].join()".to_owned(), "0,0,0,0".to_owned()),
+        ("new MediaSource().setLiveSeekableRange(0, 1)".to_owned(), "InvalidStateError: Failed to execute 'setLiveSeekableRange' on 'MediaSource': The MediaSource's readyState is not 'open'.".to_owned()),
+        ("new MediaSource().addSourceBuffer('')".to_owned(), "TypeError: Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided is empty".to_owned()),
+        ("Object.keys(Object.getOwnPropertyDescriptors(VideoPlaybackQuality.prototype)).includes('totalFrameDelay')".to_owned(), "false".to_owned()),
+    ] {
+        assert_eq!(f.eval(&format!("why(() => {js})")), want, "{js}");
+    }
+    f.run("v.playbackRate = 2; v.playbackRate = 2; v.defaultPlaybackRate = 3; 0");
+    f.ctx.run_pending(Instant::now());
+    f.run("v.src = '/clip.mp4'; 0");
+    f.ctx.run_pending(Instant::now());
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("log.join()"), "2 3,2 3,3 3");
+    assert_eq!(
+        f.eval("[v.webkitDecodedFrameCount, v.webkitDroppedFrameCount, v.webkitAudioDecodedByteCount, v.webkitVideoDecodedByteCount].join()"),
+        "10,1,3000,90000"
+    );
+    // At a rate of 0 the media stands, but is not paused.
+    f.run("v.muted = true; v.play(); v.playbackRate = 0; 0");
+    f.ctx.run_pending(Instant::now());
+    let player = media.player(0);
+    assert_eq!(f.eval("v.paused + ' ' + v.playbackRate"), "false 0");
+    assert!(!player.playing.load(std::sync::atomic::Ordering::SeqCst));
+    f.run("v.playbackRate = 1; 0");
+    assert!(player.playing.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+/// `enter`, `exit` and `cuechange` at the times of the cues; a list tells
+/// about its tracks.
+#[test]
+fn text_track_cues_follow_the_media() {
+    let media = FakeMedia::new();
+    loaded(&media);
+    let mut f = media_fixture(media.clone());
+    listen(&mut f);
+    start(&mut f);
+    f.run(
+        "var got = []; v.muted = true;
+         for (const type of ['change', 'addtrack', 'removetrack']) v.textTracks['on' + type] = e => got.push(type + (e.track ? ' ' + e.track.label : ''));
+         var t = v.addTextTrack('metadata', 'A');
+         t.oncuechange = () => got.push('cues ' + (t.activeCues && [...t.activeCues].map(c => c.text)));
+         for (const [a, b, text] of [[1, 3, 'x'], [2, 4, 'y'], [8, 9, 'z']]) { const c = new VTTCue(a, b, text); c.onenter = c.onexit = e => got.push(e.type + ' ' + c.text); t.addCue(c); }
+         var el = document.createElement('track'); el.label = 'B'; v.append(el); v.play(); 0",
+    );
+    let player = media.player(0);
+    let mut clock = Instant::now();
+    let mut at = |f: &mut Fixture, seconds: f64| {
+        *player.current.lock().unwrap() = seconds;
+        clock += Duration::from_secs(1);
+        f.ctx.run_pending(clock);
+        f.ctx.run_pending(clock);
+        assert!(f.errors().is_empty(), "{:?}", f.errors());
+        f.eval("got.splice(0).join('|')")
+    };
+    assert_eq!(at(&mut f, 0.5), "addtrack A|addtrack B");
+    assert_eq!(at(&mut f, 2.5), "enter x|enter y|cues x,y");
+    assert_eq!(at(&mut f, 3.5), "exit x|cues y");
+    f.run("t.mode = 'disabled'; el.remove(); 0");
+    assert_eq!(at(&mut f, 3.6), "change|exit y|cues null|removetrack B");
+    assert_eq!(f.eval("String(t.activeCues)"), "null");
+}
+
+/// `decodingInfo()` reads its dictionary as Web IDL says (Chromium's words).
+#[test]
+fn decoding_info_checks_its_configuration() {
+    let mut f = media_fixture(FakeMedia::new());
+    f.run(
+        "var out = []; var ok = { contentType: 'video/mp4; codecs=\"avc1.64001f\"', width: 640, height: 360, bitrate: 1e6, framerate: 30 };
+         (async () => {
+           for (const c of [undefined, {}, { type: 'file' }, { type: 'x', video: ok }, { type: 'file', video: { ...ok, contentType: 'foo' } }, { type: 'file', video: { ...ok, framerate: 0 } },
+             { type: 'file', video: { contentType: 'video/mp4' } }, { type: 'file', video: { ...ok, contentType: 'video/mp4' } }, { type: 'file', video: { ...ok, transferFunction: 'pq' } }, { type: 'file', video: ok }])
+             out.push(await (c ? navigator.mediaCapabilities.decodingInfo(c) : navigator.mediaCapabilities.decodingInfo()).then(r => Object.keys(r)[0] + r.supported, e => e.message.replace(/^.*?'MediaCapabilities': /, '')));
+         })(); 0",
+    );
+    f.ctx.run_pending(Instant::now());
+    let want = [
+        "1 argument required, but only 0 present.",
+        "Failed to read the 'type' property from 'MediaDecodingConfiguration': Required member is undefined.",
+        "The configuration dictionary has neither |video| nor |audio| specified and needs at least one of them.",
+        "Failed to read the 'type' property from 'MediaDecodingConfiguration': The provided value 'x' is not a valid enum value of type MediaDecodingType.",
+        "The video configuration dictionary is not valid.",
+        "The video configuration dictionary is not valid.",
+        "Failed to read the 'video' property from 'MediaConfiguration': Failed to read the 'bitrate' property from 'VideoConfiguration': Required member is undefined.",
+        "powerEfficientfalse",
+        "powerEfficientfalse",
+        "powerEfficienttrue",
+    ];
+    assert_eq!(f.eval("out.join('\\n')"), want.join("\n"));
 }
