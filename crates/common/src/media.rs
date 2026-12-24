@@ -98,6 +98,9 @@ pub struct PlayerState {
     pub frames_decoded: u32,
     pub frames_dropped: u32,
     pub frames_presented: u32,
+    /// Encoded bytes given to the decoders.
+    pub audio_bytes_decoded: u64,
+    pub video_bytes_decoded: u64,
 }
 
 /// Where a player gets its media bytes.
@@ -679,6 +682,10 @@ pub enum AudioCommand {
     SetState {
         state: AudioContextState,
     },
+    /// `setSinkId({ type: 'none' })`: render, but play nothing.
+    SetSilent {
+        silent: bool,
+    },
     /// Attach a `ScriptProcessorNode`'s block exchange with the page.
     SetScriptProcessor {
         node: u32,
@@ -774,6 +781,10 @@ pub trait AudioContextHandle: Send + Sync {
     ) -> Option<Vec<f32>>;
     /// Nodes that ended since the last call (`onended` bookkeeping).
     fn take_ended(&self) -> Vec<u32>;
+    /// Seconds until what is rendered now is heard; 0 while nothing plays.
+    fn output_latency(&self) -> f64 {
+        0.0
+    }
     /// `DynamicsCompressorNode.reduction` in dB.
     fn reduction(&self, node: u32) -> f32;
 }
@@ -786,6 +797,8 @@ pub trait AudioEngine: Send + Sync {
     fn device_sample_rate(&self) -> f64;
     /// Channels of the default output device (fallback 2).
     fn device_channels(&self) -> u32;
+    /// Seconds of sound rendered at once, ahead of the output device's queue.
+    fn base_latency(&self) -> f64;
     fn create_context(&self, desc: AudioContextDesc) -> Option<Arc<dyn AudioContextHandle>>;
     /// Decode a media file to PCM at `sample_rate` (WAV in Rust; MP3/AAC via
     /// Media Foundation). Blocking: callers run it on a helper thread.

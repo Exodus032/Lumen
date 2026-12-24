@@ -1702,6 +1702,8 @@ impl MediaPlayer for FakePlayer {
             frames_decoded: 10,
             frames_dropped: 1,
             frames_presented: 9,
+            audio_bytes_decoded: 3000,
+            video_bytes_decoded: 90000,
         }
     }
     fn take_events(&mut self) -> Vec<PlayerEvent> {

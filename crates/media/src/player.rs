@@ -141,6 +141,9 @@ struct Shared {
     frames_decoded: AtomicU32,
     frames_dropped: AtomicU32,
     frames_presented: AtomicU32,
+    /// Encoded bytes given to the decoders.
+    audio_bytes: AtomicU64,
+    video_bytes: AtomicU64,
     video_size: AtomicU64,
     ready: AtomicU8,
     loading: AtomicBool,
@@ -192,6 +195,8 @@ impl Shared {
             frames_decoded: AtomicU32::new(0),
             frames_dropped: AtomicU32::new(0),
             frames_presented: AtomicU32::new(0),
+            audio_bytes: AtomicU64::new(0),
+            video_bytes: AtomicU64::new(0),
             video_size: AtomicU64::new(0),
             ready: AtomicU8::new(0),
             loading: AtomicBool::new(true),
@@ -782,6 +787,8 @@ impl MediaPlayer for Player {
             frames_decoded: self.shared.frames_decoded.load(Ordering::Acquire),
             frames_dropped: self.shared.frames_dropped.load(Ordering::Acquire),
             frames_presented: self.shared.frames_presented.load(Ordering::Acquire),
+            audio_bytes_decoded: self.shared.audio_bytes.load(Ordering::Acquire),
+            video_bytes_decoded: self.shared.video_bytes.load(Ordering::Acquire),
         }
     }
 
@@ -1530,6 +1537,8 @@ fn run_decode(
                         break;
                     };
                     fed += 1;
+                    let bytes = sample.data.len() as u64;
+                    shared.video_bytes.fetch_add(bytes, Ordering::AcqRel);
                     if let Err(error) =
                         decoder.push(&sample.data, sample.pts, sample.dur, sample.keyframe)
                     {
@@ -2098,6 +2107,8 @@ fn run_audio(
                     break;
                 };
                 pushed += 1;
+                let bytes = sample.data.len() as u64;
+                shared.audio_bytes.fetch_add(bytes, Ordering::AcqRel);
                 let decoded = match decode_sample(dec, &sample) {
                     Ok(decoded) => decoded,
                     // A damaged packet of a file played in order is skipped,

@@ -214,7 +214,8 @@ impl Registry {
                 }
                 send(Op::Install(node, Prepared::Worklet(bridge, params)));
             }
-            AudioCommand::SetParam { node, param, .. } => {
+            AudioCommand::SetParam { node, param, .. }
+            | AudioCommand::InitParam { node, param, .. } => {
                 let values = self.values.get_mut(&node);
                 if let Some(sent) = values.and_then(|v| v.sent.get_mut(param as usize)) {
                     *sent = sent.wrapping_add(1);
@@ -310,6 +311,8 @@ struct OnlineShared {
     rate: f64,
     state: AtomicU8,
     frames: AtomicU64,
+    /// Seconds (`f64` bits) of sound in front of the device.
+    latency: AtomicU64,
     /// The audio thread has not handled the last [`Op::Reap`] yet.
     reaping: AtomicBool,
 }
@@ -320,6 +323,7 @@ impl OnlineShared {
             rate,
             state: AtomicU8::new(state_code(state)),
             frames: AtomicU64::new(0),
+            latency: AtomicU64::new(0),
             reaping: AtomicBool::new(false),
         }
     }
@@ -369,6 +373,14 @@ impl AudioContextHandle for OnlineHandle {
 
     fn state(&self) -> AudioContextState {
         self.shared.state()
+    }
+
+    fn output_latency(&self) -> f64 {
+        if self.shared.running() {
+            f64::from_bits(self.shared.latency.load(Ordering::Acquire))
+        } else {
+            0.0
+        }
     }
 
     fn current_time(&self) -> f64 {
@@ -631,6 +643,8 @@ struct Slot {
     resampler: Resampler,
     /// `destination.channelCount`.
     channels: usize,
+    /// It has no output device.
+    silent: bool,
 }
 
 /// One context's output in the device's channel count and rate.
@@ -717,6 +731,8 @@ struct Mixer {
     device_rate: f64,
     contexts: HashMap<u32, Slot>,
     mix_buffer: Vec<f32>,
+    /// Takes what contexts without a device render.
+    unheard: Vec<f32>,
 }
 
 impl Mixer {
@@ -725,11 +741,29 @@ impl Mixer {
             device_rate,
             contexts: HashMap::new(),
             mix_buffer: Vec::new(),
+            unheard: Vec::new(),
         }
     }
 
     fn any_running(&self) -> bool {
         self.contexts.values().any(|s| s.shared.running())
+    }
+
+    /// A running context has an output device.
+    fn any_heard(&self) -> bool {
+        let mut running = self.contexts.values().filter(|s| s.shared.running());
+        running.any(|s| !s.silent)
+    }
+
+    /// `seconds` of sound wait in front of the device.
+    fn set_latency(&self, seconds: f64) {
+        for slot in self.contexts.values() {
+            let heard = slot.shared.running() && !slot.silent;
+            let seconds = if heard { seconds } else { 0.0 };
+            slot.shared
+                .latency
+                .store(seconds.to_bits(), Ordering::Release);
+        }
     }
 
     /// The widest destination of a running context (at least stereo).
@@ -750,6 +784,7 @@ impl Mixer {
                     shared,
                     resampler: Resampler::new(),
                     channels: 2,
+                    silent: false,
                 };
                 self.contexts.insert(id, slot);
             }
@@ -766,6 +801,7 @@ impl Mixer {
                     Op::Command(AudioCommand::SetChannels { node: 0, count, .. }) => {
                         slot.channels = (*count as usize).clamp(1, MAX_CHANNELS);
                     }
+                    Op::Command(AudioCommand::SetSilent { silent }) => slot.silent = *silent,
                     _ => {}
                 }
                 let reap = matches!(op, Op::Reap);
@@ -797,12 +833,14 @@ impl Mixer {
                 continue;
             }
             slot.graph.set_deadline(deadline);
-            slot.resampler.pull(
-                &mut slot.graph,
-                self.device_rate,
-                channels,
-                &mut self.mix_buffer,
-            );
+            let mix = if slot.silent {
+                self.unheard.resize(quanta * QUANTUM * channels, 0.0);
+                &mut self.unheard
+            } else {
+                &mut self.mix_buffer
+            };
+            slot.resampler
+                .pull(&mut slot.graph, self.device_rate, channels, mix);
             slot.shared
                 .frames
                 .store(slot.graph.frame(), Ordering::Release);
@@ -960,6 +998,8 @@ const MIN_WORKLET_WAIT: Duration = Duration::from_millis(10);
 struct Output {
     sink: Box<dyn Sink>,
     channels: usize,
+    /// It is a device (or stands in for one).
+    heard: bool,
     dump: Option<WavDump>,
 }
 
@@ -986,13 +1026,15 @@ fn run_engine(rx: Receiver<EngineMsg>, device_rate: f64, device_channels: usize)
             continue;
         }
         let channels = mixer.channels().min(device_channels.max(2));
+        let heard = mixer.any_heard();
         let out = match &mut output {
-            Some(out) if out.channels == channels => out,
+            Some(out) if out.channels == channels && out.heard == heard => out,
             slot => {
                 *slot = None;
                 slot.insert(Output {
-                    sink: open_sink(device_rate, channels, null),
+                    sink: open_sink(device_rate, channels, null || !heard),
                     channels,
+                    heard,
                     dump: WavDump::from_env(device_rate, channels),
                 })
             }
@@ -1010,9 +1052,11 @@ fn run_engine(rx: Receiver<EngineMsg>, device_rate: f64, device_channels: usize)
         if let Some(dump) = out.dump.as_mut() {
             dump.write(samples);
         }
-        if out.sink.write(samples) == 0 {
+        let written = out.sink.write(samples);
+        if written == 0 {
             std::thread::sleep(Duration::from_millis(1));
         }
+        mixer.set_latency(queued + written as f64 / device_rate);
     }
 }
 
@@ -1089,6 +1133,10 @@ impl AudioEngine for WebAudioEngine {
 
     fn device_channels(&self) -> u32 {
         self.device_channels as u32
+    }
+
+    fn base_latency(&self) -> f64 {
+        (BATCH * QUANTUM) as f64 / self.device_rate
     }
 
     fn create_context(&self, desc: AudioContextDesc) -> Option<Arc<dyn AudioContextHandle>> {

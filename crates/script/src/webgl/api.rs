@@ -1374,7 +1374,8 @@ pub fn call<'js>(
         op::GET_PROGRAM_PARAMETER => {
             let p = ctx.programs.get(&nu(0));
             match nu(1) {
-                0x8B82 | 0x8B83 => boolean(js, p.is_some_and(|p| p.linked)),
+                0x8B82 => boolean(js, p.is_some_and(|p| p.linked)),
+                0x8B83 => boolean(js, p.is_some_and(|p| p.validated)),
                 0x8B80 => boolean(js, false),
                 0x91B1 => boolean(js, true),
                 0x8B85 => num(
@@ -2001,7 +2002,12 @@ pub fn call<'js>(
             };
             num(js, f64::from(v))
         }
-        op::VALIDATE_PROGRAM => undef(js),
+        op::VALIDATE_PROGRAM => {
+            if let Some(p) = ctx.programs.get_mut(&nu(0)) {
+                p.validated = p.linked;
+            }
+            undef(js)
+        }
         op::GET_UNIFORM => {
             let Some(p) = ctx.programs.get(&nu(0)) else {
                 return Ok(null(js));

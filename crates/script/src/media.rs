@@ -287,6 +287,8 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                 a.set(4, st.frames_decoded)?;
                 a.set(5, st.frames_dropped)?;
                 a.set(6, st.frames_presented)?;
+                a.set(7, st.audio_bytes_decoded as f64)?;
+                a.set(8, st.video_bytes_decoded as f64)?;
             }
             None => {
                 a.set(0, 0.0)?;

@@ -534,6 +534,8 @@ pub struct Program {
     pub vs_shader: u32,
     pub fs_shader: u32,
     pub linked: bool,
+    /// `validateProgram()` found that it can run.
+    pub validated: bool,
     pub link_attempted: bool,
     pub log: String,
     pub vs: Option<Arc<Compiled>>,
@@ -643,6 +645,7 @@ impl Program {
             vs_shader: 0,
             fs_shader: 0,
             linked: false,
+            validated: false,
             link_attempted: false,
             log: String::new(),
             vs: None,
@@ -1547,6 +1550,7 @@ fn fail(program: &mut Program, log: String) {
 /// Link a program from its (already compiled) shaders.
 pub fn link_program(program: &mut Program) {
     program.link_attempted = true;
+    program.validated = false;
     let (Some(vs), Some(fs)) = (program.vs.clone(), program.fs.clone()) else {
         return fail(
             program,

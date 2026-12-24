@@ -344,15 +344,15 @@ function setError(s, code) { callN(s, OP.SET_ERROR, [code]); }
 
 function uniform(ctx, loc, kind, values, srcOffset, srcLength) {
   const s = own(ctx);
-  if (loc === null || loc === undefined) return;
-  const m = typeof loc === 'object' ? meta(loc) : undefined;
-  if (!m || m.kind !== KIND.uniform) wrongType(ctx, UNIFORMS[kind & 0x2ff], 1, KIND.uniform);
+  const unset = loc === null || loc === undefined, m = typeof loc === 'object' ? meta(loc) : undefined;
+  if (!unset && (!m || m.kind !== KIND.uniform)) wrongType(ctx, UNIFORMS[kind & 0x2ff], 1, KIND.uniform);
   let vals = values;
   if (kind > 12) {
     if (values === null || typeof values !== 'object') throw new TypeError(failed(ctx, UNIFORMS[kind & 0x2ff]) + 'The provided value cannot be converted to a sequence.');
     vals = Array.prototype.slice.call(values, srcOffset ? srcOffset >>> 0 : 0,
       srcLength ? (srcOffset >>> 0) + (srcLength >>> 0) : undefined);
   }
+  if (unset) return;
   for (let i = 0; i < vals.length; i++) vals[i] = +vals[i];
   if (m.ctx !== s.ctx || m.epoch !== s.epoch) { setError(s, K.INVALID_OPERATION); return; }
   if (kind & 0x100 && !s.v2) { setError(s, K.INVALID_VALUE); return; }
@@ -470,6 +470,7 @@ const EXTENSIONS = {
   WEBGL_compressed_texture_s3tc_srgb: ['WebGLCompressedTextureS3TCsRGB', { COMPRESSED_SRGB_S3TC_DXT1_EXT: 0x8C4C, COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: 0x8C4D, COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT: 0x8C4E, COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: 0x8C4F }],
   EXT_texture_compression_bptc: ['EXTTextureCompressionBPTC', { COMPRESSED_RGBA_BPTC_UNORM_EXT: 0x8E8C, COMPRESSED_SRGB_ALPHA_BPTC_UNORM_EXT: 0x8E8D, COMPRESSED_RGB_BPTC_SIGNED_FLOAT_EXT: 0x8E8E, COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT_EXT: 0x8E8F }],
   EXT_texture_compression_rgtc: ['EXTTextureCompressionRGTC', { COMPRESSED_RED_RGTC1_EXT: 0x8DBB, COMPRESSED_SIGNED_RED_RGTC1_EXT: 0x8DBC, COMPRESSED_RED_GREEN_RGTC2_EXT: 0x8DBD, COMPRESSED_SIGNED_RED_GREEN_RGTC2_EXT: 0x8DBE }],
+  EXT_shader_texture_lod: ['EXTShaderTextureLOD', {}],
   WEBGL_debug_shaders: ['WebGLDebugShaders', {}, { getTranslatedShaderSource(sh) { return of(this).getShaderSource(sh); } }],
   ANGLE_instanced_arrays: ['ANGLEInstancedArrays', { VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE: 0x88FE }, {
     drawArraysInstancedANGLE(m, f, c, n) { M2.drawArraysInstanced.call(of(this), m, f, c, n); },
@@ -520,7 +521,7 @@ function extension(ctx, name) {
   if (s.exts[name]) return s.exts[name];
   let proto = PROTOS[name];
   if (!proto) {
-    const [tag, values, methods] = EXTENSIONS[name] || [name.replaceAll('_', ''), {}];
+    const [tag, values, methods] = EXTENSIONS[name] || [name.replace(/_\w/g, c => c[1].toUpperCase()), {}];
     proto = PROTOS[name] = {};
     constants(proto, values);
     if (methods) defineProps(proto, methods);

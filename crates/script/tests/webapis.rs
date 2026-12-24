@@ -999,7 +999,7 @@ fn web_audio_graph_runs_silently() {
            const gain = ctx.createGain(); gain.gain.setValueAtTime(0.5, 0).linearRampToValueAtTime(0.25, 1);
            const osc = ctx.createOscillator(); osc.type = 'square'; osc.frequency.value = 220;
            console.log([ctx.state, ctx.sampleRate, osc.connect(gain) === gain, gain.connect(ctx.destination) === ctx.destination,
-             gain.gain.value, osc.type, ctx instanceof BaseAudioContext, typeof webkitAudioContext].join());
+             gain.gain.value, osc.type, ctx instanceof BaseAudioContext, ctx.renderQuantumSize].join());
            osc.onended = () => { console.log('ended ' + (ctx.currentTime > 0)); ctx.suspend().then(() => console.log('state ' + ctx.state)); };
            osc.start(); osc.stop(ctx.currentTime + 0.01);
            const an = ctx.createAnalyser(); const bins = new Uint8Array(an.frequencyBinCount); an.getByteFrequencyData(bins);
@@ -1017,7 +1017,7 @@ fn web_audio_graph_runs_silently() {
     });
     let logs = f.host.borrow().logs();
     for want in [
-        "running,48000,true,true,1,square,true,function",
+        "running,48000,true,true,1,square,true,128",
         "2048 1024 0",
         "decoded 0.1 1",
         "offline 4800 0",

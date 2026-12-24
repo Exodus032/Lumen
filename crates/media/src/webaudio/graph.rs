@@ -759,7 +759,7 @@ impl Graph {
                     self.dirty = true;
                 }
             }
-            AudioCommand::SetState { .. } => {}
+            AudioCommand::SetState { .. } | AudioCommand::SetSilent { .. } => {}
             AudioCommand::SetScriptProcessor { node, bridge: new } => {
                 if let Some(n) = self.node_mut(node)
                     && let Kind::ScriptProcessor {
