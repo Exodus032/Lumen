@@ -6816,7 +6816,7 @@ defineProps(G, {
 // objects with getters (`id`, `stack`, `toString`) and treat a call as
 // "devtools open" (Cloudflare Turnstile then fails).
 const gopd = Object.getOwnPropertyDescriptor, gpo = Object.getPrototypeOf;
-const errorStack = (gopd(Error.prototype, 'stack') || {}).get;
+const errorStack = gopd(new Error(), 'stack').get;
 const isProxyFree = v => { try { return !N.isProxy(v); } catch (_) { return false; } };
 // The value of property `k` found on `o` or its prototypes if it is a data
 // property (the platform's own `stack` getter is called too); else undefined.
@@ -6824,7 +6824,7 @@ function peek(o, k) {
   for (let p = o, n = 0; p !== null && typeof p === 'object' || typeof p === 'function'; n++) {
     if (n > 64 || !isProxyFree(p)) return undefined;
     const d = gopd(p, k);
-    if (d) return 'value' in d ? d.value : (d.get === errorStack && errorStack ? Reflect.apply(errorStack, o, []) : undefined);
+    if (d) return 'value' in d ? d.value : (d.get === errorStack ? Reflect.apply(errorStack, o, []) : undefined);
     p = gpo(p);
   }
   return undefined;
