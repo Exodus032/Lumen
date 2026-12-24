@@ -2479,7 +2479,6 @@ defineProps(Element.prototype, {
     if (target == null) return;
     const added = N.insertHTML(id, String(pos).toLowerCase(), nstr(html));
     I.mark();
-    I.promote(target);
     if (added.length) {
       if (I.ceUpgrade) for (const a of added) I.ceUpgrade(a);
       if (I.ceIns) I.ceIns(target, added);
@@ -8665,7 +8664,20 @@ function setAdopted(scope, v) {
 // The style engine animates (`N.animate`): it gets each animation's keyframes
 // and clock whenever script changes them. Here are the state machine, the
 // events and the objects of CSS animations and transitions.
-const anims = new Map(); // node -> Set<Animation> with an effect or not over
+// The animations of an element with an effect or not over are kept by it: they
+// go with it. `animated`: such elements, weakly (`document.getAnimations()`).
+const ANIMS = Symbol('animations');
+const animated = new Set();
+const animatedGone = new FinalizationRegistry(ref => animated.delete(ref));
+function animationSet(el) {
+  let set = el[ANIMS];
+  if (!set) {
+    Object.defineProperty(el, ANIMS, { value: (set = new Set()) });
+    set.ref = new WeakRef(el);
+    animatedGone.register(el, set.ref);
+  }
+  return set;
+}
 const getComputedStyle = G.getComputedStyle;
 let animSeq = 0;
 const lateTimer = (f, ms) => I.addTimer(f, ms, [], false);
@@ -9066,9 +9078,9 @@ function changed(a, frames) {
   const id = nid(e.target), t = e.timing;
   if (s.live && s.live !== e.target) detach(a);
   s.live = e.target;
-  let set = anims.get(id);
-  if (!set) anims.set(id, (set = new Set()));
+  const set = animationSet(e.target);
   set.add(a);
+  animated.add(set.ref);
   if (e.pseudo || !e.frames.length) return;
   const css = f => f.css.map(([k, v]) => `${animProp(k)}:${v}`).join(';');
   const list = frames || !s.shown ? e.frames.map(f => [f.computed, css(f), f.easing, (f.composite === 'auto' ? e.composite : f.composite) !== 'replace']) : undefined;
@@ -9081,17 +9093,16 @@ function changed(a, frames) {
 function detach(a, known) {
   const s = a[KEY], el = s.live;
   if (!el || s.run) return;
-  const id = nid(el);
-  if (s.shown) { s.shown = false; N.animateStop(id, s.seq); }
+  if (s.shown) { s.shown = false; N.animateStop(nid(el), s.seq); }
   if (known) return;
   s.live = false;
-  const set = anims.get(id);
-  if (set && set.delete(a) && !set.size) anims.delete(id);
+  const set = el[ANIMS];
+  if (set.delete(a) && !set.size) animated.delete(set.ref);
 }
 // A filled animation below another one that sets the same properties has
 // nothing left to show: browsers remove it.
 function replaceOthers(top) {
-  const s = top[KEY], set = anims.get(nid(s.effect[KEY].target));
+  const s = top[KEY], set = s.effect[KEY].target[ANIMS];
   if (!set) return;
   const props = a => new Set(a[KEY].effect[KEY].frames.flatMap(f => f.css.map(([k]) => animProp(k))));
   const over = new Set();
@@ -9163,14 +9174,14 @@ const running = a => a.playState !== 'idle' && a[KEY].replaced !== 'removed' && 
 const bySeq = (a, b) => a[KEY].seq - b[KEY].seq;
 const cssOf = node => I.cssRuns(node).sort((a, b) => b.transition - a.transition || a.seq - b.seq).map(cssAnimation);
 function animationsOf(el, options) {
-  const id = nid(el), out = [...cssOf(id), ...[...(anims.get(id) || [])].filter(running).sort(bySeq)];
+  const id = nid(el), out = [...cssOf(id), ...[...(el[ANIMS] || [])].filter(running).sort(bySeq)];
   if (options && options.subtree) for (const n of N.byTag(id, '*')) out.push(...animationsOf(wrap(n)));
   return out;
 }
 // `DocumentOrShadowRoot.getAnimations()`.
 function subtreeAnimations(root) {
   const inside = a => { const el = a.effect && a.effect.target; return !!el && el.getRootNode() === root; };
-  return [...cssOf(undefined), ...[...anims.values()].flatMap(s => [...s]).filter(running).sort(bySeq)].filter(inside);
+  return [...cssOf(undefined), ...[...animated].flatMap(ref => { const el = ref.deref(); return el ? [...el[ANIMS]] : []; }).filter(running).sort(bySeq)].filter(inside);
 }
 defineProps(G.Document.prototype, { getAnimations() { return subtreeAnimations(this); } });
 defineProps(ShadowRoot.prototype, { getAnimations() { return subtreeAnimations(this); } });
@@ -9328,7 +9339,7 @@ function docPump(limit) {
     const r = N.docStep(limit);
     if (!r) break;
     if (limit > 0) limit -= r[0];
-    I.mark(); I.dirty(); I.promote(0);
+    I.mark(); I.dirty();
     if (I.ceUpgrade) I.ceUpgrade(0);
     for (const id of r[4]) docSheet(wrap(id));
     if (r[1] < 0) continue;

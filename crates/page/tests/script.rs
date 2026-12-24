@@ -114,11 +114,11 @@ fn scripts_run_in_document_order() {
     let (h, shared) = scripted(fetcher.clone(), vec![doc]);
     h.navigate(HOME);
     let events = h.until_loaded();
-    assert_eq!(consoles(&events), ["a", "d", "b", "e", "h", "c"]);
-    // The page shows while scripts are fetched, at the latest before the
-    // async ones run.
-    let frame = position(&events, |e| matches!(e, EngineEvent::FrameReady(_)));
-    assert!(frame < position(&events, is_console("h")));
+    // The async `c` runs whenever it arrives, `h` once the parser is there.
+    let logged = consoles(&events);
+    let ordered: Vec<_> = logged.iter().filter(|l| *l != "c").collect();
+    assert_eq!(ordered, ["a", "d", "h", "b", "e"]);
+    assert!(logged.iter().any(|l| l == "c"));
     assert!(
         fetcher.peak.load(Ordering::SeqCst) >= 2,
         "external scripts fetched in parallel"
@@ -128,7 +128,7 @@ fn scripts_run_in_document_order() {
         .log()
         .into_iter()
         .filter(|e| {
-            e.starts_with("run")
+            e.starts_with("run") && e != "run #c"
                 || e.starts_with("module")
                 || e.contains("DOMContentLoaded")
                 || e.ends_with("window")
@@ -144,11 +144,10 @@ fn scripts_run_in_document_order() {
             "event error #x",
             "importmap {} https://example.com/",
             "event error #n",
+            "module #h",
             "run #b",
             "module #e",
             "event DOMContentLoaded document",
-            "module #h",
-            "run #c",
             "event load window",
         ]
     );

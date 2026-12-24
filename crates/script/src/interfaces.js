@@ -1498,6 +1498,7 @@ function handOver(ids) {
     weakIds.delete(id);
     listenerIds.delete(id);
     if (!w || w[OWNER] !== DOCID) return null;
+    I.leaveTree(w);
     // Objects made for the old id (`childNodes`, `style`, …).
     delete w[CACHE];
     return w;

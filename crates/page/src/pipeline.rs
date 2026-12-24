@@ -14,7 +14,8 @@ use lumen_common::fetch::check_local;
 use lumen_common::geom::Point;
 use lumen_common::layout::ImageMap;
 use lumen_common::msg::{
-    ConsoleLevel, ConsoleMessage, DownloadRequest, EngineEvent, LoadKind, PostData, SessionEntry,
+    ConsoleLevel, ConsoleMessage, DownloadRequest, EngineCommand, EngineEvent, LoadKind, PostData,
+    SessionEntry,
 };
 use lumen_common::net::{
     CacheMode, Client, Destination, FetchTiming, Initiator, Method, ReferrerPolicy, Request,
@@ -866,6 +867,13 @@ impl Engine {
             self.emit(EngineEvent::DocumentOrigin(origin.clone()));
         }
         self.loading = Some(url.clone());
+        // Messages from before this document are not for it.
+        self.held.retain(|cmd| {
+            !matches!(
+                cmd,
+                EngineCommand::WindowMessage { .. } | EngineCommand::ContextMessage { .. }
+            )
+        });
         self.drop_frames();
         // The document goes away with its open select popup.
         let popup_open = self

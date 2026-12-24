@@ -1746,7 +1746,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, raw: u32| -> Result<Option<Array<'js>>> {
-                    let (k, kept, name, ns) = {
+                    let (k, root, name, ns) = {
                         let host = sh.host.borrow();
                         let d = host.document();
                         let id = node(&ctx, d, raw)?;
@@ -1765,13 +1765,14 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                             NodeData::ShadowRoot(_) => ("#shadow-root".to_owned(), 0),
                             _ => (String::new(), 0),
                         };
-                        (kind(d, id), is_kept(d, id), name, ns)
+                        (kind(d, id), d.owning_root(id), name, ns)
                     };
                     let a = Array::new(ctx.clone())?;
                     a.set(0, k)?;
-                    a.set(1, kept)?;
+                    a.set(1, root == NodeId::ROOT)?;
                     a.set(2, name)?;
                     a.set(3, ns)?;
+                    a.set(4, root.index() as u32)?;
                     Ok(Some(a))
                 },
             )?,
@@ -1811,6 +1812,15 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     def!("keptAmong", |sh, list: Vec<u32>| sh.with_doc(|d| {
         list.into_iter()
             .filter(|&i| (i as usize) < d.len() && is_kept(d, NodeId::from_index(i as usize)))
+            .collect::<Vec<u32>>()
+    }));
+    // The root of each node's tree (a template's content is part of its tree).
+    def!("rootsOf", |sh, list: Vec<u32>| sh.with_doc(|d| {
+        list.into_iter()
+            .map(|i| match (i as usize) < d.len() {
+                true => d.owning_root(NodeId::from_index(i as usize)).index() as u32,
+                false => i,
+            })
             .collect::<Vec<u32>>()
     }));
     def!("unkeptAmong", |sh, list: Vec<u32>| sh.with_doc(|d| {

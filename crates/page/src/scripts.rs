@@ -478,13 +478,26 @@ impl ParserRun {
         }
     }
 
+    /// The place in `arrived` of the `async` script to run now, before the
+    /// next one of `order`: they run when they arrive, unless the parser has
+    /// not got to them or goes on right away.
+    fn next_async(&self) -> Option<usize> {
+        let parsing = self.order.front().map(|&next| &self.scripts[next]);
+        match parsing.filter(|next| next.blocking()) {
+            Some(next) if next.fetched => None,
+            Some(_) => (self.arrived.iter()).position(|&i| !self.before(self.scripts[i].node)),
+            None => (!self.arrived.is_empty()).then_some(0),
+        }
+    }
+
     /// Something can be done without waiting.
     pub(crate) fn ready(&self) -> bool {
         self.jobs.ready()
+            || self.next_async().is_some()
             || match self.order.front() {
                 _ if self.awaits_sheet => false,
                 Some(&next) => self.scripts[next].fetched,
-                None => !self.content_loaded || !self.arrived.is_empty() || self.awaited == 0,
+                None => !self.content_loaded || self.awaited == 0,
             }
     }
 
@@ -633,9 +646,9 @@ impl Engine {
     }
 
     /// Steps 4–7: run the parser scripts that can run, in order and for at
-    /// most [`SCRIPT_BUDGET`]; `readystatechange`, `DOMContentLoaded` and
-    /// the first frame once the blocking and deferred ones are through; then
-    /// the `async` ones as they arrive. `true` when all of it is done, else
+    /// most [`SCRIPT_BUDGET`], the `async` ones as they arrive;
+    /// `readystatechange`, `DOMContentLoaded` and the first frame once the
+    /// blocking and deferred ones are through. `true` when all of it is done, else
     /// the engine keeps the rest for its next turn.
     pub(crate) fn advance_scripts(&mut self, mut run: Box<ParserRun>) -> bool {
         let turn = Instant::now();
@@ -644,14 +657,13 @@ impl Engine {
             self.new_task();
             if run.runs && !run.content_loaded && !run.blocked() {
                 run.awaits_sheet = self.hinted_sheets_load(&mut run);
-                if run.awaits_sheet {
-                    break;
-                }
             }
-            let next = match run.order.front() {
-                Some(&next) if !run.scripts[next].fetched => break,
-                Some(_) => run.order.pop_front(),
-                None if !run.content_loaded => {
+            let next = match (run.next_async(), run.order.front().copied()) {
+                (Some(at), _) => run.arrived.remove(at),
+                _ if run.awaits_sheet => break,
+                (None, Some(next)) if !run.scripts[next].fetched => break,
+                (None, Some(_)) => run.order.pop_front(),
+                (None, None) if !run.content_loaded => {
                     if run.runs {
                         let root = EventTarget::Node(NodeId::ROOT);
                         self.dispatch(root, DomEvent::simple("readystatechange", false, false));
@@ -661,14 +673,11 @@ impl Engine {
                     run.content_loaded = true;
                     None
                 }
-                None => match run.arrived.pop_front() {
-                    None if run.awaited == 0 => {
-                        self.scripts_done();
-                        return true;
-                    }
-                    None => break,
-                    next => next,
-                },
+                (None, None) if run.awaited == 0 => {
+                    self.scripts_done();
+                    return true;
+                }
+                (None, None) => break,
             };
             if let Some(next) = next {
                 let script = &run.scripts[next];
@@ -717,7 +726,7 @@ impl Engine {
     }
 
     /// The scripts in the `document.write` output of script `writer` run
-    /// next, before the rest of the document's.
+    /// next, before the rest of the document's; deferred ones after them.
     fn queue_written(&mut self, run: &mut ParserRun, writer: usize, written: Vec<NodeId>) {
         let Some(state) = self.state() else { return };
         let depth = run.scripts[writer].depth + 1;
@@ -736,14 +745,18 @@ impl Engine {
             }
         }
         for i in (first..run.scripts.len()).rev() {
-            let script = &run.scripts[i];
-            match (script.runs_async(), script.fetched) {
-                (false, _) => run.order.push_front(i),
-                (true, false) => run.awaited += 1,
-                (true, true) => run.arrived.push_back(i),
+            if run.scripts[i].blocking() {
+                run.order.push_front(i);
             }
         }
         for i in first..run.scripts.len() {
+            let script = &run.scripts[i];
+            match (script.runs_async(), script.fetched) {
+                (true, false) => run.awaited += 1,
+                (true, true) => run.arrived.push_back(i),
+                (false, _) if script.blocking() => {}
+                (false, _) => run.order.push_back(i),
+            }
             if run.scripts[i].external() {
                 run.prepare(i);
             }
@@ -773,7 +786,8 @@ impl Engine {
             crate::engine::Content::Page(page) => page.marks.clone(),
             _ => return Vec::new(),
         };
-        if script.kind == ScriptKind::Classic {
+        // (The parser is elsewhere when an `async` one runs.)
+        if script.kind == ScriptKind::Classic && !script.runs_async() {
             lock(&marks).writer = true;
         }
         let node = Some(script.node);

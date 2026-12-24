@@ -455,3 +455,92 @@ fn what_follows_a_pending_script_waits_for_it() {
     assert!(tab.saw("late image"), "{:?}", tab.log);
     assert!(tab.saw("child ran"), "{:?}", tab.log);
 }
+
+/// `async` scripts run when they arrive, also before `DOMContentLoaded`, but
+/// not before a script the parser has yet to pass on its way to them.
+#[test]
+fn async_scripts_run_when_they_arrive() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body><script async src=early.js></script>
+                 <script>document.addEventListener('DOMContentLoaded', () => console.log('ready'))</script>
+                 <script src=slow.js></script>
+                 <script>console.log('inline')</script>
+                 <script async src=late.js></script>
+                 <script defer src=defer.js></script>",
+            ),
+            ("early.js", "text/javascript", "console.log('early')"),
+            ("late.js", "text/javascript", "console.log('late')"),
+            ("slow.js", "text/javascript", "console.log('slow')"),
+            ("defer.js", "text/javascript", "console.log('defer')"),
+        ],
+        &["slow.js", "defer.js"],
+    );
+    tab.until("early");
+    std::thread::sleep(Duration::from_millis(200));
+    tab.answer("slow.js");
+    tab.until("late");
+    tab.answer("defer.js");
+    tab.until("loaded");
+    let order: Vec<&str> = (tab.log.iter().map(String::as_str))
+        .filter(|l| ["early", "slow", "inline", "late", "defer", "ready"].contains(l))
+        .collect();
+    assert_eq!(order, ["early", "slow", "inline", "late", "defer", "ready"]);
+}
+
+/// A deferred script that `document.write` adds runs after the document's
+/// blocking ones.
+#[test]
+fn written_deferred_scripts_wait_for_the_parser() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body><script>document.write('<script defer src=d.js><\\/script><script type=module>console.log(\"module\")<\\/script><script>console.log(\"written\")<\\/script>')</script>
+                 <script>console.log('parser')</script>",
+            ),
+            ("d.js", "text/javascript", "console.log('defer')"),
+        ],
+        &[],
+    );
+    tab.until("loaded");
+    let order: Vec<&str> = (tab.log.iter().map(String::as_str))
+        .filter(|l| ["written", "parser", "defer", "module"].contains(l))
+        .collect();
+    assert_eq!(order, ["written", "parser", "defer", "module"]);
+}
+
+/// A message goes to the document there is when it comes, not to the one the
+/// window is on its way to.
+#[test]
+fn messages_do_not_follow_a_navigation() {
+    const LISTENS: &str =
+        "<script>onmessage = e => console.log(document.title + ' got ' + e.data)</script>";
+    let (old, new) = (
+        format!("<title>old</title>{LISTENS}"),
+        format!("<title>new</title>{LISTENS}"),
+    );
+    let mut tab = Tab::open(
+        &[("", "text/html", &old), ("next", "text/html", &new)],
+        &["next"],
+    );
+    tab.until("loaded");
+    let message = |text: &str| EngineCommand::WindowMessage {
+        message: format!("\"{text}\"").as_str().into(),
+        origin: "https://b.test".to_owned(),
+        from: None,
+        target: "*".to_owned(),
+    };
+    tab.navigate("next");
+    tab.send(message("first"));
+    tab.until("old got first");
+    tab.answer("next");
+    tab.until("loaded");
+    tab.send(message("second"));
+    tab.until("new got second");
+    assert!(!tab.saw("new got first"), "{:?}", tab.log);
+}

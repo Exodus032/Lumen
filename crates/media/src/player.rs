@@ -1268,6 +1268,7 @@ fn run_decode(
             queue.clear();
             skipped = None;
             resting = false;
+            idle = Idle::default();
             shared.resting.store(false, Ordering::Release);
             drop_until = target;
             eos_sent = false;

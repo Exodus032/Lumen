@@ -220,9 +220,13 @@ impl Engine {
     /// Whether `cmd` is for the document that is loading and waits for it.
     pub(crate) fn holds(&self, cmd: &EngineCommand) -> bool {
         match cmd {
-            EngineCommand::Eval { .. }
-            | EngineCommand::WindowMessage { .. }
-            | EngineCommand::ContextMessage { .. } => self.load_settling(),
+            EngineCommand::Eval { .. } => self.load_settling(),
+            // Until the next document commits, they are for the one there is.
+            EngineCommand::WindowMessage { .. } | EngineCommand::ContextMessage { .. } => {
+                self.load_settling()
+                    && !(matches!(self.load, Some(Load::Document(..)))
+                        && matches!(self.content, Content::Page(_)))
+            }
             // A `javascript:` URL replaces nothing: it runs in the document
             // there is then. One the user typed is for the page they see.
             EngineCommand::Navigate { url, initiator, .. } if url.scheme() == "javascript" => {

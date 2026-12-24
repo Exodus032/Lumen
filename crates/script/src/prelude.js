@@ -83,7 +83,11 @@ const nstr = v => (v == null ? '' : String(v));
 
 // ---------------------------------------------------------------------------
 // Wrapper table: one wrapper per NodeId. Connected → strong, detached → weak.
+// The wrappers of one detached tree live as long as any of them: they share
+// a set (`TREE`; none while only the root has a wrapper). What script put on a
+// child (listeners, expandos) is there when the tree comes (back) in.
 // ---------------------------------------------------------------------------
+const TREE = Symbol('tree');
 const table = new Map();
 const weakIds = new Set();
 const listenerIds = new Set();
@@ -100,13 +104,39 @@ const registry = new FinalizationRegistry(t => {
     if (I.mediaGone) I.mediaGone(t.id);
   }
 });
-function adopt(id, w, connected) {
+// Trees that lost nodes: `I.sweep` divides their sets.
+const splitTrees = new Set();
+function joinTrees(a, b) {
+  let to = a[TREE], from = b[TREE];
+  if (to && to === from) return;
+  if (!to) to = a[TREE] = new Set([a]);
+  if (!from) { to.add(b); b[TREE] = to; return; }
+  if (from.size > to.size) [to, from] = [from, to];
+  for (const w of from) { to.add(w); w[TREE] = to; }
+  if (splitTrees.delete(from)) splitTrees.add(to);
+}
+function leaveTree(w) {
+  const t = w[TREE];
+  if (t) { t.delete(w); w[TREE] = undefined; }
+}
+// Put each of `list` in the set of its tree.
+function plant(list) {
+  if (!list.length) return;
+  const roots = N.rootsOf(list.map(w => w[ID]));
+  list.forEach((w, i) => { if (roots[i] !== w[ID]) joinTrees(wrap(roots[i]), w); });
+}
+function splitTree(id) {
+  const e = weakIds.size && table.get(id), w = e && (e.s || e.r.deref());
+  if (w && w[TREE]) splitTrees.add(w[TREE]);
+}
+function adopt(id, w, connected, root = id) {
   const t = { id };
   registry.register(w, t);
   table.set(id, { s: connected ? w : null, r: new WeakRef(w), t });
   if (connected) weakIds.delete(id); else weakIds.add(id);
   w[ID] = id;
   w[OWNER] = DOCID;
+  if (!connected && root !== id) joinTrees(wrap(root), w);
   return w;
 }
 function wrap(id) {
@@ -117,7 +147,7 @@ function wrap(id) {
     if (w && w[OWNER] === DOCID) return w;
     table.delete(id);
   }
-  const info = N.wrap(id); // [kind, connected, name, ns]; null: recycled slot
+  const info = N.wrap(id); // [kind, connected, name, ns, root]; null: recycled slot
   if (!info) return null;
   const kind = info[0];
   let proto;
@@ -129,7 +159,7 @@ function wrap(id) {
   else if (kind === 9) return loadChunk('dom'), I.liteWrapper(id);
   else loadChunk('dom'), proto = (kind === 4 ? I.CDATASection : I.ProcessingInstruction).prototype;
   const w = Object.create(proto);
-  return adopt(id, kind === 1 && info[2] === 'form' && info[3] === 0 ? new Proxy(w, formHandler) : w, info[1]);
+  return adopt(id, kind === 1 && info[2] === 'form' && info[3] === 0 ? new Proxy(w, formHandler) : w, info[1], info[4]);
 }
 // Nodes of other same-origin realms: the `realms` chunk moves them here.
 const foreign = n => n != null && n[OWNER] != null && n[OWNER] !== DOCID && loadChunk('realms') === undefined;
@@ -147,13 +177,12 @@ function idOf(n, what) {
   if (n === null || typeof n !== 'object' || !(ID in n)) throw new TypeError(`${what || 'parameter'} is not of type 'Node'`);
   return n[ID];
 }
-// Inserted into a connected parent: keep live wrappers inside it strongly.
-function promote(parentId) {
-  if (!weakIds.size || !N.kept(parentId)) return;
-  for (const id of N.keptAmong([...weakIds])) {
+// `ids` came into the document: keep their live wrappers strongly.
+function promote(ids) {
+  for (const id of N.keptAmong(ids)) {
     const e = table.get(id);
     const w = e && e.r.deref();
-    if (w) e.s = w;
+    if (w) { e.s = w; leaveTree(w); }
     weakIds.delete(id);
   }
 }
@@ -172,12 +201,20 @@ I.sweep = () => {
   sweptEpoch = epoch;
   if (!sweepDirty) return;
   sweepDirty = false;
+  const loose = [];
+  for (const t of splitTrees) for (const w of t) { w[TREE] = undefined; loose.push(w); }
+  splitTrees.clear();
   const ids = [];
   for (const [id, e] of table) if (e.s && id !== 0) ids.push(id);
-  if (!ids.length) return;
-  for (const id of N.unkeptAmong(ids)) {
+  const gone = ids.length ? N.unkeptAmong(ids) : ids;
+  for (const id of gone) {
     const e = table.get(id);
     if (I.mediaRemoved) I.mediaRemoved(id);
+    if (e && e.s) loose.push(e.s);
+  }
+  plant(loose);
+  for (const id of gone) {
+    const e = table.get(id);
     if (e) { e.s = null; weakIds.add(id); }
   }
 };
@@ -259,11 +296,17 @@ function insertNode(parent, node, ref) {
     else if (oldParent != null) { prevSib = N.prev(nid); nextSib = N.next(nid); }
   }
   const movedCE = I.ceMoveList ? I.ceMoveList(nid) : null;
+  // (A fragment leaves its children's tree, another node the one it was in.)
+  const tree = node[TREE], fragment = node.nodeType === 11;
+  if (tree && (fragment || N.parent(nid) != null)) splitTrees.add(tree);
   // (Before the insertion: inline scripts it connects run inside it.)
   epoch++;
   sweepDirty = true;
-  const added = N.insert(pid, nid, rid, node.nodeType === 11, report, frameLoaded);
-  promote(pid);
+  const added = N.insert(pid, nid, rid, fragment, report, frameLoaded);
+  if (weakIds.size) {
+    if (N.kept(pid)) promote(tree ? Array.from(tree, w => w[ID]) : [nid]);
+    else if (tree || !fragment) joinTrees(parent, node);
+  }
   if (I.ceIns && added.length) I.ceIns(pid, added, movedCE);
   if (observed && added.length) {
     if (moved) childListRecord(nid, [], moved, null, null);
@@ -279,6 +322,7 @@ function removeNode(node) {
   let prev = null, next = null;
   if (observers.length) { prev = N.prev(id); next = N.next(id); }
   const post = I.ceRem ? I.ceRem(p, [id]) : null;
+  if (node[TREE]) splitTrees.add(node[TREE]);
   if (N.focused() != null) { loadChunk('dom'); I.blurRemoved(id, false); }
   N.remove(id);
   if (post) post();
@@ -292,11 +336,11 @@ function replaceChildrenWith(id, op) {
   if (observers.length) { old = N.childIds(id); old.forEach(wrap); }
   const post = I.ceRem ? I.ceRem(id, N.childIds(id)) : null;
   if (N.focused() != null) { loadChunk('dom'); I.blurRemoved(id, true); }
+  splitTree(id);
   op();
   if (post) post();
   epoch++;
   sweepDirty = true;
-  promote(id);
   if (I.ceUpgrade) I.ceUpgrade(id);
   if (I.ceIns) { const now = N.childIds(id); if (now.length) I.ceIns(id, now); }
   if (old) childListRecord(id, N.childIds(id), old, null, null);
@@ -1082,10 +1126,10 @@ getters(Element.prototype, Object.assign({
     if (p == null) return;
     if (N.kind(p) === 9) throw domErr('NoModificationAllowedError', 'Failed to set outerHTML: the element has no parent element.');
     const before = observers.length ? N.childIds(p) : null;
+    splitTree(id);
     N.setOuterHTML(id, nstr(v));
     epoch++;
     sweepDirty = true;
-    promote(p);
     if (I.ceUpgrade) I.ceUpgrade(p);
     if (I.ceIns) { const now = N.childIds(p); if (now.length) I.ceIns(p, now); }
     if (before) childListRecord(p, N.childIds(p).filter(x => !before.includes(x)), [id], null, null);
@@ -1815,8 +1859,8 @@ Object.assign(I, {
   Event, EventTarget, Node, MutationRecordProto, mark() { epoch++; }, getHandler, setHandler, evClass,
   memo, illegal, nstr, toIndex, setAttr, removeAttr, nid, insertNode, removeNode, replaceChildrenWith, liveElements, pin,
   scrollPos, scrollToPoint, PointerEvent, ownState, HTMLElement, SVGElement, Element,
-  DocumentFragment, Document, HTML_CLASSES, FORM_CLASSES, htmlInits, URLI, NS, promote, childListRecord, observed: () => observers.length > 0, adopt,
-  adoptForeign, foreign, DOCID, OWNER, CACHE, table, weakIds, listenerIds, registry,
+  DocumentFragment, Document, HTML_CLASSES, FORM_CLASSES, htmlInits, URLI, NS, childListRecord, observed: () => observers.length > 0, adopt,
+  adoptForeign, foreign, leaveTree, DOCID, OWNER, CACHE, table, weakIds, listenerIds, registry,
   HTMLDocument, liveNodes, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, docScope, CharacterData, Text, setData, NodeList, HTMLCollection, liveList, epoch: () => epoch,
   // Saved before page scripts run: `pattern_matches` must not use page code.
   RE: RegExp, reExec: RegExp.prototype.exec,

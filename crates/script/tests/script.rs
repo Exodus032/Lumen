@@ -3429,3 +3429,81 @@ fn resource_details_of_other_origins_need_permission() {
         )
     );
 }
+
+/// The nodes of a tree outside the document stay together: what script put on
+/// a child is there as long as script holds any node of the tree.
+#[test]
+fn children_of_detached_trees_keep_what_script_gave_them() {
+    let mut f = fixture();
+    f.run(
+        "window.log = [];
+         const made = name => { const d = document.createElement('div'); d.innerHTML = '<b><i></i></b>'; return d; };
+         const mark = (n, name) => { n.addEventListener('click', () => log.push(name)); n.mark = name; };
+         window.p = made(); mark(p.firstChild, 'made');
+         window.q = made(); document.body.append(q); mark(q.firstChild, 'removed'); q.remove();
+         window.r = made(); r.append(made()); mark(r.lastChild.firstChild, 'moved in');
+         const t = document.createElement('template'); t.innerHTML = '<p><b></b></p>';
+         window.c = t.content.cloneNode(true); mark(c.firstChild.firstChild, 'fragment');
+         window.leaf = (() => { const d = made(); d.mark = 'root'; return d.firstChild.firstChild; })();
+         const h = document.createElement('div'); h.attachShadow({ mode: 'open' }).innerHTML = '<b></b>';
+         mark(h.shadowRoot.firstChild, 'shadow'); window.h = h;",
+    );
+    f.ctx.collect_garbage();
+    assert_eq!(f.eval("leaf.parentNode.parentNode.mark"), "root");
+    f.run(
+        "p.firstChild.click(); const cp = c.firstChild; document.body.append(p, q, r, c, h); const cb = cp.firstChild;
+         for (const n of [p.firstChild, q.firstChild, r.lastChild.firstChild, cb, h.shadowRoot.firstChild]) { n.click(); log.push(n.mark); }",
+    );
+    f.ctx.collect_garbage();
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+    assert_eq!(
+        f.eval("log.join()"),
+        "made,made,made,removed,removed,moved in,moved in,fragment,fragment,shadow,shadow"
+    );
+    assert_eq!(f.eval("p.firstChild.mark"), "made");
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// …and what script took out of such a tree does not hold the rest of it.
+#[test]
+fn parts_of_a_detached_tree_go_on_their_own() {
+    let mut f = fixture();
+    f.run(
+        "window.keep = document.createElement('div'); keep.innerHTML = '<b><i></i></b><u><s></s></u>';
+         for (const n of keep.querySelectorAll('*')) n.mark = 1;
+         document.createElement('div').append(keep.firstChild);",
+    );
+    f.host.borrow_mut().doc.take_changes();
+    f.ctx.collect_garbage();
+    let log = f.host.borrow_mut().doc.take_changes();
+    let recycled = (log.changes.iter())
+        .filter(|c| matches!(c, DomChange::Recycled { .. }))
+        .count();
+    // The new div and <b><i>.
+    assert_eq!(recycled, 3, "{:?} {:?}", log.changes, f.errors());
+    assert_eq!(f.eval("keep.firstChild.firstChild.mark"), "1");
+}
+
+/// An endless or filling animation goes with its element; one whose element
+/// is held, or is part of a held tree, stays.
+#[test]
+fn animations_of_dropped_elements_go() {
+    let mut f = fixture();
+    f.run(
+        "const go = (n, o) => n.animate([{ opacity: 0 }, { opacity: 1 }], o);
+         const add = () => document.body.appendChild(document.createElement('div'));
+         for (const o of [{ duration: 1000, iterations: Infinity }, { duration: 0, fill: 'forwards' }]) { const d = add(); go(d, o); d.remove(); }
+         window.held = add(); held.innerHTML = '<b></b>'; go(held.firstChild, { duration: 1000, iterations: Infinity }); held.remove();",
+    );
+    f.ctx.run_pending(std::time::Instant::now());
+    f.host.borrow_mut().doc.take_changes();
+    f.ctx.collect_garbage();
+    let log = f.host.borrow_mut().doc.take_changes();
+    let recycled = (log.changes.iter())
+        .filter(|c| matches!(c, DomChange::Recycled { .. }))
+        .count();
+    assert_eq!(recycled, 2, "{:?} {:?}", log.changes, f.errors());
+    f.run("document.body.append(held)");
+    assert_eq!(f.eval("document.getAnimations().length"), "1");
+    assert_eq!(f.eval("held.firstChild.getAnimations().length"), "1");
+}

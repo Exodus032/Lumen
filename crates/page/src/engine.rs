@@ -1458,6 +1458,8 @@ impl Engine {
 
     fn turn_steps(&mut self) {
         if self.redirecting() {
+            // (Only the next document continues: no step waits for its turn.)
+            self.next_step = 0;
             self.poll_frame_inbox();
             self.advance_load();
             return;

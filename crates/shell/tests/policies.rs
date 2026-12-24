@@ -349,7 +349,7 @@ fn targets_reach_their_browsing_context() {
             ),
         ),
     ];
-    let mut site = vec![("/landed", "", HTML, landed)];
+    let mut site = vec![("/landed", "", HTML, landed), ("/blank", "", HTML, "x")];
     site.extend(files.iter().map(|(p, body)| (*p, "", HTML, body.as_str())));
     let page = head(3)
         + "<body><iframe name=outer src='{B}/outer'></iframe><iframe name=right src='{B}/blank'></iframe><iframe name=left src='{B}/left'></iframe><iframe src='{B}/up'></iframe>";
