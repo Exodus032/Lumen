@@ -3789,7 +3789,7 @@ JSAtom JS_DupAtom(JSContext *ctx, JSAtom v)
 /* Lumen patch: symbols the browser's own scripts make are private: the state
    they key is on no list of properties. Those that realms share are
    registered with names of this form. */
-static bool lumen_platform_name(const JSString *p)
+static bool lumen_platform_name(JSString *p)
 {
     return p->len > 6 && !p->is_wide_char && !memcmp(str8(p), "lumen.", 6);
 }
@@ -20387,6 +20387,14 @@ void JS_MarkLateOwn(JSValueConst obj, bool late)
 {
     if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)
         JS_VALUE_GET_OBJ(obj)->has_late_own = late;
+}
+
+/* Lumen patch: the bytes the heap holds, without JS_ComputeMemoryUsage()'s
+   walk of it. */
+JS_EXTERN size_t JS_GetHeapSize(JSContext *ctx);
+size_t JS_GetHeapSize(JSContext *ctx)
+{
+    return ctx->rt->malloc_state.malloc_size;
 }
 
 /* Lumen patch: a proxy becomes a link (see lumen_shown_proto()), another
@@ -44815,7 +44823,8 @@ static __exception int JS_ObjectDefineProperties(JSContext *ctx,
     if (JS_IsException(props))
         return -1;
     p = JS_VALUE_GET_OBJ(props);
-    if (JS_GetOwnPropertyNamesInternal(ctx, &atoms, &len, p, JS_GPN_ENUM_ONLY | JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK) < 0)
+    if (JS_GetOwnPropertyNamesInternal(ctx, &atoms, &len, p, JS_GPN_ENUM_ONLY | JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK |
+                                       (lumen_called_by_platform(ctx) ? JS_GPN_PRIVATE_MASK : 0)) < 0)
         goto exception;
     // XXX: ECMA specifies that all descriptions should be validated before
     //      modifying the object. This would require allocating an array

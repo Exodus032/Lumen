@@ -1178,7 +1178,9 @@ pub trait ScriptHost {
     /// exist when the call returns), as browsers do on insertion. The caller
     /// must not hold a borrow of this host while calling it (the frame's
     /// engine runs inside). The closure returns whether it started a frame.
-    fn frame_starter(&self) -> Option<Rc<dyn Fn(NodeId) -> bool>> {
+    /// Its second argument tells that the element was just inserted: a frame
+    /// it had before is discarded, and also one of another kind loads anew.
+    fn frame_starter(&self) -> Option<Rc<dyn Fn(NodeId, bool) -> bool>> {
         None
     }
 }

@@ -1574,7 +1574,7 @@ I.frameShown = id => N.connected(id) && N.rects(id).length > 0;
 I.windowSize = () => { const own = N.fromParent('windowSize'); if (own) return own; const v = N.viewport(); return [v[0], v[1] + 76]; };
 const frameGone = () => N.frameIsFrame() && N.fromParent('frameKept') === false;
 // A frame without a box has no viewport.
-const frameHidden = () => N.frameIsFrame() && N.fromParent('frameShown') === false;
+const frameHidden = I.frameHidden = () => N.frameIsFrame() && N.fromParent('frameShown') === false;
 getters(G, {
   window() { return G; },
   self: [function () { return G; }, function () {}],
