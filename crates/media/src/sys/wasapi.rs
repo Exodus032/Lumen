@@ -7,9 +7,11 @@
 //! clock comes from `IAudioClock::GetPosition`, and `IAudioClockAdjustment`
 //! implements `playbackRate`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use lumen_common::Error;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioClock, IAudioClockAdjustment,
     IAudioRenderClient, IMMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
 };
@@ -18,6 +20,15 @@ use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::core::GUID;
 
 use super::com::ComGuard;
+
+/// Whether anything may be heard. Off until the browser says otherwise:
+/// tests, tools and headless runs play for nobody, on somebody's speakers.
+static AUDIBLE: AtomicBool = AtomicBool::new(false);
+
+/// Lets this process be heard (a browser window the user sees).
+pub fn enable_sound() {
+    AUDIBLE.store(true, Ordering::Relaxed);
+}
 
 /// Sample rate of the default render endpoint's shared-mode mix format
 /// (`None` when there is no output device, e.g. on a build server).
@@ -154,10 +165,14 @@ impl AudioOut {
             return Ok(0);
         }
         let bytes = frames * channels * 4;
+        let audible = AUDIBLE.load(Ordering::Relaxed);
         // SAFETY: the buffer is valid for the requested frame count.
         unsafe {
-            std::ptr::copy_nonoverlapping(samples.as_ptr() as *const u8, ptr, bytes);
-            self.render.ReleaseBuffer(frames as u32, 0)?;
+            if audible {
+                std::ptr::copy_nonoverlapping(samples.as_ptr() as *const u8, ptr, bytes);
+            }
+            let flags = if audible { 0 } else { AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 };
+            self.render.ReleaseBuffer(frames as u32, flags)?;
         }
         self.written += frames as u64;
         Ok(frames as u32)

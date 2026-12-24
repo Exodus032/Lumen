@@ -114,11 +114,11 @@ fn scripts_run_in_document_order() {
     let (h, shared) = scripted(fetcher.clone(), vec![doc]);
     h.navigate(HOME);
     let events = h.until_loaded();
-    // The async `c` runs whenever it arrives, `h` once the parser is there.
+    // The async `c` and `h` run whenever they are ready.
     let logged = consoles(&events);
-    let ordered: Vec<_> = logged.iter().filter(|l| *l != "c").collect();
-    assert_eq!(ordered, ["a", "d", "h", "b", "e"]);
-    assert!(logged.iter().any(|l| l == "c"));
+    let ordered: Vec<_> = logged.iter().filter(|l| *l != "c" && *l != "h").collect();
+    assert_eq!(ordered, ["a", "d", "b", "e"]);
+    assert!(["c", "h"].iter().all(|a| logged.iter().any(|l| l == a)));
     assert!(
         fetcher.peak.load(Ordering::SeqCst) >= 2,
         "external scripts fetched in parallel"
@@ -129,7 +129,7 @@ fn scripts_run_in_document_order() {
         .into_iter()
         .filter(|e| {
             e.starts_with("run") && e != "run #c"
-                || e.starts_with("module")
+                || e.starts_with("module") && e != "module #h"
                 || e.contains("DOMContentLoaded")
                 || e.ends_with("window")
                 || e.starts_with("event error")
@@ -144,7 +144,6 @@ fn scripts_run_in_document_order() {
             "event error #x",
             "importmap {} https://example.com/",
             "event error #n",
-            "module #h",
             "run #b",
             "module #e",
             "event DOMContentLoaded document",

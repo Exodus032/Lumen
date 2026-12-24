@@ -72,6 +72,8 @@ use lumen_common::media::{
 
 #[cfg(windows)]
 mod sys;
+#[cfg(windows)]
+pub use sys::enable_sound;
 
 /// Process-wide media engine: one per browser process (in
 /// `EngineServices::media`, shared by every tab).

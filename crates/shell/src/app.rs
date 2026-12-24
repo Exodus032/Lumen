@@ -1570,6 +1570,11 @@ impl App {
             }
             window.set_visible(true);
         }
+        // Nobody sees where the sound of a test run comes from.
+        #[cfg(windows)]
+        if !self.options.headless && !automation_enabled() {
+            lumen_media::enable_sound();
+        }
         let context =
             softbuffer::Context::new(window.clone()).map_err(|e| format!("softbuffer: {e}"))?;
         let surface = softbuffer::Surface::new(&context, window.clone())
