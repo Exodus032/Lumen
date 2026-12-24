@@ -1122,10 +1122,40 @@ impl Fixture {
         self.ctx.run_classic(js, &url, None);
     }
 
+    /// Gives page script `hidden(object)`, the keys of the state the browser
+    /// keeps on it: Rust must hold out even against a page that has them.
+    pub fn reveal_state(&mut self) {
+        self.ctx.run_classic(
+            "globalThis.hidden = o => Object.getOwnPropertySymbols(o);",
+            &Url::parse("lumen:test").unwrap(),
+            None,
+        );
+    }
+
     /// Evaluate `expr` and return it as a string (via `console.log`).
     pub fn eval(&mut self, expr: &str) -> String {
+        self.eval_as(DOC_URL, expr)
+    }
+
+    /// The node behind the wrapper `expr` names, as only the browser's own
+    /// scripts see it.
+    pub fn node_id(&mut self, expr: &str) -> usize {
+        let id = "s => String(s) === 'Symbol(lumen.id)'";
+        self.eval_as(
+            "lumen:test",
+            &format!("(o => o[Object.getOwnPropertySymbols(o).find({id})])({expr})"),
+        )
+        .parse()
+        .unwrap()
+    }
+
+    fn eval_as(&mut self, url: &str, expr: &str) -> String {
         let before = self.host.borrow().events.len();
-        self.run(&format!("console.log(String({expr}))"));
+        self.ctx.run_classic(
+            &format!("console.log(String({expr}))"),
+            &Url::parse(url).unwrap(),
+            None,
+        );
         let host = self.host.borrow();
         host.events[before..]
             .iter()

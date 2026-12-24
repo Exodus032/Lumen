@@ -2738,7 +2738,7 @@ defineProps(HTMLElement.prototype, {
     clicking.add(id);
     try {
       const pre = form && target !== null ? I.preActivate(target) : null;
-      const ev = new PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: G, detail: 1 });
+      const ev = new PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: G, pointerId: -1 });
       if (dispatch(this, ev)) { if (target !== null) activate(target, pre, id); }
       else if (pre) I.revertActivation(pre);
     } finally {
@@ -3354,7 +3354,7 @@ function liteWrapper(f) {
   for (const k of ['createElementNS', 'createTextNode', 'createComment', 'createDocumentFragment', 'createCDATASection', 'createProcessingInstruction']) own(k, P[k]);
   // In an XML document `createElement` keeps the name's case.
   own('createElement', type ? name => I.createXmlElement(type, name) : P.createElement);
-  const fixed = { readyState: 'complete' };
+  const fixed = { readyState: 'complete', location: null };
   if (type) fixed.contentType = type;
   for (const k of Object.keys(fixed)) Object.defineProperty(d, k, { value: fixed[k], configurable: true });
   Object.defineProperty(d, 'all', { get() { return memo(this, 'all', () => liveElements(() => N.byTag(f, '*'))); }, configurable: true });
@@ -7011,7 +7011,7 @@ getters(G, {
   location: [function () { return location; }, function (v) { location.href = v; }],
   history() { return history; },
 });
-for (const [C, tag] of [[Storage, 'Storage'], [MediaQueryList, 'MediaQueryList'], [Location, 'Location'], [History, 'History'], [screen, 'Screen'], [crypto, 'Crypto'], [DataTransfer, 'DataTransfer']]) Object.defineProperty(C.prototype || C, Symbol.toStringTag, { value: tag, configurable: true });
+for (const [C, tag] of [[Storage, 'Storage'], [MediaQueryList, 'MediaQueryList'], [Location, 'Location'], [History, 'History'], [DataTransfer, 'DataTransfer']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 // console, navigator and performance (the prelude exposes lazy proxies;
 // building them here keeps an empty context free of their code).
 const consoleState = { counts: new Map(), timers: new Map(), group: 0 };

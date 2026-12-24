@@ -649,6 +649,7 @@ fn registrations_belong_to_their_origin() {
     );
     assert_eq!(out, "activated");
     let mut evil = page_fixture(&engine, &rec, at("https://evil.example/"));
+    evil.reveal_state();
     let out = outcome(
         &mut evil,
         &format!(
@@ -656,7 +657,7 @@ fn registrations_belong_to_their_origin() {
                const fails = p => p.then(v => 'got ' + v, e => e.name + ': ' + e.message);
                const out = [await fails(navigator.serviceWorker.getRegistration('https://bank.example/'))];
                {register}
-               const state = o => o[Reflect.ownKeys(o).find(k => typeof k === 'symbol' && o[k] && typeof o[k].id === 'number')];
+               const state = o => o[hidden(o).find(k => o[k] && typeof o[k].id === 'number')];
                const own = state(reg).id, mine = reg.active, results = new Set();
                for (let id = 0; id < 50; id++) {{
                  if (id === own) continue;
