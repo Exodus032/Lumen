@@ -14,6 +14,7 @@ lumen-text.workspace = true
 tiny-skia.workspace = true
 bytemuck.workspace = true
 png.workspace = true
+unicode-bidi.workspace = true
 zune-jpeg.workspace = true
 gif.workspace = true
 image-webp.workspace = true

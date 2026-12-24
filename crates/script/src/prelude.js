@@ -380,6 +380,7 @@ function setAttr(id, name, value, cssom = false) {
   if (ce) ce(value);
   if (media) media(value);
   epoch++;
+  if (I.canvasAttr) I.canvasAttr(id, name);
 }
 function removeAttr(id, name) {
   if (observers.length) {
@@ -393,6 +394,7 @@ function removeAttr(id, name) {
   if (ce) ce(null);
   if (media) media(null);
   epoch++;
+  if (I.canvasAttr) I.canvasAttr(id, name);
 }
 function setData(id, value) {
   if (observers.length) {
@@ -1744,7 +1746,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'svg SVGAnimatedEnumeration SVGAnimatedNumber SVGAnimatedTransformList SVGMetadataElement SVGPreserveAspectRatio SVGTransformList;'
   + 'svgmore SVGAngle SVGAnimatedBoolean SVGAnimatedInteger SVGAnimatedNumberList SVGNumber SVGNumberList SVGPointList SVGStringList SVGUnitTypes SVGComponentTransferFunctionElement SVGFEBlendElement SVGFEColorMatrixElement SVGFEComponentTransferElement SVGFECompositeElement SVGFEConvolveMatrixElement SVGFEDiffuseLightingElement SVGFEDisplacementMapElement SVGFEDistantLightElement SVGFEDropShadowElement SVGFEFloodElement SVGFEFuncAElement SVGFEFuncBElement SVGFEFuncGElement SVGFEFuncRElement SVGFEGaussianBlurElement SVGFEImageElement SVGFEMergeElement SVGFEMergeNodeElement SVGFEMorphologyElement SVGFEOffsetElement SVGFEPointLightElement SVGFESpecularLightingElement SVGFESpotLightElement SVGFETileElement SVGFETurbulenceElement;'
   + 'trusted trustedTypes TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory;'
-  + 'canvas CanvasRenderingContext2D CanvasGradient CanvasPattern ImageData TextMetrics Path2D ImageBitmap OffscreenCanvas createImageBitmap;'
+  + 'canvas CanvasRenderingContext2D OffscreenCanvasRenderingContext2D ImageBitmapRenderingContext CanvasGradient CanvasPattern ImageData TextMetrics Path2D ImageBitmap OffscreenCanvas createImageBitmap;'
   + 'wasm WebAssembly;'
   + 'range Range StaticRange AbstractRange Selection;'
   + 'worker Worker SharedWorker MessageChannel MessagePort BroadcastChannel;'

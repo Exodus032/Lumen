@@ -18,19 +18,31 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 
-use lumen_common::canvas::{CanvasImage, CanvasService, CanvasSources, HitTest};
-use lumen_common::style::{Direction, FontFamily, FontStyle, FontWeight};
+use lumen_common::canvas::{
+    CanvasImage, CanvasService, CanvasSources, HitTest, PictureFormat, TextPlace,
+};
+use lumen_common::style::{Color, FilterOp};
 use lumen_common::text::{
-    FontDescriptor, FontScope, GlyphFormat, GlyphKey, OutlineVerb, TextSystem,
+    FontKey, GlyphFormat, GlyphImage, GlyphKey, OutlineVerb, ShapedGlyph, TextSystem,
 };
 use tiny_skia::{
     BlendMode, Color as SkColor, FillRule, FilterQuality, GradientStop, IntSize, LinearGradient,
-    Mask, MaskType, Paint, Path, PathBuilder, Pattern, Pixmap, PixmapPaint, PixmapRef, Point,
-    RadialGradient, Rect, Shader, SpreadMode, Stroke, StrokeDash, SweepGradient, Transform,
+    Mask, MaskType, Paint, Path, PathBuilder, PathSegment, Pattern, Pixmap, PixmapPaint, PixmapRef,
+    Point, RadialGradient, Rect, Shader, SpreadMode, Stroke, StrokeDash, SweepGradient, Transform,
 };
+
+use self::text::{Line as TextLine, measure};
+pub use self::text::{FontSpec, parse_families};
+use crate::raster::{apply_filters, blur_coverage};
+
+mod jpeg;
+mod text;
 
 /// Pixel budget of one canvas bitmap (like images, 32 Mpx).
 pub const MAX_CANVAS_PIXELS: u64 = 32 << 20;
+
+/// Longest side of a canvas (Chrome's limit).
+const MAX_SIDE: u32 = 65_535;
 
 /// A surface bitmap + its context's clip stack.
 struct Surface {
@@ -57,7 +69,8 @@ struct Clip {
 
 impl Surface {
     fn new(width: u32, height: u32, alpha: bool) -> Option<Surface> {
-        if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_CANVAS_PIXELS {
+        let area = u64::from(width) * u64::from(height);
+        if area == 0 || area > MAX_CANVAS_PIXELS || width.max(height) > MAX_SIDE {
             return None;
         }
         let mut pixmap = Pixmap::new(width, height)?;
@@ -272,8 +285,28 @@ impl CanvasStore {
         Some(handle)
     }
 
-    fn png(&self, handle: u32) -> Option<Vec<u8>> {
-        encode_png(self.surfaces.get(&handle)?.pixmap.as_ref()?)
+    fn region(&self, handle: u32, x: i32, y: i32, width: u32, height: u32) -> Option<Vec<u8>> {
+        let p = self.surfaces.get(&handle)?.pixmap.as_ref()?;
+        let (w, h) = (width as usize, height as usize);
+        let mut out = vec![0; w.checked_mul(h)?.checked_mul(4)?];
+        // The columns inside the bitmap, from the region's left edge.
+        let inside = |start: i32, size: usize, limit: u32| {
+            let from = (-i64::from(start)).clamp(0, size as i64);
+            let to = (i64::from(limit) - i64::from(start)).clamp(from, size as i64);
+            from as usize..to as usize
+        };
+        let (columns, rows) = (inside(x, w, p.width()), inside(y, h, p.height()));
+        if columns.is_empty() {
+            return Some(out);
+        }
+        for row in rows {
+            let line = (i64::from(y) + row as i64) as usize * p.width() as usize;
+            let from = (line + (i64::from(x) + columns.start as i64) as usize) * 4;
+            let to = &mut out[(row * w + columns.start) * 4..(row * w + columns.end) * 4];
+            to.copy_from_slice(&p.data()[from..from + to.len()]);
+        }
+        unpremultiply_in_place(&mut out);
+        Some(out)
     }
 
     fn dispatch(
@@ -412,8 +445,14 @@ impl CanvasService for PaintCanvas {
         store.touch(handle);
     }
 
-    fn png(&self, handle: u32) -> Option<Vec<u8>> {
-        self.lock().png(handle)
+    fn region(&self, handle: u32, x: i32, y: i32, width: u32, height: u32) -> Option<Vec<u8>> {
+        self.lock().region(handle, x, y, width, height)
+    }
+
+    fn encode(&self, handle: u32, format: PictureFormat, quality: Option<f32>) -> Option<Vec<u8>> {
+        // (Drawing elsewhere goes on meanwhile.)
+        let pixmap = self.lock().surfaces.get(&handle)?.pixmap.clone()?;
+        encode(pixmap, format, quality)
     }
 
     fn revision(&self, handle: u32) -> u64 {
@@ -438,11 +477,10 @@ impl CanvasService for PaintCanvas {
         &self,
         font: &str,
         content: &str,
-        direction: u8,
-        align: u8,
+        place: TextPlace,
         text: &dyn TextSystem,
-    ) -> [f32; 8] {
-        measure(font, content, direction, align, text)
+    ) -> [f32; 12] {
+        measure(font, content, place, text)
     }
 
     fn hit_test(&self, path: &[u8], spec: &HitTest) -> bool {
@@ -477,21 +515,35 @@ fn unpremultiply_in_place(data: &mut [u8]) {
 }
 
 /// PNG encoder producing straight-alpha RGBA8.
-fn encode_png(pixmap: &Pixmap) -> Option<Vec<u8>> {
+/// Chrome's qualities when none is given. (WebP is written without loss.)
+const JPEG_QUALITY: f32 = 0.92;
+
+fn encode(mut pixmap: Pixmap, format: PictureFormat, quality: Option<f32>) -> Option<Vec<u8>> {
     let (w, h) = (pixmap.width(), pixmap.height());
-    let mut pixels = pixmap.data().to_vec();
-    unpremultiply_in_place(&mut pixels);
+    let pixels = pixmap.data_mut();
+    if format == PictureFormat::Jpeg {
+        let quality = quality.unwrap_or(JPEG_QUALITY);
+        return jpeg::encode(pixels, w as usize, h as usize, quality);
+    }
+    unpremultiply_in_place(pixels);
     let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut out, w, h);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        if let Ok(mut writer) = encoder.write_header() {
-            writer.write_image_data(&pixels).ok()?;
-        } else {
+    if format == PictureFormat::WebP {
+        // (The format holds 14 bits per side.)
+        if w > 16383 || h > 16383 {
             return None;
         }
+        let encoder = image_webp::WebPEncoder::new(&mut out);
+        encoder
+            .encode(pixels, w, h, image_webp::ColorType::Rgba8)
+            .ok()?;
+        return Some(out);
     }
+    let mut encoder = png::Encoder::new(&mut out, w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().ok()?;
+    writer.write_image_data(pixels).ok()?;
+    writer.finish().ok()?;
     Some(out)
 }
 
@@ -664,6 +716,43 @@ impl<'a> Reader<'a> {
             dy: self.f32(),
         }
     }
+
+    fn filter(&mut self) -> Vec<FilterOp> {
+        let n = self.u8();
+        (0..n)
+            .filter_map(|_| {
+                let [kind, a, b, c] = [self.f32(), self.f32(), self.f32(), self.f32()];
+                let color = [self.f32(), self.f32(), self.f32(), self.f32()].map(|v| v as u8);
+                Some(match kind as u8 {
+                    0 => FilterOp::Grayscale(a),
+                    1 => FilterOp::Sepia(a),
+                    2 => FilterOp::Saturate(a),
+                    3 => FilterOp::HueRotate(a),
+                    4 => FilterOp::Invert(a),
+                    5 => FilterOp::Opacity(a),
+                    6 => FilterOp::Brightness(a),
+                    7 => FilterOp::Contrast(a),
+                    8 => FilterOp::Blur(a),
+                    9 => FilterOp::DropShadow {
+                        x: a,
+                        y: b,
+                        blur: c,
+                        color: Color::rgba(color[0], color[1], color[2], color[3]),
+                    },
+                    _ => return None,
+                })
+            })
+            .collect()
+    }
+
+    fn common(&mut self) -> Common {
+        Common {
+            shadow: self.shadow(),
+            alpha: alpha(self.f32()),
+            blend: blend_mode(self.u8()),
+            filter: self.filter(),
+        }
+    }
 }
 
 fn decode_path(data: &[u8]) -> Option<Path> {
@@ -723,6 +812,17 @@ enum Style {
     },
 }
 
+impl Style {
+    /// The opacity shapes of this style cast their shadow with. (That of
+    /// gradients and patterns varies; their shadows are full.)
+    fn opacity(&self) -> f32 {
+        match self {
+            Style::Solid(color) => color.alpha(),
+            _ => 1.0,
+        }
+    }
+}
+
 struct Line {
     width: f32,
     cap: u8,
@@ -732,6 +832,15 @@ struct Line {
     dash: Vec<f32>,
 }
 
+/// What every drawing command goes through.
+struct Common {
+    shadow: Shadow,
+    alpha: f32,
+    blend: BlendMode,
+    filter: Vec<FilterOp>,
+}
+
+/// (Offset and blur are canvas pixels, whatever the transform.)
 struct Shadow {
     present: bool,
     color: SkColor,
@@ -791,6 +900,7 @@ fn blend_mode(code: u8) -> BlendMode {
         23 => BlendMode::Saturation,
         24 => BlendMode::Color,
         25 => BlendMode::Luminosity,
+        26 => BlendMode::Clear,
         _ => BlendMode::SourceOver,
     }
 }
@@ -833,235 +943,11 @@ fn stroke_of(line: &Line) -> Stroke {
     }
 }
 
-// --- fonts and text ---------------------------------------------------------
-
-/// A parsed `ctx.font` shorthand.
-pub struct FontSpec {
-    pub size: f32,
-    pub weight: FontWeight,
-    pub style: FontStyle,
-    pub families: Vec<FontFamily>,
-}
-
-impl FontSpec {
-    pub fn parse(input: &str) -> Option<FontSpec> {
-        let tokens: Vec<&str> = input.split_ascii_whitespace().collect();
-        if tokens.is_empty() {
-            return None;
-        }
-        let mut weight = FontWeight::NORMAL;
-        let mut style = FontStyle::Normal;
-        let mut size = None;
-        let mut size_index = 0;
-        for (i, token) in tokens.iter().enumerate() {
-            if let Some(px) = parse_font_size(token) {
-                size = Some(px);
-                size_index = i;
-                break;
-            }
-            match token.to_ascii_lowercase().as_str() {
-                "italic" => style = FontStyle::Italic,
-                "oblique" => style = FontStyle::Oblique,
-                "bold" => weight = FontWeight::BOLD,
-                "bolder" => weight = FontWeight(700),
-                "lighter" => weight = FontWeight(300),
-                "normal" | "small-caps" | "ultra-condensed" | "condensed" | "expanded"
-                | "semi-condensed" | "semi-expanded" | "extra-condensed" | "extra-expanded"
-                | "ultra-expanded" => {}
-                other => {
-                    if let Ok(n) = other.parse::<u16>()
-                        && (1..=1000).contains(&n)
-                    {
-                        weight = FontWeight(n);
-                    }
-                }
-            }
-        }
-        let size = size?;
-        if !size.is_finite() || size <= 0.0 {
-            return None;
-        }
-        let family = tokens[size_index + 1..].join(" ");
-        let families = parse_families(&family);
-        if families.is_empty() {
-            return None;
-        }
-        Some(FontSpec {
-            size,
-            weight,
-            style,
-            families,
-        })
-    }
-
-    pub fn descriptor(&self) -> FontDescriptor {
-        FontDescriptor {
-            families: self.families.clone().into(),
-            size: self.size,
-            weight: self.weight,
-            style: self.style,
-            scope: FontScope::NONE,
-            script: Default::default(),
-            settings: None,
-            spaced: false,
-        }
-    }
-}
-
-fn parse_font_size(token: &str) -> Option<f32> {
-    let token = token.split('/').next()?;
-    let lower = token.to_ascii_lowercase();
-    let units = [
-        ("px", 1.0),
-        ("pt", 96.0 / 72.0),
-        ("pc", 16.0),
-        ("in", 96.0),
-        ("cm", 96.0 / 2.54),
-        ("mm", 96.0 / 25.4),
-        ("rem", 16.0),
-        ("em", 16.0),
-        ("%", 16.0 / 100.0),
-    ];
-    for (suffix, scale) in units {
-        if let Some(number) = lower.strip_suffix(suffix)
-            && !number.is_empty()
-        {
-            let value: f32 = number.parse().ok()?;
-            if value.is_finite() {
-                return Some(value * scale);
-            }
-        }
-    }
-    None
-}
-
-/// Parse a CSS (canvas) font family list.
-pub fn parse_families(input: &str) -> Vec<FontFamily> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut quote = None;
-    for ch in input.chars() {
-        match quote {
-            Some(q) => {
-                if ch == q {
-                    quote = None;
-                } else {
-                    current.push(ch);
-                }
-            }
-            None => match ch {
-                '"' | '\'' => quote = Some(ch),
-                ',' => {
-                    push_family(&mut out, current.trim());
-                    current.clear();
-                }
-                _ => current.push(ch),
-            },
-        }
-    }
-    push_family(&mut out, current.trim());
-    out
-}
-
-fn push_family(out: &mut Vec<FontFamily>, name: &str) {
-    if name.is_empty() {
-        return;
-    }
-    let lower = name.to_ascii_lowercase();
-    let family = match lower.as_str() {
-        "serif" => FontFamily::Serif,
-        "sans-serif" => FontFamily::SansSerif,
-        "monospace" => FontFamily::Monospace,
-        "cursive" => FontFamily::Cursive,
-        "fantasy" => FontFamily::Fantasy,
-        "system-ui" => FontFamily::SystemUi,
-        _ => FontFamily::Named(name.to_owned()),
-    };
-    out.push(family);
-}
-
-fn default_font() -> FontSpec {
-    FontSpec {
-        size: 10.0,
-        weight: FontWeight::NORMAL,
-        style: FontStyle::Normal,
-        families: vec![FontFamily::SansSerif],
-    }
-}
-
-fn baseline_offset(baseline: u8, ascent: f32, descent: f32) -> f32 {
-    match baseline {
-        1 => ascent,
-        2 => (ascent - descent) / 2.0,
-        3 => -descent,
-        4 => ascent * 0.8,
-        5 => descent,
-        _ => 0.0,
-    }
-}
-
-fn scale_transform(anchor: f32, xscale: f32) -> Transform {
-    if (xscale - 1.0).abs() < 1e-6 {
-        return Transform::identity();
-    }
-    Transform::from_translate(anchor, 0.0)
-        .post_concat(Transform::from_scale(xscale, 1.0))
-        .post_concat(Transform::from_translate(-anchor, 0.0))
-}
-
-fn align_offset(align: u8, width: f32) -> f32 {
-    match align {
-        1 | 3 => -width,
-        4 => -width / 2.0,
-        _ => 0.0,
-    }
-}
-
-/// `measureText` metrics: `[width, actualLeft, actualRight, actualAscent,
-/// actualDescent, fontAscent, fontDescent, xHeight]`.
-fn measure(
-    font: &str,
-    content: &str,
-    direction: u8,
-    align: u8,
-    text_sys: &dyn TextSystem,
-) -> [f32; 8] {
-    let Some(spec) = FontSpec::parse(font) else {
-        return [0.0; 8];
-    };
-    let dir = if direction == 1 {
-        Direction::Rtl
-    } else {
-        Direction::Ltr
-    };
-    let shaped = text_sys.shape_with_direction(content, &spec.descriptor(), dir);
-    let metrics = shaped.metrics;
-    let width = shaped.width;
-    let anchor = align_offset(align, width);
-    let (left, right) = match align {
-        1 | 3 => (width, 0.0),
-        4 => (width / 2.0, width / 2.0),
-        _ => (0.0, width),
-    };
-    let _ = anchor;
-    let empty = content.is_empty();
-    [
-        width,
-        left,
-        right,
-        if empty { 0.0 } else { metrics.ascent },
-        if empty { 0.0 } else { metrics.descent },
-        metrics.ascent,
-        metrics.descent,
-        metrics.x_height,
-    ]
-}
-
+/// Glyphs drawn into a bitmap at `x`, `y` of the canvas or of user space.
 struct Run {
     pixmap: Pixmap,
     x: i32,
     y: i32,
-    rect: Rect,
 }
 
 fn composite_glyph(
@@ -1151,10 +1037,18 @@ struct Picture<'a> {
 }
 
 impl<'a> OpCtx<'a> {
-    /// Run `draw` with the blend mode to use. The modes that change pixels
-    /// beside the shape too (`copy` clears them) act on everything within
-    /// the clip. `own`: the canvas is drawn onto itself.
-    fn composited(&mut self, blend: BlendMode, own: bool, draw: impl FnOnce(&mut Self, BlendMode)) {
+    /// Run `draw` with the transform, shadow and blend mode to use. The modes
+    /// that change pixels beside the shape too (`copy` clears them) act on
+    /// everything within the clip; what a filter takes is drawn by itself
+    /// first. `own`: the canvas is drawn onto itself.
+    fn composited(
+        &mut self,
+        ctm: Transform,
+        common: &Common,
+        own: bool,
+        draw: impl FnOnce(&mut Self, Transform, &Shadow, BlendMode),
+    ) {
+        let (blend, shadow) = (common.blend, &common.shadow);
         let bounded = !matches!(
             blend,
             BlendMode::Source
@@ -1163,22 +1057,38 @@ impl<'a> OpCtx<'a> {
                 | BlendMode::DestinationIn
                 | BlendMode::DestinationAtop
         );
-        if bounded {
-            draw(self, blend);
+        if bounded && common.filter.is_empty() {
+            draw(self, ctm, shadow, blend);
             return;
         }
-        if blend == BlendMode::Source && !own {
+        if blend == BlendMode::Source && !own && common.filter.is_empty() {
             self.fill_all(SkColor::TRANSPARENT, BlendMode::Source);
-            draw(self, BlendMode::SourceOver);
+            draw(self, ctm, shadow, BlendMode::SourceOver);
         } else {
-            let Some(layer) = Pixmap::new(self.surf.width, self.surf.height) else {
+            // Room for what filters bring in from beside the canvas.
+            let margin = common.filter.iter().map(reach).sum::<f32>().min(1024.0) as u32;
+            let (width, height) = (self.surf.width, self.surf.height);
+            let size = (width + 2 * margin, height + 2 * margin);
+            let Some(layer) = Pixmap::new(size.0, size.1) else {
                 return;
             };
             // (The clip applies to the layer as a whole.)
             let clips = std::mem::take(&mut self.surf.clips);
             self.surf.clip_dirty = true;
             self.under = self.surf.pixmap.replace(layer);
-            draw(self, BlendMode::SourceOver);
+            (self.surf.width, self.surf.height) = size;
+            let place = ctm.post_translate(margin as f32, margin as f32);
+            if common.filter.is_empty() {
+                draw(self, place, shadow, BlendMode::SourceOver);
+            } else {
+                draw(self, place, &Shadow::default(), BlendMode::SourceOver);
+                if let Some(layer) = &mut self.surf.pixmap {
+                    let (w, h) = (size.0 as usize, size.1 as usize);
+                    apply_filters(layer.data_mut(), w, h, &common.filter, 1.0, (0.0, 0.0));
+                }
+                self.shade_layer(shadow);
+            }
+            (self.surf.width, self.surf.height) = (width, height);
             let layer = std::mem::replace(&mut self.surf.pixmap, self.under.take());
             self.surf.clips = clips;
             self.surf.clip_dirty = true;
@@ -1187,12 +1097,26 @@ impl<'a> OpCtx<'a> {
                     blend_mode: blend,
                     ..PixmapPaint::default()
                 };
-                pixmap.draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), mask);
+                let at = -(margin as i32);
+                pixmap.draw_pixmap(at, at, layer.as_ref(), &paint, Transform::identity(), mask);
             }
         }
         if !self.surf.alpha {
             self.fill_all(SkColor::BLACK, BlendMode::DestinationOver);
         }
+    }
+
+    /// Put the shadow of everything drawn so far below it.
+    fn shade_layer(&mut self, shadow: &Shadow) {
+        if !shadow.present {
+            return;
+        }
+        let Some(layer) = &self.surf.pixmap else {
+            return;
+        };
+        // (The layer has the global alpha already.)
+        let mut mask = Mask::from_pixmap(layer.as_ref(), MaskType::Alpha);
+        self.apply_shadow(&mut mask, shadow, 1.0, BlendMode::DestinationOver);
     }
 
     /// Fill everything within the clip.
@@ -1240,56 +1164,41 @@ impl<'a> OpCtx<'a> {
                 let ctm = r.transform();
                 let rule = fill_rule(r.u8());
                 let style = r.style();
-                let shadow = r.shadow();
-                let alpha = alpha(r.f32());
-                let blend = blend_mode(r.u8());
+                let common = r.common();
                 let path = r.path();
                 if let (Some(style), Some(path)) = (style, path) {
-                    self.composited(blend, false, |cx, blend| {
-                        cx.shadow_path(&path, ctm, rule, None, &shadow, alpha, blend);
-                        cx.draw(path, ctm, rule, None, &style, alpha, blend, None);
-                    });
+                    self.fill_shape(path, ctm, rule, &style, &common);
                 }
             }
             5 => {
                 let ctm = r.transform();
                 let style = r.style();
                 let line = r.line();
-                let shadow = r.shadow();
-                let alpha = alpha(r.f32());
-                let blend = blend_mode(r.u8());
+                let common = r.common();
                 let path = r.path();
                 if let (Some(style), Some(path)) = (style, path) {
-                    self.stroke_shape(path, ctm, &line, &style, &shadow, alpha, blend);
+                    self.stroke_shape(path, ctm, &line, &style, &common);
                 }
             }
             6 => {
                 let ctm = r.transform();
                 let style = r.style();
-                let shadow = r.shadow();
-                let alpha = alpha(r.f32());
-                let blend = blend_mode(r.u8());
+                let common = r.common();
                 let (x, y, w, h) = (r.f32(), r.f32(), r.f32(), r.f32());
                 if let (Some(style), Some((x, y, w, h))) = (style, norm_rect(x, y, w, h)) {
                     let path = rect_path(x, y, w, h);
-                    let rule = FillRule::Winding;
-                    self.composited(blend, false, |cx, blend| {
-                        cx.shadow_path(&path, ctm, rule, None, &shadow, alpha, blend);
-                        cx.draw(path, ctm, rule, None, &style, alpha, blend, None);
-                    });
+                    self.fill_shape(path, ctm, FillRule::Winding, &style, &common);
                 }
             }
             7 => {
                 let ctm = r.transform();
                 let style = r.style();
                 let line = r.line();
-                let shadow = r.shadow();
-                let alpha = alpha(r.f32());
-                let blend = blend_mode(r.u8());
+                let common = r.common();
                 let (x, y, w, h) = (r.f32(), r.f32(), r.f32(), r.f32());
                 if let (Some(style), Some((x, y, w, h))) = (style, norm_rect(x, y, w, h)) {
                     let path = rect_path(x, y, w, h);
-                    self.stroke_shape(path, ctm, &line, &style, &shadow, alpha, blend);
+                    self.stroke_shape(path, ctm, &line, &style, &common);
                 }
             }
             8 => {
@@ -1306,25 +1215,16 @@ impl<'a> OpCtx<'a> {
                 let (sx, sy, sw, sh) = (r.f32(), r.f32(), r.f32(), r.f32());
                 let (dx, dy, dw, dh) = (r.f32(), r.f32(), r.f32(), r.f32());
                 let smooth = r.u8() != 0;
-                let shadow = r.shadow();
-                let alpha = alpha(r.f32());
-                let blend = blend_mode(r.u8());
+                let common = r.common();
                 let own = src_kind == 1 && src_id == self.handle;
                 let from = norm_rect(sx, sy, sw, sh);
                 // (Negative sizes extend the other way, they do not mirror.)
                 let to = norm_rect(dx, dy, dw, dh);
                 if let (Some(from), Some(to)) = (from, to) {
-                    self.composited(blend, own, |cx, blend| {
-                        cx.draw_image(
-                            ctm,
-                            (src_kind, src_id),
-                            from,
-                            to,
-                            smooth,
-                            &shadow,
-                            alpha,
-                            blend,
-                        );
+                    let alpha = common.alpha;
+                    self.composited(ctm, &common, own, |cx, ctm, shadow, blend| {
+                        let source = (src_kind, src_id);
+                        cx.draw_image(ctm, source, from, to, smooth, shadow, alpha, blend);
                     });
                 }
             }
@@ -1372,20 +1272,34 @@ impl<'a> OpCtx<'a> {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn fill_shape(
+        &mut self,
+        path: Path,
+        ctm: Transform,
+        rule: FillRule,
+        style: &Style,
+        common: &Common,
+    ) {
+        let alpha = common.alpha;
+        self.composited(ctm, common, false, |cx, ctm, shadow, blend| {
+            let strength = alpha * style.opacity();
+            cx.shadow_path(&path, ctm, rule, None, shadow, strength, blend);
+            cx.draw(path, ctm, rule, None, style, alpha, blend, None);
+        });
+    }
+
     fn stroke_shape(
         &mut self,
         path: Path,
         ctm: Transform,
         line: &Line,
         style: &Style,
-        shadow: &Shadow,
-        alpha: f32,
-        blend: BlendMode,
+        common: &Common,
     ) {
-        let rule = FillRule::Winding;
-        self.composited(blend, false, |cx, blend| {
-            cx.shadow_path(&path, ctm, rule, Some(line), shadow, alpha, blend);
+        let (rule, alpha) = (FillRule::Winding, common.alpha);
+        self.composited(ctm, common, false, |cx, ctm, shadow, blend| {
+            let strength = alpha * style.opacity();
+            cx.shadow_path(&path, ctm, rule, Some(line), shadow, strength, blend);
             let stroke = stroke_of(line);
             cx.draw(path, ctm, rule, Some(&stroke), style, alpha, blend, None);
         });
@@ -1620,23 +1534,21 @@ impl<'a> OpCtx<'a> {
         let Some(mut mask) = shape_mask(width, height, path, rule, ctm, stroke) else {
             return;
         };
-        self.apply_shadow(&mut mask, ctm, shadow, alpha, blend);
+        self.apply_shadow(&mut mask, shadow, alpha, blend);
     }
 
     fn apply_shadow(
         &mut self,
         mask: &mut Mask,
-        ctm: Transform,
         shadow: &Shadow,
         alpha: f32,
         blend: BlendMode,
     ) {
         if shadow.blur > 0.0 {
-            blur_mask(mask, (shadow.blur * 0.5).round().max(1.0) as u32);
+            let (w, h) = (mask.width() as usize, mask.height() as usize);
+            blur_coverage(mask.data_mut(), w, h, shadow.blur * 0.5);
         }
-        let dx = ctm.sx * shadow.dx + ctm.kx * shadow.dy;
-        let dy = ctm.ky * shadow.dx + ctm.sy * shadow.dy;
-        let shifted = shift_mask(mask, dx.round() as i32, dy.round() as i32);
+        let shifted = shift_mask(mask, shadow.dx.round() as i32, shadow.dy.round() as i32);
         let (pixmap, clip) = self.surf.parts();
         let Some(pixmap) = pixmap else {
             return;
@@ -1741,7 +1653,7 @@ impl<'a> OpCtx<'a> {
                 let paint = paint(1.0, BlendMode::SourceOver);
                 scratch.fill_path(&path, &paint, FillRule::Winding, ctm, None);
                 let mut mask = Mask::from_pixmap(scratch.as_ref(), MaskType::Alpha);
-                self.apply_shadow(&mut mask, ctm, shadow, alpha, blend);
+                self.apply_shadow(&mut mask, shadow, alpha, blend);
             }
         }
         if let (Some(pixmap), mask) = self.surf.parts() {
@@ -1750,308 +1662,273 @@ impl<'a> OpCtx<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn text_op(&mut self, r: &mut Reader<'_>, stroke: bool) {
         let ctm = r.transform();
         let style = r.style();
-        let shadow = r.shadow();
-        let alpha = alpha(r.f32());
-        let blend = blend_mode(r.u8());
-        let font = r.string();
-        let content = r.string();
+        let common = r.common();
+        let (font, content) = (r.string(), r.string());
         let (x, y) = (r.f32(), r.f32());
-        let align = r.u8();
-        let baseline = r.u8();
-        let direction = r.u8();
-        // `maxWidth` condense (`fillText`/`strokeText` step 5).
-        let xscale = r.f32();
+        let place = TextPlace {
+            align: r.u8(),
+            baseline: r.u8(),
+            rtl: r.u8() == 1,
+        };
+        // How much `maxWidth` condenses the text.
+        let squeeze = r.f32();
         let line = stroke.then(|| r.line());
-        if let Some(style) = style {
-            self.composited(blend, false, |cx, blend| {
-                cx.fill_text(
-                    ctm,
-                    &style,
-                    &shadow,
-                    alpha,
-                    blend,
-                    font,
-                    content,
-                    x,
-                    y,
-                    align,
-                    baseline,
-                    direction,
-                    xscale,
-                    line.as_ref(),
-                );
-            });
-        }
+        let Some(style) = style else {
+            return;
+        };
+        let Some(spec) = FontSpec::parse(font) else {
+            return;
+        };
+        let text = spec.line(content, place.rtl, self.text);
+        // From the start of the line on its alphabetic baseline.
+        let ctm = ctm
+            .pre_translate(x, y + text.baseline(place))
+            .pre_scale(squeeze, 1.0)
+            .pre_translate(text.start(place), 0.0);
+        let alpha = common.alpha;
+        self.composited(ctm, &common, false, |cx, ctm, shadow, blend| match &line {
+            Some(line) => cx.stroke_text(&text, ctm, line, &style, shadow, alpha, blend),
+            None => cx.fill_text(&text, ctm, &style, shadow, alpha, blend),
+        });
     }
 
-    /// `fillText` (no `stroke`) or `strokeText` (glyph outlines stroked).
     #[allow(clippy::too_many_arguments)]
+    fn stroke_text(
+        &mut self,
+        text: &TextLine,
+        ctm: Transform,
+        line: &Line,
+        style: &Style,
+        shadow: &Shadow,
+        alpha: f32,
+        blend: BlendMode,
+    ) {
+        let Some(path) = self.text_outline(text, |_| false).0 else {
+            return;
+        };
+        let (rule, strength) = (FillRule::Winding, alpha * style.opacity());
+        self.shadow_path(&path, ctm, rule, Some(line), shadow, strength, blend);
+        let stroke = stroke_of(line);
+        self.draw(path, ctm, rule, Some(&stroke), style, alpha, blend, None);
+    }
+
     fn fill_text(
         &mut self,
+        text: &TextLine,
         ctm: Transform,
         style: &Style,
         shadow: &Shadow,
         alpha: f32,
         blend: BlendMode,
-        font: &str,
-        content: &str,
-        x: f32,
-        y: f32,
-        align: u8,
-        baseline: u8,
-        direction: u8,
-        xscale: f32,
-        stroke: Option<&Line>,
     ) {
-        if content.is_empty() {
-            return;
-        }
-        let spec = FontSpec::parse(font).unwrap_or_else(default_font);
-        let ctm = ctm.post_concat(scale_transform(x, xscale));
-        if let Some(line) = stroke
-            && let Some(path) = self.text_outline(&spec, content, x, y, align, baseline, direction)
+        // Upright text in one color is made of hinted glyphs of the size it
+        // has on the canvas.
+        let upright = ctm.kx == 0.0 && ctm.ky == 0.0 && ctm.sx > 0.0;
+        let even = upright && (ctm.sx - ctm.sy).abs() <= ctm.sx * 1e-5;
+        if let Style::Solid(color) = style
+            && even
+            && text.size * ctm.sx <= GLYPH_LIMIT
         {
-            let stroke_style = stroke_of(line);
-            self.shadow_path(
-                &path,
-                ctm,
-                FillRule::Winding,
-                Some(line),
-                shadow,
-                alpha,
-                blend,
-            );
-            self.draw(
-                path,
-                ctm,
-                FillRule::Winding,
-                Some(&stroke_style),
-                style,
-                alpha,
-                blend,
-                None,
-            );
-            return;
-        }
-        if shadow.present
-            && shadow.color.alpha() > 0.0
-            && let Some(run) = self.text_run(&spec, content, x, y, align, baseline, direction, None)
-            && let Some(mut mask) = self.mask_from_run(&run, ctm)
-        {
-            self.apply_shadow(&mut mask, ctm, shadow, alpha, blend);
-        }
-        match style {
-            Style::Solid(color) => {
-                let Some(run) = self.text_run(
-                    &spec,
-                    content,
-                    x,
-                    y,
-                    align,
-                    baseline,
-                    direction,
-                    Some(*color),
-                ) else {
-                    return;
-                };
-                let (pixmap, mask) = self.surf.parts();
-                let Some(pixmap) = pixmap else {
-                    return;
-                };
-                pixmap.draw_pixmap(
-                    run.x,
-                    run.y,
-                    run.pixmap.as_ref(),
-                    &PixmapPaint {
-                        opacity: alpha.clamp(0.0, 1.0),
-                        blend_mode: blend,
-                        quality: FilterQuality::Bilinear,
-                    },
-                    ctm,
-                    mask,
-                );
+            if shadow.present
+                && let Some(run) = self.text_run(text, ctm, None)
+            {
+                let mut mask = self.mask_from_run(&run, Transform::identity());
+                if let Some(mask) = &mut mask {
+                    self.apply_shadow(mask, shadow, alpha * color.alpha(), blend);
+                }
             }
-            _ => {
-                let Some(run) =
-                    self.text_run(&spec, content, x, y, align, baseline, direction, None)
-                else {
-                    return;
-                };
-                let Some(mask) = self.mask_from_run(&run, ctm) else {
-                    return;
-                };
-                self.fill_region(run.rect, ctm, style, alpha, blend, Some(&mask));
+            if let Some(run) = self.text_run(text, ctm, Some(*color)) {
+                self.draw_run(&run, Transform::identity(), alpha, blend);
+            }
+            return;
+        }
+        // All else is made of outlines, but for the glyphs that are pictures.
+        let system = self.text;
+        let picture = |g: &ShapedGlyph| {
+            let key = GlyphKey::new(g.font, g.glyph_id, text.size, 0);
+            let image = system.rasterize_glyph(&key);
+            image.is_some_and(|i| i.format == GlyphFormat::Rgba)
+        };
+        let (path, pictures) = self.text_outline(text, picture);
+        if let Some(path) = path {
+            let (rule, strength) = (FillRule::Winding, alpha * style.opacity());
+            self.shadow_path(&path, ctm, rule, None, shadow, strength, blend);
+            self.draw(path, ctm, rule, None, style, alpha, blend, None);
+        } else if !pictures {
+            // (A font without outlines.)
+            let run = self.text_run(text, Transform::identity(), None);
+            let Some(run) = run else {
+                return;
+            };
+            let Some(mut mask) = self.mask_from_run(&run, ctm) else {
+                return;
+            };
+            let (w, h) = (run.pixmap.width() as f32, run.pixmap.height() as f32);
+            if let Some(area) = Rect::from_xywh(run.x as f32, run.y as f32, w, h) {
+                let path = PathBuilder::from_rect(area);
+                let rule = FillRule::Winding;
+                self.draw(path, ctm, rule, None, style, alpha, blend, Some(&mask));
+            }
+            if shadow.present {
+                self.apply_shadow(&mut mask, shadow, alpha, BlendMode::DestinationOver);
+            }
+        }
+        if pictures {
+            let mut only = text.clone();
+            for g in &mut only.glyphs {
+                if !picture(g) {
+                    g.font = NO_FONT;
+                }
+            }
+            if let Some(run) = self.text_run(&only, Transform::identity(), None) {
+                self.draw_run(&run, ctm, alpha, blend);
             }
         }
     }
 
-    /// Glyph outlines of `content` as one user-space path (font units scaled
-    /// by the font size), positioned like the filled run. `None` when no
-    /// glyph has an outline (bitmap color glyphs).
-    #[allow(clippy::too_many_arguments)]
+    fn draw_run(&mut self, run: &Run, at: Transform, alpha: f32, blend: BlendMode) {
+        let (Some(pixmap), mask) = self.surf.parts() else {
+            return;
+        };
+        let paint = PixmapPaint {
+            opacity: alpha,
+            blend_mode: blend,
+            quality: if at.is_identity() {
+                FilterQuality::Nearest
+            } else {
+                FilterQuality::Bilinear
+            },
+        };
+        pixmap.draw_pixmap(run.x, run.y, run.pixmap.as_ref(), &paint, at, mask);
+    }
+
+    /// The outlines of a line from its start on the baseline, without the
+    /// glyphs that are a `picture`, and whether there are any of those.
     fn text_outline(
         &self,
-        spec: &FontSpec,
-        content: &str,
-        x: f32,
-        y: f32,
-        align: u8,
-        baseline: u8,
-        direction: u8,
-    ) -> Option<Path> {
-        let dir = if direction == 1 {
-            Direction::Rtl
-        } else {
-            Direction::Ltr
-        };
-        let shaped = self
-            .text
-            .shape_with_direction(content, &spec.descriptor(), dir);
-        let anchor = x + align_offset(align, shaped.width);
-        let baseline_y =
-            y + baseline_offset(baseline, shaped.metrics.ascent, shaped.metrics.descent);
+        text: &TextLine,
+        picture: impl Fn(&ShapedGlyph) -> bool,
+    ) -> (Option<Path>, bool) {
         let mut builder = PathBuilder::new();
-        let mut pen = anchor;
-        let mut any = false;
-        for glyph in &shaped.glyphs {
-            if let Some(outline) = self.text.glyph_outline(glyph.font, glyph.glyph_id) {
-                let scale = spec.size / outline.units_per_em.max(1.0);
-                let gx = pen + glyph.x_offset;
-                let gy = baseline_y + glyph.y_offset;
-                let mut point = 0usize;
-                let mut next = || {
-                    let p = outline.points.get(point).copied().unwrap_or((0.0, 0.0));
-                    point += 1;
-                    (gx + p.0 * scale, gy - p.1 * scale)
-                };
-                for verb in &outline.verbs {
-                    match verb {
-                        OutlineVerb::Move => {
-                            let p = next();
-                            builder.move_to(p.0, p.1);
-                        }
-                        OutlineVerb::Line => {
-                            let p = next();
-                            builder.line_to(p.0, p.1);
-                        }
-                        OutlineVerb::Quad => {
-                            let c = next();
-                            let p = next();
-                            builder.quad_to(c.0, c.1, p.0, p.1);
-                        }
-                        OutlineVerb::Cubic => {
-                            let c1 = next();
-                            let c2 = next();
-                            let p = next();
-                            builder.cubic_to(c1.0, c1.1, c2.0, c2.1, p.0, p.1);
-                        }
-                        OutlineVerb::Close => builder.close(),
-                    }
-                }
-                any = true;
-            }
+        let mut pictures = false;
+        let mut pen = 0.0;
+        for glyph in &text.glyphs {
+            let at = (pen + glyph.x_offset, glyph.y_offset);
             pen += glyph.x_advance;
+            if picture(glyph) {
+                pictures = true;
+                continue;
+            }
+            let Some(outline) = self.text.glyph_outline(glyph.font, glyph.glyph_id) else {
+                continue;
+            };
+            let scale = text.size / outline.units_per_em.max(1.0);
+            let mut points = outline.points.iter();
+            let mut next = || {
+                let p = points.next().copied().unwrap_or_default();
+                (at.0 + p.0 * scale, at.1 - p.1 * scale)
+            };
+            for verb in &outline.verbs {
+                match verb {
+                    OutlineVerb::Move => {
+                        let p = next();
+                        builder.move_to(p.0, p.1);
+                    }
+                    OutlineVerb::Line => {
+                        let p = next();
+                        builder.line_to(p.0, p.1);
+                    }
+                    OutlineVerb::Quad => {
+                        let (c, p) = (next(), next());
+                        builder.quad_to(c.0, c.1, p.0, p.1);
+                    }
+                    OutlineVerb::Cubic => {
+                        let (c1, c2, p) = (next(), next(), next());
+                        builder.cubic_to(c1.0, c1.1, c2.0, c2.1, p.0, p.1);
+                    }
+                    OutlineVerb::Close => builder.close(),
+                }
+            }
         }
-        if any { builder.finish() } else { None }
+        (builder.finish(), pictures)
     }
 
-    fn mask_from_run(&mut self, run: &Run, ctm: Transform) -> Option<Mask> {
-        let (width, height) = (self.surf.width, self.surf.height);
-        let mut scratch = Pixmap::new(width, height)?;
-        scratch.draw_pixmap(
-            run.x,
-            run.y,
-            run.pixmap.as_ref(),
-            &PixmapPaint {
-                quality: FilterQuality::Bilinear,
-                ..PixmapPaint::default()
-            },
-            ctm,
-            None,
-        );
+    fn mask_from_run(&mut self, run: &Run, at: Transform) -> Option<Mask> {
+        let mut scratch = Pixmap::new(self.surf.width, self.surf.height)?;
+        let paint = PixmapPaint {
+            quality: FilterQuality::Bilinear,
+            ..PixmapPaint::default()
+        };
+        scratch.draw_pixmap(run.x, run.y, run.pixmap.as_ref(), &paint, at, None);
         Some(Mask::from_pixmap(scratch.as_ref(), MaskType::Alpha))
     }
 
-    /// Fill `rect` (user space) with a non-solid style through `mask`.
-    fn fill_region(
-        &mut self,
-        rect: Rect,
-        ctm: Transform,
-        style: &Style,
-        alpha: f32,
-        blend: BlendMode,
-        extra: Option<&Mask>,
-    ) {
-        let path = PathBuilder::from_rect(rect);
-        self.draw(
-            path,
-            ctm,
-            FillRule::Winding,
-            None,
-            style,
-            alpha,
-            blend,
-            extra,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn text_run(
-        &self,
-        spec: &FontSpec,
-        content: &str,
-        x: f32,
-        y: f32,
-        align: u8,
-        baseline: u8,
-        direction: u8,
-        color: Option<SkColor>,
-    ) -> Option<Run> {
-        let dir = if direction == 1 {
-            Direction::Rtl
-        } else {
-            Direction::Ltr
-        };
-        let shaped = self
-            .text
-            .shape_with_direction(content, &spec.descriptor(), dir);
-        let metrics = shaped.metrics;
-        let width = shaped.width;
-        let anchor = x + align_offset(align, width);
-        let baseline_y = y + baseline_offset(baseline, metrics.ascent, metrics.descent);
-        let pad = 2.0;
-        let x0 = (anchor.min(anchor + width) - pad).floor();
-        let x1 = (anchor.max(anchor + width) + pad).ceil();
-        let y0 = (baseline_y - metrics.ascent - pad).floor();
-        let y1 = (baseline_y + metrics.descent + pad).ceil();
-        let (rw, rh) = ((x1 - x0) as i32, (y1 - y0) as i32);
-        if rw <= 0 || rh <= 0 || u64::from(rw as u32) * u64::from(rh as u32) > MAX_CANVAS_PIXELS {
-            return None;
-        }
-        let mut pixmap = Pixmap::new(rw as u32, rh as u32)?;
-        let mut pen = anchor;
-        for glyph in &shaped.glyphs {
-            let bucket = ((pen - pen.floor()) * 4.0) as u8;
-            let key = GlyphKey::new(glyph.font, glyph.glyph_id, spec.size, bucket);
+    /// The glyphs of a line in `color` (none: white) after `at`, which moves
+    /// and scales; those beside the canvas are left out when it is what the
+    /// run is drawn on.
+    fn text_run(&self, text: &TextLine, at: Transform, color: Option<SkColor>) -> Option<Run> {
+        let scale = at.sx;
+        let mut glyphs: Vec<(std::sync::Arc<GlyphImage>, i32, i32)> = Vec::new();
+        let mut pen = 0.0;
+        let mut area: Option<[i32; 4]> = None;
+        for glyph in &text.glyphs {
+            let x = at.tx + (pen + glyph.x_offset) * scale;
+            let y = at.ty + glyph.y_offset * scale;
+            pen += glyph.x_advance;
+            let bucket = ((x - x.floor()) * 4.0) as u8;
+            let key = GlyphKey::new(glyph.font, glyph.glyph_id, text.size * scale, bucket);
             let Some(image) = self.text.rasterize_glyph(&key) else {
-                pen += glyph.x_advance;
                 continue;
             };
-            let gx = (pen + glyph.x_offset + image.left as f32 - x0).round() as i32;
-            let gy = (baseline_y + glyph.y_offset - image.top as f32 - y0).round() as i32;
-            composite_glyph(&mut pixmap, &image, gx, gy, color);
-            pen += glyph.x_advance;
+            let left = x.floor() as i32 + image.left;
+            let top = y.round() as i32 - image.top;
+            let (right, bottom) = (left + image.width as i32, top + image.height as i32);
+            let a = area.get_or_insert([left, top, right, bottom]);
+            *a = [
+                a[0].min(left),
+                a[1].min(top),
+                a[2].max(right),
+                a[3].max(bottom),
+            ];
+            glyphs.push((image, left, top));
+        }
+        let [mut x0, mut y0, mut x1, mut y1] = area?;
+        if !at.is_identity() {
+            // (Shadows show what is itself beside the canvas.)
+            let (w, h) = (self.surf.width as i32, self.surf.height as i32);
+            (x0, y0) = (x0.max(-w), y0.max(-h));
+            (x1, y1) = (x1.min(2 * w), y1.min(2 * h));
+        }
+        let (width, height) = (x1.checked_sub(x0)?, y1.checked_sub(y0)?);
+        if width <= 0 || height <= 0 || width as u64 * height as u64 > MAX_CANVAS_PIXELS {
+            return None;
+        }
+        let mut pixmap = Pixmap::new(width as u32, height as u32)?;
+        for (image, left, top) in &glyphs {
+            composite_glyph(&mut pixmap, image, left - x0, top - y0, color);
         }
         Some(Run {
             pixmap,
-            x: x0 as i32,
-            y: y0 as i32,
-            rect: Rect::from_ltrb(x0, y0, x1, y1)?,
+            x: x0,
+            y: y0,
         })
+    }
+}
+
+/// Text above this size (px on the canvas) is made of outlines.
+const GLYPH_LIMIT: f32 = 256.0;
+/// The font of glyphs that are not to be drawn.
+const NO_FONT: FontKey = FontKey(u32::MAX);
+
+/// How far a filter function spreads a picture, in px.
+fn reach(op: &FilterOp) -> f32 {
+    match *op {
+        FilterOp::Blur(sigma) => (3.0 * sigma).ceil(),
+        FilterOp::DropShadow { x, y, blur, .. } => (1.5 * blur + x.abs().max(y.abs())).ceil(),
+        _ => 0.0,
     }
 }
 
@@ -2090,6 +1967,20 @@ fn rect_path(x: f32, y: f32, w: f32, h: f32) -> Path {
     }
 }
 
+/// What a stroke covers in user space, exact enough after `ctm`.
+fn stroke_outline(path: &Path, stroke: &Stroke, ctm: Transform) -> Option<Path> {
+    let scale = ctm.sx.hypot(ctm.ky).max(ctm.kx.hypot(ctm.sy));
+    let scale = if scale.is_finite() {
+        scale.clamp(1e-3, 1e3)
+    } else {
+        1.0
+    };
+    match &stroke.dash {
+        Some(dash) => path.dash(dash, scale)?.stroke(stroke, scale),
+        None => path.stroke(stroke, scale),
+    }
+}
+
 fn shape_mask(
     width: u32,
     height: u32,
@@ -2102,8 +1993,7 @@ fn shape_mask(
     match stroke {
         None => mask.fill_path(path, rule, true, ctm),
         Some(line) => {
-            let stroke = stroke_of(line);
-            if let Some(outline) = path.stroke(&stroke, 1.0) {
+            if let Some(outline) = stroke_outline(path, &stroke_of(line), ctm) {
                 mask.fill_path(&outline, rule, true, ctm);
             }
         }
@@ -2129,7 +2019,7 @@ fn tile_mask(
 ) -> Option<Mask> {
     let mut mask = shape_mask(width, height, path, rule, ctm, None)?;
     if let Some(stroke) = stroke
-        && let Some(outline) = path.stroke(stroke, 1.0)
+        && let Some(outline) = stroke_outline(path, stroke, ctm)
     {
         mask.fill_path(&outline, rule, true, ctm);
     }
@@ -2198,88 +2088,121 @@ fn shift_mask(mask: &Mask, dx: i32, dy: i32) -> Mask {
     out
 }
 
-fn blur_mask(mask: &mut Mask, radius: u32) {
-    let r = radius.min(512) as i32;
-    if r == 0 {
-        return;
-    }
-    let w = mask.width() as i32;
-    let h = mask.height() as i32;
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    let data = mask.data_mut();
-    let mut tmp = vec![0u8; data.len()];
-    let window = (2 * r + 1) as u32;
-    // Three box passes: a close approximation of a Gaussian with
-    // sigma ≈ radius (matches Chrome's `shadowBlur / 2` sigma).
-    for _ in 0..3 {
-        for y in 0..h {
-            let row = (y * w) as usize;
-            let mut sum = 0u32;
-            for k in -r..=r {
-                sum += u32::from(data[row + k.clamp(0, w - 1) as usize]);
-            }
-            for x in 0..w {
-                tmp[row + x as usize] = (sum / window) as u8;
-                let add = (x + r + 1).clamp(0, w - 1) as usize;
-                let sub = (x - r).clamp(0, w - 1) as usize;
-                sum = sum + u32::from(data[row + add]) - u32::from(data[row + sub]);
-            }
-        }
-        for x in 0..w {
-            let mut sum = 0u32;
-            for k in -r..=r {
-                sum += u32::from(tmp[(k.clamp(0, h - 1) * w + x) as usize]);
-            }
-            for y in 0..h {
-                data[(y * w + x) as usize] = (sum / window) as u8;
-                let add = (y + r + 1).clamp(0, h - 1);
-                let sub = (y - r).clamp(0, h - 1);
-                sum = sum + u32::from(tmp[(add * w + x) as usize])
-                    - u32::from(tmp[(sub * w + x) as usize]);
-            }
-        }
-    }
-}
-
-/// `isPointInPath`/`isPointInStroke` on a recorded path.
+/// `isPointInPath`/`isPointInStroke` on a recorded path. (The edge counts.)
 fn hit_test(path: &[u8], spec: &HitTest) -> bool {
-    let Some(path) = decode_path(path) else {
+    let Some(mut path) = decode_path(path) else {
         return false;
     };
-    let shift = Transform::from_translate(-spec.x, -spec.y);
-    let Some(local) = path.transform(shift) else {
-        return false;
-    };
-    let ctm = Transform::from_row(
-        spec.transform[0],
-        spec.transform[1],
-        spec.transform[2],
-        spec.transform[3],
-        spec.transform[4],
-        spec.transform[5],
-    );
-    let mut mask = match Mask::new(1, 1) {
-        Some(m) => m,
-        None => return false,
-    };
+    let [a, b, c, d, e, f] = spec.transform;
+    let ctm = Transform::from_row(a, b, c, d, e, f);
+    let mut rule = fill_rule(spec.rule);
     if spec.stroke {
-        let line = Line {
+        let stroke = stroke_of(&Line {
             width: spec.width,
             cap: spec.cap,
             join: spec.join,
             miter: spec.miter,
             dash_offset: spec.dash_offset,
             dash: spec.dash.clone(),
-        };
-        let stroke = stroke_of(&line);
-        match local.stroke(&stroke, 1.0) {
-            Some(outline) => mask.fill_path(&outline, FillRule::Winding, true, ctm),
+        });
+        rule = FillRule::Winding;
+        match stroke_outline(&path, &stroke, ctm) {
+            Some(outline) => path = outline,
             None => return false,
         }
-    } else {
-        mask.fill_path(&local, fill_rule(spec.rule), true, ctm);
     }
-    mask.data().first().is_some_and(|&a| a > 0)
+    let map = |p: Point| {
+        let (x, y) = (f64::from(p.x), f64::from(p.y));
+        let [a, b, c, d, e, f] = spec.transform.map(f64::from);
+        (
+            a * x + c * y + e - f64::from(spec.x),
+            b * x + d * y + f - f64::from(spec.y),
+        )
+    };
+    let mut winding = Winding::default();
+    let mut start = (0.0, 0.0);
+    let mut last = (0.0, 0.0);
+    for segment in path.segments() {
+        match segment {
+            PathSegment::MoveTo(p) => {
+                winding.line(last, start);
+                start = map(p);
+                last = start;
+            }
+            PathSegment::LineTo(p) => {
+                let to = map(p);
+                winding.line(last, to);
+                last = to;
+            }
+            PathSegment::QuadTo(c, p) => {
+                let (c, p) = (map(c), map(p));
+                winding.curve(|t| quad(last, c, p, t));
+                last = p;
+            }
+            PathSegment::CubicTo(c1, c2, p) => {
+                let (c1, c2, p) = (map(c1), map(c2), map(p));
+                winding.curve(|t| {
+                    let (a, b) = (quad(last, c1, c2, t), quad(c1, c2, p, t));
+                    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+                });
+                last = p;
+            }
+            PathSegment::Close => {
+                winding.line(last, start);
+                last = start;
+            }
+        }
+    }
+    winding.line(last, start);
+    winding.edge
+        || match rule {
+            FillRule::Winding => winding.turns != 0,
+            FillRule::EvenOdd => winding.turns % 2 != 0,
+        }
+}
+
+type P2 = (f64, f64);
+
+fn quad(a: P2, b: P2, c: P2, t: f64) -> P2 {
+    let s = 1.0 - t;
+    let (u, v, w) = (s * s, 2.0 * s * t, t * t);
+    (
+        u * a.0 + v * b.0 + w * c.0,
+        u * a.1 + v * b.1 + w * c.1,
+    )
+}
+
+/// How often lines go around the origin.
+#[derive(Default)]
+struct Winding {
+    turns: i32,
+    /// One passes through it.
+    edge: bool,
+}
+
+impl Winding {
+    fn line(&mut self, a: P2, b: P2) {
+        if a == b {
+            return;
+        }
+        let side = a.0 * b.1 - b.0 * a.1;
+        let length = (b.0 - a.0).hypot(b.1 - a.1);
+        let within = a.0 * b.0 + a.1 * b.1 <= 0.0;
+        if within && side.abs() <= 1e-4 * length {
+            self.edge = true;
+        }
+        if (a.1 <= 0.0) != (b.1 <= 0.0) && (side > 0.0) == (b.1 > a.1) {
+            self.turns += if b.1 > a.1 { 1 } else { -1 };
+        }
+    }
+
+    fn curve(&mut self, at: impl Fn(f64) -> P2) {
+        const STEPS: u32 = 32;
+        let mut last = at(0.0);
+        for i in 1..=STEPS {
+            let next = at(f64::from(i) / f64::from(STEPS));
+            self.line(last, next);
+            last = next;
+        }
+    }
 }

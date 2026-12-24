@@ -2846,16 +2846,16 @@ htmlClass('HTMLIFrameElement', ['iframe'], p => {
 htmlClass('HTMLCanvasElement', ['canvas'], p => {
   // Width/height reflect as unsigned long (the bitmap dimensions); setting
   // either resets the bitmap and the context state (HTML §4.12.5.1).
-  const dim = (el, name, def) => { const raw = N.getAttr(nid(el), name); if (raw == null) return def; const m = /^[ \t\n\f\r]*([0-9]+)/.exec(raw); return m ? Math.min(+m[1], 0xffffffff) : def; };
-  const ulong = v => Math.trunc(+v) >>> 0;
+  const dim = (el, name, def) => { const raw = N.getAttr(nid(el), name); if (raw == null) return def; const m = /^[ \t\n\f\r]*\+?([0-9]+)/.exec(raw); return m && +m[1] <= 0x7fffffff ? +m[1] : def; };
+  const size = (el, name, def, v) => { if (I.canvasOwned) I.canvasOwned(el, name); v = Math.trunc(+v) >>> 0; setAttr(nid(el), name, String(v > 0x7fffffff ? def : v)); };
   getters(p, {
-    width: [function () { return dim(this, 'width', 300); }, function (v) { if (I.canvasOwned) I.canvasOwned(this, 'width'); setAttr(nid(this), 'width', String(ulong(v))); if (I.canvasResized) I.canvasResized(this); }],
-    height: [function () { return dim(this, 'height', 150); }, function (v) { if (I.canvasOwned) I.canvasOwned(this, 'height'); setAttr(nid(this), 'height', String(ulong(v))); if (I.canvasResized) I.canvasResized(this); }],
+    width: [function () { return dim(this, 'width', 300); }, function (v) { size(this, 'width', 300, v); }],
+    height: [function () { return dim(this, 'height', 150); }, function (v) { size(this, 'height', 150, v); }],
   });
   defineProps(p, {
-    getContext(type, opts) { I.loadChunk('canvas'); return I.canvasContext(this, type, opts); },
+    getContext(type, opts) { I.loadChunk('canvas'); return I.canvasContext(this, arguments.length, type, opts); },
     toDataURL(type, quality) { I.loadChunk('canvas'); return I.canvasToDataURL(this, type, quality); },
-    toBlob(cb, type, quality) { I.loadChunk('canvas'); return I.canvasToBlob(this, cb, type, quality); },
+    toBlob(cb, type, quality) { I.loadChunk('canvas'); return I.canvasToBlob(this, arguments.length, cb, type, quality); },
     transferControlToOffscreen() { I.loadChunk('canvas'); return I.canvasTransferControl(this); },
     captureStream(...args) { I.loadChunk('mstream'); return I.mstream.captureCanvas(this, args); },
   });

@@ -140,7 +140,34 @@ fn has_feature(font: &Font, tag: [u8; 4]) -> bool {
     records.any(|record| record.feature_tag().to_be_bytes() == tag)
 }
 
-type ChainKey = (Arc<[FontFamily]>, u16, FontStyle, FontScope, FontScript);
+/// (Last: `font-stretch`.)
+type ChainKey = (
+    Arc<[FontFamily]>,
+    u16,
+    FontStyle,
+    FontScope,
+    FontScript,
+    u16,
+);
+
+/// The `font-stretch` asked for, as [`FontSettings::stretch`].
+fn stretch_of(font: &FontDescriptor) -> u16 {
+    font.settings.as_ref().map_or(0, |s| s.stretch)
+}
+
+fn nearest_stretch(tenths: u16) -> Stretch {
+    match tenths {
+        0 | 938..=1062 => Stretch::Normal,
+        ..563 => Stretch::UltraCondensed,
+        ..688 => Stretch::ExtraCondensed,
+        ..813 => Stretch::Condensed,
+        ..938 => Stretch::SemiCondensed,
+        ..1188 => Stretch::SemiExpanded,
+        ..1375 => Stretch::Expanded,
+        ..1750 => Stretch::ExtraExpanded,
+        _ => Stretch::UltraExpanded,
+    }
+}
 
 /// One registered `@font-face` of a document.
 struct WebFace {
@@ -437,12 +464,18 @@ impl FontState {
     /// weight is matched as DirectWrite does for Chrome, not as CSS says:
     /// the nearest one, of two equally near the heavier (below 400 the
     /// lighter), so `font-weight: 500` is Segoe UI Semibold.
-    fn query_family(&self, name: &str, weight: u16, style: FontStyle) -> Option<fontdb::ID> {
+    fn query_family(
+        &self,
+        name: &str,
+        weight: u16,
+        style: FontStyle,
+        stretch: u16,
+    ) -> Option<fontdb::ID> {
         let canonical = self.family_names.get(&name.to_lowercase())?;
         let found = self.db.query(&Query {
             families: &[Family::Name(canonical)],
             weight: Weight(weight),
-            stretch: Stretch::Normal,
+            stretch: nearest_stretch(stretch),
             style: match style {
                 FontStyle::Normal => Style::Normal,
                 FontStyle::Italic => Style::Italic,
@@ -587,6 +620,9 @@ impl FontState {
                 .find_map(|s| s.axes.iter().rev().find(|(t, _)| *t == tag));
             let value = match set {
                 Some(&(_, bits)) => f32::from_bits(bits),
+                None if tag == *b"wdth" && stretch_of(font) != 0 => {
+                    f32::from(stretch_of(font)) / 10.0
+                }
                 None if tag == *b"opsz"
                     && !font.settings.as_ref().is_some_and(|s| s.no_optical_sizing) =>
                 {
@@ -703,7 +739,7 @@ impl FontState {
             return key;
         }
         let key = self
-            .query_family(name, weight, style)
+            .query_family(name, weight, style, 0)
             .and_then(|id| self.face_for(id, weight, style));
         if self.named.len() >= MAX_NAMED {
             self.named.clear();
@@ -752,6 +788,7 @@ impl FontState {
             style,
             font.scope,
             font.script,
+            stretch_of(font),
         );
         if let Some(chain) = self.chains.get(&key) {
             return chain.clone();
@@ -780,11 +817,13 @@ impl FontState {
             }
             let found = match (family, fallback::generic_names(family)) {
                 (_, Some(names)) => self.first_named(names, weight, style),
-                (FontFamily::Named(name), None) => match self.query_family(name, weight, style) {
-                    Some(id) => self.face_for(id, weight, style),
-                    None => fallback::alias_names(&name.to_lowercase())
-                        .and_then(|names| self.first_named(names, weight, style)),
-                },
+                (FontFamily::Named(name), None) => {
+                    match self.query_family(name, weight, style, stretch_of(font)) {
+                        Some(id) => self.face_for(id, weight, style),
+                        None => fallback::alias_names(&name.to_lowercase())
+                            .and_then(|names| self.first_named(names, weight, style)),
+                    }
+                }
                 _ => None,
             };
             if let Some(found) = found
@@ -1026,6 +1065,29 @@ impl FontState {
             Some(&primary) => self.metrics_of(primary, size),
             None => fallback_metrics(size),
         }
+    }
+
+    /// The part of the em box above the baseline: the typographic ascent and
+    /// descent stretched to the font size (Blink's
+    /// `NormalizedTypoAscentAndDescent`, in 1/64 px).
+    pub(crate) fn em_ascent(&mut self, font: &FontDescriptor) -> Option<f32> {
+        let size = sanitize_size(font.size);
+        let &primary = self.chain(font).first()?;
+        let tables = self.face(primary)?.font.tables();
+        let typographic = tables
+            .os2()
+            .map(|t| {
+                let t = (t.s_typo_ascender(), t.s_typo_descender());
+                (f32::from(t.0), -f32::from(t.1))
+            })
+            .ok();
+        let usable = |&(a, d): &(f32, f32)| a >= 0.0 && d >= 0.0 && a + d > 0.0;
+        let (ascent, descent) = typographic.filter(usable).unwrap_or_else(|| {
+            let m = self.metrics_of(primary, size);
+            (m.ascent, m.descent)
+        });
+        let height = ascent + descent;
+        (height > 0.0).then(|| (ascent * size / height * 64.0).round() / 64.0)
     }
 
     /// Shapes `text` on one line in `direction`. Font runs are itemized in
@@ -1312,6 +1374,11 @@ impl FontState {
         let face = self.face(key)?;
         let adjust = face.overrides.size_adjust.max(f32::MIN_POSITIVE);
         let units_per_em = f32::from(face.font.units_per_em().max(1)) / adjust;
+        let skew = if face.spec.fake_italic {
+            FAKE_ITALIC_SKEW
+        } else {
+            0.0
+        };
         let glyph = face
             .font
             .outline_glyphs()
@@ -1320,6 +1387,9 @@ impl FontState {
         glyph
             .draw(&DrawOptions::new(), DrawMemory::Scratch, &mut pen)
             .ok()?;
+        for p in &mut pen.points {
+            p.0 += skew * p.1;
+        }
         Some(GlyphOutline {
             units_per_em,
             verbs: pen.verbs,

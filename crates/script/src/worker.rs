@@ -2089,6 +2089,12 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
     def!("clearTimer", |sh, id: u32| {
         sh.timers.borrow_mut().clear(id);
     });
+    n.set(
+        "fixInterface",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, object: Value<'js>, is_ctor: bool| {
+            crate::realm::fix_interface(&ctx, &object, is_ctor, false)
+        })?,
+    )?;
     def!("now", |sh| sh.time_origin.elapsed().as_secs_f64() * 1000.0);
     def!("random", |sh,
                     ctx: Ctx<'js>,

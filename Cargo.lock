@@ -1333,6 +1333,7 @@ dependencies = [
  "png",
  "resvg",
  "tiny-skia 0.12.0",
+ "unicode-bidi",
  "zune-jpeg",
 ]
 
@@ -1358,7 +1359,9 @@ dependencies = [
  "lumen-common",
  "lumen-css",
  "lumen-media",
+ "lumen-paint",
  "lumen-rtc",
+ "lumen-text",
  "rquickjs",
  "wasmi",
  "wat",

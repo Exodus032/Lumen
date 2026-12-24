@@ -334,6 +334,12 @@ impl TextSystem for LumenTextSystem {
         })
     }
 
+    fn em_ascent(&self, font: &FontDescriptor) -> f32 {
+        let font = self.shared.effective(font);
+        let found = self.shared.fonts().em_ascent(&font);
+        found.unwrap_or(font.size)
+    }
+
     fn shape_with_direction(
         &self,
         text: &str,

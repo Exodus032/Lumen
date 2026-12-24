@@ -1462,7 +1462,7 @@ pub(crate) fn console_level(level: u8) -> ConsoleLevel {
 /// Media facts for `matchMedia`; `prefers-color-scheme` is the user's
 /// preference from the viewport info; a running script means scripting
 /// is enabled.
-fn media_context(s: &Shared) -> MediaContext {
+pub(crate) fn media_context(s: &Shared) -> MediaContext {
     let vp = s.host.borrow().viewport();
     MediaContext {
         viewport: vp.size,

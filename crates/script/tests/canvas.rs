@@ -395,7 +395,7 @@ fn to_data_url_and_to_blob() {
     assert!(url.starts_with("data:image/png;base64,"), "{url}");
     assert_eq!(
         f.eval("(document.createElement('canvas').toDataURL('image/webp'))"),
-        "data:,"
+        "data:image/webp;base64,UklGRg=="
     );
     f.run("globalThis.__blobOk = null; document.createElement('canvas').toBlob(b => { window.__blobOk = !!b && b.type; });");
     f.ctx.run_pending(Instant::now());
@@ -425,7 +425,7 @@ fn patterns_stroke_text_and_filter() {
          globalThis.dash = (() => { c.setLineDash([3]); return c.getLineDash().join(','); })();",
     );
     assert_eq!(f.eval("String(patOk)"), "true");
-    assert_eq!(f.eval("String(filter)"), "none");
+    assert_eq!(f.eval("String(filter)"), "blur(2px)");
     assert_eq!(f.eval("String(dash)"), "3,3");
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }

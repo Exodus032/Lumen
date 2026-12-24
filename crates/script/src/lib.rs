@@ -138,6 +138,7 @@ mod natives;
 mod net;
 mod offsets;
 mod permissions;
+mod pixels;
 mod precompile;
 mod profile;
 // Asks the engine to run another realm's functions on adopted nodes.

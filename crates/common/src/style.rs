@@ -4103,6 +4103,41 @@ pub trait StyleEngine: Send + Sync {
         None
     }
 
+    /// The color `text` and, if it has one, its own color space (canvas
+    /// `fillStyle`); `currentcolor` is `current`. `None`: not a color.
+    fn parse_color(&self, text: &str, current: Color) -> Option<(Color, Option<ColorOrigin>)> {
+        let _ = (text, current);
+        None
+    }
+
+    /// The computed style of the last of elements nested in each other, each
+    /// with the declarations of its block, in a document of their own (canvas
+    /// `font` and `filter`).
+    fn nested_style(
+        &self,
+        blocks: &[&str],
+        media: &MediaContext,
+        text: &dyn TextSystem,
+    ) -> Option<Arc<ComputedStyle>> {
+        let mut document = Document::new(Url::parse("about:blank").ok()?);
+        let mut node = NodeId::ROOT;
+        for block in blocks {
+            let style = crate::dom::Attribute::new("style", *block);
+            let inner = document.create_element("x", vec![style]);
+            document.append_child(node, inner);
+            node = inner;
+        }
+        let styles = self.compute_styles(&StyleInput {
+            document: &document,
+            author_sheets: &[],
+            scoped_sheets: &[],
+            media,
+            container_sizes: &HashMap::new(),
+            text,
+        });
+        styles.get(node).cloned()
+    }
+
     /// CSSOM: the declarations of block `text` (a `style` attribute, a
     /// rule body, a `cssText` write) as the engine models them; `quirks`:
     /// unitless lengths are pixels; `descriptors`: an at-rule's descriptor

@@ -23,13 +23,18 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use lumen_common::EngineServices;
-use lumen_common::canvas::{CanvasImage, CanvasService, CanvasSources, HitTest};
+use lumen_common::canvas::{
+    CanvasImage, CanvasService, CanvasSources, HitTest, PictureFormat, TextPlace,
+};
 use lumen_common::dom::NodeId;
+use lumen_common::geom::Size;
+use lumen_common::style::{Color, ColorScheme, ComputedStyle, FilterOp, FontStyle, MediaContext};
 use lumen_common::text::{FontScope, ScopedText};
 use rquickjs::function::Opt;
-use rquickjs::{ArrayBuffer, Ctx, Function, IntoJs, Object, Result, Value};
+use rquickjs::{Array, ArrayBuffer, Ctx, Function, IntoJs, Object, Result, Value};
 
-use crate::natives::{Nullable, js_bytes, node};
+use crate::natives::{Nullable, js_bytes, media_context, node};
+use crate::{css, pixels};
 use crate::shared::Shared;
 
 /// The surfaces a realm may name.
@@ -158,6 +163,8 @@ struct CanvasBackend {
     paint: Rc<dyn Fn()>,
     /// Whose web fonts text may use.
     fonts: Rc<dyn Fn() -> FontScope>,
+    /// What `vw` and the like are relative to.
+    media: Rc<dyn Fn() -> MediaContext>,
 }
 
 impl CanvasBackend {
@@ -166,6 +173,163 @@ impl CanvasBackend {
             system: self.services.text.as_ref(),
             scope: (self.fonts)(),
         }
+    }
+
+    /// The style of the last of nested elements with these declarations.
+    fn style(&self, blocks: &[&str]) -> Option<Arc<ComputedStyle>> {
+        let text = self.services.text.as_ref();
+        (self.services.style).nested_style(blocks, &(self.media)(), text)
+    }
+
+    /// Whether `value` is one of `property` that does not refer to the
+    /// surroundings (`inherit`, `var()`).
+    fn stands_alone(&self, property: &str, value: &str) -> bool {
+        let lower = value.trim().to_ascii_lowercase();
+        let wide = ["inherit", "initial", "unset", "revert", "revert-layer"];
+        !wide.contains(&&*lower)
+            && !lower.ends_with(';')
+            && !lower.contains("var(")
+            && !lower.contains("env(")
+            && (self.services.style)
+                .cssom_expand(property, value, false, false)
+                .is_some_and(|set| !set.is_empty())
+    }
+
+    /// `[canonical text, r, g, b, a]` of a color.
+    fn color<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        text: &str,
+        current: Option<&str>,
+    ) -> Result<Option<Array<'js>>> {
+        let style = &self.services.style;
+        let current = current.and_then(|c| style.parse_color(c, Color::BLACK));
+        let current = current.map_or(Color::BLACK, |(c, _)| c);
+        let Some((c, origin)) = style.parse_color(text, current) else {
+            return Ok(None);
+        };
+        let shown = match origin {
+            Some(origin) => css::color_origin(origin),
+            None if c.a == 255 => format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b),
+            None => css::color(c),
+        };
+        let out = Array::new(ctx.clone())?;
+        out.set(0, shown)?;
+        for (i, v) in [c.r, c.g, c.b, c.a].into_iter().enumerate() {
+            out.set(i + 1, v)?;
+        }
+        Ok(Some(out))
+    }
+
+    /// The parts of a `font` shorthand: what goes before and after
+    /// `small-caps`, families, size, weight, style, `font-stretch` and
+    /// `font-variant-caps`. `around`: declarations of the canvas element,
+    /// `root`: the font size of the root element.
+    fn font(&self, text: &str, around: Option<&str>, root: Option<&str>) -> Option<Vec<String>> {
+        if !self.stands_alone("font", text) {
+            return None;
+        }
+        let style = self.style(&[
+            &format!("font-size:{}", root.unwrap_or("16px")),
+            around.unwrap_or("font-size:10px;font-family:sans-serif"),
+            &format!("font:{text}"),
+        ])?;
+        let (slope, slanted) = match style.font_style {
+            FontStyle::Normal => ("normal", ""),
+            FontStyle::Italic => ("italic", "italic "),
+            FontStyle::Oblique => ("oblique", "italic "),
+        };
+        let weight = style.font_weight.0;
+        let bold = match weight {
+            400 => String::new(),
+            700 => "bold ".to_owned(),
+            n => format!("{n} "),
+        };
+        let families: Vec<String> = style.font_family.iter().map(css::family).collect();
+        let families = families.join(", ");
+        let stretch = match style.property_text("font-stretch").map_or("100%", |t| &**t) {
+            "50%" => "ultra-condensed",
+            "62.5%" => "extra-condensed",
+            "75%" => "condensed",
+            "87.5%" => "semi-condensed",
+            "112.5%" => "semi-expanded",
+            "125%" => "expanded",
+            "150%" => "extra-expanded",
+            "200%" => "ultra-expanded",
+            _ => "normal",
+        };
+        let caps = match style.property_text("font-variant-caps").map(|t| &**t) {
+            Some("small-caps") => "small-caps",
+            _ => "normal",
+        };
+        let size = css::cnum(style.font_size);
+        Some(vec![
+            format!("{slanted}{bold}"),
+            format!("{size}px {families}"),
+            families,
+            style.font_size.to_string(),
+            weight.to_string(),
+            slope.to_owned(),
+            stretch.to_owned(),
+            caps.to_owned(),
+        ])
+    }
+
+    /// The functions of a `filter`, eight numbers each: which one, its
+    /// amounts and its color. Lengths are relative to the font size `size`.
+    fn filter(&self, text: &str, size: f32) -> Option<Vec<f32>> {
+        if !self.stands_alone("filter", text) {
+            return None;
+        }
+        let style = self.style(&[&format!("font-size:{size}px"), &format!("filter:{text}")])?;
+        let mut out = Vec::with_capacity(style.filter.len() * 8);
+        for op in style.filter.iter() {
+            let (kind, amounts, c) = match *op {
+                FilterOp::Grayscale(v) => (0, [v, 0.0, 0.0], Color::TRANSPARENT),
+                FilterOp::Sepia(v) => (1, [v, 0.0, 0.0], Color::TRANSPARENT),
+                FilterOp::Saturate(v) => (2, [v, 0.0, 0.0], Color::TRANSPARENT),
+                FilterOp::HueRotate(v) => (3, [v, 0.0, 0.0], Color::TRANSPARENT),
+                FilterOp::Invert(v) => (4, [v, 0.0, 0.0], Color::TRANSPARENT),
+                FilterOp::Opacity(v) => (5, [v, 0.0, 0.0], Color::TRANSPARENT),
+                FilterOp::Brightness(v) => (6, [v, 0.0, 0.0], Color::TRANSPARENT),
+                FilterOp::Contrast(v) => (7, [v, 0.0, 0.0], Color::TRANSPARENT),
+                FilterOp::Blur(v) => (8, [v, 0.0, 0.0], Color::TRANSPARENT),
+                FilterOp::DropShadow { x, y, blur, color } => {
+                    out.extend([9.0, x, y, blur]);
+                    out.extend([color.r, color.g, color.b, color.a].map(f32::from));
+                    continue;
+                }
+                FilterOp::Svg(_) | FilterOp::Blend(_) | FilterOp::Map(_) => return None,
+            };
+            out.extend([kind as f32, amounts[0], amounts[1], amounts[2]]);
+            out.extend([c.r, c.g, c.b, c.a].map(f32::from));
+        }
+        // (At most what the command's count holds.)
+        (out.len() / 8 <= 255).then_some(out)
+    }
+
+    /// A length of [`length`] in px, with the font `font`.
+    fn pixels(&self, length: &str, font: &str, root: Option<&str>) -> f32 {
+        let split = length.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        let unit = &length[split.len()..];
+        let absolute = match unit {
+            "px" => 1.0,
+            "in" => 96.0,
+            "cm" => 96.0 / 2.54,
+            "mm" => 96.0 / 25.4,
+            "q" => 96.0 / 101.6,
+            "pt" => 96.0 / 72.0,
+            "pc" => 16.0,
+            _ => {
+                let style = self.style(&[
+                    &format!("font-size:{}", root.unwrap_or("16px")),
+                    &format!("font:{font}"),
+                    &format!("letter-spacing:{length}"),
+                ]);
+                return style.map_or(0.0, |s| s.letter_spacing);
+            }
+        };
+        split.parse::<f32>().map_or(0.0, |v| v * absolute)
     }
 
     /// A new surface belongs to the realm.
@@ -191,10 +355,27 @@ impl CanvasSources for &CanvasBackend {
     }
 }
 
+/// The canonical text of a length with a unit (`letterSpacing`).
+fn length(text: &str) -> Option<String> {
+    let number = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = text[number.len()..].to_ascii_lowercase();
+    const UNITS: &str = " px cm mm q in pt pc em rem ex rex ch rch cap rcap ic ric lh rlh vw vh vi vb \
+        vmin vmax svw svh svi svb svmin svmax lvw lvh lvi lvb lvmin lvmax dvw dvh dvi dvb dvmin \
+        dvmax cqw cqh cqi cqb cqmin cqmax ";
+    let known = !unit.is_empty() && UNITS.contains(&format!(" {unit} "));
+    if !known && text != "0" || !number.ends_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let value = number.parse::<f32>().ok().filter(|v| v.is_finite())?;
+    let unit = if known { &*unit } else { "px" };
+    Some(format!("{}{unit}", css::cnum(value)))
+}
+
 /// Build `C` for a document realm.
 pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>> {
     let pixels_s = s.clone();
     let fonts_s = s.clone();
+    let media_s = s.clone();
     let backend = CanvasBackend {
         services: s.services.clone(),
         handles: s.canvas_handles.clone(),
@@ -206,6 +387,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         }),
         paint: Rc::new(|| {}),
         fonts: Rc::new(move || fonts_s.with_doc(|d| d.font_scope)),
+        media: Rc::new(move || media_context(&media_s)),
     };
     let c = install_common(ctx, &backend)?;
 
@@ -316,6 +498,14 @@ pub(crate) fn install_worker<'js>(
         pixels: Rc::new(|_| None),
         paint: wake,
         fonts: Rc::new(|| FontScope::NONE),
+        // (A worker has no viewport.)
+        media: Rc::new(|| MediaContext {
+            viewport: Size::default(),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: true,
+            print: false,
+        }),
     };
     install_common(ctx, &backend)
 }
@@ -350,9 +540,10 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
     def!("bitmapFromPixels", |sh,
                               width: u32,
                               height: u32,
-                              pixels: Value<'js>|
+                              data: Value<'js>,
+                              kind: u8|
      -> Nullable<u32> {
-        let Some(bytes) = js_bytes(pixels) else {
+        let Some(bytes) = js_bytes(data).and_then(|b| pixels::stored(b, kind)) else {
             return Nullable(None);
         };
         sh.own(
@@ -478,18 +669,37 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
             )))
         }
     );
+    // `getImageData`: `kind` as in [`pixels`].
+    def!("region", |sh,
+                    ctx: Ctx<'js>,
+                    handle: u32,
+                    x: i32,
+                    y: i32,
+                    width: u32,
+                    height: u32,
+                    kind: u8|
+     -> Result<Nullable<ArrayBuffer<'js>>> {
+        let canvas = &sh.services.canvas;
+        if !sh.may_use(handle) || !canvas.origin_clean(handle) {
+            return Ok(Nullable(None));
+        }
+        let part = canvas.region(handle, x, y, width, height);
+        let part = part.map(|p| ArrayBuffer::new(ctx.clone(), pixels::shown(p, kind)));
+        Ok(Nullable(part.transpose()?))
+    });
     def!("putImageData", |sh,
                           handle: u32,
                           x: i32,
                           y: i32,
                           width: u32,
                           height: u32,
-                          pixels: Value<'js>|
+                          data: Value<'js>,
+                          kind: u8|
      -> bool {
         if !sh.may_use(handle) {
             return false;
         }
-        let Some(bytes) = js_bytes(pixels) else {
+        let Some(bytes) = js_bytes(data).and_then(|b| pixels::stored(b, kind)) else {
             return false;
         };
         sh.services
@@ -498,9 +708,13 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
         (sh.paint)();
         true
     });
-    def!("png", |sh,
-                 ctx: Ctx<'js>,
-                 handle: u32|
+    // As a file: format (0 PNG, 1 JPEG, 2 WebP) and quality (negative: the
+    // usual one).
+    def!("encode", |sh,
+                    ctx: Ctx<'js>,
+                    handle: u32,
+                    format: u8,
+                    quality: f32|
      -> Result<Readable<Nullable<ArrayBuffer<'js>>>> {
         if !sh.may_use(handle) {
             return Ok(Readable::Yes(Nullable(None)));
@@ -508,9 +722,15 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
         if !sh.services.canvas.origin_clean(handle) {
             return Ok(Readable::Tainted);
         }
-        let png = sh.services.canvas.png(handle);
+        let format = match format {
+            1 => PictureFormat::Jpeg,
+            2 => PictureFormat::WebP,
+            _ => PictureFormat::Png,
+        };
+        let quality = (quality >= 0.0).then_some(quality);
+        let file = sh.services.canvas.encode(handle, format, quality);
         Ok(Readable::Yes(Nullable(
-            png.map(|bytes| ArrayBuffer::new(ctx.clone(), bytes))
+            file.map(|bytes| ArrayBuffer::new(ctx.clone(), bytes))
                 .transpose()?,
         )))
     });
@@ -520,17 +740,53 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
                      font: String,
                      content: String,
                      direction: u8,
-                     align: u8|
+                     align: u8,
+                     baseline: u8|
      -> Vec<f32> {
+        let place = TextPlace {
+            align,
+            baseline,
+            rtl: direction == 1,
+        };
         sh.services
             .canvas
-            .measure_text(&font, &content, direction, align, &sh.document_text())
+            .measure_text(&font, &content, place, &sh.document_text())
             .to_vec()
     });
+    // --- style ----------------------------------------------------------------
+    def!("color", |sh,
+                   ctx: Ctx<'js>,
+                   text: String,
+                   current: Option<String>|
+     -> Result<Nullable<Array<'js>>> {
+        Ok(Nullable(sh.color(&ctx, &text, current.as_deref())?))
+    });
+    def!("font", |sh,
+                  text: String,
+                  around: Option<String>,
+                  root: Option<String>|
+     -> Nullable<Vec<String>> {
+        Nullable(sh.font(&text, around.as_deref(), root.as_deref()))
+    });
+    def!("filter", |sh,
+                    text: String,
+                    size: f32|
+     -> Nullable<Vec<f32>> {
+        Nullable(sh.filter(&text, size))
+    });
+    def!("length", |sh, text: String| -> Nullable<String> {
+        let _ = &sh;
+        Nullable(length(&text))
+    });
+    def!("pixels", |sh,
+                    length: String,
+                    font: String,
+                    root: Option<String>|
+     -> f32 { sh.pixels(&length, &font, root.as_deref()) });
     // `isPointInPath`/`isPointInStroke`: the path bytes plus a packed
     // parameter block (see the `canvas` chunk): stroke u8, rule u8, x f32,
-    // y f32, matrix 6×f32, lineWidth f32, miter f32, dashOffset f32,
-    // cap u8, join u8, dash count u32, dashes.
+    // y f32, matrix 6×f32, lineWidth f32, cap u8, join u8, miter f32,
+    // dashOffset f32, dash count u32, dashes.
     def!("hit", |sh,
                  ctx: Ctx<'js>,
                  path: Value<'js>,
@@ -568,8 +824,9 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
         let rule = u8v(&take(1));
         let point = take(8);
         let matrix = take(24);
-        let line = take(12);
+        let width = f32v(&take(4), 0);
         let caps = take(2);
+        let line = take(8);
         let count = u32v(&take(4)) as usize;
         let dash_bytes = take(count.saturating_mul(4));
         let dash: Vec<f32> = (0..count).map(|i| f32v(&dash_bytes, i)).collect();
@@ -585,11 +842,11 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
                 y: f32v(&point, 1),
                 rule,
                 transform,
-                width: f32v(&line, 0),
+                width,
                 cap: u8v(&caps[0..1]),
                 join: u8v(&caps[1..2.min(caps.len())]),
-                miter: f32v(&line, 1),
-                dash_offset: f32v(&line, 2),
+                miter: f32v(&line, 0),
+                dash_offset: f32v(&line, 1),
                 dash,
             },
         )

@@ -327,13 +327,14 @@ function loadChunk(name) {
   if ((!part && !WORKER_CHUNKS.has(name)) || loadedChunks.has(name)) return;
   loadedChunks.add(name);
   const exports = part ? W.part(name, part[0], part[1], I, W) : W.chunk(name, I, W);
-  if (name === 'canvas') {
-    // A worker's 2D contexts are always an OffscreenCanvas's.
-    const C = exports.CanvasRenderingContext2D;
-    delete exports.CanvasRenderingContext2D;
-    Object.defineProperty(C, 'name', { value: 'OffscreenCanvasRenderingContext2D' });
-    tag(C, C.name);
-    exports.OffscreenCanvasRenderingContext2D = C;
+  // (A worker's 2D contexts are always an OffscreenCanvas's.)
+  if (name === 'canvas') delete exports.CanvasRenderingContext2D;
+  for (const k of Object.keys(exports)) {
+    const C = exports[k], proto = typeof C === 'function' && /^[A-Z]/.test(k) ? C.prototype : null;
+    if (!proto) continue;
+    W.fixInterface(C, true);
+    W.fixInterface(proto, false);
+    if (!Object.prototype.hasOwnProperty.call(proto, Symbol.toStringTag)) tag(C, C.name);
   }
   expose(exports);
 }
@@ -358,7 +359,7 @@ const lazy = (chunk, names) => {
 lazy('wasm', 'WebAssembly');
 lazy('intl', 'Intl');
 lazy('idb', 'indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBVersionChangeEvent');
-lazy('canvas', 'OffscreenCanvas OffscreenCanvasRenderingContext2D ImageData ImageBitmap Path2D CanvasGradient CanvasPattern TextMetrics createImageBitmap');
+lazy('canvas', 'OffscreenCanvas OffscreenCanvasRenderingContext2D ImageBitmapRenderingContext ImageData ImageBitmap Path2D CanvasGradient CanvasPattern TextMetrics createImageBitmap');
 lazy('webgl', 'WebGLRenderingContext WebGL2RenderingContext WebGLObject WebGLBuffer WebGLTexture WebGLShader WebGLProgram WebGLFramebuffer WebGLRenderbuffer WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLVertexArrayObject WebGLSampler WebGLQuery WebGLSync WebGLTransformFeedback WebGLContextEvent');
 lazy('ws', 'WebSocket EventSource CloseEvent');
 lazy('geometry', 'DOMRectReadOnly DOMRect DOMPointReadOnly DOMPoint DOMQuad DOMMatrixReadOnly DOMMatrix');

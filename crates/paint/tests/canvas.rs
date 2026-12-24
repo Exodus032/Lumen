@@ -5,14 +5,17 @@
 //! fixed parameters, a string table, and path bytes shared by `fill`,
 //! `stroke` and `clip`.
 
-use lumen_common::canvas::{CanvasImage, CanvasService, CanvasSources, HitTest};
+use lumen_common::canvas::{
+    CanvasImage, CanvasService, CanvasSources, HitTest, PictureFormat, TextPlace,
+};
 use lumen_common::fakes::FixedWidthText;
 use lumen_common::style::Direction;
 use lumen_common::text::{
     FontDescriptor, FontKey, FontMetrics, GlyphImage, GlyphKey, GlyphOutline, OutlineVerb,
     ShapedText, TextSystem,
 };
-use lumen_paint::PaintCanvas;
+use lumen_common::image::ImageDecoder;
+use lumen_paint::{ImageCodec, PaintCanvas};
 
 
 #[derive(Default)]
@@ -94,6 +97,7 @@ impl Ops {
         self.solid(color);
         self.shadow(None);
         self.f32(1.0);
+        self.u8(0);
         self.u8(0);
         for v in rect {
             self.f32(v);
@@ -233,6 +237,7 @@ fn linear_gradient_varies_across_the_rect() {
     ops.shadow(None);
     ops.f32(1.0);
     ops.u8(0);
+    ops.u8(0);
     for v in [0.0, 0.0, 20.0, 4.0] {
         ops.f32(v);
     }
@@ -316,6 +321,7 @@ fn stroke_draws_on_the_line_only() {
     ops.shadow(None);
     ops.f32(1.0);
     ops.u8(0);
+    ops.u8(0);
     let mut path = PathData::default();
     path.move_to(0.0, 5.0).line_to(10.0, 5.0);
     ops.path(&path);
@@ -337,6 +343,7 @@ fn lighter_composite_adds_colors() {
     ops.shadow(None);
     ops.f32(1.0);
     ops.u8(8);
+    ops.u8(0);
     for v in [0.0, 0.0, 4.0, 4.0] {
         ops.f32(v);
     }
@@ -354,6 +361,7 @@ fn shadow_paints_a_shifted_silhouette() {
     ops.solid([255, 0, 0, 255]);
     ops.shadow(Some(([0, 0, 0, 255], 0.0, 8.0, 0.0)));
     ops.f32(1.0);
+    ops.u8(0);
     ops.u8(0);
     for v in [2.0, 4.0, 6.0, 6.0] {
         ops.f32(v);
@@ -375,6 +383,7 @@ fn text_paints_ink_on_the_baseline() {
     ops.solid([0, 0, 0, 255]);
     ops.shadow(None);
     ops.f32(1.0);
+    ops.u8(0);
     ops.u8(0);
     ops.str("10px monospace");
     ops.str("abc");
@@ -401,13 +410,34 @@ fn text_paints_ink_on_the_baseline() {
 #[test]
 fn measure_text_reports_width_and_baselines() {
     let canvas = PaintCanvas::new();
-    let m = canvas.measure_text("10px monospace", "abcd", 0, 0, &FixedWidthText);
+    let measure = |font: &str, place| canvas.measure_text(font, "abcd", place, &FixedWidthText);
+    let m = measure("10px monospace", TextPlace::default());
     assert_eq!(m[0], 20.0); // 4 chars × 0.5 × 10
-    assert_eq!(m[5], 8.0); // ascent
-    assert_eq!(m[6], 2.0); // descent
-    let centered = canvas.measure_text("10px monospace", "abcd", 0, 4, &FixedWidthText);
-    assert_eq!(centered[1], 10.0);
-    assert_eq!(centered[2], 10.0);
+    assert_eq!(m[3], 8.0); // ascent
+    assert_eq!(m[4], 2.0); // descent
+    let place = |align, baseline, rtl| TextPlace {
+        align,
+        baseline,
+        rtl,
+    };
+    let (left, right) = (m[1], m[2]);
+    // Centered, at the end, and at the start of text to the left.
+    for (place, start) in [
+        (place(4, 0, false), -10.0),
+        (place(1, 0, false), -20.0),
+        (place(0, 0, true), -20.0),
+        (place(1, 0, true), 0.0),
+    ] {
+        let m = measure("10px monospace", place);
+        assert_eq!((m[1], m[2]), (left - start, right + start), "{place:?}");
+    }
+    // The em box is 8 above and 2 below: `middle` is 3 above the baseline.
+    let m = measure("10px monospace", place(0, 2, false));
+    assert_eq!(m[3..5], [5.0, 5.0]);
+    assert_eq!(m[7..], [5.0, 5.0, 3.4, -3.0, -5.0].map(|v: f32| v));
+    // `letterSpacing` and `wordSpacing` (there is no space here).
+    let spaced = "10px monospace\nnormal\nauto\nauto\nnormal\n1.5\n7\n";
+    assert_eq!(measure(spaced, TextPlace::default())[0], 26.0);
 }
 
 #[test]
@@ -452,7 +482,7 @@ fn png_encodes_the_bitmap() {
     let mut ops = Ops::default();
     ops.fill_rect([0, 255, 0, 255], [0.0, 0.0, 3.0, 2.0]);
     run(&canvas, h, ops);
-    let png = canvas.png(h).unwrap();
+    let png = canvas.encode(h, PictureFormat::Png, None).unwrap();
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
     let decoder = png::Decoder::new(std::io::Cursor::new(&png));
     let mut reader = decoder.read_info().unwrap();
@@ -460,6 +490,175 @@ fn png_encodes_the_bitmap() {
     let info = reader.next_frame(&mut buf).unwrap();
     assert_eq!((info.width, info.height), (3, 2));
     assert_eq!(&buf[..4], &[0, 255, 0, 255]);
+}
+
+/// A gradient with a half transparent right part, as JPEG (on black) and as
+/// WebP (without loss).
+#[test]
+fn pictures_are_written_in_the_format_asked_for() {
+    let canvas = PaintCanvas::new();
+    let h = canvas.create(35, 21, true).unwrap();
+    let mut pixels = Vec::new();
+    for y in 0..21u32 {
+        for x in 0..35u32 {
+            let a = if x < 20 { 255 } else { 128 };
+            pixels.extend([(x * 7) as u8, (y * 12) as u8, 90, a]);
+        }
+    }
+    canvas.put_image_data(h, 0, 0, 35, 21, &pixels);
+    let stored = canvas.image_data(h).unwrap().pixels;
+    let decode = |file: &[u8]| {
+        let image = ImageCodec.decode(file, None).unwrap();
+        assert_eq!((image.width, image.height), (35, 21));
+        image.pixels
+    };
+    let webp = canvas.encode(h, PictureFormat::WebP, None).unwrap();
+    assert_eq!(&webp[8..12], b"WEBP");
+    let shown = canvas.snapshot(h).unwrap().pixels;
+    let worst = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(worst(&decode(&webp), &shown) <= 1);
+    let file = |quality| canvas.encode(h, PictureFormat::Jpeg, quality).unwrap();
+    let (usual, best, small) = (file(None), file(Some(1.0)), file(Some(0.1)));
+    assert_eq!(usual[..3], [0xff, 0xd8, 0xff]);
+    assert!(best.len() > usual.len() && usual.len() > small.len());
+    let on_black: Vec<u8> = (stored.chunks_exact(4))
+        .flat_map(|p| {
+            let over = |v: u8| (u32::from(v) * u32::from(p[3]) / 255) as u8;
+            [over(p[0]), over(p[1]), over(p[2]), 255]
+        })
+        .collect();
+    let off = worst(&decode(&best), &on_black);
+    assert!(off <= 4, "{off}");
+    let mean = |a: &[u8]| {
+        let sum: u32 = a.iter().zip(&on_black).map(|(a, b)| u32::from(a.abs_diff(*b))).sum();
+        sum as f32 / a.len() as f32
+    };
+    assert!(mean(&decode(&usual)) < 4.0, "{}", mean(&decode(&usual)));
+}
+
+/// Points are canvas pixels, the path goes through the transform; the edge
+/// counts, the gaps of a dashed line do not.
+#[test]
+fn hit_test_follows_transform_and_dashes() {
+    let canvas = PaintCanvas::new();
+    let at = |path: &PathData, stroke, x, y, scale, dash: &[f32]| {
+        let spec = HitTest {
+            stroke,
+            x,
+            y,
+            rule: 0,
+            transform: [scale, 0.0, 0.0, scale, 0.0, 0.0],
+            width: 4.0,
+            cap: 0,
+            join: 0,
+            miter: 10.0,
+            dash_offset: 0.0,
+            dash: dash.to_vec(),
+        };
+        canvas.hit_test(&path.0, &spec)
+    };
+    let square = PathData::rect(5.0, 5.0, 5.0, 5.0);
+    assert!(at(&square, false, 12.0, 12.0, 2.0, &[]));
+    assert!(!at(&square, false, 6.0, 6.0, 2.0, &[]));
+    assert!(at(&square, false, 5.0, 5.0, 1.0, &[]));
+    assert!(at(&square, false, 10.0, 10.0, 1.0, &[]));
+    assert!(!at(&square, false, 4.9, 5.0, 1.0, &[]));
+    let mut line = PathData::default();
+    line.move_to(0.0, 10.0).line_to(50.0, 10.0);
+    assert!(at(&line, true, 2.0, 10.0, 1.0, &[5.0, 5.0]));
+    assert!(!at(&line, true, 7.0, 10.0, 1.0, &[5.0, 5.0]));
+}
+
+/// Shadows are offset by canvas pixels, whatever the transform, and as strong
+/// as the shape; filters work on what is drawn, before its shadow (values of
+/// Chromium).
+#[test]
+fn shadows_and_filters_match_chromium() {
+    let draw = |scale: f32, color, shadow, filter: &[[f32; 8]], rect: [f32; 4]| {
+        let canvas = PaintCanvas::new();
+        let h = canvas.create(60, 40, true).unwrap();
+        let mut ops = Ops::default();
+        ops.u8(6);
+        ops.transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+        ops.solid(color);
+        ops.shadow(shadow);
+        ops.f32(1.0);
+        ops.u8(0);
+        ops.u8(filter.len() as u8);
+        for v in filter.iter().flatten().chain(&rect) {
+            ops.f32(*v);
+        }
+        run(&canvas, h, ops);
+        (canvas, h)
+    };
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLACK: [u8; 4] = [0, 0, 0, 255];
+    let square = [0.0, 0.0, 5.0, 5.0];
+    let (c, h) = draw(2.0, BLACK, Some((RED, 0.0, 20.0, 0.0)), &[], square);
+    assert_eq!(pixel(&c, h, 22, 2), RED);
+    assert_eq!(pixel(&c, h, 32, 2), [0; 4]);
+    let (c, h) = draw(2.0, [0, 0, 0, 128], Some((RED, 0.0, 20.0, 0.0)), &[], square);
+    assert_eq!(pixel(&c, h, 25, 5)[3], 128);
+    // invert(1), with a shadow it does not touch.
+    let invert = [4.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let (c, h) = draw(1.0, BLACK, Some((RED, 0.0, 20.0, 0.0)), &[invert], square);
+    assert_eq!(pixel(&c, h, 2, 2), [255; 4]);
+    assert_eq!(pixel(&c, h, 22, 2), RED);
+    // drop-shadow(10px 0 blue) does not scale either.
+    let drop = [9.0, 10.0, 0.0, 0.0, 0.0, 0.0, 255.0, 255.0];
+    let (c, h) = draw(2.0, BLACK, None, &[drop], square);
+    assert_eq!(pixel(&c, h, 12, 5), [0, 0, 255, 255]);
+    assert_eq!(pixel(&c, h, 22, 5), [0; 4]);
+    // blur(4px) of a square that touches the edge of the canvas fades there
+    // as anywhere else.
+    let blur = [8.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let (c, h) = draw(1.0, RED, None, &[blur], [20.0, 10.0, 20.0, 30.0]);
+    let (inside, edge) = (pixel(&c, h, 20, 25)[3], pixel(&c, h, 30, 39)[3]);
+    assert!((130..=146).contains(&inside), "{inside}");
+    assert!((130..=146).contains(&edge), "{edge}");
+}
+
+/// Text on a scaled canvas is made for the size it has there, not enlarged.
+#[test]
+fn scaled_text_uses_glyphs_of_its_size() {
+    let draw = |scale: f32, font: &str| {
+        let canvas = PaintCanvas::new();
+        let h = canvas.create(60, 40, true).unwrap();
+        let mut ops = Ops::default();
+        ops.u8(11);
+        ops.transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+        ops.solid([0, 0, 0, 255]);
+        ops.shadow(None);
+        ops.f32(1.0);
+        ops.u8(0);
+        ops.u8(0);
+        ops.str(font);
+        ops.str("ab");
+        ops.f32(4.0 / scale);
+        ops.f32(30.0 / scale);
+        for _ in 0..3 {
+            ops.u8(0);
+        }
+        ops.f32(1.0);
+        run(&canvas, h, ops);
+        canvas.image_data(h).unwrap().pixels
+    };
+    let plain = draw(1.0, "20px monospace");
+    assert!(plain.iter().any(|&v| v > 0));
+    assert_eq!(draw(2.0, "10px monospace"), plain);
+}
+
+#[test]
+fn regions_beside_the_bitmap_are_transparent() {
+    let canvas = PaintCanvas::new();
+    let h = canvas.create(4, 4, true).unwrap();
+    let mut ops = Ops::default();
+    ops.fill_rect([1, 2, 3, 255], [0.0, 0.0, 4.0, 4.0]);
+    run(&canvas, h, ops);
+    let p = canvas.region(h, -1, 3, 3, 2).unwrap();
+    let set = [1, 2, 3, 255];
+    assert_eq!(p, [[0; 4], set, set, [0; 4], [0; 4], [0; 4]].concat());
+    assert_eq!(canvas.region(h, 9, -9, 1, 1), Some(vec![0; 4]));
 }
 
 #[test]
@@ -480,6 +679,7 @@ fn conic_gradient_covers_angles() {
     ops.color([0, 0, 255, 255]);
     ops.shadow(None);
     ops.f32(1.0);
+    ops.u8(0);
     ops.u8(0);
     for v in [0.0, 0.0, 20.0, 20.0] {
         ops.f32(v);
@@ -576,6 +776,7 @@ fn stroke_text_strokes_glyph_outlines() {
     ops.shadow(None);
     ops.f32(1.0);
     ops.u8(0);
+    ops.u8(0);
     ops.str("10px monospace");
     ops.str("a");
     ops.f32(2.0);
@@ -606,6 +807,7 @@ fn text_max_width_condenses_horizontally() {
         ops.solid([0, 0, 0, 255]);
         ops.shadow(None);
         ops.f32(1.0);
+        ops.u8(0);
         ops.u8(0);
         ops.str("10px monospace");
         ops.str("aaaa");
@@ -647,6 +849,7 @@ fn draw_image(kind: u8, id: u32, rect: [f32; 8]) -> Ops {
     ops.shadow(None);
     ops.f32(1.0);
     ops.u8(0);
+    ops.u8(0);
     ops
 }
 
@@ -686,6 +889,7 @@ fn unclean_pixels_taint_the_surfaces_they_reach() {
     pattern.data.extend_from_slice(&[0, 0]);
     pattern.shadow(None);
     pattern.f32(1.0);
+    pattern.u8(0);
     pattern.u8(0);
     for v in [0.0, 0.0, 2.0, 2.0] {
         pattern.f32(v);
@@ -749,6 +953,7 @@ fn draw_image_crops_source_rect() {
     ops.shadow(None);
     ops.f32(1.0);
     ops.u8(0);
+    ops.u8(0);
     // Same crop scaled 2x at another destination.
     ops.u8(9);
     ops.transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
@@ -760,6 +965,7 @@ fn draw_image_crops_source_rect() {
     ops.u8(1);
     ops.shadow(None);
     ops.f32(1.0);
+    ops.u8(0);
     ops.u8(0);
     run(&canvas, h, ops);
     assert_eq!(pixel(&canvas, h, 45, 8), [255, 0, 0, 255], "unscaled crop");
