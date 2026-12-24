@@ -15,7 +15,7 @@ const tag = (...classes) => { for (const C of classes) Object.defineProperty(C.p
 const handler = (C, ...types) => {
   getters(C.prototype, Object.fromEntries(types.map(t => ['on' + t, [function () { return getHandler(this, t); }, function (f) { setHandler(this, t, f); }]])));
 };
-const TOKEN = Symbol('rtc');
+const TOKEN = N.symbol('rtc');
 const illegal = name => { throw new TypeError(`Failed to construct '${name}': Illegal constructor`); };
 // (Rust strings hold no lone surrogates.)
 const wellFormed = s => String(s).toWellFormed();

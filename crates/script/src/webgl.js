@@ -4,7 +4,7 @@
 const { I, N } = this;
 I.loadChunk('dom');
 I.loadChunk('canvas');
-const { domErr, defineProps, getters, nid } = I;
+const { domErr, defineProps, getters, nid, illegal } = I;
 const C = I.GL || (I.GL = N.webgl());
 const CV = I.CV || (I.CV = N.canvas());
 const KEY = I.KEY;
@@ -119,9 +119,8 @@ function contextEvent() {
 function meta(o) { return o && o[KEY]; }
 function idOf(o) { const m = meta(o); return m ? m.id : 0; }
 
-const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
 const iface = name => {
-  const f = { [name]: function () { ILLEGAL(); } }[name];
+  const f = { [name]: function () { illegal(); } }[name];
   return f;
 };
 const WebGLRenderingContext = iface('WebGLRenderingContext');

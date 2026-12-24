@@ -1573,6 +1573,10 @@ pub trait ScriptContext {
     /// Bytes currently allocated by the JS heap (for budgets and MEMORY.md).
     fn heap_bytes(&self) -> usize;
 
+    /// For tests of the checks behind it: gives script `stateOf(object)`,
+    /// the private state of a platform object, which it cannot reach.
+    fn expose_hidden_state(&mut self) {}
+
     /// Phase 3 (PLAN.md §9): whether `value` matches an `<input pattern>`
     /// (`^(?:pattern)$` compiled with the `v` flag, compiled patterns cached
     /// ≤ 16). `None` = invalid pattern or unsupported: the constraint is

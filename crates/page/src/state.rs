@@ -4143,6 +4143,18 @@ impl ScriptHost for DocState {
     }
 
     fn open_picker(&mut self, element: NodeId) -> bool {
+        if self.doc.element(element).is_some_and(|e| e.is("select")) {
+            // (A list box shows its options already.)
+            if !crate::forms::is_dropdown(&self.doc, element) {
+                return false;
+            }
+            let popup = self.open_popup(element);
+            let open = popup.is_some();
+            if open {
+                self.out.emit(EngineEvent::SelectPopup(popup));
+            }
+            return open;
+        }
         DocState::open_picker(self, element)
     }
 

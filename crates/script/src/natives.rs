@@ -986,6 +986,19 @@ fn screen_metrics() -> Option<[f64; 6]> {
     ])
 }
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn monitors() -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
+    // SAFETY: a plain metric query.
+    unsafe { GetSystemMetrics(SM_CMONITORS) }
+}
+
+#[cfg(not(windows))]
+fn monitors() -> i32 {
+    1
+}
+
 #[cfg(not(windows))]
 fn screen_metrics() -> Option<[f64; 6]> {
     None
@@ -1127,6 +1140,9 @@ pub(crate) fn script_request(desc: &Object<'_>, destination: Destination) -> Res
         integrity: desc
             .get::<_, Option<String>>("integrity")?
             .unwrap_or_default(),
+        referrer_policy: desc
+            .get::<_, Option<String>>("referrerPolicy")?
+            .and_then(|p| ReferrerPolicy::parse(&p)),
     })
 }
 
@@ -1671,6 +1687,18 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         Function::new(ctx.clone(), |ctx: Ctx<'js>, object: Value<'js>, is_ctor: bool, lock: bool| {
             crate::realm::fix_interface(&ctx, &object, is_ctor, lock)
         })?,
+    )?;
+    n.set(
+        "member",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, func: Value<'js>, home: Value<'js>, promise: bool| {
+            crate::realm::mark_member(&ctx, &func, &home, promise)
+        })?,
+    )?;
+    n.set("stateOf", Function::new(ctx.clone(), crate::realm::state_of)?)?;
+    n.set("symbol", Function::new(ctx.clone(), crate::realm::hidden_symbol)?)?;
+    n.set(
+        "illegal",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>| crate::realm::illegal_constructor(&ctx))?,
     )?;
     // The names of all chunks with lazy globals.
     n.set(
@@ -2553,6 +2581,23 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                 vec![w, h, 0.0, 0.0, w, h]
             }
         }
+    });
+    // How many monitors there are (`screen.isExtended`).
+    def!("screens", |sh| {
+        let _ = &sh;
+        monitors()
+    });
+    // PDFs open in the browser (`navigator.pdfViewerEnabled`).
+    def!("pdfViewer", |sh| !sh.services.prefs.get().download_pdfs);
+    // The tab gave up this document while hidden and loaded it again.
+    def!("wasDiscarded", |sh| sh.host.borrow().session_entry().discarded);
+    // Whether the document has its cookies where it is
+    // (`document.hasStorageAccess()`).
+    def!("storageAccess", |sh| {
+        let client = sh.client();
+        sh.origin().is_tuple()
+            && !(sh.services.prefs.get().block_third_party_cookies
+                && lumen_common::site::is_third_party(&client.url, &client.top_level))
     });
     // `currentSrc` of an `<img>` ("": it has no source).
     def!("imgSource", |sh,
@@ -3561,10 +3606,21 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     def!("perfSetLimit", |sh, n: f64| {
         let limit = n.clamp(0.0, 10000.0) as usize;
         sh.perf_limit.set(limit);
-        let mut rows = sh.perf_resources.borrow_mut();
-        while rows.len() > limit {
-            rows.pop_front();
+    });
+    // Resources that found the buffer full move in as far as there is room;
+    // how many still wait (`drop`: none does any more).
+    def!("perfOverflow", |sh, drop: bool| -> usize {
+        let mut waiting = sh.perf_overflow.borrow_mut();
+        if drop {
+            waiting.clear();
         }
+        let mut rows = sh.perf_resources.borrow_mut();
+        while rows.len() < sh.perf_limit.get()
+            && let Some(row) = waiting.pop_front()
+        {
+            rows.push_back(row);
+        }
+        waiting.len()
     });
 
     // --- encoding --------------------------------------------------------------------------------

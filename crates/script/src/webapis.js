@@ -432,6 +432,7 @@ define(LargestContentfulPaint, ['renderTime', 'loadTime', 'size', 'id', 'url', '
 getters(LargestContentfulPaint.prototype, { element() { return shown(this[KEY].node); } });
 define(LayoutShift, ['value', 'hadRecentInput', 'lastInputTime', 'sources'], ['value', 'hadRecentInput', 'lastInputTime', 'sources']);
 define(LayoutShiftAttribution, ['previousRect', 'currentRect']);
+I.defineProps(LayoutShiftAttribution.prototype, { toJSON() { return { previousRect: this.previousRect, currentRect: this.currentRect }; } });
 getters(LayoutShiftAttribution.prototype, { node() { return shown(this[KEY].node); } });
 define(PerformanceLongTaskTiming, ['attribution'], ['attribution']);
 define(TaskAttributionTiming, ['containerType', 'containerSrc', 'containerId', 'containerName'], ['containerType', 'containerSrc', 'containerId', 'containerName']);
@@ -582,7 +583,7 @@ I.loadChunk('dom');
 const { KEY, getters, domErr, cssBlock, cssName } = I;
 const G = globalThis;
 const illegal = name => { throw new TypeError(`Failed to construct '${name}': Illegal constructor`); };
-const MAKE = Symbol('make');
+const MAKE = N.symbol('make');
 
 // --- units ------------------------------------------------------------------
 const UNITS = { percent: 'percent', number: '', fr: 'flex' };
@@ -626,7 +627,7 @@ const sumType = types => {
 const numeric = v => { if (v instanceof CSSNumericValue) return v; v = Number(v); if (!Number.isFinite(v)) throw new TypeError('The provided double value is non-finite.'); return new CSSUnitValue(v, 'number'); };
 const mismatch = on => { throw new TypeError(`${on}Incompatible types`); };
 const inner = v => { const s = v[TEXT](); return v instanceof CSSUnitValue || !s.startsWith('calc(') ? s : s.slice(4); };
-const TEXT = Symbol('text');
+const TEXT = N.symbol('text');
 class CSSNumericValue extends CSSStyleValue {
   constructor(token) { if (token !== MAKE) illegal('CSSNumericValue'); super(MAKE); }
   add(...v) { return combine('add', this, v.map(numeric)); }

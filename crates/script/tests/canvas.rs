@@ -531,14 +531,15 @@ fn unclean_images_taint_what_is_made_from_them() {
          globalThis.out = [];",
     );
     for (i, origin_clean) in [true, false].into_iter().enumerate() {
-        let id = f
-            .eval(&format!(
-                "imgs[{i}][Object.getOwnPropertySymbols(imgs[{i}]).find(s => String(s) === 'Symbol(lumen.id)')]"
-            ))
-            .parse()
-            .unwrap();
+        f.run(&format!("document.body.append(imgs[{i}])"));
+        let id = {
+            use lumen_common::script::ScriptHost as _;
+            let host = f.host.borrow();
+            let doc = host.document();
+            doc.node(doc.body().unwrap()).last_child().unwrap()
+        };
         f.host.borrow_mut().images.insert(
-            NodeId::from_index(id),
+            id,
             CanvasImage {
                 width: 1,
                 height: 1,
@@ -581,10 +582,10 @@ fn handles_of_other_documents_are_refused() {
         .canvas
         .bitmap_from_pixels(1, 1, vec![42, 42, 42, 255], false)
         .unwrap();
+    f.ctx.expose_hidden_state();
     f.run(&format!(
         "const c = new OffscreenCanvas(1, 1).getContext('2d'); \
-         const steal = o => {{ const k = Object.getOwnPropertySymbols(o).find(s => o[s] && o[s].handle !== undefined); \
-           o[k].handle = {foreign}; return o; }}; \
+         const steal = o => {{ stateOf(o).handle = {foreign}; return o; }}; \
          globalThis.why = f => {{ try {{ return f(); }} catch (e) {{ return e.name; }} }}; \
          globalThis.out = []; \
          steal(c); \

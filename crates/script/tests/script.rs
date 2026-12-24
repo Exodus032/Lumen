@@ -1330,15 +1330,14 @@ fn window_handler_accessor_copies_do_not_recurse() {
 #[test]
 fn events_for_recycled_nodes_are_dropped() {
     let mut f = fixture();
-    let raw: usize = f
-        .eval(
-            "(() => { let c = document.createComment('x'); document.body.appendChild(c); c.remove(); \
-               const s = Object.getOwnPropertySymbols(c).find(s => String(s) === 'Symbol(lumen.id)'); \
-               window.fired = 0; return String(c[s]); })()",
-        )
-        .parse()
-        .unwrap();
-    let id = NodeId::from_index(raw);
+    let last = |f: &Fixture| {
+        let host = f.host.borrow();
+        let doc = host.document();
+        doc.node(doc.body().unwrap()).last_child().unwrap()
+    };
+    f.eval("void document.body.appendChild(document.createComment('x'))");
+    let id = last(&f);
+    f.eval("void document.body.lastChild.remove()");
     f.ctx.collect_garbage();
     f.ctx.run_pending(Instant::now());
     assert!(f.host.borrow().document().is_recycled(id));
@@ -1350,12 +1349,12 @@ fn events_for_recycled_nodes_are_dropped() {
     f.host.borrow_mut().document_mut().release_recycled();
     assert_eq!(
         f.eval(
-            "(() => { const d = document.createElement('div'); \
-               const s = Object.getOwnPropertySymbols(d).find(s => String(s) === 'Symbol(lumen.id)'); \
-               return [d[s], d instanceof HTMLDivElement, d.nodeType].join(); })()"
+            "(() => { const d = document.body.appendChild(document.createElement('div')); \
+               return [d instanceof HTMLDivElement, d.nodeType].join(); })()"
         ),
-        format!("{raw},true,1")
+        "true,1"
     );
+    assert_eq!(last(&f), id);
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
 
@@ -1556,7 +1555,7 @@ fn performance_navigation_and_resource_timing() {
             DOC_URL
         )
     );
-    // Buffer size and clearing: one row kept, then none.
+    // Buffer size and clearing: a full buffer keeps its rows, then none.
     f.run("performance.setResourceTimingBufferSize(1);");
     let now = Instant::now();
     for i in 0..3 {
@@ -1575,7 +1574,7 @@ fn performance_navigation_and_resource_timing() {
     }
     assert_eq!(
         f.eval("performance.getEntriesByType('resource').map(e => e.name).join(',')"),
-        "https://example.com/2.png"
+        "https://example.com/app.js"
     );
     f.run("performance.clearResourceTimings();");
     assert_eq!(
@@ -2141,7 +2140,7 @@ fn window_and_navigator_shapes_match_chrome() {
              out.push([document.implementation, navigator.clipboard, navigator.storage, document.fonts, screen.orientation, performance.navigation, speechSynthesis, external, locationbar].map(o => Object.prototype.toString.call(o).slice(8, -1) + Object.getOwnPropertyNames(o).length).join(' '), typeof DOMImplementation.prototype.createHTMLDocument, speechSynthesis.getVoices().length, toolbar.visible);
              return out.join('|'); })()"
         ),
-        "true|true|false|false|0|true|Illegal invocation|[object PluginArray]|0|true|0|function|11021110|0|function|number|000|number|function|DOMImplementation0 Clipboard0 StorageManager0 FontFaceSet0 ScreenOrientation0 PerformanceNavigation0 SpeechSynthesis0 External0 BarProp0|function|0|true"
+        "true|true|false|false|0|true|Illegal invocation|[object PluginArray]|5|true|0|function|11021110|0|function|number|000|number|function|DOMImplementation0 Clipboard0 StorageManager0 FontFaceSet0 ScreenOrientation0 PerformanceNavigation0 SpeechSynthesis0 External0 BarProp0|function|0|true"
     );
 }
 

@@ -8,10 +8,10 @@
 const W = globalThis.__lumenWorker;
 delete globalThis.__lumenWorker;
 const G = globalThis;
-const KEY = Symbol('key');
-const LS = Symbol('listeners');
-const HS = Symbol('handlers');
-const EV = Symbol('event');
+const KEY = W.symbol('key');
+const LS = W.symbol('listeners');
+const HS = W.symbol('handlers');
+const EV = W.symbol('event');
 const defineProps = (o, props) => {
   for (const k of Object.keys(props)) Object.defineProperty(o, k, { value: props[k], writable: true, configurable: true, enumerable: o !== G || (typeof props[k] === 'function' && !('prototype' in props[k])) });
 };
@@ -340,7 +340,7 @@ function loadChunk(name) {
 const evaluate = eval;
 // (`lateHandlers`: only pages show their handler attributes to scripts that
 // inspect a prototype; here `handlerProxy` alone serves them.)
-const I = { __proto__: null, lateHandlers() {}, NativeFunction: Function, assign: Object.assign, KEY, EV, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null };
+const I = { __proto__: null, lateHandlers() {}, NativeFunction: Function, assign: Object.assign, KEY, EV, ID: W.symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null };
 // Names a chunk defines on first use, so only workers that use them pay.
 const lazy = (chunk, names) => {
   for (const k of names.split(' ')) {

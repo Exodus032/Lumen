@@ -3,7 +3,7 @@
 //! functions found on them by the owning realm's (`JS_SetRealmHook`, see
 //! `README-patch.md` of the vendored QuickJS; `twinOf` in the `realms` chunk).
 
-use rquickjs::{Ctx, Error, Result, Value, qjs};
+use rquickjs::{prelude::Opt, Ctx, Error, Result, Value, qjs};
 
 unsafe extern "C" {
     fn JS_SetRealmHook(
@@ -15,7 +15,15 @@ unsafe extern "C" {
     fn JS_MarkAdopted(obj: qjs::JSValueConst);
     fn JS_SetLateOwnHook(ctx: *mut qjs::JSContext, hook: qjs::JSValueConst);
     fn JS_MarkLateOwn(obj: qjs::JSValueConst, late: bool);
-    fn JS_FixInterface(ctx: *mut qjs::JSContext, obj: qjs::JSValueConst, is_ctor: bool, lock: bool) -> i32;
+    fn JS_FixInterface(ctx: *mut qjs::JSContext, obj: qjs::JSValueConst, is_ctor: bool, lock: bool, order: extern "C" fn(*const u8, usize) -> *const u8) -> i32;
+    fn JS_MarkMember(ctx: *mut qjs::JSContext, func: qjs::JSValueConst, home: qjs::JSValueConst, promise: bool) -> i32;
+    fn JS_IllegalConstructor(ctx: *mut qjs::JSContext) -> qjs::JSValue;
+    fn JS_HiddenSymbol(
+        ctx: *mut qjs::JSContext,
+        description: *const std::ffi::c_char,
+        shared: i32,
+    ) -> qjs::JSValue;
+    fn JS_HiddenState(ctx: *mut qjs::JSContext, obj: qjs::JSValueConst) -> qjs::JSValue;
     fn JS_CallRealmHook(
         ctx: *mut qjs::JSContext,
         id: i32,
@@ -62,6 +70,23 @@ pub(crate) fn set_late_own_hook<'js>(ctx: &Ctx<'js>, hook: &Value<'js>) {
     unsafe { JS_SetLateOwnHook(ctx.as_raw().as_ptr(), hook.as_raw()) };
 }
 
+/// Chrome's order of the members of interfaces (a line `Name=a,b,c` each)
+/// where it is not the usual one: attributes as Lumen defines them,
+/// constants, operations by name, `constructor`.
+static ORDER: &str = include_str!("order.txt");
+
+/// The members in [`ORDER`] of the interface with this name; they end with
+/// the line. Null for none.
+extern "C" fn member_order(name: *const u8, len: usize) -> *const u8 {
+    static LINES: std::sync::LazyLock<std::collections::HashMap<&[u8], &str>> = std::sync::LazyLock::new(|| {
+        let line = |l: &'static str| l.split_once('=').map(|(name, members)| (name.as_bytes(), members));
+        ORDER.lines().filter_map(line).collect()
+    });
+    // SAFETY: the engine passes the bytes of a live string.
+    let name = unsafe { std::slice::from_raw_parts(name, len) };
+    LINES.get(name).map_or(std::ptr::null(), |members| members.as_ptr())
+}
+
 /// Gives the members of an interface object (`is_ctor`) or its prototype the
 /// attributes of Web IDL: listed, and with `lock` constants read-only.
 pub(crate) fn fix_interface<'js>(
@@ -71,10 +96,50 @@ pub(crate) fn fix_interface<'js>(
     lock: bool,
 ) -> Result<()> {
     // SAFETY: a live context and value; the call only changes flags.
-    if unsafe { JS_FixInterface(ctx.as_raw().as_ptr(), object.as_raw(), is_ctor, lock) } < 0 {
+    if unsafe { JS_FixInterface(ctx.as_raw().as_ptr(), object.as_raw(), is_ctor, lock, member_order) } < 0 {
         return Err(rquickjs::Error::Exception);
     }
     Ok(())
+}
+
+/// Makes `func` check its receiver and arguments as a member of the interface
+/// with the prototype `home` (functions of the global object); `promise`: the
+/// errors of its calls reject.
+pub(crate) fn mark_member<'js>(ctx: &Ctx<'js>, func: &Value<'js>, home: &Value<'js>, promise: bool) -> Result<()> {
+    // SAFETY: a live context and values; the call only changes the function.
+    if unsafe { JS_MarkMember(ctx.as_raw().as_ptr(), func.as_raw(), home.as_raw(), promise) } < 0 {
+        return Err(rquickjs::Error::Exception);
+    }
+    Ok(())
+}
+
+/// `Failed to construct 'Name': ` for the constructor page script called;
+/// empty for a call without `new`.
+pub(crate) fn illegal_constructor<'js>(ctx: &Ctx<'js>) -> Value<'js> {
+    // SAFETY: a live context; the result is an owned value.
+    unsafe { Value::from_raw(ctx.clone(), JS_IllegalConstructor(ctx.as_raw().as_ptr())) }
+}
+
+/// A symbol for properties that script cannot see or list; the one numbered
+/// `shared` is the same in all realms of the runtime.
+pub(crate) fn hidden_symbol<'js>(ctx: Ctx<'js>, description: String, shared: Opt<i32>) -> Result<Value<'js>> {
+    let description = std::ffi::CString::new(description).unwrap_or_default();
+    // SAFETY: a live context and string; the result is an owned value.
+    let symbol = unsafe {
+        let raw = JS_HiddenSymbol(ctx.as_raw().as_ptr(), description.as_ptr(), shared.0.unwrap_or(-1));
+        Value::from_raw(ctx.clone(), raw)
+    };
+    if symbol.is_exception() {
+        return Err(Error::Exception);
+    }
+    Ok(symbol)
+}
+
+/// The value of `object`'s own hidden property described as `key`: the state
+/// of a platform object of another realm.
+pub(crate) fn state_of<'js>(ctx: Ctx<'js>, object: Value<'js>) -> Value<'js> {
+    // SAFETY: a live context and value; the result is an owned value.
+    unsafe { Value::from_raw(ctx.clone(), JS_HiddenState(ctx.as_raw().as_ptr(), object.as_raw())) }
 }
 
 /// Whether own properties of `object` are still to be defined.

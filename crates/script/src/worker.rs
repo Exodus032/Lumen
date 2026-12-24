@@ -1881,6 +1881,7 @@ pub(crate) fn fetch_module(
                 cache: lumen_common::net::CacheMode::Default,
                 redirect: Redirect::Follow,
                 integrity: String::new(),
+                referrer_policy: None,
             };
             let plan = net::plan(&shared.client, &shared.url, request)?;
             let response = net::execute(&*shared.services.fetcher, &plan)?;
@@ -2453,6 +2454,8 @@ fn install_messaging<'js>(
         "isProxy",
         Function::new(ctx.clone(), |value: Value<'js>| natives::is_proxy(&value))?,
     )?;
+    n.set("stateOf", Function::new(ctx.clone(), crate::realm::state_of)?)?;
+    n.set("symbol", Function::new(ctx.clone(), crate::realm::hidden_symbol)?)?;
     {
         let (hub, realm) = (hub.clone(), realm.clone());
         n.set(
