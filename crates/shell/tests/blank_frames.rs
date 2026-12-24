@@ -385,6 +385,155 @@ fn inserted_inline_scripts_run_during_insertion() {
     );
 }
 
+/// A sandboxed frame that allows same-origin access but no scripts has a
+/// window of its own at once, which the parent's scripts use: only its
+/// scripts, handler attributes and timers do not run (YouTube's page makes
+/// one). Without a box its viewport is empty.
+const SANDBOXED: &str = r#"<body><script>
+const f = document.createElement('iframe');
+f.setAttribute('sandbox', 'allow-same-origin');
+f.src = 'about:blank';
+f.style.display = 'none';
+let loads = 0;
+f.onload = () => loads++;
+document.body.appendChild(f);
+const w = f.contentWindow, d = f.contentDocument, log = [loads, d.URL, d.compatMode];
+log.push(w.eval('window === self && Array === [].constructor'), w.Array !== Array, new w.Function('return this')() === w);
+log.push(String(w.document.createElement), typeof w.performance.now(), w.innerWidth, w.outerWidth === outerWidth && outerWidth > 0);
+const s = d.createElement('script');
+s.textContent = 'window.ran = 1';
+d.body.appendChild(s);
+d.body.setAttribute('onclick', 'window.clicked = 1');
+let heard = 0, timer = 0;
+d.body.addEventListener('click', () => heard++);
+d.body.click();
+w.setTimeout(() => timer++, 0);
+setTimeout(() => {
+  log.push(w.ran, w.clicked, heard, timer);
+  document.title = ['done', ...log].join('|');
+}, 100);
+</script>"#;
+
+/// The window of a removed frame is closed and has no relatives.
+const REMOVED: &str = r#"<body><script>
+const f = document.createElement('iframe');
+document.body.appendChild(f);
+const w = f.contentWindow, d = f.contentDocument;
+const state = () => [w.closed, w.parent === window, w.top === top, w.frameElement === f, d.defaultView === w].join();
+const before = state();
+f.remove();
+document.title = ['done', before, state(), w.parent, w.top, w.frameElement, d.defaultView, f.contentWindow].join('|');
+</script>"#;
+
+/// `load` and `pageshow` are the window's, with the document as target.
+const LOAD_EVENTS: &str = r#"<body><script>
+const log = [];
+for (const type of ['load', 'pageshow']) addEventListener(type, e => {
+  log.push([type, e.target === document, e.currentTarget === window, e.eventPhase, e.composedPath().length, e.bubbles, e.persisted].join());
+  if (log.length === 2) document.title = ['done', ...log].join('|');
+});
+</script>"#;
+
+/// An empty `src` fails with one `error` per setting, in the document, hidden
+/// or detached; an image without `src` waits.
+const EMPTY_SOURCES: &str = r#"<body><script>
+const log = {};
+const image = (name, set, where) => {
+  const e = document.createElement(name.startsWith('video') ? 'video' : 'img');
+  log[name] = [];
+  for (const t of ['load', 'error']) e.addEventListener(t, () => log[name].push(t + (e.error ? e.error.code + e.error.message : e.complete)));
+  set(e);
+  if (where) where.appendChild(e);
+  return e;
+};
+const hidden = document.createElement('div');
+hidden.style.display = 'none';
+document.body.appendChild(hidden);
+const empty = e => e.setAttribute('src', '');
+const shown = image('shown', empty, document.body);
+image('hidden', empty, hidden);
+image('detached', empty);
+image('none', () => {}, document.body);
+image('noneDetached', () => {});
+image('video', empty, document.body);
+setTimeout(() => {
+  shown.src = '';
+  shown.style.width = '10px';
+  setTimeout(() => { document.title = 'done ' + JSON.stringify(log); }, 150);
+}, 150);
+</script>"#;
+
+/// Custom elements exist only in the window's document: the one of template
+/// contents makes plain elements (Polymer parses its templates there), and
+/// an element moved there is told.
+const INERT_ELEMENTS: &str = r#"<body><script>
+const log = [];
+customElements.define('x-a', class extends HTMLElement {
+  static observedAttributes = ['data'];
+  constructor() { super(); log.push('new'); }
+  attributeChangedCallback(n, o, v) { log.push(o + '>' + v); }
+  connectedCallback() { log.push('in'); }
+  disconnectedCallback() { log.push('out'); }
+  adoptedCallback(from, to) { log.push('adopted ' + (from === document) + (to === document)); }
+});
+const t = document.createElement('template');
+t.innerHTML = '<p></p>';
+const inert = t.content.ownerDocument.createElement('x-a');
+inert.setAttribute('data', '1');
+t.content.appendChild(inert);
+log.push(inert.constructor === HTMLElement);
+const live = document.createElement('x-a');
+document.body.appendChild(live);
+t.content.appendChild(live);
+document.body.appendChild(live);
+document.title = ['done', ...log].join('|');
+</script>"#;
+
+#[test]
+fn sandboxed_frames_have_a_window_for_their_parent() {
+    assert_eq!(
+        run_page(SANDBOXED).as_deref(),
+        Some(
+            "done|1|about:blank|BackCompat|true|true|true|\
+             function createElement() { [native code] }|number|0|true|||1|0"
+        )
+    );
+}
+
+#[test]
+fn removed_frames_are_closed() {
+    assert_eq!(
+        run_page(REMOVED).as_deref(),
+        Some("done|false,true,true,true,true|true,false,false,false,false|||||")
+    );
+}
+
+#[test]
+fn load_events_have_the_document_as_target() {
+    assert_eq!(
+        run_page(LOAD_EVENTS).as_deref(),
+        Some("done|load,true,true,2,1,false,|pageshow,true,true,2,1,true,false")
+    );
+}
+
+#[test]
+fn empty_sources_fail() {
+    assert_eq!(
+        run_page(EMPTY_SOURCES).as_deref(),
+        Some(
+            r#"done {"shown":["errortrue","errortrue"],"hidden":["errortrue"],"detached":["errortrue"],"none":[],"noneDetached":[],"video":["error4MEDIA_ELEMENT_ERROR: Empty src attribute"]}"#
+        )
+    );
+}
+
+#[test]
+fn custom_elements_belong_to_the_window_document() {
+    assert_eq!(
+        run_page(INERT_ELEMENTS).as_deref(),
+        Some("done|true|new|in|out|adopted truefalse|adopted falsetrue|in")
+    );
+}
+
 /// Load `page` (as a `data:` URL) and return its title once it starts with
 /// `done`.
 fn run_page(page: &str) -> Option<String> {

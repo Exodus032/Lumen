@@ -148,6 +148,7 @@ fn scripts_run_in_document_order() {
             "module #e",
             "event DOMContentLoaded document",
             "event load window",
+            "event pageshow window",
         ]
     );
     assert!(shared.has("event load #d"));

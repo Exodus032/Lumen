@@ -263,11 +263,12 @@ pub(crate) fn install_document<'js>(ctx: &Ctx<'js>, n: &Object<'js>, s: &Rc<Shar
     // Whether the event handler attribute with this text may be compiled
     // (setting it reported it if not).
     def!("cspHandler", |sh, _ctx, text: String| -> bool {
-        sh.with_doc(|d| {
-            d.csp
-                .as_ref()
-                .is_none_or(|csp| csp.would_allow_inline(Inline::Handler, &text, ""))
-        })
+        !sh.no_scripts.get()
+            && sh.with_doc(|d| {
+                d.csp
+                    .as_ref()
+                    .is_none_or(|csp| csp.would_allow_inline(Inline::Handler, &text, ""))
+            })
     });
     // Whether script may navigate to the `javascript:` URL with this code.
     def!("cspUrl", |sh, _ctx, code: String| -> bool {

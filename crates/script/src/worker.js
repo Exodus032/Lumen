@@ -489,7 +489,7 @@ getters(WorkerNavigator.prototype, {
   languages() { return languages; },
   onLine() { return true; },
   hardwareConcurrency() { return meta[4]; },
-  deviceMemory() { return 8; },
+  deviceMemory() { return meta[8]; },
   mediaCapabilities() { return mediaCapabilities; },
   locks: part('locks', 'locks'),
   connection: part('connection', 'connection'),
