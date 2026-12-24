@@ -6945,7 +6945,7 @@ function formatArgs(args) {
 class Location {
   constructor() { illegal(); }
 }
-const location = Object.create(Location.prototype);
+const location = N.markLink(Object.create(Location.prototype));
 Object.defineProperty(location, 'ancestorOrigins', { value: I.stringList([]), enumerable: true });
 for (const part of Object.keys(URLI)) {
   if (part === 'username' || part === 'password') continue;
@@ -7048,6 +7048,19 @@ const consoleObj = {
   timeStamp() {},
 };
 const UA = N.userAgent();
+// The traps of `Object.getPrototypeOf(Window.prototype)`.
+{
+  const { get, has } = Reflect;
+  const named = k => typeof k === 'string' && k !== '' ? I.windowNamed(k) : undefined;
+  const no = () => false;
+  I.windowProperties = {
+    __proto__: null,
+    get(t, k, r) { return (has(t, k) ? undefined : named(k)) ?? get(t, k, r); },
+    has(t, k) { return has(t, k) || named(k) !== undefined; },
+    defineProperty: no, deleteProperty: no, preventExtensions: no,
+    setPrototypeOf(t, v) { return v === EventTarget.prototype; },
+  };
+}
 const PRIVACY = N.privacy();
 const LANG = N.language ? N.language() : 'en-US';
 // Pages served the Chrome-shaped UA (net.rs site interventions) get the rest

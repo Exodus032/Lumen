@@ -281,10 +281,21 @@ and `input` (and their short names) tell the realm's last match, as in V8.
 `JS_MarkLateOwn()` marks an object (a prototype, the window) some of whose
 properties are defined when first needed. Lookups through it reach a proxy;
 reflection on the object itself (`getOwnPropertyDescriptor(s)`,
-`getOwnPropertyNames`, `getPrototypeOf`, `hasOwn`, `defineProperty` …)
+`getOwnPropertyNames`, `hasOwn`, `defineProperty`, `for…in` …)
 calls the realm's `JS_SetLateOwnHook()` function first, unless the browser
 itself asks. Pinned by `crates/script/tests/interfaces.rs`
 (`members_show_when_an_object_is_inspected`).
+
+## Links: helper proxies in prototype chains
+
+`JS_MarkLink()` marks a proxy the browser put into a prototype chain (handler
+attributes, members and globals that load on first use, named access). Lookups
+go through it as ever, and `lumen:` files see it; script's `getPrototypeOf`,
+`__proto__`, `isPrototypeOf`, `instanceof` and `for…in` see its target
+(`lumen_shown_proto()`). A prototype script sets goes behind the link: the
+object gets a new one with the same handler. Marking an ordinary object fixes
+its prototype, as Web IDL asks for the window's chain. Pinned by
+`crates/script/tests/interfaces.rs` (`prototype_chains_are_those_of_web_idl`).
 
 ## Prefetching in the cycle collector
 
