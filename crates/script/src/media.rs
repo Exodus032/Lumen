@@ -83,6 +83,9 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     def!("isTypeSupported", |sh, mime: String| -> bool {
         sh.services.media.is_type_supported(&mime)
     });
+    def!("powerEfficient", |sh, mime: String| -> bool {
+        sh.services.media.power_efficient(&mime)
+    });
     def!("activated", |sh| -> bool {
         sh.may_play_sound() || crate::mstream::capturing(&sh)
     });

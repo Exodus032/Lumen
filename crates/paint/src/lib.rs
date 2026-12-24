@@ -6,8 +6,8 @@
 //!   incrementally relaid-out subtrees) and [`Rasterizer`] (display list →
 //!   pixels via tiny-skia, drawn straight into a softbuffer-style
 //!   `0x00RRGGBB` frame buffer; widget icons as anti-aliased paths).
-//! * [`ImageCodec`] implements [`ImageDecoder`] for PNG, JPEG, GIF and
-//!   animated WebP (played; settled still above the animation budget),
+//! * [`ImageCodec`] implements [`ImageDecoder`] for PNG, JPEG, GIF,
+//!   WebP and AVIF (animations play; settled still above the budget),
 //!   ICO/CUR (largest entry, PNG or BMP) and SVG (rasterized by resvg
 //!   at the size it is drawn, capped at
 //!   [`MAX_SVG_PIXELS`]), producing premultiplied RGBA and refusing raster
@@ -117,7 +117,7 @@ impl Rasterizer for Painter {
     }
 }
 
-/// PNG/JPEG/GIF/WebP/ICO/SVG decoder producing premultiplied RGBA.
+/// PNG/JPEG/GIF/WebP/AVIF/ICO/SVG decoder producing premultiplied RGBA.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ImageCodec;
 

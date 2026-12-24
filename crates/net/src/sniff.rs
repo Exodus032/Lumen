@@ -22,6 +22,9 @@ pub(crate) fn sniff(body: &[u8]) -> &'static str {
     if body.len() >= 12 && &body[..4] == b"RIFF" && &body[8..12] == b"WEBP" {
         return "image/webp";
     }
+    if body.len() >= 12 && matches!(&body[4..12], b"ftypavif" | b"ftypavis") {
+        return "image/avif";
+    }
 
     let head = &body[..body.len().min(1445)];
     let head = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
@@ -83,6 +86,7 @@ mod tests {
         assert_eq!(sniff(b"\xff\xd8\xff\xe0"), "image/jpeg");
         assert_eq!(sniff(b"GIF89a.."), "image/gif");
         assert_eq!(sniff(b"RIFF\0\0\0\0WEBPVP8 "), "image/webp");
+        assert_eq!(sniff(b"\0\0\0\x20ftypavif\0\0\0\0"), "image/avif");
         assert_eq!(sniff(b"  \n<!doctype html><p>hi"), "text/html");
         assert_eq!(sniff(b"<html>"), "text/html");
         assert_eq!(sniff(b"\xef\xbb\xbf<p>x"), "text/html");

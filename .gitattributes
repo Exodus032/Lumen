@@ -2,3 +2,5 @@
 * text=auto eol=lf
 *.pdf binary
 *.bin binary
+*.obu binary
+*.avif binary

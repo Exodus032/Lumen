@@ -9,8 +9,8 @@
 //! with VP8/VP9/AV1 + Opus/Vorbis, and the files without MSE support: Ogg with
 //! Vorbis/Opus/FLAC, native FLAC and WAV. Codecs are gated on the decoders
 //! actually present at runtime: VP8/VP9 need the "VP9 Video Extensions"
-//! decoder MFT, HEVC and AV1 those of their store packages, Opus the built-in
-//! one.
+//! decoder MFT, HEVC that of its store package, Opus the built-in one. AV1
+//! always decodes.
 //!
 //! The answers for the audio formats equal Chrome's (checked against 159),
 //! except that VP8 in Ogg is not claimed: only the audio of an Ogg file
@@ -54,6 +54,7 @@ pub enum CodecName {
     },
     /// `av01.P.LLT.DD[.M.CCC.cp.tc.mc.F]`.
     Av1 {
+        profile: u8,
         depth: u8,
         level: u8,
     },
@@ -228,9 +229,10 @@ fn av1(rest: &str) -> Option<CodecName> {
     };
     let level = level.strip_suffix(['M', 'H'])?;
     let level = number(level, 2).filter(|&level| level <= 31)? as u8;
-    // Main is 4:2:0 with 8 or 10 bits; the others have no decoder.
-    let depth = number(depth, 2).filter(|depth| matches!(depth, 8 | 10))? as u8;
-    if number(profile, 1)? != 0 || colours.len() > 6 {
+    let depth = number(depth, 2).filter(|depth| matches!(depth, 8 | 10 | 12))? as u8;
+    let profile = number(profile, 1).filter(|&profile| profile <= 2)? as u8;
+    // (Only the last profile has 12 bits.)
+    if (depth == 12 && profile < 2) || colours.len() > 6 {
         return None;
     }
     for (part, digits) in colours.iter().zip([1, 3, 2, 2, 2, 1]) {
@@ -240,7 +242,11 @@ fn av1(rest: &str) -> Option<CodecName> {
     if matches!(colours.get(3), Some(&"16" | &"18")) {
         return None;
     }
-    Some(CodecName::Av1 { depth, level })
+    Some(CodecName::Av1 {
+        profile,
+        depth,
+        level,
+    })
 }
 
 /// What a video level means here.
@@ -306,7 +312,7 @@ pub(crate) fn prepare() {
                 LazyLock::force(&VPX);
                 LazyLock::force(&OPUS);
                 decode::hevc_available(8);
-                decode::av1_available(8);
+                decode::av1_in_windows(8);
             });
     });
 }
@@ -316,13 +322,13 @@ pub(crate) fn prepare() {
 fn available(codec: CodecName) -> bool {
     match codec {
         CodecName::Avc1 { .. }
+        | CodecName::Av1 { .. }
         | CodecName::Aac { .. }
         | CodecName::Vorbis
         | CodecName::Flac
         | CodecName::Pcm => true,
         CodecName::Vp8 | CodecName::Vp9 => *VPX,
         CodecName::Hevc { depth, .. } => decode::hevc_available(depth),
-        CodecName::Av1 { depth, .. } => decode::av1_available(depth),
         CodecName::Opus => *OPUS,
     }
 }
@@ -417,6 +423,18 @@ pub fn is_type_supported(mime: &str) -> bool {
         }
     }
     true
+}
+
+/// Whether nothing in a supported type is decoded in software that costs much:
+/// AV1 without a decoder of Windows.
+pub fn power_efficient(mime: &str) -> bool {
+    let codecs = parse(mime).map(|parsed| parsed.codecs).unwrap_or_default();
+    codecs.iter().all(|codec| match classify(codec) {
+        Some(CodecName::Av1 { profile, depth, .. }) => {
+            profile == 0 && decode::av1_in_windows(depth)
+        }
+        _ => true,
+    })
 }
 
 /// Track kind of a supported source-buffer MIME type (used by
@@ -532,9 +550,9 @@ mod tests {
             "video/mp4; codecs=\"av01.0.05\"",
             "video/mp4; codecs=\"av01.0.5M.08\"",
             "video/mp4; codecs=\"av01.0.05X.08\"",
-            // 4:2:2 and 4:4:4, 12 bits, level 6.2, PQ.
+            // 4:2:2, 12 bits in the wrong profile, level 6.2, PQ.
             "video/mp4; codecs=\"hvc1.4.10.L93.B0\"",
-            "video/mp4; codecs=\"av01.1.05M.08\"",
+            "video/mp4; codecs=\"av01.3.05M.08\"",
             "video/mp4; codecs=\"av01.0.05M.12\"",
             "video/mp4; codecs=\"hvc1.1.6.L186.B0\"",
             "video/mp4; codecs=\"av01.0.18M.08\"",
@@ -555,18 +573,16 @@ mod tests {
     #[test]
     fn hevc_and_av1_follow_the_installed_decoders() {
         let hevc = [decode::hevc_available(8), decode::hevc_available(10)];
-        let av1 = [decode::av1_available(8), decode::av1_available(10)];
         for (mime, decodes) in [
             ("video/mp4; codecs=\"hvc1.1.6.L93.B0\"", hevc[0]),
             ("video/mp4; codecs=\"hev1.1.6.H120\"", hevc[0]),
             ("video/mp4; codecs=\"hvc1.A1.6.L93.B0, mp4a.40.2\"", hevc[0]),
             ("video/mp4; codecs=\"hvc1.2.4.L120.B0\"", hevc[1]),
-            ("video/mp4; codecs=\"av01.0.05M.08\"", av1[0]),
-            ("video/webm; codecs=\"av01.0.09M.08\"", av1[0]),
-            (
-                "video/mp4; codecs=\"av01.0.05M.10.0.110.01.01.01.0\"",
-                av1[1],
-            ),
+            ("video/mp4; codecs=\"av01.0.05M.08\"", true),
+            ("video/webm; codecs=\"av01.0.09M.08\"", true),
+            ("video/mp4; codecs=\"av01.1.05M.08\"", true),
+            ("video/webm; codecs=\"av01.2.05M.12\"", true),
+            ("video/mp4; codecs=\"av01.0.05M.10.0.110.01.01.01.0\"", true),
         ] {
             let expected = if decodes {
                 CanPlay::Probably
@@ -578,12 +594,22 @@ mod tests {
             let video = decodes.then_some(Kind::Video);
             assert_eq!(source_buffer_kind(mime), video, "{mime}");
         }
+        let eight = "video/mp4; codecs=\"mp4a.40.2, av01.0.05M.08\"";
+        assert_eq!(power_efficient(eight), decode::av1_in_windows(8));
+        assert!(!power_efficient("video/mp4; codecs=\"av01.1.05M.08\""));
+        assert!(power_efficient("video/mp4; codecs=\"avc1.64001f\""));
     }
 
     #[test]
     fn hevc_and_av1_strings_are_read() {
         let hevc = |depth, level| Some(CodecName::Hevc { depth, level });
-        let av1 = |depth, level| Some(CodecName::Av1 { depth, level });
+        let av1 = |depth, level| {
+            Some(CodecName::Av1 {
+                profile: 0,
+                depth,
+                level,
+            })
+        };
         assert_eq!(classify("hvc1.1.6.L93.B0"), hevc(8, 93));
         assert_eq!(classify("hev1.2.4.H150"), hevc(10, 150));
         assert_eq!(classify("hvc1.1.6.L93.B0.0.0.0.0.0.0"), None);

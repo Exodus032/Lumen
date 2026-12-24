@@ -353,3 +353,38 @@ fn buffered_is_what_all_tracks_have() {
     assert!(film.player.add_source_buffer(SOUND).is_some());
     assert!(film.player.state().buffered.is_empty());
 }
+
+#[test]
+fn mse_webm_with_av1_plays_and_seeks() {
+    let mut player = Player::open_media_source(true, None);
+    let buffer = player
+        .add_source_buffer("video/webm; codecs=\"av01.0.00M.10\"")
+        .expect("a SourceBuffer");
+    let result = player
+        .append(buffer, &fixture("av1-10.webm"))
+        .expect("append");
+    assert!(result.init_segment);
+    let end = player.buffered(buffer).last().expect("samples").1;
+    player.set_duration(end);
+    player.end_of_stream();
+    player.set_volume(0.0, true);
+    player.play();
+    for from in [None, Some(end / 2.0)] {
+        if let Some(from) = from {
+            player.seek(from);
+            player.play();
+        }
+        let mut progress = Progress::new();
+        let mut shown = false;
+        loop {
+            progress.check(&player);
+            shown |= player.surface().current_frame().is_some();
+            let mut events = player.take_events().into_iter();
+            if events.any(|event| matches!(event, PlayerEvent::Ended)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(shown, "from {from:?}");
+    }
+}

@@ -1287,16 +1287,16 @@ const CHROME_DOCUMENT_ACCEPT: &str = "text/html,application/xhtml+xml,applicatio
      image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
 
 /// `Accept` header value per destination: Chrome's values, except Lumen's
-/// own (shorter) document list for non-Chrome-UA hosts and no AVIF/JPEG XL
-/// in image requests (Lumen cannot decode them, and CDNs negotiate on it).
+/// own (shorter) document list for non-Chrome-UA hosts and no JPEG XL in
+/// image requests (Lumen cannot decode it, and CDNs negotiate on it).
 fn accept_for(destination: Destination, chrome: bool) -> &'static str {
     match destination {
         Destination::Document | Destination::Frame if chrome => CHROME_DOCUMENT_ACCEPT,
         Destination::Document | Destination::Frame => {
-            "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
         }
         Destination::Style => "text/css,*/*;q=0.1",
-        Destination::Image => "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        Destination::Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
         Destination::Script | Destination::Font | Destination::Other => "*/*",
     }
 }

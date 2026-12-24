@@ -253,6 +253,7 @@ impl SegmentParser {
                 track.codec_id.as_str(),
                 "V_VP8"
                     | "V_VP9"
+                    | "V_AV1"
                     | "V_MPEG4/ISO/AVC"
                     | "A_OPUS"
                     | "A_VORBIS"

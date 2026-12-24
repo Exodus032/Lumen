@@ -1,17 +1,18 @@
 //! # lumen-media — media playback for Lumen
 //!
 //! Implements the [`lumen_common::media`] contract on Windows with Media
-//! Foundation (H.264/VP8/VP9 video, AAC/Opus/FLAC audio), `lewton` (Vorbis)
-//! and WASAPI. Everything here is safe
+//! Foundation (H.264/VP8/VP9 video, AAC/Opus/FLAC audio), `lewton` (Vorbis),
+//! `lumen-av1` and WASAPI. Everything here is safe
 //! Rust except the thin wrappers in [`sys`] (MF/WASAPI COM calls), which are
 //! the crate's single `unsafe` island.
 //!
 //! Layout:
 //! - [`mime`]: `canPlayType` / `MediaSource.isTypeSupported`
 //! - [`mp4`]: MP4 + fMP4 demux, including the MSE segment parser
-//! - [`webm`]: WebM/Matroska demux (VP8/VP9 + Opus/Vorbis), progressive and MSE
+//! - [`webm`]: WebM/Matroska demux (VP8/VP9/AV1 + Opus/Vorbis), progressive and MSE
 //! - [`audio`]: Ogg (Vorbis, Opus, FLAC), native FLAC and WAV demux, the
 //!   Vorbis decoder
+//! - [`av1`]: AV1 video in software
 //! - [`segment`]: MSE segment parser dispatch (MP4/WebM)
 //! - [`source`]: bounded `Range` progressive loading
 //! - [`track_buffer`]: coded-frame buffers of files
@@ -33,6 +34,7 @@
 #![deny(unsafe_code)]
 
 pub mod audio;
+pub mod av1;
 pub mod capture;
 pub mod convert;
 pub mod decode;
@@ -149,6 +151,10 @@ impl MediaService for MediaEngine {
 
     fn is_type_supported(&self, mime: &str) -> bool {
         self.media_foundation_available() && crate::mime::is_type_supported(mime)
+    }
+
+    fn power_efficient(&self, mime: &str) -> bool {
+        crate::mime::power_efficient(mime)
     }
 
     #[cfg(windows)]

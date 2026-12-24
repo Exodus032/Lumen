@@ -1917,6 +1917,15 @@ fn mask_image_and_layer_geometry() {
     let s = one(
         "span",
         &[],
+        "span { mask-image: image-set(\"a.jxl\" type(\"image/jxl\"), \"b.avif\" 1x type(\"image/avif\"), \"c.png\") }",
+    );
+    assert_eq!(
+        s.get("x").mask_image.url().map(Url::as_str),
+        Some("https://example.com/css/b.avif")
+    );
+    let s = one(
+        "span",
+        &[],
         "span { -webkit-mask-image: image-set(\"a.svg\" 1x, \"b.svg\" 2x); background-position: 10px 50% }",
     );
     let x = s.get("x");
