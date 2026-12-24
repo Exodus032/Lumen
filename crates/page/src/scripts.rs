@@ -249,7 +249,8 @@ pub(crate) fn fetch_script(
         .unwrap_or(fallback);
     let (text, _, _) = encoding.decode(&response.body);
     // Video players ask which codecs there are as soon as they run.
-    if text.contains("isTypeSupported") {
+    let asks = ["isTypeSupported", "canPlayType", "decodingInfo"];
+    if asks.iter().any(|name| text.contains(name)) {
         cx.media.prepare();
     }
     Some(ScriptSource {

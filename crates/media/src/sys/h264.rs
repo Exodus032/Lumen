@@ -4,34 +4,31 @@ use std::mem::ManuallyDrop;
 
 use lumen_common::Error;
 use windows::Win32::Media::MediaFoundation::{
-    CMSH264DecoderMFT, CODECAPI_AVDecNumWorkerThreads, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET,
-    MF_LOW_LATENCY, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER,
-    MF_MT_SUBTYPE, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
-    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_INFO, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoFormat_H264,
-    MFVideoInterlace_Progressive,
+    CMSH264DecoderMFT, IMFSample, IMFTransform, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET, MF_MT_INTERLACE_MODE,
+    MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE, MFCreateMediaType,
+    MFMediaType_Video, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoFormat_H264, MFVideoInterlace_Progressive,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::GUID;
 
 use super::com::ComGuard;
-use super::nv12::{Geometry, OutputBuffer, read_frame, select_output};
+use super::nv12::{
+    Geometry, OutputBuffer, limit_memory, make_sample, read_frame, seconds_to_100ns, select_output,
+};
 use crate::convert::{Crop, Nv12Frame};
-
-/// Threads of one decoder, enough for 1080p at 60 frames per second. By
-/// default it starts one per core and waits for all of them, which takes
-/// about twice as long on a busy machine.
-const WORKERS: u32 = 4;
+use crate::mp4::hevc::to_annexb;
 
 /// One H.264 decoder. Create it on the thread that will use it (COM MTA).
 pub struct H264Decoder {
     transform: IMFTransform,
     info: MFT_OUTPUT_STREAM_INFO,
     geometry: Geometry,
-    sps: Vec<Vec<u8>>,
-    pps: Vec<Vec<u8>>,
+    /// SPS and PPS, Annex B.
+    headers: Vec<u8>,
     nal_len: u8,
     /// Input the MFT rejected with `MF_E_NOTACCEPTING`.
     pending: Option<IMFSample>,
@@ -50,15 +47,7 @@ impl H264Decoder {
             unsafe { CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER) }
                 .map_err(|e| Error::Decode(format!("H.264 decoder MFT: {e}")))?;
 
-        // SAFETY: attribute write on a valid transform.
-        if let Ok(attributes) = unsafe { transform.GetAttributes() } {
-            // An optimization: older decoders may refuse it.
-            let _ = unsafe { attributes.SetUINT32(&CODECAPI_AVDecNumWorkerThreads, WORKERS) };
-            // The threads share each frame instead of decoding several ahead,
-            // which holds 20 frames: 30 MB instead of 79 at 1080p, and still
-            // more than 60 frames per second.
-            let _ = unsafe { attributes.SetUINT32(&MF_LOW_LATENCY, 1) };
-        }
+        limit_memory(&transform);
 
         let input = unsafe { MFCreateMediaType() }
             .map_err(|e| Error::Decode(format!("MFCreateMediaType: {e}")))?;
@@ -99,13 +88,13 @@ impl H264Decoder {
             height: 0,
             stride: 0,
             crop: Crop::default(),
+            deep: false,
         };
         let mut decoder = H264Decoder {
             transform,
             info,
             geometry,
-            sps: sps.to_vec(),
-            pps: pps.to_vec(),
+            headers: sequence,
             nal_len: nal_len.clamp(1, 4),
             pending: None,
             output: OutputBuffer::default(),
@@ -139,7 +128,8 @@ impl H264Decoder {
     pub fn push(&mut self, data: &[u8], pts: f64, dur: f64, keyframe: bool) -> Result<(), Error> {
         self.begin_streaming()?;
         self.drained = false;
-        let annexb = self.to_annexb(data, keyframe);
+        let headers = if keyframe { &self.headers[..] } else { &[] };
+        let annexb = to_annexb(headers, data, self.nal_len);
         let sample = make_sample(&annexb, seconds_to_100ns(pts), seconds_to_100ns(dur))?;
         if let Some(previous) = self.pending.take() {
             self.submit(previous)?;
@@ -234,7 +224,8 @@ impl H264Decoder {
         let dur = unsafe { sample.GetSampleDuration() }
             .map(|t| t as f64 / 10_000_000.0)
             .unwrap_or(0.0);
-        read_frame(&sample, &self.geometry, pts, dur).map(|frame| Some(Some(frame)))
+        read_frame(&mut self.output, &sample, &self.geometry, pts, dur)
+            .map(|frame| Some(Some(frame)))
     }
 
     /// A frame the caller is done with: its memory serves the next one.
@@ -272,36 +263,6 @@ impl H264Decoder {
         let _ = unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
         let _ = self.begin_streaming();
     }
-
-    fn to_annexb(&self, data: &[u8], keyframe: bool) -> Vec<u8> {
-        let mut out = Vec::with_capacity(data.len() + 256);
-        if keyframe {
-            for nal in self.sps.iter().chain(self.pps.iter()) {
-                out.extend_from_slice(&[0, 0, 0, 1]);
-                out.extend_from_slice(nal);
-            }
-        }
-        let prefix = self.nal_len as usize;
-        let mut pos = 0;
-        while pos + prefix <= data.len() {
-            let mut len = 0usize;
-            for i in 0..prefix {
-                len = (len << 8) | data[pos + i] as usize;
-            }
-            pos += prefix;
-            if len == 0 || pos + len > data.len() {
-                break;
-            }
-            out.extend_from_slice(&[0, 0, 0, 1]);
-            out.extend_from_slice(&data[pos..pos + len]);
-            pos += len;
-        }
-        // Fallback for a stream that already carries Annex B start codes.
-        if out.is_empty() {
-            out.extend_from_slice(data);
-        }
-        out
-    }
 }
 
 fn set_guid(
@@ -312,45 +273,4 @@ fn set_guid(
     // SAFETY: plain attribute write on a valid media type.
     unsafe { media_type.SetGUID(key, value) }
         .map_err(|e| Error::Decode(format!("media type attribute: {e}")))
-}
-
-fn make_sample(data: &[u8], pts: i64, dur: i64) -> Result<IMFSample, Error> {
-    debug_assert!(!data.is_empty());
-    // SAFETY: MEDIA Foundation buffer/sample creation on this thread.
-    let buffer = unsafe { MFCreateMemoryBuffer(data.len() as u32) }
-        .map_err(|e| Error::Decode(format!("MFCreateMemoryBuffer: {e}")))?;
-    let mut ptr: *mut u8 = std::ptr::null_mut();
-    let mut max = 0u32;
-    // SAFETY: valid out-pointers; unlock below always runs.
-    unsafe { buffer.Lock(&mut ptr, Some(&mut max), None) }
-        .map_err(|e| Error::Decode(format!("media buffer lock: {e}")))?;
-    if ptr.is_null() || max < data.len() as u32 {
-        let _ = unsafe { buffer.Unlock() };
-        return Err(Error::Decode("decoder input buffer too small".to_owned()));
-    }
-    // SAFETY: `max` bytes are writable at `ptr`.
-    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
-    let _ = unsafe { buffer.Unlock() };
-    // SAFETY: length within the buffer.
-    unsafe { buffer.SetCurrentLength(data.len() as u32) }
-        .map_err(|e| Error::Decode(format!("SetCurrentLength: {e}")))?;
-    let sample =
-        unsafe { MFCreateSample() }.map_err(|e| Error::Decode(format!("MFCreateSample: {e}")))?;
-    // SAFETY: both interfaces valid.
-    unsafe {
-        sample
-            .AddBuffer(&buffer)
-            .map_err(|e| Error::Decode(format!("AddBuffer: {e}")))?;
-        sample
-            .SetSampleTime(pts)
-            .map_err(|e| Error::Decode(format!("SetSampleTime: {e}")))?;
-        if dur > 0 {
-            let _ = sample.SetSampleDuration(dur);
-        }
-    }
-    Ok(sample)
-}
-
-fn seconds_to_100ns(seconds: f64) -> i64 {
-    (seconds.max(0.0) * 10_000_000.0) as i64
 }

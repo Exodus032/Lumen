@@ -4,12 +4,25 @@
 //! only what the colour converter needs (matrix coefficients, range) plus the
 //! cropped picture size as a fallback when the container's `tkhd` is empty.
 
-/// BT.601 or BT.709 luma/chroma matrix.
+/// The luma/chroma matrix.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Matrix {
     #[default]
     Bt601,
     Bt709,
+    Bt2020,
+}
+
+impl Matrix {
+    /// From `MatrixCoefficients` (ISO/IEC 23091-2, also Matroska's).
+    pub fn from_code(code: u16) -> Option<Matrix> {
+        match code {
+            1 => Some(Matrix::Bt709),
+            4..=6 => Some(Matrix::Bt601),
+            9 | 10 => Some(Matrix::Bt2020),
+            _ => None,
+        }
+    }
 }
 
 /// Sample range (limited = studio swing 16..235, full = 0..255).
@@ -18,6 +31,28 @@ pub enum Range {
     #[default]
     Limited,
     Full,
+}
+
+impl Range {
+    pub fn from_flag(full: bool) -> Range {
+        if full { Range::Full } else { Range::Limited }
+    }
+}
+
+/// How to read a picture's samples, as far as it is stated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Colour {
+    pub matrix: Option<Matrix>,
+    pub range: Option<Range>,
+}
+
+impl Colour {
+    pub fn or(self, other: Colour) -> Colour {
+        Colour {
+            matrix: self.matrix.or(other.matrix),
+            range: self.range.or(other.range),
+        }
+    }
 }
 
 /// What an SPS says about presentation.
@@ -29,24 +64,24 @@ pub struct SpsInfo {
     pub range: Option<Range>,
 }
 
-struct BitReader<'a> {
+pub(super) struct BitReader<'a> {
     data: &'a [u8],
     bit: usize,
 }
 
 impl<'a> BitReader<'a> {
-    fn new(rbsp: &'a [u8]) -> BitReader<'a> {
+    pub(super) fn new(rbsp: &'a [u8]) -> BitReader<'a> {
         BitReader { data: rbsp, bit: 0 }
     }
 
-    fn bit(&mut self) -> Option<u32> {
+    pub(super) fn bit(&mut self) -> Option<u32> {
         let byte = *self.data.get(self.bit / 8)?;
         let value = (byte >> (7 - (self.bit % 8))) & 1;
         self.bit += 1;
         Some(value as u32)
     }
 
-    fn bits(&mut self, n: u32) -> Option<u32> {
+    pub(super) fn bits(&mut self, n: u32) -> Option<u32> {
         let mut v = 0u32;
         for _ in 0..n {
             v = (v << 1) | self.bit()?;
@@ -54,7 +89,11 @@ impl<'a> BitReader<'a> {
         Some(v)
     }
 
-    fn ue(&mut self) -> Option<u32> {
+    pub(super) fn skip(&mut self, n: usize) {
+        self.bit = self.bit.saturating_add(n);
+    }
+
+    pub(super) fn ue(&mut self) -> Option<u32> {
         let mut zeros = 0;
         while self.bit()? == 0 {
             zeros += 1;
@@ -66,16 +105,15 @@ impl<'a> BitReader<'a> {
         Some(((1u32 << zeros) - 1) + rest)
     }
 
-    fn se(&mut self) -> Option<i32> {
+    pub(super) fn se(&mut self) -> Option<i32> {
         let v = self.ue()? as i64;
         let signed = if v & 1 == 1 { (v + 1) / 2 } else { -(v / 2) };
         Some(signed as i32)
     }
 }
 
-/// Strip the NAL header and emulation-prevention bytes (`00 00 03`).
+/// Strip the NAL header and emulation-prevention bytes.
 fn rbsp(nal: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(nal.len());
     // Skip a start code or a one-byte NAL header.
     let start = if nal.starts_with(&[0, 0, 1]) {
         3
@@ -86,7 +124,12 @@ fn rbsp(nal: &[u8]) -> Vec<u8> {
     } else {
         0
     };
-    let body = &nal[start.min(nal.len())..];
+    unescape(&nal[start.min(nal.len())..])
+}
+
+/// Strip emulation-prevention bytes (`00 00 03`).
+pub(super) fn unescape(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len());
     let mut zeros = 0;
     for &b in body {
         if zeros >= 2 && b == 3 {
@@ -116,6 +159,30 @@ fn skip_scaling_list(r: &mut BitReader<'_>, size: usize) -> Option<()> {
         }
     }
     Some(())
+}
+
+/// The start of the VUI parameters, alike in H.264 and HEVC.
+pub(super) fn vui_colour(r: &mut BitReader<'_>) -> Option<Colour> {
+    let mut colour = Colour::default();
+    // aspect_ratio_info_present_flag
+    if r.bit()? == 1 && r.bits(8)? == 255 {
+        r.skip(32);
+    }
+    // overscan_info_present_flag
+    if r.bit()? == 1 {
+        r.skip(1);
+    }
+    // video_signal_type_present_flag
+    if r.bit()? == 1 {
+        let _video_format = r.bits(3)?;
+        colour.range = Some(Range::from_flag(r.bit()? == 1));
+        // colour_description_present_flag: primaries, transfer, matrix.
+        if r.bit()? == 1 {
+            r.skip(16);
+            colour.matrix = Matrix::from_code(r.bits(8)? as u16);
+        }
+    }
+    Some(colour)
 }
 
 /// Parse the fields of an SPS NAL (with or without start code / NAL header).
@@ -219,39 +286,9 @@ pub fn parse_sps(nal: &[u8]) -> Option<SpsInfo> {
     if vui == 0 {
         return Some(info);
     }
-    // aspect_ratio_info_present_flag
-    if r.bit()? == 1 {
-        let aspect = r.bits(8)?;
-        if aspect == 255 {
-            let _sar_w = r.bits(16)?;
-            let _sar_h = r.bits(16)?;
-        }
-    }
-    // overscan_info_present_flag
-    if r.bit()? == 1 {
-        let _overscan = r.bit()?;
-    }
-    // video_signal_type_present_flag
-    if r.bit()? == 1 {
-        let _video_format = r.bits(3)?;
-        let full_range = r.bit()?;
-        info.range = Some(if full_range == 1 {
-            Range::Full
-        } else {
-            Range::Limited
-        });
-        if r.bit()? == 1 {
-            let _colour_primaries = r.bits(8)?;
-            let _transfer = r.bits(8)?;
-            let matrix = r.bits(8)?;
-            info.matrix = match matrix {
-                1 => Some(Matrix::Bt709),
-                4 => Some(Matrix::Bt601),
-                5 | 6 => Some(Matrix::Bt601),
-                _ => None,
-            };
-        }
-    }
+    let colour = vui_colour(&mut r)?;
+    info.matrix = colour.matrix;
+    info.range = colour.range;
     Some(info)
 }
 

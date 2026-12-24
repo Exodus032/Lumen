@@ -6,8 +6,8 @@
 //! - MSE ([`SegmentParser`]: init segments and media segments appended in
 //!   arbitrary slices).
 //!
-//! VP8/VP9 decode through the store VP9 decoder MFT, Opus through the built-in
-//! Opus decoder MFT (see `sys::vpx`/`sys::opus`), Vorbis in
+//! VP8/VP9 and AV1 decode through store decoder MFTs, Opus through the built-in
+//! Opus decoder MFT (see `sys::store`/`sys::opus`), Vorbis in
 //! `audio::vorbis`.
 
 pub mod ebml;
@@ -19,8 +19,9 @@ use lumen_common::Result;
 
 use crate::audio::vorbis::Timing;
 use crate::audio::wav::PcmFormat;
+use crate::convert::Options;
 use crate::mp4::fragment::MAX_SAMPLES;
-use crate::mp4::{Codec, Kind, Matrix, SampleRange};
+use crate::mp4::{Codec, Colour, Kind, Matrix, SampleRange};
 
 pub use segment::SegmentParser;
 
@@ -108,20 +109,18 @@ pub struct Track {
 
 impl Track {
     /// The decoder configuration for this track; `None` when no decoder for
-    /// its codec exists on this platform (AV1, …).
+    /// its codec exists.
     pub fn codec(&self) -> Option<Codec> {
-        let matrix = self.matrix.map(matrix_from_code).unwrap_or_else(|| {
-            if self.height >= 720 {
-                Matrix::Bt709
-            } else {
-                Matrix::Bt601
-            }
-        });
-        let range = match self.full_range {
-            Some(true) => SampleRange::Full,
-            Some(false) => SampleRange::Limited,
-            None => SampleRange::Limited,
+        let colour = Colour {
+            matrix: self
+                .matrix
+                .and_then(|code| Matrix::from_code(u16::from(code))),
+            range: self.full_range.map(SampleRange::from_flag),
         };
+        let matrix = colour
+            .matrix
+            .unwrap_or_else(|| Options::matrix_for_height(self.height));
+        let range = colour.range.unwrap_or_default();
         match self.codec_id.as_str() {
             "V_VP9" => Some(Codec::Vp9 {
                 width: self.width,
@@ -145,6 +144,21 @@ impl Track {
                 rate: self.sample_rate.max(8000),
                 channels: self.channels.max(1),
             }),
+            "V_AV1" => {
+                // (Early files have no record.)
+                const PLAIN: [u8; 4] = [0x81, 0, 0, 0];
+                let record = self.codec_private.as_deref().unwrap_or(&PLAIN);
+                let mut codec = crate::mp4::av1::parse_av1c(record, self.width, self.height)?;
+                codec.set_colour(colour);
+                Some(codec)
+            }
+            "V_MPEGH/ISO/HEVC" => {
+                let record = self.codec_private.as_deref()?;
+                let mut codec =
+                    crate::mp4::hevc::parse_hvcc(record, self.width, self.height).ok()?;
+                codec.set_colour(colour);
+                Some(codec)
+            }
             "V_MPEG4/ISO/AVC" => crate::mp4::moov::parse_avcc(self.codec_private.as_deref()?).ok(),
             "A_AAC" => Some(Codec::Aac {
                 asc: self.codec_private.clone()?,
@@ -195,14 +209,6 @@ impl Track {
         } else {
             0.0
         }
-    }
-}
-
-fn matrix_from_code(code: u8) -> Matrix {
-    match code {
-        1 => Matrix::Bt709,
-        5 | 6 => Matrix::Bt601,
-        _ => Matrix::Bt601,
     }
 }
 
@@ -612,7 +618,14 @@ pub(crate) fn parse_blocks(
                 }
             }
             if let Some(block) = block {
-                parse_block(block, cluster_time, header, Some(!referenced), duration, out);
+                parse_block(
+                    block,
+                    cluster_time,
+                    header,
+                    Some(!referenced),
+                    duration,
+                    out,
+                );
             }
         }
         _ => {}

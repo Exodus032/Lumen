@@ -17,12 +17,12 @@ pub mod mic;
 pub mod nv12;
 pub mod opus;
 pub mod pdf;
-pub mod vpx;
+pub mod store;
 pub mod wasapi;
 
 pub use aac::AacDecoder;
 pub use com::mf_startup;
 pub use h264::H264Decoder;
 pub use opus::OpusDecoder;
-pub use vpx::{VpxDecoder, VpxKind};
+pub use store::{StoreCodec, StoreDecoder};
 pub use wasapi::{AudioError, AudioOut};

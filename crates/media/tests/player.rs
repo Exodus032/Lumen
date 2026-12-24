@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::Progress;
-use lumen_common::media::{MediaPlayer, PlayerEvent, ReadyState};
+use lumen_common::media::{MediaErrorCode, MediaPlayer, PlayerEvent, ReadyState};
 use lumen_common::net::{CacheMode, Credentials, Destination, Fetcher, Request, Response};
 use lumen_media::player::Player;
 
@@ -60,20 +60,10 @@ fn fixture(name: &str) -> Vec<u8> {
 }
 
 fn play_to_end(name: &str) {
-    play_with(
-        name,
-        1.0,
-        (160, 90),
-        "http://127.0.0.1:8137/tiny.mp4",
-    );
+    play_with(name, 1.0, (160, 90), "http://127.0.0.1:8137/tiny.mp4");
 }
 
-fn play_with(
-    name: &str,
-    expected_duration: f64,
-    expected_size: (u32, u32),
-    url: &str,
-) {
+fn play_with(name: &str, expected_duration: f64, expected_size: (u32, u32), url: &str) {
     // The VP9 store decoder MFT needs Media Foundation started; production
     // goes through `MediaEngine`, these tests construct the player directly.
     let _ = lumen_media::MediaEngine::new().media_foundation_available();
@@ -372,4 +362,107 @@ fn progressive_webm_seek_repositions_and_keeps_presenting() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn open(name: &str, video: bool) -> Player {
+    let _ = lumen_media::MediaEngine::new().media_foundation_available();
+    let fetcher = Arc::new(FixtureFetcher {
+        data: fixture(name),
+        calls: Mutex::new(0),
+    });
+    let url = lumen_common::Url::parse("http://127.0.0.1:8137/film").expect("url");
+    let request = Request {
+        cache: CacheMode::NoStore,
+        credentials: Credentials::Omit,
+        ..Request::from_browser(url, Destination::Other)
+    };
+    let mut player = Player::open(request, fetcher, video, None);
+    player.set_volume(0.0, true);
+    player.play();
+    player
+}
+
+/// Its events up to one that `last` accepts.
+fn events_until(player: &mut Player, last: impl Fn(&PlayerEvent) -> bool) -> Vec<PlayerEvent> {
+    let mut progress = Progress::new();
+    let mut events = Vec::new();
+    while !events.iter().any(&last) {
+        progress.check(player);
+        let _ = player.surface().current_frame();
+        events.extend(player.take_events());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    events
+}
+
+fn refused(name: &str) {
+    let mut player = open(name, true);
+    let events = events_until(&mut player, |e| matches!(e, PlayerEvent::Error(..)));
+    assert!(
+        matches!(
+            events[..],
+            [PlayerEvent::Error(MediaErrorCode::SrcNotSupported, _)]
+        ),
+        "{name}: {events:?}"
+    );
+    assert!(player.surface().current_frame().is_none(), "{name}");
+}
+
+/// HEVC and AV1 of 8 and 10 bits play, seek and loop where Windows has the
+/// decoder, and are refused before any metadata where it does not.
+#[test]
+fn hevc_and_av1_play_or_are_refused() {
+    use lumen_media::decode::{av1_available, hevc_available, vp9_available};
+    for (name, decodes) in [
+        ("hevc-8.mp4", hevc_available(8)),
+        ("hevc-10.mp4", hevc_available(10)),
+        ("av1-8.mp4", av1_available(8)),
+        ("av1-10.webm", av1_available(10)),
+        ("vp9-10.webm", vp9_available()),
+    ] {
+        if !decodes {
+            refused(name);
+            continue;
+        }
+        let mut player = open(name, true);
+        let ended = |e: &PlayerEvent| *e == PlayerEvent::Ended;
+        let events = events_until(&mut player, ended);
+        // Of 64.6 pixels.
+        assert!(
+            events.contains(&PlayerEvent::VideoSize(65, 64)),
+            "{name}: {events:?}"
+        );
+        assert_eq!(player.video_size(), Some((65, 64)), "{name}");
+        assert_eq!(player.state().frames_decoded, 20, "{name}");
+        let frame = player.surface().current_frame().expect("a frame");
+        assert_eq!((frame.width, frame.height), (64, 64));
+        let middle = &frame.pixels[(32 * 64 + 32) * 4..][..4];
+        for (got, expected) in middle.iter().zip([0x33, 0x66, 0xcc, 0xff]) {
+            assert!(got.abs_diff(expected) <= 5, "{name}: {middle:?}");
+        }
+        // Into the middle of a group of pictures, then around.
+        player.seek(0.5);
+        events_until(&mut player, |e| *e == PlayerEvent::Seeked);
+        for _ in 0..2 {
+            player.play();
+            events_until(&mut player, ended);
+        }
+    }
+}
+
+/// As in Chromium: a known video codec that does not decode fails the file,
+/// sound or not; a track of an unknown one does not exist.
+#[test]
+fn undecodable_video_fails_and_unknown_video_is_ignored() {
+    refused("hevc-422-aac.mp4");
+
+    let mut player = open("mpeg4-aac.mp4", true);
+    let events = events_until(&mut player, |e| *e == PlayerEvent::Ended);
+    let shows = |e: &PlayerEvent| matches!(e, PlayerEvent::VideoSize(..) | PlayerEvent::Error(..));
+    assert!(!events.iter().any(shows), "{events:?}");
+    assert!(player.state().has_audio);
+
+    // Nothing but the sound is asked for.
+    let mut player = open("hevc-422-aac.mp4", false);
+    events_until(&mut player, |e| *e == PlayerEvent::Ended);
 }

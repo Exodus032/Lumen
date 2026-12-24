@@ -1,12 +1,13 @@
-//! Shared NV12 output geometry for Media Foundation video decoders (H.264,
-//! VP8/VP9): pick the decoder's NV12 output type and read its coded size,
-//! stride and display aperture.
+//! Shared input samples and output frames of the Media Foundation video
+//! decoders: pick the decoder's NV12 (or P010) output type, read its coded
+//! size, stride and display aperture, and bring 10 bits down to 8.
 
 use lumen_common::Error;
 use windows::Win32::Media::MediaFoundation::{
-    IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
-    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MFCreateMemoryBuffer, MFCreateSample,
-    MFT_OUTPUT_STREAM_INFO, MFVideoFormat_NV12,
+    CODECAPI_AVDecNumWorkerThreads, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform,
+    MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+    MF_MT_SUBTYPE, MFCreateMemoryBuffer, MFCreateSample, MFT_OUTPUT_STREAM_INFO,
+    MFVideoFormat_NV12, MFVideoFormat_P010,
 };
 
 use crate::convert::{Crop, FrameData, Nv12Frame};
@@ -19,8 +20,11 @@ pub const MAX_CODED_DIM: u32 = 8192;
 pub struct Geometry {
     pub width: u32,
     pub height: u32,
+    /// Bytes per row.
     pub stride: usize,
     pub crop: Crop,
+    /// P010: 16 bits per sample, the upper ones used.
+    pub deep: bool,
 }
 
 /// A decoded frame in the buffer the decoder wrote it to, locked for reading
@@ -75,6 +79,8 @@ pub struct OutputBuffer {
     /// Of `size` bytes, empty.
     spare: Option<IMFSample>,
     size: u32,
+    /// The bytes of an 8-bit copy.
+    narrow: Vec<u8>,
 }
 
 impl OutputBuffer {
@@ -104,9 +110,13 @@ impl OutputBuffer {
 
     /// The caller is done with `frame`.
     pub fn recycle(&mut self, frame: Nv12Frame) {
-        let FrameData::Decoder(locked) = frame.data else {
-            return;
-        };
+        match frame.data {
+            FrameData::Decoder(locked) => self.reuse(locked),
+            FrameData::Owned(data) => self.narrow = data,
+        }
+    }
+
+    fn reuse(&mut self, locked: LockedFrame) {
         let sample = locked.sample.clone();
         drop(locked);
         // As empty as a new one.
@@ -122,35 +132,84 @@ impl OutputBuffer {
             self.spare = Some(sample);
         }
     }
+
+    /// An NV12 copy of a P010 frame; its sample is free again.
+    fn narrow(&mut self, locked: LockedFrame, geometry: &Geometry) -> Vec<u8> {
+        let mut out = std::mem::take(&mut self.narrow);
+        out.clear();
+        let row = geometry.width.next_multiple_of(2) as usize;
+        let rows = geometry.height as usize + geometry.height.div_ceil(2) as usize;
+        out.reserve_exact(row * rows);
+        for line in locked.bytes().chunks(geometry.stride).take(rows) {
+            narrow_row(&line[..row * 2], &mut out);
+        }
+        self.reuse(locked);
+        out
+    }
 }
 
-/// The decoded frame in `sample`.
+/// Ten bits in the upper ones of sixteen, rounded to eight.
+fn narrow_row(line: &[u8], out: &mut Vec<u8>) {
+    let samples = line.as_chunks::<2>().0;
+    out.extend(
+        samples
+            .iter()
+            .map(|s| (u16::from_le_bytes(*s).saturating_add(128) >> 8) as u8),
+    );
+}
+
+/// The decoded frame in `sample`, one of `buffer`'s or the decoder's own.
 pub fn read_frame(
+    buffer: &mut OutputBuffer,
     sample: &IMFSample,
     geometry: &Geometry,
     pts: f64,
     dur: f64,
 ) -> Result<Nv12Frame, Error> {
     let locked = LockedFrame::new(sample)?;
-    let needed = geometry.stride * geometry.height as usize * 3 / 2;
+    let rows = geometry.height as usize + geometry.height.div_ceil(2) as usize;
+    let needed = geometry.stride * rows;
     if locked.len < needed {
         return Err(Error::Decode(format!(
-            "short NV12 frame: {} < {needed}",
+            "short frame: {} < {needed}",
             locked.len
         )));
     }
+    let (stride, data) = if geometry.deep {
+        let data = buffer.narrow(locked, geometry);
+        (geometry.width.next_multiple_of(2) as usize, data.into())
+    } else {
+        (geometry.stride, FrameData::Decoder(locked))
+    };
     Ok(Nv12Frame {
         width: geometry.width,
         height: geometry.height,
-        stride: geometry.stride,
+        stride,
         crop: geometry.crop,
-        data: FrameData::Decoder(locked),
+        data,
         pts,
         dur,
     })
 }
 
-/// Pick an NV12 output type and read its geometry.
+/// Threads of one decoder, enough for 1080p at 60 frames per second. By
+/// default it starts one per core and waits for all of them, which takes
+/// about twice as long on a busy machine.
+const WORKERS: u32 = 4;
+
+/// Have a decoder's threads share each frame instead of decoding several
+/// ahead: 30 MB instead of 79 (H.264) and 122 instead of 246 (HEVC) at 1080p,
+/// and still more than 60 frames per second.
+pub fn limit_memory(transform: &IMFTransform) {
+    // SAFETY: attribute writes on a valid transform.
+    if let Ok(attributes) = unsafe { transform.GetAttributes() } {
+        // An optimization: older decoders may refuse it.
+        let _ = unsafe { attributes.SetUINT32(&CODECAPI_AVDecNumWorkerThreads, WORKERS) };
+        let _ = unsafe { attributes.SetUINT32(&MF_LOW_LATENCY, 1) };
+    }
+}
+
+/// Pick an NV12 output type, or P010 if there is none, and read its geometry.
 pub fn select_output(
     transform: &IMFTransform,
     label: &str,
@@ -168,9 +227,12 @@ pub fn select_output(
             chosen = Some(candidate);
             break;
         }
+        if subtype == MFVideoFormat_P010 && chosen.is_none() {
+            chosen = Some(candidate);
+        }
     }
     let output = chosen
-        .ok_or_else(|| Error::Decode(format!("{label} decoder offers no NV12 output type")))?;
+        .ok_or_else(|| Error::Decode(format!("{label} decoder offers no usable output type")))?;
     // SAFETY: setting the output type to one the MFT just advertised.
     unsafe { transform.SetOutputType(0, &output, 0) }
         .map_err(|e| Error::Decode(format!("{label} SetOutputType: {e}")))?;
@@ -191,10 +253,12 @@ pub fn geometry_of(output: &IMFMediaType) -> Result<Geometry, Error> {
             "unusable frame size {width}x{height}"
         )));
     }
+    let deep =
+        unsafe { output.GetGUID(&MF_MT_SUBTYPE) }.is_ok_and(|format| format == MFVideoFormat_P010);
+    let row = width.next_multiple_of(2) as usize * if deep { 2 } else { 1 };
     let stride = unsafe { output.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
-        .map(|s| (s as i32).unsigned_abs() as usize)
-        .unwrap_or(width as usize);
-    let stride = stride.max(width as usize);
+        .map_or(0, |s| (s as i32).unsigned_abs() as usize)
+        .max(row);
 
     let mut crop = Crop {
         x: 0,
@@ -236,5 +300,103 @@ pub fn geometry_of(output: &IMFMediaType) -> Result<Geometry, Error> {
         height,
         stride,
         crop,
+        deep,
     })
+}
+
+/// A decoder's input sample.
+pub fn make_sample(data: &[u8], pts: i64, dur: i64) -> Result<IMFSample, Error> {
+    debug_assert!(!data.is_empty());
+    // SAFETY: Media Foundation buffer/sample creation on this thread.
+    let buffer = unsafe { MFCreateMemoryBuffer(data.len() as u32) }
+        .map_err(|e| Error::Decode(format!("MFCreateMemoryBuffer: {e}")))?;
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let mut max = 0u32;
+    // SAFETY: valid out-pointers; unlock below always runs.
+    unsafe { buffer.Lock(&mut ptr, Some(&mut max), None) }
+        .map_err(|e| Error::Decode(format!("media buffer lock: {e}")))?;
+    if ptr.is_null() || max < data.len() as u32 {
+        let _ = unsafe { buffer.Unlock() };
+        return Err(Error::Decode("decoder input buffer too small".to_owned()));
+    }
+    // SAFETY: `max` bytes are writable at `ptr`.
+    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
+    let _ = unsafe { buffer.Unlock() };
+    // SAFETY: length within the buffer.
+    unsafe { buffer.SetCurrentLength(data.len() as u32) }
+        .map_err(|e| Error::Decode(format!("SetCurrentLength: {e}")))?;
+    let sample =
+        unsafe { MFCreateSample() }.map_err(|e| Error::Decode(format!("MFCreateSample: {e}")))?;
+    // SAFETY: both interfaces valid.
+    unsafe {
+        sample
+            .AddBuffer(&buffer)
+            .map_err(|e| Error::Decode(format!("AddBuffer: {e}")))?;
+        sample
+            .SetSampleTime(pts)
+            .map_err(|e| Error::Decode(format!("SetSampleTime: {e}")))?;
+        if dur > 0 {
+            let _ = sample.SetSampleDuration(dur);
+        }
+    }
+    Ok(sample)
+}
+
+pub fn seconds_to_100ns(seconds: f64) -> i64 {
+    (seconds.max(0.0) * 10_000_000.0) as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ten_bits_round_to_eight() {
+        // 66 is half a step above: up.
+        let line: Vec<u8> = [64u16, 65, 66, 1023]
+            .iter()
+            .flat_map(|v| (v << 6).to_le_bytes())
+            .collect();
+        let mut out = Vec::new();
+        narrow_row(&line, &mut out);
+        assert_eq!(out, [16, 16, 17, 255]);
+    }
+
+    /// A 4x2 P010 picture with a padded stride becomes tight NV12, in the
+    /// memory of the frame before, and its sample is free again.
+    #[test]
+    fn a_deep_frame_becomes_nv12() {
+        let geometry = Geometry {
+            width: 4,
+            height: 2,
+            stride: 10,
+            crop: Crop {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 2,
+            },
+            deep: true,
+        };
+        let row = |base: u16| -> Vec<u8> {
+            let row = (0..5).map(|i| (base + i) << 8);
+            row.flat_map(u16::to_le_bytes).collect()
+        };
+        let bytes = [row(10), row(20), row(30)].concat();
+        let mut buffer = OutputBuffer::default();
+        let sample = make_sample(&bytes, 0, 0).expect("sample");
+        buffer.size = bytes.len() as u32;
+        let frame = read_frame(&mut buffer, &sample, &geometry, 0.0, 0.0).expect("frame");
+        assert_eq!(frame.stride, 4);
+        assert_eq!(
+            frame.data[..],
+            [10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33]
+        );
+        assert!(buffer.spare.is_some());
+        let memory = frame.data.as_ptr();
+        buffer.recycle(frame);
+        let sample = make_sample(&bytes, 0, 0).expect("sample");
+        let next = read_frame(&mut buffer, &sample, &geometry, 0.0, 0.0).expect("frame");
+        assert_eq!(next.data.as_ptr(), memory);
+    }
 }

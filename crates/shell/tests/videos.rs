@@ -20,6 +20,8 @@ use lumen_paint::Painter;
 /// quarter is green.
 const LATE: &[u8] = include_bytes!("../../media/tests/data/late-video.mp4");
 const WEBM: &[u8] = include_bytes!("../../media/tests/data/tiny-vp9-opus.webm");
+/// 4:2:2, which no decoder takes, with sound.
+const REFUSED: &[u8] = include_bytes!("../../media/tests/data/hevc-422-aac.mp4");
 const POSTER: &[u8] = include_bytes!("../../paint/tests/fixtures/red_8x8.jpg");
 
 struct Never;
@@ -47,6 +49,7 @@ impl Page {
             .with("https://v.test/", "text/html", html)
             .with("https://v.test/late.mp4", "video/mp4", LATE)
             .with("https://v.test/film.webm", "video/webm", WEBM)
+            .with("https://v.test/refused.mp4", "video/mp4", REFUSED)
             .with("https://v.test/poster.jpg", "image/jpeg", POSTER);
         let services = EngineServices {
             fetcher: Arc::new(fetcher),
@@ -294,4 +297,27 @@ fn muted_autoplay_plays_only_on_screen() {
     page.eval("films.top.play(); films.top.style.display = 'none'; 0");
     page.wait("hidden", |p| p.eval("films.top.offsetHeight") == "0");
     shows("top,below,script", "unmanaged and hidden", "top play");
+}
+
+#[test]
+fn a_poster_stays_over_a_film_that_does_not_decode() {
+    let page = Page::open("src=refused.mp4 poster=poster.jpg");
+    page.eval("globalThis.r = ''; v.play().catch(e => r = e.name); 0");
+    page.wait("refused", |p| p.eval("v.error && v.error.code") == "4");
+    page.wait("rejected", |p| p.eval("r").contains("NotSupportedError"));
+    page.wait("the poster", Page::poster);
+    assert_eq!(page.eval("v.readyState + v.videoWidth"), "0");
+
+    // Another source is taken instead.
+    page.eval(
+        "v.removeAttribute('src');
+         for (const src of ['refused.mp4', 'late.mp4']) {
+           const s = document.createElement('source');
+           s.src = src;
+           v.append(s);
+         }
+         v.loop = true; v.load(); v.play(); 0",
+    );
+    page.wait("the film", Page::film);
+    assert!(page.eval("v.currentSrc").contains("late.mp4"));
 }

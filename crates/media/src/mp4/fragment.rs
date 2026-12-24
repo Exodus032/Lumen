@@ -172,15 +172,18 @@ impl SegmentParser {
                     let tracks: Vec<FragTrack> = movie
                         .tracks
                         .iter()
-                        .map(|t| FragTrack {
-                            id: t.id,
-                            kind: t.kind,
-                            timescale: t.timescale.max(1),
-                            codec: t.codec.clone(),
-                            width: t.width,
-                            height: t.height,
-                            trex: t.trex,
-                            edit_start: t.edit_start,
+                        .map(|t| {
+                            let (width, height) = t.display_size();
+                            FragTrack {
+                                id: t.id,
+                                kind: t.kind,
+                                timescale: t.timescale.max(1),
+                                codec: t.codec.clone(),
+                                width,
+                                height,
+                                trex: t.trex,
+                                edit_start: t.edit_start,
+                            }
                         })
                         .collect();
                     let init = Init { tracks };
