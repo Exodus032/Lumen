@@ -963,6 +963,7 @@ pub(crate) fn worker_main_with(
         let built = (|| {
             let n = install_worker(&ctx, &shared)?;
             n.set("primordials", natives::primordials(&ctx)?)?;
+            n.set("markLink", natives::mark_link(&ctx)?)?;
             ctx.globals().set("__lumenWorker", n)?;
             let mut opts = EvalOptions::default();
             opts.filename = Some("lumen:worker".to_owned());

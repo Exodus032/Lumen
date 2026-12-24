@@ -1662,6 +1662,14 @@ pub(crate) fn sync_policies(ctx: &Ctx<'_>, s: &Shared) {
     }
 }
 
+/// `markLink(object)`: see [`crate::realm::mark_link`]; returns the object.
+pub(crate) fn mark_link<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
+    Function::new(ctx.clone(), |object: Value<'js>| {
+        crate::realm::mark_link(&object);
+        object
+    })
+}
+
 /// Build the native object. Its members are installed by [`fill`] on first
 /// use: an empty context (no script, no chunk loaded) pays one function and
 /// one trampoline instead of every native function in the JS heap.
@@ -1705,6 +1713,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             crate::realm::mark_late_own(&object, late)
         })?,
     )?;
+    n.set("markLink", mark_link(ctx)?)?;
     n.set(
         "fixInterface",
         Function::new(

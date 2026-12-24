@@ -1222,6 +1222,8 @@ struct JSObject {
     uint8_t is_muted : 1; /* Lumen patch: an error of a muted script */
     uint8_t is_adopted : 1; /* Lumen patch: JS_MarkAdopted() */
     uint8_t has_late_own : 1; /* Lumen patch: JS_MarkLateOwn() */
+    uint8_t is_link : 1; /* Lumen patch: JS_MarkLink() of a proxy */
+    uint8_t has_fixed_proto : 1; /* Lumen patch: JS_MarkLink() of another object */
     uint16_t class_id; /* see JS_CLASS_x */
     /* byte offsets: 16/24 */
     JSShape *shape; /* prototype and property names + flag */
@@ -6554,6 +6556,8 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     p->is_muted = 0;
     p->is_adopted = 0;
     p->has_late_own = 0;
+    p->is_link = 0;
+    p->has_fixed_proto = 0;
     p->is_prototype = 0;
     p->first_weak_ref = NULL;
     p->u.opaque = NULL;
@@ -9454,12 +9458,27 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
     }
 }
 
+/* Lumen patch: helper proxies of the browser in prototype chains (links).
+   Lookups go through them; as prototypes script sees what they stand for,
+   their target. */
+static bool lumen_called_by_platform(JSContext *ctx);
+static no_inline int lumen_ask_late_own(JSContext *ctx, JSObject *p, JSAtom prop,
+                                        bool enumerable);
+
+static JSObject *lumen_shown_proto(JSObject *p)
+{
+    while (unlikely(p && p->is_link))
+        p = JS_VALUE_GET_OBJ(p->u.proxy_data->target);
+    return p;
+}
+
 /* return -1 (exception) or true/false */
 static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
                                    JSValueConst proto_val, bool throw_flag)
 {
     JSObject *proto, *p, *p1;
     JSShape *sh;
+    bool relink;
 
     if (throw_flag) {
         if (JS_VALUE_GET_TAG(obj) == JS_TAG_NULL ||
@@ -9489,9 +9508,34 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
     sh = p->shape;
     if (sh->proto == proto)
         return true;
+    relink = sh->proto && sh->proto->is_link && !lumen_called_by_platform(ctx);
+    if (relink && lumen_shown_proto(sh->proto) == proto)
+        return true;
     if (p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT])) {
         if (throw_flag) {
-            JS_ThrowTypeError(ctx, "'Immutable prototype object \'Object.prototype\' cannot have their prototype set'");
+            JS_ThrowTypeError(ctx, "Immutable prototype object 'Object.prototype' cannot have their prototype set");
+            return -1;
+        }
+        return false;
+    }
+    if (unlikely(p->has_fixed_proto)) {
+        if (throw_flag) {
+            char buf[ATOM_GET_STR_BUF_SIZE];
+            const char *name = "Object";
+            JSValue ctor = JS_GetProperty(ctx, obj, JS_ATOM_constructor), v = JS_UNDEFINED;
+            if (JS_IsException(ctor) ||
+                (JS_IsObject(ctor) && JS_IsException(v = JS_GetProperty(ctx, ctor, JS_ATOM_name)))) {
+                JS_FreeValue(ctx, ctor);
+                return -1;
+            }
+            if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING) {
+                JSAtom atom = JS_ValueToAtom(ctx, v);
+                name = JS_AtomGetStr(ctx, buf, sizeof(buf), atom);
+                JS_FreeAtom(ctx, atom);
+            }
+            JS_ThrowTypeError(ctx, "Immutable prototype object '#<%s>' cannot have their prototype set", name);
+            JS_FreeValue(ctx, v);
+            JS_FreeValue(ctx, ctor);
             return -1;
         }
         return false;
@@ -9517,9 +9561,18 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
                 }
             }
             /* Note: for Proxy objects, proto is NULL */
-            p1 = p1->shape->proto;
+            p1 = p1->is_link ? lumen_shown_proto(p1) : p1->shape->proto;
         } while (p1 != NULL);
-        js_dup(proto_val);
+        if (relink) {
+            /* The link stays, in front of the new prototype. */
+            JSValue link = JS_NewProxy(ctx, proto_val, sh->proto->u.proxy_data->handler);
+            if (JS_IsException(link))
+                return -1;
+            proto = JS_VALUE_GET_OBJ(link);
+            proto->is_link = 1;
+        } else {
+            js_dup(proto_val);
+        }
     }
 
     if (js_shape_prepare_update(ctx, p, NULL))
@@ -9585,10 +9638,12 @@ JSValue JS_GetPrototype(JSContext *ctx, JSValueConst obj)
     if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT) {
         JSObject *p;
         p = JS_VALUE_GET_OBJ(obj);
-        if (unlikely(p->class_id == JS_CLASS_PROXY)) {
+        if (unlikely(p->class_id == JS_CLASS_PROXY && !p->is_link)) {
             val = js_proxy_getPrototypeOf(ctx, obj);
         } else {
-            p = p->shape->proto;
+            p = p->is_link ? lumen_shown_proto(p) : p->shape->proto;
+            if (unlikely(p && p->is_link) && !lumen_called_by_platform(ctx))
+                p = lumen_shown_proto(p);
             if (!p)
                 val = JS_NULL;
             else
@@ -9646,7 +9701,7 @@ static int JS_OrdinaryIsInstanceOf(JSContext *ctx, JSValueConst val,
     proto = JS_VALUE_GET_OBJ(obj_proto);
     p = JS_VALUE_GET_OBJ(val);
     for(;;) {
-        proto1 = p->shape->proto;
+        proto1 = p->is_link ? lumen_shown_proto((JSObject *)p) : p->shape->proto;
         if (!proto1) {
             /* slow case if proxy in the prototype chain */
             if (unlikely(p->class_id == JS_CLASS_PROXY)) {
@@ -17665,7 +17720,10 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
        prototype chain */
     obj1 = js_dup(obj);
     for(;;) {
-        if (JS_GetOwnPropertyNamesInternal(ctx, &tab_atom, &tab_atom_count,
+        p = JS_VALUE_GET_OBJ(obj1);
+        if ((unlikely(p->has_late_own) &&
+             lumen_ask_late_own(ctx, p, JS_ATOM_NULL, true)) ||
+            JS_GetOwnPropertyNamesInternal(ctx, &tab_atom, &tab_atom_count,
                                            JS_VALUE_GET_OBJ(obj1),
                                            JS_GPN_STRING_MASK | JS_GPN_SET_ENUM)) {
             JS_FreeValue(ctx, obj1);
@@ -19018,10 +19076,10 @@ static bool lumen_called_by_platform(JSContext *ctx)
 }
 
 /* Lumen patch: objects whose own properties are defined when needed. Lookups
-   that miss reach a proxy further up the prototype chain; reflection on the
-   object itself asks its realm's hook `(object, name, undefined for all,
-   false for the enumerable ones or null for its prototype)`, which
-   defines them and returns true (false: not an object of that realm). */
+   that miss reach a link further up the prototype chain; reflection on the
+   object itself asks its realm's hook `(object, name, undefined for all or
+   false for the enumerable ones)`, which defines them and returns true
+   (false: not an object of that realm). */
 JS_EXTERN void JS_SetLateOwnHook(JSContext *ctx, JSValueConst hook);
 void JS_SetLateOwnHook(JSContext *ctx, JSValueConst hook)
 {
@@ -19033,6 +19091,20 @@ void JS_MarkLateOwn(JSValueConst obj, bool late)
 {
     if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)
         JS_VALUE_GET_OBJ(obj)->has_late_own = late;
+}
+
+/* Lumen patch: a proxy becomes a link (see lumen_shown_proto()), another
+   object keeps its prototype for good, as the window does. */
+JS_EXTERN void JS_MarkLink(JSValueConst obj);
+void JS_MarkLink(JSValueConst obj)
+{
+    if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT) {
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        if (p->class_id == JS_CLASS_PROXY)
+            p->is_link = 1;
+        else
+            p->has_fixed_proto = 1;
+    }
 }
 
 /* Lumen patch: gives the members of an interface written with class syntax
@@ -19078,7 +19150,7 @@ int JS_FixInterface(JSContext *ctx, JSValueConst obj, bool is_ctor, bool lock)
 }
 
 static no_inline int lumen_ask_late_own(JSContext *ctx, JSObject *p, JSAtom prop,
-                                        int proto)
+                                        bool enumerable)
 {
     JSValue key = JS_UNDEFINED, ret;
     JSValueConst args[2];
@@ -19096,12 +19168,9 @@ static no_inline int lumen_ask_late_own(JSContext *ctx, JSObject *p, JSAtom prop
                     (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET))
             return 0;
     }
-    /* (Script's `x.__proto__` arrives through the proxy's trap: 2.) */
-    if (proto < 2 && lumen_called_by_platform(ctx))
+    if (lumen_called_by_platform(ctx))
         return 0;
-    if (proto > 0)
-        key = JS_NULL;
-    else if (proto < 0)
+    if (enumerable)
         key = JS_FALSE;
     if (prop != JS_ATOM_NULL) {
         key = JS_AtomToString(ctx, prop);
@@ -19146,7 +19215,7 @@ static force_inline int js_late_own(JSContext *ctx, JSValueConst obj, JSAtom pro
     if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT ||
         likely(!JS_VALUE_GET_OBJ(obj)->has_late_own))
         return 0;
-    return lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(obj), prop, 0);
+    return lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(obj), prop, false);
 }
 
 /* The same before listing the enumerable properties of `obj` or adding some. */
@@ -19155,7 +19224,7 @@ static force_inline int js_late_own_enumerable(JSContext *ctx, JSValueConst obj)
     if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT ||
         likely(!JS_VALUE_GET_OBJ(obj)->has_late_own))
         return 0;
-    return lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(obj), JS_ATOM_NULL, -1);
+    return lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(obj), JS_ATOM_NULL, true);
 }
 
 static JSContext *lumen_find_realm(JSRuntime *rt, int32_t id)
@@ -42845,10 +42914,6 @@ static JSValue js_object_getPrototypeOf(JSContext *ctx, JSValueConst this_val,
             JS_VALUE_GET_TAG(val) == JS_TAG_UNDEFINED)
             return JS_ThrowTypeErrorNotAnObject(ctx);
     }
-    if (JS_VALUE_GET_TAG(val) == JS_TAG_OBJECT &&
-        unlikely(JS_VALUE_GET_OBJ(val)->has_late_own) &&
-        lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(val), JS_ATOM_NULL, 1))
-        return JS_EXCEPTION;
     return JS_GetPrototype(ctx, val);
 }
 
@@ -43707,11 +43772,13 @@ static JSValue js_object_get___proto__(JSContext *ctx, JSValueConst this_val)
     val = JS_ToObject(ctx, this_val);
     if (JS_IsException(val))
         return val;
-    if (JS_VALUE_GET_OBJ(val)->has_late_own &&
-        lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(val), JS_ATOM_NULL, 2))
-        ret = JS_EXCEPTION;
-    else
-        ret = JS_GetPrototype(ctx, val);
+    ret = JS_GetPrototype(ctx, val);
+    /* (Lumen patch: the getter may be called by a link's trap.) */
+    if (JS_VALUE_GET_TAG(ret) == JS_TAG_OBJECT && unlikely(JS_VALUE_GET_OBJ(ret)->is_link)) {
+        JSValue shown = js_dup(JS_MKPTR(JS_TAG_OBJECT, lumen_shown_proto(JS_VALUE_GET_OBJ(ret))));
+        JS_FreeValue(ctx, ret);
+        ret = shown;
+    }
     JS_FreeValue(ctx, val);
     return ret;
 }
