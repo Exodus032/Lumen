@@ -20341,6 +20341,14 @@ void JS_MarkLateOwn(JSValueConst obj, bool late)
         JS_VALUE_GET_OBJ(obj)->has_late_own = late;
 }
 
+/* Lumen patch: the bytes the heap holds, without JS_ComputeMemoryUsage()'s
+   walk of it. */
+JS_EXTERN size_t JS_GetHeapSize(JSContext *ctx);
+size_t JS_GetHeapSize(JSContext *ctx)
+{
+    return ctx->rt->malloc_state.malloc_size;
+}
+
 /* Lumen patch: a proxy becomes a link (see lumen_shown_proto()), another
    object keeps its prototype for good, as the window does. */
 JS_EXTERN void JS_MarkLink(JSValueConst obj);
@@ -44733,7 +44741,8 @@ static __exception int JS_ObjectDefineProperties(JSContext *ctx,
     if (JS_IsException(props))
         return -1;
     p = JS_VALUE_GET_OBJ(props);
-    if (JS_GetOwnPropertyNamesInternal(ctx, &atoms, &len, p, JS_GPN_ENUM_ONLY | JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK) < 0)
+    if (JS_GetOwnPropertyNamesInternal(ctx, &atoms, &len, p, JS_GPN_ENUM_ONLY | JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK |
+                                       (lumen_called_by_platform(ctx) ? JS_GPN_PRIVATE_MASK : 0)) < 0)
         goto exception;
     // XXX: ECMA specifies that all descriptions should be validated before
     //      modifying the object. This would require allocating an array

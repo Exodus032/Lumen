@@ -3387,6 +3387,8 @@ I.ownerOf = (node, id) => {
 I.liteDocument = liteDocument;
 // CSSOM and timeline of the document (`wc` chunk).
 getters(Document.prototype, {
+  // (Lumen prerenders no pages.)
+  prerendering() { return false; },
   styleSheets() { return wc().styleSheets(this); },
   adoptedStyleSheets: [function () { return wc().adopted(this); }, function (v) { wc().setAdopted(this, v); }],
   timeline() { return wc().timeline; },
@@ -7486,8 +7488,8 @@ const performanceMembers = {
   get navigation() { return perfNavigation; },
   get eventCounts() { return I.eventTiming.counts; },
   get interactionCount() { return I.eventTiming.interactions; },
-  // Chrome's non-standard `MemoryInfo` (a heap well under its limit).
-  get memory() { return perfMemory; },
+  // Chrome's non-standard `MemoryInfo`: the heap now.
+  get memory() { return Object.create(memoryInfo.prototype, { [KEY]: { value: N.heap() } }); },
   toJSON() { return { timeOrigin: this.timeOrigin }; },
 };
 class PerformanceNavigation { constructor() { illegal(); } }
@@ -7499,7 +7501,16 @@ for (const [k, v] of [['TYPE_NAVIGATE', 0], ['TYPE_RELOAD', 1], ['TYPE_BACK_FORW
 }
 Object.defineProperty(PerformanceNavigation.prototype, Symbol.toStringTag, { value: 'PerformanceNavigation', configurable: true });
 const perfNavigation = Object.create(PerformanceNavigation.prototype);
-const perfMemory = { jsHeapSizeLimit: 4294967296, totalJSHeapSize: 33554432, usedJSHeapSize: 25165824 };
+// (Rounded, as Chrome does, so that the size of one object cannot be told;
+// the engine takes from the system what it uses.)
+const heapUsed = v => Math.min(Math.ceil(v[KEY][1] / 100000) * 100000, v[KEY][0]);
+const memoryInfo = { MemoryInfo: class { constructor() { illegal(); } } }.MemoryInfo;
+getters(memoryInfo.prototype, {
+  totalJSHeapSize() { return heapUsed(this); },
+  usedJSHeapSize() { return heapUsed(this); },
+  jsHeapSizeLimit() { return this[KEY][0]; },
+});
+Object.defineProperty(memoryInfo.prototype, Symbol.toStringTag, { value: 'MemoryInfo', configurable: true });
 for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(performanceMembers))) {
   Object.defineProperty(Performance.prototype, k, Object.assign(d, { enumerable: true }));
 }

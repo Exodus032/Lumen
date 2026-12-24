@@ -3691,6 +3691,11 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         device_memory()
     });
     def!("userAgent", |sh| sh.user_agent());
+    // `performance.memory`: the heap limit and what the heap holds.
+    def!("heap", |sh, ctx: Ctx<'js>| vec![
+        sh.limits.memory_limit as f64,
+        crate::realm::heap_size(&ctx) as f64,
+    ]);
     // `navigator.doNotTrack` (bit 1), `globalPrivacyControl` (bit 2) and
     // `pdfViewerEnabled` (bit 3), read once per document from the engine
     // preferences.
