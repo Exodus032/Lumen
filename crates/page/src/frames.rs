@@ -341,6 +341,14 @@ impl FrameBridge {
         self.entries.borrow_mut().push(entry);
     }
 
+    /// Forget the frame of `element`; whether there was one.
+    pub fn remove_entry(&self, element: NodeId) -> bool {
+        let mut entries = self.entries.borrow_mut();
+        let before = entries.len();
+        entries.retain(|(info, _, _)| info.element != element);
+        entries.len() != before
+    }
+
     pub fn list(&self) -> Vec<lumen_common::script::FrameInfo> {
         self.entries
             .borrow()
@@ -571,7 +579,13 @@ impl Engine {
         // here when their element is gone or its request changed).
         let mut started = std::mem::take(&mut state.borrow_mut().started_frames);
         let child_realms = state.borrow().child_realms.clone();
-        let mut old: Vec<FrameSlot> = std::mem::take(&mut self.frames);
+        // (An element inserted again has a new frame.)
+        let moved = std::mem::take(&mut state.borrow_mut().moved_frames);
+        let discarded = std::mem::take(&mut state.borrow_mut().discarded_frames);
+        let (mut old, gone): (Vec<FrameSlot>, Vec<FrameSlot>) = std::mem::take(&mut self.frames)
+            .into_iter()
+            .partition(|s| !moved.contains(&s.element));
+        drop((gone, discarded));
         let mut kept: Vec<FrameSlot> = Vec::with_capacity(specs.len());
         let mut started_or_removed = false;
         for (element, spec, rect) in specs {
@@ -1821,10 +1835,23 @@ pub(crate) fn install_frame_starter(
         color_scheme,
         place,
     } = env;
-    let starter: Rc<dyn Fn(NodeId) -> bool> = Rc::new(move |element| {
+    let starter: Rc<dyn Fn(NodeId, bool) -> bool> = Rc::new(move |element, inserted| {
         let Some(state) = weak.upgrade() else {
             return false;
         };
+        if inserted {
+            let mut st = state.borrow_mut();
+            let st = &mut *st;
+            let listed = st.frame_bridge.remove_entry(element);
+            match st.started_frames.iter().position(|s| s.element == element) {
+                Some(i) => st.discarded_frames.push(st.started_frames.swap_remove(i)),
+                None if listed => st.moved_frames.push(element),
+                None => {}
+            }
+            if listed {
+                realms.remove(element);
+            }
+        }
         let (spec, client, security) = {
             let st = state.borrow();
             let known = st.frame_bridge.list().iter().any(|f| f.element == element)

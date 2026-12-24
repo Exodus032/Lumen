@@ -3706,7 +3706,7 @@ JSAtom JS_DupAtom(JSContext *ctx, JSAtom v)
 /* Lumen patch: symbols the browser's own scripts make are private: the state
    they key is on no list of properties. Those that realms share are
    registered with names of this form. */
-static bool lumen_platform_name(const JSString *p)
+static bool lumen_platform_name(JSString *p)
 {
     return p->len > 6 && !p->is_wide_char && !memcmp(str8(p), "lumen.", 6);
 }

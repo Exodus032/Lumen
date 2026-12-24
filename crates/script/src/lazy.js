@@ -2438,12 +2438,12 @@ getters(Element.prototype, {
     return s ? Math.round(s[3]) : Math.max(clientSize(this, 4, 'top', 'bottom'), N.overflowSize(this[ID])[1] || 0);
   },
   clientWidth() {
-    if (this === document.documentElement) return N.viewport()[0];
+    if (this === document.documentElement) return I.frameHidden() ? 0 : N.viewport()[0];
     const s = scrollInfoOf(this);
     return s ? Math.round(s[4]) : clientSize(this, 3, 'left', 'right', true);
   },
   clientHeight() {
-    if (this === document.documentElement) return N.viewport()[1];
+    if (this === document.documentElement) return I.frameHidden() ? 0 : N.viewport()[1];
     const s = scrollInfoOf(this);
     return s ? Math.round(s[5]) : clientSize(this, 4, 'top', 'bottom', true);
   },
