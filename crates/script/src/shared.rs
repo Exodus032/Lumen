@@ -1223,6 +1223,12 @@ impl Shared {
         }
     }
 
+    /// The autoplay policy: the user did something here, or in the document
+    /// of this site before.
+    pub fn may_play_sound(&self) -> bool {
+        self.sticky_activation.get() || self.host.borrow().activated_before()
+    }
+
     /// Recycle the detached subtree at `top` (shadow trees and template
     /// contents included; a template's content goes with it) unless
     /// a node inside has a wrapper or is the running script.

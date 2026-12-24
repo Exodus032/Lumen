@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use lumen_common::fakes::{ChannelSink, MapFetcher, NoMedia};
+use lumen_common::fakes::{ChannelSink, MapFetcher};
 use lumen_common::msg::{
     EngineCommand, EngineEvent, InputEvent, LoadKind, Modifiers, MouseButton, TabId, TabSpawner,
 };
@@ -73,7 +73,7 @@ impl Tab {
             display: Arc::new(lumen_paint::Painter::new()),
             images: Arc::new(lumen_paint::ImageCodec::new()),
             script: Some(Arc::new(lumen_script::ScriptEngine::new())),
-            media: Arc::new(NoMedia),
+            media: Arc::new(lumen_media::MediaEngine::new()),
             canvas: Arc::new(lumen_paint::PaintCanvas::new()),
             visited: Arc::new(Never),
             prefs: Arc::default(),
@@ -579,4 +579,41 @@ fn a_module_runs_once() {
     let loads = tab.log.iter().filter(|l| *l == "load element.js").count();
     assert_eq!(loads, 2, "{:?}", tab.log);
     assert!(!tab.saw("code"), "{:?}", tab.log);
+}
+
+/// Sound may start by itself on a page the user came to from one of the same
+/// site they used (YouTube's consent dialog reloads the page).
+#[test]
+fn a_site_in_use_may_go_on_playing_sound() {
+    const NEXT: &str = "<body><video></video><script>
+        const video = document.querySelector('video');
+        const say = what => console.log([document.title, what, navigator.userActivation.hasBeenActive].join(' '));
+        video.src = URL.createObjectURL(new MediaSource());
+        video.onplay = () => say('play');
+        video.play().catch(e => say(e.name))</script>";
+    for (click, error) in [(true, "play"), (false, "NotAllowedError")] {
+        let next = format!("<title>next</title>{NEXT}");
+        let other = NEXT.replace("<body>", "<title>other</title><body>");
+        let mut tab = Tab::open(
+            &[
+                (
+                    "",
+                    "text/html",
+                    "<body style='height:300px'><script>onclick = () => console.log('clicked')</script>",
+                ),
+                ("next", "text/html", &next),
+                ("other", "text/html", &other),
+            ],
+            &[],
+        );
+        tab.until("loaded");
+        if click {
+            tab.click();
+            tab.until("clicked");
+        }
+        tab.navigate("next");
+        tab.until(&format!("next {error} false"));
+        tab.navigate("other");
+        tab.until(&format!("other {error} false"));
+    }
 }

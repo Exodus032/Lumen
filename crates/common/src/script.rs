@@ -752,6 +752,12 @@ pub trait ScriptHost {
         let _ = name;
     }
 
+    /// The user acted in the document before this one, of the same site:
+    /// media may play as if they had in this one.
+    fn activated_before(&self) -> bool {
+        false
+    }
+
     /// A thread-safe closure that wakes the tab thread's event loop (an
     /// engine command). Worker and network helper threads call it after
     /// queueing an event, so idle pages need no polling. `None` in hosts

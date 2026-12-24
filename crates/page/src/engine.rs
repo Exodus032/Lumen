@@ -455,6 +455,8 @@ pub(crate) struct Engine {
     /// seconds per full collection; QuickJS's own threshold still runs).
     gc_cost: Duration,
     pub last_raf: Option<Instant>,
+    /// For the next document: [`DocState::activated_before`].
+    pub activated_before: bool,
     /// What [`Engine::watch_canvases`] last looked at: the last frame, the
     /// scroll position, whether the tab was visible, the canvases.
     canvases_seen: Option<(Option<Instant>, Point, bool, usize)>,
@@ -597,6 +599,7 @@ impl Engine {
             last_input: None,
             gc_cost: Duration::ZERO,
             last_raf: None,
+            activated_before: false,
             canvases_seen: None,
             scroll_pending: false,
             time_origin: Instant::now(),
@@ -941,7 +944,8 @@ impl Engine {
 
     /// Install a freshly styled document (dropping the previous one and its
     /// script context).
-    pub fn install(&mut self, state: DocState, marks: Arc<Mutex<FragmentMarks>>) {
+    pub fn install(&mut self, mut state: DocState, marks: Arc<Mutex<FragmentMarks>>) {
+        state.activated_before = std::mem::take(&mut self.activated_before);
         self.last_list = None;
         self.gc_at = None;
         self.gc_cost = Duration::ZERO;

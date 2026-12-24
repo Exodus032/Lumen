@@ -84,7 +84,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         sh.services.media.is_type_supported(&mime)
     });
     def!("activated", |sh| -> bool {
-        sh.sticky_activation.get() || crate::mstream::capturing(&sh)
+        sh.may_play_sound() || crate::mstream::capturing(&sh)
     });
     // Collect cycles now: finished elements hold players.
     def!("collect", |sh, ctx: Ctx<'js>| -> () {

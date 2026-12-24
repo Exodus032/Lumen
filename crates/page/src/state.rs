@@ -419,6 +419,8 @@ pub(crate) struct DocState {
     pub(crate) early_openings: Vec<crate::targets::Opening>,
     /// The user clicked or typed in this document at some time.
     pub(crate) user_activated: bool,
+    /// [`ScriptHost::activated_before`].
+    pub(crate) activated_before: bool,
     /// The declared refresh (`<meta http-equiv=refresh>`, `Refresh` header)
     /// still to come; taken when due or canceled.
     pub refresh: Option<crate::refresh::Refresh>,
@@ -653,6 +655,7 @@ impl DocState {
             written_scripts: HashSet::new(),
             early_openings: Vec::new(),
             user_activated: false,
+            activated_before: false,
             refresh: None,
             refresh_declared: false,
             completely_loaded: false,
@@ -3882,6 +3885,10 @@ impl ScriptHost for DocState {
 
     fn set_window_name(&mut self, name: &str) {
         self.place.set_name(name);
+    }
+
+    fn activated_before(&self) -> bool {
+        self.activated_before
     }
 
     fn dialog(&mut self, request: DialogRequest) -> DialogReply {

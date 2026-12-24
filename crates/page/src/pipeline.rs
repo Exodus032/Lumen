@@ -882,6 +882,10 @@ impl Engine {
         if popup_open {
             self.emit(EngineEvent::SelectPopup(None));
         }
+        self.activated_before = self.state().is_some_and(|state| {
+            let st = state.borrow();
+            (st.user_activated || st.activated_before) && site::same_site(&st.doc.origin(), origin)
+        });
         self.content = crate::engine::Content::Blank;
         self.text_suppressed = false;
         self.frame_dirty = false;

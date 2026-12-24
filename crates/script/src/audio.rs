@@ -263,7 +263,7 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
     });
     def!("activated", ctx, |h, sh| -> bool {
         let _ = h;
-        sh.sticky_activation.get()
+        sh.may_play_sound()
     });
     def!("deviceRate", ctx, |h, sh| -> f64 {
         let _ = sh;
@@ -1125,14 +1125,22 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
         true
     });
     // `MediaStreamAudioSourceNode`: play track `track`.
-    def!("setStreamSource", ctx, |h, sh, id: u32, node: u32, track: u32| {
-        if let Some(track) = crate::mstream::track(&sh, track) {
-            let tap = Some(AudioTap::live(&track));
-            h.send(id, AudioCommand::SetTap { node, tap });
+    def!(
+        "setStreamSource",
+        ctx,
+        |h, sh, id: u32, node: u32, track: u32| {
+            if let Some(track) = crate::mstream::track(&sh, track) {
+                let tap = Some(AudioTap::live(&track));
+                h.send(id, AudioCommand::SetTap { node, tap });
+            }
         }
-    });
+    );
     // `MediaStreamAudioDestinationNode`: the id of its track.
-    def!("streamDestination", ctx, |h, sh, id: u32, node: u32| -> u32 {
+    def!("streamDestination", ctx, |h,
+                                    sh,
+                                    id: u32,
+                                    node: u32|
+     -> u32 {
         let source = TrackSource::new(TrackKind::Audio, || {});
         let track = Track::new(&source);
         h.send(id, AudioCommand::SetTrackSource { node, source });
