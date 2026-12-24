@@ -750,17 +750,35 @@ fn registrations_show_and_list_notifications() {
     f.run(
         "navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then(r => { globalThis.reg = r; });",
     );
-    assert!(wait_until(&mut f, Duration::from_secs(10), "typeof reg", "object"));
+    assert!(wait_until(
+        &mut f,
+        Duration::from_secs(10),
+        "typeof reg",
+        "object"
+    ));
     f.run("globalThis.out = []; globalThis.keep = p => p.then(v => out.push(String(v)), e => out.push(e.name + ': ' + e.message)); keep(reg.showNotification()); keep(reg.showNotification('a'));");
     let what = "TypeError: Failed to execute 'showNotification' on 'ServiceWorkerRegistration': ";
     assert_eq!(
         f.eval("out.join('|')"),
-        format!("{what}1 argument required, but only 0 present.|{what}No notification permission has been granted for this origin.")
+        format!(
+            "{what}1 argument required, but only 0 present.|{what}No notification permission has been granted for this origin."
+        )
     );
-    store.answer("https://example.com", &[PermissionName::Notifications], Answer::Allow, 0);
+    store.answer(
+        "https://example.com",
+        &[PermissionName::Notifications],
+        Answer::Allow,
+        0,
+    );
     f.run("out.length = 0; (async () => { await reg.showNotification('a', { tag: 't', body: 'b', actions: [{ action: 'x', title: 'X' }] }); await reg.showNotification('c', { tag: 't' }); await reg.showNotification('d'); \
            const all = await reg.getNotifications(), [n] = await reg.getNotifications({ tag: 't' }); out.push(all.length, n.title, n instanceof Notification); n.close(); out.push((await reg.getNotifications()).length); })();");
     assert_eq!(f.eval("out.join()"), "2,c,true,1");
-    let shown = f.host.borrow().events.iter().filter(|e| matches!(e, EngineEvent::Notification(NotificationAction::Show(_)))).count();
+    let shown = f
+        .host
+        .borrow()
+        .events
+        .iter()
+        .filter(|e| matches!(e, EngineEvent::Notification(NotificationAction::Show(_))))
+        .count();
     assert_eq!(shown, 3);
 }

@@ -101,8 +101,9 @@ use cssparser::Parser;
 use lumen_common::dom::{ChangeLog, Document, NodeId};
 use lumen_common::style::DrivenAnimation;
 use lumen_common::style::{
-    Color, ColorOrigin, ColorScheme, ComputedStyle, CssDecl, FontFace, MediaContext, MotionControl, MotionTarget, PageStyle,
-    ScriptAnimation, StyleDamage, StyleEngine, StyleInput, StyleMap, StyleOrigin, Stylesheet,
+    Color, ColorOrigin, ColorScheme, ComputedStyle, CssDecl, FontFace, MediaContext, MotionControl,
+    MotionTarget, PageStyle, ScriptAnimation, StyleDamage, StyleEngine, StyleInput, StyleMap,
+    StyleOrigin, Stylesheet,
 };
 use lumen_common::{Error, Result, Url};
 
@@ -421,9 +422,7 @@ impl StyleEngine for CssEngine {
     }
 
     fn parse_color(&self, text: &str, current: Color) -> Option<(Color, Option<ColorOrigin>)> {
-        let spec = Parser::new(text)
-            .parse_entirely(values::parse_color)
-            .ok()?;
+        let spec = Parser::new(text).parse_entirely(values::parse_color).ok()?;
         // (It is for properties of elements only.)
         if matches!(spec, values::ColorSpec::LightDark(..)) {
             return None;

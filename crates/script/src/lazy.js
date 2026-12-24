@@ -6222,9 +6222,9 @@ const capabilityInfo = ([source, parts]) => {
   const plays = p => {
     // (High dynamic range is not converted to the screen's.)
     if (p.hdrMetadataType !== undefined || ['pq', 'hlg'].includes(p.transferFunction)) return false;
-    const sized = p.kind === 'video' ? `${p.contentType}; width=${p.width}; height=${p.height}; framerate=${p.framerate}` : p.contentType;
-    if (I.M.isTypeSupported(sized)) return true;
-    return source === 'file' && !I.M.isTypeSupported(p.contentType) && I.M.canPlayType(p.contentType) !== '';
+    // (Files play in any size, scaled down.)
+    if (source === 'file') return I.M.canPlayType(p.contentType) !== '';
+    return I.M.isTypeSupported(p.kind === 'video' ? `${p.contentType}; width=${p.width}; height=${p.height}; framerate=${p.framerate}` : p.contentType);
   };
   const supported = parts.every(p => (source === 'webrtc' ? received(p.kind, p.contentType) : names(p.kind, p.contentType) && plays(p)));
   const powerEfficient = supported && source !== 'webrtc' && parts.every(p => I.M.powerEfficient(p.contentType));
@@ -14694,34 +14694,8 @@ const SHAPES = [
   'ScreenOrientation.prototype.lock:1 Selection.prototype.modify:0 SpeechSynthesisErrorEvent:2 SpeechSynthesisEvent:2',
   'SpeechSynthesisUtterance:0 StorageEvent.prototype.initStorageEvent:1 StylePropertyMap:0 StylePropertyMapReadOnly.prototype.forEach:1',
   'StylePropertyMapReadOnly:0 TaskPriorityChangeEvent:2 TextEvent.prototype.initTextEvent:1 TextEvent:0 TextTrack:0 TextTrackList:0',
-  'UIEvent.prototype.initUIEvent:1 ViewTransitionTypeSet.prototype.forEach:1 WebGL2RenderingContext.prototype.bufferData:3',
-  'WebGL2RenderingContext.prototype.bufferSubData:3 WebGL2RenderingContext.prototype.clearBufferfv:3',
-  'WebGL2RenderingContext.prototype.clearBufferiv:3 WebGL2RenderingContext.prototype.clearBufferuiv:3',
-  'WebGL2RenderingContext.prototype.clientWaitSync:3 WebGL2RenderingContext.prototype.compressedTexImage2D:7',
-  'WebGL2RenderingContext.prototype.compressedTexImage3D:8 WebGL2RenderingContext.prototype.compressedTexSubImage2D:8',
-  'WebGL2RenderingContext.prototype.compressedTexSubImage3D:10 WebGL2RenderingContext.prototype.getBufferSubData:3',
-  'WebGL2RenderingContext.prototype.invalidateFramebuffer:2 WebGL2RenderingContext.prototype.invalidateSubFramebuffer:6',
-  'WebGL2RenderingContext.prototype.readPixels:7 WebGL2RenderingContext.prototype.texImage2D:6',
-  'WebGL2RenderingContext.prototype.texImage3D:10 WebGL2RenderingContext.prototype.texSubImage2D:7',
-  'WebGL2RenderingContext.prototype.texSubImage3D:11 WebGL2RenderingContext.prototype.uniform1fv:2',
-  'WebGL2RenderingContext.prototype.uniform1iv:2 WebGL2RenderingContext.prototype.uniform1uiv:2',
-  'WebGL2RenderingContext.prototype.uniform2fv:2 WebGL2RenderingContext.prototype.uniform2iv:2',
-  'WebGL2RenderingContext.prototype.uniform2uiv:2 WebGL2RenderingContext.prototype.uniform3fv:2',
-  'WebGL2RenderingContext.prototype.uniform3iv:2 WebGL2RenderingContext.prototype.uniform3uiv:2',
-  'WebGL2RenderingContext.prototype.uniform4fv:2 WebGL2RenderingContext.prototype.uniform4iv:2',
-  'WebGL2RenderingContext.prototype.uniform4uiv:2 WebGL2RenderingContext.prototype.uniformMatrix2fv:3',
-  'WebGL2RenderingContext.prototype.uniformMatrix2x3fv:3 WebGL2RenderingContext.prototype.uniformMatrix2x4fv:3',
-  'WebGL2RenderingContext.prototype.uniformMatrix3fv:3 WebGL2RenderingContext.prototype.uniformMatrix3x2fv:3',
-  'WebGL2RenderingContext.prototype.uniformMatrix3x4fv:3 WebGL2RenderingContext.prototype.uniformMatrix4fv:3',
-  'WebGL2RenderingContext.prototype.uniformMatrix4x2fv:3 WebGL2RenderingContext.prototype.uniformMatrix4x3fv:3',
-  'WebGL2RenderingContext.prototype.waitSync:3 WebGLRenderingContext.prototype.bufferData:3 WebGLRenderingContext.prototype.bufferSubData:3',
-  'WebGLRenderingContext.prototype.compressedTexImage2D:7 WebGLRenderingContext.prototype.compressedTexSubImage2D:8',
-  'WebGLRenderingContext.prototype.readPixels:7 WebGLRenderingContext.prototype.texImage2D:6',
-  'WebGLRenderingContext.prototype.texSubImage2D:7 WebGLRenderingContext.prototype.uniform1fv:2',
-  'WebGLRenderingContext.prototype.uniform1iv:2 WebGLRenderingContext.prototype.uniform2fv:2 WebGLRenderingContext.prototype.uniform2iv:2',
-  'WebGLRenderingContext.prototype.uniform3fv:2 WebGLRenderingContext.prototype.uniform3iv:2 WebGLRenderingContext.prototype.uniform4fv:2',
-  'WebGLRenderingContext.prototype.uniform4iv:2 WebGLRenderingContext.prototype.uniformMatrix2fv:3',
-  'WebGLRenderingContext.prototype.uniformMatrix3fv:3 WebGLRenderingContext.prototype.uniformMatrix4fv:3 WebKitCSSMatrix.fromMatrix:0',
+  'UIEvent.prototype.initUIEvent:1 ViewTransitionTypeSet.prototype.forEach:1',
+  'WebKitCSSMatrix.fromMatrix:0',
   'WebKitCSSMatrix.prototype.preMultiplySelf:0 structuredClone:1',
 ].join(' ').split(' ');
 let shapes = SHAPES;

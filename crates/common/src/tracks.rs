@@ -1035,7 +1035,10 @@ mod tests {
         assert!(s.least >= 1.0 && s.most >= 2.0 && s.latency < s.most);
         track.reset_latency();
         let s = track.stats();
-        assert_eq!((s.least, s.average, s.most), (s.latency, s.latency, s.latency));
+        assert_eq!(
+            (s.least, s.average, s.most),
+            (s.latency, s.latency, s.latency)
+        );
     }
 
     #[test]

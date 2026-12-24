@@ -9,14 +9,13 @@ use lumen_common::canvas::{
     CanvasImage, CanvasService, CanvasSources, HitTest, PictureFormat, TextPlace,
 };
 use lumen_common::fakes::FixedWidthText;
+use lumen_common::image::ImageDecoder;
 use lumen_common::style::Direction;
 use lumen_common::text::{
     FontDescriptor, FontKey, FontMetrics, GlyphImage, GlyphKey, GlyphOutline, OutlineVerb,
     ShapedText, TextSystem,
 };
-use lumen_common::image::ImageDecoder;
 use lumen_paint::{ImageCodec, PaintCanvas};
-
 
 #[derive(Default)]
 struct Ops {
@@ -180,7 +179,12 @@ fn run(canvas: &PaintCanvas, handle: u32, ops: Ops) {
 fn pixel(canvas: &PaintCanvas, handle: u32, x: u32, y: u32) -> [u8; 4] {
     let img = canvas.image_data(handle).expect("pixels");
     let i = ((y * img.width + x) * 4) as usize;
-    [img.pixels[i], img.pixels[i + 1], img.pixels[i + 2], img.pixels[i + 3]]
+    [
+        img.pixels[i],
+        img.pixels[i + 1],
+        img.pixels[i + 2],
+        img.pixels[i + 3],
+    ]
 }
 
 #[test]
@@ -463,7 +467,10 @@ fn hit_test_inside_and_outside() {
         dash: Vec::new(),
     };
     assert!(canvas.hit_test(&path.0, &spec));
-    let outside = HitTest { x: 25.0, ..spec.clone() };
+    let outside = HitTest {
+        x: 25.0,
+        ..spec.clone()
+    };
     assert!(!canvas.hit_test(&path.0, &outside));
     let stroked = HitTest {
         stroke: true,
@@ -530,7 +537,11 @@ fn pictures_are_written_in_the_format_asked_for() {
     let off = worst(&decode(&best), &on_black);
     assert!(off <= 4, "{off}");
     let mean = |a: &[u8]| {
-        let sum: u32 = a.iter().zip(&on_black).map(|(a, b)| u32::from(a.abs_diff(*b))).sum();
+        let sum: u32 = a
+            .iter()
+            .zip(&on_black)
+            .map(|(a, b)| u32::from(a.abs_diff(*b)))
+            .sum();
         sum as f32 / a.len() as f32
     };
     assert!(mean(&decode(&usual)) < 4.0, "{}", mean(&decode(&usual)));
@@ -597,7 +608,13 @@ fn shadows_and_filters_match_chromium() {
     let (c, h) = draw(2.0, BLACK, Some((RED, 0.0, 20.0, 0.0)), &[], square);
     assert_eq!(pixel(&c, h, 22, 2), RED);
     assert_eq!(pixel(&c, h, 32, 2), [0; 4]);
-    let (c, h) = draw(2.0, [0, 0, 0, 128], Some((RED, 0.0, 20.0, 0.0)), &[], square);
+    let (c, h) = draw(
+        2.0,
+        [0, 0, 0, 128],
+        Some((RED, 0.0, 20.0, 0.0)),
+        &[],
+        square,
+    );
     assert_eq!(pixel(&c, h, 25, 5)[3], 128);
     // invert(1), with a shadow it does not touch.
     let invert = [4.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
@@ -704,7 +721,10 @@ fn reset_clears_and_resizes() {
     assert_ne!(canvas.revision(h), before);
     let img = canvas.image_data(h).unwrap();
     assert_eq!((img.width, img.height), (8, 8));
-    assert!(img.pixels.chunks_exact(4).all(|p| p[3] == 0), "reset must clear");
+    assert!(
+        img.pixels.chunks_exact(4).all(|p| p[3] == 0),
+        "reset must clear"
+    );
 }
 
 #[test]
@@ -714,7 +734,6 @@ fn opaque_canvas_starts_black() {
     let img = canvas.image_data(h).unwrap();
     assert_eq!(&img.pixels[..4], &[0, 0, 0, 255]);
 }
-
 
 /// Text system whose glyphs have real outlines (a square) for `strokeText`.
 struct OutlineText;
@@ -747,12 +766,7 @@ impl TextSystem for OutlineText {
                 OutlineVerb::Line,
                 OutlineVerb::Close,
             ],
-            points: vec![
-                (10.0, 0.0),
-                (90.0, 0.0),
-                (90.0, 80.0),
-                (10.0, 80.0),
-            ],
+            points: vec![(10.0, 0.0), (90.0, 0.0), (90.0, 80.0), (10.0, 80.0)],
         })
     }
 }
@@ -832,7 +846,10 @@ fn text_max_width_condenses_horizontally() {
     };
     let full = draw(1.0);
     let condensed = draw(0.5);
-    assert!(condensed < full * 3 / 4, "full {full}, condensed {condensed}");
+    assert!(
+        condensed < full * 3 / 4,
+        "full {full}, condensed {condensed}"
+    );
 }
 
 /// `drawImage(source, sx, sy, sw, sh, dx, dy, dw, dh)`.
@@ -939,7 +956,11 @@ fn draw_image_crops_source_rect() {
     let src = canvas.bitmap_from_pixels(20, 20, pixels, true).unwrap();
     let snap = canvas.snapshot(src).unwrap();
     assert_eq!(&snap.pixels[..4], &[255, 0, 0, 255], "source pixels");
-    assert_eq!(&snap.pixels[19 * 4..20 * 4], &[0, 0, 255, 255], "source pixels 2");
+    assert_eq!(
+        &snap.pixels[19 * 4..20 * 4],
+        &[0, 0, 255, 255],
+        "source pixels 2"
+    );
     let h = canvas.create(80, 80, true).unwrap();
     let mut ops = Ops::default();
     ops.u8(9);

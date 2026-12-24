@@ -245,7 +245,8 @@ fn a_receiver_takes_a_jitter_buffer_target() {
         "(r => [r.jitterBufferTarget, ...[5, 4000, 4001, -1, NaN, '7', 1.5, null].map(v => { try { r.jitterBufferTarget = v; return r.jitterBufferTarget; } catch (e) { return e.name + ' ' + e.message; } })].map(String).join('|'))\
          (new RTCPeerConnection().addTransceiver('video').receiver)",
     );
-    let range = format!("RangeError {what}jitterBufferTarget is out of expected range 0 to 4000 ms");
+    let range =
+        format!("RangeError {what}jitterBufferTarget is out of expected range 0 to 4000 ms");
     let nan = format!("TypeError {what}The provided double value is non-finite.");
     assert_eq!(got, format!("null|5|4000|{range}|{range}|{nan}|7|1.5|null"));
 }

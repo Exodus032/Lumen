@@ -115,7 +115,8 @@ impl FontSpec {
             self.script = FontScript::of_lang(lang);
         }
         self.whole = kerning == "normal"
-            || kerning == "auto" && matches!(rendering, "optimizeLegibility" | "geometricPrecision");
+            || kerning == "auto"
+                && matches!(rendering, "optimizeLegibility" | "geometricPrecision");
         self.letter = letter.parse().unwrap_or(0.0);
         self.word = word.parse().unwrap_or(0.0);
         if settings != FontSettings::default() {
@@ -182,10 +183,11 @@ impl FontSpec {
         let mut shape = |start: usize, part: &str| {
             let shaped = system.shape_with_direction(part, font, direction);
             line.width += shaped.width;
-            line.glyphs.extend(shaped.glyphs.iter().map(|g| ShapedGlyph {
-                cluster: g.cluster + start as u32,
-                ..*g
-            }));
+            line.glyphs
+                .extend(shaped.glyphs.iter().map(|g| ShapedGlyph {
+                    cluster: g.cluster + start as u32,
+                    ..*g
+                }));
         };
         if self.whole || !text.contains(' ') {
             shape(0, text);

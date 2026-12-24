@@ -696,13 +696,33 @@ fn canvas_state_has_chromiums_defaults_and_checks() {
     );
     for (key, values, want) in [
         ("fontKerning", "'none', 'x', 'normal'", "none|none|normal"),
-        ("fontStretch", "'condensed', '75%', 'x'", "condensed|condensed|condensed"),
-        ("letterSpacing", "'3px', '3', '1em', 'x', '-0.5px'", "3px|3px|1em|1em|-0.5px"),
-        ("filter", "'blur(2px)', 'nonsense', 'none'", "blur(2px)|blur(2px)|none"),
+        (
+            "fontStretch",
+            "'condensed', '75%', 'x'",
+            "condensed|condensed|condensed",
+        ),
+        (
+            "letterSpacing",
+            "'3px', '3', '1em', 'x', '-0.5px'",
+            "3px|3px|1em|1em|-0.5px",
+        ),
+        (
+            "filter",
+            "'blur(2px)', 'nonsense', 'none'",
+            "blur(2px)|blur(2px)|none",
+        ),
         ("globalAlpha", "0.5, 2, NaN, -1", "0.5|0.5|0.5|0.5"),
         ("lineWidth", "3, 0, -1, Infinity", "3|3|3|3"),
-        ("fillStyle", "'#ABC', 'rgb(1 2 3 / 50%)', 'foo', 'HotPink'", "#aabbcc|rgba(1, 2, 3, 0.5)|rgba(1, 2, 3, 0.5)|#ff69b4"),
-        ("font", "'italic 700 30px Georgia', 'x', '12PX \"A b\"', '20px a;'", "italic bold 30px Georgia|italic bold 30px Georgia|12px \"A b\"|12px \"A b\""),
+        (
+            "fillStyle",
+            "'#ABC', 'rgb(1 2 3 / 50%)', 'foo', 'HotPink'",
+            "#aabbcc|rgba(1, 2, 3, 0.5)|rgba(1, 2, 3, 0.5)|#ff69b4",
+        ),
+        (
+            "font",
+            "'italic 700 30px Georgia', 'x', '12PX \"A b\"', '20px a;'",
+            "italic bold 30px Georgia|italic bold 30px Georgia|12px \"A b\"|12px \"A b\"",
+        ),
     ] {
         assert_eq!(f.eval(&format!("set('{key}', {values})")), want, "{key}");
     }
@@ -716,14 +736,35 @@ fn canvas_state_has_chromiums_defaults_and_checks() {
         r#"{"alpha":true,"colorSpace":"srgb","colorType":"unorm8","desynchronized":false,"willReadFrequently":false}"#
     );
     for (call, want) in [
-        ("c.fillRect(1, 2, 3)", "TypeError: Failed to execute 'fillRect' on 'OffscreenCanvasRenderingContext2D': 4 arguments required, but only 3 present."),
-        ("c.arc(1, 2, -3, 0, 1)", "IndexSizeError: Failed to execute 'arc' on 'OffscreenCanvasRenderingContext2D': The radius provided (-3) is negative."),
+        (
+            "c.fillRect(1, 2, 3)",
+            "TypeError: Failed to execute 'fillRect' on 'OffscreenCanvasRenderingContext2D': 4 arguments required, but only 3 present.",
+        ),
+        (
+            "c.arc(1, 2, -3, 0, 1)",
+            "IndexSizeError: Failed to execute 'arc' on 'OffscreenCanvasRenderingContext2D': The radius provided (-3) is negative.",
+        ),
         ("c.lineTo(NaN, undefined)", "undefined"),
-        ("OffscreenCanvasRenderingContext2D.prototype.fillRect.call({}, 1, 2, 3, 4)", "TypeError: Illegal invocation"),
-        ("new ImageData(new Float16Array(4), 1)", "InvalidStateError: Failed to construct 'ImageData': Float16Array must use rgba-float16 pixelFormat."),
-        ("c instanceof OffscreenCanvasRenderingContext2D && !(c instanceof CanvasRenderingContext2D)", "true"),
-        ("(i => i.pixelFormat + ' ' + i.colorSpace + ' ' + i.data.constructor.name)(new ImageData(1, 1, { pixelFormat: 'rgba-float16', colorSpace: 'display-p3' }))", "rgba-float16 display-p3 Float16Array"),
-        ("(i => i.pixelFormat + ' ' + i.colorSpace)(structuredClone(new ImageData(1, 1, { pixelFormat: 'rgba-float16', colorSpace: 'display-p3' })))", "rgba-float16 display-p3"),
+        (
+            "OffscreenCanvasRenderingContext2D.prototype.fillRect.call({}, 1, 2, 3, 4)",
+            "TypeError: Illegal invocation",
+        ),
+        (
+            "new ImageData(new Float16Array(4), 1)",
+            "InvalidStateError: Failed to construct 'ImageData': Float16Array must use rgba-float16 pixelFormat.",
+        ),
+        (
+            "c instanceof OffscreenCanvasRenderingContext2D && !(c instanceof CanvasRenderingContext2D)",
+            "true",
+        ),
+        (
+            "(i => i.pixelFormat + ' ' + i.colorSpace + ' ' + i.data.constructor.name)(new ImageData(1, 1, { pixelFormat: 'rgba-float16', colorSpace: 'display-p3' }))",
+            "rgba-float16 display-p3 Float16Array",
+        ),
+        (
+            "(i => i.pixelFormat + ' ' + i.colorSpace)(structuredClone(new ImageData(1, 1, { pixelFormat: 'rgba-float16', colorSpace: 'display-p3' })))",
+            "rgba-float16 display-p3",
+        ),
     ] {
         assert_eq!(f.eval(&format!("why(() => {call})")), want, "{call}");
     }
@@ -744,7 +785,11 @@ fn canvas_text_attributes_change_measure_and_ink() {
         ("Hello", "{}", 45.576),
         ("fi AV To", "{}", 67.432),
         ("fi", "{ letterSpacing: '1px', wordSpacing: '1px' }", 12.0),
-        ("a b", "{ letterSpacing: '1px', wordSpacing: '1px' }", 31.803),
+        (
+            "a b",
+            "{ letterSpacing: '1px', wordSpacing: '1px' }",
+            31.803,
+        ),
     ] {
         let got: f64 = f.eval(&format!("width('{text}', {set})")).parse().unwrap();
         assert!((got - want).abs() < 0.02, "{text} {set}: {got}");
@@ -771,17 +816,41 @@ fn canvas_drawing_follows_the_standard() {
     );
     for (js, want) in [
         // A path keeps the place it was built at.
-        ("(c => [px(c, 25, 5), px(c, 35, 5)].join(' '))(draw(c => { c.save(); c.scale(3, 1); c.beginPath(); c.rect(5, 0, 5, 10); c.restore(); c.fill(); }))", "0,0,0,255 0,0,0,0"),
+        (
+            "(c => [px(c, 25, 5), px(c, 35, 5)].join(' '))(draw(c => { c.save(); c.scale(3, 1); c.beginPath(); c.rect(5, 0, 5, 10); c.restore(); c.fill(); }))",
+            "0,0,0,255 0,0,0,0",
+        ),
         // The shadow's offset is in pixels, whatever the transform.
-        ("(c => [px(c, 22, 2), px(c, 32, 2)].join(' '))(draw(c => { c.scale(2, 2); c.shadowColor = 'red'; c.shadowOffsetX = 20; c.fillRect(0, 0, 5, 5); }))", "255,0,0,255 0,0,0,0"),
-        ("px(draw(c => { c.globalAlpha = .5; c.shadowColor = 'red'; c.shadowOffsetX = 20; c.fillRect(0, 0, 5, 5); }), 22, 2)", "255,0,0,128"),
-        ("px(draw(c => { c.filter = 'invert(1)'; c.fillRect(0, 0, 5, 5); }), 2, 2)", "255,255,255,255"),
+        (
+            "(c => [px(c, 22, 2), px(c, 32, 2)].join(' '))(draw(c => { c.scale(2, 2); c.shadowColor = 'red'; c.shadowOffsetX = 20; c.fillRect(0, 0, 5, 5); }))",
+            "255,0,0,255 0,0,0,0",
+        ),
+        (
+            "px(draw(c => { c.globalAlpha = .5; c.shadowColor = 'red'; c.shadowOffsetX = 20; c.fillRect(0, 0, 5, 5); }), 22, 2)",
+            "255,0,0,128",
+        ),
+        (
+            "px(draw(c => { c.filter = 'invert(1)'; c.fillRect(0, 0, 5, 5); }), 2, 2)",
+            "255,255,255,255",
+        ),
         // A hole in the dashes is not on the stroke.
-        ("draw(c => { c.lineWidth = 4; c.setLineDash([5, 5]); c.moveTo(0, 10); c.lineTo(50, 10); return [c.isPointInStroke(2, 10), c.isPointInStroke(7, 10)].join(); })", "true,false"),
-        ("draw(c => { c.scale(2, 2); c.rect(5, 5, 5, 5); return [c.isPointInPath(12, 12), c.isPointInPath(6, 6)].join(); })", "true,false"),
+        (
+            "draw(c => { c.lineWidth = 4; c.setLineDash([5, 5]); c.moveTo(0, 10); c.lineTo(50, 10); return [c.isPointInStroke(2, 10), c.isPointInStroke(7, 10)].join(); })",
+            "true,false",
+        ),
+        (
+            "draw(c => { c.scale(2, 2); c.rect(5, 5, 5, 5); return [c.isPointInPath(12, 12), c.isPointInPath(6, 6)].join(); })",
+            "true,false",
+        ),
         // Wide colors are converted.
-        ("draw(c => { c.fillStyle = 'red'; c.fillRect(0, 0, 1, 1); return c.getImageData(0, 0, 1, 1, { colorSpace: 'display-p3' }).data.join(); })", "234,51,35,255"),
-        ("px(draw(c => { c.putImageData(new ImageData(new Float16Array([1, .5, .25, 1]), 1, 1, { pixelFormat: 'rgba-float16' }), 0, 0); }), 0, 0)", "255,128,64,255"),
+        (
+            "draw(c => { c.fillStyle = 'red'; c.fillRect(0, 0, 1, 1); return c.getImageData(0, 0, 1, 1, { colorSpace: 'display-p3' }).data.join(); })",
+            "234,51,35,255",
+        ),
+        (
+            "px(draw(c => { c.putImageData(new ImageData(new Float16Array([1, .5, .25, 1]), 1, 1, { pixelFormat: 'rgba-float16' }), 0, 0); }), 0, 0)",
+            "255,128,64,255",
+        ),
     ] {
         assert_eq!(f.eval(js), want, "{js}");
     }

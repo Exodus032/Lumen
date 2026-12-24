@@ -564,7 +564,11 @@ mod tests {
         assert!((180.0..=200.0).contains(&b.waiting_ms()));
         b.hold_ms = 400.0;
         run(&mut b, 100);
-        assert!((360.0..=400.0).contains(&b.waiting_ms()), "{}", b.waiting_ms());
+        assert!(
+            (360.0..=400.0).contains(&b.waiting_ms()),
+            "{}",
+            b.waiting_ms()
+        );
         b.hold_ms = 0.0;
         run(&mut b, 1000);
         assert!(b.waiting_ms() <= 120.0, "{}", b.waiting_ms());

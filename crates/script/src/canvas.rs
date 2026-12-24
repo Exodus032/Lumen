@@ -34,8 +34,8 @@ use rquickjs::function::Opt;
 use rquickjs::{Array, ArrayBuffer, Ctx, Function, IntoJs, Object, Result, Value};
 
 use crate::natives::{Nullable, js_bytes, media_context, node};
-use crate::{css, pixels};
 use crate::shared::Shared;
+use crate::{css, pixels};
 
 /// The surfaces a realm may name.
 #[derive(Default)]
@@ -708,7 +708,11 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
         (sh.paint)();
         true
     });
-    def!("pixels", |_sh, ctx: Ctx<'js>, data: Value<'js>, kind: u8| -> Result<rquickjs::TypedArray<'js, u8>> {
+    def!("pixels", |_sh,
+                    ctx: Ctx<'js>,
+                    data: Value<'js>,
+                    kind: u8|
+     -> Result<rquickjs::TypedArray<'js, u8>> {
         let bytes = js_bytes(data).and_then(|b| pixels::stored(b, kind));
         rquickjs::TypedArray::new(ctx, bytes.unwrap_or_default())
     });
@@ -719,7 +723,9 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
                     handle: u32,
                     format: u8,
                     quality: f32|
-     -> Result<Readable<Nullable<ArrayBuffer<'js>>>> {
+     -> Result<
+        Readable<Nullable<ArrayBuffer<'js>>>,
+    > {
         if !sh.may_use(handle) {
             return Ok(Readable::Yes(Nullable(None)));
         }
@@ -786,7 +792,9 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
                     length: String,
                     font: String,
                     root: Option<String>|
-     -> f32 { sh.pixels(&length, &font, root.as_deref()) });
+     -> f32 {
+        sh.pixels(&length, &font, root.as_deref())
+    });
     // `isPointInPath`/`isPointInStroke`: the path bytes plus a packed
     // parameter block (see the `canvas` chunk): stroke u8, rule u8, x f32,
     // y f32, matrix 6×f32, lineWidth f32, cap u8, join u8, miter f32,

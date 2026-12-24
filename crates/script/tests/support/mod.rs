@@ -36,8 +36,8 @@ use lumen_common::script::{
     ViewportInfo,
 };
 use lumen_common::style::{
-    Color, ColorOrigin, ComputedStyle, MediaContext, PseudoElement, StyleEngine, StyleImport, StyleInput, StyleMap,
-    StyleOrigin, Stylesheet,
+    Color, ColorOrigin, ComputedStyle, MediaContext, PseudoElement, StyleEngine, StyleImport,
+    StyleInput, StyleMap, StyleOrigin, Stylesheet,
 };
 use lumen_common::text::TextSystem;
 use lumen_common::{EngineServices, Error, Result, Url};
@@ -1442,7 +1442,8 @@ impl CanvasService for TestCanvas {
     fn region(&self, handle: u32, x: i32, y: i32, width: u32, height: u32) -> Option<Vec<u8>> {
         let image = self.snapshot(handle)?;
         let at = |x: i32, y: i32| {
-            let inside = (0..image.width as i32).contains(&x) && (0..image.height as i32).contains(&y);
+            let inside =
+                (0..image.width as i32).contains(&x) && (0..image.height as i32).contains(&y);
             let i = (y * image.width as i32 + x) as usize * 4;
             if inside {
                 image.pixels[i..i + 4].try_into().unwrap()

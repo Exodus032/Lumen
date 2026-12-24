@@ -32,7 +32,11 @@ pub(crate) fn shown(mut data: Vec<u8>, kind: u8) -> Vec<u8> {
             Some((same, c)) if same == stored => c,
             _ => {
                 let c = stored.map(|v| f32::from(v) / 255.0);
-                if kind & P3 != 0 { convert(c, &TO_P3) } else { c }
+                if kind & P3 != 0 {
+                    convert(c, &TO_P3)
+                } else {
+                    c
+                }
             }
         };
         last = Some((stored, c));
@@ -112,7 +116,12 @@ fn half(v: f32) -> u16 {
     let magnitude = bits & 0x7fff_ffff;
     if magnitude >= 0x4780_0000 {
         // Too large, infinite or not a number.
-        return sign | if magnitude > 0x7f80_0000 { 0x7e00 } else { 0x7c00 };
+        return sign
+            | if magnitude > 0x7f80_0000 {
+                0x7e00
+            } else {
+                0x7c00
+            };
     }
     let exponent = (magnitude >> 23) as i32 - 112;
     if exponent < -10 {
@@ -152,6 +161,9 @@ mod tests {
         for h in (0..=0xffffu16).filter(|h| h & 0x7c00 != 0x7c00) {
             assert_eq!(half(single(h)), h, "{h:#x}");
         }
-        assert_eq!([0.1, 65504.0, 65520.0, 1e-9].map(half), [0x2e66, 0x7bff, 0x7c00, 0]);
+        assert_eq!(
+            [0.1, 65504.0, 65520.0, 1e-9].map(half),
+            [0x2e66, 0x7bff, 0x7c00, 0]
+        );
     }
 }

@@ -848,18 +848,51 @@ fn state_errors_match_chromium() {
         "1281,0,0,1282,1280,1280,1280,1280,1280,1280,1282,1280,0,1280"
     );
     for (js, want) in [
-        ("[...g.getParameter(g.COLOR_CLEAR_VALUE)].join()", "2,0,-1,1"),
-        ("[g.getParameter(g.IMPLEMENTATION_COLOR_READ_FORMAT) === g.RGBA, g.getParameter(g.IMPLEMENTATION_COLOR_READ_TYPE) === g.UNSIGNED_BYTE].join()", "true,true"),
-        ("(e => [Object.getOwnPropertyNames(e).length, String(e), e === g.getExtension('WEBGL_DEBUG_RENDERER_INFO'), typeof g.getParameter(e.UNMASKED_RENDERER_WEBGL)].join())(g.getExtension('WEBGL_debug_renderer_info'))", "0,[object WebGLDebugRendererInfo],true,string"),
-        ("why(() => g.shaderSource(null, ''))", "TypeError: Failed to execute 'shaderSource' on 'WebGLRenderingContext': parameter 1 is not of type 'WebGLShader'."),
-        ("why(() => g.bindBuffer(g.ARRAY_BUFFER, {}))", "TypeError: Failed to execute 'bindBuffer' on 'WebGLRenderingContext': parameter 2 is not of type 'WebGLBuffer'."),
-        ("why(() => g.enable())", "TypeError: Failed to execute 'enable' on 'WebGLRenderingContext': 1 argument required, but only 0 present."),
-        ("why(() => WebGLRenderingContext.prototype.getError())", "TypeError: Illegal invocation"),
+        (
+            "[...g.getParameter(g.COLOR_CLEAR_VALUE)].join()",
+            "2,0,-1,1",
+        ),
+        (
+            "[g.getParameter(g.IMPLEMENTATION_COLOR_READ_FORMAT) === g.RGBA, g.getParameter(g.IMPLEMENTATION_COLOR_READ_TYPE) === g.UNSIGNED_BYTE].join()",
+            "true,true",
+        ),
+        (
+            "(e => [Object.getOwnPropertyNames(e).length, String(e), e === g.getExtension('WEBGL_DEBUG_RENDERER_INFO'), typeof g.getParameter(e.UNMASKED_RENDERER_WEBGL)].join())(g.getExtension('WEBGL_debug_renderer_info'))",
+            "0,[object WebGLDebugRendererInfo],true,string",
+        ),
+        (
+            "why(() => g.shaderSource(null, ''))",
+            "TypeError: Failed to execute 'shaderSource' on 'WebGLRenderingContext': parameter 1 is not of type 'WebGLShader'.",
+        ),
+        (
+            "why(() => g.bindBuffer(g.ARRAY_BUFFER, {}))",
+            "TypeError: Failed to execute 'bindBuffer' on 'WebGLRenderingContext': parameter 2 is not of type 'WebGLBuffer'.",
+        ),
+        (
+            "why(() => g.enable())",
+            "TypeError: Failed to execute 'enable' on 'WebGLRenderingContext': 1 argument required, but only 0 present.",
+        ),
+        (
+            "why(() => WebGLRenderingContext.prototype.getError())",
+            "TypeError: Illegal invocation",
+        ),
         // An object of another context, and a deleted one.
-        ("why(() => g.bindTexture(g.TEXTURE_2D, document.createElement('canvas').getContext('webgl').createTexture()))", "1282"),
-        ("why(() => { const b = g.createBuffer(); g.deleteBuffer(b); g.bindBuffer(g.ARRAY_BUFFER, b); })", "1282"),
-        ("document.createElement('canvas').getContext('WebGL')", "null"),
-        ("why(() => document.createElement('canvas').getContext('webgl', { powerPreference: 'x' }))", "TypeError: Failed to execute 'getContext' on 'HTMLCanvasElement': Failed to read the 'powerPreference' property from 'CanvasContextCreationAttributesModule': The provided value 'x' is not a valid enum value of type CanvasPowerPreference."),
+        (
+            "why(() => g.bindTexture(g.TEXTURE_2D, document.createElement('canvas').getContext('webgl').createTexture()))",
+            "1282",
+        ),
+        (
+            "why(() => { const b = g.createBuffer(); g.deleteBuffer(b); g.bindBuffer(g.ARRAY_BUFFER, b); })",
+            "1282",
+        ),
+        (
+            "document.createElement('canvas').getContext('WebGL')",
+            "null",
+        ),
+        (
+            "why(() => document.createElement('canvas').getContext('webgl', { powerPreference: 'x' }))",
+            "TypeError: Failed to execute 'getContext' on 'HTMLCanvasElement': Failed to read the 'powerPreference' property from 'CanvasContextCreationAttributesModule': The provided value 'x' is not a valid enum value of type CanvasPowerPreference.",
+        ),
     ] {
         assert_eq!(f.eval(js), want, "{js}");
     }
@@ -877,16 +910,40 @@ fn drawing_buffer_has_its_own_storage() {
     );
     for (js, want) in [
         ("size(g)", "0,30,20,30,32856"),
-        ("make('webgl', { alpha: false }).drawingBufferFormat", "32849"),
+        (
+            "make('webgl', { alpha: false }).drawingBufferFormat",
+            "32849",
+        ),
         ("size(make('webgl', {}, 0, 0))", "0,1,1,0,32856"),
-        ("(g.canvas.width = 50, [...g.getParameter(g.VIEWPORT), ...g.getParameter(g.SCISSOR_BOX)].join())", "0,0,30,20,0,0,30,20"),
-        ("(g.drawingBufferStorage(g.RGBA8, 10, 12), size(g))", "0,10,12,50,32856"),
-        ("(g.drawingBufferStorage(5, 1, 1), size(g))", "1280,10,12,50,32856"),
-        ("(g.drawingBufferStorage(g.RGBA8, 0, 1), size(g))", "1281,10,12,50,32856"),
-        ("(g.drawingBufferStorage(g.RGBA16F, 4, 4), size(g))", "1280,10,12,50,32856"),
-        ("(g.getExtension('EXT_color_buffer_float'), g.drawingBufferStorage(g.RGBA16F, 4, 4), size(g))", "0,4,4,50,34842"),
+        (
+            "(g.canvas.width = 50, [...g.getParameter(g.VIEWPORT), ...g.getParameter(g.SCISSOR_BOX)].join())",
+            "0,0,30,20,0,0,30,20",
+        ),
+        (
+            "(g.drawingBufferStorage(g.RGBA8, 10, 12), size(g))",
+            "0,10,12,50,32856",
+        ),
+        (
+            "(g.drawingBufferStorage(5, 1, 1), size(g))",
+            "1280,10,12,50,32856",
+        ),
+        (
+            "(g.drawingBufferStorage(g.RGBA8, 0, 1), size(g))",
+            "1281,10,12,50,32856",
+        ),
+        (
+            "(g.drawingBufferStorage(g.RGBA16F, 4, 4), size(g))",
+            "1280,10,12,50,32856",
+        ),
+        (
+            "(g.getExtension('EXT_color_buffer_float'), g.drawingBufferStorage(g.RGBA16F, 4, 4), size(g))",
+            "0,4,4,50,34842",
+        ),
         // It holds what a byte cannot.
-        ("(g.clearColor(2.5, 0, 0, 1), g.clear(g.COLOR_BUFFER_BIT), (p => (g.readPixels(3, 3, 1, 1, g.RGBA, g.FLOAT, p), p[0]))(new Float32Array(4)))", "2.5"),
+        (
+            "(g.clearColor(2.5, 0, 0, 1), g.clear(g.COLOR_BUFFER_BIT), (p => (g.readPixels(3, 3, 1, 1, g.RGBA, g.FLOAT, p), p[0]))(new Float32Array(4)))",
+            "2.5",
+        ),
         ("(g.canvas.height = 8, size(g))", "0,50,8,50,34842"),
     ] {
         assert_eq!(f.eval(js), want, "{js}");
@@ -907,7 +964,9 @@ fn a_page_can_lose_and_restore_its_context() {
         want = true; x.loseContext(); x.loseContext(); log.push(g.isContextLost(), g.getError(), g.getError(), g.getError(), g.drawingBufferWidth, g.getContextAttributes());
         setTimeout(() => x.restoreContext(), 5); setTimeout(() => { console.log('done'); }, 60);"#,
     );
-    f.pump_until(std::time::Duration::from_secs(5), |f| f.host.borrow().logs().len() == 1);
+    f.pump_until(std::time::Duration::from_secs(5), |f| {
+        f.host.borrow().logs().len() == 1
+    });
     assert_eq!(
         f.eval("log.map(String).join()"),
         "1282,true,37442,1282,0,0,null,webglcontextlost,webglcontextrestored,false"
@@ -918,7 +977,9 @@ fn a_page_can_lose_and_restore_its_context() {
     );
     // Without `preventDefault()` it stays lost.
     f.run("want = false; x.loseContext(); setTimeout(() => { g.getError(); x.restoreContext(); log = [g.getError(), g.isContextLost()]; console.log('done'); }, 20);");
-    f.pump_until(std::time::Duration::from_secs(5), |f| f.host.borrow().logs().len() == 2);
+    f.pump_until(std::time::Duration::from_secs(5), |f| {
+        f.host.borrow().logs().len() == 2
+    });
     assert_eq!(f.eval("log.join()"), "1282,true");
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }

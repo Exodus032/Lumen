@@ -1655,7 +1655,8 @@ pub fn call<'js>(
         }
         op::CLEAR_COLOR => {
             // (NaN is 0.)
-            ctx.state.clear_color = [0, 1, 2, 3].map(|i| Some(n(i) as f32).filter(|v| !v.is_nan()).unwrap_or(0.0));
+            ctx.state.clear_color =
+                [0, 1, 2, 3].map(|i| Some(n(i) as f32).filter(|v| !v.is_nan()).unwrap_or(0.0));
             undef(js)
         }
         op::CLEAR_DEPTH => {
@@ -4247,7 +4248,9 @@ fn get_parameter<'js>(js: &Ctx<'js>, ctx: &mut GlContext, pname: u32) -> Result<
         0x0D02 if webgl2 => f64::from(st.pack.row_length),
         0x0D04 if webgl2 => f64::from(st.pack.skip_pixels),
         0x0D03 if webgl2 => f64::from(st.pack.skip_rows),
-        0x8B8B if webgl2 || ctx.extensions.contains("OES_standard_derivatives") => f64::from(st.derivative_hint),
+        0x8B8B if webgl2 || ctx.extensions.contains("OES_standard_derivatives") => {
+            f64::from(st.derivative_hint)
+        }
         0x84FF if ctx.extensions.contains("EXT_texture_filter_anisotropic") => 16.0,
         _ => {
             ctx.set_error(g::INVALID_ENUM);

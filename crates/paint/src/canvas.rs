@@ -31,8 +31,8 @@ use tiny_skia::{
     Point, RadialGradient, Rect, Shader, SpreadMode, Stroke, StrokeDash, SweepGradient, Transform,
 };
 
-use self::text::{Line as TextLine, measure};
 pub use self::text::{FontSpec, parse_families};
+use self::text::{Line as TextLine, measure};
 use crate::raster::{apply_filters, blur_coverage};
 
 mod jpeg;
@@ -1537,13 +1537,7 @@ impl<'a> OpCtx<'a> {
         self.apply_shadow(&mut mask, shadow, alpha, blend);
     }
 
-    fn apply_shadow(
-        &mut self,
-        mask: &mut Mask,
-        shadow: &Shadow,
-        alpha: f32,
-        blend: BlendMode,
-    ) {
+    fn apply_shadow(&mut self, mask: &mut Mask, shadow: &Shadow, alpha: f32, blend: BlendMode) {
         if shadow.blur > 0.0 {
             let (w, h) = (mask.width() as usize, mask.height() as usize);
             blur_coverage(mask.data_mut(), w, h, shadow.blur * 0.5);
@@ -2166,10 +2160,7 @@ type P2 = (f64, f64);
 fn quad(a: P2, b: P2, c: P2, t: f64) -> P2 {
     let s = 1.0 - t;
     let (u, v, w) = (s * s, 2.0 * s * t, t * t);
-    (
-        u * a.0 + v * b.0 + w * c.0,
-        u * a.1 + v * b.1 + w * c.1,
-    )
+    (u * a.0 + v * b.0 + w * c.0, u * a.1 + v * b.1 + w * c.1)
 }
 
 /// How often lines go around the origin.

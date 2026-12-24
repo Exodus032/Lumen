@@ -343,8 +343,13 @@ enum EngineMsg {
         shared: Arc<OnlineShared>,
         graph: Box<Graph>,
     },
-    Op { id: u32, op: Op },
-    Close { id: u32 },
+    Op {
+        id: u32,
+        op: Op,
+    },
+    Close {
+        id: u32,
+    },
 }
 
 /// JS-side handle for an `AudioContext` (online).
@@ -405,8 +410,7 @@ impl AudioContextHandle for OnlineHandle {
         smoothing: f64,
     ) -> Option<Vec<f32>> {
         let time = self.current_time();
-        lock(&self.registry)
-            .analyser_data(node, mode, fft_size, min_db, max_db, smoothing, time)
+        lock(&self.registry).analyser_data(node, mode, fft_size, min_db, max_db, smoothing, time)
     }
 
     fn take_ended(&self) -> Vec<u32> {
@@ -603,8 +607,7 @@ impl AudioContextHandle for OfflineHandle {
         smoothing: f64,
     ) -> Option<Vec<f32>> {
         let time = self.current_time();
-        lock(&self.registry)
-            .analyser_data(node, mode, fft_size, min_db, max_db, smoothing, time)
+        lock(&self.registry).analyser_data(node, mode, fft_size, min_db, max_db, smoothing, time)
     }
 
     fn take_ended(&self) -> Vec<u32> {
@@ -1104,10 +1107,9 @@ impl WebAudioEngine {
         let format = crate::sys::wasapi::device_format();
         #[cfg(not(windows))]
         let format: Option<(u32, u16)> = None;
-        let (device_rate, device_channels) = format
-            .map_or((48_000.0, 2), |(rate, channels)| {
-                (rate as f64, (channels as usize).clamp(1, MAX_CHANNELS))
-            });
+        let (device_rate, device_channels) = format.map_or((48_000.0, 2), |(rate, channels)| {
+            (rate as f64, (channels as usize).clamp(1, MAX_CHANNELS))
+        });
         let (tx, rx) = channel();
         std::thread::Builder::new()
             .name("lumen-webaudio".to_owned())
@@ -1254,7 +1256,12 @@ mod tests {
         (mixer, shared)
     }
 
-    fn add_context(mixer: &mut Mixer, id: u32, shared: Arc<OnlineShared>, commands: Vec<AudioCommand>) {
+    fn add_context(
+        mixer: &mut Mixer,
+        id: u32,
+        shared: Arc<OnlineShared>,
+        commands: Vec<AudioCommand>,
+    ) {
         let graph = Box::new(Graph::new(shared.rate));
         mixer.apply(EngineMsg::Create { id, shared, graph });
         for command in commands {
@@ -1496,7 +1503,16 @@ mod tests {
         let first = read(1.0, AnalyserMode::FloatFrequency);
         assert_eq!(first, read(1.0, AnalyserMode::FloatFrequency));
         let later = read(1.1, AnalyserMode::FloatFrequency);
-        assert!(later[20] > first[20], "smoothing continues: {} {}", first[20], later[20]);
-        assert!(read(1.1, AnalyserMode::FloatTimeDomain).iter().any(|v| v.abs() > 0.1));
+        assert!(
+            later[20] > first[20],
+            "smoothing continues: {} {}",
+            first[20],
+            later[20]
+        );
+        assert!(
+            read(1.1, AnalyserMode::FloatTimeDomain)
+                .iter()
+                .any(|v| v.abs() > 0.1)
+        );
     }
 }
