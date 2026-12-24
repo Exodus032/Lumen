@@ -15,6 +15,7 @@ unsafe extern "C" {
     fn JS_MarkAdopted(obj: qjs::JSValueConst);
     fn JS_SetLateOwnHook(ctx: *mut qjs::JSContext, hook: qjs::JSValueConst);
     fn JS_MarkLateOwn(obj: qjs::JSValueConst, late: bool);
+    fn JS_FixInterface(ctx: *mut qjs::JSContext, obj: qjs::JSValueConst, is_ctor: bool, lock: bool) -> i32;
     fn JS_CallRealmHook(
         ctx: *mut qjs::JSContext,
         id: i32,
@@ -59,6 +60,21 @@ pub(crate) fn mark_adopted(node: &Value<'_>) {
 pub(crate) fn set_late_own_hook<'js>(ctx: &Ctx<'js>, hook: &Value<'js>) {
     // SAFETY: a live context and value, which the engine duplicates.
     unsafe { JS_SetLateOwnHook(ctx.as_raw().as_ptr(), hook.as_raw()) };
+}
+
+/// Gives the members of an interface object (`is_ctor`) or its prototype the
+/// attributes of Web IDL: listed, and with `lock` constants read-only.
+pub(crate) fn fix_interface<'js>(
+    ctx: &Ctx<'js>,
+    object: &Value<'js>,
+    is_ctor: bool,
+    lock: bool,
+) -> Result<()> {
+    // SAFETY: a live context and value; the call only changes flags.
+    if unsafe { JS_FixInterface(ctx.as_raw().as_ptr(), object.as_raw(), is_ctor, lock) } < 0 {
+        return Err(rquickjs::Error::Exception);
+    }
+    Ok(())
 }
 
 /// Whether own properties of `object` are still to be defined.

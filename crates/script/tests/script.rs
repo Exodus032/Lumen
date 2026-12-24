@@ -1022,13 +1022,14 @@ fn dropping_references_frees_heap() {
 /// debug alike) since the lazy globals resolve through one proxy instead of
 /// a getter each (589,560 B before); budget lowered from 576 to 544 KiB
 /// (PLAN.md §8.1), and raised by 16 for the members and handler attributes
-/// that show when script inspects an object (567,720 B).
+/// that show when script inspects an object (567,720 B), and by 8 for the
+/// attributes Web IDL gives members (575,680 B).
 #[test]
 fn empty_context_heap() {
     let f = fixture();
     let bytes = f.ctx.heap_bytes();
     eprintln!("empty context heap: {bytes} bytes");
-    assert!(bytes <= 560 * 1024, "{bytes}");
+    assert!(bytes <= 568 * 1024, "{bytes}");
 }
 
 #[test]

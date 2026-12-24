@@ -119,6 +119,7 @@ I.assignFiles = (id, files) => {
 // FileList: an array-like snapshot (`input.files`, `DataTransfer.files`).
 class FileList {
   constructor() { illegal(); }
+  get length() { return this[KEY]; }
   item(i) { return this[i >>> 0] ?? null; }
 }
 FileList.prototype[Symbol.iterator] = Array.prototype.values;
@@ -127,7 +128,7 @@ Object.defineProperty(FileList.prototype, Symbol.toStringTag, { value: 'FileList
 const fileList = files => {
   const list = {};
   for (let i = 0; i < files.length; i++) list[i] = files[i];
-  Object.defineProperty(list, 'length', { value: files.length, configurable: true });
+  Object.defineProperty(list, KEY, { value: files.length });
   return Object.setPrototypeOf(list, FileList.prototype);
 };
 const dataUrlOf = blob => `data:${blob.type || 'application/octet-stream'};base64,${N.btoa(toLatin1(blob[KEY].bytes))}`;
@@ -1526,16 +1527,17 @@ const G = globalThis;
 I.loadChunk('win');
 const { ID, KEY, ST, EV, memo, getters, defineProps, illegal, domErr, nstr, toIndex, setAttr, removeAttr, nid, wrap, insertNode, removeNode,
   replaceChildrenWith, staticList, liveElements, scrollPos, scrollToPoint, document, dispatch, Event, PointerEvent, FocusEvent, SubmitEvent,
-  ownState, navigate, HTMLElement, SVGElement, Element, DocumentFragment, HTML_CLASSES, URLI } = I;
+  ownState, navigate, HTMLElement, SVGElement, Element, DocumentFragment, HTML_CLASSES, URLI, Node } = I;
 class DOMRectList {
   constructor() { throw new TypeError("Failed to construct 'DOMRectList': Illegal constructor"); }
+  get length() { return this[KEY]; }
   item(i) { return this[i >>> 0] ?? null; }
 }
 DOMRectList.prototype[Symbol.iterator] = Array.prototype.values;
 // Array-like, not an Array, as in Chrome.
 const rectList = I.rectList = rects => {
   const list = Object.assign(Object.create(DOMRectList.prototype), rects);
-  Object.defineProperty(list, 'length', { value: rects.length, configurable: true });
+  Object.defineProperty(list, KEY, { value: rects.length });
   return list;
 };
 class DOMTokenList {
@@ -1592,7 +1594,7 @@ defineProps(DOMTokenList.prototype, {
 });
 DOMTokenList.prototype[Symbol.iterator] = function () { return tokens(this)[Symbol.iterator](); };
 
-class Attr {
+class Attr extends Node {
   constructor() { illegal(); }
 }
 // An Attr is [owner element or null, name, value while detached, namespace
@@ -1614,6 +1616,15 @@ getters(Attr.prototype, {
   prefix() { const n = this[KEY][1], i = n.indexOf(':'); return i > 0 && attrUri(this) ? n.slice(0, i) : null; },
   specified() { return true; },
   ownerElement() { return this[KEY][0]; },
+  // (Node's members, for a node outside of the tree.)
+  parentNode() { return null; },
+  parentElement() { return null; },
+  childNodes() { return memo(this, 'cn', () => staticList([])); },
+  firstChild() { return null; },
+  lastChild() { return null; },
+  previousSibling() { return null; },
+  nextSibling() { return null; },
+  isConnected() { const el = this[KEY][0]; return !!el && el.isConnected; },
   ownerDocument() { const el = this[KEY][0]; return el ? el.ownerDocument : I.document; },
   value: [function () {
     const [el, name, value] = this[KEY];
@@ -1626,6 +1637,15 @@ getters(Attr.prototype, {
 });
 Object.defineProperty(Attr.prototype, 'nodeValue', Object.getOwnPropertyDescriptor(Attr.prototype, 'value'));
 Object.defineProperty(Attr.prototype, 'textContent', Object.getOwnPropertyDescriptor(Attr.prototype, 'value'));
+defineProps(Attr.prototype, {
+  hasChildNodes() { return false; },
+  getRootNode() { return this; },
+  contains(other) { return other === this; },
+  isSameNode(other) { return other === this; },
+  isEqualNode(other) { return !!other && other.nodeType === 2 && other.localName === this.localName && other.namespaceURI === this.namespaceURI && other.value === this.value; },
+  normalize() {},
+  cloneNode() { return attrNode(null, this[KEY][1], this.value, attrUri(this)); },
+});
 class NamedNodeMap {
   constructor() { illegal(); }
 }
@@ -3516,7 +3536,7 @@ function hitElements(x, y, base) {
 }
 I.hitElement = hitElement;
 I.hitElements = hitElements;
-const { Node, CharacterData, Text, setData, idOf } = I;
+const { CharacterData, Text, setData, idOf } = I;
 function captureEvent(el, type) {
   const ev = new PointerEvent(type, { bubbles: true, composed: true, pointerId: 1, pointerType: 'mouse', isPrimary: true });
   ev[EV].trusted = true;
@@ -4573,18 +4593,21 @@ for (const k of ['id', 'startTime', 'endTime', 'pauseOnExit']) {
     enumerable: true, configurable: true,
   });
 }
-// `new VTTCue(start, end, text)`: settings kept as plain properties.
+const CUE = { text: String, vertical: String, snapToLines: Boolean, line: v => (v === 'auto' ? v : Number(v)), lineAlign: String, position: v => (v === 'auto' ? v : Number(v)), positionAlign: String, size: Number, align: String, region: v => v };
 function VTTCue(startTime, endTime, text) {
   if (!new.target) throw new TypeError("Failed to construct 'VTTCue': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
   if (arguments.length < 3) throw new TypeError(`Failed to construct 'VTTCue': 3 arguments required, but only ${arguments.length} present.`);
   const c = Reflect.construct(EventTarget, [], new.target);
-  c[KEY] = { id: '', startTime: Number(startTime), endTime: Number(endTime), pauseOnExit: false, track: null };
-  Object.assign(c, { text: String(text), vertical: '', snapToLines: true, line: 'auto', lineAlign: 'start', position: 'auto', positionAlign: 'auto', size: 100, align: 'center', region: null });
+  c[KEY] = { id: '', startTime: Number(startTime), endTime: Number(endTime), pauseOnExit: false, track: null,
+    text: String(text), vertical: '', snapToLines: true, line: 'auto', lineAlign: 'start', position: 'auto', positionAlign: 'auto', size: 100, align: 'center', region: null };
   return c;
 }
 Object.setPrototypeOf(VTTCue.prototype, TextTrackCue.prototype);
 Object.setPrototypeOf(VTTCue, TextTrackCue);
-VTTCue.prototype.getCueAsHTML = function () { const f = document.createDocumentFragment(); f.append(this.text); return f; };
+getters(VTTCue.prototype, Object.fromEntries(Object.keys(CUE).map(k => [k, [function () { return this[KEY][k]; }, function (v) { this[KEY][k] = CUE[k](v); }]])));
+defineProps(VTTCue.prototype, { getCueAsHTML() { const f = document.createDocumentFragment(); f.append(this.text); return f; } });
+I.lateHandlers(TextTrackCue, type => type === 'enter' || type === 'exit');
+I.lateHandlers(TextTrack, type => type === 'cuechange');
 // The track of a `<track>` element (`default` ones start showing).
 I.trackOf = el => memo(el, 'tk', () => new TextTrack(TT, el.getAttribute('kind') || 'subtitles', el.getAttribute('label') || '',
   el.getAttribute('srclang') || '', el.id, el.hasAttribute('default') ? 'showing' : 'disabled'));
@@ -5847,13 +5870,14 @@ getters(IdleDeadline.prototype, { didTimeout() { return false; } });
 I.idleDeadline = start => { const d = Object.create(IdleDeadline.prototype); d[KEY] = start; return d; };
 class DOMStringList {
   constructor() { throw new TypeError("Failed to construct 'DOMStringList': Illegal constructor"); }
+  get length() { return this[KEY]; }
   item(i) { return this[i >>> 0] ?? null; }
   contains(s) { return Array.prototype.includes.call(this, String(s)); }
 }
 DOMStringList.prototype[Symbol.iterator] = Array.prototype.values;
 I.stringList = strings => {
   const list = Object.assign(Object.create(DOMStringList.prototype), strings);
-  Object.defineProperty(list, 'length', { value: strings.length, configurable: true });
+  Object.defineProperty(list, KEY, { value: strings.length });
   return list;
 };
 for (const [C, tag] of [[IdleDeadline, 'IdleDeadline'], [DOMStringList, 'DOMStringList']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
@@ -7161,7 +7185,8 @@ const temporaryQuota = storageQuota(2147483648);
 const persistentQuota = storageQuota(0);
 // --- Interface objects of the window singletons --------------------------
 class Navigator { constructor() { illegal(); } }
-class Screen { constructor() { illegal(); } }
+class Screen extends EventTarget { constructor() { illegal(); } }
+I.lateHandlers(Screen, type => type === 'change');
 class Crypto { constructor() { illegal(); } }
 class Performance extends EventTarget { constructor() { illegal(); } }
 for (const [C, tag] of [[Navigator, 'Navigator'], [Screen, 'Screen'], [Crypto, 'Crypto'], [Performance, 'Performance']]) {
@@ -8257,6 +8282,7 @@ class CSSStyleRule extends CSSRule {
   }
   get cssRules() { return nestedRules.cssRules.call(this); }
 }
+const STYLE_RULE = Object.getOwnPropertyDescriptors(CSSStyleRule.prototype);
 I.defineProps(CSSStyleRule.prototype, { insertRule: nestedRules.insertRule, deleteRule: nestedRules.deleteRule });
 // Declarations after a nested rule.
 class CSSNestedDeclarations extends CSSRule {
@@ -8360,7 +8386,11 @@ class CSSFontFaceRule extends CSSRule {
   get style() { return this[KEY].style; }
   get cssText() { return `@font-face { ${this.style.cssText} }`; }
 }
-class CSSPageRule extends CSSStyleRule {
+class CSSPageRule extends CSSGroupingRule {
+  get selectorText() { return STYLE_RULE.selectorText.get.call(this); }
+  set selectorText(v) { STYLE_RULE.selectorText.set.call(this, v); }
+  get style() { return STYLE_RULE.style.get.call(this); }
+  set style(v) { this.style.cssText = v; }
   get cssText() { const t = this.style.cssText, name = this.selectorText; return `@page ${name ? name + ' ' : ''}{ ${t ? t + ' ' : ''}}`; }
 }
 class CSSNamespaceRule extends CSSRule {
@@ -11390,7 +11420,7 @@ const PARENT = {
   SVGLineElement: 'SVGGeometryElement', SVGPolylineElement: 'SVGGeometryElement', SVGPolygonElement: 'SVGGeometryElement',
   SVGTextPositioningElement: 'SVGTextContentElement', SVGTextElement: 'SVGTextPositioningElement', SVGTSpanElement: 'SVGTextPositioningElement', SVGTextPathElement: 'SVGTextContentElement',
   SVGDefsElement: 'SVGGraphicsElement', SVGSymbolElement: 'SVGGraphicsElement', SVGMarkerElement: 'SVGElement', SVGMaskElement: 'SVGElement',
-  SVGPatternElement: 'SVGElement', SVGClipPathElement: 'SVGGraphicsElement', SVGGradientElement: 'SVGElement',
+  SVGPatternElement: 'SVGElement', SVGClipPathElement: 'SVGElement', SVGGradientElement: 'SVGElement',
   SVGLinearGradientElement: 'SVGGradientElement', SVGRadialGradientElement: 'SVGGradientElement',
   SVGStopElement: 'SVGElement', SVGFilterElement: 'SVGElement', SVGTitleElement: 'SVGElement', SVGDescElement: 'SVGElement',
   SVGMetadataElement: 'SVGElement', SVGStyleElement: 'SVGElement', SVGScriptElement: 'SVGElement', SVGViewElement: 'SVGElement',
@@ -14237,6 +14267,63 @@ const SHAPES = [
   'WaveShaperNode:1 WebSocket:1 WebSocket.prototype.close:0 Worker:1 WritableStream.prototype.abort:0 WritableStreamDefaultController:0',
   'WritableStreamDefaultController.prototype.error:0 WritableStreamDefaultWriter.prototype.abort:0',
   'WritableStreamDefaultWriter.prototype.write:0 window.createImageBitmap:1',
+  'AudioParamMap.prototype.forEach:1 AudioProcessingEvent:2 AudioWorkletNode:2 CSSImageValue:0 CSSMathValue:0 CSSMatrixComponent:1',
+  'CSSNumericArray.prototype.forEach:1 CSSNumericArray:0 CSSNumericValue:0 CSSRotate:1 CSSScale:2 CSSStyleValue:0 CSSTransformComponent:0',
+  'CSSTransformValue.prototype.forEach:1 CSSTranslate:2 CSSUnparsedValue.prototype.forEach:1 Clipboard.prototype.write:1 ClipboardItem:1',
+  'CloseWatcher:0 CompositionEvent.prototype.initCompositionEvent:1 CookieChangeEvent:1 CookieStore.prototype.get:0',
+  'CookieStore.prototype.getAll:0 CookieStore.prototype.set:1 CredentialsContainer.prototype.store:1 CustomStateSet.prototype.forEach:1',
+  'DOMImplementation.prototype.createDocument:2 DOMImplementation.prototype.createHTMLDocument:0 DOMMatrix.fromMatrix:0',
+  'DOMMatrix.prototype.preMultiplySelf:0 DOMMatrixReadOnly.prototype.scaleNonUniform:0 DataTransferItemList.prototype.add:1',
+  'DeviceMotionEvent:1 DeviceOrientationEvent:1 Document.prototype.createElement:1 Element.prototype.checkVisibility:0',
+  'Element.prototype.getAnimations:0 EventCounts.prototype.forEach:1 EventTarget.prototype.when:1 FontFaceSet.prototype.check:1',
+  'FontFaceSet.prototype.forEach:1 FontFaceSet.prototype.load:1 Geolocation.prototype.getCurrentPosition:1',
+  'Geolocation.prototype.watchPosition:1 HTMLAllCollection.prototype.item:0 HTMLElement.prototype.focus:0',
+  'HTMLElement.prototype.showPopover:0 HTMLFormElement.prototype.requestSubmit:0 HTMLInputElement.prototype.setRangeText:1',
+  'HTMLInputElement.prototype.setSelectionRange:2 HTMLOptionsCollection.prototype.add:1 HTMLSelectElement.prototype.add:1',
+  'HTMLSelectElement.prototype.remove:0 HTMLTextAreaElement.prototype.setRangeText:1 HTMLTextAreaElement.prototype.setSelectionRange:2',
+  'Highlight.prototype.forEach:1 HighlightRegistry.prototype.forEach:1 History.prototype.go:0 History.prototype.pushState:2',
+  'History.prototype.replaceState:2 InputDeviceCapabilities:0 KeyboardEvent.prototype.initKeyboardEvent:1 LockManager.prototype.request:2',
+  'MathMLElement.prototype.focus:0 MediaMetadata:0 MediaSession.prototype.setCameraActive:1 MediaSession.prototype.setMicrophoneActive:1',
+  'MessageEvent.prototype.initMessageEvent:1 MouseEvent.prototype.initMouseEvent:1 NavigationPrecommitController.prototype.redirect:1',
+  'Observable.prototype.every:1 Observable.prototype.find:1 Observable.prototype.first:0 Observable.prototype.forEach:1',
+  'Observable.prototype.last:0 Observable.prototype.some:1 Observable.prototype.toArray:0 OfflineAudioCompletionEvent:2',
+  'Performance.prototype.clearMarks:0 Performance.prototype.clearMeasures:0 Performance.prototype.getEntriesByName:1',
+  'Performance.prototype.mark:1 Performance.prototype.measure:1 RTCIceCandidate:0 RTCSessionDescription:0',
+  'RTCStatsReport.prototype.forEach:1 ReadableStream.prototype.Symbol(Symbol.asyncIterator):0 ReportingObserver:1',
+  'SVGElement.prototype.focus:0 SVGGeometryElement.prototype.isPointInFill:0 SVGGeometryElement.prototype.isPointInStroke:0',
+  'SVGSVGElement.prototype.suspendRedraw:1 SVGSVGElement.prototype.unsuspendRedraw:1 SVGTextContentElement.prototype.getCharNumAtPosition:0',
+  'ScreenOrientation.prototype.lock:1 Selection.prototype.modify:0 SpeechSynthesisErrorEvent:2 SpeechSynthesisEvent:2',
+  'SpeechSynthesisUtterance:0 StorageEvent.prototype.initStorageEvent:1 StylePropertyMap:0 StylePropertyMapReadOnly.prototype.forEach:1',
+  'StylePropertyMapReadOnly:0 TaskPriorityChangeEvent:2 TextEvent.prototype.initTextEvent:1 TextEvent:0 TextTrack:0 TextTrackList:0',
+  'UIEvent.prototype.initUIEvent:1 ViewTransitionTypeSet.prototype.forEach:1 WebGL2RenderingContext.prototype.bufferData:3',
+  'WebGL2RenderingContext.prototype.bufferSubData:3 WebGL2RenderingContext.prototype.clearBufferfv:3',
+  'WebGL2RenderingContext.prototype.clearBufferiv:3 WebGL2RenderingContext.prototype.clearBufferuiv:3',
+  'WebGL2RenderingContext.prototype.clientWaitSync:3 WebGL2RenderingContext.prototype.compressedTexImage2D:7',
+  'WebGL2RenderingContext.prototype.compressedTexImage3D:8 WebGL2RenderingContext.prototype.compressedTexSubImage2D:8',
+  'WebGL2RenderingContext.prototype.compressedTexSubImage3D:10 WebGL2RenderingContext.prototype.getBufferSubData:3',
+  'WebGL2RenderingContext.prototype.invalidateFramebuffer:2 WebGL2RenderingContext.prototype.invalidateSubFramebuffer:6',
+  'WebGL2RenderingContext.prototype.readPixels:7 WebGL2RenderingContext.prototype.texImage2D:6',
+  'WebGL2RenderingContext.prototype.texImage3D:10 WebGL2RenderingContext.prototype.texSubImage2D:7',
+  'WebGL2RenderingContext.prototype.texSubImage3D:11 WebGL2RenderingContext.prototype.uniform1fv:2',
+  'WebGL2RenderingContext.prototype.uniform1iv:2 WebGL2RenderingContext.prototype.uniform1uiv:2',
+  'WebGL2RenderingContext.prototype.uniform2fv:2 WebGL2RenderingContext.prototype.uniform2iv:2',
+  'WebGL2RenderingContext.prototype.uniform2uiv:2 WebGL2RenderingContext.prototype.uniform3fv:2',
+  'WebGL2RenderingContext.prototype.uniform3iv:2 WebGL2RenderingContext.prototype.uniform3uiv:2',
+  'WebGL2RenderingContext.prototype.uniform4fv:2 WebGL2RenderingContext.prototype.uniform4iv:2',
+  'WebGL2RenderingContext.prototype.uniform4uiv:2 WebGL2RenderingContext.prototype.uniformMatrix2fv:3',
+  'WebGL2RenderingContext.prototype.uniformMatrix2x3fv:3 WebGL2RenderingContext.prototype.uniformMatrix2x4fv:3',
+  'WebGL2RenderingContext.prototype.uniformMatrix3fv:3 WebGL2RenderingContext.prototype.uniformMatrix3x2fv:3',
+  'WebGL2RenderingContext.prototype.uniformMatrix3x4fv:3 WebGL2RenderingContext.prototype.uniformMatrix4fv:3',
+  'WebGL2RenderingContext.prototype.uniformMatrix4x2fv:3 WebGL2RenderingContext.prototype.uniformMatrix4x3fv:3',
+  'WebGL2RenderingContext.prototype.waitSync:3 WebGLRenderingContext.prototype.bufferData:3 WebGLRenderingContext.prototype.bufferSubData:3',
+  'WebGLRenderingContext.prototype.compressedTexImage2D:7 WebGLRenderingContext.prototype.compressedTexSubImage2D:8',
+  'WebGLRenderingContext.prototype.readPixels:7 WebGLRenderingContext.prototype.texImage2D:6',
+  'WebGLRenderingContext.prototype.texSubImage2D:7 WebGLRenderingContext.prototype.uniform1fv:2',
+  'WebGLRenderingContext.prototype.uniform1iv:2 WebGLRenderingContext.prototype.uniform2fv:2 WebGLRenderingContext.prototype.uniform2iv:2',
+  'WebGLRenderingContext.prototype.uniform3fv:2 WebGLRenderingContext.prototype.uniform3iv:2 WebGLRenderingContext.prototype.uniform4fv:2',
+  'WebGLRenderingContext.prototype.uniform4iv:2 WebGLRenderingContext.prototype.uniformMatrix2fv:3',
+  'WebGLRenderingContext.prototype.uniformMatrix3fv:3 WebGLRenderingContext.prototype.uniformMatrix4fv:3 WebKitCSSMatrix.fromMatrix:0',
+  'WebKitCSSMatrix.prototype.preMultiplySelf:0 structuredClone:1',
 ].join(' ').split(' ');
 let shapes = SHAPES;
 I.fixShapes = () => {

@@ -103,26 +103,25 @@ getters(RTCIceCandidate.prototype, Object.fromEntries(Object.entries({
 }).map(([name, key]) => [name, function () { return this[KEY][key] ?? null; }])));
 
 // --- events and errors ------------------------------------------------------
-const wantsInit = (Base, name, member, check) => {
-  const C = { [name]: class extends Base {
-    constructor(type, init) {
-      needArgs(arguments.length, 2, name);
+const wantsInit = (name, fields, member, check) => {
+  const C = evClass(Event, name, fields, null, {
+    before(args, init) {
+      needArgs(args, 2, name);
       if (init === null || typeof init !== 'object') throw new TypeError(`Failed to construct '${name}': The provided value is not of type '${name}Init'.`);
       if (member && init[member] === undefined) throw new TypeError(`Failed to construct '${name}': Failed to read the '${member}' property from '${name}Init': Required member is undefined.`);
       if (check) check(init);
-      super(type, init);
-    }
-  } }[name];
+    },
+  });
   Object.defineProperty(C, 'length', { value: 2 });
   tag(C);
   return C;
 };
 const RTCPeerConnectionIceEvent = evClass(Event, 'RTCPeerConnectionIceEvent', { candidate: null });
-const RTCPeerConnectionIceErrorEvent = wantsInit(evClass(Event, 'RTCPeerConnectionIceErrorEvent', { address: null, port: null, hostCandidate: '', url: '', errorCode: 0, errorText: '' }), 'RTCPeerConnectionIceErrorEvent', 'errorCode');
-const RTCDataChannelEvent = wantsInit(evClass(Event, 'RTCDataChannelEvent', { channel: null }), 'RTCDataChannelEvent', 'channel', init => {
+const RTCPeerConnectionIceErrorEvent = wantsInit('RTCPeerConnectionIceErrorEvent', { address: null, port: null, hostCandidate: '', url: '', errorCode: 0, errorText: '' }, 'errorCode');
+const RTCDataChannelEvent = wantsInit('RTCDataChannelEvent', { channel: null }, 'channel', init => {
   if (!(init.channel instanceof RTCDataChannel)) throw new TypeError("Failed to construct 'RTCDataChannelEvent': Failed to read the 'channel' property from 'RTCDataChannelEventInit': Failed to convert value to 'RTCDataChannel'.");
 });
-const RTCErrorEvent = wantsInit(evClass(Event, 'RTCErrorEvent', { error: null }), 'RTCErrorEvent', 'error');
+const RTCErrorEvent = wantsInit('RTCErrorEvent', { error: null }, 'error');
 const ERROR_DETAILS = ['data-channel-failure', 'dtls-failure', 'fingerprint-failure', 'hardware-encoder-error', 'hardware-encoder-not-available', 'sctp-failure', 'sdp-syntax-error'];
 class RTCError extends DOMException {
   constructor(init, message = '') {
@@ -478,7 +477,7 @@ getters(RTCRtpTransceiver.prototype, {
   }],
   currentDirection() { const f = facts(this); return f ? f[4] : 'stopped'; },
 });
-const RTCTrackEvent = wantsInit(evClass(Event, 'RTCTrackEvent', { receiver: null, track: null, streams: null, transceiver: null }), 'RTCTrackEvent', null, init => {
+const RTCTrackEvent = wantsInit('RTCTrackEvent', { receiver: null, track: null, streams: null, transceiver: null }, null, init => {
   for (const [m, C] of [['receiver', RTCRtpReceiver], ['track', null], ['transceiver', RTCRtpTransceiver]]) {
     const at = `Failed to construct 'RTCTrackEvent': Failed to read the '${m}' property from 'RTCTrackEventInit': `;
     if (init[m] === undefined) throw new TypeError(at + 'Required member is undefined.');

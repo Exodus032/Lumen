@@ -13,7 +13,7 @@ const LS = Symbol('listeners');
 const HS = Symbol('handlers');
 const EV = Symbol('event');
 const defineProps = (o, props) => {
-  for (const k of Object.keys(props)) Object.defineProperty(o, k, { value: props[k], writable: true, configurable: true, enumerable: false });
+  for (const k of Object.keys(props)) Object.defineProperty(o, k, { value: props[k], writable: true, configurable: true, enumerable: o !== G || (typeof props[k] === 'function' && !('prototype' in props[k])) });
 };
 const getters = (o, map) => {
   for (const k of Object.keys(map)) {

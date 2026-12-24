@@ -956,7 +956,7 @@ Object.defineProperty(URLPattern.prototype, Symbol.toStringTag, { value: 'URLPat
 // items, view transitions, close watchers …
 const { I, N } = this;
 I.loadChunk('win');
-const { KEY, ID, Event, UIEvent, EventTarget, evClass, dispatch, domErr, getters, defineProps, getHandler, setHandler, needArgs } = I;
+const { KEY, ID, EV, Event, UIEvent, EventTarget, evClass, dispatch, domErr, getters, defineProps, getHandler, setHandler, needArgs } = I;
 const G = globalThis;
 const illegal = name => { throw new TypeError(`Failed to construct '${name}': Illegal constructor`); };
 const tag = (...classes) => { for (const C of classes) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true }); };
@@ -964,7 +964,7 @@ const handler = (C, ...types) => { for (const t of types) Object.defineProperty(
 // Array-likes with `item` and iteration.
 const fill = (C, items) => {
   const list = Object.assign(Object.create(C.prototype), items);
-  Object.defineProperty(list, 'length', { value: items.length, configurable: true });
+  Object.defineProperty(list, KEY, { value: items.length });
   return list;
 };
 
@@ -985,25 +985,24 @@ class Touch {
 getters(Touch.prototype, Object.fromEntries(['identifier', 'target', ...TOUCH_NUMBERS].map(k => [k, function () { return this[KEY][k]; }])));
 class TouchList {
   constructor() { illegal('TouchList'); }
+  get length() { return this[KEY]; }
   item(i) { return this[i >>> 0] ?? null; }
 }
 TouchList.prototype[Symbol.iterator] = Array.prototype.values;
 const LISTS = ['touches', 'targetTouches', 'changedTouches'];
-class TouchEvent extends evClass(UIEvent, 'TouchEvent', { altKey: false, metaKey: false, ctrlKey: false, shiftKey: false }) {
-  constructor(type, init) {
-    needArgs(arguments.length, 1, 'TouchEvent');
-    super(type, init);
+const TouchEvent = evClass(UIEvent, 'TouchEvent', { touches: null, targetTouches: null, changedTouches: null, altKey: false, metaKey: false, ctrlKey: false, shiftKey: false }, null, {
+  before(args) { needArgs(args, 1, 'TouchEvent'); },
+  after(ev, init) {
     for (const k of LISTS) {
       const v = init && init[k];
       const bad = why => { throw new TypeError(`Failed to construct 'TouchEvent': Failed to read the '${k}' property from 'TouchEventInit': ${why}`); };
       if (v !== undefined && (v === null || typeof v !== 'object' || typeof v[Symbol.iterator] !== 'function')) bad('The provided value cannot be converted to a sequence.');
       const list = v === undefined ? [] : [...v];
       if (!list.every(t => t instanceof Touch)) bad("Failed to convert value to 'Touch'.");
-      Object.defineProperty(this, k, { value: fill(TouchList, list), enumerable: true, configurable: true });
+      ev[EV]['$' + k] = fill(TouchList, list);
     }
-  }
-}
-Object.defineProperty(TouchEvent, 'length', { value: 1 });
+  },
+});
 
 // --- motion and orientation -------------------------------------------------
 // (No sensors: the events only come from script.)

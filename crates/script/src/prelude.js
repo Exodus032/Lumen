@@ -54,9 +54,23 @@ const evaluate = eval;
 I.NativeFunction = Function;
 // `window.event` (non-standard): the event whose listeners are running.
 let winEvent;
-const defineProps = (o, props) => {
-  for (const k of Object.keys(props)) Object.defineProperty(o, k, { value: props[k], writable: true, configurable: true, enumerable: false });
+// Operations are enumerable, also the window's; its interfaces and namespaces
+// are not, and its singletons are accessors (Web IDL).
+const SINGLETONS = ' navigator crypto cookieStore speechSynthesis caches indexedDB customElements trustedTypes ';
+const REPLACEABLE = ' locationbar menubar personalbar scrollbars statusbar toolbar external screen visualViewport performance scheduler navigation ';
+const defineProps = (o, props, enumerable = true) => {
+  for (const k of Object.keys(props)) {
+    const value = props[k];
+    if (o !== G) Object.defineProperty(o, k, { value, writable: true, configurable: true, enumerable });
+    else if (REPLACEABLE.includes(` ${k} `) || SINGLETONS.includes(` ${k} `)) {
+      const at = { __proto__: null, get [k]() { return value; }, set [k](v) { Object.defineProperty(G, k, { value: v, writable: true, configurable: true, enumerable: true }); } };
+      const d = Object.getOwnPropertyDescriptor(at, k);
+      Object.defineProperty(G, k, { get: d.get, set: REPLACEABLE.includes(` ${k} `) ? d.set : undefined, configurable: true, enumerable: true });
+    } else Object.defineProperty(G, k, { value, writable: true, configurable: true, enumerable: typeof value === 'function' && !('prototype' in value) });
+  }
 };
+// An interface written with class syntax (`lock`: its constants are complete).
+const fixInterface = (C, lock = false) => { N.fixInterface(C, true, lock); N.fixInterface(C.prototype, false, lock); return C; };
 const getters = (proto, map) => {
   for (const k of Object.keys(map)) {
     const d = map[k];
@@ -517,10 +531,13 @@ const eventGetters = (proto, keys) => { for (const k of keys) { const f = '$' + 
 // a class by name.
 let eventMembers = [];
 function installEvents() { const l = eventMembers; eventMembers = null; for (let i = 0; i < l.length; i += 2) eventGetters(l[i], l[i + 1]); }
-const evClass = (Base, name, fields, extra) => {
+// (`checks`: `before(arguments.length, init)` and `after(event, init)` run in the
+// constructor.)
+const evClass = (Base, name, fields, extra, checks) => {
   const keys = Object.keys(fields);
   const C = { [name]: class extends Base {
     constructor(type, init) {
+      if (checks && checks.before) checks.before(arguments.length, init);
       super(type, init);
       init = init || {};
       // (Platform events pass `[KEY]`: their members are exact, so a message
@@ -528,6 +545,7 @@ const evClass = (Base, name, fields, extra) => {
       if (eventMembers) installEvents();
       const s = this[EV];
       for (const k of keys) s['$' + k] = init[k] !== undefined || (init[KEY] && k in init) ? init[k] : fields[k];
+      if (checks && checks.after) checks.after(this, init);
     }
   } }[name];
   if (eventMembers) eventMembers.push(C.prototype, keys); else eventGetters(C.prototype, keys);
@@ -940,7 +958,7 @@ class Node extends EventTarget {
 Object.setPrototypeOf(Node.prototype, handlerProxy);
 const NODE_TYPES = { ELEMENT_NODE: 1, ATTRIBUTE_NODE: 2, TEXT_NODE: 3, CDATA_SECTION_NODE: 4, PROCESSING_INSTRUCTION_NODE: 7, COMMENT_NODE: 8, DOCUMENT_NODE: 9, DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11, DOCUMENT_POSITION_DISCONNECTED: 1, DOCUMENT_POSITION_PRECEDING: 2, DOCUMENT_POSITION_FOLLOWING: 4, DOCUMENT_POSITION_CONTAINS: 8, DOCUMENT_POSITION_CONTAINED_BY: 16, DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: 32 };
 Object.assign(Node, NODE_TYPES);
-for (const k of Object.keys(NODE_TYPES)) Object.defineProperty(Node.prototype, k, { value: NODE_TYPES[k] });
+for (const k of Object.keys(NODE_TYPES)) Object.defineProperty(Node.prototype, k, { value: NODE_TYPES[k], enumerable: true });
 const nid = n => {
   const id = n[ID];
   if (id === undefined) throw new TypeError('Illegal invocation');
@@ -1208,6 +1226,7 @@ function htmlClass(name) {
     // adds to this prototype.)
     else if (FORM_CLASSES.includes(' ' + name + ' ')) { if (!('forms' in loaded)) { lazyLayer(C.prototype, 'forms'); lateOwn(C.prototype, 'forms'); } }
     else if (!('dom' in loaded)) { lazyLayer(C.prototype, 'dom'); lateOwn(C.prototype, 'dom'); }
+    if (init) fixInterface(C);
   }
   return C;
 }
@@ -1229,13 +1248,18 @@ for (const entry of HTML_CLASS_ENTRIES.split(' ')) {
   const name = entry.slice(0, entry.indexOf(':'));
   // (Script that names a class may read its prototype's own properties: they
   // are installed first.)
-  Object.defineProperty(G, name, { get() {
+  Object.defineProperty(G, name, { get: function pending() {
     const C = htmlClass(name);
     loadChunk(FORM_CLASSES.includes(` ${name} `) ? 'forms' : 'dom');
     defineProps(G, { [name]: C });
     return C;
   }, configurable: true });
 }
+// Whether window property `name` is such an accessor still.
+const htmlPending = name => {
+  const d = name.startsWith('HTML') && Object.getOwnPropertyDescriptor(G, name);
+  return !!d && d.get !== undefined && d.get.name === 'pending';
+};
 // Tag → class name, built on first element wrapper (an empty context keeps
 // only the compact entry table).
 let tagClasses;
@@ -1791,10 +1815,18 @@ N.lateOwnHook((o, k) => {
   if (o === G) {
     const chunk = typeof k === 'string' && N.lazyOf(k);
     if (chunk) loadChunk(chunk);
+    else if (typeof k === 'string') { if (htmlPending(k)) G[k]; }
+    else if (k === undefined) {
+      // The whole list: what still waits for its first use is on it.
+      N.markLateOwn(G, false);
+      const list = N.lazyChunks();
+      for (let i = 0, j; i < list.length; i = j + 1) { j = list.indexOf(' ', i); if (j < 0) j = list.length; loadChunk(list.slice(i, j)); }
+      for (const entry of HTML_CLASS_ENTRIES.split(' ')) { const name = entry.slice(0, entry.indexOf(':')); if (htmlPending(name)) G[name]; }
+    }
     return true;
   }
   let found = false;
-  for (let e = lateOwns; e; e = e.next) if (e.object === o) { found = true; if (e.chunk) loadChunk(e.chunk); else if (k !== null) defineHandlers(o, e.types, k); }
+  for (let e = lateOwns; e; e = e.next) if (e.object === o) { found = true; if (e.chunk) loadChunk(e.chunk); else if (k !== null) defineHandlers(o, e.types, k || undefined); }
   return found;
 });
 function loadChunk(name) {
@@ -1812,6 +1844,7 @@ function defineChunk(name) {
   for (const k of Object.keys(exports)) {
     const v = exports[k], proto = typeof v === 'function' && /^[A-Z]/.test(k) ? v.prototype : null;
     // An interface's instances are `[object Name]`.
+    if (proto && !Object.prototype.hasOwnProperty.call(G, k)) fixInterface(v, !HTML_CLASSES[k]);
     if (proto && !Object.prototype.hasOwnProperty.call(proto, Symbol.toStringTag)) Object.defineProperty(proto, Symbol.toStringTag, { value: v.name, configurable: true });
     if (!Object.prototype.hasOwnProperty.call(G, k)) defineProps(G, { [k]: v });
   }
@@ -1872,12 +1905,12 @@ function defineChunk(name) {
   };
   const num = cached('NumberFormat'), dtAll = cached('DateTimeFormat', 'all'), dtDate = cached('DateTimeFormat', 'date'), dtTime = cached('DateTimeFormat', 'time');
   let ascii, cmp;
-  defineProps(Number.prototype, { toLocaleString(l, o) { return num(l, o).format(Number.prototype.valueOf.call(this)); } });
+  defineProps(Number.prototype, { toLocaleString(l, o) { return num(l, o).format(Number.prototype.valueOf.call(this)); } }, false);
   defineProps(Date.prototype, {
     toLocaleString(l, o) { return Number.isNaN(+this) ? 'Invalid Date' : dtAll(l, o).format(this); },
     toLocaleDateString(l, o) { return Number.isNaN(+this) ? 'Invalid Date' : dtDate(l, o).format(this); },
     toLocaleTimeString(l, o) { return Number.isNaN(+this) ? 'Invalid Date' : dtTime(l, o).format(this); },
-  });
+  }, false);
   defineProps(String.prototype, {
     localeCompare(that, l, o) {
       if (l === undefined && o === undefined) {
@@ -1889,7 +1922,7 @@ function defineChunk(name) {
     },
     toLocaleUpperCase(l) { return II().caseMap(l, true, String(this)); },
     toLocaleLowerCase(l) { return II().caseMap(l, false, String(this)); },
-  });
+  }, false);
 }
 lazyLayer(Element.prototype, 'dom');
 lazyLayer(Document.prototype, 'dom');
@@ -1904,7 +1937,9 @@ lateOwn(SVGElement.prototype, 'svg');
   lateHandlers(Document, type => ofElements(type) || FULLSCREEN_EVENTS.includes(` ${type} `) || type === 'readystatechange' || type === 'visibilitychange');
 }
 N.markLateOwn(G, true);
+for (const C of [Event, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, CustomEvent, EventTarget, Node, CharacterData, Text, Comment, DocumentType, DocumentFragment, Element, HTMLElement, SVGElement, MathMLElement, Document, HTMLDocument, NodeList, HTMLCollection, Window]) fixInterface(C, true);
 Object.assign(I, {
+  fixInterface,
   assign: Object.assign, addTimer, clearTimer,
   wrap, idOf, ID, EV, KEY, ST, LS, dispatch, evs, report, domErr, staticList, document, navigate, defineProps, getters,
   Event, EventTarget, Node, MutationRecordProto, mark() { epoch++; }, getHandler, setHandler, evClass,

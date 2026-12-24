@@ -19019,8 +19019,8 @@ static bool lumen_called_by_platform(JSContext *ctx)
 
 /* Lumen patch: objects whose own properties are defined when needed. Lookups
    that miss reach a proxy further up the prototype chain; reflection on the
-   object itself asks its realm's hook `(object, name, undefined for all or
-   null for its prototype)`, which
+   object itself asks its realm's hook `(object, name, undefined for all,
+   false for the enumerable ones or null for its prototype)`, which
    defines them and returns true (false: not an object of that realm). */
 JS_EXTERN void JS_SetLateOwnHook(JSContext *ctx, JSValueConst hook);
 void JS_SetLateOwnHook(JSContext *ctx, JSValueConst hook)
@@ -19035,6 +19035,48 @@ void JS_MarkLateOwn(JSValueConst obj, bool late)
         JS_VALUE_GET_OBJ(obj)->has_late_own = late;
 }
 
+/* Lumen patch: gives the members of an interface written with class syntax
+   the attributes of Web IDL: operations and attributes are enumerable,
+   constants (upper case, a number) also read-only with `lock`; symbols are
+   not listed.
+   `obj` is the interface object or its prototype. */
+JS_EXTERN int JS_FixInterface(JSContext *ctx, JSValueConst obj, bool is_ctor, bool lock);
+int JS_FixInterface(JSContext *ctx, JSValueConst obj, bool is_ctor, bool lock)
+{
+    JSObject *p;
+    uint32_t i;
+
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return 0;
+    p = JS_VALUE_GET_OBJ(obj);
+    if (p->is_exotic)
+        return 0;
+    for(i = 0; i < p->shape->prop_count; i++) {
+        JSShapeProperty *prs = get_shape_prop(p->shape) + i;
+        int flags = prs->flags;
+        JSAtom atom = prs->atom;
+
+        if (atom == JS_ATOM_NULL || atom == JS_ATOM_constructor)
+            continue;
+        if (is_ctor && (atom == JS_ATOM_length || atom == JS_ATOM_name || atom == JS_ATOM_prototype))
+            continue;
+        if (JS_AtomGetKind(ctx, atom) != JS_ATOM_KIND_STRING) {
+            flags &= ~JS_PROP_ENUMERABLE;
+        } else {
+            flags |= JS_PROP_ENUMERABLE;
+            if (lock && (flags & JS_PROP_TMASK) == JS_PROP_NORMAL &&
+                JS_VALUE_GET_TAG(p->prop[i].u.value) == JS_TAG_INT && !__JS_AtomIsTaggedInt(atom)) {
+                JSString *s = ctx->rt->atom_array[atom];
+                if (!s->is_wide_char && s->len && str8(s)[0] >= 'A' && str8(s)[0] <= 'Z')
+                    flags &= ~(JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+            }
+        }
+        if (js_update_property_flags(ctx, p, &prs, flags))
+            return -1;
+    }
+    return 0;
+}
+
 static no_inline int lumen_ask_late_own(JSContext *ctx, JSObject *p, JSAtom prop,
                                         int proto)
 {
@@ -19045,15 +19087,22 @@ static no_inline int lumen_ask_late_own(JSContext *ctx, JSObject *p, JSAtom prop
     int i, n = 0, done = 0;
 
     if (prop != JS_ATOM_NULL) {
-        if (JS_AtomGetKind(ctx, prop) != JS_ATOM_KIND_STRING ||
-            find_own_property1(p, prop))
+        JSShapeProperty *prs;
+        if (JS_AtomGetKind(ctx, prop) != JS_ATOM_KIND_STRING)
+            return 0;
+        prs = find_own_property1(p, prop);
+        /* (The window's accessors may stand for an interface.) */
+        if (prs && (p != JS_VALUE_GET_OBJ(ctx->global_obj) ||
+                    (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET))
             return 0;
     }
     /* (Script's `x.__proto__` arrives through the proxy's trap: 2.) */
     if (proto < 2 && lumen_called_by_platform(ctx))
         return 0;
-    if (proto)
+    if (proto > 0)
         key = JS_NULL;
+    else if (proto < 0)
+        key = JS_FALSE;
     if (prop != JS_ATOM_NULL) {
         key = JS_AtomToString(ctx, prop);
         if (JS_IsException(key))
@@ -19098,6 +19147,15 @@ static force_inline int js_late_own(JSContext *ctx, JSValueConst obj, JSAtom pro
         likely(!JS_VALUE_GET_OBJ(obj)->has_late_own))
         return 0;
     return lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(obj), prop, 0);
+}
+
+/* The same before listing the enumerable properties of `obj` or adding some. */
+static force_inline int js_late_own_enumerable(JSContext *ctx, JSValueConst obj)
+{
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT ||
+        likely(!JS_VALUE_GET_OBJ(obj)->has_late_own))
+        return 0;
+    return lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(obj), JS_ATOM_NULL, -1);
 }
 
 static JSContext *lumen_find_realm(JSRuntime *rt, int32_t id)
@@ -42842,7 +42900,7 @@ static JSValue js_object_defineProperties(JSContext *ctx, JSValueConst this_val,
 {
     // defineProperties(obj, properties)
     JSValueConst obj = argv[0];
-    if (js_late_own(ctx, obj, JS_ATOM_NULL) ||
+    if (js_late_own_enumerable(ctx, obj) ||
         JS_ObjectDefineProperties(ctx, obj, argv[1]))
         return JS_EXCEPTION;
     return js_dup(obj);
@@ -43035,7 +43093,7 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
     obj = JS_ToObject(ctx, obj1);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
-    if (js_late_own(ctx, obj, JS_ATOM_NULL)) {
+    if (flags & JS_GPN_ENUM_ONLY ? js_late_own_enumerable(ctx, obj) : js_late_own(ctx, obj, JS_ATOM_NULL)) {
         JS_FreeValue(ctx, obj);
         return JS_EXCEPTION;
     }

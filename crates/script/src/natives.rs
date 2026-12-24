@@ -1666,6 +1666,22 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             crate::realm::mark_late_own(&object, late)
         })?,
     )?;
+    n.set(
+        "fixInterface",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, object: Value<'js>, is_ctor: bool, lock: bool| {
+            crate::realm::fix_interface(&ctx, &object, is_ctor, lock)
+        })?,
+    )?;
+    // The names of all chunks with lazy globals.
+    n.set(
+        "lazyChunks",
+        Function::new(ctx.clone(), || {
+            let mut chunks: Vec<&str> = crate::context::LAZY_GLOBALS.values().copied().collect();
+            chunks.sort_unstable();
+            chunks.dedup();
+            chunks.join(" ")
+        })?,
+    )?;
     // The chunk of a lazy global (eager: undeclared names ask it before any
     // other native runs).
     n.set(

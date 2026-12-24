@@ -557,3 +557,36 @@ fn members_show_when_an_object_is_inspected() {
         assert!(f.errors().is_empty(), "{js}: {:?}", f.errors());
     }
 }
+
+/// The attributes Web IDL gives the members of interfaces, as script that
+/// copies, patches or lists them sees them (expected values: Chromium's).
+#[test]
+fn members_are_listed_like_in_chrome() {
+    let mut f = fixture();
+    f.run(ATTEMPT);
+    f.run("const flags = (o, k) => { const d = Object.getOwnPropertyDescriptor(o, k); return (d.get ? 'g' : '') + (d.set ? 's' : '') + (d.enumerable ? 'E' : '') + (d.configurable ? 'C' : '') + (d.writable ? 'W' : ''); };");
+    f.run("const all = Object.getOwnPropertyNames(window);");
+    check(
+        &mut f,
+        &[
+            ("['XMLHttpRequest', 'Worker', 'HTMLDivElement', 'Image', 'fetch', 'performance'].every(k => all.includes(k))", "true"),
+            ("flags(window, 'HTMLDivElement') + ' ' + flags(window, 'XMLHttpRequest')", "CW CW"),
+            ("[flags(window, 'fetch'), flags(window, 'matchMedia'), flags(window, 'navigator'), flags(window, 'performance')].join()", "ECW,ECW,gEC,gsEC"),
+            ("[flags(Node.prototype, 'appendChild'), flags(Element.prototype, 'setAttribute'), flags(XMLHttpRequest.prototype, 'open'), flags(Event.prototype, 'type')].join()", "ECW,ECW,ECW,gEC"),
+            ("[flags(Node.prototype, 'constructor'), flags(Node, 'ELEMENT_NODE'), flags(XMLHttpRequest.prototype, 'DONE'), flags(NodeList.prototype, Symbol.iterator)].join()", "CW,E,E,CW"),
+            ("[flags(Date.prototype, 'toLocaleString'), flags(String.prototype, 'localeCompare')].join()", "CW,CW"),
+            ("(() => { window.performance = 1; const r = performance; delete window.performance; return r; })()", "1"),
+            ("[screen instanceof EventTarget, Object.getPrototypeOf(Attr) === Node, Object.getPrototypeOf(TouchEvent.prototype) === UIEvent.prototype, Object.getPrototypeOf(RTCTrackEvent) === Event].join()", "true,true,true,true"),
+        ],
+    );
+    // An attribute node answers what Node's members ask.
+    f.run("const el = document.createElement('p'); el.setAttribute('a', '1'); const at = el.getAttributeNode('a');");
+    check(
+        &mut f,
+        &[
+            ("[at instanceof Node, at.parentNode, at.childNodes.length, at.nodeType, at.isConnected, at.cloneNode().value, at.isEqualNode(at.cloneNode())].join()", "true,,0,2,false,1,true"),
+            ("(() => { const c = new VTTCue(0, 1, 'x'); c.line = 3; return ['text' in VTTCue.prototype, Object.keys(c).length, c.text, c.line].join(); })()", "true,0,x,3"),
+            ("(() => { const t = new TouchEvent('touchstart', { ctrlKey: true }); return ['touches' in TouchEvent.prototype, t.touches.length, t.ctrlKey].join(); })()", "true,0,true"),
+        ],
+    );
+}
