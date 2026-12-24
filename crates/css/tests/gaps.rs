@@ -752,3 +752,35 @@ fn individual_transforms_animate() {
     assert_eq!(map.get(x).unwrap().height, LengthPercentageAuto::Px(9.0));
     assert!(map.take_motion().is_empty());
 }
+
+/// A value through `var()` has the computed text of the same value written
+/// out, and what a reference comes to does not merge with its neighbours.
+#[test]
+fn texts_of_values_with_variables() {
+    for (property, before, value, after) in [
+        ("aspect-ratio", "", "16 / 9", ""),
+        ("aspect-ratio", "", "16", " / 9"),
+        ("user-select", "", "all", ""),
+        ("outline-style", "", "auto", ""),
+        ("max-width", "", "stretch", ""),
+        ("row-gap", "", "0", ""),
+    ] {
+        let text = |css: String| {
+            let (_, x) = styles(&css);
+            x.property_text(property).map(|t| t.to_string())
+        };
+        let direct = text(format!("#x {{ {property}: {before}{value}{after} }}"));
+        assert!(direct.is_some(), "{property}");
+        let through = format!("#x {{ --v: {value}; {property}: {before}var(--v){after} }}");
+        assert_eq!(text(through), direct, "{property}: {value}{after}");
+    }
+    let (_, x) = styles(
+        "#x { --c: red; background: linear-gradient(var(--c), blue) fixed; list-style: var(--n, square) url(a.png) }",
+    );
+    let text = |name| x.property_text(name).map(|t| t.to_string());
+    assert_eq!(text("background-attachment").as_deref(), Some("fixed"));
+    let image = text("list-style-image").unwrap_or_default();
+    assert!(image.contains("a.png"), "{image}");
+    let (_, x) = styles("#x { --one: 1; width: 7px; width: var(--one)px }");
+    assert_eq!(x.width, LengthPercentageAuto::Auto);
+}

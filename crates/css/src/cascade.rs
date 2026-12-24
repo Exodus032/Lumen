@@ -3426,12 +3426,24 @@ fn subst_into(
     out: &mut String,
     lookup: &mut dyn FnMut(&str) -> Option<Arc<str>>,
 ) -> PResult<()> {
+    // An empty comment keeps what a reference came to apart from its
+    // neighbours (`var(--a)px` is not `1px`), where they could merge.
+    fn part(out: &mut String, next: &str) {
+        let apart = |c: char| c.is_ascii_whitespace() || "()[]{},/:;".contains(c);
+        if !out.ends_with(apart) && !next.starts_with(apart) && !out.is_empty() {
+            out.push_str("/**/");
+        }
+    }
+    let mut replaced = false;
     loop {
         let start = input.position();
         let tok = match input.next_including_whitespace_and_comments() {
             Ok(t) => t.clone(),
             Err(_) => return Ok(()),
         };
+        if std::mem::take(&mut replaced) {
+            part(out, input.slice_from(start));
+        }
         match &tok {
             Token::Function(name) if matches!(&*lower(name), "var" | "env") => {
                 let is_var = name.eq_ignore_ascii_case("var");
@@ -3457,10 +3469,9 @@ fn subst_into(
                     Ok(value.map(|v| v.to_string()))
                 })?;
                 let Some(piece) = piece else { return fail() };
-                // Empty comments keep token boundaries (`var(--a)px` ≠ `1px`).
-                out.push_str("/**/");
+                part(out, piece.trim());
                 out.push_str(piece.trim());
-                out.push_str("/**/");
+                replaced = true;
             }
             Token::Function(_)
             | Token::ParenthesisBlock

@@ -614,7 +614,40 @@ fn parse_partly_modelled(
         important,
         value: OtherValue::Wide(parse_wide_text(text).unwrap_or(Wide::Initial)),
     });
-    if has_var || parse_wide_text(text).is_some() {
+    if has_var {
+        // (Only what is written out: most values just have a color.)
+        const SAID: [&str; 12] = [
+            "fixed",
+            "local",
+            "-box",
+            "luminance",
+            "alpha",
+            "add",
+            "subtract",
+            "intersect",
+            "exclude",
+            "paused",
+            "allow-discrete",
+            "url(",
+        ];
+        let lower = text.to_ascii_lowercase();
+        if SAID.iter().any(|word| lower.contains(word)) {
+            let un = Arc::new(Unparsed {
+                text: text.into(),
+                shorthand: None,
+                base: base.cloned(),
+            });
+            for i in sh.longhands.iter().filter_map(|l| crate::other::find(l)) {
+                block.others.push(OtherDecl {
+                    target: OtherTarget::One(i),
+                    important,
+                    value: OtherValue::Unparsed(un.clone(), sh.name.into()),
+                });
+            }
+        }
+        return Ok(());
+    }
+    if parse_wide_text(text).is_some() {
         return Ok(());
     }
     // A value the declaration-block model does not know only resets them.
@@ -711,7 +744,7 @@ pub(crate) fn other_values(name: &str, text: &str) -> Option<Vec<(&'static str, 
     let values = crate::cssom::expand_shorthand(sh, text)?;
     let mut out = Vec::with_capacity(values.len());
     for (&l, v) in sh.longhands.iter().zip(values) {
-        let v = v.trim_start_matches(crate::cssom::IMPLICIT).to_owned();
+        let v = v.replace(crate::cssom::IMPLICIT, "");
         match crate::other::find(l) {
             Some(i) if !crate::other::valid(i, &v) => return None,
             _ => out.push((l, v)),
