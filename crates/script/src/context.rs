@@ -1531,7 +1531,10 @@ impl ScriptContext for JsContext {
             }
             (EventTarget::Window, "load") => {
                 s.mark_nav_timing(2);
-                s.ready_state.set(ReadyState::Complete)
+                s.ready_state.set(ReadyState::Complete);
+                // A page without scripts gets its context late (for a media
+                // element): `DOMContentLoaded` was before that.
+                self.run(|ctx, i| self.call::<_, ()>(ctx, i, "syncNamedElements", ()));
             }
             _ => {}
         }

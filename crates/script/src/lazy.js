@@ -5582,6 +5582,8 @@ I.compileHandler = (t, elId, type, src) => {
   const params = t === G && type === 'error' ? 'event, source, lineno, colno, error' : 'event';
   try {
     if (!N.cspHandler(src)) return null;
+    // (It may run while the page loads, and name what was parsed since.)
+    if (I.document.readyState !== 'complete') I.syncNamedElements();
     N.evalPass();
     const make = (I.trustedFunction || I.NativeFunction)('document', 'form', 'element', `with (document) { with (form || {}) { with (element) { return function on${type}(${params}) {\n${src}\n}; } } }`);
     return make.call(t, I.document, form, el);

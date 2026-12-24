@@ -617,3 +617,14 @@ fn a_site_in_use_may_go_on_playing_sound() {
         tab.until(&format!("other {error} false"));
     }
 }
+
+/// A page without scripts whose media element brings the script context: its
+/// inline handlers still name elements.
+#[test]
+fn handlers_name_elements_on_pages_without_scripts() {
+    let page = "<body style='height:300px' onclick=\"console.log('named', typeof para, typeof au)\"><p id=para>x</p><audio id=au src=missing.wav></audio>";
+    let mut tab = Tab::open(&[("", "text/html", page)], &[]);
+    tab.until("loaded");
+    tab.click();
+    tab.until("named object object");
+}
