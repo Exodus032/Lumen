@@ -810,6 +810,12 @@ pub trait ScriptHost {
         let _ = element;
     }
 
+    /// Script set `src` of the connected `<img>` `element` to the value it
+    /// has, which loads it again (the change log has no change to show).
+    fn image_source_repeated(&mut self, element: NodeId) {
+        let _ = element;
+    }
+
     // --- canvas 2D (phase 5) --------------------------------------------------
 
     /// The surface of the `<canvas>` `element`, created at its bitmap size
@@ -1680,6 +1686,11 @@ pub trait ScriptContext {
     fn set_frame_info(&mut self, origin: &str, same_origin: bool) {
         let _ = (origin, same_origin);
     }
+
+    /// The document may not run scripts of its own (a sandboxed frame
+    /// without `allow-scripts`): no timers, no handler attributes. The realm
+    /// is there for the scripts of its same-origin parent.
+    fn forbid_scripts(&mut self) {}
 
     /// The initial browsing-context name (`<iframe name>`): `window.name`.
     fn set_window_name(&mut self, name: &str) {

@@ -316,12 +316,13 @@ function insertNode(parent, node, ref) {
   // (Before the insertion: inline scripts it connects run inside it.)
   epoch++;
   sweepDirty = true;
+  const from = I.ceDocument && I.ceDocument(nid);
   const added = N.insert(pid, nid, rid, fragment, report, frameLoaded);
   if (weakIds.size) {
     if (N.kept(pid)) promote(tree ? Array.from(tree, w => w[ID]) : [nid]);
     else if (tree || !fragment) joinTrees(parent, node);
   }
-  if (I.ceIns && added.length) I.ceIns(pid, added, movedCE);
+  if (I.ceIns && added.length) I.ceIns(pid, added, movedCE, from);
   if (observed && added.length) {
     if (moved) childListRecord(nid, [], moved, null, null);
     else if (oldParent != null) childListRecord(oldParent, [], [nid], prevSib, nextSib);
@@ -798,10 +799,11 @@ function invoke(t, ev, phase, wantCapture) {
 }
 I.installEvents = () => { if (eventMembers) installEvents(); };
 I.listens = (t, type) => { syncAttrHandler(t, type); const list = t[LS] && t[LS].get(type); return !!list && list.length > 0; };
-function dispatch(target, ev) {
+// (`shown`: `event.target` of the window's `load` & co. is its document.)
+function dispatch(target, ev, shown) {
   const s = ev[EV];
   s.dispatching = true;
-  s.target = target;
+  s.target = shown || target;
   s.stop = s.stopImm = false;
   const ids = target === G || !(ID in target) ? null : N.path(target[ID], s.composed);
   let path = eventPath(target, s.type, ids);
@@ -875,7 +877,7 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
   }
   if ((kind !== 'plain' && kind !== 'submit') || type === 'input') init.composed = true;
   const ev = makeTrusted(C, type, bubbles, cancelable, init);
-  let ok = dispatch(target, ev);
+  let ok = dispatch(target, ev, target === G && /^(load|page(show|hide)|(before)?unload)$/.test(type) ? document : undefined);
   if (kind === 'drag') return I.dragDone(type, ev, !ok, targetId);
   // `<form method=dialog>` closes its dialog (dom chunk).
   if (ok && type === 'submit' && targetId >= 0) { loadChunk('dom'); I.dialogSubmit(target, d.submitter); loadChunk('forms'); ok = I.formDataStep(target, d.submitter); }
@@ -1313,7 +1315,8 @@ getters(Document.prototype, Object.assign({
   URL() { return N.docUrl(); },
   documentURI() { return N.docUrl(); },
   location: [function () { return this === document ? G.location : null; }, function (v) { if (this === document) G.location = v; }],
-  domain() { const u = N.urlParse(N.docUrl(), null); return u ? u[URLI.hostname] : ''; },
+  // (An `about:blank` document has its creator's.)
+  domain() { const u = N.urlParse(N.origin(), null); return u ? u[URLI.hostname] : ''; },
   referrer() { return this === document ? N.docReferrer() : ''; },
   cookie: [function () { return N.cookie(); }, function (v) { N.setCookie(String(v)); }],
   readyState() { return N.readyState(); },
@@ -1321,7 +1324,7 @@ getters(Document.prototype, Object.assign({
   hidden() { return !N.viewport()[5]; },
   activeElement() { const f = N.focused(); return f != null ? wrap((I.wcN || (I.wcN = N.wc())).retarget(f, 0)) : this.body; },
   currentScript() { return wrap(N.currentScript()); },
-  defaultView() { return this === document ? G : null; },
+  defaultView() { return this === document && !frameGone() ? G : null; },
   characterSet() { return 'UTF-8'; },
   charset() { return 'UTF-8'; },
   inputEncoding() { return 'UTF-8'; },
@@ -1553,26 +1556,35 @@ function navigate(url, replace, anchor) {
   if (N.navigate(url, !!replace, !!anchor)) { loadChunk('dom'); I.fragmentNavigated(replace); }
 }
 const viewportProp = i => () => N.viewport()[i];
+// What the parent's realm knows of this frame, if both share a runtime
+// (`undefined` otherwise).
+I.frameKept = id => N.connected(id);
+I.frameShown = id => N.connected(id) && N.rects(id).length > 0;
+I.windowSize = () => { const own = N.fromParent('windowSize'); if (own) return own; const v = N.viewport(); return [v[0], v[1] + 76]; };
+const frameGone = () => N.frameIsFrame() && N.fromParent('frameKept') === false;
+// A frame without a box has no viewport.
+const frameHidden = () => N.frameIsFrame() && N.fromParent('frameShown') === false;
 getters(G, {
   window() { return G; },
   self: [function () { return G; }, function () {}],
   frames() { I.syncNamedElements(); syncFrames(); return G; },
-  top() { if (!N.frameIsFrame()) return G; loadChunk('wc'); return I.topWindow(); },
-  parent() { if (!N.frameIsFrame()) return G; loadChunk('wc'); return I.parentWindow(); },
+  // (A removed frame has neither, and is closed.)
+  top() { if (!N.frameIsFrame()) return G; if (frameGone()) return null; loadChunk('wc'); return I.topWindow(); },
+  parent() { if (!N.frameIsFrame()) return G; if (frameGone()) return null; loadChunk('wc'); return I.parentWindow(); },
   opener: [function () { loadChunk('win'); return I.openerGet(); }, function (v) { loadChunk('win'); I.openerSet(v); }],
-  frameElement() { return N.frameElement(); },
+  frameElement() { return frameGone() ? null : N.frameElement(); },
   name: [function () { return N.frameName(); }, function (v) { N.setFrameName(String(v)); }],
-  closed() { return false; },
+  closed: frameGone,
   length() { return syncFrames(); },
   document() { return document; },
   // Whole CSS px, truncated (Chrome's `long`; zoomed viewports are
   // fractional).
-  innerWidth() { return Math.trunc(N.viewport()[0]); },
-  innerHeight() { return Math.trunc(N.viewport()[1]); },
-  outerWidth: viewportProp(0),
-  // The window includes the browser UI above the page (the shell's
-  // `CHROME_H`, 76 px); outer = inner is a headless-browser tell.
-  outerHeight() { return N.viewport()[1] + 76; },
+  innerWidth() { return frameHidden() ? 0 : Math.trunc(N.viewport()[0]); },
+  innerHeight() { return frameHidden() ? 0 : Math.trunc(N.viewport()[1]); },
+  // The browser window, in frames too. It includes the browser UI above the
+  // page (the shell's `CHROME_H`, 76 px).
+  outerWidth() { return I.windowSize()[0]; },
+  outerHeight() { return I.windowSize()[1]; },
   devicePixelRatio: viewportProp(4),
   scrollX() { return scrollPos()[0]; },
   scrollY() { return scrollPos()[1]; },
@@ -1752,7 +1764,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'media MediaError MediaSource SourceBuffer SourceBufferList TimeRanges VideoPlaybackQuality;'
   + 'forms RadioNodeList ValidityState;'
   + 'perm PermissionStatus Permissions MediaDevices MediaDeviceInfo InputDeviceInfo Notification Geolocation GeolocationPosition GeolocationCoordinates GeolocationPositionError ClipboardItem;'
-  + 'win CompositionEvent DragEvent BeforeUnloadEvent FormDataEvent MediaQueryListEvent SecurityPolicyViolationEvent VisualViewport visualViewport Navigator PluginArray MimeTypeArray NavigatorUAData Screen Crypto Performance PerformanceEntry PerformanceMark PerformanceMeasure Storage MediaQueryList matchMedia localStorage sessionStorage screen crypto CSS structuredClone postMessage getSelection location history Location History WheelEvent PageTransitionEvent ProgressEvent MessageEvent SubmitEvent StorageEvent ClipboardEvent DataTransfer AnimationEvent TransitionEvent cookieStore CookieStore CookieChangeEvent ScreenOrientation SpeechSynthesis SpeechSynthesisUtterance speechSynthesis External external BarProp locationbar menubar personalbar scrollbars statusbar toolbar Clipboard StorageManager PerformanceNavigation NetworkInformation MediaMetadata MediaSession Lock LockManager UserActivation BatteryManager CredentialsContainer MediaCapabilities WakeLock Scheduling;'
+  + 'win CompositionEvent DragEvent BeforeUnloadEvent FormDataEvent MediaQueryListEvent SecurityPolicyViolationEvent VisualViewport visualViewport Navigator PluginArray MimeTypeArray Plugin MimeType NavigatorUAData Screen Crypto Performance PerformanceEntry PerformanceMark PerformanceMeasure Storage MediaQueryList matchMedia localStorage sessionStorage screen crypto CSS structuredClone postMessage getSelection location history Location History WheelEvent PageTransitionEvent ProgressEvent MessageEvent SubmitEvent StorageEvent ClipboardEvent DataTransfer AnimationEvent TransitionEvent cookieStore CookieStore CookieChangeEvent ScreenOrientation SpeechSynthesis SpeechSynthesisUtterance speechSynthesis External external BarProp locationbar menubar personalbar scrollbars statusbar toolbar Clipboard StorageManager PerformanceNavigation NetworkInformation MediaMetadata MediaSession Lock LockManager UserActivation BatteryManager CredentialsContainer MediaCapabilities WakeLock Scheduling;'
   + 'svg SVGSVGElement SVGGraphicsElement SVGGeometryElement SVGTextContentElement SVGAnimatedString SVGAnimatedLength SVGAnimatedRect SVGLength SVGRect SVGPoint SVGMatrix SVGTransform SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolylineElement SVGPolygonElement SVGGElement SVGUseElement SVGTextElement SVGTSpanElement SVGTextPathElement SVGImageElement SVGAElement SVGDefsElement SVGSymbolElement SVGMarkerElement SVGGradientElement SVGLinearGradientElement SVGRadialGradientElement SVGStopElement SVGPatternElement SVGClipPathElement SVGMaskElement SVGFilterElement SVGForeignObjectElement SVGTitleElement SVGDescElement SVGStyleElement SVGScriptElement SVGViewElement SVGSwitchElement SVGAnimateElement SVGAnimateTransformElement SVGAnimateMotionElement SVGSetElement SVGAnimationElement SVGMPathElement SVGTextPositioningElement;'
   + 'internals ElementInternals CustomStateSet;'
   + 'navigation navigation Navigation NavigateEvent NavigationActivation NavigationCurrentEntryChangeEvent NavigationDestination NavigationHistoryEntry NavigationPrecommitController NavigationTransition;'
