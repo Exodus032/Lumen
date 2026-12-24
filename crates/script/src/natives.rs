@@ -1742,10 +1742,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         })?,
     )?;
     // Whether this document has the Chrome-shaped UA (`window.chrome`).
-    n.set(
-        "__chromeUa",
-        lumen_common::net::user_agent_for(&s.doc_url()).contains(" Chrome/"),
-    )?;
+    n.set("__chromeUa", s.user_agent().contains(" Chrome/"))?;
     Ok(n)
 }
 
@@ -3692,11 +3689,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let _ = &sh;
         device_memory()
     });
-    // `navigator.userAgent`: the `User-Agent` header `lumen-net` sends for
-    // the document URL (site interventions included).
-    def!("userAgent", |sh| lumen_common::net::user_agent_for(
-        &sh.doc_url()
-    ));
+    def!("userAgent", |sh| sh.user_agent());
     // `navigator.doNotTrack` (bit 1), `globalPrivacyControl` (bit 2) and
     // `pdfViewerEnabled` (bit 3), read once per document from the engine
     // preferences.

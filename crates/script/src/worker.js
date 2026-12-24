@@ -573,8 +573,9 @@ I.setScope = (kind, own, types) => {
   const C = { [kind]: class extends WorkerGlobalScope { constructor() { illegal(); } } }[kind];
   tag(C, kind);
   defineProps(G, { [kind]: C });
-  // The engine tags every global `Window`.
+  // The engine tags every global `Window` and has an error class of its own.
   delete G[Symbol.toStringTag];
+  delete G.InternalError;
   Object.setPrototypeOf(G, C.prototype);
   members(G, own);
   handlers(G, types);

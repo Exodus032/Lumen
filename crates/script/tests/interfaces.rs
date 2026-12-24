@@ -659,6 +659,55 @@ fn prototype_chains_are_those_of_web_idl() {
     );
 }
 
+/// Platform objects have as own properties what Web IDL says, not the state
+/// Lumen keeps on them, which freezing them does not touch either (expected
+/// values: Chromium's).
+#[test]
+fn platform_objects_have_no_foreign_properties() {
+    let mut f = fixture();
+    f.run(ATTEMPT);
+    f.run("const own = o => Reflect.ownKeys(o).map(String).join(), el = document.createElement('a');");
+    check(
+        &mut f,
+        &[
+            (
+                "(() => { el.addEventListener('q', () => {}); el.onclick = () => {}; el.classList; el.style.color = 'red'; el.exp = 1; return own(el); })()",
+                "exp",
+            ),
+            (
+                "[document, new Event('x'), new XMLHttpRequest(), history, screen, crypto, performance, new Headers(), new URL('http://a/')].map(own).join(';')",
+                "location;isTrusted;;;;;;;",
+            ),
+            (
+                "[Object.getOwnPropertySymbols(window).length, typeof InternalError, Symbol.for('lumen.id') in el, Symbol.keyFor(Symbol.for('app.id'))].join()",
+                "0,undefined,false,app.id",
+            ),
+            (
+                "own(Object.assign({}, new Event('x'), el)) + ' ' + own({ ...document })",
+                "isTrusted,exp location",
+            ),
+            (
+                "(() => { const b = Object.freeze(document.createElement('b')); let n = 0; b.addEventListener('x', () => n++); b.onclick = () => n++; b.dispatchEvent(new Event('x')); b.click(); return n; })()",
+                "2",
+            ),
+            (
+                "(() => { const d = Object.getOwnPropertyDescriptor(document, 'location'); return [d.configurable, d.enumerable, typeof d.set, 'all' in Document.prototype,\
+                  document.implementation.createHTMLDocument('').location].join(); })()",
+                "false,true,function,true,",
+            ),
+            // The defaults of constructed events, and `click()`.
+            (
+                "(() => { const e = new PointerEvent('x'), m = new MouseEvent('x', { button: 2 }); return [e.pointerId, e.pointerType, e.isPrimary, e.width, e.which, m.which].join(); })()",
+                "0,,false,1,1,3",
+            ),
+            (
+                "(() => { let r; el.onclick = e => { r = [e.isTrusted, e.pointerId, e.pointerType, e.detail, e.isPrimary, e.constructor === PointerEvent].join(); }; el.click(); return r; })()",
+                "false,-1,,0,false,true",
+            ),
+        ],
+    );
+}
+
 /// The attributes Web IDL gives the members of interfaces, as script that
 /// copies, patches or lists them sees them (expected values: Chromium's).
 #[test]

@@ -26,6 +26,8 @@ const N = new Proxy(RAW_N, {
 const G = globalThis;
 // (Absent without cross-origin isolation, as `crossOriginIsolated` says.)
 delete G.SharedArrayBuffer;
+// (QuickJS's own.)
+delete G.InternalError;
 const ID = Symbol.for('lumen.id');
 /// This realm's document id (same-runtime same-origin frames have distinct ids).
 const DOCID = N.docId();
@@ -568,7 +570,7 @@ const within = (kind, { target: t, clientX: x, clientY: y, pageX, pageY }) => {
   loadChunk('dom');
   return I[kind](t, x, y);
 };
-const MouseEvent = evClass(UIEvent, 'MouseEvent', { screenX: 0, screenY: 0, clientX: 0, clientY: 0, button: 0, buttons: 0, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, relatedTarget: null, movementX: 0, movementY: 0 }, { getModifierState: modState });
+const MouseEvent = evClass(UIEvent, 'MouseEvent', { screenX: 0, screenY: 0, clientX: 0, clientY: 0, button: 0, buttons: 0, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, relatedTarget: null, movementX: 0, movementY: 0 }, { getModifierState: modState }, { after(ev, init) { if (init.which === undefined) ev[EV].$which = ev[EV].$button + 1; } });
 getters(MouseEvent.prototype, {
   pageX() { return this.clientX + scrollPos()[0]; },
   pageY() { return this.clientY + scrollPos()[1]; },
@@ -579,7 +581,7 @@ getters(MouseEvent.prototype, {
   layerX() { return Math.round(within('layerIn', this)[0]); },
   layerY() { return Math.round(within('layerIn', this)[1]); },
 });
-const PointerEvent = evClass(MouseEvent, 'PointerEvent', { pointerId: 1, width: 1, height: 1, pressure: 0, tangentialPressure: 0, tiltX: 0, tiltY: 0, twist: 0, pointerType: 'mouse', isPrimary: true });
+const PointerEvent = evClass(MouseEvent, 'PointerEvent', { pointerId: 0, width: 1, height: 1, pressure: 0, tangentialPressure: 0, tiltX: 0, tiltY: 0, twist: 0, pointerType: '', isPrimary: false });
 const KeyboardEvent = evClass(UIEvent, 'KeyboardEvent', { key: '', code: '', location: 0, repeat: false, isComposing: false, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, keyCode: 0, charCode: 0 }, { getModifierState: modState });
 const CustomEvent = evClass(Event, 'CustomEvent', { detail: null }, {
   initCustomEvent(type, bubbles, cancelable, detail) { this.initEvent(type, bubbles, cancelable); evs(this).$detail = detail; },
@@ -862,7 +864,8 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
     init = { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.x - sp[0], screenY: d.y - sp[1], button: d.button, buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, relatedTarget: wrap(d.related), detail: d.detail, which: d.button + 1 };
     C = type === 'click' || type === 'auxclick' || type === 'contextmenu' || type.startsWith('pointer') ? PointerEvent : MouseEvent;
     // Keyboard activation: no pointer made this click.
-    if (type === 'click' && !d.detail) { init.pointerId = -1; init.pointerType = ''; }
+    if (type === 'click' && !d.detail) init.pointerId = -1;
+    else { init.pointerId = 1; init.pointerType = 'mouse'; init.isPrimary = true; }
     const ptype = POINTER_OF[type];
     if (type === 'mousedown' || type === 'mouseup') I.ptrButtons = d.buttons;
     if (ptype && targetId >= 0) {
@@ -1318,7 +1321,6 @@ getters(Document.prototype, Object.assign({
   }],
   URL() { return N.docUrl(); },
   documentURI() { return N.docUrl(); },
-  location: [function () { return this === document ? G.location : null; }, function (v) { if (this === document) G.location = v; }],
   // (An `about:blank` document has its creator's.)
   domain() { const u = N.urlParse(N.origin(), null); return u ? u[URLI.hostname] : ''; },
   referrer() { return this === document ? N.docReferrer() : ''; },
@@ -1375,6 +1377,8 @@ Object.setPrototypeOf(Window.prototype, EventTarget.prototype);
 Object.setPrototypeOf(G, Window.prototype);
 // `String(node)` / `Object.prototype.toString` — sites match class names.
 for (const [C, tag] of [[EventTarget, 'EventTarget'], [Event, 'Event'], [Node, 'Node'], [CharacterData, 'CharacterData'], [Text, 'Text'], [Comment, 'Comment'], [DocumentType, 'DocumentType'], [DocumentFragment, 'DocumentFragment'], [Element, 'Element'], [HTMLElement, 'HTMLElement'], [SVGElement, 'SVGElement'], [MathMLElement, 'MathMLElement'], [Document, 'Document'], [HTMLDocument, 'HTMLDocument'], [Window, 'Window'], [NodeList, 'NodeList'], [HTMLCollection, 'HTMLCollection']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
+// (The engine tags every global.)
+delete G[Symbol.toStringTag];
 // `on<type>` data properties for feature detection (`'onhashchange' in
 // window`); any `window.on<type>` assignment works (see syncAttrHandler).
 for (const type of WINDOW_REFLECTED.trim().split(' ')) G['on' + type] = null;
@@ -1390,16 +1394,18 @@ const document = adopt(0, Object.create(HTMLDocument.prototype), true);
 // sanitizer replaces every unset binding with a truthy safe string
 // otherwise, leaving e.g. search results `hidden`).
 // Built on first use (an empty realm must stay small).
-Object.defineProperty(document, 'all', {
-  configurable: true,
-  get() {
-    loadChunk('forms');
-    const all = liveList(I.HTMLAllCollection.prototype, () => N.byTag(0, '*'));
-    N.markHTMLDDA(all);
-    Object.defineProperty(document, 'all', { value: all, configurable: true });
-    return all;
+let documentAll;
+getters(Document.prototype, {
+  all() {
+    if (!('forms' in loaded) || documentAll === undefined) {
+      loadChunk('forms');
+      N.markHTMLDDA(documentAll = liveList(I.HTMLAllCollection.prototype, () => N.byTag(0, '*')));
+    }
+    return documentAll;
   },
 });
+// The one member a document has itself (`[LegacyUnforgeable]`).
+Object.defineProperty(document, 'location', { get() { return G.location; }, set(v) { G.location = v; }, enumerable: true });
 
 // Document named properties (HTML §3.1.6): `document.someFormName`
 // resolves to the element when nothing else has the name. A proxy at the

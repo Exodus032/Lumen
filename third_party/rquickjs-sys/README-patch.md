@@ -329,6 +329,15 @@ object gets a new one with the same handler. Marking an ordinary object fixes
 its prototype, as Web IDL asks for the window's chain. Pinned by
 `crates/script/tests/interfaces.rs` (`prototype_chains_are_those_of_web_idl`).
 
+## Symbols of the browser
+
+`Symbol()` called by a `lumen:` file, and `Symbol.for('lumen.…')`, which its
+realms share, make private names: `Reflect.ownKeys`, `getOwnPropertySymbols`,
+`Object.assign` and `Object.freeze` pass them by, and they can be added to
+objects script has frozen. Script gets a symbol of its own from
+`Symbol.for('lumen.…')`. Pinned by `crates/script/tests/interfaces.rs`
+(`platform_objects_have_no_foreign_properties`).
+
 ## Prefetching in the cycle collector
 
 Marking follows references to objects all over the heap, so nearly every one
