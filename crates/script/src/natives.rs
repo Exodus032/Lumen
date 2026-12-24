@@ -86,7 +86,7 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "sw" | "swglobal" => SW,
         "worker" => MESSAGING,
         "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" | "realms" => INTERFACES,
-        "elements" | "svgparts" | "internals" => ELEMENTS,
+        "elements" | "svgparts" | "internals" | "named" => ELEMENTS,
         "navigation" | "vitals" | "highlight" | "typed" | "observable" | "reporting" => WEBAPIS,
         _ => LAZY,
     };

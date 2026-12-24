@@ -440,6 +440,30 @@ for (const name of new Set([...Object.keys(MEMBERS), ...Object.keys(EXTRA)])) {
 }
 ({});
 }
+//# chunk named
+'use strict';
+{
+const { I } = this;
+const { document, htmlClassOf } = I;
+const named = {
+  Image: function Image(w, h) { const i = document.createElement('img'); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; },
+  Audio: function Audio(src) { const a = document.createElement('audio'); a.setAttribute('preload', 'auto'); if (src !== undefined) a.src = src; return a; },
+  Option: function Option(text, value, defaultSelected, selected) {
+    const o = document.createElement('option');
+    if (text !== undefined) o.text = text;
+    if (value !== undefined) o.value = value;
+    if (defaultSelected) o.defaultSelected = true;
+    if (defaultSelected || selected) o.selected = !!selected;
+    return o;
+  },
+};
+// They share the prototype of the interface.
+for (const k in named) {
+  Object.defineProperty(named[k], 'prototype', { value: htmlClassOf('HTML' + k + 'Element').prototype, writable: false });
+  Object.defineProperty(named[k], 'length', { value: 0, configurable: true });
+}
+(named);
+}
 //# chunk svgparts
 'use strict';
 {

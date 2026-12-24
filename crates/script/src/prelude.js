@@ -1706,6 +1706,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'misc Touch TouchList TouchEvent DeviceMotionEvent DeviceMotionEventAcceleration DeviceMotionEventRotationRate DeviceOrientationEvent DataTransferItem DataTransferItemList CaretPosition CommandEvent CloseWatcher ViewTransition ViewTransitionTypeSet QuotaExceededError TaskPriorityChangeEvent WebGLContextEvent;'
   + 'win ErrorEvent FocusEvent InputEvent HashChangeEvent PopStateEvent PromiseRejectionEvent CryptoKey SubtleCrypto PerformanceNavigationTiming PerformanceResourceTiming PerformancePaintTiming PerformanceTiming IdleDeadline DOMStringList SpeechSynthesisEvent SpeechSynthesisErrorEvent webkitRequestAnimationFrame webkitCancelAnimationFrame;'
   + 'dom DOMRectList FontFaceSetLoadEvent WebKitCSSMatrix;'
+  + 'named Image Audio Option;'
   + 'net FileList;'
   + 'url webkitURL;'
   + 'extra ResizeObserverSize WebKitMutationObserver;'
@@ -1719,7 +1720,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'wasm WebAssembly;'
   + 'range Range StaticRange AbstractRange Selection;'
   + 'worker Worker SharedWorker MessageChannel MessagePort BroadcastChannel;'
-  + 'dom Attr NamedNodeMap DOMTokenList CSSStyleDeclaration DOMStringMap DOMRect DOMRectReadOnly DOMMatrix DOMMatrixReadOnly FontFace Option Image Audio NodeFilter TreeWalker NodeIterator ToggleEvent DOMImplementation FontFaceSet DOMPoint DOMPointReadOnly DOMQuad CDATASection ProcessingInstruction;'
+  + 'dom Attr NamedNodeMap DOMTokenList CSSStyleDeclaration DOMStringMap DOMRect DOMRectReadOnly DOMMatrix DOMMatrixReadOnly FontFace NodeFilter TreeWalker NodeIterator ToggleEvent DOMImplementation FontFaceSet DOMPoint DOMPointReadOnly DOMQuad CDATASection ProcessingInstruction;'
   + 'media MediaError MediaSource SourceBuffer SourceBufferList TimeRanges VideoPlaybackQuality;'
   + 'forms RadioNodeList ValidityState;'
   + 'perm PermissionStatus Permissions MediaDevices MediaDeviceInfo InputDeviceInfo Notification Geolocation GeolocationPosition GeolocationCoordinates GeolocationPositionError ClipboardItem;'
@@ -1859,7 +1860,7 @@ Object.assign(I, {
   Event, EventTarget, Node, MutationRecordProto, mark() { epoch++; }, getHandler, setHandler, evClass,
   memo, illegal, nstr, toIndex, setAttr, removeAttr, nid, insertNode, removeNode, replaceChildrenWith, liveElements, pin,
   scrollPos, scrollToPoint, PointerEvent, ownState, HTMLElement, SVGElement, Element,
-  DocumentFragment, Document, HTML_CLASSES, FORM_CLASSES, htmlInits, URLI, NS, childListRecord, observed: () => observers.length > 0, adopt,
+  DocumentFragment, Document, HTML_CLASSES, htmlClassOf: htmlClass, FORM_CLASSES, htmlInits, URLI, NS, childListRecord, observed: () => observers.length > 0, adopt,
   adoptForeign, foreign, leaveTree, DOCID, OWNER, CACHE, table, weakIds, listenerIds, registry,
   HTMLDocument, liveNodes, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, docScope, CharacterData, Text, setData, NodeList, HTMLCollection, liveList, epoch: () => epoch,
   // Saved before page scripts run: `pattern_matches` must not use page code.
