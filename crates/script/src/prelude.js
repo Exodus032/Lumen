@@ -1709,22 +1709,6 @@ Object.defineProperty(G, 'globalThis', { value: G, writable: true, configurable:
     writable: true, configurable: true,
   });
 }
-// QuickJS-NG's `Error.prototype.stack` setter rejects non-strings; V8 lets
-// any value replace an error's stack (libraries assign arrays/objects).
-{
-  const d = Object.getOwnPropertyDescriptor(Error.prototype, 'stack');
-  if (d && d.set) {
-    const set = d.set;
-    Object.defineProperty(Error.prototype, 'stack', {
-      get: d.get,
-      set(v) {
-        if (typeof v === 'string' || this === Error.prototype) return set.call(this, v);
-        Object.defineProperty(this, 'stack', { value: v, writable: true, configurable: true });
-      },
-      configurable: true,
-    });
-  }
-}
 defineProps(G, {
   console, navigator, performance,
   EventTarget, Event,
