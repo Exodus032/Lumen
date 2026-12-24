@@ -131,6 +131,7 @@ fn main() {
         "builtin-array-fromasync.h",
         "builtin-iterator-zip-keyed.h",
         "builtin-iterator-zip.h",
+        "callsite.h",
         "cutils.h",
         "dtoa.h",
         "libregexp-opcode.h",
