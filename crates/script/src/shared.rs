@@ -723,6 +723,9 @@ pub(crate) struct Shared {
     pub import_failed: Cell<bool>,
     /// External module scripts already evaluated (module map).
     pub modules: RefCell<HashSet<String>>,
+    /// Modules the loader loaded: a script element for one of them runs it
+    /// only if nothing else did.
+    pub imported: RefCell<HashSet<String>>,
     /// Module sources fetched ahead of the loader (`modprefetch.rs`).
     pub module_prefetch: Arc<crate::modprefetch::ModulePrefetch>,
     pub rejections: Rc<RefCell<Rejections>>,
@@ -939,6 +942,7 @@ impl Shared {
             module_seq: Cell::new(0),
             import_failed: Cell::new(false),
             modules: RefCell::new(HashSet::new()),
+            imported: RefCell::new(HashSet::new()),
             module_prefetch: Arc::default(),
             rejections: Rc::new(RefCell::new(Vec::new())),
             trusted: Default::default(),

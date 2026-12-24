@@ -1444,6 +1444,10 @@ impl ScriptContext for JsContext {
         s.import_failed.set(false);
         let ran = self.run_with(self.shared.limits.script_timeout, |ctx, i| {
             let run = || -> rquickjs::Result<()> {
+                if external && s.imported.borrow().contains(&name) {
+                    let promise = Module::import(ctx, name)?;
+                    return i.get::<_, Function>("watch")?.call::<_, ()>((promise,));
+                }
                 let m = Module::declare(ctx.clone(), name, source)?;
                 let meta = m.meta()?;
                 meta.set("url", meta_url.clone())?;
@@ -2216,6 +2220,8 @@ impl Loader for ModuleLoader {
             )
         })?;
         let source = if json {
+            // Parsed first: a JSON module must not run as code.
+            ctx.json_parse(source.as_str())?;
             format!("export default ({source}\n);")
         } else {
             source
@@ -2223,6 +2229,7 @@ impl Loader for ModuleLoader {
         let t0 = Instant::now();
         let len = source.len();
         let m = Module::declare(ctx.clone(), name, source)?;
+        shared.imported.borrow_mut().insert(name.to_owned());
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         if *crate::profile::TRACE && ms >= 10.0 {
             eprintln!(

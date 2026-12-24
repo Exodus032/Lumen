@@ -544,3 +544,39 @@ fn messages_do_not_follow_a_navigation() {
     tab.until("new got second");
     assert!(!tab.saw("new got first"), "{:?}", tab.log);
 }
+
+/// A module runs once, whether scripts or script elements ask for it, and
+/// whichever of them comes first.
+#[test]
+fn a_module_runs_once() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body><script>
+                 const add = src => { const s = document.createElement('script'); s.type = 'module'; s.src = src;
+                   s.onload = () => console.log('load ' + src); document.head.append(s); };
+                 add('element.js'); add('element.js'); add('user.js');
+                 import('./data.json', { with: { type: 'json' } }).catch(e => console.log(e.name));
+                 </script>",
+            ),
+            ("user.js", "text/javascript", "import './element.js'; import './late.js'; console.log('user'); add('late.js')"),
+            ("element.js", "text/javascript", "console.log('element')"),
+            ("late.js", "text/javascript", "console.log('late')"),
+            ("data.json", "application/json", "console.log('code')"),
+        ],
+        &["element.js"],
+    );
+    tab.until("SyntaxError");
+    tab.answer("element.js");
+    tab.until("load late.js");
+    tab.until("loaded");
+    for module in ["element", "late", "user"] {
+        let runs = tab.log.iter().filter(|l| *l == module).count();
+        assert_eq!(runs, 1, "{module}: {:?}", tab.log);
+    }
+    let loads = tab.log.iter().filter(|l| *l == "load element.js").count();
+    assert_eq!(loads, 2, "{:?}", tab.log);
+    assert!(!tab.saw("code"), "{:?}", tab.log);
+}
