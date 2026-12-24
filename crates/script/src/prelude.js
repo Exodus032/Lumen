@@ -1202,8 +1202,8 @@ function htmlClass(name) {
     if (init) init(C.prototype);
     // (A layer of its own: `'sandbox' in iframe` must see what the chunk
     // adds to this prototype.)
-    else if (FORM_CLASSES.includes(' ' + name + ' ')) { if (!('forms' in loaded)) lazyLayer(C.prototype, 'forms'); }
-    else if (!('dom' in loaded)) lazyLayer(C.prototype, 'dom');
+    else if (FORM_CLASSES.includes(' ' + name + ' ')) { if (!('forms' in loaded)) { lazyLayer(C.prototype, 'forms'); lateOwn(C.prototype, 'forms'); } }
+    else if (!('dom' in loaded)) { lazyLayer(C.prototype, 'dom'); lateOwn(C.prototype, 'dom'); }
   }
   return C;
 }
@@ -1764,6 +1764,22 @@ function lazyLayer(upper, chunk, only) {
 }
 // (No `Set`: the page may have replaced its methods.)
 const loaded = { __proto__: null };
+// Reflection on an object itself (`Object.getOwnPropertyDescriptor(
+// Object.getPrototypeOf(script), 'src')`) passes the layers by: the engine
+// tells before script inspects an object marked here.
+// (A list without arrays: the page may have replaced their methods.)
+let lateOwns = null;
+function lateOwn(object, chunk) { lateOwns = { object, chunk, next: lateOwns }; N.markLateOwn(object, true); }
+N.lateOwnHook((o, k) => {
+  if (o === G) {
+    const chunk = k !== undefined && N.lazyOf(k);
+    if (chunk) loadChunk(chunk);
+    return true;
+  }
+  let found = false;
+  for (let e = lateOwns; e; e = e.next) if (e.object === o) { found = true; loadChunk(e.chunk); }
+  return found;
+});
 function loadChunk(name) {
   if (name in loaded) return;
   loaded[name] = true;
@@ -1778,6 +1794,10 @@ function loadChunk(name) {
     if (proto && !Object.prototype.hasOwnProperty.call(proto, Symbol.toStringTag)) Object.defineProperty(proto, Symbol.toStringTag, { value: v.name, configurable: true });
     if (!Object.prototype.hasOwnProperty.call(G, k)) defineProps(G, { [k]: v });
   }
+  const all = lateOwns;
+  lateOwns = null;
+  for (let e = all; e; e = e.next) if (e.chunk === name) N.markLateOwn(e.object, false);
+  for (let e = all; e; e = e.next) if (e.chunk !== name) lateOwn(e.object, e.chunk);
   for (const [upper, lower, chunk, layer] of layers) if (chunk === name && Object.getPrototypeOf(upper) === layer) Object.setPrototypeOf(upper, lower);
   if (name !== 'util') { loadChunk('util'); I.fixShapes(); }
 }
@@ -1854,6 +1874,9 @@ lazyLayer(Element.prototype, 'dom');
 lazyLayer(Document.prototype, 'dom');
 lazyLayer(Node.prototype, 'dom');
 lazyLayer(SVGElement.prototype, 'svg');
+for (const C of [Node, Element, HTMLElement, SVGElement, Document, DocumentFragment, CharacterData, Text]) lateOwn(C.prototype, 'dom');
+lateOwn(SVGElement.prototype, 'svg');
+N.markLateOwn(G, true);
 Object.assign(I, {
   assign: Object.assign, addTimer, clearTimer,
   wrap, idOf, ID, EV, KEY, ST, LS, dispatch, evs, report, domErr, staticList, document, navigate, defineProps, getters,

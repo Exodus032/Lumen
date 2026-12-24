@@ -509,3 +509,31 @@ fn svg_elements_have_their_own_dataset_accessors() {
         ],
     );
 }
+
+/// Members that are defined on first use are there for script that inspects
+/// an object without having used one, however it got hold of the object.
+#[test]
+fn members_show_when_an_object_is_inspected() {
+    let cases = [
+        "Object.getOwnPropertyDescriptor(Object.getPrototypeOf(document.createElement('script')), 'src')",
+        "Object.getOwnPropertyDescriptors(document.createElement('input').constructor.prototype).value",
+        "Reflect.getOwnPropertyDescriptor(document.createElement('a').__proto__, 'href')",
+        "document.createElement('div').__proto__.__proto__.hasOwnProperty('style')",
+        "Object.hasOwn(document.createElement('b').__proto__.__proto__, 'classList')",
+        "Object.getOwnPropertyNames(document.createTextNode('').__proto__.__proto__).includes('appendData')",
+        "Object.keys(document.createElement('select').__proto__).includes('value')",
+        "Reflect.ownKeys(document.body.__proto__.__proto__).includes('click')",
+        "document.createElement('img').__lookupGetter__('alt')",
+        "Object.getOwnPropertyDescriptor(window, 'fetch').writable",
+        "window.hasOwnProperty('localStorage')",
+        // What script defines first stays.
+        "(Object.defineProperty(document.body.__proto__.__proto__, 'click', { value: 7 }), document.body.style.color, document.body.click === 7)",
+        // Without the member, nothing appears.
+        "!document.body.__proto__.__proto__.hasOwnProperty('nonsense') && !window.hasOwnProperty('nonsense')",
+    ];
+    for js in cases {
+        let mut f = fixture();
+        assert_eq!(f.eval(&format!("String(!!({js}))")), "true", "{js}");
+        assert!(f.errors().is_empty(), "{js}: {:?}", f.errors());
+    }
+}

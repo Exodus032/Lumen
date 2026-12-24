@@ -4975,6 +4975,12 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     def!("markAdopted", |_sh, node: Value<'js>| {
         crate::realm::mark_adopted(&node)
     });
+    def!("lateOwnHook", |_sh, ctx: Ctx<'js>, hook: Value<'js>| {
+        crate::realm::set_late_own_hook(&ctx, &hook)
+    });
+    def!("markLateOwn", |_sh, object: Value<'js>, late: bool| {
+        crate::realm::mark_late_own(&object, late)
+    });
     def!("askRealm", |_sh,
                       ctx: Ctx<'js>,
                       doc: u32,

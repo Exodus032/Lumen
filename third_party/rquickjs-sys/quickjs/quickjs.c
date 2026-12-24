@@ -682,6 +682,7 @@ struct JSContext {
     int32_t realm_id;
     JSValue realm_hook;
     /* Lumen patch: the last match of a RegExp of this realm (`RegExp.$1`) */
+    JSValue late_own_hook; /* JS_SetLateOwnHook() */
     JSValue regexp_subject; /* the string matched, or JS_UNDEFINED */
     JSValue regexp_input; /* `RegExp.input` */
     int regexp_groups[20]; /* start and end of $& and $1 to $9; -1: none */
@@ -1220,6 +1221,7 @@ struct JSObject {
     uint8_t is_HTMLDDA : 1; /* specific annex B IsHtmlDDA behavior */
     uint8_t is_muted : 1; /* Lumen patch: an error of a muted script */
     uint8_t is_adopted : 1; /* Lumen patch: JS_MarkAdopted() */
+    uint8_t has_late_own : 1; /* Lumen patch: JS_MarkLateOwn() */
     uint16_t class_id; /* see JS_CLASS_x */
     /* byte offsets: 16/24 */
     JSShape *shape; /* prototype and property names + flag */
@@ -3019,6 +3021,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->error_prepare_stack = JS_UNDEFINED;
     ctx->realm_id = -1;
     ctx->realm_hook = JS_UNDEFINED;
+    ctx->late_own_hook = JS_UNDEFINED;
     ctx->regexp_subject = JS_UNDEFINED;
     ctx->regexp_input = JS_UNDEFINED;
     ctx->error_stack_trace_limit = js_int32(10);
@@ -3162,6 +3165,7 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
     JS_MarkValue(rt, ctx->throw_type_error, mark_func);
     JS_MarkValue(rt, ctx->eval_obj, mark_func);
     JS_MarkValue(rt, ctx->realm_hook, mark_func);
+    JS_MarkValue(rt, ctx->late_own_hook, mark_func);
 
     JS_MarkValue(rt, ctx->array_proto_values, mark_func);
     for(i = 0; i < JS_NATIVE_ERROR_COUNT; i++) {
@@ -3251,6 +3255,7 @@ void JS_FreeContext(JSContext *ctx)
     JS_FreeValue(ctx, ctx->throw_type_error);
     JS_FreeValue(ctx, ctx->eval_obj);
     JS_FreeValue(ctx, ctx->realm_hook);
+    JS_FreeValue(ctx, ctx->late_own_hook);
     JS_FreeValue(ctx, ctx->regexp_subject);
     JS_FreeValue(ctx, ctx->regexp_input);
 
@@ -6548,6 +6553,7 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     p->is_HTMLDDA = 0;
     p->is_muted = 0;
     p->is_adopted = 0;
+    p->has_late_own = 0;
     p->is_prototype = 0;
     p->first_weak_ref = NULL;
     p->u.opaque = NULL;
@@ -18993,6 +18999,100 @@ void JS_MarkAdopted(JSValueConst obj)
         if (p->class_id == JS_CLASS_PROXY && p->u.proxy_data)
             JS_MarkAdopted(p->u.proxy_data->target);
     }
+}
+
+/* Lumen patch: whether a function of a `lumen:` file called the native
+   function that runs. */
+static bool lumen_called_by_platform(JSContext *ctx)
+{
+    JSStackFrame *sf;
+
+    for(sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame) {
+        if (JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT) {
+            JSObject *p = JS_VALUE_GET_OBJ(sf->cur_func);
+            if (js_class_has_bytecode(p->class_id))
+                return p->u.func.function_bytecode->is_platform;
+        }
+    }
+    return false;
+}
+
+/* Lumen patch: objects whose own properties are defined when needed. Lookups
+   that miss reach a proxy further up the prototype chain; reflection on the
+   object itself asks its realm's hook `(object, name or undefined)`, which
+   defines them and returns true (false: not an object of that realm). */
+JS_EXTERN void JS_SetLateOwnHook(JSContext *ctx, JSValueConst hook);
+void JS_SetLateOwnHook(JSContext *ctx, JSValueConst hook)
+{
+    set_value(ctx, &ctx->late_own_hook, js_dup(hook));
+}
+
+JS_EXTERN void JS_MarkLateOwn(JSValueConst obj, bool late);
+void JS_MarkLateOwn(JSValueConst obj, bool late)
+{
+    if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)
+        JS_VALUE_GET_OBJ(obj)->has_late_own = late;
+}
+
+static no_inline int lumen_ask_late_own(JSContext *ctx, JSObject *p, JSAtom prop)
+{
+    JSValue key = JS_UNDEFINED, ret;
+    JSValueConst args[2];
+    JSContext **realms;
+    struct list_head *el;
+    int i, n = 0, done = 0;
+
+    if (prop != JS_ATOM_NULL) {
+        if (JS_AtomGetKind(ctx, prop) != JS_ATOM_KIND_STRING ||
+            find_own_property1(p, prop))
+            return 0;
+    }
+    if (lumen_called_by_platform(ctx))
+        return 0;
+    if (prop != JS_ATOM_NULL) {
+        key = JS_AtomToString(ctx, prop);
+        if (JS_IsException(key))
+            return -1;
+    }
+    /* (A hook runs code: contexts may come and go.) */
+    list_for_each(el, &ctx->rt->context_list)
+        n++;
+    realms = js_malloc(ctx, sizeof(*realms) * n);
+    if (!realms) {
+        JS_FreeValue(ctx, key);
+        return -1;
+    }
+    n = 0;
+    realms[n++] = JS_DupContext(ctx);
+    list_for_each(el, &ctx->rt->context_list) {
+        JSContext *c = list_entry(el, JSContext, link);
+        if (c != ctx && !JS_IsUndefined(c->late_own_hook))
+            realms[n++] = JS_DupContext(c);
+    }
+    args[0] = JS_MKPTR(JS_TAG_OBJECT, p);
+    args[1] = key;
+    for(i = 0; i < n && !done; i++) {
+        if (JS_IsUndefined(realms[i]->late_own_hook))
+            continue;
+        ret = JS_Call(realms[i], realms[i]->late_own_hook, JS_UNDEFINED, 2, args);
+        done = JS_IsException(ret) ? -1 : JS_VALUE_GET_TAG(ret) == JS_TAG_BOOL && JS_VALUE_GET_BOOL(ret);
+        JS_FreeValue(ctx, ret);
+    }
+    for(i = 0; i < n; i++)
+        JS_FreeContext(realms[i]);
+    js_free(ctx, realms);
+    JS_FreeValue(ctx, key);
+    return done < 0 ? -1 : 0;
+}
+
+/* Before looking at own property `prop` (JS_ATOM_NULL: at all) of `obj` for
+   script. -1: exception. */
+static force_inline int js_late_own(JSContext *ctx, JSValueConst obj, JSAtom prop)
+{
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT ||
+        likely(!JS_VALUE_GET_OBJ(obj)->has_late_own))
+        return 0;
+    return lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(obj), prop);
 }
 
 static JSContext *lumen_find_realm(JSRuntime *rt, int32_t id)
@@ -42714,7 +42814,10 @@ static JSValue js_object_defineProperty(JSContext *ctx, JSValueConst this_val,
     flags = JS_PROP_THROW | JS_PROP_DEFINE_PROPERTY;
     if (magic)
         flags = JS_PROP_REFLECT_DEFINE_PROPERTY;
-    ret = JS_DefinePropertyDesc(ctx, obj, atom, desc, flags);
+    if (js_late_own(ctx, obj, atom))
+        ret = -1;
+    else
+        ret = JS_DefinePropertyDesc(ctx, obj, atom, desc, flags);
     JS_FreeAtom(ctx, atom);
     if (ret < 0) {
         return JS_EXCEPTION;
@@ -42730,7 +42833,8 @@ static JSValue js_object_defineProperties(JSContext *ctx, JSValueConst this_val,
 {
     // defineProperties(obj, properties)
     JSValueConst obj = argv[0];
-    if (JS_ObjectDefineProperties(ctx, obj, argv[1]))
+    if (js_late_own(ctx, obj, JS_ATOM_NULL) ||
+        JS_ObjectDefineProperties(ctx, obj, argv[1]))
         return JS_EXCEPTION;
     return js_dup(obj);
 }
@@ -42772,7 +42876,10 @@ static JSValue js_object___defineGetter__(JSContext *ctx, JSValueConst this_val,
         set = JS_UNDEFINED;
         flags |= JS_PROP_HAS_GET;
     }
-    ret = JS_DefineProperty(ctx, obj, atom, JS_UNDEFINED, get, set, flags);
+    if (js_late_own(ctx, obj, atom))
+        ret = -1;
+    else
+        ret = JS_DefineProperty(ctx, obj, atom, JS_UNDEFINED, get, set, flags);
     JS_FreeValue(ctx, obj);
     JS_FreeAtom(ctx, atom);
     if (ret < 0) {
@@ -42806,6 +42913,8 @@ static JSValue js_object_getOwnPropertyDescriptor(JSContext *ctx, JSValueConst t
     if (unlikely(atom == JS_ATOM_NULL))
         goto exception;
     ret = JS_UNDEFINED;
+    if (js_late_own(ctx, obj, atom))
+        goto exception;
     if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT) {
         res = JS_GetOwnPropertyInternal(ctx, &desc, JS_VALUE_GET_OBJ(obj), atom);
         if (res < 0)
@@ -42862,6 +42971,10 @@ static JSValue js_object_getOwnPropertyDescriptors(JSContext *ctx, JSValueConst 
     obj = JS_ToObject(ctx, argv[0]);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
+    if (js_late_own(ctx, obj, JS_ATOM_NULL)) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
 
     p = JS_VALUE_GET_OBJ(obj);
     if (JS_GetOwnPropertyNamesInternal(ctx, &props, &len, p,
@@ -42913,6 +43026,10 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
     obj = JS_ToObject(ctx, obj1);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
+    if (js_late_own(ctx, obj, JS_ATOM_NULL)) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
     p = JS_VALUE_GET_OBJ(obj);
     if (JS_GetOwnPropertyNamesInternal(ctx, &atoms, &len, p, flags & ~JS_GPN_ENUM_ONLY))
         goto exception;
@@ -43150,7 +43267,9 @@ static JSValue js_object_hasOwnProperty(JSContext *ctx, JSValueConst this_val,
         return obj;
     }
     p = JS_VALUE_GET_OBJ(obj);
-    ret = JS_GetOwnPropertyInternal(ctx, NULL, p, atom);
+    ret = js_late_own(ctx, obj, atom);
+    if (!ret)
+        ret = JS_GetOwnPropertyInternal(ctx, NULL, p, atom);
     JS_FreeAtom(ctx, atom);
     JS_FreeValue(ctx, obj);
     if (ret < 0)
@@ -43176,7 +43295,9 @@ static JSValue js_object_hasOwn(JSContext *ctx, JSValueConst this_val,
         return JS_EXCEPTION;
     }
     p = JS_VALUE_GET_OBJ(obj);
-    ret = JS_GetOwnPropertyInternal(ctx, NULL, p, atom);
+    ret = js_late_own(ctx, obj, atom);
+    if (!ret)
+        ret = JS_GetOwnPropertyInternal(ctx, NULL, p, atom);
     JS_FreeAtom(ctx, atom);
     JS_FreeValue(ctx, obj);
     if (ret < 0)
@@ -43592,6 +43713,8 @@ static JSValue js_object_propertyIsEnumerable(JSContext *ctx, JSValueConst this_
     if (unlikely(prop == JS_ATOM_NULL))
         goto exception;
 
+    if (js_late_own(ctx, obj, prop))
+        goto exception;
     has_prop = JS_GetOwnPropertyFlagsInternal(ctx, &prop_flags, JS_VALUE_GET_OBJ(obj), prop);
     if (has_prop < 0)
         goto exception;
@@ -43623,6 +43746,8 @@ static JSValue js_object___lookupGetter__(JSContext *ctx, JSValueConst this_val,
         goto exception;
 
     for (;;) {
+        if (js_late_own(ctx, obj, prop))
+            goto exception;
         has_prop = JS_GetOwnPropertyInternal(ctx, &desc, JS_VALUE_GET_OBJ(obj), prop);
         if (has_prop < 0)
             goto exception;
@@ -51262,19 +51387,10 @@ static void js_regexp_record_match(JSContext *ctx, JSValueConst str_val,
                                    uint8_t **capture, int capture_count,
                                    const uint8_t *str_buf, int shift)
 {
-    JSStackFrame *sf;
     int i;
 
-    for(sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame) {
-        if (JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT) {
-            JSObject *p = JS_VALUE_GET_OBJ(sf->cur_func);
-            if (js_class_has_bytecode(p->class_id)) {
-                if (p->u.func.function_bytecode->is_platform)
-                    return;
-                break;
-            }
-        }
-    }
+    if (lumen_called_by_platform(ctx))
+        return;
     if (JS_VALUE_GET_TAG(ctx->regexp_subject) != JS_TAG_STRING ||
         JS_VALUE_GET_PTR(ctx->regexp_subject) != JS_VALUE_GET_PTR(str_val)) {
         set_value(ctx, &ctx->regexp_subject, js_dup(str_val));

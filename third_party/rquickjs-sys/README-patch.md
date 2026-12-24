@@ -276,6 +276,16 @@ and `input` (and their short names) tell the realm's last match, as in V8.
 `lumen:` files do not count. Pinned by
 `crates/script/tests/engine_semantics.rs` (`regexp_remembers_its_last_match`).
 
+## Own properties defined late
+
+`JS_MarkLateOwn()` marks an object (a prototype, the window) some of whose
+properties are defined when first needed. Lookups through it reach a proxy;
+reflection on the object itself (`getOwnPropertyDescriptor(s)`,
+`getOwnPropertyNames`, `hasOwn`, `defineProperty`, `__lookupGetter__` …)
+calls the realm's `JS_SetLateOwnHook()` function first, unless a `lumen:`
+file asks. Pinned by `crates/script/tests/interfaces.rs`
+(`members_show_when_an_object_is_inspected`).
+
 ## Prefetching in the cycle collector
 
 Marking follows references to objects all over the heap, so nearly every one

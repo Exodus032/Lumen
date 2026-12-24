@@ -13,6 +13,8 @@ unsafe extern "C" {
         hook: qjs::JSValueConst,
     ) -> i32;
     fn JS_MarkAdopted(obj: qjs::JSValueConst);
+    fn JS_SetLateOwnHook(ctx: *mut qjs::JSContext, hook: qjs::JSValueConst);
+    fn JS_MarkLateOwn(obj: qjs::JSValueConst, late: bool);
     fn JS_CallRealmHook(
         ctx: *mut qjs::JSContext,
         id: i32,
@@ -50,6 +52,19 @@ pub(crate) fn set_hook<'js>(
 pub(crate) fn mark_adopted(node: &Value<'_>) {
     // SAFETY: a live value; the call only sets a flag.
     unsafe { JS_MarkAdopted(node.as_raw()) };
+}
+
+/// `hook(object, name or undefined)` defines the properties of this realm's
+/// objects marked with [`mark_late_own`] once script inspects those.
+pub(crate) fn set_late_own_hook<'js>(ctx: &Ctx<'js>, hook: &Value<'js>) {
+    // SAFETY: a live context and value, which the engine duplicates.
+    unsafe { JS_SetLateOwnHook(ctx.as_raw().as_ptr(), hook.as_raw()) };
+}
+
+/// Whether own properties of `object` are still to be defined.
+pub(crate) fn mark_late_own(object: &Value<'_>, late: bool) {
+    // SAFETY: a live value; the call only sets a flag.
+    unsafe { JS_MarkLateOwn(object.as_raw(), late) };
 }
 
 /// The first answer of the other realms' hooks to `question` that is not
