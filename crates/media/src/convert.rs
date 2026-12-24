@@ -148,6 +148,7 @@ fn convert_rows(
     let (kr, kb) = match opts.matrix {
         Matrix::Bt601 => (0.299_f32, 0.114_f32),
         Matrix::Bt709 => (0.2126_f32, 0.0722_f32),
+        Matrix::Bt2020 => (0.2627_f32, 0.0593_f32),
     };
     let kg = 1.0 - kr - kb;
     let (y_scale, y_off, c_scale): (f32, i32, f32) = match opts.range {
@@ -365,8 +366,7 @@ mod tests {
                 height: h,
             },
             data: data.into(),
-            pts: 0.0,
-            dur: 0.0,
+            ..Nv12Frame::default()
         }
     }
 

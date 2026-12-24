@@ -291,7 +291,7 @@ fn mse_parser_timestamp_offset_and_window() {
 mod platform {
     use super::*;
     use lumen_media::convert::Nv12Frame;
-    use lumen_media::decode::{OpusDecoder, VpxDecoder, VpxKind};
+    use lumen_media::decode::{OpusDecoder, StoreCodec, StoreDecoder};
     use lumen_media::mp4::Codec;
 
     /// The store VP9 decoder MFT needs Media Foundation started (the browser
@@ -314,7 +314,7 @@ mod platform {
         let Some(Codec::Vp9 { width, height, .. }) = video.codec() else {
             panic!("expected VP9");
         };
-        let mut decoder = VpxDecoder::new(VpxKind::Vp9, width, height).expect("VP9 decoder");
+        let mut decoder = StoreDecoder::new(StoreCodec::Vp9, width, height).expect("VP9 decoder");
         let mut decoded: Vec<Nv12Frame> = Vec::new();
         for frame in &frames {
             if frame.track != video.number {
@@ -357,7 +357,7 @@ mod platform {
         let Some(Codec::Vp8 { width, height, .. }) = video.codec() else {
             panic!("expected VP8");
         };
-        let mut decoder = VpxDecoder::new(VpxKind::Vp8, width, height).expect("VP8 decoder");
+        let mut decoder = StoreDecoder::new(StoreCodec::Vp8, width, height).expect("VP8 decoder");
         let mut count = 0;
         for frame in &frames {
             if frame.track != video.number {

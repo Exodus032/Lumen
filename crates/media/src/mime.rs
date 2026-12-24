@@ -5,11 +5,12 @@
 //! additionally validates the `width`/`height`/`framerate`/`eotf` parameters a
 //! page may pass.
 //!
-//! Supported containers: MP4/fMP4 with H.264 + AAC/Opus/FLAC, WebM with
-//! VP8/VP9 + Opus/Vorbis, and the files without MSE support: Ogg with
+//! Supported containers: MP4/fMP4 with H.264/HEVC/AV1 + AAC/Opus/FLAC, WebM
+//! with VP8/VP9/AV1 + Opus/Vorbis, and the files without MSE support: Ogg with
 //! Vorbis/Opus/FLAC, native FLAC and WAV. Codecs are gated on the decoders
 //! actually present at runtime: VP8/VP9 need the "VP9 Video Extensions"
-//! decoder MFT, Opus the built-in decoder MFT.
+//! decoder MFT, HEVC and AV1 those of their store packages, Opus the built-in
+//! one.
 //!
 //! The answers for the audio formats equal Chrome's (checked against 159),
 //! except that VP8 in Ogg is not claimed: only the audio of an Ogg file
@@ -46,6 +47,16 @@ pub enum CodecName {
         profile: u8,
         level: u8,
     },
+    /// `hvc1.P.C.TLLL[.constraints]`, also `hev1`.
+    Hevc {
+        depth: u8,
+        level: u8,
+    },
+    /// `av01.P.LLT.DD[.M.CCC.cp.tc.mc.F]`.
+    Av1 {
+        depth: u8,
+        level: u8,
+    },
     /// `mp4a.40.<objectType>` (AAC-LC 2, HE-AAC 5, HE-AACv2 29).
     Aac {
         object_type: u8,
@@ -67,6 +78,11 @@ pub enum CodecName {
 const MAX_PROBABLE_LEVEL: u8 = 42;
 /// Highest H.264 level the decoder is asked to handle (level 5.2 = 4K30).
 const MAX_SUPPORTED_LEVEL: u8 = 52;
+
+/// The same two for HEVC (30 times the level: 4.1 and 5.2)…
+const HEVC_LEVELS: (u8, u8) = (123, 156);
+/// …and for AV1 (`seq_level_idx` of 4.1 and 5.2).
+const AV1_LEVELS: (u8, u8) = (9, 14);
 
 /// The essence and MIME parameters of a media type string.
 struct Parsed {
@@ -130,6 +146,15 @@ fn classify(codec: &str) -> Option<CodecName> {
         "1" => return Some(CodecName::Pcm),
         _ => {}
     }
+    if let Some(rest) = codec
+        .strip_prefix("hvc1.")
+        .or_else(|| codec.strip_prefix("hev1."))
+    {
+        return hevc(rest);
+    }
+    if let Some(rest) = codec.strip_prefix("av01.") {
+        return av1(rest);
+    }
     let codec = codec.to_ascii_lowercase();
     if let Some(rest) = codec.strip_prefix("avc1.") {
         if rest.len() != 6 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -170,10 +195,88 @@ fn classify(codec: &str) -> Option<CodecName> {
     None
 }
 
+/// The part of an HEVC codec string after `hvc1.` (ISO/IEC 14496-15 E.3).
+fn hevc(rest: &str) -> Option<CodecName> {
+    let mut parts = rest.split('.');
+    let profile = parts.next()?;
+    let profile = profile.strip_prefix(['A', 'B', 'C']).unwrap_or(profile);
+    let depth = match profile.parse::<u8>().ok()? {
+        // Main and Main Still Picture; Main 10.
+        1 | 3 => 8,
+        2 => 10,
+        _ => return None,
+    };
+    u32::from_str_radix(parts.next()?, 16).ok()?;
+    let level = parts.next()?.strip_prefix(['L', 'H'])?.parse().ok()?;
+    let mut constraints = 0;
+    for byte in parts {
+        u8::from_str_radix(byte, 16).ok()?;
+        constraints += 1;
+    }
+    (constraints <= 6).then_some(CodecName::Hevc { depth, level })
+}
+
+/// The part of an AV1 codec string after `av01.` (AV1 in ISOBMFF, 5).
+fn av1(rest: &str) -> Option<CodecName> {
+    let parts: Vec<&str> = rest.split('.').collect();
+    let number = |part: &str, digits: usize| {
+        let plain = part.len() == digits && part.bytes().all(|b| b.is_ascii_digit());
+        plain.then(|| part.parse::<u16>().ok()).flatten()
+    };
+    let &[profile, level, depth, ref colours @ ..] = parts.as_slice() else {
+        return None;
+    };
+    let level = level.strip_suffix(['M', 'H'])?;
+    let level = number(level, 2).filter(|&level| level <= 31)? as u8;
+    // Main is 4:2:0 with 8 or 10 bits; the others have no decoder.
+    let depth = number(depth, 2).filter(|depth| matches!(depth, 8 | 10))? as u8;
+    if number(profile, 1)? != 0 || colours.len() > 6 {
+        return None;
+    }
+    for (part, digits) in colours.iter().zip([1, 3, 2, 2, 2, 1]) {
+        number(part, digits)?;
+    }
+    // PQ and HLG: high dynamic range is not converted to the SDR surface.
+    if matches!(colours.get(3), Some(&"16" | &"18")) {
+        return None;
+    }
+    Some(CodecName::Av1 { depth, level })
+}
+
+/// What a video level means here.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Smooth,
+    /// Decodes, but maybe not in time.
+    High,
+    TooHigh,
+}
+
+fn level_of(codec: CodecName) -> Level {
+    let (level, (smooth, most)) = match codec {
+        CodecName::Avc1 { level, .. } => (level, (MAX_PROBABLE_LEVEL, MAX_SUPPORTED_LEVEL)),
+        CodecName::Hevc { level, .. } => (level, HEVC_LEVELS),
+        CodecName::Av1 { level, .. } => (level, AV1_LEVELS),
+        _ => return Level::Smooth,
+    };
+    if level <= smooth {
+        Level::Smooth
+    } else if level <= most {
+        Level::High
+    } else {
+        Level::TooHigh
+    }
+}
+
 /// Whether a classified codec fits a container of `kind`.
 fn fits_container(container: Container, kind: Kind, codec: CodecName) -> bool {
     match codec {
-        CodecName::Avc1 { .. } => container == Container::Mp4 && kind == Kind::Video,
+        CodecName::Avc1 { .. } | CodecName::Hevc { .. } => {
+            container == Container::Mp4 && kind == Kind::Video
+        }
+        CodecName::Av1 { .. } => {
+            matches!(container, Container::Mp4 | Container::Webm) && kind == Kind::Video
+        }
         CodecName::Aac { .. } => container == Container::Mp4,
         CodecName::Vp8 | CodecName::Vp9 => container == Container::Webm && kind == Kind::Video,
         // An audio codec listed on a `video/webm` type is legal (as one of
@@ -202,6 +305,8 @@ pub(crate) fn prepare() {
                 let _com = crate::sys::com::ComGuard::new();
                 LazyLock::force(&VPX);
                 LazyLock::force(&OPUS);
+                decode::hevc_available(8);
+                decode::av1_available(8);
             });
     });
 }
@@ -216,6 +321,8 @@ fn available(codec: CodecName) -> bool {
         | CodecName::Flac
         | CodecName::Pcm => true,
         CodecName::Vp8 | CodecName::Vp9 => *VPX,
+        CodecName::Hevc { depth, .. } => decode::hevc_available(depth),
+        CodecName::Av1 { depth, .. } => decode::av1_available(depth),
         CodecName::Opus => *OPUS,
     }
 }
@@ -247,10 +354,13 @@ pub fn can_play(mime: &str) -> CanPlay {
         if !available(classified) {
             return CanPlay::No;
         }
-        if let CodecName::Avc1 { level, .. } = classified
-            && level > MAX_PROBABLE_LEVEL
-        {
-            best = CanPlay::Maybe;
+        match level_of(classified) {
+            Level::Smooth => {}
+            // Chrome claims H.264 of any level.
+            Level::TooHigh if !matches!(classified, CodecName::Avc1 { .. }) => {
+                return CanPlay::No;
+            }
+            _ => best = CanPlay::Maybe,
         }
     }
     best
@@ -276,9 +386,7 @@ pub fn is_type_supported(mime: &str) -> bool {
             return false;
         }
         // An audio-only container buffer is fine (Twitch).
-        if let CodecName::Avc1 { level, .. } = classified
-            && level > MAX_SUPPORTED_LEVEL
-        {
+        if level_of(classified) == Level::TooHigh {
             return false;
         }
     }
@@ -322,7 +430,13 @@ pub fn source_buffer_kind(mime: &str) -> Option<Kind> {
     let video = parsed.codecs.iter().any(|c| {
         matches!(
             classify(c),
-            Some(CodecName::Avc1 { .. } | CodecName::Vp8 | CodecName::Vp9)
+            Some(
+                CodecName::Avc1 { .. }
+                    | CodecName::Hevc { .. }
+                    | CodecName::Av1 { .. }
+                    | CodecName::Vp8
+                    | CodecName::Vp9
+            )
         )
     });
     Some(if parsed.kind == Kind::Video && video {
@@ -410,9 +524,24 @@ mod tests {
     #[test]
     fn unsupported_codecs_and_containers() {
         for mime in [
-            "video/mp4; codecs=\"av01.0.05M.08\"",
-            "video/mp4; codecs=\"hev1.1.6.L93.B0\"",
-            "video/mp4; codecs=\"hvc1.1.6.L93.B0\"",
+            // Without its parameters, cut short, or in capitals.
+            "video/mp4; codecs=\"hvc1\"",
+            "video/mp4; codecs=\"hvc1.1.6\"",
+            "video/mp4; codecs=\"HVC1.1.6.L93.B0\"",
+            "video/mp4; codecs=\"av01\"",
+            "video/mp4; codecs=\"av01.0.05\"",
+            "video/mp4; codecs=\"av01.0.5M.08\"",
+            "video/mp4; codecs=\"av01.0.05X.08\"",
+            // 4:2:2 and 4:4:4, 12 bits, level 6.2, PQ.
+            "video/mp4; codecs=\"hvc1.4.10.L93.B0\"",
+            "video/mp4; codecs=\"av01.1.05M.08\"",
+            "video/mp4; codecs=\"av01.0.05M.12\"",
+            "video/mp4; codecs=\"hvc1.1.6.L186.B0\"",
+            "video/mp4; codecs=\"av01.0.18M.08\"",
+            "video/mp4; codecs=\"av01.0.05M.10.0.110.09.16.09.0\"",
+            // In the wrong container.
+            "video/webm; codecs=\"hvc1.1.6.L93.B0\"",
+            "audio/mp4; codecs=\"av01.0.05M.08\"",
             "audio/mp4; codecs=\"ec-3\"",
             "audio/mpeg",
             "video/mp4; codecs=\"vp09.00.10.08\"",
@@ -421,6 +550,46 @@ mod tests {
             assert_eq!(can_play(mime), CanPlay::No, "{mime}");
             assert!(!is_type_supported(mime), "{mime}");
         }
+    }
+
+    #[test]
+    fn hevc_and_av1_follow_the_installed_decoders() {
+        let hevc = [decode::hevc_available(8), decode::hevc_available(10)];
+        let av1 = [decode::av1_available(8), decode::av1_available(10)];
+        for (mime, decodes) in [
+            ("video/mp4; codecs=\"hvc1.1.6.L93.B0\"", hevc[0]),
+            ("video/mp4; codecs=\"hev1.1.6.H120\"", hevc[0]),
+            ("video/mp4; codecs=\"hvc1.A1.6.L93.B0, mp4a.40.2\"", hevc[0]),
+            ("video/mp4; codecs=\"hvc1.2.4.L120.B0\"", hevc[1]),
+            ("video/mp4; codecs=\"av01.0.05M.08\"", av1[0]),
+            ("video/webm; codecs=\"av01.0.09M.08\"", av1[0]),
+            (
+                "video/mp4; codecs=\"av01.0.05M.10.0.110.01.01.01.0\"",
+                av1[1],
+            ),
+        ] {
+            let expected = if decodes {
+                CanPlay::Probably
+            } else {
+                CanPlay::No
+            };
+            assert_eq!(can_play(mime), expected, "{mime}");
+            assert_eq!(is_type_supported(mime), decodes, "{mime}");
+            let video = decodes.then_some(Kind::Video);
+            assert_eq!(source_buffer_kind(mime), video, "{mime}");
+        }
+    }
+
+    #[test]
+    fn hevc_and_av1_strings_are_read() {
+        let hevc = |depth, level| Some(CodecName::Hevc { depth, level });
+        let av1 = |depth, level| Some(CodecName::Av1 { depth, level });
+        assert_eq!(classify("hvc1.1.6.L93.B0"), hevc(8, 93));
+        assert_eq!(classify("hev1.2.4.H150"), hevc(10, 150));
+        assert_eq!(classify("hvc1.1.6.L93.B0.0.0.0.0.0.0"), None);
+        assert_eq!(classify("av01.0.08M.10"), av1(10, 8));
+        assert_eq!(classify("av01.0.31H.08.0.110"), av1(8, 31));
+        assert_eq!(classify("av01.0.32M.08"), None);
     }
 
     #[test]

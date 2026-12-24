@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use lumen_common::dom::NodeId;
 use lumen_common::geom::Point;
-use lumen_common::media::{PlayerEvent, ReadyState};
+use lumen_common::media::{MediaErrorCode, PlayerEvent, ReadyState};
 use lumen_common::msg::{EngineEvent, Modifiers, MouseButton};
 use lumen_common::script::{DomEvent, EventDetail, EventTarget, MouseDetail};
 use support::*;
@@ -777,5 +777,185 @@ fn a_detached_source_is_closed() {
     assert_eq!(
         f.eval("ms.readyState + ' ' + log.join()"),
         "open sourceclose,sourceopen"
+    );
+}
+
+/// A video with these `<source>` children (`src`, `type`), and a log of the
+/// events of all of them.
+fn with_sources(media: &Arc<FakeMedia>, sources: &[(&str, &str)]) -> Fixture {
+    let mut d = lumen_common::fakes::DocBuilder::new(DOC_URL)
+        .open("html", &[])
+        .open("body", &[])
+        .open("video", &[("id", "v"), ("muted", "")]);
+    for (src, kind) in sources {
+        d = d
+            .open("source", &[("src", src), ("type", kind), ("class", src)])
+            .close();
+    }
+    let mut d = d.close().close().close().finish();
+    d.set_change_tracking(true);
+    let mut f = fixture_with_media(d, media.clone());
+    listen(&mut f);
+    f.run(
+        "v.addEventListener('error', () => log.push('error'));
+         const hear = s => s.addEventListener('error', e => log.push(s.className + ' ' + e.bubbles + v.readyState));
+         for (const s of v.children) hear(s);",
+    );
+    f
+}
+
+fn refuse(media: &Arc<FakeMedia>, player: usize) {
+    let code = MediaErrorCode::SrcNotSupported;
+    media
+        .player(player)
+        .push(PlayerEvent::Error(code, "no decoder".to_owned()));
+}
+
+/// Chromium's events for a source of an unsupported type, one whose file
+/// turns out to be, and one that plays.
+#[test]
+fn the_next_source_is_tried_when_one_fails() {
+    let media = FakeMedia::new();
+    let mut f = with_sources(
+        &media,
+        &[
+            ("a.webm", "video/webm"),
+            ("b.mp4", "video/mp4"),
+            ("c.mp4", "video/mp4"),
+        ],
+    );
+    start(&mut f);
+    f.run("var r = 'pending'; v.play().then(() => r = 'plays', e => r = e.name); 0");
+    assert_eq!(f.eval("v.currentSrc"), "https://example.com/b.mp4");
+    refuse(&media, 0);
+    loaded(&media);
+    f.ctx.run_pending(Instant::now());
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("v.currentSrc"), "https://example.com/c.mp4");
+    assert_eq!(
+        f.eval("[r, v.paused, v.error, v.readyState].join()"),
+        "plays,false,,4"
+    );
+    assert_eq!(
+        f.eval("log.filter(e => e === 'loadstart' || / /.test(e) || e === 'error').join()"),
+        "loadstart,a.webm false0,b.mp4 false0"
+    );
+    assert!(media.player(1).calls().contains(&"play".to_owned()));
+    assert!(!alive(&media, 0));
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// With every source refused the element has no error and `play()` waits: a
+/// source added later is tried, the others not again.
+#[test]
+fn a_video_out_of_sources_waits_for_another() {
+    let media = FakeMedia::new();
+    let mut f = with_sources(&media, &[("a.webm", "video/webm"), ("b.mp4", "video/mp4")]);
+    start(&mut f);
+    refuse(&media, 0);
+    f.ctx.run_pending(Instant::now());
+    f.run("var r = 'pending'; v.play().then(() => r = 'plays', e => r = e.name); 0");
+    f.ctx.run_pending(Instant::now());
+    // (The page tells for each source of the parsed document.)
+    let v = vnode(&f);
+    f.ctx.media_inserted(v);
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(
+        f.eval("[r, v.paused, v.error, v.networkState, v.readyState].join()"),
+        "pending,false,,3,0"
+    );
+    assert_eq!(f.eval("log.includes('error')"), "false");
+    assert_eq!(media.count(), 1);
+
+    loaded(&media);
+    f.run("log = []; const s = document.createElement('source'); s.src = 'c.mp4'; v.append(s); 0");
+    f.ctx.media_inserted(v);
+    f.ctx.run_pending(Instant::now());
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("v.currentSrc"), "https://example.com/c.mp4");
+    assert_eq!(f.eval("[r, v.readyState].join()"), "plays,4");
+    assert_eq!(f.eval("log.some(e => / /.test(e))"), "false");
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// A `src` that does not play, and one that breaks while it does.
+#[test]
+fn a_src_fails_like_in_chrome() {
+    let media = FakeMedia::new();
+    let mut f = media_fixture(media.clone());
+    listen(&mut f);
+    f.run("v.addEventListener('error', () => log.push('error')); v.muted = true;");
+    start(&mut f);
+    f.run("log = []; var r = ''; v.play().catch(e => r = e.name + ': ' + e.message); 0");
+    refuse(&media, 0);
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(
+        f.eval("[v.error.code, v.networkState, v.readyState, v.paused].join()"),
+        "4,3,0,true"
+    );
+    assert_eq!(
+        f.eval("r"),
+        "NotSupportedError: Failed to load because no supported source was found."
+    );
+    assert_eq!(f.eval("log.join()"), "play,waiting,error,pause");
+    // Its surface would cover the poster.
+    assert!(!alive(&media, 0));
+    f.run("v.play().catch(e => r = e.name + ': ' + e.message); 0");
+    assert_eq!(
+        f.eval("r"),
+        "NotSupportedError: The element has no supported sources."
+    );
+
+    f.run("r = ''; v.load(); v.play().catch(e => r = e.name); 0");
+    f.ctx.run_pending(Instant::now());
+    let player = media.player(1);
+    player.push(PlayerEvent::ReadyState(ReadyState::HaveCurrentData));
+    player.push(PlayerEvent::Error(
+        MediaErrorCode::Decode,
+        "broken".to_owned(),
+    ));
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(
+        f.eval("[r, v.error.code, v.networkState, v.readyState, v.paused].join()"),
+        "AbortError,3,1,2,true"
+    );
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// `decodingInfo` says what `canPlayType` and `isTypeSupported` say, of the
+/// video and the audio.
+#[test]
+fn decoding_info_agrees_with_the_other_answers() {
+    let mut f = media_fixture(FakeMedia::new());
+    f.run(
+        "var out = [];
+         const good = { contentType: 'video/mp4; codecs=\"avc1.64001f\"' }, bad = { contentType: 'video/mp4; codecs=\"av01.0.05M.08\"' };
+         const mute = { contentType: 'audio/webm; codecs=\"opus\"' };
+         (async () => {
+           for (const type of ['file', 'media-source'])
+             for (const parts of [{ video: good }, { video: bad }, { video: good, audio: mute }])
+               out.push((await navigator.mediaCapabilities.decodingInfo({ type, ...parts })).supported);
+         })(); 0",
+    );
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("out.join()"), "true,false,false,true,false,false");
+}
+
+#[test]
+fn media_source_objects_have_handler_attributes() {
+    let mut f = source(&FakeMedia::new());
+    f.run(
+        "var got = [];
+         ms.onsourceended = () => got.push('ended');
+         sb.onupdatestart = sb.onupdateend = e => got.push(e.type);
+         sb.appendBuffer(new Uint8Array(4)); 0",
+    );
+    f.ctx.run_pending(Instant::now());
+    f.run("ms.endOfStream(); 0");
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("got.join()"), "updatestart,updateend,ended");
+    assert_eq!(
+        f.eval("ms.onsourceopen + typeof ms.onsourceended"),
+        "nullfunction"
     );
 }

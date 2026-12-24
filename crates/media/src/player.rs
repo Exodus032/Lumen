@@ -18,10 +18,11 @@ use lumen_common::net::{Fetcher, Request};
 use lumen_common::tracks::{PixelFormat, TrackSource, VideoFrame, now_us};
 
 use crate::convert::{self, Nv12Frame};
+use crate::decode::video_available;
 use crate::frame_queue::{Decoded, FrameQueue};
 use crate::idle::{Idle, Use};
 use crate::mime;
-use crate::mp4::{self, Codec, Kind};
+use crate::mp4::{self, Codec, Colour, Kind};
 use crate::segment::{Container, SegmentParser};
 use crate::source::RangeLoader;
 use crate::source_track::{Buffer, SourceTrack};
@@ -62,6 +63,8 @@ const RESUME_SECONDS: f64 = 0.3;
 const HIDDEN_AFTER_MS: u64 = 500;
 /// Controls position updates are throttled (the serial drives shell damage).
 const CONTROLS_PERIOD: Duration = Duration::from_millis(250);
+
+const NO_DECODER: &str = "no decoder for the video codec";
 
 fn secs_to_us(seconds: f64) -> u64 {
     if seconds.is_finite() && seconds > 0.0 {
@@ -542,7 +545,14 @@ impl Player {
         let fetch_tracks = tracks.clone();
         let fetch_signal = signal.clone();
         let handle = spawn("lumen-media-fetch", move || {
-            run_fetch(fetch_shared, fetch_tracks, fetch_signal, request, fetcher);
+            run_fetch(
+                fetch_shared,
+                fetch_tracks,
+                fetch_signal,
+                request,
+                fetcher,
+                video,
+            );
         });
         player.fetch_thread = Some(handle);
         // The waker is installed by the engine right after construction; the
@@ -889,17 +899,10 @@ impl MediaPlayer for Player {
             if let Some(track) = track {
                 codec = track.codec.clone();
                 if kind == Kind::Video {
-                    let mut size = (track.width, track.height);
-                    if size.0 == 0 || size.1 == 0 {
-                        size = match &track.codec {
-                            Some(Codec::Avc { sps, .. }) => sps
-                                .first()
-                                .and_then(|sps| mp4::sps::parse_sps(sps))
-                                .map(|info| (info.width, info.height))
-                                .unwrap_or((0, 0)),
-                            _ => (0, 0),
-                        };
+                    if codec.as_ref().is_some_and(|c| !video_available(c)) {
+                        return Err(AppendError::Decode(NO_DECODER.to_owned()));
                     }
+                    let size = (track.width, track.height);
                     if size.0 > 0 && size.1 > 0 && self.shared.video_size() != Some(size) {
                         self.shared.set_video_size(size.0, size.1);
                         self.shared
@@ -1102,34 +1105,46 @@ impl MediaPlayer for Player {
 // Decode / present thread
 // ---------------------------------------------------------------------------
 
-fn options_for(codec: &Codec, coded_height: u32) -> convert::Options {
-    let (matrix, range) = match codec {
+/// What the container or the stream's headers state about the colours.
+fn stated_colour(codec: &Codec) -> Colour {
+    match codec {
         Codec::Avc { sps, .. } => {
-            let info = sps.first().and_then(|s| mp4::sps::parse_sps(s));
-            (
-                info.and_then(|info| info.matrix),
-                info.and_then(|info| info.range),
-            )
+            sps.first()
+                .and_then(|sps| mp4::sps::parse_sps(sps))
+                .map_or(Colour::default(), |info| Colour {
+                    matrix: info.matrix,
+                    range: info.range,
+                })
         }
         // WebM carries the colour description inline.
-        Codec::Vp8 { matrix, range, .. } | Codec::Vp9 { matrix, range, .. } => {
-            (Some(*matrix), Some(*range))
-        }
-        _ => (None, None),
-    };
-    convert::Options {
-        matrix: matrix.unwrap_or_else(|| convert::Options::matrix_for_height(coded_height)),
-        range: range.unwrap_or_default(),
-        ..convert::Options::default()
+        Codec::Vp8 { matrix, range, .. } | Codec::Vp9 { matrix, range, .. } => Colour {
+            matrix: Some(*matrix),
+            range: Some(*range),
+        },
+        Codec::Hevc { colour, .. } | Codec::Av1 { colour, .. } => *colour,
+        _ => Colour::default(),
     }
 }
 
-/// The displayed part of a decoded frame. (A full-range one is handed on as
-/// RGBA: tracks are limited range.)
+/// Queue a frame that the decoder finished.
+fn decoded(shared: &Shared, queue: &mut FrameQueue, frame: Nv12Frame, colour: Colour) {
+    shared.frames_decoded.fetch_add(1, Ordering::AcqRel);
+    let opts = convert::Options {
+        matrix: colour
+            .matrix
+            .unwrap_or_else(|| convert::Options::matrix_for_height(frame.crop.height)),
+        range: colour.range.unwrap_or_default(),
+        ..convert::Options::default()
+    };
+    queue.push(frame, opts);
+}
+
+/// The displayed part of a decoded frame. (A full-range or BT.2020 one is
+/// handed on as RGBA: tracks have neither.)
 fn captured_frame(frame: &Nv12Frame, opts: convert::Options) -> VideoFrame {
     let timestamp_us = now_us();
     let bt709 = opts.matrix == mp4::Matrix::Bt709;
-    if opts.range == mp4::SampleRange::Full {
+    if opts.range == mp4::SampleRange::Full || opts.matrix == mp4::Matrix::Bt2020 {
         let mut data = Vec::new();
         let (width, height) = convert::convert(frame, opts, &mut data);
         return VideoFrame {
@@ -1187,12 +1202,11 @@ fn present(shared: &Shared, frame: &Nv12Frame, opts: convert::Options) {
         || !shared.surface.0.has_presented()
         || !shared.playing();
     if visible {
-        let mut written = (0u32, 0u32);
         shared.surface.0.present_with(width, height, |pixels| {
-            written = convert::convert(frame, opts, pixels);
+            convert::convert(frame, opts, pixels);
         });
-        if written.0 > 0 {
-            shared.set_video_size(written.0, written.1);
+        if shared.video_size().is_none() {
+            shared.set_video_size(frame.crop.width, frame.crop.height);
         }
         shared.wake();
     }
@@ -1219,7 +1233,7 @@ fn run_decode(
     let mut woken = 0;
     let mut decoder: Option<crate::decode::VideoDecoder> = None;
     let mut decoder_codec: Option<Codec> = None;
-    let mut opts = convert::Options::default();
+    let mut stated = Colour::default();
     let mut queue = FrameQueue::default();
     let mut idle = Idle::default();
     // No decoder and no frames: nobody looks.
@@ -1454,36 +1468,9 @@ fn run_decode(
             if decoder.is_none()
                 && let Some(codec) = &track_codec
             {
-                let created = match codec {
-                    Codec::Avc { sps, pps, nal_len } => {
-                        crate::decode::H264Decoder::new(sps, pps, *nal_len)
-                            .map(crate::decode::VideoDecoder::H264)
-                    }
-                    Codec::Vp8 { width, height, .. } => {
-                        crate::decode::VpxDecoder::new(crate::decode::VpxKind::Vp8, *width, *height)
-                            .map(crate::decode::VideoDecoder::Vpx)
-                    }
-                    Codec::Vp9 { width, height, .. } => {
-                        crate::decode::VpxDecoder::new(crate::decode::VpxKind::Vp9, *width, *height)
-                            .map(crate::decode::VideoDecoder::Vpx)
-                    }
-                    _ => {
-                        signal.wait(&mut woken, Duration::from_millis(10));
-                        continue;
-                    }
-                };
-                match created {
+                match crate::decode::VideoDecoder::new(codec) {
                     Ok(created) => {
-                        let height = match codec {
-                            Codec::Avc { sps, .. } => sps
-                                .first()
-                                .and_then(|s| mp4::sps::parse_sps(s))
-                                .map(|info| info.height)
-                                .unwrap_or(0),
-                            Codec::Vp8 { height, .. } | Codec::Vp9 { height, .. } => *height,
-                            _ => 0,
-                        };
-                        opts = options_for(codec, height);
+                        stated = stated_colour(codec);
                         decoder = Some(created);
                         decoder_codec = Some(codec.clone());
                     }
@@ -1499,8 +1486,7 @@ fn run_decode(
                 if let Some(mut old) = decoder.take() {
                     let _ = old.signal_eos();
                     while let Ok(Some(frame)) = old.pull() {
-                        shared.frames_decoded.fetch_add(1, Ordering::AcqRel);
-                        queue.push(frame, opts);
+                        decoded(&shared, &mut queue, frame, stated);
                     }
                 }
                 decoder_codec = None;
@@ -1511,8 +1497,7 @@ fn run_decode(
                 while !queue.full() {
                     match decoder.pull() {
                         Ok(Some(frame)) => {
-                            shared.frames_decoded.fetch_add(1, Ordering::AcqRel);
-                            queue.push(frame, opts);
+                            decoded(&shared, &mut queue, frame, stated);
                         }
                         Ok(None) => break,
                         Err(error) => {
@@ -1554,8 +1539,7 @@ fn run_decode(
                     while !queue.full() {
                         match decoder.pull() {
                             Ok(Some(frame)) => {
-                                shared.frames_decoded.fetch_add(1, Ordering::AcqRel);
-                                queue.push(frame, opts);
+                                decoded(&shared, &mut queue, frame, stated);
                             }
                             Ok(None) => break,
                             Err(error) => {
@@ -1584,8 +1568,7 @@ fn run_decode(
                     }
                     match decoder.pull() {
                         Ok(Some(frame)) => {
-                            shared.frames_decoded.fetch_add(1, Ordering::AcqRel);
-                            queue.push(frame, opts);
+                            decoded(&shared, &mut queue, frame, stated);
                         }
                         Ok(None) => {
                             drained = true;
@@ -2278,9 +2261,10 @@ fn run_fetch(
     signal: Arc<Signal>,
     request: Request,
     fetcher: Arc<dyn Fetcher>,
+    video: bool,
 ) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        fetch_loop(&shared, &tracks, &signal, request, fetcher)
+        fetch_loop(&shared, &tracks, &signal, request, fetcher, video)
     }));
     match result {
         Ok(Ok(())) => {}
@@ -2299,12 +2283,48 @@ fn run_fetch(
     }
 }
 
+/// Which video and audio track of a file to play: the first one of each kind.
+/// As in Chrome, a track of an unknown codec is as good as absent, but a known
+/// video codec that does not decode here fails the whole file.
+fn choose<'a>(
+    codecs: impl Iterator<Item = Option<&'a Codec>>,
+    video: bool,
+) -> lumen_common::Result<[Option<usize>; 2]> {
+    let mut chosen = [None; 2];
+    let mut decodes = true;
+    for (index, codec) in codecs.enumerate() {
+        let Some(codec) = codec else {
+            continue;
+        };
+        let is_video = codec.kind() == Kind::Video;
+        let slot = &mut chosen[usize::from(!is_video)];
+        if slot.is_none() {
+            *slot = Some(index);
+            decodes &= !(is_video && video) || video_available(codec);
+        }
+    }
+    if !decodes {
+        return Err(lumen_common::Error::Decode(NO_DECODER.to_owned()));
+    }
+    // An `<audio>` element has no use for the pictures.
+    if !video && chosen[1].is_some() {
+        chosen[0] = None;
+    }
+    if chosen == [None; 2] {
+        return Err(lumen_common::Error::Decode(
+            "no supported tracks".to_owned(),
+        ));
+    }
+    Ok(chosen)
+}
+
 fn fetch_loop(
     shared: &Arc<Shared>,
     tracks: &Tracks,
     signal: &Arc<Signal>,
     request: Request,
     fetcher: Arc<dyn Fetcher>,
+    video: bool,
 ) -> lumen_common::Result<()> {
     let mut woken = 0;
     let mut loader = RangeLoader::new(request, fetcher, shared.surface.shared().clone());
@@ -2312,7 +2332,7 @@ fn fetch_loop(
     // with the EBML magic (`1A 45 DF A3`).
     let magic = loader.read(0, 4)?;
     if magic.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        return fetch_webm(shared, tracks, signal, loader);
+        return fetch_webm(shared, tracks, signal, loader, video);
     }
     if let Some(file) = crate::audio::open(&mut loader)? {
         return fetch_audio(shared, tracks, signal, loader, file);
@@ -2322,8 +2342,14 @@ fn fetch_loop(
         return Err(lumen_common::Error::TooLarge);
     }
     let moov_bytes = loader.read(moov_offset, moov_len as usize)?;
-    let movie = mp4::moov::parse_moov_payload(&moov_bytes)
+    let mut movie = mp4::moov::parse_moov_payload(&moov_bytes)
         .map_err(|e| lumen_common::Error::Decode(format!("MP4 moov: {e}")))?;
+    let chosen = choose(movie.tracks.iter().map(|t| t.codec.as_ref()), video)?;
+    let mut index = 0;
+    movie.tracks.retain(|_| {
+        index += 1;
+        chosen.contains(&Some(index - 1))
+    });
 
     // Publish metadata before samples start flowing.
     if let Some(video) = movie.video_track() {
@@ -2358,9 +2384,11 @@ fn fetch_loop(
         next: usize,
     }
     let mut cursors: Vec<Cursor> = Vec::new();
+    let mut ids = Vec::new();
     {
         let mut slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
         for track in movie.tracks {
+            ids.push(track.id);
             let quota = if track.kind == Kind::Video {
                 VIDEO_QUOTA
             } else {
@@ -2386,7 +2414,7 @@ fn fetch_loop(
         let size = (moov_len as u32 + 8).to_be_bytes();
         let moov = [&size[..], b"moov", &moov_bytes].concat();
         let first = moov_offset + moov_len;
-        return fetch_fragments(shared, tracks, signal, loader, &moov, first);
+        return fetch_fragments(shared, tracks, signal, loader, &moov, first, &ids);
     }
 
     let mut loaded = false;
@@ -2551,7 +2579,7 @@ fn fetch_loop(
 /// Progressive fragmented MP4: stream the `moof`/`mdat` pairs behind the
 /// `moov` box through the bounded range loader into the track buffers. Seeks
 /// walk the fragments' headers up to the target (each found one is
-/// remembered).
+/// remembered). Only the tracks with these `ids` are played.
 fn fetch_fragments(
     shared: &Arc<Shared>,
     tracks: &Tracks,
@@ -2559,6 +2587,7 @@ fn fetch_fragments(
     mut loader: RangeLoader,
     moov: &[u8],
     first: u64,
+    ids: &[u32],
 ) -> lumen_common::Result<()> {
     let bad = |what: &str| lumen_common::Error::Decode(format!("fragmented MP4: {what}"));
     let mut parser = mp4::SegmentParser::new();
@@ -2669,7 +2698,8 @@ fn fetch_fragments(
                 let samples = parser.append(&bytes).map_err(|e| bad(&e))?.samples;
                 let mut slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
                 for sample in samples {
-                    let kind = init.tracks.iter().find(|t| t.id == sample.track_id);
+                    let track = init.tracks.iter().find(|t| t.id == sample.track_id);
+                    let kind = track.filter(|t| ids.contains(&t.id));
                     let Some(slot) = slots
                         .iter_mut()
                         .find(|s| kind.is_some_and(|t| t.kind == s.kind))
@@ -2714,6 +2744,7 @@ fn fetch_webm(
     tracks: &Tracks,
     signal: &Arc<Signal>,
     mut loader: RangeLoader,
+    video: bool,
 ) -> lumen_common::Result<()> {
     let mut woken = 0;
     let total = loader.total()?;
@@ -2758,13 +2789,16 @@ fn fetch_webm(
     if header.tracks.is_empty() {
         return Err(lumen_common::Error::Decode("WebM has no tracks".to_owned()));
     }
-    let video_track = header.tracks.iter().find(|track| {
-        track.kind == Kind::Video && track.codec().is_some() && track.width > 0 && track.height > 0
-    });
-    let audio_track = header
+    let codecs: Vec<Option<Codec>> = header
         .tracks
         .iter()
-        .find(|track| track.kind == Kind::Audio && track.codec().is_some());
+        .map(|track| {
+            let shown = track.kind != Kind::Video || (track.width > 0 && track.height > 0);
+            shown.then(|| track.codec()).flatten()
+        })
+        .collect();
+    let [video_track, audio_track] = choose(codecs.iter().map(Option::as_ref), video)?
+        .map(|index| index.map(|index| &header.tracks[index]));
 
     if let Some(track) = video_track {
         let (width, height) = track.display_size();

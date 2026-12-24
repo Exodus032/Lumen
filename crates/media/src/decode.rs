@@ -2,11 +2,14 @@
 //! by the platform decode tests. Empty off Windows (nothing is supported).
 //!
 //! [`VideoDecoder`] and [`AudioDecoder`] dispatch over the container's codec
-//! family so the player's decode threads stay codec-agnostic: H.264/VP8/VP9
-//! video; AAC, Opus, FLAC, Vorbis and PCM audio.
+//! family so the player's decode threads stay codec-agnostic: H.264, HEVC,
+//! AV1, VP8 and VP9 video; AAC, Opus, FLAC, Vorbis and PCM audio.
 
 #[cfg(windows)]
-pub use crate::sys::{AacDecoder, H264Decoder, OpusDecoder, VpxDecoder, VpxKind};
+pub use crate::sys::{AacDecoder, H264Decoder, OpusDecoder, StoreCodec, StoreDecoder};
+
+#[cfg(windows)]
+use std::sync::LazyLock;
 
 use lumen_common::Error;
 
@@ -21,7 +24,6 @@ use crate::mp4::Codec;
 /// starts it in `MediaEngine` and never shuts it down).
 #[cfg(windows)]
 fn ensure_media_foundation() {
-    use std::sync::LazyLock;
     static START: LazyLock<()> = LazyLock::new(|| {
         let _ = crate::sys::com::mf_startup();
     });
@@ -33,7 +35,7 @@ pub fn vp9_available() -> bool {
     #[cfg(windows)]
     {
         ensure_media_foundation();
-        crate::sys::vpx::available()
+        crate::sys::store::installed(&StoreCodec::Vp9)
     }
     #[cfg(not(windows))]
     {
@@ -54,28 +56,160 @@ pub fn opus_available() -> bool {
     }
 }
 
+/// Whether HEVC pictures of this bit depth decode here.
+pub fn hevc_available(depth: u8) -> bool {
+    #[cfg(windows)]
+    {
+        static FOUND: Depths = LazyLock::new(|| {
+            let codec = StoreCodec::Hevc {
+                headers: Vec::new(),
+                nal_len: 4,
+            };
+            let frames = [
+                include_bytes!("probe/hevc8.bin").as_slice(),
+                include_bytes!("probe/hevc10.bin"),
+            ];
+            on_helper(codec, frames)
+        });
+        decodes(&FOUND, depth)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = depth;
+        false
+    }
+}
+
+/// The same for AV1.
+pub fn av1_available(depth: u8) -> bool {
+    #[cfg(windows)]
+    {
+        static FOUND: Depths = LazyLock::new(|| {
+            let frames = [
+                include_bytes!("probe/av1-8.bin").as_slice(),
+                include_bytes!("probe/av1-10.bin"),
+            ];
+            on_helper(StoreCodec::Av1, frames)
+        });
+        decodes(&FOUND, depth)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = depth;
+        false
+    }
+}
+
+/// Up to 8 bits, and up to 10.
+#[cfg(windows)]
+type Depths = LazyLock<[bool; 2]>;
+
+#[cfg(windows)]
+fn decodes(found: &Depths, depth: u8) -> bool {
+    match depth {
+        0..=8 => found[0],
+        9 | 10 => found[1],
+        _ => false,
+    }
+}
+
+/// Decode a keyframe of each depth: a package may be installed that does not
+/// work. Not on the asking thread, whose COM apartment is not ours to choose.
+#[cfg(windows)]
+fn on_helper(codec: StoreCodec, frames: [&'static [u8]; 2]) -> [bool; 2] {
+    std::thread::Builder::new()
+        .name("lumen-codecs".to_owned())
+        .spawn(move || {
+            ensure_media_foundation();
+            let _com = crate::sys::com::ComGuard::new();
+            frames.map(|frame| decodes_one(&codec, frame).unwrap_or(false))
+        })
+        .ok()
+        .and_then(|helper| helper.join().ok())
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn decodes_one(codec: &StoreCodec, frame: &[u8]) -> Result<bool, Error> {
+    let mut decoder = StoreDecoder::new(codec.clone(), 64, 64)?;
+    decoder.push(frame, 0.0, 0.04, true)?;
+    decoder.signal_eos()?;
+    // (The first answers may be about the output format.)
+    for _ in 0..4 {
+        if let Some(picture) = decoder.pull()? {
+            return Ok((picture.crop.width, picture.crop.height) == (64, 64));
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the video of a file or a segment decodes here.
+pub fn video_available(codec: &Codec) -> bool {
+    match codec {
+        // Baseline, Main, Extended and High.
+        Codec::Avc { sps, .. } => sps
+            .first()
+            .and_then(|sps| sps.get(1))
+            .is_none_or(|profile| matches!(profile, 66 | 77 | 88 | 100)),
+        // Main, Main 10 and Main Still Picture.
+        Codec::Hevc {
+            profile,
+            chroma,
+            depth,
+            ..
+        } => matches!(profile, 1..=3) && *chroma == 1 && hevc_available(*depth),
+        Codec::Av1 { profile, depth, .. } => *profile == 0 && av1_available(*depth),
+        Codec::Vp8 { .. } | Codec::Vp9 { .. } => vp9_available(),
+        _ => false,
+    }
+}
+
 /// One video decoder for the track's codec family.
 #[cfg(windows)]
 pub enum VideoDecoder {
     H264(H264Decoder),
-    Vpx(VpxDecoder),
+    Store(StoreDecoder),
 }
 
 #[cfg(windows)]
 impl VideoDecoder {
-    /// Feed one coded frame. `keyframe` is meaningful for H.264 (SPS/PPS
-    /// prefix); VP8/VP9 keyframes are self-describing.
+    pub fn new(codec: &Codec) -> Result<VideoDecoder, Error> {
+        let (codec, width, height) = match codec {
+            Codec::Avc { sps, pps, nal_len } => {
+                return H264Decoder::new(sps, pps, *nal_len).map(VideoDecoder::H264);
+            }
+            Codec::Vp8 { width, height, .. } => (StoreCodec::Vp8, width, height),
+            Codec::Vp9 { width, height, .. } => (StoreCodec::Vp9, width, height),
+            Codec::Hevc {
+                headers,
+                nal_len,
+                width,
+                height,
+                ..
+            } => {
+                let headers = headers.clone();
+                let nal_len = *nal_len;
+                (StoreCodec::Hevc { headers, nal_len }, width, height)
+            }
+            Codec::Av1 { width, height, .. } => (StoreCodec::Av1, width, height),
+            _ => return Err(Error::Decode("no decoder for this video codec".to_owned())),
+        };
+        StoreDecoder::new(codec, *width, *height).map(VideoDecoder::Store)
+    }
+
+    /// Feed one coded frame. `keyframe` is meaningful for H.264
+    /// and HEVC (parameter sets); the others are self-describing.
     pub fn push(&mut self, data: &[u8], pts: f64, dur: f64, keyframe: bool) -> Result<(), Error> {
         match self {
             VideoDecoder::H264(decoder) => decoder.push(data, pts, dur, keyframe),
-            VideoDecoder::Vpx(decoder) => decoder.push(data, pts, dur, keyframe),
+            VideoDecoder::Store(decoder) => decoder.push(data, pts, dur, keyframe),
         }
     }
 
     pub fn pull(&mut self) -> Result<Option<crate::convert::Nv12Frame>, Error> {
         match self {
             VideoDecoder::H264(decoder) => decoder.pull(),
-            VideoDecoder::Vpx(decoder) => decoder.pull(),
+            VideoDecoder::Store(decoder) => decoder.pull(),
         }
     }
 
@@ -83,14 +217,14 @@ impl VideoDecoder {
     pub fn recycle(&mut self, frame: crate::convert::Nv12Frame) {
         match self {
             VideoDecoder::H264(decoder) => decoder.recycle(frame),
-            VideoDecoder::Vpx(decoder) => decoder.recycle(frame),
+            VideoDecoder::Store(decoder) => decoder.recycle(frame),
         }
     }
 
     pub fn signal_eos(&mut self) -> Result<(), Error> {
         match self {
             VideoDecoder::H264(decoder) => decoder.signal_eos(),
-            VideoDecoder::Vpx(decoder) => decoder.signal_eos(),
+            VideoDecoder::Store(decoder) => decoder.signal_eos(),
         }
     }
 }

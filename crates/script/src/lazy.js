@@ -3767,6 +3767,8 @@ function stateOf(el) {
       preservesPitch: true, events: [], shown: false, playPromises: [], playing: false, select: null, startAt: 0,
       tick: 0, current: 0, error: null, vfc: [], vfcSeq: 1, vfcTimer: 0, presented: 0, deferred: false,
       stream: null, unwatch: null, captures: null, captured: null,
+      // Playing a `<source>`; the last one considered; an explicit `load()`.
+      listed: false, tried: null, force: false,
       // On screen (`undefined`: not known yet); observed; the player that knows.
       seen: undefined, watched: false, told: 0,
       // Played by `autoplay`, so only on screen; script or the user decided.
@@ -3943,42 +3945,52 @@ function releasePlayer(s) {
     s.player = 0;
   }
 }
-function selectedSource(s) {
-  const src = N.getAttr(s.node, 'src');
-  if (src !== null && src !== '') {
-    const abs = N.resolve(src);
-    return abs ? { url: abs } : { unsupported: true };
+const sourcesOf = s => [...N.childIds(s.node)].filter(c => N.name(c) === 'source');
+const sourceError = id => task(() => dispatch(wrap(id), new Event('error')));
+// The URL of the next `<source>` that may play; those passed over get `error`.
+function nextSource(s) {
+  const all = sourcesOf(s);
+  for (const c of all.slice(all.indexOf(s.tried) + 1)) {
+    s.tried = c;
+    const src = N.getAttr(c, 'src'), type = N.getAttr(c, 'type');
+    const url = src && N.resolve(src);
+    if (url && (!type || M.canPlayType(type))) return url;
+    sourceError(c);
   }
-  let sawSource = false;
-  for (const c of N.childIds(s.node)) {
-    if (N.name(c) !== 'source') continue;
-    const u = N.getAttr(c, 'src');
-    if (u === null || u === '') continue;
-    sawSource = true;
-    const type = N.getAttr(c, 'type');
-    if (type && !M.canPlayType(type)) continue;
-    const abs = N.resolve(u);
-    if (abs) return { url: abs };
-  }
-  return sawSource ? { unsupported: true } : null;
+  return null;
+}
+// What was selected cannot be played: on to the next `<source>`, if it was one.
+function unplayable(el, s, message) {
+  if (!s.listed) { fail(el, s, 4, message); return; }
+  releasePlayer(s);
+  sourceError(s.tried);
+  openUrl(el, s, nextSource(s));
 }
 function fail(el, s, code, message) {
+  const played = !s.paused;
   s.error = mediaError(code, message);
   s.networkState = code === 4 ? NET_NO_SOURCE : NET_IDLE;
-  s.readyState = HAVE_NOTHING;
   s.paused = true;
   s.playing = false;
   stopTick(s);
-  rejectPlays(el, s, 'NotSupportedError', message || 'The media resource could not be played.');
+  if (code === 4) {
+    // (Without a player its poster stays.)
+    releasePlayer(s);
+    s.readyState = HAVE_NOTHING;
+    rejectPlays(el, s, 'NotSupportedError', 'Failed to load because no supported source was found.');
+  } else {
+    rejectPlays(el, s, 'AbortError', 'The play() request was interrupted by a call to pause().');
+  }
   keep(el, s);
   fire(el, 'error');
+  if (played) fire(el, 'pause');
 }
 function attachMse(el, s, ms) {
   const k = ms[KEY];
   // (It plays in one element at a time.)
-  if (k.readyState !== 'closed') { fail(el, s, 4, 'The MediaSource is attached to another element.'); return; }
+  if (k.readyState !== 'closed') { unplayable(el, s, 'The MediaSource is attached to another element.'); return; }
   k.player = M.createMse(isVideoNode(s.node));
-  if (!k.player) { fail(el, s, 4, 'MediaSource is not supported.'); return; }
+  if (!k.player) { unplayable(el, s, 'MediaSource is not supported.'); return; }
   k.el = s.node;
   s.ms = ms;
   s.player = k.player;
@@ -4025,6 +4037,7 @@ function startLoad(el, force) {
   s.presented = 0;
   s.current = 0;
   s.currentSrc = '';
+  s.tried = null;
   if (had) {
     if (loading) fire(el, 'abort');
     fire(el, 'emptied');
@@ -4047,35 +4060,51 @@ function selectResource(el, s, force) {
     openStream(el, s);
     return;
   }
-  const pick = selectedSource(s);
-  if (!pick) {
-    // No `src` and no usable `<source>`: wait for one (no error).
-    s.networkState = NET_EMPTY;
-    s.readyState = HAVE_NOTHING;
+  const src = N.getAttr(s.node, 'src');
+  s.listed = !src;
+  if (s.listed) {
+    const all = sourcesOf(s);
+    if (!all.length) {
+      // No `src` and no `<source>`: wait for one (no error).
+      s.networkState = NET_EMPTY;
+      s.readyState = HAVE_NOTHING;
+      return;
+    }
+    if (all.at(-1) === s.tried) return;
+  }
+  s.networkState = NET_LOADING;
+  s.force = force;
+  fire(el, 'loadstart');
+  const url = s.listed ? nextSource(s) : N.resolve(src);
+  if (!url && !s.listed) fail(el, s, 4, 'The media type is not supported.');
+  else openUrl(el, s, url);
+}
+function openUrl(el, s, url) {
+  if (!url) {
+    // Every `<source>` failed: another one may come.
+    s.networkState = NET_NO_SOURCE;
+    keep(el, s);
     return;
   }
   s.networkState = NET_LOADING;
-  fire(el, 'loadstart');
-  if (pick.unsupported) {
-    fail(el, s, 4, 'The media type is not supported.');
-    return;
-  }
-  s.currentSrc = pick.url;
+  s.currentSrc = url;
   // `preload="none"` (without `autoplay`) fetches nothing until play().
-  if (!force && N.getAttr(s.node, 'preload') === 'none' && !has(el, 'autoplay')) {
+  if (!s.force && s.paused && N.getAttr(s.node, 'preload') === 'none' && !has(el, 'autoplay')) {
     s.deferred = true;
     s.networkState = NET_IDLE;
     fire(el, 'suspend');
     return;
   }
   s.deferred = false;
-  openSource(el, s, pick);
+  openSource(el, s, url);
+  if (s.player && !s.paused) M.play(s.player);
 }
-function openSource(el, s, pick) {
-  const ms = I.msRegistry && I.msRegistry.lookup(pick.url);
+const waitsForSource = s => s.listed && s.networkState === NET_NO_SOURCE;
+function openSource(el, s, url) {
+  const ms = I.msRegistry && I.msRegistry.lookup(url);
   if (ms) { attachMse(el, s, ms); return; }
-  const id = M.create(s.node, pick.url, isVideoNode(s.node), el.crossOrigin);
-  if (!id) { fail(el, s, 4, 'The media type is not supported: ' + pick.url); return; }
+  const id = M.create(s.node, url, isVideoNode(s.node), el.crossOrigin);
+  if (!id) { unplayable(el, s, 'The media type is not supported: ' + url); return; }
   s.player = id;
   byPlayer.set(id, s.node);
   M.volume(id, s.volume, isMuted(el));
@@ -4170,8 +4199,10 @@ function decide(el) {
 function onPlayerEvents(el, s, events) {
   track(el, s);
   reporting = true;
+  const player = s.player;
   let before = '';
   for (const e of events) {
+    if (s.player !== player) break;
     // (`seeked` comes when what there is of the new position is known.)
     if (before !== 'seeked') flush(el, s);
     const tag = before = e[0];
@@ -4193,11 +4224,14 @@ function onPlayerEvents(el, s, events) {
       fire(el, 'seeked');
       maybePlaying(el, s);
     } else if (tag === 'ended') onEnded(el, s);
-    else if (tag === 'error') fail(el, s, e[1], e[2]);
+    else if (tag === 'error') {
+      if (e[1] === 4 && s.readyState === HAVE_NOTHING) unplayable(el, s, e[2]);
+      else fail(el, s, e[1], e[2]);
+    }
   }
   flush(el, s);
   reporting = false;
-  if (!s.paused) startTick(el, s);
+  if (!s.paused && s.player) startTick(el, s);
   keep(el, s);
 }
 // --- play/pause ------------------------------------------------------------
@@ -4210,8 +4244,8 @@ function play(el) {
   if (s.ended) { s.ended = false; setCurrentTime(el, s, 0); fillCaptures(s); }
   if (!s.player && !s.ms && (s.deferred || s.networkState === NET_EMPTY)) startLoad(el, s.deferred);
   if (s.select) s.select();
-  if (!s.player) {
-    return Promise.reject(domErr('NotSupportedError', s.error ? s.error.message : 'The element has no supported sources.'));
+  if (!s.player && !waitsForSource(s)) {
+    return Promise.reject(domErr('NotSupportedError', 'The element has no supported sources.'));
   }
   if (!isMuted(el) && s.volume > 0 && !M.activated()) {
     s.paused = true;
@@ -4220,11 +4254,11 @@ function play(el) {
   s.paused = false;
   s.ended = false;
   const promise = new Promise((resolve, reject) => { s.playPromises.push({ resolve, reject }); });
-  M.play(s.player);
+  if (s.player) M.play(s.player);
   keep(el, s);
   fire(el, 'play');
   if (s.readyState < HAVE_FUTURE_DATA) fire(el, 'waiting');
-  startTick(el, s);
+  if (s.player) startTick(el, s);
   maybePlaying(el, s);
   return promise;
 }
@@ -4463,6 +4497,9 @@ class SourceBuffer extends EventTarget {
   }
 }
 Object.defineProperty(SourceBuffer.prototype, Symbol.toStringTag, { value: 'SourceBuffer', configurable: true });
+for (const [C, types] of [[MediaSource, ['sourceopen', 'sourceended', 'sourceclose']], [SourceBufferList, ['addsourcebuffer', 'removesourcebuffer']], [SourceBuffer, ['updatestart', 'update', 'updateend', 'error', 'abort']]]) {
+  for (const type of types) Object.defineProperty(C.prototype, 'on' + type, { get() { return I.getHandler(this, type); }, set(f) { I.setHandler(this, type, f); }, enumerable: true, configurable: true });
+}
 I.msRegistry = {
   isMediaSource: v => v instanceof MediaSource,
   create(ms) {
@@ -4811,6 +4848,7 @@ I.mediaInserted = id => {
   if (!el) return;
   const s = states.get(id);
   if (!s || s.networkState === NET_EMPTY) startLoad(el);
+  else if (waitsForSource(s) && !s.select) selectResource(el, s, s.force);
   else track(el, s);
 };
 I.mediaEvents = (id, events) => {
@@ -4850,23 +4888,6 @@ I.mediaControl = (id, kind, value) => {
     }
   }
 };
-// `navigator.mediaCapabilities` (Media Capabilities §3).
-const mediaCapabilities = {
-  decodingInfo(config) {
-    if (!config || (config.type !== 'file' && config.type !== 'media-source')) {
-      return Promise.reject(new TypeError("Failed to execute 'decodingInfo' on 'MediaCapabilities': The provided value is not a valid MediaDecodingConfiguration."));
-    }
-    const types = [];
-    if (config.video) types.push(String(config.video.contentType));
-    if (config.audio) types.push(String(config.audio.contentType));
-    const supported = types.length > 0 && types.every(t => M.isTypeSupported(t));
-    return Promise.resolve({ supported, smooth: supported, powerEfficient: supported });
-  },
-  encodingInfo() {
-    return Promise.resolve({ supported: false, smooth: false, powerEfficient: false });
-  },
-};
-if (!('mediaCapabilities' in navigator)) Object.defineProperty(Object.getPrototypeOf(navigator), 'mediaCapabilities', { get() { return mediaCapabilities; }, enumerable: true, configurable: true });
 I.mediaReady = true;
 ({ MediaError, MediaSource, SourceBuffer, SourceBufferList, TimeRanges, VideoPlaybackQuality, TextTrack, TextTrackList, TextTrackCue, TextTrackCueList, VTTCue, TrackEvent });
 }
@@ -5950,10 +5971,10 @@ const legacyMedia = (got, name, c, ok, err) => {
 };
 class MediaCapabilities { constructor() { illegal(); } }
 const capabilityInfo = cfg => {
-  const c = cfg && (cfg.video || cfg.audio);
-  const type = c && c.contentType ? String(c.contentType) : '';
+  const parts = [cfg && cfg.video, cfg && cfg.audio].filter(Boolean);
   I.loadChunk('media');
-  const supported = !!type && (cfg.type === 'file' ? G.document.createElement('video').canPlayType(type) !== '' : G.MediaSource.isTypeSupported(type));
+  const plays = type => (cfg.type === 'file' ? G.document.createElement('video').canPlayType(type) !== '' : G.MediaSource.isTypeSupported(type));
+  const supported = parts.length > 0 && parts.every(c => !!c.contentType && plays(String(c.contentType)));
   return Promise.resolve({ supported, smooth: supported, powerEfficient: supported, keySystemAccess: null });
 };
 defineProps(MediaCapabilities.prototype, {

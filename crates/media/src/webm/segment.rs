@@ -296,13 +296,14 @@ fn init_from(header: &Header) -> Init {
         .iter()
         .filter_map(|track| {
             let codec = track.codec()?;
+            let (width, height) = track.display_size();
             Some(FragTrack {
                 id: track.number as u32,
                 kind: track.kind,
                 timescale: 1_000_000_000,
                 codec: Some(codec),
-                width: track.width,
-                height: track.height,
+                width,
+                height,
                 trex: Trex::default(),
                 edit_start: 0,
             })

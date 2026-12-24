@@ -2,13 +2,17 @@
 //! configuration and the sample table.
 
 use super::boxes::{self, Reader};
-use super::sps;
+use super::sps::{self, Colour, Matrix, Range as SampleRange};
+use super::{av1, hevc};
 use crate::audio::flac::StreamInfo;
 use crate::audio::wav::PcmFormat;
 
 /// Samples of one movie whose shared size takes no space in the file: about
 /// 12 hours of AAC. Without a limit a tiny file states billions of them.
 const MAX_UNIFORM_SAMPLES: u32 = 1 << 21;
+
+/// Longest side of a natural size, as in Chrome.
+const MAX_SIDE: f64 = 32767.0;
 
 /// Tracks of one movie. An empty `trak` takes eight bytes, and fragments and
 /// samples look their track up by id.
@@ -33,6 +37,27 @@ pub enum Codec {
         asc: Vec<u8>,
         rate: u32,
         channels: u16,
+    },
+    Hevc {
+        /// VPS, SPS and PPS with Annex B start codes.
+        headers: Vec<u8>,
+        /// Length prefix width of the NAL units in the samples (1..=4).
+        nal_len: u8,
+        /// `general_profile_idc`.
+        profile: u8,
+        /// `chroma_format_idc`.
+        chroma: u8,
+        depth: u8,
+        width: u32,
+        height: u32,
+        colour: Colour,
+    },
+    Av1 {
+        profile: u8,
+        depth: u8,
+        width: u32,
+        height: u32,
+        colour: Colour,
     },
     /// VP8 in WebM (Media Foundation's store VP9 decoder decodes VP8 too).
     Vp8 {
@@ -75,12 +100,24 @@ pub enum Codec {
 impl Codec {
     pub fn kind(&self) -> Kind {
         match self {
-            Codec::Avc { .. } | Codec::Vp8 { .. } | Codec::Vp9 { .. } => Kind::Video,
+            Codec::Avc { .. }
+            | Codec::Hevc { .. }
+            | Codec::Av1 { .. }
+            | Codec::Vp8 { .. }
+            | Codec::Vp9 { .. } => Kind::Video,
             Codec::Aac { .. }
             | Codec::Opus { .. }
             | Codec::Vorbis { .. }
             | Codec::Flac { .. }
             | Codec::Pcm { .. } => Kind::Audio,
+        }
+    }
+
+    /// What the container states about the colours of a codec whose own
+    /// description only the decoder reads.
+    pub(crate) fn set_colour(&mut self, stated: Colour) {
+        if let Codec::Hevc { colour, .. } | Codec::Av1 { colour, .. } = self {
+            *colour = stated.or(*colour);
         }
     }
 
@@ -92,7 +129,11 @@ impl Codec {
             | Codec::Vorbis { rate, channels, .. }
             | Codec::Flac { rate, channels, .. }
             | Codec::Pcm { rate, channels, .. } => Some((rate, channels)),
-            Codec::Avc { .. } | Codec::Vp8 { .. } | Codec::Vp9 { .. } => None,
+            Codec::Avc { .. }
+            | Codec::Hevc { .. }
+            | Codec::Av1 { .. }
+            | Codec::Vp8 { .. }
+            | Codec::Vp9 { .. } => None,
         }
     }
 }
@@ -128,6 +169,10 @@ pub struct Track {
     /// Display dimensions from `tkhd` (16.16 fixed → integer px).
     pub width: u32,
     pub height: u32,
+    /// Stored dimensions, from the sample entry.
+    pub stored: (u32, u32),
+    /// Width and height of a pixel (`pasp`).
+    pub pixel: Option<(u32, u32)>,
     pub samples: Vec<SampleEntry>,
     /// `media_time` of the first edit list entry (ticks to subtract).
     pub edit_start: i64,
@@ -179,18 +224,31 @@ impl Track {
         }
     }
 
-    /// The `(width, height)` to lay out, based on the SPS / sample-entry
-    /// dimensions when `tkhd` carries no size (common in MSE init segments).
+    /// The natural size: the stored one, with the longer side of its pixels
+    /// scaled up (as Chrome rounds it).
     pub fn display_size(&self) -> (u32, u32) {
-        if self.width > 0 && self.height > 0 {
-            return (self.width, self.height);
-        }
+        let mut stored = self.stored;
         if let Some(Codec::Avc { sps, .. }) = &self.codec
             && let Some(info) = sps.first().and_then(|s| sps::parse_sps(s))
         {
-            return (info.width, info.height);
+            stored = (info.width, info.height);
         }
-        (self.width, self.height)
+        let shown = (self.width, self.height);
+        if stored.0 == 0 || stored.1 == 0 {
+            return shown;
+        }
+        let (w, h) = (f64::from(stored.0), f64::from(stored.1));
+        let aspect = match self.pixel {
+            Some((x, y)) if x > 0 && y > 0 => f64::from(x) / f64::from(y),
+            _ if shown.0 > 0 && shown.1 > 0 => f64::from(shown.0) * h / (f64::from(shown.1) * w),
+            _ => 1.0,
+        };
+        let scaled = |side: f64| side.round().min(MAX_SIDE) as u32;
+        if aspect > 1.0 {
+            (scaled(w * aspect), stored.1)
+        } else {
+            (stored.0, scaled(h / aspect))
+        }
     }
 }
 
@@ -339,6 +397,8 @@ fn parse_trak(payload: &[u8], uniform_left: &mut u32) -> Result<Track, String> {
         codec: None,
         width: 0,
         height: 0,
+        stored: (0, 0),
+        pixel: None,
         samples: Vec::new(),
         edit_start: 0,
         trex: Trex::default(),
@@ -394,7 +454,8 @@ fn parse_trak(payload: &[u8], uniform_left: &mut u32) -> Result<Track, String> {
         }
     }
 
-    track.kind = handler.unwrap_or_else(|| track.codec.as_ref().map_or(Kind::Video, |c| c.kind()));
+    let codec_kind = track.codec.as_ref().map(Codec::kind);
+    track.kind = codec_kind.or(handler).unwrap_or(Kind::Video);
     if let Some(mut tables) = tables {
         // PCM and other codecs without a decoder have one entry per audio
         // frame: their samples are never read.
@@ -585,7 +646,9 @@ fn parse_stbl(payload: &[u8], track: &mut Track) -> Result<Tables, String> {
                 tables.uniform_size = r.u32().ok_or("stsz truncated")?;
                 let count = r.u32().ok_or("stsz truncated")?;
                 if tables.uniform_size == 0 {
-                    tables.sample_sizes.reserve((count as usize).min(body.len() / 4));
+                    tables
+                        .sample_sizes
+                        .reserve((count as usize).min(body.len() / 4));
                     for _ in 0..count {
                         tables.sample_sizes.push(r.u32().ok_or("stsz truncated")?);
                     }
@@ -640,7 +703,7 @@ fn parse_stsd(body: &[u8], track: &mut Track) -> Result<(), String> {
     let entry_end = (8 + header.size as usize).min(body.len());
     let entry = &body[entry_start.min(entry_end)..entry_end];
     match &header.kind {
-        b"avc1" | b"avc3" => track.codec = parse_avc1(entry)?,
+        b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"av01" => parse_visual(entry, track)?,
         b"mp4a" => track.codec = parse_mp4a(entry)?,
         b"Opus" => track.codec = parse_opus(entry),
         b"fLaC" => track.codec = parse_flac(entry),
@@ -649,15 +712,46 @@ fn parse_stsd(body: &[u8], track: &mut Track) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_avc1(entry: &[u8]) -> Result<Option<Codec>, String> {
-    if entry.len() < 78 {
-        return Ok(None);
-    }
-    // VisualSampleEntry fixed fields are 78 bytes (8 header + 70).
-    let Some(avcc) = boxes::child(entry, 78, entry.len(), b"avcC") else {
-        return Ok(None);
+/// A VisualSampleEntry of a codec with a configuration record.
+fn parse_visual(entry: &[u8], track: &mut Track) -> Result<(), String> {
+    // Its fixed fields.
+    const FIXED: usize = 78;
+    let Some(&[w0, w1, h0, h1]) = entry.get(24..28) else {
+        return Ok(());
     };
-    parse_avcc(avcc).map(Some)
+    let (width, height) = (
+        u32::from(u16::from_be_bytes([w0, w1])),
+        u32::from(u16::from_be_bytes([h0, h1])),
+    );
+    track.stored = (width, height);
+    let mut stated = Colour::default();
+    for (header, body) in boxes::children(entry, FIXED, entry.len()) {
+        match &header.kind {
+            b"avcC" => track.codec = Some(parse_avcc(body)?),
+            b"hvcC" => track.codec = Some(hevc::parse_hvcc(body, width, height)?),
+            b"av1C" => track.codec = av1::parse_av1c(body, width, height),
+            b"pasp" => {
+                let mut r = Reader::new(body);
+                track.pixel = r.u32().zip(r.u32());
+            }
+            // Primaries, transfer, matrix, full range.
+            b"colr" => {
+                if let Some(&[b'n', b'c', b'l', b'x', _, _, _, _, m0, m1, range, ..]) =
+                    body.first_chunk::<11>()
+                {
+                    stated = Colour {
+                        matrix: Matrix::from_code(u16::from_be_bytes([m0, m1])),
+                        range: Some(SampleRange::from_flag(range & 0x80 != 0)),
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(codec) = &mut track.codec {
+        codec.set_colour(stated);
+    }
+    Ok(())
 }
 
 /// An AVCDecoderConfigurationRecord (also Matroska's CodecPrivate).
@@ -722,7 +816,20 @@ fn parse_mp4a(entry: &[u8]) -> Result<Option<Codec>, String> {
 /// version 0.
 fn parse_opus(entry: &[u8]) -> Option<Codec> {
     let dops = boxes::child(entry, 28, entry.len(), b"dOps")?;
-    let &[_, channels, s0, s1, r0, r1, r2, r3, g0, g1, ref mapping @ ..] = dops else {
+    let &[
+        _,
+        channels,
+        s0,
+        s1,
+        r0,
+        r1,
+        r2,
+        r3,
+        g0,
+        g1,
+        ref mapping @ ..,
+    ] = dops
+    else {
         return None;
     };
     let mut head = b"OpusHead\x01".to_vec();
@@ -991,5 +1098,85 @@ mod tests {
     fn tracks_are_limited() {
         assert!(parse_moov(&mp4_box(b"trak", &[]).repeat(MAX_TRACKS)).is_ok());
         assert!(parse_moov(&mp4_box(b"trak", &[]).repeat(MAX_TRACKS + 1)).is_err());
+    }
+
+    /// A video track of the given stored and `tkhd` size.
+    fn visual(kind: &[u8; 4], stored: (u16, u16), shown: (u32, u32), boxes: &[Vec<u8>]) -> Track {
+        let mut entry = vec![0; 78];
+        entry[24..26].copy_from_slice(&stored.0.to_be_bytes());
+        entry[26..28].copy_from_slice(&stored.1.to_be_bytes());
+        entry.extend(boxes.concat());
+        let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        stsd.extend(mp4_box(kind, &entry));
+        let stbl = mp4_box(b"stbl", &mp4_box(b"stsd", &stsd));
+        let mut tkhd = vec![0; 76];
+        tkhd.extend(words(&[shown.0 << 16, shown.1 << 16]));
+        let mut trak = mp4_box(b"tkhd", &tkhd);
+        trak.extend(mp4_box(b"mdia", &mp4_box(b"minf", &stbl)));
+        let mut movie = parse_moov(&mp4_box(b"trak", &trak)).expect("parses");
+        movie.tracks.remove(0)
+    }
+
+    /// Sizes measured in Chromium.
+    #[test]
+    fn natural_sizes_round_like_chrome() {
+        let size = |stored, shown, pixel: Option<[u32; 2]>| {
+            let boxes = pixel.map(|p| mp4_box(b"pasp", &words(&p)));
+            visual(b"av01", stored, shown, boxes.as_slice()).display_size()
+        };
+        assert_eq!(
+            size((2560, 1726), (2560, 1726), Some([2589, 2588])),
+            (2561, 1726)
+        );
+        assert_eq!(size((320, 180), (426, 180), Some([4, 3])), (427, 180));
+        assert_eq!(size((320, 180), (240, 180), Some([3, 4])), (320, 240));
+        assert_eq!(size((320, 180), (316, 180), Some([100, 101])), (320, 182));
+        // Without `pasp` the track header tells the shape, not the size.
+        assert_eq!(size((320, 180), (426, 180), None), (426, 180));
+        assert_eq!(size((320, 180), (640, 360), None), (320, 180));
+        assert_eq!(size((320, 180), (0, 0), None), (320, 180));
+        assert_eq!(size((320, 180), (320, 180), Some([1, 0])), (320, 180));
+        let (width, _) = size((320, 180), (0, 0), Some([u32::MAX, 1]));
+        assert_eq!(width, MAX_SIDE as u32);
+    }
+
+    #[test]
+    fn av1_tracks_state_their_format() {
+        let track = visual(
+            b"av01",
+            (64, 48),
+            (64, 48),
+            &[
+                mp4_box(b"av1C", &[0x81, 0x04, 0x4c, 0]),
+                mp4_box(b"colr", b"nclx\0\x09\0\x01\0\x09\x80"),
+            ],
+        );
+        let expected = Codec::Av1 {
+            profile: 0,
+            depth: 10,
+            width: 64,
+            height: 48,
+            colour: Colour {
+                matrix: Some(Matrix::Bt2020),
+                range: Some(SampleRange::Full),
+            },
+        };
+        assert_eq!(track.codec, Some(expected));
+        assert_eq!(track.kind, Kind::Video);
+        assert_eq!(av1::parse_av1c(&[0x81, 0], 64, 48), None);
+    }
+
+    /// Files whose colours only the stream's own headers state.
+    #[test]
+    fn stream_headers_state_the_colours() {
+        for name in ["hevc-8.mp4", "hevc-10.mp4", "av1-8.mp4"] {
+            let movie = Movie::parse(&fixture(name)).expect("demuxes");
+            let track = movie.video_track().expect("video");
+            let Some(Codec::Hevc { colour, .. } | Codec::Av1 { colour, .. }) = &track.codec else {
+                panic!("{name}: {:?}", track.codec);
+            };
+            assert_eq!(colour.matrix, Some(Matrix::Bt709), "{name}");
+            assert_eq!(colour.range, Some(SampleRange::Limited), "{name}");
+        }
     }
 }
