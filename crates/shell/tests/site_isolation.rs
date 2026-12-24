@@ -151,8 +151,12 @@ fn run(
     permissions: Option<Arc<PermissionStore>>,
     done: impl Fn(&[String]) -> bool,
 ) -> Vec<String> {
-    let (tx, rx) = tab(web, permissions);
-    go(&tx, "https://a.test/", Initiator::Browser);
+    collect(tab(web, permissions), "https://a.test/", done)
+}
+
+/// [`run`] for the page at `url`.
+fn collect((tx, rx): Tab, url: &str, done: impl Fn(&[String]) -> bool) -> Vec<String> {
+    go(&tx, url, Initiator::Browser);
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut logs = Vec::new();
     while !done(&logs) && Instant::now() < deadline {
@@ -685,6 +689,50 @@ fn frames_without_a_response_inherit_the_policies() {
     assert_eq!(
         lines(&logs, "tt "),
         ["tt boxed TypeError", "tt own open", "tt srcdoc TypeError"],
+        "{logs:#?}"
+    );
+}
+
+/// An `about:` document is the same browser as the page that made it, also
+/// on a site whose agent string an intervention changes, and so are the
+/// workers it starts.
+#[test]
+fn frames_have_the_agent_string_of_their_creator() {
+    let page = r#"
+const want = navigator.userAgent, seen = {};
+onmessage = e => {
+  const [name, ua, chrome] = e.data;
+  console.log('ua ' + name + ' ' + (ua === want) + ' ' + chrome);
+  if (Object.keys(Object.assign(seen, { [name]: 1 })).length === 5) console.log('end');
+};
+const probe = n => `parent.postMessage(['${n}', navigator.userAgent, typeof chrome], '*')`;
+const add = (n, attrs) => {
+  const f = document.createElement('iframe');
+  for (const k in attrs) f.setAttribute(k, attrs[k]);
+  document.body.appendChild(f);
+  return f.contentWindow;
+};
+const doc = n => '<script>' + probe(n) + '<\/script>';
+for (const [n, attrs] of [['blank', {}], ['boxed-blank', { sandbox: 'allow-same-origin allow-scripts' }]]) {
+  const w = add(n, attrs);
+  postMessage([n, w.navigator.userAgent, typeof w.chrome], '*');
+}
+add('srcdoc', { srcdoc: doc('srcdoc') });
+add('boxed', { sandbox: 'allow-scripts', srcdoc: doc('boxed') });
+const W = add('worker', {});
+new W.Worker('data:text/javascript,postMessage(navigator.userAgent)').onmessage = e => postMessage(['worker', e.data, 'object'], '*');
+"#;
+    let web = Arc::new(Web::default().page("https://www.youtube.com/", &html(page)));
+    let logs = collect(tab(&web, None), "https://www.youtube.com/", ended);
+    assert_eq!(
+        lines(&logs, "ua "),
+        [
+            "ua blank true object",
+            "ua boxed true object",
+            "ua boxed-blank true object",
+            "ua srcdoc true object",
+            "ua worker true object",
+        ],
         "{logs:#?}"
     );
 }
