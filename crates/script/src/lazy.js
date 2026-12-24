@@ -3714,9 +3714,17 @@ I.fixLengths(G.Node.prototype, 'lookupNamespaceURI:1 lookupPrefix:1');
 I.fixLengths(G.Document.prototype, 'importNode:1 execCommand:1 queryCommandSupported:1 startViewTransition:0');
 I.fixLengths(Element.prototype, 'animate:1 scroll:0 scrollTo:0 scrollBy:0 scrollIntoView:0 scrollIntoViewIfNeeded:0');
 I.fixLengths(HTMLElement.prototype, 'togglePopover:0');
-({ Attr, NamedNodeMap, DOMTokenList, DOMRectList, FontFaceSetLoadEvent, WebKitCSSMatrix: DOMMatrix, CSSStyleDeclaration, DOMStringMap, DOMRect, DOMRectReadOnly, DOMMatrix, DOMMatrixReadOnly, FontFace, Option: G.Option, NodeFilter, TreeWalker, NodeIterator, ToggleEvent, DOMImplementation, FontFaceSet, DOMPoint, DOMPointReadOnly, DOMQuad, CDATASection, ProcessingInstruction,
+const named = {
   Image: function Image(w, h) { const i = document.createElement('img'); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; },
-  Audio: function Audio(src) { const a = document.createElement('audio'); a.setAttribute('preload', 'auto'); if (src !== undefined) a.src = src; return a; } });
+  Audio: function Audio(src) { const a = document.createElement('audio'); a.setAttribute('preload', 'auto'); if (src !== undefined) a.src = src; return a; },
+  Option: G.Option,
+};
+// Named constructors share the prototype of the interface.
+for (const k in named) {
+  Object.defineProperty(named[k], 'prototype', { value: G['HTML' + k + 'Element'].prototype, writable: false });
+  Object.defineProperty(named[k], 'length', { value: 0, configurable: true });
+}
+({ Attr, NamedNodeMap, DOMTokenList, DOMRectList, FontFaceSetLoadEvent, WebKitCSSMatrix: DOMMatrix, CSSStyleDeclaration, DOMStringMap, DOMRect, DOMRectReadOnly, DOMMatrix, DOMMatrixReadOnly, FontFace, ...named, NodeFilter, TreeWalker, NodeIterator, ToggleEvent, DOMImplementation, FontFaceSet, DOMPoint, DOMPointReadOnly, DOMQuad, CDATASection, ProcessingInstruction });
 }
 //# chunk media
 'use strict';

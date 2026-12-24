@@ -107,3 +107,51 @@ fn cached_shapes_release_their_prototypes() {
         "0"
     );
 }
+
+/// `RegExp.$1` and the like tell the last successful match (as V8 prints
+/// them), and Lumen's own matching leaves them alone.
+#[test]
+fn regexp_remembers_its_last_match() {
+    let mut f = fixture();
+    f.run(
+        r#"var seen = [];
+           const look = () => seen.push([RegExp.$1, RegExp.$2, RegExp.$9, RegExp.lastMatch, RegExp['$&'],
+             RegExp.lastParen, RegExp.leftContext, RegExp.rightContext, RegExp.input].join('|'));
+           /(\d+)-(b)?/.test('xx12-yy'); look();
+           /nope/.test('zz'); look();
+           'k=v;a=b'.replace(/(\w)=(\w)/g, ''); look();
+           'q1w2'.match(/[a-z](\d)/g); look();
+           'a,b;c'.split(/([,;])/); look();
+           /(\d+)-/.test('é✓12-'); look();
+           document.querySelector('body').setAttribute('style', 'color: red');
+           document.body.style.cssText; new URL('http://a.b/?q=1').searchParams.get('q');
+           look();
+           RegExp.input = 'zz'; RegExp.$1 = 'n'; look();"#,
+    );
+    let got = f.eval("seen.join('\\n')");
+    let want = [
+        "12|||12-|12-||xx|yy|xx12-yy",
+        "12|||12-|12-||xx|yy|xx12-yy",
+        "a|b||a=b|a=b|b|k=v;||k=v;a=b",
+        "2|||w2|w2|2|q1||q1w2",
+        ";|||;|;|;|a,b|c|a,b;c",
+        "12|||12-|12-|12|é✓||é✓12-",
+        "12|||12-|12-|12|é✓||é✓12-",
+        "12|||12-|12-|12|é✓||zz",
+    ];
+    assert_eq!(got.lines().collect::<Vec<_>>(), want);
+}
+
+/// `Image`, `Audio` and `Option` make elements of their interface's
+/// prototype: scripts extend it through either.
+#[test]
+fn named_constructors_share_the_interface_prototype() {
+    let mut f = fixture();
+    assert_eq!(
+        f.eval(
+            "[[Image, HTMLImageElement], [Audio, HTMLAudioElement], [Option, HTMLOptionElement]]
+               .map(([a, b]) => a.prototype === b.prototype && new a() instanceof a && new a() instanceof b).join()"
+        ),
+        "true,true,true"
+    );
+}

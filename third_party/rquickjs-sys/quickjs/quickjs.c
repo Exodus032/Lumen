@@ -681,6 +681,11 @@ struct JSContext {
     /* Lumen patch: JS_SetRealmHook() */
     int32_t realm_id;
     JSValue realm_hook;
+    /* Lumen patch: the last match of a RegExp of this realm (`RegExp.$1`) */
+    JSValue regexp_subject; /* the string matched, or JS_UNDEFINED */
+    JSValue regexp_input; /* `RegExp.input` */
+    int regexp_groups[20]; /* start and end of $& and $1 to $9; -1: none */
+    int regexp_last_paren[2];
 };
 
 typedef union JSFloat64Union {
@@ -3014,6 +3019,8 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->error_prepare_stack = JS_UNDEFINED;
     ctx->realm_id = -1;
     ctx->realm_hook = JS_UNDEFINED;
+    ctx->regexp_subject = JS_UNDEFINED;
+    ctx->regexp_input = JS_UNDEFINED;
     ctx->error_stack_trace_limit = js_int32(10);
     init_list_head(&ctx->loaded_modules);
     if (js_random_bytes(rt, &ctx->random_state, sizeof(ctx->random_state))) {
@@ -3244,6 +3251,8 @@ void JS_FreeContext(JSContext *ctx)
     JS_FreeValue(ctx, ctx->throw_type_error);
     JS_FreeValue(ctx, ctx->eval_obj);
     JS_FreeValue(ctx, ctx->realm_hook);
+    JS_FreeValue(ctx, ctx->regexp_subject);
+    JS_FreeValue(ctx, ctx->regexp_input);
 
     JS_FreeValue(ctx, ctx->array_proto_values);
     for(i = 0; i < JS_NATIVE_ERROR_COUNT; i++) {
@@ -51247,6 +51256,90 @@ static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
     return ret;
 }
 
+/* Lumen patch: Annex B "RegExp legacy static properties", as V8 has them.
+   Matches of the browser's own script do not count. */
+static void js_regexp_record_match(JSContext *ctx, JSValueConst str_val,
+                                   uint8_t **capture, int capture_count,
+                                   const uint8_t *str_buf, int shift)
+{
+    JSStackFrame *sf;
+    int i;
+
+    for(sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame) {
+        if (JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT) {
+            JSObject *p = JS_VALUE_GET_OBJ(sf->cur_func);
+            if (js_class_has_bytecode(p->class_id)) {
+                if (p->u.func.function_bytecode->is_platform)
+                    return;
+                break;
+            }
+        }
+    }
+    if (JS_VALUE_GET_TAG(ctx->regexp_subject) != JS_TAG_STRING ||
+        JS_VALUE_GET_PTR(ctx->regexp_subject) != JS_VALUE_GET_PTR(str_val)) {
+        set_value(ctx, &ctx->regexp_subject, js_dup(str_val));
+    }
+    set_value(ctx, &ctx->regexp_input, js_dup(str_val));
+    for(i = 0; i < 20; i++) {
+        ctx->regexp_groups[i] = i < capture_count * 2 && capture[i] ?
+            (int)((capture[i] - str_buf) >> shift) : -1;
+    }
+    for(i = 0; i < 2; i++) {
+        uint8_t *at = capture_count > 1 ? capture[capture_count * 2 - 2 + i] : NULL;
+        ctx->regexp_last_paren[i] = at ? (int)((at - str_buf) >> shift) : -1;
+    }
+}
+
+/* magic: 0 to 9 is $& to $9 */
+enum { REGEXP_INPUT = 10, REGEXP_LAST_PAREN, REGEXP_LEFT, REGEXP_RIGHT };
+
+static JSValue js_regexp_get_legacy(JSContext *ctx, JSValueConst this_val, int magic)
+{
+    JSString *str;
+    int start, end;
+
+    if (magic == REGEXP_INPUT)
+        return JS_IsUndefined(ctx->regexp_input) ? js_empty_string(ctx->rt) :
+            js_dup(ctx->regexp_input);
+    if (JS_IsUndefined(ctx->regexp_subject))
+        return js_empty_string(ctx->rt);
+    str = JS_VALUE_GET_STRING(ctx->regexp_subject);
+    switch(magic) {
+    case REGEXP_LAST_PAREN:
+        start = ctx->regexp_last_paren[0];
+        end = ctx->regexp_last_paren[1];
+        break;
+    case REGEXP_LEFT:
+        start = 0;
+        end = ctx->regexp_groups[0];
+        break;
+    case REGEXP_RIGHT:
+        start = ctx->regexp_groups[1];
+        end = str->len;
+        break;
+    default:
+        start = ctx->regexp_groups[2 * magic];
+        end = ctx->regexp_groups[2 * magic + 1];
+        break;
+    }
+    if (start < 0 || end <= start)
+        return js_empty_string(ctx->rt);
+    return js_sub_string(ctx, str, start, end);
+}
+
+/* Only `RegExp.input` takes a value. */
+static JSValue js_regexp_set_legacy(JSContext *ctx, JSValueConst this_val,
+                                    JSValueConst val, int magic)
+{
+    if (magic == REGEXP_INPUT) {
+        JSValue str = JS_ToString(ctx, val);
+        if (JS_IsException(str))
+            return str;
+        set_value(ctx, &ctx->regexp_input, str);
+    }
+    return JS_UNDEFINED;
+}
+
 static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv)
 {
@@ -51353,6 +51446,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
                     goto fail;
             }
         }
+        js_regexp_record_match(ctx, str_val, capture, capture_count, str_buf, shift);
         index = (capture[0] - str_buf) >> shift;
         props[0].u.value = js_int32(capture_count); // length
         props[1].u.value = js_int32(index);         // index
@@ -51550,6 +51644,8 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
             }
             break;
         }
+        js_regexp_record_match(ctx, str_val, capture,
+                               lre_get_capture_count(re_bytecode), str_buf, shift);
         start = (capture[0] - str_buf) >> shift;
         end = (capture[1] - str_buf) >> shift;
         last_index = end;
@@ -52319,6 +52415,25 @@ done:
 static const JSCFunctionListEntry js_regexp_funcs[] = {
     JS_CFUNC_DEF("escape", 1, js_regexp_escape ),
     JS_CGETSET_DEF("[Symbol.species]", js_get_this, NULL ),
+    JS_CGETSET_MAGIC_DEF("input", js_regexp_get_legacy, js_regexp_set_legacy, REGEXP_INPUT ),
+    JS_CGETSET_MAGIC_DEF("$_", js_regexp_get_legacy, js_regexp_set_legacy, REGEXP_INPUT ),
+    JS_CGETSET_MAGIC_DEF("lastMatch", js_regexp_get_legacy, js_regexp_set_legacy, 0 ),
+    JS_CGETSET_MAGIC_DEF("$&", js_regexp_get_legacy, js_regexp_set_legacy, 0 ),
+    JS_CGETSET_MAGIC_DEF("lastParen", js_regexp_get_legacy, js_regexp_set_legacy, REGEXP_LAST_PAREN ),
+    JS_CGETSET_MAGIC_DEF("$+", js_regexp_get_legacy, js_regexp_set_legacy, REGEXP_LAST_PAREN ),
+    JS_CGETSET_MAGIC_DEF("leftContext", js_regexp_get_legacy, js_regexp_set_legacy, REGEXP_LEFT ),
+    JS_CGETSET_MAGIC_DEF("$`", js_regexp_get_legacy, js_regexp_set_legacy, REGEXP_LEFT ),
+    JS_CGETSET_MAGIC_DEF("rightContext", js_regexp_get_legacy, js_regexp_set_legacy, REGEXP_RIGHT ),
+    JS_CGETSET_MAGIC_DEF("$'", js_regexp_get_legacy, js_regexp_set_legacy, REGEXP_RIGHT ),
+    JS_CGETSET_MAGIC_DEF("$1", js_regexp_get_legacy, js_regexp_set_legacy, 1 ),
+    JS_CGETSET_MAGIC_DEF("$2", js_regexp_get_legacy, js_regexp_set_legacy, 2 ),
+    JS_CGETSET_MAGIC_DEF("$3", js_regexp_get_legacy, js_regexp_set_legacy, 3 ),
+    JS_CGETSET_MAGIC_DEF("$4", js_regexp_get_legacy, js_regexp_set_legacy, 4 ),
+    JS_CGETSET_MAGIC_DEF("$5", js_regexp_get_legacy, js_regexp_set_legacy, 5 ),
+    JS_CGETSET_MAGIC_DEF("$6", js_regexp_get_legacy, js_regexp_set_legacy, 6 ),
+    JS_CGETSET_MAGIC_DEF("$7", js_regexp_get_legacy, js_regexp_set_legacy, 7 ),
+    JS_CGETSET_MAGIC_DEF("$8", js_regexp_get_legacy, js_regexp_set_legacy, 8 ),
+    JS_CGETSET_MAGIC_DEF("$9", js_regexp_get_legacy, js_regexp_set_legacy, 9 ),
 };
 
 static const JSCFunctionListEntry js_regexp_proto_funcs[] = {

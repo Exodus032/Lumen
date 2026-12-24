@@ -268,6 +268,14 @@ variants throw. They moved the data pointer to a new object, so the memory of
 a WebAssembly instance stayed reachable after it had grown and moved. Pinned
 by `crates/script/tests/wasm.rs` (`memory_buffers_cannot_be_transferred`).
 
+## RegExp legacy static properties
+
+`RegExp.$1` to `$9`, `lastMatch`, `lastParen`, `leftContext`, `rightContext`
+and `input` (and their short names) tell the realm's last match, as in V8.
+`js_regexp_record_match()` keeps the string and the positions; matches of
+`lumen:` files do not count. Pinned by
+`crates/script/tests/engine_semantics.rs` (`regexp_remembers_its_last_match`).
+
 ## Prefetching in the cycle collector
 
 Marking follows references to objects all over the heap, so nearly every one
