@@ -1330,14 +1330,9 @@ fn window_handler_accessor_copies_do_not_recurse() {
 #[test]
 fn events_for_recycled_nodes_are_dropped() {
     let mut f = fixture();
-    let raw: usize = f
-        .eval(
-            "(() => { let c = document.createComment('x'); document.body.appendChild(c); c.remove(); \
-               const s = Object.getOwnPropertySymbols(c).find(s => String(s) === 'Symbol(lumen.id)'); \
-               window.fired = 0; return String(c[s]); })()",
-        )
-        .parse()
-        .unwrap();
+    let raw = f.node_id(
+        "(() => { const c = document.createComment('x'); document.body.appendChild(c); c.remove(); return c; })()",
+    );
     let id = NodeId::from_index(raw);
     f.ctx.collect_garbage();
     f.ctx.run_pending(Instant::now());
@@ -1348,13 +1343,11 @@ fn events_for_recycled_nodes_are_dropped() {
     );
     assert!(!prevented);
     f.host.borrow_mut().document_mut().release_recycled();
+    f.run("window.d = document.createElement('div');");
+    assert_eq!(f.node_id("d"), raw);
     assert_eq!(
-        f.eval(
-            "(() => { const d = document.createElement('div'); \
-               const s = Object.getOwnPropertySymbols(d).find(s => String(s) === 'Symbol(lumen.id)'); \
-               return [d[s], d instanceof HTMLDivElement, d.nodeType].join(); })()"
-        ),
-        format!("{raw},true,1")
+        f.eval("[d instanceof HTMLDivElement, d.nodeType].join()"),
+        "true,1"
     );
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }

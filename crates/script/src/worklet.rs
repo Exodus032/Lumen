@@ -335,7 +335,7 @@ impl PageWorklet {
             client: s.client(),
             origin: s.origin_key(),
             secure: crate::worker::is_secure(&s.client().url),
-            user_agent: lumen_common::net::user_agent_for(&s.doc_url()).to_owned(),
+            user_agent: s.user_agent().to_owned(),
             caches: None,
             limits: s.limits,
             waker: s.waker.borrow().clone(),

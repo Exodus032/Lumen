@@ -3703,6 +3703,14 @@ JSAtom JS_DupAtom(JSContext *ctx, JSAtom v)
     return v;
 }
 
+/* Lumen patch: symbols the browser's own scripts make are private: the state
+   they key is on no list of properties. Those that realms share are
+   registered with names of this form. */
+static bool lumen_platform_name(const JSString *p)
+{
+    return p->len > 6 && !p->is_wide_char && !memcmp(str8(p), "lumen.", 6);
+}
+
 static JSAtomKindEnum JS_AtomGetKind(JSContext *ctx, JSAtom v)
 {
     JSRuntime *rt;
@@ -3716,6 +3724,8 @@ static JSAtomKindEnum JS_AtomGetKind(JSContext *ctx, JSAtom v)
     case JS_ATOM_TYPE_STRING:
         return JS_ATOM_KIND_STRING;
     case JS_ATOM_TYPE_GLOBAL_SYMBOL:
+        if (unlikely(lumen_platform_name(p)))
+            return JS_ATOM_KIND_PRIVATE;
         return JS_ATOM_KIND_SYMBOL;
     case JS_ATOM_TYPE_SYMBOL:
         switch(p->hash) {
@@ -11967,7 +11977,7 @@ static int JS_CreateProperty(JSContext *ctx, JSObject *p,
         }
     }
 
-    if (!p->extensible) {
+    if (!p->extensible && JS_AtomGetKind(ctx, prop) != JS_ATOM_KIND_PRIVATE) {
     not_extensible:
         return JS_ThrowTypeErrorOrFalse(ctx, flags, "object is not extensible");
     }
@@ -43237,7 +43247,9 @@ static JSValue js_object_getOwnPropertySymbols(JSContext *ctx, JSValueConst this
                                              int argc, JSValueConst *argv)
 {
     return JS_GetOwnPropertyNames2(ctx, argv[0],
-                                   JS_GPN_SYMBOL_MASK, JS_ITERATOR_KIND_KEY);
+                                   JS_GPN_SYMBOL_MASK |
+                                   (lumen_called_by_platform(ctx) ? JS_GPN_PRIVATE_MASK : 0),
+                                   JS_ITERATOR_KIND_KEY);
 }
 
 static JSValue js_object_groupBy(JSContext *ctx, JSValueConst this_val,
@@ -55044,7 +55056,8 @@ static JSValue js_symbol_constructor(JSContext *ctx, JSValueConst new_target,
             return JS_EXCEPTION;
         p = JS_VALUE_GET_STRING(str);
     }
-    return JS_NewSymbolInternal(ctx, p, JS_ATOM_TYPE_SYMBOL);
+    return JS_NewSymbolInternal(ctx, p, lumen_called_by_platform(ctx) ?
+                                JS_ATOM_TYPE_PRIVATE : JS_ATOM_TYPE_SYMBOL);
 }
 
 static JSValue js_thisSymbolValue(JSContext *ctx, JSValueConst this_val)
@@ -55116,6 +55129,9 @@ static JSValue js_symbol_for(JSContext *ctx, JSValueConst this_val,
     str = JS_ToString(ctx, argv[0]);
     if (JS_IsException(str))
         return JS_EXCEPTION;
+    if (JS_VALUE_GET_TAG(str) == JS_TAG_STRING &&
+        lumen_platform_name(JS_VALUE_GET_STRING(str)) && !lumen_called_by_platform(ctx))
+        return JS_NewSymbolInternal(ctx, JS_VALUE_GET_STRING(str), JS_ATOM_TYPE_SYMBOL);
     return JS_NewSymbolInternal(ctx, JS_VALUE_GET_STRING(str), JS_ATOM_TYPE_GLOBAL_SYMBOL);
 }
 

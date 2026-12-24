@@ -1116,6 +1116,20 @@ impl Shared {
         NetRealm::client(self)
     }
 
+    /// `navigator.userAgent`: the `User-Agent` header `lumen-net` sends for
+    /// the document (site interventions included), or for the creator of an
+    /// `about:` one.
+    pub fn user_agent(&self) -> &'static str {
+        let mut url = self.client().url;
+        // (Sandboxed: it does not act for its creator.)
+        if url.scheme() == "about"
+            && let Some(creator) = self.with_doc(|d| d.fallback_base.clone())
+        {
+            url = creator;
+        }
+        lumen_common::net::user_agent_for(&url)
+    }
+
     /// Who the navigation script asks for comes from.
     pub fn navigation_initiator(&self) -> Initiator {
         let mut initiator = self.client().initiator;

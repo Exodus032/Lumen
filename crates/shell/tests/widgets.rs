@@ -579,8 +579,8 @@ fn files_made_by_script_can_be_put_in_an_input() {
 }
 
 /// Logs, for each drag event, its types, the kinds of its items and whether
-/// `SECRET` can be found anywhere: behind the symbols of the `DataTransfer`
-/// or in what goes through builtins the page replaced. (The page's own URL
+/// `SECRET` can be found anywhere: in the `DataTransfer`, the names of its
+/// files or what goes through builtins the page replaced. (The page's own URL
 /// has its source, so that does not spell the word. What it saw until the
 /// first `drag` was `dragstart`'s, its own.)
 const SPY: &str = "<script>\
@@ -592,6 +592,7 @@ const SPY: &str = "<script>\
       seen.add(v);\
       if (v instanceof Uint8Array) return walk(new TextDecoder().decode(v), seen, depth);\
       if (v instanceof Map) for (const e of v) walk(e, seen, depth + 1);\
+      if (v instanceof File) walk(v.name, seen, depth);\
       for (const k of own(v)) { let x; try { x = v[k] } catch { continue } walk(x, seen, depth + 1) } };\
     const look = v => { armed.busy = true; walk(v, new Set(), 0); armed.busy = false };\
     for (const [proto, names] of [[Array.prototype, ['map', 'push', 'filter', 'flat', 'forEach']], [Map.prototype, ['set', 'get', 'has']]])\
