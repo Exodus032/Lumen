@@ -182,6 +182,46 @@ fn lazy_images_wait_until_they_are_near() {
     page.close();
 }
 
+/// `srcset` descriptors divide the natural size, and an image without a box
+/// loads, tells its size and can be drawn, with one `load` even when it
+/// shows later.
+#[test]
+fn responsive_and_hidden_images_have_their_size() {
+    let web = Web::new(
+        "<script>window.log = []; const l = i => log.push(i.id)</script>\
+         <style>img{display:block}</style>\
+         <img id=x srcset='i.svg?1 2x' onload='l(this)'>\
+         <img id=w srcset='i.svg?2 80w' sizes='10px' src='i.svg?no' onload='l(this)'>\
+         <img id=h style='display:none' src='i.svg?3' onload='l(this)'>",
+    )
+    .file(
+        "https://a.test/i.svg",
+        "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'><path fill='#f00' d='M0 0h40v20H0z'/></svg>",
+    );
+    let page = Page::visit(Arc::new(web), PAGE);
+    let size = "(i => [i.complete, i.naturalWidth, i.naturalHeight, i.offsetWidth, i.offsetHeight].join())";
+    assert_eq!(page.eval("log.sort().join()"), "h,w,x");
+    assert_eq!(page.eval(&format!("{size}(x)")), "true,20,10,20,10");
+    assert_eq!(page.eval(&format!("{size}(w)")), "true,5,2,5,3");
+    assert_eq!(page.eval(&format!("{size}(h)")), "true,40,20,0,0");
+    assert_eq!(
+        page.eval("[x, w, h].map(i => i.currentSrc.slice(-1)).join()"),
+        "1,2,3"
+    );
+    let drawn = |img: &str| {
+        page.eval(&format!(
+            "(() => {{ const c = document.createElement('canvas').getContext('2d'); c.drawImage({img}, 0, 0);\
+             const at = (x, y) => c.getImageData(x, y, 1, 1).data[0]; return [at(19, 9), at(21, 9), at(39, 19)].join() }})()"
+        ))
+    };
+    assert_eq!(drawn("x"), "255,0,0");
+    assert_eq!(drawn("h"), "255,255,255");
+    page.eval("h.style.display = ''");
+    assert_eq!(page.eval(&format!("{size}(h)")), "true,40,20,40,20");
+    assert_eq!(page.eval("log.length"), "3");
+    page.close();
+}
+
 /// `<link rel=preload onload="this.rel='stylesheet'">`: deferred scripts,
 /// `DOMContentLoaded` and `load` see the sheet.
 #[test]

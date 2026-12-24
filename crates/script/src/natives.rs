@@ -2525,6 +2525,14 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             }
         }
     });
+    // `currentSrc` of an `<img>` ("": it has no source).
+    def!("imgSource", |sh,
+                       ctx: Ctx<'js>,
+                       raw: u32|
+     -> Result<String> {
+        let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        Ok(sh.host.borrow_mut().image_source(id).unwrap_or_default())
+    });
     // `[naturalWidth, naturalHeight, state]` of an `<img>` (state: 0 no
     // source, 1 loading, 2 loaded, 3 broken).
     def!("imgState", |sh,

@@ -2768,7 +2768,7 @@ htmlClass('HTMLImageElement', ['img'], p => {
     naturalWidth() { return N.imgState(nid(this))[0]; },
     naturalHeight() { return N.imgState(nid(this))[1]; },
     complete() { return N.imgState(nid(this))[2] !== 1; },
-    currentSrc() { return this.src; },
+    currentSrc() { return N.imgSource(nid(this)); },
   });
   defineProps(p, {
     // Settles with the current source's load: rejects for no source or a

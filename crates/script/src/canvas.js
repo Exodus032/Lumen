@@ -609,10 +609,11 @@ function sourceInfo(img) {
     return s.closed ? null : { kind: 1, id: s.handle, w: s.width, h: s.height, straight: s.straight };
   }
   // Tag names avoid touching the media chunk's globals just to test a source.
-  if (img.tagName === 'IMG') return { kind: 0, id: img[ID], w: img.naturalWidth || 0, h: img.naturalHeight || 0, node: img };
-  if (img.tagName === 'VIDEO') {
-    // The frame's bitmap may be smaller than the video's natural size.
-    const f = C.elementInfo(img[ID]), w = f ? img.videoWidth || 0 : 0, h = f ? img.videoHeight || 0 : 0;
+  const isImg = img.tagName === 'IMG';
+  if (isImg || img.tagName === 'VIDEO') {
+    // The bitmap's size may differ from the natural size (`srcset`, a video
+    // decoded smaller).
+    const f = C.elementInfo(img[ID]), w = f ? (isImg ? img.naturalWidth : img.videoWidth) || 0 : 0, h = f ? (isImg ? img.naturalHeight : img.videoHeight) || 0 : 0;
     return { kind: 0, id: img[ID], w, h, node: img, scaleX: f && w ? f[0] / w : 1, scaleY: f && h ? f[1] / h : 1 };
   }
   return null;

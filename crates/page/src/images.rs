@@ -73,34 +73,38 @@ impl ImageSource {
     }
 }
 
-/// The source image element `id` should display: [`choose_source`] for
-/// `<img>`, the resolved `poster` for `<video>`.
+/// The source image element `id` should display, and its density (image px
+/// per CSS px): [`choose_source`] for `<img>`, the resolved `poster` for
+/// `<video>`.
 pub(crate) fn element_source(
     doc: &Document,
     id: NodeId,
     media: &MediaContext,
     style: &dyn StyleEngine,
-) -> Option<ImageSource> {
+) -> Option<(ImageSource, f32)> {
     let el = doc.element(id)?;
     if el.is("video") {
         let poster = el.attr("poster").filter(|p| !p.trim().is_empty())?;
-        return doc.resolve_url(poster).map(ImageSource::no_cors);
+        let source = ImageSource::no_cors(doc.resolve_url(poster)?);
+        return Some((source, 1.0));
     }
     let cross_origin = match el.attr("crossorigin") {
         None => CrossOrigin::None,
         Some(v) if v.eq_ignore_ascii_case("use-credentials") => CrossOrigin::UseCredentials,
         Some(_) => CrossOrigin::Anonymous,
     };
-    choose_source(doc, id, media, style).map(|url| ImageSource { url, cross_origin })
+    let (url, density) = choose_source(doc, id, media, style)?;
+    Some((ImageSource { url, cross_origin }, density))
 }
 
-/// The URL `img` should display, or `None` when it has no usable source.
+/// The URL `img` should display and its density, or `None` when it has no
+/// usable source.
 fn choose_source(
     doc: &Document,
     img: NodeId,
     media: &MediaContext,
     style: &dyn StyleEngine,
-) -> Option<Url> {
+) -> Option<(Url, f32)> {
     let el = doc.element(img)?;
     let in_picture = doc
         .node(img)
@@ -137,7 +141,8 @@ fn choose_source(
                 continue;
             }
             let size = source_size(source.attr("sizes"), media, style);
-            return pick(&candidates, size, media.device_pixel_ratio).and_then(|u| resolve(doc, u));
+            return pick(&candidates, size, media.device_pixel_ratio)
+                .and_then(|(u, density)| Some((resolve(doc, u)?, density)));
         }
     }
     let mut candidates = el.attr("srcset").map(parse_srcset).unwrap_or_default();
@@ -156,7 +161,8 @@ fn choose_source(
         }
     }
     let size = source_size(el.attr("sizes"), media, style);
-    pick(&candidates, size, media.device_pixel_ratio).and_then(|u| resolve(doc, u))
+    pick(&candidates, size, media.device_pixel_ratio)
+        .and_then(|(u, density)| Some((resolve(doc, u)?, density)))
 }
 
 fn resolve(doc: &Document, url: &str) -> Option<Url> {
@@ -178,7 +184,7 @@ fn type_supported(mime: &str) -> bool {
 
 /// The candidate with the smallest density ≥ `ratio`, else the densest one.
 /// `w` descriptors are densities relative to `size` (CSS px).
-fn pick<'a>(candidates: &[Candidate<'a>], size: f32, ratio: f32) -> Option<&'a str> {
+fn pick<'a>(candidates: &[Candidate<'a>], size: f32, ratio: f32) -> Option<(&'a str, f32)> {
     let density = |c: &Candidate<'_>| match c.descriptor {
         Descriptor::None => 1.0,
         Descriptor::Density(d) => d,
@@ -196,7 +202,9 @@ fn pick<'a>(candidates: &[Candidate<'a>], size: f32, ratio: f32) -> Option<&'a s
             best_below = Some((d, c.url));
         }
     }
-    best_above.or(best_below).map(|(_, url)| url)
+    best_above
+        .or(best_below)
+        .map(|(density, url)| (url, if density > 0.0 { density } else { 1.0 }))
 }
 
 /// HTML "parse a srcset attribute": candidates with valid descriptors.
@@ -470,13 +478,13 @@ mod tests {
     #[test]
     fn picking_by_density() {
         let c = parse_srcset("a.png 1x, b.png 2x, c.png 3x");
-        assert_eq!(pick(&c, 800.0, 1.0), Some("a.png"));
-        assert_eq!(pick(&c, 800.0, 1.5), Some("b.png"));
-        assert_eq!(pick(&c, 800.0, 4.0), Some("c.png"));
+        assert_eq!(pick(&c, 800.0, 1.0), Some(("a.png", 1.0)));
+        assert_eq!(pick(&c, 800.0, 1.5), Some(("b.png", 2.0)));
+        assert_eq!(pick(&c, 800.0, 4.0), Some(("c.png", 3.0)));
         let w = parse_srcset("s.png 400w, m.png 800w, l.png 1600w");
-        assert_eq!(pick(&w, 800.0, 1.0), Some("m.png"));
-        assert_eq!(pick(&w, 400.0, 1.0), Some("s.png"));
-        assert_eq!(pick(&w, 800.0, 2.0), Some("l.png"));
+        assert_eq!(pick(&w, 800.0, 1.0), Some(("m.png", 1.0)));
+        assert_eq!(pick(&w, 400.0, 1.0), Some(("s.png", 1.0)));
+        assert_eq!(pick(&w, 800.0, 2.0), Some(("l.png", 2.0)));
     }
 
     #[test]

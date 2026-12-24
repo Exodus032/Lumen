@@ -582,6 +582,8 @@ pub struct Document {
     /// `nonce` where it differs from the attribute (set by script, or
     /// hidden: see [`Self::hide_nonce`]).
     nonces: HashMap<NodeId, String>,
+    /// See [`Self::image_density`]; absent: 1.
+    image_densities: HashMap<NodeId, f32>,
     /// See [`Self::set_writing`].
     writing: bool,
     /// XML-only node facts (see [`xml`]); `None` on ordinary pages.
@@ -622,6 +624,7 @@ impl Document {
             template_contents: HashMap::new(),
             template_hosts: HashMap::new(),
             nonces: HashMap::new(),
+            image_densities: HashMap::new(),
             writing: false,
             xml: None,
             // Distinct ranges, so a version never matches another document's.
@@ -846,6 +849,22 @@ impl Document {
                     .any(|a| dangling(&a.name) || dangling(&a.value))
             });
         if swallowed { "" } else { nonce }
+    }
+
+    /// Image pixels per CSS px of what `<img>` `id` shows (`srcset`): its
+    /// natural size is the image's divided by this.
+    pub fn image_density(&self, id: NodeId) -> f32 {
+        self.image_densities.get(&id).copied().unwrap_or(1.0)
+    }
+
+    /// Returns whether [`Self::image_density`] changed.
+    pub fn set_image_density(&mut self, id: NodeId, density: f32) -> bool {
+        let old = if density == 1.0 {
+            self.image_densities.remove(&id)
+        } else {
+            self.image_densities.insert(id, density)
+        };
+        old.unwrap_or(1.0) != density
     }
 
     /// `element.nonce = nonce`: the attribute does not follow.
@@ -1383,6 +1402,7 @@ impl Document {
             }
             self.controls.remove(&n);
             self.nonces.remove(&n);
+            self.image_densities.remove(&n);
             self.top_layer.retain(|e| e.node != n);
             if let Some(x) = &mut self.xml {
                 x.forget(n);

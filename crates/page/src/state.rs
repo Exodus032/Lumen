@@ -144,13 +144,20 @@ pub(crate) enum Task {
 /// of 60 × 60 px, the size of a search-suggestion list's preloads.
 const PRELOAD_KEEP_BYTES: usize = 1 << 20;
 
-/// A disconnected `<img>`'s chosen source and its outcome (`None` while the
-/// fetch runs, then whether it decoded).
+/// Pixels kept of images that load without being shown (`display: none`);
+/// of the rest only the size is known until they show or are drawn.
+const HIDDEN_KEEP_BYTES: usize = 24 << 20;
+
+/// The chosen source of an `<img>` that is disconnected or not displayed,
+/// and its outcome (`None` while the fetch runs, then whether it decoded).
 struct DetachedImage {
     source: Option<ImageSource>,
     loaded: Option<bool>,
-    /// The decoded source once loaded (`drawImage`, `naturalWidth`).
+    /// The decoded source once loaded (`drawImage`), unless it was dropped
+    /// ([`HIDDEN_KEEP_BYTES`]).
     image: Option<lumen_common::image::ImageRef>,
+    /// The loaded image's size.
+    size: (u32, u32),
 }
 
 /// Everything a document needs besides its tree.
@@ -2056,6 +2063,14 @@ impl DocState {
                     for node in nodes {
                         let event = match &image {
                             Some(image) => {
+                                let density = images::element_source(
+                                    &self.doc,
+                                    node,
+                                    &self.media,
+                                    self.services.style.as_ref(),
+                                )
+                                .map_or(1.0, |(_, density)| density);
+                                self.doc.set_image_density(node, density);
                                 self.images.insert(node, image.clone());
                                 self.failed_images.remove(&node);
                                 "load"
@@ -2081,13 +2096,26 @@ impl DocState {
                     let loaded = image.is_some();
                     let event = if loaded { "load" } else { "error" };
                     let srcs = &self.image_srcs;
+                    let doc = &self.doc;
+                    let size = image.as_ref().map_or((0, 0), |i| (i.width, i.height));
+                    let hidden: usize = image.iter().map(|i| i.byte_size()).sum::<usize>()
+                        + self
+                            .detached_images
+                            .iter()
+                            .filter(|(n, _)| doc.is_connected(**n))
+                            .filter_map(|(_, d)| d.image.as_ref())
+                            .map(|i| i.byte_size())
+                            .sum::<usize>();
                     let mut detached: Vec<NodeId> = self
                         .detached_images
                         .iter_mut()
                         .filter(|(_, d)| d.loaded.is_none() && d.source.as_ref() == Some(&source))
                         .filter_map(|(n, d)| {
                             d.loaded = Some(loaded);
-                            d.image.clone_from(&image);
+                            d.size = size;
+                            if hidden <= HIDDEN_KEEP_BYTES || !doc.is_connected(*n) {
+                                d.image.clone_from(&image);
+                            }
                             (srcs.get(n) != Some(&source)).then_some(*n)
                         })
                         .collect();
@@ -2207,14 +2235,15 @@ impl DocState {
     }
 
     /// (Re)select the source of queued `<img>`s (`srcset`, `<picture>`) and
-    /// start fetches for new choices. Displayed images only (plus
-    /// disconnected ones, see [`Self::check_detached_image`]); an image
+    /// start fetches for new choices. Images that are not shown get
+    /// theirs last ([`Self::check_hidden_image`]); an image
     /// keeps showing its old bitmap until the new one arrives.
     fn check_images(&mut self) {
         if self.image_checks.is_empty() {
             return;
         }
         let mut checks = std::mem::take(&mut self.image_checks);
+        let mut hidden = Vec::new();
         checks.sort();
         checks.dedup();
         for img in checks {
@@ -2237,24 +2266,48 @@ impl DocState {
                 continue;
             }
             if !self.styles.get(img).is_some_and(|s| s.is_displayed()) {
+                // Scripts wait for its `load`, read its size and draw it.
+                if is_img && !lazy && self.scripting {
+                    hidden.push(img);
+                }
                 continue;
             }
             let wanted =
                 images::element_source(&self.doc, img, &self.media, self.services.style.as_ref());
-            let Some(source) = wanted else {
+            let earlier = self
+                .detached_images
+                .remove(&img)
+                .filter(|d| d.source.as_ref() == wanted.as_ref().map(|(s, _)| s));
+            let Some((source, density)) = wanted else {
                 if self.image_srcs.remove(&img).is_some() && self.images.remove(&img).is_some() {
                     self.invalidate_layout();
                 }
                 continue;
             };
             if self.image_srcs.get(&img) == Some(&source) {
+                if self.doc.set_image_density(img, density) {
+                    self.invalidate_box(img);
+                }
                 continue;
             }
-            let shared = self
-                .image_srcs
-                .iter()
-                .find(|(n, s)| **n != img && **s == source && self.images.contains_key(n))
-                .and_then(|(n, _)| self.images.get(n).cloned());
+            // It loaded while it was not shown, and had its event.
+            if let Some(d) = earlier {
+                let failed = d.loaded == Some(false);
+                if failed || d.image.is_some() {
+                    self.image_srcs.insert(img, source);
+                    self.doc.set_image_density(img, density);
+                    if failed {
+                        self.images.remove(&img);
+                        self.failed_images.insert(img);
+                    } else if let Some(image) = d.image {
+                        self.failed_images.remove(&img);
+                        self.images.insert(img, image);
+                    }
+                    self.invalidate_box(img);
+                    continue;
+                }
+            }
+            let shared = self.shared_image(img, &source);
             if lazy && shared.is_none() && self.defer_image(img) {
                 continue;
             }
@@ -2262,6 +2315,7 @@ impl DocState {
             self.failed_images.remove(&img);
             if let Some(image) = shared {
                 self.images.insert(img, image);
+                self.doc.set_image_density(img, density);
                 self.invalidate_box(img);
                 if is_img {
                     self.tasks.push_back(Task::Event(
@@ -2273,6 +2327,73 @@ impl DocState {
                 self.loader
                     .push(Target::Image(source.clone()), Work::Image(source));
             }
+        }
+        // (After the ones on show.)
+        for img in hidden {
+            self.check_hidden_image(img);
+        }
+    }
+
+    /// The image another element shows of `source`.
+    fn shared_image(
+        &self,
+        img: NodeId,
+        source: &ImageSource,
+    ) -> Option<lumen_common::image::ImageRef> {
+        self.image_srcs
+            .iter()
+            .filter(|(n, s)| **n != img && *s == source)
+            .find_map(|(n, _)| self.images.get(n).cloned())
+    }
+
+    /// A connected `<img>` without a box loads as a disconnected one does.
+    fn check_hidden_image(&mut self, img: NodeId) {
+        let source =
+            images::element_source(&self.doc, img, &self.media, self.services.style.as_ref())
+                .map(|(source, _)| source);
+        if source.is_some() && self.image_srcs.get(&img) == source.as_ref() {
+            return;
+        }
+        self.image_srcs.remove(&img);
+        self.images.remove(&img);
+        self.failed_images.remove(&img);
+        let known = self.detached_images.get(&img).map(|d| &d.source);
+        if known == Some(&source) {
+            return;
+        }
+        match source {
+            None => {
+                self.detached_images.remove(&img);
+            }
+            Some(source) => match self.shared_image(img, &source) {
+                Some(image) => {
+                    self.detached_images.insert(
+                        img,
+                        DetachedImage {
+                            source: Some(source),
+                            loaded: Some(true),
+                            size: (image.width, image.height),
+                            image: Some(image),
+                        },
+                    );
+                    self.tasks.push_back(Task::Event(
+                        EventTarget::Node(img),
+                        DomEvent::simple("load", false, false),
+                    ));
+                }
+                None => self.check_detached_image(img),
+            },
+        }
+    }
+
+    /// Script draws `<img>` `element`: decode its source again if the pixels
+    /// were dropped.
+    fn restore_hidden_image(&mut self, element: NodeId) {
+        let Some(d) = self.detached_images.get_mut(&element) else {
+            return;
+        };
+        if d.loaded == Some(true) && d.image.is_none() {
+            d.image = d.source.as_ref().and_then(|s| self.loader.image_now(s));
         }
     }
 
@@ -2309,6 +2430,9 @@ impl DocState {
         self.sync_policies();
         let source =
             images::element_source(&self.doc, img, &self.media, self.services.style.as_ref());
+        let density = source.as_ref().map_or(1.0, |(_, density)| *density);
+        self.doc.set_image_density(img, density);
+        let source = source.map(|(source, _)| source);
         let known = self
             .detached_images
             .get(&img)
@@ -2333,17 +2457,18 @@ impl DocState {
                 DomEvent::simple(if loaded { "load" } else { "error" }, false, false),
             ));
         }
-        let image = self
+        let (image, size) = self
             .detached_images
-            .get(&img)
+            .remove(&img)
             .filter(|d| d.source == source)
-            .and_then(|d| d.image.clone());
+            .map_or((None, (0, 0)), |d| (d.image, d.size));
         self.detached_images.insert(
             img,
             DetachedImage {
                 source,
                 loaded: fire,
                 image,
+                size,
             },
         );
     }
@@ -3295,17 +3420,21 @@ impl ScriptHost for DocState {
     fn image_state(&mut self, element: NodeId) -> (u32, u32, ImageState) {
         // Cheap (no restyle): scripts poll `complete` in loops. A source not
         // looked at yet counts as loading.
+        let density = self.doc.image_density(element);
+        // (An `unsigned long`: 66.67 px are 66, but 99.9999 are 100.)
+        let natural = |(w, h): (u32, u32)| {
+            let px = |v: u32| (v as f32 / density + 0.01) as u32;
+            (px(w), px(h), ImageState::Loaded)
+        };
         if let Some(image) = self.images.get(&element) {
-            return (image.width, image.height, ImageState::Loaded);
+            return natural((image.width, image.height));
         }
         if let Some(d) = self.detached_images.get(&element) {
-            return match (&d.source, d.loaded, &d.image) {
-                (None, _, _) => (0, 0, ImageState::Empty),
-                (Some(_), None, _) => (0, 0, ImageState::Loading),
-                (Some(_), Some(true), Some(image)) => {
-                    (image.width, image.height, ImageState::Loaded)
-                }
-                (Some(_), Some(_), _) => (0, 0, ImageState::Broken),
+            return match (&d.source, d.loaded) {
+                (None, _) => (0, 0, ImageState::Empty),
+                (Some(_), None) => (0, 0, ImageState::Loading),
+                (Some(_), Some(true)) => natural(d.size),
+                (Some(_), Some(false)) => (0, 0, ImageState::Broken),
             };
         }
         if self.failed_images.contains(&element) {
@@ -3315,27 +3444,29 @@ impl ScriptHost for DocState {
             e.attr("src").is_some_and(|v| !v.trim().is_empty())
                 || e.attr("srcset").is_some_and(|v| !v.trim().is_empty())
         });
-        // Undisplayed connected images are not fetched (they report no
-        // source rather than loading forever, unless they are lazy: those
-        // wait in Chrome too).
-        let lazy = self.doc.element(element).is_some_and(|e| {
-            e.attr("loading")
-                .is_some_and(|v| v.eq_ignore_ascii_case("lazy"))
-        });
-        let fetched_here = lazy
-            || !self.doc.is_connected(element)
-            || self.styles.get(element).is_some_and(|s| s.is_displayed());
-        if self.image_srcs.contains_key(&element) || (has_source && fetched_here) {
+        if self.image_srcs.contains_key(&element) || has_source {
             return (0, 0, ImageState::Loading);
         }
         (0, 0, ImageState::Empty)
     }
 
+    fn image_source(&mut self, element: NodeId) -> Option<String> {
+        images::element_source(
+            &self.doc,
+            element,
+            &self.media,
+            self.services.style.as_ref(),
+        )
+        .map(|(source, _)| source.url.to_string())
+    }
+
     fn image_pixels(&mut self, element: NodeId) -> Option<lumen_common::canvas::CanvasImage> {
+        self.restore_hidden_image(element);
         DocState::image_pixels(self, element)
     }
 
     fn image_info(&mut self, element: NodeId) -> Option<(u32, u32, bool)> {
+        self.restore_hidden_image(element);
         DocState::image_info(self, element)
     }
 

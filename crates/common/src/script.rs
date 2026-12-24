@@ -677,6 +677,13 @@ pub trait ScriptHost {
         (0, 0, ImageState::Empty)
     }
 
+    /// The URL an `<img>` chose from `srcset`, `<picture>` and `src`
+    /// (`currentSrc`).
+    fn image_source(&mut self, element: NodeId) -> Option<String> {
+        let _ = element;
+        None
+    }
+
     /// Bring styles up to date and return the computed value of custom
     /// property `name` on `element` (`None` when unset).
     fn custom_property(&mut self, element: NodeId, name: &str) -> Option<String> {

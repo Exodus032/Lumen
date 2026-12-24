@@ -530,6 +530,14 @@ impl Loader {
         self.sheets.iter().any(|e| e.index() < parsed)
     }
 
+    /// Fetch (from the cache, usually) and decode `source` at once.
+    pub fn image_now(&self, source: &ImageSource) -> Option<ImageRef> {
+        match run_guarded(Work::Image(source.clone()), &self.cx) {
+            Payload::Image(image) => image,
+            _ => None,
+        }
+    }
+
     pub fn is_loading_image(&self, source: &ImageSource) -> bool {
         self.images.contains(source)
     }

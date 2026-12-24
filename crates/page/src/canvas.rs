@@ -221,7 +221,7 @@ impl DocState {
             match self.images.get(&element).cloned().or(detached) {
                 Some(image) => image,
                 None => {
-                    let source = images::element_source(
+                    let (source, _) = images::element_source(
                         &self.doc,
                         element,
                         &self.media,

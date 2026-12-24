@@ -461,8 +461,10 @@ impl<'a> Builder<'a> {
                 let image = self.images.get(&id).cloned();
                 // An SVG with only a viewBox has a ratio but no natural size;
                 // an image that is not in yet is empty.
+                let density = self.doc.image_density(id);
                 let natural = image.as_ref().map_or(Some((0.0, 0.0)), |i| {
-                    i.natural_size.then_some((i.width as f32, i.height as f32))
+                    i.natural_size
+                        .then_some((i.width as f32 / density, i.height as f32 / density))
                 });
                 let own_ratio = image
                     .as_ref()
