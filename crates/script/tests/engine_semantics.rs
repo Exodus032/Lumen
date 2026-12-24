@@ -3,7 +3,11 @@
 //! direct native calls, inline equality and `for` loop scopes.
 mod support;
 
-use support::fixture;
+use std::time::{Duration, Instant};
+
+use lumen_common::fakes::{DocBuilder, MapFetcher};
+use lumen_script::ScriptEngine;
+use support::{DOC_URL, fixture, fixture_with};
 
 const CASES: &str = include_str!("data/engine_semantics.js");
 /// What V8 prints for them.
@@ -154,4 +158,71 @@ fn named_constructors_share_the_interface_prototype() {
         ),
         "true,true,true"
     );
+}
+
+/// Results, error messages and error positions of small programs are V8's.
+#[test]
+fn language_matches_v8() {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            // (Without elements, whose ids would be globals.)
+            let doc = DocBuilder::new(DOC_URL)
+                .open("html", &[])
+                .open("body", &[])
+                .close()
+                .close()
+                .finish();
+            let mut f = fixture_with(&ScriptEngine::new(), doc, MapFetcher::new());
+            f.run(include_str!("data/language.js"));
+            f.run(
+                "report(evals, results).then(a => report(throws, positions)\
+                 .then(b => { window.out = a + '\\n' + b; }), e => { window.out = String(e); })",
+            );
+            // (some of them wait for timers)
+            let end = Instant::now() + Duration::from_secs(60);
+            while f.eval("window.out === undefined") == "true" && Instant::now() < end {
+                f.ctx.run_pending(Instant::now());
+            }
+            let want = include_str!("data/language.txt").trim_end();
+            let want = want
+                .replace('\\', "\\\\")
+                .replace('`', "\\`")
+                .replace("${", "\\${");
+            f.run(&format!(
+                "{{ const want = `{want}`.split('\\n'), got = out.split('\\n');
+                 window.differ = want.map((w, i) => w === got[i] ? '' : 'Lumen ' + got[i] + '\\n   V8 ' + w)
+                   .filter(Boolean).slice(0, 20).join('\\n');
+                 window.sizes = got.length === want.length; }}"
+            ));
+            assert_eq!(f.eval("differ"), "");
+            assert_eq!(f.eval("sizes"), "true");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// A function that does not fit on the stack is the first frame, where it
+/// starts; a `WeakRef` keeps its target until the job ends.
+#[test]
+fn overflow_frames_and_weak_references() {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            let mut f = fixture();
+            assert_eq!(
+                f.eval(
+                    "(0, eval)('function r(){r()}try{r()}catch(e){e.stack}')\
+                     .split('\\n').slice(1, 3).map(l => l.match(/:(\\d+:\\d+)\\)$/)[1]).join()"
+                ),
+                "1:11,1:14"
+            );
+            f.run("window.ref = new WeakRef({ a: 1 }); window.first = ref.deref()?.a;");
+            assert_eq!(f.eval("window.first"), "1");
+            assert_eq!(f.eval("ref.deref() === undefined"), "true");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

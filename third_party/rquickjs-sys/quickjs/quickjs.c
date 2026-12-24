@@ -428,6 +428,10 @@ struct JSRuntime {
        `stackTraceLimit` */
     bool hide_top_frame; /* of the next stack trace */
     JSAtom static_init_atom, instance_init_atom, computed_atom;
+    /* Lumen patch: targets of WeakRefs made or read in this job (KeepDuringJob) */
+    JSValue *kept_objects;
+    int kept_count, kept_size;
+    uint32_t kept_epoch;
     JSAtom stack_atom;
     JSAtom stack_limit_atom;
     JSValueConst *reaction; /* arguments of the promise reaction that runs */
@@ -998,7 +1002,6 @@ typedef enum JSIteratorKindEnum {
 } JSIteratorKindEnum;
 
 typedef enum JSIteratorHelperKindEnum {
-    JS_ITERATOR_HELPER_KIND_CHUNKS,
     JS_ITERATOR_HELPER_KIND_DROP,
     JS_ITERATOR_HELPER_KIND_EVERY,
     JS_ITERATOR_HELPER_KIND_FILTER,
@@ -1008,12 +1011,12 @@ typedef enum JSIteratorHelperKindEnum {
     JS_ITERATOR_HELPER_KIND_MAP,
     JS_ITERATOR_HELPER_KIND_SOME,
     JS_ITERATOR_HELPER_KIND_TAKE,
-    JS_ITERATOR_HELPER_KIND_WINDOWS,
 } JSIteratorHelperKindEnum;
 
 typedef struct JSForInIterator {
     JSValue obj;
     bool is_array;
+    bool has_proxy; /* obj or one of its prototypes is one */
     uint32_t array_length;
     uint32_t idx;
 } JSForInIterator;
@@ -1390,6 +1393,9 @@ static const JSOpCode opcode_info[OP_COUNT + (OP_TEMP_END - OP_TEMP_START)] = {
     opcode_info[(op) >= OP_TEMP_START ? \
                 (op) + (OP_TEMP_END - OP_TEMP_START) : (op)]
 
+static bool lumen_called_by_platform(JSContext *ctx);
+static int js_keep_during_job(JSContext *ctx, struct JSWeakRefData *wrd);
+static void js_clear_kept_objects(JSRuntime *rt);
 static int JS_InitAtoms(JSRuntime *rt);
 static JSAtom __JS_NewAtomInit(JSRuntime *rt, const char *str, int len,
                                int atom_type);
@@ -2704,6 +2710,8 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
 
 bool JS_IsJobPending(JSRuntime *rt)
 {
+    if (list_empty(&rt->job_list))
+        js_clear_kept_objects(rt);
     return !list_empty(&rt->job_list);
 }
 
@@ -2724,6 +2732,8 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
     JSValue res;
     int i, ret;
 
+    if (list_empty(&rt->job_list))
+        js_clear_kept_objects(rt); /* (may add finalization jobs) */
     if (list_empty(&rt->job_list)) {
         *pctx = NULL;
         return 0;
@@ -2743,6 +2753,8 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
     JS_FreeValue(ctx, res);
     js_free(ctx, e);
     *pctx = ctx;
+    if (list_empty(&rt->job_list))
+        js_clear_kept_objects(rt);
     return ret;
 }
 
@@ -2846,6 +2858,7 @@ void JS_FreeRuntime(JSRuntime *rt)
         js_free_rt(rt, e);
     }
     init_list_head(&rt->job_list);
+    js_clear_kept_objects(rt);
 
     JS_RunGC(rt);
 
@@ -3077,7 +3090,8 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->error_stack_getter = JS_UNDEFINED;
     ctx->error_stack_setter = JS_UNDEFINED;
     if (rt->stack_atom == JS_ATOM_NULL) {
-        rt->stack_atom = js_symbol_to_atom(ctx, JS_NewSymbolFromAtom(ctx, JS_ATOM_stack, JS_ATOM_TYPE_PRIVATE));
+        rt->kept_epoch = 1;
+    rt->stack_atom = js_symbol_to_atom(ctx, JS_NewSymbolFromAtom(ctx, JS_ATOM_stack, JS_ATOM_TYPE_PRIVATE));
         rt->stack_limit_atom = JS_NewAtom(ctx, "stackTraceLimit");
         rt->computed_atom = JS_NewAtom(ctx, "<computed>");
         rt->static_init_atom = JS_NewAtom(ctx, "<static_initializer>");
@@ -8681,6 +8695,8 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
             break;
         line_num = new_line_num;
         col_num = new_col_num;
+        if (pc_value == UINT32_MAX) /* where the function starts, its '(' */
+            break;
     }
     *col = col_num;
     return line_num;
@@ -9697,7 +9713,6 @@ static JSValue js_format_stack(JSContext *ctx, JSValueConst obj, JSStackTrace *s
 }
 
 /* `error.stack` */
-static bool lumen_platform_calls(JSContext *ctx);
 
 static JSValue js_error_get_stack(JSContext *ctx, JSValueConst this_val)
 {
@@ -9714,7 +9729,7 @@ static JSValue js_error_get_stack(JSContext *ctx, JSValueConst this_val)
     trace = js_dup(*slot);
     if (JS_GetClassID(trace) != JS_CLASS_STACK_TRACE)
         return trace;
-    quiet = lumen_platform_calls(ctx);
+    quiet = lumen_called_by_platform(ctx);
     ret = js_format_stack(ctx, this_val, JS_GetOpaque(trace, JS_CLASS_STACK_TRACE), quiet);
     slot = js_stack_slot(ctx, p); /* the page's code may have changed it */
     if (!quiet && !JS_IsException(ret) && slot && js_same_value(ctx, *slot, trace))
@@ -10574,7 +10589,6 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 /* Lumen patch: helper proxies of the browser in prototype chains (links).
    Lookups go through them; as prototypes script sees what they stand for,
    their target. */
-static bool lumen_called_by_platform(JSContext *ctx);
 static no_inline int lumen_ask_late_own(JSContext *ctx, JSObject *p, JSAtom prop,
                                         bool enumerable);
 
@@ -18883,6 +18897,7 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
         return JS_EXCEPTION;
     }
     it->is_array = false;
+    it->has_proxy = false;
     it->obj = obj;
     it->idx = 0;
     p = JS_VALUE_GET_OBJ(enum_obj);
@@ -18893,12 +18908,20 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
 
     /* fast path: assume no enumerable properties in the prototype chain */
     obj1 = js_dup(obj);
+    if (JS_VALUE_GET_OBJ(obj1)->class_id == JS_CLASS_PROXY) {
+    proxy:
+        it->has_proxy = true;
+        JS_FreeValue(ctx, obj1);
+        goto slow_path;
+    }
     for(;;) {
         obj1 = JS_GetPrototypeFree(ctx, obj1);
         if (JS_IsNull(obj1))
             break;
         if (JS_IsException(obj1))
             goto fail;
+        if (JS_VALUE_GET_OBJ(obj1)->class_id == JS_CLASS_PROXY)
+            goto proxy;
         if (JS_GetOwnPropertyNamesInternal(ctx, &tab_atom, &tab_atom_count,
                                            JS_VALUE_GET_OBJ(obj1),
                                            JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY)) {
@@ -18953,13 +18976,15 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
              lumen_ask_late_own(ctx, p, JS_ATOM_NULL, true)) ||
             JS_GetOwnPropertyNamesInternal(ctx, &tab_atom, &tab_atom_count,
                                            JS_VALUE_GET_OBJ(obj1),
-                                           JS_GPN_STRING_MASK | JS_GPN_SET_ENUM)) {
+                                           JS_GPN_STRING_MASK |
+                                           (p->class_id == JS_CLASS_PROXY ? 0 : JS_GPN_SET_ENUM))) {
             JS_FreeValue(ctx, obj1);
             goto fail;
         }
         for(i = 0; i < tab_atom_count; i++) {
             JS_DefinePropertyValue(ctx, enum_obj, tab_atom[i].atom, JS_NULL,
-                                   (tab_atom[i].is_enumerable ?
+                                   /* a proxy is asked when the loop gets there */
+                                   (tab_atom[i].is_enumerable || p->class_id == JS_CLASS_PROXY ?
                                     JS_PROP_ENUMERABLE : 0));
         }
         js_free_prop_enum(ctx, tab_atom, tab_atom_count);
@@ -18991,6 +19016,31 @@ static __exception int js_for_in_start(JSContext *ctx, JSValue *sp)
 }
 
 /* enum_obj -> enum_obj value done */
+/* whether the first 'prop' from 'obj' up the prototypes is enumerable */
+static int js_for_in_has_enumerable(JSContext *ctx, JSValueConst obj, JSAtom prop)
+{
+    JSPropertyDescriptor desc;
+    int ret;
+
+    obj = js_dup(obj);
+    while (JS_IsObject(obj)) {
+        ret = JS_GetOwnPropertyInternal(ctx, &desc, JS_VALUE_GET_OBJ(obj), prop);
+        if (ret) {
+            JS_FreeValue(ctx, unsafe_unconst(obj));
+            if (ret < 0)
+                return -1;
+            js_free_desc(ctx, &desc);
+            return (desc.flags & JS_PROP_ENUMERABLE) != 0;
+        }
+        obj = JS_GetPrototypeFree(ctx, unsafe_unconst(obj));
+        if (js_poll_interrupts(ctx)) {
+            JS_FreeValue(ctx, unsafe_unconst(obj));
+            return -1;
+        }
+    }
+    return JS_IsException(obj) ? -1 : 0;
+}
+
 static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
 {
     JSValue enum_obj;
@@ -19025,14 +19075,12 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
             if (prop == JS_ATOM_NULL || !(prs->flags & JS_PROP_ENUMERABLE))
                 continue;
         }
-        // check if the property was deleted unless we're dealing with a proxy
+        // check if the property was deleted
         JSValue obj = it->obj;
-        if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT) {
-            JSObject *p = JS_VALUE_GET_OBJ(obj);
-            if (p->class_id == JS_CLASS_PROXY)
-                break;
-        }
-        ret = JS_HasProperty(ctx, obj, prop);
+        if (it->has_proxy)
+            ret = js_for_in_has_enumerable(ctx, obj, prop);
+        else
+            ret = JS_HasProperty(ctx, obj, prop);
         if (ret < 0)
             return ret;
         if (ret)
@@ -20546,6 +20594,24 @@ static no_inline JSValue lumen_adopted_twin(JSContext *realm, JSValueConst func_
 /* in the interpreter loop (undefined after it) */
 #define JS_FreeValue(ctx, v) js_free_value_inline(rt, v)
 
+/* The function that was too much is the first frame, at its start. */
+static no_inline JSValue js_throw_call_overflow(JSContext *ctx, JSStackFrame *sf, JSValueConst func_obj,
+                                                JSValueConst this_obj, JSFunctionBytecode *b)
+{
+    JSRuntime *rt = ctx->rt;
+    memset(sf, 0, sizeof(*sf));
+    sf->cur_func = unsafe_unconst(func_obj);
+    sf->this_obj = this_obj;
+    sf->is_strict_mode = b->is_strict_mode;
+    sf->cur_pc = b->byte_code_buf; /* nothing ran */
+    sf->prev_frame = rt->current_stack_frame;
+    rt->current_stack_frame = sf;
+    JS_ThrowStackOverflow(ctx);
+    build_backtrace(ctx, rt->current_exception, JS_UNDEFINED, NULL, 0, 0, 0);
+    rt->current_stack_frame = sf->prev_frame;
+    return JS_EXCEPTION;
+}
+
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
 static JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
@@ -20652,7 +20718,7 @@ static JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst f
                                      b->stack_size) +
         sizeof(JSVarRef *) * b->var_ref_count;
     if (js_check_stack_overflow(rt, alloca_size))
-        return JS_ThrowStackOverflow(caller_ctx);
+        return js_throw_call_overflow(caller_ctx, sf, func_obj, this_obj, b);
 
     sf->is_strict_mode = b->is_strict_mode;
     sf->is_constructor = (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0;
@@ -25190,7 +25256,7 @@ static int js_parse_unexpected(JSParseState *s)
     case TOK_EOF:
         return js_parse_error(s, "Unexpected end of input");
     case TOK_NUMBER:
-        return js_parse_error(s, "Unexpected number in");
+        return js_parse_error(s, "Unexpected number");
     case TOK_STRING:
         return js_parse_error(s, "Unexpected string");
     case TOK_TEMPLATE:
@@ -26715,7 +26781,7 @@ static uint32_t js_extra_before(JSParseState *s, const uint8_t *p)
 }
 
 /* V8's column of the token, counted in UTF-16 units from 1 */
-static int js_col(JSParseState *s)
+static no_inline int js_col_slow(JSParseState *s)
 {
     const uint8_t *p = s->token.ptr, *start = s->token.line_start;
 
@@ -26740,6 +26806,13 @@ static int js_col(JSParseState *s)
     if (s->is_ascii > 0)
         return p - start + 1;
     return p - start + 1 - (js_extra_before(s, p) - js_extra_before(s, start));
+}
+
+static inline int js_col(JSParseState *s)
+{
+    if (likely(s->is_ascii > 0) && s->token.ptr >= s->token.line_start)
+        return s->token.ptr - s->token.line_start + 1;
+    return js_col_slow(s);
 }
 
 static void emit_source_loc(JSParseState *s)
@@ -27955,7 +28028,8 @@ static void js_push_name(JSParseState *s, JSAtom name, bool is_variable)
 {
     if (s->is_platform || name == JS_ATOM_prototype || name == JS_ATOM_NULL)
         return;
-    if (js_resize_array(s->ctx, (void **)&s->names, sizeof(s->names[0]),
+    if (unlikely(s->name_count == s->name_size) &&
+        js_resize_array(s->ctx, (void **)&s->names, sizeof(s->names[0]),
                         &s->name_size, s->name_count + 1))
         return;
     s->names[s->name_count].atom = JS_DupAtom(s->ctx, name);
@@ -28195,7 +28269,7 @@ static __exception int js_parse_object_literal(JSParseState *s)
                 if (s->token.val == TOK_EOF || (s->token.val != ',' && s->token.val != '}'))
                     js_parse_unexpected(s);
                 else if (start_tok == TOK_NUMBER)
-                    js_parse_error(s, "Unexpected number in");
+                    js_parse_error(s, "Unexpected number");
                 else if (start_tok == TOK_STRING)
                     js_parse_error(s, "Unexpected string");
                 else if (start_tok == '[')
@@ -31426,6 +31500,8 @@ static __exception int js_parse_assign_expr1(JSParseState *s, int parse_flags)
         tok = peek_token(s, true);
         if (tok == TOK_FUNCTION || tok == '\n')
             goto next;
+        if (tok == TOK_ARROW) /* async => ... */
+            goto arrow;
 
         source_ptr = s->token.ptr;
         source_line_num = s->token.line_num;
@@ -31448,6 +31524,7 @@ static __exception int js_parse_assign_expr1(JSParseState *s, int parse_flags)
         }
     } else if (s->token.val == TOK_IDENT &&
                peek_token(s, true) == TOK_ARROW) {
+    arrow:
         return js_parse_function_decl(s, JS_PARSE_FUNC_ARROW,
                                       JS_FUNC_NORMAL, JS_ATOM_NULL,
                                       s->token.ptr, s->token.line_num,
@@ -39037,6 +39114,7 @@ static void put_short_code(DynBuf *bc_out, int op, int idx)
 /* peephole optimizations and resolve goto/labels */
 static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
 {
+    bool has_start_loc = false;
     int pos, pos_next, bc_len, op, op1, len, i, line_num, col_num, patch_offsets;
     const uint8_t *bc_buf;
     DynBuf bc_out;
@@ -39146,6 +39224,10 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
                performance */
             line_num = get_u32(bc_buf + pos + 1);
             col_num = get_u32(bc_buf + pos + 5);
+            if (!has_start_loc) { /* where the function starts */
+                has_start_loc = true;
+                add_pc2line_info(s, 0, line_num, col_num);
+            }
             break;
 
         case OP_label:
@@ -49015,15 +49097,10 @@ typedef struct JSIteratorHelperData {
     JSValue next;
     JSValue func; // predicate (filter) or mapper (flatMap, map)
     JSValue inner; // innerValue (flatMap)
-    JSValue *buf; // buffered values (chunks, windows)
-    int64_t count; // limit (drop, take), counter (filter, map, flatMap) or
-                   // chunk/window size (chunks, windows)
-    int buf_count; // number of values in |buf|
-    int buf_size; // allocated size of |buf|
+    int64_t count; // limit (drop, take) or counter (filter, map, flatMap)
     JSIteratorHelperKindEnum kind : 8;
     uint8_t executing : 1;
     uint8_t done : 1;
-    uint8_t allow_partial : 1; // yield a partial final window (windows)
 } JSIteratorHelperData;
 
 static JSValue js_create_iterator_helper(JSContext *ctx, JSValueConst this_val,
@@ -49032,56 +49109,14 @@ static JSValue js_create_iterator_helper(JSContext *ctx, JSValueConst this_val,
     JSValueConst func;
     JSValue obj, method;
     int64_t count;
-    bool allow_partial;
     JSIteratorHelperData *it;
 
     if (check_iterator(ctx, this_val) < 0)
         return JS_EXCEPTION;
     func = JS_UNDEFINED;
     count = 0;
-    allow_partial = false;
 
     switch(magic) {
-    case JS_ITERATOR_HELPER_KIND_CHUNKS:
-    case JS_ITERATOR_HELPER_KIND_WINDOWS:
-        {
-            const char *name;
-            double d;
-            bool ok;
-
-            name = magic == JS_ITERATOR_HELPER_KIND_CHUNKS ? "chunkSize"
-                                                           : "windowSize";
-            // note: no coercion, the argument must be an integral number
-            d = NAN;
-            if (JS_IsNumber(argv[0]) && JS_ToFloat64(ctx, &d, argv[0]))
-                goto fail;
-            if (!isfinite(d) || trunc(d) != d) {
-                JS_ThrowTypeError(ctx, "%s is not an integral number", name);
-                goto fail;
-            }
-            if (d < 1 || d > UINT32_MAX) {
-                JS_ThrowRangeError(ctx, "%s out of range", name);
-                goto fail;
-            }
-            count = (int64_t)d;
-            if (magic == JS_ITERATOR_HELPER_KIND_WINDOWS && argc > 1 &&
-                !JS_IsUndefined(argv[1])) {
-                ok = false;
-                if (JS_IsString(argv[1])) {
-                    const char *str = JS_ToCString(ctx, argv[1]);
-                    if (!str)
-                        goto fail;
-                    allow_partial = !strcmp(str, "allow-partial");
-                    ok = allow_partial || !strcmp(str, "only-full");
-                    JS_FreeCString(ctx, str);
-                }
-                if (!ok) {
-                    JS_ThrowTypeError(ctx, "bad undersized option");
-                    goto fail;
-                }
-            }
-        }
-        break;
     case JS_ITERATOR_HELPER_KIND_DROP:
     case JS_ITERATOR_HELPER_KIND_TAKE:
         {
@@ -49137,13 +49172,9 @@ static JSValue js_create_iterator_helper(JSContext *ctx, JSValueConst this_val,
     it->func = js_dup(func);
     it->next = method;
     it->inner = JS_UNDEFINED;
-    it->buf = NULL;
     it->count = count;
-    it->buf_count = 0;
-    it->buf_size = 0;
     it->executing = 0;
     it->done = 0;
-    it->allow_partial = allow_partial;
     JS_SetOpaqueInternal(obj, it);
     return obj;
 range_error:
@@ -49646,9 +49677,6 @@ static void js_iterator_helper_finalizer(JSRuntime *rt, JSValueConst val)
         JS_FreeValueRT(rt, it->func);
         JS_FreeValueRT(rt, it->next);
         JS_FreeValueRT(rt, it->inner);
-        while (it->buf_count > 0)
-            JS_FreeValueRT(rt, it->buf[--it->buf_count]);
-        js_free_rt(rt, it->buf);
         js_free_rt(rt, it);
     }
 }
@@ -49663,8 +49691,6 @@ static void js_iterator_helper_mark(JSRuntime *rt, JSValueConst val,
         JS_MarkValue(rt, it->func, mark_func);
         JS_MarkValue(rt, it->next, mark_func);
         JS_MarkValue(rt, it->inner, mark_func);
-        for (int i = 0; i < it->buf_count; i++)
-            JS_MarkValue(rt, it->buf[i], mark_func);
     }
 }
 
@@ -49702,67 +49728,6 @@ static JSValue js_iterator_helper_next(JSContext *ctx, JSValueConst this_val,
     it->executing = 1;
 
     switch (it->kind) {
-    case JS_ITERATOR_HELPER_KIND_CHUNKS:
-    case JS_ITERATOR_HELPER_KIND_WINDOWS:
-        {
-            bool windows = it->kind == JS_ITERATOR_HELPER_KIND_WINDOWS;
-            JSValue item;
-
-            if (magic == GEN_MAGIC_RETURN)
-                goto close;
-            for (;;) {
-                item = JS_IteratorNext(ctx, it->obj, it->next, 0, NULL, pdone);
-                if (JS_IsException(item))
-                    goto step_fail;
-                if (*pdone) {
-                    JS_FreeValue(ctx, item);
-                    /* the underlying iterator is done: yield what's left in
-                       the buffer, if anything, then stop */
-                    finished = true;
-                    ret = JS_UNDEFINED;
-                    if (it->buf_count < 1)
-                        goto done;
-                    if (windows) {
-                        /* a full window was already yielded */
-                        if (!it->allow_partial || it->buf_count >= it->count)
-                            goto done;
-                        ret = js_create_array(ctx, it->buf_count, vc(it->buf));
-                    } else {
-                        ret = JS_NewArrayFrom(ctx, it->buf_count, it->buf);
-                        it->buf_count = 0; // ownership transferred
-                    }
-                    if (JS_IsException(ret))
-                        goto step_fail;
-                    *pdone = false;
-                    goto done;
-                }
-                if (windows && it->buf_count == it->count) {
-                    /* slide the window */
-                    JS_FreeValue(ctx, it->buf[0]);
-                    it->buf_count--;
-                    memmove(it->buf, &it->buf[1],
-                            it->buf_count * sizeof(*it->buf));
-                }
-                if (js_resize_array(ctx, (void **)&it->buf, sizeof(*it->buf),
-                                    &it->buf_size, it->buf_count + 1)) {
-                    JS_FreeValue(ctx, item);
-                    goto step_fail;
-                }
-                it->buf[it->buf_count++] = item;
-                if (it->buf_count == it->count) {
-                    if (windows) {
-                        ret = js_create_array(ctx, it->buf_count, vc(it->buf));
-                    } else {
-                        ret = JS_NewArrayFrom(ctx, it->buf_count, it->buf);
-                        it->buf_count = 0; // ownership transferred
-                    }
-                    if (JS_IsException(ret))
-                        goto step_fail;
-                    goto done;
-                }
-            }
-        }
-        break;
     case JS_ITERATOR_HELPER_KIND_DROP:
         {
             JSValue item;
@@ -49944,13 +49909,6 @@ close:
 done:
     it->done = finished || (magic == GEN_MAGIC_NEXT ? *pdone : 1);
     it->executing = 0;
-    if (it->done && it->buf) {
-        while (it->buf_count > 0)
-            JS_FreeValue(ctx, it->buf[--it->buf_count]);
-        js_free(ctx, it->buf);
-        it->buf = NULL;
-        it->buf_size = 0;
-    }
     return ret;
 step_fail:
     /* an abrupt completion from stepping the iterator object, or from the body
@@ -61894,469 +61852,22 @@ static JSValue js_Date_UTC(JSContext *ctx, JSValueConst this_val,
     return js_float64(set_date_fields(fields, 0));
 }
 
-/* Date string parsing */
-
-static bool string_skip_char(const uint8_t *sp, int *pp, int c) {
-    if (sp[*pp] == c) {
-        *pp += 1;
-        return true;
-    } else {
-        return false;
-    }
-}
-
-/* skip spaces, update offset, return next char */
-static int string_skip_spaces(const uint8_t *sp, int *pp) {
-    int c;
-    while ((c = sp[*pp]) == ' ')
-        *pp += 1;
-    return c;
-}
-
-/* skip dashes dots and commas */
-static int string_skip_separators(const uint8_t *sp, int *pp) {
-    int c;
-    while ((c = sp[*pp]) == '-' || c == '/' || c == '.' || c == ',')
-        *pp += 1;
-    return c;
-}
-
-/* skip a word, stop on spaces, digits and separators, update offset */
-static int string_skip_until(const uint8_t *sp, int *pp, const char *stoplist) {
-    int c;
-    while (!strchr(stoplist, c = sp[*pp]))
-        *pp += 1;
-    return c;
-}
-
-/* parse a numeric field (max_digits = 0 -> no maximum) */
-static bool string_get_digits(const uint8_t *sp, int *pp, int *pval,
-                              int min_digits, int max_digits)
-{
-    int v = 0;
-    int c, p = *pp, p_start;
-
-    p_start = p;
-    while ((c = sp[p]) >= '0' && c <= '9') {
-        /* arbitrary limit to 9 digits */
-        if (v >= 100000000)
-            return false;
-        v = v * 10 + c - '0';
-        p++;
-        if (p - p_start == max_digits)
-            break;
-    }
-    if (p - p_start < min_digits)
-        return false;
-    *pval = v;
-    *pp = p;
-    return true;
-}
-
-static bool string_get_milliseconds(const uint8_t *sp, int *pp, int *pval) {
-    /* parse optional fractional part as milliseconds and truncate. */
-    /* spec does not indicate which rounding should be used */
-    int mul = 100, ms = 0, c, p_start, p = *pp;
-
-    c = sp[p];
-    if (c == '.' || c == ',') {
-        p++;
-        p_start = p;
-        while ((c = sp[p]) >= '0' && c <= '9') {
-            ms += (c - '0') * mul;
-            mul /= 10;
-            p++;
-            if (p - p_start == 9)
-                break;
-        }
-        if (p > p_start) {
-            /* only consume the separator if digits are present */
-            *pval = ms;
-            *pp = p;
-        }
-    }
-    return true;
-}
-
-static bool string_get_tzoffset(const uint8_t *sp, int *pp, int *tzp, bool strict) {
-    int tz = 0, sgn, hh, mm, p = *pp;
-
-    sgn = sp[p++];
-    if (sgn == '+' || sgn == '-') {
-        int n = p;
-        if (!string_get_digits(sp, &p, &hh, 1, 0))
-            return false;
-        n = p - n;
-        if (strict && n != 2 && n != 4)
-            return false;
-        while (n > 4) {
-            n -= 2;
-            hh /= 100;
-        }
-        if (n > 2) {
-            mm = hh % 100;
-            hh = hh / 100;
-        } else {
-            mm = 0;
-            if (string_skip_char(sp, &p, ':')  /* optional separator */
-            &&  !string_get_digits(sp, &p, &mm, 2, 2))
-                return false;
-        }
-        if (hh > 23 || mm > 59)
-            return false;
-        tz = hh * 60 + mm;
-        if (sgn != '+')
-            tz = -tz;
-    } else
-    if (sgn != 'Z') {
-        return false;
-    }
-    *pp = p;
-    *tzp = tz;
-    return true;
-}
-
-static bool string_match(const uint8_t *sp, int *pp, const char *s) {
-    int p = *pp;
-    while (*s != '\0') {
-        if (to_upper_ascii(sp[p]) != to_upper_ascii(*s++))
-            return false;
-        p++;
-    }
-    *pp = p;
-    return true;
-}
-
-static int find_abbrev(const uint8_t *sp, int p, const char *list, int count) {
-    int n, i;
-
-    for (n = 0; n < count; n++) {
-        for (i = 0;; i++) {
-            if (to_upper_ascii(sp[p + i]) != to_upper_ascii(list[n * 3 + i]))
-                break;
-            if (i == 2)
-                return n;
-        }
-    }
-    return -1;
-}
-
-static bool string_get_month(const uint8_t *sp, int *pp, int *pval) {
-    int n;
-
-    n = find_abbrev(sp, *pp, month_names, 12);
-    if (n < 0)
-        return false;
-
-    *pval = n + 1;
-    *pp += 3;
-    return true;
-}
-
-/* parse toISOString format */
-static bool js_date_parse_isostring(const uint8_t *sp, int fields[9], bool *is_local) {
-    int sgn, i, p = 0;
-
-    /* initialize fields to the beginning of the Epoch */
-    for (i = 0; i < 9; i++) {
-        fields[i] = (i == 2);
-    }
-    *is_local = false;
-
-    /* year is either yyyy digits or [+-]yyyyyy */
-    sgn = sp[p];
-    if (sgn == '-' || sgn == '+') {
-        p++;
-        if (!string_get_digits(sp, &p, &fields[0], 6, 6))
-            return false;
-        if (sgn == '-') {
-            if (fields[0] == 0)
-                return false; // reject -000000
-            fields[0] = -fields[0];
-        }
-    } else {
-        if (!string_get_digits(sp, &p, &fields[0], 4, 4))
-            return false;
-    }
-    if (string_skip_char(sp, &p, '-')) {
-        if (!string_get_digits(sp, &p, &fields[1], 2, 2))  /* month */
-            return false;
-        if (fields[1] < 1)
-            return false;
-        fields[1] -= 1;
-        if (string_skip_char(sp, &p, '-')) {
-            if (!string_get_digits(sp, &p, &fields[2], 2, 2))  /* day */
-                return false;
-            if (fields[2] < 1)
-                return false;
-        }
-    }
-    if (string_skip_char(sp, &p, 'T')) {
-        *is_local = true;
-        if (!string_get_digits(sp, &p, &fields[3], 2, 2)  /* hour */
-        ||  !string_skip_char(sp, &p, ':')
-        ||  !string_get_digits(sp, &p, &fields[4], 2, 2)) {  /* minute */
-            fields[3] = 100;  // reject unconditionally
-            return true;
-        }
-        if (string_skip_char(sp, &p, ':')) {
-            if (!string_get_digits(sp, &p, &fields[5], 2, 2))  /* second */
-                return false;
-            string_get_milliseconds(sp, &p, &fields[6]);
-        }
-    }
-    /* parse the time zone offset if present: [+-]HH:mm or [+-]HHmm */
-    if (sp[p]) {
-        *is_local = false;
-        if (!string_get_tzoffset(sp, &p, &fields[8], true))
-            return false;
-    }
-    /* error if extraneous characters */
-    return sp[p] == '\0';
-}
-
-static struct {
-    char name[6];
-    int16_t offset;
-} const js_tzabbr[] = {
-    { "GMT",   0 },         // Greenwich Mean Time
-    { "UTC",   0 },         // Coordinated Universal Time
-    { "UT",    0 },         // Universal Time
-    { "Z",     0 },         // Zulu Time
-    { "EDT",  -4 * 60 },    // Eastern Daylight Time
-    { "EST",  -5 * 60 },    // Eastern Standard Time
-    { "CDT",  -5 * 60 },    // Central Daylight Time
-    { "CST",  -6 * 60 },    // Central Standard Time
-    { "MDT",  -6 * 60 },    // Mountain Daylight Time
-    { "MST",  -7 * 60 },    // Mountain Standard Time
-    { "PDT",  -7 * 60 },    // Pacific Daylight Time
-    { "PST",  -8 * 60 },    // Pacific Standard Time
-    { "WET",  +0 * 60 },    // Western European Time
-    { "WEST", +1 * 60 },    // Western European Summer Time
-    { "CET",  +1 * 60 },    // Central European Time
-    { "CEST", +2 * 60 },    // Central European Summer Time
-    { "EET",  +2 * 60 },    // Eastern European Time
-    { "EEST", +3 * 60 },    // Eastern European Summer Time
-};
-
-static bool string_get_tzabbr(const uint8_t *sp, int *pp, int *offset) {
-    size_t i;
-
-    for (i = 0; i < countof(js_tzabbr); i++) {
-        if (string_match(sp, pp, js_tzabbr[i].name)) {
-            *offset = js_tzabbr[i].offset;
-            return true;
-        }
-    }
-    return false;
-}
-
-/* parse toString, toUTCString and other formats */
-static bool js_date_parse_otherstring(const uint8_t *sp,
-                                      int fields[minimum_length(9)],
-                                      bool *is_local) {
-    int c, i, val, p = 0, p_start;
-    int num[3];
-    bool has_year = false;
-    bool has_mon = false;
-    bool has_time = false;
-    int num_index = 0;
-
-    /* initialize fields to the beginning of 2001-01-01 */
-    fields[0] = 2001;
-    fields[1] = 1;
-    fields[2] = 1;
-    for (i = 3; i < 9; i++) {
-        fields[i] = 0;
-    }
-    *is_local = true;
-
-    while (string_skip_spaces(sp, &p)) {
-        p_start = p;
-        if ((c = sp[p]) == '+' || c == '-') {
-            if (has_time && string_get_tzoffset(sp, &p, &fields[8], false)) {
-                *is_local = false;
-            } else {
-                p++;
-                if (string_get_digits(sp, &p, &val, 1, 0)) {
-                    if (c == '-') {
-                        if (val == 0)
-                            return false;
-                        val = -val;
-                    }
-                    fields[0] = val;
-                    has_year = true;
-                }
-            }
-        } else
-        if (string_get_digits(sp, &p, &val, 1, 0)) {
-            if (string_skip_char(sp, &p, ':')) {
-                /* time part */
-                fields[3] = val;
-                if (!string_get_digits(sp, &p, &fields[4], 1, 2))
-                    return false;
-                if (string_skip_char(sp, &p, ':')) {
-                    if (!string_get_digits(sp, &p, &fields[5], 1, 2))
-                        return false;
-                    string_get_milliseconds(sp, &p, &fields[6]);
-                } else
-                if (sp[p] != '\0' && sp[p] != ' ')
-                    return false;
-                has_time = true;
-            } else {
-                if (p - p_start > 2) {
-                    fields[0] = val;
-                    has_year = true;
-                } else
-                if (val < 1 || val > 31) {
-                    fields[0] = val + (val < 100) * 1900 + (val < 50) * 100;
-                    has_year = true;
-                } else {
-                    if (num_index == 3)
-                        return false;
-                    num[num_index++] = val;
-                }
-            }
-        } else
-        if (string_get_month(sp, &p, &fields[1])) {
-            has_mon = true;
-            string_skip_until(sp, &p, "0123456789 -/(");
-        } else
-        if (has_time && string_match(sp, &p, "PM")) {
-            /* hours greater than 12 will be incremented and
-               rejected by the range check in js_Date_parse */
-            /* 00:00 PM will be silently converted as 12:00 */
-            if (fields[3] != 12)
-                fields[3] += 12;
-            continue;
-        } else
-        if (has_time && string_match(sp, &p, "AM")) {
-            /* 00:00 AM will be silently accepted */
-            if (fields[3] > 12)
-                return false;
-            if (fields[3] == 12)
-                fields[3] -= 12;
-            continue;
-        } else
-        if (string_get_tzabbr(sp, &p, &fields[8])) {
-            *is_local = false;
-            continue;
-        } else
-        if (c == '(') {  /* skip parenthesized phrase */
-            int level = 0;
-            while ((c = sp[p]) != '\0') {
-                p++;
-                level += (c == '(');
-                level -= (c == ')');
-                if (!level)
-                    break;
-            }
-            if (level > 0)
-                return false;
-        } else
-        if (c == ')') {
-            return false;
-        } else {
-            if (has_year + has_mon + has_time + num_index)
-                return false;
-            /* skip a word */
-            string_skip_until(sp, &p, " -/(");
-        }
-        string_skip_separators(sp, &p);
-    }
-    if (num_index + has_year + has_mon > 3)
-        return false;
-
-    switch (num_index) {
-    case 0:
-        if (!has_year)
-            return false;
-        break;
-    case 1:
-        if (has_mon)
-            fields[2] = num[0];
-        else
-            fields[1] = num[0];
-        break;
-    case 2:
-        if (has_year) {
-            fields[1] = num[0];
-            fields[2] = num[1];
-        } else
-        if (has_mon) {
-            fields[0] = num[1] + (num[1] < 100) * 1900 + (num[1] < 50) * 100;
-            fields[2] = num[0];
-        } else {
-            fields[1] = num[0];
-            fields[2] = num[1];
-        }
-        break;
-    case 3:
-        fields[0] = num[2] + (num[2] < 100) * 1900 + (num[2] < 50) * 100;
-        fields[1] = num[0];
-        fields[2] = num[1];
-        break;
-    default:
-        return false;
-    }
-    if (fields[1] < 1 || fields[2] < 1)
-        return false;
-    fields[1] -= 1;
-    return true;
-}
+#include "v8-date.h"
 
 static JSValue js_Date_parse(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv)
 {
-    JSValue s, rv;
-    int fields[9];
-    double fields1[9];
-    double d;
-    int i, c;
-    JSString *sp;
-    uint8_t buf[128];
-    bool is_local;
-
-    rv = JS_NAN;
+    JSValue s;
+    double fields[7], d = NAN;
+    int is_local;
 
     s = JS_ToString(ctx, argv[0]);
     if (JS_IsException(s))
         return JS_EXCEPTION;
-
-    sp = JS_VALUE_GET_STRING(s);
-    /* convert the string as a byte array */
-    for (i = 0; i < sp->len && i < (int)countof(buf) - 1; i++) {
-        c = string_get(sp, i);
-        /* match V8 behaviour: treat Unicode space characters as regular spaces
-           in legacy dates, but not U+2028 and U+2029 (line terminators). */
-        if (c != 0x2028 && c != 0x2029 && lre_is_space(c))
-            c = ' ';
-        else if (c > 255)
-            c = (c == 0x2212) ? '-' : 'x';
-        buf[i] = c;
-    }
-    buf[i] = '\0';
-    if (js_date_parse_isostring(buf, fields, &is_local)
-    ||  js_date_parse_otherstring(buf, fields, &is_local)) {
-        static int const field_max[6] = { 0, 11, 31, 24, 59, 59 };
-        bool valid = true;
-        /* check field maximum values */
-        for (i = 1; i < 6; i++) {
-            if (fields[i] > field_max[i])
-                valid = false;
-        }
-        /* special case 24:00:00.000 */
-        if (fields[3] == 24 && (fields[4] | fields[5] | fields[6]))
-            valid = false;
-        if (valid) {
-            for(i = 0; i < 7; i++)
-                fields1[i] = fields[i];
-            d = set_date_fields(fields1, is_local) - fields[8] * 60000;
-            rv = js_float64(d);
-        }
-    }
+    if (vd_parse(JS_VALUE_GET_STRING(s), fields, &is_local))
+        d = set_date_fields(fields, is_local);
     JS_FreeValue(ctx, s);
-    return rv;
+    return js_float64(d);
 }
 
 static JSValue js_Date_now(JSContext *ctx, JSValueConst this_val,
@@ -67259,6 +66770,8 @@ bool JS_IsSameValueZero(JSContext *ctx, JSValueConst op1, JSValueConst op2)
 typedef struct JSWeakRefData {
     JSValueConst target;
     JSValue obj;
+    uint32_t kept_epoch; /* 'target' is in kept_objects if it is the runtime's;
+                            0: a reference of the browser, which keeps nothing */
 } JSWeakRefData;
 
 static JSWeakRefData js_weakref_sentinel;
@@ -67315,7 +66828,44 @@ static JSValue js_weakref_constructor(JSContext *ctx, JSValueConst new_target,
     insert_weakref_record(arg, wr);
 
     JS_SetOpaqueInternal(obj, wrd);
+    /* (any other epoch but this one) */
+    wrd->kept_epoch = lumen_called_by_platform(ctx) ? 0 : ctx->rt->kept_epoch ^ 0x80000000;
+    if (js_keep_during_job(ctx, wrd)) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
     return obj;
+}
+
+static int js_keep_during_job(JSContext *ctx, JSWeakRefData *wrd)
+{
+    JSRuntime *rt = ctx->rt;
+    if (wrd->kept_epoch == 0 || wrd->kept_epoch == rt->kept_epoch)
+        return 0;
+    if (js_resize_array(ctx, (void **)&rt->kept_objects, sizeof(rt->kept_objects[0]),
+                        &rt->kept_size, rt->kept_count + 1))
+        return -1;
+    rt->kept_objects[rt->kept_count++] = js_dup(wrd->target);
+    wrd->kept_epoch = rt->kept_epoch;
+    return 0;
+}
+
+/* ClearKeptObjects, once the jobs are done */
+static void js_clear_kept_objects(JSRuntime *rt)
+{
+    JSValue *tab = rt->kept_objects;
+    int i, n = rt->kept_count;
+
+    if (!tab || rt->current_stack_frame)
+        return;
+    rt->kept_objects = NULL;
+    rt->kept_count = rt->kept_size = 0;
+    rt->kept_epoch = (rt->kept_epoch + 1) & 0x7fffffff;
+    if (rt->kept_epoch == 0)
+        rt->kept_epoch = 1;
+    for (i = 0; i < n; i++)
+        JS_FreeValueRT(rt, tab[i]);
+    js_free_rt(rt, tab);
 }
 
 static JSValue js_weakref_deref(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
@@ -67325,6 +66875,8 @@ static JSValue js_weakref_deref(JSContext *ctx, JSValueConst this_val, int argc,
         return JS_EXCEPTION;
     if (wrd == &js_weakref_sentinel)
         return JS_UNDEFINED;
+    if (js_keep_during_job(ctx, wrd))
+        return JS_EXCEPTION;
     return js_dup(wrd->target);
 }
 
@@ -67963,17 +67515,6 @@ static void js_domexception_mark(JSRuntime *rt, JSValueConst val,
     }
 }
 
-/* whether the innermost bytecode is the browser's, or there is none */
-static bool lumen_platform_calls(JSContext *ctx)
-{
-    JSStackFrame *sf;
-    JSFunctionBytecode *b;
-    for (sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame)
-        if ((b = JS_GetFunctionBytecode(sf->cur_func)))
-            return b->is_platform;
-    return true;
-}
-
 static JSValue js_domexception_constructor0(JSContext *ctx, JSValueConst new_target,
                                             int argc, JSValueConst *argv,
                                             int backtrace_flags)
@@ -68005,7 +67546,7 @@ static JSValue js_domexception_constructor0(JSContext *ctx, JSValueConst new_tar
     JS_SetOpaqueInternal(obj, s);
     /* Lumen patch: as in V8, only the exceptions the browser makes have a
        stack */
-    if (lumen_platform_calls(ctx) &&
+    if (lumen_called_by_platform(ctx) &&
         js_define_stack(ctx, obj) == 0 &&
         JS_DefinePropertyValue(ctx, obj, ctx->rt->stack_atom, JS_UNDEFINED, JS_PROP_WRITABLE) >= 0)
         build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, backtrace_flags);

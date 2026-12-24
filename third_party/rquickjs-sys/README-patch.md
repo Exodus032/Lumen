@@ -2,10 +2,14 @@
 
 Vendored from the crates.io package (upstream commit `65683b3`, rquickjs
 `0.15.0`) and wired through `[patch.crates-io]` in the root `Cargo.toml`.
-Only `quickjs/quickjs.c` differs, plus two lines in `build.rs`: a
-`rerun-if-changed` for it (the build script otherwise reruns only on
-environment changes, so edits to the C source were not rebuilt) and
-`-mno-red-zone` on Windows (see "Interpreter speed").
+Changed: `quickjs/quickjs.c`, the messages of `quickjs/libregexp.c`, and
+`build.rs`, which reruns when `quickjs/` changes, compiles the added files and
+passes `-mno-red-zone` on Windows (see "Interpreter speed"). Added in
+`quickjs/`: `callsite.h`, `v8-date.h`, `v8-math.c/.h`, `llvm-atan2.c` and
+`core-math/`; their licences are in the files.
+
+Do not add atoms to `quickjs-atom.h` or change opcodes: the bytecode in
+`builtin-*.h` and Lumen's code cache number them.
 
 ## Async module evaluation: hanging `import()` of an async cycle
 
@@ -65,15 +69,6 @@ hook `(ctx-free) ms -> (offset minutes, long name)` set with
 `get_date_string()` for the ` (Name)` suffix; Lumen installs one backed by
 ICU's `ucal_*` (`crates/script/src/intl.rs::install_time_zone_hook`).
 
-## V8's RangeError messages
-
-`toFixed`/`toExponential`/`toPrecision` ("invalid number of digits"),
-`String.prototype.repeat` ("invalid repeat count") and `BigInt(1.5)`
-("cannot convert to BigInt: not an integer") now throw V8's texts
-(`toFixed() digits argument must be between 0 and 100`,
-`Invalid count value: -1`, `The number 1.5 cannot be converted to a BigInt
-because it is not an integer`); fingerprinting scripts compare them.
-
 ## Proxies print unnamed in `Function.prototype.toString`
 
 `js_function_toString()` read `name` through a callable proxy's `get` trap
@@ -82,35 +77,72 @@ without touching the proxy. Fix: empty name for `JS_CLASS_PROXY`, except a
 proxy around `Function.prototype.toString` itself (Lumen's
 toString-masking proxy), which keeps `toString`.
 
-## `Math` through the `libm` crate, V8's `Math.hypot`
+## `Math` and `Number.prototype.toString(radix)` as V8
 
-The Math functions called the C runtime's libm; mingw's x87 `sin`/`cos`
-reduce large arguments wrongly (`Math.sin(1e10)` was off in the 11th digit,
-`Math.sin(-1e300)` entirely) and other functions differ from V8 in the last
-bit. Fix: `js_math_*` call `lumen_libm_*` (defined in `src/lib.rs` on the
-`libm` crate, FreeBSD msun = fdlibm like V8's ieee754, with V8's
-`exp(1) == Math.E` special case), and `Math.hypot` uses V8's algorithm
-(scale by the largest magnitude, compensated sum; any infinity wins over
-NaN). Pinned by `crates/script/tests/script.rs::math_matches_v8`.
+V8 uses LLVM's libc and fdlibm; the C runtime's results differ in the last
+bits. `v8-math.c` has V8's fdlibm functions, `llvm-atan2.c` LLVM's `atan2`
+(whose underflow gave `0` for `-0` before), and `core-math/` the correctly
+rounded functions of CORE-MATH (MIT). `pow` is CORE-MATH's: V8's comes from the
+C runtime and differs in the last digit for about 1 of 2,700 arguments.
+`Math.hypot` is V8's algorithm. `js_double_to_radix()` prints fractions with
+V8's digits. Pinned by `crates/script/tests/script.rs::math_matches_v8` and
+`engine_semantics.rs::language_matches_v8`.
 
-## V8's stack frames in `Error.stack`
+## `stack`, its frames and positions as V8
 
-QuickJS printed every frame as `at name (file:line:col)` with
-`<anonymous>`/`<eval>` names, native frames as `at map (native)`, a
-trailing newline, and the browser's own JavaScript (`lumen:prelude`,
-`lumen:win`, …) under page callbacks: an event listener's stack showed
-`invoke`/`dispatch`/`dispatchEvent` frames of the platform, which Chrome
-implements in C++. Challenge scripts (Cloudflare Turnstile) read stacks.
-Fix: frames remember their receiver (`JSStackFrame.this_obj`, not owned);
-`build_backtrace()` hides `lumen:` frames, `Function.prototype.call`/
-`apply`, `Reflect.apply` and built-ins not called by page code, and prints
-V8's forms: `Type.name (loc)` for method calls (V8's constructor-name
-rules: the constructor's name unless `Object`, else `Symbol.toStringTag`,
-read without running code), `new Name (loc)`, `name (loc)`, bare `loc` for
-anonymous top-level code, `Type.name (<anonymous>)` for built-ins; frames
-are joined without a trailing newline. `Error.prepareStackTrace` gets the
-same visible frames. `LUMEN_JS_PLATFORM_FRAMES=1` keeps the hidden frames
-for debugging. Pinned by `crates/script/tests/script.rs::error_stacks_have_v8_frames`.
+`stack` is an own accessor of each error (V8's getter and setter pair).
+`build_backtrace()` only collects frames (`JSStackTrace`); the text, and
+`Error.prepareStackTrace` with its CallSite objects, are made when `stack` is
+first read, and the CallSite class with the first call site. Reads by `lumen:`
+files run nothing of the page. `Error.captureStackTrace` and
+`Error.stackTraceLimit` work as in V8, async frames follow the awaiting
+functions, and code from `eval` names where it was called.
+
+Frames remember their receiver (`JSStackFrame.this_obj`, not owned). Frames of
+`lumen:` files, `call`/`apply` and built-ins not called by page code are left
+out; `LUMEN_JS_PLATFORM_FRAMES=1` keeps them for debugging. A function that
+does not fit on the stack is the first frame.
+
+Positions are V8's: columns count UTF-16 units and name the operator, property
+or call an error is about. Functions without a name get the one of what they
+are assigned to (`o.a = function () {}` is `o.a`), as V8 infers it; `name` does
+not show it. Neither is done for `lumen:` files, which keeps their bytecode
+small. `col_num` of a function stays in bytes (`fnsource.rs` needs it). Pinned
+by `script.rs::error_stacks_have_v8_frames` and
+`engine_semantics.rs::language_matches_v8`.
+
+## V8's error messages
+
+`js_throw_msg()` formats V8's texts. The expression in
+`a.b.c is not a function` is rebuilt from the bytecode before the call
+(`callsite.h`, V8's CallPrinter rules), since the source is not always kept.
+`(void 0)()` and `(a, b)()` compile to the same code as other expressions
+and print differently. Syntax errors, regular expressions and JSON have V8's
+texts too. Pinned by `engine_semantics.rs::language_matches_v8`.
+
+## Order of properties, `caller` and `arguments`
+
+`length`, `name` and `prototype` of functions and classes, and the members of
+built-ins, are defined in V8's order. `caller` and `arguments` are accessors of
+`Function.prototype`: `null` for sloppy functions, a `TypeError` for others.
+`Iterator.prototype.chunks()`/`windows()` and the `InternalError` global, which
+V8 does not have, are gone.
+
+## `Date.parse`
+
+`v8-date.h` is a port of V8's date parser (BSD), which decides what every
+format that ECMA-262 leaves open means.
+
+## `WeakRef` and the running job
+
+`new WeakRef()` and `deref()` keep the target until the job queue is empty
+(KeepDuringJob), so `new WeakRef({}).deref()` gives the object. References
+made by `lumen:` files keep nothing.
+
+## `for…in` over proxies
+
+The enumeration asks a proxy for `ownKeys` and `getPrototypeOf` first, and for
+`getOwnPropertyDescriptor` when the loop reaches the key, as V8 does.
 
 ## Muted errors
 
