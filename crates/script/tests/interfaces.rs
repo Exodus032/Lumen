@@ -540,6 +540,12 @@ fn members_show_when_an_object_is_inspected() {
            Object.defineProperty(HTMLElement.prototype, 'onclick', { ...d, set(f) { set++; d.set.call(this, f); } });\
            const b = document.createElement('button'); b.onclick = () => hit++; b.click();\
            return set === 1 && hit === 1 && typeof b.onclick === 'function'; })()",
+        "Object.getPrototypeOf(window) === Window.prototype && window.__proto__ === Window.prototype",
+        "Object.getOwnPropertyNames(window).includes('document') && Object.keys(window).length > 10 && Reflect.ownKeys(window).length > 10",
+        "Object.getOwnPropertyDescriptors(window).document && Object.entries(window) && Object.assign({}, window)",
+        "Object.defineProperty(window, 'zz', { value: 1 }) && Object.defineProperties(window, { yy: { value: 1 } }).yy === 1",
+        "window.propertyIsEnumerable('zz') === false && !Object.hasOwn(window, Symbol.iterator) && window.__lookupGetter__('zz') === undefined",
+        "[HTMLElement, Element, Node, Document, SVGElement].every(C => Object.getOwnPropertyNames(C.prototype).length > 10 && Object.getPrototypeOf(C.prototype))",
         // What script defines first stays.
         "(Object.defineProperty(document.body.__proto__.__proto__, 'click', { value: 7 }), document.body.style.color, document.body.click === 7)",
         // Without the member, nothing appears.

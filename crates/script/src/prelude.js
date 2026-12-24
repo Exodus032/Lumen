@@ -1789,7 +1789,7 @@ N.lateOwnHook((o, k) => {
   // (A page's replacement of a builtin that a chunk uses.)
   if (loading) return true;
   if (o === G) {
-    const chunk = k !== undefined && N.lazyOf(k);
+    const chunk = typeof k === 'string' && N.lazyOf(k);
     if (chunk) loadChunk(chunk);
     return true;
   }
