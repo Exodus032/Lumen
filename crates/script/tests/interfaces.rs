@@ -529,6 +529,17 @@ fn members_show_when_an_object_is_inspected() {
         "Object.getPrototypeOf(document.createElement('p').__proto__) === HTMLElement.prototype",
         "document.createElement('input').__proto__.__proto__.__proto__ === Element.prototype",
         "Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf(document.body))) === Element.prototype",
+        "typeof Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'onerror').set === 'function'",
+        "Object.getOwnPropertyNames(SVGElement.prototype).includes('onclick')",
+        "document.__proto__.__proto__.hasOwnProperty('onreadystatechange') || Document.prototype.hasOwnProperty('onreadystatechange')",
+        "Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'onreadystatechange').get",
+        "Object.getOwnPropertyDescriptor(XMLHttpRequestEventTarget.prototype, 'onload').get",
+        "!HTMLElement.prototype.hasOwnProperty('onhashchange') && !Element.prototype.hasOwnProperty('onclick')",
+        // A wrapped handler attribute, as ad and monitoring scripts do it.
+        "(() => { const d = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'onclick'); let set = 0, hit = 0;\
+           Object.defineProperty(HTMLElement.prototype, 'onclick', { ...d, set(f) { set++; d.set.call(this, f); } });\
+           const b = document.createElement('button'); b.onclick = () => hit++; b.click();\
+           return set === 1 && hit === 1 && typeof b.onclick === 'function'; })()",
         // What script defines first stays.
         "(Object.defineProperty(document.body.__proto__.__proto__, 'click', { value: 7 }), document.body.style.color, document.body.click === 7)",
         // Without the member, nothing appears.

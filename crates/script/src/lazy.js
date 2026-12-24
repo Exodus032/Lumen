@@ -46,6 +46,7 @@ class AbortSignal extends EventTarget {
     return s;
   }
 }
+I.lateHandlers(AbortSignal, type => type === 'abort');
 function newSignal() {
   const s = Object.create(AbortSignal.prototype);
   s[KEY] = { aborted: false, reason: undefined };
@@ -137,6 +138,7 @@ class FileReader extends EventTarget {
   get error() { return this[KEY].error; }
   abort() { this[KEY].state = 2; }
 }
+I.lateHandlers(FileReader, type => ' loadstart progress abort error load loadend '.includes(` ${type} `));
 for (const [m, conv] of [['readAsText', b => N.utf8Decode(toLatin1(b[KEY].bytes), false, false)], ['readAsDataURL', dataUrlOf], ['readAsArrayBuffer', b => b[KEY].bytes.slice().buffer], ['readAsBinaryString', b => toLatin1(b[KEY].bytes)]]) {
   FileReader.prototype[m] = function (blob) {
     const k = this[KEY];
@@ -586,6 +588,7 @@ I.fetchFont = url => new Promise((resolve, reject) => {
 // --- XMLHttpRequest ---------------------------------------------------------
 class XMLHttpRequestEventTarget extends EventTarget {}
 class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {}
+I.lateHandlers(XMLHttpRequestEventTarget, type => ' loadstart progress abort error load timeout loadend '.includes(` ${type} `));
 // The document of an XML response, or of an HTML one asked for with
 // `responseType = 'document'`; null for other types and broken markup.
 function responseDocument(k) {
@@ -709,6 +712,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     }
   }
 }
+I.lateHandlers(XMLHttpRequest, type => type === 'readystatechange');
 for (const [n, v] of Object.entries(XHR_STATES)) { XMLHttpRequest[n] = v; XMLHttpRequest.prototype[n] = v; }
 function abortPending(x) {
   const k = x[KEY];

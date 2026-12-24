@@ -262,5 +262,7 @@ I.esFatal = id => {
   k.state = ES_CLOSED;
   dispatch(es, new Event('error'));
 };
+I.lateHandlers(WebSocket, type => ' open message error close '.includes(` ${type} `));
+I.lateHandlers(EventSource, type => ' open message error '.includes(` ${type} `));
 ({ WebSocket, EventSource, CloseEvent });
 }

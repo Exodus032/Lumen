@@ -612,8 +612,12 @@ class EventTarget {
 
 // Event handler content/IDL attributes (`onclick`, `window.onload`, …).
 // Space-delimited name lists (cheaper than Sets of strings).
-const HANDLER_EVENTS = ' abort beforetoggle command emptied gotpointercapture lostpointercapture selectstart transitionrun transitionstart webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend afterprint animationend animationiteration animationstart auxclick beforeinput beforeprint beforeunload blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange ended error focus focusin focusout formdata fullscreenchange fullscreenerror hashchange input invalid keydown keypress keyup languagechange load loadeddata loadedmetadata loadend loadstart message messageerror mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup offline online open pagehide pageshow paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup popstate progress ratechange readystatechange rejectionhandled reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange slotchange stalled storage submit suspend timeout timeupdate toggle transitionend unhandledrejection unload visibilitychange volumechange waiting webkitfullscreenchange webkitfullscreenerror wheel ';
+const HANDLER_EVENTS = ' animationcancel beforematch contentvisibilityautostatechange contextlost contextrestored cuechange mousewheel pointerrawupdate scrollsnapchange scrollsnapchanging transitioncancel abort beforetoggle command emptied gotpointercapture lostpointercapture selectstart transitionrun transitionstart webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend afterprint animationend animationiteration animationstart auxclick beforeinput beforeprint beforeunload blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange ended error focus focusin focusout formdata fullscreenchange fullscreenerror hashchange input invalid keydown keypress keyup languagechange load loadeddata loadedmetadata loadend loadstart message messageerror mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup offline online open pagehide pageshow paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup popstate progress ratechange readystatechange rejectionhandled reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange slotchange stalled storage submit suspend timeout timeupdate toggle transitionend unhandledrejection unload visibilitychange volumechange waiting webkitfullscreenchange webkitfullscreenerror wheel ';
 const WINDOW_REFLECTED = ' afterprint beforeprint beforeunload blur error focus hashchange languagechange load message messageerror offline online pagehide pageshow popstate rejectionhandled resize scroll storage unhandledrejection unload ';
+// Those that are no attributes of elements; `Document` and `Element` have a
+// few of their own.
+const NOT_OF_ELEMENTS = ' afterprint beforeprint beforeunload focusin focusout fullscreenchange fullscreenerror hashchange languagechange loadend message messageerror offline online open pagehide pageshow popstate readystatechange rejectionhandled storage timeout unhandledrejection unload visibilitychange webkitfullscreenchange webkitfullscreenerror ';
+const FULLSCREEN_EVENTS = ' fullscreenchange fullscreenerror webkitfullscreenchange webkitfullscreenerror ';
 const windowReflected = type => WINDOW_REFLECTED.includes(' ' + type + ' ');
 // The old names a trusted event reaches listeners by that have none for the
 // real one: `webkitAnimationEnd` & co.
@@ -1769,7 +1773,18 @@ const loaded = { __proto__: null };
 // tells before script inspects an object marked here.
 // (A list without arrays: the page may have replaced their methods.)
 let lateOwns = null, loading = 0;
-function lateOwn(object, chunk) { lateOwns = { object, chunk, next: lateOwns }; N.markLateOwn(object, true); }
+function lateOwn(object, chunk, types) { lateOwns = { object, chunk, types, next: lateOwns }; N.markLateOwn(object, true); }
+// `on<type>` attributes work through `handlerProxy`; script that inspects
+// the interface they belong to finds them there (`types`: a function).
+const lateHandlers = I.lateHandlers = (C, types) => lateOwn(C.prototype, null, types);
+function defineHandlers(o, types, k) {
+  const define = type => { if (!Object.hasOwn(o, 'on' + type)) { loadChunk('win'); Object.defineProperty(o, 'on' + type, I.onDesc(type)); } };
+  loading++;
+  try {
+    if (k === undefined) { for (const type of HANDLER_EVENTS.split(' ')) if (type && types(type)) define(type); }
+    else if (k.startsWith('on') && HANDLER_EVENTS.includes(` ${k.slice(2)} `) && types(k.slice(2))) define(k.slice(2));
+  } finally { loading--; }
+}
 N.lateOwnHook((o, k) => {
   // (A page's replacement of a builtin that a chunk uses.)
   if (loading) return true;
@@ -1779,7 +1794,7 @@ N.lateOwnHook((o, k) => {
     return true;
   }
   let found = false;
-  for (let e = lateOwns; e; e = e.next) if (e.object === o) { found = true; loadChunk(e.chunk); }
+  for (let e = lateOwns; e; e = e.next) if (e.object === o) { found = true; if (e.chunk) loadChunk(e.chunk); else if (k !== null) defineHandlers(o, e.types, k); }
   return found;
 });
 function loadChunk(name) {
@@ -1803,7 +1818,7 @@ function defineChunk(name) {
   const all = lateOwns;
   lateOwns = null;
   for (let e = all; e; e = e.next) if (e.chunk === name) N.markLateOwn(e.object, false);
-  for (let e = all; e; e = e.next) if (e.chunk !== name) lateOwn(e.object, e.chunk);
+  for (let e = all; e; e = e.next) if (e.chunk !== name) lateOwn(e.object, e.chunk, e.types);
   for (const [upper, lower, chunk, layer] of layers) if (chunk === name && Object.getPrototypeOf(upper) === layer) Object.setPrototypeOf(upper, lower);
   if (name !== 'util') { loadChunk('util'); I.fixShapes(); }
 }
@@ -1882,6 +1897,12 @@ lazyLayer(Node.prototype, 'dom');
 lazyLayer(SVGElement.prototype, 'svg');
 for (const C of [Node, Element, HTMLElement, SVGElement, Document, DocumentFragment, CharacterData, Text]) lateOwn(C.prototype, 'dom');
 lateOwn(SVGElement.prototype, 'svg');
+{
+  const ofElements = type => !NOT_OF_ELEMENTS.includes(` ${type} `);
+  for (const C of [HTMLElement, SVGElement, MathMLElement]) lateHandlers(C, ofElements);
+  lateHandlers(Element, type => FULLSCREEN_EVENTS.includes(` ${type} `));
+  lateHandlers(Document, type => ofElements(type) || FULLSCREEN_EVENTS.includes(` ${type} `) || type === 'readystatechange' || type === 'visibilitychange');
+}
 N.markLateOwn(G, true);
 Object.assign(I, {
   assign: Object.assign, addTimer, clearTimer,

@@ -19019,7 +19019,8 @@ static bool lumen_called_by_platform(JSContext *ctx)
 
 /* Lumen patch: objects whose own properties are defined when needed. Lookups
    that miss reach a proxy further up the prototype chain; reflection on the
-   object itself asks its realm's hook `(object, name or undefined)`, which
+   object itself asks its realm's hook `(object, name, undefined for all or
+   null for its prototype)`, which
    defines them and returns true (false: not an object of that realm). */
 JS_EXTERN void JS_SetLateOwnHook(JSContext *ctx, JSValueConst hook);
 void JS_SetLateOwnHook(JSContext *ctx, JSValueConst hook)
@@ -19035,7 +19036,7 @@ void JS_MarkLateOwn(JSValueConst obj, bool late)
 }
 
 static no_inline int lumen_ask_late_own(JSContext *ctx, JSObject *p, JSAtom prop,
-                                        bool any_caller)
+                                        int proto)
 {
     JSValue key = JS_UNDEFINED, ret;
     JSValueConst args[2];
@@ -19048,8 +19049,11 @@ static no_inline int lumen_ask_late_own(JSContext *ctx, JSObject *p, JSAtom prop
             find_own_property1(p, prop))
             return 0;
     }
-    if (!any_caller && lumen_called_by_platform(ctx))
+    /* (Script's `x.__proto__` arrives through the proxy's trap: 2.) */
+    if (proto < 2 && lumen_called_by_platform(ctx))
         return 0;
+    if (proto)
+        key = JS_NULL;
     if (prop != JS_ATOM_NULL) {
         key = JS_AtomToString(ctx, prop);
         if (JS_IsException(key))
@@ -19093,7 +19097,7 @@ static force_inline int js_late_own(JSContext *ctx, JSValueConst obj, JSAtom pro
     if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT ||
         likely(!JS_VALUE_GET_OBJ(obj)->has_late_own))
         return 0;
-    return lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(obj), prop, false);
+    return lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(obj), prop, 0);
 }
 
 static JSContext *lumen_find_realm(JSRuntime *rt, int32_t id)
@@ -42783,7 +42787,9 @@ static JSValue js_object_getPrototypeOf(JSContext *ctx, JSValueConst this_val,
             JS_VALUE_GET_TAG(val) == JS_TAG_UNDEFINED)
             return JS_ThrowTypeErrorNotAnObject(ctx);
     }
-    if (js_late_own(ctx, val, JS_ATOM_NULL))
+    if (JS_VALUE_GET_TAG(val) == JS_TAG_OBJECT &&
+        unlikely(JS_VALUE_GET_OBJ(val)->has_late_own) &&
+        lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(val), JS_ATOM_NULL, 1))
         return JS_EXCEPTION;
     return JS_GetPrototype(ctx, val);
 }
@@ -43643,9 +43649,8 @@ static JSValue js_object_get___proto__(JSContext *ctx, JSValueConst this_val)
     val = JS_ToObject(ctx, this_val);
     if (JS_IsException(val))
         return val;
-    /* (Script's `x.__proto__` arrives through the proxy's trap.) */
     if (JS_VALUE_GET_OBJ(val)->has_late_own &&
-        lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(val), JS_ATOM_NULL, true))
+        lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(val), JS_ATOM_NULL, 2))
         ret = JS_EXCEPTION;
     else
         ret = JS_GetPrototype(ctx, val);
