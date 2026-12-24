@@ -17,8 +17,8 @@ use crate::matrix::Projective;
 use crate::media::{VideoMap, VideoSurfaceRef};
 use crate::planes::{Planes, transformable};
 use crate::style::{
-    BlendMode, ComputedStyle, ContainerSize, Display, Float, Overflow, PointerEvents, Position,
-    StyleMap, Visibility, transform_mat4,
+    BlendMode, ComputedStyle, ContainerSize, CornerRadius, Display, Float, Overflow, PointerEvents,
+    Position, StyleMap, Visibility, transform_mat4,
 };
 use crate::text::{FontKey, FontMetrics, TextSystem};
 
@@ -586,7 +586,7 @@ impl LayoutTree {
                     && !self
                         .painted_in(i, &clip.padding_box(), geometry)
                         .intersects(&shown);
-                route = ClipRoute::of(&clip.style);
+                route = route.above(&clip.style);
                 q = parent[i];
             }
             if hidden {
@@ -1035,7 +1035,10 @@ impl LayoutTree {
             return None;
         }
         let local = maps.local(i, point)?;
-        if !f.rect.contains(local) {
+        let round = !matches!(f.kind, FragmentKind::Text(_))
+            && f.style.border_radius != [CornerRadius::ZERO; 4];
+        if !f.rect.contains(local) || round && !rounded_rect_touches(f.rect, border_radii(f), local)
+        {
             return None;
         }
         if let Some(shape) = &f.style.clip_path
@@ -1067,7 +1070,7 @@ impl LayoutTree {
             // Beside a 3D box, not on it: nothing of it clips.
             let in_space = maps.planes.is_some_and(|p| p.scene_of(a).is_some());
             if in_space {
-                route = ClipRoute::of(&af.style);
+                route = route.above(&af.style);
                 a = parent[ai];
                 continue;
             }
@@ -1081,11 +1084,15 @@ impl LayoutTree {
                 af.style.clips_contents() || matches!(af.kind, FragmentKind::Control(..));
             if clips_children
                 && route.clips(&af.style)
-                && !af.padding_box().contains(ancestor_point)
+                && !rounded_rect_touches(
+                    af.padding_box(),
+                    inner_radii(border_radii(af), &af.border),
+                    ancestor_point,
+                )
             {
                 return None;
             }
-            route = ClipRoute::of(&af.style);
+            route = route.above(&af.style);
             a = parent[ai];
         }
         Some(local)
@@ -1756,7 +1763,7 @@ impl<'a> PaintOrder<'a> {
             return false;
         }
         let style = &self.frag(i).style;
-        let z = style.z_index.is_some();
+        let z = self.used_z_index(i).is_some();
         match style.position {
             Position::Fixed | Position::Sticky => return true,
             Position::Relative | Position::Absolute if z => return true,
@@ -1774,16 +1781,24 @@ impl<'a> PaintOrder<'a> {
         {
             return true;
         }
+        z && self.is_item(i)
+    }
+
+    fn parent_frag(&self, i: u32) -> Option<&'a Fragment> {
         let p = self.parent[i as usize];
-        z && p != NO_PARENT
-            && matches!(
-                self.frag(p).style.display,
-                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
-            )
+        (p != NO_PARENT).then(|| self.frag(p))
+    }
+
+    fn is_item(&self, i: u32) -> bool {
+        is_item(self.frag(i), self.parent_frag(i))
+    }
+
+    fn used_z_index(&self, i: u32) -> Option<i32> {
+        used_z_index(self.frag(i), self.parent_frag(i))
     }
 
     fn z_index(&self, i: u32) -> i32 {
-        self.frag(i).style.z_index.unwrap_or(0)
+        self.used_z_index(i).unwrap_or(0)
     }
 
     fn take_buffer(&mut self) -> Vec<u32> {
@@ -1944,7 +1959,8 @@ impl<'a> PaintOrder<'a> {
                     continue;
                 }
                 let style = &f.style;
-                let inline_level = style.display.is_inline_level();
+                let item = self.is_item(c);
+                let inline_level = item || style.display.is_inline_level();
                 // Decide the role, then (for flow boxes) recurse after the
                 // immutable borrow of the fragment ends.
                 let mut descend = false;
@@ -1967,7 +1983,7 @@ impl<'a> PaintOrder<'a> {
                         entries.push((c, ROLE_BLOCK));
                         ROLE_REPLACED_CONTENT
                     }
-                } else if inline_level && style.display != Display::Inline {
+                } else if item || inline_level && style.display != Display::Inline {
                     ROLE_ATOMIC
                 } else {
                     descend = true;
@@ -2017,6 +2033,95 @@ impl<'a> PaintOrder<'a> {
     }
 }
 
+/// Whether `parent` makes flex or grid items of its in-flow children. They
+/// paint one after the other like inline blocks, and take a `z-index`
+/// without being positioned.
+fn has_items(parent: &ComputedStyle) -> bool {
+    matches!(
+        parent.display,
+        Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+    )
+}
+
+/// Whether the child `f` of `parent` is a flex or grid item in the flow.
+pub fn is_item(f: &Fragment, parent: Option<&Fragment>) -> bool {
+    !matches!(f.kind, FragmentKind::Text(_))
+        && !matches!(f.style.position, Position::Absolute | Position::Fixed)
+        && parent.is_some_and(|p| has_items(&p.style))
+}
+
+/// The `z-index` that counts: of positioned boxes and flex or grid items.
+pub fn used_z_index(f: &Fragment, parent: Option<&Fragment>) -> Option<i32> {
+    let z = f.style.z_index?;
+    (f.style.position != Position::Static || is_item(f, parent)).then_some(z)
+}
+
+/// Used radii of `f`'s border box: `border-radius` resolved against the
+/// border box, then all radii scaled by one factor so that the radii along
+/// each side fit its length (CSS Backgrounds §5.5). A corner with a zero
+/// radius on either axis is square.
+pub fn border_radii(f: &Fragment) -> crate::display::CornerRadii {
+    let size = f.rect.size();
+    let mut r = f.style.border_radius.map(|c| {
+        let s = c.resolve(size);
+        if s.width > 0.0 && s.height > 0.0 && s.width.is_finite() && s.height.is_finite() {
+            s
+        } else {
+            Size::ZERO
+        }
+    });
+    let [tl, tr, br, bl] = r;
+    // In f64: `rounded-full` is `calc(infinity * 1px)` (f32::MAX), and two
+    // of those overflow an f32 sum.
+    let w = |s: Size| f64::from(s.width);
+    let h = |s: Size| f64::from(s.height);
+    let factor = [
+        (w(tl) + w(tr), size.width),
+        (w(bl) + w(br), size.width),
+        (h(tl) + h(bl), size.height),
+        (h(tr) + h(br), size.height),
+    ]
+    .iter()
+    .fold(1.0f64, |f, &(sum, len)| {
+        let len = f64::from(len.max(0.0));
+        if sum > len && sum > 0.0 {
+            f.min(len / sum)
+        } else {
+            f
+        }
+    });
+    if factor < 1.0 {
+        for s in &mut r {
+            *s = Size::new((w(*s) * factor) as f32, (h(*s) * factor) as f32);
+        }
+    }
+    crate::display::CornerRadii(r)
+}
+
+/// Radii of the curve `inset` inside an outer curve (padding edge: inset by
+/// the borders; content edge: by borders + padding). Corners whose radius
+/// shrinks to zero on either axis become square.
+pub fn inner_radii(
+    outer: crate::display::CornerRadii,
+    inset: &EdgeSizes,
+) -> crate::display::CornerRadii {
+    let [tl, tr, br, bl] = outer.0;
+    let sub = |s: Size, h: f32, v: f32| {
+        let (w, hh) = ((s.width - h).max(0.0), (s.height - v).max(0.0));
+        if w > 0.0 && hh > 0.0 {
+            Size::new(w, hh)
+        } else {
+            Size::ZERO
+        }
+    };
+    crate::display::CornerRadii([
+        sub(tl, inset.left, inset.top),
+        sub(tr, inset.right, inset.top),
+        sub(br, inset.right, inset.bottom),
+        sub(bl, inset.left, inset.bottom),
+    ])
+}
+
 /// Which clip chain a fragment's ancestors use (paint's `child_clip` /
 /// `abs_clip` / `fixed_clip`).
 #[derive(Clone, Copy)]
@@ -2036,6 +2141,15 @@ impl ClipRoute {
             Position::Fixed => ClipRoute::Fixed,
             Position::Absolute => ClipRoute::Absolute,
             _ => ClipRoute::Normal,
+        }
+    }
+
+    /// The route from the ancestor with `style` on: that ancestor's own, once
+    /// it is (or contains) the fragment's containing block.
+    fn above(self, style: &ComputedStyle) -> ClipRoute {
+        match self.clips(style) {
+            true => ClipRoute::of(style),
+            false => self,
         }
     }
 
@@ -2113,6 +2227,17 @@ fn clip_shape_contains(shape: &crate::style::ClipShape, p: Point) -> bool {
         ClipShape::Rounded(rect, radii) => rounded_rect_contains(*rect, *radii, p),
         ClipShape::Polygon(points) => polygon_contains(points, p),
     }
+}
+
+/// Whether the pixel at `p` touches `rect` with these corners (a click is a
+/// pixel for Chrome, too).
+fn rounded_rect_touches(rect: Rect, radii: crate::display::CornerRadii, p: Point) -> bool {
+    let inward = |p: f32, middle: f32| if p < middle { (p + 1.0).min(middle) } else { p };
+    let q = Point::new(
+        inward(p.x, rect.x + rect.width / 2.0),
+        inward(p.y, rect.y + rect.height / 2.0),
+    );
+    rect.contains(p) && (radii.is_zero() || rounded_rect_contains(rect, radii, q))
 }
 
 /// `rect` with `border-radius`-like elliptical corners (a circle when the

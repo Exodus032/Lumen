@@ -467,6 +467,7 @@ fn plan<'t>(
                     let f = &tree.fragments[a as usize];
                     let atomic = b.is_positioned(a)
                         || f.style.float != Float::None
+                        || b.is_item(a)
                         || f.style.display.is_inline_level();
                     if b.is_stacking_context(a) || !atomic {
                         return None;
@@ -509,6 +510,7 @@ fn plan<'t>(
                     && !b.is_positioned(a)
                     && !b.is_stacking_context(a)
                     && f.style.float == Float::None
+                    && !b.is_item(a)
                     && !f.style.display.is_inline_level();
                 let deco = units.iter().find(|u| u.kind == UnitKind::Deco)?;
                 let content = units.iter().find(|u| u.kind == UnitKind::Content)?;

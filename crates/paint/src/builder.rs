@@ -88,7 +88,7 @@ use lumen_common::geom::{AxisTransform, EdgeSizes, Edges, Point, Rect, Size};
 use lumen_common::image::{DecodedImage, ImageRef};
 use lumen_common::layout::{
     Fragment, FragmentId, FragmentKind, GeometryTables, LayoutTree, PositionedGlyph, ScenePart,
-    TextFragment, Widget, plane_transform,
+    TextFragment, Widget, border_radii, inner_radii, is_item, plane_transform, used_z_index,
 };
 use lumen_common::matrix::Projective;
 use lumen_common::planes::Planes;
@@ -804,7 +804,7 @@ impl<'a> Builder<'a> {
             return false;
         }
         let style = &self.frag(i).style;
-        let z = style.z_index.is_some();
+        let z = self.used_z_index(i).is_some();
         match style.position {
             Position::Fixed | Position::Sticky => return true,
             Position::Relative | Position::Absolute if z => return true,
@@ -821,16 +821,24 @@ impl<'a> Builder<'a> {
         {
             return true;
         }
+        z && self.is_item(i)
+    }
+
+    fn parent_frag(&self, i: u32) -> Option<&'a Fragment> {
         let p = self.parent[i as usize];
-        z && p != NONE
-            && matches!(
-                self.frag(p).style.display,
-                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
-            )
+        (p != NONE).then(|| self.frag(p))
+    }
+
+    fn is_item(&self, i: u32) -> bool {
+        is_item(self.frag(i), self.parent_frag(i))
+    }
+
+    fn used_z_index(&self, i: u32) -> Option<i32> {
+        used_z_index(self.frag(i), self.parent_frag(i))
     }
 
     fn z_index(&self, i: u32) -> i32 {
-        self.frag(i).style.z_index.unwrap_or(0)
+        self.used_z_index(i).unwrap_or(0)
     }
 
     // --- painting order ---------------------------------------------------------
@@ -1049,7 +1057,8 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let style = &f.style;
-            let inline_level = style.display.is_inline_level();
+            let item = self.is_item(c);
+            let inline_level = item || style.display.is_inline_level();
             if style.float != Float::None {
                 entries.push((c, Role::Float));
             } else if matches!(f.kind, FragmentKind::Control(..)) {
@@ -1071,7 +1080,7 @@ impl<'a> Builder<'a> {
                     entries.push((c, Role::Block));
                     entries.push((c, Role::ReplacedContent));
                 }
-            } else if inline_level && style.display != Display::Inline {
+            } else if item || inline_level && style.display != Display::Inline {
                 entries.push((c, Role::Atomic));
             } else {
                 entries.push((
@@ -2930,69 +2939,6 @@ fn arrow_area(font_size: f32) -> f32 {
 
 fn clips_overflow(style: &ComputedStyle) -> bool {
     style.clips_contents()
-}
-
-/// Used radii of `f`'s border box: `border-radius` resolved against the
-/// border box, then all radii scaled by one factor so that the radii along
-/// each side fit its length (CSS Backgrounds §5.5). A corner with a zero
-/// radius on either axis is square.
-fn border_radii(f: &Fragment) -> CornerRadii {
-    let size = f.rect.size();
-    let mut r = f.style.border_radius.map(|c| {
-        let s = c.resolve(size);
-        if s.width > 0.0 && s.height > 0.0 && s.width.is_finite() && s.height.is_finite() {
-            s
-        } else {
-            Size::ZERO
-        }
-    });
-    let [tl, tr, br, bl] = r;
-    // In f64: `rounded-full` is `calc(infinity * 1px)` (f32::MAX), and two
-    // of those overflow an f32 sum.
-    let w = |s: Size| f64::from(s.width);
-    let h = |s: Size| f64::from(s.height);
-    let factor = [
-        (w(tl) + w(tr), size.width),
-        (w(bl) + w(br), size.width),
-        (h(tl) + h(bl), size.height),
-        (h(tr) + h(br), size.height),
-    ]
-    .iter()
-    .fold(1.0f64, |f, &(sum, len)| {
-        let len = f64::from(len.max(0.0));
-        if sum > len && sum > 0.0 {
-            f.min(len / sum)
-        } else {
-            f
-        }
-    });
-    if factor < 1.0 {
-        for s in &mut r {
-            *s = Size::new((w(*s) * factor) as f32, (h(*s) * factor) as f32);
-        }
-    }
-    CornerRadii(r)
-}
-
-/// Radii of the curve `inset` inside an outer curve (padding edge: inset by
-/// the borders; content edge: by borders + padding). Corners whose radius
-/// shrinks to zero on either axis become square.
-fn inner_radii(outer: CornerRadii, inset: &EdgeSizes) -> CornerRadii {
-    let [tl, tr, br, bl] = outer.0;
-    let sub = |s: Size, h: f32, v: f32| {
-        let (w, hh) = ((s.width - h).max(0.0), (s.height - v).max(0.0));
-        if w > 0.0 && hh > 0.0 {
-            Size::new(w, hh)
-        } else {
-            Size::ZERO
-        }
-    };
-    CornerRadii([
-        sub(tl, inset.left, inset.top),
-        sub(tr, inset.right, inset.top),
-        sub(br, inset.right, inset.bottom),
-        sub(bl, inset.left, inset.bottom),
-    ])
 }
 
 /// Text color printed without background graphics (Blink's
