@@ -1653,6 +1653,19 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             },
         )?,
     )?;
+    // Objects whose members load when inspected (`realm.rs`).
+    n.set(
+        "lateOwnHook",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, hook: Value<'js>| {
+            crate::realm::set_late_own_hook(&ctx, &hook)
+        })?,
+    )?;
+    n.set(
+        "markLateOwn",
+        Function::new(ctx.clone(), |object: Value<'js>, late: bool| {
+            crate::realm::mark_late_own(&object, late)
+        })?,
+    )?;
     // The chunk of a lazy global (eager: undeclared names ask it before any
     // other native runs).
     n.set(
@@ -4974,12 +4987,6 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     // realm's document adopts them (`realm.rs`; `realmHook` is eager).
     def!("markAdopted", |_sh, node: Value<'js>| {
         crate::realm::mark_adopted(&node)
-    });
-    def!("lateOwnHook", |_sh, ctx: Ctx<'js>, hook: Value<'js>| {
-        crate::realm::set_late_own_hook(&ctx, &hook)
-    });
-    def!("markLateOwn", |_sh, object: Value<'js>, late: bool| {
-        crate::realm::mark_late_own(&object, late)
     });
     def!("askRealm", |_sh,
                       ctx: Ctx<'js>,

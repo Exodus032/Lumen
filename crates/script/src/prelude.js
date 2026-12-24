@@ -1768,9 +1768,11 @@ const loaded = { __proto__: null };
 // Object.getPrototypeOf(script), 'src')`) passes the layers by: the engine
 // tells before script inspects an object marked here.
 // (A list without arrays: the page may have replaced their methods.)
-let lateOwns = null;
+let lateOwns = null, loading = 0;
 function lateOwn(object, chunk) { lateOwns = { object, chunk, next: lateOwns }; N.markLateOwn(object, true); }
 N.lateOwnHook((o, k) => {
+  // (A page's replacement of a builtin that a chunk uses.)
+  if (loading) return true;
   if (o === G) {
     const chunk = k !== undefined && N.lazyOf(k);
     if (chunk) loadChunk(chunk);
@@ -1783,6 +1785,10 @@ N.lateOwnHook((o, k) => {
 function loadChunk(name) {
   if (name in loaded) return;
   loaded[name] = true;
+  loading++;
+  try { defineChunk(name); } finally { loading--; }
+}
+function defineChunk(name) {
   const exports = N.chunk(name, I, N);
   // Chunks must never replace a global that already exists: the page may
   // have overridden a lazy API (keeping its own reference), or an earlier

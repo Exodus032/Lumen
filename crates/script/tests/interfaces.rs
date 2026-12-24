@@ -526,6 +526,9 @@ fn members_show_when_an_object_is_inspected() {
         "document.createElement('img').__lookupGetter__('alt')",
         "Object.getOwnPropertyDescriptor(window, 'fetch').writable",
         "window.hasOwnProperty('localStorage')",
+        "Object.getPrototypeOf(document.createElement('p').__proto__) === HTMLElement.prototype",
+        "document.createElement('input').__proto__.__proto__.__proto__ === Element.prototype",
+        "Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf(document.body))) === Element.prototype",
         // What script defines first stays.
         "(Object.defineProperty(document.body.__proto__.__proto__, 'click', { value: 7 }), document.body.style.color, document.body.click === 7)",
         // Without the member, nothing appears.
