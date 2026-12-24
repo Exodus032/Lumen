@@ -50,7 +50,7 @@ use lumen_common::style::{Clear, Direction};
 use lumen_common::style::{FontFamily, TextAlign};
 use lumen_common::text::{FontDescriptor, TextSystem};
 
-use crate::keyframes::Keyframe;
+use crate::keyframes::{ANIMATION_LONGHANDS, Keyframe, TRANSITION_LONGHANDS};
 use crate::motion::{Effect, End, MOp, Motion, MotionProp, MotionValue, transform_reach};
 
 use crate::customs::CustomMap;
@@ -3994,6 +3994,21 @@ type MotionLists = (Option<Arc<[AnimationRun]>>, Option<Arc<[TransitionItem]>>);
 /// Winning declaration per longhand.
 type Winners<'m> = [Option<Winner<'m>>; PROP_COUNT];
 
+/// Animation and transition longhands whose winner has `var()`: its value, or
+/// `None` when invalid.
+struct MotionValues(Vec<(Prop, Option<Value>)>);
+
+impl MotionValues {
+    fn set<'w>(&'w self, winners: &mut Winners<'w>) {
+        for (prop, value) in &self.0 {
+            let slot = &mut winners[*prop as usize];
+            *slot = slot
+                .zip(value.as_ref())
+                .map(|((_, origin, decl), value)| (value, origin, decl));
+        }
+    }
+}
+
 /// An animation of the element being styled.
 struct Playing {
     frames: Arc<[Keyframe]>,
@@ -4382,9 +4397,28 @@ impl<'b, 'a> Builder<'b, 'a> {
         Some(self.s.flow()).filter(|f| *f != Flow::default())
     }
 
+    /// The animation layer reads its lists off the winners: what those with
+    /// `var()` come to.
+    fn motion_values(&self, w: &Winners<'_>) -> MotionValues {
+        let mut cache = Vec::new();
+        let longhands = ANIMATION_LONGHANDS.iter().chain(&TRANSITION_LONGHANDS);
+        MotionValues(
+            longhands
+                .filter_map(|&prop| match w[prop as usize] {
+                    Some((Value::Unparsed(u), _, decl)) => {
+                        Some((prop, self.resolve_unparsed(decl.prop, u, &mut cache)))
+                    }
+                    _ => None,
+                })
+                .collect(),
+        )
+    }
+
     fn build_only(&mut self, matched: &[Matched<'_>]) {
         let flow = self.flow_of(matched);
-        let first = cascade(matched, 3, flow);
+        let mut first = cascade(matched, 3, flow);
+        let motion = self.motion_values(&first);
+        motion.set(&mut first);
         (self.s.animations, self.s.transitions) = self.motion_lists(&first);
         // Finished CSS animations that fill forwards: their final keyframes
         // form the animation origin (above normal declarations, below
@@ -4409,7 +4443,9 @@ impl<'b, 'a> Builder<'b, 'a> {
                     rank: 0,
                 }))
                 .collect();
-            cascade(&extended, 3, flow)
+            let mut winners = cascade(&extended, 3, flow);
+            motion.set(&mut winners);
+            winners
         };
         let mut shorthand_cache: Vec<(*const Unparsed, Option<Expanded>)> = Vec::new();
         let order = FIRST
@@ -7740,6 +7776,64 @@ mod tests {
             engine.motion_targets(&map).is_empty(),
             "finished: idle again"
         );
+    }
+
+    /// `var()` in `animation` and `transition`, whole or in part.
+    #[test]
+    fn motion_shorthands_take_variables() {
+        let media = MediaContext {
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        let lists = |css: &str| {
+            let css =
+                format!("@keyframes fade {{ from {{ opacity: 0 }} }} #x {{ --s: 2s; {css} }}");
+            let (engine, doc, sheets, x) = motion_fixture(&css);
+            let map = engine.compute_styles(&motion_input(&doc, &sheets, &media));
+            let style = map.get(x).unwrap();
+            let runs = style.animations.as_deref().unwrap_or_default();
+            let items = style.transitions.as_deref().unwrap_or_default();
+            (
+                runs.first()
+                    .map(|r| (r.name.to_string(), r.duration, r.fill)),
+                items.first().map(|t| (t.property.to_string(), t.duration)),
+            )
+        };
+        use lumen_common::style::AnimationFillMode as Fill;
+        let fade = |duration, fill| Some(("fade".to_owned(), duration, fill));
+        for (css, run, item) in [
+            (
+                "animation: fade var(--e, ease-out) var(--d, .25s); animation-fill-mode: forwards",
+                fade(0.25, Fill::Forwards),
+                None,
+            ),
+            (
+                "--a: fade 3s both; animation: var(--a)",
+                fade(3.0, Fill::Both),
+                None,
+            ),
+            (
+                "animation: fade 1s; animation-duration: var(--s)",
+                fade(2.0, Fill::None),
+                None,
+            ),
+            ("animation: fade var(--missing)", None, None),
+            (
+                "transition: opacity var(--s) var(--e, linear)",
+                None,
+                Some(("opacity".to_owned(), 2.0)),
+            ),
+            (
+                "transition: color 1s; transition-property: var(--p, opacity)",
+                None,
+                Some(("opacity".to_owned(), 1.0)),
+            ),
+        ] {
+            assert_eq!(lists(css), (run, item), "{css}");
+        }
     }
 
     #[test]
