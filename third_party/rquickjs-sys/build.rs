@@ -120,7 +120,7 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=CARGO_CFG_SANITIZE");
     // Lumen patch: rebuild when the patched engine source changes.
-    println!("cargo:rerun-if-changed=quickjs/quickjs.c");
+    println!("cargo:rerun-if-changed=quickjs");
 
     let src_dir = Path::new("quickjs");
 
@@ -142,9 +142,17 @@ fn main() {
         "quickjs-opcode.h",
         "quickjs-c-atomics.h",
         "quickjs.h",
+        "v8-math.h",
     ];
 
-    let source_files = ["libregexp.c", "libunicode.c", "quickjs.c", "dtoa.c"];
+    let source_files = [
+        "libregexp.c",
+        "libunicode.c",
+        "quickjs.c",
+        "dtoa.c",
+        "v8-math.c",
+        "llvm-atan2.c",
+    ];
 
     let mut defines: Vec<(String, Option<&str>)> = vec![("_GNU_SOURCE".into(), None)];
 
@@ -288,6 +296,23 @@ fn main() {
     }
 
     builder.compile("libquickjs.a");
+
+    // Lumen patch: `Math` (see README-patch.md). After quickjs, which uses it.
+    let mut math = cc::Build::new();
+    math.warnings(false)
+        .std("gnu11")
+        .flag("-include")
+        .flag("quickjs/core-math/fma.h");
+    if target_os == "windows" && target_arch == "x86_64" {
+        math.flag("-mno-red-zone");
+    }
+    for name in [
+        "acos", "asin", "atan", "cbrt", "cos", "cosh", "exp", "expm1", "log", "log10",
+        "log1p", "log2", "pow", "sin", "sinh", "tan", "tanh",
+    ] {
+        math.file(format!("quickjs/core-math/{name}/{name}.c"));
+    }
+    math.compile("libcoremath.a");
 
     // Emitted after `compile` so `-lquickjs` precedes `-lc` on the link line.
     if is_wasm_unknown {
