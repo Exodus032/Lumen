@@ -810,6 +810,12 @@ pub trait ScriptHost {
         let _ = element;
     }
 
+    /// Script set `src` of the connected `<img>` `element` to the value it
+    /// has, which loads it again (the change log has no change to show).
+    fn image_source_repeated(&mut self, element: NodeId) {
+        let _ = element;
+    }
+
     // --- canvas 2D (phase 5) --------------------------------------------------
 
     /// The surface of the `<canvas>` `element`, created at its bitmap size
@@ -1573,10 +1579,6 @@ pub trait ScriptContext {
     /// Bytes currently allocated by the JS heap (for budgets and MEMORY.md).
     fn heap_bytes(&self) -> usize;
 
-    /// For tests of the checks behind it: gives script `stateOf(object)`,
-    /// the private state of a platform object, which it cannot reach.
-    fn expose_hidden_state(&mut self) {}
-
     /// Phase 3 (PLAN.md §9): whether `value` matches an `<input pattern>`
     /// (`^(?:pattern)$` compiled with the `v` flag, compiled patterns cached
     /// ≤ 16). `None` = invalid pattern or unsupported: the constraint is
@@ -1684,6 +1686,11 @@ pub trait ScriptContext {
     fn set_frame_info(&mut self, origin: &str, same_origin: bool) {
         let _ = (origin, same_origin);
     }
+
+    /// The document may not run scripts of its own (a sandboxed frame
+    /// without `allow-scripts`): no timers, no handler attributes. The realm
+    /// is there for the scripts of its same-origin parent.
+    fn forbid_scripts(&mut self) {}
 
     /// The initial browsing-context name (`<iframe name>`): `window.name`.
     fn set_window_name(&mut self, name: &str) {

@@ -275,7 +275,7 @@ class OverconstrainedError extends G.DOMException {
   get constraint() { return this[KEY]; }
 }
 // --- tracks --------------------------------------------------------------------
-const TOKEN = N.symbol('track');
+const TOKEN = Symbol('track');
 const byId = new Map();
 // Unreachable tracks stop, like Chrome's.
 const gone = new FinalizationRegistry(id => { byId.delete(id); T.dropTrack(id); });

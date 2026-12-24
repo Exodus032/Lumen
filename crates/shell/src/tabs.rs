@@ -1330,10 +1330,11 @@ impl TabManager {
             t.session.current_mut().nav.state = Some(state);
             t.nav_state_origin = Some(t.origin.clone());
         }
-        t.send(EngineCommand::SetSessionEntry(SessionEntry {
+        let entry = SessionEntry {
             discarded: std::mem::take(&mut t.discarded) && kind == LoadKind::Traverse,
             ..t.session.message()
-        }));
+        };
+        t.send(EngineCommand::SetSessionEntry(entry));
         t.send(EngineCommand::Navigate {
             url,
             kind,
@@ -2129,9 +2130,7 @@ mod tests {
     use std::sync::mpsc::{self, Receiver};
 
     use lumen_common::display::DisplayList;
-    use lumen_common::msg::{
-        DialogKind, DialogRequest, Key, Modifiers, MouseButton, NamedKey,
-    };
+    use lumen_common::msg::{DialogKind, DialogRequest, Key, Modifiers, MouseButton, NamedKey};
 
     use crate::dialog::DialogInput;
     use lumen_common::style::Color;
@@ -3171,6 +3170,15 @@ mod tests {
             "scroll restored after reload"
         );
         assert_eq!(t0.title(), "Title t0.test");
+        let discarded: Vec<bool> = h
+            .commands(t0.id())
+            .iter()
+            .filter_map(|c| match c {
+                EngineCommand::SetSessionEntry(entry) => Some(entry.discarded),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(discarded, [false, true], "`document.wasDiscarded`");
         let live: Vec<bool> = h.mgr.tabs().iter().map(Tab::is_live).collect();
         assert_eq!(live, [true, false, false, true, true]);
         assert_eq!(h.mgr.live_count(), MAX_LIVE);

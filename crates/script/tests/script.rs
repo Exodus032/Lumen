@@ -1330,14 +1330,10 @@ fn window_handler_accessor_copies_do_not_recurse() {
 #[test]
 fn events_for_recycled_nodes_are_dropped() {
     let mut f = fixture();
-    let last = |f: &Fixture| {
-        let host = f.host.borrow();
-        let doc = host.document();
-        doc.node(doc.body().unwrap()).last_child().unwrap()
-    };
-    f.eval("void document.body.appendChild(document.createComment('x'))");
-    let id = last(&f);
-    f.eval("void document.body.lastChild.remove()");
+    let raw = f.node_id(
+        "(() => { const c = document.createComment('x'); document.body.appendChild(c); c.remove(); return c; })()",
+    );
+    let id = NodeId::from_index(raw);
     f.ctx.collect_garbage();
     f.ctx.run_pending(Instant::now());
     assert!(f.host.borrow().document().is_recycled(id));
@@ -1347,14 +1343,12 @@ fn events_for_recycled_nodes_are_dropped() {
     );
     assert!(!prevented);
     f.host.borrow_mut().document_mut().release_recycled();
+    f.run("window.d = document.createElement('div');");
+    assert_eq!(f.node_id("d"), raw);
     assert_eq!(
-        f.eval(
-            "(() => { const d = document.body.appendChild(document.createElement('div')); \
-               return [d instanceof HTMLDivElement, d.nodeType].join(); })()"
-        ),
+        f.eval("[d instanceof HTMLDivElement, d.nodeType].join()"),
         "true,1"
     );
-    assert_eq!(last(&f), id);
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
 
@@ -1389,7 +1383,8 @@ fn locale_builtins_format_like_chrome_from_the_start() {
 
 /// Desktop Chrome's device and session members of `navigator`: Web Locks
 /// serialize same-name requests, Media Session keeps its metadata,
-/// geolocation is denied, the connection reads 4G.
+/// geolocation is denied, the connection reads 4G, the memory is one of the
+/// rounded amounts.
 #[test]
 fn navigator_device_and_session_apis() {
     let mut f = fixture();
@@ -1400,7 +1395,7 @@ fn navigator_device_and_session_apis() {
          navigator.mediaSession.metadata = new MediaMetadata({ title: 't', artist: 'x' });\n\
          navigator.mediaSession.setActionHandler('play', () => {});\n\
          navigator.geolocation.getCurrentPosition(() => out.push('pos'), e => out.push('geo ' + e.code));\n\
-         out.push([navigator.connection.effectiveType, navigator.deviceMemory, navigator.mediaSession.metadata.title, navigator.userActivation.hasBeenActive, String(navigator.locks)].join(' '));",
+         out.push([navigator.connection.effectiveType, [2, 4, 8, 16, 32].includes(navigator.deviceMemory), navigator.mediaSession.metadata.title, navigator.userActivation.hasBeenActive, String(navigator.locks)].join(' '));",
     );
     f.ctx
         .run_pending(Instant::now() + Duration::from_millis(10));
@@ -1408,7 +1403,7 @@ fn navigator_device_and_session_apis() {
         .run_pending(Instant::now() + Duration::from_millis(20));
     assert_eq!(
         f.eval("out.join('|')"),
-        "4g 8 t false [object LockManager]|a1 k exclusive|a2|b|geo 1"
+        "4g true t false [object LockManager]|a1 k exclusive|a2|b|geo 1"
     );
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
@@ -2133,6 +2128,9 @@ fn window_and_navigator_shapes_match_chrome() {
              out.push(Object.getOwnPropertyNames(navigator).length, 'userAgent' in Navigator.prototype);
              try { Navigator.prototype.userAgent; out.push('no throw'); } catch (e) { out.push(e.message); }
              out.push(Object.prototype.toString.call(navigator.plugins), navigator.plugins.length, navigator.mimeTypes instanceof MimeTypeArray);
+             const pdf = navigator.plugins['PDF Viewer'];
+             out.push(pdf === navigator.plugins[0] && navigator.plugins.namedItem('PDF Viewer') === pdf && navigator.plugins.item(9) === null, [pdf.name, pdf.filename, pdf.length, pdf[1].type, navigator.mimeTypes['application/pdf'].enabledPlugin === pdf, Object.keys(navigator.mimeTypes), navigator.pdfViewerEnabled].join());
+             out.push([0, 1, 2].map(() => performance.now() * 10).every(t => Math.abs(t - Math.round(t)) < 1e-6), performance.timeOrigin === performance.timeOrigin);
              out.push(Object.keys(Intl).length, typeof Intl.DateTimeFormat);
              out.push([setTimeout, setInterval, clearTimeout, addEventListener, Event, MouseEvent, fetch, document.createElement('div').cloneNode].map(fn => fn.length).join(''));
              out.push(Object.getOwnPropertyNames(performance).length, typeof Performance.prototype.getEntries, typeof performance.memory.jsHeapSizeLimit);
@@ -2140,7 +2138,7 @@ fn window_and_navigator_shapes_match_chrome() {
              out.push([document.implementation, navigator.clipboard, navigator.storage, document.fonts, screen.orientation, performance.navigation, speechSynthesis, external, locationbar].map(o => Object.prototype.toString.call(o).slice(8, -1) + Object.getOwnPropertyNames(o).length).join(' '), typeof DOMImplementation.prototype.createHTMLDocument, speechSynthesis.getVoices().length, toolbar.visible);
              return out.join('|'); })()"
         ),
-        "true|true|false|false|0|true|Illegal invocation|[object PluginArray]|5|true|0|function|11021110|0|function|number|000|number|function|DOMImplementation0 Clipboard0 StorageManager0 FontFaceSet0 ScreenOrientation0 PerformanceNavigation0 SpeechSynthesis0 External0 BarProp0|function|0|true"
+        "true|true|false|false|0|true|Illegal invocation|[object PluginArray]|5|true|true|PDF Viewer,internal-pdf-viewer,2,text/pdf,true,0,1,true|true|true|0|function|11021110|0|function|number|000|number|function|DOMImplementation0 Clipboard0 StorageManager0 FontFaceSet0 ScreenOrientation0 PerformanceNavigation0 SpeechSynthesis0 External0 BarProp0|function|0|true"
     );
 }
 
@@ -2272,7 +2270,7 @@ fn window_handler_properties_and_ready_state() {
 #[test]
 fn performance_timing_records_load_milestones() {
     let mut f = fixture();
-    let probe = "{ const t = performance.timing; console.log(String(t.navigationStart > 1e12 && t.navigationStart === Math.round(performance.timeOrigin)), t.loadEventEnd, Object.prototype.toString.call(t)); }";
+    let probe = "{ const t = performance.timing; console.log(String(t.navigationStart > 1e12 && t.navigationStart === Math.floor(performance.timeOrigin)), t.loadEventEnd, Object.prototype.toString.call(t)); }";
     f.run(probe);
     f.ctx.dispatch_event(
         EventTarget::Node(NodeId::ROOT),

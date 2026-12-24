@@ -167,7 +167,7 @@ class FormData {
     const F = I.F || (I.F = N.forms());
     let sid = null;
     if (submitter != null) {
-      sid = I.idOf(submitter, 'submitter');
+      sid = I.idOf(submitter);
       if (!F.isSubmitButton(sid)) throw new TypeError("Failed to construct 'FormData': The specified element is not a submit button.");
       if (F.owner(sid) !== form[ID]) throw domErr('NotFoundError', "Failed to construct 'FormData': The specified element is not owned by this form element.");
     }
@@ -802,7 +802,7 @@ class TaskSignal extends AbortSignal {
   get onprioritychange() { return I.getHandler(this, 'prioritychange'); }
   set onprioritychange(f) { I.setHandler(this, 'prioritychange', f); }
 }
-const TASK_PRIORITY = N.symbol('priority');
+const TASK_PRIORITY = Symbol('priority');
 class TaskController extends AbortController {
   constructor(init) {
     super();
@@ -1158,7 +1158,7 @@ class MutationObserver {
     this[KEY] = { cb, records: [] };
   }
   observe(target, opts = {}) {
-    const id = idOf(target, 'target');
+    const id = idOf(target);
     const o = {
       childList: !!opts.childList,
       attributes: opts.attributes !== undefined ? !!opts.attributes : opts.attributeOldValue !== undefined || opts.attributeFilter !== undefined,
@@ -1360,7 +1360,7 @@ class IntersectionObserver {
   constructor(cb, opts = {}) {
     if (typeof cb !== 'function') throw new TypeError("Failed to construct 'IntersectionObserver': parameter 1 is not of type 'IntersectionObserverCallback'.");
     const root = opts.root == null || opts.root.nodeType === 9 ? null : opts.root;
-    if (root) idOf(root, 'root');
+    if (root) idOf(root);
     const list = opts.threshold === undefined ? [0] : Array.isArray(opts.threshold) ? opts.threshold.map(Number) : [Number(opts.threshold)];
     if (list.some(t => !(t >= 0 && t <= 1))) throw new RangeError("Failed to construct 'IntersectionObserver': Threshold values must be numbers between 0 and 1");
     this[KEY] = { cb, root, rootNode: opts.root ?? null, margin: parseMargin(opts.rootMargin ?? '0px'), thresholds: Object.freeze((list.length ? list : [0]).sort((a, b) => a - b)), targets: new Map(), records: [] };
@@ -1466,7 +1466,7 @@ I.observeVitals ??= types => { I.loadChunk('vitals'); I.observeVitals(types); };
 const PERF_TYPES = ['element', 'event', 'first-input', 'largest-contentful-paint', 'layout-shift',
   'long-animation-frame', 'longtask', 'mark', 'measure', 'navigation', 'paint', 'resource', 'visibility-state'];
 const VITAL_TYPES = ['event', 'first-input', 'largest-contentful-paint', 'layout-shift', 'longtask', 'visibility-state'];
-const OBS = N.symbol('perf-observer');
+const OBS = Symbol('perf-observer');
 const observerStates = new Set();
 let observerScheduled = false;
 const scheduleObservers = () => { if (!observerScheduled) { observerScheduled = true; queueMicrotask(deliverObservers); } };
@@ -2847,7 +2847,7 @@ defineProps(HTMLElement.prototype, {
     clicking.add(id);
     try {
       const pre = form && target !== null ? I.preActivate(target) : null;
-      const ev = new PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: G, detail: 1 });
+      const ev = new PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: G, pointerId: -1 });
       if (dispatch(this, ev)) { if (target !== null) activate(target, pre, id); }
       else if (pre) I.revertActivation(pre);
     } finally {
@@ -2915,12 +2915,12 @@ htmlClass('HTMLImageElement', ['img'], p => {
         else return false;
         return true;
       };
-      return new Promise((resolve, reject) => {
+      return new Promise((resolve, reject) => queueMicrotask(() => {
         if (settle(resolve, reject)) return;
         const done = () => { img.removeEventListener('load', done); img.removeEventListener('error', done); settle(resolve, reject); };
         img.addEventListener('load', done);
         img.addEventListener('error', done);
-      });
+      }));
     },
   });
 });
@@ -3292,7 +3292,7 @@ for (const ev of ['loading', 'loadingdone', 'loadingerror']) {
 }
 const fontFaceSet = Object.create(FontFaceSet.prototype);
 // TreeWalker / NodeIterator (DOM §6.1–6.2) over wrappers.
-const WALK = N.symbol('walk');
+const WALK = Symbol('walk');
 function filterNode(w, n) {
   const s = w[WALK];
   if (s.active) throw domErr('InvalidStateError', 'The filter is already running.');
@@ -3488,7 +3488,7 @@ function liteWrapper(f) {
   for (const k of ['createElementNS', 'createTextNode', 'createComment', 'createDocumentFragment', 'createCDATASection', 'createProcessingInstruction']) own(k, P[k]);
   // In an XML document `createElement` keeps the name's case.
   own('createElement', type ? name => I.createXmlElement(type, name) : P.createElement);
-  const fixed = { readyState: 'complete' };
+  const fixed = { readyState: 'complete', location: null };
   if (type) fixed.contentType = type;
   for (const k of Object.keys(fixed)) Object.defineProperty(d, k, { value: fixed[k], configurable: true });
   return d;
@@ -3519,15 +3519,28 @@ I.ownerOf = (node, id) => {
 };
 I.liteDocument = liteDocument;
 // `new Document()`: an empty XML document that is no `XMLDocument`.
-I.setDomain = (own, v) => {
-  const fail = why => { throw domErr('SecurityError', `Failed to set the 'domain' property on 'Document': ${why}`); };
-  if (!own) fail('Assignment is forbidden for this document.');
-  if (v !== own && (!v || !own.endsWith('.' + v))) fail(`'${v}' is not a suffix of '${own}'.`);
-  if (v !== own && !v.includes('.')) fail(`'${v}' is a top-level domain.`);
-};
 I.newDocument = () => Object.setPrototypeOf(I.blankDocument(liteDocument(null, 'application/xml')), Document.prototype);
 // CSSOM and timeline of the document (`wc` chunk).
+defineProps(Document.prototype, {
+  getElementsByName(name) { const s = I.docScope(this); name = String(name); return I.liveNodes(() => N.byTag(s, '*').filter(id => N.getAttr(id, 'name') === name)); },
+  hasFocus() { return !!N.viewport()[6]; },
+});
 getters(Document.prototype, {
+  // (An `about:blank` document has its creator's.)
+  // Setting it changes nothing: documents share a realm by origin only
+  // (Chrome's origin-keyed agent clusters).
+  domain: [function () { const u = N.urlParse(N.origin(), null); return u ? u[I.URLI.hostname] : ''; }, function (v) {
+    v = String(v).toLowerCase();
+    const own = this.domain, fail = why => { throw domErr('SecurityError', `Failed to set the 'domain' property on 'Document': ${why}`); };
+    if (!own) fail('Assignment is forbidden for this document.');
+    if (v !== own && (!v || !own.endsWith('.' + v))) fail(`'${v}' is not a suffix of '${own}'.`);
+    if (v !== own && !v.includes('.')) fail(`'${v}' is a top-level domain.`);
+  }],
+  referrer() { return this === I.document ? N.docReferrer() : ''; },
+  characterSet() { return 'UTF-8'; },
+  charset() { return 'UTF-8'; },
+  inputEncoding() { return 'UTF-8'; },
+  contentType() { return 'text/html'; },
   styleSheets() { return wc().styleSheets(this); },
   adoptedStyleSheets: [function () { return wc().adopted(this); }, function (v) { wc().setAdopted(this, v); }],
   timeline() { return wc().timeline; },
@@ -3984,7 +3997,7 @@ const states = new Map();
 const byPlayer = new Map();
 // `blob:` URLs of MediaSources (`I.msRegistry`, used by URL.createObjectURL).
 const msUrls = new Map();
-const MESSAGE = N.symbol('message');
+const MESSAGE = Symbol('message');
 const task = I.addTask;
 // Events are tasks: script that calls a member gets them after it returned.
 // What the player reports is one already (`onPlayerEvents`).
@@ -4309,7 +4322,7 @@ function selectResource(el, s, force) {
     return;
   }
   const src = N.getAttr(s.node, 'src');
-  s.listed = !src;
+  s.listed = src === null;
   if (s.listed) {
     const all = sourcesOf(s);
     if (!all.length) {
@@ -4323,6 +4336,7 @@ function selectResource(el, s, force) {
   s.networkState = NET_LOADING;
   s.force = force;
   fire(el, 'loadstart');
+  if (src === '') { fail(el, s, 4, 'MEDIA_ELEMENT_ERROR: Empty src attribute'); return; }
   const url = s.listed ? nextSource(s) : N.resolve(src);
   if (!url && !s.listed) fail(el, s, 4, 'The media type is not supported.');
   else openUrl(el, s, url);
@@ -4773,7 +4787,7 @@ Object.defineProperty(VideoPlaybackQuality.prototype, Symbol.toStringTag, { valu
 // Cues are not rendered; tracks exist so players and pages can read and
 // set them (svelte.dev styles its video's `<track>` cues and sets
 // `textTracks[0].mode`).
-const TT = N.symbol('text-track');
+const TT = Symbol('text-track');
 const TRACK_MODES = ['disabled', 'hidden', 'showing'];
 class TextTrackCueList {
   constructor() { illegal(); }
@@ -5405,7 +5419,7 @@ defineProps(FORM_CONTROLS, {
 const formControls = query => I.liveList(FORM_CONTROLS, query);
 // `form[index]` / `form[name]` (the prelude's form wrapper proxy), cached
 // per DOM epoch.
-const NAMED = N.symbol('named');
+const NAMED = Symbol('named');
 I.formNamed = (t, k) => {
   const fid = t[ID];
   const i = toIndex(k);
@@ -5765,7 +5779,7 @@ htmlClass('HTMLFormElement', ['form'], p => {
     submit() { if (I.formDataStep(this, null)) F.submit(this[ID], null); },
     requestSubmit(submitter) {
       if (submitter != null) {
-        const sid = I.idOf(submitter, 'submitter');
+        const sid = I.idOf(submitter);
         if (!F.isSubmitButton(sid)) throw new TypeError("Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not a submit button.");
         if (F.owner(sid) !== this[ID]) throw domErr('NotFoundError', "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not owned by this form element.");
       }
@@ -5823,6 +5837,8 @@ I.compileHandler = (t, elId, type, src) => {
   const params = t === G && type === 'error' ? 'event, source, lineno, colno, error' : 'event';
   try {
     if (!N.cspHandler(src)) return null;
+    // (It may run while the page loads, and name what was parsed since.)
+    if (I.document.readyState !== 'complete') I.syncNamedElements();
     N.evalPass();
     const make = (I.trustedFunction || I.NativeFunction)('document', 'form', 'element', `with (document) { with (form || {}) { with (element) { return function on${type}(${params}) {\n${src}\n}; } } }`);
     return make.call(t, I.document, form, el);
@@ -7057,7 +7073,7 @@ defineProps(G, {
 // objects with getters (`id`, `stack`, `toString`) and treat a call as
 // "devtools open" (Cloudflare Turnstile then fails).
 const gopd = Object.getOwnPropertyDescriptor, gpo = Object.getPrototypeOf;
-const errorStack = (gopd(Error.prototype, 'stack') || {}).get;
+const errorStack = gopd(new Error(), 'stack').get;
 const isProxyFree = v => { try { return !N.isProxy(v); } catch (_) { return false; } };
 // The value of property `k` found on `o` or its prototypes if it is a data
 // property (the platform's own `stack` getter is called too); else undefined.
@@ -7065,7 +7081,7 @@ function peek(o, k) {
   for (let p = o, n = 0; p !== null && typeof p === 'object' || typeof p === 'function'; n++) {
     if (n > 64 || !isProxyFree(p)) return undefined;
     const d = gopd(p, k);
-    if (d) return 'value' in d ? d.value : (d.get === errorStack && errorStack ? Reflect.apply(errorStack, o, []) : undefined);
+    if (d) return 'value' in d ? d.value : (d.get === errorStack ? Reflect.apply(errorStack, o, []) : undefined);
     p = gpo(p);
   }
   return undefined;
@@ -7183,7 +7199,7 @@ function formatArgs(args) {
 class Location {
   constructor() { illegal(); }
 }
-const location = Object.create(Location.prototype);
+const location = N.markLink(Object.create(Location.prototype));
 const ancestorOrigins = I.stringList([]);
 Object.defineProperty(location, 'valueOf', { value: Object.prototype.valueOf });
 Object.defineProperty(location, 'ancestorOrigins', { get() { return ancestorOrigins; }, enumerable: true });
@@ -7287,46 +7303,54 @@ const consoleObj = {
   timeStamp() {},
 };
 const UA = N.userAgent();
+// The traps of `Object.getPrototypeOf(Window.prototype)`.
+{
+  const { get, has } = Reflect;
+  const named = k => typeof k === 'string' && k !== '' ? I.windowNamed(k) : undefined;
+  const no = () => false;
+  I.windowProperties = {
+    __proto__: null,
+    get(t, k, r) { return (has(t, k) ? undefined : named(k)) ?? get(t, k, r); },
+    has(t, k) { return has(t, k) || named(k) !== undefined; },
+    defineProperty: no, deleteProperty: no, preventExtensions: no,
+    setPrototypeOf(t, v) { return v === EventTarget.prototype; },
+  };
+}
 const PRIVACY = N.privacy();
 const LANG = N.language ? N.language() : 'en-US';
 // Pages served the Chrome-shaped UA (net.rs site interventions) get the rest
 // of Chrome's shape too: `vendor`, `userAgentData`, `window.chrome`.
 const CHROME_MAJOR = (/ Chrome\/(\d+)/.exec(UA) || [])[1];
-// `navigator.plugins`/`mimeTypes`: the five names HTML gives a built-in PDF
-// viewer, or none when the user has PDFs downloaded instead.
-class PluginArray { constructor() { illegal(); } refresh() {} }
+// `navigator.plugins`/`mimeTypes`: the lists HTML fixes for browsers that
+// show PDFs themselves, empty when the user has them downloaded.
+const PDF_VIEWER = (PRIVACY & 4) !== 0;
+class PluginArray { constructor() { illegal(); } }
 class MimeTypeArray { constructor() { illegal(); } }
 class Plugin { constructor() { illegal(); } }
 class MimeType { constructor() { illegal(); } }
-getters(Plugin.prototype, { name() { return this[KEY].name; }, filename() { return this[KEY].name && 'internal-pdf-viewer'; }, description() { return this[KEY].name && 'Portable Document Format'; } });
-getters(MimeType.prototype, { type() { return this[KEY].type; }, suffixes() { return this[KEY].type && 'pdf'; }, description() { return this[KEY].type && 'Portable Document Format'; }, enabledPlugin() { return this[KEY].plugin; } });
 for (const C of [PluginArray, MimeTypeArray, Plugin]) {
-  getters(C.prototype, { length() { return this[KEY].items.length; } });
   defineProps(C.prototype, {
-    item(index) { return this[KEY].items[index >>> 0] ?? null; },
-    namedItem(name) { name = String(name); return this[KEY].items.find(i => (i[KEY].name ?? i[KEY].type) === name) ?? null; },
+    item(index) { needArgs(arguments.length, 1, 'item', C.name); return this[KEY].list[index >>> 0] ?? null; },
+    namedItem(name) { needArgs(arguments.length, 1, 'namedItem', C.name); name = String(name); return this[KEY].list.find(e => (e[KEY].type ?? e[KEY].name) === name) ?? null; },
   });
-  Object.defineProperty(C.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
+  if (C === PluginArray) defineProps(C.prototype, { refresh() {} });
+  Object.defineProperty(C.prototype, 'length', { get() { return this[KEY].list.length; }, enumerable: true, configurable: true });
+  Object.defineProperty(C.prototype, Symbol.iterator, { value: Array.prototype[Symbol.iterator], writable: true, configurable: true });
 }
+getters(Plugin.prototype, { name() { return this[KEY].name; }, filename() { return 'internal-pdf-viewer'; }, description() { return 'Portable Document Format'; } });
+getters(MimeType.prototype, { type() { return this[KEY].type; }, suffixes() { return 'pdf'; }, description() { return 'Portable Document Format'; }, enabledPlugin() { return pluginArray[0]; } });
 for (const [C, tag] of [[PluginArray, 'PluginArray'], [MimeTypeArray, 'MimeTypeArray'], [Plugin, 'Plugin'], [MimeType, 'MimeType']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
-// The items are properties by index (listed) and by name.
-const pluginList = (o, items) => {
-  o[KEY].items = items;
-  items.forEach((value, i) => Object.defineProperty(o, i, { value, enumerable: true, configurable: true }));
-  for (const value of items) Object.defineProperty(o, value[KEY].name ?? value[KEY].type, { value, configurable: true });
+// (Indexed members are enumerable, named ones are not.)
+const pluginList = (C, list, state) => {
+  const o = Object.create(C.prototype);
+  o[KEY] = { ...state, list };
+  list.forEach((e, i) => Object.defineProperty(o, i, { value: e, enumerable: true, configurable: true }));
+  for (const e of list) Object.defineProperty(o, e[KEY].type ?? e[KEY].name, { value: e, configurable: true });
   return o;
 };
-const pluginThing = (C, state) => { const o = Object.create(C.prototype); o[KEY] = state; return o; };
-const PDF_NAMES = ['PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer', 'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'];
-let pluginObjects = null;
-const pdfPlugins = () => {
-  if (pluginObjects) return pluginObjects;
-  const plugins = (N.pdfViewer() ? PDF_NAMES : []).map(name => {
-    const plugin = pluginThing(Plugin, { name });
-    return pluginList(plugin, ['application/pdf', 'text/pdf'].map(type => pluginThing(MimeType, { type, plugin })));
-  });
-  return pluginObjects = { plugins: pluginList(pluginThing(PluginArray, {}), plugins), types: pluginList(pluginThing(MimeTypeArray, {}), plugins.length ? plugins[0][KEY].items : []) };
-};
+const pdfTypes = !PDF_VIEWER ? [] : ['application/pdf', 'text/pdf'].map(type => { const m = Object.create(MimeType.prototype); m[KEY] = { type }; return m; });
+const mimeTypeArray = pluginList(MimeTypeArray, pdfTypes);
+const pluginArray = pluginList(PluginArray, !PDF_VIEWER ? [] : ['PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer', 'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'].map(name => pluginList(Plugin, pdfTypes, { name })));
 //# part uadata
 class NavigatorUAData { constructor() { illegal(); } }
 let uaData = null;
@@ -7387,10 +7411,10 @@ const navigatorMembers = {
   globalPrivacyControl: (PRIVACY & 2) !== 0,
   hardwareConcurrency: N.cpus(),
   maxTouchPoints: 0,
+  pdfViewerEnabled: PDF_VIEWER,
+  plugins: pluginArray,
+  mimeTypes: mimeTypeArray,
   webdriver: false,
-  get pdfViewerEnabled() { return pdfPlugins().plugins.length > 0; },
-  get plugins() { return pdfPlugins().plugins; },
-  get mimeTypes() { return pdfPlugins().types; },
   javaEnabled() { return false; },
   getGamepads() { return []; },
   sendBeacon(url, data) { needArgs(arguments.length, 1, 'sendBeacon', 'Navigator'); try { G.fetch(url, { method: 'POST', body: data, keepalive: true, mode: 'no-cors' }).catch(() => {}); return true; } catch (_) { return false; } },
@@ -7399,7 +7423,7 @@ const navigatorMembers = {
   get clipboard() { return I.clipboard; },
   get serviceWorker() { N.storage(0, 8, '', ''); I.loadChunk('sw'); return I.serviceWorker; },
   get permissions() { return permChunk().permissions; },
-  get deviceMemory() { return 8; },
+  get deviceMemory() { return N.deviceMemory(); },
   get connection() { return deviceApis().connection; },
   get mediaSession() { return deviceApis().mediaSession; },
   get locks() { return deviceApis().locks; },
@@ -7490,7 +7514,7 @@ for (const k of Reflect.ownKeys(navigatorMembers)) {
 I.fixLengths(Navigator.prototype, 'sendBeacon:1 vibrate:1 registerProtocolHandler:2');
 // --- User timing (`performance.mark/measure`) ------------------------------
 //# part performance
-const PE = N.symbol('perf-entry');
+const PE = Symbol('perf-entry');
 // (One document, one navigation: soft navigations are not told apart.)
 const navigationId = 1 + Math.floor(Math.random() * 9999);
 const baseJson = e => ({ name: e.name, entryType: e.entryType, startTime: e.startTime, duration: e.duration, navigationId: e.navigationId });
@@ -7777,8 +7801,8 @@ class PerformanceTiming {
 }
 const TIMING_FIELDS = ['navigationStart', 'unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'secureConnectionStart', 'requestStart', 'responseStart', 'responseEnd', 'domLoading', 'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd'];
 {
-  const origin = () => Math.round(N.timeOrigin());
-  const mark = i => () => { const t = N.navTiming()[i]; return t ? Math.round(N.timeOrigin() + t) : 0; };
+  const origin = () => Math.floor(N.timeOrigin());
+  const mark = i => () => { const t = N.navTiming()[i]; return t ? Math.floor(N.timeOrigin() + t) : 0; };
   const zero = () => 0;
   const g = {};
   for (const k of TIMING_FIELDS) g[k] = origin;
@@ -8366,7 +8390,12 @@ I.ceMoveList = nid => {
   for (const c of W.candidates(nid)) if (ceConnected.has(c)) (out || (out = [])).push(c);
   return out;
 };
-I.ceIns = (pid, added, moved) => {
+// The document of a node about to move, if a move to another one matters
+// (`adoptedCallback`).
+let adopts = false;
+const documentOf = id => (N.kind(id) !== 9 && (I.owners || N.inTemplate(id)) ? (I.loadChunk('dom'), I.ownerOf(wrap(id), id)) : I.document);
+I.ceDocument = id => (adopts ? documentOf(id) : null);
+I.ceIns = (pid, added, moved, from) => {
   if (shadows) {
     const hostRoot = W.shadowOf(pid);
     for (const a of added) {
@@ -8378,6 +8407,13 @@ I.ceIns = (pid, added, moved) => {
     if (!ceConnected.delete(c)) continue;
     const d = upgraded.get(c);
     if (d && d.disconnected) callback(wrap(c), d.disconnected, []);
+  }
+  if (from) {
+    const to = documentOf(pid);
+    if (to !== from) for (const a of added) for (const c of W.candidates(a)) {
+      const d = upgraded.get(c);
+      if (d && d.adopted) callback(wrap(c), d.adopted, [from, to]);
+    }
   }
   if (!defs.size || !N.connected(pid)) return;
   for (const a of added) upgradeIn(a, true);
@@ -8444,13 +8480,14 @@ class CustomElementRegistry {
     };
     defs.set(name, d);
     byCtor.set(C, d);
+    if (d.adopted) adopts = true;
     upgradeIn(0, true);
     const w = waiting.get(name);
     if (w) { waiting.delete(name); w[1](C); }
   }
   get(name) { const d = defs.get(String(name)); return d ? d.C : undefined; }
   getName(C) { const d = byCtor.get(C); return d ? d.name : null; }
-  upgrade(root) { I.ceUpgrade(I.idOf(root, 'root')); }
+  upgrade(root) { I.ceUpgrade(I.idOf(root)); }
   whenDefined(name) {
     name = String(name);
     if (!W.validName(name)) return Promise.reject(domErr('SyntaxError', `"${name}" is not a valid custom element name`));
@@ -8462,11 +8499,13 @@ class CustomElementRegistry {
   }
 }
 const customElements = Object.create(CustomElementRegistry.prototype);
-// `createElement` runs the constructor of defined names synchronously.
+// `createElement` runs the constructor of defined names synchronously, but
+// only a document in a window has definitions (Polymer builds elements in the
+// document of template contents).
 const createElement = G.Document.prototype.createElement;
 defineProps(G.Document.prototype, {
   createElement(name, opts = undefined) {
-    if (defs.size) {
+    if (defs.size && this === I.document) {
       const local = String(name).toLowerCase();
       const is = opts && typeof opts === 'object' && opts.is != null ? String(opts.is) : null;
       const d = defs.get(is ?? local);
@@ -9065,7 +9104,7 @@ function setAdopted(scope, v) {
 // events and the objects of CSS animations and transitions.
 // The animations of an element with an effect or not over are kept by it: they
 // go with it. `animated`: such elements, weakly (`document.getAnimations()`).
-const ANIMS = N.symbol('animations');
+const ANIMS = Symbol('animations');
 const animated = new Set();
 const animatedGone = new FinalizationRegistry(ref => animated.delete(ref));
 function animationSet(el) {
@@ -9737,7 +9776,7 @@ I.docOpen = () => {
   heldScript = -1;
   replaceChildrenWith(0, () => N.docOpen());
   // Listeners and handlers of the document and window go too.
-  for (const t of [document, G]) for (const k of [I.LS, N.symbol('lumen.handlers', 3)]) if (t[k]) t[k].clear();
+  for (const t of [document, G]) for (const k of [I.LS, Symbol.for('lumen.handlers')]) if (t[k]) t[k].clear();
 };
 I.docWrite = (s, open) => {
   if (open) I.docOpen();
@@ -9794,6 +9833,7 @@ function docFinish() {
   N.docFinish(2);
   I.dispatchTrusted(0, 'readystatechange', false, false, 'plain');
   I.dispatchTrusted(-1, 'load', false, false, 'plain');
+  I.dispatchTrusted(-1, 'pageshow', true, true, 'plain');
   N.frameLoaded();
 }
 // A bare realm standing in for the built-ins of a frame whose realm has not
@@ -9803,7 +9843,7 @@ function sameWindow(frame, id) {
   let p;
   const send = framePost(id);
   const lite = () => memo(frame, 'liteDoc', () => {
-    const d = I.liteDocument('');
+    const d = I.blankDocument(I.liteDocument());
     liteDocs.set(frame, d);
     liteInitial.set(d, d.documentElement.outerHTML);
     let writing = false;
@@ -10227,7 +10267,7 @@ const B = N.intl ? N.intl() : null;
 const ICU = !!B && B.backend() === 'icu';
 let Intl;
 if (ICU) {
-const KEY = N.symbol('intl');
+const KEY = Symbol('intl');
 const pairStr = pairs => pairs.filter(p => p[1] !== undefined && p[1] !== null).map(p => p[0] + '=' + p[1]).join('\u0001');
 const pairsObj = flat => { const o = {}; for (let i = 0; i < flat.length; i += 2) o[flat[i]] = flat[i + 1]; return o; };
 const localeList = l => l === undefined ? [] : typeof l === 'string' ? [l] : Array.from(l, x => String(x));
@@ -10722,7 +10762,7 @@ I.IntlInternals = { DateTimeFormat, NumberFormat, Collator, caseMap, asciiCompar
 // A minimal `Intl` with en-US data only (QuickJS ships none): enough for
 // sites and i18n libraries to boot and format numbers, dates, plurals,
 // relative times and lists the way Chrome's en-US does.
-const KEY = N.symbol('intl');
+const KEY = Symbol('intl');
 const firstLocale = l => {
   const list = l === undefined ? [] : typeof l === 'string' ? [l] : Array.from(l, String);
   const en = list.find(x => /^en(-|$)/i.test(x));
@@ -11190,7 +11230,7 @@ function boundary(node, offset) {
   checkNode(node);
   if (node.nodeType === 10) throw domErr('InvalidNodeTypeError', 'The node provided is of type DocumentType.');
   offset = Number(offset) >>> 0;
-  if (offset > nodeLength(node)) throw domErr('IndexSizeError', `The offset ${offset} is larger than the node's length (${nodeLength(node)}).`);
+  if (offset > nodeLength(node)) throw domErr('IndexSizeError', node.nodeType === 1 || node.nodeType === 9 || node.nodeType === 11 ? `There is no child at offset ${offset}.` : `The offset ${offset} is larger than the node's length (${nodeLength(node)}).`);
   return offset;
 }
 function setStart(r, node, offset) {
@@ -11598,6 +11638,8 @@ defineProps(Selection.prototype, {
   // not name is moved out to the host.
   getComposedRanges(...options) {
     const first = options[0];
+    // (Without the chunk there is no shadow root.)
+    I.loadChunk('wc');
     let roots = first instanceof I.ShadowRoot ? options : first === undefined || first === null ? [] : first.shadowRoots === undefined ? [] : [...first.shadowRoots];
     const bad = () => new TypeError("Failed to execute 'getComposedRanges' on 'Selection': Failed to read the 'shadowRoots' property from 'GetComposedRangesOptions': Failed to convert value to 'ShadowRoot'.");
     if (!roots.every(r => r instanceof I.ShadowRoot)) throw bad();
@@ -13294,8 +13336,8 @@ const G = globalThis;
 const { KEY, EventTarget, Event, dispatch, domErr, defineProps, illegal, getHandler, setHandler } = I;
 const A = I.audio || (I.audio = N.audio());
 const LIVE = A.available();
-const PARAM = N.symbol('param');
-const NODE = N.symbol('node');
+const PARAM = Symbol('param');
+const NODE = Symbol('node');
 const RATE = LIVE ? A.deviceRate() : 48000;
 // Node kind codes shared with `crates/script/src/audio.rs`.
 const K_GAIN = 0, K_OSC = 1, K_BUFFER = 2, K_CONST = 3, K_BIQUAD = 4, K_IIR = 5, K_DELAY = 6,

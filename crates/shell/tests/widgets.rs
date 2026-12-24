@@ -280,6 +280,50 @@ fn picks_from_the_select_list_reach_the_page() {
 }
 
 #[test]
+fn script_opens_the_select_list_during_a_click() {
+    let page = open(
+        "<button id=b style='display:block;height:40px'>go</button><select id=s><option>A<option>B</select><select id=l size=3><option>A</select>\
+         <script>b.onclick = () => s.showPicker()</script>",
+    );
+    assert_eq!(
+        page.eval(
+            "(() => { try { s.showPicker(); } catch (e) { return e.name + ': ' + e.message; } })()"
+        ),
+        "NotAllowedError: Failed to execute 'showPicker' on 'HTMLSelectElement': showPicker() requires user activation."
+    );
+    click(&page, 10.0, 10.0);
+    let EngineEvent::SelectPopup(Some(popup)) =
+        page.until(|e| matches!(e, EngineEvent::SelectPopup(Some(_))))
+    else {
+        unreachable!()
+    };
+    let labels: Vec<&str> = popup.items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["A", "B"]);
+}
+
+#[test]
+fn zoom_and_commands_follow_the_styles() {
+    let page = open(
+        "<div id=z style='zoom:2'><p id=c style='zoom:1.5'>x</p></div><div contenteditable id=e>one <b id=t>two</b></div>",
+    );
+    assert_eq!(
+        page.eval("[z.currentCSSZoom, c.currentCSSZoom].join()"),
+        "2,3"
+    );
+    // An editor of the document allows the commands of the selection in it.
+    assert_eq!(
+        page.eval(
+            "(getSelection().selectAllChildren(t), ['bold', 'italic', 'insertText', 'undo'].map(c => [document.queryCommandEnabled(c), document.queryCommandState(c), document.queryCommandIndeterm(c)].join()).join(' '))"
+        ),
+        "true,true,false true,false,false true,false,false false,false,false"
+    );
+    assert_eq!(
+        page.eval("(getSelection().selectAllChildren(e), [document.queryCommandState('bold'), document.queryCommandIndeterm('bold')].join())"),
+        "false,true"
+    );
+}
+
+#[test]
 fn a_select_in_a_frame_opens_where_it_is_and_gets_the_answer() {
     let page = open(
         "<iframe id=fr style='position:absolute;left:100px;top:200px;border:0' \
@@ -579,8 +623,8 @@ fn files_made_by_script_can_be_put_in_an_input() {
 }
 
 /// Logs, for each drag event, its types, the kinds of its items and whether
-/// `SECRET` can be found anywhere: behind the symbols of the `DataTransfer`
-/// or in what goes through builtins the page replaced. (The page's own URL
+/// `SECRET` can be found anywhere: in the `DataTransfer`, the names of its
+/// files or what goes through builtins the page replaced. (The page's own URL
 /// has its source, so that does not spell the word. What it saw until the
 /// first `drag` was `dragstart`'s, its own.)
 const SPY: &str = "<script>\
@@ -592,6 +636,7 @@ const SPY: &str = "<script>\
       seen.add(v);\
       if (v instanceof Uint8Array) return walk(new TextDecoder().decode(v), seen, depth);\
       if (v instanceof Map) for (const e of v) walk(e, seen, depth + 1);\
+      if (v instanceof File) walk(v.name, seen, depth);\
       for (const k of own(v)) { let x; try { x = v[k] } catch { continue } walk(x, seen, depth + 1) } };\
     const look = v => { armed.busy = true; walk(v, new Set(), 0); armed.busy = false };\
     for (const [proto, names] of [[Array.prototype, ['map', 'push', 'filter', 'flat', 'forEach']], [Map.prototype, ['set', 'get', 'has']]])\

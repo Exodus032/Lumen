@@ -739,7 +739,8 @@ static int re_parse_expect(REParseState *s, const uint8_t **pp, int c)
     const uint8_t *p;
     p = *pp;
     if (*p != c)
-        return re_parse_error(s, "expecting '%c'", c);
+        return re_parse_error(s, c == ')' ? "Unterminated group" : c == '}' ? "Incomplete quantifier" :
+                              "Invalid group");
     p++;
     *pp = p;
     return 0;
@@ -900,7 +901,7 @@ static int parse_unicode_property(REParseState *s, REStringList *cr,
 
     p = *pp;
     if (*p != '{')
-        return re_parse_error(s, "expecting '{' after \\p");
+        return re_parse_error(s, "Invalid property name");
     p++;
     q = name;
     while (is_unicode_char(*p)) {
@@ -914,13 +915,13 @@ static int parse_unicode_property(REParseState *s, REStringList *cr,
         p++;
         while (is_unicode_char(*p)) {
             if ((q - value) >= sizeof(value) - 1)
-                return re_parse_error(s, "unknown unicode property value");
+                return re_parse_error(s, "Invalid property name");
             *q++ = *p++;
         }
     }
     *q = '\0';
     if (*p != '}')
-        return re_parse_error(s, "expecting '}'");
+        return re_parse_error(s, "Invalid property name");
     p++;
     //    printf("name=%s value=%s\n", name, value);
 
@@ -935,7 +936,7 @@ static int parse_unicode_property(REParseState *s, REStringList *cr,
         if (ret) {
             re_string_list_free(cr);
             if (ret == -2)
-                return re_parse_error(s, "unknown unicode script");
+                return re_parse_error(s, "Invalid property name");
             else
                 goto out_of_memory;
         }
@@ -945,7 +946,7 @@ static int parse_unicode_property(REParseState *s, REStringList *cr,
         if (ret) {
             re_string_list_free(cr);
             if (ret == -2)
-                return re_parse_error(s, "unknown unicode general category");
+                return re_parse_error(s, "Invalid property name");
             else
                 goto out_of_memory;
         }
@@ -977,7 +978,7 @@ static int parse_unicode_property(REParseState *s, REStringList *cr,
             goto unknown_property_name;
     } else {
     unknown_property_name:
-        return re_parse_error(s, "unknown unicode property name");
+        return re_parse_error(s, "Invalid property name");
     }
 
     /* the ordering of case folding and inversion  differs with
@@ -1020,7 +1021,7 @@ static int parse_class_string_disjunction(REParseState *s, REStringList *cr,
     
     p = *pp;
     if (*p != '{')
-        return re_parse_error(s, "expecting '{' after \\q");
+        return re_parse_error(s, "Invalid escape");
 
     dbuf_init2(&str, s->opaque, lre_realloc);
     re_string_list_init(s, cr);
@@ -1183,7 +1184,9 @@ static int get_class_atom(REParseState *s, REStringList *cr,
             } else {
                 if (s->is_unicode) {
                 invalid_escape:
-                    return re_parse_error(s, "invalid escape sequence in regular expression");
+                    return re_parse_error(s, (*pp)[1] == 'u' || (*pp)[1] == 'c' ? "Invalid Unicode escape" :
+                                          inclass && lre_is_digit((*pp)[1]) ? "Invalid class escape" :
+                                          "Invalid escape");
                 } else {
                     /* just ignore the '\' */
                     goto normal_char;
@@ -1195,7 +1198,7 @@ static int get_class_atom(REParseState *s, REStringList *cr,
     case '\0':
         if (p >= s->buf_end) {
         unexpected_end:
-            return re_parse_error(s, "unexpected end");
+            return re_parse_error(s, inclass ? "Unterminated character class" : "\\ at end of pattern");
         }
         /* fall thru */
         goto normal_char;
@@ -1221,7 +1224,7 @@ static int get_class_atom(REParseState *s, REStringList *cr,
     case '~':
         if (s->unicode_sets && p[1] == c) {
             /* forbidden double characters */
-            return re_parse_error(s, "invalid class set operation in regular expression");
+            return re_parse_error(s, "Invalid set operation in character class");
         }
         goto normal_char;
 
@@ -1236,7 +1239,7 @@ static int get_class_atom(REParseState *s, REStringList *cr,
     case '|':
         if (s->unicode_sets) {
             /* invalid characters in unicode sets */
-            return re_parse_error(s, "invalid character in class in regular expression");
+            return re_parse_error(s, "Invalid character in character class");
         }
         goto normal_char;
 
@@ -1434,7 +1437,7 @@ static int re_parse_nested_class(REParseState *s, REStringList *cr, const uint8_
     bool invert, is_first;
 
     if (lre_check_stack_overflow(s->opaque, 0))
-        return re_parse_error(s, "stack overflow");
+        return re_parse_error(s, "Regular expression too large");
 
     re_string_list_init(s, cr);
     p = *pp;
@@ -1485,7 +1488,8 @@ static int re_parse_nested_class(REParseState *s, REStringList *cr, const uint8_
                 p = p0;
                 if (c2 < c1) {
                 invalid_class_range:
-                    re_parse_error(s, "invalid class range");
+                    re_parse_error(s, c1 >= CLASS_RANGE_BASE || c2 >= CLASS_RANGE_BASE ?
+                                   "Invalid character class" : "Range out of order in character class");
                     goto fail;
                 }
                 if (s->ignore_case) {
@@ -1546,7 +1550,7 @@ static int re_parse_nested_class(REParseState *s, REStringList *cr, const uint8_
                         p += 2;
                     } else {
                     invalid_operation:
-                        re_parse_error(s, "invalid operation in regular expression");
+                        re_parse_error(s, "Invalid set operation in character class");
                         goto fail;
                     }
                     if (re_parse_class_set_operand(s, cr1, &p))
@@ -1568,7 +1572,7 @@ static int re_parse_nested_class(REParseState *s, REStringList *cr, const uint8_
            compliant. The test here accepts more input than the
            spec. */
         if (cr->n_strings != 0) {
-            re_parse_error(s, "negated character class with strings in regular expression debugger eval code");
+            re_parse_error(s, "Negated character class may contain strings");
             goto fail;
         }
         if (cr_invert(&cr->cr))
@@ -1870,7 +1874,7 @@ static int re_parse_modifiers(REParseState *s, const uint8_t **pp)
             break;
         }
         if (mask & val)
-            return re_parse_error(s, "duplicate modifier: '%c'", *p);
+            return re_parse_error(s, "Repeated flag in flag group");
         mask |= val;
         p++;
     }
@@ -1891,7 +1895,7 @@ static bool update_modifier(bool val, int add_mask, int remove_mask,
 static int re_parse_term(REParseState *s, bool is_backward_dir)
 {
     const uint8_t *p;
-    int c, last_atom_start, quant_min, quant_max, last_capture_count;
+    int c, first, last_atom_start, quant_min, quant_max, last_capture_count;
     bool greedy, is_neg, is_backward_lookahead;
     REStringList cr_s, *cr = &cr_s;
 
@@ -1903,7 +1907,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
     last_atom_start = -1;
     last_capture_count = 0;
     p = s->buf_ptr;
-    c = *p;
+    first = c = *p;
     switch(c) {
     case '^':
         p++;
@@ -1925,7 +1929,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
         break;
     case '{':
         if (s->is_unicode) {
-            return re_parse_error(s, "syntax error");
+            return re_parse_error(s, "Lone quantifier brackets");
         } else if (!lre_is_digit(p[1])) {
             /* Annex B: we accept '{' not followed by digits as a
                normal atom */
@@ -1948,7 +1952,8 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
     case '*':
     case '+':
     case '?':
-        return re_parse_error(s, "nothing to repeat");
+        return re_parse_error(s, p > s->buf_start && p[-1] == ')' ? "Invalid quantifier" :
+                              "Nothing to repeat");
     case '(':
         if (p[1] == '?') {
             if (p[2] == ':') {
@@ -1977,7 +1982,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                 }
                 if ((add_mask == 0 && remove_mask == 0) ||
                     (add_mask & remove_mask) != 0) {
-                    return re_parse_error(s, "invalid modifiers");
+                    return re_parse_error(s, add_mask & remove_mask ? "Repeated flag in flag group" : "Invalid flag group");
                 }
                 if (re_parse_expect(s, &p, ':'))
                     return -1;
@@ -2034,13 +2039,13 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                 p += 3;
                 if (re_parse_group_name(s->u.tmp_buf, sizeof(s->u.tmp_buf),
                                         &p)) {
-                    return re_parse_error(s, "invalid group name");
+                    return re_parse_error(s, "Invalid capture group name");
                 }
                 /* poor's man method to test duplicate group
                    names. */
                 /* XXX: this method does not catch all the errors*/
                 if (is_duplicate_group_name(s, s->u.tmp_buf, s->group_name_scope)) {
-                    return re_parse_error(s, "duplicate group name");
+                    return re_parse_error(s, "Duplicate capture group name");
                 }
                 /* group name with a trailing zero */
                 dbuf_put(&s->group_names, (uint8_t *)s->u.tmp_buf,
@@ -2049,7 +2054,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                 s->has_named_captures = 1;
                 goto parse_capture;
             } else {
-                return re_parse_error(s, "invalid group");
+                return re_parse_error(s, "Invalid group");
             }
         } else {
             int capture_index;
@@ -2059,7 +2064,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
             dbuf_putc(&s->group_names, 0);
         parse_capture:
             if (s->capture_count >= CAPTURE_COUNT_MAX)
-                return re_parse_error(s, "too many captures");
+                return re_parse_error(s, "Too many captures");
             last_atom_start = s->byte_code.size;
             last_capture_count = s->capture_count;
             capture_index = s->capture_count++;
@@ -2101,7 +2106,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                        unicode mode if there is no named capture
                        definition */
                     if (s->is_unicode || re_has_named_captures(s))
-                        return re_parse_error(s, "expecting group name");
+                        return re_parse_error(s, "Invalid named reference");
                     else
                         goto parse_class_atom;
                 }
@@ -2109,7 +2114,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                 if (re_parse_group_name(s->u.tmp_buf, sizeof(s->u.tmp_buf),
                                         &p1)) {
                     if (s->is_unicode || re_has_named_captures(s))
-                        return re_parse_error(s, "invalid group name");
+                        return re_parse_error(s, "Invalid capture group name");
                     else
                         goto parse_class_atom;
                 }
@@ -2121,7 +2126,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                     n = re_parse_captures(s, &dummy_res, s->u.tmp_buf, false);
                     if (n == 0) {
                         if (s->is_unicode || re_has_named_captures(s))
-                            return re_parse_error(s, "group name not defined");
+                            return re_parse_error(s, "Invalid named capture referenced");
                         else
                             goto parse_class_atom;
                     }
@@ -2145,7 +2150,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
             c = 0;
             if (s->is_unicode) {
                 if (lre_is_digit(*p)) {
-                    return re_parse_error(s, "invalid decimal escape in regular expression");
+                    return re_parse_error(s, "Invalid decimal escape");
                 }
             } else {
                 /* Annex B.1.4: accept legacy octal */
@@ -2183,7 +2188,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                         }
                         goto normal_char;
                     }
-                    return re_parse_error(s, "back reference out of range in regular expression");
+                    return re_parse_error(s, "Invalid escape");
                 }
                 last_atom_start = s->byte_code.size;
                 last_capture_count = s->capture_count;
@@ -2209,7 +2214,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
     case ']':
     case '}':
         if (s->is_unicode)
-            return re_parse_error(s, "syntax error");
+            return re_parse_error(s, "Lone quantifier brackets");
         goto parse_class_atom;
     default:
     parse_class_atom:
@@ -2270,7 +2275,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                    followed by digits as a normal atom */
                 if (!lre_is_digit(p[1])) {
                     if (s->is_unicode)
-                        goto invalid_quant_count;
+                        return re_parse_error(s, "Incomplete quantifier");
                     break;
                 }
                 p++;
@@ -2280,10 +2285,8 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                     p++;
                     if (lre_is_digit(*p)) {
                         quant_max = parse_digits(&p, true);
-                        if (quant_max < quant_min) {
-                        invalid_quant_count:
-                            return re_parse_error(s, "invalid repetition count");
-                        }
+                        if (quant_max < quant_min)
+                            return re_parse_error(s, "numbers out of order in {} quantifier");
                     } else {
                         quant_max = INT32_MAX; /* infinity */
                     }
@@ -2303,7 +2306,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                 greedy = false;
             }
             if (last_atom_start < 0) {
-                return re_parse_error(s, "nothing to repeat");
+                return re_parse_error(s, first == '(' ? "Invalid quantifier" : "Nothing to repeat");
             }
             {
                 bool need_capture_init, add_zero_advance_check;
@@ -2459,7 +2462,7 @@ static int re_parse_disjunction(REParseState *s, bool is_backward_dir)
     int start, len, pos;
 
     if (lre_check_stack_overflow(s->opaque, 0))
-        return re_parse_error(s, "stack overflow");
+        return re_parse_error(s, "Regular expression too large");
 
     start = s->byte_code.size;
     if (re_parse_alternative(s, is_backward_dir))
@@ -2479,7 +2482,7 @@ static int re_parse_disjunction(REParseState *s, bool is_backward_dir)
         pos = re_emit_op_u32(s, REOP_goto, 0);
 
         if (re_has_named_captures(s) && s->group_name_scope == GROUP_NAME_SCOPE_MAX)
-            return re_parse_error(s, "too many named groups");
+            return re_parse_error(s, "Too many captures");
 
         s->group_name_scope++;
 
@@ -2633,7 +2636,7 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
     re_emit_op(s, REOP_match);
 
     if (*s->buf_ptr != '\0') {
-        re_parse_error(s, "extraneous characters at the end");
+        re_parse_error(s, *s->buf_ptr == ')' ? "Unmatched ')'" : "Unexpected character");
         goto error;
     }
 
@@ -2644,7 +2647,7 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
 
     register_count = compute_register_count(s->byte_code.buf, s->byte_code.size);
     if (register_count < 0) {
-        re_parse_error(s, "too many imbricated quantifiers");
+        re_parse_error(s, "Regular expression too large");
         goto error;
     }
 

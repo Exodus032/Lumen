@@ -4,10 +4,10 @@
 const { I, N } = this;
 const { KEY, defineProps, getters, domErr, illegal } = I;
 const G = globalThis;
-const S = N.symbol('lumen.stream');
-const C = N.symbol('lumen.ctrl');
+const S = Symbol('lumen.stream');
+const C = Symbol('lumen.ctrl');
 // The transform behind a text or codec stream.
-const ENDS = N.symbol('ends');
+const ENDS = Symbol('ends');
 
 const isObject = v => v !== null && (typeof v === 'object' || typeof v === 'function');
 const isFn = f => typeof f === 'function';

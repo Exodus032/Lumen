@@ -1242,7 +1242,7 @@ defineProps(P, {
   isContextLost() { return false; },
 });
 
-const HIT = N.symbol('canvasHit');
+const HIT = Symbol('canvasHit');
 P[HIT] = function (args, stroke) {
   const k = this[KEY];
   let path = null, rule = 0;

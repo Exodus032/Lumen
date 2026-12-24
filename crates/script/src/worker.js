@@ -8,10 +8,10 @@
 const W = globalThis.__lumenWorker;
 delete globalThis.__lumenWorker;
 const G = globalThis;
-const KEY = W.symbol('key');
-const LS = W.symbol('listeners');
-const HS = W.symbol('handlers');
-const EV = W.symbol('event');
+const KEY = Symbol('key');
+const LS = Symbol('listeners');
+const HS = Symbol('handlers');
+const EV = Symbol('event');
 const defineProps = (o, props) => {
   for (const k of Object.keys(props)) Object.defineProperty(o, k, { value: props[k], writable: true, configurable: true, enumerable: o !== G || (typeof props[k] === 'function' && !('prototype' in props[k])) });
 };
@@ -208,12 +208,13 @@ function setHandler(t, type, v) {
   h.fn = typeof v === 'function' ? v : null;
 }
 const handlerType = k => (typeof k === 'string' && k.length > 2 && k[0] === 'o' && k[1] === 'n' ? k.slice(2) : null);
-const handlerProxy = new Proxy(EventTarget.prototype, {
-  get(t, k, r) { const type = handlerType(k); return type ? getHandler(r, type) : Reflect.get(t, k, r); },
-  set(t, k, v, r) { const type = handlerType(k); if (!type) return Reflect.set(t, k, v, r); setHandler(r, type, v); return true; },
-  has(t, k) { return handlerType(k) !== null || Reflect.has(t, k); },
-  getPrototypeOf() { return EventTarget.prototype; },
-});
+const { get: readFrom, set: writeTo, has: hasMember } = Reflect;
+// (Script sees `EventTarget.prototype` in its place.)
+const handlerProxy = W.markLink(new Proxy(EventTarget.prototype, {
+  get(t, k, r) { const type = handlerType(k); return type ? getHandler(r, type) : readFrom(t, k, r); },
+  set(t, k, v, r) { const type = handlerType(k); if (!type) return writeTo(t, k, v, r); setHandler(r, type, v); return true; },
+  has(t, k) { return handlerType(k) !== null || hasMember(t, k); },
+}));
 
 // ---------------------------------------------------------------------------
 // Uncaught errors: worker `error` event, then the page's `Worker.onerror`.
@@ -340,7 +341,7 @@ function loadChunk(name) {
 const evaluate = eval;
 // (`lateHandlers`: only pages show their handler attributes to scripts that
 // inspect a prototype; here `handlerProxy` alone serves them.)
-const I = { __proto__: null, lateHandlers() {}, NativeFunction: Function, assign: Object.assign, KEY, EV, ID: W.symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null };
+const I = { __proto__: null, lateHandlers() {}, NativeFunction: Function, assign: Object.assign, KEY, EV, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null };
 // Names a chunk defines on first use, so only workers that use them pay.
 const lazy = (chunk, names) => {
   for (const k of names.split(' ')) {
@@ -489,7 +490,7 @@ getters(WorkerNavigator.prototype, {
   languages() { return languages; },
   onLine() { return true; },
   hardwareConcurrency() { return meta[4]; },
-  deviceMemory() { return 8; },
+  deviceMemory() { return meta[8]; },
   mediaCapabilities() { return mediaCapabilities; },
   locks: part('locks', 'locks'),
   connection: part('connection', 'connection'),
@@ -572,8 +573,9 @@ I.setScope = (kind, own, types) => {
   const C = { [kind]: class extends WorkerGlobalScope { constructor() { illegal(); } } }[kind];
   tag(C, kind);
   defineProps(G, { [kind]: C });
-  // The engine tags every global `Window`.
+  // The engine tags every global `Window` and has an error class of its own.
   delete G[Symbol.toStringTag];
+  delete G.InternalError;
   Object.setPrototypeOf(G, C.prototype);
   members(G, own);
   handlers(G, types);

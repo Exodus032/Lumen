@@ -281,10 +281,51 @@ and `input` (and their short names) tell the realm's last match, as in V8.
 `JS_MarkLateOwn()` marks an object (a prototype, the window) some of whose
 properties are defined when first needed. Lookups through it reach a proxy;
 reflection on the object itself (`getOwnPropertyDescriptor(s)`,
-`getOwnPropertyNames`, `getPrototypeOf`, `hasOwn`, `defineProperty` …)
+`getOwnPropertyNames`, `hasOwn`, `defineProperty`, `for…in` …)
 calls the realm's `JS_SetLateOwnHook()` function first, unless the browser
 itself asks. Pinned by `crates/script/tests/interfaces.rs`
 (`members_show_when_an_object_is_inspected`).
+
+## Links: helper proxies in prototype chains
+
+`JS_MarkLink()` marks a proxy the browser put into a prototype chain (handler
+attributes, members and globals that load on first use, named access). Lookups
+go through it as ever, and `lumen:` files see it; script's `getPrototypeOf`,
+`__proto__`, `isPrototypeOf`, `instanceof` and `for…in` see its target
+(`lumen_shown_proto()`). A prototype script sets goes behind the link: the
+object gets a new one with the same handler. Marking an ordinary object fixes
+its prototype, as Web IDL asks for the window's chain. Pinned by
+`crates/script/tests/interfaces.rs` (`prototype_chains_are_those_of_web_idl`).
+
+## Symbols of the browser
+
+`Symbol()` called by a `lumen:` file, and `Symbol.for('lumen.…')`, which its
+realms share, make private names: `Reflect.ownKeys`, `getOwnPropertySymbols`,
+`Object.assign` and `Object.freeze` pass them by, and they can be added to
+objects script has frozen. Script gets a symbol of its own from
+`Symbol.for('lumen.…')`. Pinned by `crates/script/tests/interfaces.rs`
+(`platform_objects_have_no_foreign_properties`).
+
+## Members of interfaces check their calls (`JS_FixInterface`, `JS_MarkMember`)
+
+Web IDL refuses a call on an object that does not implement the interface, one
+with too few arguments, a constructor called without `new` and an interface
+without a constructor. The functions of `lumen:` files that
+`JS_FixInterface()` finds on an interface object or its prototype are marked as
+members (`is_member`; `home_object` is the prototype), and `JS_CallInternal()`
+checks calls of marked functions unless the browser's own script makes them:
+V8's messages, as a rejected promise for members marked `returns_promise`. The
+number of required arguments is the function's `length`. A function several
+interfaces share (a mixin's) becomes one function per interface; members have
+no `prototype` and are no constructors. `JS_IllegalConstructor()` gives
+`illegal()` (prelude.js) the start of its message.
+
+The members of an interface are also brought into Blink's order: attributes as
+defined, constants, operations by name, `constructor`, symbols, with the
+exceptions of `crates/script/src/order.txt`. A page-made proxy has none of the
+browser's private symbols, so it is no platform object as an argument either.
+Pinned by `crates/script/tests/interfaces.rs` (`calls_are_checked_like_web_idl`,
+`members_come_in_chromes_order`).
 
 ## Prefetching in the cycle collector
 

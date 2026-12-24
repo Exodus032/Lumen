@@ -583,7 +583,7 @@ I.loadChunk('dom');
 const { KEY, getters, domErr, cssBlock, cssName } = I;
 const G = globalThis;
 const illegal = name => { throw new TypeError(`Failed to construct '${name}': Illegal constructor`); };
-const MAKE = N.symbol('make');
+const MAKE = Symbol('make');
 
 // --- units ------------------------------------------------------------------
 const UNITS = { percent: 'percent', number: '', fr: 'flex' };
@@ -627,7 +627,7 @@ const sumType = types => {
 const numeric = v => { if (v instanceof CSSNumericValue) return v; v = Number(v); if (!Number.isFinite(v)) throw new TypeError('The provided double value is non-finite.'); return new CSSUnitValue(v, 'number'); };
 const mismatch = on => { throw new TypeError(`${on}Incompatible types`); };
 const inner = v => { const s = v[TEXT](); return v instanceof CSSUnitValue || !s.startsWith('calc(') ? s : s.slice(4); };
-const TEXT = N.symbol('text');
+const TEXT = Symbol('text');
 class CSSNumericValue extends CSSStyleValue {
   constructor(token) { if (token !== MAKE) illegal('CSSNumericValue'); super(MAKE); }
   add(...v) { return combine('add', this, v.map(numeric)); }

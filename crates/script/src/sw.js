@@ -198,7 +198,7 @@ const { I, N } = this;
 const G = globalThis;
 const { KEY, Event, EventTarget, MessageEvent, dispatch, domErr, defineProps, getters, getHandler, setHandler, illegal } = I;
 const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
-const K = N.symbol('swevent');
+const K = Symbol('swevent');
 const info = N.swInfo();
 
 class ExtendableEvent extends Event {

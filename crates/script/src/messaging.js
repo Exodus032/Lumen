@@ -43,11 +43,14 @@ const tagOf = v => slice(apply(P.objectToString, v, []), 8, -1);
 const classOf = v => { try { return v.constructor.name || 'Object'; } catch (_) { return 'Object'; } };
 const isObject = v => v !== null && typeof v === 'object';
 // The private state of a platform object, also of one that a same-origin
-// frame's realm made (its `KEY` is another symbol). No handle in it is
-// honored by Rust for a realm not owning it.
+// frame's realm made (its `KEY` is another symbol). A page can make up such
+// state, but no handle in it is honored by Rust for a realm not owning it.
 const privateState = v => {
   const k = v[KEY];
-  return k !== undefined || W.isProxy(v) ? k : W.stateOf(v);
+  if (k !== undefined || W.isProxy(v)) return k;
+  const symbols = P.getOwnPropertySymbols(v);
+  for (let i = 0; i < symbols.length; i++) if (apply(P.description, symbols[i], []) === 'key') return v[symbols[i]];
+  return undefined;
 };
 const portState = v => { const k = isObject(v) ? privateState(v) : undefined; return isObject(k) && k.port === true ? k : undefined; };
 const geometryName = v => {

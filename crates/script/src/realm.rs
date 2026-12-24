@@ -3,7 +3,7 @@
 //! functions found on them by the owning realm's (`JS_SetRealmHook`, see
 //! `README-patch.md` of the vendored QuickJS; `twinOf` in the `realms` chunk).
 
-use rquickjs::{prelude::Opt, Ctx, Error, Result, Value, qjs};
+use rquickjs::{Ctx, Error, Result, Value, qjs};
 
 unsafe extern "C" {
     fn JS_SetRealmHook(
@@ -15,15 +15,22 @@ unsafe extern "C" {
     fn JS_MarkAdopted(obj: qjs::JSValueConst);
     fn JS_SetLateOwnHook(ctx: *mut qjs::JSContext, hook: qjs::JSValueConst);
     fn JS_MarkLateOwn(obj: qjs::JSValueConst, late: bool);
-    fn JS_FixInterface(ctx: *mut qjs::JSContext, obj: qjs::JSValueConst, is_ctor: bool, lock: bool, order: extern "C" fn(*const u8, usize) -> *const u8) -> i32;
-    fn JS_MarkMember(ctx: *mut qjs::JSContext, func: qjs::JSValueConst, home: qjs::JSValueConst, promise: bool) -> i32;
-    fn JS_IllegalConstructor(ctx: *mut qjs::JSContext) -> qjs::JSValue;
-    fn JS_HiddenSymbol(
+    fn JS_FixInterface(
         ctx: *mut qjs::JSContext,
-        description: *const std::ffi::c_char,
-        shared: i32,
-    ) -> qjs::JSValue;
-    fn JS_HiddenState(ctx: *mut qjs::JSContext, obj: qjs::JSValueConst) -> qjs::JSValue;
+        obj: qjs::JSValueConst,
+        is_ctor: bool,
+        lock: bool,
+        order: extern "C" fn(*const u8, usize) -> *const u8,
+    ) -> i32;
+    fn JS_MarkMember(
+        ctx: *mut qjs::JSContext,
+        func: qjs::JSValueConst,
+        home: qjs::JSValueConst,
+        promise: bool,
+    ) -> i32;
+    fn JS_CallPrefix(ctx: *mut qjs::JSContext) -> qjs::JSValue;
+    fn JS_IllegalConstructor(ctx: *mut qjs::JSContext) -> qjs::JSValue;
+    fn JS_MarkLink(obj: qjs::JSValueConst);
     fn JS_CallRealmHook(
         ctx: *mut qjs::JSContext,
         id: i32,
@@ -78,13 +85,19 @@ static ORDER: &str = include_str!("order.txt");
 /// The members in [`ORDER`] of the interface with this name; they end with
 /// the line. Null for none.
 extern "C" fn member_order(name: *const u8, len: usize) -> *const u8 {
-    static LINES: std::sync::LazyLock<std::collections::HashMap<&[u8], &str>> = std::sync::LazyLock::new(|| {
-        let line = |l: &'static str| l.split_once('=').map(|(name, members)| (name.as_bytes(), members));
-        ORDER.lines().filter_map(line).collect()
-    });
+    static LINES: std::sync::LazyLock<std::collections::HashMap<&[u8], &str>> =
+        std::sync::LazyLock::new(|| {
+            let line = |l: &'static str| {
+                l.split_once('=')
+                    .map(|(name, members)| (name.as_bytes(), members))
+            };
+            ORDER.lines().filter_map(line).collect()
+        });
     // SAFETY: the engine passes the bytes of a live string.
     let name = unsafe { std::slice::from_raw_parts(name, len) };
-    LINES.get(name).map_or(std::ptr::null(), |members| members.as_ptr())
+    LINES
+        .get(name)
+        .map_or(std::ptr::null(), |members| members.as_ptr())
 }
 
 /// Gives the members of an interface object (`is_ctor`) or its prototype the
@@ -96,7 +109,16 @@ pub(crate) fn fix_interface<'js>(
     lock: bool,
 ) -> Result<()> {
     // SAFETY: a live context and value; the call only changes flags.
-    if unsafe { JS_FixInterface(ctx.as_raw().as_ptr(), object.as_raw(), is_ctor, lock, member_order) } < 0 {
+    if unsafe {
+        JS_FixInterface(
+            ctx.as_raw().as_ptr(),
+            object.as_raw(),
+            is_ctor,
+            lock,
+            member_order,
+        )
+    } < 0
+    {
         return Err(rquickjs::Error::Exception);
     }
     Ok(())
@@ -105,7 +127,12 @@ pub(crate) fn fix_interface<'js>(
 /// Makes `func` check its receiver and arguments as a member of the interface
 /// with the prototype `home` (functions of the global object); `promise`: the
 /// errors of its calls reject.
-pub(crate) fn mark_member<'js>(ctx: &Ctx<'js>, func: &Value<'js>, home: &Value<'js>, promise: bool) -> Result<()> {
+pub(crate) fn mark_member<'js>(
+    ctx: &Ctx<'js>,
+    func: &Value<'js>,
+    home: &Value<'js>,
+    promise: bool,
+) -> Result<()> {
     // SAFETY: a live context and values; the call only changes the function.
     if unsafe { JS_MarkMember(ctx.as_raw().as_ptr(), func.as_raw(), home.as_raw(), promise) } < 0 {
         return Err(rquickjs::Error::Exception);
@@ -120,32 +147,23 @@ pub(crate) fn illegal_constructor<'js>(ctx: &Ctx<'js>) -> Value<'js> {
     unsafe { Value::from_raw(ctx.clone(), JS_IllegalConstructor(ctx.as_raw().as_ptr())) }
 }
 
-/// A symbol for properties that script cannot see or list; the one numbered
-/// `shared` is the same in all realms of the runtime.
-pub(crate) fn hidden_symbol<'js>(ctx: Ctx<'js>, description: String, shared: Opt<i32>) -> Result<Value<'js>> {
-    let description = std::ffi::CString::new(description).unwrap_or_default();
-    // SAFETY: a live context and string; the result is an owned value.
-    let symbol = unsafe {
-        let raw = JS_HiddenSymbol(ctx.as_raw().as_ptr(), description.as_ptr(), shared.0.unwrap_or(-1));
-        Value::from_raw(ctx.clone(), raw)
-    };
-    if symbol.is_exception() {
-        return Err(Error::Exception);
-    }
-    Ok(symbol)
-}
-
-/// The value of `object`'s own hidden property described as `key`: the state
-/// of a platform object of another realm.
-pub(crate) fn state_of<'js>(ctx: Ctx<'js>, object: Value<'js>) -> Value<'js> {
-    // SAFETY: a live context and value; the result is an owned value.
-    unsafe { Value::from_raw(ctx.clone(), JS_HiddenState(ctx.as_raw().as_ptr(), object.as_raw())) }
+/// `Failed to execute 'x' on 'Y': ` for the member page script called.
+pub(crate) fn call_prefix<'js>(ctx: &Ctx<'js>) -> Value<'js> {
+    // SAFETY: a live context; the result is an owned value.
+    unsafe { Value::from_raw(ctx.clone(), JS_CallPrefix(ctx.as_raw().as_ptr())) }
 }
 
 /// Whether own properties of `object` are still to be defined.
 pub(crate) fn mark_late_own(object: &Value<'_>, late: bool) {
     // SAFETY: a live value; the call only sets a flag.
     unsafe { JS_MarkLateOwn(object.as_raw(), late) };
+}
+
+/// Script sees the target of the proxy `object` in its place in prototype
+/// chains; the prototype of any other `object` is fixed.
+pub(crate) fn mark_link(object: &Value<'_>) {
+    // SAFETY: a live value; the call only sets a flag.
+    unsafe { JS_MarkLink(object.as_raw()) };
 }
 
 /// The first answer of the other realms' hooks to `question` that is not
