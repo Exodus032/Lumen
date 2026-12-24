@@ -383,7 +383,8 @@ pub(crate) struct Loader {
     cx: FetchCx,
     tx: Sender<Done>,
     rx: Receiver<Done>,
-    queue: VecDeque<(Target, Work)>,
+    /// With the position of the parser ([`Client::parser`]).
+    queue: VecDeque<(Target, Work, Option<usize>)>,
     /// Helper threads running (of any epoch).
     running: usize,
     /// Bumped by [`Loader::cancel`]; older results are ignored.
@@ -438,19 +439,21 @@ impl Loader {
             } => self.sheets.push(*element),
             _ => {}
         }
-        self.queue.push_back((target, work));
+        let parser = self.cx.client.csp.as_ref().map(|csp| csp.position());
+        self.queue.push_back((target, work, parser));
         self.pump();
     }
 
     fn pump(&mut self) {
         while self.running < MAX_PARALLEL
-            && let Some((target, work)) = self.queue.pop_front()
+            && let Some((target, work, parser)) = self.queue.pop_front()
         {
             self.running += 1;
             // The job travels over a channel so it is still ours if the
             // thread cannot be spawned; then it runs right here instead.
             let (job_tx, job_rx) = mpsc::channel::<(Target, Work)>();
-            let (tx, cx, epoch) = (self.tx.clone(), self.cx.clone(), self.epoch);
+            let (tx, mut cx, epoch) = (self.tx.clone(), self.cx.clone(), self.epoch);
+            cx.client.parser = parser;
             let spawned = std::thread::Builder::new()
                 .name("lumen-fetch".to_owned())
                 .stack_size(FETCH_STACK_SIZE)

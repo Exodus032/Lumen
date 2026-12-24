@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash as _, Hasher as _};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 
 use url::Url;
@@ -922,6 +922,9 @@ struct Active {
 #[derive(Default)]
 pub struct Csp {
     active: RwLock<Vec<Active>>,
+    /// The script the parser is at, plus one; 0: it is done.
+    /// See [`Csp::parser_at`].
+    parser: AtomicUsize,
     /// Some policy came with the response (nonces are then hidden).
     from_header: bool,
     /// The response's HTTP status (0: none).
@@ -977,6 +980,8 @@ pub struct FetchCheck {
     pub parser_inserted: bool,
     /// The parser's element it is for: see [`Csp::add_meta`].
     pub node: Option<NodeId>,
+    /// Where the parser was when it was asked for ([`Csp::parser_at`]).
+    pub(crate) parser: usize,
     /// The script that asked for it, `""` for none.
     pub source: (String, u32, u32),
 }
@@ -984,6 +989,7 @@ pub struct FetchCheck {
 impl FetchCheck {
     pub fn new(csp: Arc<Csp>, directive: Directive) -> FetchCheck {
         FetchCheck {
+            parser: csp.position(),
             csp,
             directive,
             nonce: String::new(),
@@ -1047,6 +1053,7 @@ impl Csp {
             active: RwLock::new(
                 self.policies()
                     .iter()
+                    .filter(|a| self.started(a))
                     .map(|a| Active {
                         policy: a.policy.clone(),
                         since: 0,
@@ -1080,6 +1087,29 @@ impl Csp {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .extend(policies);
+    }
+
+    /// The parser is at the script `node` (`None`: past the last one). The
+    /// policies of the `<meta>`s after it are for the parser's own elements
+    /// after them, not yet for what scripts do.
+    pub fn parser_at(&self, node: Option<NodeId>) {
+        let at = node.map_or(0, |n| n.index() + 1);
+        self.parser.store(at, Ordering::Release);
+    }
+
+    pub fn position(&self) -> usize {
+        self.parser.load(Ordering::Acquire).wrapping_sub(1)
+    }
+
+    fn started(&self, a: &Active) -> bool {
+        a.since <= self.position()
+    }
+
+    /// Whether [`Self::parser_at`] with `node` puts more policies in force.
+    pub fn starts_by(&self, node: Option<NodeId>) -> bool {
+        let next = node.map_or(usize::MAX, NodeId::index);
+        let passed = self.position()..next;
+        !passed.is_empty() && self.policies().iter().any(|a| passed.contains(&a.since))
     }
 
     /// [`Self::add_meta`] has been called with this `content`.
@@ -1145,7 +1175,12 @@ impl Csp {
             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
             None => false,
         };
-        if loopback || !self.policies().iter().any(|a| a.policy.upgrade) {
+        if loopback
+            || !self
+                .policies()
+                .iter()
+                .any(|a| a.policy.upgrade && self.started(a))
+        {
             return None;
         }
         let mut url = url.clone();
@@ -1153,9 +1188,10 @@ impl Csp {
         Some(url)
     }
 
-    /// Whether `violate` finds `node` subject to the policy `a`.
-    fn subject(a: &Active, node: Option<NodeId>) -> bool {
-        node.is_none_or(|n| n.index() >= a.since)
+    /// Whether `violate` finds `node` subject to the policy `a` with the
+    /// parser at `parser`.
+    fn subject(a: &Active, node: Option<NodeId>, parser: usize) -> bool {
+        node.map_or(a.since <= parser, |n| n.index() >= a.since)
     }
 
     fn allows_url(&self, check: &FetchCheck, url: &Url, from: Option<&Url>) -> bool {
@@ -1163,7 +1199,7 @@ impl Csp {
         let mut allowed = true;
         for a in self.policies().iter() {
             let policy = &a.policy;
-            if !Csp::subject(a, check.node) {
+            if !Csp::subject(a, check.node, check.parser) {
                 continue;
             }
             let Some((used, list)) = policy.list(directive) else {
@@ -1260,7 +1296,7 @@ impl Csp {
         let mut allowed = true;
         for a in self.policies().iter() {
             let subject = node.filter(|_| parsed);
-            let Some((used, list)) = Csp::inline_refused(a, kind, content, nonce, subject) else {
+            let Some((used, list)) = self.inline_refused(a, kind, content, nonce, subject) else {
                 continue;
             };
             let policy = &a.policy;
@@ -1363,7 +1399,7 @@ impl Csp {
     /// [`Self::allows_inline`] without consequences.
     pub fn would_allow_inline(&self, kind: Inline, content: &str, nonce: &str) -> bool {
         self.policies().iter().all(|a| {
-            a.policy.report_only || Csp::inline_refused(a, kind, content, nonce, None).is_none()
+            a.policy.report_only || self.inline_refused(a, kind, content, nonce, None).is_none()
         })
     }
 
@@ -1377,13 +1413,14 @@ impl Csp {
 
     /// The list of `a` that refuses the inline `content`.
     fn inline_refused<'a>(
+        &self,
         a: &'a Active,
         kind: Inline,
         content: &str,
         nonce: &str,
         node: Option<NodeId>,
     ) -> Option<(Directive, &'a SourceList)> {
-        if !Csp::subject(a, node) {
+        if !Csp::subject(a, node, self.position()) {
             return None;
         }
         let (used, list) = a.policy.list(kind.directive())?;
@@ -1423,7 +1460,7 @@ impl Csp {
     ) -> Result<(), String> {
         const WHY: &str = "Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: ";
         let mut result = Ok(());
-        for a in self.policies().iter() {
+        for a in self.policies().iter().filter(|a| self.started(a)) {
             let policy = &a.policy;
             let Some((_, list)) = policy
                 .list(Directive::ScriptSrc)
@@ -1453,7 +1490,7 @@ impl Csp {
     /// `CompileError`'s message.
     pub fn check_wasm(&self, source: &(String, u32, u32)) -> Result<(), String> {
         let mut result = Ok(());
-        for a in self.policies().iter() {
+        for a in self.policies().iter().filter(|a| self.started(a)) {
             let policy = &a.policy;
             let Some((_, list)) = policy
                 .list(Directive::ScriptSrc)
@@ -1487,6 +1524,7 @@ impl Csp {
     pub fn allows_base(&self, url: &Url) -> bool {
         self.policies().iter().all(|a| {
             a.policy.report_only
+                || !self.started(a)
                 || a.policy
                     .list(Directive::BaseUri)
                     .is_none_or(|(_, l)| l.matches(&a.policy.own, url, false))
@@ -1496,7 +1534,7 @@ impl Csp {
     /// A form is submitted to a `javascript:` URL.
     pub fn allows_script_action(&self, url: &Url, file: &str) -> bool {
         let mut allowed = true;
-        for a in self.policies().iter() {
+        for a in self.policies().iter().filter(|a| self.started(a)) {
             let Some((_, list)) = a.policy.list(Directive::FormAction) else {
                 continue;
             };
@@ -1949,7 +1987,6 @@ mod tests {
     /// However many reports a page causes at a server that does not answer.
     #[test]
     fn reports_wait_in_one_bounded_queue() {
-        use std::sync::atomic::AtomicUsize;
         #[derive(Default)]
         struct Stuck {
             open: Mutex<bool>,

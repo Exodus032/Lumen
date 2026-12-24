@@ -635,6 +635,7 @@ impl Engine {
             run.prepare(i);
         }
         run.order = order.into();
+        self.parser_moves(run.parser_at());
         for i in last {
             if run.scripts[i].fetched {
                 run.arrived.push_back(i);
@@ -683,11 +684,13 @@ impl Engine {
                 let script = &run.scripts[next];
                 if script.depth == 0 && script.blocking() {
                     run.reached = Some(script.node);
+                    self.parser_moves(run.reached);
                 }
                 let written = self.run_parser_script(&run.scripts[next]);
                 run.scripts[next].source = None;
                 self.report_violations();
                 self.queue_written(&mut run, next, written);
+                self.parser_moves(run.parser_at());
             }
             // Input, timers and frames in between.
             if turn.elapsed() >= SCRIPT_BUDGET
@@ -723,6 +726,19 @@ impl Engine {
             }
         }
         state.borrow().loader.loading_sheet_of(run.parsed)
+    }
+
+    /// The parser is at the script `at` now, which may start `<meta>`
+    /// policies. What scripts asked for before that is not for them.
+    fn parser_moves(&self, at: Option<NodeId>) {
+        let Some(state) = self.state() else { return };
+        let Some(csp) = state.borrow().doc.csp.clone() else {
+            return;
+        };
+        if csp.starts_by(at) {
+            state.borrow_mut().update_style();
+        }
+        csp.parser_at(at);
     }
 
     /// The scripts in the `document.write` output of script `writer` run

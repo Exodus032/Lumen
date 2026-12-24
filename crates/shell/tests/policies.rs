@@ -611,3 +611,36 @@ fn a_sandboxed_document_does_not_download() {
         assert_eq!(outcome, Some(allowed), "{policy}");
     }
 }
+
+/// A `<meta>` policy starts where the parser meets it: scripts before it
+/// may load what it forbids.
+#[test]
+fn scripts_before_a_meta_policy_are_not_subject_to_it() {
+    let ask = "const ask = n => { const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = '/s' + n; document.head.append(l); new Image().src = '/i' + n; fetch('/f' + n).catch(() => {}); try { eval('1'); fetch('/e' + n).catch(() => {}); } catch {} };";
+    let page = format!(
+        "<!doctype html><head><script>{ask} ask(1)</script><script src=/ext></script><meta http-equiv=Content-Security-Policy content=\"default-src 'none'; script-src 'self' 'unsafe-inline'\"><link rel=stylesheet href=/s5><script>ask(6)</script><body><script>document.addEventListener('DOMContentLoaded', () => ask(7)); onload = () => {{ ask(8); document.title = 'done x' }}</script>"
+    );
+    let plain = |path| (path, "", "text/plain", "x");
+    let mut site = vec![
+        ("/ext", "", "text/javascript", "ask(3)"),
+        ("/s1", "", "text/css", ""),
+        ("/s3", "", "text/css", ""),
+    ];
+    site.extend(["/i1", "/i3", "/f1", "/f3", "/e1", "/e3"].map(plain));
+    let (server, _tab, _) = visit("", &page, &site);
+    let mut asked: Vec<String> = server.requests("GET ");
+    asked.retain(|r| {
+        r.contains(" /s")
+            || r.contains(" /i")
+            || r.contains(" /f")
+            || r.contains(" /e") && !r.contains("/ext")
+    });
+    asked.sort();
+    let paths: Vec<&str> = (asked.iter())
+        .filter_map(|r| r.split(' ').find(|w| w.starts_with('/')))
+        .collect();
+    assert_eq!(
+        paths,
+        ["/e1", "/e3", "/f1", "/f3", "/i1", "/i3", "/s1", "/s3"]
+    );
+}

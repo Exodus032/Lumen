@@ -512,6 +512,9 @@ pub struct Client {
     pub cross_site_ancestor: bool,
     /// Its content security policies.
     pub csp: Option<Arc<Csp>>,
+    /// Where the parser was ([`Csp::position`]) when it asked for what is
+    /// requested only now.
+    pub parser: Option<usize>,
     pub referrer_policy: ReferrerPolicy,
 }
 
@@ -542,6 +545,7 @@ impl Client {
             url,
             cross_site_ancestor: false,
             csp: None,
+            parser: None,
             referrer_policy: ReferrerPolicy::default(),
         }
     }
@@ -630,6 +634,7 @@ impl Request {
             .iter()
             .map(|csp| FetchCheck {
                 source: (client.url.to_string(), 0, 0),
+                parser: client.parser.unwrap_or_else(|| csp.position()),
                 ..FetchCheck::new(csp.clone(), destination.directive())
             })
             .collect();

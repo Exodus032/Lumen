@@ -1020,6 +1020,7 @@ impl Engine {
             cross_site_ancestor: self.cross_site_ancestor(),
             url: url.clone(),
             csp: doc.csp.clone(),
+            parser: None,
             referrer_policy: doc.referrer_policy,
         };
         client.set_referrer(url, doc.referrer_policy);
