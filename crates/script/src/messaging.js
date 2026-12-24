@@ -194,7 +194,7 @@ function clone(value, transfer, where, source, many) {
       const tag = tagOf(v);
       if (k.port === true) fail('A MessagePort could not be cloned because it was not transferred.');
       if (k.blob === true) return typeof k.name === 'string' ? `["FI",${text(k.type)},${text(k.name)},${+k.lastModified},${base64(k.bytes)}]` : `["BL",${text(k.type)},${base64(k.bytes)}]`;
-      if (P.isView(k.data) && k.width > 0 && k.height > 0) return `["ID",${+k.width},${+k.height},${ser(k.data)}]`;
+      if (P.isView(k.data) && k.width > 0 && k.height > 0) return `["ID",${+k.width},${+k.height},${ser(k.data)},"${k.colorSpace}","${k.pixelFormat}"]`;
       const offer = many ? undefined : offerOf({ __proto__: null, item: v, at: -1, fail, ticket, undo });
       if (offer) return offer.wire;
       const name = geometryName(v);
@@ -322,7 +322,7 @@ function deserialize(text, ports) {
       case 'BL': return put(new I.Blob([bytesOf(w[2])], { type: w[1] }));
       case 'FI': return put(new I.File([bytesOf(w[4])], w[2], { type: w[1], lastModified: w[3] }));
       case 'FL': return late(() => I.fileList(list(w[1], de)));
-      case 'ID': return late(() => { if (!I.ImageData) I.loadChunk('canvas'); return new I.ImageData(de(w[3]), w[1], w[2]); });
+      case 'ID': return late(() => { if (!I.ImageData) I.loadChunk('canvas'); return new I.ImageData(de(w[3]), w[1], w[2], { __proto__: null, colorSpace: w[4], pixelFormat: w[5] }); });
       case 'IB': if (!I.bitmapFrom) I.loadChunk('canvas'); return put(I.bitmapFrom(w[1], w[2], w[3], w[4] !== 0));
       case 'G': {
         if (!I.geometry) I.loadChunk('dom');

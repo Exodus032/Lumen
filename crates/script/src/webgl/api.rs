@@ -75,7 +75,7 @@ pub mod op {
     pub const STENCIL_MASK: u32 = 55;
     pub const STENCIL_OP: u32 = 56;
     pub const GET_ERROR: u32 = 57;
-    pub const NOOP: u32 = 58;
+    pub const SET_ERROR: u32 = 58;
     pub const VERTEX_ATTRIB_POINTER: u32 = 59;
     pub const ENABLE_VERTEX_ATTRIB_ARRAY: u32 = 60;
     pub const VERTEX_ATTRIB: u32 = 61;
@@ -125,6 +125,7 @@ pub mod op {
     pub const GET_TRANSFORM_FEEDBACK_VARYING: u32 = 105;
     pub const HINT: u32 = 106;
     pub const SAMPLE_COVERAGE: u32 = 107;
+    pub const DRAWING_BUFFER_STORAGE: u32 = 108;
 }
 
 /// Object kinds of `CREATE`/`DELETE`/`IS_OBJECT`.
@@ -146,7 +147,7 @@ const INVALID_INDEX: f64 = 4_294_967_295.0;
 /// `MAX_TEXTURE_SIZE`, `MAX_CUBE_MAP_TEXTURE_SIZE` and
 /// `MAX_RENDERBUFFER_SIZE` ([`tex::MAX_TEXELS`] and the budget of the tab
 /// limit the memory).
-const MAX_TEXTURE_SIZE: u32 = 8192;
+pub(super) const MAX_TEXTURE_SIZE: u32 = 8192;
 /// `MAX_3D_TEXTURE_SIZE` and `MAX_ARRAY_TEXTURE_LAYERS`.
 const MAX_LAYERS: u32 = 2048;
 const MAX_SAMPLES: u32 = raster::MAX_SAMPLES as u32;
@@ -165,6 +166,7 @@ const EXTENSIONS_2: &[&str] = &[
     "WEBGL_compressed_texture_s3tc_srgb",
     "WEBGL_debug_renderer_info",
     "WEBGL_debug_shaders",
+    "WEBGL_lose_context",
     "WEBGL_multi_draw",
 ];
 const EXTENSIONS_1: &[&str] = &[
@@ -174,10 +176,10 @@ const EXTENSIONS_1: &[&str] = &[
     "EXT_float_blend",
     "EXT_frag_depth",
     "EXT_shader_texture_lod",
-    "EXT_sRGB",
     "EXT_texture_compression_bptc",
     "EXT_texture_compression_rgtc",
     "EXT_texture_filter_anisotropic",
+    "EXT_sRGB",
     "KHR_parallel_shader_compile",
     "OES_element_index_uint",
     "OES_standard_derivatives",
@@ -192,6 +194,7 @@ const EXTENSIONS_1: &[&str] = &[
     "WEBGL_debug_renderer_info",
     "WEBGL_debug_shaders",
     "WEBGL_depth_texture",
+    "WEBGL_lose_context",
     "WEBGL_multi_draw",
 ];
 
@@ -1626,10 +1629,23 @@ pub fn call<'js>(
             undef(js)
         }
         op::BLEND_FUNC => {
-            ctx.state.blend_src_rgb = nu(0);
-            ctx.state.blend_dst_rgb = nu(1);
-            ctx.state.blend_src_alpha = nu(2);
-            ctx.state.blend_dst_alpha = nu(3);
+            let factor = |f: u32| matches!(f, 0 | 1 | 0x300..=0x308 | 0x8001..=0x8004);
+            let constant = |f: u32| match f {
+                0x8001 | 0x8002 => 1,
+                0x8003 | 0x8004 => 2,
+                _ => 0,
+            };
+            if !(0..4).all(|i| factor(nu(i))) {
+                ctx.set_error(g::INVALID_ENUM);
+            } else if constant(nu(0)) | constant(nu(1)) == 3 {
+                // Constant color and constant alpha do not go together.
+                ctx.set_error(g::INVALID_OPERATION);
+            } else {
+                ctx.state.blend_src_rgb = nu(0);
+                ctx.state.blend_dst_rgb = nu(1);
+                ctx.state.blend_src_alpha = nu(2);
+                ctx.state.blend_dst_alpha = nu(3);
+            }
             undef(js)
         }
         op::CLEAR => {
@@ -1637,11 +1653,12 @@ pub fn call<'js>(
             undef(js)
         }
         op::CLEAR_COLOR => {
-            ctx.state.clear_color = [n(0) as f32, n(1) as f32, n(2) as f32, n(3) as f32];
+            // (NaN is 0.)
+            ctx.state.clear_color = [0, 1, 2, 3].map(|i| Some(n(i) as f32).filter(|v| !v.is_nan()).unwrap_or(0.0));
             undef(js)
         }
         op::CLEAR_DEPTH => {
-            ctx.state.clear_depth = (n(0) as f32).clamp(0.0, 1.0);
+            ctx.state.clear_depth = (n(0) as f32).max(0.0).min(1.0);
             undef(js)
         }
         op::CLEAR_STENCIL => {
@@ -1653,11 +1670,17 @@ pub fn call<'js>(
             undef(js)
         }
         op::CULL_FACE => {
-            ctx.state.cull_mode = nu(0);
+            match nu(0) {
+                g::FRONT | g::BACK | g::FRONT_AND_BACK => ctx.state.cull_mode = nu(0),
+                _ => ctx.set_error(g::INVALID_ENUM),
+            }
             undef(js)
         }
         op::DEPTH_FUNC => {
-            ctx.state.depth_func = nu(0);
+            match nu(0) {
+                g::NEVER..=g::ALWAYS => ctx.state.depth_func = nu(0),
+                _ => ctx.set_error(g::INVALID_ENUM),
+            }
             undef(js)
         }
         op::DEPTH_MASK => {
@@ -1665,21 +1688,35 @@ pub fn call<'js>(
             undef(js)
         }
         op::DEPTH_RANGE => {
-            ctx.state.depth_range = [(n(0) as f32).clamp(0.0, 1.0), (n(1) as f32).clamp(0.0, 1.0)];
+            if n(0) > n(1) {
+                ctx.set_error(g::INVALID_OPERATION);
+            } else {
+                ctx.state.depth_range = [0, 1].map(|i| (n(i) as f32).max(0.0).min(1.0));
+            }
             undef(js)
         }
         op::FRONT_FACE => {
-            ctx.state.front_face = nu(0);
+            match nu(0) {
+                g::CW | g::CCW => ctx.state.front_face = nu(0),
+                _ => ctx.set_error(g::INVALID_ENUM),
+            }
             undef(js)
         }
         op::LINE_WIDTH => {
-            ctx.state.line_width = n(0) as f32;
+            if n(0) > 0.0 {
+                ctx.state.line_width = n(0) as f32;
+            } else {
+                ctx.set_error(g::INVALID_VALUE);
+            }
             undef(js)
         }
         op::PIXEL_STOREI => {
             let v = n(1);
             let st = &mut ctx.state;
             match nu(0) {
+                0x0CF2..=0x0CF5 | 0x0D02..=0x0D05 | 0x806D | 0x806E if v < 0.0 => {
+                    ctx.set_error(g::INVALID_VALUE);
+                }
                 0x9240 => st.unpack_flip_y = v != 0.0,
                 0x9241 => st.unpack_premultiply = v != 0.0,
                 0x9243 => st.unpack_colorspace = v as u32,
@@ -1721,6 +1758,18 @@ pub fn call<'js>(
             }
             undef(js)
         }
+        op::STENCIL_FUNC | op::STENCIL_MASK | op::STENCIL_OP if faces(nu(0)).is_empty() => {
+            ctx.set_error(g::INVALID_ENUM);
+            undef(js)
+        }
+        op::STENCIL_FUNC if !(g::NEVER..=g::ALWAYS).contains(&nu(1)) => {
+            ctx.set_error(g::INVALID_ENUM);
+            undef(js)
+        }
+        op::STENCIL_OP if !(1..4).all(|i| stencil_action(nu(i))) => {
+            ctx.set_error(g::INVALID_ENUM);
+            undef(js)
+        }
         op::STENCIL_FUNC => {
             for &f in faces(nu(0)) {
                 let face = &mut ctx.state.stencil[f];
@@ -1750,11 +1799,18 @@ pub fn call<'js>(
             ctx.error = g::NO_ERROR;
             num(js, f64::from(error))
         }
-        op::NOOP => undef(js),
+        op::SET_ERROR => {
+            ctx.set_error(nu(0));
+            undef(js)
+        }
+        op::DRAWING_BUFFER_STORAGE => boolean(js, ctx.storage(nu(0), nu(1), nu(2))),
         op::HINT => {
             match nu(0) {
+                _ if !(0x1100..=0x1102).contains(&nu(1)) => ctx.set_error(g::INVALID_ENUM),
                 0x8192 => ctx.state.generate_mipmap_hint = nu(1),
-                0x8B8B => ctx.state.derivative_hint = nu(1),
+                0x8B8B if webgl2 || ctx.extensions.contains("OES_standard_derivatives") => {
+                    ctx.state.derivative_hint = nu(1);
+                }
                 _ => ctx.set_error(g::INVALID_ENUM),
             }
             undef(js)
@@ -2537,8 +2593,23 @@ fn faces(face: u32) -> &'static [usize] {
     match face {
         g::FRONT => &[0],
         g::BACK => &[1],
-        _ => &[0, 1],
+        g::FRONT_AND_BACK => &[0, 1],
+        _ => &[],
     }
+}
+
+fn stencil_action(action: u32) -> bool {
+    matches!(
+        action,
+        g::ZERO
+            | g::KEEP
+            | g::REPLACE
+            | g::INCR
+            | g::DECR
+            | g::INVERT
+            | g::INCR_WRAP
+            | g::DECR_WRAP
+    )
 }
 
 fn set_capability(ctx: &mut GlContext, cap: u32, on: bool) -> bool {
@@ -3992,8 +4063,12 @@ fn get_parameter<'js>(js: &Ctx<'js>, ctx: &mut GlContext, pname: u32) -> Result<
                 },
             ));
         }
-        0x9245 => return Ok(string(js, "Lumen")),
-        0x9246 => return Ok(string(js, "Lumen Software WebGL")),
+        0x9245 if ctx.extensions.contains("WEBGL_debug_renderer_info") => {
+            return Ok(string(js, "Lumen"));
+        }
+        0x9246 if ctx.extensions.contains("WEBGL_debug_renderer_info") => {
+            return Ok(string(js, "Lumen Software WebGL"));
+        }
         0x0BA2 => return a(&i4(st.viewport)),
         0x0C10 => return a(&i4(st.scissor)),
         0x0C22 => return a(&f4(st.clear_color)),
@@ -4083,8 +4158,8 @@ fn get_parameter<'js>(js: &Ctx<'js>, ctx: &mut GlContext, pname: u32) -> Result<
             let enabled = formats.filter(|f| compressed_format(ctx, **f).is_some());
             return a(&enabled.map(|f| f64::from(*f)).collect::<Vec<_>>());
         }
-        0x8B9A => f64::from(read_fb_format().map_or(e::RGBA, |f| f.read_format().0)),
-        0x8B9B => f64::from(read_fb_format().map_or(e::UNSIGNED_BYTE, |f| f.read_format().1)),
+        0x8B9A => f64::from(read_fb_format().map_or(e::UNSIGNED_BYTE, |f| f.read_format().1)),
+        0x8B9B => f64::from(read_fb_format().map_or(e::RGBA, |f| f.read_format().0)),
         // WebGL 2.
         0x8073 | 0x88FF if webgl2 => f64::from(MAX_LAYERS),
         0x8CDF | 0x8824 if webgl2 => 8.0,
@@ -4108,7 +4183,7 @@ fn get_parameter<'js>(js: &Ctx<'js>, ctx: &mut GlContext, pname: u32) -> Result<
         0x8C8B | 0x8C80 if webgl2 => 4.0,
         0x8A34 if webgl2 => 256.0,
         0x9247 if webgl2 => 0.0,
-        0x85B5 if webgl2 => f64::from(st.vao),
+        0x85B5 if webgl2 || ctx.extensions.contains("OES_vertex_array_object") => f64::from(st.vao),
         0x8CAA if webgl2 => f64::from(st.read_framebuffer),
         0x8A28 if webgl2 => f64::from(st.uniform_buffer),
         0x8F36 if webgl2 => f64::from(st.copy_read_buffer),
@@ -4166,7 +4241,7 @@ fn get_parameter<'js>(js: &Ctx<'js>, ctx: &mut GlContext, pname: u32) -> Result<
         0x0D02 if webgl2 => f64::from(st.pack.row_length),
         0x0D04 if webgl2 => f64::from(st.pack.skip_pixels),
         0x0D03 if webgl2 => f64::from(st.pack.skip_rows),
-        0x8B8B if webgl2 => f64::from(st.derivative_hint),
+        0x8B8B if webgl2 || ctx.extensions.contains("OES_standard_derivatives") => f64::from(st.derivative_hint),
         0x84FF if ctx.extensions.contains("EXT_texture_filter_anisotropic") => 16.0,
         _ => {
             ctx.set_error(g::INVALID_ENUM);
