@@ -1238,6 +1238,8 @@ struct JSObject {
     uint8_t is_muted : 1; /* Lumen patch: an error of a muted script */
     uint8_t is_adopted : 1; /* Lumen patch: JS_MarkAdopted() */
     uint8_t has_late_own : 1; /* Lumen patch: JS_MarkLateOwn() */
+    uint8_t is_link : 1; /* Lumen patch: JS_MarkLink() of a proxy */
+    uint8_t has_fixed_proto : 1; /* Lumen patch: JS_MarkLink() of another object */
     uint16_t class_id; /* see JS_CLASS_x */
     /* byte offsets: 16/24 */
     JSShape *shape; /* prototype and property names + flag */
@@ -6623,6 +6625,8 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     p->is_muted = 0;
     p->is_adopted = 0;
     p->has_late_own = 0;
+    p->is_link = 0;
+    p->has_fixed_proto = 0;
     p->is_prototype = 0;
     p->first_weak_ref = NULL;
     p->u.opaque = NULL;
@@ -8965,6 +8969,21 @@ static const char *lumen_generator_name(JSContext *ctx, JSObject *p);
 /* V8's constructor name of a receiver (JSReceiver::GetConstructorName):
    its constructor's name unless "Object", else a `Symbol.toStringTag`
    string, else "Object"; NULL for the global object and no receiver. */
+static JSObject *lumen_shown_proto(JSObject *p);
+static JSValueConst js_proxy_target(JSObject *p);
+
+/* the prototype script sees, without calling anything; for a proxy (the
+   window's named properties) its target */
+static JSObject *js_next_proto(JSObject *p)
+{
+    p = lumen_shown_proto(p->shape->proto);
+    while (p && p->class_id == JS_CLASS_PROXY) {
+        JSValueConst target = js_proxy_target(p);
+        p = JS_IsObject(target) ? JS_VALUE_GET_OBJ(target) : NULL;
+    }
+    return p;
+}
+
 static const char *js_debug_name(JSContext *ctx, JSFunctionBytecode *b);
 
 static const char *lumen_type_name(JSContext *ctx, JSValueConst this_obj, JSObject *global, char *buf, size_t size)
@@ -8996,7 +9015,7 @@ static const char *lumen_type_name(JSContext *ctx, JSValueConst this_obj, JSObje
             return buf;
         }
     }
-    for (o = p, depth = 0; o && depth < 64; o = o->shape->proto, depth++) {
+    for (o = p, depth = 0; o && depth < 64; o = js_next_proto(o), depth++) {
         JSValue c, n;
         if (o->class_id == JS_CLASS_PROXY)
             break;
@@ -9169,7 +9188,7 @@ static JSAtom lumen_method_name(JSContext *ctx, JSTraceFrame *f)
             key += 4;
         name = *key ? JS_NewAtom(ctx, key) : JS_ATOM_NULL;
         JS_FreeCString(ctx, s);
-        for (o = first; o && name != JS_ATOM_NULL && o->class_id != JS_CLASS_PROXY; o = o->shape->proto) {
+        for (o = first; o && name != JS_ATOM_NULL && o->class_id != JS_CLASS_PROXY; o = js_next_proto(o)) {
             JSProperty *pr;
             JSShapeProperty *prs = find_own_property(&pr, o, name);
             if (prs) {
@@ -9180,7 +9199,7 @@ static JSAtom lumen_method_name(JSContext *ctx, JSTraceFrame *f)
         }
         JS_FreeAtom(ctx, name);
     }
-    for (o = first; o && o->class_id != JS_CLASS_PROXY; o = o->shape->proto) {
+    for (o = first; o && o->class_id != JS_CLASS_PROXY; o = js_next_proto(o)) {
         JSShapeProperty *prs = get_shape_prop(o->shape);
         for (i = 0; i < o->shape->prop_count; i++, prs++) {
             if (prs->atom == JS_ATOM_NULL || !(prs->flags & JS_PROP_ENUMERABLE) ||
@@ -9569,7 +9588,7 @@ static JSValue js_get_string_prop(JSContext *ctx, JSValueConst obj, JSAtom prop,
 static JSValue js_peek_string_prop(JSContext *ctx, JSValueConst obj, JSAtom prop, JSAtom def)
 {
     JSObject *o = JS_VALUE_GET_OBJ(obj);
-    for (; o && o->class_id != JS_CLASS_PROXY; o = o->shape->proto) {
+    for (; o && o->class_id != JS_CLASS_PROXY; o = js_next_proto(o)) {
         JSValue v = lumen_own_data(o, prop);
         if (JS_IsString(v))
             return js_dup(v);
@@ -9902,7 +9921,7 @@ static void js_put_atom(JSContext *ctx, DynBuf *d, JSAtom atom)
 /* a data property of 'p' or of its prototypes */
 static JSValueConst js_peek_prop(JSContext *ctx, JSObject *p, JSAtom prop)
 {
-    for (; p && p->class_id != JS_CLASS_PROXY; p = p->shape->proto) {
+    for (; p && p->class_id != JS_CLASS_PROXY; p = js_next_proto(p)) {
         JSProperty *pr;
         JSShapeProperty *prs = find_own_property(&pr, p, prop);
         if (prs) {
@@ -10394,6 +10413,13 @@ static int js_throw_delete(JSContext *ctx, int flags, JSValueConst obj, JSAtom p
     return -1;
 }
 
+static const char js_invalid_lhs[][64] = {
+    "Invalid left-hand side in assignment",
+    "Invalid left-hand side expression in prefix operation",
+    "Invalid left-hand side expression in postfix operation",
+    "Invalid left-hand side in for-loop",
+};
+
 static int js_throw_const_assign(JSContext *ctx)
 {
     JS_ThrowTypeError(ctx, "Assignment to constant variable.");
@@ -10545,12 +10571,27 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
     }
 }
 
+/* Lumen patch: helper proxies of the browser in prototype chains (links).
+   Lookups go through them; as prototypes script sees what they stand for,
+   their target. */
+static bool lumen_called_by_platform(JSContext *ctx);
+static no_inline int lumen_ask_late_own(JSContext *ctx, JSObject *p, JSAtom prop,
+                                        bool enumerable);
+
+static JSObject *lumen_shown_proto(JSObject *p)
+{
+    while (unlikely(p && p->is_link))
+        p = JS_VALUE_GET_OBJ(p->u.proxy_data->target);
+    return p;
+}
+
 /* return -1 (exception) or true/false */
 static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
                                    JSValueConst proto_val, bool throw_flag)
 {
     JSObject *proto, *p, *p1;
     JSShape *sh;
+    bool relink;
 
     if (throw_flag) {
         if (JS_VALUE_GET_TAG(obj) == JS_TAG_NULL ||
@@ -10580,9 +10621,19 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
     sh = p->shape;
     if (sh->proto == proto)
         return true;
+    relink = sh->proto && sh->proto->is_link && !lumen_called_by_platform(ctx);
+    if (relink && lumen_shown_proto(sh->proto) == proto)
+        return true;
     if (p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT])) {
         if (throw_flag) {
             JS_ThrowTypeError(ctx, "Immutable prototype object 'Object.prototype' cannot have their prototype set");
+            return -1;
+        }
+        return false;
+    }
+    if (unlikely(p->has_fixed_proto)) {
+        if (throw_flag) {
+            js_throw_msg(ctx, JS_TYPE_ERROR, "Immutable prototype object '%V' cannot have their prototype set", obj);
             return -1;
         }
         return false;
@@ -10608,9 +10659,18 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
                 }
             }
             /* Note: for Proxy objects, proto is NULL */
-            p1 = p1->shape->proto;
+            p1 = p1->is_link ? lumen_shown_proto(p1) : p1->shape->proto;
         } while (p1 != NULL);
-        js_dup(proto_val);
+        if (relink) {
+            /* The link stays, in front of the new prototype. */
+            JSValue link = JS_NewProxy(ctx, proto_val, sh->proto->u.proxy_data->handler);
+            if (JS_IsException(link))
+                return -1;
+            proto = JS_VALUE_GET_OBJ(link);
+            proto->is_link = 1;
+        } else {
+            js_dup(proto_val);
+        }
     }
 
     if (js_shape_prepare_update(ctx, p, NULL))
@@ -10676,10 +10736,12 @@ JSValue JS_GetPrototype(JSContext *ctx, JSValueConst obj)
     if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT) {
         JSObject *p;
         p = JS_VALUE_GET_OBJ(obj);
-        if (unlikely(p->class_id == JS_CLASS_PROXY)) {
+        if (unlikely(p->class_id == JS_CLASS_PROXY && !p->is_link)) {
             val = js_proxy_getPrototypeOf(ctx, obj);
         } else {
-            p = p->shape->proto;
+            p = p->is_link ? lumen_shown_proto(p) : p->shape->proto;
+            if (unlikely(p && p->is_link) && !lumen_called_by_platform(ctx))
+                p = lumen_shown_proto(p);
             if (!p)
                 val = JS_NULL;
             else
@@ -10738,7 +10800,7 @@ static int JS_OrdinaryIsInstanceOf(JSContext *ctx, JSValueConst val,
     proto = JS_VALUE_GET_OBJ(obj_proto);
     p = JS_VALUE_GET_OBJ(val);
     for(;;) {
-        proto1 = p->shape->proto;
+        proto1 = p->is_link ? lumen_shown_proto((JSObject *)p) : p->shape->proto;
         if (!proto1) {
             /* slow case if proxy in the prototype chain */
             if (unlikely(p->class_id == JS_CLASS_PROXY)) {
@@ -18886,7 +18948,10 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
        prototype chain */
     obj1 = js_dup(obj);
     for(;;) {
-        if (JS_GetOwnPropertyNamesInternal(ctx, &tab_atom, &tab_atom_count,
+        p = JS_VALUE_GET_OBJ(obj1);
+        if ((unlikely(p->has_late_own) &&
+             lumen_ask_late_own(ctx, p, JS_ATOM_NULL, true)) ||
+            JS_GetOwnPropertyNamesInternal(ctx, &tab_atom, &tab_atom_count,
                                            JS_VALUE_GET_OBJ(obj1),
                                            JS_GPN_STRING_MASK | JS_GPN_SET_ENUM)) {
             JS_FreeValue(ctx, obj1);
@@ -19249,7 +19314,7 @@ static __exception int js_op_using_check(JSContext *ctx, JSValueConst val,
     if (JS_IsNull(val) || JS_IsUndefined(val))
         return 0;
     if (!JS_IsObject(val)) {
-        JS_ThrowTypeErrorNotAnObject(ctx);
+        JS_ThrowTypeError(ctx, "An object is expected with `using` declarations");
         return -1;
     }
     if (hint == 1) {
@@ -20249,10 +20314,10 @@ static bool lumen_called_by_platform(JSContext *ctx)
 }
 
 /* Lumen patch: objects whose own properties are defined when needed. Lookups
-   that miss reach a proxy further up the prototype chain; reflection on the
-   object itself asks its realm's hook `(object, name, undefined for all,
-   false for the enumerable ones or null for its prototype)`, which
-   defines them and returns true (false: not an object of that realm). */
+   that miss reach a link further up the prototype chain; reflection on the
+   object itself asks its realm's hook `(object, name, undefined for all or
+   false for the enumerable ones)`, which defines them and returns true
+   (false: not an object of that realm). */
 JS_EXTERN void JS_SetLateOwnHook(JSContext *ctx, JSValueConst hook);
 void JS_SetLateOwnHook(JSContext *ctx, JSValueConst hook)
 {
@@ -20264,6 +20329,20 @@ void JS_MarkLateOwn(JSValueConst obj, bool late)
 {
     if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)
         JS_VALUE_GET_OBJ(obj)->has_late_own = late;
+}
+
+/* Lumen patch: a proxy becomes a link (see lumen_shown_proto()), another
+   object keeps its prototype for good, as the window does. */
+JS_EXTERN void JS_MarkLink(JSValueConst obj);
+void JS_MarkLink(JSValueConst obj)
+{
+    if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT) {
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        if (p->class_id == JS_CLASS_PROXY)
+            p->is_link = 1;
+        else
+            p->has_fixed_proto = 1;
+    }
 }
 
 /* Lumen patch: gives the members of an interface written with class syntax
@@ -20309,7 +20388,7 @@ int JS_FixInterface(JSContext *ctx, JSValueConst obj, bool is_ctor, bool lock)
 }
 
 static no_inline int lumen_ask_late_own(JSContext *ctx, JSObject *p, JSAtom prop,
-                                        int proto)
+                                        bool enumerable)
 {
     JSValue key = JS_UNDEFINED, ret;
     JSValueConst args[2];
@@ -20327,12 +20406,9 @@ static no_inline int lumen_ask_late_own(JSContext *ctx, JSObject *p, JSAtom prop
                     (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET))
             return 0;
     }
-    /* (Script's `x.__proto__` arrives through the proxy's trap: 2.) */
-    if (proto < 2 && lumen_called_by_platform(ctx))
+    if (lumen_called_by_platform(ctx))
         return 0;
-    if (proto > 0)
-        key = JS_NULL;
-    else if (proto < 0)
+    if (enumerable)
         key = JS_FALSE;
     if (prop != JS_ATOM_NULL) {
         key = JS_AtomToString(ctx, prop);
@@ -20377,7 +20453,7 @@ static force_inline int js_late_own(JSContext *ctx, JSValueConst obj, JSAtom pro
     if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT ||
         likely(!JS_VALUE_GET_OBJ(obj)->has_late_own))
         return 0;
-    return lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(obj), prop, 0);
+    return lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(obj), prop, false);
 }
 
 /* The same before listing the enumerable properties of `obj` or adding some. */
@@ -20386,7 +20462,7 @@ static force_inline int js_late_own_enumerable(JSContext *ctx, JSValueConst obj)
     if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT ||
         likely(!JS_VALUE_GET_OBJ(obj)->has_late_own))
         return 0;
-    return lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(obj), JS_ATOM_NULL, -1);
+    return lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(obj), JS_ATOM_NULL, true);
 }
 
 static JSContext *lumen_find_realm(JSRuntime *rt, int32_t id)
@@ -21140,6 +21216,10 @@ static JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst f
 #define JS_THROW_PRIVATE_METHOD_WRITE 5
 #define JS_THROW_PRIVATE_NO_GETTER    6
 #define JS_THROW_PRIVATE_NO_SETTER    7
+#define JS_THROW_LHS_ASSIGN           8 /* see js_invalid_lhs */
+#define JS_THROW_LHS_PREFIX           9
+#define JS_THROW_LHS_POSTFIX         10
+#define JS_THROW_LHS_FOR             11
             {
                 JSAtom atom;
                 int type;
@@ -21148,6 +21228,9 @@ static JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst f
                 pc += 5;
                 if (type == JS_THROW_VAR_RO)
                     js_throw_const_assign(ctx);
+                else
+                if (type >= JS_THROW_LHS_ASSIGN)
+                    JS_ThrowReferenceError(ctx, "%s", js_invalid_lhs[(type - JS_THROW_LHS_ASSIGN) & 3]);
                 else
                 if (type == JS_THROW_PRIVATE_METHOD_WRITE)
                     js_throw_msg(ctx, JS_TYPE_ERROR, "Private method '%A' is not writable", atom);
@@ -24694,6 +24777,8 @@ enum {
     TOK_YIELD,
     TOK_AWAIT, /* must be last */
     TOK_OF,     /* only used for js_parse_skip_parens_token() */
+    TOK_POST_DEC, /* only used for get_lvalue() */
+    TOK_POST_INC,
 };
 
 #define TOK_FIRST_KEYWORD   TOK_NULL
@@ -24937,6 +25022,8 @@ typedef struct JSParseState {
     const char *filename;
     JSToken token;
     bool got_lf; /* true if got line feed before the current token */
+    bool last_is_await; /* the token before is `await` */
+    bool last_is_template; /* the last call is of a tagged template */
     const uint8_t *last_ptr;
     const uint8_t *buf_start;
     const uint8_t *buf_ptr;
@@ -25093,35 +25180,82 @@ int JS_PRINTF_FORMAT_ATTR(2, 3) js_parse_error(JSParseState *s, JS_PRINTF_FORMAT
 
 static __exception int next_token(JSParseState *s);
 
-static int js_parse_expect(JSParseState *s, int tok)
+/* V8's ParserBase::ReportUnexpectedToken() */
+static int js_parse_unexpected(JSParseState *s)
 {
     char buf[ATOM_GET_STR_BUF_SIZE];
-
-    if (s->token.val == tok)
-        return next_token(s);
+    JSAtom name;
 
     switch(s->token.val) {
     case TOK_EOF:
         return js_parse_error(s, "Unexpected end of input");
     case TOK_NUMBER:
-        return js_parse_error(s, "Unexpected number");
+        return js_parse_error(s, "Unexpected number in");
     case TOK_STRING:
         return js_parse_error(s, "Unexpected string");
     case TOK_TEMPLATE:
-        return js_parse_error(s, "Unexpected string template");
+        return js_parse_error(s, "Unexpected template string");
     case TOK_REGEXP:
-        return js_parse_error(s, "Unexpected regexp");
+        return js_parse_error(s, "Unexpected regular expression");
+    case TOK_ENUM:
+    case TOK_AWAIT:
+        return js_parse_error(s, "Unexpected reserved word");
+    case TOK_IMPLEMENTS:
+    case TOK_INTERFACE:
+    case TOK_LET:
+    case TOK_PACKAGE:
+    case TOK_PRIVATE:
+    case TOK_PROTECTED:
+    case TOK_PUBLIC:
+    case TOK_STATIC:
+    case TOK_YIELD:
+        if (s->cur_func && s->cur_func->is_strict_mode)
+            return js_parse_error(s, "Unexpected strict mode reserved word");
+        /* fall thru */
     case TOK_IDENT:
+    case TOK_PRIVATE_NAME:
+        name = s->token.u.ident.atom;
+        if (s->token.val == TOK_IDENT && s->token.u.ident.is_reserved) {
+            if (s->token.u.ident.has_escape)
+                return js_parse_error(s, "Keyword must not contain escaped characters");
+            if (name == JS_ATOM_await || name == JS_ATOM_enum)
+                return js_parse_error(s, "Unexpected reserved word");
+            if (name >= JS_ATOM_implements && name <= JS_ATOM_yield)
+                return js_parse_error(s, "Unexpected strict mode reserved word");
+        }
         return js_parse_error(s, "Unexpected identifier '%s'",
-                              JS_AtomGetStr(s->ctx, buf, sizeof(buf),
-                                            s->token.u.ident.atom));
+                              JS_AtomGetStr(s->ctx, buf, sizeof(buf), name));
     case TOK_ERROR:
         return js_parse_error(s, "Invalid or unexpected token");
     default:
+        if (s->token.val == '\\' || s->token.val == '@')
+            return js_parse_error(s, "Invalid or unexpected token");
         return js_parse_error(s, "Unexpected token '%.*s'",
                               (int)(s->buf_ptr - s->token.ptr),
                               (const char *)s->token.ptr);
     }
+}
+
+static int js_parse_redeclared(JSParseState *s, JSAtom name)
+{
+    char buf[ATOM_GET_STR_BUF_SIZE];
+    return js_parse_error(s, "Identifier '%s' has already been declared",
+                          JS_AtomGetStr(s->ctx, buf, sizeof(buf), name));
+}
+
+static int js_parse_expect(JSParseState *s, int tok)
+{
+    if (s->token.val == tok)
+        return next_token(s);
+    return js_parse_unexpected(s);
+}
+
+/* the ',' between the arguments of a call */
+static int js_parse_argument_end(JSParseState *s)
+{
+    if (s->token.val == ',')
+        return next_token(s);
+    return js_parse_error(s, "missing ) after argument list");
 }
 
 static int js_parse_expect_semi(JSParseState *s)
@@ -25131,17 +25265,12 @@ static int js_parse_expect_semi(JSParseState *s)
         if (s->token.val == TOK_EOF || s->token.val == '}' || s->got_lf) {
             return 0;
         }
-        return js_parse_error(s, "expecting '%c'", ';');
+        /* `await x` where it is a name */
+        if (s->last_is_await && !(s->cur_func->func_kind & JS_FUNC_ASYNC))
+            return js_parse_error(s, "await is only valid in async functions and the top level bodies of modules");
+        return js_parse_unexpected(s);
     }
     return next_token(s);
-}
-
-static int js_parse_error_reserved_identifier(JSParseState *s)
-{
-    char buf1[ATOM_GET_STR_BUF_SIZE];
-    return js_parse_error(s, "'%s' is a reserved identifier",
-                          JS_AtomGetStr(s->ctx, buf1, sizeof(buf1),
-                                        s->token.u.ident.atom));
 }
 
 static __exception int js_parse_template_part(JSParseState *s,
@@ -25189,7 +25318,7 @@ static __exception int js_parse_template_part(JSParseState *s,
         } else if (c >= 0x80) {
             c = utf8_decode(p - 1, &p_next);
             if (p_next == p) {
-                js_parse_error(s, "invalid UTF-8 sequence");
+                js_parse_error(s, "Invalid or unexpected token");
                 goto fail;
             }
             p = p_next;
@@ -25207,10 +25336,22 @@ static __exception int js_parse_template_part(JSParseState *s,
     return 0;
 
  unexpected_eof:
-    js_parse_error(s, "unexpected end of string");
+    js_parse_error(s, "Unexpected end of input");
  fail:
     string_buffer_free(b);
     return -1;
+}
+
+/* whether `u{...}` is an escape above U+10FFFF */
+static bool js_is_big_code_point(const uint8_t *p, const uint8_t *end)
+{
+    uint32_t c = 0;
+    if (end - p < 3 || p[0] != 'u' || p[1] != '{')
+        return false;
+    for (p += 2; p < end && from_hex(*p) >= 0; p++)
+        if (c <= 0x10FFFF)
+            c = c * 16 + from_hex(*p);
+    return p < end && *p == '}' && c > 0x10FFFF;
 }
 
 static __exception int js_parse_string(JSParseState *s, int sep,
@@ -25291,7 +25432,7 @@ static __exception int js_parse_string(JSParseState *s, int sep,
                 if ((c >= '0' && c <= '9')
                 &&  (s->cur_func->is_strict_mode || sep == '`')) {
                     if (do_throw) {
-                        js_parse_error(s, "%s are not allowed in %s",
+                        js_parse_error(s, "%s are not allowed in %s.",
                                        (c >= '8') ? "\\8 and \\9" : "Octal escape sequences",
                                        (sep == '`') ? "template strings" : "strict mode");
                     }
@@ -25309,8 +25450,10 @@ static __exception int js_parse_string(JSParseState *s, int sep,
                     ret = lre_parse_escape(&p, true);
                     if (ret == -1) {
                         if (do_throw) {
-                            js_parse_error(s, "Invalid %s escape sequence",
-                                           c == 'u' ? "Unicode" : "hexadecimal");
+                            js_parse_error(s, js_is_big_code_point(p, s->buf_end) ?
+                                           "Undefined Unicode code-point" : c == 'u' ?
+                                           "Invalid Unicode escape sequence" :
+                                           "Invalid hexadecimal escape sequence");
                         }
                         goto fail;
                     } else if (ret < 0) {
@@ -25342,11 +25485,11 @@ static __exception int js_parse_string(JSParseState *s, int sep,
 
  invalid_utf8:
     if (do_throw)
-        js_parse_error(s, "invalid UTF-8 sequence");
+        js_parse_error(s, "Invalid or unexpected token");
     goto fail;
  invalid_char:
     if (do_throw)
-        js_parse_error(s, "unexpected end of string");
+        js_parse_error(s, "Invalid or unexpected token");
  fail:
     string_buffer_free(b);
     return -1;
@@ -25376,7 +25519,7 @@ static __exception int js_parse_regexp(JSParseState *s)
     for(;;) {
         if (p >= s->buf_end) {
         eof_error:
-            js_parse_error(s, "unexpected end of regexp");
+            js_parse_error(s, "Invalid regular expression: missing /");
             goto fail;
         }
         c = *p++;
@@ -25411,14 +25554,14 @@ static __exception int js_parse_regexp(JSParseState *s)
             c = utf8_decode(p - 1, &p_next);
             if (p_next == p) {
             invalid_utf8:
-                js_parse_error(s, "invalid UTF-8 sequence");
+                js_parse_error(s, "Invalid or unexpected token");
                 goto fail;
             }
             p = p_next;
             /* LS or PS are considered as line terminator */
             if (c == CP_LS || c == CP_PS) {
             eol_error:
-                js_parse_error(s, "unexpected line terminator in regexp");
+                js_parse_error(s, "Invalid regular expression: missing /");
                 goto fail;
             }
         }
@@ -25583,6 +25726,21 @@ static JSAtom parse_ident(JSParseState *s, const uint8_t **pp,
 }
 
 
+/* V8's messages for a number that ends in the wrong place, `p` */
+static int js_parse_number_error(JSParseState *s, const uint8_t *start, const uint8_t *p)
+{
+    const uint8_t *q;
+    if (start[0] == '0' && start[1] == '_')
+        return js_parse_error(s, "Numeric separator can not be used after leading 0.");
+    for (q = start; q < s->buf_end && (is_digit(*q) || *q == '_' || from_hex(*q) >= 0); q++) {
+        if (*q == '_' && q[1] == '_')
+            return js_parse_error(s, "Only one underscore is allowed as numeric separator");
+        if (*q == '_' && from_hex(q[1]) < 0)
+            return js_parse_error(s, "Numeric separators are not allowed at the end of numeric literals");
+    }
+    return js_parse_error(s, "Invalid or unexpected token");
+}
+
 static __exception int next_token(JSParseState *s)
 {
     const uint8_t *p, *p_next;
@@ -25595,6 +25753,8 @@ static __exception int next_token(JSParseState *s)
         return -1;
     }
 
+    s->last_is_await = s->token.val == TOK_AWAIT ||
+        (s->token.val == TOK_IDENT && s->token.u.ident.atom == JS_ATOM_await);
     free_token(s, &s->token);
 
     p = s->last_ptr = s->buf_ptr;
@@ -25651,7 +25811,7 @@ static __exception int next_token(JSParseState *s)
             p += 2;
             for(;;) {
                 if (*p == '\0' && p >= s->buf_end) {
-                    js_parse_error(s, "unexpected end of comment");
+                    js_parse_error(s, "Invalid or unexpected token");
                     goto fail;
                 }
                 if (p[0] == '*' && p[1] == '/') {
@@ -25768,7 +25928,7 @@ static __exception int next_token(JSParseState *s)
                     goto invalid_utf8;
             }
             if (!lre_js_is_ident_first(c)) {
-                js_parse_error(s, "invalid first character of private name");
+                js_parse_error(s, "Invalid or unexpected token");
                 goto fail;
             }
             p = p_next;
@@ -25795,7 +25955,11 @@ static __exception int next_token(JSParseState *s)
     case '0':
         /* in strict mode, octal literals are not accepted */
         if (is_digit(p[1]) && (s->cur_func->is_strict_mode)) {
-            js_parse_error(s, "Octal literals are not allowed in strict mode");
+            const uint8_t *q = p;
+            while (is_digit(*q) && *q < '8')
+                q++;
+            js_parse_error(s, is_digit(*q) ? "Decimals with leading zeros are not allowed in strict mode." :
+                           "Octal literals are not allowed in strict mode.");
             goto fail;
         }
         goto parse_number;
@@ -25819,7 +25983,7 @@ static __exception int next_token(JSParseState *s)
                 lre_js_is_ident_next(utf8_decode(p, &p1))) {
                 JS_FreeValue(s->ctx, ret);
                 s->col_num = max_int(1, s->mark - s->eol);
-                js_parse_error(s, "invalid number literal");
+                js_parse_number_error(s, s->token.ptr, p);
                 goto fail;
             }
             s->token.val = TOK_NUMBER;
@@ -26028,7 +26192,7 @@ static __exception int next_token(JSParseState *s)
                     ident_has_escape = false;
                     goto has_ident;
                 } else {
-                    js_parse_error(s, "unexpected character");
+                    js_parse_error(s, "Invalid or unexpected token");
                     goto fail;
                 }
             }
@@ -26045,7 +26209,7 @@ static __exception int next_token(JSParseState *s)
     return 0;
 
  invalid_utf8:
-    js_parse_error(s, "invalid UTF-8 sequence");
+    js_parse_error(s, "Invalid or unexpected token");
  fail:
     s->token.val = TOK_ERROR;
     return -1;
@@ -26053,21 +26217,83 @@ static __exception int next_token(JSParseState *s)
 
 #endif // QJS_DISABLE_PARSER
 
+/* bytes that add no UTF-16 unit: one of a two-byte character, two of the
+   three- and four-byte ones */
+static uint32_t js_extra_bytes(const uint8_t *p, const uint8_t *end)
+{
+    uint32_t n = 0;
+    for (; p < end; p++)
+        n += (*p >= 0x80 && *p < 0xC0) - (*p >= 0xF0);
+    return n;
+}
+
+/* V8's JSON errors. Positions count UTF-16 units. */
 static int json_parse_error(JSParseState *s, const uint8_t *curp, const char *msg)
 {
     const uint8_t *p, *line_start;
-    int position = curp - s->buf_start;
     int line = 1;
     for (line_start = p = s->buf_start; p < curp; p++) {
-        /* column count does not account for TABs nor wide characters */
+        if (*p == '\r' && p + 1 < curp && p[1] == '\n')
+            p++;
         if (*p == '\r' || *p == '\n') {
-            p += 1 + (p[0] == '\r' && p[1] == '\n');
             line++;
-            line_start = p;
+            line_start = p + 1;
         }
     }
-    return js_parse_error(s, "%s in JSON at position %d (line %d column %d)",
-                          msg, position, line, (int)(p - line_start) + 1);
+    js_throw_msg(s->ctx, JS_SYNTAX_ERROR, "%s JSON at position %d (line %d column %d)", msg,
+                                      (int)(curp - s->buf_start - js_extra_bytes(s->buf_start, curp)), line,
+                                      (int)(curp - line_start - js_extra_bytes(line_start, curp)) + 1);
+    return -1;
+}
+
+/* the character at 'p' fits nowhere */
+static int json_parse_unexpected(JSParseState *s, const uint8_t *p)
+{
+    JSContext *ctx = s->ctx;
+    size_t len = s->buf_end - s->buf_start;
+    const char *src = (const char *)s->buf_start, *fmt;
+    JSValue str, part, c;
+    int pos, n;
+
+    if (p >= s->buf_end) {
+        JS_ThrowSyntaxError(ctx, "Unexpected end of JSON input");
+        return -1;
+    }
+    if (*p == '"')
+        return json_parse_error(s, p, "Unexpected string in");
+    if (is_digit(*p) || *p == '-')
+        return json_parse_error(s, p, "Unexpected number in");
+    if ((len == 15 && !memcmp(src, "[object Object]", len)) || (len == 9 && !memcmp(src, "undefined", len)) ||
+        (len == 8 && !memcmp(src, "Infinity", len)) || (len == 3 && !memcmp(src, "NaN", len))) {
+        JS_ThrowSyntaxError(ctx, "\"%s\" is not valid JSON", src);
+        return -1;
+    }
+    str = JS_NewStringLen(ctx, src, len);
+    if (JS_IsException(str))
+        return -1;
+    n = JS_VALUE_GET_STRING(str)->len;
+    pos = p - s->buf_start - js_extra_bytes(s->buf_start, p);
+    /* 10 characters to each side, of a text of 20 or more */
+    if (n < 20) {
+        fmt = "Unexpected token '%V', \"%V\" is not valid JSON";
+        part = js_dup(str);
+    } else if (pos < 10) {
+        fmt = "Unexpected token '%V', \"%V\"... is not valid JSON";
+        part = js_sub_string(ctx, JS_VALUE_GET_STRING(str), 0, pos + 10);
+    } else if (pos < n - 10) {
+        fmt = "Unexpected token '%V', ...\"%V\"... is not valid JSON";
+        part = js_sub_string(ctx, JS_VALUE_GET_STRING(str), pos - 10, pos + 10);
+    } else {
+        fmt = "Unexpected token '%V', ...\"%V\" is not valid JSON";
+        part = js_sub_string(ctx, JS_VALUE_GET_STRING(str), pos - 10, n);
+    }
+    c = js_sub_string(ctx, JS_VALUE_GET_STRING(str), pos, pos + 1);
+    if (!JS_IsException(part) && !JS_IsException(c))
+        js_throw_msg(ctx, JS_SYNTAX_ERROR, fmt, c, part);
+    JS_FreeValue(ctx, c);
+    JS_FreeValue(ctx, part);
+    JS_FreeValue(ctx, str);
+    return -1;
 }
 
 static int json_parse_string(JSParseState *s, const uint8_t **pp)
@@ -26105,7 +26331,7 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
         if (c == '"')
             break;
         if (c < 0x20) {
-            json_parse_error(s, p - 1, "Bad control character in string literal");
+            json_parse_error(s, p - 1, "Bad control character in string literal in");
             goto fail;
         }
         if (c == '\\') {
@@ -26124,7 +26350,7 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
                 for(i = 0; i < 4; i++) {
                     int h = from_hex(*p++);
                     if (h < 0) {
-                        json_parse_error(s, p - 1, "Bad Unicode escape");
+                        json_parse_error(s, p - 1, "Bad Unicode escape in");
                         goto fail;
                     }
                     c = (c << 4) | h;
@@ -26133,14 +26359,14 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
             default:
                 if (p > s->buf_end)
                     goto end_of_input;
-                json_parse_error(s, p - 1, "Bad escaped character");
+                json_parse_error(s, p - 1, "Bad escaped character in");
                 goto fail;
             }
         } else
         if (c >= 0x80) {
             c = utf8_decode(p - 1, &p_next);
             if (p_next == p) {
-                json_parse_error(s, p - 1, "Bad UTF-8 sequence");
+                json_parse_error(s, p - 1, "Bad UTF-8 sequence in");
                 goto fail;
             }
             p = p_next;
@@ -26155,7 +26381,7 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
     return 0;
 
  end_of_input:
-    js_parse_error(s, "Unexpected end of JSON input");
+    json_parse_error(s, s->buf_end, "Unterminated string in");
  fail:
     string_buffer_free(b);
     return -1;
@@ -26170,10 +26396,10 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
         p++;
 
     if (!is_digit(*p))
-        return js_parse_error(s, "Unexpected token '%c'", *p_start);
+        return json_parse_unexpected(s, p_start);
 
     if (p[0] == '0' && is_digit(p[1]))
-        return json_parse_error(s, p, "Unexpected number");
+        return json_parse_error(s, p + 1, "Unexpected number in");
 
     while (is_digit(*p))
         p++;
@@ -26181,7 +26407,7 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
     if (*p == '.') {
         p++;
         if (!is_digit(*p))
-            return json_parse_error(s, p, "Unterminated fractional number");
+            return json_parse_error(s, p, "Unterminated fractional number in");
         while (is_digit(*p))
             p++;
     }
@@ -26190,7 +26416,7 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
         if (*p == '+' || *p == '-')
             p++;
         if (!is_digit(*p))
-            return json_parse_error(s, p, "Exponent part is missing a number");
+            return json_parse_error(s, p, "Exponent part is missing a number in");
         while (is_digit(*p))
             p++;
     }
@@ -26200,46 +26426,10 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
     return 0;
 }
 
-/* 'c' is the first character. Return JS_ATOM_NULL in case of error */
-static JSAtom json_parse_ident(JSParseState *s, const uint8_t **pp, int c)
-{
-    const uint8_t *p;
-    char ident_buf[128], *buf;
-    size_t ident_size, ident_pos;
-    JSAtom atom;
-
-    p = *pp;
-    buf = ident_buf;
-    ident_size = sizeof(ident_buf);
-    ident_pos = 0;
-    for(;;) {
-        buf[ident_pos++] = c;
-        c = *p;
-        if (c >= 128 ||
-            !((lre_id_continue_table_ascii[c >> 5] >> (c & 31)) & 1))
-            break;
-        p++;
-        if (unlikely(ident_pos >= ident_size - UTF8_CHAR_LEN_MAX)) {
-            if (ident_realloc(s->ctx, &buf, &ident_size, ident_buf)) {
-                atom = JS_ATOM_NULL;
-                goto done;
-            }
-        }
-    }
-    /* buf contains pure ASCII */
-    atom = JS_NewAtomLen(s->ctx, buf, ident_pos);
- done:
-    if (unlikely(buf != ident_buf))
-        js_free(s->ctx, buf);
-    *pp = p;
-    return atom;
-}
-
 static __exception int json_next_token(JSParseState *s)
 {
-    const uint8_t *p, *p_next;
+    const uint8_t *p;
     int c;
-    JSAtom atom;
 
     if (js_check_stack_overflow(s->ctx->rt, 1000)) {
         JS_ThrowStackOverflow(s->ctx);
@@ -26296,41 +26486,31 @@ static __exception int json_next_token(JSParseState *s)
     case '/':
         /* JSON does not accept comments */
         goto def_token;
-    case 'a': case 'b': case 'c': case 'd':
-    case 'e': case 'f': case 'g': case 'h':
-    case 'i': case 'j': case 'k': case 'l':
-    case 'm': case 'n': case 'o': case 'p':
-    case 'q': case 'r': case 's': case 't':
-    case 'u': case 'v': case 'w': case 'x':
-    case 'y': case 'z':
-    case 'A': case 'B': case 'C': case 'D':
-    case 'E': case 'F': case 'G': case 'H':
-    case 'I': case 'J': case 'K': case 'L':
-    case 'M': case 'N': case 'O': case 'P':
-    case 'Q': case 'R': case 'S': case 'T':
-    case 'U': case 'V': case 'W': case 'X':
-    case 'Y': case 'Z':
-    case '_':
-    case '$':
-        /* identifier : only pure ascii characters are accepted */
-        p++;
-        atom = json_parse_ident(s, &p, c);
-        if (atom == JS_ATOM_NULL)
-            goto fail;
-        s->token.u.ident.atom = atom;
+    case 't':
+    case 'f':
+    case 'n': {
+        const char *q = c == 't' ? "true" : c == 'f' ? "false" : "null";
+        for (; *q; q++, p++) {
+            if (p >= s->buf_end || *p != *q) {
+                json_parse_unexpected(s, p);
+                goto fail;
+            }
+        }
+        s->token.u.ident.atom = c == 't' ? JS_ATOM_true : c == 'f' ? JS_ATOM_false : JS_ATOM_null;
         s->token.u.ident.has_escape = false;
         s->token.u.ident.is_reserved = false;
         s->token.val = TOK_IDENT;
         break;
+    }
     case '-':
         if (!is_digit(p[1])) {
-            json_parse_error(s, p, "No number after minus sign");
+            json_parse_error(s, p + 1, "No number after minus sign in");
             goto fail;
         }
         goto parse_number;
     case '0':
         if (is_digit(p[1])) {
-            json_parse_error(s, p, "Unexpected number");
+            json_parse_error(s, p + 1, "Unexpected number in");
             goto fail;
         }
         goto parse_number;
@@ -26343,18 +26523,6 @@ static __exception int json_next_token(JSParseState *s)
             goto fail;
         break;
     default:
-        if (c >= 0x80) {
-            c = utf8_decode(p, &p_next);
-            if (p_next == p + 1) {
-                js_parse_error(s, "Unexpected token '\\x%02x' in JSON", *p);
-            } else {
-                if (c > 0xFFFF) {
-                    c = get_hi_surrogate(c);
-                }
-                js_parse_error(s, "Unexpected token '\\u%04x' in JSON", c);
-            }
-            goto fail;
-        }
     def_token:
         s->token.val = c;
         p++;
@@ -26539,16 +26707,6 @@ static void emit_source_loc_at(JSParseState *s, int line_num, int col_num)
 }
 
 #define COL_BLOCK 256
-
-/* bytes that add no UTF-16 unit: one of a two-byte character, two of the
-   three- and four-byte ones */
-static uint32_t js_extra_bytes(const uint8_t *p, const uint8_t *end)
-{
-    uint32_t n = 0;
-    for (; p < end; p++)
-        n += (*p >= 0x80 && *p < 0xC0) - (*p >= 0xF0);
-    return n;
-}
 
 static uint32_t js_extra_before(JSParseState *s, const uint8_t *p)
 {
@@ -27192,7 +27350,7 @@ static int define_var(JSParseState *s, JSFunctionDef *fd, JSAtom name,
                 if (fd->scope_level == fd->body_scope) {
                 redef_lex_error:
                     /* redefining a scoped var in the same scope: error */
-                    return js_parse_error(s, "invalid redefinition of lexical identifier");
+                    return js_parse_redeclared(s, name);
                 }
             }
         }
@@ -27201,11 +27359,11 @@ static int define_var(JSParseState *s, JSFunctionDef *fd, JSAtom name,
             fd->scope_level == fd->body_scope &&
             find_arg(ctx, fd, name) >= 0) {
             /* lexical variable redefines a parameter name */
-            return js_parse_error(s, "invalid redefinition of parameter name");
+            return js_parse_redeclared(s, name);
         }
 
         if (find_var_in_child_scope(ctx, fd, name, fd->scope_level) >= 0) {
-            return js_parse_error(s, "invalid redefinition of a variable");
+            return js_parse_redeclared(s, name);
         }
 
         if (fd->is_global_var) {
@@ -27213,7 +27371,7 @@ static int define_var(JSParseState *s, JSFunctionDef *fd, JSAtom name,
             hf = find_global_var(fd, name);
             if (hf && is_child_scope(ctx, fd, hf->scope_level,
                                      fd->scope_level)) {
-                return js_parse_error(s, "invalid redefinition of global identifier");
+                return js_parse_redeclared(s, name);
             }
         }
 
@@ -27258,7 +27416,7 @@ static int define_var(JSParseState *s, JSFunctionDef *fd, JSAtom name,
                               false) >= 0) {
        invalid_lexical_redefinition:
             /* error to redefine a var that inside a lexical scope */
-            return js_parse_error(s, "invalid redefinition of lexical identifier");
+            return js_parse_redeclared(s, name);
         }
         if (fd->is_global_var) {
             JSGlobalVar *hf;
@@ -27444,7 +27602,7 @@ static __exception int js_parse_template(JSParseState *s, int call, int *argc)
         }
         depth++;
         if (s->token.val != '}') {
-            return js_parse_error(s, "expected '}' after template expression");
+            return js_parse_unexpected(s);
         }
         free_token(s, &s->token);
         /* Resume TOK_TEMPLATE parsing (s->token.line_num and
@@ -27590,7 +27748,7 @@ static int __exception js_parse_property_name(JSParseState *s,
         s->token.val != '(') {
         JS_FreeAtom(s->ctx, name);
     invalid_prop:
-        js_parse_error(s, "invalid property name");
+        js_parse_unexpected(s);
         goto fail;
     }
     *pname = name;
@@ -27953,7 +28111,7 @@ static __exception int js_parse_object_literal(JSParseState *s)
 {
     JSAtom name = JS_ATOM_NULL;
     const uint8_t *start_ptr;
-    int start_line, start_col, prop_type, name_count = s->name_count;
+    int start_line, start_col, start_tok, prop_type, name_count = s->name_count;
     bool has_proto;
 
     if (next_token(s))
@@ -27967,6 +28125,7 @@ static __exception int js_parse_object_literal(JSParseState *s)
         start_line = s->token.line_num;
         start_col = s->token.col_num;
 
+        prop_type = -1;
         if (s->token.val == TOK_ELLIPSIS) {
             if (next_token(s))
                 return -1;
@@ -27980,6 +28139,7 @@ static __exception int js_parse_object_literal(JSParseState *s)
             goto next;
         }
 
+        start_tok = s->token.val;
         prop_type = js_parse_property_name(s, &name, true, true, false);
         if (prop_type < 0)
             goto fail;
@@ -28027,8 +28187,23 @@ static __exception int js_parse_object_literal(JSParseState *s)
             }
             emit_u8(s, op_flags | OP_DEFINE_METHOD_ENUMERABLE);
         } else {
-            if (js_parse_expect(s, ':'))
+            if (s->token.val == ':') {
+                if (next_token(s))
+                    goto fail;
+            } else {
+                /* no shorthand: V8 blames the key */
+                if (s->token.val == TOK_EOF || (s->token.val != ',' && s->token.val != '}'))
+                    js_parse_unexpected(s);
+                else if (start_tok == TOK_NUMBER)
+                    js_parse_error(s, "Unexpected number in");
+                else if (start_tok == TOK_STRING)
+                    js_parse_error(s, "Unexpected string");
+                else if (start_tok == '[')
+                    js_parse_error(s, "Unexpected token '['");
+                else
+                    js_parse_unexpected(s);
                 goto fail;
+            }
             js_push_name(s, name, false);
             if (js_parse_assign_expr(s))
                 goto fail;
@@ -28040,7 +28215,7 @@ static __exception int js_parse_object_literal(JSParseState *s)
                 emit_op(s, OP_drop);
             } else if (name == JS_ATOM___proto__) {
                 if (has_proto) {
-                    js_parse_error(s, "duplicate __proto__ property name");
+                    js_parse_error(s, "Duplicate __proto__ fields are not allowed in object literals");
                     goto fail;
                 }
                 emit_op(s, OP_set_proto);
@@ -28054,6 +28229,10 @@ static __exception int js_parse_object_literal(JSParseState *s)
         JS_FreeAtom(s->ctx, name);
     next:
         name = JS_ATOM_NULL;
+        if (s->token.val == '=' && prop_type == PROP_TYPE_VAR) {
+            js_parse_error(s, "Invalid shorthand property initializer");
+            goto fail;
+        }
         if (s->token.val != ',')
             break;
         if (next_token(s))
@@ -28284,14 +28463,14 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
         goto fail;
     if (s->token.val == TOK_IDENT) {
         if (s->token.u.ident.is_reserved) {
-            js_parse_error_reserved_identifier(s);
+            js_parse_unexpected(s);
             goto fail;
         }
         class_name = JS_DupAtom(ctx, s->token.u.ident.atom);
         if (next_token(s))
             goto fail;
     } else if (!is_class_expr && export_flag != JS_PARSE_EXPORT_DEFAULT) {
-        js_parse_error(s, "class statement requires a name");
+        js_parse_unexpected(s);
         goto fail;
     }
     if (!is_class_expr) {
@@ -28432,7 +28611,14 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
              prop_type != PROP_TYPE_IDENT) ||
             (name == JS_ATOM_prototype && is_static) ||
             name == JS_ATOM_hash_constructor) {
-            js_parse_error(s, "invalid method name");
+            js_parse_error(s, name == JS_ATOM_prototype ?
+                           "Classes may not have a static property named 'prototype'" :
+                           name == JS_ATOM_hash_constructor ?
+                           "Classes may not have a field named 'constructor'" :
+                           prop_type == PROP_TYPE_GET || prop_type == PROP_TYPE_SET ?
+                           "Class constructor may not be an accessor" :
+                           prop_type == PROP_TYPE_ASYNC ? "Class constructor may not be an async method" :
+                           "Class constructor may not be a generator");
             goto fail;
         }
         if (prop_type == PROP_TYPE_GET || prop_type == PROP_TYPE_SET) {
@@ -28508,7 +28694,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
 
             /* XXX: spec: not consistent with method name checks */
             if (name == JS_ATOM_constructor || name == JS_ATOM_prototype) {
-                js_parse_error(s, "invalid field name");
+                js_parse_error(s, "Classes may not have a field named 'constructor'");
                 goto fail;
             }
 
@@ -28611,7 +28797,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                 func_kind = JS_FUNC_ASYNC_GENERATOR;
             } else if (name == JS_ATOM_constructor && !is_static) {
                 if (ctor_fd) {
-                    js_parse_error(s, "property constructor appears more than once");
+                    js_parse_error(s, "A class may only have one constructor");
                     goto fail;
                 }
                 if (class_flags & JS_DEFINE_CLASS_HAS_HERITAGE)
@@ -28636,7 +28822,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                 if (find_private_class_field(ctx, fd, name,
                                              fd->scope_level) >= 0) {
                 private_field_already_defined:
-                    js_parse_error(s, "private class field is already defined");
+                    js_parse_redeclared(s, name);
                     goto fail;
                 }
                 if (add_private_class_field(s, fd, name,
@@ -28665,7 +28851,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
     }
 
     if (s->token.val != '}') {
-        js_parse_error(s, "expecting '%c'", '}');
+        js_parse_unexpected(s);
         goto fail;
     }
 
@@ -28925,7 +29111,7 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
                                   int tok)
 {
     JSFunctionDef *fd;
-    int opcode, scope, label, depth;
+    int opcode, scope, label, depth, type;
     JSAtom name;
 
     /* we check the last opcode to get the lvalue type */
@@ -28940,7 +29126,7 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
         scope = get_u16(fd->byte_code.buf + fd->last_opcode_pos + 5);
         if ((name == JS_ATOM_arguments || name == JS_ATOM_eval) &&
             fd->is_strict_mode) {
-            return js_parse_error(s, "invalid lvalue in strict mode");
+            return js_parse_error(s, "Unexpected eval or arguments in strict mode");
         }
         if (name == JS_ATOM_this || name == JS_ATOM_new_target)
             goto invalid_lvalue;
@@ -28967,15 +29153,23 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
         break;
     default:
     invalid_lvalue:
-        if (tok == TOK_FOR) {
-            return js_parse_error(s, "invalid for in/of left hand-side");
-        } else if (tok == TOK_INC || tok == TOK_DEC) {
-            return js_parse_error(s, "invalid increment/decrement operand");
-        } else if (tok == '[' || tok == '{') {
-            return js_parse_error(s, "invalid destructuring target");
-        } else {
-            return js_parse_error(s, "invalid assignment left-hand side");
-        }
+        if (tok == '[' || tok == '{')
+            return js_parse_error(s, "Invalid destructuring assignment target");
+        type = tok == TOK_FOR ? JS_THROW_LHS_FOR : tok == TOK_INC || tok == TOK_DEC ? JS_THROW_LHS_PREFIX :
+            tok == TOK_POST_INC || tok == TOK_POST_DEC ? JS_THROW_LHS_POSTFIX : JS_THROW_LHS_ASSIGN;
+        if (!js_is_call(s) || s->last_is_template || opcode == OP_call_constructor ||
+            (tok >= TOK_LAND_ASSIGN && tok <= TOK_DOUBLE_QUESTION_MARK_ASSIGN))
+            return js_parse_error(s, "%s", js_invalid_lhs[type - JS_THROW_LHS_ASSIGN]);
+        /* `f() = 1` calls f before it fails, as it did before ES5 */
+        emit_op(s, OP_throw_error);
+        emit_atom(s, JS_ATOM_NULL);
+        emit_u8(s, type);
+        emit_op(s, OP_undefined);
+        opcode = OP_get_array_el;
+        depth = 2;
+        emit_op_loc_at(s, s->token.line_num, js_col(s));
+        emit_op(s, OP_get_array_el);
+        break;
     }
     /* remove the last opcode, and the position of a property's load: V8
        gives `a.b.c += 1` that of `a.b` */
@@ -29202,8 +29396,7 @@ static __exception int js_parse_expr_paren(JSParseState *s)
 static int js_unsupported_keyword(JSParseState *s, JSAtom atom)
 {
     char buf[ATOM_GET_STR_BUF_SIZE];
-    return js_parse_error(s, "unsupported keyword: %s",
-                          JS_AtomGetStr(s->ctx, buf, sizeof(buf), atom));
+    return js_parse_unexpected(s);
 }
 
 static __exception int js_define_var(JSParseState *s, JSAtom name, int tok)
@@ -29212,22 +29405,22 @@ static __exception int js_define_var(JSParseState *s, JSAtom name, int tok)
     JSVarDefEnum var_def_type;
 
     if (name == JS_ATOM_yield && fd->func_kind == JS_FUNC_GENERATOR) {
-        return js_parse_error(s, "yield is a reserved identifier");
+        return js_parse_unexpected(s);
     }
     if ((name == JS_ATOM_arguments || name == JS_ATOM_eval)
     &&  fd->is_strict_mode) {
-        return js_parse_error(s, "invalid variable name in strict mode");
+        return js_parse_error(s, "Unexpected eval or arguments in strict mode");
     }
     if (tok == TOK_LET || tok == TOK_CONST) {
         if (name == JS_ATOM_let)
-            return js_parse_error(s, "invalid lexical variable name 'let'");
+            return js_parse_error(s, "let is disallowed as a lexically bound name");
         // |undefined| is allowed as an identifier except at the global
         // scope of a classic script; sloppy or strict doesn't matter
         if (name == JS_ATOM_undefined
         && fd->scope_level == 1
         && fd->is_global_var
         && !fd->module) {
-            return js_parse_error(s, "'undefined' already declared");
+            return js_parse_redeclared(s, name);
         }
     }
     switch(tok) {
@@ -29306,7 +29499,12 @@ static JSAtom js_parse_destructuring_var(JSParseState *s, int tok, bool is_arg)
     if (!(s->token.val == TOK_IDENT && !s->token.u.ident.is_reserved)
     ||  (s->cur_func->is_strict_mode &&
          (s->token.u.ident.atom == JS_ATOM_eval || s->token.u.ident.atom == JS_ATOM_arguments))) {
-        js_parse_error(s, "invalid destructuring target");
+        if (s->token.val == TOK_NUMBER || s->token.val == TOK_STRING)
+            js_parse_error(s, "Invalid destructuring assignment target");
+        else if (s->token.val != TOK_IDENT || s->token.u.ident.is_reserved)
+            js_parse_unexpected(s);
+        else
+            js_parse_error(s, "Unexpected eval or arguments in strict mode");
         return JS_ATOM_NULL;
     }
     name = JS_DupAtom(s->ctx, s->token.u.ident.atom);
@@ -29385,6 +29583,10 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
                 }
                 if (next_token(s))
                     return -1;
+                if (s->token.val == '{' || s->token.val == '[')
+                    return js_parse_error(s, tok ? "`...` must be followed by an identifier in declaration "
+                                          "contexts" : "`...` must be followed by an assignable reference in "
+                                          "assignment contexts");
                 if (tok) {
                     var_name = js_parse_destructuring_var(s, tok, is_arg);
                     if (var_name == JS_ATOM_NULL)
@@ -29402,7 +29604,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
                         return -1;
                 }
                 if (s->token.val != '}') {
-                    js_parse_error(s, "assignment rest property must be last");
+                    js_parse_error(s, "Rest element must be last element");
                     goto var_error;
                 }
                 emit_op(s, OP_object);  /* target */
@@ -29566,7 +29768,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
                     goto prop_error;
                 if (s->cur_func->is_strict_mode &&
                     (prop_name == JS_ATOM_eval || prop_name == JS_ATOM_arguments)) {
-                    js_parse_error(s, "invalid destructuring target");
+                    js_parse_error(s, "Unexpected eval or arguments in strict mode");
                     goto prop_error;
                 }
                 if (has_ellipsis) {
@@ -29622,6 +29824,8 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
             put_lvalue(s, opcode, scope, var_name, label_lvalue,
                        PUT_LVALUE_NOKEEP_DEPTH,
                        (tok == TOK_CONST || tok == TOK_LET));
+            if (tok && (s->token.val == '.' || s->token.val == '['))
+                return js_parse_error(s, "Illegal property in declaration context");
             if (s->token.val == '}')
                 break;
             /* accept a trailing comma before the '}' */
@@ -29661,7 +29865,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
                 if (next_token(s))
                     return -1;
                 if (s->token.val == ',' || s->token.val == ']')
-                    return js_parse_error(s, "missing binding pattern...");
+                    return js_parse_unexpected(s);
                 has_spread = true;
             }
             if (s->token.val == ',') {
@@ -29675,7 +29879,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
                         tok1 == '=' || tok1 == ']')) {
                 if (has_spread) {
                     if (tok1 == '=')
-                        return js_parse_error(s, "rest element cannot have a default value");
+                        return js_parse_error(s, "Invalid destructuring assignment target");
                     js_emit_spread_code(s, 0);
                 } else {
                     emit_op(s, OP_for_of_next);
@@ -29738,8 +29942,12 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
             }
             if (s->token.val == ']')
                 break;
+            if (tok && (s->token.val == '.' || s->token.val == '['))
+                return js_parse_error(s, "Illegal property in declaration context");
+            if (has_spread && s->token.val == '=')
+                return js_parse_error(s, "Invalid destructuring assignment target");
             if (has_spread)
-                return js_parse_error(s, "rest element must be the last one");
+                return js_parse_error(s, "Rest element must be last element");
             /* accept a trailing comma before the ']' */
             if (js_parse_expect(s, ','))
                 return -1;
@@ -29752,7 +29960,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
         if (next_token(s))
             return -1;
     } else {
-        return js_parse_error(s, "invalid assignment syntax");
+        return js_parse_unexpected(s);
     }
     if (s->token.val == '=' && allow_initializer) {
         label_done = emit_goto(s, OP_goto, -1);
@@ -29775,7 +29983,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
            js_parse_skip_parens_token() was wrong in the parsing */
         //        assert(hasval);
         if (!hasval) {
-            js_parse_error(s, "too complicated destructuring expression");
+            js_parse_error(s, "Invalid destructuring assignment target");
             return -1;
         }
         /* remove test and decrement label ref count */
@@ -29818,6 +30026,19 @@ static void optional_chain_test(JSParseState *s, int *poptional_chaining_label,
 }
 
 /* allowed parse_flags: PF_POSTFIX_CALL */
+static bool js_check_regexp_flags(JSValueConst flags)
+{
+    const JSString *p = JS_VALUE_GET_STRING(flags);
+    uint32_t i, seen = 0;
+    for (i = 0; i < p->len; i++) {
+        int c = p->is_wide_char ? str16((JSString *)p)[i] : str8((JSString *)p)[i];
+        if (c < 'a' || c > 'z' || !strchr("dgimsuvy", c) || (seen & (1u << (c - 'a'))))
+            return false;
+        seen |= 1u << (c - 'a');
+    }
+    return !((seen & (1u << ('u' - 'a'))) && (seen & (1u << ('v' - 'a'))));
+}
+
 static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
 {
     FuncCallType call_type;
@@ -29886,6 +30107,8 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             if (js_parse_regexp(s))
                 return -1;
             ret = emit_push_const(s, s->token.u.regexp.body, 0);
+            if (!js_check_regexp_flags(s->token.u.regexp.flags))
+                return js_parse_error(s, "Invalid regular expression flags");
             str = s->ctx->compile_regexp(s->ctx, s->token.u.regexp.body,
                                          s->token.u.regexp.flags);
             if (JS_IsException(str)) {
@@ -29955,7 +30178,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             callee_line_num = identifier_line_num;
             callee_col_num = identifier_col_num;
             if (s->token.u.ident.is_reserved) {
-                return js_parse_error_reserved_identifier(s);
+                return js_parse_unexpected(s);
             }
             if (token_is_pseudo_keyword(s, JS_ATOM_async) &&
                 peek_token(s, true) != '\n') {
@@ -29982,7 +30205,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             } else {
                 if (s->token.u.ident.atom == JS_ATOM_arguments &&
                     !s->cur_func->arguments_allowed) {
-                    js_parse_error(s, "'arguments' identifier is not allowed in class field initializer");
+                    js_parse_error(s, "'arguments' is not allowed in class field initializer or static initialization block");
                     return -1;
                 }
                 name = JS_DupAtom(s->ctx, s->token.u.ident.atom);
@@ -30029,9 +30252,9 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             if (next_token(s))
                 return -1;
             if (!token_is_pseudo_keyword(s, JS_ATOM_target))
-                return js_parse_error(s, "expecting target");
+                return js_parse_unexpected(s);
             if (!s->cur_func->new_target_allowed)
-                return js_parse_error(s, "new.target only allowed within functions");
+                return js_parse_error(s, "new.target expression is not allowed here");
             if (next_token(s))
                 return -1;
             emit_op(s, OP_scope_get_var);
@@ -30059,7 +30282,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             return -1;
         if (s->token.val == '(') {
             if (!s->cur_func->super_call_allowed)
-                return js_parse_error(s, "super() is only valid in a derived class constructor");
+                return js_parse_error(s, "'super' keyword unexpected here");
             // `new super()`: the operand of `new` is parsed without the
             // call, so nothing would be pushed for it
             if (!accept_lparen)
@@ -30067,7 +30290,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             call_type = FUNC_CALL_SUPER_CTOR;
         } else if (s->token.val == '.' || s->token.val == '[') {
             if (!s->cur_func->super_allowed)
-                return js_parse_error(s, "'super' is only valid in a method");
+                return js_parse_error(s, "'super' keyword unexpected here");
             emit_op(s, OP_scope_get_var);
             emit_atom(s, JS_ATOM_this);
             emit_u16(s, 0);
@@ -30076,7 +30299,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             emit_u16(s, 0);
             emit_op(s, OP_get_super);
         } else {
-            return js_parse_error(s, "invalid use of 'super'");
+            return js_parse_error(s, "'super' keyword unexpected here");
         }
         break;
     case TOK_IMPORT:
@@ -30088,18 +30311,22 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             if (next_token(s))
                 return -1;
             if (!token_is_pseudo_keyword(s, JS_ATOM_meta))
-                return js_parse_error(s, "meta expected");
+                return js_parse_unexpected(s);
             if (!s->is_module)
-                return js_parse_error(s, "import.meta only valid in module code");
+                return js_parse_error(s, "Cannot use 'import.meta' outside a module");
             if (next_token(s))
                 return -1;
             emit_op(s, OP_special_object);
             emit_u8(s, OP_SPECIAL_OBJECT_IMPORT_META);
         } else {
-            if (js_parse_expect(s, '('))
+            if (s->token.val != '(')
+                return js_parse_error(s, "Cannot use import statement outside a module");
+            if (next_token(s))
                 return -1;
+            if (s->token.val == ')')
+                return js_parse_error(s, "import() requires a specifier");
             if (!accept_lparen)
-                return js_parse_error(s, "invalid use of 'import()'");
+                return js_parse_error(s, "Cannot use new with import");
             if (js_parse_assign_expr(s))
                 return -1;
             if (s->token.val == ',') {
@@ -30126,8 +30353,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
         }
         break;
     default:
-        return js_parse_error(s, "unexpected token in expression: '%.*s'",
-                              (int)(s->buf_ptr - s->token.ptr), s->token.ptr);
+        return js_parse_unexpected(s);
     }
 
     optional_chaining_label = -1;
@@ -30137,8 +30363,12 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
 
         if (s->token.val == TOK_QUESTION_MARK_DOT) {
             /* optional chaining */
+            if (!(parse_flags & PF_POSTFIX_CALL))
+                return js_parse_error(s, "Invalid optional chain from new expression");
             if (next_token(s))
                 return -1;
+            if (s->token.val == TOK_TEMPLATE)
+                return js_parse_error(s, "Invalid tagged template on optional chain");
             has_optional_chain = true;
             callee_line_num = 0;
             after_call = true;
@@ -30154,7 +30384,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
         } else if (s->token.val == TOK_TEMPLATE &&
                    call_type == FUNC_CALL_NORMAL) {
             if (optional_chaining_label >= 0) {
-                return js_parse_error(s, "template literal cannot appear in an optional chain");
+                return js_parse_error(s, "Invalid tagged template on optional chain");
             }
             call_type = FUNC_CALL_TEMPLATE;
             call_line_num = callee_line_num ? callee_line_num : s->last_line_num;
@@ -30311,7 +30541,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 if (s->token.val == ')')
                     break;
                 /* accept a trailing comma before the ')' */
-                if (js_parse_expect(s, ','))
+                if (js_parse_argument_end(s))
                     return -1;
             }
             if (s->token.val == TOK_ELLIPSIS) {
@@ -30340,7 +30570,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     if (s->token.val == ')')
                         break;
                     /* accept a trailing comma before the ')' */
-                    if (js_parse_expect(s, ','))
+                    if (js_parse_argument_end(s))
                         return -1;
                 }
                 if (next_token(s))
@@ -30394,6 +30624,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 if (next_token(s))
                     return -1;
             emit_func_call:
+                s->last_is_template = call_type == FUNC_CALL_TEMPLATE;
                 if (call_type != FUNC_CALL_NEW && s->unnamed_count > s->unnamed_base)
                     s->unnamed_count--;
                 emit_source_loc_at(s, call_line_num, call_col_num);
@@ -30454,7 +30685,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             if (s->token.val == TOK_PRIVATE_NAME) {
                 /* private class field */
                 if (get_prev_opcode(fd) == OP_get_super) {
-                    return js_parse_error(s, "private class field forbidden after super");
+                    return js_parse_unexpected(s);
                 }
                 if (has_optional_chain) {
                     optional_chain_test(s, &optional_chaining_label, 1);
@@ -30465,7 +30696,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 emit_u16(s, s->cur_func->scope_level);
             } else {
                 if (!token_is_ident(s->token.val)) {
-                    return js_parse_error(s, "expecting field name");
+                    return js_parse_unexpected(s);
                 }
                 if (get_prev_opcode(fd) == OP_get_super) {
                     JSValue val;
@@ -30607,13 +30838,13 @@ static __exception int js_parse_delete(JSParseState *s)
         if (name == JS_ATOM_this || name == JS_ATOM_new_target)
             goto ret_true;
         if (fd->is_strict_mode) {
-            return js_parse_error(s, "cannot delete a direct reference in strict mode");
+            return js_parse_error(s, "Delete of an unqualified identifier in strict mode.");
         } else {
             fd->byte_code.buf[fd->last_opcode_pos] = OP_scope_delete_var;
         }
         break;
     case OP_scope_get_private_field:
-        return js_parse_error(s, "cannot delete a private class field");
+        return js_parse_error(s, "Private fields can not be deleted");
     case OP_get_super_value:
         fd->byte_code.size = fd->last_opcode_pos;
         fd->last_opcode_pos = -1;
@@ -30715,9 +30946,9 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
         break;
     case TOK_AWAIT:
         if (!(s->cur_func->func_kind & JS_FUNC_ASYNC))
-            return js_parse_error(s, "unexpected 'await' keyword");
+            return js_parse_unexpected(s);
         if (!s->cur_func->in_function_body)
-            return js_parse_error(s, "await in default expression");
+            return js_parse_error(s, "Illegal await-expression in formal parameters of async function");
         col_num = js_col(s);
         if (next_token(s))
             return -1;
@@ -30737,7 +30968,7 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
             int opcode, op, scope, label;
             JSAtom name;
             op = s->token.val;
-            if (get_lvalue(s, &opcode, &scope, &name, &label, NULL, true, op))
+            if (get_lvalue(s, &opcode, &scope, &name, &label, NULL, true, op - TOK_DEC + TOK_POST_DEC))
                 return -1;
             emit_op_loc_at(s, line_num, col_num);
             emit_op(s, OP_post_dec + op - TOK_DEC);
@@ -30757,7 +30988,7 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
                postifx exponential, ES7 specifies that -2**2 is a
                syntax error. */
             if (parse_flags & PF_POW_FORBIDDEN)
-                return js_parse_error(s, "unparenthesized unary expression can't appear on the left-hand side of '**'");
+                return js_parse_error(s, "Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence");
             line_num = s->token.line_num;
             col_num = js_col(s);
             if (next_token(s))
@@ -30970,7 +31201,7 @@ static __exception int js_parse_logical_and_or(JSParseState *s, int op,
             }
             if (s->token.val != op) {
                 if (s->token.val == TOK_DOUBLE_QUESTION_MARK)
-                    return js_parse_error(s, "cannot mix ?? with && or ||");
+                    return js_parse_unexpected(s);
                 break;
             }
         }
@@ -31047,9 +31278,9 @@ static __exception int js_parse_assign_expr1(JSParseState *s, int parse_flags)
         bool is_star = false, is_async;
 
         if (!(s->cur_func->func_kind & JS_FUNC_GENERATOR))
-            return js_parse_error(s, "unexpected 'yield' keyword");
+            return js_parse_unexpected(s);
         if (!s->cur_func->in_function_body)
-            return js_parse_error(s, "yield in default expression");
+            return js_parse_error(s, "Yield expression not allowed in formal parameter");
         if (next_token(s))
             return -1;
         /* XXX: is there a better method to detect 'yield' without
@@ -31476,11 +31707,17 @@ static __exception int emit_break(JSParseState *s, JSAtom name, int is_cont)
     }
     if (name == JS_ATOM_NULL) {
         if (is_cont)
-            return js_parse_error(s, "continue must be inside loop");
+            return js_parse_error(s, "Illegal continue statement: no surrounding iteration statement");
         else
-            return js_parse_error(s, "break must be inside loop or switch");
+            return js_parse_error(s, "Illegal break statement");
     } else {
-        return js_parse_error(s, "break/continue label not found");
+        char buf[ATOM_GET_STR_BUF_SIZE];
+        JS_AtomGetStr(s->ctx, buf, sizeof(buf), name);
+        for (top = s->cur_func->top_break; top; top = top->prev)
+            if (is_cont && top->label_name == name)
+                return js_parse_error(s, "Illegal continue statement: '%s' does not denote an iteration statement",
+                                      buf);
+        return js_parse_error(s, "Undefined label '%s'", buf);
     }
 }
 
@@ -31648,12 +31885,12 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
     for (;;) {
         if (s->token.val == TOK_IDENT) {
             if (s->token.u.ident.is_reserved) {
-                return js_parse_error_reserved_identifier(s);
+                return js_parse_unexpected(s);
             }
             name = JS_DupAtom(ctx, s->token.u.ident.atom);
             if (name == JS_ATOM_let &&
                 (tok == TOK_LET || tok == TOK_CONST || tok == TOK_USING)) {
-                js_parse_error(s, "'let' is not a valid lexical identifier");
+                js_parse_error(s, "let is disallowed as a lexically bound name");
                 goto var_error;
             }
             int using_method_idx = -1;
@@ -31754,7 +31991,8 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                 }
             } else {
                 if (tok == TOK_CONST || tok == TOK_USING) {
-                    js_parse_error(s, "missing initializer for variable");
+                    js_parse_error(s, "Missing initializer in %s declaration", tok == TOK_CONST ? "const" :
+                                   parse_flags & PF_AWAIT_USING ? "await using" : "using");
                     goto var_error;
                 }
                 if (tok == TOK_LET) {
@@ -31772,13 +32010,17 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
             &&  js_parse_skip_parens_token(s, &skip_bits, false) == '=') {
                 /* using declarations do not allow binding patterns */
                 if (tok == TOK_USING) {
-                    return js_parse_error(s, "binding patterns are not allowed in using declarations");
+                    return js_parse_unexpected(s);
                 }
                 emit_op(s, OP_undefined);
                 if (js_parse_destructuring_element(s, tok, false, true, skip_bits & SKIP_HAS_ELLIPSIS, true, export_flag) < 0)
                     return -1;
+            } else if (s->token.val == '[' || s->token.val == '{') {
+                return js_parse_error(s, "Missing initializer in destructuring declaration");
+            } else if (tok == TOK_LET && fd->is_strict_mode && s->token.val == '=') {
+                return js_parse_error(s, "Unexpected strict mode reserved word");
             } else {
-                return js_parse_error(s, "variable name expected");
+                return js_parse_unexpected(s);
             }
         }
         if (s->token.val != ',')
@@ -31925,14 +32167,14 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
         // 'await' is also a token in the plain functions of a module and
         // in class static blocks, where there is nothing to await in
         if (!(s->cur_func->func_kind & JS_FUNC_ASYNC))
-            return js_parse_error(s, "unexpected 'await' keyword");
+            return js_parse_unexpected(s);
         if (next_token(s))
             return -1;
         u = is_using(s, false);
         if (u < 0)
             return -1;
         if (!u)
-            return js_parse_error(s, "'using' expected");
+            return js_parse_unexpected(s);
         tok = TOK_USING;
         is_await_using = true;
         s->cur_func->has_await = true;
@@ -31953,7 +32195,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
                     return -1;
                 has_destructuring = true;
             } else {
-                return js_parse_error(s, "variable name expected");
+                return js_parse_unexpected(s);
             }
             var_name = JS_ATOM_NULL;
         } else {
@@ -31962,7 +32204,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
             if (var_name == JS_ATOM_let &&
                 (tok == TOK_LET || tok == TOK_CONST || tok == TOK_USING)) {
                 JS_FreeAtom(s->ctx, var_name);
-                return js_parse_error(s, "'let' is not a valid lexical identifier");
+                return js_parse_error(s, "let is disallowed as a lexically bound name");
             }
             if (next_token(s)) {
                 JS_FreeAtom(s->ctx, var_name);
@@ -32001,7 +32243,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
             }
         }
     } else if (!is_async && token_is_pseudo_keyword(s, JS_ATOM_async) && peek_token(s, false) == TOK_OF) {
-        return js_parse_error(s, "'for of' expression cannot start with 'async'");
+        return js_parse_error(s, "The left-hand side of a for-of loop may not be 'async'.");
     } else {
         int skip_bits;
         if ((s->token.val == '[' || s->token.val == '{')
@@ -32048,17 +32290,21 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
             goto initializer_error;
     } else if (s->token.val == TOK_IN) {
         if (is_async)
-            return js_parse_error(s, "'for await' loop should be used with 'of'");
+            return js_parse_unexpected(s);
         if (tok == TOK_USING)
             return js_parse_error(s, "using declaration not allowed in for-in");
         if (has_initializer &&
             (tok != TOK_VAR || fd->is_strict_mode || has_destructuring)) {
         initializer_error:
-            return js_parse_error(s, "a declaration in the head of a for-%s loop can't have an initializer",
+            return js_parse_error(s, "for-%s loop variable declaration may not have an initializer.",
                                   is_for_of ? "of" : "in");
         }
     } else {
-        return js_parse_error(s, "expected 'of' or 'in' in for control expression");
+        if (tok != TOK_VAR && tok != TOK_LET && tok != TOK_CONST)
+            return js_parse_error(s, "Invalid left-hand side in for-loop");
+        if (s->token.val == ',')
+            return js_parse_error(s, "Invalid left-hand side in for-of loop: Must have a single binding.");
+        return js_parse_unexpected(s);
     }
     if (next_token(s))
         return -1;
@@ -32224,7 +32470,9 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
 
         for (be = s->cur_func->top_break; be; be = be->prev) {
             if (be->label_name == label_name) {
-                js_parse_error(s, "duplicate label name");
+                char buf[ATOM_GET_STR_BUF_SIZE];
+                js_parse_error(s, "Label '%s' has already been declared",
+                               JS_AtomGetStr(ctx, buf, sizeof(buf), label_name));
                 goto fail;
             }
         }
@@ -32265,11 +32513,11 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
         break;
     case TOK_RETURN:
         if (s->cur_func->is_eval) {
-            js_parse_error(s, "return not in a function");
+            js_parse_error(s, "Illegal return statement");
             goto fail;
         }
         if (s->cur_func->func_type == JS_PARSE_FUNC_CLASS_STATIC_INIT) {
-            js_parse_error(s, "return in a static initializer block");
+            js_parse_error(s, "Illegal return statement");
             goto fail;
         }
         js_begin_statement_code(s, s->token.line_num, js_col(s));
@@ -32289,7 +32537,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
         if (next_token(s))
             goto fail;
         if (s->got_lf) {
-            js_parse_error(s, "line terminator not allowed after throw");
+            js_parse_error(s, "Illegal newline after throw");
             goto fail;
         }
         if (js_parse_expr(s))
@@ -32311,7 +32559,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 goto fail;
             if (u) {
                 if (!(decl_mask & DECL_MASK_OTHER)) {
-                    js_parse_error(s, "lexical declarations can't appear in single-statement context");
+                    js_parse_error(s, "Lexical declaration cannot appear in a single-statement context");
                     goto fail;
                 }
                 s->cur_func->has_await = true;
@@ -32332,7 +32580,10 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
     case TOK_CONST:
     haslet:
         if (!(decl_mask & DECL_MASK_OTHER)) {
-            js_parse_error(s, "lexical declarations can't appear in single-statement context");
+            if (s->token.val == TOK_CONST)
+                js_parse_unexpected(s);
+            else
+                js_parse_error(s, "Lexical declaration cannot appear in a single-statement context");
             goto fail;
         }
         /* fall thru */
@@ -32471,7 +32722,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 js_parse_skip_parens_token(s, &bits, false);
             } else if (s->token.val == TOK_AWAIT) {
                 if (!(s->cur_func->func_kind & JS_FUNC_ASYNC)) {
-                    js_parse_error(s, "for await is only valid in asynchronous functions");
+                    js_parse_unexpected(s);
                     goto fail;
                 }
                 is_async = true;
@@ -32749,7 +33000,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                     if (js_parse_expect(s, ':'))
                         goto fail;
                     if (default_label_pos >= 0) {
-                        js_parse_error(s, "duplicate default");
+                        js_parse_error(s, "More than one default clause in switch statement");
                         goto fail;
                     }
                     if (label_case < 0) {
@@ -32767,7 +33018,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 } else {
                     if (label_case < 0) {
                         /* falling thru direct from switch expression */
-                        js_parse_error(s, "invalid switch statement");
+                        js_parse_unexpected(s);
                         goto fail;
                     }
                     /* `using` / `await using` declarations are not allowed
@@ -32875,7 +33126,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                             if (js_parse_destructuring_element(s, TOK_LET, false, true, -1, true, false) < 0)
                                 goto fail;
                         } else {
-                            js_parse_error(s, "identifier expected");
+                            js_parse_unexpected(s);
                             goto fail;
                         }
                     } else {
@@ -32933,7 +33184,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 emit_goto(s, OP_gosub, label_finally);
                 emit_op(s, OP_throw);
             } else {
-                js_parse_error(s, "expecting catch or finally");
+                js_parse_error(s, "Missing catch or finally after try");
                 goto fail;
             }
             emit_label(s, label_finally);
@@ -32982,7 +33233,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
         break;
     case TOK_WITH:
         if (s->cur_func->is_strict_mode) {
-            js_parse_error(s, "invalid keyword: with");
+            js_parse_error(s, "Strict mode code may not include a with statement");
             goto fail;
         } else {
             int with_idx, line_num = s->token.line_num, col_num = js_col(s);
@@ -33020,7 +33271,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
         goto parse_func_var;
     case TOK_IDENT:
         if (s->token.u.ident.is_reserved) {
-            js_parse_error_reserved_identifier(s);
+            js_parse_unexpected(s);
             goto fail;
         }
         /* Determine if `let` introduces a Declaration or an ExpressionStatement */
@@ -33040,7 +33291,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             if (u) {
                 JSFunctionDef *fd = s->cur_func;
                 if (!(decl_mask & DECL_MASK_OTHER)) {
-                    js_parse_error(s, "lexical declarations can't appear in single-statement context");
+                    js_parse_error(s, "Lexical declaration cannot appear in a single-statement context");
                     goto fail;
                 }
                 if (fd->is_eval &&
@@ -33064,7 +33315,16 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             peek_token(s, true) == TOK_FUNCTION) {
             if (!(decl_mask & DECL_MASK_OTHER)) {
             func_decl_error:
-                js_parse_error(s, "function declarations can't appear in single-statement context");
+                if (s->token.val != TOK_FUNCTION)
+                    js_parse_error(s, "Async functions can only be declared at the top level or inside a block.");
+                else if (peek_token(s, true) == '*')
+                    js_parse_error(s, "Generators can only be declared at the top level or inside a block.");
+                else if (s->cur_func->is_strict_mode)
+                    js_parse_error(s, "In strict mode code, functions can only be declared at top level or inside "
+                                   "a block.");
+                else
+                    js_parse_error(s, "In non-strict mode code, functions can only be declared at top level, "
+                                   "inside a block, or as the body of an if statement.");
                 goto fail;
             }
         parse_func_var:
@@ -33080,7 +33340,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
 
     case TOK_CLASS:
         if (!(decl_mask & DECL_MASK_OTHER)) {
-            js_parse_error(s, "class declarations can't appear in single-statement context");
+            js_parse_unexpected(s);
             goto fail;
         }
         if (js_parse_class(s, false, JS_PARSE_EXPORT_NONE))
@@ -33292,7 +33552,7 @@ static JSExportEntry *add_export_entry2(JSContext *ctx,
     if (find_export_entry(ctx, m, export_name)) {
         char buf1[ATOM_GET_STR_BUF_SIZE];
         if (s) {
-            js_parse_error(s, "duplicate exported name '%s'",
+            js_parse_error(s, "Duplicate export of '%s'",
                            JS_AtomGetStr(ctx, buf1, sizeof(buf1), export_name));
         } else {
             JS_ThrowSyntaxErrorAtom(ctx, "duplicate exported name '%s'", export_name);
@@ -35425,7 +35685,7 @@ static __exception int js_parse_with_clause(JSParseState *s, JSValue *pattribute
                 return -1;
         } else {
             if (!token_is_ident(s->token.val)) {
-                js_parse_error(s, "identifier expected");
+                js_parse_unexpected(s);
                 return -1;
             }
             key = JS_DupAtom(ctx, s->token.u.ident.atom);
@@ -35439,7 +35699,7 @@ static __exception int js_parse_with_clause(JSParseState *s, JSValue *pattribute
             return -1;
         }
         if (s->token.val != TOK_STRING) {
-            js_parse_error(s, "string expected");
+            js_parse_unexpected(s);
             JS_FreeAtom(ctx, key);
             return -1;
         }
@@ -35494,13 +35754,13 @@ static __exception int js_parse_from_clause(JSParseState *s, JSModuleDef *m)
     int idx;
 
     if (!token_is_pseudo_keyword(s, JS_ATOM_from)) {
-        js_parse_error(s, "from clause expected");
+        js_parse_unexpected(s);
         return -1;
     }
     if (next_token(s))
         return -1;
     if (s->token.val != TOK_STRING) {
-        js_parse_error(s, "string expected");
+        js_parse_unexpected(s);
         return -1;
     }
     module_name = JS_ValueToAtom(s->ctx, s->token.u.str.str);
@@ -35580,7 +35840,7 @@ static __exception int js_parse_export(JSParseState *s)
                     return -1;
                 has_string_binding = true;
             } else {
-                return js_parse_error(s, "identifier or string expected");
+                return js_parse_unexpected(s);
             }
             export_name = JS_ATOM_NULL;
             if (next_token(s))
@@ -35601,7 +35861,7 @@ static __exception int js_parse_export(JSParseState *s)
                         return -1;
                     }
                 } else {
-                    js_parse_error(s, "identifier or string expected");
+                    js_parse_unexpected(s);
                     goto fail;
                 }
                 if (next_token(s)) {
@@ -35654,7 +35914,7 @@ static __exception int js_parse_export(JSParseState *s)
                     return -1;
                 }
             } else {
-                return js_parse_error(s, "identifier or string expected");
+                return js_parse_unexpected(s);
             }
             if (next_token(s))
                 goto fail1;
@@ -35713,7 +35973,7 @@ static __exception int js_parse_export(JSParseState *s)
     case TOK_USING:
         return js_parse_var(s, PF_IN_ACCEPTED, tok, /*export_flag*/true);
     default:
-        return js_parse_error(s, "invalid export syntax");
+        return js_parse_unexpected(s);
     }
     return js_parse_expect_semi(s);
 }
@@ -35733,12 +35993,12 @@ static int add_import(JSParseState *s, JSModuleDef *m,
     JSClosureTypeEnum closure_type;
 
     if (local_name == JS_ATOM_arguments || local_name == JS_ATOM_eval)
-        return js_parse_error(s, "invalid import binding");
+        return js_parse_unexpected(s);
 
     if (local_name != JS_ATOM_default) {
         for (i = 0; i < s->cur_func->closure_var_count; i++) {
             if (s->cur_func->closure_var[i].var_name == local_name)
-                return js_parse_error(s, "duplicate import binding");
+                return js_parse_redeclared(s, local_name);
         }
     }
 
@@ -35796,7 +36056,7 @@ static __exception int js_parse_import(JSParseState *s)
     } else {
         if (s->token.val == TOK_IDENT) {
             if (s->token.u.ident.is_reserved) {
-                return js_parse_error_reserved_identifier(s);
+                return js_parse_unexpected(s);
             }
             /* "default" import */
             local_name = JS_DupAtom(ctx, s->token.u.ident.atom);
@@ -35818,11 +36078,11 @@ static __exception int js_parse_import(JSParseState *s)
             if (next_token(s))
                 return -1;
             if (!token_is_pseudo_keyword(s, JS_ATOM_as))
-                return js_parse_error(s, "expecting 'as'");
+                return js_parse_unexpected(s);
             if (next_token(s))
                 return -1;
             if (!token_is_ident(s->token.val)) {
-                js_parse_error(s, "identifier expected");
+                js_parse_unexpected(s);
                 return -1;
             }
             local_name = JS_DupAtom(ctx, s->token.u.ident.atom);
@@ -35844,7 +36104,7 @@ static __exception int js_parse_import(JSParseState *s)
                     if (import_name == JS_ATOM_NULL)
                         return -1;
                 } else {
-                    return js_parse_error(s, "identifier or string expected expected");
+                    return js_parse_unexpected(s);
                 }
                 local_name = JS_ATOM_NULL;
                 if (next_token(s))
@@ -35853,7 +36113,7 @@ static __exception int js_parse_import(JSParseState *s)
                     if (next_token(s))
                         goto fail;
                     if (!token_is_ident(s->token.val)) {
-                        js_parse_error(s, "identifier expected");
+                        js_parse_unexpected(s);
                         goto fail;
                     }
                     local_name = JS_DupAtom(ctx, s->token.u.ident.atom);
@@ -37377,7 +37637,7 @@ static int resolve_scope_private_field1(JSContext *ctx,
             }
             /* XXX: no line number info */
             // XXX: resolve_scope_private_field1() should take JSParseState *s and use js_parse_error_atom
-            JS_ThrowSyntaxErrorAtom(ctx, "undefined private field '%s'",
+            JS_ThrowSyntaxErrorAtom(ctx, "Private field '%s' must be declared in an enclosing class",
                                     var_name);
             return -1;
         } else {
@@ -40348,15 +40608,15 @@ static int js_parse_function_check_names(JSParseState *s, JSFunctionDef *fd,
 
     if (fd->is_strict_mode) {
         if (!fd->has_simple_parameter_list && fd->has_use_strict) {
-            return js_parse_error(s, "\"use strict\" not allowed in function with default or destructuring parameter");
+            return js_parse_error(s, "Illegal 'use strict' directive in function with non-simple parameter list");
         }
         if (js_invalid_strict_name(func_name)) {
-            return js_parse_error(s, "invalid function name in strict code");
+            return js_parse_error(s, "Unexpected eval or arguments in strict mode");
         }
         for (idx = 0; idx < fd->arg_count; idx++) {
             name = fd->args[idx].var_name;
             if (js_invalid_strict_name(name)) {
-                return js_parse_error(s, "invalid argument name in strict code");
+                return js_parse_error(s, "Unexpected eval or arguments in strict mode");
             }
         }
     }
@@ -40466,7 +40726,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
                  ((func_type == JS_PARSE_FUNC_EXPR &&
                    (func_kind & JS_FUNC_ASYNC)) ||
                   func_type == JS_PARSE_FUNC_CLASS_STATIC_INIT))) {
-                return js_parse_error_reserved_identifier(s);
+                return js_parse_unexpected(s);
             }
         }
         if (s->token.val == TOK_IDENT ||
@@ -40481,7 +40741,9 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         } else {
             if (func_type != JS_PARSE_FUNC_EXPR &&
                 export_flag != JS_PARSE_EXPORT_DEFAULT) {
-                return js_parse_error(s, "function name expected");
+                if (s->token.val == '(')
+                    return js_parse_error(s, "Function statements require a function name");
+                return js_parse_unexpected(s);
             }
         }
     } else if (func_type != JS_PARSE_FUNC_ARROW) {
@@ -40494,7 +40756,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         hf = find_global_var(fd, func_name);
         /* XXX: should check scope chain */
         if (hf && hf->scope_level == fd->scope_level) {
-            js_parse_error(s, "invalid redefinition of global identifier in module code");
+            js_parse_redeclared(s, func_name);
             JS_FreeAtom(ctx, func_name);
             return -1;
         }
@@ -40520,7 +40782,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
             hf = find_global_var(fd, func_name);
             /* XXX: should check scope chain */
             if (hf && hf->scope_level == fd->scope_level) {
-                js_parse_error(s, "invalid redefinition of global identifier");
+                js_parse_redeclared(s, func_name);
                 JS_FreeAtom(ctx, func_name);
                 return -1;
             }
@@ -40607,7 +40869,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
     if (func_type == JS_PARSE_FUNC_ARROW && s->token.val == TOK_IDENT) {
         JSAtom name;
         if (s->token.u.ident.is_reserved) {
-            js_parse_error_reserved_identifier(s);
+            js_parse_unexpected(s);
             goto fail;
         }
         name = s->token.u.ident.atom;
@@ -40670,12 +40932,12 @@ static __exception int js_parse_function_decl2(JSParseState *s,
                     fd->defined_arg_count++;
             } else if (s->token.val == TOK_IDENT) {
                 if (s->token.u.ident.is_reserved) {
-                    js_parse_error_reserved_identifier(s);
+                    js_parse_unexpected(s);
                     goto fail;
                 }
                 name = s->token.u.ident.atom;
                 if (name == JS_ATOM_yield && fd->func_kind == JS_FUNC_GENERATOR) {
-                    js_parse_error_reserved_identifier(s);
+                    js_parse_unexpected(s);
                     goto fail;
                 }
                 if (fd->has_parameter_expressions) {
@@ -40744,21 +41006,40 @@ static __exception int js_parse_function_decl2(JSParseState *s,
                     }
                 }
             } else {
-                js_parse_error(s, "missing formal parameter");
+                if (func_type == JS_PARSE_FUNC_ARROW)
+                    js_parse_error(s, "Invalid destructuring assignment target");
+                else
+                    js_parse_unexpected(s);
                 goto fail;
             }
             if (rest && s->token.val != ')') {
-                js_parse_expect(s, ')');
+                if (s->token.val == ',')
+                    js_parse_error(s, "Rest parameter must be last formal parameter");
+                else if (s->token.val == '=')
+                    js_parse_error(s, "Rest parameter may not have a default initializer");
+                else
+                    js_parse_unexpected(s);
+                goto fail;
+            }
+            if (rest && func_type == JS_PARSE_FUNC_SETTER) {
+                js_parse_error(s, "Setter function argument must not be a rest parameter");
                 goto fail;
             }
             if (s->token.val == ')')
                 break;
+            if (func_type == JS_PARSE_FUNC_ARROW && s->token.val != ',' &&
+                ((s->token.val >= 0 && s->token.val < 128) ||
+                 (s->token.val >= TOK_MUL_ASSIGN && s->token.val < TOK_ARROW))) {
+                js_parse_error(s, "Invalid destructuring assignment target");
+                goto fail;
+            }
             if (js_parse_expect(s, ','))
                 goto fail;
         }
         if ((func_type == JS_PARSE_FUNC_GETTER && fd->arg_count != 0) ||
             (func_type == JS_PARSE_FUNC_SETTER && fd->arg_count != 1)) {
-            js_parse_error(s, "invalid number of arguments for getter or setter");
+            js_parse_error(s, func_type == JS_PARSE_FUNC_GETTER ? "Getter must not have any formal parameters." :
+                           "Setter must have exactly one formal parameter.");
             goto fail;
         }
     }
@@ -44522,10 +44803,6 @@ static JSValue js_object_getPrototypeOf(JSContext *ctx, JSValueConst this_val,
             return magic ? js_throw_msg(ctx, JS_TYPE_ERROR, "%M called on non-object", "Reflect") :
                 JS_ThrowTypeError(ctx, "Cannot convert undefined or null to object");
     }
-    if (JS_VALUE_GET_TAG(val) == JS_TAG_OBJECT &&
-        unlikely(JS_VALUE_GET_OBJ(val)->has_late_own) &&
-        lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(val), JS_ATOM_NULL, 1))
-        return JS_EXCEPTION;
     return JS_GetPrototype(ctx, val);
 }
 
@@ -45393,11 +45670,13 @@ static JSValue js_object_get___proto__(JSContext *ctx, JSValueConst this_val)
     val = JS_ToObject(ctx, this_val);
     if (JS_IsException(val))
         return val;
-    if (JS_VALUE_GET_OBJ(val)->has_late_own &&
-        lumen_ask_late_own(ctx, JS_VALUE_GET_OBJ(val), JS_ATOM_NULL, 2))
-        ret = JS_EXCEPTION;
-    else
-        ret = JS_GetPrototype(ctx, val);
+    ret = JS_GetPrototype(ctx, val);
+    /* (Lumen patch: the getter may be called by a link's trap.) */
+    if (JS_VALUE_GET_TAG(ret) == JS_TAG_OBJECT && unlikely(JS_VALUE_GET_OBJ(ret)->is_link)) {
+        JSValue shown = js_dup(JS_MKPTR(JS_TAG_OBJECT, lumen_shown_proto(JS_VALUE_GET_OBJ(ret))));
+        JS_FreeValue(ctx, ret);
+        ret = shown;
+    }
     JS_FreeValue(ctx, val);
     return ret;
 }
@@ -52674,8 +52953,8 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
                                   sizeof(error_msg), str, len, re_flags, ctx);
     JS_FreeCString(ctx, str);
     if (!re_bytecode_buf) {
-        JS_ThrowSyntaxError(ctx, "%s", error_msg);
-        return JS_EXCEPTION;
+        JSValueConst f = JS_IsUndefined(flags) ? JS_AtomToString(ctx, JS_ATOM_empty_string) : flags;
+        return js_throw_msg(ctx, JS_SYNTAX_ERROR, "Invalid regular expression: /%V/%V: %s", pattern, f, error_msg);
     }
 
     ret = js_new_string8_len(ctx, (void *)&re_bytecode_buf,
@@ -52912,8 +53191,13 @@ static JSValue js_regexp_get_source(JSContext *ctx, JSValueConst this_val)
         c2 = -1;
         switch (c = string_get(p, i++)) {
         case '\\':
-            if (i < n)
+            if (i < n) {
                 c2 = string_get(p, i++);
+                if (c2 == '\n')
+                    c2 = 'n';
+                else if (c2 == '\r')
+                    c2 = 'r';
+            }
             break;
         case ']':
             bra = 0;
@@ -54575,19 +54859,21 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
                 pr_size = 0;
             }
             if (s->token.val != '}') {
-                for(;;) {
+                bool is_first;
+                for(is_first = true;; is_first = false) {
                     if (s->token.val == TOK_STRING) {
                         prop_name = JS_ValueToAtom(ctx, s->token.u.str.str);
                         if (prop_name == JS_ATOM_NULL)
                             goto fail;
                     } else {
-                        json_parse_error(s, s->token.ptr, "Expected property name or '}'");
+                        json_parse_error(s, s->token.ptr, is_first ? "Expected property name or '}' in" :
+                                         "Expected double-quoted property name in");
                         goto fail;
                     }
                     if (json_next_token(s))
                         goto fail1;
                     if (s->token.val != ':') {
-                        json_parse_error(s, s->token.ptr, "Expected ':' after property name");
+                        json_parse_error(s, s->token.ptr, "Expected ':' after property name in");
                         goto fail1;
                     }
                     if (json_next_token(s))
@@ -54614,7 +54900,7 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
                     if (s->token.val == '}')
                         break;
                     if (s->token.val != ',') {
-                        json_parse_error(s, s->token.ptr, "Expected ',' or '}' after property value");
+                        json_parse_error(s, s->token.ptr, "Expected ',' or '}' after property value in");
                         goto fail;
                     }
                     if (json_next_token(s))
@@ -54661,7 +54947,7 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
                     if (s->token.val == ']')
                         break;
                     if (s->token.val != ',') {
-                        json_parse_error(s, s->token.ptr, "Expected ',' or ']' after array element");
+                        json_parse_error(s, s->token.ptr, "Expected ',' or ']' after array element in");
                         goto fail;
                     }
                     if (json_next_token(s))
@@ -54716,12 +55002,7 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
         break;
     default:
     def_token:
-        if (s->token.val == TOK_EOF) {
-            js_parse_error(s, "Unexpected end of JSON input");
-        } else {
-            js_parse_error(s, "unexpected token: '%.*s'",
-                           (int)(s->buf_ptr - s->token.ptr), s->token.ptr);
-        }
+        json_parse_unexpected(s, s->token.ptr);
         goto fail;
     }
     return val;
@@ -54744,7 +55025,7 @@ static JSValue JS_ParseJSON_internal(JSContext *ctx, const char *buf, size_t buf
     if (JS_IsException(val))
         goto fail;
     if (s->token.val != TOK_EOF) {
-        if (js_parse_error(s, "unexpected data at the end")) {
+        if (json_parse_error(s, s->token.ptr, "Unexpected non-whitespace character after")) {
             json_free_parse_record(ctx, pr);
             goto fail;
         }
@@ -54940,6 +55221,19 @@ static bool is_valid_raw_json_char(int c)
             c == '"');
 }
 
+/* no JSON value starts with the first character of 'str' */
+static void js_throw_raw_json(JSContext *ctx, JSValueConst str)
+{
+    JSParseState s1, *s = &s1;
+    size_t len;
+    const char *src = JS_ToCStringLen(ctx, &len, str);
+    if (!src)
+        return;
+    js_parse_init(ctx, s, src, len, "<input>", 1);
+    json_parse_unexpected(s, s->buf_start);
+    JS_FreeCString(ctx, src);
+}
+
 static JSValue js_json_rawJSON(JSContext *ctx, JSValueConst this_val,
                                int argc, JSValueConst *argv)
 {
@@ -54949,17 +55243,17 @@ static JSValue js_json_rawJSON(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(str))
         return str;
     p = JS_VALUE_GET_STRING(str);
-    if (p->len == 0 ||
-        !is_valid_raw_json_char(string_get(p, 0)) ||
-        !is_valid_raw_json_char(string_get(p, p->len - 1))) {
+    if (p->len == 0)
         goto syntax_error;
-    }
-    res = js_json_parse(ctx, JS_UNDEFINED, 1, (JSValueConst *)&str);
-    if (JS_IsException(res)) {
-    syntax_error:
-        JS_ThrowSyntaxError(ctx, "invalid rawJSON string");
+    if (!is_valid_raw_json_char(string_get(p, 0))) {
+        js_throw_raw_json(ctx, str);
         goto fail;
     }
+    if (!is_valid_raw_json_char(string_get(p, p->len - 1)))
+        goto syntax_error;
+    res = js_json_parse(ctx, JS_UNDEFINED, 1, (JSValueConst *)&str);
+    if (JS_IsException(res))
+        goto fail;
     JS_FreeValue(ctx, res);
 
     obj = JS_NewObjectProtoClass(ctx, JS_NULL, JS_CLASS_RAWJSON);
@@ -54971,6 +55265,8 @@ static JSValue js_json_rawJSON(JSContext *ctx, JSValueConst this_val,
     }
     JS_PreventExtensions(ctx, obj);
     return obj;
+ syntax_error:
+    JS_ThrowSyntaxError(ctx, "Invalid value for JSON.rawJSON");
  fail:
     JS_FreeValue(ctx, str);
     return JS_EXCEPTION;
@@ -55048,6 +55344,81 @@ exception:
     return JS_EXCEPTION;
 }
 
+/* where 'child' is in 'parent', which JSON.stringify() came through */
+static void js_put_json_key(JSContext *ctx, DynBuf *d, JSValueConst parent, JSValueConst child)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(parent);
+    JSShapeProperty *prs;
+    int i;
+
+    if (p->class_id == JS_CLASS_ARRAY && p->fast_array) {
+        for (i = 0; i < p->u.array.count; i++) {
+            if (js_same_value(ctx, p->u.array.u.values[i], child)) {
+                dbuf_printf(d, "index %d", i);
+                return;
+            }
+        }
+    }
+    prs = get_shape_prop(p->shape);
+    for (i = 0; i < p->shape->prop_count; i++, prs++) {
+        if (prs->atom == JS_ATOM_NULL || !(prs->flags & JS_PROP_ENUMERABLE) ||
+            JS_AtomGetKind(ctx, prs->atom) != JS_ATOM_KIND_STRING ||
+            !js_same_value(ctx, lumen_own_data(p, prs->atom), child) || prs->atom == JS_ATOM_empty_string)
+            continue;
+        if (__JS_AtomIsTaggedInt(prs->atom)) {
+            dbuf_printf(d, "index %u", __JS_AtomToUInt32(prs->atom));
+        } else {
+            dbuf_putstr(d, "property '");
+            js_put_atom(ctx, d, prs->atom);
+            dbuf_putc(d, '\'');
+        }
+        return;
+    }
+    dbuf_putstr(d, "<anonymous>");
+}
+
+static void js_put_json_object(JSContext *ctx, DynBuf *d, JSValueConst obj)
+{
+    char buf[ATOM_GET_STR_BUF_SIZE];
+    const char *name = lumen_type_name(ctx, obj, NULL, buf, sizeof(buf));
+    dbuf_printf(d, "object with constructor '%s'", name ? name : "Object");
+}
+
+/* 'val' is already on the 'stack' of objects being written */
+static void js_throw_circular(JSContext *ctx, JSValueConst stack, JSValueConst val)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(stack);
+    JSValue *tab = p->u.array.u.values;
+    int n = p->u.array.count, start = 0, i;
+    DynBuf d;
+
+    js_dbuf_init(ctx, &d);
+    while (start < n - 1 && !js_same_value(ctx, tab[start], val))
+        start++;
+    dbuf_putstr(&d, "\n    --> starting at ");
+    js_put_json_object(ctx, &d, tab[start]);
+    for (i = start + 1; i < n; i++) {
+        /* two objects, "..." and the last one */
+        if (i == start + 3 && i < n - 1) {
+            dbuf_putstr(&d, "\n    |     ...");
+            i = n - 1;
+        }
+        dbuf_putstr(&d, "\n    |     ");
+        js_put_json_key(ctx, &d, tab[i - 1], tab[i]);
+        dbuf_putstr(&d, " -> ");
+        js_put_json_object(ctx, &d, tab[i]);
+    }
+    dbuf_putstr(&d, "\n    --- ");
+    js_put_json_key(ctx, &d, tab[n - 1], val);
+    dbuf_putstr(&d, " closes the circle");
+    dbuf_putc(&d, '\0');
+    if (dbuf_error(&d))
+        JS_ThrowOutOfMemory(ctx);
+    else
+        js_throw_msg(ctx, JS_TYPE_ERROR, "Converting circular structure to JSON%s", (char *)d.buf);
+    dbuf_free(&d);
+}
+
 static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                           JSValueConst holder, JSValue val,
                           JSValueConst indent)
@@ -55098,7 +55469,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
         if (JS_IsException(v))
             goto exception;
         if (JS_ToBoolFree(ctx, v)) {
-            JS_ThrowTypeError(ctx, "circular reference");
+            js_throw_circular(ctx, jsc->stack, val);
             goto exception;
         }
         indent1 = JS_ConcatString(ctx, js_dup(indent), js_dup(jsc->gap));
@@ -62664,10 +63035,6 @@ int JS_AddIntrinsicBaseObjects(JSContext *ctx)
                                   ctx->native_error_proto[i]);
     }
 
-    /* CallSite */
-    if (_JS_AddIntrinsicCallSite(ctx))
-        return -1;
-
     /* Iterator */
     obj2 = JS_NewCConstructor(ctx, JS_CLASS_ITERATOR, "Iterator",
                               js_iterator_constructor, 0, JS_CFUNC_constructor_or_func, 0,
@@ -67352,7 +67719,12 @@ static JSValue js_new_callsite(JSContext *ctx, const JSTraceFrame *f, bool *pstr
 {
     JSFunctionBytecode *b = JS_GetFunctionBytecode(f->func);
     JSCallSiteData *csd;
-    JSValue obj = js_create_from_ctor(ctx, JS_UNDEFINED, JS_CLASS_CALL_SITE);
+    JSValue obj;
+    /* made for the first `prepareStackTrace` */
+    if ((!JS_IsRegisteredClass(ctx->rt, JS_CLASS_CALL_SITE) ||
+         !JS_IsObject(ctx->class_proto[JS_CLASS_CALL_SITE])) && _JS_AddIntrinsicCallSite(ctx))
+        return JS_EXCEPTION;
+    obj = js_create_from_ctor(ctx, JS_UNDEFINED, JS_CLASS_CALL_SITE);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
     csd = js_malloc(ctx, sizeof(*csd));

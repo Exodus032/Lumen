@@ -1835,17 +1835,14 @@ pub(crate) fn install_frame_starter(
             let Some(spec) = FrameSpec::read(&st.doc, element) else {
                 return false;
             };
-            // Reachable from here: same origin, and script runs in it.
+            // Reachable from here: same origin.
             let security = doc_security(&st.doc);
-            let sandbox = security.sandbox | spec.sandbox;
-            if !spec.about_blank()
-                || sandbox.contains(Sandbox::ORIGIN)
-                || sandbox.contains(Sandbox::SCRIPTS)
-            {
+            if !spec.about_blank() || (security.sandbox | spec.sandbox).contains(Sandbox::ORIGIN) {
                 return false;
             }
             (spec, st.client(), security)
         };
+        let scripting = !(security.sandbox | spec.sandbox).contains(Sandbox::SCRIPTS);
         let doc_url = client.url;
         let initiator = client.initiator;
         let factory = context_factory(&realms, element, &security.origin, &spec);
@@ -1857,7 +1854,7 @@ pub(crate) fn install_frame_starter(
             top.clone().unwrap_or_else(|| doc_url.clone()),
             doc_url.clone(),
             ancestors_within(&initiator, &ancestors),
-            true,
+            scripting,
             size,
             scale,
             Some(Arc::from("")),

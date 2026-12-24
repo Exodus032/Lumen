@@ -1531,7 +1531,10 @@ impl ScriptContext for JsContext {
             }
             (EventTarget::Window, "load") => {
                 s.mark_nav_timing(2);
-                s.ready_state.set(ReadyState::Complete)
+                s.ready_state.set(ReadyState::Complete);
+                // A page without scripts gets its context late (for a media
+                // element): `DOMContentLoaded` was before that.
+                self.run(|ctx, i| self.call::<_, ()>(ctx, i, "syncNamedElements", ()));
             }
             _ => {}
         }
@@ -1759,7 +1762,7 @@ impl ScriptContext for JsContext {
         // Called from `Engine::render` while the page's host is mutably
         // borrowed (the document state is being painted): only record the
         // timestamps. The `performance` implementation reads them lazily.
-        let now = self.shared.time_origin.elapsed().as_secs_f64() * 1000.0;
+        let now = self.shared.since_origin(Instant::now());
         let mut t = self.shared.perf_paint.get();
         if first_paint && t[0] < 0.0 {
             t[0] = now;
@@ -1985,6 +1988,10 @@ impl ScriptContext for JsContext {
         self.shared.is_frame.set(true);
         *self.shared.parent_origin.borrow_mut() = Some(origin.to_owned());
         let _ = same_origin;
+    }
+
+    fn forbid_scripts(&mut self) {
+        self.shared.no_scripts.set(true);
     }
 
     fn set_window_name(&mut self, name: &str) {

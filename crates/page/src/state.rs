@@ -1678,7 +1678,13 @@ impl DocState {
         }
         match (el.name.as_str(), name) {
             ("img", "src" | "srcset" | "sizes" | "crossorigin" | "loading")
-            | ("video", "poster") => self.image_checks.push(element),
+            | ("video", "poster") => {
+                // (Setting an empty source again fails again.)
+                if !self.image_srcs.contains_key(&element) {
+                    self.failed_images.remove(&element);
+                }
+                self.image_checks.push(element);
+            }
             ("source", "src" | "srcset" | "sizes" | "media" | "type") => {
                 if let Some(parent) = self.doc.node(element).parent() {
                     self.check_picture(parent);
@@ -2279,9 +2285,10 @@ impl DocState {
                 .remove(&img)
                 .filter(|d| d.source.as_ref() == wanted.as_ref().map(|(s, _)| s));
             let Some((source, density)) = wanted else {
-                if self.image_srcs.remove(&img).is_some() && self.images.remove(&img).is_some() {
+                if self.images.remove(&img).is_some() {
                     self.invalidate_layout();
                 }
+                self.sourceless_image(img, earlier);
                 continue;
             };
             if self.image_srcs.get(&img) == Some(&source) {
@@ -2334,6 +2341,41 @@ impl DocState {
         }
     }
 
+    /// The connected element `img` selects no source: an `<img>` that names
+    /// one (`src=""`) fails, once. `earlier`: its load before it was shown
+    /// or connected.
+    fn sourceless_image(&mut self, img: NodeId, earlier: Option<DetachedImage>) {
+        if self.image_srcs.remove(&img).is_some() {
+            self.failed_images.remove(&img);
+        }
+        if !self.names_source(img) {
+            self.failed_images.remove(&img);
+            return;
+        }
+        let told = earlier.is_some_and(|d| d.source.is_none() && d.loaded == Some(false));
+        if self.failed_images.insert(img) && !told {
+            self.tasks.push_back(Task::Event(
+                EventTarget::Node(img),
+                DomEvent::simple("error", false, false),
+            ));
+        }
+    }
+
+    /// Whether the `<img>` `img` has attributes or a `<picture>` that should
+    /// give it a source.
+    fn names_source(&self, img: NodeId) -> bool {
+        let is = |n: NodeId, name: &str| self.doc.element(n).is_some_and(|e| e.is(name));
+        self.doc
+            .element(img)
+            .is_some_and(|e| e.is("img") && (e.has_attr("src") || e.has_attr("srcset")))
+            || (is(img, "img")
+                && self
+                    .doc
+                    .node(img)
+                    .parent()
+                    .is_some_and(|p| is(p, "picture")))
+    }
+
     /// The image another element shows of `source`.
     fn shared_image(
         &self,
@@ -2351,38 +2393,43 @@ impl DocState {
         let source =
             images::element_source(&self.doc, img, &self.media, self.services.style.as_ref())
                 .map(|(source, _)| source);
-        if source.is_some() && self.image_srcs.get(&img) == source.as_ref() {
+        if self
+            .image_srcs
+            .get(&img)
+            .is_some_and(|s| Some(s) == source.as_ref())
+        {
             return;
         }
+        let Some(source) = source else {
+            self.images.remove(&img);
+            let earlier = self.detached_images.remove(&img);
+            self.sourceless_image(img, earlier);
+            return;
+        };
         self.image_srcs.remove(&img);
         self.images.remove(&img);
         self.failed_images.remove(&img);
         let known = self.detached_images.get(&img).map(|d| &d.source);
-        if known == Some(&source) {
+        if known.is_some_and(|k| k.as_ref() == Some(&source)) {
             return;
         }
-        match source {
-            None => {
-                self.detached_images.remove(&img);
+        match self.shared_image(img, &source) {
+            Some(image) => {
+                self.detached_images.insert(
+                    img,
+                    DetachedImage {
+                        source: Some(source),
+                        loaded: Some(true),
+                        size: (image.width, image.height),
+                        image: Some(image),
+                    },
+                );
+                self.tasks.push_back(Task::Event(
+                    EventTarget::Node(img),
+                    DomEvent::simple("load", false, false),
+                ));
             }
-            Some(source) => match self.shared_image(img, &source) {
-                Some(image) => {
-                    self.detached_images.insert(
-                        img,
-                        DetachedImage {
-                            source: Some(source),
-                            loaded: Some(true),
-                            size: (image.width, image.height),
-                            image: Some(image),
-                        },
-                    );
-                    self.tasks.push_back(Task::Event(
-                        EventTarget::Node(img),
-                        DomEvent::simple("load", false, false),
-                    ));
-                }
-                None => self.check_detached_image(img),
-            },
+            None => self.check_detached_image(img),
         }
     }
 
@@ -2449,7 +2496,7 @@ impl DocState {
                 }
                 None
             }
-            (None, _) => Some(false),
+            (None, _) => self.names_source(img).then_some(false),
         };
         if let Some(loaded) = fire {
             self.tasks.push_back(Task::Event(
@@ -2904,6 +2951,9 @@ impl DocState {
     /// (inclusive ancestors for bubbling events; `<body>` carries the
     /// window's handlers).
     pub fn has_inline_handler(&self, target: EventTarget, event: &DomEvent) -> bool {
+        if !self.scripting {
+            return false;
+        }
         let attr = format!("on{}", event.event_type.to_ascii_lowercase());
         let has = |n: NodeId| self.doc.element(n).is_some_and(|e| e.has_attr(&attr));
         match target {
@@ -3358,6 +3408,20 @@ impl ScriptHost for DocState {
 
     fn detached_image_changed(&mut self, element: NodeId) {
         if self.doc.element(element).is_some_and(|e| e.is("img")) {
+            self.image_checks.push(element);
+        }
+    }
+
+    fn image_source_repeated(&mut self, element: NodeId) {
+        let hidden = self.detached_images.get(&element);
+        if self.images.contains_key(&element) || hidden.is_some_and(|d| d.loaded == Some(true)) {
+            self.tasks.push_back(Task::Event(
+                EventTarget::Node(element),
+                DomEvent::simple("load", false, false),
+            ));
+        } else if !self.image_srcs.contains_key(&element) {
+            self.detached_images.remove(&element);
+            self.failed_images.remove(&element);
             self.image_checks.push(element);
         }
     }

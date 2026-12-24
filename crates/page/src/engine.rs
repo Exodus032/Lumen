@@ -1282,7 +1282,10 @@ impl Engine {
         if page.script.is_some() {
             return true;
         }
-        if !page.state.borrow().scripting {
+        // (A same-origin parent's script reaches the realm of a sandboxed
+        // frame that runs none of its own.)
+        let scripting = page.state.borrow().scripting;
+        if !scripting && self.context_factory.is_none() {
             return false;
         }
         let host: Rc<RefCell<dyn ScriptHost>> = page.state.clone();
@@ -1315,6 +1318,9 @@ impl Engine {
             },
             None => service.create_context(host, &services),
         };
+        if !scripting {
+            ctx.forbid_scripts();
+        }
         if let Some(parent) = &self.frame_parent {
             let origin = parent.container.parent.origin.ascii_serialization();
             ctx.set_frame_info(&origin, false);

@@ -15,6 +15,7 @@ unsafe extern "C" {
     fn JS_MarkAdopted(obj: qjs::JSValueConst);
     fn JS_SetLateOwnHook(ctx: *mut qjs::JSContext, hook: qjs::JSValueConst);
     fn JS_MarkLateOwn(obj: qjs::JSValueConst, late: bool);
+    fn JS_MarkLink(obj: qjs::JSValueConst);
     fn JS_FixInterface(ctx: *mut qjs::JSContext, obj: qjs::JSValueConst, is_ctor: bool, lock: bool) -> i32;
     fn JS_CallRealmHook(
         ctx: *mut qjs::JSContext,
@@ -81,6 +82,13 @@ pub(crate) fn fix_interface<'js>(
 pub(crate) fn mark_late_own(object: &Value<'_>, late: bool) {
     // SAFETY: a live value; the call only sets a flag.
     unsafe { JS_MarkLateOwn(object.as_raw(), late) };
+}
+
+/// Script sees the target of the proxy `object` in its place in prototype
+/// chains; the prototype of any other `object` is fixed.
+pub(crate) fn mark_link(object: &Value<'_>) {
+    // SAFETY: a live value; the call only sets a flag.
+    unsafe { JS_MarkLink(object.as_raw()) };
 }
 
 /// The first answer of the other realms' hooks to `question` that is not

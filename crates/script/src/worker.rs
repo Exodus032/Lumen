@@ -963,6 +963,7 @@ pub(crate) fn worker_main_with(
         let built = (|| {
             let n = install_worker(&ctx, &shared)?;
             n.set("primordials", natives::primordials(&ctx)?)?;
+            n.set("markLink", natives::mark_link(&ctx)?)?;
             ctx.globals().set("__lumenWorker", n)?;
             let mut opts = EvalOptions::default();
             opts.filename = Some("lumen:worker".to_owned());
@@ -2089,7 +2090,9 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
     def!("clearTimer", |sh, id: u32| {
         sh.timers.borrow_mut().clear(id);
     });
-    def!("now", |sh| sh.time_origin.elapsed().as_secs_f64() * 1000.0);
+    def!("now", |sh| crate::shared::coarse_ms(
+        sh.time_origin.elapsed()
+    ));
     def!("random", |sh,
                     ctx: Ctx<'js>,
                     len: u32|
@@ -2330,6 +2333,7 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
                 };
                 a.set(6, kind)?;
                 a.set(7, sh.secure)?;
+                a.set(8, crate::natives::device_memory())?;
                 Ok(a)
             })?,
         )?;

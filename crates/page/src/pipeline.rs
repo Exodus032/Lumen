@@ -221,6 +221,9 @@ impl Engine {
     /// Evaluate a `javascript:` URL in the current document (no-op without
     /// a scriptable document).
     pub(crate) fn run_javascript_url(&mut self, url: &Url) {
+        if !self.state().is_some_and(|s| s.borrow().scripting) {
+            return;
+        }
         self.with_activation(|engine| engine.with_script(|ctx| ctx.run_javascript_url(url)));
     }
 
@@ -228,10 +231,13 @@ impl Engine {
     /// it.
     pub(crate) fn run_own_script_url(&mut self, url: &Url) {
         let allowed = self.state().is_some_and(|s| {
-            let doc = &s.borrow().doc;
-            doc.csp
-                .as_ref()
-                .is_none_or(|csp| csp.allows_script_url(url, doc.url.as_str()))
+            let state = s.borrow();
+            let doc = &state.doc;
+            state.scripting
+                && doc
+                    .csp
+                    .as_ref()
+                    .is_none_or(|csp| csp.allows_script_url(url, doc.url.as_str()))
         });
         if allowed {
             self.with_script(|ctx| ctx.run_javascript_url(url));
@@ -633,7 +639,14 @@ impl Engine {
         } = built;
         doc.security = Some(Box::new(security));
         doc.referrer = referrer
-            .and_then(|(from, policy)| policy.referrer(&from, &final_url))
+            .and_then(|(mut from, policy)| {
+                // (A blank document's is its creator's address.)
+                if final_url.scheme() != "about" || policy == ReferrerPolicy::NoReferrer {
+                    return policy.referrer(&from, &final_url);
+                }
+                from.set_fragment(None);
+                Some(String::from(from))
+            })
             .map(String::into_boxed_str);
         // Images, media and text are shown in documents of the browser's own.
         if html {
@@ -827,6 +840,10 @@ impl Engine {
         );
         self.report_violations();
         self.dispatch(EventTarget::Window, DomEvent::simple("load", false, false));
+        self.dispatch(
+            EventTarget::Window,
+            DomEvent::simple("pageshow", true, true),
+        );
         self.autofill_login_check();
         if let Some(state) = self.state() {
             state.borrow_mut().completely_loaded(Instant::now());

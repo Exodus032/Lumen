@@ -208,12 +208,13 @@ function setHandler(t, type, v) {
   h.fn = typeof v === 'function' ? v : null;
 }
 const handlerType = k => (typeof k === 'string' && k.length > 2 && k[0] === 'o' && k[1] === 'n' ? k.slice(2) : null);
-const handlerProxy = new Proxy(EventTarget.prototype, {
-  get(t, k, r) { const type = handlerType(k); return type ? getHandler(r, type) : Reflect.get(t, k, r); },
-  set(t, k, v, r) { const type = handlerType(k); if (!type) return Reflect.set(t, k, v, r); setHandler(r, type, v); return true; },
-  has(t, k) { return handlerType(k) !== null || Reflect.has(t, k); },
-  getPrototypeOf() { return EventTarget.prototype; },
-});
+const { get: readFrom, set: writeTo, has: hasMember } = Reflect;
+// (Script sees `EventTarget.prototype` in its place.)
+const handlerProxy = W.markLink(new Proxy(EventTarget.prototype, {
+  get(t, k, r) { const type = handlerType(k); return type ? getHandler(r, type) : readFrom(t, k, r); },
+  set(t, k, v, r) { const type = handlerType(k); if (!type) return writeTo(t, k, v, r); setHandler(r, type, v); return true; },
+  has(t, k) { return handlerType(k) !== null || hasMember(t, k); },
+}));
 
 // ---------------------------------------------------------------------------
 // Uncaught errors: worker `error` event, then the page's `Worker.onerror`.
@@ -489,7 +490,7 @@ getters(WorkerNavigator.prototype, {
   languages() { return languages; },
   onLine() { return true; },
   hardwareConcurrency() { return meta[4]; },
-  deviceMemory() { return 8; },
+  deviceMemory() { return meta[8]; },
   mediaCapabilities() { return mediaCapabilities; },
   locks: part('locks', 'locks'),
   connection: part('connection', 'connection'),
