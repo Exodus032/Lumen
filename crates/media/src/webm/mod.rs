@@ -6,7 +6,7 @@
 //! - MSE ([`SegmentParser`]: init segments and media segments appended in
 //!   arbitrary slices).
 //!
-//! VP8/VP9 and AV1 decode through store decoder MFTs, Opus through the built-in
+//! VP8/VP9 decode through store decoder MFTs, Opus through the built-in
 //! Opus decoder MFT (see `sys::store`/`sys::opus`), Vorbis in
 //! `audio::vorbis`.
 

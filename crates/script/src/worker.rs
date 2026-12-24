@@ -2280,6 +2280,13 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
                 sh.services.media.is_type_supported(&mime)
             })?,
         )?;
+        let sh = s.clone();
+        n.set(
+            "powerEfficient",
+            Function::new(ctx.clone(), move |mime: String| -> bool {
+                sh.services.media.power_efficient(&mime)
+            })?,
+        )?;
     }
     n.set(
         "chunk",

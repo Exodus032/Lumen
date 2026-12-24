@@ -5975,7 +5975,8 @@ const capabilityInfo = cfg => {
   I.loadChunk('media');
   const plays = type => (cfg.type === 'file' ? G.document.createElement('video').canPlayType(type) !== '' : G.MediaSource.isTypeSupported(type));
   const supported = parts.length > 0 && parts.every(c => !!c.contentType && plays(String(c.contentType)));
-  return Promise.resolve({ supported, smooth: supported, powerEfficient: supported, keySystemAccess: null });
+  const powerEfficient = supported && parts.every(c => I.M.powerEfficient(String(c.contentType)));
+  return Promise.resolve({ supported, smooth: supported, powerEfficient, keySystemAccess: null });
 };
 defineProps(MediaCapabilities.prototype, {
   decodingInfo(cfg) { return capabilityInfo(cfg); },

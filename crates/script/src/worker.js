@@ -503,8 +503,9 @@ members(MediaCapabilities.prototype, {
     if (!config || typeof config !== 'object' || (!config.video && !config.audio)) {
       return Promise.reject(new TypeError("Failed to execute 'decodingInfo' on 'MediaCapabilities': The provided value is not a valid MediaDecodingConfiguration."));
     }
-    const ok = [config.video, config.audio].every(c => !c || W.isTypeSupported(String(c.contentType || '')));
-    return Promise.resolve({ supported: ok, smooth: ok, powerEfficient: ok, configuration: config });
+    const types = [config.video, config.audio].filter(Boolean).map(c => String(c.contentType || ''));
+    const ok = types.every(t => W.isTypeSupported(t));
+    return Promise.resolve({ supported: ok, smooth: ok, powerEfficient: ok && types.every(t => W.powerEfficient(t)), configuration: config });
   },
   encodingInfo(config) { return Promise.resolve({ supported: false, smooth: false, powerEfficient: false, configuration: config }); },
 });

@@ -1,4 +1,4 @@
-//! Private memory and dropped frames of one playing video: `video_cost FILE
+//! Private memory, processor time and dropped frames of one playing video: `video_cost FILE
 //! [seconds] [loop|hidden]`, read like the shell reads it.
 
 use std::sync::Arc;
@@ -28,9 +28,10 @@ impl Fetcher for File {
     }
 }
 
-fn private_mb() -> f64 {
+/// Megabytes, and seconds of processor time so far.
+fn cost() -> (f64, f64) {
     let script = format!(
-        "(Get-Process -Id {}).PrivateMemorySize64",
+        "$p = Get-Process -Id {}; $p.PrivateMemorySize64; $p.TotalProcessorTime.Ticks",
         std::process::id()
     );
     let out = std::process::Command::new("powershell")
@@ -38,7 +39,9 @@ fn private_mb() -> f64 {
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    text.trim().parse::<f64>().unwrap() / 1_048_576.0
+    let mut numbers = text.split_whitespace().map(|n| n.parse::<f64>().unwrap());
+    let mut next = || numbers.next().unwrap();
+    (next() / 1_048_576.0, next() / 1e7)
 }
 
 fn main() {
@@ -47,7 +50,7 @@ fn main() {
     let seconds: f64 = args.get(1).map_or(8.0, |s| s.parse().unwrap());
     let has = |name: &str| args.iter().any(|a| a == name);
     lumen_media::MediaEngine::new().media_foundation_available();
-    let before = private_mb();
+    let (before, spent) = cost();
     let url = Url::parse("https://a.test/v").unwrap();
     let request = Request::from_browser(url, Destination::Other);
     let mut player = Player::open(request, Arc::new(file), true, None);
@@ -62,17 +65,18 @@ fn main() {
         }
         if start.elapsed().as_secs_f64() > next {
             next += 1.0;
-            most = most.max(private_mb() - before);
+            most = most.max(cost().0 - before);
         }
         std::thread::sleep(Duration::from_millis(16));
     }
-    let now = private_mb() - before;
+    let (now, time) = cost();
+    let percent = (time - spent) / start.elapsed().as_secs_f64() * 100.0;
     println!(
-        "{:.1} MB now, {most:.1} MB at most, {:?}",
-        now,
+        "{:.1} MB now, {most:.1} MB at most, {percent:.0}% of a core, {:?}",
+        now - before,
         player.state()
     );
     drop(player);
     std::thread::sleep(Duration::from_millis(500));
-    println!("{:.1} MB after", private_mb() - before);
+    println!("{:.1} MB after", cost().0 - before);
 }

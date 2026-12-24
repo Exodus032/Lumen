@@ -330,6 +330,10 @@ pub trait MediaService: Send + Sync {
     fn can_play_type(&self, mime: &str) -> CanPlay;
     /// MSE `isTypeSupported`: also width/height/framerate/eotf params.
     fn is_type_supported(&self, mime: &str) -> bool;
+    /// Media Capabilities: whether a supported type decodes with little work.
+    fn power_efficient(&self, _mime: &str) -> bool {
+        true
+    }
     /// A page is about to ask for supported types: find out which decoders
     /// the system has, without making the caller wait. (Windows looks
     /// through its app packages for them, which takes 1–6 s when the package

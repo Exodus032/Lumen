@@ -953,6 +953,8 @@ fn srcset_follows_device_scale() {
 fn picture_source_by_type() {
     let doc = page(|b| {
         b.open("picture", &[])
+            .open("source", &[("type", "image/jxl"), ("srcset", "a1.png")])
+            .close()
             .open("source", &[("type", "image/avif"), ("srcset", "x.avif")])
             .close()
             .open("source", &[("type", "image/webp"), ("srcset", "y.webp")])
@@ -971,7 +973,7 @@ fn picture_source_by_type() {
         .skip(1)
         .map(|u| u.path().to_owned())
         .collect();
-    assert_eq!(images, ["/y.webp"]);
+    assert_eq!(images, ["/x.avif"]);
     assert_eq!(h.layout.last().images.len(), 1);
     h.shutdown();
 }

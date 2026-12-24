@@ -1486,7 +1486,7 @@ fn run_decode(
                 if let Some(mut old) = decoder.take() {
                     let _ = old.signal_eos();
                     while let Ok(Some(frame)) = old.pull() {
-                        decoded(&shared, &mut queue, frame, stated);
+                        decoded(&shared, &mut queue, frame, stated.or(old.colour()));
                     }
                 }
                 decoder_codec = None;
@@ -1497,7 +1497,7 @@ fn run_decode(
                 while !queue.full() {
                     match decoder.pull() {
                         Ok(Some(frame)) => {
-                            decoded(&shared, &mut queue, frame, stated);
+                            decoded(&shared, &mut queue, frame, stated.or(decoder.colour()));
                         }
                         Ok(None) => break,
                         Err(error) => {
@@ -1512,7 +1512,7 @@ fn run_decode(
             if let Some(decoder) = decoder.as_mut() {
                 let horizon = clock + DECODE_AHEAD;
                 let mut fed = 0;
-                while !queue.full() && fed < 16 {
+                while !queue.full() && fed < 16 && decoder.takes_more() {
                     let sample = {
                         let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
                         let slot = tracks
@@ -1539,7 +1539,7 @@ fn run_decode(
                     while !queue.full() {
                         match decoder.pull() {
                             Ok(Some(frame)) => {
-                                decoded(&shared, &mut queue, frame, stated);
+                                decoded(&shared, &mut queue, frame, stated.or(decoder.colour()));
                             }
                             Ok(None) => break,
                             Err(error) => {
@@ -1568,7 +1568,7 @@ fn run_decode(
                     }
                     match decoder.pull() {
                         Ok(Some(frame)) => {
-                            decoded(&shared, &mut queue, frame, stated);
+                            decoded(&shared, &mut queue, frame, stated.or(decoder.colour()));
                         }
                         Ok(None) => {
                             drained = true;

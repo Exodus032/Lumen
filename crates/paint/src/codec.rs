@@ -1,6 +1,7 @@
-//! Image decoding: format sniffing, the four raster codecs plus ICO and
-//! SVG, the pixel limits and conversion to premultiplied RGBA8.
+//! Image decoding: format sniffing, the raster codecs plus ICO and SVG, the
+//! pixel limits and conversion to premultiplied RGBA8.
 
+mod avif;
 mod ico;
 
 use std::io::Cursor;
@@ -29,6 +30,7 @@ enum Format {
     Jpeg,
     Gif,
     WebP,
+    Avif,
     Ico,
 }
 
@@ -41,6 +43,8 @@ fn sniff(bytes: &[u8]) -> Option<Format> {
         Some(Format::Gif)
     } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
         Some(Format::WebP)
+    } else if avif::is_avif(bytes) {
+        Some(Format::Avif)
     } else if ico::is_ico(bytes) {
         Some(Format::Ico)
     } else {
@@ -82,6 +86,7 @@ pub(crate) fn decode(bytes: &[u8], content_type: Option<&str>) -> Result<Decoded
         Some(Format::Jpeg) => decode_jpeg(bytes),
         Some(Format::Gif) => decode_gif(bytes),
         Some(Format::WebP) => decode_webp(bytes),
+        Some(Format::Avif) => avif::decode_avif(bytes),
         Some(Format::Ico) => ico::decode_ico(bytes),
         None if is_svg(bytes, content_type) => decode_svg(bytes),
         None => Err(Error::Decode(match content_type {

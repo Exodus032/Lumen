@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+lumen-av1.workspace = true
 lumen-common.workspace = true
 lewton.workspace = true
 # `MediaRecorder`: WebM with VP8 and Opus.

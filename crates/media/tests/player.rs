@@ -408,16 +408,16 @@ fn refused(name: &str) {
     assert!(player.surface().current_frame().is_none(), "{name}");
 }
 
-/// HEVC and AV1 of 8 and 10 bits play, seek and loop where Windows has the
-/// decoder, and are refused before any metadata where it does not.
+/// HEVC and AV1 of 8 and 10 bits play, seek and loop; without a decoder a file
+/// is refused before any metadata.
 #[test]
 fn hevc_and_av1_play_or_are_refused() {
-    use lumen_media::decode::{av1_available, hevc_available, vp9_available};
+    use lumen_media::decode::{hevc_available, vp9_available};
     for (name, decodes) in [
         ("hevc-8.mp4", hevc_available(8)),
         ("hevc-10.mp4", hevc_available(10)),
-        ("av1-8.mp4", av1_available(8)),
-        ("av1-10.webm", av1_available(10)),
+        ("av1-8.mp4", true),
+        ("av1-10.webm", true),
         ("vp9-10.webm", vp9_available()),
     ] {
         if !decodes {

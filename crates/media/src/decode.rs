@@ -18,7 +18,11 @@ use crate::audio::flac::FlacDecoder;
 use crate::audio::opus::{Layout, MultistreamDecoder};
 use crate::audio::vorbis::VorbisDecoder;
 use crate::audio::wav::PcmFormat;
+#[cfg(windows)]
+use crate::av1::Av1Decoder;
 use crate::mp4::Codec;
+#[cfg(windows)]
+use crate::mp4::Colour;
 
 /// Start Media Foundation once for the MIME probes (idempotent; production
 /// starts it in `MediaEngine` and never shuts it down).
@@ -80,8 +84,9 @@ pub fn hevc_available(depth: u8) -> bool {
     }
 }
 
-/// The same for AV1.
-pub fn av1_available(depth: u8) -> bool {
+/// Whether Windows has a decoder for AV1 of this depth; `lumen-av1` decodes
+/// the rest.
+pub fn av1_in_windows(depth: u8) -> bool {
     #[cfg(windows)]
     {
         static FOUND: Depths = LazyLock::new(|| {
@@ -158,7 +163,7 @@ pub fn video_available(codec: &Codec) -> bool {
             depth,
             ..
         } => matches!(profile, 1..=3) && *chroma == 1 && hevc_available(*depth),
-        Codec::Av1 { profile, depth, .. } => *profile == 0 && av1_available(*depth),
+        Codec::Av1 { .. } => true,
         Codec::Vp8 { .. } | Codec::Vp9 { .. } => vp9_available(),
         _ => false,
     }
@@ -169,6 +174,7 @@ pub fn video_available(codec: &Codec) -> bool {
 pub enum VideoDecoder {
     H264(H264Decoder),
     Store(StoreDecoder),
+    Av1(Av1Decoder),
 }
 
 #[cfg(windows)]
@@ -191,7 +197,14 @@ impl VideoDecoder {
                 let nal_len = *nal_len;
                 (StoreCodec::Hevc { headers, nal_len }, width, height)
             }
-            Codec::Av1 { width, height, .. } => (StoreCodec::Av1, width, height),
+            Codec::Av1 {
+                profile: 0,
+                depth,
+                width,
+                height,
+                ..
+            } if av1_in_windows(*depth) => (StoreCodec::Av1, width, height),
+            Codec::Av1 { .. } => return Av1Decoder::new().map(VideoDecoder::Av1),
             _ => return Err(Error::Decode("no decoder for this video codec".to_owned())),
         };
         StoreDecoder::new(codec, *width, *height).map(VideoDecoder::Store)
@@ -203,6 +216,7 @@ impl VideoDecoder {
         match self {
             VideoDecoder::H264(decoder) => decoder.push(data, pts, dur, keyframe),
             VideoDecoder::Store(decoder) => decoder.push(data, pts, dur, keyframe),
+            VideoDecoder::Av1(decoder) => decoder.push(data, pts, dur),
         }
     }
 
@@ -210,6 +224,7 @@ impl VideoDecoder {
         match self {
             VideoDecoder::H264(decoder) => decoder.pull(),
             VideoDecoder::Store(decoder) => decoder.pull(),
+            VideoDecoder::Av1(decoder) => decoder.pull(),
         }
     }
 
@@ -218,6 +233,7 @@ impl VideoDecoder {
         match self {
             VideoDecoder::H264(decoder) => decoder.recycle(frame),
             VideoDecoder::Store(decoder) => decoder.recycle(frame),
+            VideoDecoder::Av1(decoder) => decoder.recycle(frame),
         }
     }
 
@@ -225,6 +241,27 @@ impl VideoDecoder {
         match self {
             VideoDecoder::H264(decoder) => decoder.signal_eos(),
             VideoDecoder::Store(decoder) => decoder.signal_eos(),
+            VideoDecoder::Av1(decoder) => {
+                decoder.signal_eos();
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether to feed another frame already.
+    pub fn takes_more(&self) -> bool {
+        match self {
+            VideoDecoder::Av1(decoder) => decoder.takes_more(),
+            _ => true,
+        }
+    }
+
+    /// What the stream itself says about the last frame's colours, where the
+    /// container and its headers do not.
+    pub fn colour(&self) -> Colour {
+        match self {
+            VideoDecoder::Av1(decoder) => decoder.colour(),
+            _ => Colour::default(),
         }
     }
 }

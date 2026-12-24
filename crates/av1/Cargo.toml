@@ -1,0 +1,12 @@
+[package]
+name = "lumen-av1"
+description = "AV1 decoding for AVIF images and video (rav1d)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lumen-common.workspace = true
+rav1d.workspace = true

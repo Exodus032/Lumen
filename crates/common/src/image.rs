@@ -12,6 +12,24 @@ use crate::Result;
 /// settled frame, as a page that stops animating would).
 pub const MAX_ANIMATION_BYTES: usize = 16 * 1024 * 1024;
 
+/// Whether images of this MIME type are decoded: `<source type>` and the
+/// `type()` of `image-set()` choose by it. (What arrives is recognized by its
+/// content.)
+pub fn type_supported(mime: &str) -> bool {
+    const TYPES: [&str; 8] = [
+        "image/png",
+        "image/apng",
+        "image/jpeg",
+        "image/jpg",
+        "image/pjpeg",
+        "image/gif",
+        "image/webp",
+        "image/avif",
+    ];
+    let essence = mime.split(';').next().unwrap_or("").trim();
+    TYPES.iter().any(|t| essence.eq_ignore_ascii_case(t))
+}
+
 /// A decoded image. Raster images carry their bitmap: RGBA8,
 /// **premultiplied** alpha, row-major, no padding (`pixels.len() == width *
 /// height * 4`). Vector images (SVG) carry an empty `pixels` and a
@@ -29,7 +47,7 @@ pub struct DecodedImage {
     /// `viewBox` (its size there is just a ratio: an `<img>` showing it
     /// fills the available width, as in browsers).
     pub natural_size: bool,
-    /// Frames of an animated raster image (GIF, animated WebP). `pixels`
+    /// Frames of an animated raster image (GIF, WebP, AVIF). `pixels`
     /// holds the first frame so a still consumer keeps working; painters
     /// draw [`AnimatedImage::frame_pixels_at`] instead.
     pub animation: Option<Arc<AnimatedImage>>,
@@ -505,9 +523,9 @@ pub type ImageRef = Arc<DecodedImage>;
 
 /// Image decoding contract.
 pub trait ImageDecoder: Send + Sync {
-    /// Decode PNG/JPEG/GIF/WebP/ICO (largest entry)/SVG, sniffing the format
+    /// Decode PNG/JPEG/GIF/WebP/AVIF/ICO (largest entry)/SVG, sniffing the format
     /// from the bytes (`content_type` is only a hint, except that
-    /// `image/svg+xml` selects SVG). Animated GIF and WebP decode to an
+    /// `image/svg+xml` selects SVG). Animated GIF, WebP and AVIF decode to an
     /// [`AnimatedImage`] when their frames fit [`MAX_ANIMATION_BYTES`];
     /// otherwise `pixels` holds the settled still frame. SVG is parsed once
     /// into a [`VectorImage`] with its intrinsic size (`width`/`height`, else

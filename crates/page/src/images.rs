@@ -6,20 +6,10 @@
 
 use lumen_common::Url;
 use lumen_common::dom::{Document, ElementData, NodeId};
+use lumen_common::image::type_supported;
 use lumen_common::style::{MediaContext, StyleEngine};
 
 use crate::css::media_never_matches;
-
-/// Image MIME types the decoder handles (PNG, JPEG, GIF, WebP).
-const SUPPORTED_TYPES: [&str; 7] = [
-    "image/png",
-    "image/apng",
-    "image/jpeg",
-    "image/jpg",
-    "image/pjpeg",
-    "image/gif",
-    "image/webp",
-];
 
 /// Default `font-size` for `em` in `sizes`.
 const SIZES_EM_PX: f32 = 16.0;
@@ -167,13 +157,6 @@ fn media_ok(query: &str, media: &MediaContext, style: &dyn StyleEngine) -> bool 
     style
         .media_matches(query, media)
         .unwrap_or_else(|_| !media_never_matches(query))
-}
-
-fn type_supported(mime: &str) -> bool {
-    let essence = mime.split(';').next().unwrap_or("").trim();
-    SUPPORTED_TYPES
-        .iter()
-        .any(|t| essence.eq_ignore_ascii_case(t))
 }
 
 /// The candidate with the smallest density ≥ `ratio`, else the densest one.
@@ -500,6 +483,7 @@ mod tests {
             ("(min-width: 1px)", "calc(1px + 2px)")
         );
         assert!(type_supported("image/WEBP; q=1"));
-        assert!(!type_supported("image/avif"));
+        assert!(type_supported("image/avif"));
+        assert!(!type_supported("image/jxl"));
     }
 }

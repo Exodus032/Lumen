@@ -406,7 +406,7 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
         Nullable(got.map(|(handle, owned)| vec![handle, u32::from(owned)]))
     });
 
-    // Decode an image (PNG/JPEG/GIF/WebP/SVG) into a bitmap (`createImageBitmap(Blob)`).
+    // Decode an image (PNG/JPEG/GIF/WebP/AVIF/SVG) into a bitmap (`createImageBitmap(Blob)`).
     def!("decode", |sh, bytes: Value<'js>| -> Nullable<u32> {
         let Some(bytes) = js_bytes(bytes) else {
             return Nullable(None);

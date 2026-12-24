@@ -262,15 +262,26 @@ fn position_and_size(input: &mut Parser<'_>) -> PResult<(PosSpec, PosSpec, Optio
     Ok((x, y, size))
 }
 
-/// URL of the first candidate of `image-set()` (strings or `url()`s).
+/// URL of the first candidate of `image-set()` (strings or `url()`s) whose
+/// `type()`, if it has one, can be decoded.
 fn image_set_url(input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResult<Option<Arc<Url>>> {
-    let first = input.parse_nested_block(|i| {
-        let url = i
-            .try_parse(|i| i.expect_url_or_string().map(|u| u.as_ref().to_owned()))
-            .ok();
-        while i.next().is_ok() {}
-        Ok(url)
+    let candidates = input.parse_nested_block(|i| {
+        i.parse_comma_separated(|i| {
+            let url = i
+                .try_parse(|i| i.expect_url_or_string().map(|u| u.as_ref().to_owned()))
+                .ok();
+            let mut decodes = true;
+            while let Ok(token) = i.next() {
+                if matches!(token, Token::Function(name) if name.eq_ignore_ascii_case("type")) {
+                    decodes = i.parse_nested_block(|i| {
+                        Ok(lumen_common::image::type_supported(i.expect_string()?))
+                    })?;
+                }
+            }
+            Ok(url.filter(|_| decodes))
+        })
     })?;
+    let first = candidates.into_iter().flatten().next();
     Ok(first.and_then(|u| ctx.resolve(&u)))
 }
 
