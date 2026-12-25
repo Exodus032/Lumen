@@ -2994,7 +2994,9 @@ impl Ctx<'_> {
             }
         };
         // (A frame may have fewer pixels than the video, or not square ones.)
-        let natural = surface.video_size().filter(|_| still.is_none() && frame.is_some());
+        let natural = surface
+            .video_size()
+            .filter(|_| still.is_none() && frame.is_some());
         if let Some(image) = frame.or_else(|| poster.cloned())
             && image.width > 0
             && image.height > 0

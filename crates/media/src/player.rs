@@ -1017,7 +1017,11 @@ impl MediaPlayer for Player {
             }
         }
         self.signal.notify();
-        common_ranges(tracks.iter().filter(|slot| state.kinds.contains(&slot.kind)))
+        common_ranges(
+            tracks
+                .iter()
+                .filter(|slot| state.kinds.contains(&slot.kind)),
+        )
     }
 
     fn reset_parser(&mut self, sb: SourceBufferId) {
@@ -1070,7 +1074,11 @@ impl MediaPlayer for Player {
             return Vec::new();
         };
         let tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
-        common_ranges(tracks.iter().filter(|slot| state.kinds.contains(&slot.kind)))
+        common_ranges(
+            tracks
+                .iter()
+                .filter(|slot| state.kinds.contains(&slot.kind)),
+        )
     }
 
     fn set_duration(&mut self, seconds: f64) {
@@ -1138,7 +1146,9 @@ pub(crate) fn stated_colour(codec: &Codec) -> Colour {
             // primaries included. (Not so the other codecs.)
             if colour.matrix.is_none()
                 && colour.primaries.is_none()
-                && info.is_some_and(|i| convert::Options::matrix_for_height(i.height) == mp4::Matrix::Bt601)
+                && info.is_some_and(|i| {
+                    convert::Options::matrix_for_height(i.height) == mp4::Matrix::Bt601
+                })
             {
                 colour.matrix = Some(mp4::Matrix::Bt601);
             }
@@ -1161,7 +1171,11 @@ fn decoded(shared: &Shared, queue: &mut FrameQueue, frame: Nv12Frame, colour: Co
 
 /// The displayed part of a decoded frame. (One that tracks have no words for
 /// is handed on as RGBA.)
-fn captured_frame(converter: &mut Converter, frame: &Nv12Frame, opts: &convert::Options) -> VideoFrame {
+fn captured_frame(
+    converter: &mut Converter,
+    frame: &Nv12Frame,
+    opts: &convert::Options,
+) -> VideoFrame {
     let timestamp_us = now_us();
     let bt709 = opts.matrix == mp4::Matrix::Bt709;
     let mut plain = convert::Options {
@@ -1224,13 +1238,16 @@ fn present(shared: &Shared, converter: &mut Converter, picture: Decoded) -> Opti
     }
     shared.frames_presented.fetch_add(1, Ordering::AcqRel);
     if let Some(source) = shared.captured(|c| &c.video) {
-        source.push_video(Arc::new(captured_frame(converter, &picture.frame, &picture.opts)));
+        source.push_video(Arc::new(captured_frame(
+            converter,
+            &picture.frame,
+            &picture.opts,
+        )));
     }
     let surface = &shared.surface.0;
     // A paused video shows few frames, and script may draw one much later.
-    let visible = surface.read_recently(HIDDEN_AFTER_MS)
-        || !surface.has_presented()
-        || !shared.playing();
+    let visible =
+        surface.read_recently(HIDDEN_AFTER_MS) || !surface.has_presented() || !shared.playing();
     if !visible {
         return surface.present_unseen(picture);
     }
@@ -1529,7 +1546,13 @@ fn run_decode(
                 while !queue.full() {
                     match decoder.pull() {
                         Ok(Some(frame)) => {
-                            decoded(&shared, &mut queue, frame, stated.or(decoder.colour()), turn);
+                            decoded(
+                                &shared,
+                                &mut queue,
+                                frame,
+                                stated.or(decoder.colour()),
+                                turn,
+                            );
                         }
                         Ok(None) => break,
                         Err(error) => {
@@ -1573,7 +1596,13 @@ fn run_decode(
                     while !queue.full() {
                         match decoder.pull() {
                             Ok(Some(frame)) => {
-                                decoded(&shared, &mut queue, frame, stated.or(decoder.colour()), turn);
+                                decoded(
+                                    &shared,
+                                    &mut queue,
+                                    frame,
+                                    stated.or(decoder.colour()),
+                                    turn,
+                                );
                             }
                             Ok(None) => break,
                             Err(error) => {
@@ -1602,7 +1631,13 @@ fn run_decode(
                     }
                     match decoder.pull() {
                         Ok(Some(frame)) => {
-                            decoded(&shared, &mut queue, frame, stated.or(decoder.colour()), turn);
+                            decoded(
+                                &shared,
+                                &mut queue,
+                                frame,
+                                stated.or(decoder.colour()),
+                                turn,
+                            );
                         }
                         Ok(None) => {
                             drained = true;
@@ -1679,7 +1714,10 @@ fn run_decode(
                 .is_some_and(|duration| clock + buffered_ahead + 0.1 >= duration);
             // (A short film may be all in the decoder.)
             let taken = eos_sent;
+            // (Script may draw the picture as soon as it hears of this.)
+            let shown = shared.started.load(Ordering::Acquire) || video_done;
             if in_order
+                && shown
                 && (taken
                     || (buffered_ahead > 0.0
                         && (to_the_end || full || buffered_ahead >= ENOUGH_SECONDS)))

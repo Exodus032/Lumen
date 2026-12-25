@@ -554,9 +554,9 @@ impl FlacDemuxer {
         self.buffer_offset += self.at as u64;
         self.at = 0;
         let from = self.buffer_offset + self.buffer.len() as u64;
-        let want = self.end.map_or(WINDOW, |end| {
-            end.saturating_sub(from).min(WINDOW)
-        });
+        let want = self
+            .end
+            .map_or(WINDOW, |end| end.saturating_sub(from).min(WINDOW));
         let more = source.read_at(from, want as usize)?;
         self.buffer.extend_from_slice(&more);
         Ok(!more.is_empty())
@@ -724,7 +724,10 @@ mod tests {
         for target in [2.99, 0.0, 1.234, 0.5] {
             let (_, after) = samples(&file, Some(target));
             let first = &after[0];
-            assert!(first.pts <= target && target < first.pts + first.dur, "{target}");
+            assert!(
+                first.pts <= target && target < first.pts + first.dur,
+                "{target}"
+            );
             assert_eq!(kept(&after), 48_000 - (first.pts * 16_000.0).round() as u32);
         }
     }

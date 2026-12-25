@@ -135,11 +135,20 @@ mod tests {
         assert_eq!(vp8(&frame), None);
         assert_eq!(vp8(&[0; 30]), None);
         // Profile 0, shown; BT.709 in full range; 160 × 96.
-        let bits = "10 0 0 0 0 1 0 010010011000001101000010 010 1 0000000010011111 0000000001011111 0";
-        let bits: Vec<u8> = bits.bytes().filter(|b| *b != b' ').map(|b| b - b'0').collect();
+        let bits =
+            "10 0 0 0 0 1 0 010010011000001101000010 010 1 0000000010011111 0000000001011111 0";
+        let bits: Vec<u8> = bits
+            .bytes()
+            .filter(|b| *b != b' ')
+            .map(|b| b - b'0')
+            .collect();
         let mut frame: Vec<u8> = bits
             .chunks(8)
-            .map(|byte| byte.iter().enumerate().fold(0, |n, (i, b)| n | b << (7 - i)))
+            .map(|byte| {
+                byte.iter()
+                    .enumerate()
+                    .fold(0, |n, (i, b)| n | b << (7 - i))
+            })
             .collect();
         let colour = Colour::from_codes([2, 2, 1], Some(true));
         assert_eq!(vp9(&frame), Some(((160, 96), colour)));
@@ -156,7 +165,10 @@ mod tests {
         // Lengths taken for start codes, and the other way round.
         assert!(!h264(&[0, 0, 0, 2, 0x65, 1], None));
         // (Start codes where lengths should be.)
-        assert!(!h264(&[0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x65, 1], Some(4)));
+        assert!(!h264(
+            &[0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x65, 1],
+            Some(4)
+        ));
         assert!(hevc(&[0, 0, 1, 19 << 1, 1], None));
         assert!(!hevc(&[0, 0, 1, 1 << 1, 1], None));
         for len in 0..8 {

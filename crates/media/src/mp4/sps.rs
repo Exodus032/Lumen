@@ -57,7 +57,11 @@ impl Colour {
     /// From the code points of ISO/IEC 23091-2.
     pub fn from_codes([primaries, transfer, matrix]: [u16; 3], range: Option<bool>) -> Colour {
         // (0 is reserved, 2 "unspecified".)
-        let stated = |code: u16| u8::try_from(code).ok().filter(|code| !matches!(code, 0 | 2));
+        let stated = |code: u16| {
+            u8::try_from(code)
+                .ok()
+                .filter(|code| !matches!(code, 0 | 2))
+        };
         Colour {
             matrix: Matrix::from_code(matrix),
             range: range.map(Range::from_flag),

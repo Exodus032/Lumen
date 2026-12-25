@@ -285,9 +285,7 @@ impl ToScreen {
                     }
                     None => self.gain.get(most).copied().unwrap_or(1.0),
                 };
-                light = light.map(|x| {
-                    (x * gain).clamp(0.0, 1.0).sqrt() * (STEPS - 1) as f32 + 0.5
-                });
+                light = light.map(|x| (x * gain).clamp(0.0, 1.0).sqrt() * (STEPS - 1) as f32 + 0.5);
                 let code = |x: f32| self.coded[x as usize & (STEPS - 1)];
                 colour = [code(light[0]), code(light[1]), code(light[2]), 255];
             }
@@ -351,7 +349,10 @@ mod tests {
             for (i, expected) in grays.into_iter().enumerate() {
                 let got = shown(colour, [i as f32 / 23.0; 3]);
                 let off = got.map(|v| v.abs_diff(expected));
-                assert!(off.iter().all(|&off| off <= 4), "step {i}: {got:?}, {expected}");
+                assert!(
+                    off.iter().all(|&off| off <= 4),
+                    "step {i}: {got:?}, {expected}"
+                );
             }
         }
         // Saturated colours keep their hue.

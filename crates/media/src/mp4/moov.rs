@@ -859,7 +859,8 @@ fn parse_visual(entry: &[u8], track: &mut Track) -> Result<(), String> {
                 {
                     let &[p0, p1, t0, t1, m0, m1] = codes;
                     let codes = [[p0, p1], [t0, t1], [m0, m1]].map(u16::from_be_bytes);
-                    let full = (body[3] == b'x').then(|| rest.first().is_some_and(|r| r & 0x80 != 0));
+                    let full =
+                        (body[3] == b'x').then(|| rest.first().is_some_and(|r| r & 0x80 != 0));
                     stated = Colour::from_codes(codes, full).or(stated);
                 }
             }
@@ -984,7 +985,10 @@ impl Sound<'_> {
     }
 
     fn child(&self, kind: &[u8; 4]) -> Option<&[u8]> {
-        self.boxes.iter().find(|(k, _)| k == kind).map(|(_, body)| *body)
+        self.boxes
+            .iter()
+            .find(|(k, _)| k == kind)
+            .map(|(_, body)| *body)
     }
 }
 

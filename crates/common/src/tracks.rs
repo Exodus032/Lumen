@@ -781,6 +781,7 @@ impl Track {
             arrived: Condvar::new(),
             capacity: capacity.max(1),
             notify,
+            counts: Default::default(),
         });
         // Checked under the lock that `close` takes after the track ended.
         let mut out = lock(&self.out);
@@ -917,13 +918,17 @@ struct Queue {
     arrived: Condvar,
     capacity: usize,
     notify: Option<TrackNotify>,
+    /// Samples that came, and those dropped for newer ones.
+    counts: [AtomicU64; 2],
 }
 
 impl Queue {
     fn push(&self, sample: Sample) {
         let mut samples = lock(&self.samples);
+        self.counts[0].fetch_add(1, Ordering::AcqRel);
         if samples.len() >= self.capacity {
             samples.pop_front();
+            self.counts[1].fetch_add(1, Ordering::AcqRel);
         }
         samples.push_back(sample);
     }
@@ -954,6 +959,11 @@ impl fmt::Debug for TrackReader {
 impl TrackReader {
     pub fn track(&self) -> &Arc<Track> {
         &self.track
+    }
+
+    /// Samples that came, and how many of them were dropped for newer ones.
+    pub fn counts(&self) -> [u64; 2] {
+        [0, 1].map(|at| self.queue.counts[at].load(Ordering::Acquire))
     }
 
     /// The oldest waiting sample.

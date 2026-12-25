@@ -158,7 +158,12 @@ fn part_of(numbers: &[u32]) -> Part {
 
 /// `[primaries, transfer, matrix, full range]`, -1: not stated.
 fn colour_of(codes: &[i32]) -> FrameColour {
-    let code = |at: usize| codes.get(at).copied().and_then(|code| u8::try_from(code).ok());
+    let code = |at: usize| {
+        codes
+            .get(at)
+            .copied()
+            .and_then(|code| u8::try_from(code).ok())
+    };
     FrameColour {
         primaries: code(0),
         transfer: code(1),
@@ -211,7 +216,13 @@ fn frame_from(
 }
 
 /// Straight RGBA pixels as a frame.
-fn rgba_frame(width: u32, height: u32, pixels: Vec<u8>, bgra: bool, alpha: bool) -> Option<RawFrame> {
+fn rgba_frame(
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    bgra: bool,
+    alpha: bool,
+) -> Option<RawFrame> {
     let mut pixels = pixels;
     if bgra {
         for px in pixels.as_chunks_mut::<4>().0 {
@@ -240,7 +251,13 @@ fn unpremultiply(pixels: &mut [u8]) {
 
 /// `pixels` (RGBA, rows of `width`) turned clockwise by `quarters`, then
 /// mirrored.
-fn turned(pixels: Vec<u8>, width: u32, height: u32, quarters: u32, flip: bool) -> (Vec<u8>, u32, u32) {
+fn turned(
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    quarters: u32,
+    flip: bool,
+) -> (Vec<u8>, u32, u32) {
     if quarters.is_multiple_of(4) && !flip {
         return (pixels, width, height);
     }
@@ -268,7 +285,8 @@ fn config_of(kind: u8, o: &Object<'_>) -> Result<CodecConfig> {
     let number = |name: &str| -> Result<Option<f64>> { o.get::<_, Option<f64>>(name) };
     let whole = |name: &str| -> Result<u32> { Ok(number(name)?.unwrap_or(0.0) as u32) };
     let text = |name: &str| -> Result<Option<String>> { o.get::<_, Option<String>>(name) };
-    let is = |name: &str, value: &str| -> Result<bool> { Ok(text(name)?.as_deref() == Some(value)) };
+    let is =
+        |name: &str, value: &str| -> Result<bool> { Ok(text(name)?.as_deref() == Some(value)) };
     let codec = text("codec")?.unwrap_or_default();
     let description = js_bytes(o.get("description")?);
     let hardware = match text("hardwareAcceleration")?.as_deref() {
@@ -407,14 +425,31 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
 
     // --- frames ------------------------------------------------------------
     // From script's bytes: planes at `layout` (offset and stride of each).
-    def!("frameFrom", |_rl, _op, bytes: Value<'js>, format: String, coded: Vec<u32>, layout: Vec<f64>, part: Vec<u32>| -> Nullable<Held> {
-        let size = (coded.first().copied().unwrap_or(0), coded.get(1).copied().unwrap_or(0));
-        frame_held(js_bytes(bytes).and_then(|bytes| {
-            frame_from(bytes, &format, size, &layout, part_of(&part))
-        }))
+    def!("frameFrom", |_rl,
+                       _op,
+                       bytes: Value<'js>,
+                       format: String,
+                       coded: Vec<u32>,
+                       layout: Vec<f64>,
+                       part: Vec<u32>|
+     -> Nullable<Held> {
+        let size = (
+            coded.first().copied().unwrap_or(0),
+            coded.get(1).copied().unwrap_or(0),
+        );
+        frame_held(
+            js_bytes(bytes)
+                .and_then(|bytes| frame_from(bytes, &format, size, &layout, part_of(&part))),
+        )
     });
     // A canvas surface as it is now; `false`: not for script to read.
-    def!("framePixels", |rl, _op, ctx: Ctx<'js>, handle: u32, bgra: bool, alpha: bool| -> Result<Value<'js>> {
+    def!("framePixels", |rl,
+                         _op,
+                         ctx: Ctx<'js>,
+                         handle: u32,
+                         bgra: bool,
+                         alpha: bool|
+     -> Result<Value<'js>> {
         let canvas = &rl.services.canvas;
         if !rl.handles.borrow().contains(handle) {
             return Nullable::<Held>(None).into_js(&ctx);
@@ -423,29 +458,56 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
             return false.into_js(&ctx);
         }
         let image = canvas.image_data(handle);
-        frame_held(image.and_then(|i| rgba_frame(i.width, i.height, i.pixels, bgra, alpha))).into_js(&ctx)
+        frame_held(image.and_then(|i| rgba_frame(i.width, i.height, i.pixels, bgra, alpha)))
+            .into_js(&ctx)
     });
     // `[format, coded width, coded height]`.
-    def!("frameInfo", |_rl, _op, ctx: Ctx<'js>, held: HeldRef<'js>| -> Result<Vec<Value<'js>>> {
+    def!("frameInfo", |_rl,
+                       _op,
+                       ctx: Ctx<'js>,
+                       held: HeldRef<'js>|
+     -> Result<Vec<Value<'js>>> {
         let held = held.borrow();
         let Some(frame) = held.frame() else {
             return Ok(Vec::new());
         };
-        Ok(vec![frame.format.name().into_js(&ctx)?, frame.width.into_js(&ctx)?, frame.height.into_js(&ctx)?])
+        Ok(vec![
+            frame.format.name().into_js(&ctx)?,
+            frame.width.into_js(&ctx)?,
+            frame.height.into_js(&ctx)?,
+        ])
     });
     // The planes of a part, one after the other.
-    def!("frameCopy", |_rl, _op, ctx: Ctx<'js>, held: HeldRef<'js>, part: Vec<u32>| -> Result<Nullable<ArrayBuffer<'js>>> {
+    def!("frameCopy", |_rl,
+                       _op,
+                       ctx: Ctx<'js>,
+                       held: HeldRef<'js>,
+                       part: Vec<u32>|
+     -> Result<Nullable<ArrayBuffer<'js>>> {
         let held = held.borrow();
         let part = part_of(&part);
         let copy = held.frame().and_then(|frame| {
-            let (layout, size) = frame.format.packed(part[2], part[3]).filter(|_| frame.holds(part))?;
+            let (layout, size) = frame
+                .format
+                .packed(part[2], part[3])
+                .filter(|_| frame.holds(part))?;
             let mut out = vec![0; size];
             frame.copy_part(part, &layout, &mut out).then_some(out)
         });
-        Ok(Nullable(copy.map(|copy| ArrayBuffer::new(ctx, copy)).transpose()?))
+        Ok(Nullable(
+            copy.map(|copy| ArrayBuffer::new(ctx, copy)).transpose()?,
+        ))
     });
     // A part as RGBA or BGRA.
-    def!("frameRgba", |rl, _op, ctx: Ctx<'js>, held: HeldRef<'js>, part: Vec<u32>, colour: Vec<i32>, p3: bool, bgra: bool| -> Result<Nullable<ArrayBuffer<'js>>> {
+    def!("frameRgba", |rl,
+                       _op,
+                       ctx: Ctx<'js>,
+                       held: HeldRef<'js>,
+                       part: Vec<u32>,
+                       colour: Vec<i32>,
+                       p3: bool,
+                       bgra: bool|
+     -> Result<Nullable<ArrayBuffer<'js>>> {
         let held = held.borrow();
         let part = part_of(&part);
         let frame = held.frame().filter(|frame| frame.holds(part));
@@ -458,17 +520,28 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
             }
             pixels
         });
-        Ok(Nullable(pixels.map(|p| ArrayBuffer::new(ctx, p)).transpose()?))
+        Ok(Nullable(
+            pixels.map(|p| ArrayBuffer::new(ctx, p)).transpose()?,
+        ))
     });
     // A part as a canvas surface, upright.
-    def!("frameBitmap", |rl, _op, held: HeldRef<'js>, part: Vec<u32>, colour: Vec<i32>, quarters: u32, flip: bool| -> Nullable<u32> {
+    def!("frameBitmap", |rl,
+                         _op,
+                         held: HeldRef<'js>,
+                         part: Vec<u32>,
+                         colour: Vec<i32>,
+                         quarters: u32,
+                         flip: bool|
+     -> Nullable<u32> {
         let held = held.borrow();
         let part = part_of(&part);
         let frame = held.frame().filter(|frame| frame.holds(part));
         let handle = frame.zip(codecs(&rl)).and_then(|(frame, codecs)| {
             let pixels = codecs.rgba(frame, part, &colour_of(&colour), false);
             let (pixels, width, height) = turned(pixels, part[2], part[3], quarters, flip);
-            rl.services.canvas.bitmap_from_pixels(width, height, pixels, false)
+            rl.services
+                .canvas
+                .bitmap_from_pixels(width, height, pixels, false)
         });
         if let Some(handle) = handle {
             rl.handles.borrow_mut().add(handle);
@@ -477,14 +550,31 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
     });
 
     // --- sound and chunks ----------------------------------------------------
-    def!("soundFrom", |_rl, _op, bytes: Value<'js>, format: String, rate: f64, channels: u32, frames: u32| -> Nullable<Held> {
+    def!("soundFrom", |_rl,
+                       _op,
+                       bytes: Value<'js>,
+                       format: String,
+                       rate: f64,
+                       channels: u32,
+                       frames: u32|
+     -> Nullable<Held> {
         let sound = js_bytes(bytes).and_then(|bytes| {
-            RawSound::new(SoundFormat::parse(&format)?, rate as f32, channels, frames, bytes)
+            RawSound::new(
+                SoundFormat::parse(&format)?,
+                rate as f32,
+                channels,
+                frames,
+                bytes,
+            )
         });
         Nullable(sound.map(|sound| Held(Payload::Sound(Arc::new(sound)))))
     });
     // `[format, rate, channels, frames]`.
-    def!("soundInfo", |_rl, _op, ctx: Ctx<'js>, held: HeldRef<'js>| -> Result<Vec<Value<'js>>> {
+    def!("soundInfo", |_rl,
+                       _op,
+                       ctx: Ctx<'js>,
+                       held: HeldRef<'js>|
+     -> Result<Vec<Value<'js>>> {
         let held = held.borrow();
         let Some(sound) = held.sound() else {
             return Ok(Vec::new());
@@ -496,31 +586,61 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
             sound.frames.into_js(&ctx)?,
         ])
     });
-    def!("soundPart", |_rl, _op, ctx: Ctx<'js>, held: HeldRef<'js>, format: String, plane: u32, first: u32, count: u32| -> Result<Nullable<ArrayBuffer<'js>>> {
+    def!("soundPart", |_rl,
+                       _op,
+                       ctx: Ctx<'js>,
+                       held: HeldRef<'js>,
+                       format: String,
+                       plane: u32,
+                       first: u32,
+                       count: u32|
+     -> Result<Nullable<ArrayBuffer<'js>>> {
         let held = held.borrow();
-        let part = held.sound().zip(SoundFormat::parse(&format)).and_then(|(sound, format)| {
-            let fits = first.checked_add(count).is_some_and(|end| end <= sound.frames);
-            (fits && plane < sound.channels).then(|| sound.part(format, plane, first, count))
-        });
-        Ok(Nullable(part.map(|p| ArrayBuffer::new(ctx, p)).transpose()?))
+        let part = held
+            .sound()
+            .zip(SoundFormat::parse(&format))
+            .and_then(|(sound, format)| {
+                let fits = first
+                    .checked_add(count)
+                    .is_some_and(|end| end <= sound.frames);
+                (fits && plane < sound.channels).then(|| sound.part(format, plane, first, count))
+            });
+        Ok(Nullable(
+            part.map(|p| ArrayBuffer::new(ctx, p)).transpose()?,
+        ))
     });
     def!("chunkFrom", |_rl, _op, bytes: Value<'js>| -> Held {
-        Held(Payload::Chunk(Arc::new(js_bytes(bytes).unwrap_or_default())))
+        Held(Payload::Chunk(Arc::new(
+            js_bytes(bytes).unwrap_or_default(),
+        )))
     });
-    def!("chunkBytes", |_rl, _op, ctx: Ctx<'js>, held: HeldRef<'js>| -> Result<ArrayBuffer<'js>> {
+    def!("chunkBytes", |_rl,
+                        _op,
+                        ctx: Ctx<'js>,
+                        held: HeldRef<'js>|
+     -> Result<ArrayBuffer<'js>> {
         let bytes = held.borrow().chunk().map(|bytes| bytes.to_vec());
         ArrayBuffer::new(ctx, bytes.unwrap_or_default())
     });
-    def!("isKey", |rl, _op, codec: String, description: Value<'js>, held: HeldRef<'js>| -> bool {
+    def!("isKey", |rl,
+                   _op,
+                   codec: String,
+                   description: Value<'js>,
+                   held: HeldRef<'js>|
+     -> bool {
         let held = held.borrow();
         let description = js_bytes(description);
-        held.chunk().zip(codecs(&rl)).is_some_and(|(bytes, codecs)| {
-            codecs.is_key(&codec, description.as_deref(), bytes)
-        })
+        held.chunk()
+            .zip(codecs(&rl))
+            .is_some_and(|(bytes, codecs)| codecs.is_key(&codec, description.as_deref(), bytes))
     });
 
     // --- between realms --------------------------------------------------------
-    def!("send", |_rl, _op, held: HeldRef<'js>, ticket: String| -> () {
+    def!("send", |_rl,
+                  _op,
+                  held: HeldRef<'js>,
+                  ticket: String|
+     -> () {
         in_transit().insert(ticket, held.borrow().0.clone());
     });
     def!("receive", |_rl, _op, ticket: String| -> Nullable<Held> {
@@ -530,36 +650,61 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
     // --- codecs ------------------------------------------------------------------
     // `kind`: 0 video decoder, 1 audio decoder, 2 video encoder, 3 audio
     // encoder.
-    def!("supported", |rl, _op, kind: u8, config: Object<'js>| -> Result<bool> {
+    def!("supported", |rl,
+                       _op,
+                       kind: u8,
+                       config: Object<'js>|
+     -> Result<bool> {
         let config = config_of(kind, &config)?;
         Ok(codecs(&rl).is_some_and(|codecs| codecs.supported(&config)))
     });
     {
         let (rl, op) = (Rc::clone(&realm), Rc::clone(&open));
         let new_id = new_id.clone();
-        q.set("open", Function::new(ctx.clone(), move |kind: u8, config: Object<'js>| -> Result<Nullable<u32>> {
-            let config = config_of(kind, &config)?;
-            let Some(codecs) = codecs(&rl) else {
-                return Ok(Nullable(None));
-            };
-            let id = new_id();
-            let (hub, realm) = (Arc::clone(&rl.hub), (rl.id)());
-            let session = codecs.open(config, Box::new(move |event| {
-                let event = Delivery::new(event);
-                hub.send_to(realm, HubEvent::Codec { id, event });
-            }));
-            op.borrow_mut().sessions.insert(id, session);
-            Ok(Nullable(Some(id)))
-        })?)?;
+        q.set(
+            "open",
+            Function::new(
+                ctx.clone(),
+                move |kind: u8, config: Object<'js>| -> Result<Nullable<u32>> {
+                    let config = config_of(kind, &config)?;
+                    let Some(codecs) = codecs(&rl) else {
+                        return Ok(Nullable(None));
+                    };
+                    let id = new_id();
+                    let (hub, realm) = (Arc::clone(&rl.hub), (rl.id)());
+                    let session = codecs.open(
+                        config,
+                        Box::new(move |event| {
+                            let event = Delivery::new(event);
+                            hub.send_to(realm, HubEvent::Codec { id, event });
+                        }),
+                    );
+                    op.borrow_mut().sessions.insert(id, session);
+                    Ok(Nullable(Some(id)))
+                },
+            )?,
+        )?;
     }
-    def!("reconfigure", |_rl, op, id: u32, kind: u8, config: Object<'js>| -> Result<()> {
+    def!("reconfigure", |_rl,
+                         op,
+                         id: u32,
+                         kind: u8,
+                         config: Object<'js>|
+     -> Result<()> {
         let config = config_of(kind, &config)?;
         if let Some(session) = op.borrow().sessions.get(&id) {
             session.send(CodecJob::Configure(Box::new(config)));
         }
         Ok(())
     });
-    def!("decode", |_rl, op, id: u32, held: HeldRef<'js>, key: bool, timestamp: f64, duration: Option<f64>| -> () {
+    def!("decode", |_rl,
+                    op,
+                    id: u32,
+                    held: HeldRef<'js>,
+                    key: bool,
+                    timestamp: f64,
+                    duration: Option<f64>|
+     -> () {
         let held = held.borrow();
         if let Some((session, bytes)) = op.borrow().sessions.get(&id).zip(held.chunk()) {
             session.send(CodecJob::Decode(Chunk {
@@ -570,7 +715,16 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
             }));
         }
     });
-    def!("encodeFrame", |_rl, op, id: u32, held: HeldRef<'js>, part: Vec<u32>, colour: Vec<i32>, timestamp: f64, duration: Option<f64>, key: bool| -> () {
+    def!("encodeFrame", |_rl,
+                         op,
+                         id: u32,
+                         held: HeldRef<'js>,
+                         part: Vec<u32>,
+                         colour: Vec<i32>,
+                         timestamp: f64,
+                         duration: Option<f64>,
+                         key: bool|
+     -> () {
         let held = held.borrow();
         let part = part_of(&part);
         let frame = held.frame().filter(|frame| frame.holds(part));
@@ -587,7 +741,12 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
             });
         }
     });
-    def!("encodeSound", |_rl, op, id: u32, held: HeldRef<'js>, timestamp: f64| -> () {
+    def!("encodeSound", |_rl,
+                         op,
+                         id: u32,
+                         held: HeldRef<'js>,
+                         timestamp: f64|
+     -> () {
         let held = held.borrow();
         if let Some((session, sound)) = op.borrow().sessions.get(&id).zip(held.sound()) {
             session.send(CodecJob::EncodeSound {
@@ -607,14 +766,19 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
     });
 
     // --- images --------------------------------------------------------------------
-    def!("imageOpen", |rl, _op, bytes: Value<'js>, kind: String| -> Nullable<Held> {
+    def!("imageOpen", |rl,
+                       _op,
+                       bytes: Value<'js>,
+                       kind: String|
+     -> Nullable<Held> {
         let Some(bytes) = js_bytes(bytes) else {
             return Nullable(None);
         };
         // (The colour type of a PNG file.)
         let alpha = bytes.starts_with(b"\x89PNG") && matches!(bytes.get(25), Some(4 | 6));
         let image = rl.services.images.decode(&bytes, Some(&kind)).ok();
-        let image = image.filter(|image| image.vector.is_none() && image.width > 0 && image.height > 0);
+        let image =
+            image.filter(|image| image.vector.is_none() && image.width > 0 && image.height > 0);
         Nullable(image.map(|image| Held(Payload::Image(Arc::new(image), alpha))))
     });
     def!("imageType", |_rl, _op, kind: String| -> bool {
@@ -624,10 +788,17 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
     def!("imageInfo", |_rl, _op, held: HeldRef<'js>| -> Vec<f64> {
         let held = held.borrow();
         let animation = held.image().and_then(|image| image.animation.as_ref());
-        animation.map_or(vec![1.0, -1.0], |a| vec![a.frame_count() as f64, f64::from(a.plays())])
+        animation.map_or(vec![1.0, -1.0], |a| {
+            vec![a.frame_count() as f64, f64::from(a.plays())]
+        })
     });
     // `[frame, timestamp, duration]` in microseconds.
-    def!("imageFrame", |_rl, _op, ctx: Ctx<'js>, held: HeldRef<'js>, index: u32| -> Result<Nullable<Vec<Value<'js>>>> {
+    def!("imageFrame", |_rl,
+                        _op,
+                        ctx: Ctx<'js>,
+                        held: HeldRef<'js>,
+                        index: u32|
+     -> Result<Nullable<Vec<Value<'js>>>> {
         let held = held.borrow();
         let Some(image) = held.image() else {
             return Ok(Nullable(None));
@@ -658,21 +829,28 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
     {
         let (rl, op) = (Rc::clone(&realm), Rc::clone(&open));
         let new_id = new_id.clone();
-        q.set("trackRead", Function::new(ctx.clone(), move |track: u32, most: u32| -> Nullable<u32> {
-            let page = rl.page.as_ref();
-            let Some(track) = page.and_then(|sh| crate::mstream::track(sh, track)) else {
-                return Nullable(None);
-            };
-            let id = new_id();
-            let (hub, realm) = (Arc::clone(&rl.hub), (rl.id)());
-            let notify = move || hub.send_to(realm, HubEvent::TrackData { id });
-            let reader = track.reader(most.clamp(1, 32) as usize, Some(Arc::new(notify)));
-            op.borrow_mut().readers.insert(id, reader);
-            Nullable(Some(id))
-        })?)?;
+        q.set(
+            "trackRead",
+            Function::new(ctx.clone(), move |track: u32, most: u32| -> Nullable<u32> {
+                let page = rl.page.as_ref();
+                let Some(track) = page.and_then(|sh| crate::mstream::track(sh, track)) else {
+                    return Nullable(None);
+                };
+                let id = new_id();
+                let (hub, realm) = (Arc::clone(&rl.hub), (rl.id)());
+                let notify = move || hub.send_to(realm, HubEvent::TrackData { id });
+                let reader = track.reader(most.clamp(1, 32) as usize, Some(Arc::new(notify)));
+                op.borrow_mut().readers.insert(id, reader);
+                Nullable(Some(id))
+            })?,
+        )?;
     }
     // `[held, timestamp, colour]`, null: nothing yet, `false`: it is over.
-    def!("trackNext", |_rl, op, ctx: Ctx<'js>, id: u32| -> Result<Value<'js>> {
+    def!("trackNext", |_rl,
+                       op,
+                       ctx: Ctx<'js>,
+                       id: u32|
+     -> Result<Value<'js>> {
         let mut open = op.borrow_mut();
         let Some(reader) = open.readers.get(&id) else {
             return false.into_js(&ctx);
@@ -685,7 +863,11 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
             return Nullable::<u32>(None).into_js(&ctx);
         };
         let (held, at, colour) = match sample {
-            Sample::Video(frame) => (frame_held(track_frame(&frame)), frame.timestamp_us, track_colour(&frame)),
+            Sample::Video(frame) => (
+                frame_held(track_frame(&frame)),
+                frame.timestamp_us,
+                track_colour(&frame),
+            ),
             Sample::Audio(block) => {
                 let bytes = block.samples.iter().flat_map(|s| s.to_ne_bytes()).collect();
                 let sound = RawSound::new(
@@ -699,7 +881,21 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
                 (held, block.timestamp_us, FrameColour::default())
             }
         };
-        vec![held.into_js(&ctx)?, (at as f64).into_js(&ctx)?, codes_of(&colour).into_js(&ctx)?].into_js(&ctx)
+        vec![
+            held.into_js(&ctx)?,
+            (at as f64).into_js(&ctx)?,
+            codes_of(&colour).into_js(&ctx)?,
+        ]
+        .into_js(&ctx)
+    });
+    // Samples that came, and those dropped for newer ones.
+    def!("trackCounts", |_rl, op, id: u32| -> Nullable<Vec<f64>> {
+        let open = op.borrow();
+        Nullable(
+            open.readers
+                .get(&id)
+                .map(|r| r.counts().map(|n| n as f64).to_vec()),
+        )
     });
     def!("trackClose", |_rl, op, id: u32| -> () {
         let reader = op.borrow_mut().readers.remove(&id);
@@ -708,37 +904,67 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
     // A track that script feeds: its id, and that of the feed.
     {
         let (rl, op) = (Rc::clone(&realm), Rc::clone(&open));
-        q.set("trackMake", Function::new(ctx.clone(), move |video: bool| -> Nullable<Vec<u32>> {
-            let Some(page) = &rl.page else {
-                return Nullable(None);
-            };
-            let kind = if video { TrackKind::Video } else { TrackKind::Audio };
-            let source = TrackSource::new(kind, || {});
-            let track = crate::mstream::adopt(page, Track::new(&source));
-            let id = new_id();
-            op.borrow_mut().sources.insert(id, source);
-            Nullable(Some(vec![track, id]))
-        })?)?;
+        q.set(
+            "trackMake",
+            Function::new(ctx.clone(), move |video: bool| -> Nullable<Vec<u32>> {
+                let Some(page) = &rl.page else {
+                    return Nullable(None);
+                };
+                let kind = if video {
+                    TrackKind::Video
+                } else {
+                    TrackKind::Audio
+                };
+                let source = TrackSource::new(kind, || {});
+                let track = crate::mstream::adopt(page, Track::new(&source));
+                let id = new_id();
+                op.borrow_mut().sources.insert(id, source);
+                Nullable(Some(vec![track, id]))
+            })?,
+        )?;
     }
-    def!("trackFrame", |rl, op, id: u32, held: HeldRef<'js>, part: Vec<u32>, colour: Vec<i32>| -> bool {
+    def!("trackFrame", |rl,
+                        op,
+                        id: u32,
+                        held: HeldRef<'js>,
+                        part: Vec<u32>,
+                        colour: Vec<i32>|
+     -> bool {
         let open = op.borrow();
         let held = held.borrow();
         let part = part_of(&part);
-        let Some((source, frame)) = open.sources.get(&id).zip(held.frame().filter(|f| f.holds(part))) else {
+        let Some((source, frame)) = open
+            .sources
+            .get(&id)
+            .zip(held.frame().filter(|f| f.holds(part)))
+        else {
             return false;
         };
-        if source.wanted() && let Some(codecs) = codecs(&rl) {
-            source.push_video(Arc::new(live_frame(codecs, frame, part, &colour_of(&colour))));
+        if source.wanted()
+            && let Some(codecs) = codecs(&rl)
+        {
+            source.push_video(Arc::new(live_frame(
+                codecs,
+                frame,
+                part,
+                &colour_of(&colour),
+            )));
         }
         source.in_use()
     });
-    def!("trackSound", |rl, op, id: u32, held: HeldRef<'js>| -> bool {
+    def!("trackSound", |rl,
+                        op,
+                        id: u32,
+                        held: HeldRef<'js>|
+     -> bool {
         let open = op.borrow();
         let held = held.borrow();
         let Some((source, sound)) = open.sources.get(&id).zip(held.sound()) else {
             return false;
         };
-        if source.wanted() && let Some(codecs) = codecs(&rl) {
+        if source.wanted()
+            && let Some(codecs) = codecs(&rl)
+        {
             source.push_audio(Arc::new(codecs.live_sound(sound)));
         }
         source.in_use()
@@ -782,10 +1008,20 @@ fn track_frame(frame: &VideoFrame) -> Option<RawFrame> {
     let format = FrameFormat::new(family);
     // (Chroma planes of odd sizes are rounded up in both.)
     let (planes, _) = format.packed(frame.width, frame.height)?;
-    RawFrame::new(format, (frame.width, frame.height), planes, frame.data.clone())
+    RawFrame::new(
+        format,
+        (frame.width, frame.height),
+        planes,
+        frame.data.clone(),
+    )
 }
 
-fn live_frame(codecs: &dyn CodecService, frame: &RawFrame, part: Part, colour: &FrameColour) -> VideoFrame {
+fn live_frame(
+    codecs: &dyn CodecService,
+    frame: &RawFrame,
+    part: Part,
+    colour: &FrameColour,
+) -> VideoFrame {
     let [_, _, width, height] = part;
     let matrix = colour.matrix.unwrap_or(1);
     let same = colour.full_range != Some(true) && matches!(matrix, 1 | 5 | 6);

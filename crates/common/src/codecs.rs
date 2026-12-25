@@ -581,6 +581,7 @@ pub enum CodecEvent {
         /// `svc.temporalLayerId`.
         layer: Option<u8>,
     },
+    /// The jobs up to this flush are done. (0: a configuration works.)
     Flushed(u32),
     /// The end: the error's name and message.
     Failed(&'static str, String),
@@ -710,15 +711,25 @@ mod tests {
             f32s([-1.0, 0.0, 1.0, 0.25]),
         )
         .unwrap();
-        assert_eq!(sound.part((SoundFormat::U8, false), 0, 0, 2), [0, 128, 255, 159]);
-        let s16 = |values: &[i16]| -> Vec<u8> { values.iter().flat_map(|v| v.to_ne_bytes()).collect() };
+        assert_eq!(
+            sound.part((SoundFormat::U8, false), 0, 0, 2),
+            [0, 128, 255, 159]
+        );
+        let s16 =
+            |values: &[i16]| -> Vec<u8> { values.iter().flat_map(|v| v.to_ne_bytes()).collect() };
         assert_eq!(
             sound.part((SoundFormat::S16, true), 1, 0, 2),
             s16(&[0, 8191])
         );
         assert_eq!(sound.part((SoundFormat::S16, true), 0, 1, 1), s16(&[32767]));
-        let bytes =
-            RawSound::new((SoundFormat::U8, true), 48_000.0, 2, 2, vec![0, 128, 255, 64]).unwrap();
+        let bytes = RawSound::new(
+            (SoundFormat::U8, true),
+            48_000.0,
+            2,
+            2,
+            vec![0, 128, 255, 64],
+        )
+        .unwrap();
         assert_eq!(
             bytes.part((SoundFormat::F32, false), 0, 0, 2),
             f32s([-1.0, 1.0, 0.0, -0.5]) as Vec<u8>

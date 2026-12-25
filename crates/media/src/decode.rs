@@ -194,7 +194,9 @@ enum Reads {
     /// The colours in VP9's frame header.
     Vp9,
     /// The brightest value in HEVC's messages.
-    Hevc { nal_len: u8 },
+    Hevc {
+        nal_len: u8,
+    },
 }
 
 #[cfg(windows)]

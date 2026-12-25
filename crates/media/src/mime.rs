@@ -420,6 +420,11 @@ pub fn is_type_supported(mime: &str) -> bool {
         _ => return false,
     }
     for codec in &parsed.codecs {
+        // (Parameter sets are inside the stream anyway.)
+        let inside = codec
+            .strip_prefix("avc3.")
+            .filter(|_| parsed.container == Container::Ts);
+        let codec = &inside.map_or_else(|| codec.clone(), |rest| format!("avc1.{rest}"));
         let Some(classified) = classify(codec) else {
             return false;
         };
@@ -483,16 +488,18 @@ pub fn source_buffer_kinds(mime: &str) -> Option<Vec<mp4::Kind>> {
     }
     let parsed = parse(mime)?;
     let is_video = |codec: &String| {
-        matches!(
-            classify(codec),
-            Some(
-                CodecName::Avc1 { .. }
-                    | CodecName::Hevc { .. }
-                    | CodecName::Av1 { .. }
-                    | CodecName::Vp8
-                    | CodecName::Vp9
+        // (`avc3` only comes in transport streams.)
+        codec.starts_with("avc3.")
+            || matches!(
+                classify(codec),
+                Some(
+                    CodecName::Avc1 { .. }
+                        | CodecName::Hevc { .. }
+                        | CodecName::Av1 { .. }
+                        | CodecName::Vp8
+                        | CodecName::Vp9
+                )
             )
-        )
     };
     if parsed.codecs.is_empty() {
         // The types of bare frames say it all; a transport stream's does not.
@@ -589,8 +596,14 @@ mod tests {
         let audio_only = "video/mp4;codecs=\"mp4a.40.2\"";
         assert_eq!(can_play(audio_only), CanPlay::Probably);
         assert!(is_type_supported(audio_only));
-        assert_eq!(source_buffer_kinds(audio_only), Some(vec![mp4::Kind::Audio]));
-        assert_eq!(source_buffer_kinds(mime), Some(vec![mp4::Kind::Video, mp4::Kind::Audio]));
+        assert_eq!(
+            source_buffer_kinds(audio_only),
+            Some(vec![mp4::Kind::Audio])
+        );
+        assert_eq!(
+            source_buffer_kinds(mime),
+            Some(vec![mp4::Kind::Video, mp4::Kind::Audio])
+        );
     }
 
     #[test]
@@ -648,7 +661,11 @@ mod tests {
             assert_eq!(is_type_supported(mime), decodes, "{mime}");
             let mut kinds = vec![mp4::Kind::Video];
             kinds.extend(mime.contains("mp4a").then_some(mp4::Kind::Audio));
-            assert_eq!(source_buffer_kinds(mime), decodes.then_some(kinds), "{mime}");
+            assert_eq!(
+                source_buffer_kinds(mime),
+                decodes.then_some(kinds),
+                "{mime}"
+            );
         }
         let eight = "video/mp4; codecs=\"mp4a.40.2, av01.0.05M.08\"";
         assert_eq!(power_efficient(eight), decode::av1_in_windows(8));
@@ -711,12 +728,18 @@ mod tests {
             let combined = "video/webm; codecs=\"vp9, opus\"";
             assert_eq!(can_play(combined), CanPlay::Probably);
             assert!(is_type_supported(combined));
-            assert_eq!(source_buffer_kinds(combined), Some(vec![mp4::Kind::Video, mp4::Kind::Audio]));
+            assert_eq!(
+                source_buffer_kinds(combined),
+                Some(vec![mp4::Kind::Video, mp4::Kind::Audio])
+            );
             // Audio-only in a video WebM.
             let audio_only = "video/webm; codecs=\"opus\"";
             assert_eq!(can_play(audio_only), CanPlay::Probably);
             assert!(is_type_supported(audio_only));
-            assert_eq!(source_buffer_kinds(audio_only), Some(vec![mp4::Kind::Audio]));
+            assert_eq!(
+                source_buffer_kinds(audio_only),
+                Some(vec![mp4::Kind::Audio])
+            );
         }
     }
 
@@ -803,6 +826,7 @@ mod tests {
     fn transport_streams_answer_like_chrome() {
         for (codecs, source) in [
             ("avc1.42E01E", true),
+            ("avc3.64001F", true),
             ("mp4a.40.2", true),
             ("mp4a.40.5", true),
             ("mp4a.66", true),

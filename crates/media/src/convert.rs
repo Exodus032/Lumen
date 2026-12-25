@@ -381,10 +381,7 @@ impl Wide {
             sums.fill(0);
         }
         let width = self.luma.len();
-        let (x, top) = (
-            frame.crop.x as usize,
-            frame.crop.y as usize + y * shrink,
-        );
+        let (x, top) = (frame.crop.x as usize, frame.crop.y as usize + y * shrink);
         let (coded_w, coded_h) = (frame.width as usize, frame.height as usize);
         // (A picture narrower than its shrinking is one pixel wide.)
         let count = (width * shrink).min(coded_w - x);
@@ -392,7 +389,12 @@ impl Wide {
             let row = frame.row(within(row, coded_h), x, count);
             if frame.deep {
                 let samples = row.as_chunks::<2>().0;
-                add_up(samples, shrink, |s| u32::from(u16::from_le_bytes(s)), &mut self.luma);
+                add_up(
+                    samples,
+                    shrink,
+                    |s| u32::from(u16::from_le_bytes(s)),
+                    &mut self.luma,
+                );
             } else {
                 add_up(row, shrink, u32::from, &mut self.luma);
             }
@@ -472,11 +474,7 @@ impl Wide {
 
 /// Add each `shrink` samples to their sum.
 fn add_up<T: Copy>(samples: &[T], shrink: usize, read: impl Fn(T) -> u32, sums: &mut [u32]) {
-    fn each<const N: usize, T: Copy>(
-        samples: &[T],
-        read: impl Fn(T) -> u32,
-        sums: &mut [u32],
-    ) {
+    fn each<const N: usize, T: Copy>(samples: &[T], read: impl Fn(T) -> u32, sums: &mut [u32]) {
         for (sum, group) in sums.iter_mut().zip(samples.as_chunks::<N>().0) {
             *sum += group.iter().map(|s| read(*s)).sum::<u32>();
         }

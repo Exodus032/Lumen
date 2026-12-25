@@ -285,7 +285,8 @@ impl StoreDecoder {
                 if e.code() == MF_E_TRANSFORM_STREAM_CHANGE
                     || e.code() == MF_E_TRANSFORM_TYPE_NOT_SET =>
             {
-                let (geometry, info) = select_output(&self.transform, self.codec.label(), self.codec.deep())?;
+                let (geometry, info) =
+                    select_output(&self.transform, self.codec.label(), self.codec.deep())?;
                 self.geometry = geometry;
                 self.info = info;
                 return Ok(None);

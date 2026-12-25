@@ -41,7 +41,9 @@ pub fn name(codec: &str) -> Option<CodecName> {
 
 /// A codec that exists, whether or not it works here.
 fn known(codec: &str) -> bool {
-    const FAMILIES: [&str; 7] = ["avc1.", "avc3.", "hvc1.", "hev1.", "vp09.", "av01.", "mp4v."];
+    const FAMILIES: [&str; 7] = [
+        "avc1.", "avc3.", "hvc1.", "hev1.", "vp09.", "av01.", "mp4v.",
+    ];
     codec == "vp8"
         || codec == "vp8.0"
         || codec == "theora"
@@ -82,15 +84,21 @@ pub struct Decoder {
     /// From the next key frame on.
     decoder: Option<VideoDecoder>,
     stated: Colour,
-    /// Of the chunks inside, by the time the decoder knows them under:
-    /// timestamp and duration.
-    times: HashMap<u64, (i64, Option<i64>)>,
-    next: u64,
+    /// Of the chunks inside, by the time the decoder knows them under (in
+    /// its units of 100 ns): timestamp and duration.
+    times: HashMap<i64, (i64, Option<i64>)>,
+    next: i64,
+    /// The first timestamp of an HEVC stream.
+    first: Option<i64>,
 }
 
-/// Seconds between two chunks for the decoder. (Script's timestamps may be
-/// negative or all the same.)
-const STEP: f64 = 0.001;
+/// Between two chunks for the decoder, in units of 100 ns. (Script's
+/// timestamps may be negative or all the same.)
+const STEP: i64 = 10_000;
+const UNITS: f64 = 1e7;
+/// HEVC: where the first timestamp is on the decoder's clock, so that
+/// earlier ones have room.
+const HEVC_START: i64 = 3_600 * 10_000_000;
 
 fn broken() -> Failure {
     failure("EncodingError", "Decoding error.")
@@ -130,6 +138,7 @@ impl Decoder {
             stated: Colour::default(),
             times: HashMap::new(),
             next: 0,
+            first: None,
         })
     }
 
@@ -196,8 +205,15 @@ impl Decoder {
             return Ok(());
         };
         while let Some(frame) = decoder.pull().map_err(|_| broken())? {
-            let id = (frame.pts / STEP).round() as u64;
-            let Some((timestamp, duration)) = self.times.remove(&id) else {
+            let id = (frame.pts * UNITS).round() as i64;
+            let known = self.times.remove(&id).or_else(|| {
+                // (The decoder of Windows moved it: pictures come in order.)
+                let hevc = matches!(self.codec, CodecName::Hevc { .. });
+                let next = self.times.iter().min_by_key(|(_, time)| time.0);
+                let next = next.filter(|_| hevc).map(|(&id, _)| id)?;
+                self.times.remove(&next)
+            });
+            let Some((timestamp, duration)) = known else {
                 continue;
             };
             let colour = code_points(&self.stated.or(decoder.colour()));
@@ -280,7 +296,8 @@ impl Worker for Decoder {
         if self.decoder.is_none() {
             let stream = self.stream(&chunk.data).ok_or_else(broken)?;
             self.stated = crate::player::stated_colour(&stream);
-            if self.stated.primaries.is_none() && self.stated.matrix == Some(crate::mp4::Matrix::Bt601)
+            if self.stated.primaries.is_none()
+                && self.stated.matrix == Some(crate::mp4::Matrix::Bt601)
             {
                 // (Assumed for the screen only.)
                 self.stated = declared(&stream);
@@ -288,12 +305,33 @@ impl Worker for Decoder {
             let decoder = VideoDecoder::new(&stream);
             self.decoder = Some(decoder.map_err(|_| unsupported())?);
         }
-        let id = self.next;
-        self.next += 1;
+        let id = if matches!(self.codec, CodecName::Hevc { .. }) {
+            // Its decoder makes the times of its pictures ascend: they have
+            // to be the real ones.
+            let first = *self.first.get_or_insert(chunk.timestamp);
+            let mut id = chunk
+                .timestamp
+                .saturating_sub(first)
+                .saturating_mul(10)
+                .saturating_add(HEVC_START)
+                .max(0);
+            while self.times.contains_key(&id) {
+                id += 1;
+            }
+            id
+        } else {
+            self.next += STEP;
+            self.next
+        };
         self.times.insert(id, (chunk.timestamp, chunk.duration));
         let decoder = self.decoder.as_mut().expect("made above");
         decoder
-            .push(&chunk.data, id as f64 * STEP, STEP, chunk.key)
+            .push(
+                &chunk.data,
+                id as f64 / UNITS,
+                STEP as f64 / UNITS,
+                chunk.key,
+            )
             .map_err(|_| broken())?;
         self.give(out)?;
         // A decoder with a thread of its own takes only a few ahead.
@@ -313,6 +351,7 @@ impl Worker for Decoder {
             self.give(out)?;
         }
         self.times.clear();
+        self.first = None;
         if !self.decoder.as_mut().is_some_and(VideoDecoder::flush) {
             self.decoder = None;
         }
@@ -536,12 +575,7 @@ impl Encoder {
         (frame, colour)
     }
 
-    fn give(
-        &mut self,
-        (packet, layer): (Packet, Option<u8>),
-        colour: FrameColour,
-        out: &Outbox,
-    ) {
+    fn give(&mut self, (packet, layer): (Packet, Option<u8>), colour: FrameColour, out: &Outbox) {
         let mut data = packet.data;
         let mut description = None;
         if let Coder::H264 {
@@ -650,7 +684,10 @@ fn planar(frame: &VideoFrame, width: u32, height: u32) -> Vec<u8> {
     let stride = frame.width as usize;
     let luma = stride * frame.height as usize;
     let mut out = Vec::with_capacity(PixelFormat::I420.size(width, height));
-    for row in frame.data[..luma].chunks_exact(stride).take(height as usize) {
+    for row in frame.data[..luma]
+        .chunks_exact(stride)
+        .take(height as usize)
+    {
         out.extend_from_slice(&row[..width as usize]);
     }
     let (cw, ch) = (width.div_ceil(2) as usize, height.div_ceil(2) as usize);

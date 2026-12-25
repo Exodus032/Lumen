@@ -240,7 +240,7 @@ class VideoFrame {
     if (source instanceof VideoFrame) {
       const s = source[KEY];
       if (s.closed) throw domErr('InvalidStateError', what + 'The VideoFrame has been closed');
-      k = { ...s, bitmap: 0 };
+      k = { ...s, bitmap: 0, codedRect: undefined, visibleRect: undefined, colorSpace: undefined };
     } else {
       if (!isDrawable(source)) throw new TypeError(what + SOURCES);
       const video = source.tagName === 'VIDEO';
@@ -552,10 +552,11 @@ const soundLimits = (channels, rate, what) => {
 };
 // --- the codecs ------------------------------------------------------------------------------------------------
 // The running ones by session, for the events of `codecs.rs`. (They live on
-// without a reference from script while there is something to report.)
+// without a reference from script while there is something to report: at
+// first, whether the configuration works. `opening` counts those.)
 const running = new Map();
 const lost = new FinalizationRegistry(id => { running.delete(id); Q.close(id); });
-const hold = k => { const entry = running.get(k.id); if (entry) entry.strong = k.queue || k.flushes.size ? k.self.deref() : null; };
+const hold = k => { const entry = running.get(k.id); if (entry) entry.strong = k.opening || k.queue || k.flushes.size ? k.self.deref() : null; };
 const stateName = (k, m, iface) => {
   if (k.state === 'closed') throw domErr('InvalidStateError', `${execute(m, iface)}Cannot call '${m}' on a closed codec.`);
 };
@@ -587,12 +588,14 @@ const codecClass = (name, kind, does, Input, work) => {
       k.codec = inner;
       k.needsKey = true;
       k.told = false;
-      if (k.id) { Q.reconfigure(k.id, kind, inner); return; }
+      k.opening = (k.opening || 0) + 1;
+      if (k.id) { Q.reconfigure(k.id, kind, inner); hold(k); return; }
       const id = Q.open(kind, inner);
       if (!id) { later(() => fail(k, 'NotSupportedError', 'Unsupported codec type.'), 0); return; }
       k.id = id;
       running.set(id, { strong: null, weak: k.self });
       lost.register(this, id, k);
+      hold(k);
     }
     flush() {
       return new Promise((resolve, reject) => {
@@ -638,13 +641,14 @@ const dequeued = k => {
 // End the work under way.
 const quit = (k, error) => {
   if (k.id) { Q.close(k.id); running.delete(k.id); lost.unregister(k); k.id = 0; }
-  k.queue = 0;
+  k.queue = k.opening = 0;
   const flushes = [...k.flushes.values()];
   k.flushes.clear();
   for (const f of flushes) f.reject(error);
 };
 const stop = (k, state, m) => {
-  const idle = k.state === 'unconfigured' && state === 'unconfigured';
+  // (Encoders only tell of work that was dropped.)
+  const idle = k.kind > 1 ? !k.queue : k.state === 'unconfigured' && state === 'unconfigured';
   k.state = state;
   quit(k, domErr('AbortError', `Aborted due to ${m}()`));
   if (!idle) dequeued(k);
@@ -744,6 +748,9 @@ I.codecEvent = (id, what, a, b, c, d, e) => {
     if (b.layer !== undefined && b.layer !== null) meta.svc = { temporalLayerId: b.layer };
     const chunk = { held: a, length: Q.chunkBytes(a).byteLength, type: b.key ? 'key' : 'delta', timestamp: b.timestamp, duration: b.duration };
     report(k.output, chunkOf(video ? EncodedVideoChunk : EncodedAudioChunk, chunk), meta);
+  } else if (what === 4 && !a) {
+    k.opening--;
+    hold(k);
   } else if (what === 4) {
     const flush = k.flushes.get(a);
     k.flushes.delete(a);
@@ -927,6 +934,7 @@ const { KEY, domErr } = I, { Q, streams } = I;
 const { frameOf, soundOf, plainState, fromCodes, codesOf, Reader } = I.codecsState;
 const { MediaStreamTrack } = G;
 const readers = new Map();
+const countsOf = p => p ? p.counts = Q.trackCounts(p.id) || p.counts : [0, 0];
 // Hand on what the track has; false once it is over.
 const pump = p => {
   while (p.wants > 0) {
@@ -939,7 +947,7 @@ const pump = p => {
     }
     const [held, at, codes] = got;
     p.wants--;
-    p.total++;
+    countsOf(p);
     if (p.video) {
       const [format, w, h] = Q.frameInfo(held), f = plainState(held, format, w, h, fromCodes(codes));
       f.timestamp = at;
@@ -963,10 +971,12 @@ class MediaStreamTrackProcessor {
     if (I.mstream.ended(track)) throw new TypeError(what + 'Input track cannot be ended');
     this[KEY] = { track: I.mstream.handle(track), video, most: Math.max(1, most ?? (video ? 1 : 10)), stream: null, p: null };
   }
+  get totalFrames() { return countsOf(this[KEY].p)[0]; }
+  get discardedFrames() { return countsOf(this[KEY].p)[1]; }
   get readable() {
     const k = this[KEY];
     if (k.stream) return k.stream;
-    const p = k.p = { id: 0, video: k.video, wants: 0, total: 0, controller: null };
+    const p = k.p = { id: 0, video: k.video, wants: 0, counts: [0, 0], controller: null };
     k.stream = new streams.ReadableStream({
       start(controller) { p.controller = controller; p.id = Q.trackRead(k.track, k.most) || 0; if (p.id) readers.set(p.id, p); else controller.close(); },
       pull() { p.wants = 1; if (p.id) pump(p); },

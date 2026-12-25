@@ -1,6 +1,5 @@
 //! Audio decoders and encoders of script.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 use kodecs_opus::Application;
@@ -9,7 +8,9 @@ use lumen_common::codecs::{
     StreamConfig,
 };
 
-use super::{Codec, CodecName, Failure, Outbox, Worker, classify, failure, opus_available, unsupported};
+use super::{
+    Codec, CodecName, Failure, Outbox, Worker, classify, failure, opus_available, unsupported,
+};
 use crate::audio::flac::StreamInfo;
 use crate::audio::mpeg::{Format, Header};
 use crate::audio::wav::PcmFormat;
@@ -135,10 +136,11 @@ pub struct Decoder {
     rate: u32,
     channels: u32,
     decoder: Option<AudioDecoder>,
-    /// Timestamps of the chunks whose sound is still to come.
-    times: VecDeque<i64>,
-    /// Frames an Opus stream begins with that are not to be heard.
-    skip: usize,
+    /// When the sound began, and the frames given out since: as in Chromium
+    /// the timestamps of later chunks do not count.
+    clock: Option<(i64, u64)>,
+    /// Frames an Opus stream begins with that the decoder leaves out.
+    skip: u32,
 }
 
 fn broken() -> Failure {
@@ -170,7 +172,7 @@ impl Decoder {
         let head = description.as_deref().unwrap_or_default();
         let skip = match (kind, head) {
             (Kind::Opus, &[b'O', b'p', b'u', b's', _, _, _, _, _, _, low, high, ..]) => {
-                usize::from(u16::from_le_bytes([low, high]))
+                u32::from(u16::from_le_bytes([low, high]))
             }
             _ => 0,
         };
@@ -180,7 +182,7 @@ impl Decoder {
             rate,
             channels,
             decoder: None,
-            times: VecDeque::new(),
+            clock: None,
             skip,
         })
     }
@@ -194,15 +196,11 @@ impl Decoder {
             let rate = decoder.sample_rate();
             let frames = pcm.len() / channels;
             if frames == 0 {
-                // (Nothing yet: the timestamp is for what follows.)
                 continue;
             }
-            let at = self.times.pop_front().unwrap_or_default();
-            let skip = self.skip.min(frames);
-            self.skip -= skip;
-            if skip == frames {
-                continue;
-            }
+            let (start, heard) = self.clock.get_or_insert_default();
+            let at = *start + (*heard * 1_000_000 / u64::from(rate.max(1))) as i64;
+            *heard += frames as u64;
             let floats = RawSound::new(
                 (SoundFormat::F32, false),
                 rate as f32,
@@ -211,7 +209,7 @@ impl Decoder {
                 pcm.iter().flat_map(|s| s.to_ne_bytes()).collect(),
             )
             .ok_or_else(broken)?;
-            let (first, count) = (skip as u32, (frames - skip) as u32);
+            let (first, count) = (0, frames as u32);
             let (format, planar) = self.kind.format();
             let data = if planar {
                 (0..channels as u32)
@@ -220,16 +218,10 @@ impl Decoder {
             } else {
                 floats.part((format, false), 0, first, count)
             };
-            let sound = RawSound::new(
-                (format, planar),
-                rate as f32,
-                channels as u32,
-                count,
-                data,
-            );
+            let sound = RawSound::new((format, planar), rate as f32, channels as u32, count, data);
             out.send(CodecEvent::Sound {
                 sound: Arc::new(sound.ok_or_else(broken)?),
-                timestamp: at + skip as i64 * 1_000_000 / i64::from(rate.max(1)),
+                timestamp: at,
             });
         }
         Ok(())
@@ -259,10 +251,19 @@ impl Worker for Decoder {
                 .ok_or_else(unsupported)?;
             self.decoder = Some(AudioDecoder::new(&codec).map_err(|_| unsupported())?);
         }
-        self.times.push_back(chunk.timestamp);
+        let fresh = self.clock.is_none();
+        self.clock.get_or_insert_with(|| {
+            let skipped = u64::from(self.skip) * 1_000_000 / 48_000;
+            (chunk.timestamp + skipped as i64, 0)
+        });
         let decoder = self.decoder.as_mut().expect("made above");
         decoder.push(data, 0.0).map_err(|_| broken())?;
-        self.give(out)
+        self.give(out)?;
+        // (The first packet of Vorbis only prepares the next.)
+        if fresh && self.kind == Kind::Vorbis && self.clock.is_some_and(|(_, heard)| heard == 0) {
+            self.clock = None;
+        }
+        Ok(())
     }
 
     fn flush(&mut self, out: &Outbox) -> Result<(), Failure> {
@@ -270,7 +271,7 @@ impl Worker for Decoder {
             decoder.signal_eos().map_err(|_| broken())?;
             self.give(out)?;
         }
-        self.times.clear();
+        self.clock = None;
         self.decoder = None;
         Ok(())
     }
@@ -323,7 +324,10 @@ pub fn encodes(config: &CodecConfig) -> bool {
 
 enum Coder {
     Opus(Box<kodecs_opus::Encoder>),
-    Aac { encoder: Box<AacEncoder>, adts: bool },
+    Aac {
+        encoder: Box<AacEncoder>,
+        adts: bool,
+    },
 }
 
 pub struct Encoder {
@@ -365,7 +369,9 @@ impl Encoder {
         let kind = kind(&codec);
         if !works {
             return Err(match (kind, bitrate) {
-                (Some(Kind::Aac), Some(rate)) if !AacEncoder::BITRATES.iter().any(|&r| u64::from(r) == rate) => {
+                (Some(Kind::Aac), Some(rate))
+                    if !AacEncoder::BITRATES.iter().any(|&r| u64::from(r) == rate) =>
+                {
                     bad_bitrate()
                 }
                 (Some(_), _) => failure("NotSupportedError", "Unsupported codec configuration."),
@@ -373,11 +379,20 @@ impl Encoder {
             });
         }
         let (coder, inner_rate, packet, description) = if kind == Some(Kind::Opus) {
-            let inner = if OPUS_RATES.contains(&rate) { rate } else { 48_000 };
+            let inner = if OPUS_RATES.contains(&rate) {
+                rate
+            } else {
+                48_000
+            };
             let (encoder, description) =
                 opus_encoder(inner, channels, bitrate, &opus).map_err(|()| failed(()))?;
             let packet = (u64::from(inner) * u64::from(opus.frame) / 1_000_000) as usize;
-            (Coder::Opus(Box::new(encoder)), inner, packet, Some(description))
+            (
+                Coder::Opus(Box::new(encoder)),
+                inner,
+                packet,
+                Some(description),
+            )
         } else {
             let bitrate = bitrate.unwrap_or(128_000) as u32;
             let encoder = AacEncoder::new(rate, channels as u16, bitrate);
@@ -449,7 +464,9 @@ impl Encoder {
         let coded = |_| failure("EncodingError", "Encoding error.");
         if let Coder::Aac { encoder, .. } = &mut self.coder {
             let mut packets = Vec::new();
-            encoder.encode(&ready, 0, &mut packets).map_err(|_| coded(()))?;
+            encoder
+                .encode(&ready, 0, &mut packets)
+                .map_err(|_| coded(()))?;
             self.give_all(packets, out);
             return Ok(());
         }
@@ -533,12 +550,18 @@ impl Worker for Encoder {
             let (from, to) = (f64::from(self.rate), f64::from(self.inner_rate));
             let channels: Vec<Vec<f32>> = (0..count)
                 .map(|channel| {
-                    let one: Vec<f32> = samples.iter().skip(channel).step_by(count).copied().collect();
+                    let one: Vec<f32> = samples
+                        .iter()
+                        .skip(channel)
+                        .step_by(count)
+                        .copied()
+                        .collect();
                     resample(&one, from, to)
                 })
                 .collect();
             for frame in 0..channels[0].len() {
-                self.waiting.extend(channels.iter().map(|channel| channel[frame]));
+                self.waiting
+                    .extend(channels.iter().map(|channel| channel[frame]));
             }
         }
         self.encode(out)

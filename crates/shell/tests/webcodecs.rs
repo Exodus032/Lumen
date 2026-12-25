@@ -63,7 +63,11 @@ fn encoded_pictures_come_back() {
                  return [frames.length, frames[4].format, frames[4].timestamp, frames[4].duration, near([47, 35], [255, 255, 255, 255]), near([130, 80], [80, 100, 200, 255])].join();"
             ),
         );
-        assert_eq!(seen, format!("5,{format},160000,40000,true,true"), "{codec}");
+        assert_eq!(
+            seen,
+            format!("5,{format},160000,40000,true,true"),
+            "{codec}"
+        );
     }
 }
 
@@ -143,7 +147,10 @@ fn frames_hold_what_script_gave_them() {
         "InvalidStateError: Failed to construct 'VideoFrame': The VideoFrame has been closed",
         "8x8",
     ];
-    assert_eq!(seen.replace("\\n", "\n").replace("\\\"", "\""), expected.join("\n"));
+    assert_eq!(
+        seen.replace("\\n", "\n").replace("\\\"", "\""),
+        expected.join("\n")
+    );
 }
 
 #[test]
@@ -162,7 +169,10 @@ fn a_worker_decodes_and_sends_frames() {
          w.postMessage({ chunks, meta }); await done; w.terminate();
          return got.join(' | ');",
     );
-    assert_eq!(seen, "0 I420 | 40000 I420 | 80000 I420 | undefined,function");
+    assert_eq!(
+        seen,
+        "0 I420 | 40000 I420 | 80000 I420 | undefined,function"
+    );
 }
 
 #[test]
@@ -215,4 +225,16 @@ fn images_and_tracks_give_frames() {
          return [g.kind, f.format, done, value.codedWidth, px[0] > 240 && px[1] > 240, end.done].join();",
     );
     assert_eq!(seen, "video,,false,0,true,true");
+}
+
+/// A codec nobody holds any more still reports that its configuration does
+/// not work.
+#[test]
+fn a_dropped_codec_reports_its_error() {
+    let seen = run(
+        &page(),
+        "const seen = codec => new Promise(r => new VideoDecoder({ output() {}, error: e => r(e.name) }).configure({ codec }));
+         return [await seen('theora'), await seen('bogus')].join();",
+    );
+    assert_eq!(seen, "OperationError,NotSupportedError");
 }

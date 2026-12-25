@@ -104,6 +104,7 @@ fn run(config: CodecConfig, jobs: &Receiver<CodecJob>, out: &Outbox) {
     let _com = crate::sys::com::ComGuard::new();
     let work = || -> Result<(), Failure> {
         let mut worker = open_worker(config)?;
+        out.send(CodecEvent::Flushed(0));
         while let Ok(job) = jobs.recv() {
             if out.stop.load(Ordering::Acquire) {
                 break;
@@ -116,6 +117,7 @@ fn run(config: CodecConfig, jobs: &Receiver<CodecJob>, out: &Outbox) {
                 CodecJob::Configure(config) => {
                     worker.flush(out)?;
                     worker = open_worker(*config)?;
+                    out.send(CodecEvent::Flushed(0));
                 }
                 job => {
                     out.send(CodecEvent::Taken);
@@ -342,4 +344,93 @@ fn of_planes(frame: &RawFrame, part: Part, colour: &FrameColour) -> Vec<u8> {
 /// Whether these colours are shown on an sRGB screen as they are.
 fn plain(colour: &FrameColour) -> bool {
     !Look::of(&colour_of(colour)).needed()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use lumen_common::codecs::{Chunk, Hardware};
+
+    use super::*;
+
+    /// The timestamps of what a decoder makes of `chunks` up to the end of a
+    /// flush. (Pictures go at once: only so many may wait.)
+    fn decode(config: CodecConfig, chunks: Vec<Chunk>) -> Vec<i64> {
+        let (tx, rx) = mpsc::channel();
+        let session = Codecs.open(config, Box::new(move |event| drop(tx.send(event))));
+        for chunk in chunks {
+            session.send(CodecJob::Decode(chunk));
+        }
+        session.send(CodecJob::Flush(1));
+        let mut times = Vec::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(20)).expect("an event") {
+                CodecEvent::Flushed(1) => return times,
+                CodecEvent::Picture(picture, _) => times.push(picture.timestamp),
+                CodecEvent::Sound { timestamp, .. } => times.push(timestamp),
+                CodecEvent::Failed(name, message) => panic!("{name}: {message}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// The decoder of Windows makes the times of its pictures ascend, which
+    /// must not mix up those of a stream that is not in order.
+    #[test]
+    fn hevc_pictures_keep_their_timestamps() {
+        if !hevc_available(8) {
+            return;
+        }
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/hevc-8.mp4");
+        let data = std::fs::read(path).expect("fixture");
+        let movie = crate::mp4::Movie::parse(&data).expect("demuxes");
+        let track = movie.video_track().expect("pictures");
+        let at = data.windows(4).position(|w| w == b"hvcC").expect("hvcC");
+        let size = u32::from_be_bytes(data[at - 4..at].try_into().expect("four")) as usize;
+        let mut times = Vec::new();
+        let chunks = track.samples.iter().map(|sample| {
+            // (Timestamps may be negative.)
+            let timestamp = (track.sample_time(sample).1 * 1e6).round() as i64 - 50_000;
+            times.push(timestamp);
+            let from = sample.offset as usize;
+            Chunk {
+                data: data[from..from + sample.size as usize].to_vec(),
+                key: sample.keyframe,
+                timestamp,
+                duration: None,
+            }
+        });
+        let chunks = chunks.collect();
+        let config = CodecConfig::VideoDecoder {
+            codec: "hvc1.1.6.L93.B0".to_owned(),
+            description: Some(data[at + 4..at - 4 + size].to_vec()),
+            size: (0, 0),
+            hardware: Hardware::Any,
+        };
+        let seen = decode(config, chunks);
+        assert!(!times.is_sorted());
+        times.sort_unstable();
+        assert_eq!(seen, times);
+    }
+
+    /// As in Chromium, sound goes on from its first timestamp.
+    #[test]
+    fn the_timestamps_of_sound_count_its_frames() {
+        let config = CodecConfig::AudioDecoder {
+            codec: "pcm-s16".to_owned(),
+            description: None,
+            rate: 48_000,
+            channels: 1,
+        };
+        let chunk = |timestamp| Chunk {
+            data: vec![0; 2 * 1_024],
+            key: true,
+            timestamp,
+            duration: None,
+        };
+        let seen = decode(config, vec![chunk(-5), chunk(1_000_000), chunk(0)]);
+        assert_eq!(seen, [-5, 21_328, 42_661]);
+    }
 }

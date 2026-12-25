@@ -452,7 +452,10 @@ fn one_buffer_with_pictures_and_sound_plays_to_the_end() {
         let ranges = player.buffered(sb);
         assert_eq!(ranges.len(), 1, "{mime}: {ranges:?}");
         for (expected, got) in [(start, ranges[0].0), (end, ranges[0].1)] {
-            assert!(expected.is_none_or(|e: f64| (e - got).abs() < 1e-3), "{mime}: {ranges:?}");
+            assert!(
+                expected.is_none_or(|e: f64| (e - got).abs() < 1e-3),
+                "{mime}: {ranges:?}"
+            );
         }
         player.set_duration(ranges[0].1);
         player.seek(ranges[0].0);

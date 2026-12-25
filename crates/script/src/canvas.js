@@ -1343,7 +1343,7 @@ const METHODS = {
 const isImage = v => isObject(v) && (v instanceof ImageBitmap || isFrame(v) || v instanceof OffscreenCanvas || v[ID] !== undefined && ['CANVAS', 'IMG', 'VIDEO'].includes(v.tagName));
 function usable(source, info, what) {
   const why = source instanceof ImageBitmap ? !info && 'The image source is detached.'
-    : isFrame(source) ? !info && 'The VideoFrame has been closed.'
+    : isFrame(source) ? !info && 'The VideoFrame has been closed'
     : info && info.kind === 1 && !(info.w > 0 && info.h > 0) && `The image argument is a canvas element with a width or height of 0.`;
   if (why) throw domErr('InvalidStateError', what + why);
 }

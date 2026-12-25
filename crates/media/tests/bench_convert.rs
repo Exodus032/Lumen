@@ -50,12 +50,40 @@ fn bench_1080p() {
         ("8 bit", sdr, false, 1),
         ("8 bit, half size", sdr, false, 2),
         ("8 bit, third", sdr, false, 3),
-        ("8 bit, turned", Options { turn: Turn::from_degrees(90.0, false), ..sdr }, false, 1),
+        (
+            "8 bit, turned",
+            Options {
+                turn: Turn::from_degrees(90.0, false),
+                ..sdr
+            },
+            false,
+            1,
+        ),
         ("10 bit", sdr, true, 1),
-        ("BT.601 primaries", Options::new(codes([6, 6, 6]), 1080, upright), false, 1),
-        ("PQ", Options::new(codes([9, 16, 9]), 1080, upright), true, 1),
-        ("PQ, half size", Options::new(codes([9, 16, 9]), 1080, upright), true, 2),
-        ("HLG", Options::new(codes([9, 18, 9]), 1080, upright), true, 1),
+        (
+            "BT.601 primaries",
+            Options::new(codes([6, 6, 6]), 1080, upright),
+            false,
+            1,
+        ),
+        (
+            "PQ",
+            Options::new(codes([9, 16, 9]), 1080, upright),
+            true,
+            1,
+        ),
+        (
+            "PQ, half size",
+            Options::new(codes([9, 16, 9]), 1080, upright),
+            true,
+            2,
+        ),
+        (
+            "HLG",
+            Options::new(codes([9, 18, 9]), 1080, upright),
+            true,
+            1,
+        ),
     ] {
         let frame = picture(deep);
         let mut converter = Converter::default();

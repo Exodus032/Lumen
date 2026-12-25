@@ -54,9 +54,7 @@ fn find_decoder() -> Result<IMFActivate, Error> {
         unsafe { CoTaskMemFree(Some(list.cast())) };
     }
     result.map_err(|e| Error::Decode(format!("Opus decoder enumeration: {e}")))?;
-    first.ok_or_else(|| {
-        Error::Decode("no Opus decoder MFT is installed on this system".to_owned())
-    })
+    first.ok_or_else(|| Error::Decode("no Opus decoder MFT is installed on this system".to_owned()))
 }
 
 /// One Opus decoder. Create it on the thread using it.
@@ -354,7 +352,9 @@ fn make_sample(data: &[u8], pts: i64) -> Result<IMFSample, Error> {
         .map_err(|e| Error::Decode(format!("audio buffer lock: {e}")))?;
     if ptr.is_null() || max < data.len() as u32 {
         let _ = unsafe { buffer.Unlock() };
-        return Err(Error::Decode("audio decoder input buffer too small".to_owned()));
+        return Err(Error::Decode(
+            "audio decoder input buffer too small".to_owned(),
+        ));
     }
     // SAFETY: `max` writable bytes.
     unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };

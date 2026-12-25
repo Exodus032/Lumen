@@ -755,7 +755,12 @@ fn append_modes_and_generated_timestamps() {
         f.eval("[sb.mode, sb.timestampOffset, ms.duration].join()"),
         "sequence,3,Infinity"
     );
-    assert!(media.player(0).calls().contains(&"sequence true".to_owned()));
+    assert!(
+        media
+            .player(0)
+            .calls()
+            .contains(&"sequence true".to_owned())
+    );
     f.ctx.run_pending(Instant::now());
     f.run(&format!(
         "{why} window.inside = [why(() => {{ sb.mode = 'segments'; }}), why(() => {{ sb.timestampOffset = 1; }}), sb.mode, sb.timestampOffset].join('|')"

@@ -203,7 +203,10 @@ impl SharedSurface {
             (1, MOST_SHOWN)
         } else {
             let wanted = ((shown >> 32) as u32, shown as u32);
-            (shrink_to(turn.size((crop.width, crop.height)), wanted), MOST_SHOWN)
+            (
+                shrink_to(turn.size((crop.width, crop.height)), wanted),
+                MOST_SHOWN,
+            )
         };
         let pixels = |shrink| {
             let (width, height) = converted_size(crop, shrink, turn);

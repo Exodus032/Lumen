@@ -298,7 +298,11 @@ impl VorbisDecoder {
         let mut out = vec![0.0; frames * channels];
         for slot in 0..channels {
             let source = channel_order(channels).get(slot).copied().unwrap_or(slot);
-            for (to, from) in out[slot..].iter_mut().step_by(channels).zip(&decoded[source]) {
+            for (to, from) in out[slot..]
+                .iter_mut()
+                .step_by(channels)
+                .zip(&decoded[source])
+            {
                 *to = *from;
             }
         }
@@ -319,7 +323,10 @@ mod tests {
     /// every packet of a file that switches block sizes.
     #[test]
     fn timing_matches_the_decoder() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/tiny-vp8-vorbis.webm");
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/tiny-vp8-vorbis.webm"
+        );
         let data = std::fs::read(path).expect("fixture");
         let scan = crate::webm::scan(&data).expect("scan");
         let track = scan
@@ -383,9 +390,14 @@ mod tests {
 
     #[test]
     fn oversized_codebooks_are_refused() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/steps-22050.ogg");
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/steps-22050.ogg"
+        );
         let file = std::fs::read(path).expect("fixture");
-        let demuxer = crate::audio::open(&mut &file[..]).expect("opens").expect("Ogg");
+        let demuxer = crate::audio::open(&mut &file[..])
+            .expect("opens")
+            .expect("Ogg");
         let crate::mp4::Codec::Vorbis { codec_private, .. } = &*demuxer.codec() else {
             panic!("not Vorbis");
         };

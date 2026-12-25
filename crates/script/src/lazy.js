@@ -4829,7 +4829,12 @@ class MediaSource extends EventTarget {
     // The media is as long as what was appended. (Its last samples may only
     // come now.)
     M.eos(k.player);
-    changeDuration(this, k.buffers.reduce((end, b) => Math.max(end, M.sbBuffered(k.player, b[KEY].id).at(-1) || 0), 0));
+    if (k.el && !k.buffers.some(b => b[KEY].inited)) {
+      fail(wrap(k.el), states.get(k.el), 4, 'PipelineStatus::DEMUXER_ERROR_COULD_NOT_OPEN: MediaSource endOfStream before demuxer initialization completes (before HAVE_METADATA) is treated as an error. This may also occur as consequence of other MediaSource errors before HAVE_METADATA.');
+      return;
+    }
+    // (In whole microseconds.)
+    changeDuration(this, Math.floor(k.buffers.reduce((end, b) => Math.max(end, M.sbBuffered(k.player, b[KEY].id).at(-1) || 0), 0) * 1e6 + 1e-3) / 1e6);
   }
   setLiveSeekableRange(start, end) {
     const what = "Failed to execute 'setLiveSeekableRange' on 'MediaSource': ";
@@ -4944,6 +4949,7 @@ class SourceBuffer extends EventTarget {
     if (res.error === 1) throw domErr('QuotaExceededError', "Failed to execute 'appendBuffer' on 'SourceBuffer': The SourceBuffer is full, and cannot free space to append additional buffers.");
     if (!res.error) { k.offset = res.offset; k.inside = res.inside; }
     if (res.init) {
+      k.inited = true;
       // (Before any other source says something: for ever.)
       if (isNaN(k.ms.duration)) changeDuration(k.ms, res.duration ?? Infinity);
       activate(this);

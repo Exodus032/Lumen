@@ -100,7 +100,10 @@ pub(crate) fn rows<'js>(ctx: &Ctx<'js>, sh: &Shared, after: f64) -> Result<Array
                 row.set(3, element.index() as u32)?;
                 row.set(4, identifier.as_str())?;
                 row.set(5, id.as_str())?;
-                for (k, v) in [rect.x, rect.y, rect.width, rect.height].into_iter().enumerate() {
+                for (k, v) in [rect.x, rect.y, rect.width, rect.height]
+                    .into_iter()
+                    .enumerate()
+                {
                     row.set(6 + k, v)?;
                 }
                 if let Some((width, height)) = natural {

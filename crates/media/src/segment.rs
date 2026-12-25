@@ -32,9 +32,7 @@ impl Inner {
         match container {
             Container::Mp4 => Inner::Mp4(crate::mp4::SegmentParser::new()),
             Container::Webm => Inner::Webm(crate::webm::SegmentParser::new()),
-            Container::Ts { video, audio } => {
-                Inner::Ts(crate::ts::StreamParser::new(video, audio))
-            }
+            Container::Ts { video, audio } => Inner::Ts(crate::ts::StreamParser::new(video, audio)),
             Container::Mpeg(format) => Inner::Mpeg(mpeg::StreamParser::new(format)),
         }
     }

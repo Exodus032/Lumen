@@ -179,11 +179,8 @@ impl StreamParser {
     fn packet(&mut self, packet: &[u8], out: &mut Append) -> Result<(), String> {
         let start = packet[1] & 0x40 != 0;
         let pid = u16::from(packet[1] & 0x1F) << 8 | u16::from(packet[2]);
-        let (field, payload, counter) = (
-            packet[3] & 0x20 != 0,
-            packet[3] & 0x10 != 0,
-            packet[3] & 15,
-        );
+        let (field, payload, counter) =
+            (packet[3] & 0x20 != 0, packet[3] & 0x10 != 0, packet[3] & 15);
         let table = pid == 0 || self.program == Some(pid);
         let stream = self.video.as_ref().is_some_and(|v| v.pid == pid)
             || self.audio.as_ref().is_some_and(|a| a.pid == pid);
@@ -232,7 +229,13 @@ impl StreamParser {
     }
 
     /// The program association (`pid` 0) and the program's map.
-    fn table(&mut self, pid: u16, start: bool, body: &[u8], out: &mut Append) -> Result<(), String> {
+    fn table(
+        &mut self,
+        pid: u16,
+        start: bool,
+        body: &[u8],
+        out: &mut Append,
+    ) -> Result<(), String> {
         let gather = self.gathers.entry(pid).or_default();
         if start {
             let Some(body) = body
@@ -323,7 +326,11 @@ impl StreamParser {
             let dts = self.clock.time(dts.unwrap_or(pts));
             // (Shown at or after its decoding, across a wrap too.)
             let ahead = (pts - dts).rem_euclid(WRAP);
-            let ahead = if ahead > WRAP / 2 { ahead - WRAP } else { ahead };
+            let ahead = if ahead > WRAP / 2 {
+                ahead - WRAP
+            } else {
+                ahead
+            };
             (dts, dts + ahead)
         });
         let body = &packet[from..];
@@ -357,7 +364,12 @@ impl StreamParser {
                 pps: video.pps.clone(),
                 nal_len: 4,
             };
-            tracks.push(track(VIDEO_ID, Kind::Video, codec, (info.width, info.height)));
+            tracks.push(track(
+                VIDEO_ID,
+                Kind::Video,
+                codec,
+                (info.width, info.height),
+            ));
         }
         if let Some(header) = self.audio.as_ref().and_then(|a| a.like) {
             tracks.push(track(AUDIO_ID, Kind::Audio, header.codec(), (0, 0)));
@@ -438,9 +450,9 @@ impl Video {
             return;
         }
         let key = parts.iter().any(|unit| unit[0] & 31 == 5);
-        let fresh = parts
-            .iter()
-            .any(|unit| matches!(unit[0] & 31, 1 | 5) && unit.get(1).is_some_and(|b| b & 0x80 != 0));
+        let fresh = parts.iter().any(|unit| {
+            matches!(unit[0] & 31, 1 | 5) && unit.get(1).is_some_and(|b| b & 0x80 != 0)
+        });
         let (dts, pts) = match (times, &mut self.held) {
             (Some(times), _) => times,
             // The rest of the picture before.
@@ -570,8 +582,16 @@ fn pes_header(packet: &[u8]) -> Option<(Option<i64>, Option<i64>, usize)> {
         let [a, b, c, d, e] = [a, b, c, d, e].map(i64::from);
         Some((a >> 1 & 7) << 30 | b << 22 | (c >> 1) << 15 | d << 7 | e >> 1)
     };
-    let pts = if flags & 0x80 != 0 { time(header.get(..5)) } else { None };
-    let dts = if flags & 0xC0 == 0xC0 { time(header.get(5..10)) } else { None };
+    let pts = if flags & 0x80 != 0 {
+        time(header.get(..5))
+    } else {
+        None
+    };
+    let dts = if flags & 0xC0 == 0xC0 {
+        time(header.get(5..10))
+    } else {
+        None
+    };
     Some((pts, dts, from))
 }
 
@@ -626,9 +646,17 @@ mod tests {
         let data = fixture("tiny.ts");
         let out = whole(&mut StreamParser::new(true, true), &data, data.len());
         let init = out.init.as_ref().expect("init");
-        let sizes: Vec<_> = init.tracks.iter().map(|t| (t.kind, t.width, t.height)).collect();
+        let sizes: Vec<_> = init
+            .tracks
+            .iter()
+            .map(|t| (t.kind, t.width, t.height))
+            .collect();
         assert_eq!(sizes, [(Kind::Video, 160, 96), (Kind::Audio, 0, 0)]);
-        let pictures: Vec<_> = out.samples.iter().filter(|s| s.track_id == VIDEO_ID).collect();
+        let pictures: Vec<_> = out
+            .samples
+            .iter()
+            .filter(|s| s.track_id == VIDEO_ID)
+            .collect();
         assert_eq!(pictures.len(), 50);
         assert_eq!(pictures.iter().filter(|s| s.keyframe).count(), 2);
         assert!(pictures.windows(2).all(|w| w[0].dts < w[1].dts));
@@ -655,8 +683,14 @@ mod tests {
         assert_eq!(out.init.expect("init").tracks.len(), 1);
         assert!(out.samples.iter().all(|s| s.track_id == VIDEO_ID));
         // One that is missing is an error, other bytes only bring nothing.
-        assert!(StreamParser::new(true, true).append(&fixture("tiny-video.ts")).is_err());
-        let out = StreamParser::new(true, true).append(&[7; 20_000]).expect("append");
+        assert!(
+            StreamParser::new(true, true)
+                .append(&fixture("tiny-video.ts"))
+                .is_err()
+        );
+        let out = StreamParser::new(true, true)
+            .append(&[7; 20_000])
+            .expect("append");
         assert!(out.init.is_none() && out.samples.is_empty());
     }
 
