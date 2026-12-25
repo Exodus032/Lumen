@@ -1759,6 +1759,13 @@ impl DocState {
             LAYOUT_ATTRS.contains(&name)
                 || (FORM_LAYOUT_ATTRS.contains(&name)
                     && forms::kind_of(el).is_some_and(|k| k != Kind::Form && k != Kind::Fieldset))
+                // (Its own text shows and hides with it.)
+                || (name == "open"
+                    && el.is("details")
+                    && self
+                        .doc
+                        .children(element)
+                        .any(|c| self.doc.text(c).is_some_and(|t| !t.trim().is_empty())))
         });
         // The element's own box may change: its parent's content changed.
         if name == "rows" || name == "cols" {

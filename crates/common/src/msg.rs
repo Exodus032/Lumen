@@ -762,6 +762,9 @@ pub struct PrintJob {
     /// Each page's document slice `top..bottom` (layout px), in order;
     /// empty: nothing to print.
     pub pages: Vec<(f32, f32)>,
+    /// Per page the slice drawn above its own: the header rows of a table
+    /// that goes on there (missing: none).
+    pub heads: Vec<Option<(f32, f32)>>,
     /// The document title (else its URL): the print job's name.
     pub title: String,
 }

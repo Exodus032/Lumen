@@ -1547,6 +1547,13 @@ impl<'a> Builder<'a> {
         let doc = self.doc;
         let text = self.text;
         match &doc.node(child).data {
+            // (Its elements are hidden by the user agent sheet.)
+            NodeData::Text(_)
+                if doc
+                    .node(child)
+                    .parent()
+                    .and_then(|p| doc.element(p))
+                    .is_some_and(|p| p.is("details") && !p.has_attr("open")) => {}
             NodeData::Text(t) => {
                 if let Some(p) = self.first_letter.clone()
                     && flow.run.as_ref().is_none_or(RunBuilder::is_empty)

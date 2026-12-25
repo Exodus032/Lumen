@@ -58,25 +58,30 @@ pub fn raster_page(
     let height = (job.paper.height * scale).round().max(1.0) as u32;
     let mut pixels = vec![0x00FF_FFFF; width as usize * height as usize];
     if let Some(&(top, bottom)) = job.pages.get(index) {
-        let slice = ((bottom - top) * job.scale).min(job.area.height);
-        let dest = Rect::new(
-            job.area.x * scale,
-            job.area.y * scale,
-            job.area.width * scale,
-            slice * scale,
-        );
-        let params = RasterParams {
-            dest,
-            scroll: Point::new(0.0, top),
-            scale: scale * job.scale,
-            fixed_offset: Point::ZERO,
-        };
-        let mut target = FrameBufferMut {
-            width,
-            height,
-            pixels: &mut pixels,
-        };
-        rasterizer.rasterize(&job.list, text, &mut target, &params);
+        let head = job.heads.get(index).copied().flatten();
+        let mut y = job.area.y;
+        for (top, bottom) in head.into_iter().chain([(top, bottom)]) {
+            let slice = ((bottom - top) * job.scale).min(job.area.max_y() - y);
+            let dest = Rect::new(
+                job.area.x * scale,
+                y * scale,
+                job.area.width * scale,
+                slice * scale,
+            );
+            let params = RasterParams {
+                dest,
+                scroll: Point::new(0.0, top),
+                scale: scale * job.scale,
+                fixed_offset: Point::ZERO,
+            };
+            let mut target = FrameBufferMut {
+                width,
+                height,
+                pixels: &mut pixels,
+            };
+            rasterizer.rasterize(&job.list, text, &mut target, &params);
+            y += slice;
+        }
     }
     PageImage {
         width,

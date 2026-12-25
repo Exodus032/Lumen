@@ -313,8 +313,8 @@ impl Engine {
     /// does not use otherwise.
     pub(crate) fn viewer_click(&mut self, target: NodeId, pos: Option<Point>) {
         let Some(state) = self.state() else { return };
-        let mut st = state.borrow_mut();
-        let st = &mut *st;
+        let mut borrowed = state.borrow_mut();
+        let st = &mut *borrowed;
         match st.viewer.as_deref_mut() {
             None => {}
             Some(Viewer::Tree) => toggle_folder(&mut st.doc, target),
@@ -357,6 +357,7 @@ impl Engine {
                     ((pos.x - shown.x) * scale - self.viewport.width / 2.0).max(0.0),
                     ((pos.y - shown.y) * scale - self.viewport.height / 2.0).max(0.0),
                 );
+                drop(borrowed);
                 self.render(true);
                 self.emit(EngineEvent::ScrollTo(scroll));
             }
