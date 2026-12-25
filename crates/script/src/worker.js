@@ -224,10 +224,9 @@ function fmt(v) {
   if (typeof v === 'string') return v;
   if (v === undefined) return 'undefined';
   if (v === null) return 'null';
-  if (v instanceof Error || (typeof v.name === 'string' && typeof v.message === 'string' && 'stack' in v)) {
-    return (v.name || 'Error') + ': ' + v.message;
-  }
   if (typeof v === 'object') {
+    const error = W.errorInfo(v)[0];
+    if (error !== undefined) return error;
     try { return JSON.stringify(v); } catch (_) { return String(v); }
   }
   return String(v);
@@ -235,32 +234,23 @@ function fmt(v) {
 function formatArgs(args) {
   return args.map(fmt).join(' ');
 }
+// (Errors are read without running code of the script, as V8 does it.)
 function errorInfo(e) {
-  let text, file = '', line = 0, col = 0;
-  if (e instanceof Error || (e && typeof e === 'object' && 'stack' in e && 'message' in e)) {
-    text = `${e.name || 'Error'}: ${e.message}`;
-    const stack = String(e.stack || '');
-    // `at <url>:<line>:<col>` or `at <function> (<url>:…)`; URLs may hold
-    // parentheses themselves.
-    for (const ln of stack.split('\n')) {
-      const m = /^\s*at (?:.*? \()?(\S+?):(\d+):(\d+)\)?\s*$/.exec(ln);
-      if (m && !m[1].startsWith('lumen:')) { file = m[1]; line = +m[2]; col = +m[3]; break; }
-    }
-  } else {
-    try { text = String(e); } catch (_) { text = 'exception'; }
-  }
-  return { text, file, line, col };
+  const i = W.errorInfo(e);
+  let text = i[0], file = i[1];
+  if (text === undefined) try { text = `${e}`; } catch (_) { text = 'exception'; }
+  if (i[2] && /<anonymous>$/.test(file)) file = String(G.location);
+  // The frames, as the console shows them under the message.
+  const stack = i[4].split('\n').filter(l => /^\s*at /.test(l)).slice(0, 6).map(l => '\n' + l).join('');
+  return { text, file, line: i[2], col: i[3], stack };
 }
-// The stack frames of `e`, as the console shows them under the message.
-const stackTail = e => String((e && typeof e === 'object' && e.stack) || '').split('\n').filter(l => /^\s*at /.test(l)).slice(0, 6).map(l => '\n' + l).join('');
 function report(e) {
   let message = 'Script error.', file = '', line = 0, col = 0, stack = '';
   // (A muted error is not touched: the page may have replaced built-ins.)
   if (W.mutedText(e) === null) {
     const info = errorInfo(e);
-    ({ file, line, col } = info);
+    ({ file, line, col, stack } = info);
     message = 'Uncaught ' + info.text;
-    stack = stackTail(e);
   } else e = null;
   if (!reporting) {
     reporting = true;
@@ -663,7 +653,7 @@ const internals = {
     evs(ev).trusted = true;
     if (!dispatch(G, ev)) return;
     const info = errorInfo(r);
-    W.consoleError('Uncaught (in promise) ' + info.text + stackTail(r), info.file, info.line);
+    W.consoleError('Uncaught (in promise) ' + info.text + info.stack, info.file, info.line);
   },
   rejectionHandled(p) {
     if (!reported.has(p)) return;

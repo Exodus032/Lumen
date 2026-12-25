@@ -593,6 +593,34 @@ pub struct Document {
     /// A `<base>` element was created here (attached or not): without one,
     /// [`Self::base_url`] needs no search.
     has_base: bool,
+    /// See [`Self::may_have_name`]; absent: nothing has a name.
+    names: Option<Box<NameFilter>>,
+}
+
+/// A Bloom filter: which names may be in a set that only grows.
+#[derive(Clone, Debug)]
+struct NameFilter([u64; 128]);
+
+impl NameFilter {
+    /// The two bits of `name`.
+    fn bits(name: &str) -> [u32; 2] {
+        let hash = name.bytes().fold(0x811c_9dc5_u32, |h, b| {
+            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+        });
+        [hash & 0x1fff, (hash >> 13) & 0x1fff]
+    }
+
+    fn insert(&mut self, name: &str) {
+        for bit in Self::bits(name) {
+            self.0[bit as usize / 64] |= 1 << (bit % 64);
+        }
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        Self::bits(name)
+            .into_iter()
+            .all(|bit| self.0[bit as usize / 64] & (1 << (bit % 64)) != 0)
+    }
 }
 
 impl Document {
@@ -630,6 +658,30 @@ impl Document {
             // Distinct ranges, so a version never matches another document's.
             tree_version: NEXT_VERSIONS.fetch_add(1 << 40, Ordering::Relaxed),
             has_base: false,
+            names: None,
+        }
+    }
+
+    /// Whether an element may have `name` as its `id` or `name` attribute.
+    /// False is certain, and costs no search: script asks the window for many
+    /// names that no element has.
+    pub fn may_have_name(&self, name: &str) -> bool {
+        self.names.as_ref().is_some_and(|n| n.contains(name))
+    }
+
+    /// For [`Self::may_have_name`]: what a tree builder adds to an element
+    /// through [`Self::node_mut`].
+    pub fn note_names(&mut self, attrs: &[Attribute]) {
+        for a in attrs {
+            self.note_name(&a.name, &a.value);
+        }
+    }
+
+    fn note_name(&mut self, attribute: &str, value: &str) {
+        if matches!(attribute, "id" | "name") && !value.is_empty() {
+            self.names
+                .get_or_insert_with(|| Box::new(NameFilter([0; 128])))
+                .insert(value);
         }
     }
 
@@ -1138,7 +1190,10 @@ impl Document {
 
     /// Create an unattached node (reusing a recycled slot when available).
     pub fn create_node(&mut self, data: NodeData) -> NodeId {
-        self.has_base |= matches!(&data, NodeData::Element(e) if e.is("base"));
+        if let NodeData::Element(e) = &data {
+            self.has_base |= e.is("base");
+            self.note_names(&e.attrs);
+        }
         while let Some(id) = self.free.pop() {
             // A revived slot (linked again through a stale id) is in use.
             if self.nodes[id.index()].recycled {
@@ -1294,6 +1349,7 @@ impl Document {
         if name == "nonce" {
             self.nonces.remove(&id);
         }
+        self.note_name(name, &value);
         if let Some(e) = self.nodes[id.index()].as_element_mut() {
             let old = tracked_old_value(tracking, e, name);
             let was_value_mode = input_type_change(e, name);
@@ -2211,6 +2267,17 @@ mod tests {
         let t = d.append_text(b, "text");
         d.append_child(body, c);
         (d, [body, a, b, c, t])
+    }
+
+    #[test]
+    fn names_are_known_however_they_came() {
+        let mut d = Document::new(Url::parse("https://a.test/").unwrap());
+        assert!(!d.may_have_name("x"));
+        let e = d.create_element("p", vec![Attribute::new("id", "x")]);
+        d.set_attribute(e, "name", "y");
+        d.note_names(&[Attribute::new("id", "z")]);
+        assert!(["x", "y", "z"].iter().all(|n| d.may_have_name(n)));
+        assert!(!d.may_have_name("p"));
     }
 
     #[test]

@@ -976,7 +976,7 @@ pub(crate) fn worker_main_with(
             Ok(p) => Some(p),
             Err(e) => {
                 let msg = match e {
-                    rquickjs::Error::Exception => describe(&ctx.catch()),
+                    rquickjs::Error::Exception => crate::muted::describe(&ctx.catch()),
                     other => other.to_string(),
                 };
                 shared.error(
@@ -1474,7 +1474,7 @@ impl WorkerThread {
             // (The page that owns the worker gets this.)
             let message = match crate::muted::text(&v, false) {
                 Some(_) => "Script error.".to_owned(),
-                None => format!("Uncaught {}", describe(&v)),
+                None => format!("Uncaught {}", crate::muted::describe(&v)),
             };
             s.error(message, String::new());
         }
@@ -1653,14 +1653,6 @@ fn run_module<'js>(
     )?;
     let (_, promise) = m.eval()?;
     i.get::<_, Function>("watch")?.call::<_, ()>((promise,))
-}
-
-fn describe(v: &Value<'_>) -> String {
-    if let Some(e) = v.as_exception() {
-        return e.message().unwrap_or_else(|| "error".to_owned());
-    }
-    rquickjs::Coerced::<String>::from_js(v.ctx(), v.clone())
-        .map_or_else(|_| "exception".to_owned(), |c| c.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -2244,6 +2236,10 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
             )?,
         )?;
     }
+    n.set(
+        "errorInfo",
+        Function::new(ctx.clone(), |e: Value<'js>| crate::muted::info(&e))?,
+    )?;
     n.set(
         "mutedText",
         Function::new(ctx.clone(), |e: Value<'js>| {

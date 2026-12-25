@@ -1733,12 +1733,15 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             chunks.join(" ")
         })?,
     )?;
-    // The chunk of a lazy global (eager: undeclared names ask it before any
-    // other native runs).
+    // The chunk of a lazy global, "" if an element or frame may have the name
+    // (`windowNamed` tells), else null (eager: undeclared names ask it before
+    // any other native runs).
+    let sh = s.clone();
     n.set(
         "lazyOf",
-        Function::new(ctx.clone(), |name: String| {
-            Nullable(crate::context::LAZY_GLOBALS.get(name.as_str()).copied())
+        Function::new(ctx.clone(), move |name: String| {
+            let chunk = crate::context::LAZY_GLOBALS.get(name.as_str()).copied();
+            Nullable(chunk.or_else(|| sh.may_name(&name).then_some("")))
         })?,
     )?;
     // Whether this document has the Chrome-shaped UA (`window.chrome`).
@@ -2830,6 +2833,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     def!("mutedText", |_sh, e: Value<'js>, thrown: bool| Nullable(
         crate::muted::text(&e, thrown)
     ));
+    def!("errorInfo", |_sh, e: Value<'js>| crate::muted::info(&e));
     def!("selectionText", |sh| sh
         .host
         .borrow_mut()
@@ -3237,34 +3241,57 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     ));
     def!("readyState", |sh| sh.ready_state.get().as_str());
     def!("currentScript", |sh| opt(sh.current_script.get()));
-    // Names `window` exposes for elements (HTML §7.2.2.3): every `id`, and
-    // `name` of embed/form/iframe/img/object; only valid identifiers (the
-    // ones scripts can use as bare globals).
-    def!("namedElements", |sh| sh.with_doc(|d| {
-        let ident = |v: &str| {
-            let mut c = v.chars();
-            c.next()
-                .is_some_and(|f| f.is_alphabetic() || f == '_' || f == '$')
-                && c.all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$')
-        };
-        let mut out: Vec<String> = Vec::new();
-        for n in d.descendants(NodeId::ROOT) {
-            let Some(e) = d.element(n) else { continue };
-            if let Some(id) = e.id().filter(|v| ident(v)) {
-                out.push(id.to_owned());
+    // What `name` is on `window` (HTML's named access): `[1, id]` for a frame
+    // of that name, `[0, ids…]` for the elements with it as their id, or as the
+    // `name` of an embed, form, iframe, img or object; else null.
+    def!("windowNamed", |sh, name: String| -> Nullable<Vec<u32>> {
+        if !sh.may_name(&name) {
+            return Nullable(None);
+        }
+        let version = sh.with_doc(|d| d.tree_version());
+        if let Some((v, n, ids)) = &*sh.last_named.borrow()
+            && *v == version
+            && *n == name
+        {
+            return Nullable(Some(ids.clone()));
+        }
+        let mut ids = vec![0];
+        let mut iframes = sh.frame_names.borrow().contains(&name);
+        sh.with_doc(|d| {
+            for n in d.descendants(NodeId::ROOT) {
+                let Some(e) = d.element(n) else { continue };
+                let by_name = e.namespace == Namespace::Html
+                    && matches!(
+                        e.name.as_str(),
+                        "embed" | "form" | "iframe" | "img" | "object"
+                    )
+                    && e.attr("name") == Some(&name);
+                if by_name || e.id() == Some(&name) {
+                    iframes |= by_name && e.is("iframe");
+                    ids.push(n.index() as u32);
+                }
             }
-            if e.namespace == Namespace::Html
-                && matches!(
-                    e.name.as_str(),
-                    "embed" | "form" | "iframe" | "img" | "object"
-                )
-                && let Some(name) = e.attr("name").filter(|v| ident(v))
-            {
-                out.push(name.to_owned());
+        });
+        // The frame of that name goes before elements. (One may have renamed
+        // itself; those in shadow trees do not count.)
+        if iframes {
+            let frames = sh.host.borrow_mut().frame_list();
+            let frame = sh.with_doc(|d| {
+                let mut frames = frames.into_iter().filter(|f| f.name == name);
+                frames.find(|f| d.root_node(f.element) == NodeId::ROOT)
+            });
+            if let Some(frame) = frame {
+                return Nullable(Some(vec![1, frame.element.index() as u32]));
             }
         }
-        out
-    }));
+        if ids.len() == 1 {
+            return Nullable(None);
+        }
+        if !iframes {
+            *sh.last_named.borrow_mut() = Some((version, name, ids.clone()));
+        }
+        Nullable(Some(ids))
+    });
     // `[sticky, transient]` user activation (`navigator.userActivation`).
     def!("activation", |sh| vec![
         sh.sticky_activation.get(),
@@ -4967,6 +4994,11 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     ));
     def!("frameList", |sh, ctx: Ctx<'js>| -> Result<Array<'js>> {
         let info = sh.host.borrow_mut().frame_list();
+        *sh.frame_names.borrow_mut() = info
+            .iter()
+            .filter(|f| !f.name.is_empty())
+            .map(|f| f.name.clone())
+            .collect();
         let own = sh.origin();
         let own = own.is_tuple().then(|| own.ascii_serialization());
         let out = Array::new(ctx.clone())?;

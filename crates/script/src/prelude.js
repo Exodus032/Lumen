@@ -900,19 +900,18 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
 
 // Uncaught errors → window `error` event → console.
 let reporting = false;
+// What an uncaught `e` tells, as V8 does it: errors are read without running
+// code of the page (a getter, `Error.prepareStackTrace`), other objects are
+// converted to strings. `shown`: the text for the console.
 function errorInfo(e) {
-  let text, file = '', line = 0, col = 0;
-  if (e instanceof Error || (e && typeof e === 'object' && 'stack' in e && 'message' in e)) {
-    text = `${e.name || 'Error'}: ${e.message}`;
-    const stack = String(e.stack || '');
-    for (const ln of stack.split('\n')) {
-      const m = /(?:\(|at )([^()\s]+):(\d+):(\d+)\)?\s*$/.exec(ln);
-      if (m && !m[1].startsWith('lumen:')) { file = m[1]; line = +m[2]; col = +m[3]; break; }
-    }
-  } else {
-    try { text = typeof e === 'string' ? e : (loadChunk('win'), I.inspect(e, 1, true)); } catch (_) { text = 'exception'; }
+  const i = N.errorInfo(e);
+  let text = i[0], file = i[1], shown = text;
+  if (text === undefined) {
+    try { text = `${e}`; } catch (_) { text = 'exception'; }
+    try { shown = (loadChunk('win'), I.inspect(e, 1, true)); } catch (_) { shown = text; }
   }
-  return { text, file, line, col };
+  if (i[2] && /<anonymous>$/.test(file)) file = N.docUrl(); // code without a name
+  return { text, shown, file, line: i[2], col: i[3], stack: stackTail(i[4]) };
 }
 function report(e, muted) {
   // Only the console gets the details of a muted error, and nothing here may
@@ -936,13 +935,12 @@ function report(e, muted) {
   }
   if (handled) return;
   if (hidden !== null) N.consoleError('Uncaught ' + hidden, '', 0);
-  else N.consoleError('Uncaught ' + info.text + stackTail(e), info.file, info.line);
+  else N.consoleError('Uncaught ' + info.shown + info.stack, info.file, info.line);
 }
-// The first frames of `e.stack`, as the console shows them under the
-// message (Chrome does too); empty without a stack.
-function stackTail(e) {
-  const s = e && typeof e === 'object' && typeof e.stack === 'string' ? e.stack : '';
-  const frames = s.split('\n').filter(l => /^\s*at /.test(l)).slice(0, 6);
+// The first of an error's frames, as the console shows them under the
+// message (Chrome does too).
+function stackTail(stack) {
+  const frames = stack.split('\n').filter(l => /^\s*at /.test(l)).slice(0, 6);
   return frames.length ? '\n' + frames.join('\n') : '';
 }
 I.report = report;
@@ -954,7 +952,7 @@ I.reportRejection = (promise, reason) => {
   ev[EV].trusted = true;
   if (dispatch(G, ev)) {
     const info = errorInfo(reason);
-    N.consoleError('Uncaught (in promise) ' + info.text + stackTail(reason), info.file, info.line);
+    N.consoleError('Uncaught (in promise) ' + info.shown + info.stack, info.file, info.line);
   }
 };
 
@@ -1358,7 +1356,7 @@ defineProps(Document.prototype, Object.assign({
   // A loaded frame document gets a script-created parser (`wc` chunk).
   write(...parts) {
     const s = parts.join(''), r = N.write(s);
-    if (r === 4) { epoch++; sweepDirty = true; if (/\b(id|name)\s*=/i.test(s)) I.syncNamedElements(); }
+    if (r === 4) { epoch++; sweepDirty = true; }
     else if (r > 1 && this === document) { loadChunk('wc'); I.docWrite(s, r === 3); } else if (!r) N.consoleWarn('document.write() after the document finished parsing is ignored.');
   },
   writeln(...parts) { this.write(parts.join('') + '\n'); },
@@ -1410,9 +1408,7 @@ Object.defineProperty(document, 'location', { get() { return G.location; }, set(
 // Document named properties (HTML §3.1.6): `document.someFormName`
 // resolves to the element when nothing else has the name. A proxy at the
 // end of the lookup chain, so own and prototype properties win and only
-// misses pay for the lookup. (Window named access uses accessors instead:
-// a proxy in the global object's chain would turn undeclared identifiers
-// into `undefined` instead of ReferenceErrors in QuickJS.)
+// misses pay for the lookup.
 const namedLookup = k => typeof k === 'string' && k !== '' && k !== 'then' && !/^(?:__|Symbol\()/.test(k);
 // An element of `tags` (in that preference) whose `attr` is `k`; scans
 // only those tags (few forms/frames/images per page).
@@ -1441,10 +1437,6 @@ I.edit = (command, data, caret) => { loadChunk('editing'); return I.editCommand(
 // Fonts of `@font-face` rules arrived (the `dom` chunk tells `document.fonts`).
 I.fontsChanged = () => {};
 I.print = () => { loadChunk('win'); I.printNow(); };
-// Window named properties: an accessor on the global per element name
-// (defined before each classic script runs and at DOMContentLoaded), never
-// shadowing a real global; assigning replaces it like a declared global.
-const namedDefined = new Set();
 // Child frames are the window's indexed properties (`window[0]`; Chrome's
 // `frames === window`), synced when scripts start and on `frames`/`length`.
 let frameIdx = 0;
@@ -1452,33 +1444,24 @@ let frameIdx = 0;
 // may differ from the element's `name`).
 const frameWin = f => f ? (loadChunk('wc'), I.frameWindowById(f.element)) : undefined;
 const syncFrames = () => {
+  if (!frameIdx && !N.frameList().length) return 0;
   const list = I.docFrames(), n = list.length;
   for (let i = frameIdx; i < n; i++) Object.defineProperty(G, i, { get() { return frameWin(I.docFrames()[i]); }, enumerable: true, configurable: true });
   for (let i = n; i < frameIdx; i++) delete G[i];
-  for (const { name: k } of list) {
-    if (!k || k in G) continue;
-    namedDefined.add(k);
-    Object.defineProperty(G, k, { get() { return frameWin(I.docFrames().find(e => e.name === k)); }, set(v) { Object.defineProperty(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
-  }
   return frameIdx = n;
 };
+// Window named properties (HTML §7.2.2.3): the frame, the element or the
+// elements called `k` now, found below `Window.prototype`.
 const windowNamed = I.windowNamed = k => {
-  const id = N.byIdIn(0, k), el = id != null ? wrap(id) : namedIn(['embed', 'form', 'iframe', 'img', 'object'], 'name', k);
-  if (el && el.localName === 'iframe' && el.getAttribute('name') === k) return el.contentWindow || el;
-  return el || undefined;
+  const found = typeof k === 'string' && k !== '' ? N.windowNamed(k) : null;
+  if (found === null) return undefined;
+  if (found[0]) return frameWin({ element: found[1] });
+  if (found.length > 2) return liveElements(() => (N.windowNamed(k) || []).slice(1));
+  const el = wrap(found[1]);
+  // (A frame that is not listed yet.)
+  return el.localName === 'iframe' && el.getAttribute('name') === k && el.contentWindow || el;
 };
-I.syncNamedElements = () => {
-  if (frameIdx || N.frameList().length) syncFrames();
-  for (const k of N.namedElements()) {
-    if (namedDefined.has(k) || k in G) continue;
-    namedDefined.add(k);
-    Object.defineProperty(G, k, {
-      configurable: true,
-      get() { return windowNamed(k); },
-      set(v) { Object.defineProperty(G, k, { value: v, writable: true, enumerable: true, configurable: true }); },
-    });
-  }
-};
+I.syncFrames = syncFrames;
 Object.setPrototypeOf(document, N.markLink(new Proxy(HTMLDocument.prototype, {
   get(t, k, r) { if (namedLookup(k) && !(k in t)) { const el = docNamed(k); if (el) return el; } return readFrom(t, k, r); },
   has(t, k) { return hasMember(t, k) || (namedLookup(k) && !!docNamed(k)); },
@@ -1578,7 +1561,7 @@ const frameHidden = () => N.frameIsFrame() && N.fromParent('frameShown') === fal
 getters(G, {
   window() { return G; },
   self: [function () { return G; }, function () {}],
-  frames() { I.syncNamedElements(); syncFrames(); return G; },
+  frames() { syncFrames(); return G; },
   // (A removed frame has neither, and is closed.)
   top() { if (!N.frameIsFrame()) return G; if (frameGone()) return null; loadChunk('wc'); return I.topWindow(); },
   parent() { if (!N.frameIsFrame()) return G; if (frameGone()) return null; loadChunk('wc'); return I.parentWindow(); },
@@ -1874,31 +1857,33 @@ function defineChunk(name) {
   const properties = new Proxy(Object.create(lower, { [Symbol.toStringTag]: { value: 'WindowProperties', configurable: true } }),
     new Proxy({ __proto__: null }, { get(t, k) { loadChunk('win'); return I.windowProperties[k]; } }));
   const lazyOf = N.lazyOf;
+  // (null: neither the name of a lazy global nor maybe of an element.)
   const lazy = k => typeof k === 'string' ? lazyOf(k) : null;
-  // (Lookups that go on skip the named properties: those of the window are
-  // its own, `syncNamedElements`.)
   Object.setPrototypeOf(Window.prototype, N.markLink(new Proxy(properties, {
     // Also after the chunk loaded: other window-like objects (another
     // realm's stand-ins for this window, `e.source` of a frame's message)
     // inherit from `Window.prototype` and read the window's globals here.
     get(t, k, r) {
       const chunk = lazy(k);
-      if (!chunk) return readFrom(lower, k, r);
-      loadChunk(chunk);
-      // If the page deleted the global since (Discord removes
-      // `sessionStorage`), it is gone like in Chrome.
-      const d = Object.getOwnPropertyDescriptor(G, k);
-      if (!d) return undefined;
-      return d.get ? d.get.call(G) : d.value;
+      if (chunk) {
+        loadChunk(chunk);
+        // If the page deleted the global since (Discord removes
+        // `sessionStorage`), it is gone like in Chrome.
+        const d = Object.getOwnPropertyDescriptor(G, k);
+        if (d) return d.get ? d.get.call(G) : d.value;
+      }
+      return (chunk === null || hasMember(lower, k) ? undefined : windowNamed(k)) ?? readFrom(lower, k, r);
     },
     // Not replaceable: `location = url` navigates, also as the first use.
     set(t, k, v, r) {
       if (k === 'location') loadChunk('win');
       return writeTo(k === 'location' ? G : lower, k, v, r);
     },
-    has(t, k) {
+    // `assign`: strict code assigns to the name; V8 then does not count the
+    // elements (the engine's `js_is_assignable_global`).
+    has(t, k, assign) {
       const chunk = lazy(k);
-      return (chunk && (!(chunk in loaded) || hasOwn(G, k))) || hasMember(lower, k);
+      return (chunk && (!(chunk in loaded) || hasOwn(G, k))) || hasMember(lower, k) || (chunk !== null && assign !== true && windowNamed(k) !== undefined);
     },
   })));
   // The prototypes of a global object's chain stay as they are.

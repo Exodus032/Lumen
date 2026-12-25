@@ -363,7 +363,7 @@ impl TreeSink for DomSink {
     fn add_attrs_if_missing(&self, target: &Handle, attrs: Vec<html5ever::Attribute>) {
         let Handle::Node(id, _) = *target else { return };
         let mut doc = self.doc.borrow_mut();
-        let Some(elem) = doc.node_mut(id).as_element_mut() else {
+        let Some(elem) = doc.element(id) else {
             return;
         };
         let known: HashSet<&str> = elem.attrs.iter().map(|a| a.name.as_str()).collect();
@@ -372,7 +372,10 @@ impl TreeSink for DomSink {
             .map(convert_attr)
             .filter(|a| !known.contains(a.name.as_str()))
             .collect();
-        elem.attrs.extend(missing);
+        doc.note_names(&missing);
+        if let Some(elem) = doc.node_mut(id).as_element_mut() {
+            elem.attrs.extend(missing);
+        }
     }
 
     fn remove_from_parent(&self, target: &Handle) {

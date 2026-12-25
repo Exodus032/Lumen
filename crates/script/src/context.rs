@@ -19,7 +19,7 @@ use rquickjs::function::{Constructor, IntoArgs, Rest, This};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{
-    Array, Coerced, Context, Ctx, FromJs, Function, Module, Object, Persistent, Runtime, Value,
+    Array, Context, Ctx, FromJs, Function, Module, Object, Persistent, Runtime, Value,
 };
 
 use crate::ScriptLimits;
@@ -305,7 +305,7 @@ impl JsContext {
                 Ok(p) => Some(p),
                 Err(e) => {
                     let msg = match e {
-                        rquickjs::Error::Exception => describe(&ctx.catch()),
+                        rquickjs::Error::Exception => crate::muted::describe(&ctx.catch()),
                         other => other.to_string(),
                     };
                     shared.console(
@@ -416,7 +416,7 @@ impl JsContext {
                 let secs = self.entry_secs.get() as f64;
                 // Where it was interrupted: the looping script's frames.
                 let stack = crate::muted::text(&v, muted)
-                    .or_else(|| v.as_object()?.get::<_, String>("stack").ok())
+                    .or_else(|| Some(crate::muted::describe(&v) + &crate::muted::frames(&v)?))
                     .map(|st| {
                         let lines: Vec<&str> = st.lines().take(6).collect();
                         format!("\n{}", lines.join("\n"))
@@ -437,7 +437,7 @@ impl JsContext {
             let _ = ctx.catch();
             s.console(
                 ConsoleLevel::Error,
-                &format!("Uncaught {}", describe(&v)),
+                &format!("Uncaught {}", crate::muted::describe(&v)),
                 None,
             );
         }
@@ -498,8 +498,7 @@ impl JsContext {
 
     fn eval_classic_inner(&self, source: &str, file: String, strip: Option<u64>) {
         self.run_with(self.shared.limits.script_timeout, |ctx, i| {
-            // Elements parsed so far become `window` named properties.
-            self.call::<_, ()>(ctx, i, "syncNamedElements", ());
+            self.call::<_, ()>(ctx, i, "syncFrames", ());
             let result = if let Some(digest) = strip {
                 eval_stripped(ctx, source, &file, digest).map(drop)
             } else {
@@ -1088,16 +1087,6 @@ const EVENT_BUDGET: std::time::Duration = std::time::Duration::from_millis(5);
 const TURN_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Best-effort text of a thrown value.
-fn describe(v: &Value<'_>) -> String {
-    if let Some(text) = crate::muted::text(v, false) {
-        return text;
-    }
-    if let Some(e) = v.as_exception() {
-        return e.message().unwrap_or_else(|| "error".to_owned());
-    }
-    Coerced::<String>::from_js(v.ctx(), v.clone()).map_or_else(|_| "exception".to_owned(), |c| c.0)
-}
-
 fn mouse_button(b: MouseButton) -> u8 {
     match b {
         MouseButton::Left => 0,
@@ -1342,10 +1331,7 @@ impl ScriptContext for JsContext {
                 Err(e) => {
                     let msg = if matches!(e, rquickjs::Error::Exception) {
                         let v = ctx.catch();
-                        let m = v
-                            .as_object()
-                            .and_then(|o| o.get::<_, String>("message").ok())
-                            .unwrap_or_else(|| describe(&v));
+                        let m = crate::muted::message(&v);
                         self.report_value(ctx, i, v, false);
                         m
                     } else {
@@ -1525,16 +1511,15 @@ impl ScriptContext for JsContext {
                 s.mark_nav_timing(0);
                 s.ready_state
                     .set(s.ready_state.get().max(ReadyState::Interactive));
-                // The whole document is parsed: inline handlers may name
-                // elements after the last script.
-                self.run(|ctx, i| self.call::<_, ()>(ctx, i, "syncNamedElements", ()));
+                // The frames after the last script.
+                self.run(|ctx, i| self.call::<_, ()>(ctx, i, "syncFrames", ()));
             }
             (EventTarget::Window, "load") => {
                 s.mark_nav_timing(2);
                 s.ready_state.set(ReadyState::Complete);
                 // A page without scripts gets its context late (for a media
                 // element): `DOMContentLoaded` was before that.
-                self.run(|ctx, i| self.call::<_, ()>(ctx, i, "syncNamedElements", ()));
+                self.run(|ctx, i| self.call::<_, ()>(ctx, i, "syncFrames", ()));
             }
             _ => {}
         }
@@ -1976,7 +1961,7 @@ impl ScriptContext for JsContext {
         self.shared.ready_state.set(ReadyState::Complete);
         // No script ran while the page loaded: its inline handlers may name
         // elements all the same.
-        self.run(|ctx, i| self.call::<_, ()>(ctx, i, "syncNamedElements", ()));
+        self.run(|ctx, i| self.call::<_, ()>(ctx, i, "syncFrames", ()));
     }
 
     fn child_realms(&mut self) -> Option<Rc<dyn ChildRealms>> {

@@ -5583,8 +5583,6 @@ I.compileHandler = (t, elId, type, src) => {
   const params = t === G && type === 'error' ? 'event, source, lineno, colno, error' : 'event';
   try {
     if (!N.cspHandler(src)) return null;
-    // (It may run while the page loads, and name what was parsed since.)
-    if (I.document.readyState !== 'complete') I.syncNamedElements();
     N.evalPass();
     const make = (I.trustedFunction || I.NativeFunction)('document', 'form', 'element', `with (document) { with (form || {}) { with (element) { return function on${type}(${params}) {\n${src}\n}; } } }`);
     return make.call(t, I.document, form, el);
@@ -7057,6 +7055,10 @@ const UA = N.userAgent();
     __proto__: null,
     get(t, k, r) { return (has(t, k) ? undefined : named(k)) ?? get(t, k, r); },
     has(t, k) { return has(t, k) || named(k) !== undefined; },
+    getOwnPropertyDescriptor(t, k) {
+      const value = has(t, k) ? undefined : named(k);
+      return value === undefined ? gopd(t, k) : { value, writable: true, enumerable: false, configurable: true };
+    },
     defineProperty: no, deleteProperty: no, preventExtensions: no,
     setPrototypeOf(t, v) { return v === EventTarget.prototype; },
   };
@@ -9472,7 +9474,6 @@ function docBlock(s) {
 }
 function docFinish() {
   N.docFinish(1);
-  if (I.syncNamedElements) I.syncNamedElements();
   I.dispatchTrusted(0, 'readystatechange', false, false, 'plain');
   I.dispatchTrusted(0, 'DOMContentLoaded', true, false, 'plain');
   N.docFinish(2);
@@ -14154,7 +14155,7 @@ function registerProcessor(name, ctor) {
   }
   processors.set(name, { ctor, params });
 }
-const errorText = e => (e && typeof e === 'object' && 'message' in e) ? `${e.name || 'Error'}: ${e.message}` : String(e);
+const errorText = e => W.errorInfo(e)[0] ?? String(e);
 const EMPTY = new ArrayBuffer(0);
 // One processor call: `buf` holds the input channel counts, the count of
 // outputs without `outputChannelCount`, the inputs' samples and each
