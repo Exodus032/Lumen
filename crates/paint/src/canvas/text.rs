@@ -327,7 +327,8 @@ impl Line {
         let mut ink: Option<[f32; 4]> = None;
         let mut pen = 0.0;
         // Letters come again: their boxes, up to so many.
-        let mut seen: [Option<(FontKey, u16, Option<[f32; 4]>)>; 24] = [None; 24];
+        type Seen = Option<(FontKey, u16, Option<[f32; 4]>)>;
+        let mut seen: [Seen; 24] = [None; 24];
         for g in &self.glyphs {
             let slot = &mut seen[usize::from(g.glyph_id) % 24];
             let bounds = match slot {

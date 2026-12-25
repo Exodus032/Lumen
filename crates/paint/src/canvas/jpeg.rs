@@ -205,8 +205,7 @@ pub(super) fn encode(rgba: &[u8], w: usize, h: usize, quality: f32) -> Option<Ve
                 let (dx, dy) = (part % step * 8, part / step * 8);
                 write(0, &|x, y| planes[0][(dy + y) * side + dx + x]);
             }
-            for plane in 1..3 {
-                let p = &planes[plane];
+            for (plane, p) in planes.iter().enumerate().skip(1) {
                 if step == 1 {
                     write(plane, &|x, y| p[y * side + x]);
                 } else {

@@ -1660,7 +1660,7 @@ pub fn call<'js>(
             undef(js)
         }
         op::CLEAR_DEPTH => {
-            ctx.state.clear_depth = (n(0) as f32).max(0.0).min(1.0);
+            ctx.state.clear_depth = unit(n(0));
             undef(js)
         }
         op::CLEAR_STENCIL => {
@@ -1693,7 +1693,7 @@ pub fn call<'js>(
             if n(0) > n(1) {
                 ctx.set_error(g::INVALID_OPERATION);
             } else {
-                ctx.state.depth_range = [0, 1].map(|i| (n(i) as f32).max(0.0).min(1.0));
+                ctx.state.depth_range = [0, 1].map(|i| unit(n(i)));
             }
             undef(js)
         }
@@ -4258,4 +4258,10 @@ fn get_parameter<'js>(js: &Ctx<'js>, ctx: &mut GlContext, pname: u32) -> Result<
         }
     };
     Ok(num(js, v))
+}
+
+/// A depth between 0 and 1 (NaN is 0).
+fn unit(depth: f64) -> f32 {
+    let depth = depth as f32;
+    if depth > 0.0 { depth.min(1.0) } else { 0.0 }
 }

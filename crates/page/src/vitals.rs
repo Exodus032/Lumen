@@ -87,7 +87,8 @@ impl Vitals {
         out: &mut Vec<Vital>,
     ) {
         // (Union of the text of a block, or an image's box; natural size.)
-        let mut found: Vec<(NodeId, Rect, f32, Option<(u32, u32)>)> = Vec::new();
+        type Found = (NodeId, Rect, f32, Option<(u32, u32)>);
+        let mut found: Vec<Found> = Vec::new();
         let mut index: HashMap<NodeId, usize> = HashMap::new();
         let mut stack: Vec<(FragmentId, Option<NodeId>)> =
             tree.root.into_iter().map(|r| (r, None)).collect();
