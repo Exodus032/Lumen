@@ -66,15 +66,51 @@ const CASES: &[(&str, &str, &str)] = &[
         "red",
     ),
     ("cross-origin", "load(B + '/i')", "SecurityError"),
-    ("cross-origin, attached", "load(B + '/i?2', null, true)", "SecurityError"),
-    ("allowed but not asked", "load(B + '/i?cors=*')", "SecurityError"),
-    ("anonymous, allowed", "load(B + '/i?cors=*', 'anonymous')", "red"),
-    ("anonymous, attached", "load(B + '/i?cors=*&3', '', true)", "red"),
-    ("anonymous, own origin allowed", "load(B + '/i?cors=origin', 'x')", "red"),
-    ("anonymous, not allowed", "load(B + '/i?4', 'anonymous')", "error event"),
-    ("anonymous, another origin allowed", "load(B + '/i?cors=http://x.test', 'anonymous')", "error event"),
-    ("credentials, *", "load(B + '/i?cors=*&5', 'use-credentials')", "error event"),
-    ("credentials, allowed", "load(B + '/i?cors=creds', 'use-credentials')", "red"),
+    (
+        "cross-origin, attached",
+        "load(B + '/i?2', null, true)",
+        "SecurityError",
+    ),
+    (
+        "allowed but not asked",
+        "load(B + '/i?cors=*')",
+        "SecurityError",
+    ),
+    (
+        "anonymous, allowed",
+        "load(B + '/i?cors=*', 'anonymous')",
+        "red",
+    ),
+    (
+        "anonymous, attached",
+        "load(B + '/i?cors=*&3', '', true)",
+        "red",
+    ),
+    (
+        "anonymous, own origin allowed",
+        "load(B + '/i?cors=origin', 'x')",
+        "red",
+    ),
+    (
+        "anonymous, not allowed",
+        "load(B + '/i?4', 'anonymous')",
+        "error event",
+    ),
+    (
+        "anonymous, another origin allowed",
+        "load(B + '/i?cors=http://x.test', 'anonymous')",
+        "error event",
+    ),
+    (
+        "credentials, *",
+        "load(B + '/i?cors=*&5', 'use-credentials')",
+        "error event",
+    ),
+    (
+        "credentials, allowed",
+        "load(B + '/i?cors=creds', 'use-credentials')",
+        "red",
+    ),
     (
         "same URL without CORS first",
         "load(B + '/i?cors=*&6', null, true).then(() => load(B + '/i?cors=*&6', 'anonymous', true))",
@@ -95,19 +131,39 @@ const CASES: &[(&str, &str, &str)] = &[
         "load(B + '/i?cors=*&9', null, true).then(i => new Promise(r => { i.onload = () => r(i); i.crossOrigin = 'anonymous'; }))",
         "red",
     ),
-    ("redirect to the other origin", "load(to(B + '/i'))", "SecurityError"),
-    ("redirect back home", "load(B + to(A + '/i'))", "SecurityError"),
-    ("redirect away and back", "load(to(B + to(A + '/i')))", "SecurityError"),
+    (
+        "redirect to the other origin",
+        "load(to(B + '/i'))",
+        "SecurityError",
+    ),
+    (
+        "redirect back home",
+        "load(B + to(A + '/i'))",
+        "SecurityError",
+    ),
+    (
+        "redirect away and back",
+        "load(to(B + to(A + '/i')))",
+        "SecurityError",
+    ),
     ("SVG", "load('/s')", "red"),
     ("SVG, cross-origin", "load(B + '/s')", "SecurityError"),
     ("SVG with foreignObject", "load('/f')", "SecurityError"),
-    ("ImageBitmap", "load(B + '/i').then(i => createImageBitmap(i))", "SecurityError"),
+    (
+        "ImageBitmap",
+        "load(B + '/i').then(i => createImageBitmap(i))",
+        "SecurityError",
+    ),
     (
         "ImageBitmap, resized",
         "load(B + '/i').then(i => createImageBitmap(i, { resizeWidth: 4, resizeHeight: 4 }))",
         "SecurityError",
     ),
-    ("ImageBitmap, clean", "load('/i').then(i => createImageBitmap(i))", "red"),
+    (
+        "ImageBitmap, clean",
+        "load('/i').then(i => createImageBitmap(i))",
+        "red",
+    ),
     ("in a frame of the same origin", "framed(false)", "red"),
     ("in a sandboxed frame", "framed(true)", "SecurityError"),
 ];
@@ -238,10 +294,8 @@ fn only_readable_images_leave_a_canvas_readable() {
         prefs: Arc::default(),
     };
     let (sink, events) = std::sync::mpsc::channel();
-    let tx = lumen_page::PageSpawner::new(services).spawn(
-        TabId(1),
-        Arc::new(lumen_common::fakes::ChannelSink(sink)),
-    );
+    let tx = lumen_page::PageSpawner::new(services)
+        .spawn(TabId(1), Arc::new(lumen_common::fakes::ChannelSink(sink)));
     tx.send(EngineCommand::Resize {
         viewport: Size::new(800.0, 600.0),
         scale: 1.0,

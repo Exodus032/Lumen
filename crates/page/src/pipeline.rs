@@ -543,6 +543,9 @@ impl Engine {
         let Some(parent) = &self.frame_parent else {
             return false;
         };
+        if response.as_ref().is_ok_and(no_document) {
+            return false;
+        }
         let shares = parent.scripted
             && match response {
                 Ok(r)
@@ -613,6 +616,17 @@ impl Engine {
         if let Err(why) = framing::check(&response.headers, &response.url, &self.frame_ancestors) {
             self.console_error(why.clone());
             self.fail(url, Error::Blocked(why), initiator);
+            return;
+        }
+        // No document: the current one stays (the load ends as if stopped).
+        if no_document(&response) {
+            self.loading = None;
+            self.awaiting_images = false;
+            self.frames_deadline = None;
+            self.emit(EngineEvent::LoadFailed {
+                url,
+                error: Error::Cancelled,
+            });
             return;
         }
         // Nothing to show but the status.
@@ -1488,6 +1502,11 @@ pub(crate) fn decl_link(decl: &SheetDecl) -> Option<u64> {
         }
         SheetDecl::Inline { .. } => None,
     }
+}
+
+/// "No Content" and "Reset Content" answer a navigation without a document.
+fn no_document(response: &Response) -> bool {
+    matches!(response.status, 204 | 205)
 }
 
 #[cfg(test)]

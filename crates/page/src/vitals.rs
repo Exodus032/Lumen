@@ -66,7 +66,8 @@ impl Vitals {
     ) -> Vec<Vital> {
         let mut out = Vec::new();
         if (self.settled && !self.shifts && !self.elements)
-            || self.epoch.replace(epoch) == Some(epoch) {
+            || self.epoch.replace(epoch) == Some(epoch)
+        {
             return out;
         }
         let view = Rect::new(scroll.x, scroll.y, viewport.width, viewport.height);

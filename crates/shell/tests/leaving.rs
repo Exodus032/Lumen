@@ -122,7 +122,7 @@ impl Fetcher for Web {
         walk.check_response(&headers)?;
         Ok(Response {
             url: url.clone(),
-            status: 200,
+            status: if url.path() == "/nothing" { 204 } else { 200 },
             headers,
             body: body.into_bytes(),
             tainting: walk.tainting,
@@ -1062,4 +1062,31 @@ fn a_sandboxed_frame_opens_programs_with_a_token_only() {
         }
         assert_eq!(tab.eval("document.title"), "T");
     }
+}
+
+#[test]
+fn an_answer_without_content_leaves_the_page_alone() {
+    let web = Arc::new(Web::default());
+    let frame = page(A, &[("n", "F")]);
+    let mut tab = Tab::open(
+        &web,
+        &page(A, &[("n", "T"), ("x", "window.kept = 1"), ("f", &frame)]),
+    );
+    let state = "[history.length, location.pathname, window.kept, document.title, frames[0].document.title].join(' ')";
+    let before = tab.eval(state);
+    assert!(before.ends_with("/p 1 T F"), "{before}");
+    tab.eval("location.href = '/nothing'; 0");
+    tab.until(|e| matches!(e, EngineEvent::LoadFailed { .. }));
+    assert_eq!(tab.eval(state), before);
+    tab.eval("frames[0].location.href = '/nothing'; 0");
+    tab.settle();
+    assert_eq!(tab.eval(state), before);
+    let asked = web
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.contains("/nothing"))
+        .count();
+    assert_eq!(asked, 2);
 }

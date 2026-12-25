@@ -6,8 +6,7 @@ fn firefox_cookies_survive_the_funnel() {
     else {
         return;
     };
-    let x =
-        lumen_import::source::extract(&profile, &[lumen_import::source::Kind::Cookies]);
+    let x = lumen_import::source::extract(&profile, &[lumen_import::source::Kind::Cookies]);
     println!("extracted {}", x.cookies.len());
     let cookies: Vec<lumen_net::CookieIn> = x
         .cookies

@@ -94,7 +94,13 @@ fn offsets_ignore_transforms_and_scrolling() {
         ("o('f')", "400,30,50,9,50,9,"),
     ];
     check(&page, &fixed);
-    check(&page, &[("o('st')", "5,5,20,10,20,10,p"), ("o('td').split(',')[6]", "tb")]);
+    check(
+        &page,
+        &[
+            ("o('st')", "5,5,20,10,20,10,p"),
+            ("o('td').split(',')[6]", "tb"),
+        ],
+    );
     page.eval("document.getElementById('p').scrollTop = 60; scrollTo(0, 50); 0");
     check(&page, &fixed);
     // Stuck inside the scroller's padding.
@@ -116,7 +122,10 @@ fn sticky_children_of_a_scroller_stay() {
               - s.getBoundingClientRect().y).join()";
     check(
         &page,
-        &["0", "30", "200", "9999"].map(|y| at.replace('Y', y)).each_ref().map(|c| (c.as_str(), "12,102")),
+        &["0", "30", "200", "9999"]
+            .map(|y| at.replace('Y', y))
+            .each_ref()
+            .map(|c| (c.as_str(), "12,102")),
     );
     page.close();
 }
@@ -143,22 +152,106 @@ fn svg_shapes_have_boxes_and_matrices() {
     );
     // (id, getBBox, getBoundingClientRect, getCTM, getScreenCTM)
     let shapes = [
-        ("s1", "-4,-4,103,54.24", "20,20,214,114", "2,0,0,2,0,0", "2,0,0,2,27,27"),
+        (
+            "s1",
+            "-4,-4,103,54.24",
+            "20,20,214,114",
+            "2,0,0,2,0,0",
+            "2,0,0,2,27,27",
+        ),
         ("d1", "0,0,5,5", "0,0,0,0", "2,0,0,2,0,0", "2,0,0,2,27,27"),
-        ("g", "-2.83,0,47.83,15", "41.34,37,95.66,30", "2,0,0,2,20,10", "2,0,0,2,47,37"),
-        ("c", "35,5,10,10", "117,47,20,20", "2,0,0,2,20,10", "2,0,0,2,47,37"),
-        ("r2", "1,1,6,2", "41.34,42.66,22.63,22.63", "2.83,2.83,-2.83,2.83,20,10", "2.83,2.83,-2.83,2.83,47,37"),
-        ("p1", "10,34.23,30,11.55", "47,95.45,60,23.09", "2,0,0,2,0,0", "2,0,0,2,27,27"),
-        ("p2", "58.21,40,11.79,10.24", "143.42,107,23.58,20.48", "2,0,0,2,0,0", "2,0,0,2,27,27"),
-        ("p3", "80,1,19,19", "187,29,38,38", "2,0,0,2,0,0", "2,0,0,2,27,27"),
-        ("csst", "0,0,10,4", "29,33,8,20", "0,2,-2,0,10,6", "0,2,-2,0,37,33"),
+        (
+            "g",
+            "-2.83,0,47.83,15",
+            "41.34,37,95.66,30",
+            "2,0,0,2,20,10",
+            "2,0,0,2,47,37",
+        ),
+        (
+            "c",
+            "35,5,10,10",
+            "117,47,20,20",
+            "2,0,0,2,20,10",
+            "2,0,0,2,47,37",
+        ),
+        (
+            "r2",
+            "1,1,6,2",
+            "41.34,42.66,22.63,22.63",
+            "2.83,2.83,-2.83,2.83,20,10",
+            "2.83,2.83,-2.83,2.83,47,37",
+        ),
+        (
+            "p1",
+            "10,34.23,30,11.55",
+            "47,95.45,60,23.09",
+            "2,0,0,2,0,0",
+            "2,0,0,2,27,27",
+        ),
+        (
+            "p2",
+            "58.21,40,11.79,10.24",
+            "143.42,107,23.58,20.48",
+            "2,0,0,2,0,0",
+            "2,0,0,2,27,27",
+        ),
+        (
+            "p3",
+            "80,1,19,19",
+            "187,29,38,38",
+            "2,0,0,2,0,0",
+            "2,0,0,2,27,27",
+        ),
+        (
+            "csst",
+            "0,0,10,4",
+            "29,33,8,20",
+            "0,2,-2,0,10,6",
+            "0,2,-2,0,37,33",
+        ),
         ("hid", "0,0,0,0", "0,0,0,0", "2,0,0,2,0,0", "2,0,0,2,27,27"),
-        ("cr", "-4,-4,18,18", "19,19,36,36", "2,0,0,2,0,0", "2,0,0,2,27,27"),
-        ("u", "30,30,5,5", "87,87,10,10", "2,0,0,2,0,0", "2,0,0,2,27,27"),
-        ("q", "10,10,50,16", "30,84,150,48", "3,0,0,3,0,-100", "3,0,0,3,0,54"),
-        ("n", "1,1,2,2", "111,90,12,12", "6,0,0,6,105,-70", "6,0,0,6,105,84"),
-        ("nr", "1,1,2,2", "111,90,12,12", "2,0,0,2,35,10", "6,0,0,6,105,84"),
-        ("r3", "10,10,5,5", "520,320,10,10", "1,0,0,1,0,0", "2,0,0,2,500,300"),
+        (
+            "cr",
+            "-4,-4,18,18",
+            "19,19,36,36",
+            "2,0,0,2,0,0",
+            "2,0,0,2,27,27",
+        ),
+        (
+            "u",
+            "30,30,5,5",
+            "87,87,10,10",
+            "2,0,0,2,0,0",
+            "2,0,0,2,27,27",
+        ),
+        (
+            "q",
+            "10,10,50,16",
+            "30,84,150,48",
+            "3,0,0,3,0,-100",
+            "3,0,0,3,0,54",
+        ),
+        (
+            "n",
+            "1,1,2,2",
+            "111,90,12,12",
+            "6,0,0,6,105,-70",
+            "6,0,0,6,105,84",
+        ),
+        (
+            "nr",
+            "1,1,2,2",
+            "111,90,12,12",
+            "2,0,0,2,35,10",
+            "6,0,0,6,105,84",
+        ),
+        (
+            "r3",
+            "10,10,5,5",
+            "520,320,10,10",
+            "1,0,0,1,0,0",
+            "2,0,0,2,500,300",
+        ),
     ];
     for (id, bbox, rect, ctm, screen) in shapes {
         let got = page.eval(&format!(
@@ -171,16 +264,28 @@ fn svg_shapes_have_boxes_and_matrices() {
         &page,
         &[
             ("n(e('p2').getTotalLength()).toFixed(1)", "36.8"),
-            ("p = e('p1').getPointAtLength(7); [n(p.x), n(p.y)].join()", "14.4,34.7"),
+            (
+                "p = e('p1').getPointAtLength(7); [n(p.x), n(p.y)].join()",
+                "14.4,34.7",
+            ),
             (
                 "p = e('s1').createSVGPoint(); p.x = 100; p.y = 80; \
                  p = p.matrixTransform(e('g2').getScreenCTM().inverse()); [n(p.x), n(p.y)].join()",
                 "16.97,-1.77",
             ),
-            ("p = {x: 5, y: 5}; [e('r').isPointInFill(p), e('c').isPointInFill(p)].join()", "true,false"),
+            (
+                "p = {x: 5, y: 5}; [e('r').isPointInFill(p), e('c').isPointInFill(p)].join()",
+                "true,false",
+            ),
             // Middle-anchored text around x = 100, 20 px Arial.
-            ("b = e('t').getBBox(); [n(b.x + b.width / 2), b.y, b.height].join()", "100,32,22"),
-            ("[e('t').getNumberOfChars(), e('t').getCharNumAtPosition({x: 100, y: 50})].join()", "9,4"),
+            (
+                "b = e('t').getBBox(); [n(b.x + b.width / 2), b.y, b.height].join()",
+                "100,32,22",
+            ),
+            (
+                "[e('t').getNumberOfChars(), e('t').getCharNumAtPosition({x: 100, y: 50})].join()",
+                "9,4",
+            ),
         ],
     );
     page.close();
@@ -199,20 +304,32 @@ fn svg_transform_lists_write_the_attribute() {
         &page,
         &[
             ("g.getAttribute('transform')", "translate(3 4)"),
-            ("l.getItem(0).setTranslate(5, 6); g.getAttribute('transform')", "translate(5 6)"),
-            ("t.matrix.e = 7; g.getAttribute('transform')", "matrix(1 0 0 1 7 6)"),
+            (
+                "l.getItem(0).setTranslate(5, 6); g.getAttribute('transform')",
+                "translate(5 6)",
+            ),
+            (
+                "t.matrix.e = 7; g.getAttribute('transform')",
+                "matrix(1 0 0 1 7 6)",
+            ),
             // The list takes a copy of an item it (or another list) has.
             (
                 "l.initialize(t); t.setRotate(90, 1, 2); g.getAttribute('transform')",
                 "matrix(1 0 0 1 7 6)",
             ),
-            ("l.getItem(0).setRotate(90, 1, 2); g.getAttribute('transform')", "rotate(90 1 2)"),
+            (
+                "l.getItem(0).setRotate(90, 1, 2); g.getAttribute('transform')",
+                "rotate(90 1 2)",
+            ),
             (
                 "g.setAttribute('transform', 'translate(1) scale(2)'); \
                  [...g.transform.baseVal].map(t => t.type).join() + ' ' + g.transform.baseVal.consolidate().matrix.a",
                 "2,3 2",
             ),
-            ("g.setAttribute('transform', 'nonsense(1)'); g.transform.baseVal.numberOfItems", "0"),
+            (
+                "g.setAttribute('transform', 'nonsense(1)'); g.transform.baseVal.numberOfItems",
+                "0",
+            ),
         ],
     );
     page.close();

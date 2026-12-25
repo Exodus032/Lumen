@@ -18,7 +18,10 @@ fn home_with_frame(src: &str) -> lumen_common::dom::Document {
         .open("p", &[])
         .text("before")
         .close()
-        .open("iframe", &[("src", src), ("width", "200"), ("height", "100")])
+        .open(
+            "iframe",
+            &[("src", src), ("width", "200"), ("height", "100")],
+        )
         .close()
         .close()
         .finish()
@@ -72,15 +75,18 @@ fn same_origin_frame_renders_inside_the_parent_list() {
 
 #[test]
 fn srcdoc_frame_renders() {
-    let fetcher = Arc::new(
-        MapFetcher::new().with(HOME, "text/html", "<html><body>parent</body></html>"),
-    );
+    let fetcher =
+        Arc::new(MapFetcher::new().with(HOME, "text/html", "<html><body>parent</body></html>"));
     let parent = DocBuilder::new(HOME)
         .open("html", &[])
         .open("body", &[])
         .open(
             "iframe",
-            &[("srcdoc", "<p>inside</p>"), ("width", "120"), ("height", "80")],
+            &[
+                ("srcdoc", "<p>inside</p>"),
+                ("width", "120"),
+                ("height", "80"),
+            ],
         )
         .close()
         .close()
@@ -115,7 +121,11 @@ fn srcdoc_frame_renders() {
 fn clicks_inside_a_frame_do_not_activate_parent_links() {
     let fetcher = Arc::new(
         MapFetcher::new()
-            .with(HOME, "text/html", "<html><body><a href='/away'>x</a></body></html>")
+            .with(
+                HOME,
+                "text/html",
+                "<html><body><a href='/away'>x</a></body></html>",
+            )
             .with(
                 "https://example.com/child.html",
                 "text/html",

@@ -635,10 +635,7 @@ mod tests {
             let command = Command::Notification(Some(button.to_owned()));
             assert_eq!(parse(line), Ok(command));
         }
-        assert_eq!(
-            parse("notification close"),
-            Ok(Command::Notification(None))
-        );
+        assert_eq!(parse("notification close"), Ok(Command::Notification(None)));
         assert!(parse("notification open").is_err());
     }
 

@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 
 use common::script::page;
 use common::*;
+use lumen_common::Url;
 use lumen_common::fakes::MapFetcher;
 use lumen_common::msg::{EngineCommand, EngineEvent};
 use lumen_common::net::{Fetcher, Request, Response};
-use lumen_common::Url;
 use lumen_script::{ScriptEngine, ServiceWorkerFetcher};
 
 /// The parent script: create the iframe, set `src` *before* appending (the
@@ -31,7 +31,11 @@ document.body.appendChild(f);
 
 /// Pump engine events, returning the console lines and whether a child
 /// frame delivered rendered content (a parsed document).
-fn pump_until(h: &Harness, timeout: Duration, done: impl Fn(&[String]) -> bool) -> (Vec<String>, bool) {
+fn pump_until(
+    h: &Harness,
+    timeout: Duration,
+    done: impl Fn(&[String]) -> bool,
+) -> (Vec<String>, bool) {
     let end = Instant::now() + timeout;
     let mut logs: Vec<String> = Vec::new();
     let mut frame_ready = false;
@@ -103,15 +107,16 @@ impl Fetcher for Recorder {
 #[test]
 fn dynamic_src_iframe_parses_and_fires_load() {
     let rec = Arc::new(Recorder::new(
-        MapFetcher::new()
-            .with(HOME, "text/html", "<html>")
-            .with(
-                "https://example.com/child.html",
-                "text/html",
-                "<html><body><p>inside</p></body></html>",
-            )
+        MapFetcher::new().with(HOME, "text/html", "<html>").with(
+            "https://example.com/child.html",
+            "text/html",
+            "<html><body><p>inside</p></body></html>",
+        ),
     ));
-    let h = real_harness(Arc::clone(&rec) as Arc<dyn Fetcher>, parent_doc("/child.html", ""));
+    let h = real_harness(
+        Arc::clone(&rec) as Arc<dyn Fetcher>,
+        parent_doc("/child.html", ""),
+    );
     h.navigate(HOME);
     let (logs, frame_ready) = pump_until(&h, Duration::from_secs(10), |logs| {
         logs.iter().any(|l| l.starts_with("frame-load"))
@@ -183,7 +188,10 @@ fn dynamic_iframe_navigation_goes_through_the_service_worker() {
     let (logs, frame_ready) = pump_until(&h, Duration::from_secs(20), |logs| {
         logs.iter().any(|l| l.starts_with("frame-load"))
     });
-    assert!(frame_ready, "the SW-served child did not parse or paint: {logs:?}");
+    assert!(
+        frame_ready,
+        "the SW-served child did not parse or paint: {logs:?}"
+    );
     assert!(
         logs.iter().any(|l| {
             l == "frame-load url=https://example.com/virtual/child.html doc=https://example.com/virtual/child.html"
