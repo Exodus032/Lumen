@@ -1,0 +1,13 @@
+# tiny-skia 0.12.0, patched for Lumen
+
+Vendored from crates.io (`[patch.crates-io]` in the workspace `Cargo.toml`)
+without its examples and tests. All changes are marked `Lumen patch`. Paths
+with far away points wrote beside the row; everything else draws as before.
+
+- `src/scan/path.rs`: where an edge crosses a row is kept between the edges of
+  the clip (it was a negative number read as a huge one) and right of the edge
+  before it; rows above or below everything do not wrap around, and nothing is
+  drawn when no row is left.
+- `src/scan/path_aa.rs`: spans are cut to the row at both ends. (The left one
+  was made longer by what was cut off.) A panic while a row is open no longer
+  causes a second one, which ended the process.

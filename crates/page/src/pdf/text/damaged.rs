@@ -3,12 +3,15 @@
 
 use std::sync::Arc;
 
-use lumen_damage::Check;
+use lumen_damage::{Check, Meter};
 
 use super::Reader;
 use super::font::read_cff;
 use super::forms::{Edits, Value};
 use super::tests::{ENCRYPTED, classic, compressed, deflate, document, stream};
+
+#[global_allocator]
+static METER: Meter = Meter;
 
 /// The PDF worker's stack.
 const STACK: usize = 1024;
@@ -72,6 +75,25 @@ fn read(data: &[u8], password: &str) {
     reader.attachment(0);
     reader.set_edits(edits);
     reader.updates(false, true);
+}
+
+#[test]
+fn the_samples_are_good() {
+    for file in [classic(&rich(), ""), compressed(&rich())] {
+        let mut reader = Reader::open(Arc::new(file), "").expect("a document");
+        let pages = [reader.page(0), reader.page(1)];
+        let text = pages
+            .each_ref()
+            .map(|p| p.chars.iter().map(|c| c.ch).collect::<String>());
+        assert!(
+            text[0].contains("Hello") && text[0].contains("ab"),
+            "{text:?}"
+        );
+        assert!(text[1].contains("fi\u{20AC}"), "{text:?}");
+        assert_eq!((pages[0].fields.len(), pages[0].links.len()), (3, 2));
+        assert_eq!(reader.overview().outline.len(), 1);
+        assert_eq!(reader.attachment(0).as_deref(), Some(&b"hi"[..]));
+    }
 }
 
 const WORDS: [&str; 24] = [

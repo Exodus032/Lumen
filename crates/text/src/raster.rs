@@ -1076,7 +1076,7 @@ mod tests {
         let near = [[-2.0, 0.0, 6.0, 4.0], [6.0, 4.0, -2.0, 4.0], [-2.0, 4.0, -2.0, 0.0]];
         let mask = coverage(&within_columns(&near, 4.0), 4, 4);
         assert_eq!(mask[4], 191, "half of its slope in the second row");
-        assert_eq!(mask[15], 191, "and in the last one");
+        assert_eq!(mask[15], 255, "all of the last one");
         assert_eq!(mask[3], 0);
     }
 

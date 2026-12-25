@@ -198,6 +198,10 @@ fn listen() {
                 return usual(info);
             }
             let message = info.payload_as_str().unwrap_or("?");
+            if message.contains("unsafe precondition") || message.contains("cannot unwind") {
+                // The process ends now.
+                return usual(info);
+            }
             let place = info.location().map(ToString::to_string).unwrap_or_default();
             // Numbers in a message differ from input to input.
             let mut text = String::new();
@@ -225,8 +229,14 @@ impl Run {
         if let Some(out) = &self.out {
             std::fs::create_dir_all(out).expect("LUMEN_DAMAGE_OUT is a folder");
         }
-        if let Some(case) = number("LUMEN_DAMAGE_CASE") {
-            let input = self.input(case);
+        let case = number("LUMEN_DAMAGE_CASE");
+        let file = std::env::var_os("LUMEN_DAMAGE_FILE");
+        if case.is_some() || file.is_some() {
+            let case = case.unwrap_or(0);
+            let input = file.map_or_else(
+                || self.input(case),
+                |f| std::fs::read(f).expect("LUMEN_DAMAGE_FILE is a file"),
+            );
             println!("{}: input {case}, {}", self.name, show(&input));
             let reader = Arc::clone(&self.reader);
             return std::thread::Builder::new()

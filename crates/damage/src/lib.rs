@@ -20,6 +20,7 @@
 //! * `LUMEN_DAMAGE_SECONDS`: end a long run after this time (default 600).
 //! * `LUMEN_DAMAGE_FROM`: number of the first input, to try new ones.
 //! * `LUMEN_DAMAGE_CASE`: only this input, with the usual panic message.
+//! * `LUMEN_DAMAGE_FILE`: the same with the input in this file.
 //! * `LUMEN_DAMAGE_OUT`: folder for the reduced inputs of all findings, and
 //!   for the input being read (`<name>.now`; it survives a stack overflow).
 
