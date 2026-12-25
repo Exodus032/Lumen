@@ -274,7 +274,10 @@ mod tests {
         assert_eq!(runs(&crypt(Scheme::Cbc1, (0, 0), &[]), 35), [(0, 32)]);
         assert_eq!(runs(&crypt(Scheme::Cbcs, (0, 0), &[]), 15), []);
         let film = crypt(Scheme::Cbcs, (1, 9), &[(10, 350), (4, 0), (6, 40)]);
-        assert_eq!(runs(&film, 410), [(10, 26), (170, 186), (330, 346), (370, 386)]);
+        assert_eq!(
+            runs(&film, 410),
+            [(10, 26), (170, 186), (330, 346), (370, 386)]
+        );
         // Two of three blocks: a last group of one is clear.
         let part = crypt(Scheme::Cens, (2, 1), &[(0, 64)]);
         assert_eq!(runs(&part, 64), [(0, 32)]);
@@ -329,8 +332,13 @@ mod tests {
             };
             let text = hex(text);
             let mut data = [&[9, 9, 9][..], &text[..16], &[9], &text[16..]].concat();
-            decryptor.decrypt(&keys, &sample, &mut data).expect("decrypts");
-            assert_eq!(data, [&[9, 9, 9][..], &plain[..16], &[9], &plain[16..]].concat());
+            decryptor
+                .decrypt(&keys, &sample, &mut data)
+                .expect("decrypts");
+            assert_eq!(
+                data,
+                [&[9, 9, 9][..], &plain[..16], &[9], &plain[16..]].concat()
+            );
         }
         keys.close(1);
         let sample = crypt(Scheme::Cenc, (0, 0), &[]);

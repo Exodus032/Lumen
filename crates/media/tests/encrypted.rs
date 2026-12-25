@@ -244,7 +244,8 @@ fn plays_with_its_key(mut player: Player) {
     events.extend(player.take_events());
     let state = player.state();
     assert_eq!((state.frames_presented, state.current_time), (0, 0.0));
-    let ready = |e: &PlayerEvent| matches!(e, PlayerEvent::ReadyState(r) if *r > ReadyState::HaveMetadata);
+    let ready =
+        |e: &PlayerEvent| matches!(e, PlayerEvent::ReadyState(r) if *r > ReadyState::HaveMetadata);
     assert!(!events.iter().any(ready), "{events:?}");
     known.insert(1, &KEY_ID, KEY);
     watch(&mut player, &mut events, |_, events| {

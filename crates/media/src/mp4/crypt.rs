@@ -2,6 +2,7 @@
 //! sample groups with other keys (`sgpd`, `sbgp`) and what single samples
 //! need (`senc`, or `saiz` and `saio`).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::boxes::{self, Reader};
@@ -373,7 +374,13 @@ impl<'a> SampleInfo<'a> {
             if r.remaining() < bytes {
                 return None;
             }
-            let offset = |_| if long { r.u64() } else { r.u32().map(u64::from) };
+            let offset = |_| {
+                if long {
+                    r.u64()
+                } else {
+                    r.u32().map(u64::from)
+                }
+            };
             self.offsets = (0..count).map(offset).collect::<Option<_>>()?;
         }
         Some(())
@@ -403,6 +410,8 @@ impl<'a> SampleInfo<'a> {
             senc.skip(4).ok_or("senc truncated")?;
         }
         let mut keys: Vec<Protection> = Vec::new();
+        // By sample group and sample entry.
+        let mut numbers: HashMap<(u32, u32), u32> = HashMap::new();
         let mut samples: Vec<Aux> = Vec::new();
         // One place for all samples, or one per run.
         let mut at = self.offsets.first().copied();
@@ -414,9 +423,10 @@ impl<'a> SampleInfo<'a> {
             }
             let default = track.entry(entry);
             for _ in 0..count {
-                let info = match groups.next() {
+                let group = groups.next();
+                let info = match group {
                     0 => default.map(|p| &p.info),
-                    group => {
+                    _ => {
                         let own = group.checked_sub(0x10001).map(|i| (&self.groups, i));
                         let (list, i) = own.unwrap_or((&track.groups, group - 1));
                         let missing = "sample group without a description";
@@ -455,15 +465,13 @@ impl<'a> SampleInfo<'a> {
                     if aux.len < info.iv_size.into() {
                         return Err("encrypted samples without auxiliary data".to_owned());
                     }
-                    let known = keys.iter().rposition(|k| k.info == *info);
-                    let key = known.unwrap_or_else(|| {
+                    aux.key = *numbers.entry((group, entry)).or_insert_with(|| {
                         keys.push(Protection {
                             scheme: default.scheme,
                             info: info.clone(),
                         });
-                        keys.len() - 1
+                        keys.len() as u32
                     });
-                    aux.key = key as u32 + 1;
                 }
                 samples.push(aux);
             }

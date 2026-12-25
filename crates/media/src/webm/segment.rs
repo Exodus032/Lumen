@@ -2,8 +2,8 @@
 //! (`Info`/`Tracks`) and media segments (`Cluster`s), split at arbitrary byte
 //! boundaries like the MP4 segment parser.
 
-use crate::mp4::{Kind, Trex};
 use crate::mp4::fragment::{Append, FragTrack, Init, MAX_SAMPLES, ParsedSample};
+use crate::mp4::{Kind, Trex};
 
 use super::ebml;
 use super::{

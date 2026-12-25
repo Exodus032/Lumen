@@ -27,7 +27,13 @@ fn main() {
             ("cbcs", CBCS),
             ("rotate", How { rotate, ..CENC }),
             ("lead", How { clear_lead, ..CBCS }),
-            ("aux", How { aux: Aux::Media, ..CENC }),
+            (
+                "aux",
+                How {
+                    aux: Aux::Media,
+                    ..CENC
+                },
+            ),
         ] {
             write(&format!("eme-{name}-{kind}.mp4"), encrypt::mp4(&clip, &how));
         }
@@ -36,7 +42,13 @@ fn main() {
     write("eme-vp9.mp4", encrypt::mp4(&read("vp9-frag.mp4"), &CENC));
     write("eme-whole-cenc.mp4", encrypt::mp4(&read("tiny.mp4"), &CENC));
     write("eme-whole-cbcs.mp4", encrypt::mp4(&read("tiny.mp4"), &CBCS));
-    for (name, clip) in [("vp9", "tiny-vp9-opus.webm"), ("vp8", "tiny-vp8-vorbis.webm")] {
-        write(&format!("eme-{name}.webm"), encrypt::webm(&read(clip), true));
+    for (name, clip) in [
+        ("vp9", "tiny-vp9-opus.webm"),
+        ("vp8", "tiny-vp8-vorbis.webm"),
+    ] {
+        write(
+            &format!("eme-{name}.webm"),
+            encrypt::webm(&read(clip), true),
+        );
     }
 }

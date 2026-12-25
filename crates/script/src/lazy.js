@@ -4157,7 +4157,11 @@ function fire(el, type) {
 function flush(el, s) {
   const outer = reporting;
   reporting = false;
-  for (const type of s.events.splice(0)) dispatch(el, typeof type === 'function' ? type() : new Event(type));
+  for (const type of s.events.splice(0)) {
+    const e = typeof type === 'function' ? type() : new Event(type);
+    e[I.EV].trusted = true;
+    dispatch(el, e);
+  }
   reporting = outer;
 }
 const has = (el, name) => N.getAttr(nid(el), name) !== null;
@@ -4184,6 +4188,8 @@ function stateOf(el) {
       stream: null, unwatch: null, captures: null, captured: null,
       // The `MediaKeys`; `setMediaKeys()` is under way.
       keys: null, attaching: false,
+      // Durations and a size known before the metadata.
+      durations: [], sized: false,
       // Playing a `<source>`; the last one considered; an explicit `load()`.
       listed: false, tried: null, force: false,
       // On screen (`undefined`: not known yet); observed; the player that knows.
@@ -4227,8 +4233,10 @@ function currentTimeOf(s) {
   if (s.seeking && s.seekingTo !== null) return s.seekingTo;
   return s.player ? M.time(s.player) : s.current;
 }
+// (Before the metadata nobody learns it.)
 function setDuration(el, s, d) {
   d = Number(d);
+  if (s.readyState < HAVE_METADATA) { s.durations.push(d); return; }
   if (d === s.duration || (isNaN(d) && isNaN(s.duration))) return;
   s.duration = d;
   fire(el, 'durationchange');
@@ -4474,6 +4482,8 @@ function startLoad(el, force) {
   s.error = null;
   s.shown = false;
   s.readyState = HAVE_NOTHING;
+  s.durations.length = 0;
+  s.sized = false;
   s.duration = NaN;
   s.videoWidth = 0;
   s.videoHeight = 0;
@@ -4567,6 +4577,9 @@ function setReady(el, s, r) {
   if (r === old) return;
   s.readyState = r;
   if (r >= HAVE_METADATA && old < HAVE_METADATA) {
+    for (const d of s.durations.splice(0)) setDuration(el, s, d);
+    if (s.sized) fire(el, 'resize');
+    s.sized = false;
     fire(el, 'loadedmetadata');
     const t = s.startAt;
     s.startAt = 0;
@@ -4657,7 +4670,8 @@ function onPlayerEvents(el, s, events) {
       s.videoWidth = e[1];
       s.videoHeight = e[2];
       if (s.player) M.attachElement(s.player, s.node);
-      fire(el, 'resize');
+      if (s.readyState < HAVE_METADATA) s.sized = true;
+      else fire(el, 'resize');
     } else if (tag === 'progress') fire(el, 'progress');
     else if (tag === 'loaded') { s.networkState = NET_IDLE; fire(el, 'suspend'); }
     else if (tag === 'seeked') {
@@ -4700,8 +4714,11 @@ function play(el) {
   }
   if (s.ended) { s.ended = false; setCurrentTime(el, s, 0); fillCaptures(s); }
   if (!s.player && !s.ms && (s.deferred || s.networkState === NET_EMPTY)) startLoad(el, s.deferred);
-  if (s.select) s.select();
-  if (!s.player && !waitsForSource(s)) {
+  // (What was just set is selected after the script, and `loadstart` comes
+  // behind `play`.)
+  const selecting = s.select && !s.stream && (N.getAttr(s.node, 'src') !== null || sourcesOf(s).length > 0);
+  if (s.select && !selecting) s.select();
+  if (!selecting && !s.player && !waitsForSource(s)) {
     return Promise.reject(domErr('NotSupportedError', 'The element has no supported sources.'));
   }
   s.paused = false;

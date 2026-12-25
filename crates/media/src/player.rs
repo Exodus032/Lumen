@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use lumen_common::media::{
     AppendError, AppendResult, AudioSink, AudioTap, ContentKeys, ControlsState, MediaErrorCode,
-    MediaPlayer, PlayerEvent, PlayerState, ReadyState, SourceBufferId, VideoSurface, VideoSurfaceRef,
+    MediaPlayer, PlayerEvent, PlayerState, ReadyState, SourceBufferId, VideoSurface,
+    VideoSurfaceRef,
 };
 use lumen_common::net::{Fetcher, Request};
 use lumen_common::tracks::{PixelFormat, TrackSource, VideoFrame, now_us};
@@ -33,7 +34,8 @@ use crate::track_out::TrackOut;
 
 /// How far ahead of the clock the decoder is allowed to run (seconds).
 const DECODE_AHEAD: f64 = 2.0;
-/// How often a player that holds no decoder looks whether it needs one.
+/// How often a player looks whether it needs a decoder again, or has the key
+/// it waits for.
 const RESTING_WAIT: Duration = Duration::from_millis(50);
 /// A thread with nothing to do until the next call sleeps this long.
 const IDLE_WAIT: Duration = Duration::from_millis(500);
@@ -64,6 +66,9 @@ const RESUME_SECONDS: f64 = 0.3;
 const HIDDEN_AFTER_MS: u64 = 500;
 /// Controls position updates are throttled (the serial drives shell damage).
 const CONTROLS_PERIOD: Duration = Duration::from_millis(250);
+
+/// Decrypted packets in a row without a sound: they had another key.
+const MAX_UNHEARD: usize = 16;
 
 const NO_DECODER: &str = "no decoder for the video codec";
 
@@ -432,7 +437,8 @@ impl Shared {
         let keys = self.keys();
         match keys {
             Keys::Clear => return None,
-            Keys::Missing => return Some((clock, 1)),
+            // (All tracks wait.)
+            Keys::Missing => return Some((clock, usize::MAX)),
             Keys::Known(_) => {}
         }
         let generation = self.seek_generation();
@@ -1410,9 +1416,10 @@ fn run_decode(
         let waiting = shared.locked(&tracks, clock);
         locked = waiting.map(|(at, _)| at);
         if shared.metadata_ready.load(Ordering::Acquire) {
-            // One event for each track, as in Chrome.
+            // One event for each track, as in Chrome; one without `MediaKeys`.
             let now = waiting.map_or(0, |(_, count)| count);
-            for _ in told..now {
+            let events = if now == usize::MAX { 1 } else { now };
+            for _ in told..events {
                 shared.push_event(PlayerEvent::WaitingForKey);
                 shared.wake();
             }
@@ -1422,8 +1429,9 @@ fn run_decode(
         if in_order && (locked.is_some() || opened) {
             reach = locked.unwrap_or(reach);
             stalled = reach - clock < 0.01;
-            shared.stalled.store(stalled, Ordering::Release);
-            signal.notify();
+            if stalled != shared.stalled.swap(stalled, Ordering::AcqRel) {
+                signal.notify();
+            }
         }
         if !in_order {
             let tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
@@ -1892,7 +1900,7 @@ fn run_decode(
             && shared.ready_state() == ReadyState::HaveEnoughData;
         let wait = if settled {
             IDLE_WAIT
-        } else if resting {
+        } else if resting || held {
             RESTING_WAIT
         } else {
             Duration::from_millis(5)
@@ -2040,6 +2048,7 @@ fn run_audio(
     let mut device_failed = false;
     let mut capture: Option<TrackOut> = None;
     let mut decryptor = Decryptor::default();
+    let mut unheard = 0;
 
     loop {
         if shared.stop() {
@@ -2289,6 +2298,7 @@ fn run_audio(
                 pushed += 1;
                 let bytes = sample.data.len() as u64;
                 shared.audio_bytes.fetch_add(bytes, Ordering::AcqRel);
+                let encrypted = sample.crypt.is_some();
                 match shared.decrypt(&mut decryptor, sample) {
                     Ok(true) => {}
                     Ok(false) => continue,
@@ -2307,6 +2317,16 @@ fn run_audio(
                         return;
                     }
                 };
+                // (The AAC decoder passes over what it does not understand.)
+                unheard = match encrypted && decoded.is_empty() {
+                    true => unheard + 1,
+                    false => 0,
+                };
+                if unheard > MAX_UNHEARD {
+                    let message = "the decrypted sound cannot be decoded".to_owned();
+                    shared.fail(MediaErrorCode::Decode, message);
+                    return;
+                }
                 match sample.span {
                     None => pcm.extend(&decoded),
                     Some(span) => {

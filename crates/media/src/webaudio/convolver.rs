@@ -139,8 +139,7 @@ impl Reverb {
                 }
             }
             let mut wet = [0.0; FFT];
-            self.fft
-                .inverse(&sum.re, &sum.im, &mut wet, &mut scratch);
+            self.fft.inverse(&sum.re, &sum.im, &mut wet, &mut scratch);
             let overlap = &mut self.overlap[side];
             for i in 0..QUANTUM {
                 output[i] = wet[i] + overlap[i];
@@ -153,9 +152,17 @@ impl Reverb {
 /// The scale that makes responses of any level and length sound about as
 /// loud as the dry signal.
 fn normalization(channels: &[Vec<f32>], frames: usize, rate: f64) -> f32 {
-    let power: f64 = channels.iter().flatten().map(|&s| s as f64 * s as f64).sum();
+    let power: f64 = channels
+        .iter()
+        .flatten()
+        .map(|&s| s as f64 * s as f64)
+        .sum();
     let rms = (power / (channels.len() * frames) as f64).sqrt();
-    let rms = if rms.is_finite() { rms.max(0.000125) } else { 0.000125 };
+    let rms = if rms.is_finite() {
+        rms.max(0.000125)
+    } else {
+        0.000125
+    };
     let mut scale = 10f64.powf(-58.0 * 0.05) / rms * 44_100.0 / rate;
     if channels.len() == 4 {
         scale *= 0.5;
@@ -168,7 +175,9 @@ mod tests {
     use super::*;
 
     fn noise(seed: usize, n: usize) -> Vec<f32> {
-        (0..n).map(|i| (((i + seed) * 7919 + i * i) % 257) as f32 / 128.0 - 1.0).collect()
+        (0..n)
+            .map(|i| (((i + seed) * 7919 + i * i) % 257) as f32 / 128.0 - 1.0)
+            .collect()
     }
 
     /// The partitioned result equals the convolution sum, from frame 0 on.
@@ -183,8 +192,13 @@ mod tests {
                 reverb.process(&[chunk.try_into().unwrap()], &mut out);
                 for (i, y) in out[0].iter().enumerate() {
                     let n = q * QUANTUM + i;
-                    let want: f32 = (0..length.min(n + 1)).map(|k| response[k] * input[n - k]).sum();
-                    assert!((y - want).abs() < 2e-3, "{length}: frame {n}: {y} vs {want}");
+                    let want: f32 = (0..length.min(n + 1))
+                        .map(|k| response[k] * input[n - k])
+                        .sum();
+                    assert!(
+                        (y - want).abs() < 2e-3,
+                        "{length}: frame {n}: {y} vs {want}"
+                    );
                 }
             }
         }

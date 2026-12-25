@@ -175,7 +175,10 @@ mod tests {
         let got = mixed(src, dst, Speakers);
         assert_eq!(got.len(), want.len());
         for (g, w) in got.iter().zip(want) {
-            assert!((g - w).abs() <= w.abs() * 1e-5, "{src}>{dst}: {got:?} vs {want:?}");
+            assert!(
+                (g - w).abs() <= w.abs() * 1e-5,
+                "{src}>{dst}: {got:?} vs {want:?}"
+            );
         }
     }
 

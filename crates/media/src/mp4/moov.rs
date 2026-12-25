@@ -2,8 +2,8 @@
 //! configuration and the sample table.
 
 use super::boxes::{self, Reader};
-use super::sps::{self, Colour, Matrix, Range as SampleRange};
 use super::crypt::{self, CryptTable, Protection, SampleInfo, TrackCrypt};
+use super::sps::{self, Colour, Matrix, Range as SampleRange};
 use super::{av1, hevc};
 use crate::audio::flac::StreamInfo;
 use crate::audio::wav::PcmFormat;

@@ -173,7 +173,7 @@ const TOUCH_DOCUMENT: &str = "\
     try { new AudioContext(); } catch (_) {} \
     const cap = cv.captureStream(), tr = cap.getTracks()[0]; tr.enabled = false; tr.getSettings(); tr.applyConstraints({ width: 2 }); tr.clone().stop(); \
     MediaRecorder.isTypeSupported('video/mp4'); document.createElement('video').srcObject = cap; \
-    navigator.requestMediaKeySystemAccess('org.w3.clearkey', [{ audioCapabilities: [{ contentType: 'audio/mp4; codecs="mp4a.40.2"' }] }]).then(a => a.createMediaKeys()) \
+    navigator.requestMediaKeySystemAccess('org.w3.clearkey', [{ audioCapabilities: [{ contentType: 'audio/mp4; codecs=mp4a.40.2' }] }]).then(a => a.createMediaKeys()) \
       .then(k => { k.createSession().generateRequest('webm', new Uint8Array(2)); document.createElement('video').setMediaKeys(k); }); navigator.mediaDevices.ondevicechange = () => {}; \
     navigator.mediaDevices.getUserMedia({ video: true }).catch(() => {}); \
     fetch('/none').catch(() => {}); new Blob(['x']).text(); crypto.getRandomValues(new Uint8Array(4)); \

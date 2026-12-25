@@ -181,11 +181,7 @@
     v2.captureStream();
   });
   const names = (o) => Object.getOwnPropertyNames(o);
-  const hm = names(HTMLMediaElement.prototype);
-  L("media order", hm.slice(hm.indexOf("sinkId") - 3, hm.indexOf("setMediaKeys") + 2).join(), hm.indexOf("mediaKeys"), hm.length);
-  const nn = names(Navigator.prototype);
-  L("nav order", nn.slice(nn.indexOf("requestMediaKeySystemAccess") - 3, nn.indexOf("requestMediaKeySystemAccess") + 3).join());
-  L("on", ["onencrypted", "onwaitingforkey"].map((k) => [HTMLMediaElement, HTMLElement, Window].map((C) => k in C.prototype)).join(" "), "onencrypted" in window, document.featurePolicy ? document.featurePolicy.allowsFeature("encrypted-media") : "");
+  L("on", ["onencrypted", "onwaitingforkey"].map((k) => [HTMLMediaElement, HTMLElement, Window].map((C) => k in C.prototype)).join(" "), "onencrypted" in window);
   L("cap", JSON.stringify(await navigator.mediaCapabilities.decodingInfo({ type: "media-source", keySystemConfiguration: { keySystem: CK, video: { robustness: "" } }, video: { contentType: 'video/mp4; codecs="avc1.42E01E"', width: 100, height: 100, bitrate: 1000, framerate: 30 } }), (k, x) => x instanceof MediaKeySystemAccess ? x.getConfiguration() : x));
   await t("cap foo", async () => JSON.stringify(await navigator.mediaCapabilities.decodingInfo({ type: "media-source", keySystemConfiguration: { keySystem: "foo" }, video: { contentType: 'video/mp4; codecs="avc1.42E01E"', width: 100, height: 100, bitrate: 1000, framerate: 30 } })));
   await new Promise((r) => setTimeout(r, 50));

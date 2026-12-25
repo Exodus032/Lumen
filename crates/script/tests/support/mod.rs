@@ -26,8 +26,8 @@ use lumen_common::forms::{InputType, TextSelection, Validity, ValidityFlags};
 use lumen_common::geom::{Point, Rect, Size};
 use lumen_common::layout::{LayoutEngine, LayoutInput, LayoutTree};
 use lumen_common::media::{
-    AppendError, AppendResult, CanPlay, ContentKeys, MediaPlayer, MediaService, PlayerEvent, PlayerSource,
-    PlayerState, VideoSurfaceRef,
+    AppendError, AppendResult, CanPlay, ContentKeys, MediaPlayer, MediaService, PlayerEvent,
+    PlayerSource, PlayerState, VideoSurfaceRef,
 };
 use lumen_common::msg::{
     ConsoleLevel, DialogReply, DialogRequest, EngineEvent, SessionEntry, TabId,

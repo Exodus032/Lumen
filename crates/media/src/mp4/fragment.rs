@@ -518,7 +518,9 @@ fn resolve_mdat(
                         at,
                         len,
                     } => {
-                        let at = base.checked_add(at).and_then(|at| at.checked_sub(payload_abs));
+                        let at = base
+                            .checked_add(at)
+                            .and_then(|at| at.checked_sub(payload_abs));
                         let from = at.ok_or("auxiliary data outside mdat")? as usize;
                         let to = from.checked_add(len).filter(|&to| to <= size);
                         let to = to.ok_or("auxiliary data outside mdat")?;

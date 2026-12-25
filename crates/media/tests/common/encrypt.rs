@@ -102,7 +102,12 @@ impl Aes {
         let mut round = 1;
         for i in 1..11 {
             let last = keys[i - 1];
-            let turned = [sbox(last[13]) ^ round, sbox(last[14]), sbox(last[15]), sbox(last[12])];
+            let turned = [
+                sbox(last[13]) ^ round,
+                sbox(last[14]),
+                sbox(last[15]),
+                sbox(last[12]),
+            ];
             for j in 0..16 {
                 let left = if j < 4 { turned[j] } else { keys[i][j - 4] };
                 keys[i][j] = last[j] ^ left;
@@ -258,7 +263,10 @@ impl Node {
         let Some((first, rest)) = path.split_first() else {
             return Some(self);
         };
-        self.children.iter_mut().find(|c| c.kind == **first)?.find(rest)
+        self.children
+            .iter_mut()
+            .find(|c| c.kind == **first)?
+            .find(rest)
     }
 }
 
@@ -404,7 +412,16 @@ impl Track<'_> {
         let aux = std::mem::take(&mut self.aux);
         let data = aux.concat();
         let count = (aux.len() as u32).to_be_bytes();
-        let flags = [0, 0, 0, if self.video && self.how.subsamples { 2 } else { 0 }];
+        let flags = [
+            0,
+            0,
+            0,
+            if self.video && self.how.subsamples {
+                2
+            } else {
+                0
+            },
+        ];
         if self.how.aux == Aux::Senc {
             let body = join(&[&flags, &count, &data]);
             return (vec![node(b"senc", body, Vec::new())], data);
@@ -485,7 +502,10 @@ fn fragments(mut nodes: Vec<Node>, mut track: Track<'_>) -> Vec<u8> {
                     0 => default,
                     _ => u32_at(&trun.body, entry + field(0x100)) as usize,
                 };
-                entry += [0x100, 0x200, 0x400, 0x800].map(field).iter().sum::<usize>();
+                entry += [0x100, 0x200, 0x400, 0x800]
+                    .map(field)
+                    .iter()
+                    .sum::<usize>();
                 track.sample(&mut mdat.body[at..at + size]);
                 at += size;
             }
@@ -513,7 +533,10 @@ fn fragments(mut nodes: Vec<Node>, mut track: Track<'_>) -> Vec<u8> {
         if how.aux == Aux::Media {
             shift += data.len();
             mdat.body = [data, std::mem::take(&mut mdat.body)].concat();
-            if let Some(saio) = traf.children[place..].iter_mut().find(|n| &n.kind == b"saio") {
+            if let Some(saio) = traf.children[place..]
+                .iter_mut()
+                .find(|n| &n.kind == b"saio")
+            {
                 saio.body[8..].copy_from_slice(&(size as u32 + 8).to_be_bytes());
             }
         }
@@ -605,9 +628,15 @@ fn whole(input: &[u8], mut nodes: Vec<Node>, mut tracks: Vec<Track<'_>>) -> Vec<
 
 fn vint(data: &[u8], at: usize, keep: bool) -> (u64, usize) {
     let len = data[at].leading_zeros() as usize + 1;
-    let first = if keep { data[at] } else { data[at] & (0xFFu16 >> len) as u8 };
+    let first = if keep {
+        data[at]
+    } else {
+        data[at] & (0xFFu16 >> len) as u8
+    };
     let rest = &data[at + 1..at + len];
-    let value = rest.iter().fold(first.into(), |v, &b| v << 8 | u64::from(b));
+    let value = rest
+        .iter()
+        .fold(first.into(), |v, &b| v << 8 | u64::from(b));
     (value, len)
 }
 
@@ -621,7 +650,11 @@ fn elements(data: &[u8]) -> Vec<(u32, &[u8])> {
         let (size, size_len) = vint(data, at + id_len, false);
         let start = at + id_len + size_len;
         let unknown = size + 1 == 1 << (7 * size_len);
-        let end = if unknown { data.len() } else { start + size as usize };
+        let end = if unknown {
+            data.len()
+        } else {
+            start + size as usize
+        };
         out.push((id as u32, &data[start..end]));
         at = end;
     }

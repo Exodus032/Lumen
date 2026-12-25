@@ -34,7 +34,7 @@ async function run(name, limit = 12000) {
   const v = document.createElement('video');
   document.querySelector('video')?.remove();
   document.body.append(v);
-  v.muted = true;
+  v.muted = !window.sound;
   window.v = v;
   let done;
   const over = new Promise(r => { done = r; });

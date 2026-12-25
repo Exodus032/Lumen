@@ -48,7 +48,8 @@ fn log_of(f: &mut Fixture, script: &str, prefix: &str, watch: impl FnMut(&Fixtur
     });
     let logs = f.host.borrow().logs();
     let line = logs.iter().find(|l| l.starts_with(prefix));
-    line.unwrap_or_else(|| panic!("no '{prefix}': {logs:?} {:?}", f.errors())).clone()
+    line.unwrap_or_else(|| panic!("no '{prefix}': {logs:?} {:?}", f.errors()))
+        .clone()
 }
 
 #[test]
@@ -134,7 +135,12 @@ fn nodes_live_as_long_as_they_matter() {
         "kept ",
         |_| {},
     );
-    assert_eq!(line, "kept ended 0.25 0 0.5 0 0.125 0 1 0", "{:?}", f.errors());
+    assert_eq!(
+        line,
+        "kept ended 0.25 0 0.5 0 0.125 0 1 0",
+        "{:?}",
+        f.errors()
+    );
 
     // Processors live by their return value, whoever holds the node.
     let line = log_of(

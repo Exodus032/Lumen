@@ -160,7 +160,14 @@ impl BufferSource {
         }
     }
 
-    pub fn start(&mut self, when: f64, offset: f64, duration: Option<f64>, natural: bool, clock: Clock) {
+    pub fn start(
+        &mut self,
+        when: f64,
+        offset: f64,
+        duration: Option<f64>,
+        natural: bool,
+        clock: Clock,
+    ) {
         if self.schedule.active() || self.schedule.finished() {
             return;
         }
@@ -415,7 +422,10 @@ mod tests {
         s.start(0.0, 0.0, None, true, CLOCK);
         let out = play(&mut s, 1.0, 1);
         assert_eq!(out[..3], [1.0, 2.0, 3.0]);
-        assert_eq!(out[20..31], [21., 22., 23., 24., 25., 21., 22., 23., 24., 25., 21.]);
+        assert_eq!(
+            out[20..31],
+            [21., 22., 23., 24., 25., 21., 22., 23., 24., 25., 21.]
+        );
     }
 
     #[test]

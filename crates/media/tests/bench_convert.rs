@@ -1,6 +1,6 @@
 #![cfg(windows)]
+use lumen_media::convert::{Crop, Nv12Frame, Options, convert};
 use std::time::Instant;
-use lumen_media::convert::{convert, Crop, Nv12Frame, Options};
 
 #[test]
 fn bench_1080p() {
@@ -13,7 +13,12 @@ fn bench_1080p() {
         width: w,
         height: h,
         stride,
-        crop: Crop { x: 0, y: 0, width: 1920, height: 1080 },
+        crop: Crop {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
         data: data.into(),
         pts: 0.0,
         dur: 0.0,
@@ -25,7 +30,9 @@ fn bench_1080p() {
         convert(&frame, Options::default(), &mut out);
         times.push(t.elapsed().as_secs_f64() * 1000.0);
     }
-    times.sort_by(|a,b| a.partial_cmp(b).unwrap());
-    eprintln!("convert ms: min {:.2} median {:.2} p90 {:.2} max {:.2}",
-        times[0], times[20], times[36], times[39]);
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    eprintln!(
+        "convert ms: min {:.2} median {:.2} p90 {:.2} max {:.2}",
+        times[0], times[20], times[36], times[39]
+    );
 }

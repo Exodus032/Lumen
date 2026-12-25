@@ -136,8 +136,6 @@ second now => undefined
 unset => undefined
 
 capture => E NotSupportedError Failed to execute 'captureStream' on 'HTMLMediaElement': Stream capture not supported with EME
-media order pause,play,loading,sinkId,remote,disableRemotePlayback,setSinkId,constructor,mediaKeys,setMediaKeys 52 54
-nav order getBattery,getUserMedia,requestMIDIAccess,requestMediaKeySystemAccess,setAppBadge,webkitGetUserMedia
-on true,false,false true,false,false false true
+on true,false,false true,false,false false
 cap {"powerEfficient":false,"smooth":true,"supported":true,"keySystemAccess":{"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/mp4; codecs=\"avc1.42E01E\"","encryptionScheme":null,"robustness":""}]}}
 cap foo => {"powerEfficient":false,"smooth":false,"supported":false,"keySystemAccess":null}

@@ -16,9 +16,15 @@ fn answer(f: &mut Fixture, script: &str) -> String {
     ));
     for _ in 0..200 {
         f.pump_until(Duration::from_millis(20), |_| false);
-        if f.eval("typeof answer") == "string" {
-            return f.eval("answer").split_off(1);
+        if f.eval("typeof answer") != "string" {
+            continue;
         }
+        // (Long values come out shortened.)
+        let length: usize = f.eval("answer.length").parse().expect("length");
+        let parts = (1..length).step_by(400);
+        return parts
+            .map(|at| f.eval(&format!("answer.slice({at}, {at} + 400)")))
+            .collect();
     }
     panic!("no answer: {:?}", f.errors());
 }
@@ -26,16 +32,27 @@ fn answer(f: &mut Fixture, script: &str) -> String {
 fn same(script: &str, expected: &str) {
     let media = FakeMedia::new();
     *media.codecs.lock().unwrap() = vec![
-        "vp8", "vp9", "vp09.00.10.08", "av01.0.04M.08", "hvc1.1.6.L93.B0", "opus", "vorbis",
-        "flac", "mp4a.40.5",
+        "vp8",
+        "vp9",
+        "vp09.00.10.08",
+        "av01.0.04M.08",
+        "hvc1.1.6.L93.B0",
+        "opus",
+        "vorbis",
+        "flac",
+        "mp4a.40.5",
     ];
     let mut f = media_fixture(media);
-    let got = answer(&mut f, script);
+    // (Session ids are random.)
+    let script = script.trim();
+    let ids = format!("{script}.then(v => v.replace(/\\b[0-9A-F]{{16}}\\b/g, 'ID'))");
+    let got = answer(&mut f, &ids);
     let list = |text: &str| text.trim().lines().map(str::to_owned).collect::<Vec<_>>();
     let (got, expected) = (list(&got), list(expected));
-    for (i, line) in expected.iter().enumerate() {
-        assert_eq!(got.get(i), Some(line), "line {}", i + 1);
-    }
+    let lines = expected.iter().enumerate();
+    let wrong = lines.filter(|(i, line)| got.get(*i) != Some(line));
+    let wrong: Vec<_> = wrong.map(|(i, line)| (i + 1, got.get(i), line)).collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
     assert_eq!(got.len(), expected.len());
 }
 
@@ -74,7 +91,10 @@ fn elements_give_their_keys_to_the_player() {
          v.addEventListener('waitingforkey', e => log.push(e.type)); v.load();",
     );
     f.pump_until(Duration::from_millis(50), |_| false);
-    assert_eq!(f.eval("log.join(' ')"), "encryptedcenc1,2,3truetrue waitingforkey");
+    assert_eq!(
+        f.eval("log.join(' ')"),
+        "encryptedcenc1,2,3truetrue waitingforkey"
+    );
     let script = format!(
         "(async () => {{
            const keys = await (await {ACCESS}).createMediaKeys(); await v.setMediaKeys(keys);
@@ -92,8 +112,36 @@ fn elements_give_their_keys_to_the_player() {
     assert!(next.keys.lock().unwrap().is_some(), "the next resource");
     answer(&mut f, "s.close()");
     assert!(!keys.contains(b"ab"));
-    let refused = answer(&mut f, "v.setMediaKeys(null).then(() => 'gone', e => e.name)");
+    let refused = answer(
+        &mut f,
+        "v.setMediaKeys(null).then(() => 'gone', e => e.name)",
+    );
     assert_eq!(refused, "InvalidStateError", "a player keeps its keys");
-    answer(&mut f, "(async () => { v.removeAttribute('src'); v.load(); await v.setMediaKeys(null); })()");
+    answer(
+        &mut f,
+        "(async () => { v.removeAttribute('src'); v.load(); await v.setMediaKeys(null); })()",
+    );
     assert_eq!(f.eval("v.mediaKeys"), "null");
+}
+
+/// `Permissions-Policy` takes it away; insecure documents never had it.
+#[test]
+fn documents_need_the_policy_and_a_secure_origin() {
+    use lumen_common::security::{DocSecurity, PermissionsPolicy};
+    let page = |url: &str, policy: Option<&str>| {
+        let mut doc = media_doc();
+        doc.url = lumen_common::Url::parse(url).expect("url");
+        let mut security = DocSecurity::of_url(&doc.url);
+        security.policy = PermissionsPolicy::top_level(&security.origin, policy);
+        doc.security = Some(Box::new(security));
+        fixture_with_media(doc, FakeMedia::new())
+    };
+    let mut f = page("https://example.com/", Some("encrypted-media=()"));
+    assert_eq!(
+        answer(&mut f, &format!("{ACCESS}.catch(String)")),
+        "SecurityError: Failed to execute 'requestMediaKeySystemAccess' on 'Navigator': requestMediaKeySystemAccess is disabled by permissions policy."
+    );
+    let mut f = page("http://example.com/", None);
+    let names = "[navigator.requestMediaKeySystemAccess, window.MediaKeys, HTMLMediaElement.prototype.setMediaKeys, window.MediaEncryptedEvent].map(v => typeof v).join()";
+    assert_eq!(f.eval(names), "undefined,undefined,undefined,function");
 }

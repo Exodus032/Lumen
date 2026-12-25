@@ -25,7 +25,14 @@ pub struct Coefficients {
 
 /// `BiquadFilterNode.type` option values: lowpass, highpass, bandpass,
 /// lowshelf, highshelf, peaking, notch, allpass.
-pub fn coefficients(kind: u8, frequency: f32, nyquist: f64, detune: f32, q: f32, gain: f32) -> Coefficients {
+pub fn coefficients(
+    kind: u8,
+    frequency: f32,
+    nyquist: f64,
+    detune: f32,
+    q: f32,
+    gain: f32,
+) -> Coefficients {
     let scale = |k: f64| Coefficients {
         b: [k, 0.0, 0.0],
         a: [0.0; 2],
@@ -67,7 +74,11 @@ pub fn coefficients(kind: u8, frequency: f32, nyquist: f64, detune: f32, q: f32,
             let low = kind == 3;
             let a = amplitude();
             if !inside {
-                return scale(if (frequency == 1.0) == low { a * a } else { 1.0 });
+                return scale(if (frequency == 1.0) == low {
+                    a * a
+                } else {
+                    1.0
+                });
             }
             let sign = if low { 1.0 } else { -1.0 };
             let k = cos * sign;
@@ -140,12 +151,16 @@ impl Coefficients {
 
 /// Magnitude and phase of a rational transfer function at `frequencies`
 /// (Hz); NaN outside `0..=nyquist`.
-pub fn frequency_response(b: &[f64], a: &[f64], nyquist: f64, frequencies: &[f32]) -> (Vec<f32>, Vec<f32>) {
+pub fn frequency_response(
+    b: &[f64],
+    a: &[f64],
+    nyquist: f64,
+    frequencies: &[f32],
+) -> (Vec<f32>, Vec<f32>) {
     let evaluate = |coefficients: &[f64], (zr, zi): (f64, f64)| {
-        coefficients
-            .iter()
-            .rev()
-            .fold((0.0, 0.0), |(r, i), &c| (r * zr - i * zi + c, r * zi + i * zr))
+        coefficients.iter().rev().fold((0.0, 0.0), |(r, i), &c| {
+            (r * zr - i * zi + c, r * zi + i * zr)
+        })
     };
     frequencies
         .iter()
@@ -214,8 +229,7 @@ impl Biquad {
             self.history.resize(input.len(), [0.0; 4]);
         }
         let nyquist = rate / 2.0;
-        let compute =
-            |kind: u8, [f, d, q, g]: [f32; 4]| coefficients(kind, f, nyquist, d, q, g);
+        let compute = |kind: u8, [f, d, q, g]: [f32; 4]| coefficients(kind, f, nyquist, d, q, g);
         if varying {
             self.key = None;
             for k in 0..QUANTUM {
@@ -267,7 +281,11 @@ const IIR_ORDER: usize = 20;
 
 impl Iir {
     pub fn new(mut feedforward: Vec<f64>, mut feedback: Vec<f64>) -> Iir {
-        let scale = feedback.first().copied().filter(|&a| a != 0.0).unwrap_or(1.0);
+        let scale = feedback
+            .first()
+            .copied()
+            .filter(|&a| a != 0.0)
+            .unwrap_or(1.0);
         for c in feedforward.iter_mut().chain(&mut feedback) {
             *c /= scale;
         }
@@ -319,7 +337,13 @@ mod tests {
         input[0][0] = 1.0;
         input[2][5] = 1.0;
         let mut output = [[1.0; QUANTUM]; 3];
-        filter.process(48_000.0, false, |_| [1000.0, 0.0, 1.0, 0.0], &input, &mut output);
+        filter.process(
+            48_000.0,
+            false,
+            |_| [1000.0, 0.0, 1.0, 0.0],
+            &input,
+            &mut output,
+        );
         assert!(output[1].iter().all(|&y| y == 0.0));
         assert!(output[0][3] > 0.0);
         assert_eq!(output[0][..100], output[2][5..105]);
@@ -337,7 +361,13 @@ mod tests {
                 let mut filter = Biquad::new();
                 filter.kind = kind;
                 let mut output = [[0.0; QUANTUM]; 2];
-                filter.process(48_000.0, varying, |_| [900.0, 100.0, 2.0, 5.0], &input, &mut output);
+                filter.process(
+                    48_000.0,
+                    varying,
+                    |_| [900.0, 100.0, 2.0, 5.0],
+                    &input,
+                    &mut output,
+                );
                 output
             };
             assert_eq!(run(true), run(false), "type {kind}");

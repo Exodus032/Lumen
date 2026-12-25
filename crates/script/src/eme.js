@@ -198,7 +198,8 @@ const later = answer => new Promise((resolve, reject) => task(() => {
   resolve();
   if (next) task(next);
 }));
-const changed = s => () => dispatch(s, new Event('keystatuseschange'));
+const fire = (s, e) => { e[I.EV].trusted = true; dispatch(s, e); };
+const changed = s => () => fire(s, new Event('keystatuseschange'));
 const shortened = s => (s.length > 64 ? s.slice(0, 64) + '...' : s);
 const quoted = bytes => shortened(Array.from(bytes, b => (b === 34 || b === 92 ? '\\' + String.fromCharCode(b) : b < 32 || b > 126 ? '\\u' + b.toString(16).toUpperCase().padStart(4, '0') : String.fromCharCode(b))).join(''));
 // The key ids that initialization data names.
@@ -281,7 +282,7 @@ defineProps(MediaKeySession.prototype, {
       k.id = Array.from(new Uint8Array(N.random(8)), b => b.toString(16).toUpperCase().padStart(2, '0')).join('');
       k.callable = true;
       const message = Uint8Array.from(JSON.stringify({ kids, type: 'temporary' }), c => c.charCodeAt(0)).buffer;
-      return () => dispatch(this, new MediaKeyMessageEvent('message', { messageType: 'license-request', message }));
+      return () => fire(this, new MediaKeyMessageEvent('message', { messageType: 'license-request', message }));
     });
   },
   async load(sessionId) {
