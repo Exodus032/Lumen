@@ -479,6 +479,15 @@ pub(crate) struct DocState {
 }
 
 impl DocState {
+    /// The document goes away: the frames the engine has not listed, and no
+    /// script starts another.
+    pub(crate) fn close_frames(&mut self) -> Vec<crate::frames::StartedFrame> {
+        self.frame_starter = None;
+        let mut unlisted = std::mem::take(&mut self.started_frames);
+        unlisted.append(&mut self.discarded_frames);
+        unlisted
+    }
+
     /// A gesture of the user is going on or was a moment ago.
     pub(crate) fn activation(&self) -> bool {
         self.user_activation

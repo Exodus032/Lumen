@@ -26433,6 +26433,7 @@ typedef struct JSParseState {
     bool allow_html_comments;
     /* Lumen patch: source positions as in V8 (see js_col()) */
     bool is_platform; /* a `lumen:` file: positions of calls only */
+    bool strip_source; /* JS_EVAL_FLAG_STRIP_SOURCE */
     int8_t is_ascii; /* 0: unknown, 1, -1 */
     /* names on the way to a function without one (V8's FuncNameInferrer) */
     struct JSInferredName {
@@ -29427,6 +29428,17 @@ static bool js_is_call(JSParseState *s)
 
 /* Names the functions of the expression just parsed, whose value goes to the
    names collected. A function that gets 'name' itself as its own needs none. */
+/* Lumen patch: the text of a function, unless it is not to be kept */
+static int js_keep_source(JSParseState *s, JSFunctionDef *fd, const uint8_t *start, const uint8_t *end)
+{
+    if (s->strip_source)
+        return 0;
+    js_free(s->ctx, fd->source);
+    fd->source_len = end - start;
+    fd->source = js_strndup(s->ctx, (const char *)start, fd->source_len);
+    return fd->source ? 0 : -1;
+}
+
 static void js_infer_names(JSParseState *s, bool is_own_name)
 {
     JSContext *ctx = s->ctx;
@@ -30278,10 +30290,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
     put_u32(fd->byte_code.buf + ctor_cpool_offset, ctor_fd->parent_cpool_idx);
 
     /* store the class source code in the constructor. */
-    js_free(ctx, ctor_fd->source);
-    ctor_fd->source_len = s->buf_ptr - class_start_ptr;
-    ctor_fd->source = js_strndup(ctx, (const char *)class_start_ptr, ctor_fd->source_len);
-    if (!ctor_fd->source)
+    if (js_keep_source(s, ctor_fd, class_start_ptr, s->buf_ptr))
         goto fail;
 
     /* consume the '}' */
@@ -42566,9 +42575,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
             /* save the function source code */
             /* the end of the function source code is after the last
                 token of the function source stored into s->last_ptr */
-            fd->source_len = s->last_ptr - ptr;
-            fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
-            if (!fd->source)
+            if (js_keep_source(s, fd, ptr, s->last_ptr))
                 goto fail;
 
             goto done;
@@ -42604,9 +42611,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         }
 
         /* save the function source code */
-        fd->source_len = s->buf_ptr - ptr;
-        fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
-        if (!fd->source)
+        if (js_keep_source(s, fd, ptr, s->buf_ptr))
             goto fail;
 
         if (next_token(s)) {
@@ -42955,6 +42960,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     bool is_strict_mode;
 
     js_parse_init(ctx, s, input, input_len, filename, line);
+    s->strip_source = (flags & JS_EVAL_FLAG_STRIP_SOURCE) != 0;
     skip_shebang(&s->buf_ptr, s->buf_end);
 
     eval_type = flags & JS_EVAL_TYPE_MASK;

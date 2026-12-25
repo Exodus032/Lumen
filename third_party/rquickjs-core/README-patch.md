@@ -16,3 +16,5 @@ Changes are marked `Lumen patch`.
   context without an owner that prototype is new and nothing else holds it: the
   object was made with a freed one. Found by a stress build ("Stress builds" in
   `rquickjs-sys/README-patch.md`) running `dead_realms.rs`.
+- `src/value/module.rs`: `Module::declare_without_source`, which passes the
+  engine's `JS_EVAL_FLAG_STRIP_SOURCE`.

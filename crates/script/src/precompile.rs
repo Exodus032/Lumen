@@ -340,11 +340,10 @@ impl Compiler {
         let mut input = Vec::with_capacity(job.source.len() + 1);
         input.extend_from_slice(job.source.as_bytes());
         input.push(0);
-        let flags = if job.strip {
-            qjs::JS_WRITE_OBJ_BYTECODE | qjs::JS_WRITE_OBJ_STRIP_SOURCE
-        } else {
-            qjs::JS_WRITE_OBJ_BYTECODE
-        };
+        let mut flags = qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY;
+        if job.strip {
+            flags |= crate::context::JS_EVAL_FLAG_STRIP_SOURCE;
+        }
         // SAFETY: `self.rt`/`self.ctx` are live and owned by this thread
         // (created by it, freed only in `Drop`). `input` is NUL-terminated
         // as `JS_Eval` requires and outlives the call. `fun` is consumed
@@ -359,7 +358,7 @@ impl Compiler {
                 input.as_ptr().cast(),
                 job.source.len() as _,
                 file.as_ptr(),
-                (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32,
+                flags as i32,
             );
             drop(input);
             if qjs::JS_IsException(fun) {
@@ -367,7 +366,8 @@ impl Compiler {
                 return None;
             }
             let mut size = 0;
-            let buf = qjs::JS_WriteObject(self.ctx, &mut size, fun, flags as i32);
+            let buf =
+                qjs::JS_WriteObject(self.ctx, &mut size, fun, qjs::JS_WRITE_OBJ_BYTECODE as i32);
             qjs::JS_FreeValue(self.ctx, fun);
             if buf.is_null() {
                 qjs::JS_FreeValue(self.ctx, qjs::JS_GetException(self.ctx));

@@ -166,6 +166,12 @@ made by `lumen:` files keep nothing.
 The enumeration asks a proxy for `ownKeys` and `getPrototypeOf` first, and for
 `getOwnPropertyDescriptor` when the loop reaches the key, as V8 does.
 
+## Functions without their source text
+
+`JS_EVAL_FLAG_STRIP_SOURCE` compiles without a copy of the text in every
+function (nested ones have theirs again: more than half of a module's memory).
+Lumen finds the text of such functions itself (`crates/script/src/fnsource.rs`).
+
 ## Muted errors
 
 `JS_MuteScript(ctx, file)` mutes the errors of a script (HTML's "muted

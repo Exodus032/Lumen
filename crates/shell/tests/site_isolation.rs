@@ -863,8 +863,8 @@ add('boxed', { sandbox: 'allow-scripts', srcdoc: doc('boxed') });
 const W = add('worker', {});
 new W.Worker('data:text/javascript,postMessage(navigator.userAgent)').onmessage = e => postMessage(['worker', e.data, 'object'], '*');
 "#;
-    let web = Arc::new(Web::default().page("https://www.youtube.com/", &html(page)));
-    let logs = collect(tab(&web, None), "https://www.youtube.com/", ended);
+    let web = Arc::new(Web::default().page("https://www.google.com/", &html(page)));
+    let logs = collect(tab(&web, None), "https://www.google.com/", ended);
     assert_eq!(
         lines(&logs, "ua "),
         [

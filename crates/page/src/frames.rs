@@ -1320,9 +1320,16 @@ impl Engine {
         self.frames.iter().any(|s| s.requested && !s.loaded)
     }
 
-    /// Drop every child frame (navigation, tab shutdown, crash).
+    /// Drop every child frame (navigation, tab shutdown, crash). Those script
+    /// started since the last [`Self::sync_frames`] go too: the document holds
+    /// them, their realms its runtime, and that the document.
     pub(crate) fn drop_frames(&mut self) {
         self.frames.clear();
+        if let Some(state) = self.state() {
+            let unlisted = state.borrow_mut().close_frames();
+            // (Their engines ask the document as they go.)
+            drop(unlisted);
+        }
         self.focus_frame = None;
         self.hover_frame = None;
         self.chooser_frames.clear();
@@ -2002,7 +2009,9 @@ pub(crate) fn install_frame_starter(
             // (An insertion dispatches the `load` of a blank frame itself.)
             match started.spec.about_blank() {
                 true if !inserted => engine.emit(EngineEvent::LoadFinished),
-                true => {}
+                // The report of that document is no navigation: read later,
+                // it would make the page wait for the frame's load again.
+                true => while started.runtime.from_child.try_recv().is_ok() {},
                 false => realms.initial(element),
             }
         }

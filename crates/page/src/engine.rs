@@ -565,9 +565,7 @@ impl Drop for Engine {
     /// go before this engine's own script context: they hold `Persistent`
     /// references into it.
     fn drop(&mut self) {
-        self.frames.clear();
-        self.focus_frame = None;
-        self.hover_frame = None;
+        self.drop_frames();
         self.place.leave();
     }
 }
@@ -2097,6 +2095,7 @@ impl Engine {
     /// The pipeline panicked: report it and show the crash page.
     fn crash(&mut self, message: String) {
         // Drops the script context and the document (whole JS heap).
+        self.drop_frames();
         self.content = Content::Crashed(message.clone());
         self.load = None;
         self.pointer = Pointer::default();
