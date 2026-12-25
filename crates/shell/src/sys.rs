@@ -1279,7 +1279,7 @@ mod tests {
             let desktop = CreateDesktopW(name, null(), null(), 0, ALL, null());
             assert!(!desktop.is_null() && SetThreadDesktop(desktop) != 0);
         }
-        assert_eq!(super::clipboard_text(), None);
+        // (An earlier run may have left something: such stations share a name.)
         for text in ["a\r\nb\n\n", " \u{1F600} ä", "x"] {
             assert!(super::set_clipboard_text(text));
             assert_eq!(super::clipboard_text().as_deref(), Some(text));
