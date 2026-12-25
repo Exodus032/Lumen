@@ -1513,7 +1513,9 @@ I.frameShown = id => N.connected(id) && N.rects(id).length > 0;
 I.windowSize = () => { const own = N.fromParent('windowSize'); if (own) return own; const v = N.viewport(); return [v[0], v[1] + 76]; };
 const frameGone = () => N.frameIsFrame() && N.fromParent('frameKept') === false;
 // A frame without a box has no viewport.
-const frameHidden = I.frameHidden = () => N.frameIsFrame() && N.fromParent('frameShown') === false;
+// (Asked with every size of the window; a document stays a frame's or not.)
+let framed;
+const frameHidden = I.frameHidden = () => (framed ??= N.frameIsFrame()) && N.fromParent('frameShown') === false;
 getters(G, {
   window() { return G; },
   // (A removed frame has neither, and is closed.)
@@ -1536,8 +1538,8 @@ const REPLACED = {
   clientInformation() { return G.navigator; },
   // Whole CSS px, truncated (Chrome's `long`; zoomed viewports are
   // fractional).
-  innerWidth() { return frameHidden() ? 0 : Math.trunc(N.viewport()[0]); },
-  innerHeight() { return frameHidden() ? 0 : Math.trunc(N.viewport()[1]); },
+  innerWidth() { return framed !== false && frameHidden() ? 0 : Math.trunc(N.viewport()[0]); },
+  innerHeight() { return framed !== false && frameHidden() ? 0 : Math.trunc(N.viewport()[1]); },
   // The browser window, in frames too. It includes the browser UI above the
   // page (the shell's `CHROME_H`, 76 px).
   outerWidth() { return I.windowSize()[0]; },

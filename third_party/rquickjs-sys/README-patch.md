@@ -296,6 +296,10 @@ interpreter loop, property creation and calls. Changes, each marked
   one by one.
 - Lookups of names on arrays (`array.push`) go on to the prototype without
   the exotic slow path.
+- The check that a member is called on an object of its interface
+  (`lumen_implements()`) walks many prototypes; a small cache per runtime
+  keeps which prototype leads to which. Changing, swapping or freeing an
+  object on such a way (`is_prototype`) starts a new epoch, which voids it.
 - The allocator keeps the last arena of a size class instead of unmapping
   and mapping it again for each object of a loop.
 

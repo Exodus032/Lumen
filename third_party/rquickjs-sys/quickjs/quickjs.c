@@ -445,6 +445,13 @@ struct JSRuntime {
     JSValue *kept_objects;
     int kept_count, kept_size;
     uint32_t kept_epoch;
+    /* Lumen patch: which prototypes lead to which others (lumen_implements).
+       Entries of another epoch are void. */
+    struct {
+        JSObject *proto, *home;
+        uint32_t epoch;
+    } implements_cache[64];
+    uint32_t implements_epoch;
     /* Lumen patch: the last value thrown that is no error (js_note_throw) */
     JSValueConst throw_value;
     JSAtom throw_file;
@@ -7834,6 +7841,8 @@ static void free_object(JSRuntime *rt, JSObject *p)
     JSShape *sh;
     JSShapeProperty *pr;
 
+    if (p->is_prototype)
+        rt->implements_epoch++;
     p->free_mark = 1; /* used to tell the object is invalid when
                          freeing cycles */
     /* free all the fields */
@@ -11162,6 +11171,7 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
     if (proto)
         proto->is_prototype = true;
     if (p->is_prototype) {
+        ctx->rt->implements_epoch++;
         /* track modification of Array.prototype */
         if (unlikely(p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]))) {
             ctx->std_array_prototype = false;
@@ -20921,6 +20931,7 @@ void JS_SwapObjects(JSContext *ctx, JSValueConst a, JSValueConst b)
     q = JS_VALUE_GET_OBJ(b);
     if (p == q)
         return;
+    ctx->rt->implements_epoch++;
     t = *p;
     *p = *q;
     *q = t;
@@ -21452,11 +21463,11 @@ static bool lumen_is_platform_proxy(JSObject *p)
 
 /* Lumen patch: whether the interface with prototype `home` is on the
    prototype chain of `p`. */
-static force_inline bool lumen_implements(JSObject *p, JSObject *home)
+static no_inline bool lumen_leads_to(JSObject *p, JSObject *home)
 {
-    if (p == home)
-        return false;
     for(;;) {
+        /* (a change of one starts a new epoch) */
+        p->is_prototype = 1;
         if (unlikely(p->class_id == JS_CLASS_PROXY)) {
             if (!p->u.proxy_data || JS_VALUE_GET_TAG(p->u.proxy_data->target) != JS_TAG_OBJECT)
                 return false;
@@ -21469,6 +21480,35 @@ static force_inline bool lumen_implements(JSObject *p, JSObject *home)
         if (p == home)
             return true;
     }
+}
+
+static force_inline bool lumen_implements(JSRuntime *rt, JSObject *p, JSObject *home)
+{
+    JSObject *proto;
+    uint32_t h;
+
+    if (p == home)
+        return false;
+    if (unlikely(p->class_id == JS_CLASS_PROXY))
+        return lumen_leads_to(p, home);
+    proto = p->shape->proto;
+    if (!proto)
+        return false;
+    if (proto == home)
+        return true;
+    /* The way from a prototype of the platform up to another one takes many
+       steps, and each call of a member asks for it. */
+    h = (((uintptr_t)proto >> 4) ^ ((uintptr_t)home >> 5)) & (countof(rt->implements_cache) - 1);
+    if (likely(rt->implements_cache[h].proto == proto && rt->implements_cache[h].home == home &&
+               rt->implements_cache[h].epoch == rt->implements_epoch))
+        return true;
+    if (!lumen_leads_to(proto, home))
+        return false;
+    home->is_prototype = 1;
+    rt->implements_cache[h].proto = proto;
+    rt->implements_cache[h].home = home;
+    rt->implements_cache[h].epoch = rt->implements_epoch;
+    return true;
 }
 
 /* Lumen patch: script replaces what `pr` holds. A member of an interface is
@@ -21713,7 +21753,7 @@ static force_inline int lumen_check_member(JSContext *ctx, JSObject *f, JSValueC
             receiver = JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT ||
                 (JS_VALUE_GET_OBJ(obj)->class_id == JS_CLASS_PROXY &&
                  !lumen_is_platform_proxy(JS_VALUE_GET_OBJ(obj))) ||
-                !lumen_implements(JS_VALUE_GET_OBJ(obj), home);
+                !lumen_implements(ctx->rt, JS_VALUE_GET_OBJ(obj), home);
         }
         if (likely(!receiver && argc >= needed))
             return 0;
@@ -21968,7 +22008,7 @@ static JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst f
         }
     }
     p = JS_VALUE_GET_OBJ(func_obj);
-    if (p->is_member && lumen_check_member(caller_ctx, p, this_obj, argc, argv, flags, &ret_val))
+    if (unlikely(p->is_member) && lumen_check_member(caller_ctx, p, this_obj, argc, argv, flags, &ret_val))
         return ret_val;
     if (unlikely(p->class_id != JS_CLASS_BYTECODE_FUNCTION)) {
         JSClassCall *call_func;
