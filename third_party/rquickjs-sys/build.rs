@@ -145,6 +145,7 @@ fn main() {
         "quickjs-c-atomics.h",
         "quickjs.h",
         "v8-math.h",
+        "quickjs-stress.h",
     ];
 
     let source_files = [
@@ -160,6 +161,12 @@ fn main() {
 
     #[cfg(feature = "disable-assertions")]
     defines.push(("NDEBUG".into(), None));
+
+    // Lumen patch: the memory checks of README-patch.md, "Stress builds".
+    println!("cargo:rerun-if-env-changed=LUMEN_JS_STRESS");
+    if env::var_os("LUMEN_JS_STRESS").is_some() {
+        defines.push(("LUMEN_STRESS".into(), None));
+    }
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
 
@@ -281,6 +288,9 @@ fn main() {
 
     for (name, value) in &defines {
         builder.define(name, *value);
+    }
+    if env::var_os("LUMEN_JS_STRESS").is_some() {
+        builder.opt_level(1);
     }
 
     for src in &source_files {

@@ -144,7 +144,9 @@ class FileReader extends EventTarget {
 I.lateHandlers(FileReader, type => ' loadstart progress abort error load loadend '.includes(` ${type} `));
 for (const [m, conv] of [['readAsText', b => N.utf8Decode(toLatin1(b[KEY].bytes), false, false)], ['readAsDataURL', dataUrlOf], ['readAsArrayBuffer', b => b[KEY].bytes.slice().buffer], ['readAsBinaryString', b => toLatin1(b[KEY].bytes)]]) {
   FileReader.prototype[m] = { [m](blob) {
-    const k = this[KEY];
+    const k = this[KEY], failed = `Failed to execute '${m}' on 'FileReader': `;
+    if (!(blob instanceof Blob)) throw new TypeError(failed + "parameter 1 is not of type 'Blob'.");
+    if (k.state === 1) throw domErr('InvalidStateError', failed + 'The object is already busy reading Blobs.');
     k.state = 1;
     dispatch(this, new ProgressEvent('loadstart'));
     setTimeout(() => {

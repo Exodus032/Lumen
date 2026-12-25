@@ -332,6 +332,10 @@ typedef struct JSMallocBlockHeader {
     _Alignas(JS_ARENA_ALIGN) uint8_t user_data[];
 } JSMallocBlockHeader;
 
+#ifdef LUMEN_STRESS
+#include "quickjs-stress.h"
+#endif
+
 typedef struct JSArena {
     struct list_head free_link;   /* in free_arena_list[idx] while not full */
     struct list_head link;        /* in arena_list[idx] for the whole lifetime */
@@ -373,7 +377,15 @@ typedef struct JSClass {
 
 struct JSRuntime {
     JSMallocFunctions mf;
+#ifdef LUMEN_STRESS
+    JSStressState stress;
+#endif
     JSMallocState malloc_state;
+    /* Lumen patch: > 0 while code runs that cannot clean up after a failed
+       allocation (the compiler, the setup of a context): allocations then
+       pass the limit, and js_over_limit() is asked at places that can. Only
+       the system refusing memory remains, which ends the process. */
+    int no_fail;
     JSArenaState arena_state;
     const char *rt_info;
 
@@ -433,6 +445,13 @@ struct JSRuntime {
     JSValue *kept_objects;
     int kept_count, kept_size;
     uint32_t kept_epoch;
+    /* Lumen patch: which prototypes lead to which others (lumen_implements).
+       Entries of another epoch are void. */
+    struct {
+        JSObject *proto, *home;
+        uint32_t epoch;
+    } implements_cache[64];
+    uint32_t implements_epoch;
     /* Lumen patch: the last value thrown that is no error (js_note_throw) */
     JSValueConst throw_value;
     JSAtom throw_file;
@@ -579,6 +598,9 @@ typedef struct JSVarRef {
    is always the object/header pointer (whose address equals the GC header's,
    since the header is the first member). */
 static inline JSMallocBlockHeader *js_rc(const void *p) {
+#ifdef LUMEN_STRESS
+    js_stress_check(p);
+#endif
     return (JSMallocBlockHeader *)((uint8_t *)(uintptr_t)p - offsetof(JSMallocBlockHeader, user_data));
 }
 #define JS_REF_COUNT(p) (js_rc(p)->ref_count)
@@ -1837,7 +1859,10 @@ JSValue JS_DupValueRT(JSRuntime *rt, JSValueConst v)
 static void js_trigger_gc(JSRuntime *rt, size_t size)
 {
     bool force_gc;
-#ifdef FORCE_GC_AT_MALLOC
+#if defined(LUMEN_STRESS)
+    force_gc = rt->stress.gc_every && ++rt->stress.gc_count % rt->stress.gc_every == 0;
+    force_gc |= rt->malloc_state.malloc_size + size > rt->malloc_gc_threshold;
+#elif defined(FORCE_GC_AT_MALLOC)
     force_gc = true;
 #else
     force_gc = ((rt->malloc_state.malloc_size + size) >
@@ -1955,6 +1980,176 @@ static no_inline void *arena_calloc_large(JSRuntime *rt, size_t size)
     b->block_size_idx = 0xff; /* fail safe */
     return b->user_data;
 }
+
+#ifdef LUMEN_STRESS
+
+static void js_arena_free(JSRuntime *rt, void *ptr);
+
+static void *js_arena_malloc(JSRuntime *rt, size_t size)
+{
+    JSStressState *st = &rt->stress;
+    JSStressBlock *s;
+
+    st->allocs++;
+    if (st->fail_at && st->allocs == st->fail_at) {
+        if (st->stacks) {
+            void *tab[STRESS_DEPTH] = { NULL };
+            js_stress_capture(tab, STRESS_DEPTH);
+            js_stress_stack("refused", tab, STRESS_DEPTH);
+        }
+        if (!rt->no_fail)
+            return NULL;
+        st->refused = true; /* js_over_limit() */
+    }
+    if (size > (size_t)1 << 31)
+        return NULL;
+    s = malloc(sizeof(*s) + size + STRESS_GUARD_SIZE);
+    if (!s)
+        return NULL;
+    memset(s, 0, sizeof(*s));
+    s->size = size;
+    s->seq = st->allocs;
+    s->magic = STRESS_LIVE;
+    s->b.u.block_idx = JS_ARENA_FREE_NIL;
+    memset(s->b.user_data, 0xcd, size);
+    memset(s->b.user_data + size, STRESS_GUARD, STRESS_GUARD_SIZE);
+    if (st->stacks) {
+        s->stacks = calloc(STRESS_DEPTH * 2, sizeof(*s->stacks));
+        if (s->stacks)
+            js_stress_capture(s->stacks, st->stacks);
+    }
+    list_add_tail(&s->link, &st->live);
+    return s->b.user_data;
+}
+
+static void js_stress_drop(JSStressState *st, JSStressBlock *s)
+{
+    size_t i;
+    for (i = 0; i < s->size; i++)
+        if (s->b.user_data[i] != STRESS_FILL)
+            js_stress_fail("a freed block was written to", s);
+    list_del(&s->link);
+    st->kept_size -= s->size + sizeof(*s);
+    free(s->stacks);
+    free(s);
+}
+
+static void js_arena_free(JSRuntime *rt, void *ptr)
+{
+    JSStressState *st = &rt->stress;
+    JSStressBlock *s;
+    int i;
+
+    if (!ptr)
+        return;
+    js_stress_check(ptr);
+    s = js_stress_block(ptr);
+    for (i = 0; i < STRESS_GUARD_SIZE; i++)
+        if (s->b.user_data[s->size + i] != STRESS_GUARD)
+            js_stress_fail("written past the end of a block", s);
+    s->magic = STRESS_FREED;
+    memset(s->b.user_data, STRESS_FILL, s->size);
+    if (s->stacks)
+        js_stress_capture(s->stacks + STRESS_DEPTH, rt->stress.stacks);
+    list_del(&s->link);
+    list_add_tail(&s->link, &st->kept);
+    st->kept_size += s->size + sizeof(*s);
+    while (st->kept_size > st->kept_max)
+        js_stress_drop(st, list_entry(st->kept.next, JSStressBlock, link));
+}
+
+static size_t js_arena_usable_size(JSRuntime *rt, const void *ptr)
+{
+    if (!ptr)
+        return 0;
+    js_stress_check(ptr);
+    return js_stress_block(ptr)->size;
+}
+
+static void *js_arena_realloc(JSRuntime *rt, void *ptr, size_t size)
+{
+    JSStressBlock *s, *n;
+    void *new_ptr;
+
+    js_stress_check(ptr);
+    new_ptr = js_arena_malloc(rt, size);
+    if (!new_ptr)
+        return NULL;
+    s = js_stress_block(ptr);
+    n = js_stress_block(new_ptr);
+    n->b.gc_obj_type = s->b.gc_obj_type;
+    n->b.mark = s->b.mark;
+    n->b.ref_count = s->b.ref_count;
+    memcpy(new_ptr, ptr, size < s->size ? size : s->size);
+    js_arena_free(rt, ptr);
+    return new_ptr;
+}
+
+static void *js_arena_calloc(JSRuntime *rt, size_t count, size_t size)
+{
+    void *ptr = js_arena_malloc(rt, count * size);
+    return ptr ? memset(ptr, 0, count * size) : NULL;
+}
+
+/* at the end of the runtime: nothing may be left */
+static void js_arena_free_all(JSRuntime *rt)
+{
+    JSStressState *st = &rt->stress;
+    struct list_head *el;
+    int n = 0;
+
+    while (!list_empty(&st->kept))
+        js_stress_drop(st, list_entry(st->kept.next, JSStressBlock, link));
+    list_for_each(el, &st->live) {
+        if (n++ < 20) {
+            if (n == 1)
+                fprintf(stderr, "JS STRESS: leaked\n");
+            js_stress_describe(list_entry(el, JSStressBlock, link));
+        }
+    }
+    if (n > 0) {
+        fprintf(stderr, "  %d blocks\n", n);
+        js_stress_fail("memory leaked", NULL);
+    }
+}
+
+static void js_stress_init(JSRuntime *rt)
+{
+    JSStressState *st = &rt->stress;
+    init_list_head(&st->live);
+    init_list_head(&st->kept);
+    st->gc_every = js_stress_env("LUMEN_JS_STRESS_GC", 0);
+    st->stacks = js_stress_env("LUMEN_JS_STRESS_STACKS", 0);
+    if (st->stacks > STRESS_DEPTH)
+        st->stacks = STRESS_DEPTH;
+    st->kept_max = (size_t)js_stress_env("LUMEN_JS_STRESS_KEEP", 32) << 20;
+#ifdef _WIN32
+    {
+        static volatile LONG once;
+        if (!InterlockedExchange(&once, 1))
+            AddVectoredExceptionHandler(1, js_stress_fault);
+    }
+#endif
+}
+
+/* The nth allocation from now on fails, once (0: none). Returns the number
+   of allocations so far. */
+uint64_t JS_StressFailAt(JSRuntime *rt, uint64_t n)
+{
+    rt->stress.fail_at = n ? rt->stress.allocs + n : 0;
+    rt->stress.refused = false;
+    return rt->stress.allocs;
+}
+
+#else
+/* only in a stress build */
+uint64_t JS_StressFailAt(JSRuntime *rt, uint64_t n)
+{
+    (void)rt;
+    (void)n;
+    return 0;
+}
+
 
 static void *js_arena_malloc(JSRuntime *rt, size_t size)
 {
@@ -2139,6 +2334,28 @@ static void js_arena_free_all(JSRuntime *rt)
     }
 }
 
+#endif /* LUMEN_STRESS */
+
+/* see JSRuntime.no_fail */
+static no_inline void js_check_no_fail(JSRuntime *rt)
+{
+    if (rt->no_fail) {
+        fprintf(stderr, "out of memory\n");
+        abort();
+    }
+}
+
+static inline bool js_over_limit(JSRuntime *rt)
+{
+#ifdef LUMEN_STRESS
+    if (rt->stress.refused) {
+        rt->stress.refused = false;
+        return true;
+    }
+#endif
+    return unlikely(rt->malloc_state.malloc_size > rt->malloc_state.malloc_limit - 1);
+}
+
 void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
 {
     void *ptr;
@@ -2153,12 +2370,14 @@ void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
 
     s = &rt->malloc_state;
     /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
-    if (unlikely(s->malloc_size + (count * size) > s->malloc_limit - 1))
+    if (unlikely(s->malloc_size + (count * size) > s->malloc_limit - 1) && !rt->no_fail)
         return NULL;
 
     ptr = js_arena_calloc(rt, count, size);
-    if (!ptr)
+    if (unlikely(!ptr)) {
+        js_check_no_fail(rt);
         return NULL;
+    }
 
     s->malloc_count++;
     s->malloc_size += js_arena_usable_size(rt, ptr) + MALLOC_OVERHEAD;
@@ -2176,12 +2395,14 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
 
     s = &rt->malloc_state;
     /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
-    if (unlikely(s->malloc_size + size > s->malloc_limit - 1))
+    if (unlikely(s->malloc_size + size > s->malloc_limit - 1) && !rt->no_fail)
         return NULL;
 
     ptr = js_arena_malloc(rt, size);
-    if (!ptr)
+    if (unlikely(!ptr)) {
+        js_check_no_fail(rt);
         return NULL;
+    }
 
     s->malloc_count++;
     s->malloc_size += js_arena_usable_size(rt, ptr) + MALLOC_OVERHEAD;
@@ -2223,12 +2444,14 @@ void *js_realloc_rt(JSRuntime *rt, void *ptr, size_t size)
     old_size = js_arena_usable_size(rt, ptr);
     s = &rt->malloc_state;
     /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
-    if (s->malloc_size + size - old_size > s->malloc_limit - 1)
+    if (s->malloc_size + size - old_size > s->malloc_limit - 1 && !rt->no_fail)
         return NULL;
 
     ptr = js_arena_realloc(rt, ptr, size);
-    if (!ptr)
+    if (unlikely(!ptr)) {
+        js_check_no_fail(rt);
         return NULL;
+    }
 
     s->malloc_size += js_arena_usable_size(rt, ptr) - old_size;
     return ptr;
@@ -2526,6 +2749,9 @@ JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options)
     ms.malloc_size += rt->mf.js_malloc_usable_size(rt) + MALLOC_OVERHEAD;
     rt->malloc_state = ms;
     js_arena_init(rt);
+#ifdef LUMEN_STRESS
+    js_stress_init(rt);
+#endif
     rt->malloc_gc_threshold = 256 * 1024;
 
     init_list_head(&rt->context_list);
@@ -2866,6 +3092,10 @@ void JS_SetRuntimeInfo(JSRuntime *rt, const char *s)
         rt->rt_info = s;
 }
 
+#ifdef LUMEN_STRESS
+static void js_stress_objects(JSRuntime *rt);
+#endif
+
 void JS_FreeRuntime(JSRuntime *rt)
 {
     struct list_head *el, *el1;
@@ -2930,6 +3160,9 @@ void JS_FreeRuntime(JSRuntime *rt)
     }
 #endif
 
+#ifdef LUMEN_STRESS
+    js_stress_objects(rt);
+#endif
     assert(list_empty(&rt->gc_obj_list));
 
     /* free the classes */
@@ -3119,8 +3352,8 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->error_stack_setter = JS_UNDEFINED;
     if (rt->stack_atom == JS_ATOM_NULL) {
         rt->kept_epoch = 1;
-    rt->throw_value = JS_UNINITIALIZED;
-    rt->stack_atom = js_symbol_to_atom(ctx, JS_NewSymbolFromAtom(ctx, JS_ATOM_stack, JS_ATOM_TYPE_PRIVATE));
+        rt->throw_value = JS_UNINITIALIZED;
+        rt->stack_atom = js_symbol_to_atom(ctx, JS_NewSymbolFromAtom(ctx, JS_ATOM_stack, JS_ATOM_TYPE_PRIVATE));
         rt->stack_limit_atom = JS_NewAtom(ctx, "stackTraceLimit");
         rt->computed_atom = JS_NewAtom(ctx, "<computed>");
         rt->static_init_atom = JS_NewAtom(ctx, "<static_initializer>");
@@ -3151,10 +3384,8 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
 JSContext *JS_NewContext(JSRuntime *rt)
 {
     JSContext *ctx;
+    rt->no_fail++;
     ctx = JS_NewContextRaw(rt);
-    if (!ctx)
-        return NULL;
-
     if (JS_AddIntrinsicBaseObjects(ctx) ||
         JS_AddIntrinsicDate(ctx) ||
         JS_AddIntrinsicEval(ctx) ||
@@ -3176,11 +3407,13 @@ JSContext *JS_NewContext(JSRuntime *rt)
                        "Uint8ClampedArray Float32Array Float64Array Float16Array DataView Map BigInt "
                        "Set Iterator WeakMap WeakSet Proxy Reflect FinalizationRegistry WeakRef "
                        "DisposableStack AsyncDisposableStack decodeURI decodeURIComponent encodeURI "
-                       "encodeURIComponent escape unescape eval isFinite isNaN")) {
+                       "encodeURIComponent escape unescape eval isFinite isNaN") || js_over_limit(rt)) {
+        rt->no_fail--;
         JS_FreeContext(ctx);
         return NULL;
     }
 
+    rt->no_fail--;
     return ctx;
 }
 
@@ -5396,6 +5629,7 @@ const char *JS_ToCStringLen2(JSContext *ctx, size_t *plen, JSValueConst val1,
         *plen = str_new->len;
     return (const char *)str8(str_new);
 fail:
+    JS_FreeValue(ctx, val);
     if (plen)
         *plen = 0;
     return NULL;
@@ -6671,6 +6905,7 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
                                      JSProperty *props)
 {
     JSObject *p;
+    bool failed = false;
     int i;
 
     js_trigger_gc(ctx->rt, sizeof(JSObject) + sizeof(JSProperty) * sh->prop_size);
@@ -6730,12 +6965,14 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
                 if (likely(sh == ctx->array_shape)) {
                     pr = &p->prop[0];
                 } else {
-                    /* only used for the first array */
-                    /* cannot fail */
+                    /* only used for arrays with another prototype */
                     pr = add_property(ctx, p, JS_ATOM_length,
                                       JS_PROP_WRITABLE | JS_PROP_LENGTH);
                 }
-                pr->u.value = js_int32(0);
+                if (likely(pr))
+                    pr->u.value = js_int32(0);
+                else
+                    failed = true;
             }
         }
         break;
@@ -6790,6 +7027,10 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     if (props) {
         for(i = 0; i < sh->prop_count; i++)
             p->prop[i] = props[i];
+    }
+    if (unlikely(failed)) {
+        JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
+        return JS_EXCEPTION;
     }
     return JS_MKPTR(JS_TAG_OBJECT, p);
 }
@@ -7554,6 +7795,8 @@ static void js_bound_function_finalizer(JSRuntime *rt, JSValueConst val)
     JSBoundFunction *bf = p->u.bound_function;
     int i;
 
+    if (!bf)
+        return;
     JS_FreeValueRT(rt, bf->func_obj);
     JS_FreeValueRT(rt, bf->this_val);
     for(i = 0; i < bf->argc; i++) {
@@ -7598,6 +7841,8 @@ static void free_object(JSRuntime *rt, JSObject *p)
     JSShape *sh;
     JSShapeProperty *pr;
 
+    if (p->is_prototype)
+        rt->implements_epoch++;
     p->free_mark = 1; /* used to tell the object is invalid when
                          freeing cycles */
     /* free all the fields */
@@ -9508,6 +9753,37 @@ static bool js_is_direct_next(JSStackFrame *sf, JSFunctionBytecode *b)
     return false;
 }
 
+#ifdef LUMEN_STRESS
+/* the objects that are left when all contexts are gone */
+static void js_stress_objects(JSRuntime *rt)
+{
+    struct list_head *el;
+    int n = 0;
+
+    if (list_empty(&rt->gc_obj_list))
+        return;
+    fprintf(stderr, "JS STRESS: objects leaked\n");
+    fflush(NULL);
+    list_for_each(el, &rt->gc_obj_list) {
+        JSGCObjectHeader *p = list_entry(el, JSGCObjectHeader, link);
+        if (n++ < 40) {
+            fprintf(stderr, "  type %d, %d references\n", JS_GC_TYPE(p), JS_REF_COUNT(p));
+            js_stress_describe(js_stress_block(p));
+            if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT) {
+                JSObject *o = (JSObject *)p;
+                char buf[ATOM_GET_STR_BUF_SIZE];
+                uint32_t i;
+                fprintf(stderr, "  class %d:", o->class_id);
+                for (i = 0; i < o->shape->prop_count && i < 12; i++)
+                    fprintf(stderr, " %s", JS_AtomGetStrRT(rt, buf, sizeof(buf), get_shape_prop(o->shape)[i].atom));
+                fprintf(stderr, "\n");
+            }
+        }
+    }
+    js_stress_fail("objects leaked", NULL);
+}
+#endif
+
 static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                             JSValueConst until, const char *filename,
                             int line_num, int col_num, int backtrace_flags)
@@ -9516,7 +9792,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     JSStackFrame *sf;
     JSStackTrace *st;
     JSTraceFrame *f;
-    JSValue obj, *slot;
+    JSValue obj, *slot, pending;
     JSObject *p;
     int limit, size = 10;
     JSAtom last_name = JS_ATOM_NULL;
@@ -9525,11 +9801,15 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     if (JS_VALUE_GET_TAG(error_val) != JS_TAG_OBJECT || rt->in_build_stack_trace)
         return;
     p = JS_VALUE_GET_OBJ(error_val);
+    /* (The error is often the pending exception. Running out of memory here
+       must neither replace nor free it.) */
+    pending = rt->current_exception;
+    rt->current_exception = JS_UNINITIALIZED;
     if (lumen_in_muted_script(ctx, filename) && !(backtrace_flags & JS_BACKTRACE_FLAG_CAPTURE))
         p->is_muted = 1;
     slot = js_stack_slot(ctx, p);
     if (!slot)
-        return;
+        goto done;
     if (rt->hide_top_frame) {
         rt->hide_top_frame = false;
         backtrace_flags |= JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL;
@@ -9537,7 +9817,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     limit = js_stack_trace_limit(ctx);
     if (limit < 0) {
         set_value(ctx, slot, JS_UNINITIALIZED);
-        return;
+        goto done;
     }
     rt->in_build_stack_trace = true; /* running out of memory makes errors */
     st = js_malloc(ctx, sizeof(*st) + size * sizeof(st->frames[0]));
@@ -9601,8 +9881,13 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     if (seen && complete && st->count < limit && !js_trace_async(ctx, &st, &size, limit))
         goto fail_free;
     /* (not in the stack: see JS_GetErrorInfo()) */
-    if (filename)
+    if (filename) {
         st->filename = JS_NewString(ctx, filename);
+        if (JS_IsException(st->filename)) {
+            st->filename = JS_UNDEFINED;
+            goto fail_free;
+        }
+    }
     obj = JS_NewObjectProtoClass(ctx, JS_NULL, JS_CLASS_STACK_TRACE);
     if (JS_IsException(obj)) {
     fail_free:
@@ -9615,7 +9900,6 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         JS_FreeValue(ctx, st->filename);
         js_free(ctx, st);
     fail:
-        JS_FreeValue(ctx, JS_GetException(ctx));
         obj = JS_UNINITIALIZED;
     } else {
         JS_SetOpaqueInternal(obj, st);
@@ -9623,6 +9907,9 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     slot = js_stack_slot(ctx, p);
     set_value(ctx, slot, obj);
     rt->in_build_stack_trace = false;
+ done:
+    JS_FreeValue(ctx, rt->current_exception);
+    rt->current_exception = pending;
 }
 
 static JSValue js_get_string_prop(JSContext *ctx, JSValueConst obj, JSAtom prop, JSAtom def)
@@ -10872,8 +11159,11 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
         }
     }
 
-    if (js_shape_prepare_update(ctx, p, NULL))
+    if (js_shape_prepare_update(ctx, p, NULL)) {
+        if (proto)
+            JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, proto));
         return -1;
+    }
     sh = p->shape;
     if (sh->proto)
         JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, sh->proto));
@@ -10881,6 +11171,7 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
     if (proto)
         proto->is_prototype = true;
     if (p->is_prototype) {
+        ctx->rt->implements_epoch++;
         /* track modification of Array.prototype */
         if (unlikely(p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]))) {
             ctx->std_array_prototype = false;
@@ -11117,17 +11408,24 @@ static JSValue js_bytecode_eval(JSContext *ctx, const uint8_t *bytecode,
     JSValue obj, fun, result;
     int i;
 
+    fun = result = JS_EXCEPTION;
+    for (i = 0; i < argc; i++)
+        if (JS_IsException(argv[i]))
+            goto done;
     obj = JS_ReadObject(ctx, bytecode, len, JS_READ_OBJ_BYTECODE);
     if (JS_IsException(obj))
-        return JS_EXCEPTION;
+        goto done;
     fun = JS_EvalFunction(ctx, obj);
     if (JS_IsException(fun))
-        return JS_EXCEPTION;
+        goto done;
     assert(JS_IsFunction(ctx, fun));
     result = JS_Call(ctx, fun, JS_UNDEFINED, argc, vc(argv));
+ done:
     for (i = 0; i < argc; i++)
         JS_FreeValue(ctx, argv[i]);
     JS_FreeValue(ctx, fun);
+    if (JS_IsException(result))
+        return JS_EXCEPTION;
     if (JS_SetPrototypeInternal(ctx, result, ctx->function_proto,
                                 /*throw_flag*/true) < 0) {
         JS_FreeValue(ctx, result);
@@ -11246,11 +11544,10 @@ static int JS_AutoInitProperty(JSContext *ctx, JSObject *p, JSAtom prop,
     func = js_autoinit_func_table[js_autoinit_get_id(pr)];
     /* 'func' shall not modify the object properties 'pr' */
     val = func(realm, p, prop, pr->u.init.opaque);
+    if (JS_IsException(val))
+        return -1; /* the next use tries again */
     js_autoinit_free(ctx->rt, pr);
     prs->flags &= ~JS_PROP_TMASK;
-    pr->u.value = JS_UNDEFINED;
-    if (JS_IsException(val))
-        return -1;
     pr->u.value = val;
     return 0;
 }
@@ -15426,15 +15723,15 @@ static JSBigInt *js_bigint_pow(JSContext *ctx, const JSBigInt *a, JSBigInt *b)
     memcpy(r->tab, a->tab, a->len * sizeof(a->tab[0]));
     for(i = n_bits - 2; i >= 0; i--) {
         r1 = js_bigint_mul(ctx, r, r);
+        js_free(ctx, r);
         if (!r1)
             return NULL;
-        js_free(ctx, r);
         r = r1;
         if ((e >> i) & 1) {
             r1 = js_bigint_mul(ctx, r, a);
+            js_free(ctx, r);
             if (!r1)
                 return NULL;
-            js_free(ctx, r);
             r = r1;
         }
     }
@@ -19093,6 +19390,8 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
     tag = JS_VALUE_GET_TAG(obj);
     if (tag != JS_TAG_OBJECT && tag != JS_TAG_NULL && tag != JS_TAG_UNDEFINED) {
         obj = JS_ToObjectFree(ctx, obj);
+        if (JS_IsException(obj))
+            return JS_EXCEPTION;
     }
 
     it = js_malloc(ctx, sizeof(*it));
@@ -20632,6 +20931,7 @@ void JS_SwapObjects(JSContext *ctx, JSValueConst a, JSValueConst b)
     q = JS_VALUE_GET_OBJ(b);
     if (p == q)
         return;
+    ctx->rt->implements_epoch++;
     t = *p;
     *p = *q;
     *q = t;
@@ -21163,11 +21463,11 @@ static bool lumen_is_platform_proxy(JSObject *p)
 
 /* Lumen patch: whether the interface with prototype `home` is on the
    prototype chain of `p`. */
-static force_inline bool lumen_implements(JSObject *p, JSObject *home)
+static no_inline bool lumen_leads_to(JSObject *p, JSObject *home)
 {
-    if (p == home)
-        return false;
     for(;;) {
+        /* (a change of one starts a new epoch) */
+        p->is_prototype = 1;
         if (unlikely(p->class_id == JS_CLASS_PROXY)) {
             if (!p->u.proxy_data || JS_VALUE_GET_TAG(p->u.proxy_data->target) != JS_TAG_OBJECT)
                 return false;
@@ -21180,6 +21480,35 @@ static force_inline bool lumen_implements(JSObject *p, JSObject *home)
         if (p == home)
             return true;
     }
+}
+
+static force_inline bool lumen_implements(JSRuntime *rt, JSObject *p, JSObject *home)
+{
+    JSObject *proto;
+    uint32_t h;
+
+    if (p == home)
+        return false;
+    if (unlikely(p->class_id == JS_CLASS_PROXY))
+        return lumen_leads_to(p, home);
+    proto = p->shape->proto;
+    if (!proto)
+        return false;
+    if (proto == home)
+        return true;
+    /* The way from a prototype of the platform up to another one takes many
+       steps, and each call of a member asks for it. */
+    h = (((uintptr_t)proto >> 4) ^ ((uintptr_t)home >> 5)) & (countof(rt->implements_cache) - 1);
+    if (likely(rt->implements_cache[h].proto == proto && rt->implements_cache[h].home == home &&
+               rt->implements_cache[h].epoch == rt->implements_epoch))
+        return true;
+    if (!lumen_leads_to(proto, home))
+        return false;
+    home->is_prototype = 1;
+    rt->implements_cache[h].proto = proto;
+    rt->implements_cache[h].home = home;
+    rt->implements_cache[h].epoch = rt->implements_epoch;
+    return true;
 }
 
 /* Lumen patch: script replaces what `pr` holds. A member of an interface is
@@ -21424,7 +21753,7 @@ static force_inline int lumen_check_member(JSContext *ctx, JSObject *f, JSValueC
             receiver = JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT ||
                 (JS_VALUE_GET_OBJ(obj)->class_id == JS_CLASS_PROXY &&
                  !lumen_is_platform_proxy(JS_VALUE_GET_OBJ(obj))) ||
-                !lumen_implements(JS_VALUE_GET_OBJ(obj), home);
+                !lumen_implements(ctx->rt, JS_VALUE_GET_OBJ(obj), home);
         }
         if (likely(!receiver && argc >= needed))
             return 0;
@@ -21679,7 +22008,7 @@ static JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst f
         }
     }
     p = JS_VALUE_GET_OBJ(func_obj);
-    if (p->is_member && lumen_check_member(caller_ctx, p, this_obj, argc, argv, flags, &ret_val))
+    if (unlikely(p->is_member) && lumen_check_member(caller_ctx, p, this_obj, argc, argv, flags, &ret_val))
         return ret_val;
     if (unlikely(p->class_id != JS_CLASS_BYTECODE_FUNCTION)) {
         JSClassCall *call_func;
@@ -26819,6 +27148,10 @@ static __exception int next_token(JSParseState *s)
 
     if (js_check_stack_overflow(s->ctx->rt, 1000)) {
         JS_ThrowStackOverflow(s->ctx);
+        return -1;
+    }
+    if (js_over_limit(s->ctx->rt)) {
+        JS_ThrowOutOfMemory(s->ctx);
         return -1;
     }
 
@@ -41414,6 +41747,11 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
             goto fail;
     }
 
+    if (js_over_limit(ctx->rt)) {
+        JS_ThrowOutOfMemory(ctx);
+        goto fail;
+    }
+
     /* first create all the child functions */
     list_for_each_safe(el, el1, &fd->child_list) {
         JSFunctionDef *fd1;
@@ -42574,6 +42912,8 @@ static JSValue JS_EvalFunctionInternal(JSContext *ctx, JSValue fun_obj,
     tag = JS_VALUE_GET_TAG(fun_obj);
     if (tag == JS_TAG_FUNCTION_BYTECODE) {
         fun_obj = js_closure(ctx, fun_obj, var_refs, sf);
+        if (JS_IsException(fun_obj))
+            return JS_EXCEPTION;
         ret_val = JS_CallFree(ctx, fun_obj, this_obj, 0, NULL);
     } else if (tag == JS_TAG_MODULE) {
         JSModuleDef *m;
@@ -42650,9 +42990,8 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
             is_strict_mode = true;
         }
     }
+    ctx->rt->no_fail++;
     fd = js_new_function_def(ctx, NULL, true, false, filename, line, 1);
-    if (!fd)
-        goto fail1;
     s->cur_func = fd;
     fd->eval_type = eval_type;
     fd->has_this_binding = (eval_type != JS_EVAL_TYPE_DIRECT);
@@ -42694,6 +43033,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fail:
         free_token(s, &s->token);
         js_free_function_def(ctx, fd);
+        ctx->rt->no_fail--;
         goto fail1;
     }
 
@@ -42702,6 +43042,11 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
 
     /* create the function object and all the enclosed functions */
     fun_obj = js_create_function(ctx, fd);
+    ctx->rt->no_fail--;
+    if (!JS_IsException(fun_obj) && js_over_limit(ctx->rt)) {
+        JS_FreeValue(ctx, fun_obj);
+        fun_obj = JS_ThrowOutOfMemory(ctx);
+    }
     if (JS_IsException(fun_obj))
         goto fail1;
     /* Could add a flag to avoid resolution if necessary */
@@ -47261,8 +47606,9 @@ static JSValue js_function_bind(JSContext *ctx, JSValueConst this_val,
             len_val = js_int32(0);
         }
     }
-    JS_DefinePropertyValue(ctx, func_obj, JS_ATOM_length,
-                           len_val, JS_PROP_CONFIGURABLE);
+    if (JS_DefinePropertyValue(ctx, func_obj, JS_ATOM_length,
+                               len_val, JS_PROP_CONFIGURABLE) < 0)
+        goto exception;
 
     name1 = JS_GetProperty(ctx, this_val, JS_ATOM_name);
     if (JS_IsException(name1))
@@ -47274,8 +47620,9 @@ static JSValue js_function_bind(JSContext *ctx, JSValueConst this_val,
     name1 = JS_ConcatString3(ctx, "bound ", name1, "");
     if (JS_IsException(name1))
         goto exception;
-    JS_DefinePropertyValue(ctx, func_obj, JS_ATOM_name, name1,
-                           JS_PROP_CONFIGURABLE);
+    if (JS_DefinePropertyValue(ctx, func_obj, JS_ATOM_name, name1,
+                               JS_PROP_CONFIGURABLE) < 0)
+        goto exception;
     return func_obj;
  exception:
     JS_FreeValue(ctx, func_obj);
@@ -51647,7 +51994,7 @@ static JSValue js_string_fromCodePoint(JSContext *ctx, JSValueConst this_val,
                                        int argc, JSValueConst *argv)
 {
     double d;
-    int i, c;
+    int i = 0, c;
     StringBuffer b_s, *b = NULL;
 
     // shortcut for single argument common case
@@ -61389,13 +61736,17 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
                     JS_NewCFunctionData(ctx, js_promise_all_resolve_element, 1,
                                         magic | 4, 5, resolve_element_data);
                 if (JS_IsException(reject_element)) {
+                    JS_FreeValue(ctx, resolve_element);
                     JS_FreeValue(ctx, next_promise);
                     goto fail_reject1;
                 }
             } else if (magic == PROMISE_MAGIC_any) {
                 if (JS_DefinePropertyValueUint32(ctx, values, index,
-                                                 JS_UNDEFINED, JS_PROP_C_W_E) < 0)
+                                                 JS_UNDEFINED, JS_PROP_C_W_E) < 0) {
+                    JS_FreeValue(ctx, resolve_element);
+                    JS_FreeValue(ctx, next_promise);
                     goto fail_reject1;
+                }
                 reject_element = resolve_element;
                 resolve_element = js_dup(resolving_funcs[0]);
             } else {
@@ -64410,6 +64761,8 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
                                        JS_CLASS_ARRAY_BUFFER, bs,
                                        realloc_func, opaque,
                                        /*alloc_flag*/false);
+    if (JS_IsException(ret) && realloc_func)
+        realloc_func(ctx->rt, opaque, bs, 0);
 fini:
     if (magic == JS_ARRAY_BUFFER_TRANSFER_TO_IMMUTABLE) {
         if (JS_IsException(ret))
