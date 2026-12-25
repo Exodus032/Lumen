@@ -1269,10 +1269,12 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn text_goes_through_the_clipboard() {
+        use std::ptr::null;
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError};
+        use windows_sys::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
         use windows_sys::Win32::System::StationsAndDesktops::{
             CreateDesktopW, CreateWindowStationW, SetProcessWindowStation, SetThreadDesktop,
         };
-        use std::ptr::null;
         const NAME: &str = "sys::tests::text_goes_through_the_clipboard";
         const INSIDE: &str = "LUMEN_TEST_STATION";
         if std::env::var_os(INSIDE).is_none() {
@@ -1291,6 +1293,12 @@ mod tests {
             let name = windows_sys::w!("test");
             let desktop = CreateDesktopW(name, null(), null(), 0, ALL, null());
             assert!(!desktop.is_null() && SetThreadDesktop(desktop) != 0);
+            // Windows opens no clipboard at all while the lock screen shows.
+            if OpenClipboard(std::ptr::null_mut()) == 0 && GetLastError() == ERROR_ACCESS_DENIED {
+                eprintln!("skipping: the computer is locked");
+                return;
+            }
+            CloseClipboard();
         }
         // (An earlier run may have left something: such stations share a name.)
         for text in ["a\r\nb\n\n", " \u{1F600} ä", "x"] {

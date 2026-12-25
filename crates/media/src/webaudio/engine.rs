@@ -650,6 +650,20 @@ struct Slot {
     sink: AudioSink,
 }
 
+impl Slot {
+    /// Run `work` for this context; `false`: it panicked, and the context is
+    /// closed. (All pages share the thread: the others play on.)
+    fn guarded(&mut self, work: impl FnOnce(&mut Slot)) -> bool {
+        let work = std::panic::AssertUnwindSafe(|| work(self));
+        let whole = std::panic::catch_unwind(work).is_ok();
+        if !whole {
+            let closed = state_code(AudioContextState::Closed);
+            self.shared.state.store(closed, Ordering::Release);
+        }
+        whole
+    }
+}
+
 /// One context's output in the device's channel count and rate.
 struct Resampler {
     /// Interleaved frames at the context's rate not yet played out.
@@ -816,9 +830,12 @@ impl Mixer {
                     _ => {}
                 }
                 let reap = matches!(op, Op::Reap);
-                apply(&mut slot.graph, op);
+                let whole = slot.guarded(|slot| apply(&mut slot.graph, op));
                 if reap {
                     slot.shared.reaping.store(false, Ordering::Release);
+                }
+                if !whole {
+                    self.contexts.remove(&id);
                 }
             }
             EngineMsg::Close { id } => {
@@ -845,21 +862,19 @@ impl Mixer {
     ) -> &[f32] {
         self.mix_buffer.clear();
         self.mix_buffer.resize(quanta * QUANTUM * channels, 0.0);
-        for slot in self.contexts.values_mut() {
+        let (rate, mix) = (self.device_rate, &mut self.mix_buffer);
+        self.contexts.retain(|_, slot| {
             if !slot.shared.running() || slot.sink != *sink {
-                continue;
+                return true;
             }
-            slot.graph.set_deadline(deadline);
-            slot.resampler.pull(
-                &mut slot.graph,
-                self.device_rate,
-                channels,
-                &mut self.mix_buffer,
-            );
-            slot.shared
-                .frames
-                .store(slot.graph.frame(), Ordering::Release);
-        }
+            slot.guarded(|slot| {
+                slot.graph.set_deadline(deadline);
+                slot.resampler.pull(&mut slot.graph, rate, channels, mix);
+                slot.shared
+                    .frames
+                    .store(slot.graph.frame(), Ordering::Release);
+            })
+        });
         &self.mix_buffer
     }
 }
@@ -1392,6 +1407,45 @@ mod tests {
         let out = mixer.mix_into(&AudioSink::Default, 4, 2, soon());
         assert!(out.iter().all(|v| (v - 2.0).abs() < 1e-6));
         assert_eq!(shared.frames.load(Ordering::Acquire), 512);
+    }
+
+    /// All pages share the audio thread: a context that panics is closed, and
+    /// the others go on.
+    #[test]
+    fn a_context_that_panics_leaves_the_others_alone() {
+        let constant = vec![
+            create(1, AudioNodeKind::ConstantSource),
+            connect(1, 0),
+            start(1),
+        ];
+        let (mut mixer, good) = mixer(RATE, constant);
+        let wake = Arc::new(|| panic!("on purpose"));
+        let bridge = Arc::new(WorkletBridge::new(
+            1,
+            1,
+            Vec::new(),
+            Vec::new(),
+            false,
+            wake,
+        ));
+        bridge.set_ready(true);
+        let bad = Arc::new(OnlineShared::new(RATE, AudioContextState::Running));
+        let worklet = vec![
+            create(1, AudioNodeKind::ConstantSource),
+            create(2, AudioNodeKind::Worklet),
+            AudioCommand::SetWorklet { node: 2, bridge },
+            connect(1, 2),
+            connect(2, 0),
+            start(1),
+        ];
+        add_context(&mut mixer, 2, bad.clone(), worklet);
+        for _ in 0..2 {
+            let out = mixer.mix_into(&AudioSink::Default, 1, 2, soon());
+            assert!(out.iter().all(|v| (v - 1.0).abs() < 1e-6));
+        }
+        assert_eq!(good.frames.load(Ordering::Acquire), 2 * QUANTUM as u64);
+        let state = state_from(bad.state.load(Ordering::Acquire));
+        assert_eq!(state, AudioContextState::Closed);
     }
 
     /// A context whose destination has six channels opens a six-channel

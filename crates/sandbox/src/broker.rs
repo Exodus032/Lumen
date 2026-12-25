@@ -11,7 +11,7 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -181,10 +181,29 @@ struct State {
     used: Option<Instant>,
 }
 
+/// What to do when the first helper of a role does not start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fallback {
+    /// Decode in the browser process: [`Broker::given_up`]. Only when none
+    /// ever started, which is up to the computer (a policy, a security
+    /// program), not to a page: once a helper has run, no page can bring its
+    /// data into the browser process by ending helpers.
+    Here,
+    /// Decode nothing.
+    Never,
+}
+
+/// Told when no helper starts: the role, whether its work is done in the
+/// browser process instead, and why.
+pub type OnFailure = fn(Role, bool, &io::Error);
+
 /// Keeps one role's helper process.
 pub struct Broker {
     program: PathBuf,
     role: Role,
+    fallback: Fallback,
+    on_failure: OnFailure,
+    given_up: AtomicBool,
     state: Mutex<State>,
     /// Held by everyone who asks something that can be asked again; alone by
     /// who asks again after a crash. So a crash counts against what caused it.
@@ -194,10 +213,18 @@ pub struct Broker {
 
 impl Broker {
     /// `program` is Lumen's own executable.
-    pub fn new(program: PathBuf, role: Role) -> Arc<Broker> {
+    pub fn new(
+        program: PathBuf,
+        role: Role,
+        fallback: Fallback,
+        on_failure: OnFailure,
+    ) -> Arc<Broker> {
         Arc::new(Broker {
             program,
             role,
+            fallback,
+            on_failure,
+            given_up: AtomicBool::new(false),
             state: Mutex::default(),
             turn: RwLock::default(),
             starts: AtomicU64::new(0),
@@ -208,6 +235,9 @@ impl Broker {
     pub fn session(self: &Arc<Broker>) -> Result<Session, Failure> {
         static COUNT: AtomicU64 = AtomicU64::new(0);
         let mut state = lock(&self.state);
+        if self.given_up() {
+            return Err(Failure::Unavailable);
+        }
         state.used = Some(Instant::now());
         // (Twice: the helper may have ended a moment ago.)
         for _ in 0..2 {
@@ -216,7 +246,9 @@ impl Broker {
                 _ => {
                     state.idle.clear();
                     let helper = Helper::start(&self.program, self.role).map_err(|e| {
-                        eprintln!("lumen: {} process: {e}", self.role.name());
+                        let here = self.fallback == Fallback::Here && self.starts() == 0;
+                        self.given_up.store(here, Ordering::Release);
+                        (self.on_failure)(self.role, here, &e);
                         Failure::Unavailable
                     })?;
                     let helper = Arc::new(helper);
@@ -280,6 +312,11 @@ impl Broker {
         }
         let _alone = self.turn.write().unwrap_or_else(PoisonError::into_inner);
         self.attempt(&run)
+    }
+
+    /// There will be no helper: the caller decodes in its own process.
+    pub fn given_up(&self) -> bool {
+        self.given_up.load(Ordering::Acquire)
     }
 
     /// Process id of the running helper.

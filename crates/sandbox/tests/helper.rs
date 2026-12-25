@@ -20,6 +20,8 @@ fn main() {
     println!("only the cause of a crash fails: ok");
     browser::lies_end_the_helper();
     println!("lies end the helper: ok");
+    browser::no_helper_at_all();
+    println!("no helper at all: ok");
 }
 
 #[cfg(windows)]
@@ -113,7 +115,7 @@ mod browser {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use lumen_sandbox::broker::{Broker, Session};
+    use lumen_sandbox::broker::{Broker, Fallback, Session};
     use lumen_sandbox::wire::Writer;
     use lumen_sandbox::{Failure, Role};
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -122,7 +124,12 @@ mod browser {
     use super::{CRASH, ECHO, TRY};
 
     fn broker(role: Role) -> Arc<Broker> {
-        Broker::new(std::env::current_exe().unwrap(), role)
+        Broker::new(
+            std::env::current_exe().unwrap(),
+            role,
+            Fallback::Here,
+            |_, _, e| panic!("{e}"),
+        )
     }
 
     fn echo(session: &mut Session, data: &[u8]) -> Result<Vec<u8>, Failure> {
@@ -239,6 +246,37 @@ mod browser {
         });
         // Twice each time: with others, then alone.
         assert!(broker.starts() >= 10, "{} starts", broker.starts());
+    }
+
+    /// The role, and whether the browser decodes instead.
+    static TOLD: std::sync::Mutex<Vec<(Role, bool)>> = std::sync::Mutex::new(Vec::new());
+
+    pub fn no_helper_at_all() {
+        let try_with = |fallback| {
+            let broker = Broker::new(
+                "no such program.exe".into(),
+                Role::Media,
+                fallback,
+                |r, h, _| {
+                    TOLD.lock().unwrap().push((r, h));
+                },
+            );
+            for _ in 0..2 {
+                let answer = broker.ask(|s| s.ask(ECHO, &[], &[]).map(|_| ()));
+                assert_eq!(answer, Err(Failure::Unavailable));
+            }
+            (
+                broker.given_up(),
+                std::mem::take(&mut *TOLD.lock().unwrap()),
+            )
+        };
+        let told = |here| (Role::Media, here);
+        assert_eq!(try_with(Fallback::Here), (true, vec![told(true)]));
+        assert_eq!(try_with(Fallback::Never), (false, vec![told(false); 2]));
+        // Crashes are no reason to decode in the browser process.
+        let broker = broker(Role::Pictures);
+        assert!(broker.ask(|s| s.ask(CRASH, &[], &[]).map(|_| ())).is_err());
+        assert!(!broker.given_up());
     }
 
     pub fn lies_end_the_helper() {

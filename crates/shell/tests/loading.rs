@@ -581,6 +581,49 @@ fn a_module_runs_once() {
     assert!(!tab.saw("code"), "{:?}", tab.log);
 }
 
+/// A script may insert another one while the next frame has to wait (here:
+/// the window is being resized): `load` waits for that one, too.
+#[test]
+fn load_waits_for_scripts_that_scripts_insert() {
+    let mut tab = Tab::open(
+        &[
+            ("", "text/html", "<body>first"),
+            (
+                "page",
+                "text/html",
+                "<body>page<script>const s = document.createElement('script');
+                 s.src = 'first.js'; document.head.append(s)</script>",
+            ),
+            (
+                "first.js",
+                "text/javascript",
+                "{ const s = document.createElement('script'); s.src = 'second.js';
+                   s.onload = () => console.log('second'); document.head.append(s); }",
+            ),
+            ("second.js", "text/javascript", ""),
+        ],
+        &["first.js"],
+    );
+    tab.until("loaded");
+    for round in 0..12 {
+        let first = format!("{HOME}first.js");
+        tab.gates.closed.lock().unwrap().insert(first);
+        tab.log.clear();
+        tab.navigate("page");
+        tab.until("frame");
+        tab.answer("first.js");
+        for step in 0..40 {
+            tab.send(EngineCommand::Resize {
+                viewport: Size::new(800.0 + step as f32, 600.0),
+                scale: 1.0,
+            });
+            std::thread::sleep(Duration::from_micros(500));
+        }
+        tab.until("loaded");
+        assert!(tab.saw("second"), "round {round}: {:?}", tab.log);
+    }
+}
+
 /// Sound may start by itself on a page the user came to from one of the same
 /// site they used (YouTube's consent dialog reloads the page).
 #[test]

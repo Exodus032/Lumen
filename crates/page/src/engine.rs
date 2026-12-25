@@ -541,6 +541,8 @@ pub(crate) struct Engine {
     pub(crate) document_initiator: Option<Initiator>,
     /// Console errors about subresources (`FetchCx::notes`).
     pub(crate) resource_notes: Arc<Mutex<Vec<String>>>,
+    /// How much of `lumen_common::trouble` is in this document's console.
+    pub(crate) troubles_told: usize,
     /// When the navigation to the document loading or shown started.
     pub(crate) navigation_start: Instant,
     /// Requests the script realm finished (autofill's script sign-ins).
@@ -731,6 +733,7 @@ impl Engine {
             time_origin: Instant::now(),
             resource_timings: Arc::new(Mutex::new(Vec::new())),
             resource_notes: Arc::default(),
+            troubles_told: 0,
             document_initiator: None,
             navigation_start: Instant::now(),
             net_done: Arc::default(),
@@ -1533,6 +1536,9 @@ impl Engine {
         };
         for note in notes {
             self.console_error(note);
+        }
+        for trouble in lumen_common::trouble::news(&mut self.troubles_told) {
+            self.console_error(trouble);
         }
         let Content::Page(page) = &self.content else {
             return;
