@@ -189,10 +189,8 @@ impl Gate {
 
 /// The innermost place in the page's own script on the stack of `error`.
 fn place_of(error: &Value<'_>) -> (String, u32, u32) {
-    let stack = error
-        .as_object()
-        .and_then(|e| e.get::<_, String>("stack").ok())
-        .unwrap_or_default();
+    // (Reading `stack` could run the page's `Error.prepareStackTrace`.)
+    let stack = crate::muted::frames(error).unwrap_or_default();
     stack.lines().find_map(frame).unwrap_or_default()
 }
 

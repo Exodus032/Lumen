@@ -1,0 +1,72 @@
+typeof za => object
+za => <div za>
+typeof zi => object
+zi => <img>
+typeof zf => object
+zf => <form>
+typeof zn => undefined
+zn => ReferenceError: zn is not defined
+typeof zd => undefined
+zd => ReferenceError: zd is not defined
+typeof zdup => object
+zdup => collection 2
+typeof toString => function
+toString => function
+typeof addEventListener => function
+addEventListener => function
+typeof Math => object
+typeof name => string
+name => 
+typeof fetch => function
+fetch => function
+typeof constructor => function
+'za' in window => true
+'zn' in window => false
+window.hasOwnProperty('za') => false
+Object.keys(window).includes('za') => false
+Reflect.ownKeys(window).includes('za') => false
+{let r=false;for(const k in window)if(k==='za')r=true;r} => false
+document.getElementById('za').remove();'za' in window => false
+za => ReferenceError: za is not defined
+typeof za => undefined
+window.za => undefined
+document.getElementsByName('zi')[0].name='zj';'zi' in window => false
+zj => <img>
+zi => ReferenceError: zi is not defined
+zj.id='zk';zk => <img zk>
+zj => <img zk>
+zk.removeAttribute('name');typeof zj => undefined
+{const d=document.createElement('div');d.id='late';window.late1=d;'late' in window} => false
+document.body.append(late1);late => <div late>
+'use strict';late=6;late => ReferenceError: late is not defined
+delete window.late;late => <div late>
+delete window.late => true
+'use strict';late+=6 => ReferenceError: late is not defined
+late=7;late => 7
+Object.keys(window).includes('late') => true
+delete window.late;late => <div late>
+Object.getOwnPropertyDescriptor(window,'late') => undefined
+JSON.stringify(Object.keys(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Window.prototype),'late'))) => ["value","writable","enumerable","configurable"]
+Object.getOwnPropertyNames(Object.getPrototypeOf(Window.prototype)).length => 0
+Reflect.deleteProperty(Object.getPrototypeOf(Window.prototype),'late') => false
+window['5'] => <div 5>
+5 in window => true
+window['a-b'] => <div a-b>
+var zv1;zv1 => undefined
+var zc;zc => undefined
+let zdup=1;zdup => 1
+window.zdup => collection 2
+function zfn(){};typeof zfn => function
+class zcls{};typeof zcls => function
+typeof window.zcls => object
+zdup2=1;make('i',{id:'zdup2'});zdup2 => 1
+make('i',{id:'zafter'});zafter => <i zafter>
+zafter.id='zafter2';typeof zafter => undefined
+zafter2 => <i zafter2>
+zundefined => ReferenceError: zundefined is not defined
+'use strict';zundefined=1 => ReferenceError: zundefined is not defined
+window.zundefined => undefined
+'' in window => false
+make('div',{id:'ztree'}).innerHTML='<b id=zinner></b>';zinner => <b zinner>
+ztree.textContent='';typeof zinner => undefined
+with({late:3})late => 3

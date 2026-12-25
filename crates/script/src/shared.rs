@@ -677,6 +677,10 @@ pub(crate) struct Shared {
     pub observers_active: Cell<bool>,
     pub visible: Cell<bool>,
     pub ready_state: Cell<ReadyState>,
+    /// The names child frames had when script last asked for the list.
+    pub frame_names: RefCell<HashSet<String>>,
+    /// The last answer of `windowNamed`, for that version of the tree.
+    pub last_named: RefCell<Option<(u64, String, Vec<u32>)>>,
     /// `performance.now()` at the start and end of `DOMContentLoaded` and
     /// window `load` dispatch (0 = not yet): `performance.timing`.
     pub nav_timing: Cell<[f64; 6]>,
@@ -833,6 +837,13 @@ pub(crate) fn coarse_ms(t: Duration) -> f64 {
 }
 
 impl Shared {
+    /// Whether `name` may be a named property of the window. Most names asked
+    /// for are of no element or frame, and that must cost nothing.
+    pub fn may_name(&self, name: &str) -> bool {
+        let frames = self.frame_names.borrow();
+        self.with_doc(|d| d.may_have_name(name)) || (!frames.is_empty() && frames.contains(name))
+    }
+
     /// The document's `load` event has not finished yet.
     pub fn loading(&self) -> bool {
         let t = self.nav_timing.get();
@@ -945,6 +956,8 @@ impl Shared {
             observers_active: Cell::new(false),
             visible: Cell::new(visible),
             ready_state: Cell::new(ReadyState::Loading),
+            frame_names: RefCell::default(),
+            last_named: RefCell::default(),
             nav_timing: Cell::new([0.0; 6]),
             vitals: RefCell::default(),
             vitals_wanted: Cell::new(0),
