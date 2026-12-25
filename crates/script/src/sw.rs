@@ -1449,6 +1449,7 @@ fn destination_name(destination: Destination) -> &'static str {
         Destination::Image => "image",
         Destination::Script => "script",
         Destination::Font => "font",
+        Destination::Track => "track",
         Destination::Other => "",
     }
 }

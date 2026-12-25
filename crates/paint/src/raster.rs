@@ -3071,6 +3071,27 @@ impl Ctx<'_> {
                 self.rect(clip, &down, white, &CornerRadii::ZERO);
             }
         }
+        // Caption glyph: a box with two lines of text, underlined while on.
+        if !l.captions.is_empty() {
+            let r = l.captions;
+            let (cx, cy) = (r.x + r.width * 0.5, r.y + r.height * 0.5);
+            let ink = if state.captions { white } else { dim };
+            for part in [
+                Rect::new(cx - 9.0, cy - 7.0, 18.0, 2.0),
+                Rect::new(cx - 9.0, cy + 5.0, 18.0, 2.0),
+                Rect::new(cx - 9.0, cy - 5.0, 2.0, 10.0),
+                Rect::new(cx + 7.0, cy - 5.0, 2.0, 10.0),
+                Rect::new(cx - 5.0, cy - 2.0, 4.0, 2.0),
+                Rect::new(cx + 1.0, cy - 2.0, 4.0, 2.0),
+                Rect::new(cx - 5.0, cy + 1.0, 10.0, 2.0),
+            ] {
+                self.rect(clip, &part, ink, &CornerRadii::ZERO);
+            }
+            if state.captions {
+                let under = Rect::new(cx - 9.0, cy + 9.0, 18.0, 2.0);
+                self.rect(clip, &under, white, &CornerRadii::ZERO);
+            }
+        }
         // The control with the keyboard focus.
         if let Some(r) = state
             .focused
@@ -5202,6 +5223,7 @@ mod tests {
                         natural_size: true,
                         animation: None,
                         origin_clean: true,
+                        partial: false,
                     }),
                     tiling: ImageTiling {
                         area: rect,
@@ -5223,7 +5245,6 @@ mod tests {
         }
         assert_eq!(*sources[0].0.lock().unwrap(), [[0, 0, 700, 768]]);
         for source in &sources[1..] {
-                        partial: false,
             assert_eq!(source.0.lock().unwrap().len(), 1, "drawn every frame");
         }
         assert_eq!(shown[600 * 700] >> 16 & 0xff, 600 * 255 / 6000);
@@ -5243,6 +5264,7 @@ mod tests {
             natural_size: true,
             animation: None,
             origin_clean: true,
+            partial: false,
         });
         let tile = Rect::new(10.0, 10.0, 10.0, 16.0);
         let items = || {
@@ -5264,7 +5286,6 @@ mod tests {
         assert_eq!(scratch.vectors.bytes, 20 * 32 * 4);
         let weak = Arc::downgrade(&source);
         drop((source, image));
-            partial: false,
         frame(&mut scratch, Vec::new(), 40, 40, 2.0);
         assert!(scratch.vectors.entries.is_empty());
         assert_eq!(scratch.vectors.bytes, 0);

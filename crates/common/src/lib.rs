@@ -88,6 +88,7 @@ pub mod text_rects;
 pub mod timeline;
 pub mod tracks;
 pub mod web_storage;
+pub mod webvtt;
 
 use std::sync::Arc;
 

@@ -97,6 +97,8 @@ pub struct TestHost {
     pub images: HashMap<NodeId, CanvasImage>,
     /// `media_surface_changed` calls, in order.
     pub media_changes: Vec<(NodeId, Option<VideoSurfaceRef>)>,
+    /// `media_cues_changed` calls, in order.
+    pub cues: Vec<(NodeId, lumen_common::webvtt::Shown)>,
     /// `frame_list` answer (same-origin child realms in frame tests).
     pub frames: Vec<FrameInfo>,
     /// Pseudo-element computed styles and border boxes (for
@@ -220,6 +222,7 @@ impl TestHost {
             canvas_calls: Vec::new(),
             images: HashMap::new(),
             media_changes: Vec::new(),
+            cues: Vec::new(),
             frames: Vec::new(),
             pseudo_styles: HashMap::new(),
             pseudo_rects: HashMap::new(),
@@ -355,6 +358,10 @@ impl ScriptHost for TestHost {
 
     fn media_surface_changed(&mut self, element: NodeId, surface: Option<VideoSurfaceRef>) {
         self.media_changes.push((element, surface));
+    }
+
+    fn media_cues_changed(&mut self, element: NodeId, cues: lumen_common::webvtt::Shown) {
+        self.cues.push((element, cues));
     }
 
     fn computed_style(

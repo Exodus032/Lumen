@@ -1996,6 +1996,7 @@ impl Engine {
         }
         st.layout.css_images = Arc::clone(&st.css_images);
         st.layout.transparent_canvas = self.frame_parent.is_some();
+        st.refresh_cues();
         // The PDF viewer's lists have its highlights added, those of a drag
         // its picture: built afresh.
         let plain = st.pdf.is_none() && self.pointer.drag_image.is_none();

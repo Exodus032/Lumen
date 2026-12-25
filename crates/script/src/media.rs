@@ -16,6 +16,7 @@ use lumen_common::media::{
     AppendError, MediaErrorCode, MediaPlayer, PlayerEvent, PlayerSource, ReadyState,
 };
 use lumen_common::net::{CacheMode, Credentials, Destination, Mode, Request};
+use lumen_common::webvtt::{self, Align, Anchor, Node, Settings, Shown, ShownCue, Vertical};
 use rquickjs::{Array, ArrayBuffer, Ctx, Function, Object, Result, Value};
 
 use crate::natives::{Nullable, js_bytes, node};
@@ -44,6 +45,37 @@ fn add_player(sh: &Shared, player: Box<dyn MediaPlayer>, element: Option<NodeId>
             .media_surface_changed(el, Some(surface));
     }
     id
+}
+
+/// The first eight of a cue's numbers, as `M.cues` gets them.
+fn cue_settings(n: &[f64; 9]) -> Settings {
+    let auto = |n: f64| (!n.is_nan()).then_some(n);
+    let anchor = |n: f64| match n as u8 {
+        1 => Anchor::Start,
+        2 => Anchor::Center,
+        3 => Anchor::End,
+        _ => Anchor::Auto,
+    };
+    Settings {
+        vertical: match n[0] as u8 {
+            1 => Vertical::GrowingLeft,
+            2 => Vertical::GrowingRight,
+            _ => Vertical::Horizontal,
+        },
+        snap: n[1] != 0.0,
+        line: auto(n[2]),
+        line_align: anchor(n[3]),
+        position: auto(n[4]),
+        position_align: anchor(n[5]),
+        size: n[6],
+        align: match n[7] as u8 {
+            0 => Align::Start,
+            2 => Align::End,
+            3 => Align::Left,
+            4 => Align::Right,
+            _ => Align::Center,
+        },
+    }
 }
 
 fn flat(ranges: &[(f64, f64)]) -> Vec<f64> {
@@ -232,6 +264,97 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         {
             sh.host.borrow_mut().media_surface_changed(el, None);
         }
+        Ok(())
+    });
+
+    // A WebVTT file: `[STYLE blocks, [id, text]…, ten numbers per cue]`.
+    def!("vtt", |sh,
+                 ctx: Ctx<'js>,
+                 text: String|
+     -> Result<Nullable<Array<'js>>> {
+        let _ = &sh;
+        let Some(file) = webvtt::parse(&text) else {
+            return Ok(Nullable(None));
+        };
+        let mut texts = Vec::with_capacity(file.cues.len() * 2);
+        let mut numbers = Vec::with_capacity(file.cues.len() * 10);
+        for cue in file.cues {
+            let s = cue.settings;
+            numbers.extend([cue.start, cue.end]);
+            numbers.extend([f64::from(s.vertical as u8), f64::from(u8::from(s.snap))]);
+            numbers.extend([s.line.unwrap_or(f64::NAN), f64::from(s.line_align as u8)]);
+            numbers.extend([
+                s.position.unwrap_or(f64::NAN),
+                f64::from(s.position_align as u8),
+            ]);
+            numbers.extend([s.size, f64::from(s.align as u8)]);
+            texts.extend([cue.id, cue.text]);
+        }
+        let out = Array::new(ctx)?;
+        out.set(0, file.styles)?;
+        out.set(1, texts)?;
+        out.set(2, numbers)?;
+        Ok(Nullable(Some(out)))
+    });
+    // A cue's text: texts, times, `[tag, classes, value | null]` and `null`
+    // where the last open tag ends.
+    def!("cueNodes", |sh,
+                      ctx: Ctx<'js>,
+                      text: String|
+     -> Result<Array<'js>> {
+        let out = Array::new(ctx.clone())?;
+        for (i, node) in webvtt::cue_nodes(&text, sh.services.html.as_ref())
+            .into_iter()
+            .enumerate()
+        {
+            match node {
+                Node::Text(text) => out.set(i, text)?,
+                Node::Time(time) => out.set(i, time)?,
+                Node::Close => out.set(i, Value::new_null(ctx.clone()))?,
+                Node::Open {
+                    tag,
+                    classes,
+                    value,
+                } => {
+                    let element = Array::new(ctx.clone())?;
+                    element.set(0, tag.name())?;
+                    element.set(1, classes.join(" "))?;
+                    element.set(2, Nullable(value))?;
+                    out.set(i, element)?;
+                }
+            }
+        }
+        Ok(out)
+    });
+    // The cues on screen: nine numbers and a text for each.
+    def!("cues", |sh,
+                  ctx: Ctx<'js>,
+                  raw: u32,
+                  numbers: Vec<f64>,
+                  texts: Vec<String>,
+                  styles: Vec<String>,
+                  now: f64,
+                  on: bool|
+     -> Result<()> {
+        let cues = numbers
+            .as_chunks::<9>()
+            .0
+            .iter()
+            .zip(texts)
+            .map(|(n, text)| ShownCue {
+                settings: cue_settings(n),
+                text,
+                track: n[8] as u32,
+            })
+            .collect();
+        let shown = Shown {
+            cues,
+            styles,
+            now,
+            on,
+        };
+        let element = sh.with_doc(|d| node(&ctx, d, raw))?;
+        sh.host.borrow_mut().media_cues_changed(element, shown);
         Ok(())
     });
 

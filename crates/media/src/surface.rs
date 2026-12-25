@@ -31,6 +31,7 @@ pub struct SharedSurface {
     size: AtomicU64,
     controls: Mutex<ControlsState>,
     focused: Mutex<Option<MediaPart>>,
+    captions: AtomicBool,
     /// Last time `current_frame()` was called.
     last_read_ms: AtomicU64,
     presented: AtomicBool,
@@ -57,6 +58,7 @@ impl SharedSurface {
             size: AtomicU64::new(0),
             controls: Mutex::new(ControlsState::default()),
             focused: Mutex::new(None),
+            captions: AtomicBool::new(false),
             last_read_ms: AtomicU64::new(0),
             presented: AtomicBool::new(false),
             packed: Mutex::new(None),
@@ -264,6 +266,7 @@ impl VideoSurface for Surface {
 
     fn controls(&self) -> ControlsState {
         ControlsState {
+            captions: self.0.captions.load(Ordering::Acquire),
             focused: *self.0.focused.lock().unwrap_or_else(|e| e.into_inner()),
             ..*self.0.controls.lock().unwrap_or_else(|e| e.into_inner())
         }
@@ -271,6 +274,12 @@ impl VideoSurface for Surface {
 
     fn untouched(&self) -> bool {
         !self.0.touched.load(Ordering::Acquire)
+    }
+
+    fn set_captions(&self, on: bool) {
+        if self.0.captions.swap(on, Ordering::AcqRel) != on {
+            self.0.serial.fetch_add(1, Ordering::Release);
+        }
     }
 
     fn set_focused_part(&self, part: Option<MediaPart>) {

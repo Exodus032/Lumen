@@ -2077,6 +2077,7 @@ impl ScriptContext for JsContext {
             MediaControl::Volume(volume) => (4u8, volume),
             MediaControl::VolumeBy(change) => (5u8, change),
             MediaControl::ToggleFullscreen => (6u8, 0.0),
+            MediaControl::NextCaptions => (7u8, 0.0),
         };
         let raw = element.index() as u32;
         self.run(|ctx, i| {

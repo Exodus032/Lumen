@@ -784,3 +784,33 @@ fn texts_of_values_with_variables() {
     let (_, x) = styles("#x { --one: 1; width: 7px; width: var(--one)px }");
     assert_eq!(x.width, LengthPercentageAuto::Auto);
 }
+
+/// `::cue` rules are kept as text for the cues' own document.
+#[test]
+fn cue_rules_are_handed_out() {
+    let engine = CssEngine::new();
+    let url = lumen_common::Url::parse("https://a.example/").unwrap();
+    let sheet = engine.parse_stylesheet(
+        "video::cue { color: red } @media print { ::cue { color: blue } }
+         p { color: green } a, ::cue(b, .x) { opacity: .5; } ::cue(a b) { top: 0 } ::cue() {}",
+        &url,
+        &[],
+    );
+    let media = MediaContext {
+        viewport: Size::new(800.0, 600.0),
+        device_pixel_ratio: 1.0,
+        color_scheme: ColorScheme::Light,
+        scripting: false,
+        print: false,
+    };
+    let rules: Vec<(String, String)> = sheet
+        .cue_rules(&media)
+        .into_iter()
+        .map(|(s, b)| (s.trim().to_owned(), b.trim().to_owned()))
+        .collect();
+    let expected = [
+        ("video::cue", "color: red"),
+        ("a, ::cue(b, .x)", "opacity: .5;"),
+    ];
+    assert_eq!(rules, expected.map(|(s, b)| (s.to_owned(), b.to_owned())));
+}

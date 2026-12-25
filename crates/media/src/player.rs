@@ -395,6 +395,7 @@ impl Shared {
             position: self.clock(),
             duration: self.duration(),
             volume: f64::from(self.volume()),
+            captions: false,
             focused: None,
         }
     }

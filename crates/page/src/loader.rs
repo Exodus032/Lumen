@@ -139,6 +139,7 @@ fn initiator(destination: Destination) -> &'static str {
         Destination::Image => "img",
         Destination::Script => "script",
         Destination::Font => "css",
+        Destination::Track => "track",
         Destination::Other => "fetch",
     }
 }

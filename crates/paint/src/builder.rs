@@ -1846,6 +1846,15 @@ impl<'a> Builder<'a> {
                 controls: video.controls,
             },
         );
+        if let Some(content) = &video.cues {
+            self.emit(
+                clip,
+                DisplayItem::Frame {
+                    rect,
+                    content: content.clone(),
+                },
+            );
+        }
     }
 
     fn paint_text(&mut self, i: u32) {

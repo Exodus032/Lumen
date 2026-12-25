@@ -31,7 +31,7 @@ impl DocState {
         self.flush_layout();
         let content = self.layout.first_fragment_for(element)?.content_box();
         let bar = if self.doc.element(element)?.is("video") {
-            ControlsBar::Video
+            ControlsBar::of_video(&self.doc, element)
         } else {
             ControlsBar::Audio
         };
@@ -119,6 +119,7 @@ impl Engine {
         let action = match part {
             MediaPart::Play => MediaControl::TogglePlay,
             MediaPart::Mute => MediaControl::ToggleMute,
+            MediaPart::Captions => MediaControl::NextCaptions,
             MediaPart::Fullscreen => MediaControl::ToggleFullscreen,
             MediaPart::Timeline | MediaPart::Volume => return,
         };

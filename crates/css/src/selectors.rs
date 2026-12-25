@@ -130,6 +130,8 @@ pub(crate) enum Simple {
     HostContext(Box<[Selector]>),
     /// Unsupported states and pseudo-elements: never match.
     Never,
+    /// `::cue`: no element, but the page knows it (`Stylesheet::cue_rules`).
+    Cue,
 }
 
 /// A shadow-tree pseudo-element ending a selector.
@@ -525,6 +527,13 @@ fn parse_compound(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Compound> {
                         None => simples.push(Simple::Never),
                     }
                 }
+                Pseudo::Cue => {
+                    if ctx.nested {
+                        return fail();
+                    }
+                    spec.c += 1;
+                    simples.push(Simple::Cue);
+                }
                 Pseudo::Shadow(sh, s) => {
                     if ctx.nested {
                         return fail();
@@ -633,6 +642,8 @@ enum Pseudo {
     Class(Simple, Spec),
     /// A pseudo-element; `None` = one Lumen does not style (never matches).
     Element(Option<PseudoElement>),
+    /// `::cue` / `::cue()`.
+    Cue,
     /// `::slotted()` / `::part()`.
     Shadow(ShadowPseudo, Spec),
 }
@@ -666,6 +677,11 @@ fn parse_shadow_pseudo(name: &str, input: &mut Parser<'_>, ctx: Ctx<'_>) -> PRes
                 return fail();
             }
             Ok(Pseudo::Shadow(ShadowPseudo::Part(names.into()), c))
+        }
+        "cue" => {
+            // (The page's cues have a document of their own: `cue_rules`.)
+            input.parse_comma_separated(|i| parse_compound_arg(i, ctx))?;
+            Ok(Pseudo::Cue)
         }
         "highlight" => {
             let name = input.expect_ident_cloned()?;
@@ -704,7 +720,12 @@ fn parse_pseudo(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Pseudo> {
     let tok = input.next_including_whitespace()?.clone();
     match &tok {
         Token::Colon => match input.next_including_whitespace()?.clone() {
-            Token::Ident(name) => Ok(Pseudo::Element(pseudo_element(&lower(&name)))),
+            Token::Ident(name) => match &*lower(&name) {
+                "cue" => Ok(Pseudo::Cue),
+                // (Chrome has no regions.)
+                "cue-region" => fail(),
+                name => Ok(Pseudo::Element(pseudo_element(name))),
+            },
             Token::Function(name) => {
                 let name = lower(&name).into_owned();
                 input.parse_nested_block(|i| parse_shadow_pseudo(&name, i, ctx))
@@ -1172,7 +1193,7 @@ impl<'a> MatchCtx<'a> {
                             .any(|a| self.matches_any(list, a))
                     })
             }
-            Simple::Never => false,
+            Simple::Never | Simple::Cue => false,
         }
     }
 

@@ -177,6 +177,16 @@ pub(crate) struct Sheet {
     /// `@page` rules without a page selector (also in conditional
     /// blocks), in order.
     pub pages: Vec<PageRule>,
+    /// Rules with `::cue`, in order.
+    pub cues: Vec<CueRule>,
+}
+
+/// A rule for the cues of a video, whose document parses it again.
+#[derive(Clone, Debug)]
+pub(crate) struct CueRule {
+    pub selectors: Arc<str>,
+    pub block: Arc<str>,
+    pub media: Option<Arc<MediaChain>>,
 }
 
 /// `@position-try <name> { … }`.
@@ -265,6 +275,17 @@ impl Stylesheet for Sheet {
         &self.font_faces
     }
 
+    fn cue_rules(&self, media: &MediaContext) -> Vec<(Arc<str>, Arc<str>)> {
+        if self.cues.is_empty() || !self.media.iter().all(|m| m.matches(media)) {
+            return Vec::new();
+        }
+        let applies = |r: &&CueRule| r.media.as_ref().is_none_or(|m| m.matches(media));
+        let rules = self.cues.iter().filter(applies);
+        rules
+            .map(|r| (r.selectors.clone(), r.block.clone()))
+            .collect()
+    }
+
     fn prefixed_layers(&self, prefix: &str) -> Option<Arc<dyn Stylesheet>> {
         let nest = |l: &str| format!("{prefix}.{l}");
         let rules: Vec<StyleRule> = self
@@ -315,6 +336,7 @@ impl Stylesheet for Sheet {
             feature_values: self.feature_values.clone(),
             properties: self.properties.clone(),
             pages: self.pages.clone(),
+            cues: self.cues.clone(),
         }))
     }
 
@@ -347,6 +369,7 @@ impl Stylesheet for Sheet {
             feature_values: self.feature_values.clone(),
             properties: self.properties.clone(),
             pages: self.pages.clone(),
+            cues: self.cues.clone(),
         }))
     }
 }
@@ -370,6 +393,7 @@ pub(crate) fn parse_sheet(
     let mut feature_values = Vec::new();
     let mut properties = Vec::new();
     let mut pages = Vec::new();
+    let mut cues = Vec::new();
     let mut layer_decls: Vec<Box<str>> = Vec::new();
     let mut anon = 0u32;
     {
@@ -384,6 +408,8 @@ pub(crate) fn parse_sheet(
             feature_values: &mut feature_values,
             properties: &mut properties,
             pages: &mut pages,
+            cues: &mut cues,
+            cue: None,
             media: None,
             layer: None,
             containers: Vec::new(),
@@ -413,6 +439,7 @@ pub(crate) fn parse_sheet(
         feature_values,
         properties,
         pages,
+        cues,
     }
 }
 
@@ -910,6 +937,9 @@ struct SheetParser<'a> {
     feature_values: &'a mut Vec<Arc<FeatureValuesRule>>,
     properties: &'a mut Vec<PropertyRule>,
     pages: &'a mut Vec<PageRule>,
+    cues: &'a mut Vec<CueRule>,
+    /// The selectors just parsed, if there is a `::cue` in them.
+    cue: Option<Arc<str>>,
     media: Option<Arc<MediaChain>>,
     /// Current `@layer` path (outermost blocks included).
     layer: Option<Arc<str>>,
@@ -1570,6 +1600,8 @@ impl SheetParser<'_> {
             feature_values: self.feature_values,
             properties: self.properties,
             pages: self.pages,
+            cues: self.cues,
+            cue: None,
             media,
             layer,
             containers,
@@ -2032,7 +2064,13 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
 
     fn parse_prelude(&mut self, input: &mut Parser<'i>) -> Result<Vec<Selector>, ParseError<()>> {
         let Some(scope) = &self.scope else {
-            return parse_selector_list(input);
+            let start = input.position();
+            let list = parse_selector_list(input);
+            let text = input.slice_from(start);
+            let named = text.contains("::")
+                && (text.as_bytes().windows(5)).any(|w| w.eq_ignore_ascii_case(b"::cue"));
+            self.cue = named.then(|| text.into());
+            return list;
         };
         let mut list = parse_nested_selector_list(input, &scope.roots, Some(&scope.roots))?;
         if !scope.limits.is_empty() {
@@ -2050,6 +2088,8 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
         input: &mut Parser<'i>,
     ) -> Result<(), ParseError<()>> {
         self.seen_rule = true;
+        let cue = self.cue.take();
+        let start = input.position();
         parse_style_body(
             input,
             self.base,
@@ -2061,6 +2101,13 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
             self.quirks,
             self.starting,
         );
+        if let Some(selectors) = cue {
+            self.cues.push(CueRule {
+                selectors,
+                block: input.slice_from(start).into(),
+                media: self.media.clone(),
+            });
+        }
         Ok(())
     }
 }

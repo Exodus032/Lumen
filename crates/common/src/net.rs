@@ -185,6 +185,8 @@ pub enum Destination {
     Image,
     Script,
     Font,
+    /// The file of a `<track>`.
+    Track,
     Other,
 }
 
@@ -203,6 +205,7 @@ impl Destination {
             Destination::Image => Directive::ImgSrc,
             Destination::Script => Directive::ScriptSrcElem,
             Destination::Font => Directive::FontSrc,
+            Destination::Track => Directive::MediaSrc,
             Destination::Other => Directive::ConnectSrc,
         }
     }

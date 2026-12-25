@@ -630,6 +630,7 @@ impl NetFetcher {
                 Destination::Style | Destination::Font => "u=0",
                 Destination::Script => "u=1",
                 Destination::Image => "i",
+                Destination::Track => "i",
                 Destination::Other => "u=1, i",
             };
             headers.push(("priority".to_owned(), priority.to_owned()));
@@ -653,7 +654,7 @@ impl NetFetcher {
                 | Destination::Frame
                 | Destination::Style
                 | Destination::Font => 0,
-                Destination::Script | Destination::Other => 1,
+                Destination::Script | Destination::Track | Destination::Other => 1,
                 Destination::Image => 3,
             },
         };
@@ -1299,7 +1300,7 @@ fn accept_for(destination: Destination, chrome: bool) -> &'static str {
         }
         Destination::Style => "text/css,*/*;q=0.1",
         Destination::Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-        Destination::Script | Destination::Font | Destination::Other => "*/*",
+        Destination::Script | Destination::Font | Destination::Track | Destination::Other => "*/*",
     }
 }
 
@@ -1408,6 +1409,7 @@ fn request_headers(
         Destination::Image => "image",
         Destination::Script => "script",
         Destination::Font => "font",
+        Destination::Track => "track",
         Destination::Other => "empty",
     };
 

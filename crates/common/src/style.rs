@@ -3741,6 +3741,12 @@ pub trait Stylesheet: Any + Send + Sync + fmt::Debug {
         &[]
     }
 
+    /// The rules with `::cue` that apply in `media`, in order: the source of
+    /// their selectors and of their blocks.
+    fn cue_rules(&self, _media: &MediaContext) -> Vec<(Arc<str>, Arc<str>)> {
+        Vec::new()
+    }
+
     /// The same sheet with every rule and layer declaration nested under the
     /// `@layer` path `prefix` (`@import … layer(x)`): rule layers become
     /// `x.<rule layer>` (or `x`), and so do its own import layers and

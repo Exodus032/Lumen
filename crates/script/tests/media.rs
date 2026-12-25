@@ -1081,12 +1081,63 @@ fn text_track_cues_follow_the_media() {
         assert!(f.errors().is_empty(), "{:?}", f.errors());
         f.eval("got.splice(0).join('|')")
     };
-    assert_eq!(at(&mut f, 0.5), "addtrack A|addtrack B");
+    assert_eq!(at(&mut f, 0.5), "addtrack A|change|addtrack B");
     assert_eq!(at(&mut f, 2.5), "enter x|enter y|cues x,y");
     assert_eq!(at(&mut f, 3.5), "exit x|cues y");
     f.run("t.mode = 'disabled'; el.remove(); 0");
     assert_eq!(at(&mut f, 3.6), "change|exit y|cues null|removetrack B");
     assert_eq!(f.eval("String(t.activeCues)"), "null");
+}
+
+/// A `default` `<track>` loads its file, and the page gets the cues to draw
+/// at their times, not before the first play; the caption button turns them
+/// off.
+#[test]
+fn track_files_reach_the_page() {
+    let media = FakeMedia::new();
+    loaded(&media);
+    let mut f = media_fixture(media.clone());
+    listen(&mut f);
+    start(&mut f);
+    f.run(
+        "var got = []; v.muted = true;
+         var el = document.createElement('track'); el.default = true;
+         el.src = URL.createObjectURL(new Blob(['WEBVTT\\n\\nSTYLE\\n::cue{color:red}\\n\\na\\n00:00.000 --> 00:02.000 line:3,end\\n<b>x</b>']));
+         el.onload = el.onerror = e => got.push(e.type + el.readyState + el.track.mode + el.track.cues.length);
+         v.append(el); v.textTracks; 0",
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while f.eval("got.length") == "0" && Instant::now() < deadline {
+        f.ctx.run_pending(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+    assert_eq!(f.eval("got.join()"), "load2showing1");
+    assert!(f.host.borrow().cues.iter().all(|(_, s)| s.cues.is_empty()));
+
+    *media.player(0).current.lock().unwrap() = 1.0;
+    f.run("v.play(); 0");
+    f.ctx.run_pending(Instant::now());
+    let node = vnode(&f);
+    {
+        let host = f.host.borrow();
+        let (element, shown) = host.cues.last().expect("cues");
+        assert_eq!(*element, node);
+        assert!(shown.on);
+        assert_eq!(shown.styles, ["::cue{color:red}"]);
+        assert_eq!(shown.cues.len(), 1);
+        assert_eq!(shown.cues[0].text, "<b>x</b>");
+        let settings = shown.cues[0].settings;
+        assert_eq!(settings.line, Some(3.0));
+        assert_eq!(settings.line_align, lumen_common::webvtt::Anchor::End);
+        assert_eq!(settings.position, None);
+    }
+    f.ctx
+        .media_control(node, lumen_common::script::MediaControl::NextCaptions);
+    assert_eq!(f.eval("el.track.mode"), "disabled");
+    let host = f.host.borrow();
+    let (_, shown) = host.cues.last().expect("cues");
+    assert!(!shown.on && shown.cues.is_empty());
 }
 
 /// `decodingInfo()` reads its dictionary as Web IDL says (Chromium's words).

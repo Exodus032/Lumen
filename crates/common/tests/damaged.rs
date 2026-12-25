@@ -3,10 +3,11 @@
 use lumen_common::Url;
 use lumen_common::csp::Csp;
 use lumen_common::datetime::{self, DateKind, DateLocale};
-use lumen_common::dom::NodeId;
+use lumen_common::dom::{Document, HtmlParser, NodeId};
 use lumen_common::integrity::Integrity;
 use lumen_common::net::{ReferrerPolicy, Tainting};
 use lumen_common::security::{PermissionsPolicy, Sandbox};
+use lumen_common::webvtt::{self, Node};
 use lumen_damage::{Check, Meter};
 
 #[global_allocator]
@@ -34,6 +35,50 @@ fn policy(text: &str) {
     for violation in violations.iter().take(20) {
         csp.reports(violation, &url);
     }
+}
+
+const SUBTITLES: &str = "WEBVTT - x\n\nNOTE a\nb\n\nSTYLE\n::cue(b) { color: red }\n\nREGION\nid:a width:40%\n\n1\n\
+00:00:01.000 --> 00:00:02.500 line:50%,end position:10%,line-left size:33.3% align:start vertical:rl\n\
+<v.loud Bob>a <b>b <i.x.y>c</b></i> <ruby>d<rt>e</ruby> <lang en>f</lang> <00:01.500><c.g>h</c>\n\n\
+00:03.000 --> 00:04.000 line:-1\r\nx\r\ny\r\r00:04.000 --> 00:05.000\nz";
+
+/// (Only texts with `&` ask for a parser.)
+struct NoHtml;
+
+impl HtmlParser for NoHtml {
+    fn parse(&self, _: &[u8], _: Option<&str>, url: &Url, _: bool) -> Document {
+        Document::new(url.clone())
+    }
+    fn parse_fragment(&self, _: &mut Document, _: NodeId, _: &str) -> Vec<NodeId> {
+        Vec::new()
+    }
+    fn serialize(&self, _: &Document, _: NodeId, _: bool) -> String {
+        String::new()
+    }
+}
+
+fn subtitles(text: &str) {
+    if let Some(file) = webvtt::parse(text) {
+        for cue in &file.cues {
+            assert!(cue.start.is_finite() && cue.end.is_finite());
+            assert!((0.0..=100.0).contains(&cue.settings.size));
+            tags(&cue.text);
+        }
+    }
+    tags(text);
+}
+
+fn tags(text: &str) {
+    let mut depth = 0_usize;
+    for node in webvtt::cue_nodes(text, &NoHtml) {
+        match node {
+            Node::Open { .. } => depth += 1,
+            Node::Close => depth = depth.checked_sub(1).expect("something to close"),
+            Node::Text(_) | Node::Time(_) => {}
+        }
+        assert!(depth <= 128);
+    }
+    assert_eq!(depth, 0);
 }
 
 const KINDS: [DateKind; 5] = [
@@ -76,6 +121,12 @@ fn notes_on_a_long_attribute_are_few() {
 }
 
 lumen_damage::checks! {
+    webvtt_files => Check::texts(&[SUBTITLES])
+        .words(&["-->", "WEBVTT", "STYLE\n", "\n", "\n\n", "\r", "<", ">", "</", "<b>", "</b>", "<ruby>", "<rt>", "<v ", "<00:01.000>", "line:", "%", ",", "99:59:59.999", "NOTE"])
+        .longest(60_000)
+        .memory(24)
+        .quick(1500)
+        .run_text(subtitles);
     csp => Check::texts(&[POLICY])
         .words(&["'self'", "'none'", ";", ",", "*", "https:", "://", ":*", "'nonce-", "'sha512-", "script-src", "sandbox", "report-uri", " ", "%2F"])
         .longest(40_000)

@@ -621,6 +621,11 @@ async function fetch(input, init = undefined) {
   });
 }
 
+// A `<track>`'s file (`media-src` decides); `cors`: the media element's `crossOrigin`.
+I.fetchTrack = (url, cors) => new Promise((resolve, reject) => {
+  const init = { mode: cors === null ? 'same-origin' : 'cors', credentials: cors === 'use-credentials' ? 'include' : 'same-origin' };
+  pending.set(N.netStart(describe(new Request(url, init)[KEY], { track: true })), res => (res.error != null ? reject(res.error) : resolve(responseFrom(res))));
+});
 // A web font for `FontFace` (`font-src` decides, not `connect-src`).
 I.fetchFont = url => new Promise((resolve, reject) => {
   pending.set(N.netStart(describe(new Request(url)[KEY], { font: true })), res => (res.error != null ? reject(res.error) : resolve(responseFrom(res))));
@@ -3011,10 +3016,11 @@ htmlClass('HTMLAnchorElement', ['a'], p => {
   defineProps(p, { toString() { return this.href; } });
 });
 htmlClass('HTMLTrackElement', ['track'], p => {
-  reflect(p, [['kind'], ['src', 'src', 'url'], ['srclang'], ['label'], ['default', 'default', 'bool']]);
+  reflect(p, [['src', 'src', 'url'], ['srclang'], ['label'], ['default', 'default', 'bool']]);
   getters(p, {
+    kind: [function () { return this.track.kind; }, function (v) { this.setAttribute('kind', v); }],
     track() { I.loadChunk('media'); return I.trackOf(this); },
-    readyState() { return 0; },
+    readyState() { I.loadChunk('media'); return I.trackState(this); },
   });
   ['NONE', 'LOADING', 'LOADED', 'ERROR'].forEach((k, i) => {
     Object.defineProperty(p, k, { value: i, enumerable: true });
@@ -4195,7 +4201,8 @@ function stateOf(el) {
       // On screen (`undefined`: not known yet); observed; the player that knows.
       seen: undefined, watched: false, told: 0,
       // `textTracks`, once asked for; the time of the last look at their cues.
-      tracks: null, cueTimer: 0, cuesAt: 0,
+      // `begun`: played or sought, only then cues show; `cuesShown`: the ones on screen.
+      tracks: null, cueTimer: 0, cuesAt: 0, begun: false, cuesShown: '',
       // Played by `autoplay`, so only on screen; script or the user decided.
       auto: false, decided: false };
     states.set(node, s);
@@ -4267,6 +4274,7 @@ function startTick(el, s) {
     flush(el, s);
     if (!s.paused) s.tick = setTimeout(step, 250);
   };
+  s.begun = true;
   runCues(el, s);
   s.tick = setTimeout(step, 250);
 }
@@ -4492,6 +4500,8 @@ function startLoad(el, force) {
   s.currentSrc = '';
   s.tried = null;
   s.cuesAt = 0;
+  s.begun = false;
+  runCues(el, s);
   setRate(el, s, s.defaultRate);
   if (had) {
     if (loading) fire(el, 'abort');
@@ -4570,6 +4580,7 @@ function maybePlaying(el, s) {
   if (s.paused || s.playing || s.readyState < HAVE_FUTURE_DATA) return;
   s.playing = true;
   resolvePlays(s);
+  runCues(el, s);
   fire(el, 'playing');
 }
 function setReady(el, s, r) {
@@ -4680,6 +4691,7 @@ function onPlayerEvents(el, s, events) {
       s.current = s.player ? M.time(s.player) : s.current;
       s.playing = false;
       s.cuesAt = s.current;
+      s.begun = true;
       runCues(el, s);
       fire(el, 'timeupdate');
       fire(el, 'seeked');
@@ -5039,11 +5051,13 @@ getters(VideoPlaybackQuality.prototype, {
 });
 Object.defineProperty(VideoPlaybackQuality.prototype, Symbol.toStringTag, { value: 'VideoPlaybackQuality', configurable: true });
 // --- text tracks -------------------------------------------------------------
-// Cues are not rendered; tracks exist so players and pages can read and
-// set them (svelte.dev styles its video's `<track>` cues and sets
-// `textTracks[0].mode`).
+// The page draws the cues of showing tracks (`M.cues`).
 const TT = Symbol('text-track');
 const TRACK_MODES = ['disabled', 'hidden', 'showing'];
+const TRACK_KINDS = ['subtitles', 'captions', 'descriptions', 'chapters', 'metadata'];
+const isCaption = t => t.kind === 'subtitles' || t.kind === 'captions';
+// `readyState` of a `<track>`.
+const TRACK_NONE = 0, TRACK_LOADING = 1, TRACK_LOADED = 2, TRACK_ERROR = 3;
 class TextTrackCueList {
   constructor() { illegal(); }
   get length() { return this[KEY].length; }
@@ -5064,18 +5078,23 @@ const cueList = (k, name, cues) => {
 // `cuechange`, and when to look again.
 function runCues(el, s) {
   if (s.cueTimer) { clearTimeout(s.cueTimer); s.cueTimer = 0; }
-  if (!s.tracks || s.readyState === HAVE_NOTHING) return;
+  if (!s.tracks) return;
+  const running = s.begun && s.readyState !== HAVE_NOTHING;
+  if (!running && !s.cuesShown) return;
   const now = currentTimeOf(s), last = s.cuesAt, events = [], changed = [];
   let next = Infinity, hold = false;
   s.cuesAt = now;
   for (const t of tracksOf(s.tracks)) {
     const k = t[KEY], before = k.active, seen = events.length;
-    k.active = k.mode === 'disabled' ? [] : k.cues.filter(c => c.startTime <= now && now < c.endTime);
+    k.active = k.mode === 'disabled' || !running ? [] : k.cues.filter(c => c.startTime <= now && now < c.endTime);
     for (const c of before) if (!k.active.includes(c)) {
       events.push([c.endTime, c, 'exit']);
       hold ||= c.pauseOnExit && now >= c.endTime;
     }
-    for (const c of k.active) if (!before.includes(c)) events.push([c.startTime, c, 'enter']);
+    for (const c of k.active) {
+      if (!before.includes(c)) events.push([c.startTime, c, 'enter']);
+      for (const at of saidAt(c)) if (at > now && at < next) next = at;
+    }
     if (k.mode !== 'disabled') for (const c of k.cues) {
       // Over before anyone looked.
       if (last < c.startTime && c.endTime <= now && !before.includes(c)) events.push([c.startTime, c, 'enter'], [c.endTime, c, 'exit']);
@@ -5083,6 +5102,7 @@ function runCues(el, s) {
     }
     if (events.length > seen) changed.push(t);
   }
+  showCues(el, s, now);
   if (events.length) task(() => {
     for (const [, c, type] of events.sort((a, b) => a[0] - b[0])) dispatch(c, new Event(type));
     for (const t of changed) for (const on of [t, t[KEY].el]) if (on) dispatch(on, new Event('cuechange'));
@@ -5090,25 +5110,61 @@ function runCues(el, s) {
   if (hold) pause(el);
   else if (!s.paused && s.rate > 0 && next < Infinity) s.cueTimer = setTimeout(() => runCues(el, s), Math.max(1, (next - now) / s.rate * 1000));
 }
+// The times inside a cue's text (`<00:01.000>`).
+const saidAt = c => (c.text === undefined || !c.text.includes('<') ? [] : [...c.text.matchAll(/<(?:(\d{2,}):)?([0-5]\d):([0-5]\d\.\d{3})>/g)].map(m => (m[1] | 0) * 3600 + m[2] * 60 + Number(m[3])));
+// Hand the page the cues to draw over the video, if they changed.
+function showCues(el, s, now) {
+  if (!isVideoNode(s.node)) return;
+  const nums = [], texts = [], styles = [];
+  let said = 0, order = 0, showing = false;
+  for (const t of s.tracks[KEY].known) {
+    const k = t[KEY];
+    if (k.mode !== 'showing' || !isCaption(t)) continue;
+    showing = true;
+    for (const c of k.active) {
+      const v = c[KEY];
+      if (v.text === undefined) continue;
+      nums.push(['', 'rl', 'lr'].indexOf(v.vertical), +v.snapToLines, v.line === 'auto' ? NaN : v.line, v.lineAlign, v.position === 'auto' ? NaN : v.position, v.positionAlign,
+        v.size, ['start', 'center', 'end', 'left', 'right'].indexOf(v.align), order);
+      texts.push(v.text);
+      said += saidAt(c).filter(at => at <= now).length;
+    }
+    if (k.styles) styles.push(...k.styles);
+    order++;
+  }
+  const key = showing ? JSON.stringify([nums, texts, styles, said]) : '';
+  if (key === s.cuesShown) return;
+  s.cuesShown = key;
+  M.cues(s.node, nums, texts, styles, now, showing);
+}
 // (After a change of a track or its cues.)
 const cuesChanged = track => { const l = track[KEY].list; if (l) { const el = l[KEY].el; runCues(el, stateOf(el)); } };
 class TextTrack extends EventTarget {
   constructor(token, kind, label, language, id, mode) {
     if (token !== TT) illegal();
     super();
-    // `list`: the `TextTrackList` it is in; `el`: its `<track>`.
-    this[KEY] = { kind, label, language, id, mode, cues: [], active: [], list: null, el: null };
+    // `list`: the `TextTrackList` it is in; `el`: its `<track>`, whose
+    // attributes count; `state`: its `readyState`; `load`: the load under
+    // way; `picked`: the `default` attribute had its turn; `styles`: the
+    // file's `STYLE` blocks.
+    this[KEY] = { kind, label, language, id, mode, cues: [], active: [], list: null, el: null, state: TRACK_NONE, load: 0, picked: false, styles: null };
   }
-  get kind() { return this[KEY].kind; }
-  get label() { return this[KEY].label; }
-  get language() { return this[KEY].language; }
-  get id() { return this[KEY].id; }
+  get kind() {
+    const { el, kind } = this[KEY];
+    if (!el) return kind;
+    const v = el.getAttribute('kind');
+    return v === null ? 'subtitles' : TRACK_KINDS.includes(v.toLowerCase()) ? v.toLowerCase() : 'metadata';
+  }
+  get label() { const { el, label } = this[KEY]; return el ? el.getAttribute('label') || '' : label; }
+  get language() { const { el, language } = this[KEY]; return el ? el.getAttribute('srclang') || '' : language; }
+  get id() { const { el, id } = this[KEY]; return el ? el.id : id; }
   get mode() { return this[KEY].mode; }
   set mode(v) {
     const k = this[KEY];
     v = String(v);
     if (!TRACK_MODES.includes(v) || v === k.mode) return;
     k.mode = v;
+    loadTrack(this);
     if (k.list) task(() => dispatch(k.list, new Event('change')));
     cuesChanged(this);
   }
@@ -5118,7 +5174,7 @@ class TextTrack extends EventTarget {
     const k = this[KEY], what = "Failed to execute 'addCue' on 'TextTrack': ";
     if (!(cue instanceof TextTrackCue)) throw new TypeError(what + "parameter 1 is not of type 'TextTrackCue'.");
     if (cue.track && cue.track !== this) cue.track.removeCue(cue);
-    if (!k.cues.includes(cue)) { k.cues.push(cue); k.cues.sort((a, b) => a.startTime - b.startTime || b.endTime - a.endTime); }
+    if (!k.cues.includes(cue)) { k.cues.push(cue); k.cues.sort(cueOrder); }
     cue[KEY].track = this;
     cuesChanged(this);
   }
@@ -5147,7 +5203,13 @@ for (const k of ['id', 'startTime', 'endTime', 'pauseOnExit']) {
   });
 }
 // (A cue may last for ever.)
-const cueTime = (v, name, what) => (name === 'endTime' && Number(v) === Infinity ? Infinity : double(v, what));
+const cueTime = (v, name, what) => {
+  if (name !== 'endTime') return double(v, what);
+  v = Number(v);
+  if (isNaN(v)) throw new TypeError(`${what}The endTime is not a number.`);
+  if (v === -Infinity) throw new TypeError(`${what}The endTime is infinite.`);
+  return v;
+};
 const percent = (v, name) => {
   const what = setting(name, 'VTTCue');
   v = double(v, what);
@@ -5156,7 +5218,7 @@ const percent = (v, name) => {
 };
 const auto = (v, name, number) => {
   if (v === 'auto') return v;
-  if (typeof v === 'string' && isNaN(Number(v))) throw new TypeError(`${setting(name, 'VTTCue')}The provided value '${v}' is not a valid enum value of type AutoKeyword.`);
+  if (v === null || typeof v === 'string' && isNaN(Number(v))) throw new TypeError(`${setting(name, 'VTTCue')}The provided value '${v}' is not a valid enum value of type AutoKeyword.`);
   return number(v, name);
 };
 const oneOf = values => (v, name, old) => (values.includes(String(v)) ? String(v) : old);
@@ -5172,20 +5234,106 @@ function VTTCue(startTime, endTime, text) {
   endTime = cueTime(endTime, 'endTime', what);
   const c = Reflect.construct(EventTarget, [], new.target);
   c[KEY] = { id: '', startTime, endTime, pauseOnExit: false, track: null,
-    text: String(text), vertical: '', snapToLines: true, line: 'auto', position: 'auto', size: 100, align: 'center' };
+    text: String(text), vertical: '', snapToLines: true, line: 'auto', position: 'auto', size: 100, align: 'center',
+    // (Only files set these. 1: start, 2: center, 3: end; 0: `auto`.)
+    lineAlign: 1, positionAlign: 0 };
   return c;
 }
 Object.setPrototypeOf(VTTCue.prototype, TextTrackCue.prototype);
 Object.setPrototypeOf(VTTCue, TextTrackCue);
-getters(VTTCue.prototype, Object.fromEntries(Object.keys(CUE).map(k => [k, [function () { return this[KEY][k]; }, function (v) { this[KEY][k] = CUE[k](v, k, this[KEY][k]); }]])));
-defineProps(VTTCue.prototype, { getCueAsHTML() { const f = document.createDocumentFragment(); f.append(this.text); return f; } });
+getters(VTTCue.prototype, Object.fromEntries(Object.keys(CUE).map(k => [k, [function () { return this[KEY][k]; }, function (v) { this[KEY][k] = CUE[k](v, k, this[KEY][k]); if (this[KEY].track) cuesChanged(this[KEY].track); }]])));
+defineProps(VTTCue.prototype, {
+  getCueAsHTML() {
+    const out = document.createDocumentFragment(), nodes = M.cueNodes(this.text);
+    let at = out;
+    if (!this.text) out.append('');
+    for (const n of nodes) {
+      if (typeof n === 'string') at.append(n);
+      else if (typeof n === 'number') {
+        const p = (v, l = 2) => String(v).padStart(l, '0'), ms = Math.round(n * 1000);
+        at.append(document.createProcessingInstruction('timestamp', `${p(Math.floor(ms / 3600000))}:${p(Math.floor(ms / 60000) % 60)}:${p(Math.floor(ms / 1000) % 60)}.${p(ms % 1000, 3)}`));
+      } else if (n === null) at = at.parentNode;
+      else {
+        const [tag, classes, value] = n, e = document.createElement(['c', 'v', 'lang'].includes(tag) ? 'span' : tag);
+        if (value !== null) e.setAttribute(tag === 'v' ? 'title' : 'lang', value);
+        if (classes) e.setAttribute('class', classes);
+        at.append(e);
+        at = e;
+      }
+    }
+    return out;
+  },
+});
 // The track of a `<track>` element (`default` ones start showing).
 I.trackOf = el => memo(el, 'tk', () => {
-  const t = new TextTrack(TT, el.getAttribute('kind') || 'subtitles', el.getAttribute('label') || '',
-    el.getAttribute('srclang') || '', el.id, el.hasAttribute('default') ? 'showing' : 'disabled');
+  const t = new TextTrack(TT, '', '', '', '', 'disabled');
   t[KEY].el = el;
   return t;
 });
+I.trackState = el => I.trackOf(el)[KEY].state;
+// Fetch the file of a `<track>` once its track is wanted.
+function loadTrack(t, again) {
+  const k = t[KEY];
+  if (!k.el || k.mode === 'disabled' || !again && k.state !== TRACK_NONE) return;
+  const parent = k.el.parentNode, media = parent && isMedia(parent.localName) ? parent : null;
+  if (!media || k.load && !again) return;
+  const turn = ++loads;
+  k.load = turn;
+  task(async () => {
+    if (k.load !== turn) return;
+    k.state = TRACK_LOADING;
+    if (k.cues.length) {
+      for (const c of k.cues.splice(0)) c[KEY].track = null;
+      cuesChanged(t);
+    }
+    const url = k.el.src;
+    let text = null;
+    if (url) {
+      I.loadChunk('net');
+      // (Any failure on the way is the same `error`.)
+      text = await I.fetchTrack(url, media.crossOrigin).then(res => (res.ok ? res.text() : null)).catch(() => null);
+    }
+    const file = text === null ? null : M.vtt(text);
+    if (k.load !== turn) return;
+    k.load = 0;
+    k.state = file ? TRACK_LOADED : TRACK_ERROR;
+    if (file) {
+      const [styles, texts, nums] = file;
+      k.styles = styles;
+      for (let i = 0; i * 2 < texts.length; i++) {
+        const n = nums.slice(i * 10, i * 10 + 10), c = new VTTCue(n[0], n[1], texts[i * 2 + 1]);
+        Object.assign(c[KEY], { id: texts[i * 2], track: t, vertical: ['', 'rl', 'lr'][n[2]], snapToLines: !!n[3], line: isNaN(n[4]) ? 'auto' : n[4], lineAlign: n[5],
+          position: isNaN(n[6]) ? 'auto' : n[6], positionAlign: n[7], size: n[8], align: ['start', 'center', 'end', 'left', 'right'][n[9]] });
+        k.cues.push(c);
+      }
+      // (Script may have added some meanwhile.)
+      k.cues.sort(cueOrder);
+      cuesChanged(t);
+    }
+    const e = new Event(file ? 'load' : 'error');
+    e[I.EV].trusted = true;
+    dispatch(k.el, e);
+  });
+}
+let loads = 0;
+const isMedia = name => name === 'video' || name === 'audio';
+const cueOrder = (a, b) => a.startTime - b.startTime || b.endTime - a.endTime;
+// `default` decides once per track: the first caption track (unless one
+// shows already), and all of the other kinds.
+function pickTracks(all) {
+  let shown = all.some(t => isCaption(t) && t.mode === 'showing');
+  for (const t of all) {
+    const k = t[KEY];
+    if (!k.el || k.picked) continue;
+    k.picked = true;
+    if (!k.el.hasAttribute('default') || k.mode !== 'disabled') continue;
+    if (isCaption(t)) {
+      if (shown) continue;
+      shown = true;
+    }
+    t.mode = t.kind === 'metadata' ? 'hidden' : 'showing';
+  }
+}
 const TrackEvent = I.evClass(I.Event, 'TrackEvent', { track: null });
 // A media element's tracks: its `<track>` children, then `addTextTrack`
 // ones, mirrored onto indexed properties when read.
@@ -5194,7 +5342,7 @@ class TextTrackList extends EventTarget {
     if (token !== TT) illegal();
     super();
     // `known`: the tracks when last asked for.
-    this[KEY] = { el, added: [], known: null };
+    this[KEY] = { el, added: [], known: null, picking: false };
   }
   get length() { return tracksOf(this).length; }
   getTrackById(id) { return tracksOf(this).find(t => t.id === String(id)) || null; }
@@ -5210,11 +5358,19 @@ function tracksOf(list) {
   }
   const tell = (type, track) => task(() => dispatch(list, new TrackEvent(type, { track })));
   for (const t of known) if (!all.includes(t)) { t[KEY].list = null; tell('removetrack', t); }
+  let fresh = false;
   for (const t of all) {
     t[KEY].list = list;
     if (!known.includes(t)) tell('addtrack', t);
+    if (t[KEY].el && !t[KEY].picked) fresh = true;
+    loadTrack(t);
   }
   k.known = all;
+  if (fresh && !k.picking) {
+    k.picking = true;
+    task(() => { k.picking = false; pickTracks(tracksOf(list)); });
+  }
+  if (all.length !== known.length) runCues(k.el, stateOf(k.el));
   return all;
 }
 const textTracksOf = el => {
@@ -5350,6 +5506,7 @@ const mediaProto = p => {
       const t = new TextTrack(TT, kind, String(label), String(language), '', 'hidden');
       list[KEY].added.push(t);
       tracksOf(list);
+      task(() => dispatch(list, new Event('change')));
       return t;
     },
   });
@@ -5463,6 +5620,9 @@ I.mediaAttr = (id, name) => {
     if (media == null) return null;
     const parent = N.name(media);
     if (parent !== 'video' && parent !== 'audio') return null;
+  } else if (own === 'track') {
+    if (name !== 'src') return null;
+    return () => { const el = wrap(id); if (el) loadTrack(I.trackOf(el), true); };
   } else if (own !== 'video' && own !== 'audio') {
     return otherAttr ? otherAttr(id, name) : null;
   }
@@ -5485,6 +5645,7 @@ I.mediaInserted = id => {
   if (name !== 'video' && name !== 'audio') return;
   const el = wrap(id);
   if (!el) return;
+  if ([...N.childIds(id)].some(c => N.name(c) === 'track')) textTracksOf(el);
   const s = states.get(id);
   if (!s || s.networkState === NET_EMPTY) startLoad(el);
   else if (waitsForSource(s) && !s.select) selectResource(el, s, s.force);
@@ -5508,6 +5669,11 @@ I.mediaControl = (id, kind, value) => {
     else pause(el);
   } else if (kind === 1) {
     el.muted = !el.muted;
+  } else if (kind === 7) {
+    // The caption button: each of the tracks in turn, then none.
+    const all = tracksOf(textTracksOf(el)).filter(isCaption), at = all.findIndex(t => t.mode === 'showing');
+    for (const t of all) if (t.mode === 'showing') t.mode = 'disabled';
+    if (at + 1 < all.length) all[at + 1].mode = 'showing';
   } else if (kind === 6) {
     (document.fullscreenElement === el ? document.exitFullscreen() : el.requestFullscreen()).then(undefined, () => {});
   } else {
