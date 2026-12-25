@@ -24952,6 +24952,20 @@ static JSValue JS_CallFree(JSContext *ctx, JSValue func_obj, JSValueConst this_o
     return res;
 }
 
+static JSContext *JS_GetFunctionRealm(JSContext *ctx, JSValueConst func_obj);
+/* Lumen patch: the realm the function `func_obj` was made in (`ctx` for
+   anything else); its reference count stays as it is. */
+JS_EXTERN JSContext *JS_GetRealmOf(JSContext *ctx, JSValueConst func_obj);
+JSContext *JS_GetRealmOf(JSContext *ctx, JSValueConst func_obj)
+{
+    JSContext *realm = JS_GetFunctionRealm(ctx, func_obj);
+    if (!realm) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        realm = ctx;
+    }
+    return realm;
+}
+
 /* warning: the refcount of the context is not incremented. Return
    NULL in case of exception (case of revoked proxy only) */
 static JSContext *JS_GetFunctionRealm(JSContext *ctx, JSValueConst func_obj)

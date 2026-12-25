@@ -591,12 +591,13 @@ fn web_crypto_digest_accepts_cross_realm_array_buffer() {
         origin: "https://example.com".to_owned(),
         same_origin: true,
         loaded: true,
+        context: None,
     });
     let child_host = Rc::new(RefCell::new(TestHost::new(child_doc)));
     let mut child = f
         .ctx
         .child_realms()
-        .and_then(|r| r.create(iframe, "https://example.com", "", child_host, &f.services))
+        .and_then(|r| r.create(iframe, "", child_host, &f.services))
         .expect("same-runtime child realm");
     let child_url = Url::parse("https://example.com/child.html").unwrap();
     child.run_classic("var __childBuffer = 1", &child_url, None);

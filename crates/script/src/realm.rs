@@ -33,6 +33,7 @@ unsafe extern "C" {
     fn JS_MarkLink(obj: qjs::JSValueConst);
     fn JS_GetHeapSize(ctx: *mut qjs::JSContext) -> usize;
     fn JS_GetCallerRealm(ctx: *mut qjs::JSContext) -> *mut qjs::JSContext;
+    fn JS_GetRealmOf(ctx: *mut qjs::JSContext, func: qjs::JSValueConst) -> *mut qjs::JSContext;
     fn JS_SwapObjects(ctx: *mut qjs::JSContext, a: qjs::JSValueConst, b: qjs::JSValueConst);
     fn JS_CallRealmHook(
         ctx: *mut qjs::JSContext,
@@ -175,6 +176,12 @@ pub(crate) fn caller(ctx: &Ctx<'_>) -> Option<usize> {
     // SAFETY: a live context; the call only walks its runtime's stack.
     let caller = unsafe { JS_GetCallerRealm(ctx.as_raw().as_ptr()) };
     (!caller.is_null()).then_some(caller as usize)
+}
+
+/// The address of the context `function` was made in.
+pub(crate) fn of_function(ctx: &Ctx<'_>, function: &Value<'_>) -> usize {
+    // SAFETY: a live context and value; no reference is taken.
+    unsafe { JS_GetRealmOf(ctx.as_raw().as_ptr(), function.as_raw()) as usize }
 }
 
 /// The bytes the runtime's heap holds.

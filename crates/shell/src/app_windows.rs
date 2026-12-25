@@ -18,7 +18,7 @@
 //!
 //! A child module of `app`, so it sees `App`'s fields.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,7 +48,7 @@ use crate::history::GlobalHistory;
 use crate::internal::Pages;
 use crate::settings::{SavedStorage, Settings};
 use crate::sys;
-use crate::tabs::{Deliver, OpenMode, SharedHistory, Tab, TabIds};
+use crate::tabs::{Deliver, OpenMode, SharedHistory, Tab};
 use crate::zoom::ZoomMap;
 
 /// Quitting waits at most this long for the pages.
@@ -70,8 +70,6 @@ pub(super) struct Common {
     pub js_enabled: bool,
     /// A `UserEvent::VideoFrame` is queued.
     pub video_frame: Arc<AtomicBool>,
-    /// Tab ids, unique across windows.
-    pub tab_ids: TabIds,
     pub downloads: Rc<RefCell<Downloads>>,
     pub zoom_map: Rc<RefCell<ZoomMap>>,
     /// The normal profile's engine services, the template of the
@@ -332,7 +330,6 @@ impl Browser {
             prefs: Arc::clone(&deps.services.prefs),
             js_enabled: deps.services.script.is_some(),
             video_frame,
-            tab_ids: Rc::new(Cell::new(1)),
             downloads: Rc::default(),
             zoom_map: Rc::default(),
             services: deps.services,

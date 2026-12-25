@@ -522,8 +522,7 @@ impl App {
             Arc::new(SystemClipboard),
             viewport,
             zoom,
-        )
-        .with_tab_ids(common.tab_ids.clone());
+        );
         if !options.headless && !automation_enabled() {
             tabs.set_launcher(crate::sys::launch);
         }
@@ -4977,8 +4976,7 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::PdfViewer
         | EngineEvent::Autofill(_)
         | EngineEvent::ScrollRestoration(_)
-        | EngineEvent::WindowMessage { .. }
-        | EngineEvent::NavigatePopup { .. }
+        | EngineEvent::WindowsCut
         | EngineEvent::DocumentOrigin(_)
         | EngineEvent::NavigationEntry { .. }
         | EngineEvent::NavigationState { .. }
@@ -4999,7 +4997,8 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::OpenSandboxed { .. }
         | EngineEvent::OpenPopup { .. }
         | EngineEvent::Download(_)
-        | EngineEvent::CloseWindow(_)
+        | EngineEvent::CloseWindow
+        | EngineEvent::FocusWindow
         | EngineEvent::CloseAnswer(_)
         | EngineEvent::Stayed
         | EngineEvent::HistoryUpdate { .. }

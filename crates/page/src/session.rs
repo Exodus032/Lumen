@@ -15,8 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lumen_common::dom::{Document, ElementState, NodeId};
 use lumen_common::msg::{EngineEvent, FramePoint, SessionEntry};
+use lumen_common::net::Initiator;
 use lumen_common::script::{
-    DomEvent, EventDetail, EventTarget, NavigateEvent, NavigateResult, NavigationType,
+    DomEvent, EventDetail, EventTarget, NavigateEvent, NavigateResult, NavigationType, ScriptHost,
     ScrollAlignment,
 };
 
@@ -80,6 +81,12 @@ impl DocState {
         FramePoint {
             url: self.doc.url.clone(),
             entry: self.entry.clone(),
+            initiator: match self.doc.url.scheme() {
+                "file" => Initiator::LocalFile,
+                "about" => ScriptHost::client(self).initiator,
+                _ => Initiator::of(&self.doc.url),
+            },
+            srcdoc: self.srcdoc.clone(),
         }
     }
 
@@ -101,6 +108,7 @@ impl DocState {
             }
             return;
         }
+        self.empty = false;
         let now = self.frame_point();
         let before = self.point.replace(now.clone());
         if pushed && let Some(before) = before {
