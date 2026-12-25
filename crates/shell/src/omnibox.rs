@@ -104,6 +104,18 @@ pub fn input_url(input: &str) -> Option<Url> {
             .filter(|u| matches!(u.scheme(), "http" | "https" | "file" | "data"))?;
         return Url::parse(&format!("{VIEW_SOURCE}{inner}")).ok();
     }
+    if let Some(page) = lower.strip_prefix("chrome://") {
+        // Chrome's names of the pages Lumen has, too.
+        let page = page.split(['/', '?', '#']).next().unwrap_or_default();
+        let page = match page {
+            "version" | "help" => "settings#about",
+            page => page,
+        };
+        let url = Url::parse(&format!("about:{page}")).ok();
+        if let Some(url) = url.filter(lumen_common::net::is_internal_page) {
+            return Some(url);
+        }
+    }
     if ["http:", "https:", "file:", "about:", "data:"]
         .iter()
         .any(|p| lower.starts_with(p))
@@ -665,6 +677,10 @@ mod tests {
         assert_eq!(c("intranet:8000/x"), "http://intranet:8000/x");
         assert_eq!(c("HTTPS://Example.COM"), "https://example.com/");
         assert_eq!(c("about:newtab"), "about:newtab");
+        assert_eq!(c("chrome://settings/privacy"), "about:settings");
+        assert_eq!(c("Chrome://Credits"), "about:credits");
+        assert_eq!(c("chrome://version"), "about:settings#about");
+        assert_eq!(c("chrome://flags"), "chrome://flags");
         assert_eq!(c("rust-lang.org/learn"), "https://rust-lang.org/learn");
         assert_eq!(
             c("what is rust?"),
