@@ -286,6 +286,11 @@ impl ElementData {
         }
     }
 
+    /// `<iframe>` or `<frame>`.
+    pub fn is_frame(&self) -> bool {
+        self.is("iframe") || self.is("frame")
+    }
+
     /// An animation element of SVG.
     pub fn is_smil(&self) -> bool {
         self.namespace == Namespace::Svg
@@ -620,6 +625,8 @@ pub struct Document {
     has_smil: bool,
     /// Values SVG animations give attributes (see [`Self::set_animated`]).
     animated: HashMap<NodeId, Vec<Attribute>>,
+    /// See [`Self::frames_dragged`].
+    dragged: HashMap<NodeId, crate::frameset::Dragged>,
     /// See [`Self::may_have_name`]; absent: nothing has a name.
     names: Option<Box<NameFilter>>,
 }
@@ -689,6 +696,7 @@ impl Document {
             has_marquee: false,
             has_smil: false,
             animated: HashMap::new(),
+            dragged: HashMap::new(),
             names: None,
         }
     }
@@ -1255,6 +1263,19 @@ impl Document {
         let id = NodeId::from_index(self.nodes.len());
         self.nodes.push(Node::new(data));
         id
+    }
+
+    /// How far the user dragged the borders of a `<frameset>`.
+    pub fn frames_dragged(&self, frameset: NodeId) -> Option<&crate::frameset::Dragged> {
+        self.dragged.get(&frameset)
+    }
+
+    /// `None`: the frames go back.
+    pub fn drag_frames(&mut self, frameset: NodeId, dragged: Option<crate::frameset::Dragged>) {
+        match dragged {
+            Some(dragged) => self.dragged.insert(frameset, dragged),
+            None => self.dragged.remove(&frameset),
+        };
     }
 
     /// Whether there may be SVG animations: script runs them.

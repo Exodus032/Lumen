@@ -203,6 +203,14 @@ impl NavList {
     }
 }
 
+/// What a frame shows at some entry of the tab's history: a URL, and the
+/// document and state there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FramePoint {
+    pub url: Url,
+    pub entry: SessionEntry,
+}
+
 impl Default for SessionEntry {
     fn default() -> SessionEntry {
         SessionEntry {
@@ -517,6 +525,16 @@ pub enum EngineCommand {
     /// The session-history entry the next `Navigate` commits to (sent right
     /// before it; without one, the document is alone in its history).
     SetSessionEntry(SessionEntry),
+    /// Between engines of one tab: the frame's next `Navigate` makes an
+    /// entry in the tab's history.
+    PushEntry,
+    /// From a frame's engine to the tab's own: the browsing context `frame`
+    /// went on, to be found again by going back.
+    FramePushed {
+        frame: u32,
+        from: Box<FramePoint>,
+        to: Box<FramePoint>,
+    },
     /// Load `url`, replacing the current document. Same-document
     /// navigations (see [`LoadKind`]) must not refetch: commit + `ScrollTo`.
     /// `post`: send a POST with this body (form submission, or a

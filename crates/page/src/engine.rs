@@ -499,6 +499,10 @@ pub(crate) struct Engine {
     pub(crate) load_fragment: bool,
     /// The session-history entry of the next `Navigate`.
     pub(crate) next_entry: Option<SessionEntry>,
+    /// A frame's next `Navigate` makes an entry of the tab's history, and
+    /// what it showed before the one that does.
+    pub(crate) pushes: bool,
+    pub(crate) push_from: Option<lumen_common::msg::FramePoint>,
     pub pointer: Pointer,
     /// The last `keydown` was canceled: its `Text` is not inserted.
     pub text_suppressed: bool,
@@ -626,6 +630,8 @@ impl Engine {
             load_scrolled: None,
             load_fragment: true,
             next_entry: None,
+            pushes: false,
+            push_from: None,
             pointer: Pointer::default(),
             text_suppressed: false,
             space_press: None,
@@ -980,7 +986,14 @@ impl Engine {
             return;
         }
         match cmd {
-            EngineCommand::SetSessionEntry(entry) => self.next_entry = Some(entry),
+            EngineCommand::SetSessionEntry(entry) => {
+                if !self.place.is_frame() {
+                    self.place.set_history_length(entry.length);
+                }
+                self.next_entry = Some(entry);
+            }
+            EngineCommand::PushEntry => self.pushes = true,
+            EngineCommand::FramePushed { frame, from, to } => self.frame_pushed(frame, *from, *to),
             EngineCommand::Navigate {
                 url,
                 kind,

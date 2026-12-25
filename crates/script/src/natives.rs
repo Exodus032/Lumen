@@ -613,6 +613,7 @@ fn is_replaced(d: &Document, id: NodeId) -> bool {
                 | "video"
                 | "canvas"
                 | "iframe"
+                | "frame"
                 | "embed"
                 | "object"
                 | "input"
@@ -850,7 +851,7 @@ fn connected_steps(d: &Document, added: &[NodeId]) -> Vec<NodeId> {
         .flat_map(|&a| std::iter::once(a).chain(d.shadow_including_descendants(a)))
         .filter(|&id| {
             d.element(id).is_some_and(|e| {
-                e.namespace == Namespace::Html && (e.is("iframe") || e.is("script"))
+                e.namespace == Namespace::Html && (e.is_frame() || e.is("script"))
             })
         })
         .collect()
@@ -2247,7 +2248,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         // context and fire `load` (`frame_loaded`), as in browsers.
         if let Some(report) = report.0 {
             for id in steps {
-                let frame = sh.with_doc(|d| d.element(id).is_some_and(|e| e.is("iframe")));
+                let frame = sh.with_doc(|d| d.element(id).is_some_and(|e| e.is_frame()));
                 if !frame {
                     run_inserted_scripts(&ctx, &sh, &[id], &report)?;
                 } else if !start_frames(&sh, vec![id], true).is_empty()
@@ -3452,11 +3453,11 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                 let by_name = e.namespace == Namespace::Html
                     && matches!(
                         e.name.as_str(),
-                        "embed" | "form" | "iframe" | "img" | "object"
+                        "embed" | "form" | "iframe" | "frame" | "img" | "object"
                     )
                     && e.attr("name") == Some(&name);
                 if by_name || e.id() == Some(&name) {
-                    iframes |= by_name && e.is("iframe");
+                    iframes |= by_name && e.is_frame();
                     ids.push(n.index() as u32);
                 }
             }

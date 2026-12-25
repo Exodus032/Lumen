@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lumen_common::dom::ElementData;
-use lumen_common::msg::{Disposition, EngineCommand, EngineEvent, LoadKind, PostData};
+use lumen_common::msg::{
+    Disposition, EngineCommand, EngineEvent, FramePoint, LoadKind, PostData,
+};
 use lumen_common::net::{Initiator, ReferrerPolicy};
 use lumen_common::script::{PostedMessage, ScriptHost as _, Targeted};
 use lumen_common::security::Sandbox;
@@ -19,6 +21,9 @@ use crate::state::DocState;
 /// One browsing context: the tab's own or a frame's.
 struct Node {
     id: u32,
+    /// Names it in the tab's history: the engine that takes over with a
+    /// document of another site takes this over too.
+    key: u32,
     parent: Option<u32>,
     name: String,
     url: Url,
@@ -32,6 +37,8 @@ struct Node {
 struct Tree {
     nodes: Mutex<Vec<Node>>,
     next: AtomicU32,
+    /// Entries in the tab's history (`history.length`).
+    length: AtomicU32,
     /// Navigations of the tab itself are the shell's business.
     tab: Outbox,
 }
@@ -70,6 +77,7 @@ impl Place {
             tree: Arc::new(Tree {
                 nodes: Mutex::new(vec![Node {
                     id: 0,
+                    key: 0,
                     parent: None,
                     name: String::new(),
                     url: blank(),
@@ -77,6 +85,7 @@ impl Place {
                     engine,
                 }]),
                 next: AtomicU32::new(1),
+                length: AtomicU32::new(1),
                 tab,
             }),
         }
@@ -87,6 +96,7 @@ impl Place {
         let id = self.tree.next.fetch_add(1, Ordering::Relaxed);
         self.tree.lock().push(Node {
             id,
+            key: id,
             parent: Some(self.id),
             name: name.to_owned(),
             url: blank(),
@@ -149,6 +159,64 @@ impl Place {
     /// The engine ends.
     pub fn leave(&self) {
         self.tree.lock().retain(|n| n.id != self.id);
+    }
+
+    fn send(&self, to: u32, command: EngineCommand) {
+        if let Some(node) = self.tree.lock().iter().find(|n| n.id == to) {
+            node.engine.send(command);
+        }
+    }
+
+    pub fn history_length(&self) -> u32 {
+        self.tree.length.load(Ordering::Relaxed)
+    }
+
+    pub fn set_history_length(&self, length: u32) {
+        self.tree.length.store(length, Ordering::Relaxed);
+    }
+
+    /// This frame's next navigation makes a history entry.
+    pub fn push_next(&self) {
+        self.send(self.id, EngineCommand::PushEntry);
+    }
+
+    /// This frame went on `from` one place `to` another.
+    pub fn pushed(&self, from: FramePoint, to: FramePoint) {
+        let (from, to) = (Box::new(from), Box::new(to));
+        let frame = self.key();
+        self.send(0, EngineCommand::FramePushed { frame, from, to });
+    }
+
+    pub fn key(&self) -> u32 {
+        let nodes = self.tree.lock();
+        nodes
+            .iter()
+            .find(|n| n.id == self.id)
+            .map_or(self.id, |n| n.key)
+    }
+
+    pub fn take_key(&self, key: u32) {
+        self.update(|n| n.key = key);
+    }
+
+    /// Have the frame `key` show `point` again.
+    pub fn show(&self, key: u32, point: &FramePoint) {
+        let id = self.tree.lock().iter().rfind(|n| n.key == key).map(|n| n.id);
+        let Some(id) = id else { return };
+        self.send(id, EngineCommand::SetSessionEntry(point.entry.clone()));
+        let initiator = match point.url.scheme() {
+            "file" => Initiator::LocalFile,
+            _ => Initiator::of(&point.url),
+        };
+        self.send(
+            id,
+            EngineCommand::Navigate {
+                url: point.url.clone(),
+                kind: LoadKind::Traverse,
+                post: None,
+                initiator,
+            },
+        );
     }
 
     pub fn is_frame(&self) -> bool {
@@ -403,6 +471,9 @@ impl DocState {
                 Targeted::Here
             }
             Ok(Found::Frame(to)) => {
+                if self.user_activated && to != 0 {
+                    self.place.send(to, EngineCommand::PushEntry);
+                }
                 self.place.navigate(to, url, post, initiator);
                 Targeted::Frame
             }

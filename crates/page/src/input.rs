@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use lumen_common::Url;
 use lumen_common::dom::{Document, ElementData, ElementState, Namespace, NodeId};
+use lumen_common::frameset::{self, Border, Dragged};
 use lumen_common::geom::{Point, Size};
 use lumen_common::msg::{
     ContextMenuRequest, Disposition, DownloadRequest, EngineCommand, EngineEvent, InputEvent, Key,
@@ -22,7 +23,7 @@ use lumen_common::security::Sandbox;
 use lumen_common::style::{Cursor, Display, Overflow, StyleMap, Visibility};
 
 use crate::engine::{Content, Engine};
-use crate::state::Task;
+use crate::state::{DocState, Task};
 use crate::targets::Opening;
 
 /// Longest gap between two clicks of a double click.
@@ -45,6 +46,8 @@ pub(crate) struct Pointer {
     pub inside: bool,
     /// DOM `buttons` mask.
     pub buttons: u16,
+    /// The border of a frameset being dragged and where the drag was last.
+    pub split: Option<(Border, Point)>,
     /// The frame whose document asked for the pointer (`requestPointerLock`).
     pub lock_frame: Option<NodeId>,
     /// Element and button of the last `MouseDown`.
@@ -73,6 +76,7 @@ impl Default for Pointer {
             pos_scroll: Point::ZERO,
             inside: false,
             buttons: 0,
+            split: None,
             lock_frame: None,
             down: None,
             count: 0,
@@ -123,6 +127,16 @@ pub(crate) fn button_bit(button: MouseButton) -> u16 {
         MouseButton::Back => 8,
         MouseButton::Forward => 16,
     }
+}
+
+/// The border at `pos` of `element`, a frameset, if it may be dragged.
+fn split_at(st: &DocState, element: NodeId, pos: Point) -> Option<Border> {
+    if !st.doc.element(element)?.is("frameset") {
+        return None;
+    }
+    let corner = st.raw_rect(element)?;
+    let at = Point::new(pos.x - corner.x, pos.y - corner.y);
+    frameset::border_at(&st.doc, element, at, st.viewport.size)
 }
 
 impl Engine {
@@ -532,7 +546,8 @@ impl Engine {
         self.pointer.inside = true;
         self.pointer.pos_scroll = self.scroll;
         if self.pointer.buttons & button_bit(MouseButton::Left) != 0 {
-            if self.media_mouse_move(pos) || self.drag_mouse_move(pos) {
+            if self.split_mouse_move(pos) || self.media_mouse_move(pos) || self.drag_mouse_move(pos)
+            {
                 return;
             }
             self.control_mouse_move(pos);
@@ -651,6 +666,9 @@ impl Engine {
             {
                 state.borrow_mut().doc.focus_start = Some(element);
             }
+            if self.split_mouse_down(element, pos) {
+                return;
+            }
             self.control_mouse_down(element, pos, modifiers);
             let draggable = self.drag_mouse_down(element, pos);
             self.selection_mouse_down(element, pos, modifiers, draggable);
@@ -665,6 +683,9 @@ impl Engine {
         self.pointer.pos = pos;
         self.pointer.pos_scroll = self.scroll;
         self.pointer.buttons &= !button_bit(button);
+        if button == MouseButton::Left {
+            self.pointer.split = None;
+        }
         if button == MouseButton::Left && self.drag_mouse_up() {
             // A drag's release: no mouse events, no click (Chrome).
             self.pointer.down = None;
@@ -926,6 +947,44 @@ impl Engine {
         }
     }
 
+    fn split_mouse_down(&mut self, element: NodeId, pos: Point) -> bool {
+        let Some(state) = self.state() else {
+            return false;
+        };
+        let border = split_at(&state.borrow(), element, pos);
+        self.pointer.split = border.map(|border| (border, pos));
+        self.pointer.split.is_some()
+    }
+
+    /// Drag the border of a frameset.
+    fn split_mouse_move(&mut self, pos: Point) -> bool {
+        let Some((border, from)) = self.pointer.split else {
+            return false;
+        };
+        self.pointer.split = Some((border, pos));
+        let Some(state) = self.state() else {
+            return true;
+        };
+        let mut st = state.borrow_mut();
+        let mut dragged: Dragged = st
+            .doc
+            .frames_dragged(border.frameset)
+            .cloned()
+            .unwrap_or_default();
+        let (list, by) = if border.column {
+            (&mut dragged.columns, pos.x - from.x)
+        } else {
+            (&mut dragged.rows, pos.y - from.y)
+        };
+        if list.len() <= border.index {
+            list.resize(border.index + 1, 0.0);
+        }
+        list[border.index] += by.round();
+        st.doc.drag_frames(border.frameset, Some(dragged));
+        st.invalidate_layout();
+        true
+    }
+
     /// Hit test with up-to-date style and layout; `None` without a page.
     pub(crate) fn hit(&mut self, pos: Point) -> Option<Hit> {
         let state = self.state()?;
@@ -961,7 +1020,12 @@ impl Engine {
             });
         }
         let text_control = element.is_some_and(|e| crate::forms::is_text_control(doc, e));
+        let border = element.and_then(|e| split_at(&st, e, pos));
         let cursor = match style_cursor {
+            Cursor::Auto if let Some(border) = border => match border.column {
+                true => Cursor::ColResize,
+                false => Cursor::RowResize,
+            },
             Cursor::Auto if link.is_some() => Cursor::Pointer,
             Cursor::Auto if doc.node(node).is_text() || text_control => Cursor::Text,
             Cursor::Auto => Cursor::Default,
@@ -1169,13 +1233,7 @@ impl Engine {
     pub(crate) fn move_focus(&mut self, new: Option<NodeId>, keyboard: bool) {
         let Some(state) = self.state() else { return };
         let old = state.borrow().doc.focused();
-        let is_frame = |n: NodeId| {
-            state
-                .borrow()
-                .doc
-                .element(n)
-                .is_some_and(|e| e.is("iframe"))
-        };
+        let is_frame = |n: NodeId| state.borrow().doc.element(n).is_some_and(|e| e.is_frame());
         if old == new {
             if let Some(n) = new
                 && keyboard

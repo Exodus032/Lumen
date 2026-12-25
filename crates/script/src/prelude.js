@@ -1415,7 +1415,7 @@ const windowNamed = I.windowNamed = k => {
   if (found.length > 2) return liveElements(() => (N.windowNamed(k) || []).slice(1));
   const el = wrap(found[1]);
   // (A frame that is not listed yet.)
-  return el.localName === 'iframe' && el.getAttribute('name') === k && el.contentWindow || el;
+  return (el.localName === 'iframe' || el.localName === 'frame') && el.getAttribute('name') === k && el.contentWindow || el;
 };
 I.syncFrames = syncFrames;
 Object.setPrototypeOf(document, N.markLink(new Proxy(HTMLDocument.prototype, {

@@ -22,6 +22,7 @@ use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DialogReply, DialogRequest, Disposition, EngineEvent,
     SessionEntry,
 };
+use lumen_common::msg::FramePoint;
 use lumen_common::net::Client;
 use lumen_common::script::{
     ACTIVATION_TIME, CustomHighlight, DomEvent, ElementScroll, EventTarget, ImageState, NavigationTiming,
@@ -45,6 +46,7 @@ use crate::images::{self, ImageSource};
 use crate::loader::{FetchCx, InsertedBy, Loader, Payload, Target, Work};
 use crate::motion::Asked;
 use crate::scripts::{self, FragmentMarks};
+use crate::session::FramePoints;
 use crate::svg;
 use crate::vitals::Vitals;
 
@@ -370,6 +372,11 @@ pub(crate) struct DocState {
     pub pointer_lock_asked: Option<NodeId>,
     /// The current session-history entry (`history.state` & co.).
     pub entry: SessionEntry,
+    /// Where this document's entries stood when they were last looked at
+    /// (a frame's: [`Self::note_entry`]).
+    pub(crate) point: Option<FramePoint>,
+    /// What the frames of the tab showed at the entries of this document.
+    pub(crate) frame_points: FramePoints,
     /// A traversal or the load restored a scroll offset in this document.
     pub scroll_restored: bool,
     /// The URLs of the `hashchange` being dispatched.
@@ -658,6 +665,8 @@ impl DocState {
             pointer_lock: None,
             pointer_lock_asked: None,
             entry: SessionEntry::default(),
+            point: None,
+            frame_points: FramePoints::default(),
             scroll_restored: false,
             hash_change: None,
             viewport: parts.viewport,
@@ -1338,7 +1347,7 @@ impl DocState {
             let Some(node) = fragment.node else { continue };
             let is_frame = self.doc.element(node).is_some_and(|e| {
                 e.namespace == Namespace::Html
-                    && (e.is("iframe") || crate::frames::embedded_pdf(&self.doc, e).is_some())
+                    && (e.is_frame() || crate::frames::embedded_pdf(&self.doc, e).is_some())
             });
             if !is_frame || matches!(fragment.kind, FragmentKind::Text(_)) {
                 continue;
@@ -1723,6 +1732,9 @@ impl DocState {
                     && forms::kind_of(el).is_some_and(|k| k != Kind::Form && k != Kind::Fieldset))
         });
         // The element's own box may change: its parent's content changed.
+        if name == "rows" || name == "cols" {
+            self.doc.drag_frames(element, None);
+        }
         if relayout && let Some(parent) = self.doc.node(element).parent() {
             self.invalidate_subtree(parent);
         }
@@ -4024,7 +4036,10 @@ impl ScriptHost for DocState {
     }
 
     fn session_entry(&self) -> SessionEntry {
-        self.entry.clone()
+        SessionEntry {
+            length: self.place.history_length(),
+            ..self.entry.clone()
+        }
     }
 
     fn set_session_entry(&mut self, entry: SessionEntry) {
@@ -4091,6 +4106,18 @@ impl ScriptHost for DocState {
 
     fn emit(&mut self, event: EngineEvent) {
         match &event {
+            EngineEvent::HistoryUpdate { replace, .. } => self.note_entry(!replace),
+            // (The parent has it done.)
+            EngineEvent::OpenUrl {
+                disposition: Disposition::CurrentTab,
+                url,
+                ..
+            } if self.user_activated
+                && self.place.is_frame()
+                && url.scheme() != "javascript" =>
+            {
+                self.place.push_next();
+            }
             // A `javascript:` URL runs in the document that asked, never in
             // whichever one the tab or frame shows once the message is back.
             EngineEvent::OpenUrl {
@@ -4474,7 +4501,7 @@ impl ScriptHost for DocState {
             let Some(el) = self.doc.element(id) else {
                 continue;
             };
-            if el.namespace != Namespace::Html || !el.is("iframe") {
+            if el.namespace != Namespace::Html || !el.is_frame() {
                 continue;
             }
             let srcdoc = el.has_attr("srcdoc");

@@ -60,6 +60,7 @@ pub mod fetch;
 pub mod filter;
 pub mod flow;
 pub mod forms;
+pub mod frameset;
 pub mod geom;
 pub mod image;
 pub mod integrity;

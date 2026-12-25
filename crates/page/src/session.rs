@@ -11,8 +11,10 @@
 //! The shell owns the list of entries; the document keeps a copy of the
 //! current one ([`DocState::entry`]).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use lumen_common::dom::{Document, ElementState, NodeId};
-use lumen_common::msg::{EngineEvent, SessionEntry};
+use lumen_common::msg::{EngineEvent, FramePoint, SessionEntry};
 use lumen_common::script::{
     DomEvent, EventDetail, EventTarget, NavigateEvent, NavigateResult, NavigationType,
     ScrollAlignment,
@@ -24,7 +26,79 @@ use crate::engine::Engine;
 use crate::input::is_focusable;
 use crate::state::{DocState, Task};
 
+/// Going back and forth concerns the frames of a tab too: their navigations
+/// make entries in its list, of the tab's document as it is. This one keeps
+/// which frame showed what at which of its entries: by browsing context, the
+/// entries where that changed.
+#[derive(Default)]
+pub(crate) struct FramePoints(Vec<(u32, Vec<(u32, FramePoint)>)>);
+
+impl FramePoints {
+    /// Entries after `index` are gone.
+    fn truncate(&mut self, index: u32) {
+        for (_, points) in &mut self.0 {
+            points.retain(|(at, _)| *at <= index);
+        }
+    }
+
+    /// `frame` went on `from` one place `to` another with the entry `index`.
+    fn push(&mut self, frame: u32, index: u32, from: FramePoint, to: FramePoint) {
+        self.truncate(index.saturating_sub(1));
+        let known = self.0.iter().position(|(f, _)| *f == frame);
+        let known = known.unwrap_or_else(|| {
+            self.0.push((frame, Vec::new()));
+            self.0.len() - 1
+        });
+        let points = &mut self.0[known].1;
+        if points.is_empty() {
+            points.push((0, from));
+        }
+        points.push((index, to));
+    }
+
+    /// The frames that show something else at entry `to` than at `from`.
+    fn changes(&self, from: u32, to: u32) -> impl Iterator<Item = (u32, &FramePoint)> {
+        fn at(points: &[(u32, FramePoint)], index: u32) -> Option<&FramePoint> {
+            let last = points.iter().rfind(|(i, _)| *i <= index);
+            last.or(points.first()).map(|(_, p)| p)
+        }
+        self.0.iter().filter_map(move |(frame, points)| {
+            let (old, new) = (at(points, from)?, at(points, to)?);
+            (!std::ptr::eq(old, new)).then_some((*frame, new))
+        })
+    }
+}
+
+/// Names a frame's document among the entries (the shell names the tab's).
+pub(crate) fn frame_document() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1 << 48);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl DocState {
+    fn frame_point(&self) -> FramePoint {
+        FramePoint {
+            url: self.doc.url.clone(),
+            entry: self.entry.clone(),
+        }
+    }
+
+    /// The current entry changed, or (`pushed`) another one follows it.
+    pub(crate) fn note_entry(&mut self, pushed: bool) {
+        if !self.place.is_frame() {
+            if pushed {
+                self.frame_points.truncate(self.entry.index.saturating_sub(1));
+                self.place.set_history_length(self.entry.length);
+            }
+            return;
+        }
+        let now = self.frame_point();
+        let before = self.point.replace(now.clone());
+        if pushed && let Some(before) = before {
+            self.place.pushed(before, now);
+        }
+    }
+
     /// Whether navigating to `url` only moves within this document.
     fn is_fragment_navigation(&self, url: &Url) -> bool {
         !self.error_page
@@ -62,6 +136,7 @@ impl DocState {
             self.entry.nav.replace(url.clone());
         }
         self.commit_same_document(url);
+        self.note_entry(!replace && !same);
         self.out.emit(EngineEvent::HistoryUpdate {
             url: url.clone(),
             replace: replace || same,
@@ -87,6 +162,44 @@ impl DocState {
 }
 
 impl Engine {
+    /// A frame of this tab went on: another entry of the document here.
+    pub(crate) fn frame_pushed(&mut self, frame: u32, from: FramePoint, to: FramePoint) {
+        let Some(state) = self.state() else { return };
+        let mut st = state.borrow_mut();
+        let url = st.doc.url.clone();
+        st.entry = st.entry.pushed(st.entry.state.clone());
+        st.entry.nav.push(url.clone());
+        let index = st.entry.index;
+        st.frame_points.push(frame, index, from, to);
+        st.place.set_history_length(st.entry.length);
+        st.out.emit(EngineEvent::HistoryUpdate {
+            url,
+            replace: false,
+            state: st.entry.state.clone(),
+        });
+    }
+
+    /// Back/forward between entries of the tab's document that differ in
+    /// what its frames show: `true` when that is all.
+    fn traverse_frames(&mut self, url: &Url, entry: &SessionEntry) -> bool {
+        let Some(state) = self.state() else {
+            return false;
+        };
+        let mut st = state.borrow_mut();
+        let mut any = false;
+        for (frame, point) in st.frame_points.changes(st.entry.index, entry.index) {
+            st.place.show(frame, point);
+            any = true;
+        }
+        if !any || *url != st.doc.url || entry.state != st.entry.state {
+            return false;
+        }
+        st.entry = entry.clone();
+        drop(st);
+        self.emit(EngineEvent::NavigationCommitted { url: url.clone() });
+        true
+    }
+
     /// The user follows a link to `url` in this tab: `true` when that was a
     /// fragment navigation (done here).
     pub(crate) fn follow_fragment(&mut self, url: &Url, source: Option<NodeId>) -> bool {
@@ -164,6 +277,9 @@ impl Engine {
             let st = state.borrow();
             !st.error_page && entry.document != 0 && entry.document == st.entry.document
         };
+        if same && self.traverse_frames(url, entry) {
+            return true;
+        }
         let answer = self.navigate_event(&NavigateEvent {
             user_initiated: true,
             cancelable: false,

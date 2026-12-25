@@ -80,7 +80,7 @@ pub(crate) struct Builder<'a> {
     mode: WritingMode,
     /// The styles as computed.
     physical: &'a StyleMap,
-    viewport_height: f32,
+    viewport: lumen_common::geom::Size,
     /// Top-layer elements in top-layer order: their boxes are children of
     /// the root box, not of their parent's (CSS Positioned Layout 4 §3), so
     /// positioned, transformed or clipping ancestors do not affect them.
@@ -287,7 +287,7 @@ impl<'a> Builder<'a> {
         images: &'a ImageMap,
         css_images: Option<&'a CssImageMap>,
         videos: &'a VideoMap,
-        viewport_height: f32,
+        viewport: lumen_common::geom::Size,
     ) -> Builder<'a> {
         Builder {
             doc,
@@ -304,7 +304,7 @@ impl<'a> Builder<'a> {
             avg: AvgCharCache::default(),
             mode: WritingMode::HorizontalTb,
             physical: styles,
-            viewport_height,
+            viewport,
             hoisted: Vec::new(),
         }
     }
@@ -552,7 +552,7 @@ impl<'a> Builder<'a> {
                     controls: ControlsBar::None,
                 });
             }
-            "iframe" | "embed" | "object" => (300.0, 150.0),
+            "iframe" | "frame" | "embed" | "object" => (300.0, 150.0),
             _ => return None,
         };
         Some(Replaced {
@@ -643,6 +643,9 @@ impl<'a> Builder<'a> {
             used.overflow_y = Overflow::Visible;
             propagated = Arc::new(used);
             &propagated
+        } else if e.is("frame") || e.is("frameset") {
+            propagated = self.framed(id, e, style);
+            &propagated
         } else {
             style
         };
@@ -679,6 +682,15 @@ impl<'a> Builder<'a> {
             })
         });
         let node = self.build_box_inner(id, e, style, parent);
+        if (e.is("frame") || e.is("frameset"))
+            && let Some(cell) = lumen_common::frameset::place(doc, id, self.viewport)
+        {
+            // (Its style does not say so: script finds the box by that.)
+            let taffy = &mut self.tree.node_mut(node).taffy;
+            taffy.position = taffy::Position::Absolute;
+            taffy.inset.left = taffy::LengthPercentageAuto::length(cell.x);
+            taffy.inset.top = taffy::LengthPercentageAuto::length(cell.y);
+        }
         if let Some(slot) = named
             && let Some(st) = self.tree.anchors.as_mut()
         {
@@ -705,6 +717,63 @@ impl<'a> Builder<'a> {
         node
     }
 
+    /// The used style of a frame or frameset: its cell in the frameset
+    /// around it (nothing outside of one), and the borders between frames:
+    /// the frameset shows through, edged by the frames.
+    fn framed(
+        &self,
+        id: DomId,
+        e: &ElementData,
+        style: &Arc<ComputedStyle>,
+    ) -> Arc<ComputedStyle> {
+        use lumen_common::frameset::{Grid, place};
+        use lumen_common::style::LengthPercentageAuto as L;
+        let mut used = (**style).clone();
+        let Some(cell) = place(self.doc, id, self.viewport) else {
+            return style.clone();
+        };
+        used.width = L::Px(cell.width);
+        used.height = L::Px(cell.height);
+        used.overflow_x = Overflow::Clip;
+        used.overflow_y = Overflow::Clip;
+        if e.is("frameset") {
+            let grid = Grid::of(self.doc, id, cell.size());
+            if grid.border > 0.0 {
+                used.background_color = grid.color.unwrap_or(Color::rgb(208, 208, 208));
+            }
+            return Arc::new(used);
+        }
+        let border = self
+            .doc
+            .node(id)
+            .parent()
+            .map_or(0.0, |p| Grid::of(self.doc, p, lumen_common::geom::Size::default()).border);
+        if used.background_color.a == 0 {
+            // (Not the frameset's: that is for the borders.)
+            used.background_color = Color::rgb(255, 255, 255);
+        }
+        if border >= 3.0 {
+            let edge = |x: f32, y: f32, color| lumen_common::style::BoxShadow {
+                offset_x: x,
+                offset_y: y,
+                blur: 0.0,
+                spread: 0.0,
+                color,
+                inset: false,
+            };
+            let (light, dark) = (Color::rgb(170, 170, 170), Color::rgb(0, 0, 0));
+            used.box_shadow = Arc::new([
+                edge(1.0, 0.0, light),
+                edge(0.0, 1.0, light),
+                edge(-1.0, 0.0, dark),
+                edge(0.0, -1.0, dark),
+            ]);
+            used.overflow_x = Overflow::Visible;
+            used.overflow_y = Overflow::Visible;
+        }
+        Arc::new(used)
+    }
+
     /// Build `id` as text in `mode` in a tree of its own ([`crate::turn`]).
     fn build_turned(
         &mut self,
@@ -727,7 +796,7 @@ impl<'a> Builder<'a> {
                 self.images,
                 self.css_images,
                 self.videos,
-                self.viewport_height,
+                self.viewport,
             )
         };
         let root = inner.build_box_inner(id, e, own.as_ref().unwrap_or(style), ParentKind::Item);
@@ -740,7 +809,7 @@ impl<'a> Builder<'a> {
         ts.float = taffy::Float::None;
         ts.inset = taffy::Rect::auto();
         ts.margin = taffy::Rect::zero();
-        let turned = Turned::new(tree, root, styles, mode, self.mode, self.viewport_height);
+        let turned = Turned::new(tree, root, styles, mode, self.mode, self.viewport.height);
         let role = Role {
             in_flow_parent: parent == ParentKind::Flow,
             replaced: false,
@@ -845,7 +914,7 @@ impl<'a> Builder<'a> {
             let hinted = match e.namespace {
                 Namespace::Html => matches!(
                     e.name.as_str(),
-                    "img" | "video" | "canvas" | "iframe" | "embed" | "object"
+                    "img" | "video" | "canvas" | "iframe" | "frame" | "embed" | "object"
                 ),
                 Namespace::Svg => e.name == "svg",
                 _ => false,

@@ -10598,7 +10598,7 @@ I.namedWindow = name => {
   if (/^_parent$/i.test(name)) return parentWindow();
   if (/^_top$/i.test(name)) return topWindow();
   // (The parser's newest frames may have no list entry yet.)
-  for (const f of N.byTag(0, 'iframe')) if (N.getAttr(f, 'name') === name) return frameWindowById(f);
+  for (const tag of ['iframe', 'frame']) for (const f of N.byTag(0, tag)) if (N.getAttr(f, 'name') === name) return frameWindowById(f);
   for (const f of N.frameList()) if (f.name === name) return frameWindowById(f.element);
   return siblingWindow(name);
 };

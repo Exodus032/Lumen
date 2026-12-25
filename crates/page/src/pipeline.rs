@@ -66,6 +66,9 @@ pub(crate) struct Arrival {
     fetched: Fetched,
     /// [`Engine::navigation_start`].
     start: Instant,
+    /// [`Engine::push_from`] and the frame's name in the history.
+    push_from: Option<lumen_common::msg::FramePoint>,
+    key: u32,
 }
 
 /// The answer to a document request, when it was here, and how it came.
@@ -139,6 +142,9 @@ impl Engine {
         initiator: Initiator,
     ) {
         let entry = self.next_entry.take().unwrap_or_default();
+        let from = std::mem::take(&mut self.pushes)
+            .then(|| self.state()?.borrow().point.clone())
+            .flatten();
         // The parent does not know who made a frame's document, whose
         // policies one without an address has.
         let initiator = match &self.document_initiator {
@@ -181,8 +187,12 @@ impl Engine {
                 LoadKind::Reload | LoadKind::ScriptReload => false,
             };
         if same_document {
+            if let Some(state) = self.state() {
+                state.borrow_mut().note_entry(from.is_some());
+            }
             return;
         }
+        self.push_from = from;
         let redirect = self.loading.is_some() && initiator != Initiator::Browser && !self.touched();
         self.abort_load();
         self.emit(EngineEvent::LoadStarted { url: url.clone() });
@@ -509,6 +519,8 @@ impl Engine {
     pub(crate) fn continue_load(&mut self, arrival: Arrival) {
         self.loading = Some(arrival.nav.url.clone());
         self.navigation_start = arrival.start;
+        self.push_from = arrival.push_from;
+        self.place.take_key(arrival.key);
         self.document_arrived(arrival.nav, arrival.fetched);
         self.advance_load();
     }
@@ -555,6 +567,8 @@ impl Engine {
                 nav,
                 fetched,
                 start: self.navigation_start,
+                push_from: self.push_from.take(),
+                key: self.place.key(),
             })));
             return;
         }
@@ -845,6 +859,15 @@ impl Engine {
             let (url, origin) = (st.doc.url.clone(), st.doc.origin());
             entry.nav.show(url, entry.document, origin);
             st.entry = entry;
+            if st.place.is_frame() {
+                if st.entry.document == 0 {
+                    st.entry.document = crate::session::frame_document();
+                }
+                // (The first document of a frame is not where one goes back to.)
+                st.point = self.push_from.take();
+                let pushed = st.point.is_some();
+                st.note_entry(pushed);
+            }
         }
 
         self.load_fragment = !restored;
