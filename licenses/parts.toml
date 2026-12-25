@@ -45,6 +45,10 @@ texts = ["taffy.txt"]
 note = "Changed for Lumen, see third_party/taffy/README-patch.md in its source."
 [crate.html5ever]
 note = "Changed for Lumen, see third_party/html5ever/README-patch.md in its source."
+[crate.kurbo]
+note = "Changed for Lumen, see third_party/kurbo/README-patch.md in its source."
+[crate.tiny-skia]
+note = "Changed for Lumen, see third_party/tiny-skia/README-patch.md in its source."
 [crate.rav1d]
 note = "Changed for Lumen, see third_party/rav1d/README-patch.md in its source."
 [crate.rustls]

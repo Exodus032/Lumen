@@ -170,6 +170,7 @@ impl File {
         file.unlock(password)?;
         if file.catalog().is_none() {
             // No usable cross-reference data.
+            file.begin();
             file.sections_at = None;
             let scan = file.scan();
             let (trailer, found) = (scan.trailer.clone(), scan.entries.clone());
@@ -233,10 +234,12 @@ impl File {
     /// The generation of object `number` (0 for a new one).
     pub fn generation(&self, number: u32) -> u32 {
         match self.entries.get(&number) {
-            Some(&Entry::At(offset)) => {
+            Some(&Entry::At(offset)) if self.charge(0) => {
                 let mut lexer = Lexer::new(self.data(), offset);
                 let own = lexer.object().and_then(|o| o.index()) == Some(number as usize);
                 let generation = lexer.object().filter(|_| own).and_then(|o| o.index());
+                // (Whatever is at a wrong offset can be long.)
+                self.charge(lexer.pos.saturating_sub(offset));
                 generation.map_or(0, |g| g.min(65_535) as u32)
             }
             _ => 0,
@@ -386,7 +389,10 @@ impl File {
                     .objects
                     .get(index as usize)
                     .filter(|o| o.0 == number)
-                    .or_else(|| stream.objects.iter().find(|o| o.0 == number))?
+                    .or_else(|| {
+                        self.charge(stream.objects.len());
+                        stream.objects.iter().find(|o| o.0 == number)
+                    })?
                     .1;
                 let mut lexer = Lexer::new(&stream.data, at);
                 let object = lexer.object()?;
@@ -402,11 +408,16 @@ impl File {
             return None;
         }
         let mut lexer = Lexer::new(data, offset);
-        let number = lexer.object()?.index().filter(|&n| n <= MAX_OBJECT)?;
-        let generation = lexer.object()?.index()? as u32;
-        if !lexer.object()?.is_op("obj") {
+        let mut header = || {
+            let number = lexer.object()?.index().filter(|&n| n <= MAX_OBJECT)?;
+            let generation = lexer.object()?.index()? as u32;
+            (lexer.object()?.is_op("obj")).then_some((number, generation))
+        };
+        let Some((number, generation)) = header() else {
+            // (Many entries may lead to the same long thing.)
+            self.charge(lexer.pos - offset);
             return None;
-        }
+        };
         lexer.key = self.security.as_ref().map(|security| ObjectKey {
             security,
             number: number as u32,
@@ -522,7 +533,7 @@ impl File {
         let mut queue = vec![start];
         let mut seen = HashSet::new();
         while let Some(offset) = queue.pop() {
-            if !seen.insert(offset) || seen.len() > MAX_SECTIONS {
+            if !seen.insert(offset) || seen.len() > MAX_SECTIONS || !self.charge(0) {
                 continue;
             }
             let Some(trailer) = self.read_section(offset) else {
@@ -549,6 +560,13 @@ impl File {
             return Some(stream.dict.clone());
         }
         lexer.pos += 4;
+        let trailer = self.read_table(&mut lexer);
+        self.charge(lexer.pos.saturating_sub(offset));
+        trailer
+    }
+
+    /// The table after `xref`; its trailer.
+    fn read_table(&mut self, lexer: &mut Lexer) -> Option<Rc<Dict>> {
         loop {
             let head = lexer.object()?;
             if head.is_op("trailer") {
@@ -642,14 +660,20 @@ impl File {
             let mut scan = Scan::default();
             let mut streams = Vec::new();
             let mut from = 0;
+            // The end of the last trailer: one inside it is part of it.
+            let mut trailer_end = 0;
             while let Some(i) = data[from..].iter().position(|&b| b == b'o' || b == b't') {
                 let at = from + i;
                 from = at + 1;
                 if data[at..].starts_with(b"trailer") {
-                    if let Some(o) = Lexer::new(data, at + 7).object()
-                        && let Some(d) = o.dict()
-                    {
-                        scan.add_trailer(d);
+                    if at >= trailer_end {
+                        let mut lexer = Lexer::new(data, at + 7);
+                        if let Some(o) = lexer.object()
+                            && let Some(d) = o.dict()
+                        {
+                            scan.add_trailer(d);
+                        }
+                        trailer_end = lexer.pos;
                     }
                     continue;
                 }

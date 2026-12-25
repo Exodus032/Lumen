@@ -20,3 +20,7 @@ vp8-decoder.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_NetworkManagement_Dns"] }
+
+[dev-dependencies]
+# Damaged input for every reader.
+lumen-damage.workspace = true

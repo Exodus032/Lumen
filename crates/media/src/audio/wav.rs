@@ -217,7 +217,8 @@ impl Demuxer for WavDemuxer {
     }
 
     fn offset(&self) -> u64 {
-        self.data + self.next * self.frame_bytes
+        self.data
+            .saturating_add(self.next.saturating_mul(self.frame_bytes))
     }
 
     fn end_time(&self) -> f64 {

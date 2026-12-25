@@ -20,7 +20,9 @@ use crate::storage::{Reader, Writer, checked, origin_key, persistent, remove_fil
 const MAX_CACHE_BYTES: usize = 64 << 20;
 const MAX_ENTRY_BYTES: usize = 16 << 20;
 
-const MAGIC: &[u8; 8] = b"LUMENCS1";
+pub(crate) const MAGIC: &[u8; 8] = b"LUMENCS1";
+/// Larger bodies than any quota allows: the index is damaged.
+const MAX_BODY: u64 = 1 << 40;
 
 /// A stored response body.
 #[derive(Clone, Debug)]
@@ -129,7 +131,10 @@ impl OriginCaches {
                     headers.push((r.str()?.to_owned(), r.str()?.to_owned()));
                 }
                 let id = r.u64()?;
-                let len = r.u64()? as usize;
+                let len = r.u64()?;
+                if len > MAX_BODY {
+                    return None;
+                }
                 entries.insert(
                     url.clone(),
                     StoredResponse {
@@ -137,13 +142,46 @@ impl OriginCaches {
                         status,
                         status_text,
                         headers,
-                        body: Body::Disk { id, len },
+                        body: Body::Disk {
+                            id,
+                            len: len as usize,
+                        },
                     },
                 );
             }
             out.caches.insert(name, entries);
         }
         r.done().then_some(out)
+    }
+}
+
+/// As `storage::sample` and `storage::read`.
+#[cfg(test)]
+pub(crate) fn sample() -> Vec<u8> {
+    let response = |url: &str| StoredResponse {
+        url: url.to_owned(),
+        status: 200,
+        status_text: "OK".to_owned(),
+        headers: vec![("content-type".to_owned(), "text/css".to_owned())],
+        body: Body::Disk { id: 7, len: 99 },
+    };
+    let entries =
+        ["https://a.example/", "https://a.example/b?c"].map(|u| (u.to_owned(), response(u)));
+    let caches = OriginCaches {
+        caches: HashMap::from([
+            ("v1".to_owned(), HashMap::from(entries)),
+            (String::new(), HashMap::new()),
+        ]),
+        next_id: 8,
+    };
+    let file = caches.encode("https://a.example");
+    file[8..file.len() - 8].to_vec()
+}
+
+#[cfg(test)]
+pub(crate) fn read(file: &[u8]) {
+    if let Some(caches) = OriginCaches::decode(file, "https://a.example") {
+        caches.bytes();
     }
 }
 
