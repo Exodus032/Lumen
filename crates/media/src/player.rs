@@ -32,12 +32,15 @@ use crate::source_track::{Buffer, SourceTrack};
 use crate::surface::Surface;
 use crate::track_buffer::{AUDIO_QUOTA, TrackBuffer, VIDEO_QUOTA};
 use crate::track_out::TrackOut;
+use crate::turns::Turn;
 
 /// How far ahead of the clock the decoder is allowed to run (seconds).
 const DECODE_AHEAD: f64 = 2.0;
 /// How often a player looks whether it needs a decoder again, or has the key
 /// it waits for.
 const RESTING_WAIT: Duration = Duration::from_millis(50);
+/// Between two tries to get a decoder.
+const TURN_WAIT: Duration = Duration::from_millis(20);
 /// A thread with nothing to do until the next call sleeps this long.
 const IDLE_WAIT: Duration = Duration::from_millis(500);
 /// Largest `moov` box read into memory.
@@ -616,6 +619,8 @@ impl Player {
         let shared = Arc::new(Shared::new(surface.clone(), waker));
         let tracks: Tracks = Arc::new(Mutex::new(Vec::new()));
         let signal = Arc::new(Signal::default());
+        let decoder = signal.clone();
+        surface.0.set_waker(move || decoder.notify());
         let mut player = Player {
             shared: shared.clone(),
             video_surface: VideoSurfaceRef(Arc::new(surface.clone())),
@@ -657,6 +662,8 @@ impl Player {
         let shared = Arc::new(Shared::new(surface.clone(), waker));
         let tracks: Tracks = Arc::new(Mutex::new(Vec::new()));
         let signal = Arc::new(Signal::default());
+        let decoder = signal.clone();
+        surface.0.set_waker(move || decoder.notify());
         let mut player = Player {
             shared: shared.clone(),
             video_surface: VideoSurfaceRef(Arc::new(surface.clone())),
@@ -692,6 +699,11 @@ impl Player {
     /// Whether the player let its decoder and its decoded frames go.
     pub fn resting(&self) -> bool {
         self.shared.resting.load(Ordering::Acquire)
+    }
+
+    /// Whether it let its picture go too.
+    pub fn picture_gone(&self) -> bool {
+        self.shared.surface.0.gone()
     }
 
     pub fn video_size(&self) -> Option<(u32, u32)> {
@@ -1306,6 +1318,7 @@ fn present(shared: &Shared, frame: &Nv12Frame, opts: convert::Options) {
     // A paused video shows few frames, and script may draw one much later.
     let visible = shared.surface.0.read_recently(HIDDEN_AFTER_MS)
         || !shared.surface.0.has_presented()
+        || shared.surface.0.gone()
         || !shared.playing();
     if visible {
         shared.surface.0.present_with(width, height, |pixels| {
@@ -1366,6 +1379,9 @@ fn run_decode(
     let mut losses = Losses::default();
     // No decoder and no frames: nobody looks.
     let mut resting = false;
+    // From opening a decoder to its first picture.
+    let mut turn: Option<Turn> = None;
+    let mut waits = false;
     let mut clock = shared.clock();
     let mut anchor_clock = clock;
     let mut anchor_wall = Instant::now();
@@ -1560,15 +1576,18 @@ fn run_decode(
         }
 
         if has_video {
-            let rests = idle.rests(
-                now,
-                Use {
-                    playing,
-                    visible: shared.visible.load(Ordering::Acquire),
-                    read: shared.surface.0.read_recently(READ_MS)
-                        || shared.captured(|c| &c.video).is_some(),
-                },
-            );
+            let missed = shared.surface.0.missed();
+            let rests = !missed
+                && idle.rests(
+                    now,
+                    Use {
+                        playing,
+                        wanted: Turn::wanted(now),
+                        visible: shared.visible.load(Ordering::Acquire),
+                        read: shared.surface.0.read_recently(READ_MS)
+                            || shared.captured(|c| &c.video).is_some(),
+                    },
+                );
             if resting != rests && (resting || (started && drop_until == 0.0)) {
                 let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
                 let slot = tracks.iter_mut().find(|s| s.kind == Kind::Video);
@@ -1592,6 +1611,10 @@ fn run_decode(
             }
         }
 
+        if resting {
+            turn = None;
+            shared.surface.0.let_go();
+        }
         if has_video && resting {
             // The clock runs on alone; what it passes is not needed again.
             let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
@@ -1648,7 +1671,13 @@ fn run_decode(
             };
             let buffered_ahead = (buffered_end - clock).max(0.0);
 
+            waits = false;
+            if decoder.is_none() && turn.is_none() && track_codec.is_some() {
+                turn = Turn::take(now);
+                waits = turn.is_none();
+            }
             if decoder.is_none()
+                && turn.is_some()
                 && let Some(codec) = &track_codec
             {
                 match crate::decode::VideoDecoder::new(codec) {
@@ -1753,7 +1782,7 @@ fn run_decode(
             }
 
             // End of stream, then drain the reorder buffer.
-            if finished && !eos_sent {
+            if finished && !eos_sent && !waits {
                 if let Some(decoder) = decoder.as_mut() {
                     let _ = decoder.signal_eos();
                 }
@@ -1822,6 +1851,14 @@ fn run_decode(
                     drop_until = 0.0;
                 }
             }
+            // The first picture is there; what shows or plays goes on, the
+            // others hold their turn until they rest.
+            if drop_until == 0.0
+                && shared.started.load(Ordering::Acquire)
+                && (playing || shared.visible.load(Ordering::Acquire))
+            {
+                turn = None;
+            }
 
             if (!queue.is_empty() || (eos_sent && drained))
                 && let Some(frame) = skipped.take()
@@ -1851,6 +1888,7 @@ fn run_decode(
             let taken = eos_sent;
             if in_order
                 && !held
+                && !waits
                 && (taken
                     || (buffered_ahead > 0.0
                         && (to_the_end || full || buffered_ahead >= ENOUGH_SECONDS)))
@@ -1952,6 +1990,8 @@ fn run_decode(
             IDLE_WAIT
         } else if resting || held {
             RESTING_WAIT
+        } else if waits {
+            TURN_WAIT
         } else {
             Duration::from_millis(5)
         };

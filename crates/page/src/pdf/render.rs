@@ -462,6 +462,7 @@ impl PageImage {
             width: size.width.round().max(1.0) as u32,
             height: size.height.round().max(1.0) as u32,
             pixels: Vec::new(),
+            stored: None,
             vector: Some(Arc::new(PageImage {
                 renderer: renderer.clone(),
                 page,

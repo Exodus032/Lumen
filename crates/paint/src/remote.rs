@@ -83,10 +83,9 @@ pub fn answer(bytes: &[u8], to: &mut Answerer) -> io::Result<()> {
         Ok(image) => {
             let plan = Plan::of(&image);
             let mut pixels = vec![&image.pixels[..plan.len()]];
-            if let Some(animation) = &image.animation {
-                for (frame, place) in animation.frames().iter().zip(&plan.frames) {
-                    pixels.push(&frame.pixels[..plan.frame_len(place)]);
-                }
+            let frames = image.animation.as_ref().map(|a| a.wake());
+            for (frame, place) in frames.iter().flat_map(|f| f.iter()).zip(&plan.frames) {
+                pixels.push(&frame.pixels[..plan.frame_len(place)]);
             }
             to.answer(DECODED, plan.write(), &pixels)
         }
@@ -132,7 +131,7 @@ impl Plan {
             width: image.width,
             height: image.height,
             plays: animation.map_or(0, AnimatedImage::plays),
-            frames: animation.map_or_else(Vec::new, |a| a.frames().iter().map(place).collect()),
+            frames: animation.map_or_else(Vec::new, |a| a.wake().iter().map(place).collect()),
         }
     }
 
@@ -273,7 +272,7 @@ mod tests {
         assert_eq!(plan, Plan::of(&image));
         assert_eq!(plan.bytes(), Some(24 + 4 + 24 + 4));
         let mut left: Vec<u8> = image.pixels.clone();
-        for frame in image.animation.as_ref().unwrap().frames() {
+        for frame in image.animation.as_ref().unwrap().wake().iter() {
             left.extend(&frame.pixels);
         }
         let back = plan
@@ -284,7 +283,7 @@ mod tests {
         assert_eq!(back.pixels, image.pixels);
         let (a, b) = (back.animation.unwrap(), image.animation.unwrap());
         assert_eq!(a.plays(), b.plays());
-        for (a, b) in a.frames().iter().zip(b.frames()) {
+        for (a, b) in a.wake().iter().zip(b.wake().iter()) {
             assert_eq!(
                 (a.left, a.top, a.width, a.height),
                 (b.left, b.top, b.width, b.height)

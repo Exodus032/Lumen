@@ -1789,7 +1789,7 @@ impl<'a> Builder<'a> {
         let size = (image.width as f32, image.height as f32);
         if let Some(part) = lumen_common::shape::view_box(&f.style, size) {
             // The part is fitted, the image drawn around it.
-            let shown = crate::raster::object_fit_rect(
+            let shown = lumen_common::display::object_fit_rect(
                 rect,
                 (part.width, part.height),
                 f.style.object_fit,
@@ -1828,7 +1828,7 @@ impl<'a> Builder<'a> {
         }
         if let Some(part) = image.inner.filter(|r| !r.is_empty()) {
             // That part is fitted, the rest paints around the box.
-            let shown = crate::raster::object_fit_rect(
+            let shown = lumen_common::display::object_fit_rect(
                 rect,
                 (part.width, part.height),
                 f.style.object_fit,

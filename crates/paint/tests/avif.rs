@@ -18,8 +18,14 @@ const MOVING: &[u8] = include_bytes!("fixtures/moving.avif");
 
 const ALPHA: &[u8] = b"\0\0\0\0urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0";
 
+/// Also checks that the header, if it is enough, says the same size.
 fn decode(bytes: &[u8]) -> lumen_common::Result<DecodedImage> {
-    ImageCodec::new().decode(bytes, None)
+    let image = ImageCodec::new().decode(bytes, None);
+    if let (Ok(image), Some(size)) = (&image, ImageCodec::new().still_size(bytes)) {
+        assert_eq!((image.width, image.height), size);
+        assert!(image.animation.is_none() && image.vector.is_none());
+    }
+    image
 }
 
 fn px(image: &DecodedImage, x: u32, y: u32) -> [u8; 4] {
