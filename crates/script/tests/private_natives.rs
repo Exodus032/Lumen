@@ -27,6 +27,7 @@ fn member_names() -> String {
         include_str!("../src/canvas.js"),
         include_str!("../src/elements.js"),
         include_str!("../src/webapis.js"),
+        include_str!("../src/motion.js"),
         include_str!("../src/interfaces.js"),
         include_str!("../src/streams.js"),
         include_str!("../src/sw.js"),

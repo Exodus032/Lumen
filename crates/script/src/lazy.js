@@ -1584,6 +1584,7 @@ class GamepadEvent extends Event {
 for (const [C, tag] of [[GamepadHapticActuator, 'GamepadHapticActuator'], [GamepadButton, 'GamepadButton'], [GamepadPose, 'GamepadPose'], [Gamepad, 'Gamepad'], [GamepadEvent, 'GamepadEvent']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 
 for (const C of [ResizeObserverSize, ResizeObserverEntry]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+I.IntersectionObserver = IntersectionObserver;
 ({ WebKitMutationObserver: MutationObserver, ResizeObserverSize, MutationObserver, MutationRecord, DOMParser, XMLSerializer, IntersectionObserver, IntersectionObserverEntry, PerformanceObserver, PerformanceObserverEntryList, ResizeObserver, ResizeObserverEntry,
   Gamepad, GamepadButton, GamepadHapticActuator, GamepadPose, GamepadEvent });
 }

@@ -1956,6 +1956,9 @@ impl Engine {
         // The caret follows the frame that shows the new text.
         state.borrow_mut().sync_text_input();
         // Geometry changed: resize/intersection observers re-check.
+        if state.borrow().layout_ran && state.borrow().doc.has_marquee() {
+            self.ensure_context();
+        }
         if std::mem::take(&mut state.borrow_mut().layout_ran)
             && let Content::Page(page) = &self.content
             && let Some(script) = &page.script

@@ -1666,6 +1666,11 @@ impl DocState {
         let Some(el) = self.doc.element(element) else {
             return;
         };
+        // (Its script looks at it after the next layout.)
+        if el.is("marquee") {
+            self.invalidate_subtree(element);
+            return;
+        }
         // `<details open>` changed (summary click or script): one queued
         // `toggle` (a ToggleEvent built by script from the current state).
         if name == "open" && el.namespace == Namespace::Html && el.is("details") {

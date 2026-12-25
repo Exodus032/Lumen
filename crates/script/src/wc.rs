@@ -177,7 +177,9 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                     && (valid_custom_element_name(&e.name)
                         || SHADOW_HOSTS.contains(&e.name.as_str()))
             });
-            if !ok {
+            // (Those of the browser itself, on any element.)
+            let own = options & 16 != 0;
+            if !ok && !own {
                 return Err(Exception::throw_dom(
                     &ctx,
                     "NotSupportedError",

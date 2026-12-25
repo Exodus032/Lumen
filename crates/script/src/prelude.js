@@ -253,6 +253,7 @@ I.sweep = () => {
     if (e) { e.s = null; weakIds.add(id); }
   }
 };
+I.marquees = () => { loadChunk('marquee'); I.moveMarquees(); };
 I.collect = () => { sweepDirty = true; I.sweep(); };
 
 // ---------------------------------------------------------------------------

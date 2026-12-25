@@ -605,6 +605,8 @@ pub struct Document {
     /// A `<base>` element was created here (attached or not): without one,
     /// [`Self::base_url`] needs no search.
     has_base: bool,
+    /// A `<marquee>` was made: see [`Self::has_marquee`].
+    has_marquee: bool,
 }
 
 impl Document {
@@ -643,6 +645,7 @@ impl Document {
             // Distinct ranges, so a version never matches another document's.
             tree_version: NEXT_VERSIONS.fetch_add(1 << 40, Ordering::Relaxed),
             has_base: false,
+            has_marquee: false,
         }
     }
 
@@ -1170,6 +1173,7 @@ impl Document {
     /// Create an unattached node (reusing a recycled slot when available).
     pub fn create_node(&mut self, data: NodeData) -> NodeId {
         self.has_base |= matches!(&data, NodeData::Element(e) if e.is("base"));
+        self.has_marquee |= matches!(&data, NodeData::Element(e) if e.is("marquee"));
         while let Some(id) = self.free.pop() {
             // A revived slot (linked again through a stale id) is in use.
             if self.nodes[id.index()].recycled {
@@ -1180,6 +1184,11 @@ impl Document {
         let id = NodeId::from_index(self.nodes.len());
         self.nodes.push(Node::new(data));
         id
+    }
+
+    /// Whether there may be a `<marquee>`: script has to move it.
+    pub fn has_marquee(&self) -> bool {
+        self.has_marquee
     }
 
     /// Create an unattached HTML element.

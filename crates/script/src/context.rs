@@ -1687,6 +1687,12 @@ impl ScriptContext for JsContext {
         if self.shared.observers_active.get() {
             self.shared.raf_wanted.set(true);
         }
+        let marquees = self.shared.host.borrow().document().has_marquee();
+        if marquees {
+            self.run(|ctx, i| {
+                self.call::<_, ()>(ctx, i, "marquees", ());
+            });
+        }
     }
 
     fn navigate_event(&mut self, nav: &NavigateEvent<'_>) -> NavigateResult {

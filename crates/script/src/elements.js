@@ -318,8 +318,6 @@ const windowHandlers = p => getters(p, Object.fromEntries('afterprint beforeprin
   function (f) { if (this.ownerDocument === document) I.setHandler(G, type, f); },
 ]])));
 EXTRA.HTMLBodyElement = EXTRA.HTMLFrameSetElement = windowHandlers;
-// A marquee does not move in this browser, as where motion is unwanted:
-// `start()` and `stop()` have nothing to show.
 EXTRA.HTMLMarqueeElement = p => {
   const amount = (a, k, d) => [function () { const v = parseUnsigned(attrOf(this, a)); return isNaN(v) ? d : v; }, function (v) { v = Math.trunc(+v) >>> 0; setAttr(nid(this), a, String(v > 0x7fffffff ? d : v)); }];
   getters(p, {
@@ -330,7 +328,7 @@ EXTRA.HTMLMarqueeElement = p => {
       setAttr(nid(this), 'loop', String(v));
     }],
   });
-  defineProps(p, { start() {}, stop() {} });
+  defineProps(p, { start() { I.loadChunk('marquee'); I.marquee(this, true); }, stop() { I.loadChunk('marquee'); I.marquee(this, false); } });
 };
 // (Of their own because Trusted Types guard them.)
 EXTRA.HTMLScriptElement = p => {
