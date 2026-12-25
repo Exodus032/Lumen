@@ -137,7 +137,7 @@ pub const OGG: Shape = Shape {
 /// RIFF chunks (WebP, WAV).
 pub const RIFF: Shape = Shape {
     fields: |data| {
-        let mut out = vec![4..8];
+        let mut out = std::iter::once(4..8).collect::<Vec<_>>();
         let mut at = 12;
         while let Some(size) = data.get(at + 4..at + 8) {
             let size = u32::from_le_bytes([size[0], size[1], size[2], size[3]]) as usize;
@@ -153,7 +153,7 @@ pub const RIFF: Shape = Shape {
 /// TrueType/OpenType tables, and the WOFF headers around them.
 pub const FONT: Shape = Shape {
     fields: |data| {
-        let mut out = vec![4..6];
+        let mut out = std::iter::once(4..6).collect::<Vec<_>>();
         if data.starts_with(b"wOF") {
             out.extend((4..48).step_by(4).map(|w| w..w + 4));
             out.extend((44..164).step_by(4).map(|w| w..w + 4));
@@ -261,9 +261,9 @@ const fn sums(reflected: bool) -> [u32; 256] {
         let mut bit = 0;
         while bit < 8 {
             s = if reflected {
-                s >> 1 ^ (s & 1) * 0xEDB8_8320
+                (s >> 1) ^ ((s & 1) * 0xEDB8_8320)
             } else {
-                s << 1 ^ (s >> 31) * 0x04C1_1DB7
+                (s << 1) ^ ((s >> 31) * 0x04C1_1DB7)
             };
             bit += 1;
         }

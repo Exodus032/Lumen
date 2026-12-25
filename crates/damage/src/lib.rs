@@ -12,8 +12,10 @@
 //! }
 //! ```
 //!
-//! Each entry becomes two tests: `quick::png` (a few hundred to a few
-//! thousand inputs, always the same ones) and the ignored `long::png`.
+//! Each entry becomes tests: `quick::png` (a few hundred to a few
+//! thousand inputs, always the same ones) and the ignored `long::png`; the
+//! ignored `speed::png` measures the undamaged samples. `long.py` runs all
+//! long ones.
 //! Environment variables for looking closer:
 //!
 //! * `LUMEN_DAMAGE_COUNT`: inputs of a long run (default 100,000).
@@ -34,7 +36,7 @@ pub use meter::Meter;
 pub use run::{Check, Length};
 pub use shape::Shape;
 
-/// Declares the quick and the long test of each reader; see the crate docs.
+/// Declares the tests of each reader; see the crate docs.
 #[macro_export]
 macro_rules! checks {
     ($($(#[$doc:meta])* $name:ident => $check:expr;)+) => {
@@ -52,6 +54,14 @@ macro_rules! checks {
             use super::*;
             $($(#[$doc])* #[test] #[ignore = "long"] fn $name() {
                 $crate::Length::Long.start(stringify!($name), |length| $check(length));
+            })+
+        }
+        /// How long the undamaged samples take.
+        mod speed {
+            #[allow(unused_imports)]
+            use super::*;
+            $($(#[$doc])* #[test] #[ignore = "a measurement"] fn $name() {
+                $crate::Length::Speed.start(stringify!($name), |length| $check(length));
             })+
         }
     };

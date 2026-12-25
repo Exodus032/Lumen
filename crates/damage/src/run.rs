@@ -24,6 +24,8 @@ const ENOUGH: usize = 40;
 pub enum Length {
     Quick,
     Long,
+    /// How long the samples themselves take.
+    Speed,
 }
 
 thread_local! {
@@ -197,7 +199,10 @@ fn listen() {
             if !LISTENING.try_with(Cell::get).unwrap_or(false) {
                 return usual(info);
             }
-            let message = info.payload_as_str().unwrap_or("?");
+            let payload = info.payload();
+            let message = payload.downcast_ref::<String>().map(String::as_str);
+            let message = message.or_else(|| payload.downcast_ref::<&str>().copied());
+            let message = message.unwrap_or("?");
             if message.contains("unsafe precondition") || message.contains("cannot unwind") {
                 // The process ends now.
                 return usual(info);
@@ -250,10 +255,13 @@ impl Run {
                 .join()
                 .expect("the reader panicked");
         }
+        if length == Length::Speed {
+            return self.speed();
+        }
         let from = number("LUMEN_DAMAGE_FROM").unwrap_or(0);
         let (count, seconds) = match length {
             Length::Quick => (self.check.quick, 600),
-            Length::Long => (
+            Length::Long | Length::Speed => (
                 number("LUMEN_DAMAGE_COUNT").unwrap_or(100_000),
                 number("LUMEN_DAMAGE_SECONDS").unwrap_or(600),
             ),
@@ -274,6 +282,30 @@ impl Run {
             done += batch;
         }
         self.report(done, start.elapsed(), endless);
+    }
+
+    /// Reads each sample again and again for a second; the shortest time
+    /// counts.
+    fn speed(self: Arc<Run>) {
+        let stack = self.check.stack;
+        let measure = move || {
+            for (i, sample) in self.check.samples.iter().enumerate() {
+                let mut best = Duration::MAX;
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(1) {
+                    let began = Instant::now();
+                    (self.reader)(sample);
+                    best = best.min(began.elapsed());
+                }
+                let (name, bytes) = (self.name, sample.len());
+                println!(
+                    "{name} {i}: {bytes} bytes, {:.2} us",
+                    best.as_secs_f64() * 1e6
+                );
+            }
+        };
+        let thread = std::thread::Builder::new().stack_size(stack).spawn(measure);
+        thread.expect("a thread").join().expect("samples are read");
     }
 
     /// Reads `count` inputs on a thread of their own; false if one never
@@ -469,7 +501,7 @@ mod tests {
     fn findings(check: Check, reader: impl Fn(&[u8]) + Send + Sync + 'static) -> String {
         let run = check.run(reader);
         let result = catch_unwind(AssertUnwindSafe(|| {
-            Length::Quick.start("self", |length| run(length));
+            Length::Quick.start("self", run);
         }));
         match result {
             Ok(()) => String::new(),

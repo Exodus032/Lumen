@@ -64,7 +64,7 @@ fn repair_stun(data: &mut Vec<u8>) {
 
 const STUN: shape::Shape = shape::Shape {
     fields: |data| {
-        let mut out = vec![2..4];
+        let mut out = std::iter::once(2..4).collect::<Vec<_>>();
         let mut at = 20;
         while let Some(&[a, b]) = data.get(at + 2..at + 4) {
             out.push(at + 2..at + 4);
@@ -132,7 +132,10 @@ fn rtp_packets() -> Vec<Vec<u8>> {
         &[0x81, 205, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 9, 0x80, 1],
         &[0x81, 206, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2],
         b"\x8F\xCE\0\x05\0\0\0\x01\0\0\0\0REMB\x01\x0A\0\0\0\0\0\x02",
-        &[0x8F, 205, 0, 6, 0, 0, 0, 1, 0, 0, 0, 2, 0, 1, 0, 5, 0, 0, 9, 1, 0x20, 5, 1, 2, 3, 4, 5, 0],
+        &[
+            0x8F, 205, 0, 6, 0, 0, 0, 1, 0, 0, 0, 2, 0, 1, 0, 5, 0, 0, 9, 1, 0x20, 5, 1, 2, 3, 4,
+            5, 0,
+        ],
     ];
     out.push(compound.concat());
     out
@@ -169,7 +172,9 @@ fn vp8_frames() -> Vec<Vec<u8>> {
         vp8_encoder::Encoder::new(EncoderConfig::new(48, 32, 30, 200_000)).expect("an encoder");
     (0..4)
         .filter_map(|step| {
-            let picture: Vec<u8> = (0..48 * 32 * 3 / 2).map(|i| (i * (step + 3) / 5) as u8).collect();
+            let picture: Vec<u8> = (0..48 * 32 * 3 / 2)
+                .map(|i| (i * (step + 3) / 5) as u8)
+                .collect();
             let picture = Picture::from_i420(&picture, 48, 32).expect("a picture");
             encoder.encode(&picture, step == 0).expect("encoded")
         })
@@ -196,7 +201,9 @@ fn opus_packets() -> Vec<Vec<u8>> {
     ] {
         let mut encoder = Encoder::new(48_000, 2, application).expect("an encoder");
         let _ = encoder.set_bitrate(bitrate);
-        let pcm: Vec<f32> = (0..size * 2).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
+        let pcm: Vec<f32> = (0..size * 2)
+            .map(|i| (i as f32 * 0.05).sin() * 0.4)
+            .collect();
         for _ in 0..2 {
             let mut packet = vec![0; 1500];
             let len = encoder.encode_float(&pcm, &mut packet).expect("encoded");

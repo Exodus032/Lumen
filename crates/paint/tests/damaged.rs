@@ -347,13 +347,7 @@ fn draw(ops: &[u8]) -> Option<CanvasImage> {
     let canvas = PaintCanvas::new();
     let handle = canvas.create(32, 24, true)?;
     let strings = STRINGS.map(str::to_owned);
-    canvas.dispatch(
-        handle,
-        ops,
-        &strings,
-        &FixedWidthText::default(),
-        &mut NoSources,
-    );
+    canvas.dispatch(handle, ops, &strings, &FixedWidthText, &mut NoSources);
     let image = canvas.snapshot(handle);
     assert!(image.is_some(), "the canvas is still there");
     image

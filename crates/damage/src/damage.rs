@@ -12,7 +12,7 @@ impl Rng {
         Rng(seed)
     }
 
-    pub fn next(&mut self) -> u64 {
+    pub fn bits(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -22,7 +22,7 @@ impl Rng {
 
     /// A number below `n` (0 when `n` is 0).
     pub fn below(&mut self, n: usize) -> usize {
-        ((u128::from(self.next()) * n as u128) >> 64) as usize
+        ((u128::from(self.bits()) * n as u128) >> 64) as usize
     }
 
     /// True once in `n` times.
@@ -147,7 +147,7 @@ fn bytes(
     };
     match rng.below(16) {
         0 | 1 => data[at] ^= 1 << rng.below(8),
-        2 => data[at] = rng.next() as u8,
+        2 => data[at] = rng.bits() as u8,
         3 => data[at] = *rng.pick(&[0, 1, 0x7F, 0x80, 0xFE, 0xFF]),
         4 => data[at] = data[at].wrapping_add(rng.below(33) as u8).wrapping_sub(16),
         5 | 6 => {
@@ -203,10 +203,10 @@ fn bytes(
         }
         _ => {
             let new: Vec<u8> = if words.is_empty() || rng.one_in(2) {
-                let byte = rng.next() as u8;
+                let byte = rng.bits() as u8;
                 let same = rng.one_in(2);
                 (0..1 + rng.below(16))
-                    .map(|_| if same { byte } else { rng.next() as u8 })
+                    .map(|_| if same { byte } else { rng.bits() as u8 })
                     .collect()
             } else {
                 rng.pick(words).as_bytes().to_vec()
@@ -229,7 +229,7 @@ fn number(rng: &mut Rng, data: &mut [u8], field: Range<usize>) {
     let field = &mut data[start..end];
     if field.len() > 8 {
         let part = rng.below(field.len() - 7);
-        field[part..part + 8].copy_from_slice(&rng.next().to_be_bytes());
+        field[part..part + 8].copy_from_slice(&rng.bits().to_be_bytes());
         return;
     }
     let big = !rng.one_in(3);

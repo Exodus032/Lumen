@@ -16,9 +16,11 @@ use crate::track_buffer::Sample;
 const WINDOW: u64 = 128 << 10;
 /// No frame is longer than this (65,535 × 8 channels × 4 bytes, uncoded).
 const MAX_FRAME: usize = 3 << 20;
-/// Bytes searched in a row for ends that frame headers do not have: each one
-/// that is there by chance or on purpose costs a search.
-const MAX_VAIN: usize = 32 * MAX_FRAME;
+/// Bytes searched for ends that frame headers do not have, until the rest
+/// counts as damaged: each header that is there by chance or on purpose costs
+/// a search. A byte of a good frame makes up for [`GAIN`] of them.
+const MAX_VAIN: usize = 8 * MAX_FRAME;
+const GAIN: usize = 64;
 
 /// The STREAMINFO metadata block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -434,11 +436,16 @@ fn frame_end(data: &[u8], header: &FrameHeader, max_block: u32, last: bool) -> F
     FrameEnd::Beyond
 }
 
-/// Intact frames in `data` (read at `offset`).
-fn frames_in(data: &[u8], offset: u64, max_block: u32, last: bool) -> Vec<(Mark, u32)> {
+/// Intact frames in `data` (read at `offset`). `vain`: see [`MAX_VAIN`].
+fn frames_in(
+    data: &[u8],
+    offset: u64,
+    max_block: u32,
+    last: bool,
+    vain: &mut usize,
+) -> Vec<(Mark, u32)> {
     let mut out = Vec::new();
     let mut at = 0;
-    let mut vain = 0;
     while let Some(skip) = data[at..].iter().position(|&b| b == 0xFF) {
         at += skip;
         let Some(header) = FrameHeader::parse(&data[at..], max_block) else {
@@ -455,12 +462,12 @@ fn frames_in(data: &[u8], offset: u64, max_block: u32, last: bool) -> Vec<(Mark,
                     header.block,
                 ));
                 at += len;
-                vain = 0;
+                *vain = vain.saturating_sub(len * GAIN);
             }
             FrameEnd::Damaged(len) => at += len,
             FrameEnd::Beyond => {
-                vain += data.len() - at;
-                if vain > MAX_VAIN {
+                *vain += data.len() - at;
+                if *vain > MAX_VAIN {
                     break;
                 }
                 at += 1;
@@ -546,7 +553,7 @@ impl FlacDemuxer {
         {
             let start = end.saturating_sub(demuxer.window()).max(pos);
             let tail = source.probe(start, end.saturating_sub(start) as usize)?;
-            demuxer.total = frames_in(&tail, start, info.max_block, true)
+            demuxer.total = frames_in(&tail, start, info.max_block, true, &mut 0)
                 .last()
                 .map(|(mark, block)| mark.position as u64 + *block as u64);
         }
@@ -572,9 +579,9 @@ impl FlacDemuxer {
         self.buffer_offset += self.at as u64;
         self.at = 0;
         let from = self.buffer_offset + self.buffer.len() as u64;
-        let want = self.end.map_or(WINDOW, |end| {
-            end.saturating_sub(from).min(WINDOW)
-        });
+        let want = self
+            .end
+            .map_or(WINDOW, |end| end.saturating_sub(from).min(WINDOW));
         let more = source.read_at(from, want as usize)?;
         self.buffer.extend_from_slice(&more);
         Ok(!more.is_empty())
@@ -603,10 +610,11 @@ impl Demuxer for FlacDemuxer {
                     position: total as i64,
                 };
                 let max_block = self.info.max_block;
+                let mut vain = 0;
                 last_at_or_before(source, low, high, want, self.window(), |data, offset| {
                     let last = offset + data.len() as u64 >= end;
                     let data = &data[..data.len().min((end - offset) as usize)];
-                    let frames = frames_in(data, offset, max_block, last);
+                    let frames = frames_in(data, offset, max_block, last, &mut vain);
                     frames.into_iter().map(|(mark, _)| mark).collect()
                 })?
             }
@@ -655,12 +663,16 @@ impl Demuxer for FlacDemuxer {
                     continue;
                 }
                 FrameEnd::Beyond => {
+                    // (Twice as much: the search starts over.)
+                    let goal = 2 * data.len();
                     self.vain += data.len();
-                    last = !self.fill(source)?;
+                    while !last && self.buffer.len() - self.at < goal {
+                        last = !self.fill(source)?;
+                    }
                     continue;
                 }
             };
-            self.vain = 0;
+            self.vain = self.vain.saturating_sub(len * GAIN);
             let frame = data[..len].to_vec();
             self.at += len;
             let pts = self.time(header.first);
@@ -746,7 +758,10 @@ mod tests {
         for target in [2.99, 0.0, 1.234, 0.5] {
             let (_, after) = samples(&file, Some(target));
             let first = &after[0];
-            assert!(first.pts <= target && target < first.pts + first.dur, "{target}");
+            assert!(
+                first.pts <= target && target < first.pts + first.dur,
+                "{target}"
+            );
             assert_eq!(kept(&after), 48_000 - (first.pts * 16_000.0).round() as u32);
         }
     }
