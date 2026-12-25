@@ -25,8 +25,9 @@
 //!   restoring any outer pointer for re-entrant wasm→JS→wasm calls. The
 //!   `Caller` outlives every use, and `wasm::with_store` takes the pointer
 //!   away while it uses it, so there is one reference at a time.
-//! * [`js_ctx`] rebuilds a `Ctx` from the context pointer the natives were
-//!   installed in; the runtime lock is held for the whole host callback.
+//! * [`js_ctx`] rebuilds a `Ctx` from the context pointer of whoever runs
+//!   wasm (`wasm::with_store` sets it), who lives until the host callback is
+//!   over; the runtime lock is held for all of it.
 //!
 //! Nothing else in the crate is unsafe (`lib.rs` keeps `deny(unsafe_code)`
 //! with an `allow` on this module).
@@ -104,7 +105,8 @@ pub(crate) fn is_pinned(value: &rquickjs::Value<'_>) -> bool {
     unsafe { JS_IsPinnedArrayBuffer(value.as_raw()) }
 }
 
-/// A `JSContext*` of one realm, safe to carry in the wasmi `Store`.
+/// The `JSContext*` that runs wasm, safe to carry in the wasmi `Store`: only
+/// valid while it does.
 #[derive(Clone, Copy)]
 pub(crate) struct JsCtxPtr(pub(crate) *mut rquickjs::qjs::JSContext);
 

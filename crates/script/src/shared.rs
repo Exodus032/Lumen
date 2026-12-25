@@ -560,7 +560,7 @@ impl MediaState {
 /// resolve a node passed from another document (cross-document adoption).
 pub(crate) struct RealmRegistry {
     next: Cell<u32>,
-    hosts: RefCell<HashMap<u32, Rc<RefCell<dyn ScriptHost>>>>,
+    hosts: RefCell<HashMap<u32, std::rc::Weak<RefCell<dyn ScriptHost>>>>,
     /// QuickJS context pointer → that realm's `Shared` (module loader and
     /// promise-rejection routing).
     contexts: RefCell<HashMap<usize, std::rc::Weak<Shared>>>,
@@ -599,7 +599,18 @@ impl RealmRegistry {
     }
 
     pub(crate) fn register_context(&self, ctx: usize, shared: std::rc::Weak<Shared>) {
-        self.contexts.borrow_mut().insert(ctx, shared);
+        let mut contexts = self.contexts.borrow_mut();
+        contexts.retain(|_, realm| realm.strong_count() > 0);
+        contexts.insert(ctx, shared);
+    }
+
+    /// Every realm script can still reach, shown or not.
+    pub(crate) fn all(&self) -> Vec<Rc<Shared>> {
+        let contexts = self.contexts.borrow();
+        contexts
+            .values()
+            .filter_map(std::rc::Weak::upgrade)
+            .collect()
     }
 
     pub(crate) fn shared_for(&self, ctx: usize) -> Option<Rc<Shared>> {
@@ -615,15 +626,18 @@ impl RealmRegistry {
             .find(|s| s.doc_id == doc)
     }
 
-    pub(crate) fn register(&self, host: Rc<RefCell<dyn ScriptHost>>) -> u32 {
+    /// (The realm keeps `host`.)
+    pub(crate) fn register(&self, host: &Rc<RefCell<dyn ScriptHost>>) -> u32 {
         let id = self.next.get();
         self.next.set(id + 1);
-        self.hosts.borrow_mut().insert(id, host);
+        let mut hosts = self.hosts.borrow_mut();
+        hosts.retain(|_, host| host.strong_count() > 0);
+        hosts.insert(id, Rc::downgrade(host));
         id
     }
 
     pub fn host(&self, doc: u32) -> Option<Rc<RefCell<dyn ScriptHost>>> {
-        self.hosts.borrow().get(&doc).cloned()
+        self.hosts.borrow().get(&doc)?.upgrade()
     }
 }
 
@@ -784,6 +798,8 @@ pub(crate) struct Shared {
     pub initial_frames: RefCell<HashSet<NodeId>>,
     /// The document is no longer shown.
     pub gone: Cell<bool>,
+    /// The realm's WebAssembly state, once it is used.
+    pub wasm: RefCell<Option<std::rc::Weak<RefCell<crate::wasm::WasmRt>>>>,
     /// The parent realm's document id (same-runtime frames).
     pub parent_doc: Cell<Option<u32>>,
     /// This realm's parent window (a frame's `window.parent`).
@@ -918,7 +934,7 @@ impl Shared {
         let visible = host.borrow().viewport().visible;
         let activated_at = host.borrow().activated_at();
         let realms = Rc::new(RealmRegistry::new());
-        let doc_id = realms.register(host.clone());
+        let doc_id = realms.register(&host);
         let (events_tx, events) = channel();
         let time_origin = host
             .borrow()
@@ -1019,6 +1035,7 @@ impl Shared {
             frame_docs: RefCell::new(HashMap::new()),
             initial_frames: RefCell::default(),
             gone: Cell::new(false),
+            wasm: RefCell::default(),
             parent_doc: Cell::new(None),
             parent_window: RefCell::new(None),
             frame_element: RefCell::new(None),
@@ -1147,6 +1164,22 @@ impl Shared {
             .borrow_mut()
             .get_or_insert(origin)
             .clone()
+    }
+
+    /// Let go of every JS value of this realm the engine cannot see: they
+    /// would keep the realm (and, at the end, the runtime) forever.
+    pub fn release_values(&self, ctx: &rquickjs::Ctx<'_>) {
+        // (Dropping one can run code that asks for these.)
+        let frames = std::mem::take(&mut *self.frames.borrow_mut());
+        let window = self.parent_window.borrow_mut().take();
+        let element = self.frame_element.borrow_mut().take();
+        let rejections = std::mem::take(&mut *self.rejections.borrow_mut());
+        drop((frames, window, element, rejections));
+        self.gate.release_values();
+        let wasm = self.wasm.borrow().as_ref().and_then(std::rc::Weak::upgrade);
+        if let Some(wasm) = wasm {
+            crate::wasm::release_values(ctx, &wasm);
+        }
     }
 
     /// What this document's requests are made as.

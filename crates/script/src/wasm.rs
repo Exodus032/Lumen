@@ -245,15 +245,42 @@ fn with_store<R>(
     if !active.is_null() {
         // Set by the host trampoline around the JS call; alive here.
         let caller = wasm_abi::caller_mut(active);
+        let outer = caller.data().ctx;
+        caller.data_mut().ctx = JsCtxPtr(ctx.as_raw().as_ptr());
         let r = f(&mut StoreSel::Caller(caller));
+        wasm_abi::caller_mut(active).data_mut().ctx = outer;
         state.borrow().active.set(active);
         return Ok(r);
     }
     let store = state.borrow_mut().store.take();
     let mut store = store.ok_or_else(|| type_error(ctx, "WebAssembly is in use"))?;
+    store.data_mut().ctx = JsCtxPtr(ctx.as_raw().as_ptr());
     let r = f(&mut StoreSel::Owned(&mut store));
     state.borrow_mut().store = Some(store);
     Ok(r)
+}
+
+/// Drop every strong JS reference the realm's state holds so that QuickJS can
+/// free the context (persistent↔native-closure cycles would otherwise keep its
+/// GC object list non-empty). Its modules and instances end with that.
+pub(crate) fn release_values(ctx: &Ctx<'_>, state: &Rc<RefCell<WasmRt>>) {
+    let mut st = state.borrow_mut();
+    // Other realms of the runtime may hold views of the memories, which end
+    // with the store.
+    for slot in &mut st.memories {
+        slot.detach_aliases(ctx);
+    }
+    st.store = None;
+    st.modules.clear();
+    st.funcs.clear();
+    st.memories.clear();
+    st.tables.clear();
+    st.globals.clear();
+    st.ids.clear();
+    st.callbacks.borrow_mut().clear();
+    st.externs.borrow_mut().clear();
+    st.errors.borrow_mut().clear();
+    st.bigint_parts = None;
 }
 
 /// Creates the realm's natives (`N.wasm()`) for a document realm.
@@ -261,7 +288,9 @@ pub(crate) fn install<'js>(
     ctx: &Ctx<'js>,
     shared: &Rc<crate::shared::Shared>,
 ) -> Result<Object<'js>> {
-    install_with_deadline(ctx, shared.deadline.clone())
+    let (natives, state) = install_with_deadline(ctx, shared.deadline.clone())?;
+    *shared.wasm.borrow_mut() = Some(Rc::downgrade(&state));
+    Ok(natives)
 }
 
 /// [`install`] for realms without a document (dedicated workers): only the
@@ -269,7 +298,7 @@ pub(crate) fn install<'js>(
 pub(crate) fn install_with_deadline<'js>(
     ctx: &Ctx<'js>,
     deadline: Rc<Cell<Option<Instant>>>,
-) -> Result<Object<'js>> {
+) -> Result<(Object<'js>, Rc<RefCell<WasmRt>>)> {
     let mut config = wasmi::Config::default();
     config.consume_fuel(true);
     config.set_max_recursion_depth(1024);
@@ -636,26 +665,7 @@ pub(crate) fn install_with_deadline<'js>(
         w.set(
             "release",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-                // Drop every strong JS reference the realm's state holds so
-                // QuickJS can free the context (persistent↔native-closure
-                // cycles would otherwise keep its GC object list non-empty).
-                let mut st = state.borrow_mut();
-                // Other realms of the runtime may hold views of the memories,
-                // which end with the store.
-                for slot in &mut st.memories {
-                    slot.detach_aliases(&ctx);
-                }
-                st.store = None;
-                st.modules.clear();
-                st.funcs.clear();
-                st.memories.clear();
-                st.tables.clear();
-                st.globals.clear();
-                st.ids.clear();
-                st.callbacks.borrow_mut().clear();
-                st.externs.borrow_mut().clear();
-                st.errors.borrow_mut().clear();
-                st.bigint_parts = None;
+                release_values(&ctx, &state)
             })?,
         )?;
     }
@@ -673,7 +683,7 @@ pub(crate) fn install_with_deadline<'js>(
         )?;
     }
 
-    Ok(w)
+    Ok((w, state))
 }
 
 // --- handles -----------------------------------------------------------------
