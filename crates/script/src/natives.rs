@@ -73,6 +73,8 @@ const INTERFACES: &str = include_str!("interfaces.js");
 /// APIs of modern Chrome that few pages use, a chunk per feature.
 const WEBAPIS: &str = include_str!("webapis.js");
 const MOTION: &str = include_str!("motion.js");
+/// Encrypted Media Extensions.
+const EME: &str = include_str!("eme.js");
 /// The rarer members of element interfaces.
 const ELEMENTS: &str = include_str!("elements.js");
 
@@ -91,6 +93,7 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "elements" | "svgparts" | "internals" | "named" => ELEMENTS,
         "navigation" | "vitals" | "highlight" | "typed" | "observable" | "reporting" => WEBAPIS,
         "marquee" | "smil" => MOTION,
+        "eme" => EME,
         _ => LAZY,
     };
     // Tolerate CRLF: shared JS files are edited by several agents.

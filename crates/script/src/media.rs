@@ -16,7 +16,7 @@ use lumen_common::media::{
     AppendError, MediaErrorCode, MediaPlayer, PlayerEvent, PlayerSource, ReadyState,
 };
 use lumen_common::net::{CacheMode, Credentials, Destination, Mode, Request};
-use rquickjs::{Array, Ctx, Function, Object, Result, Value};
+use rquickjs::{Array, ArrayBuffer, Ctx, Function, Object, Result, Value};
 
 use crate::natives::{Nullable, js_bytes, node};
 use crate::shared::{MediaSlot, Shared};
@@ -88,6 +88,10 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     });
     def!("activated", |sh| -> bool {
         sh.may_play_sound() || crate::mstream::capturing(&sh)
+    });
+    // Encrypted media natives, built when the `eme` chunk first loads.
+    def!("eme", |sh, ctx: Ctx<'js>| -> Result<Object<'js>> {
+        crate::eme::install(&ctx, &sh)
     });
     // Collect cycles now: finished elements hold players.
     def!("collect", |sh, ctx: Ctx<'js>| -> () {
@@ -489,6 +493,12 @@ pub(crate) fn events_to_js<'js>(ctx: &Ctx<'js>, events: &[PlayerEvent]) -> Resul
             PlayerEvent::Loaded => e.set(0, "loaded")?,
             PlayerEvent::Seeked => e.set(0, "seeked")?,
             PlayerEvent::Ended => e.set(0, "ended")?,
+            PlayerEvent::Encrypted(kind, data) => {
+                e.set(0, "encrypted")?;
+                e.set(1, *kind)?;
+                e.set(2, ArrayBuffer::new(ctx.clone(), data.clone())?)?;
+            }
+            PlayerEvent::WaitingForKey => e.set(0, "locked")?,
             PlayerEvent::Error(code, message) => {
                 e.set(0, "error")?;
                 e.set(1, error_index(*code))?;
