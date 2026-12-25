@@ -410,6 +410,23 @@ fn endless_arcs_end() {
     }
 }
 
+/// The BMP files of `fixtures/bitmaps.bin` (see `bitmaps.rs`).
+fn bitmaps() -> Vec<Vec<u8>> {
+    let mut rest = &include_bytes!("fixtures/bitmaps.bin")[..];
+    let mut out = Vec::new();
+    while let Some((&name, tail)) = rest.split_first() {
+        let tail = &tail[usize::from(name)..];
+        let len = usize::from(u16::from_le_bytes([tail[0], tail[1]]));
+        let (file, tail) = tail[2..].split_at(len);
+        let (w, h) = (usize::from(tail[0]), usize::from(tail[1]));
+        if w > 0 && file.starts_with(b"BM") {
+            out.push(file.to_vec());
+        }
+        rest = &tail[2 + w * h * 4..];
+    }
+    out
+}
+
 lumen_damage::checks! {
     png => Check::new([
             png_file(png::ColorType::Rgba, png::BitDepth::Eight, 1),
@@ -422,7 +439,12 @@ lumen_damage::checks! {
         .time(4000)
         .memory(512)
         .run(decode);
-    jpeg => Check::new([include_bytes!("fixtures/red_8x8.jpg").to_vec()])
+    jpeg => Check::new([
+            include_bytes!("fixtures/red_8x8.jpg").to_vec(),
+            include_bytes!("fixtures/cmyk.jpg").to_vec(),
+            include_bytes!("fixtures/ycck.jpg").to_vec(),
+            include_bytes!("fixtures/exif6.jpg").to_vec(),
+        ])
         .words(&["Exif", "JFIF", "ICC_PROFILE"])
         .time(4000)
         .memory(768)
@@ -447,6 +469,13 @@ lumen_damage::checks! {
         .time(4000)
         .memory(1024)
         .quick(1000)
+        .run(decode);
+    // (Every bitmap that is not an error in the list.)
+    bmp => Check::new(bitmaps())
+        .words(&["BM", "DEBM", "\0\0\u{1}\0"])
+        .time(4000)
+        .memory(512)
+        .quick(4000)
         .run(decode);
     ico => Check::new([1, 4, 8, 24, 32].map(ico_file))
         .time(4000)

@@ -1,11 +1,11 @@
 //! ICO/CUR decoding (favicons): the directory's largest entry, stored
-//! either as an embedded PNG or as a BMP DIB (1/4/8/24/32 bpp with the
-//! 1-bit AND transparency mask).
+//! either as an embedded PNG or as a bitmap with a transparency mask.
 
 use lumen_common::image::DecodedImage;
 use lumen_common::{Error, Result};
 
-use super::{check_dimensions, decode_err, decode_png, into_premultiplied_rgba};
+use super::bmp::decode_dib;
+use super::{decode_err, decode_png};
 
 const DIR_HEADER: usize = 6;
 const DIR_ENTRY: usize = 16;
@@ -62,101 +62,6 @@ pub(super) fn decode_ico(bytes: &[u8]) -> Result<DecodedImage> {
     } else {
         decode_dib(data)
     }
-}
-
-/// A `BITMAPINFOHEADER` DIB as stored in icons: double height (colour
-/// bitmap then AND mask), rows bottom-up and padded to 4 bytes.
-fn decode_dib(d: &[u8]) -> Result<DecodedImage> {
-    if d.len() < 40 {
-        return Err(err("truncated bitmap header"));
-    }
-    let header = u32_at(d, 0) as usize;
-    let width = i32::from_le_bytes(d[4..8].try_into().expect("4 bytes"));
-    let height2 = i32::from_le_bytes(d[8..12].try_into().expect("4 bytes"));
-    let bpp = u16_at(d, 14);
-    let compression = u32_at(d, 16);
-    let colors_used = u32_at(d, 32) as usize;
-    if width <= 0 || height2 == 0 || header < 40 || header > d.len() {
-        return Err(err("bad bitmap header"));
-    }
-    // BI_RGB, or BI_BITFIELDS with the standard 32-bit BGRA masks.
-    if compression != 0 && !(compression == 3 && bpp == 32) {
-        return Err(err("compressed bitmap"));
-    }
-    let (w, h) = (width as u32, height2.unsigned_abs() / 2);
-    check_dimensions(w, h)?;
-    let palette_len = match bpp {
-        1 | 4 | 8 if colors_used == 0 => 1usize << bpp,
-        1 | 4 | 8 => colors_used.min(1 << bpp),
-        24 | 32 => 0,
-        _ => return Err(err("unsupported bit depth")),
-    };
-    // BI_BITFIELDS stores three masks after a 40-byte header.
-    let masks = if compression == 3 && header == 40 {
-        12
-    } else {
-        0
-    };
-    let palette_at = header + masks;
-    let pixels_at = palette_at + palette_len * 4;
-    let (w_us, h_us) = (w as usize, h as usize);
-    let row = (w_us * usize::from(bpp)).div_ceil(32) * 4;
-    let mask_row = w_us.div_ceil(32) * 4;
-    let mask_at = pixels_at + row * h_us;
-    if d.len() < mask_at {
-        return Err(err("truncated bitmap"));
-    }
-    // The AND mask is optional in practice for 32 bpp entries.
-    let has_mask = d.len() >= mask_at + mask_row * h_us;
-    let palette = &d[palette_at..pixels_at];
-    let bottom_up = height2 > 0;
-    let mut out = vec![0u8; w_us * h_us * 4];
-    let mut any_alpha = false;
-    for y in 0..h_us {
-        let src_y = if bottom_up { h_us - 1 - y } else { y };
-        let src = &d[pixels_at + src_y * row..pixels_at + (src_y + 1) * row];
-        for x in 0..w_us {
-            let px = match bpp {
-                32 => {
-                    let p = &src[x * 4..x * 4 + 4];
-                    any_alpha |= p[3] != 0;
-                    [p[2], p[1], p[0], p[3]]
-                }
-                24 => {
-                    let p = &src[x * 3..x * 3 + 3];
-                    [p[2], p[1], p[0], 255]
-                }
-                _ => {
-                    let per_byte = 8 / usize::from(bpp);
-                    let byte = src[x / per_byte];
-                    let shift = 8 - usize::from(bpp) * (x % per_byte + 1);
-                    let idx = usize::from(byte >> shift) & ((1 << bpp) - 1);
-                    match palette.get(idx * 4..idx * 4 + 4) {
-                        Some(c) => [c[2], c[1], c[0], 255],
-                        None => [0, 0, 0, 255],
-                    }
-                }
-            };
-            out[(y * w_us + x) * 4..(y * w_us + x) * 4 + 4].copy_from_slice(&px);
-        }
-    }
-    // 32 bpp entries carry their own alpha unless it is all zero; every
-    // other depth takes transparency from the AND mask (1 = transparent).
-    if (bpp != 32 || !any_alpha) && has_mask {
-        for y in 0..h_us {
-            let src_y = if bottom_up { h_us - 1 - y } else { y };
-            let m = &d[mask_at + src_y * mask_row..mask_at + (src_y + 1) * mask_row];
-            for x in 0..w_us {
-                let transparent = m[x / 8] & (0x80 >> (x % 8)) != 0;
-                out[(y * w_us + x) * 4 + 3] = if transparent { 0 } else { 255 };
-            }
-        }
-    } else if bpp == 32 && !any_alpha {
-        for px in out.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
-    }
-    into_premultiplied_rgba(out, 4, w, h)
 }
 
 #[cfg(test)]

@@ -5,8 +5,8 @@
 use lumen_av1::{Layout, Picture, Plane};
 use lumen_common::{Error, Result};
 
+use super::super::colour::{Colours, luma_weights};
 use super::boxes::{self, File, Item, Parsed, Transformations};
-use super::colour::{Colours, luma_weights};
 
 pub enum Planes {
     Whole(Box<Picture>),

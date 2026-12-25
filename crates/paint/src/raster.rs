@@ -5223,6 +5223,7 @@ mod tests {
         }
         assert_eq!(*sources[0].0.lock().unwrap(), [[0, 0, 700, 768]]);
         for source in &sources[1..] {
+                        partial: false,
             assert_eq!(source.0.lock().unwrap().len(), 1, "drawn every frame");
         }
         assert_eq!(shown[600 * 700] >> 16 & 0xff, 600 * 255 / 6000);
@@ -5263,6 +5264,7 @@ mod tests {
         assert_eq!(scratch.vectors.bytes, 20 * 32 * 4);
         let weak = Arc::downgrade(&source);
         drop((source, image));
+            partial: false,
         frame(&mut scratch, Vec::new(), 40, 40, 2.0);
         assert!(scratch.vectors.entries.is_empty());
         assert_eq!(scratch.vectors.bytes, 0);

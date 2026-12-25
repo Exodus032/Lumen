@@ -1,7 +1,10 @@
-//! Image decoding: format sniffing, the raster codecs plus ICO and SVG, the
-//! pixel limits and conversion to premultiplied RGBA8.
+//! Image decoding: format sniffing, the raster codecs plus BMP, ICO and SVG,
+//! the pixel limits, orientation, and conversion to premultiplied sRGB RGBA8.
 
 mod avif;
+mod bmp;
+mod colour;
+mod exif;
 mod ico;
 
 use std::io::Cursor;
@@ -13,6 +16,8 @@ use lumen_common::image::{
     AnimatedImage, AnimationFrame, DecodedImage, FrameDisposal, MAX_ANIMATION_BYTES, VectorImage,
 };
 use lumen_common::{Error, Result};
+
+use colour::{Colours, Icc, ToSrgb};
 
 /// Largest accepted image, in pixels (32 Mpx = 32 × 2²⁰; 128 MiB of RGBA).
 /// Checked against the header dimensions **before** pixel memory is allocated.
@@ -31,6 +36,7 @@ enum Format {
     Gif,
     WebP,
     Avif,
+    Bmp,
     Ico,
 }
 
@@ -45,6 +51,8 @@ fn sniff(bytes: &[u8]) -> Option<Format> {
         Some(Format::WebP)
     } else if avif::is_avif(bytes) {
         Some(Format::Avif)
+    } else if bmp::is_bmp(bytes) {
+        Some(Format::Bmp)
     } else if ico::is_ico(bytes) {
         Some(Format::Ico)
     } else {
@@ -87,6 +95,7 @@ pub(crate) fn decode(bytes: &[u8], content_type: Option<&str>) -> Result<Decoded
         Some(Format::Gif) => decode_gif(bytes),
         Some(Format::WebP) => decode_webp(bytes),
         Some(Format::Avif) => avif::decode_avif(bytes),
+        Some(Format::Bmp) => bmp::decode_bmp(bytes),
         Some(Format::Ico) => ico::decode_ico(bytes),
         None if is_svg(bytes, content_type) => decode_svg(bytes),
         None => Err(Error::Decode(match content_type {
@@ -141,6 +150,7 @@ fn decode_svg(bytes: &[u8]) -> Result<DecodedImage> {
         natural_size,
         animation: None,
         origin_clean: true,
+        partial: false,
         vector: Some(Arc::new(Svg {
             tree,
             fit,
@@ -495,14 +505,9 @@ fn decode_err(format: &str, e: impl std::fmt::Display) -> Error {
     Error::Decode(format!("{format}: {e}"))
 }
 
-/// Turn `pixel_count` pixels of `channels` bytes each (1 = grey, 2 = grey+alpha,
-/// 3 = RGB, 4 = RGBA, all straight alpha) into premultiplied RGBA, in place.
-fn into_premultiplied_rgba(
-    mut buf: Vec<u8>,
-    channels: usize,
-    width: u32,
-    height: u32,
-) -> Result<DecodedImage> {
+/// `channels` bytes each (1 = grey, 2 = grey+alpha, 3 = RGB, 4 = RGBA, all
+/// straight alpha) as RGBA, in place.
+fn into_rgba(mut buf: Vec<u8>, channels: usize, width: u32, height: u32) -> Result<Vec<u8>> {
     let pixel_count = width as usize * height as usize;
     if !(1..=4).contains(&channels) || buf.len() < pixel_count * channels {
         return Err(Error::Decode(
@@ -524,8 +529,63 @@ fn into_premultiplied_rgba(
             buf[i * 4..i * 4 + 4].copy_from_slice(&px);
         }
     }
-    premultiply(&mut buf);
-    Ok(DecodedImage::raster(width, height, buf))
+    Ok(buf)
+}
+
+/// Decoded RGBA with straight alpha, on its way to a [`DecodedImage`].
+struct Straight {
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    /// Exif's (1: as stored).
+    orientation: u8,
+    /// The file ends early or is damaged.
+    partial: bool,
+}
+
+impl Straight {
+    fn new(pixels: Vec<u8>, width: u32, height: u32) -> Straight {
+        Straight {
+            pixels,
+            width,
+            height,
+            orientation: 1,
+            partial: false,
+        }
+    }
+
+    /// Nothing but the size is known of a damaged file: browsers show an
+    /// empty picture.
+    fn empty(width: u32, height: u32) -> Straight {
+        let mut out = Straight::new(vec![0; width as usize * height as usize * 4], width, height);
+        out.partial = true;
+        out
+    }
+
+    fn finish(mut self, colours: &Colours) -> Result<DecodedImage> {
+        if let Some(to) = colours.conversion() {
+            convert(&mut self.pixels, &to);
+        }
+        premultiply(&mut self.pixels);
+        let (pixels, width, height) =
+            exif::turn(self.pixels, self.width, self.height, self.orientation);
+        let mut image = DecodedImage::raster(width, height, pixels);
+        image.partial = self.partial;
+        Ok(image)
+    }
+}
+
+/// Straight RGBA to sRGB.
+fn convert(rgba: &mut [u8], to: &ToSrgb) {
+    // (Neighbours are often alike.)
+    let mut last = ([0; 3], to.convert([0; 3]));
+    for [r, g, b, _] in rgba.as_chunks_mut::<4>().0 {
+        let from = [*r, *g, *b];
+        if last.0 != from {
+            last = (from, to.convert(from));
+        }
+        [*r, *g, *b] = last.1;
+    }
 }
 
 fn premultiply(rgba: &mut [u8]) {
@@ -539,36 +599,238 @@ fn premultiply(rgba: &mut [u8]) {
     }
 }
 
-fn decode_png(bytes: &[u8]) -> Result<DecodedImage> {
-    let map = |e: png::DecodingError| match e {
+fn png_error(e: png::DecodingError) -> Error {
+    match e {
         png::DecodingError::LimitsExceeded => Error::TooLarge,
         e => decode_err("PNG", e),
-    };
+    }
+}
+
+fn open_png(bytes: &[u8]) -> Result<png::Reader<Cursor<&[u8]>>> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     decoder.set_ignore_text_chunk(true);
-    let header = decoder.read_header_info().map_err(map)?;
+    let header = decoder.read_header_info().map_err(png_error)?;
     check_dimensions(header.width, header.height)?;
-    let mut reader = decoder.read_info().map_err(map)?;
-    let size = reader.output_buffer_size().ok_or(Error::TooLarge)?;
-    let mut buf = vec![0; size];
-    let frame = reader.next_frame(&mut buf).map_err(map)?;
-    let channels = match frame.color_type {
-        png::ColorType::Grayscale => 1,
-        png::ColorType::GrayscaleAlpha => 2,
-        png::ColorType::Rgb => 3,
-        png::ColorType::Rgba => 4,
-        png::ColorType::Indexed => {
-            return Err(Error::Decode("PNG: palette not expanded".to_owned()));
-        }
-    };
-    if frame.bit_depth != png::BitDepth::Eight {
+    decoder.read_info().map_err(png_error)
+}
+
+/// Bytes per pixel of the decoder's rows.
+fn png_channels(reader: &png::Reader<Cursor<&[u8]>>) -> Result<usize> {
+    let (kind, depth) = reader.output_color_type();
+    if depth != png::BitDepth::Eight || kind == png::ColorType::Indexed {
         return Err(Error::Decode(format!(
-            "PNG: unexpected output bit depth {:?}",
-            frame.bit_depth
+            "PNG: unexpected output {kind:?} {depth:?}"
         )));
     }
-    into_premultiplied_rgba(buf, channels, frame.width, frame.height)
+    Ok(kind.samples())
+}
+
+/// What the numbers mean: `cICP`, a profile, `sRGB`, or `gAMA` and `cHRM`,
+/// the first that is there.
+fn png_colours(info: &png::Info<'_>) -> Colours {
+    let gray = matches!(
+        info.color_type,
+        png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha
+    );
+    if let Some(cicp) = &info.coding_independent_code_points {
+        return Colours {
+            cicp: Some(colour::Cicp {
+                primaries: cicp.color_primaries.into(),
+                transfer: cicp.transfer_function.into(),
+                matrix: cicp.matrix_coefficients.into(),
+                full_range: cicp.is_video_full_range_image,
+            }),
+            icc: None,
+        };
+    }
+    if let Some(profile) = &info.icc_profile {
+        let colours = Colours::icc(Icc::parse(profile));
+        return if colours.is_gray() == Some(gray) {
+            colours
+        } else {
+            Colours::default()
+        };
+    }
+    if info.srgb.is_some() {
+        return Colours::default();
+    }
+    let Some(gamma) = info.gama_chunk else {
+        return Colours::default();
+    };
+    let points = info
+        .chrm_chunk
+        .as_ref()
+        .map(|c| [c.red, c.green, c.blue, c.white].map(|(x, y)| [x.into_value(), y.into_value()]));
+    // (All of them must make sense.)
+    let points = points.filter(|p| p.iter().flatten().all(|v| *v > 0.0));
+    Colours::stated(gamma.into_value(), points)
+}
+
+fn decode_png(bytes: &[u8]) -> Result<DecodedImage> {
+    let mut reader = open_png(bytes)?;
+    let channels = png_channels(&reader)?;
+    let info = reader.info();
+    let (width, height) = (info.width, info.height);
+    let interlaced = info.interlaced;
+    let colours = png_colours(info);
+    if info.animation_control().is_some_and(|a| a.num_frames > 1)
+        && let Some(image) = decode_png_animation(bytes, &colours)?
+    {
+        return Ok(image);
+    }
+    let size = reader.output_buffer_size().ok_or(Error::TooLarge)?;
+    let mut buf = vec![0; size];
+    let mut out = match reader.next_frame(&mut buf) {
+        Ok(_) => Straight::new(into_rgba(buf, channels, width, height)?, width, height),
+        Err(png::DecodingError::LimitsExceeded) => return Err(Error::TooLarge),
+        Err(_) if interlaced => {
+            // (Passes that are missing are black, the pixels are there.)
+            let mut out = Straight::new(into_rgba(buf, channels, width, height)?, width, height);
+            out.partial = true;
+            out
+        }
+        Err(_) => png_rows(bytes, channels)?,
+    };
+    // (`eXIf` can be behind the pixels, but is not then.)
+    let info = reader.info();
+    out.orientation = info
+        .exif_metadata
+        .as_ref()
+        .map_or(1, |e| exif::orientation(e));
+    out.finish(&colours)
+}
+
+/// The rows of a damaged file up to the damage.
+fn png_rows(bytes: &[u8], channels: usize) -> Result<Straight> {
+    let mut reader = open_png(bytes)?;
+    let (width, height) = (reader.info().width, reader.info().height);
+    let mut out = Straight::empty(width, height);
+    for to in out.pixels.chunks_exact_mut(width as usize * 4) {
+        let Ok(Some(row)) = reader.next_row() else {
+            break;
+        };
+        let row = into_rgba(row.data().to_vec(), channels, width, 1)?;
+        to.copy_from_slice(&row);
+    }
+    Ok(out)
+}
+
+/// An animated PNG, its frames put together (within
+/// [`MAX_ANIMATION_BYTES`]); `None` falls back to the still.
+fn decode_png_animation(bytes: &[u8], colours: &Colours) -> Result<Option<DecodedImage>> {
+    let mut reader = open_png(bytes)?;
+    let channels = png_channels(&reader)?;
+    let info = reader.info();
+    let (width, height) = (info.width, info.height);
+    let Some(control) = info.animation_control().copied() else {
+        return Ok(None);
+    };
+    let canvas_len = width as usize * height as usize * 4;
+    // The first image is a stand-in when no frame control is before it.
+    let stand_in = info.frame_control().is_none();
+    let fits = (canvas_len + 64).checked_mul(control.num_frames as usize);
+    if fits.is_none_or(|bytes| bytes + 2 * canvas_len > MAX_ANIMATION_BYTES) {
+        return Ok(None);
+    }
+    let size = reader.output_buffer_size().ok_or(Error::TooLarge)?;
+    let to = colours.conversion();
+    let mut canvas = vec![0; canvas_len];
+    let mut frames = Vec::new();
+    if stand_in {
+        let mut unseen = vec![0; size];
+        if reader.next_frame(&mut unseen).is_err() {
+            return Ok(None);
+        }
+    }
+    let mut buf = vec![0; size];
+    while frames.len() < control.num_frames as usize {
+        // A file that ends early plays what is there.
+        if reader.next_frame(&mut buf).is_err() {
+            break;
+        }
+        let Some(frame) = reader.info().frame_control().copied() else {
+            break;
+        };
+        let (w, h) = (frame.width as usize, frame.height as usize);
+        let (left, top) = (frame.x_offset as usize, frame.y_offset as usize);
+        if left + w > width as usize || top + h > height as usize {
+            break;
+        }
+        let used = w * h * channels;
+        let mut pixels = into_rgba(buf[..used].to_vec(), channels, frame.width, frame.height)?;
+        if let Some(to) = &to {
+            convert(&mut pixels, to);
+        }
+        premultiply(&mut pixels);
+        let before = (frame.dispose_op == png::DisposeOp::Previous).then(|| canvas.clone());
+        let row_at = |y: usize| ((top + y) * width as usize + left) * 4;
+        for (y, row) in pixels.chunks_exact(w * 4).enumerate() {
+            let to = &mut canvas[row_at(y)..][..w * 4];
+            if frame.blend_op == png::BlendOp::Source {
+                to.copy_from_slice(row);
+                continue;
+            }
+            for (to, from) in to
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(row.as_chunks::<4>().0)
+            {
+                let under = 255 - u16::from(from[3]);
+                for (to, from) in to.iter_mut().zip(from) {
+                    *to = (u16::from(*from) + (u16::from(*to) * under + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+        let den = match frame.delay_den {
+            0 => 100,
+            den => u64::from(den),
+        };
+        let millis = u64::from(frame.delay_num) * 1000 / den;
+        // Browsers show a <= 10 ms frame for 100 ms.
+        let millis = if millis <= 10 { 100 } else { millis };
+        frames.push(AnimationFrame::replacement(
+            width,
+            height,
+            canvas.clone(),
+            Duration::from_millis(millis),
+        ));
+        match (frame.dispose_op, before) {
+            (png::DisposeOp::Previous, Some(before)) if frames.len() > 1 => canvas = before,
+            // (There is nothing before the first one.)
+            (png::DisposeOp::Background | png::DisposeOp::Previous, _) => {
+                for y in 0..h {
+                    canvas[row_at(y)..][..w * 4].fill(0);
+                }
+            }
+            _ => {}
+        }
+    }
+    if frames.len() < 2 {
+        return Ok(None);
+    }
+    let mut image = DecodedImage::raster(width, height, frames[0].pixels.clone());
+    image.animation = AnimatedImage::new(width, height, frames, control.num_plays).map(Arc::new);
+    Ok(Some(image))
+}
+
+/// A pixel of a CMYK or YCCK JPEG in RGBA. Like Chrome, take the inks to be
+/// stored inverted (as Adobe does).
+fn without_inks([a, b, c, k]: [u8; 4], ycc: bool) -> [u8; 4] {
+    let inks = if ycc {
+        let (y, cb, cr) = (f32::from(a), f32::from(b) - 128.0, f32::from(c) - 128.0);
+        [
+            y + 1.402 * cr,
+            y - 0.344_136 * cb - 0.714_136 * cr,
+            y + 1.772 * cb,
+        ]
+        .map(|v| 255 - v.round() as u8)
+    } else {
+        [a, b, c]
+    };
+    let [r, g, b] = inks.map(|ink| ((u32::from(ink) * u32::from(k) + 127) / 255) as u8);
+    [r, g, b, 255]
 }
 
 fn decode_jpeg(bytes: &[u8]) -> Result<DecodedImage> {
@@ -590,11 +852,36 @@ fn decode_jpeg(bytes: &[u8]) -> Result<DecodedImage> {
         .ok_or_else(|| Error::Decode("JPEG: missing frame header".to_owned()))?;
     let (width, height) = (u32::from(info.width), u32::from(info.height));
     check_dimensions(width, height)?;
+    let input = decoder.input_colorspace();
+    let print = input.filter(|c| matches!(c, ColorSpace::CMYK | ColorSpace::YCCK));
+    if let Some(input) = print {
+        // The four inks as they are: zune-jpeg 0.5 mixes up the channels
+        // when it converts them.
+        decoder.set_options(options.jpeg_set_out_colorspace(input));
+    }
     let channels = decoder
         .output_colorspace()
         .map_or(4, |cs| cs.num_components());
-    let pixels = decoder.decode().map_err(|e| decode_err("JPEG", e))?;
-    into_premultiplied_rgba(pixels, channels, width, height)
+    let colours = Colours::icc(decoder.icc_profile().and_then(|p| Icc::parse(&p)));
+    // A profile of one gray says nothing about colours.
+    let fits =
+        print.is_none() && (colours.is_gray() != Some(true) || input == Some(ColorSpace::Luma));
+    let colours = if fits { colours } else { Colours::default() };
+    let orientation = decoder.exif().map_or(1, |e| exif::orientation(e));
+    let mut out = match decoder.decode() {
+        Ok(pixels) => {
+            let mut pixels = into_rgba(pixels, channels, width, height)?;
+            if let Some(input) = print {
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    *pixel = without_inks(*pixel, input == ColorSpace::YCCK);
+                }
+            }
+            Straight::new(pixels, width, height)
+        }
+        Err(_) => Straight::empty(width, height),
+    };
+    out.orientation = orientation;
+    out.finish(&colours)
 }
 
 fn decode_gif(bytes: &[u8]) -> Result<DecodedImage> {
@@ -704,6 +991,7 @@ fn decode_gif_animation(bytes: &[u8]) -> Result<Option<DecodedImage>> {
         natural_size: true,
         animation,
         origin_clean: true,
+        partial: false,
     }))
 }
 
@@ -767,7 +1055,7 @@ fn decode_gif_settled(bytes: &[u8]) -> Result<DecodedImage> {
             last = geom;
         }
     }
-    into_premultiplied_rgba(canvas, 4, width, height)
+    Straight::new(canvas, width, height).finish(&Colours::default())
 }
 
 type GifDecoder<'b> = gif::Decoder<std::io::Chain<&'b [u8], &'b [u8]>>;
@@ -902,8 +1190,13 @@ fn decode_webp(bytes: &[u8]) -> Result<DecodedImage> {
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).map_err(map)?;
     let (width, height) = decoder.dimensions();
     check_dimensions(width, height)?;
+    let profile = decoder.icc_profile().ok().flatten();
+    let colours = profile.and_then(|p| Icc::parse(&p));
+    let colours = Colours::icc(colours.filter(|icc| !icc.is_gray()));
     if decoder.is_animated() && decoder.num_frames() > 1 {
-        if let Some(image) = decode_webp_animation(&mut decoder, width, height).map_err(map)? {
+        let to = colours.conversion();
+        let animation = decode_webp_animation(&mut decoder, width, height, to.as_ref());
+        if let Ok(Some(image)) = animation {
             return Ok(image);
         }
         decoder.reset_animation();
@@ -911,8 +1204,13 @@ fn decode_webp(bytes: &[u8]) -> Result<DecodedImage> {
     let size = decoder.output_buffer_size().ok_or(Error::TooLarge)?;
     let channels = if decoder.has_alpha() { 4 } else { 3 };
     let mut buf = vec![0; size];
-    decoder.read_image(&mut buf).map_err(map)?;
-    into_premultiplied_rgba(buf, channels, width, height)
+    // (Its Exif orientation is not followed, in Chromium neither.)
+    match decoder.read_image(&mut buf) {
+        Ok(()) => Straight::new(into_rgba(buf, channels, width, height)?, width, height),
+        Err(image_webp::DecodingError::ImageTooLarge) => return Err(Error::TooLarge),
+        Err(_) => Straight::empty(width, height),
+    }
+    .finish(&colours)
 }
 
 /// Animated WebP playback: the decoder composites each frame into the full
@@ -922,6 +1220,7 @@ fn decode_webp_animation(
     decoder: &mut image_webp::WebPDecoder<Cursor<&[u8]>>,
     width: u32,
     height: u32,
+    to: Option<&ToSrgb>,
 ) -> std::result::Result<Option<DecodedImage>, image_webp::DecodingError> {
     let size = decoder
         .output_buffer_size()
@@ -939,7 +1238,13 @@ fn decode_webp_animation(
         let millis = decoder.read_frame(&mut buf)?;
         // Browsers show a <= 10 ms frame for 100 ms.
         let millis = if millis <= 10 { 100 } else { millis };
-        let pixels = premultiplied_rgba(&buf, channels);
+        let Ok(mut pixels) = into_rgba(buf, channels, width, height) else {
+            return Ok(None);
+        };
+        if let Some(to) = to {
+            convert(&mut pixels, to);
+        }
+        premultiply(&mut pixels);
         used += pixels.len() + 64;
         if used + 2 * canvas > MAX_ANIMATION_BYTES {
             return Ok(None);
@@ -966,28 +1271,8 @@ fn decode_webp_animation(
         natural_size: true,
         animation: Some(Arc::new(animation)),
         origin_clean: true,
+        partial: false,
     }))
-}
-
-/// Premultiplied RGBA8 from a WebP frame of `channels` (3 = opaque RGB,
-/// 4 = straight-alpha RGBA).
-fn premultiplied_rgba(buf: &[u8], channels: usize) -> Vec<u8> {
-    let count = buf.len() / channels.max(1);
-    let mut out = Vec::with_capacity(count * 4);
-    for px in buf.chunks_exact(channels.max(1)) {
-        let (r, g, b, a) = match channels {
-            3 => (px[0], px[1], px[2], 255),
-            _ => (px[0], px[1], px[2], px[3]),
-        };
-        let alpha = u16::from(a);
-        out.extend_from_slice(&[
-            ((u16::from(r) * alpha + 127) / 255) as u8,
-            ((u16::from(g) * alpha + 127) / 255) as u8,
-            ((u16::from(b) * alpha + 127) / 255) as u8,
-            a,
-        ]);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1006,18 +1291,76 @@ mod tests {
 
     #[test]
     fn expansion_and_premultiplication() {
-        let img = into_premultiplied_rgba(vec![10, 20, 30, 40, 50, 60], 3, 2, 1).unwrap();
-        assert_eq!(img.pixels, [10, 20, 30, 255, 40, 50, 60, 255]);
-        let img = into_premultiplied_rgba(vec![200, 128, 7, 255], 2, 2, 1).unwrap();
-        assert_eq!(img.pixels, [100, 100, 100, 128, 7, 7, 7, 255]);
-        let img = into_premultiplied_rgba(vec![9], 1, 1, 1).unwrap();
-        assert_eq!(img.pixels, [9, 9, 9, 255]);
-        let img = into_premultiplied_rgba(vec![255, 0, 100, 0], 4, 1, 1).unwrap();
-        assert_eq!(img.pixels, [0, 0, 0, 0]);
+        let image = |buf: &[u8], channels, width| {
+            let rgba = into_rgba(buf.to_vec(), channels, width, 1).unwrap();
+            let image = Straight::new(rgba, width, 1).finish(&Colours::default());
+            image.unwrap().pixels
+        };
+        let rgb = image(&[10, 20, 30, 40, 50, 60], 3, 2);
+        assert_eq!(rgb, [10, 20, 30, 255, 40, 50, 60, 255]);
+        assert_eq!(
+            image(&[200, 128, 7, 255], 2, 2),
+            [100, 100, 100, 128, 7, 7, 7, 255]
+        );
+        assert_eq!(image(&[9], 1, 1), [9, 9, 9, 255]);
+        assert_eq!(image(&[255, 0, 100, 0], 4, 1), [0, 0, 0, 0]);
         assert!(matches!(
-            into_premultiplied_rgba(vec![1, 2], 3, 1, 1),
+            into_rgba(vec![1, 2], 3, 1, 1),
             Err(Error::Decode(_))
         ));
+    }
+
+    /// Three frames: red; green at (1, 0) that goes away again; half blue.
+    #[test]
+    fn animated_png_frames_are_put_together() {
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, 2, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_animated(3, 2).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        writer.set_frame_delay(1, 0).unwrap();
+        writer
+            .write_image_data(&[255, 0, 0, 255].repeat(2))
+            .unwrap();
+        writer.set_frame_dimension(1, 1).unwrap();
+        writer.set_frame_position(1, 0).unwrap();
+        writer.set_dispose_op(png::DisposeOp::Previous).unwrap();
+        writer.write_image_data(&[0, 255, 0, 255]).unwrap();
+        writer.set_dispose_op(png::DisposeOp::None).unwrap();
+        writer.set_blend_op(png::BlendOp::Over).unwrap();
+        writer.set_frame_delay(1, 2).unwrap();
+        writer.write_image_data(&[0, 0, 255, 128]).unwrap();
+        writer.finish().unwrap();
+
+        let image = decode_png(&file).unwrap();
+        assert_eq!(image.pixels, [255, 0, 0, 255].repeat(2));
+        let animation = image.animation.expect("plays");
+        assert_eq!(animation.frame_count(), 3);
+        let start = std::time::Instant::now();
+        let at = |ms| animation.frame_pixels_at(start + Duration::from_millis(ms))[4..].to_vec();
+        assert_eq!(at(0), [255, 0, 0, 255]);
+        // (No denominator means hundredths; 10 ms is taken for 100.)
+        assert_eq!(at(150), [0, 255, 0, 255]);
+        assert_eq!(at(250), [127, 0, 128, 255]);
+        assert_eq!(at(750), [255, 0, 0, 255], "again");
+        assert_eq!(at(5000), [127, 0, 128, 255], "twice is all");
+    }
+
+    #[test]
+    fn damaged_files_are_shown_as_far_as_they_go() {
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, 64, 64);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_compression(png::Compression::NoCompression);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[200; 64 * 64 * 3]).unwrap();
+        writer.finish().unwrap();
+        assert!(!decode_png(&file).unwrap().partial);
+        let image = decode_png(&file[..file.len() / 2]).unwrap();
+        assert!(image.partial);
+        assert_eq!((image.width, image.height), (64, 64));
+        assert_eq!(image.pixels[..4], [200, 200, 200, 255]);
+        assert_eq!(image.pixels[64 * 63 * 4..][..4], [0; 4]);
     }
 
     #[test]

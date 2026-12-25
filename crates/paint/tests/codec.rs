@@ -133,7 +133,8 @@ fn gif(screen: (u16, u16), frame: (u16, u16, u16, u16), indices: &[u8]) -> Vec<u
 /// broken one.
 #[test]
 fn gif_without_colors_is_transparent() {
-    let pixel = b"GIF89a\x01\0\x01\0\0\0\0!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+    let pixel =
+        b"GIF89a\x01\0\x01\0\0\0\0!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
     let image = decode(pixel).unwrap();
     assert_eq!((image.width, image.height), (1, 1));
     assert_eq!(image.pixels, [0; 4]);
@@ -489,7 +490,9 @@ fn corrupted_data_is_a_decode_error() {
     assert_decode_error(b"", "empty");
     assert_decode_error(b"definitely not an image", "garbage");
     let good_png = png(4, 4, png::ColorType::Rgba, png::BitDepth::Eight, &[7; 64]);
-    assert_decode_error(&good_png[..good_png.len() / 2], "truncated PNG");
+    // (A readable header is enough: the rest shows as far as it goes.)
+    let cut = decode(&good_png[..good_png.len() / 2]).expect("a truncated PNG");
+    assert!(cut.partial && (cut.width, cut.height) == (4, 4));
     let mut bad_crc = good_png.clone();
     bad_crc[20] ^= 0xFF; // inside IHDR
     assert_decode_error(&bad_crc, "PNG with corrupt header");

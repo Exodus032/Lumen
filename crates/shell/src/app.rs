@@ -6307,6 +6307,7 @@ mod tests {
             natural_size: true,
             animation: Some(Arc::new(animation)),
             origin_clean: true,
+            partial: false,
         })
     }
 

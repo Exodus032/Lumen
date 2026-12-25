@@ -16,7 +16,7 @@ pub const MAX_ANIMATION_BYTES: usize = 16 * 1024 * 1024;
 /// `type()` of `image-set()` choose by it. (What arrives is recognized by its
 /// content.)
 pub fn type_supported(mime: &str) -> bool {
-    const TYPES: [&str; 8] = [
+    const TYPES: [&str; 13] = [
         "image/png",
         "image/apng",
         "image/jpeg",
@@ -25,6 +25,11 @@ pub fn type_supported(mime: &str) -> bool {
         "image/gif",
         "image/webp",
         "image/avif",
+        "image/svg+xml",
+        "image/bmp",
+        "image/x-icon",
+        "image/vnd.microsoft.icon",
+        "image/x-png",
     ];
     let essence = mime.split(';').next().unwrap_or("").trim();
     TYPES.iter().any(|t| essence.eq_ignore_ascii_case(t))
@@ -55,6 +60,9 @@ pub struct DecodedImage {
     /// CORS or local to the document. Decoders say `true`; whoever fetched
     /// the bytes knows better.
     pub origin_clean: bool,
+    /// The file ended early or is damaged: it is shown as far as it goes,
+    /// but `createImageBitmap` refuses it.
+    pub partial: bool,
 }
 
 impl DecodedImage {
@@ -68,6 +76,7 @@ impl DecodedImage {
             natural_size: true,
             animation: None,
             origin_clean: true,
+            partial: false,
         }
     }
 

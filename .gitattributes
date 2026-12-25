@@ -5,3 +5,5 @@
 *.obu binary
 *.avif binary
 *.z binary
+*.bmp binary
+*.vtt -text
