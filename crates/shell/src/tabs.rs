@@ -3467,6 +3467,18 @@ mod tests {
         h.mgr.close_tab(0, now);
         assert!(h.mgr.reopen_closed(now));
         assert_eq!(given(&h, 0), a);
+        // Its page died: the next one gets the same.
+        page_event(&mut h, 0, EngineEvent::Exited);
+        assert!(!h.mgr.tabs()[0].is_live());
+        assert_eq!(given(&h, 0), a);
+        // "Clear browsing data" reaches open and closed tabs.
+        let storages = h.mgr.session_storages();
+        for storage in &storages {
+            storage.write("https://a.test", |area| area.set("k", "v").unwrap());
+        }
+        h.mgr.close_tab(0, now);
+        h.mgr.clear_session_storage();
+        assert!(storages.iter().all(SessionStorage::is_empty));
     }
 
     #[test]
