@@ -333,6 +333,7 @@ function loadChunk(name) {
   for (const k of Object.keys(exports)) {
     const C = exports[k], proto = typeof C === 'function' && /^[A-Z]/.test(k) ? C.prototype : null;
     if (!proto) continue;
+    if (name !== 'util') { loadChunk('util'); I.fixShape(k, C); }
     W.fixInterface(C, true);
     W.fixInterface(proto, false);
     if (!Object.prototype.hasOwnProperty.call(proto, Symbol.toStringTag)) tag(C, C.name);

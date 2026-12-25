@@ -17,7 +17,7 @@ const need = (args, n, on, member) => {
 };
 
 class XMLDocument extends I.Document {
-  constructor() { throw new TypeError("Failed to construct 'XMLDocument': Illegal constructor"); }
+  constructor() { illegal(); }
 }
 tag(XMLDocument, 'XMLDocument');
 Object.defineProperty(XMLDocument, 'length', { value: 0 });
@@ -89,7 +89,7 @@ I.xmlDeclaration = (doc, key) => {
 
 // --- XPath ------------------------------------------------------------------
 class XPathResult {
-  constructor() { throw new TypeError("Failed to construct 'XPathResult': Illegal constructor"); }
+  constructor() { illegal(); }
   // (An iterator is dead after any change to the document: ids stay valid.)
   iterateNext() {
     const s = this[KEY];
@@ -121,7 +121,7 @@ getters(XPathResult.prototype, Object.fromEntries([
   typed('snapshotLength', [6, 7], 'a snapshot'),
 ]));
 class XPathExpression {
-  constructor() { throw new TypeError("Failed to construct 'XPathExpression': Illegal constructor"); }
+  constructor() { illegal(); }
   evaluate(contextNode, type = 0, inResult = null) {
     need(arguments, 1, 'XPathExpression', 'evaluate');
     return evaluate(this[KEY], contextNode, type, 'XPathExpression', 1);
@@ -1027,6 +1027,9 @@ class DeviceMotionEvent extends Event {
     this[KEY] = { acceleration: acceleration(o.acceleration), accelerationIncludingGravity: acceleration(o.accelerationIncludingGravity), rotationRate: rotationRate(o.rotationRate), interval: Number(o.interval) || 0 };
   }
 }
+// (There are no sensors: nothing to ask the user for.)
+const askForSensors = C => { C.requestPermission = { requestPermission() { return Promise.resolve('granted'); } }.requestPermission; };
+askForSensors(DeviceMotionEvent);
 getters(DeviceMotionEvent.prototype, Object.fromEntries(['acceleration', 'accelerationIncludingGravity', 'rotationRate', 'interval'].map(k => [k, function () { return this[KEY][k]; }])));
 class DeviceOrientationEvent extends Event {
   constructor(type, init) {
@@ -1037,6 +1040,7 @@ class DeviceOrientationEvent extends Event {
     for (const k of ['alpha', 'beta', 'gamma']) this[KEY][k] = o[k] == null ? null : Number(o[k]);
   }
 }
+askForSensors(DeviceOrientationEvent);
 getters(DeviceOrientationEvent.prototype, Object.fromEntries(['alpha', 'beta', 'gamma', 'absolute'].map(k => [k, function () { return this[KEY][k]; }])));
 
 // --- data transfer items ----------------------------------------------------
@@ -1209,6 +1213,7 @@ class ViewTransition {
 getters(ViewTransition.prototype, Object.fromEntries(['ready', 'finished', 'updateCallbackDone'].map(k => [k, function () { return this[KEY][k].promise; }])));
 getters(ViewTransition.prototype, { types() { return this[KEY].types; } });
 let current = null;
+I.activeTransition = () => current;
 I.startViewTransition = (doc, options) => {
   const on = "Failed to execute 'startViewTransition' on 'Document': ";
   if (options != null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError(`${on}parameter 1 is not of type 'Function'.`);

@@ -4,7 +4,7 @@
 const { I, N } = this;
 I.loadChunk('dom');
 I.loadChunk('canvas');
-const { domErr, defineProps, getters, nid } = I;
+const { domErr, defineProps, getters, nid, illegal } = I;
 const C = I.GL || (I.GL = N.webgl());
 const CV = I.CV || (I.CV = N.canvas());
 const KEY = I.KEY;
@@ -167,7 +167,7 @@ function ref(ctx, o, kind, method, at) {
 const orNull = (ctx, o, kind, method, at) => (o === null || o === undefined ? 0 : ref(ctx, o, kind, method, at));
 
 const iface = name => {
-  const f = { [name]: function () { throw new TypeError(new.target ? `Failed to construct '${name}': Illegal constructor` : 'Illegal constructor'); } }[name];
+  const f = { [name]: function () { illegal(); } }[name];
   return f;
 };
 const WebGLRenderingContext = iface('WebGLRenderingContext');

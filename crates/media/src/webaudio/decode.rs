@@ -138,6 +138,18 @@ fn decode_file(
     Ok(out)
 }
 
+/// The decoder's delay an OpusHead states. (Windows' decoder cuts it itself,
+/// the one for surround does not.)
+fn pre_skip(codec: &Codec) -> usize {
+    match codec {
+        Codec::Opus { codec_private, .. } => match codec_private.get(10..12) {
+            Some(&[a, b]) => u16::from_le_bytes([a, b]) as usize,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
 /// WebM with an Opus or Vorbis audio track; `None` when the bytes are not
 /// such a file (the caller tries Media Foundation).
 fn decode_webm(bytes: &[u8], target_rate: f64) -> Option<Result<Vec<Vec<f32>>, String>> {
@@ -175,11 +187,9 @@ fn decode_webm(bytes: &[u8], target_rate: f64) -> Option<Result<Vec<Vec<f32>>, S
                 pcm.push(&decode_packet(&mut decoder, &frame.data)?);
             }
         }
-        // The pre-skip of the OpusHead in front of the first sample.
-        if let Codec::Opus { codec_private, .. } = &codec
-            && let Some(&[a, b]) = codec_private.get(10..12)
-        {
-            let skip = u16::from_le_bytes([a, b]) as usize;
+        // The pre-skip in front of the first sample.
+        if matches!(decoder, AudioDecoder::OpusSurround(..)) {
+            let skip = pre_skip(&codec);
             for channel in &mut pcm.channels {
                 channel.drain(..skip.min(channel.len()));
             }
@@ -215,12 +225,19 @@ fn decode_mp4(bytes: &[u8], target_rate: f64) -> Option<Result<Vec<Vec<f32>>, St
             data.map_or(Ok(()), &mut feed)
         })
     };
+    // What the decoder keeps to itself.
+    let kept = match decoder {
+        AudioDecoder::Opus(_) => pre_skip(track.codec.as_ref()?),
+        _ => 0,
+    };
     let finish = || {
         fed?;
         flush(&mut decoder, &mut pcm)?;
+        let frames = |seconds: f64| ((seconds * pcm.rate).round() as usize).saturating_sub(kept);
+        let (start, end) = (frames(start), frames(seconds));
         for channel in &mut pcm.channels {
-            channel.truncate((seconds * pcm.rate).round() as usize);
-            channel.drain(..((start * pcm.rate).round() as usize).min(channel.len()));
+            channel.truncate(end);
+            channel.drain(..start.min(channel.len()));
         }
         Ok(pcm.at_rate(target_rate))
     };

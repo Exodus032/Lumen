@@ -4,7 +4,7 @@
 const { I, N } = this;
 I.loadChunk('dom');
 const G = globalThis;
-const { ID, KEY, domErr, defineProps, getters, illegal, nid } = I;
+const { ID, KEY, domErr, defineProps, getters, nid, illegal } = I;
 const C = I.CV || (I.CV = N.canvas());
 const TAU = Math.PI * 2;
 const STATES = new WeakMap();
@@ -176,22 +176,19 @@ const negative = (what, name, r) => { throw domErr('IndexSizeError', `${what}The
 // The members `CanvasPath` gives contexts and `Path2D`: `at(this)` is the path
 // to add to, null when the transform leaves no space for one.
 const pathMembers = (iface, at) => ({
-  moveTo(x, y) { if (arguments.length < 2) count(arguments.length, 2, execute('moveTo', iface(this))); x = +x; y = +y; const p = at(this); if (p && finite(x, y)) pMove(p, x, y); },
-  lineTo(x, y) { if (arguments.length < 2) count(arguments.length, 2, execute('lineTo', iface(this))); x = +x; y = +y; const p = at(this); if (p && finite(x, y)) pLineTo(p, x, y); },
+  moveTo(x, y) { x = +x; y = +y; const p = at(this); if (p && finite(x, y)) pMove(p, x, y); },
+  lineTo(x, y) { x = +x; y = +y; const p = at(this); if (p && finite(x, y)) pLineTo(p, x, y); },
   quadraticCurveTo(cpx, cpy, x, y) {
-    if (arguments.length < 4) count(arguments.length, 4, execute('quadraticCurveTo', iface(this)));
     cpx = +cpx; cpy = +cpy; x = +x; y = +y;
     const p = at(this);
     if (p && finite(cpx, cpy, x, y)) pQuad(p, cpx, cpy, x, y);
   },
   bezierCurveTo(c1x, c1y, c2x, c2y, x, y) {
-    if (arguments.length < 6) count(arguments.length, 6, execute('bezierCurveTo', iface(this)));
     c1x = +c1x; c1y = +c1y; c2x = +c2x; c2y = +c2y; x = +x; y = +y;
     const p = at(this);
     if (p && finite(c1x, c1y, c2x, c2y, x, y)) { pEnsure(p, c1x, c1y); pCubic(p, c1x, c1y, c2x, c2y, x, y); }
   },
   arc(x, y, r, start, end, ccw = false) {
-    if (arguments.length < 5) count(arguments.length, 5, execute('arc', iface(this)));
     x = +x; y = +y; r = +r; start = +start; end = +end;
     const p = at(this);
     if (!finite(x, y, r, start, end)) return;
@@ -199,7 +196,6 @@ const pathMembers = (iface, at) => ({
     if (p) pathEllipse(p, x, y, r, r, 0, start, end, !!ccw);
   },
   arcTo(x1, y1, x2, y2, r) {
-    if (arguments.length < 5) count(arguments.length, 5, execute('arcTo', iface(this)));
     x1 = +x1; y1 = +y1; x2 = +x2; y2 = +y2; r = +r;
     const p = at(this);
     if (!finite(x1, y1, x2, y2, r)) return;
@@ -207,7 +203,6 @@ const pathMembers = (iface, at) => ({
     if (p) pathArcTo(p, x1, y1, x2, y2, r);
   },
   ellipse(x, y, rx, ry, rot, start, end, ccw = false) {
-    if (arguments.length < 7) count(arguments.length, 7, execute('ellipse', iface(this)));
     x = +x; y = +y; rx = +rx; ry = +ry; rot = +rot; start = +start; end = +end;
     const p = at(this);
     if (!finite(x, y, rx, ry, rot, start + end)) return;
@@ -215,10 +210,9 @@ const pathMembers = (iface, at) => ({
     if (ry < 0) negative(execute('ellipse', iface(this)), 'minor-axis radius', ry);
     if (p) pathEllipse(p, x, y, rx, ry, rot, start, end, !!ccw);
   },
-  rect(x, y, w, h) { if (arguments.length < 4) count(arguments.length, 4, execute('rect', iface(this))); x = +x; y = +y; w = +w; h = +h; const p = at(this); if (p && finite(x, y, w, h)) pathRect(p, x, y, w, h); },
+  rect(x, y, w, h) { x = +x; y = +y; w = +w; h = +h; const p = at(this); if (p && finite(x, y, w, h)) pathRect(p, x, y, w, h); },
   roundRect(x, y, w, h, radii = 0) {
     const what = execute('roundRect', iface(this));
-    if (arguments.length < 4) count(arguments.length, 4, what);
     x = +x; y = +y; w = +w; h = +h;
     const p = at(this) || newPath();
     if (finite(x, y, w, h)) pathRoundRect(p, x, y, w, h, radii, what);
@@ -470,7 +464,6 @@ class CanvasGradient {
   constructor() { illegal(); }
   addColorStop(offset, color) {
     const what = execute('addColorStop', 'CanvasGradient');
-    if (arguments.length < 2) count(arguments.length, 2, what);
     const off = +offset;
     if (!finite(off, 0)) throw new TypeError(what + 'The provided double value is non-finite.');
     if (off < 0 || off > 1) throw domErr('IndexSizeError', `${what}The provided value (${off}) is outside the range (0.0, 1.0).`);
@@ -512,7 +505,6 @@ const MAX_BYTES = 0x7fffffff;
 class ImageData {
   constructor(a, b, c = undefined, d = undefined) {
     const what = "Failed to construct 'ImageData': ";
-    if (arguments.length < 2) count(arguments.length, 2, what);
     const zero = side => domErr('IndexSizeError', `${what}The source ${side} is zero or not a number.`);
     const floats = !!G.Float16Array && a instanceof G.Float16Array;
     if (!floats && !(a instanceof Uint8ClampedArray)) {
@@ -880,7 +872,6 @@ class ImageBitmapRenderingContext {
   get canvas() { return own(this).canvas; }
   transferFromImageBitmap(bitmap) {
     const k = own(this), what = execute('transferFromImageBitmap', 'ImageBitmapRenderingContext');
-    if (arguments.length < 1) count(arguments.length, 1, what);
     if (bitmap !== null && bitmap !== undefined && !(bitmap instanceof ImageBitmap)) throw new TypeError(what + "parameter 1 is not of type 'ImageBitmap'.");
     if (bitmap && bitmap[KEY].closed) throw domErr('InvalidStateError', what + 'The input ImageBitmap has been detached');
     flushAll();
@@ -925,7 +916,6 @@ const handlers = (C, types) => getters(C.prototype, Object.fromEntries(types.map
 class OffscreenCanvas extends I.EventTarget {
   constructor(width, height) {
     const what = "Failed to construct 'OffscreenCanvas': ";
-    if (arguments.length < 2) count(arguments.length, 2, what);
     super();
     Object.defineProperty(this, KEY, { value: { w: enforceSize(width, what), h: enforceSize(height, what), handle: 0, alpha: true, ctx: null, owned: false, element: null, neutralized: false }, configurable: true });
   }
@@ -945,7 +935,6 @@ class OffscreenCanvas extends I.EventTarget {
   }
   getContext(type, opts) {
     const s = this[KEY], what = execute('getContext', 'OffscreenCanvas');
-    if (arguments.length < 1) count(arguments.length, 1, what);
     const t = String(type);
     if (!['2d', 'webgl', 'webgl2', 'bitmaprenderer', 'webgpu'].includes(t)) throw new TypeError(`${what}The provided value '${t}' is not a valid enum value of type OffscreenRenderingContextType.`);
     if (s.neutralized) throw domErr('InvalidStateError', what + 'OffscreenCanvas object is detached');
@@ -1136,7 +1125,7 @@ function whenLoaded(img) {
 
 // --- CanvasRenderingContext2D and OffscreenCanvasRenderingContext2D -----------
 class CanvasRenderingContext2D {
-  constructor() { illegal('CanvasRenderingContext2D'); }
+  constructor() { illegal(); }
 }
 class OffscreenCanvasRenderingContext2D {
   constructor() { illegal('OffscreenCanvasRenderingContext2D'); }
@@ -1193,12 +1182,11 @@ const METHODS = {
     }
     resetFields(k);
   },
-  scale(x, y) { const { s } = own(this); if (arguments.length < 2) count(arguments.length, 2, execute('scale', nameOf(own(this)))); x = +x; y = +y; if (finite(x, y)) s.m = mul(s.m, [x, 0, 0, y, 0, 0]); },
-  rotate(angle) { const { s } = own(this); if (arguments.length < 1) count(arguments.length, 1, execute('rotate', nameOf(own(this)))); angle = +angle; if (!finite(angle, 0)) return; const c = Math.cos(angle), n = Math.sin(angle); s.m = mul(s.m, [c, n, -n, c, 0, 0]); },
-  translate(x, y) { const { s } = own(this); if (arguments.length < 2) count(arguments.length, 2, execute('translate', nameOf(own(this)))); x = +x; y = +y; if (finite(x, y)) s.m = mul(s.m, [1, 0, 0, 1, x, y]); },
+  scale(x, y) { const { s } = own(this); x = +x; y = +y; if (finite(x, y)) s.m = mul(s.m, [x, 0, 0, y, 0, 0]); },
+  rotate(angle) { const { s } = own(this); angle = +angle; if (!finite(angle, 0)) return; const c = Math.cos(angle), n = Math.sin(angle); s.m = mul(s.m, [c, n, -n, c, 0, 0]); },
+  translate(x, y) { const { s } = own(this); x = +x; y = +y; if (finite(x, y)) s.m = mul(s.m, [1, 0, 0, 1, x, y]); },
   transform(a, b, c, d, e, f) {
     const { s } = own(this);
-    if (arguments.length < 6) count(arguments.length, 6, execute('transform', nameOf(own(this))));
     const m = [+a, +b, +c, +d, +e, +f];
     if (finite(...m)) s.m = mul(s.m, m);
   },
@@ -1221,7 +1209,6 @@ const METHODS = {
   },
   createPattern(image, repetition) {
     const k = own(this), what = execute('createPattern', nameOf(k));
-    if (arguments.length < 2) count(arguments.length, 2, what);
     if (!isImage(image)) throw new TypeError(what + SOURCES);
     const rep = repetition === null ? '' : String(repetition);
     const code = rep === '' ? 0 : ['repeat', 'repeat-x', 'repeat-y', 'no-repeat'].indexOf(rep);
@@ -1270,7 +1257,6 @@ const METHODS = {
   strokeText(text, x, y) { opText(own(this), 'strokeText', arguments); },
   measureText(text) {
     const k = own(this);
-    if (arguments.length < 1) count(arguments.length, 1, execute('measureText', nameOf(k)));
     const t = Object.create(TextMetrics.prototype);
     Object.defineProperty(t, KEY, { value: measure(k, String(text)), configurable: true });
     return t;
@@ -1278,7 +1264,6 @@ const METHODS = {
   drawImage(image, x, y) { recordDrawImage(own(this), arguments); },
   createImageData(a, b = undefined, settings = undefined) {
     const k = own(this), what = execute('createImageData', nameOf(k));
-    if (arguments.length < 1) count(arguments.length, 1, what);
     if (arguments.length === 1) {
       if (!(a instanceof ImageData)) throw new TypeError(what + "parameter 1 is not of type 'ImageData'.");
       const i = a[KEY];
@@ -1291,7 +1276,6 @@ const METHODS = {
   },
   getImageData(sx, sy, sw, sh, settings = undefined) {
     const k = own(this), what = execute('getImageData', nameOf(k));
-    if (arguments.length < 4) count(arguments.length, 4, what);
     let x = enforce(sx, what), y = enforce(sy, what), w = enforce(sw, what), h = enforce(sh, what);
     const [space, format] = imageSettings(settings, what), kind = pixelKind(space, format);
     flushAll();
@@ -1333,7 +1317,6 @@ const METHODS = {
   getLineDash() { return own(this).s.dash.slice(); },
   setLineDash(segments) {
     const k = own(this), what = execute('setLineDash', nameOf(k));
-    if (arguments.length < 1) count(arguments.length, 1, what);
     if (!isObject(segments) || typeof segments[Symbol.iterator] !== 'function') throw new TypeError(what + 'The provided value cannot be converted to a sequence.');
     const dash = Array.from(segments, Number);
     if (dash.some(v => !(v >= 0 && v < Infinity))) return;
@@ -1454,7 +1437,6 @@ class Path2D {
   }
   addPath(path, transform = undefined) {
     const what = execute('addPath', 'Path2D');
-    if (arguments.length < 1) count(arguments.length, 1, what);
     pathOf(path, what);
     const m = matrixFrom(transform, what);
     if (finite(...m)) transformPath(this[KEY], path[KEY], m, path[KEY].segs.slice());
@@ -1614,7 +1596,6 @@ I.mediaAttr = (id, name) => ((name === 'width' || name === 'height') && N.name(i
 const { createImageBitmap } = {
   createImageBitmap(source, ...rest) {
     return new Promise(resolve => {
-      if (arguments.length < 1) count(arguments.length, 1, BITMAP);
       if (rest.length > 1 && rest.length < 4) throw new TypeError(BITMAP + 'Overload resolution failed.');
       const crop = rest.length > 1 ? rest.slice(0, 4).map(v => enforce(v, BITMAP)) : null;
       resolve(makeImageBitmapFrom(source, crop, crop ? rest[4] : rest[0]));

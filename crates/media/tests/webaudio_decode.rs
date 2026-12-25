@@ -73,6 +73,11 @@ fn webm_opus_decodes() {
     let (peak, freq) = tone(&out.channels[0], 48_000.0);
     assert!((0.1..0.16).contains(&peak), "peak {peak}");
     assert!((freq - 440.0).abs() < 15.0, "frequency {freq}");
+    // The wave is where it belongs.
+    for (i, &heard) in out.channels[0].iter().enumerate().skip(4_000).take(4_000) {
+        let wave = 0.125 * (std::f64::consts::TAU * 440.0 * i as f64 / 48_000.0).sin();
+        assert!((heard as f64 - wave).abs() < 0.02, "{i}: {heard} {wave}");
+    }
 }
 
 #[test]

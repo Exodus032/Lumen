@@ -1928,6 +1928,7 @@ pub(crate) fn fetch_module(
                 cache: lumen_common::net::CacheMode::Default,
                 redirect: Redirect::Follow,
                 integrity: String::new(),
+                referrer_policy: None,
             };
             let plan = net::plan(&shared.client, &shared.url, request)?;
             let response = net::execute(&*shared.services.fetcher, &plan)?;
@@ -2140,6 +2141,12 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
         "fixInterface",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, object: Value<'js>, is_ctor: bool| {
             crate::realm::fix_interface(&ctx, &object, is_ctor, false)
+        })?,
+    )?;
+    n.set(
+        "member",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, func: Value<'js>, home: Value<'js>, promise: bool| {
+            crate::realm::mark_member(&ctx, &func, &home, promise)
         })?,
     )?;
     def!("now", |sh| crate::shared::coarse_ms(

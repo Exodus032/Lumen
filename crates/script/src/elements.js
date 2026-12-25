@@ -60,6 +60,7 @@ const MEMBERS = {
   HTMLEmbedElement: 'align name',
   HTMLFormElement: 'relList=rel:t autocomplete:e',
   HTMLFrameElement: 'name scrolling src:u frameBorder longDesc:u noResize:b marginHeight:n marginWidth:n',
+  HTMLFontElement: 'color:n face size',
   HTMLFrameSetElement: 'cols rows',
   HTMLHRElement: 'align color noShade:b size width',
   HTMLHeadingElement: 'align',
@@ -155,6 +156,7 @@ const EXTRA = {};
 I.moreMembers = (name, proto) => {
   if (MEMBERS[name]) reflect(proto, MEMBERS[name]);
   if (EXTRA[name]) EXTRA[name](proto);
+  if (HTML_CLASSES[name]) { I.loadChunk('util'); I.fixShape(name, HTML_CLASSES[name]); I.fixInterface(HTML_CLASSES[name]); }
 };
 
 // --- tables -----------------------------------------------------------------
@@ -310,6 +312,32 @@ EXTRA.HTMLProgressElement = p => {
 };
 
 // --- others -----------------------------------------------------------------
+// Handlers of the window that are attributes of `<body>` and `<frameset>`.
+const windowHandlers = p => getters(p, Object.fromEntries('afterprint beforeprint beforeunload blur error focus hashchange languagechange load message messageerror offline online pagehide pageshow popstate rejectionhandled resize scroll storage unhandledrejection unload gamepadconnected gamepaddisconnected'.split(' ').map(type => ['on' + type, [
+  function () { return this.ownerDocument === document ? I.getHandler(G, type) : null; },
+  function (f) { if (this.ownerDocument === document) I.setHandler(G, type, f); },
+]])));
+EXTRA.HTMLBodyElement = EXTRA.HTMLFrameSetElement = windowHandlers;
+// A marquee does not move in this browser, as where motion is unwanted:
+// `start()` and `stop()` have nothing to show.
+EXTRA.HTMLMarqueeElement = p => {
+  const amount = (a, k, d) => [function () { const v = parseUnsigned(attrOf(this, a)); return isNaN(v) ? d : v; }, function (v) { v = Math.trunc(+v) >>> 0; setAttr(nid(this), a, String(v > 0x7fffffff ? d : v)); }];
+  getters(p, {
+    scrollAmount: amount('scrollamount', 'scrollAmount', 6), scrollDelay: amount('scrolldelay', 'scrollDelay', 85),
+    loop: [function () { const v = parseInteger(attrOf(this, 'loop')); return v > 0 ? v : -1; }, function (v) {
+      v |= 0;
+      if (v <= 0 && v !== -1) throw domErr('IndexSizeError', setterError('HTMLMarqueeElement', 'loop', `The provided value (${v}) is neither positive nor -1.`));
+      setAttr(nid(this), 'loop', String(v));
+    }],
+  });
+  defineProps(p, { start() {}, stop() {} });
+};
+// (Of their own because Trusted Types guard them.)
+EXTRA.HTMLScriptElement = p => {
+  const set = function (v) { const id = nid(this); I.replaceChildrenWith(id, () => N.setText(id, v === null || v === undefined ? '' : String(v))); };
+  getters(p, { textContent: [function () { return N.text(nid(this)); }, set], innerText: [function () { return N.text(nid(this)); }, set] });
+};
+EXTRA.HTMLObjectElement = p => { I.frameMembers(p); defineProps(p, I.svgDocument); };
 EXTRA.HTMLDataListElement = p => getters(p, { options() { const id = nid(this); return memo(this, 'options', () => liveElements(() => N.byTag(id, 'option'))); } });
 EXTRA.HTMLMediaElement = p => {
   constants(G.HTMLMediaElement, 'NETWORK_', 'EMPTY IDLE LOADING NO_SOURCE');
@@ -373,6 +401,7 @@ getters(HTMLElement.prototype, {
   spellcheck: [function () { return inherited(this, 'spellcheck', v => (v === 'false' ? false : v === 'true' || v === '' ? true : undefined), true); }, function (v) { setAttr(nid(this), 'spellcheck', String(!!v)); }],
   translate: [function () { return inherited(this, 'translate', v => (v === 'no' ? false : v === 'yes' || v === '' ? true : undefined), true); }, function (v) { setAttr(nid(this), 'translate', v ? 'yes' : 'no'); }],
   autocapitalize: [function () { const v = attrOf(this, 'autocapitalize'); return v === null || v === '' ? '' : CAPITALIZE(v.toLowerCase()); }, function (v) { setAttr(nid(this), 'autocapitalize', v); }],
+  writingSuggestions: [function () { return String(inherited(this, 'writingsuggestions', v => v !== 'false', true)); }, function (v) { setAttr(nid(this), 'writingsuggestions', v); }],
   autocorrect: [function () { return stateOf(nid(this), 'autocorrect') !== 'off'; }, function (v) { setAttr(nid(this), 'autocorrect', v ? 'on' : 'off'); }],
   popover: [function () { const v = attrOf(this, 'popover'); if (v === null) return null; const l = v.toLowerCase(); return l === '' || l === 'auto' ? 'auto' : l === 'hint' ? 'hint' : 'manual'; }, function (v) { if (v === null || v === undefined) removeAttr(nid(this), 'popover'); else setAttr(nid(this), 'popover', v); }],
   contentEditable: [function () {
@@ -427,7 +456,7 @@ getters(I.Element.prototype, { part: [function () { return memo(this, 'tl part',
 // The members HTML shares with MathML elements (SVG has its own).
 {
   const D = Object.getOwnPropertyDescriptors(HTMLElement.prototype), M = G.MathMLElement.prototype;
-  for (const k of ['style', 'dataset', 'tabIndex', 'autofocus', 'nonce']) Object.defineProperty(M, k, D[k]);
+  for (const k of ['style', 'dataset', 'tabIndex', 'autofocus', 'nonce', 'attributeStyleMap']) Object.defineProperty(M, k, D[k]);
   for (const k of ['focus', 'blur']) Object.defineProperty(M, k, D[k]);
 }
 
@@ -527,6 +556,7 @@ const typed = (u, member) => {
 };
 const number = (k, v) => { v = +v; if (!Number.isFinite(v)) throw new TypeError(`Failed to set the '${k}' property on 'SVGLength': The provided float value is non-finite.`); return Math.fround(v); };
 const short = v => +Math.fround(v).toPrecision(6);
+for (const C of [SVGLength, SVGPreserveAspectRatio, G.SVGSVGElement, G.SVGTextPathElement, G.SVGTextContentElement]) I.touched(C);
 getters(SVGLength.prototype, {
   unitType() { return UNITS.indexOf(partsOf(this[KEY])[1]) + 1; },
   value: [function () { const k = this[KEY]; return k.el ? lengthOf(k.el, k.name, initial(k.el, k.name)) : partsOf(k)[0] * unitSize(k, partsOf(k)[1]); },
@@ -598,7 +628,7 @@ const numeric = (name, initial) => function () { return I.svgNumber(this, name, 
 const enumeration = (name, list, initial) => function () { return I.svgEnum(this, name, list, initial); };
 const string = (name, fallback = '') => [function () { return attr(this, name) ?? fallback; }, function (v) { I.setAttr(nid(this), name, v); }];
 const flag = name => [function () { return attr(this, name) !== null; }, function (v) { if (v) I.setAttr(nid(this), name, ''); else I.removeAttr(nid(this), name); }];
-const add = (name, members) => getters(G[name].prototype, members);
+const add = (name, members) => { I.touched(G[name]); getters(G[name].prototype, members); };
 const ANCHOR = Object.getOwnPropertyDescriptors(G.HTMLAnchorElement.prototype);
 for (const k of ['download', 'ping', 'rel', 'relList', 'hreflang', 'type', 'referrerPolicy']) Object.defineProperty(G.SVGAElement.prototype, k, ANCHOR[k]);
 add('SVGAElement', { target() { return I.svgString(this, 'target'); }, ...href });
@@ -685,7 +715,7 @@ function meets(el, rect, whole) {
   return x0 < r[2] && x1 > r[0] && y0 < r[3] && y1 > r[1];
 }
 const hits = (svg, rect, reference, whole) => I.staticList([...(reference || svg).querySelectorAll(SHAPES)].filter(el => meets(el, rect, whole)));
-Object.defineProperty(G, 'SVGLengthList', { get() { const [C] = lengthClass(); defineProps(G, { SVGLengthList: C }); return C; }, configurable: true });
+Object.defineProperty(G, 'SVGLengthList', { get: function pending() { const [C] = lengthClass(); defineProps(G, { SVGLengthList: C }); I.fixInterface(C, true); return C; }, configurable: true });
 ({ SVGAnimatedLengthList, SVGAnimatedAngle, SVGAnimatedPreserveAspectRatio });
 }
 //# chunk internals
@@ -698,13 +728,13 @@ const { I, N } = this;
 const G = globalThis;
 I.loadChunk('wc');
 I.loadChunk('forms');
-const { ID, KEY, getters, defineProps, domErr, wrap, report } = I;
+const { ID, KEY, getters, defineProps, domErr, wrap, report, illegal } = I;
 const F = I.F;
 const on = member => `Failed to execute '${member}' on 'ElementInternals': `;
 const FLAGS = ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'];
 
 class CustomStateSet {
-  constructor() { throw new TypeError("Failed to construct 'CustomStateSet': Illegal constructor"); }
+  constructor() { illegal(); }
   has(value) { return this[KEY].set.has(String(value)); }
   add(value) { const k = this[KEY]; k.set.add(String(value)); k.changed(); return this; }
   delete(value) { const k = this[KEY], had = k.set.delete(String(value)); if (had) k.changed(); return had; }
@@ -737,7 +767,7 @@ const fire = (el, type) => {
 };
 const invalid = id => { const v = F.validity(id); return v[1] && v[0] !== 0; };
 class ElementInternals {
-  constructor() { throw new TypeError("Failed to construct 'ElementInternals': Illegal constructor"); }
+  constructor() { illegal(); }
   setFormValue(v, state) {
     I.needArgs(arguments.length, 1, 'setFormValue', 'ElementInternals');
     const k = associated(this, 'setFormValue');

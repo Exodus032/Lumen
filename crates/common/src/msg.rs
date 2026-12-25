@@ -92,6 +92,9 @@ pub struct SessionEntry {
     pub length: u32,
     /// The Navigation API's view of the list.
     pub nav: NavList,
+    /// The shell had given up the tab's document to save memory and loads it
+    /// again (`document.wasDiscarded`).
+    pub discarded: bool,
 }
 
 /// What the Navigation API knows of one session-history entry.
@@ -210,6 +213,7 @@ impl Default for SessionEntry {
             index: 0,
             length: 1,
             nav: NavList::default(),
+            discarded: false,
         }
     }
 }
@@ -228,6 +232,7 @@ impl SessionEntry {
             index,
             length: index + 1,
             nav: self.nav.clone(),
+            discarded: self.discarded,
         }
     }
 }
