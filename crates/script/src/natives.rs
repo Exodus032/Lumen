@@ -4407,7 +4407,10 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
     // Navigate the browsing context `target` names to `href` (null: only find
     // it): its number, 0 this one (the caller navigates), -1 not allowed, -2
     // there is none, -3 a frame that has none yet.
-    def!("openTarget", |sh, href: Option<String>, target: String| -> f64 {
+    def!("openTarget", |sh,
+                        href: Option<String>,
+                        target: String|
+     -> f64 {
         use lumen_common::script::Targeted;
         let url = match href.map(|href| sh.with_doc(|d| d.resolve_url(&href))) {
             Some(None) => return -1.0,
@@ -4432,7 +4435,10 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
     }));
     // `window.open` of a window script will know (null: empty): its browsing
     // context, 0 if it may not open.
-    def!("openPopup", |sh, href: Option<String>, name: String| -> f64 {
+    def!("openPopup", |sh,
+                       href: Option<String>,
+                       name: String|
+     -> f64 {
         let url = match href.map(|href| sh.with_doc(|d| d.resolve_url(&href))) {
             Some(None) => return 0.0,
             Some(url) => url,
@@ -5218,8 +5224,15 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     });
     // The window of the browsing context `id`, if it is one of this runtime or
     // script has got it before.
-    def!("windowOf", |sh, ctx: Ctx<'js>, id: u32| -> Result<Value<'js>> {
-        let known = || sh.realms.window(id).filter(|w| w.foreign || sh.realms.shared_of_context(id).is_some());
+    def!("windowOf", |sh,
+                      ctx: Ctx<'js>,
+                      id: u32|
+     -> Result<Value<'js>> {
+        let known = || {
+            sh.realms
+                .window(id)
+                .filter(|w| w.foreign || sh.realms.shared_of_context(id).is_some())
+        };
         let mut window = known();
         if window.as_ref().is_none_or(|w| w.foreign) {
             // (Its document may be of this origin without a realm yet.)
@@ -5234,14 +5247,21 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
         }
     });
     // `window` stands for the browsing context `id` of another origin.
-    def!("keepWindow", |sh, ctx: Ctx<'js>, id: u32, window: Object<'js>| {
-        sh.realms.forget_windows(|id, w| w.foreign && sh.host.borrow().context_closed(id));
-        sh.realms.set_window(id, crate::shared::Window {
-            object: Persistent::save(&ctx, window),
-            doc: sh.doc_id,
-            foreign: true,
-            initial: false,
-        });
+    def!("keepWindow", |sh,
+                        ctx: Ctx<'js>,
+                        id: u32,
+                        window: Object<'js>| {
+        sh.realms
+            .forget_windows(|id, w| w.foreign && sh.host.borrow().context_closed(id));
+        sh.realms.set_window(
+            id,
+            crate::shared::Window {
+                object: Persistent::save(&ctx, window),
+                doc: sh.doc_id,
+                foreign: true,
+                initial: false,
+            },
+        );
     });
     // --- browsing contexts, for the windows of other origins. What one does
     // is done for the document whose script called it.
@@ -5257,19 +5277,33 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
         });
         to.map_or(-1.0, f64::from)
     });
-    def!("contextClosed", |sh, id: u32| sh.host.borrow().context_closed(id));
+    def!("contextClosed", |sh, id: u32| sh
+        .host
+        .borrow()
+        .context_closed(id));
     def!("contextFrames", |sh, id: u32| -> Vec<u32> {
         let info = sh.host.borrow().context_info(id);
-        info.map_or_else(Vec::new, |i| i.frames.into_iter().map(|(id, _)| id).collect())
+        info.map_or_else(Vec::new, |i| {
+            i.frames.into_iter().map(|(id, _)| id).collect()
+        })
     });
     // Its frame called `name`; -1: none.
     def!("contextFrame", |sh, id: u32, name: String| -> f64 {
         let info = sh.host.borrow().context_info(id);
-        let frame = info.and_then(|i| i.frames.into_iter().find(|(_, n)| *n == name && !n.is_empty()));
+        let frame = info.and_then(|i| {
+            i.frames
+                .into_iter()
+                .find(|(_, n)| *n == name && !n.is_empty())
+        });
         frame.map_or(-1.0, |(id, _)| f64::from(id))
     });
     // Navigate it: 0 done, 1 not allowed, 2 no valid address.
-    def!("contextGo", |sh, ctx: Ctx<'js>, id: u32, href: String, replace: bool| -> u8 {
+    def!("contextGo", |sh,
+                       ctx: Ctx<'js>,
+                       id: u32,
+                       href: String,
+                       replace: bool|
+     -> u8 {
         let by = calling(&ctx, &sh);
         let Some(url) = by.with_doc(|d| d.resolve_url(&href)) else {
             return 2;
@@ -5281,7 +5315,11 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
         let done = by.host.borrow_mut().navigate_context(id, url, replace);
         u8::from(!done)
     });
-    def!("contextPost", |sh, ctx: Ctx<'js>, id: u32, json: String, target: String| {
+    def!("contextPost", |sh,
+                         ctx: Ctx<'js>,
+                         id: u32,
+                         json: String,
+                         target: String| {
         let by = calling(&ctx, &sh);
         let message = posted(&by, json);
         by.host.borrow_mut().post_to_context(id, message, &target);
@@ -5309,7 +5347,11 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     def!("callerOrigin", |sh, ctx: Ctx<'js>| calling(&ctx, &sh)
         .origin()
         .ascii_serialization());
-    def!("callerError", |sh, ctx: Ctx<'js>, name: String, message: String| -> Result<Value<'js>> {
+    def!("callerError", |sh,
+                         ctx: Ctx<'js>,
+                         name: String,
+                         message: String|
+     -> Result<Value<'js>> {
         let by = calling(&ctx, &sh).doc_id;
         let realm = sh.realms.linker(by).or_else(|| sh.realms.linker(sh.doc_id));
         let Some(realm) = realm else {
@@ -5320,8 +5362,14 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     });
     // `error` left the function `callback`: the window it was made in is told,
     // if that is another one (`false`: it is this one).
-    def!("reportIn", |sh, ctx: Ctx<'js>, callback: Value<'js>, error: Value<'js>| -> Result<bool> {
-        let made_in = sh.realms.shared_for(crate::realm::of_function(&ctx, &callback));
+    def!("reportIn", |sh,
+                      ctx: Ctx<'js>,
+                      callback: Value<'js>,
+                      error: Value<'js>|
+     -> Result<bool> {
+        let made_in = sh
+            .realms
+            .shared_for(crate::realm::of_function(&ctx, &callback));
         let other = made_in.filter(|o| o.doc_id != sh.doc_id && !o.gone.get());
         let Some(realm) = other.and_then(|o| sh.realms.linker(o.doc_id)) else {
             return Ok(false);

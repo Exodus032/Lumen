@@ -2787,11 +2787,18 @@ mod tests {
         let mut h = harness();
         h.open("https://app.test/", OpenMode::Foreground);
         h.loaded();
-        h.window(0, Some("https://auth.test/login"), site("https://app.test/"));
+        h.window(
+            0,
+            Some("https://auth.test/login"),
+            site("https://app.test/"),
+        );
         h.loaded();
         assert_eq!(h.hosts(), ["app.test", "auth.test"]);
         assert_eq!(h.mgr.active_index(), 1, "the window opens in front");
-        assert!(!h.mgr.tabs()[1].can_go_back(), "no entry for its empty page");
+        assert!(
+            !h.mgr.tabs()[1].can_go_back(),
+            "no entry for its empty page"
+        );
         page_event(&mut h, 0, EngineEvent::FocusWindow);
         assert_eq!(h.mgr.active_index(), 0);
         page_event(&mut h, 1, EngineEvent::CloseWindow);
@@ -2799,7 +2806,11 @@ mod tests {
         // One that stays empty takes the entry of its first page.
         h.window(0, None, site("https://app.test/"));
         assert_eq!(h.mgr.tabs()[1].url().as_str(), "about:blank");
-        let goes = page_opens("https://b.test/", Disposition::CurrentTab, "https://app.test/");
+        let goes = page_opens(
+            "https://b.test/",
+            Disposition::CurrentTab,
+            "https://app.test/",
+        );
         page_event(&mut h, 1, goes);
         h.loaded();
         assert_eq!(h.mgr.tabs()[1].session.entries().len(), 1);
@@ -2813,7 +2824,10 @@ mod tests {
         h.open("https://a.test/", OpenMode::Foreground);
         h.loaded();
         h.mgr.send_input(key_down(Key::Character('x')));
-        for (from, to) in [("https://a.test/", "https://b.test/"), ("https://b.test/", "https://c.test/")] {
+        for (from, to) in [
+            ("https://a.test/", "https://b.test/"),
+            ("https://b.test/", "https://c.test/"),
+        ] {
             page_event(&mut h, 0, page_opens(to, Disposition::CurrentTab, from));
             h.loaded();
         }

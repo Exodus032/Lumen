@@ -34,8 +34,8 @@ use lumen_common::msg::{
 };
 use lumen_common::net::{Fetcher, Request, Response};
 use lumen_common::script::{
-    ContextInfo, ElementScroll, FrameInfo, PostedMessage, ScriptContext, ScriptHost,
-    ScriptService, ScrollAlignment, ViewportInfo,
+    ContextInfo, ElementScroll, FrameInfo, PostedMessage, ScriptContext, ScriptHost, ScriptService,
+    ScrollAlignment, ViewportInfo,
 };
 use lumen_common::style::{
     Color, ColorOrigin, ComputedStyle, MediaContext, PseudoElement, StyleEngine, StyleImport,

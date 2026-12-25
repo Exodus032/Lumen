@@ -57,7 +57,13 @@ impl OpenerPolicy {
     /// Whether a window that shows a document of `origin` with this policy
     /// (`initial`: the empty one it opened with) keeps those it is connected
     /// with when it goes to one of `next_origin` with the policy `next`.
-    fn keeps(self, origin: &Origin, next: OpenerPolicy, next_origin: &Origin, initial: bool) -> bool {
+    fn keeps(
+        self,
+        origin: &Origin,
+        next: OpenerPolicy,
+        next_origin: &Origin,
+        initial: bool,
+    ) -> bool {
         use OpenerPolicy::{AllowPopups, NoopenerAllowPopups, UnsafeNone};
         if initial {
             if next == NoopenerAllowPopups {
@@ -206,7 +212,14 @@ impl Place {
 
     /// Of a window `name` opened from here, with an engine on this thread for
     /// its empty document of `origin`.
-    pub fn of_window(&self, name: &str, out: Outbox, engine: Waker, host: HostLink, origin: Origin) -> Place {
+    pub fn of_window(
+        &self,
+        name: &str,
+        out: Outbox,
+        engine: Waker,
+        host: HostLink,
+        origin: Origin,
+    ) -> Place {
         let tab = Arc::new(Tab {
             out,
             length: AtomicU32::new(0),
@@ -331,7 +344,12 @@ impl Place {
     /// The tab goes to a document of `origin` with the policy `policy`: if
     /// that ends its connections, the place it has from now on. `initial`: it
     /// shows the empty document it opened with.
-    pub fn follow_policy(&self, policy: OpenerPolicy, origin: &Origin, initial: bool) -> Option<Place> {
+    pub fn follow_policy(
+        &self,
+        policy: OpenerPolicy,
+        origin: &Origin,
+        initial: bool,
+    ) -> Option<Place> {
         let mut nodes = self.group.lock();
         let at = nodes.iter().position(|n| n.id == self.id)?;
         let node = &mut nodes[at];
@@ -456,7 +474,12 @@ impl Place {
     pub fn order_frames(&self, ids: &[u32]) {
         let mut nodes = self.group.lock();
         let own = |n: &Node| ids.contains(&n.id);
-        if nodes.iter().filter(|n| own(n)).map(|n| n.id).eq(ids.iter().copied()) {
+        if nodes
+            .iter()
+            .filter(|n| own(n))
+            .map(|n| n.id)
+            .eq(ids.iter().copied())
+        {
             return;
         }
         let places: Vec<usize> = (0..nodes.len()).filter(|&i| own(&nodes[i])).collect();
@@ -501,7 +524,10 @@ impl Place {
     /// Whether script of this document may close the window `id`; the error
     /// is for the console.
     pub fn may_close(&self, id: u32, origin: &Origin, sandbox: Sandbox) -> Result<(), String> {
-        if self.may_navigate(id, None, origin, sandbox, false, true).is_err() {
+        if self
+            .may_navigate(id, None, origin, sandbox, false, true)
+            .is_err()
+        {
             return Err(String::new());
         }
         let nodes = self.group.lock();
@@ -550,7 +576,10 @@ impl Place {
             let foreign = |n: &Node| n.id != self.id && n.host != *host;
             n.id != self.id
                 && n.host == *host
-                && between.by_ref().take_while(|n| n.id != self.id).any(foreign)
+                && between
+                    .by_ref()
+                    .take_while(|n| n.id != self.id)
+                    .any(foreign)
                 && line(&nodes, n.id).any(|n| n.id == self.id)
         };
         nodes.iter().filter(inside).map(|n| n.id).collect()
@@ -850,7 +879,13 @@ mod tests {
         );
         let sandbox = Sandbox::parse;
         assert!(!may(&left, &top, sandbox("allow-scripts"), true, true));
-        assert!(may(&left, &top, sandbox("allow-top-navigation"), false, false));
+        assert!(may(
+            &left,
+            &top,
+            sandbox("allow-top-navigation"),
+            false,
+            false
+        ));
         let by_user = sandbox("allow-top-navigation-by-user-activation");
         assert!(!may(&left, &top, by_user, false, true) && may(&left, &top, by_user, true, true));
         assert!(!may(&left, &deep, sandbox("allow-same-origin"), true, true));
@@ -897,14 +932,23 @@ mod tests {
         let popup = window(&top, "p", "https://a.test/");
         let inner = window(&popup, "", "https://a.test/");
         let a = origin("https://a.test/");
-        assert!(popup.follow_policy(OpenerPolicy::UnsafeNone, &a, true).is_none());
-        let cut = popup.follow_policy(OpenerPolicy::SameOrigin, &a, false).unwrap();
+        assert!(
+            popup
+                .follow_policy(OpenerPolicy::UnsafeNone, &a, true)
+                .is_none()
+        );
+        let cut = popup
+            .follow_policy(OpenerPolicy::SameOrigin, &a, false)
+            .unwrap();
         assert!(top.closed(popup.id));
         assert_eq!(cut.info(cut.id).unwrap().opener, None);
         assert_eq!(inner.info(inner.id).unwrap().opener, None);
         assert!(cut.closed(top.id));
         // Alone, there is nothing to cut.
-        assert!(cut.follow_policy(OpenerPolicy::UnsafeNone, &a, false).is_none());
+        assert!(
+            cut.follow_policy(OpenerPolicy::UnsafeNone, &a, false)
+                .is_none()
+        );
     }
 
     #[test]
@@ -919,7 +963,10 @@ mod tests {
         assert!(Some(there.link()) == top.read(|n| n.host.clone()).as_ref());
         // Two of one origin that arrive together.
         let c = origin("https://c.test/");
-        let (one, two) = (frame(&top, "", "https://x.test/"), frame(&top, "", "https://x.test/"));
+        let (one, two) = (
+            frame(&top, "", "https://x.test/"),
+            frame(&top, "", "https://x.test/"),
+        );
         let first = one.claim(&c, false).expect("a new thread");
         let second = two.claim(&c, false).expect("the same one");
         assert!(first.link() == second.link());

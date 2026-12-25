@@ -17,8 +17,8 @@ use lumen_common::dom::{Document, ElementState, NodeId};
 use lumen_common::msg::{EngineEvent, FramePoint, SessionEntry};
 use lumen_common::net::Initiator;
 use lumen_common::script::{
-    DomEvent, EventDetail, EventTarget, NavigateEvent, NavigateResult, NavigationType,
-    ScriptHost, ScrollAlignment,
+    DomEvent, EventDetail, EventTarget, NavigateEvent, NavigateResult, NavigationType, ScriptHost,
+    ScrollAlignment,
 };
 
 use lumen_common::{Point, Url};

@@ -425,5 +425,8 @@ fn device_labels_stay_out_of_the_realm_without_permission() {
          navigator.mediaDevices.enumerateDevices().then(l => { out[0] = l.length + ':' + l[0].label; });",
     );
     wait_for(&mut f, "out[0]", "1:");
-    assert_eq!(f.eval("seen.some(s => s.includes('Front Camera'))"), "false");
+    assert_eq!(
+        f.eval("seen.some(s => s.includes('Front Camera'))"),
+        "false"
+    );
 }

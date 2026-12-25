@@ -319,11 +319,7 @@ impl Engine {
     }
 
     /// `Cross-Origin-Opener-Policy` of the tab's next document, of `origin`.
-    fn follow_opener_policy(
-        &mut self,
-        response: &lumen_common::Result<Response>,
-        origin: &Origin,
-    ) {
+    fn follow_opener_policy(&mut self, response: &lumen_common::Result<Response>, origin: &Origin) {
         let Ok(response) = response else { return };
         if !matches!(response.url.scheme(), "http" | "https" | "file") {
             return;

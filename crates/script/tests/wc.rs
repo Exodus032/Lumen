@@ -315,14 +315,7 @@ fn same_origin_frame_realms_share_objects_and_adopt_nodes() {
     let mut child = f
         .ctx
         .child_realms()
-        .and_then(|r| {
-            r.create(
-                iframe,
-                "",
-                child_host.clone(),
-                &f.services,
-            )
-        })
+        .and_then(|r| r.create(iframe, "", child_host.clone(), &f.services))
         .expect("same-runtime child realm");
     child.run_classic(
         "var __childMark = 1; function __childFn() {}",

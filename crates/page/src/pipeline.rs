@@ -235,9 +235,7 @@ impl Engine {
     fn entry_left_by(&self, url: &Url) -> Option<lumen_common::msg::FramePoint> {
         let state = self.state()?;
         let st = state.borrow();
-        let leaves = !st.empty
-            && *url != st.doc.url
-            && (st.completely_loaded || st.activation());
+        let leaves = !st.empty && *url != st.doc.url && (st.completely_loaded || st.activation());
         leaves.then(|| st.point.clone()).flatten()
     }
 

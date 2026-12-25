@@ -374,7 +374,6 @@ impl FrameBridge {
             .map(|e| e.info.clone())
             .collect()
     }
-
 }
 
 /// One `<iframe>` of the current document.
@@ -1785,8 +1784,7 @@ impl FrameSetup {
             }
             Seat::On(there) => {
                 let link = there.link().clone();
-                let (commands, port) =
-                    crate::engine::command_channel("lumen-frame", link.clone());
+                let (commands, port) = crate::engine::command_channel("lumen-frame", link.clone());
                 let place = place(&port.wake, link);
                 let context = place.id();
                 let hold = Hold::new();

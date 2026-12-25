@@ -1020,7 +1020,9 @@ fn a_sandboxed_frame_opens_programs_with_a_token_only() {
         (
             "allow-top-navigation-to-custom-protocols",
             "open('x-app:y')",
-            Err("Blocked opening 'x-app:y' in a new window because the request was made in a sandboxed frame whose 'allow-popups' permission is not set."),
+            Err(
+                "Blocked opening 'x-app:y' in a new window because the request was made in a sandboxed frame whose 'allow-popups' permission is not set.",
+            ),
         ),
     ] {
         let src = page(

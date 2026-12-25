@@ -236,7 +236,9 @@ impl SessionHistory {
 
     /// How far the browser's Back goes ([`Entry::skipped`]); `None`: nowhere.
     pub fn back(&self) -> Option<i32> {
-        let to = self.entries[..self.index].iter().rposition(|e| !e.skipped)?;
+        let to = self.entries[..self.index]
+            .iter()
+            .rposition(|e| !e.skipped)?;
         Some(to as i32 - self.index as i32)
     }
 

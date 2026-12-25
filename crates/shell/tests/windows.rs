@@ -336,7 +336,10 @@ fn scenario(name: &str) {
     let rest = &ANSWERS[at..];
     let expected = rest[..rest.find("\n## ").unwrap_or(rest.trim_end().len())]
         // (Here a window without an opener has no name.)
-        .replace(r#""noopener" target="n1" = [true,"n1""#, r#""noopener" target="n1" = [true,"""#);
+        .replace(
+            r#""noopener" target="n1" = [true,"n1""#,
+            r#""noopener" target="n1" = [true,"""#,
+        );
     let mut browser = Browser::new();
     browser.open(&format!("run.html?{name}"));
     let log = browser.log();
@@ -406,7 +409,9 @@ fn closed_windows_leave_nothing() {
             browser.eval(0, &format!("window.w = open('{to}'); w.document.body.append('x'.repeat(100000)); w.onmessage = () => w; 0"));
             browser.until("the window", |b| b.tabs.tabs().len() == 2);
             if i % 2 == 1 {
-                browser.until("its page", |b| b.eval(0, "String(w.childVar)") == "child value");
+                browser.until("its page", |b| {
+                    b.eval(0, "String(w.childVar)") == "child value"
+                });
             }
             browser.eval(0, "w.close(); w = null; 0");
             browser.until("its end", |b| b.tabs.tabs().len() == 1);
@@ -436,7 +441,10 @@ fn a_crash_stays_in_its_window() {
     browser.until("the crash", |b| {
         b.eval(0, "try { String(w.childVar) } catch (e) { e.name }") != "child value"
     });
-    assert_eq!(browser.eval(0, "[w.closed, document.title].join()"), "false,run");
+    assert_eq!(
+        browser.eval(0, "[w.closed, document.title].join()"),
+        "false,run"
+    );
     // The next document there is an ordinary one.
     browser.eval(0, "w.location.href = '/child.html?again'; 0");
     browser.until("the next page", |b| {
@@ -445,7 +453,10 @@ fn a_crash_stays_in_its_window() {
     browser.eval(1, "window.kept = opener; 0");
     browser.eval(0, crash);
     browser.until("the other crash", |b| {
-        b.eval(1, "try { String(kept.document.title) } catch (e) { e.name }") != "run"
+        b.eval(
+            1,
+            "try { String(kept.document.title) } catch (e) { e.name }",
+        ) != "run"
     });
     assert_eq!(browser.eval(1, "childFn(1)"), "child got 1");
 }
@@ -480,11 +491,15 @@ fn the_others_live_on() {
     browser.open("run.html?none");
     browser.click(0);
     browser.eval(0, "window.w = open('/child.html'); 0");
-    browser.until("its page", |b| b.eval(0, "String(w.childVar)") == "child value");
+    browser.until("its page", |b| {
+        b.eval(0, "String(w.childVar)") == "child value"
+    });
     // The opener goes first.
     browser.eval(1, "window.kept = opener; 0");
     browser.tabs.close_tab(0, Instant::now());
     browser.until("its end", |b| b.tabs.tabs().len() == 1);
-    browser.until("the news", |b| b.eval(0, "String(kept.closed && opener)") == "null");
+    browser.until("the news", |b| {
+        b.eval(0, "String(kept.closed && opener)") == "null"
+    });
     assert_eq!(browser.eval(0, "childFn(1)"), "child got 1");
 }
