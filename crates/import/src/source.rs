@@ -549,10 +549,16 @@ fn firefox_time(us: i64) -> u64 {
     u64::try_from(us).map_or(0, |us| us / 1_000_000)
 }
 
-/// `moz_cookies.expiry` is epoch milliseconds, unlike every other Firefox
-/// timestamp.
-fn firefox_cookie_time(ms: i64) -> u64 {
-    u64::try_from(ms).map_or(0, |ms| ms / 1_000)
+/// `moz_cookies.expiry` is in seconds in older Firefox versions and in
+/// milliseconds in newer ones: such a number of seconds would be past the
+/// year 5000.
+fn firefox_cookie_time(expiry: i64) -> u64 {
+    let expiry = u64::try_from(expiry).unwrap_or(0);
+    if expiry > 100_000_000_000 {
+        expiry / 1_000
+    } else {
+        expiry
+    }
 }
 
 fn extract_chromium_cookies(profile: &Profile, out: &mut Extracted) -> Result<()> {
@@ -574,6 +580,17 @@ fn extract_chromium_cookies(profile: &Profile, out: &mut Extracted) -> Result<()
         }
     };
     let mut db = Db::open(&path)?;
+    // From version 24 on, values begin with a hash of their host.
+    let mut version = 0;
+    db.scan("meta", &["key", "value"], |row| {
+        let here = row[0].as_str() == Some("version");
+        if here {
+            let text = row[1].as_str().and_then(|v| v.parse().ok());
+            version = text.or(row[1].as_i64()).unwrap_or(0);
+        }
+        !here
+    })?;
+    let hashed = version >= 24;
     let mut skipped = 0usize;
     db.scan(
         "cookies",
@@ -596,7 +613,7 @@ fn extract_chromium_cookies(profile: &Profile, out: &mut Extracted) -> Result<()
             let sealed = row[4].as_bytes().unwrap_or(&[]);
             let value = if !value.is_empty() {
                 value.to_owned()
-            } else if let Some(plain) = decrypt_value(&key, sealed) {
+            } else if let Some(plain) = decrypt_value(&key, sealed, hashed) {
                 plain
             } else {
                 skipped += 1;
@@ -607,7 +624,8 @@ fn extract_chromium_cookies(profile: &Profile, out: &mut Extracted) -> Result<()
                 path: row[1].as_str().unwrap_or("/").to_owned(),
                 name: name.to_owned(),
                 value,
-                expires: row[5].as_i64().filter(|t| *t > 0).map(chromium_time),
+                // (0: a session cookie. Negative times are long over.)
+                expires: row[5].as_i64().filter(|t| *t != 0).map(chromium_time),
                 secure: row[6].as_i64() == Some(1),
                 http_only: row[7].as_i64() == Some(1),
                 same_site: same_site(row[8].as_i64()),
@@ -657,7 +675,7 @@ fn extract_firefox_cookies(profile: &Profile, out: &mut Extracted) -> Result<()>
                 path: row[1].as_str().unwrap_or("/").to_owned(),
                 name: name.to_owned(),
                 value: row[3].as_str().unwrap_or("").to_owned(),
-                expires: row[4].as_i64().filter(|e| *e > 0).map(firefox_cookie_time),
+                expires: row[4].as_i64().map(firefox_cookie_time),
                 secure: row[5].as_i64() == Some(1),
                 http_only: row[6].as_i64() == Some(1),
                 same_site: same_site(row[7].as_i64()),
@@ -669,17 +687,14 @@ fn extract_firefox_cookies(profile: &Profile, out: &mut Extracted) -> Result<()>
 }
 
 /// Decrypt a Chromium cookie value (`v10`: sealed, `v20`: skipped).
-fn decrypt_value(key: &[u8], sealed: &[u8]) -> Option<String> {
+/// `hashed`: the SHA-256 of its host is in front of it.
+fn decrypt_value(key: &[u8], sealed: &[u8], hashed: bool) -> Option<String> {
     let body = sealed.strip_prefix(b"v10")?;
-    let plain = crate::crypto::aes_gcm_open(key, body).ok()?;
-    // Chrome 24+ prepends the origin (SHA-256) to the value; a bare 32-byte
-    // block followed by text is that hash. Strip it when it matches.
-    let text = match plain.len() {
-        0 => plain,
-        n if n > 32 => plain[32..].to_vec(),
-        _ => plain,
-    };
-    String::from_utf8(text).ok()
+    let mut plain = crate::crypto::aes_gcm_open(key, body).ok()?;
+    if hashed {
+        plain = plain.get(32..)?.to_vec();
+    }
+    String::from_utf8(plain).ok()
 }
 
 /// The AES key from `Local State` (`os_crypt.encrypted_key`, DPAPI-wrapped).
