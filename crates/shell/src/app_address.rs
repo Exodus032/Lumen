@@ -135,6 +135,7 @@ impl App {
             && let Some(field) = form.focused.and_then(|i| form.fields.get_mut(i))
         {
             field.insert(text, None);
+            form.problem = None;
         }
         self.request_redraw();
         true
@@ -169,6 +170,7 @@ impl App {
             form.step(m.shift);
             return true;
         }
+        form.problem = None;
         let Some(field) = form.focused.and_then(|i| form.fields.get_mut(i)) else {
             return true;
         };
@@ -183,18 +185,11 @@ impl App {
     /// The pin icon, left of the password key when that is there, too.
     pub(super) fn address_icon_rect(&self) -> Option<Rect> {
         self.shown_address()?;
-        let star = self.layout().star();
-        let slots = if self.shown_bubble().is_some() {
-            2.0
-        } else {
-            1.0
-        };
-        Some(Rect::new(
-            star.x - slots * (star.width + 2.0),
-            star.y,
-            star.width,
-            star.height,
-        ))
+        // (The password's key is right next to the star.)
+        Some(
+            self.layout()
+                .offer(1 + usize::from(self.shown_bubble().is_some())),
+        )
     }
 
     fn address_layout(&mut self) -> Option<AddressLayout> {

@@ -408,7 +408,8 @@ impl Tab {
         self.audible
     }
 
-    /// Title for the tab strip / window: page title, else URL, else "New Tab".
+    /// Title for the tab strip / window: page title, else "New Tab", else
+    /// the URL without its scheme.
     pub fn display_title(&self) -> &str {
         if self.url().scheme() == "view-source" {
             // Like Chrome: a source view is titled by its URL.
@@ -418,7 +419,15 @@ impl Tab {
         } else if self.url().as_str() == NEW_TAB_URL {
             "New Tab"
         } else {
-            self.url().as_str()
+            // (The tab has no room for what all addresses have.)
+            let url = self.url().as_str();
+            let rest = url.strip_prefix("https://").or(url.strip_prefix("http://"));
+            rest.map_or(url, |r| {
+                let r = r.strip_prefix("www.").unwrap_or(r);
+                r.strip_suffix('/')
+                    .filter(|h| !h.contains('/'))
+                    .unwrap_or(r)
+            })
         }
     }
 
@@ -3445,7 +3454,7 @@ mod tests {
             2,
             "active tab keeps its identity when a tab is inserted before it"
         );
-        assert_eq!(h.mgr.tabs()[1].display_title(), "https://c.test/");
+        assert_eq!(h.mgr.tabs()[1].display_title(), "c.test");
         assert!(
             h.mgr.tabs()[1].is_live(),
             "a free live slot: background tab loads"

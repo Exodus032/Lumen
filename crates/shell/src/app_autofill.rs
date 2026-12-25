@@ -521,13 +521,7 @@ impl App {
     /// tab has a save offer.
     fn key_icon_rect(&self) -> Option<Rect> {
         self.shown_bubble()?;
-        let star = self.layout().star();
-        Some(Rect::new(
-            star.x - star.width - 2.0,
-            star.y,
-            star.width,
-            star.height,
-        ))
+        Some(self.layout().offer(1))
     }
 
     fn bubble_layout(&self) -> Option<BubbleLayout> {

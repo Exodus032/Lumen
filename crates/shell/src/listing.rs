@@ -120,8 +120,8 @@ pub fn bookmarks_body(items: &[Bookmark], q: &str) -> String {
     let mut html = String::from("<h1>Bookmarks</h1>");
     if items.is_empty() {
         html.push_str(
-            "<p class=\"muted\">Pages you bookmark with the star in the address bar show up \
-             here</p><p><a href=\"about:settings#import\">Import bookmarks</a></p>",
+            "<p class=\"muted\">No bookmarks yet. The star in the address bar adds one.</p>\
+             <p><a href=\"about:settings#import\">Import bookmarks</a></p>",
         );
         return html;
     }

@@ -164,12 +164,17 @@ impl App {
         let Some(page) = self.tabs.active().map(|t| t.url().clone()) else {
             return;
         };
-        if !self.tabs.may_open(&initiator, &url) {
-            return;
-        }
+        // (The menu offers this for web and `data:` addresses only.)
         let mut client = Client::top(page);
         client.initiator = initiator;
-        let filename = DownloadRequest::sanitize_name(&DownloadRequest::name_from_url(&url));
+        let filename = match url.as_str().strip_prefix("data:image/") {
+            Some(rest) => {
+                let kind = rest.split([';', ',', '+']).next().unwrap_or_default();
+                format!("image.{}", if kind == "jpeg" { "jpg" } else { kind })
+            }
+            None => DownloadRequest::name_from_url(&url),
+        };
+        let filename = DownloadRequest::sanitize_name(&filename);
         self.save_as(
             DownloadRequest {
                 url,

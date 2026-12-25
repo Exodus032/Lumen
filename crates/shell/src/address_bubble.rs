@@ -398,7 +398,8 @@ impl AddressLayout {
                 bottom += h;
             }
             edit = Some(Rect::new(
-                x + w - PAD - 48.0,
+                // (Its label ends where the buttons do.)
+                x + w - PAD - 34.0,
                 y + TITLE_H - 2.0,
                 48.0,
                 FIELD_H,

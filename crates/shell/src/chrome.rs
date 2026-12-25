@@ -97,6 +97,8 @@ pub struct ChromeLayout {
     pub forward: Rect,
     pub reload: Rect,
     pub omnibox: Rect,
+    /// See [`LayoutOptions::offers`].
+    pub offers: usize,
     /// Menu button at the right edge of the toolbar.
     pub menu: Rect,
     /// Downloads button left of the menu (once a download happened).
@@ -125,6 +127,8 @@ pub struct LayoutOptions {
     pub incognito: bool,
     /// How far the tabs are scrolled to the left (when they do not fit).
     pub tab_scroll: f32,
+    /// Icons left of the bookmark star (offers to save something).
+    pub offers: usize,
 }
 
 /// Width of the toolbar's "Incognito" label.
@@ -181,6 +185,7 @@ impl ChromeLayout {
                 (omnibox_end - omnibox_x - 8.0).max(40.0),
                 30.0,
             ),
+            offers: options.offers,
             menu,
             downloads,
             incognito,
@@ -270,9 +275,16 @@ impl ChromeLayout {
         Rect::new(
             o.x + OMNIBOX_PAD,
             o.y,
-            (self.star().x - 4.0 - o.x - OMNIBOX_PAD).max(1.0),
+            (self.offer(self.offers).x - 4.0 - o.x - OMNIBOX_PAD).max(1.0),
             o.height,
         )
+    }
+
+    /// The `n`th icon left of the star (0: the star).
+    pub fn offer(&self, n: usize) -> Rect {
+        let star = self.star();
+        let step = n as f32 * (star.width + 2.0);
+        Rect::new(star.x - step, star.y, star.width, star.height)
     }
 
     /// The bookmark star button at the omnibox's right end.
@@ -3295,6 +3307,7 @@ mod tests {
             downloads: false,
             incognito: false,
             tab_scroll: 0.0,
+            offers: 0,
         };
         let l = ChromeLayout::new(1000.0, 2, &options);
         assert_eq!(l.height, CHROME_H + BOOKMARKS_BAR_H);
@@ -3317,6 +3330,7 @@ mod tests {
                 downloads: false,
                 incognito: false,
                 tab_scroll: 0.0,
+                offers: 0,
             },
         );
         assert_eq!(empty.height, CHROME_H + BOOKMARKS_BAR_H);
@@ -3329,6 +3343,7 @@ mod tests {
                 downloads: false,
                 incognito: false,
                 tab_scroll: 0.0,
+                offers: 0,
             },
         );
         assert!(!many.bookmarks.is_empty() && many.bookmarks.len() < 50);
@@ -3350,6 +3365,7 @@ mod tests {
                 downloads: false,
                 incognito: false,
                 tab_scroll: 0.0,
+                offers: 0,
             },
         );
         let o = Omnibox::new();
@@ -3448,6 +3464,7 @@ mod tests {
                         downloads: false,
                         incognito: false,
                         tab_scroll: 0.0,
+                        offers: 0,
                     },
                 );
                 let mut o = Omnibox::new();

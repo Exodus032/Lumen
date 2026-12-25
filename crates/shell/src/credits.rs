@@ -37,7 +37,7 @@ pub fn page(query: Option<&str>) -> (String, String) {
     let list = unpack();
     let wanted = query.and_then(|q| q.strip_prefix("text="));
     if wanted == Some("all") {
-        return ("All licence texts".to_owned(), all_body(&list));
+        return ("All license texts".to_owned(), all_body(&list));
     }
     let one = wanted.and_then(|n| n.parse().ok());
     match one.and_then(|n| text(&list, n)) {
@@ -66,7 +66,7 @@ fn text_body(title: &str, lines: &str) -> String {
 }
 
 fn all_body(list: &str) -> String {
-    let mut html = format!("{BACK}<h1>All licence texts</h1>");
+    let mut html = format!("{BACK}<h1>All license texts</h1>");
     let count = list.matches("\nX\t").count();
     for (title, lines) in (0..count).filter_map(|n| text(list, n)) {
         let _ = write!(html, "<section><h2>{}</h2>", esc(title));
@@ -84,9 +84,9 @@ fn list_body(list: &str) -> String {
         .collect();
     let mut html = String::with_capacity(parts_end * 3);
     html.push_str(
-        "<h1>Credits</h1><p>Lumen is free software under the MIT or the Apache 2.0 licence, \
+        "<h1>Credits</h1><p>Lumen is free software under the MIT or the Apache 2.0 license, \
          made by the Lumen authors. It contains the work of the projects below.</p>\
-         <p><a href=\"about:credits?text=all\">All licence texts on one page</a></p>\
+         <p><a href=\"about:credits?text=all\">All license texts on one page</a></p>\
          <section class=\"credits\"><h2>Parts of the browser</h2>",
     );
     let (mut open, mut tools) = (false, false);

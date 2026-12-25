@@ -1083,7 +1083,7 @@ fn page_html(url: &Url, title: &str, body: &str, theme: &Theme) -> Response {
         ColorScheme::Light => "light",
         ColorScheme::Dark => "dark",
     };
-    let (bg, text, surface, surface_text, muted, line, accent, hi, hi_text, warning) = (
+    let (bg, text, surface, surface_text, muted, line, accent, hi, hi_text, warning, hover) = (
         css(theme.ntp_background),
         css(theme.ntp_text),
         css(theme.surface),
@@ -1094,6 +1094,7 @@ fn page_html(url: &Url, title: &str, body: &str, theme: &Theme) -> Response {
         css(theme.highlight),
         css(theme.highlight_text),
         css(theme.warning),
+        css(theme.button_hover),
     );
     let html = format!(
         "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>{title}</title>\
@@ -1119,7 +1120,11 @@ fn page_html(url: &Url, title: &str, body: &str, theme: &Theme) -> Response {
          table{{border-collapse:collapse;width:100%}}\
          td,th{{padding:6px 4px;border-bottom:1px solid {line};vertical-align:top;text-align:left}}\
          td.name{{width:14em}}td.num{{text-align:right;white-space:nowrap}}\
-         input.wide{{width:28em}}button{{padding:4px 16px}}\
+         input.wide{{width:28em}}\
+         button,select,input:not([type=checkbox]):not([type=radio]){{font:14px sans-serif;padding:6px 8px;\
+         border:1px solid {line};border-radius:4px;background:{surface};color:{surface_text}}}\
+         button{{padding:6px 16px;color:{accent}}}button:hover{{background:{hover}}}\
+         input:focus,select:focus,button:focus-visible{{outline:0;border-color:{accent}}}\
          .btn{{display:inline-block;padding:3px 10px;margin:2px 0;border:1px solid {line};\
          border-radius:14px;text-decoration:none}}\
          .btn.on{{background:{hi};color:{hi_text};border-color:{accent};font-weight:bold}}\
@@ -1139,7 +1144,7 @@ fn page_html(url: &Url, title: &str, body: &str, theme: &Theme) -> Response {
          .side .item{{display:inline-block}}.side .sep{{display:none}}\
          .panes{{margin:0 16px;padding-top:16px}}input.wide,.about input[type=text]{{width:100%;box-sizing:border-box}}}}\
          .field{{display:inline-block;width:10em}}.about input[type=text]{{width:20em}}\
-         .kind{{float:right}}.about{{padding:0 0 8px 16px}}.about p{{margin:4px 0 8px}}\
+         .kind{{float:right;line-height:20px}}.about{{padding:0 0 8px 16px}}.about p{{margin:4px 0 8px}}\
          .license{{white-space:pre-wrap;overflow-wrap:break-word;font-size:12px;line-height:1.5;margin:14px 0}}</style></head>\n\
          <body><main{main_class}>{body}</main></body></html>\n"
     );

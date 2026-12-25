@@ -349,9 +349,9 @@ struct App {
     window_focused: bool,
     /// Physical keys whose `KeyDown` went to the page; their `KeyUp` does too.
     keys_down: Vec<PhysicalKey>,
-    /// A shortcut whose keydown went to the page first, waiting for the
-    /// engine's `KeyUnhandled` (the page did not cancel it).
-    pending_shortcut: Option<PendingShortcut>,
+    /// Shortcuts whose keydown went to the page first, waiting for the
+    /// engine's `KeyUnhandled` (the page did not cancel them), oldest first.
+    pending_shortcuts: Vec<PendingShortcut>,
     /// What the next `render` must redraw (set by the request functions).
     redraw: Cell<Redraw>,
     /// The presented frame drew an overlay (select list, IME composition)
@@ -509,6 +509,7 @@ impl App {
                 downloads: false,
                 incognito: profile.incognito,
                 tab_scroll: 0.0,
+                offers: 0,
             },
         )
         .height;
@@ -568,7 +569,7 @@ impl App {
             js_enabled: common.js_enabled,
             window_focused: false,
             keys_down: Vec::new(),
-            pending_shortcut: None,
+            pending_shortcuts: Vec::new(),
             redraw: Cell::new(Redraw::None),
             overlay_on_chrome: false,
             page_shown: None,
@@ -1438,6 +1439,8 @@ impl App {
             downloads: !self.downloads.borrow().is_empty(),
             incognito: self.incognito,
             tab_scroll: self.tab_scroll,
+            offers: usize::from(self.shown_bubble().is_some())
+                + usize::from(self.shown_address().is_some()),
         };
         ChromeLayout::new(
             (w as f64 / self.scale) as f32,
@@ -3505,11 +3508,13 @@ impl App {
             return false;
         };
         self.sync_focus();
-        self.pending_shortcut = Some(PendingShortcut {
+        let now = Instant::now();
+        self.pending_shortcuts.retain(|p| p.until >= now);
+        self.pending_shortcuts.push(PendingShortcut {
             tab,
             key,
             action,
-            until: Instant::now() + PendingShortcut::WAIT,
+            until: now + PendingShortcut::WAIT,
         });
         if let Some(trace) = &mut self.trace {
             trace.key(Instant::now());
@@ -4532,15 +4537,20 @@ impl App {
             self.automation_wait_load = false;
             eprintln!("lumen-wait-load: done");
         }
-        if let EngineEvent::KeyUnhandled(key) = &event
-            && let Some(action) = self
-                .pending_shortcut
-                .and_then(|p| p.answer(tab, key, Instant::now()))
-        {
-            // The page let the shortcut through: the browser acts.
-            self.pending_shortcut = None;
-            self.run_action(action);
-            return;
+        if let EngineEvent::KeyUnhandled(key) = &event {
+            // The page let the shortcut through: the browser acts. (Answers
+            // come in order; the page kept what was pressed before.)
+            let now = Instant::now();
+            let pending = &mut self.pending_shortcuts;
+            let answered = pending
+                .iter()
+                .enumerate()
+                .find_map(|(i, p)| Some((i, p.answer(tab, key, now)?)));
+            if let Some((i, action)) = answered {
+                pending.drain(..=i);
+                self.run_action(action);
+                return;
+            }
         }
         let memory_view = self.settings_engine_event(&event);
         if let EngineEvent::OpenUrl { url, post, .. } = &event

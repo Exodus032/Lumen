@@ -202,12 +202,19 @@ pub fn build_items(
             items.push(MenuEntry::Separator);
         }
         let initiator = || Box::new(req.initiator.clone());
+        // (A page may not lead a tab to a `data:` address, the user may look at
+        // a picture that has one.)
+        let picture = url.as_str().starts_with("data:image/");
         items.push(MenuEntry::item(
             format!("Open {what} in new tab"),
             None,
             MenuAction::OpenInNewTab {
                 url: url.clone(),
-                initiator: initiator(),
+                initiator: if picture && what == "image" {
+                    Box::new(Initiator::Browser)
+                } else {
+                    initiator()
+                },
                 sandbox: req.sandbox,
             },
         ));
@@ -513,8 +520,17 @@ mod tests {
              Save link as\u{2026}|Copy link address|-|\
              Open image in new tab|Save image as\u{2026}|Copy image address"
         );
+        let page = Initiator::Origin(url("https://a.test/").origin().into());
+        r.initiator = page.clone();
+        let menu = ContextMenu::new(build_items(&r, true, true, true, None), Point::ZERO, MIN_W);
+        for (item, who) in [(0, page), (6, Initiator::Browser)] {
+            assert!(matches!(
+                menu.action(item),
+                Some(MenuAction::OpenInNewTab { initiator, .. }) if *initiator == who
+            ));
+        }
         assert_eq!(
-            ContextMenu::new(items, Point::ZERO, MIN_W).action(4),
+            menu.action(4),
             Some(MenuAction::CopyAddress(url("https://a.test/l")))
         );
         r.link = Some(url("mailto:a@b.test"));
