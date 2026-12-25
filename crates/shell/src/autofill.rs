@@ -1612,7 +1612,7 @@ mod tests {
         ada.add(AddressField::FullName, "Ada Lovelace".into());
         ada.add(AddressField::City, "London".into());
         ada.add(AddressField::Email, "ada@example.org".into());
-        stores.addresses.record(&ada, 1);
+        stores.addresses.save(ada.clone(), None, 1);
         let mut q = query("who", "a");
         q.address = Some(AddressField::FullName);
         let rows = build_rows(&q, &stores);
