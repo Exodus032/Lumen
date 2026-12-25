@@ -43,6 +43,8 @@ pub(super) struct XmlTables {
     /// Namespaces of attributes set by `setAttributeNS` whose prefix does not
     /// resolve to them in the tree: `(qualified name, URI)`.
     attrs: HashMap<NodeId, Vec<(String, Box<str>)>>,
+    /// See [`Document::xml_declaration`].
+    declaration: Box<str>,
 }
 
 impl XmlTables {
@@ -210,11 +212,28 @@ impl Document {
         }
     }
 
-    /// Whether `id` belongs to a script-created XML document.
+    /// This is an XML document (loaded as one).
+    pub fn is_xml(&self) -> bool {
+        self.content_type.as_deref().is_some_and(is_xml_type)
+    }
+
+    /// The pseudo-attributes of this document's XML declaration.
+    pub fn xml_declaration(&self) -> &str {
+        self.xml.as_ref().map_or("", |x| &x.declaration)
+    }
+
+    pub fn set_xml_declaration(&mut self, declaration: String) {
+        self.xml_tables().declaration = declaration.into();
+    }
+
+    /// Whether `id` belongs to an XML document: this one, or one a script
+    /// created.
     pub fn in_xml_tree(&self, id: NodeId) -> bool {
         let root = self.ancestors(id).last().unwrap_or(id);
-        self.element(root)
-            .is_some_and(|e| e.attr(XML_DOCUMENT).is_some())
+        match self.element(root) {
+            Some(e) if e.attr(DOCUMENT).is_some() => e.attr(XML_DOCUMENT).is_some(),
+            _ => self.is_xml(),
+        }
     }
 
     /// Give the new node `to` the XML facts of `from` in `src` (`None`: this
@@ -252,6 +271,17 @@ impl Document {
     }
 }
 
-/// Attribute marking the fragment that stands for a script-created XML
-/// document (next to `#doc`, which marks every script-created document).
+/// Types whose documents the XML parser makes.
+pub fn is_xml_type(mime: &str) -> bool {
+    matches!(
+        mime,
+        "text/xml" | "application/xml" | "application/xhtml+xml" | "image/svg+xml"
+    )
+}
+
+/// Attribute marking the fragment that stands for a script-created document
+/// (its value: the content type, empty for HTML).
+pub const DOCUMENT: &str = "#doc";
+
+/// The same for a script-created XML document (next to [`DOCUMENT`]).
 pub const XML_DOCUMENT: &str = "#xml";

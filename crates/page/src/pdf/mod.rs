@@ -530,6 +530,7 @@ impl PdfView {
             pages.push((top, top + paper.height));
         }
         PrintJob {
+            heads: Vec::new(),
             list: Arc::new(list),
             paper,
             area: Rect::new(0.0, 0.0, paper.width, paper.height),

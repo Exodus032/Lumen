@@ -583,8 +583,8 @@ pub struct Request {
     pub top_level: Option<Url>,
     /// [`Client::cross_site_ancestor`].
     pub cross_site_ancestor: bool,
-    /// A navigation whose document will be sandboxed into an opaque origin:
-    /// no service worker handles it.
+    /// No service worker handles it: a navigation whose document will be
+    /// sandboxed into an opaque origin, or the browser's own (site icons).
     pub sandboxed: bool,
     /// The policies every hop must pass.
     pub checks: Vec<FetchCheck>,

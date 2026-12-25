@@ -13,7 +13,8 @@ pub(crate) fn displayable(mime: Option<&str>) -> bool {
     match mime {
         None => true,
         Some(m) => {
-            matches!(m, "text/html" | "application/xhtml+xml")
+            m == "text/html"
+                || lumen_common::dom::xml::is_xml_type(m)
                 || crate::pipeline::is_textual(m)
                 || m.starts_with("image/")
                 || m.starts_with("video/")

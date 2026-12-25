@@ -2399,7 +2399,9 @@ function glide(el, x, y) {
 }
 const smooth = (el, behavior) => behavior === 'smooth' || (behavior !== 'instant' && N.cs((el || document.documentElement)[ID], null, 'scroll-behavior') === 'smooth');
 // A scroll to `x`, `y`; `el` null: of the document.
-function scrollBox(el, x, y, behavior = 'auto') {
+function scrollBox(el, x, y, behavior = 'auto', relative = false) {
+  const snap = (I.wcN || (I.wcN = N.wc())).snapTarget(el ? el[ID] : -1, x, y, relative);
+  if (snap.length) [x, y] = snap;
   if (smooth(el, behavior)) return glide(el, x, y);
   const id = el ? el[ID] : -1;
   if (GLIDES.has(id)) GLIDES.get(id)();
@@ -2425,7 +2427,7 @@ async function scrollApply(el, args, relative, method) {
   if (!cur) return { interrupted: false };
   // (What is no finite number does not move.)
   const to = (v, at) => (v === undefined ? at : (Number.isFinite(v = Number(v)) ? v : 0) + (relative ? at : 0));
-  return { interrupted: await scrollBox(box, to(a, cur[0]), to(b, cur[1]), behavior) };
+  return { interrupted: await scrollBox(box, to(a, cur[0]), to(b, cur[1]), behavior, relative) };
 }
 I.scrollWindow = (args, relative, method) => scrollApply(null, args, relative, method);
 function px(v) { return parseFloat(v) || 0; }
@@ -3675,6 +3677,8 @@ I.newDocument = () => Object.setPrototypeOf(I.blankDocument(liteDocument(null, '
 defineProps(Document.prototype, {
   getElementsByName(name) { const s = I.docScope(this); name = String(name); return I.liveNodes(() => N.byTag(s, '*').filter(id => N.getAttr(id, 'name') === name)); },
   hasFocus() { return !!N.viewport()[6]; },
+  // (The chunk with the animations puts its own here.)
+  getAnimations() { wc(); return this.getAnimations(); },
 });
 getters(Document.prototype, {
   // (An `about:blank` document has its creator's.)
@@ -3691,7 +3695,7 @@ getters(Document.prototype, {
   characterSet() { return 'UTF-8'; },
   charset() { return 'UTF-8'; },
   inputEncoding() { return 'UTF-8'; },
-  contentType() { return 'text/html'; },
+  contentType() { return this === document ? N.contentType() : 'text/html'; },
   styleSheets() { return wc().styleSheets(this); },
   adoptedStyleSheets: [function () { return wc().adopted(this); }, function (v) { wc().setAdopted(this, v); }],
   timeline() { return wc().timeline; },
@@ -3851,7 +3855,7 @@ defineProps(Document.prototype, {
   queryCommandIndeterm(cmd) { I.loadChunk('editing'); return I.queryCommand(cmd, this).mixed; },
   queryCommandState(cmd) { I.loadChunk('editing'); return I.queryCommand(cmd, this).state; },
   queryCommandValue(cmd) { I.loadChunk('editing'); return I.queryCommand(cmd, this).value; },
-  startViewTransition(options) { I.loadChunk('misc'); return I.startViewTransition(this, options); },
+  startViewTransition(options) { I.loadChunk('transition'); return I.startViewTransition(this, options); },
   caretPositionFromPoint(x, y) {
     const at = caretFrom(x, y, 'caretPositionFromPoint', arguments.length);
     if (!at) return null;
@@ -4043,11 +4047,12 @@ I.motionEvents = (rows, { addTimer, clearTimer, makeTrusted, dispatch }, later) 
   const now = N.now(), fired = [];
   const drop = run => {
     clearTimer(run.timer);
-    const runs = cssRuns.get(run.node);
-    if (runs && runs.get(run.key) === run && runs.delete(run.key) && !runs.size) cssRuns.delete(run.node);
+    const runs = cssRuns.get(run.slot);
+    if (runs && runs.get(run.key) === run && runs.delete(run.key) && !runs.size) cssRuns.delete(run.slot);
   };
   const event = (run, type, elapsed) => () => {
     const init = run.transition ? { propertyName: run.name } : { animationName: run.name };
+    if (run.pseudo) init.pseudoElement = run.pseudo;
     init.elapsedTime = Math.max(0, elapsed);
     dispatch(run.el, makeTrusted(run.transition ? G.TransitionEvent : G.AnimationEvent, (run.transition ? 'transition' : 'animation') + type, true, false, init));
   };
@@ -4080,22 +4085,24 @@ I.motionEvents = (rows, { addTimer, clearTimer, makeTrusted, dispatch }, later) 
     const order = r => (r[0] === 'cancel' ? -1 : r[3] ? sorted.indexOf(r[2]) : sorted.length);
     let update = 0, begun = new Set();
     rows = rows.map((r, i) => {
-      const key = r[1] + (r[3] ? ' t ' : ' a ') + r[2];
+      const key = r[1] + (r[10] ?? '') + (r[3] ? ' t ' : ' a ') + r[2];
       if (r[0] === 'start') begun.add(key);
       else if (begun.has(key)) { update++; begun = new Set(); }
       return [r, i, update];
     }).sort(([a, i, u], [b, j, v]) => u - v || order(a) - order(b) || i - j).map(([r]) => r);
   }
-  for (const [change, node, name, transition, delay, duration, iterations, paused, driven] of rows) {
+  for (const [change, node, name, transition, delay, duration, iterations, paused, driven, owner, pseudo] of rows) {
     const key = (transition ? 't ' : 'a ') + name;
-    let runs = cssRuns.get(node), run = runs && runs.get(key);
+    // (Most pseudo-elements are no nodes of their own.)
+    const slot = pseudo && owner === node ? node + pseudo : node;
+    let runs = cssRuns.get(slot), run = runs && runs.get(key);
     if (change === 'start') {
-      const el = wrap(node);
+      const el = wrap(owner ?? node);
       if (!el) continue;
       if (run) drop(run);
-      run = { node, key, el, name, transition, delay, duration, iterations, driven, start: now, paused: paused ? 0 : null, started: false, over: false, iteration: 0, timer: 0, step, js: null, seq: ++runSeq,
+      run = { node, slot, key, el, pseudo: pseudo ?? null, name, transition, delay, duration, iterations, driven, start: now, paused: paused ? 0 : null, started: false, over: false, iteration: 0, timer: 0, step, js: null, seq: ++runSeq,
         time() { return this.paused === null ? N.now() - this.start : this.paused; } };
-      if (!(runs = cssRuns.get(node))) cssRuns.set(node, (runs = new Map()));
+      if (!(runs = cssRuns.get(slot))) cssRuns.set(slot, (runs = new Map()));
       runs.set(key, run);
       if (transition) fired.push(event(run, 'run', Math.min(-delay, duration)));
       if (!driven) step(run, 0, fired);
@@ -4205,6 +4212,8 @@ function stateOf(el) {
       tracks: null, cueTimer: 0, cuesAt: 0, begun: false, cuesShown: '',
       // Played by `autoplay`, so only on screen; script or the user decided.
       auto: false, decided: false };
+    let paused = true;
+    Object.defineProperty(s, 'paused', { get: () => paused, set(v) { if (v !== paused) M.playing(node, !(paused = v)); } });
     states.set(node, s);
   }
   return s;
@@ -9360,6 +9369,34 @@ class CSSPositionTryRule extends CSSRule {
   set style(v) { this.style.cssText = v; }
   get cssText() { return `@position-try ${this.name} { ${this.style.cssText} }`; }
 }
+// `@function`: its declarations are nested rules of their own.
+class CSSFunctionDeclarations extends CSSRule {
+  get style() { return this[KEY].style; }
+  set style(v) { this.style.cssText = v; }
+  get cssText() { return functionText(this); }
+}
+const functionText = r => r[KEY].decls.map(([k, v]) => `${k}: ${v};`).join(' ');
+class CSSFunctionRule extends CSSGroupingRule {
+  get name() { return functionParts(this).name; }
+  get returnType() { return functionParts(this).returns; }
+  getParameters() { return functionParts(this).params.map(p => Object.assign({}, p)); }
+  get cssText() { const s = this[KEY]; return `@function ${s.cond} { ${s.rules.map(r => r.cssText).join(' ')} }`; }
+}
+const typeText = t => { t = t.trim(); const m = /^type\(([^]*)\)$/i.exec(t); return m ? m[1].trim() : t || '*'; };
+const functionParts = rule => {
+  const s = rule[KEY];
+  if (s.parts) return s.parts;
+  const m = /^(--[^\s(]+)\(([^]*)\)\s*(?:returns\s+([^]+))?$/i.exec(s.cond) || ['', '', '', ''];
+  let depth = 0, part = '';
+  const parts = [];
+  for (const c of m[2]) {
+    if ('([{'.includes(c)) depth++; else if (')]}'.includes(c)) depth--;
+    if (c === ',' && !depth) { parts.push(part); part = ''; } else part += c;
+  }
+  if (part.trim()) parts.push(part);
+  const params = parts.map(p => { const [head, ...rest] = p.split(':'), n = /^\s*(\S+)([^]*)$/.exec(head) || ['', '', '']; return { name: n[1], type: typeText(n[2]), defaultValue: rest.length ? rest.join(':').trim() : null }; });
+  return s.parts = { name: m[1], returns: typeText(m[3] || ''), params };
+};
 class CSSLayerBlockRule extends CSSGroupingRule { get name() { return this[KEY].cond; } }
 class CSSLayerStatementRule extends CSSRule { get nameList() { return Object.freeze(this[KEY].cond.split(',').map(s => s.trim())); } get cssText() { return `@layer ${this.nameList.join(', ')};`; } }
 const importParts = rule => {
@@ -9505,6 +9542,16 @@ function makeRule(text, sheet, parent, changed, keyframe, nested) {
     else if (name === 'counter-style' && body !== null) { C = CSSCounterStyleRule; s.type = 11; s.cond = cond; s.head = head; s.fields = descriptors(body); }
     else if (name === 'font-palette-values' && body !== null) { C = CSSFontPaletteValuesRule; s.cond = cond; s.head = head; s.fields = descriptors(body); }
     else if (name === 'view-transition' && body !== null) { C = CSSViewTransitionRule; s.head = head; s.fields = descriptors(body); }
+    else if (name === 'function' && body !== null) {
+      C = CSSFunctionRule; s.cond = cond; s.head = head; s.rules = [];
+      const rule = Object.setPrototypeOf({ [KEY]: s }, C.prototype);
+      const own = text => {
+        const decls = [...text.matchAll(/([-\w]+)\s*:\s*((?:"[^"]*"|'[^']*'|\{[^}]*\}|\([^)]*\)|[^;"'])*)/g)].map(d => [d[1].startsWith('--') ? d[1] : d[1].toLowerCase(), d[2].trim()]);
+        if (decls.length) s.rules.push(Object.setPrototypeOf({ [KEY]: { decls, style: ruleStyle(text, changed), parent: rule, sheet, text, changed, type: 0 } }, CSSFunctionDeclarations.prototype));
+      };
+      if (/@/.test(body)) s.rules = bodyRules(body, sheet, rule, changed, own).concat(s.rules); else own(body);
+      return rule;
+    }
     else if (name === 'position-try' && body !== null) { C = CSSPositionTryRule; s.cond = cond; s.style = ruleStyle(body, changed); }
     else if (name === 'property' && body !== null) { C = CSSPropertyRule; s.cond = cond; s.fields = descriptors(body); }
     else if (name === 'layer') { C = CSSLayerStatementRule; s.cond = cond; }
@@ -10039,6 +10086,8 @@ function readEffect(target, keyframes, options, fail) {
 // Of a CSS animation or transition: only what the rule says.
 function cssFrames(run) {
   if (run.transition) return [];
+  const own = run.pseudo && uaFrames(run);
+  if (own) return own;
   const find = rules => { for (const r of [...rules].reverse()) { if (r instanceof CSSKeyframesRule && r.name === run.name) return r; const inner = r.cssRules && !(r instanceof CSSKeyframesRule) && find(r.cssRules); if (inner) return inner; } return null; };
   for (const sheet of [...styleSheets(document)].reverse()) {
     let rule = null;
@@ -10046,6 +10095,18 @@ function cssFrames(run) {
     if (rule) return [...rule.cssRules].flatMap(r => r.keyText.split(',').map(t => { const at = parseFloat(t) / 100; return Object.assign({ offset: at, easing: 'ease', composite: 'auto' }, Object.fromEntries([...r.style].map(p => [cssName(p), r.style.getPropertyValue(p)])), { computedOffset: at }); })).sort((a, b) => a.offset - b.offset);
   }
   return [];
+}
+// The browser's own keyframes of a view transition.
+function uaFrames(run) {
+  const frame = (offset, composite, values) => Object.assign({ offset, easing: 'ease', composite }, values, { computedOffset: offset });
+  switch (run.name) {
+    case '-ua-view-transition-fade-in': return [frame(0, 'auto', { opacity: '0' }), frame(1, 'replace', { opacity: '1' })];
+    case '-ua-view-transition-fade-out': return [frame(0, 'replace', { opacity: '1' }), frame(1, 'auto', { opacity: '0' })];
+    case '-ua-mix-blend-mode-plus-lighter': return [0, 1].map(at => frame(at, 'auto', { mixBlendMode: 'plus-lighter' }));
+  }
+  if (!run.name.startsWith('-ua-view-transition-group-anim-')) return null;
+  const v = (I.wcN || (I.wcN = N.wc())).transitionPlaces(run.node);
+  return v.length < 6 ? null : [0, 1].map(at => frame(at, at ? 'replace' : 'auto', { width: v[3 * at], transform: v[3 * at + 2], height: v[3 * at + 1], backdropFilter: 'none' }));
 }
 const cssName = p => (p.startsWith('--') ? p : p === 'float' ? 'cssFloat' : p === 'offset' ? 'cssOffset' : p.replace(/-([a-z])/g, (m, c) => c.toUpperCase()));
 
@@ -10331,6 +10392,7 @@ function schedule(a) {
   const at = timeOf(a), left = s.rate > 0 ? (endOfAnim(s) - at) / s.rate : at / -s.rate;
   if (Number.isFinite(left)) s.timer = lateTimer(() => { settle(a, false); schedule(a); }, Math.max(0, Math.ceil(left)));
 }
+const PSEUDO_BOXES = /^::?(?:before|after|marker|first-letter|first-line|placeholder|backdrop)$/;
 // Tell the style engine about the animation as it is now.
 function changed(a, frames) {
   const s = a[KEY];
@@ -10341,13 +10403,16 @@ function changed(a, frames) {
     if (state === 'finished' && e && e.target && !s.finishedIs.settled) return;
     return detach(a, state !== 'idle' && (scrolled || state !== 'finished'));
   }
-  const id = nid(e.target), t = timingOf(s);
+  const boxed = PSEUDO_BOXES.test(e.pseudo ?? ''), pseudo = boxed ? '::' + e.pseudo.replace(/^:+/, '') : '';
+  const id = e.pseudo && !boxed ? (I.wcN || (I.wcN = N.wc())).pseudoNode(nid(e.target), e.pseudo) : nid(e.target), t = timingOf(s);
   if (s.live && s.live !== e.target) detach(a);
   s.live = e.target;
+  s.node = id;
+  s.box = pseudo;
   const set = animationSet(e.target);
   set.add(a);
   animated.add(set.ref);
-  if (e.pseudo || !e.frames.length) return;
+  if (id < 0 || !e.frames.length) return;
   const css = f => f.css.map(([k, v]) => `${animProp(k)}:${v}`).join(';');
   const list = frames || !s.shown ? e.frames.map(f => [f.computed, css(f), f.easing, (f.composite === 'auto' ? e.composite : f.composite) !== 'replace']) : undefined;
   const forever = v => (v === Infinity ? 3.2e7 : v / 1000);
@@ -10357,14 +10422,14 @@ function changed(a, frames) {
     if (!list && key === s.last) return;
     s.last = key;
   }
-  N.animate(id, s.seq, list, [forever(lengthOf(t)), t.delay / 1000, t.iterations, t.iterationStart, time / 1000, s.nextRate ?? s.rate], [t.direction, t.fill === 'auto' ? 'none' : t.fill, t.easing, stands ? 'paused' : 'running']);
+  N.animate(id, s.seq, list, [forever(lengthOf(t)), t.delay / 1000, t.iterations, t.iterationStart, time / 1000, s.nextRate ?? s.rate], [t.direction, t.fill === 'auto' ? 'none' : t.fill, t.easing, stands ? 'paused' : 'running', pseudo]);
   s.shown = true;
 }
 // It has no effect any more; `known`: `getAnimations()` still has it.
 function detach(a, known) {
   const s = a[KEY], el = s.live;
   if (!el || s.run) return;
-  if (s.shown) { s.shown = false; N.animateStop(nid(el), s.seq); }
+  if (s.shown) { s.shown = false; N.animateStop(s.node, s.seq, s.box); }
   if (known) return;
   s.live = false;
   const set = el[ANIMS];
@@ -10406,9 +10471,9 @@ class CSSTransition extends Animation { constructor() { illegal(); } get transit
 function cssAnimation(run) {
   if (run.js) return run.js.animation;
   const a = new Animation(null), s = a[KEY];
-  const easing = getComputedStyle(run.el)[run.transition ? 'transitionTimingFunction' : 'animationTimingFunction'];
-  const frames = [], timing = Object.assign({}, TIMING, { duration: run.duration * 1000, delay: run.delay * 1000, iterations: run.iterations, fill: run.transition ? 'backwards' : getComputedStyle(run.el).animationFillMode.split(',')[0], easing: run.transition ? easing.split(/,(?![^(]*\))/)[0] : 'linear' });
-  s.effect = makeEffect(run.el, frames, timing);
+  const style = getComputedStyle(run.el, run.pseudo), easing = style[run.transition ? 'transitionTimingFunction' : 'animationTimingFunction'];
+  const frames = [], timing = Object.assign({}, TIMING, { duration: run.duration * 1000, delay: run.delay * 1000, iterations: run.iterations, fill: run.transition ? 'backwards' : style.animationFillMode.split(',')[0], easing: run.transition ? easing.split(/,(?![^(]*\))/)[0] : 'linear' });
+  s.effect = makeEffect(run.el, frames, timing, run.pseudo);
   s.effect[KEY].anim = a;
   s.effect[KEY].run = s.run = run;
   if (run.driven) runsAlong(s, run);
@@ -10427,11 +10492,11 @@ function cssAnimation(run) {
 }
 // The timeline and range the style gives a CSS animation.
 function runsAlong(s, run) {
-  const style = getComputedStyle(run.el), k = style.animationName.split(',').findIndex(n => n.trim() === run.name);
+  const style = getComputedStyle(run.el, run.pseudo), k = style.animationName.split(',').findIndex(n => n.trim() === run.name);
   const item = p => { const list = String(style[p] || 'normal').split(/,(?![^(]*\))/); return list[Math.max(k, 0) % list.length].trim(); };
   const named = item('animationTimeline');
   if (named === 'none') s.timeline = null;
-  const [source, axis, subject, inset] = N.cssTimeline(nid(run.el), run.name);
+  const [source, axis, subject, inset] = N.cssTimeline(run.node, run.name);
   if (source === undefined) return;
   const view = subject !== '-1';
   s.timeline = Object.assign(Object.create((view ? ViewTimeline : ScrollTimeline).prototype), { [KEY]: {
@@ -10441,9 +10506,9 @@ function runsAlong(s, run) {
 }
 // Script changed the object of a run: take over its state.
 function steer(a) {
-  const s = a[KEY], run = s.run, id = nid(run.el);
+  const s = a[KEY], run = s.run, id = run.node;
   if (run.over) return;
-  const tell = (what, to = 0) => N.motionControl(id, run.name, run.transition, what, to);
+  const tell = (what, to = 0) => N.motionControl(id, run.name, run.transition, what, to, run.pseudo);
   const state = a.playState, at = timeOf(a), along = scrolls(s.timeline);
   if (state === 'idle') return tell('cancel');
   if (!along) tell('seek', at / 1000);
@@ -10459,7 +10524,7 @@ function steer(a) {
 const cancelScripted = Animation.prototype.cancel;
 defineProps(Animation.prototype, { cancel() {
   const s = this[KEY];
-  if (s.run && !s.run.over) N.motionControl(nid(s.run.el), s.run.name, s.run.transition, 'cancel', 0);
+  if (s.run && !s.run.over) N.motionControl(s.run.node, s.run.name, s.run.transition, 'cancel', 0, s.run.pseudo);
   cancelScripted.call(this);
 } });
 
@@ -10468,9 +10533,15 @@ const bySeq = (a, b) => a[KEY].seq - b[KEY].seq;
 const cssOf = node => I.cssRuns(node).sort((a, b) => b.transition - a.transition || a.seq - b.seq).map(cssAnimation);
 function animationsOf(el, options) {
   const id = nid(el), out = [...cssOf(id), ...[...(el[ANIMS] || [])].filter(running).sort(bySeq)];
-  if (options && options.subtree) for (const n of N.byTag(id, '*')) out.push(...animationsOf(wrap(n)));
-  return out;
+  if (options && options.subtree) {
+    out.push(...I.cssRuns(undefined).filter(r => r.pseudo && r.el === el).map(cssAnimation));
+    for (const n of N.byTag(id, '*')) out.push(...animationsOf(wrap(n)));
+    return out;
+  }
+  return out.filter(a => !a.effect || !a.effect.pseudoElement);
 }
+// Whether an animation of a pseudo-element that `own` accepts has not ended.
+I.pseudoPlays = own => [...animated].some(ref => { const el = ref.deref(); return el && [...el[ANIMS]].some(a => own(a[KEY].effect?.[KEY].pseudo) && (a.pending || ['running', 'paused'].includes(a.playState))); });
 // `DocumentOrShadowRoot.getAnimations()`.
 function subtreeAnimations(root) {
   const inside = a => { const el = a.effect && a.effect.target; return !!el && el.getRootNode() === root; };
@@ -10759,9 +10830,9 @@ I.WC = {
 };
 I.assign(I, { ShadowRoot, frameWindowById, parentWindow, framesObject, registerProperty });
 for (const [C, tag] of [[ShadowRoot, 'ShadowRoot'], [CustomElementRegistry, 'CustomElementRegistry'], [CSSStyleSheet, 'CSSStyleSheet'], [Animation, 'Animation'], [CSSAnimation, 'CSSAnimation'], [CSSTransition, 'CSSTransition'], [AnimationTimeline, 'AnimationTimeline'], [AnimationEffect, 'AnimationEffect'], [KeyframeEffect, 'KeyframeEffect'], [DocumentTimeline, 'DocumentTimeline'], [ScrollTimeline, 'ScrollTimeline'], [ViewTimeline, 'ViewTimeline'], [CSSRuleList, 'CSSRuleList'], [MediaList, 'MediaList'], [CSSRule, 'CSSRule'], [CSSStyleRule, 'CSSStyleRule'], [CSSGroupingRule, 'CSSGroupingRule'], [CSSConditionRule, 'CSSConditionRule'], [CSSMediaRule, 'CSSMediaRule'], [CSSSupportsRule, 'CSSSupportsRule'], [CSSContainerRule, 'CSSContainerRule'], [CSSScopeRule, 'CSSScopeRule'], [CSSPropertyRule, 'CSSPropertyRule'], [CSSLayerBlockRule, 'CSSLayerBlockRule'], [CSSLayerStatementRule, 'CSSLayerStatementRule'], [CSSImportRule, 'CSSImportRule'], [CSSFontFaceRule, 'CSSFontFaceRule'], [CSSKeyframesRule, 'CSSKeyframesRule'], [CSSKeyframeRule, 'CSSKeyframeRule'], [CSSPageRule, 'CSSPageRule'], [CSSNamespaceRule, 'CSSNamespaceRule'],
-  ...[CSSNestedDeclarations, CSSStartingStyleRule, CSSCounterStyleRule, CSSFontPaletteValuesRule, CSSViewTransitionRule, CSSPositionTryRule].map(C => [C, C.name])]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
+  ...[CSSNestedDeclarations, CSSStartingStyleRule, CSSCounterStyleRule, CSSFontPaletteValuesRule, CSSViewTransitionRule, CSSPositionTryRule, CSSFunctionRule, CSSFunctionDeclarations].map(C => [C, C.name])]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 ({ customElements, CustomElementRegistry, ShadowRoot, StyleSheet, CSSStyleSheet, StyleSheetList, CSSRuleList, CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSPropertyRule, CSSScopeRule, AnimationPlaybackEvent, CSSMediaRule,
-  CSSSupportsRule, CSSImportRule, CSSFontFaceRule, CSSKeyframesRule, CSSKeyframeRule, CSSPageRule, CSSNamespaceRule, CSSNestedDeclarations, CSSStartingStyleRule, CSSCounterStyleRule, CSSFontPaletteValuesRule, CSSViewTransitionRule, CSSPositionTryRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSContainerRule, MediaList,
+  CSSSupportsRule, CSSImportRule, CSSFontFaceRule, CSSKeyframesRule, CSSKeyframeRule, CSSPageRule, CSSNamespaceRule, CSSNestedDeclarations, CSSStartingStyleRule, CSSCounterStyleRule, CSSFontPaletteValuesRule, CSSViewTransitionRule, CSSPositionTryRule, CSSFunctionRule, CSSFunctionDeclarations, CSSLayerBlockRule, CSSLayerStatementRule, CSSContainerRule, MediaList,
   Animation, CSSAnimation, CSSTransition, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, ScrollTimeline, ViewTimeline });
 }
 //# chunk intl

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lumen_common::display::{CornerRadii, DisplayItem, DisplayList, DisplayListBuilder};
 use lumen_common::dom::{ChangeLog, Document, DomChange, ElementState, HtmlParser, NodeId};
@@ -28,7 +28,7 @@ use lumen_common::media::{
     PlayerState, VideoSurfaceRef,
 };
 use lumen_common::msg::{
-    EngineCommand, EngineEvent, Frame, InputEvent, LoadKind, TabId, TabSpawner,
+    EngineCommand, EngineEvent, Frame, InputEvent, LoadKind, SiteIconEvent, TabId, TabSpawner,
 };
 use lumen_common::net::{CacheMode, Fetcher, Request, Response};
 use lumen_common::prefs::EnginePrefs;
@@ -780,17 +780,37 @@ impl Harness {
         self.send(EngineCommand::Input(event));
     }
 
+    /// The next event, but for [`EngineEvent::SiteIcon`] (see
+    /// [`Self::next_icon`]): it follows every load.
     pub fn next(&self) -> EngineEvent {
-        let (tab, event) = self.events.recv_timeout(TIMEOUT).expect("engine event");
-        assert_eq!(tab, TAB);
-        event
+        loop {
+            let (tab, event) = self.events.recv_timeout(TIMEOUT).expect("engine event");
+            assert_eq!(tab, TAB);
+            if !matches!(event, EngineEvent::SiteIcon(_)) {
+                return event;
+            }
+        }
+    }
+
+    pub fn next_icon(&self) -> SiteIconEvent {
+        loop {
+            let (_, event) = self.events.recv_timeout(TIMEOUT).expect("engine event");
+            if let EngineEvent::SiteIcon(icon) = event {
+                return icon;
+            }
+        }
     }
 
     /// The next event within `wait`, if any.
     pub fn next_within(&self, wait: Duration) -> Option<EngineEvent> {
-        match self.events.recv_timeout(wait) {
-            Ok((_, event)) => Some(event),
-            Err(_) => None,
+        let end = Instant::now() + wait;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.events.recv_timeout(left) {
+                Ok((_, EngineEvent::SiteIcon(_))) => {}
+                Ok((_, event)) => return Some(event),
+                Err(_) => return None,
+            }
         }
     }
 
@@ -845,6 +865,7 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::LoadStarted { .. } => "LoadStarted",
             EngineEvent::NavigationCommitted { .. } => "NavigationCommitted",
             EngineEvent::TitleChanged(_) => "TitleChanged",
+            EngineEvent::SiteIcon(_) => "SiteIcon",
             EngineEvent::FrameReady(_) => "FrameReady",
             EngineEvent::LoadFinished => "LoadFinished",
             EngineEvent::LoadFailed { .. } => "LoadFailed",

@@ -118,6 +118,18 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     def!("powerEfficient", |sh, mime: String| -> bool {
         sh.services.media.power_efficient(&mime)
     });
+    // A media element matches `:playing` or `:paused`.
+    def!("playing", |sh,
+                     ctx: Ctx<'js>,
+                     raw: u32,
+                     on: bool|
+     -> Result<()> {
+        sh.with_doc_mut(|d| {
+            let id = crate::natives::node(&ctx, d, raw)?;
+            d.set_element_state(id, lumen_common::dom::ElementState::PLAYING, on);
+            Ok(())
+        })
+    });
     def!("activated", |sh| -> bool {
         sh.may_play_sound() || crate::mstream::capturing(&sh)
     });

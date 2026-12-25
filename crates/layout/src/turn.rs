@@ -189,7 +189,7 @@ impl TurnedStyles {
                     }
                 }
             }
-            stack.extend(doc.flat_children(n));
+            stack.extend(doc.layout_children(n));
         }
         out
     }

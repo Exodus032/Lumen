@@ -473,6 +473,7 @@ impl PageImage {
                 },
             })),
             natural_size: true,
+            inner: None,
             animation: None,
             origin_clean: true,
             partial: false,

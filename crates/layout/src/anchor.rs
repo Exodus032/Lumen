@@ -155,6 +155,20 @@ impl Anchors {
             .filter_map(|(&b, p)| Some((b, p.default_anchor?)))
     }
 
+    /// Every element that is an anchor or placed against one.
+    pub fn elements<'t>(&'t self, tree: &'t BoxTree) -> impl Iterator<Item = DomId> + 't {
+        let named = self.named.iter().filter_map(|n| match *n {
+            Named::Box(b) if usize::from(b) < tree.nodes.len() => tree.node(b).dom,
+            Named::Box(_) => None,
+            Named::Inline(d) => Some(d),
+        });
+        let placed = self.placed.iter();
+        let placed = placed.flat_map(|(&b, p)| [tree.node(b).dom, p.default_anchor]);
+        named
+            .chain(placed.flatten())
+            .chain(self.invokers.iter().flat_map(|&(a, b)| [a, b]))
+    }
+
     /// The positioned boxes that stick out of their containing block
     /// whatever option is taken.
     pub fn overflowing(tree: &BoxTree) -> impl Iterator<Item = DomId> + '_ {

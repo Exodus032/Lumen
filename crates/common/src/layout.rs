@@ -666,6 +666,29 @@ impl LayoutTree {
         }
     }
 
+    /// The map from fragment `i`'s layout coordinates to where it is
+    /// painted.
+    pub fn painted_map(&self, i: usize, geometry: &GeometryTables) -> Projective {
+        let (axis, planes) = geometry.maps(self);
+        let own = match axis {
+            Some(axis) => Projective::of_axis(&axis[i]),
+            None => {
+                let shifts = geometry.shifts.get_or_init(|| self.scroll_shifts());
+                let by = shifts.as_ref().and_then(|s| s.get(i)).copied();
+                let by = by.unwrap_or(Point::ZERO);
+                Projective::of_axis(&AxisTransform {
+                    offset_x: by.x,
+                    offset_y: by.y,
+                    ..AxisTransform::IDENTITY
+                })
+            }
+        };
+        match planes.and_then(|p| p.plane_of(i)) {
+            Some(plane) => plane.map.after(&own),
+            None => own,
+        }
+    }
+
     /// Whether fragment `i` is fixed to the viewport.
     pub fn viewport_fixed_in(&self, i: usize, geometry: &GeometryTables) -> bool {
         geometry
@@ -673,6 +696,57 @@ impl LayoutTree {
             .get_or_init(|| self.viewport_fixed())
             .as_ref()
             .is_some_and(|v| v.get(i).copied().unwrap_or(false))
+    }
+
+    /// The subtree of fragment `i` as a tree of its own, in the same
+    /// coordinates: without what surrounds it (transforms, clips, scrolling,
+    /// opacity) and without its own transform. The subtrees of the nodes
+    /// `omit` accepts are left out.
+    pub fn detached(&self, i: usize, omit: &dyn Fn(NodeId) -> bool) -> LayoutTree {
+        let end = self.subtree_end(i);
+        let mut kept: Vec<Option<u32>> = vec![None; end - i];
+        let mut fragments: Vec<Fragment> = Vec::new();
+        let mut next = i;
+        while next < end {
+            let f = &self.fragments[next];
+            if next > i && f.node.is_some_and(omit) {
+                next = self.subtree_end(next);
+                continue;
+            }
+            kept[next - i] = Some(fragments.len() as u32);
+            fragments.push(f.clone());
+            next += 1;
+        }
+        for f in &mut fragments {
+            f.children = f
+                .children
+                .iter()
+                .filter_map(|c| kept[c.index() - i].map(FragmentId))
+                .collect();
+        }
+        let root = &mut fragments[0].style;
+        if root.transform.is_some() || root.transform_matrix.is_some() {
+            let mut style = (**root).clone();
+            style.transform = None;
+            style.transform_matrix = None;
+            *root = Arc::new(style);
+        }
+        let transforms = self
+            .transforms
+            .iter()
+            .filter(|(f, _)| f.index() > i && f.index() < end)
+            .filter_map(|(f, t)| Some((FragmentId(kept[f.index() - i]?), *t)))
+            .collect();
+        LayoutTree {
+            fragments,
+            root: Some(FragmentId(0)),
+            document_size: self.document_size,
+            css_images: self.css_images.clone(),
+            transforms,
+            scroll_overflow: self.scroll_overflow.clone(),
+            scroll: self.scroll.clone(),
+            ..LayoutTree::default()
+        }
     }
 
     /// One past the last fragment of `i`'s subtree (fragments are in
@@ -1039,8 +1113,7 @@ impl LayoutTree {
         let local = maps.local(i, point)?;
         let round = !matches!(f.kind, FragmentKind::Text(_))
             && f.style.border_radius != [CornerRadius::ZERO; 4];
-        if !f.rect.contains(local) || round && !rounded_rect_touches(f.rect, border_radii(f), local)
-        {
+        if !f.rect.contains(local) || round && !touches_box(f, &EdgeSizes::ZERO, local) {
             return None;
         }
         if let Some(shape) = &f.style.clip_path
@@ -1086,11 +1159,7 @@ impl LayoutTree {
                 af.style.clips_contents() || matches!(af.kind, FragmentKind::Control(..));
             if clips_children
                 && route.clips(&af.style)
-                && !rounded_rect_touches(
-                    af.padding_box(),
-                    inner_radii(border_radii(af), &af.border),
-                    ancestor_point,
-                )
+                && !touches_box(af, &af.border, ancestor_point)
             {
                 return None;
             }
@@ -2231,6 +2300,26 @@ fn clip_shape_contains(shape: &crate::style::ClipShape, p: Point) -> bool {
     }
 }
 
+/// Whether the pixel at `p` touches what is `inset` in the border box of
+/// `f`, along its corners.
+fn touches_box(f: &Fragment, inset: &EdgeSizes, p: Point) -> bool {
+    let radii = border_radii(f);
+    if !radii.is_zero()
+        && let Some(shapes) = crate::corner::shapes(&f.style)
+    {
+        let points = crate::corner::outline(&f.rect, &radii, &shapes, inset);
+        return polygon_contains(&points, Point::new(p.x + 0.5, p.y + 0.5));
+    }
+    let r = f.rect;
+    let inner = Rect::new(
+        r.x + inset.left,
+        r.y + inset.top,
+        (r.width - inset.left - inset.right).max(0.0),
+        (r.height - inset.top - inset.bottom).max(0.0),
+    );
+    rounded_rect_touches(inner, inner_radii(radii, inset), p)
+}
+
 /// Whether the pixel at `p` touches `rect` with these corners (a click is a
 /// pixel for Chrome, too).
 fn rounded_rect_touches(rect: Rect, radii: crate::display::CornerRadii, p: Point) -> bool {
@@ -2504,6 +2593,13 @@ pub struct LayoutInput<'a> {
 pub trait LayoutEngine: Send + Sync {
     /// Full (non-incremental) layout of the document.
     fn layout(&self, input: &LayoutInput<'_>) -> LayoutTree;
+
+    /// Lay out the box of `root` (`::view-transition`, which the document's
+    /// own layout leaves out) in a tree of its own over the viewport.
+    fn layout_overlay(&self, input: &LayoutInput<'_>, root: NodeId) -> LayoutTree {
+        let _ = (input, root);
+        LayoutTree::default()
+    }
 
     /// Incremental relayout after changes confined to `controls` (text-entry
     /// `<input>`s / `<textarea>`s): value, selection, scroll offset, focus or

@@ -677,6 +677,7 @@ fn container_queries_gate_rules_by_the_named_container() {
             ContainerSize {
                 width: w,
                 height: 100.0,
+                ..Default::default()
             },
         );
         m
@@ -751,6 +752,7 @@ fn container_query_length_units_resolve_per_axis() {
         ContainerSize {
             width: 400.0,
             height: 300.0,
+            ..Default::default()
         },
     );
     // The inline-size container's block size is unknown/irrelevant.
@@ -759,6 +761,7 @@ fn container_query_length_units_resolve_per_axis() {
         ContainerSize {
             width: 200.0,
             height: 100.0,
+            ..Default::default()
         },
     );
     sizes.insert(
@@ -766,6 +769,7 @@ fn container_query_length_units_resolve_per_axis() {
         ContainerSize {
             width: 200.0,
             height: 50.0,
+            ..Default::default()
         },
     );
     let input = StyleInput {
@@ -845,6 +849,7 @@ fn container_query_length_units_in_math_functions() {
         ContainerSize {
             width: 300.0,
             height: 200.0,
+            ..Default::default()
         },
     );
     let input = StyleInput {

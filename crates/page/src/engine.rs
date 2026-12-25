@@ -545,6 +545,12 @@ pub(crate) struct Engine {
     /// A frame was painted for this document / it had content (Performance
     /// paint timing; each recorded once).
     pub(crate) painted: bool,
+    /// Scrollers that go to their snap positions.
+    pub(crate) snapping: Vec<crate::snap::Snapping>,
+    /// `pagereveal` fired for this document.
+    pub(crate) revealed: bool,
+    /// What the last document left for a view transition to this one.
+    pub(crate) handover: Option<crate::transition::Handover>,
     pub(crate) painted_contentful: bool,
     /// URL of the load in flight (final URL once committed).
     pub loading: Option<Url>,
@@ -720,6 +726,9 @@ impl Engine {
             content: Content::Blank,
             frame_dirty: false,
             painted: false,
+            snapping: Vec::new(),
+            revealed: false,
+            handover: None,
             painted_contentful: false,
             loading: None,
             load: None,
@@ -883,6 +892,9 @@ impl Engine {
                 }
                 if !self.parser_blocked() && st.doc.csp.as_ref().is_some_and(|csp| csp.pending()) {
                     at(now);
+                }
+                if animates && let Some(t) = self.snap_deadline() {
+                    at(t.max(frame_at));
                 }
                 if animates {
                     if self.frame_dirty || st.needs_update() {
@@ -1173,6 +1185,11 @@ impl Engine {
                 next,
             } => self.find(query, forward, next),
             EngineCommand::StopFind => self.stop_find(),
+            EngineCommand::FetchIcon => {
+                if let Some(state) = self.state() {
+                    state.borrow_mut().fetch_icon();
+                }
+            }
             EngineCommand::Print(settings) => self.print(Some(settings)),
             // No print job is waiting (it is consumed inside the job).
             EngineCommand::PrintDone => {}
@@ -1323,7 +1340,9 @@ impl Engine {
     }
 
     fn set_scroll(&mut self, pos: Point) {
-        self.move_document_scroll(pos);
+        if self.move_document_scroll(pos) {
+            self.snap_later(None);
+        }
     }
 
     /// Move the document scroll offset to `pos` (queues the window `scroll`
@@ -1341,7 +1360,13 @@ impl Engine {
         // translates.
         if let Content::Page(page) = &self.content {
             let mut st = page.state.borrow_mut();
-            if st.layout.has_sticky() || !st.layout.anchored.is_empty() || st.scroll_driven {
+            if st.layout.has_sticky()
+                || !st.layout.anchored.is_empty()
+                || st.scroll_driven
+                || st.transition.is_some()
+                || st.styles.has_scroll_queries()
+                || !st.scroll_boxes.is_empty()
+            {
                 st.repaint_all();
                 drop(st);
                 self.frame_dirty = true;
@@ -1514,7 +1539,14 @@ impl Engine {
     /// Dispatch a trusted event. Without a context one is created only when
     /// an inline `on<type>` handler could see the event (PLAN.md §8.2
     /// "Roles"). Returns whether `preventDefault()` was called.
-    pub fn dispatch(&mut self, target: EventTarget, event: DomEvent) -> bool {
+    pub fn dispatch(&mut self, mut target: EventTarget, event: DomEvent) -> bool {
+        // (Script never sees the nodes of pseudo-elements.)
+        if let EventTarget::Node(n) = target
+            && let Some(state) = self.state()
+            && state.borrow().doc.is_generated(n)
+        {
+            target = EventTarget::Node(state.borrow().doc.originating_element(n));
+        }
         if event.is_gesture()
             && let Some(state) = self.state()
         {
@@ -1884,6 +1916,11 @@ impl Engine {
             Content::Page(page) => (page.state.clone(), page.script.clone()),
             Content::Blank | Content::Crashed(_) => return,
         };
+        let paused = std::mem::take(&mut state.borrow_mut().user_scrolled);
+        for n in paused {
+            self.snap_later(Some(n));
+        }
+        self.snap_step(now);
         let wants = script
             .as_ref()
             .is_some_and(|c| c.borrow().wants_animation_frame());
@@ -1987,6 +2024,9 @@ impl Engine {
             st.set_media(self.media());
             st.update_style();
         }
+        if self.visible && !self.revealed {
+            self.reveal();
+        }
         // Pattern constraints need the script context (never created for them).
         if self.refresh_patterns() {
             state.borrow_mut().update_style();
@@ -2018,7 +2058,19 @@ impl Engine {
         {
             return;
         }
+        if st.transition.as_ref().is_some_and(|t| !t.is_active()) {
+            return;
+        }
         st.flush_layout();
+        st.snap_after_layout();
+        if !st.scroll_boxes.is_empty() && st.update_scroll_boxes() {
+            st.update_style();
+            st.flush_layout();
+        }
+        if st.update_scroll_states() {
+            st.update_style();
+            st.flush_layout();
+        }
         if st.update_timelines() {
             st.flush_layout();
         }
@@ -2036,12 +2088,23 @@ impl Engine {
         st.layout.css_images = Arc::clone(&st.css_images);
         st.layout.transparent_canvas = self.frame_parent.is_some();
         st.refresh_cues();
+        if st.transition.is_some() {
+            if st.paint_dirty || self.frame_dirty {
+                st.refresh_transition();
+            }
+            st.patch_roots = None;
+        }
+        let shown = st.transition_list();
         // The PDF viewer's lists have its highlights added, those of a drag
         // its picture: built afresh.
         let plain = st.pdf.is_none() && self.pointer.drag_image.is_none();
         let roots = st.patch_roots.replace(Vec::new()).filter(|_| plain);
         let repainted = std::mem::take(&mut st.repainted);
-        let mut list = match self.patched_list(&st.layout, roots, &repainted) {
+        let patched = match shown {
+            Some(list) => Some(list),
+            None => self.patched_list(&st.layout, roots, &repainted),
+        };
+        let mut list = match patched {
             Some(list) => list,
             // Room for the previous list's items plus a little growth, so
             // small updates (typing) never regrow the list while the shell

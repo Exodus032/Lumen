@@ -177,6 +177,16 @@ pub(crate) struct Sheet {
     /// `@page` rules without a page selector (also in conditional
     /// blocks), in order.
     pub pages: Vec<PageRule>,
+    pub extras: Extras,
+}
+
+/// Rules few sheets have.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Extras {
+    /// `@function` rules, in order.
+    pub functions: Vec<Arc<crate::subst::FunctionRule>>,
+    /// `@view-transition` rules, in order.
+    pub view_transitions: Vec<ViewTransitionRule>,
     /// Rules with `::cue`, in order.
     pub cues: Vec<CueRule>,
 }
@@ -187,6 +197,15 @@ pub(crate) struct CueRule {
     pub selectors: Arc<str>,
     pub block: Arc<str>,
     pub media: Option<Arc<MediaChain>>,
+}
+
+/// `@view-transition { navigation; types }`.
+#[derive(Clone, Debug)]
+pub(crate) struct ViewTransitionRule {
+    pub media: Option<Arc<MediaChain>>,
+    /// `navigation: auto`.
+    pub auto: bool,
+    pub types: Vec<Box<str>>,
 }
 
 /// `@position-try <name> { … }`.
@@ -237,6 +256,9 @@ pub(crate) enum RegSyntax {
     LengthPercentage,
     Number,
     Integer,
+    Percentage,
+    Angle,
+    Color,
 }
 
 impl RegSyntax {
@@ -246,6 +268,9 @@ impl RegSyntax {
             "<length-percentage>" => RegSyntax::LengthPercentage,
             "<number>" => RegSyntax::Number,
             "<integer>" => RegSyntax::Integer,
+            "<percentage>" => RegSyntax::Percentage,
+            "<angle>" => RegSyntax::Angle,
+            "<color>" => RegSyntax::Color,
             _ => RegSyntax::Tokens,
         }
     }
@@ -276,14 +301,23 @@ impl Stylesheet for Sheet {
     }
 
     fn cue_rules(&self, media: &MediaContext) -> Vec<(Arc<str>, Arc<str>)> {
-        if self.cues.is_empty() || !self.media.iter().all(|m| m.matches(media)) {
+        if self.extras.cues.is_empty() || !self.applies(media) {
             return Vec::new();
         }
         let applies = |r: &&CueRule| r.media.as_ref().is_none_or(|m| m.matches(media));
-        let rules = self.cues.iter().filter(applies);
+        let rules = self.extras.cues.iter().filter(applies);
         rules
             .map(|r| (r.selectors.clone(), r.block.clone()))
             .collect()
+    }
+
+    fn view_transition(&self, media: &MediaContext) -> Option<(bool, Vec<Box<str>>)> {
+        if self.extras.view_transitions.is_empty() || !self.applies(media) {
+            return None;
+        }
+        let applies = |r: &&ViewTransitionRule| r.media.as_ref().is_none_or(|m| m.matches(media));
+        let rule = self.extras.view_transitions.iter().rfind(applies)?;
+        Some((rule.auto, rule.types.clone()))
     }
 
     fn prefixed_layers(&self, prefix: &str) -> Option<Arc<dyn Stylesheet>> {
@@ -336,7 +370,7 @@ impl Stylesheet for Sheet {
             feature_values: self.feature_values.clone(),
             properties: self.properties.clone(),
             pages: self.pages.clone(),
-            cues: self.cues.clone(),
+            extras: self.extras.clone(),
         }))
     }
 
@@ -369,7 +403,7 @@ impl Stylesheet for Sheet {
             feature_values: self.feature_values.clone(),
             properties: self.properties.clone(),
             pages: self.pages.clone(),
-            cues: self.cues.clone(),
+            extras: self.extras.clone(),
         }))
     }
 }
@@ -393,7 +427,7 @@ pub(crate) fn parse_sheet(
     let mut feature_values = Vec::new();
     let mut properties = Vec::new();
     let mut pages = Vec::new();
-    let mut cues = Vec::new();
+    let mut extras = Extras::default();
     let mut layer_decls: Vec<Box<str>> = Vec::new();
     let mut anon = 0u32;
     {
@@ -408,7 +442,7 @@ pub(crate) fn parse_sheet(
             feature_values: &mut feature_values,
             properties: &mut properties,
             pages: &mut pages,
-            cues: &mut cues,
+            extras: &mut extras,
             cue: None,
             media: None,
             layer: None,
@@ -439,7 +473,7 @@ pub(crate) fn parse_sheet(
         feature_values,
         properties,
         pages,
-        cues,
+        extras,
     }
 }
 
@@ -483,7 +517,7 @@ pub(crate) fn scan_value<'i>(input: &mut Parser<'i>) -> PResult<(&'i str, bool, 
                 }
             }
             Token::Function(name) => {
-                if matches!(&*lower(name), "var" | "env") {
+                if crate::subst::is_substitution(&lower(name)) {
                     has_var = true;
                 }
                 has_var |= input.parse_nested_block(nested_has_var)?;
@@ -503,7 +537,7 @@ fn nested_has_var(input: &mut Parser<'_>) -> PResult<bool> {
     while let Ok(tok) = input.next() {
         match tok.clone() {
             Token::Function(name) => {
-                if matches!(&*lower(&name), "var" | "env") {
+                if crate::subst::is_substitution(&lower(&name)) {
                     found = true;
                 }
                 found |= input.parse_nested_block(nested_has_var)?;
@@ -526,6 +560,9 @@ pub(crate) fn parse_declaration(
     block: &mut DeclBlock,
 ) -> PResult<()> {
     let (text, important, has_var) = scan_value(input)?;
+    if has_var && !crate::subst::well_formed(text) {
+        return fail();
+    }
     if name.starts_with("--") {
         let value = match parse_wide_text(text) {
             Some(w) => CustomValue::Wide(w),
@@ -563,6 +600,7 @@ pub(crate) fn parse_declaration(
         return Ok(());
     }
     let name = crate::cssom::alias(&lname);
+    let has_var = has_var && substituted(name, text)?;
     let Some(prop) = lookup(name) else {
         return parse_other(name, text, important, has_var, base, block);
     };
@@ -612,6 +650,31 @@ pub(crate) fn parse_declaration(
         });
     }
     Ok(())
+}
+
+/// Whether `text`, which has substitution functions, can only be parsed for
+/// an element. Fails where a numeric function stands in the wrong place.
+pub(crate) fn substituted(name: &str, text: &str) -> PResult<bool> {
+    match crate::subst::contains(text) {
+        crate::subst::Contains::Nothing => Ok(false),
+        crate::subst::Contains::Numbers => {
+            let known = crate::subst::placeholder(text)
+                .and_then(|t| crate::media::declaration_valid(name, &t));
+            if known == Some(true) {
+                Ok(true)
+            } else {
+                fail()
+            }
+        }
+        // `content: attr(x)` is a part of the property's own grammar.
+        crate::subst::Contains::Anything => Ok(name != "content"
+            || crate::properties::parse_value_text(
+                PropName::Long(Prop::Content),
+                text,
+                &ValueCtx { base: None },
+            )
+            .is_err()),
+    }
 }
 
 /// `page-break-*: always` is `break-*: page`.
@@ -937,7 +1000,7 @@ struct SheetParser<'a> {
     feature_values: &'a mut Vec<Arc<FeatureValuesRule>>,
     properties: &'a mut Vec<PropertyRule>,
     pages: &'a mut Vec<PageRule>,
-    cues: &'a mut Vec<CueRule>,
+    extras: &'a mut Extras,
     /// The selectors just parsed, if there is a `::cue` in them.
     cue: Option<Arc<str>>,
     media: Option<Arc<MediaChain>>,
@@ -992,6 +1055,9 @@ enum AtPrelude {
     Starting,
     /// `@page` (`false`: with a page selector such as `:first`, ignored).
     Page(bool),
+    Function(crate::subst::FunctionRule),
+    /// `@view-transition`.
+    ViewTransition,
 }
 
 /// Preludes of the conditional/grouping at-rules shared by top-level and
@@ -1089,6 +1155,18 @@ pub(crate) enum QueryFeature {
         comparisons: Vec<Comparison>,
     },
     Orientation(Orientation),
+    /// `style(--a > 10px)`, `style(1 < --a <= 3)`: values or custom
+    /// properties compared in a chain.
+    StyleRange {
+        first: Arc<str>,
+        rest: Vec<(CompareOp, Arc<str>)>,
+    },
+    /// `scroll-state(<feature>[: <value>]?)`.
+    ScrollState {
+        feature: ScrollFeature,
+        /// The bits any of which must be set.
+        sides: u16,
+    },
     /// `style(--name)` or `style(--name: value)`.
     Style {
         name: Arc<str>,
@@ -1097,6 +1175,15 @@ pub(crate) enum QueryFeature {
     /// Valid syntax this engine cannot answer: never matches, negated or
     /// not.
     Unknown,
+}
+
+/// What `scroll-state()` asks of its container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrollFeature {
+    Stuck,
+    Snapped,
+    Scrollable,
+    Scrolled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1161,8 +1248,18 @@ impl ContainerQuery {
 
     /// The condition asks for custom properties of the container.
     pub(crate) fn needs_style(&self) -> bool {
+        self.condition.any(&|f| {
+            matches!(
+                f,
+                QueryFeature::Style { .. } | QueryFeature::StyleRange { .. }
+            )
+        })
+    }
+
+    /// The condition asks how the container is scrolled.
+    pub(crate) fn needs_scroll(&self) -> bool {
         self.condition
-            .any(&|f| matches!(f, QueryFeature::Style { .. }))
+            .any(&|f| matches!(f, QueryFeature::ScrollState { .. }))
     }
 }
 
@@ -1176,7 +1273,7 @@ impl QueryCondition {
     }
 
     /// `None` = unknown (Kleene logic, CSS Conditional 5).
-    fn matches(&self, ctx: &QueryContext<'_>) -> Option<bool> {
+    pub(crate) fn matches(&self, ctx: &QueryContext<'_>) -> Option<bool> {
         match self {
             QueryCondition::Feature(f) => f.matches(ctx),
             QueryCondition::And(list) => {
@@ -1215,6 +1312,21 @@ impl QueryFeature {
                     }
                 }
             }
+            QueryFeature::StyleRange { first, rest } => {
+                let mut left = measured(first, ctx)?;
+                for (op, right) in rest {
+                    let right = measured(right, ctx)?;
+                    if left.0 != right.0 || !op.holds(left.1, right.1) {
+                        return Some(false);
+                    }
+                    left = right;
+                }
+                true
+            }
+            QueryFeature::ScrollState { feature, sides } => {
+                let state = ctx.size?.scroll;
+                state.of(*feature as usize) & sides != 0
+            }
             QueryFeature::Orientation(o) => {
                 let size = ctx.size?;
                 (*o == Orientation::Landscape) == (size.width >= size.height)
@@ -1240,17 +1352,51 @@ impl QueryFeature {
                         QueryValue::Num(n) => *n,
                         QueryValue::Len(l) => l.px(&query_len_ctx(ctx.media, ctx.root_font), 0.0),
                     };
-                    match c.op {
-                        CompareOp::Lt => v < rhs,
-                        CompareOp::Le => v <= rhs,
-                        CompareOp::Gt => v > rhs,
-                        CompareOp::Ge => v >= rhs,
-                        CompareOp::Eq => (v - rhs).abs() < 1e-4,
-                    }
+                    c.op.holds(v, rhs)
                 })
             }
         })
     }
+}
+
+impl CompareOp {
+    fn holds(self, a: f32, b: f32) -> bool {
+        match self {
+            CompareOp::Lt => a < b,
+            CompareOp::Le => a <= b,
+            CompareOp::Gt => a > b,
+            CompareOp::Ge => a >= b,
+            CompareOp::Eq => (a - b).abs() < 1e-4,
+        }
+    }
+}
+
+/// The number one side of a style range stands for, with its type.
+fn measured(side: &str, ctx: &QueryContext<'_>) -> Option<(u8, f32)> {
+    let text = if side.starts_with("--") {
+        (ctx.custom)(side)?.to_string()
+    } else {
+        crate::subst::substitute(side, &mut |n| (ctx.custom)(n))?
+    };
+    let whole = |f: &dyn Fn(&mut Parser<'_>) -> PResult<f32>| {
+        Parser::new(&text).parse_entirely(|i| f(i)).ok()
+    };
+    if let Some(n) = whole(&|i| crate::values::parse_number(i)) {
+        return Some((0, n));
+    }
+    let length = Parser::new(&text)
+        .parse_entirely(|i| crate::values::parse_length(i, crate::values::L))
+        .ok();
+    if let Some(l) = length {
+        return Some((1, l.px(&query_len_ctx(ctx.media, ctx.root_font), 0.0)));
+    }
+    if let Some(p) = text.trim().strip_suffix('%').and_then(|p| p.parse().ok()) {
+        return Some((2, p));
+    }
+    if let Some(a) = whole(&|i| crate::values::parse_angle(i)) {
+        return Some((3, a));
+    }
+    whole(&|i| crate::values::parse_time(i)).map(|t| (4, t))
 }
 
 fn query_len_ctx(media: &MediaContext, root_font: f32) -> LenCtx {
@@ -1335,6 +1481,7 @@ fn parse_query_in_parens(input: &mut Parser<'_>) -> PResult<QueryCondition> {
             };
             Ok::<_, ParseError<()>>(match name.as_str() {
                 "style" => parse_style_query(&mut Parser::new(&text)),
+                "scroll-state" => parse_scroll_query(&mut Parser::new(&text)),
                 _ => Ok(QueryCondition::Feature(QueryFeature::Unknown)),
             })
         })?;
@@ -1349,9 +1496,146 @@ fn parse_query_in_parens(input: &mut Parser<'_>) -> PResult<QueryCondition> {
     })
 }
 
+/// Inside `scroll-state(…)`: features combined with `not`, `and` and `or`.
+fn parse_scroll_query(input: &mut Parser<'_>) -> PResult<QueryCondition> {
+    fn part(input: &mut Parser<'_>) -> PResult<QueryCondition> {
+        if input.try_parse(|i| i.expect_ident_matching("not")).is_ok() {
+            return Ok(QueryCondition::Not(Box::new(part(input)?)));
+        }
+        input.expect_parenthesis_block()?;
+        input.parse_nested_block(parse_scroll_query)
+    }
+    use lumen_common::style::ScrollBits as S;
+    let state = input.state();
+    let feature = match ident_word(input).as_deref() {
+        Ok("stuck") => Some(ScrollFeature::Stuck),
+        Ok("snapped") => Some(ScrollFeature::Snapped),
+        Ok("scrollable") => Some(ScrollFeature::Scrollable),
+        Ok("scrolled") => Some(ScrollFeature::Scrolled),
+        _ => None,
+    };
+    if let Some(feature) = feature {
+        let any = QueryCondition::Feature(QueryFeature::ScrollState {
+            feature,
+            sides: S::ALL,
+        });
+        if input.is_exhausted() {
+            return Ok(any);
+        }
+        input.expect_colon()?;
+        let word = ident_word(input)?;
+        input.expect_exhausted()?;
+        let snap = feature == ScrollFeature::Snapped;
+        let sides = match word.as_str() {
+            "none" => return Ok(QueryCondition::Not(Box::new(any))),
+            "x" | "inline" => S::LEFT | S::RIGHT,
+            "y" | "block" => S::TOP | S::BOTTOM,
+            "both" if snap => {
+                let one =
+                    |sides| QueryCondition::Feature(QueryFeature::ScrollState { feature, sides });
+                return Ok(QueryCondition::And(vec![
+                    one(S::LEFT | S::RIGHT),
+                    one(S::TOP | S::BOTTOM),
+                ]));
+            }
+            _ if snap => return fail(),
+            "top" | "block-start" => S::TOP,
+            "right" | "inline-end" => S::RIGHT,
+            "bottom" | "block-end" => S::BOTTOM,
+            "left" | "inline-start" => S::LEFT,
+            _ => return fail(),
+        };
+        return Ok(QueryCondition::Feature(QueryFeature::ScrollState {
+            feature,
+            sides,
+        }));
+    }
+    input.reset(&state);
+    let mut list = vec![part(input)?];
+    let mut or = None;
+    while !input.is_exhausted() {
+        let is_or = match ident_word(input)?.as_str() {
+            "or" => true,
+            "and" => false,
+            _ => return fail(),
+        };
+        if *or.get_or_insert(is_or) != is_or {
+            return fail();
+        }
+        list.push(part(input)?);
+    }
+    Ok(match or {
+        None => list.remove(0),
+        Some(true) => QueryCondition::Or(list),
+        Some(false) => QueryCondition::And(list),
+    })
+}
+
+/// `<value> [<op> <value>]{1,2}` with a custom property somewhere.
+fn parse_style_range(input: &mut Parser<'_>) -> PResult<QueryFeature> {
+    let mut sides: Vec<Arc<str>> = Vec::new();
+    let mut ops: Vec<CompareOp> = Vec::new();
+    let mut start = input.position();
+    let mut end = start;
+    while let Ok(tok) = input.next_including_whitespace().cloned() {
+        let op = match tok {
+            Token::Delim('<') => CompareOp::Lt,
+            Token::Delim('>') => CompareOp::Gt,
+            Token::Delim('=') => CompareOp::Eq,
+            Token::Colon => return fail(),
+            _ => {
+                if matches!(tok, Token::Function(_) | Token::ParenthesisBlock) {
+                    input.parse_nested_block(|i| -> PResult<()> {
+                        while i.next().is_ok() {}
+                        Ok(())
+                    })?;
+                }
+                end = input.position();
+                continue;
+            }
+        };
+        sides.push(input.slice(start..end).trim().into());
+        let equal = op != CompareOp::Eq
+            && input
+                .try_parse(|i| match i.next_including_whitespace() {
+                    Ok(Token::Delim('=')) => Ok(()),
+                    _ => fail(),
+                })
+                .is_ok();
+        ops.push(match (op, equal) {
+            (CompareOp::Lt, true) => CompareOp::Le,
+            (CompareOp::Gt, true) => CompareOp::Ge,
+            (op, _) => op,
+        });
+        start = input.position();
+        end = start;
+    }
+    sides.push(input.slice(start..end).trim().into());
+    let same_way = match ops.as_slice() {
+        [_] => true,
+        [a, b] => {
+            let less = |o: &CompareOp| matches!(o, CompareOp::Lt | CompareOp::Le);
+            *a != CompareOp::Eq && *b != CompareOp::Eq && less(a) == less(b)
+        }
+        _ => false,
+    };
+    if !same_way || sides.iter().any(|s| s.is_empty()) {
+        return fail();
+    }
+    let mut sides = sides.into_iter();
+    let first = sides.next().expect("two or three");
+    Ok(QueryFeature::StyleRange {
+        first,
+        rest: ops.into_iter().zip(sides).collect(),
+    })
+}
+
 /// Inside `style(…)`: a declaration or a custom property's name, combined
 /// with `not`, `and` and `or`.
-fn parse_style_query(input: &mut Parser<'_>) -> PResult<QueryCondition> {
+pub(crate) fn parse_style_query(input: &mut Parser<'_>) -> PResult<QueryCondition> {
+    if let Ok(range) = input.try_parse(parse_style_range) {
+        return Ok(QueryCondition::Feature(range));
+    }
     fn part(input: &mut Parser<'_>) -> PResult<QueryCondition> {
         if input.try_parse(|i| i.expect_ident_matching("not")).is_ok() {
             return Ok(QueryCondition::Not(Box::new(part(input)?)));
@@ -1600,7 +1884,7 @@ impl SheetParser<'_> {
             feature_values: self.feature_values,
             properties: self.properties,
             pages: self.pages,
-            cues: self.cues,
+            extras: self.extras,
             cue: None,
             media,
             layer,
@@ -1683,6 +1967,11 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                 Ok(AtPrelude::Property(Arc::from(&*name)))
             }
             "scope" => parse_scope_prelude(input).map(AtPrelude::Scope),
+            "function" => crate::subst::parse_function_prelude(input).map(AtPrelude::Function),
+            "view-transition" => {
+                input.expect_exhausted()?;
+                Ok(AtPrelude::ViewTransition)
+            }
             "page" => {
                 let plain = input.is_exhausted();
                 while input.next().is_ok() {}
@@ -1717,6 +2006,7 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
             AtPrelude::FeatureValues(_) => Err(()),
             AtPrelude::Container(_) | AtPrelude::Property(_) | AtPrelude::Scope(_) => Err(()),
             AtPrelude::Page(_) | AtPrelude::Starting => Err(()),
+            AtPrelude::Function(_) | AtPrelude::ViewTransition => Err(()),
         }
     }
 
@@ -1802,6 +2092,15 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                 self.font_faces
                     .extend(crate::fontface::parse_font_face(input, self.base));
             }
+            AtPrelude::Function(mut rule) => {
+                rule.media = self.media.clone();
+                rule.body = crate::subst::parse_function_body(input, &[]);
+                self.extras.functions.push(Arc::new(rule));
+            }
+            AtPrelude::ViewTransition => {
+                let rule = parse_view_transition(input, self.media.clone());
+                self.extras.view_transitions.push(rule);
+            }
             AtPrelude::Property(name) => {
                 if let Some(rule) = parse_property_body(name, input) {
                     self.properties.push(rule);
@@ -1826,6 +2125,33 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
         }
         Ok(())
     }
+}
+
+/// The descriptors of `@view-transition`.
+fn parse_view_transition(
+    input: &mut Parser<'_>,
+    media: Option<Arc<MediaChain>>,
+) -> ViewTransitionRule {
+    let mut rule = ViewTransitionRule {
+        media,
+        auto: false,
+        types: Vec::new(),
+    };
+    let start = input.position();
+    while input.next().is_ok() {}
+    for (name, value) in lumen_common::style::declarations(input.slice_from(start)) {
+        let words: Vec<&str> = value.split_ascii_whitespace().collect();
+        match (&*name, words.as_slice()) {
+            ("navigation", ["auto"]) => rule.auto = true,
+            ("navigation", ["none"]) => rule.auto = false,
+            ("types", ["none"]) => rule.types.clear(),
+            ("types", list) if !list.is_empty() => {
+                rule.types = list.iter().map(|&t| t.into()).collect();
+            }
+            _ => {}
+        }
+    }
+    rule
 }
 
 /// Whether `@position-try` rules may set `prop` (CSS Anchor Positioning
@@ -2102,7 +2428,7 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
             self.starting,
         );
         if let Some(selectors) = cue {
-            self.cues.push(CueRule {
+            self.extras.cues.push(CueRule {
                 selectors,
                 block: input.slice_from(start).into(),
                 media: self.media.clone(),
@@ -2289,6 +2615,8 @@ impl<'i> AtRuleParser<'i> for NestedParser<'_, '_> {
             | AtPrelude::Scope(_)
             | AtPrelude::PositionTry(_)
             | AtPrelude::FeatureValues(_)
+            | AtPrelude::Function(_)
+            | AtPrelude::ViewTransition
             | AtPrelude::Page(_) => {
                 while input.next().is_ok() {}
                 return Ok(());
@@ -2503,7 +2831,8 @@ mod tests {
             q,
             ContainerSize {
                 width: 600.0,
-                height: 400.0
+                height: 400.0,
+                ..Default::default()
             },
             &media,
             16.0
@@ -2512,7 +2841,8 @@ mod tests {
             q,
             ContainerSize {
                 width: 400.0,
-                height: 500.0
+                height: 500.0,
+                ..Default::default()
             },
             &media,
             16.0
@@ -2522,7 +2852,8 @@ mod tests {
             q,
             ContainerSize {
                 width: 500.0,
-                height: 100.0
+                height: 100.0,
+                ..Default::default()
             },
             &media,
             16.0
@@ -2531,7 +2862,8 @@ mod tests {
             q,
             ContainerSize {
                 width: 800.0,
-                height: 100.0
+                height: 100.0,
+                ..Default::default()
             },
             &media,
             16.0
@@ -2541,7 +2873,8 @@ mod tests {
             q,
             ContainerSize {
                 width: 150.0,
-                height: 10.0
+                height: 10.0,
+                ..Default::default()
             },
             &media,
             16.0
@@ -2550,7 +2883,8 @@ mod tests {
             q,
             ContainerSize {
                 width: 50.0,
-                height: 10.0
+                height: 10.0,
+                ..Default::default()
             },
             &media,
             16.0
@@ -2572,7 +2906,8 @@ mod tests {
             q,
             ContainerSize {
                 width: 150.0,
-                height: 40.0
+                height: 40.0,
+                ..Default::default()
             },
             &media,
             16.0
@@ -2581,7 +2916,8 @@ mod tests {
             q,
             ContainerSize {
                 width: 90.0,
-                height: 40.0
+                height: 40.0,
+                ..Default::default()
             },
             &media,
             16.0
@@ -2590,7 +2926,8 @@ mod tests {
             q,
             ContainerSize {
                 width: 150.0,
-                height: 60.0
+                height: 60.0,
+                ..Default::default()
             },
             &media,
             16.0

@@ -273,6 +273,8 @@ pub(crate) struct RuleIndex {
     pub slotted: Vec<Entry>,
     /// `::part()` selectors.
     pub parts: Vec<Entry>,
+    /// Selectors of pseudo-elements that are nodes.
+    pub generated: Vec<Entry>,
 }
 
 impl RuleIndex {
@@ -283,6 +285,7 @@ impl RuleIndex {
             || !self.hosts.is_empty()
             || !self.slotted.is_empty()
             || !self.parts.is_empty()
+            || !self.generated.is_empty()
     }
 
     pub fn build(sheets: &[&Sheet], media: &MediaContext, quirks: bool) -> RuleIndex {
@@ -313,7 +316,8 @@ impl RuleIndex {
                     use crate::selectors::ShadowPseudo;
                     match sel.shadow.as_deref() {
                         Some(ShadowPseudo::Slotted(_)) => ix.slotted.push(e),
-                        Some(ShadowPseudo::Part(_)) => ix.parts.push(e),
+                        Some(ShadowPseudo::Part(..)) => ix.parts.push(e),
+                        Some(ShadowPseudo::Generated { .. }) => ix.generated.push(e),
                         None if sel.subject_has_host() => ix.hosts.push(e),
                         None => {
                             for k in subject_classes(sel, quirks) {
@@ -337,6 +341,7 @@ impl RuleIndex {
         ix.hosts.shrink_to_fit();
         ix.slotted.shrink_to_fit();
         ix.parts.shrink_to_fit();
+        ix.generated.shrink_to_fit();
         ix.elements.shrink();
         ix.pseudos.shrink();
         ix

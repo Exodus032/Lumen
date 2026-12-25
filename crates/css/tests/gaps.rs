@@ -339,8 +339,6 @@ fn unmodelled_grammar_gates_supports() {
         "align-items: left",
         "max-width: auto",
         "transition-duration: -1s",
-        // Claiming it would hide the pages' own fallbacks.
-        "corner-shape: squircle",
     ] {
         assert!(!supports(bad), "{bad}");
     }

@@ -18,6 +18,7 @@ use lumen_common::dom::{Document, NodeId};
 use lumen_common::image::{ImageDecoder, ImageRef};
 use lumen_common::integrity::Integrity;
 use lumen_common::media::MediaService;
+use lumen_common::msg::SiteIcon;
 use lumen_common::net::{
     CacheMode, Client, Credentials, Destination, Fetcher, Mode, Request, Response, Tainting,
 };
@@ -280,6 +281,8 @@ pub(crate) enum Target {
         key: u64,
         inline: bool,
     },
+    /// The document's icon (does not delay `load`).
+    Icon(Url),
     /// Source `source` of an `@font-face` rule (raw bytes, registered by
     /// the tab thread, which tries the next source on failure).
     Font { face: FontFace, source: usize },
@@ -288,6 +291,7 @@ pub(crate) enum Target {
 /// What a job does on its helper thread.
 pub(crate) enum Work {
     Image(ImageSource),
+    Icon(Url),
     Font(Url),
     Script {
         url: Url,
@@ -313,6 +317,7 @@ pub(crate) enum Work {
 
 pub(crate) enum Payload {
     Image(Option<ImageRef>),
+    Icon(Option<(u32, SiteIcon)>),
     Script(Option<scripts::ScriptSource>),
     Sheets(Vec<Arc<dyn Stylesheet>>),
     Font(Option<Vec<u8>>),
@@ -322,6 +327,7 @@ impl Work {
     fn failed(&self) -> Payload {
         match self {
             Work::Image(_) => Payload::Image(None),
+            Work::Icon(_) => Payload::Icon(None),
             Work::Script { .. } => Payload::Script(None),
             Work::Tree { .. } | Work::Imports { .. } => Payload::Sheets(Vec::new()),
             Work::Font(_) => Payload::Font(None),
@@ -331,6 +337,7 @@ impl Work {
     fn run(self, cx: &FetchCx) -> Payload {
         match self {
             Work::Image(source) => Payload::Image(cx.image(&source)),
+            Work::Icon(url) => Payload::Icon(crate::icons::fetch(cx, &url)),
             Work::Font(url) => Payload::Font(cx.font(&url)),
             Work::Script {
                 url,

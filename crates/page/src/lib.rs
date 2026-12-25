@@ -83,6 +83,7 @@
 
 mod address;
 mod autofill;
+mod boxes;
 mod canvas;
 mod controls;
 mod css;
@@ -102,6 +103,7 @@ mod frames;
 mod framing;
 mod group;
 mod host;
+mod icons;
 mod images;
 mod ime;
 mod input;
@@ -122,11 +124,14 @@ mod scripts;
 mod selection;
 mod selects;
 mod session;
+mod snap;
 mod state;
 mod svg;
 mod targets;
 mod timelines;
+mod transition;
 mod view_source;
+mod viewer;
 mod vitals;
 mod windows;
 

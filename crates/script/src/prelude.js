@@ -231,10 +231,11 @@ function pin(id) {
 }
 // Whether leaving the page asks it first, as Rust knows it (`N.guard`).
 let guarded = false;
-const guards = () => {
-  const h = G[HS] && G[HS].get('beforeunload'), list = G[LS] && G[LS].get('beforeunload');
-  return !!(h && h.fn) || (!!list && list.some(l => !l.handler)) || (hasOwn(G, 'onbeforeunload') && typeof G.onbeforeunload === 'function');
+const guards = (type = 'beforeunload') => {
+  const h = G[HS] && G[HS].get(type), list = G[LS] && G[LS].get(type), on = 'on' + type;
+  return !!(h && h.fn) || (!!list && list.some(l => !l.handler)) || (hasOwn(G, on) && typeof G[on] === 'function');
 };
+I.hears = guards;
 // `mark()` adds 1 per entry: more means the entry changed the DOM.
 let sweptEpoch = 0;
 I.sweep = () => {
@@ -627,12 +628,12 @@ class EventTarget {
 
 // Event handler content/IDL attributes (`onclick`, `window.onload`, …).
 // Space-delimited name lists (cheaper than Sets of strings).
-const HANDLER_EVENTS = ' pointerlockchange pointerlockerror animationcancel beforematch contentvisibilityautostatechange contextlost contextrestored cuechange mousewheel pointerrawupdate scrollsnapchange scrollsnapchanging transitioncancel abort beforetoggle command emptied gotpointercapture lostpointercapture selectstart transitionrun transitionstart webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend afterprint animationend animationiteration animationstart auxclick beforeinput beforeprint beforeunload blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange ended error focus focusin focusout formdata fullscreenchange fullscreenerror hashchange input invalid keydown keypress keyup languagechange load loadeddata loadedmetadata loadend loadstart message messageerror mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup offline online open pagehide pageshow paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup popstate progress ratechange readystatechange rejectionhandled reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange slotchange stalled storage submit suspend timeout timeupdate toggle transitionend unhandledrejection unload visibilitychange volumechange waiting webkitfullscreenchange webkitfullscreenerror wheel devicemotion deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected ';
-const WINDOW_REFLECTED = ' afterprint beforeprint beforeunload blur error focus hashchange languagechange load message messageerror offline online pagehide pageshow popstate rejectionhandled resize scroll storage unhandledrejection unload ';
+const HANDLER_EVENTS = ' pointerlockchange pointerlockerror animationcancel beforematch contentvisibilityautostatechange contextlost contextrestored cuechange mousewheel pointerrawupdate scrollsnapchange scrollsnapchanging transitioncancel abort beforetoggle command emptied gotpointercapture lostpointercapture selectstart transitionrun transitionstart webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend afterprint animationend animationiteration animationstart auxclick beforeinput beforeprint beforeunload blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange ended error focus focusin focusout formdata fullscreenchange fullscreenerror hashchange input invalid keydown keypress keyup languagechange load loadeddata loadedmetadata loadend loadstart message messageerror mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup offline online open pagehide pagereveal pageshow pageswap paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup popstate progress ratechange readystatechange rejectionhandled reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange slotchange stalled storage submit suspend timeout timeupdate toggle transitionend unhandledrejection unload visibilitychange volumechange waiting webkitfullscreenchange webkitfullscreenerror wheel devicemotion deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected ';
+const WINDOW_REFLECTED = ' afterprint beforeprint beforeunload blur error focus hashchange languagechange load message messageerror offline online pagehide pagereveal pageshow pageswap popstate rejectionhandled resize scroll storage unhandledrejection unload ';
 const WINDOW_EVENTS = ' devicemotion deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected ';
 // Those that are no attributes of elements; `Document` and `Element` have a
 // few of their own.
-const NOT_OF_ELEMENTS = ' pointerlockchange pointerlockerror afterprint beforeprint beforeunload focusin focusout fullscreenchange fullscreenerror hashchange languagechange loadend message messageerror offline online open pagehide pageshow popstate readystatechange rejectionhandled storage timeout unhandledrejection unload visibilitychange webkitfullscreenchange webkitfullscreenerror devicemotion deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected ';
+const NOT_OF_ELEMENTS = ' pointerlockchange pointerlockerror afterprint beforeprint beforeunload focusin focusout fullscreenchange fullscreenerror hashchange languagechange loadend message messageerror offline online open pagehide pagereveal pageshow pageswap popstate readystatechange rejectionhandled storage timeout unhandledrejection unload visibilitychange webkitfullscreenchange webkitfullscreenerror devicemotion deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected ';
 const FULLSCREEN_EVENTS = ' fullscreenchange fullscreenerror webkitfullscreenchange webkitfullscreenerror ';
 const windowReflected = type => WINDOW_REFLECTED.includes(' ' + type + ' ');
 // The old names a trusted event reaches listeners by that have none for the
@@ -1402,6 +1403,7 @@ I.docFrames = () => N.frameList().filter(e => {
 // remove closing dialogs and toasts). Rows: [node, name, transition,
 // delay s, duration s, iterations].
 // (The `dom` chunk dispatches them.)
+I.trusted = makeTrusted;
 I.motion = (rows, later) => { loadChunk('dom'); I.motionEvents(rows, { addTimer, clearTimer, makeTrusted, dispatch }, later); };
 I.userSelection = (a, ao, f, fo) => { loadChunk('range'); I.setUserSelection(a, ao, f, fo); };
 I.edit = (command, data, caret) => { loadChunk('editing'); return I.editCommand(command, data, caret); };
@@ -1622,7 +1624,7 @@ const windowFns = {
     if (el !== null && typeof el === 'object' && el[OWNER] != null && el[OWNER] !== DOCID) { const w = el.ownerDocument.defaultView; if (w && w !== G) return w.getComputedStyle(el, pseudo); }
     if (el === null || typeof el !== 'object' || !(ID in el) || N.kind(el[ID]) !== 1) throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.");
     const id = el[ID];
-    let p = pseudo == null ? null : String(pseudo).replace(/^:+/, '').toLowerCase();
+    let p = pseudo == null ? null : String(pseudo).replace(/^:+/, '');
     if (p === '') p = null;
     loadChunk('dom');
     return I.styleDecl(id, true, p);
@@ -1711,7 +1713,8 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'intl Intl;'
   + 'xml XMLDocument XPathEvaluator XPathExpression XPathResult;'
   + 'urlpattern URLPattern;'
-  + 'misc Touch TouchList TouchEvent DeviceMotionEvent DeviceMotionEventAcceleration DeviceMotionEventRotationRate DeviceOrientationEvent DataTransferItem DataTransferItemList CaretPosition CommandEvent CloseWatcher ViewTransition ViewTransitionTypeSet QuotaExceededError TaskPriorityChangeEvent WebGLContextEvent;'
+  + 'transition ViewTransition ViewTransitionTypeSet PageSwapEvent PageRevealEvent;'
+  + 'misc Touch TouchList TouchEvent DeviceMotionEvent DeviceMotionEventAcceleration DeviceMotionEventRotationRate DeviceOrientationEvent DataTransferItem DataTransferItemList CaretPosition CommandEvent CloseWatcher QuotaExceededError TaskPriorityChangeEvent WebGLContextEvent;'
   + 'win ErrorEvent FocusEvent InputEvent HashChangeEvent PopStateEvent PromiseRejectionEvent CryptoKey SubtleCrypto PerformanceNavigationTiming PerformanceResourceTiming PerformancePaintTiming PerformanceTiming IdleDeadline DOMStringList SpeechSynthesisEvent SpeechSynthesisErrorEvent webkitRequestAnimationFrame webkitCancelAnimationFrame;'
   + 'dom DOMRectList FontFaceSetLoadEvent WebKitCSSMatrix;'
   + 'named Image Audio Option;'
@@ -1720,7 +1723,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'extra ResizeObserverSize WebKitMutationObserver;'
   + 'forms HTMLAllCollection HTMLFormControlsCollection HTMLOptionsCollection;'
   + 'media TextTrack TextTrackCue TextTrackCueList TextTrackList TrackEvent VTTCue;'
-  + 'wc AnimationPlaybackEvent CSSConditionRule CSSPropertyRule CSSScopeRule CSSNestedDeclarations CSSStartingStyleRule CSSCounterStyleRule CSSFontPaletteValuesRule CSSViewTransitionRule CSSPositionTryRule;'
+  + 'wc AnimationPlaybackEvent CSSConditionRule CSSPropertyRule CSSScopeRule CSSNestedDeclarations CSSStartingStyleRule CSSCounterStyleRule CSSFontPaletteValuesRule CSSViewTransitionRule CSSPositionTryRule CSSFunctionRule CSSFunctionDeclarations;'
   + 'svg SVGAnimatedEnumeration SVGAnimatedNumber SVGAnimatedTransformList SVGMetadataElement SVGPreserveAspectRatio SVGTransformList;'
   + 'svgmore SVGAngle SVGAnimatedBoolean SVGAnimatedInteger SVGAnimatedNumberList SVGNumber SVGNumberList SVGPointList SVGStringList SVGUnitTypes SVGComponentTransferFunctionElement SVGFEBlendElement SVGFEColorMatrixElement SVGFEComponentTransferElement SVGFECompositeElement SVGFEConvolveMatrixElement SVGFEDiffuseLightingElement SVGFEDisplacementMapElement SVGFEDistantLightElement SVGFEDropShadowElement SVGFEFloodElement SVGFEFuncAElement SVGFEFuncBElement SVGFEFuncGElement SVGFEFuncRElement SVGFEGaussianBlurElement SVGFEImageElement SVGFEMergeElement SVGFEMergeNodeElement SVGFEMorphologyElement SVGFEOffsetElement SVGFEPointLightElement SVGFESpecularLightingElement SVGFESpotLightElement SVGFETileElement SVGFETurbulenceElement;'
   + 'trusted trustedTypes TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory;'
@@ -1988,5 +1991,7 @@ I.mediaEvents = (id, events) => { loadChunk('media'); if (I.mediaReady) I.mediaE
 I.cspViolation = (id, init) => { loadChunk('win'); I.violationEvent(id >= 0 && N.connected(id) ? wrap(id) : document, init); };
 // `message` events from another realm (`ScriptContext::deliver_message`).
 I.deliverMessage = (json, origin, from) => { loadChunk('win'); I.winDeliverMessage(json, origin, from); };
+// (A value: calling a native would build the others.)
+if (N.xmlDocument) { loadChunk('xml'); I.mainXml(); }
 I;
 }

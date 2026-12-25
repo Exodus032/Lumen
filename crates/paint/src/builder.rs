@@ -71,6 +71,7 @@
 //! SVG `<mask>` references) suppresses the element's own background and
 //! border so it never shows as an unmasked block.
 
+mod corners;
 mod patch;
 
 pub(crate) use patch::patch;
@@ -130,6 +131,24 @@ pub(crate) fn build(tree: &LayoutTree, capacity: usize) -> DisplayList {
     builder.finish_recorded()
 }
 
+/// [`build`] without the subtrees of the nodes accepted by `omit`.
+pub(crate) fn build_without(tree: &LayoutTree, omit: &dyn Fn(NodeId) -> bool) -> DisplayList {
+    let Some(root) = tree.root.filter(|r| r.index() < tree.fragments.len()) else {
+        return DisplayList::new(tree.document_size, Color::WHITE);
+    };
+    let mut b = Builder::new(tree, root);
+    b.omit = (0..tree.fragments.len() as u32)
+        .filter(|&i| b.is_box(i) && b.frag(i).node.is_some_and(omit))
+        .collect();
+    b.init_all();
+    b.paint_stacking_context(root.0);
+    b.paint_top_layer();
+    for _ in b.active.drain(..) {
+        b.list.push(DisplayItem::PopClip);
+    }
+    b.list
+}
+
 /// What the nodes accepted by `inside` paint, on a transparent canvas, and
 /// the extent of their boxes. Leaves this thread's [`patch`] record alone.
 pub(crate) fn build_subset(
@@ -176,7 +195,7 @@ pub(crate) fn build_subset(
 /// Clip-node key slots: a node's key is `fragment * SLOTS + slot`, the same
 /// node in every build of a tree (one node per fragment and slot), so keys
 /// identify nodes across builds and patches.
-const SLOTS: u64 = 16;
+const SLOTS: u64 = 19;
 const SLOT_MASK: u64 = 0;
 const SLOT_ABS_MASK: u64 = 1;
 const SLOT_FIXED_MASK: u64 = 2;
@@ -193,6 +212,9 @@ const SLOT_FIXED_CLIP_PATH: u64 = 12;
 const SLOT_CLIP: u64 = 13;
 const SLOT_ABS_CLIP: u64 = 14;
 const SLOT_FIXED_CLIP: u64 = 15;
+const SLOT_CORNER_A: u64 = 16;
+const SLOT_CORNER_B: u64 = 17;
+const SLOT_CORNER_C: u64 = 18;
 
 fn clip_key(frag: u32, slot: u64) -> u64 {
     u64::from(frag) * SLOTS + slot
@@ -333,6 +355,8 @@ struct Builder<'a> {
     transforms: Option<Vec<AxisTransform>>,
     /// The layers drawn through a map.
     planes: Option<Planes>,
+    /// Fragments left out with their subtrees, ascending.
+    omit: Vec<u32>,
     /// Fragments hidden by `position-visibility`.
     out_of_sight: Vec<u32>,
     /// Inside a 3D scene, whose parts are not recorded one by one.
@@ -392,6 +416,7 @@ impl<'a> Builder<'a> {
             active: Vec::new(),
             chain: Vec::new(),
             transforms: (!tree.transforms.is_empty()).then(|| vec![AxisTransform::IDENTITY; n]),
+            omit: Vec::new(),
             out_of_sight: tree.hidden_by_anchor(&GeometryTables::default()),
             planes: GeometryTables::default().into_planes(tree),
             in_scene: false,
@@ -669,10 +694,7 @@ impl<'a> Builder<'a> {
         let child_scroll = own_shift;
         self.child_clip[i] = if is_box && clips_children {
             self.clips.push(ClipNode {
-                kind: ClipKind::Rect {
-                    rect: xf.apply_rect(&f.padding_box()),
-                    radii: map_radii(&xf, inner_radii(border_radii(f), &f.border)),
-                },
+                kind: inner_clip(&xf, f, &f.border),
                 parent: own,
                 key: clip_key(frag, SLOT_CHILDREN),
                 scroll: child_scroll,
@@ -845,6 +867,9 @@ impl<'a> Builder<'a> {
 
     /// Steps 1–7 for a real stacking context rooted at `i`.
     fn paint_stacking_context(&mut self, i: u32) {
+        if self.omit.binary_search(&i).is_ok() {
+            return;
+        }
         let start = self.begin();
         // The outermost viewport-fixed element of a subtree: the rasterizer
         // must ignore the scroll offset for everything painted in here.
@@ -1320,10 +1345,24 @@ impl<'a> Builder<'a> {
             r if native && r.is_zero() => CornerRadii::uniform(NATIVE_FRAME_RADIUS),
             r => r,
         };
+        let shaped = lumen_common::corner::shapes(style)
+            .filter(|_| !radii.is_zero())
+            .map(|shapes| corners::ShapedBox {
+                rect: f.rect,
+                radii,
+                shapes,
+            });
         // All outer shadows paint below the background, inset ones above it
         // and below the border (CSS Backgrounds §6).
         for shadow in style.box_shadow.iter().filter(|s| !s.inset) {
-            self.emit_shadow(clip, f.rect, radii, shadow, op);
+            match &shaped {
+                Some(b) => {
+                    let solid = style.background_color.a == 255
+                        && style.background_clip == BackgroundClip::BorderBox;
+                    self.shaped_shadow(i, clip, b, shadow, op, solid);
+                }
+                None => self.emit_shadow(clip, f.rect, radii, shadow, op),
+            }
         }
         if !style.backdrop_filter.is_empty() {
             self.emit(
@@ -1352,7 +1391,12 @@ impl<'a> Builder<'a> {
         } else {
             clip
         };
-        if i != self.canvas_source && !background.is_transparent() {
+        if i != self.canvas_source
+            && !background.is_transparent()
+            && let Some(b) = &shaped
+        {
+            self.shaped_fill(i, bg_clip, b, background);
+        } else if i != self.canvas_source && !background.is_transparent() {
             self.emit(
                 bg_clip,
                 DisplayItem::Rect {
@@ -1366,7 +1410,10 @@ impl<'a> Builder<'a> {
             self.paint_background_layers(i, bg_clip, radii, op);
         }
         for shadow in style.box_shadow.iter().filter(|s| s.inset) {
-            self.emit_shadow(clip, f.rect, radii, shadow, op);
+            match &shaped {
+                Some(b) => self.shaped_shadow(i, clip, b, shadow, op, false),
+                None => self.emit_shadow(clip, f.rect, radii, shadow, op),
+            }
         }
 
         if native {
@@ -1393,16 +1440,22 @@ impl<'a> Builder<'a> {
         } else if !self.paint_border_image(i, clip, op)
             && let Some((widths, colors)) = painted_border(f, op)
         {
-            self.emit(
-                clip,
-                DisplayItem::Border {
-                    rect: f.rect,
-                    widths,
-                    colors,
-                    styles: style.border_style,
-                    radii,
-                },
-            );
+            match &shaped {
+                Some(b) => {
+                    let b = (b, 0.0);
+                    self.shaped_border(i, clip, b, &widths, &colors, &style.border_style);
+                }
+                None => self.emit(
+                    clip,
+                    DisplayItem::Border {
+                        rect: f.rect,
+                        widths,
+                        colors,
+                        styles: style.border_style,
+                        radii,
+                    },
+                ),
+            }
         }
         // Outline: outside the border box (by `outline-offset`), not
         // affecting layout; corners follow the border radii.
@@ -1410,6 +1463,16 @@ impl<'a> Builder<'a> {
         let color = style.outline_color.with_opacity(op);
         if ow > 0.0 && style.outline_style != BorderStyle::None && !color.is_transparent() {
             let out = style.outline_offset + ow;
+            if let Some(b) = &shaped {
+                let (w, c) = (
+                    EdgeSizes::new(ow, ow, ow, ow),
+                    Edges::new(color, color, color, color),
+                );
+                let line = style.outline_style;
+                let lines = Edges::new(line, line, line, line);
+                self.shaped_border(i, clip, (b, out), &w, &c, &lines);
+                return;
+            }
             let grow = |r: Size| {
                 if r.width > 0.0 && r.height > 0.0 {
                     Size::new((r.width + out).max(0.0), (r.height + out).max(0.0))
@@ -1716,15 +1779,80 @@ impl<'a> Builder<'a> {
         let radii = inner_radii(border_radii(f), &inset);
         if !radii.is_zero() {
             self.clips.push(ClipNode {
-                kind: ClipKind::Rect {
-                    rect: self.xf.apply_rect(&rect),
-                    radii: map_radii(&self.xf, radii),
-                },
+                kind: inner_clip(&self.xf, f, &inset),
                 parent: clip,
                 key: clip_key(i, SLOT_IMAGE),
                 scroll: self.frag_shift(i),
             });
             clip = (self.clips.len() - 1) as u32;
+        }
+        let size = (image.width as f32, image.height as f32);
+        if let Some(part) = lumen_common::shape::view_box(&f.style, size) {
+            // The part is fitted, the image drawn around it.
+            let shown = crate::raster::object_fit_rect(
+                rect,
+                (part.width, part.height),
+                f.style.object_fit,
+                f.style.object_position,
+            );
+            let (sx, sy) = (shown.width / part.width, shown.height / part.height);
+            let whole = Rect::new(
+                shown.x - part.x * sx,
+                shown.y - part.y * sy,
+                size.0 * sx,
+                size.1 * sy,
+            );
+            let image = image.clone();
+            let within = shown.intersection(&rect).unwrap_or(rect);
+            self.clips.push(ClipNode {
+                kind: ClipKind::Rect {
+                    rect: self.xf.apply_rect(&within),
+                    radii: CornerRadii::ZERO,
+                },
+                parent: clip,
+                key: clip_key(i, SLOT_CORNER_A),
+                scroll: self.frag_shift(i),
+            });
+            let clip = (self.clips.len() - 1) as u32;
+            self.emit(
+                clip,
+                DisplayItem::Image {
+                    rect: whole,
+                    image,
+                    fit: lumen_common::style::ObjectFit::Fill,
+                    position: Default::default(),
+                    opacity,
+                },
+            );
+            return;
+        }
+        if let Some(part) = image.inner.filter(|r| !r.is_empty()) {
+            // That part is fitted, the rest paints around the box.
+            let shown = crate::raster::object_fit_rect(
+                rect,
+                (part.width, part.height),
+                f.style.object_fit,
+                f.style.object_position,
+            );
+            let (sx, sy) = (shown.width / part.width, shown.height / part.height);
+            let rect = Rect::new(
+                shown.x - part.x * sx,
+                shown.y - part.y * sy,
+                size.0 * sx,
+                size.1 * sy,
+            );
+            let image = image.clone();
+            self.emit(
+                clip,
+                DisplayItem::Image {
+                    rect,
+                    image,
+                    fit: lumen_common::style::ObjectFit::Fill,
+                    position: Default::default(),
+                    opacity,
+                },
+            );
+            return;
         }
         self.emit(
             clip,
@@ -1777,10 +1905,7 @@ impl<'a> Builder<'a> {
         let radii = inner_radii(border_radii(f), &inset);
         if !radii.is_zero() {
             self.clips.push(ClipNode {
-                kind: ClipKind::Rect {
-                    rect: self.xf.apply_rect(&rect),
-                    radii: map_radii(&self.xf, radii),
-                },
+                kind: inner_clip(&self.xf, f, &inset),
                 parent: clip,
                 key: clip_key(i, SLOT_IMAGE),
                 scroll: self.frag_shift(i),
@@ -1823,10 +1948,7 @@ impl<'a> Builder<'a> {
         let radii = inner_radii(border_radii(f), &inset);
         if !radii.is_zero() {
             self.clips.push(ClipNode {
-                kind: ClipKind::Rect {
-                    rect: self.xf.apply_rect(&rect),
-                    radii: map_radii(&self.xf, radii),
-                },
+                kind: inner_clip(&self.xf, f, &inset),
                 parent: clip,
                 key: clip_key(i, SLOT_IMAGE),
                 scroll: self.frag_shift(i),
@@ -2007,14 +2129,30 @@ impl<'a> Builder<'a> {
             font_size: text.font_size,
             glyphs: text.glyphs.clone(),
         });
+        // `text-decoration-inset` of an element of one line; `auto` keeps
+        // neighbours apart.
+        let (from, to) = f
+            .style
+            .property_text("text-decoration-inset")
+            .map_or((0.0, 0.0), |t| {
+                let mut ends = t.split(' ').map(|v| match v {
+                    "auto" => f.style.font_size / 8.0,
+                    v => v
+                        .strip_suffix("px")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0.0),
+                });
+                let from: f32 = ends.next().unwrap_or(0.0);
+                (from, ends.next().unwrap_or(from))
+            });
         self.emit(
             clip,
             DisplayItem::Decoration(Arc::new(DecorationRun {
                 line,
                 deco: *deco,
                 color,
-                x: f.rect.x,
-                width: f.rect.width,
+                x: f.rect.x + from,
+                width: (f.rect.width - from - to).max(0.0),
                 baseline: text.baseline,
                 metrics: text.metrics,
                 skip,
@@ -2065,6 +2203,16 @@ impl<'a> Builder<'a> {
                 rect: self.xf.apply_rect(&f.content_box()),
                 radii: CornerRadii::ZERO,
             },
+            BackgroundClip::BorderArea => {
+                let radii = border_radii(f);
+                let shapes = lumen_common::corner::shapes(&f.style).unwrap_or([1.0; 4]);
+                let outline =
+                    |inset| lumen_common::corner::outline(&f.rect, &radii, &shapes, inset);
+                self.polygon(corners::between(
+                    outline(&EdgeSizes::ZERO),
+                    outline(&f.border),
+                ))
+            }
             BackgroundClip::Text => {
                 let end = subtree_end(self.tree, i);
                 let runs: Vec<GlyphRun> = (i..end)
@@ -2239,9 +2387,12 @@ impl<'a> Builder<'a> {
         let mut clip = clip;
         if !radii.is_zero() {
             self.clips.push(ClipNode {
-                kind: ClipKind::Rect {
-                    rect: self.xf.apply_rect(&f.rect),
-                    radii: map_radii(&self.xf, radii),
+                kind: match lumen_common::corner::shapes(&style) {
+                    Some(_) => inner_clip(&self.xf, f, &EdgeSizes::ZERO),
+                    None => ClipKind::Rect {
+                        rect: self.xf.apply_rect(&f.rect),
+                        radii: map_radii(&self.xf, radii),
+                    },
                 },
                 parent: clip,
                 key: clip_key(i, SLOT_BACKGROUND),
@@ -2369,6 +2520,29 @@ fn push_item(node: &ClipNode) -> DisplayItem {
         translate_item(&mut pushed, node.scroll.x, node.scroll.y);
     }
     pushed
+}
+
+/// The clip to what is `inset` in the border box of `f`, along its corners.
+fn inner_clip(xf: &AxisTransform, f: &Fragment, inset: &EdgeSizes) -> ClipKind {
+    let radii = border_radii(f);
+    if !radii.is_zero()
+        && let Some(shapes) = lumen_common::corner::shapes(&f.style)
+    {
+        let points = lumen_common::corner::outline(&f.rect, &radii, &shapes, inset);
+        return ClipKind::Polygon {
+            points: points.into_iter().map(|p| xf.apply(p)).collect(),
+        };
+    }
+    let r = f.rect;
+    ClipKind::Rect {
+        rect: xf.apply_rect(&Rect::new(
+            r.x + inset.left,
+            r.y + inset.top,
+            (r.width - inset.left - inset.right).max(0.0),
+            (r.height - inset.top - inset.bottom).max(0.0),
+        )),
+        radii: map_radii(xf, inner_radii(radii, inset)),
+    }
 }
 
 /// Corner radii under an axis-aligned transform.
@@ -2656,6 +2830,15 @@ fn filter_reach(ops: &[FilterOp]) -> f32 {
             _ => 0.0,
         })
         .sum()
+}
+
+/// What the root of `tree` may paint on: its boxes with their shadows, blurs
+/// and glyphs that reach out of their lines.
+pub(crate) fn ink_bounds(tree: &LayoutTree) -> Rect {
+    let root = &tree.fragments[0];
+    let reach = filter_reach(&root.style.filter)
+        + (0.3 * root.style.font_size).max(root.style.outline_width + root.style.outline_offset);
+    subtree_bounds(tree, 0).inflate(&EdgeSizes::all(reach.max(1.0)))
 }
 
 /// What fragment `i` and its descendants cover, these where their

@@ -9,9 +9,10 @@ use std::time::Instant;
 
 use encoding_rs::{Encoding, UTF_8};
 use lumen_common::csp::{Csp, Directive, FetchCheck};
-use lumen_common::dom::{Document, ElementState, NodeId};
+use lumen_common::dom::xml::is_xml_type;
+use lumen_common::dom::{Document, ElementState, NodeId, xml_parse};
 use lumen_common::fetch::check_local;
-use lumen_common::geom::Point;
+use lumen_common::geom::{Point, Size};
 use lumen_common::layout::ImageMap;
 use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DownloadRequest, EngineCommand, EngineEvent, LoadKind, PostData,
@@ -41,6 +42,7 @@ use crate::loader::{Asker, FetchCx};
 use crate::scripts::{self, FragmentMarks};
 use crate::session::{fragment_element, without_fragment};
 use crate::state::{DocParts, DocState, SheetSource, Task};
+use crate::viewer::Viewer;
 use crate::windows::Seat;
 
 /// A navigation whose response is awaited.
@@ -97,6 +99,7 @@ pub(crate) struct Unstyled {
     html: bool,
     script_lines: HashMap<NodeId, u32>,
     pdf: Option<Box<crate::pdf::PdfView>>,
+    viewer: Option<Box<Viewer>>,
     scripting: bool,
     encoding: &'static Encoding,
     cx: FetchCx,
@@ -134,12 +137,13 @@ struct Built {
     images: ImageMap,
     /// Title to report instead of `Document::title`.
     title: Option<String>,
-    /// Parsed from HTML (scripts may run).
+    /// Parsed from HTML or XML (scripts may run).
     html: bool,
     /// File line of each inline `<script>` (JavaScript enabled only).
     script_lines: HashMap<NodeId, u32>,
     /// The PDF viewer's state (PDF responses).
     pdf: Option<Box<crate::pdf::PdfView>>,
+    viewer: Option<Box<Viewer>>,
 }
 
 impl Engine {
@@ -664,9 +668,15 @@ impl Engine {
             Some(_) => {
                 let html = matches!(
                     response.mime_type().as_deref(),
-                    None | Some("text/html" | "application/xhtml+xml")
+                    None | Some(
+                        "text/html"
+                            | "application/xhtml+xml"
+                            | "text/xml"
+                            | "application/xml"
+                            | "image/svg+xml"
+                    )
                 );
-                let text = decode_text(&response.body);
+                let text = decode_text(response.charset(), &response.body);
                 Response {
                     url: url.clone(),
                     status: 200,
@@ -757,7 +767,7 @@ impl Engine {
         if !self.place.is_frame() && !self.initial {
             self.place.set_history_length(entry.length);
         }
-        self.commit(&final_url, &security.origin);
+        self.commit(&final_url, &security.origin, kind);
 
         // JavaScript is decided once per navigation; the document keeps it
         // (the PDF viewer never runs script).
@@ -783,6 +793,7 @@ impl Engine {
             html,
             script_lines,
             pdf,
+            viewer,
         } = built;
         doc.security = Some(Box::new(security));
         doc.referrer = referrer
@@ -847,6 +858,7 @@ impl Engine {
             html,
             script_lines,
             pdf,
+            viewer,
             scripting,
             encoding,
             cx,
@@ -872,6 +884,7 @@ impl Engine {
             html,
             script_lines,
             pdf,
+            viewer,
             scripting,
             encoding,
             cx,
@@ -916,6 +929,7 @@ impl Engine {
             st.forms.pattern_misses = pattern_misses;
             st.scan_refresh(refresh_header.as_deref());
             st.pdf = pdf;
+            st.viewer = viewer;
             st.scroll_restored = restored && !entry.manual_scroll;
             st.navigation_timing = Some(timing);
             let (url, origin) = (st.doc.url.clone(), st.doc.origin());
@@ -1033,6 +1047,9 @@ impl Engine {
             self.emit(EngineEvent::LoadFinished);
             self.gc_at = Some(Instant::now() + crate::engine::POST_LOAD_GC_DELAY);
         }
+        if let Some(state) = self.state() {
+            state.borrow_mut().check_icons();
+        }
         self.print_deferred();
     }
 
@@ -1049,7 +1066,8 @@ impl Engine {
 
     /// The response arrived: report the final URL and drop the old page
     /// (with its script context and JS heap).
-    fn commit(&mut self, url: &Url, origin: &Origin) {
+    fn commit(&mut self, url: &Url, origin: &Origin, kind: LoadKind) {
+        self.handover = self.swap(origin, kind);
         if !self.initial {
             self.empty = None;
         }
@@ -1098,6 +1116,7 @@ impl Engine {
         self.last_raf = None;
         self.time_origin = self.navigation_start;
         self.painted = false;
+        self.revealed = false;
         self.painted_contentful = false;
         // (A new list: requests of the old document may still end.)
         self.resource_timings = Arc::default();
@@ -1310,15 +1329,12 @@ impl Engine {
     fn mark_visited(&self, doc: &mut Document) {
         let links: Vec<NodeId> = doc
             .shadow_including_descendants(NodeId::ROOT)
-            .filter(|&id| {
-                doc.element(id)
-                    .is_some_and(|e| (e.is("a") || e.is("area")) && e.has_attr("href"))
-            })
+            .filter(|&id| doc.element(id).is_some_and(|e| e.link_href().is_some()))
             .collect();
         for link in links {
             let visited = doc
                 .element(link)
-                .and_then(|e| e.attr("href"))
+                .and_then(|e| e.link_href())
                 .and_then(|href| doc.resolve_url(href))
                 .is_some_and(|url| self.services.visited.is_visited(&url));
             if visited {
@@ -1397,6 +1413,7 @@ impl Engine {
                 title: Some(view.title().to_owned()),
                 html: false,
                 script_lines: HashMap::new(),
+                viewer: None,
                 pdf: Some(view),
             });
         }
@@ -1404,9 +1421,10 @@ impl Engine {
         let mut images = ImageMap::new();
         let mut title = None;
         let mut html = false;
+        let mut viewer = None;
         let mut script_lines = HashMap::new();
         let doc = match mime.as_deref() {
-            None | Some("text/html" | "application/xhtml+xml") => {
+            None | Some("text/html") => {
                 html = true;
                 let doc =
                     self.services
@@ -1419,8 +1437,38 @@ impl Engine {
                 }
                 doc
             }
+            Some(m) if is_xml_type(m) => {
+                html = true;
+                let text = decode_xml(response.charset(), &response.body);
+                let mut doc = Document::new(url.clone());
+                doc.content_type = Some(m.into());
+                let parser = &*self.services.html;
+                let parsed = xml_parse::parse_document(&mut doc, NodeId::ROOT, &text, &|name| {
+                    xml_parse::named_entity(parser, name)
+                });
+                if let Some(declaration) = parsed.declaration {
+                    doc.set_xml_declaration(declaration);
+                }
+                if !parsed.errors.is_empty() {
+                    xml_parse::show_errors(&mut doc, NodeId::ROOT, &parsed.errors);
+                } else if self.frame_parent.is_none() && crate::viewer::show_tree(&mut doc) {
+                    html = false;
+                    viewer = Some(Viewer::Tree);
+                }
+                if scripting && html {
+                    script_lines = scripts::inline_script_lines(&doc, &text);
+                }
+                doc
+            }
             Some(m) if is_textual(m) => {
-                docs::plain_text_document(url, &decode_text(&response.body))
+                let text = decode_text(response.charset(), &response.body);
+                let (mut doc, pre) = docs::plain_text_document(url, &text);
+                if is_json(m)
+                    && let Some(pre) = pre
+                {
+                    viewer = crate::viewer::add_json_switch(&mut doc, pre);
+                }
+                doc
             }
             // Direct links to media play in a media document, as in Chrome.
             Some(m) if m.starts_with("video/") || m.starts_with("audio/") => {
@@ -1433,7 +1481,10 @@ impl Engine {
                     .images
                     .decode(&response.body, response.content_type())?;
                 let name = docs::image_title(url, image.width, image.height);
-                let (doc, img) = docs::image_document(url, &name);
+                let natural = Size::new(image.width as f32, image.height as f32);
+                let large = crate::viewer::exceeds(natural, self.viewport);
+                let (doc, img) = docs::image_document(url, &name, large);
+                viewer = Some(Viewer::Image { img, full: false });
                 images.insert(img, Arc::new(image));
                 title = Some(name);
                 doc
@@ -1442,6 +1493,11 @@ impl Engine {
             Some(m) => unreachable!("{m} responses are downloaded"),
         };
         let mut doc = doc;
+        if doc.content_type.is_none() {
+            doc.content_type = mime
+                .filter(|m| m != "text/html")
+                .map(|m| shown_type(m).into());
+        }
         if url.scheme() == "about" {
             let creator = self.empty.as_ref().filter(|_| self.initial);
             doc.fallback_base = self
@@ -1457,6 +1513,7 @@ impl Engine {
             html,
             script_lines,
             pdf: None,
+            viewer: viewer.map(Box::new),
         })
     }
 
@@ -1551,24 +1608,59 @@ fn document_encoding(charset: Option<&str>, doc: &Document) -> &'static Encoding
         .unwrap_or(UTF_8)
 }
 
-/// Text body → `String` (UTF-8 BOM stripped, invalid sequences replaced).
-fn decode_text(body: &[u8]) -> String {
-    let body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
-    String::from_utf8_lossy(body).into_owned()
+/// Text body → `String`: its BOM, else the response's charset, else UTF-8 or
+/// (when it is not) windows-1252 tell the encoding.
+fn decode_text(charset: Option<&str>, body: &[u8]) -> String {
+    let named = charset.and_then(|label| Encoding::for_label(label.trim().as_bytes()));
+    if named.is_none()
+        && let Ok(text) = std::str::from_utf8(body)
+    {
+        return text.strip_prefix('\u{feff}').unwrap_or(text).to_owned();
+    }
+    let (text, _, _) = named.unwrap_or(encoding_rs::WINDOWS_1252).decode(body);
+    text.into_owned()
+}
+
+/// XML → `String`: the encoding of its BOM, the response, or its
+/// declaration; else UTF-8.
+fn decode_xml(charset: Option<&str>, body: &[u8]) -> String {
+    let declared = || {
+        let head = &body[..body.len().min(256)];
+        let head = String::from_utf8_lossy(head.strip_prefix(b"<?xml")?).into_owned();
+        let declaration = head.split("?>").next()?;
+        let (_, rest) = declaration.split_once("encoding")?;
+        let label = rest.split(['"', '\'']).nth(1)?;
+        Encoding::for_label(label.as_bytes())
+    };
+    let encoding = charset
+        .and_then(|label| Encoding::for_label(label.trim().as_bytes()))
+        .or_else(declared)
+        .unwrap_or(UTF_8);
+    encoding.decode(body).0.into_owned()
+}
+
+fn is_json(mime: &str) -> bool {
+    mime == "application/json" || mime.ends_with("+json")
+}
+
+/// Feeds are shown as text, and are `text/plain` for scripts.
+fn is_feed(mime: &str) -> bool {
+    matches!(mime, "application/rss+xml" | "application/atom+xml")
+}
+
+fn shown_type(mime: String) -> String {
+    if is_feed(&mime) {
+        return "text/plain".to_owned();
+    }
+    mime
 }
 
 /// MIME types shown as plain text.
 pub(crate) fn is_textual(mime: &str) -> bool {
     mime.starts_with("text/")
-        || mime.ends_with("+json")
-        || mime.ends_with("+xml")
-        || matches!(
-            mime,
-            "application/json"
-                | "application/javascript"
-                | "application/xml"
-                | "application/x-javascript"
-        )
+        || is_json(mime)
+        || is_feed(mime)
+        || matches!(mime, "application/javascript" | "application/x-javascript")
 }
 
 /// A `<link>` declaration's URL identity without its media
@@ -1609,9 +1701,19 @@ mod tests {
     fn textual_types() {
         assert!(is_textual("text/plain"));
         assert!(is_textual("application/json"));
-        assert!(is_textual("image/svg+xml"));
+        assert!(is_textual("application/atom+xml"));
+        assert!(!is_textual("application/rdf+xml"));
         assert!(!is_textual("application/octet-stream"));
-        assert_eq!(decode_text(b"\xEF\xBB\xBFhi"), "hi");
+        assert_eq!(decode_text(None, b"\xEF\xBB\xBFhi"), "hi");
+        assert_eq!(decode_text(None, b"caf\xe9"), "caf\u{e9}");
+        assert_eq!(decode_text(Some("utf-8"), b"caf\xe9"), "caf\u{fffd}");
+        assert_eq!(
+            decode_xml(
+                None,
+                b"<?xml version='1.0' encoding='iso-8859-1'?><a>\xe9</a>"
+            ),
+            "<?xml version='1.0' encoding='iso-8859-1'?><a>\u{e9}</a>"
+        );
     }
 
     #[test]

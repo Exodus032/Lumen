@@ -313,7 +313,7 @@ EXTRA.HTMLProgressElement = p => {
 
 // --- others -----------------------------------------------------------------
 // Handlers of the window that are attributes of `<body>` and `<frameset>`.
-const windowHandlers = p => getters(p, Object.fromEntries('afterprint beforeprint beforeunload blur error focus hashchange languagechange load message messageerror offline online pagehide pageshow popstate rejectionhandled resize scroll storage unhandledrejection unload gamepadconnected gamepaddisconnected'.split(' ').map(type => ['on' + type, [
+const windowHandlers = p => getters(p, Object.fromEntries('afterprint beforeprint beforeunload blur error focus hashchange languagechange load message messageerror offline online pagehide pagereveal pageshow pageswap popstate rejectionhandled resize scroll storage unhandledrejection unload gamepadconnected gamepaddisconnected'.split(' ').map(type => ['on' + type, [
   function () { return this.ownerDocument === document ? I.getHandler(G, type) : null; },
   function (f) { if (this.ownerDocument === document) I.setHandler(G, type, f); },
 ]])));

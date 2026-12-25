@@ -156,6 +156,7 @@ fn decode_svg(bytes: &[u8]) -> Result<DecodedImage> {
         animation: None,
         origin_clean: true,
         partial: false,
+        inner: None,
         vector: Some(Arc::new(Svg {
             tree,
             fit,
@@ -994,6 +995,7 @@ fn decode_gif_animation(bytes: &[u8]) -> Result<Option<DecodedImage>> {
         pixels: first_pixels,
         vector: None,
         natural_size: true,
+        inner: None,
         animation,
         origin_clean: true,
         partial: false,
@@ -1274,6 +1276,7 @@ fn decode_webp_animation(
         pixels: first_pixels,
         vector: None,
         natural_size: true,
+        inner: None,
         animation: Some(Arc::new(animation)),
         origin_clean: true,
         partial: false,
