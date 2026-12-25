@@ -6775,11 +6775,11 @@ class Storage {
 }
 // (The native quota error becomes a `QuotaExceededError` object.)
 const store = (area, k, v, how) => {
-  try { N.storage(area, 1, k, v); } catch (e) { throw e && e.name === 'QuotaExceededError' ? domErr(e.name, `Failed to ${how} on 'Storage': ${e.message}`) : e; }
+  try { N.storage(area, 1, k, v); } catch (e) { throw e && e.name === 'QuotaExceededError' ? domErr(e.name, how + e.message) : e; }
 };
 const storageProto = {
   getItem(k) { needArgs(arguments.length, 1, 'getItem', 'Storage'); return N.storage(this[KEY], 0, String(k), ''); },
-  setItem(k, v) { needArgs(arguments.length, 2, 'setItem', 'Storage'); store(this[KEY], String(k), String(v), "execute 'setItem'"); },
+  setItem(k, v) { needArgs(arguments.length, 2, 'setItem', 'Storage'); store(this[KEY], String(k), String(v), ''); },
   removeItem(k) { needArgs(arguments.length, 1, 'removeItem', 'Storage'); N.storage(this[KEY], 2, String(k), ''); },
   clear() { N.storage(this[KEY], 3, '', ''); },
   key(i) { return N.storage(this[KEY], 4, String(i >>> 0), ''); },
@@ -6794,7 +6794,7 @@ function makeStorage(area) {
   const own = k => typeof k === 'symbol' || k in Storage.prototype || k === KEY;
   return new Proxy(t, {
     get(o, k, r) { if (own(k)) return Reflect.get(o, k, o); const v = N.storage(area, 0, String(k), ''); return v === null ? undefined : v; },
-    set(o, k, v) { if (own(k)) return Reflect.set(o, k, v); store(area, String(k), String(v), `set a named property '${String(k)}'`); return true; },
+    set(o, k, v) { if (own(k)) return Reflect.set(o, k, v); store(area, String(k), String(v), `Failed to set a named property '${String(k)}' on 'Storage': `); return true; },
     has(o, k) { return own(k) || N.storage(area, 0, String(k), '') !== null; },
     deleteProperty(o, k) { if (!own(k)) N.storage(area, 2, String(k), ''); return true; },
     ownKeys() { return N.storage(area, 6, '', ''); },

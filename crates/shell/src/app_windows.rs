@@ -673,16 +673,16 @@ impl ApplicationHandler<UserEvent> for Browser {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
-        // (A page did not answer in time.)
-        if let Some(idx) = self.windows.iter().position(|w| w.tabs.window_let_go()) {
-            self.after(event_loop, idx);
-        }
         let mut deadline = None;
         let (mut live, mut live_web) = (0, 0);
         for w in &mut self.windows {
             deadline = [deadline, w.about_to_wait(now)].into_iter().flatten().min();
             live += w.tabs.live_count();
             live_web += w.tabs.live_web_count();
+        }
+        // (The last page did not answer in time.)
+        if let Some(idx) = self.windows.iter().position(|w| w.tabs.window_let_go()) {
+            self.after(event_loop, idx);
         }
         if let Some(cleanup) = self.compaction.poll(now, live, live_web) {
             if cleanup.trim_text {

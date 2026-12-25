@@ -2483,6 +2483,9 @@ mod tests {
                     match cmd {
                         // Runs in the document, not a navigation.
                         EngineCommand::Navigate { url, .. } if url.scheme() == "javascript" => {}
+                        // The page asks the user (the test plays it).
+                        EngineCommand::Navigate { url, .. }
+                            if url.host_str() == Some("asks.test") => {}
                         // A server that never answers.
                         EngineCommand::Navigate { url, .. }
                             if url.host_str() == Some("slow.test") =>
@@ -2543,7 +2546,7 @@ mod tests {
                             let title = format!("reply {} {:?}", r.accepted, r.text);
                             sink.send(tab, EngineEvent::TitleChanged(title));
                         }
-                        EngineCommand::Shutdown => {
+                        EngineCommand::Shutdown | EngineCommand::Discard => {
                             sink.send(tab, EngineEvent::Exited);
                             break;
                         }
@@ -3195,7 +3198,9 @@ mod tests {
             active: 1,
         };
         let mut h = harness();
-        h.mgr.open_session(saved, h.now);
+        let storages: Vec<SessionStorage> = (0..3).map(|_| SessionStorage::default()).collect();
+        h.mgr.open_session(saved, storages.clone(), h.now);
+        assert_eq!(h.mgr.session_storages(), storages, "each tab its own");
         assert_eq!(h.mgr.active_index(), 1);
         for idx in 0..3 {
             h.activate(idx);
@@ -3319,6 +3324,151 @@ mod tests {
         h.loaded();
     }
 
+    fn leave(reload: bool) -> EngineEvent {
+        EngineEvent::Dialog(DialogRequest {
+            kind: DialogKind::Leave { reload },
+            message: String::new(),
+            default_text: String::new(),
+        })
+    }
+
+    /// Two entries (a, b), at b, whose page listens to `beforeunload`.
+    fn guarded() -> Harness {
+        let mut h = harness();
+        h.open("https://asks.test/", OpenMode::Foreground);
+        h.mgr.navigate(u("https://a.test/"));
+        h.loaded();
+        h.mgr.navigate(u("https://b.test/"));
+        h.loaded();
+        page_event(&mut h, 0, EngineEvent::Guarded(true));
+        h
+    }
+
+    #[test]
+    fn who_stays_on_a_page_keeps_its_entry() {
+        let mut h = guarded();
+        for way in ["address bar", "link", "back"] {
+            match way {
+                "address bar" => h.mgr.navigate(u("https://asks.test/")),
+                "link" => {
+                    let link = page_opens(
+                        "https://asks.test/",
+                        Disposition::CurrentTab,
+                        "https://b.test/",
+                    );
+                    page_event(&mut h, 0, link);
+                }
+                _ => {
+                    // (`a.test` answers; what it says is of no interest.)
+                    h.mgr.back();
+                    while h.rx.recv_timeout(Duration::from_millis(200)).is_ok() {}
+                }
+            }
+            page_event(&mut h, 0, leave(false));
+            assert!(h.mgr.dialog().is_some(), "{way}");
+            h.mgr.answer_dialog(Dialog::cancel());
+            page_event(&mut h, 0, EngineEvent::Stayed);
+            let t = h.mgr.active().unwrap();
+            assert_eq!(t.url().as_str(), "https://b.test/", "{way}");
+            assert_eq!(t.title(), "Title b.test", "{way}");
+            assert!(!t.is_loading() && t.dialog.is_none(), "{way}");
+            assert!(t.can_go_back() && !t.can_go_forward(), "{way}");
+        }
+        // The page is as alive as before.
+        page_event(&mut h, 0, EngineEvent::TitleChanged("still here".into()));
+        assert_eq!(h.mgr.active().unwrap().title(), "still here");
+    }
+
+    #[test]
+    fn a_page_is_asked_before_its_tab_closes() {
+        let mut h = guarded();
+        h.open("https://c.test/", OpenMode::Foreground);
+        h.loaded();
+        let (now, id) = (h.now, h.mgr.tabs()[0].id());
+        let asked = |h: &Harness| h.count(id, |c| *c == EngineCommand::AskClose);
+        for _ in 0..2 {
+            // (Once, however often the user clicks.)
+            h.mgr.close_tab(0, now);
+            h.mgr.close_tab(0, now);
+            assert_eq!(h.mgr.tabs().len(), 2);
+            page_event(&mut h, 0, leave(false));
+            assert_eq!(h.mgr.active_index(), 0, "the user sees what is asked");
+            // The user takes their time.
+            h.mgr.tick(now + 10 * CLOSE_WAIT);
+            assert_eq!(h.mgr.tabs().len(), 2);
+            h.mgr.answer_dialog(Dialog::cancel());
+            page_event(&mut h, 0, EngineEvent::CloseAnswer(false));
+            assert_eq!(h.mgr.tabs().len(), 2);
+        }
+        assert!(h.eventually(|h| asked(h) == 2));
+        h.mgr.close_tab(0, now);
+        page_event(&mut h, 0, EngineEvent::CloseAnswer(true));
+        assert_eq!(h.mgr.tabs().len(), 1);
+
+        // A page whose script hangs does not hold its tab.
+        page_event(&mut h, 0, EngineEvent::Guarded(true));
+        h.mgr.close_tab(0, now);
+        assert!(h.mgr.tick(now).is_some_and(|at| at <= now + CLOSE_WAIT));
+        h.mgr.tick(now + CLOSE_WAIT);
+        assert!(
+            !h.mgr
+                .tabs()
+                .iter()
+                .any(|t| t.url().as_str() == "https://c.test/")
+        );
+    }
+
+    #[test]
+    fn a_window_closes_when_every_page_agrees() {
+        let mut h = guarded();
+        h.open("https://c.test/", OpenMode::Foreground);
+        h.loaded();
+        h.open("https://d.test/", OpenMode::Foreground);
+        h.loaded();
+        page_event(&mut h, 2, EngineEvent::Guarded(true));
+        let now = h.now;
+        assert!(!h.mgr.close_window(now));
+        page_event(&mut h, 0, EngineEvent::CloseAnswer(true));
+        assert!(!h.mgr.window_let_go());
+        page_event(&mut h, 2, EngineEvent::CloseAnswer(false));
+        assert!(!h.mgr.window_let_go());
+        assert_eq!(h.mgr.tabs().len(), 3, "none is gone if one stays");
+        // The next time everybody is asked again.
+        assert!(!h.mgr.close_window(now));
+        page_event(&mut h, 0, EngineEvent::CloseAnswer(true));
+        page_event(&mut h, 2, EngineEvent::CloseAnswer(true));
+        assert!(h.mgr.window_let_go());
+    }
+
+    #[test]
+    fn session_storage_goes_with_its_tab() {
+        let given = |h: &Harness, idx: usize| h.mgr.tabs()[idx].session_storage.id();
+        let mut h = harness();
+        h.open("https://a.test/", OpenMode::Foreground);
+        h.loaded();
+        let (now, a) = (h.now, given(&h, 0));
+        let tab = h.mgr.tabs()[0].id();
+        let gets = |h: &Harness, id| {
+            h.count(
+                tab,
+                |c| matches!(c, EngineCommand::SetSessionStorage(s) if s.id() == id),
+            )
+        };
+        assert!(h.eventually(|h| gets(h, a) == 1));
+        // Discarded and opened again: the same.
+        h.open("https://b.test/", OpenMode::Foreground);
+        h.loaded();
+        assert_ne!(given(&h, 1), a);
+        h.mgr.shutdown_tab(0, EngineCommand::Discard);
+        h.activate(0);
+        h.loaded();
+        assert!(h.eventually(|h| gets(h, a) == 2));
+        // Closed and reopened.
+        h.mgr.close_tab(0, now);
+        assert!(h.mgr.reopen_closed(now));
+        assert_eq!(given(&h, 0), a);
+    }
+
     #[test]
     fn closed_tabs_reopen_newest_first_with_history() {
         let mut h = harness();
@@ -3354,16 +3504,17 @@ mod tests {
             matches!(cmds[0], EngineCommand::Resize { .. }),
             "Resize before Navigate: {cmds:?}"
         );
+        assert!(matches!(cmds[1], EngineCommand::SetSessionStorage(_)));
         assert_eq!(
-            cmds[1..3],
+            cmds[2..4],
             [
                 EngineCommand::SetColorScheme(ColorScheme::Light),
                 EngineCommand::SetFocus(false)
             ],
             "scheme and focus right after spawning"
         );
-        assert!(matches!(cmds[3], EngineCommand::SetSessionEntry(_)));
-        assert!(matches!(cmds[4], EngineCommand::Navigate { .. }));
+        assert!(matches!(cmds[4], EngineCommand::SetSessionEntry(_)));
+        assert!(matches!(cmds[5], EngineCommand::Navigate { .. }));
         assert_eq!(h.mgr.active().unwrap().title(), "Title a.test");
 
         h.mgr.navigate(u("https://b.test/"));
@@ -3470,7 +3621,7 @@ mod tests {
             (t0.title(), t0.url().as_str()),
             ("Title t0.test", "https://t0.test/")
         );
-        assert!(h.saw(t0.id(), &EngineCommand::Shutdown));
+        assert!(h.saw(t0.id(), &EngineCommand::Discard));
         assert_eq!(h.spawner.spawns.load(Ordering::SeqCst), 5);
 
         h.activate(0);
@@ -3803,8 +3954,9 @@ mod tests {
         h.loaded();
         let (a, _) = h.active_ids();
         let cmds = h.commands(a);
+        assert!(matches!(cmds[1], EngineCommand::SetSessionStorage(_)));
         assert_eq!(
-            cmds[1..3],
+            cmds[2..4],
             [
                 EngineCommand::SetColorScheme(ColorScheme::Dark),
                 EngineCommand::SetFocus(true)

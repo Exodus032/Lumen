@@ -588,14 +588,19 @@ impl FrameRuntime {
 
 /// The sink handed to a frame's child engine: every event is queued and the
 /// parent tab thread is woken (a `Wake` command makes its `recv_timeout`
-/// return, exactly like script's own waker).
+/// return, exactly like script's own waker). The console goes straight to the
+/// tab: what a frame says as it goes has no parent left to pass it on.
 struct FrameSink {
+    out: Outbox,
     events: Sender<EngineEvent>,
     wake: Waker,
 }
 
 impl EventSink for FrameSink {
     fn send(&self, _tab: TabId, event: EngineEvent) {
+        if matches!(event, EngineEvent::Console(_)) {
+            return self.out.emit(event);
+        }
         let _ = self.events.send(event);
         self.wake.wake();
     }
@@ -1226,7 +1231,8 @@ impl Engine {
             | EngineEvent::NavigatePopup { .. } => {}
             EngineEvent::LinkHovered(link) => self.emit(EngineEvent::LinkHovered(link)),
             EngineEvent::CursorChanged(cursor) => self.emit(EngineEvent::CursorChanged(cursor)),
-            EngineEvent::Console(message) => self.emit(EngineEvent::Console(message)),
+            // (See `FrameSink`.)
+            EngineEvent::Console(_) => {}
             EngineEvent::AudioPlaying(on) => self.emit(EngineEvent::AudioPlaying(on)),
             EngineEvent::PointerLock(wanted) => {
                 if wanted.is_some() {
@@ -1856,6 +1862,7 @@ fn context_factory(
 /// What a frame started by script inherits from its parent's engine.
 pub(crate) struct StartEnv {
     services: lumen_common::EngineServices,
+    out: Outbox,
     tab: TabId,
     wake: Waker,
     top: Option<Url>,
@@ -1897,6 +1904,7 @@ struct LocalFrame {
 /// What the engine of a frame starts with, on whatever thread.
 struct FrameSetup {
     services: lumen_common::EngineServices,
+    out: Outbox,
     tab: TabId,
     /// The parent's.
     wake: Waker,
@@ -1976,6 +1984,7 @@ impl FrameSetup {
             .place
             .of_frame(&self.name, self.container.src.clone(), port.wake.clone());
         let sink = Arc::new(FrameSink {
+            out: self.out,
             events,
             wake: self.wake.clone(),
         });
@@ -2010,6 +2019,7 @@ impl StartEnv {
         let security = doc_security(&st.doc);
         FrameSetup {
             services: self.services.clone(),
+            out: self.out.clone(),
             tab: self.tab,
             wake: self.wake.clone(),
             top: self.top.clone().unwrap_or_else(|| client.url.clone()),
@@ -2056,6 +2066,7 @@ impl StartEnv {
                 .clone()
                 .unwrap_or_else(|| (engine.out.clone(), Rc::clone(&engine.cmds))),
             services: engine.services.clone(),
+            out: engine.out.clone(),
             tab: engine.tab_id(),
             wake: engine.wake.clone(),
             top: engine.frame_top.clone(),

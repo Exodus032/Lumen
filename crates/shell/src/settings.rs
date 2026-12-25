@@ -900,6 +900,29 @@ mod tests {
     }
 
     #[test]
+    fn saved_session_storage_is_read_once() {
+        let path = temp_path("session-storage");
+        let full = SessionStorage::default();
+        full.write("https://a.test", |a| a.set("k", "wert \u{1f600}").unwrap());
+        SavedStorage::save(&path, &[SessionStorage::default(), full]).unwrap();
+        let read = SavedStorage::take(&path);
+        assert_eq!(read.len(), 2);
+        assert!(read[0].is_empty());
+        let value = read[1].read("https://a.test", |a| a.get("k").map(str::to_owned));
+        assert_eq!(value.as_deref(), Some("wert \u{1f600}"));
+        assert!(!path.exists());
+        // Nothing to keep: no file. A damaged one counts as none.
+        SavedStorage::save(&path, &[SessionStorage::default()]).unwrap();
+        assert!(!path.exists());
+        SavedStorage::save(&path, &read).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.pop();
+        std::fs::write(&path, bytes).unwrap();
+        assert!(SavedStorage::take(&path).is_empty());
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn defaults_match_phase_3_behaviour() {
         let s = Settings::default();
         assert_eq!(s.engine_prefs(), Prefs::default());
