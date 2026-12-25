@@ -20371,6 +20371,24 @@ static bool lumen_called_by_platform(JSContext *ctx)
     return true;
 }
 
+/* Lumen patch: the realm of the page's function that called the browser
+   (NULL: none did). */
+JS_EXTERN JSContext *JS_GetCallerRealm(JSContext *ctx);
+JSContext *JS_GetCallerRealm(JSContext *ctx)
+{
+    JSStackFrame *sf;
+
+    for(sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame) {
+        if (JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT) {
+            JSObject *p = JS_VALUE_GET_OBJ(sf->cur_func);
+            if (js_class_has_bytecode(p->class_id) &&
+                !p->u.func.function_bytecode->is_platform)
+                return p->u.func.function_bytecode->realm;
+        }
+    }
+    return NULL;
+}
+
 /* Lumen patch: objects whose own properties are defined when needed. Lookups
    that miss reach a link further up the prototype chain; reflection on the
    object itself asks its realm's hook `(object, name, undefined for all or
@@ -20387,6 +20405,51 @@ void JS_MarkLateOwn(JSValueConst obj, bool late)
 {
     if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)
         JS_VALUE_GET_OBJ(obj)->has_late_own = late;
+}
+
+/* Lumen patch: `a` and `b` change places: each becomes what the other was
+   (class, prototype, properties) but keeps its identity, for whoever holds
+   it. So a frame's window stays the same object when the frame navigates:
+   what is behind it moves on, as behind a WindowProxy. A context whose
+   global object was one of them has the other now. */
+JS_EXTERN void JS_SwapObjects(JSContext *ctx, JSValueConst a, JSValueConst b);
+void JS_SwapObjects(JSContext *ctx, JSValueConst a, JSValueConst b)
+{
+    JSObject *p, *q, t;
+    JSProperty *pr;
+    JSShapeProperty *prs;
+    JSContext *c;
+    struct list_head *el;
+
+    if (JS_VALUE_GET_TAG(a) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(b) != JS_TAG_OBJECT)
+        return;
+    p = JS_VALUE_GET_OBJ(a);
+    q = JS_VALUE_GET_OBJ(b);
+    if (p == q)
+        return;
+    t = *p;
+    *p = *q;
+    *q = t;
+    /* what belongs to the identity: the collector's link, weak references
+       and whether the object is somebody's prototype */
+    q->header = p->header;
+    p->header = t.header;
+    q->first_weak_ref = p->first_weak_ref;
+    p->first_weak_ref = t.first_weak_ref;
+    p->is_prototype = q->is_prototype = p->is_prototype | q->is_prototype;
+    list_for_each(el, &ctx->rt->context_list) {
+        c = list_entry(el, JSContext, link);
+        if (JS_VALUE_GET_TAG(c->global_obj) != JS_TAG_OBJECT)
+            continue;
+        if (JS_VALUE_GET_OBJ(c->global_obj) == p) {
+            set_value(c, &c->global_obj, js_dup(b));
+        } else if (JS_VALUE_GET_OBJ(c->global_obj) == q) {
+            set_value(c, &c->global_obj, js_dup(a));
+            prs = find_own_property(&pr, p, JS_ATOM_globalThis);
+            if (prs && !(prs->flags & JS_PROP_TMASK))
+                set_value(c, &pr->u.value, js_dup(a));
+        }
+    }
 }
 
 /* Lumen patch: the bytes the heap holds, without JS_ComputeMemoryUsage()'s

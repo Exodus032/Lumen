@@ -36,6 +36,10 @@ struct Web {
     pages: HashMap<&'static str, String>,
     redirects: HashMap<&'static str, &'static str>,
     headers: HashMap<&'static str, (&'static str, &'static str)>,
+    /// Script's `blob:` URLs.
+    blobs: Mutex<HashMap<String, Vec<u8>>>,
+    /// Pages that take a while.
+    slow: Vec<&'static str>,
     log: Mutex<Vec<Request>>,
 }
 
@@ -47,6 +51,11 @@ impl Web {
 
     fn redirect(mut self, from: &'static str, to: &'static str) -> Web {
         self.redirects.insert(from, to);
+        self
+    }
+
+    fn slow(mut self, url: &'static str) -> Web {
+        self.slow.push(url);
         self
     }
 
@@ -68,8 +77,16 @@ impl Fetcher for Web {
         }
         let mut plain = url.clone();
         plain.set_query(None);
-        let body = if url.as_str() == "about:blank" {
+        if self.slow.contains(&url.as_str()) {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let blob = self.blobs.lock().unwrap().get(url.as_str()).cloned();
+        let body = if let Some(blob) = &blob {
+            std::str::from_utf8(blob).unwrap()
+        } else if url.as_str() == "about:blank" {
             ""
+        } else if url.scheme() == "data" {
+            url.path().split_once(',').unwrap().1
         } else {
             self.pages
                 .get(url.as_str())
@@ -86,13 +103,18 @@ impl Fetcher for Web {
             headers.push(((*name).to_owned(), (*value).to_owned()));
         }
         walk.check_response(&headers)?;
+        let body = body.as_bytes().to_vec();
         Ok(Response {
             url,
             status: 200,
             headers,
-            body: body.as_bytes().to_vec(),
+            body,
             tainting: walk.tainting,
         })
+    }
+
+    fn register_blob(&self, url: &Url, _: &str, bytes: Vec<u8>) {
+        self.blobs.lock().unwrap().insert(url.to_string(), bytes);
     }
 
     fn document_cookies(&self, client: &Client) -> String {
@@ -352,8 +374,87 @@ fn openers_reach_only_documents_of_their_origin() {
     assert_eq!(origins, ["https://a.test", "https://bank.test"]);
 }
 
+/// A frame's document of the page's origin is as open to the page as its own
+/// (and the page to it), wherever it came from and however it got there; its
+/// window stays one object. (Chromium's values.)
+#[test]
+fn same_origin_frames_are_real_documents() {
+    let web = Arc::new(
+        Web::default()
+            .page(
+                "https://a.test/",
+                &format!(
+                    "<!doctype html><title>page</title><body><div id=host></div><script>{T}\n{}</script>",
+                    include_str!("fixtures/frames/documents.js")
+                ),
+            )
+            .page(
+                "https://a.test/child",
+                include_str!("fixtures/frames/child.html"),
+            )
+            .page("https://a.test/one", "<body>one<script>window.v=1</script>")
+            .page("https://a.test/two", "<body>two<script>window.v=2</script>"),
+    );
+    let logs = in_order(&web, "https://a.test/");
+    let want = include_str!("fixtures/frames/documents.txt");
+    assert_eq!(logs.join("\n"), want.trim_end());
+}
+
+/// A frame of another origin (by its URL, a redirect, its `sandbox` or its
+/// own policies) shows the page nothing but what every window shows, also
+/// one whose document or window the page had before; a response decides, not
+/// the URL asked for, and loading it does not hold up the page. (Chromium's
+/// values.)
+#[test]
+fn same_origin_frames_end_where_the_origin_does() {
+    let doc = "<!DOCTYPE html><body>doc<script>var secret = 'open';</script></body>";
+    let page = include_str!("fixtures/frames/security.js")
+        .replace("A_ORIGIN", "https://a.test")
+        .replace("B_ORIGIN", "https://bank.test");
+    let web = Arc::new(
+        Web::default()
+            .page("https://a.test/", &html(&page))
+            .page("https://a.test/slow", doc)
+            .slow("https://a.test/slow")
+            .page("https://a.test/doc", doc)
+            .page("https://bank.test/doc", doc)
+            .page("https://a.test/boxed", doc)
+            .header("https://a.test/boxed", "Content-Security-Policy", "sandbox allow-scripts")
+            .page("https://a.test/strict", doc)
+            .header("https://a.test/strict", "Content-Security-Policy", "script-src 'none'")
+            .redirect("https://a.test/away", "https://bank.test/doc")
+            .redirect("https://bank.test/home", "https://a.test/doc")
+            .page(
+                "https://bank.test/nest",
+                &format!("<!DOCTYPE html><body><iframe name=deep src='https://a.test/deep'></iframe><script>{T} parent.postMessage([t(() => parent.document), t(() => parent.location.href), t(() => frameElement), t(() => top.secret)].join(), '*');</script></body>"),
+            )
+            .page(
+                "https://a.test/deep",
+                &html("top.postMessage([t(() => parent.document), t(() => top === parent.parent), t(() => frameElement)].join(), '*');"),
+            ),
+    );
+    let logs = in_order(&web, "https://a.test/");
+    let want = include_str!("fixtures/frames/security.txt");
+    assert_eq!(logs.join("\n"), want.trim_end());
+}
+
+/// What the page at `url` says about itself (`is …`), in order.
+fn in_order(web: &Arc<Web>, url: &str) -> Vec<String> {
+    let (tx, rx) = tab(web, None);
+    go(&tx, url, Initiator::Browser);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut logs = Vec::new();
+    while !ended(&logs) && Instant::now() < deadline {
+        if let Ok((_, EngineEvent::Console(m))) = rx.recv_timeout(Duration::from_millis(200)) {
+            logs.push(m.text);
+        }
+    }
+    let _ = tx.send(EngineCommand::Shutdown);
+    lines(&logs, "is ")
+}
+
 /// A page's blank or `srcdoc` frame shares its realm until it navigates to
-/// a document with an address: then neither side reaches the other.
+/// a document of another origin: then neither side reaches the other.
 #[test]
 fn blank_frames_lose_the_shared_realm_when_they_navigate() {
     let page = r#"
@@ -430,7 +531,7 @@ const timer = setInterval(() => {
         assert_eq!(
             lines(&logs, &format!("{id} ")),
             [format!(
-                "{id} null SecurityError SecurityError held false false false"
+                "{id} null SecurityError SecurityError held SecurityError false false"
             )],
             "{logs:#?}"
         );
@@ -811,7 +912,7 @@ addEventListener('message', e => {
     assert_eq!(lines(&logs, "before"), ["before https://a.test/child"]);
     assert_eq!(
         lines(&logs, "after"),
-        ["after SecurityError SecurityError null"]
+        ["after https://a.test/child SecurityError null"]
     );
 }
 

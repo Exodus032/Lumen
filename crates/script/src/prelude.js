@@ -1321,8 +1321,6 @@ getters(Document.prototype, Object.assign({
   }],
   URL() { return N.docUrl(); },
   documentURI() { return N.docUrl(); },
-  // (An `about:blank` document has its creator's.)
-  domain() { const u = N.urlParse(N.origin(), null); return u ? u[URLI.hostname] : ''; },
   referrer() { return this === document ? N.docReferrer() : ''; },
   cookie: [function () { return N.cookie(); }, function (v) { N.setCookie(String(v)); }],
   readyState() { return N.readyState(); },
@@ -1405,7 +1403,7 @@ getters(Document.prototype, {
   },
 });
 // The one member a document has itself (`[LegacyUnforgeable]`).
-Object.defineProperty(document, 'location', { get() { return G.location; }, set(v) { G.location = v; }, enumerable: true });
+Object.defineProperty(document, 'location', { get() { return frameGone() ? null : G.location; }, set(v) { if (!frameGone()) G.location = v; }, enumerable: true });
 
 // Document named properties (HTML §3.1.6): `document.someFormName`
 // resolves to the element when nothing else has the name. A proxy at the

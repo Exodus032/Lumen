@@ -1,0 +1,30 @@
+is order child script loading,child dcl,child load,frame load
+is saw {"parent":true,"fe":"fr","name":"fr","ref":"https://a.test/","pv":"pv","pn":"page","named":true,"sib":"object","len":2,"cookie":"sid=a.test"}
+is window true,true,2,[object Window],true,true,true,true,true,true,true,https://a.test/child,https://a.test/,true,https://a.test,1,true,true,true,deep,true
+is globals child,childpara,5,undefined,undefined,function,true,true,false,true
+is types false,true,false,true,true
+is style rgb(1, 2, 3),50px,20,{"x":8,"y":8,"width":50,"height":20,"top":8,"right":58,"bottom":28,"left":8},300,100,300,p 
+is resized 200,200
+is adopt true,true,undefined,true,false
+is events true,true,true,false,zztrue
+is contains false,33
+is sibling childchild
+is msg 1,true,https://a.test,true
+is answer re,false
+is storage 1,false,true,false,false
+is err false,true
+is open https://a.test/,true,true,loading,child,0
+is written true,w,complete,true
+is nav1 1,true,/child
+is nav2 2
+is nav3 1,?q
+is nav4 2
+is reload 2
+is hash #h,2
+is srcdoc <u>sd</u>,about:srcdoc,true,true
+is unsrcdoc ,/child
+is blob blob,true
+is data null,SecurityError
+is sandboxed null,SecurityError
+is noscript one,undefined
+is domain a.test,SecurityError,[object HTMLBodyElement]

@@ -1289,24 +1289,6 @@ fn intersection_observer_root_contains_its_shadow_tree() {
     assert_eq!(f.eval("log.join('|')"), "t true");
 }
 
-/// A frame's nodes never contain this document's nodes (Airbnb's font-size
-/// probe asked its frame's head before adopting a style element), and
-/// their document position is disconnected.
-#[test]
-fn nodes_of_another_document_are_not_contained() {
-    let mut f = fixture();
-    assert_eq!(
-        f.eval(
-            "(() => { const fr = document.createElement('iframe'); document.body.appendChild(fr); \
-               const head = fr.contentDocument.head, s = document.createElement('style'); \
-               const p = head.compareDocumentPosition(s); \
-               return [head.contains(s), (p & 1) && (p & 32) ? 'disconnected' : p, document.body.contains(head)].join(); })()"
-        ),
-        "false,disconnected,false"
-    );
-    assert!(f.errors().is_empty(), "{:?}", f.errors());
-}
-
 /// A handler accessor copied onto the window (Fox News' scripts) does not
 /// send event dispatch into endless recursion; the window's own handler
 /// still runs.

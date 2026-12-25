@@ -448,7 +448,7 @@ fn cross_origin_frame_window_is_limited() {
 }
 
 #[test]
-fn intl_resize_observer_animate_and_frames() {
+fn intl_resize_observer_and_animate() {
     let mut f = fixture();
     f.run(
         r#"
@@ -470,9 +470,6 @@ fn intl_resize_observer_animate_and_frames() {
         log(typeof ResizeObserver + ' ' + typeof IntersectionObserver);
         const a = document.getElementById('b').animate([{ opacity: 0 }, { opacity: 1 }], { duration: 0, fill: 'forwards' });
         a.finished.then(() => log('finished ' + a.playState + ' ' + document.getElementById('b').style.opacity));
-        const fr = document.createElement('iframe');
-        document.body.appendChild(fr);
-        log(fr.contentWindow.eval('1 + 1') + ' ' + (fr.contentWindow.parent === window) + ' ' + typeof fr.contentDocument.body);
         log(HTMLScriptElement.supports('importmap'));
         "#,
     );
@@ -496,7 +493,6 @@ fn intl_resize_observer_animate_and_frames() {
             "en 2",
             "1,234.5 1,235",
             "function function",
-            "2 true object",
             "true",
             // (The end value is not the inline style's.)
             "finished finished ",
