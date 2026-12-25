@@ -205,6 +205,9 @@ rav1d = { version = "1.1.0", default-features = false, features = ["bitdepth_8",
 # `import()` of the cycle pending). See third_party/rquickjs-sys/README-patch.md.
 [patch.crates-io]
 rquickjs-sys = { path = "third_party/rquickjs-sys" }
+# Contexts whose owner is gone but whose functions script still holds; see
+# third_party/rquickjs-core/README-patch.md.
+rquickjs-core = { path = "third_party/rquickjs-core" }
 # Chrome-shaped ClientHello (GREASE, fixed extension order, Chrome cipher /
 # group / signature order) for HTTP/3 and TCP TLS; see
 # third_party/rustls/README-patch.md.

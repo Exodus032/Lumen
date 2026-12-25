@@ -25,6 +25,8 @@ pub(crate) struct Gate {
     /// The Trusted Types default policy's answer for a string about to be
     /// evaluated.
     check: RefCell<Option<Persistent<Function<'static>>>>,
+    /// There was one, but the document is gone: no string is trusted.
+    unchecked: Cell<bool>,
     /// The realm's `EvalError`, as it was before page script.
     error: RefCell<Option<Persistent<Constructor<'static>>>>,
     /// The hook is installed; `true`: strings go through it, too.
@@ -35,8 +37,7 @@ pub(crate) struct Gate {
 }
 
 thread_local! {
-    /// The gates of realms with a hook by context address (removed when the
-    /// realm ends).
+    /// The gates of realms with a hook by context address.
     static GATES: RefCell<HashMap<usize, Weak<Gate>>> = RefCell::default();
 }
 
@@ -100,6 +101,12 @@ fn source<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Value<'js>> {
     if gate.pass.take() {
         return Ok(value);
     }
+    if from_string && gate.unchecked.get() {
+        return Err(Exception::throw_type(
+            ctx,
+            "This document requires 'TrustedScript' assignment.",
+        ));
+    }
     let check = gate.check.borrow().clone().filter(|_| from_string);
     let value: Value = match check {
         Some(check) => check.restore(ctx)?.call((value,))?,
@@ -145,7 +152,10 @@ impl Gate {
         if self.hooked.get() == Some(strings) {
             return;
         }
-        GATES.with_borrow_mut(|g| g.insert(address(ctx), Rc::downgrade(self)));
+        GATES.with_borrow_mut(|g| {
+            g.retain(|_, gate| gate.strong_count() > 0);
+            g.insert(address(ctx), Rc::downgrade(self));
+        });
         hook::install(ctx.as_raw(), strings);
         self.hooked.set(Some(strings));
     }
@@ -174,12 +184,14 @@ impl Gate {
         }
     }
 
-    /// The realm at `address` ends: drop the JavaScript values held here (the
-    /// runtime must still live).
-    pub fn clear(&self, address: usize) {
-        self.check.borrow_mut().take();
-        self.error.borrow_mut().take();
-        GATES.with_borrow_mut(|g| g.remove(&address));
+    /// The document ends: drop the JavaScript values held here (the runtime
+    /// must still live). The policies hold for what script kept of its realm.
+    pub fn release_values(&self) {
+        let (check, error) = (self.check.take(), self.error.take());
+        if check.is_some() {
+            self.unchecked.set(true);
+        }
+        drop((check, error));
     }
 
     pub fn csp(&self) -> Option<Arc<Csp>> {

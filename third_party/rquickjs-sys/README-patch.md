@@ -362,6 +362,16 @@ methods of interfaces carry `JS_PROP_LENGTH`, which sends writes the slow way.
 Pinned by `crates/shell/tests/realms.rs`
 (`borrowed_members_work_for_the_document_of_their_object`).
 
+## Contexts end after everything that uses them
+
+A queued job and a `FinalizationRegistry` kept a plain pointer to their
+context, which could be freed before the job ran (a frame that is gone, its
+`then` called with the page's promise and function). Both hold a reference
+now; the context of the last job is let go at the next
+`JS_ExecutePendingJob()`, whose caller looks at it for the exception. A freed
+context is overwritten so that a pointer to it fails at once. Pinned by
+`crates/shell/tests/dead_realms.rs`.
+
 ## Windows that outlive their documents
 
 `JS_SwapObjects()` exchanges the contents of two objects, which keep their
