@@ -165,7 +165,7 @@ fn moov_at_end_progressive_playback_reaches_ended() {
     play_to_end("tiny-moov-end.mp4");
 }
 
-fn open(name: &str) -> Player {
+fn load(name: &str) -> Player {
     let _ = lumen_media::MediaEngine::new().media_foundation_available();
     let fetcher = Arc::new(FixtureFetcher {
         data: fixture(name),
@@ -185,7 +185,7 @@ fn open(name: &str) -> Player {
 #[test]
 fn a_player_nobody_sees_rests_and_goes_on() {
     for name in ["tiny.mp4", "tiny-vp9-opus.webm"] {
-        let mut player = open(name);
+        let mut player = load(name);
         player.set_volume(0.0, true);
         player.play();
         let mut progress = Progress::new();
@@ -228,7 +228,7 @@ fn a_player_nobody_sees_rests_and_goes_on() {
 #[test]
 fn pictures_of_videos_far_away_come_back() {
     for name in ["tiny.mp4", "tiny-vp9-opus.webm"] {
-        let mut player = open(name);
+        let mut player = load(name);
         let deadline = Instant::now() + Duration::from_secs(60);
         player.set_visible(false);
         player.surface().set_near(false);
