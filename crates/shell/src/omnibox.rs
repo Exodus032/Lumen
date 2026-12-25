@@ -419,11 +419,31 @@ impl Omnibox {
     }
 
     /// The text the user typed (without a shown inline completion).
-    fn typed(&self) -> &str {
+    pub fn typed(&self) -> &str {
         match &self.completion {
             Some(c) if c.text == self.text => &self.text[..self.selection().start],
             _ => &self.text,
         }
+    }
+
+    /// Whether a completion from the history is shown.
+    pub fn has_completion(&self) -> bool {
+        self.completion
+            .as_ref()
+            .is_some_and(|c| c.text == self.text)
+    }
+
+    /// Takes the shown completion back: what was typed stays.
+    pub fn drop_completion(&mut self) {
+        self.remove_completion();
+    }
+
+    /// Shows `text` (of a row of the list) with the caret behind it.
+    pub fn show(&mut self, text: &str) {
+        text.clone_into(&mut self.text);
+        self.completion = None;
+        self.caret = self.text.len();
+        self.anchor = self.caret;
     }
 
     /// Where Ctrl+Enter goes: [`www_com_url`] of the typed text, else

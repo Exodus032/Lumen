@@ -3689,7 +3689,7 @@ getters(Document.prototype, {
   characterSet() { return 'UTF-8'; },
   charset() { return 'UTF-8'; },
   inputEncoding() { return 'UTF-8'; },
-  contentType() { return 'text/html'; },
+  contentType() { return this === document ? N.contentType() : 'text/html'; },
   styleSheets() { return wc().styleSheets(this); },
   adoptedStyleSheets: [function () { return wc().adopted(this); }, function (v) { wc().setAdopted(this, v); }],
   timeline() { return wc().timeline; },

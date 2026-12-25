@@ -121,7 +121,7 @@ impl MarkingParser {
         let scripts: Vec<NodeId> = nodes
             .iter()
             .flat_map(|&n| iter::once(n).chain(doc.shadow_including_descendants(n)))
-            .filter(|&n| doc.element(n).is_some_and(|e| e.is("script")))
+            .filter(|&n| doc.element(n).is_some_and(|e| e.is_script()))
             .collect();
         if !scripts.is_empty() {
             let mut marks = lock(&self.marks);
@@ -132,6 +132,12 @@ impl MarkingParser {
             }
         }
     }
+}
+
+/// The document's `<script>` elements in tree order.
+fn script_elements(doc: &Document) -> impl Iterator<Item = NodeId> + '_ {
+    doc.descendants(NodeId::ROOT)
+        .filter(|&n| doc.element(n).is_some_and(ElementData::is_script))
 }
 
 /// What a `<script>` element is (HTML "prepare the script element" type
@@ -301,8 +307,8 @@ pub(crate) fn inline_script_lines(doc: &Document, html: &str) -> HashMap<NodeId,
     };
     let mut lines = HashMap::new();
     let (mut from, mut counted, mut line) = (0, 0, 1);
-    for node in doc.elements_by_tag("script") {
-        if doc.element(node).is_none_or(|e| e.has_attr("src")) {
+    for node in script_elements(doc) {
+        if doc.element(node).is_none_or(|e| e.script_src().is_some()) {
             continue;
         }
         let text = doc.text_content(node);
@@ -379,7 +385,7 @@ impl ParserScript {
         if kind == ScriptKind::Classic && el.has_attr("nomodule") {
             return None;
         }
-        let src = el.attr("src").map(|s| match kind {
+        let src = el.script_src().map(|s| match kind {
             // External import maps are not supported by any browser.
             ScriptKind::ImportMap => None,
             _ => doc.resolve_url(s).filter(|_| !s.trim().is_empty()),
@@ -614,7 +620,7 @@ impl Engine {
         let mut scripts = {
             let mut st = state.borrow_mut();
             let doc = &st.doc;
-            let nodes: Vec<NodeId> = doc.elements_by_tag("script").collect();
+            let nodes: Vec<NodeId> = script_elements(doc).collect();
             st.started.extend(nodes.iter().copied());
             let doc = &st.doc;
             nodes

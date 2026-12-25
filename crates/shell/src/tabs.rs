@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use lumen_common::capture_use;
 use lumen_common::external;
 use lumen_common::fetch::check_local;
+use lumen_common::image::ImageRef;
 use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DialogKind, DialogReply, Disposition, EngineCommand, EngineEvent,
     EventSink, Frame, InputEvent, KeyEvent, LoadKind, OpenedWindow, PostData, SessionEntry, TabId,
@@ -135,6 +136,11 @@ pub struct Tab {
     epoch: u64,
     session: SessionHistory,
     title: String,
+    /// Its document's icon (`Some(None)`: it has none); `None`: not known
+    /// yet.
+    icon: Option<Option<ImageRef>>,
+    /// The address of the icon the engine fetches.
+    icon_wanted: Option<Url>,
     loading: bool,
     /// The engine reported audible playback (`EngineEvent::AudioPlaying`).
     audible: bool,
@@ -253,6 +259,8 @@ impl Tab {
             title: String::new(),
             loading: false,
             audible: false,
+            icon: None,
+            icon_wanted: None,
             frame: None,
             scroll: Point::ZERO,
             pending_scroll: None,
@@ -413,6 +421,11 @@ impl Tab {
         self.audible
     }
 
+    /// The icon of its document; `None`: not known (yet).
+    pub fn icon(&self) -> Option<&Option<ImageRef>> {
+        self.icon.as_ref()
+    }
+
     /// Title for the tab strip / window: page title, else "New Tab", else
     /// the URL without its scheme.
     pub fn display_title(&self) -> &str {
@@ -535,13 +548,14 @@ pub struct TabManager {
     /// The window closes once every page has let its tab go.
     closing_window: bool,
     launcher: Launcher,
-    /// Hands the history to `about:history` right before such a page loads
+    /// Hands the history to `about:history` and `about:newtab` right before
+    /// such a page loads
     /// (it renders on the tab thread from that copy).
     history_sink: Option<HistorySink>,
 }
 
 /// See [`TabManager::set_history_sink`].
-type HistorySink = Box<dyn Fn(&GlobalHistory)>;
+type HistorySink = Box<dyn Fn(&GlobalHistory, &Url)>;
 
 /// Closed tabs remembered for Ctrl+Shift+T.
 const MAX_CLOSED: usize = 10;
@@ -1155,7 +1169,8 @@ impl TabManager {
         self.active().and_then(|t| t.popup.as_ref())
     }
 
-    /// Call `sink` with the history before every `about:history` load.
+    /// Call `sink` with the history before every load of `about:history` or
+    /// `about:newtab` (and which it is).
     pub fn set_history_sink(&mut self, sink: HistorySink) {
         self.history_sink = Some(sink);
     }
@@ -1636,10 +1651,10 @@ impl TabManager {
         }
         let initiator = entry.initiator.clone();
         if url.scheme() == "about"
-            && url.path() == "history"
+            && matches!(url.path(), "history" | "newtab")
             && let Some(sink) = &self.history_sink
         {
-            sink(&self.history.borrow());
+            sink(&self.history.borrow(), &url);
         }
         if !entry.title.is_empty() {
             t.title = entry.title.clone();
@@ -1863,6 +1878,32 @@ impl TabManager {
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
             t.send(command);
         }
+    }
+
+    /// The page of `tab`'s engine `epoch` and the address of the icon being
+    /// fetched for it.
+    pub fn icon_state(&self, tab: TabId, epoch: u64) -> Option<(Url, Option<Url>)> {
+        let t = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab && t.epoch == epoch && t.is_live())?;
+        Some((t.committed_url.clone()?, t.icon_wanted.clone()))
+    }
+
+    /// `tab` shows `icon` from now on, while the one at `wanted` is on its
+    /// way (`None`: that is all). Whether what is shown changes.
+    pub fn set_icon(&mut self, tab: TabId, icon: Option<ImageRef>, wanted: Option<Url>) -> bool {
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else {
+            return false;
+        };
+        let waits = wanted.is_some();
+        t.icon_wanted = wanted;
+        // (Until it is here the old one stays.)
+        if waits && icon.is_none() {
+            return false;
+        }
+        t.icon = Some(icon);
+        true
     }
 
     /// Whether `tab`'s current engine (`epoch`) shows one of the shell's own
@@ -2106,6 +2147,8 @@ impl TabManager {
                     t.popup = None;
                     t.bubble = None;
                     t.pdf_viewer = false; // until the engine says otherwise
+                    t.icon = None;
+                    t.icon_wanted = None;
                     t.guarded = false;
                 }
                 t.pending_visit = Some(url);
@@ -2120,6 +2163,8 @@ impl TabManager {
                 t.pdf_viewer = true;
                 false
             }
+            // (The window's own: `App::icon_event`.)
+            EngineEvent::SiteIcon(_) => false,
             EngineEvent::TitleChanged(title) => {
                 t.title = title.clone();
                 t.session.current_mut().title = title;

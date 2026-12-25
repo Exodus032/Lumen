@@ -436,6 +436,9 @@ pub(crate) struct DocState {
     pub print_after_load: bool,
     /// This document is the built-in PDF viewer (`pdf/mod.rs`).
     pub(crate) pdf: Option<Box<crate::pdf::PdfView>>,
+    pub(crate) icons: crate::icons::Icons,
+    /// What the browser adds to a document that is no web page.
+    pub(crate) viewer: Option<Box<crate::viewer::Viewer>>,
     /// Bumped by every layout pass and every highlight (selection, find)
     /// change: the painted highlight spans are recomputed when the pair
     /// differs from `highlights_key`.
@@ -599,7 +602,7 @@ impl DocState {
             let Some(el) = doc.element(id) else { continue };
             if images::is_image_element(el) {
                 image_checks.push(id);
-            } else if el.is("a") || el.is("area") {
+            } else if el.is("a") || el.is("area") || el.link_href().is_some() {
                 links.insert(id);
             } else if el.namespace == Namespace::Svg && svg::is_outermost_svg(&doc, id) {
                 svg_checks.push(id);
@@ -729,6 +732,8 @@ impl DocState {
             print_session: None,
             print_after_load: false,
             pdf: None,
+            viewer: None,
+            icons: crate::icons::Icons::new(),
             layout_epoch: 0,
             highlight_epoch: 0,
             custom_highlights: Vec::new(),
@@ -832,6 +837,7 @@ impl DocState {
         self.check_svgs();
         self.check_fonts();
         self.check_title();
+        self.check_icons();
         self.sync_canvases();
     }
 
@@ -1764,11 +1770,17 @@ impl DocState {
         };
         if el.namespace != Namespace::Html {
             self.sheets_dirty |= el.name == "style";
+            if el.is_script() {
+                self.script_candidate(node);
+            }
             return;
         }
         match el.name.as_str() {
             "style" => self.sheets_dirty = true,
-            "title" | "head" | "html" => self.title_dirty = true,
+            "title" | "head" | "html" => {
+                self.title_dirty = true;
+                self.icons.dirty |= !el.is("title");
+            }
             "script" => self.script_candidate(node),
             "picture" => self.check_picture(node),
             _ => {}
@@ -1785,6 +1797,11 @@ impl DocState {
                 self.svg_checks.push(node);
             }
             self.sheets_dirty |= el.name == "style" && !self.has_source(node);
+            if el.is_script() {
+                self.script_candidate(node);
+            } else if el.link_href().is_some() && self.links.insert(node) {
+                self.mark_visited(node);
+            }
             return;
         }
         if el.namespace != Namespace::Html {
@@ -1798,6 +1815,7 @@ impl DocState {
                 }
             }
             "link" => {
+                self.icons.dirty = true;
                 if !self.has_source(node) && css::stylesheet_link(&self.doc, el).is_some() {
                     self.sheets_dirty = true;
                 }
@@ -1844,6 +1862,13 @@ impl DocState {
             LAYOUT_ATTRS.contains(&name)
                 || (FORM_LAYOUT_ATTRS.contains(&name)
                     && forms::kind_of(el).is_some_and(|k| k != Kind::Form && k != Kind::Fieldset))
+                // (Its own text shows and hides with it.)
+                || (name == "open"
+                    && el.is("details")
+                    && self
+                        .doc
+                        .children(element)
+                        .any(|c| self.doc.text(c).is_some_and(|t| !t.trim().is_empty())))
         });
         // The element's own box may change: its parent's content changed.
         if name == "rows" || name == "cols" {
@@ -1875,6 +1900,9 @@ impl DocState {
         }
         if el.namespace != Namespace::Html || !self.doc.is_connected(element) {
             return;
+        }
+        if el.is("link") {
+            self.icons.dirty = true;
         }
         match (el.name.as_str(), name) {
             ("img", "src" | "srcset" | "sizes" | "crossorigin" | "loading")
@@ -2045,7 +2073,7 @@ impl DocState {
         let Some(kind) = scripts::script_kind(el) else {
             return;
         };
-        let src = el.attr("src").map(str::to_owned);
+        let src = el.script_src().map(str::to_owned);
         let nomodule = kind == scripts::ScriptKind::Classic && el.has_attr("nomodule");
         if src.is_none() && self.doc.children(node).next().is_none() {
             // Empty inline script: not started; text inserted later runs it.
@@ -2400,6 +2428,7 @@ impl DocState {
                     self.flatten_sheets();
                     self.sheets_changed = true;
                 }
+                (Target::Icon(url), Payload::Icon(icon)) => self.icon_arrived(&url, icon),
                 (Target::Font { face, source }, Payload::Font(data)) => {
                     self.font_arrived(face, source, data)
                 }
@@ -3633,7 +3662,7 @@ impl ScriptHost for DocState {
     }
 
     fn scripts_written(&mut self, nodes: &[NodeId]) {
-        let script = |n: &NodeId| self.doc.element(*n).is_some_and(|e| e.is("script"));
+        let script = |n: &NodeId| self.doc.element(*n).is_some_and(|e| e.is_script());
         self.written_scripts
             .extend(nodes.iter().copied().filter(script));
     }
@@ -3653,9 +3682,8 @@ impl ScriptHost for DocState {
             };
             // `script_candidate` handles the rest when the change log is
             // processed (and skips what started here).
-            if el.namespace != Namespace::Html
-                || !el.is("script")
-                || el.has_attr("src")
+            if !el.is_script()
+                || el.script_src().is_some()
                 || el.has_attr("nomodule")
                 || scripts::script_kind(el) != Some(scripts::ScriptKind::Classic)
                 || self.started.contains(&node)

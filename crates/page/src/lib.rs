@@ -102,6 +102,7 @@ mod frames;
 mod framing;
 mod group;
 mod host;
+mod icons;
 mod images;
 mod ime;
 mod input;
@@ -129,6 +130,7 @@ mod targets;
 mod timelines;
 mod transition;
 mod view_source;
+mod viewer;
 mod vitals;
 mod windows;
 

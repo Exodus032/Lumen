@@ -1185,6 +1185,11 @@ impl Engine {
                 next,
             } => self.find(query, forward, next),
             EngineCommand::StopFind => self.stop_find(),
+            EngineCommand::FetchIcon => {
+                if let Some(state) = self.state() {
+                    state.borrow_mut().fetch_icon();
+                }
+            }
             EngineCommand::Print(settings) => self.print(Some(settings)),
             // No print job is waiting (it is consumed inside the job).
             EngineCommand::PrintDone => {}

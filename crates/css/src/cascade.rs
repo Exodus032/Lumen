@@ -398,10 +398,7 @@ fn ptr<T: ?Sized>(a: &Arc<T>) -> usize {
 }
 
 fn is_visited_link(el: &ElementData) -> bool {
-    el.state.contains(ElementState::VISITED)
-        && el.namespace == Namespace::Html
-        && matches!(el.name.as_str(), "a" | "area")
-        && el.has_attr("href")
+    el.state.contains(ElementState::VISITED) && el.link_href().is_some()
 }
 
 /// What [`run`] does.

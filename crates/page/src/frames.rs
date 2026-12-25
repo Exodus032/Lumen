@@ -1208,6 +1208,7 @@ impl Engine {
             EngineEvent::HistoryTraverse(delta) => self.emit(EngineEvent::HistoryTraverse(delta)),
             EngineEvent::ScrollRestoration(_)
             | EngineEvent::TitleChanged(_)
+            | EngineEvent::SiteIcon(_)
             | EngineEvent::LoadStarted { .. }
             | EngineEvent::DocumentOrigin(_)
             | EngineEvent::NavigationEntry { .. }

@@ -135,7 +135,7 @@ fn has_activation(st: &DocState, n: NodeId) -> bool {
     let Some(el) = doc.element(n) else {
         return false;
     };
-    if (el.is("a") || el.is("area")) && el.has_attr("href") {
+    if el.link_href().is_some() {
         return true;
     }
     match forms::kind_of(el) {
@@ -1216,6 +1216,9 @@ impl Engine {
         let prevented = self.dispatch_mouse(target, "click", true, detail);
         if !prevented && let Some(video) = pos.and_then(|p| self.media_picture_click(target, p)) {
             self.with_script(|ctx| ctx.media_control(video, MediaControl::TogglePlay));
+        }
+        if !prevented {
+            self.viewer_click(target, pos);
         }
         let Some(act) = act else {
             return prevented;

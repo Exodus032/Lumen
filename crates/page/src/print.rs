@@ -16,6 +16,7 @@
 
 use std::sync::Arc;
 
+use lumen_common::dom::NodeId;
 use lumen_common::geom::{EdgeSizes, Point, Rect, Size};
 use lumen_common::layout::{FragmentKind, LayoutTree, ScrollState};
 use lumen_common::msg::{EngineEvent, PrintJob, PrintSettings};
@@ -174,7 +175,10 @@ impl DocState {
             self.flush_layout();
         }
         let scale = area.width / self.media.viewport.width;
-        let pages = paginate(&self.layout, area.height / scale);
+        let doc = &self.doc;
+        let (pages, heads) = paginate(&self.layout, area.height / scale, &|n| {
+            doc.element(n).is_some_and(|e| e.is("thead"))
+        });
         let highlights = self.layout.highlights.take();
         self.layout.css_images = Arc::clone(&self.css_images);
         self.layout.printing = !settings.backgrounds;
@@ -192,6 +196,7 @@ impl DocState {
             area,
             scale,
             pages,
+            heads,
             title,
         });
     }
@@ -285,6 +290,7 @@ fn empty_job() -> PrintJob {
         area: Rect::new(0.0, 0.0, PrintSettings::A4.width, PrintSettings::A4.height),
         scale: 1.0,
         pages: Vec::new(),
+        heads: Vec::new(),
         title: String::new(),
     }
 }
@@ -316,28 +322,47 @@ struct Breaks {
     lines: std::collections::HashMap<u32, Vec<(f32, f32)>>,
     /// `break-*: avoid` between two siblings: `(first, second)` border boxes.
     avoid_between: Vec<(Rect, Rect)>,
+    /// Table headers: their top and bottom, and the table's bottom.
+    heads: Vec<(f32, f32, f32)>,
     /// Bottom of the content (no trailing margins).
     end: f32,
 }
+
+/// Top and bottom of a part of the document.
+type Slice = (f32, f32);
 
 /// Cut a print layout into pages of `page_height` (layout px): each page is
 /// a document slice `top..bottom`. A break goes at the lowest position on
 /// the page that cuts no line box, monolithic box or avoid span (else the
 /// one that cuts fewest); forced breaks (`break-before/after: page`) always
 /// break; after an unforced break the margin gap below it is skipped
-/// (Chrome truncates margins at unforced breaks). At least one page.
-pub(crate) fn paginate(tree: &LayoutTree, page_height: f32) -> Vec<(f32, f32)> {
+/// (Chrome truncates margins at unforced breaks). At least one page. A page
+/// that starts inside a table shows the table's header (`is_head`: a
+/// `<thead>`) again above its slice, if that takes no more than a quarter of
+/// it (as in Chrome): the second list.
+pub(crate) fn paginate(
+    tree: &LayoutTree,
+    page_height: f32,
+    is_head: &dyn Fn(NodeId) -> bool,
+) -> (Vec<Slice>, Vec<Option<Slice>>) {
     let page_height = page_height.max(1.0);
     let mut b = Breaks::default();
     if let Some(root) = tree.root {
-        collect(tree, root.0, &mut b);
+        collect(tree, root.0, is_head, &mut b);
     }
     b.finish(page_height);
     let mut pages = Vec::new();
+    let mut heads = Vec::new();
     let mut top = 0.0f32;
     let end = b.end.max(EPS);
     while top < end - 0.5 {
-        let limit = top + page_height;
+        let head = b
+            .heads
+            .iter()
+            .rfind(|h| h.1 <= top + EPS && h.2 > top + 0.5 && h.1 - h.0 <= page_height / 4.0)
+            .map(|h| (h.0, h.1));
+        heads.push(head);
+        let limit = top + page_height - head.map_or(0.0, |h| h.1 - h.0);
         if let Some(&f) = b
             .forced
             .iter()
@@ -358,12 +383,12 @@ pub(crate) fn paginate(tree: &LayoutTree, page_height: f32) -> Vec<(f32, f32)> {
     if pages.is_empty() {
         pages.push((0.0, page_height.min(end)));
     }
-    pages
+    (pages, heads)
 }
 
 /// Walk the fragment tree from `root` (pre-order, explicit stack): spans,
 /// edges, lines per block container, forced and avoided sibling breaks.
-fn collect(tree: &LayoutTree, root: u32, b: &mut Breaks) {
+fn collect(tree: &LayoutTree, root: u32, is_head: &dyn Fn(NodeId) -> bool, b: &mut Breaks) {
     let fixed = tree.viewport_fixed();
     let is_fixed = |i: u32| fixed.as_ref().is_some_and(|f| f[i as usize]);
     // (fragment, block container, clip top..bottom)
@@ -425,6 +450,13 @@ fn collect(tree: &LayoutTree, root: u32, b: &mut Breaks) {
         } else {
             i
         };
+        if matches!(style.display, Display::Table | Display::InlineTable) {
+            let parts = f.children.iter().map(|&c| tree.get(c));
+            let head = parts.clone().find(|p| p.node.is_some_and(is_head));
+            if let Some(head) = head {
+                b.heads.push((head.rect.y, head.rect.max_y(), bottom));
+            }
+        }
         sibling_breaks(tree, &f.children, b);
         for &c in f.children.iter().rev() {
             stack.push((c.0, child_block, clip_top, clip_bottom));
@@ -703,7 +735,7 @@ mod tests {
         for _ in 0..6 {
             d.para(5, 10.0, plain());
         }
-        let pages = paginate(&d.tree, 205.0);
+        let pages = paginate(&d.tree, 205.0, &|_| false).0;
         let bottoms: Vec<f32> = (0..6)
             .flat_map(|p| (1..=5).map(move |k| 10.0 + p as f32 * 110.0 + 20.0 * k as f32))
             .collect();
@@ -731,7 +763,10 @@ mod tests {
         d.para(2, 30.0, plain()); // 30..70
         d.para(3, 30.0, plain()); // 100..160
         // The page ends in the margin gap; the next starts at the paragraph.
-        assert_eq!(paginate(&d.tree, 90.0), [(0.0, 90.0), (100.0, 160.0)]);
+        assert_eq!(
+            paginate(&d.tree, 90.0, &|_| false).0,
+            [(0.0, 90.0), (100.0, 160.0)]
+        );
     }
 
     #[test]
@@ -741,12 +776,15 @@ mod tests {
         d.para(3, 0.0, plain()); // 80..140
         // A page of 125 px would leave one line (120..140) alone: the
         // three-line paragraph moves as a whole.
-        assert_eq!(paginate(&d.tree, 125.0), [(0.0, 80.0), (80.0, 140.0)]);
+        assert_eq!(
+            paginate(&d.tree, 125.0, &|_| false).0,
+            [(0.0, 80.0), (80.0, 140.0)]
+        );
         let mut d = Doc::new();
         d.para(6, 0.0, plain()); // 0..120
         // 30 px pages: an orphan rule needs 40 px; the cut that breaks the
         // fewest spans wins, at a line boundary.
-        let pages = paginate(&d.tree, 30.0);
+        let pages = paginate(&d.tree, 30.0, &|_| false).0;
         assert!(
             pages.iter().all(|&(_, b)| (b % 20.0).abs() < EPS),
             "{pages:?}"
@@ -763,7 +801,7 @@ mod tests {
         d.para(1, 8.0, plain()); // 124..144
         let avoid = style(|s| s.break_inside_avoid = true);
         d.para(4, 0.0, avoid); // 144..224
-        let pages = paginate(&d.tree, 100.0);
+        let pages = paginate(&d.tree, 100.0, &|_| false).0;
         // The forced page keeps the paragraph's top margin; after
         // `break-after` the next page starts at the next sibling's margin
         // edge; the avoid box moves to its own page.
@@ -779,7 +817,7 @@ mod tests {
         d.para(2, 0.0, plain()); // 0..40
         d.image(100.0); // 40..140
         d.image(500.0); // 140..640
-        let pages = paginate(&d.tree, 120.0);
+        let pages = paginate(&d.tree, 120.0, &|_| false).0;
         assert_eq!(pages[0], (0.0, 40.0));
         assert_eq!(pages[1], (40.0, 140.0));
         // The tall image is cut at page bottoms.
@@ -788,10 +826,46 @@ mod tests {
     }
 
     #[test]
+    fn a_table_header_comes_again_on_the_next_page() {
+        let mut d = Doc::new();
+        let table = d.child(
+            d.body,
+            fragment(
+                style(|s| s.display = Display::Table),
+                Rect::new(0.0, 0.0, 300.0, 200.0),
+                FragmentKind::Box,
+            ),
+        );
+        for (node, y, height) in [(1, 0.0, 20.0), (2, 20.0, 180.0)] {
+            let mut group = fragment(plain(), Rect::new(0.0, y, 300.0, height), FragmentKind::Box);
+            group.node = Some(NodeId::from_index(node));
+            let group = d.child(table, group);
+            for i in 0..(height / 20.0) as usize {
+                let row = Rect::new(0.0, y + i as f32 * 20.0, 300.0, 20.0);
+                let row = fragment(
+                    style(|s| s.display = Display::TableRow),
+                    row,
+                    FragmentKind::Box,
+                );
+                d.child(group, row);
+            }
+        }
+        let is_head = |n: NodeId| n.index() == 1;
+        let (pages, heads) = paginate(&d.tree, 100.0, &is_head);
+        assert_eq!(pages, [(0.0, 100.0), (100.0, 180.0), (180.0, 200.0)]);
+        assert_eq!(heads, [None, Some((0.0, 20.0)), Some((0.0, 20.0))]);
+        // One that takes more than a quarter of the page does not.
+        assert_eq!(paginate(&d.tree, 70.0, &is_head).1, [None; 4]);
+    }
+
+    #[test]
     fn short_documents_print_one_page() {
         let mut d = Doc::new();
         d.para(1, 0.0, plain());
-        assert_eq!(paginate(&d.tree, 1000.0), [(0.0, 20.0)]);
-        assert_eq!(paginate(&LayoutTree::default(), 1000.0).len(), 1);
+        assert_eq!(paginate(&d.tree, 1000.0, &|_| false).0, [(0.0, 20.0)]);
+        assert_eq!(
+            paginate(&LayoutTree::default(), 1000.0, &|_| false).0.len(),
+            1
+        );
     }
 }
