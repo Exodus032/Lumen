@@ -226,9 +226,6 @@ mod tests {
         head[21] = 6;
         assert_eq!(Layout::parse(&head), None);
         // Stereo without a mapping table.
-        assert_eq!(
-            Layout::parse(b"OpusHead\x01\x02\x38\x01\x80\xBB\0\0\0\0\0"),
-            None
-        );
+        assert_eq!(Layout::parse(b"OpusHead\x01\x02\x38\x01\x80\xBB\0\0\0\0\0"), None);
     }
 }

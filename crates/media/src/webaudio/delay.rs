@@ -135,20 +135,13 @@ mod tests {
         for q in 0..12 {
             let input = std::array::from_fn(|i| (q * QUANTUM + i) as f32 + 1.0);
             let mut a = [0.0; QUANTUM];
-            let time = if q % 2 == 0 {
-                Time::Fixed
-            } else {
-                Time::Steady
-            };
+            let time = if q % 2 == 0 { Time::Fixed } else { Time::Steady };
             delay.process(0, rate, time(0.2005), &input, &mut a);
             delay.advance();
             for (i, y) in a.iter().enumerate() {
                 let at = (q * QUANTUM + i) as f32 + 1.0 - 200.5;
                 let want = if at >= 1.0 { at } else { at.max(0.0) };
-                assert!(
-                    (y - want).abs() < 0.51 && (at < 1.0 || (y - want).abs() < 1e-3),
-                    "{q}/{i}: {y} {want}"
-                );
+                assert!((y - want).abs() < 0.51 && (at < 1.0 || (y - want).abs() < 1e-3), "{q}/{i}: {y} {want}");
             }
         }
     }
@@ -164,13 +157,7 @@ mod tests {
         delay.set_channels(2, Speakers);
         for channel in 0..2 {
             let mut side = [0.0; QUANTUM];
-            delay.process(
-                channel,
-                rate,
-                Time::Steady(0.125),
-                &[0.0; QUANTUM],
-                &mut side,
-            );
+            delay.process(channel, rate, Time::Steady(0.125), &[0.0; QUANTUM], &mut side);
             assert_eq!(side[..125], [0.5; 125]);
             assert_eq!(side[125..], [0.0; 3]);
         }

@@ -285,11 +285,7 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
         h.context(id).map_or(0.0, |c| c.output_latency())
     });
     // `setSinkId()`: null plays nowhere; false: no such device (any more).
-    def!("setSink", ctx, |h,
-                          sh,
-                          id: u32,
-                          device: Option<String>|
-     -> bool {
+    def!("setSink", ctx, |h, sh, id: u32, device: Option<String>| -> bool {
         let Some(sink) = crate::mstream::audio_sink(&sh, device) else {
             return false;
         };

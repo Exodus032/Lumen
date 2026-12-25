@@ -78,12 +78,8 @@ impl<'a> Page<'a> {
         let lacing = data.get(27..27 + segments)?;
         let body_len = lacing.iter().map(|&l| l as usize).sum::<usize>();
         let body = data.get(27 + segments..27 + segments + body_len)?;
-        let u32_at =
-            |at: usize| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
-        let sum = crc(
-            crc(crc(0, &data[..22]), &[0; 4]),
-            &data[26..27 + segments + body_len],
-        );
+        let u32_at = |at: usize| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+        let sum = crc(crc(crc(0, &data[..22]), &[0; 4]), &data[26..27 + segments + body_len]);
         if sum != u32_at(22) {
             return None;
         }
@@ -184,9 +180,7 @@ impl Packets {
     /// The packets `page` completes, and whether pages are missing in front
     /// of it.
     fn feed(&mut self, page: &Page) -> (Vec<Vec<u8>>, bool) {
-        let gap = self
-            .sequence
-            .is_some_and(|expected| expected != page.sequence);
+        let gap = self.sequence.is_some_and(|expected| expected != page.sequence);
         self.sequence = Some(page.sequence.wrapping_add(1));
         let continued = page.flags & CONTINUED != 0;
         if gap || !continued {
@@ -216,9 +210,7 @@ impl Packets {
 enum Mapping {
     Vorbis(vorbis::Timing),
     /// Granule positions count the decoder delay (pre-skip) too.
-    Opus {
-        pre_skip: u32,
-    },
+    Opus { pre_skip: u32 },
     Flac(StreamInfo),
 }
 
@@ -361,7 +353,8 @@ impl Link {
                     Some(frames) => frames + link.mapping.frames(packet) as i64,
                 });
             }
-            if let (Some(position), Some(frames), Some(packet)) = (position, frames, packets.last())
+            if let (Some(position), Some(frames), Some(packet)) =
+                (position, frames, packets.last())
             {
                 let start = position + link.mapping.excess(packet) as i64 - frames;
                 // A short last page is cut at its end instead.
@@ -420,10 +413,7 @@ impl Headers {
         let bad = |codec: &str| Error::Decode(format!("invalid {codec} headers"));
         let head = &self.packets[0];
         let (mapping, codec, rate) = if head[0] == 1 {
-            let headers = self
-                .packets
-                .first_chunk::<3>()
-                .ok_or_else(|| bad("Vorbis"))?;
+            let headers = self.packets.first_chunk::<3>().ok_or_else(|| bad("Vorbis"))?;
             let private = vorbis::join_headers(headers);
             let timing = vorbis::Timing::new(&private).ok_or_else(|| bad("Vorbis"))?;
             let rate = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
@@ -445,11 +435,7 @@ impl Headers {
             let info = StreamInfo::parse(&head[17..]).ok_or_else(|| bad("FLAC"))?;
             (Mapping::Flac(info), info.codec(), info.rate)
         };
-        if rate == 0
-            || codec
-                .audio_format()
-                .is_none_or(|(_, channels)| channels == 0)
-        {
+        if rate == 0 || codec.audio_format().is_none_or(|(_, channels)| channels == 0) {
             return Err(bad("audio"));
         }
         Ok(Link {
@@ -777,13 +763,7 @@ mod tests {
     use super::*;
 
     /// A page from its lacing values; the body holds counting bytes.
-    fn page(
-        flags: u8,
-        granule: i64,
-        serial: u32,
-        sequence: u32,
-        packets: &[(&[u8], bool)],
-    ) -> Vec<u8> {
+    fn page(flags: u8, granule: i64, serial: u32, sequence: u32, packets: &[(&[u8], bool)]) -> Vec<u8> {
         let mut lacing = Vec::new();
         let mut body = Vec::new();
         for (data, ends) in packets {
@@ -860,22 +840,10 @@ mod tests {
         let file = [
             // Two packets in one page, one of them a multiple of 255 long
             // (it ends in a zero lacing value), and the start of a third.
-            page(
-                0,
-                10,
-                1,
-                0,
-                &[(b"ab", true), (&exact, true), (&long[..510], false)],
-            ),
+            page(0, 10, 1, 0, &[(b"ab", true), (&exact, true), (&long[..510], false)]),
             // A page holding only the middle of it completes no packet.
             page(CONTINUED, -1, 1, 1, &[(&long[510..1020], false)]),
-            page(
-                CONTINUED,
-                20,
-                1,
-                2,
-                &[(&long[1020..], true), (b"", true), (b"z", true)],
-            ),
+            page(CONTINUED, 20, 1, 2, &[(&long[1020..], true), (b"", true), (b"z", true)]),
         ]
         .concat();
         let expected: [&[u8]; 5] = [b"ab", &exact, &long, b"", b"z"];
@@ -894,10 +862,7 @@ mod tests {
         // One flipped bit fails the checksum.
         let mut bad = good.clone();
         bad[1][40] ^= 1;
-        assert_eq!(
-            packets(&bad.concat()),
-            [b"first".to_vec(), b"last".to_vec()]
-        );
+        assert_eq!(packets(&bad.concat()), [b"first".to_vec(), b"last".to_vec()]);
         // A page continuing a packet whose start was lost drops its tail.
         let mut bad = good.clone();
         bad[0][30] ^= 1;
@@ -959,11 +924,7 @@ mod tests {
                 }
                 // Earlier packets for the decoder, but not the whole file.
                 assert!(first.pts <= target, "{name} at {target}: {}", first.pts);
-                assert!(
-                    first.pts > target - 0.5,
-                    "{name} at {target}: {}",
-                    first.pts
-                );
+                assert!(first.pts > target - 0.5, "{name} at {target}: {}", first.pts);
             }
         }
     }
@@ -1025,11 +986,7 @@ mod tests {
             .windows(2)
             .find(|p| p[1].pts - p[0].pts - p[0].dur > 0.1)
             .expect("gap");
-        assert!(
-            (gap[1].pts - 19_456.0 / 22_050.0).abs() < 0.05,
-            "{}",
-            gap[1].pts
-        );
+        assert!((gap[1].pts - 19_456.0 / 22_050.0).abs() < 0.05, "{}", gap[1].pts);
         let last = all.last().expect("samples");
         assert!((last.pts + last.dur - 3.0).abs() < 1e-9);
     }
@@ -1054,11 +1011,7 @@ mod tests {
         let offsets: Vec<usize> = pages_in(&file, 0).map(|p| p.offset as usize).collect();
         let cut = [&file[..offsets[2]], &file[offsets[5]..]].concat();
         let mut demuxer = open(&cut);
-        assert!(
-            (demuxer.start() - 19_456.0 / 22_050.0).abs() < 0.05,
-            "{}",
-            demuxer.start()
-        );
+        assert!((demuxer.start() - 19_456.0 / 22_050.0).abs() < 0.05, "{}", demuxer.start());
         assert!((demuxer.duration().expect("duration") - 3.0).abs() < 1e-9);
         let all = samples(&mut demuxer, &cut);
         let last = all.last().expect("samples");
@@ -1073,13 +1026,7 @@ mod tests {
             page(FIRST, 0, 1, 0, &[(b"OpusHead\x01\x01", true)]),
             [&video[..], &page(0, 5, 1, 1, &[(b"data", true)])].concat(),
             [
-                page(
-                    FIRST,
-                    0,
-                    1,
-                    0,
-                    &[(b"\x01vorbis but no header at all", true)],
-                ),
+                page(FIRST, 0, 1, 0, &[(b"\x01vorbis but no header at all", true)]),
                 page(0, 0, 1, 1, &[(b"\x03vorbis", true), (b"\x05vorbis", true)]),
             ]
             .concat(),
