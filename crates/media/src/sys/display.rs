@@ -143,7 +143,7 @@ struct Captured {
     /// Size of the pool's textures.
     room: (u32, u32),
     /// The newest frame: still pictures are read again in another size.
-    now: Option<Direct3D11CaptureFrame>,
+    now: Option<(Direct3D11CaptureFrame, ID3D11Texture2D)>,
     size: (u32, u32),
     scaler: Option<Scaler>,
     /// The card cannot do it.
@@ -156,7 +156,9 @@ struct Captured {
 
 impl Drop for Captured {
     fn drop(&mut self) {
-        self.now = None;
+        if let Some((frame, _)) = self.now.take() {
+            let _ = frame.Close();
+        }
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
@@ -266,10 +268,16 @@ impl Captured {
     fn advance(&mut self) -> Result<bool> {
         let mut fresh = false;
         while let Ok(frame) = self.pool.TryGetNextFrame() {
-            self.now = Some(frame);
+            let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+            // SAFETY: a capture frame's surface is a texture.
+            let texture = unsafe { access.GetInterface()? };
+            if let Some((old, _)) = self.now.replace((frame, texture)) {
+                // The compositor may draw into it again.
+                let _ = old.Close();
+            }
             fresh = true;
         }
-        let Some(now) = self.now.as_ref().filter(|_| fresh) else {
+        let Some((now, _)) = self.now.as_ref().filter(|_| fresh) else {
             return Ok(false);
         };
         let size = sides(now.ContentSize()?);
@@ -287,21 +295,12 @@ impl Captured {
         Ok(true)
     }
 
-    fn texture(&self) -> Result<ID3D11Texture2D> {
-        let now = self
-            .now
-            .as_ref()
-            .ok_or(windows::Win32::Foundation::E_FAIL)?;
-        let access: IDirect3DDxgiInterfaceAccess = now.Surface()?.cast()?;
-        // SAFETY: a capture frame's surface is a texture.
-        unsafe { access.GetInterface() }
-    }
-
     fn read(
         &mut self,
         bound: Option<(u32, u32)>,
     ) -> Result<Arc<lumen_common::tracks::VideoFrame>> {
-        let texture = self.texture()?;
+        let now = self.now.as_ref();
+        let texture = now.ok_or(windows::Win32::Foundation::E_FAIL)?.1.clone();
         let (w, h) = bounded(self.size.0, self.size.1, bound);
         let out = ((w & !1).max(2), (h & !1).max(2));
         if !self.by_hand {

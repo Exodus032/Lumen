@@ -2035,8 +2035,10 @@ impl Engine {
             pdf.paint_over(&mut list, st.doc.focused());
         }
         self.paint_drag_image(&mut list);
-        let first_paint = !self.painted;
-        let first_contentful = !self.painted_contentful && has_paint_content(&list);
+        // (A glance is no paint: nobody sees the tab.)
+        let first_paint = !self.painted && self.visible;
+        let first_contentful =
+            !self.painted_contentful && self.visible && has_paint_content(&list);
         if first_paint || first_contentful {
             self.painted = true;
             self.painted_contentful |= first_contentful;

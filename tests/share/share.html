@@ -1,9 +1,14 @@
 <!doctype html>
 <title>Share</title>
+<script>
+const asked = new URLSearchParams(location.search);
+if (asked.has('title')) document.title = asked.get('title');
+</script>
 <style>body { margin: 0; background: #0a7 } button { width: 200px; height: 60px }</style>
 <button id="go">Share</button>
 <video id="v" muted autoplay style="display:block;width:320px"></video>
 <script>
+document.body.style.background = asked.get('color') ?? '';
 // `options` of the next request; `state` is what the test looks at.
 let options = { video: true, audio: true }, stream = null, state = 'idle';
 go.onclick = async () => {

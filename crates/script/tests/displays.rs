@@ -49,8 +49,11 @@ impl Page {
         let until = Instant::now() + Duration::from_secs(60);
         while self.0.eval(expr) != "true" {
             assert!(Instant::now() < until, "never: {expr}; {:?}", self.0.errors());
-            self.0.ctx.run_pending(Instant::now());
-            std::thread::sleep(Duration::from_millis(5));
+            // (A page may only log so much: ask seldom.)
+            for _ in 0..10 {
+                self.0.ctx.run_pending(Instant::now());
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 

@@ -185,6 +185,33 @@ def scenario(lumen, shot):
     lumen.eval("(location.reload(), 0)")
     assert hear("lumen-share: off") == "browser Share"
     lumen.until("innerHeight", before)
+
+    # Another tab, which stays in the back: it goes on for who sees it.
+    lumen.until("state", "idle")
+    lumen.eval("(k = new CaptureController(), k.setFocusBehavior('no-focus-change'), options = { video: true, controller: k, surfaceSwitching: 'include' }, 0)")
+    say("click 100 30")
+    hear("lumen-share: ask")
+    time.sleep(1.5)
+    say("share choose Red")
+    assert hear("lumen-share:") == "Changed"
+    time.sleep(0.5)
+    shot("picker-tab-previews")
+    say("share ok")
+    assert hear("lumen-share: on") == "browser Red"
+    seen = "(c => { const x = c.getContext('2d'); c.width = v.videoWidth; c.height = v.videoHeight; x.drawImage(v, 0, 0); return [...x.getImageData(c.width - 20, 20, 1, 1).data].slice(0, 3).map(n => Math.round(n / 64)); })(document.createElement('canvas'))"
+    lumen.until("v.videoWidth > 1000")
+    lumen.until(seen, [4, 0, 0])
+    # In front of the third tab the user takes that one instead.
+    say("key Ctrl+Tab")
+    say("key Ctrl+Tab")
+    lumen.until("document.title", "Blue")
+    shot("bar-switch")
+    say("share switch")
+    say("key Ctrl+Tab")
+    lumen.until("document.title", "Share")
+    lumen.until(seen, [0, 0, 4])
+    lumen.eval("(v.srcObject = null, stream.getTracks().forEach(t => t.stop()), 0)")
+    assert hear("lumen-share: off") == "browser Blue"
     print("share: all fine")
 
 
@@ -199,7 +226,7 @@ def main():
         serve(a.serve)
         threading.Event().wait()
     serve(8873)
-    lumen = Lumen(a.lumen, a.work, "http://127.0.0.1:8873/share.html")
+    lumen = Lumen(a.lumen, a.work, "http://127.0.0.1:8873/share.html", "http://127.0.0.1:8873/share.html?title=Red&color=%23f00", "http://127.0.0.1:8873/share.html?title=Blue&color=%2300f")
 
     def shot(name):
         if a.shots:

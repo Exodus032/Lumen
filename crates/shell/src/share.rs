@@ -495,7 +495,7 @@ pub fn build(
         let shaped = ellipsize(text, s, &fonts.omnibox, r.width);
         push_shaped(list, &shaped, &fonts.omnibox, r.x, r, color);
     };
-    let note = format!("{site} will see everything in what you choose");
+    let note = format!("{site} will see everything you share");
     line(&mut list, &note, layout.note, theme.surface_muted);
     for &(pane, r) in &layout.panes {
         let shown = pane == picker.pane;
@@ -551,8 +551,8 @@ pub fn build(
                 image: image.clone(),
                 fit: ObjectFit::Contain,
                 position: (
-                    LengthPercentage::Percent(50.0),
-                    LengthPercentage::Percent(50.0),
+                    LengthPercentage::Percent(0.5),
+                    LengthPercentage::Percent(0.5),
                 ),
                 opacity: 1.0,
             });
