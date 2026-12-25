@@ -51,7 +51,7 @@ impl App {
                 true
             }
             EngineEvent::Notification(action) => {
-                self.notification_action(tab, action);
+                self.notification_action(Some(tab), action);
                 true
             }
             EngineEvent::LoadStarted { .. } => {
@@ -197,8 +197,8 @@ impl App {
         }
     }
 
-    /// Show or close a page notification.
-    fn notification_action(&mut self, tab: TabId, action: &NotificationAction) {
+    /// Show or close a notification of a page, or of a service worker.
+    pub(super) fn notification_action(&mut self, tab: Option<TabId>, action: &NotificationAction) {
         let req = match action {
             NotificationAction::Close(id) => {
                 permissions::close_notification(*id);
@@ -210,9 +210,9 @@ impl App {
             return;
         };
         let proxy = Arc::clone(&self.proxy);
-        let event: Arc<dyn Fn(u64, bool) + Send + Sync> = Arc::new(move |id, click| {
+        let event: permissions::NotificationListener = Arc::new(move |id, button| {
             if let Ok(p) = proxy.lock() {
-                let _ = p.send_event(UserEvent::Notification(id, click));
+                let _ = p.send_event(UserEvent::Notification(id, button));
             }
         });
         if req.icon.is_empty() || automation_enabled() {
@@ -230,7 +230,8 @@ impl App {
             });
     }
 
-    /// A notification of this window's tab `tab` was clicked: show the tab
+    /// A notification of this window's tab `tab` was clicked, or its service
+    /// worker wants to have it in front: show the tab
     /// and bring the window forward (not in headless runs).
     pub(super) fn focus_tab(&mut self, tab: TabId) {
         if let Some(idx) = self.tabs.tabs().iter().position(|t| t.id() == tab) {

@@ -29,7 +29,9 @@ use lumen_common::media::{
     AppendError, AppendResult, CanPlay, MediaPlayer, MediaService, PlayerEvent, PlayerSource,
     PlayerState, VideoSurfaceRef,
 };
-use lumen_common::msg::{ConsoleLevel, DialogReply, DialogRequest, EngineEvent, SessionEntry};
+use lumen_common::msg::{
+    ConsoleLevel, DialogReply, DialogRequest, EngineEvent, SessionEntry, TabId,
+};
 use lumen_common::net::{Fetcher, Request, Response};
 use lumen_common::script::{
     ElementScroll, FrameInfo, ScriptContext, ScriptHost, ScriptService, ScrollAlignment,
@@ -117,6 +119,7 @@ pub struct TestHost {
     /// Permission prompts reach a (test) answerer; otherwise undecided
     /// requests settle as dismissed at once.
     pub prompts: bool,
+    pub tab: Option<TabId>,
 }
 
 /// A small stand-in for the page's form semantics behind the `ScriptHost`
@@ -227,6 +230,7 @@ impl TestHost {
             scrollers: HashMap::new(),
             scrolled_into_view: Vec::new(),
             prompts: false,
+            tab: None,
         }
     }
 
@@ -263,6 +267,10 @@ impl TestHost {
 }
 
 impl ScriptHost for TestHost {
+    fn tab(&self) -> Option<TabId> {
+        self.tab
+    }
+
     fn frame_list(&mut self) -> Vec<FrameInfo> {
         self.frames.clone()
     }
@@ -1808,7 +1816,11 @@ impl MediaPlayer for FakePlayer {
         *self.state.timestamp_offset.lock().unwrap() = offset;
     }
     fn set_sequence(&mut self, _sb: u32, on: bool) {
-        self.state.calls.lock().unwrap().push(format!("sequence {on}"));
+        self.state
+            .calls
+            .lock()
+            .unwrap()
+            .push(format!("sequence {on}"));
     }
     fn set_append_window(&mut self, _sb: u32, _start: f64, _end: f64) {}
     fn change_type(&mut self, _sb: u32, mime: &str) -> bool {

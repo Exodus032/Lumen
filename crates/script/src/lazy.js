@@ -357,7 +357,7 @@ class Request {
     let base = {};
     if (input instanceof Request) {
       const k = input[KEY];
-      base = { url: k.url, method: k.method, headers: new Headers(k.headers), mode: k.mode, credentials: k.credentials, cache: k.cache, redirect: k.redirect, signal: k.signal, body: k.body, integrity: k.integrity };
+      base = { url: k.url, method: k.method, headers: new Headers(k.headers), mode: k.mode, credentials: k.credentials, cache: k.cache, redirect: k.redirect, signal: k.signal, body: k.body, integrity: k.integrity, referrer: k.referrer };
     } else {
       const href = N.resolve(String(input));
       if (href == null) throw new TypeError(`Failed to construct 'Request': Invalid URL '${input}'`);
@@ -369,13 +369,14 @@ class Request {
       url: base.url,
       method: METHODS.test(method) ? method.toUpperCase() : method,
       headers: init.headers !== undefined ? new Headers(init.headers) : base.headers,
-      mode: init.mode || base.mode,
+      mode: init.mode || (base.mode === 'navigate' && Object.keys(init).length ? 'same-origin' : base.mode),
       credentials: init.credentials || base.credentials,
       cache: init.cache || base.cache,
       redirect: init.redirect || base.redirect,
       signal: init.signal !== undefined ? init.signal : base.signal,
       body: base.body,
       integrity: init.integrity !== undefined ? String(init.integrity) : base.integrity || '',
+      referrer: base.referrer,
     };
     if (init.body !== undefined && init.body !== null) {
       if (k.method === 'GET' || k.method === 'HEAD') throw new TypeError('Request with GET/HEAD method cannot have body.');
@@ -396,7 +397,7 @@ class Request {
   get redirect() { return this[KEY].redirect; }
   get integrity() { return this[KEY].integrity || ''; }
   get signal() { return this[KEY].signal || (this[KEY].signal = newSignal()); }
-  get referrer() { return 'about:client'; }
+  get referrer() { return this[KEY].referrer ?? 'about:client'; }
   get destination() { return this[KEY].destination || ''; }
   get duplex() { return this[KEY].duplex; }
   clone() {
@@ -461,14 +462,21 @@ function responseFrom(res) {
   return r;
 }
 I.responseFrom = responseFrom;
+// What a navigation preload fetched.
+I.preloadedResponse = ({ status, headers, url, body }) => {
+  const redirect = status >= 300 && status < 400 && status !== 304;
+  const r = responseFrom({ status: redirect ? 0 : status, statusText: '', headers: redirect ? [] : headers, url, type: redirect ? 'opaqueredirect' : 'basic', redirected: false, body: null });
+  if (!redirect) { const bytes = new Uint8Array(body); r[KEY].body = { stream: I.streamFromBytes(bytes), bytes, text: null, used: false }; }
+  return r;
+};
 // A Request built from a native descriptor (a service worker `fetch` event).
 I.requestFrom = d => {
   const r = Object.create(Request.prototype);
   const headers = new Headers();
   for (let i = 0; i + 1 < d.headers.length; i += 2) headers.append(d.headers[i], d.headers[i + 1]);
   const body = d.body ? new Uint8Array(d.body) : null;
-  r[KEY] = { url: d.url, method: d.method, headers, mode: d.mode || 'cors',
-    credentials: 'include', cache: 'default', redirect: d.redirect, signal: null,
+  r[KEY] = { url: d.url, method: d.method, headers, mode: d.mode,
+    credentials: d.credentials, cache: d.cache, redirect: d.redirect, referrer: d.referrer, signal: null,
     body: makeBody([body]), destination: d.destination || '' };
   return r;
 };
@@ -7950,32 +7958,18 @@ defineProps(Permissions.prototype, {
 });
 const permissions = Object.create(Permissions.prototype);
 // --- Notifications ----------------------------------------------------------
+// (Those of a service worker registration are its own: see the `swmore` chunk.)
+I.loadChunk('swmore');
 const notes = new Map();
-const absUrl = u => { if (u === undefined || u === null || u === '') return ''; try { return new G.URL(String(u), G.document.baseURI).href; } catch (_) { return ''; } };
-// `reg`: the service worker registration it belongs to, if any.
-function showNote(note, title, options, reg, what) {
-    const o = options == null ? {} : options;
-    const err = m => new TypeError(what + m);
-    if (o.actions !== undefined && [...o.actions].length && !reg) throw err('Actions are only supported for persistent notifications shown using ServiceWorkerRegistration.showNotification().');
-    if (o.silent && o.vibrate !== undefined) throw err('Silent notifications must not specify vibration patterns.');
-    if (o.renotify && !o.tag) throw err('Notifications which set the renotify flag must specify a non-empty tag.');
-    const k = note[KEY] = {
-      reg, title: String(title), dir: ['ltr', 'rtl'].includes(o.dir) ? o.dir : 'auto', lang: String(o.lang ?? ''), body: String(o.body ?? ''), tag: String(o.tag ?? ''),
-      icon: absUrl(o.icon), image: absUrl(o.image), badge: absUrl(o.badge), timestamp: o.timestamp === undefined ? Date.now() : Number(o.timestamp),
-      renotify: !!o.renotify, silent: !!o.silent, requireInteraction: !!o.requireInteraction, data: o.data ?? null, id: 0,
-    };
-    k.id = P.notify(k.title, k.body, k.icon, k.tag, (k.silent ? 1 : 0) | (k.requireInteraction ? 2 : 0));
-    // (One of the same tag is replaced.)
-    if (k.tag && reg) for (const [id, n] of notes) if (n[KEY].reg === reg && n[KEY].tag === k.tag) notes.delete(id);
-    if (k.id) notes.set(k.id, note);
-}
 class Notification extends EventTarget {
   constructor(title, options) {
     needArgs(arguments.length, 1, 'Notification');
     super();
-    showNote(this, title, options, null, "Failed to construct 'Notification': ");
+    const k = this[KEY] = I.noteFields(title, options, "Failed to construct 'Notification': ", false);
+    k.id = P.notify(k.title, k.body, k.icon, k.tag, (k.silent ? 1 : 0) | (k.requireInteraction ? 2 : 0));
+    if (k.id) notes.set(k.id, this);
     // Without permission the notification fails to show (Chrome: `error`).
-    G.setTimeout(() => dispatch(this, new Event(this[KEY].id ? 'show' : 'error')), 0);
+    G.setTimeout(() => dispatch(this, new Event(k.id ? 'show' : 'error')), 0);
   }
   static get permission() { const s = P.state('notifications'); return s === 'prompt' ? 'default' : s; }
   static get maxActions() { return 2; }
@@ -7986,33 +7980,14 @@ class Notification extends EventTarget {
       return r;
     });
   }
-  close() {
-    const k = this[KEY];
-    if (!notes.delete(k.id)) return;
-    P.closeNotification(k.id);
-    G.setTimeout(() => dispatch(this, new Event('close')), 0);
-  }
 }
-getters(Notification.prototype, {
-  title() { return this[KEY].title; }, dir() { return this[KEY].dir; }, lang() { return this[KEY].lang; }, body() { return this[KEY].body; }, tag() { return this[KEY].tag; },
-  icon() { return this[KEY].icon; }, image() { return this[KEY].image; }, badge() { return this[KEY].badge; }, vibrate() { return Object.freeze([]); }, timestamp() { return this[KEY].timestamp; },
-  renotify() { return this[KEY].renotify; }, silent() { return this[KEY].silent; }, requireInteraction() { return this[KEY].requireInteraction; }, data() { return this[KEY].data; }, actions() { return Object.freeze([]); },
+I.Notification = Notification;
+I.noteMembers(Notification, n => {
+  const id = n[KEY].id;
+  if (!notes.delete(id)) return;
+  P.closeNotification(id);
+  G.setTimeout(() => dispatch(n, new Event('close')), 0);
 });
-onProps(Notification, ['click', 'close', 'error', 'show']);
-// `ServiceWorkerRegistration.showNotification()` and `getNotifications()`.
-I.registrationNotes = {
-  async show(reg, args) {
-    const what = "Failed to execute 'showNotification' on 'ServiceWorkerRegistration': ";
-    if (!args.length) throw new TypeError(what + '1 argument required, but only 0 present.');
-    if (!reg.active) throw new TypeError(what + 'No active registration available on the ServiceWorkerRegistration.');
-    if (Notification.permission !== 'granted') throw new TypeError(what + 'No notification permission has been granted for this origin.');
-    showNote(Reflect.construct(EventTarget, [], Notification), args[0], args[1], reg, what);
-  },
-  async list(reg, filter) {
-    const tag = filter == null || filter.tag === undefined ? '' : String(filter.tag);
-    return [...notes.values()].filter(n => n[KEY].reg === reg && (!tag || n[KEY].tag === tag));
-  },
-};
 I.notificationEvent = (id, click) => {
   const n = notes.get(id);
   if (!n) return;

@@ -301,7 +301,7 @@ const lazyNames = new Set();
 // Chunks (`chunk_source`) and marked parts of page chunks (`part_source`,
 // with the code around them) a worker realm uses; everything else is
 // evaluated eagerly below or page-only.
-const WORKER_CHUNKS = new Set(['wasm', 'intl', 'idb', 'canvas', 'webgl', 'swglobal', 'util', 'audioworklet', 'ws']);
+const WORKER_CHUNKS = new Set(['wasm', 'intl', 'idb', 'canvas', 'webgl', 'swglobal', 'swmore', 'util', 'audioworklet', 'ws']);
 const interfaceMembers = 'for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(OBJ))) { Object.defineProperty(CLASS.prototype, k, { ...d, enumerable: true }); delete OBJ[k]; }\nObject.setPrototypeOf(OBJ, CLASS.prototype);';
 const tagged = name => `Object.defineProperty(${name}.prototype, Symbol.toStringTag, { value: '${name}', configurable: true });\n`;
 const WORKER_PARTS = {

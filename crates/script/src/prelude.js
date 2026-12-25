@@ -1776,7 +1776,8 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'mstream MediaStream webkitMediaStream MediaStreamTrack MediaStreamTrackAudioStats MediaStreamTrackVideoStats MediaStreamTrackEvent OverconstrainedError CanvasCaptureMediaStreamTrack;'
   + 'recorder MediaRecorder BlobEvent;' +
   'webgl WebGLRenderingContext WebGL2RenderingContext WebGLObject WebGLBuffer WebGLTexture WebGLShader WebGLProgram WebGLFramebuffer WebGLRenderbuffer WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLVertexArrayObject WebGLSampler WebGLQuery WebGLSync WebGLTransformFeedback;'
-  + 'sw ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration;';
+  + 'sw ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration;'
+  + 'swmore NavigationPreloadManager;';
 // Element wrappers reach the `dom` chunk's members (style, classList,
 // geometry, reflected attributes, form controls …) through a proxy spliced
 // into the prototype chain below Element.prototype: the first lookup of a

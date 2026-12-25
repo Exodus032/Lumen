@@ -82,7 +82,7 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "rtc" => RTC,
         "mstream" | "recorder" => MSTREAM,
         "webgl" => WEBGL,
-        "sw" | "swglobal" => SW,
+        "sw" | "swglobal" | "swmore" => SW,
         "worker" => MESSAGING,
         "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" | "realms" => INTERFACES,
         "elements" | "svgparts" | "internals" | "named" => ELEMENTS,
@@ -1145,7 +1145,8 @@ pub(crate) fn script_request(desc: &Object<'_>, destination: Destination) -> Res
             .or_else(|| body.map(String::into_bytes)),
         mode: match mode.as_deref() {
             Some("no-cors") => Mode::NoCors,
-            Some("same-origin") => Mode::SameOrigin,
+            // (A service worker sends on the navigation it was given.)
+            Some("same-origin" | "navigate") => Mode::SameOrigin,
             _ => Mode::Cors,
         },
         credentials: match credentials.as_deref() {

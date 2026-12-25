@@ -179,7 +179,7 @@ use lumen_common::script::{ScriptContext, ScriptHost, ScriptService};
 use lumen_common::{EngineServices, Url};
 
 /// Re-exports of the service worker entry points.
-pub use sw::{ServiceWorkerFetcher, ServiceWorkers};
+pub use sw::{ServiceWorkerFetcher, ServiceWorkerHost, ServiceWorkers};
 
 /// Per-context resource limits (`PLAN.md` §8.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,6 +254,7 @@ impl Default for ScriptEngine {
             Arc::new(lumen_common::permissions::NoDevices),
             &hub,
         );
+        service_workers.set_permissions(perms.store.clone());
         ScriptEngine {
             limits: ScriptLimits::default(),
             storage,
@@ -276,6 +277,9 @@ impl ScriptEngine {
         engine.limits = limits;
         engine.service_workers =
             ServiceWorkers::new(limits, engine.hub.clone(), engine.storage.clone());
+        engine
+            .service_workers
+            .set_permissions(engine.perms.store.clone());
         engine
     }
 
@@ -322,6 +326,7 @@ impl ScriptEngine {
         mut self,
         store: Arc<lumen_common::permissions::PermissionStore>,
     ) -> ScriptEngine {
+        self.service_workers.set_permissions(store.clone());
         self.perms = permissions::Perms::new(store, self.perms.devices.clone(), &self.hub);
         self
     }
