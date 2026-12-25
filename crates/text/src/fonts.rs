@@ -160,14 +160,14 @@ fn nearest_stretch(tenths: u16) -> Stretch {
         return Stretch::Normal;
     }
     match tenths {
-        ..563 => Stretch::UltraCondensed,
-        ..688 => Stretch::ExtraCondensed,
-        ..813 => Stretch::Condensed,
-        ..938 => Stretch::SemiCondensed,
-        ..1063 => Stretch::Normal,
-        ..1188 => Stretch::SemiExpanded,
-        ..1375 => Stretch::Expanded,
-        ..1750 => Stretch::ExtraExpanded,
+        0..563 => Stretch::UltraCondensed,
+        563..688 => Stretch::ExtraCondensed,
+        688..813 => Stretch::Condensed,
+        813..938 => Stretch::SemiCondensed,
+        938..1063 => Stretch::Normal,
+        1063..1188 => Stretch::SemiExpanded,
+        1188..1375 => Stretch::Expanded,
+        1375..1750 => Stretch::ExtraExpanded,
         _ => Stretch::UltraExpanded,
     }
 }
