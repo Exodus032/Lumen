@@ -752,7 +752,7 @@ impl TabManager {
         t.session.current_mut().scroll = scroll;
         let (session, sandbox) = (t.session.clone(), t.sandbox);
         let session_storage = t.session_storage.copy();
-        let id = self.alloc_id();
+        let id = TabId::fresh();
         let mut tab = Tab::new(id, session.current().url.clone(), now);
         tab.session = session;
         tab.session_storage = session_storage;

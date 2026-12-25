@@ -4204,13 +4204,13 @@ impl ScriptHost for DocState {
         } else {
             self.upgraded_navigation(event)
         };
-        match &event {
-            EngineEvent::OpenUrl {
-                url,
-                disposition: Disposition::CurrentTab | Disposition::CurrentTabReplace,
-                ..
-            } => self.note_agreed(Some(url)),
-            _ => {}
+        if let EngineEvent::OpenUrl {
+            url,
+            disposition: Disposition::CurrentTab | Disposition::CurrentTabReplace,
+            ..
+        } = &event
+        {
+            self.note_agreed(Some(url));
         }
         if external {
             // (One gesture opens one program; `Source::gesture` tells.)
