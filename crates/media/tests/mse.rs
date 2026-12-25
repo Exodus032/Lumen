@@ -8,7 +8,7 @@ mod common;
 use std::time::Duration;
 
 use common::Progress;
-use lumen_common::media::{MediaPlayer, PlayerEvent, PlayerState, ReadyState};
+use lumen_common::media::{AudioTap, MediaPlayer, PlayerEvent, PlayerState, ReadyState};
 use lumen_media::player::Player;
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -442,7 +442,9 @@ fn one_buffer_with_pictures_and_sound_plays_to_the_end() {
         ),
     ] {
         let mut player = Player::open_media_source(true, None);
-        player.set_volume(0.0, true);
+        // (The tap gets the sound instead of a device.)
+        let tap = std::sync::Arc::new(AudioTap::new());
+        player.set_audio_tap(Some(tap.clone()));
         let sb = player.add_source_buffer(mime).expect(mime);
         assert!(player.add_source_buffer(SOUND).is_none(), "{mime}");
         assert_eq!(append_in_slices(&mut player, sb, &fixture(file), 1000), 1);
@@ -457,15 +459,27 @@ fn one_buffer_with_pictures_and_sound_plays_to_the_end() {
         player.play();
         let mut progress = Progress::new();
         let mut events = Vec::new();
+        let (mut heard, mut position) = (Vec::new(), 0.0);
         while !events.contains(&PlayerEvent::Ended) {
             progress.check(&player);
             events.extend(player.take_events());
             let _ = player.surface().current_frame();
+            // Like a device, no faster than the clock.
+            let mut quantum = [[0.0; 128]; 2];
+            while (player.current_time() - ranges[0].0) * 48_000.0 >= (heard.len() + 128) as f64
+                && tap.read_quantum(&mut position, 48_000.0, &mut quantum)
+            {
+                heard.extend_from_slice(&quantum[0]);
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
         let state = player.state();
         assert_eq!(state.video_size, Some((160, 96)), "{mime}");
         assert!(state.frames_presented > 0, "{mime}: {state:?}");
-        assert!(state.has_audio && state.audio_bytes_decoded > 0, "{mime}: {state:?}");
+        // The tone of 440 Hz, for most of the two seconds.
+        assert!(state.audio_bytes_decoded > 0, "{mime}: {state:?}");
+        let rises = heard.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0);
+        let rises = rises.count();
+        assert!((600..=920).contains(&rises), "{mime}: {rises} of 880 waves");
     }
 }
