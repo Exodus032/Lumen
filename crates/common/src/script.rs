@@ -1163,6 +1163,24 @@ pub trait ScriptHost {
         let _ = (element, selection);
     }
 
+    /// The `pattern`s and values the validity of `element` waits for.
+    fn pattern_misses(&mut self, element: NodeId) -> Vec<(String, String)> {
+        let _ = element;
+        Vec::new()
+    }
+
+    /// Whether `value` of `element` matches `pattern` (`None`: the pattern
+    /// is not a regular expression).
+    fn pattern_result(
+        &mut self,
+        element: NodeId,
+        pattern: String,
+        value: String,
+        matches: Option<bool>,
+    ) {
+        let _ = (element, pattern, value, matches);
+    }
+
     /// Constraint validation state (`validity`, `willValidate`,
     /// `validationMessage`).
     fn validity(&mut self, element: NodeId) -> Validity {

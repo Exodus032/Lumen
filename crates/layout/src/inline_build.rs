@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use lumen_common::dom::NodeId as DomId;
 use lumen_common::style::{
-    ComputedStyle, Direction, LineHeight, OverflowWrap, Position, TextTransform, VerticalAlign,
-    WhiteSpace, WordBreak,
+    Clear, ComputedStyle, Direction, LineHeight, OverflowWrap, Position, TextTransform,
+    VerticalAlign, WhiteSpace, WordBreak,
 };
 use lumen_common::text::{FontDescriptor, FontMetrics, ShapedGlyph, TextSystem};
 use taffy::NodeId;
@@ -211,12 +211,16 @@ impl<'t> RunBuilder<'t> {
         self.open_box(dom, style, true);
         self.close_box();
         self.push_break();
+        if let Some(Item::Break { clear, .. }) = self.content.items.last_mut() {
+            *clear = style.clear;
+        }
     }
 
     /// A forced line break (`<br>` or a preserved newline).
     pub fn push_break(&mut self) {
         self.content.items.push(Item::Break {
             parent: self.parent(),
+            clear: Clear::None,
         });
         self.significant = true;
         self.prev_space = true;

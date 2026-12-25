@@ -276,6 +276,28 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         );
         Ok(())
     });
+    // `pattern, value` of each check the page has no result of.
+    def!("patternMisses", |sh,
+                           ctx: Ctx<'js>,
+                           raw: u32|
+     -> Result<Vec<String>> {
+        let el = id(&ctx, &sh, raw)?;
+        let misses = sh.host.borrow_mut().pattern_misses(el);
+        Ok(misses.into_iter().flat_map(|(p, v)| [p, v]).collect())
+    });
+    def!("patternResult", |sh,
+                           ctx: Ctx<'js>,
+                           raw: u32,
+                           pattern: String,
+                           value: String,
+                           matches: Option<bool>|
+     -> Result<()> {
+        let el = id(&ctx, &sh, raw)?;
+        sh.host
+            .borrow_mut()
+            .pattern_result(el, pattern, value, matches);
+        Ok(())
+    });
     // `[flag bits, willValidate, validationMessage]`.
     def!("validity", |sh,
                       ctx: Ctx<'js>,

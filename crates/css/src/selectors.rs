@@ -1354,7 +1354,7 @@ impl<'a> MatchCtx<'a> {
                         || (l.starts_with(&**range) && l.as_bytes().get(range.len()) == Some(&b'-'))
                 })
             }
-            Simple::Dir(d) => crate::hints::directionality(self.doc, id) == *d,
+            Simple::Dir(d) => lumen_common::direction::directionality(self.doc, id) == *d,
             Simple::Nth(n) => self.match_nth(n, id),
             Simple::Not(list) => !self.matches_any(list, id),
             Simple::Is(list) => self.matches_any(list, id),

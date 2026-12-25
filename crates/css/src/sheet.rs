@@ -2500,7 +2500,7 @@ impl Source<'_> {
 /// The selectors of a rule that began at `start`; `input` is in its block.
 fn prelude_of<'i>(start: &ParserState, input: &Parser<'i>) -> &'i str {
     let text = input.slice_from(start.position());
-    text.strip_suffix('{').unwrap_or(text)
+    text.strip_suffix('{').unwrap_or(text).trim()
 }
 
 /// Parse the body of a style rule with selectors `selectors`: declarations

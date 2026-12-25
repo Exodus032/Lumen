@@ -472,12 +472,7 @@ pub(crate) fn taffy_style(
             s.float = taffy::Float::None;
         }
     }
-    s.clear = match cs.clear {
-        Clear::None => taffy::Clear::None,
-        Clear::Left => taffy::Clear::Left,
-        Clear::Right => taffy::Clear::Right,
-        Clear::Both => taffy::Clear::Both,
-    };
+    s.clear = clear(cs.clear);
     s
 }
 
@@ -487,5 +482,14 @@ pub(crate) fn anonymous_block() -> taffy::Style {
         display: taffy::Display::Block,
         box_sizing: taffy::BoxSizing::ContentBox,
         ..taffy::Style::default()
+    }
+}
+
+pub(crate) fn clear(clear: Clear) -> taffy::Clear {
+    match clear {
+        Clear::None => taffy::Clear::None,
+        Clear::Left => taffy::Clear::Left,
+        Clear::Right => taffy::Clear::Right,
+        Clear::Both => taffy::Clear::Both,
     }
 }

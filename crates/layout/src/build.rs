@@ -23,6 +23,7 @@ use lumen_common::dom::{
 use lumen_common::embed::Embedded;
 use lumen_common::flow::WritingMode;
 use lumen_common::forms::InputType;
+use lumen_common::image::DecodedImage;
 use lumen_common::layout::{BarFill, CssImageMap, ImageMap};
 use lumen_common::media::VideoMap;
 use lumen_common::style::{
@@ -280,6 +281,13 @@ fn canvas_dim(e: &ElementData, name: &str, default: f32) -> f32 {
 }
 
 /// An anonymous box style inheriting from `parent` with `display`.
+/// Whether `display` is `value`, one the layout has no own type for.
+fn is_display(style: &ComputedStyle, value: &str) -> bool {
+    style
+        .property_text("display")
+        .is_some_and(|d| &**d == value)
+}
+
 fn anon_style(parent: &ComputedStyle, display: Display) -> Arc<ComputedStyle> {
     let mut s = ComputedStyle::inherit_from(parent);
     s.display = display;
@@ -546,7 +554,13 @@ impl<'a> Builder<'a> {
         }
         let natural = match e.name.as_str() {
             "img" => {
-                let image = self.images.get(&id).cloned();
+                let mut image = self.images.get(&id).cloned();
+                if style
+                    .property_text("image-orientation")
+                    .is_some_and(|o| &**o == "none")
+                {
+                    image = image.map(|i| DecodedImage::as_stored(&i));
+                }
                 // An SVG with only a viewBox has a ratio but no natural size;
                 // an image that is not in yet is empty.
                 let density = self.doc.image_density(id);
@@ -609,12 +623,12 @@ impl<'a> Builder<'a> {
                     .as_ref()
                     .and_then(|v| v.video_size())
                     .map(|(w, h)| (w as f32, h as f32))
-                    .or_else(|| image.as_ref().map(|i| (i.width as f32, i.height as f32)))
-                    .unwrap_or((300.0, 150.0));
+                    .or_else(|| image.as_ref().map(|i| (i.width as f32, i.height as f32)));
                 return Some(Replaced {
                     image,
-                    natural: Some(natural),
-                    ratio: None,
+                    // (Only what it shows has a ratio.)
+                    ratio: natural.is_none().then_some(0.0),
+                    natural: natural.or(Some((300.0, 150.0))),
                     video,
                     controls: match e.attr("controls") {
                         Some(_) => ControlsBar::of_video(self.doc, id),
@@ -631,7 +645,7 @@ impl<'a> Builder<'a> {
                 return Some(Replaced {
                     image: None,
                     natural: Some((300.0, 54.0)),
-                    ratio: None,
+                    ratio: Some(0.0),
                     video,
                     controls: ControlsBar::Audio,
                 });
@@ -696,7 +710,7 @@ impl<'a> Builder<'a> {
         Some(Replaced {
             image: None,
             natural: Some(natural),
-            ratio: None,
+            ratio: Some(0.0),
             video: None,
             controls: ControlsBar::None,
         })
@@ -883,7 +897,11 @@ impl<'a> Builder<'a> {
         };
         let ts = self.taffy_style(&s, Inner::Flow, role);
         let kind = match run {
-            Some(run) => BoxKind::Inline(Box::new(self.finish_run(run))),
+            Some(run) => {
+                let content = self.finish_run(run);
+                children.extend(inline_children(&content));
+                BoxKind::Inline(Box::new(content))
+            }
             None => BoxKind::Block,
         };
         let mut node = BoxNode::new(kind, Some(id), Arc::new(s), ts);
@@ -1541,8 +1559,18 @@ impl<'a> Builder<'a> {
             }));
             return None;
         }
-        let (text, ms) = self.marker_text(id, style)?;
+        let (text, mut ms) = self.marker_text(id, style)?;
         if !outside {
+            if matches!(
+                ms.list_style_type,
+                ListStyleType::DisclosureOpen | ListStyleType::DisclosureClosed
+            ) && !generated
+            {
+                // (Its symbol is no taller than the text.)
+                let metrics = self.text.font_metrics(&FontDescriptor::from_style(&ms));
+                let line = ms.line_height_with(&metrics);
+                Arc::make_mut(&mut ms).line_height = LineHeight::Px(line);
+            }
             return Some(InsideMarker::Text(text, ms));
         }
         let shaped = self.text.shape(&text, &FontDescriptor::from_style(&ms));
@@ -1649,6 +1677,27 @@ impl<'a> Builder<'a> {
         if let Some(marker) = inside_marker {
             let run = flow.run.get_or_insert_with(|| RunBuilder::new(text, style));
             marker.start(id, run);
+        }
+        if let Some(e) = self.doc.element(id)
+            && e.is("details")
+            && !self
+                .doc
+                .children(id)
+                .any(|c| self.doc.element(c).is_some_and(|c| c.is("summary")))
+        {
+            // The summary it shows without one of its own.
+            let mut run = RunBuilder::new(text, style);
+            let kind = if e.has_attr("open") {
+                ListStyleType::DisclosureOpen
+            } else {
+                ListStyleType::DisclosureClosed
+            };
+            let label = marker_text(kind, 0).unwrap_or_default() + "Details";
+            let metrics = text.font_metrics(&FontDescriptor::from_style(style));
+            let mut s = (**style).clone();
+            s.line_height = LineHeight::Px(style.line_height_with(&metrics));
+            run.push_generated(id, &label, &Arc::new(s));
+            self.close_run(&mut flow, run);
         }
         self.collect_pseudo(id, PseudoElement::Before, &mut flow);
         self.collect_children(id, style, &mut flow);
@@ -2115,7 +2164,11 @@ impl<'a> Builder<'a> {
                         run.close_box();
                     }
                     self.collect_pseudo(child, PseudoElement::Before, flow);
-                    self.collect_children(child, &style, flow);
+                    if is_display(&style, "ruby") {
+                        self.collect_ruby(child, &style, flow);
+                    } else {
+                        self.collect_children(child, &style, flow);
+                    }
                     self.collect_pseudo(child, PseudoElement::After, flow);
                     flow.open.pop();
                     if let Some(run) = flow.run.as_mut() {
@@ -2137,6 +2190,197 @@ impl<'a> Builder<'a> {
             }
             _ => {}
         }
+    }
+
+    /// The children of a `<ruby>`: each annotation with the base before it.
+    fn collect_ruby(&mut self, id: DomId, style: &Arc<ComputedStyle>, flow: &mut Flow<'a>) {
+        let doc = self.doc;
+        // The character at the inner side of a neighbour.
+        let edge = |nodes: &[DomId], last: bool| -> Option<char> {
+            let mut text = String::new();
+            for &n in nodes {
+                match doc.text(n) {
+                    Some(t) => text.push_str(t),
+                    None => text.push_str(&doc.text_content(n)),
+                }
+            }
+            if last {
+                text.chars().next_back()
+            } else {
+                text.chars().next()
+            }
+        };
+        let siblings: Vec<DomId> = doc
+            .flat_parent(id)
+            .map(|p| doc.flat_children(p).collect())
+            .unwrap_or_default();
+        let at = siblings.iter().position(|&n| n == id);
+        let outside = |step: isize| {
+            let i = at?.checked_add_signed(step)?;
+            edge(&[*siblings.get(i)?], step < 0)
+        };
+        let mut previous = outside(-1);
+        let children: Vec<DomId> = doc
+            .flat_children(id)
+            .filter(|&c| match doc.element(c) {
+                Some(_) => self.style(c).is_some_and(|s| s.display != Display::None),
+                None => doc.text(c).is_some(),
+            })
+            .collect();
+        let is_text = |c: DomId| {
+            self.style(c)
+                .is_some_and(|s| is_display(&s, "ruby-text") && !is_out_of_flow(&s))
+        };
+        let ends: Vec<usize> = (0..children.len())
+            .filter(|&i| doc.element(children[i]).is_some() && is_text(children[i]))
+            .collect();
+        let mut start = 0;
+        for &end in &ends {
+            let base = &children[start..end];
+            start = end + 1;
+            let next = match children.get(start) {
+                Some(&n) => edge(&[n], false),
+                None => outside(1),
+            };
+            let breaks = |a: Option<char>, b: Option<char>| match (a, b) {
+                (Some(a), Some(b)) => {
+                    let pair = String::from_iter([a, b]);
+                    self.text
+                        .shape(&pair, &FontDescriptor::from_style(style))
+                        .breaks
+                        .iter()
+                        .any(|at| at.offset as usize == a.len_utf8())
+                }
+                _ => true,
+            };
+            let column = crate::tree::RubyColumn {
+                under: style
+                    .property_text("ruby-position")
+                    .is_some_and(|p| &**p == "under"),
+                break_before: breaks(previous, edge(base, false)),
+                break_after: breaks(edge(base, true), next),
+            };
+            previous = edge(base, true);
+            let b = self.ruby_column(style, base, children[end], column);
+            flow.run
+                .get_or_insert_with(|| RunBuilder::new(self.text, &flow.container))
+                .push_atomic(b);
+        }
+        self.collect_child_list(id, style, flow, &children[start..]);
+    }
+
+    /// The box of the ruby base `base` with the annotation `rt`.
+    fn ruby_column(
+        &mut self,
+        style: &Arc<ComputedStyle>,
+        base: &[DomId],
+        rt: DomId,
+        column: crate::tree::RubyColumn,
+    ) -> NodeId {
+        let doc = self.doc;
+        let mut above = (*self.style(rt).expect("an annotation has a style")).clone();
+        above.display = Display::Block;
+        let mut below = ComputedStyle::inherit_from(style);
+        below.display = Display::Block;
+        let metrics = self.text.font_metrics(&FontDescriptor::from_style(style));
+        below.line_height = LineHeight::Px(metrics.ascent.round() + metrics.descent.round());
+        let align = style
+            .property_text("ruby-align")
+            .map_or("space-around", |a| &**a);
+        let widths = [
+            self.plain_width(base, &below),
+            self.plain_width(&doc.flat_children(rt).collect::<Vec<_>>(), &above),
+        ];
+        let widest = widths[0].0.max(widths[1].0);
+        for (s, (width, count)) in [&mut below, &mut above].into_iter().zip(widths) {
+            s.text_align = match align {
+                "start" => TextAlign::Start,
+                _ => TextAlign::Center,
+            };
+            // Ideographs spread over the free space.
+            let free = widest - width;
+            if count > 0 && free > 0.0 {
+                let (gap, indent) = match align {
+                    "space-around" => (free / count as f32, free / count as f32 / 2.0),
+                    "space-between" if count > 1 => (free / (count - 1) as f32, 0.0),
+                    _ => continue,
+                };
+                s.text_align = TextAlign::Start;
+                s.letter_spacing += gap;
+                s.text_indent = LengthPercentage::Px(indent);
+                // (The gap after the last one needs no room.)
+                s.white_space = WhiteSpace::Nowrap;
+            }
+        }
+        if above.line_height == LineHeight::Normal {
+            let metrics = self.text.font_metrics(&FontDescriptor::from_style(&above));
+            above.line_height = LineHeight::Px(metrics.ascent.round() + metrics.descent.round());
+        }
+        // The room after the last ideograph takes no space.
+        let trailing = -below.text_indent.resolve(0.0);
+        above.margin.right = LengthPercentageAuto::Px(-above.text_indent.resolve(0.0));
+        let below = Arc::new(below);
+        let mut flow = Flow {
+            container: below.clone(),
+            blocks: Vec::new(),
+            run: None,
+            open: Vec::new(),
+            anon: None,
+        };
+        self.collect_child_list(rt, &below, &mut flow, base);
+        if let Some(run) = flow.run.take() {
+            self.close_run(&mut flow, run);
+        }
+        let mut block = BoxNode::new(BoxKind::Block, None, below, convert::anonymous_block());
+        block.taffy.margin.right = taffy::LengthPercentageAuto::length(trailing);
+        block.children = flow.blocks;
+        let block = self.tree.push(block);
+        let annotation = self.build_box(rt, &Arc::new(above), ParentKind::Flow);
+        let outer = anon_style(style, Display::InlineBlock);
+        let role = Role {
+            in_flow_parent: false,
+            replaced: false,
+        };
+        let ts = self.taffy_style(&outer, Inner::Flow, role);
+        let mut node = BoxNode::new(BoxKind::Block, None, outer, ts);
+        node.children = if column.under {
+            vec![block, annotation]
+        } else {
+            vec![annotation, block]
+        };
+        node.ruby = Some(column);
+        self.tree.push(node)
+    }
+
+    /// The width of the text `nodes`, and its number of characters when all
+    /// of them are ideographs or kana (0 otherwise).
+    fn plain_width(&self, nodes: &[DomId], style: &ComputedStyle) -> (f32, usize) {
+        let mut text = String::new();
+        let mut plain = true;
+        for &n in nodes {
+            match self.doc.text(n) {
+                Some(t) => text.push_str(t),
+                None => {
+                    plain = false;
+                    text.push_str(&self.doc.text_content(n));
+                }
+            }
+        }
+        let text = text.trim();
+        let cjk = |c: char| matches!(c, '\u{3005}'..='\u{3007}' | '\u{3041}'..='\u{30FF}' | '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}');
+        let count = if plain && text.chars().all(cjk) {
+            text.chars().count()
+        } else {
+            0
+        };
+        let width = self
+            .text
+            .shape(text, &FontDescriptor::from_style(style))
+            .width;
+        (
+            width + style.letter_spacing * text.chars().count() as f32,
+            count,
+        )
     }
 
     /// Split a text node for `::first-letter` (range `s..e` of `t`).

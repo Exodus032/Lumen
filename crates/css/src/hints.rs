@@ -8,11 +8,12 @@ use std::sync::Arc;
 
 use cssparser::Parser;
 use lumen_common::Url;
+use lumen_common::direction::auto_direction;
 use lumen_common::dom::{Document, ElementData, ElementState, Namespace, NodeId};
 use lumen_common::forms::InputType;
 use lumen_common::style::{
-    BorderCollapse, BorderStyle, CaptionSide, Color, Direction, Float, ListStyleType, TextAlign,
-    VerticalAlign, WhiteSpace,
+    BorderCollapse, BorderStyle, CaptionSide, Clear, Color, Direction, Float, ListStyleType,
+    TextAlign, VerticalAlign, WhiteSpace,
 };
 
 use crate::properties::{
@@ -43,7 +44,48 @@ fn non_zero_dimension(s: &str) -> Option<LenSpec> {
 }
 
 fn color(s: &str) -> Option<Value> {
-    parse_color_str(s).map(|c: Color| Value::Color(ColorSpec::Rgba(c)))
+    legacy_color(s).map(|c: Color| Value::Color(ColorSpec::Rgba(c)))
+}
+
+/// HTML's rules for parsing a legacy color value.
+fn legacy_color(s: &str) -> Option<Color> {
+    let s = s.trim_matches(|c: char| c.is_ascii_whitespace());
+    if s.is_empty() || s.eq_ignore_ascii_case("transparent") {
+        return None;
+    }
+    // (`abc` is three digits.)
+    let named = !s.bytes().all(|b| b.is_ascii_hexdigit()) && !s.contains(['#', '(']);
+    if (named || s.starts_with('#') && matches!(s.len(), 4 | 7))
+        && let Some(c) = parse_color_str(s)
+    {
+        return Some(c);
+    }
+    let s = s.strip_prefix('#').unwrap_or(s);
+    let mut digits: Vec<u8> = Vec::new();
+    for c in s.chars().take(128) {
+        match c.to_digit(16) {
+            Some(d) => digits.push(d as u8),
+            // (Two for what takes two code units.)
+            None => digits.extend(std::iter::repeat_n(0, c.len_utf16())),
+        }
+    }
+    while digits.is_empty() || digits.len() % 3 != 0 {
+        digits.push(0);
+    }
+    let len = digits.len() / 3;
+    let mut parts = [&digits[..len], &digits[len..2 * len], &digits[2 * len..]];
+    if len > 8 {
+        parts = parts.map(|p| &p[len - 8..]);
+    }
+    while parts[0].len() > 2 && parts.iter().all(|p| p[0] == 0) {
+        parts = parts.map(|p| &p[1..]);
+    }
+    let [r, g, b] = parts.map(|p| match p {
+        [one] => *one,
+        [a, b, ..] => a * 16 + b,
+        [] => 0,
+    });
+    Some(Color::rgb(r, g, b))
 }
 
 fn px(n: f32) -> Value {
@@ -105,6 +147,11 @@ pub(crate) const HINT_ATTRS: &[&str] = &[
     "rules",
     "bordercolor",
     "noshade",
+    "clear",
+    "topmargin",
+    "leftmargin",
+    "marginheight",
+    "marginwidth",
     "dir",
     // (No declarations: `ComputedStyle::inert` and `font_script`.)
     "inert",
@@ -263,10 +310,40 @@ pub(crate) fn presentational_hints(
             Value::Image(Some(Arc::new(u)), None, None),
         );
     }
-    if name == "body"
-        && let Some(c) = attr("text").and_then(color)
+    if name == "body" {
+        if let Some(c) = attr("text").and_then(color) {
+            b.push(Prop::Color, c);
+        }
+        for (names, props) in [
+            (
+                ["marginheight", "topmargin"],
+                [Prop::MarginTop, Prop::MarginBottom],
+            ),
+            (
+                ["marginwidth", "leftmargin"],
+                [Prop::MarginLeft, Prop::MarginRight],
+            ),
+        ] {
+            let value = names.iter().find_map(|n| attr(n)).and_then(dimension);
+            if let Some(v) = value {
+                for prop in props {
+                    b.push(prop, Value::Length(v.clone()));
+                }
+            }
+        }
+    }
+    if name == "br"
+        && let Some(c) = attr("clear")
     {
-        b.push(Prop::Color, c);
+        let side = match c.trim().to_ascii_lowercase().as_str() {
+            "left" => Some(Clear::Left),
+            "right" => Some(Clear::Right),
+            "all" | "both" => Some(Clear::Both),
+            _ => None,
+        };
+        if let Some(side) = side {
+            b.push(Prop::Clear, Value::Clear(side));
+        }
     }
     // `<body link/vlink/alink>`: the legacy default colors of links in the
     // document (HTML §15.3.1). Chrome applies them to `:link`, `:visited`
@@ -760,85 +837,9 @@ fn integer(s: &str) -> Option<i32> {
     Some(if s.starts_with('-') { -n } else { n })
 }
 
-/// Bidi class of `c` restricted to what the directionality algorithm needs:
-/// `Some(Rtl)` for R/AL, `Some(Ltr)` for L, `None` for weak/neutral.
-fn strong_direction(c: char) -> Option<Direction> {
-    let u = c as u32;
-    let rtl = matches!(u,
-        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF);
-    if rtl {
-        Some(Direction::Rtl)
-    } else if c.is_alphabetic() {
-        Some(Direction::Ltr)
-    } else {
-        None
-    }
-}
-
-/// HTML "auto directionality": the first strong character of the
-/// element's descendant text, skipping `script`/`style`/`textarea` and
-/// descendants with their own `dir` attribute (and `<bdi>`); LTR when none.
-pub(crate) fn auto_direction(doc: &Document, id: NodeId) -> Direction {
-    let mut stack: Vec<NodeId> = doc.children(id).collect();
-    stack.reverse();
-    while let Some(n) = stack.pop() {
-        let node = doc.node(n);
-        if let Some(t) = node.as_text() {
-            if let Some(d) = t.chars().find_map(strong_direction) {
-                return d;
-            }
-        } else if let Some(e) = node.as_element() {
-            let skip = e.has_attr("dir")
-                || (e.namespace == Namespace::Html
-                    && matches!(e.name.as_str(), "script" | "style" | "textarea" | "bdi"));
-            if !skip {
-                let start = stack.len();
-                stack.extend(doc.children(n));
-                stack[start..].reverse();
-            }
-        }
-    }
-    Direction::Ltr
-}
-
-/// The element's directionality (HTML §3.2.6.4), used by `:dir()`.
-pub(crate) fn directionality(doc: &Document, id: NodeId) -> Direction {
-    for n in std::iter::once(id).chain(doc.ancestors(id)) {
-        let Some(e) = doc.element(n) else { continue };
-        match e
-            .attr("dir")
-            .map(|d| d.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("ltr") => return Direction::Ltr,
-            Some("rtl") => return Direction::Rtl,
-            Some("auto") => return auto_direction(doc, n),
-            _ if e.is("bdi") => return auto_direction(doc, n),
-            _ => {}
-        }
-    }
-    Direction::Ltr
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen_common::fakes::DocBuilder;
-
-    #[test]
-    fn auto_directionality() {
-        let doc = DocBuilder::new("https://example.com/")
-            .open("div", &[("id", "a"), ("dir", "auto")])
-            .open("span", &[("dir", "ltr")])
-            .text("Hello")
-            .close()
-            .text("123 שלום")
-            .close()
-            .finish();
-        let a = doc.element_by_id("a").unwrap();
-        assert_eq!(auto_direction(&doc, a), Direction::Rtl);
-        assert_eq!(directionality(&doc, a), Direction::Rtl);
-    }
 
     #[test]
     fn svg_fill_var_is_kept_for_substitution() {

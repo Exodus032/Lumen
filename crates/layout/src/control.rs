@@ -1217,7 +1217,13 @@ fn build_list(
     row_height: f32,
 ) -> ListBox {
     let doc = cx.doc;
-    let (sel_bg, sel_text) = highlight_colors(style.color_scheme);
+    // Gray while the keyboard is elsewhere.
+    let (sel_bg, sel_text) = match style.color_scheme {
+        ColorScheme::Light if doc.focused() != Some(id) => {
+            (Color::rgb(0xCE, 0xCE, 0xCE), style.color)
+        }
+        scheme => highlight_colors(scheme),
+    };
     let mut rows = Vec::new();
     for (el, group, in_group) in select_items(doc, id) {
         if doc.element(el).is_some_and(|e| e.has_attr("hidden")) {

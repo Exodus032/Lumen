@@ -178,7 +178,9 @@ s, strike, del { text-decoration: line-through; }
 abbr[title], acronym[title] { text-decoration: underline dotted; }
 mark { background-color: Mark; color: MarkText; }
 nobr { white-space: nowrap; }
-rt { font-size: 50%; }
+ruby { display: ruby; text-indent: 0; }
+rt { text-indent: 0; line-height: normal; }
+ruby > rt { display: ruby-text; font-size: 50%; text-align: start; }
 
 /* Links */
 :link { color: -webkit-link; }

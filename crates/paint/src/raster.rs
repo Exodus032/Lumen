@@ -5398,6 +5398,7 @@ mod tests {
                         animation: None,
                         origin_clean: true,
                         partial: false,
+                        turned: None,
                     }),
                     tiling: ImageTiling {
                         area: rect,
@@ -5440,6 +5441,7 @@ mod tests {
             animation: None,
             origin_clean: true,
             partial: false,
+            turned: None,
         });
         let tile = Rect::new(10.0, 10.0, 10.0, 16.0);
         let items = || {

@@ -25,6 +25,7 @@ use lumen_common::forms::{
     ControlState, EntryValue, InputType, SelectedFile, TextSelection, Validity, ValidityFlags,
 };
 use lumen_common::msg::{FileChooserRequest, PostData};
+use lumen_common::style::Direction;
 
 use crate::editing;
 
@@ -638,6 +639,13 @@ fn store_value(doc: &mut Document, id: NodeId, value: String) {
     if let Some(e) = &mut state.date_edit {
         e.values.clear();
     }
+    // (Its direction is that of its value.)
+    if doc.element(id).is_some_and(|e| {
+        e.attr("dir")
+            .is_some_and(|d| d.eq_ignore_ascii_case("auto"))
+    }) {
+        doc.touch_attribute(id, "dir");
+    }
 }
 
 /// The `value` IDL setter; `false` = `InvalidStateError` (file input).
@@ -940,7 +948,10 @@ pub(crate) type PatternMiss = (NodeId, String, String);
 /// Candidate for constraint validation (`willValidate`).
 fn is_candidate(doc: &Document, id: NodeId, k: Kind, disabled: bool) -> bool {
     let submittable = match k {
-        Kind::Input(t) => !matches!(t, InputType::Hidden | InputType::Reset | InputType::Button),
+        Kind::Input(t) => !matches!(
+            t,
+            InputType::Hidden | InputType::Reset | InputType::Button | InputType::Image
+        ),
         Kind::Select | Kind::Textarea | Kind::Custom => true,
         Kind::Button => doc
             .element(id)
@@ -953,6 +964,39 @@ fn is_candidate(doc: &Document, id: NodeId, k: Kind, disabled: bool) -> bool {
         && !(matches!(k, Kind::Input(_) | Kind::Textarea | Kind::Custom)
             && has(doc, id, "readonly"))
         && !in_datalist(doc, id)
+}
+
+/// What is wrong with the first of the email addresses `value` that is.
+fn email_message(value: &str) -> String {
+    let Some(s) = value.split(',').map(str::trim).find(|s| !valid_email(s)) else {
+        return "Please enter an email address.".to_owned();
+    };
+    let Some((local, domain)) = s.split_once('@') else {
+        return format!("Please include an '@' in the email address. '{s}' is missing an '@'.");
+    };
+    if local.is_empty() {
+        return format!("Please enter a part followed by '@'. '{s}' is incomplete.");
+    }
+    if domain.is_empty() {
+        return format!("Please enter a part following '@'. '{s}' is incomplete.");
+    }
+    const LOCAL: &str = ".!#$%&'*+/=?^_`{|}~-";
+    if let Some(c) = local
+        .chars()
+        .find(|&c| !c.is_ascii_alphanumeric() && !LOCAL.contains(c))
+    {
+        return format!("A part followed by '@' should not contain the symbol '{c}'.");
+    }
+    if let Some(c) = domain
+        .chars()
+        .find(|&c| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-'))
+    {
+        return format!("A part following '@' should not contain the symbol '{c}'.");
+    }
+    if domain.split('.').any(str::is_empty) {
+        return format!("'.' is used at a wrong position in '{domain}'.");
+    }
+    "Please enter an email address.".to_owned()
 }
 
 fn valid_email(s: &str) -> bool {
@@ -1154,9 +1198,8 @@ pub(crate) fn message(doc: &Document, id: NodeId, flags: ValidityFlags) -> Strin
     let k = kind(doc, id);
     if flags.contains(ValidityFlags::VALUE_MISSING) {
         return match k {
-            Some(Kind::Select | Kind::Input(InputType::Radio)) => {
-                "Please select one of these options."
-            }
+            Some(Kind::Select) => "Please select an item in the list.",
+            Some(Kind::Input(InputType::Radio)) => "Please select one of these options.",
             Some(Kind::Input(InputType::Checkbox)) => {
                 "Please check this box if you want to proceed."
             }
@@ -1196,7 +1239,7 @@ pub(crate) fn message(doc: &Document, id: NodeId, flags: ValidityFlags) -> Strin
     if flags.contains(ValidityFlags::TYPE_MISMATCH) {
         return match k {
             Some(Kind::Input(InputType::Url)) => "Please enter a URL.",
-            _ => "Please enter an email address.",
+            _ => return email_message(&value(doc, id).unwrap_or_default()),
         }
         .to_owned();
     }
@@ -1631,13 +1674,9 @@ pub(crate) fn entry_list(
                 Kind::Textarea | Kind::Input(InputType::Text | InputType::Search)
             )
         {
-            let dir = if el
-                .attr("dir")
-                .is_some_and(|d| d.eq_ignore_ascii_case("rtl"))
-            {
-                "rtl"
-            } else {
-                "ltr"
+            let dir = match lumen_common::direction::directionality(doc, id) {
+                Direction::Rtl => "rtl",
+                Direction::Ltr => "ltr",
             };
             out.push((dirname.to_owned(), text(dir.to_owned())));
         }

@@ -1677,7 +1677,17 @@ impl<'a> Builder<'a> {
                 let s = r.width.min(r.height);
                 let circle = Rect::new(r.x + (r.width - s) / 2.0, r.y + (r.height - s) / 2.0, s, s);
                 let round = CornerRadii::uniform(s / 2.0);
-                if checked {
+                if disabled && !framed && f.style.color_scheme == ColorScheme::Light {
+                    let (line, field) =
+                        (Color::rgb(0xD1, 0xD1, 0xD1), Color::rgb(0xF8, 0xF8, 0xF8));
+                    self.fill(clip, circle, line.with_opacity(op), round);
+                    let inner = circle.deflate(&Edges::all(1.0));
+                    self.fill(clip, inner, field.with_opacity(op), round);
+                    if checked {
+                        let dot = circle.deflate(&Edges::all(s * (1.0 - RADIO_DOT) / 2.0));
+                        self.fill(clip, dot, line.with_opacity(op), round);
+                    }
+                } else if checked {
                     let ring = (s * RADIO_RING).max(1.0);
                     let gap = circle.deflate(&Edges::all(ring));
                     let dot = circle.deflate(&Edges::all(s * (1.0 - RADIO_DOT) / 2.0));

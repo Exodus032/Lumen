@@ -218,6 +218,50 @@ fn pick<'a>(candidates: &[Candidate<'a>], size: f32, ratio: f32) -> Option<(&'a 
         .map(|(density, url)| (url, if density > 0.0 { density } else { 1.0 }))
 }
 
+/// Whether the `<area>` `area` covers the point of its image.
+pub(crate) fn area_contains(area: &ElementData, x: f32, y: f32) -> bool {
+    let shape = area.attr("shape").unwrap_or("rect").to_ascii_lowercase();
+    if shape == "default" {
+        return true;
+    }
+    let coords: Vec<f32> = area
+        .attr("coords")
+        .unwrap_or("")
+        .split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let digits = s
+                .find(|c: char| !matches!(c, '0'..='9' | '.' | '-' | '+'))
+                .unwrap_or(s.len());
+            s[..digits].parse().unwrap_or(0.0)
+        })
+        .collect();
+    match (shape.as_str(), &*coords) {
+        ("circle" | "circ", [cx, cy, r, ..]) => {
+            *r > 0.0 && (x - cx).powi(2) + (y - cy).powi(2) <= r * r
+        }
+        ("poly" | "polygon", points) if points.len() >= 6 => {
+            // (Even-odd.)
+            let points: Vec<[f32; 2]> = points.as_chunks().0.to_vec();
+            let mut inside = false;
+            let mut previous = points[points.len() - 1];
+            for &[px, py] in &points {
+                let [qx, qy] = previous;
+                if (py > y) != (qy > y) && x < (qx - px) * (y - py) / (qy - py) + px {
+                    inside = !inside;
+                }
+                previous = [px, py];
+            }
+            inside
+        }
+        ("circle" | "circ" | "poly" | "polygon", _) => false,
+        (_, [x0, y0, x1, y1, ..]) => {
+            (x0.min(*x1)..x0.max(*x1)).contains(&x) && (y0.min(*y1)..y0.max(*y1)).contains(&y)
+        }
+        _ => false,
+    }
+}
+
 /// HTML "parse a srcset attribute": candidates with valid descriptors.
 fn parse_srcset(input: &str) -> Vec<Candidate<'_>> {
     let bytes = input.as_bytes();

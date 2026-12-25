@@ -2857,14 +2857,25 @@ for (const prop of ['role', 'ariaAtomic', 'ariaAutoComplete', 'ariaBrailleLabel'
   getters(Element.prototype, { [prop]: [function () { return N.getAttr(nid(this), a); }, function (v) { if (v === null) removeAttr(nid(this), a); else setAttr(nid(this), a, String(v)); }] });
 }
 getters(HTMLElement.prototype, { nonce: [function () { return N.nonce(nid(this)); }, function (v) { N.setNonce(nid(this), String(v)); }] });
-reflect(HTMLElement.prototype, [['title'], ['lang'], ['dir'], ['hidden', 'hidden', 'bool'], ['accessKey', 'accesskey'], ['autofocus', 'autofocus', 'bool'], ['translate'], ['inert', 'inert', 'bool'], ['enterKeyHint', 'enterkeyhint'], ['inputMode', 'inputmode'], ['popover']]);
+reflect(HTMLElement.prototype, [['title'], ['lang'], ['dir'], ['accessKey', 'accesskey'], ['autofocus', 'autofocus', 'bool'], ['translate'], ['inert', 'inert', 'bool'], ['enterKeyHint', 'enterkeyhint'], ['inputMode', 'inputmode'], ['popover']]);
 // `draggable`: the attribute's state, else true for images and links.
 getters(HTMLElement.prototype, { draggable: [function () { const v = (this.getAttribute('draggable') || '').toLowerCase(); return v === 'true' || (v !== 'false' && (this.localName === 'img' || (this.localName === 'a' && this.hasAttribute('href')))); }, function (v) { this.setAttribute('draggable', v ? 'true' : 'false'); }] });
 getters(HTMLElement.prototype, {
+  hidden: [function () { const v = N.getAttr(nid(this), 'hidden'); return v === null ? false : v.toLowerCase() === 'until-found' ? 'until-found' : true; }, function (v) {
+    if (typeof v === 'string' && v.toLowerCase() === 'until-found') setAttr(nid(this), 'hidden', 'until-found');
+    else if (!v || v !== v) removeAttr(nid(this), 'hidden');
+    else setAttr(nid(this), 'hidden', '');
+  }],
   style: [function () { return memo(this, 'st', () => styleDecl(nid(this), false, null)); }, function (v) { this.style.cssText = nstr(v); }],
   dataset() { return memo(this, 'ds', () => dataset(this)); },
   tabIndex: [function () { const v = parseInt(N.getAttr(nid(this), 'tabindex'), 10); return isNaN(v) ? (TAB_STOPS.test(this.localName) || firstSummary(this) ? 0 : -1) : v; }, function (v) { setAttr(nid(this), 'tabindex', String(v | 0)); }],
-  innerText: [function () { return N.innerText(nid(this)); }, function (v) { const id = nid(this); replaceChildrenWith(id, () => N.setText(id, nstr(v))); }],
+  innerText: [function () { return N.innerText(nid(this)); }, function (v) {
+    const id = nid(this), text = nstr(v);
+    if (!/[\r\n]/.test(text)) { replaceChildrenWith(id, () => N.setText(id, text)); return; }
+    const lines = document.createDocumentFragment();
+    text.split(/\r\n|\n|\r/).forEach((line, i) => { if (i) lines.appendChild(document.createElement('br')); if (line) lines.appendChild(document.createTextNode(line)); });
+    this.replaceChildren(lines);
+  }],
   outerText: [function () { return this.innerText; }, function (v) {
     const parent = this.parentNode;
     if (!parent) throw domErr('NoModificationAllowedError', "Failed to set the 'outerText' property on 'HTMLElement': The element has no parent.");
@@ -3189,8 +3200,8 @@ function closeDialog(dlg, rv) {
     if (prev && prev.isConnected && prev !== dlg && !dlg.contains(prev)) moveFocus(prev);
     else moveFocus(null);
   }
-  setTimeout(() => dispatch(dlg, new Event('close')), 0);
   queueToggle(dlg, 'open', 'closed');
+  setTimeout(() => dispatch(dlg, new Event('close')), 0);
 }
 function requestDialogClose(dlg, rv) {
   if (!dlg.hasAttribute('open')) return;
@@ -5835,11 +5846,22 @@ class ValidityState {
   constructor() { illegal(); }
 }
 ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'].forEach((k, i) => {
-  Object.defineProperty(ValidityState.prototype, k, { get() { return (F.validity(this[KEY])[0] & (1 << i)) !== 0; }, configurable: true, enumerable: true });
+  Object.defineProperty(ValidityState.prototype, k, { get() { return (validity(this[KEY])[0] & (1 << i)) !== 0; }, configurable: true, enumerable: true });
 });
 Object.defineProperty(ValidityState.prototype, Symbol.toStringTag, { value: 'ValidityState', configurable: true });
-getters(ValidityState.prototype, { valid() { return F.validity(this[KEY])[0] === 0; } });
-const invalid = id => { const v = F.validity(id); return v[1] && v[0] !== 0; };
+getters(ValidityState.prototype, { valid() { return validity(this[KEY])[0] === 0; } });
+// What the page does not know yet is whether a `pattern` matches a value.
+const PATTERN = RegExp, testPattern = Function.prototype.call.bind(RegExp.prototype.test);
+function validity(id) {
+  const misses = F.patternMisses(id);
+  for (let i = 0; i < misses.length; i += 2) {
+    let ok = null;
+    try { new PATTERN(misses[i], 'v'); ok = testPattern(new PATTERN(`^(?:${misses[i]})$`, 'v'), misses[i + 1]); } catch {}
+    F.patternResult(id, misses[i], misses[i + 1], ok);
+  }
+  return F.validity(id);
+}
+const invalid = id => { const v = validity(id); return v[1] && v[0] !== 0; };
 // `checkValidity()` / `reportValidity()` of one control.
 function checkControl(el, report) {
   const id = el[ID];
@@ -5860,8 +5882,8 @@ const controlCommon = (p, isLabelable) => {
   getters(p, {
     form() { return wrap(F.owner(this[ID])); },
     validity() { return memo(this, 'vs', () => { const v = Object.create(ValidityState.prototype); v[KEY] = this[ID]; return v; }); },
-    validationMessage() { return F.validity(this[ID])[2]; },
-    willValidate() { return F.validity(this[ID])[1]; },
+    validationMessage() { return validity(this[ID])[2]; },
+    willValidate() { return validity(this[ID])[1]; },
   });
   defineProps(p, {
     checkValidity() { return checkControl(this, false); },
@@ -5890,6 +5912,9 @@ function submitForm(form, submitter) {
   let ok;
   try { ok = dispatch(form, ev); } finally { firing.delete(fid); }
   if (!ok) return;
+  // (`method=dialog` closes its dialog.)
+  I.loadChunk('dom');
+  I.dialogSubmit(form, sid);
   if (I.formDataStep(form, sid)) F.submit(fid, sid);
 }
 // The `formdata` event of a submission about to happen; what its listeners
@@ -6256,6 +6281,14 @@ getters(OPTIONS, {
   selectedIndex: [function () { return this[KEY].selectedIndex; }, function (v) { this[KEY].selectedIndex = v; }],
   length: [function () { return optionIds(this[KEY][ID]).length; }, function (v) { this[KEY].length = v; }],
 });
+OPTIONS[I.SET_INDEX] = function (i, o) {
+  const select = this[KEY], ids = optionIds(select[ID]);
+  if (o === null || o === undefined) { select.remove(i); return; }
+  if (!(o instanceof G.HTMLOptionElement)) throw new TypeError("Failed to set an indexed property on 'HTMLOptionsCollection': parameter 2 is not of type 'HTMLOptionElement'.");
+  if (i < ids.length) { const old = wrap(ids[i]); old.parentNode.replaceChild(o, old); return; }
+  select.length = i;
+  insertNode(select, o, null);
+};
 defineProps(OPTIONS, { add(o, before) { this[KEY].add(o, before); }, remove(i) { this[KEY].remove(i); } });
 htmlClass('HTMLSelectElement', ['select'], p => {
   reflect(p, [['name'], ['disabled', 'disabled', 'bool'], ['multiple', 'multiple', 'bool'], ['required', 'required', 'bool'], ['size', 'size', 'int', 0], ['autocomplete']]);
@@ -15670,7 +15703,9 @@ const isBlock = n => n.nodeType === 1 && (n.isConnected
   : BLOCK_TAGS.test(n.nodeName));
 const blockOf = (n, host) => { for (let e = n; e && e !== host; e = e.parentNode) if (isBlock(e)) return e; return host; };
 function caret(node, offset) { sel().collapse(node, offset); }
+let scripted = false;
 function fire(host, type, inputType, data, ranges) {
+  if (scripted && type === 'beforeinput') return true;
   // IME composition updates cannot be canceled (Chrome).
   const composing = inputType === 'insertCompositionText';
   // What comes from a clipboard or a drag is in `dataTransfer`, not `data`.
@@ -15880,6 +15915,25 @@ function undoStep(host, undo) {
   return true;
 }
 function insertText(r, host, data) {
+  const first = r.startContainer;
+  if (!r.collapsed && first.nodeType !== 3) {
+    // The text it starts with, for its format.
+    const at = first.childNodes[r.startOffset];
+    const t = at && (at.nodeType === 3 ? at : texts(at)[0]);
+    if (at && t && !isBlock(at)) { const end = [r.endContainer, r.endOffset]; r = document.createRange(); r.setStart(t, 0); r.setEnd(...end); }
+  }
+  if (!r.collapsed && r.startContainer.nodeType === 3 && r.startOffset < r.startContainer.length && blockOf(r.startContainer, host) === blockOf(r.endContainer, host)) {
+    // Its new text goes before what is deleted.
+    const t = r.startContainer, o = r.startOffset;
+    if (data === ' ') data = spaceFor(t, o);
+    t.insertData(o, data);
+    const rest = document.createRange();
+    rest.setStart(t, o + data.length);
+    rest.setEnd(r.endContainer, r.endContainer === t ? r.endOffset + (r.endOffset <= o ? 0 : data.length) : r.endOffset);
+    deleteRange(rest, host);
+    caret(t, o + data.length);
+    return;
+  }
   if (!r.collapsed) { const [n, o] = deleteRange(r, host); r = document.createRange(); r.setStart(n, o); r.collapse(true); }
   let node = r.startContainer, off = r.startOffset;
   if (node.nodeType !== 3) {
@@ -15936,6 +15990,134 @@ function insertLineBreak(r, host) {
   after.setEnd(block, block.childNodes.length);
   if (!after.toString().length && !(br.nextSibling && br.nextSibling.nodeName === 'BR')) br.parentNode.insertBefore(document.createElement('br'), br.nextSibling);
   caret(br.parentNode, [...br.parentNode.childNodes].indexOf(br) + 1);
+}
+// The markup `html` in place of the selection.
+function insertHTML(r, host, html) {
+  if (!r.collapsed) { const [n, o] = deleteRange(r, host); r = document.createRange(); r.setStart(n, o); r.collapse(true); }
+  const frag = r.createContextualFragment(html), last = frag.lastChild;
+  if (!last) return;
+  // (A line that only had its placeholder.)
+  const block = blockOf(r.startContainer, host);
+  if (!block.textContent.length && block.childNodes.length === 1 && block.firstChild.nodeName === 'BR') { block.firstChild.remove(); r = document.createRange(); r.setStart(block, 0); r.collapse(true); }
+  // Blocks do not go into a paragraph.
+  if (block !== host && [...frag.childNodes].some(isBlock)) {
+    const tail = document.createRange();
+    tail.setStart(r.startContainer, r.startOffset);
+    tail.setEnd(block, block.childNodes.length);
+    const rest = block.cloneNode(false);
+    rest.appendChild(tail.extractContents());
+    block.after(frag);
+    if (rest.textContent.length) last.after(rest);
+    if (!block.textContent.length && !block.querySelector('img,input,video,iframe')) block.remove();
+  } else r.insertNode(frag);
+  dropEmptyTexts(host);
+  if (last.nodeType === 3) caret(last, last.length);
+  else if (isBlock(last)) { const t = texts(last).pop(); if (t) caret(t, t.length); else caret(last, last.childNodes.length); }
+  else caret(last.parentNode, [...last.parentNode.childNodes].indexOf(last) + 1);
+}
+// The outermost blocks of `host` the range touches; loose inline content
+// becomes a block first.
+function lines(r, host) {
+  const top = n => { while (n.parentNode && n.parentNode !== host) n = n.parentNode; return n; };
+  const kids = [...host.childNodes];
+  let from = kids.indexOf(r.startContainer === host ? kids[Math.min(r.startOffset, kids.length - 1)] : top(r.startContainer));
+  let to = kids.indexOf(r.endContainer === host ? kids[Math.max(0, r.endOffset - 1)] : top(r.endContainer));
+  if (from < 0) { const div = document.createElement('div'); div.appendChild(document.createElement('br')); host.appendChild(div); return [div]; }
+  to = Math.max(from, to);
+  while (from > 0 && !isBlock(kids[from]) && !isBlock(kids[from - 1]) && kids[from - 1].nodeName !== 'BR') from--;
+  while (to + 1 < kids.length && !isBlock(kids[to]) && kids[to].nodeName !== 'BR' && !isBlock(kids[to + 1])) to++;
+  const out = [];
+  let open = null;
+  for (const n of kids.slice(from, to + 1)) {
+    if (isBlock(n)) { out.push(n); open = null; continue; }
+    if (!open) { open = document.createElement('div'); n.before(open); out.push(open); }
+    if (n.nodeName === 'BR' && open.hasChildNodes()) { n.remove(); open = null; } else open.appendChild(n);
+  }
+  return out;
+}
+const rename = (e, tag) => { const to = document.createElement(tag); while (e.firstChild) to.appendChild(e.firstChild); e.replaceWith(to); return to; };
+// Keep the selection over a change of the elements around its texts.
+function keepSelection(r, change) {
+  const at = [r.startContainer, r.startOffset, r.endContainer, r.endOffset];
+  change();
+  if (at[0].isConnected && at[2].isConnected) sel().setBaseAndExtent(...at);
+}
+function toggleList(r, host, tag) {
+  keepSelection(r, () => {
+    const blocks = lines(r, host);
+    if (blocks.every(b => b.localName === tag)) {
+      for (const list of blocks) {
+        for (const li of [...list.children]) list.before(rename(li, 'div'));
+        list.remove();
+      }
+      return;
+    }
+    const list = document.createElement(tag);
+    blocks[0].before(list);
+    for (const b of blocks) {
+      if (/^(ul|ol)$/.test(b.localName)) { while (b.firstChild) list.appendChild(b.firstChild); b.remove(); } else list.appendChild(rename(b, 'li'));
+    }
+  });
+}
+// Wrap the selected text in elements made by `make`.
+function wrapTexts(r, host, make) {
+  const parts = r.collapsed ? [] : texts(host).filter(t => t.length && r.intersectsNode(t) && !(t === r.startContainer && r.startOffset === t.length) && !(t === r.endContainer && r.endOffset === 0));
+  if (!parts.length) return false;
+  const { startContainer, startOffset, endContainer, endOffset } = r;
+  const done = parts.map(t => {
+    let from = t === startContainer ? startOffset : 0;
+    const to = t === endContainer ? endOffset : t.length;
+    if (to < t.length) t.splitText(to);
+    if (from > 0) t = t.splitText(from);
+    const last = t.previousSibling;
+    const el = make();
+    if (last && last.nodeType === 1 && el.isEqualNode(last.cloneNode(false)) && parts.includes(last.lastChild)) { last.appendChild(t); return t; }
+    t.replaceWith(el);
+    el.appendChild(t);
+    return t;
+  });
+  const end = done[done.length - 1];
+  sel().setBaseAndExtent(done[0], 0, end, end.length);
+  return true;
+}
+// Commands only `execCommand` has: `false` when there is nothing to do.
+const ALIGNED = { justifyleft: 'left', justifycenter: 'center', justifyright: 'right', justifyfull: 'justify' };
+const FORMATTED = 'b,strong,i,em,u,s,strike,del,font,span,big,small,sub,sup,code,mark';
+const RICH = {
+  inserthtml: ['', (r, host, v) => { insertHTML(r, host, v); return true; }],
+  insertimage: ['', (r, host, v) => { if (!v) return false; const img = document.createElement('img'); img.setAttribute('src', v); insertHTML(r, host, img.outerHTML); return true; }],
+  inserthorizontalrule: ['', (r, host) => { insertHTML(r, host, '<hr>'); return true; }],
+  createlink: ['insertLink', (r, host, v) => v !== '' && wrapTexts(r, host, () => { const a = document.createElement('a'); a.setAttribute('href', v); return a; })],
+  unlink: ['', (r, host) => {
+    const links = [...host.querySelectorAll('a[href]')].filter(a => r.intersectsNode(a));
+    keepSelection(r, () => { for (const a of links) a.replaceWith(...a.childNodes); });
+    return links.length > 0;
+  }],
+  formatblock: ['', (r, host, v) => {
+    const tag = v.replace(/^<|>$/g, '').toLowerCase();
+    if (!/^(address|article|aside|blockquote|dd|div|dl|dt|footer|h[1-6]|header|hgroup|main|nav|p|pre|section)$/.test(tag)) return false;
+    keepSelection(r, () => { for (const b of lines(r, host)) if (b.localName !== tag) rename(b, tag); });
+    return true;
+  }],
+  insertunorderedlist: ['insertUnorderedList', (r, host) => { toggleList(r, host, 'ul'); return true; }],
+  insertorderedlist: ['insertOrderedList', (r, host) => { toggleList(r, host, 'ol'); return true; }],
+  indent: ['formatIndent', (r, host) => { keepSelection(r, () => { const all = lines(r, host), q = document.createElement('blockquote'); q.setAttribute('style', 'margin: 0 0 0 40px; border: none; padding: 0px;'); all[0].before(q); q.append(...all); }); return true; }],
+  outdent: ['formatOutdent', (r, host) => { const all = lines(r, host).filter(b => b.localName === 'blockquote'); keepSelection(r, () => { for (const q of all) q.replaceWith(...q.childNodes); }); return all.length > 0; }],
+  forecolor: ['formatFontColor', (r, host, v) => wrapTexts(r, host, () => { const f = document.createElement('font'); f.setAttribute('color', hexColor(v)); return f; })],
+  backcolor: ['formatBackColor', (r, host, v) => wrapTexts(r, host, () => { const f = document.createElement('span'); f.style.backgroundColor = v; return f; })],
+  fontname: ['formatFontName', (r, host, v) => wrapTexts(r, host, () => { const f = document.createElement('font'); f.setAttribute('face', v); return f; })],
+  fontsize: ['', (r, host, v) => wrapTexts(r, host, () => { const f = document.createElement('font'); f.setAttribute('size', v); return f; })],
+  subscript: ['formatSubscript', (r, host) => format(r, host, 'sub')],
+  superscript: ['formatSuperscript', (r, host) => format(r, host, 'sup')],
+  removeformat: ['formatRemove', (r, host) => { keepSelection(r, () => { for (const e of [...host.querySelectorAll(FORMATTED)].filter(e => r.intersectsNode(e))) e.replaceWith(...e.childNodes); }); return true; }],
+};
+RICH.hilitecolor = RICH.backcolor;
+for (const [name, side] of Object.entries(ALIGNED)) RICH[name] = ['formatJustify' + { left: 'Left', center: 'Center', right: 'Right', justify: 'Full' }[side], (r, host) => { keepSelection(r, () => { for (const b of lines(r, host)) b.style.textAlign = side; }); return true; }];
+function hexColor(v) {
+  const probe = document.createElement('canvas').getContext('2d');
+  probe.fillStyle = '#000000';
+  probe.fillStyle = v;
+  return probe.fillStyle;
 }
 function format(r, host, tag) {
   if (r.collapsed) return false;
@@ -16090,12 +16272,24 @@ function clipboardCommand(type) {
 I.execCommand = (cmd, value) => {
   const name = String(cmd).toLowerCase();
   if (name === 'copy' || name === 'cut') return clipboardCommand(name);
+  if (Object.hasOwn(RICH, name)) {
+    const r = range(), host = r && hostOf(r.startContainer);
+    if (!host || hostOf(r.endContainer) !== host) return false;
+    const before = snapshot(host), text = String(value ?? '');
+    if (!RICH[name][1](r, host, text)) return false;
+    record(host, name);
+    HISTORY.get(host).undo.splice(-1, 1, before);
+    fire(host, 'input', RICH[name][0], null);
+    return true;
+  }
   const c = Object.hasOwn(EXEC, name) ? EXEC[name] : null;
   if (!c) return false;
   if (c === 'selectAll' && !hostOf((range() || {}).startContainer)) { sel().selectAllChildren(document.body || document.documentElement); return true; }
-  return I.editCommand(c, c === 'insertText' ? String(value ?? '') : null);
+  // (Not cancelable: no `beforeinput`.)
+  scripted = true;
+  try { return I.editCommand(c, c === 'insertText' ? String(value ?? '') : null); } finally { scripted = false; }
 };
-I.queryCommandSupported = cmd => Object.hasOwn(EXEC, String(cmd).toLowerCase());
+I.queryCommandSupported = cmd => { const name = String(cmd).toLowerCase(); return Object.hasOwn(EXEC, name) || Object.hasOwn(RICH, name); };
 // What `queryCommandEnabled` & co. say of `cmd`: states are those of all the
 // text selected in an editing host, `mixed` when only some of it has one.
 const lineOf = (n, line) => { for (let e = n; e && e.nodeType === 1; e = e.parentNode) if (G.getComputedStyle(e).textDecorationLine.includes(line)) return true; return false; };
@@ -16107,7 +16301,7 @@ const STYLED = {
 };
 I.queryCommand = (cmd, doc) => {
   const name = String(cmd).toLowerCase(), out = { enabled: false, state: false, mixed: false, value: '' };
-  if (doc !== document || !Object.hasOwn(EXEC, name)) return out;
+  if (doc !== document || !I.queryCommandSupported(name)) return out;
   const r = range(), host = r && hostOf(r.startContainer), styled = STYLED[name];
   if (name === 'selectall') out.enabled = true;
   else if (name === 'copy' || name === 'cut') out.enabled = selectedText()[1] !== '' && (name === 'copy' || !!host || selectedText()[0] !== null);

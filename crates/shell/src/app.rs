@@ -6387,6 +6387,7 @@ mod tests {
             animation: Some(Arc::new(animation)),
             origin_clean: true,
             partial: false,
+            turned: None,
         })
     }
 

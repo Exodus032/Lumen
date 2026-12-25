@@ -56,6 +56,7 @@ pub mod capture_use;
 pub mod corner;
 pub mod csp;
 pub mod datetime;
+pub mod direction;
 pub mod display;
 pub mod display_capture;
 pub mod dom;

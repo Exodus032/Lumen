@@ -1672,7 +1672,8 @@ impl DocState {
                     let control = forms::kind(&self.doc, *element).is_some();
                     if (control && changed.intersects(LAYOUT_STATES))
                         || (changed.contains(ElementState::FOCUS)
-                            && forms::is_text_control(&self.doc, *element))
+                            && (forms::is_text_control(&self.doc, *element)
+                                || forms::kind(&self.doc, *element) == Some(Kind::Select)))
                     {
                         self.invalidate_control(*element);
                     }
@@ -1828,6 +1829,12 @@ impl DocState {
                     self.preload_loaded(node);
                 }
             }
+            // (One of a group is open.)
+            "details" if el.has_attr("open") && el.attr("name").is_some_and(|n| !n.is_empty()) => {
+                if self.details_group(node).next().is_some() {
+                    self.doc.remove_attribute(node, "open");
+                }
+            }
             // Already-known images and links keep their state when moved;
             // their attribute changes are handled in `attribute_changed`.
             "img" | "object" | "embed" | "input" if !self.image_srcs.contains_key(&node) => {
@@ -1895,6 +1902,20 @@ impl DocState {
             self.invalidate_subtree(element);
             return;
         }
+        // The others of its group close.
+        if name == "open"
+            && el.is("details")
+            && el.has_attr("open")
+            && el.attr("name").is_some_and(|n| !n.is_empty())
+        {
+            let others: Vec<NodeId> = self.details_group(element).collect();
+            for other in others {
+                self.doc.remove_attribute(other, "open");
+            }
+        }
+        let Some(el) = self.doc.element(element) else {
+            return;
+        };
         // `<details open>` changed (summary click or script): one queued
         // `toggle` (a ToggleEvent built by script from the current state).
         if name == "open" && el.namespace == Namespace::Html && el.is("details") {
@@ -2617,6 +2638,21 @@ impl DocState {
         }
     }
 
+    /// The other open `<details>` of the group of `details`.
+    fn details_group(&self, details: NodeId) -> impl Iterator<Item = NodeId> {
+        let name = self.doc.element(details).and_then(|e| e.attr("name"));
+        let root = std::iter::once(details)
+            .chain(self.doc.ancestors(details))
+            .last()
+            .unwrap_or(details);
+        self.doc.descendants(root).filter(move |&n| {
+            n != details
+                && self.doc.element(n).is_some_and(|e| {
+                    e.is("details") && e.has_attr("open") && e.attr("name") == name
+                })
+        })
+    }
+
     /// What the element `node` shows came or went.
     fn image_changed(&mut self, node: NodeId) {
         // (An SVG draws its images itself.)
@@ -3319,7 +3355,38 @@ impl DocState {
             return self.doc.document_element();
         }
         let hit = self.layout.hit_test_detail(point, scroll)?;
+        if let Some(area) = self.map_area_at(&hit) {
+            return Some(area);
+        }
         Some(self.svg_shape_at(hit).unwrap_or(hit.node))
+    }
+
+    /// The `<area>` at a place in an image with a `usemap`.
+    fn map_area_at(&self, hit: &FragmentHit) -> Option<NodeId> {
+        let el = self.doc.element(hit.node)?;
+        if !el.is("img") && !el.is("object") {
+            return None;
+        }
+        let name = el.attr("usemap")?.split_once('#')?.1;
+        if name.is_empty() {
+            return None;
+        }
+        let map = self.doc.descendants(NodeId::ROOT).find(|&n| {
+            self.doc.element(n).is_some_and(|e| {
+                e.is("map") && (e.attr("name") == Some(name) || e.id() == Some(name))
+            })
+        })?;
+        let content = self
+            .layout
+            .fragments
+            .get(hit.fragment.index())?
+            .content_box();
+        let (x, y) = (hit.local.x - content.x, hit.local.y - content.y);
+        self.doc.descendants(map).find(|&n| {
+            self.doc
+                .element(n)
+                .is_some_and(|e| e.is("area") && images::area_contains(e, x, y))
+        })
     }
 
     fn svg_shape_at(&self, hit: FragmentHit) -> Option<NodeId> {
@@ -4650,6 +4717,31 @@ impl ScriptHost for DocState {
         if forms::is_text_control(&self.doc, element) {
             self.select_text(element, selection);
         }
+    }
+
+    fn pattern_misses(&mut self, element: NodeId) -> Vec<(String, String)> {
+        if !self
+            .doc
+            .element(element)
+            .is_some_and(|e| e.has_attr("pattern"))
+        {
+            return Vec::new();
+        }
+        self.sync_forms_around(element);
+        let mut misses = Vec::new();
+        forms::validity(&self.doc, element, &self.forms.patterns, &mut misses);
+        misses.into_iter().map(|(_, p, v)| (p, v)).collect()
+    }
+
+    fn pattern_result(
+        &mut self,
+        element: NodeId,
+        pattern: String,
+        value: String,
+        matches: Option<bool>,
+    ) {
+        self.forms.patterns.store(element, pattern, value, matches);
+        self.sync_forms_flags();
     }
 
     fn validity(&mut self, element: NodeId) -> Validity {

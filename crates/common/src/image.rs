@@ -1,7 +1,7 @@
 //! Decoded image contract. Decoder implemented by `lumen-paint` (`ImageCodec`).
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::Result;
@@ -67,9 +67,85 @@ pub struct DecodedImage {
     /// The file ended early or is damaged: it is shown as far as it goes,
     /// but `createImageBitmap` refuses it.
     pub partial: bool,
+    /// The decoder turned it upright.
+    pub turned: Option<Arc<Turned>>,
+}
+
+/// How a picture was turned, and as it is stored once someone asks.
+#[derive(Debug)]
+pub struct Turned {
+    orientation: u8,
+    stored: OnceLock<Arc<DecodedImage>>,
+}
+
+/// RGBA pixels turned by the Exif orientation `to`, and their size.
+pub fn turn(pixels: Vec<u8>, width: u32, height: u32, to: u8) -> (Vec<u8>, u32, u32) {
+    if !(2..=8).contains(&to) {
+        return (pixels, width, height);
+    }
+    let (w, h) = (width as usize, height as usize);
+    // Where the first stored pixel goes, and the steps along a stored row
+    // and from row to row there.
+    let across = to >= 5;
+    let (out_w, out_h) = if across { (h, w) } else { (w, h) };
+    let (right, down) = (4isize, 4 * out_w as isize);
+    let ends = (right * (out_w as isize - 1), down * (out_h as isize - 1));
+    let (start, x_step, y_step) = match to {
+        2 => (ends.0, -right, down),
+        3 => (ends.0 + ends.1, -right, -down),
+        4 => (ends.1, right, -down),
+        5 => (0, down, right),
+        6 => (ends.0, down, -right),
+        7 => (ends.0 + ends.1, -down, -right),
+        _ => (ends.1, -down, right),
+    };
+    let mut out = vec![0; pixels.len()];
+    for (y, row) in pixels.chunks_exact(w * 4).enumerate() {
+        let mut at = start + y as isize * y_step;
+        for pixel in row.as_chunks::<4>().0 {
+            out[at as usize..][..4].copy_from_slice(pixel);
+            at += x_step;
+        }
+    }
+    (out, out_w as u32, out_h as u32)
 }
 
 impl DecodedImage {
+    /// A picture stored with the Exif `orientation`, upright.
+    pub fn upright(width: u32, height: u32, pixels: Vec<u8>, orientation: u8) -> DecodedImage {
+        let (pixels, width, height) = turn(pixels, width, height, orientation);
+        let mut image = DecodedImage::raster(width, height, pixels);
+        image.turned = (2..=8).contains(&orientation).then(|| {
+            Arc::new(Turned {
+                orientation,
+                stored: OnceLock::new(),
+            })
+        });
+        image
+    }
+
+    /// `image` as it is stored (`image-orientation: none`).
+    pub fn as_stored(image: &Arc<DecodedImage>) -> Arc<DecodedImage> {
+        let Some(turned) = &image.turned else {
+            return image.clone();
+        };
+        let back = match turned.orientation {
+            6 => 8,
+            8 => 6,
+            same => same,
+        };
+        let make = || {
+            let (pixels, width, height) =
+                turn(image.pixels.clone(), image.width, image.height, back);
+            Arc::new(DecodedImage {
+                origin_clean: image.origin_clean,
+                partial: image.partial,
+                ..DecodedImage::raster(width, height, pixels)
+            })
+        };
+        turned.stored.get_or_init(make).clone()
+    }
+
     /// A raster image (`pixels.len() == width * height * 4`).
     pub fn raster(width: u32, height: u32, pixels: Vec<u8>) -> DecodedImage {
         DecodedImage {
@@ -82,6 +158,7 @@ impl DecodedImage {
             animation: None,
             origin_clean: true,
             partial: false,
+            turned: None,
         }
     }
 
@@ -557,4 +634,26 @@ pub trait ImageDecoder: Send + Sync {
     /// above the pixel limit (PLAN.md: 32 Mpx) → [`crate::Error::TooLarge`];
     /// garbage → [`crate::Error::Decode`].
     fn decode(&self, bytes: &[u8], content_type: Option<&str>) -> Result<DecodedImage>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_orientation_turns_its_own_way() {
+        // a b
+        // c d
+        // e f
+        let stored: Vec<u8> = b"abcdef".iter().flat_map(|&c| [c; 4]).collect();
+        let expected = [
+            "abcdef", "badcfe", "fedcba", "efcdab", "acebdf", "ecafdb", "fdbeca", "bdface",
+        ];
+        for (to, expected) in (1..).zip(expected) {
+            let (out, w, h) = turn(stored.clone(), 2, 3, to);
+            assert_eq!((w, h), if to < 5 { (2, 3) } else { (3, 2) });
+            let out: String = out.iter().step_by(4).map(|&b| b as char).collect();
+            assert_eq!(out, expected, "{to}");
+        }
+    }
 }

@@ -47,7 +47,7 @@ pub(crate) fn fallback(
     if let Some(label) = text(alt).or_else(|| text(e.attr("title"))) {
         return Some(Fallback::Text(label));
     }
-    if !names_source {
+    if !names_source || e.attr("src").is_some_and(|s| s.trim().is_empty()) {
         return None;
     }
     let sized = !style.width.is_auto() && !style.height.is_auto();

@@ -1551,6 +1551,16 @@ impl Document {
         }
     }
 
+    /// Attribute `name` of `id` stands for something else now, as after a
+    /// change of it.
+    pub fn touch_attribute(&mut self, id: NodeId, name: &str) {
+        self.record(DomChange::Attribute {
+            element: id,
+            name: name.into(),
+            old: None,
+        });
+    }
+
     /// HTML `type` attribute change steps: leaving value mode for a mode
     /// that reflects the `value` attribute moves the current value into
     /// the attribute (`input.value = '0'; input.type = 'radio'` keeps "0",

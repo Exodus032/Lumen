@@ -406,6 +406,8 @@ function setData(id, value) {
 const toIndex = k => (typeof k === 'string' && /^(0|[1-9]\d*)$/.test(k) ? +k : -1);
 function NodeList() { illegal(); }
 function HTMLCollection() { illegal(); }
+// How a list takes `list[i] = value`, if it does.
+const SET_INDEX = Symbol('set');
 const liveHandler = {
   get(t, k, r) {
     const i = toIndex(k);
@@ -420,7 +422,7 @@ const liveHandler = {
     if (i >= 0) { const ids = t[LIVE](); return i < ids.length ? { value: wrap(ids[i]), enumerable: true, configurable: true, writable: false } : undefined; }
     return describe(t, k);
   },
-  set(t, k, v) { if (toIndex(k) >= 0) return true; t[k] = v; return true; },
+  set(t, k, v) { const i = toIndex(k); if (i >= 0) { if (t[SET_INDEX]) t[SET_INDEX](i, v); return true; } t[k] = v; return true; },
 };
 function liveList(proto, query) {
   const st = { e: -1, ids: null };
@@ -1253,7 +1255,7 @@ const HTML_CLASS_ENTRIES = 'HTMLAnchorElement:a HTMLAreaElement:area HTMLImageEl
   'HTMLPreElement:pre,listing,xmp HTMLBRElement:br HTMLHRElement:hr HTMLTableCaptionElement:caption HTMLTableColElement:col,colgroup ' +
   'HTMLPictureElement:picture HTMLMapElement:map HTMLLegendElement:legend HTMLDataListElement:datalist HTMLOptGroupElement:optgroup ' +
   'HTMLMenuElement:menu HTMLTrackElement:track HTMLParamElement:param HTMLUnknownElement: HTMLMediaElement: HTMLMarqueeElement:marquee ' +
-  'HTMLFrameSetElement:frameset HTMLFrameElement:frame HTMLDirectoryElement:dir HTMLFontElement:font';
+  'HTMLFrameSetElement:frameset HTMLFrameElement:frame HTMLSelectedContentElement:selectedcontent HTMLDirectoryElement:dir HTMLFontElement:font';
 for (const entry of HTML_CLASS_ENTRIES.split(' ')) {
   const name = entry.slice(0, entry.indexOf(':'));
   // (Script that names a class may read its prototype's own properties: they
@@ -1966,7 +1968,7 @@ Object.assign(I, {
   scrollPos, scrollToPoint, PointerEvent, ownState, HTMLElement, SVGElement, Element,
   DocumentFragment, Document, HTML_CLASSES, htmlClassOf: htmlClass, FORM_CLASSES, htmlInits, URLI, NS, childListRecord, observed: () => observers.length > 0, adopt,
   adoptForeign, foreign, leaveTree, DOCID, OWNER, CACHE, table, weakIds, listenerIds, registry,
-  HTMLDocument, liveNodes, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, docScope, DocumentType, CharacterData, Text, setData, NodeList, HTMLCollection, liveList, epoch: () => epoch,
+  HTMLDocument, liveNodes, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, docScope, DocumentType, CharacterData, Text, setData, NodeList, HTMLCollection, liveList, SET_INDEX, epoch: () => epoch,
   // Saved before page scripts run: `pattern_matches` must not use page code.
   RE: RegExp, reExec: RegExp.prototype.exec,
   dirty() { sweepDirty = true; },
