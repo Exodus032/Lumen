@@ -20,6 +20,7 @@ members = [
     "crates/import",
     "crates/script",
     "crates/rtc",
+    "crates/sandbox",
     "crates/shell",
 ]
 
@@ -45,6 +46,7 @@ lumen-page = { path = "crates/page" }
 lumen-script = { path = "crates/script" }
 lumen-rtc = { path = "crates/rtc" }
 lumen-import = { path = "crates/import" }
+lumen-sandbox = { path = "crates/sandbox" }
 
 # --- third-party (the ONLY sanctioned versions; see PLAN.md §3) -------------
 url = "2.5.9"
@@ -126,6 +128,17 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Media",
+    # Processes without rights and process protections (lumen-sandbox).
+    "Win32_Security",
+    "Win32_Security_Isolation",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    # Toast registration (lumen-shell `permissions`).
+    "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops",
     "Win32_System_Memory",
     "Win32_Security_Cryptography",
     # Printing (lumen-shell `sys::print_dialog`, `sys::PrinterJob`):

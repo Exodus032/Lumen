@@ -20,6 +20,7 @@ lumen-text.workspace = true
 lumen-layout.workspace = true
 lumen-media.workspace = true
 lumen-paint.workspace = true
+lumen-sandbox.workspace = true
 lumen-script.workspace = true
 lumen-page.workspace = true
 lumen-import.workspace = true

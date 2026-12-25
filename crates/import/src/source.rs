@@ -696,7 +696,10 @@ fn chromium_key(profile_dir: &Path) -> std::result::Result<Vec<u8>, String> {
     let mut blob = Vec::new();
     base64_into(encoded, &mut blob);
     let blob = blob.strip_prefix(b"DPAPI").ok_or("not a DPAPI blob")?;
-    let key = crate::crypto::dpapi_unprotect(blob).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let key = crate::dpapi::unprotect(blob).ok_or("DPAPI refused the key")?;
+    #[cfg(not(windows))]
+    let key = blob.to_vec();
     if key.len() != 32 && key.len() != 16 {
         return Err("unexpected key length".into());
     }

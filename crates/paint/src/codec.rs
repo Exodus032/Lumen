@@ -52,6 +52,11 @@ fn sniff(bytes: &[u8]) -> Option<Format> {
     }
 }
 
+/// Whether [`decode`] reads `bytes` with a raster codec.
+pub(crate) fn is_raster(bytes: &[u8]) -> bool {
+    sniff(bytes).is_some()
+}
+
 /// Whether `bytes` look like an SVG document: declared `image/svg+xml`, or
 /// (after a BOM and whitespace) starting like XML with an `<svg` element
 /// early on.

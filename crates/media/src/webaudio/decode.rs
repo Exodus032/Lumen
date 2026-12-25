@@ -246,6 +246,10 @@ fn decode_mp4(bytes: &[u8], target_rate: f64) -> Option<Result<Vec<Vec<f32>>, St
 
 /// Decode audio bytes to PCM at `target_rate`.
 pub fn decode(bytes: &[u8], target_rate: f64) -> Result<AudioBufferData, String> {
+    #[cfg(windows)]
+    if let Some(sound) = crate::remote::sound_file(bytes, target_rate) {
+        return sound;
+    }
     let channels = if bytes.starts_with(b"OggS") || bytes.starts_with(b"fLaC") {
         let file = audio::open(&mut &bytes[..]).map_err(|e| e.to_string())?;
         file.map(|file| decode_file(file, bytes, target_rate))

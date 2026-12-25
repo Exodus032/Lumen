@@ -277,7 +277,7 @@ impl FontState {
 
     // ---- web fonts ------------------------------------------------------
 
-    /// Decodes `data` and registers it as `face` for `scope`.
+    /// Registers the font file `data` ([`crate::webfont::decode`]) as `face` for `scope`.
     pub(crate) fn register_web_font(
         &mut self,
         scope: FontScope,
@@ -287,7 +287,6 @@ impl FontState {
         if scope == FontScope::NONE {
             return Err("web fonts need a document font scope".to_owned());
         }
-        let data = crate::webfont::decode(data)?;
         if let Err(e) = FontRef::from_index(&data, 0) {
             return Err(format!("unreadable font: {e}"));
         }

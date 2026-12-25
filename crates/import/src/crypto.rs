@@ -6,14 +6,10 @@
 //! IElevator COM service). Only `v10` is decrypted here; `v20` cookies are
 //! counted as skipped rather than guessed at.
 //!
-//! Two pieces, both dependency-free and `unsafe`-free:
-//! * [`aes_gcm_open`] — AES-256-GCM (OpenSSL layout: 12-byte nonce, value,
-//!   16-byte tag), checked against NIST SP 800-38D vectors in tests.
-//! * [`dpapi_unprotect`] — Windows DPAPI via PowerShell `ProtectedData`,
-//!   run once per import with one spawn.
+//! [`aes_gcm_open`] is AES-256-GCM (OpenSSL layout: 12-byte nonce, value,
+//! 16-byte tag), checked against NIST SP 800-38D vectors in tests.
 
 use std::io::Write;
-use std::process::{Command, Stdio};
 
 use lumen_common::{Error, Result};
 
@@ -218,61 +214,6 @@ fn mix_columns(s: &mut [u8; 16]) {
         s[i + 1] = a0 ^ xtime(a1) ^ (xtime(a2) ^ a2) ^ a3;
         s[i + 2] = a0 ^ a1 ^ xtime(a2) ^ (xtime(a3) ^ a3);
         s[i + 3] = (xtime(a0) ^ a0) ^ a1 ^ a2 ^ xtime(a3);
-    }
-}
-
-// --- DPAPI -----------------------------------------------------------------
-
-/// Unprotect a DPAPI blob (current user) by running PowerShell.
-pub fn dpapi_unprotect(blob: &[u8]) -> Result<Vec<u8>> {
-    let script = "
-Add-Type -AssemblyName System.Security
-$b=[IO.File]::ReadAllBytes($env:LUMEN_DPAPI_IN)
-[Convert]::ToBase64String([System.Security.Cryptography.ProtectedData]::Unprotect($b,$null,'CurrentUser'))
-";
-    let dir = std::env::temp_dir();
-    let input = dir.join(format!("lumen-dpapi-{}.bin", std::process::id()));
-    let output = dir.join(format!("lumen-dpapi-{}.b64", std::process::id()));
-    std::fs::write(&input, blob)?;
-    let result = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("LUMEN_DPAPI_IN", &input)
-        .stdin(Stdio::null())
-        .output();
-    let _ = std::fs::remove_file(&input);
-    let out = result.map_err(|e| Error::Other(format!("powershell: {e}")))?;
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&output);
-        return Err(Error::Other(format!(
-            "DPAPI: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let text = text.trim();
-    let mut decoded = Vec::with_capacity(text.len() * 3 / 4);
-    base64_decode(text, &mut decoded);
-    Ok(decoded)
-}
-
-fn base64_decode(text: &str, out: &mut Vec<u8>) {
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for b in text.bytes() {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => continue,
-        };
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
     }
 }
 

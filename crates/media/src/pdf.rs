@@ -2,12 +2,14 @@
 //! MTA worker thread per document owns the Windows.Data.Pdf document and
 //! renders the pages it is asked for, in order (`sys::pdf`).
 
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use lumen_common::geom::Size;
 use lumen_common::media::{PdfDocument, PdfRender, PdfRenderDone, PdfSource};
 use lumen_common::{Error, Result};
+
+use crate::remote::RemotePdf;
 
 /// Largest page render accepted from a caller (pixels).
 const MAX_RENDER_PIXELS: u64 = 64 * 1024 * 1024;
@@ -58,6 +60,16 @@ pub(crate) fn open(source: PdfSource) -> Result<Arc<dyn PdfDocument>> {
     if !bytes.starts_with(b"%PDF") && !bytes.windows(5).take(1024).any(|w| w == b"%PDF-") {
         return Err(Error::Decode("not a PDF document".to_owned()));
     }
+    if let Some(remote) = RemotePdf::open(&source) {
+        let (mut remote, sizes) = remote?;
+        let (jobs, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("lumen-pdf".into())
+            .stack_size(WORKER_STACK)
+            .spawn(move || work(rx, |request| remote.render(request)))
+            .map_err(|e| Error::Decode(format!("PDF worker: {e}")))?;
+        return document(jobs, sizes);
+    }
     let (jobs, rx) = mpsc::channel::<Job>();
     let (loaded_tx, loaded) = mpsc::sync_channel::<Result<Vec<(f32, f32)>>>(1);
     std::thread::Builder::new()
@@ -83,26 +95,35 @@ pub(crate) fn open(source: PdfSource) -> Result<Arc<dyn PdfDocument>> {
                 }
             };
             drop(source);
-            for job in rx {
-                let (width, height) = job.request.size();
-                let pixels = u64::from(width) * u64::from(height);
-                let out = (width > 0 && height > 0 && pixels <= MAX_RENDER_PIXELS)
-                    .then(|| pdf.render(&job.request).ok())
-                    .flatten();
-                (job.done)(out);
-            }
+            work(rx, |request| pdf.render(request).ok());
         })
         .map_err(|e| Error::Decode(format!("PDF worker: {e}")))?;
     let sizes = loaded
         .recv()
         .map_err(|_| Error::Decode("PDF worker exited".to_owned()))??;
+    let sizes = sizes.into_iter().map(|(w, h)| Size::new(w, h)).collect();
+    document(jobs, sizes)
+}
+
+fn document(jobs: Sender<Job>, sizes: Vec<Size>) -> Result<Arc<dyn PdfDocument>> {
     if sizes.is_empty() {
         return Err(Error::Decode("PDF has no pages".to_owned()));
     }
     Ok(Arc::new(WinPdf {
         jobs: Mutex::new(jobs),
-        sizes: sizes.into_iter().map(|(w, h)| Size::new(w, h)).collect(),
+        sizes,
     }))
+}
+
+fn work(jobs: Receiver<Job>, mut render: impl FnMut(&PdfRender) -> Option<Vec<u8>>) {
+    for job in jobs {
+        let (width, height) = job.request.size();
+        let pixels = u64::from(width) * u64::from(height);
+        let out = (width > 0 && height > 0 && pixels <= MAX_RENDER_PIXELS)
+            .then(|| render(&job.request))
+            .flatten();
+        (job.done)(out);
+    }
 }
 
 #[cfg(test)]

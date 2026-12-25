@@ -40,69 +40,9 @@ pub fn process_private_bytes() -> Option<u64> {
     None
 }
 
-/// Encrypt `data` for the current Windows user with DPAPI
-/// (`CryptProtectData`, no UI): saved passwords on disk. `None` when the
-/// call fails.
+/// Encryption for the current Windows user: saved passwords on disk.
 #[cfg(windows)]
-pub fn protect_data(data: &[u8]) -> Option<Vec<u8>> {
-    dpapi(data, true)
-}
-
-/// Decrypt a [`protect_data`] blob (`CryptUnprotectData`); `None` for
-/// damaged blobs or ones of another user.
-#[cfg(windows)]
-pub fn unprotect_data(blob: &[u8]) -> Option<Vec<u8>> {
-    dpapi(blob, false)
-}
-
-#[cfg(windows)]
-fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Cryptography::{
-        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-    };
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(data.len()).ok()?,
-        pbData: data.as_ptr().cast_mut(),
-    };
-    let mut output = CRYPT_INTEGER_BLOB {
-        cbData: 0,
-        pbData: std::ptr::null_mut(),
-    };
-    // SAFETY: `input` points at `data`, which outlives the call and is only
-    // read; every optional pointer is null; on success the API allocates
-    // `output.pbData` (`cbData` bytes) with LocalAlloc, copied out here and
-    // released with `LocalFree` exactly once.
-    unsafe {
-        let ok = if protect {
-            CryptProtectData(
-                &input,
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        } else {
-            CryptUnprotectData(
-                &input,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        };
-        if ok == 0 || output.pbData.is_null() {
-            return None;
-        }
-        let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-        LocalFree(output.pbData.cast());
-        Some(bytes)
-    }
-}
+pub use lumen_import::dpapi::{protect as protect_data, unprotect as unprotect_data};
 
 /// Without DPAPI nothing is written: passwords stay in memory.
 #[cfg(not(windows))]
@@ -1168,8 +1108,184 @@ pub fn set_inner_size(window: &Window, w: u32, h: u32) {
     let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
 }
 
+/// The clipboard, open; closed when dropped.
+#[cfg(windows)]
+struct OpenClipboard {
+    /// Owns what is put there: Windows wants a window for that.
+    window: windows_sys::Win32::Foundation::HWND,
+}
+
+#[cfg(windows)]
+impl OpenClipboard {
+    fn new() -> Option<OpenClipboard> {
+        use windows_sys::Win32::System::DataExchange::OpenClipboard as open;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE,
+        };
+        use windows_sys::w;
+        // SAFETY: a window without a place on the screen, of a class of
+        // Windows' own, used on this thread only.
+        unsafe {
+            let none = std::ptr::null_mut();
+            let window = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!(""),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                none,
+                none,
+                none,
+            );
+            if window.is_null() {
+                return None;
+            }
+            // Another program has it for a moment now and then.
+            for _ in 0..10 {
+                if open(window) != 0 {
+                    return Some(OpenClipboard { window });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            DestroyWindow(window);
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OpenClipboard {
+    fn drop(&mut self) {
+        // SAFETY: opened and made in `new`, on this thread.
+        unsafe {
+            windows_sys::Win32::System::DataExchange::CloseClipboard();
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.window);
+        }
+    }
+}
+
+/// `CF_UNICODETEXT`: UTF-16 with a zero at the end.
+#[cfg(windows)]
+const UNICODE_TEXT: u32 = 13;
+
+/// Put `text` on the clipboard.
+#[cfg(windows)]
+pub fn set_clipboard_text(text: &str) -> bool {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
+    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let Some(_open) = OpenClipboard::new() else {
+        return false;
+    };
+    // SAFETY: the block is as long as `units`; Windows owns it once
+    // `SetClipboardData` took it, otherwise it is freed here.
+    unsafe {
+        let block = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2);
+        if block.is_null() {
+            return false;
+        }
+        let to = GlobalLock(block).cast::<u16>();
+        if !to.is_null() {
+            std::ptr::copy_nonoverlapping(units.as_ptr(), to, units.len());
+            GlobalUnlock(block);
+            EmptyClipboard();
+            if !SetClipboardData(UNICODE_TEXT, block).is_null() {
+                return true;
+            }
+        }
+        GlobalFree(block);
+    }
+    false
+}
+
+/// The clipboard's text, exactly.
+#[cfg(windows)]
+pub fn clipboard_text() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::GetClipboardData;
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    let _open = OpenClipboard::new()?;
+    // SAFETY: the block belongs to the clipboard, which stays open and
+    // unchanged; only its own length is read, up to the zero.
+    unsafe {
+        let block = GetClipboardData(UNICODE_TEXT);
+        if block.is_null() {
+            return None;
+        }
+        let from = GlobalLock(block).cast::<u16>();
+        if from.is_null() {
+            return None;
+        }
+        let units = std::slice::from_raw_parts(from, GlobalSize(block) / 2);
+        let end = units.iter().position(|u| *u == 0).unwrap_or(units.len());
+        let text = String::from_utf16_lossy(&units[..end]);
+        GlobalUnlock(block);
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+/// Set a text value under `HKEY_CURRENT_USER`, making its key.
+#[cfg(windows)]
+pub fn set_user_registry_text(key: &str, name: &str, value: &str) -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name, value) = (wide(key), wide(name), wide(value));
+    // SAFETY: terminated strings; the length counts the value's bytes.
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            REG_SZ,
+            value.as_ptr().cast(),
+            (value.len() * 2) as u32,
+        ) == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// On a clipboard of its own, not the user's: each window station has
+    /// one, and this runs in a process that moves to a new station.
+    #[test]
+    #[cfg(windows)]
+    fn text_goes_through_the_clipboard() {
+        use windows_sys::Win32::System::StationsAndDesktops::{
+            CreateDesktopW, CreateWindowStationW, SetProcessWindowStation, SetThreadDesktop,
+        };
+        const NAME: &str = "sys::tests::text_goes_through_the_clipboard";
+        const INSIDE: &str = "LUMEN_TEST_STATION";
+        if std::env::var_os(INSIDE).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env(INSIDE, "1")
+                .status();
+            assert!(status.unwrap().success());
+            return;
+        }
+        // SAFETY: a new station and desktop, for this process only.
+        unsafe {
+            const ALL: u32 = 0x1000_0000; // GENERIC_ALL
+            let null = std::ptr::null;
+            let station = CreateWindowStationW(null(), 0, ALL, null());
+            assert!(!station.is_null() && SetProcessWindowStation(station) != 0);
+            let name = windows_sys::w!("test");
+            let desktop = CreateDesktopW(name, null(), null(), 0, ALL, null());
+            assert!(!desktop.is_null() && SetThreadDesktop(desktop) != 0);
+        }
+        assert_eq!(super::clipboard_text(), None);
+        for text in ["a\r\nb\n\n", " \u{1F600} ä", "x"] {
+            assert!(super::set_clipboard_text(text));
+            assert_eq!(super::clipboard_text().as_deref(), Some(text));
+        }
+    }
+
     #[test]
     #[cfg(windows)]
     fn private_bytes_are_plausible() {

@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 lumen-common.workspace = true
+lumen-sandbox.workspace = true
 fontdb.workspace = true
 harfrust.workspace = true
 skrifa.workspace = true
