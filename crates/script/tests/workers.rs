@@ -677,7 +677,7 @@ fn worker_errors_reach_the_worker_object_then_the_window() {
         [
             &both("Uncaught TypeError: boom,https://example.com/throw(1).js,2,,true,true"),
             &both("Uncaught TypeError: boom,https://example.com/throw(1).js,2,,true,true"),
-            &both("Uncaught [object Object],,0,,true,true"),
+            &both("Uncaught [object Object],https://example.com/object.js,1,,true,true"),
             "worker,Event,,,,,true,true",
             "worker,Event,,,,,true,true",
             "Uncaught RangeError: r RangeError",

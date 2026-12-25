@@ -27,7 +27,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use lumen_common::Url;
 use lumen_common::media::{AudioNotify, RENDER_QUANTUM, WorkletBridge, WorkletQuantum};
-use rquickjs::{Array, ArrayBuffer, Ctx, FromJs, Function, Module, Object, Result, Value};
+use rquickjs::{Array, ArrayBuffer, Ctx, Function, Module, Object, Result, Value};
 
 use crate::hub::Parcel;
 use crate::shared::Shared;
@@ -186,7 +186,7 @@ pub(crate) fn command<'js>(
                     let message = match e {
                         rquickjs::Error::Exception => {
                             let thrown = ctx.catch();
-                            let text = describe(ctx, &thrown);
+                            let text = crate::muted::describe(&thrown);
                             i.get::<_, Function>("reportValue")?
                                 .call::<_, ()>((thrown,))?;
                             text
@@ -240,19 +240,6 @@ pub(crate) fn command<'js>(
         }
     }
     Ok(())
-}
-
-fn describe<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> String {
-    if let Some(e) = v.as_exception() {
-        return format!(
-            "{}: {}",
-            e.get::<_, String>("name")
-                .unwrap_or_else(|_| "Error".to_owned()),
-            e.message().unwrap_or_default()
-        );
-    }
-    rquickjs::Coerced::<String>::from_js(ctx, v.clone())
-        .map_or_else(|_| "exception".to_owned(), |c| c.0)
 }
 
 /// Drain every bridge's queued quanta; `true` when there is work for

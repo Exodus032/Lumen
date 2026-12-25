@@ -6039,8 +6039,6 @@ I.compileHandler = (t, elId, type, src) => {
   const params = t === G && type === 'error' ? 'event, source, lineno, colno, error' : 'event';
   try {
     if (!N.cspHandler(src)) return null;
-    // (It may run while the page loads, and name what was parsed since.)
-    if (I.document.readyState !== 'complete') I.syncNamedElements();
     N.evalPass();
     const make = (I.trustedFunction || I.NativeFunction)('document', 'form', 'element', `with (document) { with (form || {}) { with (element) { return function on${type}(${params}) {\n${src}\n}; } } }`);
     return make.call(t, I.document, form, el);
@@ -7582,6 +7580,10 @@ const UA = N.userAgent();
     __proto__: null,
     get(t, k, r) { return (has(t, k) ? undefined : named(k)) ?? get(t, k, r); },
     has(t, k) { return has(t, k) || named(k) !== undefined; },
+    getOwnPropertyDescriptor(t, k) {
+      const value = has(t, k) ? undefined : named(k);
+      return value === undefined ? gopd(t, k) : { value, writable: true, enumerable: false, configurable: true };
+    },
     defineProperty: no, deleteProperty: no, preventExtensions: no,
     setPrototypeOf(t, v) { return v === EventTarget.prototype; },
   };
@@ -10098,7 +10100,6 @@ function docBlock(s) {
 }
 function docFinish() {
   N.docFinish(1);
-  if (I.syncNamedElements) I.syncNamedElements();
   I.dispatchTrusted(0, 'readystatechange', false, false, 'plain');
   I.dispatchTrusted(0, 'DOMContentLoaded', true, false, 'plain');
   N.docFinish(2);
@@ -12487,7 +12488,7 @@ const textRuns = el => {
       if (!text) continue;
       space = text.endsWith(' ');
       font ??= ['font-style', 'font-weight', 'font-size', 'font-family'].map(p => N.cs(e[ID], null, p)).join(' ');
-      const m = I.CV.measure(font, text, 0, 0), spacing = cssPx(e, 'letter-spacing');
+      const m = I.CV.measure(font, text, 0, 0, 0), spacing = cssPx(e, 'letter-spacing');
       const width = m[0] + spacing * text.length;
       runs.push({ el: e, text, font, spacing, x, y, width, ascent: m[5], descent: m[6] });
       x += width;
@@ -12504,7 +12505,7 @@ const textRuns = el => {
   return el === root ? runs : runs.filter(r => { for (let e = r.el; e; e = svgParent(e)) if (e === el) return true; return false; });
 };
 // Width of the first `n` characters of a run.
-const advance = (run, n) => n ? I.CV.measure(run.font, run.text.slice(0, n), 0, 0)[0] + run.spacing * n : 0;
+const advance = (run, n) => n ? I.CV.measure(run.font, run.text.slice(0, n), 0, 0, 0)[0] + run.spacing * n : 0;
 const inheritedAttr = (el, name) => { for (let e = el; e; e = svgParent(e)) { const v = N.getAttr(e[ID], name); if (v) return v; } return null; };
 const runBox = r => [r.x, r.y - r.ascent, r.width, r.ascent + r.descent];
 const NOT_RENDERED = new Set(['defs', 'symbol', 'clipPath', 'mask', 'marker', 'pattern', 'linearGradient', 'radialGradient', 'filter', 'title', 'desc', 'metadata', 'style', 'script', 'stop']);
@@ -15010,7 +15011,7 @@ function registerProcessor(name, ctor) {
   }
   processors.set(name, { ctor, params });
 }
-const errorText = e => (e && typeof e === 'object' && 'message' in e) ? `${e.name || 'Error'}: ${e.message}` : String(e);
+const errorText = e => W.errorInfo(e)[0] ?? String(e);
 const EMPTY = new ArrayBuffer(0);
 // One processor call: `buf` holds the input channel counts, the count of
 // outputs without `outputChannelCount`, the inputs' samples and each

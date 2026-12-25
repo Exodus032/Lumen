@@ -250,7 +250,7 @@ function abort(nav, error) {
   if (ongoing === nav) ongoing = null;
   if (nav.event[EV].dispatching) nav.event.preventDefault();
   nav.controller.abort(error);
-  const message = error instanceof G.DOMException ? '' : error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  const message = error instanceof G.DOMException ? '' : N.errorInfo(error)[0] ?? String(error);
   dispatch(navigation, trusted(new I.ErrorEvent('navigateerror', { error, message: `Uncaught ${message}`, filename: N.docUrl() })));
   settle(nav.api, error);
   if (nav.transition) { const { committed, finished } = nav.transition[KEY].settle; committed.reject(error); finished.reject(error); if (transition === nav.transition) transition = null; }
