@@ -68,6 +68,9 @@ pub enum Command {
         w: u32,
         h: u32,
     },
+    /// `scale F`: as if the window moved to a display with this scaling (1.25
+    /// = 125 %); a `resize` after it is in the new logical px.
+    Scale(f64),
     /// `resize-drag W0 H0 W1 H1 STEPS INTERVAL_MS`: resize along a linear
     /// ramp, one step every `INTERVAL_MS` like an interactive drag, and
     /// print per-step latency (size change → presented frame) on stderr.
@@ -124,6 +127,11 @@ pub enum Command {
     /// `suggest-delete <N>`: Shift+Delete on row `N` (an autocomplete
     /// entry) of the open autofill list.
     SuggestDelete(usize),
+    /// `address save|edit|no|never|dismiss`: answer the active tab's "Save
+    /// address?" bubble (announced as `lumen-address-bubble: …`).
+    Address(crate::address_bubble::AddressAnswer),
+    /// `address-field <token> <text>`: retype a field of its form.
+    AddressField(String, String),
     /// `password save|never|dismiss`: answer the active tab's "Save
     /// password?" bubble (announced as `lumen-password-bubble: …`).
     Password(crate::autofill::BubbleAnswer),
@@ -197,6 +205,13 @@ pub fn parse(line: &str) -> Result<Command, String> {
                 w: uint(w, "resize")?,
                 h: uint(h, "resize")?,
             })
+        }
+        "scale" => {
+            let scale = one(rest, "scale")?;
+            if !(0.5..=4.0).contains(&scale) {
+                return Err(format!("scale: '{scale}' is not between 0.5 and 4"));
+            }
+            Ok(Command::Scale(f64::from(scale)))
         }
         "resize-drag" => {
             let mut it = rest.split_whitespace();
@@ -302,6 +317,28 @@ pub fn parse(line: &str) -> Result<Command, String> {
             .parse()
             .map(Command::SuggestDelete)
             .map_err(|_| "suggest-delete needs a row index".to_owned()),
+        "address" => {
+            use crate::address_bubble::AddressAnswer;
+            Ok(Command::Address(match rest.trim() {
+                "save" => AddressAnswer::Save,
+                "edit" => AddressAnswer::Edit,
+                "no" => AddressAnswer::No,
+                "never" => AddressAnswer::Never,
+                "dismiss" => AddressAnswer::Dismiss,
+                other => {
+                    return Err(format!(
+                        "address needs save|edit|no|never|dismiss, not '{other}'"
+                    ));
+                }
+            }))
+        }
+        "address-field" => {
+            let (token, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            if token.is_empty() {
+                return Err("address-field needs a field and its text".to_owned());
+            }
+            Ok(Command::AddressField(token.to_owned(), text.to_owned()))
+        }
         "password-username" => Ok(Command::PasswordUsername(raw.to_owned())),
         "password-reveal" => Ok(Command::PasswordReveal),
         "password" => {
@@ -605,6 +642,8 @@ mod tests {
 
     #[test]
     fn rejects_bad_resize_lines() {
+        assert_eq!(parse("scale 1.25"), Ok(Command::Scale(1.25)));
+        assert!(parse("scale 0").is_err());
         assert!(parse("resize 0 800").is_err());
         assert!(parse("resize 1600").is_err());
         assert!(parse("resize 16.5 900").is_err());
@@ -672,6 +711,16 @@ mod tests {
             assert_eq!(parse(line), Ok(Command::Password(answer)), "{line}");
         }
         assert!(parse("password update").is_err());
+        use crate::address_bubble::AddressAnswer;
+        assert_eq!(
+            parse("address never"),
+            Ok(Command::Address(AddressAnswer::Never))
+        );
+        assert!(parse("address maybe").is_err());
+        assert_eq!(
+            parse("address-field postal-code E1 6AN"),
+            Ok(Command::AddressField("postal-code".into(), "E1 6AN".into()))
+        );
         assert_eq!(
             parse("password-username bob@x.test"),
             Ok(Command::PasswordUsername("bob@x.test".into()))

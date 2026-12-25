@@ -1,0 +1,141 @@
+keySystem org.w3.clearkey false
+same false
+MediaKeySystemAccess 0 Object keySystem[g] createMediaKeys()0 getConfiguration()0 constructor()0 Symbol(Symbol.toStringTag)
+ new Failed to construct 'MediaKeySystemAccess': Illegal constructor
+ new x Failed to construct 'MediaKeySystemAccess': Illegal constructor
+ new x {} Failed to construct 'MediaKeySystemAccess': Illegal constructor
+MediaKeys 0 Object createSession()0 setServerCertificate()1 constructor()0 getStatusForPolicy()0 Symbol(Symbol.toStringTag)
+ new Failed to construct 'MediaKeys': Illegal constructor
+ new x Failed to construct 'MediaKeys': Illegal constructor
+ new x {} Failed to construct 'MediaKeys': Illegal constructor
+MediaKeySession 0 EventTarget sessionId[g] expiration[g] closed[g] keyStatuses[g] onkeystatuseschange[gs] onmessage[gs] close()0 generateRequest()2 load()1 remove()0 update()1 constructor()0 Symbol(Symbol.toStringTag)
+ new Failed to construct 'MediaKeySession': Illegal constructor
+ new x Failed to construct 'MediaKeySession': Illegal constructor
+ new x {} Failed to construct 'MediaKeySession': Illegal constructor
+MediaKeyStatusMap 0 Object size[g] get()1 has()1 entries()0 forEach()1 keys()0 values()0 constructor()0 Symbol(Symbol.toStringTag),Symbol(Symbol.iterator)
+ new Failed to construct 'MediaKeyStatusMap': Illegal constructor
+ new x Failed to construct 'MediaKeyStatusMap': Illegal constructor
+ new x {} Failed to construct 'MediaKeyStatusMap': Illegal constructor
+MediaKeyMessageEvent 2 Event messageType[g] message[g] constructor()2 Symbol(Symbol.toStringTag)
+ new Failed to construct 'MediaKeyMessageEvent': 2 arguments required, but only 0 present.
+ new x Failed to construct 'MediaKeyMessageEvent': 2 arguments required, but only 1 present.
+ new x {} Failed to construct 'MediaKeyMessageEvent': Failed to read the 'message' property from 'MediaKeyMessageEventInit': Required member is undefined.
+MediaEncryptedEvent 1 Event initDataType[g] initData[g] constructor()1 Symbol(Symbol.toStringTag)
+ new Failed to construct 'MediaEncryptedEvent': 1 argument required, but only 0 present.
+ new x ok
+ new x {} ok
+nav length 2 1
+cert => false
+certEmpty => E TypeError Failed to execute 'setServerCertificate' on 'MediaKeys': The serverCertificate parameter is empty.
+certNone => E TypeError Failed to execute 'setServerCertificate' on 'MediaKeys': 1 argument required, but only 0 present.
+certBad => E TypeError Failed to execute 'setServerCertificate' on 'MediaKeys': parameter 1 is not of type 'ArrayBuffer'.
+policy => usable
+policy2.3 => usable
+policyEmpty => usable
+policyNone => usable
+policyBad => E TypeError Failed to execute 'getStatusForPolicy' on 'MediaKeys': Invalid HDCP version
+policyEmptyStr => usable
+createSession foo => E TypeError Failed to execute 'createSession' on 'MediaKeys': The provided value 'foo' is not a valid enum value of type MediaKeySessionType.
+createSession pers => E NotSupportedError Failed to execute 'createSession' on 'MediaKeys': Unsupported session type.
+new "" NaN 0 true true
+update before => E InvalidStateError Failed to execute 'update' on 'MediaKeySession': The session is not callable.
+remove before => E InvalidStateError Failed to execute 'remove' on 'MediaKeySession': The session is not callable.
+close before => E InvalidStateError Failed to execute 'close' on 'MediaKeySession': The session is not callable.
+gen after close => undefined
+  event message MediaKeyMessageEvent true false false license-request {"kids":["LwVHf8JLtPrv2GUXFW2v_A"],"type":"temporary"} n=0
+  closed closed-by-application n=0
+close after close => undefined
+gen none => E TypeError Failed to execute 'generateRequest' on 'MediaKeySession': 2 arguments required, but only 0 present.
+gen empty type => E TypeError Failed to execute 'generateRequest' on 'MediaKeySession': The initDataType parameter is empty.
+gen empty data => E TypeError Failed to execute 'generateRequest' on 'MediaKeySession': The initData parameter is empty.
+gen bad type => E NotSupportedError Failed to execute 'generateRequest' on 'MediaKeySession': The initialization data type 'foo' is not supported.
+  event keystatuseschange Event true false false   n=0
+gen keyids bad => E TypeError Failed to execute 'generateRequest' on 'MediaKeySession': Not valid JSON: x
+gen keyids nokids => E TypeError Failed to execute 'generateRequest' on 'MediaKeySession': Missing 'kids' parameter or not a list
+gen keyids empty => undefined
+  event message MediaKeyMessageEvent true false false license-request {"kids":[],"type":"temporary"} n=0
+gen keyids num => E TypeError Failed to execute 'generateRequest' on 'MediaKeySession': 'kids'[0] is not string.
+gen keyids b64 => E TypeError Failed to execute 'generateRequest' on 'MediaKeySession': 'kids'[0] is not valid base64url encoded. Value: AQI=
+gen keyids short => undefined
+  event message MediaKeyMessageEvent true false false license-request {"kids":["AQI"],"type":"temporary"} n=0
+gen keyids nonascii => E TypeError Failed to execute 'generateRequest' on 'MediaKeySession': Non ASCII: {\"kids\":[\"AQI\"],\"\u00C3\u00A9\":1}
+gen webm => undefined
+  event message MediaKeyMessageEvent true false false license-request {"kids":["MDEyMzQ1Njc4OQ"],"type":"temporary"} n=0
+gen webm long => E TypeError Failed to execute 'generateRequest' on 'MediaKeySession': Initialization data for WebM is too long.
+gen cenc => undefined
+  event message MediaKeyMessageEvent true false false license-request {"kids":["AAECAwQFBgcICQoLDA0ODw","EBESExQVFhcYGRobHB0eHw"],"type":"temporary"} n=0
+gen cenc v0 => E NotSupportedError Failed to execute 'generateRequest' on 'MediaKeySession': No supported PSSH box found.
+gen cenc nokids => E NotSupportedError Failed to execute 'generateRequest' on 'MediaKeySession': No supported PSSH box found.
+gen cenc other => E NotSupportedError Failed to execute 'generateRequest' on 'MediaKeySession': No supported PSSH box found.
+gen cenc two => undefined
+  event message MediaKeyMessageEvent true false false license-request {"kids":["EBESExQVFhcYGRobHB0eHw"],"type":"temporary"} n=0
+gen cenc junk => E TypeError Failed to execute 'generateRequest' on 'MediaKeySession': Initialization data for CENC is incorrect.
+sid sync ""
+gen => undefined
+sid ID 16
+gen twice => E InvalidStateError Failed to execute 'generateRequest' on 'MediaKeySession': The session is already initialized.
+update none => E TypeError Failed to execute 'update' on 'MediaKeySession': 1 argument required, but only 0 present.
+update empty => E TypeError Failed to execute 'update' on 'MediaKeySession': The response parameter is empty.
+  event message MediaKeyMessageEvent true false false license-request {"kids":["LwVHf8JLtPrv2GUXFW2v_A"],"type":"temporary"} n=0
+update junk => E TypeError Failed to execute 'update' on 'MediaKeySession': Invalid response.
+update nokeys => E TypeError Failed to execute 'update' on 'MediaKeySession': Invalid response.
+update emptykeys => E TypeError Failed to execute 'update' on 'MediaKeySession': Invalid response.
+update nokty => E TypeError Failed to execute 'update' on 'MediaKeySession': Invalid response.
+update badk => E TypeError Failed to execute 'update' on 'MediaKeySession': Invalid response.
+update shortk => E TypeError Failed to execute 'update' on 'MediaKeySession': Invalid key length.
+update nok => E TypeError Failed to execute 'update' on 'MediaKeySession': Invalid response.
+update rsa => E TypeError Failed to execute 'update' on 'MediaKeySession': Invalid response.
+update type foo => E TypeError Failed to execute 'update' on 'MediaKeySession': Invalid response.
+update type pers => undefined
+  event keystatuseschange Event true false false   n=1
+update alg => undefined
+  event keystatuseschange Event true false false   n=1
+update ok => undefined
+map 1 ArrayBuffer16usable 1 usable true  false
+forEach usable ArrayBuffer true
+Failed to execute 'get' on 'MediaKeyStatusMap': 1 argument required, but only 0 present.
+Failed to execute 'get' on 'MediaKeyStatusMap': parameter 1 is not of type 'ArrayBuffer'.
+  event keystatuseschange Event true false false   n=1
+update same again => undefined
+  event keystatuseschange Event true false false   n=1
+update second => undefined
+order 0.1.2.3.4.5.6.7.8.9.10.11.12.13.14.15 | 1.2 | 47.5.71.127.194.75.180.250.239.216.101.23.21.109.175.252
+load => E InvalidStateError Failed to execute 'load' on 'MediaKeySession': The session is already initialized.
+load new => E TypeError Failed to execute 'load' on 'MediaKeySession': The session type is not persistent.
+load empty => E TypeError Failed to execute 'load' on 'MediaKeySession': The sessionId parameter is empty.
+expiration NaN
+  event keystatuseschange Event true false false   n=3
+  event message MediaKeyMessageEvent true false false license-request {"kids":["YWI"],"type":"temporary"} n=0
+after remove call 1
+  event keystatuseschange Event true false false   n=1
+remove => undefined
+removed 1 released ID
+  event keystatuseschange Event true false false   n=1
+update after remove => undefined
+  event keystatuseschange Event true false false   n=1
+  closed closed-by-application n=0
+close => undefined
+close2 => undefined
+close3 => undefined
+after ID 0 NaN closed-by-application
+update closed => E InvalidStateError Failed to execute 'update' on 'MediaKeySession': The session is already closed.
+remove closed => E InvalidStateError Failed to execute 'remove' on 'MediaKeySession': The session is already closed.
+gen closed => E InvalidStateError Failed to execute 'generateRequest' on 'MediaKeySession': The session is already closed.
+mediaKeys 
+set none => E TypeError Failed to execute 'setMediaKeys' on 'HTMLMediaElement': 1 argument required, but only 0 present.
+set 5 => E TypeError Failed to execute 'setMediaKeys' on 'HTMLMediaElement': parameter 1 is not of type 'MediaKeys'.
+set null => undefined
+sync 
+  event keystatuseschange Event true false false   n=0
+set a => undefined
+set b => E InvalidStateError Failed to execute 'setMediaKeys' on 'HTMLMediaElement': Another request is in progress.
+true
+second element => E QuotaExceededError(quota) The MediaKeys object is already in use by another media element.
+swap => undefined
+second now => undefined
+unset => undefined
+
+capture => E NotSupportedError Failed to execute 'captureStream' on 'HTMLMediaElement': Stream capture not supported with EME
+on true,false,false true,false,false false
+cap {"powerEfficient":false,"smooth":true,"supported":true,"keySystemAccess":{"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/mp4; codecs=\"avc1.42E01E\"","encryptionScheme":null,"robustness":""}]}}
+cap foo => {"powerEfficient":false,"smooth":false,"supported":false,"keySystemAccess":null}

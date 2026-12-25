@@ -123,6 +123,7 @@ mod csp;
 mod css;
 mod css_defaults;
 mod docwrite;
+mod eme;
 mod fnsource;
 mod forms;
 mod hub;

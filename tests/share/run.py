@@ -210,7 +210,7 @@ def scenario(lumen, shot):
     say("key Ctrl+Tab")
     lumen.until("document.title", "Share")
     lumen.until(seen, [0, 0, 4])
-    lumen.eval("(v.srcObject = null, stream.getTracks().forEach(t => t.stop()), 0)")
+    lumen.eval("(v.srcObject = null, setTimeout(() => stream.getTracks().forEach(t => t.stop()), 100), 0)")
     assert hear("lumen-share: off") == "browser Blue"
     print("share: all fine")
 

@@ -1,0 +1,250 @@
+//! What the browser's own menus offer (Chrome's app, tab, omnibox and site
+//! information menus), as entries for [`crate::context_menu`].
+
+use lumen_common::Url;
+use lumen_common::msg::TabId;
+use lumen_common::permissions::{PermissionName, Setting};
+
+use crate::context_menu::{MenuAction, MenuEntry, TabAction};
+use crate::keys::{Action, FindKey};
+use crate::zoom::ZoomStep;
+
+fn run(label: &str, shortcut: Option<&'static str>, action: Action) -> MenuEntry {
+    MenuEntry::item(label, shortcut, MenuAction::Run(action))
+}
+
+/// The toolbar's menu; `web`: the active page can be saved, `closed`: a tab
+/// can be opened again.
+pub fn app(web: bool, closed: bool) -> Vec<MenuEntry> {
+    vec![
+        run("New tab", Some("Ctrl+T"), Action::NewTab),
+        run("New window", Some("Ctrl+N"), Action::NewWindow),
+        run(
+            "New Incognito window",
+            Some("Ctrl+Shift+N"),
+            Action::NewIncognitoWindow,
+        ),
+        run("Reopen closed tab", Some("Ctrl+Shift+T"), Action::ReopenTab).enabled(closed),
+        MenuEntry::Separator,
+        run("History", Some("Ctrl+H"), Action::History),
+        run("Downloads", Some("Ctrl+J"), Action::Downloads),
+        run("Bookmarks", Some("Ctrl+Shift+O"), Action::BookmarkManager),
+        MenuEntry::Separator,
+        run("Zoom in", Some("Ctrl++"), Action::Zoom(ZoomStep::In)),
+        run("Zoom out", Some("Ctrl+-"), Action::Zoom(ZoomStep::Out)),
+        run("Full screen", Some("F11"), Action::Fullscreen),
+        MenuEntry::Separator,
+        run("Find\u{2026}", Some("Ctrl+F"), Action::Find(FindKey::Open)),
+        run("Print\u{2026}", Some("Ctrl+P"), Action::Print),
+        run("Save page as\u{2026}", Some("Ctrl+S"), Action::SavePage).enabled(web),
+        MenuEntry::Separator,
+        run(
+            "Clear browsing data\u{2026}",
+            Some("Ctrl+Shift+Del"),
+            Action::ClearBrowsingData,
+        ),
+        MenuEntry::item("Settings", None, MenuAction::OpenSettings),
+    ]
+}
+
+/// The menu of tab `idx` (called `tab`) of `count`.
+pub fn tab(tab: TabId, idx: usize, count: usize, closed: bool) -> Vec<MenuEntry> {
+    let item =
+        |label, shortcut, action| MenuEntry::item(label, shortcut, MenuAction::Tab(tab, action));
+    vec![
+        item("New tab to the right", None, TabAction::NewRight),
+        MenuEntry::Separator,
+        item("Reload", Some("Ctrl+R"), TabAction::Reload),
+        item("Duplicate", None, TabAction::Duplicate),
+        MenuEntry::Separator,
+        item("Close", Some("Ctrl+W"), TabAction::Close),
+        item("Close other tabs", None, TabAction::CloseOthers).enabled(count > 1),
+        item("Close tabs to the right", None, TabAction::CloseRight).enabled(idx + 1 < count),
+        MenuEntry::Separator,
+        run("Reopen closed tab", Some("Ctrl+Shift+T"), Action::ReopenTab).enabled(closed),
+    ]
+}
+
+/// The menu of the address field.
+pub fn omnibox(selected: bool) -> Vec<MenuEntry> {
+    let item = |label, shortcut, c| MenuEntry::item(label, Some(shortcut), MenuAction::Omnibox(c));
+    vec![
+        item("Cut", "Ctrl+X", 'x').enabled(selected),
+        item("Copy", "Ctrl+C", 'c').enabled(selected),
+        item("Paste", "Ctrl+V", 'v'),
+        MenuEntry::Separator,
+        item("Select all", "Ctrl+A", 'a'),
+    ]
+}
+
+/// How a page reached the browser, as the icon and first line of its site
+/// information say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Connection {
+    Secure,
+    NotSecure,
+    /// A file of this computer.
+    File,
+    /// One of the browser's own pages.
+    Browser,
+}
+
+impl Connection {
+    pub fn of(url: &Url) -> Connection {
+        match url.scheme() {
+            "https" => Connection::Secure,
+            "file" => Connection::File,
+            "about" => Connection::Browser,
+            // (Never leaves this computer.)
+            "http" if is_loopback(url) => Connection::File,
+            "view-source" => {
+                Url::parse(url.path()).map_or(Connection::NotSecure, |u| Connection::of(&u))
+            }
+            _ => Connection::NotSecure,
+        }
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Connection::Secure => "Connection is secure",
+            Connection::NotSecure => "Connection is not secure",
+            Connection::File => "On this computer",
+            Connection::Browser => "A page of Lumen",
+        }
+    }
+}
+
+fn is_loopback(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let ip = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+    host == "localhost" || host.ends_with(".localhost") || ip.is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Site information for the page at `url`, whose `origin` got `decisions`.
+pub fn site(
+    url: &Url,
+    origin: Option<&str>,
+    decisions: &[(PermissionName, Setting)],
+) -> Vec<MenuEntry> {
+    let connection = Connection::of(url);
+    let title = url.host_str().unwrap_or(match connection {
+        Connection::Browser => "Lumen",
+        Connection::File => "Local file",
+        _ => "This page",
+    });
+    let mut entries = vec![
+        MenuEntry::Note {
+            text: title.to_owned(),
+            strong: true,
+        },
+        MenuEntry::Note {
+            text: connection.text().to_owned(),
+            strong: false,
+        },
+    ];
+    if connection == Connection::NotSecure {
+        entries.push(MenuEntry::Note {
+            text: "Do not enter passwords or cards here".to_owned(),
+            strong: false,
+        });
+    }
+    let Some(origin) = origin else {
+        return entries;
+    };
+    entries.push(MenuEntry::Separator);
+    for &(name, setting) in decisions {
+        // (One click turns it round; "ask" is what Reset gives back.)
+        let (now, next) = match setting {
+            Setting::Allow => ("Allowed", Setting::Block),
+            _ => ("Blocked", Setting::Allow),
+        };
+        entries.push(MenuEntry::item(
+            name.label(),
+            Some(now),
+            MenuAction::Permission {
+                origin: origin.to_owned(),
+                name,
+                setting: next,
+            },
+        ));
+    }
+    if !decisions.is_empty() {
+        entries.push(MenuEntry::item(
+            "Reset permissions",
+            None,
+            MenuAction::ResetPermissions(origin.to_owned()),
+        ));
+        entries.push(MenuEntry::Separator);
+    }
+    entries.push(MenuEntry::item(
+        "Site settings",
+        None,
+        MenuAction::SiteSettings,
+    ));
+    entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels(entries: &[MenuEntry]) -> Vec<&str> {
+        entries.iter().filter_map(MenuEntry::label).collect()
+    }
+
+    fn enabled(entries: &[MenuEntry], label: &str) -> bool {
+        let entry = entries.iter().find(|e| e.label() == Some(label));
+        matches!(entry, Some(MenuEntry::Item { enabled: true, .. }))
+    }
+
+    #[test]
+    fn a_tab_offers_what_its_place_allows() {
+        let id = TabId(3);
+        let only = tab(id, 0, 1, false);
+        for label in [
+            "Close other tabs",
+            "Close tabs to the right",
+            "Reopen closed tab",
+        ] {
+            assert!(!enabled(&only, label), "{label}");
+        }
+        let last = tab(id, 4, 5, true);
+        assert!(enabled(&last, "Close other tabs") && enabled(&last, "Reopen closed tab"));
+        assert!(!enabled(&last, "Close tabs to the right"));
+    }
+
+    #[test]
+    fn site_information_names_the_connection_and_turns_permissions_round() {
+        let of = |s: &str| Connection::of(&Url::parse(s).unwrap());
+        assert_eq!(of("https://a.test/"), Connection::Secure);
+        assert_eq!(of("http://a.test/"), Connection::NotSecure);
+        assert_eq!(of("http://127.0.0.1:8000/"), Connection::File);
+        assert_eq!(of("about:settings"), Connection::Browser);
+        assert_eq!(of("view-source:https://a.test/"), Connection::Secure);
+        assert_eq!(of("data:text/html,x"), Connection::NotSecure);
+
+        let url = Url::parse("https://a.test/x").unwrap();
+        let entries = site(&url, Some("https://a.test"), &[]);
+        assert_eq!(
+            labels(&entries),
+            ["a.test", "Connection is secure", "Site settings"]
+        );
+        let decided = [(PermissionName::Camera, Setting::Allow)];
+        let entries = site(&url, Some("https://a.test"), &decided);
+        assert!(entries.iter().any(|e| matches!(
+            e,
+            MenuEntry::Item {
+                action: MenuAction::Permission {
+                    setting: Setting::Block,
+                    ..
+                },
+                shortcut: Some("Allowed"),
+                ..
+            }
+        )));
+        assert!(enabled(&entries, "Reset permissions"));
+        assert!(!enabled(&site(&url, None, &[]), "Site settings"));
+    }
+}

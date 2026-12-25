@@ -139,13 +139,14 @@ impl std::ops::BitOr for Sandbox {
 /// `self` for all but [`UNLOAD`]: a frame gets one when its parent document
 /// has it and the frame is same-origin with the parent or the `allow`
 /// attribute names its origin.
-const FEATURES: [&str; 7] = [
+const FEATURES: [&str; 8] = [
     "geolocation",
     "camera",
     "microphone",
     "clipboard-read",
     "speaker-selection",
     "display-capture",
+    "encrypted-media",
     UNLOAD,
 ];
 

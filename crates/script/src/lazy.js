@@ -4148,6 +4148,7 @@ const task = I.addTask;
 // Events are tasks: script that calls a member gets them after it returned.
 // What the player reports is one already (`onPlayerEvents`).
 let reporting = false;
+// (`type`: or what makes the event.)
 function fire(el, type) {
   const s = stateOf(el);
   s.events.push(type);
@@ -4156,7 +4157,11 @@ function fire(el, type) {
 function flush(el, s) {
   const outer = reporting;
   reporting = false;
-  for (const type of s.events.splice(0)) dispatch(el, new Event(type));
+  for (const type of s.events.splice(0)) {
+    const e = typeof type === 'function' ? type() : new Event(type);
+    e[I.EV].trusted = true;
+    dispatch(el, e);
+  }
   reporting = outer;
 }
 const has = (el, name) => N.getAttr(nid(el), name) !== null;
@@ -4181,6 +4186,10 @@ function stateOf(el) {
       preservesPitch: true, events: [], shown: false, playPromises: [], playing: false, select: null, startAt: 0,
       tick: 0, current: 0, error: null, vfc: [], vfcSeq: 1, vfcTimer: 0, presented: 0, deferred: false,
       stream: null, unwatch: null, captures: null, captured: null,
+      // The `MediaKeys`; `setMediaKeys()` is under way.
+      keys: null, attaching: false,
+      // Durations and a size known before the metadata.
+      durations: [], sized: false,
       // Playing a `<source>`; the last one considered; an explicit `load()`.
       listed: false, tried: null, force: false,
       // On screen (`undefined`: not known yet); observed; the player that knows.
@@ -4224,8 +4233,10 @@ function currentTimeOf(s) {
   if (s.seeking && s.seekingTo !== null) return s.seekingTo;
   return s.player ? M.time(s.player) : s.current;
 }
+// (Before the metadata nobody learns it.)
 function setDuration(el, s, d) {
   d = Number(d);
+  if (s.readyState < HAVE_METADATA) { s.durations.push(d); return; }
   if (d === s.duration || (isNaN(d) && isNaN(s.duration))) return;
   s.duration = d;
   fire(el, 'durationchange');
@@ -4275,6 +4286,7 @@ function setUp(el, s) {
   M.volume(s.player, s.volume, isMuted(el));
   if (s.sink) M.sink(s.player, s.sink);
   if (s.rate) M.rate(s.player, s.rate);
+  if (s.keys) I.eme.attach(s);
 }
 function stopVfc(s) {
   if (s.vfcTimer) { clearTimeout(s.vfcTimer); s.vfcTimer = 0; }
@@ -4284,6 +4296,7 @@ function discard(s) {
   s.select = null;
   stopTick(s);
   releasePlayer(s);
+  if (s.keys) I.eme.release(s);
   stopVfc(s);
   resting.delete(s.node);
   states.delete(s.node);
@@ -4361,6 +4374,7 @@ function endCaptures(s) {
 function captureStream(el) {
   I.loadChunk('mstream');
   const s = stateOf(el);
+  if (s.keys) throw domErr('NotSupportedError', "Failed to execute 'captureStream' on 'HTMLMediaElement': Stream capture not supported with EME");
   if (s.player && !s.stream && s.readyState >= HAVE_METADATA && !s.captured && !M.readable(s.player)) throw domErr('SecurityError', "Failed to execute 'captureStream' on 'HTMLMediaElement': Cannot capture from element with cross-origin data");
   const c = { stream: I.mstream.newStream([]), tracks: null };
   (s.captures || (s.captures = new Set())).add(c);
@@ -4468,6 +4482,8 @@ function startLoad(el, force) {
   s.error = null;
   s.shown = false;
   s.readyState = HAVE_NOTHING;
+  s.durations.length = 0;
+  s.sized = false;
   s.duration = NaN;
   s.videoWidth = 0;
   s.videoHeight = 0;
@@ -4561,6 +4577,9 @@ function setReady(el, s, r) {
   if (r === old) return;
   s.readyState = r;
   if (r >= HAVE_METADATA && old < HAVE_METADATA) {
+    for (const d of s.durations.splice(0)) setDuration(el, s, d);
+    if (s.sized) fire(el, 'resize');
+    s.sized = false;
     fire(el, 'loadedmetadata');
     const t = s.startAt;
     s.startAt = 0;
@@ -4651,7 +4670,8 @@ function onPlayerEvents(el, s, events) {
       s.videoWidth = e[1];
       s.videoHeight = e[2];
       if (s.player) M.attachElement(s.player, s.node);
-      fire(el, 'resize');
+      if (s.readyState < HAVE_METADATA) s.sized = true;
+      else fire(el, 'resize');
     } else if (tag === 'progress') fire(el, 'progress');
     else if (tag === 'loaded') { s.networkState = NET_IDLE; fire(el, 'suspend'); }
     else if (tag === 'seeked') {
@@ -4664,6 +4684,13 @@ function onPlayerEvents(el, s, events) {
       fire(el, 'timeupdate');
       fire(el, 'seeked');
       maybePlaying(el, s);
+    } else if (tag === 'encrypted') {
+      // (Script may not know another origin's media.)
+      const own = M.readable(player);
+      I.loadChunk('eme');
+      fire(el, () => I.eme.encrypted(own ? e[1] : '', own ? e[2] : null));
+    } else if (tag === 'locked') {
+      fire(el, 'waitingforkey');
     } else if (tag === 'ended') onEnded(el, s);
     else if (tag === 'error') {
       if (e[1] === 4 && s.readyState === HAVE_NOTHING) unplayable(el, s, 'MEDIA_ELEMENT_ERROR: Format error');
@@ -4687,8 +4714,11 @@ function play(el) {
   }
   if (s.ended) { s.ended = false; setCurrentTime(el, s, 0); fillCaptures(s); }
   if (!s.player && !s.ms && (s.deferred || s.networkState === NET_EMPTY)) startLoad(el, s.deferred);
-  if (s.select) s.select();
-  if (!s.player && !waitsForSource(s)) {
+  // (What was just set is selected after the script, and `loadstart` comes
+  // behind `play`.)
+  const selecting = s.select && !s.stream && (N.getAttr(s.node, 'src') !== null || sourcesOf(s).length > 0);
+  if (s.select && !selecting) s.select();
+  if (!selecting && !s.player && !waitsForSource(s)) {
     return Promise.reject(domErr('NotSupportedError', 'The element has no supported sources.'));
   }
   s.paused = false;
@@ -5324,6 +5354,12 @@ const mediaProto = p => {
     },
   });
 };
+// Encrypted Media Extensions: the `eme` chunk.
+if (G.isSecureContext) {
+  getters(HTMLMediaElement.prototype, { mediaKeys() { return stateOf(this).keys; } });
+  defineProps(HTMLMediaElement.prototype, { async setMediaKeys(mediaKeys) { I.loadChunk('eme'); return I.eme.setMediaKeys(this, stateOf(this), mediaKeys); } });
+}
+getters(HTMLMediaElement.prototype, Object.fromEntries(['encrypted', 'waitingforkey'].map(type => ['on' + type, [function () { return I.getHandler(this, type); }, function (f) { I.setHandler(this, type, f); }]])));
 const mediaInit = p => { Object.setPrototypeOf(p, HTMLMediaElement.prototype); };
 const videoInit = p => {
   mediaInit(p);
@@ -6623,14 +6659,17 @@ const decodingConfig = (args, what) => {
   if (cfg.type === undefined) throw new TypeError(`${what}${from}Required member is undefined.`);
   const type = String(cfg.type);
   if (!['file', 'media-source', 'webrtc'].includes(type)) throw new TypeError(`${what}${from}The provided value '${type}' is not a valid enum value of type MediaDecodingType.`);
+  const keySystem = cfg.keySystemConfiguration;
   if (!parts.length) throw new TypeError(what + 'The configuration dictionary has neither |video| nor |audio| specified and needs at least one of them.');
   for (const p of parts) {
     const [major, minor] = p.contentType.split(';')[0].trim().toLowerCase().split('/');
     if (!minor || major !== p.kind && major !== 'application' || p.kind === 'video' && !(p.framerate > 0)) throw new TypeError(`${what}The ${p.kind} configuration dictionary is not valid.`);
   }
-  return [type, parts];
+  let access;
+  if (keySystem !== undefined) { I.loadChunk('eme'); access = I.eme.capability(keySystem, [type, parts], what); }
+  return [type, parts, access];
 };
-const capabilityInfo = ([source, parts]) => {
+const capabilityInfo = ([source, parts, access]) => {
   I.loadChunk('media');
   // Each type names one codec of its kind, with its profile.
   const names = (kind, type) => {
@@ -6650,9 +6689,9 @@ const capabilityInfo = ([source, parts]) => {
     if (source === 'file') return I.M.canPlayType(p.contentType) !== '';
     return I.M.isTypeSupported(p.kind === 'video' ? `${p.contentType}; width=${p.width}; height=${p.height}; framerate=${p.framerate}` : p.contentType);
   };
-  const supported = parts.every(p => (source === 'webrtc' ? received(p.kind, p.contentType) : names(p.kind, p.contentType) && plays(p)));
-  const powerEfficient = supported && source !== 'webrtc' && parts.every(p => I.M.powerEfficient(p.contentType));
-  return { powerEfficient, smooth: supported, supported, keySystemAccess: null };
+  const supported = access !== null && parts.every(p => (source === 'webrtc' ? received(p.kind, p.contentType) : names(p.kind, p.contentType) && plays(p)));
+  const powerEfficient = supported && source !== 'webrtc' && !access && parts.every(p => I.M.powerEfficient(p.contentType));
+  return { powerEfficient, smooth: supported, supported, keySystemAccess: supported && access || null };
 };
 defineProps(MediaCapabilities.prototype, {
   async decodingInfo(cfg) { return capabilityInfo(decodingConfig(arguments, "Failed to execute 'decodingInfo' on 'MediaCapabilities': ")); },
@@ -7853,6 +7892,7 @@ const navigatorMembers = {
   get webkitPersistentStorage() { return persistentQuota; },
 };
 if (uaData) navigatorMembers.userAgentData = uaData;
+if (G.isSecureContext) navigatorMembers.requestMediaKeySystemAccess = async function requestMediaKeySystemAccess(keySystem, supportedConfigurations) { I.loadChunk('eme'); return I.eme.request(arguments); };
 //# part storage
 class StorageManager { constructor() { illegal(); } }
 defineProps(StorageManager.prototype, {
