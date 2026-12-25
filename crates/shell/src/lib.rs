@@ -72,6 +72,7 @@ mod popup;
 mod print;
 mod session;
 pub mod settings;
+mod share;
 #[allow(unsafe_code)]
 mod sys;
 pub mod tabs;

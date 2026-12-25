@@ -138,8 +138,10 @@ pub struct Tab {
     loading: bool,
     /// The engine reported audible playback (`EngineEvent::AudioPlaying`).
     audible: bool,
-    /// Only the visible tab keeps its display list.
+    /// Only the visible tab, and one a page watches, keeps its display list.
     frame: Option<Frame>,
+    /// A page is shown this tab: it goes on as if visible.
+    watched: bool,
     scroll: Point,
     /// Scroll to restore (back/forward, reload, respawn) while loading.
     pending_scroll: Option<Point>,
@@ -259,6 +261,7 @@ impl Tab {
             cursor: Cursor::Auto,
             last_used: now,
             hidden_since: Some(now),
+            watched: false,
             sent_viewport: None,
             nav_target: None,
             next_nav_state: None,
@@ -904,12 +907,16 @@ impl TabManager {
         t.session.current_mut().scroll = t.scroll;
         t.close_popup();
         t.bubble = None;
-        t.send(EngineCommand::SetVisible(false));
+        if !t.watched {
+            t.send(EngineCommand::SetVisible(false));
+        }
         if t.sent_focus == Some(true) {
             t.sent_focus = Some(false);
             t.send(EngineCommand::SetFocus(false));
         }
-        t.frame = None;
+        if !t.watched {
+            t.frame = None;
+        }
         t.hovered_link = None;
         t.hidden_since = Some(now);
     }
@@ -924,11 +931,45 @@ impl TabManager {
                 t.sent_viewport = Some((viewport, scale));
                 t.send(EngineCommand::Resize { viewport, scale });
             }
-            if was_hidden {
+            if was_hidden && !t.watched {
                 t.send(EngineCommand::SetVisible(true));
             }
             self.sync_focus(idx);
         }
+        self.revive(idx);
+    }
+
+    /// Keep exactly `tabs` going although they may be hidden: pages are shown
+    /// them.
+    pub fn set_watched(&mut self, tabs: &[TabId], now: Instant) {
+        let (viewport, scale) = (self.viewport, self.scale);
+        for idx in 0..self.tabs.len() {
+            let hidden = idx != self.active;
+            let t = &mut self.tabs[idx];
+            let watched = tabs.contains(&t.id);
+            if t.watched == watched {
+                continue;
+            }
+            t.watched = watched;
+            if !hidden {
+                continue;
+            }
+            if t.is_live() && watched && t.sent_viewport != Some((viewport, scale)) {
+                t.sent_viewport = Some((viewport, scale));
+                t.send(EngineCommand::Resize { viewport, scale });
+            }
+            t.send(EngineCommand::SetVisible(watched));
+            if watched {
+                self.revive(idx);
+            } else {
+                t.frame = None;
+                t.hidden_since = Some(now);
+            }
+        }
+    }
+
+    /// Load a tab without an engine.
+    fn revive(&mut self, idx: usize) {
         if !self.tabs[idx].is_live() {
             // A tab opened by a POST that never loaded posts now; a
             // respawned discarded tab reloads its entry with GET.
@@ -1678,7 +1719,7 @@ impl TabManager {
             t.send(EngineCommand::SetSandbox(t.sandbox));
         }
         t.send(EngineCommand::SetColorScheme(self.color_scheme));
-        if !visible {
+        if !visible && !t.watched {
             t.send(EngineCommand::SetVisible(false));
         }
         self.sync_focus(idx);
@@ -1736,6 +1777,12 @@ impl TabManager {
             t.sent_viewport = Some((viewport, scale));
             t.send(EngineCommand::Resize { viewport, scale });
             t.scroll = t.clamp(t.scroll, viewport);
+        }
+        for t in &mut self.tabs {
+            if t.watched && t.is_live() && t.sent_viewport != Some((viewport, scale)) {
+                t.sent_viewport = Some((viewport, scale));
+                t.send(EngineCommand::Resize { viewport, scale });
+            }
         }
     }
 
@@ -1996,7 +2043,7 @@ impl TabManager {
                 | EngineEvent::ScrollRestoration(_)
                 | EngineEvent::HistoryTraverse(_) => return false,
                 EngineEvent::FrameReady(frame) => {
-                    if visible {
+                    if visible || t.watched {
                         t.frame = Some(frame.clone());
                         t.scroll = t.clamp(t.scroll, viewport);
                     }
@@ -2080,7 +2127,7 @@ impl TabManager {
                 true
             }
             EngineEvent::FrameReady(frame) => {
-                if !visible {
+                if !visible && !t.watched {
                     return false;
                 }
                 if t.frame
@@ -2096,7 +2143,7 @@ impl TabManager {
                     t.pending_scroll.unwrap_or(t.scroll)
                 };
                 t.scroll = t.clamp(target, viewport);
-                true
+                visible
             }
             EngineEvent::LoadFinished => {
                 let id = t.id;
@@ -2409,7 +2456,9 @@ impl TabManager {
             // Opened (or refused) by the app, which owns the window.
             EngineEvent::FileChooser(_) => false,
             // Prompts and notifications belong to the app.
-            EngineEvent::PermissionPrompt(_) | EngineEvent::Notification(_) => false,
+            EngineEvent::PermissionPrompt(_)
+            | EngineEvent::DisplayCapture(_)
+            | EngineEvent::Notification(_) => false,
             EngineEvent::RequestPaste => {
                 // Read on a helper thread (PowerShell takes a few hundred
                 // ms) and answer the requesting engine directly; if the tab
@@ -3774,6 +3823,44 @@ mod tests {
             h.mgr.tabs()[1].is_live(),
             "the visible tab is never discarded"
         );
+    }
+
+    /// A tab a page is shown goes on while hidden: it stays visible to its
+    /// page, keeps its frames and follows the window's size.
+    #[test]
+    fn a_watched_tab_goes_on_while_hidden() {
+        let mut h = harness();
+        h.open("https://a.test/", OpenMode::Foreground);
+        h.loaded();
+        h.open("https://b.test/", OpenMode::Foreground);
+        h.loaded();
+        let a = h.mgr.tabs().len() - 2;
+        let id = h.mgr.tabs()[a].id();
+        assert!(h.mgr.tabs()[a].frame().is_none());
+        h.mgr.set_watched(&[id], h.now);
+        h.pump_until(|m| m.tabs()[a].frame().is_some());
+        // In front and behind again: the page notices nothing.
+        h.activate(a);
+        h.activate(a + 1);
+        assert!(h.mgr.tabs()[a].frame().is_some());
+        h.mgr.set_watched(&[], h.now);
+        assert!(h.mgr.tabs()[a].frame().is_none());
+        // (Marks the end of what was said.)
+        h.mgr.set_watched(&[id], h.now);
+        let told = || {
+            let all = h.commands(id).into_iter();
+            all.filter_map(|c| match c {
+                EngineCommand::SetVisible(v) => Some(v),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        let until = Instant::now() + Duration::from_secs(60);
+        while told().len() < 4 {
+            assert!(Instant::now() < until, "{:?}", told());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(told(), [false, true, false, true]);
     }
 
     #[test]

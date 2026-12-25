@@ -492,6 +492,8 @@ pub(crate) struct Engine {
     pub viewport: Size,
     pub scale: f32,
     pub visible: bool,
+    /// A hidden tab sends a frame ([`EngineCommand::Glance`]).
+    glancing: bool,
     /// The page area has keyboard focus (`SetFocus`).
     pub focused: bool,
     /// Shell scroll offset (`ScrollPosition`).
@@ -693,6 +695,7 @@ impl Engine {
             viewport: DEFAULT_VIEWPORT,
             scale: 1.0,
             visible: true,
+            glancing: false,
             focused: true,
             scroll: Point::ZERO,
             color_scheme: ColorScheme::Light,
@@ -1102,6 +1105,7 @@ impl Engine {
             }
             EngineCommand::Resize { viewport, scale } => self.set_viewport(viewport, scale),
             EngineCommand::SetVisible(visible) => self.set_visible(visible),
+            EngineCommand::Glance => self.glance(),
             EngineCommand::SetWindowName(name) => self.set_script_window_name(name),
             EngineCommand::Input(event) => {
                 self.last_input = Some(Instant::now());
@@ -1303,6 +1307,19 @@ impl Engine {
                 let _ = rt.commands.send(EngineCommand::SetVisible(visible));
             }
         }
+    }
+
+    /// Send one frame although nobody sees the tab.
+    fn glance(&mut self) {
+        if self.visible {
+            return;
+        }
+        self.glancing = true;
+        self.frame_dirty = true;
+        self.render(true);
+        self.glancing = false;
+        self.frame_dirty = true;
+        self.last_list = None;
     }
 
     fn set_scroll(&mut self, pos: Point) {
@@ -1956,7 +1973,7 @@ impl Engine {
         let state = match &self.content {
             Content::Blank => return,
             Content::Crashed(message) => {
-                if self.visible && self.frame_dirty {
+                if (self.visible || self.glancing) && self.frame_dirty {
                     let list =
                         docs::crash_list(self.services.text.as_ref(), self.viewport, message);
                     self.send_frame(list, self.viewport);
@@ -1987,7 +2004,7 @@ impl Engine {
         self.focus_fixup();
         let mut st = state.borrow_mut();
         st.sync_text_input();
-        if !self.visible {
+        if !self.visible && !self.glancing {
             return;
         }
         st.plan_motion();
@@ -2040,8 +2057,9 @@ impl Engine {
             pdf.paint_over(&mut list, st.doc.focused());
         }
         self.paint_drag_image(&mut list);
-        let first_paint = !self.painted;
-        let first_contentful = !self.painted_contentful && has_paint_content(&list);
+        // (A glance is no paint: nobody sees the tab.)
+        let first_paint = !self.painted && self.visible;
+        let first_contentful = !self.painted_contentful && self.visible && has_paint_content(&list);
         if first_paint || first_contentful {
             self.painted = true;
             self.painted_contentful |= first_contentful;

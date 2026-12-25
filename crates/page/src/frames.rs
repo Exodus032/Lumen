@@ -1144,6 +1144,9 @@ impl Engine {
             }
             // Answered through the profile's permission store, which
             // reaches the frame's realm directly.
+            EngineEvent::DisplayCapture(request) => {
+                self.emit(EngineEvent::DisplayCapture(request));
+            }
             EngineEvent::PermissionPrompt(prompt) => {
                 self.emit(EngineEvent::PermissionPrompt(prompt))
             }
