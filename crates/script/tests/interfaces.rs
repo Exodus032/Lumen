@@ -1146,7 +1146,7 @@ fn calls_with_the_required_arguments_pass() {
            () => CSS.supports('display: grid'), () => console.table(), () => document.createTreeWalker(document), () => document.importNode(document.body), () => new URLSearchParams('a=1').has('a'),
            () => document.body.scrollIntoView(), () => scrollTo(0, 0), () => scrollBy(), () => history.go(), () => performance.measure('q'), () => getSelection().collapse(null), () => new Event('x').initEvent('y'),
            () => clearTimeout(), () => getComputedStyle(document.body), () => new Option(), () => document.createElement('div').animate([], 1).addEventListener('finish', () => {})];
-         const refused = calls.map(c => { try { c(); return ''; } catch (e) { return c + ': ' + e.message; } }).filter(Boolean).join('\n');",
+         const refused = calls.map(c => { try { c(); return ''; } catch (e) { return c + ': ' + e.message; } }).filter(Boolean).join(' | ');",
     );
     assert_eq!(f.eval("refused"), "");
 }
