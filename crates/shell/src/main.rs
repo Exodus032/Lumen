@@ -70,10 +70,12 @@ fn main() {
         .with_prefs(prefs.clone()),
     );
     let fetcher_dyn: Arc<dyn lumen_common::net::Fetcher> = fetcher.clone();
-    let pages = Arc::new(lumen_shell::internal::Pages::new(
-        fetcher_dyn,
-        lumen_shell::internal::Bookmarks::load(lumen_shell::internal::Bookmarks::default_path()),
-    ));
+    let bookmarks =
+        lumen_shell::internal::Bookmarks::load(lumen_shell::internal::Bookmarks::default_path());
+    let pages = Arc::new(
+        lumen_shell::internal::Pages::new(fetcher_dyn, bookmarks)
+            .with_icons(lumen_shell::icons::Icons::default_path()),
+    );
     if !script_available {
         pages.set_script_unavailable();
     }

@@ -40,6 +40,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::WindowId;
 
+use super::app_share::{self, ShareEvent};
 use super::{
     App, Compaction, Options, ServiceWorkerRequest, UserEvent, app_small, automation_enabled,
 };
@@ -73,6 +74,8 @@ pub(super) struct Common {
     /// A `UserEvent::VideoFrame` is queued.
     pub video_frame: Arc<AtomicBool>,
     pub downloads: Rc<RefCell<Downloads>>,
+    /// What pages see of the screen, windows and tabs.
+    pub shares: Rc<RefCell<app_share::Shares>>,
     pub zoom_map: Rc<RefCell<ZoomMap>>,
     /// The normal profile's engine services, the template of the
     /// incognito profile's.
@@ -176,6 +179,9 @@ pub(super) enum WindowRequest {
     },
     /// Ctrl+Shift+W.
     Close,
+    /// A picker for what a page may see opened: it needs every tab of the
+    /// profile.
+    ShareTabs,
     /// A tab dropped away from its strip: a new window of the same profile
     /// with its outer top-left at `at` (physical desktop px).
     TearOff {
@@ -339,6 +345,7 @@ impl Browser {
             js_enabled: deps.services.script.is_some(),
             video_frame,
             downloads: Rc::default(),
+            shares: Rc::default(),
             zoom_map: Rc::default(),
             services: deps.services,
         };
@@ -531,6 +538,40 @@ impl Browser {
         }
     }
 
+    /// Tell window `idx` which tabs there are, and have them drawn small.
+    fn offer_tabs(&mut self, idx: usize) {
+        let incognito = self.windows[idx].incognito;
+        let same = |w: &&mut App| w.incognito == incognito;
+        let tabs: Vec<_> = self
+            .windows
+            .iter()
+            .filter(|w| w.incognito == incognito)
+            .flat_map(|w| w.tabs.tabs())
+            .map(|t| (t.id(), t.display_title().to_owned()))
+            .collect();
+        let wanted = self.windows[idx].offer_tabs(&tabs);
+        for w in self.windows.iter_mut().filter(same) {
+            w.preview_tabs(&wanted);
+        }
+    }
+
+    fn share_event(&mut self, event: ShareEvent) -> Option<usize> {
+        let shares = &self.common.shares;
+        match event {
+            ShareEvent::Targets(picker, _) | ShareEvent::Preview(picker, ..) => {
+                for w in &mut self.windows {
+                    w.picker_news(picker, &event);
+                }
+            }
+            ShareEvent::Opened(opened) => {
+                app_share::begin_share(shares, &self.common.proxy, *opened);
+            }
+            ShareEvent::Ended(id) => app_share::share_ended(shares, id),
+            ShareEvent::Focus(tab) => return self.focus_tab(tab),
+        }
+        None
+    }
+
     fn window_index(&self, id: WindowId) -> Option<usize> {
         self.windows.iter().position(|w| w.window_id() == id)
     }
@@ -596,6 +637,7 @@ impl Browser {
                 }
                 WindowRequest::Tab(tab) => self.open_as_tab(event_loop, incognito, tab),
                 WindowRequest::Close => close = true,
+                WindowRequest::ShareTabs => self.offer_tabs(idx),
             }
         }
         if close {
@@ -665,6 +707,12 @@ impl ApplicationHandler<UserEvent> for Browser {
                     w.request_redraw();
                 }
                 return;
+            }
+            UserEvent::Share(event) => {
+                let Some(idx) = self.share_event(event) else {
+                    return;
+                };
+                idx
             }
             UserEvent::VideoFrame => {
                 self.common.video_frame.store(false, Ordering::Release);
@@ -765,6 +813,9 @@ impl ApplicationHandler<UserEvent> for Browser {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        let windows = &self.windows;
+        let exists = |t| windows.iter().any(|w| w.tabs.has_tab(t));
+        self.common.shares.borrow().end_lost(exists);
         let mut deadline = None;
         let (mut live, mut live_web) = (0, 0);
         // (Pages in several windows can be connected.)

@@ -450,6 +450,7 @@ impl FrameRuntime {
     fn close(self) {
         if let Some(Ok(mut engine)) = self.local.as_ref().map(|e| e.try_borrow_mut()) {
             engine.leave();
+            engine.pass_on();
         }
     }
 }
@@ -1184,6 +1185,9 @@ impl Engine {
             }
             // Answered through the profile's permission store, which
             // reaches the frame's realm directly.
+            EngineEvent::DisplayCapture(request) => {
+                self.emit(EngineEvent::DisplayCapture(request));
+            }
             EngineEvent::PermissionPrompt(prompt) => {
                 self.emit(EngineEvent::PermissionPrompt(prompt))
             }
@@ -1245,6 +1249,7 @@ impl Engine {
             EngineEvent::HistoryTraverse(delta) => self.emit(EngineEvent::HistoryTraverse(delta)),
             EngineEvent::ScrollRestoration(_)
             | EngineEvent::TitleChanged(_)
+            | EngineEvent::SiteIcon(_)
             | EngineEvent::LoadStarted { .. }
             | EngineEvent::DocumentOrigin(_)
             | EngineEvent::NavigationEntry { .. }

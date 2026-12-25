@@ -6,8 +6,7 @@
 //!
 //! Left out on purpose, so that pages take their own fallback: properties
 //! whose support switches a page to a rendering path Lumen lacks
-//! (`initial-letter`, `interpolate-size`, `corner-shape`, `reading-flow`,
-//! `margin-trim`).
+//! (`margin-trim`).
 //!
 //! Grammars are written in the CSS value definition syntax and compiled on
 //! first use.
@@ -26,6 +25,21 @@ pub(crate) struct Other {
     pub name: &'static str,
     pub inherited: bool,
     grammar: &'static str,
+}
+
+impl Other {
+    /// Whether its values have numbers that animations go through.
+    pub fn has_numbers(&self) -> bool {
+        let discrete = ["animation-", "transition-", "timeline-", "view-transition-"];
+        !discrete.iter().any(|p| self.name.starts_with(p))
+            && !matches!(
+                self.name,
+                "will-change" | "font-feature-settings" | "zoom" | "contain-intrinsic-size"
+            )
+            && ["<length", "<number", "<percentage", "<color", "<integer"]
+                .iter()
+                .any(|t| self.grammar.contains(t))
+    }
 }
 
 const fn own(name: &'static str, grammar: &'static str) -> Other {
@@ -52,6 +66,7 @@ const MASK_BOXES: &str =
 const SCROLL_PADDING: &str = "auto | <length-percentage[0]>";
 const INTRINSIC: &str = "none | auto none | auto? <length[0]>";
 const ALPHA: &str = "<number> | <percentage>";
+const CORNER: &str = "round | scoop | bevel | notch | square | squircle | <superellipse()>";
 const RADIUS: &str = "auto | <length-percentage[0]>";
 
 /// Sorted by name.
@@ -126,6 +141,10 @@ pub(crate) const OTHERS: &[Other] = &[
     own("contain-intrinsic-inline-size", INTRINSIC),
     own("contain-intrinsic-width", INTRINSIC),
     own("content-visibility", "visible | auto | hidden"),
+    own("corner-bottom-left-shape", CORNER),
+    own("corner-bottom-right-shape", CORNER),
+    own("corner-top-left-shape", CORNER),
+    own("corner-top-right-shape", CORNER),
     own("cx", "<length-percentage>"),
     own("cy", "<length-percentage>"),
     own("d", "none | <path()>"),
@@ -134,6 +153,7 @@ pub(crate) const OTHERS: &[Other] = &[
         "auto | alphabetic | middle | central | text-before-edge | text-after-edge | \
          ideographic | hanging | mathematical | use-script | no-change | reset-size",
     ),
+    inh("dynamic-range-limit", "standard | no-limit | constrained"),
     inh("empty-cells", "show | hide"),
     own("field-sizing", "fixed | content"),
     inh("fill-opacity", ALPHA),
@@ -199,7 +219,12 @@ pub(crate) const OTHERS: &[Other] = &[
         "image-rendering",
         "auto | pixelated | crisp-edges | -webkit-optimize-contrast",
     ),
+    own(
+        "initial-letter",
+        "normal | [ <number[1]> <integer[1]> ] | [ <number[1]> && [ drop | raise ]? ]",
+    ),
     inh("interactivity", "auto | inert"),
+    inh("interpolate-size", "numeric-only | allow-keywords"),
     own("lighting-color", "<color>"),
     inh("line-break", "auto | loose | normal | strict | anywhere"),
     inh("list-style-image", "none | <image>"),
@@ -249,9 +274,20 @@ pub(crate) const OTHERS: &[Other] = &[
     inh("quotes", "auto | none | [ <string> <string> ]+"),
     own("r", "<length-percentage[0]>"),
     own(
+        "reading-flow",
+        "normal | source-order | flex-visual | flex-flow | grid-rows | grid-columns | grid-order",
+    ),
+    own("reading-order", "<integer>"),
+    own(
         "resize",
         "none | both | horizontal | vertical | block | inline",
     ),
+    own("row-rule-color", "<color>"),
+    own(
+        "row-rule-style",
+        "none | hidden | dotted | dashed | solid | double | groove | ridge | inset | outset",
+    ),
+    own("row-rule-width", "thin | medium | thick | <length[0]>"),
     inh(
         "ruby-align",
         "space-around | start | center | space-between",
@@ -268,6 +304,10 @@ pub(crate) const OTHERS: &[Other] = &[
     own("scroll-margin-left", "<length>"),
     own("scroll-margin-right", "<length>"),
     own("scroll-margin-top", "<length>"),
+    own(
+        "scroll-marker-group",
+        "none | [ before | after ] || [ links | tabs ]",
+    ),
     own("scroll-padding-block-end", SCROLL_PADDING),
     own("scroll-padding-block-start", SCROLL_PADDING),
     own("scroll-padding-bottom", SCROLL_PADDING),
@@ -320,6 +360,7 @@ pub(crate) const OTHERS: &[Other] = &[
     inh("text-anchor", "start | middle | end"),
     inh("text-autospace", "normal | no-autospace"),
     inh("text-combine-upright", "none | all"),
+    own("text-decoration-inset", "auto | <length>{1,2}"),
     inh("text-emphasis-color", "<color>"),
     inh(
         "text-emphasis-position",
@@ -362,9 +403,14 @@ pub(crate) const OTHERS: &[Other] = &[
     own("view-timeline-name", "none | <dashed-ident>#"),
     own("view-transition-class", "none | <custom-ident>+"),
     own(
+        "view-transition-group",
+        "normal | nearest | contain | <custom-ident>",
+    ),
+    own(
         "view-transition-name",
         "none | match-element | <custom-ident>",
     ),
+    own("view-transition-scope", "none | all"),
     inh("widows", "<integer[1]>"),
     own("x", "<length-percentage>"),
     own("y", "<length-percentage>"),
@@ -391,7 +437,7 @@ pub(crate) fn valid(i: u8, text: &str) -> bool {
 
 /// The components of a value: tokens and whole functions, `,` and `/`
 /// apart.
-fn split(text: &str) -> Vec<&str> {
+pub(crate) fn split(text: &str) -> Vec<&str> {
     let mut p = Parser::new(text);
     let mut out = Vec::new();
     loop {
@@ -611,9 +657,61 @@ fn any_order(
     }
 }
 
-fn is_ident(p: &str) -> bool {
+/// The curvature in `superellipse(<number> | infinity | -infinity)`, or of
+/// a corner shape's name.
+pub(crate) fn corner_curvature(part: &str) -> Option<f64> {
+    let part = part.to_ascii_lowercase();
+    let inner = part
+        .strip_prefix("superellipse(")
+        .and_then(|p| p.strip_suffix(')'));
+    Some(match inner.map(str::trim) {
+        Some("infinity") => f64::INFINITY,
+        Some("-infinity") => f64::NEG_INFINITY,
+        Some(k) => {
+            let spec = length_of(k).is_none().then(|| k.parse::<f64>().ok());
+            spec.flatten().or_else(|| k.parse().ok())?
+        }
+        None => match &*part {
+            "round" => 1.0,
+            "scoop" => -1.0,
+            "bevel" => 0.0,
+            "notch" => f64::NEG_INFINITY,
+            "square" => f64::INFINITY,
+            "squircle" => 2.0,
+            _ => return None,
+        },
+    })
+}
+
+pub(crate) fn is_ident(p: &str) -> bool {
     let mut i = Parser::new(p);
     i.expect_ident().is_ok() && i.is_exhausted()
+}
+
+/// Whether the components `parts` are one value of the `<syntax>` type
+/// `name`.
+pub(crate) fn is_type(name: &str, parts: &[&str]) -> bool {
+    let unit = |known: &[&str]| {
+        let [part] = parts else { return false };
+        let n = part.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        n.parse::<f64>().is_ok() && known.contains(&part[n.len()..].to_ascii_lowercase().as_str())
+    };
+    match name {
+        "time" => unit(&["s", "ms"]),
+        "resolution" => unit(&["dppx", "x", "dpi", "dpcm"]),
+        "transform-function" => parts.len() == 1 && is_transform_list(parts[0]),
+        "angle" | "color" | "custom-ident" | "dashed-ident" | "image" | "integer" | "length"
+        | "length-percentage" | "number" | "percentage" | "string" | "url" | "position" => {
+            type_ends(name, None, parts, 0).contains(&parts.len())
+        }
+        _ => false,
+    }
+}
+
+/// Whether `text` is a list of transform functions.
+pub(crate) fn is_transform_list(text: &str) -> bool {
+    !text.eq_ignore_ascii_case("none")
+        && crate::media::declaration_valid("transform", text) == Some(true)
 }
 
 fn type_ends(name: &str, min: Option<f64>, parts: &[&str], at: usize) -> Vec<usize> {
@@ -668,6 +766,7 @@ fn type_ends(name: &str, min: Option<f64>, parts: &[&str], at: usize) -> Vec<usi
         "basic-shape" => one(crate::properties::is_basic_shape(part)),
         "timeline()" => one(part.ends_with(')')
             && lumen_common::timeline::Timeline::parse(&part.to_ascii_lowercase()).is_some()),
+        "superellipse()" => one(corner_curvature(part).is_some()),
         "path()" => one(crate::properties::is_basic_shape(part)
             && part
                 .get(..5)

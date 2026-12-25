@@ -10,6 +10,7 @@ import difflib
 import os
 import pathlib
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -23,6 +24,10 @@ PORT = 8790
 PLAIN = ["blank", "same", "cross", "crossScripts", "disown", "noopener", "nested", "openerLeaves", "frames", "siblings", "history", "coopSame", "features", "geometry", "elsewhere"]
 
 
+class Six(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--lumen", required=True)
@@ -34,6 +39,9 @@ def main():
     server = ThreadingHTTPServer(("127.0.0.1", PORT), serve.Page)
     server.handle_error = lambda *_: None  # (The browser ends with connections open.)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    six = Six(("::1", PORT), serve.Page)  # (`localhost` is this address first.)
+    six.handle_error = lambda *_: None
+    threading.Thread(target=six.serve_forever, daemon=True).start()
     work = pathlib.Path(args.work).resolve()
     env = dict(os.environ, LUMEN_AUTOMATION="1", APPDATA=str(work / "roaming"), LOCALAPPDATA=str(work / "local"))
     failed = []

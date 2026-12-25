@@ -501,10 +501,11 @@ impl Place {
         self.group.lock().retain(|n| !own(n));
     }
 
-    fn send(&self, to: u32, command: EngineCommand) {
-        let engine = node(&self.group.lock(), to).map(|n| n.engine.clone());
-        if let Some(engine) = engine {
-            engine.send(command);
+    pub fn send(&self, to: u32, command: EngineCommand) {
+        // (With the list locked: an engine that hands its context on has got
+        // everything meant for it by then.)
+        if let Some(node) = node(&self.group.lock(), to) {
+            node.engine.send(command);
         }
     }
 

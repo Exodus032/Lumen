@@ -2012,6 +2012,22 @@ impl ScriptContext for JsContext {
         });
     }
 
+    fn page_event(&mut self, swap: bool, types: Option<&[Box<str>]>) -> bool {
+        let types: Option<Vec<String>> = types.map(|t| t.iter().map(|t| t.to_string()).collect());
+        let mut goes_on = false;
+        self.run(|ctx, i| {
+            let name = if swap { "pageswap" } else { "pagereveal" };
+            if types.is_none() && self.call::<_, bool>(ctx, i, "hears", (name,)) != Some(true) {
+                return;
+            }
+            self.call::<_, ()>(ctx, i, "loadChunk", ("transition",));
+            goes_on = self
+                .call::<_, bool>(ctx, i, "pageMoment", (name, types))
+                .unwrap_or(false);
+        });
+        goes_on
+    }
+
     fn fonts_changed(&mut self) {
         self.run(|ctx, i| {
             self.call::<_, ()>(ctx, i, "fontsChanged", ());

@@ -31,7 +31,11 @@ fn skeleton(url: &Url, title: Option<&str>, body_style: &str) -> (Document, Node
         doc.append_child(head, t);
         doc.append_text(t, title);
     }
-    let body = doc.create_element("body", vec![Attribute::new("style", body_style)]);
+    let attrs = match body_style {
+        "" => Vec::new(),
+        style => vec![Attribute::new("style", style)],
+    };
+    let body = doc.create_element("body", attrs);
     doc.append_child(html, body);
     (doc, body)
 }
@@ -52,36 +56,52 @@ fn add(
     el
 }
 
-/// A `text/plain` (or other textual) response shown in a wrapping `<pre>`.
-pub(crate) fn plain_text_document(url: &Url, text: &str) -> Document {
-    let (mut doc, body) = skeleton(url, None, "margin: 8px");
-    add(
+/// A `text/plain` (or other textual) response shown in a wrapping `<pre>`
+/// (the second value; an empty one has none), in the colors the system
+/// prefers.
+pub(crate) fn plain_text_document(url: &Url, text: &str) -> (Document, Option<NodeId>) {
+    let (mut doc, body) = skeleton(url, None, "");
+    if text.is_empty() {
+        return (doc, None);
+    }
+    if let Some(head) = doc.head() {
+        let meta = vec![
+            Attribute::new("name", "color-scheme"),
+            Attribute::new("content", "light dark"),
+        ];
+        add(&mut doc, head, "meta", meta, "");
+    }
+    let pre = add(
         &mut doc,
         body,
         "pre",
         vec![Attribute::new(
             "style",
-            "white-space: pre-wrap; overflow-wrap: break-word; margin: 0",
+            "word-wrap: break-word; white-space: pre-wrap;",
         )],
         text,
     );
-    doc
+    (doc, Some(pre))
 }
 
-/// An image response shown alone; returns the document and its `<img>`.
-pub(crate) fn image_document(url: &Url, title: &str) -> (Document, NodeId) {
+/// An image response shown alone, no larger than the window (`large`: it
+/// is); returns the document and its `<img>`.
+pub(crate) fn image_document(url: &Url, title: &str, large: bool) -> (Document, NodeId) {
     let (mut doc, body) = skeleton(
         url,
         Some(title),
-        "margin: 0; background-color: #0e0e0e; text-align: center",
+        "margin: 0; height: 100%; display: flex; background-color: rgb(14, 14, 14)",
     );
+    if let Some(html) = doc.document_element() {
+        doc.set_attribute(html, "style", "height: 100%");
+    }
     let img = add(
         &mut doc,
         body,
         "img",
         vec![
+            Attribute::new("style", crate::viewer::image_style(large, false)),
             Attribute::new("src", url.as_str()),
-            Attribute::new("alt", title),
         ],
         "",
     );

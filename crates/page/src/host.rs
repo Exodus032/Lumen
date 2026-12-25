@@ -297,6 +297,7 @@ fn finish(engine: &Rc<RefCell<Engine>>, end: End, hold: Hold) {
         // (A crash here changes nothing any more.)
         End::Dropped | End::Closed => {
             let _ = panic::catch_unwind(AssertUnwindSafe(|| engine.leave()));
+            engine.pass_on();
         }
     }
     drop(hold);

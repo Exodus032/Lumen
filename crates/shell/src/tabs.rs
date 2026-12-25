@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use lumen_common::capture_use;
 use lumen_common::external;
 use lumen_common::fetch::check_local;
+use lumen_common::image::ImageRef;
 use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DialogKind, DialogReply, Disposition, EngineCommand, EngineEvent,
     EventSink, Frame, InputEvent, KeyEvent, LoadKind, OpenedWindow, PopupShape, PostData, SessionEntry,
@@ -135,11 +136,18 @@ pub struct Tab {
     epoch: u64,
     session: SessionHistory,
     title: String,
+    /// Its document's icon (`Some(None)`: it has none); `None`: not known
+    /// yet.
+    icon: Option<Option<ImageRef>>,
+    /// The address of the icon the engine fetches.
+    icon_wanted: Option<Url>,
     loading: bool,
     /// The engine reported audible playback (`EngineEvent::AudioPlaying`).
     audible: bool,
-    /// Only the visible tab keeps its display list.
+    /// Only the visible tab, and one a page watches, keeps its display list.
     frame: Option<Frame>,
+    /// A page is shown this tab: it goes on as if visible.
+    watched: bool,
     scroll: Point,
     /// Scroll to restore (back/forward, reload, respawn) while loading.
     pending_scroll: Option<Point>,
@@ -255,6 +263,8 @@ impl Tab {
             title: String::new(),
             loading: false,
             audible: false,
+            icon: None,
+            icon_wanted: None,
             frame: None,
             scroll: Point::ZERO,
             pending_scroll: None,
@@ -263,6 +273,7 @@ impl Tab {
             cursor: Cursor::Auto,
             last_used: now,
             hidden_since: Some(now),
+            watched: false,
             sent_viewport: None,
             nav_target: None,
             next_nav_state: None,
@@ -416,6 +427,11 @@ impl Tab {
         self.audible
     }
 
+    /// The icon of its document; `None`: not known (yet).
+    pub fn icon(&self) -> Option<&Option<ImageRef>> {
+        self.icon.as_ref()
+    }
+
     /// Title for the tab strip / window: page title, else "New Tab", else
     /// the URL without its scheme.
     pub fn display_title(&self) -> &str {
@@ -546,13 +562,14 @@ pub struct TabManager {
     /// [`Tab::family`] of the pages in the other windows.
     kin: Vec<u64>,
     launcher: Launcher,
-    /// Hands the history to `about:history` right before such a page loads
+    /// Hands the history to `about:history` and `about:newtab` right before
+    /// such a page loads
     /// (it renders on the tab thread from that copy).
     history_sink: Option<HistorySink>,
 }
 
 /// See [`TabManager::set_history_sink`].
-type HistorySink = Box<dyn Fn(&GlobalHistory)>;
+type HistorySink = Box<dyn Fn(&GlobalHistory, &Url)>;
 
 /// Closed tabs remembered for Ctrl+Shift+T.
 const MAX_CLOSED: usize = 10;
@@ -925,12 +942,16 @@ impl TabManager {
         t.session.current_mut().scroll = t.scroll;
         t.close_popup();
         t.bubble = None;
-        t.send(EngineCommand::SetVisible(false));
+        if !t.watched {
+            t.send(EngineCommand::SetVisible(false));
+        }
         if t.sent_focus == Some(true) {
             t.sent_focus = Some(false);
             t.send(EngineCommand::SetFocus(false));
         }
-        t.frame = None;
+        if !t.watched {
+            t.frame = None;
+        }
         t.hovered_link = None;
         t.hidden_since = Some(now);
     }
@@ -945,11 +966,45 @@ impl TabManager {
                 t.sent_viewport = Some((viewport, scale));
                 t.send(EngineCommand::Resize { viewport, scale });
             }
-            if was_hidden {
+            if was_hidden && !t.watched {
                 t.send(EngineCommand::SetVisible(true));
             }
             self.sync_focus(idx);
         }
+        self.revive(idx);
+    }
+
+    /// Keep exactly `tabs` going although they may be hidden: pages are shown
+    /// them.
+    pub fn set_watched(&mut self, tabs: &[TabId], now: Instant) {
+        let (viewport, scale) = (self.viewport, self.scale);
+        for idx in 0..self.tabs.len() {
+            let hidden = idx != self.active;
+            let t = &mut self.tabs[idx];
+            let watched = tabs.contains(&t.id);
+            if t.watched == watched {
+                continue;
+            }
+            t.watched = watched;
+            if !hidden {
+                continue;
+            }
+            if t.is_live() && watched && t.sent_viewport != Some((viewport, scale)) {
+                t.sent_viewport = Some((viewport, scale));
+                t.send(EngineCommand::Resize { viewport, scale });
+            }
+            t.send(EngineCommand::SetVisible(watched));
+            if watched {
+                self.revive(idx);
+            } else {
+                t.frame = None;
+                t.hidden_since = Some(now);
+            }
+        }
+    }
+
+    /// Load a tab without an engine.
+    fn revive(&mut self, idx: usize) {
         if !self.tabs[idx].is_live() {
             // A tab opened by a POST that never loaded posts now; a
             // respawned discarded tab reloads its entry with GET.
@@ -1135,7 +1190,8 @@ impl TabManager {
         self.active().and_then(|t| t.popup.as_ref())
     }
 
-    /// Call `sink` with the history before every `about:history` load.
+    /// Call `sink` with the history before every load of `about:history` or
+    /// `about:newtab` (and which it is).
     pub fn set_history_sink(&mut self, sink: HistorySink) {
         self.history_sink = Some(sink);
     }
@@ -1716,10 +1772,10 @@ impl TabManager {
         }
         let initiator = entry.initiator.clone();
         if url.scheme() == "about"
-            && url.path() == "history"
+            && matches!(url.path(), "history" | "newtab")
             && let Some(sink) = &self.history_sink
         {
-            sink(&self.history.borrow());
+            sink(&self.history.borrow(), &url);
         }
         if !entry.title.is_empty() {
             t.title = entry.title.clone();
@@ -1805,7 +1861,7 @@ impl TabManager {
         if self.place != WindowPlace::default() && window.is_none() {
             t.send(EngineCommand::SetWindowPlace(self.place));
         }
-        if !visible {
+        if !visible && !t.watched {
             t.send(EngineCommand::SetVisible(false));
         }
         self.sync_focus(idx);
@@ -1863,6 +1919,12 @@ impl TabManager {
             t.sent_viewport = Some((viewport, scale));
             t.send(EngineCommand::Resize { viewport, scale });
             t.scroll = t.clamp(t.scroll, viewport);
+        }
+        for t in &mut self.tabs {
+            if t.watched && t.is_live() && t.sent_viewport != Some((viewport, scale)) {
+                t.sent_viewport = Some((viewport, scale));
+                t.send(EngineCommand::Resize { viewport, scale });
+            }
         }
     }
 
@@ -1943,6 +2005,32 @@ impl TabManager {
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
             t.send(command);
         }
+    }
+
+    /// The page of `tab`'s engine `epoch` and the address of the icon being
+    /// fetched for it.
+    pub fn icon_state(&self, tab: TabId, epoch: u64) -> Option<(Url, Option<Url>)> {
+        let t = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab && t.epoch == epoch && t.is_live())?;
+        Some((t.committed_url.clone()?, t.icon_wanted.clone()))
+    }
+
+    /// `tab` shows `icon` from now on, while the one at `wanted` is on its
+    /// way (`None`: that is all). Whether what is shown changes.
+    pub fn set_icon(&mut self, tab: TabId, icon: Option<ImageRef>, wanted: Option<Url>) -> bool {
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else {
+            return false;
+        };
+        let waits = wanted.is_some();
+        t.icon_wanted = wanted;
+        // (Until it is here the old one stays.)
+        if waits && icon.is_none() {
+            return false;
+        }
+        t.icon = Some(icon);
+        true
     }
 
     /// Whether `tab`'s current engine (`epoch`) shows one of the shell's own
@@ -2144,7 +2232,7 @@ impl TabManager {
                 | EngineEvent::ScrollRestoration(_)
                 | EngineEvent::HistoryTraverse(_) => return false,
                 EngineEvent::FrameReady(frame) => {
-                    if visible {
+                    if visible || t.watched {
                         t.frame = Some(frame.clone());
                         t.scroll = t.clamp(t.scroll, viewport);
                     }
@@ -2210,6 +2298,8 @@ impl TabManager {
                     t.popup = None;
                     t.bubble = None;
                     t.pdf_viewer = false; // until the engine says otherwise
+                    t.icon = None;
+                    t.icon_wanted = None;
                     t.guarded = false;
                 }
                 t.pending_visit = Some(url);
@@ -2224,6 +2314,8 @@ impl TabManager {
                 t.pdf_viewer = true;
                 false
             }
+            // (The window's own: `App::icon_event`.)
+            EngineEvent::SiteIcon(_) => false,
             EngineEvent::TitleChanged(title) => {
                 t.title = title.clone();
                 t.session.current_mut().title = title;
@@ -2231,7 +2323,7 @@ impl TabManager {
                 true
             }
             EngineEvent::FrameReady(frame) => {
-                if !visible {
+                if !visible && !t.watched {
                     return false;
                 }
                 if t.frame
@@ -2247,7 +2339,7 @@ impl TabManager {
                     t.pending_scroll.unwrap_or(t.scroll)
                 };
                 t.scroll = t.clamp(target, viewport);
-                true
+                visible
             }
             EngineEvent::LoadFinished => {
                 let id = t.id;
@@ -2541,7 +2633,9 @@ impl TabManager {
             // Opened (or refused) by the app, which owns the window.
             EngineEvent::FileChooser(_) => false,
             // Prompts and notifications belong to the app.
-            EngineEvent::PermissionPrompt(_) | EngineEvent::Notification(_) => false,
+            EngineEvent::PermissionPrompt(_)
+            | EngineEvent::DisplayCapture(_)
+            | EngineEvent::Notification(_) => false,
             EngineEvent::RequestPaste => {
                 // Read on a helper thread (PowerShell takes a few hundred
                 // ms) and answer the requesting engine directly; if the tab
@@ -3907,6 +4001,44 @@ mod tests {
             h.mgr.tabs()[1].is_live(),
             "the visible tab is never discarded"
         );
+    }
+
+    /// A tab a page is shown goes on while hidden: it stays visible to its
+    /// page, keeps its frames and follows the window's size.
+    #[test]
+    fn a_watched_tab_goes_on_while_hidden() {
+        let mut h = harness();
+        h.open("https://a.test/", OpenMode::Foreground);
+        h.loaded();
+        h.open("https://b.test/", OpenMode::Foreground);
+        h.loaded();
+        let a = h.mgr.tabs().len() - 2;
+        let id = h.mgr.tabs()[a].id();
+        assert!(h.mgr.tabs()[a].frame().is_none());
+        h.mgr.set_watched(&[id], h.now);
+        h.pump_until(|m| m.tabs()[a].frame().is_some());
+        // In front and behind again: the page notices nothing.
+        h.activate(a);
+        h.activate(a + 1);
+        assert!(h.mgr.tabs()[a].frame().is_some());
+        h.mgr.set_watched(&[], h.now);
+        assert!(h.mgr.tabs()[a].frame().is_none());
+        // (Marks the end of what was said.)
+        h.mgr.set_watched(&[id], h.now);
+        let told = || {
+            let all = h.commands(id).into_iter();
+            all.filter_map(|c| match c {
+                EngineCommand::SetVisible(v) => Some(v),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        let until = Instant::now() + Duration::from_secs(60);
+        while told().len() < 4 {
+            assert!(Instant::now() < until, "{:?}", told());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(told(), [false, true, false, true]);
     }
 
     #[test]

@@ -407,9 +407,13 @@ pub(crate) fn relayout_subtrees(
     roots: &[DomId],
 ) -> bool {
     let mut memo = tree.memo.take::<Memo>();
-    // Anchor positioning reaches across boxes (`Memo::anchors`); a tree
-    // without its memo (a clone) is checked by its anchored elements.
-    if memo.as_ref().is_some_and(|m| m.anchors) || !tree.anchored.is_empty() {
+    // Some boxes reach across others (`Memo::reach`); a tree without its
+    // memo (a clone) does not know which.
+    let stuck = match &memo {
+        Some(m) => matches!(m.reach, memo::Reach::Everything),
+        None => !tree.anchored.is_empty(),
+    };
+    if stuck {
         if let Some(m) = memo {
             tree.memo = lumen_common::layout::LayoutMemo::new(m);
         }
@@ -472,6 +476,9 @@ fn plan(
         for (i, &a) in chain.iter().enumerate() {
             if patches.iter().any(|p| p.el == a) {
                 found = Some(None);
+                break;
+            }
+            if memo.is_some_and(|m| !m.reach.leaves(a)) {
                 break;
             }
             if Some(i) == outermost {
@@ -554,6 +561,15 @@ fn boundary_patch(
     let (at, end) = subtree_range(tree, el)?;
     let old = &tree.fragments[at];
     if !matches!(old.kind, FragmentKind::Box) {
+        return None;
+    }
+    // (The old tree had no anchors inside: `Reach::leaves`.)
+    let doc = input.document;
+    let ties = |n: DomId| {
+        let anchor = input.styles.get(n).and_then(|s| s.anchor.as_ref());
+        anchor.is_some_and(|a| !a.names.is_empty())
+    };
+    if std::iter::once(el).chain(doc.descendants(el)).any(ties) {
         return None;
     }
     let frame = Frame::new(old, input.styles.get(el)?, fixed_height);

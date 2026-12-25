@@ -210,7 +210,7 @@ pub(crate) struct DocState {
     /// Content-box sizes of query containers the current styles were
     /// computed with (the last layout that changed them); empty without
     /// `@container` rules. See [`Self::flush_layout`].
-    used_container_sizes: HashMap<NodeId, ContainerSize>,
+    pub(crate) used_container_sizes: HashMap<NodeId, ContainerSize>,
     /// CSSOM-modified `<style>` sheets: element → (its text when the
     /// override was set, the sheet's CSS). Used while the text is unchanged.
     sheet_overrides: HashMap<NodeId, (String, String)>,
@@ -343,9 +343,22 @@ pub(crate) struct DocState {
     pub patch_roots: Option<Vec<NodeId>>,
     /// Nodes whose fragments paint differently since then.
     pub repainted: Vec<Repaint>,
+    /// The view transition under way.
+    pub(crate) transition: Option<Box<crate::transition::Transition>>,
     restyle_all: bool,
     /// [`Self::used_container_sizes`] changed since the last style update.
-    containers_changed: bool,
+    pub(crate) containers_changed: bool,
+    /// Elements with scroll buttons or groups of scroll markers.
+    pub(crate) scroll_boxes: Vec<NodeId>,
+    /// Scrollers the user moved since the last frame.
+    pub(crate) user_scrolled: Vec<NodeId>,
+    /// Scrollers on their way to a snap position.
+    pub(crate) gliding: Vec<NodeId>,
+    /// Where `scroll-state(scrolled)` containers were scrolled last, and
+    /// their last directions.
+    pub(crate) scrolled: HashMap<NodeId, (Point, u16)>,
+    /// Those a script is scrolling to a place: that is no direction.
+    pub(crate) placed: HashMap<NodeId, Point>,
     sheets_dirty: bool,
     /// The author sheet set changed since the last style update (inserted,
     /// removed or loaded sheets): restyle with `restyle_sheets`.
@@ -423,6 +436,9 @@ pub(crate) struct DocState {
     pub print_after_load: bool,
     /// This document is the built-in PDF viewer (`pdf/mod.rs`).
     pub(crate) pdf: Option<Box<crate::pdf::PdfView>>,
+    pub(crate) icons: crate::icons::Icons,
+    /// What the browser adds to a document that is no web page.
+    pub(crate) viewer: Option<Box<crate::viewer::Viewer>>,
     /// Bumped by every layout pass and every highlight (selection, find)
     /// change: the painted highlight spans are recomputed when the pair
     /// differs from `highlights_key`.
@@ -590,7 +606,7 @@ impl DocState {
             let Some(el) = doc.element(id) else { continue };
             if images::is_image_element(el) {
                 image_checks.push(id);
-            } else if el.is("a") || el.is("area") {
+            } else if el.is("a") || el.is("area") || el.link_href().is_some() {
                 links.insert(id);
             } else if el.namespace == Namespace::Svg && svg::is_outermost_svg(&doc, id) {
                 svg_checks.push(id);
@@ -676,6 +692,12 @@ impl DocState {
             repainted: Vec::new(),
             restyle_all: false,
             containers_changed: false,
+            transition: None,
+            scroll_boxes: Vec::new(),
+            user_scrolled: Vec::new(),
+            gliding: Vec::new(),
+            scrolled: HashMap::new(),
+            placed: HashMap::new(),
             sheets_dirty: false,
             sheets_changed: false,
             adopted_dirty: false,
@@ -714,6 +736,8 @@ impl DocState {
             print_session: None,
             print_after_load: false,
             pdf: None,
+            viewer: None,
+            icons: crate::icons::Icons::new(),
             layout_epoch: 0,
             highlight_epoch: 0,
             custom_highlights: Vec::new(),
@@ -777,6 +801,10 @@ impl DocState {
             || self.sheets_changed
             || !self.animated.is_empty()
             || self.motion_waits
+            || self
+                .transition
+                .as_ref()
+                .is_some_and(|t| t.is_active() && t.dirty)
     }
 
     /// New media (viewport, scale, color scheme): full restyle, and
@@ -815,6 +843,7 @@ impl DocState {
         self.check_svgs();
         self.check_fonts();
         self.check_title();
+        self.check_icons();
         self.sync_canvases();
     }
 
@@ -832,6 +861,10 @@ impl DocState {
     /// [`Self::update_style_query`] for a question about one node.
     fn update_node_style(&mut self, node: NodeId) {
         self.restyle(Some(Asked::Node(node)));
+        if self.styles.has_container_queries() {
+            // (They ask for the sizes of boxes.)
+            self.flush_layout();
+        }
     }
 
     /// The viewport has the size the frame's box has in the parent document,
@@ -884,6 +917,14 @@ impl DocState {
             why
         });
         self.restyle_inner(asked);
+        for _ in 0..4 {
+            // Pseudo-elements that are nodes come and go with the styles.
+            if !self.fit_boxes() {
+                break;
+            }
+            self.restyle_inner(asked);
+        }
+        self.settle_top_layer();
         if let Some(why) = why
             && started.elapsed().as_millis() >= 20
         {
@@ -892,6 +933,24 @@ impl DocState {
                 if full { "full" } else { "incremental" },
                 started.elapsed().as_millis()
             );
+        }
+    }
+
+    /// Closed dialogs and popovers leave the top layer, but for those with a
+    /// transition of `overlay`.
+    fn settle_top_layer(&mut self) {
+        if !self.doc.top_layer().iter().any(|e| e.leaves) {
+            return;
+        }
+        let styles = &self.styles;
+        let gone = self.doc.settle_top_layer(|n| {
+            styles.get(n).is_some_and(|s| {
+                s.display != lumen_common::style::Display::None
+                    && s.property_text("overlay").is_some_and(|t| &**t == "auto")
+            })
+        });
+        if gone {
+            self.invalidate_layout();
         }
     }
 
@@ -956,7 +1015,8 @@ impl DocState {
             self.apply_style_damage(damage);
         }
         let now = std::time::Instant::now();
-        let started = self.styles.take_motion();
+        let mut started = self.styles.take_motion();
+        self.name_origins(&mut started);
         // New ones show their first value at once.
         let mut nodes: Vec<NodeId> = started.iter().map(|m| m.node).collect();
         nodes.append(&mut self.animated);
@@ -996,6 +1056,15 @@ impl DocState {
         }
     }
 
+    /// Whose pseudo-elements the nodes of `events` are.
+    fn name_origins(&self, events: &mut [lumen_common::style::MotionEvent]) {
+        for e in events {
+            if let Some(selector) = self.doc.generated_selector(e.node) {
+                e.origin = Some((self.doc.originating_element(e.node), selector.into()));
+            }
+        }
+    }
+
     /// Advance the animations of `nodes` (ascending; `None`: all).
     pub(crate) fn tick_motion(&mut self, nodes: Option<&[NodeId]>) {
         let input = StyleInput {
@@ -1012,7 +1081,8 @@ impl DocState {
             .style
             .tick_motion(&input, &mut self.styles, nodes);
         // (It may be the pass that sees a changed attribute.)
-        let events = self.styles.take_motion();
+        let mut events = self.styles.take_motion();
+        self.name_origins(&mut events);
         self.motion_waits |= !events.is_empty();
         if self.motion.len() < MOTION_LIMIT {
             self.motion.extend(events);
@@ -1024,7 +1094,7 @@ impl DocState {
     /// repaint for paint-only changes, move transformed boxes, relayout the
     /// changed subtrees otherwise.
     fn apply_style_damage(&mut self, damage: StyleDamage) {
-        let Some(changes) = self.styles.take_changes() else {
+        let Some(mut changes) = self.styles.take_changes() else {
             // A style engine that does not say what changed.
             if damage != StyleDamage::None {
                 self.invalidate_layout();
@@ -1041,6 +1111,10 @@ impl DocState {
             return;
         }
         self.note_style_scans(&changes);
+        self.take_transition_changes(&mut changes);
+        if changes.is_empty() {
+            return;
+        }
         if damage == StyleDamage::Relayout {
             self.queue_unloaded_images();
         }
@@ -1328,6 +1402,14 @@ impl DocState {
         // them to the new scroll ranges (elements that stopped scrolling or
         // were removed are dropped).
         self.layout.scroll = scroll_state;
+        if self.styles.has_scroll_queries() {
+            // (Known since the last frame; a layout measures only sizes.)
+            for (&n, size) in &self.used_container_sizes {
+                if size.scroll != Default::default() {
+                    self.layout.container_sizes.entry(n).or_default().scroll = size.scroll;
+                }
+            }
+        }
         self.clamp_scroll();
         self.store_used_scroll();
         self.geometry_changed();
@@ -1559,6 +1641,9 @@ impl DocState {
         let mut roots: HashSet<NodeId> = HashSet::new();
         for (i, change) in log.changes.iter().enumerate() {
             match change {
+                DomChange::Children { parent: node }
+                | DomChange::Attribute { element: node, .. }
+                    if self.in_transition(*node) => {}
                 DomChange::Children { parent } => {
                     // An element inserted (by itself) into `parent`: whether
                     // that changes layout depends on its style.
@@ -1594,6 +1679,13 @@ impl DocState {
                             && forms::is_text_control(&self.doc, *element))
                     {
                         self.invalidate_control(*element);
+                    }
+                    if changed.contains(ElementState::CHECKED)
+                        && self.doc.has_flat_tree()
+                        && let Some(select) = forms::option_select(&self.doc, *element)
+                        && crate::boxes::is_base_select(&self.doc, select)
+                    {
+                        self.fit_select(select);
                     }
                     // (Also when only the order in the top layer changed.)
                     if changed.intersects(ElementState::MODAL | ElementState::POPOVER_OPEN) {
@@ -1684,11 +1776,17 @@ impl DocState {
         };
         if el.namespace != Namespace::Html {
             self.sheets_dirty |= el.name == "style";
+            if el.is_script() {
+                self.script_candidate(node);
+            }
             return;
         }
         match el.name.as_str() {
             "style" => self.sheets_dirty = true,
-            "title" | "head" | "html" => self.title_dirty = true,
+            "title" | "head" | "html" => {
+                self.title_dirty = true;
+                self.icons.dirty |= !el.is("title");
+            }
             "script" => self.script_candidate(node),
             "picture" => self.check_picture(node),
             _ => {}
@@ -1705,6 +1803,11 @@ impl DocState {
                 self.svg_checks.push(node);
             }
             self.sheets_dirty |= el.name == "style" && !self.has_source(node);
+            if el.is_script() {
+                self.script_candidate(node);
+            } else if el.link_href().is_some() && self.links.insert(node) {
+                self.mark_visited(node);
+            }
             return;
         }
         if el.namespace != Namespace::Html {
@@ -1718,6 +1821,7 @@ impl DocState {
                 }
             }
             "link" => {
+                self.icons.dirty = true;
                 if !self.has_source(node) && css::stylesheet_link(&self.doc, el).is_some() {
                     self.sheets_dirty = true;
                 }
@@ -1764,6 +1868,13 @@ impl DocState {
             LAYOUT_ATTRS.contains(&name)
                 || (FORM_LAYOUT_ATTRS.contains(&name)
                     && forms::kind_of(el).is_some_and(|k| k != Kind::Form && k != Kind::Fieldset))
+                // (Its own text shows and hides with it.)
+                || (name == "open"
+                    && el.is("details")
+                    && self
+                        .doc
+                        .children(element)
+                        .any(|c| self.doc.text(c).is_some_and(|t| !t.trim().is_empty())))
         });
         // The element's own box may change: its parent's content changed.
         if name == "rows" || name == "cols" {
@@ -1798,6 +1909,9 @@ impl DocState {
         }
         if el.namespace != Namespace::Html || !self.doc.is_connected(element) {
             return;
+        }
+        if el.is("link") {
+            self.icons.dirty = true;
         }
         match (el.name.as_str(), name) {
             ("img", "src" | "srcset" | "sizes" | "crossorigin" | "loading")
@@ -1968,7 +2082,7 @@ impl DocState {
         let Some(kind) = scripts::script_kind(el) else {
             return;
         };
-        let src = el.attr("src").map(str::to_owned);
+        let src = el.script_src().map(str::to_owned);
         let nomodule = kind == scripts::ScriptKind::Classic && el.has_attr("nomodule");
         if src.is_none() && self.doc.children(node).next().is_none() {
             // Empty inline script: not started; text inserted later runs it.
@@ -2145,7 +2259,7 @@ impl DocState {
 
     /// Derive the cascade's sheet lists from `sources` and the adopted
     /// sheets; any difference from the current lists means `sheets_changed`.
-    fn flatten_sheets(&mut self) {
+    pub(crate) fn flatten_sheets(&mut self) {
         let (sheets, scoped) =
             cascade_sheets(&self.doc, &self.sources, &self.disabled_sheets, |scope| {
                 let registered = (scope == NodeId::ROOT)
@@ -2159,6 +2273,8 @@ impl DocState {
                     .chain(registered)
                     .collect()
             });
+        let mut sheets = sheets;
+        sheets.extend(self.transition.as_ref().and_then(|t| t.sheet().cloned()));
         let same_list = |a: &[Arc<dyn Stylesheet>], b: &[Arc<dyn Stylesheet>]| {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b))
         };
@@ -2321,6 +2437,7 @@ impl DocState {
                     self.flatten_sheets();
                     self.sheets_changed = true;
                 }
+                (Target::Icon(url), Payload::Icon(icon)) => self.icon_arrived(&url, icon),
                 (Target::Font { face, source }, Payload::Font(data)) => {
                     self.font_arrived(face, source, data)
                 }
@@ -3094,7 +3211,7 @@ impl DocState {
 
 /// The `scroll-margin` or `scroll-padding` (`kind`) of a box, percentages
 /// of the scrollport `port`.
-fn scroll_sides(s: &ComputedStyle, kind: &str, port: Size) -> EdgeSizes {
+pub(crate) fn scroll_sides(s: &ComputedStyle, kind: &str, port: Size) -> EdgeSizes {
     let side = |physical: &str, logical: &str, whole: f32| {
         [physical, logical]
             .iter()
@@ -3161,6 +3278,9 @@ impl DocState {
     /// `<path>`/`<circle>`/`<use>` under the pointer; the `<svg>` only where
     /// nothing is painted).
     pub(crate) fn hit_node(&self, point: Point, scroll: Point) -> Option<NodeId> {
+        if self.transition_hit(Point::new(point.x - scroll.x, point.y - scroll.y)) {
+            return self.doc.document_element();
+        }
         let hit = self.layout.hit_test_detail(point, scroll)?;
         Some(self.svg_shape_at(hit).unwrap_or(hit.node))
     }
@@ -3325,6 +3445,8 @@ impl DocState {
             dy -= ny - offset.y;
             if nx != offset.x || ny != offset.y {
                 self.set_scroll_offset(el, Point::new(nx, ny));
+                self.user_scrolled.push(el);
+                self.gliding.push(el);
                 // Chrome latches a scroll to the scroller that moved: the
                 // part past its end does not chain to outer scrollers (a
                 // popup's list does not scroll the page below it).
@@ -3553,7 +3675,7 @@ impl ScriptHost for DocState {
     }
 
     fn scripts_written(&mut self, nodes: &[NodeId]) {
-        let script = |n: &NodeId| self.doc.element(*n).is_some_and(|e| e.is("script"));
+        let script = |n: &NodeId| self.doc.element(*n).is_some_and(|e| e.is_script());
         self.written_scripts
             .extend(nodes.iter().copied().filter(script));
     }
@@ -3573,9 +3695,8 @@ impl ScriptHost for DocState {
             };
             // `script_candidate` handles the rest when the change log is
             // processed (and skips what started here).
-            if el.namespace != Namespace::Html
-                || !el.is("script")
-                || el.has_attr("src")
+            if !el.is_script()
+                || el.script_src().is_some()
                 || el.has_attr("nomodule")
                 || scripts::script_kind(el) != Some(scripts::ScriptKind::Classic)
                 || self.started.contains(&node)
@@ -3704,8 +3825,22 @@ impl ScriptHost for DocState {
         }
     }
 
+    fn view_transition(
+        &mut self,
+        step: lumen_common::script::TransitionStep,
+    ) -> Result<(), String> {
+        DocState::view_transition(self, step)
+    }
+
+    fn transition_places(&mut self, group: NodeId) -> Vec<String> {
+        DocState::transition_places(self, group)
+    }
+
     fn layout_rects(&mut self, node: NodeId) -> Vec<Rect> {
         self.update_node_style(node);
+        if self.in_transition(node) {
+            return self.layout_box(node).into_iter().collect();
+        }
         self.flush_layout();
         let rects = self.layout.document_rects_in(
             node,
@@ -3734,6 +3869,12 @@ impl ScriptHost for DocState {
 
     fn layout_box(&mut self, node: NodeId) -> Option<Rect> {
         self.update_node_style(node);
+        if self.in_transition(node) {
+            let style = self.styles.get(node).cloned();
+            let tree = self.transition_layout()?;
+            let i = tree.own_fragment(node, style.as_ref())?;
+            return Some(tree.element_rect(i));
+        }
         self.flush_layout();
         let i = self.layout.own_fragment(node, self.styles.get(node))?;
         Some(self.layout.element_rect(i))
@@ -3827,24 +3968,35 @@ impl ScriptHost for DocState {
             .set_animation(&mut self.styles, &base, animation);
     }
 
-    fn remove_animation(&mut self, node: NodeId, id: u32) {
+    fn remove_animation(
+        &mut self,
+        node: NodeId,
+        pseudo: Option<lumen_common::style::PseudoElement>,
+        id: u32,
+    ) {
         self.animated.push(node);
         self.services
             .style
-            .remove_animation(&mut self.styles, node, id);
+            .remove_animation(&mut self.styles, node, pseudo, id);
     }
 
     fn control_motion(
         &mut self,
         node: NodeId,
+        pseudo: Option<lumen_common::style::PseudoElement>,
         name: &str,
         transition: bool,
         control: lumen_common::style::MotionControl,
     ) {
         self.animated.push(node);
-        self.services
-            .style
-            .control_motion(&mut self.styles, node, name, transition, control);
+        self.services.style.control_motion(
+            &mut self.styles,
+            node,
+            pseudo,
+            name,
+            transition,
+            control,
+        );
     }
 
     fn take_motion(&mut self) -> Vec<lumen_common::style::MotionEvent> {
@@ -3997,7 +4149,8 @@ impl ScriptHost for DocState {
     fn hit_test(&mut self, point: Point) -> Option<NodeId> {
         self.update_style_query();
         self.flush_layout();
-        self.hit_node(point, self.viewport.scroll)
+        let node = self.hit_node(point, self.viewport.scroll)?;
+        Some(self.doc.originating_element(node))
     }
 
     fn caret_at(&mut self, point: Point) -> Option<(NodeId, u32)> {
@@ -4012,6 +4165,19 @@ impl ScriptHost for DocState {
 
     fn element_scroll(&mut self, element: NodeId) -> Option<ElementScroll> {
         self.scroll_info(element)
+    }
+
+    fn snap_target(
+        &mut self,
+        scroller: Option<NodeId>,
+        to: Point,
+        relative: bool,
+    ) -> Option<Point> {
+        let end = DocState::snap_target(self, scroller, to);
+        if !relative && self.styles.has_scroll_queries() {
+            self.placed(scroller, end.unwrap_or(to));
+        }
+        end
     }
 
     fn set_element_scroll(&mut self, element: NodeId, x: f32, y: f32) -> Option<Point> {
@@ -4448,13 +4614,22 @@ impl ScriptHost for DocState {
     }
 
     fn set_control_value(&mut self, element: NodeId, value: &str) -> bool {
-        self.script_set_value(element, value)
+        let changed = self.script_set_value(element, value);
+        if crate::boxes::is_base_select(&self.doc, element) {
+            self.fit_select(element);
+        }
+        changed
     }
 
     fn set_checked(&mut self, element: NodeId, checked: bool) {
         self.sync_forms_around(element);
         forms::set_checked(&mut self.doc, element, checked);
         self.sync_forms_flags();
+        if let Some(select) = forms::option_select(&self.doc, element)
+            && crate::boxes::is_base_select(&self.doc, select)
+        {
+            self.fit_select(select);
+        }
     }
 
     fn selection(&mut self, element: NodeId) -> Option<TextSelection> {
@@ -4524,6 +4699,10 @@ impl ScriptHost for DocState {
             // (A list box shows its options already.)
             if !crate::forms::is_dropdown(&self.doc, element) {
                 return false;
+            }
+            if crate::boxes::is_base_select(&self.doc, element) {
+                self.set_base_picker(element, true);
+                return true;
             }
             let popup = self.open_popup(element);
             let open = popup.is_some();

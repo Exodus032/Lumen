@@ -163,6 +163,53 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         }};
     }
 
+    // The node that is pseudo-element `selector` of `raw` (-1: none).
+    def!("pseudoNode", |sh, raw: u32, selector: String| -> i32 {
+        sh.with_doc(|d| {
+            let id = NodeId::from_index(raw as usize);
+            let found =
+                (raw as usize) < d.len() && d.node(id).is_element() && !d.generated(id).is_empty();
+            found
+                .then(|| d.find_generated(id, &selector))
+                .flatten()
+                .map_or(-1, |n| n.index() as i32)
+        })
+    });
+    // The snap position of a scroll of `raw` (-1: the document) to `x`, `y`;
+    // empty: it does not snap.
+    def!("snapTarget", |sh,
+                        raw: i32,
+                        x: f64,
+                        y: f64,
+                        relative: bool|
+     -> Vec<f64> {
+        let scroller = usize::try_from(raw).ok().map(NodeId::from_index);
+        let to = lumen_common::geom::Point::new(x as f32, y as f32);
+        let found = sh.host.borrow_mut().snap_target(scroller, to, relative);
+        found.map_or(Vec::new(), |p| vec![f64::from(p.x), f64::from(p.y)])
+    });
+    // A step of the document's view transition: the error or "".
+    def!("viewTransition", |sh,
+                            what: String,
+                            types: Option<Vec<String>>|
+     -> String {
+        use lumen_common::script::TransitionStep as Step;
+        let step = match what.as_str() {
+            "types" => Step::Types(types.map(|t| t.into_iter().map(Into::into).collect())),
+            "capture" => Step::Capture,
+            "activate" => Step::Activate,
+            "check" => Step::Check,
+            _ => Step::End,
+        };
+        let done = sh.host.borrow_mut().view_transition(step);
+        done.err().unwrap_or_default()
+    });
+    // Width, height and transform of a transition's group, old and new.
+    def!("transitionPlaces", |sh, raw: u32| -> Vec<String> {
+        let id = NodeId::from_index(raw as usize);
+        sh.host.borrow_mut().transition_places(id)
+    });
+
     // --- shadow trees -----------------------------------------------------------
     def!("attach", |sh,
                     ctx: Ctx<'js>,

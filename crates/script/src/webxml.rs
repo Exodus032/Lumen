@@ -3,26 +3,15 @@
 
 use std::rc::Rc;
 
-use lumen_common::Url;
 use lumen_common::dom::xml::{XML_DOCUMENT, XmlNode, split_name};
-use lumen_common::dom::{Document, ElementData, HtmlParser, NodeData};
+use lumen_common::dom::xml_parse::{self, named_entity};
+use lumen_common::dom::{Document, ElementData, NodeData, NodeId};
 use rquickjs::{Array, Ctx, Exception, Function, IntoJs, Object, Result, Value};
 
 use crate::natives::{Nullable, node};
 use crate::shared::Shared;
 use crate::xpath::{self, Evaluator, Item, NodeSet};
 use crate::{xml, xpath::Value as XValue};
-
-/// The text of `&name;` as HTML defines it (the XHTML DTDs' entities).
-pub(crate) fn named_entity(html: &dyn HtmlParser, name: &str) -> Option<String> {
-    let blank = Url::parse("about:blank").ok()?;
-    let mut doc = Document::new(blank);
-    let context = doc.create_element("span", Vec::new());
-    let source = format!("&{name};");
-    let nodes = html.parse_fragment(&mut doc, context, &source);
-    let text = doc.text(*nodes.first()?)?;
-    (text != source).then(|| text.to_owned())
-}
 
 /// `XPathResult` types as numbers.
 const NUMBER: u8 = 1;
@@ -110,19 +99,23 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         let named = |name: &str| named_entity(&*html, name);
         sh.with_doc_mut(|d| {
             let root = node(&ctx, d, raw)?;
-            let parsed = xml::parse_document(d, root, &src, &named);
+            let parsed = xml_parse::parse_document(d, root, &src, &named);
             if let Some(decl) = &parsed.declaration {
                 d.set_attribute(root, XML_DOCUMENT, decl.as_str());
             }
             if !parsed.errors.is_empty() {
-                xml::show_errors(d, root, &parsed.errors);
+                xml_parse::show_errors(d, root, &parsed.errors);
             }
             Ok(!parsed.errors.is_empty())
         })
     });
     def!("declaration", |sh, ctx, raw: u32| -> Result<String> {
         sh.with_doc(|d| {
-            let e = d.element(node(&ctx, d, raw)?);
+            let id = node(&ctx, d, raw)?;
+            if id == NodeId::ROOT {
+                return Ok(d.xml_declaration().to_owned());
+            }
+            let e = d.element(id);
             Ok(e.and_then(|e| e.attr(XML_DOCUMENT))
                 .unwrap_or("")
                 .to_owned())
@@ -242,7 +235,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         })
     });
     def!("isName", |_sh, _ctx, name: String| -> bool {
-        name.starts_with(xml::is_name_start) && name.chars().all(xml::is_name_char)
+        name.starts_with(xml_parse::is_name_start) && name.chars().all(xml_parse::is_name_char)
     });
     // Compile an XPath expression: `null` (a syntax error) or
     // `[prefixes, evaluate(id, attribute | null, type, uris)]`.

@@ -33,6 +33,7 @@ use lumen_import::{Bookmark, Kind, Profile, Report};
 
 use crate::chrome::BarItem;
 use crate::history::HistoryEntry;
+use crate::icons::{IconSheet, Icons};
 use crate::listing::{self, DownloadRow};
 use crate::settings::{
     LIVE_TABS_MAX, LIVE_TABS_MIN, MAX_STARTUP_PAGES, REVISION_FIELD, SearchEngine, Settings,
@@ -215,6 +216,10 @@ pub struct Pages {
     /// History as `about:history` renders it (copied by the shell when such
     /// a page loads).
     history: Mutex<Vec<HistoryEntry>>,
+    /// What `about:newtab` offers: names and addresses.
+    top_sites: Mutex<Vec<(String, String)>>,
+    /// The profile's site icons.
+    icons: Arc<Mutex<Icons>>,
     /// The session's downloads for `about:downloads`, newest first.
     downloads: Mutex<Vec<DownloadRow>>,
     /// The normal profile's site permissions ("Site settings").
@@ -285,6 +290,8 @@ impl Pages {
             memory: Mutex::default(),
             script_unavailable: AtomicBool::new(false),
             history: Mutex::default(),
+            top_sites: Mutex::default(),
+            icons: Arc::default(),
             downloads: Mutex::default(),
             permissions: Mutex::default(),
             autofill: Mutex::default(),
@@ -309,6 +316,8 @@ impl Pages {
                     .load(std::sync::atomic::Ordering::Relaxed),
             ),
             history: Mutex::default(),
+            top_sites: Mutex::default(),
+            icons: Arc::new(Mutex::new(Icons::incognito(Arc::clone(&self.icons)))),
             downloads: Mutex::default(),
             // Site settings show (and edit) the normal profile's decisions.
             permissions: Mutex::new(self.permissions()),
@@ -336,6 +345,28 @@ impl Pages {
 
     fn autofill(&self) -> Option<Arc<crate::autofill::Stores>> {
         lock(&self.autofill).clone()
+    }
+
+    /// Keeps the site icons in this file.
+    #[must_use]
+    pub fn with_icons(mut self, path: Option<PathBuf>) -> Pages {
+        if let Some(path) = path {
+            self.icons = Arc::new(Mutex::new(Icons::at(path)));
+        }
+        self
+    }
+
+    pub fn icons(&self) -> MutexGuard<'_, Icons> {
+        lock(&self.icons)
+    }
+
+    pub fn bookmark_items(&self) -> Vec<Bookmark> {
+        self.bookmarks().items().to_vec()
+    }
+
+    /// The sites `about:newtab` offers (set right before it loads).
+    pub fn set_top_sites(&self, sites: Vec<(String, String)>) {
+        *lock(&self.top_sites) = sites;
     }
 
     /// The history `about:history` shows (set right before it loads).
@@ -523,7 +554,11 @@ impl Fetcher for Pages {
                 }
                 "bookmarks" => {
                     let q = query_value(&request.url, "q");
-                    let body = listing::bookmarks_body(self.bookmarks().items(), &q);
+                    let body = listing::bookmarks_body(
+                        self.bookmarks().items(),
+                        &q,
+                        &mut IconSheet::new(&mut self.icons()),
+                    );
                     return Ok(self.page(&request.url, "Bookmarks", &body));
                 }
                 "history" => {
@@ -536,6 +571,7 @@ impl Fetcher for Pages {
                         &q,
                         now,
                         crate::sys::local_utc_offset(),
+                        &mut IconSheet::new(&mut self.icons()),
                     );
                     return Ok(self.page(&request.url, "History", &body));
                 }
@@ -561,7 +597,13 @@ impl Fetcher for Pages {
                             settings.search_name(),
                         )
                     };
-                    let html = crate::newtab::html(&theme, &template, name);
+                    let html = crate::newtab::html(
+                        &theme,
+                        &template,
+                        name,
+                        &lock(&self.top_sites),
+                        &mut IconSheet::new(&mut self.icons()),
+                    );
                     return Ok(html_response(&request.url, html));
                 }
                 "import" => {
@@ -1096,6 +1138,7 @@ fn page_html(url: &Url, title: &str, body: &str, theme: &Theme) -> Response {
         css(theme.warning),
         css(theme.button_hover),
     );
+    let icon = IconSheet::BASE;
     let html = format!(
         "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>{title}</title>\
          <meta name=\"color-scheme\" content=\"{scheme}\">\
@@ -1144,6 +1187,7 @@ fn page_html(url: &Url, title: &str, body: &str, theme: &Theme) -> Response {
          .side .item{{display:inline-block}}.side .sep{{display:none}}\
          .panes{{margin:0 16px;padding-top:16px}}input.wide,.about input[type=text]{{width:100%;box-sizing:border-box}}}}\
          .field{{display:inline-block;width:10em}}.about input[type=text]{{width:20em}}\
+         {icon}\
          .kind{{float:right;line-height:20px}}.about{{padding:0 0 8px 16px}}.about p{{margin:4px 0 8px}}\
          .license{{white-space:pre-wrap;overflow-wrap:break-word;font-size:12px;line-height:1.5;margin:14px 0}}</style></head>\n\
          <body><main{main_class}>{body}</main></body></html>\n"

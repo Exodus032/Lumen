@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
 use lumen_common::Url;
-use lumen_common::dom::{Document, ElementData, NodeId};
+use lumen_common::dom::xml::XmlNode;
+use lumen_common::dom::{Document, ElementData, NodeData, NodeId};
 use lumen_common::net::Destination;
 use lumen_common::style::Stylesheet;
 
@@ -96,6 +97,18 @@ pub(crate) fn sheet_decls(
     }
     for scope in scopes {
         for id in doc.descendants(scope) {
+            if let Some((href, media)) = instruction_sheet(doc, id) {
+                if let Some(url) = doc.resolve_url(&href) {
+                    decls.push(SheetDecl::Link {
+                        element: id,
+                        scope,
+                        url,
+                        media: media_list(media.as_deref()),
+                        asker: Asker::of(doc, id, InsertedBy::Parser),
+                    });
+                }
+                continue;
+            }
             let Some(el) = doc.element(id) else { continue };
             // (An SVG `<style>` styles the whole document too.)
             let is_style = el.is("style")
@@ -290,6 +303,38 @@ pub(crate) fn imports_of(
 pub(crate) fn is_css_type(t: &str) -> bool {
     let t = t.trim();
     t.is_empty() || t.eq_ignore_ascii_case("text/css")
+}
+
+/// The `href` and `media` of an `<?xml-stylesheet?>` before the root element
+/// of an XML document (CSS only).
+pub(crate) fn instruction_sheet(doc: &Document, id: NodeId) -> Option<(String, Option<String>)> {
+    let Some(XmlNode::Instruction { target }) = doc.xml_node(id) else {
+        return None;
+    };
+    if &**target != "xml-stylesheet" || !doc.is_xml() || doc.node(id).parent() != Some(doc.root()) {
+        return None;
+    }
+    let NodeData::Comment(data) = &doc.node(id).data else {
+        return None;
+    };
+    let attr = |name: &str| {
+        let mut rest = data.as_str();
+        while let Some((key, tail)) = rest.split_once('=') {
+            let tail = tail.trim_start();
+            let quote = tail.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            let (value, after) = tail[1..].split_once(quote)?;
+            if key.trim() == name {
+                return Some(value.replace("&amp;", "&"));
+            }
+            rest = after;
+        }
+        None
+    };
+    let css = attr("type").is_none_or(|t| is_css_type(&t));
+    if !css || attr("alternate").as_deref() == Some("yes") {
+        return None;
+    }
+    Some((attr("href")?, attr("media")))
 }
 
 /// `<link rel=stylesheet href>` (not alternate, not disabled), resolved.

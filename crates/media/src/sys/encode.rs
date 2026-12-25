@@ -19,7 +19,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
+    MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_CBR,
     eAVEncCommonRateControlMode_PeakConstrainedVBR,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -196,6 +196,8 @@ pub struct H264Config {
     pub bt709: bool,
     /// `profile_idc`: 66 (baseline), 77 (main) or 100 (high).
     pub profile: u8,
+    /// For a call: an even bit rate instead of an even quality.
+    pub live: bool,
 }
 
 /// H.264 without frame reordering: each input gives its
@@ -223,7 +225,11 @@ impl H264Encoder {
         set(
             &codec,
             &CODECAPI_AVEncCommonRateControlMode,
-            VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32),
+            VARIANT::from(if config.live {
+                eAVEncCommonRateControlMode_CBR.0 as u32
+            } else {
+                eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32
+            }),
         );
         set(
             &codec,
@@ -450,6 +456,7 @@ mod tests {
             gop: 300,
             bt709: false,
             profile: 66,
+            live: false,
         })
         .expect("encoder");
         let mut frame = VideoFrame::black(width, height, PixelFormat::Nv12, 0);

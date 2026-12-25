@@ -6,9 +6,8 @@
 use std::collections::HashSet;
 
 use lumen_common::dom::xml::{HTML_NS, XML_NS, XMLNS_NS, XmlNode, split_name};
+use lumen_common::dom::xml_parse::{is_name_char, is_name_start};
 use lumen_common::dom::{Document, Namespace, NodeData, NodeId};
-
-use crate::xml::{is_name_char, is_name_start};
 
 /// Operators per expression and expressions inside each other: parsing,
 /// evaluation and dropping recurse over them.

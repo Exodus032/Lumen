@@ -1,11 +1,13 @@
 //! Fake capture devices for tests and automation, like Chrome's
 //! `--use-fake-device-for-media-stream` (same names, picture sizes and
-//! rate): a camera showing a test pattern and microphones that beep. They
-//! touch no hardware.
+//! rate): a camera showing a test pattern and microphones that beep. Screens
+//! and windows to share are pages of made-up lines ([`displays`]). They
+//! touch no hardware and see nothing of the user's.
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use lumen_common::display_capture::Surface;
 use lumen_common::permissions::{
     CameraFormat, CaptureRequest, CaptureResult, MediaDevice, MediaKind,
 };
@@ -13,6 +15,8 @@ use lumen_common::tracks::{
     AUDIO_BLOCK, AUDIO_RATE, AudioBlock, FramePool, PixelFormat, TrackKind, TrackSource,
     VideoFrame, now_us,
 };
+
+use super::display::{Grabbed, Picture, Target, bounded};
 
 const CAMERA: &str = "/dev/video0";
 const SIZES: [(u32, u32); 7] = [
@@ -118,6 +122,148 @@ pub fn open(request: CaptureRequest) -> CaptureResult {
     }
 }
 
+// --- displays -----------------------------------------------------------------
+
+/// A made-up screen or window: title, size, whether its lines scroll, and
+/// when it closes.
+type Display = (Surface, &'static str, (u32, u32), bool, Option<Duration>);
+const DISPLAYS: [Display; 4] = [
+    (Surface::Monitor, "Fake Screen 1", (1920, 1080), true, None),
+    (Surface::Monitor, "Fake Screen 2", (1920, 1080), false, None),
+    (Surface::Window, "Fake Window", (801, 600), false, None),
+    (
+        Surface::Window,
+        "Fake Closing Window",
+        (640, 360),
+        true,
+        Some(Duration::from_millis(1500)),
+    ),
+];
+/// Lines a scrolling display moves by per picture.
+const SCROLL: usize = 8;
+
+pub fn displays() -> Vec<Target> {
+    let all = DISPLAYS.iter().enumerate();
+    all.map(|(i, d)| Target {
+        surface: d.0,
+        id: i as isize,
+        title: d.1.to_owned(),
+    })
+    .collect()
+}
+
+pub fn display(id: isize) -> Result<Box<dyn Picture>, String> {
+    let known = usize::try_from(id).ok().and_then(|i| DISPLAYS.get(i));
+    let &(_, _, size, moving, life) = known.ok_or("no such fake display")?;
+    Ok(Box::new(Lines {
+        size,
+        moving,
+        closes: life.map(|l| Instant::now() + l),
+        page: Vec::new(),
+        painted: (0, 0),
+        n: 0,
+        pool: FramePool::default(),
+    }))
+}
+
+/// Dark words on white with a colored square in each corner (green, red,
+/// blue, yellow).
+struct Lines {
+    size: (u32, u32),
+    moving: bool,
+    closes: Option<Instant>,
+    /// Two pictures' height of brightness, `painted` wide.
+    page: Vec<u8>,
+    painted: (u32, u32),
+    n: usize,
+    pool: FramePool,
+}
+
+impl Lines {
+    fn write(&mut self, (w, h): (u32, u32)) {
+        let (w, h) = (w as usize, h as usize);
+        self.page.clear();
+        self.page.resize(w * h * 2, 235);
+        let mut seed = 1u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as usize
+        };
+        for line in self.page.chunks_exact_mut(w * 16) {
+            let mut x = 8;
+            while x + 40 < w {
+                let word = 8 + random() % 32;
+                for (y, row) in line.chunks_exact_mut(w).enumerate().skip(4).take(8) {
+                    for (i, p) in row[x..x + word].iter_mut().enumerate() {
+                        if (i + y * 3) % 5 < 2 {
+                            *p = 40;
+                        }
+                    }
+                }
+                x += word + 8;
+            }
+        }
+    }
+}
+
+impl Picture for Lines {
+    fn size(&self) -> Option<(u32, u32)> {
+        Some(self.size)
+    }
+
+    fn moves(&self) -> bool {
+        self.moving
+    }
+
+    fn grab(&mut self, bound: Option<(u32, u32)>, _: bool) -> Grabbed {
+        if self.closes.is_some_and(|at| at <= Instant::now()) {
+            return Grabbed::Gone;
+        }
+        let size = bounded(self.size.0, self.size.1, bound);
+        let (width, height) = (size.0 & !1, size.1 & !1);
+        if self.painted != (width, height) {
+            self.painted = (width, height);
+            self.write((width, height));
+        }
+        let from = self.n * SCROLL % height as usize;
+        self.n += 1;
+        let page = &self.page;
+        Grabbed::Frame(self.pool.frame(width, height, PixelFormat::I420, |f| {
+            f.timestamp_us = now_us();
+            let (w, h) = (width as usize, height as usize);
+            let (luma, chroma) = f.data.split_at_mut(w * h);
+            luma.copy_from_slice(&page[from * w..][..w * h]);
+            chroma.fill(128);
+            let (u, v) = chroma.split_at_mut(w * h / 4);
+            let side = h / 8;
+            for (plane, c, w, h, side) in [
+                (luma, 0, w, h, side),
+                (u, 1, w / 2, h / 2, side / 2),
+                (v, 2, w / 2, h / 2, side / 2),
+            ] {
+                for (y, row) in plane.chunks_exact_mut(w).enumerate() {
+                    let at = match y {
+                        y if y < side => 0,
+                        y if y >= h - side => 2,
+                        _ => continue,
+                    };
+                    row[..side].fill(COLORS[at][c]);
+                    row[w - side..].fill(COLORS[at + 1][c]);
+                }
+            }
+        }))
+    }
+}
+
+/// The beeping microphone, as the sound of the system.
+pub fn system_audio() -> CaptureResult {
+    open(CaptureRequest::Microphone {
+        id: "default".to_owned(),
+        channels: 2,
+        voice: false,
+    })
+}
+
 fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> Result<(), String> {
     std::thread::Builder::new()
         .name(name.to_owned())
@@ -147,10 +293,12 @@ fn camera(out: &TrackSource, format: CameraFormat, stop: &Stop) {
     }
 }
 
+/// Green, red, blue, yellow.
+const COLORS: [[u8; 3]; 4] = [[145, 54, 34], [81, 90, 240], [41, 240, 110], [210, 16, 146]];
+
 /// Four quadrants (green, red, blue, yellow) and a white square that moves
 /// along the middle, one tenth of the width per frame.
 fn paint(frame: &mut VideoFrame, n: u32) {
-    const COLORS: [[u8; 3]; 4] = [[145, 54, 34], [81, 90, 240], [41, 240, 110], [210, 16, 146]];
     let (w, h) = (frame.width as usize, frame.height as usize);
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let (luma, chroma) = frame.data.split_at_mut(w * h);

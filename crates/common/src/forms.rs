@@ -251,6 +251,8 @@ pub struct ControlState {
     /// Checkedness (checkbox/radio) or selectedness (`<option>`) dirty flag.
     /// The checkedness/selectedness itself is `ElementState::CHECKED`.
     pub dirty_checked: bool,
+    /// The user changed it, or tried to submit its form.
+    pub touched: bool,
     /// Selection in the value (text controls).
     pub selection: TextSelection,
     /// Scroll offset of the inner text in CSS px (x for `<input>`, x/y for

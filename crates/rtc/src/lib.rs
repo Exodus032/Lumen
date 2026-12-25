@@ -1,5 +1,5 @@
 //! WebRTC for Lumen: SDP and JSEP, ICE with STUN and TURN, DTLS 1.2, SCTP
-//! data channels, and Opus and VP8 over SRTP.
+//! data channels, and Opus, VP8, H.264 and (received) VP9 over SRTP.
 //!
 //! The protocol modules (`stun`, `turn`, `ice`, `dtls`, `sctp`) do no IO:
 //! packets and the time go in, packets and events come out, so tests run
@@ -99,8 +99,8 @@ impl rtc::RtcService for Rtc {
         ))
     }
 
-    fn codecs(&self, kind: rtc::MediaKind) -> Vec<rtc::CodecInfo> {
-        transceiver::capabilities(kind)
+    fn codecs(&self, kind: rtc::MediaKind, sending: bool) -> Vec<rtc::CodecInfo> {
+        transceiver::capabilities(kind, sending)
     }
 
     fn header_extensions(&self, kind: rtc::MediaKind) -> Vec<String> {
