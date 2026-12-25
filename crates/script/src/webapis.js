@@ -432,6 +432,7 @@ define(LargestContentfulPaint, ['renderTime', 'loadTime', 'size', 'id', 'url', '
 getters(LargestContentfulPaint.prototype, { element() { return shown(this[KEY].node); } });
 define(LayoutShift, ['value', 'hadRecentInput', 'lastInputTime', 'sources'], ['value', 'hadRecentInput', 'lastInputTime', 'sources']);
 define(LayoutShiftAttribution, ['previousRect', 'currentRect']);
+I.defineProps(LayoutShiftAttribution.prototype, { toJSON() { return { previousRect: this.previousRect, currentRect: this.currentRect }; } });
 getters(LayoutShiftAttribution.prototype, { node() { return shown(this[KEY].node); } });
 define(PerformanceLongTaskTiming, ['attribution'], ['attribution']);
 define(TaskAttributionTiming, ['containerType', 'containerSrc', 'containerId', 'containerName'], ['containerType', 'containerSrc', 'containerId', 'containerName']);

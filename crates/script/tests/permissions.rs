@@ -162,7 +162,7 @@ fn notification_permission_follows_the_prompt_answer() {
     assert_eq!(req.tag, "t1");
     assert_eq!(req.origin, ORIGIN);
     a.ctx.run_pending(Instant::now() + Duration::from_millis(5));
-    store.notification_event(ORIGIN, req.id, NotificationEventKind::Click);
+    store.notification_event(ORIGIN, req.id, NotificationEventKind::Click, "");
     wait_for(
         &mut a,
         "log.join()",

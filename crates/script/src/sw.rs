@@ -23,11 +23,13 @@
 //! caches persist across restarts. Registrations persist per profile in a
 //! small TSV (`set_persist_path`).
 
+mod host;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -36,9 +38,11 @@ use lumen_common::EngineServices;
 use lumen_common::Url;
 use lumen_common::csp::{Csp, Directive};
 use lumen_common::fetch::method_name;
+use lumen_common::msg::TabId;
 use lumen_common::net::{
-    Client, Destination, EventSourceConn, EventSourceRequest, FetchStream, Fetcher, Method,
-    Request, Response, ResponseHead, Tainting, WebSocketConn, WebSocketRequest,
+    CacheMode, Client, Credentials, Destination, EventSourceConn, EventSourceRequest, FetchStream,
+    Fetcher, Method, Mode, Request, Response, ResponseHead, Tainting, WebSocketConn,
+    WebSocketRequest,
 };
 use rquickjs::{Array, ArrayBuffer, Ctx, Exception, Function, Object, Result, Value};
 
@@ -46,6 +50,8 @@ use crate::hub::{OriginKey, Parcel};
 use crate::natives::{Nullable, js_bytes};
 use crate::shared::Shared;
 use crate::worker::{self, FromWorker, ToWorker, WorkerOptions};
+
+pub use host::ServiceWorkerHost;
 
 /// How long a service worker may take to answer a `fetch` event before the
 /// request falls back to the network (a hung worker must not hang the page).
@@ -100,6 +106,7 @@ struct RegState {
     previous: Option<Replaced>,
     /// `register()` calls answered when the started worker evaluated.
     jobs: Vec<Job>,
+    preload: host::Preload,
 }
 
 /// A worker's script, module flag, text and version.
@@ -192,6 +199,7 @@ impl Registration {
                 runtime: None,
                 previous: None,
                 jobs: Vec::new(),
+                preload: host::Preload::default(),
             }),
             start_lock: Mutex::new(()),
         }
@@ -413,9 +421,17 @@ struct SwState {
 }
 
 /// A document's endpoint for service worker messages and control changes.
-/// Registered lazily when its realm first touches `navigator.serviceWorker`.
+/// Registered when its realm starts if its origin has a registration, else
+/// when it first touches `navigator.serviceWorker`.
 pub(crate) struct SwClient {
     pub id: u32,
+    /// `Client.id`.
+    uuid: String,
+    pub tab: Option<TabId>,
+    /// In a frame.
+    nested: bool,
+    visible: AtomicBool,
+    focused: AtomicBool,
     pub url: Url,
     pub origin: String,
     queue: Mutex<Vec<ClientMsg>>,
@@ -435,6 +451,8 @@ pub(crate) enum ClientMsg {
     State { info: Vec<String> },
     /// The worker a `Done` introduced can be announced (`updatefound`).
     Found { info: Vec<String> },
+    /// `WindowClient.navigate()`.
+    Navigate { url: String },
     /// A `register()`/`update()` promise resolves.
     Done { info: Vec<String>, job: u32 },
     Rejected {
@@ -445,6 +463,24 @@ pub(crate) enum ClientMsg {
 }
 
 impl SwClient {
+    /// What `clients` in a worker knows of it.
+    fn row(&self) -> Vec<String> {
+        let flag = |flag: &AtomicBool| u8::from(flag.load(Ordering::Relaxed)).to_string();
+        vec![
+            self.id.to_string(),
+            self.uuid.clone(),
+            self.url.as_str().to_owned(),
+            if self.nested { "nested" } else { "top-level" }.to_owned(),
+            flag(&self.visible),
+            flag(&self.focused),
+        ]
+    }
+
+    pub(crate) fn set_view(&self, visible: bool, focused: bool) {
+        self.visible.store(visible, Ordering::Relaxed);
+        self.focused.store(focused, Ordering::Relaxed);
+    }
+
     fn wake(&self) {
         if let Some(wake) = &self.waker {
             wake();
@@ -479,6 +515,7 @@ impl ClientMsg {
             ClientMsg::Controller { info } => ("controller", &info[..], Vec::new()),
             ClientMsg::State { info } => ("state", &info[..], Vec::new()),
             ClientMsg::Found { info } => ("found", &info[..], Vec::new()),
+            ClientMsg::Navigate { url } => ("navigate", &[][..], vec![url.clone()]),
             ClientMsg::Done { info, job } => ("done", &info[..], vec![job.to_string()]),
             ClientMsg::Rejected { job, name, message } => (
                 "rejected",
@@ -506,6 +543,9 @@ pub struct ServiceWorkers {
     pub(crate) storage: Arc<crate::storage::SiteStorage>,
     persist: Mutex<Option<PathBuf>>,
     next_fetch: AtomicU32,
+    outside: Mutex<host::Outside>,
+    /// Ids given to documents that are still loading (`resultingClientId`).
+    reserved: Mutex<Vec<(Url, String)>>,
     /// The manager's own allocation: registrations hold a `Weak` of it.
     self_ref: Mutex<Weak<ServiceWorkers>>,
 }
@@ -536,6 +576,8 @@ impl ServiceWorkers {
             storage,
             persist: Mutex::new(None),
             next_fetch: AtomicU32::new(1),
+            outside: Mutex::default(),
+            reserved: Mutex::default(),
             self_ref: Mutex::new(Weak::new()),
         });
         *sw.self_ref.lock().unwrap() = Arc::downgrade(&sw);
@@ -547,7 +589,7 @@ impl ServiceWorkers {
     }
 
     /// Load persisted registrations from `path` (TSV: origin, script, scope,
-    /// module) and persist later changes there.
+    /// module, navigation preload and its header) and persist later changes there.
     pub(crate) fn set_persist_path(&self, path: Option<PathBuf>) {
         *self.persist.lock().unwrap() = path.clone();
         let Some(path) = path else {
@@ -577,6 +619,13 @@ impl ServiceWorkers {
                 scope,
                 module,
             );
+            {
+                let preload = &mut reg.state().preload;
+                preload.enabled = cols.next() == Some("1");
+                if let Some(header) = cols.next() {
+                    preload.header = header.replace("%09", "\t").replace("%25", "%");
+                }
+            }
             state.regs.push(Arc::new(reg));
         }
     }
@@ -628,11 +677,13 @@ impl ServiceWorkers {
             .map(|r| {
                 let st = r.state();
                 format!(
-                    "{}\t{}\t{}\t{}\n",
+                    "{}\t{}\t{}\t{}\t{}\t{}\n",
                     r.origin,
                     st.script_url.as_str(),
                     r.scope.as_str(),
-                    u8::from(st.module)
+                    u8::from(st.module),
+                    u8::from(st.preload.enabled),
+                    st.preload.header.replace('%', "%25").replace('\t', "%09"),
                 )
             })
             .collect();
@@ -847,6 +898,7 @@ impl ServiceWorkers {
         self.save_locked(&state);
         drop(state);
         reg.stop_runtime();
+        self.close_notes(id);
         Some(reg)
     }
 
@@ -938,10 +990,18 @@ impl ServiceWorkers {
 
     // --- clients ---------------------------------------------------------
 
+    /// Whether documents of `origin` may be somebody's clients.
+    pub(crate) fn serves(&self, origin: &str) -> bool {
+        let state = self.inner.lock().unwrap();
+        state.regs.iter().any(|r| r.origin == origin)
+    }
+
     pub(crate) fn new_client(
         self: &Arc<Self>,
         url: Url,
         origin: String,
+        tab: Option<TabId>,
+        nested: bool,
         waker: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Arc<SwClient> {
         let id = {
@@ -950,8 +1010,18 @@ impl ServiceWorkers {
             state.next_client = state.next_client.wrapping_add(1).max(1);
             id
         };
+        let reserved = {
+            let mut reserved = self.reserved.lock().unwrap();
+            let at = reserved.iter().position(|(at, _)| *at == url);
+            at.map(|at| reserved.remove(at).1)
+        };
         let client = Arc::new(SwClient {
             id,
+            uuid: reserved.unwrap_or_else(uuid),
+            tab,
+            nested,
+            visible: AtomicBool::new(false),
+            focused: AtomicBool::new(false),
             origin,
             url,
             queue: Mutex::new(Vec::new()),
@@ -963,7 +1033,16 @@ impl ServiceWorkers {
             .unwrap()
             .clients
             .insert(id, Arc::downgrade(&client));
+        self.window_arrived(&client);
         client
+    }
+
+    fn live_clients(&self) -> Vec<Arc<SwClient>> {
+        let state = self.inner.lock().unwrap();
+        let mut clients: Vec<_> = state.clients.values().filter_map(Weak::upgrade).collect();
+        drop(state);
+        clients.sort_unstable_by_key(|c| c.id);
+        clients
     }
 
     fn push_to_client(&self, id: u32, msg: ClientMsg) {
@@ -976,11 +1055,7 @@ impl ServiceWorkers {
 
     /// Queue `msg()` for every live client `wanted` picks.
     fn notify(&self, wanted: impl Fn(&SwClient) -> bool, msg: impl Fn() -> ClientMsg) {
-        let clients: Vec<Arc<SwClient>> = {
-            let state = self.inner.lock().unwrap();
-            state.clients.values().filter_map(Weak::upgrade).collect()
-        };
-        for client in clients {
+        for client in self.live_clients() {
             if wanted(&client) {
                 client.queue.lock().unwrap().push(msg());
                 client.wake();
@@ -997,15 +1072,10 @@ impl ServiceWorkers {
     }
 
     /// Documents of `reg`'s origin: those in its scope, or `all`.
-    fn clients_of(&self, reg: &Registration, all: bool) -> Vec<(u32, String)> {
-        let state = self.inner.lock().unwrap();
-        state
-            .clients
-            .values()
-            .filter_map(Weak::upgrade)
-            .filter(|c| c.origin == reg.origin && (all || scope_matches(&reg.scope, &c.url)))
-            .map(|c| (c.id, c.url.as_str().to_owned()))
-            .collect()
+    fn clients_of(&self, reg: &Registration, all: bool) -> Vec<Arc<SwClient>> {
+        let mut clients = self.live_clients();
+        clients.retain(|c| c.origin == reg.origin && (all || scope_matches(&reg.scope, &c.url)));
+        clients
     }
 
     // --- events from worker threads --------------------------------------
@@ -1133,7 +1203,32 @@ impl ServiceWorkers {
             return Ok(None);
         };
         let id = self.next_fetch.fetch_add(1, Ordering::Relaxed);
+        let navigation = request.destination.is_navigation();
+        let preload = self.preload(&reg, request);
+        // (The newest document of that address: a request does not name its
+        // own.)
+        let client_id = controlled_client(request)
+            .filter(|_| !navigation)
+            .and_then(|url| {
+                let clients = self.live_clients();
+                let client = clients.iter().rev().find(|c| c.url == *url);
+                client.map(|c| c.uuid.clone())
+            });
+        let resulting = navigation.then(|| {
+            let id = uuid();
+            let mut reserved = self.reserved.lock().unwrap();
+            reserved.retain(|(url, _)| *url != request.url);
+            // (Those that became no document.)
+            if reserved.len() >= 16 {
+                reserved.remove(0);
+            }
+            reserved.push((request.url.clone(), id.clone()));
+            id
+        });
         let desc = SwRequestDesc {
+            client_id: client_id.unwrap_or_default(),
+            resulting_client_id: resulting.unwrap_or_default(),
+            preload: preload.is_some(),
             url: request.url.as_str().to_owned(),
             method: method_name(request.method).to_owned(),
             headers: request
@@ -1143,7 +1238,32 @@ impl ServiceWorkers {
                 .collect(),
             body: request.body.clone(),
             destination: destination_name(request.destination).to_owned(),
-            redirect: request.redirect,
+            // (The page follows the redirects of a navigation.)
+            redirect: if navigation {
+                lumen_common::net::Redirect::Manual
+            } else {
+                request.redirect
+            },
+            mode: match request.mode {
+                Mode::Navigate => "navigate",
+                Mode::SameOrigin => "same-origin",
+                Mode::NoCors => "no-cors",
+                Mode::Cors => "cors",
+            },
+            credentials: match request.credentials {
+                Credentials::Include => "include",
+                Credentials::SameOrigin => "same-origin",
+                Credentials::Omit => "omit",
+            },
+            cache: match request.cache {
+                CacheMode::Default => "default",
+                CacheMode::Reload => "reload",
+                CacheMode::NoStore => "no-store",
+            },
+            referrer: request
+                .referrer
+                .as_ref()
+                .map_or_else(String::new, |url| url.as_str().to_owned()),
             client_url: controlled_client(request).map(|u| u.as_str().to_owned()),
         };
         let (reply_tx, reply_rx) = mpsc::channel();
@@ -1157,6 +1277,9 @@ impl ServiceWorkers {
             .is_err()
         {
             return Ok(None);
+        }
+        if let Some(preload) = preload {
+            preload.start(id, runtime.tx.clone());
         }
         Ok(match reply_rx.recv_timeout(FETCH_TIMEOUT) {
             Ok(Some(reply)) => Some(Response {
@@ -1285,6 +1408,16 @@ fn controlled_client(request: &Request) -> Option<&Url> {
         .as_ref()
         .filter(|url| matches!(url.scheme(), "http" | "https"))
         .or(request.top_level.as_ref())
+}
+
+/// A random (version 4) UUID.
+fn uuid() -> String {
+    let mut b = crate::natives::random_bytes(16);
+    b[6] = b[6] & 0x0F | 0x40;
+    b[8] = b[8] & 0x3F | 0x80;
+    let hex = |part: &[u8]| part.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let [a, b, c, d, e] = [&b[..4], &b[4..6], &b[6..8], &b[8..10], &b[10..]].map(hex);
+    format!("{a}-{b}-{c}-{d}-{e}")
 }
 
 fn scope_matches(scope: &Url, url: &Url) -> bool {
@@ -1510,7 +1643,7 @@ impl Fetcher for ServiceWorkerFetcher {
 // ---------------------------------------------------------------------------
 
 impl ServiceWorkers {
-    fn clients_of_reg(&self, reg: u32, all: bool) -> Option<Vec<(u32, String)>> {
+    fn clients_of_reg(&self, reg: u32, all: bool) -> Option<Vec<Arc<SwClient>>> {
         let reg = self.registration(reg)?;
         Some(self.clients_of(&reg, all))
     }
@@ -1519,7 +1652,7 @@ impl ServiceWorkers {
         if let Some(registration) = self.registration(reg) {
             let info = registration.info();
             let own = self.clients_of(&registration, true);
-            if own.iter().any(|(id, _)| *id == client) {
+            if own.iter().any(|c| c.id == client) {
                 self.push_to_client(client, ClientMsg::Message { info, wire });
             }
         }
@@ -1880,6 +2013,12 @@ pub(crate) fn install_page<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object
             })?,
         )?;
     }
+    let sh = s.clone();
+    let origin = move || sh.origin().ascii_serialization();
+    out.set(
+        "outside",
+        host::natives(ctx, Arc::downgrade(&s.sw), origin)?,
+    )?;
     Ok(out)
 }
 
@@ -1899,9 +2038,42 @@ pub(crate) fn install_worker<'js>(
     let manager = s.caches.as_ref().and_then(std::sync::Weak::upgrade);
     let origin_fn = { Rc::new(move || origin.clone()) as Rc<dyn Fn() -> Option<String>> };
     cache_natives(ctx, n, manager.clone(), origin_fn)?;
-    let Some(_) = sw else {
+    let Some(sw) = sw else {
         return Ok(());
     };
+    let own = sw.origin.clone();
+    n.set(
+        "outside",
+        host::natives(ctx, sw.manager.clone(), move || own.clone())?,
+    )?;
+    host::window_natives(ctx, n, &sw.manager, sw.reg)?;
+    {
+        let ws = s.clone();
+        // `registration.unregister()` and `update()`.
+        n.set(
+            "swUnregister",
+            Function::new(ctx.clone(), move || -> bool {
+                let sw = ws.sw.as_ref();
+                sw.and_then(|sw| Some(sw.manager.upgrade()?.unregister(&sw.origin, sw.reg)))
+                    .unwrap_or(false)
+            })?,
+        )?;
+    }
+    {
+        let ws = s.clone();
+        n.set(
+            "swUpdate",
+            Function::new(ctx.clone(), move || {
+                // (No document waits for it.)
+                let job = Job { client: 0, id: 0 };
+                if let Some(sw) = ws.sw.as_ref()
+                    && let Some(manager) = sw.manager.upgrade()
+                {
+                    let _ = manager.update(&sw.origin, sw.reg, job);
+                }
+            })?,
+        )?;
+    }
     {
         let ws = s.clone();
         n.set(
@@ -2012,8 +2184,8 @@ pub(crate) fn install_worker<'js>(
                 manager
                     .clients_of_reg(sw.reg, all)
                     .unwrap_or_default()
-                    .into_iter()
-                    .map(|(id, url)| vec![id.to_string(), url, "window".to_owned()])
+                    .iter()
+                    .map(|client| client.row())
                     .collect()
             })?,
         )?;
@@ -2099,7 +2271,15 @@ pub(crate) struct SwRequestDesc {
     pub body: Option<Vec<u8>>,
     pub destination: String,
     pub redirect: lumen_common::net::Redirect,
+    pub mode: &'static str,
+    pub credentials: &'static str,
+    pub cache: &'static str,
+    pub referrer: String,
     pub client_url: Option<String>,
+    pub client_id: String,
+    pub resulting_client_id: String,
+    /// A [`ToWorker::Preload`] follows.
+    pub preload: bool,
 }
 
 /// What the worker answered with `respondWith`.

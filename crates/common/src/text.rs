@@ -117,6 +117,8 @@ pub struct FontSettings {
     pub no_fake_bold: bool,
     pub no_fake_italic: bool,
     pub no_fake_caps: bool,
+    /// `font-stretch` in tenths of a percent (0: `normal`).
+    pub stretch: u16,
     /// The language system: `font-language-override`, else the content
     /// language (`None` for English, whose forms are the fonts' default).
     pub language: Option<Box<str>>,
@@ -203,6 +205,10 @@ impl TextSystem for ScopedText<'_> {
 
     fn control_char_widths(&self, font: &FontDescriptor) -> ControlCharWidths {
         self.system.control_char_widths(&self.scoped(font))
+    }
+
+    fn em_ascent(&self, font: &FontDescriptor) -> f32 {
+        self.system.em_ascent(&self.scoped(font))
     }
 
     fn shape_with_direction(
@@ -380,6 +386,18 @@ pub trait TextSystem: Send + Sync {
     /// widen a line of `line-height: normal`).
     fn face_metrics(&self, _key: FontKey, _size: f32) -> Option<FontMetrics> {
         None
+    }
+
+    /// How much of the em box (`font.size` px) of the primary font matched
+    /// by `font` is above the baseline.
+    fn em_ascent(&self, font: &FontDescriptor) -> f32 {
+        let m = self.font_metrics(font);
+        let height = m.ascent + m.descent;
+        if height > 0.0 {
+            m.ascent * font.size / height
+        } else {
+            font.size
+        }
     }
 
     /// Shape `text` (already whitespace-processed by layout, and a single

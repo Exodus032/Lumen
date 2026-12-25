@@ -118,6 +118,7 @@ impl SessionHistory {
                 entries: Arc::new(self.entries.iter().map(Entry::nav).collect()),
                 at: self.index,
             },
+            discarded: false,
         }
     }
 

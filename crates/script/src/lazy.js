@@ -4,7 +4,7 @@
 const { I, N } = this;
 I.loadChunk('win');
 I.loadChunk('streams');
-const { ID, KEY, EventTarget, Event, ProgressEvent, dispatch, evs, domErr, defineProps, getters, report } = I;
+const { ID, KEY, EventTarget, Event, ProgressEvent, dispatch, evs, domErr, defineProps, getters, report, illegal } = I;
 const G = globalThis;
 // (Defined by the `win` chunk; workers have none.)
 const needArgs = I.needArgs || (I.needArgs = (got, n, m, iface) => {
@@ -34,7 +34,7 @@ function concat(parts) {
 
 // --- AbortController / AbortSignal ------------------------------------------
 class AbortSignal extends EventTarget {
-  constructor() { super(); throw new TypeError('Illegal constructor'); }
+  constructor() { illegal(); }
   static abort(reason) { const s = newSignal(); signalAbort(s, reason); return s; }
   static timeout(ms) { const s = newSignal(); setTimeout(() => signalAbort(s, domErr('TimeoutError', 'signal timed out')), +ms || 0); return s; }
   static any(signals) {
@@ -84,6 +84,7 @@ class Blob {
   arrayBuffer() { const b = this[KEY].bytes; return Promise.resolve(b.buffer.slice(b.byteOffset, b.byteOffset + b.length)); }
   bytes() { return Promise.resolve(this[KEY].bytes.slice()); }
   stream() { return I.streamFromBytes(this[KEY].bytes); }
+  textStream() { return this.stream().pipeThrough(new G.TextDecoderStream()); }
 }
 class File extends Blob {
   constructor(parts, name, opts = {}) {
@@ -94,6 +95,7 @@ class File extends Blob {
   get name() { return this[KEY].name; }
   get lastModified() { return this[KEY].lastModified; }
   get webkitRelativePath() { return this[KEY].rel ?? ''; }
+  get lastModifiedDate() { return new Date(this[KEY].lastModified); }
 }
 // A `File` over a file the user chose or dropped (an `F` handle): the
 // metadata snapshot now, the bytes read from disk on first use.
@@ -141,7 +143,7 @@ class FileReader extends EventTarget {
 }
 I.lateHandlers(FileReader, type => ' loadstart progress abort error load loadend '.includes(` ${type} `));
 for (const [m, conv] of [['readAsText', b => N.utf8Decode(toLatin1(b[KEY].bytes), false, false)], ['readAsDataURL', dataUrlOf], ['readAsArrayBuffer', b => b[KEY].bytes.slice().buffer], ['readAsBinaryString', b => toLatin1(b[KEY].bytes)]]) {
-  FileReader.prototype[m] = function (blob) {
+  FileReader.prototype[m] = { [m](blob) {
     const k = this[KEY];
     k.state = 1;
     dispatch(this, new ProgressEvent('loadstart'));
@@ -152,9 +154,9 @@ for (const [m, conv] of [['readAsText', b => N.utf8Decode(toLatin1(b[KEY].bytes)
       dispatch(this, new ProgressEvent('load', { lengthComputable: true, loaded: blob.size, total: blob.size }));
       dispatch(this, new ProgressEvent('loadend'));
     }, 0);
-  };
+  } }[m];
 }
-FileReader.EMPTY = 0; FileReader.LOADING = 1; FileReader.DONE = 2;
+for (const o of [FileReader, FileReader.prototype]) for (const [k, value] of [['EMPTY', 0], ['LOADING', 1], ['DONE', 2]]) Object.defineProperty(o, k, { value, enumerable: true });
 
 // --- FormData -------------------------------------------------------------------
 class FormData {
@@ -165,7 +167,7 @@ class FormData {
     const F = I.F || (I.F = N.forms());
     let sid = null;
     if (submitter != null) {
-      sid = I.idOf(submitter, 'submitter');
+      sid = I.idOf(submitter);
       if (!F.isSubmitButton(sid)) throw new TypeError("Failed to construct 'FormData': The specified element is not a submit button.");
       if (F.owner(sid) !== form[ID]) throw domErr('NotFoundError', "Failed to construct 'FormData': The specified element is not owned by this form element.");
     }
@@ -320,6 +322,11 @@ const bodyMixin = {
     return readAll(c.reader).then(bytes => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length));
   },
   bytes() { return this.arrayBuffer().then(ab => new Uint8Array(ab)); },
+  textStream() {
+    const { stream } = this[KEY].body;
+    if (this.bodyUsed || (stream && stream.locked)) throw new TypeError(`Failed to execute 'textStream' on '${this instanceof Request ? 'Request' : 'Response'}': body stream ${this.bodyUsed ? 'already read' : 'is locked'}`);
+    return (this.body || new G.ReadableStream({ start(c) { c.close(); } })).pipeThrough(new G.TextDecoderStream());
+  },
   blob() { const type = this.headers.get('content-type') || ''; return this.arrayBuffer().then(ab => new Blob([ab], { type })); },
   formData() {
     return this.text().then(t => {
@@ -352,16 +359,17 @@ function makeBody(init) {
 
 // --- Request / Response -----------------------------------------------------
 const METHODS = /^(GET|HEAD|POST|PUT|DELETE|PATCH|OPTIONS)$/i;
+const POLICIES = '  no-referrer no-referrer-when-downgrade same-origin origin strict-origin origin-when-cross-origin strict-origin-when-cross-origin unsafe-url ';
 class Request {
   constructor(input, init = {}) {
     let base = {};
     if (input instanceof Request) {
       const k = input[KEY];
-      base = { url: k.url, method: k.method, headers: new Headers(k.headers), mode: k.mode, credentials: k.credentials, cache: k.cache, redirect: k.redirect, signal: k.signal, body: k.body, integrity: k.integrity };
+      base = { url: k.url, method: k.method, headers: new Headers(k.headers), mode: k.mode, credentials: k.credentials, cache: k.cache, redirect: k.redirect, signal: k.signal, body: k.body, integrity: k.integrity, referrerPolicy: k.referrerPolicy, keepalive: k.keepalive, referrer: k.referrer };
     } else {
       const href = N.resolve(String(input));
       if (href == null) throw new TypeError(`Failed to construct 'Request': Invalid URL '${input}'`);
-      base = { url: href, method: 'GET', headers: new Headers(), mode: 'cors', credentials: 'same-origin', cache: 'default', redirect: 'follow', signal: null, body: makeBody([null]), destination: '' };
+      base = { url: href, method: 'GET', headers: new Headers(), mode: 'cors', credentials: 'same-origin', cache: 'default', redirect: 'follow', signal: null, body: makeBody([null]), destination: '', referrerPolicy: '', keepalive: false };
     }
     const method = init.method !== undefined ? String(init.method) : base.method;
     if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(method)) throw new TypeError(`'${method}' is not a valid HTTP method.`);
@@ -369,14 +377,19 @@ class Request {
       url: base.url,
       method: METHODS.test(method) ? method.toUpperCase() : method,
       headers: init.headers !== undefined ? new Headers(init.headers) : base.headers,
-      mode: init.mode || base.mode,
+      mode: init.mode || (base.mode === 'navigate' && Object.keys(init).length ? 'same-origin' : base.mode),
       credentials: init.credentials || base.credentials,
       cache: init.cache || base.cache,
       redirect: init.redirect || base.redirect,
       signal: init.signal !== undefined ? init.signal : base.signal,
       body: base.body,
       integrity: init.integrity !== undefined ? String(init.integrity) : base.integrity || '',
+      referrer: base.referrer,
+      referrerPolicy: init.referrerPolicy !== undefined ? String(init.referrerPolicy) : base.referrerPolicy,
+      keepalive: init.keepalive !== undefined ? !!init.keepalive : base.keepalive,
+      history: base.history, reload: base.reload,
     };
+    if (!POLICIES.includes(` ${k.referrerPolicy} `)) throw new TypeError(`Failed to construct 'Request': Failed to read the 'referrerPolicy' property from 'RequestInit': The provided value '${k.referrerPolicy}' is not a valid enum value of type ReferrerPolicy.`);
     if (init.body !== undefined && init.body !== null) {
       if (k.method === 'GET' || k.method === 'HEAD') throw new TypeError('Request with GET/HEAD method cannot have body.');
       const ex = extractBody(init.body);
@@ -396,9 +409,13 @@ class Request {
   get redirect() { return this[KEY].redirect; }
   get integrity() { return this[KEY].integrity || ''; }
   get signal() { return this[KEY].signal || (this[KEY].signal = newSignal()); }
-  get referrer() { return 'about:client'; }
+  get referrer() { return this[KEY].referrer ?? 'about:client'; }
   get destination() { return this[KEY].destination || ''; }
-  get duplex() { return this[KEY].duplex; }
+  get duplex() { return 'half'; }
+  get referrerPolicy() { return this[KEY].referrerPolicy || ''; }
+  get keepalive() { return !!this[KEY].keepalive; }
+  get isHistoryNavigation() { return !!this[KEY].history; }
+  get isReloadNavigation() { return !!this[KEY].reload; }
   clone() {
     const k = this[KEY];
     if (k.body.used) throw new TypeError('Body has already been consumed.');
@@ -461,14 +478,21 @@ function responseFrom(res) {
   return r;
 }
 I.responseFrom = responseFrom;
+// What a navigation preload fetched.
+I.preloadedResponse = ({ status, headers, url, body }) => {
+  const redirect = status >= 300 && status < 400 && status !== 304;
+  const r = responseFrom({ status: redirect ? 0 : status, statusText: '', headers: redirect ? [] : headers, url, type: redirect ? 'opaqueredirect' : 'basic', redirected: false, body: null });
+  if (!redirect) { const bytes = new Uint8Array(body); r[KEY].body = { stream: I.streamFromBytes(bytes), bytes, text: null, used: false }; }
+  return r;
+};
 // A Request built from a native descriptor (a service worker `fetch` event).
 I.requestFrom = d => {
   const r = Object.create(Request.prototype);
   const headers = new Headers();
   for (let i = 0; i + 1 < d.headers.length; i += 2) headers.append(d.headers[i], d.headers[i + 1]);
   const body = d.body ? new Uint8Array(d.body) : null;
-  r[KEY] = { url: d.url, method: d.method, headers, mode: d.mode || 'cors',
-    credentials: 'include', cache: 'default', redirect: d.redirect, signal: null,
+  r[KEY] = { url: d.url, method: d.method, headers, mode: d.mode,
+    credentials: d.credentials, cache: d.cache, redirect: d.redirect, referrer: d.referrer, referrerPolicy: '', keepalive: false, signal: null,
     body: makeBody([body]), destination: d.destination || '' };
   return r;
 };
@@ -492,7 +516,7 @@ function describe(k, extra) {
   let body = null, bodyBytes = null;
   if (b.text != null) body = b.text;
   else if (b.bytes) bodyBytes = b.bytes;
-  return Object.assign({ url: k.url, method: k.method, headers: flatHeaders(k.headers), body, bodyBytes, mode: k.mode, credentials: k.credentials, cache: k.cache, redirect: k.redirect, integrity: k.integrity || undefined }, extra);
+  return Object.assign({ url: k.url, method: k.method, headers: flatHeaders(k.headers), body, bodyBytes, mode: k.mode, credentials: k.credentials, cache: k.cache, redirect: k.redirect, integrity: k.integrity || undefined, referrerPolicy: k.referrerPolicy || undefined }, extra);
 }
 
 // Streaming fetches (main realm only; workers fall back to `N.netStart`).
@@ -587,8 +611,8 @@ I.fetchFont = url => new Promise((resolve, reject) => {
 });
 
 // --- XMLHttpRequest ---------------------------------------------------------
-class XMLHttpRequestEventTarget extends EventTarget {}
-class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {}
+class XMLHttpRequestEventTarget extends EventTarget { constructor(token = null) { if (token !== KEY) illegal(); super(); } }
+class XMLHttpRequestUpload extends XMLHttpRequestEventTarget { constructor() { illegal(); } }
 I.lateHandlers(XMLHttpRequestEventTarget, type => ' loadstart progress abort error load timeout loadend '.includes(` ${type} `));
 // The document of an XML response, or of an HTML one asked for with
 // `responseType = 'document'`; null for other types and broken markup.
@@ -607,7 +631,7 @@ function responseDocument(k) {
 const XHR_STATES = { UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 };
 class XMLHttpRequest extends XMLHttpRequestEventTarget {
   constructor() {
-    super();
+    super(KEY);
     this[KEY] = { state: 0, method: 'GET', url: '', async: true, headers: new Headers(), res: null, text: null, id: null, send: false, responseType: '', timeout: 0, withCredentials: false, upload: Object.create(XMLHttpRequestUpload.prototype), mime: null, error: false, timer: 0, cache: undefined };
   }
   get readyState() { return this[KEY].state; }
@@ -764,6 +788,24 @@ for (const C of [AbortSignal, FileReader, XMLHttpRequestEventTarget]) Object.set
 // nothing here), `yield()` resumes after pending work.
 class TaskSignal extends AbortSignal {
   constructor() { illegal(); }
+  // Aborted by any of `signals`; `init.priority` fixes the priority or
+  // follows another signal's.
+  static any(signals, init = {}) {
+    const s = Object.setPrototypeOf(AbortSignal.any(signals), TaskSignal.prototype), from = init && init.priority;
+    if (from instanceof TaskSignal) {
+      s[TASK_PRIORITY] = from.priority;
+      from.addEventListener('prioritychange', () => {
+        const previousPriority = s[TASK_PRIORITY];
+        if (previousPriority === from.priority) return;
+        s[TASK_PRIORITY] = from.priority;
+        dispatch(s, new I.TaskPriorityChangeEvent('prioritychange', { previousPriority }));
+      });
+    } else if (from !== undefined) {
+      if (!['user-blocking', 'user-visible', 'background'].includes(String(from))) throw new TypeError(`Failed to execute 'any' on 'TaskSignal': Failed to read the 'priority' property from 'TaskSignalAnyInit': The provided value '${from}' is not a valid enum value of type TaskPriority.`);
+      s[TASK_PRIORITY] = String(from);
+    }
+    return s;
+  }
   get priority() { return this[TASK_PRIORITY] || 'user-visible'; }
   get onprioritychange() { return I.getHandler(this, 'prioritychange'); }
   set onprioritychange(f) { I.setHandler(this, 'prioritychange', f); }
@@ -1023,8 +1065,7 @@ const partsOf = u => { const k = u[KEY]; return k.parts || (k.parts = N.urlParse
 for (const part of Object.keys(URLI)) {
   Object.defineProperty(URL.prototype, part, {
     get() { return partsOf(this)[URLI[part]]; },
-    set(v) {
-      if (part === 'origin') return;
+    set: part === 'origin' ? undefined : function (v) {
       const k = this[KEY];
       if (part === 'href') {
         const p = N.urlParse(String(v), null);
@@ -1117,7 +1158,7 @@ class TextDecoder {
 {
 const { I, N } = this;
 I.loadChunk('win');
-const { KEY, ID, EventTarget, MessageEvent, dispatch, domErr, idOf, wrap, structuredCloneLite } = I;
+const { KEY, ID, EventTarget, MessageEvent, dispatch, domErr, idOf, wrap, structuredCloneLite, illegal } = I;
 const G = globalThis;
 class MutationObserver {
   constructor(cb) {
@@ -1125,7 +1166,7 @@ class MutationObserver {
     this[KEY] = { cb, records: [] };
   }
   observe(target, opts = {}) {
-    const id = idOf(target, 'target');
+    const id = idOf(target);
     const o = {
       childList: !!opts.childList,
       attributes: opts.attributes !== undefined ? !!opts.attributes : opts.attributeOldValue !== undefined || opts.attributeFilter !== undefined,
@@ -1141,9 +1182,46 @@ class MutationObserver {
   disconnect() { I.disconnect(this); this[KEY].records.length = 0; }
   takeRecords() { return this[KEY].records.splice(0); }
 }
-function MutationRecord() { throw new TypeError('Illegal constructor'); }
-MutationRecord.prototype = I.MutationRecordProto;
-Object.defineProperty(I.MutationRecordProto, 'constructor', { value: MutationRecord });
+// `f` runs after children of `el` came or went.
+I.watchChildren = (el, f) => { new MutationObserver(f).observe(el, { childList: true }); };
+class MutationRecord { constructor() { illegal(); } }
+I.getters(MutationRecord.prototype, Object.fromEntries(['type', 'target', 'addedNodes', 'removedNodes', 'previousSibling', 'nextSibling', 'attributeName', 'attributeNamespace', 'oldValue'].map(k => [k, function () { return this[KEY][k]; }])));
+let moQueued = false;
+const pendingMOs = new Set();
+I.notify = (regs, rec) => {
+  for (const r of regs) {
+    const o = r.opts;
+    const copy = Object.create(MutationRecord.prototype);
+    const fields = copy[KEY] = Object.assign({ __proto__: null, previousSibling: null, nextSibling: null, attributeName: null, attributeNamespace: null, oldValue: null }, rec);
+    fields.addedNodes ||= I.staticList([]);
+    fields.removedNodes ||= I.staticList([]);
+    if (!((rec.type === 'attributes' && o.attributeOldValue) || (rec.type === 'characterData' && o.characterDataOldValue))) fields.oldValue = null;
+    r.mo[KEY].records.push(copy);
+    pendingMOs.add(r.mo);
+  }
+  if (!moQueued) {
+    moQueued = true;
+    queueMicrotask(() => {
+      moQueued = false;
+      const list = [...pendingMOs];
+      pendingMOs.clear();
+      for (const mo of list) {
+        const recs = mo[KEY].records.splice(0);
+        if (recs.length) {
+          try { mo[KEY].cb.call(mo, recs, mo); } catch (e) { I.report(e); }
+        }
+      }
+    });
+  }
+};
+I.observe = (mo, target, opts) => {
+  const existing = I.observers.find(r => r.mo === mo && r.target === target);
+  if (existing) existing.opts = opts; else I.observers.push({ mo, target, opts });
+};
+I.disconnect = mo => {
+  for (let i = I.observers.length - 1; i >= 0; i--) if (I.observers[i].mo === mo) I.observers.splice(i, 1);
+};
+
 
 // `innerHTML` set without the page's accessor: script that wraps the
 // setter and parses with `DOMParser` inside it (Fox News' ad proxy) must
@@ -1292,7 +1370,7 @@ class IntersectionObserver {
   constructor(cb, opts = {}) {
     if (typeof cb !== 'function') throw new TypeError("Failed to construct 'IntersectionObserver': parameter 1 is not of type 'IntersectionObserverCallback'.");
     const root = opts.root == null || opts.root.nodeType === 9 ? null : opts.root;
-    if (root) idOf(root, 'root');
+    if (root) idOf(root);
     const list = opts.threshold === undefined ? [0] : Array.isArray(opts.threshold) ? opts.threshold.map(Number) : [Number(opts.threshold)];
     if (list.some(t => !(t >= 0 && t <= 1))) throw new RangeError("Failed to construct 'IntersectionObserver': Threshold values must be numbers between 0 and 1");
     this[KEY] = { cb, root, rootNode: opts.root ?? null, margin: parseMargin(opts.rootMargin ?? '0px'), thresholds: Object.freeze((list.length ? list : [0]).sort((a, b) => a - b)), targets: new Map(), records: [] };
@@ -1322,7 +1400,7 @@ class IntersectionObserver {
     return { add: el => observe.call(o, el), remove: el => unobserve.call(o, el) };
   };
 }
-function IntersectionObserverEntry() { throw new TypeError('Illegal constructor'); }
+function IntersectionObserverEntry() { illegal(); }
 I.getters(IntersectionObserverEntry.prototype, Object.fromEntries(
   ['time', 'rootBounds', 'boundingClientRect', 'intersectionRect', 'isIntersecting', 'intersectionRatio', 'target'].map(k => [k, function () { return this[KEY][k]; }])));
 
@@ -1382,9 +1460,9 @@ class ResizeObserver {
   unobserve(target) { foreignForget(this, target); const s = this[KEY]; s.targets.delete(target); if (!s.targets.size) resizing.delete(this); N.observing(observing.size + resizing.size > 0); }
   disconnect() { foreignForget(this); this[KEY].targets.clear(); resizing.delete(this); N.observing(observing.size + resizing.size > 0); }
 }
-class ResizeObserverSize { constructor() { throw new TypeError("Failed to construct 'ResizeObserverSize': Illegal constructor"); } }
+class ResizeObserverSize { constructor() { illegal(); } }
 I.getters(ResizeObserverSize.prototype, { inlineSize() { return this[KEY][0]; }, blockSize() { return this[KEY][1]; } });
-function ResizeObserverEntry() { throw new TypeError('Illegal constructor'); }
+function ResizeObserverEntry() { illegal(); }
 I.getters(ResizeObserverEntry.prototype, Object.fromEntries(
   ['target', 'contentRect', 'contentBoxSize', 'borderBoxSize', 'devicePixelContentBoxSize'].map(k => [k, function () { return this[KEY][k]; }])));
 // --- PerformanceObserver ---------------------------------------------------
@@ -1409,7 +1487,7 @@ function deliverObservers() {
     if (!s.records.length) continue;
     const records = s.records;
     s.records = [];
-    try { s.cb(new PerformanceObserverEntryList(records), o); } catch (e) { I.report(e); }
+    try { s.cb(Object.assign(Object.create(PerformanceObserverEntryList.prototype), { [OBS]: { entries: records } }), o); } catch (e) { I.report(e); }
   }
 }
 I.perfNotify = entry => {
@@ -1468,7 +1546,7 @@ class PerformanceObserver {
   static get supportedEntryTypes() { return PERF_TYPES.slice(); }
 }
 class PerformanceObserverEntryList {
-  constructor(entries) { this[OBS] = { entries }; }
+  constructor() { illegal(); }
   getEntries() { return this[OBS].entries.slice(); }
   getEntriesByType(type) { const t = String(type); return this[OBS].entries.filter(e => e.entryType === t); }
   getEntriesByName(name, type) { const n = String(name); return this[OBS].entries.filter(e => e.name === n && (type === undefined || e.entryType === type)); }
@@ -1529,7 +1607,7 @@ const { ID, KEY, ST, EV, memo, getters, defineProps, illegal, domErr, nstr, toIn
   replaceChildrenWith, staticList, liveElements, scrollPos, scrollToPoint, document, dispatch, Event, PointerEvent, FocusEvent, SubmitEvent,
   ownState, navigate, HTMLElement, SVGElement, Element, DocumentFragment, HTML_CLASSES, URLI, Node } = I;
 class DOMRectList {
-  constructor() { throw new TypeError("Failed to construct 'DOMRectList': Illegal constructor"); }
+  constructor() { illegal(); }
   get length() { return this[KEY]; }
   item(i) { return this[i >>> 0] ?? null; }
 }
@@ -1587,12 +1665,8 @@ defineProps(DOMTokenList.prototype, {
   replace(a, b) { a = checkToken(a); b = checkToken(b); const t = tokens(this); const i = t.indexOf(a); if (i < 0) return false; t[i] = b; setTokens(this, t); return true; },
   supports(s) { return this[KEY][1] !== 'sandbox' || SANDBOX_TOKENS.includes(' ' + String(s).toLowerCase() + ' '); },
   toString() { return this.value; },
-  forEach(cb, thisArg) { tokens(this).forEach((v, i) => cb.call(thisArg, v, i, this)); },
-  entries() { return tokens(this).entries(); },
-  keys() { return tokens(this).keys(); },
-  values() { return tokens(this).values(); },
 });
-DOMTokenList.prototype[Symbol.iterator] = function () { return tokens(this)[Symbol.iterator](); };
+I.arrayMethods(DOMTokenList);
 
 class Attr extends Node {
   constructor() { illegal(); }
@@ -1929,7 +2003,40 @@ const CSS_PROPERTIES = ' ' +
   'trigger-scope types unicode-bidi unicode-range user-select vector-effect vertical-align view-timeline view-timeline-axis view-timeline-inset ' +
   'view-timeline-name view-transition-class view-transition-group view-transition-name view-transition-scope visibility white-space ' +
   'white-space-collapse widows width will-change window-drag word-break word-spacing word-wrap writing-mode x y z-index zoom ';
+// Those with a `-webkit-` prefix.
+const WEBKIT_PROPERTIES = ' ' +
+  'align-content align-items align-self animation animation-delay animation-direction animation-duration animation-fill-mode ' +
+  'animation-iteration-count animation-name animation-play-state animation-timing-function app-region appearance backface-visibility ' +
+  'background-clip background-origin background-size border-after border-after-color border-after-style border-after-width border-before ' +
+  'border-before-color border-before-style border-before-width border-bottom-left-radius border-bottom-right-radius border-end border-end-color ' +
+  'border-end-style border-end-width border-horizontal-spacing border-image border-radius border-start border-start-color border-start-style ' +
+  'border-start-width border-top-left-radius border-top-right-radius border-vertical-spacing box-align box-decoration-break box-direction ' +
+  'box-flex box-ordinal-group box-orient box-pack box-reflect box-shadow box-sizing clip-path column-break-after column-break-before ' +
+  'column-break-inside column-count column-gap column-rule column-rule-color column-rule-style column-rule-width column-span column-width ' +
+  'columns filter flex flex-basis flex-direction flex-flow flex-grow flex-shrink flex-wrap font-feature-settings font-smoothing ' +
+  'hyphenate-character justify-content line-break line-clamp locale logical-height logical-width margin-after margin-before margin-end ' +
+  'margin-start mask mask-box-image mask-box-image-outset mask-box-image-repeat mask-box-image-slice mask-box-image-source mask-box-image-width ' +
+  'mask-clip mask-composite mask-image mask-origin mask-position mask-position-x mask-position-y mask-repeat mask-size max-logical-height ' +
+  'max-logical-width min-logical-height min-logical-width opacity order padding-after padding-before padding-end padding-start perspective ' +
+  'perspective-origin perspective-origin-x perspective-origin-y print-color-adjust rtl-ordering ruby-position shape-image-threshold ' +
+  'shape-margin shape-outside tap-highlight-color text-combine text-decorations-in-effect text-emphasis text-emphasis-color ' +
+  'text-emphasis-position text-emphasis-style text-fill-color text-orientation text-security text-size-adjust text-stroke text-stroke-color ' +
+  'text-stroke-width transform transform-origin transform-origin-x transform-origin-y transform-origin-z transform-style transition ' +
+  'transition-delay transition-duration transition-property transition-timing-function user-drag user-modify user-select writing-mode ';
+const isProperty = name => name.startsWith('-webkit-') ? WEBKIT_PROPERTIES.includes(` ${name.slice(8)} `) : CSS_PROPERTIES.includes(` ${name} `);
+// The properties are members of every declaration block of an element, by
+// their IDL names in order.
+let styleNames = null;
+const styleKeys = () => styleNames || (styleNames = (CSS_PROPERTIES.trim() + ' ' + WEBKIT_PROPERTIES.trim().replace(/\S+/g, '-webkit-$&')).split(' ').filter(n => n !== 'float').map(n => camel(n).replace(/^Webkit/, 'webkit')).sort());
 const styleHandler = {
+  ownKeys(t) { return Array.from({ length: t.length }, (_, i) => String(i)).concat(styleKeys(), Reflect.ownKeys(t)); },
+  getOwnPropertyDescriptor(t, k) {
+    const own = Reflect.getOwnPropertyDescriptor(t, k);
+    if (own || typeof k !== 'string') return own;
+    const i = toIndex(k);
+    if (i >= 0) return i < t.length ? { value: t.item(i), writable: false, enumerable: true, configurable: true } : undefined;
+    return !(k in t) && this.has(t, k) ? { value: declOps.get(t, kebab(k)), writable: true, enumerable: true, configurable: true } : undefined;
+  },
   get(t, k, r) {
     if (typeof k !== 'string' || k in t) return Reflect.get(t, k, r);
     const i = toIndex(k);
@@ -1940,7 +2047,7 @@ const styleHandler = {
     if (typeof k !== 'string' || k in t) return Reflect.set(t, k, v);
     const name = kebab(k);
     // Not a CSS property (`style.foo = 1`): a plain expando, as in Chrome.
-    if (!name.startsWith('-') && !CSS_PROPERTIES.includes(' ' + name + ' ')) return Reflect.set(t, k, v);
+    if (!name.startsWith('-') && !isProperty(name)) return Reflect.set(t, k, v);
     t.setProperty(name, v);
     return true;
   },
@@ -1948,7 +2055,7 @@ const styleHandler = {
     if (k in t) return true;
     if (typeof k !== 'string' || k.startsWith('--') || /[^a-zA-Z-]/.test(k)) return false;
     const name = kebab(k);
-    return CSS_PROPERTIES.includes(' ' + name + ' ') || declOps.get(t, name) !== '';
+    return isProperty(name) || declOps.get(t, name) !== '';
   },
 };
 function styleDecl(id, computed, pseudo) {
@@ -1978,7 +2085,7 @@ function dataset(el) {
 //# part geometry
 class DOMRectReadOnly {
   constructor(x = 0, y = 0, width = 0, height = 0) { this[KEY] = [+x, +y, +width, +height]; }
-  static fromRect(r) { r = r || {}; return new this(r.x, r.y, r.width, r.height); }
+  static fromRect(r) { r = r || {}; return new DOMRectReadOnly(r.x, r.y, r.width, r.height); }
   toJSON() { const { x, y, width, height, top, right, bottom, left } = this; return { x, y, width, height, top, right, bottom, left }; }
 }
 getters(DOMRectReadOnly.prototype, {
@@ -1991,13 +2098,13 @@ getters(DOMRectReadOnly.prototype, {
   left() { return Math.min(this[KEY][0], this[KEY][0] + this[KEY][2]); },
   right() { return Math.max(this[KEY][0], this[KEY][0] + this[KEY][2]); },
 });
-class DOMRect extends DOMRectReadOnly {}
+class DOMRect extends DOMRectReadOnly { static fromRect(r = {}) { return new DOMRect(r.x, r.y, r.width, r.height); } }
 for (const [i, k] of ['x', 'y', 'width', 'height'].entries()) {
   Object.defineProperty(DOMRect.prototype, k, { get() { return this[KEY][i]; }, set(v) { this[KEY][i] = +v; }, configurable: true, enumerable: true });
 }
 class DOMPointReadOnly {
   constructor(x = 0, y = 0, z = 0, w = 1) { this[KEY] = [+x, +y, +z, +w]; }
-  static fromPoint(p) { p = p || {}; return new this(p.x, p.y, p.z, p.w); }
+  static fromPoint(p) { p = p || {}; return new DOMPointReadOnly(p.x, p.y, p.z, p.w); }
   matrixTransform(m) {
     const M = matrixInit(m, "Failed to execute 'matrixTransform' on 'DOMPointReadOnly': "), [x, y, z, w] = this[KEY];
     return new DOMPoint(
@@ -2006,7 +2113,7 @@ class DOMPointReadOnly {
   }
   toJSON() { const { x, y, z, w } = this; return { x, y, z, w }; }
 }
-class DOMPoint extends DOMPointReadOnly {}
+class DOMPoint extends DOMPointReadOnly { static fromPoint(p = {}) { p = p || {}; return new DOMPoint(p.x, p.y, p.z, p.w); } }
 for (const [i, k] of ['x', 'y', 'z', 'w'].entries()) {
   Object.defineProperty(DOMPointReadOnly.prototype, k, { get() { return this[KEY][i]; }, configurable: true, enumerable: true });
   Object.defineProperty(DOMPoint.prototype, k, { get() { return this[KEY][i]; }, set(v) { this[KEY][i] = +v; }, configurable: true, enumerable: true });
@@ -2393,7 +2500,7 @@ const urlParts = p => {
   for (const part of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin', 'username', 'password']) {
     Object.defineProperty(p, part, {
       get() { const u = N.urlParse(this.href, null); return u ? u[URLI[part]] : ''; },
-      set(v) { if (part === 'origin') return; const h = N.urlSet(this.href, part, String(v)); if (h) this.href = h; },
+      set: part === 'origin' ? undefined : function (v) { const h = N.urlSet(this.href, part, String(v)); if (h) this.href = h; },
       configurable: true,
       enumerable: true,
     });
@@ -2456,7 +2563,7 @@ defineProps(Element.prototype, {
   computedStyleMap() { nid(this); I.loadChunk('typed'); return I.computedStyleMap(this); },
   // No box (display: none here or above), or hidden by opacity/visibility
   // when asked.
-  checkVisibility(o) {
+  checkVisibility(o = undefined) {
     o = o && typeof o === 'object' ? o : {};
     const id = nid(this);
     if (!this.isConnected || !rectsOf(id).length) return false;
@@ -2545,7 +2652,7 @@ defineProps(Element.prototype, {
   // Shadow DOM, Web Animations: the `wc` chunk.
   attachShadow(init) { return wc().attachShadow(this, init); },
   animate(...args) { return wc().animate(this, ...args); },
-  getAnimations(options) { return wc().animationsOf(this, options); },
+  getAnimations(options = undefined) { return wc().animationsOf(this, options); },
   // Pointer capture for the mouse (pointerId 1): while a button is held,
   // pointer events (and their compatibility mouse events) target the
   // capturing element; pointerup releases it (Pointer Events §10).
@@ -2630,7 +2737,19 @@ getters(HTMLElement.prototype, {
   dataset() { return memo(this, 'ds', () => dataset(this)); },
   tabIndex: [function () { const v = parseInt(N.getAttr(nid(this), 'tabindex'), 10); return isNaN(v) ? (TAB_STOPS.test(this.localName) || firstSummary(this) ? 0 : -1) : v; }, function (v) { setAttr(nid(this), 'tabindex', String(v | 0)); }],
   innerText: [function () { return N.innerText(nid(this)); }, function (v) { const id = nid(this); replaceChildrenWith(id, () => N.setText(id, nstr(v))); }],
-  outerText() { return this.innerText; },
+  outerText: [function () { return this.innerText; }, function (v) {
+    const parent = this.parentNode;
+    if (!parent) throw domErr('NoModificationAllowedError', "Failed to set the 'outerText' property on 'HTMLElement': The element has no parent.");
+    // Lines become `<br>`s; the text joins the text around it.
+    const nodes = String(v ?? '').split(/\r\n|\n|\r/).flatMap((line, i) => [...(i ? [document.createElement('br')] : []), ...(line ? [document.createTextNode(line)] : [])]);
+    if (!nodes.length) nodes.push(document.createTextNode(''));
+    const join = (a, b) => { if (a && b && a.nodeType === 3 && b.nodeType === 3) { a.data += b.data; removeNode(b); } };
+    const { previousSibling, nextSibling } = this;
+    for (const n of nodes) insertNode(parent, n, this);
+    removeNode(this);
+    join(nodes[nodes.length - 1], nextSibling);
+    join(previousSibling, nodes[0]);
+  }],
   contentEditable: [function () { const v = N.getAttr(nid(this), 'contenteditable'); return v === null ? 'inherit' : v === '' ? 'true' : v; }, function (v) { setAttr(nid(this), 'contenteditable', v); }],
   isContentEditable() { for (let e = this; e; e = e.parentElement) { const v = e.getAttribute('contenteditable'); if (v !== null) return v !== 'false'; } return false; },
   offsetParent() { const o = N.offsets(nid(this)); return o.length && o[0] >= 0 ? wrap(o[0]) : null; },
@@ -2644,7 +2763,7 @@ getters(HTMLElement.prototype, {
 // auto popover stack with light dismiss (outside click, Escape) and
 // `popovertarget` buttons. No top layer (open popovers are fixed with a
 // high z-index, UA sheet).
-const ToggleEvent = I.evClass(Event, 'ToggleEvent', { oldState: '', newState: '' });
+const ToggleEvent = I.evClass(Event, 'ToggleEvent', { oldState: '', newState: '', source: null });
 I.ToggleEvent = ToggleEvent;
 I.toggleInit = id => { const open = N.getAttr(id, 'open') !== null; return { oldState: open ? 'closed' : 'open', newState: open ? 'open' : 'closed' }; };
 const popN = () => I.wcN || (I.wcN = N.wc());
@@ -2658,11 +2777,11 @@ const popoverKind = el => {
 const autoStack = [];
 // The `toggle` event of a popover or dialog; opening and closing in one task
 // makes one event, from the first state to the last.
-function queueToggle(el, oldState, newState) {
+function queueToggle(el, oldState, newState, source = null) {
   const st = ownState(el);
   if (st.toggle) clearTimeout(st.toggle.id);
   const t = st.toggle = { oldState: st.toggle ? st.toggle.oldState : oldState };
-  t.id = setTimeout(() => { st.toggle = null; dispatch(el, new ToggleEvent('toggle', { oldState: t.oldState, newState })); }, 0);
+  t.id = setTimeout(() => { st.toggle = null; dispatch(el, new ToggleEvent('toggle', { oldState: t.oldState, newState, source })); }, 0);
 }
 function setPopover(el, open, strict, invoker) {
   if (popoverKind(el) === null) {
@@ -2675,7 +2794,7 @@ function setPopover(el, open, strict, invoker) {
     return;
   }
   const [oldState, newState] = open ? ['closed', 'open'] : ['open', 'closed'];
-  if (!dispatch(el, new ToggleEvent('beforetoggle', { oldState, newState, cancelable: open })) && open) return;
+  if (!dispatch(el, new ToggleEvent('beforetoggle', { oldState, newState, cancelable: open, source: invoker || null })) && open) return;
   if (open && popoverKind(el) === 'auto') {
     for (let i = autoStack.length - 1; i >= 0; i--) if (!autoStack[i].contains(el)) setPopover(autoStack[i], false, false);
     autoStack.push(el);
@@ -2699,7 +2818,7 @@ function setPopover(el, open, strict, invoker) {
     }
     st.popPrev = null;
   }
-  queueToggle(el, oldState, newState);
+  queueToggle(el, oldState, newState, invoker);
 }
 document.addEventListener('click', e => {
   if (e.defaultPrevented) return;
@@ -2727,7 +2846,7 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && !(I.closeTopWatcher && I.closeTopWatcher(e)) && autoStack.length) setPopover(autoStack[autoStack.length - 1], false, false);
 });
 defineProps(HTMLElement.prototype, {
-  focus(options) { focusElement(this, !(options && options.preventScroll)); },
+  focus(options = undefined) { focusElement(this, !(options && options.preventScroll)); },
   blur() { if (N.focused() === this[ID]) moveFocus(null); },
   click() {
     const id = this[ID];
@@ -2745,7 +2864,7 @@ defineProps(HTMLElement.prototype, {
       clicking.delete(id);
     }
   },
-  showPopover(options) { setPopover(this, true, true, options && options.source instanceof HTMLElement ? options.source : null); },
+  showPopover(options = undefined) { setPopover(this, true, true, options && options.source instanceof HTMLElement ? options.source : null); },
   hidePopover() { setPopover(this, false, true); },
   togglePopover(force) {
     let by;
@@ -2839,23 +2958,32 @@ htmlClass('HTMLSlotElement', ['slot'], p => {
 htmlClass('HTMLMetaElement', ['meta'], p => reflect(p, [['name'], ['content'], ['httpEquiv', 'http-equiv'], ['media']]));
 htmlClass('HTMLBaseElement', ['base'], p => reflect(p, [['href', 'href', 'url'], ['target']]));
 htmlClass('HTMLTitleElement', ['title'], p => getters(p, { text: [function () { return this.textContent; }, function (v) { this.textContent = v; }] }));
+// The windows of the elements that hold a frame (`<object>` and `<embed>`
+// only for PDFs), and the SVG document in one.
+const framed = el => { const id = nid(el); return id != null && el.isConnected && N.frameList().some(e => e.element === id) ? wc().frameWindow(el) : null; };
+const documentIn = w => { if (!w) return null; try { return w.document ?? null; } catch (_) { return null; } };
+const svgDocument = { getSVGDocument() { const d = documentIn(this.localName === 'iframe' ? this.contentWindow : framed(this)); return d && d.documentElement && d.documentElement.namespaceURI === I.NS[1] ? d : null; } };
+const frameMembers = { contentWindow() { return framed(this); }, contentDocument() { return documentIn(framed(this)); } };
+I.frameMembers = p => getters(p, frameMembers);
+htmlClass('HTMLFrameElement', ['frame'], p => getters(p, frameMembers));
 htmlClass('HTMLIFrameElement', ['iframe'], p => {
+  defineProps(p, svgDocument);
   reflect(p, [['src', 'src', 'url'], ['srcdoc'], ['name'], ['width'], ['height'], ['allow'], ['loading'], ['referrerPolicy', 'referrerpolicy'], ['allowFullscreen', 'allowfullscreen', 'bool']]);
   getters(p, { sandbox: [function () { return memo(this, 'sb', () => tokenList(this, 'sandbox')); }, function (v) { setAttr(nid(this), 'sandbox', String(v)); }], contentWindow() { return wc().frameWindow(this); }, contentDocument() { const w = wc().frameWindow(this); if (!w) return null; try { return w.document ?? null; } catch (_) { return null; } } });
 });
 htmlClass('HTMLCanvasElement', ['canvas'], p => {
   // Width/height reflect as unsigned long (the bitmap dimensions); setting
   // either resets the bitmap and the context state (HTML §4.12.5.1).
-  const dim = (el, name, def) => { const raw = N.getAttr(nid(el), name); if (raw == null) return def; const m = /^[ \t\n\f\r]*([0-9]+)/.exec(raw); return m ? Math.min(+m[1], 0xffffffff) : def; };
-  const ulong = v => Math.trunc(+v) >>> 0;
+  const dim = (el, name, def) => { const raw = N.getAttr(nid(el), name); if (raw == null) return def; const m = /^[ \t\n\f\r]*\+?([0-9]+)/.exec(raw); return m && +m[1] <= 0x7fffffff ? +m[1] : def; };
+  const size = (el, name, def, v) => { if (I.canvasOwned) I.canvasOwned(el, name); v = Math.trunc(+v) >>> 0; setAttr(nid(el), name, String(v > 0x7fffffff ? def : v)); };
   getters(p, {
-    width: [function () { return dim(this, 'width', 300); }, function (v) { if (I.canvasOwned) I.canvasOwned(this, 'width'); setAttr(nid(this), 'width', String(ulong(v))); if (I.canvasResized) I.canvasResized(this); }],
-    height: [function () { return dim(this, 'height', 150); }, function (v) { if (I.canvasOwned) I.canvasOwned(this, 'height'); setAttr(nid(this), 'height', String(ulong(v))); if (I.canvasResized) I.canvasResized(this); }],
+    width: [function () { return dim(this, 'width', 300); }, function (v) { size(this, 'width', 300, v); }],
+    height: [function () { return dim(this, 'height', 150); }, function (v) { size(this, 'height', 150, v); }],
   });
   defineProps(p, {
-    getContext(type, opts) { I.loadChunk('canvas'); return I.canvasContext(this, type, opts); },
+    getContext(type, opts) { I.loadChunk('canvas'); return I.canvasContext(this, arguments.length, type, opts); },
     toDataURL(type, quality) { I.loadChunk('canvas'); return I.canvasToDataURL(this, type, quality); },
-    toBlob(cb, type, quality) { I.loadChunk('canvas'); return I.canvasToBlob(this, cb, type, quality); },
+    toBlob(cb, type, quality) { I.loadChunk('canvas'); return I.canvasToBlob(this, arguments.length, cb, type, quality); },
     transferControlToOffscreen() { I.loadChunk('canvas'); return I.canvasTransferControl(this); },
     captureStream(...args) { I.loadChunk('mstream'); return I.mstream.captureCanvas(this, args); },
   });
@@ -2977,7 +3105,8 @@ htmlClass('HTMLTableSectionElement', ['thead', 'tbody', 'tfoot'], p => getters(p
 htmlClass('HTMLOListElement', ['ol'], p => reflect(p, [['start', 'start', 'int', 1], ['reversed', 'reversed', 'bool'], ['type']]));
 htmlClass('HTMLLIElement', ['li'], p => reflect(p, [['value', 'value', 'int', 0]]));
 htmlClass('HTMLProgressElement', ['progress'], p => reflect(p, [['value', 'value', 'int', 0], ['max', 'max', 'int', 1]]));
-htmlClass('HTMLEmbedElement', ['embed'], p => reflect(p, [['src', 'src', 'url'], ['type'], ['width'], ['height']]));
+htmlClass('HTMLEmbedElement', ['embed'], p => { reflect(p, [['src', 'src', 'url'], ['type'], ['width'], ['height']]); defineProps(p, svgDocument); });
+I.svgDocument = svgDocument;
 htmlClass('HTMLQuoteElement', ['blockquote', 'q'], p => reflect(p, [['cite', 'cite', 'url']]));
 htmlClass('HTMLModElement', ['ins', 'del'], p => reflect(p, [['cite', 'cite', 'url'], ['dateTime', 'datetime']]));
 htmlClass('HTMLTimeElement', ['time'], p => reflect(p, [['dateTime', 'datetime']]));
@@ -3024,7 +3153,8 @@ class FontFace {
       style: descriptors.style || 'normal', weight: descriptors.weight || 'normal',
       stretch: descriptors.stretch || 'normal', unicodeRange: descriptors.unicodeRange || 'U+0-10FFFF',
       featureSettings: descriptors.featureSettings || 'normal', variationSettings: descriptors.variationSettings || 'normal',
-      display: descriptors.display || 'auto', ascentOverride: descriptors.ascentOverride || 'normal' };
+      display: descriptors.display || 'auto', ascentOverride: descriptors.ascentOverride || 'normal',
+      descentOverride: descriptors.descentOverride || 'normal', lineGapOverride: descriptors.lineGapOverride || 'normal', sizeAdjust: descriptors.sizeAdjust || '100%' };
     k.promise = new Promise((res, rej) => { k.resolve = res; k.reject = rej; });
     // A failed load rejects `loaded` without an unhandled rejection.
     k.promise.catch(() => {});
@@ -3042,11 +3172,22 @@ class FontFace {
     return k.promise;
   }
 }
+// Descriptors: a value the `@font-face` rule would drop is a syntax error.
+const FACE_FIELDS = { family: 'font-family', style: 'font-style', weight: 'font-weight', stretch: 'font-stretch', unicodeRange: 'unicode-range', featureSettings: 'font-feature-settings', variationSettings: 'font-variation-settings', display: 'font-display', ascentOverride: 'ascent-override', descentOverride: 'descent-override', lineGapOverride: 'line-gap-override', sizeAdjust: 'size-adjust' };
+getters(FontFace.prototype, Object.fromEntries(Object.keys(FACE_FIELDS).map(k => [k, [function () { return this[KEY][k]; }, function (v) {
+  const s = this[KEY];
+  v = String(v);
+  if (k !== 'family') {
+    const text = v.trim();
+    if (!text || /[;{}]/.test(text)) throw domErr('SyntaxError', `Failed to set the '${k}' property on 'FontFace': Failed to set '${v}' as a property value.`);
+    v = text;
+  }
+  if (s[k] === v) return;
+  s[k] = v;
+  // A face in use is found by the new values.
+  if (s.registered) { s.registered = false; registerFace(s); }
+}]])));
 getters(FontFace.prototype, {
-  family() { return this[KEY].family; }, style() { return this[KEY].style; }, weight() { return this[KEY].weight; },
-  stretch() { return this[KEY].stretch; }, unicodeRange() { return this[KEY].unicodeRange; },
-  featureSettings() { return this[KEY].featureSettings; }, variationSettings() { return this[KEY].variationSettings; },
-  display() { return this[KEY].display; }, ascentOverride() { return this[KEY].ascentOverride; },
   status() { return this[KEY].status; },
   loaded() { return this[KEY].promise; },
 });
@@ -3071,7 +3212,7 @@ const allFaces = () => {
     if (!f) {
       f = Object.create(FontFace.prototype);
       const k = f[KEY] = { family, style, weight, unicodeRange, stretch: 'normal', featureSettings: 'normal', variationSettings: 'normal',
-        display: 'auto', ascentOverride: 'normal', status: 'unloaded', css: true };
+        display: 'auto', ascentOverride: 'normal', descentOverride: 'normal', lineGapOverride: 'normal', sizeAdjust: '100%', status: 'unloaded', css: true };
       k.promise = new Promise((res, rej) => { k.resolve = res; k.reject = rej; });
       k.promise.catch(() => {});
       cssFaces.set(key, f);
@@ -3216,8 +3357,8 @@ class TreeWalker {
     }
     return null;
   }
-  firstChild() { return this._children(true); }
-  lastChild() { return this._children(false); }
+  firstChild() { return walker_children.call(this, true); }
+  lastChild() { return walker_children.call(this, false); }
   _siblings(next) {
     const s = this[WALK];
     let n = s.current;
@@ -3236,8 +3377,8 @@ class TreeWalker {
       if (filterNode(this, n) === 1) return null;
     }
   }
-  nextSibling() { return this._siblings(true); }
-  previousSibling() { return this._siblings(false); }
+  nextSibling() { return walker_siblings.call(this, true); }
+  previousSibling() { return walker_siblings.call(this, false); }
   previousNode() {
     const s = this[WALK];
     let n = s.current;
@@ -3313,15 +3454,18 @@ class NodeIterator {
     s.before = before;
     return n;
   }
-  nextNode() { return this._traverse(true); }
-  previousNode() { return this._traverse(false); }
+  nextNode() { return walker_traverse.call(this, true); }
+  previousNode() { return walker_traverse.call(this, false); }
   detach() {}
 }
+// (Helpers, not members.)
+const { _children: walker_children, _siblings: walker_siblings } = TreeWalker.prototype, { _traverse: walker_traverse } = NodeIterator.prototype;
+delete TreeWalker.prototype._children; delete TreeWalker.prototype._siblings; delete NodeIterator.prototype._traverse;
 I.TreeWalker = TreeWalker;
 I.NodeIterator = NodeIterator;
 function treeWalker(root, whatToShow, filter) { return walkState(TreeWalker, root, whatToShow, filter); }
 function nodeIterator(root, whatToShow, filter) { return walkState(NodeIterator, root, whatToShow, filter); }
-function NodeFilter() { throw new TypeError("Illegal constructor"); }
+function NodeFilter() { illegal(); }
 for (const [k, value] of Object.entries({ FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024 })) Object.defineProperty(NodeFilter, k, { value, enumerable: true });
 
 // A document created by DOMImplementation/DOMParser: a detached fragment
@@ -3357,7 +3501,6 @@ function liteWrapper(f) {
   const fixed = { readyState: 'complete', location: null };
   if (type) fixed.contentType = type;
   for (const k of Object.keys(fixed)) Object.defineProperty(d, k, { value: fixed[k], configurable: true });
-  Object.defineProperty(d, 'all', { get() { return memo(this, 'all', () => liveElements(() => N.byTag(f, '*'))); }, configurable: true });
   return d;
 }
 // Documents without a response or a string to parse.
@@ -3385,15 +3528,29 @@ I.ownerOf = (node, id) => {
   return I.owners && (I.owners.get(node) || I.owners.get(root)) || document;
 };
 I.liteDocument = liteDocument;
+// `new Document()`: an empty XML document that is no `XMLDocument`.
+I.newDocument = () => Object.setPrototypeOf(I.blankDocument(liteDocument(null, 'application/xml')), Document.prototype);
 // CSSOM and timeline of the document (`wc` chunk).
+defineProps(Document.prototype, {
+  getElementsByName(name) { const s = I.docScope(this); name = String(name); return I.liveNodes(() => N.byTag(s, '*').filter(id => N.getAttr(id, 'name') === name)); },
+  hasFocus() { return !!N.viewport()[6]; },
+});
 getters(Document.prototype, {
   // (An `about:blank` document has its creator's.)
+  // Setting it changes nothing: documents share a realm by origin only
+  // (Chrome's origin-keyed agent clusters).
   domain: [function () { const u = N.urlParse(N.origin(), null); return u ? u[I.URLI.hostname] : ''; }, function (v) {
-    const no = N.domainRefusal(String(v));
-    if (no) throw domErr('SecurityError', `Failed to set the 'domain' property on 'Document': ${no}`);
+    v = String(v).toLowerCase();
+    const own = this.domain, fail = why => { throw domErr('SecurityError', `Failed to set the 'domain' property on 'Document': ${why}`); };
+    if (!own) fail('Assignment is forbidden for this document.');
+    if (v !== own && (!v || !own.endsWith('.' + v))) fail(`'${v}' is not a suffix of '${own}'.`);
+    if (v !== own && !v.includes('.')) fail(`'${v}' is a top-level domain.`);
   }],
-  // (Lumen prerenders no pages.)
-  prerendering() { return false; },
+  referrer() { return this === I.document ? N.docReferrer() : ''; },
+  characterSet() { return 'UTF-8'; },
+  charset() { return 'UTF-8'; },
+  inputEncoding() { return 'UTF-8'; },
+  contentType() { return 'text/html'; },
   styleSheets() { return wc().styleSheets(this); },
   adoptedStyleSheets: [function () { return wc().adopted(this); }, function (v) { wc().setAdopted(this, v); }],
   timeline() { return wc().timeline; },
@@ -3418,10 +3575,32 @@ defineProps(DOMImplementation.prototype, {
   hasFeature() { return true; },
 });
 getters(Document.prototype, {
-  compatMode() { return N.quirks() ? 'BackCompat' : 'CSS1Compat'; },
-  xmlVersion() { return I.xmlDeclaration ? I.xmlDeclaration(this, 'version') : null; },
+  compatMode() { return this === document && N.quirks() ? 'BackCompat' : 'CSS1Compat'; },
+  // An all-elements collection carrying the [[IsHTMLDDA]] slot (HTML
+  // §3.1.6): `typeof document.all === 'undefined'` and `document.all ==
+  // null`, yet it is a distinct object. Library code compares against it to
+  // preserve `undefined` values (YouTube's Safe Types DOM sanitizer replaces
+  // every unset binding with a truthy safe string otherwise, leaving e.g.
+  // search results `hidden`).
+  all() {
+    const id = docScope(this);
+    return memo(this, 'all', () => {
+      I.loadChunk('forms');
+      const all = I.liveList(I.HTMLAllCollection.prototype, () => N.byTag(id, '*'));
+      N.markHTMLDDA(all);
+      return [all];
+    })[0];
+  },
+  xmlVersion: [function () { return ownState(this).xmlVersion ?? (I.xmlDeclaration ? I.xmlDeclaration(this, 'version') : null); }, function (v) {
+    v = v === null ? '' : String(v);
+    if (v !== '1.0' || this instanceof HTMLDocument) throw domErr('NotSupportedError', `Failed to set the 'xmlVersion' property on 'Document': This document does not support the XML version '${v}'.`);
+    ownState(this).xmlVersion = v;
+  }],
   xmlEncoding() { return I.xmlDeclaration ? I.xmlDeclaration(this, 'encoding') : null; },
-  xmlStandalone() { return !!I.xmlDeclaration && I.xmlDeclaration(this, 'standalone') === 'yes'; },
+  xmlStandalone: [function () { return ownState(this).xmlStandalone ?? (!!I.xmlDeclaration && I.xmlDeclaration(this, 'standalone') === 'yes'); }, function (v) {
+    if (this instanceof HTMLDocument) throw domErr('NotSupportedError', "Failed to set the 'xmlStandalone' property on 'Document': This document does not support XML.");
+    ownState(this).xmlStandalone = !!v;
+  }],
   doctype() { for (const c of N.childIds(docScope(this))) if (N.kind(c) === 10) return wrap(c); return null; },
   implementation() { return memo(this, 'im', () => Object.create(DOMImplementation.prototype)); },
   scrollingElement() { return N.quirks() ? this.body : this.documentElement; },
@@ -3435,8 +3614,23 @@ getters(Document.prototype, {
   dir: [function () { const h = this.documentElement; return h ? h.dir : ''; }, function (v) { const h = this.documentElement; if (h) h.dir = v; }],
   lastModified() { const d = new Date(); const p = n => String(n).padStart(2, '0'); return `${p(d.getMonth() + 1)}/${p(d.getDate())}/${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; },
   designMode: [function () { return 'off'; }, function () {}],
-  fullscreenElement() { return I.fullscreen && I.fullscreen.isConnected ? I.fullscreen : null; },
-  fullscreenEnabled() { return true; },
+  // (Settable without effect, for old libraries: [LegacyLenientSetter].)
+  fullscreenElement: [function () { const e = this === document && I.fullscreen; return e && e.isConnected ? I.WC ? wrap(I.WC.W.retarget(e[ID], 0)) : e : null; }, function () {}],
+  fullscreenEnabled: [function () { return true; }, function () {}],
+  fullscreen: [function () { return !!this.fullscreenElement; }, function () {}],
+  // The colours are attributes of `<body>` by their old names.
+  ...Object.fromEntries([['fgColor', 'text'], ['linkColor', 'link'], ['vlinkColor', 'vlink'], ['alinkColor', 'alink'], ['bgColor', 'bgcolor']].map(([k, a]) => [k, [
+    function () { const b = this.body; return b && b.localName === 'body' ? b.getAttribute(a) ?? '' : ''; },
+    function (v) { const b = this.body; if (b && b.localName === 'body') b.setAttribute(a, v === null ? '' : v); },
+  ]])),
+  applets() { nid(this); return memo(this, 'applets', () => liveElements(() => [])); },
+  webkitHidden() { return this.hidden; },
+  webkitVisibilityState() { return this.visibilityState; },
+  wasDiscarded() { return this === document && N.wasDiscarded(); },
+  // (No page is rendered before the user goes to it.)
+  prerendering() { nid(this); return false; },
+  rootElement() { const e = this.documentElement; return e && e.localName === 'svg' && e.namespaceURI === I.NS[1] ? e : null; },
+  activeViewTransition() { return this === document && I.activeTransition ? I.activeTransition() : null; },
   webkitFullscreenElement() { return this.fullscreenElement; },
   webkitCurrentFullScreenElement() { return this.fullscreenElement; },
   webkitFullscreenEnabled() { return true; },
@@ -3448,7 +3642,7 @@ getters(Document.prototype, {
 // defined with `createEvent`, their only common source):
 // arguments after `cancelable` set `fields`, converted like the current
 // values (WebIDL: undefined → 0 / false / '' / null).
-const legacyInit = fields => function (type, bubbles, cancelable, ...args) {
+const legacyInit = fields => function (type, bubbles = false, cancelable = false, ...args) {
   this.initEvent(type, bubbles, cancelable);
   if (I.evs(this).dispatching) return;
   fields.forEach((k, i) => {
@@ -3472,6 +3666,7 @@ defineProps(Document.prototype, {
     const k = String(kind).toLowerCase().replace(/s$/, '');
     const C = { event: Event, htmlevent: Event, uievent: UIEvent, mouseevent: MouseEvent, keyboardevent: KeyboardEvent, focusevent: FocusEvent, customevent: CustomEvent, messageevent: MessageEvent, errorevent: ErrorEvent, popstateevent: PopStateEvent, hashchangeevent: HashChangeEvent, pointerevent: PointerEvent, inputevent: InputEvent, progressevent: ProgressEvent, wheelevent: WheelEvent }[k];
     if (k === 'textevent') return new G.TextEvent('', { [KEY]: 1 });
+    if (k === 'beforeunloadevent') return new I.BeforeUnloadEvent('', { [KEY]: 1 });
     if (!C) throw domErr('NotSupportedError', `The provided event type ('${kind}') is invalid.`);
     return new C('');
   },
@@ -3498,6 +3693,22 @@ defineProps(Document.prototype, {
   },
   webkitExitFullscreen() { return this.exitFullscreen(); },
   webkitCancelFullScreen() { return this.exitFullscreen(); },
+  clear() {},
+  captureEvents() {},
+  releaseEvents() {},
+  moveBefore(node, child) { moveNode(this, node, child, 'Document'); },
+  // Whether this document reaches its cookies: always in its own site, in
+  // another one unless the user blocks third-party cookies. (Nothing asks
+  // the user for an exception.)
+  hasStorageAccess() { return Promise.resolve(this === document && N.storageAccess()); },
+  requestStorageAccess() {
+    return this === document && N.storageAccess() ? Promise.resolve() : Promise.reject(domErr('NotAllowedError', 'requestStorageAccess not allowed'));
+  },
+  hasUnpartitionedCookieAccess() { return Promise.resolve(this === document && N.storageAccess()); },
+  queryCommandEnabled(cmd) { I.loadChunk('editing'); return I.queryCommand(cmd, this).enabled; },
+  queryCommandIndeterm(cmd) { I.loadChunk('editing'); return I.queryCommand(cmd, this).mixed; },
+  queryCommandState(cmd) { I.loadChunk('editing'); return I.queryCommand(cmd, this).state; },
+  queryCommandValue(cmd) { I.loadChunk('editing'); return I.queryCommand(cmd, this).value; },
   startViewTransition(options) { I.loadChunk('misc'); return I.startViewTransition(this, options); },
   caretPositionFromPoint(x, y) {
     const at = caretFrom(x, y, 'caretPositionFromPoint', arguments.length);
@@ -3513,6 +3724,45 @@ defineProps(Document.prototype, {
     return r;
   },
 });
+// `moveBefore`: puts a node elsewhere in its tree without the steps of a
+// removal and an insertion; frames, focus, animations and open popovers stay.
+function moveNode(parent, node, child, iface) {
+  const id = nid(parent), on = `Failed to execute 'moveBefore' on '${iface}': `;
+  for (const [i, n] of [[1, node], [2, child]]) {
+    if (i === 2 && (n === null || n === undefined)) continue;
+    if (n === null || typeof n !== 'object' || !(ID in n)) throw new TypeError(`${on}parameter ${i} is not of type 'Node'.`);
+  }
+  const refuse = (why = 'State-preserving atomic move cannot be performed on nodes participating in an invalid hierarchy.') => domErr('HierarchyRequestError', on + why);
+  if (I.foreign(node)) throw refuse();
+  const root = n => { const W = popN(); for (let r = n; ;) { const a = N.ancestors(r), top = a.length ? a[a.length - 1] : r, host = W.host(top); if (host == null) return top; r = host; } };
+  if (root(id) !== root(node[ID])) throw refuse();
+  if (N.contains(node[ID], id)) throw refuse('The new child element contains the parent.');
+  if (child && N.parent(child[ID]) !== id) throw domErr('NotFoundError', on + 'The node before which the new node is to be inserted is not a child of this node.');
+  const kind = N.kind(node[ID]);
+  if (![1, 3, 4, 7, 8].includes(kind) || (N.kind(id) === 9 && (kind === 3 || kind === 4))) throw refuse();
+  if (N.kind(id) === 9 && kind === 1 && N.elementChildIds(id).some(c => c !== node[ID])) throw refuse('Only one element on document allowed.');
+  const at = child === node ? N.next(node[ID]) : child ? child[ID] : null;
+  const from = N.parent(node[ID]), before = [N.prev(node[ID]), N.next(node[ID])];
+  const focused = N.focused(), ring = N.focusRing(), keeps = focused != null && N.contains(node[ID], focused);
+  const moved = I.ceMoveList ? I.ceMoveList(node[ID]) : null;
+  N.insert(id, node[ID], at, false);
+  I.mark();
+  if (keeps) N.setFocus(focused, ring);
+  if (I.ceMoved) I.ceMoved(from, id, node[ID], moved);
+  if (I.observed()) {
+    I.childListRecord(from, [], [node[ID]], ...before);
+    I.childListRecord(id, [node[ID]], [], N.prev(node[ID]), N.next(node[ID]));
+  }
+}
+defineProps(Element.prototype, { moveBefore(node, child) { moveNode(this, node, child, 'Element'); } });
+defineProps(DocumentFragment.prototype, { moveBefore(node, child) { moveNode(this, node, child, 'DocumentFragment'); } });
+// The product of the zooms from the root to here; 1 without a box.
+getters(Element.prototype, { currentCSSZoom() {
+  if (!rectsOf(nid(this)).length) return 1;
+  let z = 1;
+  for (let e = this; e; e = e.parentElement || (I.WC && e.getRootNode().host) || null) z *= +N.cs(e[ID], null, 'zoom') || 1;
+  return z;
+} });
 // Hit testing from a document or shadow root (`DocumentOrShadowRoot`): the
 // hit is retargeted to the tree of `base` (0 = the document; shadow
 // internals show as their host from outside).
@@ -3622,7 +3872,7 @@ defineProps(CharacterData.prototype, {
   replaceData(o, c, s) { const d = this.data; this.data = d.slice(0, o) + s + d.slice(o + c); },
   substringData(o, c) { return this.data.substr(o, c); },
 });
-getters(Text.prototype, { wholeText() {
+getters(Text.prototype, { assignedSlot() { return wc().assignedSlotOf(this); }, wholeText() {
   const text = n => n && (n.nodeType === 3 || n.nodeType === 4);
   let n = this, s = '';
   while (text(n.previousSibling)) n = n.previousSibling;
@@ -3774,6 +4024,13 @@ function flush(el, s) {
   reporting = outer;
 }
 const has = (el, name) => N.getAttr(nid(el), name) !== null;
+const need = (args, n, what) => { if (args.length < n) throw new TypeError(`${what}${n} argument${n > 1 ? 's' : ''} required, but only ${args.length} present.`); };
+const double = (v, what) => {
+  v = Number(v);
+  if (!isFinite(v)) throw new TypeError(what + 'The provided double value is non-finite.');
+  return v;
+};
+const setting = (name, owner = 'HTMLMediaElement') => `Failed to set the '${name}' property on '${owner}': `;
 
 function isVideoNode(node) { return N.name(node) === 'video'; }
 function stateOf(el) {
@@ -3792,6 +4049,8 @@ function stateOf(el) {
       listed: false, tried: null, force: false,
       // On screen (`undefined`: not known yet); observed; the player that knows.
       seen: undefined, watched: false, told: 0,
+      // `textTracks`, once asked for; the time of the last look at their cues.
+      tracks: null, cueTimer: 0, cuesAt: 0,
       // Played by `autoplay`, so only on screen; script or the user decided.
       auto: false, decided: false };
     states.set(node, s);
@@ -3848,6 +4107,7 @@ function resolvePlays(s) {
 }
 function stopTick(s) {
   if (s.tick) { clearTimeout(s.tick); s.tick = 0; }
+  if (s.cueTimer) { clearTimeout(s.cueTimer); s.cueTimer = 0; }
 }
 function startTick(el, s) {
   if (s.tick) return;
@@ -3855,11 +4115,29 @@ function startTick(el, s) {
     s.tick = 0;
     if (s.paused) return;
     s.current = s.player ? M.time(s.player) : s.current;
+    runCues(el, s);
     fire(el, 'timeupdate');
     flush(el, s);
     if (!s.paused) s.tick = setTimeout(step, 250);
   };
+  runCues(el, s);
   s.tick = setTimeout(step, 250);
+}
+// (At a rate of 0 the media stands still, but it is not paused.)
+const run = s => { if (s.player && s.rate) M.play(s.player); };
+function setRate(el, s, rate) {
+  if (rate === s.rate) return;
+  s.rate = rate;
+  if (s.player) {
+    if (rate) M.rate(s.player, rate);
+    if (!s.paused) { if (rate) run(s); else M.pause(s.player); }
+  }
+  fire(el, 'ratechange');
+}
+// What a new player starts with.
+function setUp(el, s) {
+  M.volume(s.player, s.volume, isMuted(el));
+  if (s.rate) M.rate(s.player, s.rate);
 }
 function stopVfc(s) {
   if (s.vfcTimer) { clearTimeout(s.vfcTimer); s.vfcTimer = 0; }
@@ -3889,17 +4167,16 @@ const mediaError = (code, message) => {
 class TimeRanges { constructor() { illegal(); } }
 getters(TimeRanges.prototype, { length() { return this[KEY].length >> 1; } });
 defineProps(TimeRanges.prototype, {
-  start(i) {
-    const r = this[KEY]; i = Number(i);
-    if (!Number.isInteger(i) || i < 0 || i * 2 >= r.length) throw domErr('IndexSizeError', 'The index provided is not in the range.');
-    return r[i * 2];
-  },
-  end(i) {
-    const r = this[KEY]; i = Number(i);
-    if (!Number.isInteger(i) || i < 0 || i * 2 >= r.length) throw domErr('IndexSizeError', 'The index provided is not in the range.');
-    return r[i * 2 + 1];
-  },
+  start(i) { return bound(this, 'start', arguments, 0); },
+  end(i) { return bound(this, 'end', arguments, 1); },
 });
+function bound(list, method, args, side) {
+  const what = `Failed to execute '${method}' on 'TimeRanges': `, r = list[KEY];
+  need(args, 1, what);
+  const i = args[0] >>> 0, n = r.length >> 1;
+  if (i >= n) throw domErr('IndexSizeError', `${what}The index provided (${i}) is greater than or equal to the maximum bound (${n}).`);
+  return r[i * 2 + side];
+}
 Object.defineProperty(TimeRanges.prototype, Symbol.toStringTag, { value: 'TimeRanges', configurable: true });
 const ranges = flat => { const t = Object.create(TimeRanges.prototype); t[KEY] = flat || []; return t; };
 // --- resource selection ----------------------------------------------------
@@ -4017,7 +4294,7 @@ function attachMse(el, s, ms) {
   s.player = k.player;
   byPlayer.set(k.player, s.node);
   M.attachElement(k.player, s.node);
-  M.volume(k.player, s.volume, isMuted(el));
+  setUp(el, s);
   k.duration = NaN;
   openSourceBuffers(ms);
 }
@@ -4030,7 +4307,8 @@ function openSourceBuffers(ms) {
 function closeSource(ms) {
   const k = ms[KEY];
   for (const sb of k.buffers.splice(0)) sb[KEY].removed = true;
-  if (k.list) k.list[KEY].length = 0;
+  for (const l of [k.list, k.active]) if (l) l[KEY].length = 0;
+  k.live = null;
   k.player = k.el = 0;
   k.readyState = 'closed';
   k.duration = NaN;
@@ -4059,6 +4337,8 @@ function startLoad(el, force) {
   s.current = 0;
   s.currentSrc = '';
   s.tried = null;
+  s.cuesAt = 0;
+  setRate(el, s, s.defaultRate);
   if (had) {
     if (loading) fire(el, 'abort');
     fire(el, 'emptied');
@@ -4098,7 +4378,7 @@ function selectResource(el, s, force) {
   fire(el, 'loadstart');
   if (src === '') { fail(el, s, 4, 'MEDIA_ELEMENT_ERROR: Empty src attribute'); return; }
   const url = s.listed ? nextSource(s) : N.resolve(src);
-  if (!url && !s.listed) fail(el, s, 4, 'The media type is not supported.');
+  if (!url && !s.listed) fail(el, s, 4, src === '' ? 'MEDIA_ELEMENT_ERROR: Empty src attribute' : 'MEDIA_ELEMENT_ERROR: Format error');
   else openUrl(el, s, url);
 }
 function openUrl(el, s, url) {
@@ -4119,18 +4399,17 @@ function openUrl(el, s, url) {
   }
   s.deferred = false;
   openSource(el, s, url);
-  if (s.player && !s.paused) M.play(s.player);
+  if (!s.paused) run(s);
 }
 const waitsForSource = s => s.listed && s.networkState === NET_NO_SOURCE;
 function openSource(el, s, url) {
   const ms = I.msRegistry && I.msRegistry.lookup(url);
   if (ms) { attachMse(el, s, ms); return; }
   const id = M.create(s.node, url, isVideoNode(s.node), el.crossOrigin);
-  if (!id) { unplayable(el, s, 'The media type is not supported: ' + url); return; }
+  if (!id) { unplayable(el, s, 'MEDIA_ELEMENT_ERROR: Format error'); return; }
   s.player = id;
   byPlayer.set(id, s.node);
-  M.volume(id, s.volume, isMuted(el));
-  M.rate(id, s.rate);
+  setUp(el, s);
 }
 // --- players' events -------------------------------------------------------
 function maybePlaying(el, s) {
@@ -4165,7 +4444,7 @@ function onEnded(el, s) {
     s.ended = false;
     s.current = 0;
     if (s.player) M.seek(s.player, 0);
-    if (!s.paused && s.player) M.play(s.player);
+    if (!s.paused) run(s);
     fire(el, 'timeupdate');
     return;
   }
@@ -4242,12 +4521,14 @@ function onPlayerEvents(el, s, events) {
       s.seekingTo = null;
       s.current = s.player ? M.time(s.player) : s.current;
       s.playing = false;
+      s.cuesAt = s.current;
+      runCues(el, s);
       fire(el, 'timeupdate');
       fire(el, 'seeked');
       maybePlaying(el, s);
     } else if (tag === 'ended') onEnded(el, s);
     else if (tag === 'error') {
-      if (e[1] === 4 && s.readyState === HAVE_NOTHING) unplayable(el, s, e[2]);
+      if (e[1] === 4 && s.readyState === HAVE_NOTHING) unplayable(el, s, 'MEDIA_ELEMENT_ERROR: Format error');
       else fail(el, s, e[1], e[2]);
     }
   }
@@ -4263,20 +4544,19 @@ function play(el) {
     if (s.playing) return Promise.resolve();
     return new Promise((resolve, reject) => { s.playPromises.push({ resolve, reject }); });
   }
+  if (!isMuted(el) && s.volume > 0 && !M.activated()) {
+    return Promise.reject(domErr('NotAllowedError', "play() failed because the user didn't interact with the document first. https://goo.gl/xX8pDD"));
+  }
   if (s.ended) { s.ended = false; setCurrentTime(el, s, 0); fillCaptures(s); }
   if (!s.player && !s.ms && (s.deferred || s.networkState === NET_EMPTY)) startLoad(el, s.deferred);
   if (s.select) s.select();
   if (!s.player && !waitsForSource(s)) {
     return Promise.reject(domErr('NotSupportedError', 'The element has no supported sources.'));
   }
-  if (!isMuted(el) && s.volume > 0 && !M.activated()) {
-    s.paused = true;
-    return Promise.reject(domErr('NotAllowedError', 'play() failed because the user did not interact with the document first.'));
-  }
   s.paused = false;
   s.ended = false;
   const promise = new Promise((resolve, reject) => { s.playPromises.push({ resolve, reject }); });
-  if (s.player) M.play(s.player);
+  run(s);
   keep(el, s);
   fire(el, 'play');
   if (s.readyState < HAVE_FUTURE_DATA) fire(el, 'waiting');
@@ -4300,10 +4580,9 @@ function pause(el) {
 function setCurrentTime(el, s, value) {
   // (A live stream has no other time to go to.)
   if (s.stream) return;
-  let t = Number(value);
-  if (!isFinite(t) || t < 0) t = 0;
+  if (s.readyState === HAVE_NOTHING) { s.startAt = value; return; }
+  let t = Math.max(0, value);
   if (isFinite(s.duration)) t = Math.min(t, s.duration);
-  if (s.readyState === HAVE_NOTHING) { s.startAt = t; return; }
   s.seeking = true;
   s.seekingTo = t;
   s.playing = false;
@@ -4326,9 +4605,19 @@ function mediaSourceList() {
 }
 // A member that changes what is buffered: an ended source goes on.
 function reopen(k, name) {
-  if (k.removed) throw domErr('InvalidStateError', `Failed to execute '${name}' on 'SourceBuffer': This SourceBuffer has been removed from the parent media source.`);
-  if (k.updating) throw domErr('InvalidStateError', `Failed to execute '${name}' on 'SourceBuffer': This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.`);
+  changeable(k, `Failed to execute '${name}' on 'SourceBuffer': `);
   if (k.ms[KEY].readyState === 'ended') openSourceBuffers(k.ms);
+}
+// One that says where appended samples go; `inside` a media segment it is late.
+function placing(k, name, what) {
+  if (k.ms[KEY].readyState === 'ended') openSourceBuffers(k.ms);
+  if (k.inside) throw domErr('InvalidStateError', `${setting(name, 'SourceBuffer')}The ${what} may not be set while the SourceBuffer's append state is 'PARSING_MEDIA_SEGMENT'.`);
+}
+// Types whose samples have no times of their own.
+const generated = mime => /^\s*audio\/(mpeg|aac)\s*(;|$)/i.test(mime);
+function changeable(k, what) {
+  if (k.removed) throw domErr('InvalidStateError', what + 'This SourceBuffer has been removed from the parent media source.');
+  if (k.updating) throw domErr('InvalidStateError', what + "This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.");
 }
 function changeDuration(ms, d) {
   const k = ms[KEY];
@@ -4339,23 +4628,27 @@ function changeDuration(ms, d) {
 class MediaSource extends EventTarget {
   constructor() {
     super();
-    this[KEY] = { player: 0, el: 0, list: null, buffers: [], duration: NaN, readyState: 'closed' };
+    // `live`: `[start, end]` of `setLiveSeekableRange()`.
+    this[KEY] = { player: 0, el: 0, list: null, active: null, buffers: [], live: null, duration: NaN, readyState: 'closed' };
     msFinal.register(this, this[KEY]);
   }
   get readyState() { return this[KEY].readyState; }
   get duration() { return this[KEY].duration; }
   set duration(v) {
     const k = this[KEY], d = Number(v);
-    if (isNaN(d) || d < 0) throw new TypeError("Failed to set the 'duration' property on 'MediaSource': The provided value is negative or not a number.");
+    if (isNaN(d)) throw new TypeError(setting('duration', 'MediaSource') + 'The value provided is not a number.');
+    if (d < 0) throw new TypeError(`${setting('duration', 'MediaSource')}The duration provided (${d}) is less than the minimum bound (0).`);
     if (k.readyState !== 'open') throw domErr('InvalidStateError', "Failed to set the 'duration' property on 'MediaSource': The MediaSource's readyState is not 'open'.");
     if (k.buffers.some(b => b[KEY].updating)) throw domErr('InvalidStateError', "Failed to set the 'duration' property on 'MediaSource': The 'updating' attribute is true on one or more of this MediaSource's SourceBuffers.");
     changeDuration(this, d);
   }
   get sourceBuffers() { const k = this[KEY]; return k.list || (k.list = mediaSourceList()); }
-  get activeSourceBuffers() { return this.sourceBuffers; }
+  // (Those with an initialization segment: every track plays.)
+  get activeSourceBuffers() { const k = this[KEY]; return k.active || (k.active = mediaSourceList()); }
   addSourceBuffer(mime) {
-    const k = this[KEY];
+    const k = this[KEY], what = "Failed to execute 'addSourceBuffer' on 'MediaSource': ";
     mime = String(mime);
+    if (!mime) throw new TypeError(what + 'The type provided is empty');
     if (!M.isTypeSupported(mime)) throw domErr('NotSupportedError', "Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('" + mime + "') is unsupported.");
     if (k.readyState !== 'open') throw domErr('InvalidStateError', "Failed to execute 'addSourceBuffer' on 'MediaSource': The MediaSource's readyState is not 'open'.");
     const id = M.addSb(k.player, mime);
@@ -4367,11 +4660,18 @@ class MediaSource extends EventTarget {
     return sb;
   }
   removeSourceBuffer(sb) {
+    const what = "Failed to execute 'removeSourceBuffer' on 'MediaSource': ";
+    if (!(sb instanceof SourceBuffer)) throw new TypeError(what + "parameter 1 is not of type 'SourceBuffer'.");
     const k = this[KEY], i = k.buffers.indexOf(sb);
     if (i < 0) throw domErr('NotFoundError', "Failed to execute 'removeSourceBuffer' on 'MediaSource': The SourceBuffer provided is not contained in this MediaSource.");
     stopUpdate(sb);
     k.buffers.splice(i, 1);
     this.sourceBuffers[KEY].splice(i, 1);
+    const active = this.activeSourceBuffers, at = active[KEY].indexOf(sb);
+    if (at >= 0) {
+      active[KEY].splice(at, 1);
+      task(() => active.dispatchEvent(new Event('removesourcebuffer')));
+    }
     sb[KEY].removed = true;
     M.removeSb(k.player, sb[KEY].id);
     task(() => this.sourceBuffers.dispatchEvent(new Event('removesourcebuffer')));
@@ -4391,15 +4691,24 @@ class MediaSource extends EventTarget {
     changeDuration(this, k.buffers.reduce((end, b) => Math.max(end, M.sbBuffered(k.player, b[KEY].id).at(-1) || 0), 0));
     M.eos(k.player);
   }
-  setLiveSeekableRange(start, end) { const _ = start + end; }
-  clearLiveSeekableRange() {}
+  setLiveSeekableRange(start, end) {
+    const what = "Failed to execute 'setLiveSeekableRange' on 'MediaSource': ";
+    start = double(start, what);
+    end = double(end, what);
+    if (this[KEY].readyState !== 'open') throw domErr('InvalidStateError', what + "The MediaSource's readyState is not 'open'.");
+    if (start < 0 || start > end) throw new TypeError(`${what}The start value provided (${start}) is outside the range [0, ${end}].`);
+    this[KEY].live = [start, end];
+  }
+  clearLiveSeekableRange() {
+    if (this[KEY].readyState !== 'open') throw domErr('InvalidStateError', "Failed to execute 'clearLiveSeekableRange' on 'MediaSource': The MediaSource's readyState is not 'open'.");
+    this[KEY].live = null;
+  }
   static isTypeSupported(mime) { return M.isTypeSupported(String(mime)); }
 }
 Object.defineProperty(MediaSource.prototype, Symbol.toStringTag, { value: 'MediaSource', configurable: true });
 class SourceBufferList extends EventTarget {
   constructor() { super(); this[KEY] = []; }
   get length() { return this[KEY].length; }
-  item(i) { return this[KEY][toIndex(i)] || null; }
   [Symbol.iterator]() { return this[KEY][Symbol.iterator](); }
 }
 Object.defineProperty(SourceBufferList.prototype, Symbol.toStringTag, { value: 'SourceBufferList', configurable: true });
@@ -4417,10 +4726,15 @@ function update(sb, failed) {
     sb.dispatchEvent(new Event('updateend'));
     const mk = ms[KEY];
     if (failed && mk.readyState === 'open' && !mk.buffers.some(b => b[KEY].updating)) ms.endOfStream('decode');
-    if (failed || !mk.el || !isNaN(mk.duration)) return;
-    const end = M.buffered(mk.player).at(-1);
-    if (end > 0) setDuration(wrap(mk.el), states.get(mk.el), end);
   });
+}
+// Its tracks are known, and play.
+function activate(sb) {
+  const mk = sb[KEY].ms[KEY], active = sb[KEY].ms.activeSourceBuffers, list = active[KEY];
+  if (list.includes(sb)) return;
+  list.push(sb);
+  list.sort((a, b) => mk.buffers.indexOf(a) - mk.buffers.indexOf(b));
+  task(() => active.dispatchEvent(new Event('addsourcebuffer')));
 }
 function stopUpdate(sb) {
   const k = sb[KEY];
@@ -4431,46 +4745,50 @@ function stopUpdate(sb) {
 class SourceBuffer extends EventTarget {
   constructor(ms, id, mime) {
     super();
-    this[KEY] = { ms, id, mime, updating: null, removing: false, offset: 0, start: 0, end: Infinity, mode: 'segments', removed: false };
+    this[KEY] = { ms, id, mime, updating: null, removing: false, offset: 0, start: 0, end: Infinity, mode: generated(mime) ? 'sequence' : 'segments', inside: false, removed: false };
   }
   get mode() { return this[KEY].mode; }
   set mode(v) {
     v = String(v);
-    if (v !== 'segments' && v !== 'sequence') throw new TypeError("Failed to set the 'mode' property on 'SourceBuffer': The provided value '" + v + "' is not a valid enum value of type AppendMode.");
-    this[KEY].mode = v;
+    if (v !== 'segments' && v !== 'sequence') return;
+    const k = this[KEY], what = setting('mode', 'SourceBuffer');
+    changeable(k, what);
+    if (v === 'segments' && generated(k.mime)) throw new TypeError(what + 'The mode value provided (segments) is invalid for a byte stream format that uses generated timestamps.');
+    placing(k, 'mode', 'mode');
+    k.mode = v;
+    M.sequence(k.ms[KEY].player, k.id, v === 'sequence');
   }
   get updating() { return this[KEY].updating !== null; }
   get buffered() {
     const k = this[KEY];
     const player = k.ms[KEY].player;
-    return ranges(player && !k.removed ? M.sbBuffered(player, k.id) : []);
+    if (k.removed) throw domErr('InvalidStateError', "Failed to read the 'buffered' property from 'SourceBuffer': This SourceBuffer has been removed from the parent media source.");
+    return ranges(player ? M.sbBuffered(player, k.id) : []);
   }
   get timestampOffset() { return this[KEY].offset; }
   set timestampOffset(v) {
-    const d = Number(v);
-    if (!isFinite(d)) throw new TypeError('The provided double value is non-finite.');
-    const k = this[KEY];
-    reopen(k, 'timestampOffset');
+    const what = setting('timestampOffset', 'SourceBuffer'), d = double(v, what), k = this[KEY];
+    changeable(k, what);
+    placing(k, 'timestampOffset', 'timestamp offset');
     k.offset = d;
     const player = k.ms[KEY].player;
     if (player && !k.removed) M.tsOffset(player, k.id, d);
   }
   get appendWindowStart() { return this[KEY].start; }
   set appendWindowStart(v) {
-    const d = Number(v);
-    if (!isFinite(d) || d < 0) throw new TypeError('The provided double value is non-finite.');
-    const k = this[KEY];
-    if (d > k.end) throw domErr('InvalidStateError', 'The append window start is greater than the append window end.');
+    const what = setting('appendWindowStart', 'SourceBuffer'), d = double(v, what), k = this[KEY];
+    changeable(k, what);
+    if (d < 0 || d >= k.end) throw new TypeError(`${what}The value provided (${d}) is outside the range (0, ${k.end}].`);
     k.start = d;
     const player = k.ms[KEY].player;
     if (player && !k.removed) M.window(player, k.id, k.start, k.end);
   }
   get appendWindowEnd() { return this[KEY].end; }
   set appendWindowEnd(v) {
-    const d = Number(v);
-    if (isNaN(d) || d < 0) throw new TypeError('The provided double value is non-finite.');
-    const k = this[KEY];
-    if (d < k.start) throw domErr('InvalidStateError', 'The append window end is less than the append window start.');
+    const what = setting('appendWindowEnd', 'SourceBuffer'), d = Number(v), k = this[KEY];
+    changeable(k, what);
+    if (isNaN(d)) throw new TypeError(what + 'The value provided is not a number.');
+    if (d <= k.start) throw new TypeError(`${what}The value provided (${d}) is less than ${d < k.start ? '' : 'or equal to '}the minimum bound (${k.start}).`);
     k.end = d;
     const player = k.ms[KEY].player;
     if (player && !k.removed) M.window(player, k.id, k.start, k.end);
@@ -4480,10 +4798,16 @@ class SourceBuffer extends EventTarget {
     let bytes;
     if (data instanceof ArrayBuffer) bytes = new Uint8Array(data);
     else if (ArrayBuffer.isView(data)) bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-    else throw new TypeError("Failed to execute 'appendBuffer' on 'SourceBuffer': parameter 1 is not of type 'BufferSource'.");
+    else throw new TypeError("Failed to execute 'appendBuffer' on 'SourceBuffer': Overload resolution failed.");
     reopen(k, 'appendBuffer');
     const res = M.append(k.ms[KEY].player, k.id, bytes);
     if (res.error === 1) throw domErr('QuotaExceededError', "Failed to execute 'appendBuffer' on 'SourceBuffer': The SourceBuffer is full, and cannot free space to append additional buffers.");
+    if (!res.error) { k.offset = res.offset; k.inside = res.inside; }
+    if (res.init) {
+      // (Before any other source says something: for ever.)
+      if (isNaN(k.ms.duration)) changeDuration(k.ms, res.duration ?? Infinity);
+      activate(this);
+    }
     update(this, res.error === 2);
   }
   abort() {
@@ -4493,6 +4817,7 @@ class SourceBuffer extends EventTarget {
     if (k.removing) throw domErr('InvalidStateError', "Failed to execute 'abort' on 'SourceBuffer': The remove() algorithm is still running.");
     stopUpdate(this);
     M.abortSb(mk.player, k.id);
+    k.inside = false;
     k.start = 0;
     k.end = Infinity;
     M.window(mk.player, k.id, 0, Infinity);
@@ -4501,7 +4826,7 @@ class SourceBuffer extends EventTarget {
     const k = this[KEY], mk = k.ms[KEY];
     start = Number(start);
     end = Number(end);
-    if (!k.removed && !k.updating && (isNaN(mk.duration) || !(start >= 0 && start <= mk.duration))) throw new TypeError("Failed to execute 'remove' on 'SourceBuffer': The start provided (" + start + ") is outside the range (0, " + mk.duration + ").");
+    if (!k.removed && !k.updating && (isNaN(mk.duration) || !(start >= 0 && start <= mk.duration))) throw new TypeError("Failed to execute 'remove' on 'SourceBuffer': The start provided (" + start + ") is outside the range (0, " + (mk.duration || 0) + ").");
     if (!k.removed && !k.updating && !(end > start)) throw new TypeError("Failed to execute 'remove' on 'SourceBuffer': The end value provided (" + end + ") must be greater than the start value provided (" + start + ").");
     reopen(k, 'remove');
     M.remove(mk.player, k.id, start, end);
@@ -4511,11 +4836,14 @@ class SourceBuffer extends EventTarget {
   changeType(mime) {
     const k = this[KEY];
     mime = String(mime);
-    if (!M.isTypeSupported(mime)) throw domErr('NotSupportedError', "The type provided ('" + mime + "') is unsupported.");
+    const what = "Failed to execute 'changeType' on 'SourceBuffer': ", player = k.ms[KEY].player;
+    if (!mime) throw new TypeError(what + 'The type provided is empty');
+    changeable(k, what);
+    if (!M.isTypeSupported(mime) || !player || !M.changeType(player, k.id, mime)) throw domErr('NotSupportedError', `${what}Changing to the type provided ('${mime}') is not supported.`);
     reopen(k, 'changeType');
-    const player = k.ms[KEY].player;
-    if (!player || !M.changeType(player, k.id, mime)) throw new TypeError("Failed to execute 'changeType' on 'SourceBuffer': The type provided is not supported.");
     k.mime = mime;
+    k.inside = false;
+    if (generated(mime)) k.mode = 'sequence';
   }
 }
 Object.defineProperty(SourceBuffer.prototype, Symbol.toStringTag, { value: 'SourceBuffer', configurable: true });
@@ -4540,7 +4868,6 @@ getters(VideoPlaybackQuality.prototype, {
   totalVideoFrames() { return this[KEY][1]; },
   droppedVideoFrames() { return this[KEY][2]; },
   corruptedVideoFrames() { return 0; },
-  totalFrameDelay() { return 0; },
 });
 Object.defineProperty(VideoPlaybackQuality.prototype, Symbol.toStringTag, { value: 'VideoPlaybackQuality', configurable: true });
 // --- text tracks -------------------------------------------------------------
@@ -4552,42 +4879,89 @@ const TRACK_MODES = ['disabled', 'hidden', 'showing'];
 class TextTrackCueList {
   constructor() { illegal(); }
   get length() { return this[KEY].length; }
-  item(i) { return this[KEY][i] || null; }
   getCueById(id) { return this[KEY].find(c => c.id === String(id)) || null; }
   [Symbol.iterator]() { return this[KEY][Symbol.iterator](); }
 }
-const cueList = cues => {
-  const l = Object.create(TextTrackCueList.prototype);
-  l[KEY] = cues.slice();
-  cues.forEach((c, i) => { l[i] = c; });
+// The list `name` of a track, with `cues` in it now.
+const cueList = (k, name, cues) => {
+  let l = k[name];
+  if (!l) { l = k[name] = Object.create(TextTrackCueList.prototype); Object.defineProperty(l, KEY, { value: [] }); }
+  const now = l[KEY];
+  for (let i = cues.length; i < now.length; i++) delete l[i];
+  now.length = 0;
+  cues.forEach((c, i) => { now.push(c); Object.defineProperty(l, i, { value: c, enumerable: true, configurable: true }); });
   return l;
 };
+// The cues of the tracks at the time `el` has reached: `enter`, `exit` and
+// `cuechange`, and when to look again.
+function runCues(el, s) {
+  if (s.cueTimer) { clearTimeout(s.cueTimer); s.cueTimer = 0; }
+  if (!s.tracks || s.readyState === HAVE_NOTHING) return;
+  const now = currentTimeOf(s), last = s.cuesAt, events = [], changed = [];
+  let next = Infinity, hold = false;
+  s.cuesAt = now;
+  for (const t of tracksOf(s.tracks)) {
+    const k = t[KEY], before = k.active, seen = events.length;
+    k.active = k.mode === 'disabled' ? [] : k.cues.filter(c => c.startTime <= now && now < c.endTime);
+    for (const c of before) if (!k.active.includes(c)) {
+      events.push([c.endTime, c, 'exit']);
+      hold ||= c.pauseOnExit && now >= c.endTime;
+    }
+    for (const c of k.active) if (!before.includes(c)) events.push([c.startTime, c, 'enter']);
+    if (k.mode !== 'disabled') for (const c of k.cues) {
+      // Over before anyone looked.
+      if (last < c.startTime && c.endTime <= now && !before.includes(c)) events.push([c.startTime, c, 'enter'], [c.endTime, c, 'exit']);
+      for (const at of [c.startTime, c.endTime]) if (at > now && at < next) next = at;
+    }
+    if (events.length > seen) changed.push(t);
+  }
+  if (events.length) task(() => {
+    for (const [, c, type] of events.sort((a, b) => a[0] - b[0])) dispatch(c, new Event(type));
+    for (const t of changed) for (const on of [t, t[KEY].el]) if (on) dispatch(on, new Event('cuechange'));
+  });
+  if (hold) pause(el);
+  else if (!s.paused && s.rate > 0 && next < Infinity) s.cueTimer = setTimeout(() => runCues(el, s), Math.max(1, (next - now) / s.rate * 1000));
+}
+// (After a change of a track or its cues.)
+const cuesChanged = track => { const l = track[KEY].list; if (l) { const el = l[KEY].el; runCues(el, stateOf(el)); } };
 class TextTrack extends EventTarget {
   constructor(token, kind, label, language, id, mode) {
     if (token !== TT) illegal();
     super();
-    this[KEY] = { kind, label, language, id, mode, cues: [] };
+    // `list`: the `TextTrackList` it is in; `el`: its `<track>`.
+    this[KEY] = { kind, label, language, id, mode, cues: [], active: [], list: null, el: null };
   }
   get kind() { return this[KEY].kind; }
   get label() { return this[KEY].label; }
   get language() { return this[KEY].language; }
   get id() { return this[KEY].id; }
-  get inBandMetadataTrackDispatchType() { return ''; }
   get mode() { return this[KEY].mode; }
-  set mode(v) { v = String(v); if (TRACK_MODES.includes(v)) this[KEY].mode = v; }
-  get cues() { return this[KEY].mode === 'disabled' ? null : cueList(this[KEY].cues); }
-  get activeCues() { return this[KEY].mode === 'disabled' ? null : cueList([]); }
-  addCue(cue) {
+  set mode(v) {
     const k = this[KEY];
+    v = String(v);
+    if (!TRACK_MODES.includes(v) || v === k.mode) return;
+    k.mode = v;
+    if (k.list) task(() => dispatch(k.list, new Event('change')));
+    cuesChanged(this);
+  }
+  get cues() { const k = this[KEY]; return k.mode === 'disabled' ? null : cueList(k, 'cueList', k.cues); }
+  get activeCues() { const k = this[KEY]; return k.mode === 'disabled' ? null : cueList(k, 'activeList', k.active); }
+  addCue(cue) {
+    const k = this[KEY], what = "Failed to execute 'addCue' on 'TextTrack': ";
+    if (!(cue instanceof TextTrackCue)) throw new TypeError(what + "parameter 1 is not of type 'TextTrackCue'.");
     if (cue.track && cue.track !== this) cue.track.removeCue(cue);
     if (!k.cues.includes(cue)) { k.cues.push(cue); k.cues.sort((a, b) => a.startTime - b.startTime || b.endTime - a.endTime); }
     cue[KEY].track = this;
+    cuesChanged(this);
   }
   removeCue(cue) {
+    if (!(cue instanceof TextTrackCue)) throw new TypeError("Failed to execute 'removeCue' on 'TextTrack': parameter 1 is not of type 'TextTrackCue'.");
     const k = this[KEY], i = k.cues.indexOf(cue);
     if (i < 0) throw domErr('NotFoundError', "Failed to execute 'removeCue' on 'TextTrack': The specified cue is not listed in the TextTrack's list of cues.");
     k.cues.splice(i, 1);
+    k.active = k.active.filter(c => c !== cue);
     cue[KEY].track = null;
+    cuesChanged(this);
   }
 }
 class TextTrackCue extends EventTarget {
@@ -4597,28 +4971,53 @@ class TextTrackCue extends EventTarget {
 for (const k of ['id', 'startTime', 'endTime', 'pauseOnExit']) {
   Object.defineProperty(TextTrackCue.prototype, k, {
     get() { return this[KEY][k]; },
-    set(v) { this[KEY][k] = k === 'id' ? String(v) : k === 'pauseOnExit' ? !!v : Number(v); },
+    set(v) {
+      this[KEY][k] = k === 'id' ? String(v) : k === 'pauseOnExit' ? !!v : cueTime(v, k, setting(k, 'TextTrackCue'));
+      if (this[KEY].track && k.endsWith('Time')) cuesChanged(this[KEY].track);
+    },
     enumerable: true, configurable: true,
   });
 }
-const CUE = { text: String, vertical: String, snapToLines: Boolean, line: v => (v === 'auto' ? v : Number(v)), lineAlign: String, position: v => (v === 'auto' ? v : Number(v)), positionAlign: String, size: Number, align: String, region: v => v };
+// (A cue may last for ever.)
+const cueTime = (v, name, what) => (name === 'endTime' && Number(v) === Infinity ? Infinity : double(v, what));
+const percent = (v, name) => {
+  const what = setting(name, 'VTTCue');
+  v = double(v, what);
+  if (v < 0 || v > 100) throw domErr('IndexSizeError', `${what}The value provided (${v}) is outside the range [0, 100].`);
+  return v;
+};
+const auto = (v, name, number) => {
+  if (v === 'auto') return v;
+  if (typeof v === 'string' && isNaN(Number(v))) throw new TypeError(`${setting(name, 'VTTCue')}The provided value '${v}' is not a valid enum value of type AutoKeyword.`);
+  return number(v, name);
+};
+const oneOf = values => (v, name, old) => (values.includes(String(v)) ? String(v) : old);
+const CUE = {
+  text: String, vertical: oneOf(['', 'rl', 'lr']), snapToLines: Boolean, line: (v, name) => auto(v, name, v => double(v, setting(name, 'VTTCue'))),
+  position: (v, name) => auto(v, name, percent), size: percent, align: oneOf(['start', 'center', 'end', 'left', 'right']),
+};
 function VTTCue(startTime, endTime, text) {
   if (!new.target) throw new TypeError("Failed to construct 'VTTCue': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
   if (arguments.length < 3) throw new TypeError(`Failed to construct 'VTTCue': 3 arguments required, but only ${arguments.length} present.`);
+  const what = "Failed to construct 'VTTCue': ";
+  startTime = cueTime(startTime, 'startTime', what);
+  endTime = cueTime(endTime, 'endTime', what);
   const c = Reflect.construct(EventTarget, [], new.target);
-  c[KEY] = { id: '', startTime: Number(startTime), endTime: Number(endTime), pauseOnExit: false, track: null,
-    text: String(text), vertical: '', snapToLines: true, line: 'auto', lineAlign: 'start', position: 'auto', positionAlign: 'auto', size: 100, align: 'center', region: null };
+  c[KEY] = { id: '', startTime, endTime, pauseOnExit: false, track: null,
+    text: String(text), vertical: '', snapToLines: true, line: 'auto', position: 'auto', size: 100, align: 'center' };
   return c;
 }
 Object.setPrototypeOf(VTTCue.prototype, TextTrackCue.prototype);
 Object.setPrototypeOf(VTTCue, TextTrackCue);
-getters(VTTCue.prototype, Object.fromEntries(Object.keys(CUE).map(k => [k, [function () { return this[KEY][k]; }, function (v) { this[KEY][k] = CUE[k](v); }]])));
+getters(VTTCue.prototype, Object.fromEntries(Object.keys(CUE).map(k => [k, [function () { return this[KEY][k]; }, function (v) { this[KEY][k] = CUE[k](v, k, this[KEY][k]); }]])));
 defineProps(VTTCue.prototype, { getCueAsHTML() { const f = document.createDocumentFragment(); f.append(this.text); return f; } });
-I.lateHandlers(TextTrackCue, type => type === 'enter' || type === 'exit');
-I.lateHandlers(TextTrack, type => type === 'cuechange');
 // The track of a `<track>` element (`default` ones start showing).
-I.trackOf = el => memo(el, 'tk', () => new TextTrack(TT, el.getAttribute('kind') || 'subtitles', el.getAttribute('label') || '',
-  el.getAttribute('srclang') || '', el.id, el.hasAttribute('default') ? 'showing' : 'disabled'));
+I.trackOf = el => memo(el, 'tk', () => {
+  const t = new TextTrack(TT, el.getAttribute('kind') || 'subtitles', el.getAttribute('label') || '',
+    el.getAttribute('srclang') || '', el.id, el.hasAttribute('default') ? 'showing' : 'disabled');
+  t[KEY].el = el;
+  return t;
+});
 const TrackEvent = I.evClass(I.Event, 'TrackEvent', { track: null });
 // A media element's tracks: its `<track>` children, then `addTextTrack`
 // ones, mirrored onto indexed properties when read.
@@ -4626,24 +5025,43 @@ class TextTrackList extends EventTarget {
   constructor(token, el) {
     if (token !== TT) illegal();
     super();
-    this[KEY] = { el, added: [], shown: 0 };
+    // `known`: the tracks when last asked for.
+    this[KEY] = { el, added: [], known: null };
   }
   get length() { return tracksOf(this).length; }
-  item(i) { return tracksOf(this)[i] || null; }
   getTrackById(id) { return tracksOf(this).find(t => t.id === String(id)) || null; }
   [Symbol.iterator]() { return tracksOf(this)[Symbol.iterator](); }
 }
 function tracksOf(list) {
   const k = list[KEY];
   const all = [...k.el.children].filter(c => c.localName === 'track').map(I.trackOf).concat(k.added);
-  for (let i = 0; i < Math.max(all.length, k.shown); i++) {
+  const known = k.known || all;
+  for (let i = 0; i < Math.max(all.length, known.length); i++) {
     if (i < all.length) Object.defineProperty(list, i, { value: all[i], enumerable: true, configurable: true });
     else delete list[i];
   }
-  k.shown = all.length;
+  const tell = (type, track) => task(() => dispatch(list, new TrackEvent(type, { track })));
+  for (const t of known) if (!all.includes(t)) { t[KEY].list = null; tell('removetrack', t); }
+  for (const t of all) {
+    t[KEY].list = list;
+    if (!known.includes(t)) tell('addtrack', t);
+  }
+  k.known = all;
   return all;
 }
-const textTracksOf = el => { const l = memo(el, 'tt', () => new TextTrackList(TT, el)); tracksOf(l); return l; };
+const textTracksOf = el => {
+  const l = memo(el, 'tt', () => {
+    const list = stateOf(el).tracks = new TextTrackList(TT, el);
+    I.loadChunk('extra');
+    I.watchChildren(el, () => tracksOf(list));
+    return list;
+  });
+  tracksOf(l);
+  return l;
+};
+for (const [C, types] of [[TextTrack, ['cuechange']], [TextTrackCue, ['enter', 'exit']], [TextTrackList, ['change', 'addtrack', 'removetrack']]]) {
+  getters(C.prototype, Object.fromEntries(types.map(type => ['on' + type, [function () { return I.getHandler(this, type); }, function (f) { I.setHandler(this, type, f); }]])));
+}
 for (const [C, tag] of [[TextTrack, 'TextTrack'], [TextTrackList, 'TextTrackList'], [TextTrackCue, 'TextTrackCue'], [TextTrackCueList, 'TextTrackCueList'], [VTTCue, 'VTTCue']]) {
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 }
@@ -4657,13 +5075,16 @@ function setVolume(el, volume, muted) {
   keep(el, s);
   setTimeout(() => fire(el, 'volumechange'), 0);
 }
+const playable = rate => rate === 0 || rate >= 0.0625 && rate <= 16;
+// What `M.state` counts, of the current player.
+const counted = (el, i) => { const s = stateOf(el); return s.player ? M.state(s.player)[i] : 0; };
 const mediaProto = p => {
   reflect(p, [['src', 'src', 'url'], ['autoplay', 'autoplay', 'bool'], ['loop', 'loop', 'bool'], ['controls', 'controls', 'bool'], ['crossOrigin', 'crossorigin', 'cors'], ['preload']]);
   getters(p, {
     paused() { return stateOf(this).paused; },
     ended() { return stateOf(this).ended; },
     seeking() { return stateOf(this).seeking; },
-    currentTime: [function () { return currentTimeOf(stateOf(this)); }, function (v) { setCurrentTime(this, stateOf(this), v); }],
+    currentTime: [function () { return currentTimeOf(stateOf(this)); }, function (v) { setCurrentTime(this, stateOf(this), double(v, setting('currentTime'))); }],
     duration() { return stateOf(this).duration; },
     readyState() { return stateOf(this).readyState; },
     networkState() { return stateOf(this).networkState; },
@@ -4684,25 +5105,26 @@ const mediaProto = p => {
       else removeAttr(nid(this), 'muted');
     }],
     playbackRate: [function () { return stateOf(this).rate; }, function (v) {
-      const s = stateOf(this);
-      const r = Number(v);
+      const s = stateOf(this), r = double(v, setting('playbackRate'));
       if (s.stream) return;
-      if (!isFinite(r) || r <= 0) throw domErr('NotSupportedError', "The provided playback rate (" + v + ") is not in the supported playback range.");
-      s.rate = r;
-      if (s.player) M.rate(s.player, r);
+      if (!playable(r)) throw domErr('NotSupportedError', `${setting('playbackRate')}The provided playback rate (${r}) is not in the supported playback range.`);
+      setRate(this, s, r);
     }],
     defaultPlaybackRate: [function () { return stateOf(this).defaultRate; }, function (v) {
-      const s = stateOf(this);
-      const r = Number(v);
-      if (!isFinite(r) || r <= 0) throw domErr('NotSupportedError', 'The provided playback rate is not in the supported playback range.');
+      const s = stateOf(this), r = double(v, setting('defaultPlaybackRate'));
+      if (r === s.defaultRate || !playable(r)) return;
       s.defaultRate = r;
+      fire(this, 'ratechange');
     }],
     preservesPitch: [function () { return stateOf(this).preservesPitch; }, function (v) { stateOf(this).preservesPitch = !!v; }],
     buffered() { const s = stateOf(this); return ranges(s.player ? M.buffered(s.player) : []); },
     seekable() {
       const s = stateOf(this);
       if (isNaN(s.duration) || s.stream) return ranges([]);
-      return ranges([0, s.duration]);
+      if (s.duration !== Infinity) return ranges([0, s.duration]);
+      const flat = s.player ? M.buffered(s.player) : [], live = s.ms && s.ms[KEY].live;
+      if (live) return ranges([Math.min(live[0], flat[0] ?? live[0]), Math.max(live[1], flat.at(-1) ?? live[1])]);
+      return ranges(s.ms && !flat.length ? [] : [0, s.ms ? flat.at(-1) : Infinity]);
     },
     played() {
       const s = stateOf(this);
@@ -4710,6 +5132,8 @@ const mediaProto = p => {
       return ranges(t > 0 ? [0, t] : []);
     },
     textTracks() { return textTracksOf(this); },
+    webkitAudioDecodedByteCount() { return counted(this, 7); },
+    webkitVideoDecodedByteCount() { return counted(this, 8); },
     disableRemotePlayback: [function () { return !!ownState(this).drp; }, function (v) { ownState(this).drp = !!v; }],
     srcObject: [function () { return stateOf(this).stream; }, function (v) {
       if (v != null) {
@@ -4735,7 +5159,7 @@ const mediaProto = p => {
       if (t === '') return '';
       return M.canPlayType(t);
     },
-    fastSeek(t) { setCurrentTime(this, stateOf(this), t); },
+    fastSeek(t) { setCurrentTime(this, stateOf(this), double(t, "Failed to execute 'fastSeek' on 'HTMLMediaElement': ")); },
     addTextTrack(kind, label = '', language = '') {
       kind = String(kind);
       if (!['subtitles', 'captions', 'descriptions', 'chapters', 'metadata'].includes(kind)) {
@@ -4745,7 +5169,6 @@ const mediaProto = p => {
       const t = new TextTrack(TT, kind, String(label), String(language), '', 'hidden');
       list[KEY].added.push(t);
       tracksOf(list);
-      setTimeout(() => dispatch(list, new TrackEvent('addtrack', { track: t })), 0);
       return t;
     },
   });
@@ -4757,6 +5180,8 @@ const videoInit = p => {
   getters(p, {
     videoWidth() { return stateOf(this).videoWidth; },
     videoHeight() { return stateOf(this).videoHeight; },
+    webkitDecodedFrameCount() { return counted(this, 4); },
+    webkitDroppedFrameCount() { return counted(this, 5); },
   });
   defineProps(p, {
     getVideoPlaybackQuality() {
@@ -4842,6 +5267,7 @@ I.mediaGone = id => {
     discard(states.get(node));
   }
 };
+const otherAttr = I.mediaAttr;
 I.mediaAttr = (id, name) => {
   const own = N.name(id);
   let media = id;
@@ -4851,7 +5277,7 @@ I.mediaAttr = (id, name) => {
     const parent = N.name(media);
     if (parent !== 'video' && parent !== 'audio') return null;
   } else if (own !== 'video' && own !== 'audio') {
-    return null;
+    return otherAttr ? otherAttr(id, name) : null;
   }
   return value => {
     if (own === 'source') {
@@ -4860,7 +5286,8 @@ I.mediaAttr = (id, name) => {
       if (s.networkState === NET_NO_SOURCE || s.networkState === NET_EMPTY) startLoad(wrap(media));
       return;
     }
-    if (name !== 'src') return;
+    // (Without `src` it goes on with what it has.)
+    if (name !== 'src' || value === null) return;
     const el = wrap(id);
     if (el) startLoad(el);
   };
@@ -5152,7 +5579,7 @@ getters(RadioNodeList.prototype, {
 const radioList = ids => Object.setPrototypeOf(ids.map(wrap), RadioNodeList.prototype);
 const namedResult = ids => (!ids.length ? undefined : ids.length === 1 ? wrap(ids[0]) : radioList(ids));
 const collection = (name, Base) => {
-  const C = { [name]: function () { throw new TypeError(`Failed to construct '${name}': Illegal constructor`); } }[name];
+  const C = { [name]: function () { illegal(); } }[name];
   if (Base) { Object.setPrototypeOf(C.prototype, Base.prototype); Object.setPrototypeOf(C, Base); }
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   return C;
@@ -5487,6 +5914,13 @@ htmlClass('HTMLSelectElement', ['select'], p => {
     selectedIndex: [function () { const opts = optionIds(this[ID]); const sel = F.checkedAmong(opts); return sel.length ? opts.indexOf(sel[0]) : -1; }, function (i) { selectIndex(this, i); }],
   });
   defineProps(p, {
+    showPicker() {
+      const id = this[ID], fail = (name, why) => domErr(name, `Failed to execute 'showPicker' on 'HTMLSelectElement': ${why}`);
+      if (F.flags(id) & DISABLED) throw fail('InvalidStateError', 'showPicker() cannot be used on immutable controls.');
+      if (!N.activation()[1]) throw fail('NotAllowedError', 'showPicker() requires user activation.');
+      if (!N.rects(id).length) throw fail('NotSupportedError', 'showPicker() requires the select is rendered.');
+      F.openPicker(id);
+    },
     item(i) { return wrap(optionIds(this[ID])[Number(i) >>> 0]); },
     namedItem(n) { n = String(n); return wrap(optionIds(this[ID]).find(id => n !== '' && (N.getAttr(id, 'id') === n || N.getAttr(id, 'name') === n))); },
     add(o, before) {
@@ -5532,7 +5966,7 @@ htmlClass('HTMLFormElement', ['form'], p => {
     submit() { if (I.formDataStep(this, null)) F.submit(this[ID], null); },
     requestSubmit(submitter) {
       if (submitter != null) {
-        const sid = I.idOf(submitter, 'submitter');
+        const sid = I.idOf(submitter);
         if (!F.isSubmitButton(sid)) throw new TypeError("Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not a submit button.");
         if (F.owner(sid) !== this[ID]) throw domErr('NotFoundError', "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not owned by this form element.");
       }
@@ -5603,12 +6037,15 @@ I.compileHandler = (t, elId, type, src) => {
 // Accessor pair for the `on<type>` property of event-target prototypes
 // (served by the prelude's handler proxy), made on first request.
 const handlerAccessors = new Map();
-I.onDesc = type => {
-  let d = handlerAccessors.get(type);
+// (`own`: functions of their own, the window's.)
+I.onDesc = (type, own) => {
+  let d = own ? null : handlerAccessors.get(type);
   if (!d) {
     const k = 'on' + type;
-    d = Object.getOwnPropertyDescriptor({ get [k]() { return getHandler(this, type); }, set [k](v) { setHandler(this, type, v); } }, k);
-    handlerAccessors.set(type, d);
+    // (Of an object that is no event target there is nothing to tell.)
+    const at = t => t == null ? G : t instanceof EventTarget ? t : null;
+    d = Object.getOwnPropertyDescriptor({ get [k]() { const t = at(this); return t ? getHandler(t, type) : undefined; }, set [k](v) { const t = at(this); if (t) setHandler(t, type, v); } }, k);
+    if (!own) handlerAccessors.set(type, d);
   }
   return { get: d.get, set: d.set, enumerable: true, configurable: true };
 };
@@ -5747,7 +6184,8 @@ defineProps(DataTransfer.prototype, {
 const ClipboardEvent = evClass(Event, 'ClipboardEvent', { clipboardData: null });
 const CompositionEvent = evClass(UIEvent, 'CompositionEvent', { data: '' });
 const DragEvent = evClass(MouseEvent, 'DragEvent', { dataTransfer: null });
-const BeforeUnloadEvent = evClass(Event, 'BeforeUnloadEvent', {});
+const BeforeUnloadEvent = evClass(Event, 'BeforeUnloadEvent', {}, null, { before(args, init) { if (!init || !(KEY in init)) illegal('BeforeUnloadEvent'); } });
+I.BeforeUnloadEvent = BeforeUnloadEvent;
 getters(BeforeUnloadEvent.prototype, { returnValue: [function () { return I.evs(this).$returnValue ?? ''; }, function (v) { I.evs(this).$returnValue = String(v); }] });
 const FormDataEvent = evClass(Event, 'FormDataEvent', { formData: null });
 const MediaQueryListEvent = evClass(Event, 'MediaQueryListEvent', { media: '', matches: false });
@@ -5768,11 +6206,7 @@ const constantsOf = (C, values) => { for (const o of [C, C.prototype]) for (cons
 constantsOf(WheelEvent, { DOM_DELTA_PIXEL: 0, DOM_DELTA_LINE: 1, DOM_DELTA_PAGE: 2 });
 const init = fields => function (...a) { I.loadChunk('dom'); return I.legacyInit(fields).apply(this, a); };
 // (Made by `createEvent` and the browser only.)
-const TextEvent = new Proxy(evClass(UIEvent, 'TextEvent', { data: '' }), { construct(t, args, target) {
-  if (!args[1] || !(KEY in args[1])) illegal('TextEvent');
-  return Reflect.construct(t, args, target);
-} });
-TextEvent.prototype.constructor = TextEvent;
+const TextEvent = evClass(UIEvent, 'TextEvent', { data: '' }, null, { before(args, init) { if (!init || !(KEY in init)) illegal('TextEvent'); } });
 defineProps(TextEvent.prototype, { initTextEvent: init(['view', 'data']) });
 I.textInput = (target, data) => {
   const ev = new TextEvent('textInput', { [KEY]: 1, bubbles: true, cancelable: true, composed: true, view: G, data });
@@ -5862,24 +6296,21 @@ const speechSynthesis = Object.create(SpeechSynthesis.prototype);
 // `window.external` and the bar props (`locationbar.visible` …).
 const speechInit = { utterance: null, charIndex: 0, charLength: 0, elapsedTime: 0, name: '' };
 const speechEvent = (Base, name, fields, ...needed) => {
-  const C = evClass(Base, name, fields);
-  return new Proxy(C, { construct(t, args, target) {
-    needArgs(args.length, 2, name);
-    for (const k of needed) if (!args[1] || args[1][k] === undefined) throw new TypeError(`Failed to construct '${name}': Failed to read the '${k}' property from '${k === 'error' ? 'SpeechSynthesisErrorEventInit' : 'SpeechSynthesisEventInit'}': Required member is undefined.`);
-    return Reflect.construct(t, args, target);
+  return evClass(Base, name, fields, null, { before(args, init) {
+    for (const k of needed) if (!init || init[k] === undefined) throw new TypeError(`Failed to construct '${name}': Failed to read the '${k}' property from '${k === 'error' ? 'SpeechSynthesisErrorEventInit' : 'SpeechSynthesisEventInit'}': Required member is undefined.`);
   } });
 };
 const SpeechSynthesisEvent = speechEvent(Event, 'SpeechSynthesisEvent', speechInit, 'utterance');
 const SpeechSynthesisErrorEvent = speechEvent(SpeechSynthesisEvent, 'SpeechSynthesisErrorEvent', { error: '' }, 'utterance', 'error');
 // The deadline of an idle callback started at `start`.
 class IdleDeadline {
-  constructor() { throw new TypeError("Failed to construct 'IdleDeadline': Illegal constructor"); }
+  constructor() { illegal(); }
   timeRemaining() { return Math.max(0, 50 - (N.now() - this[KEY])); }
 }
 getters(IdleDeadline.prototype, { didTimeout() { return false; } });
 I.idleDeadline = start => { const d = Object.create(IdleDeadline.prototype); d[KEY] = start; return d; };
 class DOMStringList {
-  constructor() { throw new TypeError("Failed to construct 'DOMStringList': Illegal constructor"); }
+  constructor() { illegal(); }
   get length() { return this[KEY]; }
   item(i) { return this[i >>> 0] ?? null; }
   contains(s) { return Array.prototype.includes.call(this, String(s)); }
@@ -5920,9 +6351,27 @@ for (const k of ['title', 'artist', 'album', 'artwork']) {
   Object.defineProperty(MediaMetadata.prototype, k, { get() { return this[KEY][k]; }, set(v) { this[KEY][k] = k === 'artwork' ? Object.freeze([...v]) : String(v); }, enumerable: true, configurable: true });
 }
 class MediaSession { constructor() { illegal(); } }
+const SESSION_ACTIONS = ['play', 'pause', 'seekbackward', 'seekforward', 'previoustrack', 'nexttrack', 'skipad', 'stop', 'seekto', 'togglemicrophone', 'togglecamera', 'hangup', 'previousslide', 'nextslide', 'enterpictureinpicture'];
 defineProps(MediaSession.prototype, {
-  setActionHandler(action, handler) { needArgs(arguments.length, 2, 'setActionHandler', 'MediaSession'); },
-  setPositionState() {},
+  // (Lumen shows no media controls outside the page: nothing calls them.)
+  setActionHandler(action, handler) {
+    const what = "Failed to execute 'setActionHandler' on 'MediaSession': ";
+    needArgs(arguments.length, 2, 'setActionHandler', 'MediaSession');
+    if (!SESSION_ACTIONS.includes(String(action))) throw new TypeError(`${what}The provided value '${action}' is not a valid enum value of type MediaSessionAction.`);
+    if (handler != null && typeof handler !== 'function') throw new TypeError(what + "parameter 2 is not of type 'Function'.");
+  },
+  setPositionState(state = undefined) {
+    const no = why => { throw new TypeError("Failed to execute 'setPositionState' on 'MediaSession': " + why); };
+    const o = state ?? {}, has = k => o[k] !== undefined;
+    if (!has('duration')) { if (has('position') || has('playbackRate')) no('The duration must be provided.'); return; }
+    const duration = +o.duration, position = has('position') ? +o.position : 0;
+    if (duration !== duration) no('The provided duration cannot be NaN.');
+    if (duration < 0) no('The provided duration cannot be less than zero.');
+    if (!isFinite(position)) no("Failed to read the 'position' property from 'MediaPositionState': The provided double value is non-finite.");
+    if (position < 0) no('The provided position cannot be less than zero.');
+    if (position > duration) no('The provided position cannot be greater than the duration.');
+    if (has('playbackRate') && +o.playbackRate === 0) no('The provided playbackRate cannot be equal to zero.');
+  },
   setMicrophoneActive() {},
   setCameraActive() {},
 });
@@ -5998,25 +6447,75 @@ const legacyMedia = (got, name, c, ok, err) => {
   I.mstream.getUserMedia(c, 'Navigator').then(s => ok(s), e => err(e));
 };
 class MediaCapabilities { constructor() { illegal(); } }
-const capabilityInfo = cfg => {
-  const parts = [cfg && cfg.video, cfg && cfg.audio].filter(Boolean);
+// `MediaDecodingConfiguration`, its members in Web IDL's order: the kinds
+// it has, with what matters of each.
+const decodingConfig = (args, what) => {
+  if (!args.length) throw new TypeError(what + '1 argument required, but only 0 present.');
+  const cfg = args[0] ?? {}, isDictionary = v => typeof v === 'object' || typeof v === 'function';
+  if (!isDictionary(cfg)) throw new TypeError(what + "The provided value is not of type 'MediaDecodingConfiguration'.");
+  const parts = [];
+  for (const [kind, name] of [['audio', 'AudioConfiguration'], ['video', 'VideoConfiguration']]) {
+    const c = cfg[kind], at = `${what}Failed to read the '${kind}' property from 'MediaConfiguration': `;
+    if (c === undefined) continue;
+    if (c !== null && !isDictionary(c)) throw new TypeError(`${at}The provided value is not of type '${name}'.`);
+    const part = { kind };
+    for (const [k, number] of kind === 'audio' ? [['contentType']] : [['bitrate', 1], ['contentType'], ['framerate', 1], ['hdrMetadataType'], ['height', 1], ['transferFunction'], ['width', 1]]) {
+      const v = c?.[k], from = `${at}Failed to read the '${k}' property from '${name}': `;
+      if (v === undefined) {
+        if (k === 'hdrMetadataType' || k === 'transferFunction') continue;
+        throw new TypeError(from + 'Required member is undefined.');
+      }
+      part[k] = number ? Number(v) : String(v);
+      if (k === 'framerate' && !isFinite(part[k])) throw new TypeError(from + 'The provided double value is non-finite.');
+    }
+    parts.push(part);
+  }
+  const from = "Failed to read the 'type' property from 'MediaDecodingConfiguration': ";
+  if (cfg.type === undefined) throw new TypeError(`${what}${from}Required member is undefined.`);
+  const type = String(cfg.type);
+  if (!['file', 'media-source', 'webrtc'].includes(type)) throw new TypeError(`${what}${from}The provided value '${type}' is not a valid enum value of type MediaDecodingType.`);
+  if (!parts.length) throw new TypeError(what + 'The configuration dictionary has neither |video| nor |audio| specified and needs at least one of them.');
+  for (const p of parts) {
+    const [major, minor] = p.contentType.split(';')[0].trim().toLowerCase().split('/');
+    if (!minor || major !== p.kind && major !== 'application' || p.kind === 'video' && !(p.framerate > 0)) throw new TypeError(`${what}The ${p.kind} configuration dictionary is not valid.`);
+  }
+  return [type, parts];
+};
+const capabilityInfo = ([source, parts]) => {
   I.loadChunk('media');
-  const plays = type => (cfg.type === 'file' ? G.document.createElement('video').canPlayType(type) !== '' : G.MediaSource.isTypeSupported(type));
-  const supported = parts.length > 0 && parts.every(c => !!c.contentType && plays(String(c.contentType)));
-  const powerEfficient = supported && parts.every(c => I.M.powerEfficient(String(c.contentType)));
-  return Promise.resolve({ supported, smooth: supported, powerEfficient, keySystemAccess: null });
+  // Each type names one codec of its kind, with its profile.
+  const names = (kind, type) => {
+    const codecs = /;\s*codecs\s*=\s*"?([^";]*)/i.exec(type);
+    if (!codecs) return kind === 'audio' && /^\s*audio\/(flac|wav|x-wav)\s*(;|$)/i.test(type);
+    return (kind === 'video' ? /^\s*(vp0?8(\.[\d.]+)?|(vp09|av01|hvc1|hev1|avc[13])\.[^,]+)\s*$/ : /^\s*(opus|vorbis|flac|1|mp4a\.[^,]+)\s*$/i).test(codecs[1]);
+  };
+  const received = (kind, type) => {
+    if (typeof G.RTCRtpReceiver !== 'function') return false;
+    const mime = type.split(';')[0].trim().toLowerCase();
+    return G.RTCRtpReceiver.getCapabilities(kind).codecs.some(c => c.mimeType.toLowerCase() === mime);
+  };
+  const plays = p => {
+    // (High dynamic range is not converted to the screen's.)
+    if (p.hdrMetadataType !== undefined || ['pq', 'hlg'].includes(p.transferFunction)) return false;
+    // (Files play in any size, scaled down.)
+    if (source === 'file') return I.M.canPlayType(p.contentType) !== '';
+    return I.M.isTypeSupported(p.kind === 'video' ? `${p.contentType}; width=${p.width}; height=${p.height}; framerate=${p.framerate}` : p.contentType);
+  };
+  const supported = parts.every(p => (source === 'webrtc' ? received(p.kind, p.contentType) : names(p.kind, p.contentType) && plays(p)));
+  const powerEfficient = supported && source !== 'webrtc' && parts.every(p => I.M.powerEfficient(p.contentType));
+  return { powerEfficient, smooth: supported, supported, keySystemAccess: null };
 };
 defineProps(MediaCapabilities.prototype, {
-  decodingInfo(cfg) { return capabilityInfo(cfg); },
+  async decodingInfo(cfg) { return capabilityInfo(decodingConfig(arguments, "Failed to execute 'decodingInfo' on 'MediaCapabilities': ")); },
   async encodingInfo(cfg) {
     const what = "Failed to execute 'encodingInfo' on 'MediaCapabilities': ";
     if (!cfg || cfg.type === undefined) throw new TypeError(what + "Failed to read the 'type' property from 'MediaEncodingConfiguration': Required member is undefined.");
-    if (cfg.type !== 'webrtc') throw new TypeError(what + `The provided value '${cfg.type}' is not a valid enum value of type MediaEncodingType.`);
+    if (cfg.type !== 'webrtc') throw new TypeError(what + `${cfg.type === 'record' ? '' : "Failed to read the 'type' property from 'MediaEncodingConfiguration': "}The provided value '${cfg.type}' is not a valid enum value of type MediaEncodingType.`);
     const types = [cfg.video, cfg.audio].filter(Boolean).map(c => String(c.contentType));
     if (!types.length) throw new TypeError(what + 'The configuration dictionary has neither |video| nor |audio| specified and needs at least one of them.');
     // What a peer connection can send.
     const supported = typeof G.RTCPeerConnection === 'function' && types.every(t => /^(video\/vp8|audio\/(opus|pcmu|pcma))\s*(;|$)/i.test(t));
-    return { supported, smooth: supported, powerEfficient: false };
+    return { powerEfficient: false, smooth: supported, supported };
   },
 });
 class WakeLock { constructor() { illegal(); } }
@@ -6174,11 +6673,12 @@ getters(MediaQueryList.prototype, {
   onchange: [function () { return getHandler(this, 'change'); }, function (v) { mediaLists.add(this); setHandler(this, 'change', v); }],
 });
 defineProps(MediaQueryList.prototype, {
-  addEventListener(type, cb, opts) { mediaLists.add(this); EventTarget.prototype.addEventListener.call(this, type, cb, opts); },
+  addEventListener(type, cb, ...opts) { mediaLists.add(this); EventTarget.prototype.addEventListener.call(this, type, cb, ...opts); },
   addListener(cb) { this.addEventListener('change', cb); },
   removeListener(cb) { this.removeEventListener('change', cb); },
 });
 function checkMediaLists() {
+  I.checkScreen();
   for (const mql of mediaLists) {
     const k = mql[KEY];
     const now = N.matchMedia(k.q);
@@ -6226,6 +6726,7 @@ getters(screen, {
   colorDepth() { return 24; },
   pixelDepth() { return 24; },
   orientation() { return screenOrientation; },
+  isExtended() { return N.screens() > 1; },
 });
 //# part crypto
 const crypto = {
@@ -6743,6 +7244,7 @@ I.trustedInit = (kind, type, d, targetId, sp) => {
   if (type === 'popstate') return [I.PopStateEvent, { state: d.traversal ? I.historyState() : null }];
   if (type === 'hashchange') return [I.HashChangeEvent, { oldURL: d.oldURL, newURL: d.newURL }];
   if (type === 'pageshow' || type === 'pagehide') return [I.PageTransitionEvent, {}];
+  if (type === 'beforeunload') return [I.BeforeUnloadEvent, { [KEY]: 1 }];
   return [I.Event, {}];
 };
 // `window.opener` (assignable, as in browsers).
@@ -6816,7 +7318,7 @@ defineProps(G, {
   },
   // The `range` chunk owns the Selection.
   getSelection() { I.loadChunk('range'); return I.selection; },
-  structuredClone(v, options) { needArgs(arguments.length, 1, 'structuredClone', 'Window'); I.loadChunk('worker'); return I.structuredClone(v, options, "'structuredClone' on 'Window'"); },
+  structuredClone(v, options = undefined) { needArgs(arguments.length, 1, 'structuredClone', 'Window'); I.loadChunk('worker'); return I.structuredClone(v, options, "'structuredClone' on 'Window'"); },
 });
 // Console formatting never runs page code (Chrome with devtools closed
 // does not look at console arguments at all): accessors are not called,
@@ -6952,13 +7454,13 @@ class Location {
   constructor() { illegal(); }
 }
 const location = N.markLink(Object.create(Location.prototype));
-Object.defineProperty(location, 'ancestorOrigins', { value: I.stringList([]), enumerable: true });
-for (const part of Object.keys(URLI)) {
-  if (part === 'username' || part === 'password') continue;
+const ancestorOrigins = I.stringList([]);
+Object.defineProperty(location, 'valueOf', { value: Object.prototype.valueOf });
+Object.defineProperty(location, 'ancestorOrigins', { get() { return ancestorOrigins; }, enumerable: true });
+for (const part of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) {
   Object.defineProperty(location, part, {
     get() { const u = N.urlParse(N.docUrl(), null); return u ? u[URLI[part]] : ''; },
-    set(v) {
-      if (part === 'origin') return;
+    set: part === 'origin' ? undefined : function (v) {
       if (part === 'href') { navigate(N.resolve(String(v)) ?? String(v), false); return; }
       const h = N.urlSet(N.docUrl(), part, String(v));
       // (Setting the current hash does nothing, not even scroll.)
@@ -6969,11 +7471,11 @@ for (const part of Object.keys(URLI)) {
 }
 defineProps(location, {
   assign(url) { navigate(N.resolve(String(url)) ?? String(url), false); },
-  replace(url) { navigate(N.resolve(String(url)) ?? String(url), true); },
   reload() { if (!I.reloadHook || I.reloadHook()) N.historyGo(0); },
+  replace(url) { navigate(N.resolve(String(url)) ?? String(url), true); },
   toString() { return N.docUrl(); },
-  valueOf() { return this; },
 });
+Object.defineProperty(location, Symbol.toPrimitive, { value: undefined });
 let stateCache = { json: undefined, value: null };
 function historyState() {
   const json = N.historyState();
@@ -7017,6 +7519,7 @@ getters(G, {
   location: [function () { return location; }, function (v) { location.href = v; }],
   history() { return history; },
 });
+Object.defineProperty(G, 'location', { configurable: false });
 for (const [C, tag] of [[Storage, 'Storage'], [MediaQueryList, 'MediaQueryList'], [Location, 'Location'], [History, 'History'], [DataTransfer, 'DataTransfer']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 // console, navigator and performance (the prelude exposes lazy proxies;
 // building them here keeps an empty context free of their code).
@@ -7163,9 +7666,9 @@ const navigatorMembers = {
   hardwareConcurrency: N.cpus(),
   maxTouchPoints: 0,
   pdfViewerEnabled: PDF_VIEWER,
-  webdriver: false,
   plugins: pluginArray,
   mimeTypes: mimeTypeArray,
+  webdriver: false,
   javaEnabled() { return false; },
   getGamepads() { return []; },
   sendBeacon(url, data) { needArgs(arguments.length, 1, 'sendBeacon', 'Navigator'); try { G.fetch(url, { method: 'POST', body: data, keepalive: true, mode: 'no-cors' }).catch(() => {}); return true; } catch (_) { return false; } },
@@ -7226,7 +7729,19 @@ const persistentQuota = storageQuota(0);
 // --- Interface objects of the window singletons --------------------------
 class Navigator { constructor() { illegal(); } }
 class Screen extends EventTarget { constructor() { illegal(); } }
-I.lateHandlers(Screen, type => type === 'change');
+getters(Screen.prototype, { onchange: [function () { return getHandler(this, 'change'); }, function (f) { setHandler(this, 'change', f); }] });
+// `change` when the display is another one (looked for when the window is
+// resized, which follows).
+const display = () => [...N.screen(), N.screens()].join();
+let shownOn = display();
+I.checkScreen = () => {
+  const now = display();
+  if (now === shownOn) return;
+  shownOn = now;
+  const ev = new Event('change');
+  I.evs(ev).trusted = true;
+  dispatch(screen, ev);
+};
 class Crypto { constructor() { illegal(); } }
 class Performance extends EventTarget { constructor() { illegal(); } }
 for (const [C, tag] of [[Navigator, 'Navigator'], [Screen, 'Screen'], [Crypto, 'Crypto'], [Performance, 'Performance']]) {
@@ -7254,6 +7769,9 @@ I.fixLengths(Navigator.prototype, 'sendBeacon:1 vibrate:1 registerProtocolHandle
 // --- User timing (`performance.mark/measure`) ------------------------------
 //# part performance
 const PE = Symbol('perf-entry');
+// (One document, one navigation: soft navigations are not told apart.)
+const navigationId = 1 + Math.floor(Math.random() * 9999);
+const baseJson = e => ({ name: e.name, entryType: e.entryType, startTime: e.startTime, duration: e.duration, navigationId: e.navigationId });
 class PerformanceEntry {
   constructor(token, name, type, start, duration, detail) {
     if (token !== PE) illegal();
@@ -7263,7 +7781,8 @@ class PerformanceEntry {
   get entryType() { return this[KEY].type; }
   get startTime() { return this[KEY].start; }
   get duration() { return this[KEY].duration; }
-  toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration }; }
+  get navigationId() { return this[KEY] && navigationId; }
+  toJSON() { return baseJson(this); }
 }
 I.perfBase = { PE, PerformanceEntry };
 const cloneDetail = d => d === undefined || d === null ? null : G.structuredClone(d);
@@ -7316,7 +7835,7 @@ class PerformanceResourceTiming extends PerformanceEntry {
     if (fetch && fetch[6]) Object.assign(this[KEY], { redirectStart: start, redirectEnd: sent, fetchStart: sent });
   }
   toJSON() {
-    const o = { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration };
+    const o = baseJson(this);
     for (const k of [...TIMING_ATTRIBUTES, ...RESPONSE_ATTRIBUTES]) o[k] = this[k];
     Object.assign(o, { initiatorType: this.initiatorType, nextHopProtocol: this.nextHopProtocol, serverTiming: this.serverTiming });
     return o;
@@ -7325,7 +7844,7 @@ class PerformanceResourceTiming extends PerformanceEntry {
 class PerformanceNavigationTiming extends PerformanceResourceTiming {
   constructor() { illegal(); }
   toJSON() {
-    const o = { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration };
+    const o = baseJson(this);
     for (const k of [...TIMING_ATTRIBUTES, ...RESPONSE_ATTRIBUTES, ...NAVIGATION_ATTRIBUTES]) o[k] = this[k];
     Object.assign(o, { initiatorType: this.initiatorType, nextHopProtocol: this.nextHopProtocol, serverTiming: this.serverTiming, redirectCount: this.redirectCount, type: this.type });
     return o;
@@ -7336,6 +7855,9 @@ class PerformancePaintTiming extends PerformanceEntry {
     if (token !== PE) illegal();
     super(PE, name, 'paint', start, 0, null);
   }
+  get paintTime() { return this[KEY].start; }
+  get presentationTime() { return this[KEY].start; }
+  toJSON() { return Object.assign(baseJson(this), { paintTime: this.paintTime, presentationTime: this.presentationTime }); }
 }
 class PerformanceServerTiming {
   constructor() { illegal(); }
@@ -7426,11 +7948,25 @@ function syncResources() {
   }
   for (const id of [...resourceEntries.keys()]) if (!seen.has(id)) resourceEntries.delete(id);
 }
-I.perfResourceAdded = row => {
+// `full`: the buffer has no room; the entry waits (in the engine) for the
+// page to make some when `resourcetimingbufferfull` tells it.
+let bufferFull = false;
+I.perfResourceAdded = (row, full) => {
   if (resourceEntries.has(row[0])) return;
   const e = resourceEntry(row);
-  resourceEntries.set(row[0], e);
+  if (!full) resourceEntries.set(row[0], e);
   notifyPerf(e);
+  if (!full || bufferFull) return;
+  bufferFull = true;
+  I.addTask(() => {
+    for (let waiting; (waiting = N.perfOverflow(false)) > 0;) {
+      const ev = new Event('resourcetimingbufferfull');
+      I.evs(ev).trusted = true;
+      dispatch(performanceObj, ev);
+      if (N.perfOverflow(false) >= waiting) { N.perfOverflow(true); break; }
+    }
+    bufferFull = false;
+  });
 };
 function allEntries() {
   syncResources();
@@ -7496,6 +8032,7 @@ const performanceMembers = {
   get memory() { return Object.create(memoryInfo.prototype, { [KEY]: { value: N.heap() } }); },
   toJSON() { return { timeOrigin: this.timeOrigin }; },
 };
+getters(Performance.prototype, { onresourcetimingbufferfull: [function () { return getHandler(this, 'resourcetimingbufferfull'); }, function (f) { setHandler(this, 'resourcetimingbufferfull', f); }] });
 class PerformanceNavigation { constructor() { illegal(); } }
 getters(PerformanceNavigation.prototype, { type() { return 0; }, redirectCount() { return 0; } });
 defineProps(PerformanceNavigation.prototype, { toJSON() { return { type: 0, redirectCount: 0 }; } });
@@ -7620,7 +8157,8 @@ I.assign(I, { console: consoleObj, navigator: navigatorObj, performance: perform
 I.assign(I, { AnimationEvent, TransitionEvent, checkMediaLists, printNow, structuredCloneLite, inspect, formatArgs, historyState, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DragEvent,
   FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, FormDataEvent });
 Object.setPrototypeOf(MediaQueryList.prototype, I.handlerProxy);
-({ CompositionEvent, DragEvent, IdleDeadline, DOMStringList, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, PerformanceTiming, webkitRequestAnimationFrame: G.requestAnimationFrame, webkitCancelAnimationFrame: G.cancelAnimationFrame, BeforeUnloadEvent, FormDataEvent, MediaQueryListEvent, SecurityPolicyViolationEvent, VisualViewport, visualViewport, Navigator, PluginArray, MimeTypeArray, Plugin, MimeType, NavigatorUAData, Screen, Crypto, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformancePaintTiming,
+const webkitFrames = { webkitRequestAnimationFrame(callback) { return G.requestAnimationFrame(callback); }, webkitCancelAnimationFrame(id) { G.cancelAnimationFrame(id); } };
+({ CompositionEvent, DragEvent, IdleDeadline, DOMStringList, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, PerformanceTiming, ...webkitFrames, BeforeUnloadEvent, FormDataEvent, MediaQueryListEvent, SecurityPolicyViolationEvent, VisualViewport, visualViewport, Navigator, PluginArray, MimeTypeArray, Plugin, MimeType, NavigatorUAData, Screen, Crypto, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformancePaintTiming,
   EventCounts, PerformanceServerTiming, PerformanceElementTiming, InputDeviceCapabilities, TextEvent, Storage, MediaQueryList, screen, crypto, CryptoKey, SubtleCrypto, CSS, Location, History, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DataTransfer,
   AnimationEvent, TransitionEvent, FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, CookieStore, CookieChangeEvent, cookieStore,
   ScreenOrientation, SpeechSynthesis, SpeechSynthesisUtterance, speechSynthesis, External, external, BarProp, locationbar: barProp, menubar: barProp, personalbar: barProp, scrollbars: barProp, statusbar: barProp, toolbar: barProp, Clipboard, StorageManager, PerformanceNavigation,
@@ -7704,22 +8242,14 @@ defineProps(Permissions.prototype, {
 });
 const permissions = Object.create(Permissions.prototype);
 // --- Notifications ----------------------------------------------------------
+// (Those of a service worker registration are its own: see the `swmore` chunk.)
+I.loadChunk('swmore');
 const notes = new Map();
-const absUrl = u => { if (u === undefined || u === null || u === '') return ''; try { return new G.URL(String(u), G.document.baseURI).href; } catch (_) { return ''; } };
 class Notification extends EventTarget {
   constructor(title, options) {
     needArgs(arguments.length, 1, 'Notification');
     super();
-    const o = options == null ? {} : options;
-    const err = m => new TypeError(`Failed to construct 'Notification': ${m}`);
-    if (o.actions !== undefined && [...o.actions].length) throw err('Actions are only supported for persistent notifications shown using ServiceWorkerRegistration.showNotification().');
-    if (o.silent && o.vibrate !== undefined) throw err('Silent notifications must not specify vibration patterns.');
-    if (o.renotify && !o.tag) throw err('Notifications which set the renotify flag must specify a non-empty tag.');
-    const k = this[KEY] = {
-      title: String(title), dir: ['ltr', 'rtl'].includes(o.dir) ? o.dir : 'auto', lang: String(o.lang ?? ''), body: String(o.body ?? ''), tag: String(o.tag ?? ''),
-      icon: absUrl(o.icon), image: absUrl(o.image), badge: absUrl(o.badge), timestamp: o.timestamp === undefined ? Date.now() : Number(o.timestamp),
-      renotify: !!o.renotify, silent: !!o.silent, requireInteraction: !!o.requireInteraction, data: o.data ?? null, id: 0,
-    };
+    const k = this[KEY] = I.noteFields(title, options, "Failed to construct 'Notification': ", false);
     k.id = P.notify(k.title, k.body, k.icon, k.tag, (k.silent ? 1 : 0) | (k.requireInteraction ? 2 : 0));
     if (k.id) notes.set(k.id, this);
     // Without permission the notification fails to show (Chrome: `error`).
@@ -7734,19 +8264,14 @@ class Notification extends EventTarget {
       return r;
     });
   }
-  close() {
-    const k = this[KEY];
-    if (!notes.delete(k.id)) return;
-    P.closeNotification(k.id);
-    G.setTimeout(() => dispatch(this, new Event('close')), 0);
-  }
 }
-getters(Notification.prototype, {
-  title() { return this[KEY].title; }, dir() { return this[KEY].dir; }, lang() { return this[KEY].lang; }, body() { return this[KEY].body; }, tag() { return this[KEY].tag; },
-  icon() { return this[KEY].icon; }, image() { return this[KEY].image; }, badge() { return this[KEY].badge; }, vibrate() { return Object.freeze([]); }, timestamp() { return this[KEY].timestamp; },
-  renotify() { return this[KEY].renotify; }, silent() { return this[KEY].silent; }, requireInteraction() { return this[KEY].requireInteraction; }, data() { return this[KEY].data; }, actions() { return Object.freeze([]); },
+I.Notification = Notification;
+I.noteMembers(Notification, n => {
+  const id = n[KEY].id;
+  if (!notes.delete(id)) return;
+  P.closeNotification(id);
+  G.setTimeout(() => dispatch(n, new Event('close')), 0);
 });
-onProps(Notification, ['click', 'close', 'error', 'show']);
 I.notificationEvent = (id, click) => {
   const n = notes.get(id);
   if (!n) return;
@@ -7953,8 +8478,22 @@ getters(ShadowRoot.prototype, {
   },
   styleSheets() { return styleSheets(this); },
   adoptedStyleSheets: [function () { return adopted(this); }, function (v) { setAdopted(this, v); }],
+  // (Settable without effect, for old libraries.)
+  fullscreenElement: [function () {
+    const e = I.fullscreen, id = nid(this);
+    if (!e || !e.isConnected) return null;
+    const r = W.retarget(e[ID], id);
+    return W.rootNode(r, false) === id ? wrap(r) : null;
+  }, function () {}],
+  onslotchange: [function () { return I.getHandler(this, 'slotchange'); }, function (f) { I.setHandler(this, 'slotchange', f); }],
 });
+let shadowSelection = null;
 defineProps(ShadowRoot.prototype, {
+  getSelection() {
+    const id = nid(this);
+    I.loadChunk('range');
+    return (shadowSelection ||= new WeakMap()).get(this) || (shadowSelection.set(this, I.selectionOf()), shadowSelection.get(this));
+  },
   elementFromPoint(x, y) { return I.hitElement(x, y, nid(this)); },
   elementsFromPoint(x, y) { return I.hitElements(x, y, nid(this)); },
   getHTML() { return this.innerHTML; },
@@ -8129,6 +8668,17 @@ I.ceIns = (pid, added, moved, from) => {
   if (!defs.size || !N.connected(pid)) return;
   for (const a of added) upgradeIn(a, true);
 };
+// `moveBefore`: `connectedMoveCallback`, else removal and insertion.
+I.ceMoved = (from, to, id, moved) => {
+  if (shadows) for (const p of [from, to]) if (W.shadowOf(p) != null) slotChanged(W.slotFor(p, id));
+  for (const c of moved || []) {
+    const d = upgraded.get(c);
+    if (!d) continue;
+    if (d.moved) { callback(wrap(c), d.moved, []); continue; }
+    if (d.disconnected) callback(wrap(c), d.disconnected, []);
+    if (d.connected && N.connected(c)) callback(wrap(c), d.connected, []);
+  }
+};
 I.ceRem = (pid, removed) => {
   const slots = shadows && W.shadowOf(pid) != null ? removed.map(n => W.slotFor(pid, n)) : null;
   let gone = null;
@@ -8172,7 +8722,7 @@ class CustomElementRegistry {
     const oa = C.observedAttributes;
     const d = {
       name, C, extends: ext, localName: ext || name,
-      connected: fn('connectedCallback'), disconnected: fn('disconnectedCallback'), adopted: fn('adoptedCallback'),
+      connected: fn('connectedCallback'), disconnected: fn('disconnectedCallback'), moved: fn('connectedMoveCallback'), adopted: fn('adoptedCallback'),
       attributeChanged: fn('attributeChangedCallback'),
       observed: oa == null ? [] : Array.from(oa, String),
       disabled: C.disabledFeatures == null ? [] : Array.from(C.disabledFeatures, String),
@@ -8187,7 +8737,7 @@ class CustomElementRegistry {
   }
   get(name) { const d = defs.get(String(name)); return d ? d.C : undefined; }
   getName(C) { const d = byCtor.get(C); return d ? d.name : null; }
-  upgrade(root) { I.ceUpgrade(I.idOf(root, 'root')); }
+  upgrade(root) { I.ceUpgrade(I.idOf(root)); }
   whenDefined(name) {
     name = String(name);
     if (!W.validName(name)) return Promise.reject(domErr('SyntaxError', `"${name}" is not a valid custom element name`));
@@ -8204,7 +8754,7 @@ const customElements = Object.create(CustomElementRegistry.prototype);
 // document of template contents).
 const createElement = G.Document.prototype.createElement;
 defineProps(G.Document.prototype, {
-  createElement(name, opts) {
+  createElement(name, opts = undefined) {
     if (defs.size && this === I.document) {
       const local = String(name).toLowerCase();
       const is = opts && typeof opts === 'object' && opts.is != null ? String(opts.is) : null;
@@ -8294,24 +8844,39 @@ const ruleStyle = (text, onChange, desc) => new Proxy(new CSSRuleStyle(text, onC
   get(t, k, r) { if (typeof k === 'string' && !(k in t) && /^[a-zA-Z]+$/.test(k)) return t.getPropertyValue(camelToProp(k)); if (typeof k === 'string' && /^\d+$/.test(k)) return t.item(+k); return Reflect.get(t, k, t); },
   set(t, k, v) { if (typeof k === 'string' && !(k in t) && /^[a-zA-Z]+$/.test(k)) { t.setProperty(camelToProp(k), v); return true; } return Reflect.set(t, k, v, t); },
 });
+const mediaQueries = text => String(text ?? '').split(',').map(s => s.trim()).filter(Boolean);
+// (`changed(text)`: script edited the list.)
+const mediaList = (text, changed) => {
+  const l = Object.create(MediaList.prototype);
+  l[KEY] = { queries: mediaQueries(text), changed };
+  return new Proxy(l, {
+    get(t, k, r) { return typeof k === 'string' && /^\d+$/.test(k) ? t[KEY].queries[k] : Reflect.get(t, k, r); },
+    has(t, k) { return typeof k === 'string' && /^\d+$/.test(k) ? +k < t[KEY].queries.length : Reflect.has(t, k); },
+  });
+};
+const editMedia = (l, queries) => { const s = l[KEY]; s.queries = queries; if (s.changed) s.changed(queries.join(', ')); };
 class MediaList {
-  constructor(text) { this[KEY] = String(text || '').split(',').map(s => s.trim()).filter(Boolean); }
-  get mediaText() { return this[KEY].join(', '); }
-  set mediaText(v) { this[KEY] = String(v).split(',').map(s => s.trim()).filter(Boolean); }
-  get length() { return this[KEY].length; }
-  item(i) { return this[KEY][i] ?? null; }
-  [Symbol.iterator]() { return this[KEY][Symbol.iterator](); }
-  appendMedium(m) { if (!this[KEY].includes(String(m))) this[KEY].push(String(m)); }
-  deleteMedium(m) { const i = this[KEY].indexOf(String(m)); if (i >= 0) this[KEY].splice(i, 1); }
+  constructor() { illegal(); }
+  get mediaText() { return this[KEY].queries.join(', '); }
+  set mediaText(v) { editMedia(this, mediaQueries(v)); }
+  get length() { return this[KEY].queries.length; }
+  item(i) { return this[KEY].queries[i >>> 0] ?? null; }
+  appendMedium(m) { m = String(m).trim(); const q = this[KEY].queries; if (m && !q.includes(m)) editMedia(this, [...q, m]); }
+  deleteMedium(m) {
+    const q = this[KEY].queries, i = q.indexOf(String(m).trim());
+    if (i < 0) throw domErr('NotFoundError', `Failed to execute 'deleteMedium' on 'MediaList': Failed to delete '${m}'.`);
+    editMedia(this, q.filter((_, j) => j !== i));
+  }
   toString() { return this.mediaText; }
 }
+Object.defineProperty(MediaList.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
 const AnimationPlaybackEvent = I.evClass(I.Event, 'AnimationPlaybackEvent', { currentTime: null, timelineTime: null });
 class CSSRuleList {
   constructor() { illegal(); }
   get length() { return this[KEY].length; }
   item(i) { return this[KEY][i] ?? null; }
-  [Symbol.iterator]() { return this[KEY][Symbol.iterator](); }
 }
+Object.defineProperty(CSSRuleList.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
 const ruleListProxy = {
   get(t, k, r) { if (typeof k === 'string' && /^\d+$/.test(k)) return t[KEY][+k]; return Reflect.get(t, k, r); },
   has(t, k) { if (typeof k === 'string' && /^\d+$/.test(k)) return +k < t[KEY].length; return Reflect.has(t, k); },
@@ -8340,6 +8905,7 @@ class CSSStyleRule extends CSSRule {
   get selectorText() { return this[KEY].selector; }
   set selectorText(v) { const s = this[KEY]; s.selector = s.nested ? nestedSelector(String(v).trim()) : String(v).trim(); s.changed(); }
   get style() { return this[KEY].style; }
+  set style(v) { this.style.cssText = v; }
   get cssText() {
     const s = this[KEY], t = this.style.cssText;
     return s.rules.length ? block(this.selectorText, s.rules, t) : `${this.selectorText} {${t ? ' ' + t + ' ' : ' '}}`;
@@ -8351,11 +8917,12 @@ I.defineProps(CSSStyleRule.prototype, { insertRule: nestedRules.insertRule, dele
 // Declarations after a nested rule.
 class CSSNestedDeclarations extends CSSRule {
   get style() { return this[KEY].style; }
+  set style(v) { this.style.cssText = v; }
   get cssText() { return this.style.cssText; }
 }
 // (`throw` texts as Chrome's for the constructors pages probe.)
 class CSSPropertyRule extends CSSRule {
-  constructor() { throw new TypeError("Failed to construct 'CSSPropertyRule': Illegal constructor"); }
+  constructor() { illegal(); }
   get name() { return this[KEY].cond; }
   get syntax() { return unquote(this[KEY].fields.syntax || ''); }
   get inherits() { return this[KEY].fields.inherits === 'true'; }
@@ -8380,7 +8947,8 @@ I.defineProps(CSSGroupingRule.prototype, { insertRule: nestedRules.insertRule, d
 class CSSStartingStyleRule extends CSSGroupingRule {}
 class CSSConditionRule extends CSSGroupingRule { get conditionText() { return this[KEY].cond; } }
 class CSSMediaRule extends CSSConditionRule {
-  get media() { const s = this[KEY]; return s.media || (s.media = new MediaList(s.cond)); }
+  get media() { const s = this[KEY]; return s.media || (s.media = mediaList(s.cond, text => { s.cond = text; s.head = `@media ${text}`; s.changed(); })); }
+  set media(v) { this.media.mediaText = v; }
 }
 class CSSSupportsRule extends CSSConditionRule {}
 class CSSScopeRule extends CSSGroupingRule {
@@ -8416,6 +8984,7 @@ descriptorRule(CSSViewTransitionRule, ['navigation']);
 class CSSPositionTryRule extends CSSRule {
   get name() { return this[KEY].cond; }
   get style() { return this[KEY].style; }
+  set style(v) { this.style.cssText = v; }
   get cssText() { return `@position-try ${this.name} { ${this.style.cssText} }`; }
 }
 class CSSLayerBlockRule extends CSSGroupingRule { get name() { return this[KEY].cond; } }
@@ -8437,13 +9006,18 @@ const importParts = rule => {
     rest = rest.slice(i).trim();
   }
   p.media = rest;
+  p.at = rest ? s.text.lastIndexOf(rest) : s.text.replace(/\s*;?\s*$/, '').length;
   return p;
 };
 class CSSImportRule extends CSSRule {
   get href() { return importParts(this).href; }
   get layerName() { return importParts(this).layer; }
   get supportsText() { return importParts(this).supports; }
-  get media() { const s = importParts(this); return s.list || (s.list = new MediaList(s.media)); }
+  get media() {
+    const s = importParts(this), k = this[KEY];
+    return s.list || (s.list = mediaList(s.media, text => { k.text = `${k.text.slice(0, s.at).trim()}${text ? ' ' + text : ''};`; k.changed(); }));
+  }
+  set media(v) { this.media.mediaText = v; }
   get styleSheet() { return null; }
 }
 class CSSFontFaceRule extends CSSRule {
@@ -8466,6 +9040,7 @@ class CSSKeyframeRule extends CSSRule {
   get keyText() { return this[KEY].selector; }
   set keyText(v) { this[KEY].selector = String(v); this[KEY].changed(); }
   get style() { return this[KEY].style; }
+  set style(v) { this.style.cssText = v; }
   get cssText() { return `${this.keyText} { ${this.style.cssText} }`; }
 }
 class CSSKeyframesRule extends CSSRule {
@@ -8617,7 +9192,9 @@ function flushSheets() {
   dirtySheets.clear();
   for (const s of list) {
     let text = s.constructed && s.disabled ? '' : s.rules.map(r => r.cssText).join('\n');
-    const media = s.constructed && text !== '' ? s.sheet.media.mediaText : '';
+    // (The media of an element's sheet are its attribute's until script
+    // changes the list.)
+    const media = text === '' ? '' : s.constructed ? s.sheet.media.mediaText : s.ownMedia || '';
     if (media !== '') text = `@media ${media} {\n${text}\n}`;
     if (s.constructed) W.constructed(s.id, text);
     else if (s.owner != null) { s.modified = true; if (N.connected(s.owner)) W.override(s.owner, text); }
@@ -8650,7 +9227,8 @@ class StyleSheet {
   get ownerNode() { const o = this[KEY].owner; return o == null ? null : wrap(o); }
   get parentStyleSheet() { return null; }
   get title() { return this[KEY].owner == null ? null : N.getAttr(this[KEY].owner, 'title'); }
-  get media() { const s = this[KEY]; return s.media || (s.media = new MediaList(s.owner == null ? s.mediaText : N.getAttr(s.owner, 'media'))); }
+  get media() { const s = this[KEY]; return s.media || (s.media = mediaList(s.owner == null ? s.mediaText : N.getAttr(s.owner, 'media'), text => { s.ownMedia = text; ensureRules(s); s.changed(); })); }
+  set media(v) { this.media.mediaText = v; }
   get disabled() { return !!this[KEY].disabled; }
   set disabled(v) {
     const s = this[KEY];
@@ -8710,8 +9288,8 @@ class StyleSheetList {
   constructor() { illegal(); }
   get length() { return this[KEY].length; }
   item(i) { return this[KEY][i] ?? null; }
-  [Symbol.iterator]() { return this[KEY][Symbol.iterator](); }
 }
+Object.defineProperty(StyleSheetList.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
 function styleSheets(scope) {
   const list = W.sheetOwners(nid(scope)).map(id => sheetOf(wrap(id))).filter(Boolean);
   const l = Object.create(StyleSheetList.prototype);
@@ -8791,9 +9369,12 @@ function animationSet(el) {
 const getComputedStyle = G.getComputedStyle;
 let animSeq = 0;
 const lateTimer = (f, ms) => I.addTimer(f, ms, [], false);
-class AnimationTimeline { get currentTime() { return N.now(); } get duration() { return null; } }
-class DocumentTimeline extends AnimationTimeline {}
-const timeline = new DocumentTimeline();
+class AnimationTimeline { constructor() { illegal(); } get currentTime() { return N.now() - this[KEY]; } get duration() { return null; } }
+class DocumentTimeline extends AnimationTimeline {
+  constructor(options = {}) { return Object.assign(Object.create(new.target.prototype), { [KEY]: Number((options && options.originTime) || 0) }); }
+}
+const timeline = Object.create(DocumentTimeline.prototype);
+timeline[KEY] = 0;
 const badAnim = (m, where = 'animate', on = 'Element') => new TypeError(`Failed to execute '${where}' on '${on}': ${m}`);
 const TIMING = { delay: 0, direction: 'normal', duration: 'auto', easing: 'linear', endDelay: 0, fill: 'auto', iterationStart: 0, iterations: 1 };
 function easingOf(v, fail) {
@@ -9024,6 +9605,15 @@ class Animation extends EventTarget {
     return at !== null && ((rate > 0 && at >= endOfAnim(s)) || (rate < 0 && at <= 0)) ? 'finished' : 'running';
   }
   get replaceState() { return this[KEY].replaced; }
+  // How much of the whole active time is over.
+  get overallProgress() {
+    const s = this[KEY], at = this.currentTime;
+    if (!s.effect || at === null) return null;
+    const { delay, activeDuration, endTime } = s.effect.getComputedTiming();
+    if (activeDuration === Infinity) return 0;
+    if (endTime === 0) return at < 0 ? 0 : 1;
+    return activeDuration === 0 ? (at < delay ? 0 : 1) : Math.min(Math.max((at - 0) / endTime, 0), 1);
+  }
   get ready() { return this[KEY].ready; }
   get finished() { return this[KEY].finished; }
   play() { play(this, true); }
@@ -10703,7 +11293,7 @@ function boundary(node, offset) {
   checkNode(node);
   if (node.nodeType === 10) throw domErr('InvalidNodeTypeError', 'The node provided is of type DocumentType.');
   offset = Number(offset) >>> 0;
-  if (offset > nodeLength(node)) throw domErr('IndexSizeError', `The offset ${offset} is larger than the node's length (${nodeLength(node)}).`);
+  if (offset > nodeLength(node)) throw domErr('IndexSizeError', node.nodeType === 1 || node.nodeType === 9 || node.nodeType === 11 ? `There is no child at offset ${offset}.` : `The offset ${offset} is larger than the node's length (${nodeLength(node)}).`);
   return offset;
 }
 function setStart(r, node, offset) {
@@ -11013,6 +11603,38 @@ function collapseTo(node, offset) {
   sel.range = r; sel.backward = false;
   changed();
 }
+// `range.expand(unit)`: to the word, sentence, block or document around it.
+const blockAround = n => {
+  let b = n.nodeType === 1 ? n : n.parentNode;
+  while (b && b.nodeType === 1 && b.parentNode && b.parentNode.nodeType === 1 && /^(inline|contents|none)/.test(b.isConnected ? G.getComputedStyle(b).display : '')) b = b.parentNode;
+  return b || n;
+};
+defineProps(Range.prototype, { expand(unit = '') {
+  unit = String(unit).toLowerCase();
+  const s = live(this);
+  if (unit === 'document') { const b = document.body || document.documentElement; if (b) { setStart(this, b, 0); setEnd(this, b, nodeLength(b)); } return; }
+  if (unit !== 'word' && unit !== 'sentence' && unit !== 'block') return;
+  const bound = (node, offset, end) => {
+    const walker = document.createTreeWalker(blockAround(node), 4), nodes = [];
+    for (let t; (t = walker.nextNode());) nodes.push(t);
+    if (!nodes.length) return [node, offset];
+    // The offset in the block's text, and back.
+    let at = 0;
+    for (const t of nodes) { if (t === node) { at += offset; break; } if (cmp(t, 0, node, offset) < 0) at += t.length; else break; }
+    const text = nodes.map(t => t.data).join('');
+    let to = end ? text.length : 0;
+    if (unit !== 'block') {
+      for (const part of new G.Intl.Segmenter(undefined, { granularity: unit }).segment(text)) {
+        const stop = part.index + part.segment.length;
+        if (part.index <= at && (at < stop || stop === text.length)) { to = end ? stop : part.index; break; }
+      }
+    }
+    for (const t of nodes) { if (to < t.length || (end && to === t.length) || t === nodes[nodes.length - 1]) return [t, Math.min(to, t.length)]; to -= t.length; }
+  };
+  const start = bound(s.sc, s.so, false), stop = bound(s.ec, s.eo, true);
+  setStart(this, ...start);
+  setEnd(this, ...stop);
+} });
 getters(Selection.prototype, {
   anchorNode() { return anchor()[0]; },
   anchorOffset() { return anchor()[1]; },
@@ -11020,6 +11642,10 @@ getters(Selection.prototype, {
   focusOffset() { return focus()[1]; },
   isCollapsed() { return !sel.range || sel.range.collapsed; },
   rangeCount() { return sel.range ? 1 : 0; },
+  baseNode() { return anchor()[0]; },
+  baseOffset() { return anchor()[1]; },
+  extentNode() { return focus()[0]; },
+  extentOffset() { return focus()[1]; },
   type() { return !sel.range ? 'None' : sel.range.collapsed ? 'Caret' : 'Range'; },
   direction() { return !sel.range || sel.range.collapsed ? 'none' : sel.backward ? 'backward' : 'forward'; },
 });
@@ -11071,6 +11697,25 @@ defineProps(Selection.prototype, {
     changed();
   },
   deleteFromDocument() { if (sel.range) sel.range.deleteContents(); },
+  // The selection in tree order; a boundary in a shadow tree the caller does
+  // not name is moved out to the host.
+  getComposedRanges(...options) {
+    const first = options[0];
+    // (Without the chunk there is no shadow root.)
+    I.loadChunk('wc');
+    let roots = first instanceof I.ShadowRoot ? options : first === undefined || first === null ? [] : first.shadowRoots === undefined ? [] : [...first.shadowRoots];
+    const bad = () => new TypeError("Failed to execute 'getComposedRanges' on 'Selection': Failed to read the 'shadowRoots' property from 'GetComposedRangesOptions': Failed to convert value to 'ShadowRoot'.");
+    if (!roots.every(r => r instanceof I.ShadowRoot)) throw bad();
+    if (!sel.range) return [];
+    const s = live(sel.range);
+    const known = root => roots.some(r => r === root || contains(root, r) || (r.host && contains(root, r.host)));
+    const out = (node, offset, after) => {
+      for (let root; (root = rootOf(node)).host && !known(root);) { offset = indexOf(root.host) + (after ? 1 : 0); node = root.host.parentNode; }
+      return [node, offset];
+    };
+    const [sc, so] = out(s.sc, s.so, false), [ec, eo] = out(s.ec, s.eo, true);
+    return [new StaticRange({ startContainer: sc, startOffset: so, endContainer: ec, endOffset: eo })];
+  },
   containsNode(node, partial = false) {
     if (!sel.range) return false;
     const s = live(sel.range);
@@ -11113,6 +11758,8 @@ I.setUserSelection = (a, ao, f, fo) => {
   } finally { fromUser = false; }
 };
 I.selection = Object.create(Selection.prototype);
+// A shadow root's `getSelection()` is an object of its own for the selection.
+I.selectionOf = () => Object.create(Selection.prototype);
 ({ AbstractRange, StaticRange, Range, Selection });
 }
 //# chunk svg
@@ -11708,18 +12355,20 @@ const clientBoxes = el => { const b = windowBox(el); return b ? [new G.DOMRect(.
 
 // --- members -----------------------------------------------------------------
 defineProps(SVGElement.prototype, {
-  focus(options) { I.loadChunk('dom'); return I.HTMLElement.prototype.focus.call(this, options); },
+  focus(options = undefined) { I.loadChunk('dom'); return I.HTMLElement.prototype.focus.call(this, options); },
   blur() { I.loadChunk('dom'); return I.HTMLElement.prototype.blur.call(this); },
   getBBox() { return bboxOf(this); },
   getClientRects() { I.loadChunk('dom'); return isOuter(this) ? I.Element.prototype.getClientRects.call(this) : clientBoxes(this); },
   getBoundingClientRect() { I.loadChunk('dom'); return isOuter(this) ? I.Element.prototype.getBoundingClientRect.call(this) : clientBoxes(this)[0] || new G.DOMRect(0, 0, 0, 0); },
 });
+getters(cls('SVGGraphicsElement').prototype, {
+  nearestViewportElement() { return this.ownerSVGElement; },
+  farthestViewportElement() { let e = this.ownerSVGElement; for (let p = e && N.parent(e[ID]); p != null && N.kind(p) === 1; p = N.parent(p)) { const i = N.wrap(p); if (i[3] === 1 && i[2] === 'svg') e = wrap(p); } return e; },
+});
 getters(SVGElement.prototype, {
   attributeStyleMap() { return I.memo(this, 'asm', () => { I.loadChunk('typed'); return I.styleMap(this); }); },
   ownerSVGElement() { for (let p = N.parent(this[ID]); p != null && N.kind(p) === 1; p = N.parent(p)) { const i = N.wrap(p); if (i[3] === 1 && i[2] === 'svg') return wrap(p); } return null; },
   viewportElement() { return this.ownerSVGElement; },
-  nearestViewportElement() { return this.ownerSVGElement; },
-  farthestViewportElement() { let e = this.ownerSVGElement; for (let p = e && N.parent(e[ID]); p != null && N.kind(p) === 1; p = N.parent(p)) { const i = N.wrap(p); if (i[3] === 1 && i[2] === 'svg') e = wrap(p); } return e; },
   className() { const o = Object.create(SVGAnimatedString.prototype); o[KEY] = { get: () => N.getAttr(this[ID], 'class') || '', set: v => I.setAttr(this[ID], 'class', String(v)) }; return o; },
   style: [function () { I.loadChunk('dom'); return I.memo(this, 'st', () => I.styleDecl(this[ID], false, null)); }, function (v) { I.loadChunk('dom'); this.style.cssText = v == null ? '' : String(v); }],
   tabIndex: [function () { const v = parseInt(N.getAttr(this[ID], 'tabindex'), 10); return isNaN(v) ? (this.localName === 'a' ? 0 : -1) : v; }, function (v) { I.setAttr(this[ID], 'tabindex', String(v | 0)); }],
@@ -11810,7 +12459,6 @@ const viewBoxOf = el => {
 getters(svgEl, {
   currentScale: [function () { return 1; }, function () {}],
   currentTranslate() { return pointObj(0, 0); },
-  animationsPaused() { return false; },
   currentView() { return Object.create(SVGViewElementProto); },
 });
 const SVGViewElementProto = cls('SVGViewElement').prototype;
@@ -11824,6 +12472,7 @@ defineProps(svgEl, {
   createSVGNumber() { I.loadChunk('svgmore'); return I.svgNumberValue(0); },
   getElementById(id) { return wrap(N.byIdIn(this[ID], String(id))); },
   getCurrentTime() { return 0; },
+  animationsPaused() { return false; },
   setCurrentTime() {},
   pauseAnimations() {},
   unpauseAnimations() {},
@@ -12012,6 +12661,8 @@ function applyOp(data, op) {
     case 'ds': data.stores.delete(op[1]); break;
     case 'ci': if (sd) sd.indexes.set(op[2], newIndex(op[2], sd, op[3], op[4], op[5])); break;
     case 'di': if (sd) sd.indexes.delete(op[2]); break;
+    case 'rs': if (sd) { data.stores.delete(op[1]); sd.name = op[2]; data.stores.set(op[2], sd); } break;
+    case 'ri': { const idx = sd && sd.indexes.get(op[2]); if (idx) { sd.indexes.delete(op[2]); idx.name = op[3]; sd.indexes.set(op[3], idx); } break; }
     case 'p': if (sd) {
       const i = search(sd.records, op[2]);
       if (i < sd.records.length && cmp(sd.records[i].key, op[2]) === 0) sd.records[i] = { key: op[2], value: op[3] };
@@ -12079,7 +12730,7 @@ class IDBObjectStore { constructor() { illegal(); } }
 class IDBIndex { constructor() { illegal(); } }
 class IDBCursor { constructor() { illegal(); } }
 class IDBCursorWithValue extends IDBCursor { constructor() { illegal(); } }
-const IDBVersionChangeEvent = evClass(Event, 'IDBVersionChangeEvent', { oldVersion: 0, newVersion: null });
+const IDBVersionChangeEvent = evClass(Event, 'IDBVersionChangeEvent', { oldVersion: 0, newVersion: null, dataLoss: 'none', dataLossMessage: '' });
 I.IDBVersionChangeEvent = IDBVersionChangeEvent;
 for (const C of [IDBRequest, IDBDatabase, IDBTransaction]) Object.setPrototypeOf(C.prototype, I.handlerProxy);
 const handlerProps = (proto, types) => {
@@ -12173,7 +12824,7 @@ function snapshot(data) {
 }
 function restore(data, snap) {
   data.stores = new Map();
-  for (const [name, s] of snap) { s.sd.records = s.records; s.sd.nextKey = s.nextKey; s.sd.indexes = s.indexes; data.stores.set(name, s.sd); }
+  for (const [name, s] of snap) { s.sd.name = name; s.sd.records = s.records; s.sd.nextKey = s.nextKey; s.sd.indexes = s.indexes; for (const [n, idx] of s.indexes) idx.name = n; data.stores.set(name, s.sd); }
 }
 function txActive(tx, write) {
   const k = tx[KEY];
@@ -12293,8 +12944,24 @@ function mkStoreObj(tx, sd) {
 }
 const storeOf = o => o[KEY].sd;
 const txOf = o => o[KEY].tx;
+// Renaming, in a version change only.
+const renaming = (o, tx, name, taken, on) => {
+  const fail = (kind, why) => err(kind, `Failed to set the 'name' property on '${on}': ${why}`);
+  if (!tx[KEY].versionchange) throw fail('InvalidStateError', 'The database is not running a version change transaction.');
+  if (tx[KEY].state !== 'active') throw fail('TransactionInactiveError', 'The transaction is not active.');
+  if (taken(name)) throw fail('ConstraintError', `An ${on === 'IDBIndex' ? 'index' : 'object store'} with the specified name already exists.`);
+};
 getters(IDBObjectStore.prototype, {
-  name() { return storeOf(this).name; },
+  name: [function () { return storeOf(this).name; }, function (name) {
+    const sd = storeOf(this), tx = txOf(this), { stores } = tx[KEY].data, old = sd.name;
+    name = String(name);
+    renaming(this, tx, name, n => n !== old && stores.has(n), 'IDBObjectStore');
+    if (name === old) return;
+    stores.delete(old);
+    stores.set(name, sd);
+    sd.name = name;
+    logOp(tx, ['rs', old, name]);
+  }],
   keyPath() { return storeOf(this).keyPath; },
   autoIncrement() { return storeOf(this).autoIncrement; },
   transaction() { return txOf(this); },
@@ -12471,7 +13138,16 @@ function mkIndexObj(tx, idx) {
   return o;
 }
 getters(IDBIndex.prototype, {
-  name() { return this[KEY].idx.name; },
+  name: [function () { return this[KEY].idx.name; }, function (name) {
+    const { tx, idx } = this[KEY], { indexes } = idx.store, old = idx.name;
+    name = String(name);
+    renaming(this, tx, name, n => n !== old && indexes.has(n), 'IDBIndex');
+    if (name === old) return;
+    indexes.delete(old);
+    indexes.set(name, idx);
+    idx.name = name;
+    logOp(tx, ['ri', idx.store.name, old, name]);
+  }],
   keyPath() { return this[KEY].idx.keyPath; },
   multiEntry() { return this[KEY].idx.multiEntry; },
   unique() { return this[KEY].idx.unique; },
@@ -12735,6 +13411,35 @@ const BIQUAD_TYPES = { lowpass: 0, highpass: 1, bandpass: 2, lowshelf: 3, highsh
 const handlers = (C, ...types) => {
   for (const t of types) Object.defineProperty(C.prototype, 'on' + t, { get() { return getHandler(this, t); }, set(f) { setHandler(this, t, f); }, configurable: true });
 };
+// Constructors and factories set the start of the messages of what they call,
+// and the dictionary they read.
+let within = '', dict = '';
+const at = prefix => within || prefix;
+const during = (prefix, f) => {
+  const before = [within, dict];
+  if (!within) within = prefix;
+  try { return f(); } finally { [within, dict] = before; }
+};
+const make = (method, f) => during(`Failed to execute '${method}' on 'BaseAudioContext': `, f);
+const need = (n, args, what) => { if (args.length < n) throw new TypeError(`${what}${n} argument${n > 1 ? 's' : ''} required, but only ${args.length} present.`); };
+const member = (name, message) => new TypeError(`${within}Failed to read the '${name}' property from '${dict}': ${message}`);
+const options = (o, name) => {
+  dict = name;
+  if (o !== undefined && o !== null && typeof o !== 'object' && typeof o !== 'function') throw new TypeError(`${within}The provided value is not of type '${name}'.`);
+  return o ?? {};
+};
+const required = (o, name) => { const v = o[name]; if (v === undefined) throw member(name, 'Required member is undefined.'); return v; };
+const choice = (o, name, def, known, type) => {
+  if (o[name] === undefined) return def;
+  const v = String(o[name]);
+  if (!known.includes(v)) throw member(name, `The provided value '${v}' is not a valid enum value of type ${type}.`);
+  return v;
+};
+const number = (v, what, type = 'double') => {
+  v = +v;
+  if (!isFinite(v)) throw new TypeError(`${what}The provided ${type} value is non-finite.`);
+  return v;
+};
 const engineOf = ctx => { const k = ctx[KEY]; return LIVE && k && k.engine ? k.engine : 0; };
 const stateOf = ctx => {
   const k = ctx[KEY];
@@ -12841,7 +13546,7 @@ defineProps(AudioParam.prototype, {
   },
   exponentialRampToValueAtTime(v, t) {
     v = finite(v, 'exponentialRampToValueAtTime');
-    if (v === 0) throw new RangeError("Failed to execute 'exponentialRampToValueAtTime' on 'AudioParam': The float target value provided (0) should not be in the range (-1.40130e-45, 1.40130e-45).");
+    if (v === 0) throw new RangeError("Failed to execute 'exponentialRampToValueAtTime' on 'AudioParam': The float target value provided (0) should not be in the range (-1.4013e-45, 1.4013e-45).");
     t = eventTime(t, 'exponentialRampToValueAtTime'); claim(this, 'exponentialRampToValueAtTime', t);
     return schedule(this, 2, t, v);
   },
@@ -12878,10 +13583,14 @@ defineProps(AudioParam.prototype, {
   },
 });
 // A node's parameter `idx` with its default and the value given in the
-// node's options; `fixed` names parameters whose automation rate is fixed.
-const param = (ctx, node, idx, def, given, min, max, rate, fixed) => {
+// node's options `o`; `fixed` names parameters whose automation rate is fixed.
+const param = (ctx, node, idx, def, o, name, min, max, rate, fixed) => {
   const p = new AudioParam(PARAM, ctx, node, idx, Math.fround(def), min, max, rate, fixed), k = p[KEY];
-  if (given !== undefined) k.value = Math.min(k.max, Math.max(k.min, Math.fround(finite(given, 'AudioParam'))));
+  if (o[name] !== undefined) {
+    const v = +o[name];
+    if (!isFinite(v)) throw member(name, 'The provided float value is non-finite.');
+    k.value = Math.min(k.max, Math.max(k.min, Math.fround(v)));
+  }
   return p;
 };
 const MAX_DETUNE = 153600;
@@ -12889,7 +13598,7 @@ const MAX_DETUNE = 153600;
 // Graph nodes
 // ---------------------------------------------------------------------------
 const MODES = { max: 0, 'clamped-max': 1, explicit: 2 };
-const channelErr = (prop, msg, type = 'NotSupportedError') => domErr(type, `Failed to set the '${prop}' property on 'AudioNode': ${msg}`);
+const channelErr = (prop, msg, type = 'NotSupportedError') => domErr(type, at(`Failed to set the '${prop}' property on 'AudioNode': `) + msg);
 // Channel settings some nodes restrict: up to two channels without `max`
 // (`name`), or nothing to change at all (`fixed`, with the error type).
 const CHANNEL_RULES = new Map([
@@ -12904,7 +13613,6 @@ class AudioNode extends EventTarget {
   constructor(token, ctx, ins = 1, outs = 1) {
     if (token !== NODE) illegal();
     super();
-    if (!(ctx instanceof BaseAudioContext)) throw new TypeError("Failed to construct 'AudioNode': parameter 1 is not of type 'BaseAudioContext'.");
     const ref = nodeRef(ctx);
     this[KEY] = { ctx, ins, outs, ref, nid: ref.nid, kind: -1, channelCount: 2, mode: 'max', interp: 'speakers', wires: [], plist: [], after: [] };
   }
@@ -13005,16 +13713,22 @@ const register = (node, kindCode) => {
 const channelOptions = (node, o) => {
   for (const n of ['channelCount', 'channelCountMode', 'channelInterpretation']) if (o[n] !== undefined) node[n] = o[n];
 };
-function defNode(name, kindCode, ins, outs, init, Base = AudioNode) {
+// (`requires`: arguments the constructor needs.)
+function defNode(name, kindCode, ins, outs, init, Base = AudioNode, requires = 1) {
   const C = class extends Base {
     constructor(ctx, opts) {
+      const what = at(`Failed to construct '${name}': `);
+      if (!within) need(requires, arguments, what);
+      if (!(ctx instanceof BaseAudioContext)) throw new TypeError(what + "parameter 1 is not of type 'BaseAudioContext'.");
       super(NODE, ctx, ins, outs);
-      const k = this[KEY], o = opts || {};
-      k.kind = kindCode;
-      if (CHANNEL_RULES.has(kindCode)) k.mode = CHANNEL_RULES.get(kindCode).fixed ? 'explicit' : 'clamped-max';
-      init.call(this, k, o, ctx, opts !== undefined);
-      register(this, kindCode);
-      channelOptions(this, o);
+      during(what, () => {
+        const k = this[KEY], o = options(opts, name.replace(/Node$/, 'Options'));
+        k.kind = kindCode;
+        if (CHANNEL_RULES.has(kindCode)) k.mode = CHANNEL_RULES.get(kindCode).fixed ? 'explicit' : 'clamped-max';
+        init.call(this, k, o, ctx);
+        register(this, kindCode);
+        channelOptions(this, o);
+      });
     }
   };
   Object.defineProperty(C, 'name', { value: name });
@@ -13059,8 +13773,9 @@ class AudioScheduledSourceNode extends AudioNode {
   stop(when = 0) {
     const k = this[KEY];
     if (!k.started) throw domErr('InvalidStateError', "Failed to execute 'stop' on 'AudioScheduledSourceNode': cannot call stop without calling start first.");
-    if (+when < 0) throw new RangeError("Failed to execute 'stop' on 'AudioScheduledSourceNode': The stop time provided (" + when + ') is less than the minimum bound (0).');
-    k.stopAt = +when || 0;
+    when = number(when, "Failed to execute 'stop' on 'AudioScheduledSourceNode': ");
+    if (when < 0) throw new RangeError("Failed to execute 'stop' on 'AudioScheduledSourceNode': The stop time provided (" + when + ') is less than the minimum bound (0).');
+    k.stopAt = when;
     const e = engineOf(k.ctx);
     if (e) A.stop(e, k.nid, k.stopAt);
     if (k.ctx[KEY].sources.has(k.nid)) expectEnd(this, Math.min(k.naturalEnd, k.stopAt));
@@ -13069,23 +13784,25 @@ class AudioScheduledSourceNode extends AudioNode {
 function startSource(node, when, offset, duration) {
   const k = node[KEY];
   if (k.started) throw domErr('InvalidStateError', "Failed to execute 'start' on 'AudioScheduledSourceNode': cannot call start more than once.");
-  if (+when < 0) throw new RangeError("Failed to execute 'start' on 'AudioScheduledSourceNode': The start time provided (" + when + ') is less than the minimum bound (0).');
+  when = number(when, `Failed to execute 'start' on '${k.kind === K_BUFFER ? 'AudioBufferSourceNode' : 'AudioScheduledSourceNode'}': `);
+  if (when < 0) throw new RangeError("Failed to execute 'start' on 'AudioScheduledSourceNode': The start time provided (" + when + ') is less than the minimum bound (0).');
   k.started = true;
-  k.startAt = Math.max(+when || 0, k.ctx.currentTime);
+  k.startAt = Math.max(when, k.ctx.currentTime);
   const e = engineOf(k.ctx);
-  if (e) A.start(e, k.nid, k.startAt, +offset || 0, duration === undefined ? null : +duration);
+  if (e) A.start(e, k.nid, k.startAt, offset, duration === undefined ? null : duration);
   k.ctx[KEY].sources.set(k.nid, node);
-  k.naturalEnd = k.startAt + (k.kind === K_BUFFER ? naturalLength(k, +offset || 0, duration === undefined ? Infinity : +duration) : Infinity);
+  k.naturalEnd = k.startAt + (k.kind === K_BUFFER ? naturalLength(k, offset, duration === undefined ? Infinity : duration) : Infinity);
   expectEnd(node, k.naturalEnd);
 }
 handlers(AudioScheduledSourceNode, 'ended');
-const GainNode = defNode('GainNode', K_GAIN, 1, 1, function (k, o, ctx) { k.gain = param(ctx, k.nid, 0, 1, o.gain); k.plist.push(k.gain); });
+const GainNode = defNode('GainNode', K_GAIN, 1, 1, function (k, o, ctx) { k.gain = param(ctx, k.nid, 0, 1, o, 'gain'); k.plist.push(k.gain); });
 paramProps(GainNode, ['gain']);
 const OscillatorNode = defNode('OscillatorNode', K_OSC, 0, 1, function (k, o, ctx) {
   const nyquist = ctx.sampleRate / 2;
-  k.frequency = param(ctx, k.nid, 0, 440, o.frequency, -nyquist, nyquist); k.detune = param(ctx, k.nid, 1, 0, o.detune, -MAX_DETUNE, MAX_DETUNE);
+  k.frequency = param(ctx, k.nid, 0, 440, o, 'frequency', -nyquist, nyquist); k.detune = param(ctx, k.nid, 1, 0, o, 'detune', -MAX_DETUNE, MAX_DETUNE);
   k.plist.push(k.frequency, k.detune);
-  k.type = o.type && OSC_TYPES[o.type] !== undefined ? o.type : 'sine';
+  k.type = choice(o, 'type', 'sine', [...Object.keys(OSC_TYPES), 'custom'], 'OscillatorType');
+  if (k.type === 'custom' && !o.periodicWave) throw domErr('InvalidStateError', within + 'A PeriodicWave must be specified if the type is set to "custom"');
   k.after.push((e, nid) => {
     if (o.periodicWave) this.setPeriodicWave(o.periodicWave);
     else if (k.type !== 'sine') A.setOption(e, nid, 0, OSC_TYPES[k.type]);
@@ -13114,8 +13831,8 @@ const naturalLength = (k, offset, duration) => {
 };
 const AudioBufferSourceNode = defNode('AudioBufferSourceNode', K_BUFFER, 0, 1, function (k, o, ctx) {
   k.buffer = o.buffer ?? null;
-  k.playbackRate = param(ctx, k.nid, 0, 1, o.playbackRate, undefined, undefined, 'k-rate', 'AudioBufferSource.playbackRate');
-  k.detune = param(ctx, k.nid, 1, 0, o.detune, undefined, undefined, 'k-rate', 'AudioBufferSource.detune');
+  k.playbackRate = param(ctx, k.nid, 0, 1, o, 'playbackRate', undefined, undefined, 'k-rate', 'AudioBufferSource.playbackRate');
+  k.detune = param(ctx, k.nid, 1, 0, o, 'detune', undefined, undefined, 'k-rate', 'AudioBufferSource.detune');
   k.plist.push(k.playbackRate, k.detune);
   k.loop = !!o.loop; k.loopStart = +o.loopStart || 0; k.loopEnd = +o.loopEnd || 0;
   k.after.push((e, nid) => {
@@ -13127,8 +13844,11 @@ const AudioBufferSourceNode = defNode('AudioBufferSourceNode', K_BUFFER, 0, 1, f
 paramProps(AudioBufferSourceNode, ['playbackRate', 'detune']);
 AudioBufferSourceNode.prototype.start = function (when = 0, offset = 0, duration) {
   const k = this[KEY];
-  offset = +offset || 0;
-  if (offset < 0) throw new RangeError("Failed to execute 'start' on 'AudioBufferSourceNode': The offset provided (" + offset + ') is less than the minimum bound (0).');
+  const what = "Failed to execute 'start' on 'AudioBufferSourceNode': ";
+  offset = number(offset, what);
+  if (duration !== undefined) duration = number(duration, what);
+  if (offset < 0) throw new RangeError(`${what}The offset provided (${offset}) is less than the minimum bound (0).`);
+  if (duration < 0) throw new RangeError(`${what}The duration provided (${duration}) is less than the minimum bound (0).`);
   if (k.buffer) uploadBuffer(k.ctx, k.nid, k.buffer);
   startSource(this, when, offset, duration);
 };
@@ -13159,17 +13879,28 @@ Object.defineProperty(AudioBufferSourceNode.prototype, 'loopEnd', {
   set(v) { v = +v; this[KEY].loopEnd = v; nodeOption(this, 2, v); },
   configurable: true,
 });
-const ConstantSourceNode = defNode('ConstantSourceNode', K_CONST, 0, 1, function (k, o, ctx) { k.offset = param(ctx, k.nid, 0, 1, o.offset); k.plist.push(k.offset); }, AudioScheduledSourceNode);
+const ConstantSourceNode = defNode('ConstantSourceNode', K_CONST, 0, 1, function (k, o, ctx) { k.offset = param(ctx, k.nid, 0, 1, o, 'offset'); k.plist.push(k.offset); }, AudioScheduledSourceNode);
 paramProps(ConstantSourceNode, ['offset']);
 const AnalyserNode = defNode('AnalyserNode', K_ANALYSER, 1, 1, function (k, o) {
-  k.fftSize = 2048;
-  if (o.fftSize !== undefined) k.fftSize = validFft(o.fftSize);
-  k.minDecibels = o.minDecibels ?? -100; k.maxDecibels = o.maxDecibels ?? -30; k.smoothingTimeConstant = o.smoothingTimeConstant ?? 0.8;
+  k.fftSize = validFft(o.fftSize ?? 2048);
+  for (const [n, d] of [['minDecibels', -100], ['maxDecibels', -30], ['smoothingTimeConstant', 0.8]]) {
+    k[n] = +(o[n] ?? d);
+    if (!isFinite(k[n])) throw member(n, 'The provided double value is non-finite.');
+  }
+  if (k.minDecibels >= k.maxDecibels) throw domErr('IndexSizeError', `${within}maxDecibels (${k.maxDecibels}) must be greater than or equal to minDecibels (${k.minDecibels}).`);
+  validSmoothing(k.smoothingTimeConstant);
 });
 const validFft = v => {
   v = v >>> 0;
-  if (v < 32 || v > 32768 || (v & (v - 1))) throw domErr('IndexSizeError', `Failed to set the 'fftSize' property on 'AnalyserNode': The value provided (${v}) is not a power of two between 32 and 32768.`);
+  if (v < 32 || v > 32768 || (v & (v - 1))) throw domErr('IndexSizeError', at(setting('fftSize')) + `The FFT size provided (${v}) is outside the range [32, 32768].`);
   return v;
+};
+const setting = name => `Failed to set the '${name}' property on 'AnalyserNode': `;
+const validSmoothing = v => {
+  if (v < 0 || v > 1) throw domErr('IndexSizeError', at(setting('smoothingTimeConstant')) + `The smoothing value provided (${v}) is outside the range [0, 1].`);
+};
+const notBeyond = (name, v, bound, over, side, than) => {
+  if (over || v === bound) throw domErr('IndexSizeError', `${setting(name)}The ${name} provided (${v}) is ${than} than ${over ? '' : 'or equal to '}the ${side} bound (${bound}).`);
 };
 Object.defineProperty(AnalyserNode.prototype, 'fftSize', {
   get() { return this[KEY].fftSize; },
@@ -13178,17 +13909,17 @@ Object.defineProperty(AnalyserNode.prototype, 'fftSize', {
 });
 Object.defineProperty(AnalyserNode.prototype, 'minDecibels', {
   get() { return this[KEY].minDecibels; },
-  set(v) { this[KEY].minDecibels = +v; },
+  set(v) { const k = this[KEY]; v = number(v, setting('minDecibels')); notBeyond('minDecibels', v, k.maxDecibels, v > k.maxDecibels, 'maximum', 'greater'); k.minDecibels = v; },
   configurable: true,
 });
 Object.defineProperty(AnalyserNode.prototype, 'maxDecibels', {
   get() { return this[KEY].maxDecibels; },
-  set(v) { this[KEY].maxDecibels = +v; },
+  set(v) { const k = this[KEY]; v = number(v, setting('maxDecibels')); notBeyond('maxDecibels', v, k.minDecibels, v < k.minDecibels, 'minimum', 'less'); k.maxDecibels = v; },
   configurable: true,
 });
 Object.defineProperty(AnalyserNode.prototype, 'smoothingTimeConstant', {
   get() { return this[KEY].smoothingTimeConstant; },
-  set(v) { this[KEY].smoothingTimeConstant = Math.min(1, Math.max(0, +v)); },
+  set(v) { v = number(v, setting('smoothingTimeConstant')); validSmoothing(v); this[KEY].smoothingTimeConstant = v; },
   configurable: true,
 });
 Object.defineProperty(AnalyserNode.prototype, 'frequencyBinCount', { get() { return this[KEY].fftSize / 2; }, configurable: true });
@@ -13213,9 +13944,9 @@ defineProps(AnalyserNode.prototype, {
   getByteTimeDomainData(a) { copyAnalyser(this, 0, a, 128); },
 });
 const BiquadFilterNode = defNode('BiquadFilterNode', K_BIQUAD, 1, 1, function (k, o, ctx) {
-  k.type = o.type && BIQUAD_TYPES[o.type] !== undefined ? o.type : 'lowpass';
-  k.frequency = param(ctx, k.nid, 0, 350, o.frequency, 0, ctx.sampleRate / 2); k.detune = param(ctx, k.nid, 1, 0, o.detune, -MAX_DETUNE, MAX_DETUNE);
-  k.Q = param(ctx, k.nid, 2, 1, o.Q); k.gain = param(ctx, k.nid, 3, 0, o.gain, undefined, 1541.273681640625);
+  k.type = choice(o, 'type', 'lowpass', Object.keys(BIQUAD_TYPES), 'BiquadFilterType');
+  k.frequency = param(ctx, k.nid, 0, 350, o, 'frequency', 0, ctx.sampleRate / 2); k.detune = param(ctx, k.nid, 1, 0, o, 'detune', -MAX_DETUNE, MAX_DETUNE);
+  k.Q = param(ctx, k.nid, 2, 1, o, 'Q'); k.gain = param(ctx, k.nid, 3, 0, o, 'gain', undefined, 1541.273681640625);
   k.plist.push(k.frequency, k.detune, k.Q, k.gain);
   k.after.push((e, nid) => A.setOption(e, nid, 0, BIQUAD_TYPES[k.type]));
 });
@@ -13237,42 +13968,41 @@ BiquadFilterNode.prototype.getFrequencyResponse = function (f, mag, phase) {
   frequencyResponse(f, mag, phase, 'BiquadFilterNode', () => A.biquadResponse(BIQUAD_TYPES[k.type], [k.frequency.value, k.detune.value, k.Q.value, k.gain.value], k.ctx.sampleRate, f));
 };
 const IIRFilterNode = defNode('IIRFilterNode', K_IIR, 1, 1, function (k, o, ctx) {
-  const what = "Failed to construct 'IIRFilterNode': ";
-  if (!o.feedforward || !o.feedback) throw new TypeError(what + 'feedforward and feedback are required.');
-  k.feedforward = Float64Array.from(o.feedforward);
-  k.feedback = Float64Array.from(o.feedback);
-  for (const [a, n] of [[k.feedback, 'feedback'], [k.feedforward, 'feedforward']]) if (!a.length || a.length > 20) throw domErr('NotSupportedError', what + `The number of ${n} coefficients provided (${a.length}) is outside the range [1, 20].`);
+  const what = within;
+  k.feedback = Float64Array.from(required(o, 'feedback'));
+  k.feedforward = Float64Array.from(required(o, 'feedforward'));
+  for (const [a, n] of [[k.feedforward, 'feedforward'], [k.feedback, 'feedback']]) if (!a.length || a.length > 20) throw domErr('NotSupportedError', what + `The number of ${n} coefficients provided (${a.length}) is outside the range [1, 20].`);
   if (k.feedback[0] === 0) throw domErr('InvalidStateError', what + 'First feedback coefficient cannot be zero.');
   if (k.feedforward.every(c => c === 0)) throw domErr('InvalidStateError', what + 'At least one feedforward coefficient must be non-zero.');
   k.after.push((e, nid) => A.setIIR(e, nid, k.feedforward, k.feedback));
-});
+}, AudioNode, 2);
 IIRFilterNode.prototype.getFrequencyResponse = function (f, mag, phase) {
   const k = this[KEY];
   frequencyResponse(f, mag, phase, 'IIRFilterNode', () => A.iirResponse(k.feedforward, k.feedback, k.ctx.sampleRate, f));
 };
 const DelayNode = defNode('DelayNode', K_DELAY, 1, 1, function (k, o, ctx) {
   k.maxDelayTime = +(o.maxDelayTime ?? 1);
-  if (!(k.maxDelayTime > 0 && k.maxDelayTime < 180)) throw domErr('NotSupportedError', `Failed to construct 'DelayNode': The max delay time provided (${k.maxDelayTime}) is outside the range (0, 180).`);
-  k.delayTime = param(ctx, k.nid, 0, 0, o.delayTime, 0, k.maxDelayTime);
+  if (!(k.maxDelayTime > 0 && k.maxDelayTime < 180)) throw domErr('NotSupportedError', `${within}The max delay time provided (${k.maxDelayTime}) is outside the range (0, 180).`);
+  k.delayTime = param(ctx, k.nid, 0, 0, o, 'delayTime', 0, k.maxDelayTime);
   k.plist.push(k.delayTime);
   k.after.push((e, nid) => A.setOption(e, nid, 0, k.maxDelayTime));
 });
 paramProps(DelayNode, ['delayTime']);
 const DynamicsCompressorNode = defNode('DynamicsCompressorNode', K_COMPRESSOR, 1, 1, function (k, o, ctx) {
   [['threshold', -24, -100, 0], ['knee', 30, 0, 40], ['ratio', 12, 1, 20], ['attack', 0.003, 0, 1], ['release', 0.25, 0, 1]].forEach(([n, d, min, max], idx) => {
-    k[n] = param(ctx, k.nid, idx, d, o[n], min, max, 'k-rate', 'DynamicsCompressor.' + n);
+    k[n] = param(ctx, k.nid, idx, d, o, n, min, max, 'k-rate', 'DynamicsCompressor.' + n);
     k.plist.push(k[n]);
   });
 });
 paramProps(DynamicsCompressorNode, ['threshold', 'knee', 'ratio', 'attack', 'release']);
 Object.defineProperty(DynamicsCompressorNode.prototype, 'reduction', { get() { const k = this[KEY], e = engineOf(k.ctx); return e ? A.reduction(e, k.nid) : 0; }, configurable: true, enumerable: true });
 const StereoPannerNode = defNode('StereoPannerNode', K_PANNER, 1, 1, function (k, o, ctx) {
-  k.pan = param(ctx, k.nid, 0, 0, o.pan, -1, 1); k.plist.push(k.pan);
+  k.pan = param(ctx, k.nid, 0, 0, o, 'pan', -1, 1); k.plist.push(k.pan);
 });
 paramProps(StereoPannerNode, ['pan']);
 const PannerNode = defNode('PannerNode', K_PANNER3D, 1, 1, function (k, o, ctx) {
   for (const [n, d, idx] of [['positionX', 0, 0], ['positionY', 0, 1], ['positionZ', 0, 2], ['orientationX', 1, 3], ['orientationY', 0, 4], ['orientationZ', 0, 5]]) {
-    k[n] = param(ctx, k.nid, idx, d, o[n]);
+    k[n] = param(ctx, k.nid, idx, d, o, n);
     k.plist.push(k[n]);
   }
   k.panningModel = 'equalpower'; k.distanceModel = 'inverse';
@@ -13283,11 +14013,11 @@ paramProps(PannerNode, ['positionX', 'positionY', 'positionZ', 'orientationX', '
 const DISTANCE_MODELS = { linear: 0, inverse: 1, exponential: 2 };
 // Name, option index, default and the check a new value must pass.
 const PANNER_NUMBERS = [
-  ['refDistance', 1, 1, v => v < 0 && new RangeError(`Failed to set the 'refDistance' property on 'PannerNode': The refDistance provided (${v}) is less than the minimum bound (0).`)],
-  ['maxDistance', 2, 10000, v => v <= 0 && new RangeError(`Failed to set the 'maxDistance' property on 'PannerNode': The maxDistance provided (${v}) is less than or equal to the minimum bound (0).`)],
-  ['rolloffFactor', 3, 1, v => v < 0 && new RangeError(`Failed to set the 'rolloffFactor' property on 'PannerNode': The rolloffFactor provided (${v}) is less than the minimum bound (0).`)],
+  ['refDistance', 1, 1, v => v < 0 && new RangeError(`${at("Failed to set the 'refDistance' property on 'PannerNode': ")}The refDistance provided (${v}) is less than the minimum bound (0).`)],
+  ['maxDistance', 2, 10000, v => v <= 0 && new RangeError(`${at("Failed to set the 'maxDistance' property on 'PannerNode': ")}The maxDistance provided (${v}) is less than or equal to the minimum bound (0).`)],
+  ['rolloffFactor', 3, 1, v => v < 0 && new RangeError(`${at("Failed to set the 'rolloffFactor' property on 'PannerNode': ")}The rolloffFactor provided (${v}) is less than the minimum bound (0).`)],
   ['coneInnerAngle', 4, 360], ['coneOuterAngle', 5, 360],
-  ['coneOuterGain', 6, 0, v => (v < 0 || v > 1) && domErr('InvalidStateError', `Failed to set the 'coneOuterGain' property on 'PannerNode': The coneOuterGain provided (${v}) is outside the range [0, 1].`)],
+  ['coneOuterGain', 6, 0, v => (v < 0 || v > 1) && domErr('InvalidStateError', `${at("Failed to set the 'coneOuterGain' property on 'PannerNode': ")}The coneOuterGain provided (${v}) is outside the range [0, 1].`)],
 ];
 for (const [n, option, , check] of PANNER_NUMBERS) Object.defineProperty(PannerNode.prototype, n, {
   get() { return this[KEY][n]; },
@@ -13323,7 +14053,7 @@ const ConvolverNode = defNode('ConvolverNode', K_CONVOLVER, 1, 1, function (k, o
   });
 });
 const convolverBuffer = (ctx, b) => {
-  const what = "Failed to set the 'buffer' property on 'ConvolverNode': ";
+  const what = at("Failed to set the 'buffer' property on 'ConvolverNode': ");
   if (b.sampleRate !== ctx.sampleRate) throw domErr('NotSupportedError', what + `The buffer sample rate of ${b.sampleRate} does not match the context rate of ${ctx.sampleRate} Hz.`);
   if (![1, 2, 4].includes(b.numberOfChannels)) throw domErr('NotSupportedError', what + `The buffer must have 1, 2, or 4 channels, not ${b.numberOfChannels}`);
 };
@@ -13345,18 +14075,21 @@ Object.defineProperty(ConvolverNode.prototype, 'normalize', {
   configurable: true,
 });
 const WaveShaperNode = defNode('WaveShaperNode', K_SHAPER, 1, 1, function (k, o) {
-  k.curve = null; k.oversample = 'none';
+  k.curve = null;
+  k.oversample = 'none';
+  const oversample = choice(o, 'oversample', 'none', ['none', '2x', '4x'], 'OverSampleType');
+  if (o.curve != null) this.curve = Float32Array.from(o.curve);
   k.after.push(() => {
-    if (o.curve) this.curve = Float32Array.from(o.curve);
-    if (o.oversample !== undefined) this.oversample = o.oversample;
+    if (k.curve) this.curve = k.curve;
+    this.oversample = oversample;
   });
 });
 Object.defineProperty(WaveShaperNode.prototype, 'curve', {
   get() { return this[KEY].curve; },
   set(v) {
     const k = this[KEY];
-    if (v !== null && v !== undefined && !(v instanceof Float32Array)) throw new TypeError("Failed to set the 'curve' property on 'WaveShaperNode': The provided value is not of type 'Float32Array'.");
-    if (v && v.length < 2) throw domErr('InvalidAccessError', `Failed to set the 'curve' property on 'WaveShaperNode': The curve length provided (${v.length}) is less than the minimum bound (2).`);
+    if (v !== null && v !== undefined && !(v instanceof Float32Array)) throw new TypeError("Failed to set the 'curve' property on 'WaveShaperNode': Failed to convert value to 'Float32Array'.");
+    if (v && v.length < 2) throw domErr('InvalidAccessError', `${at("Failed to set the 'curve' property on 'WaveShaperNode': ")}The curve length provided (${v.length}) is less than the minimum bound (2).`);
     k.curve = v ? Float32Array.from(v) : null;
     const e = engineOf(k.ctx);
     if (e) A.setCurve(e, k.nid, k.curve);
@@ -13368,21 +14101,22 @@ Object.defineProperty(WaveShaperNode.prototype, 'oversample', {
   set(v) { v = String(v); if (['none', '2x', '4x'].includes(v)) { this[KEY].oversample = v; nodeOption(this, 0, { none: 0, '2x': 1, '4x': 2 }[v]); } },
   configurable: true,
 });
-const portCount = (v, name, what) => {
+const portCount = (v, what) => {
   v = (v ?? 6) >>> 0;
-  if (v < 1 || v > 32) throw domErr('IndexSizeError', `Failed to construct '${name}': The number of ${what} provided (${v}) is outside the range [1, 32].`);
+  if (v < 1 || v > 32) throw domErr('IndexSizeError', `${within}The number of ${what} provided (${v}) is outside the range [1, 32].`);
   return v;
 };
 const ChannelSplitterNode = defNode('ChannelSplitterNode', K_SPLIT, 1, 6, function (k, o) {
-  k.outs = k.channelCount = portCount(o.numberOfOutputs, 'ChannelSplitterNode', 'outputs'); k.interp = 'discrete';
+  k.outs = k.channelCount = portCount(o.numberOfOutputs, 'outputs'); k.interp = 'discrete';
 });
 const ChannelMergerNode = defNode('ChannelMergerNode', K_MERGE, 6, 1, function (k, o) {
-  k.ins = portCount(o.numberOfInputs, 'ChannelMergerNode', 'inputs'); k.channelCount = 1;
+  k.ins = portCount(o.numberOfInputs, 'inputs'); k.channelCount = 1;
 });
 const MediaElementAudioSourceNode = defNode('MediaElementAudioSourceNode', K_MEDIA, 0, 1, function (k, o) {
-  k.mediaElement = o.mediaElement ?? null;
+  k.mediaElement = required(o, 'mediaElement');
+  if (!(k.mediaElement instanceof G.HTMLMediaElement)) throw member('mediaElement', "Failed to convert value to 'HTMLMediaElement'.");
   k.tapRetries = 0;
-});
+}, AudioNode, 2);
 paramProps(MediaElementAudioSourceNode, ['mediaElement']);
 // Sources play as long as their context does, not only while script holds
 // them.
@@ -13393,11 +14127,8 @@ const checkStream = (what, s) => {
   if (!s.getAudioTracks().length) throw domErr('InvalidStateError', what + 'MediaStream has no audio track');
   return true;
 };
-const MediaStreamAudioSourceNode = defNode('MediaStreamAudioSourceNode', K_STREAM_SRC, 0, 1, function (k, o, ctx, given) {
-  const what = "Failed to construct 'MediaStreamAudioSourceNode': ";
-  if (!given) throw new TypeError(what + '2 arguments required, but only 1 present.');
-  if (o.mediaStream === undefined) throw new TypeError(what + "Failed to read the 'mediaStream' property from 'MediaStreamAudioSourceOptions': Required member is undefined.");
-  if (!checkStream(what, o.mediaStream)) throw new TypeError(what + "Failed to read the 'mediaStream' property from 'MediaStreamAudioSourceOptions': Failed to convert value to 'MediaStream'.");
+const MediaStreamAudioSourceNode = defNode('MediaStreamAudioSourceNode', K_STREAM_SRC, 0, 1, function (k, o, ctx) {
+  if (!checkStream(within, required(o, 'mediaStream'))) throw member('mediaStream', "Failed to convert value to 'MediaStream'.");
   k.mediaStream = o.mediaStream;
   const track = o.mediaStream.getAudioTracks().reduce((a, b) => b.id < a.id ? b : a);
   k.after.push((e, id) => {
@@ -13407,7 +14138,7 @@ const MediaStreamAudioSourceNode = defNode('MediaStreamAudioSourceNode', K_STREA
     for (const [n, t] of live) if (t.readyState === 'ended') live.delete(n);
     live.set(this, track);
   });
-});
+}, AudioNode, 2);
 paramProps(MediaStreamAudioSourceNode, ['mediaStream']);
 const MediaStreamAudioDestinationNode = defNode('MediaStreamAudioDestinationNode', K_STREAM_DST, 1, 0, function (k) {
   I.loadChunk('mstream');
@@ -13528,7 +14259,7 @@ class AudioWorkletNode extends AudioNode {
     const params = new Map();
     const data = o.parameterData || {};
     (descs || []).forEach((d, idx) => {
-      params.set(d.name, param(ctx, k.nid, idx, d.defaultValue, data[d.name], d.minValue, d.maxValue, d.automationRate));
+      params.set(d.name, param(ctx, k.nid, idx, d.defaultValue, data, d.name, d.minValue, d.maxValue, d.automationRate));
     });
     k.parameters = Object.create(AudioParamMap.prototype);
     k.parameters[KEY] = params;
@@ -13558,13 +14289,17 @@ class AudioDestinationNode extends AudioNode {
 const LISTENER = 0x7fffff;
 class AudioListener {
   constructor() { illegal(); }
-  setPosition(x, y, z) { this.positionX.value = x; this.positionY.value = y; this.positionZ.value = z; }
-  setOrientation(x, y, z, ux, uy, uz) { this.forwardX.value = x; this.forwardY.value = y; this.forwardZ.value = z; this.upX.value = ux; this.upY.value = uy; this.upZ.value = uz; }
+  setPosition(x, y, z) { const k = this[KEY]; k.positionX.value = x; k.positionY.value = y; k.positionZ.value = z; }
+  setOrientation(x, y, z, ux, uy, uz) { const k = this[KEY]; k.forwardX.value = x; k.forwardY.value = y; k.forwardZ.value = z; k.upX.value = ux; k.upY.value = uy; k.upZ.value = uz; }
 }
+// (By their index in the engine.)
+const LISTENER_PARAMS = [['positionX', 0], ['positionY', 0], ['positionZ', 0], ['forwardX', 0], ['forwardY', 0], ['forwardZ', -1], ['upX', 0], ['upY', 1], ['upZ', 0]];
+paramProps(AudioListener, LISTENER_PARAMS.map(p => p[0]));
 class PeriodicWave {
   constructor(ctx, opts) {
-    if (!(ctx instanceof BaseAudioContext)) throw new TypeError("Failed to construct 'PeriodicWave': parameter 1 is not of type 'BaseAudioContext'.");
-    const o = opts || {}, what = "Failed to construct 'PeriodicWave': ";
+    const what = at("Failed to construct 'PeriodicWave': ");
+    if (!(ctx instanceof BaseAudioContext)) throw new TypeError(what + "parameter 1 is not of type 'BaseAudioContext'.");
+    const o = opts || {};
     const real = o.real && Float32Array.from(o.real), imag = o.imag && Float32Array.from(o.imag);
     if (real && imag && real.length !== imag.length) throw domErr('IndexSizeError', what + `length of real array (${real.length}) and length of imaginary array (${imag.length}) must match.`);
     const n = (real || imag || [0, 0]).length;
@@ -13577,11 +14312,16 @@ class PeriodicWave {
 // ---------------------------------------------------------------------------
 class AudioBuffer {
   constructor(opts) {
-    const o = opts || {};
-    const length = o.length >>> 0, channels = (o.numberOfChannels ?? 1) >>> 0, rate = +o.sampleRate;
-    if (!length) throw domErr('NotSupportedError', "Failed to construct 'AudioBuffer': The number of frames provided (0) is less than or equal to the minimum bound (0).");
-    if (channels < 1 || channels > 32) throw domErr('NotSupportedError', `Failed to construct 'AudioBuffer': The number of channels provided (${channels}) is outside the range [1, 32].`);
-    if (!(rate >= 3000 && rate <= 768000)) throw domErr('NotSupportedError', `Failed to construct 'AudioBuffer': The sample rate provided (${o.sampleRate}) is outside the range [3000, 768000].`);
+    const what = at("Failed to construct 'AudioBuffer': ");
+    const [length, channels, rate] = during(what, () => {
+      const o = options(opts, 'AudioBufferOptions');
+      const rate = +required(o, 'sampleRate');
+      if (!isFinite(rate)) throw member('sampleRate', 'The provided float value is non-finite.');
+      return [required(o, 'length') >>> 0, (o.numberOfChannels ?? 1) >>> 0, Math.fround(rate)];
+    });
+    if (channels < 1 || channels > 32) throw domErr('NotSupportedError', `${what}The number of channels provided (${channels}) is outside the range [1, 32].`);
+    if (!length) throw domErr('NotSupportedError', what + 'The number of frames provided (0) is less than or equal to the minimum bound (0).');
+    if (!(rate >= 3000 && rate <= 768000)) throw domErr('NotSupportedError', `${what}The sample rate provided (${rate}) is outside the range [3000, 768000].`);
     this[KEY] = { length, rate, data: new Array(channels).fill(null) };
   }
   get sampleRate() { return this[KEY].rate; }
@@ -13590,12 +14330,27 @@ class AudioBuffer {
   get numberOfChannels() { return this[KEY].data.length; }
   getChannelData(c) {
     const k = this[KEY];
+    c = c >>> 0;
     if (!(c >= 0 && c < k.data.length)) throw domErr('IndexSizeError', `Failed to execute 'getChannelData' on 'AudioBuffer': channel index (${c}) exceeds number of channels (${k.data.length})`);
     return k.data[c] || (k.data[c] = new Float32Array(k.length));
   }
-  copyFromChannel(dest, c, start = 0) { const src = this.getChannelData(c); dest.set(src.subarray(start, start + dest.length)); }
-  copyToChannel(src, c, start = 0) { const dst = this.getChannelData(c); dst.set(src.subarray(0, Math.max(0, dst.length - start)), start); }
+  copyFromChannel(dest, c, start = 0) {
+    const from = copied(this, 'copyFromChannel', arguments, start = start >>> 0);
+    dest.set(from.subarray(start, start + dest.length));
+  }
+  copyToChannel(src, c, start = 0) {
+    const to = copied(this, 'copyToChannel', arguments, start = start >>> 0);
+    if (start < to.length) to.set(src.subarray(0, to.length - start), start);
+  }
 }
+// The channel `copy…Channel` works on, its arguments checked.
+const copied = (buffer, method, args) => {
+  const what = `Failed to execute '${method}' on 'AudioBuffer': `, n = buffer.numberOfChannels;
+  need(2, args, what);
+  if (!(args[0] instanceof Float32Array)) throw new TypeError(what + "parameter 1 is not of type 'Float32Array'.");
+  if (args[1] >>> 0 >= n) throw domErr('IndexSizeError', `${what}The channelNumber provided (${args[1] >>> 0}) is outside the range [0, ${n - 1}].`);
+  return buffer.getChannelData(args[1]);
+};
 const uploadBuffer = (ctx, node, buffer) => {
   const e = engineOf(ctx);
   if (!e || !buffer) return;
@@ -13670,9 +14425,9 @@ class BaseAudioContext extends EventTarget {
     dest[KEY] = { ctx: this, ins: 1, outs: 0, nid: 0, kind: -1, channelCount: opts.offline ? opts.channels : 2, mode: 'explicit', interp: 'speakers', wires: [] };
     k.destination = dest;
     const l = Object.create(AudioListener.prototype);
-    [['positionX', 0], ['positionY', 0], ['positionZ', 0], ['forwardX', 0], ['forwardY', 0], ['forwardZ', -1], ['upX', 0], ['upY', 1], ['upZ', 0]].forEach(([n, d], idx) => {
-      Object.defineProperty(l, n, { value: param(this, LISTENER, idx, d), enumerable: true });
-    });
+    const params = {};
+    LISTENER_PARAMS.forEach(([n, d], idx) => { params[n] = param(this, LISTENER, idx, d, params, n); });
+    Object.defineProperty(l, KEY, { value: params, configurable: true });
     k.listener = l;
     const w = Object.create(AudioWorklet.prototype);
     w[KEY] = this;
@@ -13686,9 +14441,11 @@ class BaseAudioContext extends EventTarget {
   }
   get destination() { return this[KEY].destination; }
   get listener() { return this[KEY].listener; }
+  get renderQuantumSize() { return 128; }
   get state() { return stateOf(this); }
   get audioWorklet() { return this[KEY].audioWorklet; }
   decodeAudioData(data, ok, fail) {
+    if (!arguments.length) return Promise.reject(new TypeError("Failed to execute 'decodeAudioData' on 'BaseAudioContext': 1 argument required, but only 0 present."));
     return new Promise((resolve, reject) => {
       const done = b => { if (typeof ok === 'function') ok(b); resolve(b); };
       const error = e => { if (typeof fail === 'function') fail(e); reject(e); };
@@ -13697,12 +14454,14 @@ class BaseAudioContext extends EventTarget {
         setTimeout(() => error(e), 0);
         return;
       }
+      if (data.detached) { setTimeout(() => error(domErr('DataCloneError', 'Cannot decode detached ArrayBuffer')), 0); return; }
       if (data.byteLength === 0) {
         setTimeout(() => error(domErr('EncodingError', 'Unable to decode audio data')), 0);
         return;
       }
       const rate = this.sampleRate;
-      const bytes = new Uint8Array(data.slice(0));
+      // (The context takes the buffer.)
+      const bytes = new Uint8Array(data.transfer());
       if (!LIVE) {
         setTimeout(() => { try { done(decodedBuffer(bytes, rate)); } catch (e) { error(e); } }, 0);
         return;
@@ -13718,23 +14477,27 @@ class BaseAudioContext extends EventTarget {
       setTimeout(poll, 0);
     });
   }
-  createBuffer(channels, length, rate) { return new AudioBuffer({ numberOfChannels: channels, length, sampleRate: rate }); }
-  createPeriodicWave(real, imag, opts) { return new PeriodicWave(this, { real, imag, ...(opts || {}) }); }
+  createBuffer(channels, length, rate) {
+    return make('createBuffer', () => {
+      return new AudioBuffer({ numberOfChannels: channels >>> 0, length: length >>> 0, sampleRate: number(rate, within, 'float') });
+    });
+  }
+  createPeriodicWave(real, imag, opts) { return make('createPeriodicWave', () => { return new PeriodicWave(this, { real, imag, ...(opts || {}) }); }); }
   createGain() { return new GainNode(this); }
   createOscillator() { return new OscillatorNode(this); }
   createBufferSource() { return new AudioBufferSourceNode(this); }
   createConstantSource() { return new ConstantSourceNode(this); }
   createAnalyser() { return new AnalyserNode(this); }
   createBiquadFilter() { return new BiquadFilterNode(this); }
-  createIIRFilter(ff, fb) { return new IIRFilterNode(this, { feedforward: ff, feedback: fb }); }
-  createDelay(max = 1) { return new DelayNode(this, { maxDelayTime: max }); }
+  createIIRFilter(ff, fb) { return make('createIIRFilter', () => { return new IIRFilterNode(this, { feedforward: ff, feedback: fb }); }); }
+  createDelay(max = 1) { return make('createDelay', () => new DelayNode(this, { maxDelayTime: number(max, within) })); }
   createDynamicsCompressor() { return new DynamicsCompressorNode(this); }
   createStereoPanner() { return new StereoPannerNode(this); }
   createPanner() { return new PannerNode(this); }
   createConvolver() { return new ConvolverNode(this); }
   createWaveShaper() { return new WaveShaperNode(this); }
-  createChannelSplitter(n = 6) { return new ChannelSplitterNode(this, { numberOfOutputs: n }); }
-  createChannelMerger(n = 6) { return new ChannelMergerNode(this, { numberOfInputs: n }); }
+  createChannelSplitter(n = 6) { return make('createChannelSplitter', () => new ChannelSplitterNode(this, { numberOfOutputs: n >>> 0 })); }
+  createChannelMerger(n = 6) { return make('createChannelMerger', () => new ChannelMergerNode(this, { numberOfInputs: n >>> 0 })); }
   createScriptProcessor(size = 0, inCh = 2, outCh = 2) {
     size = size >>> 0; inCh = inCh >>> 0; outCh = outCh >>> 0;
     const what = "Failed to execute 'createScriptProcessor' on 'BaseAudioContext': ";
@@ -13770,18 +14533,48 @@ const setState = (ctx, state) => {
 const checkClosed = (ctx, what) => {
   if (stateOf(ctx) === 'closed') throw domErr('InvalidStateError', `Cannot ${what} a closed AudioContext.`);
 };
+class AudioSinkInfo {
+  constructor() { illegal(); }
+  get type() { return this[KEY]; }
+}
+// A device id or an `AudioSinkInfo`.
+const sinkOption = (v, what) => {
+  if (v === null || typeof v !== 'object') return String(v);
+  if (String(v.type) !== 'none') throw new TypeError(what + (v.type === undefined ? "Failed to read the 'type' property from 'AudioSinkOptions': Required member is undefined." : `Failed to read the 'type' property from 'AudioSinkOptions': The provided value '${v.type}' is not a valid enum value of type AudioSinkType.`));
+  const info = Object.create(AudioSinkInfo.prototype);
+  Object.defineProperty(info, KEY, { value: 'none' });
+  return info;
+};
+const setSink = (ctx, sink) => {
+  const k = ctx[KEY];
+  k.sink = sink;
+  if (k.engine) A.setSilent(k.engine, sink !== '');
+};
 class AudioContext extends BaseAudioContext {
   constructor(opts) {
+    const [requested, sink] = during("Failed to construct 'AudioContext': ", () => {
+      const o = options(opts, 'AudioContextOptions');
+      if (o.latencyHint !== undefined && typeof o.latencyHint !== 'number') choice(o, 'latencyHint', '', ['balanced', 'interactive', 'playback'], 'AudioContextLatencyCategory');
+      const rate = o.sampleRate === undefined ? 0 : +o.sampleRate;
+      if (!isFinite(rate)) throw member('sampleRate', 'The provided float value is non-finite.');
+      let sink = '';
+      if (o.sinkId !== undefined) sink = sinkOption(o.sinkId, `${within}Failed to read the 'sinkId' property from 'AudioContextOptions': `);
+      return [rate, sink];
+    });
     const o = opts || {};
-    const requested = o.sampleRate === undefined ? 0 : +o.sampleRate;
     if (o.sampleRate !== undefined && !(requested >= 3000 && requested <= 768000)) throw domErr('NotSupportedError', `Failed to construct 'AudioContext': The hardware sample rate provided (${o.sampleRate}) is outside the range [3000, 768000].`);
     const active = LIVE ? A.activated() : true;
     super(NODE, { rate: requested || RATE, offline: false, running: active });
+    this[KEY].sink = '';
+    if (sink !== '') {
+      setSink(this, sink);
+      if (typeof sink === 'string') setTimeout(() => dispatch(this, new Event('error')), 0);
+    }
     if (stateOf(this) === 'suspended') watchActivation(this);
   }
-  get baseLatency() { return 0.01; }
-  get outputLatency() { return 0.02; }
-  get sinkId() { return ''; }
+  get baseLatency() { return LIVE ? A.baseLatency() : 0.01; }
+  get outputLatency() { const k = this[KEY]; return k.engine ? A.outputLatency(k.engine) : 0; }
+  get sinkId() { return this[KEY].sink; }
   getOutputTimestamp() { return { contextTime: this.currentTime, performanceTime: N.now() }; }
   resume() {
     try { checkClosed(this, 'resume'); } catch (e) { return Promise.reject(e); }
@@ -13800,9 +14593,21 @@ class AudioContext extends BaseAudioContext {
     setState(this, 'closed');
     return Promise.resolve();
   }
-  setSinkId() { return Promise.resolve(); }
+  // The default device, or none.
+  setSinkId(id) {
+    const what = "Failed to execute 'setSinkId' on 'AudioContext': ", k = this[KEY];
+    try {
+      id = sinkOption(id, what);
+      if (stateOf(this) === 'closed') throw domErr('InvalidStateError', 'Cannot proceed setSinkId on a closed AudioContext.');
+      if (typeof id === 'string' && id) throw domErr('NotFoundError', `AudioContext.setSinkId(): failed: the device ${id} is not found.`);
+    } catch (e) { return Promise.reject(e); }
+    if (typeof id === typeof k.sink) return Promise.resolve();
+    setSink(this, id);
+    return new Promise(resolve => setTimeout(() => { resolve(); dispatch(this, new Event('sinkchange')); }, 0));
+  }
   createMediaElementSource(el) {
-    if (el && el[NODE]) throw domErr('InvalidStateError', "Failed to execute 'createMediaElementSource' on 'AudioContext': HTMLMediaElement already connected previously to a different MediaElementSourceNode.");
+    if (!(el instanceof G.HTMLMediaElement)) throw new TypeError("Failed to execute 'createMediaElementSource' on 'AudioContext': parameter 1 is not of type 'HTMLMediaElement'.");
+    if (el[NODE]) throw domErr('InvalidStateError', "Failed to execute 'createMediaElementSource' on 'AudioContext': HTMLMediaElement already connected previously to a different MediaElementSourceNode.");
     const node = new MediaElementAudioSourceNode(this, { mediaElement: el });
     // The element keeps its node.
     if (el) Object.defineProperty(el, NODE, { value: node });
@@ -13817,6 +14622,7 @@ class AudioContext extends BaseAudioContext {
   }
   createMediaStreamDestination() { return new MediaStreamAudioDestinationNode(this); }
 }
+handlers(AudioContext, 'error', 'sinkchange');
 const attachMediaElement = (node, el) => {
   const k = node[KEY], e = engineOf(k.ctx);
   if (!e) return;
@@ -13827,10 +14633,19 @@ const attachMediaElement = (node, el) => {
 };
 class OfflineAudioContext extends BaseAudioContext {
   constructor(a, b, c) {
-    const o = typeof a === 'object' && a !== null ? a : { numberOfChannels: a, length: b, sampleRate: c };
-    const length = o.length >>> 0;
-    const channels = (o.numberOfChannels ?? 1) >>> 0;
-    super(NODE, { rate: +o.sampleRate, offline: true, length, channels });
+    const what = "Failed to construct 'OfflineAudioContext': ", n = arguments.length;
+    if (n === 2) throw new TypeError(what + 'Overload resolution failed.');
+    const [channels, length, rate] = during(what, () => {
+      if (n > 2) return [a >>> 0, b >>> 0, number(c, what, 'float')];
+      const o = options(a, 'OfflineAudioContextOptions'), length = required(o, 'length') >>> 0, rate = +required(o, 'sampleRate');
+      if (!isFinite(rate)) throw member('sampleRate', 'The provided float value is non-finite.');
+      return [(o.numberOfChannels ?? 1) >>> 0, length, rate];
+    });
+    const no = message => domErr('NotSupportedError', what + message);
+    if (channels < 1 || channels > 32) throw no(`The number of channels provided (${channels}) is outside the range [1, 32].`);
+    if (length < 1) throw no(`The number of frames provided (${length}) is less than the minimum bound (1).`);
+    if (rate < 3000 || rate > 768000) throw no(`The sampleRate provided (${rate}) is outside the range [3000, 768000].`);
+    super(NODE, { rate, offline: true, length, channels });
     const k = this[KEY];
     k.length = length;
     k.channels = channels;
@@ -13918,10 +14733,10 @@ class OfflineAudioContext extends BaseAudioContext {
   }
 }
 handlers(OfflineAudioContext, 'complete');
-for (const [C, tag] of [[AudioParam, 'AudioParam'], [AudioNode, 'AudioNode'], [AudioScheduledSourceNode, 'AudioScheduledSourceNode'], [AudioDestinationNode, 'AudioDestinationNode'], [AudioListener, 'AudioListener'], [PeriodicWave, 'PeriodicWave'], [AudioBuffer, 'AudioBuffer'], [BaseAudioContext, 'BaseAudioContext'], [AudioContext, 'AudioContext'], [OfflineAudioContext, 'OfflineAudioContext'], [Worklet, 'Worklet'], [AudioWorklet, 'AudioWorklet'], [AudioParamMap, 'AudioParamMap'], [AudioWorkletNode, 'AudioWorkletNode']]) {
+for (const [C, tag] of [[AudioParam, 'AudioParam'], [AudioNode, 'AudioNode'], [AudioScheduledSourceNode, 'AudioScheduledSourceNode'], [AudioDestinationNode, 'AudioDestinationNode'], [AudioListener, 'AudioListener'], [PeriodicWave, 'PeriodicWave'], [AudioBuffer, 'AudioBuffer'], [BaseAudioContext, 'BaseAudioContext'], [AudioContext, 'AudioContext'], [AudioSinkInfo, 'AudioSinkInfo'], [OfflineAudioContext, 'OfflineAudioContext'], [Worklet, 'Worklet'], [AudioWorklet, 'AudioWorklet'], [AudioParamMap, 'AudioParamMap'], [AudioWorkletNode, 'AudioWorkletNode']]) {
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 }
-({ AudioParam, AudioNode, AudioScheduledSourceNode, AudioDestinationNode, AudioListener, PeriodicWave, AudioBuffer, BaseAudioContext, AudioContext, webkitAudioContext: AudioContext, OfflineAudioContext, webkitOfflineAudioContext: OfflineAudioContext,
+({ AudioParam, AudioNode, AudioScheduledSourceNode, AudioDestinationNode, AudioListener, PeriodicWave, AudioBuffer, BaseAudioContext, AudioContext, AudioSinkInfo, OfflineAudioContext,
   GainNode, OscillatorNode, AudioBufferSourceNode, ConstantSourceNode, AnalyserNode, BiquadFilterNode, IIRFilterNode, DelayNode, DynamicsCompressorNode, StereoPannerNode, PannerNode, ConvolverNode, WaveShaperNode, ChannelSplitterNode, ChannelMergerNode, MediaElementAudioSourceNode, MediaStreamAudioSourceNode, MediaStreamAudioDestinationNode, ScriptProcessorNode, AudioWorkletNode,
   AudioProcessingEvent, OfflineAudioCompletionEvent, Worklet, AudioWorklet, AudioParamMap });
 }
@@ -14081,7 +14896,7 @@ I.initWorklet = internals => {
 //# chunk util
 'use strict';
 {
-const { I } = this;
+const { I, N } = this;
 // Chrome's `length` of platform functions with optional arguments
 // ("name:length …" for the own methods of `o`).
 I.fixLengths = (o, spec) => {
@@ -14097,127 +14912,170 @@ I.nameAccessors = o => {
     for (const [f, p] of [[d.get, 'get '], [d.set, 'set ']]) if (f && (f.name === '' || f.name === p.trim())) Object.defineProperty(f, 'name', { value: p + k });
   }
 };
-// Chrome's `length` of platform functions that Lumen's signatures do not
-// give ("path:length", the path from a global; `window.` for the window's
-// own functions), applied once the global is materialized (`fixShapes`
-// runs after every chunk load).
-const SHAPES = [
-  'AbortController.prototype.abort:0 AbortSignal.abort:0 AnalyserNode:1 Animation:0 Animation.prototype.updatePlaybackRate:1',
-  'AnimationEffect.prototype.updateTiming:0 Audio:0 AudioBufferSourceNode:1 AudioContext:0 AudioContext.prototype.setSinkId:1 AudioNode:0',
-  'AudioNode.prototype.disconnect:0 AudioParam:0 BaseAudioContext:0 BaseAudioContext.prototype.createPeriodicWave:2',
-  'BaseAudioContext.prototype.decodeAudioData:1 BeforeUnloadEvent:0 BiquadFilterNode:1 CSS.supports:1',
-  'CSSStyleDeclaration.prototype.setProperty:2 CSSStyleSheet:0 CSSStyleSheet.prototype.addRule:0 CSSStyleSheet.prototype.insertRule:1',
-  'CSSStyleSheet.prototype.removeRule:0 Cache.prototype.delete:1 Cache.prototype.keys:0 Cache.prototype.match:1 Cache.prototype.matchAll:0',
-  'CacheStorage.prototype.match:1 ChannelMergerNode:1 ChannelSplitterNode:1 Comment:0 ConstantSourceNode:1 ConvolverNode:1',
-  'CustomElementRegistry.prototype.define:2 CustomEvent.prototype.initCustomEvent:1 DOMMatrixReadOnly:0 DOMMatrixReadOnly.fromMatrix:0',
-  'DOMMatrixReadOnly.prototype.multiply:0 DOMMatrixReadOnly.prototype.transformPoint:0 DOMPointReadOnly.fromPoint:0',
-  'DOMPointReadOnly.prototype.matrixTransform:0 DOMQuad:0 DOMQuad.fromQuad:0 DOMQuad.fromRect:0 DOMRectReadOnly.fromRect:0',
-  'DOMTokenList.prototype.forEach:1 DOMTokenList.prototype.toggle:1 DataTransfer.prototype.clearData:0 DataTransfer.prototype.setDragImage:3',
-  'DelayNode:1 DynamicsCompressorNode:1 ElementInternals.prototype.setFormValue:1 ElementInternals.prototype.setValidity:1 EventSource:1',
-  'FontFace:2 FormData:0 FormData.prototype.append:2 FormData.prototype.forEach:1 FormData.prototype.set:2 FormDataEvent:2 GainNode:1',
-  'GamepadEvent:1 GamepadHapticActuator.prototype.playEffect:2 HTMLDialogElement.prototype.close:0 HTMLDialogElement.prototype.requestClose:0',
-  'HTMLSlotElement.prototype.assignedElements:0 HTMLSlotElement.prototype.assignedNodes:0 Headers:0 Headers.prototype.forEach:1',
-  'IDBCursor.prototype.continue:0 IDBFactory.prototype.open:1 IDBIndex.prototype.count:0 IDBIndex.prototype.getAll:0',
-  'IDBIndex.prototype.getAllKeys:0 IDBIndex.prototype.openCursor:0 IDBIndex.prototype.openKeyCursor:0 IDBKeyRange.bound:2',
-  'IDBKeyRange.lowerBound:1 IDBKeyRange.upperBound:1 IDBObjectStore.prototype.add:1 IDBObjectStore.prototype.count:0',
-  'IDBObjectStore.prototype.getAll:0 IDBObjectStore.prototype.getAllKeys:0 IDBObjectStore.prototype.openCursor:0',
-  'IDBObjectStore.prototype.openKeyCursor:0 IDBObjectStore.prototype.put:1 Image:0 ImageData:2 KeyframeEffect:1 MediaList:0',
-  'MediaSource.prototype.endOfStream:0 MediaStream:0 MediaStreamTrack:0 MediaStreamAudioDestinationNode:1 MediaStreamAudioSourceNode:2 MimeTypeArray.prototype.item:1 MimeTypeArray.prototype.namedItem:1',
-  'NodeList.prototype.forEach:1 Notification:1 Notification.requestPermission:0 OfflineAudioContext:1 OfflineAudioContext.prototype.suspend:1',
-  'OffscreenCanvas.prototype.convertToBlob:0 OffscreenCanvas.prototype.getContext:1 Option:0 OscillatorNode:1 PannerNode:1 Path2D:0',
-  'Path2D.prototype.addPath:1 Path2D.prototype.arc:5 Path2D.prototype.ellipse:7 Path2D.prototype.roundRect:4 PerformanceEntry:0',
-  'PerformanceMark:1 PerformanceNavigationTiming:0 PerformanceObserver.prototype.observe:0 PerformanceObserverEntryList:0',
-  'PerformanceObserverEntryList.prototype.getEntriesByName:1 PerformancePaintTiming:0 PerformanceResourceTiming:0 PeriodicWave:1',
-  'Plugin.prototype.item:1 Plugin.prototype.namedItem:1 PluginArray.prototype.item:1 PluginArray.prototype.namedItem:1 PromiseRejectionEvent:2 ReadableByteStreamController:0',
-  'ReadableByteStreamController.prototype.error:0 ReadableStream.prototype.cancel:0 ReadableStream.prototype.getReader:0',
-  'ReadableStreamBYOBReader.prototype.cancel:0 ReadableStreamBYOBRequest:0 ReadableStreamDefaultController:0',
-  'ReadableStreamDefaultController.prototype.enqueue:0 ReadableStreamDefaultController.prototype.error:0',
-  'ReadableStreamDefaultReader.prototype.cancel:0 SVGLength.prototype.convertToSpecifiedUnits:1 SVGLength.prototype.newValueSpecifiedUnits:2',
-  'SVGMatrix.prototype.scale:1 SVGSVGElement.prototype.checkEnclosure:2 SVGSVGElement.prototype.checkIntersection:2',
-  'SVGSVGElement.prototype.setCurrentTime:1 SVGTextContentElement.prototype.getEndPositionOfChar:1',
-  'SVGTextContentElement.prototype.getExtentOfChar:1 SVGTextContentElement.prototype.getRotationOfChar:1',
-  'SVGTextContentElement.prototype.getStartPositionOfChar:1 SVGTextContentElement.prototype.getSubStringLength:2',
-  'SVGTextContentElement.prototype.selectSubString:2 Scheduler.prototype.postTask:1 ScriptProcessorNode:0',
-  'ServiceWorkerContainer.prototype.getRegistration:0 ServiceWorkerContainer.prototype.register:1 SharedWorker:1 SourceBuffer:0',
-  'StereoPannerNode:1 SubtleCrypto.prototype.deriveBits:2 TaskController:0 Text:0 TextDecoder.prototype.decode:0',
-  'TransformStreamDefaultController:0 TransformStreamDefaultController.prototype.enqueue:0 TransformStreamDefaultController.prototype.error:0',
-  'URL.canParse:1 URL.parse:1 URLSearchParams.prototype.delete:1 URLSearchParams.prototype.forEach:1 URLSearchParams.prototype.has:1',
-  'WaveShaperNode:1 WebSocket:1 WebSocket.prototype.close:0 Worker:1 WritableStream.prototype.abort:0 WritableStreamDefaultController:0',
-  'WritableStreamDefaultController.prototype.error:0 WritableStreamDefaultWriter.prototype.abort:0',
-  'WritableStreamDefaultWriter.prototype.write:0 window.createImageBitmap:1',
-  'AudioParamMap.prototype.forEach:1 AudioProcessingEvent:2 AudioWorkletNode:2 CSSImageValue:0 CSSMathValue:0 CSSMatrixComponent:1',
-  'CSSNumericArray.prototype.forEach:1 CSSNumericArray:0 CSSNumericValue:0 CSSRotate:1 CSSScale:2 CSSStyleValue:0 CSSTransformComponent:0',
-  'CSSTransformValue.prototype.forEach:1 CSSTranslate:2 CSSUnparsedValue.prototype.forEach:1 Clipboard.prototype.write:1 ClipboardItem:1',
-  'CloseWatcher:0 CompositionEvent.prototype.initCompositionEvent:1 CookieChangeEvent:1 CookieStore.prototype.get:0',
-  'CookieStore.prototype.getAll:0 CookieStore.prototype.set:1 CredentialsContainer.prototype.store:1 CustomStateSet.prototype.forEach:1',
-  'DOMImplementation.prototype.createDocument:2 DOMImplementation.prototype.createHTMLDocument:0 DOMMatrix.fromMatrix:0',
-  'DOMMatrix.prototype.preMultiplySelf:0 DOMMatrixReadOnly.prototype.scaleNonUniform:0 DataTransferItemList.prototype.add:1',
-  'DeviceMotionEvent:1 DeviceOrientationEvent:1 Document.prototype.createElement:1 Element.prototype.checkVisibility:0',
-  'Element.prototype.getAnimations:0 EventCounts.prototype.forEach:1 EventTarget.prototype.when:1 FontFaceSet.prototype.check:1',
-  'FontFaceSet.prototype.forEach:1 FontFaceSet.prototype.load:1 Geolocation.prototype.getCurrentPosition:1',
-  'Geolocation.prototype.watchPosition:1 HTMLAllCollection.prototype.item:0 HTMLElement.prototype.focus:0',
-  'HTMLElement.prototype.showPopover:0 HTMLFormElement.prototype.requestSubmit:0 HTMLInputElement.prototype.setRangeText:1',
-  'HTMLInputElement.prototype.setSelectionRange:2 HTMLOptionsCollection.prototype.add:1 HTMLSelectElement.prototype.add:1',
-  'HTMLSelectElement.prototype.remove:0 HTMLTextAreaElement.prototype.setRangeText:1 HTMLTextAreaElement.prototype.setSelectionRange:2',
-  'Highlight.prototype.forEach:1 HighlightRegistry.prototype.forEach:1 History.prototype.go:0 History.prototype.pushState:2',
-  'History.prototype.replaceState:2 InputDeviceCapabilities:0 KeyboardEvent.prototype.initKeyboardEvent:1 LockManager.prototype.request:2',
-  'MathMLElement.prototype.focus:0 MediaMetadata:0 MediaSession.prototype.setCameraActive:1 MediaSession.prototype.setMicrophoneActive:1',
-  'MessageEvent.prototype.initMessageEvent:1 MouseEvent.prototype.initMouseEvent:1 NavigationPrecommitController.prototype.redirect:1',
-  'Observable.prototype.every:1 Observable.prototype.find:1 Observable.prototype.first:0 Observable.prototype.forEach:1',
-  'Observable.prototype.last:0 Observable.prototype.some:1 Observable.prototype.toArray:0 OfflineAudioCompletionEvent:2',
-  'Performance.prototype.clearMarks:0 Performance.prototype.clearMeasures:0 Performance.prototype.getEntriesByName:1',
-  'Performance.prototype.mark:1 Performance.prototype.measure:1 RTCIceCandidate:0 RTCSessionDescription:0',
-  'RTCStatsReport.prototype.forEach:1 ReadableStream.prototype.Symbol(Symbol.asyncIterator):0 ReportingObserver:1',
-  'SVGElement.prototype.focus:0 SVGGeometryElement.prototype.isPointInFill:0 SVGGeometryElement.prototype.isPointInStroke:0',
-  'SVGSVGElement.prototype.suspendRedraw:1 SVGSVGElement.prototype.unsuspendRedraw:1 SVGTextContentElement.prototype.getCharNumAtPosition:0',
-  'ScreenOrientation.prototype.lock:1 Selection.prototype.modify:0 SpeechSynthesisErrorEvent:2 SpeechSynthesisEvent:2',
-  'SpeechSynthesisUtterance:0 StorageEvent.prototype.initStorageEvent:1 StylePropertyMap:0 StylePropertyMapReadOnly.prototype.forEach:1',
-  'StylePropertyMapReadOnly:0 TaskPriorityChangeEvent:2 TextEvent.prototype.initTextEvent:1 TextEvent:0 TextTrack:0 TextTrackList:0',
-  'UIEvent.prototype.initUIEvent:1 ViewTransitionTypeSet.prototype.forEach:1 WebGL2RenderingContext.prototype.bufferData:3',
-  'WebGL2RenderingContext.prototype.bufferSubData:3 WebGL2RenderingContext.prototype.clearBufferfv:3',
-  'WebGL2RenderingContext.prototype.clearBufferiv:3 WebGL2RenderingContext.prototype.clearBufferuiv:3',
-  'WebGL2RenderingContext.prototype.clientWaitSync:3 WebGL2RenderingContext.prototype.compressedTexImage2D:7',
-  'WebGL2RenderingContext.prototype.compressedTexImage3D:8 WebGL2RenderingContext.prototype.compressedTexSubImage2D:8',
-  'WebGL2RenderingContext.prototype.compressedTexSubImage3D:10 WebGL2RenderingContext.prototype.getBufferSubData:3',
-  'WebGL2RenderingContext.prototype.invalidateFramebuffer:2 WebGL2RenderingContext.prototype.invalidateSubFramebuffer:6',
-  'WebGL2RenderingContext.prototype.readPixels:7 WebGL2RenderingContext.prototype.texImage2D:6',
-  'WebGL2RenderingContext.prototype.texImage3D:10 WebGL2RenderingContext.prototype.texSubImage2D:7',
-  'WebGL2RenderingContext.prototype.texSubImage3D:11 WebGL2RenderingContext.prototype.uniform1fv:2',
-  'WebGL2RenderingContext.prototype.uniform1iv:2 WebGL2RenderingContext.prototype.uniform1uiv:2',
-  'WebGL2RenderingContext.prototype.uniform2fv:2 WebGL2RenderingContext.prototype.uniform2iv:2',
-  'WebGL2RenderingContext.prototype.uniform2uiv:2 WebGL2RenderingContext.prototype.uniform3fv:2',
-  'WebGL2RenderingContext.prototype.uniform3iv:2 WebGL2RenderingContext.prototype.uniform3uiv:2',
-  'WebGL2RenderingContext.prototype.uniform4fv:2 WebGL2RenderingContext.prototype.uniform4iv:2',
-  'WebGL2RenderingContext.prototype.uniform4uiv:2 WebGL2RenderingContext.prototype.uniformMatrix2fv:3',
-  'WebGL2RenderingContext.prototype.uniformMatrix2x3fv:3 WebGL2RenderingContext.prototype.uniformMatrix2x4fv:3',
-  'WebGL2RenderingContext.prototype.uniformMatrix3fv:3 WebGL2RenderingContext.prototype.uniformMatrix3x2fv:3',
-  'WebGL2RenderingContext.prototype.uniformMatrix3x4fv:3 WebGL2RenderingContext.prototype.uniformMatrix4fv:3',
-  'WebGL2RenderingContext.prototype.uniformMatrix4x2fv:3 WebGL2RenderingContext.prototype.uniformMatrix4x3fv:3',
-  'WebGL2RenderingContext.prototype.waitSync:3 WebGLRenderingContext.prototype.bufferData:3 WebGLRenderingContext.prototype.bufferSubData:3',
-  'WebGLRenderingContext.prototype.compressedTexImage2D:7 WebGLRenderingContext.prototype.compressedTexSubImage2D:8',
-  'WebGLRenderingContext.prototype.readPixels:7 WebGLRenderingContext.prototype.texImage2D:6',
-  'WebGLRenderingContext.prototype.texSubImage2D:7 WebGLRenderingContext.prototype.uniform1fv:2',
-  'WebGLRenderingContext.prototype.uniform1iv:2 WebGLRenderingContext.prototype.uniform2fv:2 WebGLRenderingContext.prototype.uniform2iv:2',
-  'WebGLRenderingContext.prototype.uniform3fv:2 WebGLRenderingContext.prototype.uniform3iv:2 WebGLRenderingContext.prototype.uniform4fv:2',
-  'WebGLRenderingContext.prototype.uniform4iv:2 WebGLRenderingContext.prototype.uniformMatrix2fv:3',
-  'WebGLRenderingContext.prototype.uniformMatrix3fv:3 WebGLRenderingContext.prototype.uniformMatrix4fv:3 WebKitCSSMatrix.fromMatrix:0',
-  'WebKitCSSMatrix.prototype.preMultiplySelf:0 structuredClone:1',
-].join(' ').split(' ');
-let shapes = SHAPES;
-I.fixShapes = () => {
-  shapes = shapes.filter(e => {
-    const [path, n] = e.split(':');
-    const keys = path.split('.');
-    let o = globalThis;
-    if (keys[0] === 'window') keys.shift();
-    for (const k of keys) {
-      const d = o && Object.getOwnPropertyDescriptor(o, k);
-      if (!d || !('value' in d)) return true;
-      o = d.value;
-    }
-    if (typeof o === 'function') Object.defineProperty(o, 'length', { value: +n });
-    return false;
-  });
+// Chrome's `length` of platform functions that Lumen's signatures do not give
+// ("path:length", the path from an export of a chunk). The engine refuses
+// script's calls with fewer arguments (`JS_FixInterface`).
+const SHAPES = ` AbortController.prototype.abort:0 AbortSignal.abort:0 AnalyserNode:1 Animation.prototype.updatePlaybackRate:1 Animation:0
+AnimationEffect.prototype.updateTiming:0 Audio:0 AudioBufferSourceNode:1 AudioContext.prototype.setSinkId:1 AudioContext:0
+AudioNode.prototype.disconnect:0 AudioNode:0 AudioParam:0 AudioParamMap.prototype.forEach:1 AudioProcessingEvent:2 AudioWorkletNode:2
+BaseAudioContext.prototype.createPeriodicWave:2 BaseAudioContext.prototype.decodeAudioData:1 BaseAudioContext:0 BeforeUnloadEvent:0
+BiquadFilterNode:1 CSS.supports:1 CSSImageValue:0 CSSMathValue:0 CSSMatrixComponent:1 CSSNumericArray.prototype.forEach:1 CSSNumericArray:0
+CSSNumericValue:0 CSSRotate:1 CSSScale:2 CSSStyleDeclaration.prototype.setProperty:2 CSSStyleSheet.prototype.addRule:0
+CSSStyleSheet.prototype.insertRule:1 CSSStyleSheet.prototype.removeRule:0 CSSStyleSheet:0 CSSStyleValue:0 CSSTransformComponent:0
+CSSTransformValue.prototype.forEach:1 CSSTranslate:2 CSSUnparsedValue.prototype.forEach:1 Cache.prototype.delete:1 Cache.prototype.keys:0
+Cache.prototype.match:1 Cache.prototype.matchAll:0 CacheStorage.prototype.match:1 ChannelMergerNode:1 ChannelSplitterNode:1
+Clipboard.prototype.write:1 ClipboardItem:1 CloseWatcher:0 CompositionEvent.prototype.initCompositionEvent:1 ConstantSourceNode:1
+ConvolverNode:1 CookieChangeEvent:1 CookieStore.prototype.get:0 CookieStore.prototype.getAll:0 CookieStore.prototype.set:1
+CredentialsContainer.prototype.store:1 CustomElementRegistry.prototype.define:2 CustomStateSet.prototype.forEach:1
+DOMImplementation.prototype.createDocument:2 DOMImplementation.prototype.createHTMLDocument:0 DOMMatrix.fromMatrix:0
+DOMMatrix.prototype.preMultiplySelf:0 DOMMatrixReadOnly.fromMatrix:0 DOMMatrixReadOnly.prototype.multiply:0
+DOMMatrixReadOnly.prototype.scaleNonUniform:0 DOMMatrixReadOnly.prototype.transformPoint:0 DOMMatrixReadOnly:0 DOMPointReadOnly.fromPoint:0
+DOMPointReadOnly.prototype.matrixTransform:0 DOMQuad.fromQuad:0 DOMQuad.fromRect:0 DOMQuad:0 DOMRectReadOnly.fromRect:0
+DOMTokenList.prototype.forEach:1 DOMTokenList.prototype.toggle:1 DataTransfer.prototype.clearData:0 DataTransfer.prototype.setDragImage:3
+DataTransferItemList.prototype.add:1 DelayNode:1 DeviceMotionEvent:1 DeviceOrientationEvent:1 DynamicsCompressorNode:1
+ElementInternals.prototype.setFormValue:1 ElementInternals.prototype.setValidity:1 EventCounts.prototype.forEach:1 EventSource:1 FontFace:2
+FontFaceSet.prototype.check:1 FontFaceSet.prototype.forEach:1 FontFaceSet.prototype.load:1 FormData.prototype.append:2
+FormData.prototype.forEach:1 FormData.prototype.set:2 FormData:0 FormDataEvent:2 GainNode:1 GamepadEvent:1
+GamepadHapticActuator.prototype.playEffect:2 Geolocation.prototype.getCurrentPosition:1 Geolocation.prototype.watchPosition:1
+HTMLAllCollection.prototype.item:0 HTMLDialogElement.prototype.close:0 HTMLDialogElement.prototype.requestClose:0
+HTMLFormElement.prototype.requestSubmit:0 HTMLInputElement.prototype.setRangeText:1 HTMLInputElement.prototype.setSelectionRange:2
+HTMLOptionsCollection.prototype.add:1 HTMLSelectElement.prototype.add:1 HTMLSelectElement.prototype.remove:0
+HTMLSlotElement.prototype.assignedElements:0 HTMLSlotElement.prototype.assignedNodes:0 HTMLTextAreaElement.prototype.setRangeText:1
+HTMLTextAreaElement.prototype.setSelectionRange:2 Headers.prototype.forEach:1 Headers:0 Highlight.prototype.forEach:1
+HighlightRegistry.prototype.forEach:1 History.prototype.go:0 History.prototype.pushState:2 History.prototype.replaceState:2
+IDBCursor.prototype.continue:0 IDBFactory.prototype.open:1 IDBIndex.prototype.count:0 IDBIndex.prototype.getAll:0
+IDBIndex.prototype.getAllKeys:0 IDBIndex.prototype.openCursor:0 IDBIndex.prototype.openKeyCursor:0 IDBKeyRange.bound:2
+IDBKeyRange.lowerBound:1 IDBKeyRange.upperBound:1 IDBObjectStore.prototype.add:1 IDBObjectStore.prototype.count:0
+IDBObjectStore.prototype.getAll:0 IDBObjectStore.prototype.getAllKeys:0 IDBObjectStore.prototype.openCursor:0
+IDBObjectStore.prototype.openKeyCursor:0 IDBObjectStore.prototype.put:1 Image:0 ImageData:2 InputDeviceCapabilities:0 KeyframeEffect:1
+LockManager.prototype.request:2 MediaList:0 MediaMetadata:0 MediaSession.prototype.setCameraActive:1
+MediaSession.prototype.setMicrophoneActive:1 MediaSource.prototype.endOfStream:0 MediaStream:0 MediaStreamAudioDestinationNode:1
+MediaStreamAudioSourceNode:2 MediaStreamTrack:0 MessageEvent.prototype.initMessageEvent:1 MimeTypeArray.prototype.item:1
+MimeTypeArray.prototype.namedItem:1 NavigationPrecommitController.prototype.redirect:1 Notification.requestPermission:0 Notification:1
+Observable.prototype.every:1 Observable.prototype.find:1 Observable.prototype.first:0 Observable.prototype.forEach:1
+Observable.prototype.last:0 Observable.prototype.some:1 Observable.prototype.toArray:0 OfflineAudioCompletionEvent:2
+OfflineAudioContext.prototype.suspend:1 OfflineAudioContext:1 OffscreenCanvas.prototype.convertToBlob:0
+OffscreenCanvas.prototype.getContext:1 Option:0 OscillatorNode:1 PannerNode:1 Path2D.prototype.addPath:1 Path2D.prototype.arc:5
+Path2D.prototype.ellipse:7 Path2D.prototype.roundRect:4 Path2D:0 Performance.prototype.clearMarks:0 Performance.prototype.clearMeasures:0
+Performance.prototype.getEntriesByName:1 Performance.prototype.mark:1 Performance.prototype.measure:1 PerformanceEntry:0 PerformanceMark:1
+PerformanceNavigationTiming:0 PerformanceObserver.prototype.observe:0 PerformanceObserverEntryList.prototype.getEntriesByName:1
+PerformanceObserverEntryList:0 PerformancePaintTiming:0 PerformanceResourceTiming:0 PeriodicWave:1 PluginArray.prototype.item:1
+PluginArray.prototype.namedItem:1 PromiseRejectionEvent:2 RTCIceCandidate:0 RTCSessionDescription:0 RTCStatsReport.prototype.forEach:1
+ReadableByteStreamController.prototype.error:0 ReadableByteStreamController:0 ReadableStream.prototype.cancel:0
+ReadableStream.prototype.getReader:0 ReadableStreamBYOBReader.prototype.cancel:0 ReadableStreamBYOBRequest:0
+ReadableStreamDefaultController.prototype.enqueue:0 ReadableStreamDefaultController.prototype.error:0 ReadableStreamDefaultController:0
+ReadableStreamDefaultReader.prototype.cancel:0 ReportingObserver:1 SVGGeometryElement.prototype.isPointInFill:0
+SVGGeometryElement.prototype.isPointInStroke:0 SVGLength.prototype.convertToSpecifiedUnits:1 SVGLength.prototype.newValueSpecifiedUnits:2
+SVGMatrix.prototype.scale:1 SVGSVGElement.prototype.checkEnclosure:2 SVGSVGElement.prototype.checkIntersection:2
+SVGSVGElement.prototype.setCurrentTime:1 SVGSVGElement.prototype.suspendRedraw:1 SVGSVGElement.prototype.unsuspendRedraw:1
+SVGTextContentElement.prototype.getCharNumAtPosition:0 SVGTextContentElement.prototype.getEndPositionOfChar:1
+SVGTextContentElement.prototype.getExtentOfChar:1 SVGTextContentElement.prototype.getRotationOfChar:1
+SVGTextContentElement.prototype.getStartPositionOfChar:1 SVGTextContentElement.prototype.getSubStringLength:2
+SVGTextContentElement.prototype.selectSubString:2 Scheduler.prototype.postTask:1 ScreenOrientation.prototype.lock:1 ScriptProcessorNode:0
+Selection.prototype.modify:0 ServiceWorkerContainer.prototype.getRegistration:0 ServiceWorkerContainer.prototype.register:1 SharedWorker:1
+SourceBuffer:0 SpeechSynthesisErrorEvent:2 SpeechSynthesisEvent:2 SpeechSynthesisUtterance:0 StereoPannerNode:1
+StorageEvent.prototype.initStorageEvent:1 StylePropertyMap:0 StylePropertyMapReadOnly.prototype.forEach:1 StylePropertyMapReadOnly:0
+SubtleCrypto.prototype.deriveBits:2 TaskController:0 TaskPriorityChangeEvent:2 TextDecoder.prototype.decode:0
+TextEvent.prototype.initTextEvent:1 TextEvent:0 TextTrack:0 TextTrackList:0 TransformStreamDefaultController.prototype.enqueue:0
+TransformStreamDefaultController.prototype.error:0 TransformStreamDefaultController:0 URL.canParse:1 URL.parse:1
+URLSearchParams.prototype.delete:1 URLSearchParams.prototype.forEach:1 URLSearchParams.prototype.has:1
+ViewTransitionTypeSet.prototype.forEach:1 WaveShaperNode:1 WebGL2RenderingContext.prototype.bufferData:3
+WebGL2RenderingContext.prototype.bufferSubData:3 WebGL2RenderingContext.prototype.clearBufferfv:3
+WebGL2RenderingContext.prototype.clearBufferiv:3 WebGL2RenderingContext.prototype.clearBufferuiv:3
+WebGL2RenderingContext.prototype.clientWaitSync:3 WebGL2RenderingContext.prototype.compressedTexImage2D:7
+WebGL2RenderingContext.prototype.compressedTexImage3D:8 WebGL2RenderingContext.prototype.compressedTexSubImage2D:8
+WebGL2RenderingContext.prototype.compressedTexSubImage3D:10 WebGL2RenderingContext.prototype.getBufferSubData:3
+WebGL2RenderingContext.prototype.invalidateFramebuffer:2 WebGL2RenderingContext.prototype.invalidateSubFramebuffer:6
+WebGL2RenderingContext.prototype.readPixels:7 WebGL2RenderingContext.prototype.texImage2D:6 WebGL2RenderingContext.prototype.texImage3D:10
+WebGL2RenderingContext.prototype.texSubImage2D:7 WebGL2RenderingContext.prototype.texSubImage3D:11
+WebGL2RenderingContext.prototype.uniform1fv:2 WebGL2RenderingContext.prototype.uniform1iv:2 WebGL2RenderingContext.prototype.uniform1uiv:2
+WebGL2RenderingContext.prototype.uniform2fv:2 WebGL2RenderingContext.prototype.uniform2iv:2 WebGL2RenderingContext.prototype.uniform2uiv:2
+WebGL2RenderingContext.prototype.uniform3fv:2 WebGL2RenderingContext.prototype.uniform3iv:2 WebGL2RenderingContext.prototype.uniform3uiv:2
+WebGL2RenderingContext.prototype.uniform4fv:2 WebGL2RenderingContext.prototype.uniform4iv:2 WebGL2RenderingContext.prototype.uniform4uiv:2
+WebGL2RenderingContext.prototype.uniformMatrix2fv:3 WebGL2RenderingContext.prototype.uniformMatrix2x3fv:3
+WebGL2RenderingContext.prototype.uniformMatrix2x4fv:3 WebGL2RenderingContext.prototype.uniformMatrix3fv:3
+WebGL2RenderingContext.prototype.uniformMatrix3x2fv:3 WebGL2RenderingContext.prototype.uniformMatrix3x4fv:3
+WebGL2RenderingContext.prototype.uniformMatrix4fv:3 WebGL2RenderingContext.prototype.uniformMatrix4x2fv:3
+WebGL2RenderingContext.prototype.uniformMatrix4x3fv:3 WebGL2RenderingContext.prototype.waitSync:3
+WebGLRenderingContext.prototype.bufferData:3 WebGLRenderingContext.prototype.bufferSubData:3
+WebGLRenderingContext.prototype.compressedTexImage2D:7 WebGLRenderingContext.prototype.compressedTexSubImage2D:8
+WebGLRenderingContext.prototype.readPixels:7 WebGLRenderingContext.prototype.texImage2D:6 WebGLRenderingContext.prototype.texSubImage2D:7
+WebGLRenderingContext.prototype.uniform1fv:2 WebGLRenderingContext.prototype.uniform1iv:2 WebGLRenderingContext.prototype.uniform2fv:2
+WebGLRenderingContext.prototype.uniform2iv:2 WebGLRenderingContext.prototype.uniform3fv:2 WebGLRenderingContext.prototype.uniform3iv:2
+WebGLRenderingContext.prototype.uniform4fv:2 WebGLRenderingContext.prototype.uniform4iv:2 WebGLRenderingContext.prototype.uniformMatrix2fv:3
+WebGLRenderingContext.prototype.uniformMatrix3fv:3 WebGLRenderingContext.prototype.uniformMatrix4fv:3 WebKitCSSMatrix.fromMatrix:0
+WebKitCSSMatrix.prototype.preMultiplySelf:0 WebSocket.prototype.close:0 WebSocket:1 Worker:1 WritableStream.prototype.abort:0
+WritableStreamDefaultController.prototype.error:0 WritableStreamDefaultController:0 WritableStreamDefaultWriter.prototype.abort:0
+WritableStreamDefaultWriter.prototype.write:0 createImageBitmap:1 `.replaceAll('\n', ' ');
+// Operations and attributes that give a promise: the errors of their calls
+// reject it (async functions need no entry).
+const PROMISES = ` Image=decode WritableStreamDefaultWriter=closed,ready,abort,close,write WritableStream=abort,close WebGLRenderingContext=makeXRCompatible
+WebGL2RenderingContext=makeXRCompatible ViewTransition=finished,ready,updateCallbackDone ScreenOrientation=lock Scheduler=postTask,yield
+Response=arrayBuffer,blob,formData,json,text,bytes Request=arrayBuffer,blob,formData,json,text,bytes ReadableStreamDefaultReader=closed,cancel,read
+ReadableStreamBYOBReader=closed,cancel,read ReadableStream=cancel,pipeTo RTCRtpSender=getStats,replaceTrack RTCRtpReceiver=getStats
+RTCPeerConnection=addIceCandidate,createAnswer,createOffer,getStats,setLocalDescription,setRemoteDescription,.generateCertificate Permissions=query
+OffscreenCanvas=convertToBlob OfflineAudioContext=resume,startRendering,suspend Observable=every,find,first,forEach,last,reduce,some,toArray
+Navigator=share,getBattery NavigationTransition=committed,finished MediaStreamTrack=applyConstraints MediaCapabilities=decodingInfo
+HTMLMediaElement=play HTMLImageElement=decode GamepadHapticActuator=playEffect,reset FontFaceSet=ready FontFace=loaded,load Element=requestFullscreen
+Document=exitFullscreen,hasStorageAccess,requestStorageAccess,hasUnpartitionedCookieAccess CustomElementRegistry=whenDefined CSSStyleSheet=replace Blob=arrayBuffer,text,bytes BaseAudioContext=decodeAudioData
+AudioContext=close,resume,suspend,setSinkId Animation=finished,ready Cache=add,addAll,delete,keys,match,matchAll,put CookieStore=delete,get,getAll,set
+CredentialsContainer=create,get,preventSilentAccess,store LockManager=query,request MediaDevices=getUserMedia,getDisplayMedia
+ServiceWorkerRegistration=getNotifications,showNotification,unregister,update StorageManager=estimate,persisted,getDirectory,persist
+SubtleCrypto=decrypt,deriveBits,deriveKey,digest,encrypt,exportKey,generateKey,importKey,sign,unwrapKey,verify,wrapKey Worklet=addModule
+Clipboard=read,readText,write,writeText ClipboardItem=getType ServiceWorkerContainer=ready,getRegistration,getRegistrations,register WakeLock=request
+MediaSession=setCameraActive,setMicrophoneActive createImageBitmap= fetch= `.replaceAll('\n', ' ');
+// (Not in workers, which load this chunk too.)
+if (I.window) {
+const G = globalThis;
+// What `with (element)` around event handler attributes does not cover.
+for (const [C, names] of [[I.Element, 'after append before prepend remove replaceChildren replaceWith slot'], [I.Document, 'append fullscreen prepend replaceChildren'],
+  [I.DocumentFragment, 'append prepend replaceChildren'], [I.CharacterData, 'after before remove replaceWith'], [I.DocumentType, 'after before remove replaceWith']]) {
+  const value = { __proto__: null };
+  for (const k of names.split(' ')) value[k] = true;
+  Object.defineProperty(C.prototype, Symbol.unscopables, { value, configurable: true });
+}
+const { REPLACED, HANDLER_EVENTS, isPending, windowHandler, goneMembers } = I.window;
+I.lateMember = k => {
+  const get = REPLACED[k];
+  if (get) {
+    delete REPLACED[k];
+    if (!Object.hasOwn(G, k)) I.getters(G, { [k]: [get, function (v) { Object.defineProperty(G, k, { value: v, writable: true, configurable: true, enumerable: true }); }] });
+    return true;
+  }
+  const type = windowHandler(k);
+  if (type === null) return false;
+  goneMembers[k] = true;
+  if (Object.hasOwn(G, k)) return true;
+  I.loadChunk('win');
+  const d = I.onDesc(type, true);
+  // ([LegacyLenientThis]: these two ignore other receivers.)
+  if (type !== 'mouseenter' && type !== 'mouseleave') for (const f of [d.get, d.set]) N.member(f, Object.getPrototypeOf(G), false);
+  Object.defineProperty(G, k, d);
+  return true;
+};
+// Every global of the window, those of unloaded chunks too.
+I.defineAll = () => {
+  const list = N.lazyChunks();
+  for (let i = 0, j; i < list.length; i = j + 1) { j = list.indexOf(' ', i); if (j < 0) j = list.length; I.loadChunk(list.slice(i, j)); }
+  for (const name of Object.getOwnPropertyNames(G)) if (isPending(name)) G[name];
+  for (const name of Object.keys(REPLACED)) I.lateMember(name);
+  for (const type of HANDLER_EVENTS.split(' ')) if (type) I.lateMember('on' + type);
+};
+}
+I.fixShape = (name, value) => {
+  const at = PROMISES.indexOf(` ${name}=`);
+  if (at >= 0) for (const k of PROMISES.slice(at + name.length + 2, PROMISES.indexOf(' ', at + 1)).split(',')) {
+    const own = Object.getOwnPropertyDescriptor(k[0] === '.' ? value : value.prototype || value, k[0] === '.' ? k.slice(1) : k);
+    for (const f of k ? own ? [own.get || own.value] : [] : [value]) N.member(f, null, true);
+  }
+  for (let i = -1; (i = SHAPES.indexOf(' ' + name, i + 1)) >= 0;) {
+    const next = SHAPES[i + 1 + name.length];
+    if (next !== '.' && next !== ':') continue;
+    const e = SHAPES.slice(i + 1, SHAPES.indexOf(' ', i + 1)), at = e.lastIndexOf(':');
+    let o = value;
+    for (const k of e.slice(name.length + 1, at).split('.')) if (k) { const d = Object.getOwnPropertyDescriptor(o, k); o = d && d.value; if (!o) break; }
+    if (typeof o === 'function') Object.defineProperty(o, 'length', { value: +e.slice(at + 1) });
+  }
 };
 ({});
 }
@@ -14646,13 +15504,69 @@ I.editCommand = (command, data, at) => {
   fire(host, 'input', command, /^insert(Text|FromPaste|FromDrop|ReplacementText|CompositionText)$/.test(command) ? data || null : null);
   return true;
 };
-const EXEC = { undo: 'historyUndo', redo: 'historyRedo', inserttext: 'insertText', delete: 'deleteContentBackward', forwarddelete: 'deleteContentForward', insertparagraph: 'insertParagraph', insertlinebreak: 'insertLineBreak', bold: 'formatBold', italic: 'formatItalic', underline: 'formatUnderline', strikethrough: 'formatStrikeThrough', selectall: 'selectAll' };
+const EXEC = { undo: 'historyUndo', redo: 'historyRedo', inserttext: 'insertText', delete: 'deleteContentBackward', forwarddelete: 'deleteContentForward', insertparagraph: 'insertParagraph', insertlinebreak: 'insertLineBreak', bold: 'formatBold', italic: 'formatItalic', underline: 'formatUnderline', strikethrough: 'formatStrikeThrough', selectall: 'selectAll', copy: 'copy', cut: 'cut' };
+// The focused text control with a selection (else null), and the text selected.
+function selectedText() {
+  const f = document.activeElement;
+  const control = f && (f.localName === 'textarea' || f.localName === 'input') && f.selectionStart != null ? f : null;
+  return [control, control ? control.type === 'password' ? '' : control.value.slice(control.selectionStart, control.selectionEnd) : String(sel())];
+}
+// `copy` and `cut` by script, during a user's gesture: the page's own data
+// from a canceled event, else the selected text.
+function clipboardCommand(type) {
+  if (!N.activation()[1]) return false;
+  const [control, text] = selectedText(), r = range();
+  const at = control || (r ? r.startContainer.nodeType === 1 ? r.startContainer : r.startContainer.parentNode : document.body);
+  const ev = new G.ClipboardEvent(type, { bubbles: true, cancelable: true, composed: true, clipboardData: I.clipboardData(type) });
+  ev[EV].trusted = true;
+  if (!I.dispatch(at || document, ev)) { I.clipboardCommit(ev); return true; }
+  if (text === '' || !(I.F || (I.F = N.forms())).writeClipboard(text)) return false;
+  if (type === 'copy') return true;
+  if (!control) return I.editCommand('deleteByCut', null);
+  if (control.readOnly || control.disabled) return false;
+  control.setRangeText('', control.selectionStart, control.selectionEnd, 'end');
+  const input = new G.InputEvent('input', { bubbles: true, composed: true, inputType: 'deleteByCut' });
+  input[EV].trusted = true;
+  I.dispatch(control, input);
+  return true;
+}
 I.execCommand = (cmd, value) => {
-  const c = EXEC[String(cmd).toLowerCase()];
+  const name = String(cmd).toLowerCase();
+  if (name === 'copy' || name === 'cut') return clipboardCommand(name);
+  const c = Object.hasOwn(EXEC, name) ? EXEC[name] : null;
   if (!c) return false;
   if (c === 'selectAll' && !hostOf((range() || {}).startContainer)) { sel().selectAllChildren(document.body || document.documentElement); return true; }
   return I.editCommand(c, c === 'insertText' ? String(value ?? '') : null);
 };
-I.queryCommandSupported = cmd => String(cmd).toLowerCase() in EXEC;
+I.queryCommandSupported = cmd => Object.hasOwn(EXEC, String(cmd).toLowerCase());
+// What `queryCommandEnabled` & co. say of `cmd`: states are those of all the
+// text selected in an editing host, `mixed` when only some of it has one.
+const lineOf = (n, line) => { for (let e = n; e && e.nodeType === 1; e = e.parentNode) if (G.getComputedStyle(e).textDecorationLine.includes(line)) return true; return false; };
+const STYLED = {
+  bold: e => +G.getComputedStyle(e).fontWeight >= 600,
+  italic: e => G.getComputedStyle(e).fontStyle !== 'normal',
+  underline: e => lineOf(e, 'underline'),
+  strikethrough: e => lineOf(e, 'line-through'),
+};
+I.queryCommand = (cmd, doc) => {
+  const name = String(cmd).toLowerCase(), out = { enabled: false, state: false, mixed: false, value: '' };
+  if (doc !== document || !Object.hasOwn(EXEC, name)) return out;
+  const r = range(), host = r && hostOf(r.startContainer), styled = STYLED[name];
+  if (name === 'selectall') out.enabled = true;
+  else if (name === 'copy' || name === 'cut') out.enabled = selectedText()[1] !== '' && (name === 'copy' || !!host || selectedText()[0] !== null);
+  else if (name === 'undo' || name === 'redo') { const h = host && HISTORY.get(host); out.enabled = !!h && h[name].length > 0; }
+  else out.enabled = !!host;
+  if (styled) {
+    if (out.enabled) {
+      const nodes = r.collapsed ? [] : texts(host).filter(t => t.length && r.intersectsNode(t) && !(t === r.startContainer && r.startOffset === t.length) && !(t === r.endContainer && r.endOffset === 0));
+      if (!nodes.length) nodes.push(r.startContainer);
+      const having = nodes.filter(n => styled(n.nodeType === 1 ? n : n.parentNode)).length;
+      out.state = having === nodes.length;
+      out.mixed = having > 0 && !out.state;
+    }
+    out.value = String(out.state);
+  }
+  return out;
+};
 ({});
 }

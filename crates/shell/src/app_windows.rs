@@ -25,9 +25,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use lumen_common::EngineServices;
+use lumen_common::Url;
 use lumen_common::capture_use;
 use lumen_common::display::Rasterizer;
-use lumen_common::msg::{EngineEvent, TabSpawner};
+use lumen_common::msg::{EngineEvent, TabId, TabSpawner};
 use lumen_common::prefs::EnginePrefs;
 use lumen_common::text::TextSystem;
 use winit::application::ApplicationHandler;
@@ -35,7 +36,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::WindowId;
 
-use super::{App, Compaction, Options, UserEvent, automation_enabled};
+use super::{App, Compaction, Options, ServiceWorkerRequest, UserEvent, automation_enabled};
 use crate::ShellDeps;
 use crate::automation::Command;
 use crate::downloads::{DownloadEvent, Downloads};
@@ -43,7 +44,7 @@ use crate::history::GlobalHistory;
 use crate::internal::Pages;
 use crate::settings::Settings;
 use crate::sys;
-use crate::tabs::{Deliver, SharedHistory, Tab, TabIds};
+use crate::tabs::{Deliver, OpenMode, SharedHistory, Tab, TabIds};
 use crate::zoom::ZoomMap;
 
 /// Offset (physical px) of each further window from the first one's
@@ -104,6 +105,9 @@ impl Profile {
                     .with_devices(Arc::new(crate::permissions::SystemDevices)),
             )
         });
+        if let Some(engine) = &script {
+            WorkerHost::install(engine, true, &common.proxy);
+        }
         let history = GlobalHistory::in_memory();
         let mut services = common.services.clone();
         services.fetcher = match &script {
@@ -181,7 +185,94 @@ pub(super) struct Browser {
     compaction: Compaction,
 }
 
+/// The service workers of a profile reach the browser through its event loop.
+struct WorkerHost {
+    incognito: bool,
+    proxy: Arc<Mutex<EventLoopProxy<UserEvent>>>,
+}
+
+impl WorkerHost {
+    fn install(
+        engine: &lumen_script::ScriptEngine,
+        incognito: bool,
+        proxy: &Arc<Mutex<EventLoopProxy<UserEvent>>>,
+    ) {
+        let proxy = Arc::clone(proxy);
+        engine
+            .service_workers()
+            .set_host(Arc::new(WorkerHost { incognito, proxy }));
+    }
+
+    fn send(&self, request: ServiceWorkerRequest) {
+        if let Ok(p) = self.proxy.lock() {
+            let _ = p.send_event(UserEvent::ServiceWorker(self.incognito, request));
+        }
+    }
+}
+
+impl lumen_script::ServiceWorkerHost for WorkerHost {
+    fn notification(&self, action: lumen_common::permissions::NotificationAction) {
+        self.send(ServiceWorkerRequest::Notification(action));
+    }
+
+    fn open_window(&self, request: u32, url: Url) {
+        self.send(ServiceWorkerRequest::Open(request, url));
+    }
+
+    fn focus(&self, tab: TabId) {
+        self.send(ServiceWorkerRequest::Focus(tab));
+    }
+}
+
 impl Browser {
+    /// Show `tab` in its window; that window's index.
+    fn focus_tab(&mut self, tab: TabId) -> Option<usize> {
+        let idx = self.windows.iter().position(|w| w.tabs.has_tab(tab))?;
+        self.current = idx;
+        self.windows[idx].focus_tab(tab);
+        Some(idx)
+    }
+
+    /// The window that did what a service worker asked for.
+    fn service_worker_request(
+        &mut self,
+        incognito: bool,
+        request: ServiceWorkerRequest,
+    ) -> Option<usize> {
+        let own = |w: &App| w.incognito == incognito;
+        let idx = match self.windows.get(self.current).is_some_and(own) {
+            true => Some(self.current),
+            false => self.windows.iter().position(own),
+        };
+        match request {
+            ServiceWorkerRequest::Focus(tab) => return self.focus_tab(tab),
+            ServiceWorkerRequest::Notification(action) => {
+                self.windows[idx?].notification_action(None, &action);
+            }
+            ServiceWorkerRequest::Open(request, url) => {
+                let tab = idx.map(|idx| {
+                    let window = &mut self.windows[idx];
+                    let now = Instant::now();
+                    let at = window
+                        .tabs
+                        .open_tab(url.clone(), OpenMode::Foreground, None, now);
+                    let tab = window.tabs.tabs()[at].id();
+                    window.focus_tab(tab);
+                    tab
+                });
+                let profile = match incognito {
+                    true => self.incognito.as_ref(),
+                    false => Some(&self.normal),
+                };
+                if let Some(engine) = profile.and_then(|p| p.script.as_ref()) {
+                    engine.service_workers().window_opened(request, tab, &url);
+                }
+                self.current = idx?;
+            }
+        }
+        idx
+    }
+
     pub(super) fn new(
         deps: ShellDeps,
         proxy: Arc<Mutex<EventLoopProxy<UserEvent>>>,
@@ -236,6 +327,9 @@ impl Browser {
             )),
         });
         deps.pages.set_autofill(Arc::clone(&autofill));
+        if let Some(engine) = &deps.script {
+            WorkerHost::install(engine, false, &common.proxy);
+        }
         let normal = Profile {
             incognito: false,
             pages: deps.pages,
@@ -503,18 +597,22 @@ impl ApplicationHandler<UserEvent> for Browser {
                 self.windows[idx].print_event(event);
                 idx
             }
-            UserEvent::Notification(id, click) => {
-                // The documents hear it through the store; a click also
-                // shows the tab that made it.
-                let tab = crate::permissions::notification_event(id, click);
-                let Some(tab) = tab.filter(|_| click) else {
+            UserEvent::Notification(id, button) => {
+                // The documents and workers hear it through the store; a
+                // click also shows the tab that made it.
+                let tab = crate::permissions::notification_event(id, button.as_deref());
+                let Some(idx) = tab
+                    .filter(|_| button.is_some())
+                    .and_then(|tab| self.focus_tab(tab))
+                else {
                     return;
                 };
-                let Some(idx) = self.windows.iter().position(|w| w.tabs.has_tab(tab)) else {
+                idx
+            }
+            UserEvent::ServiceWorker(incognito, request) => {
+                let Some(idx) = self.service_worker_request(incognito, request) else {
                     return;
                 };
-                self.current = idx;
-                self.windows[idx].focus_tab(tab);
                 idx
             }
             UserEvent::SavePage(id, req, path) => {

@@ -21,7 +21,8 @@ use lumen_common::capture_use;
 use lumen_common::fetch::check_local;
 use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DialogReply, Disposition, EngineCommand, EngineEvent, EventSink,
-    Frame, InputEvent, KeyEvent, LoadKind, PostData, TabId, TabMemory, TabSpawner, TextInputState,
+    Frame, InputEvent, KeyEvent, LoadKind, PostData, SessionEntry, TabId, TabMemory, TabSpawner,
+    TextInputState,
 };
 use lumen_common::net::{Destination, Initiator, is_internal_page};
 use lumen_common::rtc;
@@ -141,6 +142,8 @@ pub struct Tab {
     sent_focus: Option<bool>,
     /// Last `ScrollPosition` sent for the current document.
     sent_scroll: Option<Point>,
+    /// The engine was shut down to save memory; the next load tells the page.
+    discarded: bool,
     /// The focused text control's caret (`TextInput`), current document only.
     text_input: Option<TextInputState>,
     /// The open `<select>` drop-down.
@@ -221,6 +224,7 @@ impl Tab {
             dialog: None,
             sent_focus: None,
             sent_scroll: None,
+            discarded: false,
             text_input: None,
             popup: None,
             bubble: None,
@@ -1326,7 +1330,11 @@ impl TabManager {
             t.session.current_mut().nav.state = Some(state);
             t.nav_state_origin = Some(t.origin.clone());
         }
-        t.send(EngineCommand::SetSessionEntry(t.session.message()));
+        let entry = SessionEntry {
+            discarded: std::mem::take(&mut t.discarded) && kind == LoadKind::Traverse,
+            ..t.session.message()
+        };
+        t.send(EngineCommand::SetSessionEntry(entry));
         t.send(EngineCommand::Navigate {
             url,
             kind,
@@ -1548,6 +1556,7 @@ impl TabManager {
         {
             if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
                 self.shutdown_tab(idx);
+                self.tabs[idx].discarded = true;
             }
         }
     }
@@ -2121,9 +2130,7 @@ mod tests {
     use std::sync::mpsc::{self, Receiver};
 
     use lumen_common::display::DisplayList;
-    use lumen_common::msg::{
-        DialogKind, DialogRequest, Key, Modifiers, MouseButton, NamedKey, SessionEntry,
-    };
+    use lumen_common::msg::{DialogKind, DialogRequest, Key, Modifiers, MouseButton, NamedKey};
 
     use crate::dialog::DialogInput;
     use lumen_common::style::Color;
@@ -3163,6 +3170,15 @@ mod tests {
             "scroll restored after reload"
         );
         assert_eq!(t0.title(), "Title t0.test");
+        let discarded: Vec<bool> = h
+            .commands(t0.id())
+            .iter()
+            .filter_map(|c| match c {
+                EngineCommand::SetSessionEntry(entry) => Some(entry.discarded),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(discarded, [false, true], "`document.wasDiscarded`");
         let live: Vec<bool> = h.mgr.tabs().iter().map(Tab::is_live).collect();
         assert_eq!(live, [true, false, false, true, true]);
         assert_eq!(h.mgr.live_count(), MAX_LIVE);

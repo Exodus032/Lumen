@@ -280,6 +280,50 @@ fn picks_from_the_select_list_reach_the_page() {
 }
 
 #[test]
+fn script_opens_the_select_list_during_a_click() {
+    let page = open(
+        "<button id=b style='display:block;height:40px'>go</button><select id=s><option>A<option>B</select><select id=l size=3><option>A</select>\
+         <script>b.onclick = () => s.showPicker()</script>",
+    );
+    assert_eq!(
+        page.eval(
+            "(() => { try { s.showPicker(); } catch (e) { return e.name + ': ' + e.message; } })()"
+        ),
+        "NotAllowedError: Failed to execute 'showPicker' on 'HTMLSelectElement': showPicker() requires user activation."
+    );
+    click(&page, 10.0, 10.0);
+    let EngineEvent::SelectPopup(Some(popup)) =
+        page.until(|e| matches!(e, EngineEvent::SelectPopup(Some(_))))
+    else {
+        unreachable!()
+    };
+    let labels: Vec<&str> = popup.items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["A", "B"]);
+}
+
+#[test]
+fn zoom_and_commands_follow_the_styles() {
+    let page = open(
+        "<div id=z style='zoom:2'><p id=c style='zoom:1.5'>x</p></div><div contenteditable id=e>one <b id=t>two</b></div>",
+    );
+    assert_eq!(
+        page.eval("[z.currentCSSZoom, c.currentCSSZoom].join()"),
+        "2,3"
+    );
+    // An editor of the document allows the commands of the selection in it.
+    assert_eq!(
+        page.eval(
+            "(getSelection().selectAllChildren(t), ['bold', 'italic', 'insertText', 'undo'].map(c => [document.queryCommandEnabled(c), document.queryCommandState(c), document.queryCommandIndeterm(c)].join()).join(' '))"
+        ),
+        "true,true,false true,false,false true,false,false false,false,false"
+    );
+    assert_eq!(
+        page.eval("(getSelection().selectAllChildren(e), [document.queryCommandState('bold'), document.queryCommandIndeterm('bold')].join())"),
+        "false,true"
+    );
+}
+
+#[test]
 fn a_select_in_a_frame_opens_where_it_is_and_gets_the_answer() {
     let page = open(
         "<iframe id=fr style='position:absolute;left:100px;top:200px;border:0' \

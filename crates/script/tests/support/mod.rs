@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lumen_common::canvas::{CanvasImage, CanvasService, CanvasSources, HitTest};
+use lumen_common::canvas::{
+    CanvasImage, CanvasService, CanvasSources, HitTest, PictureFormat, TextPlace,
+};
 use lumen_common::display::{DisplayList, DisplayListBuilder};
 use lumen_common::dom::{
     Attribute, Document, ElementState, HtmlParser, Namespace, NodeData, NodeId,
@@ -27,18 +29,21 @@ use lumen_common::media::{
     AppendError, AppendResult, CanPlay, MediaPlayer, MediaService, PlayerEvent, PlayerSource,
     PlayerState, VideoSurfaceRef,
 };
-use lumen_common::msg::{ConsoleLevel, DialogReply, DialogRequest, EngineEvent, SessionEntry};
+use lumen_common::msg::{
+    ConsoleLevel, DialogReply, DialogRequest, EngineEvent, SessionEntry, TabId,
+};
 use lumen_common::net::{Fetcher, Request, Response};
 use lumen_common::script::{
     ElementScroll, FrameInfo, ScriptContext, ScriptHost, ScriptService, ScrollAlignment,
     ViewportInfo,
 };
 use lumen_common::style::{
-    ComputedStyle, MediaContext, PseudoElement, StyleEngine, StyleImport, StyleInput, StyleMap,
-    StyleOrigin, Stylesheet,
+    Color, ColorOrigin, ComputedStyle, MediaContext, PseudoElement, StyleEngine, StyleImport,
+    StyleInput, StyleMap, StyleOrigin, Stylesheet,
 };
 use lumen_common::text::TextSystem;
 use lumen_common::{EngineServices, Error, Result, Url};
+use lumen_paint::PaintCanvas;
 use lumen_script::ScriptEngine;
 
 pub const DOC_URL: &str = "https://example.com/page.html";
@@ -114,6 +119,7 @@ pub struct TestHost {
     /// Permission prompts reach a (test) answerer; otherwise undecided
     /// requests settle as dismissed at once.
     pub prompts: bool,
+    pub tab: Option<TabId>,
 }
 
 /// A small stand-in for the page's form semantics behind the `ScriptHost`
@@ -224,6 +230,7 @@ impl TestHost {
             scrollers: HashMap::new(),
             scrolled_into_view: Vec::new(),
             prompts: false,
+            tab: None,
         }
     }
 
@@ -260,6 +267,10 @@ impl TestHost {
 }
 
 impl ScriptHost for TestHost {
+    fn tab(&self) -> Option<TabId> {
+        self.tab
+    }
+
     fn frame_list(&mut self) -> Vec<FrameInfo> {
         self.frames.clone()
     }
@@ -843,6 +854,19 @@ fn compound_matches(doc: &Document, el: NodeId, sel: &str) -> Result<bool> {
 }
 
 impl StyleEngine for TestStyle {
+    fn parse_color(&self, text: &str, current: Color) -> Option<(Color, Option<ColorOrigin>)> {
+        lumen_css::CssEngine::new().parse_color(text, current)
+    }
+
+    fn nested_style(
+        &self,
+        blocks: &[&str],
+        media: &MediaContext,
+        text: &dyn TextSystem,
+    ) -> Option<Arc<ComputedStyle>> {
+        lumen_css::CssEngine::new().nested_style(blocks, media, text)
+    }
+
     fn cssom_parse(
         &self,
         text: &str,
@@ -1453,11 +1477,30 @@ impl CanvasService for TestCanvas {
         }
     }
 
-    fn png(&self, handle: u32) -> Option<Vec<u8>> {
-        self.lock()
-            .surfaces
-            .contains_key(&handle)
-            .then(|| b"\x89PNG\r\n\x1a\n".to_vec())
+    fn region(&self, handle: u32, x: i32, y: i32, width: u32, height: u32) -> Option<Vec<u8>> {
+        let image = self.snapshot(handle)?;
+        let at = |x: i32, y: i32| {
+            let inside =
+                (0..image.width as i32).contains(&x) && (0..image.height as i32).contains(&y);
+            let i = (y * image.width as i32 + x) as usize * 4;
+            if inside {
+                image.pixels[i..i + 4].try_into().unwrap()
+            } else {
+                [0; 4]
+            }
+        };
+        let rows = (0..height as i32).flat_map(|r| (0..width as i32).map(move |c| (c, r)));
+        Some(rows.flat_map(|(c, r)| at(x + c, y + r)).collect())
+    }
+
+    fn encode(&self, handle: u32, format: PictureFormat, _: Option<f32>) -> Option<Vec<u8>> {
+        let start: &[u8] = match format {
+            PictureFormat::Png => b"\x89PNG\r\n\x1a\n",
+            PictureFormat::Jpeg => b"\xff\xd8\xff",
+            PictureFormat::WebP => b"RIFF",
+        };
+        let known = self.lock().surfaces.contains_key(&handle);
+        known.then(|| start.to_vec())
     }
 
     fn revision(&self, handle: u32) -> u64 {
@@ -1482,30 +1525,10 @@ impl CanvasService for TestCanvas {
         &self,
         font: &str,
         text: &str,
-        _direction: u8,
-        align: u8,
-        _text_system: &dyn TextSystem,
-    ) -> [f32; 8] {
-        let size = font
-            .split_ascii_whitespace()
-            .find_map(|token| token.strip_suffix("px")?.parse::<f32>().ok())
-            .unwrap_or(10.0);
-        let width = text.chars().count() as f32 * 0.5 * size;
-        let (left, right) = match align {
-            1 | 3 => (width, 0.0),
-            4 => (width / 2.0, width / 2.0),
-            _ => (0.0, width),
-        };
-        [
-            width,
-            left,
-            right,
-            if text.is_empty() { 0.0 } else { 0.8 * size },
-            if text.is_empty() { 0.0 } else { 0.2 * size },
-            0.8 * size,
-            0.2 * size,
-            0.5 * size,
-        ]
+        place: TextPlace,
+        text_system: &dyn TextSystem,
+    ) -> [f32; 12] {
+        PaintCanvas::new().measure_text(font, text, place, text_system)
     }
 
     fn hit_test(&self, _path: &[u8], _spec: &HitTest) -> bool {
@@ -1564,6 +1587,16 @@ pub fn fixture_canvas() -> Fixture {
     let canvas = fixture.canvas.clone();
     fixture.host.borrow_mut().canvas = Some(canvas);
     fixture
+}
+
+/// [`fixture`] that draws and measures with the real painter and fonts (on
+/// an `OffscreenCanvas`; elements have no bitmap).
+pub fn fixture_painting() -> Fixture {
+    let mut f = fixture();
+    f.services.canvas = Arc::new(PaintCanvas::new());
+    f.services.text = Arc::new(lumen_text::LumenTextSystem::new());
+    f.ctx = ScriptEngine::new().create_context(f.host.clone(), &f.services);
+    f
 }
 
 /// [`fixture`] whose host offers a waker like the shell's, so worker-originated
@@ -1718,6 +1751,8 @@ impl MediaPlayer for FakePlayer {
             frames_decoded: 10,
             frames_dropped: 1,
             frames_presented: 9,
+            audio_bytes_decoded: 3000,
+            video_bytes_decoded: 90000,
         }
     }
     fn take_events(&mut self) -> Vec<PlayerEvent> {
@@ -1750,7 +1785,10 @@ impl MediaPlayer for FakePlayer {
         self.state.appended.lock().unwrap().push(bytes.to_vec());
         Ok(AppendResult {
             init_segment: bytes.starts_with(b"init"),
+            duration: None,
             buffered: self.state.buffered.lock().unwrap().clone(),
+            timestamp_offset: *self.state.timestamp_offset.lock().unwrap(),
+            in_segment: bytes.ends_with(b"half"),
         })
     }
     fn remove(&mut self, _sb: u32, start: f64, end: f64) -> Vec<(f64, f64)> {
@@ -1776,6 +1814,13 @@ impl MediaPlayer for FakePlayer {
     }
     fn set_timestamp_offset(&mut self, _sb: u32, offset: f64) {
         *self.state.timestamp_offset.lock().unwrap() = offset;
+    }
+    fn set_sequence(&mut self, _sb: u32, on: bool) {
+        self.state
+            .calls
+            .lock()
+            .unwrap()
+            .push(format!("sequence {on}"));
     }
     fn set_append_window(&mut self, _sb: u32, _start: f64, _end: f64) {}
     fn change_type(&mut self, _sb: u32, mime: &str) -> bool {
@@ -1848,7 +1893,7 @@ impl MediaService for FakeMedia {
             || m.contains("ogg")
         {
             CanPlay::No
-        } else if m.contains("avc1.64001f") || m.contains("mp4a.40.2") {
+        } else if m.contains("avc1.64001f") || m.contains("mp4a.40.2") || m == "audio/mpeg" {
             CanPlay::Probably
         } else if m.contains("avc1") || m.contains("mp4a") || m.contains("mp4") {
             CanPlay::Maybe

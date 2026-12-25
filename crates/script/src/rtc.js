@@ -310,8 +310,8 @@ const facts = o => { const id = nativeId(o); return id ? R.transceiver(id, o[KEY
 const codecList = rows => {
   const out = [];
   for (let i = 0; i < rows.length; i += 5) {
-    const c = { clockRate: Number(rows[i + 1]), mimeType: rows[i] };
-    if (rows[i + 2] !== '0') c.channels = Number(rows[i + 2]);
+    const audio = rows[i].startsWith('audio/');
+    const c = { ...(audio ? { channels: Number(rows[i + 2]) || 1 } : {}), clockRate: Number(rows[i + 1]), mimeType: rows[i] };
     if (rows[i + 3]) c.sdpFmtpLine = rows[i + 3];
     if (rows[i + 4]) c.payloadType = Number(rows[i + 4]);
     out.push(c);
@@ -411,7 +411,24 @@ const encodingNumbers = e => [e.active ? 1 : 0, e.maxBitrate ?? -1, e.maxFramera
 class RTCRtpReceiver {
   constructor(token, pc, tid, kind, track) { if (token !== TOKEN) illegal('RTCRtpReceiver'); this[KEY] = { pc, tid, kind, track }; }
   static getCapabilities(kind) { return capabilities(kind, arguments.length, 'RTCRtpReceiver'); }
-  getParameters() { return parametersOf(this); }
+  getParameters() {
+    const p = { ...parametersOf(this), encodings: [] };
+    if (!p.rtcp.cname) delete p.rtcp.cname;
+    return p;
+  }
+  // Milliseconds to keep what arrives, at least.
+  get jitterBufferTarget() { return this[KEY].hold ?? null; }
+  set jitterBufferTarget(v) {
+    const k = this[KEY], what = "Failed to set the 'jitterBufferTarget' property on 'RTCRtpReceiver': ";
+    if (v === undefined) v = null;
+    if (v !== null) {
+      v = Number(v);
+      if (!Number.isFinite(v)) throw new TypeError(what + 'The provided double value is non-finite.');
+      if (v < 0 || v > 4000) throw new RangeError(what + 'jitterBufferTarget is out of expected range 0 to 4000 ms');
+    }
+    k.hold = v;
+    streams().hold(k.track, v ?? 0);
+  }
   getStats() { return ownStats(this, ['inbound-rtp', 'remote-outbound-rtp']); }
   getContributingSources() { return []; }
   getSynchronizationSources() {

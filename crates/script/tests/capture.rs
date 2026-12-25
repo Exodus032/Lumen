@@ -591,3 +591,24 @@ fn a_stream_starts_with_the_elements_volume_and_mute() {
     assert!(player.muted.load(Ordering::SeqCst));
     assert_eq!(*player.volume.lock().unwrap(), 0.5);
 }
+
+/// A track counts what it gives out; only cameras' pictures are counted.
+#[test]
+fn tracks_count_what_they_deliver() {
+    let mut p = page();
+    let got = p.answer(
+        "const s = await navigator.mediaDevices.getUserMedia({ audio: true, video: true }); \
+         const [a] = s.getAudioTracks(), [v] = s.getVideoTracks(); \
+         const e = document.createElement('video'); e.muted = true; e.srcObject = s; await e.play(); \
+         const r = new MediaRecorder(s); r.start(); \
+         while (!(a.stats.deliveredFrames > 4800 && v.stats.deliveredFrames > 2)) await new Promise(f => setTimeout(f, 10)); \
+         r.stop(); a.stop(); v.stop(); \
+         const j = a.stats.toJSON(), c = document.createElement('canvas').captureStream?.().getTracks()[0]; \
+         return [String(a.stats), String(v.stats), a.stats === a.stats, Object.keys(j).length, j.deliveredFramesDuration === j.deliveredFrames / 48, \
+           j.minimumLatency <= j.averageLatency && j.averageLatency <= j.maximumLatency, v.stats.totalFrames >= v.stats.deliveredFrames + v.stats.discardedFrames, c ? c.stats : null].map(String).join()",
+    );
+    assert_eq!(
+        got,
+        "[object MediaStreamTrackAudioStats],[object MediaStreamTrackVideoStats],true,8,true,true,true,null"
+    );
+}

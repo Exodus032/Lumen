@@ -256,3 +256,115 @@ fn worklet_inputs_have_the_real_channel_count() {
         f.errors()
     );
 }
+
+/// Chromium's answers for options, ranges and missing arguments.
+#[test]
+fn web_audio_checks_its_arguments() {
+    let mut f = audio_fixture();
+    f.run(
+        "globalThis.a = new OfflineAudioContext(1, 128, 44100); \
+         globalThis.why = f => { try { return String(f()); } catch (e) { return e.name + ': ' + e.message; } };",
+    );
+    for (js, want) in [
+        ("a.renderQuantumSize", "128"),
+        ("new GainNode(a, { gain: .25 }).gain.value", "0.25"),
+        (
+            "Object.getOwnPropertyNames(a.listener).length + String(a.listener.forwardZ.value)",
+            "0-1",
+        ),
+        (
+            "(a.listener.setPosition(1, 2, 3), a.listener.positionY === a.listener.positionY && a.listener.positionY.defaultValue)",
+            "0",
+        ),
+        (
+            "new OfflineAudioContext(0, 1, 44100)",
+            "NotSupportedError: Failed to construct 'OfflineAudioContext': The number of channels provided (0) is outside the range [1, 32].",
+        ),
+        (
+            "new OfflineAudioContext(1, 0, 44100)",
+            "NotSupportedError: Failed to construct 'OfflineAudioContext': The number of frames provided (0) is less than the minimum bound (1).",
+        ),
+        (
+            "new OfflineAudioContext(1, 2)",
+            "TypeError: Failed to construct 'OfflineAudioContext': Overload resolution failed.",
+        ),
+        (
+            "new OfflineAudioContext({ length: 5 })",
+            "TypeError: Failed to construct 'OfflineAudioContext': Failed to read the 'sampleRate' property from 'OfflineAudioContextOptions': Required member is undefined.",
+        ),
+        (
+            "new AudioContext({ latencyHint: 'foo' })",
+            "TypeError: Failed to construct 'AudioContext': Failed to read the 'latencyHint' property from 'AudioContextOptions': The provided value 'foo' is not a valid enum value of type AudioContextLatencyCategory.",
+        ),
+        (
+            "a.createBuffer(1, 1)",
+            "TypeError: Failed to execute 'createBuffer' on 'BaseAudioContext': 3 arguments required, but only 2 present.",
+        ),
+        (
+            "a.createDelay(200)",
+            "NotSupportedError: Failed to execute 'createDelay' on 'BaseAudioContext': The max delay time provided (200) is outside the range (0, 180).",
+        ),
+        (
+            "new GainNode({})",
+            "TypeError: Failed to construct 'GainNode': parameter 1 is not of type 'BaseAudioContext'.",
+        ),
+        (
+            "new OscillatorNode(a, { type: 'x' })",
+            "TypeError: Failed to construct 'OscillatorNode': Failed to read the 'type' property from 'OscillatorOptions': The provided value 'x' is not a valid enum value of type OscillatorType.",
+        ),
+        (
+            "a.createAnalyser().minDecibels = -30",
+            "IndexSizeError: Failed to set the 'minDecibels' property on 'AnalyserNode': The minDecibels provided (-30) is greater than or equal to the maximum bound (-30).",
+        ),
+        (
+            "a.createAnalyser().smoothingTimeConstant = 2",
+            "IndexSizeError: Failed to set the 'smoothingTimeConstant' property on 'AnalyserNode': The smoothing value provided (2) is outside the range [0, 1].",
+        ),
+        (
+            "new PannerNode(a, { refDistance: -1 })",
+            "RangeError: Failed to construct 'PannerNode': The refDistance provided (-1) is less than the minimum bound (0).",
+        ),
+        (
+            "a.createOscillator().start(NaN)",
+            "TypeError: Failed to execute 'start' on 'AudioScheduledSourceNode': The provided double value is non-finite.",
+        ),
+        (
+            "a.createBuffer(1, 1, 44100).copyFromChannel(new Float32Array(1), 2)",
+            "IndexSizeError: Failed to execute 'copyFromChannel' on 'AudioBuffer': The channelNumber provided (2) is outside the range [0, 0].",
+        ),
+        (
+            "typeof webkitAudioContext",
+            "ReferenceError: webkitAudioContext is not defined",
+        ),
+    ] {
+        let js = if js.starts_with("typeof") {
+            "webkitAudioContext"
+        } else {
+            js
+        };
+        assert_eq!(f.eval(&format!("why(() => {js})")), want, "{js}");
+    }
+}
+
+/// `decodeAudioData()` takes the buffer; a context may play to no device.
+#[test]
+fn audio_contexts_take_buffers_and_sinks() {
+    let mut f = audio_fixture();
+    f.run(
+        "const a = new AudioContext(), out = [], b = new ArrayBuffer(9); \
+         a.onsinkchange = e => out.push(e.type + (a.sinkId.type ?? '-')); \
+         (async () => { \
+           a.decodeAudioData(b).catch(() => {}); out.push(b.byteLength); \
+           await a.decodeAudioData(b).catch(e => out.push(e.name)); \
+           out.push(a.outputLatency, a.sinkId === ''); \
+           await a.setSinkId('foo').catch(e => out.push(e.name)); \
+           await a.setSinkId({ type: 'none' }); await a.setSinkId({ type: 'none' }); \
+           out.push(String(a.sinkId), a.sinkId === a.sinkId); await a.setSinkId(''); \
+           await a.close(); await a.setSinkId({ type: 'none' }).catch(e => out.push(e.message)); \
+           setTimeout(() => console.log('out ' + out.join()), 5); })();",
+    );
+    assert_eq!(
+        wait_for(&mut f, "out "),
+        "out 0,DataCloneError,0,true,NotFoundError,sinkchangenone,[object AudioSinkInfo],true,sinkchange-,Cannot proceed setSinkId on a closed AudioContext."
+    );
+}

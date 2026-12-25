@@ -297,9 +297,19 @@ class MediaStreamTrack extends EventTarget {
   get readyState() { return this[KEY].ended ? 'ended' : 'live'; }
   get contentHint() { return this[KEY].hint; }
   set contentHint(v) { v = String(v); if (v === '' || (this[KEY].kind === 'audio' ? ['speech', 'speech-recognition', 'music'] : ['motion', 'detail', 'text']).includes(v)) this[KEY].hint = v; }
+  // (Of pictures only a camera's are counted.)
+  get stats() {
+    const k = this[KEY];
+    if (k.kind === 'video' && !k.native) return null;
+    if (!k.stats) {
+      k.stats = Object.create((k.kind === 'video' ? MediaStreamTrackVideoStats : MediaStreamTrackAudioStats).prototype);
+      Object.defineProperty(k.stats, KEY, { value: this });
+    }
+    return k.stats;
+  }
   clone() {
     const k = this[KEY];
-    const t = make({ ...k, h: k.ended ? 0 : T.cloneTrack(k.h), id: uuid(), streams: new Set(), cons: { ...k.cons }, settings: k.settings && { ...k.settings } });
+    const t = make({ ...k, stats: null, h: k.ended ? 0 : T.cloneTrack(k.h), id: uuid(), streams: new Set(), cons: { ...k.cons }, settings: k.settings && { ...k.settings } });
     t[KEY].ended = k.ended;
     return t;
   }
@@ -319,6 +329,23 @@ class MediaStreamTrack extends EventTarget {
   }
 }
 onProps(MediaStreamTrack, ['mute', 'unmute', 'ended']);
+class MediaStreamTrackAudioStats {
+  constructor() { throw new TypeError("Failed to construct 'MediaStreamTrackAudioStats': Illegal constructor"); }
+  resetLatency() { T.resetLatency(this[KEY][KEY].h); }
+}
+class MediaStreamTrackVideoStats {
+  constructor() { throw new TypeError("Failed to construct 'MediaStreamTrackVideoStats': Illegal constructor"); }
+}
+// Members by what they read of `T.trackStats` (sound: 48 frames a millisecond).
+for (const [C, members] of [
+  [MediaStreamTrackAudioStats, { deliveredFrames: s => s[0], deliveredFramesDuration: s => s[0] / 48, totalFrames: s => s[2], totalFramesDuration: s => s[2] / 48,
+    latency: s => s[3], averageLatency: s => s[4], minimumLatency: s => s[5], maximumLatency: s => s[6] }],
+  [MediaStreamTrackVideoStats, { deliveredFrames: s => s[0], discardedFrames: s => s[1], totalFrames: s => s[2] }],
+]) {
+  const read = o => T.trackStats(o[KEY][KEY].h);
+  I.getters(C.prototype, Object.fromEntries(Object.entries(members).map(([k, f]) => [k, function () { return f(read(this)); }])));
+  I.defineProps(C.prototype, { toJSON() { const s = read(this); return Object.fromEntries(Object.entries(members).map(([k, f]) => [k, f(s)])); } });
+}
 const structured = v => Array.isArray(v) ? v.map(structured) : v !== null && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, structured(x)])) : v;
 class CanvasCaptureMediaStreamTrack extends MediaStreamTrack {
   get canvas() { return this[KEY].canvas; }
@@ -454,7 +481,7 @@ const deliver = (s, t, add) => {
   changed(s);
   dispatch(s, new MediaStreamTrackEvent(add ? 'addtrack' : 'removetrack', { track: t }));
 };
-tag(MediaStream, MediaStreamTrack, MediaStreamTrackEvent, CanvasCaptureMediaStreamTrack, OverconstrainedError);
+tag(MediaStream, MediaStreamTrackAudioStats, MediaStreamTrackVideoStats, MediaStreamTrack, MediaStreamTrackEvent, CanvasCaptureMediaStreamTrack, OverconstrainedError);
 // --- capture devices --------------------------------------------------------------
 const askRust = (start, empty) => new Promise(r => { if (!I.perm.platform(start, r)) r(empty); });
 // (Its natives answer these requests.)
@@ -580,6 +607,7 @@ const wrapTrack = (h, k = {}) => make({ h, kind: k.kind || 'video', id: k.id || 
 I.mstream = {
   getUserMedia, capturePlayer, captureCanvas, wrapTrack, OverconstrainedError,
   handle: t => t[KEY].h,
+  hold: (t, ms) => T.holdTrack(t[KEY].h, ms),
   is: v => v instanceof MediaStream,
   isTrack: v => v instanceof MediaStreamTrack,
   newStream(tracks, id) { const s = new MediaStream(tracks); if (id) s[KEY].id = String(id); return s; },
@@ -604,7 +632,7 @@ I.mstream = {
   },
   watchDevices: () => T.watchDevices(),
 };
-({ MediaStream, webkitMediaStream: MediaStream, MediaStreamTrack, MediaStreamTrackEvent, OverconstrainedError, CanvasCaptureMediaStreamTrack });
+({ MediaStream, webkitMediaStream: MediaStream, MediaStreamTrackAudioStats, MediaStreamTrackVideoStats, MediaStreamTrack, MediaStreamTrackEvent, OverconstrainedError, CanvasCaptureMediaStreamTrack });
 }
 //# chunk recorder
 'use strict';

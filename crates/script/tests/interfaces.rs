@@ -666,7 +666,9 @@ fn prototype_chains_are_those_of_web_idl() {
 fn platform_objects_have_no_foreign_properties() {
     let mut f = fixture();
     f.run(ATTEMPT);
-    f.run("const own = o => Reflect.ownKeys(o).map(String).join(), el = document.createElement('a');");
+    f.run(
+        "const own = o => Reflect.ownKeys(o).map(String).join(), el = document.createElement('a');",
+    );
     check(
         &mut f,
         &[
@@ -725,14 +727,38 @@ fn members_are_listed_like_in_chrome() {
     check(
         &mut f,
         &[
-            ("['XMLHttpRequest', 'Worker', 'HTMLDivElement', 'Image', 'fetch', 'performance'].every(k => all.includes(k))", "true"),
-            ("flags(window, 'HTMLDivElement') + ' ' + flags(window, 'XMLHttpRequest')", "CW CW"),
-            ("[flags(window, 'fetch'), flags(window, 'matchMedia'), flags(window, 'navigator'), flags(window, 'performance')].join()", "ECW,ECW,gEC,gsEC"),
-            ("[flags(Node.prototype, 'appendChild'), flags(Element.prototype, 'setAttribute'), flags(XMLHttpRequest.prototype, 'open'), flags(Event.prototype, 'type')].join()", "ECW,ECW,ECW,gEC"),
-            ("[flags(Node.prototype, 'constructor'), flags(Node, 'ELEMENT_NODE'), flags(XMLHttpRequest.prototype, 'DONE'), flags(NodeList.prototype, Symbol.iterator)].join()", "CW,E,E,CW"),
-            ("[flags(Date.prototype, 'toLocaleString'), flags(String.prototype, 'localeCompare')].join()", "CW,CW"),
-            ("(() => { window.performance = 1; const r = performance; delete window.performance; return r; })()", "1"),
-            ("[screen instanceof EventTarget, Object.getPrototypeOf(Attr) === Node, Object.getPrototypeOf(TouchEvent.prototype) === UIEvent.prototype, Object.getPrototypeOf(RTCTrackEvent) === Event].join()", "true,true,true,true"),
+            (
+                "['XMLHttpRequest', 'Worker', 'HTMLDivElement', 'Image', 'fetch', 'performance'].every(k => all.includes(k))",
+                "true",
+            ),
+            (
+                "flags(window, 'HTMLDivElement') + ' ' + flags(window, 'XMLHttpRequest')",
+                "CW CW",
+            ),
+            (
+                "[flags(window, 'fetch'), flags(window, 'matchMedia'), flags(window, 'navigator'), flags(window, 'performance')].join()",
+                "ECW,ECW,gEC,gsEC",
+            ),
+            (
+                "[flags(Node.prototype, 'appendChild'), flags(Element.prototype, 'setAttribute'), flags(XMLHttpRequest.prototype, 'open'), flags(Event.prototype, 'type')].join()",
+                "ECW,ECW,ECW,gEC",
+            ),
+            (
+                "[flags(Node.prototype, 'constructor'), flags(Node, 'ELEMENT_NODE'), flags(XMLHttpRequest.prototype, 'DONE'), flags(NodeList.prototype, Symbol.iterator)].join()",
+                "CW,E,E,CW",
+            ),
+            (
+                "[flags(Date.prototype, 'toLocaleString'), flags(String.prototype, 'localeCompare')].join()",
+                "CW,CW",
+            ),
+            (
+                "(() => { window.performance = 1; const r = performance; delete window.performance; return r; })()",
+                "1",
+            ),
+            (
+                "[screen instanceof EventTarget, Object.getPrototypeOf(Attr) === Node, Object.getPrototypeOf(TouchEvent.prototype) === UIEvent.prototype, Object.getPrototypeOf(RTCTrackEvent) === Event].join()",
+                "true,true,true,true",
+            ),
         ],
     );
     // An attribute node answers what Node's members ask.
@@ -740,9 +766,387 @@ fn members_are_listed_like_in_chrome() {
     check(
         &mut f,
         &[
-            ("[at instanceof Node, at.parentNode, at.childNodes.length, at.nodeType, at.isConnected, at.cloneNode().value, at.isEqualNode(at.cloneNode())].join()", "true,,0,2,false,1,true"),
-            ("(() => { const c = new VTTCue(0, 1, 'x'); c.line = 3; return ['text' in VTTCue.prototype, Object.keys(c).length, c.text, c.line].join(); })()", "true,0,x,3"),
-            ("(() => { const t = new TouchEvent('touchstart', { ctrlKey: true }); return ['touches' in TouchEvent.prototype, t.touches.length, t.ctrlKey].join(); })()", "true,0,true"),
+            (
+                "[at instanceof Node, at.parentNode, at.childNodes.length, at.nodeType, at.isConnected, at.cloneNode().value, at.isEqualNode(at.cloneNode())].join()",
+                "true,,0,2,false,1,true",
+            ),
+            (
+                "(() => { const c = new VTTCue(0, 1, 'x'); c.line = 3; return ['text' in VTTCue.prototype, Object.keys(c).length, c.text, c.line].join(); })()",
+                "true,0,x,3",
+            ),
+            (
+                "(() => { const t = new TouchEvent('touchstart', { ctrlKey: true }); return ['touches' in TouchEvent.prototype, t.touches.length, t.ctrlKey].join(); })()",
+                "true,0,true",
+            ),
         ],
     );
+}
+
+/// Receivers, argument counts and constructors, with V8's messages.
+#[test]
+fn calls_are_checked_like_web_idl() {
+    let mut f = fixture();
+    f.run(ATTEMPT);
+    f.run("const getter = (C, k) => Object.getOwnPropertyDescriptor(C.prototype, k).get, rejects = p => { p.catch(() => {}); return p instanceof Promise; };");
+    check(
+        &mut f,
+        &[
+            (
+                "Node.prototype.appendChild.call({}, 1)",
+                "TypeError: Illegal invocation",
+            ),
+            (
+                "getter(Element, 'id').call(document)",
+                "TypeError: Illegal invocation",
+            ),
+            (
+                "getter(Element, 'id').call(Object.create(Element.prototype))",
+                "TypeError: Illegal invocation",
+            ),
+            (
+                "document.createElement.call(new Proxy(document, {}), 'a')",
+                "TypeError: Illegal invocation",
+            ),
+            (
+                "document.body.appendChild(new Proxy(document.createElement('a'), {})).tagName",
+                "TypeError: Failed to execute 'appendChild' on 'Node': parameter 1 is not of type 'Node'.",
+            ),
+            ("getter(HTMLElement, 'onmouseenter').call({})", "undefined"),
+            (
+                "getter(HTMLElement, 'onclick').call({})",
+                "TypeError: Illegal invocation",
+            ),
+            (
+                "addEventListener.call(undefined, 'x', () => {})",
+                "undefined",
+            ),
+            (
+                "document.createElement()",
+                "TypeError: Failed to execute 'createElement' on 'Document': 1 argument required, but only 0 present.",
+            ),
+            (
+                "document.body.setAttribute('x')",
+                "TypeError: Failed to execute 'setAttribute' on 'Element': 2 arguments required, but only 1 present.",
+            ),
+            (
+                "URL('https://a.b/')",
+                "TypeError: Failed to construct 'URL': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+            ),
+            (
+                "new URL()",
+                "TypeError: Failed to construct 'URL': 1 argument required, but only 0 present.",
+            ),
+            (
+                "new Element()",
+                "TypeError: Failed to construct 'Element': Illegal constructor",
+            ),
+            ("Element()", "TypeError: Illegal constructor"),
+            ("SVGPathElement()", "TypeError: Illegal constructor"),
+            (
+                "new SVGPathElement()",
+                "TypeError: Failed to construct 'SVGPathElement': Illegal constructor",
+            ),
+            (
+                "new document.createElement('a')",
+                "TypeError: document.createElement is not a constructor",
+            ),
+            ("'prototype' in document.createElement", "false"),
+            (
+                "document.body.insertBefore(document.createElement('a'), 1)",
+                "TypeError: Failed to execute 'insertBefore' on 'Node': parameter 2 is not of type 'Node'.",
+            ),
+            (
+                "document.body.removeChild(document.createElement('a'))",
+                "NotFoundError: Failed to execute 'removeChild' on 'Node': The node to be removed is not a child of this node.",
+            ),
+            (
+                "document.body.append(document.body)",
+                "HierarchyRequestError: Failed to execute 'append' on 'Element': The new child element contains the parent.",
+            ),
+            (
+                "{ document.body.contentEditable = 'zz'; }",
+                "SyntaxError: Failed to set the 'contentEditable' property on 'HTMLElement': The value provided ('zz') is not one of 'true', 'false', 'plaintext-only', or 'inherit'.",
+            ),
+            ("new DOMException('m', 'SyntaxError')", "SyntaxError: m"),
+            ("rejects(Response.prototype.text.call({}))", "true"),
+            ("rejects(document.hasStorageAccess.call({}))", "true"),
+            (
+                "[Element.prototype.append === Document.prototype.append, Element.prototype.append.name]",
+                "false,append",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn members_come_in_chromes_order() {
+    let mut f = fixture();
+    f.run(ATTEMPT);
+    f.run("const names = (C, n) => Object.getOwnPropertyNames(C.prototype).slice(0, n); const keys = []; for (const k in document.createElement('div').style) keys.push(k);");
+    check(
+        &mut f,
+        &[
+            (
+                "names(Node, 6)",
+                "nodeType,nodeName,baseURI,isConnected,ownerDocument,parentNode",
+            ),
+            ("names(Element, 4)", "namespaceURI,prefix,localName,tagName"),
+            ("names(CharacterData).slice(-1)", "constructor"),
+            ("names(DOMRect)", "x,y,width,height,constructor"),
+            (
+                "names(MutationRecord)",
+                "type,target,addedNodes,removedNodes,previousSibling,nextSibling,attributeName,attributeNamespace,oldValue,constructor",
+            ),
+            (
+                "Object.getOwnPropertyNames(location)",
+                "valueOf,ancestorOrigins,href,origin,protocol,host,hostname,port,pathname,search,hash,assign,reload,replace,toString",
+            ),
+            // The CSS properties are the style's own, by name.
+            (
+                "[keys[0], keys.includes('webkitTransform'), keys.includes('color'), keys.includes('background-color'), document.body.style.hasOwnProperty('zoom')]",
+                "accentColor,true,true,false,true",
+            ),
+        ],
+    );
+}
+
+/// The window's handler and [Replaceable] attributes are accessors.
+#[test]
+fn window_attributes_are_accessors() {
+    let mut f = fixture();
+    f.run(ATTEMPT);
+    f.run("const own = k => Object.getOwnPropertyDescriptor(window, k), kind = k => { const d = own(k); return d ? [typeof d.get, typeof d.set, d.enumerable, d.configurable].join() : 'none'; };");
+    check(
+        &mut f,
+        &[
+            (
+                "['onload', 'ondevicemotion', 'self', 'parent', 'length', 'origin'].map(kind).join(' ')",
+                "function,function,true,true function,function,true,true function,function,true,true function,function,true,true function,function,true,true function,function,true,true",
+            ),
+            (
+                "[kind('top'), kind('onfullscreenchange'), window.onload]",
+                "function,undefined,true,false,none,",
+            ),
+            (
+                "{ window.onresize = 1; const a = window.onresize; const g = () => {}; window.onresize = g; const b = window.onresize === g; window.onresize = null; return [a, b, window.onresize]; }",
+                ",true,",
+            ),
+            (
+                "own('onload').get.call({})",
+                "TypeError: Illegal invocation",
+            ),
+            (
+                "{ window.length = 7; return [length, own('length').writable]; }",
+                "7,true",
+            ),
+            (
+                "(kind('onplay'), delete window.onplay, [kind('onplay'), 'onplay' in window])",
+                "none,false",
+            ),
+            ("Object.getOwnPropertySymbols(window).length", "0"),
+        ],
+    );
+}
+
+#[test]
+fn legacy_document_members() {
+    let mut f = fixture();
+    f.run(ATTEMPT);
+    f.run("document.body.innerHTML = '<div id=\"a\"><b id=\"b\">x</b><i id=\"i\">y</i></div><p id=\"p\">hello big world</p>'; const $ = id => document.getElementById(id);");
+    check(
+        &mut f,
+        &[
+            (
+                "[document.fgColor, document.bgColor, document.linkColor].map(x => `[${x}]`)",
+                "[],[],[]",
+            ),
+            (
+                "{ document.bgColor = 'red'; const r = [document.body.getAttribute('bgcolor'), document.bgColor]; document.bgColor = null; return [...r, `[${document.bgColor}]`]; }",
+                "red,red,[]",
+            ),
+            (
+                "[document.webkitHidden === document.hidden, document.webkitVisibilityState === document.visibilityState, document.wasDiscarded, document.prerendering, document.rootElement]",
+                "true,true,false,false,",
+            ),
+            (
+                "[document.applets.length, document.applets instanceof HTMLCollection, document.clear(), document.captureEvents()]",
+                "0,true,,",
+            ),
+            (
+                "{ const a = $('a'), seen = new MutationObserver(() => {}); seen.observe(a, { childList: true }); a.moveBefore($('i'), $('b')); const r = seen.takeRecords(); return [a.innerHTML, r.length]; }",
+                "<i id=\"i\">y</i><b id=\"b\">x</b>,2",
+            ),
+            (
+                "$('a').moveBefore(document.createElement('u'), null)",
+                "HierarchyRequestError: Failed to execute 'moveBefore' on 'Element': State-preserving atomic move cannot be performed on nodes participating in an invalid hierarchy.",
+            ),
+            (
+                "{ const r = document.createRange(), t = $('p').firstChild; r.setStart(t, 7); r.setEnd(t, 8); r.expand('word'); return r; }",
+                "big",
+            ),
+            (
+                "{ const r = document.createRange(), t = $('p').firstChild; r.setStart(t, 2); r.setEnd(t, 3); r.expand('block'); return [r, r.startOffset]; }",
+                "hello big world,0",
+            ),
+            (
+                "{ const r = document.createRange(), t = $('p').firstChild; r.setStart(t, 2); r.setEnd(t, 3); r.expand('no'); return r; }",
+                "l",
+            ),
+            (
+                "(document.domain = 'foo.com')",
+                "SecurityError: Failed to set the 'domain' property on 'Document': 'foo.com' is not a suffix of 'example.com'.",
+            ),
+            (
+                "{ document.domain = 'example.com'; return document.domain; }",
+                "example.com",
+            ),
+            (
+                "Object.keys(Element.prototype[Symbol.unscopables])",
+                "after,append,before,prepend,remove,replaceChildren,replaceWith,slot",
+            ),
+            (
+                "[new Document().contentType, new Document().constructor.name]",
+                "application/xml,Document",
+            ),
+            (
+                "{ const s = document.createElement('script'); s.textContent = '1'; return [s.innerText, Object.hasOwn(HTMLScriptElement.prototype, 'textContent')]; }",
+                "1,true",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn queries_about_commands_look_at_the_selection() {
+    let mut f = fixture();
+    f.run(ATTEMPT);
+    f.run("const host = document.body.appendChild(document.createElement('div')); host.setAttribute('contenteditable', ''); host.append('one '); const b = host.appendChild(document.createElement('b')); b.textContent = 'two'; const ask = c => [document.queryCommandEnabled(c), document.queryCommandState(c), document.queryCommandIndeterm(c)].join();");
+    check(
+        &mut f,
+        &[
+            (
+                "{ getSelection().removeAllRanges(); return ask('bold'); }",
+                "false,false,false",
+            ),
+            (
+                "{ getSelection().selectAllChildren(b); return [ask('underline'), ask('insertText'), ask('selectAll'), ask('nothing')].join(' '); }",
+                "true,false,false true,false,false true,false,false false,false,false",
+            ),
+            (
+                "{ getSelection().setBaseAndExtent(b.firstChild, 1, b.firstChild, 3); const s = getSelection(); return [s.baseNode === b.firstChild, s.baseOffset, s.extentOffset, s.getComposedRanges()[0] instanceof StaticRange]; }",
+                "true,1,3,true",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn small_members_have_their_behaviour() {
+    let mut f = fixture();
+    f.run(ATTEMPT);
+    f.run("const sheet = new CSSStyleSheet(); sheet.replaceSync('@media print { a { color: red } }'); const media = sheet.cssRules[0].media; const out = []; new Response('h\u{e9}').textStream().getReader().read().then(r => out.push(r.value)); const font = new FontFace('A', 'url(x)');");
+    check(
+        &mut f,
+        &[
+            (
+                "{ media.appendMedium('screen'); media.deleteMedium('print'); return [media.mediaText, media[0], media.length, sheet.cssRules[0].conditionText]; }",
+                "screen,screen,1,screen",
+            ),
+            (
+                "{ sheet.cssRules[0].media = 'all'; return sheet.cssRules[0].media.mediaText; }",
+                "all",
+            ),
+            (
+                "[FileReader.EMPTY, FileReader.prototype.DONE, new File([], 'a', { lastModified: 5 }).lastModifiedDate.getTime()]",
+                "0,2,5",
+            ),
+            (
+                "[new Request('/x', { referrerPolicy: 'origin', keepalive: true })].map(r => [r.referrerPolicy, r.keepalive, r.duplex])",
+                "origin,true,half",
+            ),
+            (
+                "new Request('/x', { referrerPolicy: 'zz' })",
+                "TypeError: Failed to construct 'Request': Failed to read the 'referrerPolicy' property from 'RequestInit': The provided value 'zz' is not a valid enum value of type ReferrerPolicy.",
+            ),
+            (
+                "{ const d = document.createElement('div'), t = document.createElement('p'); d.append(t); t.outerText = 'x\\ny'; return d.innerHTML; }",
+                "x<br>y",
+            ),
+            (
+                "[...navigator.plugins].map(p => p.name)",
+                "PDF Viewer,Chrome PDF Viewer,Chromium PDF Viewer,Microsoft Edge PDF Viewer,WebKit built-in PDF",
+            ),
+            (
+                "(font.family = 'B', font.weight = '700', [font.family, font.weight])",
+                "B,700",
+            ),
+            (
+                "{ const a = new TaskController(), s = TaskSignal.any([a.signal], { priority: 'background' }); a.abort(1); return [s.aborted, s.reason, s.priority]; }",
+                "true,1,background",
+            ),
+            (
+                "[DOMRect.fromRect({ x: 1, width: 2 }) instanceof DOMRect, DOMRect.fromRect({ x: 1, width: 2 }).right]",
+                "true,3",
+            ),
+            (
+                "[document.createElement('marquee').loop, document.createElement('marquee').scrollAmount]",
+                "-1,6",
+            ),
+            (
+                "{ document.createElement('marquee').loop = 0; }",
+                "IndexSizeError: Failed to set the 'loop' property on 'HTMLMarqueeElement': The provided value (0) is neither positive nor -1.",
+            ),
+            (
+                "[Error.stackTraceLimit, Object.getOwnPropertyDescriptor(Error, 'stackTraceLimit').writable]",
+                "10,true",
+            ),
+            ("out", "h\u{e9}"),
+        ],
+    );
+}
+
+/// The resource timing buffer says when it is full; what then waits is
+/// recorded once the page has made room.
+#[test]
+fn a_full_resource_timing_buffer_fires_an_event() {
+    let mut f = fixture();
+    f.run("globalThis.full = 0; performance.setResourceTimingBufferSize(1); performance.onresourcetimingbufferfull = e => { full++; performance.setResourceTimingBufferSize(9); };");
+    let now = std::time::Instant::now();
+    for i in 0..3 {
+        f.ctx
+            .resource_timing(&lumen_common::script::ResourceTiming {
+                url: format!("https://example.com/{i}.png"),
+                initiator: "img".to_owned(),
+                start: now,
+                end: now + Duration::from_millis(1),
+                transfer_size: 10,
+                encoded_body_size: 10,
+                decoded_body_size: 10,
+                tainting: lumen_common::net::Tainting::Basic,
+                fetch: None,
+            });
+    }
+    f.pump_until(Duration::from_millis(100), |_| false);
+    assert_eq!(
+        f.eval(
+            "[full, performance.getEntriesByType('resource').map(e => e.name.slice(-5))].join()"
+        ),
+        "1,0.png,1.png,2.png"
+    );
+}
+
+/// The engine refuses calls with fewer arguments than a function requires:
+/// these are enough of them.
+#[test]
+fn calls_with_the_required_arguments_pass() {
+    let mut f = fixture();
+    f.run(
+        "const calls = [() => matchMedia('all').addEventListener('change', () => {}), () => matchMedia('all').removeEventListener('change', () => {}), () => matchMedia('all').addListener(() => {}),
+           () => screen.addEventListener('change', () => {}), () => visualViewport.addEventListener('resize', () => {}), () => new XMLHttpRequest().addEventListener('load', () => {}),
+           () => CSS.supports('display: grid'), () => console.table(), () => document.createTreeWalker(document), () => document.importNode(document.body), () => new URLSearchParams('a=1').has('a'),
+           () => document.body.scrollIntoView(), () => scrollTo(0, 0), () => scrollBy(), () => history.go(), () => performance.measure('q'), () => getSelection().collapse(null), () => new Event('x').initEvent('y'),
+           () => clearTimeout(), () => getComputedStyle(document.body), () => new Option(), () => document.createElement('div').animate([], 1).addEventListener('finish', () => {})];
+         const refused = calls.map(c => { try { c(); return ''; } catch (e) { return c + ': ' + e.message; } }).filter(Boolean).join(' | ');",
+    );
+    assert_eq!(f.eval("refused"), "");
 }

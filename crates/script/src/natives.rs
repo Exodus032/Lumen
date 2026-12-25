@@ -83,7 +83,7 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "rtc" => RTC,
         "mstream" | "recorder" => MSTREAM,
         "webgl" => WEBGL,
-        "sw" | "swglobal" => SW,
+        "sw" | "swglobal" | "swmore" => SW,
         "worker" => MESSAGING,
         "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" | "realms" => INTERFACES,
         "elements" | "svgparts" | "internals" | "named" => ELEMENTS,
@@ -501,7 +501,7 @@ fn check_insert(
     let hierarchy = |m: &str| Err(dom_err(ctx, "HierarchyRequestError", m));
     let pk = kind(doc, parent);
     if !matches!(pk, 1 | 9 | 11) {
-        return hierarchy("The new child element cannot be inserted into a node of this type.");
+        return hierarchy("This node type does not support this method.");
     }
     // Host-including: a host cannot go into its own shadow tree either, a
     // template not into its content.
@@ -546,14 +546,16 @@ fn check_insert(
             .filter(|&&n| doc.node(n).is_element())
             .count();
         if incoming.iter().any(|&n| doc.node(n).is_text()) {
-            return hierarchy("Text nodes cannot be children of the document.");
+            return hierarchy(
+                "Nodes of type '#text' may not be inserted inside nodes of type '#document'.",
+            );
         }
         let existing = doc
             .children(parent)
             .filter(|&n| n != child && doc.node(n).is_element())
             .count();
         if elements + existing > 1 {
-            return hierarchy("Only one element on Document allowed.");
+            return hierarchy("Only one element on document allowed.");
         }
     }
     Ok(())
@@ -977,6 +979,19 @@ fn screen_metrics() -> Option<[f64; 6]> {
     ])
 }
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn monitors() -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
+    // SAFETY: a plain metric query.
+    unsafe { GetSystemMetrics(SM_CMONITORS) }
+}
+
+#[cfg(not(windows))]
+fn monitors() -> i32 {
+    1
+}
+
 #[cfg(not(windows))]
 fn screen_metrics() -> Option<[f64; 6]> {
     None
@@ -1136,7 +1151,8 @@ pub(crate) fn script_request(desc: &Object<'_>, destination: Destination) -> Res
             .or_else(|| body.map(String::into_bytes)),
         mode: match mode.as_deref() {
             Some("no-cors") => Mode::NoCors,
-            Some("same-origin") => Mode::SameOrigin,
+            // (A service worker sends on the navigation it was given.)
+            Some("same-origin" | "navigate") => Mode::SameOrigin,
             _ => Mode::Cors,
         },
         credentials: match credentials.as_deref() {
@@ -1158,6 +1174,9 @@ pub(crate) fn script_request(desc: &Object<'_>, destination: Destination) -> Res
         integrity: desc
             .get::<_, Option<String>>("integrity")?
             .unwrap_or_default(),
+        referrer_policy: desc
+            .get::<_, Option<String>>("referrerPolicy")?
+            .and_then(|p| ReferrerPolicy::parse(&p)),
     })
 }
 
@@ -1493,7 +1512,7 @@ pub(crate) fn console_level(level: u8) -> ConsoleLevel {
 /// Media facts for `matchMedia`; `prefers-color-scheme` is the user's
 /// preference from the viewport info; a running script means scripting
 /// is enabled.
-fn media_context(s: &Shared) -> MediaContext {
+pub(crate) fn media_context(s: &Shared) -> MediaContext {
     let vp = s.host.borrow().viewport();
     MediaContext {
         viewport: vp.size,
@@ -1714,6 +1733,25 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                 crate::realm::fix_interface(&ctx, &object, is_ctor, lock)
             },
         )?,
+    )?;
+    n.set(
+        "member",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, func: Value<'js>, home: Value<'js>, promise: bool| {
+                crate::realm::mark_member(&ctx, &func, &home, promise)
+            },
+        )?,
+    )?;
+    n.set(
+        "failed",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>| crate::realm::call_prefix(&ctx))?,
+    )?;
+    n.set(
+        "illegal",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>| {
+            crate::realm::illegal_constructor(&ctx)
+        })?,
     )?;
     // The names of all chunks with lazy globals.
     n.set(
@@ -2219,7 +2257,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                 return Err(dom_err(
                     &ctx,
                     "NotSupportedError",
-                    "Cloning the document is not supported.",
+                    "The node provided is a document, which may not be imported.",
                 ));
             }
             Ok(d.clone_node(id, deep).index() as u32)
@@ -2360,10 +2398,14 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         })?;
         match r {
             Ok(v) => Ok(ids(v)),
-            Err(Error::Syntax(m)) => Err(dom_err(
+            Err(Error::Syntax(_)) => Err(dom_err(
                 &ctx,
                 "SyntaxError",
-                &format!("'{sel}' is not a valid selector: {m}"),
+                &if sel.is_empty() {
+                    "The provided selector is empty.".to_owned()
+                } else {
+                    format!("'{sel}' is not a valid selector.")
+                },
             )),
             Err(e) => Err(dom_err(&ctx, "NotSupportedError", &e.to_string())),
         }
@@ -2384,10 +2426,14 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         })?;
         match r {
             Ok(v) => Ok(v),
-            Err(Error::Syntax(m)) => Err(dom_err(
+            Err(Error::Syntax(_)) => Err(dom_err(
                 &ctx,
                 "SyntaxError",
-                &format!("'{sel}' is not a valid selector: {m}"),
+                &if sel.is_empty() {
+                    "The provided selector is empty.".to_owned()
+                } else {
+                    format!("'{sel}' is not a valid selector.")
+                },
             )),
             Err(e) => Err(dom_err(&ctx, "NotSupportedError", &e.to_string())),
         }
@@ -2602,6 +2648,25 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                 vec![w, h, 0.0, 0.0, w, h]
             }
         }
+    });
+    // How many monitors there are (`screen.isExtended`).
+    def!("screens", |sh| {
+        let _ = &sh;
+        monitors()
+    });
+    // The tab gave up this document while hidden and loaded it again.
+    def!("wasDiscarded", |sh| sh
+        .host
+        .borrow()
+        .session_entry()
+        .discarded);
+    // Whether the document has its cookies where it is
+    // (`document.hasStorageAccess()`).
+    def!("storageAccess", |sh| {
+        let client = sh.client();
+        sh.origin().is_tuple()
+            && !(sh.services.prefs.get().block_third_party_cookies
+                && lumen_common::site::is_third_party(&client.url, &client.top_level))
     });
     // `currentSrc` of an `<img>` ("": it has no source).
     def!("imgSource", |sh,
@@ -3624,10 +3689,21 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     def!("perfSetLimit", |sh, n: f64| {
         let limit = n.clamp(0.0, 10000.0) as usize;
         sh.perf_limit.set(limit);
-        let mut rows = sh.perf_resources.borrow_mut();
-        while rows.len() > limit {
-            rows.pop_front();
+    });
+    // Resources that found the buffer full move in as far as there is room;
+    // how many still wait (`drop`: none does any more).
+    def!("perfOverflow", |sh, drop: bool| -> usize {
+        let mut waiting = sh.perf_overflow.borrow_mut();
+        if drop {
+            waiting.clear();
         }
+        let mut rows = sh.perf_resources.borrow_mut();
+        while rows.len() < sh.perf_limit.get()
+            && let Some(row) = waiting.pop_front()
+        {
+            rows.push_back(row);
+        }
+        waiting.len()
     });
 
     // --- encoding --------------------------------------------------------------------------------
@@ -3701,35 +3777,6 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         device_memory()
     });
     def!("userAgent", |sh| sh.user_agent());
-    // Why `document.domain` cannot be set to `domain`. (Nothing changes where
-    // it can: every origin has an agent cluster of its own.)
-    def!("domainRefusal", |sh, domain: String| {
-        use lumen_common::site;
-        let origin = sh.origin();
-        let sandboxed =
-            sh.with_doc(|d| (d.security.as_ref()).is_some_and(|s| s.sandbox != Sandbox::NONE));
-        let own = match &origin {
-            lumen_common::Origin::Tuple(_, host, _) if !sandboxed => host.to_string(),
-            _ => {
-                return Nullable(Some(
-                    "Assignment is forbidden for sandboxed iframes.".to_owned(),
-                ));
-            }
-        };
-        let domain = domain.to_ascii_lowercase();
-        let covers = own
-            .strip_suffix(&domain)
-            .is_some_and(|sub| sub.is_empty() || sub.ends_with('.'));
-        Nullable(if domain.is_empty() {
-            Some(format!("'{domain}' is an empty domain."))
-        } else if !covers {
-            Some(format!("'{domain}' is not a suffix of '{own}'."))
-        } else if domain != own && site::registrable_domain(&domain).is_none() {
-            Some(format!("'{domain}' is a top-level domain."))
-        } else {
-            None
-        })
-    });
     // `performance.memory`: the heap limit and what the heap holds.
     def!("heap", |sh, ctx: Ctx<'js>| vec![
         sh.limits.memory_limit as f64,

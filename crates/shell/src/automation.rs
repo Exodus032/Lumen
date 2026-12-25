@@ -110,9 +110,9 @@ pub enum Command {
     /// <names>`): Allow / "Allow while visiting the site", "Allow this
     /// time", Block / "Never allow", or ✕.
     Permission(lumen_common::permissions::Answer),
-    /// `notification click|close`: the user clicks or closes the newest
-    /// page notification (announced as `lumen-notification: …`).
-    Notification(bool),
+    /// `notification click [button]|close`: the user clicks (`Some`) or closes
+    /// the newest page notification (announced as `lumen-notification: …`).
+    Notification(Option<String>),
     /// `suggest <N>|<value>`: choose row `N` (0-based) or the row whose
     /// value is `<value>` of the open autofill list (announced as
     /// `lumen-suggestions: a|b (label)|…`).
@@ -268,9 +268,13 @@ pub fn parse(line: &str) -> Result<Command, String> {
             }))
         }
         "notification" => match rest.trim() {
-            "click" => Ok(Command::Notification(true)),
-            "close" => Ok(Command::Notification(false)),
-            other => Err(format!("notification needs click|close, not '{other}'")),
+            "close" => Ok(Command::Notification(None)),
+            other => match other.strip_prefix("click") {
+                Some(button) if button.is_empty() || button.starts_with(' ') => {
+                    Ok(Command::Notification(Some(button.trim().to_owned())))
+                }
+                _ => Err(format!("notification needs click|close, not '{other}'")),
+            },
         },
         "suggest" => {
             let arg = rest.trim_end();
@@ -627,10 +631,13 @@ mod tests {
         }
         assert!(parse("permission").is_err());
         assert!(parse("permission ignore").is_err(), "not a user answer");
-        assert_eq!(parse("notification click"), Ok(Command::Notification(true)));
+        for (line, button) in [("notification click", ""), ("notification click go", "go")] {
+            let command = Command::Notification(Some(button.to_owned()));
+            assert_eq!(parse(line), Ok(command));
+        }
         assert_eq!(
             parse("notification close"),
-            Ok(Command::Notification(false))
+            Ok(Command::Notification(None))
         );
         assert!(parse("notification open").is_err());
     }

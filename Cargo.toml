@@ -186,6 +186,8 @@ windows = { version = "0.101.0", default-features = false, features = [
 # features: our own Ogg page reader feeds it packets, so the `ogg` crate is not
 # linked (adds only `tinyvec`, already in the lock file, and `byteorder`).
 lewton = { version = "0.10.2", default-features = false }
+# MP3 (a safe port of minimp3; without SIMD and Layers I and II).
+nanomp3-core = { version = "0.2.0", default-features = false }
 
 # WebRTC media (lumen-rtc). Opus: a port of libopus 1.6.1 to safe Rust
 # (BSD-3-Clause; Windows has no Opus encoder). VP8: encoder and decoder,

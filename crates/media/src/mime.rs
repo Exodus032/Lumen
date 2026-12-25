@@ -5,9 +5,9 @@
 //! additionally validates the `width`/`height`/`framerate`/`eotf` parameters a
 //! page may pass.
 //!
-//! Supported containers: MP4/fMP4 with H.264/HEVC/AV1 + AAC/Opus/FLAC, WebM
-//! with VP8/VP9/AV1 + Opus/Vorbis, and the files without MSE support: Ogg with
-//! Vorbis/Opus/FLAC, native FLAC and WAV. Codecs are gated on the decoders
+//! Supported containers: MP4/fMP4 with H.264/HEVC/AV1/VP9 + AAC/Opus/FLAC/MP3,
+//! WebM with VP8/VP9/AV1 + Opus/Vorbis, bare MP3 and AAC (ADTS), and the files
+//! without MSE support: Ogg with Vorbis/Opus/FLAC, native FLAC and WAV. Codecs are gated on the decoders
 //! actually present at runtime: VP8/VP9 need the "VP9 Video Extensions"
 //! decoder MFT, HEVC that of its store package, Opus the built-in one. AV1
 //! always decodes.
@@ -20,7 +20,8 @@ use std::sync::LazyLock;
 
 use lumen_common::media::{CanPlay, MAX_VIDEO_FRAME};
 
-use crate::decode;
+use crate::audio::mpeg::Format;
+use crate::{decode, segment};
 
 /// Container flavour: which element/track the type is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +38,9 @@ enum Container {
     Ogg,
     Flac,
     Wav,
+    Mp3,
+    /// AAC with ADTS headers.
+    Adts,
 }
 
 /// A codec string this crate can decode.
@@ -58,10 +62,15 @@ pub enum CodecName {
         depth: u8,
         level: u8,
     },
-    /// `mp4a.40.<objectType>` (AAC-LC 2, HE-AAC 5, HE-AACv2 29).
+    /// `mp4a.40.<objectType>` (AAC-LC 2, HE-AAC 5, HE-AACv2 29), or
+    /// `mp4a.66` and `mp4a.67` (MPEG-2 AAC).
     Aac {
         object_type: u8,
     },
+    /// `mp4a.40`: MPEG-4 audio of some type.
+    Mpeg4Audio,
+    /// `mp3`, `mp4a.69` or `mp4a.6B`.
+    Mp3,
     /// `vp8` or `vp09.PP.LL.DD`.
     Vp8,
     Vp9,
@@ -101,7 +110,10 @@ fn parse(mime: &str) -> Option<Parsed> {
     let essence = parts.next()?.trim().to_ascii_lowercase();
     let (kind, container) = match essence.as_str() {
         "video/mp4" => (Kind::Video, Container::Mp4),
-        "audio/mp4" => (Kind::Audio, Container::Mp4),
+        "audio/mp4" | "audio/x-m4a" => (Kind::Audio, Container::Mp4),
+        "video/x-m4v" => (Kind::Video, Container::Mp4),
+        "audio/mpeg" | "audio/mp3" | "audio/x-mp3" => (Kind::Audio, Container::Mp3),
+        "audio/aac" => (Kind::Audio, Container::Adts),
         "video/webm" => (Kind::Video, Container::Webm),
         "audio/webm" => (Kind::Audio, Container::Webm),
         "audio/ogg" | "video/ogg" | "application/ogg" => (Kind::Audio, Container::Ogg),
@@ -145,6 +157,10 @@ fn classify(codec: &str) -> Option<CodecName> {
         "vorbis" => return Some(CodecName::Vorbis),
         "flac" | "fLaC" => return Some(CodecName::Flac),
         "1" => return Some(CodecName::Pcm),
+        "mp3" | "mp4a.69" | "mp4a.6B" => return Some(CodecName::Mp3),
+        "mp4a.66" => return Some(CodecName::Aac { object_type: 1 }),
+        "mp4a.67" => return Some(CodecName::Aac { object_type: 2 }),
+        "mp4a.40" => return Some(CodecName::Mpeg4Audio),
         _ => {}
     }
     if let Some(rest) = codec
@@ -156,7 +172,6 @@ fn classify(codec: &str) -> Option<CodecName> {
     if let Some(rest) = codec.strip_prefix("av01.") {
         return av1(rest);
     }
-    let codec = codec.to_ascii_lowercase();
     if let Some(rest) = codec.strip_prefix("avc1.") {
         if rest.len() != 6 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
@@ -172,14 +187,13 @@ fn classify(codec: &str) -> Option<CodecName> {
     }
     if let Some(rest) = codec.strip_prefix("mp4a.40.") {
         let object_type: u8 = rest.parse().ok()?;
-        // AAC-LC, HE-AAC (SBR) and HE-AACv2 (PS). Raw MP3-in-MP4 (.34) is not
-        // demuxed by this crate.
+        // AAC-LC, HE-AAC (SBR) and HE-AACv2 (PS).
         if matches!(object_type, 2 | 5 | 29) {
             return Some(CodecName::Aac { object_type });
         }
         return None;
     }
-    if codec == "vp8" {
+    if codec == "vp8" || codec == "vp8.0" {
         return Some(CodecName::Vp8);
     }
     if codec == "vp9" {
@@ -187,11 +201,14 @@ fn classify(codec: &str) -> Option<CodecName> {
     }
     if let Some(rest) = codec.strip_prefix("vp09.") {
         // vp09.PP.LL.DD[.CC.CP.TC.MC]: profile, level, bit depth and
-        // optional colour fields. Numeric fields are all we need to accept.
-        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-            return Some(CodecName::Vp9);
-        }
-        return None;
+        // optional colour fields, all of two digits. (The decoder of Windows
+        // has the profiles with 4:2:0.)
+        let parts: Vec<&str> = rest.split('.').collect();
+        let numbers = parts
+            .iter()
+            .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit()));
+        let known = matches!(parts[0], "00" | "02") && matches!(parts.len(), 3 | 7 | 8);
+        return (numbers && known).then_some(CodecName::Vp9);
     }
     None
 }
@@ -283,8 +300,12 @@ fn fits_container(container: Container, kind: Kind, codec: CodecName) -> bool {
         CodecName::Av1 { .. } => {
             matches!(container, Container::Mp4 | Container::Webm) && kind == Kind::Video
         }
-        CodecName::Aac { .. } => container == Container::Mp4,
-        CodecName::Vp8 | CodecName::Vp9 => container == Container::Webm && kind == Kind::Video,
+        CodecName::Aac { .. } | CodecName::Mpeg4Audio => container == Container::Mp4,
+        CodecName::Mp3 => matches!(container, Container::Mp4 | Container::Mp3),
+        CodecName::Vp8 => container == Container::Webm && kind == Kind::Video,
+        CodecName::Vp9 => {
+            matches!(container, Container::Mp4 | Container::Webm) && kind == Kind::Video
+        }
         // An audio codec listed on a `video/webm` type is legal (as one of
         // two entries); only the full list decides.
         CodecName::Opus => matches!(container, Container::Webm | Container::Mp4 | Container::Ogg),
@@ -324,6 +345,8 @@ fn available(codec: CodecName) -> bool {
         CodecName::Avc1 { .. }
         | CodecName::Av1 { .. }
         | CodecName::Aac { .. }
+        | CodecName::Mpeg4Audio
+        | CodecName::Mp3
         | CodecName::Vorbis
         | CodecName::Flac
         | CodecName::Pcm => true,
@@ -341,7 +364,7 @@ pub fn can_play(mime: &str) -> CanPlay {
     if parsed.codecs.is_empty() {
         return match parsed.container {
             // The type names the codec.
-            Container::Flac => CanPlay::Probably,
+            Container::Flac | Container::Mp3 | Container::Adts => CanPlay::Probably,
             // The container is understood but the codec is unknown.
             _ => CanPlay::Maybe,
         };
@@ -354,11 +377,17 @@ pub fn can_play(mime: &str) -> CanPlay {
         let Some(classified) = classify(codec) else {
             return CanPlay::No;
         };
-        if !fits_container(parsed.container, parsed.kind, classified) {
+        // (The short name is WebM's own.)
+        if !fits_container(parsed.container, parsed.kind, classified)
+            || (parsed.container == Container::Mp4 && codec == "vp9")
+        {
             return CanPlay::No;
         }
         if !available(classified) {
             return CanPlay::No;
+        }
+        if classified == CodecName::Mpeg4Audio {
+            best = CanPlay::Maybe;
         }
         match level_of(classified) {
             Level::Smooth => {}
@@ -378,14 +407,23 @@ pub fn is_type_supported(mime: &str) -> bool {
     let Some(parsed) = parse(mime) else {
         return false;
     };
-    if parsed.codecs.is_empty() || !matches!(parsed.container, Container::Mp4 | Container::Webm) {
-        return false;
+    match parsed.essence.as_str() {
+        // Their types say it all.
+        "audio/mpeg" | "audio/aac" => return parsed.codecs.is_empty(),
+        "video/mp4" | "audio/mp4" | "video/webm" | "audio/webm" if !parsed.codecs.is_empty() => {}
+        _ => return false,
     }
     for codec in &parsed.codecs {
         let Some(classified) = classify(codec) else {
             return false;
         };
-        if !fits_container(parsed.container, parsed.kind, classified) {
+        if !fits_container(parsed.container, parsed.kind, classified)
+            || (parsed.container == Container::Mp4 && codec == "vp9")
+            || matches!(
+                classified,
+                CodecName::Mp3 | CodecName::Mpeg4Audio | CodecName::Aac { object_type: 1 }
+            )
+        {
             return false;
         }
         if !available(classified) {
@@ -469,9 +507,15 @@ pub fn essence(mime: &str) -> Option<String> {
     parse(mime).map(|p| p.essence)
 }
 
-/// Whether the essence names a WebM container (used to pick the MSE parser).
-pub fn is_webm(mime: &str) -> bool {
-    parse(mime).is_some_and(|p| p.container == Container::Webm)
+/// The parser of a supported source-buffer type.
+pub fn container(mime: &str) -> Option<segment::Container> {
+    Some(match parse(mime)?.container {
+        Container::Mp4 => segment::Container::Mp4,
+        Container::Webm => segment::Container::Webm,
+        Container::Mp3 => segment::Container::Mpeg(Format::Mp3),
+        Container::Adts => segment::Container::Mpeg(Format::Adts),
+        Container::Ogg | Container::Flac | Container::Wav => return None,
+    })
 }
 
 #[cfg(test)]
@@ -520,7 +564,6 @@ mod tests {
             assert!(is_type_supported(&mime), "{mime}");
         }
         assert_eq!(can_play("audio/mp4; codecs=\"mp4a.40.34\""), CanPlay::No);
-        assert_eq!(can_play("audio/aac"), CanPlay::No);
         assert!(!is_type_supported("audio/mp4; codecs=\"mp4a.40.34\""));
     }
 
@@ -561,8 +604,8 @@ mod tests {
             "video/webm; codecs=\"hvc1.1.6.L93.B0\"",
             "audio/mp4; codecs=\"av01.0.05M.08\"",
             "audio/mp4; codecs=\"ec-3\"",
-            "audio/mpeg",
-            "video/mp4; codecs=\"vp09.00.10.08\"",
+            "video/mp4; codecs=\"vp09.01.10.08\"",
+            "video/mp4; codecs=\"vp09.00.10\"",
             "application/octet-stream",
         ] {
             assert_eq!(can_play(mime), CanPlay::No, "{mime}");
@@ -748,7 +791,55 @@ mod tests {
             essence("Video/WebM; codecs=vp9").as_deref(),
             Some("video/webm")
         );
-        assert!(is_webm("audio/webm; codecs=opus"));
-        assert!(!is_webm("audio/mp4; codecs=mp4a.40.2"));
+    }
+
+    /// Chrome 159's answers for MP3, AAC and VP9 in MP4.
+    #[test]
+    fn mpeg_types_answer_like_chrome() {
+        use CanPlay::{Maybe, No, Probably};
+        for (mime, plays, source) in [
+            ("audio/mpeg", Probably, true),
+            ("audio/mp3", Probably, false),
+            ("audio/x-mp3", Probably, false),
+            ("audio/mpeg3", No, false),
+            ("audio/aac", Probably, true),
+            ("audio/aacp", No, false),
+            ("audio/x-m4a", Maybe, false),
+            ("audio/x-m4a; codecs=\"mp4a.40.2\"", Probably, false),
+            ("video/x-m4v", Maybe, false),
+            ("video/x-m4v; codecs=\"avc1.42E01E\"", Probably, false),
+            ("audio/mpeg; codecs=\"\"", Probably, true),
+            ("audio/mpeg; codecs=\"mp3\"", Probably, false),
+            ("audio/mpeg; codecs=\"mp4a.69\"", Probably, false),
+            ("audio/mpeg; codecs=\"mp4a.6B\"", Probably, false),
+            ("audio/mpeg; codecs=\"mp4a.40.2\"", No, false),
+            ("audio/mpeg; codecs=\"mp4a.40.34\"", No, false),
+            ("audio/aac; codecs=\"mp4a.40.2\"", No, false),
+            ("audio/aac; codecs=\"mp3\"", No, false),
+            ("audio/mp4; codecs=\"mp3\"", Probably, false),
+            ("audio/mp4; codecs=\"mp4a.69\"", Probably, false),
+            ("audio/mp4; codecs=\"mp4a.6B\"", Probably, false),
+            ("audio/mp4; codecs=\"mp4a.6b\"", No, false),
+            ("audio/mp4; codecs=\"mp4a.67\"", Probably, true),
+            ("audio/mp4; codecs=\"mp4a.66\"", Probably, false),
+            ("audio/mp4; codecs=\"mp4a.40\"", Maybe, false),
+            ("audio/mp4; codecs=\"mp4a\"", No, false),
+            ("video/mp4; codecs=\"mp4a.69\"", Probably, false),
+            ("video/mp4; codecs=\"vp9\"", No, false),
+            ("video/mp4; codecs=\"vp8\"", No, false),
+        ] {
+            assert_eq!(can_play(mime), plays, "{mime}");
+            assert_eq!(is_type_supported(mime), source, "{mime}");
+        }
+        for mime in [
+            "video/mp4; codecs=\"vp09.00.10.08\"",
+            "video/mp4; codecs=\"vp09.02.10.10\"",
+            "video/mp4; codecs=\"vp09.00.10.08, mp4a.40.2\"",
+        ] {
+            let decodes = decode::vp9_available();
+            let expected = if decodes { Probably } else { No };
+            assert_eq!(can_play(mime), expected, "{mime}");
+            assert_eq!(is_type_supported(mime), decodes, "{mime}");
+        }
     }
 }

@@ -284,7 +284,8 @@ impl PromptLayout {
 
 /// A shown page notification: who showed it and its toast.
 struct Shown {
-    tab: TabId,
+    /// `None`: a service worker did.
+    tab: Option<TabId>,
     origin: String,
     store: Arc<PermissionStore>,
     #[cfg(windows)]
@@ -312,15 +313,18 @@ pub fn notification_marker(req: &NotificationRequest) -> String {
     )
 }
 
-/// Show `req` for `tab` (a toast, or the automation line). `event` is
-/// called with `(id, clicked)` from any thread when the user clicks or
-/// closes it; `icon` is the fetched icon file, if any.
+/// Called with a notification's id and the button clicked (empty: none), or
+/// `None` when the user closed it; from any thread.
+pub type NotificationListener = Arc<dyn Fn(u64, Option<String>) + Send + Sync>;
+
+/// Show `req` for `tab` (a toast, or the automation line); `icon` is the
+/// fetched icon file, if any.
 pub fn show_notification(
-    tab: TabId,
+    tab: Option<TabId>,
     req: &NotificationRequest,
     store: Arc<PermissionStore>,
     icon: Option<std::path::PathBuf>,
-    event: Arc<dyn Fn(u64, bool) + Send + Sync>,
+    event: NotificationListener,
 ) {
     let mut map = shown();
     if std::env::var_os("LUMEN_AUTOMATION").is_some() {
@@ -374,25 +378,25 @@ pub fn newest_notification() -> Option<u64> {
     shown().keys().max().copied()
 }
 
-/// The user clicked (`click`) or closed notification `id`: tell its
-/// documents; returns the tab that showed it (a click focuses it).
-pub fn notification_event(id: u64, click: bool) -> Option<TabId> {
+/// The user clicked (`button`) or closed (`None`) notification `id`: tell its
+/// documents and workers; returns the tab that showed it (a click focuses it).
+pub fn notification_event(id: u64, button: Option<&str>) -> Option<TabId> {
     let (tab, origin, store) = {
         let mut map = shown();
-        let s = if click {
+        let s = if button.is_some() {
             map.get(&id)?
         } else {
             &map.remove(&id)?
         };
         (s.tab, s.origin.clone(), s.store.clone())
     };
-    let kind = if click {
+    let kind = if button.is_some() {
         lumen_common::permissions::NotificationEventKind::Click
     } else {
         lumen_common::permissions::NotificationEventKind::Close
     };
-    store.notification_event(&origin, id, kind);
-    Some(tab)
+    store.notification_event(&origin, id, kind, button.unwrap_or_default());
+    tab
 }
 
 #[cfg(windows)]
@@ -404,10 +408,10 @@ mod toast {
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
     use windows::UI::Notifications::{
-        ToastDismissalReason, ToastDismissedEventArgs, ToastNotification, ToastNotificationManager,
-        ToastNotifier,
+        ToastActivatedEventArgs, ToastDismissalReason, ToastDismissedEventArgs, ToastNotification,
+        ToastNotificationManager, ToastNotifier,
     };
-    use windows::core::{HSTRING, IInspectable, Ref};
+    use windows::core::{HSTRING, IInspectable, Interface, Ref};
 
     /// Lumen's AppUserModelID (registered per user on first use).
     const AUMID: &str = "Lumen.Browser";
@@ -473,6 +477,17 @@ mod toast {
             ));
         }
         x.push_str("</binding></visual>");
+        if !req.actions.is_empty() {
+            x.push_str("<actions>");
+            for (name, title) in &req.actions {
+                x.push_str(&format!(
+                    "<action content=\"{}\" arguments=\"{}\"/>",
+                    xml_escape(title),
+                    xml_escape(name)
+                ));
+            }
+            x.push_str("</actions>");
+        }
         if req.silent {
             x.push_str("<audio silent=\"true\"/>");
         }
@@ -486,7 +501,7 @@ mod toast {
     pub(super) fn show(
         req: &NotificationRequest,
         icon: Option<&Path>,
-        event: Arc<dyn Fn(u64, bool) + Send + Sync>,
+        event: super::NotificationListener,
     ) -> windows::core::Result<ToastNotification> {
         let doc = XmlDocument::new()?;
         doc.LoadXml(&HSTRING::from(xml(req, icon)))?;
@@ -501,8 +516,12 @@ mod toast {
         let id = req.id;
         let clicked = Arc::clone(&event);
         toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
-            move |_, _| {
-                clicked(id, true);
+            move |_, args: Ref<'_, IInspectable>| {
+                let args = args
+                    .as_ref()
+                    .and_then(|a| a.cast::<ToastActivatedEventArgs>().ok());
+                let button = args.and_then(|a| a.Arguments().ok());
+                clicked(id, Some(button.unwrap_or_default().to_string_lossy()));
                 Ok(())
             },
         ))?;
@@ -514,7 +533,7 @@ mod toast {
                 if let Some(args) = args.as_ref()
                     && args.Reason()? == ToastDismissalReason::UserCanceled
                 {
-                    event(id, false);
+                    event(id, None);
                 }
                 Ok(())
             },
@@ -828,13 +847,14 @@ mod tests {
             title: "A <b> & \"c\"".into(),
             body: "line".into(),
             silent: true,
+            actions: vec![("a&b".into(), "Go".into())],
             ..NotificationRequest::default()
         };
         assert_eq!(
             toast::xml(&req, None),
             "<toast><visual><binding template=\"ToastGeneric\"><text>A &lt;b&gt; &amp; &quot;c&quot;</text>\
              <text>line</text><text placement=\"attribution\">chat.test</text></binding></visual>\
-             <audio silent=\"true\"/></toast>"
+             <actions><action content=\"Go\" arguments=\"a&amp;b\"/></actions><audio silent=\"true\"/></toast>"
         );
     }
 }

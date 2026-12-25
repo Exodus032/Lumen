@@ -203,6 +203,8 @@ pub struct NotificationRequest {
     pub tag: String,
     pub silent: bool,
     pub require_interaction: bool,
+    /// Buttons: their name and title.
+    pub actions: Vec<(String, String)>,
 }
 
 /// A notification change requested by a page
@@ -237,6 +239,8 @@ pub enum SiteEvent {
         origin: String,
         id: u64,
         kind: NotificationEventKind,
+        /// The button clicked (empty: the notification itself).
+        action: String,
     },
 }
 
@@ -631,11 +635,18 @@ impl PermissionStore {
     }
 
     /// The user clicked or closed a notification of `origin`.
-    pub fn notification_event(&self, origin: &str, id: u64, kind: NotificationEventKind) {
+    pub fn notification_event(
+        &self,
+        origin: &str,
+        id: u64,
+        kind: NotificationEventKind,
+        action: &str,
+    ) {
         self.notify(&SiteEvent::Notification {
             origin: origin.to_owned(),
             id,
             kind,
+            action: action.to_owned(),
         });
     }
 

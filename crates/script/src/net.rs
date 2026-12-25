@@ -29,6 +29,8 @@ pub(crate) struct ScriptRequest {
     pub redirect: Redirect,
     /// `integrity` metadata.
     pub integrity: String,
+    /// The request's own referrer policy.
+    pub referrer_policy: Option<lumen_common::net::ReferrerPolicy>,
 }
 
 /// A finished response visible to script.
@@ -149,6 +151,9 @@ pub(crate) fn plan(client: &Client, base: &Url, req: ScriptRequest) -> Result<Re
     request.cache = req.cache;
     request.unsafe_request = true;
     request.redirect = req.redirect;
+    if let Some(policy) = req.referrer_policy {
+        request.referrer_policy = policy;
+    }
     if let (Some(integrity), _) = Integrity::parse(&req.integrity) {
         request.set_integrity(integrity.into());
     }
@@ -285,6 +290,7 @@ mod tests {
             cache: CacheMode::Default,
             redirect: Redirect::Follow,
             integrity: String::new(),
+            referrer_policy: None,
         }
     }
 

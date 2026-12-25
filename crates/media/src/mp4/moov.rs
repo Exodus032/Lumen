@@ -6,6 +6,7 @@ use super::sps::{self, Colour, Matrix, Range as SampleRange};
 use super::{av1, hevc};
 use crate::audio::flac::StreamInfo;
 use crate::audio::wav::PcmFormat;
+use crate::convert::Options;
 
 /// Samples of one movie whose shared size takes no space in the file: about
 /// 12 hours of AAC. Without a limit a tiny file states billions of them.
@@ -66,7 +67,7 @@ pub enum Codec {
         matrix: sps::Matrix,
         range: sps::Range,
     },
-    /// VP9 in WebM.
+    /// VP9 in WebM or MP4.
     Vp9 {
         width: u32,
         height: u32,
@@ -90,6 +91,10 @@ pub enum Codec {
         channels: u16,
         bits: u16,
     },
+    Mp3 {
+        rate: u32,
+        channels: u16,
+    },
     Pcm {
         format: PcmFormat,
         rate: u32,
@@ -109,6 +114,7 @@ impl Codec {
             | Codec::Opus { .. }
             | Codec::Vorbis { .. }
             | Codec::Flac { .. }
+            | Codec::Mp3 { .. }
             | Codec::Pcm { .. } => Kind::Audio,
         }
     }
@@ -116,8 +122,13 @@ impl Codec {
     /// What the container states about the colours of a codec whose own
     /// description only the decoder reads.
     pub(crate) fn set_colour(&mut self, stated: Colour) {
-        if let Codec::Hevc { colour, .. } | Codec::Av1 { colour, .. } = self {
-            *colour = stated.or(*colour);
+        match self {
+            Codec::Hevc { colour, .. } | Codec::Av1 { colour, .. } => *colour = stated.or(*colour),
+            Codec::Vp9 { matrix, range, .. } => {
+                *matrix = stated.matrix.unwrap_or(*matrix);
+                *range = stated.range.unwrap_or(*range);
+            }
+            _ => {}
         }
     }
 
@@ -128,6 +139,7 @@ impl Codec {
             | Codec::Opus { rate, channels, .. }
             | Codec::Vorbis { rate, channels, .. }
             | Codec::Flac { rate, channels, .. }
+            | Codec::Mp3 { rate, channels }
             | Codec::Pcm { rate, channels, .. } => Some((rate, channels)),
             Codec::Avc { .. }
             | Codec::Hevc { .. }
@@ -703,7 +715,7 @@ fn parse_stsd(body: &[u8], track: &mut Track) -> Result<(), String> {
     let entry_end = (8 + header.size as usize).min(body.len());
     let entry = &body[entry_start.min(entry_end)..entry_end];
     match &header.kind {
-        b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"av01" => parse_visual(entry, track)?,
+        b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"av01" | b"vp09" => parse_visual(entry, track)?,
         b"mp4a" => track.codec = parse_mp4a(entry)?,
         b"Opus" => track.codec = parse_opus(entry),
         b"fLaC" => track.codec = parse_flac(entry),
@@ -730,6 +742,7 @@ fn parse_visual(entry: &[u8], track: &mut Track) -> Result<(), String> {
             b"avcC" => track.codec = Some(parse_avcc(body)?),
             b"hvcC" => track.codec = Some(hevc::parse_hvcc(body, width, height)?),
             b"av1C" => track.codec = av1::parse_av1c(body, width, height),
+            b"vpcC" => track.codec = parse_vpcc(body, width, height),
             b"pasp" => {
                 let mut r = Reader::new(body);
                 track.pixel = r.u32().zip(r.u32());
@@ -804,12 +817,31 @@ fn parse_mp4a(entry: &[u8]) -> Result<Option<Codec>, String> {
     let Some(esds) = boxes::child(entry, 28, entry.len(), b"esds") else {
         return Ok(None);
     };
-    let asc = find_asc(esds).ok_or("esds has no AudioSpecificConfig")?;
+    let config = decoder_config(esds).ok_or("esds has no decoder configuration")?;
+    // MPEG-1 and MPEG-2 audio.
+    if matches!(config.first(), Some(0x69 | 0x6B)) {
+        return Ok(Some(Codec::Mp3 { rate, channels }));
+    }
+    let asc = find_asc(config).ok_or("esds has no AudioSpecificConfig")?;
     Ok(Some(Codec::Aac {
         asc,
         rate,
         channels,
     }))
+}
+
+/// A VPCodecConfigurationRecord behind its version and flags.
+fn parse_vpcc(vpcc: &[u8], width: u32, height: u32) -> Option<Codec> {
+    let &[_, _, _, _, _, _, format, _, _, matrix, ..] = vpcc else {
+        return None;
+    };
+    Some(Codec::Vp9 {
+        width,
+        height,
+        matrix: Matrix::from_code(u16::from(matrix))
+            .unwrap_or_else(|| Options::matrix_for_height(height)),
+        range: SampleRange::from_flag(format & 1 != 0),
+    })
 }
 
 /// `dOps` holds the OpusHead fields after the magic, in big endian and with
@@ -867,52 +899,50 @@ fn descriptor(data: &[u8], pos: usize) -> Option<(u8, usize, usize)> {
     Some((tag, p, len))
 }
 
-/// Extract the DecoderSpecificInfo (tag 5) from an `esds` payload.
-fn find_asc(esds: &[u8]) -> Option<Vec<u8>> {
+/// The DecoderConfigDescriptor (tag 4) of an `esds` payload.
+fn decoder_config(esds: &[u8]) -> Option<&[u8]> {
     // Usually after the full-box version/flags; tolerate a bare descriptor.
-    let attempt = |pos: usize| -> Option<Vec<u8>> {
+    [4, 0].into_iter().find_map(|pos| {
         let (tag, start, len) = descriptor(esds, pos)?;
-        if tag == 0x03 {
-            find_asc_in(esds, start, len)
-        } else {
-            None
+        if tag != 0x03 {
+            return None;
         }
-    };
-    attempt(4).or_else(|| attempt(0))
+        let end = start + len;
+        // ES_Descriptor: ES_ID (2), flags (1), optional fields.
+        let mut p = start + 2;
+        let flags = *esds.get(p)?;
+        p += 1;
+        if flags & 0x80 != 0 {
+            p += 2;
+        }
+        if flags & 0x40 != 0 {
+            p += 1 + *esds.get(p)? as usize;
+        }
+        if flags & 0x20 != 0 {
+            p += 2;
+        }
+        while p < end {
+            let (tag, start, len) = descriptor(esds, p)?;
+            if tag == 0x04 {
+                return Some(&esds[start..start + len]);
+            }
+            p = start + len;
+        }
+        None
+    })
 }
 
-fn find_asc_in(data: &[u8], start: usize, len: usize) -> Option<Vec<u8>> {
-    let end = start + len;
-    // ES_Descriptor: ES_ID (2), flags (1), optional fields.
-    let mut p = start + 2;
-    let flags = *data.get(p)?;
-    p += 1;
-    if flags & 0x80 != 0 {
-        p += 2;
-    }
-    if flags & 0x40 != 0 {
-        let url_len = *data.get(p)? as usize;
-        p += 1 + url_len;
-    }
-    if flags & 0x20 != 0 {
-        p += 2;
-    }
-    while p < end {
-        let (tag, dstart, dlen) = descriptor(data, p)?;
-        if tag == 0x04 {
-            // DecoderConfigDescriptor: objectType(1), streamType(1),
-            // bufferSize(3), maxBitrate(4), avgBitrate(4) = 13 bytes.
-            let mut q = dstart + 13;
-            let dend = dstart + dlen;
-            while q < dend {
-                let (tag, s, l) = descriptor(data, q)?;
-                if tag == 0x05 {
-                    return Some(data[s..s + l].to_vec());
-                }
-                q = s + l;
-            }
+/// The DecoderSpecificInfo (tag 5) in it.
+fn find_asc(config: &[u8]) -> Option<Vec<u8>> {
+    // objectType(1), streamType(1), bufferSize(3), maxBitrate(4),
+    // avgBitrate(4).
+    let mut p = 13;
+    while p < config.len() {
+        let (tag, start, len) = descriptor(config, p)?;
+        if tag == 0x05 {
+            return Some(config[start..start + len].to_vec());
         }
-        p = dstart + dlen;
+        p = start + len;
     }
     None
 }

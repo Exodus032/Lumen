@@ -37,6 +37,25 @@ pub trait CanvasSources {
     fn surface(&mut self, handle: u32) -> bool;
 }
 
+/// What `toBlob()` and its relatives write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureFormat {
+    Png,
+    Jpeg,
+    WebP,
+}
+
+/// Where text goes relative to its anchor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextPlace {
+    /// 0 start, 1 end, 2 left, 3 right, 4 center.
+    pub align: u8,
+    /// 0 alphabetic, 1 top, 2 middle, 3 bottom, 4 hanging, 5 ideographic.
+    pub baseline: u8,
+    /// The base direction.
+    pub rtl: bool,
+}
+
 /// Parameters of `isPointInPath`/`isPointInStroke`.
 #[derive(Clone, Debug)]
 pub struct HitTest {
@@ -129,8 +148,13 @@ pub trait CanvasService: Send + Sync {
     /// caller clips it to the bitmap and ignores clipped-out regions).
     fn put_image_data(&self, handle: u32, x: i32, y: i32, width: u32, height: u32, pixels: &[u8]);
 
-    /// PNG-encode the bitmap (`toDataURL`, `toBlob`, `convertToBlob`).
-    fn png(&self, handle: u32) -> Option<Vec<u8>>;
+    /// Straight-alpha pixels of a part of the bitmap (`getImageData`);
+    /// transparent where it goes beyond the bitmap.
+    fn region(&self, handle: u32, x: i32, y: i32, width: u32, height: u32) -> Option<Vec<u8>>;
+
+    /// The bitmap as a file (`toDataURL`, `toBlob`, `convertToBlob`).
+    /// `quality` is 0–1, `None` the format's usual one.
+    fn encode(&self, handle: u32, format: PictureFormat, quality: Option<f32>) -> Option<Vec<u8>>;
 
     /// Changes when the surface content changed; the page compares it each
     /// rendering update to refresh its painting snapshot. 0 = unknown handle.
@@ -142,16 +166,16 @@ pub trait CanvasService: Send + Sync {
     /// Bytes the surface holds (memory accounting).
     fn byte_size(&self, handle: u32) -> usize;
 
-    /// `measureText`: `[width, actualLeft, actualRight, actualAscent,
-    /// actualDescent, fontAscent, fontDescent, xHeight]`.
+    /// `measureText`: the members of `TextMetrics` in the order of the
+    /// standard, `emHeight…` after `actual…`. `font` is what the commands
+    /// that draw text name.
     fn measure_text(
         &self,
         font: &str,
         text: &str,
-        direction: u8,
-        align: u8,
+        place: TextPlace,
         text_system: &dyn TextSystem,
-    ) -> [f32; 8];
+    ) -> [f32; 12];
 
     /// `isPointInPath`/`isPointInStroke`.
     fn hit_test(&self, path: &[u8], spec: &HitTest) -> bool;

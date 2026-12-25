@@ -855,6 +855,23 @@ impl JsContext {
 
     /// Deliver service worker messages and `controllerchange`s queued for
     /// this document's client endpoint.
+    /// Service workers know the documents of their origin, and which the user
+    /// looks at.
+    fn meet_service_workers(&self) {
+        let s = &self.shared;
+        if let Some(client) = s.sw_client.borrow().as_ref() {
+            let view = s.host.borrow().viewport();
+            client.set_view(view.visible, view.focused);
+            return;
+        }
+        if !s.sw_checked.replace(true)
+            && s.origin().is_tuple()
+            && s.sw.serves(&s.origin().ascii_serialization())
+        {
+            s.sw_client_id();
+        }
+    }
+
     fn deliver_service_worker<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
         let s = &self.shared;
         let rows = match s.sw_client.borrow().as_ref() {
@@ -1578,6 +1595,7 @@ impl ScriptContext for JsContext {
     }
 
     fn dispatch_event(&mut self, target: EventTarget, event: &DomEvent) -> bool {
+        self.meet_service_workers();
         let s = self.shared.clone();
         let target_id: i64 = match target {
             EventTarget::Window => -1,
@@ -1664,6 +1682,7 @@ impl ScriptContext for JsContext {
     fn run_pending(&mut self, now: Instant) {
         crate::profile::reset();
         let started = Instant::now();
+        self.meet_service_workers();
         let s = self.shared.clone();
         s.clock.set(Some(now));
         s.last_pending.set(Some(now));
@@ -1803,14 +1822,17 @@ impl ScriptContext for JsContext {
     }
 
     fn resource_timing(&mut self, timing: &ResourceTiming) {
-        let id = self.shared.record_perf_resource(timing);
+        let (id, full) = self.shared.record_perf_resource(timing);
         if !self.shared.perf_win_loaded.get() {
             return;
         }
         self.run(|ctx, i| {
             let build = || -> rquickjs::Result<Option<Array<'_>>> {
                 let rows = self.shared.perf_resources.borrow();
+                let waiting = self.shared.perf_overflow.borrow();
                 rows.iter()
+                    .chain(waiting.iter())
+                    .rev()
                     .find(|r| r.id == id)
                     .map(|r| crate::vitals::resource_row(ctx, &self.shared, r))
                     .transpose()
@@ -1818,7 +1840,7 @@ impl ScriptContext for JsContext {
             match build() {
                 Ok(None) => {}
                 Ok(Some(row)) => {
-                    let _ = self.call::<_, ()>(ctx, i, "perfResourceAdded", (row,));
+                    let _ = self.call::<_, ()>(ctx, i, "perfResourceAdded", (row, full));
                 }
                 Err(e) => self.report_error(ctx, i, e),
             }

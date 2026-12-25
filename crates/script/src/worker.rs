@@ -88,6 +88,14 @@ pub(crate) enum ToWorker {
         client: u32,
         wire: Parcel,
     },
+    /// Call the service worker internal of that name (`sw.js`).
+    Event(&'static str, Vec<String>),
+    /// What the navigation of fetch event `id` was answered with (`None`: a
+    /// network error).
+    Preload {
+        id: u32,
+        response: Option<crate::sw::SwReply>,
+    },
     /// An `AudioWorkletGlobalScope` command (`worklet.rs`).
     Worklet(crate::worklet::WorkletCommand),
 }
@@ -1142,7 +1150,14 @@ impl WorkerThread {
                                     Redirect::Error => "error",
                                 },
                             )?;
+                            desc.set("mode", request.mode)?;
+                            desc.set("credentials", request.credentials)?;
+                            desc.set("cache", request.cache)?;
+                            desc.set("referrer", request.referrer.clone())?;
                             desc.set("clientUrl", request.client_url.clone())?;
+                            desc.set("clientId", request.client_id.clone())?;
+                            desc.set("resultingClientId", request.resulting_client_id.clone())?;
+                            desc.set("preload", request.preload)?;
                             Ok(desc)
                         })();
                         let result = built.and_then(|desc| {
@@ -1165,6 +1180,37 @@ impl WorkerThread {
                             .get::<_, Function>("clientMessage")
                             .and_then(|f| f.call::<_, ()>((client, wire.text())))
                         {
+                            self.report_error(ctx, i, e);
+                        }
+                    });
+                }
+                Ok(ToWorker::Event(name, args)) => {
+                    self.entry(|ctx, i| {
+                        if let Err(e) = i
+                            .get::<_, Function>(name)
+                            .and_then(|f| f.call::<_, ()>((args,)))
+                        {
+                            self.report_error(ctx, i, e);
+                        }
+                    });
+                }
+                Ok(ToWorker::Preload { id, response }) => {
+                    self.entry(|ctx, i| {
+                        let result = (|| {
+                            let row = Object::new(ctx.clone())?;
+                            if let Some(response) = response {
+                                let headers: Vec<String> = response
+                                    .headers
+                                    .into_iter()
+                                    .flat_map(|(name, value)| [name, value])
+                                    .collect();
+                                row.set("status", response.status)?;
+                                row.set("headers", headers)?;
+                                row.set("body", ArrayBuffer::new(ctx.clone(), response.body)?)?;
+                            }
+                            i.get::<_, Function>("preload")?.call::<_, ()>((id, row))
+                        })();
+                        if let Err(e) = result {
                             self.report_error(ctx, i, e);
                         }
                     });
@@ -1882,6 +1928,7 @@ pub(crate) fn fetch_module(
                 cache: lumen_common::net::CacheMode::Default,
                 redirect: Redirect::Follow,
                 integrity: String::new(),
+                referrer_policy: None,
             };
             let plan = net::plan(&shared.client, &shared.url, request)?;
             let response = net::execute(&*shared.services.fetcher, &plan)?;
@@ -2090,6 +2137,18 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
     def!("clearTimer", |sh, id: u32| {
         sh.timers.borrow_mut().clear(id);
     });
+    n.set(
+        "fixInterface",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, object: Value<'js>, is_ctor: bool| {
+            crate::realm::fix_interface(&ctx, &object, is_ctor, false)
+        })?,
+    )?;
+    n.set(
+        "member",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, func: Value<'js>, home: Value<'js>, promise: bool| {
+            crate::realm::mark_member(&ctx, &func, &home, promise)
+        })?,
+    )?;
     def!("now", |sh| crate::shared::coarse_ms(
         sh.time_origin.elapsed()
     ));

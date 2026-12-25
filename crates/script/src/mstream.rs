@@ -437,6 +437,31 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             track.stop();
         }
     });
+    // `[delivered, discarded, total, latency, average, least, most]`.
+    def!("trackStats", |sh, id: u32| -> Vec<f64> {
+        let s = track(&sh, id).map(|t| t.stats()).unwrap_or_default();
+        vec![
+            s.delivered as f64,
+            s.discarded as f64,
+            s.total as f64,
+            s.latency,
+            s.average,
+            s.least,
+            s.most,
+        ]
+    });
+    def!("resetLatency", |sh, id: u32| -> () {
+        if let Some(track) = track(&sh, id) {
+            track.reset_latency();
+        }
+    });
+    // `jitterBufferTarget` of the receiver whose track it is.
+    def!("holdTrack", |sh, id: u32, ms: f64| -> () {
+        if let Some(track) = track(&sh, id) {
+            let hold = Duration::from_secs_f64(ms.clamp(0.0, 4000.0) / 1000.0);
+            track.source().set_hold(hold);
+        }
+    });
     def!("cloneTrack", |sh, id: u32| -> u32 {
         let Some(old) = track(&sh, id) else {
             return 0;

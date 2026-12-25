@@ -195,3 +195,56 @@ fn lazy_interfaces_name_their_instances() {
     );
     page.close();
 }
+
+/// The functions of another realm's prototypes work on this one's objects,
+/// for this document: a page whose own are wrapped takes a frame's to get at
+/// the originals (YouTube calls a blank frame's `replaceState` on its own
+/// `history`). They still do when the frame is gone.
+#[test]
+fn borrowed_members_work_for_the_document_of_their_object() {
+    let page = framed();
+    page.eval(
+        "wrapped = []; \
+         for (const [P, k] of [[Element.prototype, 'matches'], [Storage.prototype, 'getItem'], [Document.prototype, 'querySelector']]) { \
+           const own = P[k]; P[k] = function (...a) { wrapped.push(k); return own.apply(this, a); }; } \
+         const title = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent'); \
+         Object.defineProperty(Node.prototype, 'textContent', { ...title, get() { wrapped.push('text'); return title.get.call(this); } }); \
+         host.className = 'c'; host.append('t'); get = (C, k) => Object.getOwnPropertyDescriptor(W[C].prototype, k).get; 0",
+    );
+    let borrowed = [
+        ("W.Element.prototype.matches.call(host, '.c')", "true"),
+        (
+            "W.Document.prototype.querySelector.call(document, '#host') === host",
+            "true",
+        ),
+        (
+            "const p = W.Document.prototype.createElement.call(document, 'p'); [p.ownerDocument === document, p instanceof HTMLParagraphElement].join()",
+            "true,true",
+        ),
+        ("get('Node', 'textContent').call(host)", "t"),
+        (
+            "get('History', 'length').call(history) === history.length",
+            "true",
+        ),
+        (
+            "W.DOMTokenList.prototype.contains.call(host.classList, 'c')",
+            "true",
+        ),
+        (
+            "W.CSSStyleDeclaration.prototype.setProperty.call(host.style, 'color', 'red'); host.style.color",
+            "red",
+        ),
+        (
+            "W.Headers.prototype.get.call(new Headers({ a: 'b' }), 'a')",
+            "b",
+        ),
+        (
+            "try { W.History.prototype.go.call({}, 0); } catch (e) { e.name }",
+            "TypeError",
+        ),
+        ("wrapped.join()", ""),
+    ];
+    check(&page, &borrowed);
+    page.eval("f.remove(); 0");
+    check(&page, &borrowed);
+}
