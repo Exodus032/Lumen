@@ -601,6 +601,26 @@ pub(crate) fn build(
             } else {
                 bs.margin.right = gap;
             }
+            if let Some(own) = cx.styles.pseudo(id, PseudoElement::FileButton) {
+                // The UA sheet's look is drawn natively, in the colors above.
+                let disabled = doc.element_state(id).contains(ElementState::DISABLED);
+                let native = auto
+                    && own.border_width == Edges::all(FILE_BUTTON_BORDER)
+                    && own.border_style == Edges::all(BorderStyle::Outset)
+                    && (disabled || own.background_color == face)
+                    && own.background_image.is_none()
+                    && own.border_radius == bs.border_radius;
+                let plain = bs;
+                bs = (**own).clone();
+                bs.white_space = WhiteSpace::Pre;
+                bs.native_frame = native;
+                if native {
+                    bs.background_color = plain.background_color;
+                    bs.border_color = plain.border_color;
+                    bs.border_style = plain.border_style;
+                }
+            }
+            let hidden = bs.display == Display::None;
             let bs = Arc::new(bs);
             let files = doc.control(id).map_or(&[][..], |s| s.files.as_slice());
             let button = if e.has_attr("multiple") {
@@ -610,35 +630,57 @@ pub(crate) fn build(
             };
             let font = FontDescriptor::from_style(&vs);
             let width_of = |s: &str| cx.text.shape(s, &font).width;
-            let button_w = width_of(button)
-                + 2.0 * (FILE_BUTTON_PADDING.0 + FILE_BUTTON_BORDER)
-                + FILE_BUTTON_GAP;
+            // The button's margin box.
+            let side = |v: LengthPercentageAuto| match v {
+                LengthPercentageAuto::Px(v) => v,
+                _ => 0.0,
+            };
+            let across = bs.padding.left.resolve(0.0)
+                + bs.padding.right.resolve(0.0)
+                + bs.border_width.left
+                + bs.border_width.right
+                + side(bs.margin.left)
+                + side(bs.margin.right);
+            let along = bs.padding.top.resolve(0.0)
+                + bs.padding.bottom.resolve(0.0)
+                + bs.border_width.top
+                + bs.border_width.bottom
+                + side(bs.margin.top)
+                + side(bs.margin.bottom);
+            let own_font = FontDescriptor::from_style(&bs);
+            let own_line = bs.line_height_with(&cx.text.font_metrics(&own_font));
+            let (button_w, button_h) = if hidden {
+                (0.0, 0.0)
+            } else {
+                let text = cx.text.shape(button, &own_font).width;
+                (text + across, own_line + along)
+            };
             // Chrome's intrinsic width: 34 "0"s, or the button and the
             // empty label when wider.
+            let plain_w = width_of(button)
+                + 2.0 * (FILE_BUTTON_PADDING.0 + FILE_BUTTON_BORDER)
+                + FILE_BUTTON_GAP;
             let natural = (FILE_WIDTH_CHARS * width_of("0"))
-                .max(button_w + width_of(NO_FILE_LABEL))
+                .max(plain_w + width_of(NO_FILE_LABEL))
                 .ceil();
+            let room = match style.width {
+                LengthPercentageAuto::Px(w) => w,
+                _ => natural,
+            } - button_w;
             let label: Cow<'_, str> = match files {
-                [] => Cow::Borrowed(NO_FILE_LABEL),
-                [f] => {
-                    let room = match style.width {
-                        LengthPercentageAuto::Px(w) => w,
-                        _ => natural,
-                    } - button_w;
-                    center_truncate(&f.name, room, &width_of)
-                }
+                [] => center_truncate(NO_FILE_LABEL, room, &width_of),
+                [f] => center_truncate(&f.name, room, &width_of),
                 _ => Cow::Owned(format!("{} files", files.len())),
             };
             let mut run = RunBuilder::new(cx.text, &vs);
-            run.open_box(id, &bs, true);
-            run.push_generated(id, button, &bs);
-            run.close_box();
+            if !hidden {
+                run.open_box(id, &bs, true);
+                run.push_generated(id, button, &bs);
+                run.close_box();
+            }
             run.push_generated(id, &label, &vs);
             let ic = run.finish();
-            cb.natural = (
-                natural,
-                line + 2.0 * (FILE_BUTTON_PADDING.1 + FILE_BUTTON_BORDER),
-            );
+            cb.natural = (natural, line.max(button_h));
             content = Some(ic);
         }
         ControlKind::Dropdown => {

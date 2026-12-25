@@ -3469,6 +3469,14 @@ pub enum PseudoElement {
     ColorSwatchWrapper,
     /// `::-webkit-color-swatch`: `border` (width, color) and `border-radius`.
     ColorSwatch,
+    /// `::file-selector-button` of `<input type=file>` (where author rules
+    /// match; layout knows the look of others).
+    FileButton,
+    /// `::target-text`: the text a URL names (`#:~:text=`).
+    TargetText,
+    /// `::spelling-error`, `::grammar-error`, `::search-text`: valid, but
+    /// nothing here is ever drawn with them; never in a [`StyleMap`].
+    Unseen,
     /// `::highlight(name)`: a custom highlight ([`Self::highlight`]).
     Highlight(u16),
 }
@@ -3519,7 +3527,7 @@ impl PseudoElement {
     }
 
     /// Every pseudo-element a [`StyleMap`] may hold a style of.
-    pub const ALL: [PseudoElement; 12] = [
+    pub const ALL: [PseudoElement; 14] = [
         PseudoElement::Before,
         PseudoElement::After,
         PseudoElement::Marker,
@@ -3532,6 +3540,8 @@ impl PseudoElement {
         PseudoElement::DateTimeEdit,
         PseudoElement::ColorSwatchWrapper,
         PseudoElement::ColorSwatch,
+        PseudoElement::FileButton,
+        PseudoElement::TargetText,
     ];
 }
 

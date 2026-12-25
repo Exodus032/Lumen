@@ -13,7 +13,7 @@ use lumen_common::dom::{Document, NodeId};
 use lumen_common::geom::Point;
 use lumen_common::layout::{FragmentKind, HighlightSpan, TextFragment};
 use lumen_common::script::CustomHighlight;
-use lumen_common::style::{Color, Display, PseudoElement, UserSelect, Visibility};
+use lumen_common::style::{Color, ComputedStyle, Display, PseudoElement, UserSelect, Visibility};
 
 use lumen_common::msg::{EngineEvent, Key, KeyEvent, Modifiers, NamedKey};
 use lumen_common::script::{DomEvent, EventDetail, EventTarget};
@@ -21,6 +21,9 @@ use lumen_common::script::{DomEvent, EventDetail, EventTarget};
 use crate::engine::Engine;
 use crate::forms::{self, Kind};
 use crate::state::DocState;
+
+/// Chrome's background of the text a URL names.
+const TARGET_TEXT: Color = Color::rgb(233, 210, 253);
 
 /// Chrome's default `::selection` background (focused window).
 const SELECTION_BACKGROUND: Color = Color::rgb(51, 103, 209);
@@ -944,18 +947,30 @@ impl DocState {
             for_each_in_range(&self.doc, start, end, |node, range| {
                 let Some((lo, hi)) = range else { return };
                 let Some(list) = frags.get(&node) else { return };
-                let Some(style) = self
+                let style = self
                     .doc
                     .ancestors(node)
-                    .find_map(|a| self.styles.pseudo(a, highlight.which))
-                else {
-                    return;
+                    .find_map(|a| self.styles.pseudo(a, highlight.which));
+                let of = |s: &ComputedStyle| {
+                    let line = s.text_decoration_line.underline;
+                    (s.background_color, s.color, line)
+                };
+                let (background, color, underline) = match style.map(|s| of(s)) {
+                    Some(own) if highlight.which != PseudoElement::TargetText => own,
+                    None if highlight.which != PseudoElement::TargetText => return,
+                    // Chrome's look, unless the page has another.
+                    Some((background, color, line)) if !background.is_transparent() => {
+                        (background, color, line)
+                    }
+                    own => {
+                        let line = own.is_some_and(|o| o.2);
+                        (TARGET_TEXT, own.map_or(Color::BLACK, |o| o.1), line)
+                    }
                 };
                 for &i in list {
-                    let mut span =
-                        self.fragment_span(i, lo..hi, style.background_color, Some(style.color));
+                    let mut span = self.fragment_span(i, lo..hi, background, Some(color));
                     if let Some(span) = &mut span {
-                        span.underline = style.text_decoration_line.underline;
+                        span.underline = underline;
                     }
                     out.extend(span);
                 }
@@ -972,6 +987,7 @@ impl DocState {
             && find.is_none()
             && self.ime.is_none()
             && self.custom_highlights.is_empty()
+            && self.target_texts.is_empty()
         {
             return None;
         }
@@ -981,6 +997,14 @@ impl DocState {
         self.composition_spans(&frags, &mut spans);
         for highlight in &self.custom_highlights {
             self.custom_spans(highlight, &frags, &mut spans);
+        }
+        if !self.target_texts.is_empty() {
+            let points = |(a, b): &(Boundary, Boundary)| (a.node, a.offset, b.node, b.offset);
+            let target = CustomHighlight {
+                which: PseudoElement::TargetText,
+                ranges: self.target_texts.iter().map(points).collect(),
+            };
+            self.custom_spans(&target, &frags, &mut spans);
         }
         if let Some(find) = find {
             for (k, m) in find.matches.iter().enumerate() {

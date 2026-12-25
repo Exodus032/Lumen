@@ -1328,6 +1328,7 @@ version = "0.1.0"
 dependencies = [
  "encoding_rs",
  "flate2",
+ "icu_normalizer",
  "lumen-common",
  "lumen-damage",
  "lumen-script",

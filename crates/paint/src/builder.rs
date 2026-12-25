@@ -195,7 +195,7 @@ pub(crate) fn build_subset(
 /// Clip-node key slots: a node's key is `fragment * SLOTS + slot`, the same
 /// node in every build of a tree (one node per fragment and slot), so keys
 /// identify nodes across builds and patches.
-const SLOTS: u64 = 19;
+const SLOTS: u64 = 20;
 const SLOT_MASK: u64 = 0;
 const SLOT_ABS_MASK: u64 = 1;
 const SLOT_FIXED_MASK: u64 = 2;
@@ -215,6 +215,7 @@ const SLOT_FIXED_CLIP: u64 = 15;
 const SLOT_CORNER_A: u64 = 16;
 const SLOT_CORNER_B: u64 = 17;
 const SLOT_CORNER_C: u64 = 18;
+const SLOT_CORNER_D: u64 = 19;
 
 fn clip_key(frag: u32, slot: u64) -> u64 {
     u64::from(frag) * SLOTS + slot
@@ -1826,21 +1827,7 @@ impl<'a> Builder<'a> {
             );
             return;
         }
-        if let Some(part) = image.inner.filter(|r| !r.is_empty()) {
-            // That part is fitted, the rest paints around the box.
-            let shown = lumen_common::display::object_fit_rect(
-                rect,
-                (part.width, part.height),
-                f.style.object_fit,
-                f.style.object_position,
-            );
-            let (sx, sy) = (shown.width / part.width, shown.height / part.height);
-            let rect = Rect::new(
-                shown.x - part.x * sx,
-                shown.y - part.y * sy,
-                size.0 * sx,
-                size.1 * sy,
-            );
+        if let Some(rect) = around_box(f, image) {
             let image = image.clone();
             self.emit(
                 clip,
@@ -2832,6 +2819,25 @@ pub(crate) fn ink_bounds(tree: &LayoutTree) -> Rect {
     subtree_bounds(tree, 0).inflate(&EdgeSizes::all(reach.max(1.0)))
 }
 
+/// Where all of `image` goes when only a part of it fills the box of `f`
+/// (the rest paints around that).
+fn around_box(f: &Fragment, image: &ImageRef) -> Option<Rect> {
+    let part = image.inner.filter(|r| !r.is_empty())?;
+    let shown = lumen_common::display::object_fit_rect(
+        f.content_box(),
+        (part.width, part.height),
+        f.style.object_fit,
+        f.style.object_position,
+    );
+    let (sx, sy) = (shown.width / part.width, shown.height / part.height);
+    Some(Rect::new(
+        shown.x - part.x * sx,
+        shown.y - part.y * sy,
+        image.width as f32 * sx,
+        image.height as f32 * sy,
+    ))
+}
+
 /// What fragment `i` and its descendants cover, these where their
 /// transforms put them and with their outer shadows; `i`'s own transform is
 /// left out.
@@ -2839,7 +2845,17 @@ fn subtree_bounds(tree: &LayoutTree, i: usize) -> Rect {
     let end = subtree_end(tree, i as u32) as usize;
     let covered = |f: &Fragment| {
         let shadows = f.style.box_shadow.iter().filter(|s| !s.inset);
-        shadows.fold(f.rect, |a, s| {
+        let mut own = f.rect;
+        if let FragmentKind::Image(image) = &f.kind
+            && let Some(all) = around_box(f, image)
+        {
+            own = own.union(&all);
+        }
+        if f.style.outline_style != BorderStyle::None {
+            let out = (f.style.outline_width + f.style.outline_offset).max(0.0);
+            own = own.union(&f.rect.inflate(&EdgeSizes::all(out)));
+        }
+        shadows.fold(own, |a, s| {
             let reach = s.spread + 1.5 * s.blur;
             let r = f.rect.inflate(&EdgeSizes::all(reach));
             a.union(&Rect::new(

@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use lumen_common::dom::NodeId;
+use lumen_common::dom::{Document, NodeId};
 use lumen_common::layout::FragmentKind;
 use lumen_common::msg::EngineEvent;
 use lumen_common::script::ScrollAlignment;
@@ -48,32 +48,34 @@ pub(crate) fn normalize_query(q: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-impl DocState {
-    /// Every match of `query` in the rendered text (layout must be up to
-    /// date).
-    pub(crate) fn find_matches(&self, query: &str) -> Vec<(Boundary, Boundary)> {
-        let Some(needle) = normalize_query(query) else {
-            return Vec::new();
-        };
-        let rendered: HashSet<NodeId> = self
+/// The rendered text, its characters as `fold` compares them and white space
+/// collapsed; blocks are apart by NULs.
+pub(crate) struct Haystack {
+    pub text: String,
+    /// Per char: where it is in `text`, its node and byte range there.
+    map: Vec<(usize, NodeId, usize, usize)>,
+}
+
+impl Haystack {
+    pub(crate) fn new<I: Iterator<Item = char>>(st: &DocState, fold: impl Fn(char) -> I) -> Self {
+        let rendered: HashSet<NodeId> = st
             .layout
             .fragments
             .iter()
             .filter(|f| matches!(f.kind, FragmentKind::Text(_)))
             .filter_map(|f| f.node)
             .collect();
-        // The searched text: per char, its source node and byte range.
         let mut hay = String::new();
         let mut map: Vec<(usize, NodeId, usize, usize)> = Vec::new();
         let mut last_block: Option<Option<NodeId>> = None;
-        let doc = &self.doc;
+        let doc = &st.doc;
         for node in doc.descendants(NodeId::ROOT) {
             if !rendered.contains(&node) {
                 continue;
             }
             let Some(text) = doc.text(node) else { continue };
             let block = doc.ancestors(node).find(|&a| {
-                self.styles
+                st.styles
                     .get(a)
                     .is_some_and(|s| !s.display.is_inline_level() && s.display != Display::Contents)
             });
@@ -82,7 +84,7 @@ impl DocState {
                 hay.push('\u{0}');
             }
             last_block = Some(block);
-            let collapse = self
+            let collapse = st
                 .styles
                 .style_for(doc, node)
                 .is_none_or(|s| s.white_space.collapses_spaces());
@@ -95,36 +97,51 @@ impl DocState {
                     map.push((hay.len(), node, b, end));
                     hay.push(' ');
                 } else {
-                    for l in c.to_lowercase() {
+                    for l in fold(c) {
                         map.push((hay.len(), node, b, end));
                         hay.push(l);
                     }
                 }
             }
         }
-        let at = |hb: usize| {
-            let k = map.partition_point(|m| m.0 <= hb).saturating_sub(1);
-            map[k]
+        Haystack { text: hay, map }
+    }
+
+    /// The range of the document that bytes `from..to` of the text are.
+    pub(crate) fn range(
+        &self,
+        doc: &Document,
+        from: usize,
+        to: usize,
+    ) -> Option<(Boundary, Boundary)> {
+        let at = |hb: usize| self.map[self.map.partition_point(|m| m.0 <= hb).saturating_sub(1)];
+        let (_, sn, sb, _) = at(from);
+        let (_, en, _, eb) = at(to - 1);
+        Some((
+            Boundary {
+                node: sn,
+                offset: utf16_offset(doc.text(sn)?, sb),
+            },
+            Boundary {
+                node: en,
+                offset: utf16_offset(doc.text(en)?, eb),
+            },
+        ))
+    }
+}
+
+impl DocState {
+    /// Every match of `query` in the rendered text (layout must be up to
+    /// date).
+    pub(crate) fn find_matches(&self, query: &str) -> Vec<(Boundary, Boundary)> {
+        let Some(needle) = normalize_query(query) else {
+            return Vec::new();
         };
-        let mut out = Vec::new();
-        for (hb, m) in hay.match_indices(needle.as_str()) {
-            let (_, sn, sb, _) = at(hb);
-            let (_, en, _, eb) = at(hb + m.len() - 1);
-            let (Some(st), Some(et)) = (doc.text(sn), doc.text(en)) else {
-                continue;
-            };
-            out.push((
-                Boundary {
-                    node: sn,
-                    offset: utf16_offset(st, sb),
-                },
-                Boundary {
-                    node: en,
-                    offset: utf16_offset(et, eb),
-                },
-            ));
-        }
-        out
+        let hay = Haystack::new(self, char::to_lowercase);
+        hay.text
+            .match_indices(needle.as_str())
+            .filter_map(|(at, m)| hay.range(&self.doc, at, at + m.len()))
+            .collect()
     }
 }
 

@@ -65,8 +65,12 @@ fn pictures_are_the_same() {
     ];
     let frames = |image: &DecodedImage| {
         let animation = image.animation.as_ref()?;
-        let pixels = animation.wake().iter().map(|f| f.pixels.clone()).collect::<Vec<_>>();
-        Some((animation.plays(), pixels.collect::<Vec<_>>()))
+        let pixels = animation
+            .wake()
+            .iter()
+            .map(|f| f.pixels.clone())
+            .collect::<Vec<_>>();
+        Some((animation.plays(), pixels))
     };
     for (index, file) in files.iter().enumerate() {
         let (a, b) = (here.decode(file, None), there.decode(file, None));

@@ -394,6 +394,18 @@ const navigation = Object.create(Navigation.prototype);
 N.navUse();
 sync();
 const first = list[current] || null;
+// `PageSwapEvent.activation`: what comes after this document.
+I.activationTo = ([navigationType, key, id, url, index, state]) => {
+  sync();
+  let entry = known.get(id);
+  if (!entry) {
+    entry = Object.create(NavigationHistoryEntry.prototype);
+    entry[KEY] = { key, id, url, same: false, state: state || null, index: +index, gone: false };
+  }
+  const a = Object.create(NavigationActivation.prototype);
+  a[KEY] = { navigationType, entry, from: list[current] || null };
+  return a;
+};
 ({ navigation, Navigation, NavigateEvent, NavigationActivation, NavigationCurrentEntryChangeEvent, NavigationDestination, NavigationHistoryEntry, NavigationPrecommitController, NavigationTransition });
 }
 //# chunk vitals

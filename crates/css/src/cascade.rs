@@ -93,7 +93,7 @@ fn origin_level(o: StyleOrigin) -> u8 {
 
 const AUTHOR: u8 = 2;
 
-const PSEUDOS: [PseudoElement; 12] = [
+const PSEUDOS: [PseudoElement; 14] = [
     PseudoElement::Before,
     PseudoElement::After,
     PseudoElement::Marker,
@@ -106,6 +106,8 @@ const PSEUDOS: [PseudoElement; 12] = [
     PseudoElement::DateTimeEdit,
     PseudoElement::ColorSwatchWrapper,
     PseudoElement::ColorSwatch,
+    PseudoElement::FileButton,
+    PseudoElement::TargetText,
 ];
 
 /// A rule that survived media filtering.
@@ -3560,7 +3562,9 @@ impl<'a> Ctx<'a> {
                 }
                 // Text controls and page text selections use author
                 // `::selection` styles.
-                PseudoElement::Selection | PseudoElement::Highlight(_) => {
+                PseudoElement::Selection
+                | PseudoElement::TargetText
+                | PseudoElement::Highlight(_) => {
                     buf.iter().any(|&(r, _)| rules[r as usize].origin >= AUTHOR)
                 }
                 // Only top-layer elements have a backdrop.
@@ -3572,7 +3576,9 @@ impl<'a> Ctx<'a> {
                     ) || self.doc.leaves_top_layer(id)
                 }
                 // Style sheets fold it into `scrollbar-width`.
-                PseudoElement::Scrollbar => false,
+                PseudoElement::Scrollbar | PseudoElement::Unseen => false,
+                // (The UA rule knows which.)
+                PseudoElement::FileButton => el.is("input"),
                 // Any `<input>` (independent of `type`, so changing it never
                 // restyles); computed only where author rules match, layout
                 // falls back to Chrome's look otherwise.

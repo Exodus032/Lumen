@@ -445,6 +445,18 @@ pub(crate) struct DocState {
     pub highlight_epoch: u64,
     /// The page's custom highlights (`CSS.highlights`), lowest first.
     pub custom_highlights: Vec<CustomHighlight>,
+    /// The texts the URL named behind `:~:`, and where they are.
+    pub(crate) text_directives: Vec<crate::text_fragment::TextDirective>,
+    pub(crate) target_texts: Vec<(crate::selection::Boundary, crate::selection::Boundary)>,
+    /// The snap targets (vertically, horizontally) scrollers rest at, and
+    /// those a scroll of them would end at (`scrollsnapchange`,
+    /// `scrollsnapchanging`).
+    pub(crate) snapped: HashMap<NodeId, crate::snap::Snapped>,
+    pub(crate) snapping: HashMap<NodeId, crate::snap::Snapped>,
+    /// Where scripts are scrolling scrollers that snap.
+    pub(crate) snap_goals: HashMap<NodeId, Point>,
+    /// The events of that to come.
+    pub(crate) snap_events: Vec<crate::snap::SnapNews>,
     pub highlights_key: Option<(u64, u64)>,
     marks: Arc<Mutex<FragmentMarks>>,
     pub loader: Loader,
@@ -737,6 +749,12 @@ impl DocState {
             layout_epoch: 0,
             highlight_epoch: 0,
             custom_highlights: Vec::new(),
+            text_directives: Vec::new(),
+            target_texts: Vec::new(),
+            snapped: HashMap::new(),
+            snapping: HashMap::new(),
+            snap_goals: HashMap::new(),
+            snap_events: Vec::new(),
             highlights_key: None,
             marks: parts.marks,
             loader: Loader::new(parts.fetch),
@@ -4203,6 +4221,12 @@ impl ScriptHost for DocState {
         relative: bool,
     ) -> Option<Point> {
         let end = DocState::snap_target(self, scroller, to);
+        if let Some(end) = end
+            && let Some(node) = scroller.or_else(|| self.doc.document_element())
+        {
+            self.snap_goals.insert(node, end);
+            self.note_snap(node, false);
+        }
         if !relative && self.styles.has_scroll_queries() {
             self.placed(scroller, end.unwrap_or(to));
         }

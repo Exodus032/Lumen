@@ -763,11 +763,19 @@ impl Engine {
             && self.document_initiator.is_none()
             && self.push_from.is_none()
             && final_url.as_str() == "about:blank";
+        // Whoever may not move the reader to a text learns nothing of it.
+        let named = crate::text_fragment::take(&mut final_url);
+        let may = self.frame_parent.is_none()
+            && match &initiator {
+                Initiator::Origin(source) => source.gesture || source.origin == security.origin,
+                _ => true,
+            };
+        self.text_directives = if may { named } else { Vec::new() };
         self.document_initiator = Some(initiator.clone());
         if !self.place.is_frame() && !self.initial {
             self.place.set_history_length(entry.length);
         }
-        self.commit(&final_url, &security.origin, kind);
+        self.commit(&final_url, &security.origin, kind, &entry);
 
         // JavaScript is decided once per navigation; the document keeps it
         // (the PDF viewer never runs script).
@@ -927,6 +935,7 @@ impl Engine {
             let mut st = state.borrow_mut();
             st.watch_policies();
             st.forms.pattern_misses = pattern_misses;
+            st.text_directives = std::mem::take(&mut self.text_directives);
             st.scan_refresh(refresh_header.as_deref());
             st.pdf = pdf;
             st.viewer = viewer;
@@ -1066,8 +1075,8 @@ impl Engine {
 
     /// The response arrived: report the final URL and drop the old page
     /// (with its script context and JS heap).
-    fn commit(&mut self, url: &Url, origin: &Origin, kind: LoadKind) {
-        self.handover = self.swap(origin, kind);
+    fn commit(&mut self, url: &Url, origin: &Origin, kind: LoadKind, entry: &SessionEntry) {
+        self.handover = self.swap(origin, kind, url, entry);
         if !self.initial {
             self.empty = None;
         }
@@ -1527,7 +1536,9 @@ impl Engine {
         let state = self.state()?;
         let target = {
             let mut st = state.borrow_mut();
-            fragment_element(&st.doc)?;
+            if st.text_directives.is_empty() {
+                fragment_element(&st.doc)?;
+            }
             st.url_fragment_point()
         };
         if let Some(point) = target

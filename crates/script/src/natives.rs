@@ -658,6 +658,8 @@ fn pseudo(p: Option<&str>) -> Option<PseudoElement> {
         "backdrop" => Some(PseudoElement::Backdrop),
         "placeholder" => Some(PseudoElement::Placeholder),
         "selection" => Some(PseudoElement::Selection),
+        "file-selector-button" | "-webkit-file-upload-button" => Some(PseudoElement::FileButton),
+        "target-text" => Some(PseudoElement::TargetText),
         name => {
             PseudoElement::highlight(name.strip_prefix("highlight(")?.strip_suffix(')')?.trim())
         }

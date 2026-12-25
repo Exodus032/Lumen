@@ -128,6 +128,7 @@ mod snap;
 mod state;
 mod svg;
 mod targets;
+mod text_fragment;
 mod timelines;
 mod transition;
 mod view_source;
