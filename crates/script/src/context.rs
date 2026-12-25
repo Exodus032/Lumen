@@ -1723,14 +1723,17 @@ impl ScriptContext for JsContext {
     }
 
     fn resource_timing(&mut self, timing: &ResourceTiming) {
-        let id = self.shared.record_perf_resource(timing);
+        let (id, full) = self.shared.record_perf_resource(timing);
         if !self.shared.perf_win_loaded.get() {
             return;
         }
         self.run(|ctx, i| {
             let build = || -> rquickjs::Result<Option<Array<'_>>> {
                 let rows = self.shared.perf_resources.borrow();
+                let waiting = self.shared.perf_overflow.borrow();
                 rows.iter()
+                    .chain(waiting.iter())
+                    .rev()
                     .find(|r| r.id == id)
                     .map(|r| crate::vitals::resource_row(ctx, &self.shared, r))
                     .transpose()
@@ -1738,7 +1741,7 @@ impl ScriptContext for JsContext {
             match build() {
                 Ok(None) => {}
                 Ok(Some(row)) => {
-                    let _ = self.call::<_, ()>(ctx, i, "perfResourceAdded", (row,));
+                    let _ = self.call::<_, ()>(ctx, i, "perfResourceAdded", (row, full));
                 }
                 Err(e) => self.report_error(ctx, i, e),
             }

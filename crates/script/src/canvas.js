@@ -4,7 +4,7 @@
 const { I, N } = this;
 I.loadChunk('dom');
 const G = globalThis;
-const { ID, KEY, domErr, defineProps, getters, nid } = I;
+const { ID, KEY, domErr, defineProps, getters, nid, illegal } = I;
 const C = I.CV || (I.CV = N.canvas());
 const TAU = Math.PI * 2;
 const STATES = new WeakMap();
@@ -447,7 +447,7 @@ function transformPath(dst, src, m) {
 
 // --- gradients / patterns ----------------------------------------------------
 class CanvasGradient {
-  constructor() { throw new TypeError('Illegal constructor'); }
+  constructor() { illegal(); }
   addColorStop(offset, color) {
     const k = this[KEY];
     const off = +offset;
@@ -468,7 +468,7 @@ function makeGradient(kind, coords) {
 const unused = new FinalizationRegistry(handle => { flushAll(); C.release(handle); });
 const keep = (owner, handle) => { if (handle) unused.register(owner, handle, owner); return handle; };
 class CanvasPattern {
-  constructor() { throw new TypeError('Illegal constructor'); }
+  constructor() { illegal(); }
   setTransform(...args) {
     const k = this[KEY];
     k.m = matrixFrom(args);
@@ -502,7 +502,7 @@ class ImageData {
 function makeImageData(width, height, data) { return new ImageData(data, width, height); }
 
 class TextMetrics {
-  constructor() { throw new TypeError('Illegal constructor'); }
+  constructor() { illegal(); }
 }
 getters(TextMetrics.prototype, {
   width() { return this[KEY][0]; },
@@ -521,7 +521,7 @@ getters(TextMetrics.prototype, {
 
 // --- ImageBitmap / OffscreenCanvas ------------------------------------------
 class ImageBitmap {
-  constructor() { throw new TypeError('Illegal constructor'); }
+  constructor() { illegal(); }
   get width() { return this[KEY].width; }
   get height() { return this[KEY].height; }
   close() {
@@ -1064,7 +1064,7 @@ function whenLoaded(img) {
 
 // --- CanvasRenderingContext2D -----------------------------------------------
 class CanvasRenderingContext2D {
-  constructor() { throw new TypeError('Illegal constructor'); }
+  constructor() { illegal(); }
 }
 const P = CanvasRenderingContext2D.prototype;
 
@@ -1531,10 +1531,10 @@ if (CP) {
   }
 }
 
-function createImageBitmap(source, ...rest) {
+const createImageBitmap = { createImageBitmap(source, ...rest) {
   if (rest.length >= 4) return makeImageBitmapFrom(source, rest.slice(0, 4).map(toLong), rest[4]);
   return makeImageBitmapFrom(source, null, rest[0]);
-}
+} }.createImageBitmap;
 
 I.canvasHas2D = el => STATES.has(el);
 I.canvasSourceInfo = sourceInfo;

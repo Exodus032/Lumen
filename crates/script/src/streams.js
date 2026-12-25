@@ -2,7 +2,7 @@
 'use strict';
 {
 const { I, N } = this;
-const { KEY, defineProps, getters, domErr } = I;
+const { KEY, defineProps, getters, domErr, illegal } = I;
 const G = globalThis;
 const S = Symbol('lumen.stream');
 const C = Symbol('lumen.ctrl');
@@ -43,14 +43,14 @@ function hwmOf(strategy, def) {
 
 // --- ReadableStream -------------------------------------------------------------
 class ReadableStreamDefaultController {
-  constructor(stream) { this[C] = stream[S]; }
+  constructor(stream, token) { if (token !== KEY) illegal(); this[C] = stream[S]; }
   get desiredSize() { const s = this[C]; return s.state === 'errored' ? null : s.hwm - s.queueSize; }
   enqueue(chunk) { rsEnqueue(this[C], chunk); }
   close() { rsClose(this[C]); }
   error(e) { rsError(this[C], e); }
 }
 class ReadableByteStreamController {
-  constructor(stream) { this[C] = stream[S]; }
+  constructor(stream, token) { if (token !== KEY) illegal(); this[C] = stream[S]; }
   get desiredSize() { const s = this[C]; return s.state === 'errored' ? null : s.hwm - s.queueSize; }
   get byobRequest() { const s = this[C]; return s.byob ? s.byob.iface : null; }
   enqueue(chunk) { rsEnqueue(this[C], chunk); }
@@ -58,7 +58,7 @@ class ReadableByteStreamController {
   error(e) { rsError(this[C], e); }
 }
 class ReadableStreamBYOBRequest {
-  constructor(s, pending) { this[C] = { s, pending }; }
+  constructor(s, pending, token) { if (token !== KEY) illegal(); this[C] = { s, pending }; }
   get view() { return this[C].pending.view; }
   respond(n) {
     const { s, pending } = this[C];
@@ -249,7 +249,7 @@ function rsMaybePull(s) {
   s.pulling = true;
   if (s.byte && s.byobReads.length && !s.queue.length && !s.byob) {
     const req = s.byobReads[0];
-    s.byob = { iface: new ReadableStreamBYOBRequest(s, req), pending: req };
+    s.byob = { iface: new ReadableStreamBYOBRequest(s, req, KEY), pending: req };
   }
   let r;
   try { r = s.source.pull(s.controller); } catch (e) { s.pulling = false; rsError(s, e); return; }
@@ -280,7 +280,7 @@ class ReadableStream {
     };
     s.queueSize = 0;
     this[S] = s;
-    s.controller = byte ? new ReadableByteStreamController(this) : new ReadableStreamDefaultController(this);
+    s.controller = byte ? new ReadableByteStreamController(this, KEY) : new ReadableStreamDefaultController(this, KEY);
     let start;
     try { start = isFn(source.start) ? source.start(s.controller) : undefined; } catch (e) { rsError(s, e); return; }
     s.started = true;
@@ -393,7 +393,7 @@ class ReadableStream {
       [Symbol.asyncIterator]() { return this; },
     };
   }
-  [Symbol.asyncIterator](options) { return this.values(options); }
+  [Symbol.asyncIterator](options = undefined) { return this.values(options); }
   static from(iterable) {
     if (iterable == null) throw typeErr("Failed to execute 'from' on 'ReadableStream': the provided value is not an iterable");
     const async = isFn(iterable[Symbol.asyncIterator]);
@@ -414,7 +414,7 @@ class ReadableStream {
 
 // --- WritableStream -------------------------------------------------------------
 class WritableStreamDefaultController {
-  constructor(stream) { this[C] = stream[S]; }
+  constructor(stream, token) { if (token !== KEY) illegal(); this[C] = stream[S]; }
   get signal() { return this[C].signal; }
   error(e) { wsError(this[C], e); }
 }
@@ -548,7 +548,7 @@ class WritableStream {
       hwm: hwmOf(strategy, 1),
     };
     this[S] = s;
-    s.controller = new WritableStreamDefaultController(this);
+    s.controller = new WritableStreamDefaultController(this, KEY);
     let start;
     try { start = isFn(sink.start) ? sink.start(s.controller) : undefined; } catch (e) { wsError(s, e); return; }
     if (start && isFn(start.then)) start.then(null, e => wsError(s, e));
@@ -575,7 +575,7 @@ class WritableStream {
 
 // --- TransformStream -------------------------------------------------------------
 class TransformStreamDefaultController {
-  constructor(stream) { this[C] = stream[S]; }
+  constructor(stream, token) { if (token !== KEY) illegal(); this[C] = stream[S]; }
   get desiredSize() { const k = this[C]; return k.readable[S].hwm - k.readable[S].queueSize; }
   enqueue(chunk) { const k = this[C]; rsEnqueue(k.readable[S], chunk); }
   error(e) { const k = this[C]; rsError(k.readable[S], e); }
@@ -589,7 +589,7 @@ class TransformStream {
   constructor(transformer = {}, writableStrategy = {}, readableStrategy = {}) {
     const k = { transformer, readable: null, writable: null, ctrl: null, room: null, decoder: null };
     this[S] = k;
-    k.ctrl = new TransformStreamDefaultController(this);
+    k.ctrl = new TransformStreamDefaultController(this, KEY);
     k.readable = new ReadableStream({
       start: controller => {
         k.readableController = controller;
@@ -607,8 +607,8 @@ class TransformStream {
       },
     }, readableStrategy);
     k.writable = new WritableStream({
-      write: chunk => this._write(chunk),
-      close: () => this._flush(),
+      write: chunk => transform_write.call(this, chunk),
+      close: () => transform_flush.call(this),
       abort: reason => { const rs = k.readable[S]; if (rs.state === 'readable') { rsError(rs, reason); } },
     }, writableStrategy);
   }
@@ -627,11 +627,11 @@ class TransformStream {
     try {
       if (isFn(k.transformer.transform)) await k.transformer.transform(chunk, k.ctrl);
       else k.ctrl.enqueue(chunk);
-    } catch (e) { this._fail(e); throw e; }
+    } catch (e) { transform_fail.call(this, e); throw e; }
   }
   async _flush() {
     const k = this[S];
-    try { if (isFn(k.transformer.flush)) await k.transformer.flush(k.ctrl); } catch (e) { this._fail(e); throw e; }
+    try { if (isFn(k.transformer.flush)) await k.transformer.flush(k.ctrl); } catch (e) { transform_fail.call(this, e); throw e; }
     const rs = k.readable[S];
     if (rs.state === 'readable') rsClose(rs);
   }
@@ -642,6 +642,9 @@ class TransformStream {
     if (rs.state === 'readable') rsError(rs, e);
   }
 }
+// (Helpers, not members.)
+const { _write: transform_write, _flush: transform_flush, _fail: transform_fail } = TransformStream.prototype;
+for (const k of ['_write', '_flush', '_fail']) delete TransformStream.prototype[k];
 
 // --- Queuing strategies ----------------------------------------------------------
 const { size: byteSize } = { size(chunk) { return chunk.byteLength; } }, { size: countSize } = { size() { return 1; } };

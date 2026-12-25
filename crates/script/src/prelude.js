@@ -36,7 +36,8 @@ const DOCID = N.docId();
 const OWNER = Symbol.for('lumen.owner');
 // Listeners, handlers and private state move with a node adopted into
 // another realm of this runtime, and events dispatch across realms
-// (registered symbols are runtime-wide).
+// (numbered symbols are the same in all realms of a runtime).
+// Script sees no property named by a symbol of `Symbol()`.
 const LS = Symbol.for('lumen.listeners');
 const HS = Symbol.for('lumen.handlers');
 const EV = Symbol.for('lumen.event');
@@ -50,6 +51,8 @@ const memo = (o, k, make) => {
 };
 const KEY = Symbol('key');
 const I = { __proto__: null };
+// The interfaces a loading chunk may have changed.
+let fresh = null;
 // For the proxies in prototype chains (`N.markLink`), which work on whatever
 // the page put in the place of these.
 const { get: readFrom, set: writeTo, has: hasMember, getOwnPropertyDescriptor: describe } = Reflect;
@@ -67,14 +70,22 @@ const REPLACEABLE = ' locationbar menubar personalbar scrollbars statusbar toolb
 const defineProps = (o, props, enumerable = true) => {
   for (const k of Object.keys(props)) {
     const value = props[k];
+    if (typeof value === 'function' && value.name === '') Object.defineProperty(value, 'name', { value: k, configurable: true });
     if (o !== G) Object.defineProperty(o, k, { value, writable: true, configurable: true, enumerable });
     else if (REPLACEABLE.includes(` ${k} `) || SINGLETONS.includes(` ${k} `)) {
       const at = { __proto__: null, get [k]() { return value; }, set [k](v) { Object.defineProperty(G, k, { value: v, writable: true, configurable: true, enumerable: true }); } };
       const d = Object.getOwnPropertyDescriptor(at, k);
       Object.defineProperty(G, k, { get: d.get, set: REPLACEABLE.includes(` ${k} `) ? d.set : undefined, configurable: true, enumerable: true });
-    } else Object.defineProperty(G, k, { value, writable: true, configurable: true, enumerable: typeof value === 'function' && !('prototype' in value) });
+    } else {
+      const operation = typeof value === 'function' && !('prototype' in value);
+      if (operation) N.member(value, Window.prototype, false);
+      else if (typeof value === 'function') touched(value);
+      Object.defineProperty(G, k, { value, writable: true, configurable: true, enumerable: operation });
+    }
   }
 };
+// A chunk made or changed interface `C`.
+const touched = C => { if (fresh && !fresh.includes(C)) fresh.push(C); };
 // An interface written with class syntax (`lock`: its constants are complete).
 const fixInterface = (C, lock = false) => { N.fixInterface(C, true, lock); N.fixInterface(C.prototype, false, lock); return C; };
 const getters = (proto, map) => {
@@ -85,6 +96,7 @@ const getters = (proto, map) => {
     const name = (f, prefix) => {
       if (typeof f !== 'function') return;
       try { Object.defineProperty(f, 'name', { value: prefix + k, configurable: true }); } catch (_) {}
+      if (proto === G) N.member(f, Window.prototype, false);
     };
     if (typeof d === 'function') {
       name(d, 'get ');
@@ -96,7 +108,10 @@ const getters = (proto, map) => {
     }
   }
 };
-const illegal = name => { throw new TypeError(name ? `Failed to construct '${name}': Illegal constructor` : 'Illegal constructor'); };
+// (The engine knows by this name which constructors only the browser may use.)
+const illegal = name => { throw new TypeError(`${name ? `Failed to construct '${name}': ` : N.illegal()}Illegal constructor`); };
+// (Script may: with a definition for the custom element.)
+const undefinedElement = () => illegal();
 const domErr = (name, msg) => name === 'QuotaExceededError' ? (loadChunk('misc'), new I.QuotaExceededError(msg)) : new DOMException(msg || name, name);
 const str = v => (v === null ? 'null' : String(v));
 const nstr = v => (v == null ? '' : String(v));
@@ -193,8 +208,8 @@ const formHandler = {
   has(t, k) { return (typeof k === 'string' && formNamed.call(t, k) !== undefined) || hasMember(t, k); },
 };
 const wrapAll = ids => ids.map(wrap);
-function idOf(n, what) {
-  if (n === null || typeof n !== 'object' || !(ID in n)) throw new TypeError(`${what || 'parameter'} is not of type 'Node'`);
+function idOf(n, parameter = 1) {
+  if (n === null || typeof n !== 'object' || !(ID in n)) throw new TypeError(`${N.failed()}parameter ${parameter} is not of type 'Node'.`);
   return n[ID];
 }
 // `ids` came into the document: keep their live wrappers strongly.
@@ -243,9 +258,7 @@ I.collect = () => { sweepDirty = true; I.sweep(); };
 // ---------------------------------------------------------------------------
 // Mutation observers (script-originated mutations).
 // ---------------------------------------------------------------------------
-const observers = []; // {mo, target, opts}
-let moQueued = false;
-const pendingMOs = new Set();
+const observers = I.observers = []; // {mo, target, opts}
 function interested(type, id, attr) {
   let out = null;
   let anc = null;
@@ -263,43 +276,11 @@ function interested(type, id, attr) {
   }
   return out;
 }
-function notify(regs, rec) {
-  for (const r of regs) {
-    const o = r.opts;
-    const copy = Object.assign(Object.create(MutationRecordProto), rec);
-    if (!((rec.type === 'attributes' && o.attributeOldValue) || (rec.type === 'characterData' && o.characterDataOldValue))) copy.oldValue = null;
-    r.mo[KEY].records.push(copy);
-    pendingMOs.add(r.mo);
-  }
-  if (!moQueued) {
-    moQueued = true;
-    queueMicrotask(() => {
-      moQueued = false;
-      const list = [...pendingMOs];
-      pendingMOs.clear();
-      for (const mo of list) {
-        const recs = mo[KEY].records.splice(0);
-        if (recs.length) {
-          try { mo[KEY].cb.call(mo, recs, mo); } catch (e) { report(e); }
-        }
-      }
-    });
-  }
-}
-const MutationRecordProto = { type: '', target: null, addedNodes: staticList([]), removedNodes: staticList([]), previousSibling: null, nextSibling: null, attributeName: null, attributeNamespace: null, oldValue: null };
 function childListRecord(parentId, added, removed, prev, next) {
   const regs = interested('childList', parentId);
   if (!regs) return;
-  notify(regs, { type: 'childList', target: wrap(parentId), addedNodes: staticList(added.map(wrap)), removedNodes: staticList(removed.map(wrap)), previousSibling: wrap(prev), nextSibling: wrap(next) });
+  I.notify(regs, { type: 'childList', target: wrap(parentId), addedNodes: staticList(added.map(wrap)), removedNodes: staticList(removed.map(wrap)), previousSibling: wrap(prev), nextSibling: wrap(next) });
 }
-I.observe = (mo, target, opts) => {
-  const existing = observers.find(r => r.mo === mo && r.target === target);
-  if (existing) existing.opts = opts; else observers.push({ mo, target, opts });
-};
-I.disconnect = mo => {
-  for (let i = observers.length - 1; i >= 0; i--) if (observers[i].mo === mo) observers.splice(i, 1);
-};
-
 // Tree mutation helpers (all mutation goes through these).
 // An `about:blank` frame the insertion started fires `load` (inside it).
 const frameLoaded = id => { I.dispatchTrusted(id, 'load', false, false, 'plain'); };
@@ -307,8 +288,8 @@ function insertNode(parent, node, ref) {
   if (foreign(node) && node.nodeType === 11) return I.insertForeignFragment(parent, node, ref);
   node = I.adoptForeign(node);
   ref = I.adoptForeign(ref);
-  const pid = idOf(parent), nid = idOf(node, 'node');
-  const rid = ref == null ? null : idOf(ref, 'child');
+  const pid = idOf(parent), nid = idOf(node);
+  const rid = ref == null ? null : idOf(ref, 2);
   let observed = observers.length > 0, oldParent = null, prevSib = null, nextSib = null, moved = null;
   if (observed) {
     oldParent = N.parent(nid);
@@ -379,7 +360,7 @@ function setAttr(id, name, value, cssom = false) {
   value = String(value);
   if (observers.length) {
     const regs = interested('attributes', id, String(name).toLowerCase());
-    if (regs) notify(regs, { type: 'attributes', target: wrap(id), attributeName: String(name).toLowerCase(), oldValue: N.getAttr(id, String(name)) });
+    if (regs) I.notify(regs, { type: 'attributes', target: wrap(id), attributeName: String(name).toLowerCase(), oldValue: N.getAttr(id, String(name)) });
   }
   const ce = I.ceAttr && I.ceAttr(id, String(name).toLowerCase());
   const media = I.mediaAttr && I.mediaAttr(id, String(name).toLowerCase());
@@ -392,7 +373,7 @@ function removeAttr(id, name) {
   if (observers.length) {
     const old = N.getAttr(id, String(name));
     const regs = old !== null && interested('attributes', id, String(name).toLowerCase());
-    if (regs) notify(regs, { type: 'attributes', target: wrap(id), attributeName: String(name).toLowerCase(), oldValue: old });
+    if (regs) I.notify(regs, { type: 'attributes', target: wrap(id), attributeName: String(name).toLowerCase(), oldValue: old });
   }
   const ce = I.ceAttr && I.ceAttr(id, String(name).toLowerCase());
   const media = I.mediaAttr && I.mediaAttr(id, String(name).toLowerCase());
@@ -404,7 +385,7 @@ function removeAttr(id, name) {
 function setData(id, value) {
   if (observers.length) {
     const regs = interested('characterData', id);
-    if (regs) notify(regs, { type: 'characterData', target: wrap(id), oldValue: N.data(id) });
+    if (regs) I.notify(regs, { type: 'characterData', target: wrap(id), oldValue: N.data(id) });
   }
   N.setData(id, String(value));
   epoch++;
@@ -440,14 +421,15 @@ function liveList(proto, query) {
 }
 const listMethods = {
   item(i) { return this[i >>> 0] ?? null; },
-  forEach(cb, thisArg) { const n = this.length; for (let i = 0; i < n; i++) cb.call(thisArg, this[i], i, this); },
-  entries() { return Array.prototype.entries.call(this); },
-  keys() { return Array.prototype.keys.call(this); },
-  values() { return Array.prototype.values.call(this); },
+};
+// The methods of iterable lists with indexes are the array's own (Web IDL).
+const arrayMethods = C => {
+  for (const k of ['entries', 'forEach', 'keys', 'values']) Object.defineProperty(C.prototype, k, { value: Array.prototype[k], writable: true, enumerable: true, configurable: true });
+  Object.defineProperty(C.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
 };
 defineProps(NodeList.prototype, listMethods);
-NodeList.prototype[Symbol.iterator] = Array.prototype.values;
-Object.defineProperty(NodeList.prototype, 'length', { get() { const f = this[LIVE]; return f ? f().length : 0; }, configurable: true });
+arrayMethods(NodeList);
+Object.defineProperty(NodeList.prototype, 'length', { get() { const f = this[LIVE]; return typeof f === 'function' ? f().length : f ?? 0; }, configurable: true });
 defineProps(HTMLCollection.prototype, {
   item: listMethods.item,
   namedItem(name) {
@@ -465,7 +447,7 @@ Object.defineProperty(HTMLCollection.prototype, 'length', Object.getOwnPropertyD
 function staticList(wrappers) {
   const list = {};
   for (let i = 0; i < wrappers.length; i++) list[i] = wrappers[i];
-  Object.defineProperty(list, 'length', { value: wrappers.length, configurable: true });
+  Object.defineProperty(list, LIVE, { value: wrappers.length });
   return setProto(list, NodeList.prototype);
 }
 const liveNodes = query => liveList(NodeList.prototype, query);
@@ -483,7 +465,6 @@ const isTrusted = Object.getOwnPropertyDescriptor({ get isTrusted() { return evs
 isTrusted.configurable = false;
 class Event {
   constructor(type, init) {
-    if (arguments.length === 0) throw new TypeError("Failed to construct 'Event': 1 argument required");
     init = init || {};
     this[EV] = { type: String(type), bubbles: !!init.bubbles, cancelable: !!init.cancelable, composed: !!init.composed, target: null, current: null, phase: 0, stop: false, stopImm: false, canceled: false, passive: false, trusted: false, time: N.now(), dispatching: false, path: null, rawPath: null };
     // (An own property of every event, as WebIDL's `LegacyUnforgeable`.)
@@ -561,16 +542,16 @@ const evClass = (Base, name, fields, extra, checks) => {
   if (extra) defineProps(C.prototype, extra);
   return C;
 };
-const modState = function (key) {
+const modState = () => ({ getModifierState(key) {
   return { Shift: this.shiftKey, Control: this.ctrlKey, Alt: this.altKey, Meta: this.metaKey }[key] || false;
-};
+} });
 const UIEvent = evClass(Event, 'UIEvent', { view: null, detail: 0, which: 0 });
 const within = (kind, { target: t, clientX: x, clientY: y, pageX, pageY }) => {
   if (!t || !t.getBoundingClientRect || !t.isConnected) return [pageX, pageY];
   loadChunk('dom');
   return I[kind](t, x, y);
 };
-const MouseEvent = evClass(UIEvent, 'MouseEvent', { screenX: 0, screenY: 0, clientX: 0, clientY: 0, button: 0, buttons: 0, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, relatedTarget: null, movementX: 0, movementY: 0 }, { getModifierState: modState }, { after(ev, init) { if (init.which === undefined) ev[EV].$which = ev[EV].$button + 1; } });
+const MouseEvent = evClass(UIEvent, 'MouseEvent', { screenX: 0, screenY: 0, clientX: 0, clientY: 0, button: 0, buttons: 0, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, relatedTarget: null, movementX: 0, movementY: 0 }, modState(), { after(ev, init) { if (init.which === undefined) ev[EV].$which = ev[EV].$button + 1; } });
 getters(MouseEvent.prototype, {
   pageX() { return this.clientX + scrollPos()[0]; },
   pageY() { return this.clientY + scrollPos()[1]; },
@@ -582,9 +563,9 @@ getters(MouseEvent.prototype, {
   layerY() { return Math.round(within('layerIn', this)[1]); },
 });
 const PointerEvent = evClass(MouseEvent, 'PointerEvent', { pointerId: 0, width: 1, height: 1, pressure: 0, tangentialPressure: 0, tiltX: 0, tiltY: 0, twist: 0, pointerType: '', isPrimary: false });
-const KeyboardEvent = evClass(UIEvent, 'KeyboardEvent', { key: '', code: '', location: 0, repeat: false, isComposing: false, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, keyCode: 0, charCode: 0 }, { getModifierState: modState });
+const KeyboardEvent = evClass(UIEvent, 'KeyboardEvent', { key: '', code: '', location: 0, repeat: false, isComposing: false, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, keyCode: 0, charCode: 0 }, modState());
 const CustomEvent = evClass(Event, 'CustomEvent', { detail: null }, {
-  initCustomEvent(type, bubbles, cancelable, detail) { this.initEvent(type, bubbles, cancelable); evs(this).$detail = detail; },
+  initCustomEvent(type, bubbles = false, cancelable = false, detail = null) { this.initEvent(type, bubbles, cancelable); evs(this).$detail = detail; },
 });
 for (const [i, k] of ['STANDARD', 'LEFT', 'RIGHT', 'NUMPAD'].entries()) for (const o of [KeyboardEvent, KeyboardEvent.prototype]) Object.defineProperty(o, 'DOM_KEY_LOCATION_' + k, { value: i, enumerable: true });
 // The rarer event classes live in the `win` chunk (loaded before any use).
@@ -626,7 +607,7 @@ class EventTarget {
     const i = list.findIndex(l => l.cb === cb && l.capture === capture && !l.handler);
     if (i >= 0) { list[i].removed = true; list.splice(i, 1); }
   }
-  when(type, options) { if (!arguments.length) throw new TypeError("Failed to execute 'when' on 'EventTarget': 1 argument required, but only 0 present."); loadChunk('observable'); return I.when(this == null ? G : this, type, options); }
+  when(type, options = {}) { loadChunk('observable'); return I.when(this == null ? G : this, type, options); }
   dispatchEvent(ev) {
     const s = evs(ev);
     if (s.dispatching) throw domErr('InvalidStateError', 'The event is already being dispatched.');
@@ -637,11 +618,12 @@ class EventTarget {
 
 // Event handler content/IDL attributes (`onclick`, `window.onload`, …).
 // Space-delimited name lists (cheaper than Sets of strings).
-const HANDLER_EVENTS = ' animationcancel beforematch contentvisibilityautostatechange contextlost contextrestored cuechange mousewheel pointerrawupdate scrollsnapchange scrollsnapchanging transitioncancel abort beforetoggle command emptied gotpointercapture lostpointercapture selectstart transitionrun transitionstart webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend afterprint animationend animationiteration animationstart auxclick beforeinput beforeprint beforeunload blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange ended error focus focusin focusout formdata fullscreenchange fullscreenerror hashchange input invalid keydown keypress keyup languagechange load loadeddata loadedmetadata loadend loadstart message messageerror mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup offline online open pagehide pageshow paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup popstate progress ratechange readystatechange rejectionhandled reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange slotchange stalled storage submit suspend timeout timeupdate toggle transitionend unhandledrejection unload visibilitychange volumechange waiting webkitfullscreenchange webkitfullscreenerror wheel ';
+const HANDLER_EVENTS = ' animationcancel beforematch contentvisibilityautostatechange contextlost contextrestored cuechange mousewheel pointerrawupdate scrollsnapchange scrollsnapchanging transitioncancel abort beforetoggle command emptied gotpointercapture lostpointercapture selectstart transitionrun transitionstart webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend afterprint animationend animationiteration animationstart auxclick beforeinput beforeprint beforeunload blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange ended error focus focusin focusout formdata fullscreenchange fullscreenerror hashchange input invalid keydown keypress keyup languagechange load loadeddata loadedmetadata loadend loadstart message messageerror mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup offline online open pagehide pageshow paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup popstate progress ratechange readystatechange rejectionhandled reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange slotchange stalled storage submit suspend timeout timeupdate toggle transitionend unhandledrejection unload visibilitychange volumechange waiting webkitfullscreenchange webkitfullscreenerror wheel devicemotion deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected ';
 const WINDOW_REFLECTED = ' afterprint beforeprint beforeunload blur error focus hashchange languagechange load message messageerror offline online pagehide pageshow popstate rejectionhandled resize scroll storage unhandledrejection unload ';
+const WINDOW_EVENTS = ' devicemotion deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected ';
 // Those that are no attributes of elements; `Document` and `Element` have a
 // few of their own.
-const NOT_OF_ELEMENTS = ' afterprint beforeprint beforeunload focusin focusout fullscreenchange fullscreenerror hashchange languagechange loadend message messageerror offline online open pagehide pageshow popstate readystatechange rejectionhandled storage timeout unhandledrejection unload visibilitychange webkitfullscreenchange webkitfullscreenerror ';
+const NOT_OF_ELEMENTS = ' afterprint beforeprint beforeunload focusin focusout fullscreenchange fullscreenerror hashchange languagechange loadend message messageerror offline online open pagehide pageshow popstate readystatechange rejectionhandled storage timeout unhandledrejection unload visibilitychange webkitfullscreenchange webkitfullscreenerror devicemotion deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected ';
 const FULLSCREEN_EVENTS = ' fullscreenchange fullscreenerror webkitfullscreenchange webkitfullscreenerror ';
 const windowReflected = type => WINDOW_REFLECTED.includes(' ' + type + ' ');
 // The old names a trusted event reaches listeners by that have none for the
@@ -699,10 +681,11 @@ function syncAttrHandler(t, type) {
       h.fn = prop;
       h.fromAttr = false;
       h.attr = undefined;
+      h.own = true;
       return;
     }
     const h = handlerEntry(G, type, false);
-    if (h && !h.fromAttr) h.fn = null;
+    if (h && h.own) { h.fn = null; h.own = false; }
     if (!windowReflected(type)) return;
     elId = N.body();
     if (elId == null) return;
@@ -737,6 +720,7 @@ function getHandler(t, type) {
 }
 function setHandler(t, type, v) {
   if (type === 'animationiteration') I.iterationEvents = true;
+  if (type === 'storage' && t === G) N.storage(0, 7, '', '');
   const h = handlerEntry(t, type, true);
   if (isElement(t)) h.attr = N.getAttr(t[ID], 'on' + type);
   else if (t === G && windowReflected(type)) { const b = N.body(); h.attr = b == null ? null : N.getAttr(b, 'on' + type); }
@@ -965,7 +949,7 @@ class Node extends EventTarget {
   constructor() { super(); illegal(); }
 }
 Object.setPrototypeOf(Node.prototype, handlerProxy);
-const NODE_TYPES = { ELEMENT_NODE: 1, ATTRIBUTE_NODE: 2, TEXT_NODE: 3, CDATA_SECTION_NODE: 4, PROCESSING_INSTRUCTION_NODE: 7, COMMENT_NODE: 8, DOCUMENT_NODE: 9, DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11, DOCUMENT_POSITION_DISCONNECTED: 1, DOCUMENT_POSITION_PRECEDING: 2, DOCUMENT_POSITION_FOLLOWING: 4, DOCUMENT_POSITION_CONTAINS: 8, DOCUMENT_POSITION_CONTAINED_BY: 16, DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: 32 };
+const NODE_TYPES = { ELEMENT_NODE: 1, ATTRIBUTE_NODE: 2, TEXT_NODE: 3, CDATA_SECTION_NODE: 4, ENTITY_REFERENCE_NODE: 5, ENTITY_NODE: 6, PROCESSING_INSTRUCTION_NODE: 7, COMMENT_NODE: 8, DOCUMENT_NODE: 9, DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11, NOTATION_NODE: 12, DOCUMENT_POSITION_DISCONNECTED: 1, DOCUMENT_POSITION_PRECEDING: 2, DOCUMENT_POSITION_FOLLOWING: 4, DOCUMENT_POSITION_CONTAINS: 8, DOCUMENT_POSITION_CONTAINED_BY: 16, DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: 32 };
 Object.assign(Node, NODE_TYPES);
 for (const k of Object.keys(NODE_TYPES)) Object.defineProperty(Node.prototype, k, { value: NODE_TYPES[k], enumerable: true });
 const nid = n => {
@@ -1033,17 +1017,18 @@ defineProps(Node.prototype, {
   appendChild(node) { nid(this); return insertNode(this, node, null); },
   insertBefore(node, ref) { nid(this); return insertNode(this, node, ref == null ? null : ref); },
   removeChild(child) {
-    const cid = idOf(child, 'child');
+    const cid = idOf(child);
     if (N.parent(cid) !== nid(this)) throw domErr('NotFoundError', "The node to be removed is not a child of this node.");
     removeNode(child);
     return child;
   },
   replaceChild(node, child) {
-    const cid = idOf(child, 'child');
+    idOf(node);
+    const cid = idOf(child, 2);
     if (N.parent(cid) !== nid(this)) throw domErr('NotFoundError', 'The node to be replaced is not a child of this node.');
     if (node === child) return child;
     const next = N.next(cid);
-    N.checkInsert(this[ID], idOf(node, 'node'), cid);
+    N.checkInsert(this[ID], idOf(node), cid);
     removeNode(child);
     insertNode(this, node, next == null ? null : wrap(next));
     return child;
@@ -1102,10 +1087,10 @@ getters(CharacterData.prototype, Object.assign({
 defineProps(CharacterData.prototype, Object.assign({
 }, childNodeMixin));
 class Text extends CharacterData {
-  constructor(data) { return document.createTextNode(data === undefined ? '' : data); }
+  constructor(data = '') { return document.createTextNode(data); }
 }
 class Comment extends CharacterData {
-  constructor(data) { return document.createComment(data === undefined ? '' : data); }
+  constructor(data = '') { return document.createComment(data); }
 }
 class DocumentType extends Node {}
 getters(DocumentType.prototype, { name() { return N.name(nid(this)); }, publicId() { return N.xml().doctypeIds(nid(this))[0]; }, systemId() { return N.xml().doctypeIds(nid(this))[1]; } });
@@ -1202,7 +1187,7 @@ defineProps(Element.prototype, Object.assign({
 
 class HTMLElement extends Element {
   // Custom element constructors (`wc` chunk) create or upgrade through `I.ceConstruct`.
-  constructor() { if (!I.ceConstruct) illegal(); return I.ceConstruct(new.target); }
+  constructor() { if (!I.ceConstruct) undefinedElement(); return I.ceConstruct(new.target); }
 }
 class SVGElement extends Element {}
 class MathMLElement extends Element {}
@@ -1235,7 +1220,7 @@ function htmlClass(name) {
     // adds to this prototype.)
     else if (FORM_CLASSES.includes(' ' + name + ' ')) { if (!('forms' in loaded)) { lazyLayer(C.prototype, 'forms'); lateOwn(C.prototype, 'forms'); } }
     else if (!('dom' in loaded)) { lazyLayer(C.prototype, 'dom'); lateOwn(C.prototype, 'dom'); }
-    if (init) fixInterface(C);
+    fixInterface(C, true);
   }
   return C;
 }
@@ -1265,8 +1250,10 @@ for (const entry of HTML_CLASS_ENTRIES.split(' ')) {
   }, configurable: true });
 }
 // Whether window property `name` is such an accessor still.
-const htmlPending = name => {
-  const d = name.startsWith('HTML') && Object.getOwnPropertyDescriptor(G, name);
+// (The page may have replaced the function: its own would ask the hook again.)
+const ownOf = Object.getOwnPropertyDescriptor;
+const isPending = name => {
+  const d = ownOf(G, name);
   return !!d && d.get !== undefined && d.get.name === 'pending';
 };
 // Tag → class name, built on first element wrapper (an empty context keeps
@@ -1298,7 +1285,7 @@ const URLI = { href: 0, origin: 1, protocol: 2, username: 3, password: 4, host: 
 // Document.
 // ---------------------------------------------------------------------------
 class Document extends Node {
-  constructor() { super(); illegal(); }
+  constructor() { loadChunk('dom'); return I.newDocument(); }
 }
 const docScope = d => nid(d);
 const findIn = (scope, tag) => { const r = N.byTag(scope, tag); return r.length ? wrap(r[0]) : null; };
@@ -1321,9 +1308,6 @@ getters(Document.prototype, Object.assign({
   }],
   URL() { return N.docUrl(); },
   documentURI() { return N.docUrl(); },
-  // (An `about:blank` document has its creator's.)
-  domain() { const u = N.urlParse(N.origin(), null); return u ? u[URLI.hostname] : ''; },
-  referrer() { return this === document ? N.docReferrer() : ''; },
   cookie: [function () { return N.cookie(); }, function (v) { N.setCookie(String(v)); }],
   readyState() { return N.readyState(); },
   visibilityState() { return N.viewport()[5] ? 'visible' : 'hidden'; },
@@ -1331,10 +1315,6 @@ getters(Document.prototype, Object.assign({
   activeElement() { const f = N.focused(); return f != null ? wrap((I.wcN || (I.wcN = N.wc())).retarget(f, 0)) : this.body; },
   currentScript() { return wrap(N.currentScript()); },
   defaultView() { return this === document && !frameGone() ? G : null; },
-  characterSet() { return 'UTF-8'; },
-  charset() { return 'UTF-8'; },
-  inputEncoding() { return 'UTF-8'; },
-  contentType() { return 'text/html'; },
 }, parentNodeGetters));
 const elemName = n => {
   n = String(n);
@@ -1353,8 +1333,6 @@ defineProps(Document.prototype, Object.assign({
   createComment(s) { return wrap(N.createComment(String(s))); },
   createDocumentFragment() { return wrap(N.createFragment()); },
   getElementById(v) { return wrap(N.byIdIn(docScope(this), String(v))); },
-  getElementsByName(name) { const s = docScope(this); name = String(name); return liveNodes(() => N.byTag(s, '*').filter(id => N.getAttr(id, 'name') === name)); },
-  hasFocus() { return !!N.viewport()[6]; },
   // A loaded frame document gets a script-created parser (`wc` chunk).
   write(...parts) {
     const s = parts.join(''), r = N.write(s);
@@ -1365,7 +1343,7 @@ defineProps(Document.prototype, Object.assign({
   open() { if (this === document && N.frameIsFrame()) { loadChunk('wc'); I.docOpen(); } return this; },
   close() { if (this === document && N.frameIsFrame()) { loadChunk('wc'); I.docClose(); } },
 }, parentNodeMixin));
-class HTMLDocument extends Document {}
+class HTMLDocument extends Document { constructor() { illegal(); } }
 defineProps(Document, { parseHTMLUnsafe(html) { loadChunk('dom'); return I.parseHTML(html); } });
 
 // ---------------------------------------------------------------------------
@@ -1375,37 +1353,13 @@ function Window() { illegal(); }
 Object.setPrototypeOf(Window, EventTarget);
 Object.setPrototypeOf(Window.prototype, EventTarget.prototype);
 Object.setPrototypeOf(G, Window.prototype);
+delete G[Symbol.toStringTag]; // (The interface has it.)
 // `String(node)` / `Object.prototype.toString` — sites match class names.
 for (const [C, tag] of [[EventTarget, 'EventTarget'], [Event, 'Event'], [Node, 'Node'], [CharacterData, 'CharacterData'], [Text, 'Text'], [Comment, 'Comment'], [DocumentType, 'DocumentType'], [DocumentFragment, 'DocumentFragment'], [Element, 'Element'], [HTMLElement, 'HTMLElement'], [SVGElement, 'SVGElement'], [MathMLElement, 'MathMLElement'], [Document, 'Document'], [HTMLDocument, 'HTMLDocument'], [Window, 'Window'], [NodeList, 'NodeList'], [HTMLCollection, 'HTMLCollection']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
-// (The engine tags every global.)
-delete G[Symbol.toStringTag];
-// `on<type>` data properties for feature detection (`'onhashchange' in
-// window`); any `window.on<type>` assignment works (see syncAttrHandler).
-for (const type of WINDOW_REFLECTED.trim().split(' ')) G['on' + type] = null;
-// The first `onstorage` assignment subscribes to other documents' changes,
-// then leaves the usual data property.
-Object.defineProperty(G, 'onstorage', { configurable: true, enumerable: true, get() { return null; }, set(v) { Object.defineProperty(G, 'onstorage', { value: v, writable: true, enumerable: true, configurable: true }); N.storage(0, 7, '', ''); } });
-for (const type of ['click', 'keydown', 'keyup', 'mousedown', 'mouseup', 'mousemove', 'input', 'change', 'submit', 'wheel', 'transitionend', 'animationend', 'pointerdown']) G['on' + type] = null;
 const document = adopt(0, Object.create(HTMLDocument.prototype), true);
-// `document.all` (HTML §3.1.6): an all-elements collection carrying the
-// [[IsHTMLDDA]] slot — `typeof document.all === 'undefined'` and
-// `document.all == null`, yet it is a distinct object. Library code compares
-// against it to preserve `undefined` values (YouTube's Safe Types DOM
-// sanitizer replaces every unset binding with a truthy safe string
-// otherwise, leaving e.g. search results `hidden`).
-// Built on first use (an empty realm must stay small).
-let documentAll;
-getters(Document.prototype, {
-  all() {
-    if (!('forms' in loaded) || documentAll === undefined) {
-      loadChunk('forms');
-      N.markHTMLDDA(documentAll = liveList(I.HTMLAllCollection.prototype, () => N.byTag(0, '*')));
-    }
-    return documentAll;
-  },
-});
-// The one member a document has itself (`[LegacyUnforgeable]`).
-Object.defineProperty(document, 'location', { get() { return G.location; }, set(v) { G.location = v; }, enumerable: true });
+// `document.location` is the document's own ([LegacyUnforgeable]).
+getters(document, { location: [function () { return G.location; }, function (v) { G.location = v; }] });
+Object.defineProperty(document, 'location', { configurable: false });
 
 // Document named properties (HTML §3.1.6): `document.someFormName`
 // resolves to the element when nothing else has the name. A proxy at the
@@ -1577,17 +1531,24 @@ const frameGone = () => N.frameIsFrame() && N.fromParent('frameKept') === false;
 const frameHidden = I.frameHidden = () => N.frameIsFrame() && N.fromParent('frameShown') === false;
 getters(G, {
   window() { return G; },
-  self: [function () { return G; }, function () {}],
-  frames() { I.syncNamedElements(); syncFrames(); return G; },
   // (A removed frame has neither, and is closed.)
   top() { if (!N.frameIsFrame()) return G; if (frameGone()) return null; loadChunk('wc'); return I.topWindow(); },
-  parent() { if (!N.frameIsFrame()) return G; if (frameGone()) return null; loadChunk('wc'); return I.parentWindow(); },
   opener: [function () { loadChunk('win'); return I.openerGet(); }, function (v) { loadChunk('win'); I.openerSet(v); }],
   frameElement() { return frameGone() ? null : N.frameElement(); },
   name: [function () { return N.frameName(); }, function (v) { N.setFrameName(String(v)); }],
   closed: frameGone,
-  length() { return syncFrames(); },
   document() { return document; },
+});
+// [Replaceable] attributes: an accessor pair each from the first use on
+// (`lateMember`), served by the lazy globals' proxy.
+const REPLACED = {
+  __proto__: null,
+  self() { return G; },
+  frames() { I.syncNamedElements(); syncFrames(); return G; },
+  parent() { if (!N.frameIsFrame()) return G; if (frameGone()) return null; loadChunk('wc'); return I.parentWindow(); },
+  length() { return syncFrames(); },
+  origin() { return N.origin(); },
+  clientInformation() { return G.navigator; },
   // Whole CSS px, truncated (Chrome's `long`; zoomed viewports are
   // fractional).
   innerWidth() { return frameHidden() ? 0 : Math.trunc(N.viewport()[0]); },
@@ -1605,7 +1566,10 @@ getters(G, {
   screenY() { return 0; },
   screenLeft() { return 0; },
   screenTop() { return 0; },
-  origin() { return N.origin(); },
+};
+getters(G, {
+  // (Documents of one origin share a realm, those of a site do not.)
+  originAgentCluster() { return G.isSecureContext && N.origin() !== 'null'; },
   crossOriginIsolated() { return false; },
   isSecureContext() { return /^(https:|file:|about:|data:)/.test(N.docUrl()) || /^http:\/\/(localhost|127\.0\.0\.1)[:/]/.test(N.docUrl()); },
   status: [function () { return ''; }, function () {}],
@@ -1615,6 +1579,7 @@ const navigator = lazyObject(() => lazyWin().navigator);
 const performance = lazyObject(() => lazyWin().performance);
 
 const argsErr = n => new TypeError(`Failed to execute '${n}' on 'Window': 1 argument required, but only 0 present.`);
+const microtask = G.queueMicrotask;
 const windowFns = {
   setTimeout(cb, ms, ...args) { return addTimer(cb, ms, args, false); },
   setInterval(cb, ms, ...args) { return addTimer(cb, ms, args, true); },
@@ -1629,7 +1594,10 @@ const windowFns = {
   },
   requestIdleCallback(cb, opts) { const start = N.now(); return addTimer(() => { loadChunk('win'); cb(I.idleDeadline(start)); }, 1, [], false); },
   cancelIdleCallback(id) { clearTimer(id); },
-  queueMicrotask: typeof G.queueMicrotask === 'function' ? G.queueMicrotask : cb => { Promise.resolve().then(cb); },
+  queueMicrotask(callback) {
+    if (typeof callback !== 'function') throw new TypeError("Failed to execute 'queueMicrotask' on 'Window': parameter 1 is not of type 'Function'.");
+    microtask(callback);
+  },
   alert(msg) { N.dialog(0, msg === undefined ? '' : String(msg), ''); },
   confirm(msg) { return N.dialog(1, msg === undefined ? '' : String(msg), ''); },
   prompt(msg, def) { return N.dialog(2, msg === undefined ? '' : String(msg), def === undefined ? '' : String(def)); },
@@ -1637,6 +1605,8 @@ const windowFns = {
   stop() {},
   focus() {},
   blur() {},
+  captureEvents() {},
+  releaseEvents() {},
   // Only a script-opened tab closes (the shell checks).
   close() { N.windowClose(-1); },
   moveTo() {},
@@ -1678,7 +1648,7 @@ for (const [o, spec] of [
 Object.defineProperty(Event, 'length', { value: 1 });
 // [LegacyUnforgeable] in Chrome: `window.window`, `window.document` cannot be
 // redefined.
-for (const k of ['window', 'document']) Object.defineProperty(G, k, { configurable: false });
+for (const k of ['window', 'document', 'top']) Object.defineProperty(G, k, { configurable: false });
 Object.defineProperty(G, 'globalThis', { value: G, writable: true, configurable: true });
 // `toString` of functions of scripts compiled without their source
 // (`fnsource.rs`) reads the kept script text; a proxy, so the method itself
@@ -1719,7 +1689,7 @@ defineProps(G, {
 // and wrap their prototypes' own property descriptors).
 for (const C of [Node, Element, HTMLElement, Document, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, CustomEvent]) {
   const { name } = C;
-  Object.defineProperty(G, name, { get() { if (!name.endsWith('Event')) loadChunk('dom'); else if (eventMembers) installEvents(); defineProps(G, { [name]: C }); return C; }, set(v) { defineProps(G, { [name]: v }); }, configurable: true });
+  Object.defineProperty(G, name, { get: function pending() { if (!name.endsWith('Event')) loadChunk('dom'); else if (eventMembers) installEvents(); defineProps(G, { [name]: C }); return C; }, set(v) { defineProps(G, { [name]: v }); }, configurable: true });
 }
 // Chrome-UA pages (site interventions) have Chrome's `window.chrome`.
 if (RAW_N.__chromeUa) G.chrome = lazyObject(() => lazyWin().chromeObj);
@@ -1808,7 +1778,7 @@ function lateOwn(object, chunk, types) { lateOwns = { object, chunk, types, next
 // the interface they belong to finds them there (`types`: a function).
 const lateHandlers = I.lateHandlers = (C, types) => lateOwn(C.prototype, null, types);
 function defineHandlers(o, types, k) {
-  const define = type => { if (!hasOwn(o, 'on' + type)) { loadChunk('win'); Object.defineProperty(o, 'on' + type, I.onDesc(type)); } };
+  const define = type => { if (!hasOwn(o, 'on' + type)) { loadChunk('win'); Object.defineProperty(o, 'on' + type, I.onDesc(type)); if (o !== G) N.fixInterface(o, false, false); } };
   loading++;
   try {
     if (k === undefined) { for (const type of HANDLER_EVENTS.split(' ')) if (type && types(type)) define(type); }
@@ -1821,13 +1791,12 @@ N.lateOwnHook((o, k) => {
   if (o === G) {
     const chunk = typeof k === 'string' && N.lazyOf(k);
     if (chunk) loadChunk(chunk);
-    else if (typeof k === 'string') { if (htmlPending(k)) G[k]; }
+    else if (typeof k === 'string') { if (isPending(k)) G[k]; else lateMember(k); }
     else if (k === undefined) {
       // The whole list: what still waits for its first use is on it.
       N.markLateOwn(G, false);
-      const list = N.lazyChunks();
-      for (let i = 0, j; i < list.length; i = j + 1) { j = list.indexOf(' ', i); if (j < 0) j = list.length; loadChunk(list.slice(i, j)); }
-      for (const entry of HTML_CLASS_ENTRIES.split(' ')) { const name = entry.slice(0, entry.indexOf(':')); if (htmlPending(name)) G[name]; }
+      loadChunk('util');
+      I.defineAll();
     }
     return true;
   }
@@ -1840,6 +1809,12 @@ function loadChunk(name) {
   loaded[name] = true;
   loading++;
   try { defineChunk(name); } finally { loading--; }
+  // (A chunk may add members to interfaces of the prelude.)
+  if (!loading) {
+    if (!I.fixShape) { loaded.util = true; defineChunk('util'); }
+    for (const C of fresh) { I.fixShape(C.name, C); fixInterface(C, true); }
+    fresh = INTERFACES.slice();
+  }
 }
 function defineChunk(name) {
   const exports = N.chunk(name, I, N);
@@ -1850,7 +1825,8 @@ function defineChunk(name) {
   for (const k of Object.keys(exports)) {
     const v = exports[k], proto = typeof v === 'function' && /^[A-Z]/.test(k) ? v.prototype : null;
     // An interface's instances are `[object Name]`.
-    if (proto && !Object.prototype.hasOwnProperty.call(G, k)) fixInterface(v, !HTML_CLASSES[k]);
+    if (proto) touched(v);
+    else if (name !== 'util' && typeof v === 'function') { loadChunk('util'); I.fixShape(k, v); }
     if (proto && !Object.prototype.hasOwnProperty.call(proto, Symbol.toStringTag)) Object.defineProperty(proto, Symbol.toStringTag, { value: v.name, configurable: true });
     if (!Object.prototype.hasOwnProperty.call(G, k)) defineProps(G, { [k]: v });
   }
@@ -1859,8 +1835,15 @@ function defineChunk(name) {
   for (let e = all; e; e = e.next) if (e.chunk === name) N.markLateOwn(e.object, false);
   for (let e = all; e; e = e.next) if (e.chunk !== name) lateOwn(e.object, e.chunk, e.types);
   for (const [upper, lower, chunk, layer] of layers) if (chunk === name && protoOf(upper) === layer) setProto(upper, lower);
-  if (name !== 'util') { loadChunk('util'); I.fixShapes(); }
 }
+// Attributes of the window that are defined at the first look at them: the
+// `REPLACED` ones and the event handlers.
+const ofWindow = type => WINDOW_REFLECTED.includes(` ${type} `) || !NOT_OF_ELEMENTS.includes(` ${type} `) || WINDOW_EVENTS.includes(` ${type} `);
+const windowHandler = k => { const type = handlerType(k, Window.prototype); return type !== null && ofWindow(type) && !(k in goneMembers) ? type : null; };
+// (Those the page may have deleted since.)
+const goneMembers = { __proto__: null };
+I.window = { REPLACED, HANDLER_EVENTS, isPending, windowHandler, goneMembers };
+const lateMember = k => { loadChunk('util'); return I.lateMember(k); };
 // The lazy globals resolve through one proxy spliced in below
 // `Window.prototype` (a getter per name cost ≈280 bytes of heap each): a
 // lookup that misses the window and its prototype and names a global of an
@@ -1883,7 +1866,12 @@ function defineChunk(name) {
     // inherit from `Window.prototype` and read the window's globals here.
     get(t, k, r) {
       const chunk = lazy(k);
-      if (!chunk) return readFrom(lower, k, r);
+      if (!chunk) {
+        if (typeof k !== 'string') return readFrom(lower, k, r);
+        if (REPLACED[k]) { if (r !== G) return REPLACED[k](); lateMember(k); return G[k]; }
+        const type = r === G ? windowHandler(k) : null;
+        return type === null ? readFrom(lower, k, r) : getHandler(G, type);
+      }
       loadChunk(chunk);
       // If the page deleted the global since (Discord removes
       // `sessionStorage`), it is gone like in Chrome.
@@ -1894,11 +1882,16 @@ function defineChunk(name) {
     // Not replaceable: `location = url` navigates, also as the first use.
     set(t, k, v, r) {
       if (k === 'location') loadChunk('win');
+      else if (r === G && typeof k === 'string') {
+        if (REPLACED[k]) { lateMember(k); G[k] = v; return true; }
+        const type = windowHandler(k);
+        if (type !== null) { setHandler(G, type, v); return true; }
+      }
       return writeTo(k === 'location' ? G : lower, k, v, r);
     },
     has(t, k) {
       const chunk = lazy(k);
-      return (chunk && (!(chunk in loaded) || hasOwn(G, k))) || hasMember(lower, k);
+      return (chunk && (!(chunk in loaded) || hasOwn(G, k))) || (typeof k === 'string' && (!!REPLACED[k] || windowHandler(k) !== null)) || hasMember(lower, k);
     },
   })));
   // The prototypes of a global object's chain stay as they are.
@@ -1918,14 +1911,14 @@ function defineChunk(name) {
   };
   const num = cached('NumberFormat'), dtAll = cached('DateTimeFormat', 'all'), dtDate = cached('DateTimeFormat', 'date'), dtTime = cached('DateTimeFormat', 'time');
   let ascii, cmp;
-  defineProps(Number.prototype, { toLocaleString(l, o) { return num(l, o).format(Number.prototype.valueOf.call(this)); } }, false);
+  defineProps(Number.prototype, { toLocaleString(l = undefined, o = undefined) { return num(l, o).format(Number.prototype.valueOf.call(this)); } }, false);
   defineProps(Date.prototype, {
-    toLocaleString(l, o) { return Number.isNaN(+this) ? 'Invalid Date' : dtAll(l, o).format(this); },
-    toLocaleDateString(l, o) { return Number.isNaN(+this) ? 'Invalid Date' : dtDate(l, o).format(this); },
-    toLocaleTimeString(l, o) { return Number.isNaN(+this) ? 'Invalid Date' : dtTime(l, o).format(this); },
+    toLocaleString(l = undefined, o = undefined) { return Number.isNaN(+this) ? 'Invalid Date' : dtAll(l, o).format(this); },
+    toLocaleDateString(l = undefined, o = undefined) { return Number.isNaN(+this) ? 'Invalid Date' : dtDate(l, o).format(this); },
+    toLocaleTimeString(l = undefined, o = undefined) { return Number.isNaN(+this) ? 'Invalid Date' : dtTime(l, o).format(this); },
   }, false);
   defineProps(String.prototype, {
-    localeCompare(that, l, o) {
+    localeCompare(that, l = undefined, o = undefined) {
       if (l === undefined && o === undefined) {
         // Printable-ASCII strings: compared in C (`intl.rs`, `asciiCompare`).
         const r = (ascii || (ascii = II().asciiCompare))(this, that);
@@ -1933,8 +1926,8 @@ function defineChunk(name) {
       }
       return new (II().Collator)(l, o).compare(String(this), String(that));
     },
-    toLocaleUpperCase(l) { return II().caseMap(l, true, String(this)); },
-    toLocaleLowerCase(l) { return II().caseMap(l, false, String(this)); },
+    toLocaleUpperCase(l = undefined) { return II().caseMap(l, true, String(this)); },
+    toLocaleLowerCase(l = undefined) { return II().caseMap(l, false, String(this)); },
   }, false);
 }
 lazyLayer(Element.prototype, 'dom');
@@ -1950,17 +1943,19 @@ lateOwn(SVGElement.prototype, 'svg');
   lateHandlers(Document, type => ofElements(type) || FULLSCREEN_EVENTS.includes(` ${type} `) || type === 'readystatechange' || type === 'visibilitychange');
 }
 N.markLateOwn(G, true);
-for (const C of [Event, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, CustomEvent, EventTarget, Node, CharacterData, Text, Comment, DocumentType, DocumentFragment, Element, HTMLElement, SVGElement, MathMLElement, Document, HTMLDocument, NodeList, HTMLCollection, Window]) fixInterface(C, true);
+const INTERFACES = [Event, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, CustomEvent, EventTarget, Node, CharacterData, Text, Comment, DocumentType, DocumentFragment, Element, HTMLElement, SVGElement, MathMLElement, Document, HTMLDocument, NodeList, HTMLCollection, Window];
+fresh = INTERFACES.slice();
+for (const C of INTERFACES) fixInterface(C, true);
 Object.assign(I, {
-  fixInterface,
+  fixInterface, touched, arrayMethods,
   assign: Object.assign, addTimer, clearTimer,
   wrap, idOf, ID, EV, KEY, ST, LS, dispatch, evs, report, domErr, staticList, document, navigate, defineProps, getters,
-  Event, EventTarget, Node, MutationRecordProto, mark() { epoch++; }, getHandler, setHandler, evClass,
+  Event, EventTarget, Node, mark() { epoch++; }, getHandler, setHandler, evClass,
   memo, illegal, nstr, toIndex, setAttr, removeAttr, nid, insertNode, removeNode, replaceChildrenWith, liveElements, pin,
   scrollPos, scrollToPoint, PointerEvent, ownState, HTMLElement, SVGElement, Element,
   DocumentFragment, Document, HTML_CLASSES, htmlClassOf: htmlClass, FORM_CLASSES, htmlInits, URLI, NS, childListRecord, observed: () => observers.length > 0, adopt,
   adoptForeign, foreign, leaveTree, DOCID, OWNER, CACHE, table, weakIds, listenerIds, registry,
-  HTMLDocument, liveNodes, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, docScope, CharacterData, Text, setData, NodeList, HTMLCollection, liveList, epoch: () => epoch,
+  HTMLDocument, liveNodes, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, docScope, DocumentType, CharacterData, Text, setData, NodeList, HTMLCollection, liveList, epoch: () => epoch,
   // Saved before page scripts run: `pattern_matches` must not use page code.
   RE: RegExp, reExec: RegExp.prototype.exec,
   dirty() { sweepDirty = true; },

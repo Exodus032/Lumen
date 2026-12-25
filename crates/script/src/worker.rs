@@ -1882,6 +1882,7 @@ pub(crate) fn fetch_module(
                 cache: lumen_common::net::CacheMode::Default,
                 redirect: Redirect::Follow,
                 integrity: String::new(),
+                referrer_policy: None,
             };
             let plan = net::plan(&shared.client, &shared.url, request)?;
             let response = net::execute(&*shared.services.fetcher, &plan)?;

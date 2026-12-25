@@ -692,6 +692,8 @@ pub(crate) struct Shared {
     /// Finished subresources (PerformanceResourceTiming), newest last:
     /// bounded by `perf_limit` (250 like browsers by default).
     pub perf_resources: RefCell<VecDeque<PerfResource>>,
+    /// Those that found the buffer full, until the page made room.
+    pub perf_overflow: RefCell<VecDeque<PerfResource>>,
     pub perf_next_id: Cell<u64>,
     pub perf_limit: Cell<usize>,
     /// First paint / first contentful paint (`performance.now()`-relative
@@ -815,6 +817,8 @@ pub(crate) struct Shared {
     opaque_origin: RefCell<Option<Origin>>,
 }
 
+/// Resource timing rows kept while the page is asked to make room.
+const MAX_WAITING_RESOURCES: usize = 1000;
 /// Milliseconds as script sees times: no finer than 0.1 ms, High Resolution
 /// Time's limit for documents that are not cross-origin isolated.
 pub(crate) fn coarse_ms(t: Duration) -> f64 {
@@ -842,16 +846,18 @@ impl Shared {
         coarse_ms(at.saturating_duration_since(self.time_origin))
     }
 
-    /// Record a finished subresource and return its row id. Oldest rows are
-    /// dropped beyond [`Shared::perf_limit`] (like the browser resource
-    /// timing buffer).
-    pub fn record_perf_resource(&self, resource: &lumen_common::script::ResourceTiming) -> u64 {
+    /// Record a finished subresource and return its row id. Beyond
+    /// [`Shared::perf_limit`] it waits in `perf_overflow` (`true`) while the
+    /// page can be told so, else it is dropped.
+    pub fn record_perf_resource(
+        &self,
+        resource: &lumen_common::script::ResourceTiming,
+    ) -> (u64, bool) {
         let start = self.since_origin(resource.start);
         let end = self.since_origin(resource.end);
         let id = self.perf_next_id.get();
         self.perf_next_id.set(id.wrapping_add(1).max(1));
-        let mut rows = self.perf_resources.borrow_mut();
-        rows.push_back(PerfResource {
+        let row = PerfResource {
             id,
             url: resource.url.clone().into_boxed_str(),
             tainting: resource.tainting,
@@ -862,12 +868,16 @@ impl Shared {
             encoded_body_size: resource.encoded_body_size,
             decoded_body_size: resource.decoded_body_size,
             fetch: resource.fetch.clone(),
-        });
-        let limit = self.perf_limit.get();
-        while rows.len() > limit {
-            rows.pop_front();
+        };
+        let mut waiting = self.perf_overflow.borrow_mut();
+        let mut rows = self.perf_resources.borrow_mut();
+        let full = !waiting.is_empty() || rows.len() >= self.perf_limit.get();
+        if !full {
+            rows.push_back(row);
+        } else if self.perf_win_loaded.get() && waiting.len() < MAX_WAITING_RESOURCES {
+            waiting.push_back(row);
         }
-        id
+        (id, full)
     }
 
     /// Timers run at visible rates: the tab is visible, or the user turned
@@ -934,6 +944,7 @@ impl Shared {
             frame_wanted: Cell::new(false),
             navigation_api: Cell::new(false),
             perf_resources: RefCell::new(VecDeque::new()),
+            perf_overflow: RefCell::default(),
             perf_next_id: Cell::new(1),
             perf_limit: Cell::new(250),
             perf_paint: Cell::new([-1.0; 2]),

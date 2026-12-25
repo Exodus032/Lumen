@@ -1550,7 +1550,7 @@ fn performance_navigation_and_resource_timing() {
             DOC_URL
         )
     );
-    // Buffer size and clearing: one row kept, then none.
+    // Buffer size and clearing: a full buffer keeps its rows, then none.
     f.run("performance.setResourceTimingBufferSize(1);");
     let now = Instant::now();
     for i in 0..3 {
@@ -1569,7 +1569,7 @@ fn performance_navigation_and_resource_timing() {
     }
     assert_eq!(
         f.eval("performance.getEntriesByType('resource').map(e => e.name).join(',')"),
-        "https://example.com/2.png"
+        "https://example.com/app.js"
     );
     f.run("performance.clearResourceTimings();");
     assert_eq!(

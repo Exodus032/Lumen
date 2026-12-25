@@ -338,6 +338,27 @@ objects script has frozen. Script gets a symbol of its own from
 `Symbol.for('lumen.…')`. Pinned by `crates/script/tests/interfaces.rs`
 (`platform_objects_have_no_foreign_properties`).
 
+## Members of interfaces check their calls (`JS_FixInterface`, `JS_MarkMember`)
+
+Web IDL refuses a call on an object that does not implement the interface, one
+with too few arguments, a constructor called without `new` and an interface
+without a constructor. The functions of `lumen:` files that
+`JS_FixInterface()` finds on an interface object or its prototype are marked as
+members (`is_member`; `home_object` is the prototype), and `JS_CallInternal()`
+checks calls of marked functions unless the browser's own script makes them:
+V8's messages, as a rejected promise for members marked `returns_promise`. The
+number of required arguments is the function's `length`. A function several
+interfaces share (a mixin's) becomes one function per interface; members have
+no `prototype` and are no constructors. `JS_IllegalConstructor()` gives
+`illegal()` (prelude.js) the start of its message.
+
+The members of an interface are also brought into Blink's order: attributes as
+defined, constants, operations by name, `constructor`, symbols, with the
+exceptions of `crates/script/src/order.txt`. A page-made proxy has none of the
+browser's private symbols, so it is no platform object as an argument either.
+Pinned by `crates/script/tests/interfaces.rs` (`calls_are_checked_like_web_idl`,
+`members_come_in_chromes_order`).
+
 ## Prefetching in the cycle collector
 
 Marking follows references to objects all over the heap, so nearly every one
