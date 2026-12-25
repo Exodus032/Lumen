@@ -334,6 +334,7 @@ Session 10 ("keep going till the browser is running perfectly"; headless, Lumen 
 - **Page features:** `<frameset>`, frames in the tab's history (`FramePoints`), pointer lock, `<marquee>`, SMIL (`motion.js`), scroll timelines for script, declarative shadow roots, gestures last 5 s (`Shared::activation()`), and one gesture opens one window.
 - **Sound:** see Constraints. The mixer entry of a normal Lumen is one session and is never written by Lumen.
 - **Small:** images without `src` report no missing source; blank frames made while a page loads do not hold up `load`.
+- **Stress builds of the engine:** `LUMEN_JS_STRESS=1 [LUMEN_JS_STRESS_GC=N] cargo test …` collects at every Nth new object and checks freed blocks, counts, block ends and leftovers (exit code 99, see `rquickjs-sys/README-patch.md`). Run it for script and the shell's frame tests after every change to `quickjs.c`, `rquickjs-core` or realms. Code under `no_fail` must not call page code; in Rust keep an owned `Object` until the engine has used its raw value.
 - **What found the faults:** 50 sites one after another with the release build and their uncaught errors compared with Chromium's (`Runtime.exceptionThrown`; puppeteer's `pageerror` in a new context misses them). Green tests missed: refused valid calls, two crashes (only optimised builds; gdb with `_NO_DEBUG_HEAP=1` and a release build with symbols), a 10 s wait, a leak.
 
 ## Open issues (by priority)
