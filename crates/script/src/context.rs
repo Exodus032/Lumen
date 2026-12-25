@@ -471,8 +471,13 @@ impl JsContext {
     ) -> Option<R> {
         match i.get::<_, Function>(name).and_then(|f| f.call(args)) {
             Ok(v) => Some(v),
+            Err(rquickjs::Error::Exception) => {
+                self.report_error(ctx, i, rquickjs::Error::Exception);
+                None
+            }
             Err(e) => {
-                self.report_error(ctx, i, e);
+                let message = format!("Uncaught {e} (browser function {name})");
+                self.shared.console(ConsoleLevel::Error, &message, None);
                 None
             }
         }
@@ -880,7 +885,7 @@ impl JsContext {
             None => return,
         };
         for msg in rows {
-            self.call::<_, ()>(ctx, i, "swDeliver", (msg.row(),));
+            self.call::<_, ()>(ctx, i, "late", ("sw", "swDeliver", msg.row()));
             self.drain(ctx, i);
         }
     }
