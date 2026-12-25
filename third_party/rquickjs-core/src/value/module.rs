@@ -262,9 +262,39 @@ impl<'js> Module<'js, Declared> {
         N: Into<Vec<u8>>,
         S: Into<Vec<u8>>,
     {
+        Self::declare_with(ctx, name, source, 0)
+    }
+
+    /// Lumen patch: [`Self::declare`], but the functions of the module do not
+    /// keep their source text.
+    pub fn declare_without_source<N, S>(
+        ctx: Ctx<'js>,
+        name: N,
+        source: S,
+    ) -> Result<Module<'js, Declared>>
+    where
+        N: Into<Vec<u8>>,
+        S: Into<Vec<u8>>,
+    {
+        // (`JS_EVAL_FLAG_STRIP_SOURCE`, which the bindings do not name.)
+        Self::declare_with(ctx, name, source, qjs::JS_EVAL_FLAG_UNUSED)
+    }
+
+    fn declare_with<N, S>(
+        ctx: Ctx<'js>,
+        name: N,
+        source: S,
+        flags: u32,
+    ) -> Result<Module<'js, Declared>>
+    where
+        N: Into<Vec<u8>>,
+        S: Into<Vec<u8>>,
+    {
         let name = CString::new(name)?;
-        let flag =
-            qjs::JS_EVAL_TYPE_MODULE | qjs::JS_EVAL_FLAG_STRICT | qjs::JS_EVAL_FLAG_COMPILE_ONLY;
+        let flag = qjs::JS_EVAL_TYPE_MODULE
+            | qjs::JS_EVAL_FLAG_STRICT
+            | qjs::JS_EVAL_FLAG_COMPILE_ONLY
+            | flags;
 
         let module_val = unsafe { ctx.eval_raw(source, name.as_c_str(), flag as i32)? };
         let module_val = unsafe { ctx.handle_exception(module_val)? };

@@ -997,15 +997,19 @@ impl Drop for JsContext {
 }
 
 /// External classic scripts at least this long are evaluated by
-/// [`eval_stripped`]: library bundles, where the per-function source copies
+/// [`eval_stripped`], modules compiled by [`declare_external`]: library bundles, where the per-function source copies
 /// cost the most (≈ 3.7 MB on Wikipedia) and `toString` of their own
 /// functions matters the least.
 pub(crate) const STRIP_SOURCE_MIN: usize = 16 << 10;
 
-/// Compile `source` as a sloppy-mode global script, round-trip the compiled
-/// function through QuickJS's bytecode writer with
-/// `JS_WRITE_OBJ_STRIP_SOURCE`, and run the result. QuickJS-NG otherwise
-/// keeps a private copy of the source text of every function — nested
+/// Compile functions without a copy of their text (the generated bindings
+/// have the flag under its old name).
+pub(crate) const JS_EVAL_FLAG_STRIP_SOURCE: u32 = rquickjs::qjs::JS_EVAL_FLAG_UNUSED;
+
+/// Compile `source` as a sloppy-mode global script with
+/// [`JS_EVAL_FLAG_STRIP_SOURCE`], round-trip the compiled function through
+/// QuickJS's bytecode writer (for the disk code cache), and run the result.
+/// QuickJS-NG otherwise keeps a private copy of the source text of every function — nested
 /// functions included, so bundles wrapped in a few closures are stored
 /// several times over. Line/column debug info is kept (errors still report
 /// file lines, and `fnsource.rs` finds a function's text from them for
@@ -1076,7 +1080,9 @@ fn eval_stripped<'js>(
                     input.as_ptr().cast(),
                     source.len() as _,
                     file.as_ptr(),
-                    (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32,
+                    (qjs::JS_EVAL_TYPE_GLOBAL
+                        | qjs::JS_EVAL_FLAG_COMPILE_ONLY
+                        | JS_EVAL_FLAG_STRIP_SOURCE) as i32,
                 );
                 compiled = std::time::Instant::now();
                 drop(input);
@@ -1084,12 +1090,8 @@ fn eval_stripped<'js>(
                     return Err(rquickjs::Error::Exception);
                 }
                 let mut size = 0;
-                let buf = qjs::JS_WriteObject(
-                    raw,
-                    &mut size,
-                    fun,
-                    (qjs::JS_WRITE_OBJ_BYTECODE | qjs::JS_WRITE_OBJ_STRIP_SOURCE) as i32,
-                );
+                let flags = qjs::JS_WRITE_OBJ_BYTECODE as i32;
+                let buf = qjs::JS_WriteObject(raw, &mut size, fun, flags);
                 qjs::JS_FreeValue(raw, fun);
                 if buf.is_null() {
                     return Err(rquickjs::Error::Exception);
@@ -1530,7 +1532,11 @@ impl ScriptContext for JsContext {
                     let promise = Module::import(ctx, name)?;
                     return i.get::<_, Function>("watch")?.call::<_, ()>((promise,));
                 }
-                let m = Module::declare(ctx.clone(), name, source)?;
+                let m = if external {
+                    declare_external(ctx, &s, &name, source)?
+                } else {
+                    Module::declare(ctx.clone(), name, source)?
+                };
                 let meta = m.meta()?;
                 meta.set("url", meta_url.clone())?;
                 let base = meta_url;
@@ -2291,6 +2297,24 @@ fn fetch_module(s: &Shared, name: &str) -> Result<String, String> {
     Ok(source)
 }
 
+/// Compile the module script `source` of `url`. The functions of a large one
+/// do not keep their text, as in [`eval_stripped`].
+fn declare_external<'js>(
+    ctx: &Ctx<'js>,
+    s: &Shared,
+    url: &str,
+    source: &str,
+) -> rquickjs::Result<Module<'js, Declared>> {
+    // (The text of a `blob:` may be gone when it is asked for.)
+    if source.len() < STRIP_SOURCE_MIN || !url.starts_with("http") {
+        return Module::declare(ctx.clone(), url, source);
+    }
+    // Module scripts are fetched with CORS.
+    let cors = lumen_common::net::Credentials::SameOrigin;
+    s.stripped.borrow_mut().add(url, source, Some(cors));
+    Module::declare_without_source(ctx.clone(), url, source)
+}
+
 impl Loader for ModuleLoader {
     fn load<'js>(
         &mut self,
@@ -2320,16 +2344,16 @@ impl Loader for ModuleLoader {
                 &format!("Failed to fetch dynamically imported module: {name}"),
             )
         })?;
-        let source = if json {
-            // Parsed first: a JSON module must not run as code.
-            ctx.json_parse(source.as_str())?;
-            format!("export default ({source}\n);")
-        } else {
-            source
-        };
         let t0 = Instant::now();
         let len = source.len();
-        let m = Module::declare(ctx.clone(), name, source)?;
+        let m = if json {
+            // Parsed first: a JSON module must not run as code.
+            ctx.json_parse(source.as_str())?;
+            let source = format!("export default ({source}\n);");
+            Module::declare(ctx.clone(), name, source)?
+        } else {
+            declare_external(ctx, &shared, name, &source)?
+        };
         shared.imported.borrow_mut().insert(name.to_owned());
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         if *crate::profile::TRACE && ms >= 10.0 {

@@ -454,6 +454,8 @@ static inline bool JS_VALUE_IS_NAN(JSValue v)
 
 #define JS_EVAL_FLAG_STRICT   (1 << 3) /* force 'strict' mode */
 #define JS_EVAL_FLAG_UNUSED   (1 << 4) /* unused */
+/* Lumen patch: functions do not keep their source text */
+#define JS_EVAL_FLAG_STRIP_SOURCE JS_EVAL_FLAG_UNUSED
 /* compile but do not run. The result is an object with a
    JS_TAG_FUNCTION_BYTECODE or JS_TAG_MODULE tag. It can be executed
    with JS_EvalFunction(). */

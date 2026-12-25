@@ -357,6 +357,15 @@ impl Targets {
     fn is_empty(&self) -> bool {
         !self.all && self.anywhere.is_empty() && self.keys.is_empty()
     }
+
+    /// Nothing more is added.
+    fn finish(&mut self) {
+        self.anywhere.shrink_to_fit();
+        self.keys.shrink_to_fit();
+        for refs in self.keys.values_mut() {
+            refs.shrink_to_fit();
+        }
+    }
 }
 
 /// The outermost selector being walked: its subject's
@@ -479,14 +488,54 @@ struct KeyEntry {
     has_anc: Vec<SelRef>,
 }
 
-/// Positions of one key, by compound filter.
+/// Positions of one key, by compound filter. (Sheets have thousands of keys,
+/// nearly all with one filter: no hash map each.)
 #[derive(Debug, Default)]
-pub(crate) struct KeyDeps(HashMap<Filter, KeyEntry>);
+pub(crate) struct KeyDeps {
+    entries: Vec<(Filter, KeyEntry)>,
+    /// Where the filters are, while [`Deps::build`] adds to many. (Boxed: a
+    /// finished key pays for the pointer only.)
+    #[allow(clippy::box_collection)]
+    index: Option<Box<HashMap<Filter, usize>>>,
+}
 
 impl KeyDeps {
+    /// More filters than this are looked up in [`KeyDeps::index`].
+    const FEW: usize = 8;
+
+    fn entry(&mut self, f: Filter) -> &mut KeyEntry {
+        let known = match &self.index {
+            Some(index) => index.get(&f).copied(),
+            None => self.entries.iter().position(|(known, _)| *known == f),
+        };
+        let at = known.unwrap_or_else(|| {
+            let at = self.entries.len();
+            if let Some(index) = &mut self.index {
+                index.insert(f.clone(), at);
+            }
+            self.entries.push((f, KeyEntry::default()));
+            if at == Self::FEW {
+                let filters = self.entries.iter().map(|(f, _)| f.clone());
+                self.index = Some(Box::new(filters.zip(0..).collect()));
+            }
+            at
+        });
+        &mut self.entries[at].1
+    }
+
+    /// Nothing more is added.
+    fn finish(&mut self) {
+        self.index = None;
+        self.entries.shrink_to_fit();
+        for (_, entry) in &mut self.entries {
+            entry.has_anc.shrink_to_fit();
+            entry.targets.finish();
+        }
+    }
+
     /// `ci`: the compound of the selector being walked that has the key.
     fn add(&mut self, p: u8, f: Filter, subject: Subject<'_>, exact: bool, ci: u32) {
-        let e = self.0.entry(f).or_default();
+        let e = self.entry(f);
         if let Some(compound) = subject.anc {
             // A dependency of a `:has()` inner selector: only the anchor
             // scan applies, never the ordinary subject positions (they name
@@ -515,7 +564,7 @@ impl KeyDeps {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.entries.is_empty()
     }
 
     /// Add the positions (and targets) that apply to a change on `el`.
@@ -527,7 +576,7 @@ impl KeyDeps {
         all: &Changed,
         hit: &mut Hit<'d>,
     ) {
-        for (f, e) in &self.0 {
+        for (f, e) in &self.entries {
             if f.matches(el, quirks, all) {
                 hit.pos |= e.pos;
                 if !e.has_anc.is_empty() {
@@ -719,7 +768,25 @@ impl Deps {
                 }
             }
         }
+        d.finish();
         d
+    }
+
+    /// Sheets stay as long as their document: no spare room.
+    fn finish(&mut self) {
+        let named = [&mut self.ids, &mut self.classes, &mut self.attrs];
+        for keys in named {
+            keys.shrink_to_fit();
+            keys.values_mut().for_each(KeyDeps::finish);
+        }
+        self.states.iter_mut().for_each(KeyDeps::finish);
+        self.empty.finish();
+        self.structural_desc.shrink_to_fit();
+        self.structural_desc.values_mut().for_each(Targets::finish);
+        self.structural_self_targets.finish();
+        self.has_subjects.finish();
+        self.structural_has_anc.shrink_to_fit();
+        self.attr_tests.shrink_to_fit();
     }
 
     /// Whether every attribute selector on `name` gives `el` the same
@@ -1757,6 +1824,28 @@ pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog)
 mod tests {
     use super::*;
     use cssparser::Parser;
+
+    /// A name under few or many compound filters has one entry for each, and
+    /// a finished sheet keeps no spare room for them.
+    #[test]
+    fn keys_have_one_entry_per_filter() {
+        for filters in [1, KeyDeps::FEW, KeyDeps::FEW + 1, 40] {
+            let rules: String = (0..filters * 2)
+                .map(|i| format!("t{}.k p{i} {{ color: red }}", i % filters))
+                .collect();
+            let base = lumen_common::Url::parse("https://a.test/").unwrap();
+            let origin = lumen_common::style::StyleOrigin::Author;
+            let sheet = crate::sheet::parse_sheet(&rules, &base, origin, &[], false);
+            let k = &sheet.deps.classes["k"];
+            assert_eq!(k.entries.len(), filters);
+            assert_eq!(k.entries.capacity(), filters);
+            assert!(k.index.is_none());
+            for (filter, entry) in &k.entries {
+                assert!(filter.tag.is_some());
+                assert_eq!(entry.targets.keys.len(), 2, "{filter:?}");
+            }
+        }
+    }
 
     fn parse(sel: &str) -> Selector {
         Parser::new(sel)
