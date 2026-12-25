@@ -5,6 +5,11 @@
 Goes through the picker (clicks too early, a choice, cancel), shares a tab, a
 window and a screen, and ends shares in every way there is.
 
+    python tests/share/run.py --lumen <lumen.exe> --work <dir> --measure 20
+
+prints how much of one processor core a shared 1080p screen takes, shown in a
+video, for so many seconds each: nothing shared, a still one, a moving one.
+
     python tests/share/run.py --serve 8873
 
 only serves the pages, with the mailbox `call.html` uses: two browsers that
@@ -118,6 +123,40 @@ class Lumen:
         self.process.wait()
 
 
+def processor_time(root):
+    """Seconds of processor time of `root` and everything below it."""
+    ask = "Get-CimInstance Win32_Process | % { \"$($_.ProcessId) $($_.ParentProcessId) $($_.KernelModeTime + $_.UserModeTime)\" }"
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", ask], capture_output=True, text=True, check=True).stdout
+    rows = [tuple(map(int, line.split())) for line in out.splitlines() if line.strip()]
+    ours = {root}
+    while more := {pid for pid, parent, _ in rows if parent in ours} - ours:
+        ours |= more
+    return sum(t for pid, _, t in rows if pid in ours) / 1e7
+
+
+def measure(lumen, seconds):
+    say, hear = lumen.say, lumen.hear
+    lumen.until("state", "idle")
+    for name in (None, "Fake Screen 2", "Fake Screen 1"):
+        if name:
+            lumen.eval("(options = { video: true }, 0)")
+            say("click 100 30")
+            hear("lumen-share: ask")
+            time.sleep(1.5)
+            say(f"share choose {name}")
+            say("share ok")
+            hear("lumen-share: on")
+            lumen.until("v.videoWidth", 1920)
+        time.sleep(3)
+        start, before = time.monotonic(), processor_time(lumen.process.pid)
+        time.sleep(seconds)
+        used = processor_time(lumen.process.pid) - before
+        print(f"{name or 'nothing shared'}: {100 * used / (time.monotonic() - start):.1f} % of a core")
+        if name:
+            lumen.eval("(v.srcObject = null, setTimeout(() => stream.getTracks().forEach(t => t.stop()), 100), 0)")
+            hear("lumen-share: off")
+
+
 def scenario(lumen, shot):
     say, hear = lumen.say, lumen.hear
     lumen.until("state", "idle")
@@ -221,6 +260,7 @@ def main():
     args.add_argument("--work", type=pathlib.Path)
     args.add_argument("--shots", action="store_true", help="write pictures of the window to the scratch folder")
     args.add_argument("--serve", type=int)
+    args.add_argument("--measure", type=float)
     a = args.parse_args()
     if a.serve:
         serve(a.serve)

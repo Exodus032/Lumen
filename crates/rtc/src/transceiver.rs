@@ -16,11 +16,12 @@ use crate::sdp::{Codec, Media, Ssrc};
 use crate::wire::random_array;
 
 /// Header extensions this side understands, with Chrome's numbers.
-const EXTENSIONS: [(u8, &str, bool); 4] = [
-    (1, rtp::AUDIO_LEVEL, false),
-    (2, rtp::ABS_SEND_TIME, true),
-    (3, rtp::TRANSPORT_SEQ, true),
-    (4, rtp::MID, true),
+const EXTENSIONS: [(u8, &str, Option<MediaKind>); 5] = [
+    (1, rtp::AUDIO_LEVEL, Some(MediaKind::Audio)),
+    (2, rtp::ABS_SEND_TIME, None),
+    (3, rtp::TRANSPORT_SEQ, None),
+    (4, rtp::MID, None),
+    (8, rtp::COLOR_SPACE, Some(MediaKind::Video)),
 ];
 
 fn codec(
@@ -166,7 +167,7 @@ pub(crate) fn header_extensions(kind: MediaKind) -> Vec<String> {
 fn extensions(kind: MediaKind) -> Vec<(u8, String)> {
     EXTENSIONS
         .iter()
-        .filter(|e| e.2 || kind == MediaKind::Audio)
+        .filter(|e| e.2.is_none_or(|only| only == kind))
         .map(|e| (e.0, e.1.to_owned()))
         .collect()
 }

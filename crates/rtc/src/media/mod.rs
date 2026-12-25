@@ -170,6 +170,7 @@ struct Waiting {
     marker: bool,
     codec: Codec,
     start: bool,
+    bt709: Option<bool>,
     /// VP8: the frame's data; else the payload.
     data: Vec<u8>,
 }
@@ -210,6 +211,8 @@ struct Receiver {
     video: Option<VideoReceiver>,
     /// Of the last picture.
     codec: Option<Codec>,
+    /// Its matrix, if the sender says it.
+    bt709: Option<bool>,
     wanted: bool,
 }
 
@@ -461,6 +464,7 @@ impl Media {
                     audio: None,
                     video: None,
                     codec: None,
+                    bt709: None,
                     wanted: false,
                 },
             });
@@ -1071,6 +1075,7 @@ impl Media {
                 marker: p.marker,
                 codec,
                 start,
+                bt709: p.bt709,
                 data,
             },
         );
@@ -1113,9 +1118,13 @@ impl Media {
             if !complete {
                 return;
             }
+            let mut told = None;
             let parts: Vec<Vec<u8>> = (next..=end)
                 .filter_map(|seq| i.waiting.remove(&seq))
-                .map(|w| w.data)
+                .map(|w| {
+                    told = told.or(w.bt709);
+                    w.data
+                })
                 .collect();
             let (data, key) = match codec {
                 Codec::H264(_) => join_h264(&parts),
@@ -1132,6 +1141,10 @@ impl Media {
                 continue;
             }
             r.need_key = false;
+            // (Said with key frames, and when it changes.)
+            if key || told.is_some() {
+                r.bt709 = told;
+            }
             if r.video.is_none() {
                 let feed = Arc::clone(&feed);
                 let lost = move || {
@@ -1139,7 +1152,12 @@ impl Media {
                 };
                 r.video = VideoReceiver::start(Arc::clone(&r.config.source), lost);
             }
-            let frame = CodedFrame { codec, key, data };
+            let frame = CodedFrame {
+                codec,
+                key,
+                bt709: r.bt709,
+                data,
+            };
             r.codec = Some(codec);
             if r.video.as_ref().is_some_and(|v| !v.push(frame)) {
                 r.need_key = true;

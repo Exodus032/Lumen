@@ -416,6 +416,8 @@ pub(crate) struct VideoStats {
 pub(crate) struct CodedFrame {
     pub codec: Codec,
     pub key: bool,
+    /// The matrix, if the sender said one; else what the codec means.
+    pub bt709: Option<bool>,
     pub data: Vec<u8>,
 }
 
@@ -455,7 +457,7 @@ const MAX_HELD: usize = 300;
 enum Decoding {
     Vp8(Box<vp8_decoder::Decoder>),
     #[cfg(windows)]
-    System(Codec, SystemDecoder),
+    System(Codec, Box<SystemDecoder>),
 }
 
 impl Decoding {
@@ -470,9 +472,9 @@ impl Decoding {
     fn new(codec: Codec) -> Decoding {
         match codec {
             #[cfg(windows)]
-            Codec::H264(_) => Decoding::System(codec, SystemDecoder::new(Format::H264)),
+            Codec::H264(_) => Decoding::System(codec, Box::new(SystemDecoder::new(Format::H264))),
             #[cfg(windows)]
-            Codec::Vp9 => Decoding::System(codec, SystemDecoder::new(Format::Vp9)),
+            Codec::Vp9 => Decoding::System(codec, Box::new(SystemDecoder::new(Format::Vp9))),
             _ => Decoding::Vp8(Box::new(vp8_decoder::Decoder::new())),
         }
     }
@@ -538,7 +540,8 @@ fn show(source: &TrackSource, rx: &Receiver<CodedFrame>, stats: &VideoStats, los
         }
         let decoder = decoder.as_mut().expect("just made");
         let mut key = frame.key;
-        let fine = decoder.decode(&frame.data, &mut |picture| {
+        let fine = decoder.decode(&frame.data, &mut |mut picture| {
+            picture.bt709 = frame.bt709.unwrap_or(picture.bt709);
             stats.decoded.fetch_add(1, Ordering::Relaxed);
             stats.width.store(picture.width, Ordering::Relaxed);
             stats.height.store(picture.height, Ordering::Relaxed);

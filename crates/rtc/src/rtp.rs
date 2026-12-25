@@ -16,6 +16,7 @@ pub(crate) struct ExtensionIds {
     pub transport_seq: u8,
     pub rid: u8,
     pub repaired_rid: u8,
+    pub color_space: u8,
 }
 
 pub(crate) const MID: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
@@ -23,6 +24,7 @@ pub(crate) const ABS_SEND_TIME: &str = "http://www.webrtc.org/experiments/rtp-hd
 pub(crate) const AUDIO_LEVEL: &str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level";
 pub(crate) const TRANSPORT_SEQ: &str =
     "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
+pub(crate) const COLOR_SPACE: &str = "http://www.webrtc.org/experiments/rtp-hdrext/color-space";
 pub(crate) const RID: &str = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id";
 pub(crate) const REPAIRED_RID: &str = "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id";
 
@@ -36,6 +38,7 @@ impl ExtensionIds {
             transport_seq: id(TRANSPORT_SEQ),
             rid: id(RID),
             repaired_rid: id(REPAIRED_RID),
+            color_space: id(COLOR_SPACE),
         }
     }
 }
@@ -55,6 +58,8 @@ pub(crate) struct Packet {
     pub audio_level: Option<(bool, u8)>,
     /// Number among all packets of the connection.
     pub transport_seq: Option<u16>,
+    /// The matrix of the picture this ends: BT.709 or BT.601.
+    pub bt709: Option<bool>,
     pub payload: Vec<u8>,
 }
 
@@ -78,6 +83,7 @@ impl Packet {
             send_time: None,
             audio_level: None,
             transport_seq: None,
+            bt709: None,
             payload: Vec::new(),
         };
         if first & 0x10 != 0 {
@@ -107,6 +113,13 @@ impl Packet {
                     out.transport_seq = Reader::new(value).u16();
                 } else if id == ids.audio_level {
                     out.audio_level = value.first().map(|v| (v & 128 != 0, v & 127));
+                } else if id == ids.color_space {
+                    // Primaries, transfer, matrix (ITU-T H.273), range.
+                    out.bt709 = match value.get(2) {
+                        Some(1) => Some(true),
+                        Some(5 | 6) => Some(false),
+                        _ => None,
+                    };
                 }
             }
         }
@@ -856,6 +869,7 @@ mod tests {
                 send_time: Some(0x01_02_03),
                 audio_level: Some((true, 30)),
                 transport_seq: Some(0x04_05),
+                bt709: None,
                 payload: b"abcdef".to_vec(),
             }
         );
@@ -945,6 +959,23 @@ mod tests {
             (d.picture, d.layer, data),
             (Some(258), Some((1, true)), &[1, 2][..])
         );
+    }
+
+    #[test]
+    fn a_packet_tells_the_matrix_of_its_picture() {
+        let ids = ExtensionIds {
+            color_space: 8,
+            ..ExtensionIds::default()
+        };
+        for (matrix, bt709) in [(1, Some(true)), (6, Some(false)), (2, None)] {
+            let raw = [
+                &[0x90, 96, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0xbe, 0xde, 0, 2][..],
+                &[0x83, 1, 1, matrix, 0x10, 0, 0, 0, 7],
+            ]
+            .concat();
+            let p = Packet::parse(&raw, &ids).unwrap();
+            assert_eq!((p.bt709, &p.payload[..]), (bt709, &[7][..]));
+        }
     }
 
     #[test]
