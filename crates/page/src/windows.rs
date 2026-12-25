@@ -10,8 +10,8 @@ use std::time::Instant;
 use lumen_common::dom::NodeId;
 use lumen_common::farewell::Hold;
 use lumen_common::msg::{
-    ConsoleLevel, ConsoleMessage, Disposition, EngineCommand, EngineEvent, OpenedWindow, PopupShape,
-    PostData, TabId, WindowPlace,
+    ConsoleLevel, ConsoleMessage, Disposition, EngineCommand, EngineEvent, OpenedWindow,
+    PopupShape, PostData, TabId, WindowPlace,
 };
 use lumen_common::net::{Initiator, ReferrerPolicy, Response};
 use lumen_common::security::Sandbox;

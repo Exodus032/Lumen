@@ -9,8 +9,8 @@ use lumen_common::msg::{EngineEvent, PopupShape, TabId, WindowPlace};
 use lumen_common::{Size, Url};
 use winit::dpi::PhysicalPosition;
 
-use super::app_windows::WindowRequest;
 use super::App;
+use super::app_windows::WindowRequest;
 use crate::chrome::SMALL_CHROME_H;
 use crate::keys::Action;
 use crate::sys;
@@ -104,7 +104,11 @@ impl App {
             let now = self.window_place();
             // (It stays on its screen.)
             let area = sys::work_area(now.x, now.y);
-            let to = fit(*asked, area.unwrap_or([0, 0, i32::MAX / 2, i32::MAX / 2]), smallest(self.scale));
+            let to = fit(
+                *asked,
+                area.unwrap_or([0, 0, i32::MAX / 2, i32::MAX / 2]),
+                smallest(self.scale),
+            );
             if (to.width, to.height) != (now.width, now.height) {
                 sys::set_inner_size(&g.window, to.width as u32, to.height as u32);
             }

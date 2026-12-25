@@ -622,7 +622,14 @@ fn draw_small(
             true => theme.tab_text,
             false => theme.tab_text_inactive,
         };
-        push_shaped(list, &shaped, &fonts.tab, layout.strip.x, layout.strip, color);
+        push_shaped(
+            list,
+            &shaped,
+            &fonts.tab,
+            layout.strip.x,
+            layout.strip,
+            color,
+        );
     }
     list.push(DisplayItem::Rect {
         rect: Rect::new(0.0, TAB_STRIP_H, layout.width, SMALL_TOOLBAR_H),
@@ -644,13 +651,26 @@ fn draw_small(
     }
     push_connection(list, center(site), view.connection, theme.icon);
     let start = site.max_x() + 4.0;
-    let mut area = Rect::new(start, site.y, (layout.width - start - 12.0).max(1.0), site.height);
+    let mut area = Rect::new(
+        start,
+        site.y,
+        (layout.width - start - 12.0).max(1.0),
+        site.height,
+    );
     list.push(DisplayItem::PushClip {
         rect: area,
         radii: CornerRadii::ZERO,
     });
     if view.connection == Connection::NotSecure {
-        let w = push_text(list, text, "Not secure", &fonts.small, area.x, area, theme.omnibox_text);
+        let w = push_text(
+            list,
+            text,
+            "Not secure",
+            &fonts.small,
+            area.x,
+            area,
+            theme.omnibox_text,
+        );
         let taken = (w + 12.0).min(area.width - 1.0);
         area = Rect::new(area.x + taken, area.y, area.width - taken, area.height);
     }
@@ -661,7 +681,14 @@ fn draw_small(
         rect: area,
         radii: CornerRadii::ZERO,
     });
-    push_shaped(list, &shaped, &fonts.tab, area.x - hidden, area, theme.omnibox_text);
+    push_shaped(
+        list,
+        &shaped,
+        &fonts.tab,
+        area.x - hidden,
+        area,
+        theme.omnibox_text,
+    );
     list.push(DisplayItem::PopClip);
     list.push(DisplayItem::PopClip);
 }
@@ -3398,7 +3425,10 @@ mod tests {
             _ => None,
         });
         let ends: Vec<f32> = ends.collect();
-        assert!(matches!(ends[..], [x] if x > 200.0 && x < 300.0), "{ends:?}");
+        assert!(
+            matches!(ends[..], [x] if x > 200.0 && x < 300.0),
+            "{ends:?}"
+        );
     }
 
     #[test]

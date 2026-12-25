@@ -1282,10 +1282,10 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn text_goes_through_the_clipboard() {
+        use std::ptr::null;
         use windows_sys::Win32::System::StationsAndDesktops::{
             CreateDesktopW, CreateWindowStationW, SetProcessWindowStation, SetThreadDesktop,
         };
-        use std::ptr::null;
         const NAME: &str = "sys::tests::text_goes_through_the_clipboard";
         const INSIDE: &str = "LUMEN_TEST_STATION";
         if std::env::var_os(INSIDE).is_none() {

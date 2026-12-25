@@ -23,8 +23,8 @@ use lumen_common::fetch::check_local;
 use lumen_common::image::ImageRef;
 use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DialogKind, DialogReply, Disposition, EngineCommand, EngineEvent,
-    EventSink, Frame, InputEvent, KeyEvent, LoadKind, OpenedWindow, PopupShape, PostData, SessionEntry,
-    SleepingWindow, TabId, TabMemory, TabSpawner, TextInputState, WindowPlace,
+    EventSink, Frame, InputEvent, KeyEvent, LoadKind, OpenedWindow, PopupShape, PostData,
+    SessionEntry, SleepingWindow, TabId, TabMemory, TabSpawner, TextInputState, WindowPlace,
 };
 use lumen_common::net::{Destination, Initiator, is_internal_page};
 use lumen_common::rtc;

@@ -16,7 +16,9 @@ use lumen_common::dom::{
 };
 use lumen_common::geom::Point;
 use lumen_common::integrity::Integrity;
-use lumen_common::msg::{ConsoleLevel, DialogKind, DialogRequest, Disposition, EngineEvent, PopupShape, WindowPlace};
+use lumen_common::msg::{
+    ConsoleLevel, DialogKind, DialogRequest, Disposition, EngineEvent, PopupShape, WindowPlace,
+};
 use lumen_common::net::{
     CacheMode, Credentials, Destination, FetchStream, Mode, Redirect, ReferrerPolicy, Request,
     ResponseHead, Tainting,
@@ -2807,10 +2809,20 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let host = sh.host.borrow();
         let (place, dpr) = (host.window_place(), host.viewport().device_pixel_ratio);
         let css = |v: i32| f64::from((v as f32 / dpr.max(0.1)).round());
-        vec![css(place.x), css(place.y), css(place.width), css(place.height), f64::from(u8::from(place.popup))]
+        vec![
+            css(place.x),
+            css(place.y),
+            css(place.width),
+            css(place.height),
+            f64::from(u8::from(place.popup)),
+        ]
     });
     // Move and size it, if it is a small one.
-    def!("placeWindow", |sh, x: f64, y: f64, width: f64, height: f64| {
+    def!("placeWindow", |sh,
+                         x: f64,
+                         y: f64,
+                         width: f64,
+                         height: f64| {
         let (now, dpr) = {
             let host = sh.host.borrow();
             (host.window_place(), host.viewport().device_pixel_ratio)
@@ -4566,34 +4578,42 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         if sh.dismissal.get().is_some() {
             return 0.0;
         }
-        let opened = sh.host.borrow_mut().open_window(url, &name, shape.map(popup_shape), base);
+        let opened = sh
+            .host
+            .borrow_mut()
+            .open_window(url, &name, shape.map(popup_shape), base);
         sh.consume_activation();
         opened.map_or(0.0, f64::from)
     });
-    def!("openWindow", |sh, href: String, name: String, shape: Option<Vec<f64>>| {
-        let Some(url) = sh.with_doc(|d| d.resolve_url(&href)) else {
-            return false;
-        };
-        if !sh.activation() {
-            sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{url}' in a new window because the request was made outside a user gesture."), None);
-            return false;
+    def!(
+        "openWindow",
+        |sh, href: String, name: String, shape: Option<Vec<f64>>| {
+            let Some(url) = sh.with_doc(|d| d.resolve_url(&href)) else {
+                return false;
+            };
+            if !sh.activation() {
+                sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{url}' in a new window because the request was made outside a user gesture."), None);
+                return false;
+            }
+            if sh.dismissal.get().is_some() {
+                return false;
+            }
+            let initiator = sh.navigation_initiator();
+            if !name.is_empty() || shape.is_some() {
+                sh.host
+                    .borrow_mut()
+                    .next_window(&name, shape.map(popup_shape));
+            }
+            sh.host.borrow_mut().emit(EngineEvent::OpenUrl {
+                url,
+                disposition: Disposition::NewForegroundTab,
+                post: None,
+                initiator,
+            });
+            sh.consume_activation();
+            true
         }
-        if sh.dismissal.get().is_some() {
-            return false;
-        }
-        let initiator = sh.navigation_initiator();
-        if !name.is_empty() || shape.is_some() {
-            sh.host.borrow_mut().next_window(&name, shape.map(popup_shape));
-        }
-        sh.host.borrow_mut().emit(EngineEvent::OpenUrl {
-            url,
-            disposition: Disposition::NewForegroundTab,
-            post: None,
-            initiator,
-        });
-        sh.consume_activation();
-        true
-    });
+    );
     def!("pushState", |sh,
                        ctx: Ctx<'js>,
                        json: Option<String>,

@@ -437,7 +437,13 @@ impl Browser {
     }
 
     /// The window with the page in `tab`, which one in window `idx` opened.
-    fn open_small(&mut self, event_loop: &ActiveEventLoop, idx: usize, tab: Box<Tab>, shape: PopupShape) {
+    fn open_small(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        idx: usize,
+        tab: Box<Tab>,
+        shape: PopupShape,
+    ) {
         let opener = &self.windows[idx];
         let (scale, zoom) = (opener.scale, opener.page_zoom);
         let from = opener.window_place();

@@ -198,7 +198,9 @@ impl PageSpawner {
             let own = std::rc::Rc::clone(host);
             let engine = engine::Engine::new(services, tab, sink, port, own, |out, wake, host| {
                 let link = host.link().clone();
-                let sleeper = window.as_ref().and_then(|w| w.0.downcast_ref::<group::Sleeper>());
+                let sleeper = window
+                    .as_ref()
+                    .and_then(|w| w.0.downcast_ref::<group::Sleeper>());
                 match sleeper {
                     Some(sleeper) => sleeper.wake(out.clone(), wake.clone(), link),
                     None => group::Place::of_tab(out.clone(), wake.clone(), link),

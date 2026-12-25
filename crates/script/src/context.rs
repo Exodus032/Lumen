@@ -1392,7 +1392,10 @@ fn on_screen(d: &Object<'_>, s: &Shared, pos: lumen_common::Point) -> rquickjs::
     let (view, place) = (host.viewport(), host.window_place());
     let css = |v: i32| (v as f32 / view.device_pixel_ratio.max(0.1)).round();
     d.set("sx", f64::from(pos.x - view.scroll.x + css(place.x)))?;
-    d.set("sy", f64::from(pos.y - view.scroll.y + css(place.y + place.top)))
+    d.set(
+        "sy",
+        f64::from(pos.y - view.scroll.y + css(place.y + place.top)),
+    )
 }
 
 /// The payload object for `I.dispatchTrusted` (and its kind tag).
