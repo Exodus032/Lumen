@@ -1,9 +1,10 @@
 //! Pictures: a thread that reads a track and encodes VP8 within a bitrate,
 //! and one that decodes and feeds a track.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -277,9 +278,35 @@ impl VideoReceiver {
     }
 }
 
+/// Pictures held back at most.
+const MAX_HELD: usize = 300;
+
 fn show(source: &TrackSource, rx: &Receiver<Vec<u8>>, stats: &VideoStats, lost: &dyn Fn()) {
     let mut decoder = vp8_decoder::Decoder::new();
-    for data in rx {
+    // Encoded pictures with their arrival, while they are held back.
+    let mut held: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+    loop {
+        let due = held.front().map(|(at, _)| *at + source.hold());
+        let now = Instant::now();
+        let data = match due {
+            Some(due) if due <= now || held.len() >= MAX_HELD => {
+                held.pop_front().expect("a picture").1
+            }
+            // (The hold may change meanwhile.)
+            Some(due) => {
+                match rx.recv_timeout((due - now).min(Duration::from_millis(50))) {
+                    Ok(data) => held.push_back((Instant::now(), data)),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+                continue;
+            }
+            None => {
+                let Ok(data) = rx.recv() else { return };
+                held.push_back((Instant::now(), data));
+                continue;
+            }
+        };
         match decoder.decode(&data) {
             Ok(Some(p)) => {
                 let (width, height) = (p.width, p.height);

@@ -416,6 +416,9 @@ pub struct TrackSource {
     on_idle: Mutex<Option<Vec<OnIdle>>>,
     /// Readers there ever were.
     subscriptions: AtomicU64,
+    /// Milliseconds a receiver should hold back what arrives
+    /// (`jitterBufferTarget`).
+    hold: AtomicU64,
 }
 
 type OnIdle = Box<dyn FnOnce() + Send>;
@@ -442,6 +445,7 @@ impl TrackSource {
             size: AtomicU64::new(0),
             on_idle: Mutex::new(Some(vec![Box::new(on_idle)])),
             subscriptions: AtomicU64::new(0),
+            hold: AtomicU64::new(0),
         })
     }
 
@@ -464,6 +468,16 @@ impl TrackSource {
 
     pub fn kind(&self) -> TrackKind {
         self.kind
+    }
+
+    /// For the producer that takes samples from the network: how long it
+    /// should keep them, at least, against jitter.
+    pub fn set_hold(&self, time: Duration) {
+        self.hold.store(time.as_millis() as u64, Ordering::Release);
+    }
+
+    pub fn hold(&self) -> Duration {
+        Duration::from_millis(self.hold.load(Ordering::Acquire))
     }
 
     /// Someone reads a track of this source.
@@ -571,6 +585,38 @@ pub struct VideoFormat {
     pub max_rate: f64,
 }
 
+/// What a track gave out ([`Track::stats`]); audio is counted in frames of
+/// [`AUDIO_RATE`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TrackStats {
+    pub delivered: u64,
+    /// Pictures left out for the frame rate asked for.
+    pub discarded: u64,
+    /// All that came, also what the page had no room for.
+    pub total: u64,
+    /// Milliseconds between the capture of sound and its delivery: the last
+    /// ones, the mean, the least and the most since they were reset.
+    pub latency: f64,
+    pub average: f64,
+    pub least: f64,
+    pub most: f64,
+    count: u64,
+}
+
+impl TrackStats {
+    fn late(&mut self, ms: f64) {
+        self.latency = ms;
+        self.count += 1;
+        if self.count == 1 {
+            (self.average, self.least, self.most) = (ms, ms, ms);
+        } else {
+            self.average += (ms - self.average) / self.count as f64;
+            self.least = self.least.min(ms);
+            self.most = self.most.max(ms);
+        }
+    }
+}
+
 /// One `MediaStreamTrack`. Stops when dropped.
 pub struct Track {
     source: Arc<TrackSource>,
@@ -589,6 +635,7 @@ struct Out {
     black: Option<Arc<VideoFrame>>,
     /// Timestamp from which the next frame is due ([`VideoFormat::max_rate`]).
     due_us: i64,
+    stats: TrackStats,
 }
 
 impl fmt::Debug for Track {
@@ -695,6 +742,20 @@ impl Track {
         }
     }
 
+    /// Counted while the source has a reader (it produces nothing without).
+    pub fn stats(&self) -> TrackStats {
+        lock(&self.out).stats
+    }
+
+    /// The latencies start anew from the last one.
+    pub fn reset_latency(&self) {
+        let stats = &mut lock(&self.out).stats;
+        stats.count = 0;
+        if stats.latency > 0.0 {
+            stats.late(stats.latency);
+        }
+    }
+
     /// Called whenever `muted` or `live` changed by the source's doing.
     pub fn watch(&self, notify: Option<TrackNotify>) {
         *lock(&self.watcher) = notify;
@@ -725,6 +786,21 @@ impl Track {
 
     fn deliver(&self, sample: &Sample) {
         let mut out = lock(&self.out);
+        let at = match sample {
+            Sample::Video(_) => {
+                out.stats.total += 1;
+                0
+            }
+            Sample::Audio(block) => {
+                let frames = block.frames() as u64;
+                out.stats.total += frames;
+                out.stats.delivered += frames;
+                block.timestamp_us
+            }
+        };
+        if at > 0 {
+            out.stats.late((now_us() - at).max(0) as f64 / 1000.0);
+        }
         if out.queues.is_empty() {
             return;
         }
@@ -737,6 +813,7 @@ impl Track {
                     let at = frame.timestamp_us;
                     // An eighth of a frame early is on time.
                     if at + step / 8 < out.due_us && out.due_us - at <= step {
+                        out.stats.discarded += 1;
                         return;
                     }
                     let late = at - out.due_us;
@@ -773,6 +850,7 @@ impl Track {
                     self.own_frame(bytes, || frame.crop_and_scale(w, h))
                 };
                 let Some(shown) = shown else { return };
+                out.stats.delivered += 1;
                 Sample::Video(shown)
             }
             Sample::Audio(block) if !self.enabled() => Sample::Audio(Arc::new(AudioBlock {
@@ -924,6 +1002,43 @@ mod tests {
             count.fetch_add(1, Ordering::SeqCst);
         });
         (s, idle)
+    }
+
+    #[test]
+    fn tracks_count_what_came_and_what_they_gave() {
+        let (src, _) = source(TrackKind::Video);
+        let track = Track::new(&src);
+        let _reader = track.reader(8, None);
+        track.set_video_format(Some(VideoFormat {
+            width: 4,
+            height: 4,
+            max_rate: 10.0,
+        }));
+        for i in 0..4 {
+            src.push_video(frame(4, 4, 1_000_000 + i * 50_000));
+        }
+        let s = track.stats();
+        assert_eq!((s.delivered, s.discarded, s.total), (2, 2, 4));
+        let (src, _) = source(TrackKind::Audio);
+        let track = Track::new(&src);
+        let _reader = track.reader(8, None);
+        std::thread::sleep(Duration::from_millis(3));
+        for late in [2_000, 1_000] {
+            src.push_audio(Arc::new(AudioBlock {
+                channels: 2,
+                timestamp_us: now_us() - late,
+                samples: vec![0.0; 960],
+            }));
+        }
+        let s = track.stats();
+        assert_eq!((s.delivered, s.total), (960, 960));
+        assert!(s.least >= 1.0 && s.most >= 2.0 && s.latency < s.most);
+        track.reset_latency();
+        let s = track.stats();
+        assert_eq!(
+            (s.least, s.average, s.most),
+            (s.latency, s.latency, s.latency)
+        );
     }
 
     #[test]

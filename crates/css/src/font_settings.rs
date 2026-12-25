@@ -121,6 +121,10 @@ pub(crate) fn resolve(
             }
             "font-variant-alternates" => alternates(text, &style.font_family, rules, &mut out),
             "font-kerning" if text == "none" => out.variants.push((*b"kern", 0)),
+            "font-stretch" if text != "100%" => {
+                let percent = text.strip_suffix('%').and_then(|n| n.parse::<f32>().ok());
+                out.stretch = percent.map_or(0, |p| (p * 10.0).round() as u16);
+            }
             "font-variant-ligatures"
             | "font-variant-numeric"
             | "font-variant-east-asian"

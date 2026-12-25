@@ -1700,7 +1700,7 @@ if (RAW_N.__chromeUa) G.chrome = lazyObject(() => lazyWin().chromeObj);
 // Names by chunk. (`natives::lazy_globals` cuts this statement out of the
 // script and answers `N.lazyOf(name)` from it: the table is not in the heap.)
 const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamBYOBReader WritableStream WritableStreamDefaultWriter TransformStream ReadableStreamDefaultController ReadableByteStreamController ReadableStreamBYOBRequest WritableStreamDefaultController TransformStreamDefaultController ByteLengthQueuingStrategy CountQueuingStrategy TextEncoderStream TextDecoderStream CompressionStream DecompressionStream;'
-  + 'audio AudioProcessingEvent OfflineAudioCompletionEvent Worklet AudioWorklet AudioParamMap AudioParam AudioNode AudioScheduledSourceNode AudioDestinationNode AudioListener PeriodicWave AudioBuffer BaseAudioContext AudioContext webkitAudioContext OfflineAudioContext webkitOfflineAudioContext GainNode OscillatorNode AudioBufferSourceNode ConstantSourceNode AnalyserNode BiquadFilterNode IIRFilterNode DelayNode DynamicsCompressorNode StereoPannerNode PannerNode ConvolverNode WaveShaperNode ChannelSplitterNode ChannelMergerNode MediaElementAudioSourceNode MediaStreamAudioSourceNode MediaStreamAudioDestinationNode ScriptProcessorNode AudioWorkletNode;'
+  + 'audio AudioProcessingEvent OfflineAudioCompletionEvent Worklet AudioWorklet AudioParamMap AudioParam AudioNode AudioScheduledSourceNode AudioDestinationNode AudioListener PeriodicWave AudioBuffer BaseAudioContext AudioContext AudioSinkInfo OfflineAudioContext GainNode OscillatorNode AudioBufferSourceNode ConstantSourceNode AnalyserNode BiquadFilterNode IIRFilterNode DelayNode DynamicsCompressorNode StereoPannerNode PannerNode ConvolverNode WaveShaperNode ChannelSplitterNode ChannelMergerNode MediaElementAudioSourceNode MediaStreamAudioSourceNode MediaStreamAudioDestinationNode ScriptProcessorNode AudioWorkletNode;'
   + 'net Cache CacheStorage caches fetch Headers Request Response XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload FormData Blob File FileReader AbortController AbortSignal TaskSignal TaskController Scheduler scheduler;'
   + 'url URL URLSearchParams TextEncoder TextDecoder;'
   + 'extra MutationObserver MutationRecord DOMParser XMLSerializer IntersectionObserver IntersectionObserverEntry PerformanceObserver PerformanceObserverEntryList ResizeObserver ResizeObserverEntry Gamepad GamepadButton GamepadHapticActuator GamepadPose GamepadEvent;'
@@ -1721,7 +1721,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'svg SVGAnimatedEnumeration SVGAnimatedNumber SVGAnimatedTransformList SVGMetadataElement SVGPreserveAspectRatio SVGTransformList;'
   + 'svgmore SVGAngle SVGAnimatedBoolean SVGAnimatedInteger SVGAnimatedNumberList SVGNumber SVGNumberList SVGPointList SVGStringList SVGUnitTypes SVGComponentTransferFunctionElement SVGFEBlendElement SVGFEColorMatrixElement SVGFEComponentTransferElement SVGFECompositeElement SVGFEConvolveMatrixElement SVGFEDiffuseLightingElement SVGFEDisplacementMapElement SVGFEDistantLightElement SVGFEDropShadowElement SVGFEFloodElement SVGFEFuncAElement SVGFEFuncBElement SVGFEFuncGElement SVGFEFuncRElement SVGFEGaussianBlurElement SVGFEImageElement SVGFEMergeElement SVGFEMergeNodeElement SVGFEMorphologyElement SVGFEOffsetElement SVGFEPointLightElement SVGFESpecularLightingElement SVGFESpotLightElement SVGFETileElement SVGFETurbulenceElement;'
   + 'trusted trustedTypes TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory;'
-  + 'canvas CanvasRenderingContext2D CanvasGradient CanvasPattern ImageData TextMetrics Path2D ImageBitmap OffscreenCanvas createImageBitmap;'
+  + 'canvas CanvasRenderingContext2D OffscreenCanvasRenderingContext2D ImageBitmapRenderingContext CanvasGradient CanvasPattern ImageData TextMetrics Path2D ImageBitmap OffscreenCanvas createImageBitmap;'
   + 'wasm WebAssembly;'
   + 'range Range StaticRange AbstractRange Selection;'
   + 'worker Worker SharedWorker MessageChannel MessagePort BroadcastChannel;'
@@ -1743,10 +1743,11 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'idb indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBVersionChangeEvent;'
   + 'ws WebSocket EventSource CloseEvent;'
   + 'rtc RTCPeerConnection webkitRTCPeerConnection RTCSessionDescription RTCIceCandidate RTCDataChannel RTCDataChannelEvent RTCPeerConnectionIceEvent RTCPeerConnectionIceErrorEvent RTCCertificate RTCStatsReport RTCSctpTransport RTCDtlsTransport RTCIceTransport RTCError RTCErrorEvent RTCRtpSender RTCRtpReceiver RTCRtpTransceiver RTCTrackEvent MediaStreamEvent;'
-  + 'mstream MediaStream webkitMediaStream MediaStreamTrack MediaStreamTrackEvent OverconstrainedError CanvasCaptureMediaStreamTrack;'
+  + 'mstream MediaStream webkitMediaStream MediaStreamTrack MediaStreamTrackAudioStats MediaStreamTrackVideoStats MediaStreamTrackEvent OverconstrainedError CanvasCaptureMediaStreamTrack;'
   + 'recorder MediaRecorder BlobEvent;' +
   'webgl WebGLRenderingContext WebGL2RenderingContext WebGLObject WebGLBuffer WebGLTexture WebGLShader WebGLProgram WebGLFramebuffer WebGLRenderbuffer WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLVertexArrayObject WebGLSampler WebGLQuery WebGLSync WebGLTransformFeedback;'
-  + 'sw ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration;';
+  + 'sw ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration;'
+  + 'swmore NavigationPreloadManager;';
 // Element wrappers reach the `dom` chunk's members (style, classList,
 // geometry, reflected attributes, form controls …) through a proxy spliced
 // into the prototype chain below Element.prototype: the first lookup of a

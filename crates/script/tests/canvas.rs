@@ -395,7 +395,7 @@ fn to_data_url_and_to_blob() {
     assert!(url.starts_with("data:image/png;base64,"), "{url}");
     assert_eq!(
         f.eval("(document.createElement('canvas').toDataURL('image/webp'))"),
-        "data:,"
+        "data:image/webp;base64,UklGRg=="
     );
     f.run("globalThis.__blobOk = null; document.createElement('canvas').toBlob(b => { window.__blobOk = !!b && b.type; });");
     f.ctx.run_pending(Instant::now());
@@ -425,7 +425,7 @@ fn patterns_stroke_text_and_filter() {
          globalThis.dash = (() => { c.setLineDash([3]); return c.getLineDash().join(','); })();",
     );
     assert_eq!(f.eval("String(patOk)"), "true");
-    assert_eq!(f.eval("String(filter)"), "none");
+    assert_eq!(f.eval("String(filter)"), "blur(2px)");
     assert_eq!(f.eval("String(dash)"), "3,3");
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
@@ -672,6 +672,201 @@ fn taint_survives_every_message_path() {
             "broadcast DataCloneError",
             "stream DataCloneError",
             "worker SecurityError,DataCloneError,DataCloneError,DataCloneError"
+        ]
+    );
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// What a context has at first and does with odd values (Chromium's answers).
+#[test]
+fn canvas_state_has_chromiums_defaults_and_checks() {
+    let mut f = fixture_painting();
+    f.run(
+        "globalThis.c = new OffscreenCanvas(60, 40).getContext('2d'); \
+         globalThis.why = f => { try { return String(f()); } catch (e) { return e.name + ': ' + e.message; } }; \
+         globalThis.set = (k, ...vs) => vs.map(v => { c[k] = v; return c[k]; }).join('|');",
+    );
+    assert_eq!(
+        f.eval("[c.fontKerning, c.fontStretch, c.fontVariantCaps, c.letterSpacing, c.wordSpacing, c.textRendering, c.lang, c.filter, c.direction].join()"),
+        "auto,normal,normal,0px,0px,auto,inherit,none,inherit"
+    );
+    for (key, values, want) in [
+        ("fontKerning", "'none', 'x', 'normal'", "none|none|normal"),
+        (
+            "fontStretch",
+            "'condensed', '75%', 'x'",
+            "condensed|condensed|condensed",
+        ),
+        (
+            "letterSpacing",
+            "'3px', '3', '1em', 'x', '-0.5px'",
+            "3px|3px|1em|1em|-0.5px",
+        ),
+        (
+            "filter",
+            "'blur(2px)', 'nonsense', 'none'",
+            "blur(2px)|blur(2px)|none",
+        ),
+        ("globalAlpha", "0.5, 2, NaN, -1", "0.5|0.5|0.5|0.5"),
+        ("lineWidth", "3, 0, -1, Infinity", "3|3|3|3"),
+        (
+            "fillStyle",
+            "'#ABC', 'rgb(1 2 3 / 50%)', 'foo', 'HotPink'",
+            "#aabbcc|rgba(1, 2, 3, 0.5)|rgba(1, 2, 3, 0.5)|#ff69b4",
+        ),
+        (
+            "font",
+            "'italic 700 30px Georgia', 'x', '12PX \"A b\"', '20px a;'",
+            "italic bold 30px Georgia|italic bold 30px Georgia|12px \"A b\"|12px \"A b\"",
+        ),
+    ] {
+        assert_eq!(f.eval(&format!("set('{key}', {values})")), want, "{key}");
+    }
+    // `font` sets back what its shorthand covers, not the rest.
+    assert_eq!(
+        f.eval("(c.fontVariantCaps = 'small-caps', c.letterSpacing = '1px', c.font = '20px Arial', [c.fontVariantCaps, c.letterSpacing, c.font].join())"),
+        "normal,1px,20px Arial"
+    );
+    assert_eq!(
+        f.eval("JSON.stringify(c.getContextAttributes())"),
+        r#"{"alpha":true,"colorSpace":"srgb","colorType":"unorm8","desynchronized":false,"willReadFrequently":false}"#
+    );
+    for (call, want) in [
+        (
+            "c.fillRect(1, 2, 3)",
+            "TypeError: Failed to execute 'fillRect' on 'OffscreenCanvasRenderingContext2D': 4 arguments required, but only 3 present.",
+        ),
+        (
+            "c.arc(1, 2, -3, 0, 1)",
+            "IndexSizeError: Failed to execute 'arc' on 'OffscreenCanvasRenderingContext2D': The radius provided (-3) is negative.",
+        ),
+        ("c.lineTo(NaN, undefined)", "undefined"),
+        (
+            "OffscreenCanvasRenderingContext2D.prototype.fillRect.call({}, 1, 2, 3, 4)",
+            "TypeError: Illegal invocation",
+        ),
+        (
+            "new ImageData(new Float16Array(4), 1)",
+            "InvalidStateError: Failed to construct 'ImageData': Float16Array must use rgba-float16 pixelFormat.",
+        ),
+        (
+            "c instanceof OffscreenCanvasRenderingContext2D && !(c instanceof CanvasRenderingContext2D)",
+            "true",
+        ),
+        (
+            "(i => i.pixelFormat + ' ' + i.colorSpace + ' ' + i.data.constructor.name)(new ImageData(1, 1, { pixelFormat: 'rgba-float16', colorSpace: 'display-p3' }))",
+            "rgba-float16 display-p3 Float16Array",
+        ),
+        (
+            "(i => i.pixelFormat + ' ' + i.colorSpace)(structuredClone(new ImageData(1, 1, { pixelFormat: 'rgba-float16', colorSpace: 'display-p3' })))",
+            "rgba-float16 display-p3",
+        ),
+    ] {
+        assert_eq!(f.eval(&format!("why(() => {call})")), want, "{call}");
+    }
+}
+
+/// The text attributes change what is measured and drawn (Chromium's widths
+/// of the fonts every Windows has).
+#[test]
+fn canvas_text_attributes_change_measure_and_ink() {
+    let mut f = fixture_painting();
+    f.run(
+        "globalThis.c = new OffscreenCanvas(200, 40).getContext('2d'); \
+         globalThis.width = (text, set) => { c.reset(); c.font = '20px Arial'; Object.assign(c, set); return Math.round(c.measureText(text).width * 1000) / 1000; }; \
+         globalThis.ink = set => { c.reset(); c.font = '20px Arial'; Object.assign(c, set); c.fillText('fi AV To', 5, 25); \
+           const d = c.getImageData(0, 0, 200, 40).data; let last = 0; for (let i = 3; i < d.length; i += 4) if (d[i]) last = Math.max(last, (i >> 2) % 200); return last; };",
+    );
+    for (text, set, want) in [
+        ("Hello", "{}", 45.576),
+        ("fi AV To", "{}", 67.432),
+        ("fi", "{ letterSpacing: '1px', wordSpacing: '1px' }", 12.0),
+        (
+            "a b",
+            "{ letterSpacing: '1px', wordSpacing: '1px' }",
+            31.803,
+        ),
+    ] {
+        let got: f64 = f.eval(&format!("width('{text}', {set})")).parse().unwrap();
+        assert!((got - want).abs() < 0.02, "{text} {set}: {got}");
+    }
+    assert_eq!(
+        f.eval("[width('AV', { fontKerning: 'none' }) > width('AV', { fontKerning: 'normal' }), width('ab', { fontVariantCaps: 'small-caps' }) > width('ab'), \
+                 ink({ letterSpacing: '5px' }) - ink({}) >= 30, ink({ wordSpacing: '9px' }) - ink({}) >= 16].join()"),
+        "true,true,true,true"
+    );
+    // The box follows alignment; `end` of right-to-left text is on its left.
+    assert_eq!(
+        f.eval("(c.reset(), c.font = '20px Arial', c.direction = 'rtl', c.textAlign = 'end', (m => m.actualBoundingBoxRight > 40 && m.actualBoundingBoxLeft < 2)(c.measureText('Hello')))"),
+        "true"
+    );
+}
+
+/// Pixels of Chromium for paths, shadows and filters under a transform.
+#[test]
+fn canvas_drawing_follows_the_standard() {
+    let mut f = fixture_painting();
+    f.run(
+        "globalThis.draw = f => { const c = new OffscreenCanvas(60, 40).getContext('2d'); const r = f(c); return r ?? c; }; \
+         globalThis.px = (c, x, y) => c.getImageData(x, y, 1, 1).data.join();",
+    );
+    for (js, want) in [
+        // A path keeps the place it was built at.
+        (
+            "(c => [px(c, 25, 5), px(c, 35, 5)].join(' '))(draw(c => { c.save(); c.scale(3, 1); c.beginPath(); c.rect(5, 0, 5, 10); c.restore(); c.fill(); }))",
+            "0,0,0,255 0,0,0,0",
+        ),
+        // The shadow's offset is in pixels, whatever the transform.
+        (
+            "(c => [px(c, 22, 2), px(c, 32, 2)].join(' '))(draw(c => { c.scale(2, 2); c.shadowColor = 'red'; c.shadowOffsetX = 20; c.fillRect(0, 0, 5, 5); }))",
+            "255,0,0,255 0,0,0,0",
+        ),
+        (
+            "px(draw(c => { c.globalAlpha = .5; c.shadowColor = 'red'; c.shadowOffsetX = 20; c.fillRect(0, 0, 5, 5); }), 22, 2)",
+            "255,0,0,128",
+        ),
+        (
+            "px(draw(c => { c.filter = 'invert(1)'; c.fillRect(0, 0, 5, 5); }), 2, 2)",
+            "255,255,255,255",
+        ),
+        // A hole in the dashes is not on the stroke.
+        (
+            "draw(c => { c.lineWidth = 4; c.setLineDash([5, 5]); c.moveTo(0, 10); c.lineTo(50, 10); return [c.isPointInStroke(2, 10), c.isPointInStroke(7, 10)].join(); })",
+            "true,false",
+        ),
+        (
+            "draw(c => { c.scale(2, 2); c.rect(5, 5, 5, 5); return [c.isPointInPath(12, 12), c.isPointInPath(6, 6)].join(); })",
+            "true,false",
+        ),
+        // Wide colors are converted.
+        (
+            "draw(c => { c.fillStyle = 'red'; c.fillRect(0, 0, 1, 1); return c.getImageData(0, 0, 1, 1, { colorSpace: 'display-p3' }).data.join(); })",
+            "234,51,35,255",
+        ),
+        (
+            "px(draw(c => { c.putImageData(new ImageData(new Float16Array([1, .5, .25, 1]), 1, 1, { pixelFormat: 'rgba-float16' }), 0, 0); }), 0, 0)",
+            "255,128,64,255",
+        ),
+    ] {
+        assert_eq!(f.eval(js), want, "{js}");
+    }
+    f.run(
+        "for (const type of ['image/jpeg', 'image/webp', 'image/x']) { const c = new OffscreenCanvas(9, 9); c.getContext('2d').fillRect(0, 0, 9, 9); \
+           c.convertToBlob({ type, quality: .5 }).then(b => b.arrayBuffer().then(a => console.log(type, b.type, [...new Uint8Array(a, 0, 3)].join()))); }",
+    );
+    let files = |f: &Fixture| -> Vec<String> {
+        let mut logs = f.host.borrow().logs();
+        logs.retain(|l| l.starts_with("image/"));
+        logs.sort();
+        logs
+    };
+    f.pump_until(Duration::from_secs(5), |f| files(f).len() == 3);
+    assert_eq!(
+        files(&f),
+        [
+            "image/jpeg image/jpeg 255,216,255",
+            "image/webp image/webp 82,73,70",
+            "image/x image/png 137,80,78",
         ]
     );
     assert!(f.errors().is_empty(), "{:?}", f.errors());

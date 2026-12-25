@@ -365,7 +365,7 @@ class Request {
     let base = {};
     if (input instanceof Request) {
       const k = input[KEY];
-      base = { url: k.url, method: k.method, headers: new Headers(k.headers), mode: k.mode, credentials: k.credentials, cache: k.cache, redirect: k.redirect, signal: k.signal, body: k.body, integrity: k.integrity, referrerPolicy: k.referrerPolicy, keepalive: k.keepalive };
+      base = { url: k.url, method: k.method, headers: new Headers(k.headers), mode: k.mode, credentials: k.credentials, cache: k.cache, redirect: k.redirect, signal: k.signal, body: k.body, integrity: k.integrity, referrerPolicy: k.referrerPolicy, keepalive: k.keepalive, referrer: k.referrer };
     } else {
       const href = N.resolve(String(input));
       if (href == null) throw new TypeError(`Failed to construct 'Request': Invalid URL '${input}'`);
@@ -377,13 +377,14 @@ class Request {
       url: base.url,
       method: METHODS.test(method) ? method.toUpperCase() : method,
       headers: init.headers !== undefined ? new Headers(init.headers) : base.headers,
-      mode: init.mode || base.mode,
+      mode: init.mode || (base.mode === 'navigate' && Object.keys(init).length ? 'same-origin' : base.mode),
       credentials: init.credentials || base.credentials,
       cache: init.cache || base.cache,
       redirect: init.redirect || base.redirect,
       signal: init.signal !== undefined ? init.signal : base.signal,
       body: base.body,
       integrity: init.integrity !== undefined ? String(init.integrity) : base.integrity || '',
+      referrer: base.referrer,
       referrerPolicy: init.referrerPolicy !== undefined ? String(init.referrerPolicy) : base.referrerPolicy,
       keepalive: init.keepalive !== undefined ? !!init.keepalive : base.keepalive,
       history: base.history, reload: base.reload,
@@ -408,7 +409,7 @@ class Request {
   get redirect() { return this[KEY].redirect; }
   get integrity() { return this[KEY].integrity || ''; }
   get signal() { return this[KEY].signal || (this[KEY].signal = newSignal()); }
-  get referrer() { return 'about:client'; }
+  get referrer() { return this[KEY].referrer ?? 'about:client'; }
   get destination() { return this[KEY].destination || ''; }
   get duplex() { return 'half'; }
   get referrerPolicy() { return this[KEY].referrerPolicy || ''; }
@@ -477,14 +478,21 @@ function responseFrom(res) {
   return r;
 }
 I.responseFrom = responseFrom;
+// What a navigation preload fetched.
+I.preloadedResponse = ({ status, headers, url, body }) => {
+  const redirect = status >= 300 && status < 400 && status !== 304;
+  const r = responseFrom({ status: redirect ? 0 : status, statusText: '', headers: redirect ? [] : headers, url, type: redirect ? 'opaqueredirect' : 'basic', redirected: false, body: null });
+  if (!redirect) { const bytes = new Uint8Array(body); r[KEY].body = { stream: I.streamFromBytes(bytes), bytes, text: null, used: false }; }
+  return r;
+};
 // A Request built from a native descriptor (a service worker `fetch` event).
 I.requestFrom = d => {
   const r = Object.create(Request.prototype);
   const headers = new Headers();
   for (let i = 0; i + 1 < d.headers.length; i += 2) headers.append(d.headers[i], d.headers[i + 1]);
   const body = d.body ? new Uint8Array(d.body) : null;
-  r[KEY] = { url: d.url, method: d.method, headers, mode: d.mode || 'cors',
-    credentials: 'include', cache: 'default', redirect: d.redirect, signal: null,
+  r[KEY] = { url: d.url, method: d.method, headers, mode: d.mode,
+    credentials: d.credentials, cache: d.cache, redirect: d.redirect, referrer: d.referrer, referrerPolicy: '', keepalive: false, signal: null,
     body: makeBody([body]), destination: d.destination || '' };
   return r;
 };
@@ -1174,6 +1182,8 @@ class MutationObserver {
   disconnect() { I.disconnect(this); this[KEY].records.length = 0; }
   takeRecords() { return this[KEY].records.splice(0); }
 }
+// `f` runs after children of `el` came or went.
+I.watchChildren = (el, f) => { new MutationObserver(f).observe(el, { childList: true }); };
 class MutationRecord { constructor() { illegal(); } }
 I.getters(MutationRecord.prototype, Object.fromEntries(['type', 'target', 'addedNodes', 'removedNodes', 'previousSibling', 'nextSibling', 'attributeName', 'attributeNamespace', 'oldValue'].map(k => [k, function () { return this[KEY][k]; }])));
 let moQueued = false;
@@ -2964,16 +2974,16 @@ htmlClass('HTMLIFrameElement', ['iframe'], p => {
 htmlClass('HTMLCanvasElement', ['canvas'], p => {
   // Width/height reflect as unsigned long (the bitmap dimensions); setting
   // either resets the bitmap and the context state (HTML §4.12.5.1).
-  const dim = (el, name, def) => { const raw = N.getAttr(nid(el), name); if (raw == null) return def; const m = /^[ \t\n\f\r]*([0-9]+)/.exec(raw); return m ? Math.min(+m[1], 0xffffffff) : def; };
-  const ulong = v => Math.trunc(+v) >>> 0;
+  const dim = (el, name, def) => { const raw = N.getAttr(nid(el), name); if (raw == null) return def; const m = /^[ \t\n\f\r]*\+?([0-9]+)/.exec(raw); return m && +m[1] <= 0x7fffffff ? +m[1] : def; };
+  const size = (el, name, def, v) => { if (I.canvasOwned) I.canvasOwned(el, name); v = Math.trunc(+v) >>> 0; setAttr(nid(el), name, String(v > 0x7fffffff ? def : v)); };
   getters(p, {
-    width: [function () { return dim(this, 'width', 300); }, function (v) { if (I.canvasOwned) I.canvasOwned(this, 'width'); setAttr(nid(this), 'width', String(ulong(v))); if (I.canvasResized) I.canvasResized(this); }],
-    height: [function () { return dim(this, 'height', 150); }, function (v) { if (I.canvasOwned) I.canvasOwned(this, 'height'); setAttr(nid(this), 'height', String(ulong(v))); if (I.canvasResized) I.canvasResized(this); }],
+    width: [function () { return dim(this, 'width', 300); }, function (v) { size(this, 'width', 300, v); }],
+    height: [function () { return dim(this, 'height', 150); }, function (v) { size(this, 'height', 150, v); }],
   });
   defineProps(p, {
-    getContext(type, opts) { I.loadChunk('canvas'); return I.canvasContext(this, type, opts); },
+    getContext(type, opts) { I.loadChunk('canvas'); return I.canvasContext(this, arguments.length, type, opts); },
     toDataURL(type, quality) { I.loadChunk('canvas'); return I.canvasToDataURL(this, type, quality); },
-    toBlob(cb, type, quality) { I.loadChunk('canvas'); return I.canvasToBlob(this, cb, type, quality); },
+    toBlob(cb, type, quality) { I.loadChunk('canvas'); return I.canvasToBlob(this, arguments.length, cb, type, quality); },
     transferControlToOffscreen() { I.loadChunk('canvas'); return I.canvasTransferControl(this); },
     captureStream(...args) { I.loadChunk('mstream'); return I.mstream.captureCanvas(this, args); },
   });
@@ -4014,6 +4024,13 @@ function flush(el, s) {
   reporting = outer;
 }
 const has = (el, name) => N.getAttr(nid(el), name) !== null;
+const need = (args, n, what) => { if (args.length < n) throw new TypeError(`${what}${n} argument${n > 1 ? 's' : ''} required, but only ${args.length} present.`); };
+const double = (v, what) => {
+  v = Number(v);
+  if (!isFinite(v)) throw new TypeError(what + 'The provided double value is non-finite.');
+  return v;
+};
+const setting = (name, owner = 'HTMLMediaElement') => `Failed to set the '${name}' property on '${owner}': `;
 
 function isVideoNode(node) { return N.name(node) === 'video'; }
 function stateOf(el) {
@@ -4032,6 +4049,8 @@ function stateOf(el) {
       listed: false, tried: null, force: false,
       // On screen (`undefined`: not known yet); observed; the player that knows.
       seen: undefined, watched: false, told: 0,
+      // `textTracks`, once asked for; the time of the last look at their cues.
+      tracks: null, cueTimer: 0, cuesAt: 0,
       // Played by `autoplay`, so only on screen; script or the user decided.
       auto: false, decided: false };
     states.set(node, s);
@@ -4088,6 +4107,7 @@ function resolvePlays(s) {
 }
 function stopTick(s) {
   if (s.tick) { clearTimeout(s.tick); s.tick = 0; }
+  if (s.cueTimer) { clearTimeout(s.cueTimer); s.cueTimer = 0; }
 }
 function startTick(el, s) {
   if (s.tick) return;
@@ -4095,11 +4115,29 @@ function startTick(el, s) {
     s.tick = 0;
     if (s.paused) return;
     s.current = s.player ? M.time(s.player) : s.current;
+    runCues(el, s);
     fire(el, 'timeupdate');
     flush(el, s);
     if (!s.paused) s.tick = setTimeout(step, 250);
   };
+  runCues(el, s);
   s.tick = setTimeout(step, 250);
+}
+// (At a rate of 0 the media stands still, but it is not paused.)
+const run = s => { if (s.player && s.rate) M.play(s.player); };
+function setRate(el, s, rate) {
+  if (rate === s.rate) return;
+  s.rate = rate;
+  if (s.player) {
+    if (rate) M.rate(s.player, rate);
+    if (!s.paused) { if (rate) run(s); else M.pause(s.player); }
+  }
+  fire(el, 'ratechange');
+}
+// What a new player starts with.
+function setUp(el, s) {
+  M.volume(s.player, s.volume, isMuted(el));
+  if (s.rate) M.rate(s.player, s.rate);
 }
 function stopVfc(s) {
   if (s.vfcTimer) { clearTimeout(s.vfcTimer); s.vfcTimer = 0; }
@@ -4129,17 +4167,16 @@ const mediaError = (code, message) => {
 class TimeRanges { constructor() { illegal(); } }
 getters(TimeRanges.prototype, { length() { return this[KEY].length >> 1; } });
 defineProps(TimeRanges.prototype, {
-  start(i) {
-    const r = this[KEY]; i = Number(i);
-    if (!Number.isInteger(i) || i < 0 || i * 2 >= r.length) throw domErr('IndexSizeError', 'The index provided is not in the range.');
-    return r[i * 2];
-  },
-  end(i) {
-    const r = this[KEY]; i = Number(i);
-    if (!Number.isInteger(i) || i < 0 || i * 2 >= r.length) throw domErr('IndexSizeError', 'The index provided is not in the range.');
-    return r[i * 2 + 1];
-  },
+  start(i) { return bound(this, 'start', arguments, 0); },
+  end(i) { return bound(this, 'end', arguments, 1); },
 });
+function bound(list, method, args, side) {
+  const what = `Failed to execute '${method}' on 'TimeRanges': `, r = list[KEY];
+  need(args, 1, what);
+  const i = args[0] >>> 0, n = r.length >> 1;
+  if (i >= n) throw domErr('IndexSizeError', `${what}The index provided (${i}) is greater than or equal to the maximum bound (${n}).`);
+  return r[i * 2 + side];
+}
 Object.defineProperty(TimeRanges.prototype, Symbol.toStringTag, { value: 'TimeRanges', configurable: true });
 const ranges = flat => { const t = Object.create(TimeRanges.prototype); t[KEY] = flat || []; return t; };
 // --- resource selection ----------------------------------------------------
@@ -4257,7 +4294,7 @@ function attachMse(el, s, ms) {
   s.player = k.player;
   byPlayer.set(k.player, s.node);
   M.attachElement(k.player, s.node);
-  M.volume(k.player, s.volume, isMuted(el));
+  setUp(el, s);
   k.duration = NaN;
   openSourceBuffers(ms);
 }
@@ -4270,7 +4307,8 @@ function openSourceBuffers(ms) {
 function closeSource(ms) {
   const k = ms[KEY];
   for (const sb of k.buffers.splice(0)) sb[KEY].removed = true;
-  if (k.list) k.list[KEY].length = 0;
+  for (const l of [k.list, k.active]) if (l) l[KEY].length = 0;
+  k.live = null;
   k.player = k.el = 0;
   k.readyState = 'closed';
   k.duration = NaN;
@@ -4299,6 +4337,8 @@ function startLoad(el, force) {
   s.current = 0;
   s.currentSrc = '';
   s.tried = null;
+  s.cuesAt = 0;
+  setRate(el, s, s.defaultRate);
   if (had) {
     if (loading) fire(el, 'abort');
     fire(el, 'emptied');
@@ -4338,7 +4378,7 @@ function selectResource(el, s, force) {
   fire(el, 'loadstart');
   if (src === '') { fail(el, s, 4, 'MEDIA_ELEMENT_ERROR: Empty src attribute'); return; }
   const url = s.listed ? nextSource(s) : N.resolve(src);
-  if (!url && !s.listed) fail(el, s, 4, 'The media type is not supported.');
+  if (!url && !s.listed) fail(el, s, 4, src === '' ? 'MEDIA_ELEMENT_ERROR: Empty src attribute' : 'MEDIA_ELEMENT_ERROR: Format error');
   else openUrl(el, s, url);
 }
 function openUrl(el, s, url) {
@@ -4359,18 +4399,17 @@ function openUrl(el, s, url) {
   }
   s.deferred = false;
   openSource(el, s, url);
-  if (s.player && !s.paused) M.play(s.player);
+  if (!s.paused) run(s);
 }
 const waitsForSource = s => s.listed && s.networkState === NET_NO_SOURCE;
 function openSource(el, s, url) {
   const ms = I.msRegistry && I.msRegistry.lookup(url);
   if (ms) { attachMse(el, s, ms); return; }
   const id = M.create(s.node, url, isVideoNode(s.node), el.crossOrigin);
-  if (!id) { unplayable(el, s, 'The media type is not supported: ' + url); return; }
+  if (!id) { unplayable(el, s, 'MEDIA_ELEMENT_ERROR: Format error'); return; }
   s.player = id;
   byPlayer.set(id, s.node);
-  M.volume(id, s.volume, isMuted(el));
-  M.rate(id, s.rate);
+  setUp(el, s);
 }
 // --- players' events -------------------------------------------------------
 function maybePlaying(el, s) {
@@ -4405,7 +4444,7 @@ function onEnded(el, s) {
     s.ended = false;
     s.current = 0;
     if (s.player) M.seek(s.player, 0);
-    if (!s.paused && s.player) M.play(s.player);
+    if (!s.paused) run(s);
     fire(el, 'timeupdate');
     return;
   }
@@ -4482,12 +4521,14 @@ function onPlayerEvents(el, s, events) {
       s.seekingTo = null;
       s.current = s.player ? M.time(s.player) : s.current;
       s.playing = false;
+      s.cuesAt = s.current;
+      runCues(el, s);
       fire(el, 'timeupdate');
       fire(el, 'seeked');
       maybePlaying(el, s);
     } else if (tag === 'ended') onEnded(el, s);
     else if (tag === 'error') {
-      if (e[1] === 4 && s.readyState === HAVE_NOTHING) unplayable(el, s, e[2]);
+      if (e[1] === 4 && s.readyState === HAVE_NOTHING) unplayable(el, s, 'MEDIA_ELEMENT_ERROR: Format error');
       else fail(el, s, e[1], e[2]);
     }
   }
@@ -4503,20 +4544,19 @@ function play(el) {
     if (s.playing) return Promise.resolve();
     return new Promise((resolve, reject) => { s.playPromises.push({ resolve, reject }); });
   }
+  if (!isMuted(el) && s.volume > 0 && !M.activated()) {
+    return Promise.reject(domErr('NotAllowedError', "play() failed because the user didn't interact with the document first. https://goo.gl/xX8pDD"));
+  }
   if (s.ended) { s.ended = false; setCurrentTime(el, s, 0); fillCaptures(s); }
   if (!s.player && !s.ms && (s.deferred || s.networkState === NET_EMPTY)) startLoad(el, s.deferred);
   if (s.select) s.select();
   if (!s.player && !waitsForSource(s)) {
     return Promise.reject(domErr('NotSupportedError', 'The element has no supported sources.'));
   }
-  if (!isMuted(el) && s.volume > 0 && !M.activated()) {
-    s.paused = true;
-    return Promise.reject(domErr('NotAllowedError', 'play() failed because the user did not interact with the document first.'));
-  }
   s.paused = false;
   s.ended = false;
   const promise = new Promise((resolve, reject) => { s.playPromises.push({ resolve, reject }); });
-  if (s.player) M.play(s.player);
+  run(s);
   keep(el, s);
   fire(el, 'play');
   if (s.readyState < HAVE_FUTURE_DATA) fire(el, 'waiting');
@@ -4540,10 +4580,9 @@ function pause(el) {
 function setCurrentTime(el, s, value) {
   // (A live stream has no other time to go to.)
   if (s.stream) return;
-  let t = Number(value);
-  if (!isFinite(t) || t < 0) t = 0;
+  if (s.readyState === HAVE_NOTHING) { s.startAt = value; return; }
+  let t = Math.max(0, value);
   if (isFinite(s.duration)) t = Math.min(t, s.duration);
-  if (s.readyState === HAVE_NOTHING) { s.startAt = t; return; }
   s.seeking = true;
   s.seekingTo = t;
   s.playing = false;
@@ -4566,9 +4605,19 @@ function mediaSourceList() {
 }
 // A member that changes what is buffered: an ended source goes on.
 function reopen(k, name) {
-  if (k.removed) throw domErr('InvalidStateError', `Failed to execute '${name}' on 'SourceBuffer': This SourceBuffer has been removed from the parent media source.`);
-  if (k.updating) throw domErr('InvalidStateError', `Failed to execute '${name}' on 'SourceBuffer': This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.`);
+  changeable(k, `Failed to execute '${name}' on 'SourceBuffer': `);
   if (k.ms[KEY].readyState === 'ended') openSourceBuffers(k.ms);
+}
+// One that says where appended samples go; `inside` a media segment it is late.
+function placing(k, name, what) {
+  if (k.ms[KEY].readyState === 'ended') openSourceBuffers(k.ms);
+  if (k.inside) throw domErr('InvalidStateError', `${setting(name, 'SourceBuffer')}The ${what} may not be set while the SourceBuffer's append state is 'PARSING_MEDIA_SEGMENT'.`);
+}
+// Types whose samples have no times of their own.
+const generated = mime => /^\s*audio\/(mpeg|aac)\s*(;|$)/i.test(mime);
+function changeable(k, what) {
+  if (k.removed) throw domErr('InvalidStateError', what + 'This SourceBuffer has been removed from the parent media source.');
+  if (k.updating) throw domErr('InvalidStateError', what + "This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.");
 }
 function changeDuration(ms, d) {
   const k = ms[KEY];
@@ -4579,23 +4628,27 @@ function changeDuration(ms, d) {
 class MediaSource extends EventTarget {
   constructor() {
     super();
-    this[KEY] = { player: 0, el: 0, list: null, buffers: [], duration: NaN, readyState: 'closed' };
+    // `live`: `[start, end]` of `setLiveSeekableRange()`.
+    this[KEY] = { player: 0, el: 0, list: null, active: null, buffers: [], live: null, duration: NaN, readyState: 'closed' };
     msFinal.register(this, this[KEY]);
   }
   get readyState() { return this[KEY].readyState; }
   get duration() { return this[KEY].duration; }
   set duration(v) {
     const k = this[KEY], d = Number(v);
-    if (isNaN(d) || d < 0) throw new TypeError("Failed to set the 'duration' property on 'MediaSource': The provided value is negative or not a number.");
+    if (isNaN(d)) throw new TypeError(setting('duration', 'MediaSource') + 'The value provided is not a number.');
+    if (d < 0) throw new TypeError(`${setting('duration', 'MediaSource')}The duration provided (${d}) is less than the minimum bound (0).`);
     if (k.readyState !== 'open') throw domErr('InvalidStateError', "Failed to set the 'duration' property on 'MediaSource': The MediaSource's readyState is not 'open'.");
     if (k.buffers.some(b => b[KEY].updating)) throw domErr('InvalidStateError', "Failed to set the 'duration' property on 'MediaSource': The 'updating' attribute is true on one or more of this MediaSource's SourceBuffers.");
     changeDuration(this, d);
   }
   get sourceBuffers() { const k = this[KEY]; return k.list || (k.list = mediaSourceList()); }
-  get activeSourceBuffers() { return this.sourceBuffers; }
+  // (Those with an initialization segment: every track plays.)
+  get activeSourceBuffers() { const k = this[KEY]; return k.active || (k.active = mediaSourceList()); }
   addSourceBuffer(mime) {
-    const k = this[KEY];
+    const k = this[KEY], what = "Failed to execute 'addSourceBuffer' on 'MediaSource': ";
     mime = String(mime);
+    if (!mime) throw new TypeError(what + 'The type provided is empty');
     if (!M.isTypeSupported(mime)) throw domErr('NotSupportedError', "Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('" + mime + "') is unsupported.");
     if (k.readyState !== 'open') throw domErr('InvalidStateError', "Failed to execute 'addSourceBuffer' on 'MediaSource': The MediaSource's readyState is not 'open'.");
     const id = M.addSb(k.player, mime);
@@ -4607,11 +4660,18 @@ class MediaSource extends EventTarget {
     return sb;
   }
   removeSourceBuffer(sb) {
+    const what = "Failed to execute 'removeSourceBuffer' on 'MediaSource': ";
+    if (!(sb instanceof SourceBuffer)) throw new TypeError(what + "parameter 1 is not of type 'SourceBuffer'.");
     const k = this[KEY], i = k.buffers.indexOf(sb);
     if (i < 0) throw domErr('NotFoundError', "Failed to execute 'removeSourceBuffer' on 'MediaSource': The SourceBuffer provided is not contained in this MediaSource.");
     stopUpdate(sb);
     k.buffers.splice(i, 1);
     this.sourceBuffers[KEY].splice(i, 1);
+    const active = this.activeSourceBuffers, at = active[KEY].indexOf(sb);
+    if (at >= 0) {
+      active[KEY].splice(at, 1);
+      task(() => active.dispatchEvent(new Event('removesourcebuffer')));
+    }
     sb[KEY].removed = true;
     M.removeSb(k.player, sb[KEY].id);
     task(() => this.sourceBuffers.dispatchEvent(new Event('removesourcebuffer')));
@@ -4631,15 +4691,24 @@ class MediaSource extends EventTarget {
     changeDuration(this, k.buffers.reduce((end, b) => Math.max(end, M.sbBuffered(k.player, b[KEY].id).at(-1) || 0), 0));
     M.eos(k.player);
   }
-  setLiveSeekableRange(start, end) { const _ = start + end; }
-  clearLiveSeekableRange() {}
+  setLiveSeekableRange(start, end) {
+    const what = "Failed to execute 'setLiveSeekableRange' on 'MediaSource': ";
+    start = double(start, what);
+    end = double(end, what);
+    if (this[KEY].readyState !== 'open') throw domErr('InvalidStateError', what + "The MediaSource's readyState is not 'open'.");
+    if (start < 0 || start > end) throw new TypeError(`${what}The start value provided (${start}) is outside the range [0, ${end}].`);
+    this[KEY].live = [start, end];
+  }
+  clearLiveSeekableRange() {
+    if (this[KEY].readyState !== 'open') throw domErr('InvalidStateError', "Failed to execute 'clearLiveSeekableRange' on 'MediaSource': The MediaSource's readyState is not 'open'.");
+    this[KEY].live = null;
+  }
   static isTypeSupported(mime) { return M.isTypeSupported(String(mime)); }
 }
 Object.defineProperty(MediaSource.prototype, Symbol.toStringTag, { value: 'MediaSource', configurable: true });
 class SourceBufferList extends EventTarget {
   constructor() { super(); this[KEY] = []; }
   get length() { return this[KEY].length; }
-  item(i) { return this[KEY][toIndex(i)] || null; }
   [Symbol.iterator]() { return this[KEY][Symbol.iterator](); }
 }
 Object.defineProperty(SourceBufferList.prototype, Symbol.toStringTag, { value: 'SourceBufferList', configurable: true });
@@ -4657,10 +4726,15 @@ function update(sb, failed) {
     sb.dispatchEvent(new Event('updateend'));
     const mk = ms[KEY];
     if (failed && mk.readyState === 'open' && !mk.buffers.some(b => b[KEY].updating)) ms.endOfStream('decode');
-    if (failed || !mk.el || !isNaN(mk.duration)) return;
-    const end = M.buffered(mk.player).at(-1);
-    if (end > 0) setDuration(wrap(mk.el), states.get(mk.el), end);
   });
+}
+// Its tracks are known, and play.
+function activate(sb) {
+  const mk = sb[KEY].ms[KEY], active = sb[KEY].ms.activeSourceBuffers, list = active[KEY];
+  if (list.includes(sb)) return;
+  list.push(sb);
+  list.sort((a, b) => mk.buffers.indexOf(a) - mk.buffers.indexOf(b));
+  task(() => active.dispatchEvent(new Event('addsourcebuffer')));
 }
 function stopUpdate(sb) {
   const k = sb[KEY];
@@ -4671,46 +4745,50 @@ function stopUpdate(sb) {
 class SourceBuffer extends EventTarget {
   constructor(ms, id, mime) {
     super();
-    this[KEY] = { ms, id, mime, updating: null, removing: false, offset: 0, start: 0, end: Infinity, mode: 'segments', removed: false };
+    this[KEY] = { ms, id, mime, updating: null, removing: false, offset: 0, start: 0, end: Infinity, mode: generated(mime) ? 'sequence' : 'segments', inside: false, removed: false };
   }
   get mode() { return this[KEY].mode; }
   set mode(v) {
     v = String(v);
-    if (v !== 'segments' && v !== 'sequence') throw new TypeError("Failed to set the 'mode' property on 'SourceBuffer': The provided value '" + v + "' is not a valid enum value of type AppendMode.");
-    this[KEY].mode = v;
+    if (v !== 'segments' && v !== 'sequence') return;
+    const k = this[KEY], what = setting('mode', 'SourceBuffer');
+    changeable(k, what);
+    if (v === 'segments' && generated(k.mime)) throw new TypeError(what + 'The mode value provided (segments) is invalid for a byte stream format that uses generated timestamps.');
+    placing(k, 'mode', 'mode');
+    k.mode = v;
+    M.sequence(k.ms[KEY].player, k.id, v === 'sequence');
   }
   get updating() { return this[KEY].updating !== null; }
   get buffered() {
     const k = this[KEY];
     const player = k.ms[KEY].player;
-    return ranges(player && !k.removed ? M.sbBuffered(player, k.id) : []);
+    if (k.removed) throw domErr('InvalidStateError', "Failed to read the 'buffered' property from 'SourceBuffer': This SourceBuffer has been removed from the parent media source.");
+    return ranges(player ? M.sbBuffered(player, k.id) : []);
   }
   get timestampOffset() { return this[KEY].offset; }
   set timestampOffset(v) {
-    const d = Number(v);
-    if (!isFinite(d)) throw new TypeError('The provided double value is non-finite.');
-    const k = this[KEY];
-    reopen(k, 'timestampOffset');
+    const what = setting('timestampOffset', 'SourceBuffer'), d = double(v, what), k = this[KEY];
+    changeable(k, what);
+    placing(k, 'timestampOffset', 'timestamp offset');
     k.offset = d;
     const player = k.ms[KEY].player;
     if (player && !k.removed) M.tsOffset(player, k.id, d);
   }
   get appendWindowStart() { return this[KEY].start; }
   set appendWindowStart(v) {
-    const d = Number(v);
-    if (!isFinite(d) || d < 0) throw new TypeError('The provided double value is non-finite.');
-    const k = this[KEY];
-    if (d > k.end) throw domErr('InvalidStateError', 'The append window start is greater than the append window end.');
+    const what = setting('appendWindowStart', 'SourceBuffer'), d = double(v, what), k = this[KEY];
+    changeable(k, what);
+    if (d < 0 || d >= k.end) throw new TypeError(`${what}The value provided (${d}) is outside the range (0, ${k.end}].`);
     k.start = d;
     const player = k.ms[KEY].player;
     if (player && !k.removed) M.window(player, k.id, k.start, k.end);
   }
   get appendWindowEnd() { return this[KEY].end; }
   set appendWindowEnd(v) {
-    const d = Number(v);
-    if (isNaN(d) || d < 0) throw new TypeError('The provided double value is non-finite.');
-    const k = this[KEY];
-    if (d < k.start) throw domErr('InvalidStateError', 'The append window end is less than the append window start.');
+    const what = setting('appendWindowEnd', 'SourceBuffer'), d = Number(v), k = this[KEY];
+    changeable(k, what);
+    if (isNaN(d)) throw new TypeError(what + 'The value provided is not a number.');
+    if (d <= k.start) throw new TypeError(`${what}The value provided (${d}) is less than ${d < k.start ? '' : 'or equal to '}the minimum bound (${k.start}).`);
     k.end = d;
     const player = k.ms[KEY].player;
     if (player && !k.removed) M.window(player, k.id, k.start, k.end);
@@ -4720,10 +4798,16 @@ class SourceBuffer extends EventTarget {
     let bytes;
     if (data instanceof ArrayBuffer) bytes = new Uint8Array(data);
     else if (ArrayBuffer.isView(data)) bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-    else throw new TypeError("Failed to execute 'appendBuffer' on 'SourceBuffer': parameter 1 is not of type 'BufferSource'.");
+    else throw new TypeError("Failed to execute 'appendBuffer' on 'SourceBuffer': Overload resolution failed.");
     reopen(k, 'appendBuffer');
     const res = M.append(k.ms[KEY].player, k.id, bytes);
     if (res.error === 1) throw domErr('QuotaExceededError', "Failed to execute 'appendBuffer' on 'SourceBuffer': The SourceBuffer is full, and cannot free space to append additional buffers.");
+    if (!res.error) { k.offset = res.offset; k.inside = res.inside; }
+    if (res.init) {
+      // (Before any other source says something: for ever.)
+      if (isNaN(k.ms.duration)) changeDuration(k.ms, res.duration ?? Infinity);
+      activate(this);
+    }
     update(this, res.error === 2);
   }
   abort() {
@@ -4733,6 +4817,7 @@ class SourceBuffer extends EventTarget {
     if (k.removing) throw domErr('InvalidStateError', "Failed to execute 'abort' on 'SourceBuffer': The remove() algorithm is still running.");
     stopUpdate(this);
     M.abortSb(mk.player, k.id);
+    k.inside = false;
     k.start = 0;
     k.end = Infinity;
     M.window(mk.player, k.id, 0, Infinity);
@@ -4741,7 +4826,7 @@ class SourceBuffer extends EventTarget {
     const k = this[KEY], mk = k.ms[KEY];
     start = Number(start);
     end = Number(end);
-    if (!k.removed && !k.updating && (isNaN(mk.duration) || !(start >= 0 && start <= mk.duration))) throw new TypeError("Failed to execute 'remove' on 'SourceBuffer': The start provided (" + start + ") is outside the range (0, " + mk.duration + ").");
+    if (!k.removed && !k.updating && (isNaN(mk.duration) || !(start >= 0 && start <= mk.duration))) throw new TypeError("Failed to execute 'remove' on 'SourceBuffer': The start provided (" + start + ") is outside the range (0, " + (mk.duration || 0) + ").");
     if (!k.removed && !k.updating && !(end > start)) throw new TypeError("Failed to execute 'remove' on 'SourceBuffer': The end value provided (" + end + ") must be greater than the start value provided (" + start + ").");
     reopen(k, 'remove');
     M.remove(mk.player, k.id, start, end);
@@ -4751,11 +4836,14 @@ class SourceBuffer extends EventTarget {
   changeType(mime) {
     const k = this[KEY];
     mime = String(mime);
-    if (!M.isTypeSupported(mime)) throw domErr('NotSupportedError', "The type provided ('" + mime + "') is unsupported.");
+    const what = "Failed to execute 'changeType' on 'SourceBuffer': ", player = k.ms[KEY].player;
+    if (!mime) throw new TypeError(what + 'The type provided is empty');
+    changeable(k, what);
+    if (!M.isTypeSupported(mime) || !player || !M.changeType(player, k.id, mime)) throw domErr('NotSupportedError', `${what}Changing to the type provided ('${mime}') is not supported.`);
     reopen(k, 'changeType');
-    const player = k.ms[KEY].player;
-    if (!player || !M.changeType(player, k.id, mime)) throw new TypeError("Failed to execute 'changeType' on 'SourceBuffer': The type provided is not supported.");
     k.mime = mime;
+    k.inside = false;
+    if (generated(mime)) k.mode = 'sequence';
   }
 }
 Object.defineProperty(SourceBuffer.prototype, Symbol.toStringTag, { value: 'SourceBuffer', configurable: true });
@@ -4780,7 +4868,6 @@ getters(VideoPlaybackQuality.prototype, {
   totalVideoFrames() { return this[KEY][1]; },
   droppedVideoFrames() { return this[KEY][2]; },
   corruptedVideoFrames() { return 0; },
-  totalFrameDelay() { return 0; },
 });
 Object.defineProperty(VideoPlaybackQuality.prototype, Symbol.toStringTag, { value: 'VideoPlaybackQuality', configurable: true });
 // --- text tracks -------------------------------------------------------------
@@ -4792,42 +4879,89 @@ const TRACK_MODES = ['disabled', 'hidden', 'showing'];
 class TextTrackCueList {
   constructor() { illegal(); }
   get length() { return this[KEY].length; }
-  item(i) { return this[KEY][i] || null; }
   getCueById(id) { return this[KEY].find(c => c.id === String(id)) || null; }
   [Symbol.iterator]() { return this[KEY][Symbol.iterator](); }
 }
-const cueList = cues => {
-  const l = Object.create(TextTrackCueList.prototype);
-  l[KEY] = cues.slice();
-  cues.forEach((c, i) => { l[i] = c; });
+// The list `name` of a track, with `cues` in it now.
+const cueList = (k, name, cues) => {
+  let l = k[name];
+  if (!l) { l = k[name] = Object.create(TextTrackCueList.prototype); Object.defineProperty(l, KEY, { value: [] }); }
+  const now = l[KEY];
+  for (let i = cues.length; i < now.length; i++) delete l[i];
+  now.length = 0;
+  cues.forEach((c, i) => { now.push(c); Object.defineProperty(l, i, { value: c, enumerable: true, configurable: true }); });
   return l;
 };
+// The cues of the tracks at the time `el` has reached: `enter`, `exit` and
+// `cuechange`, and when to look again.
+function runCues(el, s) {
+  if (s.cueTimer) { clearTimeout(s.cueTimer); s.cueTimer = 0; }
+  if (!s.tracks || s.readyState === HAVE_NOTHING) return;
+  const now = currentTimeOf(s), last = s.cuesAt, events = [], changed = [];
+  let next = Infinity, hold = false;
+  s.cuesAt = now;
+  for (const t of tracksOf(s.tracks)) {
+    const k = t[KEY], before = k.active, seen = events.length;
+    k.active = k.mode === 'disabled' ? [] : k.cues.filter(c => c.startTime <= now && now < c.endTime);
+    for (const c of before) if (!k.active.includes(c)) {
+      events.push([c.endTime, c, 'exit']);
+      hold ||= c.pauseOnExit && now >= c.endTime;
+    }
+    for (const c of k.active) if (!before.includes(c)) events.push([c.startTime, c, 'enter']);
+    if (k.mode !== 'disabled') for (const c of k.cues) {
+      // Over before anyone looked.
+      if (last < c.startTime && c.endTime <= now && !before.includes(c)) events.push([c.startTime, c, 'enter'], [c.endTime, c, 'exit']);
+      for (const at of [c.startTime, c.endTime]) if (at > now && at < next) next = at;
+    }
+    if (events.length > seen) changed.push(t);
+  }
+  if (events.length) task(() => {
+    for (const [, c, type] of events.sort((a, b) => a[0] - b[0])) dispatch(c, new Event(type));
+    for (const t of changed) for (const on of [t, t[KEY].el]) if (on) dispatch(on, new Event('cuechange'));
+  });
+  if (hold) pause(el);
+  else if (!s.paused && s.rate > 0 && next < Infinity) s.cueTimer = setTimeout(() => runCues(el, s), Math.max(1, (next - now) / s.rate * 1000));
+}
+// (After a change of a track or its cues.)
+const cuesChanged = track => { const l = track[KEY].list; if (l) { const el = l[KEY].el; runCues(el, stateOf(el)); } };
 class TextTrack extends EventTarget {
   constructor(token, kind, label, language, id, mode) {
     if (token !== TT) illegal();
     super();
-    this[KEY] = { kind, label, language, id, mode, cues: [] };
+    // `list`: the `TextTrackList` it is in; `el`: its `<track>`.
+    this[KEY] = { kind, label, language, id, mode, cues: [], active: [], list: null, el: null };
   }
   get kind() { return this[KEY].kind; }
   get label() { return this[KEY].label; }
   get language() { return this[KEY].language; }
   get id() { return this[KEY].id; }
-  get inBandMetadataTrackDispatchType() { return ''; }
   get mode() { return this[KEY].mode; }
-  set mode(v) { v = String(v); if (TRACK_MODES.includes(v)) this[KEY].mode = v; }
-  get cues() { return this[KEY].mode === 'disabled' ? null : cueList(this[KEY].cues); }
-  get activeCues() { return this[KEY].mode === 'disabled' ? null : cueList([]); }
-  addCue(cue) {
+  set mode(v) {
     const k = this[KEY];
+    v = String(v);
+    if (!TRACK_MODES.includes(v) || v === k.mode) return;
+    k.mode = v;
+    if (k.list) task(() => dispatch(k.list, new Event('change')));
+    cuesChanged(this);
+  }
+  get cues() { const k = this[KEY]; return k.mode === 'disabled' ? null : cueList(k, 'cueList', k.cues); }
+  get activeCues() { const k = this[KEY]; return k.mode === 'disabled' ? null : cueList(k, 'activeList', k.active); }
+  addCue(cue) {
+    const k = this[KEY], what = "Failed to execute 'addCue' on 'TextTrack': ";
+    if (!(cue instanceof TextTrackCue)) throw new TypeError(what + "parameter 1 is not of type 'TextTrackCue'.");
     if (cue.track && cue.track !== this) cue.track.removeCue(cue);
     if (!k.cues.includes(cue)) { k.cues.push(cue); k.cues.sort((a, b) => a.startTime - b.startTime || b.endTime - a.endTime); }
     cue[KEY].track = this;
+    cuesChanged(this);
   }
   removeCue(cue) {
+    if (!(cue instanceof TextTrackCue)) throw new TypeError("Failed to execute 'removeCue' on 'TextTrack': parameter 1 is not of type 'TextTrackCue'.");
     const k = this[KEY], i = k.cues.indexOf(cue);
     if (i < 0) throw domErr('NotFoundError', "Failed to execute 'removeCue' on 'TextTrack': The specified cue is not listed in the TextTrack's list of cues.");
     k.cues.splice(i, 1);
+    k.active = k.active.filter(c => c !== cue);
     cue[KEY].track = null;
+    cuesChanged(this);
   }
 }
 class TextTrackCue extends EventTarget {
@@ -4837,28 +4971,53 @@ class TextTrackCue extends EventTarget {
 for (const k of ['id', 'startTime', 'endTime', 'pauseOnExit']) {
   Object.defineProperty(TextTrackCue.prototype, k, {
     get() { return this[KEY][k]; },
-    set(v) { this[KEY][k] = k === 'id' ? String(v) : k === 'pauseOnExit' ? !!v : Number(v); },
+    set(v) {
+      this[KEY][k] = k === 'id' ? String(v) : k === 'pauseOnExit' ? !!v : cueTime(v, k, setting(k, 'TextTrackCue'));
+      if (this[KEY].track && k.endsWith('Time')) cuesChanged(this[KEY].track);
+    },
     enumerable: true, configurable: true,
   });
 }
-const CUE = { text: String, vertical: String, snapToLines: Boolean, line: v => (v === 'auto' ? v : Number(v)), lineAlign: String, position: v => (v === 'auto' ? v : Number(v)), positionAlign: String, size: Number, align: String, region: v => v };
+// (A cue may last for ever.)
+const cueTime = (v, name, what) => (name === 'endTime' && Number(v) === Infinity ? Infinity : double(v, what));
+const percent = (v, name) => {
+  const what = setting(name, 'VTTCue');
+  v = double(v, what);
+  if (v < 0 || v > 100) throw domErr('IndexSizeError', `${what}The value provided (${v}) is outside the range [0, 100].`);
+  return v;
+};
+const auto = (v, name, number) => {
+  if (v === 'auto') return v;
+  if (typeof v === 'string' && isNaN(Number(v))) throw new TypeError(`${setting(name, 'VTTCue')}The provided value '${v}' is not a valid enum value of type AutoKeyword.`);
+  return number(v, name);
+};
+const oneOf = values => (v, name, old) => (values.includes(String(v)) ? String(v) : old);
+const CUE = {
+  text: String, vertical: oneOf(['', 'rl', 'lr']), snapToLines: Boolean, line: (v, name) => auto(v, name, v => double(v, setting(name, 'VTTCue'))),
+  position: (v, name) => auto(v, name, percent), size: percent, align: oneOf(['start', 'center', 'end', 'left', 'right']),
+};
 function VTTCue(startTime, endTime, text) {
   if (!new.target) throw new TypeError("Failed to construct 'VTTCue': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
   if (arguments.length < 3) throw new TypeError(`Failed to construct 'VTTCue': 3 arguments required, but only ${arguments.length} present.`);
+  const what = "Failed to construct 'VTTCue': ";
+  startTime = cueTime(startTime, 'startTime', what);
+  endTime = cueTime(endTime, 'endTime', what);
   const c = Reflect.construct(EventTarget, [], new.target);
-  c[KEY] = { id: '', startTime: Number(startTime), endTime: Number(endTime), pauseOnExit: false, track: null,
-    text: String(text), vertical: '', snapToLines: true, line: 'auto', lineAlign: 'start', position: 'auto', positionAlign: 'auto', size: 100, align: 'center', region: null };
+  c[KEY] = { id: '', startTime, endTime, pauseOnExit: false, track: null,
+    text: String(text), vertical: '', snapToLines: true, line: 'auto', position: 'auto', size: 100, align: 'center' };
   return c;
 }
 Object.setPrototypeOf(VTTCue.prototype, TextTrackCue.prototype);
 Object.setPrototypeOf(VTTCue, TextTrackCue);
-getters(VTTCue.prototype, Object.fromEntries(Object.keys(CUE).map(k => [k, [function () { return this[KEY][k]; }, function (v) { this[KEY][k] = CUE[k](v); }]])));
+getters(VTTCue.prototype, Object.fromEntries(Object.keys(CUE).map(k => [k, [function () { return this[KEY][k]; }, function (v) { this[KEY][k] = CUE[k](v, k, this[KEY][k]); }]])));
 defineProps(VTTCue.prototype, { getCueAsHTML() { const f = document.createDocumentFragment(); f.append(this.text); return f; } });
-I.lateHandlers(TextTrackCue, type => type === 'enter' || type === 'exit');
-I.lateHandlers(TextTrack, type => type === 'cuechange');
 // The track of a `<track>` element (`default` ones start showing).
-I.trackOf = el => memo(el, 'tk', () => new TextTrack(TT, el.getAttribute('kind') || 'subtitles', el.getAttribute('label') || '',
-  el.getAttribute('srclang') || '', el.id, el.hasAttribute('default') ? 'showing' : 'disabled'));
+I.trackOf = el => memo(el, 'tk', () => {
+  const t = new TextTrack(TT, el.getAttribute('kind') || 'subtitles', el.getAttribute('label') || '',
+    el.getAttribute('srclang') || '', el.id, el.hasAttribute('default') ? 'showing' : 'disabled');
+  t[KEY].el = el;
+  return t;
+});
 const TrackEvent = I.evClass(I.Event, 'TrackEvent', { track: null });
 // A media element's tracks: its `<track>` children, then `addTextTrack`
 // ones, mirrored onto indexed properties when read.
@@ -4866,24 +5025,43 @@ class TextTrackList extends EventTarget {
   constructor(token, el) {
     if (token !== TT) illegal();
     super();
-    this[KEY] = { el, added: [], shown: 0 };
+    // `known`: the tracks when last asked for.
+    this[KEY] = { el, added: [], known: null };
   }
   get length() { return tracksOf(this).length; }
-  item(i) { return tracksOf(this)[i] || null; }
   getTrackById(id) { return tracksOf(this).find(t => t.id === String(id)) || null; }
   [Symbol.iterator]() { return tracksOf(this)[Symbol.iterator](); }
 }
 function tracksOf(list) {
   const k = list[KEY];
   const all = [...k.el.children].filter(c => c.localName === 'track').map(I.trackOf).concat(k.added);
-  for (let i = 0; i < Math.max(all.length, k.shown); i++) {
+  const known = k.known || all;
+  for (let i = 0; i < Math.max(all.length, known.length); i++) {
     if (i < all.length) Object.defineProperty(list, i, { value: all[i], enumerable: true, configurable: true });
     else delete list[i];
   }
-  k.shown = all.length;
+  const tell = (type, track) => task(() => dispatch(list, new TrackEvent(type, { track })));
+  for (const t of known) if (!all.includes(t)) { t[KEY].list = null; tell('removetrack', t); }
+  for (const t of all) {
+    t[KEY].list = list;
+    if (!known.includes(t)) tell('addtrack', t);
+  }
+  k.known = all;
   return all;
 }
-const textTracksOf = el => { const l = memo(el, 'tt', () => new TextTrackList(TT, el)); tracksOf(l); return l; };
+const textTracksOf = el => {
+  const l = memo(el, 'tt', () => {
+    const list = stateOf(el).tracks = new TextTrackList(TT, el);
+    I.loadChunk('extra');
+    I.watchChildren(el, () => tracksOf(list));
+    return list;
+  });
+  tracksOf(l);
+  return l;
+};
+for (const [C, types] of [[TextTrack, ['cuechange']], [TextTrackCue, ['enter', 'exit']], [TextTrackList, ['change', 'addtrack', 'removetrack']]]) {
+  getters(C.prototype, Object.fromEntries(types.map(type => ['on' + type, [function () { return I.getHandler(this, type); }, function (f) { I.setHandler(this, type, f); }]])));
+}
 for (const [C, tag] of [[TextTrack, 'TextTrack'], [TextTrackList, 'TextTrackList'], [TextTrackCue, 'TextTrackCue'], [TextTrackCueList, 'TextTrackCueList'], [VTTCue, 'VTTCue']]) {
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 }
@@ -4897,13 +5075,16 @@ function setVolume(el, volume, muted) {
   keep(el, s);
   setTimeout(() => fire(el, 'volumechange'), 0);
 }
+const playable = rate => rate === 0 || rate >= 0.0625 && rate <= 16;
+// What `M.state` counts, of the current player.
+const counted = (el, i) => { const s = stateOf(el); return s.player ? M.state(s.player)[i] : 0; };
 const mediaProto = p => {
   reflect(p, [['src', 'src', 'url'], ['autoplay', 'autoplay', 'bool'], ['loop', 'loop', 'bool'], ['controls', 'controls', 'bool'], ['crossOrigin', 'crossorigin', 'cors'], ['preload']]);
   getters(p, {
     paused() { return stateOf(this).paused; },
     ended() { return stateOf(this).ended; },
     seeking() { return stateOf(this).seeking; },
-    currentTime: [function () { return currentTimeOf(stateOf(this)); }, function (v) { setCurrentTime(this, stateOf(this), v); }],
+    currentTime: [function () { return currentTimeOf(stateOf(this)); }, function (v) { setCurrentTime(this, stateOf(this), double(v, setting('currentTime'))); }],
     duration() { return stateOf(this).duration; },
     readyState() { return stateOf(this).readyState; },
     networkState() { return stateOf(this).networkState; },
@@ -4924,25 +5105,26 @@ const mediaProto = p => {
       else removeAttr(nid(this), 'muted');
     }],
     playbackRate: [function () { return stateOf(this).rate; }, function (v) {
-      const s = stateOf(this);
-      const r = Number(v);
+      const s = stateOf(this), r = double(v, setting('playbackRate'));
       if (s.stream) return;
-      if (!isFinite(r) || r <= 0) throw domErr('NotSupportedError', "The provided playback rate (" + v + ") is not in the supported playback range.");
-      s.rate = r;
-      if (s.player) M.rate(s.player, r);
+      if (!playable(r)) throw domErr('NotSupportedError', `${setting('playbackRate')}The provided playback rate (${r}) is not in the supported playback range.`);
+      setRate(this, s, r);
     }],
     defaultPlaybackRate: [function () { return stateOf(this).defaultRate; }, function (v) {
-      const s = stateOf(this);
-      const r = Number(v);
-      if (!isFinite(r) || r <= 0) throw domErr('NotSupportedError', 'The provided playback rate is not in the supported playback range.');
+      const s = stateOf(this), r = double(v, setting('defaultPlaybackRate'));
+      if (r === s.defaultRate || !playable(r)) return;
       s.defaultRate = r;
+      fire(this, 'ratechange');
     }],
     preservesPitch: [function () { return stateOf(this).preservesPitch; }, function (v) { stateOf(this).preservesPitch = !!v; }],
     buffered() { const s = stateOf(this); return ranges(s.player ? M.buffered(s.player) : []); },
     seekable() {
       const s = stateOf(this);
       if (isNaN(s.duration) || s.stream) return ranges([]);
-      return ranges([0, s.duration]);
+      if (s.duration !== Infinity) return ranges([0, s.duration]);
+      const flat = s.player ? M.buffered(s.player) : [], live = s.ms && s.ms[KEY].live;
+      if (live) return ranges([Math.min(live[0], flat[0] ?? live[0]), Math.max(live[1], flat.at(-1) ?? live[1])]);
+      return ranges(s.ms && !flat.length ? [] : [0, s.ms ? flat.at(-1) : Infinity]);
     },
     played() {
       const s = stateOf(this);
@@ -4950,6 +5132,8 @@ const mediaProto = p => {
       return ranges(t > 0 ? [0, t] : []);
     },
     textTracks() { return textTracksOf(this); },
+    webkitAudioDecodedByteCount() { return counted(this, 7); },
+    webkitVideoDecodedByteCount() { return counted(this, 8); },
     disableRemotePlayback: [function () { return !!ownState(this).drp; }, function (v) { ownState(this).drp = !!v; }],
     srcObject: [function () { return stateOf(this).stream; }, function (v) {
       if (v != null) {
@@ -4975,7 +5159,7 @@ const mediaProto = p => {
       if (t === '') return '';
       return M.canPlayType(t);
     },
-    fastSeek(t) { setCurrentTime(this, stateOf(this), t); },
+    fastSeek(t) { setCurrentTime(this, stateOf(this), double(t, "Failed to execute 'fastSeek' on 'HTMLMediaElement': ")); },
     addTextTrack(kind, label = '', language = '') {
       kind = String(kind);
       if (!['subtitles', 'captions', 'descriptions', 'chapters', 'metadata'].includes(kind)) {
@@ -4985,7 +5169,6 @@ const mediaProto = p => {
       const t = new TextTrack(TT, kind, String(label), String(language), '', 'hidden');
       list[KEY].added.push(t);
       tracksOf(list);
-      setTimeout(() => dispatch(list, new TrackEvent('addtrack', { track: t })), 0);
       return t;
     },
   });
@@ -4997,6 +5180,8 @@ const videoInit = p => {
   getters(p, {
     videoWidth() { return stateOf(this).videoWidth; },
     videoHeight() { return stateOf(this).videoHeight; },
+    webkitDecodedFrameCount() { return counted(this, 4); },
+    webkitDroppedFrameCount() { return counted(this, 5); },
   });
   defineProps(p, {
     getVideoPlaybackQuality() {
@@ -5082,6 +5267,7 @@ I.mediaGone = id => {
     discard(states.get(node));
   }
 };
+const otherAttr = I.mediaAttr;
 I.mediaAttr = (id, name) => {
   const own = N.name(id);
   let media = id;
@@ -5091,7 +5277,7 @@ I.mediaAttr = (id, name) => {
     const parent = N.name(media);
     if (parent !== 'video' && parent !== 'audio') return null;
   } else if (own !== 'video' && own !== 'audio') {
-    return null;
+    return otherAttr ? otherAttr(id, name) : null;
   }
   return value => {
     if (own === 'source') {
@@ -5100,7 +5286,8 @@ I.mediaAttr = (id, name) => {
       if (s.networkState === NET_NO_SOURCE || s.networkState === NET_EMPTY) startLoad(wrap(media));
       return;
     }
-    if (name !== 'src') return;
+    // (Without `src` it goes on with what it has.)
+    if (name !== 'src' || value === null) return;
     const el = wrap(id);
     if (el) startLoad(el);
   };
@@ -6164,9 +6351,27 @@ for (const k of ['title', 'artist', 'album', 'artwork']) {
   Object.defineProperty(MediaMetadata.prototype, k, { get() { return this[KEY][k]; }, set(v) { this[KEY][k] = k === 'artwork' ? Object.freeze([...v]) : String(v); }, enumerable: true, configurable: true });
 }
 class MediaSession { constructor() { illegal(); } }
+const SESSION_ACTIONS = ['play', 'pause', 'seekbackward', 'seekforward', 'previoustrack', 'nexttrack', 'skipad', 'stop', 'seekto', 'togglemicrophone', 'togglecamera', 'hangup', 'previousslide', 'nextslide', 'enterpictureinpicture'];
 defineProps(MediaSession.prototype, {
-  setActionHandler(action, handler) { needArgs(arguments.length, 2, 'setActionHandler', 'MediaSession'); },
-  setPositionState() {},
+  // (Lumen shows no media controls outside the page: nothing calls them.)
+  setActionHandler(action, handler) {
+    const what = "Failed to execute 'setActionHandler' on 'MediaSession': ";
+    needArgs(arguments.length, 2, 'setActionHandler', 'MediaSession');
+    if (!SESSION_ACTIONS.includes(String(action))) throw new TypeError(`${what}The provided value '${action}' is not a valid enum value of type MediaSessionAction.`);
+    if (handler != null && typeof handler !== 'function') throw new TypeError(what + "parameter 2 is not of type 'Function'.");
+  },
+  setPositionState(state = undefined) {
+    const no = why => { throw new TypeError("Failed to execute 'setPositionState' on 'MediaSession': " + why); };
+    const o = state ?? {}, has = k => o[k] !== undefined;
+    if (!has('duration')) { if (has('position') || has('playbackRate')) no('The duration must be provided.'); return; }
+    const duration = +o.duration, position = has('position') ? +o.position : 0;
+    if (duration !== duration) no('The provided duration cannot be NaN.');
+    if (duration < 0) no('The provided duration cannot be less than zero.');
+    if (!isFinite(position)) no("Failed to read the 'position' property from 'MediaPositionState': The provided double value is non-finite.");
+    if (position < 0) no('The provided position cannot be less than zero.');
+    if (position > duration) no('The provided position cannot be greater than the duration.');
+    if (has('playbackRate') && +o.playbackRate === 0) no('The provided playbackRate cannot be equal to zero.');
+  },
   setMicrophoneActive() {},
   setCameraActive() {},
 });
@@ -6242,25 +6447,75 @@ const legacyMedia = (got, name, c, ok, err) => {
   I.mstream.getUserMedia(c, 'Navigator').then(s => ok(s), e => err(e));
 };
 class MediaCapabilities { constructor() { illegal(); } }
-const capabilityInfo = cfg => {
-  const parts = [cfg && cfg.video, cfg && cfg.audio].filter(Boolean);
+// `MediaDecodingConfiguration`, its members in Web IDL's order: the kinds
+// it has, with what matters of each.
+const decodingConfig = (args, what) => {
+  if (!args.length) throw new TypeError(what + '1 argument required, but only 0 present.');
+  const cfg = args[0] ?? {}, isDictionary = v => typeof v === 'object' || typeof v === 'function';
+  if (!isDictionary(cfg)) throw new TypeError(what + "The provided value is not of type 'MediaDecodingConfiguration'.");
+  const parts = [];
+  for (const [kind, name] of [['audio', 'AudioConfiguration'], ['video', 'VideoConfiguration']]) {
+    const c = cfg[kind], at = `${what}Failed to read the '${kind}' property from 'MediaConfiguration': `;
+    if (c === undefined) continue;
+    if (c !== null && !isDictionary(c)) throw new TypeError(`${at}The provided value is not of type '${name}'.`);
+    const part = { kind };
+    for (const [k, number] of kind === 'audio' ? [['contentType']] : [['bitrate', 1], ['contentType'], ['framerate', 1], ['hdrMetadataType'], ['height', 1], ['transferFunction'], ['width', 1]]) {
+      const v = c?.[k], from = `${at}Failed to read the '${k}' property from '${name}': `;
+      if (v === undefined) {
+        if (k === 'hdrMetadataType' || k === 'transferFunction') continue;
+        throw new TypeError(from + 'Required member is undefined.');
+      }
+      part[k] = number ? Number(v) : String(v);
+      if (k === 'framerate' && !isFinite(part[k])) throw new TypeError(from + 'The provided double value is non-finite.');
+    }
+    parts.push(part);
+  }
+  const from = "Failed to read the 'type' property from 'MediaDecodingConfiguration': ";
+  if (cfg.type === undefined) throw new TypeError(`${what}${from}Required member is undefined.`);
+  const type = String(cfg.type);
+  if (!['file', 'media-source', 'webrtc'].includes(type)) throw new TypeError(`${what}${from}The provided value '${type}' is not a valid enum value of type MediaDecodingType.`);
+  if (!parts.length) throw new TypeError(what + 'The configuration dictionary has neither |video| nor |audio| specified and needs at least one of them.');
+  for (const p of parts) {
+    const [major, minor] = p.contentType.split(';')[0].trim().toLowerCase().split('/');
+    if (!minor || major !== p.kind && major !== 'application' || p.kind === 'video' && !(p.framerate > 0)) throw new TypeError(`${what}The ${p.kind} configuration dictionary is not valid.`);
+  }
+  return [type, parts];
+};
+const capabilityInfo = ([source, parts]) => {
   I.loadChunk('media');
-  const plays = type => (cfg.type === 'file' ? G.document.createElement('video').canPlayType(type) !== '' : G.MediaSource.isTypeSupported(type));
-  const supported = parts.length > 0 && parts.every(c => !!c.contentType && plays(String(c.contentType)));
-  const powerEfficient = supported && parts.every(c => I.M.powerEfficient(String(c.contentType)));
-  return Promise.resolve({ supported, smooth: supported, powerEfficient, keySystemAccess: null });
+  // Each type names one codec of its kind, with its profile.
+  const names = (kind, type) => {
+    const codecs = /;\s*codecs\s*=\s*"?([^";]*)/i.exec(type);
+    if (!codecs) return kind === 'audio' && /^\s*audio\/(flac|wav|x-wav)\s*(;|$)/i.test(type);
+    return (kind === 'video' ? /^\s*(vp0?8(\.[\d.]+)?|(vp09|av01|hvc1|hev1|avc[13])\.[^,]+)\s*$/ : /^\s*(opus|vorbis|flac|1|mp4a\.[^,]+)\s*$/i).test(codecs[1]);
+  };
+  const received = (kind, type) => {
+    if (typeof G.RTCRtpReceiver !== 'function') return false;
+    const mime = type.split(';')[0].trim().toLowerCase();
+    return G.RTCRtpReceiver.getCapabilities(kind).codecs.some(c => c.mimeType.toLowerCase() === mime);
+  };
+  const plays = p => {
+    // (High dynamic range is not converted to the screen's.)
+    if (p.hdrMetadataType !== undefined || ['pq', 'hlg'].includes(p.transferFunction)) return false;
+    // (Files play in any size, scaled down.)
+    if (source === 'file') return I.M.canPlayType(p.contentType) !== '';
+    return I.M.isTypeSupported(p.kind === 'video' ? `${p.contentType}; width=${p.width}; height=${p.height}; framerate=${p.framerate}` : p.contentType);
+  };
+  const supported = parts.every(p => (source === 'webrtc' ? received(p.kind, p.contentType) : names(p.kind, p.contentType) && plays(p)));
+  const powerEfficient = supported && source !== 'webrtc' && parts.every(p => I.M.powerEfficient(p.contentType));
+  return { powerEfficient, smooth: supported, supported, keySystemAccess: null };
 };
 defineProps(MediaCapabilities.prototype, {
-  decodingInfo(cfg) { return capabilityInfo(cfg); },
+  async decodingInfo(cfg) { return capabilityInfo(decodingConfig(arguments, "Failed to execute 'decodingInfo' on 'MediaCapabilities': ")); },
   async encodingInfo(cfg) {
     const what = "Failed to execute 'encodingInfo' on 'MediaCapabilities': ";
     if (!cfg || cfg.type === undefined) throw new TypeError(what + "Failed to read the 'type' property from 'MediaEncodingConfiguration': Required member is undefined.");
-    if (cfg.type !== 'webrtc') throw new TypeError(what + `The provided value '${cfg.type}' is not a valid enum value of type MediaEncodingType.`);
+    if (cfg.type !== 'webrtc') throw new TypeError(what + `${cfg.type === 'record' ? '' : "Failed to read the 'type' property from 'MediaEncodingConfiguration': "}The provided value '${cfg.type}' is not a valid enum value of type MediaEncodingType.`);
     const types = [cfg.video, cfg.audio].filter(Boolean).map(c => String(c.contentType));
     if (!types.length) throw new TypeError(what + 'The configuration dictionary has neither |video| nor |audio| specified and needs at least one of them.');
     // What a peer connection can send.
     const supported = typeof G.RTCPeerConnection === 'function' && types.every(t => /^(video\/vp8|audio\/(opus|pcmu|pcma))\s*(;|$)/i.test(t));
-    return { supported, smooth: supported, powerEfficient: false };
+    return { powerEfficient: false, smooth: supported, supported };
   },
 });
 class WakeLock { constructor() { illegal(); } }
@@ -7988,22 +8243,14 @@ defineProps(Permissions.prototype, {
 });
 const permissions = Object.create(Permissions.prototype);
 // --- Notifications ----------------------------------------------------------
+// (Those of a service worker registration are its own: see the `swmore` chunk.)
+I.loadChunk('swmore');
 const notes = new Map();
-const absUrl = u => { if (u === undefined || u === null || u === '') return ''; try { return new G.URL(String(u), G.document.baseURI).href; } catch (_) { return ''; } };
 class Notification extends EventTarget {
   constructor(title, options) {
     needArgs(arguments.length, 1, 'Notification');
     super();
-    const o = options == null ? {} : options;
-    const err = m => new TypeError(`Failed to construct 'Notification': ${m}`);
-    if (o.actions !== undefined && [...o.actions].length) throw err('Actions are only supported for persistent notifications shown using ServiceWorkerRegistration.showNotification().');
-    if (o.silent && o.vibrate !== undefined) throw err('Silent notifications must not specify vibration patterns.');
-    if (o.renotify && !o.tag) throw err('Notifications which set the renotify flag must specify a non-empty tag.');
-    const k = this[KEY] = {
-      title: String(title), dir: ['ltr', 'rtl'].includes(o.dir) ? o.dir : 'auto', lang: String(o.lang ?? ''), body: String(o.body ?? ''), tag: String(o.tag ?? ''),
-      icon: absUrl(o.icon), image: absUrl(o.image), badge: absUrl(o.badge), timestamp: o.timestamp === undefined ? Date.now() : Number(o.timestamp),
-      renotify: !!o.renotify, silent: !!o.silent, requireInteraction: !!o.requireInteraction, data: o.data ?? null, id: 0,
-    };
+    const k = this[KEY] = I.noteFields(title, options, "Failed to construct 'Notification': ", false);
     k.id = P.notify(k.title, k.body, k.icon, k.tag, (k.silent ? 1 : 0) | (k.requireInteraction ? 2 : 0));
     if (k.id) notes.set(k.id, this);
     // Without permission the notification fails to show (Chrome: `error`).
@@ -8018,19 +8265,14 @@ class Notification extends EventTarget {
       return r;
     });
   }
-  close() {
-    const k = this[KEY];
-    if (!notes.delete(k.id)) return;
-    P.closeNotification(k.id);
-    G.setTimeout(() => dispatch(this, new Event('close')), 0);
-  }
 }
-getters(Notification.prototype, {
-  title() { return this[KEY].title; }, dir() { return this[KEY].dir; }, lang() { return this[KEY].lang; }, body() { return this[KEY].body; }, tag() { return this[KEY].tag; },
-  icon() { return this[KEY].icon; }, image() { return this[KEY].image; }, badge() { return this[KEY].badge; }, vibrate() { return Object.freeze([]); }, timestamp() { return this[KEY].timestamp; },
-  renotify() { return this[KEY].renotify; }, silent() { return this[KEY].silent; }, requireInteraction() { return this[KEY].requireInteraction; }, data() { return this[KEY].data; }, actions() { return Object.freeze([]); },
+I.Notification = Notification;
+I.noteMembers(Notification, n => {
+  const id = n[KEY].id;
+  if (!notes.delete(id)) return;
+  P.closeNotification(id);
+  G.setTimeout(() => dispatch(n, new Event('close')), 0);
 });
-onProps(Notification, ['click', 'close', 'error', 'show']);
 I.notificationEvent = (id, click) => {
   const n = notes.get(id);
   if (!n) return;
@@ -13357,6 +13599,35 @@ const BIQUAD_TYPES = { lowpass: 0, highpass: 1, bandpass: 2, lowshelf: 3, highsh
 const handlers = (C, ...types) => {
   for (const t of types) Object.defineProperty(C.prototype, 'on' + t, { get() { return getHandler(this, t); }, set(f) { setHandler(this, t, f); }, configurable: true });
 };
+// Constructors and factories set the start of the messages of what they call,
+// and the dictionary they read.
+let within = '', dict = '';
+const at = prefix => within || prefix;
+const during = (prefix, f) => {
+  const before = [within, dict];
+  if (!within) within = prefix;
+  try { return f(); } finally { [within, dict] = before; }
+};
+const make = (method, f) => during(`Failed to execute '${method}' on 'BaseAudioContext': `, f);
+const need = (n, args, what) => { if (args.length < n) throw new TypeError(`${what}${n} argument${n > 1 ? 's' : ''} required, but only ${args.length} present.`); };
+const member = (name, message) => new TypeError(`${within}Failed to read the '${name}' property from '${dict}': ${message}`);
+const options = (o, name) => {
+  dict = name;
+  if (o !== undefined && o !== null && typeof o !== 'object' && typeof o !== 'function') throw new TypeError(`${within}The provided value is not of type '${name}'.`);
+  return o ?? {};
+};
+const required = (o, name) => { const v = o[name]; if (v === undefined) throw member(name, 'Required member is undefined.'); return v; };
+const choice = (o, name, def, known, type) => {
+  if (o[name] === undefined) return def;
+  const v = String(o[name]);
+  if (!known.includes(v)) throw member(name, `The provided value '${v}' is not a valid enum value of type ${type}.`);
+  return v;
+};
+const number = (v, what, type = 'double') => {
+  v = +v;
+  if (!isFinite(v)) throw new TypeError(`${what}The provided ${type} value is non-finite.`);
+  return v;
+};
 const engineOf = ctx => { const k = ctx[KEY]; return LIVE && k && k.engine ? k.engine : 0; };
 const stateOf = ctx => {
   const k = ctx[KEY];
@@ -13463,7 +13734,7 @@ defineProps(AudioParam.prototype, {
   },
   exponentialRampToValueAtTime(v, t) {
     v = finite(v, 'exponentialRampToValueAtTime');
-    if (v === 0) throw new RangeError("Failed to execute 'exponentialRampToValueAtTime' on 'AudioParam': The float target value provided (0) should not be in the range (-1.40130e-45, 1.40130e-45).");
+    if (v === 0) throw new RangeError("Failed to execute 'exponentialRampToValueAtTime' on 'AudioParam': The float target value provided (0) should not be in the range (-1.4013e-45, 1.4013e-45).");
     t = eventTime(t, 'exponentialRampToValueAtTime'); claim(this, 'exponentialRampToValueAtTime', t);
     return schedule(this, 2, t, v);
   },
@@ -13500,10 +13771,14 @@ defineProps(AudioParam.prototype, {
   },
 });
 // A node's parameter `idx` with its default and the value given in the
-// node's options; `fixed` names parameters whose automation rate is fixed.
-const param = (ctx, node, idx, def, given, min, max, rate, fixed) => {
+// node's options `o`; `fixed` names parameters whose automation rate is fixed.
+const param = (ctx, node, idx, def, o, name, min, max, rate, fixed) => {
   const p = new AudioParam(PARAM, ctx, node, idx, Math.fround(def), min, max, rate, fixed), k = p[KEY];
-  if (given !== undefined) k.value = Math.min(k.max, Math.max(k.min, Math.fround(finite(given, 'AudioParam'))));
+  if (o[name] !== undefined) {
+    const v = +o[name];
+    if (!isFinite(v)) throw member(name, 'The provided float value is non-finite.');
+    k.value = Math.min(k.max, Math.max(k.min, Math.fround(v)));
+  }
   return p;
 };
 const MAX_DETUNE = 153600;
@@ -13511,7 +13786,7 @@ const MAX_DETUNE = 153600;
 // Graph nodes
 // ---------------------------------------------------------------------------
 const MODES = { max: 0, 'clamped-max': 1, explicit: 2 };
-const channelErr = (prop, msg, type = 'NotSupportedError') => domErr(type, `Failed to set the '${prop}' property on 'AudioNode': ${msg}`);
+const channelErr = (prop, msg, type = 'NotSupportedError') => domErr(type, at(`Failed to set the '${prop}' property on 'AudioNode': `) + msg);
 // Channel settings some nodes restrict: up to two channels without `max`
 // (`name`), or nothing to change at all (`fixed`, with the error type).
 const CHANNEL_RULES = new Map([
@@ -13526,7 +13801,6 @@ class AudioNode extends EventTarget {
   constructor(token, ctx, ins = 1, outs = 1) {
     if (token !== NODE) illegal();
     super();
-    if (!(ctx instanceof BaseAudioContext)) throw new TypeError("Failed to construct 'AudioNode': parameter 1 is not of type 'BaseAudioContext'.");
     const ref = nodeRef(ctx);
     this[KEY] = { ctx, ins, outs, ref, nid: ref.nid, kind: -1, channelCount: 2, mode: 'max', interp: 'speakers', wires: [], plist: [], after: [] };
   }
@@ -13627,16 +13901,22 @@ const register = (node, kindCode) => {
 const channelOptions = (node, o) => {
   for (const n of ['channelCount', 'channelCountMode', 'channelInterpretation']) if (o[n] !== undefined) node[n] = o[n];
 };
-function defNode(name, kindCode, ins, outs, init, Base = AudioNode) {
+// (`requires`: arguments the constructor needs.)
+function defNode(name, kindCode, ins, outs, init, Base = AudioNode, requires = 1) {
   const C = class extends Base {
     constructor(ctx, opts) {
+      const what = at(`Failed to construct '${name}': `);
+      if (!within) need(requires, arguments, what);
+      if (!(ctx instanceof BaseAudioContext)) throw new TypeError(what + "parameter 1 is not of type 'BaseAudioContext'.");
       super(NODE, ctx, ins, outs);
-      const k = this[KEY], o = opts || {};
-      k.kind = kindCode;
-      if (CHANNEL_RULES.has(kindCode)) k.mode = CHANNEL_RULES.get(kindCode).fixed ? 'explicit' : 'clamped-max';
-      init.call(this, k, o, ctx, opts !== undefined);
-      register(this, kindCode);
-      channelOptions(this, o);
+      during(what, () => {
+        const k = this[KEY], o = options(opts, name.replace(/Node$/, 'Options'));
+        k.kind = kindCode;
+        if (CHANNEL_RULES.has(kindCode)) k.mode = CHANNEL_RULES.get(kindCode).fixed ? 'explicit' : 'clamped-max';
+        init.call(this, k, o, ctx);
+        register(this, kindCode);
+        channelOptions(this, o);
+      });
     }
   };
   Object.defineProperty(C, 'name', { value: name });
@@ -13681,8 +13961,9 @@ class AudioScheduledSourceNode extends AudioNode {
   stop(when = 0) {
     const k = this[KEY];
     if (!k.started) throw domErr('InvalidStateError', "Failed to execute 'stop' on 'AudioScheduledSourceNode': cannot call stop without calling start first.");
-    if (+when < 0) throw new RangeError("Failed to execute 'stop' on 'AudioScheduledSourceNode': The stop time provided (" + when + ') is less than the minimum bound (0).');
-    k.stopAt = +when || 0;
+    when = number(when, "Failed to execute 'stop' on 'AudioScheduledSourceNode': ");
+    if (when < 0) throw new RangeError("Failed to execute 'stop' on 'AudioScheduledSourceNode': The stop time provided (" + when + ') is less than the minimum bound (0).');
+    k.stopAt = when;
     const e = engineOf(k.ctx);
     if (e) A.stop(e, k.nid, k.stopAt);
     if (k.ctx[KEY].sources.has(k.nid)) expectEnd(this, Math.min(k.naturalEnd, k.stopAt));
@@ -13691,23 +13972,25 @@ class AudioScheduledSourceNode extends AudioNode {
 function startSource(node, when, offset, duration) {
   const k = node[KEY];
   if (k.started) throw domErr('InvalidStateError', "Failed to execute 'start' on 'AudioScheduledSourceNode': cannot call start more than once.");
-  if (+when < 0) throw new RangeError("Failed to execute 'start' on 'AudioScheduledSourceNode': The start time provided (" + when + ') is less than the minimum bound (0).');
+  when = number(when, `Failed to execute 'start' on '${k.kind === K_BUFFER ? 'AudioBufferSourceNode' : 'AudioScheduledSourceNode'}': `);
+  if (when < 0) throw new RangeError("Failed to execute 'start' on 'AudioScheduledSourceNode': The start time provided (" + when + ') is less than the minimum bound (0).');
   k.started = true;
-  k.startAt = Math.max(+when || 0, k.ctx.currentTime);
+  k.startAt = Math.max(when, k.ctx.currentTime);
   const e = engineOf(k.ctx);
-  if (e) A.start(e, k.nid, k.startAt, +offset || 0, duration === undefined ? null : +duration);
+  if (e) A.start(e, k.nid, k.startAt, offset, duration === undefined ? null : duration);
   k.ctx[KEY].sources.set(k.nid, node);
-  k.naturalEnd = k.startAt + (k.kind === K_BUFFER ? naturalLength(k, +offset || 0, duration === undefined ? Infinity : +duration) : Infinity);
+  k.naturalEnd = k.startAt + (k.kind === K_BUFFER ? naturalLength(k, offset, duration === undefined ? Infinity : duration) : Infinity);
   expectEnd(node, k.naturalEnd);
 }
 handlers(AudioScheduledSourceNode, 'ended');
-const GainNode = defNode('GainNode', K_GAIN, 1, 1, function (k, o, ctx) { k.gain = param(ctx, k.nid, 0, 1, o.gain); k.plist.push(k.gain); });
+const GainNode = defNode('GainNode', K_GAIN, 1, 1, function (k, o, ctx) { k.gain = param(ctx, k.nid, 0, 1, o, 'gain'); k.plist.push(k.gain); });
 paramProps(GainNode, ['gain']);
 const OscillatorNode = defNode('OscillatorNode', K_OSC, 0, 1, function (k, o, ctx) {
   const nyquist = ctx.sampleRate / 2;
-  k.frequency = param(ctx, k.nid, 0, 440, o.frequency, -nyquist, nyquist); k.detune = param(ctx, k.nid, 1, 0, o.detune, -MAX_DETUNE, MAX_DETUNE);
+  k.frequency = param(ctx, k.nid, 0, 440, o, 'frequency', -nyquist, nyquist); k.detune = param(ctx, k.nid, 1, 0, o, 'detune', -MAX_DETUNE, MAX_DETUNE);
   k.plist.push(k.frequency, k.detune);
-  k.type = o.type && OSC_TYPES[o.type] !== undefined ? o.type : 'sine';
+  k.type = choice(o, 'type', 'sine', [...Object.keys(OSC_TYPES), 'custom'], 'OscillatorType');
+  if (k.type === 'custom' && !o.periodicWave) throw domErr('InvalidStateError', within + 'A PeriodicWave must be specified if the type is set to "custom"');
   k.after.push((e, nid) => {
     if (o.periodicWave) this.setPeriodicWave(o.periodicWave);
     else if (k.type !== 'sine') A.setOption(e, nid, 0, OSC_TYPES[k.type]);
@@ -13736,8 +14019,8 @@ const naturalLength = (k, offset, duration) => {
 };
 const AudioBufferSourceNode = defNode('AudioBufferSourceNode', K_BUFFER, 0, 1, function (k, o, ctx) {
   k.buffer = o.buffer ?? null;
-  k.playbackRate = param(ctx, k.nid, 0, 1, o.playbackRate, undefined, undefined, 'k-rate', 'AudioBufferSource.playbackRate');
-  k.detune = param(ctx, k.nid, 1, 0, o.detune, undefined, undefined, 'k-rate', 'AudioBufferSource.detune');
+  k.playbackRate = param(ctx, k.nid, 0, 1, o, 'playbackRate', undefined, undefined, 'k-rate', 'AudioBufferSource.playbackRate');
+  k.detune = param(ctx, k.nid, 1, 0, o, 'detune', undefined, undefined, 'k-rate', 'AudioBufferSource.detune');
   k.plist.push(k.playbackRate, k.detune);
   k.loop = !!o.loop; k.loopStart = +o.loopStart || 0; k.loopEnd = +o.loopEnd || 0;
   k.after.push((e, nid) => {
@@ -13749,8 +14032,11 @@ const AudioBufferSourceNode = defNode('AudioBufferSourceNode', K_BUFFER, 0, 1, f
 paramProps(AudioBufferSourceNode, ['playbackRate', 'detune']);
 AudioBufferSourceNode.prototype.start = function (when = 0, offset = 0, duration) {
   const k = this[KEY];
-  offset = +offset || 0;
-  if (offset < 0) throw new RangeError("Failed to execute 'start' on 'AudioBufferSourceNode': The offset provided (" + offset + ') is less than the minimum bound (0).');
+  const what = "Failed to execute 'start' on 'AudioBufferSourceNode': ";
+  offset = number(offset, what);
+  if (duration !== undefined) duration = number(duration, what);
+  if (offset < 0) throw new RangeError(`${what}The offset provided (${offset}) is less than the minimum bound (0).`);
+  if (duration < 0) throw new RangeError(`${what}The duration provided (${duration}) is less than the minimum bound (0).`);
   if (k.buffer) uploadBuffer(k.ctx, k.nid, k.buffer);
   startSource(this, when, offset, duration);
 };
@@ -13781,17 +14067,28 @@ Object.defineProperty(AudioBufferSourceNode.prototype, 'loopEnd', {
   set(v) { v = +v; this[KEY].loopEnd = v; nodeOption(this, 2, v); },
   configurable: true,
 });
-const ConstantSourceNode = defNode('ConstantSourceNode', K_CONST, 0, 1, function (k, o, ctx) { k.offset = param(ctx, k.nid, 0, 1, o.offset); k.plist.push(k.offset); }, AudioScheduledSourceNode);
+const ConstantSourceNode = defNode('ConstantSourceNode', K_CONST, 0, 1, function (k, o, ctx) { k.offset = param(ctx, k.nid, 0, 1, o, 'offset'); k.plist.push(k.offset); }, AudioScheduledSourceNode);
 paramProps(ConstantSourceNode, ['offset']);
 const AnalyserNode = defNode('AnalyserNode', K_ANALYSER, 1, 1, function (k, o) {
-  k.fftSize = 2048;
-  if (o.fftSize !== undefined) k.fftSize = validFft(o.fftSize);
-  k.minDecibels = o.minDecibels ?? -100; k.maxDecibels = o.maxDecibels ?? -30; k.smoothingTimeConstant = o.smoothingTimeConstant ?? 0.8;
+  k.fftSize = validFft(o.fftSize ?? 2048);
+  for (const [n, d] of [['minDecibels', -100], ['maxDecibels', -30], ['smoothingTimeConstant', 0.8]]) {
+    k[n] = +(o[n] ?? d);
+    if (!isFinite(k[n])) throw member(n, 'The provided double value is non-finite.');
+  }
+  if (k.minDecibels >= k.maxDecibels) throw domErr('IndexSizeError', `${within}maxDecibels (${k.maxDecibels}) must be greater than or equal to minDecibels (${k.minDecibels}).`);
+  validSmoothing(k.smoothingTimeConstant);
 });
 const validFft = v => {
   v = v >>> 0;
-  if (v < 32 || v > 32768 || (v & (v - 1))) throw domErr('IndexSizeError', `Failed to set the 'fftSize' property on 'AnalyserNode': The value provided (${v}) is not a power of two between 32 and 32768.`);
+  if (v < 32 || v > 32768 || (v & (v - 1))) throw domErr('IndexSizeError', at(setting('fftSize')) + `The FFT size provided (${v}) is outside the range [32, 32768].`);
   return v;
+};
+const setting = name => `Failed to set the '${name}' property on 'AnalyserNode': `;
+const validSmoothing = v => {
+  if (v < 0 || v > 1) throw domErr('IndexSizeError', at(setting('smoothingTimeConstant')) + `The smoothing value provided (${v}) is outside the range [0, 1].`);
+};
+const notBeyond = (name, v, bound, over, side, than) => {
+  if (over || v === bound) throw domErr('IndexSizeError', `${setting(name)}The ${name} provided (${v}) is ${than} than ${over ? '' : 'or equal to '}the ${side} bound (${bound}).`);
 };
 Object.defineProperty(AnalyserNode.prototype, 'fftSize', {
   get() { return this[KEY].fftSize; },
@@ -13800,17 +14097,17 @@ Object.defineProperty(AnalyserNode.prototype, 'fftSize', {
 });
 Object.defineProperty(AnalyserNode.prototype, 'minDecibels', {
   get() { return this[KEY].minDecibels; },
-  set(v) { this[KEY].minDecibels = +v; },
+  set(v) { const k = this[KEY]; v = number(v, setting('minDecibels')); notBeyond('minDecibels', v, k.maxDecibels, v > k.maxDecibels, 'maximum', 'greater'); k.minDecibels = v; },
   configurable: true,
 });
 Object.defineProperty(AnalyserNode.prototype, 'maxDecibels', {
   get() { return this[KEY].maxDecibels; },
-  set(v) { this[KEY].maxDecibels = +v; },
+  set(v) { const k = this[KEY]; v = number(v, setting('maxDecibels')); notBeyond('maxDecibels', v, k.minDecibels, v < k.minDecibels, 'minimum', 'less'); k.maxDecibels = v; },
   configurable: true,
 });
 Object.defineProperty(AnalyserNode.prototype, 'smoothingTimeConstant', {
   get() { return this[KEY].smoothingTimeConstant; },
-  set(v) { this[KEY].smoothingTimeConstant = Math.min(1, Math.max(0, +v)); },
+  set(v) { v = number(v, setting('smoothingTimeConstant')); validSmoothing(v); this[KEY].smoothingTimeConstant = v; },
   configurable: true,
 });
 Object.defineProperty(AnalyserNode.prototype, 'frequencyBinCount', { get() { return this[KEY].fftSize / 2; }, configurable: true });
@@ -13835,9 +14132,9 @@ defineProps(AnalyserNode.prototype, {
   getByteTimeDomainData(a) { copyAnalyser(this, 0, a, 128); },
 });
 const BiquadFilterNode = defNode('BiquadFilterNode', K_BIQUAD, 1, 1, function (k, o, ctx) {
-  k.type = o.type && BIQUAD_TYPES[o.type] !== undefined ? o.type : 'lowpass';
-  k.frequency = param(ctx, k.nid, 0, 350, o.frequency, 0, ctx.sampleRate / 2); k.detune = param(ctx, k.nid, 1, 0, o.detune, -MAX_DETUNE, MAX_DETUNE);
-  k.Q = param(ctx, k.nid, 2, 1, o.Q); k.gain = param(ctx, k.nid, 3, 0, o.gain, undefined, 1541.273681640625);
+  k.type = choice(o, 'type', 'lowpass', Object.keys(BIQUAD_TYPES), 'BiquadFilterType');
+  k.frequency = param(ctx, k.nid, 0, 350, o, 'frequency', 0, ctx.sampleRate / 2); k.detune = param(ctx, k.nid, 1, 0, o, 'detune', -MAX_DETUNE, MAX_DETUNE);
+  k.Q = param(ctx, k.nid, 2, 1, o, 'Q'); k.gain = param(ctx, k.nid, 3, 0, o, 'gain', undefined, 1541.273681640625);
   k.plist.push(k.frequency, k.detune, k.Q, k.gain);
   k.after.push((e, nid) => A.setOption(e, nid, 0, BIQUAD_TYPES[k.type]));
 });
@@ -13859,42 +14156,41 @@ BiquadFilterNode.prototype.getFrequencyResponse = function (f, mag, phase) {
   frequencyResponse(f, mag, phase, 'BiquadFilterNode', () => A.biquadResponse(BIQUAD_TYPES[k.type], [k.frequency.value, k.detune.value, k.Q.value, k.gain.value], k.ctx.sampleRate, f));
 };
 const IIRFilterNode = defNode('IIRFilterNode', K_IIR, 1, 1, function (k, o, ctx) {
-  const what = "Failed to construct 'IIRFilterNode': ";
-  if (!o.feedforward || !o.feedback) throw new TypeError(what + 'feedforward and feedback are required.');
-  k.feedforward = Float64Array.from(o.feedforward);
-  k.feedback = Float64Array.from(o.feedback);
-  for (const [a, n] of [[k.feedback, 'feedback'], [k.feedforward, 'feedforward']]) if (!a.length || a.length > 20) throw domErr('NotSupportedError', what + `The number of ${n} coefficients provided (${a.length}) is outside the range [1, 20].`);
+  const what = within;
+  k.feedback = Float64Array.from(required(o, 'feedback'));
+  k.feedforward = Float64Array.from(required(o, 'feedforward'));
+  for (const [a, n] of [[k.feedforward, 'feedforward'], [k.feedback, 'feedback']]) if (!a.length || a.length > 20) throw domErr('NotSupportedError', what + `The number of ${n} coefficients provided (${a.length}) is outside the range [1, 20].`);
   if (k.feedback[0] === 0) throw domErr('InvalidStateError', what + 'First feedback coefficient cannot be zero.');
   if (k.feedforward.every(c => c === 0)) throw domErr('InvalidStateError', what + 'At least one feedforward coefficient must be non-zero.');
   k.after.push((e, nid) => A.setIIR(e, nid, k.feedforward, k.feedback));
-});
+}, AudioNode, 2);
 IIRFilterNode.prototype.getFrequencyResponse = function (f, mag, phase) {
   const k = this[KEY];
   frequencyResponse(f, mag, phase, 'IIRFilterNode', () => A.iirResponse(k.feedforward, k.feedback, k.ctx.sampleRate, f));
 };
 const DelayNode = defNode('DelayNode', K_DELAY, 1, 1, function (k, o, ctx) {
   k.maxDelayTime = +(o.maxDelayTime ?? 1);
-  if (!(k.maxDelayTime > 0 && k.maxDelayTime < 180)) throw domErr('NotSupportedError', `Failed to construct 'DelayNode': The max delay time provided (${k.maxDelayTime}) is outside the range (0, 180).`);
-  k.delayTime = param(ctx, k.nid, 0, 0, o.delayTime, 0, k.maxDelayTime);
+  if (!(k.maxDelayTime > 0 && k.maxDelayTime < 180)) throw domErr('NotSupportedError', `${within}The max delay time provided (${k.maxDelayTime}) is outside the range (0, 180).`);
+  k.delayTime = param(ctx, k.nid, 0, 0, o, 'delayTime', 0, k.maxDelayTime);
   k.plist.push(k.delayTime);
   k.after.push((e, nid) => A.setOption(e, nid, 0, k.maxDelayTime));
 });
 paramProps(DelayNode, ['delayTime']);
 const DynamicsCompressorNode = defNode('DynamicsCompressorNode', K_COMPRESSOR, 1, 1, function (k, o, ctx) {
   [['threshold', -24, -100, 0], ['knee', 30, 0, 40], ['ratio', 12, 1, 20], ['attack', 0.003, 0, 1], ['release', 0.25, 0, 1]].forEach(([n, d, min, max], idx) => {
-    k[n] = param(ctx, k.nid, idx, d, o[n], min, max, 'k-rate', 'DynamicsCompressor.' + n);
+    k[n] = param(ctx, k.nid, idx, d, o, n, min, max, 'k-rate', 'DynamicsCompressor.' + n);
     k.plist.push(k[n]);
   });
 });
 paramProps(DynamicsCompressorNode, ['threshold', 'knee', 'ratio', 'attack', 'release']);
 Object.defineProperty(DynamicsCompressorNode.prototype, 'reduction', { get() { const k = this[KEY], e = engineOf(k.ctx); return e ? A.reduction(e, k.nid) : 0; }, configurable: true, enumerable: true });
 const StereoPannerNode = defNode('StereoPannerNode', K_PANNER, 1, 1, function (k, o, ctx) {
-  k.pan = param(ctx, k.nid, 0, 0, o.pan, -1, 1); k.plist.push(k.pan);
+  k.pan = param(ctx, k.nid, 0, 0, o, 'pan', -1, 1); k.plist.push(k.pan);
 });
 paramProps(StereoPannerNode, ['pan']);
 const PannerNode = defNode('PannerNode', K_PANNER3D, 1, 1, function (k, o, ctx) {
   for (const [n, d, idx] of [['positionX', 0, 0], ['positionY', 0, 1], ['positionZ', 0, 2], ['orientationX', 1, 3], ['orientationY', 0, 4], ['orientationZ', 0, 5]]) {
-    k[n] = param(ctx, k.nid, idx, d, o[n]);
+    k[n] = param(ctx, k.nid, idx, d, o, n);
     k.plist.push(k[n]);
   }
   k.panningModel = 'equalpower'; k.distanceModel = 'inverse';
@@ -13905,11 +14201,11 @@ paramProps(PannerNode, ['positionX', 'positionY', 'positionZ', 'orientationX', '
 const DISTANCE_MODELS = { linear: 0, inverse: 1, exponential: 2 };
 // Name, option index, default and the check a new value must pass.
 const PANNER_NUMBERS = [
-  ['refDistance', 1, 1, v => v < 0 && new RangeError(`Failed to set the 'refDistance' property on 'PannerNode': The refDistance provided (${v}) is less than the minimum bound (0).`)],
-  ['maxDistance', 2, 10000, v => v <= 0 && new RangeError(`Failed to set the 'maxDistance' property on 'PannerNode': The maxDistance provided (${v}) is less than or equal to the minimum bound (0).`)],
-  ['rolloffFactor', 3, 1, v => v < 0 && new RangeError(`Failed to set the 'rolloffFactor' property on 'PannerNode': The rolloffFactor provided (${v}) is less than the minimum bound (0).`)],
+  ['refDistance', 1, 1, v => v < 0 && new RangeError(`${at("Failed to set the 'refDistance' property on 'PannerNode': ")}The refDistance provided (${v}) is less than the minimum bound (0).`)],
+  ['maxDistance', 2, 10000, v => v <= 0 && new RangeError(`${at("Failed to set the 'maxDistance' property on 'PannerNode': ")}The maxDistance provided (${v}) is less than or equal to the minimum bound (0).`)],
+  ['rolloffFactor', 3, 1, v => v < 0 && new RangeError(`${at("Failed to set the 'rolloffFactor' property on 'PannerNode': ")}The rolloffFactor provided (${v}) is less than the minimum bound (0).`)],
   ['coneInnerAngle', 4, 360], ['coneOuterAngle', 5, 360],
-  ['coneOuterGain', 6, 0, v => (v < 0 || v > 1) && domErr('InvalidStateError', `Failed to set the 'coneOuterGain' property on 'PannerNode': The coneOuterGain provided (${v}) is outside the range [0, 1].`)],
+  ['coneOuterGain', 6, 0, v => (v < 0 || v > 1) && domErr('InvalidStateError', `${at("Failed to set the 'coneOuterGain' property on 'PannerNode': ")}The coneOuterGain provided (${v}) is outside the range [0, 1].`)],
 ];
 for (const [n, option, , check] of PANNER_NUMBERS) Object.defineProperty(PannerNode.prototype, n, {
   get() { return this[KEY][n]; },
@@ -13945,7 +14241,7 @@ const ConvolverNode = defNode('ConvolverNode', K_CONVOLVER, 1, 1, function (k, o
   });
 });
 const convolverBuffer = (ctx, b) => {
-  const what = "Failed to set the 'buffer' property on 'ConvolverNode': ";
+  const what = at("Failed to set the 'buffer' property on 'ConvolverNode': ");
   if (b.sampleRate !== ctx.sampleRate) throw domErr('NotSupportedError', what + `The buffer sample rate of ${b.sampleRate} does not match the context rate of ${ctx.sampleRate} Hz.`);
   if (![1, 2, 4].includes(b.numberOfChannels)) throw domErr('NotSupportedError', what + `The buffer must have 1, 2, or 4 channels, not ${b.numberOfChannels}`);
 };
@@ -13967,18 +14263,21 @@ Object.defineProperty(ConvolverNode.prototype, 'normalize', {
   configurable: true,
 });
 const WaveShaperNode = defNode('WaveShaperNode', K_SHAPER, 1, 1, function (k, o) {
-  k.curve = null; k.oversample = 'none';
+  k.curve = null;
+  k.oversample = 'none';
+  const oversample = choice(o, 'oversample', 'none', ['none', '2x', '4x'], 'OverSampleType');
+  if (o.curve != null) this.curve = Float32Array.from(o.curve);
   k.after.push(() => {
-    if (o.curve) this.curve = Float32Array.from(o.curve);
-    if (o.oversample !== undefined) this.oversample = o.oversample;
+    if (k.curve) this.curve = k.curve;
+    this.oversample = oversample;
   });
 });
 Object.defineProperty(WaveShaperNode.prototype, 'curve', {
   get() { return this[KEY].curve; },
   set(v) {
     const k = this[KEY];
-    if (v !== null && v !== undefined && !(v instanceof Float32Array)) throw new TypeError("Failed to set the 'curve' property on 'WaveShaperNode': The provided value is not of type 'Float32Array'.");
-    if (v && v.length < 2) throw domErr('InvalidAccessError', `Failed to set the 'curve' property on 'WaveShaperNode': The curve length provided (${v.length}) is less than the minimum bound (2).`);
+    if (v !== null && v !== undefined && !(v instanceof Float32Array)) throw new TypeError("Failed to set the 'curve' property on 'WaveShaperNode': Failed to convert value to 'Float32Array'.");
+    if (v && v.length < 2) throw domErr('InvalidAccessError', `${at("Failed to set the 'curve' property on 'WaveShaperNode': ")}The curve length provided (${v.length}) is less than the minimum bound (2).`);
     k.curve = v ? Float32Array.from(v) : null;
     const e = engineOf(k.ctx);
     if (e) A.setCurve(e, k.nid, k.curve);
@@ -13990,21 +14289,22 @@ Object.defineProperty(WaveShaperNode.prototype, 'oversample', {
   set(v) { v = String(v); if (['none', '2x', '4x'].includes(v)) { this[KEY].oversample = v; nodeOption(this, 0, { none: 0, '2x': 1, '4x': 2 }[v]); } },
   configurable: true,
 });
-const portCount = (v, name, what) => {
+const portCount = (v, what) => {
   v = (v ?? 6) >>> 0;
-  if (v < 1 || v > 32) throw domErr('IndexSizeError', `Failed to construct '${name}': The number of ${what} provided (${v}) is outside the range [1, 32].`);
+  if (v < 1 || v > 32) throw domErr('IndexSizeError', `${within}The number of ${what} provided (${v}) is outside the range [1, 32].`);
   return v;
 };
 const ChannelSplitterNode = defNode('ChannelSplitterNode', K_SPLIT, 1, 6, function (k, o) {
-  k.outs = k.channelCount = portCount(o.numberOfOutputs, 'ChannelSplitterNode', 'outputs'); k.interp = 'discrete';
+  k.outs = k.channelCount = portCount(o.numberOfOutputs, 'outputs'); k.interp = 'discrete';
 });
 const ChannelMergerNode = defNode('ChannelMergerNode', K_MERGE, 6, 1, function (k, o) {
-  k.ins = portCount(o.numberOfInputs, 'ChannelMergerNode', 'inputs'); k.channelCount = 1;
+  k.ins = portCount(o.numberOfInputs, 'inputs'); k.channelCount = 1;
 });
 const MediaElementAudioSourceNode = defNode('MediaElementAudioSourceNode', K_MEDIA, 0, 1, function (k, o) {
-  k.mediaElement = o.mediaElement ?? null;
+  k.mediaElement = required(o, 'mediaElement');
+  if (!(k.mediaElement instanceof G.HTMLMediaElement)) throw member('mediaElement', "Failed to convert value to 'HTMLMediaElement'.");
   k.tapRetries = 0;
-});
+}, AudioNode, 2);
 paramProps(MediaElementAudioSourceNode, ['mediaElement']);
 // Sources play as long as their context does, not only while script holds
 // them.
@@ -14015,11 +14315,8 @@ const checkStream = (what, s) => {
   if (!s.getAudioTracks().length) throw domErr('InvalidStateError', what + 'MediaStream has no audio track');
   return true;
 };
-const MediaStreamAudioSourceNode = defNode('MediaStreamAudioSourceNode', K_STREAM_SRC, 0, 1, function (k, o, ctx, given) {
-  const what = "Failed to construct 'MediaStreamAudioSourceNode': ";
-  if (!given) throw new TypeError(what + '2 arguments required, but only 1 present.');
-  if (o.mediaStream === undefined) throw new TypeError(what + "Failed to read the 'mediaStream' property from 'MediaStreamAudioSourceOptions': Required member is undefined.");
-  if (!checkStream(what, o.mediaStream)) throw new TypeError(what + "Failed to read the 'mediaStream' property from 'MediaStreamAudioSourceOptions': Failed to convert value to 'MediaStream'.");
+const MediaStreamAudioSourceNode = defNode('MediaStreamAudioSourceNode', K_STREAM_SRC, 0, 1, function (k, o, ctx) {
+  if (!checkStream(within, required(o, 'mediaStream'))) throw member('mediaStream', "Failed to convert value to 'MediaStream'.");
   k.mediaStream = o.mediaStream;
   const track = o.mediaStream.getAudioTracks().reduce((a, b) => b.id < a.id ? b : a);
   k.after.push((e, id) => {
@@ -14029,7 +14326,7 @@ const MediaStreamAudioSourceNode = defNode('MediaStreamAudioSourceNode', K_STREA
     for (const [n, t] of live) if (t.readyState === 'ended') live.delete(n);
     live.set(this, track);
   });
-});
+}, AudioNode, 2);
 paramProps(MediaStreamAudioSourceNode, ['mediaStream']);
 const MediaStreamAudioDestinationNode = defNode('MediaStreamAudioDestinationNode', K_STREAM_DST, 1, 0, function (k) {
   I.loadChunk('mstream');
@@ -14150,7 +14447,7 @@ class AudioWorkletNode extends AudioNode {
     const params = new Map();
     const data = o.parameterData || {};
     (descs || []).forEach((d, idx) => {
-      params.set(d.name, param(ctx, k.nid, idx, d.defaultValue, data[d.name], d.minValue, d.maxValue, d.automationRate));
+      params.set(d.name, param(ctx, k.nid, idx, d.defaultValue, data, d.name, d.minValue, d.maxValue, d.automationRate));
     });
     k.parameters = Object.create(AudioParamMap.prototype);
     k.parameters[KEY] = params;
@@ -14180,13 +14477,17 @@ class AudioDestinationNode extends AudioNode {
 const LISTENER = 0x7fffff;
 class AudioListener {
   constructor() { illegal(); }
-  setPosition(x, y, z) { this.positionX.value = x; this.positionY.value = y; this.positionZ.value = z; }
-  setOrientation(x, y, z, ux, uy, uz) { this.forwardX.value = x; this.forwardY.value = y; this.forwardZ.value = z; this.upX.value = ux; this.upY.value = uy; this.upZ.value = uz; }
+  setPosition(x, y, z) { const k = this[KEY]; k.positionX.value = x; k.positionY.value = y; k.positionZ.value = z; }
+  setOrientation(x, y, z, ux, uy, uz) { const k = this[KEY]; k.forwardX.value = x; k.forwardY.value = y; k.forwardZ.value = z; k.upX.value = ux; k.upY.value = uy; k.upZ.value = uz; }
 }
+// (By their index in the engine.)
+const LISTENER_PARAMS = [['positionX', 0], ['positionY', 0], ['positionZ', 0], ['forwardX', 0], ['forwardY', 0], ['forwardZ', -1], ['upX', 0], ['upY', 1], ['upZ', 0]];
+paramProps(AudioListener, LISTENER_PARAMS.map(p => p[0]));
 class PeriodicWave {
   constructor(ctx, opts) {
-    if (!(ctx instanceof BaseAudioContext)) throw new TypeError("Failed to construct 'PeriodicWave': parameter 1 is not of type 'BaseAudioContext'.");
-    const o = opts || {}, what = "Failed to construct 'PeriodicWave': ";
+    const what = at("Failed to construct 'PeriodicWave': ");
+    if (!(ctx instanceof BaseAudioContext)) throw new TypeError(what + "parameter 1 is not of type 'BaseAudioContext'.");
+    const o = opts || {};
     const real = o.real && Float32Array.from(o.real), imag = o.imag && Float32Array.from(o.imag);
     if (real && imag && real.length !== imag.length) throw domErr('IndexSizeError', what + `length of real array (${real.length}) and length of imaginary array (${imag.length}) must match.`);
     const n = (real || imag || [0, 0]).length;
@@ -14199,11 +14500,16 @@ class PeriodicWave {
 // ---------------------------------------------------------------------------
 class AudioBuffer {
   constructor(opts) {
-    const o = opts || {};
-    const length = o.length >>> 0, channels = (o.numberOfChannels ?? 1) >>> 0, rate = +o.sampleRate;
-    if (!length) throw domErr('NotSupportedError', "Failed to construct 'AudioBuffer': The number of frames provided (0) is less than or equal to the minimum bound (0).");
-    if (channels < 1 || channels > 32) throw domErr('NotSupportedError', `Failed to construct 'AudioBuffer': The number of channels provided (${channels}) is outside the range [1, 32].`);
-    if (!(rate >= 3000 && rate <= 768000)) throw domErr('NotSupportedError', `Failed to construct 'AudioBuffer': The sample rate provided (${o.sampleRate}) is outside the range [3000, 768000].`);
+    const what = at("Failed to construct 'AudioBuffer': ");
+    const [length, channels, rate] = during(what, () => {
+      const o = options(opts, 'AudioBufferOptions');
+      const rate = +required(o, 'sampleRate');
+      if (!isFinite(rate)) throw member('sampleRate', 'The provided float value is non-finite.');
+      return [required(o, 'length') >>> 0, (o.numberOfChannels ?? 1) >>> 0, Math.fround(rate)];
+    });
+    if (channels < 1 || channels > 32) throw domErr('NotSupportedError', `${what}The number of channels provided (${channels}) is outside the range [1, 32].`);
+    if (!length) throw domErr('NotSupportedError', what + 'The number of frames provided (0) is less than or equal to the minimum bound (0).');
+    if (!(rate >= 3000 && rate <= 768000)) throw domErr('NotSupportedError', `${what}The sample rate provided (${rate}) is outside the range [3000, 768000].`);
     this[KEY] = { length, rate, data: new Array(channels).fill(null) };
   }
   get sampleRate() { return this[KEY].rate; }
@@ -14212,12 +14518,27 @@ class AudioBuffer {
   get numberOfChannels() { return this[KEY].data.length; }
   getChannelData(c) {
     const k = this[KEY];
+    c = c >>> 0;
     if (!(c >= 0 && c < k.data.length)) throw domErr('IndexSizeError', `Failed to execute 'getChannelData' on 'AudioBuffer': channel index (${c}) exceeds number of channels (${k.data.length})`);
     return k.data[c] || (k.data[c] = new Float32Array(k.length));
   }
-  copyFromChannel(dest, c, start = 0) { const src = this.getChannelData(c); dest.set(src.subarray(start, start + dest.length)); }
-  copyToChannel(src, c, start = 0) { const dst = this.getChannelData(c); dst.set(src.subarray(0, Math.max(0, dst.length - start)), start); }
+  copyFromChannel(dest, c, start = 0) {
+    const from = copied(this, 'copyFromChannel', arguments, start = start >>> 0);
+    dest.set(from.subarray(start, start + dest.length));
+  }
+  copyToChannel(src, c, start = 0) {
+    const to = copied(this, 'copyToChannel', arguments, start = start >>> 0);
+    if (start < to.length) to.set(src.subarray(0, to.length - start), start);
+  }
 }
+// The channel `copy…Channel` works on, its arguments checked.
+const copied = (buffer, method, args) => {
+  const what = `Failed to execute '${method}' on 'AudioBuffer': `, n = buffer.numberOfChannels;
+  need(2, args, what);
+  if (!(args[0] instanceof Float32Array)) throw new TypeError(what + "parameter 1 is not of type 'Float32Array'.");
+  if (args[1] >>> 0 >= n) throw domErr('IndexSizeError', `${what}The channelNumber provided (${args[1] >>> 0}) is outside the range [0, ${n - 1}].`);
+  return buffer.getChannelData(args[1]);
+};
 const uploadBuffer = (ctx, node, buffer) => {
   const e = engineOf(ctx);
   if (!e || !buffer) return;
@@ -14292,9 +14613,9 @@ class BaseAudioContext extends EventTarget {
     dest[KEY] = { ctx: this, ins: 1, outs: 0, nid: 0, kind: -1, channelCount: opts.offline ? opts.channels : 2, mode: 'explicit', interp: 'speakers', wires: [] };
     k.destination = dest;
     const l = Object.create(AudioListener.prototype);
-    [['positionX', 0], ['positionY', 0], ['positionZ', 0], ['forwardX', 0], ['forwardY', 0], ['forwardZ', -1], ['upX', 0], ['upY', 1], ['upZ', 0]].forEach(([n, d], idx) => {
-      Object.defineProperty(l, n, { value: param(this, LISTENER, idx, d), enumerable: true });
-    });
+    const params = {};
+    LISTENER_PARAMS.forEach(([n, d], idx) => { params[n] = param(this, LISTENER, idx, d, params, n); });
+    Object.defineProperty(l, KEY, { value: params, configurable: true });
     k.listener = l;
     const w = Object.create(AudioWorklet.prototype);
     w[KEY] = this;
@@ -14308,9 +14629,11 @@ class BaseAudioContext extends EventTarget {
   }
   get destination() { return this[KEY].destination; }
   get listener() { return this[KEY].listener; }
+  get renderQuantumSize() { return 128; }
   get state() { return stateOf(this); }
   get audioWorklet() { return this[KEY].audioWorklet; }
   decodeAudioData(data, ok, fail) {
+    if (!arguments.length) return Promise.reject(new TypeError("Failed to execute 'decodeAudioData' on 'BaseAudioContext': 1 argument required, but only 0 present."));
     return new Promise((resolve, reject) => {
       const done = b => { if (typeof ok === 'function') ok(b); resolve(b); };
       const error = e => { if (typeof fail === 'function') fail(e); reject(e); };
@@ -14319,12 +14642,14 @@ class BaseAudioContext extends EventTarget {
         setTimeout(() => error(e), 0);
         return;
       }
+      if (data.detached) { setTimeout(() => error(domErr('DataCloneError', 'Cannot decode detached ArrayBuffer')), 0); return; }
       if (data.byteLength === 0) {
         setTimeout(() => error(domErr('EncodingError', 'Unable to decode audio data')), 0);
         return;
       }
       const rate = this.sampleRate;
-      const bytes = new Uint8Array(data.slice(0));
+      // (The context takes the buffer.)
+      const bytes = new Uint8Array(data.transfer());
       if (!LIVE) {
         setTimeout(() => { try { done(decodedBuffer(bytes, rate)); } catch (e) { error(e); } }, 0);
         return;
@@ -14340,23 +14665,27 @@ class BaseAudioContext extends EventTarget {
       setTimeout(poll, 0);
     });
   }
-  createBuffer(channels, length, rate) { return new AudioBuffer({ numberOfChannels: channels, length, sampleRate: rate }); }
-  createPeriodicWave(real, imag, opts) { return new PeriodicWave(this, { real, imag, ...(opts || {}) }); }
+  createBuffer(channels, length, rate) {
+    return make('createBuffer', () => {
+      return new AudioBuffer({ numberOfChannels: channels >>> 0, length: length >>> 0, sampleRate: number(rate, within, 'float') });
+    });
+  }
+  createPeriodicWave(real, imag, opts) { return make('createPeriodicWave', () => { return new PeriodicWave(this, { real, imag, ...(opts || {}) }); }); }
   createGain() { return new GainNode(this); }
   createOscillator() { return new OscillatorNode(this); }
   createBufferSource() { return new AudioBufferSourceNode(this); }
   createConstantSource() { return new ConstantSourceNode(this); }
   createAnalyser() { return new AnalyserNode(this); }
   createBiquadFilter() { return new BiquadFilterNode(this); }
-  createIIRFilter(ff, fb) { return new IIRFilterNode(this, { feedforward: ff, feedback: fb }); }
-  createDelay(max = 1) { return new DelayNode(this, { maxDelayTime: max }); }
+  createIIRFilter(ff, fb) { return make('createIIRFilter', () => { return new IIRFilterNode(this, { feedforward: ff, feedback: fb }); }); }
+  createDelay(max = 1) { return make('createDelay', () => new DelayNode(this, { maxDelayTime: number(max, within) })); }
   createDynamicsCompressor() { return new DynamicsCompressorNode(this); }
   createStereoPanner() { return new StereoPannerNode(this); }
   createPanner() { return new PannerNode(this); }
   createConvolver() { return new ConvolverNode(this); }
   createWaveShaper() { return new WaveShaperNode(this); }
-  createChannelSplitter(n = 6) { return new ChannelSplitterNode(this, { numberOfOutputs: n }); }
-  createChannelMerger(n = 6) { return new ChannelMergerNode(this, { numberOfInputs: n }); }
+  createChannelSplitter(n = 6) { return make('createChannelSplitter', () => new ChannelSplitterNode(this, { numberOfOutputs: n >>> 0 })); }
+  createChannelMerger(n = 6) { return make('createChannelMerger', () => new ChannelMergerNode(this, { numberOfInputs: n >>> 0 })); }
   createScriptProcessor(size = 0, inCh = 2, outCh = 2) {
     size = size >>> 0; inCh = inCh >>> 0; outCh = outCh >>> 0;
     const what = "Failed to execute 'createScriptProcessor' on 'BaseAudioContext': ";
@@ -14392,18 +14721,48 @@ const setState = (ctx, state) => {
 const checkClosed = (ctx, what) => {
   if (stateOf(ctx) === 'closed') throw domErr('InvalidStateError', `Cannot ${what} a closed AudioContext.`);
 };
+class AudioSinkInfo {
+  constructor() { illegal(); }
+  get type() { return this[KEY]; }
+}
+// A device id or an `AudioSinkInfo`.
+const sinkOption = (v, what) => {
+  if (v === null || typeof v !== 'object') return String(v);
+  if (String(v.type) !== 'none') throw new TypeError(what + (v.type === undefined ? "Failed to read the 'type' property from 'AudioSinkOptions': Required member is undefined." : `Failed to read the 'type' property from 'AudioSinkOptions': The provided value '${v.type}' is not a valid enum value of type AudioSinkType.`));
+  const info = Object.create(AudioSinkInfo.prototype);
+  Object.defineProperty(info, KEY, { value: 'none' });
+  return info;
+};
+const setSink = (ctx, sink) => {
+  const k = ctx[KEY];
+  k.sink = sink;
+  if (k.engine) A.setSilent(k.engine, sink !== '');
+};
 class AudioContext extends BaseAudioContext {
   constructor(opts) {
+    const [requested, sink] = during("Failed to construct 'AudioContext': ", () => {
+      const o = options(opts, 'AudioContextOptions');
+      if (o.latencyHint !== undefined && typeof o.latencyHint !== 'number') choice(o, 'latencyHint', '', ['balanced', 'interactive', 'playback'], 'AudioContextLatencyCategory');
+      const rate = o.sampleRate === undefined ? 0 : +o.sampleRate;
+      if (!isFinite(rate)) throw member('sampleRate', 'The provided float value is non-finite.');
+      let sink = '';
+      if (o.sinkId !== undefined) sink = sinkOption(o.sinkId, `${within}Failed to read the 'sinkId' property from 'AudioContextOptions': `);
+      return [rate, sink];
+    });
     const o = opts || {};
-    const requested = o.sampleRate === undefined ? 0 : +o.sampleRate;
     if (o.sampleRate !== undefined && !(requested >= 3000 && requested <= 768000)) throw domErr('NotSupportedError', `Failed to construct 'AudioContext': The hardware sample rate provided (${o.sampleRate}) is outside the range [3000, 768000].`);
     const active = LIVE ? A.activated() : true;
     super(NODE, { rate: requested || RATE, offline: false, running: active });
+    this[KEY].sink = '';
+    if (sink !== '') {
+      setSink(this, sink);
+      if (typeof sink === 'string') setTimeout(() => dispatch(this, new Event('error')), 0);
+    }
     if (stateOf(this) === 'suspended') watchActivation(this);
   }
-  get baseLatency() { return 0.01; }
-  get outputLatency() { return 0.02; }
-  get sinkId() { return ''; }
+  get baseLatency() { return LIVE ? A.baseLatency() : 0.01; }
+  get outputLatency() { const k = this[KEY]; return k.engine ? A.outputLatency(k.engine) : 0; }
+  get sinkId() { return this[KEY].sink; }
   getOutputTimestamp() { return { contextTime: this.currentTime, performanceTime: N.now() }; }
   resume() {
     try { checkClosed(this, 'resume'); } catch (e) { return Promise.reject(e); }
@@ -14422,9 +14781,21 @@ class AudioContext extends BaseAudioContext {
     setState(this, 'closed');
     return Promise.resolve();
   }
-  setSinkId() { return Promise.resolve(); }
+  // The default device, or none.
+  setSinkId(id) {
+    const what = "Failed to execute 'setSinkId' on 'AudioContext': ", k = this[KEY];
+    try {
+      id = sinkOption(id, what);
+      if (stateOf(this) === 'closed') throw domErr('InvalidStateError', 'Cannot proceed setSinkId on a closed AudioContext.');
+      if (typeof id === 'string' && id) throw domErr('NotFoundError', `AudioContext.setSinkId(): failed: the device ${id} is not found.`);
+    } catch (e) { return Promise.reject(e); }
+    if (typeof id === typeof k.sink) return Promise.resolve();
+    setSink(this, id);
+    return new Promise(resolve => setTimeout(() => { resolve(); dispatch(this, new Event('sinkchange')); }, 0));
+  }
   createMediaElementSource(el) {
-    if (el && el[NODE]) throw domErr('InvalidStateError', "Failed to execute 'createMediaElementSource' on 'AudioContext': HTMLMediaElement already connected previously to a different MediaElementSourceNode.");
+    if (!(el instanceof G.HTMLMediaElement)) throw new TypeError("Failed to execute 'createMediaElementSource' on 'AudioContext': parameter 1 is not of type 'HTMLMediaElement'.");
+    if (el[NODE]) throw domErr('InvalidStateError', "Failed to execute 'createMediaElementSource' on 'AudioContext': HTMLMediaElement already connected previously to a different MediaElementSourceNode.");
     const node = new MediaElementAudioSourceNode(this, { mediaElement: el });
     // The element keeps its node.
     if (el) Object.defineProperty(el, NODE, { value: node });
@@ -14439,6 +14810,7 @@ class AudioContext extends BaseAudioContext {
   }
   createMediaStreamDestination() { return new MediaStreamAudioDestinationNode(this); }
 }
+handlers(AudioContext, 'error', 'sinkchange');
 const attachMediaElement = (node, el) => {
   const k = node[KEY], e = engineOf(k.ctx);
   if (!e) return;
@@ -14449,10 +14821,19 @@ const attachMediaElement = (node, el) => {
 };
 class OfflineAudioContext extends BaseAudioContext {
   constructor(a, b, c) {
-    const o = typeof a === 'object' && a !== null ? a : { numberOfChannels: a, length: b, sampleRate: c };
-    const length = o.length >>> 0;
-    const channels = (o.numberOfChannels ?? 1) >>> 0;
-    super(NODE, { rate: +o.sampleRate, offline: true, length, channels });
+    const what = "Failed to construct 'OfflineAudioContext': ", n = arguments.length;
+    if (n === 2) throw new TypeError(what + 'Overload resolution failed.');
+    const [channels, length, rate] = during(what, () => {
+      if (n > 2) return [a >>> 0, b >>> 0, number(c, what, 'float')];
+      const o = options(a, 'OfflineAudioContextOptions'), length = required(o, 'length') >>> 0, rate = +required(o, 'sampleRate');
+      if (!isFinite(rate)) throw member('sampleRate', 'The provided float value is non-finite.');
+      return [(o.numberOfChannels ?? 1) >>> 0, length, rate];
+    });
+    const no = message => domErr('NotSupportedError', what + message);
+    if (channels < 1 || channels > 32) throw no(`The number of channels provided (${channels}) is outside the range [1, 32].`);
+    if (length < 1) throw no(`The number of frames provided (${length}) is less than the minimum bound (1).`);
+    if (rate < 3000 || rate > 768000) throw no(`The sampleRate provided (${rate}) is outside the range [3000, 768000].`);
+    super(NODE, { rate, offline: true, length, channels });
     const k = this[KEY];
     k.length = length;
     k.channels = channels;
@@ -14540,10 +14921,10 @@ class OfflineAudioContext extends BaseAudioContext {
   }
 }
 handlers(OfflineAudioContext, 'complete');
-for (const [C, tag] of [[AudioParam, 'AudioParam'], [AudioNode, 'AudioNode'], [AudioScheduledSourceNode, 'AudioScheduledSourceNode'], [AudioDestinationNode, 'AudioDestinationNode'], [AudioListener, 'AudioListener'], [PeriodicWave, 'PeriodicWave'], [AudioBuffer, 'AudioBuffer'], [BaseAudioContext, 'BaseAudioContext'], [AudioContext, 'AudioContext'], [OfflineAudioContext, 'OfflineAudioContext'], [Worklet, 'Worklet'], [AudioWorklet, 'AudioWorklet'], [AudioParamMap, 'AudioParamMap'], [AudioWorkletNode, 'AudioWorkletNode']]) {
+for (const [C, tag] of [[AudioParam, 'AudioParam'], [AudioNode, 'AudioNode'], [AudioScheduledSourceNode, 'AudioScheduledSourceNode'], [AudioDestinationNode, 'AudioDestinationNode'], [AudioListener, 'AudioListener'], [PeriodicWave, 'PeriodicWave'], [AudioBuffer, 'AudioBuffer'], [BaseAudioContext, 'BaseAudioContext'], [AudioContext, 'AudioContext'], [AudioSinkInfo, 'AudioSinkInfo'], [OfflineAudioContext, 'OfflineAudioContext'], [Worklet, 'Worklet'], [AudioWorklet, 'AudioWorklet'], [AudioParamMap, 'AudioParamMap'], [AudioWorkletNode, 'AudioWorkletNode']]) {
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 }
-({ AudioParam, AudioNode, AudioScheduledSourceNode, AudioDestinationNode, AudioListener, PeriodicWave, AudioBuffer, BaseAudioContext, AudioContext, webkitAudioContext: AudioContext, OfflineAudioContext, webkitOfflineAudioContext: OfflineAudioContext,
+({ AudioParam, AudioNode, AudioScheduledSourceNode, AudioDestinationNode, AudioListener, PeriodicWave, AudioBuffer, BaseAudioContext, AudioContext, AudioSinkInfo, OfflineAudioContext,
   GainNode, OscillatorNode, AudioBufferSourceNode, ConstantSourceNode, AnalyserNode, BiquadFilterNode, IIRFilterNode, DelayNode, DynamicsCompressorNode, StereoPannerNode, PannerNode, ConvolverNode, WaveShaperNode, ChannelSplitterNode, ChannelMergerNode, MediaElementAudioSourceNode, MediaStreamAudioSourceNode, MediaStreamAudioDestinationNode, ScriptProcessorNode, AudioWorkletNode,
   AudioProcessingEvent, OfflineAudioCompletionEvent, Worklet, AudioWorklet, AudioParamMap });
 }
@@ -14827,7 +15208,7 @@ HTMLMediaElement=play HTMLImageElement=decode GamepadHapticActuator=playEffect,r
 Document=exitFullscreen,hasStorageAccess,requestStorageAccess,hasUnpartitionedCookieAccess CustomElementRegistry=whenDefined CSSStyleSheet=replace Blob=arrayBuffer,text,bytes BaseAudioContext=decodeAudioData
 AudioContext=close,resume,suspend,setSinkId Animation=finished,ready Cache=add,addAll,delete,keys,match,matchAll,put CookieStore=delete,get,getAll,set
 CredentialsContainer=create,get,preventSilentAccess,store LockManager=query,request MediaDevices=getUserMedia,getDisplayMedia
-ServiceWorkerRegistration=unregister,update StorageManager=estimate,persisted,getDirectory,persist
+ServiceWorkerRegistration=getNotifications,showNotification,unregister,update StorageManager=estimate,persisted,getDirectory,persist
 SubtleCrypto=decrypt,deriveBits,deriveKey,digest,encrypt,exportKey,generateKey,importKey,sign,unwrapKey,verify,wrapKey Worklet=addModule
 Clipboard=read,readText,write,writeText ClipboardItem=getType ServiceWorkerContainer=ready,getRegistration,getRegistrations,register WakeLock=request
 MediaSession=setCameraActive,setMicrophoneActive createImageBitmap= fetch= `.replaceAll('\n', ' ');

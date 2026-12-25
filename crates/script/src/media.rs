@@ -287,6 +287,8 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                 a.set(4, st.frames_decoded)?;
                 a.set(5, st.frames_dropped)?;
                 a.set(6, st.frames_presented)?;
+                a.set(7, st.audio_bytes_decoded as f64)?;
+                a.set(8, st.video_bytes_decoded as f64)?;
             }
             None => {
                 a.set(0, 0.0)?;
@@ -338,6 +340,9 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         match result {
             Ok(r) => {
                 out.set("init", r.init_segment)?;
+                out.set("duration", r.duration)?;
+                out.set("offset", r.timestamp_offset)?;
+                out.set("inside", r.in_segment)?;
                 out.set("buffered", flat(&r.buffered))?;
             }
             Err(AppendError::QuotaExceeded) => {
@@ -377,6 +382,12 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
      -> Result<()> {
         if let Some(slot) = sh.media.borrow_mut().players.get_mut(&id) {
             slot.player.set_timestamp_offset(sb, offset);
+        }
+        Ok(())
+    });
+    def!("sequence", |sh, id: u32, sb: u32, on: bool| -> Result<()> {
+        if let Some(slot) = sh.media.borrow_mut().players.get_mut(&id) {
+            slot.player.set_sequence(sb, on);
         }
         Ok(())
     });
@@ -424,6 +435,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
 fn empty_append<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let out = Object::new(ctx.clone())?;
     out.set("init", false)?;
+    out.set("offset", 0)?;
     out.set("buffered", Vec::<f64>::new())?;
     Ok(out)
 }

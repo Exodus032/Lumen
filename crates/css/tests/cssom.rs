@@ -400,3 +400,18 @@ fn set_property_expands_and_replaces_in_place() {
         Some(vec![("width".to_owned(), "10px".to_owned())])
     );
 }
+
+/// Colors outside a style sheet (a canvas): `currentcolor` is the one given,
+/// `light-dark()` belongs to properties.
+#[test]
+fn colors_parse_on_their_own() {
+    use lumen_common::style::{Color, StyleEngine};
+    let engine = lumen_css::CssEngine::new();
+    let red = engine.parse_color("red", Color::BLACK).unwrap().0;
+    let parse = |text: &str| engine.parse_color(text, red).map(|(c, _)| c);
+    assert_eq!(parse("CurrentColor"), Some(red));
+    assert_eq!(parse("#f00"), Some(red));
+    for bad in ["light-dark(red, blue)", "red;", "inherit", "", "url(x)"] {
+        assert_eq!(parse(bad), None, "{bad}");
+    }
+}

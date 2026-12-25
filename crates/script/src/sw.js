@@ -40,17 +40,11 @@ class ServiceWorkerRegistration extends EventTarget {
   get installing() { return this[KEY].installing; }
   get waiting() { return this[KEY].waiting; }
   get active() { return this[KEY].active; }
-  get navigationPreload() {
-    if (!this[KEY].preload) this[KEY].preload = {
-      enable() { return Promise.resolve(); },
-      disable() { return Promise.resolve(); },
-      setHeaderValue() { return Promise.resolve(); },
-      getState() { return Promise.resolve({ headerValue: '', headerEnabled: false }); },
-    };
-    return this[KEY].preload;
-  }
+  get navigationPreload() { I.loadChunk('swmore'); return this[KEY].preload ||= I.preloadOf(this[KEY].id); }
   update() { return request(job => SWN.update(job, this[KEY].id)); }
   unregister() { return Promise.resolve(SWN.unregister(this[KEY].id)); }
+  getNotifications(filter = undefined) { I.loadChunk('perm'); I.loadChunk('worker'); return I.listNotes(I.Notification, this[KEY].id, filter); }
+  showNotification(title, options = undefined) { I.loadChunk('perm'); I.loadChunk('worker'); return I.showNote(this, this[KEY].id, arguments); }
 }
 handlers(ServiceWorkerRegistration, ['updatefound']);
 tag(ServiceWorkerRegistration, 'ServiceWorkerRegistration');
@@ -180,6 +174,7 @@ const EVENTS = {
     reg[KEY].found = null;
     updateFound(reg, sw);
   },
+  navigate([url]) { G.location.assign(url); },
   rejected([job, name, message]) {
     jobs.get(Number(job)).reject(name === 'TypeError' ? new TypeError(message) : domErr(name, message));
     jobs.delete(Number(job));
@@ -208,6 +203,7 @@ class ExtendableEvent extends Event {
   }
   waitUntil(p) {
     if (!arguments.length) throw new TypeError("Failed to execute 'waitUntil' on 'ExtendableEvent': 1 argument required, but only 0 present.");
+    if (!I.evs(this).trusted) throw domErr('InvalidStateError', "Failed to execute 'waitUntil' on 'ExtendableEvent': Can not call waitUntil on a script constructed ExtendableEvent.");
     this[K].waits.push(Promise.resolve(p));
   }
 }
@@ -223,13 +219,12 @@ class FetchEvent extends ExtendableEvent {
   constructor(type, init) {
     super(type, init);
     init = init || {};
-    this[K].request = init.request;
-    this[K].clientId = init.clientId || '';
+    Object.assign(this[K], { request: init.request, clientId: init.clientId || '', resultingClientId: init.resultingClientId || '', preload: init.preloadResponse || Promise.resolve(undefined) });
   }
   get request() { return this[K].request; }
   get clientId() { return this[K].clientId; }
-  get resultingClientId() { return ''; }
-  get preloadResponse() { return Promise.resolve(undefined); }
+  get resultingClientId() { return this[K].resultingClientId; }
+  get preloadResponse() { return this[K].preload; }
   respondWith(response) {
     const k = this[K];
     if (k.responded) throw domErr('InvalidStateError', "Failed to execute 'respondWith' on 'FetchEvent': The event has already been responded to.");
@@ -238,13 +233,27 @@ class FetchEvent extends ExtendableEvent {
   }
 }
 
+// Promises of windows, by number: `I.clientAnswer` settles them.
+const asked = new Map();
+let nextAsk = 1;
+const ask = start => new Promise((resolve, reject) => {
+  const job = nextAsk++;
+  asked.set(job, resolve);
+  const failed = start(job);
+  if (failed) { asked.delete(job); reject(failed); }
+});
+// A click on a notification lets its handler open or focus one window.
+let interaction = 0;
+const mayInteract = () => { const ok = Date.now() < interaction; interaction = 0; return ok; };
+// `null`: no address.
+const windowUrl = u => { try { u = new G.URL(String(u), G.location.href); return u.protocol === 'about:' ? null : u; } catch (_) { return null; } };
+const noUrl = u => new TypeError(`'${u}' is not a valid URL.`);
+
 class Client {
-  constructor(id, url, type) {
-    this[KEY] = { id, url, type: type || 'window', frameType: 'top-level' };
-  }
-  get id() { return String(this[KEY].id); }
+  constructor() { illegal(); }
+  get id() { return this[KEY].uuid; }
   get url() { return this[KEY].url; }
-  get type() { return this[KEY].type; }
+  get type() { return 'window'; }
   get frameType() { return this[KEY].frameType; }
   postMessage(message, ...[transfer]) {
     const where = "'postMessage' on 'Client'";
@@ -252,25 +261,53 @@ class Client {
     N.swClientPost(this[KEY].id, I.packMessage(message, transfer, where, null));
   }
 }
-class WindowClient extends Client {}
+class WindowClient extends Client {
+  constructor() { illegal(); }
+  get visibilityState() { return this[KEY].visible ? 'visible' : 'hidden'; }
+  get focused() { return this[KEY].focused; }
+  async focus() {
+    if (!mayInteract()) throw domErr('InvalidAccessError', 'Not allowed to focus a window.');
+    return ask(job => (N.swFocus(job, this[KEY].id) ? null : domErr('NotFoundError', 'The client was not found.')));
+  }
+  async navigate(url) {
+    if (!arguments.length) throw new TypeError("Failed to execute 'navigate' on 'WindowClient': 1 argument required, but only 0 present.");
+    const to = windowUrl(url);
+    if (!to) throw noUrl(url);
+    return ask(job => (N.swNavigate(job, this[KEY].id, to.href) ? null : new TypeError("This service worker is not the client's active service worker.")));
+  }
+}
+// The client of a native row (none: `null`).
+const clientOf = ([id, uuid, url, frameType, visible, focused]) => {
+  if (id === undefined) return null;
+  const c = Object.create(WindowClient.prototype);
+  c[KEY] = { id: Number(id), uuid, url, frameType, visible: visible === '1', focused: focused === '1' };
+  return c;
+};
 
 class Clients {
   constructor() { illegal(); }
-  matchAll(options) {
-    const list = N.swClients(!!(options && options.includeUncontrolled));
-    return Promise.resolve(list.map(r => new WindowClient(Number(r[0]), r[1], r[2])));
+  matchAll(options = undefined) {
+    const type = options == null || options.type === undefined ? 'window' : String(options.type);
+    if (!['window', 'worker', 'sharedworker', 'all'].includes(type)) return Promise.reject(new TypeError(`Failed to execute 'matchAll' on 'Clients': Failed to read the 'type' property from 'ClientQueryOptions': The provided value '${type}' is not a valid enum value of type ClientType.`));
+    // (Workers are not clients here.)
+    if (type.endsWith('worker')) return Promise.resolve([]);
+    return Promise.resolve(N.swClients(!!(options && options.includeUncontrolled)).map(clientOf));
   }
   get(id) {
-    const list = N.swClients(true);
-    const row = list.find(r => r[0] === String(id));
-    return Promise.resolve(row ? new WindowClient(Number(row[0]), row[1], row[2]) : undefined);
+    const row = N.swClients(true).find(r => r[1] === String(id));
+    return Promise.resolve(row ? clientOf(row) : undefined);
   }
   claim() {
     N.swClaim();
     return Promise.resolve();
   }
-  openWindow() {
-    return Promise.reject(new TypeError("Failed to execute 'openWindow' on 'Clients': This service worker does not support window clients."));
+  async openWindow(url) {
+    if (!arguments.length) throw new TypeError("Failed to execute 'openWindow' on 'Clients': 1 argument required, but only 0 present.");
+    const to = windowUrl(url);
+    if (!to) throw noUrl(url);
+    if (to.protocol !== 'https:' && to.protocol !== 'http:') throw new TypeError(`'${to.href}' cannot be opened.`);
+    if (!mayInteract()) throw domErr('InvalidAccessError', 'Not allowed to open a window.');
+    return ask(job => { N.swOpen(job, to.href); });
   }
 }
 Object.defineProperty(Clients.prototype, Symbol.toStringTag, { value: 'Clients', configurable: true });
@@ -291,6 +328,33 @@ class ServiceWorker extends EventTarget {
 tag(ServiceWorker, 'ServiceWorker');
 const serviceWorker = Object.create(ServiceWorker.prototype);
 
+let preload = null;
+// (Few workers show notifications.)
+const notification = () => {
+  if (!I.Notification) {
+    I.loadChunk('swmore');
+    I.Notification = class Notification extends EventTarget {
+      constructor(title, options = undefined) { throw new TypeError("Failed to construct 'Notification': Illegal constructor."); }
+      static get permission() { return N.outside.permission(info[4]); }
+      static get maxActions() { return 2; }
+    };
+    I.noteMembers(I.Notification);
+  }
+  return I.Notification;
+};
+class NotificationEvent extends ExtendableEvent {
+  constructor(type, init) {
+    const what = "Failed to construct 'NotificationEvent': ";
+    if (arguments.length < 2) throw new TypeError(`${what}2 arguments required, but only ${arguments.length} present.`);
+    super(type, init);
+    const of = init == null ? undefined : init.notification, read = `${what}Failed to read the 'notification' property from 'NotificationEventInit': `;
+    if (of === undefined) throw new TypeError(read + 'Required member is undefined.');
+    if (!(of instanceof notification())) throw new TypeError(read + "Failed to convert value to 'Notification'.");
+    Object.assign(this[K], { notification: of, action: init.action === undefined ? '' : String(init.action), reply: init.reply === undefined ? '' : String(init.reply) });
+  }
+}
+getters(NotificationEvent.prototype, { notification() { return this[K].notification; }, action() { return this[K].action; }, reply() { return this[K].reply; } });
+
 class ServiceWorkerRegistration extends EventTarget {
   constructor() { illegal(); }
   get scope() { return info[1]; }
@@ -298,36 +362,35 @@ class ServiceWorkerRegistration extends EventTarget {
   get installing() { return state === 'installing' ? serviceWorker : null; }
   get waiting() { return state === 'installed' ? serviceWorker : null; }
   get active() { return state === 'activating' || state === 'activated' ? serviceWorker : null; }
-  get navigationPreload() {
-    return {
-      enable() { return Promise.resolve(); },
-      disable() { return Promise.resolve(); },
-      setHeaderValue() { return Promise.resolve(); },
-      getState() { return Promise.resolve({ headerValue: '', headerEnabled: false }); },
-    };
-  }
-  update() { return Promise.resolve(this); }
-  unregister() { return Promise.resolve(false); }
+  get navigationPreload() { I.loadChunk('swmore'); return preload ||= I.preloadOf(info[4]); }
+  update() { N.swUpdate(); return Promise.resolve(this); }
+  unregister() { return Promise.resolve(N.swUnregister()); }
+  getNotifications(filter = undefined) { return I.listNotes(notification(), info[4], filter); }
+  showNotification(title, options = undefined) { notification(); return I.showNote(this, info[4], arguments); }
 }
 Object.defineProperty(ServiceWorkerRegistration.prototype, Symbol.toStringTag, { value: 'ServiceWorkerRegistration', configurable: true });
 const registration = Object.create(ServiceWorkerRegistration.prototype);
 
-for (const C of [ExtendableEvent, ExtendableMessageEvent, FetchEvent, Client, WindowClient]) tag(C, C.name);
+for (const C of [ExtendableEvent, ExtendableMessageEvent, FetchEvent, NotificationEvent, Client, WindowClient]) tag(C, C.name);
 I.setScope('ServiceWorkerGlobalScope', {
   skipWaiting() { N.swSkipWaiting(); return Promise.resolve(); },
-}, ['install', 'activate', 'fetch', 'message', 'messageerror']);
+}, ['install', 'activate', 'fetch', 'message', 'messageerror', 'notificationclick', 'notificationclose']);
 getters(G, { registration() { return registration; }, clients() { return clients; }, serviceWorker() { return serviceWorker; } });
-defineProps(G, { ServiceWorkerRegistration, ServiceWorker, ExtendableEvent, ExtendableMessageEvent, FetchEvent, Client, Clients, WindowClient });
+defineProps(G, { ServiceWorkerRegistration, ServiceWorker, ExtendableEvent, ExtendableMessageEvent, FetchEvent, NotificationEvent, Client, Clients, WindowClient });
+for (const [k, get] of [['Notification', notification], ['NavigationPreloadManager', () => { I.loadChunk('swmore'); return I.NavigationPreloadManager; }]]) {
+  const value = v => Object.defineProperty(G, k, { value: v, writable: true, configurable: true });
+  Object.defineProperty(G, k, { get() { const C = get(); value(C); return C; }, set: value, configurable: true });
+}
 
 // --- Lifecycle and events driven by the Rust loop ---------------------------
+const fire = ev => {
+  I.evs(ev).trusted = true;
+  dispatch(G, ev);
+  return Promise.all(ev[K].waits);
+};
 function startServiceWorker(resume) {
   if (resume) { N.swStarted(); return; }
-  const run = type => {
-    const ev = new ExtendableEvent(type, { cancelable: false });
-    I.evs(ev).trusted = true;
-    dispatch(G, ev);
-    return Promise.all(ev[K].waits);
-  };
+  const run = type => fire(new ExtendableEvent(type, { cancelable: false }));
   N.swStarted();
   run('install').then(() => {
     state = 'installed';
@@ -347,7 +410,10 @@ function fetchEvent(id, desc) {
     I.report(e);
     return;
   }
-  const ev = new FetchEvent('fetch', { request, clientId: '' });
+  const preloadResponse = desc.preload ? new Promise((resolve, reject) => preloads.set(id, { url: desc.url, resolve, reject })) : undefined;
+  if (preloadResponse) preloadResponse.catch(() => {});
+  const ev = new FetchEvent('fetch', { request, clientId: desc.clientId, resultingClientId: desc.resultingClientId, preloadResponse });
+  I.evs(ev).trusted = true;
   try {
     dispatch(G, ev);
   } catch (e) {
@@ -370,6 +436,21 @@ function fetchEvent(id, desc) {
     I.report(err);
   });
 }
+// Navigation preloads by fetch event.
+const preloads = new Map();
+function preloaded(id, row) {
+  const p = preloads.get(id);
+  preloads.delete(id);
+  if (row.status === undefined) { p.reject(domErr('NetworkError', 'The service worker navigation preload request failed with a network error.')); return; }
+  // (The page follows a redirect itself: the worker sees only that it is one.)
+  row.url = p.url;
+  p.resolve(I.preloadedResponse(row));
+}
+function notificationEvent([type, action, ...row]) {
+  const C = notification();
+  if (type === 'notificationclick') interaction = Date.now() + 10000;
+  fire(new NotificationEvent(type, { notification: I.noteFrom(C, info[4], row), action })).catch(I.report);
+}
 function message(packed, source) {
   let msg, type = 'message';
   try { msg = I.unpackMessage(packed); } catch (_) { type = 'messageerror'; msg = {}; }
@@ -379,13 +460,128 @@ function message(packed, source) {
 }
 function clientMessage(client, packed) {
   const row = N.swClients(true).find(r => r[0] === String(client));
-  message(packed, new WindowClient(Number(client), row ? row[1] : '', 'window'));
+  message(packed, clientOf(row || [client, '', '', 'top-level']));
 }
 
 I.initServiceWorker = internals => {
   internals.startServiceWorker = startServiceWorker;
   internals.fetchEvent = fetchEvent;
   internals.clientMessage = clientMessage;
+  internals.preload = preloaded;
+  internals.notificationEvent = notificationEvent;
+  internals.clientAnswer = ([job, ...row]) => { asked.get(Number(job))(clientOf(row)); asked.delete(Number(job)); };
   internals.message = packed => message(packed, serviceWorker);
 };
+}
+
+//# chunk swmore
+// Notifications of a registration and navigation preload, for documents and
+// service workers alike.
+'use strict';
+{
+const { I, N } = this;
+const G = globalThis;
+const { KEY, EventTarget, domErr, getters, getHandler, setHandler, illegal } = I;
+const O = N.outside || N.sw().outside;
+
+// --- navigation preload ------------------------------------------------------
+class NavigationPreloadManager {
+  constructor() { illegal(); }
+  async enable() { this[KEY].set(true); }
+  async disable() { this[KEY].set(false); }
+  async setHeaderValue(value) {
+    const what = "Failed to execute 'setHeaderValue' on 'NavigationPreloadManager': ";
+    if (!arguments.length) throw new TypeError(what + '1 argument required, but only 0 present.');
+    value = String(value);
+    for (let i = 0; i < value.length; i++) if (value.charCodeAt(i) > 255) throw new TypeError(`${what}String contains non ISO-8859-1 code point.`);
+    if (/[\0\r\n]/.test(value)) throw new TypeError(`${what}The string provided to setHeaderValue ('${value}') is not a valid HTTP header field value.`);
+    O.setPreloadHeader(this[KEY].reg, value);
+  }
+  async getState() {
+    const [enabled, headerValue] = O.preload(this[KEY].reg);
+    return { enabled: enabled === '1', headerValue };
+  }
+}
+Object.defineProperty(NavigationPreloadManager.prototype, Symbol.toStringTag, { value: 'NavigationPreloadManager', configurable: true });
+I.NavigationPreloadManager = NavigationPreloadManager;
+I.preloadOf = reg => {
+  const m = Object.create(NavigationPreloadManager.prototype);
+  m[KEY] = { reg, set(on) { if (!O.setPreload(reg, on)) throw domErr('InvalidStateError', 'Failed to enable or disable navigation preload: The registration does not have an active worker.'); } };
+  return m;
+};
+
+// --- notifications -----------------------------------------------------------
+const SHOW = "Failed to execute 'showNotification' on 'ServiceWorkerRegistration': ";
+const absUrl = u => { if (u === undefined || u === null || u === '') return ''; try { return new G.URL(String(u), G.document ? G.document.baseURI : G.location.href).href; } catch (_) { return ''; } };
+const enumOf = (o, k, values, dict, type, what) => {
+  const v = o[k] === undefined ? values[0] : String(o[k]);
+  if (!values.includes(v)) throw new TypeError(`${what}Failed to read the '${k}' property from '${dict}': The provided value '${v}' is not a valid enum value of type ${type}.`);
+  return v;
+};
+const actionOf = (a, what) => {
+  what += "Failed to read the 'actions' property from 'NotificationOptions': ";
+  if (a === null || typeof a !== 'object') throw new TypeError(what + "The provided value is not of type 'NotificationAction'.");
+  const need = k => { if (a[k] === undefined) throw new TypeError(`${what}Failed to read the '${k}' property from 'NotificationAction': Required member is undefined.`); return String(a[k]); };
+  return { action: need('action'), icon: absUrl(a.icon), placeholder: a.placeholder == null ? null : String(a.placeholder), title: need('title'), type: enumOf(a, 'type', ['button', 'text'], 'NotificationAction', 'NotificationActionType', what) };
+};
+// Milliseconds on and off; what ends in a pause ends before it.
+const pattern = v => {
+  if (v === undefined) return [];
+  const list = (v !== null && typeof v === 'object' ? [...v] : [v]).slice(0, 99).map(n => Math.min(Number(n) >>> 0, 10000));
+  if (list.length % 2 === 0) list.pop();
+  return list;
+};
+// What a notification says, from the arguments of its maker.
+I.noteFields = (title, options, what, persistent) => {
+  const o = options == null ? {} : options;
+  title = String(title);
+  const k = {
+    title, actions: o.actions === undefined ? [] : [...o.actions].map(a => actionOf(a, what)), badge: absUrl(o.badge), body: String(o.body ?? ''), data: o.data ?? null,
+    dir: enumOf(o, 'dir', ['auto', 'ltr', 'rtl'], 'NotificationOptions', 'NotificationDirection', what), icon: absUrl(o.icon), image: absUrl(o.image), lang: String(o.lang ?? ''),
+    renotify: !!o.renotify, requireInteraction: !!o.requireInteraction, silent: !!o.silent, tag: String(o.tag ?? ''), timestamp: o.timestamp === undefined ? Date.now() : Number(o.timestamp), vibrate: pattern(o.vibrate),
+  };
+  const bad = m => new TypeError(what + m);
+  if (k.actions.length && !persistent) throw bad('Actions are only supported for persistent notifications shown using ServiceWorkerRegistration.showNotification().');
+  if (k.silent && o.vibrate !== undefined) throw bad('Silent notifications must not specify vibration patterns.');
+  if (k.renotify && !k.tag) throw bad('Notifications which set the renotify flag must specify a non-empty tag.');
+  // (As many as `maxActions`.)
+  k.actions.length = Math.min(k.actions.length, 2);
+  return k;
+};
+const TEXTS = ['title', 'body', 'icon', 'tag', 'dir', 'lang', 'image', 'badge', 'timestamp'];
+const FLAGS = ['silent', 'requireInteraction', 'renotify'];
+const ACTION = ['action', 'title', 'icon', 'type', 'placeholder'];
+const flagsOf = k => FLAGS.reduce((bits, f, i) => bits | (k[f] ? 1 << i : 0), 0);
+// All but its data as strings, and back.
+const parts = k => [...TEXTS.map(t => String(k[t])), String(flagsOf(k)), k.vibrate.join(), ...k.actions.flatMap(a => ACTION.map(f => a[f] ?? ''))];
+I.noteFrom = (C, reg, [id, data, ...row]) => {
+  const n = Reflect.construct(EventTarget, [], C), k = n[KEY] = { reg, id: Number(id), data: I.unpackMessage(data).data, actions: [] };
+  TEXTS.forEach((t, i) => { k[t] = row[i]; });
+  k.timestamp = Number(k.timestamp);
+  row = row.slice(TEXTS.length);
+  FLAGS.forEach((f, i) => { k[f] = !!(row[0] & 1 << i); });
+  k.vibrate = row[1] ? row[1].split(',').map(Number) : [];
+  for (let i = 2; i < row.length; i += ACTION.length) {
+    const [action, title, icon, type, placeholder] = row.slice(i, i + ACTION.length);
+    k.actions.push({ action, icon, placeholder: type === 'text' ? placeholder : null, title, type });
+  }
+  return n;
+};
+I.showNote = async (reg, id, args) => {
+  if (!args.length) throw new TypeError(SHOW + '1 argument required, but only 0 present.');
+  const k = I.noteFields(args[0], args[1], SHOW, true);
+  const data = I.packMessage(k.data, undefined, "'showNotification' on 'ServiceWorkerRegistration'", null);
+  if (!reg.active) throw new TypeError(SHOW + 'No active registration available on the ServiceWorkerRegistration.');
+  if (!O.show(id, TEXTS.slice(0, 4).map(t => k[t]), flagsOf(k), k.actions.flatMap(a => [a.action, a.title]), parts(k), data)) throw new TypeError(SHOW + 'No notification permission has been granted for this origin.');
+};
+I.listNotes = async (C, reg, filter) => O.notes(reg, filter == null || filter.tag === undefined ? '' : String(filter.tag)).map(row => I.noteFrom(C, reg, row));
+// The members of a realm's `Notification`; `close` those of the document's own.
+I.noteMembers = (C, close = null) => {
+  getters(C.prototype, Object.fromEntries([...TEXTS, ...FLAGS, 'data'].map(t => [t, function () { return this[KEY][t]; }])));
+  for (const list of ['vibrate', 'actions']) getters(C.prototype, { [list]() { return Object.freeze(this[KEY][list]); } });
+  getters(C.prototype, Object.fromEntries(['click', 'show', 'error', 'close'].map(type => ['on' + type, [function () { return getHandler(this, type); }, function (v) { setHandler(this, type, v); }]])));
+  I.defineProps(C.prototype, { close() { const k = this[KEY]; if (k.reg === undefined) close(this); else O.close(k.reg, k.id); } });
+  Object.defineProperty(C.prototype, Symbol.toStringTag, { value: 'Notification', configurable: true });
+};
+({ NavigationPreloadManager });
 }

@@ -63,7 +63,9 @@ impl Perms {
                         dismissed: *dismissed,
                     },
                 ),
-                SiteEvent::Notification { origin, id, kind } => hub.post_group(
+                SiteEvent::Notification {
+                    origin, id, kind, ..
+                } => hub.post_group(
                     origin,
                     PERMISSION_CHANNEL,
                     HubEvent::NotificationEvent {
@@ -412,6 +414,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                     tag,
                     silent: flags & 1 != 0,
                     require_interaction: flags & 2 != 0,
+                    actions: Vec::new(),
                 },
             )));
         Ok(id as f64)

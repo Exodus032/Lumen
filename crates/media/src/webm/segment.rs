@@ -24,10 +24,6 @@ pub struct SegmentParser {
     held: Vec<BlockFrame>,
     /// How long the last block of each track was.
     lengths: Vec<(u64, f64)>,
-    /// Added to every sample timestamp (seconds).
-    pub timestamp_offset: f64,
-    /// `[start, end)` in presentation seconds; samples outside are dropped.
-    pub window: Option<(f64, f64)>,
 }
 
 struct Cluster {
@@ -43,6 +39,13 @@ impl SegmentParser {
 
     pub fn init(&self) -> Option<&Init> {
         self.init.as_ref()
+    }
+
+    /// Whether the bytes so far end inside a media segment (a Cluster that
+    /// does not say how long it is may end anywhere).
+    pub fn in_segment(&self) -> bool {
+        let cluster = self.cluster.as_ref();
+        cluster.is_some_and(|c| c.left.is_some() || !self.pending.is_empty())
     }
 
     /// Bytes buffered for an incomplete element (diagnostics/tests).
@@ -263,26 +266,14 @@ impl SegmentParser {
             ) {
                 continue;
             }
-            let mut pts = frame.time + self.timestamp_offset;
-            let mut dts = pts;
-            let dur = frame.duration;
-            if let Some((start, end)) = self.window {
-                if pts + dur <= start || pts >= end {
-                    continue;
-                }
-                if pts < start {
-                    pts = start;
-                    dts = dts.max(start);
-                }
-            }
             if out.len() >= MAX_SAMPLES {
                 return Err("too many samples in one append".to_owned());
             }
             out.push(ParsedSample {
                 track_id: frame.track as u32,
-                dts,
-                pts,
-                dur,
+                dts: frame.time,
+                pts: frame.time,
+                dur: frame.duration,
                 keyframe: frame.keyframe,
                 data: frame.data.clone(),
             });
@@ -310,5 +301,8 @@ fn init_from(header: &Header) -> Init {
             })
         })
         .collect();
-    Init { tracks }
+    Init {
+        tracks,
+        duration: header.duration.filter(|&d| d > 0.0),
+    }
 }

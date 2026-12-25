@@ -737,3 +737,305 @@ fn sandboxed_documents_are_no_clients() {
     assert_eq!(load(false).unwrap(), b"worker");
     assert!(load(true).is_err(), "the network has no such document");
 }
+
+/// `showNotification()` rejects without permission, shows with it, and
+/// `getNotifications()` lists what is shown, one per tag.
+#[test]
+fn registrations_show_and_list_notifications() {
+    use lumen_common::permissions::{Answer, PermissionName, PermissionStore};
+    let store = PermissionStore::in_memory();
+    let engine = ScriptEngine::new().with_permissions(store.clone());
+    let around = Arc::new(Around::default());
+    engine.service_workers().set_host(around.clone());
+    let rec = Arc::new(Recorder::new(site()));
+    let mut f = page_fixture(&engine, &rec, doc());
+    f.run(
+        "navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then(r => { globalThis.reg = r; });",
+    );
+    assert!(wait_until(
+        &mut f,
+        Duration::from_secs(10),
+        "typeof reg",
+        "object"
+    ));
+    f.run("globalThis.out = []; globalThis.keep = p => p.then(v => out.push(String(v)), e => out.push(e.name + ': ' + e.message)); keep(reg.showNotification()); keep(reg.showNotification('a'));");
+    let what = "TypeError: Failed to execute 'showNotification' on 'ServiceWorkerRegistration': ";
+    assert_eq!(
+        f.eval("out.join('|')"),
+        format!(
+            "{what}1 argument required, but only 0 present.|{what}No notification permission has been granted for this origin."
+        )
+    );
+    store.answer(
+        "https://example.com",
+        &[PermissionName::Notifications],
+        Answer::Allow,
+        0,
+    );
+    f.run("out.length = 0; (async () => { await reg.showNotification('a', { tag: 't', body: 'b', actions: [{ action: 'x', title: 'X' }] }); await reg.showNotification('c', { tag: 't' }); await reg.showNotification('d'); \
+           const all = await reg.getNotifications(), [n] = await reg.getNotifications({ tag: 't' }); out.push(all.length, n.title, n instanceof Notification); n.close(); out.push((await reg.getNotifications()).length); })();");
+    assert_eq!(f.eval("out.join()"), "2,c,true,1");
+    assert_eq!(
+        *around.log.lock().unwrap(),
+        [
+            r#"show a b [("x", "X")]"#,
+            "show c  []",
+            "show d  []",
+            "close Some(1)"
+        ]
+    );
+}
+
+/// The browser around: what service workers asked it for.
+#[derive(Default)]
+struct Around {
+    log: std::sync::Mutex<Vec<String>>,
+    ids: std::sync::Mutex<Vec<u64>>,
+    opened: std::sync::Mutex<Option<(u32, lumen_common::Url)>>,
+}
+
+impl lumen_script::ServiceWorkerHost for Around {
+    fn notification(&self, action: lumen_common::permissions::NotificationAction) {
+        use lumen_common::permissions::NotificationAction::{Close, Show};
+        let line = match action {
+            Show(n) => {
+                self.ids.lock().unwrap().push(n.id);
+                format!("show {} {} {:?}", n.title, n.body, n.actions)
+            }
+            Close(id) => {
+                let at = self.ids.lock().unwrap().iter().position(|i| *i == id);
+                format!("close {at:?}")
+            }
+        };
+        self.log.lock().unwrap().push(line);
+    }
+
+    fn open_window(&self, request: u32, url: lumen_common::Url) {
+        *self.opened.lock().unwrap() = Some((request, url));
+    }
+
+    fn focus(&self, _: lumen_common::msg::TabId) {}
+}
+
+const NOTES_SW: &str = r#"
+self.addEventListener('activate', e => e.waitUntil(clients.claim()));
+const say = async text => { for (const c of await clients.matchAll({ includeUncontrolled: true })) c.postMessage(text); };
+const why = async what => { try { return String(await what()); } catch (e) { return e.name + ': ' + e.message; } };
+self.onnotificationclose = e => e.waitUntil(say('closed ' + e.notification.title));
+self.addEventListener('notificationclick', e => e.waitUntil((async () => {
+  const n = e.notification;
+  await say(['clicked', n.title, e.action, n.data.list[1].getTime(), n.actions.length, e.isTrusted, n === e.notification].join());
+  if (e.action === 'open') {
+    const c = await clients.openWindow('/opened');
+    await say(['opened', c && c.url, c && c.type, c instanceof WindowClient].join());
+    // One window for a click.
+    await say(await why(() => clients.openWindow('/again')));
+  } else {
+    const [c] = await clients.matchAll();
+    const f = await c.focus();
+    await say(['focused', f.focused, f.id === c.id, c.id.length, c.frameType, c.visibilityState].join());
+    n.close();
+  }
+})()));
+self.onmessage = e => e.waitUntil((async () => {
+  const out = [];
+  out.push(Notification.permission, await why(() => new Notification('x')), await why(() => clients.openWindow('/x')), await why(() => clients.openWindow('http://[')));
+  out.push(await why(() => e.source.focus()), await why(() => new NotificationEvent('x', {})), 'onnotificationclick' in self);
+  await registration.showNotification('from worker', { body: 'b', tag: 't', data: { list: [1, new Date(5)] }, vibrate: [1, 2], actions: [{ action: 'open', title: 'Open' }] });
+  await registration.showNotification('replaced', { tag: 'r' });
+  await registration.showNotification('second', { tag: 'r', data: { list: [0, new Date(7)] } });
+  const ns = await registration.getNotifications();
+  out.push(ns.map(n => n.title), JSON.stringify(ns[0].actions), String(ns[0].vibrate), (await registration.getNotifications({ tag: 't' })).length);
+  await say(JSON.stringify(out));
+})());
+"#;
+
+fn notes_page() -> (Arc<ScriptEngine>, Arc<Around>, Arc<Recorder>, Fixture) {
+    use lumen_common::permissions::{Answer, PermissionName, PermissionStore};
+    let store = PermissionStore::in_memory();
+    store.answer(
+        "https://example.com",
+        &[PermissionName::Notifications],
+        Answer::Allow,
+        0,
+    );
+    let engine = Arc::new(ScriptEngine::new().with_permissions(store));
+    let around = Arc::new(Around::default());
+    engine.service_workers().set_host(around.clone());
+    let site = MapFetcher::new().with("https://example.com/sw.js", "text/javascript", NOTES_SW);
+    let rec = Arc::new(Recorder::new(site));
+    let mut f = page_fixture(&engine, &rec, support::doc());
+    f.run(
+        "window.said = []; navigator.serviceWorker.onmessage = e => said.push(e.data);
+         navigator.serviceWorker.register('/sw.js').then(r => { window.reg = r; });",
+    );
+    let controlled = "String(!!navigator.serviceWorker.controller)";
+    assert!(wait_until(
+        &mut f,
+        Duration::from_secs(15),
+        controlled,
+        "true"
+    ));
+    (engine, around, rec, f)
+}
+
+/// The texts are Chrome's.
+#[test]
+fn notifications_reach_the_worker_and_it_may_open_a_window() {
+    use lumen_common::permissions::NotificationEventKind::{Click, Close};
+    let (engine, around, rec, mut f) = notes_page();
+    let wait = |f: &mut Fixture, count: &str| {
+        let ok = wait_until(f, Duration::from_secs(10), "String(said.length)", count);
+        assert!(ok, "{} {:?}", f.eval("said.join('|')"), f.errors());
+    };
+    f.run("navigator.serviceWorker.controller.postMessage(1)");
+    wait(&mut f, "1");
+    assert_eq!(
+        f.eval("said[0]"),
+        r#"["granted","TypeError: Failed to construct 'Notification': Illegal constructor.","InvalidAccessError: Not allowed to open a window.","TypeError: 'http://[' is not a valid URL.","InvalidAccessError: Not allowed to focus a window.","TypeError: Failed to construct 'NotificationEvent': Failed to read the 'notification' property from 'NotificationEventInit': Required member is undefined.",true,["from worker","second"],"[{\"action\":\"open\",\"icon\":\"\",\"placeholder\":null,\"title\":\"Open\",\"type\":\"button\"}]","1",1]"#
+    );
+    assert_eq!(
+        *around.log.lock().unwrap(),
+        [
+            r#"show from worker b [("open", "Open")]"#,
+            "show replaced  []",
+            "show second  []"
+        ]
+    );
+    let ids = around.ids.lock().unwrap().clone();
+    let store = engine.permissions();
+    let origin = "https://example.com";
+
+    // Clicked: the worker focuses the page and closes the notification.
+    store.notification_event(origin, ids[2], Click, "");
+    wait(&mut f, "3");
+    assert_eq!(
+        f.eval("said.slice(1).join('|')"),
+        "clicked,second,,7,0,true,true|focused,true,true,36,top-level,visible"
+    );
+    let closed = around.log.lock().unwrap().last().cloned();
+    assert_eq!(closed.as_deref(), Some("close Some(2)"));
+
+    // Its button opens a window.
+    store.notification_event(origin, ids[0], Click, "open");
+    wait(&mut f, "4");
+    let started = std::time::Instant::now();
+    let (request, url) = loop {
+        if let Some(opened) = around.opened.lock().unwrap().take() {
+            break opened;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(url.as_str(), "https://example.com/opened");
+    let tab = lumen_common::msg::TabId(77);
+    engine
+        .service_workers()
+        .window_opened(request, Some(tab), &url);
+    let mut opened = page_fixture(&engine, &rec, support::doc());
+    {
+        let mut host = opened.host.borrow_mut();
+        host.doc.url = url;
+        host.tab = Some(tab);
+    }
+    opened.ctx.run_pending(std::time::Instant::now());
+    wait(&mut f, "6");
+    assert_eq!(
+        f.eval("said.slice(3).join('|')"),
+        "clicked,from worker,open,5,1,true,true|opened,https://example.com/opened,window,true\
+         |InvalidAccessError: Not allowed to open a window."
+    );
+
+    // The user closes the other one; the page sees what is left.
+    store.notification_event(origin, ids[0], Close, "");
+    wait(&mut f, "7");
+    assert_eq!(f.eval("said[6]"), "closed from worker");
+    f.run(
+        "reg.showNotification('from page', { data: [1] }).then(() => reg.getNotifications())
+           .then(l => { window.left = l.map(n => [n.title, n.data[0], n instanceof Notification].join()).join('|'); l[0].close(); return reg.getNotifications(); })
+           .then(l => { left += '|' + l.length; });",
+    );
+    let left = "String(window.left)";
+    let want = "from page,1,true|0";
+    assert!(
+        wait_until(&mut f, Duration::from_secs(5), left, want),
+        "{}",
+        f.eval(left)
+    );
+}
+
+/// What the network says to a navigation is there for the worker, asked for
+/// with the header the page set.
+#[test]
+fn navigation_preload_is_real() {
+    let sw = r#"
+self.addEventListener('activate', e => e.waitUntil(clients.claim()));
+self.addEventListener('fetch', e => {
+  if (e.request.url.endsWith('/page')) e.respondWith((async () => {
+    const r = await e.preloadResponse;
+    return new Response(r ? [r.type, r.status, r.url, await r.text(), e.clientId, e.resultingClientId.length, e.request.mode, e.request.redirect, e.request.destination].join() : 'none');
+  })());
+});"#;
+    let site = MapFetcher::new()
+        .with("https://example.com/sw.js", "text/javascript", sw)
+        .with("https://example.com/page", "text/html", "network");
+    let engine = ScriptEngine::new();
+    let rec = Arc::new(Recorder::new(site));
+    let mut f = page_fixture(&engine, &rec, support::doc());
+    f.run("navigator.serviceWorker.register('/sw.js').then(r => { window.reg = r; });");
+    let controlled = "String(!!navigator.serviceWorker.controller)";
+    assert!(wait_until(
+        &mut f,
+        Duration::from_secs(15),
+        controlled,
+        "true"
+    ));
+    let url = lumen_common::Url::parse("https://example.com/page").unwrap();
+    let navigate = || {
+        let request = lumen_common::net::Request::from_browser(
+            url.clone(),
+            lumen_common::net::Destination::Document,
+        );
+        let response = f.services.fetcher.fetch(&request).expect("response");
+        String::from_utf8(response.body).expect("text")
+    };
+    assert_eq!(navigate(), "none");
+    f.run(
+        "window.out = []; const p = reg.navigationPreload;
+         (async () => {
+           out.push(p === reg.navigationPreload, String(p), JSON.stringify(await p.getState()));
+           await p.enable(); await p.setHeaderValue('a b');
+           out.push(JSON.stringify(await p.getState()), await p.setHeaderValue('a\\nb').catch(e => e.message));
+         })();",
+    );
+    assert!(wait_until(
+        &mut f,
+        Duration::from_secs(5),
+        "String(out.length)",
+        "5"
+    ));
+    assert_eq!(
+        f.eval("out.join('|')"),
+        "true|[object NavigationPreloadManager]|{\"enabled\":false,\"headerValue\":\"true\"}\
+         |{\"enabled\":true,\"headerValue\":\"a b\"}\
+         |Failed to execute 'setHeaderValue' on 'NavigationPreloadManager': The string provided to setHeaderValue ('a\nb') is not a valid HTTP header field value."
+    );
+    let navigate = || {
+        let request = lumen_common::net::Request::from_browser(
+            url.clone(),
+            lumen_common::net::Destination::Document,
+        );
+        let response = f.services.fetcher.fetch(&request).expect("response");
+        String::from_utf8(response.body).expect("text")
+    };
+    assert_eq!(
+        navigate(),
+        "basic,200,https://example.com/page,network,,36,navigate,manual,document"
+    );
+    let asked = rec.requests();
+    let preload = asked.iter().rfind(|r| r.url == url).expect("the preload");
+    assert!(preload.headers.contains(&(
+        "Service-Worker-Navigation-Preload".to_owned(),
+        "a b".to_owned()
+    )));
+}

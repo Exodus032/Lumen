@@ -3,7 +3,7 @@
 //!
 //! [`VideoDecoder`] and [`AudioDecoder`] dispatch over the container's codec
 //! family so the player's decode threads stay codec-agnostic: H.264, HEVC,
-//! AV1, VP8 and VP9 video; AAC, Opus, FLAC, Vorbis and PCM audio.
+//! AV1, VP8 and VP9 video; AAC, MP3, Opus, FLAC, Vorbis and PCM audio.
 
 #[cfg(windows)]
 pub use crate::sys::{AacDecoder, H264Decoder, OpusDecoder, StoreCodec, StoreDecoder};
@@ -14,6 +14,7 @@ use std::sync::LazyLock;
 use lumen_common::Error;
 
 use crate::audio::flac::FlacDecoder;
+use crate::audio::mpeg::Mp3Decoder;
 #[cfg(windows)]
 use crate::audio::opus::{Layout, MultistreamDecoder};
 use crate::audio::vorbis::VorbisDecoder;
@@ -282,6 +283,8 @@ pub enum AudioDecoder {
     Vorbis(VorbisDecoder, Option<Vec<f32>>),
     /// As with surround Opus.
     Flac(FlacDecoder, Option<Vec<f32>>),
+    /// As with surround Opus.
+    Mp3(Mp3Decoder, Option<Vec<f32>>),
     Pcm {
         format: PcmFormat,
         rate: u32,
@@ -319,6 +322,9 @@ impl AudioDecoder {
                 FlacDecoder::new(*rate, *channels, *bits),
                 None,
             )),
+            Codec::Mp3 { rate, channels } => {
+                Ok(AudioDecoder::Mp3(Mp3Decoder::new(*rate, *channels), None))
+            }
             Codec::Vorbis { codec_private, .. } => {
                 VorbisDecoder::new(codec_private).map(|decoder| AudioDecoder::Vorbis(decoder, None))
             }
@@ -349,6 +355,7 @@ impl AudioDecoder {
                 *ready = Some(decoder.decode(data)?);
             }
             AudioDecoder::Vorbis(decoder, ready) => *ready = Some(decoder.decode(data)),
+            AudioDecoder::Mp3(decoder, ready) => *ready = Some(decoder.decode(data)),
             AudioDecoder::Flac(decoder, ready) => {
                 *ready = None;
                 *ready = Some(decoder.decode(data)?);
@@ -368,6 +375,7 @@ impl AudioDecoder {
             AudioDecoder::OpusSurround(_, ready) => Ok(ready.take()),
             AudioDecoder::Vorbis(_, ready)
             | AudioDecoder::Flac(_, ready)
+            | AudioDecoder::Mp3(_, ready)
             | AudioDecoder::Pcm { ready, .. } => Ok(ready.take()),
         }
     }
@@ -382,6 +390,7 @@ impl AudioDecoder {
             AudioDecoder::OpusSurround(decoder, _) => decoder.sample_rate(),
             AudioDecoder::Vorbis(decoder, _) => decoder.sample_rate(),
             AudioDecoder::Flac(decoder, _) => decoder.sample_rate(),
+            AudioDecoder::Mp3(decoder, _) => decoder.sample_rate(),
             AudioDecoder::Pcm { rate, .. } => *rate,
         }
     }
@@ -396,6 +405,7 @@ impl AudioDecoder {
             AudioDecoder::OpusSurround(decoder, _) => decoder.channels(),
             AudioDecoder::Vorbis(decoder, _) => decoder.channels(),
             AudioDecoder::Flac(decoder, _) => decoder.channels(),
+            AudioDecoder::Mp3(decoder, _) => decoder.channels(),
             AudioDecoder::Pcm { channels, .. } => *channels,
         }
     }

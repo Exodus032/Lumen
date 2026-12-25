@@ -806,6 +806,8 @@ pub(crate) struct Shared {
     /// This document's service worker client endpoint (created lazily when
     /// the page touches `navigator.serviceWorker`).
     pub sw_client: RefCell<Option<Arc<crate::sw::SwClient>>>,
+    /// Whether the document needs one was asked.
+    pub sw_checked: Cell<bool>,
     hub_realm: Cell<Option<u64>>,
     /// Events of this document's workers, ports and channels, in the order
     /// they were sent.
@@ -976,6 +978,7 @@ impl Shared {
             shared_workers,
             sw,
             sw_client: RefCell::new(None),
+            sw_checked: Cell::new(false),
             hub_realm: Cell::new(None),
             events_tx,
             events,
@@ -1224,11 +1227,18 @@ impl Shared {
         if let Some(client) = self.sw_client.borrow().as_ref() {
             return client.id;
         }
+        let (tab, view) = {
+            let host = self.host.borrow();
+            (host.tab(), host.viewport())
+        };
         let client = self.sw.new_client(
             self.doc_url(),
             self.origin_key().as_str().to_owned(),
+            tab,
+            self.is_frame.get(),
             self.waker.borrow().clone(),
         );
+        client.set_view(view.visible, view.focused);
         let id = client.id;
         *self.sw_client.borrow_mut() = Some(client);
         id

@@ -134,7 +134,7 @@ fn color_value(c: Color, origin: Option<ColorOrigin>) -> String {
 /// Number formatting for color channels, like Blink: six significant
 /// digits, fixed notation for decimal exponents −6…5, scientific with five
 /// decimals otherwise (`1.00000e-7`, `1.23457e+6`).
-fn cnum(v: f32) -> String {
+pub(crate) fn cnum(v: f32) -> String {
     if !v.is_finite() || v == 0.0 {
         return "0".into();
     }
@@ -163,7 +163,7 @@ fn cnum(v: f32) -> String {
 }
 
 /// The CSS text of a computed color in its own color space.
-fn color_origin(o: ColorOrigin) -> String {
+pub(crate) fn color_origin(o: ColorOrigin) -> String {
     let (function, space) = match o.space {
         ColorSpace::Srgb => ("color", Some("srgb")),
         ColorSpace::SrgbLinear => ("color", Some("srgb-linear")),
@@ -574,13 +574,14 @@ fn grid_areas(rows: &[std::sync::Arc<str>]) -> String {
     }
 }
 
-fn family(f: &FontFamily) -> String {
+pub(crate) fn family(f: &FontFamily) -> String {
     match f {
         FontFamily::Named(n) => {
-            if n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            let plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
+            if n.chars().all(plain) && !n.starts_with(|c: char| c.is_ascii_digit()) {
                 n.clone()
             } else {
-                format!("\"{n}\"")
+                format!("\"{}\"", n.replace('\\', "\\\\").replace('"', "\\\""))
             }
         }
         FontFamily::Serif => "serif".into(),

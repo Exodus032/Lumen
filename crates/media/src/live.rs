@@ -343,6 +343,8 @@ impl MediaPlayer for LivePlayer {
             frames_decoded: presented,
             frames_dropped: 0,
             frames_presented: presented,
+            audio_bytes_decoded: 0,
+            video_bytes_decoded: 0,
         }
     }
 

@@ -250,43 +250,6 @@ fn mse_parser_rejects_media_before_initialization() {
     assert!(error.contains("initialization"), "{error}");
 }
 
-#[test]
-fn mse_parser_timestamp_offset_and_window() {
-    let data = video_fixture();
-    let mut parser = webm::SegmentParser::new();
-    let mut samples = Vec::new();
-    for chunk in data.chunks(4096) {
-        let append = parser.append(chunk).expect("append");
-        samples.extend(append.samples);
-    }
-    assert!(!samples.is_empty());
-    let baseline = samples
-        .iter()
-        .map(|sample| sample.pts)
-        .fold(f64::INFINITY, f64::min);
-
-    let mut parser = webm::SegmentParser::new();
-    parser.timestamp_offset = 10.0;
-    parser.window = Some((10.2, 10.8));
-    let mut windowed = Vec::new();
-    for chunk in data.chunks(4096) {
-        let append = parser.append(chunk).expect("append");
-        windowed.extend(append.samples);
-    }
-    assert!(!windowed.is_empty());
-    for sample in &windowed {
-        assert!(sample.pts >= 10.2 - 1e-6, "{} ", sample.pts);
-    }
-    assert!(
-        windowed
-            .iter()
-            .map(|sample| sample.pts)
-            .fold(f64::INFINITY, f64::min)
-            < 10.8
-    );
-    assert!(baseline.abs() < 0.5);
-}
-
 #[cfg(windows)]
 mod platform {
     use super::*;
