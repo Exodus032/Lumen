@@ -2,6 +2,7 @@
 
 pub mod av1;
 pub mod boxes;
+pub mod crypt;
 pub mod fragment;
 pub mod hevc;
 pub mod moov;

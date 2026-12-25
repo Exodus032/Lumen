@@ -17,6 +17,7 @@
 //! - [`source`]: bounded `Range` progressive loading
 //! - [`track_buffer`]: coded-frame buffers of files
 //! - [`source_track`]: coded frames of a `SourceBuffer`
+//! - [`crypt`]: Common Encryption and WebM encryption
 //! - [`convert`]: NV12 → RGBA (BT.601/709, crop, 2:1 downscale)
 //! - [`surface`]: the shared, double-buffered video surface
 //! - `capture`: cameras and microphones, real and fake
@@ -37,6 +38,7 @@ pub mod audio;
 pub mod av1;
 pub mod capture;
 pub mod convert;
+pub mod crypt;
 pub mod decode;
 #[cfg(windows)]
 pub mod encode;

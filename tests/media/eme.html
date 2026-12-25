@@ -1,0 +1,84 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Encrypted media</title>
+<!-- Files: cargo run -p lumen-media --example encrypt -- tests/media/out
+     `await run(name)` in the console (or ?case=name) plays a case and gives its events. -->
+<select id="cases"></select>
+<pre id="log"></pre>
+<script>
+const CLEAR_KEY = 'org.w3.clearkey';
+const V = 'video/mp4; codecs="avc1.42E01E"', A = 'audio/mp4; codecs="mp4a.40.2"';
+const b64 = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const KEY = Array.from('0123456789abcdef', c => c.charCodeAt(0)), KEY_ID = Array.from({ length: 16 }, (_, i) => 16 + i);
+// Key and id number `n` (rotating ones).
+const key = n => [KEY_ID, KEY].map(([first, ...rest]) => [first ^ n, ...rest]);
+const jwk = (n, k = key(n)[1]) => ({ kty: 'oct', kid: b64(key(n)[0]), k: b64(k) });
+const mse = name => ({ video: `eme-${name}-v.mp4`, audio: `eme-${name}-a.mp4` });
+// When keys are given: `early` (before the source), `event` (on `encrypted`),
+// `late` (MediaKeys at once, keys after half a second), `none`, `wrong`.
+const CASES = {
+  cenc: { ...mse('cenc'), when: 'event' }, cbcs: { ...mse('cbcs'), when: 'event' }, cens: { ...mse('cens'), when: 'event' }, cbc1: { ...mse('cbc1'), when: 'event' },
+  aux: { ...mse('aux'), when: 'event' }, early: { ...mse('cenc'), when: 'early' }, late: { ...mse('cenc'), when: 'late' }, none: { ...mse('cenc'), when: 'none' },
+  empty: { ...mse('cenc'), when: 'empty' }, wrong: { ...mse('cenc'), when: 'wrong' }, rotate: { ...mse('rotate'), when: 'event', keys: 5 },
+  rotatelate: { ...mse('rotate'), when: 'request' }, lead: { ...mse('lead'), when: 'event' }, leadlate: { ...mse('lead'), when: 'late' }, leadnone: { ...mse('lead'), when: 'none' },
+  half: { video: 'eme-cenc-v.mp4', audio: 'eme-clear-a.mp4', when: 'event' }, vp9mp4: { video: 'eme-vp9.mp4', type: 'video/mp4; codecs="vp09.00.10.08"', when: 'event' },
+  webm: { src: 'eme-vp9.webm', when: 'event' }, webm8: { src: 'eme-vp8.webm', when: 'event' }, webmnone: { src: 'eme-vp9.webm', when: 'none' },
+  whole: { src: 'eme-whole-cenc.mp4', when: 'event' }, wholecbcs: { src: 'eme-whole-cbcs.mp4', when: 'event' }, wholenone: { src: 'eme-whole-cenc.mp4', when: 'none' },
+  audio: { audio: 'eme-cenc-a.mp4', when: 'event' }, audiolate: { audio: 'eme-cbcs-a.mp4', when: 'late' },
+  clear: { video: 'eme-clear-v.mp4', audio: 'eme-clear-a.mp4', when: 'none' }, clearkeys: { video: 'eme-clear-v.mp4', audio: 'eme-clear-a.mp4', when: 'early' },
+};
+const EVENTS = 'loadstart durationchange loadedmetadata loadeddata canplay canplaythrough playing waiting encrypted waitingforkey ended error stalled suspend abort emptied pause play seeking seeked'.split(' ');
+async function run(name, limit = 12000) {
+  const c = CASES[name], log = [], start = performance.now();
+  const say = (...a) => log.push(a.join(' '));
+  const v = document.createElement('video');
+  document.querySelector('video')?.remove();
+  document.body.append(v);
+  v.muted = true;
+  window.v = v;
+  let done;
+  const over = new Promise(r => { done = r; });
+  for (const type of EVENTS) v.addEventListener(type, e => {
+    say(type, 'r' + v.readyState, type === 'encrypted' ? `${e.initDataType} ${e.initData && e.initData.byteLength}` : type === 'error' ? `${v.error.code} ${v.error.message}` : '');
+    if (type === 'ended' || type === 'error') done();
+  });
+  const access = await navigator.requestMediaKeySystemAccess(CLEAR_KEY, [{ initDataTypes: ['cenc', 'webm', 'keyids'], videoCapabilities: [{ contentType: V }] }]);
+  const keys = await access.createMediaKeys();
+  const give = async (list, type = 'keyids', data = new TextEncoder().encode(JSON.stringify({ kids: list.map(k => k.kid) }))) => {
+    const s = keys.createSession();
+    s.onmessage = e => { say('message', new TextDecoder().decode(e.message)); if (list) s.update(new TextEncoder().encode(JSON.stringify({ keys: list }))).then(() => say('updated'), e => say('update', e)); };
+    s.onkeystatuseschange = () => say('keystatuses', [...s.keyStatuses.values()]);
+    await s.generateRequest(type, data);
+  };
+  const all = Array.from({ length: c.keys || 1 }, (_, i) => jwk(i));
+  if (c.when === 'early') { await v.setMediaKeys(keys); await give(all); }
+  if (c.when === 'event') { let once; v.addEventListener('encrypted', e => { if (once) return; once = true; v.setMediaKeys(keys).then(() => { say('keysset'); return give(all, e.initDataType, e.initData); }); }); }
+  if (c.when === 'request') { await v.setMediaKeys(keys); v.addEventListener('encrypted', e => { const s = keys.createSession(); s.onmessage = m => { const { kids } = JSON.parse(new TextDecoder().decode(m.message)); setTimeout(() => s.update(new TextEncoder().encode(JSON.stringify({ keys: kids.map(kid => all.concat([1, 2, 3, 4, 5].map(n => jwk(n))).find(k => k.kid === kid)) }))), 100); }; s.generateRequest(e.initDataType, e.initData); }); }
+  if (c.when === 'late' || c.when === 'empty') await v.setMediaKeys(keys);
+  if (c.when === 'late') setTimeout(() => give(all), 1500);
+  if (c.when === 'wrong') { await v.setMediaKeys(keys); await give([jwk(0, KEY_ID)]); }
+  const played = () => v.play().then(() => say('play() ok'), e => say('play()', e.name));
+  if (c.src) { v.src = 'out/' + c.src; played(); } else {
+    const ms = new MediaSource();
+    v.src = URL.createObjectURL(ms);
+    played();
+    await new Promise(r => { ms.onsourceopen = r; });
+    ms.onsourceopen = null;
+    const parts = [[c.type || V, c.video], [A, c.audio]].filter(p => p[1]);
+    const data = await Promise.all(parts.map(p => fetch('out/' + p[1]).then(r => r.arrayBuffer())));
+    const buffers = parts.map(p => ms.addSourceBuffer(p[0]));
+    for (const [i, sb] of buffers.entries()) {
+      const ok = await new Promise(r => { sb.onupdateend = () => r(true); sb.onerror = () => { say('append error'); r(false); }; sb.appendBuffer(data[i]); });
+      if (!ok) break;
+    }
+    if (ms.readyState === 'open') ms.endOfStream();
+  }
+  await Promise.race([over, new Promise(r => setTimeout(r, limit))]);
+  await new Promise(r => setTimeout(r, 100));
+  const q = v.getVideoPlaybackQuality();
+  say('end', 'r' + v.readyState, 'n' + v.networkState, 't' + v.currentTime.toFixed(1), v.paused ? 'paused' : 'playing', q.totalVideoFrames > 10 ? 'pictures' : 'none', v.webkitAudioDecodedByteCount > 500 ? 'sound' : 'silent', v.videoWidth);
+  return log.join('\n');
+}
+cases.append(...Object.keys(CASES).map(c => new Option(c)));
+cases.onchange = async () => { document.getElementById('log').textContent = await run(cases.value); };
+</script>

@@ -152,7 +152,7 @@ fn spy() -> String {
 const TOUCH_DOCUMENT: &str = "\
     const chunks = 'ReadableStream AudioParam caches URL MutationObserver customElements Intl \
       ImageData WebAssembly Range Worker DOMRect MediaError RadioNodeList PermissionStatus CSS \
-      SVGRect XPathResult trustedTypes URLPattern Touch SVGAngle indexedDB WebSocket WebGLRenderingContext ServiceWorker RTCPeerConnection MediaStream MediaRecorder'.split(/ +/); \
+      SVGRect XPathResult trustedTypes URLPattern Touch SVGAngle indexedDB WebSocket WebGLRenderingContext ServiceWorker RTCPeerConnection MediaStream MediaRecorder MediaKeys'.split(/ +/); \
     globalThis.kinds = ''; \
     for (let i = 0; i < chunks.length; i++) kinds += typeof globalThis[chunks[i]] + ' '; \
     document.queryCommandSupported('copy'); \
@@ -172,7 +172,9 @@ const TOUCH_DOCUMENT: &str = "\
     document.createElement('video').canPlayType('video/mp4'); \
     try { new AudioContext(); } catch (_) {} \
     const cap = cv.captureStream(), tr = cap.getTracks()[0]; tr.enabled = false; tr.getSettings(); tr.applyConstraints({ width: 2 }); tr.clone().stop(); \
-    MediaRecorder.isTypeSupported('video/mp4'); document.createElement('video').srcObject = cap; navigator.mediaDevices.ondevicechange = () => {}; \
+    MediaRecorder.isTypeSupported('video/mp4'); document.createElement('video').srcObject = cap; \
+    navigator.requestMediaKeySystemAccess('org.w3.clearkey', [{ audioCapabilities: [{ contentType: 'audio/mp4; codecs="mp4a.40.2"' }] }]).then(a => a.createMediaKeys()) \
+      .then(k => { k.createSession().generateRequest('webm', new Uint8Array(2)); document.createElement('video').setMediaKeys(k); }); navigator.mediaDevices.ondevicechange = () => {}; \
     navigator.mediaDevices.getUserMedia({ video: true }).catch(() => {}); \
     fetch('/none').catch(() => {}); new Blob(['x']).text(); crypto.getRandomValues(new Uint8Array(4)); \
     new DOMParser().parseFromString('<a>1</a>', 'text/xml').evaluate('/a', document, null, 0, null); \

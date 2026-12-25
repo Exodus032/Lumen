@@ -26,7 +26,7 @@ use lumen_common::forms::{InputType, TextSelection, Validity, ValidityFlags};
 use lumen_common::geom::{Point, Rect, Size};
 use lumen_common::layout::{LayoutEngine, LayoutInput, LayoutTree};
 use lumen_common::media::{
-    AppendError, AppendResult, CanPlay, MediaPlayer, MediaService, PlayerEvent, PlayerSource,
+    AppendError, AppendResult, CanPlay, ContentKeys, MediaPlayer, MediaService, PlayerEvent, PlayerSource,
     PlayerState, VideoSurfaceRef,
 };
 use lumen_common::msg::{
@@ -1666,6 +1666,8 @@ pub struct FakePlayerState {
     /// 0: succeed, 1: `QuotaExceeded`, 2: `Decode`.
     pub fail_append: AtomicU8,
     pub timestamp_offset: Mutex<f64>,
+    /// `setMediaKeys()`.
+    pub keys: Mutex<Option<Arc<ContentKeys>>>,
 }
 
 impl Default for FakePlayerState {
@@ -1687,6 +1689,7 @@ impl Default for FakePlayerState {
             next_sb: AtomicU32::new(1),
             fail_append: AtomicU8::new(0),
             timestamp_offset: Mutex::new(0.0),
+            keys: Mutex::default(),
         }
     }
 }
@@ -1835,6 +1838,9 @@ impl MediaPlayer for FakePlayer {
     fn end_of_stream(&mut self) {
         self.state.push(PlayerEvent::Ended);
     }
+    fn set_keys(&mut self, keys: Option<Arc<ContentKeys>>) {
+        *self.state.keys.lock().unwrap() = keys;
+    }
 }
 
 /// A `MediaService` that records requests and lets tests script every
@@ -1847,6 +1853,8 @@ pub struct FakeMedia {
     pub auto: Mutex<Vec<PlayerEvent>>,
     pub size: Mutex<Option<(u32, u32)>>,
     pub created: Mutex<Vec<String>>,
+    /// More codecs for Media Source Extensions.
+    pub codecs: Mutex<Vec<&'static str>>,
 }
 
 impl FakeMedia {
@@ -1857,6 +1865,7 @@ impl FakeMedia {
             auto: Mutex::new(Vec::new()),
             size: Mutex::new(None),
             created: Mutex::new(Vec::new()),
+            codecs: Mutex::default(),
         })
     }
 
@@ -1903,7 +1912,10 @@ impl MediaService for FakeMedia {
     }
 
     fn is_type_supported(&self, mime: &str) -> bool {
-        self.can_play_type(mime) != CanPlay::No
+        let named = mime.split_once("codecs=\"").map_or("", |(_, rest)| rest);
+        let mut named = named.trim_end_matches('"').split(',');
+        let more = self.codecs.lock().unwrap();
+        named.all(|codec| more.contains(&codec)) || self.can_play_type(mime) != CanPlay::No
     }
 
     fn create_player(
