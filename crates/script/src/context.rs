@@ -9,7 +9,7 @@ use lumen_common::dom::NodeId;
 use lumen_common::msg::{ConsoleLevel, Key, KeyEvent, MouseButton, NamedKey};
 use lumen_common::net::POLICY_REFUSAL;
 use lumen_common::script::{
-    ChildRealms, DomEvent, EventDetail, EventTarget, InputKind, MediaControl, NavigateEvent,
+    ChildRealms, DomEvent, EventDetail, EventTarget, InputKind, Leave, MediaControl, NavigateEvent,
     NavigateResult, NavigationType, PostedMessage, ResourceTiming, ScriptContext, ScriptHost,
 };
 use lumen_common::{EngineServices, Url};
@@ -50,7 +50,11 @@ type CompiledPattern = (Box<str>, Option<Persistent<Object<'static>>>);
 /// synchronously by `appendChild`) directly on the raw context. See
 /// [`crate::shared::RealmRegistry::depth`].
 #[allow(unsafe_code)]
-fn enter<R>(shared: &Shared, context: &Context, f: impl for<'js> FnOnce(Ctx<'js>) -> R) -> R {
+pub(crate) fn enter<R>(
+    shared: &Shared,
+    context: &Context,
+    f: impl for<'js> FnOnce(Ctx<'js>) -> R,
+) -> R {
     struct Entry<'a>(&'a crate::shared::RealmRegistry);
     impl Drop for Entry<'_> {
         fn drop(&mut self) {
@@ -76,9 +80,9 @@ fn enter<R>(shared: &Shared, context: &Context, f: impl for<'js> FnOnce(Ctx<'js>
 /// [`ChildFactory`]).
 pub(crate) struct Linker {
     // Field order: JS values before the runtime.
-    internals: Persistent<Object<'static>>,
-    shared: Rc<Shared>,
-    context: Context,
+    pub internals: Persistent<Object<'static>>,
+    pub shared: Rc<Shared>,
+    pub context: Context,
     runtime: Runtime,
 }
 
@@ -406,6 +410,9 @@ impl JsContext {
                 runtime: runtime.clone(),
             })
         });
+        if let Some(linker) = &linker {
+            shared.realms.link(shared.doc_id, linker);
+        }
         JsContext {
             linker,
             internals,
@@ -783,10 +790,17 @@ impl JsContext {
             HubEvent::Broadcast { sub, wire, origin } => {
                 self.call::<_, ()>(ctx, i, "broadcastMessage", (sub, wire, origin));
             }
-            HubEvent::Storage { key, old, new, url } => {
+            HubEvent::Storage {
+                session,
+                key,
+                old,
+                new,
+                url,
+            } => {
                 // `StorageEvent` and `localStorage` live in the `win` chunk.
                 self.call::<_, ()>(ctx, i, "loadChunk", ("win",));
-                self.call::<_, ()>(ctx, i, "storageEvent", (key, old, new, url));
+                let args = (session, key, old, new, url);
+                self.call::<_, ()>(ctx, i, "storageEvent", args);
             }
             // Only realms that loaded the `perm` chunk subscribe.
             HubEvent::Permission { dismissed } => {
@@ -1674,6 +1688,10 @@ impl ScriptContext for JsContext {
         let started = Instant::now();
         self.meet_service_workers();
         let s = self.shared.clone();
+        // (Nothing happens in a document that was left.)
+        if s.left.get() {
+            return;
+        }
         s.clock.set(Some(now));
         s.last_pending.set(Some(now));
         self.run(|ctx, i| {
@@ -1696,6 +1714,9 @@ impl ScriptContext for JsContext {
 
     fn next_wakeup(&self) -> Option<Instant> {
         let s = &self.shared;
+        if s.left.get() {
+            return None;
+        }
         let timer = s.timers.borrow().next_due(s.timers_unthrottled());
         // Polls are due an interval after the last `run_pending` (relative
         // to `Instant::now()` they would never come due: a page with a
@@ -1950,7 +1971,7 @@ impl ScriptContext for JsContext {
     }
 
     fn set_visible(&mut self, visible: bool) {
-        if self.shared.visible.replace(visible) == visible {
+        if self.shared.left.get() || self.shared.visible.replace(visible) == visible {
             return;
         }
         if visible {
@@ -1963,6 +1984,18 @@ impl ScriptContext for JsContext {
             EventTarget::Node(NodeId::ROOT),
             &DomEvent::simple("visibilitychange", true, false),
         );
+    }
+
+    fn before_unload(&mut self, reload: bool, show: bool) -> Leave {
+        crate::leave::ask(&self.shared, reload, show)
+    }
+
+    fn unload(&mut self) {
+        crate::leave::unload(&self.shared);
+    }
+
+    fn guards(&self) -> bool {
+        self.shared.guarded.get()
     }
 
     fn collect_garbage(&mut self) {

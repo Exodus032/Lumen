@@ -20,15 +20,16 @@ use std::time::{Duration, Instant};
 use lumen_common::capture_use;
 use lumen_common::fetch::check_local;
 use lumen_common::msg::{
-    ConsoleLevel, ConsoleMessage, DialogReply, Disposition, EngineCommand, EngineEvent, EventSink,
-    Frame, InputEvent, KeyEvent, LoadKind, PostData, SessionEntry, TabId, TabMemory, TabSpawner,
-    TextInputState,
+    ConsoleLevel, ConsoleMessage, DialogKind, DialogReply, Disposition, EngineCommand, EngineEvent,
+    EventSink, Frame, InputEvent, KeyEvent, LoadKind, PostData, SessionEntry, TabId, TabMemory,
+    TabSpawner, TextInputState,
 };
 use lumen_common::net::{Destination, Initiator, is_internal_page};
 use lumen_common::rtc;
 use lumen_common::script::PostedMessage;
 use lumen_common::security::Sandbox;
 use lumen_common::style::{ColorScheme, Cursor};
+use lumen_common::web_storage::SessionStorage;
 use lumen_common::{Error, Origin, Point, Size, Url};
 
 use crate::bubble::Bubble;
@@ -95,6 +96,32 @@ enum Pending {
     /// The page's (link, `location`, the opener).
     Page,
 }
+
+/// A tab as it was before a navigation its page may refuse
+/// ([`EngineEvent::Stayed`]).
+#[derive(Debug)]
+struct Before {
+    session: SessionHistory,
+    title: String,
+    nav_target: Option<Url>,
+    nav_state_origin: Option<Origin>,
+    accepting: bool,
+    loading: bool,
+    pending: Pending,
+    pending_entry: bool,
+    pending_scroll: Option<Point>,
+    awaiting_first_frame: bool,
+}
+
+/// The page is asked whether its tab may close ([`EngineCommand::AskClose`]).
+#[derive(Clone, Copy, Debug)]
+struct Closing {
+    /// When the tab closes without an answer; `None` while the user decides.
+    until: Option<Instant>,
+}
+
+/// How long a page may take to say whether its tab may close.
+const CLOSE_WAIT: Duration = Duration::from_millis(1500);
 
 /// One tab. While live it owns an engine command channel; the rest is the
 /// snapshot that survives discarding.
@@ -194,6 +221,16 @@ pub struct Tab {
     /// The current document is the built-in PDF viewer
     /// (`EngineEvent::PdfViewer`): Ctrl+wheel zooms the PDF.
     pdf_viewer: bool,
+    session_storage: SessionStorage,
+    /// What the tab the page opens next starts with
+    /// ([`EngineEvent::CopiedSession`]).
+    copied_session: Option<SessionStorage>,
+    /// The page wants to be asked before it is left.
+    guarded: bool,
+    before: Option<Box<Before>>,
+    closing: Option<Closing>,
+    /// The page let its tab go, as the whole window closes.
+    let_go: bool,
 }
 
 impl Tab {
@@ -244,7 +281,69 @@ impl Tab {
             opener_origin: None,
             popups: Vec::new(),
             pdf_viewer: false,
+            session_storage: SessionStorage::default(),
+            copied_session: None,
+            guarded: false,
+            before: None,
+            closing: None,
+            let_go: false,
         }
+    }
+
+    /// A navigation of the document that is shown is about to be sent: keep
+    /// what comes back if the page refuses it.
+    fn remember(&mut self) {
+        if !self.guarded || !self.is_live() || self.before.is_some() {
+            return;
+        }
+        self.before = Some(Box::new(Before {
+            session: self.session.clone(),
+            title: self.title.clone(),
+            nav_target: self.nav_target.clone(),
+            nav_state_origin: self.nav_state_origin.clone(),
+            accepting: self.accepting,
+            loading: self.loading,
+            pending: self.pending,
+            pending_entry: self.pending_entry,
+            pending_scroll: self.pending_scroll,
+            awaiting_first_frame: self.awaiting_first_frame,
+        }));
+    }
+
+    /// The page refused the navigation: everything is as before.
+    fn stay(&mut self) {
+        self.dialog = None;
+        let Some(before) = self.before.take() else {
+            // (It began to object just now.)
+            self.loading = false;
+            self.pending = Pending::None;
+            if std::mem::take(&mut self.pending_entry) {
+                self.session.pop();
+            }
+            return;
+        };
+        let Before {
+            session,
+            title,
+            nav_target,
+            nav_state_origin,
+            accepting,
+            loading,
+            pending,
+            pending_entry,
+            pending_scroll,
+            awaiting_first_frame,
+        } = *before;
+        self.session = session;
+        self.title = title;
+        self.nav_target = nav_target;
+        self.nav_state_origin = nav_state_origin;
+        self.accepting = accepting;
+        self.loading = loading;
+        self.pending = pending;
+        self.pending_entry = pending_entry;
+        self.pending_scroll = pending_scroll;
+        self.awaiting_first_frame = awaiting_first_frame;
     }
 
     pub fn id(&self) -> TabId {
@@ -282,6 +381,9 @@ impl Tab {
         self.origin = Origin::new_opaque();
         self.pending = Pending::None;
         self.internal = false;
+        self.guarded = false;
+        self.before = None;
+        self.closing = None;
     }
 
     #[cfg(test)]
@@ -411,6 +513,8 @@ pub struct TabManager {
     clipboard: Arc<dyn Clipboard>,
     /// Recently closed tabs, oldest first (Ctrl+Shift+T pops the last).
     closed: Vec<ClosedTab>,
+    /// The window closes once every page has let its tab go.
+    closing_window: bool,
     /// Hands the history to `about:history` right before such a page loads
     /// (it renders on the tab thread from that copy).
     history_sink: Option<HistorySink>,
@@ -425,6 +529,7 @@ const MAX_CLOSED: usize = 10;
 /// A closed tab: its back/forward history and where it was in the strip.
 struct ClosedTab {
     session: SessionHistory,
+    session_storage: SessionStorage,
     sandbox: Sandbox,
     index: usize,
 }
@@ -456,6 +561,7 @@ impl TabManager {
             color_scheme: ColorScheme::Light,
             clipboard,
             closed: Vec::new(),
+            closing_window: false,
             history_sink: None,
         }
     }
@@ -537,16 +643,37 @@ impl TabManager {
         now: Instant,
     ) -> usize {
         let sandbox = Sandbox::NONE;
-        self.open_tab_with(url, mode, position, now, None, Initiator::Browser, sandbox)
+        self.open_tab_with(
+            url,
+            mode,
+            position,
+            now,
+            None,
+            Initiator::Browser,
+            sandbox,
+            None,
+        )
     }
 
     /// Open the tabs of `session` (not empty) in this empty window. Only the
     /// active one loads while the cap on live engines is one.
-    pub fn open_session(&mut self, session: SavedSession, now: Instant) {
-        let SavedSession { mut tabs, active } = session;
-        let mut open = |tab: SavedTab, mode, position| {
+    /// `storages`: their `sessionStorage`, as far as it was saved.
+    pub fn open_session(
+        &mut self,
+        session: SavedSession,
+        storages: Vec<SessionStorage>,
+        now: Instant,
+    ) {
+        let SavedSession { tabs, active } = session;
+        let storages = Some(storages).filter(|s| s.len() == tabs.len());
+        let mut storages = storages.into_iter().flatten();
+        let mut tabs: Vec<(SavedTab, Option<SessionStorage>)> =
+            tabs.into_iter().map(|tab| (tab, storages.next())).collect();
+        let mut open = |(tab, storage): (SavedTab, _), mode, position| {
             let (initiator, sandbox) = (tab.initiator, tab.sandbox);
-            self.open_tab_with(tab.url, mode, position, now, None, initiator, sandbox);
+            self.open_tab_with(
+                tab.url, mode, position, now, None, initiator, sandbox, storage,
+            );
         };
         open(tabs.remove(active), OpenMode::Foreground, None);
         for (i, tab) in tabs.into_iter().enumerate() {
@@ -556,7 +683,8 @@ impl TabManager {
     }
 
     /// [`TabManager::open_tab`] for a navigation that may be a POST, from a
-    /// page, and into a sandboxed tab.
+    /// page, and into a sandboxed tab; `session_storage`: a copy of the
+    /// opener's.
     #[allow(clippy::too_many_arguments)]
     fn open_tab_with(
         &mut self,
@@ -567,6 +695,7 @@ impl TabManager {
         post: Option<Arc<PostData>>,
         initiator: Initiator,
         sandbox: Sandbox,
+        session_storage: Option<SessionStorage>,
     ) -> usize {
         let id = self.alloc_id();
         // (A `javascript:` URL needs a document to run in: a new tab has
@@ -580,6 +709,7 @@ impl TabManager {
         tab.session.current_mut().initiator = initiator;
         tab.sandbox = sandbox;
         tab.deferred_post = post;
+        tab.session_storage = session_storage.unwrap_or_default();
         self.insert_tab(tab, mode, position, now)
     }
 
@@ -593,6 +723,7 @@ impl TabManager {
         let id = self.alloc_id();
         let mut tab = Tab::new(id, closed.session.current().url.clone(), now);
         tab.session = closed.session;
+        tab.session_storage = closed.session_storage;
         tab.sandbox = closed.sandbox;
         self.insert_tab(tab, OpenMode::Foreground, Some(closed.index), now);
         true
@@ -612,6 +743,7 @@ impl TabManager {
                 None,
                 initiator,
                 sandbox,
+                None,
             );
         }
     }
@@ -672,7 +804,9 @@ impl TabManager {
         if idx == self.active {
             self.hide(idx, now);
         }
-        let tab = self.tabs.remove(idx);
+        let mut tab = self.tabs.remove(idx);
+        tab.closing = None;
+        tab.let_go = false;
         if idx < self.active {
             self.active -= 1;
         } else if idx == self.active {
@@ -820,16 +954,21 @@ impl TabManager {
         if t.dialog.take().is_none() {
             return;
         }
+        if let Some(closing) = &mut t.closing {
+            closing.until = Some(Instant::now() + CLOSE_WAIT);
+        }
         match t.resend.take() {
             None => t.send(EngineCommand::DialogReply(reply)),
             Some(_) if !reply.accepted => {}
             Some(Resend::Reload(kind)) => {
+                t.remember();
                 t.session.current_mut().scroll = t.scroll;
                 let entry = t.session.current();
                 let (restore, post) = (entry.restore(), entry.post.clone());
                 self.load_current(idx, kind, restore, post);
             }
             Some(Resend::Traverse(delta)) => {
+                t.remember();
                 t.session.current_mut().scroll = t.scroll;
                 if let Some(e) = t.session.go(delta) {
                     let (restore, post) = (e.restore(), e.post.clone());
@@ -965,10 +1104,91 @@ impl TabManager {
         }
     }
 
-    /// Close tab `idx`; the right neighbour (else left) becomes active.
-    /// Closing the last tab opens a new-tab page.
+    /// Close tab `idx`, now or once its page agrees; the right neighbour
+    /// (else left) becomes active. Closing the last tab opens a new-tab page.
     pub fn close_tab(&mut self, idx: usize, now: Instant) {
-        self.remove_tab(idx, now, true);
+        if idx < self.tabs.len() && self.may_close(idx, now) {
+            self.remove_tab(idx, now, true);
+        }
+    }
+
+    /// Whether tab `idx` may close right now. A page that listens to
+    /// `beforeunload` is asked ([`EngineEvent::CloseAnswer`]).
+    fn may_close(&mut self, idx: usize, now: Instant) -> bool {
+        let t = &mut self.tabs[idx];
+        if !t.is_live() || !t.guarded || t.let_go {
+            return true;
+        }
+        if t.closing.is_none() {
+            // (Its script waits for the answer to another dialog.)
+            if t.dialog.take().is_some() && t.resend.take().is_none() {
+                t.send(EngineCommand::DialogReply(Dialog::cancel()));
+            }
+            t.closing = Some(Closing {
+                until: Some(now + CLOSE_WAIT),
+            });
+            t.send(EngineCommand::AskClose);
+        }
+        false
+    }
+
+    /// The page in tab `idx` answered [`EngineCommand::AskClose`], or did not
+    /// in time (`go`).
+    fn close_answered(&mut self, idx: usize, go: bool, now: Instant) {
+        let t = &mut self.tabs[idx];
+        if t.closing.take().is_none() {
+            return;
+        }
+        if !self.closing_window {
+            if go {
+                self.remove_tab(idx, now, true);
+            }
+        } else if go {
+            t.let_go = true;
+            self.ask_tabs(now);
+        } else {
+            self.closing_window = false;
+            for t in &mut self.tabs {
+                t.let_go = false;
+            }
+        }
+    }
+
+    /// Ask the next page that wants to be asked; whether there is none.
+    fn ask_tabs(&mut self, now: Instant) -> bool {
+        (0..self.tabs.len()).all(|idx| self.may_close(idx, now))
+    }
+
+    /// The window closes: whether it may right now. If not, the pages are
+    /// asked one after the other, and [`TabManager::window_let_go`] tells.
+    pub fn close_window(&mut self, now: Instant) -> bool {
+        self.closing_window = true;
+        self.ask_tabs(now)
+    }
+
+    /// The user asked to close the window, and by now every page agreed.
+    pub fn window_let_go(&self) -> bool {
+        self.closing_window
+            && self
+                .tabs
+                .iter()
+                .all(|t| t.let_go || !t.guarded || !t.is_live())
+    }
+
+    /// The `sessionStorage` of the tabs, in the order of the strip.
+    pub fn session_storages(&self) -> Vec<SessionStorage> {
+        self.tabs
+            .iter()
+            .map(|t| t.session_storage.clone())
+            .collect()
+    }
+
+    /// "Clear browsing data": the `sessionStorage` of the open tabs and of
+    /// those that can be reopened.
+    pub fn clear_session_storage(&self) {
+        let open = self.tabs.iter().map(|t| &t.session_storage);
+        let closed = self.closed.iter().map(|t| &t.session_storage);
+        open.chain(closed).for_each(SessionStorage::clear);
     }
 
     /// Close tab `idx`; `remember` keeps it for Ctrl+Shift+T.
@@ -977,7 +1197,7 @@ impl TabManager {
             return;
         }
         self.unlink_windows(idx);
-        self.shutdown_tab(idx);
+        self.shutdown_tab(idx, EngineCommand::Shutdown);
         let mut tab = self.tabs.remove(idx);
         // Remembered for Ctrl+Shift+T unless it never left the new-tab page.
         let blank = tab.url().as_str() == NEW_TAB_URL
@@ -990,6 +1210,7 @@ impl TabManager {
             }
             self.closed.push(ClosedTab {
                 session: tab.session,
+                session_storage: tab.session_storage,
                 sandbox: tab.sandbox,
                 index: idx,
             });
@@ -1064,6 +1285,9 @@ impl TabManager {
         tab.opener_origin = Some(origin);
         tab.sandbox = sandbox;
         tab.deferred_post = post;
+        if let Some(copy) = self.tabs[at].copied_session.take() {
+            tab.session_storage = copy;
+        }
         self.tabs.insert(idx, tab);
         if let Some(o) = self.tabs.iter_mut().find(|t| t.id == opener) {
             o.popups.push((handle, id));
@@ -1158,6 +1382,7 @@ impl TabManager {
             return;
         }
         let pending = Pending::by(&initiator);
+        t.remember();
         t.session.current_mut().scroll = t.scroll;
         let appended = if post.is_some() {
             t.session.push_post(url);
@@ -1180,6 +1405,7 @@ impl TabManager {
         initiator: Initiator,
     ) {
         let pending = Pending::by(&initiator);
+        self.tabs[idx].remember();
         let session = &mut self.tabs[idx].session;
         session.replace_current(url);
         session.current_mut().initiator = initiator;
@@ -1196,6 +1422,7 @@ impl TabManager {
                 continue;
             }
             let t = &mut self.tabs[idx];
+            t.remember();
             t.session.current_mut().scroll = t.scroll;
             let restore = t.session.current().restore();
             self.load_current(idx, LoadKind::Reload, restore, None);
@@ -1229,6 +1456,7 @@ impl TabManager {
                 self.ask_resend(idx, Resend::Traverse(delta));
             }
             Some(_) => {
+                t.remember();
                 t.session.current_mut().scroll = t.scroll;
                 if let Some(e) = t.session.go(delta) {
                     let restore = e.restore();
@@ -1252,6 +1480,7 @@ impl TabManager {
         if t.session.current().post.is_some() && t.is_live() {
             self.ask_resend(idx, Resend::Reload(kind));
         } else {
+            t.remember();
             let restore = t.session.current().restore();
             self.load_current(idx, kind, restore, None);
         }
@@ -1370,6 +1599,7 @@ impl TabManager {
         t.bubble = None;
         t.sent_viewport = Some((viewport, scale));
         t.send(EngineCommand::Resize { viewport, scale });
+        t.send(EngineCommand::SetSessionStorage(t.session_storage.clone()));
         if t.sandbox != Sandbox::NONE {
             t.send(EngineCommand::SetSandbox(t.sandbox));
         }
@@ -1383,9 +1613,9 @@ impl TabManager {
         self.sync_focus(idx);
     }
 
-    /// Discard tab `idx`'s engine, keeping its snapshot. A pending dialog is
-    /// answered "cancelled" first.
-    fn shutdown_tab(&mut self, idx: usize) {
+    /// End tab `idx`'s engine with `end` (`Shutdown` or `Discard`), keeping
+    /// its snapshot. A pending dialog is answered "cancelled" first.
+    fn shutdown_tab(&mut self, idx: usize, end: EngineCommand) {
         self.flush_visit(idx);
         let t = &mut self.tabs[idx];
         t.session.current_mut().scroll = t.scroll;
@@ -1393,7 +1623,7 @@ impl TabManager {
             t.send(EngineCommand::DialogReply(Dialog::cancel()));
         }
         if let Some(tx) = t.engine.take() {
-            let _ = tx.send(EngineCommand::Shutdown);
+            let _ = tx.send(end);
         }
         t.frame = None;
         t.loading = false;
@@ -1412,7 +1642,7 @@ impl TabManager {
     /// Shut down every engine (window closing).
     pub fn shutdown_all(&mut self) {
         for idx in 0..self.tabs.len() {
-            self.shutdown_tab(idx);
+            self.shutdown_tab(idx, EngineCommand::Shutdown);
         }
     }
 
@@ -1541,7 +1771,18 @@ impl TabManager {
     /// Apply the discard policy; returns when to call again (hidden timeout).
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
         self.enforce(now);
-        discard::next_deadline(&self.activities(), self.hidden_timeout)
+        let deadline = |t: &Tab| t.closing.and_then(|c| c.until);
+        while let Some(idx) = self
+            .tabs
+            .iter()
+            .position(|t| deadline(t).is_some_and(|until| until <= now))
+        {
+            // Its script does not come to an end.
+            self.close_answered(idx, true, now);
+        }
+        let closing = self.tabs.iter().filter_map(deadline).min();
+        let discard = discard::next_deadline(&self.activities(), self.hidden_timeout);
+        closing.into_iter().chain(discard).min()
     }
 
     fn activities(&self) -> Vec<TabActivity> {
@@ -1568,7 +1809,7 @@ impl TabManager {
             discard::tabs_to_discard(&self.activities(), now, self.max_live, self.hidden_timeout)
         {
             if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
-                self.shutdown_tab(idx);
+                self.shutdown_tab(idx, EngineCommand::Discard);
                 self.tabs[idx].discarded = true;
             }
         }
@@ -1591,12 +1832,46 @@ impl TabManager {
         if t.epoch != epoch || !t.is_live() {
             return false; // from a discarded engine
         }
-        if let EngineEvent::LoadStarted { url } = &event {
-            t.accepting = same_document(Some(url), t.nav_target.as_ref());
-            if t.accepting {
-                t.loading = true;
+        match event {
+            EngineEvent::LoadStarted { url } => {
+                t.accepting = same_document(Some(&url), t.nav_target.as_ref());
+                if t.accepting {
+                    t.loading = true;
+                    t.before = None;
+                }
+                return visible;
             }
-            return visible;
+            EngineEvent::Stayed => {
+                t.stay();
+                return true;
+            }
+            EngineEvent::Guarded(guarded) => {
+                t.guarded = guarded;
+                return false;
+            }
+            EngineEvent::CopiedSession(storage) => {
+                t.copied_session = Some(storage);
+                return false;
+            }
+            EngineEvent::CloseAnswer(go) => {
+                self.close_answered(idx, go, now);
+                return true;
+            }
+            // The document that is there asks before it goes, whatever comes
+            // next.
+            EngineEvent::Dialog(request) if matches!(request.kind, DialogKind::Leave { .. }) => {
+                t.resend = None;
+                t.dialog = Some(Dialog::new(request, String::new()));
+                t.close_popup();
+                if let Some(closing) = &mut t.closing {
+                    // (The user has to see what the tab waits for.)
+                    closing.until = None;
+                    self.activate(idx, now);
+                    return true;
+                }
+                return visible;
+            }
+            _ => {}
         }
         let mut fragment = false;
         if let EngineEvent::NavigationCommitted { url } = &event
@@ -1608,6 +1883,7 @@ impl TabManager {
             // LoadStarted/LoadFinished and no new frame.
             fragment = true;
             t.accepting = true;
+            t.before = None;
             t.loading = false;
             t.awaiting_first_frame = false;
             t.pending_scroll = None;
@@ -1660,7 +1936,11 @@ impl TabManager {
             }
         }
         match event {
-            EngineEvent::LoadStarted { .. } => unreachable!("handled above"),
+            EngineEvent::LoadStarted { .. }
+            | EngineEvent::Stayed
+            | EngineEvent::Guarded(_)
+            | EngineEvent::CopiedSession(_)
+            | EngineEvent::CloseAnswer(_) => unreachable!("handled above"),
             EngineEvent::NavigationCommitted { url } => {
                 self.flush_visit(idx);
                 let t = &mut self.tabs[idx];
@@ -1701,6 +1981,7 @@ impl TabManager {
                     t.popup = None;
                     t.bubble = None;
                     t.pdf_viewer = false; // until the engine says otherwise
+                    t.guarded = false;
                 }
                 t.pending_visit = Some(url);
                 true
@@ -1763,6 +2044,7 @@ impl TabManager {
                 // Stopped by the user: no error page, keep the last frame,
                 // which is still the previous entry's.
                 let id = t.id;
+                t.before = None;
                 t.loading = false;
                 t.pending_scroll = None;
                 t.pending = Pending::None;
@@ -1816,7 +2098,17 @@ impl TabManager {
                     Disposition::NewForegroundTab => OpenMode::Foreground,
                 };
                 let sandbox = t.sandbox;
-                self.open_tab_with(url, mode, Some(idx + 1), now, post, initiator, sandbox);
+                let copy = t.copied_session.take();
+                self.open_tab_with(
+                    url,
+                    mode,
+                    Some(idx + 1),
+                    now,
+                    post,
+                    initiator,
+                    sandbox,
+                    copy,
+                );
                 true
             }
             EngineEvent::OpenSandboxed {
@@ -1834,7 +2126,17 @@ impl TabManager {
                     _ => OpenMode::Foreground,
                 };
                 let sandbox = sandbox | t.sandbox;
-                self.open_tab_with(url, mode, Some(idx + 1), now, post, initiator, sandbox);
+                let copy = t.copied_session.take();
+                self.open_tab_with(
+                    url,
+                    mode,
+                    Some(idx + 1),
+                    now,
+                    post,
+                    initiator,
+                    sandbox,
+                    copy,
+                );
                 true
             }
             EngineEvent::OpenPopup {

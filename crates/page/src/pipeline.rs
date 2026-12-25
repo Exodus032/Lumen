@@ -141,6 +141,8 @@ impl Engine {
         post: Option<Arc<PostData>>,
         initiator: Initiator,
     ) {
+        // (What a frame is to show may be told with it.)
+        self.receive_inbox();
         let entry = self.next_entry.take().unwrap_or_default();
         let from = std::mem::take(&mut self.pushes)
             .then(|| self.state()?.borrow().point.clone())
@@ -172,6 +174,10 @@ impl Engine {
                 url,
                 error: Error::Cancelled,
             });
+            return;
+        }
+        if (post.is_some() || !self.stays_within(&url, kind, &entry)) && !self.may_go_to(&url, kind)
+        {
             return;
         }
         // The shell counts on the latest navigation only: one that has not
@@ -975,6 +981,7 @@ impl Engine {
     /// The response arrived: report the final URL and drop the old page
     /// (with its script context and JS heap).
     fn commit(&mut self, url: &Url, origin: &Origin) {
+        self.leave();
         self.autofill_navigated(url);
         self.report_origin(url, origin);
         self.emit(EngineEvent::NavigationCommitted { url: url.clone() });
@@ -1023,6 +1030,7 @@ impl Engine {
     /// `LoadFailed`, then an error page (and its title) in place of the
     /// document. Its "Try again" link repeats the request of `initiator`.
     fn fail(&mut self, url: Url, error: Error, initiator: Initiator) {
+        self.leave();
         self.load = None;
         self.loading = None;
         self.awaiting_images = false;

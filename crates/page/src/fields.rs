@@ -593,12 +593,12 @@ impl DocState {
                 if let Some(policy) = element.and_then(own_referrer_policy) {
                     initiator.refer_with(policy);
                 }
-                let rel = element.and_then(|e| e.attr("rel"));
+                let noopener = opens_alone(element.and_then(|e| e.attr("rel")), &target);
                 self.open(Opening {
                     url,
                     post,
                     target,
-                    noopener: opens_alone(rel),
+                    noopener,
                     initiator,
                 });
             }

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use lumen_common::display::{DisplayItem, DisplayList, Repaint};
 use lumen_common::dom::{Document, NodeId};
+use lumen_common::farewell::Hold;
 use lumen_common::geom::{Point, Rect, Size};
 use lumen_common::layout::{ImageMap, LayoutInput, LayoutTree};
 use lumen_common::msg::{
@@ -21,7 +22,7 @@ use lumen_common::msg::{
 };
 use lumen_common::net::Initiator;
 use lumen_common::script::{
-    DomEvent, EventTarget, ResourceTiming, ScriptContext, ScriptHost, ViewportInfo, Vital,
+    DomEvent, EventTarget, Leave, ResourceTiming, ScriptContext, ScriptHost, ViewportInfo, Vital,
 };
 use lumen_common::security::{Sandbox, parse_origin};
 use lumen_common::style::{ColorScheme, MediaContext, StyleMap};
@@ -225,7 +226,7 @@ const FORWARDER_STACK_SIZE: usize = 64 * 1024;
 impl Commands {
     fn is_cancel(cmd: &EngineCommand) -> bool {
         match cmd {
-            EngineCommand::Stop | EngineCommand::Shutdown => true,
+            EngineCommand::Stop | EngineCommand::Shutdown | EngineCommand::Discard => true,
             // (A `javascript:` URL replaces nothing: it runs in the
             // document there is once the load is through.)
             EngineCommand::Navigate { url, .. } => url.scheme() != "javascript",
@@ -239,7 +240,16 @@ impl Commands {
     }
 
     pub fn shutting_down(&self) -> bool {
-        self.disconnected.get() || self.backlog.borrow().contains(&EngineCommand::Shutdown)
+        let ends =
+            |cmd: &EngineCommand| matches!(cmd, EngineCommand::Shutdown | EngineCommand::Discard);
+        self.disconnected.get() || self.backlog.borrow().iter().any(ends)
+    }
+
+    /// What is being done is over: the document is about to go elsewhere, or
+    /// for good.
+    pub fn superseded(&self) -> bool {
+        let stops = |cmd: &EngineCommand| *cmd != EngineCommand::Stop && Self::is_cancel(cmd);
+        self.disconnected.get() || self.backlog.borrow().iter().any(stops)
     }
 
     fn push(&self, cmd: EngineCommand) {
@@ -558,6 +568,22 @@ pub(crate) struct Engine {
     pub(crate) within: Option<crate::frames::Within>,
     /// The document loading is the empty one a frame begins with.
     pub(crate) initial: bool,
+    /// Leaving the document asks it, or one in it, first (as last reported).
+    pub(crate) guarded: bool,
+    /// The frame whose document asks the user whether to leave.
+    pub(crate) asking_frame: Option<NodeId>,
+    /// The `sessionStorage` a tab opened by a frame starts with.
+    pub(crate) copied_session: Option<lumen_common::web_storage::SessionStorage>,
+}
+
+/// How an engine with a thread of its own ended.
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    /// Whoever had it let go of it.
+    Dropped,
+    Closed,
+    /// The shell loads the page again when the user comes back to it.
+    Discarded,
 }
 
 impl Drop for Engine {
@@ -653,34 +679,55 @@ impl Engine {
             dialogs: None,
             within: None,
             initial: false,
+            guarded: false,
+            asking_frame: None,
+            copied_session: None,
         }
     }
 
-    /// The event loop; returns when the tab is shut down or abandoned. Each
+    /// [`Self::serve`] until the tab or frame closes, and what it ends with.
+    /// `hold` keeps the browser, as it quits, from ending before the page's
+    /// last events.
+    pub fn run(mut self, hold: Hold) {
+        let end = self.serve();
+        if end == End::Discarded {
+            self.discard_frames();
+        } else {
+            // (A crash here changes nothing any more.)
+            let _ = panic::catch_unwind(AssertUnwindSafe(|| self.leave()));
+        }
+        drop(hold);
+        if end != End::Dropped {
+            // Free the tab's memory (whole JS heap included) before telling
+            // the shell we are gone.
+            self.drop_frames();
+            self.content = Content::Blank;
+            self.emit(EngineEvent::Exited);
+        }
+    }
+
+    /// The event loop, until the tab is shut down or abandoned. Each
     /// turn: the commands that have arrived (input first: a click queued
     /// behind a long script task must not wait another turn per event),
     /// then due fetch completions, tasks, timers, animation frame and the
     /// rendering update.
-    pub fn run(mut self) {
+    fn serve(&mut self) -> End {
         loop {
             let first = match self.cmds.pop() {
                 Some(cmd) => Some(cmd),
                 None => match self.wait() {
                     Ok(cmd) => cmd,
-                    Err(()) => return,
+                    Err(()) => return End::Dropped,
                 },
             };
             let started = Instant::now();
             let mut handled = 0;
             let mut pending = first;
             while let Some(mut cmd) = pending.take() {
-                if cmd == EngineCommand::Shutdown {
-                    // Free the tab's memory (whole JS heap included) before
-                    // telling the shell we are gone.
-                    self.drop_frames();
-                    self.content = Content::Blank;
-                    self.emit(EngineEvent::Exited);
-                    return;
+                match cmd {
+                    EngineCommand::Shutdown => return End::Closed,
+                    EngineCommand::Discard => return End::Discarded,
+                    _ => {}
                 }
                 cmd = self.cmds.latest_resize(cmd);
                 let mut following = self.ready_command();
@@ -708,7 +755,7 @@ impl Engine {
                     trace.report("command");
                 }
                 if self.cmds.disconnected.get() {
-                    return;
+                    return End::Dropped;
                 }
                 handled += 1;
                 if handled >= COMMANDS_PER_TURN || started.elapsed() >= COMMAND_BUDGET {
@@ -722,11 +769,11 @@ impl Engine {
                 pending = following;
             }
             if self.cmds.disconnected.get() {
-                return;
+                return End::Dropped;
             }
             self.guarded(Engine::turn);
             if self.cmds.disconnected.get() {
-                return;
+                return End::Dropped;
             }
         }
     }
@@ -942,7 +989,7 @@ impl Engine {
     /// Handle the command, if there is one, and take a turn.
     fn act(&mut self, queued: Option<EngineCommand>) -> bool {
         if let Some(cmd) = queued {
-            if cmd == EngineCommand::Shutdown {
+            if matches!(cmd, EngineCommand::Shutdown | EngineCommand::Discard) {
                 return false;
             }
             let cmd = self.cmds.latest_resize(cmd);
@@ -1005,8 +1052,13 @@ impl Engine {
                 }
                 self.abort_load()
             }
-            // Handled by `run`.
-            EngineCommand::Shutdown => {}
+            // Handled by `serve`.
+            EngineCommand::Shutdown | EngineCommand::Discard => {}
+            EngineCommand::SetSessionStorage(storage) => self.place.set_session_storage(storage),
+            EngineCommand::AskClose => {
+                let go = self.ask_to_leave(false, true) != Leave::Stay;
+                self.emit(EngineEvent::CloseAnswer(go));
+            }
             EngineCommand::Resize { viewport, scale } => self.set_viewport(viewport, scale),
             EngineCommand::SetVisible(visible) => self.set_visible(visible),
             EngineCommand::SetWindowName(name) => self.set_script_window_name(name),
@@ -1051,8 +1103,8 @@ impl Engine {
                 self.color_scheme = scheme;
                 self.push_viewport();
             }
-            // No dialog is pending (replies are consumed inside `dialog()`).
-            EngineCommand::DialogReply(_) => {}
+            // (Replies for this thread are consumed inside `dialog()`.)
+            EngineCommand::DialogReply(_) => self.frame_dialog_reply(cmd),
             EngineCommand::Wake => {
                 // Cleared before this turn polls completions: one arriving
                 // later sends a fresh `Wake`.
@@ -1608,6 +1660,7 @@ impl Engine {
                     state.borrow_mut().follow_early();
                 }
                 self.maybe_finish_load();
+                self.report_guard();
                 self.local_due = self.frames_due();
             }
         }

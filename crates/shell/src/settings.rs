@@ -23,6 +23,7 @@ use lumen_common::Url;
 use lumen_common::net::Initiator;
 use lumen_common::prefs::Prefs;
 use lumen_common::security::{Sandbox, parse_origin};
+use lumen_common::web_storage::SessionStorage;
 
 use crate::theme::ThemeId;
 
@@ -353,7 +354,7 @@ impl Settings {
 
     /// Write the file atomically (temp file + rename).
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        write_atomic(path, &self.to_tsv())
+        write_atomic(path, self.to_tsv())
     }
 
     /// The engine-relevant subset (shared with every engine through
@@ -752,12 +753,64 @@ impl SavedSession {
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let mut text = format!("version\t{VERSION}\nactive\t{}\n", self.active);
         text.extend(self.tabs.iter().map(SavedTab::to_line));
-        write_atomic(path, &text)
+        write_atomic(path, text)
+    }
+}
+
+/// The `sessionStorage` of the tabs open at exit, next to their list
+/// ([`SavedSession`]). It is on disk only while Lumen is not running, and only
+/// if the next start opens the tabs again.
+pub struct SavedStorage;
+
+impl SavedStorage {
+    const MAGIC: &[u8] = b"LUMENSS1";
+
+    /// `%APPDATA%\Lumen\session-storage.bin`, or `None` without `APPDATA`.
+    pub fn default_path() -> Option<PathBuf> {
+        Some(SavedSession::default_path()?.with_file_name("session-storage.bin"))
+    }
+
+    /// Read what is in `path` and delete it; empty when missing or damaged.
+    pub fn take(path: &Path) -> Vec<SessionStorage> {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        SavedStorage::remove(path);
+        let Some(mut rest) = bytes.strip_prefix(SavedStorage::MAGIC) else {
+            return Vec::new();
+        };
+        let mut storages = Vec::new();
+        while !rest.is_empty() {
+            match SessionStorage::decode(&mut rest) {
+                Some(storage) => storages.push(storage),
+                None => return Vec::new(),
+            }
+        }
+        storages
+    }
+
+    pub fn remove(path: &Path) {
+        if let Err(e) = std::fs::remove_file(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("lumen: session storage: {e}");
+        }
+    }
+
+    /// Write `storages` (nothing when all are empty) atomically.
+    pub fn save(path: &Path, storages: &[SessionStorage]) -> std::io::Result<()> {
+        if storages.iter().all(SessionStorage::is_empty) {
+            SavedStorage::remove(path);
+            return Ok(());
+        }
+        let mut bytes = SavedStorage::MAGIC.to_vec();
+        for storage in storages {
+            storage.encode(&mut bytes);
+        }
+        write_atomic(path, bytes)
     }
 }
 
 /// `path.tmp` then rename over `path` (creating the directory).
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+fn write_atomic(path: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()> {
     if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
     {

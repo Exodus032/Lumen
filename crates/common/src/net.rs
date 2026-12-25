@@ -584,6 +584,8 @@ pub struct Request {
     /// What the response has to match: whoever uses it asks
     /// [`Request::verify`].
     pub integrity: Option<Arc<Integrity>>,
+    /// The request outlives the document (`sendBeacon`, `keepalive`).
+    pub keepalive: bool,
 }
 
 impl Request {
@@ -615,6 +617,7 @@ impl Request {
             sandboxed: false,
             checks: Vec::new(),
             integrity: None,
+            keepalive: false,
         }
     }
 

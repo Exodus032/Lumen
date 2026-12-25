@@ -40,6 +40,8 @@
 //! - [`security`] — a document's origin, sandbox and permissions policy.
 //! - [`csp`]     — content security policies ([`csp::Csp`]).
 //! - [`msg`]     — shell ⇄ engine messages, [`msg::TabSpawner`], [`msg::EventSink`].
+//! - [`web_storage`] — `localStorage` areas and the `sessionStorage` of a tab.
+//! - [`farewell`] — what the process waits for as it quits.
 //! - [`prefs`]   — run-time engine preferences ([`prefs::EnginePrefs`], phase 4).
 //! - [`fakes`]   — tiny deterministic implementations for unit tests.
 
@@ -56,6 +58,7 @@ pub mod dom;
 pub mod envelope;
 pub mod error;
 pub mod fakes;
+pub mod farewell;
 pub mod fetch;
 pub mod filter;
 pub mod flow;
@@ -83,6 +86,7 @@ pub mod text;
 pub mod text_rects;
 pub mod timeline;
 pub mod tracks;
+pub mod web_storage;
 
 use std::sync::Arc;
 

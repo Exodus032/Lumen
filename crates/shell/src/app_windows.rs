@@ -22,15 +22,17 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lumen_common::EngineServices;
 use lumen_common::Url;
 use lumen_common::capture_use;
 use lumen_common::display::Rasterizer;
+use lumen_common::farewell;
 use lumen_common::msg::{EngineEvent, TabId, TabSpawner};
 use lumen_common::prefs::EnginePrefs;
 use lumen_common::text::TextSystem;
+use lumen_common::web_storage::SessionStorage;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
@@ -42,10 +44,13 @@ use crate::automation::Command;
 use crate::downloads::{DownloadEvent, Downloads};
 use crate::history::GlobalHistory;
 use crate::internal::Pages;
-use crate::settings::Settings;
+use crate::settings::{SavedStorage, Settings};
 use crate::sys;
 use crate::tabs::{Deliver, OpenMode, SharedHistory, Tab, TabIds};
 use crate::zoom::ZoomMap;
+
+/// Quitting waits at most this long for the pages.
+const FAREWELL_LIMIT: Duration = Duration::from_secs(2);
 
 /// Offset (physical px) of each further window from the first one's
 /// `--position`, like a cascade.
@@ -183,6 +188,8 @@ pub(super) struct Browser {
     settings: Settings,
     /// Memory handed back after engines shut down.
     compaction: Compaction,
+    /// The `sessionStorage` to save for the next start.
+    session_storages: Option<Vec<SessionStorage>>,
 }
 
 /// The service workers of a profile reach the browser through its event loop.
@@ -350,6 +357,7 @@ impl Browser {
             opened: 0,
             settings: deps.settings,
             compaction: Compaction::default(),
+            session_storages: None,
         }
     }
 
@@ -416,16 +424,18 @@ impl Browser {
         }
     }
 
-    /// Close window `idx` with all its tabs; the last window exits. The
+    /// Close window `idx` with all its tabs, once their pages agree; the last
+    /// window exits. The
     /// session (`Startup::Continue`) is the last normal window to close;
     /// closing the last incognito window discards the incognito profile.
     fn close_window(&mut self, event_loop: &ActiveEventLoop, idx: usize) {
-        if idx >= self.windows.len() {
+        // (Its pages may have something to say first.)
+        if idx >= self.windows.len() || !self.windows[idx].tabs.close_window(Instant::now()) {
             return;
         }
         let mut app = self.windows.remove(idx);
         if !app.incognito && self.windows.iter().all(|w| w.incognito) {
-            app.save_state();
+            self.session_storages = app.save_state();
             app.fetcher.save_cookies();
         }
         app.tabs.shutdown_all();
@@ -464,6 +474,7 @@ impl Browser {
         };
         let requests = std::mem::take(&mut app.requests);
         let bookmarks = std::mem::take(&mut app.bookmarks_changed);
+        let sessions_cleared = std::mem::take(&mut app.sessions_cleared);
         let settings = (app.settings != self.settings).then(|| app.settings.clone());
         let incognito = app.incognito;
         if let Some(settings) = settings {
@@ -480,6 +491,11 @@ impl Browser {
                     w.refresh_bar_items();
                     w.request_redraw();
                 }
+            }
+        }
+        if sessions_cleared {
+            for w in self.windows.iter().filter(|w| w.incognito == incognito) {
+                w.tabs.clear_session_storage();
             }
         }
         let mut close = false;
@@ -657,6 +673,10 @@ impl ApplicationHandler<UserEvent> for Browser {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        // (A page did not answer in time.)
+        if let Some(idx) = self.windows.iter().position(|w| w.tabs.window_let_go()) {
+            self.after(event_loop, idx);
+        }
         let mut deadline = None;
         let (mut live, mut live_web) = (0, 0);
         for w in &mut self.windows {
@@ -685,6 +705,15 @@ impl ApplicationHandler<UserEvent> for Browser {
         for w in &mut self.windows {
             w.tabs.shutdown_all();
         }
+        self.windows.clear();
+        // The pages' last handlers and requests.
+        farewell::wait(FAREWELL_LIMIT);
         self.normal.fetcher.save_cookies();
+        let storages = self.session_storages.take();
+        if let (Some(storages), Some(path)) = (storages, SavedStorage::default_path())
+            && let Err(e) = SavedStorage::save(&path, &storages)
+        {
+            eprintln!("lumen: session storage: {e}");
+        }
     }
 }

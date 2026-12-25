@@ -52,7 +52,7 @@ use crate::popup::{PopupGeometry, PopupInput};
 use crate::print::{self as printing, ActiveJob, PrintEvent, Printing, Status, Target};
 use crate::settings::Settings;
 use crate::sys;
-use crate::tabs::{OpenMode, TabManager};
+use crate::tabs::{OpenMode, Tab, TabManager};
 use crate::theme::{self as themes, Theme as ChromeTheme};
 use crate::zoom::{ZoomMap, ZoomStep};
 
@@ -303,6 +303,9 @@ struct App {
     init: Option<WindowInit>,
     /// Window operations for the [`Browser`] (new/close window, tear-off).
     requests: Vec<WindowRequest>,
+    /// The user cleared the sites' data: every window of the profile forgets
+    /// its tabs' `sessionStorage`.
+    sessions_cleared: bool,
     /// A left press on a tab: dragging it reorders the strip, dropping it
     /// away from the strip moves it to a new window.
     tab_drag: Option<TabDrag>,
@@ -525,6 +528,7 @@ impl App {
             options,
             init: Some(init),
             requests: Vec::new(),
+            sessions_cleared: false,
             tab_drag: None,
             bookmarks_changed: false,
             gfx: None,
@@ -1441,23 +1445,30 @@ impl App {
     }
 
     fn close_tab(&mut self, idx: usize) {
-        let was_active = idx == self.tabs.active_index();
-        self.tabs.close_tab(idx, Instant::now());
-        if was_active {
+        self.as_tabs_close(|tabs| tabs.close_tab(idx, Instant::now()));
+        self.request_redraw();
+    }
+
+    /// Run `f`, which may close tabs: the browser's own focus follows when
+    /// the active one goes.
+    fn as_tabs_close<R>(&mut self, f: impl FnOnce(&mut TabManager) -> R) -> R {
+        let before = self.tabs.active().map(Tab::id);
+        let result = f(&mut self.tabs);
+        if before.is_some_and(|tab| !self.tabs.has_tab(tab)) {
             self.omnibox.blur();
             self.find_focus = false;
             self.find_hover = None;
             self.find_pressed = None;
+            let now = self.tabs.active();
+            if now.is_some_and(|t| t.url().as_str() == NEW_TAB_URL) {
+                self.omnibox.focus("");
+            }
+            self.request_redraw();
         }
-        if self
-            .tabs
-            .active()
-            .is_some_and(|t| t.url().as_str() == NEW_TAB_URL)
-            && was_active
-        {
-            self.omnibox.focus("");
+        if self.tabs.window_let_go() {
+            self.requests.push(WindowRequest::Close);
         }
-        self.request_redraw();
+        result
     }
 
     /// Open the settings page in the active tab, or a new one when the
@@ -4417,7 +4428,7 @@ impl App {
             && self.tabs.active().is_some_and(|t| t.id() == tab)
             && matches!(
                 event,
-                EngineEvent::LoadFinished | EngineEvent::LoadFailed { .. }
+                EngineEvent::LoadFinished | EngineEvent::LoadFailed { .. } | EngineEvent::Stayed
             )
         {
             self.automation_wait_load = false;
@@ -4540,7 +4551,17 @@ impl App {
         // (A new document has not asked for it.)
         let gone = matches!(event, EngineEvent::LoadStarted { .. })
             && self.pointer_lock.as_ref().is_some_and(|l| l.tab == tab);
-        let handled = self.tabs.handle_event(tab, epoch, event, Instant::now());
+        let dialog = matches!(event, EngineEvent::Dialog(_)) && automation_enabled();
+        let now = Instant::now();
+        let handled = match event {
+            EngineEvent::CloseAnswer(_) => {
+                self.as_tabs_close(|tabs| tabs.handle_event(tab, epoch, event, now))
+            }
+            _ => self.tabs.handle_event(tab, epoch, event, now),
+        };
+        if dialog && let Some(shown) = self.tabs.dialog() {
+            eprintln!("lumen-dialog: {}", shown.title());
+        }
         if let Some(wanted) = pointer {
             self.ask_pointer_lock(tab, wanted);
         } else if gone {
@@ -4710,7 +4731,7 @@ impl App {
         if image_due {
             self.request_page_redraw();
         }
-        let tick = self.tabs.tick(now);
+        let tick = self.as_tabs_close(|tabs| tabs.tick(now));
         let drag = self.drive_resize_drag(now);
         let os_drag = self.flush_os_drop(now);
         [
@@ -4862,6 +4883,8 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::DocumentOrigin(_)
         | EngineEvent::NavigationEntry { .. }
         | EngineEvent::NavigationState { .. }
+        | EngineEvent::Guarded(_)
+        | EngineEvent::CopiedSession(_)
         | EngineEvent::EvalResult(_) => Redraw::None,
         // The tab-strip speaker: chrome changes only when the state flips,
         // which `TabManager` reports via `handled`.
@@ -4877,6 +4900,8 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::OpenPopup { .. }
         | EngineEvent::Download(_)
         | EngineEvent::CloseWindow(_)
+        | EngineEvent::CloseAnswer(_)
+        | EngineEvent::Stayed
         | EngineEvent::HistoryUpdate { .. }
         | EngineEvent::HistoryTraverse(_)
         | EngineEvent::Exited => Redraw::Full,

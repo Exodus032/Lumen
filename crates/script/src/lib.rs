@@ -130,6 +130,7 @@ mod idb_store;
 mod importmap;
 mod inner_text;
 mod intl;
+mod leave;
 mod media;
 mod modprefetch;
 mod mstream;

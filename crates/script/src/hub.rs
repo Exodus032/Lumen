@@ -91,9 +91,10 @@ pub(crate) enum HubEvent {
         wire: String,
         origin: String,
     },
-    /// `localStorage` of the realm's origin changed in another document
-    /// (`key: None` = cleared).
+    /// `localStorage` of the realm's origin, or its tab's `sessionStorage`
+    /// (`session`), changed in another document (`key: None` = cleared).
     Storage {
+        session: bool,
         key: Option<String>,
         old: Option<String>,
         new: Option<String>,

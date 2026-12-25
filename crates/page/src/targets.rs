@@ -11,6 +11,7 @@ use lumen_common::msg::{Disposition, EngineCommand, EngineEvent, FramePoint, Loa
 use lumen_common::net::{Initiator, ReferrerPolicy};
 use lumen_common::script::{PostedMessage, ScriptHost as _, Targeted};
 use lumen_common::security::Sandbox;
+use lumen_common::web_storage::SessionStorage;
 use lumen_common::{Origin, Url, site};
 
 use crate::engine::{Outbox, Waker};
@@ -39,6 +40,7 @@ struct Tree {
     length: AtomicU32,
     /// Navigations of the tab itself are the shell's business.
     tab: Outbox,
+    session_storage: Mutex<SessionStorage>,
 }
 
 impl Tree {
@@ -85,6 +87,7 @@ impl Place {
                 next: AtomicU32::new(1),
                 length: AtomicU32::new(1),
                 tab,
+                session_storage: Mutex::default(),
             }),
         }
     }
@@ -163,6 +166,20 @@ impl Place {
         if let Some(node) = self.tree.lock().iter().find(|n| n.id == to) {
             node.engine.send(command);
         }
+    }
+
+    /// The tab's `sessionStorage`, whichever document it is for.
+    pub fn session_storage(&self) -> SessionStorage {
+        let storage = &self.tree.session_storage;
+        storage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_session_storage(&self, storage: SessionStorage) {
+        let own = &self.tree.session_storage;
+        *own.lock().unwrap_or_else(PoisonError::into_inner) = storage;
     }
 
     pub fn history_length(&self) -> u32 {
@@ -377,13 +394,16 @@ impl Place {
     }
 }
 
-/// Whether an element's `rel` keeps the window it opens from knowing its
-/// opener.
-pub(crate) fn opens_alone(rel: Option<&str>) -> bool {
-    rel.is_some_and(|rel| {
-        rel.split_ascii_whitespace()
-            .any(|t| t.eq_ignore_ascii_case("noopener") || t.eq_ignore_ascii_case("noreferrer"))
-    })
+/// Whether an element's `rel` keeps the window it opens at `target` from
+/// knowing its opener.
+pub(crate) fn opens_alone(rel: Option<&str>, target: &str) -> bool {
+    let has = |word: &str| {
+        let mut words = rel.unwrap_or_default().split_ascii_whitespace();
+        words.any(|t| t.eq_ignore_ascii_case(word))
+    };
+    has("noopener")
+        || has("noreferrer")
+        || (target.eq_ignore_ascii_case("_blank") && !has("opener"))
 }
 
 /// The referrer policy an element that navigates has of its own.
@@ -428,6 +448,9 @@ impl DocState {
 
     /// Follow `opening` in the context its target names; what became of it.
     pub(crate) fn open(&mut self, opening: Opening) -> Targeted {
+        if self.dismissed() {
+            return Targeted::Refused;
+        }
         if self.awaits_frame(&opening.target) {
             self.early_openings.push(opening);
             return Targeted::Frame;
@@ -491,11 +514,11 @@ impl DocState {
                     });
                     return Targeted::Popup(handle);
                 }
-                if named && !noopener && !self.place.is_frame() {
+                if !noopener {
                     self.emit(EngineEvent::OpenPopup {
                         url,
                         handle: lumen_common::msg::next_popup_handle(),
-                        name: target,
+                        name: if named { target } else { String::new() },
                         post,
                         initiator,
                     });
@@ -538,6 +561,9 @@ impl DocState {
     /// `ScriptHost::navigate_target`: like [`Self::open`], but a window that
     /// does not exist is the caller's to make.
     pub(crate) fn navigate_named(&mut self, url: Option<Url>, target: &str) -> Targeted {
+        if self.dismissed() {
+            return Targeted::Refused;
+        }
         if self.awaits_frame(target) {
             if let Some(url) = url {
                 let initiator = self.client().initiator;

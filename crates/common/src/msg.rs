@@ -32,6 +32,7 @@ use crate::geom::{EdgeSizes, Point, Rect, Size};
 use crate::net::Initiator;
 use crate::security::Sandbox;
 use crate::style::{Color, ColorScheme, Cursor};
+use crate::web_storage::SessionStorage;
 use crate::{Error, Origin, Url};
 
 /// Identifies a tab for the lifetime of the process (never reused).
@@ -378,6 +379,12 @@ pub enum DialogKind {
     Alert,
     Confirm,
     Prompt,
+    /// "Leave site?": a `beforeunload` handler objected to closing the page
+    /// or going elsewhere (`reload`: to loading it again). It has no message
+    /// of the page.
+    Leave {
+        reload: bool,
+    },
 }
 
 /// `alert()`/`confirm()`/`prompt()` from script. The tab thread blocks until
@@ -549,6 +556,11 @@ pub enum EngineCommand {
         post: Option<Arc<PostData>>,
         initiator: Initiator,
     },
+    /// The tab's `sessionStorage`, sent before the first `Navigate`.
+    SetSessionStorage(SessionStorage),
+    /// The user wants to close the tab: fire `beforeunload` (asking the user
+    /// if the page objects) and answer with [`EngineEvent::CloseAnswer`].
+    AskClose,
     /// Abort the current load; keep showing whatever was last rendered.
     Stop,
     /// Viewport size in CSS px and device scale; triggers relayout + new frame.
@@ -693,9 +705,12 @@ pub enum EngineCommand {
     /// [`EngineEvent::PrintRequest`]: the document returns to the screen,
     /// `afterprint` fires and `window.print()` returns.
     PrintDone,
-    /// Drop everything and end the thread (tab closed or discarded); the
-    /// engine replies with [`EngineEvent::Exited`].
+    /// The tab closes: tell the page (`pagehide` & co.), drop everything and
+    /// end the thread; the engine replies with [`EngineEvent::Exited`].
     Shutdown,
+    /// Like `Shutdown`, to save memory: the page is told nothing, it comes
+    /// back later.
+    Discard,
 }
 
 /// How to lay a document out for printing ([`EngineCommand::Print`]).
@@ -896,6 +911,17 @@ pub enum EngineEvent {
         url: Url,
         error: Error,
     },
+    /// The page (or, asked by it, the user) refused the `Navigate` before it
+    /// started (`beforeunload`): everything stays as it was before that.
+    Stayed,
+    /// Answer to [`EngineCommand::AskClose`]: whether the tab may close.
+    CloseAnswer(bool),
+    /// Whether the document or one in it listens to `beforeunload`. Sent only
+    /// on change; a new document starts without.
+    Guarded(bool),
+    /// The tab opened by the event after this one starts with this
+    /// `sessionStorage`, a copy of the opener's.
+    CopiedSession(SessionStorage),
     /// Hovered link target (for the status bubble); `None` when leaving a link.
     LinkHovered(Option<Url>),
     CursorChanged(Cursor),

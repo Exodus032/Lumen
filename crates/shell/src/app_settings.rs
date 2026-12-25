@@ -17,13 +17,14 @@ use std::time::Instant;
 use lumen_common::Url;
 use lumen_common::msg::{Disposition, EngineEvent, TabId};
 use lumen_common::net::Initiator;
+use lumen_common::web_storage::SessionStorage;
 
 use super::App;
 use crate::downloads::Downloads;
 use crate::history::GlobalHistory;
 use crate::internal::{MemoryRow, SETTINGS_URL};
 use crate::settings::{
-    ClearData, Request, SavedSession, SavedTab, Settings, Startup, is_stale_form,
+    ClearData, Request, SavedSession, SavedStorage, SavedTab, Settings, Startup, is_stale_form,
 };
 use crate::tabs::{Tab, TabManager};
 
@@ -285,6 +286,9 @@ impl App {
                     self.script.as_deref(),
                     &mut self.downloads.borrow_mut(),
                 );
+                if what.cookies {
+                    self.sessions_cleared = true;
+                }
                 if what.downloads {
                     self.update_downloads_page();
                 }
@@ -360,6 +364,11 @@ impl App {
     /// Open the startup tabs when the command line names none
     /// (`Settings::startup`); `false` = nothing opened (one new tab).
     pub(super) fn open_startup_tabs(&mut self, now: Instant) -> bool {
+        let storages = SavedStorage::default_path().map(|p| SavedStorage::take(&p));
+        let mut storages = storages.unwrap_or_default();
+        if self.settings.startup != Startup::Continue {
+            storages.clear();
+        }
         let session = match self.settings.startup {
             Startup::NewTab => return false,
             Startup::Pages => {
@@ -381,24 +390,26 @@ impl App {
         // background tabs stay unloaded snapshots until activated.
         let (max_live, timeout) = self.settings.discard_policy();
         self.tabs.set_discard_policy(1, timeout);
-        self.tabs.open_session(session, now);
+        self.tabs.open_session(session, storages, now);
         self.tabs.set_discard_policy(max_live, timeout);
         true
     }
 
     /// Called once when the browser exits (window closed): persist the
-    /// open tabs for `Startup::Continue` (`session.tsv`).
-    pub(super) fn save_state(&mut self) {
-        let Some(path) = SavedSession::default_path() else {
-            return;
-        };
+    /// open tabs for `Startup::Continue` (`session.tsv`). Their
+    /// `sessionStorage` is saved once their pages are gone: it is returned if
+    /// the next start wants it.
+    pub(super) fn save_state(&mut self) -> Option<Vec<SessionStorage>> {
+        let path = SavedSession::default_path()?;
         let session = SavedSession {
             tabs: self.tabs.tabs().iter().map(Tab::saved).collect(),
             active: self.tabs.active_index(),
         };
         if let Err(e) = session.save(&path) {
             eprintln!("lumen: session: {e}");
+            return None;
         }
+        (self.settings.startup == Startup::Continue).then(|| self.tabs.session_storages())
     }
 }
 

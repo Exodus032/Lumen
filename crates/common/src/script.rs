@@ -834,6 +834,27 @@ pub trait ScriptHost {
         None
     }
 
+    /// The `sessionStorage` of the tab. Default: one nobody else has.
+    fn session_storage(&self) -> crate::web_storage::SessionStorage {
+        Default::default()
+    }
+
+    /// The user clicked or typed in this document at some time.
+    fn user_activated(&self) -> bool {
+        false
+    }
+
+    /// What of leaving the document comes next.
+    fn departing(&mut self, step: Departure) {
+        let _ = step;
+    }
+
+    /// Fire `beforeunload` in the frames of this document that run on other
+    /// threads. Each answers whether it objects, or never.
+    fn ask_frames(&mut self) -> Vec<std::sync::mpsc::Receiver<bool>> {
+        Vec::new()
+    }
+
     /// Forward a script-originated event to the shell. Script emits only
     /// `Console`, `OpenUrl`, `ScrollTo`, `HistoryUpdate` (after it has set
     /// `document.url` itself), `ScrollRestoration`, `HistoryTraverse`,
@@ -1276,6 +1297,32 @@ pub trait ChildRealms {
     fn initial(&self, element: NodeId);
 }
 
+/// The steps of leaving a document ([`ScriptHost::departing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Departure {
+    /// `beforeunload` is being dispatched: nothing opens or navigates.
+    Asking,
+    /// It is over; the document goes on for now.
+    Asked,
+    /// Its script was asked and may navigate: the page's next `OpenUrl` or
+    /// reload in its own place does not ask again.
+    Agreed,
+    /// The document goes for good: nothing opens or navigates any more.
+    Leaving,
+    /// `document.visibilityState` is `hidden` from here on.
+    Hidden,
+}
+
+/// What `beforeunload` came to ([`ScriptContext::before_unload`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leave {
+    Go,
+    /// The user chose to stay.
+    Stay,
+    /// The page objects, and the user was not asked.
+    Objects,
+}
+
 /// Load state of an image element ([`ScriptHost::image_state`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageState {
@@ -1461,11 +1508,16 @@ pub struct DomEvent {
 
 impl DomEvent {
     /// Whether it gives the document transient activation: a press of a
-    /// button or of a key other than Escape.
+    /// button or of a key other than Escape and the modifiers.
     pub fn is_gesture(&self) -> bool {
         match self.detail {
             EventDetail::Key(key) => {
-                self.event_type == "keydown" && key.key != Key::Named(NamedKey::Escape)
+                use NamedKey::{Alt, CapsLock, Control, Escape, Meta, Shift};
+                self.event_type == "keydown"
+                    && !matches!(
+                        key.key,
+                        Key::Named(Escape | Alt | CapsLock | Control | Meta | Shift)
+                    )
             }
             EventDetail::Mouse(_) => matches!(self.event_type, "mousedown" | "pointerdown"),
             _ => false,
@@ -1658,6 +1710,27 @@ pub trait ScriptContext {
     /// Tab visibility changed: fire `visibilitychange` and throttle (hidden:
     /// timers ≥ 1 s apart) or unthrottle timers.
     fn set_visible(&mut self, visible: bool);
+
+    /// Fire `beforeunload` in the document and those of its frames in this
+    /// runtime (the others: [`ScriptHost::ask_frames`]). A document that
+    /// objects and that the user has used shows [`DialogKind::Leave`]
+    /// (`show`), at most once.
+    ///
+    /// [`DialogKind::Leave`]: crate::msg::DialogKind::Leave
+    fn before_unload(&mut self, reload: bool, show: bool) -> Leave {
+        let _ = (reload, show);
+        Leave::Go
+    }
+
+    /// The document goes: `pagehide`, `visibilitychange` and `unload` in it,
+    /// then in those of its frames in this runtime. Script gets only a short
+    /// time, and only once.
+    fn unload(&mut self) {}
+
+    /// Whether the document listens to `beforeunload`.
+    fn guards(&self) -> bool {
+        false
+    }
 
     /// Run a full garbage collection (tab hidden, memory pressure).
     fn collect_garbage(&mut self);
