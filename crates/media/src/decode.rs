@@ -23,12 +23,14 @@ use crate::audio::wav::PcmFormat;
 use crate::av1::Av1Decoder;
 use crate::mp4::Codec;
 #[cfg(windows)]
+use crate::remote::{self, Loss, Probe, RemoteAudio, RemoteVideo};
+#[cfg(windows)]
 use crate::mp4::Colour;
 
 /// Start Media Foundation once for the MIME probes (idempotent; production
 /// starts it in `MediaEngine` and never shuts it down).
 #[cfg(windows)]
-fn ensure_media_foundation() {
+pub(crate) fn ensure_media_foundation() {
     static START: LazyLock<()> = LazyLock::new(|| {
         let _ = crate::sys::com::mf_startup();
     });
@@ -39,6 +41,9 @@ fn ensure_media_foundation() {
 pub fn vp9_available() -> bool {
     #[cfg(windows)]
     {
+        if let Some(found) = remote::probe(Probe::Vp9) {
+            return found;
+        }
         ensure_media_foundation();
         crate::sys::store::installed(&StoreCodec::Vp9)
     }
@@ -52,6 +57,9 @@ pub fn vp9_available() -> bool {
 pub fn opus_available() -> bool {
     #[cfg(windows)]
     {
+        if let Some(found) = remote::probe(Probe::Opus) {
+            return found;
+        }
         ensure_media_foundation();
         crate::sys::opus::available()
     }
@@ -65,6 +73,9 @@ pub fn opus_available() -> bool {
 pub fn hevc_available(depth: u8) -> bool {
     #[cfg(windows)]
     {
+        if let Some(found) = remote_depth(depth, Probe::Hevc8, Probe::Hevc10) {
+            return found;
+        }
         static FOUND: Depths = LazyLock::new(|| {
             let codec = StoreCodec::Hevc {
                 headers: Vec::new(),
@@ -90,6 +101,9 @@ pub fn hevc_available(depth: u8) -> bool {
 pub fn av1_in_windows(depth: u8) -> bool {
     #[cfg(windows)]
     {
+        if let Some(found) = remote_depth(depth, Probe::Av1In8, Probe::Av1In10) {
+            return found;
+        }
         static FOUND: Depths = LazyLock::new(|| {
             let frames = [
                 include_bytes!("probe/av1-8.bin").as_slice(),
@@ -116,6 +130,16 @@ fn decodes(found: &Depths, depth: u8) -> bool {
         0..=8 => found[0],
         9 | 10 => found[1],
         _ => false,
+    }
+}
+
+/// [`remote::probe`] for a codec with two depths.
+#[cfg(windows)]
+fn remote_depth(depth: u8, eight: Probe, ten: Probe) -> Option<bool> {
+    match depth {
+        0..=8 => remote::probe(eight),
+        9 | 10 => remote::probe(ten),
+        _ => None,
     }
 }
 
@@ -176,11 +200,16 @@ pub enum VideoDecoder {
     H264(H264Decoder),
     Store(StoreDecoder),
     Av1(Av1Decoder),
+    /// One of the others in a process without rights.
+    Remote(RemoteVideo),
 }
 
 #[cfg(windows)]
 impl VideoDecoder {
     pub fn new(codec: &Codec) -> Result<VideoDecoder, Error> {
+        if let Some(remote) = RemoteVideo::open(codec) {
+            return remote.map(VideoDecoder::Remote);
+        }
         let (codec, width, height) = match codec {
             Codec::Avc { sps, pps, nal_len } => {
                 return H264Decoder::new(sps, pps, *nal_len).map(VideoDecoder::H264);
@@ -218,6 +247,7 @@ impl VideoDecoder {
             VideoDecoder::H264(decoder) => decoder.push(data, pts, dur, keyframe),
             VideoDecoder::Store(decoder) => decoder.push(data, pts, dur, keyframe),
             VideoDecoder::Av1(decoder) => decoder.push(data, pts, dur),
+            VideoDecoder::Remote(decoder) => decoder.push(data, pts, dur, keyframe),
         }
     }
 
@@ -226,6 +256,7 @@ impl VideoDecoder {
             VideoDecoder::H264(decoder) => decoder.pull(),
             VideoDecoder::Store(decoder) => decoder.pull(),
             VideoDecoder::Av1(decoder) => decoder.pull(),
+            VideoDecoder::Remote(decoder) => decoder.pull(),
         }
     }
 
@@ -235,6 +266,7 @@ impl VideoDecoder {
             VideoDecoder::H264(decoder) => decoder.recycle(frame),
             VideoDecoder::Store(decoder) => decoder.recycle(frame),
             VideoDecoder::Av1(decoder) => decoder.recycle(frame),
+            VideoDecoder::Remote(decoder) => decoder.recycle(frame),
         }
     }
 
@@ -246,6 +278,30 @@ impl VideoDecoder {
                 decoder.signal_eos();
                 Ok(())
             }
+            VideoDecoder::Remote(decoder) => decoder.signal_eos(),
+        }
+    }
+
+    /// Forget every frame, for samples from elsewhere. `false`: this one
+    /// cannot, or would keep its old frames next to the new ones (22 MB at
+    /// 1080p, after each loop's first): make a new decoder.
+    pub fn flush(&mut self) -> bool {
+        match self {
+            VideoDecoder::H264(decoder) => {
+                decoder.flush();
+                true
+            }
+            VideoDecoder::Remote(decoder) => decoder.flush(),
+            VideoDecoder::Store(_) | VideoDecoder::Av1(_) => false,
+        }
+    }
+
+    /// The process it was in ended, and nothing is wrong with the video as
+    /// far as one knows: every further call fails, a new decoder may work.
+    pub fn lost(&self) -> Option<Loss> {
+        match self {
+            VideoDecoder::Remote(decoder) => decoder.lost(),
+            _ => None,
         }
     }
 
@@ -253,6 +309,7 @@ impl VideoDecoder {
     pub fn takes_more(&self) -> bool {
         match self {
             VideoDecoder::Av1(decoder) => decoder.takes_more(),
+            VideoDecoder::Remote(decoder) => decoder.takes_more(),
             _ => true,
         }
     }
@@ -262,6 +319,7 @@ impl VideoDecoder {
     pub fn colour(&self) -> Colour {
         match self {
             VideoDecoder::Av1(decoder) => decoder.colour(),
+            VideoDecoder::Remote(decoder) => decoder.colour(),
             _ => Colour::default(),
         }
     }
@@ -291,10 +349,27 @@ pub enum AudioDecoder {
         channels: u16,
         ready: Option<Vec<f32>>,
     },
+    /// One of the others in a process without rights.
+    #[cfg(windows)]
+    Remote(RemoteAudio),
 }
 
 impl AudioDecoder {
     pub fn new(codec: &Codec) -> Result<AudioDecoder, Error> {
+        let decoder = AudioDecoder::of(codec)?;
+        // Chrome's limits. (A file that states 1 Hz would play for hours, and
+        // grow as much when it is resampled.)
+        if !(3_000..=768_000).contains(&decoder.sample_rate()) || decoder.channels() == 0 {
+            return Err(Error::Decode("unsupported audio format".to_owned()));
+        }
+        Ok(decoder)
+    }
+
+    fn of(codec: &Codec) -> Result<AudioDecoder, Error> {
+        #[cfg(windows)]
+        if let Some(remote) = RemoteAudio::open(codec) {
+            return remote.map(AudioDecoder::Remote);
+        }
         #[cfg(windows)]
         ensure_media_foundation();
         match codec {
@@ -346,6 +421,8 @@ impl AudioDecoder {
         let _ = pts;
         match self {
             #[cfg(windows)]
+            AudioDecoder::Remote(decoder) => decoder.push(data, pts)?,
+            #[cfg(windows)]
             AudioDecoder::Aac(decoder) => decoder.push(data, pts)?,
             #[cfg(windows)]
             AudioDecoder::Opus(decoder) => decoder.push(data, pts)?,
@@ -368,6 +445,8 @@ impl AudioDecoder {
     pub fn pull(&mut self) -> Result<Option<Vec<f32>>, Error> {
         match self {
             #[cfg(windows)]
+            AudioDecoder::Remote(decoder) => Ok(decoder.pull()),
+            #[cfg(windows)]
             AudioDecoder::Aac(decoder) => decoder.pull(),
             #[cfg(windows)]
             AudioDecoder::Opus(decoder) => decoder.pull(),
@@ -383,6 +462,8 @@ impl AudioDecoder {
     pub fn sample_rate(&self) -> u32 {
         match self {
             #[cfg(windows)]
+            AudioDecoder::Remote(decoder) => decoder.sample_rate(),
+            #[cfg(windows)]
             AudioDecoder::Aac(decoder) => decoder.sample_rate(),
             #[cfg(windows)]
             AudioDecoder::Opus(decoder) => decoder.sample_rate(),
@@ -397,6 +478,8 @@ impl AudioDecoder {
 
     pub fn channels(&self) -> u16 {
         match self {
+            #[cfg(windows)]
+            AudioDecoder::Remote(decoder) => decoder.channels(),
             #[cfg(windows)]
             AudioDecoder::Aac(decoder) => decoder.channels(),
             #[cfg(windows)]
@@ -416,7 +499,18 @@ impl AudioDecoder {
             AudioDecoder::Aac(decoder) => decoder.signal_eos(),
             #[cfg(windows)]
             AudioDecoder::Opus(decoder) => decoder.signal_eos(),
+            #[cfg(windows)]
+            AudioDecoder::Remote(decoder) => decoder.signal_eos(),
             _ => Ok(()),
+        }
+    }
+
+    /// As [`VideoDecoder::lost`].
+    #[cfg(windows)]
+    pub fn lost(&self) -> Option<Loss> {
+        match self {
+            AudioDecoder::Remote(decoder) => decoder.lost(),
+            _ => None,
         }
     }
 }

@@ -1127,8 +1127,6 @@ dependencies = [
 [[package]]
 name = "kurbo"
 version = "0.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b60dfc32f652b926df6192e55525b16d186c69d47876c3ead4da5cc9f8450e2"
 dependencies = [
  "arrayvec",
  "euclid",
@@ -1237,6 +1235,7 @@ dependencies = [
 name = "lumen-common"
 version = "0.1.0"
 dependencies = [
+ "lumen-damage",
  "url",
 ]
 
@@ -1246,9 +1245,14 @@ version = "0.1.0"
 dependencies = [
  "cssparser",
  "lumen-common",
+ "lumen-damage",
  "lumen-html",
  "svgtypes",
 ]
+
+[[package]]
+name = "lumen-damage"
+version = "0.1.0"
 
 [[package]]
 name = "lumen-html"
@@ -1257,6 +1261,7 @@ dependencies = [
  "encoding_rs",
  "html5ever",
  "lumen-common",
+ "lumen-damage",
 ]
 
 [[package]]
@@ -1264,6 +1269,8 @@ name = "lumen-import"
 version = "0.1.0"
 dependencies = [
  "lumen-common",
+ "lumen-damage",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1272,6 +1279,7 @@ version = "0.1.0"
 dependencies = [
  "lumen-common",
  "lumen-css",
+ "lumen-damage",
  "lumen-html",
  "taffy",
  "unicode-bidi",
@@ -1286,7 +1294,9 @@ dependencies = [
  "lewton",
  "lumen-av1",
  "lumen-common",
+ "lumen-damage",
  "lumen-net",
+ "lumen-sandbox",
  "nanomp3-core",
  "vp8-decoder",
  "vp8-encoder",
@@ -1302,6 +1312,7 @@ dependencies = [
  "cookie",
  "flate2",
  "lumen-common",
+ "lumen-damage",
  "lumen-rtc",
  "ring",
  "rustls",
@@ -1318,6 +1329,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "lumen-common",
+ "lumen-damage",
  "lumen-script",
  "unicode-segmentation",
 ]
@@ -1331,6 +1343,8 @@ dependencies = [
  "image-webp",
  "lumen-av1",
  "lumen-common",
+ "lumen-damage",
+ "lumen-sandbox",
  "lumen-text",
  "png",
  "resvg",
@@ -1345,11 +1359,19 @@ version = "0.1.0"
 dependencies = [
  "kodecs-opus",
  "lumen-common",
+ "lumen-damage",
  "ring",
  "rustls",
  "vp8-decoder",
  "vp8-encoder",
  "webpki-roots 1.0.12",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lumen-sandbox"
+version = "0.1.0"
+dependencies = [
  "windows-sys 0.61.2",
 ]
 
@@ -1360,6 +1382,7 @@ dependencies = [
  "flate2",
  "lumen-common",
  "lumen-css",
+ "lumen-damage",
  "lumen-media",
  "lumen-paint",
  "lumen-rtc",
@@ -1384,6 +1407,7 @@ dependencies = [
  "lumen-net",
  "lumen-page",
  "lumen-paint",
+ "lumen-sandbox",
  "lumen-script",
  "lumen-text",
  "png",
@@ -1401,6 +1425,8 @@ dependencies = [
  "fontdb",
  "harfrust",
  "lumen-common",
+ "lumen-damage",
+ "lumen-sandbox",
  "memmap2",
  "png",
  "skrifa",
@@ -2813,8 +2839,6 @@ dependencies = [
 [[package]]
 name = "tiny-skia"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47ffee5eaaf5527f630fb0e356b90ebdec84d5d18d937c5e440350f88c5a91ea"
 dependencies = [
  "arrayref",
  "arrayvec",

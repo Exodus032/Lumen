@@ -1,0 +1,94 @@
+//! Decoders of untrusted data in processes without rights (lumen-sandbox):
+//! which conversation goes where.
+//!
+//! What a page sends is taken apart by a lot of code: Windows' decoders for
+//! H.264, HEVC, VP9, AAC and Opus, its PDF renderer, the AV1 decoder with its
+//! assembly. A fault there would otherwise be a fault in the process that has
+//! the user's cookies and files. With `LUMEN_ISOLATE=1` that code (and the
+//! raster picture and web font decoders) runs in helper processes, one each
+//! for pictures and fonts, for sound and video, and for PDF, which start when
+//! first needed and end when idle.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::OnceLock;
+
+use lumen_common::image::ImageDecoder;
+#[cfg(windows)]
+use lumen_sandbox::{
+    Role,
+    broker::{self, Broker},
+    channel::Answerer,
+    question,
+};
+
+/// Turns the helper processes on.
+pub const SWITCH: &str = "LUMEN_ISOLATE";
+
+pub fn wanted() -> bool {
+    std::env::var_os(SWITCH).is_some_and(|v| v == "1")
+}
+
+/// The picture decoder for `EngineServices::images`. When [`wanted`], it and
+/// all the others are in helpers (`program`: Lumen's executable) from now on.
+pub fn images(program: impl Into<PathBuf>) -> Arc<dyn ImageDecoder> {
+    #[cfg(windows)]
+    if wanted() {
+        return start(program.into()).images.clone();
+    }
+    let _ = program;
+    Arc::new(lumen_paint::ImageCodec::new())
+}
+
+/// The helper processes of this browser.
+#[cfg(windows)]
+pub struct Decoders {
+    pub images: Arc<dyn ImageDecoder>,
+    pub pictures: Arc<Broker>,
+    pub media: Arc<Broker>,
+    pub pdf: Arc<Broker>,
+}
+
+/// From now on `program` (Lumen itself) decodes, in helpers. No process
+/// starts before there is something to do.
+#[cfg(windows)]
+pub fn start(program: PathBuf) -> &'static Decoders {
+    static DECODERS: OnceLock<Decoders> = OnceLock::new();
+    DECODERS.get_or_init(|| {
+        let [pictures, media, pdf] =
+            [Role::Pictures, Role::Media, Role::Pdf].map(|role| Broker::new(program.clone(), role));
+        lumen_text::webfont::isolate(pictures.clone());
+        lumen_media::remote::isolate(media.clone(), pdf.clone());
+        Decoders {
+            images: Arc::new(lumen_paint::remote::IsolatedImages::new(pictures.clone())),
+            pictures,
+            media,
+            pdf,
+        }
+    })
+}
+
+/// The whole life of a helper process; `false` when this is the browser.
+#[cfg(windows)]
+pub fn run_helper(args: &[String]) -> bool {
+    broker::run_helper(args, |role, to| match role {
+        Role::Pictures => pictures(to),
+        Role::Media | Role::Pdf => lumen_media::remote::serve(to),
+    })
+}
+
+#[cfg(windows)]
+fn pictures(mut to: Answerer) {
+    // (Any error is the browser hanging up.)
+    while let Ok((tag, data)) = to.question() {
+        let answered = match tag {
+            question::PICTURE => lumen_paint::remote::answer(&data, &mut to),
+            question::FONT => lumen_text::webfont::answer(data, &mut to),
+            _ => return,
+        };
+        if answered.is_err() {
+            return;
+        }
+    }
+}

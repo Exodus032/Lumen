@@ -10,4 +10,9 @@ publish.workspace = true
 [dependencies]
 lumen-common.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
+# Damaged input for every reader.
+lumen-damage.workspace = true

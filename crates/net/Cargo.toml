@@ -26,3 +26,7 @@ brotli-decompressor.workspace = true
 ruzstd.workspace = true
 # The integrity tag of QUIC Retry packets (already linked: rustls' provider).
 ring = "0.17"
+
+[dev-dependencies]
+# Damaged input for every reader.
+lumen-damage.workspace = true

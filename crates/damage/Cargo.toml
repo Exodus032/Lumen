@@ -1,0 +1,10 @@
+[package]
+name = "lumen-damage"
+description = "Test tool: runs readers over damaged input within time and memory limits."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

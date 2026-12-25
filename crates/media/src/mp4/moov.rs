@@ -18,7 +18,7 @@ const MAX_SIDE: f64 = 32767.0;
 
 /// Tracks of one movie. An empty `trak` takes eight bytes, and fragments and
 /// samples look their track up by id.
-const MAX_TRACKS: usize = 256;
+pub(crate) const MAX_TRACKS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -642,7 +642,7 @@ impl Tables<'_> {
                     cts: cts[sample],
                     keyframe,
                 });
-                pos += size as u64;
+                pos = pos.saturating_add(size.into());
                 sample += 1;
             }
         }

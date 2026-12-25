@@ -22,6 +22,9 @@ pub(crate) struct ImportMap {
 }
 
 /// Minimal JSON value (only what import maps need is kept).
+/// Deepest nesting of objects and arrays (Blink's limit).
+const MAX_DEPTH: u32 = 1000;
+
 enum Json {
     Str(String),
     Obj(Vec<(String, Json)>),
@@ -31,6 +34,8 @@ enum Json {
 struct Reader<'a> {
     s: &'a [u8],
     i: usize,
+    /// Objects and arrays open.
+    depth: u32,
 }
 
 impl Reader<'_> {
@@ -90,6 +95,16 @@ impl Reader<'_> {
     }
 
     fn value(&mut self) -> Option<Json> {
+        if self.depth == MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let v = self.value_here();
+        self.depth -= 1;
+        v
+    }
+
+    fn value_here(&mut self) -> Option<Json> {
         self.ws();
         match *self.s.get(self.i)? {
             b'"' => self.string().map(Json::Str),
@@ -142,6 +157,7 @@ fn parse_json(text: &str) -> Option<Json> {
     let mut r = Reader {
         s: text.as_bytes(),
         i: 0,
+        depth: 0,
     };
     let v = r.value()?;
     r.ws();
@@ -389,5 +405,14 @@ mod tests {
             r!("vue", "https://a.test/").as_deref(),
             Some("https://a.test/vue.js")
         );
+    }
+
+    #[test]
+    fn deep_maps_are_errors() {
+        let base = Url::parse("https://a.test/").unwrap();
+        for open in ["[", "{\"a\":"] {
+            let json = format!("{{\"imports\":{}", open.repeat(200_000));
+            assert_eq!(ImportMap::default().register(&json, &base).len(), 1);
+        }
     }
 }

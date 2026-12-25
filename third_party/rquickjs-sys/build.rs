@@ -216,6 +216,20 @@ fn main() {
             if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
                 builder.flag("-mno-red-zone");
             }
+            // Lumen patch: see README-patch.md, "Hardening".
+            for flag in [
+                "-fstack-protector-strong",
+                "-ftrivial-auto-var-init=zero",
+                "-fwrapv",
+                "-fno-strict-aliasing",
+                "-fno-delete-null-pointer-checks",
+            ] {
+                builder.flag_if_supported(flag);
+            }
+            builder.file("quickjs/stack-guard.c");
+            if env::var("OPT_LEVEL").is_ok_and(|level| level != "0") {
+                defines.push(("_FORTIFY_SOURCE".into(), Some("3")));
+            }
         }
     }
 

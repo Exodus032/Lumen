@@ -122,6 +122,8 @@ mod context;
 mod csp;
 mod css;
 mod css_defaults;
+#[cfg(test)]
+mod damaged;
 mod docwrite;
 mod eme;
 mod fnsource;

@@ -14,6 +14,8 @@ unicode-bidi.workspace = true
 unicode-segmentation.workspace = true
 
 [dev-dependencies]
+# Damaged input for every reader.
+lumen-damage.workspace = true
 # End-to-end tests (`tests/transforms.rs`): real parsing and cascade.
 lumen-css.workspace = true
 lumen-html.workspace = true

@@ -21,6 +21,8 @@ mod builder;
 pub mod canvas;
 mod codec;
 mod raster;
+#[cfg(windows)]
+pub mod remote;
 mod svg_filter;
 
 use std::fmt;

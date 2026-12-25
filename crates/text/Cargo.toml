@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 lumen-common.workspace = true
+lumen-sandbox.workspace = true
 fontdb.workspace = true
 harfrust.workspace = true
 skrifa.workspace = true
@@ -17,3 +18,7 @@ png.workspace = true
 unicode-linebreak.workspace = true
 wuff.workspace = true
 brotli-decompressor.workspace = true
+
+[dev-dependencies]
+# Damaged input for every reader.
+lumen-damage.workspace = true

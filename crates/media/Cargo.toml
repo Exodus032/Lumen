@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 lumen-av1.workspace = true
 lumen-common.workspace = true
+lumen-sandbox.workspace = true
 lewton.workspace = true
 nanomp3-core.workspace = true
 # `MediaRecorder`: WebM with VP8 and Opus.
@@ -22,6 +23,8 @@ windows.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
+# Damaged input for every reader.
+lumen-damage.workspace = true
 # Checks recordings with a decoder that is not the system's.
 vp8-decoder.workspace = true
 # Examples play a real URL through the network fetcher (not linked into the

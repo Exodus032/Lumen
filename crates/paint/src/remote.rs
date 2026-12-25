@@ -1,0 +1,347 @@
+//! Pictures decoded in a process without rights (lumen-sandbox): both sides
+//! of the conversation.
+//!
+//! SVG stays here: it is drawn again at every size and answers hit tests, so
+//! the parsed tree has to be here; its parser and renderer are safe Rust.
+
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use lumen_common::image::{
+    AnimatedImage, AnimationFrame, DecodedImage, FrameDisposal, ImageDecoder, MAX_ANIMATION_BYTES,
+};
+use lumen_common::{Error, Result};
+use lumen_sandbox::Failure;
+use lumen_sandbox::broker::{Broker, Session};
+use lumen_sandbox::channel::Answerer;
+use lumen_sandbox::question::PICTURE;
+use lumen_sandbox::wire::{Malformed, Reader, Result as WireResult, Writer};
+
+use crate::codec::{self, MAX_IMAGE_PIXELS};
+
+// Answers.
+const DECODED: u8 = 0;
+const TOO_LARGE: u8 = 1;
+const REFUSED: u8 = 2;
+
+/// [`crate::ImageCodec`] with its raster decoders behind `broker`
+/// ([`lumen_sandbox::Role::Pictures`]).
+pub struct IsolatedImages {
+    broker: Arc<Broker>,
+}
+
+impl IsolatedImages {
+    pub fn new(broker: Arc<Broker>) -> IsolatedImages {
+        IsolatedImages { broker }
+    }
+}
+
+impl ImageDecoder for IsolatedImages {
+    fn decode(&self, bytes: &[u8], content_type: Option<&str>) -> Result<DecodedImage> {
+        if !codec::is_raster(bytes) {
+            return codec::decode(bytes, content_type);
+        }
+        self.broker
+            .ask(|session| ask(session, bytes))
+            .map_err(|e| Error::Decode(e.to_string()))?
+    }
+}
+
+fn ask(session: &mut Session, bytes: &[u8]) -> Result<Result<DecodedImage>, Failure> {
+    let answer = session.ask(PICTURE, &[], bytes)?;
+    match answer.tag {
+        DECODED => {
+            let plan = Plan::read(&answer.body)
+                .ok()
+                .filter(|plan| plan.bytes() == Some(answer.pixels))
+                .ok_or_else(|| session.distrust())?;
+            let image = plan.fetch(|len| {
+                let mut pixels = Vec::new();
+                session.pixels(len, &mut pixels)?;
+                Ok(pixels)
+            })?;
+            image.map(Ok).ok_or_else(|| session.distrust())
+        }
+        TOO_LARGE if answer.pixels == 0 => Ok(Err(Error::TooLarge)),
+        REFUSED if answer.pixels == 0 => {
+            let why = String::from_utf8_lossy(&answer.body).into_owned();
+            Ok(Err(Error::Decode(why)))
+        }
+        _ => Err(session.distrust()),
+    }
+}
+
+/// The helper's side of [`PICTURE`].
+pub fn answer(bytes: &[u8], to: &mut Answerer) -> io::Result<()> {
+    let image = if codec::is_raster(bytes) {
+        codec::decode(bytes, None)
+    } else {
+        Err(Error::Decode("not a raster picture".to_owned()))
+    };
+    match image {
+        Ok(image) => {
+            let plan = Plan::of(&image);
+            let mut pixels = vec![&image.pixels[..plan.len()]];
+            if let Some(animation) = &image.animation {
+                for (frame, place) in animation.frames().iter().zip(&plan.frames) {
+                    pixels.push(&frame.pixels[..plan.frame_len(place)]);
+                }
+            }
+            to.answer(DECODED, plan.write(), &pixels)
+        }
+        Err(Error::TooLarge) => to.answer(TOO_LARGE, Vec::new(), &[]),
+        Err(Error::Decode(why)) => to.answer(REFUSED, why.into_bytes(), &[]),
+        Err(e) => to.answer(REFUSED, e.to_string().into_bytes(), &[]),
+    }
+}
+
+/// Everything about a decoded picture but its pixels.
+#[derive(Debug, PartialEq)]
+struct Plan {
+    width: u32,
+    height: u32,
+    plays: u32,
+    frames: Vec<Place>,
+}
+
+#[derive(Debug, PartialEq)]
+struct Place {
+    left: u32,
+    top: u32,
+    width: u32,
+    height: u32,
+    delay_ms: u64,
+    dispose: FrameDisposal,
+    replacement: bool,
+}
+
+impl Plan {
+    fn of(image: &DecodedImage) -> Plan {
+        let animation = image.animation.as_deref();
+        let place = |f: &AnimationFrame| Place {
+            left: f.left,
+            top: f.top,
+            width: f.width,
+            height: f.height,
+            delay_ms: f.delay.as_millis() as u64,
+            dispose: f.dispose,
+            replacement: f.replacement,
+        };
+        Plan {
+            width: image.width,
+            height: image.height,
+            plays: animation.map_or(0, AnimatedImage::plays),
+            frames: animation.map_or_else(Vec::new, |a| a.frames().iter().map(place).collect()),
+        }
+    }
+
+    fn write(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u32(self.width).u32(self.height).u32(self.plays);
+        w.u32(self.frames.len() as u32);
+        for f in &self.frames {
+            w.u32(f.left).u32(f.top).u32(f.width).u32(f.height);
+            w.u64(f.delay_ms).bool(f.replacement);
+            w.u8(match f.dispose {
+                FrameDisposal::Keep => 0,
+                FrameDisposal::Background => 1,
+                FrameDisposal::Previous => 2,
+            });
+        }
+        w.finish()
+    }
+
+    /// Whatever comes out here is safe to allocate and to paint.
+    fn read(body: &[u8]) -> WireResult<Plan> {
+        let mut r = Reader::new(body);
+        let (width, height, plays) = (r.u32()?, r.u32()?, r.u32()?);
+        let sane =
+            width > 0 && height > 0 && u64::from(width) * u64::from(height) <= MAX_IMAGE_PIXELS;
+        if !sane {
+            return Err(Malformed);
+        }
+        let mut frames = Vec::new();
+        for _ in 0..r.u32()? {
+            let place = Place {
+                left: r.u32()?,
+                top: r.u32()?,
+                width: r.u32()?,
+                height: r.u32()?,
+                delay_ms: r.u64()?,
+                replacement: r.bool()?,
+                dispose: match r.u8()? {
+                    0 => FrameDisposal::Keep,
+                    1 => FrameDisposal::Background,
+                    2 => FrameDisposal::Previous,
+                    _ => return Err(Malformed),
+                },
+            };
+            let inside =
+                |at: u32, len: u32, all: u32| at.checked_add(len).is_some_and(|e| e <= all);
+            if !inside(place.left, place.width, width) || !inside(place.top, place.height, height) {
+                return Err(Malformed);
+            }
+            frames.push(place);
+        }
+        r.end()?;
+        Ok(Plan {
+            width,
+            height,
+            plays,
+            frames,
+        })
+    }
+
+    /// Bytes of the still picture.
+    fn len(&self) -> usize {
+        self.width as usize * self.height as usize * 4
+    }
+
+    fn frame_len(&self, place: &Place) -> usize {
+        if place.replacement {
+            self.len()
+        } else {
+            place.width as usize * place.height as usize * 4
+        }
+    }
+
+    /// Bytes of everything; `None` for more frames than an animation holds.
+    fn bytes(&self) -> Option<usize> {
+        let frames = self
+            .frames
+            .iter()
+            .try_fold(0usize, |sum, f| sum.checked_add(self.frame_len(f)))?;
+        (frames <= MAX_ANIMATION_BYTES).then(|| self.len() + frames)
+    }
+
+    /// The picture, its pixels taken in order from `take`; `None` when the
+    /// frames make no animation.
+    fn fetch<E>(
+        self,
+        mut take: impl FnMut(usize) -> Result<Vec<u8>, E>,
+    ) -> Result<Option<DecodedImage>, E> {
+        let mut image = DecodedImage::raster(self.width, self.height, take(self.len())?);
+        if self.frames.is_empty() {
+            return Ok(Some(image));
+        }
+        let mut frames = Vec::with_capacity(self.frames.len());
+        for place in &self.frames {
+            frames.push(AnimationFrame {
+                left: place.left,
+                top: place.top,
+                width: place.width,
+                height: place.height,
+                pixels: take(self.frame_len(place))?,
+                delay: Duration::from_millis(place.delay_ms),
+                dispose: place.dispose,
+                replacement: place.replacement,
+            });
+        }
+        let animation = AnimatedImage::new(self.width, self.height, frames, self.plays);
+        Ok(animation.map(|animation| {
+            image.animation = Some(Arc::new(animation));
+            image
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn animated() -> DecodedImage {
+        let frame = |left, dispose| {
+            let delay = Duration::from_millis(40);
+            AnimationFrame::new(left, 1, 1, 1, vec![left as u8 + 1; 4], delay, dispose)
+        };
+        let whole = AnimationFrame::replacement(3, 2, vec![9; 24], Duration::from_millis(70));
+        let frames = vec![
+            frame(0, FrameDisposal::Background),
+            whole,
+            frame(2, FrameDisposal::Previous),
+        ];
+        let mut image = DecodedImage::raster(3, 2, vec![5; 24]);
+        image.animation = Some(Arc::new(AnimatedImage::new(3, 2, frames, 4).unwrap()));
+        image
+    }
+
+    #[test]
+    fn animations_survive_the_way() {
+        let image = animated();
+        let plan = Plan::read(&Plan::of(&image).write()).unwrap();
+        assert_eq!(plan, Plan::of(&image));
+        assert_eq!(plan.bytes(), Some(24 + 4 + 24 + 4));
+        let mut left: Vec<u8> = image.pixels.clone();
+        for frame in image.animation.as_ref().unwrap().frames() {
+            left.extend(&frame.pixels);
+        }
+        let back = plan
+            .fetch(|len| Ok::<_, ()>(left.drain(..len).collect()))
+            .unwrap()
+            .unwrap();
+        assert!(left.is_empty());
+        assert_eq!(back.pixels, image.pixels);
+        let (a, b) = (back.animation.unwrap(), image.animation.unwrap());
+        assert_eq!(a.plays(), b.plays());
+        for (a, b) in a.frames().iter().zip(b.frames()) {
+            assert_eq!(
+                (a.left, a.top, a.width, a.height),
+                (b.left, b.top, b.width, b.height)
+            );
+            assert_eq!(
+                (&a.pixels, a.delay, a.dispose),
+                (&b.pixels, b.delay, b.dispose)
+            );
+            assert_eq!(a.replacement, b.replacement);
+        }
+    }
+
+    #[test]
+    fn impossible_pictures_are_refused() {
+        let still = |width, height| Plan {
+            width,
+            height,
+            plays: 0,
+            frames: Vec::new(),
+        };
+        let read = |plan: &Plan| Plan::read(&plan.write());
+        assert!(read(&still(1, 1)).is_ok());
+        for (width, height) in [(0, 5), (5, 0), (1 << 16, 1 << 16), (u32::MAX, u32::MAX)] {
+            assert_eq!(read(&still(width, height)), Err(Malformed));
+        }
+        let place = |left, width| Place {
+            left,
+            top: 0,
+            width,
+            height: 1,
+            delay_ms: 1,
+            dispose: FrameDisposal::Keep,
+            replacement: false,
+        };
+        let with = |frames| Plan {
+            frames,
+            ..still(10, 10)
+        };
+        assert!(read(&with(vec![place(9, 1)])).is_ok());
+        for (left, width) in [(10, 1), (u32::MAX, 2), (0, u32::MAX)] {
+            assert_eq!(read(&with(vec![place(left, width)])), Err(Malformed));
+        }
+        // More frames announced than there are; bytes left over.
+        let mut body = still(1, 1).write();
+        body[12] = 200;
+        assert_eq!(Plan::read(&body), Err(Malformed));
+        let mut body = still(1, 1).write();
+        body.push(0);
+        assert_eq!(Plan::read(&body), Err(Malformed));
+        // More pixels than an animation may hold.
+        let mut big = still(2048, 2048);
+        big.frames = (0..2)
+            .map(|_| Place {
+                replacement: true,
+                ..place(0, 1)
+            })
+            .collect();
+        assert_eq!(big.bytes(), None);
+    }
+}

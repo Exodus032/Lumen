@@ -12,6 +12,9 @@ use flate2::Compression;
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 use flate2::{Decompress, FlushDecompress, Status};
 
+/// Most bytes one written chunk may become.
+const MAX_OUTPUT: usize = 1 << 29;
+
 pub(crate) enum Codec {
     Enc(Box<Encoder>),
     Dec(Box<Decoder>),
@@ -120,6 +123,9 @@ impl Decoder {
             let consumed = (self.inner.total_in() - before_in) as usize;
             let produced = (self.inner.total_out() - before_out) as usize;
             pos += consumed;
+            if out.len() > MAX_OUTPUT {
+                return Err("The decompressed chunk is too large.".to_owned());
+            }
             out.extend_from_slice(&buf[..produced]);
             if status == Status::StreamEnd {
                 self.ended = true;

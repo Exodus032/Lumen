@@ -14,6 +14,8 @@
 mod agent;
 mod candidate;
 mod cert;
+#[cfg(test)]
+mod damaged;
 mod dtls;
 mod hash;
 mod ice;

@@ -5,6 +5,9 @@ use crate::Url;
 use crate::csp::Digest;
 use crate::net::{Destination, Tainting};
 
+/// Bytes of notes on one attribute, about.
+const MAX_NOTES: usize = 1 << 16;
+
 /// A parsed `integrity` attribute that names something to check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Integrity {
@@ -23,25 +26,34 @@ impl Integrity {
             signed: false,
         };
         let mut notes = Vec::new();
+        // Every note names the whole attribute: a long one gets few.
+        let mut room = MAX_NOTES;
+        let mut note = |text: std::fmt::Arguments<'_>| {
+            if room > 0 {
+                let text = text.to_string();
+                room = room.saturating_sub(text.len());
+                notes.push(text);
+            }
+        };
         for token in attr.split_ascii_whitespace() {
             let mut parts = token.split('?');
             let expression = parts.next().unwrap_or("");
             let (name, value) = expression.split_once('-').unwrap_or((expression, ""));
             if !matches!(name, "sha256" | "sha384" | "sha512" | "ed25519") {
-                notes.push(format!(
+                note(format_args!(
                     "Error parsing 'integrity' attribute ('{attr}'). The specified hash algorithm must be one of 'sha256', 'sha384', 'sha512', or 'ed25519'."
                 ));
                 continue;
             }
             let digest = Digest::parse(expression);
             if digest.is_none() && (name != "ed25519" || value.is_empty()) {
-                notes.push(format!(
+                note(format_args!(
                     "Error parsing 'integrity' attribute ('{attr}'). The digest must be a valid, base64-encoded value."
                 ));
                 continue;
             }
             for option in parts {
-                notes.push(format!(
+                note(format_args!(
                     "Ignoring unrecognized 'integrity' attribute option '{option}'."
                 ));
             }

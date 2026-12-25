@@ -14,5 +14,7 @@ flate2.workspace = true
 unicode-segmentation.workspace = true
 
 [dev-dependencies]
+# Damaged input for every reader.
+lumen-damage.workspace = true
 # Service worker tests drive the real script engine behind the fetcher.
 lumen-script.workspace = true
