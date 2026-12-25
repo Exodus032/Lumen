@@ -5002,6 +5002,7 @@ I.mediaGone = id => {
     discard(states.get(node));
   }
 };
+const otherAttr = I.mediaAttr;
 I.mediaAttr = (id, name) => {
   const own = N.name(id);
   let media = id;
@@ -5011,7 +5012,7 @@ I.mediaAttr = (id, name) => {
     const parent = N.name(media);
     if (parent !== 'video' && parent !== 'audio') return null;
   } else if (own !== 'video' && own !== 'audio') {
-    return null;
+    return otherAttr ? otherAttr(id, name) : null;
   }
   return value => {
     if (own === 'source') {

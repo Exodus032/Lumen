@@ -387,7 +387,6 @@ function setAttr(id, name, value, cssom = false) {
   if (ce) ce(value);
   if (media) media(value);
   epoch++;
-  if (I.canvasAttr) I.canvasAttr(id, name);
 }
 function removeAttr(id, name) {
   if (observers.length) {
@@ -401,7 +400,6 @@ function removeAttr(id, name) {
   if (ce) ce(null);
   if (media) media(null);
   epoch++;
-  if (I.canvasAttr) I.canvasAttr(id, name);
 }
 function setData(id, value) {
   if (observers.length) {

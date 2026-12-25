@@ -1607,7 +1607,8 @@ function latin1(u8) {
 }
 
 // Attribute changes reset the bitmap and the context state (HTML §4.12.5.1).
-I.canvasAttr = (id, name) => { name = String(name).toLowerCase(); if ((name === 'width' || name === 'height') && N.name(id) === 'canvas') I.canvasResized(I.wrap(id)); };
+const otherAttr = I.mediaAttr;
+I.mediaAttr = (id, name) => ((name === 'width' || name === 'height') && N.name(id) === 'canvas' ? () => I.canvasResized(I.wrap(id)) : otherAttr ? otherAttr(id, name) : null);
 
 // (A method, not a constructor.)
 const { createImageBitmap } = {
