@@ -1141,6 +1141,58 @@ fn large_external_scripts_drop_function_source() {
     assert!(heaps[2] + (200 << 10) < heaps[3], "{heaps:?}");
 }
 
+/// Large module scripts, imported or of a `<script type=module>`, do not keep
+/// their functions' text either, and `toString` still has it.
+#[test]
+fn large_modules_drop_function_source() {
+    let shapes = "export function plain(a) { return a + 1; }\n\
+                  export default class Box { constructor(v) { this.v = v; } get() { return this.v; } }\n\
+                  export const arrow = (a, b) => a * b, wait = async x => { await x; return `${x}}`; };\n\
+                  globalThis.shapes = [plain, Box, arrow, wait, new Box(1).get];\n";
+    let texts = "function plain(a) { return a + 1; }\n\
+                 class Box { constructor(v) { this.v = v; } get() { return this.v; } }\n\
+                 (a, b) => a * b\nasync x => { await x; return `${x}}`; }\nget() { return this.v; }";
+    let lib = format!("{shapes}{}globalThis.lib = lib;", library_source());
+    let small = "globalThis.shapes = [function kept() { return 1; }];";
+    let url = Url::parse("https://example.com/m.js").unwrap();
+    let page = Url::parse("https://example.com/").unwrap();
+    let mut heaps = Vec::new();
+    // (Inline ones keep it: nothing could be asked for it again.)
+    for (source, import, inline) in [
+        (&lib, false, true),
+        (&lib, false, false),
+        (&lib, true, false),
+        (&small.to_owned(), true, false),
+    ] {
+        let mut doc = doc();
+        let script = external_script(&mut doc);
+        let fetcher = MapFetcher::new().with(url.as_str(), "text/javascript", source.clone());
+        let mut f = fixture_with(&ScriptEngine::new(), doc, fetcher);
+        if import {
+            f.ctx.run_module("import './m.js';", &page, None);
+        } else {
+            let element = (!inline).then_some(script);
+            f.ctx.run_module(source, &url, element);
+        }
+        assert!(f.errors().is_empty(), "{:?}", f.errors());
+        let expected = if source.len() < 1000 {
+            "function kept() { return 1; }"
+        } else {
+            assert_eq!(f.eval("lib.f7(1, 2)"), "10");
+            texts
+        };
+        assert_eq!(
+            f.eval("shapes.map(String).join('\\n')"),
+            expected,
+            "import: {import}, inline: {inline}"
+        );
+        f.ctx.collect_garbage();
+        heaps.push(f.ctx.heap_bytes());
+    }
+    let limit = heaps[0] - (200 << 10);
+    assert!(heaps[1] < limit && heaps[2] < limit, "{heaps:?}");
+}
+
 /// MediaWiki's module store: the first load saves `String(declarator)` of
 /// functions of a large (stripped) external script to `localStorage`, the
 /// next document of the same origin evaluates the saved text instead of

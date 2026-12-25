@@ -27,9 +27,9 @@
 //!   MessageChannel/IntersectionObserver/PerformanceObserver). QuickJS keeps the
 //!   source text of every function in the heap (nested functions again), so
 //!   the prelude is minified (comments and indentation stripped) and never
-//!   wrapped in an outer function, and external classic scripts ≥ 16 KiB are
-//!   compiled with their function source stripped (one FFI round trip
-//!   through QuickJS's bytecode writer). Such a script's text is not kept,
+//!   wrapped in an outer function, and external scripts and modules ≥ 16 KiB
+//!   are compiled without their function source
+//!   (`JS_EVAL_FLAG_STRIP_SOURCE`). Such a script's text is not kept,
 //!   only its length and hash (`fnsource.rs`): `Function.prototype.toString`
 //!   (a proxy that still looks native) fetches the text again — normally
 //!   from the fetcher's memory cache, verified against the hash, held for

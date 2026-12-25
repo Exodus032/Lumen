@@ -12,3 +12,5 @@ Changes are marked `Lumen patch`.
   is gone, and such a context makes prototypes as they are asked for, without
   keeping them: the map holds references the garbage collector cannot see.
   Pinned by `crates/shell/tests/dead_realms.rs`.
+- `src/value/module.rs`: `Module::declare_without_source`, which passes the
+  engine's `JS_EVAL_FLAG_STRIP_SOURCE`.
