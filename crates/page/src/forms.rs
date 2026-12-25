@@ -398,7 +398,7 @@ pub(crate) fn is_interactive(doc: &Document, id: NodeId) -> bool {
     }
     match el.name.as_str() {
         "a" => el.has_attr("href"),
-        "button" | "select" | "textarea" | "label" | "details" | "embed" | "iframe" => true,
+        "button" | "select" | "textarea" | "label" | "details" | "embed" | "iframe" | "frame" => true,
         "input" => InputType::of(el) != Some(InputType::Hidden),
         _ => false,
     }
@@ -1997,6 +1997,7 @@ mod tests {
                 ShadowRootData {
                     mode: ShadowRootMode::Open,
                     delegates_focus: false,
+                    ..ShadowRootData::default()
                 },
             )
             .unwrap();
@@ -2049,6 +2050,7 @@ mod tests {
                 ShadowRootData {
                     mode: ShadowRootMode::Open,
                     delegates_focus: false,
+                    ..ShadowRootData::default()
                 },
             )
             .unwrap();

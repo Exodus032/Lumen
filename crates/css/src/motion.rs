@@ -496,6 +496,7 @@ impl Anim {
             duration: self.duration,
             iterations: self.iterations,
             paused: self.paused.is_some(),
+            driven: self.drive.is_some(),
         }
     }
 
@@ -743,6 +744,7 @@ impl Trans {
             duration: self.duration,
             iterations: 1.0,
             paused: false,
+            driven: false,
         }
     }
 }
@@ -1082,10 +1084,11 @@ impl Motion {
     pub(crate) fn declare_anim(&mut self, node: NodeId, run: &AnimationRun, known: bool) {
         let mut runs = self.anims.get_mut(&node).into_iter().flatten();
         if let Some(a) = runs.find(|a| a.name == run.name) {
-            if a.drive != run.drive {
+            let driven = a.drive != run.drive;
+            if driven {
                 a.drive.clone_from(&run.drive);
             }
-            if a.retime(run, self.now) && a.drive.is_none() {
+            if a.retime(run, self.now) || driven {
                 self.events.push(a.event(MotionChange::Retime, node));
             }
             return;
@@ -1095,11 +1098,9 @@ impl Motion {
             return;
         }
         let anim = Anim::new(run, self.now);
-        if run.drive.is_none() {
-            self.events.push(anim.event(MotionChange::Start, node));
-            if anim.active() <= 0.0 {
-                return;
-            }
+        self.events.push(anim.event(MotionChange::Start, node));
+        if run.drive.is_none() && anim.active() <= 0.0 {
+            return;
         }
         if run.iterations > 0.0 {
             self.anims.entry(node).or_default().push(anim);
@@ -1109,7 +1110,7 @@ impl Motion {
     /// Drop the node's animations whose name is no longer in `keep`.
     pub(crate) fn retain_anims(&mut self, node: NodeId, keep: impl Fn(&str) -> bool) {
         if let Some(runs) = self.anims.get_mut(&node) {
-            for a in runs.iter().filter(|a| a.drive.is_none() && !keep(&a.name)) {
+            for a in runs.iter().filter(|a| !keep(&a.name)) {
                 self.events.push(a.event(MotionChange::Cancel, node));
             }
             runs.retain(|a| keep(&a.name));
@@ -1256,8 +1257,7 @@ impl Motion {
         for t in self.trans.remove(&node).into_iter().flatten() {
             self.events.push(t.event(MotionChange::Cancel, node));
         }
-        let anims = self.anims.remove(&node).into_iter().flatten();
-        for a in anims.filter(|a| a.drive.is_none()) {
+        for a in self.anims.remove(&node).into_iter().flatten() {
             self.events.push(a.event(MotionChange::Cancel, node));
         }
         self.ended.remove(&node);

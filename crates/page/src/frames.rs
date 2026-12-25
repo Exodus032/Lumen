@@ -109,7 +109,7 @@ impl FrameSpecs {
 }
 
 impl FrameSpec {
-    /// The request of the HTML `<iframe>` `id` of `doc`; `None` for other
+    /// The request of the HTML `<iframe>` or `<frame>` `id` of `doc`; `None` for other
     /// nodes.
     fn read(doc: &lumen_common::dom::Document, id: NodeId) -> Option<FrameSpec> {
         let el = doc.element(id)?;
@@ -129,10 +129,12 @@ impl FrameSpec {
             };
             return Some(spec);
         }
-        if !el.is("iframe") {
+        if !el.is_frame() {
             return None;
         }
-        let srcdoc = el.attr("srcdoc").map(Arc::from);
+        // (A `<frame>` has only a `src` and a name.)
+        let attr = |name: &str| el.attr(name).filter(|_| el.is("iframe"));
+        let srcdoc = attr("srcdoc").map(Arc::from);
         // A `javascript:` src (`javascript:void(0)`, Boomerang's loader)
         // leaves the initial about:blank document, same-origin with the
         // parent.
@@ -148,10 +150,10 @@ impl FrameSpec {
             src,
             srcdoc,
             name: el.attr("name").unwrap_or("").to_owned(),
-            sandbox: el.attr("sandbox").map(Sandbox::parse).unwrap_or_default(),
-            allow: el.attr("allow").map(str::to_owned),
-            referrer: el.attr("referrerpolicy").and_then(ReferrerPolicy::parse),
-            loading: el.attr("loading").unwrap_or("").trim().to_ascii_lowercase(),
+            sandbox: attr("sandbox").map(Sandbox::parse).unwrap_or_default(),
+            allow: attr("allow").map(str::to_owned),
+            referrer: attr("referrerpolicy").and_then(ReferrerPolicy::parse),
+            loading: attr("loading").unwrap_or("").trim().to_ascii_lowercase(),
             plugin: false,
         })
     }
@@ -1109,6 +1111,12 @@ impl Engine {
             EngineEvent::CursorChanged(cursor) => self.emit(EngineEvent::CursorChanged(cursor)),
             EngineEvent::Console(message) => self.emit(EngineEvent::Console(message)),
             EngineEvent::AudioPlaying(on) => self.emit(EngineEvent::AudioPlaying(on)),
+            EngineEvent::PointerLock(wanted) => {
+                if wanted.is_some() {
+                    self.pointer.lock_frame = Some(element);
+                }
+                self.emit(EngineEvent::PointerLock(wanted));
+            }
             EngineEvent::DragOperation(operation) => self.frame_drag_operation(element, operation),
             EngineEvent::KeyUnhandled(key) => {
                 if self.focus_frame == Some(element) {
@@ -1253,8 +1261,8 @@ impl Engine {
                 slot.url = url;
                 self.update_frame_entries();
             }
-            // `location.reload()` in the frame. (Frames are not part of the
-            // tab's session history: other traversals do nothing.)
+            // `location.reload()` in the frame. (Other traversals
+            // are the tab's.)
             EngineEvent::HistoryTraverse(0) => {
                 if let Some(i) = index(self)
                     && let Some(rt) = &self.frames[i].runtime
@@ -1273,8 +1281,8 @@ impl Engine {
                     });
                 }
             }
-            EngineEvent::HistoryTraverse(_)
-            | EngineEvent::ScrollRestoration(_)
+            EngineEvent::HistoryTraverse(delta) => self.emit(EngineEvent::HistoryTraverse(delta)),
+            EngineEvent::ScrollRestoration(_)
             | EngineEvent::TitleChanged(_)
             | EngineEvent::LoadStarted { .. }
             | EngineEvent::DocumentOrigin(_)
@@ -1387,6 +1395,7 @@ impl Engine {
                 self.hover_frame = Some(element);
                 true
             }
+            InputEvent::LockedMove { .. } => false,
             InputEvent::MouseLeave => {
                 for slot in &self.frames {
                     if let Some(rt) = &slot.runtime {

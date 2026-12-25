@@ -107,7 +107,7 @@ impl LayoutEngine for TaffyLayout {
             input.images,
             input.css_images,
             input.videos,
-            input.viewport.height,
+            input.viewport,
         );
         let Some(root) = builder.build_root() else {
             return LayoutTree {

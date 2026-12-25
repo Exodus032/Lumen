@@ -84,10 +84,43 @@ impl HtmlParser for MarkingParser {
 
     fn parse_fragment(&self, doc: &mut Document, context: NodeId, html: &str) -> Vec<NodeId> {
         let nodes = self.inner.parse_fragment(doc, context, html);
-        doc.vet_parsed(&nodes, Some(context));
+        self.mark(doc, context, &nodes);
+        nodes
+    }
+
+    fn parse_fragment_with_shadows(
+        &self,
+        doc: &mut Document,
+        context: NodeId,
+        html: &str,
+    ) -> Vec<NodeId> {
+        let nodes = self.inner.parse_fragment_with_shadows(doc, context, html);
+        self.mark(doc, context, &nodes);
+        nodes
+    }
+
+    fn serialize(&self, doc: &Document, node: NodeId, include_node: bool) -> String {
+        self.inner.serialize(doc, node, include_node)
+    }
+
+    fn serialize_with_shadows(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        serializable: bool,
+        roots: &[NodeId],
+    ) -> String {
+        self.inner
+            .serialize_with_shadows(doc, node, serializable, roots)
+    }
+}
+
+impl MarkingParser {
+    fn mark(&self, doc: &mut Document, context: NodeId, nodes: &[NodeId]) {
+        doc.vet_parsed(nodes, Some(context));
         let scripts: Vec<NodeId> = nodes
             .iter()
-            .flat_map(|&n| iter::once(n).chain(doc.descendants(n)))
+            .flat_map(|&n| iter::once(n).chain(doc.shadow_including_descendants(n)))
             .filter(|&n| doc.element(n).is_some_and(|e| e.is("script")))
             .collect();
         if !scripts.is_empty() {
@@ -98,11 +131,6 @@ impl HtmlParser for MarkingParser {
                 marks.started.extend(scripts);
             }
         }
-        nodes
-    }
-
-    fn serialize(&self, doc: &Document, node: NodeId, include_node: bool) -> String {
-        self.inner.serialize(doc, node, include_node)
     }
 }
 

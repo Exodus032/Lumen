@@ -1468,14 +1468,14 @@ I.getters(ResizeObserverEntry.prototype, Object.fromEntries(
 // --- PerformanceObserver ---------------------------------------------------
 // Entries are queued and the callback runs in a microtask (Chrome delivers
 // them after the task that recorded the entry).
-// Chrome's supported entry types. `element` and `long-animation-frame` are
-// accepted, but never recorded.
+// Chrome's supported entry types. `long-animation-frame` is accepted, but
+// never recorded.
 // (`vitals` may be here already: a page touched `LayoutShift` first.)
 I.observeVitals ??= types => { I.loadChunk('vitals'); I.observeVitals(types); };
 //# part observer
 const PERF_TYPES = ['element', 'event', 'first-input', 'largest-contentful-paint', 'layout-shift',
   'long-animation-frame', 'longtask', 'mark', 'measure', 'navigation', 'paint', 'resource', 'visibility-state'];
-const VITAL_TYPES = ['event', 'first-input', 'largest-contentful-paint', 'layout-shift', 'longtask', 'visibility-state'];
+const VITAL_TYPES = ['element', 'event', 'first-input', 'largest-contentful-paint', 'layout-shift', 'longtask', 'visibility-state'];
 const OBS = Symbol('perf-observer');
 const observerStates = new Set();
 let observerScheduled = false;
@@ -1594,6 +1594,7 @@ class GamepadEvent extends Event {
 for (const [C, tag] of [[GamepadHapticActuator, 'GamepadHapticActuator'], [GamepadButton, 'GamepadButton'], [GamepadPose, 'GamepadPose'], [Gamepad, 'Gamepad'], [GamepadEvent, 'GamepadEvent']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 
 for (const C of [ResizeObserverSize, ResizeObserverEntry]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+I.IntersectionObserver = IntersectionObserver;
 ({ WebKitMutationObserver: MutationObserver, ResizeObserverSize, MutationObserver, MutationRecord, DOMParser, XMLSerializer, IntersectionObserver, IntersectionObserverEntry, PerformanceObserver, PerformanceObserverEntryList, ResizeObserver, ResizeObserverEntry,
   Gamepad, GamepadButton, GamepadHapticActuator, GamepadPose, GamepadEvent });
 }
@@ -2337,16 +2338,74 @@ function scrollArgs(a, b) {
   if (a && typeof a === 'object') return [a.left, a.top, a.behavior];
   return [a, b];
 }
-function scrollApply(el, a, b, relative) {
-  const cur = isRootish(el) ? scrollPos() : scrollInfoOf(el);
-  if (!cur) return;
-  const [l, t] = scrollArgs(a, b);
-  const ok = v => v !== undefined && v !== null && !Number.isNaN(+v);
-  const x = ok(l) ? (relative ? cur[0] + +l : +l) : cur[0];
-  const y = ok(t) ? (relative ? cur[1] + +t : +t) : cur[1];
-  if (isRootish(el)) scrollToPoint(x, y);
-  else N.setScroll(el[ID], x, y);
+// --- Smooth scrolling: Blink's programmatic scroll, an ease-in-out whose time
+// goes with the square root of the distance.
+const GLIDES = new Map(); // scroller's node id (-1: the document) → how to end it
+const offsetsOf = el => (el ? scrollInfoOf(el) : scrollPos());
+const scrollEl = (el, x, y) => { if (el) N.setScroll(el[ID], x, y); else scrollToPoint(x, y); };
+// Where a scroll of `el` to `x`, `y` ends.
+function reach(el, x, y) {
+  const a = el ? scrollInfoOf(el) : null, size = a ? [a[2], a[3], a[4], a[5]] : [...N.docSize(), ...N.viewport()];
+  return [Math.max(0, Math.min(+x || 0, size[0] - size[2])), Math.max(0, Math.min(+y || 0, size[1] - size[3]))];
 }
+const easeInOut = t => N.easing('ease-in-out', t);
+// Resolves to whether something else moved the scroller.
+function glide(el, x, y) {
+  const id = el ? el[ID] : -1, [x0, y0] = offsetsOf(el);
+  if (GLIDES.has(id)) GLIDES.get(id)();
+  [x, y] = reach(el, x, y);
+  const far = Math.max(Math.abs(x - x0), Math.abs(y - y0));
+  if (far < 1 || document.hidden || N.matchMedia('(prefers-reduced-motion: reduce)')) { scrollEl(el, x, y); return Promise.resolve(false); }
+  const duration = Math.min(Math.sqrt(far), 43.2) / 60 * 1000;
+  return new Promise(done => {
+    const end = interrupted => { GLIDES.delete(id); done(interrupted); };
+    let start = null, at = [x0, y0], over = false;
+    GLIDES.set(id, () => { over = true; end(true); });
+    const step = now => {
+      if (over) return;
+      const o = offsetsOf(el);
+      if (!o || Math.abs(o[0] - at[0]) > 1 || Math.abs(o[1] - at[1]) > 1) { end(true); return; }
+      start ??= now;
+      const t = Math.min(1, (now - start) / duration), k = t < 1 ? easeInOut(t) : 1;
+      scrollEl(el, x0 + (x - x0) * k, y0 + (y - y0) * k);
+      const to = offsetsOf(el);
+      at = [to[0], to[1]];
+      if (t < 1) I.requestFrame(step); else end(false);
+    };
+    I.requestFrame(step);
+  });
+}
+const smooth = (el, behavior) => behavior === 'smooth' || (behavior !== 'instant' && N.cs((el || document.documentElement)[ID], null, 'scroll-behavior') === 'smooth');
+// A scroll to `x`, `y`; `el` null: of the document.
+function scrollBox(el, x, y, behavior = 'auto') {
+  if (smooth(el, behavior)) return glide(el, x, y);
+  const id = el ? el[ID] : -1;
+  if (GLIDES.has(id)) GLIDES.get(id)();
+  scrollEl(el, x, y);
+  return false;
+}
+const BEHAVIORS = ['auto', 'instant', 'smooth'], PLACES = ['center', 'end', 'nearest', 'start'];
+const oneOf = (value, list, key, dictionary, type, on) => {
+  if (value === undefined) return list[0];
+  if (!list.includes(value = String(value))) throw new TypeError(`${on}Failed to read the '${key}' property from '${dictionary}': The provided value '${value}' is not a valid enum value of type ${type}.`);
+  return value;
+};
+async function scrollApply(el, args, relative, method) {
+  const on = `Failed to execute '${method}' on '${el ? 'Element' : 'Window'}': `;
+  let [a, b] = args, behavior = 'auto';
+  if (args.length < 2) {
+    if (a !== undefined && a !== null && typeof a !== 'object' && typeof a !== 'function') throw new TypeError(`${on}The provided value is not of type 'ScrollToOptions'.`);
+    const o = a ?? {};
+    behavior = oneOf(o.behavior, BEHAVIORS, 'behavior', 'ScrollOptions', 'ScrollBehavior', on);
+    a = o.left; b = o.top;
+  } else { a = Number(a) || 0; b = Number(b) || 0; }
+  const box = el && !isRootish(el) ? el : null, cur = offsetsOf(box);
+  if (!cur) return { interrupted: false };
+  // (What is no finite number does not move.)
+  const to = (v, at) => (v === undefined ? at : (Number.isFinite(v = Number(v)) ? v : 0) + (relative ? at : 0));
+  return { interrupted: await scrollBox(box, to(a, cur[0]), to(b, cur[1]), behavior) };
+}
+I.scrollWindow = (args, relative, method) => scrollApply(null, args, relative, method);
 function px(v) { return parseFloat(v) || 0; }
 // Entry `at` of `N.offsets` without the borders; Chrome's `client*` of a table
 // includes them (`tables`).
@@ -2419,7 +2478,23 @@ I.blurRemoved = (id, inner) => {
 // Scroll `el` into view: its scroll containers, then the document.
 function scrollInto(el, block, inline) {
   const p = N.scrollInto(el[ID], block, inline);
-  if (p.length) scrollToPoint(p[0], p[1]);
+  if (p.length) scrollBox(null, p[0], p[1]);
+}
+// The same for script, which may ask for a motion.
+async function scrollIntoSight(el, block, inline, behavior) {
+  const boxes = [];
+  for (let n = el.parentNode; n; n = n.parentNode || n.host) if (n.nodeType === 1 && !isRootish(n)) { const o = scrollInfoOf(n); if (o) boxes.push([n, o]); }
+  const p = N.scrollInto(el[ID], block, inline), moves = [];
+  for (const [box, o] of boxes) {
+    const now = scrollInfoOf(box);
+    if (!now || (now[0] === o[0] && now[1] === o[1])) continue;
+    if (smooth(box, behavior)) scrollEl(box, o[0], o[1]);
+    moves.push(scrollBox(box, now[0], now[1], behavior));
+  }
+  if (p.length) moves.push(scrollBox(null, p[0], p[1], behavior));
+  let interrupted = false;
+  for (const m of moves) if (await m) interrupted = true;
+  return { interrupted };
 }
 // The rest of a fragment navigation `N.navigate` committed.
 I.fragmentNavigated = replace => {
@@ -2435,7 +2510,7 @@ I.fragmentNavigated = replace => {
     N.focusStart(target);
   }
   const p = N.fragmentPoint();
-  if (p.length) scrollToPoint(p[0], p[1]);
+  if (p.length) scrollBox(null, p[0], p[1]);
 };
 function moveFocus(to, reveal) {
   const prevId = N.focused();
@@ -2516,23 +2591,22 @@ getters(Element.prototype, {
       return new Proxy(t, ATTR_MAP_TRAPS);
     });
   },
+  elementTiming: [function () { return N.getAttr(nid(this), 'elementtiming') ?? ''; }, function (v) { setAttr(nid(this), 'elementtiming', String(v)); }],
   scrollTop: [function () {
     if (isRootish(this)) return scrollPos()[1];
     const s = scrollInfoOf(this);
     return s ? Math.round(s[1]) : 0;
   }, function (v) {
-    if (isRootish(this)) { scrollToPoint(scrollPos()[0], +v || 0); return; }
-    const s = scrollInfoOf(this);
-    if (s) N.setScroll(this[ID], s[0], +v || 0);
+    const box = isRootish(this) ? null : this, s = offsetsOf(box);
+    if (s) scrollBox(box, s[0], +v || 0);
   }],
   scrollLeft: [function () {
     if (isRootish(this)) return scrollPos()[0];
     const s = scrollInfoOf(this);
     return s ? Math.round(s[0]) : 0;
   }, function (v) {
-    if (isRootish(this)) { scrollToPoint(+v || 0, scrollPos()[1]); return; }
-    const s = scrollInfoOf(this);
-    if (s) N.setScroll(this[ID], +v || 0, s[1]);
+    const box = isRootish(this) ? null : this, s = offsetsOf(box);
+    if (s) scrollBox(box, +v || 0, s[1]);
   }],
   scrollWidth() {
     if (isRootish(this)) return Math.round(N.docSize()[0]);
@@ -2601,8 +2675,8 @@ defineProps(Element.prototype, {
     this.attributes[KEY][1].delete(s[1]);
     return attr;
   },
-  getHTML() { return this.innerHTML; },
-  setHTMLUnsafe(html) { if (I.sink) html = I.sink.html(html, 'Element', 'setHTMLUnsafe'); const id = nid(this); I.replaceChildrenWith(id, () => N.setInnerHTML(id, String(html))); },
+  getHTML(options = {}) { return I.getHTML(this, options, 'Element'); },
+  setHTMLUnsafe(html) { if (I.sink) html = I.sink.html(html, 'Element', 'setHTMLUnsafe'); I.setHTMLUnsafe(this, String(html)); },
   insertAdjacentHTML(pos, html) {
     const id = nid(this);
     const p = N.parent(id);
@@ -2635,20 +2709,21 @@ defineProps(Element.prototype, {
     return new DOMRect(x0 - sp[0], y0 - sp[1], x1 - x0, y1 - y0);
   },
   getClientRects() { const sp = scrollPos(); return rectList(rectsOf(nid(this)).map(r => new DOMRect(r[0] - sp[0], r[1] - sp[1], r[2], r[3]))); },
-  scrollIntoView(arg) {
-    const block = arg && typeof arg === 'object'
-      ? arg.block || 'start'
-      : arg === false ? 'end' : 'start';
-    const inline = arg && typeof arg === 'object' ? arg.inline || 'nearest' : 'nearest';
-    scrollInto(this, String(block), String(inline));
+  async scrollIntoView(arg) {
+    const on = "Failed to execute 'scrollIntoView' on 'Element': ";
+    const o = arg !== null && typeof arg === 'object' ? arg : {};
+    const behavior = oneOf(o.behavior, BEHAVIORS, 'behavior', 'ScrollOptions', 'ScrollBehavior', on);
+    const block = o.block === undefined ? (arg === false ? 'end' : 'start') : oneOf(o.block, PLACES, 'block', 'ScrollIntoViewOptions', 'ScrollLogicalPosition', on);
+    const inline = o.inline === undefined ? 'nearest' : oneOf(o.inline, PLACES, 'inline', 'ScrollIntoViewOptions', 'ScrollLogicalPosition', on);
+    return scrollIntoSight(this, block, inline, behavior);
   },
   scrollIntoViewIfNeeded(center) {
     const align = center === false ? 'nearest' : 'if-needed';
     scrollInto(this, align, align);
   },
-  scroll(a, b) { scrollApply(this, a, b, false); },
-  scrollTo(a, b) { scrollApply(this, a, b, false); },
-  scrollBy(a, b) { scrollApply(this, a, b, true); },
+  async scroll(...args) { return scrollApply(this, args, false, 'scroll'); },
+  async scrollTo(...args) { return scrollApply(this, args, false, 'scrollTo'); },
+  async scrollBy(...args) { return scrollApply(this, args, true, 'scrollBy'); },
   // Shadow DOM, Web Animations: the `wc` chunk.
   attachShadow(init) { return wc().attachShadow(this, init); },
   animate(...args) { return wc().animate(this, ...args); },
@@ -2697,6 +2772,35 @@ document.addEventListener('keydown', e => {
     setPageFullscreen(null);
   }
 });
+// Pointer lock: `N.lockPointer` asks the browser, `I.lockAnswered` hears.
+// Who gave it up itself may have it back without a gesture.
+const LOCK = { el: null, asked: [], freed: false };
+const lockEvent = type => { const ev = new Event(type); ev[EV].trusted = true; dispatch(document, ev); };
+defineProps(Element.prototype, {
+  async requestPointerLock(options = {}) {
+    if (options !== null && options !== undefined && typeof options !== 'object') throw new TypeError("Failed to execute 'requestPointerLock' on 'Element': The provided value is not of type 'PointerLockOptions'.");
+    const refuse = (name, why) => { I.addTimer(() => lockEvent('pointerlockerror'), 0, [], false); return domErr(name, why); };
+    if (!this.isConnected || this.ownerDocument !== document) throw refuse('WrongDocumentError', "Failed to execute 'requestPointerLock' on 'Element': Target Element removed from DOM");
+    if (!LOCK.el && !LOCK.freed && !N.activation()[1]) throw refuse('NotAllowedError', 'A user gesture is required to request Pointer Lock.');
+    if (!N.lockPointer(nid(this), !!(options && options.unadjustedMovement))) throw refuse('SecurityError', "Blocked pointer lock on an element because the element's frame is sandboxed and the 'allow-pointer-lock' permission is not set.");
+    return new Promise((resolve, reject) => { LOCK.asked.push({ el: this, resolve, reject }); });
+  },
+});
+defineProps(I.Document.prototype, { exitPointerLock() { if (this !== document || !LOCK.el) return; LOCK.freed = true; N.lockPointer(null, false); } });
+I.lockAnswered = on => {
+  const asked = LOCK.asked.shift();
+  if (on) { if (!asked) return; LOCK.el = asked.el; LOCK.freed = false; lockEvent('pointerlockchange'); asked.resolve(); return; }
+  if (asked) { lockEvent('pointerlockerror'); asked.reject(domErr('NotAllowedError', 'The user has exited the lock before this request was completed.')); }
+  if (LOCK.el) { LOCK.el = null; lockEvent('pointerlockchange'); }
+};
+// The element as a document or shadow root sees it.
+I.lockedIn = root => {
+  const el = LOCK.el;
+  if (!el || !el.isConnected) return null;
+  const seen = wrap(wc().W.retarget(el[ID], nid(root)));
+  return seen && seen.getRootNode() === root ? seen : null;
+};
+getters(I.Document.prototype, { pointerLockElement() { return I.lockedIn(this); } });
 const reflect = (proto, names) => {
   for (const spec of names) {
     const [prop, attr, kind] = spec;
@@ -2952,7 +3056,10 @@ htmlClass('HTMLSlotElement', ['slot'], p => {
   defineProps(p, {
     assignedNodes(o) { return wc().assignedNodes(this, o, false); },
     assignedElements(o) { return wc().assignedNodes(this, o, true); },
-    assign() {},
+    assign(...nodes) {
+      for (const n of nodes) if (n === null || typeof n !== 'object' || !(ID in n) || (n.nodeType !== 1 && n.nodeType !== 3)) throw new TypeError("Failed to execute 'assign' on 'HTMLSlotElement': The provided value is not of type '(Element or Text)'.");
+      wc().assignTo(this, nodes);
+    },
   });
 });
 htmlClass('HTMLMetaElement', ['meta'], p => reflect(p, [['name'], ['content'], ['httpEquiv', 'http-equiv'], ['media']]));
@@ -3505,10 +3612,21 @@ function liteWrapper(f) {
 }
 // Documents without a response or a string to parse.
 I.blankDocument = d => { for (const k of ['URL', 'documentURI']) Object.defineProperty(d, k, { value: 'about:blank', configurable: true }); return d; };
+I.setHTMLUnsafe = (node, html) => { const id = N.content(nid(node)); I.replaceChildrenWith(id, () => N.setInnerHTML(id, html, true)); if (I.shadowsMade) I.shadowsMade(); };
+I.getHTML = (node, options, on) => {
+  if (options === null || typeof options !== 'object') { if (options != null) throw new TypeError(`Failed to execute 'getHTML' on '${on}': The provided value is not of type 'GetHTMLOptions'.`); options = {}; }
+  const { serializableShadowRoots = false, shadowRoots = [] } = options, roots = [];
+  I.loadChunk('wc');
+  for (const r of shadowRoots) {
+    if (!(r instanceof I.ShadowRoot)) throw new TypeError(`Failed to execute 'getHTML' on '${on}': Failed to read the 'shadowRoots' property from 'GetHTMLOptions': Failed to convert value to 'ShadowRoot'.`);
+    roots.push(nid(r));
+  }
+  return N.getHTML(N.content(nid(node)), !!serializableShadowRoots, roots);
+};
 I.parseHTML = html => {
   if (I.sink) html = I.sink.html(html, 'Document', 'parseHTMLUnsafe');
   const d = liteDocument(), root = N.elementChildIds(d[ID])[0];
-  I.replaceChildrenWith(root, () => N.setInnerHTML(root, String(html)));
+  I.replaceChildrenWith(root, () => N.setInnerHTML(root, String(html), true));
   return d;
 };
 I.liteWrapper = liteWrapper;
@@ -3665,10 +3783,11 @@ defineProps(Document.prototype, {
   createEvent(kind) {
     const k = String(kind).toLowerCase().replace(/s$/, '');
     const C = { event: Event, htmlevent: Event, uievent: UIEvent, mouseevent: MouseEvent, keyboardevent: KeyboardEvent, focusevent: FocusEvent, customevent: CustomEvent, messageevent: MessageEvent, errorevent: ErrorEvent, popstateevent: PopStateEvent, hashchangeevent: HashChangeEvent, pointerevent: PointerEvent, inputevent: InputEvent, progressevent: ProgressEvent, wheelevent: WheelEvent }[k];
-    if (k === 'textevent') return new G.TextEvent('', { [KEY]: 1 });
-    if (k === 'beforeunloadevent') return new I.BeforeUnloadEvent('', { [KEY]: 1 });
-    if (!C) throw domErr('NotSupportedError', `The provided event type ('${kind}') is invalid.`);
-    return new C('');
+    const own = { textevent: G.TextEvent, beforeunloadevent: I.BeforeUnloadEvent }[k];
+    if (!C && !own) throw domErr('NotSupportedError', `The provided event type ('${kind}') is invalid.`);
+    const ev = own ? new own('', { [KEY]: 1 }) : new C('');
+    I.evs(ev).uninitialized = true;
+    return ev;
   },
   createRange() { return new G.Range(); },
   createTreeWalker(root, whatToShow = 0xffffffff, filter = null) { return treeWalker(root, whatToShow, filter); },
@@ -3944,29 +4063,29 @@ I.motionEvents = (rows, { addTimer, clearTimer, makeTrusted, dispatch }, later) 
       return [r, i, update];
     }).sort(([a, i, u], [b, j, v]) => u - v || order(a) - order(b) || i - j).map(([r]) => r);
   }
-  for (const [change, node, name, transition, delay, duration, iterations, paused] of rows) {
+  for (const [change, node, name, transition, delay, duration, iterations, paused, driven] of rows) {
     const key = (transition ? 't ' : 'a ') + name;
     let runs = cssRuns.get(node), run = runs && runs.get(key);
     if (change === 'start') {
       const el = wrap(node);
       if (!el) continue;
       if (run) drop(run);
-      run = { node, key, el, name, transition, delay, duration, iterations, start: now, paused: paused ? 0 : null, started: false, over: false, iteration: 0, timer: 0, step, js: null, seq: ++runSeq,
+      run = { node, key, el, name, transition, delay, duration, iterations, driven, start: now, paused: paused ? 0 : null, started: false, over: false, iteration: 0, timer: 0, step, js: null, seq: ++runSeq,
         time() { return this.paused === null ? N.now() - this.start : this.paused; } };
       if (!(runs = cssRuns.get(node))) cssRuns.set(node, (runs = new Map()));
       runs.set(key, run);
       if (transition) fired.push(event(run, 'run', Math.min(-delay, duration)));
-      step(run, 0, fired);
+      if (!driven) step(run, 0, fired);
     } else if (run && change === 'cancel') {
       const at = run.time() / 1000, done = at - run.delay;
       drop(run);
       run.over = true;
-      fired.push(event(run, 'cancel', run.started ? done : run.transition ? 0 : at));
+      if (!run.driven) fired.push(event(run, 'cancel', run.started ? done : run.transition ? 0 : at));
       if (run.js) run.js.canceled();
     } else if (run) {
       const at = run.time();
-      Object.assign(run, { delay, duration, iterations, paused: paused ? at : null, start: now - at });
-      step(run, at, fired);
+      Object.assign(run, { delay, duration, iterations, driven, paused: paused ? at : null, start: now - at });
+      if (!driven) step(run, at, fired);
       if (run.js) run.js.retimed();
     }
   }
@@ -7902,6 +8021,7 @@ const serverTiming = header => Object.freeze((header ? header.match(/(?:[^,"]|"(
 // An entry type this engine never records (`elementtiming` is not
 // supported): pages test `instanceof` or feature-detect it.
 class PerformanceElementTiming extends PerformanceEntry { constructor() { illegal(); } }
+I.PerformanceElementTiming = PerformanceElementTiming;
 for (const [C, tag] of [[PerformanceEntry, 'PerformanceEntry'], [PerformanceMark, 'PerformanceMark'], [PerformanceMeasure, 'PerformanceMeasure'],
   [PerformanceNavigationTiming, 'PerformanceNavigationTiming'], [PerformanceResourceTiming, 'PerformanceResourceTiming'], [PerformancePaintTiming, 'PerformancePaintTiming'],
   [PerformanceElementTiming, 'PerformanceElementTiming']]) {
@@ -8486,9 +8606,9 @@ const isClosed = id => W.info(id)[0];
 getters(ShadowRoot.prototype, {
   mode() { return isClosed(nid(this)) ? 'closed' : 'open'; },
   delegatesFocus() { return W.info(nid(this))[1]; },
-  slotAssignment() { return 'named'; },
-  clonable() { return false; },
-  serializable() { return false; },
+  slotAssignment() { return W.info(nid(this))[4] ? 'manual' : 'named'; },
+  clonable() { return W.info(nid(this))[2]; },
+  serializable() { return W.info(nid(this))[3]; },
   host() { return wrap(W.host(nid(this))); },
   innerHTML: [function () { return N.innerHTML(nid(this)); }, function (v) { if (I.sink) v = I.sink.setHtml(v, 'ShadowRoot', 'innerHTML'); const id = nid(this); replaceChildrenWith(id, () => N.setInnerHTML(id, nstr(v))); }],
   activeElement() {
@@ -8507,6 +8627,7 @@ getters(ShadowRoot.prototype, {
     const r = W.retarget(e[ID], id);
     return W.rootNode(r, false) === id ? wrap(r) : null;
   }, function () {}],
+  pointerLockElement() { return I.lockedIn(this); },
   onslotchange: [function () { return I.getHandler(this, 'slotchange'); }, function (f) { I.setHandler(this, 'slotchange', f); }],
 });
 let shadowSelection = null;
@@ -8518,13 +8639,19 @@ defineProps(ShadowRoot.prototype, {
   },
   elementFromPoint(x, y) { return I.hitElement(x, y, nid(this)); },
   elementsFromPoint(x, y) { return I.hitElements(x, y, nid(this)); },
-  getHTML() { return this.innerHTML; },
-  setHTMLUnsafe(v) { if (I.sink) v = I.sink.html(v, 'ShadowRoot', 'setHTMLUnsafe'); rawInnerHTML(this, String(v)); },
+  getHTML(options = {}) { return I.getHTML(this, options, 'ShadowRoot'); },
+  setHTMLUnsafe(v) { if (I.sink) v = I.sink.html(v, 'ShadowRoot', 'setHTMLUnsafe'); I.setHTMLUnsafe(this, String(v)); },
 });
 function attachShadow(el, init) {
-  const mode = init && init.mode;
-  if (mode !== 'open' && mode !== 'closed') throw new TypeError(`Failed to execute 'attachShadow' on 'Element': The provided value '${mode}' is not a valid enum value of type ShadowRootMode.`);
-  const r = W.attach(nid(el), mode === 'closed', !!init.delegatesFocus);
+  const fail = why => new TypeError(`Failed to execute 'attachShadow' on 'Element': ${why}`), read = "Failed to read the '", from = "' property from 'ShadowRootInit': ";
+  if (init === null || (typeof init !== 'object' && typeof init !== 'function')) throw fail("The provided value is not of type 'ShadowRootInit'.");
+  // (Web IDL reads them by name.)
+  const { clonable, delegatesFocus, mode } = init;
+  if (mode === undefined) throw fail(`${read}mode${from}Required member is undefined.`);
+  if (`${mode}` !== 'open' && `${mode}` !== 'closed') throw fail(`${read}mode${from}The provided value '${mode}' is not a valid enum value of type ShadowRootMode.`);
+  const { serializable, slotAssignment = 'named' } = init;
+  if (`${slotAssignment}` !== 'named' && `${slotAssignment}` !== 'manual') throw fail(`${read}slotAssignment${from}The provided value '${slotAssignment}' is not a valid enum value of type SlotAssignmentMode.`);
+  const r = W.attach(nid(el), `${mode}` === 'closed', (delegatesFocus ? 1 : 0) | (clonable ? 2 : 0) | (serializable ? 4 : 0) | (`${slotAssignment}` === 'manual' ? 8 : 0));
   shadows = true;
   return wrap(r);
 }
@@ -8544,6 +8671,11 @@ function assignedSlotOf(n) {
 function assignedNodes(slot, o, elementsOnly) {
   const out = W.assigned(nid(slot), !!(o && o.flatten)).map(wrap);
   return elementsOnly ? out.filter(n => n.nodeType === 1) : out;
+}
+// `slot.assign()`: a tree with manual assignment shows the nodes there.
+function assignTo(slot, nodes) {
+  const before = W.assigned(nid(slot), false).join();
+  for (const s of W.assignNodes(nid(slot), nodes.map(nid))) if (s !== slot[ID] || W.assigned(s, false).join() !== before) slotChanged(s);
 }
 // Event targets as seen from each node of the propagation path.
 function retargeter(target) {
@@ -9391,12 +9523,154 @@ function animationSet(el) {
 const getComputedStyle = G.getComputedStyle;
 let animSeq = 0;
 const lateTimer = (f, ms) => I.addTimer(f, ms, [], false);
-class AnimationTimeline { constructor() { illegal(); } get currentTime() { return N.now() - this[KEY]; } get duration() { return null; } }
+class AnimationTimeline {
+  constructor() { illegal(); }
+  get currentTime() { if (!scrolls(this)) return N.now() - this[KEY]; const at = placeOf(this); return at && percent((at[0] - at[1]) / (at[2] - at[1]) * 100); }
+  get duration() { return scrolls(this) ? percent(100) : null; }
+}
 class DocumentTimeline extends AnimationTimeline {
   constructor(options = {}) { return Object.assign(Object.create(new.target.prototype), { [KEY]: Number((options && options.originTime) || 0) }); }
 }
 const timeline = Object.create(DocumentTimeline.prototype);
 timeline[KEY] = 0;
+// Scroll timelines. The times of an animation on one are thousandths of a
+// percent of it (`PART` to the percent): the time runs with the scrolling.
+const PART = 1000;
+const typed = () => { I.loadChunk('typed'); return I; };
+const percent = v => new (typed().CSSUnitValue)(v, 'percent');
+const pixels = v => new (typed().CSSUnitValue)(v, 'px');
+const scrolls = t => !!t && typeof t[KEY] === 'object';
+const AXES = ['block', 'inline', 'x', 'y'];
+function scrollOptions(o, name) {
+  const read = (k, m) => new TypeError(`Failed to construct '${name}': Failed to read the '${k}' property from '${name}Options': ${m}`);
+  const element = (k, d) => { const v = o[k]; if (v === undefined) return d; if (v !== null && !(v instanceof I.Element)) throw read(k, "Failed to convert value to 'Element'."); return v; };
+  if (o === null || o === undefined) o = {};
+  else if (typeof o !== 'object' && typeof o !== 'function') throw new TypeError(`Failed to construct '${name}': The provided value is not of type '${name}Options'.`);
+  const axis = o.axis === undefined ? 'block' : String(o.axis);
+  if (!AXES.includes(axis)) throw read('axis', `The provided value '${axis}' is not a valid enum value of type ScrollAxis.`);
+  return { element, axis, inset: o.inset };
+}
+function insetText(v) {
+  const bad = () => new TypeError("Failed to construct 'ViewTimeline': Invalid inset");
+  if (v === undefined) return 'auto';
+  const one = x => { if (typeof x === 'object' && x !== null) { if (!(x instanceof typed().CSSNumericValue)) throw bad(); } return String(x); };
+  const text = v !== null && typeof v === 'object' && typeof v[Symbol.iterator] === 'function' ? [...v].map(one) : [one(v)];
+  if (!text.length || text.length > 2 || !N.cssSupports(`(view-timeline-inset: ${text.join(' ')})`)) throw bad();
+  return text.join(' ');
+}
+class ScrollTimeline extends AnimationTimeline {
+  constructor(options = {}) {
+    const o = scrollOptions(options, 'ScrollTimeline');
+    return Object.assign(Object.create(new.target.prototype), { [KEY]: { source: o.element('source', document.scrollingElement), axis: o.axis, subject: undefined, inset: '' } });
+  }
+  get source() { const s = this[KEY]; if (s.subject === undefined) return s.source; const id = s.subject && s.subject.isConnected ? N.scrollerOf(nid(s.subject)) : null; return id === null ? null : id < 0 ? document.scrollingElement : wrap(id); }
+  get axis() { return this[KEY].axis; }
+}
+class ViewTimeline extends ScrollTimeline {
+  constructor(options) {
+    if (!arguments.length) throw new TypeError("Failed to construct 'ViewTimeline': 1 argument required, but only 0 present.");
+    const o = scrollOptions(options, 'ViewTimeline');
+    return Object.assign(Object.create(new.target.prototype), { [KEY]: { source: null, axis: o.axis, subject: o.element('subject', null), inset: insetText(o.inset) } });
+  }
+  get subject() { return this[KEY].subject; }
+  get startOffset() { const at = placeOf(this); return at && pixels(at[1]); }
+  get endOffset() { const at = placeOf(this); return at && pixels(at[2]); }
+}
+// `[offset, start, end, from, to]` of a scroll timeline (px), or null.
+function placeOf(t, from = '', to = '') {
+  const s = t[KEY], view = s.subject !== undefined, el = view ? s.subject : s.source;
+  if (!el || !el.isConnected) return null;
+  const source = view ? N.scrollerOf(nid(el)) : el === document.scrollingElement ? -1 : nid(el);
+  const at = N.timelineAt(source, s.axis, view ? nid(el) : -1, s.inset, from, to);
+  return at.length && at[2] !== at[1] ? at : null;
+}
+// The same for an animation: now, and where its range begins and ends.
+function spanOf(s) {
+  const at = placeOf(s.timeline, rangeText(s.from), rangeText(s.to));
+  if (!at) return null;
+  const part = v => (v - at[1]) / (at[2] - at[1]) * 100 * PART;
+  const span = { now: part(at[0]), from: part(at[3]), to: part(at[4]) };
+  s.length = Math.max(0, span.to - span.from);
+  return span;
+}
+const RANGES = ['none', 'cover', 'contain', 'entry', 'exit', 'entry-crossing', 'exit-crossing', 'scroll'];
+const rangeText = r => (typeof r === 'string' ? r : `${r.name === 'none' ? '' : r.name + ' '}${r.offset}`);
+const showRange = r => (typeof r === 'string' ? r : { rangeName: r.name, offset: r.offset });
+// One end of `animation-range`, as script gives it.
+function readRange(v, end, on) {
+  const whole = () => percent(end ? 100 : 0);
+  if (v === undefined) return 'normal';
+  if (v !== null && typeof v === 'object') {
+    if (v instanceof typed().CSSNumericValue) return { name: 'none', offset: v };
+    const name = v.rangeName === undefined ? 'none' : String(v.rangeName);
+    if (!RANGES.includes(name)) throw new TypeError(`${on}Failed to read the 'rangeName' property from 'TimelineRangeOffset': The provided value '${name}' is not a valid enum value of type TimelineRange.`);
+    const offset = v.offset;
+    if (offset !== undefined && !(offset instanceof I.CSSNumericValue)) throw new TypeError(`${on}Failed to read the 'offset' property from 'TimelineRangeOffset': Failed to convert value to 'CSSNumericValue'.`);
+    return { name, offset: offset ?? whole() };
+  }
+  const text = String(v).trim().toLowerCase();
+  if (text === 'normal') return text;
+  if (!N.cssSupports(`(animation-range-start: ${text})`)) throw new TypeError(`${on}Animation range must be a name <length-percent> pair`);
+  const [, name, rest] = /^([a-z][a-z-]*(?![\w(-]))?\s*(.*)$/s.exec(text);
+  return { name: name || 'none', offset: rest ? typed().parseNumeric(rest) : whole() };
+}
+// The time of an animation's timeline (null: it has none now), its own time,
+// and either as script sees it.
+const clock = s => { if (!s.timeline) return null; if (!scrolls(s.timeline)) return N.now(); const at = spanOf(s); return at && at.now; };
+const timeOf = a => { const s = a[KEY]; if (s.hold !== null) return s.hold; const now = s.start === null ? null : clock(s); return now === null ? null : (now - s.start) * s.rate; };
+const shown = (s, v) => (v === null || !scrolls(s.timeline) ? v : percent(v / PART));
+function readTime(s, v, name) {
+  const fail = m => new TypeError(`Failed to set the '${name}' property on 'Animation': Invalid ${name}. ${m}`);
+  const value = typeof v === 'object' && v instanceof typed().CSSNumericValue ? v[KEY] : null;
+  if (scrolls(s.timeline)) {
+    if (!value) throw fail(`Setting ${name} using absolute time values is not supported for progress based animations.`);
+    if (value.unit !== 'percent') throw fail('CSSNumericValue must be a percentage for progress based animations.');
+    return value.value * PART;
+  }
+  if (value) {
+    if (!['number', 'ms', 's'].includes(value.unit)) throw fail('CSSNumericValue must be either a number or a time value for time based animations.');
+    return value.unit === 's' ? value.value * 1000 : value.value;
+  }
+  v = Number(v);
+  if (!Number.isFinite(v)) throw new TypeError(`Failed to set the '${name}' property on 'Animation': The provided double value is non-finite.`);
+  return v;
+}
+// The timing of an animation in the units of its timeline: along a scroll
+// timeline it takes the whole range, whatever its duration.
+function timingOf(s) {
+  const t = s.effect[KEY].timing;
+  if (!scrolls(s.timeline)) return t;
+  const all = s.length ?? 100 * PART;
+  if (t.duration === 'auto') return Object.assign({}, t, { delay: 0, endDelay: 0, duration: t.iterations ? all / t.iterations : 0 });
+  const end = endOf(t), k = end ? all / end : 0;
+  return Object.assign({}, t, { delay: t.delay * k, endDelay: t.endDelay * k, duration: t.duration * k });
+}
+// The animations on scroll timelines follow them (`I.timelinesMoved`, after
+// layouts and scrolling).
+const following = new Set();
+function follow(a) {
+  const s = a[KEY];
+  if (s.follows) return;
+  s.follows = new WeakRef(a);
+  following.add(s.follows);
+  N.watchTimelines(true);
+}
+I.timelinesMoved = () => {
+  for (const ref of [...following]) {
+    const a = ref.deref(), s = a && a[KEY];
+    if (s && scrolls(s.timeline) && (s.pending || a.playState !== 'idle')) { moved(a); continue; }
+    following.delete(ref);
+    if (s) s.follows = null;
+  }
+  if (!following.size) N.watchTimelines(false);
+};
+function moved(a) {
+  const s = a[KEY], at = spanOf(s);
+  if (!at) { changed(a, false); return; }
+  if (s.auto && s.start !== null) s.start = s.rate < 0 ? at.to : at.from;
+  if (s.pending) arrive(a); else settle(a, false);
+  if (!s.run) changed(a, false);
+}
 const badAnim = (m, where = 'animate', on = 'Element') => new TypeError(`Failed to execute '${where}' on '${on}': ${m}`);
 const TIMING = { delay: 0, direction: 'normal', duration: 'auto', easing: 'linear', endDelay: 0, fill: 'auto', iterationStart: 0, iterations: 1 };
 function easingOf(v, fail) {
@@ -9489,14 +9763,17 @@ class AnimationEffect {
   constructor() { illegal(); }
   getTiming() { return Object.assign({}, this[KEY].timing); }
   getComputedTiming() {
-    const { timing: t, anim } = this[KEY], active = activeOf(t), local = anim ? anim.currentTime : null;
-    const out = Object.assign({}, t, { duration: lengthOf(t), fill: t.fill === 'auto' ? 'none' : t.fill, activeDuration: active, currentIteration: null, endTime: endOf(t), localTime: local, progress: null });
+    const { timing, anim } = this[KEY], s = anim && anim[KEY], local = anim ? timeOf(anim) : null;
+    if (s && scrolls(s.timeline)) spanOf(s);
+    const t = s ? timingOf(s) : timing, active = activeOf(t);
+    const show = v => (s ? shown(s, v) : v);
+    const out = Object.assign({}, timing, { duration: show(lengthOf(t)), fill: t.fill === 'auto' ? 'none' : t.fill, activeDuration: show(active), currentIteration: null, endTime: show(endOf(t)), localTime: show(local), progress: null });
     if (local === null) return out;
     const back = anim.playbackRate < 0, at = local - t.delay;
     const before = at < 0 || (back && at === 0), after = !before && (at > active || (!back && at === active));
     if ((before && !/^(backwards|both)$/.test(out.fill)) || (after && !/^(forwards|both)$/.test(out.fill))) return out;
     const time = before ? 0 : Math.min(at, active);
-    const all = t.iterationStart + (out.duration ? time / out.duration : before ? 0 : t.iterations);
+    const all = t.iterationStart + (lengthOf(t) ? time / lengthOf(t) : before ? 0 : t.iterations);
     const whole = after && all % 1 === 0 && time === active && t.iterations;
     let i = after && t.iterations === Infinity ? Infinity : Math.floor(all), p = all === Infinity ? t.iterationStart % 1 : all % 1;
     if (whole) { i -= 1; p = 1; }
@@ -9563,7 +9840,7 @@ class Animation extends EventTarget {
   constructor(effect = null, tl) {
     super();
     if (effect !== null && !(effect instanceof AnimationEffect)) throw new TypeError("Failed to construct 'Animation': parameter 1 is not of type 'AnimationEffect'.");
-    const s = this[KEY] = { effect: null, timeline: tl === undefined ? timeline : tl, start: null, hold: null, rate: 1, nextRate: null, pending: null, timer: 0, seq: ++animSeq, id: '', replaced: 'active', shown: false, live: false };
+    const s = this[KEY] = { effect: null, timeline: tl === undefined ? timeline : tl, start: null, hold: null, rate: 1, nextRate: null, pending: null, timer: 0, seq: ++animSeq, id: '', replaced: 'active', shown: false, live: false, from: 'normal', to: 'normal', length: null, auto: false, follows: null, last: '' };
     newPromise(s, 'finished');
     newPromise(s, 'ready');
     s.readyIs.resolve(this);
@@ -9582,11 +9859,30 @@ class Animation extends EventTarget {
     changed(this, true);
   }
   get timeline() { return this[KEY].timeline; }
-  set timeline(v) { this[KEY].timeline = v; changed(this, false); }
-  get startTime() { return this[KEY].start; }
+  set timeline(v) {
+    const s = this[KEY], old = s.timeline;
+    if (v !== null && v !== undefined && !(v instanceof AnimationTimeline)) throw new TypeError("Failed to set the 'timeline' property on 'Animation': Failed to convert value to 'AnimationTimeline'.");
+    if (v === old) return;
+    if (!scrolls(v) && !scrolls(old)) { s.timeline = v ?? null; changed(this, false); return; }
+    const at = timeOf(this), end = endOfAnim(s), state = this.playState;
+    s.timeline = v ?? null;
+    if (state === 'idle') return;
+    if (scrolls(v)) spanOf(s);
+    s.start = null;
+    s.hold = at === null || (scrolls(v) && state !== 'paused') ? null : (end && end !== Infinity ? at / end : 0) * endOfAnim(s);
+    s.auto = true;
+    if (state !== 'paused') wait(this, 'play');
+    changed(this, false);
+  }
+  get rangeStart() { return showRange(this[KEY].from); }
+  set rangeStart(v) { this[KEY].from = readRange(v, false, "Failed to set the 'rangeStart' property on 'Animation': "); if (scrolls(this[KEY].timeline)) moved(this); }
+  get rangeEnd() { return showRange(this[KEY].to); }
+  set rangeEnd(v) { this[KEY].to = readRange(v, true, "Failed to set the 'rangeEnd' property on 'Animation': "); if (scrolls(this[KEY].timeline)) moved(this); }
+  get startTime() { const s = this[KEY]; return shown(s, s.start); }
   set startTime(v) {
-    const s = this[KEY], at = this.currentTime;
-    v = v == null ? null : Number(v);
+    const s = this[KEY], at = timeOf(this);
+    v = v == null ? null : readTime(s, v, 'startTime');
+    s.auto = false;
     applyRate(s);
     s.start = v;
     if (v === null) s.hold = at;
@@ -9596,32 +9892,25 @@ class Animation extends EventTarget {
     changed(this, false);
   }
   get currentTime() {
-    const s = this[KEY];
-    return s.hold !== null ? s.hold : s.start === null || !s.timeline ? null : (N.now() - s.start) * s.rate;
+    return shown(this[KEY], timeOf(this));
   }
   set currentTime(v) {
     const s = this[KEY];
     if (v == null) { if (this.currentTime !== null) throw new TypeError("Failed to set the 'currentTime' property on 'Animation': currentTime may not be changed from resolved to unresolved"); return; }
-    v = Number(v);
-    if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'currentTime' property on 'Animation': The provided double value is non-finite.");
-    if (s.hold !== null || s.start === null || s.rate === 0) s.hold = v;
-    else s.start = N.now() - v / s.rate;
-    if (s.pending === 'pause') { s.start = null; s.hold = v; ready(this); }
-    settle(this, true);
-    changed(this, false);
+    seek(this, readTime(s, v, 'currentTime'));
   }
   get playbackRate() { return this[KEY].rate; }
   set playbackRate(v) {
-    const s = this[KEY], at = this.currentTime;
+    const s = this[KEY], at = timeOf(this);
     v = Number(v);
     if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'playbackRate' property on 'Animation': The provided double value is non-finite.");
     s.nextRate = null;
     s.rate = v;
-    if (at !== null) this.currentTime = at;
+    if (at !== null) seek(this, at);
   }
   get pending() { return this[KEY].pending !== null; }
   get playState() {
-    const s = this[KEY], at = this.currentTime, rate = s.nextRate ?? s.rate;
+    const s = this[KEY], at = timeOf(this), rate = s.nextRate ?? s.rate;
     if (at === null && !s.pending) return 'idle';
     if (s.pending === 'pause' || (s.start === null && s.pending !== 'play')) return 'paused';
     return at !== null && ((rate > 0 && at >= endOfAnim(s)) || (rate < 0 && at <= 0)) ? 'finished' : 'running';
@@ -9629,9 +9918,9 @@ class Animation extends EventTarget {
   get replaceState() { return this[KEY].replaced; }
   // How much of the whole active time is over.
   get overallProgress() {
-    const s = this[KEY], at = this.currentTime;
+    const s = this[KEY], at = timeOf(this);
     if (!s.effect || at === null) return null;
-    const { delay, activeDuration, endTime } = s.effect.getComputedTiming();
+    const t = timingOf(s), { delay } = t, activeDuration = activeOf(t), endTime = endOf(t);
     if (activeDuration === Infinity) return 0;
     if (endTime === 0) return at < 0 ? 0 : 1;
     return activeDuration === 0 ? (at < delay ? 0 : 1) : Math.min(Math.max((at - 0) / endTime, 0), 1);
@@ -9642,7 +9931,14 @@ class Animation extends EventTarget {
   pause() {
     const s = this[KEY];
     if (s.pending === 'pause' || this.playState === 'paused') return;
-    let at = this.currentTime;
+    let at = timeOf(this);
+    if (scrolls(s.timeline) && at !== null && s.hold === null) {
+      // It stops where the next frame finds it.
+      applyRate(s);
+      wait(this, 'pause');
+      changed(this, false);
+      return;
+    }
     if (at === null) at = s.rate < 0 ? endOfAnim(s) : 0;
     if (at === Infinity) throw domErr('InvalidStateError', "Failed to execute 'pause' on 'Animation': Cannot play reversed Animation with infinite target effect end.");
     s.hold = at;
@@ -9660,7 +9956,9 @@ class Animation extends EventTarget {
     if (s.rate > 0 && end === Infinity) throw domErr('InvalidStateError', "Failed to execute 'finish' on 'Animation': Cannot finish Animation with an infinite target effect end.");
     const to = s.rate > 0 ? end : 0;
     s.hold = to;
-    s.start = N.now() - to / s.rate;
+    const now = clock(s);
+    s.start = now === null ? null : now - to / s.rate;
+    s.auto = false;
     ready(this);
     settle(this, true, true);
     changed(this, false);
@@ -9671,7 +9969,7 @@ class Animation extends EventTarget {
       if (s.pending) { s.pending = null; I.clearTimer(s.readyTimer); if (!s.readyIs.settled) s.readyIs.reject(abort()); newPromise(s, 'ready'); s.readyIs.settled = true; s.readyIs.resolve(this); }
       if (s.finishedIs.settled !== true) s.finishedIs.reject(abort());
       newPromise(s, 'finished');
-      const e = new AnimationPlaybackEvent('cancel', { timelineTime: N.now() });
+      const e = new AnimationPlaybackEvent('cancel', { timelineTime: shown(s, clock(s)) });
       lateTimer(() => dispatch(this, e), 0);
     }
     s.hold = s.start = null;
@@ -9684,13 +9982,13 @@ class Animation extends EventTarget {
     try { play(this, true); } catch (e) { s.nextRate = old; throw e; }
   }
   updatePlaybackRate(v) {
-    const s = this[KEY], at = this.currentTime, was = this.playState;
+    const s = this[KEY], at = timeOf(this), was = this.playState;
     v = Number(v);
     if (!Number.isFinite(v)) throw new TypeError("Failed to execute 'updatePlaybackRate' on 'Animation': The provided double value is non-finite.");
     s.nextRate = v;
     if (s.pending) return;
     if (was === 'idle' || was === 'paused') applyRate(s);
-    else if (was === 'finished') { s.start = v === 0 ? null : N.now() - at / v; applyRate(s); settle(this, false); changed(this, false); }
+    else if (was === 'finished') { s.start = v === 0 ? null : clock(s) - at / v; applyRate(s); settle(this, false); changed(this, false); }
     else play(this, false);
   }
   persist() { this[KEY].replaced = 'persisted'; changed(this, false); }
@@ -9704,13 +10002,32 @@ class Animation extends EventTarget {
     for (const [p, v] of values) if (v) el.style.setProperty(p, v);
   }
 }
+function seek(a, v) {
+  const s = a[KEY], now = clock(s);
+  s.auto = false;
+  if (s.hold !== null || s.start === null || s.rate === 0 || now === null) s.hold = v;
+  else s.start = now - v / s.rate;
+  if (s.pending === 'pause') { s.start = null; s.hold = v; ready(a); }
+  settle(a, true);
+  changed(a, false);
+}
 const abort = () => domErr('AbortError', 'The user aborted a request.');
 getters(Animation.prototype, Object.fromEntries(['finish', 'cancel', 'remove'].map(type => ['on' + type, [function () { return I.getHandler(this, type); }, function (f) { I.setHandler(this, type, f); }]])));
-const endOfAnim = s => (s.run ? (s.run.delay + s.run.duration * s.run.iterations) * 1000 : s.effect ? endOf(s.effect[KEY].timing) : 0);
+const endOfAnim = s => (scrolls(s.timeline) ? s.length ?? (spanOf(s), s.length ?? 0) : s.run ? (s.run.delay + s.run.duration * s.run.iterations) * 1000 : s.effect ? endOf(s.effect[KEY].timing) : 0);
 function applyRate(s) { if (s.nextRate !== null) { s.rate = s.nextRate; s.nextRate = null; } }
 function play(a, rewind) {
   const s = a[KEY], wasPausing = s.pending === 'pause';
-  const rate = s.nextRate ?? s.rate, end = endOfAnim(s), at = a.currentTime;
+  const rate = s.nextRate ?? s.rate, end = endOfAnim(s), at = timeOf(a);
+  if (scrolls(s.timeline)) {
+    // It goes where the timeline is, once that is known.
+    if (s.start !== null && s.hold === null && s.nextRate === null && !wasPausing) return;
+    s.start = s.hold = null;
+    s.auto = true;
+    s.replaced = s.replaced === 'removed' ? 'active' : s.replaced;
+    wait(a, 'play');
+    changed(a, true);
+    return;
+  }
   let hold = s.hold;
   const stopped = s.start === null;
   if (rewind && (at === null || (rate >= 0 && (at < 0 || at >= end)) || (rate < 0 && (at <= 0 || at > end)))) {
@@ -9733,15 +10050,21 @@ function wait(a, what) {
   else newPromise(s, 'ready');
   s.pending = what;
   s.asked = N.now();
-  s.readyTimer = lateTimer(() => {
-    applyRate(s);
-    if (s.pending === 'play') {
-      if (s.hold !== null) { s.start = s.rate === 0 ? s.asked : s.asked - s.hold / s.rate; if (s.rate !== 0) s.hold = null; }
-    }
-    ready(a);
-    settle(a, false);
-    schedule(a);
-  }, 0);
+  s.readyTimer = lateTimer(() => arrive(a), 0);
+}
+function arrive(a) {
+  const s = a[KEY], at = scrolls(s.timeline) ? spanOf(s) : null;
+  // (An inactive timeline keeps it waiting.)
+  if (scrolls(s.timeline)) { follow(a); if (!at) { if (s.pending === 'play') s.start = 0; return; } }
+  applyRate(s);
+  if (s.pending === 'play') {
+    if (at && s.auto) { s.start = s.rate < 0 ? at.to : at.from; s.hold = null; }
+    else if (s.hold !== null) { const asked = at ? at.now : s.asked; s.start = s.rate === 0 ? asked : asked - s.hold / s.rate; if (s.rate !== 0) s.hold = null; }
+  }
+  if (at && s.pending === 'pause' && s.start !== null) { s.hold = (at.now - s.start) * s.rate; s.start = null; }
+  ready(a);
+  settle(a, false);
+  if (at) changed(a, false); else schedule(a);
 }
 function ready(a) {
   const s = a[KEY];
@@ -9754,11 +10077,12 @@ function ready(a) {
 // "Update an animation's finished state".
 function settle(a, seeked, sync) {
   const s = a[KEY], end = endOfAnim(s);
-  if (s.start !== null && !s.pending && s.rate !== 0) {
-    const at = seeked && s.hold !== null ? s.hold : (N.now() - s.start) * s.rate;
+  const now = s.start === null || !s.timeline ? null : clock(s);
+  if (now !== null && !s.pending && s.rate !== 0) {
+    const at = seeked && s.hold !== null ? s.hold : (now - s.start) * s.rate;
     if (s.rate > 0 && at >= end) s.hold = seeked ? at : end;
     else if (s.rate < 0 && at <= 0) s.hold = seeked ? at : 0;
-    else { if (seeked && s.hold !== null) s.start = N.now() - s.hold / s.rate; s.hold = null; }
+    else { if (seeked && s.hold !== null) s.start = now - s.hold / s.rate; s.hold = null; }
   }
   const done = a.playState === 'finished';
   if (done && !s.finishedIs.settled) {
@@ -9768,9 +10092,9 @@ function settle(a, seeked, sync) {
       if (a.playState !== 'finished') { s.finishedIs.settled = false; return; }
       s.finishedIs.settled = true;
       s.finishedIs.resolve(a);
-      const e = new AnimationPlaybackEvent('finish', { currentTime: a.currentTime, timelineTime: N.now() });
+      const e = new AnimationPlaybackEvent('finish', { currentTime: a.currentTime, timelineTime: shown(s, clock(s)) });
       lateTimer(() => dispatch(a, e), 0);
-      if (!s.run) { if (!fills(s)) detach(a); else replaceOthers(a); }
+      if (!s.run) { if (!fills(s)) detach(a, scrolls(s.timeline)); else replaceOthers(a); }
     };
     if (sync) go(); else queueMicrotask(go);
   } else if (!done && s.finishedIs.settled) {
@@ -9783,8 +10107,9 @@ const fills = s => { const t = s.effect && s.effect[KEY].timing; return !!t && (
 function schedule(a) {
   const s = a[KEY];
   I.clearTimer(s.timer);
+  if (scrolls(s.timeline)) return follow(a);
   if (s.start === null || s.pending || s.rate === 0 || s.hold !== null) return;
-  const at = a.currentTime, left = s.rate > 0 ? (endOfAnim(s) - at) / s.rate : at / -s.rate;
+  const at = timeOf(a), left = s.rate > 0 ? (endOfAnim(s) - at) / s.rate : at / -s.rate;
   if (Number.isFinite(left)) s.timer = lateTimer(() => { settle(a, false); schedule(a); }, Math.max(0, Math.ceil(left)));
 }
 // Tell the style engine about the animation as it is now.
@@ -9792,12 +10117,12 @@ function changed(a, frames) {
   const s = a[KEY];
   if (s.run) return steer(a);
   schedule(a);
-  const e = s.effect && s.effect[KEY], state = a.playState;
-  if (!e || !e.target || state === 'idle' || s.replaced === 'removed' || (state === 'finished' && !fills(s))) {
+  const e = s.effect && s.effect[KEY], state = a.playState, scrolled = scrolls(s.timeline), time = timeOf(a);
+  if (!e || !e.target || state === 'idle' || (scrolled && time === null) || s.replaced === 'removed' || (state === 'finished' && !fills(s))) {
     if (state === 'finished' && e && e.target && !s.finishedIs.settled) return;
-    return detach(a, state !== 'idle' && state !== 'finished');
+    return detach(a, state !== 'idle' && (scrolled || state !== 'finished'));
   }
-  const id = nid(e.target), t = e.timing;
+  const id = nid(e.target), t = timingOf(s);
   if (s.live && s.live !== e.target) detach(a);
   s.live = e.target;
   const set = animationSet(e.target);
@@ -9807,8 +10132,13 @@ function changed(a, frames) {
   const css = f => f.css.map(([k, v]) => `${animProp(k)}:${v}`).join(';');
   const list = frames || !s.shown ? e.frames.map(f => [f.computed, css(f), f.easing, (f.composite === 'auto' ? e.composite : f.composite) !== 'replace']) : undefined;
   const forever = v => (v === Infinity ? 3.2e7 : v / 1000);
-  const stands = s.start === null && s.pending !== 'play' || s.hold !== null && s.pending !== 'play';
-  N.animate(id, s.seq, list, [forever(lengthOf(t)), t.delay / 1000, t.iterations, t.iterationStart, a.currentTime / 1000, s.nextRate ?? s.rate], [t.direction, t.fill === 'auto' ? 'none' : t.fill, t.easing, stands ? 'paused' : 'running']);
+  const stands = scrolled || s.start === null && s.pending !== 'play' || s.hold !== null && s.pending !== 'play';
+  if (scrolled) {
+    const key = `${time} ${s.length}`;
+    if (!list && key === s.last) return;
+    s.last = key;
+  }
+  N.animate(id, s.seq, list, [forever(lengthOf(t)), t.delay / 1000, t.iterations, t.iterationStart, time / 1000, s.nextRate ?? s.rate], [t.direction, t.fill === 'auto' ? 'none' : t.fill, t.easing, stands ? 'paused' : 'running']);
   s.shown = true;
 }
 // It has no effect any more; `known`: `getAnimations()` still has it.
@@ -9834,7 +10164,7 @@ function replaceOthers(top) {
     if (o.replaced === 'active' && own.size && [...own].every(p => over.has(p))) {
       o.replaced = 'removed';
       detach(a);
-      const e = new AnimationPlaybackEvent('remove', { currentTime: a.currentTime, timelineTime: N.now() });
+      const e = new AnimationPlaybackEvent('remove', { currentTime: a.currentTime, timelineTime: shown(o, clock(o)) });
       lateTimer(() => dispatch(a, e), 0);
     } else if (o.effect[KEY].composite === 'replace') for (const p of own) over.add(p);
   }
@@ -9842,9 +10172,12 @@ function replaceOthers(top) {
 function animate(el, keyframes, options) {
   if (!arguments.length || arguments.length < 2) throw badAnim('1 argument required, but only 0 present.');
   const effect = readEffect(el, keyframes, options, badAnim), o = typeof options === 'object' && options ? options : {};
-  const a = new Animation(effect, o.timeline === undefined ? timeline : o.timeline);
+  const a = new Animation(effect, o.timeline === undefined ? timeline : o.timeline), s = a[KEY];
+  const on = "Failed to execute 'animate' on 'Element': ";
+  s.from = readRange(o.rangeStart, false, on);
+  s.to = readRange(o.rangeEnd, true, on);
   if (o.id != null) a.id = o.id;
-  play(a, true);
+  if (s.timeline) play(a, true);
   return a;
 }
 
@@ -9859,28 +10192,47 @@ function cssAnimation(run) {
   s.effect = makeEffect(run.el, frames, timing);
   s.effect[KEY].anim = a;
   s.effect[KEY].run = s.run = run;
-  const sync = () => { const at = run.time(); if (run.paused === null) { s.start = run.start; s.hold = null; } else { s.start = null; s.hold = at; } };
+  if (run.driven) runsAlong(s, run);
+  const along = scrolls(s.timeline);
+  if (along && !run.duration) timing.duration = 'auto';
+  const sync = () => { if (along) { const at = spanOf(s); s.auto = true; s.start = at && run.paused === null ? at.from : null; s.hold = at && run.paused !== null ? s.hold ?? at.now - at.from : null; return; } const at = run.time(); if (run.paused === null) { s.start = run.start; s.hold = null; } else { s.start = null; s.hold = at; } };
   sync();
   run.js = {
     animation: Object.setPrototypeOf(a, (run.transition ? CSSTransition : CSSAnimation).prototype),
     ended() { s.hold = endOfAnim(s); settle(a, false); },
     canceled() { if (s.finishedIs.settled !== true) { s.finishedIs.reject(abort()); newPromise(s, 'finished'); } s.start = s.hold = null; },
-    retimed() { Object.assign(timing, { duration: run.duration * 1000, delay: run.delay * 1000, iterations: run.iterations }); sync(); },
+    retimed() { Object.assign(timing, { duration: along && !run.duration ? 'auto' : run.duration * 1000, delay: run.delay * 1000, iterations: run.iterations }); sync(); },
   };
+  if (along) { follow(a); settle(a, false); }
   return a;
+}
+// The timeline and range the style gives a CSS animation.
+function runsAlong(s, run) {
+  const style = getComputedStyle(run.el), k = style.animationName.split(',').findIndex(n => n.trim() === run.name);
+  const item = p => { const list = String(style[p] || 'normal').split(/,(?![^(]*\))/); return list[Math.max(k, 0) % list.length].trim(); };
+  const named = item('animationTimeline');
+  if (named === 'none') s.timeline = null;
+  const [source, axis, subject, inset] = N.cssTimeline(nid(run.el), run.name);
+  if (source === undefined) return;
+  const view = subject !== '-1';
+  s.timeline = Object.assign(Object.create((view ? ViewTimeline : ScrollTimeline).prototype), { [KEY]: {
+    source: source === '-1' ? document.scrollingElement : wrap(Number(source)), axis: /\b(?:block|inline|x|y)\b/.exec(named)?.[0] ?? axis, subject: view ? wrap(Number(subject)) : undefined, inset } });
+  s.from = readRange(item('animationRangeStart'), false, '');
+  s.to = readRange(item('animationRangeEnd'), true, '');
 }
 // Script changed the object of a run: take over its state.
 function steer(a) {
   const s = a[KEY], run = s.run, id = nid(run.el);
   if (run.over) return;
   const tell = (what, to = 0) => N.motionControl(id, run.name, run.transition, what, to);
-  const state = a.playState, at = a.currentTime;
+  const state = a.playState, at = timeOf(a), along = scrolls(s.timeline);
   if (state === 'idle') return tell('cancel');
-  tell('seek', at / 1000);
+  if (!along) tell('seek', at / 1000);
   const paused = state === 'paused';
   if (paused !== (run.paused !== null)) tell(paused ? 'pause' : 'run');
-  run.start = N.now() - at;
   run.paused = paused ? at : null;
+  if (along) return;
+  run.start = N.now() - at;
   const due = [];
   run.step(run, at, due);
   if (due.length) lateTimer(() => { for (const f of due) f(); }, 0);
@@ -10246,7 +10598,7 @@ I.namedWindow = name => {
   if (/^_parent$/i.test(name)) return parentWindow();
   if (/^_top$/i.test(name)) return topWindow();
   // (The parser's newest frames may have no list entry yet.)
-  for (const f of N.byTag(0, 'iframe')) if (N.getAttr(f, 'name') === name) return frameWindowById(f);
+  for (const tag of ['iframe', 'frame']) for (const f of N.byTag(0, tag)) if (N.getAttr(f, 'name') === name) return frameWindowById(f);
   for (const f of N.frameList()) if (f.name === name) return frameWindowById(f.element);
   return siblingWindow(name);
 };
@@ -10331,14 +10683,14 @@ function framesObject() {
 }
 
 I.WC = {
-  W, attachShadow, shadowRootOf, assignedSlotOf, assignedNodes, retargeter, trimRelated, sheetOf, styleSheets, adopted, setAdopted, timeline, animate, animationsOf, frameWindow,
+  W, attachShadow, assignTo, shadowRootOf, assignedSlotOf, assignedNodes, retargeter, trimRelated, sheetOf, styleSheets, adopted, setAdopted, timeline, animate, animationsOf, frameWindow,
 };
 I.assign(I, { ShadowRoot, frameWindowById, parentWindow, framesObject, parentFramesObject, registerProperty });
-for (const [C, tag] of [[ShadowRoot, 'ShadowRoot'], [CustomElementRegistry, 'CustomElementRegistry'], [CSSStyleSheet, 'CSSStyleSheet'], [Animation, 'Animation'], [CSSAnimation, 'CSSAnimation'], [CSSTransition, 'CSSTransition'], [AnimationTimeline, 'AnimationTimeline'], [AnimationEffect, 'AnimationEffect'], [KeyframeEffect, 'KeyframeEffect'], [DocumentTimeline, 'DocumentTimeline'], [CSSRuleList, 'CSSRuleList'], [MediaList, 'MediaList'], [CSSRule, 'CSSRule'], [CSSStyleRule, 'CSSStyleRule'], [CSSGroupingRule, 'CSSGroupingRule'], [CSSConditionRule, 'CSSConditionRule'], [CSSMediaRule, 'CSSMediaRule'], [CSSSupportsRule, 'CSSSupportsRule'], [CSSContainerRule, 'CSSContainerRule'], [CSSScopeRule, 'CSSScopeRule'], [CSSPropertyRule, 'CSSPropertyRule'], [CSSLayerBlockRule, 'CSSLayerBlockRule'], [CSSLayerStatementRule, 'CSSLayerStatementRule'], [CSSImportRule, 'CSSImportRule'], [CSSFontFaceRule, 'CSSFontFaceRule'], [CSSKeyframesRule, 'CSSKeyframesRule'], [CSSKeyframeRule, 'CSSKeyframeRule'], [CSSPageRule, 'CSSPageRule'], [CSSNamespaceRule, 'CSSNamespaceRule'],
+for (const [C, tag] of [[ShadowRoot, 'ShadowRoot'], [CustomElementRegistry, 'CustomElementRegistry'], [CSSStyleSheet, 'CSSStyleSheet'], [Animation, 'Animation'], [CSSAnimation, 'CSSAnimation'], [CSSTransition, 'CSSTransition'], [AnimationTimeline, 'AnimationTimeline'], [AnimationEffect, 'AnimationEffect'], [KeyframeEffect, 'KeyframeEffect'], [DocumentTimeline, 'DocumentTimeline'], [ScrollTimeline, 'ScrollTimeline'], [ViewTimeline, 'ViewTimeline'], [CSSRuleList, 'CSSRuleList'], [MediaList, 'MediaList'], [CSSRule, 'CSSRule'], [CSSStyleRule, 'CSSStyleRule'], [CSSGroupingRule, 'CSSGroupingRule'], [CSSConditionRule, 'CSSConditionRule'], [CSSMediaRule, 'CSSMediaRule'], [CSSSupportsRule, 'CSSSupportsRule'], [CSSContainerRule, 'CSSContainerRule'], [CSSScopeRule, 'CSSScopeRule'], [CSSPropertyRule, 'CSSPropertyRule'], [CSSLayerBlockRule, 'CSSLayerBlockRule'], [CSSLayerStatementRule, 'CSSLayerStatementRule'], [CSSImportRule, 'CSSImportRule'], [CSSFontFaceRule, 'CSSFontFaceRule'], [CSSKeyframesRule, 'CSSKeyframesRule'], [CSSKeyframeRule, 'CSSKeyframeRule'], [CSSPageRule, 'CSSPageRule'], [CSSNamespaceRule, 'CSSNamespaceRule'],
   ...[CSSNestedDeclarations, CSSStartingStyleRule, CSSCounterStyleRule, CSSFontPaletteValuesRule, CSSViewTransitionRule, CSSPositionTryRule].map(C => [C, C.name])]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 ({ customElements, CustomElementRegistry, ShadowRoot, StyleSheet, CSSStyleSheet, StyleSheetList, CSSRuleList, CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSPropertyRule, CSSScopeRule, AnimationPlaybackEvent, CSSMediaRule,
   CSSSupportsRule, CSSImportRule, CSSFontFaceRule, CSSKeyframesRule, CSSKeyframeRule, CSSPageRule, CSSNamespaceRule, CSSNestedDeclarations, CSSStartingStyleRule, CSSCounterStyleRule, CSSFontPaletteValuesRule, CSSViewTransitionRule, CSSPositionTryRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSContainerRule, MediaList,
-  Animation, CSSAnimation, CSSTransition, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline });
+  Animation, CSSAnimation, CSSTransition, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, ScrollTimeline, ViewTimeline });
 }
 //# chunk intl
 'use strict';
@@ -11790,6 +12142,8 @@ const { I, N } = this;
 const G = globalThis;
 const { ID, KEY, getters, defineProps, illegal, domErr, wrap } = I;
 const SVGElement = I.SVGElement;
+// An attribute as it is drawn: animated, or its own.
+const shown = (id, name) => (I.smilValue ? I.smilValue(id, name) : null) ?? N.getAttr(id, name);
 const num = (el, name, dflt = 0) => {
   const v = N.getAttr(el[ID], name);
   if (v === null || v === '') return dflt;
@@ -11807,9 +12161,9 @@ class SVGAnimatedLength {
 }
 getters(SVGAnimatedLength.prototype, {
   baseVal() { return lengthVal(this[KEY]); },
-  animVal() { return lengthVal(this[KEY]); },
+  animVal() { const k = this[KEY]; return lengthVal(k.shown || (k.shown = { el: k.el, name: k.name, live: true })); },
 });
-function lengthVal(k) { if (!k.length) { I.loadChunk('svgparts'); k.length = Object.create(SVGLength.prototype); k.length[KEY] = { el: k.el, name: k.name }; } return k.length; }
+function lengthVal(k) { if (!k.length) { I.loadChunk('svgparts'); k.length = Object.create(SVGLength.prototype); k.length[KEY] = { el: k.el, name: k.name, live: k.live }; } return k.length; }
 function animLen(el, name) { const o = Object.create(SVGAnimatedLength.prototype); o[KEY] = { el, name }; return o; }
 class SVGRect { constructor() { illegal(); } }
 const rectFields = (el, read) => el[KEY] && el[KEY].rect;
@@ -11826,7 +12180,7 @@ for (const f of ['x', 'y', 'width', 'height']) {
   });
 }
 class SVGAnimatedRect { constructor() { illegal(); } }
-getters(SVGAnimatedRect.prototype, { baseVal() { return this[KEY].get(); }, animVal() { return this[KEY].get(); } });
+getters(SVGAnimatedRect.prototype, { baseVal() { return this[KEY].get(); }, animVal() { return this[KEY].get(true); } });
 class SVGPoint {
   constructor() { illegal(); }
   matrixTransform(m) {
@@ -11922,20 +12276,21 @@ defineProps(SVGTransformList.prototype, {
 });
 SVGTransformList.prototype[Symbol.iterator] = function () { return this[KEY].items.values(); };
 class SVGAnimatedTransformList { constructor() { illegal(); } }
-getters(SVGAnimatedTransformList.prototype, { baseVal() { return this[KEY].get(); }, animVal() { return this[KEY].get(); } });
+getters(SVGAnimatedTransformList.prototype, { baseVal() { return this[KEY].get(); }, animVal() { return this[KEY].get(true); } });
 class SVGPreserveAspectRatio { constructor() { illegal(); } }
 for (const [k, v] of [['SVG_PRESERVEASPECTRATIO_UNKNOWN', 0], ['SVG_PRESERVEASPECTRATIO_NONE', 1], ['SVG_PRESERVEASPECTRATIO_XMINYMIN', 2], ['SVG_PRESERVEASPECTRATIO_XMIDYMIN', 3], ['SVG_PRESERVEASPECTRATIO_XMAXYMIN', 4], ['SVG_PRESERVEASPECTRATIO_XMINYMID', 5], ['SVG_PRESERVEASPECTRATIO_XMIDYMID', 6], ['SVG_PRESERVEASPECTRATIO_XMAXYMID', 7], ['SVG_PRESERVEASPECTRATIO_XMINYMAX', 8], ['SVG_PRESERVEASPECTRATIO_XMIDYMAX', 9], ['SVG_PRESERVEASPECTRATIO_XMAXYMAX', 10]]) { SVGPreserveAspectRatio[k] = v; SVGPreserveAspectRatio.prototype[k] = v; }
 for (const [k, v] of [['SVG_MEETORSLICE_UNKNOWN', 0], ['SVG_MEETORSLICE_MEET', 1], ['SVG_MEETORSLICE_SLICE', 2]]) { SVGPreserveAspectRatio[k] = v; SVGPreserveAspectRatio.prototype[k] = v; }
 class SVGAnimatedEnumeration { constructor() { illegal(); } }
 // `KEY`: [element, attribute, keywords of values 1…, default value].
 getters(SVGAnimatedEnumeration.prototype, {
-  baseVal: [function () { const [el, name, words, initial] = this[KEY]; const i = words.indexOf(N.getAttr(el[ID], name)); return i < 0 ? initial : i + 1; }, function (v) {
+  baseVal: [function () { return enumOf(this[KEY], N.getAttr); }, function (v) {
     const [el, name, words] = this[KEY], word = words[(v >>> 0) - 1];
     if (!word) throw new TypeError(`Failed to set the 'baseVal' property on 'SVGAnimatedEnumeration': The enumeration value provided is ${v >>> 0 ? 'larger than the largest allowed value' : '0, which is not settable'}.`);
     I.setAttr(el[ID], name, word);
   }],
-  animVal() { return this.baseVal; },
+  animVal() { return enumOf(this[KEY], shown); },
 });
+const enumOf = ([el, name, words, initial], read) => { const i = words.indexOf(read(el[ID], name)); return i < 0 ? initial : i + 1; };
 const animEnum = I.svgEnum = (el, name, words, initial = 1) => { const o = Object.create(SVGAnimatedEnumeration.prototype); o[KEY] = [el, name, words, initial]; return o; };
 class SVGAnimatedNumber { constructor() { illegal(); } }
 // `at`: the component of a one-or-two-number attribute (`stdDeviation`).
@@ -11951,7 +12306,7 @@ getters(SVGAnimatedNumber.prototype, {
     const other = I.svgNumber(el, name, initial, 1 - at).baseVal;
     I.setAttr(el[ID], name, at ? `${other} ${+v || 0}` : `${+v || 0} ${other}`);
   }],
-  animVal() { return this.baseVal; },
+  animVal() { const { el, name, at } = this[KEY], v = at === undefined && I.smilValue ? I.smilValue(el[ID], name) : null; return v === null ? this.baseVal : parseFloat(v) * (/%\s*$/.test(v) ? 0.01 : 1) || 0; },
 });
 I.svgNumber = (el, name, initial, at) => { const o = Object.create(SVGAnimatedNumber.prototype); o[KEY] = { el, name, initial, at }; return o; };
 
@@ -12019,7 +12374,7 @@ const cssPx = (el, prop) => parseFloat(N.cs(el[ID], null, prop)) || 0;
 // Border and padding of a box: left, top, right, bottom.
 const edgesOf = el => ['left', 'top', 'right', 'bottom'].map(s => cssPx(el, `border-${s}-width`) + cssPx(el, `padding-${s}`));
 const viewBoxNumbers = el => {
-  const v = (N.getAttr(el[ID], 'viewBox') || '').trim().split(/[\s,]+/).map(parseFloat);
+  const v = (shown(el[ID], 'viewBox') || '').trim().split(/[\s,]+/).map(parseFloat);
   return v.length === 4 && v.every(n => !isNaN(n)) ? v : null;
 };
 // The size of the viewport an `<svg>` element makes.
@@ -12037,7 +12392,7 @@ const PER_UNIT = { px: 1, in: 96, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6, p
 function lengthOf(el, name, dflt, given) {
   // (`cx`, `r`, … as CSS properties win over the attributes.)
   const css = given === undefined && /^[cr]?[xyr]$/.test(name) && name.length + (name === 'r') === 2 ? N.cs(el[ID], null, name) : '';
-  const text = given ?? (css && css !== '0px' && css !== 'auto' ? css : N.getAttr(el[ID], name) || dflt || '');
+  const text = given ?? (css && css !== '0px' && css !== 'auto' ? css : shown(el[ID], name) || dflt || '');
   const m = /^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)\s*([a-z%]*)/i.exec(text);
   if (!m) return 0;
   const n = parseFloat(m[1]), unit = m[2].toLowerCase();
@@ -12060,7 +12415,7 @@ const fitMatrix = (el, w, h) => {
   const vb = viewBoxNumbers(el);
   if (!vb || !(vb[2] > 0 && vb[3] > 0)) return IDENTITY;
   let sx = w / vb[2], sy = h / vb[3];
-  const par = (N.getAttr(el[ID], 'preserveAspectRatio') || '').trim();
+  const par = (shown(el[ID], 'preserveAspectRatio') || '').trim();
   if (!par.startsWith('none')) sx = sy = /\bslice\b/.test(par) ? Math.max(sx, sy) : Math.min(sx, sy);
   const at = /x(Min|Mid|Max)Y(Min|Mid|Max)/.exec(par) || [, 'Mid', 'Mid'];
   const part = { Min: 0, Mid: .5, Max: 1 };
@@ -12069,13 +12424,18 @@ const fitMatrix = (el, w, h) => {
 };
 const attrMatrix = el => {
   let m = IDENTITY;
-  for (const t of parseTransforms(N.getAttr(el[ID], 'transform'))) m = mul(m, t.m);
+  for (const t of parseTransforms(shown(el[ID], 'transform'))) m = mul(m, t.m);
   return m;
+};
+// What an `<animateMotion>` adds before its own transform.
+const motionMatrix = (el, m) => {
+  const text = I.smilValue ? I.smilValue(el[ID], 'motion') : null;
+  return text ? mul(parseTransforms(text).reduce((a, t) => mul(a, t.m), IDENTITY), m) : m;
 };
 // The element's own `transform`: the property, else the attribute.
 const ownMatrix = el => {
   const css = N.svgTransform(el[ID]);
-  return css.length ? css : attrMatrix(el);
+  return motionMatrix(el, css.length ? css : attrMatrix(el));
 };
 // The content box of an outermost `<svg>` → the window: its own CSS
 // transform, scaled as the page scales it.
@@ -12166,7 +12526,7 @@ function arcTo(x0, y0, rx, ry, deg, large, sweep, x, y, curve, line) {
   }
 }
 const pointsOf = el => {
-  const v = (N.getAttr(el[ID], 'points') || '').match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi) || [];
+  const v = (shown(el[ID], 'points') || '').match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi) || [];
   return Array.from({ length: v.length >> 1 }, (_, i) => [+v[2 * i], +v[2 * i + 1]]);
 };
 const ellipsePath = (cx, cy, rx, ry) => !(rx > 0 && ry > 0) ? '' :
@@ -12175,18 +12535,18 @@ const ellipsePath = (cx, cy, rx, ry) => !(rx > 0 && ry > 0) ? '' :
 const outlineOf = el => {
   const l = (n, d) => lengthOf(el, n, d);
   switch (nameOf(el)) {
-    case 'path': return N.getAttr(el[ID], 'd') || '';
+    case 'path': return shown(el[ID], 'd') || '';
     case 'rect': {
       const x = l('x'), y = l('y'), w = l('width'), h = l('height');
       if (!(w > 0 && h > 0)) return '';
-      const has = n => N.getAttr(el[ID], n) !== null;
+      const has = n => shown(el[ID], n) !== null;
       const rx = Math.min(w / 2, l(has('rx') ? 'rx' : 'ry')), ry = Math.min(h / 2, l(has('ry') ? 'ry' : 'rx'));
       if (!(rx > 0 && ry > 0)) return `M${x} ${y}H${x + w}V${y + h}H${x}Z`;
       const arc = (dx, dy) => `a${rx} ${ry} 0 0 1 ${dx} ${dy}`;
       return `M${x + rx} ${y}H${x + w - rx}${arc(rx, ry)}V${y + h - ry}${arc(-rx, ry)}H${x + rx}${arc(-rx, -ry)}V${y + ry}${arc(rx, -ry)}Z`;
     }
     case 'circle': { const r = l('r'); return ellipsePath(l('cx'), l('cy'), r, r); }
-    case 'ellipse': return ellipsePath(l('cx'), l('cy'), l(N.getAttr(el[ID], 'rx') === null ? 'ry' : 'rx'), l(N.getAttr(el[ID], 'ry') === null ? 'rx' : 'ry'));
+    case 'ellipse': return ellipsePath(l('cx'), l('cy'), l(shown(el[ID], 'rx') === null ? 'ry' : 'rx'), l(shown(el[ID], 'ry') === null ? 'rx' : 'ry'));
     case 'line': return `M${l('x1')} ${l('y1')}L${l('x2')} ${l('y2')}`;
     case 'polyline': case 'polygon': {
       const p = pointsOf(el);
@@ -12283,7 +12643,7 @@ const textRuns = el => {
     chunk = runs.length;
   };
   const visit = e => {
-    const at = n => { const v = N.getAttr(e[ID], n); return v === null || !v.trim() ? null : lengthOf(e, n); };
+    const at = n => { const v = shown(e[ID], n); return v === null || !v.trim() ? null : lengthOf(e, n); };
     if (e !== root && NOT_RENDERED.has(nameOf(e))) return;
     const [ax, ay, dx, dy] = ['x', 'y', 'dx', 'dy'].map(at);
     if (ax !== null || ay !== null) endChunk();
@@ -12344,7 +12704,7 @@ function objectBox(el) {
     case 'circle': { const r = Math.max(0, l('r')); return [l('cx') - r, l('cy') - r, 2 * r, 2 * r]; }
     case 'text': case 'tspan': case 'textPath': return textRuns(el).map(runBox).reduce(unite, null);
     case 'use': {
-      const href = N.getAttr(el[ID], 'href') || N.getAttr(el[ID], 'xlink:href') || '';
+      const href = shown(el[ID], 'href') || N.getAttr(el[ID], 'xlink:href') || '';
       const id = href[0] === '#' ? N.byIdIn(0, href.slice(1)) : null;
       const target = id != null && N.ns(id) === 1 ? wrap(id) : null;
       if (!target || target.contains(el)) return null;
@@ -12390,16 +12750,16 @@ getters(SVGElement.prototype, {
   attributeStyleMap() { return I.memo(this, 'asm', () => { I.loadChunk('typed'); return I.styleMap(this); }); },
   ownerSVGElement() { for (let p = N.parent(this[ID]); p != null && N.kind(p) === 1; p = N.parent(p)) { const i = N.wrap(p); if (i[3] === 1 && i[2] === 'svg') return wrap(p); } return null; },
   viewportElement() { return this.ownerSVGElement; },
-  className() { const o = Object.create(SVGAnimatedString.prototype); o[KEY] = { get: () => N.getAttr(this[ID], 'class') || '', set: v => I.setAttr(this[ID], 'class', String(v)) }; return o; },
+  className() { const o = Object.create(SVGAnimatedString.prototype); o[KEY] = { get: live => (live ? shown : N.getAttr)(this[ID], 'class') || '', set: v => I.setAttr(this[ID], 'class', String(v)) }; return o; },
   style: [function () { I.loadChunk('dom'); return I.memo(this, 'st', () => I.styleDecl(this[ID], false, null)); }, function (v) { I.loadChunk('dom'); this.style.cssText = v == null ? '' : String(v); }],
   tabIndex: [function () { const v = parseInt(N.getAttr(this[ID], 'tabindex'), 10); return isNaN(v) ? (this.localName === 'a' ? 0 : -1) : v; }, function (v) { I.setAttr(this[ID], 'tabindex', String(v | 0)); }],
 });
-const animString = (el, name) => { const o = Object.create(SVGAnimatedString.prototype); o[KEY] = { get: () => N.getAttr(el[ID], name) || '', set: v => I.setAttr(el[ID], name, String(v)) }; return o; };
+const animString = (el, name) => { const o = Object.create(SVGAnimatedString.prototype); o[KEY] = { get: live => (live ? shown : N.getAttr)(el[ID], name) || '', set: v => I.setAttr(el[ID], name, String(v)) }; return o; };
 I.svgString = animString;
 I.svgLength = animLen;
 getters(SVGAnimatedString.prototype, {
   baseVal: [function () { return this[KEY].get(); }, function (v) { this[KEY].set(v); }],
-  animVal() { return this[KEY].get(); },
+  animVal() { return this[KEY].get(true); },
 });
 for (const [C, tag] of [[SVGAnimatedString, 'SVGAnimatedString'], [SVGAnimatedLength, 'SVGAnimatedLength'], [SVGLength, 'SVGLength']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 const geom = cls('SVGGraphicsElement').prototype;
@@ -12448,9 +12808,9 @@ const writeTransform = ({ type, angle, m, at }) => type === 2 ? `translate(${m[4
   : type === 4 ? `rotate(${angle}${at && (at[0] || at[1]) ? ` ${at[0]} ${at[1]}` : ''})` : type === 5 ? `skewX(${angle})` : type === 6 ? `skewY(${angle})` : `matrix(${m.join(' ')})`;
 // Its list writes the attribute when it changes.
 for (const [C, tag] of [[SVGTransformList, 'SVGTransformList'], [SVGAnimatedTransformList, 'SVGAnimatedTransformList'], [SVGAnimatedRect, 'SVGAnimatedRect']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
-function transformListOf(el, name = 'transform') {
+function transformListOf(el, name = 'transform', live = false) {
   const o = Object.create(SVGTransformList.prototype);
-  const items = parseTransforms(N.getAttr(el[ID], name)).map(transformObj);
+  const items = parseTransforms((live ? shown : N.getAttr)(el[ID], name)).map(transformObj);
   const changed = () => I.setAttr(el[ID], name, items.map(t => writeTransform(t[KEY])).join(' '));
   for (const t of items) t[KEY].changed = changed;
   o[KEY] = { items, changed };
@@ -12464,9 +12824,10 @@ defineProps(geo, {
   getTotalLength() { return flatten(outlineOf(this) || '').length; },
   getPointAtLength(distance) { return pointObj(...pointAlong(outlineOf(this) || '', distance)); },
 });
+const smil = () => { I.loadChunk('smil'); return I; };
 const svgEl = cls('SVGSVGElement').prototype;
-const viewBoxOf = el => {
-  const v = (N.getAttr(el[ID], 'viewBox') || '').trim().split(/[\s,]+/).map(parseFloat);
+const viewBoxOf = (el, live) => {
+  const v = ((live ? shown : N.getAttr)(el[ID], 'viewBox') || '').trim().split(/[\s,]+/).map(parseFloat);
   const has = v.length === 4 && v.every(n => !isNaN(n));
   const get = f => { const i = ['x', 'y', 'width', 'height'].indexOf(f); return has ? v[i] : 0; };
   const set = (f, nv) => {
@@ -12492,11 +12853,17 @@ defineProps(svgEl, {
   createSVGAngle() { I.loadChunk('svgmore'); return I.svgAngle(); },
   createSVGNumber() { I.loadChunk('svgmore'); return I.svgNumberValue(0); },
   getElementById(id) { return wrap(N.byIdIn(this[ID], String(id))); },
-  getCurrentTime() { return 0; },
-  animationsPaused() { return false; },
-  setCurrentTime() {},
-  pauseAnimations() {},
-  unpauseAnimations() {},
+  getCurrentTime() { return smil().svgClock.time(this); },
+  animationsPaused() { return smil().svgClock.paused(this); },
+  setCurrentTime(seconds) {
+    const on = "Failed to execute 'setCurrentTime' on 'SVGSVGElement': ";
+    if (!arguments.length) throw new TypeError(`${on}1 argument required, but only 0 present.`);
+    seconds = +seconds;
+    if (!Number.isFinite(seconds)) throw new TypeError(`${on}The provided float value is non-finite.`);
+    smil().svgClock.seek(this, seconds);
+  },
+  pauseAnimations() { smil().svgClock.pause(this); },
+  unpauseAnimations() { smil().svgClock.resume(this); },
   deselectAll() {},
   forceRedraw() {},
 });
@@ -12549,7 +12916,7 @@ defineProps(textP, {
   selectSubString() {},
 });
 for (const [C, tag] of [[SVGPoint, 'SVGPoint'], [SVGMatrix, 'SVGMatrix'], [SVGTransform, 'SVGTransform'], [SVGLength, 'SVGLength'], [SVGAnimatedLength, 'SVGAnimatedLength'], [SVGRect, 'SVGRect'], [SVGAnimatedString, 'SVGAnimatedString'], [SVGAnimatedNumber, 'SVGAnimatedNumber'], [SVGAnimatedEnumeration, 'SVGAnimatedEnumeration'], [SVGPreserveAspectRatio, 'SVGPreserveAspectRatio']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
-I.svgKit = { lengthOf, cssPx, PER_UNIT, viewBoxOf, transformListOf, SVGLength, SVGAnimatedLength, SVGAnimatedRect, SVGAnimatedTransformList, SVGPreserveAspectRatio };
+I.svgKit = { shown, flatten, pointAlong, outlineOf, lengthOf, cssPx, PER_UNIT, viewBoxOf, transformListOf, SVGLength, SVGAnimatedLength, SVGAnimatedRect, SVGAnimatedTransformList, SVGPreserveAspectRatio };
 // Attribute members of the element classes, lengths with units: loaded when
 // one of them is read.
 Object.setPrototypeOf(SVGElement.prototype, I.Element.prototype);
@@ -12560,7 +12927,8 @@ for (const k of ['dataset', 'nonce', 'autofocus']) {
   const get = function () { return html().get.call(this); };
   getters(SVGElement.prototype, { [k]: k === 'dataset' ? get : [get, function (v) { html().set.call(this, v); }] });
 }
-I.lazyLayer(SVGElement.prototype, 'svgparts', ' x y width height x1 y1 x2 y2 cx cy r rx ry fx fy fr dx dy rotate viewBox preserveAspectRatio href target pathLength textLength gradientTransform patternTransform refX refY markerWidth markerHeight markerUnits orientType orientAngle setOrientToAuto setOrientToAngle offset crossOrigin decoding async type media title sheet disabled startOffset method spacing side zoomAndPan createSVGLength getIntersectionList getEnclosureList checkIntersection checkEnclosure suspendRedraw unsuspendRedraw unsuspendRedrawAll download ping rel relList hreflang referrerPolicy requiredExtensions systemLanguage ');
+for (const name of Object.keys(PARENT)) I.lateOwn(BY[name].prototype, 'svgparts');
+I.lazyLayer(SVGElement.prototype, 'svgparts', ' x y width height x1 y1 x2 y2 cx cy r rx ry fx fy fr dx dy rotate viewBox preserveAspectRatio href target pathLength textLength gradientTransform patternTransform refX refY markerWidth markerHeight markerUnits orientType orientAngle setOrientToAuto setOrientToAngle offset crossOrigin decoding async type media title sheet disabled startOffset method spacing side zoomAndPan createSVGLength getIntersectionList getEnclosureList checkIntersection checkEnclosure suspendRedraw unsuspendRedraw unsuspendRedrawAll download ping rel relList hreflang referrerPolicy requiredExtensions systemLanguage targetElement onbegin onend onrepeat beginElement beginElementAt endElement endElementAt getCurrentTime getStartTime getSimpleDuration ');
 ({ SVGPoint, SVGMatrix, SVGTransform, SVGTransformList, SVGAnimatedTransformList, SVGLength, SVGAnimatedLength, SVGAnimatedRect, SVGRect, SVGAnimatedString, SVGAnimatedNumber, SVGAnimatedEnumeration, SVGPreserveAspectRatio });
 }
 //# chunk idb
@@ -12641,6 +13009,28 @@ const search = (records, key) => {
   while (lo < hi) { const mid = (lo + hi) >>> 1; if (cmp(records[mid].key, key) < 0) lo = mid + 1; else hi = mid; }
   return lo;
 };
+// `getAll(query, count)` and its form with options; the records (or index
+// entries) `list` gives for the query, in the asked direction.
+class IDBRecord { constructor() { illegal(); } }
+getters(IDBRecord.prototype, { key() { return this[KEY].key; }, primaryKey() { return this[KEY].primaryKey; }, value() { return this[KEY].value; } });
+const DIRECTIONS = ['next', 'nextunique', 'prev', 'prevunique'];
+function manyOf(list, query, count, all) {
+  let direction = 'next';
+  const plain = query !== null && typeof query === 'object' && !isRange(query) && !Array.isArray(query) && !(query instanceof Date) && !ArrayBuffer.isView(query) && Object.prototype.toString.call(query) !== '[object ArrayBuffer]';
+  if (all && query !== undefined && query !== null && !plain) throw new TypeError(`${N.failed()}The provided value is not of type 'IDBGetAllOptions'.`);
+  const number = (v, from) => { if (v === undefined) return 0; v = Math.trunc(Number(v)); if (!(v >= 0 && v <= 0xffffffff)) throw new TypeError(`${N.failed()}${from}Value is outside the 'unsigned long' value range.`); return v; };
+  if (plain || all) {
+    const o = query ?? {}, from = k => `Failed to read the '${k}' property from 'IDBGetAllOptions': `;
+    const n = number(o.count, from('count')), d = o.direction;
+    if (d !== undefined && !DIRECTIONS.includes(String(d))) throw new TypeError(`${N.failed()}${from('direction')}The provided value '${d}' is not a valid enum value of type IDBCursorDirection.`);
+    count = n; direction = d === undefined ? 'next' : String(d); query = o.query;
+  } else count = number(count, '');
+  let found = list(query ?? undefined);
+  if (direction.endsWith('unique')) found = found.filter((r, i) => !i || cmp(r.key, found[i - 1].key) !== 0);
+  if (direction.startsWith('prev')) found = found.slice().reverse();
+  return count ? found.slice(0, count) : found;
+}
+const recordOf = (key, primaryKey, value) => { const r = Object.create(IDBRecord.prototype); r[KEY] = { key: copyKey(key), primaryKey: copyKey(primaryKey), value: cloneValue(value) }; return r; };
 const select = (records, query) => {
   if (query === undefined) return records.slice();
   if (isRange(query)) return records.filter(r => query.includes(r.key));
@@ -12988,6 +13378,20 @@ getters(IDBObjectStore.prototype, {
   transaction() { return txOf(this); },
   indexNames() { return stringList([...storeOf(this).indexes.keys()].sort()); },
 });
+const manyFrom = (o, query, count, all, value) => {
+  const tx = txOf(o), sd = storeOf(o);
+  txActive(tx, false);
+  const found = manyOf(q => select(sd.records, q), query, count, all), req = mkRequest(o, tx);
+  finishSuccess(req, found.map(value));
+  return req;
+};
+const manyIn = (index, query, count, all, value) => {
+  const o = index[KEY];
+  txActive(o.tx, false);
+  const found = manyOf(q => idxSelect(o.idx, q), query, count, all), req = mkRequest(index, o.tx);
+  finishSuccess(req, found.map(value));
+  return req;
+};
 defineProps(IDBObjectStore.prototype, {
   add(value, key) { return storeWrite(this, value, key, false); },
   put(value, key) { return storeWrite(this, value, key, true); },
@@ -13028,26 +13432,9 @@ defineProps(IDBObjectStore.prototype, {
     finishSuccess(req, r ? copyKey(r.key) : undefined);
     return req;
   },
-  getAll(query, count) {
-    const tx = txOf(this), sd = storeOf(this);
-    txActive(tx, false);
-    const req = mkRequest(this, tx);
-    const n = count === undefined ? Infinity : +count >>> 0;
-    const out = [];
-    for (const r of select(sd.records, query)) { if (out.length >= n) break; out.push(cloneValue(r.value)); }
-    finishSuccess(req, out);
-    return req;
-  },
-  getAllKeys(query, count) {
-    const tx = txOf(this), sd = storeOf(this);
-    txActive(tx, false);
-    const req = mkRequest(this, tx);
-    const n = count === undefined ? Infinity : +count >>> 0;
-    const out = [];
-    for (const r of select(sd.records, query)) { if (out.length >= n) break; out.push(copyKey(r.key)); }
-    finishSuccess(req, out);
-    return req;
-  },
+  getAll(query, count) { return manyFrom(this, query, count, false, r => cloneValue(r.value)); },
+  getAllKeys(query, count) { return manyFrom(this, query, count, false, r => copyKey(r.key)); },
+  getAllRecords(options) { return manyFrom(this, options, undefined, true, r => recordOf(r.key, r.key, r.value)); },
   count(query) {
     const tx = txOf(this), sd = storeOf(this);
     txActive(tx, false);
@@ -13177,8 +13564,9 @@ getters(IDBIndex.prototype, {
 defineProps(IDBIndex.prototype, {
   get(query) { const o = this[KEY]; txActive(o.tx, false); const req = mkRequest(this, o.tx); const e = idxSelect(o.idx, query)[0]; finishSuccess(req, e ? cloneValue(e.value) : undefined); return req; },
   getKey(query) { const o = this[KEY]; txActive(o.tx, false); const req = mkRequest(this, o.tx); const e = idxSelect(o.idx, query)[0]; finishSuccess(req, e ? copyKey(e.primaryKey) : undefined); return req; },
-  getAll(query, count) { const o = this[KEY]; txActive(o.tx, false); const req = mkRequest(this, o.tx); const n = count === undefined ? Infinity : +count >>> 0; const out = []; for (const e of idxSelect(o.idx, query)) { if (out.length >= n) break; out.push(cloneValue(e.value)); } finishSuccess(req, out); return req; },
-  getAllKeys(query, count) { const o = this[KEY]; txActive(o.tx, false); const req = mkRequest(this, o.tx); const n = count === undefined ? Infinity : +count >>> 0; const out = []; for (const e of idxSelect(o.idx, query)) { if (out.length >= n) break; out.push(copyKey(e.primaryKey)); } finishSuccess(req, out); return req; },
+  getAll(query, count) { return manyIn(this, query, count, false, e => cloneValue(e.value)); },
+  getAllKeys(query, count) { return manyIn(this, query, count, false, e => copyKey(e.primaryKey)); },
+  getAllRecords(options) { return manyIn(this, options, undefined, true, e => recordOf(e.key, e.primaryKey, e.value)); },
   count(query) { const o = this[KEY]; txActive(o.tx, false); const req = mkRequest(this, o.tx); finishSuccess(req, idxSelect(o.idx, query).length); return req; },
   openCursor(query, direction) { return openCursor(this, query, direction, true); },
   openKeyCursor(query, direction) { return openCursor(this, query, direction, false); },
@@ -13406,7 +13794,7 @@ defineProps(IDBFactory.prototype, {
   cmp(a, b) { return cmp(copyKey(a), copyKey(b)); },
 });
 const factory = Object.create(IDBFactory.prototype);
-({ indexedDB: factory, IDBFactory, IDBRequest, IDBOpenDBRequest, IDBDatabase, IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBKeyRange, IDBVersionChangeEvent });
+({ indexedDB: factory, IDBFactory, IDBRequest, IDBOpenDBRequest, IDBDatabase, IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBKeyRange, IDBRecord, IDBVersionChangeEvent });
 }
 //# chunk audio
 'use strict';
@@ -14972,7 +15360,7 @@ HighlightRegistry.prototype.forEach:1 History.prototype.go:0 History.prototype.p
 IDBCursor.prototype.continue:0 IDBFactory.prototype.open:1 IDBIndex.prototype.count:0 IDBIndex.prototype.getAll:0
 IDBIndex.prototype.getAllKeys:0 IDBIndex.prototype.openCursor:0 IDBIndex.prototype.openKeyCursor:0 IDBKeyRange.bound:2
 IDBKeyRange.lowerBound:1 IDBKeyRange.upperBound:1 IDBObjectStore.prototype.add:1 IDBObjectStore.prototype.count:0
-IDBObjectStore.prototype.getAll:0 IDBObjectStore.prototype.getAllKeys:0 IDBObjectStore.prototype.openCursor:0
+IDBObjectStore.prototype.getAll:0 IDBObjectStore.prototype.getAllKeys:0 IDBObjectStore.prototype.getAllRecords:0 IDBIndex.prototype.getAllRecords:0 IDBObjectStore.prototype.openCursor:0
 IDBObjectStore.prototype.openKeyCursor:0 IDBObjectStore.prototype.put:1 Image:0 ImageData:2 InputDeviceCapabilities:0 KeyframeEffect:1
 LockManager.prototype.request:2 MediaList:0 MediaMetadata:0 MediaSession.prototype.setCameraActive:1
 MediaSession.prototype.setMicrophoneActive:1 MediaSource.prototype.endOfStream:0 MediaStream:0 MediaStreamAudioDestinationNode:1
@@ -15042,7 +15430,7 @@ ReadableStreamBYOBReader=closed,cancel,read ReadableStream=cancel,pipeTo RTCRtpS
 RTCPeerConnection=addIceCandidate,createAnswer,createOffer,getStats,setLocalDescription,setRemoteDescription,.generateCertificate Permissions=query
 OffscreenCanvas=convertToBlob OfflineAudioContext=resume,startRendering,suspend Observable=every,find,first,forEach,last,reduce,some,toArray
 Navigator=share,getBattery NavigationTransition=committed,finished MediaStreamTrack=applyConstraints MediaCapabilities=decodingInfo
-HTMLMediaElement=play HTMLImageElement=decode GamepadHapticActuator=playEffect,reset FontFaceSet=ready FontFace=loaded,load Element=requestFullscreen
+HTMLMediaElement=play HTMLImageElement=decode GamepadHapticActuator=playEffect,reset FontFaceSet=ready FontFace=loaded,load Element=requestFullscreen,requestPointerLock
 Document=exitFullscreen,hasStorageAccess,requestStorageAccess,hasUnpartitionedCookieAccess CustomElementRegistry=whenDefined CSSStyleSheet=replace Blob=arrayBuffer,text,bytes BaseAudioContext=decodeAudioData
 AudioContext=close,resume,suspend,setSinkId Animation=finished,ready Cache=add,addAll,delete,keys,match,matchAll,put CookieStore=delete,get,getAll,set
 CredentialsContainer=create,get,preventSilentAccess,store LockManager=query,request MediaDevices=getUserMedia,getDisplayMedia

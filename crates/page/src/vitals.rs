@@ -1,5 +1,6 @@
 //! What `PerformanceObserver` reports about rendering: the largest contentful
-//! paint, layout shifts and long tasks.
+//! paint, first paints of elements with `elementtiming`, layout shifts and
+//! long tasks.
 //!
 //! The largest paint is looked for in every frame with a new layout until the
 //! user's first input (one pass over the fragments; observers ask for it
@@ -29,6 +30,8 @@ const MAX_SOURCES: usize = 5;
 pub(crate) struct Vitals {
     /// A page observes layout shifts.
     pub shifts: bool,
+    /// A page observes first paints of elements.
+    pub elements: bool,
     /// The user acted: the largest paint is settled.
     pub settled: bool,
     /// The last discrete input.
@@ -37,6 +40,8 @@ pub(crate) struct Vitals {
     largest: f32,
     /// Blocks of text and images whose first paint was counted.
     seen: HashSet<NodeId>,
+    /// Elements with `elementtiming` that were reported.
+    timed: HashSet<NodeId>,
     /// The layout last looked at.
     epoch: Option<u64>,
     boxes: HashMap<NodeId, Rect>,
@@ -60,12 +65,13 @@ impl Vitals {
         viewport: Size,
     ) -> Vec<Vital> {
         let mut out = Vec::new();
-        if (self.settled && !self.shifts) || self.epoch.replace(epoch) == Some(epoch) {
+        if (self.settled && !self.shifts && !self.elements)
+            || self.epoch.replace(epoch) == Some(epoch) {
             return out;
         }
         let view = Rect::new(scroll.x, scroll.y, viewport.width, viewport.height);
-        if !self.settled {
-            out.extend(self.largest_paint(tree, &view));
+        if !self.settled || self.elements {
+            self.first_paints(doc, tree, &view, &mut out);
         }
         if self.shifts {
             out.extend(self.shift(doc, tree, &view));
@@ -73,9 +79,15 @@ impl Vitals {
         out
     }
 
-    fn largest_paint(&mut self, tree: &LayoutTree, view: &Rect) -> Option<Vital> {
+    fn first_paints(
+        &mut self,
+        doc: &Document,
+        tree: &LayoutTree,
+        view: &Rect,
+        out: &mut Vec<Vital>,
+    ) {
         // (Union of the text of a block, or an image's box; natural size.)
-        let mut found: Vec<(NodeId, Rect, bool)> = Vec::new();
+        let mut found: Vec<(NodeId, Rect, f32, Option<(u32, u32)>)> = Vec::new();
         let mut index: HashMap<NodeId, usize> = HashMap::new();
         let mut stack: Vec<(FragmentId, Option<NodeId>)> =
             tree.root.into_iter().map(|r| (r, None)).collect();
@@ -89,7 +101,7 @@ impl Vitals {
                 FragmentKind::Text(_) if shown => {
                     if let Some(block) = block.filter(|b| !self.seen.contains(b)) {
                         let i = *index.entry(block).or_insert_with(|| {
-                            found.push((block, f.rect, false));
+                            found.push((block, f.rect, 1.0, None));
                             found.len() - 1
                         });
                         found[i].1 = found[i].1.union(&f.rect);
@@ -106,9 +118,8 @@ impl Vitals {
                         } else {
                             1.0
                         };
-                        let mut r = area;
-                        r.height *= part;
-                        found.push((node, r, true));
+                        let natural = Some((image.width, image.height));
+                        found.push((node, area, part, natural));
                     }
                 }
                 _ => {
@@ -120,25 +131,43 @@ impl Vitals {
             stack.extend(f.children.iter().map(|&c| (c, block)));
         }
         let mut best = None;
-        for (node, rect, image) in found {
+        for (node, rect, part, image) in found {
             let Some(shown) = rect.intersection(view) else {
                 continue;
             };
-            let size = (shown.width * shown.height).round();
+            let size = (shown.width * shown.height * part).round();
             if size <= 0.0 {
                 continue;
             }
             self.seen.insert(node);
-            if size > self.largest {
+            let name = doc.element(node).and_then(|e| e.attr("elementtiming"));
+            if let Some(name) = name
+                && self.timed.insert(node)
+            {
+                let id = doc.element(node).and_then(|e| e.attr("id"));
+                out.push(Vital::ElementPaint {
+                    element: node,
+                    identifier: name.to_owned(),
+                    id: id.unwrap_or_default().to_owned(),
+                    rect: Rect::new(
+                        shown.x - view.x,
+                        shown.y - view.y,
+                        shown.width,
+                        shown.height,
+                    ),
+                    natural: image,
+                });
+            }
+            if !self.settled && size > self.largest {
                 self.largest = size;
                 best = Some(Vital::LargestPaint {
                     element: node,
                     size: f64::from(size),
-                    image,
+                    image: image.is_some(),
                 });
             }
         }
-        best
+        out.extend(best);
     }
 
     fn shift(&mut self, doc: &Document, tree: &LayoutTree, view: &Rect) -> Option<Vital> {

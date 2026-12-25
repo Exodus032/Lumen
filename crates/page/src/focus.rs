@@ -138,7 +138,7 @@ pub(crate) fn tab_order(
             && style.is_displayed()
             && style.visibility == Visibility::Visible
         {
-            if is_focusable(el) || el.is("iframe") {
+            if is_focusable(el) || el.is_frame() {
                 let index = el.attr("tabindex").and_then(tab_index).unwrap_or(0);
                 if index >= 0 && radios.is_stop(doc, node) {
                     order.push((if index > 0 { index } else { i32::MAX }, node));
@@ -189,7 +189,7 @@ impl Engine {
             let (order, at) = tab_order(&st, start);
             // (A frame without a document of its own is no stop.)
             let stop = |n: &NodeId| {
-                !st.doc.element(*n).is_some_and(|e| e.is("iframe")) || self.has_child_engine(*n)
+                !st.doc.element(*n).is_some_and(|e| e.is_frame()) || self.has_child_engine(*n)
             };
             let (before, after) = match at {
                 Some(at) => (&order[..at.start], &order[at.end..]),

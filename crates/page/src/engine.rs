@@ -78,8 +78,8 @@ const TASK_BUDGET: Duration = Duration::from_millis(50);
 const INPUT_BUDGET: Duration = Duration::from_millis(12);
 
 /// The steps of a loop turn, in order (names as in the trace).
-const TURN_STEPS: [&str; 8] = [
-    "frames", "load", "tasks", "script", "gc", "raf", "render", "finish",
+const TURN_STEPS: [&str; 9] = [
+    "frames", "load", "tasks", "script", "smil", "gc", "raf", "render", "finish",
 ];
 
 /// User input makes page script allocate in bursts (typeahead requests and
@@ -499,6 +499,10 @@ pub(crate) struct Engine {
     pub(crate) load_fragment: bool,
     /// The session-history entry of the next `Navigate`.
     pub(crate) next_entry: Option<SessionEntry>,
+    /// A frame's next `Navigate` makes an entry of the tab's history, and
+    /// what it showed before the one that does.
+    pub(crate) pushes: bool,
+    pub(crate) push_from: Option<lumen_common::msg::FramePoint>,
     pub pointer: Pointer,
     /// The last `keydown` was canceled: its `Text` is not inserted.
     pub text_suppressed: bool,
@@ -626,6 +630,8 @@ impl Engine {
             load_scrolled: None,
             load_fragment: true,
             next_entry: None,
+            pushes: false,
+            push_from: None,
             pointer: Pointer::default(),
             text_suppressed: false,
             space_press: None,
@@ -980,7 +986,14 @@ impl Engine {
             return;
         }
         match cmd {
-            EngineCommand::SetSessionEntry(entry) => self.next_entry = Some(entry),
+            EngineCommand::SetSessionEntry(entry) => {
+                if !self.place.is_frame() {
+                    self.place.set_history_length(entry.length);
+                }
+                self.next_entry = Some(entry);
+            }
+            EngineCommand::PushEntry => self.pushes = true,
+            EngineCommand::FramePushed { frame, from, to } => self.frame_pushed(frame, *from, *to),
             EngineCommand::Navigate {
                 url,
                 kind,
@@ -1034,6 +1047,7 @@ impl Engine {
             }
             EngineCommand::ScrollPosition(pos) => self.set_scroll(pos),
             EngineCommand::SetFocus(focused) => self.set_page_focus(focused),
+            EngineCommand::PointerLock(locked) => self.pointer_lock(locked),
             EngineCommand::FocusEdge { forward } => self.focus_edge(forward),
             EngineCommand::SetColorScheme(scheme) => {
                 self.color_scheme = scheme;
@@ -1419,6 +1433,13 @@ impl Engine {
     /// an inline `on<type>` handler could see the event (PLAN.md §8.2
     /// "Roles"). Returns whether `preventDefault()` was called.
     pub fn dispatch(&mut self, target: EventTarget, event: DomEvent) -> bool {
+        if event.is_gesture()
+            && let Some(state) = self.state()
+        {
+            let mut st = state.borrow_mut();
+            st.activated_at = Some(Instant::now());
+            st.user_activated = true;
+        }
         if self.services.script.is_none() {
             return false;
         }
@@ -1498,6 +1519,24 @@ impl Engine {
         trace.report("turn");
     }
 
+    /// Script runs SVG animations: it hears of changes of the document.
+    fn smil_step(&mut self) {
+        let Some(state) = self.state() else { return };
+        {
+            let mut st = state.borrow_mut();
+            let version = st.doc.tree_version();
+            if !st.doc.has_smil() || std::mem::replace(&mut st.smil_seen, version) == version {
+                return;
+            }
+        }
+        self.ensure_context();
+        if let Content::Page(page) = &self.content
+            && let Some(script) = &page.script
+        {
+            script.borrow_mut().smil_changed();
+        }
+    }
+
     /// The user did something with the current document.
     pub(crate) fn touched(&self) -> bool {
         self.last_input.is_some_and(|t| t > self.time_origin)
@@ -1547,6 +1586,7 @@ impl Engine {
                 }
             }
             "gc" => self.scheduled_collection(now),
+            "smil" => self.smil_step(),
             "raf" => {
                 if self.state().is_some() {
                     self.drag_repeat(now);
@@ -1965,6 +2005,9 @@ impl Engine {
         // The caret follows the frame that shows the new text.
         state.borrow_mut().sync_text_input();
         // Geometry changed: resize/intersection observers re-check.
+        if state.borrow().layout_ran && state.borrow().doc.has_marquee() {
+            self.ensure_context();
+        }
         if std::mem::take(&mut state.borrow_mut().layout_ran)
             && let Content::Page(page) = &self.content
             && let Some(script) = &page.script

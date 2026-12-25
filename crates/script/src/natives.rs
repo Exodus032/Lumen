@@ -71,6 +71,7 @@ const MESSAGING: &str = include_str!("messaging.js");
 const INTERFACES: &str = include_str!("interfaces.js");
 /// APIs of modern Chrome that few pages use, a chunk per feature.
 const WEBAPIS: &str = include_str!("webapis.js");
+const MOTION: &str = include_str!("motion.js");
 /// The rarer members of element interfaces.
 const ELEMENTS: &str = include_str!("elements.js");
 
@@ -88,6 +89,7 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" | "realms" => INTERFACES,
         "elements" | "svgparts" | "internals" | "named" => ELEMENTS,
         "navigation" | "vitals" | "highlight" | "typed" | "observable" | "reporting" => WEBAPIS,
+        "marquee" | "smil" => MOTION,
         _ => LAZY,
     };
     // Tolerate CRLF: shared JS files are edited by several agents.
@@ -611,6 +613,7 @@ fn is_replaced(d: &Document, id: NodeId) -> bool {
                 | "video"
                 | "canvas"
                 | "iframe"
+                | "frame"
                 | "embed"
                 | "object"
                 | "input"
@@ -847,9 +850,8 @@ fn connected_steps(d: &Document, added: &[NodeId]) -> Vec<NodeId> {
         .iter()
         .flat_map(|&a| std::iter::once(a).chain(d.shadow_including_descendants(a)))
         .filter(|&id| {
-            d.element(id).is_some_and(|e| {
-                e.namespace == Namespace::Html && (e.is("iframe") || e.is("script"))
-            })
+            d.element(id)
+                .is_some_and(|e| e.namespace == Namespace::Html && (e.is_frame() || e.is("script")))
         })
         .collect()
 }
@@ -1598,7 +1600,7 @@ pub(crate) fn flush_document_write(s: &Shared, script: NodeId, markup: &str) {
     let in_head = doc.element(parent).is_some_and(|e| e.is("head"));
     let body = doc.body().filter(|_| in_head);
     doc.set_writing(true);
-    let nodes = html.parse_fragment(doc, body.unwrap_or(parent), markup);
+    let nodes = html.parse_fragment_with_shadows(doc, body.unwrap_or(parent), markup);
     doc.set_writing(false);
     let tail = |cell: &std::cell::Cell<Option<NodeId>>, doc: &Document, parent| {
         cell.get().filter(|&t| doc.node(t).parent() == Some(parent))
@@ -1827,6 +1829,7 @@ pub(crate) fn motion_rows<'js>(
         row.set(5, m.duration)?;
         row.set(6, m.iterations)?;
         row.set(7, m.paused)?;
+        row.set(8, m.driven)?;
         rows.set(k, row)?;
     }
     Ok(rows)
@@ -1913,6 +1916,22 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             }
             Ok(())
         })
+    });
+    // `requestPointerLock()` of a node, or its end; `false` in a sandbox
+    // that forbids it.
+    def!("lockPointer", |sh,
+                         ctx: Ctx<'js>,
+                         raw: Option<u32>,
+                         unadjusted: bool|
+     -> Result<bool> {
+        if raw.is_some() && sh.with_doc(|d| d.sandbox().contains(Sandbox::POINTER_LOCK)) {
+            return Ok(false);
+        }
+        let id = raw
+            .map(|raw| sh.with_doc(|d| node(&ctx, d, raw)))
+            .transpose()?;
+        sh.host.borrow_mut().lock_pointer(id, unadjusted);
+        Ok(true)
     });
     def!("unwrapped", |sh, raw: u32| {
         if (raw as usize) < sh.with_doc(Document::len) {
@@ -2230,7 +2249,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         // context and fire `load` (`frame_loaded`), as in browsers.
         if let Some(report) = report.0 {
             for id in steps {
-                let frame = sh.with_doc(|d| d.element(id).is_some_and(|e| e.is("iframe")));
+                let frame = sh.with_doc(|d| d.element(id).is_some_and(|e| e.is_frame()));
                 if !frame {
                     run_inserted_scripts(&ctx, &sh, &[id], &report)?;
                 } else if !start_frames(&sh, vec![id], true).is_empty()
@@ -2478,10 +2497,29 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
      -> Result<String> {
         sh.with_doc(|d| Ok(markup(&sh, d, node(&ctx, d, raw)?, true)))
     });
+    def!("getHTML", |sh,
+                     ctx: Ctx<'js>,
+                     raw: u32,
+                     serializable: bool,
+                     roots: Vec<u32>|
+     -> Result<String> {
+        sh.with_doc(|d| {
+            let id = node(&ctx, d, raw)?;
+            let roots = roots
+                .into_iter()
+                .map(|r| node(&ctx, d, r))
+                .collect::<Result<Vec<NodeId>>>()?;
+            Ok(sh
+                .services
+                .html
+                .serialize_with_shadows(d, id, serializable, &roots))
+        })
+    });
     def!("setInnerHTML", |sh,
                           ctx: Ctx<'js>,
                           raw: u32,
-                          markup: String|
+                          markup: String,
+                          shadows: Opt<bool>|
      -> Result<()> {
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
         let html = sh.services.html.clone();
@@ -2493,7 +2531,12 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             // A shadow root parses in the context of its host, a template's
             // content in that of the template.
             let context = d.shadow_host(id).or(d.template_host(id)).unwrap_or(id);
-            Some(html.parse_fragment(d, context, &markup))
+            // (`setHTMLUnsafe`: with the shadow roots it declares.)
+            Some(if shadows.0 == Some(true) {
+                html.parse_fragment_with_shadows(d, context, &markup)
+            } else {
+                html.parse_fragment(d, context, &markup)
+            })
         });
         let Some(nodes) = nodes else {
             return Err(dom_err(
@@ -3166,6 +3209,99 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             sh.host.borrow_mut().remove_animation(node, id);
         }
     });
+    // The animation elements in the document's SVG images, in tree order.
+    def!("smilElements", |sh| sh.with_doc(|d| {
+        d.descendants(NodeId::ROOT)
+            .filter(|&n| d.element(n).is_some_and(|e| e.is_smil()))
+            .map(|n| n.index() as u32)
+            .collect::<Vec<u32>>()
+    }));
+    // What an attribute is animated to (null: no more).
+    def!(
+        "setAnimated",
+        |sh, raw: u32, name: String, value: Option<String>| {
+            sh.with_doc_mut(|d| {
+                let id = NodeId::from_index(raw as usize);
+                if (raw as usize) < d.len() && d.node(id).is_element() {
+                    d.set_animated(id, &name, value);
+                }
+            });
+        }
+    );
+    // Whether `I.timelines` wants to know of layouts.
+    def!("watchTimelines", |sh, on: bool| sh.timelines.set(on));
+    // What the CSS animation `name` of a node runs on: `[source, axis,
+    // subject, insets]` (-1: the viewport, none), empty for the clock.
+    def!("cssTimeline", |sh,
+                         ctx: Ctx<'js>,
+                         raw: u32,
+                         name: String|
+     -> Result<Vec<String>> {
+        let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let found = sh.host.borrow_mut().animation_timeline(id, &name);
+        let Some(watched) = found else {
+            return Ok(Vec::new());
+        };
+        let of = |n: Option<NodeId>| n.map_or(-1, |n| n.index() as i32).to_string();
+        let insets = watched.view.map_or(String::new(), |(_, [a, b])| {
+            let one = |o: lumen_common::timeline::Offset| match o.percent {
+                0.0 => format!("{}px", o.px),
+                p => format!("{}%", p * 100.0),
+            };
+            format!("{} {}", one(a), one(b))
+        });
+        let vertical = watched.axis == lumen_common::timeline::Axis::Vertical;
+        Ok(vec![
+            of(watched.source),
+            if vertical { "block" } else { "inline" }.to_owned(),
+            of(watched.view.map(|v| v.0)),
+            insets,
+        ])
+    });
+    // The scroll container around a node (-1: the viewport).
+    def!("scrollerOf", |sh, ctx: Ctx<'js>, raw: u32| -> Result<i32> {
+        let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let found = sh.host.borrow_mut().scroller_of(id);
+        Ok(found.map_or(-1, |n| n.index() as i32))
+    });
+    // A scroll timeline: the scroll offset now, those where the timeline
+    // starts and ends, and those of the edges `from` and `to`. Empty when it
+    // is inactive.
+    def!("timelineAt", |sh,
+                        ctx: Ctx<'js>,
+                        source: i32,
+                        axis: String,
+                        subject: i32,
+                        insets: String,
+                        from: String,
+                        to: String|
+     -> Result<Vec<f32>> {
+        use lumen_common::timeline::{Axis, Edge, Watched, parse_insets};
+        let of = |raw: i32| -> Result<Option<NodeId>> {
+            u32::try_from(raw)
+                .ok()
+                .map(|raw| sh.with_doc(|d| node(&ctx, d, raw)))
+                .transpose()
+        };
+        let subject = of(subject)?;
+        let watched = Watched {
+            source: of(source)?,
+            axis: Axis::parse(&axis).unwrap_or_default(),
+            view: subject.map(|n| (n, parse_insets(&insets))),
+        };
+        let at = sh.host.borrow_mut().timeline_position(&watched);
+        let Some(at) = at.filter(|at| at.view.is_some() || at.range > 0.0) else {
+            return Ok(Vec::new());
+        };
+        let edge = |text: &str, end| at.at(Edge::parse(text, end));
+        Ok(vec![
+            at.offset,
+            edge("", false),
+            edge("", true),
+            edge(&from, false),
+            edge(&to, true),
+        ])
+    });
     // A CSS animation or transition: `what` is `cancel`, `pause`, `run` or
     // `seek` (to `to` seconds).
     def!("motionControl", |sh,
@@ -3321,11 +3457,11 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                 let by_name = e.namespace == Namespace::Html
                     && matches!(
                         e.name.as_str(),
-                        "embed" | "form" | "iframe" | "img" | "object"
+                        "embed" | "form" | "iframe" | "frame" | "img" | "object"
                     )
                     && e.attr("name") == Some(&name);
                 if by_name || e.id() == Some(&name) {
-                    iframes |= by_name && e.is("iframe");
+                    iframes |= by_name && e.is_frame();
                     ids.push(n.index() as u32);
                 }
             }
@@ -3353,7 +3489,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     // `[sticky, transient]` user activation (`navigator.userActivation`).
     def!("activation", |sh| vec![
         sh.sticky_activation.get(),
-        sh.user_activation.get()
+        sh.activation()
     ]);
     def!("cookie", |sh, ctx: Ctx<'js>| -> Result<String> {
         Ok(cookie_client(&ctx, &sh)?
@@ -4105,7 +4241,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         })?;
         // A script's navigation before the load event has finished replaces
         // the entry, so Back does not land on a redirecting page (Chrome).
-        let replace = replace || (!anchor && sh.loading() && !sh.user_activation.get());
+        let replace = replace || (!anchor && sh.loading() && !sh.activation());
         if sh.host.borrow_mut().navigate_fragment(&url, replace) {
             return Ok(true);
         }
@@ -4165,7 +4301,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         };
         let filename = lumen_common::msg::DownloadRequest::sanitize_name(&filename);
         let client = Some(Box::new(sh.client()));
-        let gesture = sh.user_activation.get();
+        let gesture = sh.activation();
         sh.host
             .borrow_mut()
             .emit(EngineEvent::Download(lumen_common::msg::DownloadRequest {
@@ -4217,7 +4353,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         let Some(url) = sh.with_doc(|d| d.resolve_url(&href)) else {
             return 0;
         };
-        if !sh.user_activation.get() {
+        if !sh.activation() {
             sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{url}' in a new window because the request was made outside a user gesture."), None);
             return 0;
         }
@@ -4230,6 +4366,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             post: None,
             initiator,
         });
+        sh.consume_activation();
         handle
     });
     def!("windowPost", |sh, to: i32, json: String, target: String| {
@@ -4262,7 +4399,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         let Some(url) = sh.with_doc(|d| d.resolve_url(&href)) else {
             return false;
         };
-        if !sh.user_activation.get() {
+        if !sh.activation() {
             sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{url}' in a new window because the request was made outside a user gesture."), None);
             return false;
         }
@@ -4273,6 +4410,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             post: None,
             initiator,
         });
+        sh.consume_activation();
         true
     });
     def!("pushState", |sh,

@@ -77,6 +77,15 @@ pub enum Vital {
         recent_input: bool,
         sources: Vec<ShiftSource>,
     },
+    /// The first paint of an element with an `elementtiming` attribute: its
+    /// visible part, relative to the viewport, and an image's natural size.
+    ElementPaint {
+        element: NodeId,
+        identifier: String,
+        id: String,
+        rect: Rect,
+        natural: Option<(u32, u32)>,
+    },
     /// The engine was busy without a break.
     LongTask { start: Instant, duration: Duration },
 }
@@ -189,7 +198,8 @@ use crate::forms::{TextSelection, Validity};
 use crate::geom::{Point, Rect, Size};
 use crate::media::VideoSurfaceRef;
 use crate::msg::{
-    DialogReply, DialogRequest, EngineEvent, KeyEvent, Modifiers, MouseButton, SessionEntry, TabId,
+    DialogReply, DialogRequest, EngineEvent, Key, KeyEvent, Modifiers, MouseButton, NamedKey,
+    SessionEntry, TabId,
 };
 use crate::style::{ColorScheme, ComputedStyle, PseudoElement};
 use crate::{EngineServices, Url};
@@ -479,6 +489,29 @@ pub trait ScriptHost {
         Vec::new()
     }
 
+    /// What the `animation-timeline` of `node`'s CSS animation `name` watches
+    /// (`None`: the clock, or nothing).
+    fn animation_timeline(
+        &mut self,
+        _node: NodeId,
+        _name: &str,
+    ) -> Option<crate::timeline::Watched> {
+        None
+    }
+
+    /// Where a scroll timeline is; `None` when it is inactive.
+    fn timeline_position(
+        &mut self,
+        _watched: &crate::timeline::Watched,
+    ) -> Option<crate::timeline::Position> {
+        None
+    }
+
+    /// The nearest scroll container around `node` (`None`: the viewport).
+    fn scroller_of(&mut self, _node: NodeId) -> Option<NodeId> {
+        None
+    }
+
     /// The CSS `transform` of the SVG element `node` (inside an image) as a
     /// map of its parent's user space; `None` without one.
     fn svg_transform(&mut self, node: NodeId) -> Option<crate::geom::Affine> {
@@ -720,6 +753,14 @@ pub trait ScriptHost {
     /// A page observes layout shifts from now on.
     fn observe_layout_shifts(&mut self) {}
 
+    /// `requestPointerLock()` on `node` (`unadjusted`: raw movement), or its
+    /// end. The answer is [`ScriptContext::pointer_lock`].
+    fn lock_pointer(&mut self, _node: Option<NodeId>, _unadjusted: bool) {}
+
+    /// First paints of elements with `elementtiming` are wanted from now on
+    /// (those until the first input always).
+    fn observe_element_paints(&mut self) {}
+
     /// The custom highlights (`CSS.highlights`), lowest first.
     fn set_highlights(&mut self, highlights: Vec<CustomHighlight>) {
         let _ = highlights;
@@ -775,6 +816,15 @@ pub trait ScriptHost {
     fn activated_before(&self) -> bool {
         false
     }
+
+    /// When the user last pressed a key or button in this document
+    /// (transient activation), unless script has used it up.
+    fn activated_at(&self) -> Option<Instant> {
+        None
+    }
+
+    /// Script used the user's gesture up (`window.open`).
+    fn consume_activation(&mut self) {}
 
     /// A thread-safe closure that wakes the tab thread's event loop (an
     /// engine command). Worker and network helper threads call it after
@@ -1244,6 +1294,9 @@ pub enum EventTarget {
     Node(NodeId),
 }
 
+/// How long a gesture lets script do what needs one (Chrome).
+pub const ACTIVATION_TIME: Duration = Duration::from_secs(5);
+
 /// Pointer data of a mouse event.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MouseDetail {
@@ -1257,6 +1310,8 @@ pub struct MouseDetail {
     pub related: Option<NodeId>,
     /// `detail` (click count) for `click`/`mousedown`/`mouseup`.
     pub click_count: u32,
+    /// `movementX/Y` of a move.
+    pub movement: Point,
 }
 
 /// What a drop does (`DataTransfer.dropEffect`).
@@ -1405,6 +1460,18 @@ pub struct DomEvent {
 }
 
 impl DomEvent {
+    /// Whether it gives the document transient activation: a press of a
+    /// button or of a key other than Escape.
+    pub fn is_gesture(&self) -> bool {
+        match self.detail {
+            EventDetail::Key(key) => {
+                self.event_type == "keydown" && key.key != Key::Named(NamedKey::Escape)
+            }
+            EventDetail::Mouse(_) => matches!(self.event_type, "mousedown" | "pointerdown"),
+            _ => false,
+        }
+    }
+
     /// A plain event without payload.
     pub const fn simple(event_type: &'static str, bubbles: bool, cancelable: bool) -> DomEvent {
         DomEvent {
@@ -1532,6 +1599,12 @@ pub trait ScriptContext {
     /// check their targets in the next animation frame (sizes also change
     /// without script, e.g. when a stylesheet or font arrives).
     fn layout_changed(&mut self) {}
+
+    /// The document changed and may have SVG animations.
+    fn smil_changed(&mut self) {}
+
+    /// The pointer is locked now, or no more or not.
+    fn pointer_lock(&mut self, _locked: bool) {}
 
     /// Entries for performance observers (the host is not borrowed).
     fn vitals(&mut self, entries: Vec<Vital>) {
@@ -1716,5 +1789,4 @@ pub trait ScriptContext {
     fn set_window_name(&mut self, name: &str) {
         let _ = name;
     }
-
 }

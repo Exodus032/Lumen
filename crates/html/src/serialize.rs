@@ -3,7 +3,7 @@
 //! Iterative (explicit stack), so arbitrarily deep trees cannot overflow
 //! the thread stack. A `<template>` serializes its content fragment.
 
-use lumen_common::dom::{Document, ElementData, Namespace, NodeData, NodeId};
+use lumen_common::dom::{Document, ElementData, Namespace, NodeData, NodeId, ShadowRootMode};
 
 /// HTML elements serialized without children or an end tag.
 const VOID: &[&str] = &[
@@ -27,17 +27,31 @@ const RAW_TEXT: &[&str] = &[
 enum Step {
     Node(NodeId),
     Close(NodeId),
+    CloseShadow,
+}
+
+/// The shadow trees `getHTML()` writes: those that allow it, and these.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Shadows<'a> {
+    pub serializable: bool,
+    pub roots: &'a [NodeId],
 }
 
 /// Serialize the children of `node`, preceded by `node` itself (and followed
 /// by its end tag) when `include_node` is true.
-pub(crate) fn serialize(doc: &Document, node: NodeId, include_node: bool) -> String {
+pub(crate) fn serialize(
+    doc: &Document,
+    node: NodeId,
+    include_node: bool,
+    shadows: Shadows,
+) -> String {
     let mut out = String::new();
     let mut stack = Vec::new();
     if include_node {
         stack.push(Step::Node(node));
     } else if !doc.element(node).is_some_and(is_void) {
         push_children(doc, node, &mut stack);
+        push_shadow(doc, node, shadows, &mut stack);
     }
     while let Some(step) = stack.pop() {
         let id = match step {
@@ -47,6 +61,10 @@ pub(crate) fn serialize(doc: &Document, node: NodeId, include_node: bool) -> Str
                     out.push_str(&elem.name);
                     out.push('>');
                 }
+                continue;
+            }
+            Step::CloseShadow => {
+                out.push_str("</template>");
                 continue;
             }
             Step::Node(id) => id,
@@ -66,6 +84,7 @@ pub(crate) fn serialize(doc: &Document, node: NodeId, include_node: bool) -> Str
                 if !is_void(elem) {
                     stack.push(Step::Close(id));
                     push_children(doc, id, &mut stack);
+                    push_shadow(doc, id, shadows, &mut stack);
                 }
             }
             NodeData::Text(text) => {
@@ -92,7 +111,27 @@ pub(crate) fn serialize(doc: &Document, node: NodeId, include_node: bool) -> Str
                 out.push_str(name);
                 out.push('>');
             }
-            NodeData::Document | NodeData::ShadowRoot(_) => push_children(doc, id, &mut stack),
+            NodeData::Document => push_children(doc, id, &mut stack),
+            NodeData::ShadowRoot(data) => {
+                out.push_str("<template shadowrootmode=\"");
+                out.push_str(match data.mode {
+                    ShadowRootMode::Open => "open\"",
+                    ShadowRootMode::Closed => "closed\"",
+                });
+                for (on, text) in [
+                    (data.delegates_focus, " shadowrootdelegatesfocus=\"\""),
+                    (data.serializable, " shadowrootserializable=\"\""),
+                    (data.manual_slots, " shadowrootslotassignment=\"manual\""),
+                    (data.clonable, " shadowrootclonable=\"\""),
+                ] {
+                    if on {
+                        out.push_str(text);
+                    }
+                }
+                out.push('>');
+                stack.push(Step::CloseShadow);
+                push_children(doc, id, &mut stack);
+            }
         }
     }
     out
@@ -108,6 +147,18 @@ fn push_children(doc: &Document, id: NodeId, stack: &mut Vec<Step>) {
     let start = stack.len();
     stack.extend(doc.children(id).map(Step::Node));
     stack[start..].reverse();
+}
+
+/// The shadow tree of `host`, when it is one to write, before its children.
+fn push_shadow(doc: &Document, host: NodeId, shadows: Shadows, stack: &mut Vec<Step>) {
+    let Some(root) = doc.shadow_root(host) else {
+        return;
+    };
+    let allowed =
+        shadows.serializable && doc.shadow_root_data(root).is_some_and(|d| d.serializable);
+    if allowed || shadows.roots.contains(&root) {
+        stack.push(Step::Node(root));
+    }
 }
 
 /// "Escaping a string": `&`, NBSP, and `<`/`>` always; `"` in attribute

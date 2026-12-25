@@ -301,7 +301,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             return Ok(-2.0);
         }
         let id = next_id();
-        let gesture = sh.user_activation.get();
+        let gesture = sh.activation();
         sh.host
             .borrow_mut()
             .emit(EngineEvent::PermissionPrompt(PermissionPrompt {

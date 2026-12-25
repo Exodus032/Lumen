@@ -18,14 +18,15 @@ use lumen_common::layout::{
     CssImageMap, FragmentHit, FragmentKind, GeometryTables, ImageMap, LayoutInput, LayoutTree,
 };
 use lumen_common::media::{VideoMap, VideoSurfaceRef};
+use lumen_common::msg::FramePoint;
 use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DialogReply, DialogRequest, Disposition, EngineEvent,
     SessionEntry,
 };
 use lumen_common::net::Client;
 use lumen_common::script::{
-    CustomHighlight, DomEvent, ElementScroll, EventTarget, ImageState, NavigationTiming,
-    PostedMessage, ScriptHost, ScrollAlignment, ViewportInfo,
+    ACTIVATION_TIME, CustomHighlight, DomEvent, ElementScroll, EventTarget, ImageState,
+    NavigationTiming, PostedMessage, ScriptHost, ScrollAlignment, ViewportInfo,
 };
 use lumen_common::security::Sandbox;
 use lumen_common::style::{
@@ -45,6 +46,7 @@ use crate::images::{self, ImageSource};
 use crate::loader::{FetchCx, InsertedBy, Loader, Payload, Target, Work};
 use crate::motion::Asked;
 use crate::scripts::{self, FragmentMarks};
+use crate::session::FramePoints;
 use crate::svg;
 use crate::vitals::Vitals;
 
@@ -362,8 +364,19 @@ pub(crate) struct DocState {
     /// How the document came, and what performance observers want to know.
     pub navigation_timing: Option<NavigationTiming>,
     pub vitals: Vitals,
+    /// [`Document::tree_version`] when script last looked for SVG animations.
+    pub smil_seen: u64,
+    /// The element that has the pointer (`requestPointerLock`), and the one
+    /// it was asked for.
+    pub pointer_lock: Option<NodeId>,
+    pub pointer_lock_asked: Option<NodeId>,
     /// The current session-history entry (`history.state` & co.).
     pub entry: SessionEntry,
+    /// Where this document's entries stood when they were last looked at
+    /// (a frame's: [`Self::note_entry`]).
+    pub(crate) point: Option<FramePoint>,
+    /// What the frames of the tab showed at the entries of this document.
+    pub(crate) frame_points: FramePoints,
     /// A traversal or the load restored a scroll offset in this document.
     pub scroll_restored: bool,
     /// The URLs of the `hashchange` being dispatched.
@@ -428,6 +441,8 @@ pub(crate) struct DocState {
     pub(crate) early_openings: Vec<crate::targets::Opening>,
     /// The user clicked or typed in this document at some time.
     pub(crate) user_activated: bool,
+    /// [`ScriptHost::activated_at`].
+    pub(crate) activated_at: Option<std::time::Instant>,
     /// [`ScriptHost::activated_before`].
     pub(crate) activated_before: bool,
     /// The declared refresh (`<meta http-equiv=refresh>`, `Refresh` header)
@@ -464,6 +479,14 @@ pub(crate) struct DocState {
 }
 
 impl DocState {
+    /// A gesture of the user is going on or was a moment ago.
+    pub(crate) fn activation(&self) -> bool {
+        self.user_activation
+            || self
+                .activated_at
+                .is_some_and(|at| at.elapsed() < ACTIVATION_TIME)
+    }
+
     /// An inline element's client rects also cover the block-level children
     /// it contains, each as wide as the anonymous block-in-inline box around
     /// it (its block container's content box), and drop the empty line
@@ -638,7 +661,12 @@ impl DocState {
             unreached_tasks: Vec::new(),
             navigation_timing: None,
             vitals: Vitals::default(),
+            smil_seen: 0,
+            pointer_lock: None,
+            pointer_lock_asked: None,
             entry: SessionEntry::default(),
+            point: None,
+            frame_points: FramePoints::default(),
             scroll_restored: false,
             hash_change: None,
             viewport: parts.viewport,
@@ -671,6 +699,7 @@ impl DocState {
             written_scripts: HashSet::new(),
             early_openings: Vec::new(),
             user_activated: false,
+            activated_at: None,
             activated_before: false,
             refresh: None,
             refresh_declared: false,
@@ -1318,7 +1347,7 @@ impl DocState {
             let Some(node) = fragment.node else { continue };
             let is_frame = self.doc.element(node).is_some_and(|e| {
                 e.namespace == Namespace::Html
-                    && (e.is("iframe") || crate::frames::embedded_pdf(&self.doc, e).is_some())
+                    && (e.is_frame() || crate::frames::embedded_pdf(&self.doc, e).is_some())
             });
             if !is_frame || matches!(fragment.kind, FragmentKind::Text(_)) {
                 continue;
@@ -1545,6 +1574,10 @@ impl DocState {
         if roots.is_empty() {
             return;
         }
+        if self.pointer_lock.is_some_and(|n| !self.doc.is_connected(n)) {
+            self.pointer_lock = None;
+            self.out.emit(EngineEvent::PointerLock(None));
+        }
         if self
             .sources
             .iter()
@@ -1699,12 +1732,20 @@ impl DocState {
                     && forms::kind_of(el).is_some_and(|k| k != Kind::Form && k != Kind::Fieldset))
         });
         // The element's own box may change: its parent's content changed.
+        if name == "rows" || name == "cols" {
+            self.doc.drag_frames(element, None);
+        }
         if relayout && let Some(parent) = self.doc.node(element).parent() {
             self.invalidate_subtree(parent);
         }
         let Some(el) = self.doc.element(element) else {
             return;
         };
+        // (Its script looks at it after the next layout.)
+        if el.is("marquee") {
+            self.invalidate_subtree(element);
+            return;
+        }
         // `<details open>` changed (summary click or script): one queued
         // `toggle` (a ToggleEvent built by script from the current state).
         if name == "open" && el.namespace == Namespace::Html && el.is("details") {
@@ -3955,8 +3996,48 @@ impl ScriptHost for DocState {
         self.vitals.shifts = true;
     }
 
+    fn animation_timeline(
+        &mut self,
+        node: NodeId,
+        name: &str,
+    ) -> Option<lumen_common::timeline::Watched> {
+        self.update_style();
+        self.flush_layout();
+        let driven = self.services.style.driven_animations(&self.styles);
+        let d = driven.iter().find(|d| d.node == node && &*d.name == name)?;
+        self.watched(node, &d.drive.timeline)
+    }
+
+    fn timeline_position(
+        &mut self,
+        watched: &lumen_common::timeline::Watched,
+    ) -> Option<lumen_common::timeline::Position> {
+        self.update_style();
+        self.flush_layout();
+        DocState::timeline_position(self, watched)
+    }
+
+    fn scroller_of(&mut self, node: NodeId) -> Option<NodeId> {
+        self.update_style();
+        self.flush_layout();
+        DocState::scroller_of(self, node)
+    }
+
+    fn lock_pointer(&mut self, node: Option<NodeId>, unadjusted: bool) {
+        self.pointer_lock_asked = node;
+        self.out
+            .emit(EngineEvent::PointerLock(node.map(|_| unadjusted)));
+    }
+
+    fn observe_element_paints(&mut self) {
+        self.vitals.elements = true;
+    }
+
     fn session_entry(&self) -> SessionEntry {
-        self.entry.clone()
+        SessionEntry {
+            length: self.place.history_length(),
+            ..self.entry.clone()
+        }
     }
 
     fn set_session_entry(&mut self, entry: SessionEntry) {
@@ -4023,6 +4104,15 @@ impl ScriptHost for DocState {
 
     fn emit(&mut self, event: EngineEvent) {
         match &event {
+            EngineEvent::HistoryUpdate { replace, .. } => self.note_entry(!replace),
+            // (The parent has it done.)
+            EngineEvent::OpenUrl {
+                disposition: Disposition::CurrentTab,
+                url,
+                ..
+            } if self.user_activated && self.place.is_frame() && url.scheme() != "javascript" => {
+                self.place.push_next();
+            }
             // A `javascript:` URL runs in the document that asked, never in
             // whichever one the tab or frame shows once the message is back.
             EngineEvent::OpenUrl {
@@ -4053,7 +4143,7 @@ impl ScriptHost for DocState {
                 ..
             }
             | EngineEvent::OpenPopup { url, .. }
-                if !self.user_activation =>
+                if !self.activation() =>
             {
                 self.out.emit(EngineEvent::Console(ConsoleMessage {
                     level: ConsoleLevel::Warn,
@@ -4127,6 +4217,15 @@ impl ScriptHost for DocState {
 
     fn activated_before(&self) -> bool {
         self.activated_before
+    }
+
+    fn activated_at(&self) -> Option<std::time::Instant> {
+        self.activated_at
+    }
+
+    fn consume_activation(&mut self) {
+        self.user_activation = false;
+        self.activated_at = None;
     }
 
     fn dialog(&mut self, request: DialogRequest) -> DialogReply {
@@ -4397,7 +4496,7 @@ impl ScriptHost for DocState {
             let Some(el) = self.doc.element(id) else {
                 continue;
             };
-            if el.namespace != Namespace::Html || !el.is("iframe") {
+            if el.namespace != Namespace::Html || !el.is_frame() {
                 continue;
             }
             let srcdoc = el.has_attr("srcdoc");

@@ -544,7 +544,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
      -> Result<bool> {
         let el = id(&ctx, &sh, raw)?;
         let mut host = sh.host.borrow_mut();
-        if !sh.user_activation.get() {
+        if !sh.activation() {
             host.emit(EngineEvent::Console(ConsoleMessage {
                 level: ConsoleLevel::Warn,
                 text: "File chooser dialog can only be shown with a user activation.".to_owned(),
@@ -561,7 +561,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                         raw: u32|
      -> Result<bool> {
         let el = id(&ctx, &sh, raw)?;
-        if !sh.user_activation.get() {
+        if !sh.activation() {
             return Ok(false);
         }
         Ok(sh.host.borrow_mut().open_picker(el))
@@ -682,7 +682,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     // `navigator.clipboard.writeText` (user activation) and
     // `clipboardData.setData` in a canceled `copy`/`cut`.
     def!("writeClipboard", |sh, text: String| -> Result<bool> {
-        if !(sh.user_activation.get() || sh.clipboard_event.get()) {
+        if !(sh.activation() || sh.clipboard_event.get()) {
             return Ok(false);
         }
         sh.host.borrow_mut().emit(EngineEvent::SetClipboard(text));

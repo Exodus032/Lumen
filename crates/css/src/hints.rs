@@ -386,13 +386,14 @@ pub(crate) fn presentational_hints(
             | "embed"
             | "object"
             | "video"
+            | "marquee"
     ) && let Some(w) = attr("width").and_then(non_zero_dimension)
     {
         b.push(Prop::Width, Value::Length(w));
     }
     if matches!(
         name,
-        "table" | "td" | "th" | "tr" | "img" | "iframe" | "embed" | "object" | "video"
+        "table" | "td" | "th" | "tr" | "img" | "iframe" | "embed" | "object" | "video" | "marquee"
     ) && let Some(h) = attr("height").and_then(non_zero_dimension)
     {
         b.push(Prop::Height, Value::Length(h));
@@ -434,7 +435,7 @@ pub(crate) fn presentational_hints(
     {
         border(&mut b, l.v, BorderStyle::Solid);
     }
-    if name == "img" {
+    if matches!(name, "img" | "marquee") {
         if let Some(h) = attr("hspace").and_then(non_zero_dimension) {
             b.push(Prop::MarginLeft, Value::Length(h.clone()));
             b.push(Prop::MarginRight, Value::Length(h));

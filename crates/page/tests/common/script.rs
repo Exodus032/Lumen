@@ -224,6 +224,7 @@ impl FakeCtx {
                         ShadowRootData {
                             mode: ShadowRootMode::Open,
                             delegates_focus: false,
+                            ..ShadowRootData::default()
                         },
                     )
                     .expect("attach shadow");
@@ -245,6 +246,7 @@ impl FakeCtx {
                         ShadowRootData {
                             mode: ShadowRootMode::Open,
                             delegates_focus: false,
+                            ..ShadowRootData::default()
                         },
                     )
                     .expect("attach shadow")

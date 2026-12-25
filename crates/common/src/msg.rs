@@ -203,6 +203,14 @@ impl NavList {
     }
 }
 
+/// What a frame shows at some entry of the tab's history: a URL, and the
+/// document and state there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FramePoint {
+    pub url: Url,
+    pub entry: SessionEntry,
+}
+
 impl Default for SessionEntry {
     fn default() -> SessionEntry {
         SessionEntry {
@@ -315,6 +323,12 @@ pub enum InputEvent {
         pos: Point,
         button: MouseButton,
         modifiers: Modifiers,
+    },
+    /// The mouse moved this far (CSS px) while a page holds the pointer
+    /// ([`EngineEvent::PointerLock`]); the presses then name no position.
+    LockedMove {
+        dx: f32,
+        dy: f32,
     },
     /// A completed click is MouseDown followed by MouseUp on the same link.
     MouseUp {
@@ -505,9 +519,22 @@ pub struct ValidationMessage {
 /// Shell → engine.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCommand {
+    /// The page holds the pointer from now on (`true`), or no more or not:
+    /// the user pressed Escape, went elsewhere, or it cannot be had.
+    PointerLock(bool),
     /// The session-history entry the next `Navigate` commits to (sent right
     /// before it; without one, the document is alone in its history).
     SetSessionEntry(SessionEntry),
+    /// Between engines of one tab: the frame's next `Navigate` makes an
+    /// entry in the tab's history.
+    PushEntry,
+    /// From a frame's engine to the tab's own: the browsing context `frame`
+    /// went on, to be found again by going back.
+    FramePushed {
+        frame: u32,
+        from: Box<FramePoint>,
+        to: Box<FramePoint>,
+    },
     /// Load `url`, replacing the current document. Same-document
     /// navigations (see [`LoadKind`]) must not refetch: commit + `ScrollTo`.
     /// `post`: send a POST with this body (form submission, or a
@@ -1013,6 +1040,9 @@ pub enum EngineEvent {
     /// (a media element is playing with audio). Sent only on change; the shell
     /// never discards an audible tab.
     AudioPlaying(bool),
+    /// `requestPointerLock()` (`Some`: with `unadjustedMovement`?) or its end
+    /// (`None`). The shell answers with [`EngineCommand::PointerLock`].
+    PointerLock(Option<bool>),
     /// Save `url` as a file instead of displaying it: a navigation answered
     /// with `Content-Disposition: attachment` or a type no document shows
     /// (its body comes along), or an `<a download>` activation (the shell

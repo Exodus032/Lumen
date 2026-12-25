@@ -235,3 +235,6 @@ svg :is(a, circle, ellipse, foreignObject, g, image, line, path, polygon, polyli
   z-index: 2147483647 !important;
   background-color: black !important;
 }
+/* (It moves in a shadow tree, see the `marquee` chunk.) */
+marquee { display: inline-block; width: -webkit-fill-available; overflow: hidden; text-align: initial; white-space: nowrap; }
+marquee[direction="up" i], marquee[direction="down" i] { white-space: initial; }

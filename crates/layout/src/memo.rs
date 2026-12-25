@@ -364,7 +364,7 @@ pub(crate) fn replay(
         input.images,
         input.css_images,
         input.videos,
-        input.viewport.height,
+        input.viewport,
     );
     let node = builder.build_element(el, &style, item_of);
     // Built on its own, every instance its counters use must be its own.

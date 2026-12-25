@@ -18,9 +18,7 @@ use rquickjs::context::EvalOptions;
 use rquickjs::function::{Constructor, IntoArgs, Rest, This};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
-use rquickjs::{
-    Array, Context, Ctx, FromJs, Function, Module, Object, Persistent, Runtime, Value,
-};
+use rquickjs::{Array, Context, Ctx, FromJs, Function, Module, Object, Persistent, Runtime, Value};
 
 use crate::ScriptLimits;
 use crate::natives::{
@@ -1323,6 +1321,8 @@ fn detail_object<'js>(
             d.set("meta", m.modifiers.meta)?;
             d.set("related", related(m.related))?;
             d.set("detail", m.click_count)?;
+            d.set("movementX", m.movement.x)?;
+            d.set("movementY", m.movement.y)?;
             if let EventDetail::Drag {
                 operation,
                 file_drag,
@@ -1627,8 +1627,9 @@ impl ScriptContext for JsContext {
         ) {
             s.sticky_activation.set(true);
         }
-        s.user_activation
-            .set(matches!(event.event_type, "click" | "keydown"));
+        if event.is_gesture() {
+            s.activated_at.set(Some(Instant::now()));
+        }
         s.clipboard_event
             .set(matches!(event.event_type, "copy" | "cut"));
         let prevented = self.run(|ctx, i| {
@@ -1654,7 +1655,6 @@ impl ScriptContext for JsContext {
             )
             .unwrap_or(false)
         });
-        s.user_activation.set(false);
         s.clipboard_event.set(false);
         match (target, event.event_type) {
             (EventTarget::Node(NodeId::ROOT), "DOMContentLoaded") => s.mark_nav_timing(1),
@@ -1767,9 +1767,32 @@ impl ScriptContext for JsContext {
         }
     }
 
+    fn smil_changed(&mut self) {
+        self.run(|ctx, i| {
+            self.call::<_, ()>(ctx, i, "late", ("smil", "syncSmil"));
+        });
+    }
+
+    fn pointer_lock(&mut self, locked: bool) {
+        self.run(|ctx, i| {
+            self.call::<_, ()>(ctx, i, "late", ("dom", "lockAnswered", locked));
+        });
+    }
+
     fn layout_changed(&mut self) {
         if self.shared.observers_active.get() {
             self.shared.raf_wanted.set(true);
+        }
+        let marquees = self.shared.host.borrow().document().has_marquee();
+        if marquees {
+            self.run(|ctx, i| {
+                self.call::<_, ()>(ctx, i, "late", ("marquee", "moveMarquees"));
+            });
+        }
+        if self.shared.timelines.get() {
+            self.run(|ctx, i| {
+                self.call::<_, ()>(ctx, i, "timelinesMoved", ());
+            });
         }
     }
 

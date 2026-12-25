@@ -283,7 +283,7 @@ pub(crate) fn layout_boundary(
         input.images,
         input.css_images,
         input.videos,
-        input.viewport.height,
+        input.viewport,
     );
     let node = builder.build_subtree(el, &style);
     let mut tree = builder.tree;

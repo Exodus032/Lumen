@@ -31,6 +31,7 @@ fn click(_target: NodeId) -> DomEvent {
             modifiers: Modifiers::default(),
             related: None,
             click_count: 1,
+            movement: lumen_common::geom::Point::ZERO,
         }),
     }
 }
@@ -1794,7 +1795,20 @@ fn popups_need_user_activation() {
     )));
     f.run("document.getElementById('c').addEventListener('click', () => { window.w1 = open('/popup'); window.w2 = open('/x', '', 'noopener'); });");
     let c = id_of(&f, "c");
+    let press = DomEvent {
+        event_type: "mousedown",
+        ..click(c)
+    };
+    f.ctx.dispatch_event(EventTarget::Node(c), &press);
     f.ctx.dispatch_event(EventTarget::Node(c), &click(c));
+    // One gesture opens one window, also a moment later.
+    assert_eq!(
+        f.eval("[!!w1, w2, navigator.userActivation.isActive]"),
+        "true,,false"
+    );
+    f.ctx.dispatch_event(EventTarget::Node(c), &press);
+    assert_eq!(f.eval("navigator.userActivation.isActive"), "true");
+    f.eval("open('/x', '', 'noopener')");
     let events = &f.host.borrow().events;
     assert!(
         events
@@ -3136,6 +3150,7 @@ fn mouse(event_type: &'static str, buttons: u16) -> DomEvent {
             modifiers: Modifiers::default(),
             related: None,
             click_count: 1,
+            movement: lumen_common::geom::Point::ZERO,
         }),
     }
 }
@@ -3188,6 +3203,7 @@ fn wheel(dy: f32) -> DomEvent {
                 modifiers: Modifiers::default(),
                 related: None,
                 click_count: 0,
+                movement: lumen_common::geom::Point::ZERO,
             },
             dx: 0.0,
             dy,

@@ -2565,6 +2565,7 @@ fn slotted_boxes_nest_through_reprojected_slots() {
             ShadowRootData {
                 mode: ShadowRootMode::Open,
                 delegates_focus: false,
+                ..ShadowRootData::default()
             },
         )
         .unwrap();
@@ -2578,6 +2579,7 @@ fn slotted_boxes_nest_through_reprojected_slots() {
             ShadowRootData {
                 mode: ShadowRootMode::Open,
                 delegates_focus: false,
+                ..ShadowRootData::default()
             },
         )
         .unwrap();

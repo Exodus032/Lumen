@@ -507,6 +507,19 @@ impl ApplicationHandler<UserEvent> for Browser {
         }
     }
 
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        if let winit::event::DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            for window in &mut self.windows {
+                window.raw_mouse_motion(dx, dy);
+            }
+        }
+    }
+
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         let idx = match event {
             UserEvent::Automation(Command::Window(n)) => {

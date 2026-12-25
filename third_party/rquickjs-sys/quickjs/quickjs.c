@@ -14127,6 +14127,8 @@ static int JS_DeleteGlobalVar(JSContext *ctx, JSAtom prop)
 /* return -1, false or true. return false if not configurable or
    invalid object. return -1 in case of exception.
    flags can be 0, JS_PROP_THROW or JS_PROP_THROW_STRICT */
+static int lumen_ask_late_own(JSContext *ctx, JSObject *p, JSAtom prop, bool enumerable);
+
 int JS_DeleteProperty(JSContext *ctx, JSValueConst obj, JSAtom prop, int flags)
 {
     JSValue obj1;
@@ -14137,7 +14139,10 @@ int JS_DeleteProperty(JSContext *ctx, JSValueConst obj, JSAtom prop, int flags)
     if (JS_IsException(obj1))
         return -1;
     p = JS_VALUE_GET_OBJ(obj1);
-    res = delete_property(ctx, p, prop);
+    /* (Else it would be defined, and there, later.) */
+    res = p->has_late_own ? lumen_ask_late_own(ctx, p, prop, false) : 0;
+    if (!res)
+        res = delete_property(ctx, p, prop);
     JS_FreeValue(ctx, obj1);
     if (res != false)
         return res;

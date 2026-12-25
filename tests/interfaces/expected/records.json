@@ -1,0 +1,20 @@
+[
+["all","[[1,1,{\"k\":1,\"v\":[1,\"x\"]}],[2,2,{\"k\":2,\"v\":[0,\"x\"]}],[3,3,{\"k\":3,\"v\":[1,\"x\"]}],[4,4,{\"k\":4,\"v\":[0,\"x\"]}]]"],
+["options","[[4,4,{\"k\":4,\"v\":[0,\"x\"]}],[3,3,{\"k\":3,\"v\":[1,\"x\"]}]]"],
+["one key","[[3,3,{\"k\":3,\"v\":[1,\"x\"]}]]"],
+["index","[[0,2,{\"k\":2,\"v\":[0,\"x\"]}],[0,4,{\"k\":4,\"v\":[0,\"x\"]}],[1,1,{\"k\":1,\"v\":[1,\"x\"]}]]"],
+["index nextunique","[[0,2,{\"k\":2,\"v\":[0,\"x\"]}],[1,1,{\"k\":1,\"v\":[1,\"x\"]}],[\"x\",1,{\"k\":1,\"v\":[1,\"x\"]}]]"],
+["index prev","[[\"x\",4,{\"k\":4,\"v\":[0,\"x\"]}],[\"x\",3,{\"k\":3,\"v\":[1,\"x\"]}],[\"x\",2,{\"k\":2,\"v\":[0,\"x\"]}],[\"x\",1,{\"k\":1,\"v\":[1,\"x\"]}],[1,3,{\"k\":3,\"v\":[1,\"x\"]}],[1,1,{\"k\":1,\"v\":[1,\"x\"]}],[0,4,{\"k\":4,\"v\":[0,\"x\"]}],[0,2,{\"k\":2,\"v\":[0,\"x\"]}]]"],
+["index prevunique","[[\"x\",1,{\"k\":1,\"v\":[1,\"x\"]}],[1,1,{\"k\":1,\"v\":[1,\"x\"]}],[0,2,{\"k\":2,\"v\":[0,\"x\"]}]]"],
+["values backwards","[{\"k\":4,\"v\":[0,\"x\"]},{\"k\":3,\"v\":[1,\"x\"]}]"],
+["keys backwards","[4,3,2,1,3,1,4,2]"],
+["count 0","[1,2,3,4]"],
+["count","[1,2]"],
+["wrong direction","TypeError: Failed to execute 'getAllRecords' on 'IDBObjectStore': Failed to read the 'direction' property from 'IDBGetAllOptions': The provided value 'zz' is not a valid enum value of type IDBCursorDirection."],
+["wrong count","TypeError: Failed to execute 'getAllRecords' on 'IDBObjectStore': Failed to read the 'count' property from 'IDBGetAllOptions': Value is outside the 'unsigned long' value range."],
+["no options","TypeError: Failed to execute 'getAllRecords' on 'IDBObjectStore': The provided value is not of type 'IDBGetAllOptions'."],
+["negative","TypeError: Failed to execute 'getAll' on 'IDBObjectStore': Value is outside the 'unsigned long' value range."],
+["IDBRecord","[[\"key\",\"primaryKey\",\"value\",\"constructor\"],\"[object IDBRecord]\"]"],
+["new IDBRecord","TypeError: Failed to construct 'IDBRecord': Illegal constructor"],
+["table finished","yes"]
+]

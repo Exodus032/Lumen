@@ -286,6 +286,20 @@ impl ElementData {
         }
     }
 
+    /// `<iframe>` or `<frame>`.
+    pub fn is_frame(&self) -> bool {
+        self.is("iframe") || self.is("frame")
+    }
+
+    /// An animation element of SVG.
+    pub fn is_smil(&self) -> bool {
+        self.namespace == Namespace::Svg
+            && matches!(
+                self.name.as_str(),
+                "animate" | "animateTransform" | "animateMotion" | "set"
+            )
+    }
+
     /// The `style` attribute, unless a content security policy refused it.
     pub fn inline_style(&self) -> Option<&str> {
         self.attr("style")
@@ -328,8 +342,9 @@ pub enum NodeData {
 }
 
 /// `ShadowRoot.mode`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ShadowRootMode {
+    #[default]
     Open,
     Closed,
 }
@@ -338,12 +353,20 @@ pub enum ShadowRootMode {
 pub const FRAGMENT: &str = "#document-fragment";
 
 /// Payload of a [`NodeData::ShadowRoot`] node (the `attachShadow` init).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ShadowRootData {
     pub mode: ShadowRootMode,
     /// `delegatesFocus`: focusing the host focuses its first focusable
     /// shadow descendant (script's job).
     pub delegates_focus: bool,
+    /// Clones of the host have a copy of the tree.
+    pub clonable: bool,
+    /// `getHTML({ serializableShadowRoots: true })` writes the tree.
+    pub serializable: bool,
+    /// `slotAssignment: 'manual'`: slots hold what `assign()` gave them.
+    pub manual_slots: bool,
+    /// Made by the parser; `attachShadow()` takes such a root over once.
+    pub declarative: bool,
 }
 
 /// A node with its tree links. Links are private: mutate the tree only via
@@ -575,6 +598,9 @@ pub struct Document {
     controls: HashMap<NodeId, ControlState>,
     /// Host → its shadow root; empty (no allocation) without shadow DOM.
     shadow_roots: HashMap<NodeId, NodeId>,
+    /// What `slot.assign()` gave the slots of trees with manual assignment;
+    /// a node is in one list at most.
+    manual_slots: HashMap<NodeId, Vec<NodeId>>,
     /// `<template>` → its content fragment, and back. The content is a tree
     /// of its own, not connected to the document.
     template_contents: HashMap<NodeId, NodeId>,
@@ -593,6 +619,14 @@ pub struct Document {
     /// A `<base>` element was created here (attached or not): without one,
     /// [`Self::base_url`] needs no search.
     has_base: bool,
+    /// A `<marquee>` was made: see [`Self::has_marquee`].
+    has_marquee: bool,
+    /// The same for [`ElementData::is_smil`] elements.
+    has_smil: bool,
+    /// Values SVG animations give attributes (see [`Self::set_animated`]).
+    animated: HashMap<NodeId, Vec<Attribute>>,
+    /// See [`Self::frames_dragged`].
+    dragged: HashMap<NodeId, crate::frameset::Dragged>,
     /// See [`Self::may_have_name`]; absent: nothing has a name.
     names: Option<Box<NameFilter>>,
 }
@@ -649,6 +683,7 @@ impl Document {
             top_layer: Vec::new(),
             controls: HashMap::new(),
             shadow_roots: HashMap::new(),
+            manual_slots: HashMap::new(),
             template_contents: HashMap::new(),
             template_hosts: HashMap::new(),
             nonces: HashMap::new(),
@@ -658,6 +693,10 @@ impl Document {
             // Distinct ranges, so a version never matches another document's.
             tree_version: NEXT_VERSIONS.fetch_add(1 << 40, Ordering::Relaxed),
             has_base: false,
+            has_marquee: false,
+            has_smil: false,
+            animated: HashMap::new(),
+            dragged: HashMap::new(),
             names: None,
         }
     }
@@ -1102,12 +1141,14 @@ impl Document {
             let root = doc.copy_node(id);
             // (An explicit stack: the depth of a tree is the page's choice.)
             let mut stack = if deep { vec![(id, root)] } else { Vec::new() };
+            stack.extend(doc.copy_shadow(id, root));
             while let Some((id, copy)) = stack.pop() {
                 let mut child = doc.node(id).first_child();
                 while let Some(c) = child {
                     let cc = doc.copy_node(c);
                     doc.append_child(copy, cc);
                     stack.push((c, cc));
+                    stack.extend(doc.copy_shadow(c, cc));
                     child = doc.node(c).next_sibling();
                 }
                 if let Some(content) = doc.existing_template_content(id) {
@@ -1118,6 +1159,14 @@ impl Document {
             }
             root
         })
+    }
+
+    /// The clonable shadow root of `id` and an empty one like it on `copy`.
+    fn copy_shadow(&mut self, id: NodeId, copy: NodeId) -> Option<(NodeId, NodeId)> {
+        let root = self.shadow_root(id)?;
+        let data = *self.shadow_root_data(root)?;
+        let data = data.clonable.then_some(data)?;
+        Some((root, self.attach_shadow(copy, data)?))
     }
 
     /// A copy of `id` alone.
@@ -1150,22 +1199,30 @@ impl Document {
             Root,
             Child(NodeId),
             Content(NodeId),
+            Shadow(NodeId),
         }
         let mut map = Vec::new();
         // (An explicit stack: the depth of a tree is the page's choice.)
         let mut stack = vec![(src_id, Place::Root)];
         while let Some((id, place)) = stack.pop() {
-            let Some(new) = self.copy_foreign_node(src, id) else {
+            let new = if let Place::Shadow(host) = place {
+                let data = src.shadow_root_data(id).copied();
+                data.and_then(|data| self.attach_shadow(host, data))
+            } else {
+                self.copy_foreign_node(src, id)
+            };
+            let Some(new) = new else {
                 continue;
             };
             map.push((id, new));
             match place {
-                Place::Root => {}
+                Place::Root | Place::Shadow(_) => {}
                 Place::Child(parent) => self.append_child(parent, new),
                 Place::Content(template) => self.set_template_content(template, new),
             }
             let content = src.existing_template_content(id);
             stack.extend(content.map(|c| (c, Place::Content(new))));
+            stack.extend(src.shadow_root(id).map(|r| (r, Place::Shadow(new))));
             let start = stack.len();
             stack.extend(src.children(id).map(|c| (c, Place::Child(new))));
             stack[start..].reverse();
@@ -1192,6 +1249,8 @@ impl Document {
     pub fn create_node(&mut self, data: NodeData) -> NodeId {
         if let NodeData::Element(e) = &data {
             self.has_base |= e.is("base");
+            self.has_marquee |= e.is("marquee");
+            self.has_smil |= e.is_smil();
             self.note_names(&e.attrs);
         }
         while let Some(id) = self.free.pop() {
@@ -1204,6 +1263,58 @@ impl Document {
         let id = NodeId::from_index(self.nodes.len());
         self.nodes.push(Node::new(data));
         id
+    }
+
+    /// How far the user dragged the borders of a `<frameset>`.
+    pub fn frames_dragged(&self, frameset: NodeId) -> Option<&crate::frameset::Dragged> {
+        self.dragged.get(&frameset)
+    }
+
+    /// `None`: the frames go back.
+    pub fn drag_frames(&mut self, frameset: NodeId, dragged: Option<crate::frameset::Dragged>) {
+        match dragged {
+            Some(dragged) => self.dragged.insert(frameset, dragged),
+            None => self.dragged.remove(&frameset),
+        };
+    }
+
+    /// Whether there may be SVG animations: script runs them.
+    pub fn has_smil(&self) -> bool {
+        self.has_smil
+    }
+
+    /// Animate attribute `name` of an SVG element to `value` (`None`: no
+    /// more). Only drawing and `animVal` see it; `motion` is the transform
+    /// of an `<animateMotion>`.
+    pub fn set_animated(&mut self, id: NodeId, name: &str, value: Option<String>) {
+        let list = self.animated.entry(id).or_default();
+        list.retain(|a| a.name != name);
+        if let Some(value) = value {
+            list.push(Attribute {
+                name: name.to_owned(),
+                value,
+            });
+        } else if list.is_empty() {
+            self.animated.remove(&id);
+        }
+        let version = self.tree_version;
+        self.record(DomChange::Attribute {
+            element: id,
+            name: name.into(),
+            old: None,
+        });
+        // (The tree itself is as it was.)
+        self.tree_version = version;
+    }
+
+    /// The animated attributes of an element.
+    pub fn animated(&self, id: NodeId) -> &[Attribute] {
+        self.animated.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether there may be a `<marquee>`: script has to move it.
+    pub fn has_marquee(&self) -> bool {
+        self.has_marquee
     }
 
     /// Create an unattached HTML element.
@@ -1429,6 +1540,11 @@ impl Document {
             let start = subtree.len();
             subtree.push(tree);
             subtree.extend(self.descendants(tree));
+            if !self.animated.is_empty() {
+                for n in &subtree[start..] {
+                    self.animated.remove(n);
+                }
+            }
             if !self.shadow_roots.is_empty() {
                 trees.extend(
                     subtree[start..]
@@ -1458,6 +1574,12 @@ impl Document {
             }
             self.controls.remove(&n);
             self.nonces.remove(&n);
+            if !self.manual_slots.is_empty() {
+                self.manual_slots.remove(&n);
+                self.manual_slots
+                    .values_mut()
+                    .for_each(|l| l.retain(|&x| x != n));
+            }
             self.image_densities.remove(&n);
             self.top_layer.retain(|e| e.node != n);
             if let Some(x) = &mut self.xml {
@@ -1865,6 +1987,50 @@ impl Document {
         Some(root)
     }
 
+    /// `attachShadow()` on a host whose root the parser made: script gets
+    /// that root, emptied (`None` when there is no such root).
+    pub fn take_declarative_shadow(&mut self, host: NodeId) -> Option<NodeId> {
+        let root = self.shadow_root(host)?;
+        match &mut self.nodes[root.index()].data {
+            NodeData::ShadowRoot(d) if d.declarative => d.declarative = false,
+            _ => return None,
+        }
+        while let Some(c) = self.node(root).first_child() {
+            self.detach(c);
+        }
+        Some(root)
+    }
+
+    /// `slot.assign(...nodes)`. Returns the slots whose assigned nodes may
+    /// have changed.
+    pub fn assign_nodes(&mut self, slot: NodeId, nodes: Vec<NodeId>) -> Vec<NodeId> {
+        let mut changed = vec![slot];
+        for (&other, list) in &mut self.manual_slots {
+            if other != slot && list.iter().any(|n| nodes.contains(n)) {
+                list.retain(|n| !nodes.contains(n));
+                changed.push(other);
+            }
+        }
+        self.manual_slots.retain(|_, list| !list.is_empty());
+        if nodes.is_empty() {
+            self.manual_slots.remove(&slot);
+        } else {
+            self.manual_slots.insert(slot, nodes);
+        }
+        let hosts: Vec<NodeId> = changed
+            .iter()
+            .filter_map(|&s| self.slot_host(s).map(|(host, _)| host))
+            .collect();
+        for host in hosts {
+            self.record(DomChange::Children { parent: host });
+        }
+        changed
+    }
+
+    fn has_manual_slots(&self, root: NodeId) -> bool {
+        self.shadow_root_data(root).is_some_and(|d| d.manual_slots)
+    }
+
     /// Whether any element has a shadow root (else every flat-tree helper
     /// equals its light-tree counterpart; consumers may skip flat logic).
     pub fn has_shadow_roots(&self) -> bool {
@@ -1962,6 +2128,10 @@ impl Document {
     /// mode not checked); `None` when unassigned or not a host's child.
     pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
         let root = self.shadow_root(self.node(node).parent?)?;
+        if self.has_manual_slots(root) {
+            let slot = self.manual_slots.iter().find(|(_, l)| l.contains(&node))?.0;
+            return (self.containing_shadow_root(*slot) == Some(root)).then_some(*slot);
+        }
         self.find_slot(root, self.slottable_name(node)?)
     }
 
@@ -1971,6 +2141,7 @@ impl Document {
         let empty = AssignedNodes {
             doc: self,
             children: None,
+            manual: None,
             name: "",
         };
         if self.shadow_roots.is_empty() {
@@ -1980,12 +2151,19 @@ impl Document {
             return empty;
         };
         let root = self.shadow_roots[&host];
+        if self.has_manual_slots(root) {
+            return AssignedNodes {
+                manual: self.manual_slots.get(&slot).map(|l| (l.iter(), host)),
+                ..empty
+            };
+        }
         if self.find_slot(root, name) != Some(slot) {
             return empty;
         }
         AssignedNodes {
             doc: self,
             children: Some(self.children(host)),
+            manual: None,
             name,
         }
     }
@@ -2091,6 +2269,8 @@ pub struct AssignedNodes<'a> {
     doc: &'a Document,
     /// The host's children; `None` = nothing assigned.
     children: Option<Children<'a>>,
+    /// Manual assignment: the slot's list, of which the host's children count.
+    manual: Option<(std::slice::Iter<'a, NodeId>, NodeId)>,
     name: &'a str,
 }
 
@@ -2098,6 +2278,9 @@ impl Iterator for AssignedNodes<'_> {
     type Item = NodeId;
     fn next(&mut self) -> Option<NodeId> {
         let (doc, name) = (self.doc, self.name);
+        if let Some((list, host)) = &mut self.manual {
+            return list.copied().find(|&n| doc.node(n).parent() == Some(*host));
+        }
         self.children
             .as_mut()?
             .find(|&c| doc.slottable_name(c) == Some(name))
@@ -2235,9 +2418,32 @@ pub trait HtmlParser: Send + Sync {
     /// per spec).
     fn parse_fragment(&self, doc: &mut Document, context: NodeId, html: &str) -> Vec<NodeId>;
 
+    /// [`Self::parse_fragment`] that also makes the shadow roots the markup
+    /// declares (`setHTMLUnsafe`).
+    fn parse_fragment_with_shadows(
+        &self,
+        doc: &mut Document,
+        context: NodeId,
+        html: &str,
+    ) -> Vec<NodeId> {
+        self.parse_fragment(doc, context, html)
+    }
+
     /// HTML fragment serialization (`innerHTML`/`outerHTML` getters): the
     /// children of `node`, or `node` itself too when `include_node` is true.
     fn serialize(&self, doc: &Document, node: NodeId, include_node: bool) -> String;
+
+    /// `getHTML()`: the children of `node` with the shadow trees in `roots`,
+    /// and with `serializable` those that allow it, as `<template>`s.
+    fn serialize_with_shadows(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        _serializable: bool,
+        _roots: &[NodeId],
+    ) -> String {
+        self.serialize(doc, node, false)
+    }
 }
 
 /// Global-history lookup for `:visited`. Implemented by the shell over its
@@ -2478,10 +2684,7 @@ mod tests {
         assert!(!d.has_shadow_roots());
         assert_eq!(d.flat_children(a).collect::<Vec<_>>(), [b]);
         d.set_change_tracking(true);
-        let open = ShadowRootData {
-            mode: ShadowRootMode::Open,
-            delegates_focus: false,
-        };
+        let open = ShadowRootData::default();
         // Host `a` with light children: `b` (unnamed) and `n` (slot=x).
         let n = d.create_element("i", vec![Attribute::new("slot", "x")]);
         d.append_child(a, n);

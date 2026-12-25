@@ -883,6 +883,7 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::PrintRequest => "PrintRequest",
             EngineEvent::PrintJob(_) => "PrintJob",
             EngineEvent::AudioPlaying(_) => "AudioPlaying",
+            EngineEvent::PointerLock(_) => "PointerLock",
             EngineEvent::Memory(_) => "Memory",
             EngineEvent::PdfViewer => "PdfViewer",
             EngineEvent::EvalResult(_) => "EvalResult",

@@ -1,0 +1,19 @@
+[
+["promises","[\"[object Promise]\",\"[object Promise]\",\"[object Promise]\",\"[object Promise]\"]"],
+["of the window","[\"[object Promise]\",\"[object Promise]\",\"[object Promise]\"]"],
+["to","[{\"interrupted\":false},0,50]"],
+["by","[{\"interrupted\":false},10,60]"],
+["to numbers","[30,0]"],
+["detached","{\"interrupted\":false}"],
+["a number","TypeError: Failed to execute 'scrollTo' on 'Element': The provided value is not of type 'ScrollToOptions'."],
+["wrong behavior","TypeError: Failed to execute 'scrollTo' on 'Element': Failed to read the 'behavior' property from 'ScrollOptions': The provided value 'zz' is not a valid enum value of type ScrollBehavior."],
+["wrong block","TypeError: Failed to execute 'scrollIntoView' on 'Element': Failed to read the 'block' property from 'ScrollIntoViewOptions': The provided value 'zz' is not a valid enum value of type ScrollLogicalPosition."],
+["wrong receiver","TypeError: Failed to execute 'scrollTo' on 'Element': Illegal invocation"],
+["smooth","[0,true,{\"interrupted\":false},300]"],
+["interrupted","[{\"interrupted\":true},5]"],
+["replaced","[{\"interrupted\":true},{\"interrupted\":false},200]"],
+["by style","[0,200]"],
+["into view","[0,920]"],
+["instant wins","7"],
+["table finished","yes"]
+]

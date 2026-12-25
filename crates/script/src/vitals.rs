@@ -18,6 +18,7 @@ fn kind(vital: &Vital) -> u8 {
         Vital::LargestPaint { .. } => 1,
         Vital::LayoutShift { .. } => 2,
         Vital::LongTask { .. } => 4,
+        Vital::ElementPaint { .. } => 8,
     }
 }
 
@@ -41,6 +42,9 @@ pub(crate) fn want(sh: &Shared, kinds: u8) {
     sh.vitals_wanted.set(sh.vitals_wanted.get() | kinds);
     if kinds & 2 != 0 {
         sh.host.borrow_mut().observe_layout_shifts();
+    }
+    if kinds & 8 != 0 {
+        sh.host.borrow_mut().observe_element_paints();
     }
 }
 
@@ -85,6 +89,24 @@ pub(crate) fn rows<'js>(ctx: &Ctx<'js>, sh: &Shared, after: f64) -> Result<Array
                     list.set(k, item)?;
                 }
                 row.set(5, list)?;
+            }
+            Vital::ElementPaint {
+                element,
+                identifier,
+                id,
+                rect,
+                natural,
+            } => {
+                row.set(3, element.index() as u32)?;
+                row.set(4, identifier.as_str())?;
+                row.set(5, id.as_str())?;
+                for (k, v) in [rect.x, rect.y, rect.width, rect.height].into_iter().enumerate() {
+                    row.set(6 + k, v)?;
+                }
+                if let Some((width, height)) = natural {
+                    row.set(10, *width)?;
+                    row.set(11, *height)?;
+                }
             }
             Vital::LongTask { start, duration } => {
                 row.set(3, sh.since_origin(*start))?;
