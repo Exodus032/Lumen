@@ -2,12 +2,14 @@
 //! ask for, the glyphs of a line in both directions, and `measureText()`.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use lumen_common::canvas::TextPlace;
 use lumen_common::style::{Direction, FontFamily, FontStyle, FontWeight};
 use lumen_common::text::{
-    FontCaps, FontDescriptor, FontMetrics, FontScope, FontScript, FontSettings, GlyphKey,
+    FontCaps, FontDescriptor, FontKey, FontMetrics, FontScope, FontScript, FontSettings, GlyphKey,
     ShapedGlyph, TextSystem,
 };
 use unicode_bidi::{BidiInfo, Level};
@@ -22,7 +24,7 @@ pub struct FontSpec {
     pub size: f32,
     pub weight: FontWeight,
     pub style: FontStyle,
-    pub families: Vec<FontFamily>,
+    pub families: Arc<[FontFamily]>,
     settings: Option<Arc<FontSettings>>,
     script: FontScript,
     letter: f32,
@@ -33,6 +35,24 @@ pub struct FontSpec {
 }
 
 impl FontSpec {
+    /// [`Self::parse`], but for the font asked for last: pages measure and
+    /// draw many words with one.
+    pub(super) fn of(input: &str) -> Option<Rc<FontSpec>> {
+        thread_local! {
+            static LAST: RefCell<Option<(String, Rc<FontSpec>)>> = const { RefCell::new(None) };
+        }
+        LAST.with_borrow_mut(|last| {
+            if let Some((font, spec)) = last
+                && font == input
+            {
+                return Some(spec.clone());
+            }
+            let spec = Rc::new(FontSpec::parse(input)?);
+            *last = Some((input.to_owned(), spec.clone()));
+            Some(spec)
+        })
+    }
+
     pub fn parse(input: &str) -> Option<FontSpec> {
         let mut lines = input.split('\n');
         let mut rest = lines.next()?.trim_start();
@@ -58,7 +78,7 @@ impl FontSpec {
             size,
             weight,
             style,
-            families,
+            families: families.into(),
             settings: None,
             script: FontScript::default(),
             letter: 0.0,
@@ -126,7 +146,7 @@ impl FontSpec {
 
     pub fn descriptor(&self) -> FontDescriptor {
         FontDescriptor {
-            families: self.families.clone().into(),
+            families: self.families.clone(),
             size: self.size,
             weight: self.weight,
             style: self.style,
@@ -148,15 +168,16 @@ impl FontSpec {
         let mut line = Line {
             glyphs: Vec::new(),
             width: 0.0,
-            metrics: system.font_metrics(&font),
+            metrics: FontMetrics::default(),
             size: self.size,
             em_ascent: system.em_ascent(&font),
         };
         // (No character before Hebrew goes to the left.)
         if !rtl && content.chars().all(|c| c < '\u{590}') {
-            self.add(&content, false, &font, system, &mut line);
+            line.metrics = self.add(&content, false, &font, system, &mut line);
             return line;
         }
+        line.metrics = system.font_metrics(&font);
         let base = if rtl { Level::rtl() } else { Level::ltr() };
         let bidi = BidiInfo::new(&content, Some(base));
         for paragraph in &bidi.paragraphs {
@@ -169,7 +190,7 @@ impl FontSpec {
         line
     }
 
-    /// Adds a run of one direction to `line`.
+    /// Adds a run of one direction to `line`; the font's metrics.
     fn add(
         &self,
         text: &str,
@@ -177,38 +198,21 @@ impl FontSpec {
         font: &FontDescriptor,
         system: &dyn TextSystem,
         line: &mut Line,
-    ) {
+    ) -> FontMetrics {
         let direction = if rtl { Direction::Rtl } else { Direction::Ltr };
         let from = line.glyphs.len();
-        let mut shape = |start: usize, part: &str| {
-            let shaped = system.shape_with_direction(part, font, direction);
-            line.width += shaped.width;
-            line.glyphs
-                .extend(shaped.glyphs.iter().map(|g| ShapedGlyph {
-                    cluster: g.cluster + start as u32,
-                    ..*g
-                }));
+        let shaped = match self.whole {
+            true => system.shape_with_direction(text, font, direction),
+            false => system.shape_words(text, font, direction),
         };
-        if self.whole || !text.contains(' ') {
-            shape(0, text);
-        } else {
-            let mut words: Vec<(usize, &str)> = Vec::new();
-            let mut start = 0;
-            for word in text.split_inclusive(' ') {
-                let bare = word.strip_suffix(' ').unwrap_or(word);
-                words.extend([(start, bare), (start + bare.len(), &word[bare.len()..])]);
-                start += word.len();
-            }
-            words.retain(|(_, word)| !word.is_empty());
-            if rtl {
-                words.reverse();
-            }
-            for (start, word) in words {
-                shape(start, word);
-            }
+        let metrics = shaped.metrics;
+        line.width += shaped.width;
+        match from {
+            0 => line.glyphs = shaped.glyphs,
+            _ => line.glyphs.extend(shaped.glyphs),
         }
         if self.letter == 0.0 && self.word == 0.0 {
-            return;
+            return metrics;
         }
         // Space goes after each character: after the last glyph of its
         // cluster, or before the first in text to the left.
@@ -233,6 +237,7 @@ impl FontSpec {
             }
             line.width += space;
         }
+        metrics
     }
 }
 
@@ -321,8 +326,19 @@ impl Line {
     fn ink(&self, system: &dyn TextSystem) -> [f32; 4] {
         let mut ink: Option<[f32; 4]> = None;
         let mut pen = 0.0;
+        // Letters come again: their boxes, up to so many.
+        let mut seen: [Option<(FontKey, u16, Option<[f32; 4]>)>; 24] = [None; 24];
         for g in &self.glyphs {
-            if let Some([l, r, a, d]) = glyph_box(g, self.size, system) {
+            let slot = &mut seen[usize::from(g.glyph_id) % 24];
+            let bounds = match slot {
+                Some((font, id, bounds)) if (*font, *id) == (g.font, g.glyph_id) => *bounds,
+                _ => {
+                    let bounds = glyph_box(g, self.size, system);
+                    *slot = Some((g.font, g.glyph_id, bounds));
+                    bounds
+                }
+            };
+            if let Some([l, r, a, d]) = bounds {
                 let x = pen + g.x_offset;
                 let b = [x + l, x + r, a - g.y_offset, d + g.y_offset];
                 ink = Some(ink.map_or(b, |i| {
@@ -373,7 +389,7 @@ pub(super) fn measure(
     place: TextPlace,
     system: &dyn TextSystem,
 ) -> [f32; 12] {
-    let Some(spec) = FontSpec::parse(font) else {
+    let Some(spec) = FontSpec::of(font) else {
         return [0.0; 12];
     };
     let line = spec.line(content, place.rtl, system);

@@ -41,6 +41,8 @@ pub(crate) struct ShapeEntry {
     settings: Option<Arc<FontSettings>>,
     spaced: bool,
     direction: Direction,
+    /// Shaped word by word.
+    pub(crate) words: bool,
     width: f32,
     metrics: FontMetrics,
     glyphs: Box<[PackedGlyph]>,
@@ -102,6 +104,7 @@ impl ShapeEntry {
             settings: font.settings.clone(),
             spaced: font.spaced,
             direction,
+            words: false,
             width: shaped.width,
             metrics: shaped.metrics,
             glyphs,

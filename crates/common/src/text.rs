@@ -221,6 +221,10 @@ impl TextSystem for ScopedText<'_> {
             .shape_with_direction(text, &self.scoped(font), direction)
     }
 
+    fn shape_words(&self, text: &str, font: &FontDescriptor, direction: Direction) -> ShapedText {
+        self.system.shape_words(text, &self.scoped(font), direction)
+    }
+
     fn rasterize_glyph(&self, key: &GlyphKey) -> Option<Arc<GlyphImage>> {
         self.system.rasterize_glyph(key)
     }
@@ -374,6 +378,43 @@ pub struct ControlCharWidths {
     pub max: f32,
 }
 
+/// [`TextSystem::shape_words`] out of what `shape` makes of the words and the
+/// spaces between them.
+pub fn join_words(
+    text: &str,
+    direction: Direction,
+    shape: impl Fn(&str) -> ShapedText,
+) -> ShapedText {
+    let mut words: Vec<(usize, &str)> = Vec::new();
+    let mut start = 0;
+    for word in text.split_inclusive(' ') {
+        let bare = word.strip_suffix(' ').unwrap_or(word);
+        words.extend([(start, bare), (start + bare.len(), &word[bare.len()..])]);
+        start += word.len();
+    }
+    words.retain(|(_, word)| !word.is_empty());
+    if direction == Direction::Rtl {
+        words.reverse();
+    }
+    let mut line: Option<ShapedText> = None;
+    for (start, word) in words {
+        let mut shaped = shape(word);
+        for glyph in &mut shaped.glyphs {
+            glyph.cluster += start as u32;
+        }
+        match &mut line {
+            None => line = Some(shaped),
+            Some(line) => {
+                line.width += shaped.width;
+                line.glyphs.append(&mut shaped.glyphs);
+            }
+        }
+    }
+    let mut line = line.unwrap_or_else(|| shape(""));
+    line.breaks.clear();
+    line
+}
+
 /// Text contract. Implemented by `lumen-text`; `fakes::FixedWidthText` for tests.
 ///
 /// Implementations cache aggressively but **bounded** (PLAN.md: glyph cache
@@ -412,6 +453,15 @@ pub trait TextSystem: Send + Sync {
         font: &FontDescriptor,
         direction: Direction,
     ) -> ShapedText;
+
+    /// The line [`Self::shape_with_direction`] would make of `text` if words
+    /// and spaces did not know of each other (a font may kern or join them).
+    /// It names no break opportunities.
+    fn shape_words(&self, text: &str, font: &FontDescriptor, direction: Direction) -> ShapedText {
+        join_words(text, direction, |word| {
+            self.shape_with_direction(word, font, direction)
+        })
+    }
 
     /// [`Self::shape_with_direction`] for left-to-right text (UI strings,
     /// LTR runs).
