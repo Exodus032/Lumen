@@ -28,6 +28,8 @@ winit.workspace = true
 softbuffer.workspace = true
 # Test automation `capture`: write the softbuffer framebuffer as PNG.
 png.workspace = true
+# `about:credits`: the packed licence list.
+flate2.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

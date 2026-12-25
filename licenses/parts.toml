@@ -1,0 +1,189 @@
+# What the crates' own files do not say. Read by generate.py.
+
+# Licences that need a decision, and the parts they were accepted for. All of
+# these are MPL-2.0: Lumen may ship them in a program under other terms as long
+# as it says where their source is (their page does) and publishes changes to
+# their files (there are none; the suffix list is only written in another form).
+[accept]
+cssparser = ["MPL-2.0"]
+cssparser-macros = ["MPL-2.0"]
+dtoa-short = ["MPL-2.0"]
+
+# --- crates that ship no licence file, with their repository's text -----------
+[crate.alloc-stdlib]
+texts = ["alloc-stdlib.txt"]
+[crate.atomig-macro]
+texts = ["atomig-macro.txt"]
+[crate.rquickjs-core]
+texts = ["rquickjs.txt"]
+note = "Changed for Lumen, see third_party/rquickjs-core/README-patch.md in its source."
+[crate.rquickjs-macro]
+texts = ["rquickjs.txt"]
+[crate.wasmi]
+texts = ["wasmi.txt"]
+[crate.wasmi_collections]
+texts = ["wasmi.txt"]
+[crate.wasmi_core]
+texts = ["wasmi.txt"]
+[crate.wasmi_ir]
+texts = ["wasmi.txt"]
+[crate.wasmparser]
+texts = ["wasmparser.txt"]
+[crate.wuff]
+texts = ["wuff.txt"]
+
+[crate.cssparser]
+note = "Used unchanged; its source is at https://crates.io/crates/cssparser."
+[crate.cssparser-macros]
+note = "Used unchanged; its source is at https://crates.io/crates/cssparser-macros."
+[crate.dtoa-short]
+note = "Used unchanged; its source is at https://crates.io/crates/dtoa-short."
+
+# --- vendored crates that Lumen changed -----------------------------------------
+[crate.taffy]
+texts = ["taffy.txt"]
+note = "Changed for Lumen, see third_party/taffy/README-patch.md in its source."
+[crate.html5ever]
+note = "Changed for Lumen, see third_party/html5ever/README-patch.md in its source."
+[crate.rav1d]
+note = "Changed for Lumen, see third_party/rav1d/README-patch.md in its source."
+[crate.rustls]
+note = "Changed for Lumen, see third_party/rustls/README-patch.md in its source."
+[crate.ruzstd]
+note = "Changed for Lumen, see third_party/ruzstd/README-patch.md in its source."
+# (Its other texts belong to the parts below; the WASI library is not built.)
+[crate.rquickjs-sys]
+texts = ["rquickjs.txt"]
+skip = ["quickjs/LICENSE", "quickjs/core-math/LICENSE", "vendor/wasi-libc/NOTICE.md"]
+files_only = true
+note = "Changed for Lumen, see third_party/rquickjs-sys/README-patch.md in its source."
+
+# --- parts that are no crates ----------------------------------------------------
+# `files` must exist (a part that left the tree must leave this list),
+# `notices` are files whose copyright lines are taken.
+[[part]]
+name = "QuickJS-NG"
+version = "0.18.0"
+license = "MIT"
+url = "https://github.com/quickjs-ng/quickjs"
+files = ["third_party/rquickjs-sys/quickjs/quickjs.c"]
+standard = ["MIT"]
+notices = ["third_party/rquickjs-sys/quickjs/LICENSE", "third_party/rquickjs-sys/quickjs/quickjs-c-atomics.h"]
+note = "Changed for Lumen, see third_party/rquickjs-sys/README-patch.md in its source."
+
+[[part]]
+name = "CORE-MATH"
+license = "MIT"
+url = "https://core-math.gitlabpages.inria.fr/"
+standard = ["MIT"]
+notices = ["third_party/rquickjs-sys/quickjs/core-math/*/*.c"]
+
+[[part]]
+name = "V8 (date parser, number conversion and mathematical functions)"
+license = "BSD-3-Clause"
+url = "https://v8.dev/"
+files = ["third_party/rquickjs-sys/quickjs/v8-date.h", "third_party/rquickjs-sys/quickjs/v8-math.c"]
+texts = ["v8.txt"]
+notices = ["third_party/rquickjs-sys/quickjs/v8-date.h", "third_party/rquickjs-sys/quickjs/v8-math.c"]
+note = "Ported to C."
+
+[[part]]
+name = "fdlibm"
+license = "LicenseRef-fdlibm"
+accept = ["LicenseRef-fdlibm"]
+url = "https://www.netlib.org/fdlibm/"
+files = ["third_party/rquickjs-sys/quickjs/v8-math.c"]
+texts = ["fdlibm.txt"]
+note = "The mathematical functions V8 took from it. Its licence is a permissive one without a name."
+
+[[part]]
+name = "LLVM libc (atan2)"
+license = "Apache-2.0 WITH LLVM-exception"
+url = "https://libc.llvm.org/"
+files = ["third_party/rquickjs-sys/quickjs/llvm-atan2.c"]
+standard = ["Apache-2.0"]
+texts = ["llvm-exception.txt"]
+copyright = ["Part of the LLVM Project, by its contributors"]
+note = "Rewritten in C."
+
+[[part]]
+name = "Unicode Character Database"
+license = "Unicode-3.0"
+url = "https://www.unicode.org/ucd/"
+files = ["third_party/rquickjs-sys/quickjs/libunicode-table.h"]
+standard = ["Unicode-3.0"]
+notices = ["third_party/rquickjs-sys/quickjs/libunicode-table.h"]
+
+[[part]]
+name = "x86inc.asm"
+license = "ISC"
+url = "https://www.videolan.org/developers/x264.html"
+standard = ["ISC"]
+notices = ["third_party/rav1d/src/ext/x86/x86inc.asm"]
+
+[[part]]
+name = "Public Suffix List"
+version = "2026-12-21"
+license = "MPL-2.0"
+accept = ["MPL-2.0"]
+url = "https://publicsuffix.org/"
+files = ["crates/common/src/public_suffixes.txt"]
+standard = ["MPL-2.0"]
+copyright = ["By the Mozilla Foundation and the contributors to the list"]
+note = "In another form, made by crates/common/examples/public_suffixes.rs in Lumen's source. The list itself is at https://publicsuffix.org/list/public_suffix_list.dat."
+
+[[part]]
+name = "Adobe Glyph List"
+license = "BSD-3-Clause"
+url = "https://github.com/adobe-type-tools/agl-aglfn"
+texts = ["adobe-resources.txt"]
+notices = ["crates/page/src/pdf/text/glyphlist.txt"]
+copyright = ["Copyright 2002-2019 Adobe (http://www.adobe.com/)."]
+
+[[part]]
+name = "Adobe CMap and mapping resources"
+license = "BSD-3-Clause"
+url = "https://github.com/adobe-type-tools/cmap-resources"
+files = ["crates/page/src/pdf/text/cid.bin"]
+texts = ["adobe-resources.txt"]
+note = "Packed into one table, from cmap-resources and mapping-resources-pdf."
+
+[[part]]
+name = "Material icons (calendar and clock)"
+license = "Apache-2.0"
+url = "https://github.com/google/material-design-icons"
+files = ["crates/paint/src/raster.rs"]
+standard = ["Apache-2.0"]
+copyright = ["By Google and the contributors to Material Design icons"]
+
+[[part]]
+name = "Rust standard library"
+license = "MIT OR Apache-2.0"
+url = "https://www.rust-lang.org/"
+standard = ["MIT", "Apache-2.0", "Unicode-3.0", "Zlib"]
+texts = ["llvm-exception.txt"]
+copyright = [
+    "Copyright (c) The Rust Project Developers (see https://thanks.rust-lang.org)",
+    "Copyright (c) 2014 Alex Crichton (backtrace)",
+    "Copyright (c) 2019 The Crossbeam Project Developers (channels)",
+    "Copyright © 1991-2024 Unicode, Inc. (character tables)",
+    "Part of the LLVM Project, by its contributors (compiler_builtins)",
+]
+note = "With the crates it is made of: cfg-if, compiler_builtins, foldhash, gimli, hashbrown, rustc-demangle and windows-targets."
+
+[[part]]
+name = "MinGW-w64 runtime"
+license = "ZPL-2.1"
+accept = ["ZPL-2.1"]
+url = "https://www.mingw-w64.org/"
+texts = ["mingw-w64-runtime.txt", "winpthreads.txt"]
+note = "The start-up code and C library parts of the Windows GNU build. Its licence is a permissive one."
+
+[[part]]
+name = "GCC runtime library (libgcc)"
+license = "GPL-3.0-or-later WITH GCC-exception-3.1"
+accept = ["GPL-3.0-or-later WITH GCC-exception-3.1"]
+url = "https://gcc.gnu.org/"
+texts = ["gcc-runtime-exception.txt"]
+copyright = ["Copyright (C) 1989-2026 Free Software Foundation, Inc."]
+note = "Of the Windows GNU build. The exception allows programs compiled with GCC to contain it under terms of their choice."

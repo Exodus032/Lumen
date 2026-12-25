@@ -20,6 +20,8 @@
 //! - `bubble`   — constraint-validation bubble timeout.
 //! - `autofill` — autocomplete entries, saved passwords (DPAPI), the
 //!   suggestion list and "Save password?" bubble models.
+//! - `address_bubble` — the "Save address?" bubble's model and layout.
+//! - `credits`  — `about:credits`: the free software in Lumen and its licences.
 //! - `clipboard` — system clipboard (copy, paste on a helper thread).
 //! - `tabs`     — tab model + engine lifecycle (window-free, testable).
 //! - `chrome`   — chrome geometry, hit testing, display lists (incl. dialogs,
@@ -31,12 +33,14 @@
 //! - `frame`    — frameless window: caption buttons, hit regions (phase 4).
 //! - `theme`    — chrome themes and palettes (phase 4).
 //! - `settings` — user settings and `settings.tsv` (phase 4).
+//! - `menus`    — what the toolbar, tab, omnibox and site menus offer.
 //! - `newtab`   — the themed `about:newtab` page (phase 4).
 //! - `sys`      — the shell's only `unsafe` code: Win32 calls (phase 4).
 
 // `unsafe` is denied everywhere except the `sys` module (PLAN.md §10.2).
 #![deny(unsafe_code)]
 
+mod address_bubble;
 pub mod addresses;
 mod app;
 pub mod autofill;
@@ -46,6 +50,7 @@ mod caret;
 mod chrome;
 mod clipboard;
 mod context_menu;
+mod credits;
 mod dialog;
 mod discard;
 mod downloads;
@@ -58,6 +63,7 @@ pub mod internal;
 pub mod isolate;
 mod keys;
 mod listing;
+mod menus;
 mod newtab;
 mod omnibox;
 pub mod permissions;

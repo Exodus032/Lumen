@@ -4,3 +4,4 @@
 *.bin binary
 *.obu binary
 *.avif binary
+*.z binary

@@ -253,7 +253,7 @@ fn bookmarks_page_offers_settings_when_empty() {
     let pages = Pages::new(Arc::new(lumen_net::NetFetcher::new()), Bookmarks::default());
     let html = fetch_body(&pages, "bookmarks");
     assert!(html.contains("No bookmarks yet"), "{html}");
-    assert!(html.contains("href=\"about:settings\""), "{html}");
+    assert!(html.contains("href=\"about:settings#import\""), "{html}");
 }
 
 #[test]

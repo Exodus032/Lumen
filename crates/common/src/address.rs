@@ -72,6 +72,43 @@ impl Address {
         }
     }
 
+    /// Set `field` to `value` in place of what [`Address::get`] has for it
+    /// (with an empty value: nothing).
+    pub fn replace(&mut self, field: AddressField, value: &str) {
+        use AddressField as F;
+        if self.get(field).unwrap_or_default() == value {
+            return;
+        }
+        if matches!(field, F::Line1 | F::Line2) {
+            self.split_street();
+        }
+        // The wholes and parts the value would otherwise contradict.
+        let gone: &[F] = match field {
+            F::FullName => &[F::GivenName, F::FamilyName],
+            F::GivenName | F::FamilyName => &[F::FullName],
+            F::Street => &[F::Line1, F::Line2],
+            _ => &[],
+        };
+        self.0.retain(|(f, _)| *f != field && !gone.contains(f));
+        self.add(field, value.to_owned());
+    }
+
+    /// Hold the street as its lines.
+    pub fn split_street(&mut self) {
+        let lines = [AddressField::Line1, AddressField::Line2].map(|f| (f, self.get(f)));
+        if self.stored(AddressField::Street).is_some() {
+            self.0.retain(|(f, _)| {
+                !matches!(
+                    f,
+                    AddressField::Street | AddressField::Line1 | AddressField::Line2
+                )
+            });
+            for (field, value) in lines {
+                self.add(field, value.unwrap_or_default());
+            }
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }
@@ -165,5 +202,14 @@ mod tests {
             Some("Ada Lovelace")
         );
         assert_eq!(b.get(AddressField::Street).as_deref(), Some("12 Dock St"));
+
+        a.replace(AddressField::Line2, "");
+        a.replace(AddressField::GivenName, "Ada");
+        assert_eq!(a.get(AddressField::Street).as_deref(), Some("12 Dock St"));
+        assert_eq!(a.get(AddressField::FullName).as_deref(), Some("Ada"));
+        b.replace(AddressField::FullName, "Ada Lovelace");
+        assert_eq!(b.len(), 3, "the same name keeps its parts");
+        b.replace(AddressField::FullName, "Ada Maria King");
+        assert_eq!(b.get(AddressField::FamilyName).as_deref(), Some("King"));
     }
 }
