@@ -224,7 +224,10 @@ impl Engine {
     /// Decode the pictures near the viewport, let go of the pixels of the
     /// others.
     pub(crate) fn review_pictures(&mut self, now: Instant) {
-        let Some(state) = self.state() else { return };
+        let Some(state) = self.state() else {
+            self.pictures.due = None;
+            return;
+        };
         let mut st = state.borrow_mut();
         let used = std::mem::take(&mut st.pictures_used);
         let seen = &mut self.pictures;

@@ -251,6 +251,9 @@ impl AnimationFrame {
     }
 }
 
+/// The file of an animation and what decodes it.
+type AnimationFile = (Box<[u8]>, Arc<dyn ImageDecoder>);
+
 /// Playback state of an animated raster image: the frames, their delays,
 /// disposal and loop count. Frames are composited lazily into one canvas
 /// (kept between frames), so memory stays bounded by the frame storage plus
@@ -266,7 +269,7 @@ pub struct AnimatedImage {
     /// Bytes of `frames` when they are there.
     frame_bytes: usize,
     /// The file the frames are from.
-    source: OnceLock<(Box<[u8]>, Arc<dyn ImageDecoder>)>,
+    source: OnceLock<AnimationFile>,
     /// Times to play through; 0 = forever.
     plays: u32,
     /// Start time of each frame within one play, in milliseconds.
