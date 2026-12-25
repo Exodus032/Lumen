@@ -159,7 +159,8 @@ fn bytes(
             if fields.is_empty() {
                 number(rng, data, at..at + 4);
             } else {
-                number(rng, data, rng.pick(&fields).clone());
+                let field = rng.pick(&fields).clone();
+                number(rng, data, field);
             }
         }
         10 => data.truncate(rng.below(len + 1)),

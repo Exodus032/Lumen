@@ -1076,13 +1076,59 @@ pub(crate) mod tests {
     use super::*;
     use crate::cert::DEFAULT_LIFETIME;
 
+    /// For `crate::damaged`: the datagrams of a handshake and some data.
+    pub(crate) fn datagrams() -> Vec<Vec<u8>> {
+        let now = Instant::now();
+        let (mut a, mut b) = pair(now);
+        let mut out = Vec::new();
+        loop {
+            let before = out.len();
+            while let Some(d) = a.poll_out() {
+                b.handle(&d, now);
+                out.push(d);
+            }
+            while let Some(d) = b.poll_out() {
+                a.handle(&d, now);
+                out.push(d);
+            }
+            if out.len() == before {
+                break;
+            }
+        }
+        a.send(b"ping");
+        out.extend(a.poll_out());
+        out
+    }
+
+    /// Both sides at the start get a datagram; then the server, once it has
+    /// answered a good first one.
+    pub(crate) fn read(datagram: &[u8]) {
+        let now = Instant::now();
+        let (mut a, mut b) = pair(now);
+        while let Some(d) = a.poll_out() {
+            b.handle(&d, now);
+        }
+        a.handle(datagram, now);
+        b.handle(datagram, now);
+        let (_, mut fresh) = pair(now);
+        for _ in 0..2 {
+            fresh.handle(datagram, now);
+        }
+        for side in [&mut a, &mut b, &mut fresh] {
+            while side.poll_out().is_some() || side.poll_event().is_some() {}
+        }
+    }
+
     fn finger(c: &Certificate) -> Vec<Fingerprint> {
         vec![Fingerprint::parse(&format!("sha-256 {}", c.fingerprint())).unwrap()]
     }
 
     fn pair(now: Instant) -> (Dtls, Dtls) {
-        let a = Arc::new(Certificate::generate(DEFAULT_LIFETIME));
-        let b = Arc::new(Certificate::generate(DEFAULT_LIFETIME));
+        static KEYS: std::sync::LazyLock<[Arc<Certificate>; 2]> =
+            std::sync::LazyLock::new(|| {
+                [(); 2].map(|()| Arc::new(Certificate::generate(DEFAULT_LIFETIME)))
+            });
+        let [a, b] = KEYS.clone();
         let (fa, fb) = (finger(&a), finger(&b));
         (
             Dtls::new(Role::Client, a, fb, &[7, 1], now),
