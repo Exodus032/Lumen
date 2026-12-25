@@ -19,7 +19,7 @@ use crate::state::DocState;
 pub(crate) fn document_memory(st: &DocState) -> TabMemory {
     let mut images: HashSet<*const u8> = HashSet::new();
     let mut image_bytes = 0u64;
-    for image in st.images.values().chain(st.css_images.values()) {
+    for image in st.pictures() {
         if images.insert(Arc::as_ptr(image).cast()) {
             image_bytes += image.byte_size() as u64;
         }

@@ -87,6 +87,7 @@ pub mod security;
 pub mod sha2;
 pub mod shape;
 pub mod site;
+pub mod stored;
 pub mod style;
 pub mod text;
 pub mod text_rects;

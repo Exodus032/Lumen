@@ -286,6 +286,9 @@ impl App {
                     self.script.as_deref(),
                     &mut self.downloads.borrow_mut(),
                 );
+                if what.history {
+                    self.sweep_icons();
+                }
                 if what.cookies {
                     self.sessions_cleared = true;
                 }

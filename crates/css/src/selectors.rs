@@ -1110,9 +1110,7 @@ enum Res {
 }
 
 fn is_link(el: &ElementData) -> bool {
-    el.namespace == Namespace::Html
-        && matches!(el.name.as_str(), "a" | "area")
-        && el.has_attr("href")
+    el.link_href().is_some()
 }
 
 impl<'a> MatchCtx<'a> {

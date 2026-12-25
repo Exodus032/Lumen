@@ -2,12 +2,12 @@
 //! damaged.
 
 use lumen_common::Url;
-use lumen_common::dom::{Document, NodeId};
+use lumen_common::dom::{Document, NodeId, xml_parse};
 use lumen_damage::{Check, Meter};
 
 use crate::importmap::ImportMap;
 use crate::worker::WORKER_STACK_SIZE;
-use crate::{base64, cache_store, codec, idb_store, storage, xml, xpath};
+use crate::{base64, cache_store, codec, idb_store, storage, xpath};
 
 #[global_allocator]
 static METER: Meter = Meter;
@@ -20,7 +20,7 @@ const XML: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE r [<!EN
 
 fn document(text: &str) -> Document {
     let mut doc = Document::new(Url::parse("https://a.example/").expect("a URL"));
-    xml::parse_document(&mut doc, NodeId::ROOT, text, &|name| {
+    xml_parse::parse_document(&mut doc, NodeId::ROOT, text, &|name| {
         (name == "nbsp").then(|| "\u{a0}".to_owned())
     });
     doc
@@ -76,7 +76,7 @@ lumen_damage::checks! {
         .run_text(|text| {
             let mut doc = document(text);
             let root = doc.children(NodeId::ROOT).next().unwrap_or(NodeId::ROOT);
-            xml::parse_fragment(&mut doc, root, text, &|_| None);
+            xml_parse::parse_fragment(&mut doc, root, text, &|_| None);
         });
     xpath => Check::texts(&[
             "//p:e[@a='x' or position() < last()]/ancestor-or-self::*[2] | id('k')/..",

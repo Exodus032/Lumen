@@ -12,6 +12,7 @@ use lumen_common::Url;
 use lumen_import::Bookmark;
 
 use crate::history::HistoryEntry;
+use crate::icons::IconSheet;
 use crate::internal::{esc, pct_encode};
 
 pub const HISTORY_URL: &str = "about:history";
@@ -115,7 +116,7 @@ fn search_page(page: &str, q: &str) -> Url {
 
 /// The body of `about:bookmarks?q=…`: by folder, each with a form to change
 /// it and a link to remove it.
-pub fn bookmarks_body(items: &[Bookmark], q: &str) -> String {
+pub fn bookmarks_body(items: &[Bookmark], q: &str, icons: &mut IconSheet<'_>) -> String {
     let page = crate::internal::BOOKMARKS_URL;
     let mut html = String::from("<h1>Bookmarks</h1>");
     if items.is_empty() {
@@ -161,7 +162,7 @@ pub fn bookmarks_body(items: &[Bookmark], q: &str) -> String {
         let host = host.as_ref().and_then(Url::host_str).unwrap_or_default();
         let _ = write!(
             html,
-            "<details class=\"mark\"><summary><a href=\"{0}\">{1}</a> \
+            "<details class=\"mark\"><summary><span class=\"{6}\"></span><a href=\"{0}\">{1}</a> \
              <span class=\"muted small\">{2}</span><span class=\"kind muted small\">Edit</span></summary>\
              <form action=\"{page}\" method=\"get\" class=\"about\">\
              <input type=\"hidden\" name=\"edit\" value=\"{0}\">\
@@ -178,6 +179,7 @@ pub fn bookmarks_body(items: &[Bookmark], q: &str) -> String {
             esc(q),
             pct_encode(&b.url),
             pct_encode(q),
+            icons.class(&b.url),
         );
     }
     html.push_str(if folder.is_some() {
@@ -185,6 +187,7 @@ pub fn bookmarks_body(items: &[Bookmark], q: &str) -> String {
     } else {
         "<p class=\"muted\">No matching bookmarks</p>"
     });
+    html.push_str(&icons.style());
     html
 }
 
@@ -276,7 +279,13 @@ pub fn time_label(secs: u64, offset: i64) -> String {
 
 /// The body of `about:history?q=…` for `entries` (oldest first) at Unix
 /// time `now` in a zone `offset` seconds east of UTC.
-pub fn history_body(entries: &[HistoryEntry], q: &str, now: u64, offset: i64) -> String {
+pub fn history_body(
+    entries: &[HistoryEntry],
+    q: &str,
+    now: u64,
+    offset: i64,
+    icons: &mut IconSheet<'_>,
+) -> String {
     let mut html = String::from("<h1>History</h1>");
     let _ = write!(
         html,
@@ -319,10 +328,12 @@ pub fn history_body(entries: &[HistoryEntry], q: &str, now: u64, offset: i64) ->
         let _ = write!(
             html,
             "<tr><td class=\"time muted\">{}</td>\
-             <td><a href=\"{}\">{}</a> <span class=\"muted small\">{}</span></td>\
+             <td><span class=\"{}\"></span><a href=\"{}\">{}</a> \
+             <span class=\"muted small\">{}</span></td>\
              <td class=\"num\"><a class=\"x\" title=\"Remove from history\" \
              href=\"{HISTORY_URL}?remove={}&amp;q={}\">\u{00d7}</a></td></tr>",
             time_label(e.last_visit, offset),
+            icons.class(&e.url),
             esc(&e.url),
             esc(title),
             esc(&host),
@@ -333,6 +344,7 @@ pub fn history_body(entries: &[HistoryEntry], q: &str, now: u64, offset: i64) ->
     if day.is_some() {
         html.push_str("</table></section>");
     }
+    html.push_str(&icons.style());
     if !entries.is_empty() {
         let _ = write!(
             html,
@@ -393,6 +405,7 @@ pub fn downloads_body(rows: &[DownloadRow]) -> String {
 mod tests {
     use super::*;
     use crate::history::GlobalHistory;
+    use crate::icons::Icons;
 
     fn u(s: &str) -> Url {
         Url::parse(s).unwrap()
@@ -496,7 +509,7 @@ mod tests {
             mark("A \"<b>\"", "https://a.test/?x=1&y=2"),
             mark("Other", "https://b.test/"),
         ];
-        let html = bookmarks_body(&items, "a.test");
+        let html = bookmarks_body(&items, "a.test", &mut IconSheet::new(&mut Icons::default()));
         assert!(!html.contains("b.test") && !html.contains("<b>"));
         let link = html.split("href=\"about:bookmarks?remove=").nth(1).unwrap();
         let link = link.split('"').next().unwrap().replace("&amp;", "&");
@@ -517,6 +530,7 @@ mod tests {
             "",
             NOW,
             0,
+            &mut IconSheet::new(&mut Icons::default()),
         );
         assert!(html.contains("A &amp; B"));
         let href = html

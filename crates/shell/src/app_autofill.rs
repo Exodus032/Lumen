@@ -572,6 +572,7 @@ impl App {
                 g.rect,
             ));
         }
+        self.suggest_overlay(&mut out);
         out
     }
 
@@ -580,7 +581,8 @@ impl App {
         if self.page_pressed {
             return false;
         }
-        let key_hover = self.key_icon_rect().is_some_and(|r| r.contains(p));
+        let listed = self.suggest_pointer(p);
+        let key_hover = !listed && self.key_icon_rect().is_some_and(|r| r.contains(p));
         if key_hover != self.autofill.key_hover {
             self.autofill.key_hover = key_hover;
             self.request_redraw();
@@ -591,7 +593,7 @@ impl App {
             self.request_redraw();
         }
         let address = self.address_pointer(p);
-        let mut taken = key_hover || bubble_hit.is_some() || address.is_some();
+        let mut taken = listed || key_hover || bubble_hit.is_some() || address.is_some();
         if let Some(g) = self.suggestions_geometry() {
             let over = !taken && g.rect.contains(p);
             // Off the list no row is previewed (the highlight stays for the
@@ -642,7 +644,7 @@ impl App {
         let Some(p) = self.pointer else { return false };
         let left = button == MouseButton::Left;
         if state == ElementState::Released {
-            if self.address_release(button) {
+            if self.suggest_release(button) || self.address_release(button) {
                 return true;
             }
             if std::mem::take(&mut self.autofill.key_pressed) {
@@ -685,6 +687,9 @@ impl App {
                 return true;
             }
             return false;
+        }
+        if self.suggest_press(button) {
+            return true;
         }
         if self.key_icon_rect().is_some_and(|r| r.contains(p)) {
             self.autofill.key_pressed = true;

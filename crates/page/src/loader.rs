@@ -15,18 +15,21 @@ use encoding_rs::Encoding;
 use lumen_common::Url;
 use lumen_common::csp::Directive;
 use lumen_common::dom::{Document, NodeId};
-use lumen_common::image::{ImageDecoder, ImageRef};
+use lumen_common::image::{DecodedImage, ImageDecoder, ImageRef};
 use lumen_common::integrity::Integrity;
 use lumen_common::media::MediaService;
+use lumen_common::msg::SiteIcon;
 use lumen_common::net::{
     CacheMode, Client, Credentials, Destination, Fetcher, Mode, Request, Response, Tainting,
 };
 use lumen_common::script::{ResourceTiming, ScriptService};
+use lumen_common::stored::StoredImage;
 use lumen_common::style::{FontFace, StyleEngine, Stylesheet};
 
 use crate::css;
 use crate::engine::MAX_PARALLEL;
 use crate::images::{CrossOrigin, ImageSource};
+use crate::pictures::{Job, prepare};
 use crate::scripts;
 
 /// Stack reserved for a fetch helper (stylesheet parsing recurses);
@@ -249,13 +252,14 @@ impl FetchCx {
             CrossOrigin::UseCredentials => (Mode::Cors, Credentials::Include),
         };
         let response = self.send(request)?;
-        let mut image = self
-            .decoder
-            .decode(&response.body, response.content_type())
-            .ok()?;
-        let foreign_object = image.vector.is_some()
-            && response.url.scheme() != "data"
+        // (An SVG is UTF-8; other images stop being that at once.)
+        let foreign_object = response.url.scheme() != "data"
+            && std::str::from_utf8(&response.body).is_ok()
             && response.body.windows(13).any(|w| w == b"foreignObject");
+        let content_type = response.content_type().map(str::to_owned);
+        let mut image =
+            DecodedImage::open(response.body, content_type.as_deref(), &self.decoder).ok()?;
+        let foreign_object = foreign_object && image.vector.is_some();
         image.origin_clean = response.tainting != Tainting::Opaque && !foreign_object;
         Some(Arc::new(image))
     }
@@ -279,6 +283,8 @@ pub(crate) enum Target {
         key: u64,
         inline: bool,
     },
+    /// The document's icon (does not delay `load`).
+    Icon(Url),
     /// Source `source` of an `@font-face` rule (raw bytes, registered by
     /// the tab thread, which tries the next source on failure).
     Font { face: FontFace, source: usize },
@@ -287,6 +293,7 @@ pub(crate) enum Target {
 /// What a job does on its helper thread.
 pub(crate) enum Work {
     Image(ImageSource),
+    Icon(Url),
     Font(Url),
     Script {
         url: Url,
@@ -312,6 +319,9 @@ pub(crate) enum Work {
 
 pub(crate) enum Payload {
     Image(Option<ImageRef>),
+    Icon(Option<(u32, SiteIcon)>),
+    /// [`Loader::decode`] is done.
+    Picture(ImageRef),
     Script(Option<scripts::ScriptSource>),
     Sheets(Vec<Arc<dyn Stylesheet>>),
     Font(Option<Vec<u8>>),
@@ -321,6 +331,7 @@ impl Work {
     fn failed(&self) -> Payload {
         match self {
             Work::Image(_) => Payload::Image(None),
+            Work::Icon(_) => Payload::Icon(None),
             Work::Script { .. } => Payload::Script(None),
             Work::Tree { .. } | Work::Imports { .. } => Payload::Sheets(Vec::new()),
             Work::Font(_) => Payload::Font(None),
@@ -330,6 +341,7 @@ impl Work {
     fn run(self, cx: &FetchCx) -> Payload {
         match self {
             Work::Image(source) => Payload::Image(cx.image(&source)),
+            Work::Icon(url) => Payload::Icon(crate::icons::fetch(cx, &url)),
             Work::Font(url) => Payload::Font(cx.font(&url)),
             Work::Script {
                 url,
@@ -387,6 +399,8 @@ pub(crate) struct Loader {
     queue: VecDeque<(Target, Work, Option<usize>)>,
     /// Helper threads running (of any epoch).
     running: usize,
+    /// Pictures being decoded (of any epoch).
+    decoding: usize,
     /// Bumped by [`Loader::cancel`]; older results are ignored.
     epoch: u64,
     /// Images queued or in flight in the current epoch.
@@ -408,6 +422,7 @@ impl Loader {
             rx,
             queue: VecDeque::new(),
             running: 0,
+            decoding: 0,
             epoch: 0,
             images: HashSet::new(),
             scripts: 0,
@@ -480,11 +495,34 @@ impl Loader {
         }
     }
 
+    /// Decode a picture that arrived for mip level `level` before the page
+    /// gets it (as [`Payload::Picture`]).
+    pub fn decode(&mut self, target: Target, image: ImageRef, stored: Arc<StoredImage>, level: u8) {
+        if let Target::Image(source) = &target {
+            self.images.insert(source.clone());
+        }
+        self.decoding += 1;
+        let (tx, epoch) = (self.tx.clone(), self.epoch);
+        let done = move || {
+            let payload = Payload::Picture(image);
+            let _ = tx.send(Done {
+                epoch,
+                target,
+                payload,
+            });
+        };
+        prepare(Job::arrival(stored, level, done), true);
+    }
+
     /// Finished jobs of the current epoch, in completion order.
     pub fn drain(&mut self) -> Vec<(Target, Payload)> {
         let mut out = Vec::new();
         while let Ok(done) = self.rx.try_recv() {
-            self.running = self.running.saturating_sub(1);
+            let ran = match done.payload {
+                Payload::Picture(_) => &mut self.decoding,
+                _ => &mut self.running,
+            };
+            *ran = ran.saturating_sub(1);
             if done.epoch != self.epoch {
                 continue;
             }
@@ -512,7 +550,7 @@ impl Loader {
     }
 
     pub fn busy(&self) -> bool {
-        self.running > 0 || !self.queue.is_empty()
+        self.running + self.decoding > 0 || !self.queue.is_empty()
     }
 
     /// Image and web-font fetches (fonts delay `load` in browsers too).
@@ -528,14 +566,6 @@ impl Loader {
     /// A link among the document's first `parsed` nodes waits for its sheet.
     pub fn loading_sheet_of(&self, parsed: usize) -> bool {
         self.sheets.iter().any(|e| e.index() < parsed)
-    }
-
-    /// Fetch (from the cache, usually) and decode `source` at once.
-    pub fn image_now(&self, source: &ImageSource) -> Option<ImageRef> {
-        match run_guarded(Work::Image(source.clone()), &self.cx) {
-            Payload::Image(image) => image,
-            _ => None,
-        }
     }
 
     pub fn is_loading_image(&self, source: &ImageSource) -> bool {

@@ -379,6 +379,37 @@ pub struct ImageTiling {
     pub repeat_y: bool,
 }
 
+/// Where an image of `natural` size is drawn inside `content` under
+/// `object-fit`/`object-position` (CSS Images 3 §4). `Fill` stretches; the
+/// other modes keep the ratio and place the box by `position` in the free
+/// space (which is negative for `cover`).
+pub fn object_fit_rect(
+    content: Rect,
+    natural: (f32, f32),
+    fit: ObjectFit,
+    position: (LengthPercentage, LengthPercentage),
+) -> Rect {
+    let (bw, bh) = (content.width, content.height);
+    let (iw, ih) = natural;
+    if !(iw > 0.0 && ih > 0.0 && bw > 0.0 && bh > 0.0) {
+        return content;
+    }
+    let scale = match fit {
+        ObjectFit::Fill => None,
+        ObjectFit::Contain => Some((bw / iw).min(bh / ih)),
+        ObjectFit::Cover => Some((bw / iw).max(bh / ih)),
+        ObjectFit::None => Some(1.0),
+        ObjectFit::ScaleDown => Some((bw / iw).min(bh / ih).min(1.0)),
+    };
+    let (w, h) = match scale {
+        None => (bw, bh),
+        Some(s) => (iw * s, ih * s),
+    };
+    let x = content.x + position.0.resolve(bw - w);
+    let y = content.y + position.1.resolve(bh - h);
+    Rect::new(x, y, w, h)
+}
+
 /// Used corner radii in px, `[top-left, top-right, bottom-right,
 /// bottom-left]`; `width` is the horizontal and `height` the vertical radius
 /// (elliptical corners). Already reduced so adjacent curves don't overlap.

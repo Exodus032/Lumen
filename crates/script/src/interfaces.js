@@ -48,6 +48,12 @@ I.createXmlElement = (type, name) => {
   if (!X.isName(name)) throw domErr('InvalidCharacterError', fail('Document', 'createElement', `The tag name provided ('${name}') is not a valid name.`));
   return wrap(X.element(type === 'application/xhtml+xml' ? NS[0] : '', name));
 };
+// The page's own document is an XML one.
+I.mainXml = () => {
+  const d = I.document, type = N.contentType();
+  Object.setPrototypeOf(d, XMLDocument.prototype);
+  Object.defineProperty(d, 'createElement', { value: name => I.createXmlElement(type, name), writable: true, configurable: true });
+};
 I.createCdata = (doc, data) => {
   if (!(doc instanceof XMLDocument)) throw domErr('NotSupportedError', fail('Document', 'createCDATASection', 'This operation is not supported for HTML documents.'));
   if (data.includes(']]>')) throw domErr('InvalidCharacterError', fail('Document', 'createCDATASection', "String cannot contain ']]>' since that is the end delimiter of a CData section."));

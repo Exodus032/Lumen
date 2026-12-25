@@ -15,7 +15,7 @@ use lumen_common::fakes::{DocBuilder, MapFetcher};
 use lumen_common::geom::{Point, Size};
 use lumen_common::msg::{
     ContextMenuRequest, Disposition, EngineCommand, EngineEvent, InputEvent, LoadKind, Modifiers,
-    MouseButton,
+    MouseButton, SiteIconEvent,
 };
 use lumen_common::net::CacheMode;
 use lumen_common::style::{ColorScheme, Cursor, MediaContext};
@@ -205,6 +205,121 @@ fn plain_text_and_image_documents() {
         .filter(|u| u.path() == "/pics/cat.png")
         .count();
     assert_eq!(cat_fetches, 1, "image document reuses the response");
+    h.shutdown();
+}
+
+/// The text of the last layout.
+fn outline(h: &Harness) -> String {
+    h.layout.last().text.clone()
+}
+
+#[test]
+fn xml_and_svg_are_documents() {
+    let fetcher = Arc::new(
+        MapFetcher::new()
+            .with(
+                "https://example.com/a.svg",
+                "image/svg+xml",
+                r#"<svg xmlns="http://www.w3.org/2000/svg"><title> A
+                drawing </title><rect width="5" height="5"/></svg>"#,
+            )
+            .with(
+                "https://example.com/feed.xml",
+                "text/xml",
+                r#"<list n="1"><item>One</item><!--c--><empty/></list>"#,
+            )
+            .with(
+                "https://example.com/bad.xml",
+                "application/xml",
+                "<a>x<b></a>",
+            )
+            .with(
+                "https://example.com/data.json",
+                "application/json",
+                r#"{"a":[1,2]}"#,
+            ),
+    );
+    let h = Harness::new(fetcher, vec![]);
+    h.navigate("https://example.com/a.svg");
+    let events = h.until_loaded();
+    assert!(events.contains(&EngineEvent::TitleChanged("A drawing".into())));
+    assert_eq!(h.html.parses.load(Ordering::SeqCst), 0);
+
+    h.navigate("https://example.com/feed.xml");
+    h.until_loaded();
+    let shown = outline(&h);
+    assert!(
+        shown.contains("does not appear to have any style information"),
+        "{shown}"
+    );
+    assert!(shown.contains(r#"<list n="1">"#), "{shown}");
+    assert!(shown.contains("<item>One</item>"), "{shown}");
+    assert!(shown.contains("<!-- c -->"), "{shown}");
+    assert!(shown.contains("<empty/>"), "{shown}");
+
+    h.navigate("https://example.com/bad.xml");
+    h.until_loaded();
+    let shown = outline(&h);
+    assert!(
+        shown.contains("This page contains the following errors:"),
+        "{shown}"
+    );
+    assert!(shown.contains("Opening and ending tag mismatch"), "{shown}");
+
+    h.navigate("https://example.com/data.json");
+    h.until_loaded();
+    let shown = outline(&h);
+    assert!(shown.contains(r#"{"a":[1,2]}"#), "{shown}");
+    assert!(shown.contains("Pretty-print"), "{shown}");
+    h.shutdown();
+}
+
+#[test]
+fn the_shell_is_asked_before_an_icon_is_fetched() {
+    let page = |url: &str, links: &[&[(&str, &str)]]| {
+        let mut b = DocBuilder::new(url).open("html", &[]).open("head", &[]);
+        for link in links {
+            b = b.open("link", link).close();
+        }
+        b.close().open("body", &[]).text("x").finish()
+    };
+    let plain = page("https://example.com/", &[]);
+    let linked = page(
+        "https://example.com/two",
+        &[
+            &[("rel", "icon"), ("href", "/small.png"), ("sizes", "16x16")],
+            &[("rel", "shortcut icon"), ("href", "/any.png")],
+            &[("rel", "icon"), ("href", "/huge.png"), ("sizes", "512x512")],
+        ],
+    );
+    let fetcher = Arc::new(
+        MapFetcher::new()
+            .with("https://example.com/", "text/html", "x")
+            .with("https://example.com/two", "text/html", "x")
+            .with("https://example.com/any.png", "image/png", "PNG"),
+    );
+    let h = Harness::new(fetcher.clone(), vec![plain, linked]);
+    let fetched = |path: &str| fetcher.requests().iter().any(|u| u.path() == path);
+    h.navigate("https://example.com/");
+    // Without a link it is the usual address; it is not there.
+    let usual = url_of("https://example.com/favicon.ico");
+    assert_eq!(h.next_icon(), SiteIconEvent::Wanted(usual));
+    assert!(!fetched("/favicon.ico"));
+    h.send(EngineCommand::FetchIcon);
+    assert_eq!(h.next_icon(), SiteIconEvent::Found(None));
+
+    h.navigate("https://example.com/two");
+    match h.next_icon() {
+        SiteIconEvent::Wanted(url) => assert_eq!(url.path(), "/any.png"),
+        other => panic!("{other:?}"),
+    }
+    h.send(EngineCommand::FetchIcon);
+    match h.next_icon() {
+        SiteIconEvent::Found(Some(icon)) => assert_eq!((icon.width, icon.height), (2, 2)),
+        other => panic!("{other:?}"),
+    }
+    // (It is so small that the other one might be better; the huge one is not.)
+    assert!(fetched("/small.png") && !fetched("/huge.png"));
     h.shutdown();
 }
 

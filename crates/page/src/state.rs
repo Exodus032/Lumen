@@ -45,6 +45,7 @@ use crate::frames::FrameBridge;
 use crate::images::{self, ImageSource};
 use crate::loader::{FetchCx, InsertedBy, Loader, Payload, Target, Work};
 use crate::motion::Asked;
+use crate::pictures::Place;
 use crate::scripts::{self, FragmentMarks};
 use crate::session::FramePoints;
 use crate::svg;
@@ -149,17 +150,12 @@ pub(crate) enum Task {
 /// of 60 × 60 px, the size of a search-suggestion list's preloads.
 const PRELOAD_KEEP_BYTES: usize = 1 << 20;
 
-/// Pixels kept of images that load without being shown (`display: none`);
-/// of the rest only the size is known until they show or are drawn.
-const HIDDEN_KEEP_BYTES: usize = 24 << 20;
-
 /// The chosen source of an `<img>` that is disconnected or not displayed,
 /// and its outcome (`None` while the fetch runs, then whether it decoded).
 struct DetachedImage {
     source: Option<ImageSource>,
     loaded: Option<bool>,
-    /// The decoded source once loaded (`drawImage`), unless it was dropped
-    /// ([`HIDDEN_KEEP_BYTES`]).
+    /// The source once loaded (`drawImage`).
     image: Option<lumen_common::image::ImageRef>,
     /// The loaded image's size.
     size: (u32, u32),
@@ -286,6 +282,9 @@ pub(crate) struct DocState {
     /// ≤ [`PRELOAD_KEEP_BYTES`]: a CSS image of the same URL (the usual
     /// reason to preload) takes it instead of fetching and decoding again.
     pub(crate) preloaded: Vec<(ImageSource, lumen_common::image::ImageRef)>,
+    /// Pixels were decoded for script or a print since the last
+    /// `Engine::review_pictures`.
+    pub(crate) pictures_used: bool,
     /// Layout is out of date. Write through [`Self::invalidate_layout`],
     /// [`Self::invalidate_subtree`] and [`Self::invalidate_control`].
     pub layout_dirty: bool,
@@ -436,6 +435,9 @@ pub(crate) struct DocState {
     pub print_after_load: bool,
     /// This document is the built-in PDF viewer (`pdf/mod.rs`).
     pub(crate) pdf: Option<Box<crate::pdf::PdfView>>,
+    pub(crate) icons: crate::icons::Icons,
+    /// What the browser adds to a document that is no web page.
+    pub(crate) viewer: Option<Box<crate::viewer::Viewer>>,
     /// Bumped by every layout pass and every highlight (selection, find)
     /// change: the painted highlight spans are recomputed when the pair
     /// differs from `highlights_key`.
@@ -599,7 +601,7 @@ impl DocState {
             let Some(el) = doc.element(id) else { continue };
             if images::is_image_element(el) {
                 image_checks.push(id);
-            } else if el.is("a") || el.is("area") {
+            } else if el.is("a") || el.is("area") || el.link_href().is_some() {
                 links.insert(id);
             } else if el.namespace == Namespace::Svg && svg::is_outermost_svg(&doc, id) {
                 svg_checks.push(id);
@@ -663,6 +665,7 @@ impl DocState {
             detached_images: HashMap::new(),
             failed_images: HashSet::new(),
             preloaded: Vec::new(),
+            pictures_used: false,
             layout_dirty: true,
             full_layout: true,
             full_layout_at: None,
@@ -729,6 +732,8 @@ impl DocState {
             print_session: None,
             print_after_load: false,
             pdf: None,
+            viewer: None,
+            icons: crate::icons::Icons::new(),
             layout_epoch: 0,
             highlight_epoch: 0,
             custom_highlights: Vec::new(),
@@ -832,6 +837,7 @@ impl DocState {
         self.check_svgs();
         self.check_fonts();
         self.check_title();
+        self.check_icons();
         self.sync_canvases();
     }
 
@@ -1764,11 +1770,17 @@ impl DocState {
         };
         if el.namespace != Namespace::Html {
             self.sheets_dirty |= el.name == "style";
+            if el.is_script() {
+                self.script_candidate(node);
+            }
             return;
         }
         match el.name.as_str() {
             "style" => self.sheets_dirty = true,
-            "title" | "head" | "html" => self.title_dirty = true,
+            "title" | "head" | "html" => {
+                self.title_dirty = true;
+                self.icons.dirty |= !el.is("title");
+            }
             "script" => self.script_candidate(node),
             "picture" => self.check_picture(node),
             _ => {}
@@ -1785,6 +1797,11 @@ impl DocState {
                 self.svg_checks.push(node);
             }
             self.sheets_dirty |= el.name == "style" && !self.has_source(node);
+            if el.is_script() {
+                self.script_candidate(node);
+            } else if el.link_href().is_some() && self.links.insert(node) {
+                self.mark_visited(node);
+            }
             return;
         }
         if el.namespace != Namespace::Html {
@@ -1798,6 +1815,7 @@ impl DocState {
                 }
             }
             "link" => {
+                self.icons.dirty = true;
                 if !self.has_source(node) && css::stylesheet_link(&self.doc, el).is_some() {
                     self.sheets_dirty = true;
                 }
@@ -1844,6 +1862,13 @@ impl DocState {
             LAYOUT_ATTRS.contains(&name)
                 || (FORM_LAYOUT_ATTRS.contains(&name)
                     && forms::kind_of(el).is_some_and(|k| k != Kind::Form && k != Kind::Fieldset))
+                // (Its own text shows and hides with it.)
+                || (name == "open"
+                    && el.is("details")
+                    && self
+                        .doc
+                        .children(element)
+                        .any(|c| self.doc.text(c).is_some_and(|t| !t.trim().is_empty())))
         });
         // The element's own box may change: its parent's content changed.
         if name == "rows" || name == "cols" {
@@ -1875,6 +1900,9 @@ impl DocState {
         }
         if el.namespace != Namespace::Html || !self.doc.is_connected(element) {
             return;
+        }
+        if el.is("link") {
+            self.icons.dirty = true;
         }
         match (el.name.as_str(), name) {
             ("img", "src" | "srcset" | "sizes" | "crossorigin" | "loading")
@@ -2045,7 +2073,7 @@ impl DocState {
         let Some(kind) = scripts::script_kind(el) else {
             return;
         };
-        let src = el.attr("src").map(str::to_owned);
+        let src = el.script_src().map(str::to_owned);
         let nomodule = kind == scripts::ScriptKind::Classic && el.has_attr("nomodule");
         if src.is_none() && self.doc.children(node).next().is_none() {
             // Empty inline script: not started; text inserted later runs it.
@@ -2260,6 +2288,9 @@ impl DocState {
     /// inserted external scripts (→ tasks) and stylesheets (→ full restyle).
     pub fn poll_loader(&mut self) {
         for (target, payload) in self.loader.drain() {
+            let Some((target, payload)) = self.decoded(target, payload) else {
+                continue;
+            };
             match (target, payload) {
                 (Target::Image(source), Payload::Image(image)) => {
                     let mut nodes: Vec<NodeId> = self
@@ -2305,16 +2336,7 @@ impl DocState {
                     let loaded = image.is_some();
                     let event = if loaded { "load" } else { "error" };
                     let srcs = &self.image_srcs;
-                    let doc = &self.doc;
                     let size = image.as_ref().map_or((0, 0), |i| (i.width, i.height));
-                    let hidden: usize = image.iter().map(|i| i.byte_size()).sum::<usize>()
-                        + self
-                            .detached_images
-                            .iter()
-                            .filter(|(n, _)| doc.is_connected(**n))
-                            .filter_map(|(_, d)| d.image.as_ref())
-                            .map(|i| i.byte_size())
-                            .sum::<usize>();
                     let mut detached: Vec<NodeId> = self
                         .detached_images
                         .iter_mut()
@@ -2322,9 +2344,7 @@ impl DocState {
                         .filter_map(|(n, d)| {
                             d.loaded = Some(loaded);
                             d.size = size;
-                            if hidden <= HIDDEN_KEEP_BYTES || !doc.is_connected(*n) {
-                                d.image.clone_from(&image);
-                            }
+                            d.image.clone_from(&image);
                             (srcs.get(n) != Some(&source)).then_some(*n)
                         })
                         .collect();
@@ -2400,6 +2420,7 @@ impl DocState {
                     self.flatten_sheets();
                     self.sheets_changed = true;
                 }
+                (Target::Icon(url), Payload::Icon(icon)) => self.icon_arrived(&url, icon),
                 (Target::Font { face, source }, Payload::Font(data)) => {
                     self.font_arrived(face, source, data)
                 }
@@ -2409,6 +2430,68 @@ impl DocState {
     }
 
     // --- images ----------------------------------------------------------------
+
+    /// A picture that will show near the viewport comes to the page with its
+    /// pixels, so drawing it waits for nothing: `None` while they are being
+    /// decoded. The others come as files.
+    fn decoded(&mut self, target: Target, payload: Payload) -> Option<(Target, Payload)> {
+        match payload {
+            Payload::Image(Some(image)) => {
+                let Some(stored) = image.stored.clone().filter(|s| !s.ready(0)) else {
+                    return Some((target, Payload::Image(Some(image))));
+                };
+                let place = match &target {
+                    Target::Image(source) => {
+                        let srcs = &self.image_srcs;
+                        let shown =
+                            |n: Option<NodeId>| n.and_then(|n| srcs.get(&n)) == Some(source);
+                        if srcs.values().any(|s| s == source) {
+                            self.picture_place(&stored, |f| shown(f.node))
+                        } else {
+                            Some(Place::Far)
+                        }
+                    }
+                    Target::CssImage(url) => {
+                        let place = self
+                            .picture_place(&stored, |f| f.style.css_image_urls().any(|u| u == url));
+                        // (A background's size is not its box's.)
+                        place.map(|p| match p {
+                            Place::Near(_) => Place::Near(0),
+                            Place::Far => Place::Far,
+                        })
+                    }
+                    _ => Some(Place::Far),
+                };
+                match place.unwrap_or(Place::Near(0)) {
+                    // (A hidden tab draws nothing.)
+                    _ if !self.viewport.visible => Some((target, Payload::Image(Some(image)))),
+                    Place::Near(level) => {
+                        self.loader.decode(target, image, stored, level);
+                        None
+                    }
+                    Place::Far => Some((target, Payload::Image(Some(image)))),
+                }
+            }
+            Payload::Picture(image) => {
+                let broken = image.stored.as_ref().is_some_and(|s| s.broken());
+                Some((target, Payload::Image((!broken).then_some(image))))
+            }
+            other => Some((target, other)),
+        }
+    }
+
+    /// Every picture the document holds.
+    pub(crate) fn pictures(&self) -> impl Iterator<Item = &lumen_common::image::ImageRef> {
+        self.images
+            .values()
+            .chain(self.css_images.values())
+            .chain(
+                self.detached_images
+                    .values()
+                    .filter_map(|d| d.image.as_ref()),
+            )
+            .chain(self.preloaded.iter().map(|(_, image)| image))
+    }
 
     fn check_picture(&mut self, picture: NodeId) {
         let imgs: Vec<NodeId> = self
@@ -2503,7 +2586,7 @@ impl DocState {
             // It loaded while it was not shown, and had its event.
             if let Some(d) = earlier {
                 let failed = d.loaded == Some(false);
-                if failed || d.image.is_some() {
+                if d.loaded.is_some() {
                     self.image_srcs.insert(img, source);
                     self.doc.set_image_density(img, density);
                     if failed {
@@ -2627,17 +2710,6 @@ impl DocState {
                 ));
             }
             None => self.check_detached_image(img),
-        }
-    }
-
-    /// Script draws `<img>` `element`: decode its source again if the pixels
-    /// were dropped.
-    fn restore_hidden_image(&mut self, element: NodeId) {
-        let Some(d) = self.detached_images.get_mut(&element) else {
-            return;
-        };
-        if d.loaded == Some(true) && d.image.is_none() {
-            d.image = d.source.as_ref().and_then(|s| self.loader.image_now(s));
         }
     }
 
@@ -3633,7 +3705,7 @@ impl ScriptHost for DocState {
     }
 
     fn scripts_written(&mut self, nodes: &[NodeId]) {
-        let script = |n: &NodeId| self.doc.element(*n).is_some_and(|e| e.is("script"));
+        let script = |n: &NodeId| self.doc.element(*n).is_some_and(|e| e.is_script());
         self.written_scripts
             .extend(nodes.iter().copied().filter(script));
     }
@@ -3653,9 +3725,8 @@ impl ScriptHost for DocState {
             };
             // `script_candidate` handles the rest when the change log is
             // processed (and skips what started here).
-            if el.namespace != Namespace::Html
-                || !el.is("script")
-                || el.has_attr("src")
+            if !el.is_script()
+                || el.script_src().is_some()
                 || el.has_attr("nomodule")
                 || scripts::script_kind(el) != Some(scripts::ScriptKind::Classic)
                 || self.started.contains(&node)
@@ -3731,12 +3802,11 @@ impl ScriptHost for DocState {
     }
 
     fn image_pixels(&mut self, element: NodeId) -> Option<lumen_common::canvas::CanvasImage> {
-        self.restore_hidden_image(element);
+        self.pictures_used = true;
         DocState::image_pixels(self, element)
     }
 
     fn image_info(&mut self, element: NodeId) -> Option<(u32, u32, bool)> {
-        self.restore_hidden_image(element);
         DocState::image_info(self, element)
     }
 

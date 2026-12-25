@@ -29,11 +29,12 @@ use winit::keyboard::{ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, Theme, Window, WindowId};
 
 use crate::ShellDeps;
+use crate::autofill::now_secs;
 use crate::automation::{self, Command};
 use crate::caret::{self, Caret, Overlay, PxRect};
 use crate::chrome::{
     self, BarItem, ChromeLayout, ChromeView, DialogHit, DialogLayout, Fonts, Hit, LayoutOptions,
-    TabView,
+    Mark, TabView,
 };
 use crate::clipboard::{self, SystemClipboard};
 use crate::context_menu::{self, ContextMenu, MenuAction};
@@ -51,6 +52,7 @@ use crate::omnibox::{self, Edit, NEW_TAB_URL, Omnibox};
 use crate::popup::{PopupGeometry, PopupInput};
 use crate::print::{self as printing, ActiveJob, PrintEvent, Printing, Status, Target};
 use crate::settings::Settings;
+use crate::suggest;
 use crate::sys;
 use crate::tabs::{OpenMode, Tab, TabManager};
 use crate::theme::{self as themes, Theme as ChromeTheme};
@@ -74,6 +76,8 @@ mod app_picker;
 mod app_settings;
 #[path = "app_share.rs"]
 mod app_share;
+#[path = "app_suggest.rs"]
+mod app_suggest;
 #[path = "app_windows.rs"]
 mod app_windows;
 
@@ -432,6 +436,8 @@ struct App {
     autofill: app_autofill::AutofillUi,
     /// "Save address?" offers.
     addresses: app_address::AddressUi,
+    /// The omnibox's list.
+    suggest: app_suggest::SuggestUi,
     /// The profile's autocomplete entries and saved passwords.
     autofill_stores: Arc<crate::autofill::Stores>,
     /// F11 borderless fullscreen.
@@ -542,8 +548,13 @@ impl App {
             tabs.set_launcher(crate::sys::launch);
         }
         let pages = Arc::clone(&profile.pages);
-        tabs.set_history_sink(Box::new(move |history| {
-            pages.set_history(history.entries())
+        let incognito = profile.incognito;
+        tabs.set_history_sink(Box::new(move |history, page| {
+            if page.path() == "history" {
+                pages.set_history(history.entries());
+            } else if !incognito {
+                pages.set_top_sites(suggest::top_sites(history.entries(), now_secs()));
+            }
         }));
         App {
             text: Arc::clone(&common.text),
@@ -616,6 +627,7 @@ impl App {
             shares: Rc::clone(&common.shares),
             autofill: app_autofill::AutofillUi::default(),
             addresses: app_address::AddressUi::default(),
+            suggest: app_suggest::SuggestUi::default(),
             autofill_stores: profile.autofill,
             fullscreen: false,
             downloads: Rc::clone(&common.downloads),
@@ -988,11 +1000,12 @@ impl App {
         }
         let rerender = match action {
             ListAction::RemoveHistory { url, q } => {
-                self.tabs.history_mut().remove(&url);
+                self.forget_page(&url);
                 Some(listing::history_url(&q))
             }
             ListAction::ClearHistory => {
                 self.tabs.history_mut().clear();
+                self.sweep_icons();
                 Some(listing::history_url(""))
             }
             ListAction::RemoveBookmark { url, q } => {
@@ -2360,6 +2373,7 @@ impl App {
             Command::Text(text) => {
                 if self.omnibox.is_focused() {
                     self.omnibox.insert(&text, Some(&self.tabs.history()));
+                    self.update_suggestions();
                     self.request_redraw();
                     return;
                 }
@@ -2442,6 +2456,9 @@ impl App {
             },
             Command::PickerPick(value) => self.automation_picker_pick(&value),
             Command::PickerClose => self.automation_picker_close(),
+            Command::OmniboxList => {
+                eprintln!("lumen-omnibox-list: {}", self.describe_suggestions());
+            }
             Command::ChooseFiles(paths) => {
                 if !self.file_chooser.answer(&paths) {
                     eprintln!("lumen-automation: no file chooser is open");
@@ -3761,6 +3778,9 @@ impl App {
     }
 
     fn omnibox_key(&mut self, key: msg::Key, m: Modifiers, text: Option<&str>) {
+        if self.suggest_key(&key, m) {
+            return;
+        }
         match key {
             msg::Key::Named(msg::NamedKey::Enter) => {
                 // Ctrl+Enter: www.….com; Alt+Enter: a new foreground tab.
@@ -3791,20 +3811,25 @@ impl App {
                 // Shift+Delete on the shown suggestion forgets that history
                 // entry; without one it is a plain Delete.
                 match self.omnibox.remove_completion() {
-                    Some(url) => {
-                        self.tabs.history_mut().remove(url.as_str());
-                    }
+                    Some(url) => self.forget_page(url.as_str()),
                     None => self.omnibox.delete(),
                 }
+                self.update_suggestions();
             }
-            _ => match self
-                .omnibox
-                .edit_key(key, m, text, Some(&self.tabs.history()))
-            {
-                Edit::Copy(s) => clipboard::copy(&s),
-                Edit::Paste => self.paste(),
-                Edit::Handled | Edit::Unhandled => {}
-            },
+            _ => {
+                let before = self.omnibox.text().to_owned();
+                match self
+                    .omnibox
+                    .edit_key(key, m, text, Some(&self.tabs.history()))
+                {
+                    Edit::Copy(s) => clipboard::copy(&s),
+                    Edit::Paste => self.paste(),
+                    Edit::Handled | Edit::Unhandled => {}
+                }
+                if self.omnibox.text() != before {
+                    self.update_suggestions();
+                }
+            }
         }
     }
 
@@ -3896,6 +3921,7 @@ impl App {
                 }
                 if self.omnibox.is_focused() {
                     self.omnibox.insert(&s, Some(&self.tabs.history()));
+                    self.update_suggestions();
                     self.request_redraw();
                 } else if let Some(field) = self.tabs.dialog_mut().and_then(Dialog::field_mut) {
                     field.insert(&s, None);
@@ -4296,14 +4322,18 @@ impl App {
 
         // Chrome: only when it may have changed (or the buffer lost it).
         if plan == Redraw::Full {
+            let tab_icons = app_suggest::tab_icons(&self.tabs, &self.pages);
+            let bookmark_icons = app_suggest::bookmark_icons(&self.bar_items, &self.pages);
             let tab_titles: Vec<TabView<'_>> = self
                 .tabs
                 .tabs()
                 .iter()
-                .map(|t| {
+                .zip(&tab_icons)
+                .map(|(t, icon)| {
                     let used = capture_use::of(t.id());
                     TabView {
                         title: t.display_title(),
+                        icon: Mark::of(t.url(), icon.as_ref()),
                         loading: t.is_loading(),
                         audible: t.audible(),
                         capturing: used.camera || used.microphone,
@@ -4337,6 +4367,7 @@ impl App {
                     active: self.window_focused,
                 },
                 bookmarks: &self.bar_items,
+                bookmark_icons: &bookmark_icons,
                 download_progress: self.downloads.borrow().progress(),
                 downloads_open: self.downloads_open,
                 bookmarked,
@@ -4688,7 +4719,7 @@ impl App {
         if self.permission_event(tab, &event) {
             return;
         }
-        if self.autofill_event(tab, &event) {
+        if self.icon_event(tab, epoch, &event) || self.autofill_event(tab, &event) {
             return;
         }
         if self.picker_event(tab, &event) {
@@ -4776,6 +4807,7 @@ impl App {
         let text = text.trim_end_matches(['\r', '\n']);
         if self.omnibox.is_focused() {
             self.omnibox.insert(text, None);
+            self.update_suggestions();
         } else if let Some(field) = self.tabs.dialog_mut().and_then(Dialog::field_mut) {
             field.insert(text, None);
         } else if self.find_focused() {
@@ -4839,6 +4871,7 @@ impl App {
                         | self.close_context_menu()
                         | self.close_suggestions()
                         | self.close_picker()
+                        | self.close_list()
                     {
                         self.request_redraw();
                     }
@@ -5050,6 +5083,8 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::Memory(_)
         | EngineEvent::PdfViewer
         | EngineEvent::Autofill(_)
+        // (Handled before: `App::icon_event`.)
+        | EngineEvent::SiteIcon(_)
         | EngineEvent::ScrollRestoration(_)
         | EngineEvent::WindowsCut
         | EngineEvent::DocumentOrigin(_)
@@ -5192,7 +5227,8 @@ impl FrameTrace {
 /// Giving memory back after engines shut down: a closed or discarded tab's
 /// engine frees its document on its own thread, and the allocator keeps much
 /// of it committed until compacted (PLAN.md §10.8 P4-Shell (c)). When the
-/// live-engine count drops, a cleanup runs `COMPACT_DELAY` later.
+/// live-engine count drops, a cleanup runs `COMPACT_DELAY` later; also after
+/// loads and hidden tabs ([`TabManager::take_freed`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Compaction {
     /// Live engines at the last poll.
@@ -5229,6 +5265,11 @@ impl Compaction {
     /// When `poll` must run next for a pending cleanup.
     fn deadline(&self) -> Option<Instant> {
         self.at
+    }
+
+    /// Pages let go of memory until `at`; a cleanup after that.
+    fn follow(&mut self, at: Instant) {
+        self.at = Some(self.at.map_or(at, |t| t.max(at)));
     }
 }
 
@@ -6336,6 +6377,16 @@ mod tests {
             c.poll(t1 + COMPACT_DELAY * 3, 1, 1),
             Some(Cleanup { trim_text: false })
         );
+        // A page finished loading, another one a second later: once.
+        let t2 = t1 + COMPACT_DELAY * 4;
+        c.follow(t2);
+        c.follow(t2 + Duration::from_secs(1));
+        assert_eq!(c.poll(t2, 1, 1), None);
+        assert_eq!(
+            c.poll(t2 + Duration::from_secs(1), 1, 1),
+            Some(Cleanup { trim_text: false })
+        );
+        assert_eq!(c.deadline(), None);
     }
 
     fn video_item(rect: Rect, surface: lumen_common::media::VideoSurfaceRef) -> DisplayItem {
@@ -6378,6 +6429,7 @@ mod tests {
             height: 1,
             pixels: vec![0, 0, 0, 255],
             vector: None,
+            stored: None,
             natural_size: true,
             inner: None,
             animation: Some(Arc::new(animation)),

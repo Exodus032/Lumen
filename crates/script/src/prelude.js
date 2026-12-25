@@ -1991,5 +1991,7 @@ I.mediaEvents = (id, events) => { loadChunk('media'); if (I.mediaReady) I.mediaE
 I.cspViolation = (id, init) => { loadChunk('win'); I.violationEvent(id >= 0 && N.connected(id) ? wrap(id) : document, init); };
 // `message` events from another realm (`ScriptContext::deliver_message`).
 I.deliverMessage = (json, origin, from) => { loadChunk('win'); I.winDeliverMessage(json, origin, from); };
+// (A value: calling a native would build the others.)
+if (N.xmlDocument) { loadChunk('xml'); I.mainXml(); }
 I;
 }

@@ -6,11 +6,12 @@
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
 use lumen_common::Url;
-use lumen_common::dom::{Document, ElementData, NodeId};
+use lumen_common::dom::xml::XmlNode;
+use lumen_common::dom::{Document, ElementData, NodeData, NodeId};
 use lumen_common::net::Destination;
 use lumen_common::style::Stylesheet;
 
@@ -96,6 +97,18 @@ pub(crate) fn sheet_decls(
     }
     for scope in scopes {
         for id in doc.descendants(scope) {
+            if let Some((href, media)) = instruction_sheet(doc, id) {
+                if let Some(url) = doc.resolve_url(&href) {
+                    decls.push(SheetDecl::Link {
+                        element: id,
+                        scope,
+                        url,
+                        media: media_list(media.as_deref()),
+                        asker: Asker::of(doc, id, InsertedBy::Parser),
+                    });
+                }
+                continue;
+            }
             let Some(el) = doc.element(id) else { continue };
             // (An SVG `<style>` styles the whole document too.)
             let is_style = el.is("style")
@@ -207,6 +220,66 @@ fn at_charset(bytes: &[u8]) -> Option<&'static Encoding> {
     })
 }
 
+/// Texts shorter than this are parsed for each document.
+const SHARE_FROM: usize = 16 << 10;
+
+/// A sheet some document uses; locked while one is being parsed.
+type SharedSheet = Arc<Mutex<Option<Weak<dyn Stylesheet>>>>;
+
+/// The parsed sheets in use, by [`sheet_key`].
+static SHEETS: Mutex<Option<HashMap<[u8; 32], SharedSheet>>> = Mutex::new(None);
+
+/// Everything the parsed form depends on, and the site of the tab: pages of
+/// other sites cannot tell from the time it takes what this one loaded.
+fn sheet_key(css: &str, base: &Url, media: &[String], cx: &FetchCx) -> [u8; 32] {
+    let mut head = lumen_common::site::site_key(&cx.client.top_level.origin());
+    for part in std::iter::once(base.as_str()).chain(media.iter().map(String::as_str)) {
+        head.push('\n');
+        head.push_str(&part.len().to_string());
+        head.push(':');
+        head.push_str(part);
+    }
+    head.push(if cx.quirks { 'q' } else { 's' });
+    let mut key = lumen_common::sha2::sha256(head.as_bytes()).to_vec();
+    key.extend(lumen_common::sha2::sha256(css.as_bytes()));
+    lumen_common::sha2::sha256(&key)
+}
+
+/// Parse `css`, or take the sheet another document of the same tab or site
+/// has from the same text (a page's many embedded players, tabs of one
+/// site): sheets are immutable, script changes its own copy.
+fn shared_sheet(css: &str, base: &Url, media: &[String], cx: &FetchCx) -> Arc<dyn Stylesheet> {
+    let parse = || {
+        cx.style
+            .parse_stylesheet_quirks(css, base, &media_refs(media), cx.quirks)
+    };
+    if css.len() < SHARE_FROM {
+        return parse();
+    }
+    let slot = {
+        let key = sheet_key(css, base, media, cx);
+        let mut sheets = SHEETS.lock().unwrap_or_else(PoisonError::into_inner);
+        let sheets = sheets.get_or_insert_default();
+        // (Someone who parses holds the slot.)
+        sheets.retain(|_, slot| {
+            Arc::strong_count(slot) > 1
+                || slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .is_some_and(|sheet| sheet.strong_count() > 0)
+        });
+        Arc::clone(sheets.entry(key).or_default())
+    };
+    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(sheet) = slot.as_ref().and_then(Weak::upgrade) {
+        return sheet;
+    }
+    let sheet = parse();
+    *slot = Some(Arc::downgrade(&sheet));
+    sheet
+}
+
 /// The sheet of the `<link>` `asker` and its imports.
 pub(crate) fn fetch_link(
     cx: &FetchCx,
@@ -235,9 +308,7 @@ fn fetch_tree(
     };
     let (css, encoding) = decode_css(&response.body, response.charset(), fallback);
     drop(response.body);
-    let sheet =
-        cx.style
-            .parse_stylesheet_quirks(&css, &response.url, &media_refs(media), cx.quirks);
+    let sheet = shared_sheet(&css, &response.url, media, cx);
     drop(css);
     let mut sheets = imports_of(cx, &sheet, media, encoding, chain, depth);
     sheets.push(sheet);
@@ -290,6 +361,38 @@ pub(crate) fn imports_of(
 pub(crate) fn is_css_type(t: &str) -> bool {
     let t = t.trim();
     t.is_empty() || t.eq_ignore_ascii_case("text/css")
+}
+
+/// The `href` and `media` of an `<?xml-stylesheet?>` before the root element
+/// of an XML document (CSS only).
+pub(crate) fn instruction_sheet(doc: &Document, id: NodeId) -> Option<(String, Option<String>)> {
+    let Some(XmlNode::Instruction { target }) = doc.xml_node(id) else {
+        return None;
+    };
+    if &**target != "xml-stylesheet" || !doc.is_xml() || doc.node(id).parent() != Some(doc.root()) {
+        return None;
+    }
+    let NodeData::Comment(data) = &doc.node(id).data else {
+        return None;
+    };
+    let attr = |name: &str| {
+        let mut rest = data.as_str();
+        while let Some((key, tail)) = rest.split_once('=') {
+            let tail = tail.trim_start();
+            let quote = tail.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            let (value, after) = tail[1..].split_once(quote)?;
+            if key.trim() == name {
+                return Some(value.replace("&amp;", "&"));
+            }
+            rest = after;
+        }
+        None
+    };
+    let css = attr("type").is_none_or(|t| is_css_type(&t));
+    if !css || attr("alternate").as_deref() == Some("yes") {
+        return None;
+    }
+    Some((attr("href")?, attr("media")))
 }
 
 /// `<link rel=stylesheet href>` (not alternate, not disabled), resolved.

@@ -770,6 +770,9 @@ impl ApplicationHandler<UserEvent> for Browser {
             deadline = [deadline, w.about_to_wait(now)].into_iter().flatten().min();
             live += w.tabs.live_count();
             live_web += w.tabs.live_web_count();
+            if let Some(at) = w.tabs.take_freed() {
+                self.compaction.follow(at);
+            }
         }
         // (The last page did not answer in time.)
         if let Some(idx) = self.windows.iter().position(|w| w.tabs.window_let_go()) {
@@ -780,7 +783,8 @@ impl ApplicationHandler<UserEvent> for Browser {
                 // Every handle trims the one process-wide shape cache.
                 lumen_text::LumenTextSystem::new().trim_caches();
             }
-            sys::compact_heaps();
+            // (It goes through all the heaps: not on this thread.)
+            std::thread::spawn(sys::compact_heaps);
         }
         match [deadline, self.compaction.deadline()]
             .into_iter()

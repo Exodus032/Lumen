@@ -2,8 +2,8 @@
 //! shell uses to detect changes.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lumen_common::image::{DecodedImage, ImageRef};
 use lumen_common::media::{ControlsState, MediaPart, VideoSurface};
@@ -22,6 +22,11 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// How long a reader waits for a picture that was let go.
+const RECALL: Duration = Duration::from_millis(300);
+/// A picture looked at this recently stays.
+const KEEP_MS: u64 = 3000;
+
 /// State shared between a player's threads and the page/paint/shell.
 pub struct SharedSurface {
     frame: Mutex<Option<ImageRef>>,
@@ -36,6 +41,15 @@ pub struct SharedSurface {
     presented: AtomicBool,
     /// The current frame at half the memory while nobody looks at it.
     packed: Mutex<Option<VideoFrame>>,
+    /// Near the viewport ([`VideoSurface::set_near`]).
+    near: AtomicBool,
+    /// The picture was let go: the decoder can bring it back…
+    gone: AtomicBool,
+    /// …and somebody waits for it.
+    recalled: AtomicBool,
+    arrived: Condvar,
+    /// Wakes the thread that decodes.
+    wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Played or moved to a position: the poster is over.
     touched: AtomicBool,
     /// Part of the media came from another origin without CORS: script may
@@ -60,6 +74,11 @@ impl SharedSurface {
             last_read_ms: AtomicU64::new(0),
             presented: AtomicBool::new(false),
             packed: Mutex::new(None),
+            near: AtomicBool::new(true),
+            gone: AtomicBool::new(false),
+            recalled: AtomicBool::new(false),
+            arrived: Condvar::new(),
+            wake: OnceLock::new(),
             touched: AtomicBool::new(false),
             opaque: AtomicBool::new(false),
         }
@@ -119,8 +138,45 @@ impl SharedSurface {
             debug_assert_eq!(decoded.pixels.len(), width as usize * height as usize * 4);
         }
         *slot = Some(image);
+        self.gone.store(false, Ordering::Release);
+        self.recalled.store(false, Ordering::Release);
+        self.arrived.notify_all();
         self.serial.fetch_add(1, Ordering::Release);
         self.presented.store(true, Ordering::Release);
+    }
+
+    /// `wake` tells the decoding thread that its picture is wanted again.
+    pub fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.wake.set(Box::new(wake));
+    }
+
+    fn wake(&self) {
+        if let Some(wake) = self.wake.get() {
+            wake();
+        }
+    }
+
+    /// The decoder rests, and can start again at this position: let go of
+    /// the picture if nobody is near it.
+    pub fn let_go(&self) {
+        if self.near.load(Ordering::Acquire) || self.read_recently(KEEP_MS) {
+            return;
+        }
+        // (`frame`, then `packed`: the order of `Self::frame`.)
+        let mut slot = self.frame.lock().unwrap_or_else(|e| e.into_inner());
+        let mut packed = self.packed.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.take().is_some() | packed.take().is_some() {
+            self.gone.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn gone(&self) -> bool {
+        self.gone.load(Ordering::Acquire)
+    }
+
+    /// The picture that was let go has to come back.
+    pub fn missed(&self) -> bool {
+        self.gone() && (self.near.load(Ordering::Acquire) || self.recalled.load(Ordering::Acquire))
     }
 
     /// Keep the current frame as NV12 until somebody looks at it.
@@ -157,11 +213,19 @@ impl SharedSurface {
     fn frame(&self) -> Option<ImageRef> {
         let mut slot = self.frame.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
-            let packed = self
-                .packed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()?;
+            let packed = self.packed.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let Some(packed) = packed else {
+                if self.gone() {
+                    self.recalled.store(true, Ordering::Release);
+                    self.wake();
+                    slot = self
+                        .arrived
+                        .wait_timeout_while(slot, RECALL, |slot| slot.is_none() && self.gone())
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                return slot.clone();
+            };
             let mut pixels = Vec::new();
             crate::yuv::to_rgba(&packed, &mut pixels);
             let mut image = DecodedImage::raster(packed.width, packed.height, pixels);
@@ -174,6 +238,7 @@ impl SharedSurface {
     /// Drop the current frame (e.g. after a seek until the first new frame).
     pub fn clear_frame(&self) {
         let mut slot = self.frame.lock().unwrap_or_else(|e| e.into_inner());
+        self.gone.store(false, Ordering::Release);
         if slot.take().is_some() {
             self.serial.fetch_add(1, Ordering::Release);
         }
@@ -252,6 +317,12 @@ impl VideoSurface for Surface {
     fn current_frame(&self) -> Option<ImageRef> {
         self.0.last_read_ms.store(now_ms(), Ordering::Release);
         self.0.frame()
+    }
+
+    fn set_near(&self, near: bool) {
+        if self.0.near.swap(near, Ordering::AcqRel) != near {
+            self.0.wake();
+        }
     }
 
     fn serial(&self) -> u64 {
