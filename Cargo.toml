@@ -283,3 +283,10 @@ idna.opt-level = "s"
 icu_normalizer.opt-level = "s"
 icu_properties.opt-level = "s"
 icu_collections.opt-level = "s"
+
+# Arithmetic on what the network sends stops instead of wrapping around (the
+# tests run that way everywhere). Not where pixels or script are worked on.
+lumen-net.overflow-checks = true
+lumen-rtc.overflow-checks = true
+lumen-media.overflow-checks = true
+lumen-sandbox.overflow-checks = true

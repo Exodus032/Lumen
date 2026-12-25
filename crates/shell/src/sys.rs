@@ -1259,6 +1259,7 @@ mod tests {
         use windows_sys::Win32::System::StationsAndDesktops::{
             CreateDesktopW, CreateWindowStationW, SetProcessWindowStation, SetThreadDesktop,
         };
+        use std::ptr::null;
         const NAME: &str = "sys::tests::text_goes_through_the_clipboard";
         const INSIDE: &str = "LUMEN_TEST_STATION";
         if std::env::var_os(INSIDE).is_none() {
@@ -1272,7 +1273,6 @@ mod tests {
         // SAFETY: a new station and desktop, for this process only.
         unsafe {
             const ALL: u32 = 0x1000_0000; // GENERIC_ALL
-            let null = std::ptr::null;
             let station = CreateWindowStationW(null(), 0, ALL, null());
             assert!(!station.is_null() && SetProcessWindowStation(station) != 0);
             let name = windows_sys::w!("test");

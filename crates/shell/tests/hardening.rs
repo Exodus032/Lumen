@@ -89,9 +89,10 @@ fn the_switch_turns_it_off() {
     assert_eq!(lumen.policy(ProcessExtensionPointDisablePolicy), 0);
 }
 
-/// The loader takes the libraries Lumen is linked with from System32 only.
+/// What the program file asks Windows' loader for: the libraries Lumen is
+/// linked with from System32 only, and shadow stacks.
 #[test]
-fn the_program_file_names_system32() {
+fn the_program_file_is_marked() {
     let file = std::fs::read(env!("CARGO_BIN_EXE_lumen")).unwrap();
     let u16_at = |at: usize| u16::from_le_bytes([file[at], file[at + 1]]);
     let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
@@ -100,20 +101,34 @@ fn the_program_file_names_system32() {
     // IMAGE_DLLCHARACTERISTICS: high-entropy addresses, any address, no
     // execution of data.
     assert_eq!(u16_at(optional + 70) & 0x160, 0x160);
-    // The tenth data directory: load configuration.
-    let directory = u32_at(optional + 112 + 10 * 8);
-    assert_ne!(directory, 0, "no load configuration");
     let sections = optional + usize::from(u16_at(pe + 20));
-    let offset = (0..usize::from(u16_at(pe + 6)))
-        .map(|i| sections + i * 40)
-        .find_map(|section| {
-            let start = u32_at(section + 12);
-            let size = u32_at(section + 16);
-            (start..start + size)
-                .contains(&directory)
-                .then(|| (directory - start + u32_at(section + 20)) as usize)
-        })
-        .expect("in a section");
+    let offset = |address: u32| {
+        (0..usize::from(u16_at(pe + 6)))
+            .map(|i| sections + i * 40)
+            .find_map(|section| {
+                let start = u32_at(section + 12);
+                let size = u32_at(section + 16);
+                (start..start + size)
+                    .contains(&address)
+                    .then(|| (address - start + u32_at(section + 20)) as usize)
+            })
+            .expect("in a section")
+    };
+    let directory = |index: usize| {
+        let at = optional + 112 + index * 8;
+        assert_ne!(u32_at(at), 0, "no directory {index}");
+        (offset(u32_at(at)), u32_at(at + 4) as usize)
+    };
+    const LOAD_CONFIG: usize = 10;
     const DEPENDENT_LOAD_FLAGS: usize = 78;
-    assert_eq!(u16_at(offset + DEPENDENT_LOAD_FLAGS), 0x800);
+    let (config, _) = directory(LOAD_CONFIG);
+    assert_eq!(u16_at(config + DEPENDENT_LOAD_FLAGS), 0x800);
+    // IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS with ..._CET_COMPAT.
+    const DEBUG: usize = 6;
+    let (debug, len) = directory(DEBUG);
+    let extended = (debug..debug + len)
+        .step_by(28)
+        .find(|entry| u32_at(entry + 12) == 20)
+        .expect("extended characteristics");
+    assert_eq!(u32_at(u32_at(extended + 24) as usize) & 1, 1);
 }

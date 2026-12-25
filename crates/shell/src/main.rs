@@ -15,7 +15,7 @@ use lumen_shell::history::GlobalHistory;
 use lumen_shell::settings::Settings;
 
 /// The part of the program file that tells Windows' loader how to load it.
-/// (GNU ld puts whatever has this name there.) Only one field is used: the
+/// (The linker takes whatever has this name.) Only one field is used: the
 /// libraries Lumen is linked with come from System32, so that a file of the
 /// same name next to `lumen.exe`, say in the downloads folder, is not run.
 /// Nothing in `main` would be early enough for that.
