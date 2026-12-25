@@ -23,7 +23,7 @@ use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DialogReply, DialogRequest, Disposition, EngineEvent,
     SessionEntry,
 };
-use lumen_common::net::Client;
+use lumen_common::net::{Client, Initiator};
 use lumen_common::script::{
     ACTIVATION_TIME, CustomHighlight, DomEvent, ElementScroll, EventTarget, ImageState,
     NavigationTiming, PostedMessage, ScriptHost, ScrollAlignment, ViewportInfo,
@@ -35,7 +35,7 @@ use lumen_common::style::{
     StyleDamage, StyleInput, StyleMap, Stylesheet,
 };
 use lumen_common::text::FontScope;
-use lumen_common::{EngineServices, Url};
+use lumen_common::{EngineServices, Url, external};
 
 use crate::css::{self, SheetDecl};
 use crate::engine::{Commands, Outbox, layout_page};
@@ -4102,6 +4102,9 @@ impl ScriptHost for DocState {
         if client.csp != self.doc.csp {
             client.set_policies(self.doc.csp.clone());
         }
+        if let Initiator::Origin(source) = &mut client.initiator {
+            source.gesture = self.activation();
+        }
         client
     }
 
@@ -4117,6 +4120,12 @@ impl ScriptHost for DocState {
         if self.departs(&event) {
             return;
         }
+        let external = matches!(
+            &event,
+            EngineEvent::OpenUrl { url, .. }
+                | EngineEvent::OpenPopup { url, .. }
+                | EngineEvent::NavigatePopup { url, .. } if external::is_external(url)
+        );
         match &event {
             EngineEvent::HistoryUpdate { replace, .. } => self.note_entry(!replace),
             EngineEvent::HistoryTraverse(0) => self.note_agreed(None),
@@ -4125,7 +4134,11 @@ impl ScriptHost for DocState {
                 disposition: Disposition::CurrentTab,
                 url,
                 ..
-            } if self.user_activated && self.place.is_frame() && url.scheme() != "javascript" => {
+            } if self.user_activated
+                && self.place.is_frame()
+                && !external
+                && url.scheme() != "javascript" =>
+            {
                 self.place.push_next();
             }
             // A `javascript:` URL runs in the document that asked, never in
@@ -4203,10 +4216,15 @@ impl ScriptHost for DocState {
             _ => {}
         }
         if let EngineEvent::OpenPopup { handle, name, .. } = &event
+            && !external
             && !name.is_empty()
             && !self.place.is_frame()
         {
             self.popups.insert(name.clone(), *handle);
+        }
+        if external {
+            // (One gesture opens one program; `Source::gesture` tells.)
+            self.consume_activation();
         }
         self.out.emit(event);
     }
@@ -4606,8 +4624,11 @@ impl ScriptHost for DocState {
         let Some(url) = self.doc.resolve_url(url).filter(|_| !self.dismissed()) else {
             return false;
         };
-        self.frame_bridge
-            .navigate_child(element, url, self.client().initiator)
+        let initiator = self.client().initiator;
+        if external::is_external(&url) {
+            self.consume_activation();
+        }
+        self.frame_bridge.navigate_child(element, url, initiator)
     }
 
     fn post_to_parent(&mut self, message: PostedMessage, target_origin: &str) -> bool {

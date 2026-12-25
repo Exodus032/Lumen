@@ -26,7 +26,7 @@ use lumen_common::security::{DocSecurity, PermissionsPolicy, Sandbox};
 use lumen_common::site;
 use lumen_common::style::{MediaContext, StyleInput, Stylesheet};
 use lumen_common::text::FontScope;
-use lumen_common::{Error, Origin, Url};
+use lumen_common::{Error, Origin, Url, external};
 
 use crate::css::{self, SheetDecl};
 use crate::docs;
@@ -176,6 +176,10 @@ impl Engine {
             });
             return;
         }
+        if external::is_external(&url) {
+            self.open_elsewhere(url, kind, initiator);
+            return;
+        }
         if (post.is_some() || !self.stays_within(&url, kind, &entry)) && !self.may_go_to(&url, kind)
         {
             return;
@@ -267,7 +271,7 @@ impl Engine {
     }
 
     /// The restrictions of the documents loaded here.
-    fn document_sandbox(&self) -> Sandbox {
+    pub(crate) fn document_sandbox(&self) -> Sandbox {
         self.frame_parent
             .as_ref()
             .map_or(self.sandbox, |p| p.container.sandbox)
@@ -276,7 +280,7 @@ impl Engine {
     /// What the policies of the document this frame is in, and those of the
     /// form being submitted, ask of the navigation to `url` (upgraded here
     /// if they say so).
-    fn navigation_checks(
+    pub(crate) fn navigation_checks(
         &self,
         url: &mut Url,
         kind: LoadKind,
@@ -706,6 +710,9 @@ impl Engine {
             now.state = None;
         }
         self.document_initiator = Some(initiator.clone());
+        if !self.place.is_frame() {
+            self.place.set_history_length(entry.length);
+        }
         self.commit(&final_url, &security.origin);
 
         // JavaScript is decided once per navigation; the document keeps it
@@ -1030,6 +1037,15 @@ impl Engine {
     /// `LoadFailed`, then an error page (and its title) in place of the
     /// document. Its "Try again" link repeats the request of `initiator`.
     fn fail(&mut self, url: Url, error: Error, initiator: Initiator) {
+        if let Error::External(to) = &error
+            && let Ok(to) = Url::parse(to)
+        {
+            // (The document stays, as if stopped.)
+            self.loading = Some(url);
+            self.abort_load();
+            self.hand_over(to, initiator);
+            return;
+        }
         self.leave();
         self.load = None;
         self.loading = None;

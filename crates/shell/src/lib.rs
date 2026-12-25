@@ -48,6 +48,7 @@ mod context_menu;
 mod dialog;
 mod discard;
 mod downloads;
+mod external;
 mod files;
 mod find;
 mod frame;

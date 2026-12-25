@@ -388,6 +388,9 @@ pub struct Source {
     /// The document's restrictions (a download needs `allow-downloads` where
     /// it was asked for, too).
     pub sandbox: Sandbox,
+    /// The user had just acted on the document: it may ask to open another
+    /// program.
+    pub gesture: bool,
 }
 
 impl From<Origin> for Source {
@@ -398,6 +401,7 @@ impl From<Origin> for Source {
             form: None,
             referrer: None,
             sandbox: Sandbox::NONE,
+            gesture: false,
         }
     }
 }

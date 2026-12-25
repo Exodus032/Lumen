@@ -10,6 +10,9 @@ pub enum Error {
     InvalidUrl(String),
     /// URL scheme not supported (e.g. `ftp:`, `javascript:`).
     UnsupportedScheme(String),
+    /// The server redirected the navigation to this address of another program
+    /// ([`crate::external`]).
+    External(String),
     /// DNS, connect, TLS or protocol failure.
     Network(String),
     /// The operation exceeded its time budget.
@@ -39,6 +42,7 @@ impl fmt::Display for Error {
         match self {
             Error::InvalidUrl(s) => write!(f, "invalid URL: {s}"),
             Error::UnsupportedScheme(s) => write!(f, "unsupported URL scheme: {s}"),
+            Error::External(s) => write!(f, "an address of another program: {s}"),
             Error::Network(s) => write!(f, "network error: {s}"),
             Error::Timeout => f.write_str("timed out"),
             Error::Status(code) => write!(f, "HTTP error {code}"),

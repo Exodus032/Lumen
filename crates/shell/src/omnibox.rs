@@ -4,9 +4,9 @@
 
 use std::ops::Range;
 
-use lumen_common::Url;
 use lumen_common::msg::{Key, Modifiers, NamedKey};
 use lumen_common::text::ShapedText;
+use lumen_common::{Url, external};
 
 use crate::history::{Completion, GlobalHistory};
 use crate::keys;
@@ -49,7 +49,7 @@ pub const DEFAULT_SEARCH: &str = "https://html.duckduckgo.com/html/?q=%s";
 ///
 /// Rules, in order:
 /// 0. `view-source:<input>` → `view-source:` + the URL `<input>` stands for
-///    by rules 1–5 (`view-source:example.com` → `view-source:https://example.com/`);
+///    by rules 1–6 (`view-source:example.com` → `view-source:https://example.com/`);
 /// 1. explicit `http:`, `https:`, `file:`, `about:`, `data:` → parsed as is;
 /// 2. absolute Windows paths (`C:\x.html`, `C:/x.html`) → `file:` URL;
 /// 3. input containing whitespace → search;
@@ -57,7 +57,8 @@ pub const DEFAULT_SEARCH: &str = "https://html.duckduckgo.com/html/?q=%s";
 /// 5. host-looking input (`example.com`, `example.com/path`, `localhost:8080`,
 ///    `10.0.0.1`, `[::1]:80`) → `https://` added, except loopback/private/
 ///    dotless hosts which get `http://` (dev servers rarely speak TLS);
-/// 6. otherwise → search.
+/// 6. an address some program is registered for (`mailto:a@b.c`) → that;
+/// 7. otherwise → search.
 ///
 /// A leading `?` forces a search for the rest (Ctrl+K / Ctrl+E start one).
 pub fn classify(input: &str, search_template: &str) -> Option<Url> {
@@ -90,7 +91,7 @@ pub fn www_com_url(input: &str) -> Option<Url> {
     Url::parse(&format!("https://www.{bare}.com{rest}")).ok()
 }
 
-/// Rules 1–5 of [`classify`]: the URL `input` stands for, or `None` when it
+/// Rules 1–6 of [`classify`]: the URL `input` stands for, or `None` when it
 /// is blank or would be searched.
 pub fn input_url(input: &str) -> Option<Url> {
     let s = input.trim();
@@ -121,7 +122,12 @@ pub fn input_url(input: &str) -> Option<Url> {
     {
         return Some(url);
     }
-    let local = host_kind(s)?;
+    let Some(local) = host_kind(s) else {
+        // (`mailto:a@b.c`, if a program opens those.)
+        return Url::parse(s).ok().filter(|url| {
+            external::launchable(url).is_some() && crate::external::program(url.scheme()).is_some()
+        });
+    };
     let scheme = if local { "http" } else { "https" };
     Url::parse(&format!("{scheme}://{s}")).ok()
 }
@@ -642,6 +648,10 @@ mod tests {
         assert_eq!(c("example.com"), "https://example.com/");
         assert_eq!(c("  example.com/a?b=1 "), "https://example.com/a?b=1");
         assert_eq!(c("localhost:8080"), "http://localhost:8080/");
+        // (`external::program` knows `mailto` here.)
+        assert_eq!(c("mailto:a@b.c"), "mailto:a@b.c");
+        assert!(c("nosuch:thing").starts_with("https://"));
+        assert!(c("search-ms:thing").starts_with("https://"));
         assert_eq!(c("localhost"), "http://localhost/");
         assert_eq!(c("foo bar"), "https://html.duckduckgo.com/html/?q=foo+bar");
         assert_eq!(c("foo"), "https://html.duckduckgo.com/html/?q=foo");

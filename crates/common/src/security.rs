@@ -68,21 +68,28 @@ impl Sandbox {
     pub const TOP_NAVIGATION_BY_USER: Sandbox = Sandbox(1 << 7);
     /// No `allow-modals`.
     pub const MODALS: Sandbox = Sandbox(1 << 8);
+    /// None of `allow-popups`, `allow-top-navigation` and
+    /// `allow-top-navigation-to-custom-protocols`: it opens no other program
+    /// ([`crate::external`]).
+    pub const PROGRAMS: Sandbox = Sandbox(1 << 10);
     /// No `allow-pointer-lock`.
     pub const POINTER_LOCK: Sandbox = Sandbox(1 << 9);
 
     /// The restrictions of a `sandbox` attribute value.
     pub fn parse(attr: &str) -> Sandbox {
-        let mut bits = 0b11_1111_1111;
+        let mut bits = 0b111_1111_1111;
         for token in attr.split_ascii_whitespace() {
             let allowed = match token.to_ascii_lowercase().as_str() {
                 "allow-same-origin" => Sandbox::ORIGIN,
                 "allow-scripts" => Sandbox::SCRIPTS,
                 "allow-forms" => Sandbox::FORMS,
-                "allow-popups" => Sandbox::POPUPS,
+                "allow-popups" => Sandbox::POPUPS | Sandbox::PROGRAMS,
                 "allow-popups-to-escape-sandbox" => Sandbox::POPUPS_INHERIT,
                 "allow-downloads" => Sandbox::DOWNLOADS,
-                "allow-top-navigation" => Sandbox::TOP_NAVIGATION | Sandbox::TOP_NAVIGATION_BY_USER,
+                "allow-top-navigation" => {
+                    Sandbox::TOP_NAVIGATION | Sandbox::TOP_NAVIGATION_BY_USER | Sandbox::PROGRAMS
+                }
+                "allow-top-navigation-to-custom-protocols" => Sandbox::PROGRAMS,
                 "allow-top-navigation-by-user-activation" => Sandbox::TOP_NAVIGATION_BY_USER,
                 "allow-modals" => Sandbox::MODALS,
                 "allow-pointer-lock" => Sandbox::POINTER_LOCK,

@@ -398,7 +398,9 @@ pub(crate) fn is_interactive(doc: &Document, id: NodeId) -> bool {
     }
     match el.name.as_str() {
         "a" => el.has_attr("href"),
-        "button" | "select" | "textarea" | "label" | "details" | "embed" | "iframe" | "frame" => true,
+        "button" | "select" | "textarea" | "label" | "details" | "embed" | "iframe" | "frame" => {
+            true
+        }
         "input" => InputType::of(el) != Some(InputType::Hidden),
         _ => false,
     }
@@ -1752,8 +1754,6 @@ pub(crate) enum Plan {
     },
     /// A `javascript:` action: run it in the page.
     JavaScript(Url),
-    /// Ignored (`mailto:`): a console note.
-    Note(String),
 }
 
 fn submitter_attr<'a>(
@@ -1800,11 +1800,6 @@ pub(crate) fn plan_submission(
     if url.scheme() == "javascript" {
         return Some(Plan::JavaScript(url));
     }
-    if url.scheme() == "mailto" {
-        return Some(Plan::Note(format!(
-            "Lumen does not open mail clients; form submission to {url} ignored."
-        )));
-    }
     let target = submitter
         .and_then(|s| attr(doc, s, "formtarget"))
         .or_else(|| attr(doc, form, "target"))
@@ -1827,6 +1822,19 @@ pub(crate) fn plan_submission(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    if url.scheme() == "mailto" {
+        let body = mail_body(&entries, enctype == "text/plain");
+        let query = match url.query().filter(|q| !q.is_empty()) {
+            Some(query) => format!("{query}&{body}"),
+            None => body,
+        };
+        url.set_query(Some(&query));
+        return Some(Plan::Open {
+            url,
+            target,
+            post: None,
+        });
+    }
     let (content_type, body) = match enctype.as_str() {
         "multipart/form-data" => (
             format!("multipart/form-data; boundary={boundary}"),
@@ -1845,6 +1853,23 @@ pub(crate) fn plan_submission(
     })
 }
 
+/// The `body=` a form posted to `mailto:` writes the letter with, as Chromium
+/// has it: `text/plain` is read as if it were url-encoded and ends with an
+/// empty line; anything else counts as url-encoded.
+fn mail_body(entries: &[(String, EntryValue)], plain: bool) -> String {
+    let mut text = urlencoded(entries);
+    if plain {
+        text = String::from_utf8_lossy(&text_plain(entries))
+            .replace('&', "\r\n")
+            .replace('+', " ");
+        let decoded = lumen_common::net::percent_decode(text.as_bytes());
+        text = String::from_utf8_lossy(&decoded).into_owned() + "\r\n";
+    }
+    let mut out = "body=".to_owned();
+    urlencode_into(&mut out, &crlf(&text));
+    out.replace('+', "%20")
+}
+
 /// Elements with an `autofocus` attribute, in tree order.
 pub(crate) fn autofocus_candidates(doc: &Document) -> Vec<NodeId> {
     doc.descendants(NodeId::ROOT)
@@ -1860,6 +1885,69 @@ mod tests {
     use lumen_common::fakes::DocBuilder;
 
     use super::*;
+
+    /// (What Chromium 159 navigates to.)
+    #[test]
+    fn a_form_writes_a_letter() {
+        let old = "mailto:x@y.z?subject=s%20t";
+        let coded = "a%3Db%2Bc%252Bd%2526%2525%253D1%26t%3Dl1%250D%250Al2";
+        let plain = "a%3Db%20c%20d%0D%0A%25%3D1%0D%0At%3Dl1%0D%0Al2%0D%0A%0D%0A";
+        for (method, enctype, action, expected) in [
+            (
+                "get",
+                "",
+                old,
+                "mailto:x@y.z?a=b+c%2Bd%26%25%3D1&t=l1%0D%0Al2".to_owned(),
+            ),
+            ("post", "", old, format!("{old}&body={coded}")),
+            (
+                "post",
+                "",
+                "mailto:x@y.z",
+                format!("mailto:x@y.z?body={coded}"),
+            ),
+            ("post", "text/plain", old, format!("{old}&body={plain}")),
+            (
+                "post",
+                "multipart/form-data",
+                old,
+                format!("{old}&body={coded}"),
+            ),
+        ] {
+            let doc = DocBuilder::new("https://a.test/")
+                .open("html", &[])
+                .open("body", &[])
+                .open(
+                    "form",
+                    &[
+                        ("id", "f"),
+                        ("method", method),
+                        ("enctype", enctype),
+                        ("action", action),
+                    ],
+                )
+                .open("input", &[("name", "a"), ("value", "b c+d&%=1")])
+                .close()
+                .open(
+                    "input",
+                    &[("type", "hidden"), ("name", "t"), ("value", "l1\nl2")],
+                )
+                .close()
+                .close()
+                .close()
+                .close()
+                .finish();
+            let form = doc.element_by_id("f").unwrap();
+            let plan = plan_submission(&doc, form, None, (0, 0), "B", None);
+            let Some(Plan::Open {
+                url, post: None, ..
+            }) = plan
+            else {
+                panic!("{plan:?}");
+            };
+            assert_eq!(url.as_str(), expected, "{method} {enctype}");
+        }
+    }
 
     fn form_doc(f: impl FnOnce(DocBuilder) -> DocBuilder) -> (Document, NodeId) {
         let b = DocBuilder::new("https://a.test/page?old=1#frag")

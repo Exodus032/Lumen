@@ -83,6 +83,14 @@ impl DocState {
         }
     }
 
+    /// `history.length` of a tab's document is that of the entry it shows: a
+    /// navigation that commits nothing leaves it alone.
+    fn show_history_length(&self) {
+        if !self.place.is_frame() {
+            self.place.set_history_length(self.entry.length);
+        }
+    }
+
     /// The current entry changed, or (`pushed`) another one follows it.
     pub(crate) fn note_entry(&mut self, pushed: bool) {
         if !self.place.is_frame() {
@@ -260,6 +268,7 @@ impl Engine {
                 ..entry.clone()
             };
             st.commit_same_document(url);
+            st.show_history_length();
             let (document, origin) = (st.entry.document, st.doc.origin());
             st.entry.nav.show(url.clone(), document, origin);
             st.entry.manual_scroll
@@ -296,6 +305,7 @@ impl Engine {
             let mut st = state.borrow_mut();
             st.entry = entry.clone();
             st.commit_same_document(url);
+            st.show_history_length();
             !entry.manual_scroll && !std::mem::replace(&mut st.scroll_restored, true)
         };
         self.emit(EngineEvent::NavigationCommitted { url: url.clone() });

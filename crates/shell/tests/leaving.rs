@@ -85,6 +85,13 @@ impl Fetcher for Web {
             }
         };
         self.0.lock().unwrap().push(shown.trim_end().to_owned());
+        if url.path() == "/redirect" {
+            walk.redirect(302, Some(&get("to")))?;
+            unreachable!("redirects here lead to other programs");
+        }
+        if url.path() == "/slow" {
+            std::thread::sleep(Duration::from_millis(500));
+        }
         let mut headers = vec![("Content-Type".to_owned(), "text/html".to_owned())];
         if !get("pp").is_empty() {
             headers.push(("Permissions-Policy".to_owned(), get("pp")));
@@ -155,6 +162,8 @@ struct Tab {
     /// What the user answers "Leave site?".
     leave: bool,
     logs: Vec<String>,
+    /// What came while waiting for something else.
+    external: Vec<String>,
     services: EngineServices,
     storage: SessionStorage,
 }
@@ -183,6 +192,7 @@ impl Tab {
             url: Url::parse("about:blank").unwrap(),
             leave: true,
             logs: Vec::new(),
+            external: Vec::new(),
             services,
             storage: SessionStorage::default(),
         };
@@ -275,6 +285,9 @@ impl Tab {
             }
             if done(&event) {
                 return Some(event);
+            }
+            if let EngineEvent::External { url, initiator } = event {
+                (self.external).push(format!("{url} for {}", initiator.serialized()));
             }
         }
     }
@@ -836,4 +849,217 @@ fn session_storage_has_chromes_limits() {
         tab.eval("said"),
         "SecurityError: Failed to read the 'sessionStorage' property from 'Window': The document is sandboxed and lacks the 'allow-same-origin' flag."
     );
+}
+
+const GESTURE: &str = "Not allowed to launch 'x-app:' because a user gesture is required.";
+const SANDBOX: &str = "Navigation to external protocol blocked by sandbox, because it doesn't contain any of: 'allow-top-navigation-to-custom-protocols', 'allow-top-navigation-by-user-activation', 'allow-top-navigation', or 'allow-popups'. See https://chromestatus.com/feature/5680742077038592 and https://chromeenterprise.google/policies/#SandboxExternalProtocolBlocked";
+
+impl Tab {
+    /// Run `js` in a click, or without one; the programs it asks for.
+    fn external(&mut self, js: &str, click: bool) -> Vec<String> {
+        if click {
+            self.eval(&format!(
+                "document.querySelector('#b').onclick = () => {{ (0, eval)({js:?}) }}; 0"
+            ));
+            self.send(EngineCommand::Eval {
+                source: "0".to_owned(),
+            });
+            self.click(20.0);
+        } else {
+            self.eval(&format!("(0, eval)({js:?}); 0"));
+        }
+        self.asked(Duration::from_millis(1200))
+    }
+
+    fn asked(&mut self, time: Duration) -> Vec<String> {
+        let deadline = Instant::now() + time;
+        let mut asked = std::mem::take(&mut self.external);
+        while let Some(event) = self.wait(
+            |e| matches!(e, EngineEvent::External { .. }),
+            deadline.saturating_duration_since(Instant::now()),
+        ) {
+            if let EngineEvent::External { url, initiator } = event {
+                asked.push(format!("{url} for {}", initiator.serialized()));
+            }
+        }
+        asked
+    }
+}
+
+#[test]
+fn an_address_of_another_program_leaves_the_page_alone() {
+    let web = Arc::new(Web::default());
+    let x = "listen(LEAVING); navigation.onnavigate = e => rec('navigate ' + e.destination.url); window.kept = 1; const make = (tag, o) => Object.assign(document.createElement(tag), o)";
+    let start = page(A, &[("n", "T"), ("x", x), ("f", &page(A, &[("n", "F")]))]);
+    let mut tab = Tab::open(&web, &start);
+    tab.eval("history.pushState(1, '', '#p'); 0");
+    let shown = "2 https://a.test/p #p 1 T";
+    let state = "[history.length, location.origin + location.pathname, location.hash, kept, document.title].join(' ')";
+    let shown = shown.replace("2 ", &format!("{} ", tab.eval("String(history.length)")));
+    tab.told();
+    let app = "x-app:y for https://a.test";
+    let ask = asks("T");
+    let event = "T navigate x-app:y";
+    let here: &[&str] = &[event, &ask];
+    for (js, expected, events) in [
+        ("location.href = 'x-app:y'", app, here),
+        ("location.replace('x-app:y')", app, here),
+        ("open('x-app:y', '_self')", app, here),
+        ("make('a', { href: 'x-app:y' }).click()", app, here),
+        (
+            "document.body.append(make('form', { action: 'x-app:y', id: 'g', innerHTML: '<input name=i value=1>' })); document.querySelector('#g').submit()",
+            "x-app:y?i=1 for https://a.test",
+            &["T navigate x-app:y?i=1", &ask],
+        ),
+        (
+            "location.href = '/redirect?to=x-app:y'",
+            app,
+            &["T navigate https://a.test/redirect?to=x-app:y", &ask],
+        ),
+        (
+            "document.head.append(make('meta', { httpEquiv: 'refresh', content: '0;url=x-app:y' }))",
+            app,
+            &[&ask],
+        ),
+        ("frames[0].location = 'x-app:y'", app, &[]),
+        (
+            "document.body.append(make('iframe', { src: 'x-app:y', onload: () => rec('frame load') }))",
+            app,
+            &[],
+        ),
+        (
+            "location.href = 'c:/windows/a.exe'",
+            "",
+            &["T navigate c:/windows/a.exe", &ask],
+        ),
+    ] {
+        assert_eq!(tab.external(js, true).join(", "), expected, "{js}");
+        assert_eq!(tab.told(), events, "{js}");
+        assert_eq!(tab.eval(state), shown, "{js}");
+        tab.console();
+        if js.contains("frames[0]") {
+            assert_eq!(tab.eval("frames[0].document.title"), "F");
+            continue;
+        }
+        if js.contains("refresh") || js.contains("iframe") {
+            // (A document refreshes once; a new frame does not use the
+            // gesture of the page up, but the shell asks once only.)
+            continue;
+        }
+        // The same without the user.
+        assert_eq!(tab.external(js, false), [""; 0], "{js}");
+        let refusal = match js.contains("c:/") {
+            true => "Not allowed to launch 'c:' because a user gesture is required.",
+            false => GESTURE,
+        };
+        assert_eq!(tab.told(), events, "{js}");
+        assert_eq!(tab.console(), [refusal], "{js}");
+        assert_eq!(tab.eval(state), shown, "{js}");
+    }
+    tab.go(&page(A, &[("n", "T"), ("x", x)]));
+    tab.told();
+    let frame =
+        "document.body.append(make('iframe', { src: 'x-app:y', onload: () => rec('frame load') }))";
+    assert_eq!(tab.external(frame, false), [""; 0]);
+    assert_eq!(
+        (tab.told(), tab.console()),
+        (vec![], vec![GESTURE.to_owned()])
+    );
+    tab.go(&start);
+    tab.eval("history.pushState(1, '', '#p'); 0");
+    let shown = tab.eval(state);
+    // One gesture opens one.
+    let twice = "location.href = 'x-app:1'; location.href = 'x-app:2'";
+    assert_eq!(tab.external(twice, true), ["x-app:1 for https://a.test"]);
+    assert_eq!(tab.console(), [GESTURE]);
+    // What was loading is given up; subresources are nobody's business.
+    let slow = "location.href = '/slow'; setTimeout(() => location.href = 'x-app:y', 100)";
+    assert_eq!(tab.external(slow, true), [app]);
+    assert_eq!(tab.eval(state), shown);
+    let sub = "new Image().src = 'x-app:y'; fetch('x-app:y').catch(() => {}); fetch('/redirect?to=x-app:y').catch(() => {})";
+    assert_eq!(tab.external(sub, true), [""; 0]);
+    // Who prefers to stay is not asked for the program either.
+    tab.eval("onbeforeunload = e => e.preventDefault(); 0");
+    tab.leave = false;
+    assert_eq!(tab.external("location.href = 'x-app:y'", true), [""; 0]);
+    tab.leave = true;
+    assert_eq!(tab.external("location.href = 'x-app:y'", true), [app]);
+    // The user typed it: no gesture, no page.
+    tab.eval("onbeforeunload = null; 0");
+    let typed = |tab: &mut Tab, url: &str| {
+        tab.navigate(
+            Url::parse(url).unwrap(),
+            LoadKind::Normal,
+            Initiator::Browser,
+        );
+        tab.asked(Duration::from_millis(500))
+    };
+    assert_eq!(typed(&mut tab, "x-app:y"), ["x-app:y for null"]);
+    assert_eq!(
+        typed(&mut tab, &format!("{A}/redirect?to=x-app:y")),
+        ["x-app:y for null"]
+    );
+    assert_eq!(tab.eval(state), shown);
+}
+
+#[test]
+fn a_sandboxed_frame_opens_programs_with_a_token_only() {
+    let web = Arc::new(Web::default());
+    let mut tab = Tab::open(&web, &page(A, &[("n", "T")]));
+    let own = "location.href = 'x-app:y'";
+    let top = "try { top.location.href = 'x-app:y' } catch {}";
+    for (token, js, expected) in [
+        ("", own, Err(SANDBOX)),
+        ("allow-popups", own, Ok(())),
+        ("allow-top-navigation", own, Ok(())),
+        ("allow-top-navigation-by-user-activation", own, Ok(())),
+        ("allow-top-navigation-to-custom-protocols", own, Ok(())),
+        ("allow-popups", "open('x-app:y')", Ok(())),
+        ("allow-top-navigation", top, Ok(())),
+        ("allow-popups", top, Err("")),
+        (
+            "allow-top-navigation-to-custom-protocols",
+            "open('x-app:y')",
+            Err(""),
+        ),
+    ] {
+        let src = page(
+            X,
+            &[
+                ("n", "X"),
+                ("x", &format!("onmousedown = () => {{ {js} }}")),
+            ],
+        );
+        tab.go(&page(A, &[("n", "T")]));
+        tab.eval(&format!(
+            "const f = document.createElement('iframe'); f.sandbox = 'allow-scripts {token}'; f.src = {src:?}; f.style = 'position:fixed;left:200px;top:0;width:150px;height:100px;border:0'; f.onload = () => {{ window.there = 1 }}; document.body.append(f); 0"
+        ));
+        while tab.eval("String(window.there)") != "1" {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        tab.settle();
+        tab.console();
+        tab.click(220.0);
+        // (`open` is the shell's to refuse or to ask for.)
+        let opened = |e: &EngineEvent| match e {
+            EngineEvent::External { url, .. }
+            | EngineEvent::OpenSandboxed { url, .. }
+            | EngineEvent::OpenPopup { url, .. }
+            | EngineEvent::OpenUrl {
+                url,
+                disposition: Disposition::NewForegroundTab,
+                ..
+            } => url.scheme() == "x-app",
+            _ => false,
+        };
+        let asked = std::mem::take(&mut tab.external).len() as u32
+            + u32::from(tab.wait(opened, Duration::from_millis(700)).is_some());
+        assert_eq!(asked, u32::from(expected.is_ok()), "{token} {js}");
+        if let Err(why) = expected
+            && !why.is_empty()
+        {
+            assert_eq!(tab.console(), [why], "{token} {js}");
+        }
+        assert_eq!(tab.eval("document.title"), "T");
+    }
 }

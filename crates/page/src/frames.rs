@@ -1207,6 +1207,9 @@ impl Engine {
                     self.frames[i].guarded = guarded;
                 }
             }
+            EngineEvent::External { url, initiator } => {
+                self.emit(EngineEvent::External { url, initiator });
+            }
             EngineEvent::CopiedSession(storage) => self.copied_session = Some(storage),
             // A frame's popup opens as a plain new tab (the frame realm is
             // not reachable through the shell's window routing).
@@ -1451,6 +1454,23 @@ impl Engine {
     fn used_within(&self) {
         if let Some(state) = self.state() {
             state.borrow_mut().user_activated = true;
+        }
+    }
+
+    /// The user acts in the document of `origin` around: that counts for its
+    /// frames of the same origin (they are on this thread), which script
+    /// navigates as if they did it themselves.
+    pub(crate) fn activate_frames(&self, origin: &Origin) {
+        for runtime in self.frames.iter().filter_map(|slot| slot.runtime.as_ref()) {
+            let Some(Ok(frame)) = runtime.local.as_ref().map(|f| f.try_borrow()) else {
+                continue;
+            };
+            if let Some(state) = frame.state()
+                && state.borrow().doc.origin() == *origin
+            {
+                state.borrow_mut().activated_at = Some(Instant::now());
+            }
+            frame.activate_frames(origin);
         }
     }
 
