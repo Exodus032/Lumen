@@ -116,19 +116,32 @@ pub fn unprotect_data(_blob: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Return free committed heap memory to the OS (`HeapCompact` on every
-/// process heap; ≈ 0.4 ms). Called a moment after a tab's engine shut down.
+/// process heap, then the caches in front of them). Called a moment after a
+/// tab's engine shut down or a page finished loading.
 #[cfg(windows)]
 pub fn compact_heaps() {
-    use windows_sys::Win32::System::Memory::{GetProcessHeaps, HeapCompact};
+    use windows_sys::Win32::System::Memory::{
+        GetProcessHeaps, HeapCompact, HeapOptimizeResources, HeapSetInformation,
+    };
     let mut heaps = [std::ptr::null_mut(); 64];
     // SAFETY: `GetProcessHeaps` writes at most `heaps.len()` handles into the
     // live array and returns the total count (clamped below); `HeapCompact`
-    // only coalesces free blocks of a valid heap handle of this process.
+    // only coalesces free blocks of a valid heap handle of this process;
+    // `HeapSetInformation` reads the live 8 bytes it is given.
     unsafe {
         let n = (GetProcessHeaps(heaps.len() as u32, heaps.as_mut_ptr()) as usize).min(heaps.len());
         for &heap in &heaps[..n] {
             HeapCompact(heap, 0);
         }
+        // `HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version: 1, Flags: 0 }`,
+        // for all heaps of the process.
+        let info = [1u32, 0];
+        HeapSetInformation(
+            std::ptr::null_mut(),
+            HeapOptimizeResources,
+            info.as_ptr().cast(),
+            size_of_val(&info),
+        );
     }
 }
 

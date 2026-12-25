@@ -131,4 +131,8 @@ impl ImageDecoder for ImageCodec {
     fn decode(&self, bytes: &[u8], content_type: Option<&str>) -> Result<DecodedImage> {
         codec::decode(bytes, content_type)
     }
+
+    fn still_size(&self, bytes: &[u8]) -> Option<(u32, u32)> {
+        codec::still_size(bytes)
+    }
 }

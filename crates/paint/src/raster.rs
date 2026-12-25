@@ -24,7 +24,7 @@
 
 use lumen_common::display::{
     CornerRadii, DecorationLine, DecorationRun, DisplayItem, DisplayList, FrameBufferMut, GlyphRun,
-    Icon, ImageTiling, RasterParams,
+    Icon, ImageTiling, RasterParams, object_fit_rect,
 };
 use lumen_common::display::{MaskPaint, MaskSource};
 use lumen_common::geom::{AxisTransform, EdgeSizes, Edges, Point, Rect};
@@ -167,8 +167,8 @@ impl VectorCache {
     }
 }
 
-/// Pixels to draw an image with: a raster image's own bitmap, an animated
-/// image's current frame, or a render of a vector image at the drawn device
+/// Pixels to draw an image with: a raster image's own bitmap or the mip
+/// level of a stored one, an animated image's current frame, or a render of a vector image at the drawn device
 /// size.
 struct ImagePixels {
     data: PixelData,
@@ -218,6 +218,15 @@ impl ImagePixels {
                         data: PixelData::Frame(frame),
                         width: image.width,
                         height: image.height,
+                        part: None,
+                    });
+                }
+                if let Some(stored) = &image.stored {
+                    let mip = stored.pixels(stored.level_for(device_w, device_h))?;
+                    return Some(ImagePixels {
+                        data: PixelData::Frame(mip.pixels),
+                        width: mip.width,
+                        height: mip.height,
                         part: None,
                     });
                 }
@@ -3743,37 +3752,6 @@ fn full_turn(stops: Vec<Stop>, repeating: bool) -> Vec<Stop> {
     window(&all, 0.0, 1.0, 1.0)
 }
 
-/// Where an image of `natural` size is drawn inside `content` under
-/// `object-fit`/`object-position` (CSS Images 3 §4). `Fill` stretches; the
-/// other modes keep the ratio and place the box by `position` in the free
-/// space (which is negative for `cover`).
-fn object_fit_rect(
-    content: Rect,
-    natural: (f32, f32),
-    fit: ObjectFit,
-    position: (LengthPercentage, LengthPercentage),
-) -> Rect {
-    let (bw, bh) = (content.width, content.height);
-    let (iw, ih) = natural;
-    if !(iw > 0.0 && ih > 0.0 && bw > 0.0 && bh > 0.0) {
-        return content;
-    }
-    let scale = match fit {
-        ObjectFit::Fill => None,
-        ObjectFit::Contain => Some((bw / iw).min(bh / ih)),
-        ObjectFit::Cover => Some((bw / iw).max(bh / ih)),
-        ObjectFit::None => Some(1.0),
-        ObjectFit::ScaleDown => Some((bw / iw).min(bh / ih).min(1.0)),
-    };
-    let (w, h) = match scale {
-        None => (bw, bh),
-        Some(s) => (iw * s, ih * s),
-    };
-    let x = content.x + position.0.resolve(bw - w);
-    let y = content.y + position.1.resolve(bh - h);
-    Rect::new(x, y, w, h)
-}
-
 /// Direction of a linear gradient as CSS degrees (0 = to top, 90 = to right,
 /// clockwise); corners depend on the box's aspect ratio.
 fn linear_angle(dir: &LinearDirection, w: f32, h: f32) -> f32 {
@@ -5194,6 +5172,7 @@ mod tests {
                         width: w as u32,
                         height: h as u32,
                         pixels: Vec::new(),
+                        stored: None,
                         vector: Some(source.clone()),
                         natural_size: true,
                         animation: None,
@@ -5234,6 +5213,7 @@ mod tests {
             width: 595,
             height: 945,
             pixels: Vec::new(),
+            stored: None,
             vector: Some(vector),
             natural_size: true,
             animation: None,

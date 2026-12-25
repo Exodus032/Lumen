@@ -165,23 +165,27 @@ fn moov_at_end_progressive_playback_reaches_ended() {
     play_to_end("tiny-moov-end.mp4");
 }
 
+fn open(name: &str) -> Player {
+    let _ = lumen_media::MediaEngine::new().media_foundation_available();
+    let fetcher = Arc::new(FixtureFetcher {
+        data: fixture(name),
+        calls: Mutex::new(0),
+    });
+    let url = lumen_common::Url::parse("http://127.0.0.1:8137/film").expect("url");
+    let request = Request {
+        cache: CacheMode::NoStore,
+        credentials: Credentials::Omit,
+        ..Request::from_browser(url, Destination::Other)
+    };
+    Player::open(request, fetcher, true, None)
+}
+
 /// Paused off screen a player keeps no decoder, but its picture, and goes on
 /// from there; also from a place in the middle of a group of pictures.
 #[test]
 fn a_player_nobody_sees_rests_and_goes_on() {
-    let _ = lumen_media::MediaEngine::new().media_foundation_available();
     for name in ["tiny.mp4", "tiny-vp9-opus.webm"] {
-        let fetcher = Arc::new(FixtureFetcher {
-            data: fixture(name),
-            calls: Mutex::new(0),
-        });
-        let url = lumen_common::Url::parse("http://127.0.0.1:8137/film").expect("url");
-        let request = Request {
-            cache: CacheMode::NoStore,
-            credentials: Credentials::Omit,
-            ..Request::from_browser(url, Destination::Other)
-        };
-        let mut player = Player::open(request, fetcher, true, None);
+        let mut player = open(name);
         player.set_volume(0.0, true);
         player.play();
         let mut progress = Progress::new();
@@ -216,6 +220,26 @@ fn a_player_nobody_sees_rests_and_goes_on() {
         }
         assert!(!player.resting());
         assert!(player.state().frames_presented > before + 2, "{name}");
+    }
+}
+
+/// Far from the viewport a video that rests keeps no picture; who asks for it
+/// gets it back.
+#[test]
+fn pictures_of_videos_far_away_come_back() {
+    for name in ["tiny.mp4", "tiny-vp9-opus.webm"] {
+        let mut player = open(name);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        player.set_visible(false);
+        player.surface().set_near(false);
+        while !player.picture_gone() {
+            assert!(Instant::now() < deadline, "{name} keeps its picture");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let picture = player.surface().current_frame().expect("its picture");
+        assert_eq!(Some((picture.width, picture.height)), player.video_size());
+        assert!(picture.pixels.iter().any(|&b| b != 0));
+        assert!(!player.picture_gone());
     }
 }
 

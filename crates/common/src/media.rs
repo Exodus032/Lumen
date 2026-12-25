@@ -135,6 +135,12 @@ pub trait VideoSurface: Send + Sync {
     fn untouched(&self) -> bool {
         false
     }
+    /// Whether the element is near the viewport. Far from it a video that
+    /// does not decode may drop its picture and decode it again later;
+    /// [`Self::current_frame`] waits for it if it is not back yet.
+    fn set_near(&self, near: bool) {
+        let _ = near;
+    }
     /// The native control with keyboard focus ([`ControlsState::focused`]).
     fn set_focused_part(&self, part: Option<MediaPart>) {
         let _ = part;

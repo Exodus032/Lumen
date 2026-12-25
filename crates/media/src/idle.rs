@@ -15,6 +15,8 @@ const PAUSED_UNSEEN: Duration = Duration::from_secs(1);
 #[derive(Clone, Copy, Debug)]
 pub struct Use {
     pub playing: bool,
+    /// Other videos wait for a decoder.
+    pub wanted: bool,
     /// The element is in the viewport of a visible tab.
     pub visible: bool,
     /// Somebody looked at a picture lately, or gets every one
@@ -49,6 +51,7 @@ impl Idle {
         let limit = match (use_.playing, use_.visible) {
             (true, _) => UNREAD,
             (false, true) => PAUSED,
+            (false, false) if use_.wanted => Duration::ZERO,
             (false, false) => PAUSED_UNSEEN,
         };
         self.resting = now.duration_since(start) >= limit;
@@ -66,6 +69,7 @@ mod tests {
         let at = |s: f64| start + Duration::from_secs_f64(s);
         let video = |playing, visible, read| Use {
             playing,
+            wanted: false,
             visible,
             read,
         };
@@ -83,5 +87,12 @@ mod tests {
         assert!(!idle.rests(at(25.2), video(true, true, false)), "played on");
         assert!(!idle.rests(at(26.0), video(false, false, false)));
         assert!(idle.rests(at(27.0), video(false, false, false)));
+        // At once when others need decoders, unless it shows.
+        let wanted = |visible| Use {
+            wanted: true,
+            ..video(false, visible, false)
+        };
+        assert!(!Idle::default().rests(start, wanted(true)));
+        assert!(Idle::default().rests(start, wanted(false)));
     }
 }

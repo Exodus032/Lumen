@@ -46,6 +46,11 @@ use crate::popup::Popup;
 use crate::session::SessionHistory;
 use crate::settings::{SavedSession, SavedTab};
 
+/// From the end of a load to when its garbage was collected and pictures out
+/// of sight let go of their pixels; the same for a tab that was hidden.
+const FREED_AFTER_LOAD: Duration = Duration::from_secs(5);
+const FREED_AFTER_HIDING: Duration = Duration::from_secs(7);
+
 /// Delivers an engine event tagged with the tab and the engine *epoch* (one
 /// per spawn), so events from a discarded engine can be told apart from its
 /// successor's. Called on engine threads; must not block.
@@ -517,6 +522,8 @@ pub struct TabManager {
     history: SharedHistory,
     max_live: usize,
     hidden_timeout: Duration,
+    /// When pages will have let go of much memory ([`Self::take_freed`]).
+    freed: Option<Instant>,
     /// The window's page area has keyboard focus (window focused, omnibox not).
     page_focus: bool,
     /// OS light/dark preference, sent to every engine.
@@ -570,6 +577,7 @@ impl TabManager {
             history,
             max_live: MAX_LIVE,
             hidden_timeout: HIDDEN_TIMEOUT,
+            freed: None,
             page_focus: false,
             color_scheme: ColorScheme::Light,
             clipboard,
@@ -637,6 +645,12 @@ impl TabManager {
 
     pub fn live_count(&self) -> usize {
         self.tabs.iter().filter(|t| t.is_live()).count()
+    }
+
+    /// When the memory that finished loads and hidden tabs free is worth
+    /// giving back to Windows, once.
+    pub fn take_freed(&mut self) -> Option<Instant> {
+        self.freed.take()
     }
 
     /// Live engines showing web content (not an `about:` page such as the
@@ -880,6 +894,7 @@ impl TabManager {
         t.frame = None;
         t.hovered_link = None;
         t.hidden_since = Some(now);
+        self.freed = Some(now + FREED_AFTER_HIDING);
     }
 
     fn show(&mut self, idx: usize, now: Instant) {
@@ -2109,6 +2124,7 @@ impl TabManager {
                 true
             }
             EngineEvent::LoadFinished => {
+                self.freed = Some(Instant::now() + FREED_AFTER_LOAD);
                 let id = t.id;
                 t.loading = false;
                 t.pending_scroll = None;

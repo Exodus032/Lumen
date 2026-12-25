@@ -96,6 +96,35 @@ pub(crate) fn decode(bytes: &[u8], content_type: Option<&str>) -> Result<Decoded
     }
 }
 
+/// The size of a still raster image from its header ([`ImageDecoder::still_size`]).
+///
+/// [`ImageDecoder::still_size`]: lumen_common::image::ImageDecoder::still_size
+pub(crate) fn still_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let (width, height) = match sniff(bytes)? {
+        Format::Png => {
+            let reader = png::Decoder::new(Cursor::new(bytes)).read_info().ok()?;
+            reader.info().size()
+        }
+        Format::Jpeg => {
+            let mut decoder = jpeg_decoder(bytes);
+            decoder.decode_headers().ok()?;
+            let info = decoder.info()?;
+            (u32::from(info.width), u32::from(info.height))
+        }
+        Format::WebP => {
+            let decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
+            if decoder.is_animated() && decoder.num_frames() > 1 {
+                return None;
+            }
+            decoder.dimensions()
+        }
+        Format::Avif => avif::still_size(bytes)?,
+        Format::Gif | Format::Ico => return None,
+    };
+    check_dimensions(width, height).ok()?;
+    Some((width, height))
+}
+
 /// Parse an SVG once into a [`VectorImage`] with its intrinsic size; the
 /// rasterizer renders it at the size it is drawn. Embedded (`data:`)
 /// raster images are decoded by resvg; external references are never
@@ -141,6 +170,7 @@ fn decode_svg(bytes: &[u8]) -> Result<DecodedImage> {
         natural_size,
         animation: None,
         origin_clean: true,
+        stored: None,
         vector: Some(Arc::new(Svg {
             tree,
             fit,
@@ -571,7 +601,9 @@ fn decode_png(bytes: &[u8]) -> Result<DecodedImage> {
     into_premultiplied_rgba(buf, channels, frame.width, frame.height)
 }
 
-fn decode_jpeg(bytes: &[u8]) -> Result<DecodedImage> {
+fn jpeg_decoder(
+    bytes: &[u8],
+) -> zune_jpeg::JpegDecoder<zune_jpeg::zune_core::bytestream::ZCursor<&[u8]>> {
     use zune_jpeg::zune_core::bytestream::ZCursor;
     use zune_jpeg::zune_core::colorspace::ColorSpace;
     use zune_jpeg::zune_core::options::DecoderOptions;
@@ -581,7 +613,11 @@ fn decode_jpeg(bytes: &[u8]) -> Result<DecodedImage> {
         .set_max_width(usize::from(u16::MAX))
         .set_max_height(usize::from(u16::MAX))
         .jpeg_set_out_colorspace(ColorSpace::RGBA);
-    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options)
+}
+
+fn decode_jpeg(bytes: &[u8]) -> Result<DecodedImage> {
+    let mut decoder = jpeg_decoder(bytes);
     decoder
         .decode_headers()
         .map_err(|e| decode_err("JPEG", e))?;
@@ -700,6 +736,7 @@ fn decode_gif_animation(bytes: &[u8]) -> Result<Option<DecodedImage>> {
         width,
         height,
         pixels: first_pixels,
+        stored: None,
         vector: None,
         natural_size: true,
         animation,
@@ -954,6 +991,7 @@ fn decode_webp_animation(
         width,
         height,
         pixels: first_pixels,
+        stored: None,
         vector: None,
         natural_size: true,
         animation: Some(Arc::new(animation)),
