@@ -24,7 +24,7 @@ use lumen_common::msg::{
 };
 use lumen_common::net::Client;
 use lumen_common::script::{
-    CustomHighlight, DomEvent, ElementScroll, EventTarget, ImageState, NavigationTiming,
+    ACTIVATION_TIME, CustomHighlight, DomEvent, ElementScroll, EventTarget, ImageState, NavigationTiming,
     PostedMessage, ScriptHost, ScrollAlignment, ViewportInfo,
 };
 use lumen_common::security::Sandbox;
@@ -360,6 +360,10 @@ pub(crate) struct DocState {
     /// How the document came, and what performance observers want to know.
     pub navigation_timing: Option<NavigationTiming>,
     pub vitals: Vitals,
+    /// The element that has the pointer (`requestPointerLock`), and the one
+    /// it was asked for.
+    pub pointer_lock: Option<NodeId>,
+    pub pointer_lock_asked: Option<NodeId>,
     /// The current session-history entry (`history.state` & co.).
     pub entry: SessionEntry,
     /// A traversal or the load restored a scroll offset in this document.
@@ -426,6 +430,8 @@ pub(crate) struct DocState {
     pub(crate) early_openings: Vec<crate::targets::Opening>,
     /// The user clicked or typed in this document at some time.
     pub(crate) user_activated: bool,
+    /// [`ScriptHost::activated_at`].
+    pub(crate) activated_at: Option<std::time::Instant>,
     /// [`ScriptHost::activated_before`].
     pub(crate) activated_before: bool,
     /// The declared refresh (`<meta http-equiv=refresh>`, `Refresh` header)
@@ -459,6 +465,14 @@ pub(crate) struct DocState {
 }
 
 impl DocState {
+    /// A gesture of the user is going on or was a moment ago.
+    pub(crate) fn activation(&self) -> bool {
+        self.user_activation
+            || self
+                .activated_at
+                .is_some_and(|at| at.elapsed() < ACTIVATION_TIME)
+    }
+
     /// An inline element's client rects also cover the block-level children
     /// it contains, each as wide as the anonymous block-in-inline box around
     /// it (its block container's content box), and drop the empty line
@@ -633,6 +647,8 @@ impl DocState {
             unreached_tasks: Vec::new(),
             navigation_timing: None,
             vitals: Vitals::default(),
+            pointer_lock: None,
+            pointer_lock_asked: None,
             entry: SessionEntry::default(),
             scroll_restored: false,
             hash_change: None,
@@ -666,6 +682,7 @@ impl DocState {
             written_scripts: HashSet::new(),
             early_openings: Vec::new(),
             user_activated: false,
+            activated_at: None,
             activated_before: false,
             refresh: None,
             refresh_declared: false,
@@ -1505,6 +1522,10 @@ impl DocState {
         }
         if roots.is_empty() {
             return;
+        }
+        if self.pointer_lock.is_some_and(|n| !self.doc.is_connected(n)) {
+            self.pointer_lock = None;
+            self.out.emit(EngineEvent::PointerLock(None));
         }
         if self
             .sources
@@ -3927,6 +3948,12 @@ impl ScriptHost for DocState {
         self.vitals.shifts = true;
     }
 
+    fn lock_pointer(&mut self, node: Option<NodeId>, unadjusted: bool) {
+        self.pointer_lock_asked = node;
+        self.out
+            .emit(EngineEvent::PointerLock(node.map(|_| unadjusted)));
+    }
+
     fn observe_element_paints(&mut self) {
         self.vitals.elements = true;
     }
@@ -4025,7 +4052,7 @@ impl ScriptHost for DocState {
                 ..
             }
             | EngineEvent::OpenPopup { url, .. }
-                if !self.user_activation =>
+                if !self.activation() =>
             {
                 self.out.emit(EngineEvent::Console(ConsoleMessage {
                     level: ConsoleLevel::Warn,
@@ -4099,6 +4126,15 @@ impl ScriptHost for DocState {
 
     fn activated_before(&self) -> bool {
         self.activated_before
+    }
+
+    fn activated_at(&self) -> Option<std::time::Instant> {
+        self.activated_at
+    }
+
+    fn consume_activation(&mut self) {
+        self.user_activation = false;
+        self.activated_at = None;
     }
 
     fn dialog(&mut self, request: DialogRequest) -> DialogReply {

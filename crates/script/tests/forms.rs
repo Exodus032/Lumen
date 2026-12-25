@@ -127,6 +127,14 @@ fn clear_calls(f: &Fixture) {
     f.host.borrow_mut().forms.calls.clear();
 }
 
+/// What gives script its user activation, before the click.
+fn trusted_press() -> DomEvent {
+    DomEvent {
+        event_type: "mousedown",
+        ..trusted_click()
+    }
+}
+
 fn trusted_click() -> DomEvent {
     DomEvent {
         event_type: "click",
@@ -139,6 +147,7 @@ fn trusted_click() -> DomEvent {
             modifiers: Modifiers::default(),
             related: None,
             click_count: 1,
+            movement: lumen_common::geom::Point::ZERO,
         }),
     }
 }
@@ -549,6 +558,7 @@ fn clipboard_writes_need_user_activation() {
     assert_eq!(f.host.borrow().logs(), ["NotAllowedError"]);
     assert!(clipboard_writes(&f).is_empty());
     f.run("document.getElementById('q').addEventListener('click', () => navigator.clipboard.writeText('copied'));");
+    f.ctx.dispatch_event(EventTarget::Node(q), &trusted_press());
     f.ctx.dispatch_event(EventTarget::Node(q), &trusted_click());
     // A canceled copy writes the data its listener set.
     f.run("document.getElementById('q').addEventListener('copy', e => { e.clipboardData.setData('text', 'custom'); e.preventDefault(); });");
@@ -641,6 +651,8 @@ fn chosen_files_are_files_with_contents() {
     );
     f.run("document.body.addEventListener('click', () => up.click())");
     let body = f.host.borrow().doc.body().unwrap();
+    f.ctx
+        .dispatch_event(EventTarget::Node(body), &trusted_press());
     f.ctx
         .dispatch_event(EventTarget::Node(body), &trusted_click());
     assert!(calls(&f).contains(&format!("open_file_chooser({})", up.index())));

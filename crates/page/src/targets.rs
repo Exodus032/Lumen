@@ -449,7 +449,7 @@ impl DocState {
                 url,
                 &self.doc.origin(),
                 self.doc.sandbox(),
-                self.user_activation,
+                self.activation(),
                 self.user_activated,
             )
         {

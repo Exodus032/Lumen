@@ -188,6 +188,7 @@ impl Engine {
             modifiers: Modifiers::default(),
             related: None,
             click_count: 0,
+            movement: Point::default(),
         };
         self.dispatch(
             EventTarget::Node(node),
@@ -597,6 +598,7 @@ impl Engine {
                 modifiers: Modifiers::default(),
                 related: None,
                 click_count: 0,
+                movement: Point::default(),
             };
             self.dispatch_mouse(source, "pointercancel", true, detail);
             let data = state.borrow_mut().drag_data.take().unwrap_or_default();

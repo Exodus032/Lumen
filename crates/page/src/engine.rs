@@ -1025,6 +1025,7 @@ impl Engine {
             }
             EngineCommand::ScrollPosition(pos) => self.set_scroll(pos),
             EngineCommand::SetFocus(focused) => self.set_page_focus(focused),
+            EngineCommand::PointerLock(locked) => self.pointer_lock(locked),
             EngineCommand::FocusEdge { forward } => self.focus_edge(forward),
             EngineCommand::SetColorScheme(scheme) => {
                 self.color_scheme = scheme;
@@ -1410,6 +1411,13 @@ impl Engine {
     /// an inline `on<type>` handler could see the event (PLAN.md §8.2
     /// "Roles"). Returns whether `preventDefault()` was called.
     pub fn dispatch(&mut self, target: EventTarget, event: DomEvent) -> bool {
+        if event.is_gesture()
+            && let Some(state) = self.state()
+        {
+            let mut st = state.borrow_mut();
+            st.activated_at = Some(Instant::now());
+            st.user_activated = true;
+        }
         if self.services.script.is_none() {
             return false;
         }

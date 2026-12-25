@@ -254,6 +254,7 @@ I.sweep = () => {
   }
 };
 I.marquees = () => { loadChunk('marquee'); I.moveMarquees(); };
+I.pointerLocked = on => { loadChunk('dom'); I.lockAnswered(on); };
 I.collect = () => { sweepDirty = true; I.sweep(); };
 
 // ---------------------------------------------------------------------------
@@ -619,12 +620,12 @@ class EventTarget {
 
 // Event handler content/IDL attributes (`onclick`, `window.onload`, …).
 // Space-delimited name lists (cheaper than Sets of strings).
-const HANDLER_EVENTS = ' animationcancel beforematch contentvisibilityautostatechange contextlost contextrestored cuechange mousewheel pointerrawupdate scrollsnapchange scrollsnapchanging transitioncancel abort beforetoggle command emptied gotpointercapture lostpointercapture selectstart transitionrun transitionstart webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend afterprint animationend animationiteration animationstart auxclick beforeinput beforeprint beforeunload blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange ended error focus focusin focusout formdata fullscreenchange fullscreenerror hashchange input invalid keydown keypress keyup languagechange load loadeddata loadedmetadata loadend loadstart message messageerror mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup offline online open pagehide pageshow paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup popstate progress ratechange readystatechange rejectionhandled reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange slotchange stalled storage submit suspend timeout timeupdate toggle transitionend unhandledrejection unload visibilitychange volumechange waiting webkitfullscreenchange webkitfullscreenerror wheel devicemotion deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected ';
+const HANDLER_EVENTS = ' pointerlockchange pointerlockerror animationcancel beforematch contentvisibilityautostatechange contextlost contextrestored cuechange mousewheel pointerrawupdate scrollsnapchange scrollsnapchanging transitioncancel abort beforetoggle command emptied gotpointercapture lostpointercapture selectstart transitionrun transitionstart webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend afterprint animationend animationiteration animationstart auxclick beforeinput beforeprint beforeunload blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange ended error focus focusin focusout formdata fullscreenchange fullscreenerror hashchange input invalid keydown keypress keyup languagechange load loadeddata loadedmetadata loadend loadstart message messageerror mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup offline online open pagehide pageshow paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup popstate progress ratechange readystatechange rejectionhandled reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange slotchange stalled storage submit suspend timeout timeupdate toggle transitionend unhandledrejection unload visibilitychange volumechange waiting webkitfullscreenchange webkitfullscreenerror wheel devicemotion deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected ';
 const WINDOW_REFLECTED = ' afterprint beforeprint beforeunload blur error focus hashchange languagechange load message messageerror offline online pagehide pageshow popstate rejectionhandled resize scroll storage unhandledrejection unload ';
 const WINDOW_EVENTS = ' devicemotion deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected ';
 // Those that are no attributes of elements; `Document` and `Element` have a
 // few of their own.
-const NOT_OF_ELEMENTS = ' afterprint beforeprint beforeunload focusin focusout fullscreenchange fullscreenerror hashchange languagechange loadend message messageerror offline online open pagehide pageshow popstate readystatechange rejectionhandled storage timeout unhandledrejection unload visibilitychange webkitfullscreenchange webkitfullscreenerror devicemotion deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected ';
+const NOT_OF_ELEMENTS = ' pointerlockchange pointerlockerror afterprint beforeprint beforeunload focusin focusout fullscreenchange fullscreenerror hashchange languagechange loadend message messageerror offline online open pagehide pageshow popstate readystatechange rejectionhandled storage timeout unhandledrejection unload visibilitychange webkitfullscreenchange webkitfullscreenerror devicemotion deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected ';
 const FULLSCREEN_EVENTS = ' fullscreenchange fullscreenerror webkitfullscreenchange webkitfullscreenerror ';
 const windowReflected = type => WINDOW_REFLECTED.includes(' ' + type + ' ');
 // The old names a trusted event reaches listeners by that have none for the
@@ -846,7 +847,7 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
   let C = Event, init = {};
   if (kind === 'mouse') {
     const sp = scrollPos();
-    init = { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.x - sp[0], screenY: d.y - sp[1], button: d.button, buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, relatedTarget: wrap(d.related), detail: d.detail, which: d.button + 1 };
+    init = { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.x - sp[0], screenY: d.y - sp[1], button: d.button, buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, relatedTarget: wrap(d.related), detail: d.detail, which: d.button + 1, movementX: d.movementX, movementY: d.movementY };
     C = type === 'click' || type === 'auxclick' || type === 'contextmenu' || type.startsWith('pointer') ? PointerEvent : MouseEvent;
     // Keyboard activation: no pointer made this click.
     if (type === 'click' && !d.detail) init.pointerId = -1;
@@ -1942,7 +1943,7 @@ lateOwn(SVGElement.prototype, 'svg');
   const ofElements = type => !NOT_OF_ELEMENTS.includes(` ${type} `);
   for (const C of [HTMLElement, SVGElement, MathMLElement]) lateHandlers(C, ofElements);
   lateHandlers(Element, type => FULLSCREEN_EVENTS.includes(` ${type} `));
-  lateHandlers(Document, type => ofElements(type) || FULLSCREEN_EVENTS.includes(` ${type} `) || type === 'readystatechange' || type === 'visibilitychange');
+  lateHandlers(Document, type => ofElements(type) || type.startsWith('pointerlock') || FULLSCREEN_EVENTS.includes(` ${type} `) || type === 'readystatechange' || type === 'visibilitychange');
 }
 N.markLateOwn(G, true);
 const INTERFACES = [Event, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, CustomEvent, EventTarget, Node, CharacterData, Text, Comment, DocumentType, DocumentFragment, Element, HTMLElement, SVGElement, MathMLElement, Document, HTMLDocument, NodeList, HTMLCollection, Window];

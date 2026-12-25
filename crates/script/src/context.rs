@@ -1237,6 +1237,8 @@ fn detail_object<'js>(
             d.set("meta", m.modifiers.meta)?;
             d.set("related", related(m.related))?;
             d.set("detail", m.click_count)?;
+            d.set("movementX", m.movement.x)?;
+            d.set("movementY", m.movement.y)?;
             if let EventDetail::Drag {
                 operation,
                 file_drag,
@@ -1544,8 +1546,9 @@ impl ScriptContext for JsContext {
         ) {
             s.sticky_activation.set(true);
         }
-        s.user_activation
-            .set(matches!(event.event_type, "click" | "keydown"));
+        if event.is_gesture() {
+            s.activated_at.set(Some(Instant::now()));
+        }
         s.clipboard_event
             .set(matches!(event.event_type, "copy" | "cut"));
         let prevented = self.run(|ctx, i| {
@@ -1571,7 +1574,6 @@ impl ScriptContext for JsContext {
             )
             .unwrap_or(false)
         });
-        s.user_activation.set(false);
         s.clipboard_event.set(false);
         match (target, event.event_type) {
             (EventTarget::Node(NodeId::ROOT), "DOMContentLoaded") => s.mark_nav_timing(1),
@@ -1681,6 +1683,12 @@ impl ScriptContext for JsContext {
         if let Some(tab) = tab.and_then(|tab| self.shared.hub.gl_tabs.find(tab)) {
             tab.watch.input(Instant::now());
         }
+    }
+
+    fn pointer_lock(&mut self, locked: bool) {
+        self.run(|ctx, i| {
+            self.call::<_, ()>(ctx, i, "pointerLocked", (locked,));
+        });
     }
 
     fn layout_changed(&mut self) {

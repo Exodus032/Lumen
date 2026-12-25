@@ -68,10 +68,12 @@ impl Sandbox {
     pub const TOP_NAVIGATION_BY_USER: Sandbox = Sandbox(1 << 7);
     /// No `allow-modals`.
     pub const MODALS: Sandbox = Sandbox(1 << 8);
+    /// No `allow-pointer-lock`.
+    pub const POINTER_LOCK: Sandbox = Sandbox(1 << 9);
 
     /// The restrictions of a `sandbox` attribute value.
     pub fn parse(attr: &str) -> Sandbox {
-        let mut bits = 0b1_1111_1111;
+        let mut bits = 0b11_1111_1111;
         for token in attr.split_ascii_whitespace() {
             let allowed = match token.to_ascii_lowercase().as_str() {
                 "allow-same-origin" => Sandbox::ORIGIN,
@@ -83,6 +85,7 @@ impl Sandbox {
                 "allow-top-navigation" => Sandbox::TOP_NAVIGATION | Sandbox::TOP_NAVIGATION_BY_USER,
                 "allow-top-navigation-by-user-activation" => Sandbox::TOP_NAVIGATION_BY_USER,
                 "allow-modals" => Sandbox::MODALS,
+                "allow-pointer-lock" => Sandbox::POINTER_LOCK,
                 _ => Sandbox::NONE,
             };
             bits &= !allowed.0;

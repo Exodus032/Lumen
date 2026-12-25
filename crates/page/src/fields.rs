@@ -537,7 +537,7 @@ impl DocState {
     pub(crate) fn queue_script_url(&mut self, url: lumen_common::Url) {
         self.tasks.push_back(Task::JavascriptUrl {
             url,
-            activation: self.user_activation,
+            activation: self.activation(),
         });
     }
 

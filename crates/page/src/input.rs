@@ -10,8 +10,8 @@ use lumen_common::Url;
 use lumen_common::dom::{Document, ElementData, ElementState, Namespace, NodeId};
 use lumen_common::geom::{Point, Size};
 use lumen_common::msg::{
-    ContextMenuRequest, Disposition, DownloadRequest, EngineEvent, InputEvent, Key, KeyEvent,
-    Modifiers, MouseButton, NamedKey,
+    ContextMenuRequest, Disposition, DownloadRequest, EngineCommand, EngineEvent, InputEvent, Key,
+    KeyEvent, Modifiers, MouseButton, NamedKey,
 };
 use lumen_common::net::{Client, Initiator, ReferrerPolicy};
 use lumen_common::script::{
@@ -21,7 +21,7 @@ use lumen_common::script::{
 use lumen_common::security::Sandbox;
 use lumen_common::style::{Cursor, Display, Overflow, StyleMap, Visibility};
 
-use crate::engine::Engine;
+use crate::engine::{Content, Engine};
 use crate::state::Task;
 use crate::targets::Opening;
 
@@ -45,6 +45,8 @@ pub(crate) struct Pointer {
     pub inside: bool,
     /// DOM `buttons` mask.
     pub buttons: u16,
+    /// The frame whose document asked for the pointer (`requestPointerLock`).
+    pub lock_frame: Option<NodeId>,
     /// Element and button of the last `MouseDown`.
     pub down: Option<(NodeId, MouseButton)>,
     /// Click count of the current press (`detail`).
@@ -71,6 +73,7 @@ impl Default for Pointer {
             pos_scroll: Point::ZERO,
             inside: false,
             buttons: 0,
+            lock_frame: None,
             down: None,
             count: 0,
             last_press: None,
@@ -124,7 +127,7 @@ pub(crate) fn button_bit(button: MouseButton) -> u16 {
 
 impl Engine {
     pub(crate) fn input(&mut self, event: InputEvent) {
-        if self.route_to_frame(&event) {
+        if self.locked_input(&event) || self.route_to_frame(&event) {
             return;
         }
         if matches!(event, InputEvent::MouseDown { .. }) {
@@ -135,6 +138,7 @@ impl Engine {
         }
         match event {
             InputEvent::MouseMove { pos } => self.mouse_move(pos),
+            InputEvent::LockedMove { .. } => {}
             InputEvent::MouseLeave => {
                 self.pointer.down = None;
                 self.pointer.inside = false;
@@ -373,6 +377,7 @@ impl Engine {
             modifiers,
             related,
             click_count: 0,
+            movement: Point::default(),
         }
     }
 
@@ -421,7 +426,108 @@ impl Engine {
         self.set_link_hover(hit.link.map(|l| l.url), hit.cursor);
     }
 
+    /// Mouse input while an element of this document or of a frame has the
+    /// pointer: it goes there, wherever the pointer was.
+    fn locked_input(&mut self, event: &InputEvent) -> bool {
+        if !matches!(
+            event,
+            InputEvent::MouseMove { .. }
+                | InputEvent::LockedMove { .. }
+                | InputEvent::MouseDown { .. }
+                | InputEvent::MouseUp { .. }
+                | InputEvent::MouseLeave
+        ) {
+            return false;
+        }
+        if let Some(frame) = self.pointer.lock_frame {
+            if self.has_child_engine(frame) {
+                self.send_to_frame(frame, EngineCommand::Input(event.clone()));
+                return true;
+            }
+            // (Its document is gone, and the pointer with it.)
+            self.pointer.lock_frame = None;
+            self.emit(EngineEvent::PointerLock(None));
+        }
+        let Some(target) = self.state().and_then(|s| s.borrow().pointer_lock) else {
+            return false;
+        };
+        let none = Modifiers::default();
+        match *event {
+            InputEvent::LockedMove { dx, dy } => {
+                let detail = MouseDetail {
+                    movement: Point::new(dx, dy),
+                    ..self.mouse(MouseButton::Left, none, None)
+                };
+                self.dispatch_mouse(target, "mousemove", true, detail);
+            }
+            InputEvent::MouseDown {
+                button, modifiers, ..
+            } => {
+                self.pointer.buttons |= button_bit(button);
+                self.pointer.count = 1;
+                self.pointer.down = Some((target, button));
+                let detail = self.press(button, modifiers);
+                self.with_activation(|engine| {
+                    engine.dispatch_mouse(target, "mousedown", true, detail);
+                });
+            }
+            InputEvent::MouseUp {
+                button, modifiers, ..
+            } => {
+                self.pointer.buttons &= !button_bit(button);
+                let detail = self.press(button, modifiers);
+                self.dispatch_mouse(target, "mouseup", true, detail);
+                if self.pointer.down.take() == Some((target, button)) {
+                    let event = match button {
+                        MouseButton::Left => "click",
+                        _ => "auxclick",
+                    };
+                    self.with_activation(|engine| {
+                        engine.dispatch_mouse(target, event, true, detail);
+                    });
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// The shell's answer about the pointer, for the document that asked.
+    pub(crate) fn pointer_lock(&mut self, locked: bool) {
+        if let Some(frame) = self.pointer.lock_frame {
+            if !locked {
+                self.pointer.lock_frame = None;
+            }
+            self.send_to_frame(frame, EngineCommand::PointerLock(locked));
+            return;
+        }
+        if let Some(state) = self.state() {
+            let mut st = state.borrow_mut();
+            let asked = st.pointer_lock_asked.take();
+            st.pointer_lock = if locked {
+                asked.or(st.pointer_lock)
+            } else {
+                None
+            };
+        }
+        if let Content::Page(page) = &self.content
+            && let Some(script) = &page.script
+        {
+            script.borrow_mut().pointer_lock(locked);
+        }
+    }
+
     fn mouse_move(&mut self, pos: Point) {
+        // (Both relative to the viewport.)
+        let (old, at) = (self.pointer.pos, self.pointer.pos_scroll);
+        let movement = if self.pointer.inside {
+            Point::new(
+                (pos.x - self.scroll.x) - (old.x - at.x),
+                (pos.y - self.scroll.y) - (old.y - at.y),
+            )
+        } else {
+            Point::default()
+        };
         self.pointer.pos = pos;
         self.pointer.inside = true;
         self.pointer.pos_scroll = self.scroll;
@@ -437,7 +543,10 @@ impl Engine {
         };
         self.update_hover(hit.element, Modifiers::default());
         if let Some(element) = hit.element {
-            let detail = self.mouse(MouseButton::Left, Modifiers::default(), None);
+            let detail = MouseDetail {
+                movement,
+                ..self.mouse(MouseButton::Left, Modifiers::default(), None)
+            };
             self.dispatch_mouse(element, "mousemove", true, detail);
         }
         self.set_link_hover(hit.link.map(|l| l.url), hit.cursor);

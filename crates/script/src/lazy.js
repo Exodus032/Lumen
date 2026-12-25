@@ -2762,6 +2762,35 @@ document.addEventListener('keydown', e => {
     setPageFullscreen(null);
   }
 });
+// Pointer lock: `N.lockPointer` asks the browser, `I.lockAnswered` hears.
+// Who gave it up itself may have it back without a gesture.
+const LOCK = { el: null, asked: [], freed: false };
+const lockEvent = type => { const ev = new Event(type); ev[EV].trusted = true; dispatch(document, ev); };
+defineProps(Element.prototype, {
+  async requestPointerLock(options = {}) {
+    if (options !== null && options !== undefined && typeof options !== 'object') throw new TypeError("Failed to execute 'requestPointerLock' on 'Element': The provided value is not of type 'PointerLockOptions'.");
+    const refuse = (name, why) => { I.addTimer(() => lockEvent('pointerlockerror'), 0, [], false); return domErr(name, why); };
+    if (!this.isConnected || this.ownerDocument !== document) throw refuse('WrongDocumentError', "Failed to execute 'requestPointerLock' on 'Element': Target Element removed from DOM");
+    if (!LOCK.el && !LOCK.freed && !N.activation()[1]) throw refuse('NotAllowedError', 'A user gesture is required to request Pointer Lock.');
+    if (!N.lockPointer(nid(this), !!(options && options.unadjustedMovement))) throw refuse('SecurityError', "Blocked pointer lock on an element because the element's frame is sandboxed and the 'allow-pointer-lock' permission is not set.");
+    return new Promise((resolve, reject) => { LOCK.asked.push({ el: this, resolve, reject }); });
+  },
+});
+defineProps(I.Document.prototype, { exitPointerLock() { if (this !== document || !LOCK.el) return; LOCK.freed = true; N.lockPointer(null, false); } });
+I.lockAnswered = on => {
+  const asked = LOCK.asked.shift();
+  if (on) { if (!asked) return; LOCK.el = asked.el; LOCK.freed = false; lockEvent('pointerlockchange'); asked.resolve(); return; }
+  if (asked) { lockEvent('pointerlockerror'); asked.reject(domErr('NotAllowedError', 'The user has exited the lock before this request was completed.')); }
+  if (LOCK.el) { LOCK.el = null; lockEvent('pointerlockchange'); }
+};
+// The element as a document or shadow root sees it.
+I.lockedIn = root => {
+  const el = LOCK.el;
+  if (!el || !el.isConnected) return null;
+  const seen = wrap(wc().W.retarget(el[ID], nid(root)));
+  return seen && seen.getRootNode() === root ? seen : null;
+};
+getters(I.Document.prototype, { pointerLockElement() { return I.lockedIn(this); } });
 const reflect = (proto, names) => {
   for (const spec of names) {
     const [prop, attr, kind] = spec;
@@ -8335,6 +8364,7 @@ getters(ShadowRoot.prototype, {
     const r = W.retarget(e[ID], id);
     return W.rootNode(r, false) === id ? wrap(r) : null;
   }, function () {}],
+  pointerLockElement() { return I.lockedIn(this); },
   onslotchange: [function () { return I.getHandler(this, 'slotchange'); }, function (f) { I.setHandler(this, 'slotchange', f); }],
 });
 let shadowSelection = null;
@@ -14945,7 +14975,7 @@ ReadableStreamBYOBReader=closed,cancel,read ReadableStream=cancel,pipeTo RTCRtpS
 RTCPeerConnection=addIceCandidate,createAnswer,createOffer,getStats,setLocalDescription,setRemoteDescription,.generateCertificate Permissions=query
 OffscreenCanvas=convertToBlob OfflineAudioContext=resume,startRendering,suspend Observable=every,find,first,forEach,last,reduce,some,toArray
 Navigator=share,getBattery NavigationTransition=committed,finished MediaStreamTrack=applyConstraints MediaCapabilities=decodingInfo
-HTMLMediaElement=play HTMLImageElement=decode GamepadHapticActuator=playEffect,reset FontFaceSet=ready FontFace=loaded,load Element=requestFullscreen
+HTMLMediaElement=play HTMLImageElement=decode GamepadHapticActuator=playEffect,reset FontFaceSet=ready FontFace=loaded,load Element=requestFullscreen,requestPointerLock
 Document=exitFullscreen,hasStorageAccess,requestStorageAccess,hasUnpartitionedCookieAccess CustomElementRegistry=whenDefined CSSStyleSheet=replace Blob=arrayBuffer,text,bytes BaseAudioContext=decodeAudioData
 AudioContext=close,resume,suspend,setSinkId Animation=finished,ready Cache=add,addAll,delete,keys,match,matchAll,put CookieStore=delete,get,getAll,set
 CredentialsContainer=create,get,preventSilentAccess,store LockManager=query,request MediaDevices=getUserMedia,getDisplayMedia

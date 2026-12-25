@@ -306,6 +306,7 @@ impl Engine {
                 modifiers: Modifiers::default(),
                 related: None,
                 click_count: 0,
+                movement: Point::default(),
             };
             self.dispatch_mouse(select, "click", true, detail);
         }

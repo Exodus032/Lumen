@@ -44,6 +44,7 @@ fn synthetic_detail(modifiers: Modifiers) -> MouseDetail {
         modifiers,
         related: None,
         click_count: 0,
+        movement: Point::default(),
     }
 }
 
@@ -1324,6 +1325,7 @@ impl Engine {
         }
         let synthetic = MouseDetail {
             click_count: 0,
+            movement: Point::default(),
             ..detail
         };
         self.activation_click(control, synthetic, None, true);

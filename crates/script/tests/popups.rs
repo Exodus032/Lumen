@@ -5,8 +5,9 @@
 mod support;
 
 use lumen_common::dom::{ElementState, NodeId};
-use lumen_common::msg::{EngineEvent, Key, KeyEvent, Modifiers, NamedKey};
-use lumen_common::script::{DomEvent, EventDetail, EventTarget};
+use lumen_common::geom::Point;
+use lumen_common::msg::{EngineEvent, Key, KeyEvent, Modifiers, MouseButton, NamedKey};
+use lumen_common::script::{DomEvent, EventDetail, EventTarget, MouseDetail};
 use support::*;
 
 fn by_id(f: &Fixture, id: &str) -> NodeId {
@@ -182,12 +183,25 @@ fn window_open_returns_a_window_routed_through_the_shell() {
     // `window.open` needs a user gesture: run it from a trusted click.
     f.run(
         "window.w = null;
-         document.body.addEventListener('click', () => { w = window.open('https://auth.example/login', 'auth', 'popup,width=400'); });",
+         document.body.addEventListener('mousedown', () => { w = window.open('https://auth.example/login', 'auth', 'popup,width=400'); });",
     );
     let body = f.host.borrow().doc.body().unwrap();
     f.ctx.dispatch_event(
         EventTarget::Node(body),
-        &DomEvent::simple("click", true, true),
+        &DomEvent {
+            event_type: "mousedown",
+            bubbles: true,
+            cancelable: true,
+            detail: EventDetail::Mouse(MouseDetail {
+                pos: Point::ZERO,
+                button: MouseButton::Left,
+                buttons: 1,
+                modifiers: Modifiers::default(),
+                related: None,
+                click_count: 1,
+                movement: Point::ZERO,
+            }),
+        },
     );
     assert_eq!(
         f.eval("w !== null && w.closed === false"),

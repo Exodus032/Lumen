@@ -1205,6 +1205,12 @@ impl Engine {
             EngineEvent::CursorChanged(cursor) => self.emit(EngineEvent::CursorChanged(cursor)),
             EngineEvent::Console(message) => self.emit(EngineEvent::Console(message)),
             EngineEvent::AudioPlaying(on) => self.emit(EngineEvent::AudioPlaying(on)),
+            EngineEvent::PointerLock(wanted) => {
+                if wanted.is_some() {
+                    self.pointer.lock_frame = Some(element);
+                }
+                self.emit(EngineEvent::PointerLock(wanted));
+            }
             EngineEvent::DragOperation(operation) => self.frame_drag_operation(element, operation),
             EngineEvent::KeyUnhandled(key) => {
                 if self.focus_frame == Some(element) {
@@ -1483,6 +1489,7 @@ impl Engine {
                 self.hover_frame = Some(element);
                 true
             }
+            InputEvent::LockedMove { .. } => false,
             InputEvent::MouseLeave => {
                 for slot in &self.frames {
                     if let Some(rt) = &slot.runtime {

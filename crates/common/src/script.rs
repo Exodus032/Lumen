@@ -198,7 +198,8 @@ use crate::forms::{TextSelection, Validity};
 use crate::geom::{Point, Rect, Size};
 use crate::media::VideoSurfaceRef;
 use crate::msg::{
-    DialogReply, DialogRequest, EngineEvent, KeyEvent, Modifiers, MouseButton, SessionEntry, TabId,
+    DialogReply, DialogRequest, EngineEvent, Key, KeyEvent, Modifiers, MouseButton, NamedKey,
+    SessionEntry, TabId,
 };
 use crate::style::{ColorScheme, ComputedStyle, PseudoElement};
 use crate::{EngineServices, Url};
@@ -718,6 +719,10 @@ pub trait ScriptHost {
     /// A page observes layout shifts from now on.
     fn observe_layout_shifts(&mut self) {}
 
+    /// `requestPointerLock()` on `node` (`unadjusted`: raw movement), or its
+    /// end. The answer is [`ScriptContext::pointer_lock`].
+    fn lock_pointer(&mut self, _node: Option<NodeId>, _unadjusted: bool) {}
+
     /// First paints of elements with `elementtiming` are wanted from now on
     /// (those until the first input always).
     fn observe_element_paints(&mut self) {}
@@ -777,6 +782,15 @@ pub trait ScriptHost {
     fn activated_before(&self) -> bool {
         false
     }
+
+    /// When the user last pressed a key or button in this document
+    /// (transient activation), unless script has used it up.
+    fn activated_at(&self) -> Option<Instant> {
+        None
+    }
+
+    /// Script used the user's gesture up (`window.open`).
+    fn consume_activation(&mut self) {}
 
     /// A thread-safe closure that wakes the tab thread's event loop (an
     /// engine command). Worker and network helper threads call it after
@@ -1239,6 +1253,9 @@ pub enum EventTarget {
     Node(NodeId),
 }
 
+/// How long a gesture lets script do what needs one (Chrome).
+pub const ACTIVATION_TIME: Duration = Duration::from_secs(5);
+
 /// Pointer data of a mouse event.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MouseDetail {
@@ -1252,6 +1269,8 @@ pub struct MouseDetail {
     pub related: Option<NodeId>,
     /// `detail` (click count) for `click`/`mousedown`/`mouseup`.
     pub click_count: u32,
+    /// `movementX/Y` of a move.
+    pub movement: Point,
 }
 
 /// What a drop does (`DataTransfer.dropEffect`).
@@ -1400,6 +1419,18 @@ pub struct DomEvent {
 }
 
 impl DomEvent {
+    /// Whether it gives the document transient activation: a press of a
+    /// button or of a key other than Escape.
+    pub fn is_gesture(&self) -> bool {
+        match self.detail {
+            EventDetail::Key(key) => {
+                self.event_type == "keydown" && key.key != Key::Named(NamedKey::Escape)
+            }
+            EventDetail::Mouse(_) => matches!(self.event_type, "mousedown" | "pointerdown"),
+            _ => false,
+        }
+    }
+
     /// A plain event without payload.
     pub const fn simple(event_type: &'static str, bubbles: bool, cancelable: bool) -> DomEvent {
         DomEvent {
@@ -1527,6 +1558,9 @@ pub trait ScriptContext {
     /// check their targets in the next animation frame (sizes also change
     /// without script, e.g. when a stylesheet or font arrives).
     fn layout_changed(&mut self) {}
+
+    /// The pointer is locked now, or no more or not.
+    fn pointer_lock(&mut self, _locked: bool) {}
 
     /// Entries for performance observers (the host is not borrowed).
     fn vitals(&mut self, entries: Vec<Vital>) {

@@ -1502,6 +1502,19 @@ impl TabManager {
         }
     }
 
+    /// Whether `epoch` is `tab`'s current engine.
+    pub fn is_live(&self, tab: TabId, epoch: u64) -> bool {
+        self.tabs
+            .iter()
+            .any(|t| t.id == tab && t.epoch == epoch && t.is_live())
+    }
+
+    pub fn send_to(&mut self, tab: TabId, command: EngineCommand) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+            t.send(command);
+        }
+    }
+
     /// Whether `tab`'s current engine (`epoch`) shows one of the shell's own
     /// `about:` documents (see `Tab::internal`): only those may use the
     /// privileged `about:settings?…`/`about:import?…` bridge.
@@ -2046,6 +2059,8 @@ impl TabManager {
                 t.audible = on;
                 changed
             }
+            // (The window answers.)
+            EngineEvent::PointerLock(_) => false,
             // Phase 4 (PLAN.md §10.4): kept for `about:settings` "About".
             EngineEvent::Memory(memory) => {
                 self.tabs[idx].memory = Some(memory);

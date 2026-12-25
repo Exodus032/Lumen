@@ -316,6 +316,12 @@ pub enum InputEvent {
         button: MouseButton,
         modifiers: Modifiers,
     },
+    /// The mouse moved this far (CSS px) while a page holds the pointer
+    /// ([`EngineEvent::PointerLock`]); the presses then name no position.
+    LockedMove {
+        dx: f32,
+        dy: f32,
+    },
     /// A completed click is MouseDown followed by MouseUp on the same link.
     MouseUp {
         pos: Point,
@@ -505,6 +511,9 @@ pub struct ValidationMessage {
 /// Shell → engine.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCommand {
+    /// The page holds the pointer from now on (`true`), or no more or not:
+    /// the user pressed Escape, went elsewhere, or it cannot be had.
+    PointerLock(bool),
     /// The session-history entry the next `Navigate` commits to (sent right
     /// before it; without one, the document is alone in its history).
     SetSessionEntry(SessionEntry),
@@ -1013,6 +1022,9 @@ pub enum EngineEvent {
     /// (a media element is playing with audio). Sent only on change; the shell
     /// never discards an audible tab.
     AudioPlaying(bool),
+    /// `requestPointerLock()` (`Some`: with `unadjustedMovement`?) or its end
+    /// (`None`). The shell answers with [`EngineCommand::PointerLock`].
+    PointerLock(Option<bool>),
     /// Save `url` as a file instead of displaying it: a navigation answered
     /// with `Content-Disposition: attachment` or a type no document shows
     /// (its body comes along), or an `<a download>` activation (the shell

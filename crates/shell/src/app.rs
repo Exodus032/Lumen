@@ -121,6 +121,16 @@ const LINE_SCROLL: f32 = 100.0;
 /// How often the pointer is read while an OS file drag is over the window
 /// (no pointer moves arrive meanwhile): the page's `dragover` cadence.
 const OS_DRAG_POLL: Duration = Duration::from_millis(50);
+/// How long pages may not lock the pointer again after Escape (Chrome).
+const POINTER_LOCK_BAR: Duration = Duration::from_millis(1250);
+
+/// A page holds the pointer (`requestPointerLock`).
+struct PointerLock {
+    tab: TabId,
+    /// It wants the movement without the system's acceleration.
+    unadjusted: bool,
+}
+
 /// How long the zoom bubble stays after a zoom change (longer while hovered).
 const ZOOM_BUBBLE_TIME: Duration = Duration::from_secs(2);
 /// How long the downloads bubble opened by a new download stays.
@@ -304,6 +314,10 @@ struct App {
     pointer_in_page: bool,
     omnibox_drag: bool,
     cursor_icon: CursorIcon,
+    /// The tab whose page holds the pointer.
+    pointer_lock: Option<PointerLock>,
+    /// Until when pages may not have it again: the user just took it back.
+    pointer_lock_barred: Option<Instant>,
     /// The page hides the pointer (`cursor: none`).
     cursor_hidden: bool,
     window_title: String,
@@ -514,6 +528,8 @@ impl App {
             pointer_in_page: false,
             omnibox_drag: false,
             cursor_icon: CursorIcon::Default,
+            pointer_lock: None,
+            pointer_lock_barred: None,
             cursor_hidden: false,
             window_title: String::new(),
             viewport_dirty: false,
@@ -1471,6 +1487,105 @@ impl App {
         self.request_redraw();
     }
 
+    /// A page asks for the pointer or gives it back.
+    fn ask_pointer_lock(&mut self, tab: TabId, wanted: Option<bool>) {
+        let Some(unadjusted) = wanted else {
+            self.end_pointer_lock();
+            return;
+        };
+        let barred = self.pointer_lock_barred.is_some_and(|t| Instant::now() < t);
+        let active = self.tabs.active().is_some_and(|t| t.id() == tab);
+        if barred || !active || !self.window_focused || self.dialog_layout().is_some() {
+            self.tabs.send_to(tab, msg::EngineCommand::PointerLock(false));
+            return;
+        }
+        // (A headless window leaves the user's pointer alone.)
+        if let Some(g) = self.gfx.as_ref().filter(|_| !self.options.headless) {
+            use winit::window::CursorGrabMode;
+            let _ = g.window.set_cursor_grab(CursorGrabMode::Confined);
+            g.window.set_cursor_visible(false);
+        }
+        self.pointer_lock = Some(PointerLock { tab, unadjusted });
+        self.center_pointer();
+        self.tabs.send_to(tab, msg::EngineCommand::PointerLock(true));
+    }
+
+    /// Escape: the user wants the pointer.
+    fn take_pointer_back(&mut self) {
+        self.end_pointer_lock();
+        self.pointer_lock_barred = Some(Instant::now() + POINTER_LOCK_BAR);
+    }
+
+    /// Give the pointer back to the user (nothing without a lock).
+    fn end_pointer_lock(&mut self) {
+        let Some(lock) = self.pointer_lock.take() else {
+            return;
+        };
+        if let Some(g) = self.gfx.as_ref().filter(|_| !self.options.headless) {
+            let _ = g
+                .window
+                .set_cursor_grab(winit::window::CursorGrabMode::None);
+            g.window.set_cursor_visible(true);
+            self.cursor_hidden = false;
+            // Back to where it was.
+            if let Some(p) = self.pointer {
+                let at = winit::dpi::LogicalPosition::new(f64::from(p.x), f64::from(p.y));
+                let _ = g.window.set_cursor_position(at);
+            }
+        }
+        self.tabs
+            .send_to(lock.tab, msg::EngineCommand::PointerLock(false));
+    }
+
+    /// The locked pointer rests in the middle, so it can go any way.
+    fn center_pointer(&self) {
+        if let Some(g) = self.gfx.as_ref().filter(|_| !self.options.headless) {
+            let at = winit::dpi::PhysicalPosition::new(g.size.0 / 2, g.size.1 / 2);
+            let _ = g.window.set_cursor_position(at);
+        }
+    }
+
+    /// The pointer moved to `position` (physical px) while it is locked.
+    fn locked_pointer_moved(&mut self, position: winit::dpi::PhysicalPosition<f64>) {
+        let Some(g) = &self.gfx else { return };
+        let (cx, cy) = (f64::from(g.size.0 / 2), f64::from(g.size.1 / 2));
+        let (dx, dy) = (position.x - cx, position.y - cy);
+        let raw = self.pointer_lock.as_ref().is_some_and(|l| l.unadjusted);
+        if (dx == 0.0 && dy == 0.0) || self.options.headless {
+            return;
+        }
+        self.center_pointer();
+        if !raw {
+            self.send_locked_move(dx / self.scale, dy / self.scale);
+        }
+    }
+
+    /// Raw movement of the mouse, which a page may ask for.
+    pub(crate) fn raw_mouse_motion(&mut self, dx: f64, dy: f64) {
+        if !self.options.headless && self.pointer_lock.as_ref().is_some_and(|l| l.unadjusted) {
+            self.send_locked_move(dx / self.scale, dy / self.scale);
+        }
+    }
+
+    fn send_locked_move(&mut self, dx: f64, dy: f64) {
+        let zoom = f64::from(self.page_zoom);
+        self.tabs.send_input(InputEvent::LockedMove {
+            dx: (dx / zoom) as f32,
+            dy: (dy / zoom) as f32,
+        });
+    }
+
+    /// Whether the locked pointer's tab is no longer what the user sees.
+    fn check_pointer_lock(&mut self) {
+        let Some(lock) = &self.pointer_lock else {
+            return;
+        };
+        let shown = self.tabs.active().is_some_and(|t| t.id() == lock.tab);
+        if !shown || !self.window_focused || self.dialog_layout().is_some() {
+            self.end_pointer_lock();
+        }
+    }
+
     fn hide_cursor(&mut self, hide: bool) {
         if hide != self.cursor_hidden {
             self.cursor_hidden = hide;
@@ -1982,6 +2097,11 @@ impl App {
             Command::Wheel(dy) => {
                 // `DY` is CSS px; one wheel line is `LINE_SCROLL` px.
                 self.on_wheel(MouseScrollDelta::LineDelta(0.0, -dy / LINE_SCROLL));
+            }
+            Command::Key(msg::Key::Named(msg::NamedKey::Escape), _)
+                if self.pointer_lock.is_some() =>
+            {
+                self.take_pointer_back();
             }
             Command::Key(key, held) => {
                 self.sync_focus();
@@ -2791,6 +2911,12 @@ impl App {
     /// a real mouse).
     fn automation_move(&mut self, x: f32, y: f32) {
         let p = Point::new(x * self.page_zoom, y * self.page_zoom + self.page_top());
+        if self.pointer_lock.is_some() {
+            // (`x`, `y`: how far it moves.)
+            self.tabs
+                .send_input(InputEvent::LockedMove { dx: x, dy: y });
+            return;
+        }
         // Exactly what a real pointer move does (no forced redraw), so
         // automation measures real input latency.
         self.on_pointer_move(p);
@@ -3275,6 +3401,12 @@ impl App {
 
     fn on_key(&mut self, event: &KeyEvent) {
         let m = self.modifiers();
+        if self.pointer_lock.is_some()
+            && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
+        {
+            self.take_pointer_back();
+            return;
+        }
         let ctx = self.key_context();
         let text = event.text.as_deref();
         if self.downloads_open
@@ -4386,7 +4518,19 @@ impl App {
         let text_input = matches!(event, EngineEvent::TextInput(_));
         let frame = matches!(event, EngineEvent::FrameReady(_));
         let redraw = engine_redraw(&event);
+        let pointer = match event {
+            EngineEvent::PointerLock(wanted) if self.tabs.is_live(tab, epoch) => Some(wanted),
+            _ => None,
+        };
+        // (A new document has not asked for it.)
+        let gone = matches!(event, EngineEvent::LoadStarted { .. })
+            && self.pointer_lock.as_ref().is_some_and(|l| l.tab == tab);
         let handled = self.tabs.handle_event(tab, epoch, event, Instant::now());
+        if let Some(wanted) = pointer {
+            self.ask_pointer_lock(tab, wanted);
+        } else if gone {
+            self.end_pointer_lock();
+        }
         if memory_view {
             self.update_memory_view();
         }
@@ -4465,10 +4609,14 @@ impl App {
                 self.request_redraw();
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::CursorMoved { position, .. } if self.pointer_lock.is_some() => {
+                self.locked_pointer_moved(position);
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let s = self.scale;
                 self.on_pointer_move(Point::new((position.x / s) as f32, (position.y / s) as f32));
             }
+            WindowEvent::CursorLeft { .. } if self.pointer_lock.is_some() => {}
             WindowEvent::CursorLeft { .. } => self.on_pointer_leave(),
             WindowEvent::MouseInput { state, button, .. } => self.on_mouse_button(state, button),
             WindowEvent::MouseWheel { delta, .. } => self.on_wheel(delta),
@@ -4522,6 +4670,7 @@ impl App {
         // all over), then at most one viewport relayout per frame, always the
         // latest size; the deadline below schedules the trailing edge when
         // throttled.
+        self.check_pointer_lock();
         self.sync_zoom();
         self.send_viewport(now);
         self.expire_zoom_bubble(now);
@@ -4702,6 +4851,7 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         // The tab-strip speaker: chrome changes only when the state flips,
         // which `TabManager` reports via `handled`.
         EngineEvent::AudioPlaying(_) => Redraw::Full,
+        EngineEvent::PointerLock(_) => Redraw::None,
         EngineEvent::LoadStarted { .. }
         | EngineEvent::NavigationCommitted { .. }
         | EngineEvent::TitleChanged(_)

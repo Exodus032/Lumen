@@ -25,6 +25,7 @@ fn click() -> DomEvent {
             modifiers: Modifiers::default(),
             related: None,
             click_count: 1,
+            movement: lumen_common::geom::Point::ZERO,
         }),
     }
 }

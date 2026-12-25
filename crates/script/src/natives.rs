@@ -1921,6 +1921,20 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             Ok(())
         })
     });
+    // `requestPointerLock()` of a node, or its end; `false` in a sandbox
+    // that forbids it.
+    def!("lockPointer", |sh,
+                         ctx: Ctx<'js>,
+                         raw: Option<u32>,
+                         unadjusted: bool|
+     -> Result<bool> {
+        if raw.is_some() && sh.with_doc(|d| d.sandbox().contains(Sandbox::POINTER_LOCK)) {
+            return Ok(false);
+        }
+        let id = raw.map(|raw| sh.with_doc(|d| node(&ctx, d, raw))).transpose()?;
+        sh.host.borrow_mut().lock_pointer(id, unadjusted);
+        Ok(true)
+    });
     def!("unwrapped", |sh, raw: u32| {
         if (raw as usize) < sh.with_doc(Document::len) {
             sh.unwrapped(NodeId::from_index(raw as usize));
@@ -3359,7 +3373,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     // `[sticky, transient]` user activation (`navigator.userActivation`).
     def!("activation", |sh| vec![
         sh.sticky_activation.get(),
-        sh.user_activation.get()
+        sh.activation()
     ]);
     def!("cookie", |sh, ctx: Ctx<'js>| -> Result<String> {
         Ok(cookie_client(&ctx, &sh)?
@@ -4093,7 +4107,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         })?;
         // A script's navigation before the load event has finished replaces
         // the entry, so Back does not land on a redirecting page (Chrome).
-        let replace = replace || (!anchor && sh.loading() && !sh.user_activation.get());
+        let replace = replace || (!anchor && sh.loading() && !sh.activation());
         if sh.host.borrow_mut().navigate_fragment(&url, replace) {
             return Ok(true);
         }
@@ -4153,7 +4167,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         };
         let filename = lumen_common::msg::DownloadRequest::sanitize_name(&filename);
         let client = Some(Box::new(sh.client()));
-        let gesture = sh.user_activation.get();
+        let gesture = sh.activation();
         sh.host
             .borrow_mut()
             .emit(EngineEvent::Download(lumen_common::msg::DownloadRequest {
@@ -4205,7 +4219,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         let Some(url) = sh.with_doc(|d| d.resolve_url(&href)) else {
             return 0;
         };
-        if !sh.user_activation.get() {
+        if !sh.activation() {
             sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{url}' in a new window because the request was made outside a user gesture."), None);
             return 0;
         }
@@ -4218,6 +4232,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             post: None,
             initiator,
         });
+        sh.consume_activation();
         handle
     });
     def!("windowPost", |sh, to: i32, json: String, target: String| {
@@ -4250,7 +4265,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         let Some(url) = sh.with_doc(|d| d.resolve_url(&href)) else {
             return false;
         };
-        if !sh.user_activation.get() {
+        if !sh.activation() {
             sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{url}' in a new window because the request was made outside a user gesture."), None);
             return false;
         }
@@ -4261,6 +4276,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             post: None,
             initiator,
         });
+        sh.consume_activation();
         true
     });
     def!("pushState", |sh,

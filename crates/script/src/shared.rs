@@ -16,7 +16,7 @@ use lumen_common::net::{
     Client, Destination, EventSourceEvent, Initiator, ReferrerPolicy, Request, Tainting,
     WebSocketCommand, WebSocketEvent,
 };
-use lumen_common::script::ScriptHost;
+use lumen_common::script::{ACTIVATION_TIME, ScriptHost};
 use lumen_common::security::Sandbox;
 use lumen_common::{EngineServices, Origin, Url};
 use rquickjs::{Object, Persistent, Value};
@@ -713,8 +713,8 @@ pub(crate) struct Shared {
     /// The script-created parser of `document.open()` on a frame document
     /// whose own parse finished (see `docwrite.rs`).
     pub script_parser: RefCell<Option<crate::docwrite::ScriptParser>>,
-    /// A trusted `click`/`keydown` is being dispatched (popups allowed).
-    pub user_activation: Cell<bool>,
+    /// When the user last acted (see [`Self::activation`]).
+    pub activated_at: Cell<Option<Instant>>,
     /// The referrer policy of the link script is following.
     pub refers_with: Cell<Option<ReferrerPolicy>>,
     /// Files the user chose or dropped that script has seen: a `File`
@@ -896,6 +896,7 @@ impl Shared {
         perms: Arc<crate::permissions::Perms>,
     ) -> Shared {
         let visible = host.borrow().viewport().visible;
+        let activated_at = host.borrow().activated_at();
         let realms = Rc::new(RealmRegistry::new());
         let doc_id = realms.register(host.clone());
         let (events_tx, events) = channel();
@@ -954,7 +955,7 @@ impl Shared {
             written: Cell::new(None),
             written_to_body: Cell::new(None),
             script_parser: RefCell::new(None),
-            user_activation: Cell::new(false),
+            activated_at: Cell::new(activated_at),
             refers_with: Cell::new(None),
             host_files: RefCell::new(Vec::new()),
             clipboard_event: Cell::new(false),
@@ -989,7 +990,7 @@ impl Shared {
                 next_id: 1,
                 ..MediaState::default()
             }),
-            sticky_activation: Cell::new(false),
+            sticky_activation: Cell::new(activated_at.is_some()),
             frames: RefCell::new(HashMap::new()),
             frame_docs: RefCell::new(HashMap::new()),
             parent_doc: Cell::new(None),
@@ -1255,6 +1256,19 @@ impl Shared {
         if let Some(top) = top {
             self.recycle_if_unreferenced(top);
         }
+    }
+
+    /// Transient activation: the user acted a moment ago.
+    pub fn activation(&self) -> bool {
+        self.activated_at
+            .get()
+            .is_some_and(|at| at.elapsed() < ACTIVATION_TIME)
+    }
+
+    /// One gesture opens one window.
+    pub fn consume_activation(&self) {
+        self.activated_at.set(None);
+        self.host.borrow_mut().consume_activation();
     }
 
     /// The autoplay policy: the user did something here, or in the document
