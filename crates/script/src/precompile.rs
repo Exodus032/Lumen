@@ -366,12 +366,8 @@ impl Compiler {
                 return None;
             }
             let mut size = 0;
-            let buf = qjs::JS_WriteObject(
-                self.ctx,
-                &mut size,
-                fun,
-                qjs::JS_WRITE_OBJ_BYTECODE as i32,
-            );
+            let buf =
+                qjs::JS_WriteObject(self.ctx, &mut size, fun, qjs::JS_WRITE_OBJ_BYTECODE as i32);
             qjs::JS_FreeValue(self.ctx, fun);
             if buf.is_null() {
                 qjs::JS_FreeValue(self.ctx, qjs::JS_GetException(self.ctx));
