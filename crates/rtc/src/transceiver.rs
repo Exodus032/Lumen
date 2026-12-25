@@ -133,7 +133,9 @@ fn sendable(all: Vec<Codec>) -> Vec<Codec> {
         .map(|c| c.payload.to_string())
         .collect();
     let repairs = |c: &Codec| {
-        c.is("rtx") && c.param("apt").is_some_and(|a| payloads.iter().any(|p| p == a))
+        c.is("rtx")
+            && c.param("apt")
+                .is_some_and(|a| payloads.iter().any(|p| p == a))
     };
     all.iter()
         .filter(|c| ok(c) || repairs(c))
@@ -171,7 +173,10 @@ fn extensions(kind: MediaKind) -> Vec<(u8, String)> {
 
 /// The names of layers in packets, which only simulcast needs.
 fn layer_extensions() -> [(u8, String); 2] {
-    [(10, rtp::RID.to_owned()), (11, rtp::REPAIRED_RID.to_owned())]
+    [
+        (10, rtp::RID.to_owned()),
+        (11, rtp::REPAIRED_RID.to_owned()),
+    ]
 }
 
 fn info(c: &Codec, kind: MediaKind) -> CodecInfo {
@@ -774,9 +779,23 @@ mod tests {
         let all = vec![
             codec(98, "VP9", 90_000, 0, "profile-id=0", &[]),
             codec(99, "rtx", 90_000, 0, "apt=98", &[]),
-            codec(104, "H264", 90_000, 0, "packetization-mode=0;profile-level-id=42e01f", &[]),
+            codec(
+                104,
+                "H264",
+                90_000,
+                0,
+                "packetization-mode=0;profile-level-id=42e01f",
+                &[],
+            ),
             codec(107, "rtx", 90_000, 0, "apt=104", &[]),
-            codec(108, "H264", 90_000, 0, "packetization-mode=1;profile-level-id=42e01f", &[]),
+            codec(
+                108,
+                "H264",
+                90_000,
+                0,
+                "packetization-mode=1;profile-level-id=42e01f",
+                &[],
+            ),
             codec(109, "rtx", 90_000, 0, "apt=108", &[]),
         ];
         let left: Vec<u8> = sendable(all).iter().map(|c| c.payload).collect();

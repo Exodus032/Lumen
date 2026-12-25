@@ -8,6 +8,8 @@ use lumen_common::tracks::{PixelFormat, VideoFrame, now_us};
 use crate::convert::Nv12Frame;
 use crate::decode::VideoDecoder;
 use crate::mp4::Codec;
+use crate::mp4::Matrix;
+use crate::mp4::sps::parse_sps;
 
 pub use crate::recorder::h264::nals;
 
@@ -33,6 +35,7 @@ struct Made {
     sps: Vec<Vec<u8>>,
     pps: Vec<Vec<u8>>,
     size: (u32, u32),
+    bt709: bool,
 }
 
 /// Decodes one stream, on the thread that made it.
@@ -69,6 +72,8 @@ impl Decoder {
             Format::H264 => parameters(data),
             Format::Vp9 => vp9_key_size(data).map(|size| Made {
                 size,
+                // BT.601 and SMPTE 170M; the size was read, so this is there.
+                bt709: !matches!(data[4] >> 5, 1 | 3),
                 ..Made::default()
             }),
         };
@@ -98,7 +103,7 @@ impl Decoder {
         let at = f64::from(self.frames) / 30.0;
         decoder.push(data, at, 1.0 / 30.0, false)?;
         while let Some(frame) = decoder.pull()? {
-            show(tight(&frame));
+            show(tight(&frame, self.made.bt709));
             decoder.recycle(frame);
         }
         Ok(())
@@ -111,7 +116,12 @@ fn parameters(mut data: &[u8]) -> Option<Made> {
     while let Some((len, rest)) = data.split_first_chunk::<4>() {
         let nal = rest.get(..u32::from_be_bytes(*len) as usize)?;
         match nal.first().map(|b| b & 31) {
-            Some(7) => made.sps.push(nal.to_vec()),
+            Some(7) => {
+                // What says nothing Chrome reads as BT.709, unlike VP8.
+                let matrix = parse_sps(nal).and_then(|s| s.matrix);
+                made.bt709 = matrix != Some(Matrix::Bt601);
+                made.sps.push(nal.to_vec());
+            }
             Some(8) => made.pps.push(nal.to_vec()),
             _ => {}
         }
@@ -139,7 +149,7 @@ pub fn vp9_key_size(data: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// The shown part of `frame`, without gaps.
-fn tight(frame: &Nv12Frame) -> VideoFrame {
+fn tight(frame: &Nv12Frame, bt709: bool) -> VideoFrame {
     let c = frame.crop;
     let (w, h) = (c.width as usize, c.height as usize);
     let mut data = Vec::with_capacity(PixelFormat::Nv12.size(c.width, c.height));
@@ -159,8 +169,7 @@ fn tight(frame: &Nv12Frame) -> VideoFrame {
         width: c.width,
         height: c.height,
         format: PixelFormat::Nv12,
-        // (What calls mean when they say nothing.)
-        bt709: false,
+        bt709,
         timestamp_us: now_us(),
         data,
     }
@@ -204,7 +213,7 @@ mod tests {
                 rate: 30.0,
                 bitrate: 500_000,
                 gop: 1000,
-                bt709: false,
+                bt709: true,
                 profile: 66,
                 live: true,
             })
@@ -227,6 +236,7 @@ mod tests {
                 decoder.decode(&data, |f| got.push(f)).unwrap();
                 assert_eq!(got.len(), 1, "picture {i} of {w}x{h} at once");
                 assert_eq!((got[0].width, got[0].height), (w, h));
+                assert!(got[0].bt709);
                 let middle = got[0].data[(w * h / 2 + w / 2) as usize];
                 assert!(middle.abs_diff(level) < 12, "{middle} {level}");
             }

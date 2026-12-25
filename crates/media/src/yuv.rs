@@ -68,13 +68,12 @@ pub fn to_nv12(frame: &VideoFrame, bt709: bool, out: &mut Vec<u8>) {
     let (w, h) = (frame.width as usize, frame.height as usize);
     debug_assert!(w.is_multiple_of(2) && h.is_multiple_of(2));
     let size = PixelFormat::Nv12.size(frame.width, frame.height);
-    let same_matrix = frame.bt709 == bt709;
     match frame.format {
-        PixelFormat::Nv12 if same_matrix => {
+        PixelFormat::Nv12 => {
             out.clear();
             out.extend_from_slice(&frame.data);
         }
-        PixelFormat::I420 if same_matrix => {
+        PixelFormat::I420 => {
             out.clear();
             out.extend_from_slice(&frame.data[..w * h]);
             let (u, v) = frame.data[w * h..].split_at(w * h / 4);
@@ -83,12 +82,49 @@ pub fn to_nv12(frame: &VideoFrame, bt709: bool, out: &mut Vec<u8>) {
         PixelFormat::Rgba => {
             out.resize(size, 0);
             rgba_to_nv12(&frame.data, w, bt709, out);
+            return;
         }
-        _ => {
-            let mut rgba = Vec::new();
-            to_rgba(frame, &mut rgba);
-            out.resize(size, 0);
-            rgba_to_nv12(&rgba, w, bt709, out);
+    }
+    if frame.bt709 != bt709 {
+        rematrix(out, PixelFormat::Nv12, w, h, bt709);
+    }
+}
+
+/// Bring a tight NV12 or I420 picture from one matrix into the other (limited
+/// range both), without the way over RGB.
+pub fn rematrix(data: &mut [u8], format: PixelFormat, w: usize, h: usize, bt709: bool) {
+    // In 1/4096: what U and V add to Y; U from U and V; V from U and V.
+    let [yu, yv, uu, uv, vu, vv]: [i32; 6] = if bt709 {
+        [-473, -852, 4172, 469, 307, 4200]
+    } else {
+        [407, 785, 4055, -453, -297, 4029]
+    };
+    let cw = w.div_ceil(2);
+    let (luma, chroma) = data.split_at_mut(w * h);
+    let (step, v_at) = match format {
+        PixelFormat::Nv12 => (2, 1),
+        PixelFormat::I420 => (1, cw * h.div_ceil(2)),
+        PixelFormat::Rgba => return,
+    };
+    let clamp = |v: i32| v.clamp(0, 255) as u8;
+    for (row, two) in luma.chunks_mut(w * 2).enumerate() {
+        let (top, low) = two.split_at_mut(w);
+        for x in 0..cw {
+            let at = (row * cw + x) * step;
+            let u = i32::from(chroma[at]) - 128;
+            let v = i32::from(chroma[at + v_at]) - 128;
+            chroma[at] = clamp(((uu * u + uv * v + 2048) >> 12) + 128);
+            chroma[at + v_at] = clamp(((vu * u + vv * v + 2048) >> 12) + 128);
+            let add = (yu * u + yv * v + 2048) >> 12;
+            let end = (2 * x + 2).min(w);
+            for y in &mut top[2 * x..end] {
+                *y = clamp(i32::from(*y) + add);
+            }
+            if !low.is_empty() {
+                for y in &mut low[2 * x..end] {
+                    *y = clamp(i32::from(*y) + add);
+                }
+            }
         }
     }
 }
@@ -153,7 +189,10 @@ pub fn xrgb_to_i420(pixels: &[u32], w: usize, rows: std::ops::Range<usize>, out:
             .zip(v.iter_mut())
         {
             // (Red and blue in one number, ten bits each.)
-            let rb: u32 = [a[0], a[1], b[0], b[1]].iter().map(|p| p & 0x00ff_00ff).sum();
+            let rb: u32 = [a[0], a[1], b[0], b[1]]
+                .iter()
+                .map(|p| p & 0x00ff_00ff)
+                .sum();
             let g: u32 = [a[0], a[1], b[0], b[1]].iter().map(|p| p >> 8 & 255).sum();
             let (r, g, b) = ((rb >> 16) as i32, g as i32, (rb & 0xffff) as i32);
             let round = (128 << 10) + 512;
@@ -175,7 +214,11 @@ mod tests {
         assert_eq!((out[0], out[16], out[20]), (82, 90, 240));
         let white = vec![0x00ff_ffffu32; 16];
         xrgb_to_i420(&white, 4, 3..4, &mut out);
-        assert_eq!((out[4], out[8], out[15]), (82, 235, 235), "the last two rows");
+        assert_eq!(
+            (out[4], out[8], out[15]),
+            (82, 235, 235),
+            "the last two rows"
+        );
         assert_eq!((out[17], out[18], out[23]), (90, 128, 128));
     }
 
@@ -208,6 +251,13 @@ mod tests {
                 let mut again = Vec::new();
                 to_nv12(&i420, bt709, &mut again);
                 assert_eq!(again, nv12.data);
+                // Into the other matrix as if it had been made in it.
+                let (mut other, mut direct) = (Vec::new(), Vec::new());
+                to_nv12(&i420, !bt709, &mut other);
+                to_nv12(&frame, !bt709, &mut direct);
+                for (a, b) in other.iter().zip(&direct) {
+                    assert!(a.abs_diff(*b) <= 2, "{color:?} {bt709}: {a} {b}");
+                }
                 for yuv in [&nv12, &i420] {
                     let mut out = Vec::new();
                     to_rgba(yuv, &mut out);

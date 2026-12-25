@@ -762,7 +762,12 @@ mod tests {
             nal.extend((1..len).map(|i| (i % 255) as u8 + 1));
             nal
         };
-        let units = [unit(0x67, 20), unit(0x68, 5), unit(0x65, 5000), unit(0x41, 900)];
+        let units = [
+            unit(0x67, 20),
+            unit(0x68, 5),
+            unit(0x65, 5000),
+            unit(0x41, 900),
+        ];
         let mut frame = Vec::new();
         for (i, nal) in units.iter().enumerate() {
             frame.extend_from_slice(if i == 0 { &[0, 0, 0, 1] } else { &[0, 0, 1] });
@@ -790,7 +795,10 @@ mod tests {
         // Picture id, layers (spatial 1), flexible with two references.
         let p = [0b1111_1000, 0x81, 2, 0b0000_0010, 0b11, 0b10, 7, 8];
         let (d, data) = parse_vp9(&p).unwrap();
-        assert_eq!((d.begins, d.ends, d.delta, d.spatial), (true, false, true, 1));
+        assert_eq!(
+            (d.begins, d.ends, d.delta, d.spatial),
+            (true, false, true, 1)
+        );
         assert_eq!((data, d.start()), (&[7, 8][..], false));
         // Not flexible, with a structure: two sizes, one group entry.
         let mut p = vec![0b0010_1110, 0, 9, 0b0011_1000];

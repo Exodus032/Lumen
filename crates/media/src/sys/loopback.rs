@@ -16,8 +16,8 @@ use windows::Win32::Media::Audio::{
     AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
     AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Vtbl,
-    IAudioCaptureClient, IAudioClient,
-    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+    IAudioCaptureClient, IAudioClient, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{BLOB, IAgileObject};
@@ -185,9 +185,7 @@ fn start(which: Which) -> windows::core::Result<(IAudioClient, IAudioCaptureClie
             std::thread::sleep(Duration::from_millis(2));
         }
         result.ok()?;
-        let client: IAudioClient = unknown
-            .ok_or(E_FAIL)?
-            .cast()?;
+        let client: IAudioClient = unknown.ok_or(E_FAIL)?.cast()?;
         let format = wave_format(AUDIO_RATE, CHANNELS);
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,

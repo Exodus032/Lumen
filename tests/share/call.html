@@ -3,9 +3,10 @@
 <video id="v" muted autoplay></video>
 <script>
 // One end of a call; the two ends meet at the server's `/box`.
-//   ?me=a&peer=b[&offer][&codec=H264][&screen] — pictures come from a canvas,
+//   ?me=a&peer=b[&room=1][&offer][&codec=H264][&screen] — pictures come from a canvas,
 //   with `screen` from a display the user chooses after a click.
-const q = new URLSearchParams(location.search), me = q.get('me'), peer = q.get('peer');
+const q = new URLSearchParams(location.search), me = q.get('me'), room = q.get('room') ?? '';
+const peer = room + q.get('peer');
 const post = m => fetch('/box?to=' + peer, { method: 'POST', body: JSON.stringify(m) });
 const pc = new RTCPeerConnection();
 let log = [], sender;
@@ -13,18 +14,22 @@ pc.onconnectionstatechange = () => log.push(pc.connectionState);
 pc.onicecandidate = e => post({ candidate: e.candidate });
 pc.ontrack = e => { v.srcObject = new MediaStream([e.track]); };
 const canvas = document.createElement('canvas');
-canvas.width = 640; canvas.height = 360;
+canvas.width = 320; canvas.height = 180;
+const BARS = [[255, 255, 255], [192, 192, 0], [0, 192, 192], [0, 192, 0], [192, 0, 192], [192, 0, 0], [0, 0, 192], [90, 160, 200]];
 const draw = () => {
   const x = canvas.getContext('2d');
   x.fillStyle = me === 'a' ? '#00c000' : '#c00000';
-  x.fillRect(0, 0, 640, 360);
+  x.fillRect(0, 0, 320, 180);
+  BARS.forEach((c, i) => { x.fillStyle = `rgb(${c})`; x.fillRect(i * 40, 0, 40, 40); });
   x.fillStyle = '#fff';
-  x.fillRect(performance.now() / 5 % 600, 160, 40, 40);
+  x.fillRect(performance.now() / 10 % 280, 80, 40, 40);
 };
-setInterval(draw, 40);
+setInterval(draw, 100);
 draw();
 const start = async track => {
-  const t = pc.addTransceiver(track, { direction: 'sendrecv' });
+  // (Only what `addTrack` made is used to answer an offer.)
+  pc.addTrack(track);
+  const t = pc.getTransceivers()[0];
   sender = t.sender;
   const want = q.get('codec');
   if (want) {
@@ -37,7 +42,7 @@ const start = async track => {
 const waiting = [];
 const listen = async () => {
   for (;;) {
-    const m = await (await fetch('/box?of=' + me)).json();
+    const m = await (await fetch('/box?of=' + room + me)).json();
     if (m === null) continue;
     if (m.sdp) {
       await pc.setRemoteDescription(m.sdp);
@@ -49,8 +54,8 @@ const listen = async () => {
     }
   }
 };
-if (q.has('screen')) document.onclick = async () => start((await navigator.mediaDevices.getDisplayMedia({ video: true })).getVideoTracks()[0]);
-else start(canvas.captureStream(25).getVideoTracks()[0]);
+if (q.has('screen')) document.onclick = async () => start((await navigator.mediaDevices.getDisplayMedia({ video: { width: 320, frameRate: 5 } })).getVideoTracks()[0]);
+else start(canvas.captureStream(10).getVideoTracks()[0]);
 // What both ends report: codecs, sizes, frames.
 const report = async () => {
   const all = [...(await pc.getStats()).values()], out = { log, seen: v.videoWidth + 'x' + v.videoHeight };
@@ -62,7 +67,12 @@ const report = async () => {
     const c = document.createElement('canvas'), x = c.getContext('2d');
     c.width = v.videoWidth; c.height = v.videoHeight;
     x.drawImage(v, 0, 0);
-    out.corner = [...x.getImageData(8, 8, 1, 1).data].slice(0, 3);
+    const at = (px, py) => [...x.getImageData(px, py, 1, 1).data].slice(0, 3);
+    out.corner = at(8, c.height - 8);
+    // Known colors: how far off they are, on average and at most.
+    out.bars = BARS.map((_, i) => at((i * 40 + 20) * c.width / 320, 20 * c.height / 180));
+    const off = out.bars.flatMap((b, i) => b.map((n, k) => Math.abs(n - BARS[i][k])));
+    out.error = [off.reduce((a, b) => a + b) / off.length, Math.max(...off)];
   }
   return out;
 };

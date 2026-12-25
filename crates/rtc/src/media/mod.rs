@@ -1290,9 +1290,7 @@ impl Media {
             // (The lower layers come on top of the picture itself.)
             let layered = self.streams.iter().any(|s| s.senders.len() > 1);
             let most = f64::from(MAX_RATE + if layered { 900_000 } else { 0 });
-            let top = self
-                .limit
-                .map_or(most, |l| (l as f64 * 1.1).min(most));
+            let top = self.limit.map_or(most, |l| (l as f64 * 1.1).min(most));
             self.target = self.target.clamp(MIN_RATE.into(), top.max(MIN_RATE.into()));
             self.share_rate();
         }

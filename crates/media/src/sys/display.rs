@@ -295,10 +295,7 @@ impl Captured {
         Ok(true)
     }
 
-    fn read(
-        &mut self,
-        bound: Option<(u32, u32)>,
-    ) -> Result<Arc<lumen_common::tracks::VideoFrame>> {
+    fn read(&mut self, bound: Option<(u32, u32)>) -> Result<Arc<lumen_common::tracks::VideoFrame>> {
         let now = self.now.as_ref();
         let texture = now.ok_or(windows::Win32::Foundation::E_FAIL)?.1.clone();
         let (w, h) = bounded(self.size.0, self.size.1, bound);
@@ -337,18 +334,16 @@ impl Captured {
             self.context
                 .CopySubresourceRegion(copy, 0, 0, 0, 0, &texture, 0, Some(&part));
         }
-        let frame = self
-            .frames
-            .frame(size.0, size.1, PixelFormat::Rgba, |f| {
-                f.timestamp_us = now_us();
-                let bytes = size.0 as usize * 4;
-                let _ = mapped(&self.context, copy, size.1 as usize, bytes, |y, row| {
-                    let to = &mut f.data[y * bytes..][..bytes];
-                    for (o, p) in to.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
-                        o.copy_from_slice(&[p[2], p[1], p[0], 255]);
-                    }
-                });
+        let frame = self.frames.frame(size.0, size.1, PixelFormat::Rgba, |f| {
+            f.timestamp_us = now_us();
+            let bytes = size.0 as usize * 4;
+            let _ = mapped(&self.context, copy, size.1 as usize, bytes, |y, row| {
+                let to = &mut f.data[y * bytes..][..bytes];
+                for (o, p) in to.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+                    o.copy_from_slice(&[p[2], p[1], p[0], 255]);
+                }
             });
+        });
         Ok(if (w, h) == size {
             frame
         } else {
@@ -518,9 +513,7 @@ impl Scaler {
             // Full-range RGB in; BT.601 with luma 16–235 out.
             let rgb = D3D11_VIDEO_PROCESSOR_COLOR_SPACE::default();
             context.VideoProcessorSetStreamColorSpace(&processor, 0, &rgb);
-            let limited = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-                _bitfield: 1 << 4,
-            };
+            let limited = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 1 << 4 };
             context.VideoProcessorSetOutputColorSpace(&processor, &limited);
             Ok(Scaler {
                 from,

@@ -70,13 +70,14 @@ impl VideoSender {
     }
 }
 
-/// `frame` as tight I420.
+/// `frame` as tight I420 in BT.601, the only matrix of VP8.
 fn i420(frame: &Arc<VideoFrame>) -> Arc<VideoFrame> {
     let (w, h) = (frame.width as usize, frame.height as usize);
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let mut data = Vec::with_capacity(PixelFormat::I420.size(frame.width, frame.height));
     match frame.format {
-        PixelFormat::I420 => return Arc::clone(frame),
+        PixelFormat::I420 if !frame.bt709 => return Arc::clone(frame),
+        PixelFormat::I420 => data.extend_from_slice(&frame.data),
         PixelFormat::Nv12 => {
             let (y, uv) = frame.data.split_at(w * h);
             data.extend_from_slice(y);
@@ -109,11 +110,14 @@ fn i420(frame: &Arc<VideoFrame>) -> Arc<VideoFrame> {
             plane(112, -94, -18);
         }
     }
+    if frame.bt709 && frame.format != PixelFormat::Rgba {
+        lumen_media::yuv::rematrix(&mut data, PixelFormat::I420, w, h, false);
+    }
     Arc::new(VideoFrame {
         width: frame.width,
         height: frame.height,
         format: PixelFormat::I420,
-        bt709: frame.bt709,
+        bt709: false,
         timestamp_us: frame.timestamp_us,
         data,
     })
@@ -168,7 +172,8 @@ impl Coder {
                     bitrate,
                     // (Key frames come when they are asked for.)
                     gop: 1 << 16,
-                    bt709: false,
+                    // (Chrome reads H.264 of calls so.)
+                    bt709: true,
                     profile,
                     live: true,
                 });
@@ -225,7 +230,7 @@ impl Coder {
             }
             #[cfg(windows)]
             Coder::H264 { encoder, nv12, .. } => {
-                lumen_media::yuv::to_nv12(frame, false, nv12);
+                lumen_media::yuv::to_nv12(frame, true, nv12);
                 let mut out = Vec::new();
                 let at = frame.timestamp_us;
                 encoder.encode(nv12, at, key, &mut out).map_err(|_| ())?;
@@ -313,10 +318,7 @@ fn send_video(
             // (Two thirds of a processor at most.)
             step = (1_000_000 / i64::from(max_rate)).max((busy_ms * 1500.0) as i64);
         }
-        if !again
-            && frame.timestamp_us + step / 8 < due
-            && due - frame.timestamp_us <= step
-        {
+        if !again && frame.timestamp_us + step / 8 < due && due - frame.timestamp_us <= step {
             // The last picture of a movement must not get lost.
             if detailed {
                 last = Some(frame);
@@ -338,9 +340,7 @@ fn send_video(
             pixels_for(bitrate).min(affordable)
         };
         if ideal > pixels
-            && (detailed
-                || layer
-                || pixels_for(bitrate - bitrate / 5).min(affordable) > pixels)
+            && (detailed || layer || pixels_for(bitrate - bitrate / 5).min(affordable) > pixels)
             || ideal < pixels && pixels_for(bitrate + bitrate / 10).min(affordable) < pixels
         {
             pixels = ideal;

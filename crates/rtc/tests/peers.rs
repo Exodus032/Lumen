@@ -6,8 +6,8 @@ use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use lumen_common::rtc::{
-    ChannelInit, Configuration, Direction, Encoding, Event, MediaKind, Peer, RtcService, SdpKind, Shown,
-    StatValue, TransceiverInit, Which,
+    ChannelInit, Configuration, Direction, Encoding, Event, MediaKind, Peer, RtcService, SdpKind,
+    Shown, StatValue, TransceiverInit, Which,
 };
 use lumen_common::tracks::{
     AudioBlock, PixelFormat, Sample, Track, TrackKind, TrackReader, TrackSource, VideoFrame, now_us,
