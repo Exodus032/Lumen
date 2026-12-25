@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use super::xml::{HTML_NS, XML_NS, XMLNS_NS, XmlNode, split_name};
+use super::xml::{XML_NS, XMLNS_NS, XmlNode, split_name};
 use super::{Attribute, Document, ElementData, HtmlParser, Namespace, NodeData, NodeId};
 
 /// Nested entity references and the text they may expand to in total.

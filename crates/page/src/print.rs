@@ -328,6 +328,9 @@ struct Breaks {
     end: f32,
 }
 
+/// Top and bottom of a part of the document.
+type Slice = (f32, f32);
+
 /// Cut a print layout into pages of `page_height` (layout px): each page is
 /// a document slice `top..bottom`. A break goes at the lowest position on
 /// the page that cuts no line box, monolithic box or avoid span (else the
@@ -341,7 +344,7 @@ pub(crate) fn paginate(
     tree: &LayoutTree,
     page_height: f32,
     is_head: &dyn Fn(NodeId) -> bool,
-) -> (Vec<(f32, f32)>, Vec<Option<(f32, f32)>>) {
+) -> (Vec<Slice>, Vec<Option<Slice>>) {
     let page_height = page_height.max(1.0);
     let mut b = Breaks::default();
     if let Some(root) = tree.root {
@@ -356,8 +359,7 @@ pub(crate) fn paginate(
         let head = b
             .heads
             .iter()
-            .filter(|h| h.1 <= top + EPS && h.2 > top + 0.5 && h.1 - h.0 <= page_height / 4.0)
-            .next_back()
+            .rfind(|h| h.1 <= top + EPS && h.2 > top + 0.5 && h.1 - h.0 <= page_height / 4.0)
             .map(|h| (h.0, h.1));
         heads.push(head);
         let limit = top + page_height - head.map_or(0.0, |h| h.1 - h.0);
