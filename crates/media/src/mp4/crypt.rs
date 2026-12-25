@@ -230,7 +230,7 @@ pub struct CryptTable {
     keys: Vec<Protection>,
     samples: Vec<Aux>,
     /// What the entries point into; `None`: the file.
-    data: Option<Vec<u8>>,
+    data: Option<Arc<[u8]>>,
 }
 
 /// The auxiliary data of one sample.
@@ -301,18 +301,19 @@ impl CryptTable {
         for sample in &mut self.samples {
             sample.at = sample.at.saturating_sub(start);
         }
-        self.data = Some(data);
+        self.data = Some(data.into());
     }
 
     /// The auxiliary data is in `moof` when it says so (positions count from
     /// there).
-    pub fn within(&mut self, moof: &[u8]) {
+    /// All tables of a `moof` share the one copy in `shared`.
+    pub fn within(&mut self, moof: &[u8], shared: &mut Option<Arc<[u8]>>) {
         let inside = |s: &Aux| {
             let end = s.at.checked_add(s.len.into());
             end.is_some_and(|end| end <= moof.len() as u64)
         };
         if self.data.is_none() && self.samples.iter().all(inside) {
-            self.data = Some(moof.to_vec());
+            self.data = Some(shared.get_or_insert_with(|| moof.into()).clone());
         }
     }
 }
@@ -479,7 +480,7 @@ impl<'a> SampleInfo<'a> {
         Ok((!keys.is_empty()).then(|| CryptTable {
             keys,
             samples,
-            data: self.senc.map(<[u8]>::to_vec),
+            data: self.senc.map(Arc::from),
         }))
     }
 }

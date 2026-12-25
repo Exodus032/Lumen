@@ -568,7 +568,8 @@ impl FontState {
         let axis = base.axes().get_by_tag(Tag::new(b"wght"));
         let weight = match &axis {
             Some(axis) => (f32::from(weight))
-                .clamp(axis.min_value(), axis.max_value())
+                .max(axis.min_value())
+                .min(axis.max_value())
                 .round() as u16,
             None => face_weight,
         };
@@ -634,7 +635,8 @@ impl FontState {
                 }
                 None => continue,
             };
-            let value = value.clamp(axis.min_value(), axis.max_value());
+            // (A damaged font's limits can be the wrong way round.)
+            let value = value.max(axis.min_value()).min(axis.max_value());
             let usual = if tag == *b"wght" {
                 f32::from(spec.weight)
             } else {

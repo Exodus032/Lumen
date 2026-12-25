@@ -865,6 +865,12 @@ fn tables_sid(sid: usize) -> char {
     }
 }
 
+/// For tests of damaged fonts.
+#[cfg(test)]
+pub(super) fn read_cff(data: &[u8]) {
+    cff_encoding(data);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

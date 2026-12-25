@@ -124,8 +124,10 @@ impl RangeLoader {
             }
             return Ok(whole[start..end].to_vec());
         }
-        let mut out = Vec::with_capacity(len);
-        let end = offset + len as u64;
+        let end = offset.saturating_add(len as u64);
+        // Lengths stated in a file may be anything; what is there is not.
+        let present = self.total.map_or(CHUNK, |total| total.saturating_sub(offset));
+        let mut out = Vec::with_capacity(len.min(present as usize));
         let mut pos = offset;
         while pos < end {
             let chunk_start = pos / CHUNK * CHUNK;
@@ -284,7 +286,7 @@ impl ByteSource for RangeLoader {
     }
 
     fn probe(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
-        let end = offset + len as u64;
+        let end = offset.saturating_add(len as u64);
         let end = self.total.map_or(end, |total| end.min(total));
         if offset >= end {
             return Ok(Vec::new());

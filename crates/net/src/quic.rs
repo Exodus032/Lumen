@@ -862,7 +862,13 @@ impl PeerParams {
                 0x08 => params.max_streams_bidi = number().unwrap_or(0),
                 0x09 => params.max_streams_uni = number().unwrap_or(0),
                 0x0b => {
-                    params.max_ack_delay = Duration::from_millis(number().unwrap_or(25));
+                    // (RFC 9000 §18.2: 2^14 and more are invalid. The
+                    // timers could not hold them either.)
+                    let delay = number().unwrap_or(25);
+                    if delay >= 1 << 14 {
+                        return Err(Error::Network("bad transport parameters".into()));
+                    }
+                    params.max_ack_delay = Duration::from_millis(delay);
                 }
                 _ => {}
             }
@@ -2325,6 +2331,40 @@ pub(crate) fn fetch(request: H3Request) -> Result<H3Response> {
 
 // ------------------------------------------------------------------ tests
 
+/// For `crate::damaged`: a connection that takes `plain`, the frames of one
+/// packet, as if it had been decrypted after the handshake.
+#[cfg(test)]
+pub(crate) fn read_frames(plain: &[u8]) {
+    let (mut conn, _peer) = tests::connection();
+    conn.spaces[2].keys = Some(quic_suite().keys(b"any", Side::Client, quic::Version::V1));
+    for pn in 0..2 {
+        if conn.on_packet(2, pn, plain, Instant::now()).is_err() {
+            break;
+        }
+    }
+    conn.pto(2);
+}
+
+/// The same for transport parameters.
+#[cfg(test)]
+pub(crate) fn read_parameters(bytes: &[u8]) {
+    let (mut conn, _peer) = tests::connection();
+    conn.params = PeerParams::parse(bytes).ok();
+    conn.spaces[2].pto_count = 10;
+    let _ = Instant::now() + conn.pto(2);
+}
+
+/// An authentic first answer of the server with a damaged datagram behind it.
+#[cfg(test)]
+pub(crate) fn read_datagram(data: &[u8]) {
+    let (mut conn, _peer) = tests::connection();
+    let mut datagram = data.to_vec();
+    if let Some(to) = datagram.get_mut(6..14) {
+        to.copy_from_slice(&conn.local_cid);
+    }
+    let _ = conn.handle_datagram(&datagram, Instant::now());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2446,7 +2486,7 @@ mod tests {
     }
 
     /// A connection that has sent its first packet to the socket returned.
-    fn connection() -> (Connection, UdpSocket) {
+    pub(super) fn connection() -> (Connection, UdpSocket) {
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.connect(peer.local_addr().unwrap()).unwrap();
