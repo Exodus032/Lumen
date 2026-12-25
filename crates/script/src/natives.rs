@@ -1777,6 +1777,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             crate::realm::mark_late_own(&object, late)
         })?,
     )?;
+    n.set("xmlDocument", s.with_doc(Document::is_xml))?;
     n.set("markLink", mark_link(ctx)?)?;
     n.set(
         "fixInterface",
@@ -3496,7 +3497,6 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         .as_deref()
         .unwrap_or("text/html")
         .to_owned()));
-    def!("isXml", |sh| sh.with_doc(|d| d.is_xml()));
     def!("readyState", |sh| sh.ready_state.get().as_str());
     def!("currentScript", |sh| opt(sh.current_script.get()));
     // What `name` is on `window` (HTML's named access): `[1, id]` for a frame
