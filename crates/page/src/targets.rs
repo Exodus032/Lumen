@@ -7,9 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lumen_common::dom::ElementData;
-use lumen_common::msg::{
-    Disposition, EngineCommand, EngineEvent, FramePoint, LoadKind, PostData,
-};
+use lumen_common::msg::{Disposition, EngineCommand, EngineEvent, FramePoint, LoadKind, PostData};
 use lumen_common::net::{Initiator, ReferrerPolicy};
 use lumen_common::script::{PostedMessage, ScriptHost as _, Targeted};
 use lumen_common::security::Sandbox;
@@ -201,7 +199,12 @@ impl Place {
 
     /// Have the frame `key` show `point` again.
     pub fn show(&self, key: u32, point: &FramePoint) {
-        let id = self.tree.lock().iter().rfind(|n| n.key == key).map(|n| n.id);
+        let id = self
+            .tree
+            .lock()
+            .iter()
+            .rfind(|n| n.key == key)
+            .map(|n| n.id);
         let Some(id) = id else { return };
         self.send(id, EngineCommand::SetSessionEntry(point.entry.clone()));
         let initiator = match point.url.scheme() {

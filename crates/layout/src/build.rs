@@ -720,12 +720,7 @@ impl<'a> Builder<'a> {
     /// The used style of a frame or frameset: its cell in the frameset
     /// around it (nothing outside of one), and the borders between frames:
     /// the frameset shows through, edged by the frames.
-    fn framed(
-        &self,
-        id: DomId,
-        e: &ElementData,
-        style: &Arc<ComputedStyle>,
-    ) -> Arc<ComputedStyle> {
+    fn framed(&self, id: DomId, e: &ElementData, style: &Arc<ComputedStyle>) -> Arc<ComputedStyle> {
         use lumen_common::frameset::{Grid, place};
         use lumen_common::style::LengthPercentageAuto as L;
         let mut used = (**style).clone();
@@ -743,11 +738,9 @@ impl<'a> Builder<'a> {
             }
             return Arc::new(used);
         }
-        let border = self
-            .doc
-            .node(id)
-            .parent()
-            .map_or(0.0, |p| Grid::of(self.doc, p, lumen_common::geom::Size::default()).border);
+        let border = self.doc.node(id).parent().map_or(0.0, |p| {
+            Grid::of(self.doc, p, lumen_common::geom::Size::default()).border
+        });
         if used.background_color.a == 0 {
             // (Not the frameset's: that is for the borders.)
             used.background_color = Color::rgb(255, 255, 255);

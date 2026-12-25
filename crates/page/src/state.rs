@@ -18,15 +18,15 @@ use lumen_common::layout::{
     CssImageMap, FragmentHit, FragmentKind, GeometryTables, ImageMap, LayoutInput, LayoutTree,
 };
 use lumen_common::media::{VideoMap, VideoSurfaceRef};
+use lumen_common::msg::FramePoint;
 use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DialogReply, DialogRequest, Disposition, EngineEvent,
     SessionEntry,
 };
-use lumen_common::msg::FramePoint;
 use lumen_common::net::Client;
 use lumen_common::script::{
-    ACTIVATION_TIME, CustomHighlight, DomEvent, ElementScroll, EventTarget, ImageState, NavigationTiming,
-    PostedMessage, ScriptHost, ScrollAlignment, ViewportInfo,
+    ACTIVATION_TIME, CustomHighlight, DomEvent, ElementScroll, EventTarget, ImageState,
+    NavigationTiming, PostedMessage, ScriptHost, ScrollAlignment, ViewportInfo,
 };
 use lumen_common::security::Sandbox;
 use lumen_common::style::{
@@ -4004,9 +4004,7 @@ impl ScriptHost for DocState {
         self.update_style();
         self.flush_layout();
         let driven = self.services.style.driven_animations(&self.styles);
-        let d = driven
-            .iter()
-            .find(|d| d.node == node && &*d.name == name)?;
+        let d = driven.iter().find(|d| d.node == node && &*d.name == name)?;
         self.watched(node, &d.drive.timeline)
     }
 
@@ -4112,10 +4110,7 @@ impl ScriptHost for DocState {
                 disposition: Disposition::CurrentTab,
                 url,
                 ..
-            } if self.user_activated
-                && self.place.is_frame()
-                && url.scheme() != "javascript" =>
-            {
+            } if self.user_activated && self.place.is_frame() && url.scheme() != "javascript" => {
                 self.place.push_next();
             }
             // A `javascript:` URL runs in the document that asked, never in

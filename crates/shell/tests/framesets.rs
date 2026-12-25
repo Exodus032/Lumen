@@ -5,9 +5,13 @@ mod support;
 
 use std::sync::Arc;
 
+use lumen_common::Url;
 use lumen_common::fakes::MapFetcher;
 use lumen_common::geom::{Point, Size};
-use lumen_common::msg::{EngineCommand, EngineEvent, InputEvent, Modifiers, MouseButton};
+use lumen_common::msg::{
+    EngineCommand, EngineEvent, InputEvent, LoadKind, Modifiers, MouseButton, SessionEntry,
+};
+use lumen_common::net::Initiator;
 use support::Page;
 
 fn page(frameset: &str) -> Page {
@@ -135,4 +139,46 @@ fn borders_are_dragged() {
         held.eval("boxes()"),
         "0,0,1365,768 0,0,200,768 206,0,1159,768"
     );
+}
+
+/// Back and forward show in the frame what it showed; the document around it
+/// stays and hears nothing.
+#[test]
+fn back_is_where_the_frame_was() {
+    let page = page("<body><iframe src=/a id=f width=300 height=200></iframe></body>");
+    let go = |kind, entry: SessionEntry| {
+        page.send(EngineCommand::SetSessionEntry(entry));
+        page.send(EngineCommand::Navigate {
+            url: Url::parse("http://frames.test/").unwrap(),
+            kind,
+            post: None,
+            initiator: Initiator::Browser,
+        });
+    };
+    let first = SessionEntry {
+        document: 7,
+        ..SessionEntry::default()
+    };
+    go(LoadKind::Normal, first.clone());
+    let title = |t: &str| {
+        format!(
+            "const f = document.getElementById('f'); for (let i = 0; i < 400 && (!f.contentDocument || f.contentDocument.title !== '{t}'); i++) await new Promise(r => setTimeout(r, 5)); return [f.contentDocument.title, history.length, window.kept]"
+        )
+    };
+    page.until(|e| *e == EngineEvent::LoadFinished);
+    page.eval("window.kept = 'kept'; onpopstate = () => { kept = 'popstate'; }; f.contentDocument.getElementById('l').target = ''");
+    assert_eq!(page.run(&title("a")), "a,1,kept");
+    // The body has a margin of 8 px, the frame a border of 2.
+    drag(&page, (22.0, 24.0), (22.0, 24.0));
+    page.until(|e| matches!(e, EngineEvent::HistoryUpdate { replace: false, .. }));
+    assert_eq!(page.run(&title("c")), "c,2,kept");
+    let second = SessionEntry {
+        index: 1,
+        length: 2,
+        ..first.clone()
+    };
+    go(LoadKind::Traverse, SessionEntry { length: 2, ..first });
+    assert_eq!(page.run(&title("a")), "a,2,kept");
+    go(LoadKind::Traverse, second);
+    assert_eq!(page.run(&title("c")), "c,2,kept");
 }

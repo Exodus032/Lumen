@@ -87,7 +87,8 @@ impl DocState {
     pub(crate) fn note_entry(&mut self, pushed: bool) {
         if !self.place.is_frame() {
             if pushed {
-                self.frame_points.truncate(self.entry.index.saturating_sub(1));
+                self.frame_points
+                    .truncate(self.entry.index.saturating_sub(1));
                 self.place.set_history_length(self.entry.length);
             }
             return;

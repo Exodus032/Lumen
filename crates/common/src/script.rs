@@ -1789,5 +1789,4 @@ pub trait ScriptContext {
     fn set_window_name(&mut self, name: &str) {
         let _ = name;
     }
-
 }

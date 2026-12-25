@@ -850,9 +850,8 @@ fn connected_steps(d: &Document, added: &[NodeId]) -> Vec<NodeId> {
         .iter()
         .flat_map(|&a| std::iter::once(a).chain(d.shadow_including_descendants(a)))
         .filter(|&id| {
-            d.element(id).is_some_and(|e| {
-                e.namespace == Namespace::Html && (e.is_frame() || e.is("script"))
-            })
+            d.element(id)
+                .is_some_and(|e| e.namespace == Namespace::Html && (e.is_frame() || e.is("script")))
         })
         .collect()
 }
@@ -1928,7 +1927,9 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         if raw.is_some() && sh.with_doc(|d| d.sandbox().contains(Sandbox::POINTER_LOCK)) {
             return Ok(false);
         }
-        let id = raw.map(|raw| sh.with_doc(|d| node(&ctx, d, raw))).transpose()?;
+        let id = raw
+            .map(|raw| sh.with_doc(|d| node(&ctx, d, raw)))
+            .transpose()?;
         sh.host.borrow_mut().lock_pointer(id, unadjusted);
         Ok(true)
     });
@@ -3216,14 +3217,17 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             .collect::<Vec<u32>>()
     }));
     // What an attribute is animated to (null: no more).
-    def!("setAnimated", |sh, raw: u32, name: String, value: Option<String>| {
-        sh.with_doc_mut(|d| {
-            let id = NodeId::from_index(raw as usize);
-            if (raw as usize) < d.len() && d.node(id).is_element() {
-                d.set_animated(id, &name, value);
-            }
-        });
-    });
+    def!(
+        "setAnimated",
+        |sh, raw: u32, name: String, value: Option<String>| {
+            sh.with_doc_mut(|d| {
+                let id = NodeId::from_index(raw as usize);
+                if (raw as usize) < d.len() && d.node(id).is_element() {
+                    d.set_animated(id, &name, value);
+                }
+            });
+        }
+    );
     // Whether `I.timelines` wants to know of layouts.
     def!("watchTimelines", |sh, on: bool| sh.timelines.set(on));
     // What the CSS animation `name` of a node runs on: `[source, axis,

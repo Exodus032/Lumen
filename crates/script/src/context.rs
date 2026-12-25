@@ -18,9 +18,7 @@ use rquickjs::context::EvalOptions;
 use rquickjs::function::{Constructor, IntoArgs, Rest, This};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
-use rquickjs::{
-    Array, Context, Ctx, FromJs, Function, Module, Object, Persistent, Runtime, Value,
-};
+use rquickjs::{Array, Context, Ctx, FromJs, Function, Module, Object, Persistent, Runtime, Value};
 
 use crate::ScriptLimits;
 use crate::natives::{

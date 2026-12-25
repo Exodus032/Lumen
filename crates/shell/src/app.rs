@@ -1509,7 +1509,8 @@ impl App {
         let barred = self.pointer_lock_barred.is_some_and(|t| Instant::now() < t);
         let active = self.tabs.active().is_some_and(|t| t.id() == tab);
         if barred || !active || !self.window_focused || self.dialog_layout().is_some() {
-            self.tabs.send_to(tab, msg::EngineCommand::PointerLock(false));
+            self.tabs
+                .send_to(tab, msg::EngineCommand::PointerLock(false));
             return;
         }
         // (A headless window leaves the user's pointer alone.)
@@ -1520,7 +1521,8 @@ impl App {
         }
         self.pointer_lock = Some(PointerLock { tab, unadjusted });
         self.center_pointer();
-        self.tabs.send_to(tab, msg::EngineCommand::PointerLock(true));
+        self.tabs
+            .send_to(tab, msg::EngineCommand::PointerLock(true));
     }
 
     /// Escape: the user wants the pointer.
