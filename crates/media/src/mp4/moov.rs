@@ -3,11 +3,11 @@
 
 use super::boxes::{self, Reader};
 use super::crypt::{self, CryptTable, Protection, SampleInfo, TrackCrypt};
-use super::sps::{self, Colour, Matrix, Range as SampleRange};
+use super::sps::{self, Colour};
 use super::{av1, hevc};
 use crate::audio::flac::StreamInfo;
 use crate::audio::wav::PcmFormat;
-use crate::convert::Options;
+use crate::convert::Turn;
 
 /// Samples of one movie whose shared size takes no space in the file: about
 /// 12 hours of AAC. Without a limit a tiny file states billions of them.
@@ -65,15 +65,13 @@ pub enum Codec {
     Vp8 {
         width: u32,
         height: u32,
-        matrix: sps::Matrix,
-        range: sps::Range,
+        colour: Colour,
     },
     /// VP9 in WebM or MP4.
     Vp9 {
         width: u32,
         height: u32,
-        matrix: sps::Matrix,
-        range: sps::Range,
+        colour: Colour,
     },
     /// Opus (`codec_private` is the OpusHead packet).
     Opus {
@@ -124,11 +122,10 @@ impl Codec {
     /// description only the decoder reads.
     pub(crate) fn set_colour(&mut self, stated: Colour) {
         match self {
-            Codec::Hevc { colour, .. } | Codec::Av1 { colour, .. } => *colour = stated.or(*colour),
-            Codec::Vp9 { matrix, range, .. } => {
-                *matrix = stated.matrix.unwrap_or(*matrix);
-                *range = stated.range.unwrap_or(*range);
-            }
+            Codec::Hevc { colour, .. }
+            | Codec::Av1 { colour, .. }
+            | Codec::Vp8 { colour, .. }
+            | Codec::Vp9 { colour, .. } => *colour = stated.or(*colour),
             _ => {}
         }
     }
@@ -188,6 +185,10 @@ pub struct Track {
     pub stored: (u32, u32),
     /// Width and height of a pixel (`pasp`).
     pub pixel: Option<(u32, u32)>,
+    /// From the stored picture to the shown one.
+    pub turn: Turn,
+    /// Of the `tkhd` alone.
+    matrix: Matrix2,
     pub samples: Vec<SampleEntry>,
     /// `media_time` of the first edit list entry (ticks to subtract).
     pub edit_start: i64,
@@ -210,6 +211,10 @@ impl Track {
     /// Nominal duration of sample `index` in seconds (the gap to the next
     /// decode time; the last sample reuses the previous gap).
     pub fn sample_duration_seconds(&self, index: usize) -> f64 {
+        if let Some((frame, rate)) = self.codec.as_ref().and_then(pcm_frame) {
+            let bytes = self.samples.get(index).map_or(0, |s| s.size as usize);
+            return (bytes / frame) as f64 / f64::from(rate);
+        }
         let ticks = match (self.samples.get(index), self.samples.get(index + 1)) {
             (Some(current), Some(next)) => next.dts.saturating_sub(current.dts),
             (Some(_), None) if index > 0 => {
@@ -244,8 +249,12 @@ impl Track {
     }
 
     /// The natural size: the stored one, with the longer side of its pixels
-    /// scaled up (as Chrome rounds it).
+    /// scaled up (as Chrome rounds it), upright.
     pub fn display_size(&self) -> (u32, u32) {
+        self.turn.size(self.lying_size())
+    }
+
+    fn lying_size(&self) -> (u32, u32) {
         let mut stored = self.stored;
         if let Some(Codec::Avc { sps, .. }) = &self.codec
             && let Some(info) = sps.first().and_then(|s| sps::parse_sps(s))
@@ -330,6 +339,7 @@ fn parse_moov(payload: &[u8]) -> Result<Movie, String> {
     let mut uniform_left = MAX_UNIFORM_SAMPLES;
     let mut fragmented = false;
     let mut whole = 0u64;
+    let mut matrix = UPRIGHT;
     let mut pssh = Vec::new();
 
     for (header, body) in boxes::children(payload, 0, payload.len()) {
@@ -347,6 +357,9 @@ fn parse_moov(payload: &[u8]) -> Result<Movie, String> {
                     timescale = r.u32().ok_or("mvhd truncated")?;
                     duration = r.u32().ok_or("mvhd truncated")? as u64;
                 }
+                // Rate, volume, reserved.
+                r.skip(16).ok_or("mvhd truncated")?;
+                matrix = read_matrix(&mut r).ok_or("mvhd truncated")?;
             }
             b"trak" => {
                 if tracks.len() == MAX_TRACKS {
@@ -393,6 +406,7 @@ fn parse_moov(payload: &[u8]) -> Result<Movie, String> {
     }
 
     for track in &mut tracks {
+        track.turn = Turn::from_matrix(product(track.matrix, matrix));
         if let Some((_, trex)) = trex_defaults.iter().find(|(id, _)| *id == track.id) {
             track.trex = *trex;
         }
@@ -413,6 +427,44 @@ fn parse_moov(payload: &[u8]) -> Result<Movie, String> {
     })
 }
 
+/// `[a, b, c, d]` of a transformation matrix.
+type Matrix2 = [i32; 4];
+const UPRIGHT: Matrix2 = [1 << 16, 0, 0, 1 << 16];
+
+/// A 3×3 matrix; its third row and column do not matter for the turn.
+fn read_matrix(r: &mut Reader<'_>) -> Option<Matrix2> {
+    let (a, b, _, c, d) = (r.i32()?, r.i32()?, r.i32()?, r.i32()?, r.i32()?);
+    r.skip(16)?;
+    Some([a, b, c, d])
+}
+
+/// First `m`, then `n`.
+fn product(m: Matrix2, n: Matrix2) -> Matrix2 {
+    let sum = |x: i32, y: i32, z: i32, w: i32| {
+        // (Only the signs are needed.)
+        let sum = ((i64::from(x) * i64::from(y)) >> 1) + ((i64::from(z) * i64::from(w)) >> 1);
+        sum.signum() as i32
+    };
+    [
+        sum(m[0], n[0], m[1], n[2]),
+        sum(m[0], n[1], m[1], n[3]),
+        sum(m[2], n[0], m[3], n[2]),
+        sum(m[2], n[1], m[3], n[3]),
+    ]
+}
+
+/// Bytes per frame and sample rate of raw sound.
+fn pcm_frame(codec: &Codec) -> Option<(usize, u32)> {
+    match codec {
+        Codec::Pcm {
+            format,
+            rate,
+            channels,
+        } => Some((format.bytes() * usize::from(*channels), *rate)),
+        _ => None,
+    }
+}
+
 fn parse_trak(payload: &[u8], uniform_left: &mut u32) -> Result<Track, String> {
     let mut track = Track {
         id: 0,
@@ -424,6 +476,8 @@ fn parse_trak(payload: &[u8], uniform_left: &mut u32) -> Result<Track, String> {
         height: 0,
         stored: (0, 0),
         pixel: None,
+        turn: Turn::default(),
+        matrix: UPRIGHT,
         samples: Vec::new(),
         edit_start: 0,
         trex: Trex::default(),
@@ -484,8 +538,14 @@ fn parse_trak(payload: &[u8], uniform_left: &mut u32) -> Result<Track, String> {
     let codec_kind = track.codec.as_ref().map(Codec::kind);
     track.kind = codec_kind.or(handler).unwrap_or(Kind::Video);
     if let Some(mut tables) = tables {
-        // PCM and other codecs without a decoder have one entry per audio
-        // frame: their samples are never read.
+        // (Encrypted samples stay as they are: each is a unit.)
+        let pcm = track.codec.as_ref().and_then(pcm_frame);
+        if let Some((frame, _)) = pcm.filter(|_| track.crypt.is_none()) {
+            track.samples = tables.pcm(frame, uniform_left)?;
+            return Ok(track);
+        }
+        // Some codecs without a decoder have one entry per audio frame:
+        // their samples are never read.
         if tables.uniform_size != 0 && track.codec.is_some() {
             *uniform_left = uniform_left
                 .checked_sub(tables.uniform_count)
@@ -516,7 +576,8 @@ fn parse_tkhd(body: &[u8], track: &mut Track) -> Result<(), String> {
         r.skip(4).ok_or("tkhd truncated")?;
         let _duration = r.u32().ok_or("tkhd truncated")?;
     }
-    r.skip(8 + 2 + 2 + 2 + 2 + 36).ok_or("tkhd truncated")?;
+    r.skip(8 + 2 + 2 + 2 + 2).ok_or("tkhd truncated")?;
+    track.matrix = read_matrix(&mut r).ok_or("tkhd truncated")?;
     let width = r.u32().ok_or("tkhd truncated")?;
     let height = r.u32().ok_or("tkhd truncated")?;
     track.width = width >> 16;
@@ -565,6 +626,46 @@ struct Tables<'a> {
 }
 
 impl Tables<'_> {
+    /// Raw sound has an entry per frame (of a sample per channel): packets of
+    /// neighbours instead. `left` packets are allowed.
+    fn pcm(&self, frame: usize, left: &mut u32) -> Result<Vec<SampleEntry>, String> {
+        /// Frames in one.
+        const PACKET: u32 = 2048;
+        let mut rest = match self.uniform_size {
+            0 => self.sample_sizes.len() as u32,
+            _ => self.uniform_count,
+        };
+        let ticks = self.stts.first().map_or(1, |&(_, delta)| u64::from(delta));
+        let mut out = Vec::new();
+        let mut first = 0u64;
+        let mut runs = self.stsc.iter().peekable();
+        let mut per_chunk = 0;
+        for (chunk, &offset) in self.chunk_offsets.iter().enumerate() {
+            while let Some(&(_, count)) = runs.next_if(|(at, _)| *at <= chunk as u32 + 1) {
+                per_chunk = count;
+            }
+            let mut offset = offset;
+            let mut frames = per_chunk.min(rest);
+            rest -= frames;
+            while frames > 0 {
+                let count = frames.min(PACKET);
+                *left = left.checked_sub(1).ok_or("too many samples")?;
+                let size = count * frame as u32;
+                out.push(SampleEntry {
+                    offset,
+                    size,
+                    dts: first * ticks,
+                    cts: 0,
+                    keyframe: true,
+                });
+                offset = offset.saturating_add(u64::from(size));
+                first += u64::from(count);
+                frames -= count;
+            }
+        }
+        Ok(out)
+    }
+
     /// Samples and sample entry of each chunk of `samples` samples.
     fn chunks(&self, samples: usize) -> Vec<(u32, u32)> {
         let mut left = samples as u32;
@@ -784,10 +885,16 @@ fn parse_stsd(body: &[u8], track: &mut Track) -> Result<(), String> {
     }
     match &format {
         b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"av01" | b"vp09" => parse_visual(entry, track)?,
-        b"mp4a" => track.codec = parse_mp4a(entry)?,
+        b"mp4a" => track.codec = parse_mp4a(entry, body[0])?,
+        b".mp3" | b"ms\0\x55" => {
+            track.codec = Sound::parse(entry, body[0]).map(|sound| Codec::Mp3 {
+                rate: sound.rate,
+                channels: sound.channels,
+            });
+        }
         b"Opus" => track.codec = parse_opus(entry),
         b"fLaC" => track.codec = parse_flac(entry),
-        _ => {}
+        kind => track.codec = parse_pcm(kind, entry, body[0]),
     }
     Ok(())
 }
@@ -817,16 +924,29 @@ fn parse_visual(entry: &[u8], track: &mut Track) -> Result<(), String> {
                 let mut r = Reader::new(body);
                 track.pixel = r.u32().zip(r.u32());
             }
-            // Primaries, transfer, matrix, full range.
+            // Primaries, transfer, matrix, and in MP4 the range.
             b"colr" => {
-                if let Some(&[b'n', b'c', b'l', b'x', _, _, _, _, m0, m1, range, ..]) =
-                    body.first_chunk::<11>()
+                if let Some((b"nclx" | b"nclc", rest)) = body.split_first_chunk()
+                    && let Some((codes, rest)) = rest.split_first_chunk::<6>()
                 {
-                    stated = Colour {
-                        matrix: Matrix::from_code(u16::from_be_bytes([m0, m1])),
-                        range: Some(SampleRange::from_flag(range & 0x80 != 0)),
-                    };
+                    let &[p0, p1, t0, t1, m0, m1] = codes;
+                    let codes = [[p0, p1], [t0, t1], [m0, m1]].map(u16::from_be_bytes);
+                    let full =
+                        (body[3] == b'x').then(|| rest.first().is_some_and(|r| r & 0x80 != 0));
+                    stated = Colour::from_codes(codes, full).or(stated);
                 }
+            }
+            // The brightest pixel, and failing that the mastering display.
+            b"clli" => {
+                let most = body.first_chunk().map(|b| u16::from_be_bytes(*b));
+                stated.peak = most.filter(|&most| most > 0).or(stated.peak);
+            }
+            b"mdcv" if stated.peak.is_none() => {
+                let most = body.get(16..20).and_then(|b| b.first_chunk());
+                stated.peak = most.map(|b| {
+                    let most = u32::from_be_bytes(*b) / 10_000;
+                    u16::try_from(most).unwrap_or(u16::MAX)
+                });
             }
             _ => {}
         }
@@ -878,13 +998,142 @@ pub(crate) fn parse_avcc(avcc: &[u8]) -> Result<Codec, String> {
     Ok(Codec::Avc { sps, pps, nal_len })
 }
 
-fn parse_mp4a(entry: &[u8]) -> Result<Option<Codec>, String> {
-    if entry.len() < AUDIO_FIXED {
-        return Ok(None);
+/// The fixed part of an AudioSampleEntry, or of a QuickTime sound description
+/// of version 0, 1 or 2.
+struct Sound<'a> {
+    rate: u32,
+    channels: u16,
+    bits: u32,
+    /// `formatSpecificFlags` of version 2.
+    flags: u32,
+    /// The boxes behind it, also those inside a `wave` box.
+    boxes: Vec<([u8; 4], &'a [u8])>,
+}
+
+impl Sound<'_> {
+    /// `table`: version of the `stsd` box. (1 marks an AudioSampleEntry of
+    /// version 1, which has no more fields.)
+    fn parse(entry: &[u8], table: u8) -> Option<Sound<'_>> {
+        /// More than any decoder takes.
+        const MOST_CHANNELS: u32 = 32;
+        let mut r = Reader::new(entry);
+        r.skip(8)?;
+        let version = r.u16()?;
+        let version = if table == 0 { version } else { 0 };
+        r.skip(6)?;
+        let (mut channels, mut bits) = (u32::from(r.u16()?), u32::from(r.u16()?));
+        r.skip(4)?;
+        let mut rate = r.u32()? >> 16;
+        let mut flags = 0;
+        match version {
+            1 => r.skip(16)?,
+            2 => {
+                r.skip(4)?;
+                rate = f64::from_bits(r.u64()?) as u32;
+                channels = r.u32()?;
+                r.skip(4)?;
+                bits = r.u32()?;
+                flags = r.u32()?;
+                r.skip(8)?;
+            }
+            _ => {}
+        }
+        let mut found = Vec::new();
+        for (header, body) in boxes::children(entry, r.pos, entry.len()) {
+            if &header.kind == b"wave" {
+                let inner = boxes::children(body, 0, body.len());
+                found.extend(inner.map(|(header, body)| (header.kind, body)));
+            } else {
+                found.push((header.kind, body));
+            }
+        }
+        Some(Sound {
+            rate,
+            channels: channels.min(MOST_CHANNELS) as u16,
+            bits,
+            flags,
+            boxes: found,
+        })
     }
-    let channels = u16::from_be_bytes([entry[16], entry[17]]);
-    let rate = u32::from_be_bytes([entry[24], entry[25], entry[26], entry[27]]) >> 16;
-    let Some(esds) = boxes::child(entry, AUDIO_FIXED, entry.len(), b"esds") else {
+
+    fn child(&self, kind: &[u8; 4]) -> Option<&[u8]> {
+        self.boxes
+            .iter()
+            .find(|(k, _)| k == kind)
+            .map(|(_, body)| *body)
+    }
+}
+
+/// Raw sound of QuickTime files and of MP4 (ISO/IEC 23003-5): what Chromium
+/// plays of it. The others are silent there, too.
+fn parse_pcm(kind: &[u8; 4], entry: &[u8], table: u8) -> Option<Codec> {
+    const FLOAT: u32 = 1;
+    const BIG_ENDIAN: u32 = 2;
+    const SIGNED: u32 = 4;
+    let sound = Sound::parse(entry, table)?;
+    // `enda` turns the byte order of the formats that have one.
+    let little = sound.child(b"enda").is_some_and(|b| b.get(1) == Some(&1));
+    let mut bits = sound.bits;
+    let (float, little) = match kind {
+        b"sowt" => (false, true),
+        b"twos" => (false, false),
+        b"raw " if bits <= 8 => {
+            bits = 0;
+            (false, true)
+        }
+        b"in24" => {
+            bits = 24;
+            (false, little)
+        }
+        b"in32" => {
+            bits = 32;
+            (false, little)
+        }
+        b"fl32" => {
+            bits = 32;
+            (true, little)
+        }
+        b"lpcm" => {
+            if sound.flags & (FLOAT | SIGNED) == 0 {
+                bits = if bits == 8 { 0 } else { return None };
+            }
+            (sound.flags & FLOAT != 0, sound.flags & BIG_ENDIAN == 0)
+        }
+        // Version, flags, format flags (little endian), bits.
+        b"ipcm" | b"fpcm" => {
+            let &[_, _, _, _, order, size] = sound.child(b"pcmC")?.first_chunk()?;
+            bits = u32::from(size);
+            (kind == b"fpcm", order & 1 != 0)
+        }
+        b"alaw" | b"ulaw" => (false, false),
+        _ => return None,
+    };
+    let format = match (kind, bits, float, little) {
+        (b"alaw", ..) => PcmFormat::ALaw,
+        (b"ulaw", ..) => PcmFormat::MuLaw,
+        // (Unsigned; marked above.)
+        (_, 0, ..) => PcmFormat::U8,
+        (_, 16, false, true) => PcmFormat::S16,
+        (_, 16, false, false) => PcmFormat::S16Be,
+        (_, 24, false, true) => PcmFormat::S24,
+        (_, 24, false, false) => PcmFormat::S24Be,
+        (_, 32, false, true) => PcmFormat::S32,
+        (_, 32, true, true) => PcmFormat::F32,
+        _ => return None,
+    };
+    (sound.rate > 0 && sound.channels > 0).then_some(Codec::Pcm {
+        format,
+        rate: sound.rate,
+        channels: sound.channels,
+    })
+}
+
+fn parse_mp4a(entry: &[u8], table: u8) -> Result<Option<Codec>, String> {
+    let Some(sound) = Sound::parse(entry, table) else {
+        return Ok(None);
+    };
+    let (rate, channels) = (sound.rate, sound.channels);
+    let Some(esds) = sound.child(b"esds") else {
         return Ok(None);
     };
     let config = decoder_config(esds).ok_or("esds has no decoder configuration")?;
@@ -902,15 +1151,16 @@ fn parse_mp4a(entry: &[u8]) -> Result<Option<Codec>, String> {
 
 /// A VPCodecConfigurationRecord behind its version and flags.
 fn parse_vpcc(vpcc: &[u8], width: u32, height: u32) -> Option<Codec> {
-    let &[_, _, _, _, _, _, format, _, _, matrix, ..] = vpcc else {
+    let &[_, _, _, _, _, _, format, primaries, transfer, matrix, ..] = vpcc else {
         return None;
     };
     Some(Codec::Vp9 {
         width,
         height,
-        matrix: Matrix::from_code(u16::from(matrix))
-            .unwrap_or_else(|| Options::matrix_for_height(height)),
-        range: SampleRange::from_flag(format & 1 != 0),
+        colour: Colour::from_codes(
+            [primaries, transfer, matrix].map(u16::from),
+            Some(format & 1 != 0),
+        ),
     })
 }
 
@@ -1033,6 +1283,7 @@ pub(crate) fn parse_moov_payload(payload: &[u8]) -> Result<Movie, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mp4::sps::{Matrix, Range as SampleRange};
 
     fn fixture(name: &str) -> Vec<u8> {
         std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))).expect("fixture")
@@ -1157,8 +1408,8 @@ mod tests {
         let offsets: Vec<u64> = movie.tracks[0].samples.iter().map(|s| s.offset).collect();
         assert_eq!(offsets, [64, 164, 264]);
 
-        // Raw PCM next to a playable track is no reason to refuse the file.
-        let movie = parse_moov(&trak(b"sowt", &table(u32::MAX))).expect("parses");
+        // Sound without a decoder next to a playable track is no reason to refuse the file.
+        let movie = parse_moov(&trak(b"ima4", &table(u32::MAX))).expect("parses");
         assert!(movie.tracks[0].samples.is_empty());
     }
 
@@ -1256,10 +1507,7 @@ mod tests {
             depth: 10,
             width: 64,
             height: 48,
-            colour: Colour {
-                matrix: Some(Matrix::Bt2020),
-                range: Some(SampleRange::Full),
-            },
+            colour: Colour::from_codes([9, 1, 9], Some(true)),
         };
         assert_eq!(track.codec, Some(expected));
         assert_eq!(track.kind, Kind::Video);

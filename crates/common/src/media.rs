@@ -128,9 +128,18 @@ pub enum PlayerSource {
 /// The pixels of one media element, shared by the player threads, the page's
 /// [`VideoMap`], layout fragments, display lists and the shell.
 pub trait VideoSurface: Send + Sync {
-    /// Frame to show now: premultiplied RGBA8, opaque, ≤ [`MAX_VIDEO_FRAME`].
+    /// Frame to show now: premultiplied RGBA8, opaque, upright. It may be
+    /// smaller than the video: large enough for [`Self::shown_at`].
     /// `None` before the first frame and for audio.
     fn current_frame(&self) -> Option<ImageRef>;
+    /// The same with all of its pixels, for script.
+    fn whole_frame(&self) -> Option<ImageRef> {
+        self.current_frame()
+    }
+    /// The size in device pixels the whole picture is painted at.
+    fn shown_at(&self, width: u32, height: u32) {
+        let _ = (width, height);
+    }
     /// Changes whenever [`Self::current_frame`] or [`Self::controls`] changes.
     fn serial(&self) -> u64;
     /// Natural size in CSS px once metadata is known (pixel aspect applied).
@@ -424,6 +433,10 @@ pub trait MediaService: Send + Sync {
     /// Media Capabilities: whether a supported type decodes with little work.
     fn power_efficient(&self, _mime: &str) -> bool {
         true
+    }
+    /// The codecs behind WebCodecs.
+    fn codecs(&self) -> Option<&dyn crate::codecs::CodecService> {
+        None
     }
     /// A page is about to ask for supported types: find out which decoders
     /// the system has, without making the caller wait. (Windows looks

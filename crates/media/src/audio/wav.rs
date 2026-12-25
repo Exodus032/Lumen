@@ -9,13 +9,16 @@ use crate::mp4::Codec;
 use crate::source::ByteSource;
 use crate::track_buffer::Sample;
 
-/// How a WAV stores its samples (little endian).
+/// How raw sound stores its samples (little endian if not said).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PcmFormat {
     U8,
     S16,
     S24,
     S32,
+    /// Big endian, in MP4 and QuickTime.
+    S16Be,
+    S24Be,
     F32,
     F64,
     ALaw,
@@ -40,8 +43,8 @@ impl PcmFormat {
     pub fn bytes(self) -> usize {
         match self {
             PcmFormat::U8 | PcmFormat::ALaw | PcmFormat::MuLaw => 1,
-            PcmFormat::S16 => 2,
-            PcmFormat::S24 => 3,
+            PcmFormat::S16 | PcmFormat::S16Be => 2,
+            PcmFormat::S24 | PcmFormat::S24Be => 3,
             PcmFormat::S32 | PcmFormat::F32 => 4,
             PcmFormat::F64 => 8,
         }
@@ -57,6 +60,10 @@ impl PcmFormat {
             PcmFormat::S16 => each(data, |b| i16::from_le_bytes(b) as f32 / 32_768.0),
             PcmFormat::S24 => each(data, |[a, b, c]| {
                 (i32::from_le_bytes([0, a, b, c]) >> 8) as f32 / 8_388_608.0
+            }),
+            PcmFormat::S16Be => each(data, |b| i16::from_be_bytes(b) as f32 / 32_768.0),
+            PcmFormat::S24Be => each(data, |[a, b, c]| {
+                (i32::from_be_bytes([a, b, c, 0]) >> 8) as f32 / 8_388_608.0
             }),
             PcmFormat::S32 => each(data, |b| i32::from_le_bytes(b) as f32 / 2_147_483_648.0),
             PcmFormat::F32 => each(data, f32::from_le_bytes),

@@ -8,7 +8,7 @@ mod common;
 use std::time::Duration;
 
 use common::Progress;
-use lumen_common::media::{MediaPlayer, PlayerEvent, PlayerState, ReadyState};
+use lumen_common::media::{AudioTap, MediaPlayer, PlayerEvent, PlayerState, ReadyState};
 use lumen_media::player::Player;
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -419,4 +419,70 @@ fn vp9_in_mp4_plays_in_sequence() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(player.state().frames_decoded, 20);
+}
+
+/// Pictures and sound in one `SourceBuffer`: `buffered` is what both have,
+/// and both are played.
+#[test]
+fn one_buffer_with_pictures_and_sound_plays_to_the_end() {
+    let _ = lumen_media::MediaEngine::new().media_foundation_available();
+    for (mime, file, start, end) in [
+        (
+            "video/mp4; codecs=\"avc1.64001f, mp4a.40.2\"",
+            "tiny-frag-av.mp4",
+            None,
+            None,
+        ),
+        // Chrome's numbers.
+        (
+            "video/mp2t; codecs=\"avc1.64001f, mp4a.40.2\"",
+            "tiny.ts",
+            Some(1.48),
+            Some(3.4853),
+        ),
+    ] {
+        let mut player = Player::open_media_source(true, None);
+        // (The tap gets the sound instead of a device.)
+        let tap = std::sync::Arc::new(AudioTap::new());
+        player.set_audio_tap(Some(tap.clone()));
+        let sb = player.add_source_buffer(mime).expect(mime);
+        assert!(player.add_source_buffer(SOUND).is_none(), "{mime}");
+        assert_eq!(append_in_slices(&mut player, sb, &fixture(file), 1000), 1);
+        player.end_of_stream();
+        let ranges = player.buffered(sb);
+        assert_eq!(ranges.len(), 1, "{mime}: {ranges:?}");
+        for (expected, got) in [(start, ranges[0].0), (end, ranges[0].1)] {
+            assert!(
+                expected.is_none_or(|e: f64| (e - got).abs() < 1e-3),
+                "{mime}: {ranges:?}"
+            );
+        }
+        player.set_duration(ranges[0].1);
+        player.seek(ranges[0].0);
+        player.play();
+        let mut progress = Progress::new();
+        let mut events = Vec::new();
+        let (mut heard, mut position) = (Vec::new(), 0.0);
+        while !events.contains(&PlayerEvent::Ended) {
+            progress.check(&player);
+            events.extend(player.take_events());
+            let _ = player.surface().current_frame();
+            // Like a device, no faster than the clock.
+            let mut quantum = [[0.0; 128]; 2];
+            while (player.current_time() - ranges[0].0) * 48_000.0 >= (heard.len() + 128) as f64
+                && tap.read_quantum(&mut position, 48_000.0, &mut quantum)
+            {
+                heard.extend_from_slice(&quantum[0]);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let state = player.state();
+        assert_eq!(state.video_size, Some((160, 96)), "{mime}");
+        assert!(state.frames_presented > 0, "{mime}: {state:?}");
+        // The tone of 440 Hz, for most of the two seconds.
+        assert!(state.audio_bytes_decoded > 0, "{mime}: {state:?}");
+        let rises = heard.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0);
+        let rises = rises.count();
+        assert!((600..=920).contains(&rises), "{mime}: {rises} of 880 waves");
+    }
 }

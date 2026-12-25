@@ -10,7 +10,7 @@ use lumen_av1::{Decoder, Layout, Picture, Settings};
 use lumen_common::Error;
 
 use crate::convert::{Crop, FrameData, Nv12Frame};
-use crate::mp4::{Colour, Matrix, SampleRange};
+use crate::mp4::Colour;
 
 /// Largest picture: that of level 5.2.
 const MAX_PIXELS: u32 = 4096 * 2304;
@@ -34,11 +34,12 @@ enum Report {
     Done(Result<(), Error>),
 }
 
-/// A picture as NV12 in rows of an even width.
+/// A picture as NV12 or P010 in rows of an even width.
 struct Frame {
     data: Vec<u8>,
     width: u32,
     height: u32,
+    deep: bool,
     pts: f64,
     dur: f64,
     colour: Colour,
@@ -103,7 +104,9 @@ impl Av1Decoder {
                     return Ok(Some(Nv12Frame {
                         width: frame.width,
                         height: frame.height.next_multiple_of(2),
-                        stride: frame.width.next_multiple_of(2) as usize,
+                        stride: frame.width.next_multiple_of(2) as usize
+                            * (1 + usize::from(frame.deep)),
+                        deep: frame.deep,
                         crop: Crop {
                             x: 0,
                             y: 0,
@@ -179,16 +182,16 @@ fn decode(
 ) -> Result<(), Error> {
     decoder.push(data, micros(pts), micros(dur))?;
     while let Some(picture) = decoder.pull()? {
-        let colour = Colour {
-            matrix: Matrix::from_code(picture.colour.matrix),
-            range: Some(SampleRange::from_flag(picture.colour.full_range)),
-        };
+        let stated = picture.colour;
+        let codes = [stated.primaries, stated.transfer, stated.matrix];
+        let colour = Colour::from_codes(codes, Some(stated.full_range));
         let mut data = std::mem::take(spare);
         to_nv12(&picture, &mut data);
         let frame = Frame {
             data,
             width: picture.width,
             height: picture.height,
+            deep: picture.depth > 8,
             pts: picture.time as f64 / 1e6,
             dur: picture.duration as f64 / 1e6,
             colour,
@@ -204,32 +207,37 @@ fn micros(seconds: f64) -> i64 {
     (seconds * 1e6).round() as i64
 }
 
-/// 8 bits and 4:2:0, in rows of an even width.
+/// 4:2:0 in rows of an even width, as NV12 or, above 8 bits, as P010.
 fn to_nv12(picture: &Picture, out: &mut Vec<u8>) {
     let deep = picture.depth > 8;
-    let shift = u32::from(picture.depth) - 8;
-    let width = picture.width as usize;
+    let (width, bytes) = (picture.width as usize, 1 + usize::from(deep));
     let even = width.next_multiple_of(2);
+    let row_bytes = even * bytes;
     out.clear();
-    out.reserve_exact(even * picture.height.next_multiple_of(2) as usize * 3 / 2);
-    let narrow = |two: &[u8; 2]| {
-        let value = u16::from_le_bytes(*two) + (1 << shift >> 1);
-        (value >> shift).min(255) as u8
-    };
+    out.reserve_exact(row_bytes * picture.height.next_multiple_of(2) as usize * 3 / 2);
+    // Into the upper bits.
+    let shift = 16 - u32::from(picture.depth.clamp(9, 16));
+    let raise = |two: &[u8; 2]| (u16::from_le_bytes(*two) << shift).to_le_bytes();
     let luma = picture.plane(0).expect("every picture has luma");
     for y in 0..picture.height.next_multiple_of(2) {
-        let row = luma.row(y.min(picture.height - 1));
+        let row = &luma.row(y.min(picture.height - 1))[..width * bytes];
         if deep {
-            out.extend(row.as_chunks::<2>().0[..width].iter().map(narrow));
+            out.extend(row.as_chunks::<2>().0.iter().flat_map(raise));
         } else {
-            out.extend_from_slice(&row[..width]);
+            out.extend_from_slice(row);
         }
         if width < even {
-            out.extend(out.last().copied());
+            out.extend_from_within(out.len() - bytes..);
         }
     }
     let Some((blue, red)) = picture.plane(1).zip(picture.plane(2)) else {
-        out.resize(out.len() + even * picture.height.div_ceil(2) as usize, 128);
+        let rows = picture.height.div_ceil(2) as usize;
+        if deep {
+            let middle = std::iter::repeat_n(0x8000u16.to_le_bytes(), even * rows);
+            out.extend(middle.flatten());
+        } else {
+            out.resize(out.len() + row_bytes * rows, 128);
+        }
         return;
     };
     // Of finer chroma every second sample is left out.
@@ -241,14 +249,9 @@ fn to_nv12(picture: &Picture, out: &mut Vec<u8>) {
     for y in 0..picture.height.div_ceil(2) {
         let rows = (blue.row(y * down), red.row(y * down));
         if deep {
-            let pairs = rows
-                .0
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .zip(rows.1.as_chunks::<2>().0);
-            let pairs = pairs.step_by(across).take(even / 2);
-            out.extend(pairs.flat_map(|(u, v)| [narrow(u), narrow(v)]));
+            let (blue, red) = (rows.0.as_chunks::<2>().0, rows.1.as_chunks::<2>().0);
+            let pairs = blue.iter().zip(red).step_by(across).take(even / 2);
+            out.extend(pairs.flat_map(|(u, v)| [raise(u), raise(v)]).flatten());
         } else {
             let pairs = rows.0.iter().zip(rows.1).step_by(across).take(even / 2);
             out.extend(pairs.flat_map(|(u, v)| [*u, *v]));

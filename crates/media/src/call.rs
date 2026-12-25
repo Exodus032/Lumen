@@ -87,8 +87,7 @@ impl Decoder {
                 Format::Vp9 => Codec::Vp9 {
                     width: made.size.0,
                     height: made.size.1,
-                    matrix: Default::default(),
-                    range: Default::default(),
+                    colour: Default::default(),
                 },
             };
             self.inner = None;
@@ -118,7 +117,7 @@ fn parameters(mut data: &[u8]) -> Option<Made> {
         match nal.first().map(|b| b & 31) {
             Some(7) => {
                 // What says nothing Chrome reads as BT.709, unlike VP8.
-                let matrix = parse_sps(nal).and_then(|s| s.matrix);
+                let matrix = parse_sps(nal).and_then(|s| s.colour.matrix);
                 made.bt709 = matrix != Some(Matrix::Bt601);
                 made.sps.push(nal.to_vec());
             }

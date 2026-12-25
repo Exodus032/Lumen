@@ -4828,6 +4828,7 @@ class MediaSource extends EventTarget {
     if (!mime) throw new TypeError(what + 'The type provided is empty');
     if (!M.isTypeSupported(mime)) throw domErr('NotSupportedError', "Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('" + mime + "') is unsupported.");
     if (k.readyState !== 'open') throw domErr('InvalidStateError', "Failed to execute 'addSourceBuffer' on 'MediaSource': The MediaSource's readyState is not 'open'.");
+    if (/^\s*video\/mp2t\s*(;|$)/i.test(mime) && !/;\s*codecs\s*=/i.test(mime)) throw domErr('NotSupportedError', `${what}The type provided ('${mime}') is not supported for SourceBuffer creation.`);
     const id = M.addSb(k.player, mime);
     if (id == null) throw domErr('QuotaExceededError', "Failed to execute 'addSourceBuffer' on 'MediaSource': This MediaSource has reached the limit of SourceBuffer objects it can handle. No additional SourceBuffer objects may be added.");
     const sb = new SourceBuffer(this, id, mime);
@@ -4864,9 +4865,15 @@ class MediaSource extends EventTarget {
       if (k.el) fail(wrap(k.el), states.get(k.el), error === 'network' ? 2 : 3, 'MediaSource ended with a ' + error + ' error.');
       return;
     }
-    // The media is as long as what was appended.
-    changeDuration(this, k.buffers.reduce((end, b) => Math.max(end, M.sbBuffered(k.player, b[KEY].id).at(-1) || 0), 0));
+    // The media is as long as what was appended. (Its last samples may only
+    // come now.)
     M.eos(k.player);
+    if (k.el && !k.buffers.some(b => b[KEY].inited)) {
+      fail(wrap(k.el), states.get(k.el), 4, 'PipelineStatus::DEMUXER_ERROR_COULD_NOT_OPEN: MediaSource endOfStream before demuxer initialization completes (before HAVE_METADATA) is treated as an error. This may also occur as consequence of other MediaSource errors before HAVE_METADATA.');
+      return;
+    }
+    // (In whole microseconds.)
+    changeDuration(this, Math.floor(k.buffers.reduce((end, b) => Math.max(end, M.sbBuffered(k.player, b[KEY].id).at(-1) || 0), 0) * 1e6 + 1e-3) / 1e6);
   }
   setLiveSeekableRange(start, end) {
     const what = "Failed to execute 'setLiveSeekableRange' on 'MediaSource': ";
@@ -4981,6 +4988,7 @@ class SourceBuffer extends EventTarget {
     if (res.error === 1) throw domErr('QuotaExceededError', "Failed to execute 'appendBuffer' on 'SourceBuffer': The SourceBuffer is full, and cannot free space to append additional buffers.");
     if (!res.error) { k.offset = res.offset; k.inside = res.inside; }
     if (res.init) {
+      k.inited = true;
       // (Before any other source says something: for ever.)
       if (isNaN(k.ms.duration)) changeDuration(k.ms, res.duration ?? Infinity);
       activate(this);
@@ -6696,6 +6704,8 @@ const capabilityInfo = ([source, parts, access]) => {
     if (p.hdrMetadataType !== undefined || ['pq', 'hlg'].includes(p.transferFunction)) return false;
     // (Files play in any size, scaled down.)
     if (source === 'file') return I.M.canPlayType(p.contentType) !== '';
+    // (Transport streams play, but nobody says so here.)
+    if (/^\s*video\/mp2t/i.test(p.contentType)) return false;
     return I.M.isTypeSupported(p.kind === 'video' ? `${p.contentType}; width=${p.width}; height=${p.height}; framerate=${p.framerate}` : p.contentType);
   };
   const supported = access !== null && parts.every(p => (source === 'webrtc' ? received(p.kind, p.contentType) : names(p.kind, p.contentType) && plays(p)));
@@ -15405,7 +15415,8 @@ WebGL2RenderingContext=makeXRCompatible ViewTransition=finished,ready,updateCall
 Response=arrayBuffer,blob,formData,json,text,bytes Request=arrayBuffer,blob,formData,json,text,bytes ReadableStreamDefaultReader=closed,cancel,read
 ReadableStreamBYOBReader=closed,cancel,read ReadableStream=cancel,pipeTo RTCRtpSender=getStats,replaceTrack RTCRtpReceiver=getStats
 RTCPeerConnection=addIceCandidate,createAnswer,createOffer,getStats,setLocalDescription,setRemoteDescription,.generateCertificate Permissions=query
-OffscreenCanvas=convertToBlob OfflineAudioContext=resume,startRendering,suspend Observable=every,find,first,forEach,last,reduce,some,toArray
+OffscreenCanvas=convertToBlob VideoDecoder=flush,.isConfigSupported VideoEncoder=flush,.isConfigSupported AudioDecoder=flush,.isConfigSupported
+AudioEncoder=flush,.isConfigSupported ImageDecoder=completed,decode,.isTypeSupported ImageTrackList=ready OfflineAudioContext=resume,startRendering,suspend Observable=every,find,first,forEach,last,reduce,some,toArray
 Navigator=share,getBattery NavigationTransition=committed,finished MediaStreamTrack=applyConstraints MediaCapabilities=decodingInfo
 HTMLMediaElement=play HTMLImageElement=decode GamepadHapticActuator=playEffect,reset FontFaceSet=ready FontFace=loaded,load Element=requestFullscreen,requestPointerLock
 Document=exitFullscreen,hasStorageAccess,requestStorageAccess,hasUnpartitionedCookieAccess CustomElementRegistry=whenDefined CSSStyleSheet=replace Blob=arrayBuffer,text,bytes BaseAudioContext=decodeAudioData

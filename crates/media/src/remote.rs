@@ -138,6 +138,7 @@ fn write_matrix(w: &mut Writer, matrix: Matrix) {
         Matrix::Bt601 => 0,
         Matrix::Bt709 => 1,
         Matrix::Bt2020 => 2,
+        Matrix::Smpte240 => 3,
     });
 }
 
@@ -146,6 +147,7 @@ fn read_matrix(r: &mut Reader<'_>) -> WireResult<Matrix> {
         0 => Ok(Matrix::Bt601),
         1 => Ok(Matrix::Bt709),
         2 => Ok(Matrix::Bt2020),
+        3 => Ok(Matrix::Smpte240),
         _ => Err(Malformed),
     }
 }
@@ -155,19 +157,31 @@ fn write_colour(w: &mut Writer, colour: Colour) {
     write_matrix(w, colour.matrix.unwrap_or_default());
     w.bool(colour.range.is_some());
     w.bool(colour.range == Some(SampleRange::Full));
+    for code in [colour.primaries, colour.transfer] {
+        w.bool(code.is_some()).u8(code.unwrap_or(0));
+    }
+    w.bool(colour.peak.is_some());
+    w.u16(colour.peak.unwrap_or(0));
 }
 
 fn read_colour(r: &mut Reader<'_>) -> WireResult<Colour> {
     let (stated, matrix) = (r.bool()?, read_matrix(r)?);
     let matrix = stated.then_some(matrix);
     let (stated, full) = (r.bool()?, r.bool()?);
+    let range = stated.then(|| SampleRange::from_flag(full));
+    let mut code = || Ok(Some((r.bool()?, r.u8()?)).filter(|c| c.0).map(|c| c.1));
+    let (primaries, transfer) = (code()?, code()?);
+    let (stated, peak) = (r.bool()?, r.u16()?);
     Ok(Colour {
         matrix,
-        range: stated.then(|| SampleRange::from_flag(full)),
+        range,
+        primaries,
+        transfer,
+        peak: stated.then_some(peak),
     })
 }
 
-const PCM_FORMATS: [PcmFormat; 8] = [
+const PCM_FORMATS: [PcmFormat; 10] = [
     PcmFormat::U8,
     PcmFormat::S16,
     PcmFormat::S24,
@@ -176,6 +190,8 @@ const PCM_FORMATS: [PcmFormat; 8] = [
     PcmFormat::F64,
     PcmFormat::ALaw,
     PcmFormat::MuLaw,
+    PcmFormat::S16Be,
+    PcmFormat::S24Be,
 ];
 
 fn write_codec(codec: &Codec) -> Vec<u8> {
@@ -224,14 +240,12 @@ fn write_codec(codec: &Codec) -> Vec<u8> {
         Codec::Vp8 {
             width,
             height,
-            matrix,
-            range,
+            colour,
         }
         | Codec::Vp9 {
             width,
             height,
-            matrix,
-            range,
+            colour,
         } => {
             w.u8(if matches!(codec, Codec::Vp8 { .. }) {
                 4
@@ -239,8 +253,7 @@ fn write_codec(codec: &Codec) -> Vec<u8> {
                 5
             });
             w.u32(*width).u32(*height);
-            write_matrix(&mut w, *matrix);
-            w.bool(*range == SampleRange::Full);
+            write_colour(&mut w, *colour);
         }
         Codec::Opus {
             codec_private,
@@ -324,21 +337,18 @@ fn read_codec(body: &[u8]) -> WireResult<Codec> {
         },
         kind @ (4 | 5) => {
             let (width, height) = (r.u32()?, r.u32()?);
-            let matrix = read_matrix(&mut r)?;
-            let range = SampleRange::from_flag(r.bool()?);
+            let colour = read_colour(&mut r)?;
             if kind == 4 {
                 Codec::Vp8 {
                     width,
                     height,
-                    matrix,
-                    range,
+                    colour,
                 }
             } else {
                 Codec::Vp9 {
                     width,
                     height,
-                    matrix,
-                    range,
+                    colour,
                 }
             }
         }
@@ -552,7 +562,7 @@ fn write_frame(w: &mut Writer, frame: &Nv12Frame) {
         height,
     } = frame.crop;
     w.u32(x).u32(y).u32(width).u32(height);
-    w.f64(frame.pts).f64(frame.dur);
+    w.f64(frame.pts).f64(frame.dur).bool(frame.deep);
 }
 
 /// A frame without its pixels; whatever comes out here can be converted.
@@ -564,13 +574,15 @@ fn read_frame(mut r: Reader<'_>) -> WireResult<Nv12Frame> {
         width: r.u32()?,
         height: r.u32()?,
     };
-    let (pts, dur) = (r.f64()?, r.f64()?);
+    let (pts, dur, deep) = (r.f64()?, r.f64()?, r.bool()?);
     r.end()?;
     let inside = |at: u32, len: u32, all: u32| at.checked_add(len).is_some_and(|e| e <= all);
     let sane = (1..=MAX_SIDE).contains(&width)
         && (1..=MAX_SIDE).contains(&height)
         // (The last pair of chroma samples of an odd width.)
-        && (width.next_multiple_of(2)..=MAX_STRIDE).contains(&stride)
+        && (width.next_multiple_of(2) << u32::from(deep)..=MAX_STRIDE).contains(&stride)
+        // (Whole samples.)
+        && !(deep && stride % 2 == 1)
         && inside(crop.x, crop.width, width)
         && inside(crop.y, crop.height, height)
         && pts.is_finite()
@@ -583,6 +595,7 @@ fn read_frame(mut r: Reader<'_>) -> WireResult<Nv12Frame> {
         height,
         stride: stride as usize,
         crop,
+        deep,
         data: FrameData::default(),
         pts,
         dur,
@@ -1049,9 +1062,16 @@ mod tests {
         let colour = Colour {
             matrix: Some(Matrix::Bt2020),
             range: None,
+            primaries: Some(9),
+            transfer: Some(16),
+            peak: Some(1000),
+        };
+        let other = Colour {
+            matrix: Some(Matrix::Smpte240),
+            range: Some(SampleRange::Full),
+            ..Colour::default()
         };
         let (width, height) = (1920, 1080);
-        let (matrix, range) = (Matrix::Bt709, SampleRange::Full);
         let (rate, channels) = (48_000, 6);
         let codec_private = vec![1, 2, 3];
         let codecs = [
@@ -1085,14 +1105,12 @@ mod tests {
             Codec::Vp8 {
                 width,
                 height,
-                matrix,
-                range,
+                colour,
             },
             Codec::Vp9 {
                 width,
                 height,
-                matrix,
-                range,
+                colour: other,
             },
             Codec::Opus {
                 codec_private: codec_private.clone(),
@@ -1148,6 +1166,15 @@ mod tests {
         let frame = read(good()).unwrap();
         assert_eq!((frame.crop, frame.pts), (good().crop, 1.5));
         assert_eq!(frame_len(&frame), Some(64 * 72));
+        let deep = |stride| {
+            read(Nv12Frame {
+                deep: true,
+                stride,
+                ..good()
+            })
+        };
+        assert!(deep(128).unwrap().deep);
+        assert!(deep(126).is_err() && deep(129).is_err());
         let bad: [fn(&mut Nv12Frame); 8] = [
             |f| f.width = 0,
             |f| f.height = MAX_SIDE + 1,

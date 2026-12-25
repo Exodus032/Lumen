@@ -291,7 +291,7 @@ const lazyNames = new Set();
 // Chunks (`chunk_source`) and marked parts of page chunks (`part_source`,
 // with the code around them) a worker realm uses; everything else is
 // evaluated eagerly below or page-only.
-const WORKER_CHUNKS = new Set(['wasm', 'intl', 'idb', 'canvas', 'webgl', 'swglobal', 'swmore', 'util', 'audioworklet', 'ws']);
+const WORKER_CHUNKS = new Set(['wasm', 'intl', 'idb', 'canvas', 'webgl', 'swglobal', 'swmore', 'util', 'audioworklet', 'ws', 'codecs']);
 const interfaceMembers = 'for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(OBJ))) { Object.defineProperty(CLASS.prototype, k, { ...d, enumerable: true }); delete OBJ[k]; }\nObject.setPrototypeOf(OBJ, CLASS.prototype);';
 const tagged = name => `Object.defineProperty(${name}.prototype, Symbol.toStringTag, { value: '${name}', configurable: true });\n`;
 const WORKER_PARTS = {
@@ -353,6 +353,7 @@ lazy('intl', 'Intl');
 lazy('idb', 'indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBVersionChangeEvent');
 lazy('canvas', 'OffscreenCanvas OffscreenCanvasRenderingContext2D ImageBitmapRenderingContext ImageData ImageBitmap Path2D CanvasGradient CanvasPattern TextMetrics createImageBitmap');
 lazy('webgl', 'WebGLRenderingContext WebGL2RenderingContext WebGLObject WebGLBuffer WebGLTexture WebGLShader WebGLProgram WebGLFramebuffer WebGLRenderbuffer WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLVertexArrayObject WebGLSampler WebGLQuery WebGLSync WebGLTransformFeedback WebGLContextEvent');
+lazy('codecs', 'VideoFrame VideoColorSpace AudioData EncodedVideoChunk EncodedAudioChunk' + (W.meta()[7] ? ' VideoDecoder VideoEncoder AudioDecoder AudioEncoder ImageDecoder ImageTrack ImageTrackList' : ''));
 lazy('ws', 'WebSocket EventSource CloseEvent');
 lazy('geometry', 'DOMRectReadOnly DOMRect DOMPointReadOnly DOMPoint DOMQuad DOMMatrixReadOnly DOMMatrix');
 lazy('crypto', 'crypto Crypto CryptoKey SubtleCrypto');
@@ -499,7 +500,7 @@ members(MediaCapabilities.prototype, {
       return Promise.reject(new TypeError("Failed to execute 'decodingInfo' on 'MediaCapabilities': The provided value is not a valid MediaDecodingConfiguration."));
     }
     const types = [config.video, config.audio].filter(Boolean).map(c => String(c.contentType || ''));
-    const ok = types.every(t => W.isTypeSupported(t));
+    const ok = types.every(t => W.isTypeSupported(t) && !/^\s*video\/mp2t/i.test(t));
     return Promise.resolve({ supported: ok, smooth: ok, powerEfficient: ok && types.every(t => W.powerEfficient(t)), configuration: config });
   },
   encodingInfo(config) { return Promise.resolve({ supported: false, smooth: false, powerEfficient: false, configuration: config }); },
@@ -666,7 +667,7 @@ const internals = {
   },
   watch(p) { p.then(null, report); },
 };
-for (const k of ['netDone', 'netHead', 'netFail', 'workerMessage', 'workerError', 'workerLoadFailed', 'workerClosed', 'portMessage', 'portDone', 'broadcastMessage', 'glEvicted', 'glWake', 'cspViolation']) internals[k] = (...args) => I[k](...args);
+for (const k of ['netDone', 'netHead', 'netFail', 'workerMessage', 'workerError', 'workerLoadFailed', 'workerClosed', 'portMessage', 'portDone', 'broadcastMessage', 'glEvicted', 'glWake', 'codecEvent', 'cspViolation']) internals[k] = (...args) => I[k](...args);
 for (const k of ['wsOpen', 'wsText', 'wsBinary', 'wsError', 'wsClose', 'esOpen', 'esMessage', 'esError', 'esFatal']) internals[k] = (...args) => I[k](...args);
 // A service worker global: the extra chunks define `self.registration`,
 // `clients`, the `fetch` event and the lifecycle hooks on `internals`.

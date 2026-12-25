@@ -3,8 +3,7 @@
 //!
 //! They are located through `MFTEnumEx` (their CLSIDs are not part of the
 //! SDK) and instantiated per player thread, like the H.264 MFT. The VP9 one
-//! decodes VP8 too. Output is NV12, or P010 for more than 8 bits, which
-//! becomes NV12 here.
+//! decodes VP8 too. Output is NV12, or P010 for more than 8 bits.
 
 use std::mem::ManuallyDrop;
 
@@ -38,6 +37,8 @@ pub enum StoreCodec {
         headers: Vec<u8>,
         /// Length prefix width of the NAL units in the samples (1..=4).
         nal_len: u8,
+        /// More than 8 bits: ask for them all.
+        deep: bool,
     },
     Av1,
 }
@@ -50,6 +51,10 @@ impl StoreCodec {
             StoreCodec::Hevc { .. } => MFVideoFormat_HEVC,
             StoreCodec::Av1 => MFVideoFormat_AV1,
         }
+    }
+
+    fn deep(&self) -> bool {
+        matches!(self, StoreCodec::Hevc { deep: true, .. })
     }
 
     fn label(&self) -> &'static str {
@@ -159,7 +164,7 @@ impl StoreDecoder {
         }
         // Unlike the H.264 MFT this decoder refuses input until an output
         // type has been selected, so negotiate it eagerly.
-        let (geometry, info) = select_output(&transform, codec.label())?;
+        let (geometry, info) = select_output(&transform, codec.label(), codec.deep())?;
         let mut decoder = StoreDecoder {
             transform,
             info,
@@ -203,7 +208,9 @@ impl StoreDecoder {
         self.drained = false;
         let annexb;
         let data = match &self.codec {
-            StoreCodec::Hevc { headers, nal_len } => {
+            StoreCodec::Hevc {
+                headers, nal_len, ..
+            } => {
                 let headers = if keyframe { headers.as_slice() } else { &[] };
                 annexb = hevc::to_annexb(headers, data, *nal_len);
                 &annexb
@@ -278,7 +285,8 @@ impl StoreDecoder {
                 if e.code() == MF_E_TRANSFORM_STREAM_CHANGE
                     || e.code() == MF_E_TRANSFORM_TYPE_NOT_SET =>
             {
-                let (geometry, info) = select_output(&self.transform, self.codec.label())?;
+                let (geometry, info) =
+                    select_output(&self.transform, self.codec.label(), self.codec.deep())?;
                 self.geometry = geometry;
                 self.info = info;
                 return Ok(None);
@@ -300,7 +308,7 @@ impl StoreDecoder {
         let dur = unsafe { sample.GetSampleDuration() }
             .map(|t| t as f64 / 10_000_000.0)
             .unwrap_or(0.0);
-        read_frame(&mut self.output, &sample, &self.geometry, pts, dur).map(Some)
+        read_frame(&sample, &self.geometry, pts, dur).map(Some)
     }
 
     /// A frame the caller is done with: its memory serves the next one.

@@ -29,12 +29,12 @@ fn turns() -> MutexGuard<'static, Option<Turns>> {
 }
 
 /// The right to open a decoder, until dropped.
-pub struct Turn(u64);
+pub struct Permit(u64);
 
-impl Turn {
+impl Permit {
     /// `None`: ask again in a moment.
-    pub fn take(now: Instant) -> Option<Turn> {
-        turns().get_or_insert_default().take(now).map(Turn)
+    pub fn take(now: Instant) -> Option<Permit> {
+        turns().get_or_insert_default().take(now).map(Permit)
     }
 
     /// Whether another video waits for its turn.
@@ -43,7 +43,7 @@ impl Turn {
     }
 }
 
-impl Drop for Turn {
+impl Drop for Permit {
     fn drop(&mut self) {
         turns()
             .get_or_insert_default()

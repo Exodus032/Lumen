@@ -11,6 +11,7 @@ pub enum Matrix {
     Bt601,
     Bt709,
     Bt2020,
+    Smpte240,
 }
 
 impl Matrix {
@@ -19,6 +20,7 @@ impl Matrix {
         match code {
             1 => Some(Matrix::Bt709),
             4..=6 => Some(Matrix::Bt601),
+            7 => Some(Matrix::Smpte240),
             9 | 10 => Some(Matrix::Bt2020),
             _ => None,
         }
@@ -44,13 +46,38 @@ impl Range {
 pub struct Colour {
     pub matrix: Option<Matrix>,
     pub range: Option<Range>,
+    /// `ColourPrimaries` and `TransferCharacteristics` (ISO/IEC 23091-2).
+    pub primaries: Option<u8>,
+    pub transfer: Option<u8>,
+    /// The brightest value of high dynamic range, in cd/m².
+    pub peak: Option<u16>,
 }
 
 impl Colour {
+    /// From the code points of ISO/IEC 23091-2.
+    pub fn from_codes([primaries, transfer, matrix]: [u16; 3], range: Option<bool>) -> Colour {
+        // (0 is reserved, 2 "unspecified".)
+        let stated = |code: u16| {
+            u8::try_from(code)
+                .ok()
+                .filter(|code| !matches!(code, 0 | 2))
+        };
+        Colour {
+            matrix: Matrix::from_code(matrix),
+            range: range.map(Range::from_flag),
+            primaries: stated(primaries),
+            transfer: stated(transfer),
+            peak: None,
+        }
+    }
+
     pub fn or(self, other: Colour) -> Colour {
         Colour {
             matrix: self.matrix.or(other.matrix),
             range: self.range.or(other.range),
+            primaries: self.primaries.or(other.primaries),
+            transfer: self.transfer.or(other.transfer),
+            peak: self.peak.or(other.peak),
         }
     }
 }
@@ -60,28 +87,27 @@ impl Colour {
 pub struct SpsInfo {
     pub width: u32,
     pub height: u32,
-    pub matrix: Option<Matrix>,
-    pub range: Option<Range>,
+    pub colour: Colour,
 }
 
-pub(super) struct BitReader<'a> {
+pub(crate) struct BitReader<'a> {
     data: &'a [u8],
     bit: usize,
 }
 
 impl<'a> BitReader<'a> {
-    pub(super) fn new(rbsp: &'a [u8]) -> BitReader<'a> {
+    pub(crate) fn new(rbsp: &'a [u8]) -> BitReader<'a> {
         BitReader { data: rbsp, bit: 0 }
     }
 
-    pub(super) fn bit(&mut self) -> Option<u32> {
+    pub(crate) fn bit(&mut self) -> Option<u32> {
         let byte = *self.data.get(self.bit / 8)?;
         let value = (byte >> (7 - (self.bit % 8))) & 1;
         self.bit += 1;
         Some(value as u32)
     }
 
-    pub(super) fn bits(&mut self, n: u32) -> Option<u32> {
+    pub(crate) fn bits(&mut self, n: u32) -> Option<u32> {
         let mut v = 0u32;
         for _ in 0..n {
             v = (v << 1) | self.bit()?;
@@ -89,7 +115,7 @@ impl<'a> BitReader<'a> {
         Some(v)
     }
 
-    pub(super) fn skip(&mut self, n: usize) {
+    pub(crate) fn skip(&mut self, n: usize) {
         self.bit = self.bit.saturating_add(n);
     }
 
@@ -175,12 +201,14 @@ pub(super) fn vui_colour(r: &mut BitReader<'_>) -> Option<Colour> {
     // video_signal_type_present_flag
     if r.bit()? == 1 {
         let _video_format = r.bits(3)?;
-        colour.range = Some(Range::from_flag(r.bit()? == 1));
-        // colour_description_present_flag: primaries, transfer, matrix.
-        if r.bit()? == 1 {
-            r.skip(16);
-            colour.matrix = Matrix::from_code(r.bits(8)? as u16);
-        }
+        let full = r.bit()? == 1;
+        // colour_description_present_flag
+        let codes = if r.bit()? == 1 {
+            [r.bits(8)? as u16, r.bits(8)? as u16, r.bits(8)? as u16]
+        } else {
+            [2; 3]
+        };
+        colour = Colour::from_codes(codes, Some(full));
     }
     Some(colour)
 }
@@ -278,17 +306,14 @@ pub fn parse_sps(nal: &[u8]) -> Option<SpsInfo> {
     let mut info = SpsInfo {
         width,
         height,
-        matrix: None,
-        range: None,
+        colour: Colour::default(),
     };
 
     let vui = r.bit()?;
     if vui == 0 {
         return Some(info);
     }
-    let colour = vui_colour(&mut r)?;
-    info.matrix = colour.matrix;
-    info.range = colour.range;
+    info.colour = vui_colour(&mut r)?;
     Some(info)
 }
 
@@ -311,7 +336,7 @@ mod tests {
         };
         let info = parse_sps(&sps[0]).expect("SPS parses");
         assert_eq!((info.width, info.height), (64, 64));
-        assert_eq!(info.matrix, Some(Matrix::Bt709));
-        assert_eq!(info.range, Some(Range::Limited));
+        assert_eq!(info.colour.matrix, Some(Matrix::Bt709));
+        assert_eq!(info.colour.range, Some(Range::Limited));
     }
 }

@@ -53,6 +53,7 @@ pub mod address;
 pub mod autofill;
 pub mod canvas;
 pub mod capture_use;
+pub mod codecs;
 pub mod corner;
 pub mod csp;
 pub mod datetime;

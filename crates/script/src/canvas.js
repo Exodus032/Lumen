@@ -621,6 +621,8 @@ function attrDim(el, name, def) {
   const m = /^[ \t\n\f\r]*\+?([0-9]+)/.exec(raw);
   return m && +m[1] <= 0x7fffffff ? +m[1] : def;
 }
+// (`VideoFrame` only when script can have one.)
+const isFrame = v => I.VideoFrame !== undefined && v instanceof I.VideoFrame;
 function sourceInfo(img) {
   const HC = G.HTMLCanvasElement;
   if (!img || typeof img !== 'object') return null;
@@ -645,6 +647,7 @@ function sourceInfo(img) {
     const s = img[KEY];
     return s.closed ? null : { kind: 1, id: s.handle, w: s.width, h: s.height, straight: s.straight };
   }
+  if (isFrame(img)) return I.frameSource(img);
   // Tag names avoid touching the media chunk's globals just to test a source.
   const isImg = img.tagName === 'IMG';
   if (isImg || img.tagName === 'VIDEO') {
@@ -1063,12 +1066,13 @@ function makeImageBitmapFrom(source, crop, options) {
       const drawn = source.tagName === 'CANVAS' || source instanceof OffscreenCanvas ? sourceInfo(source) : null;
       if (drawn && !(drawn.w && drawn.h)) throw domErr('InvalidStateError', `${BITMAP}The image source's ${drawn.w ? 'height' : 'width'} is 0.`);
     }
-    const deliver = handle => {
+    // `shown`: the size of the source when its surface has another.
+    const deliver = (handle, shown) => {
       const size = handle && C.size(handle);
       if (!size) { reject(domErr('InvalidStateError', 'The source image could not be decoded.')); return; }
       const bitmap = makeBitmap(handle, size[0], size[1], straight);
-      const [x, y, w, h] = crop || [0, 0, ...size];
-      if (!crop && !flip && !rw && !rh) { resolve(bitmap); return; }
+      const [fullW, fullH] = shown || size, [x, y, w, h] = crop || [0, 0, fullW, fullH];
+      if (!crop && !flip && !rw && !rh && fullW === size[0] && fullH === size[1]) { resolve(bitmap); return; }
       const cw = Math.abs(w), ch = Math.abs(h);
       const dw = rw || (rh ? Math.ceil(cw * rh / ch) : cw), dh = rh || (rw ? Math.ceil(ch * rw / cw) : ch);
       const off = new OffscreenCanvas(dw, dh), c2 = off.getContext('2d');
@@ -1076,9 +1080,9 @@ function makeImageBitmapFrom(source, crop, options) {
       if (flip) c2.setTransform(1, 0, 0, -1, 0, dh);
       // (Outside of the source the bitmap is transparent.)
       const x0 = Math.max(0, Math.min(x, x + w)), y0 = Math.max(0, Math.min(y, y + h));
-      const x1 = Math.min(size[0], Math.max(x, x + w)), y1 = Math.min(size[1], Math.max(y, y + h));
-      const sx = dw / cw, sy = dh / ch;
-      if (x1 > x0 && y1 > y0) c2.drawImage(bitmap, x0, y0, x1 - x0, y1 - y0, (x0 - Math.min(x, x + w)) * sx, (y0 - Math.min(y, y + h)) * sy, (x1 - x0) * sx, (y1 - y0) * sy);
+      const x1 = Math.min(fullW, Math.max(x, x + w)), y1 = Math.min(fullH, Math.max(y, y + h));
+      const sx = dw / cw, sy = dh / ch, px = size[0] / fullW, py = size[1] / fullH;
+      if (x1 > x0 && y1 > y0) c2.drawImage(bitmap, x0 * px, y0 * py, (x1 - x0) * px, (y1 - y0) * py, (x0 - Math.min(x, x + w)) * sx, (y0 - Math.min(y, y + h)) * sy, (x1 - x0) * sx, (y1 - y0) * sy);
       flushAll();
       bitmap.close();
       const s = off[KEY];
@@ -1094,6 +1098,11 @@ function makeImageBitmapFrom(source, crop, options) {
       const s = source[KEY];
       if (s.closed) { reject(domErr('InvalidStateError', BITMAP + 'The image source is detached.')); return; }
       deliver(C.copy(s.handle));
+    } else if (isFrame(source)) {
+      const info = sourceInfo(source);
+      if (!info) { reject(domErr('InvalidStateError', BITMAP + 'The image source is not usable.')); return; }
+      flushAll();
+      deliver(info.id ? C.copy(info.id) : 0, [info.w, info.h]);
     } else if (source instanceof ImageData) {
       const s = source[KEY];
       deliver(C.bitmapFromPixels(s.width, s.height, bytesOf(s.data), pixelKind(s.colorSpace, s.pixelFormat)));
@@ -1105,7 +1114,7 @@ function makeImageBitmapFrom(source, crop, options) {
   });
 }
 // (`Blob` only when script can have one.)
-const isSource = v => isObject(v) && (v instanceof ImageBitmap || v instanceof ImageData || v instanceof OffscreenCanvas || v instanceof G.Blob
+const isSource = v => isObject(v) && (v instanceof ImageBitmap || isFrame(v) || v instanceof ImageData || v instanceof OffscreenCanvas || v instanceof G.Blob
   || v[ID] !== undefined && ['CANVAS', 'IMG', 'VIDEO'].includes(v.tagName));
 const BITMAP = execute('createImageBitmap', DOCUMENT ? 'Window' : 'WorkerGlobalScope');
 function whenLoaded(img) {
@@ -1331,9 +1340,10 @@ const METHODS = {
   ...pathMembers(o => nameOf(own(o)), o => currentPath(own(o))),
 };
 // What can be drawn; closed bitmaps and canvases without pixels cannot.
-const isImage = v => isObject(v) && (v instanceof ImageBitmap || v instanceof OffscreenCanvas || v[ID] !== undefined && ['CANVAS', 'IMG', 'VIDEO'].includes(v.tagName));
+const isImage = v => isObject(v) && (v instanceof ImageBitmap || isFrame(v) || v instanceof OffscreenCanvas || v[ID] !== undefined && ['CANVAS', 'IMG', 'VIDEO'].includes(v.tagName));
 function usable(source, info, what) {
   const why = source instanceof ImageBitmap ? !info && 'The image source is detached.'
+    : isFrame(source) ? !info && 'The VideoFrame has been closed'
     : info && info.kind === 1 && !(info.w > 0 && info.h > 0) && `The image argument is a canvas element with a width or height of 0.`;
   if (why) throw domErr('InvalidStateError', what + why);
 }
@@ -1606,6 +1616,14 @@ const { createImageBitmap } = {
 I.canvasHas2D = el => STATES.has(el);
 I.canvasSourceInfo = sourceInfo;
 I.canvasFlush = flushAll;
+// Surface `handle` lives as long as `owner`, or until it is freed.
+I.canvasKeep = keep;
+I.canvasFree = (owner, handle) => { unused.unregister(owner); C.release(handle); };
+// Whether the picture of a canvas can be transparent.
+I.canvasAlpha = canvas => {
+  const s = STATES.get(canvas) || I.ocState(canvas);
+  return isGl(canvas) || !!(s && s.ctx && s.alpha);
+};
 
 ({ CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D, ImageBitmapRenderingContext, CanvasGradient, CanvasPattern, ImageData, TextMetrics, Path2D, ImageBitmap, OffscreenCanvas, createImageBitmap });
 }

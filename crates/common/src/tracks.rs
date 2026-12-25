@@ -174,11 +174,23 @@ impl VideoFrame {
         let (sw, sh) = (u64::from(self.width), u64::from(self.height));
         let (tw, th) = (u64::from(width), u64::from(height));
         // The largest centred part of the source with the target's shape.
-        let (cw, ch) = if sw * th > sh * tw {
+        let part = if sw * th > sh * tw {
             ((sh * tw).div_ceil(th).min(sw), sh)
         } else {
             (sw, (sw * th).div_ceil(tw).min(sh))
         };
+        self.part_scaled(part, width, height)
+    }
+
+    /// The whole picture stretched to `width × height` (bilinear).
+    pub fn scale(&self, width: u32, height: u32) -> VideoFrame {
+        let whole = (u64::from(self.width), u64::from(self.height));
+        self.part_scaled(whole, width.max(1), height.max(1))
+    }
+
+    /// The centred part of `cw × ch` pixels, scaled.
+    fn part_scaled(&self, (cw, ch): (u64, u64), width: u32, height: u32) -> VideoFrame {
+        let (sw, sh) = (u64::from(self.width), u64::from(self.height));
         let fx = (sw - cw) as f32 / 2.0 / sw as f32;
         let fy = (sh - ch) as f32 / 2.0 / sh as f32;
         let (part_x, part_y) = (cw as f32 / sw as f32, ch as f32 / sh as f32);
@@ -877,6 +889,7 @@ impl Track {
             arrived: Condvar::new(),
             capacity: capacity.max(1),
             notify,
+            counts: Default::default(),
         });
         // Checked under the lock that `close` takes after the track ended.
         let mut out = lock(&self.out);
@@ -1016,13 +1029,17 @@ struct Queue {
     arrived: Condvar,
     capacity: usize,
     notify: Option<TrackNotify>,
+    /// Samples that came, and those dropped for newer ones.
+    counts: [AtomicU64; 2],
 }
 
 impl Queue {
     fn push(&self, sample: Sample) {
         let mut samples = lock(&self.samples);
+        self.counts[0].fetch_add(1, Ordering::AcqRel);
         if samples.len() >= self.capacity {
             samples.pop_front();
+            self.counts[1].fetch_add(1, Ordering::AcqRel);
         }
         samples.push_back(sample);
     }
@@ -1053,6 +1070,11 @@ impl fmt::Debug for TrackReader {
 impl TrackReader {
     pub fn track(&self) -> &Arc<Track> {
         &self.track
+    }
+
+    /// Samples that came, and how many of them were dropped for newer ones.
+    pub fn counts(&self) -> [u64; 2] {
+        [0, 1].map(|at| self.queue.counts[at].load(Ordering::Acquire))
     }
 
     /// The oldest waiting sample.

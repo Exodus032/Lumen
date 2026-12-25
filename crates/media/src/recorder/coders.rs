@@ -141,7 +141,11 @@ impl SoundEncoder {
 
     pub fn new(kind: SoundKind, channels: u16, bitrate: u32) -> Result<SoundEncoder, Error> {
         Ok(match kind {
-            SoundKind::Aac => SoundEncoder::Aac(Box::new(AacEncoder::new(channels, bitrate)?)),
+            SoundKind::Aac => SoundEncoder::Aac(Box::new(AacEncoder::new(
+                AacEncoder::RATE,
+                channels,
+                bitrate,
+            )?)),
             SoundKind::Pcm => SoundEncoder::Pcm,
             SoundKind::Opus => {
                 let mut encoder =

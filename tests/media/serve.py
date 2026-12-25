@@ -22,6 +22,7 @@ MIME = {
     ".mp4": "video/mp4",
     ".m4s": "video/iso.segment",
     ".m4a": "audio/mp4",
+    ".mov": "video/quicktime",
     ".webm": "video/webm",
     ".opus": "audio/ogg",
     ".mpd": "application/dash+xml",

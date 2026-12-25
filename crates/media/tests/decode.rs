@@ -69,8 +69,8 @@ fn color_64_first_frame_matches_the_encoded_colour() {
     };
     let info = mp4::sps::parse_sps(&sps[0]).expect("SPS");
     let opts = Options {
-        matrix: info.matrix.unwrap_or_default(),
-        range: info.range.unwrap_or_default(),
+        matrix: info.colour.matrix.unwrap_or_default(),
+        range: info.colour.range.unwrap_or_default(),
         ..Options::default()
     };
     let mut rgba = Vec::new();

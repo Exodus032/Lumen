@@ -890,6 +890,14 @@ impl JsContext {
             HubEvent::Track { id } => {
                 self.call::<_, ()>(ctx, i, "trackChanged", (id,));
             }
+            HubEvent::Codec { id, event } => {
+                if let Err(e) = crate::codecs::deliver(ctx, i, id, &event) {
+                    self.report_error(ctx, i, e);
+                }
+            }
+            HubEvent::TrackData { id } => {
+                self.call::<_, ()>(ctx, i, "trackData", (id,));
+            }
             HubEvent::MediaDevices => {
                 self.call::<_, ()>(ctx, i, "devicesChanged", ());
             }
