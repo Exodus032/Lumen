@@ -226,7 +226,7 @@ S.inherits = async () => {
   L('link', () => w.document.querySelector('a').href);
   L('fetch referrer', () => w.document.referrer);
   const r = await w.fetch('/headers').then(r => r.json());
-  L('headers', () => r.referer);
+  L('headers', () => [r.referer, r['sec-fetch-site'], r['sec-fetch-mode'], r['sec-fetch-dest']]);
   L('storage', () => { localStorage.k = 'v'; const x = w.localStorage.k; localStorage.removeItem('k'); return x; });
   L('session', () => { sessionStorage.s = 1; w.sessionStorage.s = 2; const x = sessionStorage.s; sessionStorage.clear(); return x; });
   L('policy', () => w.document.referrerPolicy);
@@ -320,4 +320,54 @@ S.errors = async () => {
   w.fetch('/headers').then(r => r.json()).then(j => LOG.push('fetched ' + typeof j)); await sleep(200);
   const x = new w.XMLHttpRequest(); x.open('GET', 'headers'); x.onload = () => LOG.push('xhr ' + x.status); x.send(); await sleep(200);
   const dead = w.setTimeout; w.close(); await sleep(200); L('timer of the gone', () => typeof dead.call(w, () => LOG.push('ran'), 0)); await sleep(100);
+};
+S.features = async () => {
+  // Which feature strings ask for a small window: it has no bars of its own.
+  for (const text of ['', 'popup', 'popup=0', 'popup=false', 'popup=yes', 'width=300,height=200', 'width=300', 'left=10,top=20', 'resizable', 'resizable=no', 'location,toolbar', 'location,toolbar,menubar,scrollbars,status', 'location=no,toolbar=yes,menubar,scrollbars,status,resizable', 'status', 'noopener=0', 'noopener=0,width=300,height=200', 'WIDTH=320;HEIGHT=220', 'width = 310 , height = 210', 'popup=0,width=300', 'unknown']) {
+    const w = open('', '_blank', text);
+    L(text || '(none)', () => ['toolbar', 'menubar', 'locationbar', 'scrollbars', 'statusbar', 'personalbar'].map(k => w[k].visible).join());
+    w.close(); await sleep(50); await click();
+  }
+  L('noopener', () => open('/child.html', '_blank', 'noopener,width=300,height=200')); await click();
+  // One gesture, one window, however it looks.
+  const w = open('', '_blank', 'width=300,height=200'); L('second', () => [w !== null, open('', '_blank', 'width=300,height=200')]); w.close();
+};
+S.geometry = async () => {
+  const w = open(child(''), '_blank', 'popup,width=400,height=300'); await loaded(w); await sleep(400);
+  const step = async (label, act) => { act(); await sleep(400); L(label, () => [w.screenX, w.screenY, w.outerWidth, w.outerHeight]); };
+  await step('sized', () => { w.resizeTo(500, 400); w.moveTo(200, 150); });
+  await step('moveTo', () => w.moveTo(220, 160)); await step('moveBy', () => w.moveBy(10, -20));
+  await step('resizeTo', () => w.resizeTo(550, 460)); await step('resizeBy', () => w.resizeBy(50, 60)); await step('tiny', () => w.resizeTo(10, 10));
+  await step('own', () => w.eval('moveTo(300, 200); resizeTo(400, 300)')); await step('away', () => w.moveTo(-500, -500));
+  w.moveTo(9999, 9999); await sleep(400); L('far', () => [w.screenX + w.outerWidth === w.screen.availWidth, w.screenY + w.outerHeight === w.screen.availHeight]);
+  w.moveTo(0, 0); w.resizeTo(9999, 9999); await sleep(400); L('huge', () => [w.outerWidth === w.screen.availWidth, w.outerHeight === w.screen.availHeight]);
+  const before = [outerWidth, outerHeight]; moveTo(5, 5); resizeTo(300, 300); await sleep(300); L('a tab stays', () => outerWidth === before[0] && outerHeight === before[1]);
+  w.close();
+};
+S.sameSrc = async () => {
+  const f = await frame('/child.html?s'); f.contentWindow.mark = 1; const n = history.length;
+  const again = act => new Promise(r => { f.onload = () => r('load'); act(); setTimeout(r, 1000, 'nothing'); });
+  L('same src', await again(() => { f.src = f.getAttribute('src'); })); L('mark', () => [f.contentWindow.mark, history.length - n]);
+  f.contentWindow.mark = 2; L('attribute', await again(() => f.setAttribute('src', '/child.html?s'))); L('mark', () => [f.contentWindow.mark, history.length - n]);
+  f.contentWindow.mark = 3; L('fragment', await again(() => { f.src = '/child.html?s#x'; })); L('mark', () => [f.contentWindow.mark, history.length - n]);
+  L('same fragment', await again(() => { f.src = '/child.html?s#x'; })); L('mark', () => [f.contentWindow.mark, history.length - n]);
+  f.contentWindow.mark = 4; L('other attribute', await again(() => { f.title = 't'; f.width = 200; })); L('mark', () => [f.contentWindow.mark, history.length - n]);
+  f.srcdoc = 'doc'; await sleep(300); f.contentWindow.mark = 5; L('under srcdoc', await again(() => { f.src = '/child.html?s'; })); L('mark', () => [f.contentWindow.mark, history.length - n]);
+};
+S.activated = async () => {
+  // A > B > A: who has the user's gesture.
+  const f = await frame(child(`const f = document.createElement('iframe'); f.name = 'deep'; f.src = ${JSON.stringify(child(''))}; document.body.append(f); addEventListener('message', e => { if (e.data === 'active?') e.source.postMessage(navigator.userActivation.hasBeenActive, '*'); });`, '', B));
+  await sleep(500); const a = f.contentWindow.deep; const state = w => [w.navigator.userActivation.isActive, w.navigator.userActivation.hasBeenActive];
+  L('after the click', () => [state(window), state(a)]);
+  await click(); L('again', () => [state(window)[0], state(a)[0]]);
+  const w = open('', '_blank'); L('used', () => [w !== null, state(window)[0], state(a)[0], a.open('', '_blank')]); w.close();
+  const m = message(f.contentWindow); f.contentWindow.postMessage('active?', '*'); const e = await m; L('between', () => e.data);
+};
+S.elsewhere = async () => {
+  // Script of one window calls `open` of another.
+  const w = open(child('')); await loaded(w);
+  const base = w.document.createElement('base'); base.href = '/sub/'; w.document.head.append(base); await click(1, w);
+  const v = w.open('', '_blank'); L('blank', () => [v.document.baseURI, v.opener === w]); v.close(); await sleep(50); await click(1, w);
+  const x = w.open('child.html?rel', '_blank'); await loaded(x); L('address', () => [x.location.href, x.opener === w]); x.close();
+  w.close();
 };

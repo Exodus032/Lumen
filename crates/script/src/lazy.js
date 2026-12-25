@@ -2424,6 +2424,17 @@ async function scrollApply(el, args, relative, method) {
   const to = (v, at) => (v === undefined ? at : (Number.isFinite(v = Number(v)) ? v : 0) + (relative ? at : 0));
   return { interrupted: await scrollBox(box, to(a, cur[0]), to(b, cur[1]), behavior, relative) };
 }
+// `getComputedStyle()`.
+I.computedStyle = (el, pseudo) => {
+  // An element of another same-origin realm's document (a frame's
+  // `frameElement`) is styled by its own window.
+  if (el !== null && typeof el === 'object' && el[I.OWNER] != null && el[I.OWNER] !== I.DOCID) { const w = el.ownerDocument.defaultView; if (w && w !== G) return w.getComputedStyle(el, pseudo); }
+  if (el === null || typeof el !== 'object' || !(ID in el) || N.kind(el[ID]) !== 1) throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.");
+  const id = el[ID];
+  let p = pseudo == null ? null : String(pseudo).replace(/^:+/, '');
+  if (p === '') p = null;
+  return I.styleDecl(id, true, p);
+};
 I.scrollWindow = (args, relative, method) => scrollApply(null, args, relative, method);
 function px(v) { return parseFloat(v) || 0; }
 // Entry `at` of `N.offsets` without the borders; Chrome's `client*` of a table
@@ -6288,7 +6299,7 @@ const WheelEvent = evClass(MouseEvent, 'WheelEvent', { deltaX: 0, deltaY: 0, del
 // `wheelDelta` is -120 per 100px notch like Chrome's).
 I.wheelInit = (d, sp) => {
   const legacy = v => Math.round(-v * 1.2) || 0;
-  return { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.x - sp[0], screenY: d.y - sp[1], buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, deltaX: d.dx, deltaY: d.dy, deltaMode: 0, wheelDelta: legacy(d.dy), wheelDeltaX: legacy(d.dx), wheelDeltaY: legacy(d.dy) };
+  return { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.sx, screenY: d.sy, buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, deltaX: d.dx, deltaY: d.dy, deltaMode: 0, wheelDelta: legacy(d.dy), wheelDeltaX: legacy(d.dx), wheelDeltaY: legacy(d.dy) };
 };
 const SnapEvent = evClass(Event, 'SnapEvent', { snapTargetBlock: null, snapTargetInline: null });
 const PageTransitionEvent = evClass(Event, 'PageTransitionEvent', { persisted: false });
@@ -6558,7 +6569,7 @@ class External { constructor() { illegal(); } }
 defineProps(External.prototype, { AddSearchProvider() {}, IsSearchProviderInstalled() {} });
 const external = Object.create(External.prototype);
 class BarProp { constructor() { illegal(); } }
-getters(BarProp.prototype, { visible() { return true; } });
+getters(BarProp.prototype, { visible() { return !N.windowPlace()[4]; } });
 const barProp = Object.create(BarProp.prototype);
 for (const C of [ScreenOrientation, SpeechSynthesis, SpeechSynthesisUtterance, External, BarProp, VisualViewport]) {
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
@@ -7442,26 +7453,65 @@ getters(G, {
 // A `message` event delivered from another realm (frame `postMessage`).
 // `window.open`: the browsing context `target` names, or a new tab with a
 // WindowProxy unless `noopener`/`noreferrer`.
+// `location = …`, a followed link (`anchor`).
+I.navigateTo = (url, replace, anchor) => {
+  url = String(url);
+  if (/^\s*javascript:/i.test(url)) {
+    let code = url.replace(/^\s*javascript:/i, '');
+    try { code = decodeURIComponent(code); } catch (_) {}
+    if (!N.cspUrl(code) || (I.trustedCode && (code = I.trustedCode(code)) === null)) return;
+    I.addTimer(() => { N.evalPass(); I.evaluate(code); }, 0, [], false);
+    return;
+  }
+  if (I.navigateHook && !I.navigateHook(url, !!replace)) return;
+  if (N.navigate(url, !!replace, !!anchor)) { I.loadChunk('dom'); I.fragmentNavigated(replace); }
+};
+// `features` as Chromium reads them: whether the window is on its own, without
+// a referrer, and for a small window what is said of its place (else `null`).
+function windowFeatures(features) {
+  const f = { __proto__: null };
+  let ui = false;
+  for (const [, k, v] of String(features ?? '').toLowerCase().matchAll(/([^\s=,]+)(?:\s*=[\s=]*([^\s=,]*))?/g)) {
+    f[k] = !v || v === 'yes' || v === 'true' ? 1 : parseInt(v, 10) || 0;
+    if (k !== 'noopener' && k !== 'noreferrer') ui = true;
+  }
+  const small = f.popup === undefined ? ui && !((f.location || f.toolbar) && f.menubar && f.scrollbars && f.status && f.resizable !== 0) : f.popup;
+  return [f.noopener || f.noreferrer, f.noreferrer, small ? [f.left ?? f.screenx, f.top ?? f.screeny, (f.width ?? f.innerwidth) || NaN, (f.height ?? f.innerheight) || NaN].map(Number) : null];
+}
+// `N.windowPlace`, or a guess.
+I.windowPlace = () => {
+  const p = N.windowPlace();
+  if (p[2]) return p;
+  const v = N.viewport(), o = N.frameParent();
+  return o ? [0, 0, o.outerWidth, o.outerHeight] : [0, 0, v[0], v[1] + 76];
+};
+// `moveTo`, `moveBy`, `resizeTo`, `resizeBy`.
+I.moveWindow = (how, a, b) => {
+  const p = N.windowPlace(), by = how & 1 ? 1 : 0, i = how & 2;
+  if (!p[4] || N.frameIsFrame()) return;
+  p[i] = p[i] * by + (a | 0); p[i + 1] = p[i + 1] * by + (b | 0);
+  N.placeWindow(p[0], p[1], p[2], p[3]);
+};
 I.winOpen = (url, target, features) => {
   const given = url !== undefined && url !== '';
-  const u = given ? N.resolve(String(url)) : 'about:blank';
+  const u = given ? N.callerUrl(String(url)) : 'about:blank';
   if (u == null) throw domErr('SyntaxError', `Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '${url}'.`);
   const t = target === undefined ? '_blank' : String(target);
-  const alone = /(^|[\s,])(noopener|noreferrer)\s*(=\s*(yes|true|0*[1-9]\d*)?\s*)?([\s,]|$)/i.test(String(features ?? ''));
-  if (t !== '' && !/^_blank$/i.test(t)) {
+  const [alone, quiet, shape] = windowFeatures(features);
+  const name = t === '' || /^_blank$/i.test(t) ? '' : t;
+  if (name) {
     const found = N.openTarget(given ? u : null, t);
     if (found === 0) { if (given) navigate(u, false); return alone ? null : G; }
     if (found === -1 || (alone && found !== -2)) return null;
     if (found !== -2) { I.loadChunk('wc'); return found > 0 ? I.windowOf(found) : I.namedWindow(t); }
   }
   if (alone) {
-    const quiet = /(^|[\s,])noreferrer([\s,=]|$)/i.test(String(features));
     if (quiet) N.referWith('no-referrer');
-    N.openWindow(u);
+    N.openWindow(u, name, shape);
     if (quiet) N.referWith('');
     return null;
   }
-  const context = N.openPopup(given && !/^about:blank$/i.test(u) ? u : null, t === '' || /^_blank$/i.test(t) ? '' : t);
+  const context = N.openPopup(given && !/^about:blank$/i.test(u) ? u : null, name, shape);
   if (!context) return null;
   I.loadChunk('wc');
   return I.windowOf(context);
@@ -7472,7 +7522,7 @@ I.trustedInit = (kind, type, d, targetId, sp) => {
   if (kind === 'wheel') return [I.WheelEvent, I.wheelInit(d, sp)];
   if (kind === 'snap') return [SnapEvent, { snapTargetBlock: d.block == null ? null : I.wrap(d.block), snapTargetInline: d.inline == null ? null : I.wrap(d.inline) }];
   if (kind === 'drag' && (type === 'dragend' || type === 'drop')) I.dragOp(d.operation);
-  if (kind === 'drag') return [I.DragEvent, { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.x - sp[0], screenY: d.y - sp[1], button: 0, buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, detail: 0, which: 1, dataTransfer: I.dragData(type, targetId, d.fileDrag) }];
+  if (kind === 'drag') return [I.DragEvent, { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.sx, screenY: d.sy, button: 0, buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, detail: 0, which: 1, dataTransfer: I.dragData(type, targetId, d.fileDrag) }];
   if (kind === 'focus') return [I.FocusEvent, { relatedTarget: I.wrap(d.related) }];
   if (kind === 'input') return [I.InputEvent, { data: d.data ?? null, inputType: d.inputType, isComposing: d.composing }];
   if (kind === 'composition') return [CompositionEvent, { data: d.data }];

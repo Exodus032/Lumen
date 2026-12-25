@@ -78,8 +78,7 @@ use lumen_common::fetch::{SiteContext, Walk, method_name};
 use lumen_common::net::{
     CHROME_UA_BRANDS, CacheMode, Client, Destination, EventSourceConn, EventSourceRequest,
     FetchStream, FetchTiming, Fetcher, Initiator, Method, Mode, Request, Response, ResponseHead,
-    SameSite,
-    Tainting, WebSocketConn, WebSocketRequest, user_agent_for, uses_chrome_ua,
+    SameSite, Tainting, WebSocketConn, WebSocketRequest, user_agent_for, uses_chrome_ua,
 };
 use lumen_common::prefs::{EnginePrefs, Prefs};
 use lumen_common::{Error, Result, Url, site};
@@ -511,8 +510,7 @@ impl NetFetcher {
                 return Ok((walk, hop, sent));
             }
             // (A document is told only about a chain within its origin.)
-            let told =
-                request.mode != Mode::Navigate || walk.url.origin() == request.url.origin();
+            let told = request.mode != Mode::Navigate || walk.url.origin() == request.url.origin();
             redirects = redirects.filter(|_| told).map(|n| n + 1);
         }
     }
@@ -1376,7 +1374,7 @@ fn request_headers(
     let chrome = uses_chrome_ua(url);
     // Fetch Metadata: every browser sends it to secure servers, and some
     // refuse scripts without it (fandom.com).
-    let metadata = chrome || url.scheme() == "https";
+    let metadata = chrome || cookie::trustworthy(url);
     let destination = request.destination;
     let navigation = destination.is_navigation();
     let top_level_navigation = destination == Destination::Document;

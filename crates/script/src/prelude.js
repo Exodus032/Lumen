@@ -861,7 +861,7 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
   let C = Event, init = {};
   if (kind === 'mouse') {
     const sp = scrollPos();
-    init = { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.x - sp[0], screenY: d.y - sp[1], button: d.button, buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, relatedTarget: wrap(d.related), detail: d.detail, which: d.button + 1, movementX: d.movementX, movementY: d.movementY };
+    init = { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.sx, screenY: d.sy, button: d.button, buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, relatedTarget: wrap(d.related), detail: d.detail, which: d.button + 1, movementX: d.movementX, movementY: d.movementY };
     C = type === 'click' || type === 'auxclick' || type === 'contextmenu' || type.startsWith('pointer') ? PointerEvent : MouseEvent;
     // Keyboard activation: no pointer made this click.
     if (type === 'click' && !d.detail) init.pointerId = -1;
@@ -1510,24 +1510,14 @@ I.runFrame = ts => {
 };
 
 // location / history
-function navigate(url, replace, anchor) {
-  url = String(url);
-  if (/^\s*javascript:/i.test(url)) {
-    let code = url.replace(/^\s*javascript:/i, '');
-    try { code = decodeURIComponent(code); } catch (_) {}
-    if (!N.cspUrl(code) || (I.trustedCode && (code = I.trustedCode(code)) === null)) return;
-    setTimeout(() => { N.evalPass(); evaluate(code); }, 0);
-    return;
-  }
-  if (I.navigateHook && !I.navigateHook(url, !!replace)) return;
-  if (N.navigate(url, !!replace, !!anchor)) { loadChunk('dom'); I.fragmentNavigated(replace); }
-}
+function navigate(url, replace, anchor) { loadChunk('win'); I.navigateTo(url, replace, anchor); }
 const viewportProp = i => () => N.viewport()[i];
 // What the parent's realm knows of this frame, if both share a runtime
 // (`undefined` otherwise).
 I.frameKept = id => N.connected(id);
 I.frameShown = id => N.connected(id) && N.rects(id).length > 0;
-I.windowSize = () => { const own = N.fromParent('windowSize'); if (own) return own; const v = N.viewport(); return [v[0], v[1] + 76]; };
+const windowAt = i => { loadChunk('win'); return I.windowPlace()[i]; };
+const moveWindow = (how, a, b) => { loadChunk('win'); I.moveWindow(how, a, b); };
 const frameGone = () => (N.frameIsFrame() && N.fromParent('frameKept') === false) || N.contextClosed(N.context());
 // A frame without a box has no viewport.
 // (Asked with every size of the window; a document stays a frame's or not.)
@@ -1557,19 +1547,19 @@ const REPLACED = {
   // fractional).
   innerWidth() { return framed !== false && frameHidden() ? 0 : Math.trunc(N.viewport()[0]); },
   innerHeight() { return framed !== false && frameHidden() ? 0 : Math.trunc(N.viewport()[1]); },
-  // The browser window, in frames too. It includes the browser UI above the
-  // page (the shell's `CHROME_H`, 76 px).
-  outerWidth() { return I.windowSize()[0]; },
-  outerHeight() { return I.windowSize()[1]; },
+  // The browser window, in frames too, with the browser's own part above the
+  // page.
+  outerWidth() { return windowAt(2); },
+  outerHeight() { return windowAt(3); },
   devicePixelRatio: viewportProp(4),
   scrollX() { return scrollPos()[0]; },
   scrollY() { return scrollPos()[1]; },
   pageXOffset() { return scrollPos()[0]; },
   pageYOffset() { return scrollPos()[1]; },
-  screenX() { return 0; },
-  screenY() { return 0; },
-  screenLeft() { return 0; },
-  screenTop() { return 0; },
+  screenX() { return windowAt(0); },
+  screenY() { return windowAt(1); },
+  screenLeft() { return windowAt(0); },
+  screenTop() { return windowAt(1); },
 };
 getters(G, {
   // (Documents of one origin share a realm, those of a site do not.)
@@ -1613,22 +1603,12 @@ const windowFns = {
   captureEvents() {},
   releaseEvents() {},
   close() { N.contextClose(N.context()); },
-  moveTo() {},
-  moveBy() {},
-  resizeTo() {},
-  resizeBy() {},
+  moveTo(x, y) { moveWindow(0, x, y); },
+  moveBy(x, y) { moveWindow(1, x, y); },
+  resizeTo(x, y) { moveWindow(2, x, y); },
+  resizeBy(x, y) { moveWindow(3, x, y); },
   open(url, target, features) { loadChunk('win'); return I.winOpen(url, target, features); },
-  getComputedStyle(el, pseudo) {
-    // An element of another same-origin realm's document (a frame's
-    // `frameElement`) is styled by its own window.
-    if (el !== null && typeof el === 'object' && el[OWNER] != null && el[OWNER] !== DOCID) { const w = el.ownerDocument.defaultView; if (w && w !== G) return w.getComputedStyle(el, pseudo); }
-    if (el === null || typeof el !== 'object' || !(ID in el) || N.kind(el[ID]) !== 1) throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.");
-    const id = el[ID];
-    let p = pseudo == null ? null : String(pseudo).replace(/^:+/, '');
-    if (p === '') p = null;
-    loadChunk('dom');
-    return I.styleDecl(id, true, p);
-  },
+  getComputedStyle(el, pseudo) { loadChunk('dom'); return I.computedStyle(el, pseudo); },
   scrollTo(...args) { loadChunk('dom'); return I.scrollWindow(args, false, 'scrollTo'); },
   scroll(...args) { loadChunk('dom'); return I.scrollWindow(args, false, 'scroll'); },
   scrollBy(...args) { loadChunk('dom'); return I.scrollWindow(args, true, 'scrollBy'); },
@@ -1960,7 +1940,7 @@ fresh = INTERFACES.slice();
 for (const C of INTERFACES) fixInterface(C, true);
 Object.assign(I, {
   fixInterface, touched, arrayMethods,
-  assign: Object.assign, addTimer, clearTimer,
+  assign: Object.assign, addTimer, clearTimer, evaluate,
   wrap, idOf, ID, EV, KEY, ST, LS, dispatch, evs, report, domErr, staticList, document, navigate, defineProps, getters,
   listen: EventTarget.prototype.addEventListener, unlisten: EventTarget.prototype.removeEventListener,
   Event, EventTarget, Node, mark() { epoch++; }, getHandler, setHandler, evClass,

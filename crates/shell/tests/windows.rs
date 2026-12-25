@@ -242,6 +242,10 @@ impl Browser {
             _ => {}
         }
         self.tabs.handle_event(tab, epoch, event, Instant::now());
+        // (There is one window here: small ones are tabs, too.)
+        for (tab, _) in self.tabs.take_outgoing() {
+            self.tabs.adopt_tab(tab, Instant::now());
+        }
         self.order.retain(|&id| self.tabs.has_tab(id));
         for tab in self.tabs.tabs() {
             if !self.order.contains(&tab.id()) {
@@ -334,12 +338,7 @@ fn scenario(name: &str) {
     let section = format!("## {name}\n");
     let at = ANSWERS.find(&section).unwrap() + section.len();
     let rest = &ANSWERS[at..];
-    let expected = rest[..rest.find("\n## ").unwrap_or(rest.trim_end().len())]
-        // (Here a window without an opener has no name.)
-        .replace(
-            r#""noopener" target="n1" = [true,"n1""#,
-            r#""noopener" target="n1" = [true,"""#,
-        );
+    let expected = &rest[..rest.find("\n## ").unwrap_or(rest.trim_end().len())];
     let mut browser = Browser::new();
     browser.open(&format!("run.html?{name}"));
     let log = browser.log();
@@ -395,6 +394,10 @@ scenarios! {
     same_origin_allow_popups_policy_keeps_plain_windows "coopAllow",
     noopener_allow_popups_policy_cuts_its_opener "coopNoopener",
     no_policy_meets_policies "coopNone",
+    features_ask_for_small_windows "features",
+    setting_the_same_src_loads_again "sameSrc",
+    gestures_reach_frames_across_another_origin "activated",
+    script_opens_windows_for_others "elsewhere",
 }
 
 /// Fifty windows opened, used and closed leave nothing behind.
@@ -476,12 +479,25 @@ fn linked_windows_are_discarded_together() {
     assert_eq!(browser.tabs.live_count(), 2);
     // (One the user opens has nothing to do with them.)
     let url = Url::parse(&format!("http://127.0.0.1:{}/child.html?own", browser.port)).unwrap();
+    browser.eval(0, "name = 'first'; 0");
     browser
         .tabs
         .open_tab(url, OpenMode::Foreground, None, Instant::now());
     browser.shown();
     browser.tabs.tick(later);
     assert_eq!(browser.tabs.live_count(), 1);
+    // As they come back they still know each other.
+    let until = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < until {
+        browser.step();
+    }
+    for tab in [1, 0] {
+        browser.tabs.activate(tab, Instant::now());
+        browser.shown();
+    }
+    let see = "[opener !== null, opener.closed, opener.name, opener.document.title].join()";
+    assert_eq!(browser.eval(1, see), "true,false,first,run");
+    assert_eq!(browser.eval(0, "opener === null"), "true");
 }
 
 /// A window gone takes nobody with it.

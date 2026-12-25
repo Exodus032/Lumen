@@ -649,6 +649,9 @@ pub(crate) struct Engine {
     pub(crate) guarded: bool,
     /// The frame whose document asks the user whether to leave.
     pub(crate) asking_frame: Option<NodeId>,
+    /// The frame's next document went to its parent, for another engine, and
+    /// what came for that one since.
+    pub(crate) handed_on: Option<Vec<EngineCommand>>,
     /// The next turn without a command ([`Engine::wanted`]).
     turn_at: Option<Instant>,
 }
@@ -780,6 +783,7 @@ impl Engine {
             initial: false,
             guarded: false,
             asking_frame: None,
+            handed_on: None,
             turn_at: None,
         }
     }
@@ -1103,7 +1107,43 @@ impl Engine {
         }
     }
 
+    /// `cmd` is for the engine that takes the frame over, not for this one.
+    fn is_for_next(&self, cmd: &EngineCommand) -> bool {
+        match cmd {
+            EngineCommand::Navigate { .. }
+            | EngineCommand::Revisit(_)
+            | EngineCommand::ReplaceEntry => true,
+            // (As long as there is a document, it is meant.)
+            EngineCommand::ContextMessage { .. } => matches!(self.content, Content::Blank),
+            _ => false,
+        }
+    }
+
+    /// Another engine has the frame: it gets what this one was sent for it.
+    pub(crate) fn pass_on(&mut self) {
+        let Some(mut waiting) = self.handed_on.take() else {
+            return;
+        };
+        if !self.place.left() {
+            return;
+        }
+        waiting.splice(0..0, self.held.drain(..));
+        while let Some(cmd) = self.ready_command() {
+            waiting.push(cmd);
+        }
+        let to = self.place.id();
+        for cmd in waiting {
+            if self.is_for_next(&cmd) || matches!(cmd, EngineCommand::ContextMessage { .. }) {
+                self.place.send(to, cmd);
+            }
+        }
+    }
+
     pub(crate) fn handle(&mut self, cmd: EngineCommand) {
+        if self.handed_on.is_some() && self.is_for_next(&cmd) {
+            self.handed_on.get_or_insert_default().push(cmd);
+            return;
+        }
         if self.holds(&cmd) {
             self.held.push(cmd);
             return;
@@ -1111,6 +1151,7 @@ impl Engine {
         match cmd {
             EngineCommand::SetSessionEntry(entry) => self.next_entry = Some(entry),
             EngineCommand::ReplaceEntry => self.replaces = true,
+            EngineCommand::SetWindowPlace(place) => self.place.set_window(place),
             EngineCommand::FramePushed { frame, from, to } => self.frame_pushed(frame, *from, *to),
             EngineCommand::Navigate {
                 url,
@@ -1583,6 +1624,14 @@ impl Engine {
             let origin = st.doc.origin();
             drop(st);
             self.activate_frames(&origin);
+            for id in self.place.beyond_foreign(&origin) {
+                let there = self.host.engine(id);
+                if let Some(Ok(frame)) = there.as_ref().map(|e| e.try_borrow())
+                    && let Some(state) = frame.state()
+                {
+                    state.borrow_mut().activated_at = Some(Instant::now());
+                }
+            }
         }
         if self.services.script.is_none() {
             return false;

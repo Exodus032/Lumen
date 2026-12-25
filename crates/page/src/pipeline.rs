@@ -562,6 +562,12 @@ impl Engine {
 
     /// Go on with a document another engine of this frame asked for.
     pub(crate) fn continue_load(&mut self, arrival: Arrival) {
+        // (Meanwhile the frame was sent somewhere else, or written to: what was
+        // asked for before that does not come.)
+        let went_on = self.state().is_some_and(|s| !s.borrow().empty);
+        if self.loading.is_some() || went_on {
+            return;
+        }
         self.loading = Some(arrival.nav.url.clone());
         self.navigation_start = arrival.start;
         self.asked_at = arrival.asked_at;
@@ -596,6 +602,7 @@ impl Engine {
             there,
         };
         if let Some(parent) = &self.frame_parent {
+            self.handed_on = Some(Vec::new());
             parent.send(FrameMessage::Arrived(Box::new(arrival)));
         } else if let (Some(there), Some(origin)) = (arrival.there.take(), origin) {
             self.move_tab(there, &origin, arrival);

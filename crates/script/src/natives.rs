@@ -16,7 +16,9 @@ use lumen_common::dom::{
 };
 use lumen_common::geom::Point;
 use lumen_common::integrity::Integrity;
-use lumen_common::msg::{ConsoleLevel, DialogKind, DialogRequest, Disposition, EngineEvent};
+use lumen_common::msg::{
+    ConsoleLevel, DialogKind, DialogRequest, Disposition, EngineEvent, PopupShape, WindowPlace,
+};
 use lumen_common::net::{
     CacheMode, Credentials, Destination, FetchStream, Mode, Redirect, ReferrerPolicy, Request,
     ResponseHead, Tainting,
@@ -868,6 +870,17 @@ fn can_rewrite_url(document: &Url, target: &Url) -> bool {
         return false;
     }
     matches!(target.scheme(), "http" | "https") || target.path() == document.path()
+}
+
+/// `[x, y, width, height]` (NaN: not said) of a small window.
+fn popup_shape(asked: Vec<f64>) -> PopupShape {
+    let get = |i: usize| asked.get(i).filter(|v| !v.is_nan()).map(|&v| v as i32);
+    PopupShape {
+        x: get(0),
+        y: get(1),
+        width: get(2),
+        height: get(3),
+    }
 }
 
 /// The window of the document `doc` of this runtime: its parent has it, or,
@@ -2432,15 +2445,17 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             vet_attribute(d, id, &name, &value, cssom.0 == Some(true));
             let el = d.element(id);
             if el.and_then(|e| e.attr(&name)) == Some(value.as_str()) {
-                // (An image loads again when its source is set again.)
-                again = name == "src" && el.is_some_and(|e| e.is("img")) && d.is_connected(id);
+                // (Images and frames load again when their source is set again.)
+                again = name == "src"
+                    && el.is_some_and(|e| e.is("img") || e.is_frame())
+                    && d.is_connected(id);
                 return Ok(again.then_some(id));
             }
             d.set_attribute(id, &name, value);
             Ok(detached_image_source(d, id, &name).then_some(id))
         })?;
         if again && let Some(id) = changed {
-            sh.host.borrow_mut().image_source_repeated(id);
+            sh.host.borrow_mut().source_repeated(id);
             return Ok(false);
         }
         if let Some(id) = changed {
@@ -2792,6 +2807,41 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             if sh.visible.get() { 1.0 } else { 0.0 },
             if v.focused { 1.0 } else { 0.0 },
         ]
+    });
+    // The browser's window in CSS px: `[x, y, width, height, small]`; no width:
+    // not known.
+    def!("windowPlace", |sh| {
+        let host = sh.host.borrow();
+        let (place, dpr) = (host.window_place(), host.viewport().device_pixel_ratio);
+        let css = |v: i32| f64::from((v as f32 / dpr.max(0.1)).round());
+        vec![
+            css(place.x),
+            css(place.y),
+            css(place.width),
+            css(place.height),
+            f64::from(u8::from(place.popup)),
+        ]
+    });
+    // Move and size it, if it is a small one.
+    def!("placeWindow", |sh,
+                         x: f64,
+                         y: f64,
+                         width: f64,
+                         height: f64| {
+        let (now, dpr) = {
+            let host = sh.host.borrow();
+            (host.window_place(), host.viewport().device_pixel_ratio)
+        };
+        let px = |v: f64| (v * f64::from(dpr)).round() as i32;
+        if now.popup {
+            sh.host.borrow_mut().place_window(WindowPlace {
+                x: px(x),
+                y: px(y),
+                width: px(width),
+                height: px(height),
+                ..now
+            });
+        }
     });
     // `screen`: the monitor and its work area in CSS px (the viewport
     // without monitor information) — `[width, height, availLeft, availTop,
@@ -4508,15 +4558,23 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
     }));
     // `window.open` of a window script will know (null: empty): its browsing
     // context, 0 if it may not open.
+    // `href` as the document whose script called means it (`null`: no address).
+    def!("callerUrl", |sh, ctx: Ctx<'js>, href: String| Nullable(
+        calling(&ctx, &sh).with_doc(|d| d.resolve_url(&href).map(String::from))
+    ));
     def!("openPopup", |sh,
+                       ctx: Ctx<'js>,
                        href: Option<String>,
-                       name: String|
+                       name: String,
+                       shape: Option<Vec<f64>>|
      -> f64 {
         let url = match href.map(|href| sh.with_doc(|d| d.resolve_url(&href))) {
             Some(None) => return 0.0,
             Some(url) => url,
             None => None,
         };
+        let by = calling(&ctx, &sh);
+        let base = (by.doc_id != sh.doc_id).then(|| by.with_doc(|d| d.base_url()));
         if !sh.activation() {
             let shown = url.as_ref().map_or("about:blank", |u| u.as_str());
             sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{shown}' in a new window because the request was made outside a user gesture."), None);
@@ -4525,31 +4583,42 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         if sh.dismissal.get().is_some() {
             return 0.0;
         }
-        let opened = sh.host.borrow_mut().open_window(url, &name);
+        let opened = sh
+            .host
+            .borrow_mut()
+            .open_window(url, &name, shape.map(popup_shape), base);
         sh.consume_activation();
         opened.map_or(0.0, f64::from)
     });
-    def!("openWindow", |sh, href: String| {
-        let Some(url) = sh.with_doc(|d| d.resolve_url(&href)) else {
-            return false;
-        };
-        if !sh.activation() {
-            sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{url}' in a new window because the request was made outside a user gesture."), None);
-            return false;
+    def!(
+        "openWindow",
+        |sh, href: String, name: String, shape: Option<Vec<f64>>| {
+            let Some(url) = sh.with_doc(|d| d.resolve_url(&href)) else {
+                return false;
+            };
+            if !sh.activation() {
+                sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{url}' in a new window because the request was made outside a user gesture."), None);
+                return false;
+            }
+            if sh.dismissal.get().is_some() {
+                return false;
+            }
+            let initiator = sh.navigation_initiator();
+            if !name.is_empty() || shape.is_some() {
+                sh.host
+                    .borrow_mut()
+                    .next_window(&name, shape.map(popup_shape));
+            }
+            sh.host.borrow_mut().emit(EngineEvent::OpenUrl {
+                url,
+                disposition: Disposition::NewForegroundTab,
+                post: None,
+                initiator,
+            });
+            sh.consume_activation();
+            true
         }
-        if sh.dismissal.get().is_some() {
-            return false;
-        }
-        let initiator = sh.navigation_initiator();
-        sh.host.borrow_mut().emit(EngineEvent::OpenUrl {
-            url,
-            disposition: Disposition::NewForegroundTab,
-            post: None,
-            initiator,
-        });
-        sh.consume_activation();
-        true
-    });
+    );
     def!("pushState", |sh,
                        ctx: Ctx<'js>,
                        json: Option<String>,

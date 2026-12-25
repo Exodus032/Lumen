@@ -32,6 +32,11 @@ pub const TOOLBAR_H: f32 = 40.0;
 /// Total chrome height above the page area (CSS px).
 pub const CHROME_H: f32 = TAB_STRIP_H + TOOLBAR_H;
 
+/// The address row of a page's small window, below its title.
+const SMALL_TOOLBAR_H: f32 = 32.0;
+/// [`CHROME_H`] of a small window.
+pub const SMALL_CHROME_H: f32 = TAB_STRIP_H + SMALL_TOOLBAR_H;
+
 const MAX_TAB_W: f32 = 240.0;
 /// Room for the first letters of the title; more tabs than fit at this width
 /// scroll.
@@ -127,6 +132,9 @@ pub struct ChromeLayout {
     /// Total chrome height (CSS px): strip + toolbar (+ bookmarks bar, +
     /// sharing bar).
     pub height: f32,
+    /// A small window: its title is where the tabs are, and the address
+    /// (`omnibox`) is all there is below.
+    pub small: bool,
 }
 
 /// A line of the bar shown while a page sees the screen.
@@ -139,6 +147,20 @@ pub struct ShareBar {
 
 /// Height of a line of the sharing bar.
 const SHARE_BAR_H: f32 = 36.0;
+
+/// The lines of `n` shares from `top` on.
+fn share_bars(width: f32, top: f32, n: usize) -> Vec<ShareBar> {
+    let line = |i: usize| {
+        let y = top + i as f32 * SHARE_BAR_H;
+        let stop = Rect::new(width - 12.0 - 112.0, y + 4.0, 112.0, 28.0);
+        ShareBar {
+            rect: Rect::new(0.0, y, width, SHARE_BAR_H),
+            stop,
+            switch: Rect::new(stop.x - 8.0 - 168.0, y + 4.0, 168.0, 28.0),
+        }
+    };
+    (0..n).map(line).collect()
+}
 
 /// What besides the window width and tab count shapes the chrome.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -156,6 +178,8 @@ pub struct LayoutOptions {
     pub tab_scroll: f32,
     /// Icons left of the bookmark star (offers to save something).
     pub offers: usize,
+    /// A page's small window.
+    pub small: bool,
 }
 
 /// Width of the toolbar's "Incognito" label.
@@ -170,6 +194,9 @@ pub struct BarItem {
 
 impl ChromeLayout {
     pub fn new(width: f32, tab_count: usize, options: &LayoutOptions) -> ChromeLayout {
+        if options.small {
+            return ChromeLayout::small(width, options);
+        }
         let (bookmarks, height) = match options.bookmarks_bar {
             Some(n) => (bar_slots(width, n), CHROME_H + BOOKMARKS_BAR_H),
             None => (Vec::new(), CHROME_H),
@@ -218,24 +245,42 @@ impl ChromeLayout {
             incognito,
             caption,
             bookmarks,
-            shares: (0..options.shares)
-                .map(|i| {
-                    let y = height + i as f32 * SHARE_BAR_H;
-                    let stop = Rect::new(width - 12.0 - 112.0, y + 4.0, 112.0, 28.0);
-                    ShareBar {
-                        rect: Rect::new(0.0, y, width, SHARE_BAR_H),
-                        stop,
-                        switch: Rect::new(stop.x - 8.0 - 168.0, y + 4.0, 168.0, 28.0),
-                    }
-                })
-                .collect(),
+            shares: share_bars(width, height, options.shares),
             height: height + options.shares as f32 * SHARE_BAR_H,
+            small: false,
+        }
+    }
+
+    fn small(width: f32, options: &LayoutOptions) -> ChromeLayout {
+        let caption = CaptionLayout::new(width, TAB_STRIP_H);
+        let title = (width - caption.reserved_width() - 12.0 - 8.0).max(0.0);
+        // (The icon is in line with the title.)
+        let omnibox = Rect::new(4.0, TAB_STRIP_H + 1.0, (width - 8.0).max(40.0), 30.0);
+        ChromeLayout {
+            width,
+            tabs: Vec::new(),
+            strip: Rect::new(12.0, 0.0, title, TAB_STRIP_H),
+            max_tab_scroll: 0.0,
+            new_tab: Rect::ZERO,
+            back: Rect::ZERO,
+            forward: Rect::ZERO,
+            reload: Rect::ZERO,
+            omnibox,
+            offers: options.offers,
+            menu: Rect::ZERO,
+            downloads: None,
+            incognito: None,
+            caption,
+            bookmarks: Vec::new(),
+            shares: share_bars(width, SMALL_CHROME_H, options.shares),
+            height: SMALL_CHROME_H + options.shares as f32 * SHARE_BAR_H,
+            small: true,
         }
     }
 
     /// Whether the bookmarks bar is shown (its row is part of `height`).
     pub fn has_bookmarks_bar(&self) -> bool {
-        self.height - self.shares.len() as f32 * SHARE_BAR_H > CHROME_H
+        !self.small && self.height - self.shares.len() as f32 * SHARE_BAR_H > CHROME_H
     }
 
     /// The close button of a tab (hidden on narrow inactive tabs).
@@ -251,6 +296,21 @@ impl ChromeLayout {
     pub fn hit(&self, p: Point, active: usize) -> Hit {
         if let Some(button) = self.caption.hit(p) {
             return Hit::Caption(button);
+        }
+        for (i, bar) in self.shares.iter().enumerate() {
+            if bar.stop.contains(p) {
+                return Hit::ShareStop(i);
+            }
+            if bar.switch.contains(p) {
+                return Hit::ShareSwitch(i);
+            }
+        }
+        if self.small {
+            return match p.y {
+                _ if self.site_icon().contains(p) => Hit::Site,
+                y if (0.0..TAB_STRIP_H).contains(&y) => Hit::Drag,
+                _ => Hit::None,
+            };
         }
         for (i, tab) in self.tabs.iter().enumerate() {
             if tab.contains(p) && self.strip.contains(p) {
@@ -280,14 +340,6 @@ impl ChromeLayout {
         }
         if let Some(i) = self.bookmarks.iter().position(|r| r.contains(p)) {
             return Hit::Bookmark(i);
-        }
-        for (i, bar) in self.shares.iter().enumerate() {
-            if bar.stop.contains(p) {
-                return Hit::ShareStop(i);
-            }
-            if bar.switch.contains(p) {
-                return Hit::ShareSwitch(i);
-            }
         }
         if p.y >= 0.0 && p.y < TAB_STRIP_H {
             return Hit::Drag;
@@ -540,12 +592,105 @@ pub fn build_chrome(
         theme.frame_inactive
     };
     let mut list = DisplayList::new(Size::new(layout.width, layout.height), background);
+    if layout.small {
+        draw_small(&mut list, layout, view, text, fonts);
+        draw_shares(&mut list, layout, view, text, fonts);
+        frame::draw_caption(&mut list, &layout.caption, &view.caption, theme);
+        return list;
+    }
     draw_tabs(&mut list, layout, view, text, fonts);
     draw_bookmarks(&mut list, layout, view, text, fonts);
     draw_toolbar(&mut list, layout, view, text, fonts);
     draw_shares(&mut list, layout, view, text, fonts);
     frame::draw_caption(&mut list, &layout.caption, &view.caption, theme);
     list
+}
+
+/// A small window's title and address.
+fn draw_small(
+    list: &mut DisplayList,
+    layout: &ChromeLayout,
+    view: &ChromeView<'_>,
+    text: &dyn TextSystem,
+    fonts: &Fonts,
+) {
+    let theme = view.theme;
+    let title = view.tabs.get(view.active).map_or("", |t| t.title);
+    let shaped = ellipsize(text, title, &fonts.tab, layout.strip.width);
+    if shaped.width <= layout.strip.width {
+        let color = match view.caption.active {
+            true => theme.tab_text,
+            false => theme.tab_text_inactive,
+        };
+        push_shaped(
+            list,
+            &shaped,
+            &fonts.tab,
+            layout.strip.x,
+            layout.strip,
+            color,
+        );
+    }
+    list.push(DisplayItem::Rect {
+        rect: Rect::new(0.0, TAB_STRIP_H, layout.width, SMALL_TOOLBAR_H),
+        color: theme.toolbar,
+        radii: CornerRadii::ZERO,
+    });
+    list.push(DisplayItem::Rect {
+        rect: Rect::new(0.0, SMALL_CHROME_H - 1.0, layout.width, 1.0),
+        color: theme.toolbar_line,
+        radii: CornerRadii::ZERO,
+    });
+    let site = layout.site_icon();
+    if view.hover == Hit::Site {
+        list.push(DisplayItem::Rect {
+            rect: site,
+            color: theme.button_hover,
+            radii: CornerRadii::uniform(12.0),
+        });
+    }
+    push_connection(list, center(site), view.connection, theme.icon);
+    let start = site.max_x() + 4.0;
+    let mut area = Rect::new(
+        start,
+        site.y,
+        (layout.width - start - 12.0).max(1.0),
+        site.height,
+    );
+    list.push(DisplayItem::PushClip {
+        rect: area,
+        radii: CornerRadii::ZERO,
+    });
+    if view.connection == Connection::NotSecure {
+        let w = push_text(
+            list,
+            text,
+            "Not secure",
+            &fonts.small,
+            area.x,
+            area,
+            theme.omnibox_text,
+        );
+        let taken = (w + 12.0).min(area.width - 1.0);
+        area = Rect::new(area.x + taken, area.y, area.width - taken, area.height);
+    }
+    // The end of a long name says whose it is: that stays in sight.
+    let shaped = text.shape(view.url_text, &fonts.tab);
+    let hidden = (shaped.width - area.width).max(0.0);
+    list.push(DisplayItem::PushClip {
+        rect: area,
+        radii: CornerRadii::ZERO,
+    });
+    push_shaped(
+        list,
+        &shaped,
+        &fonts.tab,
+        area.x - hidden,
+        area,
+        theme.omnibox_text,
+    );
+    list.push(DisplayItem::PopClip);
+    list.push(DisplayItem::PopClip);
 }
 
 /// Who sees what, with the button that ends it.
@@ -576,14 +721,16 @@ fn draw_shares(
         let end = if *switch { bar.switch.x } else { bar.stop.x };
         let room = Rect::new(36.0, bar.rect.y, (end - 16.0 - 36.0).max(0.0), SHARE_BAR_H);
         let shaped = ellipsize(text, line, &fonts.omnibox, room.width);
-        push_shaped(
-            list,
-            &shaped,
-            &fonts.omnibox,
-            room.x,
-            room,
-            theme.bookmark_text,
-        );
+        if shaped.width <= room.width {
+            push_shaped(
+                list,
+                &shaped,
+                &fonts.omnibox,
+                room.x,
+                room,
+                theme.bookmark_text,
+            );
+        }
         if *switch {
             if view.hover == Hit::ShareSwitch(i) {
                 list.push(DisplayItem::Rect {
@@ -3229,6 +3376,62 @@ mod tests {
     }
 
     #[test]
+    fn small_windows_have_a_title_and_an_address() {
+        let options = LayoutOptions {
+            small: true,
+            ..LayoutOptions::default()
+        };
+        let l = ChromeLayout::new(300.0, 1, &options);
+        assert_eq!(l.height, SMALL_CHROME_H);
+        let at = |x, y| l.hit(Point::new(x, y), 0);
+        assert_eq!(at(20.0, 10.0), Hit::Drag);
+        assert_eq!(at(20.0, 52.0), Hit::Site);
+        assert_eq!(at(150.0, 52.0), Hit::None, "nobody edits the address");
+        assert!(matches!(at(290.0, 10.0), Hit::Caption(_)));
+        // The end of a long address is what shows.
+        let omnibox = Omnibox::new();
+        let address = format!("{}evil.test", "www.bank.test.".repeat(9));
+        let view = ChromeView {
+            tabs: vec![TabView {
+                title: "Sign in",
+                loading: false,
+                audible: false,
+                capturing: false,
+                sharing: false,
+                icon: Mark::Site,
+            }],
+            active: 0,
+            can_back: false,
+            can_forward: false,
+            loading: false,
+            omnibox: &omnibox,
+            url_text: &address,
+            connection: Connection::NotSecure,
+            hover: Hit::None,
+            theme: &THEME,
+            caption: CaptionState::default(),
+            bookmarks: &[],
+            bookmark_icons: &[],
+            download_progress: None,
+            downloads_open: false,
+            bookmarked: None,
+            shares: Vec::new(),
+        };
+        let list = build_chrome(&l, &view, &FixedWidthText, &Fonts::default());
+        let ends = list.items.iter().filter_map(|i| match i {
+            DisplayItem::Glyphs { glyphs, .. } if glyphs.len() == address.len() => {
+                Some(glyphs.last()?.x)
+            }
+            _ => None,
+        });
+        let ends: Vec<f32> = ends.collect();
+        assert!(
+            matches!(ends[..], [x] if x > 200.0 && x < 300.0),
+            "{ends:?}"
+        );
+    }
+
+    #[test]
     fn chrome_list_is_balanced_and_draws_text() {
         let l = ChromeLayout::new(800.0, 2, &LayoutOptions::default());
         let mut o = Omnibox::new();
@@ -3629,6 +3832,7 @@ mod tests {
             shares: 0,
             tab_scroll: 0.0,
             offers: 0,
+            small: false,
         };
         let l = ChromeLayout::new(1000.0, 2, &options);
         assert_eq!(l.height, CHROME_H + BOOKMARKS_BAR_H);
@@ -3653,6 +3857,7 @@ mod tests {
                 shares: 0,
                 tab_scroll: 0.0,
                 offers: 0,
+                small: false,
             },
         );
         assert_eq!(empty.height, CHROME_H + BOOKMARKS_BAR_H);
@@ -3667,6 +3872,7 @@ mod tests {
                 shares: 0,
                 tab_scroll: 0.0,
                 offers: 0,
+                small: false,
             },
         );
         assert!(!many.bookmarks.is_empty() && many.bookmarks.len() < 50);
@@ -3690,6 +3896,7 @@ mod tests {
                 shares: 0,
                 tab_scroll: 0.0,
                 offers: 0,
+                small: false,
             },
         );
         let o = Omnibox::new();
@@ -3793,6 +4000,7 @@ mod tests {
                         shares: 0,
                         tab_scroll: 0.0,
                         offers: 0,
+                        small: false,
                     },
                 );
                 let mut o = Omnibox::new();

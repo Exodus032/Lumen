@@ -212,7 +212,7 @@ use crate::geom::{Point, Rect, Size};
 use crate::media::VideoSurfaceRef;
 use crate::msg::{
     DialogReply, DialogRequest, EngineEvent, Key, KeyEvent, Modifiers, MouseButton, NamedKey,
-    SessionEntry, TabId,
+    PopupShape, SessionEntry, TabId, WindowPlace,
 };
 use crate::style::{ColorScheme, ComputedStyle, PseudoElement};
 use crate::{EngineServices, Url};
@@ -905,10 +905,33 @@ pub trait ScriptHost {
 
     /// `window.open` of a window that does not exist yet (`url` `None`:
     /// empty): its browsing context, `None` if it may not open. The user's
-    /// gesture is used up.
-    fn open_window(&mut self, url: Option<Url>, name: &str) -> Option<u32> {
-        let _ = (url, name);
+    /// gesture is used up. `base`: the empty document's, if script of another
+    /// document opens it.
+    fn open_window(
+        &mut self,
+        url: Option<Url>,
+        name: &str,
+        shape: Option<PopupShape>,
+        base: Option<Url>,
+    ) -> Option<u32> {
+        let _ = (url, name, shape, base);
         None
+    }
+
+    /// The tab opened next without a link to this document is a window called
+    /// `name`, a small one of this `shape`.
+    fn next_window(&mut self, name: &str, shape: Option<PopupShape>) {
+        let _ = (name, shape);
+    }
+
+    /// Where the browser's window is.
+    fn window_place(&self) -> WindowPlace {
+        WindowPlace::default()
+    }
+
+    /// Move or size this document's small window.
+    fn place_window(&mut self, place: WindowPlace) {
+        let _ = place;
     }
 
     /// Navigate the browsing context `id` for this document (`replace`: its
@@ -967,6 +990,13 @@ pub trait ScriptHost {
     /// (transient activation), unless script has used it up.
     fn activated_at(&self) -> Option<Instant> {
         None
+    }
+
+    /// Whether the user's gesture of `at` has been used up, by any document in
+    /// the tab.
+    fn gesture_used(&self, at: Instant) -> bool {
+        let _ = at;
+        false
     }
 
     /// Script used the user's gesture up (`window.open`).
@@ -1044,9 +1074,9 @@ pub trait ScriptHost {
         let _ = element;
     }
 
-    /// Script set `src` of the connected `<img>` `element` to the value it
+    /// Script set `src` of the connected image or frame `element` to the value it
     /// has, which loads it again (the change log has no change to show).
-    fn image_source_repeated(&mut self, element: NodeId) {
+    fn source_repeated(&mut self, element: NodeId) {
         let _ = element;
     }
 

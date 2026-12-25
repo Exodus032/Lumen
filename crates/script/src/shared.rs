@@ -1503,9 +1503,16 @@ impl Shared {
 
     /// Transient activation: the user acted a moment ago.
     pub fn activation(&self) -> bool {
-        self.activated_at
-            .get()
-            .is_some_and(|at| at.elapsed() < ACTIVATION_TIME)
+        let own = self.activated_at.get();
+        let Ok(host) = self.host.try_borrow() else {
+            return own.is_some_and(|at| at.elapsed() < ACTIVATION_TIME);
+        };
+        // (One in a document of this origin around this one counts here, too.)
+        let last = own.max(host.activated_at());
+        if last.is_some() {
+            self.sticky_activation.set(true);
+        }
+        last.is_some_and(|at| at.elapsed() < ACTIVATION_TIME && !host.gesture_used(at))
     }
 
     /// One gesture opens one window.

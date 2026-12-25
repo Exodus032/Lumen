@@ -117,6 +117,58 @@ impl PartialEq for OpenedWindow {
     }
 }
 
+/// A small window as `window.open()` asks for it: the page's size and the
+/// window's corner, CSS px. What is not said is the browser's to choose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PopupShape {
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+}
+
+impl PopupShape {
+    /// Pages get no smaller one.
+    pub const MIN: i32 = 100;
+
+    /// The page's size in a window opened from one with a page of `size`.
+    pub fn page(&self, size: Size) -> Size {
+        let or = |asked: Option<i32>, own: f32| asked.map_or(own, |v| v.max(Self::MIN) as f32);
+        Size::new(or(self.width, size.width), or(self.height, size.height))
+    }
+}
+
+/// Where a browser window is, device px. All zero: not known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowPlace {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    /// The height of the browser's own part, above the page.
+    pub top: i32,
+    /// A small window ([`PopupShape`]), which its page may move.
+    pub popup: bool,
+}
+
+/// What a discarded tab's window is to the others it is connected with. The
+/// tab's next engine takes it ([`TabSpawner::wake`]); dropped, the window has
+/// closed.
+#[derive(Clone)]
+pub struct SleepingWindow(pub Arc<dyn std::any::Any + Send + Sync>);
+
+impl std::fmt::Debug for SleepingWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SleepingWindow")
+    }
+}
+
+impl PartialEq for SleepingWindow {
+    fn eq(&self, other: &SleepingWindow) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// How to load in [`EngineCommand::Navigate`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LoadKind {
@@ -628,6 +680,8 @@ pub enum EngineCommand {
     },
     /// The frame shows this again.
     Revisit(Box<FramePoint>),
+    /// The window's place changed.
+    SetWindowPlace(WindowPlace),
     /// Load `url`, replacing the current document. Same-document
     /// navigations (see [`LoadKind`]) must not refetch: commit + `ScrollTo`.
     /// `post`: send a POST with this body (form submission, or a
@@ -1035,6 +1089,16 @@ pub enum EngineEvent {
     /// The tab opened by the event after this one starts with this
     /// `sessionStorage`, a copy of the opener's.
     CopiedSession(SessionStorage),
+    /// The tab the page opens next is a window called `name`, a small one of
+    /// this `shape` (sent right before `OpenUrl` or `OpenSandboxed`).
+    NextWindow {
+        name: String,
+        shape: Option<PopupShape>,
+    },
+    /// Script moves or sizes its small window.
+    PlaceWindow(WindowPlace),
+    /// The discarded engine's window is known to others.
+    Asleep(SleepingWindow),
     /// Hovered link target (for the status bubble); `None` when leaving a link.
     LinkHovered(Option<Url>),
     CursorChanged(Cursor),
@@ -1074,6 +1138,8 @@ pub enum EngineEvent {
     /// to `url` (`None`: its empty document stays).
     OpenPopup {
         window: OpenedWindow,
+        /// In a small window, not a tab.
+        shape: Option<PopupShape>,
         url: Option<Url>,
         post: Option<Arc<PostData>>,
         initiator: Initiator,
@@ -1326,4 +1392,15 @@ pub trait TabSpawner: Send + Sync {
     /// viewport until `Resize`) and return its command channel. Dropping the
     /// sender also ends the engine (like `Shutdown`, without `Exited`).
     fn spawn(&self, tab: TabId, sink: Arc<dyn EventSink>) -> Sender<EngineCommand>;
+
+    /// [`Self::spawn`] for the tab whose last engine left `window`.
+    fn wake(
+        &self,
+        window: &SleepingWindow,
+        tab: TabId,
+        sink: Arc<dyn EventSink>,
+    ) -> Sender<EngineCommand> {
+        let _ = window;
+        self.spawn(tab, sink)
+    }
 }

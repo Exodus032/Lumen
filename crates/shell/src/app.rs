@@ -76,6 +76,8 @@ mod app_picker;
 mod app_settings;
 #[path = "app_share.rs"]
 mod app_share;
+#[path = "app_small.rs"]
+mod app_small;
 #[path = "app_suggest.rs"]
 mod app_suggest;
 #[path = "app_windows.rs"]
@@ -442,6 +444,8 @@ struct App {
     autofill_stores: Arc<crate::autofill::Stores>,
     /// F11 borderless fullscreen.
     fullscreen: bool,
+    /// A page's small window (`app_small`).
+    small: bool,
     /// This session's downloads (every window's).
     downloads: Rc<RefCell<Downloads>>,
     /// The downloads bubble is open.
@@ -519,6 +523,7 @@ impl App {
         };
         profile.pages.set_theme(theme.clone());
         let (w, h) = options.size.unwrap_or(DEFAULT_SIZE);
+        let small = matches!(init, WindowInit::Small(_));
         // Until the window exists: the chrome as laid out at this width
         // (bookmarks bar included), page zoom applied.
         let chrome_h = ChromeLayout::new(
@@ -531,6 +536,7 @@ impl App {
                 shares: common.shares.borrow().count(),
                 tab_scroll: 0.0,
                 offers: 0,
+                small,
             },
         )
         .height;
@@ -546,6 +552,9 @@ impl App {
         );
         if !options.headless && !automation_enabled() {
             tabs.set_launcher(crate::sys::launch);
+        }
+        if small {
+            tabs.set_small();
         }
         let pages = Arc::clone(&profile.pages);
         let incognito = profile.incognito;
@@ -630,6 +639,7 @@ impl App {
             suggest: app_suggest::SuggestUi::default(),
             autofill_stores: profile.autofill,
             fullscreen: false,
+            small,
             downloads: Rc::clone(&common.downloads),
             downloads_open: false,
             downloads_close_at: None,
@@ -1273,6 +1283,7 @@ impl App {
         self.viewport_sent_at = Some(now);
         self.tabs
             .set_viewport(self.page_viewport(), self.page_scale());
+        self.tabs.set_place(self.window_place());
     }
 
     /// When a throttled viewport request becomes due.
@@ -1490,6 +1501,7 @@ impl App {
             tab_scroll: self.tab_scroll,
             offers: usize::from(self.shown_bubble().is_some())
                 + usize::from(self.shown_address().is_some()),
+            small: self.small,
         };
         ChromeLayout::new(
             (w as f64 / self.scale) as f32,
@@ -1518,7 +1530,10 @@ impl App {
     fn url_text(&self) -> String {
         self.tabs
             .active()
-            .map(|t| omnibox::display_text(t.url()))
+            .map(|t| match self.small {
+                true => app_small::address(t.url()),
+                false => omnibox::display_text(t.url()),
+            })
             .unwrap_or_default()
     }
 
@@ -1537,6 +1552,9 @@ impl App {
     }
 
     fn focus_omnibox(&mut self) {
+        if self.small {
+            return;
+        }
         self.find_focus = false;
         let text = self.url_text();
         self.omnibox.focus(&text);
@@ -1878,6 +1896,7 @@ impl App {
         self.apply_theme();
         self.tabs
             .set_viewport(self.page_viewport(), self.page_scale());
+        self.tabs.set_place(self.window_place());
 
         let now = Instant::now();
         match self.init.take() {
@@ -1901,7 +1920,7 @@ impl App {
                     }
                 }
             }
-            Some(WindowInit::Adopt(tab)) => {
+            Some(WindowInit::Adopt(tab) | WindowInit::Small(tab)) => {
                 self.tabs.adopt_tab(*tab, now);
             }
             Some(WindowInit::Link {
@@ -3680,6 +3699,9 @@ impl App {
 
     fn run_action(&mut self, action: Action) {
         self.close_context_menu();
+        if self.too_small_for(&action) {
+            return;
+        }
         match action {
             Action::NewTab => self.new_tab(),
             Action::CloseTab => self.close_tab(self.tabs.active_index()),
@@ -4650,6 +4672,9 @@ impl App {
                 return;
             }
         }
+        if self.page_places(tab, epoch, &event) {
+            return;
+        }
         let memory_view = self.settings_engine_event(&event);
         if let EngineEvent::OpenUrl { url, post, .. } = &event
             && (self.list_request(tab, epoch, url, post.is_some())
@@ -4844,6 +4869,7 @@ impl App {
                 self.viewport_dirty = true;
                 self.request_redraw();
             }
+            WindowEvent::Moved(_) => self.viewport_dirty = true,
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => self.set_scale(scale_factor),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::CursorMoved { position, .. } if self.pointer_lock.is_some() => {
@@ -5092,6 +5118,9 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::NavigationState { .. }
         | EngineEvent::Guarded(_)
         | EngineEvent::CopiedSession(_)
+        | EngineEvent::NextWindow { .. }
+        | EngineEvent::PlaceWindow(_)
+        | EngineEvent::Asleep(_)
         | EngineEvent::EvalResult(_) => Redraw::None,
         // The tab-strip speaker: chrome changes only when the state flips,
         // which `TabManager` reports via `handled`.
