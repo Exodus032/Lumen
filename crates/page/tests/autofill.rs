@@ -737,6 +737,17 @@ fn address_page() -> Document {
             .close()
             .open("input", &[("id", "card"), ("name", "cc-number")])
             .close()
+            .open("input", &[("id", "code"), ("name", "card_cvc")])
+            .close()
+            .open(
+                "input",
+                &[
+                    ("id", "until"),
+                    ("autocomplete", "billing cc-exp"),
+                    ("name", "until"),
+                ],
+            )
+            .close()
             .open("select", &[("id", "k"), ("name", "country")])
             .open("option", &[("value", "")])
             .text("Choose")
@@ -842,13 +853,17 @@ fn a_saved_address_previews_unseen_and_fills_the_form() {
 #[test]
 fn a_submitted_address_is_reported_without_card_fields() {
     let doc = address_page();
-    let ids = ["n", "e", "c", "card"].map(|i| id(&doc, i));
+    let ids = ["n", "e", "c", "card", "code", "until"].map(|i| id(&doc, i));
     let go = id(&doc, "go");
     let (h, _, _) = with_js(doc);
-    for (el, text) in ids
-        .into_iter()
-        .zip(["Ada", "a@b.org", "London", "4111111111111111"])
-    {
+    for (el, text) in ids.into_iter().zip([
+        "Ada",
+        "a@b.org",
+        "London",
+        "4111111111111111",
+        "737",
+        "03/30",
+    ]) {
         click(&h, point_of(&h, el));
         type_text(&h, text);
     }
@@ -870,5 +885,7 @@ fn a_submitted_address_is_reported_without_card_fields() {
             (AddressField::City, "London"),
         ]
     );
+    let names: Vec<_> = form.entries.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["fullname", "mail", "c"], "nothing of the card");
     h.shutdown();
 }

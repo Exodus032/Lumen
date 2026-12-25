@@ -3,15 +3,22 @@
 //! keyboard state. Drawing lives in `chrome::build_context_menu`; the app
 //! routes input here and runs the chosen [`MenuAction`].
 
-use lumen_common::msg::ContextMenuRequest;
+use lumen_common::msg::{ContextMenuRequest, TabId};
 use lumen_common::net::Initiator;
+use lumen_common::permissions::{PermissionName, Setting};
 use lumen_common::security::Sandbox;
 use lumen_common::{Point, Rect, Size, Url};
+
+use crate::keys::Action;
 
 /// Vertical padding inside the menu's border.
 pub const MENU_PAD_Y: f32 = 4.0;
 /// Height of one item row.
 pub const ITEM_H: f32 = 32.0;
+/// The least height of a row, in windows too low for the whole menu.
+const ITEM_MIN_H: f32 = 20.0;
+/// Height of a line that is no item.
+pub const NOTE_H: f32 = 24.0;
 /// Space above and below a separator line.
 pub const SEPARATOR_GAP: f32 = 4.0;
 /// A separator row: gap, 1 px line, gap.
@@ -51,6 +58,45 @@ pub enum MenuAction {
     ViewSource,
     /// Print the page (Ctrl+P).
     Print,
+    /// Open in a window of its own, for the document it is in.
+    OpenInWindow {
+        url: Url,
+        initiator: Box<Initiator>,
+        sandbox: Sandbox,
+        incognito: bool,
+    },
+    /// Ask where to, then save what is at the address.
+    SaveAs {
+        url: Url,
+        initiator: Box<Initiator>,
+    },
+    /// A browser command (the browser's own menus).
+    Run(Action),
+    OpenSettings,
+    /// The settings' "Site settings" section.
+    SiteSettings,
+    Tab(TabId, TabAction),
+    /// Ctrl+`char` in the omnibox.
+    Omnibox(char),
+    /// Allow or block for a site, as its page is.
+    Permission {
+        origin: String,
+        name: PermissionName,
+        setting: Setting,
+    },
+    ResetPermissions(String),
+}
+
+/// What the menu of a tab does with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabAction {
+    /// Open a new tab right of it.
+    NewRight,
+    Reload,
+    Duplicate,
+    Close,
+    CloseOthers,
+    CloseRight,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,10 +108,19 @@ pub enum MenuEntry {
         action: MenuAction,
     },
     Separator,
+    /// A line that only says something; `strong`: the menu's heading.
+    Note {
+        text: String,
+        strong: bool,
+    },
 }
 
 impl MenuEntry {
-    fn item(label: impl Into<String>, shortcut: Option<&'static str>, action: MenuAction) -> Self {
+    pub fn item(
+        label: impl Into<String>,
+        shortcut: Option<&'static str>,
+        action: MenuAction,
+    ) -> Self {
         MenuEntry::Item {
             label: label.into(),
             shortcut,
@@ -74,7 +129,7 @@ impl MenuEntry {
         }
     }
 
-    fn enabled(mut self, on: bool) -> Self {
+    pub fn enabled(mut self, on: bool) -> Self {
         if let MenuEntry::Item { enabled, .. } = &mut self {
             *enabled = on;
         }
@@ -84,6 +139,7 @@ impl MenuEntry {
     pub fn label(&self) -> Option<&str> {
         match self {
             MenuEntry::Item { label, .. } => Some(label),
+            MenuEntry::Note { text, .. } => Some(text),
             MenuEntry::Separator => None,
         }
     }
@@ -92,16 +148,18 @@ impl MenuEntry {
         matches!(self, MenuEntry::Item { enabled: true, .. })
     }
 
-    fn height(&self) -> f32 {
+    /// Its height among items of height `item`.
+    fn height(&self, item: f32) -> f32 {
         match self {
-            MenuEntry::Item { .. } => ITEM_H,
+            MenuEntry::Item { .. } => item,
+            MenuEntry::Note { .. } => NOTE_H,
             MenuEntry::Separator => SEPARATOR_H,
         }
     }
 }
 
-/// The menu for `req`, in Chrome's order: editable field, else link, else
-/// image, else selection, else the page. `view_source`: the page's source
+/// The menu for `req`, in Chrome's order: editable field, else link and
+/// image with the selection, else selection, else the page. `view_source`: the page's source
 /// can be shown (not for internal pages). `search_name` is the search
 /// engine's display name (`None`: "the web").
 pub fn build_items(
@@ -138,26 +196,54 @@ pub fn build_items(
         ));
         return items;
     }
-    let target = match (&req.link, &req.image) {
-        (Some(link), _) => Some(("Open link in new tab", "Copy link address", link)),
-        (None, Some(image)) => Some(("Open image in new tab", "Copy image address", image)),
-        (None, None) => None,
-    };
-    if let Some((open, copy, url)) = target {
+    for (url, what) in [(&req.link, "link"), (&req.image, "image")] {
+        let Some(url) = url else { continue };
+        if !items.is_empty() {
+            items.push(MenuEntry::Separator);
+        }
+        let initiator = || Box::new(req.initiator.clone());
         items.push(MenuEntry::item(
-            open,
+            format!("Open {what} in new tab"),
             None,
             MenuAction::OpenInNewTab {
                 url: url.clone(),
-                initiator: Box::new(req.initiator.clone()),
+                initiator: initiator(),
                 sandbox: req.sandbox,
             },
         ));
+        let web = matches!(url.scheme(), "http" | "https");
+        if web && what == "link" {
+            for (label, incognito) in [
+                ("Open link in new window", false),
+                ("Open link in Incognito window", true),
+            ] {
+                let action = MenuAction::OpenInWindow {
+                    url: url.clone(),
+                    initiator: initiator(),
+                    sandbox: req.sandbox,
+                    incognito,
+                };
+                items.push(MenuEntry::item(label, None, action));
+            }
+        }
+        if web || url.scheme() == "data" {
+            let action = MenuAction::SaveAs {
+                url: url.clone(),
+                initiator: initiator(),
+            };
+            items.push(MenuEntry::item(
+                format!("Save {what} as\u{2026}"),
+                None,
+                action,
+            ));
+        }
         items.push(MenuEntry::item(
-            copy,
+            format!("Copy {what} address"),
             None,
             MenuAction::CopyAddress(url.clone()),
         ));
+    }
+    if !items.is_empty() {
         if let Some(s) = selection {
             items.push(MenuEntry::Separator);
             selection_items(&mut items, s);
@@ -178,6 +264,14 @@ pub fn build_items(
         MenuAction::Reload,
     ));
     items.push(MenuEntry::Separator);
+    items.push(
+        MenuEntry::item(
+            "Save as\u{2026}",
+            Some("Ctrl+S"),
+            MenuAction::Run(Action::SavePage),
+        )
+        .enabled(view_source),
+    );
     items.push(MenuEntry::item(
         "Print\u{2026}",
         Some("Ctrl+P"),
@@ -262,21 +356,32 @@ impl ContextMenu {
         self.highlighted
     }
 
-    pub fn size(&self) -> Size {
-        let h: f32 = self.entries.iter().map(MenuEntry::height).sum();
-        Size::new(self.width, h + 2.0 * MENU_PAD_Y)
+    /// The height of everything but the items, and how many items there are.
+    fn fixed(&self) -> (f32, f32) {
+        let items = self.entries.iter();
+        let items = items
+            .filter(|e| matches!(e, MenuEntry::Item { .. }))
+            .count();
+        let rest: f32 = self.entries.iter().map(|e| e.height(0.0)).sum();
+        (rest + 2.0 * MENU_PAD_Y, items as f32)
     }
 
-    /// The menu's rect inside `window`.
+    /// The menu's rect inside `window`; its rows move together when they do
+    /// not fit in otherwise.
     pub fn rect(&self, window: Rect) -> Rect {
-        place(self.at, self.size(), window)
+        let (rest, items) = self.fixed();
+        let item = ((window.height - rest) / items.max(1.0)).clamp(ITEM_MIN_H, ITEM_H);
+        let size = Size::new(self.width, rest + items * item);
+        place(self.at, size, window)
     }
 
     /// Each entry's row inside `rect` (full menu width).
     pub fn rows(&self, rect: Rect) -> impl Iterator<Item = (&MenuEntry, Rect)> {
         let mut y = rect.y + MENU_PAD_Y;
+        let (rest, items) = self.fixed();
+        let item = (rect.height - rest) / items.max(1.0);
         self.entries.iter().map(move |e| {
-            let h = e.height();
+            let h = e.height(item);
             let row = Rect::new(rect.x, y, rect.width, h);
             y += h;
             (e, row)
@@ -369,16 +474,17 @@ mod tests {
         let items = build_items(&req(), false, true, true, Some("Google"));
         assert_eq!(
             summary(items.clone()),
-            "Back|Forward|Reload|-|Print\u{2026}|Select all|View page source"
+            "Back|Forward|Reload|-|Save as\u{2026}|Print\u{2026}|Select all|View page source"
         );
         assert!(!items[0].is_enabled());
         assert!(items[1].is_enabled());
         assert_eq!(
-            ContextMenu::new(items, Point::ZERO, MIN_W).action(6),
+            ContextMenu::new(items, Point::ZERO, MIN_W).action(7),
             Some(MenuAction::ViewSource)
         );
         let internal = build_items(&req(), false, false, false, None);
-        assert!(!internal[6].is_enabled(), "no source for internal pages");
+        assert!(!internal[7].is_enabled(), "no source for internal pages");
+        assert!(!internal[4].is_enabled(), "nor a file");
     }
 
     #[test]
@@ -396,25 +502,44 @@ mod tests {
     }
 
     #[test]
-    fn link_beats_image_and_appends_selection_items() {
+    fn a_linked_image_has_both_menus_and_a_selection_its_own() {
         let mut r = req();
         r.link = Some(url("https://a.test/l"));
-        r.image = Some(url("https://a.test/i.png"));
+        r.image = Some(url("data:image/png;base64,AA=="));
         let items = build_items(&r, true, true, true, Some("Google"));
         assert_eq!(
             summary(items.clone()),
-            "Open link in new tab|Copy link address"
+            "Open link in new tab|Open link in new window|Open link in Incognito window|\
+             Save link as\u{2026}|Copy link address|-|\
+             Open image in new tab|Save image as\u{2026}|Copy image address"
         );
         assert_eq!(
-            ContextMenu::new(items, Point::ZERO, MIN_W).action(1),
+            ContextMenu::new(items, Point::ZERO, MIN_W).action(4),
             Some(MenuAction::CopyAddress(url("https://a.test/l")))
         );
-        r.link = None;
+        r.link = Some(url("mailto:a@b.test"));
+        r.image = None;
         r.selection = Some("hi".into());
         assert_eq!(
             summary(build_items(&r, true, true, true, Some("Google"))),
-            "Open image in new tab|Copy image address|-|Copy|Search Google for \u{201c}hi\u{201d}"
+            "Open link in new tab|Copy link address|-|Copy|Search Google for \u{201c}hi\u{201d}"
         );
+    }
+
+    #[test]
+    fn a_low_window_moves_the_rows_together() {
+        let rows = (0..12).map(|i| MenuEntry::item(format!("{i}"), None, MenuAction::Reload));
+        let mut entries: Vec<_> = rows.collect();
+        entries.insert(3, MenuEntry::Separator);
+        let m = ContextMenu::new(entries, Point::new(700.0, 40.0), MIN_W);
+        let high = m.rect(Rect::new(0.0, 0.0, 800.0, 600.0));
+        assert_eq!(high.height, 12.0 * ITEM_H + SEPARATOR_H + 2.0 * MENU_PAD_Y);
+        let low = m.rect(Rect::new(0.0, 0.0, 800.0, 320.0));
+        assert!(low.y >= 0.0 && low.max_y() <= 320.0);
+        let last = m.rows(low).last().unwrap().1;
+        assert!((last.max_y() + MENU_PAD_Y - low.max_y()).abs() < 0.01);
+        let middle = Point::new(last.x + 5.0, last.y + last.height / 2.0);
+        assert_eq!(m.item_at(low, middle), Some(12));
     }
 
     #[test]
@@ -436,7 +561,7 @@ mod tests {
         r.selection = Some("  \n ".into());
         assert_eq!(
             summary(build_items(&r, false, false, true, None)),
-            "Back|Forward|Reload|-|Print\u{2026}|Select all|View page source"
+            "Back|Forward|Reload|-|Save as\u{2026}|Print\u{2026}|Select all|View page source"
         );
     }
 
@@ -480,13 +605,13 @@ mod tests {
         assert!(m.step(true));
         assert_eq!(m.highlighted(), Some(2)); // Reload
         assert!(m.step(true));
-        assert_eq!(m.highlighted(), Some(4)); // Print…
+        assert_eq!(m.highlighted(), Some(5)); // Print…
         assert!(m.step(true));
-        assert_eq!(m.highlighted(), Some(5)); // Select all
+        assert_eq!(m.highlighted(), Some(6)); // Select all
         assert!(m.step(true));
         assert_eq!(m.highlighted(), Some(2)); // wraps past disabled rows
         assert!(m.step(false));
-        assert_eq!(m.highlighted(), Some(5));
+        assert_eq!(m.highlighted(), Some(6));
         let rect = m.rect(Rect::new(0.0, 0.0, 800.0, 600.0));
         assert_eq!(m.item_at(rect, Point::new(5.0, MENU_PAD_Y + 1.0)), None);
         assert_eq!(

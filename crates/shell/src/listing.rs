@@ -1,4 +1,5 @@
-//! `about:history` and `about:downloads` (rendered by `internal::Pages`):
+//! `about:history`, `about:bookmarks` and `about:downloads` (rendered by
+//! `internal::Pages`):
 //! day grouping and labels, history search and its cap, the pages' HTML and
 //! their action URLs (`about:history?remove=…`, `?clear=all`,
 //! `about:downloads?show=…`, `?clear=all`), which the shell applies only
@@ -8,6 +9,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use lumen_common::Url;
+use lumen_import::Bookmark;
 
 use crate::history::HistoryEntry;
 use crate::internal::{esc, pct_encode};
@@ -27,15 +29,25 @@ pub enum ListAction {
     RemoveHistory { url: String, q: String },
     /// "Clear browsing data": all history.
     ClearHistory,
+    /// Forget a bookmark; the page re-renders with search `q`.
+    RemoveBookmark { url: String, q: String },
+    /// Give the bookmark of `url` another name and address.
+    EditBookmark {
+        url: String,
+        title: String,
+        to: String,
+        q: String,
+    },
     /// "Show in folder" for download `id`.
     ShowDownload(u64),
     /// "Clear all": forget the finished downloads (the files stay).
     ClearDownloads,
 }
 
-/// `about:history` or `about:downloads` (with or without a query).
+/// `about:history`, `about:bookmarks` or `about:downloads` (with or without
+/// a query).
 pub fn is_list_page(url: &Url) -> bool {
-    url.scheme() == "about" && matches!(url.path(), "history" | "downloads")
+    url.scheme() == "about" && matches!(url.path(), "history" | "bookmarks" | "downloads")
 }
 
 /// The action `url` asks for; `None` for anything else (a plain or search
@@ -60,6 +72,18 @@ pub fn parse_action(url: &Url) -> Option<ListAction> {
                 q: get("q").unwrap_or_default(),
             })
         }
+        "bookmarks" => {
+            let q = get("q").unwrap_or_default();
+            if let Some(url) = get("remove").filter(|u| !u.is_empty()) {
+                return Some(ListAction::RemoveBookmark { url, q });
+            }
+            Some(ListAction::EditBookmark {
+                url: get("edit").filter(|u| !u.is_empty())?,
+                title: get("title").unwrap_or_default(),
+                to: get("to").unwrap_or_default(),
+                q,
+            })
+        }
         "downloads" => {
             if get("clear").as_deref() == Some("all") {
                 return Some(ListAction::ClearDownloads);
@@ -72,12 +96,96 @@ pub fn parse_action(url: &Url) -> Option<ListAction> {
 
 /// The URL that re-renders the history page after an action (search kept).
 pub fn history_url(q: &str) -> Url {
+    search_page(HISTORY_URL, q)
+}
+
+/// The URL that re-renders the bookmarks page after an action.
+pub fn bookmarks_url(q: &str) -> Url {
+    search_page(crate::internal::BOOKMARKS_URL, q)
+}
+
+fn search_page(page: &str, q: &str) -> Url {
     let s = if q.is_empty() {
-        HISTORY_URL.to_owned()
+        page.to_owned()
     } else {
-        format!("{HISTORY_URL}?q={}", pct_encode(q))
+        format!("{page}?q={}", pct_encode(q))
     };
     Url::parse(&s).expect("about: URL")
+}
+
+/// The body of `about:bookmarks?q=…`: by folder, each with a form to change
+/// it and a link to remove it.
+pub fn bookmarks_body(items: &[Bookmark], q: &str) -> String {
+    let page = crate::internal::BOOKMARKS_URL;
+    let mut html = String::from("<h1>Bookmarks</h1>");
+    if items.is_empty() {
+        html.push_str(
+            "<p class=\"muted\">Pages you bookmark with the star in the address bar show up \
+             here</p><p><a href=\"about:settings#import\">Import bookmarks</a></p>",
+        );
+        return html;
+    }
+    let _ = write!(
+        html,
+        "<form action=\"{page}\" method=\"get\" class=\"row\">\
+         <input class=\"wide\" name=\"q\" value=\"{}\" placeholder=\"Search bookmarks\"> \
+         <button>Search</button></form>",
+        esc(q)
+    );
+    let wanted = q.trim().to_lowercase();
+    let found = |b: &&Bookmark| {
+        wanted.is_empty()
+            || b.title.to_lowercase().contains(&wanted)
+            || b.url.to_lowercase().contains(&wanted)
+    };
+    let mut folder: Option<&[String]> = None;
+    for b in items.iter().filter(found) {
+        if folder != Some(b.folder.as_slice()) {
+            if folder.is_some() {
+                html.push_str("</section>");
+            }
+            folder = Some(b.folder.as_slice());
+            let name = if b.folder.is_empty() {
+                "Other bookmarks".to_owned()
+            } else {
+                b.folder.join(" / ")
+            };
+            let _ = write!(html, "<section><h2>{}</h2>", esc(&name));
+        }
+        let title = if b.title.trim().is_empty() {
+            &b.url
+        } else {
+            &b.title
+        };
+        let host = Url::parse(&b.url).ok();
+        let host = host.as_ref().and_then(Url::host_str).unwrap_or_default();
+        let _ = write!(
+            html,
+            "<details class=\"mark\"><summary><a href=\"{0}\">{1}</a> \
+             <span class=\"muted small\">{2}</span><span class=\"kind muted small\">Edit</span></summary>\
+             <form action=\"{page}\" method=\"get\" class=\"about\">\
+             <input type=\"hidden\" name=\"edit\" value=\"{0}\">\
+             <input type=\"hidden\" name=\"q\" value=\"{3}\">\
+             <p class=\"row\"><label><span class=\"field\">Name</span>\
+             <input type=\"text\" name=\"title\" value=\"{1}\"></label></p>\
+             <p class=\"row\"><label><span class=\"field\">Address</span>\
+             <input type=\"text\" name=\"to\" value=\"{0}\"></label></p>\
+             <p class=\"row\"><button type=\"submit\">Save</button> \
+             <a href=\"{page}?remove={4}&amp;q={5}\">Remove</a></p></form></details>",
+            esc(&b.url),
+            esc(title),
+            esc(host),
+            esc(q),
+            pct_encode(&b.url),
+            pct_encode(q),
+        );
+    }
+    html.push_str(if folder.is_some() {
+        "</section>"
+    } else {
+        "<p class=\"muted\">No matching bookmarks</p>"
+    });
+    html
 }
 
 /// The history entries matching `q` (case-insensitive, in title or URL),
@@ -365,8 +473,40 @@ mod tests {
             Some(ListAction::ClearDownloads)
         );
         assert_eq!(parse_action(&u("https://a.test/history?clear=all")), None);
+        assert_eq!(
+            parse_action(&u(
+                "about:bookmarks?edit=https%3A%2F%2Fa.test%2F&title=A&to=b.test"
+            )),
+            Some(ListAction::EditBookmark {
+                url: "https://a.test/".into(),
+                title: "A".into(),
+                to: "b.test".into(),
+                q: String::new()
+            })
+        );
+        assert_eq!(parse_action(&u("about:bookmarks?q=x")), None);
         assert_eq!(history_url("").as_str(), "about:history");
         assert_eq!(history_url("a b").as_str(), "about:history?q=a%20b");
+        let mark = |title: &str, url: &str| Bookmark {
+            folder: vec!["Bar".into()],
+            title: title.into(),
+            url: url.into(),
+        };
+        let items = [
+            mark("A \"<b>\"", "https://a.test/?x=1&y=2"),
+            mark("Other", "https://b.test/"),
+        ];
+        let html = bookmarks_body(&items, "a.test");
+        assert!(!html.contains("b.test") && !html.contains("<b>"));
+        let link = html.split("href=\"about:bookmarks?remove=").nth(1).unwrap();
+        let link = link.split('"').next().unwrap().replace("&amp;", "&");
+        assert_eq!(
+            parse_action(&u(&format!("about:bookmarks?remove={link}"))),
+            Some(ListAction::RemoveBookmark {
+                url: "https://a.test/?x=1&y=2".into(),
+                q: "a.test".into()
+            })
+        );
         // The remove link round-trips through the parser.
         let html = history_body(
             &{

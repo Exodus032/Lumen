@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use lumen_common::address::Address;
 use lumen_common::msg::TabMemory;
 use lumen_common::net::{
     Client, Destination, EventSourceConn, EventSourceRequest, FetchStream, Fetcher, Initiator,
@@ -119,6 +120,23 @@ impl Bookmarks {
         };
         self.save();
         bookmarked
+    }
+
+    /// Forget the bookmarks of `url`.
+    pub fn remove(&mut self, url: &str) {
+        self.items.retain(|b| b.url != url);
+        self.save();
+    }
+
+    /// The bookmarks of `url` are called `title` (nothing: the address) and
+    /// lead `to`.
+    pub fn edit(&mut self, url: &str, title: &str, to: &str) {
+        for b in self.items.iter_mut().filter(|b| b.url == url) {
+            let title = title.trim();
+            b.title = if title.is_empty() { to } else { title }.to_owned();
+            b.url = to.to_owned();
+        }
+        self.save();
     }
 
     /// Add imported bookmarks, skipping URLs already stored. Returns how many
@@ -342,6 +360,14 @@ impl Pages {
         self.bookmarks().toggle(url, title)
     }
 
+    pub fn remove_bookmark(&self, url: &str) {
+        self.bookmarks().remove(url);
+    }
+
+    pub fn edit_bookmark(&self, url: &str, title: &str, to: &str) {
+        self.bookmarks().edit(url, title, to);
+    }
+
     /// The settings the pages show (called at startup and after changes);
     /// a different value starts a new revision.
     pub fn set_settings(&self, settings: Settings) {
@@ -496,15 +522,12 @@ impl Fetcher for Pages {
                     return Ok(page_html(&request.url, "Settings", &body, &theme));
                 }
                 "bookmarks" => {
-                    return Ok(self.page(&request.url, "Bookmarks", &self.bookmarks_body()));
+                    let q = query_value(&request.url, "q");
+                    let body = listing::bookmarks_body(self.bookmarks().items(), &q);
+                    return Ok(self.page(&request.url, "Bookmarks", &body));
                 }
                 "history" => {
-                    let q = request
-                        .url
-                        .query_pairs()
-                        .find(|(k, _)| k == "q")
-                        .map(|(_, v)| v.into_owned())
-                        .unwrap_or_default();
+                    let q = query_value(&request.url, "q");
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_secs());
@@ -519,6 +542,10 @@ impl Fetcher for Pages {
                 "downloads" => {
                     let body = listing::downloads_body(&lock(&self.downloads));
                     return Ok(self.page(&request.url, "Downloads", &body));
+                }
+                "credits" => {
+                    let (title, body) = crate::credits::page(request.url.query());
+                    return Ok(self.page(&request.url, &esc(&title), &body));
                 }
                 "newtab" => {
                     let theme = self
@@ -647,8 +674,8 @@ impl Pages {
         startup_section(&mut html, &s, rev);
         search_section(&mut html, &s, rev);
         privacy_section(&mut html, &s, rev);
-        self.passwords_section(&mut html);
-        self.addresses_section(&mut html);
+        self.passwords_section(&mut html, &s, rev);
+        self.addresses_section(&mut html, &s, rev);
         self.sites_section(&mut html);
         self.javascript_section(&mut html, &s, rev);
         performance_section(&mut html, &s, rev);
@@ -710,12 +737,21 @@ impl Pages {
     /// "Remove" link each, and the sites never offered saving; actions go
     /// through the settings bridge (`action=password-remove`,
     /// `action=never-remove`).
-    fn passwords_section(&self, html: &mut String) {
+    fn passwords_section(&self, html: &mut String, s: &Settings, rev: u64) {
         html.push_str(
             "<section id=\"passwords\"><h2>Passwords</h2>\
              <p class=\"muted\">Lumen offers to save passwords you sign in with and fills them \
              in when you come back. They are encrypted for your Windows account.</p>",
         );
+        form_start(html, "passwords", rev);
+        checkbox(
+            html,
+            "save_passwords",
+            s.save_passwords,
+            "Offer to save passwords",
+            "",
+        );
+        html.push_str(SAVE_FORM);
         let stores = self.autofill();
         let store = stores.as_ref().map(|s| &s.passwords);
         let saved = store.map(|s| s.all()).unwrap_or_default();
@@ -755,30 +791,56 @@ impl Pages {
         html.push_str("</section>");
     }
 
-    /// "Addresses": what forms get from autofill, one line per address with
-    /// a "Remove" link (`action=address-remove`).
-    fn addresses_section(&self, html: &mut String) {
+    /// "Addresses": what forms get from autofill, each address with a form to
+    /// change it (`action=address-save`) and a "Remove" link
+    /// (`action=address-remove`), a form for a new one, and the sites not
+    /// asked about (`action=address-never-remove`).
+    fn addresses_section(&self, html: &mut String, s: &Settings, rev: u64) {
         html.push_str(
             "<section id=\"addresses\"><h2>Addresses</h2>\
-             <p class=\"muted\">Names, addresses, email addresses and phone numbers you sent in \
-             forms, offered when another form asks for them. They are encrypted for your Windows \
-             account. Lumen never saves payment cards.</p>",
+             <p class=\"muted\">Lumen asks before it saves an address you send in a form, and \
+             offers it when another form wants one. Addresses are encrypted for your Windows \
+             account. Payment cards are never saved.</p>",
         );
-        let saved = self
-            .autofill()
-            .map(|s| s.addresses.all())
-            .unwrap_or_default();
+        form_start(html, "addresses", rev);
+        checkbox(
+            html,
+            "save_addresses",
+            s.save_addresses,
+            "Save and fill addresses",
+            "",
+        );
+        html.push_str(SAVE_FORM);
+        let stores = self.autofill();
+        let store = stores.as_ref().map(|s| &s.addresses);
+        let saved = store.map(|s| s.all()).unwrap_or_default();
         if saved.is_empty() {
             html.push_str("<p class=\"muted\">No saved addresses.</p>");
         }
         for a in &saved {
+            let id = crate::addresses::id(a);
             let _ = write!(
                 html,
-                "<p class=\"row\">{} \
-                 <a href=\"about:settings?action=address-remove&amp;id={}\">Remove</a></p>",
-                esc(&crate::addresses::summary(a, None, 6)),
-                crate::addresses::id(a)
+                "<details><summary>{}</summary>",
+                esc(&crate::addresses::summary(a, None, 6))
             );
+            address_form(html, Some(a), &id);
+            html.push_str("</details>");
+        }
+        html.push_str("<details><summary>Add an address</summary>");
+        address_form(html, None, "");
+        html.push_str("</details>");
+        let never = store.map(|s| s.never_sites()).unwrap_or_default();
+        if !never.is_empty() {
+            html.push_str("<p class=\"label\">Never saved</p>");
+            for origin in &never {
+                let _ = write!(
+                    html,
+                    "<p class=\"row\">{} <a href=\"about:settings?action=address-never-remove&amp;origin={}\">Remove</a></p>",
+                    esc(origin),
+                    esc(&query_component(origin))
+                );
+            }
         }
         html.push_str("</section>");
     }
@@ -918,8 +980,10 @@ impl Pages {
         let _ = write!(
             html,
             "<section id=\"about\"><h2>About Lumen</h2>\
-             <p>Lumen {}, a low-memory browser.</p><p>Browser process memory (private): <b>{}</b></p>",
+             <p>Lumen {}, a low-memory browser.</p>\
+             <p>Lumen is made possible by other <a href=\"{}\">free software</a>.</p><p>Browser process memory (private): <b>{}</b></p>",
             esc(env!("CARGO_PKG_VERSION")),
+            crate::credits::CREDITS_URL,
             crate::sys::process_private_bytes().map_or_else(|| "unknown".to_owned(), mb)
         );
         let rows = lock(&self.memory).clone();
@@ -972,35 +1036,14 @@ impl Pages {
              </section>",
         );
     }
+}
 
-    fn bookmarks_body(&self) -> String {
-        let store = self.bookmarks();
-        if store.items().is_empty() {
-            return "<h1>Bookmarks</h1><p>No bookmarks yet. Import some from \
-                    <a href=\"about:settings\">Settings</a>.</p>"
-                .to_owned();
-        }
-        let mut html = format!(
-            "<h1>Bookmarks</h1><p class=\"muted\">{} saved.</p>\
-             <p><a href=\"about:settings\">Import more</a></p>",
-            store.items().len()
-        );
-        let mut last_folder: Option<&[String]> = None;
-        for bookmark in store.items() {
-            if last_folder != Some(bookmark.folder.as_slice()) {
-                if !bookmark.folder.is_empty() {
-                    html.push_str(&format!("<h2>{}</h2>", esc(&bookmark.folder.join(" / "))));
-                }
-                last_folder = Some(bookmark.folder.as_slice());
-            }
-            html.push_str(&format!(
-                "<p><a href=\"{}\">{}</a></p>",
-                esc(&bookmark.url),
-                esc(&bookmark.title)
-            ));
-        }
-        html
-    }
+/// The value of `name` in the query of `url`, or "".
+fn query_value(url: &Url, name: &str) -> String {
+    url.query_pairs()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default()
 }
 
 fn capitalized(s: &str) -> String {
@@ -1089,7 +1132,15 @@ fn page_html(url: &Url, title: &str, body: &str, theme: &Theme) -> Response {
          .swatch-bar{{display:block;height:5px;margin-top:9px;border-radius:3px}}\
          .theme-name{{display:block;font-size:.85em;margin-top:4px}}\
          td.time{{width:6em;white-space:nowrap;font-variant-numeric:tabular-nums}}\
-         a.x{{color:{muted};text-decoration:none;padding:0 8px}}</style></head>\n\
+         a.x{{color:{muted};text-decoration:none;padding:0 8px}}\
+         details{{border-top:1px solid {line}}}summary{{padding:8px 0;cursor:default}}\
+         summary a{{text-decoration:none}}\
+         @media (max-width:720px){{.side{{position:static;width:auto;padding:16px 16px 0}}\
+         .side .item{{display:inline-block}}.side .sep{{display:none}}\
+         .panes{{margin:0 16px;padding-top:16px}}input.wide,.about input[type=text]{{width:100%;box-sizing:border-box}}}}\
+         .field{{display:inline-block;width:10em}}.about input[type=text]{{width:20em}}\
+         .kind{{float:right}}.about{{padding:0 0 8px 16px}}.about p{{margin:4px 0 8px}}\
+         .license{{white-space:pre-wrap;overflow-wrap:break-word;font-size:12px;line-height:1.5;margin:14px 0}}</style></head>\n\
          <body><main{main_class}>{body}</main></body></html>\n"
     );
     html_response(url, html)
@@ -1115,9 +1166,13 @@ fn form_start(html: &mut String, section: &str, rev: u64) {
     );
 }
 
+/// The Save button, closing the form.
+const SAVE_FORM: &str = "<p class=\"row\"><button type=\"submit\">Save</button></p></form>";
+
 /// The Save button, closing the form and its section.
 fn form_end(html: &mut String) {
-    html.push_str("<p class=\"row\"><button type=\"submit\">Save</button></p></form></section>");
+    html.push_str(SAVE_FORM);
+    html.push_str("</section>");
 }
 
 fn checkbox(html: &mut String, name: &str, checked: bool, label: &str, help: &str) {
@@ -1131,6 +1186,36 @@ fn checkbox(html: &mut String, name: &str, checked: bool, label: &str, help: &st
         let _ = write!(html, "<br><span class=\"muted small\">{}</span>", esc(help));
     }
     html.push_str("</p>");
+}
+
+/// The fields of a saved address (`None`: of a new one) with Save, and
+/// Remove for the one called `id`.
+fn address_form(html: &mut String, address: Option<&Address>, id: &str) {
+    let _ = write!(
+        html,
+        "<form method=\"get\" action=\"about:settings\" class=\"about\" autocomplete=\"off\">\
+         <input type=\"hidden\" name=\"action\" value=\"address-save\">\
+         <input type=\"hidden\" name=\"id\" value=\"{id}\">"
+    );
+    for (field, label) in crate::address_bubble::FORM {
+        let value = address.and_then(|a| a.get(field)).unwrap_or_default();
+        let _ = write!(
+            html,
+            "<p class=\"row\"><label><span class=\"field\">{}</span>\
+             <input type=\"text\" name=\"{}\" value=\"{}\"></label></p>",
+            esc(label),
+            field.token(),
+            esc(&value)
+        );
+    }
+    html.push_str("<p class=\"row\"><button type=\"submit\">Save</button>");
+    if address.is_some() {
+        let _ = write!(
+            html,
+            " <a href=\"about:settings?action=address-remove&amp;id={id}\">Remove</a>"
+        );
+    }
+    html.push_str("</p></form>");
 }
 
 fn radio(html: &mut String, name: &str, value: &str, checked: bool, label: &str) {
@@ -1488,6 +1573,11 @@ mod tests {
         );
         // Persisted: a fresh load sees both.
         assert_eq!(Bookmarks::load(Some(path.clone())).items().len(), 2);
+        store.edit("https://a.test/", " Renamed ", "https://c.test/");
+        let read = Bookmarks::load(Some(path.clone()));
+        assert_eq!(read.items()[0].title, "Renamed");
+        assert!(read.contains("https://c.test/") && !read.contains("https://a.test/"));
+        store.edit("https://c.test/", "A page", "https://a.test/");
         assert!(!store.toggle("https://a.test/", "A page"));
         assert!(!store.contains("https://a.test/"));
         let pages = Pages::new(Arc::new(lumen_common::fakes::MapFetcher::new()), store);

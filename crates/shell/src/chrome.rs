@@ -18,6 +18,7 @@ use crate::dialog::Dialog;
 use crate::downloads::{BubbleHit, BubbleLayout, Download, DownloadState};
 use crate::find::{FindBar, FindHit, FindLayout};
 use crate::frame::{self, CaptionButton, CaptionLayout, CaptionState};
+use crate::menus::Connection;
 use crate::omnibox::{self, Omnibox};
 use crate::popup::{Popup, PopupGeometry, ROW_PAD, SCROLLBAR_W};
 use crate::theme::Theme;
@@ -28,9 +29,14 @@ pub const TOOLBAR_H: f32 = 40.0;
 pub const CHROME_H: f32 = TAB_STRIP_H + TOOLBAR_H;
 
 const MAX_TAB_W: f32 = 240.0;
-const MIN_TAB_W: f32 = 28.0;
+/// Room for the first letters of the title; more tabs than fit at this width
+/// scroll.
+const MIN_TAB_W: f32 = 64.0;
 const STRIP_LEFT: f32 = 8.0;
-const OMNIBOX_PAD: f32 = 14.0;
+/// Where the address starts, right of its icon.
+const OMNIBOX_PAD: f32 = 34.0;
+/// How far a wheel notch over the tab strip moves it.
+pub const STRIP_WHEEL: f32 = 96.0;
 
 const DIALOG_W: f32 = 448.0;
 const DIALOG_PAD: f32 = 20.0;
@@ -61,7 +67,10 @@ pub enum Hit {
     Forward,
     Reload,
     Omnibox,
-    Settings,
+    /// The icon in front of the address: site information.
+    Site,
+    /// The toolbar's menu.
+    Menu,
     /// A window caption button (frameless window, PLAN.md §10.2).
     Caption(CaptionButton),
     /// Empty tab-strip space: moves the window (frameless window).
@@ -79,14 +88,18 @@ pub enum Hit {
 pub struct ChromeLayout {
     pub width: f32,
     pub tabs: Vec<Rect>,
+    /// The part of the strip tabs show in, and how far they can be scrolled
+    /// out of it.
+    pub strip: Rect,
+    pub max_tab_scroll: f32,
     pub new_tab: Rect,
     pub back: Rect,
     pub forward: Rect,
     pub reload: Rect,
     pub omnibox: Rect,
-    /// Gear button at the right edge of the toolbar.
-    pub settings: Rect,
-    /// Downloads button left of the gear (once a download happened).
+    /// Menu button at the right edge of the toolbar.
+    pub menu: Rect,
+    /// Downloads button left of the menu (once a download happened).
     pub downloads: Option<Rect>,
     /// The "Incognito" label left of the toolbar buttons (incognito
     /// windows only).
@@ -110,6 +123,8 @@ pub struct LayoutOptions {
     pub downloads: bool,
     /// An incognito window: the toolbar names it.
     pub incognito: bool,
+    /// How far the tabs are scrolled to the left (when they do not fit).
+    pub tab_scroll: f32,
 }
 
 /// Width of the toolbar's "Incognito" label.
@@ -133,24 +148,29 @@ impl ChromeLayout {
         let avail = (strip_end - STRIP_LEFT - 44.0).max(0.0);
         let n = tab_count.max(1) as f32;
         let tab_w = (avail / n).clamp(MIN_TAB_W, MAX_TAB_W);
+        let all = tab_count as f32 * tab_w;
+        let max_tab_scroll = (all - avail).max(0.0);
+        let left = STRIP_LEFT - options.tab_scroll.clamp(0.0, max_tab_scroll);
         let tabs = (0..tab_count)
-            .map(|i| Rect::new(STRIP_LEFT + i as f32 * tab_w, 6.0, tab_w, 30.0))
+            .map(|i| Rect::new(left + i as f32 * tab_w, 6.0, tab_w, 30.0))
             .collect();
-        let new_tab_x = (STRIP_LEFT + tab_count as f32 * tab_w + 6.0).min(strip_end - 30.0);
+        let new_tab_x = STRIP_LEFT + all.min(avail) + 6.0;
         let y = TAB_STRIP_H + 6.0;
         let omnibox_x = 112.0;
-        let settings = Rect::new((width - 40.0).max(omnibox_x + 40.0), y, 28.0, 28.0);
+        let menu = Rect::new((width - 40.0).max(omnibox_x + 40.0), y, 28.0, 28.0);
         let downloads = options
             .downloads
-            .then(|| Rect::new(settings.x - 34.0, y, 28.0, 28.0));
+            .then(|| Rect::new(menu.x - 34.0, y, 28.0, 28.0));
         let incognito = options.incognito.then(|| {
-            let right = downloads.unwrap_or(settings).x - 4.0;
+            let right = downloads.unwrap_or(menu).x - 4.0;
             Rect::new(right - INCOGNITO_W, y, INCOGNITO_W, 28.0)
         });
-        let omnibox_end = incognito.or(downloads).unwrap_or(settings).x;
+        let omnibox_end = incognito.or(downloads).unwrap_or(menu).x;
         ChromeLayout {
             width,
             tabs,
+            strip: Rect::new(STRIP_LEFT, 0.0, avail, TAB_STRIP_H),
+            max_tab_scroll,
             new_tab: Rect::new(new_tab_x, 9.0, 24.0, 24.0),
             back: Rect::new(8.0, y, 28.0, 28.0),
             forward: Rect::new(42.0, y, 28.0, 28.0),
@@ -161,7 +181,7 @@ impl ChromeLayout {
                 (omnibox_end - omnibox_x - 8.0).max(40.0),
                 30.0,
             ),
-            settings,
+            menu,
             downloads,
             incognito,
             caption,
@@ -190,7 +210,7 @@ impl ChromeLayout {
             return Hit::Caption(button);
         }
         for (i, tab) in self.tabs.iter().enumerate() {
-            if tab.contains(p) {
+            if tab.contains(p) && self.strip.contains(p) {
                 let close = ChromeLayout::close_button(*tab);
                 return if self.shows_close(i, active) && close.contains(p) {
                     Hit::CloseTab(i)
@@ -205,8 +225,9 @@ impl ChromeLayout {
             (self.forward, Hit::Forward),
             (self.reload, Hit::Reload),
             (self.star(), Hit::Star),
+            (self.site_icon(), Hit::Site),
             (self.omnibox, Hit::Omnibox),
-            (self.settings, Hit::Settings),
+            (self.menu, Hit::Menu),
         ];
         if let Some((_, hit)) = buttons.into_iter().find(|(r, _)| r.contains(p)) {
             return hit;
@@ -221,6 +242,26 @@ impl ChromeLayout {
             return Hit::Drag;
         }
         Hit::None
+    }
+
+    /// How far to scroll the strip so that tab `idx` is all in it, with a part
+    /// of the next tab on either side.
+    pub fn scroll_to_tab(&self, idx: usize) -> f32 {
+        let (Some(first), Some(tab)) = (self.tabs.first(), self.tabs.get(idx)) else {
+            return 0.0;
+        };
+        let now = STRIP_LEFT - first.x;
+        let peek = (tab.width / 2.0).min(((self.strip.width - tab.width) / 2.0).max(0.0));
+        let (start, end) = (tab.x - first.x, tab.max_x() - first.x);
+        now.min(start - peek)
+            .max(end + peek - self.strip.width)
+            .clamp(0.0, self.max_tab_scroll)
+    }
+
+    /// The button in front of the address.
+    pub fn site_icon(&self) -> Rect {
+        let o = self.omnibox;
+        Rect::new(o.x + 5.0, o.y + 3.0, 24.0, 24.0)
     }
 
     /// Text area inside the omnibox (left of the star).
@@ -317,6 +358,8 @@ pub struct ChromeView<'a> {
     pub omnibox: &'a Omnibox,
     /// Shown in the omnibox while it is not being edited.
     pub url_text: &'a str,
+    /// How that page got here.
+    pub connection: Connection,
     pub hover: Hit,
     pub theme: &'a Theme,
     /// Caption buttons' hover/pressed/maximized/active state.
@@ -435,7 +478,14 @@ fn draw_tabs(
     fonts: &Fonts,
 ) {
     let theme = view.theme;
+    list.push(DisplayItem::PushClip {
+        rect: layout.strip,
+        radii: CornerRadii::ZERO,
+    });
     for (i, (tab, rect)) in view.tabs.iter().zip(&layout.tabs).enumerate() {
+        if rect.max_x() <= layout.strip.x || rect.x >= layout.strip.max_x() {
+            continue;
+        }
         let active = i == view.active;
         if active {
             list.push(DisplayItem::Rect {
@@ -534,6 +584,7 @@ fn draw_tabs(
             });
         }
     }
+    list.push(DisplayItem::PopClip);
     if view.hover == Hit::NewTab {
         list.push(DisplayItem::Rect {
             rect: layout.new_tab,
@@ -595,21 +646,21 @@ fn draw_toolbar(
             },
         );
     }
-    if view.hover == Hit::Settings {
+    if view.hover == Hit::Menu {
         list.push(DisplayItem::Rect {
-            rect: layout.settings,
+            rect: layout.menu,
             color: theme.button_hover,
             radii: CornerRadii::uniform(14.0),
         });
     }
-    push_centered(
-        list,
-        text,
-        "\u{2699}",
-        &fonts.icon,
-        layout.settings,
-        theme.icon,
-    );
+    let c = center(layout.menu);
+    for y in [-5.5, -1.5, 2.5] {
+        list.push(DisplayItem::Rect {
+            rect: Rect::new(c.x - 1.5, c.y + y, 3.0, 3.0),
+            color: theme.icon,
+            radii: CornerRadii::uniform(1.5),
+        });
+    }
     if let Some(button) = layout.downloads {
         draw_downloads_button(list, button, view);
     }
@@ -649,7 +700,35 @@ fn draw_toolbar(
             radii: CornerRadii::uniform(15.0),
         });
     }
-    let area = layout.omnibox_text_rect();
+    let mut area = layout.omnibox_text_rect();
+    let site = layout.site_icon();
+    let typing = focused || view.url_text.is_empty();
+    if view.hover == Hit::Site && !typing {
+        list.push(DisplayItem::Rect {
+            rect: site,
+            color: theme.button_hover,
+            radii: CornerRadii::uniform(12.0),
+        });
+    }
+    if typing {
+        push_magnifier(list, center(site), theme.icon);
+    } else {
+        push_connection(list, center(site), view.connection, theme.icon);
+        if view.connection == Connection::NotSecure {
+            // In words, as nobody looks at an icon.
+            let w = push_text(
+                list,
+                text,
+                "Not secure",
+                &fonts.small,
+                area.x,
+                area,
+                theme.omnibox_text,
+            );
+            let taken = (w + 10.0).min(area.width - 1.0);
+            area = Rect::new(area.x + taken, area.y, area.width - taken, area.height);
+        }
+    }
     list.push(DisplayItem::PushClip {
         rect: area,
         radii: CornerRadii::ZERO,
@@ -704,6 +783,82 @@ fn draw_toolbar(
             // the omnibox background on top.
             push_star(list, c, 8.0, theme.icon);
             push_star(list, Point::new(c.x, c.y + 0.6), 5.6, bg);
+        }
+    }
+}
+
+fn center(r: Rect) -> Point {
+    Point::new(r.x + r.width / 2.0, r.y + r.height / 2.0)
+}
+
+fn push_outline(list: &mut DisplayList, rect: Rect, width: f32, radius: f32, color: Color) {
+    list.push(DisplayItem::Border {
+        rect,
+        widths: Edges::all(width),
+        colors: Edges::all(color),
+        styles: Edges::all(BorderStyle::Solid),
+        radii: CornerRadii::uniform(radius),
+    });
+}
+
+/// A magnifying glass centred on `c`: what is typed here is searched for.
+fn push_magnifier(list: &mut DisplayList, c: Point, color: Color) {
+    let ring = Rect::new(c.x - 6.0, c.y - 6.0, 10.0, 10.0);
+    push_outline(list, ring, 1.5, 5.0, color);
+    let points = [(1.9, 3.0), (3.0, 1.9), (6.6, 5.5), (5.5, 6.6)];
+    list.push(DisplayItem::PushClipPolygon {
+        points: points.map(|(x, y)| Point::new(c.x + x, c.y + y)).into(),
+    });
+    list.push(DisplayItem::Rect {
+        rect: Rect::new(c.x, c.y, 7.0, 7.0),
+        color,
+        radii: CornerRadii::ZERO,
+    });
+    list.push(DisplayItem::PopClip);
+}
+
+/// How the page got here, centred on `c`: a padlock, an "i" in a circle, or
+/// a sheet for what never left this computer.
+fn push_connection(list: &mut DisplayList, c: Point, connection: Connection, color: Color) {
+    let mut fill = |x: f32, y: f32, w: f32, h: f32, radius: f32| {
+        list.push(DisplayItem::Rect {
+            rect: Rect::new(c.x + x, c.y + y, w, h),
+            color,
+            radii: CornerRadii::uniform(radius),
+        });
+    };
+    match connection {
+        Connection::Secure => {
+            fill(-5.0, -1.0, 10.0, 7.0, 1.5);
+            push_outline(
+                list,
+                Rect::new(c.x - 3.5, c.y - 6.0, 7.0, 9.0),
+                1.5,
+                3.5,
+                color,
+            );
+        }
+        Connection::NotSecure => {
+            fill(-0.75, -3.5, 1.5, 1.5, 0.75);
+            fill(-0.75, -0.5, 1.5, 4.0, 0.0);
+            push_outline(
+                list,
+                Rect::new(c.x - 7.0, c.y - 7.0, 14.0, 14.0),
+                1.5,
+                7.0,
+                color,
+            );
+        }
+        Connection::File | Connection::Browser => {
+            fill(-2.5, -2.5, 5.0, 1.0, 0.0);
+            fill(-2.5, 0.5, 5.0, 1.0, 0.0);
+            push_outline(
+                list,
+                Rect::new(c.x - 5.0, c.y - 6.5, 10.0, 13.0),
+                1.5,
+                2.0,
+                color,
+            );
         }
     }
 }
@@ -1287,6 +1442,9 @@ pub fn context_menu_width(
 ) -> f32 {
     let (mut label_w, mut shortcut_w) = (0.0f32, 0.0f32);
     for e in entries {
+        if let MenuEntry::Note { text: note, .. } = e {
+            label_w = label_w.max(text.shape(note, font).width);
+        }
         if let MenuEntry::Item {
             label, shortcut, ..
         } = e
@@ -1321,6 +1479,16 @@ pub fn build_context_menu(
     });
     let pad = context_menu::ROW_INSET + context_menu::LABEL_PAD;
     for (i, (entry, row)) in menu.rows(rect).enumerate() {
+        if let MenuEntry::Note { text: note, strong } = entry {
+            let color = if *strong {
+                theme.surface_text
+            } else {
+                theme.surface_muted
+            };
+            let shaped = ellipsize(text, note, font, (row.width - 2.0 * pad).max(0.0));
+            push_shaped(&mut list, &shaped, font, row.x + pad, row, color);
+            continue;
+        }
         let MenuEntry::Item {
             label,
             shortcut,
@@ -2296,40 +2464,261 @@ pub fn build_password_bubble(
         theme.accent,
     );
     let (primary, secondary) = bubble.buttons();
-    if hover == Some(Hit::Secondary) {
-        list.push(DisplayItem::Rect {
-            rect: layout.secondary,
-            color: theme.button_hover,
-            radii: CornerRadii::uniform(4.0),
-        });
-    }
-    list.push(DisplayItem::Border {
-        rect: layout.secondary,
-        widths: Edges::all(1.0),
-        colors: Edges::all(theme.surface_line),
-        styles: Edges::all(BorderStyle::Solid),
-        radii: CornerRadii::uniform(4.0),
-    });
-    push_centered(
+    let secondary_state = (false, hover == Some(Hit::Secondary));
+    push_button(
         &mut list,
         text,
         secondary,
-        &fonts.omnibox,
         layout.secondary,
-        theme.accent,
+        secondary_state,
+        theme,
+        fonts,
     );
-    list.push(DisplayItem::Rect {
-        rect: layout.primary,
-        color: theme.accent,
-        radii: CornerRadii::uniform(4.0),
-    });
-    push_centered(
+    push_button(
         &mut list,
         text,
         primary,
-        &fonts.omnibox,
         layout.primary,
-        theme.highlight_text,
+        (true, false),
+        theme,
+        fonts,
+    );
+    list
+}
+
+/// The text of the address bubble's third answer.
+pub const NEVER_FOR_SITE: &str = "Never for this site";
+
+/// The omnibox pin icon (an address is offered for saving) at `rect`.
+/// Rasterize with `scroll = rect.origin()`.
+pub fn build_pin_icon(rect: Rect, open: bool, hover: bool, theme: &Theme) -> DisplayList {
+    let mut list = DisplayList::new(rect.size(), theme.omnibox);
+    let mut behind = theme.omnibox;
+    if open || hover {
+        behind = theme.button_hover;
+        list.push(DisplayItem::Rect {
+            rect,
+            color: behind,
+            radii: CornerRadii::uniform(rect.height / 2.0),
+        });
+    }
+    // A round head running into a point below, with a hole.
+    let c = Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0 - 2.0);
+    let r = 5.5;
+    let mut points: Vec<Point> = (0..=24)
+        .map(|i| {
+            let a = std::f32::consts::PI * (0.85 + 1.3 * i as f32 / 24.0);
+            Point::new(c.x + r * a.cos(), c.y + r * a.sin())
+        })
+        .collect();
+    points.push(Point::new(c.x, c.y + 10.0));
+    list.push(DisplayItem::PushClipPolygon {
+        points: points.into(),
+    });
+    list.push(DisplayItem::Rect {
+        rect: Rect::new(c.x - r, c.y - r, 2.0 * r, r + 10.0),
+        color: theme.icon,
+        radii: CornerRadii::ZERO,
+    });
+    list.push(DisplayItem::PopClip);
+    list.push(DisplayItem::Rect {
+        rect: Rect::new(c.x - 2.0, c.y - 2.0, 4.0, 4.0),
+        color: behind,
+        radii: CornerRadii::uniform(2.0),
+    });
+    list
+}
+
+/// A bubble's flat button: hairline, or filled with the accent.
+fn push_button(
+    list: &mut DisplayList,
+    text: &dyn TextSystem,
+    label: &str,
+    rect: Rect,
+    (primary, hover): (bool, bool),
+    theme: &Theme,
+    fonts: &Fonts,
+) {
+    let radii = CornerRadii::uniform(4.0);
+    if primary || hover {
+        list.push(DisplayItem::Rect {
+            rect,
+            color: if primary {
+                theme.accent
+            } else {
+                theme.button_hover
+            },
+            radii,
+        });
+    }
+    if !primary {
+        list.push(DisplayItem::Border {
+            rect,
+            widths: Edges::all(1.0),
+            colors: Edges::all(theme.surface_line),
+            styles: Edges::all(BorderStyle::Solid),
+            radii,
+        });
+    }
+    let color = if primary {
+        theme.highlight_text
+    } else {
+        theme.accent
+    };
+    push_centered(list, text, label, &fonts.omnibox, rect, color);
+}
+
+/// Draw the "Save address?" bubble: title and ✕, the address with an Edit
+/// button (or its form), and the answers. Rasterize with
+/// `scroll = layout.rect.origin()`.
+pub fn build_address_bubble(
+    bubble: &crate::address_bubble::AddressBubble,
+    layout: &crate::address_bubble::AddressLayout,
+    hover: Option<crate::address_bubble::AddressHit>,
+    text: &dyn TextSystem,
+    theme: &Theme,
+    fonts: &Fonts,
+) -> DisplayList {
+    use crate::address_bubble::{AddressHit as Hit, AddressLayout, FORM};
+    let rect = layout.rect;
+    let mut list = DisplayList::new(rect.size(), theme.surface);
+    let hairline = |rect: Rect, color: Color, radius: f32| DisplayItem::Border {
+        rect,
+        widths: Edges::all(1.0),
+        colors: Edges::all(color),
+        styles: Edges::all(BorderStyle::Solid),
+        radii: CornerRadii::uniform(radius),
+    };
+    list.push(hairline(rect, theme.surface_line, 0.0));
+    push_text(
+        &mut list,
+        text,
+        bubble.title(),
+        &ui_font(15.0, FontWeight::NORMAL),
+        layout.title.x,
+        layout.title,
+        theme.surface_text,
+    );
+    let hovered = |list: &mut DisplayList, part: Hit, rect: Rect| {
+        if hover == Some(part) {
+            list.push(DisplayItem::Rect {
+                rect,
+                color: theme.button_hover,
+                radii: CornerRadii::uniform(4.0),
+            });
+        }
+    };
+    hovered(&mut list, Hit::Close, layout.close);
+    let c = layout.close;
+    list.push(DisplayItem::Icon {
+        rect: Rect::new(
+            c.x + (c.width - 10.0) / 2.0,
+            c.y + (c.height - 10.0) / 2.0,
+            10.0,
+            10.0,
+        ),
+        icon: Icon::Close,
+        color: theme.icon,
+    });
+    let cut = |list: &mut DisplayList, s: &str, font: &FontDescriptor, r: Rect, color: Color| {
+        let shaped = ellipsize(text, s, font, r.width);
+        push_shaped(list, &shaped, font, r.x, r, color);
+    };
+    for (line, r) in bubble.lines().iter().zip(&layout.lines) {
+        let top = Rect::new(r.x, r.y, r.width, 24.0);
+        cut(
+            &mut list,
+            &line.text,
+            &fonts.omnibox,
+            top,
+            theme.surface_text,
+        );
+        if let Some(before) = &line.before {
+            let below = Rect::new(r.x, r.y + 22.0, r.width, 16.0);
+            let before = format!("Saved: {before}");
+            cut(&mut list, &before, &fonts.small, below, theme.surface_muted);
+        }
+    }
+    if let Some(r) = layout.edit {
+        hovered(&mut list, Hit::Edit, r);
+        push_centered(&mut list, text, "Edit", &fonts.small, r, theme.accent);
+    }
+    if let Some(form) = &bubble.form {
+        for &(i, label, value) in &layout.fields {
+            let focused = form.focused == Some(i);
+            let label_text = FORM[i].1;
+            cut(
+                &mut list,
+                label_text,
+                &fonts.small,
+                label,
+                theme.surface_muted,
+            );
+            let line = if focused {
+                theme.accent
+            } else {
+                theme.surface_line
+            };
+            list.push(hairline(value, line, 4.0));
+            let area = AddressLayout::field_area(value);
+            list.push(DisplayItem::PushClip {
+                rect: area,
+                radii: CornerRadii::ZERO,
+            });
+            draw_field_text(
+                &mut list,
+                text,
+                &form.fields[i],
+                area,
+                &fonts.omnibox,
+                focused,
+                theme.surface_text,
+                theme,
+            );
+            list.push(DisplayItem::PopClip);
+        }
+        if let Some(problem) = form.problem {
+            let r = layout.problem;
+            // The mark takes the color, the text stays readable.
+            list.push(DisplayItem::Rect {
+                rect: Rect::new(r.x, r.y + 4.0, 3.0, r.height - 6.0),
+                color: theme.warning,
+                radii: CornerRadii::ZERO,
+            });
+            let words = Rect::new(r.x + 12.0, r.y, r.width - 12.0, r.height);
+            cut(&mut list, problem, &fonts.small, words, theme.surface_text);
+        }
+    }
+    if let Some(r) = layout.never {
+        hovered(&mut list, Hit::Never, r);
+        push_centered(
+            &mut list,
+            text,
+            NEVER_FOR_SITE,
+            &fonts.small,
+            r,
+            theme.accent,
+        );
+    }
+    let (accept, decline) = bubble.buttons();
+    let decline_state = (false, hover == Some(Hit::Decline));
+    push_button(
+        &mut list,
+        text,
+        decline,
+        layout.decline,
+        decline_state,
+        theme,
+        fonts,
+    );
+    push_button(
+        &mut list,
+        text,
+        accept,
+        layout.accept,
+        (true, false),
+        theme,
+        fonts,
     );
     list
 }
@@ -2456,17 +2845,14 @@ mod tests {
         assert_eq!(l.hit(Point::new(50.0, 55.0), 0), Hit::Forward);
         assert_eq!(l.hit(Point::new(90.0, 55.0), 0), Hit::Reload);
         assert_eq!(l.hit(Point::new(500.0, 55.0), 0), Hit::Omnibox);
-        assert_eq!(
-            l.hit(Point::new(l.settings.x + 4.0, 55.0), 0),
-            Hit::Settings
-        );
+        assert_eq!(l.hit(Point::new(l.menu.x + 4.0, 55.0), 0), Hit::Menu);
         // Strip space between the new-tab button and the caption buttons.
         let gap_x = l.width - l.caption.reserved_width() - 4.0;
         assert!(gap_x > l.new_tab.max_x());
         assert_eq!(l.hit(Point::new(gap_x, 20.0), 0), Hit::Drag);
         assert!(
-            l.omnibox.max_x() < l.settings.x,
-            "omnibox leaves room for the gear"
+            l.omnibox.max_x() < l.menu.x,
+            "omnibox leaves room for the menu"
         );
         assert_eq!(
             l.hit(Point::new(990.0, 20.0), 0),
@@ -2475,12 +2861,13 @@ mod tests {
         assert_eq!(l.hit(Point::new(990.0, 55.0), 0), Hit::None);
 
         // Many tabs shrink; narrow inactive tabs hide their close button.
-        let l = ChromeLayout::new(500.0, 10, &LayoutOptions::default());
+        let l = ChromeLayout::new(500.0, 4, &LayoutOptions::default());
         let avail = 500.0 - l.caption.reserved_width() - STRIP_LEFT - 44.0;
-        assert!((l.tabs[0].width - avail / 10.0).abs() < 1e-3);
-        assert!(l.tabs[0].width < 72.0);
+        assert!((l.tabs[0].width - avail / 4.0).abs() < 1e-3);
+        let l = ChromeLayout::new(800.0, 9, &LayoutOptions::default());
+        assert!(l.tabs[0].width < 72.0 && l.max_tab_scroll == 0.0);
         assert!(
-            l.new_tab.x >= l.tabs[9].max_x(),
+            l.new_tab.x >= l.tabs[8].max_x(),
             "new-tab button follows the last tab"
         );
         let close = ChromeLayout::close_button(l.tabs[1]);
@@ -2488,6 +2875,39 @@ mod tests {
             l.hit(Point::new(close.x + 4.0, close.y + 4.0), 0),
             Hit::Tab(1)
         );
+        assert_eq!(l.hit(Point::new(l.site_icon().x + 3.0, 55.0), 0), Hit::Site);
+    }
+
+    #[test]
+    fn more_tabs_than_fit_scroll_and_stay_out_of_the_buttons() {
+        let at = |tab_scroll| {
+            let options = LayoutOptions {
+                tab_scroll,
+                ..LayoutOptions::default()
+            };
+            ChromeLayout::new(1000.0, 80, &options)
+        };
+        let l = at(0.0);
+        assert_eq!(l.tabs[0].width, MIN_TAB_W);
+        assert!(l.new_tab.x >= l.strip.max_x());
+        assert!(l.new_tab.max_x() <= 1000.0 - l.caption.reserved_width());
+        assert_eq!(l.hit(Point::new(l.new_tab.x + 5.0, 20.0), 0), Hit::NewTab);
+        assert_eq!(l.scroll_to_tab(0), 0.0);
+        // Any tab can be brought into view, from wherever the strip is.
+        for from in [0.0, 1500.0, l.max_tab_scroll, 1e9] {
+            for idx in [0, 1, 40, 78, 79] {
+                let shown = at(at(from).scroll_to_tab(idx));
+                let tab = shown.tabs[idx];
+                assert!(tab.x >= shown.strip.x - 0.01, "{idx} from {from}");
+                assert!(
+                    tab.max_x() <= shown.strip.max_x() + 0.01,
+                    "{idx} from {from}"
+                );
+                let middle = Point::new(tab.x + 20.0, 20.0);
+                assert_eq!(shown.hit(middle, idx), Hit::Tab(idx));
+                assert_eq!(shown.scroll_to_tab(idx), at(from).scroll_to_tab(idx));
+            }
+        }
     }
 
     #[test]
@@ -2517,6 +2937,7 @@ mod tests {
                 loading: true,
                 omnibox: o,
                 url_text: "https://example.com/",
+                connection: Connection::Secure,
                 hover: Hit::Tab(1),
                 theme: &THEME,
                 caption: CaptionState::default(),
@@ -2589,6 +3010,7 @@ mod tests {
                 loading,
                 omnibox: &o,
                 url_text: "",
+                connection: Connection::Secure,
                 hover: Hit::None,
                 theme: &THEME,
                 caption: CaptionState::default(),
@@ -2629,6 +3051,7 @@ mod tests {
             loading: false,
             omnibox: &o,
             url_text: "",
+            connection: Connection::Secure,
             hover: Hit::None,
             theme: &THEME,
             caption: CaptionState::default(),
@@ -2871,6 +3294,7 @@ mod tests {
             bookmarks_bar: Some(3),
             downloads: false,
             incognito: false,
+            tab_scroll: 0.0,
         };
         let l = ChromeLayout::new(1000.0, 2, &options);
         assert_eq!(l.height, CHROME_H + BOOKMARKS_BAR_H);
@@ -2892,6 +3316,7 @@ mod tests {
                 bookmarks_bar: Some(0),
                 downloads: false,
                 incognito: false,
+                tab_scroll: 0.0,
             },
         );
         assert_eq!(empty.height, CHROME_H + BOOKMARKS_BAR_H);
@@ -2903,6 +3328,7 @@ mod tests {
                 bookmarks_bar: Some(50),
                 downloads: false,
                 incognito: false,
+                tab_scroll: 0.0,
             },
         );
         assert!(!many.bookmarks.is_empty() && many.bookmarks.len() < 50);
@@ -2923,6 +3349,7 @@ mod tests {
                 bookmarks_bar: Some(items.len()),
                 downloads: false,
                 incognito: false,
+                tab_scroll: 0.0,
             },
         );
         let o = Omnibox::new();
@@ -2939,6 +3366,7 @@ mod tests {
             loading: false,
             omnibox: &o,
             url_text: "",
+            connection: Connection::Secure,
             hover: Hit::Bookmark(2),
             theme: &THEME,
             caption: CaptionState::default(),
@@ -3019,6 +3447,7 @@ mod tests {
                         bookmarks_bar: Some(items.len()),
                         downloads: false,
                         incognito: false,
+                        tab_scroll: 0.0,
                     },
                 );
                 let mut o = Omnibox::new();
@@ -3046,6 +3475,7 @@ mod tests {
                         loading: true,
                         omnibox: &o,
                         url_text: "",
+                        connection: Connection::Secure,
                         hover,
                         theme: &theme,
                         caption: CaptionState {
@@ -3100,6 +3530,30 @@ mod tests {
                 let (list, _) =
                     build_preedit("abc", Some(1), anchor, page, &FixedWidthText, &theme);
                 check("preedit", &list);
+                for open in [false, true] {
+                    check("pin", &build_pin_icon(anchor, open, false, &theme));
+                }
+                for form in [false, true] {
+                    use crate::address_bubble::{AddressBubble, AddressHit, AddressLayout};
+                    let mut b = AddressBubble::new(
+                        lumen_common::msg::TabId(1),
+                        "https://x.test".into(),
+                        crate::addresses::AddressOffer::Save(Default::default()),
+                    )
+                    .unwrap();
+                    if form {
+                        b.edit();
+                        assert!(!b.commit_form(), "shows what is missing");
+                    }
+                    let size = (1000.0, 700.0);
+                    let l = AddressLayout::new(&mut b, anchor, size, (40.0, 60.0, 100.0));
+                    for hover in [AddressHit::Edit, AddressHit::Decline, AddressHit::Never] {
+                        let hover = Some(hover);
+                        let list =
+                            build_address_bubble(&b, &l, hover, &FixedWidthText, &theme, &fonts);
+                        check("address bubble", &list);
+                    }
+                }
                 let mut popup = Popup::new(SelectPopup {
                     anchor,
                     items: (0..30)

@@ -752,6 +752,55 @@ impl TabManager {
         true
     }
 
+    /// Whether Ctrl+Shift+T has a tab to open.
+    pub fn can_reopen(&self) -> bool {
+        !self.closed.is_empty()
+    }
+
+    /// A second tab right of tab `idx` with its page, back/forward list and a
+    /// copy of its `sessionStorage`, in the foreground.
+    pub fn duplicate(&mut self, idx: usize, now: Instant) {
+        let Some(t) = self.tabs.get_mut(idx) else {
+            return;
+        };
+        let scroll = t.scroll;
+        t.session.current_mut().scroll = scroll;
+        let (session, sandbox) = (t.session.clone(), t.sandbox);
+        let session_storage = t.session_storage.copy();
+        let id = self.alloc_id();
+        let mut tab = Tab::new(id, session.current().url.clone(), now);
+        tab.session = session;
+        tab.session_storage = session_storage;
+        tab.sandbox = sandbox;
+        self.insert_tab(tab, OpenMode::Foreground, Some(idx + 1), now);
+    }
+
+    /// Whether the active tab's page (`initiator`) may open `url` at all.
+    pub fn may_open(&self, initiator: &Initiator, url: &Url) -> bool {
+        self.active()
+            .is_some_and(|t| !refused(t.id, initiator, url))
+    }
+
+    /// The first tab of a window opened for a link.
+    pub fn open_link_window(
+        &mut self,
+        url: Url,
+        initiator: Initiator,
+        sandbox: Sandbox,
+        now: Instant,
+    ) {
+        self.open_tab_with(
+            url,
+            OpenMode::Foreground,
+            None,
+            now,
+            None,
+            initiator,
+            sandbox,
+            None,
+        );
+    }
+
     /// Open a link of the active tab's page, or of a frame in it, in a new
     /// background tab: for the document of `initiator`, with the
     /// restrictions `sandbox`.
@@ -1558,6 +1607,13 @@ impl TabManager {
     pub fn reload(&mut self) {
         if self.active < self.tabs.len() {
             self.reload_tab(self.active, LoadKind::Reload);
+        }
+    }
+
+    /// Reload tab `idx` like [`TabManager::reload`].
+    pub fn reload_at(&mut self, idx: usize) {
+        if idx < self.tabs.len() {
+            self.reload_tab(idx, LoadKind::Reload);
         }
     }
 
