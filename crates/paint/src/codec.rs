@@ -743,7 +743,8 @@ fn decode_gif_settled(bytes: &[u8]) -> Result<DecodedImage> {
         while let Ok(Some(frame)) = decoder.next_frame_info() {
             let geom = FrameGeom::of(frame);
             let cost = u64::from(geom.w) * u64::from(geom.h);
-            if cost > budget {
+            // (The whole frame is decoded, whatever of it is on the canvas.)
+            if cost > budget.min(MAX_IMAGE_PIXELS) {
                 break;
             }
             budget -= cost;
