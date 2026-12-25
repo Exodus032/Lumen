@@ -528,6 +528,50 @@ fn pictures_and_sound_travel_both_ways() {
     assert_eq!(answer.matches("m=").count(), 2, "{answer}");
 }
 
+/// H.264 both ways, chosen by one side's preference; what is only received
+/// (VP9) is offered but never sent.
+#[test]
+fn h264_travels_when_it_is_preferred() {
+    let service = Rtc::default();
+    let sent = service.codecs(MediaKind::Video, true);
+    let of = |list: &[lumen_common::rtc::CodecInfo], what: &str| {
+        list.iter().filter(|c| c.mime == what).count()
+    };
+    assert_eq!(of(&sent, "video/VP9"), 0);
+    if of(&sent, "video/H264") == 0 {
+        eprintln!("no H.264 here");
+        return;
+    }
+    let received = service.codecs(MediaKind::Video, false);
+    assert!(of(&received, "video/H264") > of(&sent, "video/H264"));
+    let mut p = Pair::new();
+    let (video, _sound) = fake_tracks(170);
+    let (back, _back) = fake_tracks(60);
+    let mut ids = Vec::new();
+    for (side, track) in [(0, &video), (1, &back)] {
+        let init = TransceiverInit {
+            track: Some(("t".into(), Arc::clone(track))),
+            by_track: true,
+            ..TransceiverInit::default()
+        };
+        let peer = &mut p.sides[side].peer;
+        ids.push(peer.add_transceiver(MediaKind::Video, init).unwrap());
+    }
+    // VP9 first where the system has it: the peer cannot send that either.
+    p.sides[0].peer.set_codecs(ids[0], vec![98, 99, 108, 109]);
+    p.negotiate(0);
+    let codecs = &p.sides[0].peer.transceivers()[0].codecs;
+    assert_eq!(of(codecs, "video/VP8"), 0, "{codecs:?}");
+    let readers: Vec<TrackReader> = (0..2)
+        .map(|i| {
+            let track = p.sides[i].peer.received_track(ids[i]).unwrap();
+            track.reader(100, None)
+        })
+        .collect();
+    p.until(|_| luma(&readers[1]).is_some_and(|l| l.abs_diff(170) < 8));
+    p.until(|_| luma(&readers[0]).is_some_and(|l| l.abs_diff(60) < 8));
+}
+
 #[test]
 fn an_offer_from_chrome_gets_a_matching_answer() {
     loopback();
@@ -538,7 +582,16 @@ fn an_offer_from_chrome_gets_a_matching_answer() {
     let (_, answer) = peer.description(Which::CurrentLocal).unwrap();
     let has = |l: &str| answer.lines().any(|a| a == l);
     assert!(has("m=audio 9 UDP/TLS/RTP/SAVPF 111 0 8"), "{answer}");
-    assert!(has("m=video 9 UDP/TLS/RTP/SAVPF 96 97"));
+    // (Which codecs follow depends on what this Windows has.)
+    let video = answer.lines().find(|l| l.starts_with("m=video"));
+    assert!(video.is_some_and(|l| l.starts_with("m=video 9 UDP/TLS/RTP/SAVPF 96 97")));
+    if has("a=rtpmap:108 H264/90000") {
+        assert!(has(
+            "a=fmtp:108 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+        ));
+        assert!(has("a=fmtp:109 apt=108") && has("a=rtcp-fb:108 nack pli"));
+    }
+    assert!(!answer.contains("AV1") && !answer.contains("H265"));
     assert!(has("a=group:BUNDLE 0 1") && has("a=setup:active") && has("a=rtpmap:96 VP8/90000"));
     assert!(has("a=rtcp-fb:96 nack pli") && has("a=rtcp-fb:96 transport-cc"));
     assert_eq!(answer.lines().filter(|l| *l == "a=recvonly").count(), 2);

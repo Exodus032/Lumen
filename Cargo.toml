@@ -180,6 +180,16 @@ windows = { version = "0.101.0", default-features = false, features = [
     "UI_Notifications",
     "Devices_Geolocation",
     "Devices_Enumeration",
+    # Screen sharing (lumen-media `sys::display`, `sys::loopback`):
+    # Windows.Graphics.Capture and the list of screens and windows.
+    "Graphics_Capture",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Gdi",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 # Web Audio 2026-12-17: Ogg/WebM Vorbis for `decodeAudioData` in lumen-media
 # (Media Foundation has no Vorbis decoder). Pure Rust, no unsafe; no default

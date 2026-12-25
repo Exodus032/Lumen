@@ -417,9 +417,10 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         sh.wake();
     });
     // --- transceivers: `kind`, directions and ids as script spells them.
-    def!("codecs", |sh, kind: String| -> Vec<String> {
+    // `codecs(kind, sending)`: a repair format follows what it repairs.
+    def!("codecs", |sh, kind: String, sending: bool| -> Vec<String> {
         let kind = MediaKind::parse(&kind).unwrap_or(MediaKind::Audio);
-        let codecs = sh.services.fetcher.rtc().map(|s| s.codecs(kind));
+        let codecs = sh.services.fetcher.rtc().map(|s| s.codecs(kind, sending));
         codec_rows(&codecs.unwrap_or_default())
     });
     def!("headerExtensions", |sh, kind: String| -> Vec<String> {

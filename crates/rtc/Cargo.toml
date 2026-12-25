@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 lumen-common.workspace = true
+# H.264 and VP9 of the system.
+lumen-media.workspace = true
 # DTLS, STUN integrity and SRTP keys; TURN over TLS. Both already linked by
 # lumen-net with the same features.
 ring = "0.17"

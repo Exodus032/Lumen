@@ -307,6 +307,7 @@ const nativeId = o => o[KEY].pc[KEY].id;
 // `[id, kind, mid, direction, currentDirection, stopped, trackId, cname, ssrc]`
 // while the engine knows the transceiver.
 const facts = o => { const id = nativeId(o); return id ? R.transceiver(id, o[KEY].tid) || null : null; };
+const isRepair = c => c.mimeType.endsWith('/rtx');
 const codecList = rows => {
   const out = [];
   for (let i = 0; i < rows.length; i += 5) {
@@ -318,12 +319,16 @@ const codecList = rows => {
   }
   return out;
 };
-const capabilities = (kind, args, name) => {
+const capabilities = (kind, args, name, sending) => {
   needArgs(args, 1, 'getCapabilities', name);
   kind = String(kind);
   if (kind !== 'audio' && kind !== 'video') return null;
-  const codecs = codecList(R.codecs(kind));
-  for (const c of codecs) delete c.payloadType;
+  const codecs = [];
+  for (const c of codecList(R.codecs(kind, sending))) {
+    delete c.payloadType;
+    // (One entry stands for all repair formats.)
+    if (!isRepair(c) || !codecs.some(isRepair)) codecs.push(c);
+  }
   return { codecs, headerExtensions: R.headerExtensions(kind).map(uri => ({ direction: 'sendrecv', uri })) };
 };
 const parametersOf = o => {
@@ -343,7 +348,7 @@ const ownStats = async (o, types) => {
 };
 class RTCRtpSender {
   constructor(token, pc, tid, kind) { if (token !== TOKEN) illegal('RTCRtpSender'); this[KEY] = { pc, tid, kind, track: null, streams: [], encoding: { active: true }, transaction: null }; }
-  static getCapabilities(kind) { return capabilities(kind, arguments.length, 'RTCRtpSender'); }
+  static getCapabilities(kind) { return capabilities(kind, arguments.length, 'RTCRtpSender', true); }
   getParameters() {
     const k = this[KEY], transactionId = G.crypto.randomUUID();
     k.transaction = transactionId;
@@ -410,7 +415,7 @@ const readEncoding = (d, what) => {
 const encodingNumbers = e => [e.active ? 1 : 0, e.maxBitrate ?? -1, e.maxFramerate ?? -1, e.scaleResolutionDownBy ?? 1];
 class RTCRtpReceiver {
   constructor(token, pc, tid, kind, track) { if (token !== TOKEN) illegal('RTCRtpReceiver'); this[KEY] = { pc, tid, kind, track }; }
-  static getCapabilities(kind) { return capabilities(kind, arguments.length, 'RTCRtpReceiver'); }
+  static getCapabilities(kind) { return capabilities(kind, arguments.length, 'RTCRtpReceiver', false); }
   getParameters() {
     const p = { ...parametersOf(this), encodings: [] };
     if (!p.rtcp.cname) delete p.rtcp.cname;
@@ -462,13 +467,17 @@ class RTCRtpTransceiver {
   }
   setCodecPreferences(codecs) {
     const k = this[KEY], what = "Failed to execute 'setCodecPreferences' on 'RTCRtpTransceiver': ";
-    const all = codecList(R.codecs(k.kind)), payloads = [];
+    const all = codecList(R.codecs(k.kind, false)), payloads = [];
+    const repair = [...codecs].some(c => String(c.mimeType).toLowerCase() === 'video/rtx');
     for (const c of codecs) {
       const match = all.find(a => a.mimeType.toLowerCase() === String(c.mimeType).toLowerCase() && a.clockRate === c.clockRate && (a.channels ?? 1) === (c.channels ?? 1) && (a.sdpFmtpLine ?? '') === (c.sdpFmtpLine ?? ''));
       if (!match) throw domErr('InvalidModificationError', what + 'Invalid codec preferences: Missing codec from codec capabilities.');
-      if (!payloads.includes(match.payloadType)) payloads.push(match.payloadType);
+      if (isRepair(match) || payloads.includes(match.payloadType)) continue;
+      payloads.push(match.payloadType);
+      const next = all[all.indexOf(match) + 1];
+      if (repair && next && isRepair(next)) payloads.push(next.payloadType);
     }
-    if (payloads.length && payloads.every(p => all.find(a => a.payloadType === p).mimeType.endsWith('/rtx'))) throw domErr('InvalidModificationError', what + 'Invalid codec preferences: codec list must have a non RTX, RED, FEC or Comfort Noise entry.');
+    if (repair && !payloads.length) throw domErr('InvalidModificationError', what + 'Invalid codec preferences: codec list must have a non RTX, RED, FEC or Comfort Noise entry.');
     if (nativeId(this)) R.setCodecs(nativeId(this), k.tid, payloads);
   }
   getHeaderExtensionsToNegotiate() { return R.headerExtensions(this[KEY].kind).map(uri => ({ direction: 'sendrecv', uri })); }

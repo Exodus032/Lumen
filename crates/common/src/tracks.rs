@@ -419,6 +419,10 @@ pub struct TrackSource {
     /// Milliseconds a receiver should hold back what arrives
     /// (`jitterBufferTarget`).
     hold: AtomicU64,
+    /// Told when readers come or want something else.
+    stir: Mutex<Option<TrackNotify>>,
+    /// Text and lines rather than scenes.
+    detailed: AtomicBool,
 }
 
 type OnIdle = Box<dyn FnOnce() + Send>;
@@ -446,6 +450,8 @@ impl TrackSource {
             on_idle: Mutex::new(Some(vec![Box::new(on_idle)])),
             subscriptions: AtomicU64::new(0),
             hold: AtomicU64::new(0),
+            stir: Mutex::new(None),
+            detailed: AtomicBool::new(false),
         })
     }
 
@@ -470,6 +476,49 @@ impl TrackSource {
         self.kind
     }
 
+    /// Call `stir` when [`subscriptions`](Self::subscriptions) or
+    /// [`demand`](Self::demand) may have changed: a producer of still
+    /// pictures sleeps in between.
+    pub fn on_stir(&self, stir: TrackNotify) {
+        *lock(&self.stir) = Some(stir);
+    }
+
+    fn stirred(&self) {
+        let stir = lock(&self.stir).clone();
+        if let Some(stir) = stir {
+            stir();
+        }
+    }
+
+    /// The pictures are of a display: sharp ones matter more than many.
+    pub fn set_detailed(&self) {
+        self.detailed.store(true, Ordering::Release);
+    }
+
+    /// The largest picture and the highest rate (0: any) that the tracks
+    /// being read have a use for, when all of them take their pictures
+    /// scaled ([`VideoFormat::fit`]).
+    pub fn demand(&self) -> Option<VideoFormat> {
+        let mut most: Option<VideoFormat> = None;
+        for track in self.live() {
+            if lock(&track.out).queues.is_empty() {
+                continue;
+            }
+            let f = track.video_format().filter(|f| f.fit)?;
+            most = Some(most.map_or(f, |m| VideoFormat {
+                width: m.width.max(f.width),
+                height: m.height.max(f.height),
+                max_rate: if m.max_rate > 0.0 && f.max_rate > 0.0 {
+                    m.max_rate.max(f.max_rate)
+                } else {
+                    0.0
+                },
+                fit: true,
+            }));
+        }
+        most
+    }
+
     /// For the producer that takes samples from the network: how long it
     /// should keep them, at least, against jitter.
     pub fn set_hold(&self, time: Duration) {
@@ -483,6 +532,11 @@ impl TrackSource {
     /// Someone reads a track of this source.
     pub fn wanted(&self) -> bool {
         self.readers.load(Ordering::Acquire) > 0
+    }
+
+    /// More than one reads.
+    pub fn shared(&self) -> bool {
+        self.readers.load(Ordering::Acquire) > 1
     }
 
     /// A live track of this source exists.
@@ -583,6 +637,26 @@ pub struct VideoFormat {
     pub height: u32,
     /// Frames above this rate are dropped (0: none).
     pub max_rate: f64,
+    /// `width` × `height` only bounds the picture: it keeps its shape and
+    /// never grows (a shared screen or window).
+    pub fit: bool,
+}
+
+impl VideoFormat {
+    /// The size a `width` × `height` picture gets.
+    pub fn size(&self, width: u32, height: u32) -> (u32, u32) {
+        if !self.fit {
+            return (self.width, self.height);
+        }
+        if width <= self.width && height <= self.height {
+            return (width, height);
+        }
+        let by = (f64::from(self.width) / f64::from(width))
+            .min(f64::from(self.height) / f64::from(height));
+        // (Even sides, as video wants them.)
+        let side = |v: u32| (((f64::from(v) * by / 2.0).round() as u32) * 2).max(2);
+        (side(width), side(height))
+    }
 }
 
 /// What a track gave out ([`Track::stats`]); audio is counted in frames of
@@ -626,6 +700,18 @@ pub struct Track {
     out: Mutex<Out>,
     watcher: Mutex<Option<TrackNotify>>,
     budget: OnceLock<Arc<FrameBudget>>,
+    hint: Mutex<Hint>,
+}
+
+/// `MediaStreamTrack.contentHint` of pictures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Hint {
+    #[default]
+    None,
+    /// Smooth movement first.
+    Motion,
+    /// Sharp pictures first (`detail` and `text`).
+    Detail,
 }
 
 #[derive(Default)]
@@ -658,6 +744,7 @@ impl Track {
             out: Mutex::default(),
             watcher: Mutex::new(None),
             budget: OnceLock::new(),
+            hint: Mutex::default(),
         });
         lock(&source.tracks).push(Arc::downgrade(&track));
         track
@@ -725,19 +812,40 @@ impl Track {
     /// to [`picture_size`].
     pub fn set_video_format(&self, format: Option<VideoFormat>) {
         *lock(&self.format) = format.map(|f| {
+            if f.fit {
+                return f;
+            }
             let (width, height) = picture_size(f.width, f.height);
             VideoFormat { width, height, ..f }
         });
+        self.source.stirred();
     }
 
     pub fn video_format(&self) -> Option<VideoFormat> {
         *lock(&self.format)
     }
 
+    pub fn set_hint(&self, hint: Hint) {
+        *lock(&self.hint) = hint;
+    }
+
+    pub fn hint(&self) -> Hint {
+        *lock(&self.hint)
+    }
+
+    /// Whether an encoder should rather lose pictures than sharpness.
+    pub fn detailed(&self) -> bool {
+        match self.hint() {
+            Hint::None => self.source.detailed.load(Ordering::Acquire),
+            hint => hint == Hint::Detail,
+        }
+    }
+
     /// The size this track's pictures have, once known.
     pub fn video_size(&self) -> Option<(u32, u32)> {
         match *lock(&self.format) {
-            Some(f) => Some((f.width, f.height)),
+            Some(f) if !f.fit => Some((f.width, f.height)),
+            Some(f) => self.source.video_size().map(|(w, h)| f.size(w, h)),
             None => self.source.video_size(),
         }
     }
@@ -778,6 +886,7 @@ impl Track {
             out.queues.push(Arc::clone(&queue));
         }
         drop(out);
+        self.source.stirred();
         TrackReader {
             track: Arc::clone(self),
             queue,
@@ -823,7 +932,9 @@ impl Track {
                         at + step
                     };
                 }
-                let (w, h) = format.map_or((frame.width, frame.height), |f| (f.width, f.height));
+                let (w, h) = format.map_or((frame.width, frame.height), |f| {
+                    f.size(frame.width, frame.height)
+                });
                 let bytes = frame.format.size(w, h);
                 let shown = if !self.enabled() {
                     let old = out.black.take().filter(|b| {
@@ -1013,6 +1124,7 @@ mod tests {
             width: 4,
             height: 4,
             max_rate: 10.0,
+            fit: false,
         }));
         for i in 0..4 {
             src.push_video(frame(4, 4, 1_000_000 + i * 50_000));
@@ -1084,6 +1196,7 @@ mod tests {
             width: 100_000,
             height: 100_000,
             max_rate: 0.0,
+            fit: false,
         }));
         assert_eq!(track.video_size(), Some((4096, 4096)));
         assert_eq!(
@@ -1091,6 +1204,44 @@ mod tests {
             usize::MAX,
             "no wrapping"
         );
+    }
+
+    #[test]
+    fn fitted_pictures_keep_their_shape_and_tell_the_source_what_is_wanted() {
+        let bound = |width, height, max_rate| {
+            Some(VideoFormat {
+                width,
+                height,
+                max_rate,
+                fit: true,
+            })
+        };
+        let (src, _) = source(TrackKind::Video);
+        let stirred = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&stirred);
+        src.on_stir(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+        let (a, b) = (Track::new(&src), Track::new(&src));
+        a.set_video_format(bound(16, 100, 5.0));
+        b.set_video_format(bound(8, 8, 30.0));
+        assert_eq!(src.demand(), None, "nobody reads");
+        let reader = a.reader(4, None);
+        assert_eq!(src.demand(), bound(16, 100, 5.0));
+        let other = b.reader(4, None);
+        assert_eq!(src.demand(), bound(16, 100, 30.0));
+        assert_eq!(stirred.load(Ordering::SeqCst), 4);
+        src.push_video(frame(64, 32, 1));
+        let size = |r: &TrackReader| match r.try_next() {
+            Some(Sample::Video(f)) => (f.width, f.height),
+            _ => panic!("no frame"),
+        };
+        assert_eq!((size(&reader), size(&other)), ((16, 8), (8, 4)));
+        assert_eq!(a.video_size(), Some((16, 8)));
+        src.push_video(frame(6, 4, 2_000_000));
+        assert_eq!(size(&reader), (6, 4), "small ones stay");
+        b.set_video_format(None);
+        assert_eq!(src.demand(), None, "one takes all there is");
     }
 
     #[test]
@@ -1109,6 +1260,7 @@ mod tests {
                     width: 4,
                     height: 4,
                     max_rate: 0.0,
+                    fit: false,
                 }));
                 let reader = track.reader(1, None);
                 (track, reader)
@@ -1226,6 +1378,7 @@ mod tests {
             width: 4,
             height: 4,
             max_rate: 10.0,
+            fit: false,
         }));
         let reader = track.reader(100, None);
         // Left and right thirds bright, the middle dark: cropping to a

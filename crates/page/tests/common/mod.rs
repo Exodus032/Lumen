@@ -881,6 +881,7 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::RequestPaste => "RequestPaste",
             EngineEvent::FileChooser(_) => "FileChooser",
             EngineEvent::PermissionPrompt(_) => "PermissionPrompt",
+            EngineEvent::DisplayCapture(_) => "DisplayCapture",
             EngineEvent::Notification(_) => "Notification",
             EngineEvent::ContextMenu(_) => "ContextMenu",
             EngineEvent::FindReply { .. } => "FindReply",

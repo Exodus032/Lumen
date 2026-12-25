@@ -72,6 +72,10 @@ pub enum Hit {
     Downloads,
     /// The bookmark star at the omnibox's right end.
     Star,
+    /// "Stop sharing" and "Share this tab instead" in a line of the sharing
+    /// bar.
+    ShareStop(usize),
+    ShareSwitch(usize),
 }
 
 /// Geometry of every chrome element for a window width and tab count.
@@ -96,9 +100,23 @@ pub struct ChromeLayout {
     pub caption: CaptionLayout,
     /// Bookmarks-bar items (empty when the bar is hidden).
     pub bookmarks: Vec<Rect>,
-    /// Total chrome height (CSS px): strip + toolbar (+ bookmarks bar).
+    /// One line per share, below everything else.
+    pub shares: Vec<ShareBar>,
+    /// Total chrome height (CSS px): strip + toolbar (+ bookmarks bar, +
+    /// sharing bar).
     pub height: f32,
 }
+
+/// A line of the bar shown while a page sees the screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShareBar {
+    pub rect: Rect,
+    pub stop: Rect,
+    pub switch: Rect,
+}
+
+/// Height of a line of the sharing bar.
+const SHARE_BAR_H: f32 = 36.0;
 
 /// What besides the window width and tab count shapes the chrome.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -110,6 +128,8 @@ pub struct LayoutOptions {
     pub downloads: bool,
     /// An incognito window: the toolbar names it.
     pub incognito: bool,
+    /// Lines of the sharing bar.
+    pub shares: usize,
 }
 
 /// Width of the toolbar's "Incognito" label.
@@ -166,13 +186,24 @@ impl ChromeLayout {
             incognito,
             caption,
             bookmarks,
-            height,
+            shares: (0..options.shares)
+                .map(|i| {
+                    let y = height + i as f32 * SHARE_BAR_H;
+                    let stop = Rect::new(width - 12.0 - 112.0, y + 4.0, 112.0, 28.0);
+                    ShareBar {
+                        rect: Rect::new(0.0, y, width, SHARE_BAR_H),
+                        stop,
+                        switch: Rect::new(stop.x - 8.0 - 168.0, y + 4.0, 168.0, 28.0),
+                    }
+                })
+                .collect(),
+            height: height + options.shares as f32 * SHARE_BAR_H,
         }
     }
 
     /// Whether the bookmarks bar is shown (its row is part of `height`).
     pub fn has_bookmarks_bar(&self) -> bool {
-        self.height > CHROME_H
+        self.height - self.shares.len() as f32 * SHARE_BAR_H > CHROME_H
     }
 
     /// The close button of a tab (hidden on narrow inactive tabs).
@@ -216,6 +247,14 @@ impl ChromeLayout {
         }
         if let Some(i) = self.bookmarks.iter().position(|r| r.contains(p)) {
             return Hit::Bookmark(i);
+        }
+        for (i, bar) in self.shares.iter().enumerate() {
+            if bar.stop.contains(p) {
+                return Hit::ShareStop(i);
+            }
+            if bar.switch.contains(p) {
+                return Hit::ShareSwitch(i);
+            }
         }
         if p.y >= 0.0 && p.y < TAB_STRIP_H {
             return Hit::Drag;
@@ -304,6 +343,8 @@ pub struct TabView<'a> {
     pub audible: bool,
     /// The tab uses a camera or microphone: a red dot shows there instead.
     pub capturing: bool,
+    /// A page sees the screen, or this tab: a small red screen shows there.
+    pub sharing: bool,
 }
 
 /// Everything the chrome shows.
@@ -331,6 +372,9 @@ pub struct ChromeView<'a> {
     /// The omnibox star: `Some(bookmarked)` for pages that can be
     /// bookmarked, `None` hides it.
     pub bookmarked: Option<bool>,
+    /// The lines of the sharing bar and whether each offers this tab
+    /// instead.
+    pub shares: Vec<(String, bool)>,
 }
 
 /// Horizontal scroll of the omnibox text so the caret stays visible.
@@ -369,8 +413,86 @@ pub fn build_chrome(
     draw_tabs(&mut list, layout, view, text, fonts);
     draw_bookmarks(&mut list, layout, view, text, fonts);
     draw_toolbar(&mut list, layout, view, text, fonts);
+    draw_shares(&mut list, layout, view, text, fonts);
     frame::draw_caption(&mut list, &layout.caption, &view.caption, theme);
     list
+}
+
+/// Who sees what, with the button that ends it.
+fn draw_shares(
+    list: &mut DisplayList,
+    layout: &ChromeLayout,
+    view: &ChromeView<'_>,
+    text: &dyn TextSystem,
+    fonts: &Fonts,
+) {
+    let theme = view.theme;
+    for (i, (bar, (line, switch))) in layout.shares.iter().zip(&view.shares).enumerate() {
+        list.push(DisplayItem::Rect {
+            rect: bar.rect,
+            color: theme.toolbar,
+            radii: CornerRadii::ZERO,
+        });
+        list.push(DisplayItem::Rect {
+            rect: Rect::new(0.0, bar.rect.max_y() - 1.0, bar.rect.width, 1.0),
+            color: theme.toolbar_line,
+            radii: CornerRadii::ZERO,
+        });
+        list.push(DisplayItem::Rect {
+            rect: Rect::new(16.0, bar.rect.y + 13.0, 10.0, 10.0),
+            color: theme.capture,
+            radii: CornerRadii::uniform(5.0),
+        });
+        let end = if *switch { bar.switch.x } else { bar.stop.x };
+        let room = Rect::new(36.0, bar.rect.y, (end - 16.0 - 36.0).max(0.0), SHARE_BAR_H);
+        let shaped = ellipsize(text, line, &fonts.omnibox, room.width);
+        push_shaped(
+            list,
+            &shaped,
+            &fonts.omnibox,
+            room.x,
+            room,
+            theme.bookmark_text,
+        );
+        if *switch {
+            if view.hover == Hit::ShareSwitch(i) {
+                list.push(DisplayItem::Rect {
+                    rect: bar.switch,
+                    color: theme.button_hover,
+                    radii: CornerRadii::uniform(4.0),
+                });
+            }
+            list.push(DisplayItem::Border {
+                rect: bar.switch,
+                widths: Edges::all(1.0),
+                colors: Edges::all(theme.toolbar_line),
+                styles: Edges::all(BorderStyle::Solid),
+                radii: CornerRadii::uniform(4.0),
+            });
+            let label = "Share this tab instead";
+            push_centered(
+                list,
+                text,
+                label,
+                &fonts.omnibox,
+                bar.switch,
+                theme.bookmark_text,
+            );
+        }
+        list.push(DisplayItem::Rect {
+            rect: bar.stop,
+            color: theme.accent,
+            radii: CornerRadii::uniform(4.0),
+        });
+        push_centered(
+            list,
+            text,
+            "Stop sharing",
+            &fonts.omnibox,
+            bar.stop,
+            theme.highlight_text,
+        );
+    }
 }
 
 /// The bookmarks bar below the toolbar (toolbar background, items with
@@ -495,6 +617,15 @@ fn draw_tabs(
                 radii: CornerRadii::uniform(5.0),
             });
             title_x += 18.0;
+        } else if tab.sharing {
+            list.push(DisplayItem::Border {
+                rect: Rect::new(title_x, rect.y + 10.0, 14.0, 10.0),
+                widths: Edges::all(2.0),
+                colors: Edges::all(theme.capture),
+                styles: Edges::all(BorderStyle::Solid),
+                radii: CornerRadii::uniform(2.0),
+            });
+            title_x += 22.0;
         } else if tab.audible && !tab.loading {
             list.push(DisplayItem::Icon {
                 rect: Rect::new(rect.x + 12.0, rect.y + 9.0, 12.0, 12.0),
@@ -2346,7 +2477,7 @@ fn truncate(s: &str, max: usize) -> String {
 
 /// `s` shaped in `font`, cut at a cluster boundary and ended with "…" when
 /// it is wider than `max_w`.
-fn ellipsize(text: &dyn TextSystem, s: &str, font: &FontDescriptor, max_w: f32) -> ShapedText {
+pub(crate) fn ellipsize(text: &dyn TextSystem, s: &str, font: &FontDescriptor, max_w: f32) -> ShapedText {
     let shaped = text.shape(s, font);
     if shaped.width <= max_w {
         return shaped;
@@ -2397,7 +2528,7 @@ pub(crate) fn push_centered(
     push_shaped(list, &shaped, font, x, bounds, color);
 }
 
-fn push_shaped(
+pub(crate) fn push_shaped(
     list: &mut DisplayList,
     shaped: &ShapedText,
     font: &FontDescriptor,
@@ -2503,12 +2634,14 @@ mod tests {
                         loading: true,
                         audible: false,
                         capturing: false,
+                        sharing: false,
                     },
                     TabView {
                         title: "Other",
                         loading: false,
                         audible: false,
                         capturing: false,
+                        sharing: false,
                     },
                 ],
                 active: 0,
@@ -2524,6 +2657,7 @@ mod tests {
                 download_progress: None,
                 downloads_open: false,
                 bookmarked: None,
+                shares: Vec::new(),
             }
         }
         let list = build_chrome(&l, &view(&o), &FixedWidthText, &fonts);
@@ -2582,6 +2716,7 @@ mod tests {
                     loading,
                     audible: true,
                     capturing,
+                    sharing: false,
                 }],
                 active: 0,
                 can_back: false,
@@ -2596,6 +2731,7 @@ mod tests {
                 download_progress: None,
                 downloads_open: false,
                 bookmarked: None,
+                shares: Vec::new(),
             };
             build_chrome(&l, &view, &FixedWidthText, &fonts)
                 .items
@@ -2619,6 +2755,7 @@ mod tests {
                 loading: false,
                 audible,
                 capturing: false,
+                sharing: false,
             }]
         };
         let view = |audible| ChromeView {
@@ -2636,6 +2773,7 @@ mod tests {
             download_progress: None,
             downloads_open: false,
             bookmarked: None,
+            shares: Vec::new(),
         };
         let speakers = |list: &DisplayList| {
             list.items
@@ -2871,6 +3009,7 @@ mod tests {
             bookmarks_bar: Some(3),
             downloads: false,
             incognito: false,
+            shares: 0,
         };
         let l = ChromeLayout::new(1000.0, 2, &options);
         assert_eq!(l.height, CHROME_H + BOOKMARKS_BAR_H);
@@ -2892,6 +3031,7 @@ mod tests {
                 bookmarks_bar: Some(0),
                 downloads: false,
                 incognito: false,
+                shares: 0,
             },
         );
         assert_eq!(empty.height, CHROME_H + BOOKMARKS_BAR_H);
@@ -2903,6 +3043,7 @@ mod tests {
                 bookmarks_bar: Some(50),
                 downloads: false,
                 incognito: false,
+                shares: 0,
             },
         );
         assert!(!many.bookmarks.is_empty() && many.bookmarks.len() < 50);
@@ -2923,6 +3064,7 @@ mod tests {
                 bookmarks_bar: Some(items.len()),
                 downloads: false,
                 incognito: false,
+                shares: 0,
             },
         );
         let o = Omnibox::new();
@@ -2932,6 +3074,7 @@ mod tests {
                 loading: false,
                 audible: false,
                 capturing: false,
+                sharing: false,
             }],
             active: 0,
             can_back: false,
@@ -2946,6 +3089,7 @@ mod tests {
             download_progress: None,
             downloads_open: false,
             bookmarked: None,
+            shares: Vec::new(),
         };
         let list = build_chrome(&l, &view, &FixedWidthText, &Fonts::default());
         let runs: Vec<usize> = list
@@ -3019,6 +3163,7 @@ mod tests {
                         bookmarks_bar: Some(items.len()),
                         downloads: false,
                         incognito: false,
+                        shares: 0,
                     },
                 );
                 let mut o = Omnibox::new();
@@ -3038,6 +3183,7 @@ mod tests {
                                 loading: title == "A",
                                 audible: false,
                                 capturing: false,
+                                sharing: false,
                             })
                             .to_vec(),
                         active: 0,
@@ -3056,6 +3202,7 @@ mod tests {
                         download_progress: None,
                         downloads_open: false,
                         bookmarked: None,
+                        shares: Vec::new(),
                     };
                     let list = build_chrome(&l, &view, &FixedWidthText, &fonts);
                     check("chrome", &list);

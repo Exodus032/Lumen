@@ -1344,6 +1344,7 @@ version = "0.1.0"
 dependencies = [
  "kodecs-opus",
  "lumen-common",
+ "lumen-media",
  "ring",
  "rustls",
  "vp8-decoder",

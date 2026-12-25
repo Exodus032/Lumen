@@ -8546,7 +8546,7 @@ defineProps(MediaDevices.prototype, {
   },
   getSupportedConstraints() { return Object.fromEntries(CONSTRAINTS.map(c => [c, true])); },
   getUserMedia(c = undefined) { I.loadChunk('mstream'); return I.mstream.getUserMedia(c, 'MediaDevices'); },
-  getDisplayMedia() { return Promise.reject(domErr('NotAllowedError', 'Permission denied')); },
+  getDisplayMedia(options = undefined) { I.loadChunk('mstream'); return I.mstream.getDisplayMedia(options); },
 });
 let mediaDevicesObj = null;
 // `devicechange`: only what `enumerateDevices()` shows this page counts.

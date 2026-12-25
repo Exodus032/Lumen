@@ -130,9 +130,54 @@ fn rgba_to_nv12(rgba: &[u8], w: usize, bt709: bool, out: &mut [u8]) {
     }
 }
 
+/// Bring the `rows` of an I420 picture up to date with `pixels`
+/// (`0x00RRGGBB`, `w` in a row; both sides even). BT.601.
+pub fn xrgb_to_i420(pixels: &[u32], w: usize, rows: std::ops::Range<usize>, out: &mut [u8]) {
+    let h = pixels.len() / w;
+    let (luma, chroma) = out.split_at_mut(w * h);
+    let (u, v) = chroma.split_at_mut(w * h / 4);
+    let (first, last) = (rows.start / 2, rows.end.div_ceil(2).min(h / 2));
+    let half = w / 2;
+    for y in first..last {
+        let two = &pixels[2 * y * w..][..2 * w];
+        for (p, l) in two.iter().zip(&mut luma[2 * y * w..][..2 * w]) {
+            let (r, g, b) = (p >> 16 & 255, p >> 8 & 255, p & 255);
+            *l = ((66 * r + 129 * g + 25 * b + (16 << 8) + 128) >> 8) as u8;
+        }
+        let (top, low) = two.split_at(w);
+        let (u, v) = (&mut u[y * half..][..half], &mut v[y * half..][..half]);
+        for (((a, b), u), v) in top
+            .chunks_exact(2)
+            .zip(low.chunks_exact(2))
+            .zip(u.iter_mut())
+            .zip(v.iter_mut())
+        {
+            // (Red and blue in one number, ten bits each.)
+            let rb: u32 = [a[0], a[1], b[0], b[1]].iter().map(|p| p & 0x00ff_00ff).sum();
+            let g: u32 = [a[0], a[1], b[0], b[1]].iter().map(|p| p >> 8 & 255).sum();
+            let (r, g, b) = ((rb >> 16) as i32, g as i32, (rb & 0xffff) as i32);
+            let round = (128 << 10) + 512;
+            *u = ((-38 * r - 74 * g + 112 * b + round) >> 10) as u8;
+            *v = ((112 * r - 94 * g - 18 * b + round) >> 10) as u8;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_pixels_become_yuv_where_they_changed() {
+        let mut out = vec![0; PixelFormat::I420.size(4, 4)];
+        let red = vec![0x00ff_0000u32; 16];
+        xrgb_to_i420(&red, 4, 0..4, &mut out);
+        assert_eq!((out[0], out[16], out[20]), (82, 90, 240));
+        let white = vec![0x00ff_ffffu32; 16];
+        xrgb_to_i420(&white, 4, 3..4, &mut out);
+        assert_eq!((out[4], out[8], out[15]), (82, 235, 235), "the last two rows");
+        assert_eq!((out[17], out[18], out[23]), (90, 128, 128));
+    }
 
     #[test]
     fn colors_survive_the_way_through_yuv() {

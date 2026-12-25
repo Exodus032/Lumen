@@ -16,9 +16,12 @@ use self::feedback::{Arrivals, Departures};
 use lumen_common::rtc::{MediaKind, SourceInfo, Stat, StatValue};
 use lumen_common::tracks::{Track, TrackSource, now_us};
 
-use crate::rtp::{ExtensionIds, Header, Packet, Report, Rtcp, packetize_vp8, parse_vp8, stamp};
+use crate::rtp::{
+    ExtensionIds, Header, Packet, Report, Rtcp, join_h264, join_vp9, packetize_h264, packetize_vp8,
+    parse_vp8, parse_vp9, stamp, starts_h264,
+};
 use crate::wire::random_array;
-use picture::{VideoReceiver, VideoSender};
+use picture::{CodedFrame, VideoReceiver, VideoSender};
 use voice::{AudioCodec, AudioPacket, AudioReceiver, AudioSender};
 
 /// Bitrate a call starts with, and its bounds.
@@ -49,6 +52,10 @@ pub(crate) struct Encoded {
 pub(crate) enum Codec {
     Audio(AudioCodec),
     Vp8,
+    /// `profile_idc`.
+    H264(u8),
+    /// Only received.
+    Vp9,
 }
 
 impl Codec {
@@ -58,13 +65,15 @@ impl Codec {
             Codec::Audio(AudioCodec::Pcmu) => "audio/PCMU",
             Codec::Audio(AudioCodec::Pcma) => "audio/PCMA",
             Codec::Vp8 => "video/VP8",
+            Codec::H264(_) => "video/H264",
+            Codec::Vp9 => "video/VP9",
         }
     }
 
     pub fn clock(self) -> u32 {
         match self {
             Codec::Audio(a) => a.clock(),
-            Codec::Vp8 => 90_000,
+            Codec::Vp8 | Codec::H264(_) | Codec::Vp9 => 90_000,
         }
     }
 }
@@ -156,7 +165,9 @@ struct Sender {
 struct Waiting {
     timestamp: u32,
     marker: bool,
+    codec: Codec,
     start: bool,
+    /// VP8: the frame's data; else the payload.
     data: Vec<u8>,
 }
 
@@ -194,6 +205,8 @@ struct Receiver {
     picture_losses: u64,
     audio: Option<AudioReceiver>,
     video: Option<VideoReceiver>,
+    /// Of the last picture.
+    codec: Option<Codec>,
     wanted: bool,
 }
 
@@ -394,6 +407,7 @@ impl Media {
                     picture_losses: 0,
                     audio: None,
                     video: None,
+                    codec: None,
                     wanted: false,
                 },
             });
@@ -457,7 +471,7 @@ impl Media {
             let out = move |frame| feed(id, epoch, Feed::Frame(frame));
             s.worker = match s.config.codec {
                 Codec::Audio(codec) => AudioSender::start(track, codec, out).map(Sending::Audio),
-                Codec::Vp8 => VideoSender::start(track, START_RATE, out).map(Sending::Video),
+                codec => VideoSender::start(track, codec, START_RATE, out).map(Sending::Video),
             };
         }
         s
@@ -517,12 +531,14 @@ impl Media {
             return;
         }
         let timestamp = s.base.wrapping_add(frame.timestamp);
-        let video = s.config.codec == Codec::Vp8;
-        let payloads = if video {
-            s.picture = (s.picture + 1) & 0x7fff;
-            packetize_vp8(&frame.data, s.picture)
-        } else {
-            vec![frame.data]
+        let video = !matches!(s.config.codec, Codec::Audio(_));
+        let payloads = match s.config.codec {
+            Codec::Audio(_) => vec![frame.data],
+            Codec::H264(_) => packetize_h264(&frame.data),
+            Codec::Vp8 | Codec::Vp9 => {
+                s.picture = (s.picture + 1) & 0x7fff;
+                packetize_vp8(&frame.data, s.picture)
+            }
         };
         s.frames += 1;
         s.keys += u64::from(video && frame.key);
@@ -978,15 +994,23 @@ impl Media {
             return;
         }
         // (An empty payload is padding, but its number counts.)
-        let (start, data) = match parse_vp8(&p.payload) {
-            Some((d, data)) => (d.start, data.to_vec()),
-            None => (false, Vec::new()),
+        let (start, data) = match codec {
+            Codec::H264(_) => (starts_h264(&p.payload), p.payload),
+            Codec::Vp9 => match parse_vp9(&p.payload) {
+                Some((d, _)) => (d.start(), p.payload),
+                None => (false, Vec::new()),
+            },
+            _ => match parse_vp8(&p.payload) {
+                Some((d, data)) => (d.start, data.to_vec()),
+                None => (false, Vec::new()),
+            },
         };
         i.waiting.insert(
             seq,
             Waiting {
                 timestamp: p.timestamp,
                 marker: p.marker,
+                codec,
                 start,
                 data,
             },
@@ -1013,7 +1037,7 @@ impl Media {
                 i.next = Some(next + 1);
                 continue;
             }
-            let timestamp = first.timestamp;
+            let (timestamp, codec) = (first.timestamp, first.codec);
             let mut end = next;
             let complete = loop {
                 match i.waiting.get(&end) {
@@ -1030,16 +1054,22 @@ impl Media {
             if !complete {
                 return;
             }
-            let mut frame = Vec::new();
-            for seq in next..=end {
-                if let Some(w) = i.waiting.remove(&seq) {
-                    frame.extend_from_slice(&w.data);
+            let parts: Vec<Vec<u8>> = (next..=end)
+                .filter_map(|seq| i.waiting.remove(&seq))
+                .map(|w| w.data)
+                .collect();
+            let (data, key) = match codec {
+                Codec::H264(_) => join_h264(&parts),
+                Codec::Vp9 => join_vp9(&parts),
+                _ => {
+                    let frame = parts.concat();
+                    let key = frame.first().is_some_and(|b| b & 1 == 0);
+                    (frame, key)
                 }
-            }
+            };
             i.next = Some(end + 1);
             i.frames += 1;
-            let key = frame.first().is_some_and(|b| b & 1 == 0);
-            if r.need_key && !key {
+            if data.is_empty() || r.need_key && !key {
                 continue;
             }
             r.need_key = false;
@@ -1050,6 +1080,8 @@ impl Media {
                 };
                 r.video = VideoReceiver::start(Arc::clone(&r.config.source), lost);
             }
+            let frame = CodedFrame { codec, key, data };
+            r.codec = Some(codec);
             if r.video.as_ref().is_some_and(|v| !v.push(frame)) {
                 r.need_key = true;
                 r.asked = Some(now);
@@ -1287,7 +1319,9 @@ impl Media {
             }
             let Some(r) = &stream.receiver else { continue };
             let Some(i) = &r.inbound else { continue };
-            let Some((payload, used)) = r.config.payloads.first().copied() else {
+            let list = &r.config.payloads;
+            let used = list.iter().find(|p| Some(p.1) == r.codec);
+            let Some((payload, used)) = used.or(list.first()).copied() else {
                 continue;
             };
             let stat = codec("I", payload, used);

@@ -63,6 +63,7 @@ mod picker;
 mod popup;
 mod print;
 mod session;
+mod share;
 pub mod settings;
 #[allow(unsafe_code)]
 mod sys;

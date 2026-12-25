@@ -20,6 +20,7 @@
 //! - [`convert`]: NV12 → RGBA (BT.601/709, crop, 2:1 downscale)
 //! - [`surface`]: the shared, double-buffered video surface
 //! - `capture`: cameras and microphones, real and fake
+//! - `call`: H.264 and VP9 of calls
 //! - `live`: playback of live tracks (`srcObject`)
 //! - `recorder`: `MediaRecorder` (MP4, WebM/Matroska)
 //! - [`yuv`]: pixel formats of live tracks
@@ -35,6 +36,8 @@
 
 pub mod audio;
 pub mod av1;
+#[cfg(windows)]
+pub mod call;
 pub mod capture;
 pub mod convert;
 pub mod decode;

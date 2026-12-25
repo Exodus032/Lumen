@@ -408,8 +408,9 @@ pub trait RtcService: Send + Sync {
         waker: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Box<dyn Peer>;
 
-    /// What this side can send and receive, best first.
-    fn codecs(&self, kind: MediaKind) -> Vec<CodecInfo>;
+    /// What this side can receive or, `sending`, send, best first. A repair
+    /// format (`rtx`) follows what it repairs.
+    fn codecs(&self, kind: MediaKind, sending: bool) -> Vec<CodecInfo>;
 
     /// URIs of the RTP header extensions.
     fn header_extensions(&self, kind: MediaKind) -> Vec<String>;

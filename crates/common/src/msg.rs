@@ -575,6 +575,9 @@ pub enum EngineCommand {
     /// refetched from the HTTP cache); script timers are throttled to 1 Hz
     /// and animation frames stop.
     SetVisible(bool),
+    /// A hidden tab: send one frame, for a small picture of it. The page
+    /// does not hear of it.
+    Glance,
     /// The shell's current scroll offset (document px at the viewport's
     /// top-left), sent when it changes, at most once per shell frame.
     ScrollPosition(Point),
@@ -1064,6 +1067,8 @@ pub enum EngineEvent {
     /// [`PermissionStore`](crate::permissions::PermissionStore) (the page
     /// hears the outcome from the store, not through a command).
     PermissionPrompt(crate::permissions::PermissionPrompt),
+    /// `getDisplayMedia()`: let the user choose what the page may see.
+    DisplayCapture(crate::display_capture::Request),
     /// Show or close a page notification (the origin may show them); a
     /// click or close goes back through
     /// `PermissionStore::notification_event`.
