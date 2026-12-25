@@ -553,7 +553,8 @@ impl Player {
         // The configuration these samples decode with (the latest init): of
         // each kind the first track.
         let known = parser.init().map_or(&[][..], |init| &init.tracks);
-        let mut parts: Vec<(&FragTrack, Option<Arc<Codec>>, Vec<Sample>)> = kinds
+        type Part<'a> = (&'a FragTrack, Option<Arc<Codec>>, Vec<Sample>);
+        let mut parts: Vec<Part> = kinds
             .iter()
             .filter_map(|&kind| known.iter().find(|t| t.kind == kind))
             .map(|track| (track, track.codec.clone().map(Arc::new), Vec::new()))

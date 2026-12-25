@@ -43,9 +43,7 @@ struct Up<const N: usize> {
 
 impl<const N: usize> Up<N> {
     const NEW: Up<N> = Up {
-        fir: Fir {
-            history: [0.0; TAPS],
-        },
+        fir: Fir { history: [0.0; TAPS] },
         delayed: [0.0; TAPS / 2],
     };
 
@@ -72,9 +70,7 @@ struct Down<const N: usize> {
 
 impl<const N: usize> Down<N> {
     const NEW: Down<N> = Down {
-        fir: Fir {
-            history: [0.0; TAPS],
-        },
+        fir: Fir { history: [0.0; TAPS] },
         delayed: [0.0; TAPS],
     };
 
@@ -226,10 +222,7 @@ mod tests {
             }
             for (n, got) in out.iter().enumerate().skip(512) {
                 let want = signal(n - delay);
-                assert!(
-                    (got - want).abs() < 2e-3,
-                    "{oversample}x {n}: {got} vs {want}"
-                );
+                assert!((got - want).abs() < 2e-3, "{oversample}x {n}: {got} vs {want}");
             }
         }
     }

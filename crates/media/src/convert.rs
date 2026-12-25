@@ -118,7 +118,8 @@ impl Turn {
     /// Counter-clockwise in degrees; mirrored after that.
     pub fn from_degrees(degrees: f64, mirrored: bool) -> Turn {
         let quarters = (degrees / 90.0).round();
-        if !((quarters * 90.0 - degrees).abs() < 0.5) {
+        let off = (quarters * 90.0 - degrees).abs();
+        if off.is_nan() || off >= 0.5 {
             return Turn::default();
         }
         let mut turn = Turn::from_matrix(match (quarters as i64).rem_euclid(4) {

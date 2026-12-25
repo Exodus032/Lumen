@@ -429,7 +429,7 @@ fn read_matrix(r: &mut Reader<'_>) -> Option<Matrix2> {
 fn product(m: Matrix2, n: Matrix2) -> Matrix2 {
     let sum = |x: i32, y: i32, z: i32, w: i32| {
         // (Only the signs are needed.)
-        let sum = (i64::from(x) * i64::from(y) >> 1) + (i64::from(z) * i64::from(w) >> 1);
+        let sum = ((i64::from(x) * i64::from(y)) >> 1) + ((i64::from(z) * i64::from(w)) >> 1);
         sum.signum() as i32
     };
     [

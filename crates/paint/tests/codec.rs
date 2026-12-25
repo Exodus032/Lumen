@@ -133,8 +133,7 @@ fn gif(screen: (u16, u16), frame: (u16, u16, u16, u16), indices: &[u8]) -> Vec<u
 /// broken one.
 #[test]
 fn gif_without_colors_is_transparent() {
-    let pixel =
-        b"GIF89a\x01\0\x01\0\0\0\0!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+    let pixel = b"GIF89a\x01\0\x01\0\0\0\0!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
     let image = decode(pixel).unwrap();
     assert_eq!((image.width, image.height), (1, 1));
     assert_eq!(image.pixels, [0; 4]);

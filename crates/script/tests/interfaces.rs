@@ -1180,22 +1180,10 @@ fn accessors_take_the_windows_objects() {
     check(
         &mut f,
         &[
-            (
-                "[read(Navigator, 'language', navigator) === navigator.language, read(Navigator, 'languages', navigator).length > 0, read(Navigator, 'webdriver', navigator), read(Navigator, 'userAgent', clientInformation) === navigator.userAgent].join()",
-                "true,true,false,true",
-            ),
-            (
-                "[read(Screen, 'width', screen) === screen.width, read(Performance, 'timeOrigin', performance) === performance.timeOrigin, typeof read(History, 'length', history), read(Document, 'readyState', document), typeof read(Storage, 'length', localStorage)].join()",
-                "true,true,number,loading,number",
-            ),
-            (
-                "read(Navigator, 'language', {})",
-                "TypeError: Illegal invocation",
-            ),
-            (
-                "read(Navigator, 'language', Navigator.prototype)",
-                "TypeError: Illegal invocation",
-            ),
+            ("[read(Navigator, 'language', navigator) === navigator.language, read(Navigator, 'languages', navigator).length > 0, read(Navigator, 'webdriver', navigator), read(Navigator, 'userAgent', clientInformation) === navigator.userAgent].join()", "true,true,false,true"),
+            ("[read(Screen, 'width', screen) === screen.width, read(Performance, 'timeOrigin', performance) === performance.timeOrigin, typeof read(History, 'length', history), read(Document, 'readyState', document), typeof read(Storage, 'length', localStorage)].join()", "true,true,number,loading,number"),
+            ("read(Navigator, 'language', {})", "TypeError: Illegal invocation"),
+            ("read(Navigator, 'language', Navigator.prototype)", "TypeError: Illegal invocation"),
         ],
     );
 }

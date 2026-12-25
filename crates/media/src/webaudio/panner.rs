@@ -43,7 +43,8 @@ pub fn stereo_pan(constant: Option<f32>, values: &Block, input: &[Block], output
     let stereo = input.len() > 1;
     let fixed = constant.map(|pan| gains(pan.clamp(-1.0, 1.0) as f64, stereo));
     for (i, pan) in values.iter().enumerate() {
-        let (right, gl, gr) = fixed.unwrap_or_else(|| gains(pan.clamp(-1.0, 1.0) as f64, stereo));
+        let (right, gl, gr) =
+            fixed.unwrap_or_else(|| gains(pan.clamp(-1.0, 1.0) as f64, stereo));
         apply(input, output, i, right, gl, gr);
     }
 }
@@ -146,8 +147,9 @@ impl Settings {
             return 1.0;
         }
         let to_listener = sub(listener, source.position);
-        let cos =
-            dot(to_listener, source.orientation) / length(to_listener) / length(source.orientation);
+        let cos = dot(to_listener, source.orientation)
+            / length(to_listener)
+            / length(source.orientation);
         let angle = cos.clamp(-1.0, 1.0).acos().to_degrees();
         let (inner, outer) = (self.inner_angle.abs() / 2.0, self.outer_angle.abs() / 2.0);
         // NaN: the source is at the listener.
@@ -164,7 +166,8 @@ impl Settings {
     /// Pan position (−1 left to 1 right) and gain of a source.
     pub fn locate(&self, source: &Source, listener: &Listener) -> (f64, f32) {
         let distance = length(sub(source.position, listener.position));
-        let gain = self.distance_gain(distance) * self.cone_gain(source, listener.position);
+        let gain =
+            self.distance_gain(distance) * self.cone_gain(source, listener.position);
         (azimuth(source.position, listener), gain as f32)
     }
 }
@@ -259,20 +262,10 @@ mod tests {
             assert!((power - 0.25).abs() < 1e-6);
         }
         let mut out = [[0.0; QUANTUM]; 2];
-        stereo_pan(
-            Some(-1.0),
-            &values,
-            &[[0.25; QUANTUM], [0.5; QUANTUM]],
-            &mut out,
-        );
+        stereo_pan(Some(-1.0), &values, &[[0.25; QUANTUM], [0.5; QUANTUM]], &mut out);
         assert!((out[0][3] - 0.75).abs() < 1e-6 && out[1][3].abs() < 1e-6);
         // Centred stereo passes through.
-        stereo_pan(
-            Some(0.0),
-            &values,
-            &[[0.25; QUANTUM], [0.5; QUANTUM]],
-            &mut out,
-        );
+        stereo_pan(Some(0.0), &values, &[[0.25; QUANTUM], [0.5; QUANTUM]], &mut out);
         assert!((out[0][3] - 0.25).abs() < 1e-6 && (out[1][3] - 0.5).abs() < 1e-6);
     }
 }
