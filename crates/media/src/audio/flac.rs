@@ -16,6 +16,9 @@ use crate::track_buffer::Sample;
 const WINDOW: u64 = 128 << 10;
 /// No frame is longer than this (65,535 × 8 channels × 4 bytes, uncoded).
 const MAX_FRAME: usize = 3 << 20;
+/// Bytes searched in a row for ends that frame headers do not have: each one
+/// that is there by chance or on purpose costs a search.
+const MAX_VAIN: usize = 32 * MAX_FRAME;
 
 /// The STREAMINFO metadata block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -435,21 +438,33 @@ fn frame_end(data: &[u8], header: &FrameHeader, max_block: u32, last: bool) -> F
 fn frames_in(data: &[u8], offset: u64, max_block: u32, last: bool) -> Vec<(Mark, u32)> {
     let mut out = Vec::new();
     let mut at = 0;
+    let mut vain = 0;
     while let Some(skip) = data[at..].iter().position(|&b| b == 0xFF) {
         at += skip;
-        if let Some(header) = FrameHeader::parse(&data[at..], max_block)
-            && let FrameEnd::At(len) = frame_end(&data[at..], &header, max_block, last)
-        {
-            out.push((
-                Mark {
-                    offset: offset + at as u64,
-                    position: header.first as i64,
-                },
-                header.block,
-            ));
-            at += len;
-        } else {
+        let Some(header) = FrameHeader::parse(&data[at..], max_block) else {
             at += 1;
+            continue;
+        };
+        match frame_end(&data[at..], &header, max_block, last) {
+            FrameEnd::At(len) => {
+                out.push((
+                    Mark {
+                        offset: offset + at as u64,
+                        position: header.first as i64,
+                    },
+                    header.block,
+                ));
+                at += len;
+                vain = 0;
+            }
+            FrameEnd::Damaged(len) => at += len,
+            FrameEnd::Beyond => {
+                vain += data.len() - at;
+                if vain > MAX_VAIN {
+                    break;
+                }
+                at += 1;
+            }
         }
     }
     out
@@ -484,6 +499,8 @@ pub struct FlacDemuxer {
     /// Read position in `buffer`.
     at: usize,
     position: u64,
+    /// See [`MAX_VAIN`].
+    vain: usize,
 }
 
 impl FlacDemuxer {
@@ -522,12 +539,13 @@ impl FlacDemuxer {
             buffer_offset: pos,
             at: 0,
             position: 0,
+            vain: 0,
         };
         if demuxer.total.is_none()
             && let Some(end) = end
         {
             let start = end.saturating_sub(demuxer.window()).max(pos);
-            let tail = source.probe(start, (end - start) as usize)?;
+            let tail = source.probe(start, end.saturating_sub(start) as usize)?;
             demuxer.total = frames_in(&tail, start, info.max_block, true)
                 .last()
                 .map(|(mark, block)| mark.position as u64 + *block as u64);
@@ -625,20 +643,24 @@ impl Demuxer for FlacDemuxer {
             let data = &self.buffer[self.at..];
             let len = match frame_end(data, &header, max_block, last) {
                 FrameEnd::At(len) => len,
+                FrameEnd::Beyond if self.vain > MAX_VAIN => return Ok(None),
                 FrameEnd::Damaged(len) => {
                     self.at += len;
                     continue;
                 }
                 FrameEnd::Beyond if last || data.len() > MAX_FRAME => {
                     // Truncated, or a header by chance: look further on.
+                    self.vain += data.len();
                     self.at += 1;
                     continue;
                 }
                 FrameEnd::Beyond => {
+                    self.vain += data.len();
                     last = !self.fill(source)?;
                     continue;
                 }
             };
+            self.vain = 0;
             let frame = data[..len].to_vec();
             self.at += len;
             let pts = self.time(header.first);

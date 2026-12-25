@@ -9,6 +9,7 @@ resolver = "3"
 members = [
     "crates/av1",
     "crates/common",
+    "crates/damage",
     "crates/net",
     "crates/html",
     "crates/css",
@@ -34,6 +35,7 @@ publish = false
 # --- internal crates ---------------------------------------------------------
 lumen-av1 = { path = "crates/av1" }
 lumen-common = { path = "crates/common" }
+lumen-damage = { path = "crates/damage" }
 lumen-net = { path = "crates/net" }
 lumen-html = { path = "crates/html" }
 lumen-css = { path = "crates/css" }
@@ -235,6 +237,10 @@ debug = "line-tables-only"
 opt-level = 2
 # Dependencies keep their symbols (function names in backtraces), no DWARF.
 debug = false
+# Makes the damaged input of the robustness tests: the readers should be what
+# those tests spend their time on.
+[profile.dev.package.lumen-damage]
+opt-level = 2
 
 [profile.release]
 # panic stays "unwind": a panicking tab thread must not take the browser down.

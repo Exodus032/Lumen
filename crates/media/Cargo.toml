@@ -20,6 +20,8 @@ vp8-encoder.workspace = true
 windows.workspace = true
 
 [dev-dependencies]
+# Damaged input for every reader.
+lumen-damage.workspace = true
 # Checks recordings with a decoder that is not the system's.
 vp8-decoder.workspace = true
 # Examples play a real URL through the network fetcher (not linked into the

@@ -21,6 +21,7 @@ use crate::audio::vorbis::Timing;
 use crate::audio::wav::PcmFormat;
 use crate::convert::Options;
 use crate::mp4::fragment::MAX_SAMPLES;
+use crate::mp4::moov::MAX_TRACKS;
 use crate::mp4::{Codec, Colour, Kind, Matrix, SampleRange};
 
 pub use segment::SegmentParser;
@@ -407,6 +408,8 @@ fn parse_tracks(payload: &[u8]) -> Vec<Track> {
     children(payload)
         .filter(|child| child.id == ID_TRACK_ENTRY)
         .filter_map(|child| parse_track_entry(child.payload))
+        // Every block looks its track up.
+        .take(MAX_TRACKS)
         .collect()
 }
 
@@ -554,7 +557,7 @@ pub fn parse_cues(payload: &[u8], header: &Header, segment_start: u64, out: &mut
                         match position.id {
                             ID_CUE_TRACK => track = ebml::uint(position.payload),
                             ID_CUE_CLUSTER_POSITION => {
-                                cluster = Some(segment_start + ebml::uint(position.payload))
+                                cluster = segment_start.checked_add(ebml::uint(position.payload))
                             }
                             ID_CUE_RELATIVE_POSITION => relative = ebml::uint(position.payload),
                             _ => {}
@@ -745,6 +748,11 @@ fn parse_block(
             let mut sizes = Vec::with_capacity(count);
             let mut previous = first as i64;
             sizes.push(first as usize);
+            // No frame is longer than the block, so the sum stays small.
+            let fits = 0..=payload.len() as i64;
+            if !fits.contains(&previous) {
+                return;
+            }
             for _ in 1..count.saturating_sub(1) {
                 let Some((raw, len)) = ebml::read_vint(payload, pos) else {
                     return;
@@ -752,7 +760,7 @@ fn parse_block(
                 pos += len;
                 let bias = (1i64 << (7 * len - 1)) - 1;
                 previous += raw as i64 - bias;
-                if previous < 0 {
+                if !fits.contains(&previous) {
                     return;
                 }
                 sizes.push(previous as usize);
@@ -768,7 +776,7 @@ fn parse_block(
     let Some(track) = header.track(track_number) else {
         return;
     };
-    let base = (cluster_time + relative as i64) as f64 * header.scale();
+    let base = cluster_time.saturating_add(relative.into()) as f64 * header.scale();
     let mut time = base;
     for size in sizes {
         if payload.len() < pos + size || out.len() >= MAX_SAMPLES {

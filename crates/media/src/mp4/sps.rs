@@ -152,7 +152,7 @@ fn skip_scaling_list(r: &mut BitReader<'_>, size: usize) -> Option<()> {
     for _ in 0..size {
         if next != 0 {
             let delta = r.se()?;
-            next = (last + delta + 256) % 256;
+            next = (i64::from(last) + i64::from(delta)).rem_euclid(256) as i32;
         }
         if next != 0 {
             last = next;
@@ -255,8 +255,8 @@ pub fn parse_sps(nal: &[u8]) -> Option<SpsInfo> {
         crop_b = r.ue()?;
     }
 
-    let coded_w = pic_width_mbs * 16;
-    let coded_h = pic_height_map_units * 16 * (2 - frame_mbs_only);
+    let coded_w = pic_width_mbs.checked_mul(16)?;
+    let coded_h = pic_height_map_units.checked_mul(16 * (2 - frame_mbs_only))?;
     let (sub_w, sub_h) = match chroma_format_idc {
         1 => (2u32, 2u32),
         2 => (2, 1),
@@ -269,10 +269,10 @@ pub fn parse_sps(nal: &[u8]) -> Option<SpsInfo> {
         sub_h * (2 - frame_mbs_only)
     };
     let width = coded_w
-        .saturating_sub((crop_l + crop_r).saturating_mul(crop_unit_x))
+        .saturating_sub(crop_l.saturating_add(crop_r).saturating_mul(crop_unit_x))
         .max(1);
     let height = coded_h
-        .saturating_sub((crop_t + crop_b).saturating_mul(crop_unit_y))
+        .saturating_sub(crop_t.saturating_add(crop_b).saturating_mul(crop_unit_y))
         .max(1);
 
     let mut info = SpsInfo {

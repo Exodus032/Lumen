@@ -356,7 +356,7 @@ impl MpegDemuxer {
         let frames = info.frames.or(if whole {
             Some(count)
         } else {
-            end.map(|end| ((end - first) as f64 / average).round() as u64)
+            end.map(|end| (end.saturating_sub(first) as f64 / average).round() as u64)
         });
         let pcm = frames.map(|frames| frames * header.frames as u64);
         let (lead, limit) = match info.delay {
@@ -408,7 +408,8 @@ impl MpegDemuxer {
                 .first
                 .max(self.origin + (part / 256.0 * *bytes as f64) as u64);
         }
-        self.first + (index as f64 * self.average) as u64
+        self.first
+            .saturating_add((index as f64 * self.average) as u64)
     }
 
     /// Read more bytes behind the buffer; `false` at the end of the file.
@@ -443,7 +444,8 @@ impl Demuxer for MpegDemuxer {
             (Format::Mp3, _) => 20,
             (Format::Adts, _) => 2,
         };
-        let position = (target.max(0.0) * self.header.rate as f64) as u64 + self.lead;
+        let position =
+            ((target.max(0.0) * self.header.rate as f64) as u64).saturating_add(self.lead);
         let index = (position / self.header.frames as u64).saturating_sub(before);
         let known = self.marks.partition_point(|&(_, mark)| mark <= index);
         let (offset, mark) = self.marks[known - 1];

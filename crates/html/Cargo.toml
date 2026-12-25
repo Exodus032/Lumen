@@ -11,3 +11,7 @@ publish.workspace = true
 lumen-common.workspace = true
 html5ever.workspace = true
 encoding_rs.workspace = true
+
+[dev-dependencies]
+# Damaged input for every reader.
+lumen-damage.workspace = true

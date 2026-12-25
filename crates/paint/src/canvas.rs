@@ -172,8 +172,8 @@ impl Surface {
         let (pw, ph) = (p.width() as i32, p.height() as i32);
         let x0 = x.max(0);
         let y0 = y.max(0);
-        let x1 = (x + width as i32).min(pw);
-        let y1 = (y + height as i32).min(ph);
+        let x1 = x.saturating_add_unsigned(width).min(pw);
+        let y1 = y.saturating_add_unsigned(height).min(ph);
         if x1 <= x0 || y1 <= y0 {
             return;
         }
@@ -182,7 +182,7 @@ impl Surface {
         let buf = p.data_mut();
         for py in y0..y1 {
             for px in x0..x1 {
-                let si = ((py - y) as usize * src_w + (px - x) as usize) * 4;
+                let si = (py.abs_diff(y) as usize * src_w + px.abs_diff(x) as usize) * 4;
                 if si + 4 > data.len() {
                     continue;
                 }
@@ -581,8 +581,10 @@ impl<'a> Reader<'a> {
     }
 
     fn u32(&mut self) -> u32 {
-        let b = self.take(4);
-        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        // (Nothing is left of a stream that was cut short.)
+        self.take(4)
+            .first_chunk()
+            .map_or(0, |b| u32::from_le_bytes(*b))
     }
 
     fn f32(&mut self) -> f32 {
@@ -590,7 +592,7 @@ impl<'a> Reader<'a> {
     }
 
     fn take(&mut self, n: usize) -> &'a [u8] {
-        if self.pos + n > self.data.len() {
+        if n > self.data.len() - self.pos {
             self.bad = true;
             return &[];
         }
@@ -632,7 +634,11 @@ impl<'a> Reader<'a> {
         let n = self.u32() as usize;
         let mut stops = Vec::with_capacity(n.min(4096));
         for _ in 0..n {
-            stops.push((self.f32(), self.color()));
+            let stop = (self.f32(), self.color());
+            if self.bad {
+                break;
+            }
+            stops.push(stop);
         }
         stops
     }
@@ -691,7 +697,11 @@ impl<'a> Reader<'a> {
         let n = self.u32() as usize;
         let mut dash = Vec::with_capacity(n.min(1024));
         for _ in 0..n {
-            dash.push(self.f32());
+            let length = self.f32();
+            if self.bad {
+                break;
+            }
+            dash.push(length);
         }
         Line {
             width,
@@ -1185,8 +1195,7 @@ impl<'a> OpCtx<'a> {
                 let style = r.style();
                 let common = r.common();
                 let (x, y, w, h) = (r.f32(), r.f32(), r.f32(), r.f32());
-                if let (Some(style), Some((x, y, w, h))) = (style, norm_rect(x, y, w, h)) {
-                    let path = rect_path(x, y, w, h);
+                if let (Some(style), Some(path)) = (style, rect_path(x, y, w, h)) {
                     self.fill_shape(path, ctm, FillRule::Winding, &style, &common);
                 }
             }
@@ -1196,16 +1205,15 @@ impl<'a> OpCtx<'a> {
                 let line = r.line();
                 let common = r.common();
                 let (x, y, w, h) = (r.f32(), r.f32(), r.f32(), r.f32());
-                if let (Some(style), Some((x, y, w, h))) = (style, norm_rect(x, y, w, h)) {
-                    let path = rect_path(x, y, w, h);
+                if let (Some(style), Some(path)) = (style, rect_path(x, y, w, h)) {
                     self.stroke_shape(path, ctm, &line, &style, &common);
                 }
             }
             8 => {
                 let ctm = r.transform();
                 let (x, y, w, h) = (r.f32(), r.f32(), r.f32(), r.f32());
-                if let Some((x, y, w, h)) = norm_rect(x, y, w, h) {
-                    self.clear_rect(ctm, x, y, w, h);
+                if let Some(path) = rect_path(x, y, w, h) {
+                    self.clear_rect(ctm, &path);
                 }
             }
             9 => {
@@ -1247,8 +1255,7 @@ impl<'a> OpCtx<'a> {
         !r.bad
     }
 
-    fn clear_rect(&mut self, ctm: Transform, x: f32, y: f32, w: f32, h: f32) {
-        let path = rect_path(x, y, w, h);
+    fn clear_rect(&mut self, ctm: Transform, path: &Path) {
         let color = if self.surf.alpha {
             SkColor::TRANSPARENT
         } else {
@@ -1259,7 +1266,7 @@ impl<'a> OpCtx<'a> {
             return;
         };
         pixmap.fill_path(
-            &path,
+            path,
             &Paint {
                 shader: Shader::SolidColor(color),
                 blend_mode: BlendMode::Source,
@@ -1877,8 +1884,10 @@ impl<'a> OpCtx<'a> {
             let Some(image) = self.text.rasterize_glyph(&key) else {
                 continue;
             };
-            let left = x.floor() as i32 + image.left;
-            let top = y.round() as i32 - image.top;
+            // (Far from what can be drawn, but no sum of these overflows.)
+            const FAR: f32 = (1 << 29) as f32;
+            let left = x.floor().clamp(-FAR, FAR) as i32 + image.left;
+            let top = y.round().clamp(-FAR, FAR) as i32 - image.top;
             let (right, bottom) = (left + image.width as i32, top + image.height as i32);
             let a = area.get_or_insert([left, top, right, bottom]);
             *a = [
@@ -1953,12 +1962,10 @@ fn norm_rect(x: f32, y: f32, w: f32, h: f32) -> Option<(f32, f32, f32, f32)> {
     })
 }
 
-fn rect_path(x: f32, y: f32, w: f32, h: f32) -> Path {
-    match Rect::from_xywh(x, y, w, h) {
-        Some(rect) => PathBuilder::from_rect(rect),
-        // An empty path paints nothing.
-        None => PathBuilder::new().finish().expect("empty path"),
-    }
+/// `None` for a rectangle that is empty or has a side beyond all numbers.
+fn rect_path(x: f32, y: f32, w: f32, h: f32) -> Option<Path> {
+    let (x, y, w, h) = norm_rect(x, y, w, h)?;
+    Some(PathBuilder::from_rect(Rect::from_xywh(x, y, w, h)?))
 }
 
 /// What a stroke covers in user space, exact enough after `ctm`.
@@ -2064,6 +2071,8 @@ fn shift_mask(mask: &Mask, dx: i32, dy: i32) -> Mask {
         out.data_mut().copy_from_slice(mask.data());
         return out;
     }
+    // (All of it is out of sight already.)
+    let (dx, dy) = (dx.clamp(-w, w), dy.clamp(-h, h));
     let src = mask.data();
     let dst = out.data_mut();
     for y in 0..h {
