@@ -227,7 +227,13 @@ pub type SourceBufferId = u32;
 pub struct AppendResult {
     /// An initialization segment was parsed.
     pub init_segment: bool,
+    /// Seconds the initialization segment states.
+    pub duration: Option<f64>,
     pub buffered: Vec<(f64, f64)>,
+    /// `SourceBuffer.timestampOffset`: sequence mode moves it.
+    pub timestamp_offset: f64,
+    /// The bytes end inside a media segment.
+    pub in_segment: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -262,6 +268,8 @@ pub trait MediaPlayer {
     /// `SourceBuffer.abort()`.
     fn reset_parser(&mut self, sb: SourceBufferId);
     fn set_timestamp_offset(&mut self, sb: SourceBufferId, offset: f64);
+    /// `SourceBuffer.mode`: `sequence`, or `segments`.
+    fn set_sequence(&mut self, _sb: SourceBufferId, _sequence: bool) {}
     fn set_append_window(&mut self, sb: SourceBufferId, start: f64, end: f64);
     fn change_type(&mut self, sb: SourceBufferId, mime: &str) -> bool;
     fn buffered(&self, sb: SourceBufferId) -> Vec<(f64, f64)>;

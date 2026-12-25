@@ -32,10 +32,11 @@ pub struct FragTrack {
 #[derive(Clone, Debug, Default)]
 pub struct Init {
     pub tracks: Vec<FragTrack>,
+    /// Seconds, when stated.
+    pub duration: Option<f64>,
 }
 
-/// One coded frame with presentation times already offset into the
-/// `MediaSource` timeline.
+/// One coded frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParsedSample {
     pub track_id: u32,
@@ -89,10 +90,6 @@ pub struct SegmentParser {
     taken: usize,
     sequential: u64,
     next_dts: HashMap<u32, u64>,
-    /// Added to every sample timestamp (seconds).
-    pub timestamp_offset: f64,
-    /// `[start, end)` in presentation seconds; samples outside are dropped.
-    pub window: Option<(f64, f64)>,
 }
 
 impl SegmentParser {
@@ -102,6 +99,11 @@ impl SegmentParser {
 
     pub fn init(&self) -> Option<&Init> {
         self.init.as_ref()
+    }
+
+    /// Whether the bytes so far end inside a media segment.
+    pub fn in_segment(&self) -> bool {
+        self.init.is_some() && !(self.pending.is_empty() && self.pending_samples.is_empty())
     }
 
     /// Number of buffered bytes of an incomplete box (diagnostics/tests).
@@ -186,7 +188,10 @@ impl SegmentParser {
                             }
                         })
                         .collect();
-                    let init = Init { tracks };
+                    let init = Init {
+                        tracks,
+                        duration: Some(movie.duration).filter(|&d| d > 0.0),
+                    };
                     self.init = Some(init.clone());
                     out.init = Some(init);
                 }
@@ -221,8 +226,6 @@ impl SegmentParser {
                             &mut self.pending_samples,
                             (&mut self.taken, &mut self.sequential),
                             init,
-                            self.timestamp_offset,
-                            self.window,
                             &mut out.samples,
                         )?;
                     }
@@ -415,8 +418,6 @@ fn resolve_mdat(
     pending: &mut Vec<PendingSample>,
     (taken, sequential): (&mut usize, &mut u64),
     init: &Init,
-    timestamp_offset: f64,
-    window: Option<(f64, f64)>,
     out: &mut Vec<ParsedSample>,
 ) -> Result<(), String> {
     let mut done = 0;
@@ -462,23 +463,11 @@ fn resolve_mdat(
         // The init segment's edit list shifts presentation back by its
         // `media_time` (B-frame delay), like Chrome's MP4 parser.
         let edit = track.edit_start;
-        let mut dts = (sample.dts as i64 - edit) as f64 / ts + timestamp_offset;
-        let mut pts = (sample.dts as i64 + sample.cts - edit) as f64 / ts + timestamp_offset;
-        let dur = sample.dur as f64 / ts;
-        if let Some((start, end)) = window {
-            if pts + dur <= start || pts >= end {
-                continue;
-            }
-            if pts < start {
-                pts = start;
-                dts = dts.max(start);
-            }
-        }
         out.push(ParsedSample {
             track_id: sample.track_id,
-            dts,
-            pts,
-            dur,
+            dts: (sample.dts as i64 - edit) as f64 / ts,
+            pts: (sample.dts as i64 + sample.cts - edit) as f64 / ts,
+            dur: sample.dur as f64 / ts,
             keyframe: sample.keyframe,
             data: data.to_vec(),
         });
@@ -526,37 +515,6 @@ mod tests {
         assert!(one.samples.iter().any(|s| s.keyframe));
         // 2 s at ~30 fps, within the fragment rounding.
         assert!(one.samples.len() >= 50, "{} samples", one.samples.len());
-    }
-
-    #[test]
-    fn timestamp_offset_and_append_window_apply() {
-        let bytes = fixture("tiny-frag-v.mp4");
-        let base = {
-            let mut parser = SegmentParser::new();
-            parser.append(&bytes).expect("append")
-        };
-        let shifted = {
-            let mut parser = SegmentParser::new();
-            parser.timestamp_offset = 5.0;
-            parser.append(&bytes).expect("append")
-        };
-        let a = &base.samples[0];
-        let b = &shifted.samples[0];
-        assert!((b.pts - (a.pts + 5.0)).abs() < 1e-9);
-        assert!((b.dts - (a.dts + 5.0)).abs() < 1e-9);
-
-        let windowed = {
-            let mut parser = SegmentParser::new();
-            parser.timestamp_offset = 5.0;
-            parser.window = Some((5.2, 5.6));
-            parser.append(&bytes).expect("append")
-        };
-        assert!(!windowed.samples.is_empty());
-        for sample in &windowed.samples {
-            assert!(sample.pts >= 5.2 - 1e-9, "{}", sample.pts);
-            assert!(sample.pts < 5.6 + 1e-9, "{}", sample.pts);
-        }
-        assert!(windowed.samples.len() < base.samples.len());
     }
 
     #[test]

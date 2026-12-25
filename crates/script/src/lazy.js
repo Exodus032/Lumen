@@ -4351,11 +4351,17 @@ function mediaSourceList() {
   });
 }
 // A member that changes what is buffered: an ended source goes on.
-function reopen(k, name, attribute) {
-  const what = attribute ? setting(name, 'SourceBuffer') : `Failed to execute '${name}' on 'SourceBuffer': `;
-  changeable(k, what);
+function reopen(k, name) {
+  changeable(k, `Failed to execute '${name}' on 'SourceBuffer': `);
   if (k.ms[KEY].readyState === 'ended') openSourceBuffers(k.ms);
 }
+// One that says where appended samples go; `inside` a media segment it is late.
+function placing(k, name, what) {
+  if (k.ms[KEY].readyState === 'ended') openSourceBuffers(k.ms);
+  if (k.inside) throw domErr('InvalidStateError', `${setting(name, 'SourceBuffer')}The ${what} may not be set while the SourceBuffer's append state is 'PARSING_MEDIA_SEGMENT'.`);
+}
+// Types whose samples have no times of their own.
+const generated = mime => /^\s*audio\/(mpeg|aac)\s*(;|$)/i.test(mime);
 function changeable(k, what) {
   if (k.removed) throw domErr('InvalidStateError', what + 'This SourceBuffer has been removed from the parent media source.');
   if (k.updating) throw domErr('InvalidStateError', what + "This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.");
@@ -4469,9 +4475,6 @@ function update(sb, failed) {
     sb.dispatchEvent(new Event('updateend'));
     const mk = ms[KEY];
     if (failed && mk.readyState === 'open' && !mk.buffers.some(b => b[KEY].updating)) ms.endOfStream('decode');
-    if (failed || !mk.el || !isNaN(mk.duration)) return;
-    const end = M.buffered(mk.player).at(-1);
-    if (end > 0) setDuration(wrap(mk.el), states.get(mk.el), end);
   });
 }
 // Its tracks are known, and play.
@@ -4491,14 +4494,18 @@ function stopUpdate(sb) {
 class SourceBuffer extends EventTarget {
   constructor(ms, id, mime) {
     super();
-    this[KEY] = { ms, id, mime, updating: null, removing: false, offset: 0, start: 0, end: Infinity, mode: 'segments', removed: false };
+    this[KEY] = { ms, id, mime, updating: null, removing: false, offset: 0, start: 0, end: Infinity, mode: generated(mime) ? 'sequence' : 'segments', inside: false, removed: false };
   }
   get mode() { return this[KEY].mode; }
   set mode(v) {
     v = String(v);
     if (v !== 'segments' && v !== 'sequence') return;
-    reopen(this[KEY], 'mode', true);
-    this[KEY].mode = v;
+    const k = this[KEY], what = setting('mode', 'SourceBuffer');
+    changeable(k, what);
+    if (v === 'segments' && generated(k.mime)) throw new TypeError(what + 'The mode value provided (segments) is invalid for a byte stream format that uses generated timestamps.');
+    placing(k, 'mode', 'mode');
+    k.mode = v;
+    M.sequence(k.ms[KEY].player, k.id, v === 'sequence');
   }
   get updating() { return this[KEY].updating !== null; }
   get buffered() {
@@ -4509,9 +4516,9 @@ class SourceBuffer extends EventTarget {
   }
   get timestampOffset() { return this[KEY].offset; }
   set timestampOffset(v) {
-    const d = double(v, setting('timestampOffset', 'SourceBuffer'));
-    const k = this[KEY];
-    reopen(k, 'timestampOffset', true);
+    const what = setting('timestampOffset', 'SourceBuffer'), d = double(v, what), k = this[KEY];
+    changeable(k, what);
+    placing(k, 'timestampOffset', 'timestamp offset');
     k.offset = d;
     const player = k.ms[KEY].player;
     if (player && !k.removed) M.tsOffset(player, k.id, d);
@@ -4544,7 +4551,12 @@ class SourceBuffer extends EventTarget {
     reopen(k, 'appendBuffer');
     const res = M.append(k.ms[KEY].player, k.id, bytes);
     if (res.error === 1) throw domErr('QuotaExceededError', "Failed to execute 'appendBuffer' on 'SourceBuffer': The SourceBuffer is full, and cannot free space to append additional buffers.");
-    if (res.init) activate(this);
+    if (!res.error) { k.offset = res.offset; k.inside = res.inside; }
+    if (res.init) {
+      // (Before any other source says something: for ever.)
+      if (isNaN(k.ms.duration)) changeDuration(k.ms, res.duration ?? Infinity);
+      activate(this);
+    }
     update(this, res.error === 2);
   }
   abort() {
@@ -4554,6 +4566,7 @@ class SourceBuffer extends EventTarget {
     if (k.removing) throw domErr('InvalidStateError', "Failed to execute 'abort' on 'SourceBuffer': The remove() algorithm is still running.");
     stopUpdate(this);
     M.abortSb(mk.player, k.id);
+    k.inside = false;
     k.start = 0;
     k.end = Infinity;
     M.window(mk.player, k.id, 0, Infinity);
@@ -4578,6 +4591,8 @@ class SourceBuffer extends EventTarget {
     if (!M.isTypeSupported(mime) || !player || !M.changeType(player, k.id, mime)) throw domErr('NotSupportedError', `${what}Changing to the type provided ('${mime}') is not supported.`);
     reopen(k, 'changeType');
     k.mime = mime;
+    k.inside = false;
+    if (generated(mime)) k.mode = 'sequence';
   }
 }
 Object.defineProperty(SourceBuffer.prototype, Symbol.toStringTag, { value: 'SourceBuffer', configurable: true });

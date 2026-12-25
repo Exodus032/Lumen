@@ -85,7 +85,10 @@ fn garbage_ogg_is_an_error() {
 /// Frequency of the `index`-th tenth of a second.
 fn pitch(samples: &[f32], rate: usize, index: usize) -> f64 {
     let part = &samples[index * rate / 10..(index + 1) * rate / 10];
-    let crossings = part.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+    let crossings = part
+        .windows(2)
+        .filter(|w| w[0] < 0.0 && w[1] >= 0.0)
+        .count();
     crossings as f64 * 10.0
 }
 
@@ -116,6 +119,69 @@ fn native_flac_decodes() {
     }
 }
 
+/// Chrome's lengths: only what an encoder says it added is cut.
+#[cfg(windows)]
+#[test]
+fn mp3_and_adts_decode_to_chromes_lengths() {
+    for (name, channels, frames, start) in [
+        ("steps-cbr.mp3", 1, 133_632, 1_105),
+        ("steps-info.mp3", 1, 132_300, 0),
+        ("steps-vbr.mp3", 1, 132_300, 0),
+        ("steps.aac", 2, 134_144, 1_024),
+    ] {
+        let out = decode(&fixture(name), 44_100.0).expect(name);
+        assert_eq!(
+            (out.channels.len(), out.frames()),
+            (channels, frames),
+            "{name}"
+        );
+        for second in 0..3 {
+            let frequency = 400.0 + 200.0 * second as f64;
+            let squares: f64 = (4_000..40_000)
+                .map(|i| {
+                    let t = second as f64 + i as f64 / 44_100.0;
+                    let expected = 0.4 * (std::f64::consts::TAU * frequency * t).sin();
+                    let heard = out.channels[0][start + second * 44_100 + i] as f64;
+                    (heard - expected).powi(2)
+                })
+                .sum();
+            // (ffmpeg reads the AAC file alike.)
+            let error = (squares / 36_000.0).sqrt();
+            let limit = if name == "steps.aac" { 0.1 } else { 0.02 };
+            assert!(error < limit, "{name}, second {second}: {error}");
+        }
+    }
+}
+
+/// The sound of an MP4 starts where its edit list says and lasts as long as
+/// its track says; Chrome does so with AAC and FLAC (it cuts the delay of MP3
+/// twice, and plays the padding of Opus).
+#[cfg(windows)]
+#[test]
+fn mp4_sound_starts_and_ends_exactly() {
+    for (name, rate, frames, seconds) in [
+        ("steps.m4a", 44_100, 132_300, 3),
+        ("steps-mp3.mp4", 44_100, 132_300, 3),
+        ("steps-opus.mp4", 48_000, 48_000, 1),
+        ("steps-flac.mp4", 16_000, 16_000, 1),
+    ] {
+        let out = decode(&fixture(name), rate as f64).expect(name);
+        assert_eq!((out.channels.len(), out.frames()), (1, frames), "{name}");
+        for second in 0..seconds {
+            let frequency = 400.0 + 200.0 * second as f64;
+            let squares: f64 = (rate / 10..rate * 9 / 10)
+                .map(|i| {
+                    let t = second as f64 + i as f64 / rate as f64;
+                    let expected = 0.4 * (std::f64::consts::TAU * frequency * t).sin();
+                    (out.channels[0][second * rate + i] as f64 - expected).powi(2)
+                })
+                .sum();
+            let error = (squares / (rate as f64 * 0.8)).sqrt();
+            assert!(error < 0.05, "{name}, second {second}: {error}");
+        }
+    }
+}
+
 /// Every stream of a chained file decodes, at the requested rate.
 #[cfg(windows)]
 #[test]
@@ -123,8 +189,18 @@ fn chained_ogg_decodes_every_stream() {
     let file = [fixture("steps-22050.ogg"), fixture("steps.opus")].concat();
     let out = decode(&file, 48_000.0).expect("chain");
     assert_eq!(out.channels.len(), 1);
-    assert!((out.frames() as i64 - 288_000).abs() <= 2, "{}", out.frames());
-    for (index, frequency) in [(5, 400.0), (15, 600.0), (25, 800.0), (35, 400.0), (55, 800.0)] {
+    assert!(
+        (out.frames() as i64 - 288_000).abs() <= 2,
+        "{}",
+        out.frames()
+    );
+    for (index, frequency) in [
+        (5, 400.0),
+        (15, 600.0),
+        (25, 800.0),
+        (35, 400.0),
+        (55, 800.0),
+    ] {
         let measured = pitch(&out.channels[0], 48_000, index);
         assert!((measured - frequency).abs() <= 20.0, "{index}: {measured}");
     }
@@ -139,7 +215,10 @@ fn surround_channels_are_in_wave_order() {
         assert_eq!((out.channels.len(), out.frames()), (6, 24_000), "{name}");
         for (channel, frequency) in [300.0, 400.0, 500.0, 50.0, 700.0, 800.0].iter().enumerate() {
             let measured = tone(&out.channels[channel], 48_000.0).1;
-            assert!((measured - frequency).abs() < 15.0, "{name} {channel}: {measured}");
+            assert!(
+                (measured - frequency).abs() < 15.0,
+                "{name} {channel}: {measured}"
+            );
         }
     }
 }

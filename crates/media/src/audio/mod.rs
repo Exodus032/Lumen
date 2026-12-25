@@ -1,10 +1,11 @@
-//! Audio-only containers: Ogg (Vorbis, Opus, FLAC), native FLAC and WAV.
+//! Audio-only files: Ogg (Vorbis, Opus, FLAC), native FLAC, WAV, MP3 and ADTS.
 //!
 //! A [`Demuxer`] turns a [`ByteSource`] into coded [`Sample`]s with exact PCM
 //! accounting ([`Span`]). The media element feeds it the streaming range
 //! loader, `decodeAudioData` the whole file in memory.
 
 pub mod flac;
+pub mod mpeg;
 pub mod ogg;
 pub mod opus;
 mod search;
@@ -53,6 +54,9 @@ pub fn open(source: &mut dyn ByteSource) -> Result<Option<Box<dyn Demuxer>>> {
     }
     if let Some(offset) = flac::find_marker(source, &magic)? {
         return Ok(Some(Box::new(flac::FlacDemuxer::open(source, offset)?)));
+    }
+    if let Some(file) = mpeg::MpegDemuxer::open(source, &magic)? {
+        return Ok(Some(Box::new(file)));
     }
     Ok(None)
 }

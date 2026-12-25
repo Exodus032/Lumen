@@ -1777,7 +1777,10 @@ impl MediaPlayer for FakePlayer {
         self.state.appended.lock().unwrap().push(bytes.to_vec());
         Ok(AppendResult {
             init_segment: bytes.starts_with(b"init"),
+            duration: None,
             buffered: self.state.buffered.lock().unwrap().clone(),
+            timestamp_offset: *self.state.timestamp_offset.lock().unwrap(),
+            in_segment: bytes.ends_with(b"half"),
         })
     }
     fn remove(&mut self, _sb: u32, start: f64, end: f64) -> Vec<(f64, f64)> {
@@ -1803,6 +1806,9 @@ impl MediaPlayer for FakePlayer {
     }
     fn set_timestamp_offset(&mut self, _sb: u32, offset: f64) {
         *self.state.timestamp_offset.lock().unwrap() = offset;
+    }
+    fn set_sequence(&mut self, _sb: u32, on: bool) {
+        self.state.calls.lock().unwrap().push(format!("sequence {on}"));
     }
     fn set_append_window(&mut self, _sb: u32, _start: f64, _end: f64) {}
     fn change_type(&mut self, _sb: u32, mime: &str) -> bool {
@@ -1875,7 +1881,7 @@ impl MediaService for FakeMedia {
             || m.contains("ogg")
         {
             CanPlay::No
-        } else if m.contains("avc1.64001f") || m.contains("mp4a.40.2") {
+        } else if m.contains("avc1.64001f") || m.contains("mp4a.40.2") || m == "audio/mpeg" {
             CanPlay::Probably
         } else if m.contains("avc1") || m.contains("mp4a") || m.contains("mp4") {
             CanPlay::Maybe

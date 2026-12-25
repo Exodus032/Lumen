@@ -741,6 +741,43 @@ fn an_ended_source_opens_again() {
     );
 }
 
+/// `mode`, `timestampOffset` and the duration, with Chrome's messages.
+#[test]
+fn append_modes_and_generated_timestamps() {
+    let media = FakeMedia::new();
+    let mut f = source(&media);
+    let why = "window.why = what => { try { what(); return 'ok'; } catch (e) { return e.name + ': ' + e.message; } }; ";
+    assert_eq!(f.eval("sb.mode + ' ' + ms.duration"), "segments NaN");
+    f.run("sb.mode = 'sequence'; sb.timestampOffset = 3; sb.appendBuffer(new TextEncoder().encode('init half'));");
+    // No duration stated: for ever.
+    assert_eq!(
+        f.eval("[sb.mode, sb.timestampOffset, ms.duration].join()"),
+        "sequence,3,Infinity"
+    );
+    assert!(media.player(0).calls().contains(&"sequence true".to_owned()));
+    f.ctx.run_pending(Instant::now());
+    f.run(&format!(
+        "{why} window.inside = [why(() => {{ sb.mode = 'segments'; }}), why(() => {{ sb.timestampOffset = 1; }}), sb.mode, sb.timestampOffset].join('|')"
+    ));
+    assert_eq!(
+        f.eval("inside"),
+        "InvalidStateError: Failed to set the 'mode' property on 'SourceBuffer': The mode may not be set while the SourceBuffer's append state is 'PARSING_MEDIA_SEGMENT'.\
+         |InvalidStateError: Failed to set the 'timestampOffset' property on 'SourceBuffer': The timestamp offset may not be set while the SourceBuffer's append state is 'PARSING_MEDIA_SEGMENT'.\
+         |sequence|3"
+    );
+    f.run("sb.abort(); sb.mode = 'segments'; sb.timestampOffset = 1;");
+    assert_eq!(f.eval("sb.mode + sb.timestampOffset"), "segments1");
+
+    f.run(&format!(
+        "{why} var a = ms.addSourceBuffer('audio/mpeg');
+         window.bare = [a.mode, why(() => {{ a.mode = 'segments'; }}), why(() => {{ a.mode = 'sequence'; }})].join('|')"
+    ));
+    assert_eq!(
+        f.eval("bare"),
+        "sequence|TypeError: Failed to set the 'mode' property on 'SourceBuffer': The mode value provided (segments) is invalid for a byte stream format that uses generated timestamps.|ok"
+    );
+}
+
 #[test]
 fn bytes_that_are_no_media_end_the_source() {
     let media = FakeMedia::new();

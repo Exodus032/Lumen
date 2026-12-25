@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn unsupported_types_stay_no() {
         let engine = MediaEngine::new();
-        assert_eq!(engine.can_play_type("audio/mpeg"), CanPlay::No);
+        assert_eq!(engine.can_play_type("audio/mpeg3"), CanPlay::No);
         assert_eq!(
             engine.can_play_type("video/mp4; codecs=\"av01\""),
             CanPlay::No

@@ -23,7 +23,7 @@ use crate::frame_queue::{Decoded, FrameQueue};
 use crate::idle::{Idle, Use};
 use crate::mime;
 use crate::mp4::{self, Codec, Colour, Kind};
-use crate::segment::{Container, SegmentParser};
+use crate::segment::SegmentParser;
 use crate::source::RangeLoader;
 use crate::source_track::{Buffer, SourceTrack};
 use crate::surface::Surface;
@@ -43,8 +43,8 @@ const MAX_SAMPLE: u32 = 32 << 20;
 /// PCM kept ahead of the device (seconds).
 const PCM_AHEAD: f64 = 0.5;
 /// Coded audio decoded in front of a start position (seconds): Opus and
-/// Vorbis need earlier packets to converge.
-const PREROLL: f64 = 0.1;
+/// Vorbis need earlier packets to converge, an MP3 frame may need twenty.
+const PREROLL: f64 = 0.55;
 /// Progressive read-ahead kept in the track buffers: so many bytes if they
 /// are enough seconds, else up to the most. A video that was never played
 /// needs little more than its first frame.
@@ -488,8 +488,6 @@ struct SourceBufferState {
     id: SourceBufferId,
     kind: Kind,
     parser: SegmentParser,
-    timestamp_offset: f64,
-    window: Option<(f64, f64)>,
 }
 
 /// One media element's player. Lives on the tab thread.
@@ -847,13 +845,7 @@ impl MediaPlayer for Player {
         self.source_buffers.push(SourceBufferState {
             id,
             kind,
-            parser: SegmentParser::new(if mime::is_webm(mime) {
-                Container::Webm
-            } else {
-                Container::Mp4
-            }),
-            timestamp_offset: 0.0,
-            window: None,
+            parser: SegmentParser::new(mime::container(mime)?),
         });
         match kind {
             Kind::Video => self.shared.has_video.store(true, Ordering::Release),
@@ -893,13 +885,11 @@ impl MediaPlayer for Player {
                 return Err(AppendError::QuotaExceeded);
             }
         }
-        let parsed = {
-            let state = &mut self.source_buffers[index];
-            state.parser.timestamp_offset = state.timestamp_offset;
-            state.parser.window = state.window;
-            state.parser.append(bytes).map_err(AppendError::Decode)?
-        };
+        let parser = &mut self.source_buffers[index].parser;
+        let parsed = parser.append(bytes).map_err(AppendError::Decode)?;
+        let (timestamp_offset, in_segment) = (parser.timestamp_offset(), parser.in_segment());
         let init_segment = parsed.init.is_some();
+        let duration = parsed.init.as_ref().and_then(|init| init.duration);
         let mut codec = None;
         if let Some(init) = &parsed.init {
             let track = init.tracks.iter().find(|t| t.kind == kind);
@@ -983,7 +973,10 @@ impl MediaPlayer for Player {
         self.signal.notify();
         Ok(AppendResult {
             init_segment,
+            duration,
             buffered,
+            timestamp_offset,
+            in_segment,
         })
     }
 
@@ -1016,15 +1009,19 @@ impl MediaPlayer for Player {
 
     fn set_timestamp_offset(&mut self, sb: SourceBufferId, offset: f64) {
         if let Some(state) = self.source_buffers.iter_mut().find(|s| s.id == sb) {
-            state.timestamp_offset = offset;
-            state.parser.timestamp_offset = offset;
+            state.parser.set_timestamp_offset(offset);
+        }
+    }
+
+    fn set_sequence(&mut self, sb: SourceBufferId, sequence: bool) {
+        if let Some(state) = self.source_buffers.iter_mut().find(|s| s.id == sb) {
+            state.parser.set_sequence(sequence);
         }
     }
 
     fn set_append_window(&mut self, sb: SourceBufferId, start: f64, end: f64) {
         if let Some(state) = self.source_buffers.iter_mut().find(|s| s.id == sb) {
-            state.window = Some((start, end));
-            state.parser.window = Some((start, end));
+            state.parser.set_window(start, end);
         }
     }
 
@@ -1042,12 +1039,10 @@ impl MediaPlayer for Player {
         if kind != state.kind {
             return false;
         }
-        state.parser.switch(if mime::is_webm(mime) {
-            Container::Webm
-        } else {
-            Container::Mp4
-        });
-        state.parser.clear_init();
+        let Some(container) = mime::container(mime) else {
+            return false;
+        };
+        state.parser.switch(container);
         true
     }
 
@@ -1801,6 +1796,10 @@ struct PcmQueue {
     /// Media time after the last queued frame ([`Self::place`]d ones);
     /// `None` until [`Self::start`].
     end: Option<f64>,
+    /// Nothing was placed since then.
+    fresh: bool,
+    /// Decoded samples that lie in front of it ([`Self::extend`]).
+    early: usize,
 }
 
 impl PcmQueue {
@@ -1809,6 +1808,15 @@ impl PcmQueue {
         self.rate = rate.max(1);
         self.channels = channels.max(1);
         self.end = Some(time);
+        self.fresh = true;
+        self.early = 0;
+    }
+
+    /// Queue what follows without a place of its own.
+    fn extend(&mut self, pcm: &[f32]) {
+        let cut = self.early.min(pcm.len());
+        self.early -= cut;
+        self.samples.extend(&pcm[cut..]);
     }
 
     fn stop(&mut self) {
@@ -1831,8 +1839,9 @@ impl PcmQueue {
         let end = self.end.unwrap_or(time);
         let offset = ((time - end) * self.rate as f64).round() as i64;
         let frames = pcm.len() / channels;
-        // Positions rounded to milliseconds jitter without a real gap.
-        let jitter = self.rate as i64 / 200;
+        // Positions rounded to milliseconds jitter without a real gap (the
+        // first one is exact).
+        let jitter = if self.fresh { 0 } else { self.rate as i64 / 200 };
         if frames == 0 && offset <= jitter {
             return;
         }
@@ -1846,6 +1855,7 @@ impl PcmQueue {
                 return;
             }
         }
+        self.fresh = false;
         self.samples.extend(&pcm[from * channels..]);
         self.end = Some(time + frames as f64 / self.rate as f64);
     }
@@ -2046,10 +2056,15 @@ fn run_audio(
                     if exact == Some(true) {
                         slot.buffer.seek(audio_base - PREROLL);
                     } else if let Some(first) = slot.buffer.peek().map(|s| s.pts) {
-                        // Appended sound that starts a little later.
-                        let frames = (first - audio_base).max(0.0) * f64::from(pcm.rate);
-                        let silence = frames as usize * usize::from(pcm.channels);
-                        pcm.samples.extend(std::iter::repeat_n(0.0, silence));
+                        // Appended sound that starts a little later, or a
+                        // packet that began before.
+                        let frames = (first - audio_base) * f64::from(pcm.rate);
+                        let samples = frames.abs() as usize * usize::from(pcm.channels);
+                        if frames < 0.0 {
+                            pcm.early = samples;
+                        } else {
+                            pcm.samples.extend(std::iter::repeat_n(0.0, samples));
+                        }
                     }
                 }
             }
@@ -2120,7 +2135,7 @@ fn run_audio(
                     }
                 };
                 match sample.span {
-                    None => pcm.samples.extend(decoded),
+                    None => pcm.extend(&decoded),
                     Some(span) => {
                         let channels = pcm.channels as usize;
                         let (kept, late) = span.cut(decoded.len() / channels);
@@ -3059,7 +3074,7 @@ fn fetch_webm(
     }
 }
 
-/// Progressive Ogg, FLAC and WAV: stream the demuxer's samples into the audio
+/// Progressive Ogg, FLAC, WAV, MP3 and ADTS: stream the demuxer's samples into the audio
 /// buffer. A seek repositions the demuxer.
 fn fetch_audio(
     shared: &Arc<Shared>,
