@@ -1458,14 +1458,14 @@ I.getters(ResizeObserverEntry.prototype, Object.fromEntries(
 // --- PerformanceObserver ---------------------------------------------------
 // Entries are queued and the callback runs in a microtask (Chrome delivers
 // them after the task that recorded the entry).
-// Chrome's supported entry types. `element` and `long-animation-frame` are
-// accepted, but never recorded.
+// Chrome's supported entry types. `long-animation-frame` is accepted, but
+// never recorded.
 // (`vitals` may be here already: a page touched `LayoutShift` first.)
 I.observeVitals ??= types => { I.loadChunk('vitals'); I.observeVitals(types); };
 //# part observer
 const PERF_TYPES = ['element', 'event', 'first-input', 'largest-contentful-paint', 'layout-shift',
   'long-animation-frame', 'longtask', 'mark', 'measure', 'navigation', 'paint', 'resource', 'visibility-state'];
-const VITAL_TYPES = ['event', 'first-input', 'largest-contentful-paint', 'layout-shift', 'longtask', 'visibility-state'];
+const VITAL_TYPES = ['element', 'event', 'first-input', 'largest-contentful-paint', 'layout-shift', 'longtask', 'visibility-state'];
 const OBS = Symbol('perf-observer');
 const observerStates = new Set();
 let observerScheduled = false;
@@ -2327,16 +2327,74 @@ function scrollArgs(a, b) {
   if (a && typeof a === 'object') return [a.left, a.top, a.behavior];
   return [a, b];
 }
-function scrollApply(el, a, b, relative) {
-  const cur = isRootish(el) ? scrollPos() : scrollInfoOf(el);
-  if (!cur) return;
-  const [l, t] = scrollArgs(a, b);
-  const ok = v => v !== undefined && v !== null && !Number.isNaN(+v);
-  const x = ok(l) ? (relative ? cur[0] + +l : +l) : cur[0];
-  const y = ok(t) ? (relative ? cur[1] + +t : +t) : cur[1];
-  if (isRootish(el)) scrollToPoint(x, y);
-  else N.setScroll(el[ID], x, y);
+// --- Smooth scrolling: Blink's programmatic scroll, an ease-in-out whose time
+// goes with the square root of the distance.
+const GLIDES = new Map(); // scroller's node id (-1: the document) → how to end it
+const offsetsOf = el => (el ? scrollInfoOf(el) : scrollPos());
+const scrollEl = (el, x, y) => { if (el) N.setScroll(el[ID], x, y); else scrollToPoint(x, y); };
+// Where a scroll of `el` to `x`, `y` ends.
+function reach(el, x, y) {
+  const a = el ? scrollInfoOf(el) : null, size = a ? [a[2], a[3], a[4], a[5]] : [...N.docSize(), ...N.viewport()];
+  return [Math.max(0, Math.min(+x || 0, size[0] - size[2])), Math.max(0, Math.min(+y || 0, size[1] - size[3]))];
 }
+const easeInOut = t => N.easing('ease-in-out', t);
+// Resolves to whether something else moved the scroller.
+function glide(el, x, y) {
+  const id = el ? el[ID] : -1, [x0, y0] = offsetsOf(el);
+  if (GLIDES.has(id)) GLIDES.get(id)();
+  [x, y] = reach(el, x, y);
+  const far = Math.max(Math.abs(x - x0), Math.abs(y - y0));
+  if (far < 1 || document.hidden || N.matchMedia('(prefers-reduced-motion: reduce)')) { scrollEl(el, x, y); return Promise.resolve(false); }
+  const duration = Math.min(Math.sqrt(far), 43.2) / 60 * 1000;
+  return new Promise(done => {
+    const end = interrupted => { GLIDES.delete(id); done(interrupted); };
+    let start = null, at = [x0, y0], over = false;
+    GLIDES.set(id, () => { over = true; end(true); });
+    const step = now => {
+      if (over) return;
+      const o = offsetsOf(el);
+      if (!o || Math.abs(o[0] - at[0]) > 1 || Math.abs(o[1] - at[1]) > 1) { end(true); return; }
+      start ??= now;
+      const t = Math.min(1, (now - start) / duration), k = t < 1 ? easeInOut(t) : 1;
+      scrollEl(el, x0 + (x - x0) * k, y0 + (y - y0) * k);
+      const to = offsetsOf(el);
+      at = [to[0], to[1]];
+      if (t < 1) I.requestFrame(step); else end(false);
+    };
+    I.requestFrame(step);
+  });
+}
+const smooth = (el, behavior) => behavior === 'smooth' || (behavior !== 'instant' && N.cs((el || document.documentElement)[ID], null, 'scroll-behavior') === 'smooth');
+// A scroll to `x`, `y`; `el` null: of the document.
+function scrollBox(el, x, y, behavior = 'auto') {
+  if (smooth(el, behavior)) return glide(el, x, y);
+  const id = el ? el[ID] : -1;
+  if (GLIDES.has(id)) GLIDES.get(id)();
+  scrollEl(el, x, y);
+  return false;
+}
+const BEHAVIORS = ['auto', 'instant', 'smooth'], PLACES = ['center', 'end', 'nearest', 'start'];
+const oneOf = (value, list, key, dictionary, type, on) => {
+  if (value === undefined) return list[0];
+  if (!list.includes(value = String(value))) throw new TypeError(`${on}Failed to read the '${key}' property from '${dictionary}': The provided value '${value}' is not a valid enum value of type ${type}.`);
+  return value;
+};
+async function scrollApply(el, args, relative, method) {
+  const on = `Failed to execute '${method}' on '${el ? 'Element' : 'Window'}': `;
+  let [a, b] = args, behavior = 'auto';
+  if (args.length < 2) {
+    if (a !== undefined && a !== null && typeof a !== 'object' && typeof a !== 'function') throw new TypeError(`${on}The provided value is not of type 'ScrollToOptions'.`);
+    const o = a ?? {};
+    behavior = oneOf(o.behavior, BEHAVIORS, 'behavior', 'ScrollOptions', 'ScrollBehavior', on);
+    a = o.left; b = o.top;
+  } else { a = Number(a) || 0; b = Number(b) || 0; }
+  const box = el && !isRootish(el) ? el : null, cur = offsetsOf(box);
+  if (!cur) return { interrupted: false };
+  // (What is no finite number does not move.)
+  const to = (v, at) => (v === undefined ? at : (Number.isFinite(v = Number(v)) ? v : 0) + (relative ? at : 0));
+  return { interrupted: await scrollBox(box, to(a, cur[0]), to(b, cur[1]), behavior) };
+}
+I.scrollWindow = (args, relative, method) => scrollApply(null, args, relative, method);
 function px(v) { return parseFloat(v) || 0; }
 // Entry `at` of `N.offsets` without the borders; Chrome's `client*` of a table
 // includes them (`tables`).
@@ -2409,7 +2467,23 @@ I.blurRemoved = (id, inner) => {
 // Scroll `el` into view: its scroll containers, then the document.
 function scrollInto(el, block, inline) {
   const p = N.scrollInto(el[ID], block, inline);
-  if (p.length) scrollToPoint(p[0], p[1]);
+  if (p.length) scrollBox(null, p[0], p[1]);
+}
+// The same for script, which may ask for a motion.
+async function scrollIntoSight(el, block, inline, behavior) {
+  const boxes = [];
+  for (let n = el.parentNode; n; n = n.parentNode || n.host) if (n.nodeType === 1 && !isRootish(n)) { const o = scrollInfoOf(n); if (o) boxes.push([n, o]); }
+  const p = N.scrollInto(el[ID], block, inline), moves = [];
+  for (const [box, o] of boxes) {
+    const now = scrollInfoOf(box);
+    if (!now || (now[0] === o[0] && now[1] === o[1])) continue;
+    if (smooth(box, behavior)) scrollEl(box, o[0], o[1]);
+    moves.push(scrollBox(box, now[0], now[1], behavior));
+  }
+  if (p.length) moves.push(scrollBox(null, p[0], p[1], behavior));
+  let interrupted = false;
+  for (const m of moves) if (await m) interrupted = true;
+  return { interrupted };
 }
 // The rest of a fragment navigation `N.navigate` committed.
 I.fragmentNavigated = replace => {
@@ -2425,7 +2499,7 @@ I.fragmentNavigated = replace => {
     N.focusStart(target);
   }
   const p = N.fragmentPoint();
-  if (p.length) scrollToPoint(p[0], p[1]);
+  if (p.length) scrollBox(null, p[0], p[1]);
 };
 function moveFocus(to, reveal) {
   const prevId = N.focused();
@@ -2506,23 +2580,22 @@ getters(Element.prototype, {
       return new Proxy(t, ATTR_MAP_TRAPS);
     });
   },
+  elementTiming: [function () { return N.getAttr(nid(this), 'elementtiming') ?? ''; }, function (v) { setAttr(nid(this), 'elementtiming', String(v)); }],
   scrollTop: [function () {
     if (isRootish(this)) return scrollPos()[1];
     const s = scrollInfoOf(this);
     return s ? Math.round(s[1]) : 0;
   }, function (v) {
-    if (isRootish(this)) { scrollToPoint(scrollPos()[0], +v || 0); return; }
-    const s = scrollInfoOf(this);
-    if (s) N.setScroll(this[ID], s[0], +v || 0);
+    const box = isRootish(this) ? null : this, s = offsetsOf(box);
+    if (s) scrollBox(box, s[0], +v || 0);
   }],
   scrollLeft: [function () {
     if (isRootish(this)) return scrollPos()[0];
     const s = scrollInfoOf(this);
     return s ? Math.round(s[0]) : 0;
   }, function (v) {
-    if (isRootish(this)) { scrollToPoint(+v || 0, scrollPos()[1]); return; }
-    const s = scrollInfoOf(this);
-    if (s) N.setScroll(this[ID], +v || 0, s[1]);
+    const box = isRootish(this) ? null : this, s = offsetsOf(box);
+    if (s) scrollBox(box, +v || 0, s[1]);
   }],
   scrollWidth() {
     if (isRootish(this)) return Math.round(N.docSize()[0]);
@@ -2535,12 +2608,12 @@ getters(Element.prototype, {
     return s ? Math.round(s[3]) : Math.max(clientSize(this, 4, 'top', 'bottom'), N.overflowSize(this[ID])[1] || 0);
   },
   clientWidth() {
-    if (this === document.documentElement) return N.viewport()[0];
+    if (this === document.documentElement) return I.frameHidden() ? 0 : N.viewport()[0];
     const s = scrollInfoOf(this);
     return s ? Math.round(s[4]) : clientSize(this, 3, 'left', 'right', true);
   },
   clientHeight() {
-    if (this === document.documentElement) return N.viewport()[1];
+    if (this === document.documentElement) return I.frameHidden() ? 0 : N.viewport()[1];
     const s = scrollInfoOf(this);
     return s ? Math.round(s[5]) : clientSize(this, 4, 'top', 'bottom', true);
   },
@@ -2591,8 +2664,8 @@ defineProps(Element.prototype, {
     this.attributes[KEY][1].delete(s[1]);
     return attr;
   },
-  getHTML() { return this.innerHTML; },
-  setHTMLUnsafe(html) { if (I.sink) html = I.sink.html(html, 'Element', 'setHTMLUnsafe'); const id = nid(this); I.replaceChildrenWith(id, () => N.setInnerHTML(id, String(html))); },
+  getHTML(options = {}) { return I.getHTML(this, options, 'Element'); },
+  setHTMLUnsafe(html) { if (I.sink) html = I.sink.html(html, 'Element', 'setHTMLUnsafe'); I.setHTMLUnsafe(this, String(html)); },
   insertAdjacentHTML(pos, html) {
     const id = nid(this);
     const p = N.parent(id);
@@ -2625,20 +2698,21 @@ defineProps(Element.prototype, {
     return new DOMRect(x0 - sp[0], y0 - sp[1], x1 - x0, y1 - y0);
   },
   getClientRects() { const sp = scrollPos(); return rectList(rectsOf(nid(this)).map(r => new DOMRect(r[0] - sp[0], r[1] - sp[1], r[2], r[3]))); },
-  scrollIntoView(arg) {
-    const block = arg && typeof arg === 'object'
-      ? arg.block || 'start'
-      : arg === false ? 'end' : 'start';
-    const inline = arg && typeof arg === 'object' ? arg.inline || 'nearest' : 'nearest';
-    scrollInto(this, String(block), String(inline));
+  async scrollIntoView(arg) {
+    const on = "Failed to execute 'scrollIntoView' on 'Element': ";
+    const o = arg !== null && typeof arg === 'object' ? arg : {};
+    const behavior = oneOf(o.behavior, BEHAVIORS, 'behavior', 'ScrollOptions', 'ScrollBehavior', on);
+    const block = o.block === undefined ? (arg === false ? 'end' : 'start') : oneOf(o.block, PLACES, 'block', 'ScrollIntoViewOptions', 'ScrollLogicalPosition', on);
+    const inline = o.inline === undefined ? 'nearest' : oneOf(o.inline, PLACES, 'inline', 'ScrollIntoViewOptions', 'ScrollLogicalPosition', on);
+    return scrollIntoSight(this, block, inline, behavior);
   },
   scrollIntoViewIfNeeded(center) {
     const align = center === false ? 'nearest' : 'if-needed';
     scrollInto(this, align, align);
   },
-  scroll(a, b) { scrollApply(this, a, b, false); },
-  scrollTo(a, b) { scrollApply(this, a, b, false); },
-  scrollBy(a, b) { scrollApply(this, a, b, true); },
+  async scroll(...args) { return scrollApply(this, args, false, 'scroll'); },
+  async scrollTo(...args) { return scrollApply(this, args, false, 'scrollTo'); },
+  async scrollBy(...args) { return scrollApply(this, args, true, 'scrollBy'); },
   // Shadow DOM, Web Animations: the `wc` chunk.
   attachShadow(init) { return wc().attachShadow(this, init); },
   animate(...args) { return wc().animate(this, ...args); },
@@ -2942,7 +3016,10 @@ htmlClass('HTMLSlotElement', ['slot'], p => {
   defineProps(p, {
     assignedNodes(o) { return wc().assignedNodes(this, o, false); },
     assignedElements(o) { return wc().assignedNodes(this, o, true); },
-    assign() {},
+    assign(...nodes) {
+      for (const n of nodes) if (n === null || typeof n !== 'object' || !(ID in n) || (n.nodeType !== 1 && n.nodeType !== 3)) throw new TypeError("Failed to execute 'assign' on 'HTMLSlotElement': The provided value is not of type '(Element or Text)'.");
+      wc().assignTo(this, nodes);
+    },
   });
 });
 htmlClass('HTMLMetaElement', ['meta'], p => reflect(p, [['name'], ['content'], ['httpEquiv', 'http-equiv'], ['media']]));
@@ -3495,10 +3572,21 @@ function liteWrapper(f) {
 }
 // Documents without a response or a string to parse.
 I.blankDocument = d => { for (const k of ['URL', 'documentURI']) Object.defineProperty(d, k, { value: 'about:blank', configurable: true }); return d; };
+I.setHTMLUnsafe = (node, html) => { const id = N.content(nid(node)); I.replaceChildrenWith(id, () => N.setInnerHTML(id, html, true)); if (I.shadowsMade) I.shadowsMade(); };
+I.getHTML = (node, options, on) => {
+  if (options === null || typeof options !== 'object') { if (options != null) throw new TypeError(`Failed to execute 'getHTML' on '${on}': The provided value is not of type 'GetHTMLOptions'.`); options = {}; }
+  const { serializableShadowRoots = false, shadowRoots = [] } = options, roots = [];
+  I.loadChunk('wc');
+  for (const r of shadowRoots) {
+    if (!(r instanceof I.ShadowRoot)) throw new TypeError(`Failed to execute 'getHTML' on '${on}': Failed to read the 'shadowRoots' property from 'GetHTMLOptions': Failed to convert value to 'ShadowRoot'.`);
+    roots.push(nid(r));
+  }
+  return N.getHTML(N.content(nid(node)), !!serializableShadowRoots, roots);
+};
 I.parseHTML = html => {
   if (I.sink) html = I.sink.html(html, 'Document', 'parseHTMLUnsafe');
   const d = liteDocument(), root = N.elementChildIds(d[ID])[0];
-  I.replaceChildrenWith(root, () => N.setInnerHTML(root, String(html)));
+  I.replaceChildrenWith(root, () => N.setInnerHTML(root, String(html), true));
   return d;
 };
 I.liteWrapper = liteWrapper;
@@ -3655,10 +3743,11 @@ defineProps(Document.prototype, {
   createEvent(kind) {
     const k = String(kind).toLowerCase().replace(/s$/, '');
     const C = { event: Event, htmlevent: Event, uievent: UIEvent, mouseevent: MouseEvent, keyboardevent: KeyboardEvent, focusevent: FocusEvent, customevent: CustomEvent, messageevent: MessageEvent, errorevent: ErrorEvent, popstateevent: PopStateEvent, hashchangeevent: HashChangeEvent, pointerevent: PointerEvent, inputevent: InputEvent, progressevent: ProgressEvent, wheelevent: WheelEvent }[k];
-    if (k === 'textevent') return new G.TextEvent('', { [KEY]: 1 });
-    if (k === 'beforeunloadevent') return new I.BeforeUnloadEvent('', { [KEY]: 1 });
-    if (!C) throw domErr('NotSupportedError', `The provided event type ('${kind}') is invalid.`);
-    return new C('');
+    const own = { textevent: G.TextEvent, beforeunloadevent: I.BeforeUnloadEvent }[k];
+    if (!C && !own) throw domErr('NotSupportedError', `The provided event type ('${kind}') is invalid.`);
+    const ev = own ? new own('', { [KEY]: 1 }) : new C('');
+    I.evs(ev).uninitialized = true;
+    return ev;
   },
   createRange() { return new G.Range(); },
   createTreeWalker(root, whatToShow = 0xffffffff, filter = null) { return treeWalker(root, whatToShow, filter); },
@@ -7631,6 +7720,7 @@ const serverTiming = header => Object.freeze((header ? header.match(/(?:[^,"]|"(
 // An entry type this engine never records (`elementtiming` is not
 // supported): pages test `instanceof` or feature-detect it.
 class PerformanceElementTiming extends PerformanceEntry { constructor() { illegal(); } }
+I.PerformanceElementTiming = PerformanceElementTiming;
 for (const [C, tag] of [[PerformanceEntry, 'PerformanceEntry'], [PerformanceMark, 'PerformanceMark'], [PerformanceMeasure, 'PerformanceMeasure'],
   [PerformanceNavigationTiming, 'PerformanceNavigationTiming'], [PerformanceResourceTiming, 'PerformanceResourceTiming'], [PerformancePaintTiming, 'PerformancePaintTiming'],
   [PerformanceElementTiming, 'PerformanceElementTiming']]) {
@@ -7774,8 +7864,8 @@ const performanceMembers = {
   get navigation() { return perfNavigation; },
   get eventCounts() { return I.eventTiming.counts; },
   get interactionCount() { return I.eventTiming.interactions; },
-  // Chrome's non-standard `MemoryInfo` (a heap well under its limit).
-  get memory() { return perfMemory; },
+  // Chrome's non-standard `MemoryInfo`: the heap now.
+  get memory() { return Object.create(memoryInfo.prototype, { [KEY]: { value: N.heap() } }); },
   toJSON() { return { timeOrigin: this.timeOrigin }; },
 };
 getters(Performance.prototype, { onresourcetimingbufferfull: [function () { return getHandler(this, 'resourcetimingbufferfull'); }, function (f) { setHandler(this, 'resourcetimingbufferfull', f); }] });
@@ -7788,7 +7878,16 @@ for (const [k, v] of [['TYPE_NAVIGATE', 0], ['TYPE_RELOAD', 1], ['TYPE_BACK_FORW
 }
 Object.defineProperty(PerformanceNavigation.prototype, Symbol.toStringTag, { value: 'PerformanceNavigation', configurable: true });
 const perfNavigation = Object.create(PerformanceNavigation.prototype);
-const perfMemory = { jsHeapSizeLimit: 4294967296, totalJSHeapSize: 33554432, usedJSHeapSize: 25165824 };
+// (Rounded, as Chrome does, so that the size of one object cannot be told;
+// the engine takes from the system what it uses.)
+const heapUsed = v => Math.min(Math.ceil(v[KEY][1] / 100000) * 100000, v[KEY][0]);
+const memoryInfo = { MemoryInfo: class { constructor() { illegal(); } } }.MemoryInfo;
+getters(memoryInfo.prototype, {
+  totalJSHeapSize() { return heapUsed(this); },
+  usedJSHeapSize() { return heapUsed(this); },
+  jsHeapSizeLimit() { return this[KEY][0]; },
+});
+Object.defineProperty(memoryInfo.prototype, Symbol.toStringTag, { value: 'MemoryInfo', configurable: true });
 for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(performanceMembers))) {
   Object.defineProperty(Performance.prototype, k, Object.assign(d, { enumerable: true }));
 }
@@ -8214,9 +8313,9 @@ const isClosed = id => W.info(id)[0];
 getters(ShadowRoot.prototype, {
   mode() { return isClosed(nid(this)) ? 'closed' : 'open'; },
   delegatesFocus() { return W.info(nid(this))[1]; },
-  slotAssignment() { return 'named'; },
-  clonable() { return false; },
-  serializable() { return false; },
+  slotAssignment() { return W.info(nid(this))[4] ? 'manual' : 'named'; },
+  clonable() { return W.info(nid(this))[2]; },
+  serializable() { return W.info(nid(this))[3]; },
   host() { return wrap(W.host(nid(this))); },
   innerHTML: [function () { return N.innerHTML(nid(this)); }, function (v) { if (I.sink) v = I.sink.setHtml(v, 'ShadowRoot', 'innerHTML'); const id = nid(this); replaceChildrenWith(id, () => N.setInnerHTML(id, nstr(v))); }],
   activeElement() {
@@ -8246,13 +8345,19 @@ defineProps(ShadowRoot.prototype, {
   },
   elementFromPoint(x, y) { return I.hitElement(x, y, nid(this)); },
   elementsFromPoint(x, y) { return I.hitElements(x, y, nid(this)); },
-  getHTML() { return this.innerHTML; },
-  setHTMLUnsafe(v) { if (I.sink) v = I.sink.html(v, 'ShadowRoot', 'setHTMLUnsafe'); rawInnerHTML(this, String(v)); },
+  getHTML(options = {}) { return I.getHTML(this, options, 'ShadowRoot'); },
+  setHTMLUnsafe(v) { if (I.sink) v = I.sink.html(v, 'ShadowRoot', 'setHTMLUnsafe'); I.setHTMLUnsafe(this, String(v)); },
 });
 function attachShadow(el, init) {
-  const mode = init && init.mode;
-  if (mode !== 'open' && mode !== 'closed') throw new TypeError(`Failed to execute 'attachShadow' on 'Element': The provided value '${mode}' is not a valid enum value of type ShadowRootMode.`);
-  const r = W.attach(nid(el), mode === 'closed', !!init.delegatesFocus);
+  const fail = why => new TypeError(`Failed to execute 'attachShadow' on 'Element': ${why}`), read = "Failed to read the '", from = "' property from 'ShadowRootInit': ";
+  if (init === null || (typeof init !== 'object' && typeof init !== 'function')) throw fail("The provided value is not of type 'ShadowRootInit'.");
+  // (Web IDL reads them by name.)
+  const { clonable, delegatesFocus, mode } = init;
+  if (mode === undefined) throw fail(`${read}mode${from}Required member is undefined.`);
+  if (`${mode}` !== 'open' && `${mode}` !== 'closed') throw fail(`${read}mode${from}The provided value '${mode}' is not a valid enum value of type ShadowRootMode.`);
+  const { serializable, slotAssignment = 'named' } = init;
+  if (`${slotAssignment}` !== 'named' && `${slotAssignment}` !== 'manual') throw fail(`${read}slotAssignment${from}The provided value '${slotAssignment}' is not a valid enum value of type SlotAssignmentMode.`);
+  const r = W.attach(nid(el), `${mode}` === 'closed', (delegatesFocus ? 1 : 0) | (clonable ? 2 : 0) | (serializable ? 4 : 0) | (`${slotAssignment}` === 'manual' ? 8 : 0));
   shadows = true;
   return wrap(r);
 }
@@ -8272,6 +8377,11 @@ function assignedSlotOf(n) {
 function assignedNodes(slot, o, elementsOnly) {
   const out = W.assigned(nid(slot), !!(o && o.flatten)).map(wrap);
   return elementsOnly ? out.filter(n => n.nodeType === 1) : out;
+}
+// `slot.assign()`: a tree with manual assignment shows the nodes there.
+function assignTo(slot, nodes) {
+  const before = W.assigned(nid(slot), false).join();
+  for (const s of W.assignNodes(nid(slot), nodes.map(nid))) if (s !== slot[ID] || W.assigned(s, false).join() !== before) slotChanged(s);
 }
 // Event targets as seen from each node of the propagation path.
 function retargeter(target) {
@@ -10247,7 +10357,7 @@ function framesObject() {
 }
 
 I.WC = {
-  W, attachShadow, shadowRootOf, assignedSlotOf, assignedNodes, retargeter, trimRelated, sheetOf, styleSheets, adopted, setAdopted, timeline, animate, animationsOf, frameWindow,
+  W, attachShadow, assignTo, shadowRootOf, assignedSlotOf, assignedNodes, retargeter, trimRelated, sheetOf, styleSheets, adopted, setAdopted, timeline, animate, animationsOf, frameWindow,
 };
 I.assign(I, { ShadowRoot, frameWindowById, parentWindow, framesObject, parentFramesObject, blankFrameMarkup, registerProperty });
 for (const [C, tag] of [[ShadowRoot, 'ShadowRoot'], [CustomElementRegistry, 'CustomElementRegistry'], [CSSStyleSheet, 'CSSStyleSheet'], [Animation, 'Animation'], [CSSAnimation, 'CSSAnimation'], [CSSTransition, 'CSSTransition'], [AnimationTimeline, 'AnimationTimeline'], [AnimationEffect, 'AnimationEffect'], [KeyframeEffect, 'KeyframeEffect'], [DocumentTimeline, 'DocumentTimeline'], [CSSRuleList, 'CSSRuleList'], [MediaList, 'MediaList'], [CSSRule, 'CSSRule'], [CSSStyleRule, 'CSSStyleRule'], [CSSGroupingRule, 'CSSGroupingRule'], [CSSConditionRule, 'CSSConditionRule'], [CSSMediaRule, 'CSSMediaRule'], [CSSSupportsRule, 'CSSSupportsRule'], [CSSContainerRule, 'CSSContainerRule'], [CSSScopeRule, 'CSSScopeRule'], [CSSPropertyRule, 'CSSPropertyRule'], [CSSLayerBlockRule, 'CSSLayerBlockRule'], [CSSLayerStatementRule, 'CSSLayerStatementRule'], [CSSImportRule, 'CSSImportRule'], [CSSFontFaceRule, 'CSSFontFaceRule'], [CSSKeyframesRule, 'CSSKeyframesRule'], [CSSKeyframeRule, 'CSSKeyframeRule'], [CSSPageRule, 'CSSPageRule'], [CSSNamespaceRule, 'CSSNamespaceRule'],
@@ -12557,6 +12667,28 @@ const search = (records, key) => {
   while (lo < hi) { const mid = (lo + hi) >>> 1; if (cmp(records[mid].key, key) < 0) lo = mid + 1; else hi = mid; }
   return lo;
 };
+// `getAll(query, count)` and its form with options; the records (or index
+// entries) `list` gives for the query, in the asked direction.
+class IDBRecord { constructor() { illegal(); } }
+getters(IDBRecord.prototype, { key() { return this[KEY].key; }, primaryKey() { return this[KEY].primaryKey; }, value() { return this[KEY].value; } });
+const DIRECTIONS = ['next', 'nextunique', 'prev', 'prevunique'];
+function manyOf(list, query, count, all) {
+  let direction = 'next';
+  const plain = query !== null && typeof query === 'object' && !isRange(query) && !Array.isArray(query) && !(query instanceof Date) && !ArrayBuffer.isView(query) && Object.prototype.toString.call(query) !== '[object ArrayBuffer]';
+  if (all && query !== undefined && query !== null && !plain) throw new TypeError(`${N.failed()}The provided value is not of type 'IDBGetAllOptions'.`);
+  const number = (v, from) => { if (v === undefined) return 0; v = Math.trunc(Number(v)); if (!(v >= 0 && v <= 0xffffffff)) throw new TypeError(`${N.failed()}${from}Value is outside the 'unsigned long' value range.`); return v; };
+  if (plain || all) {
+    const o = query ?? {}, from = k => `Failed to read the '${k}' property from 'IDBGetAllOptions': `;
+    const n = number(o.count, from('count')), d = o.direction;
+    if (d !== undefined && !DIRECTIONS.includes(String(d))) throw new TypeError(`${N.failed()}${from('direction')}The provided value '${d}' is not a valid enum value of type IDBCursorDirection.`);
+    count = n; direction = d === undefined ? 'next' : String(d); query = o.query;
+  } else count = number(count, '');
+  let found = list(query ?? undefined);
+  if (direction.endsWith('unique')) found = found.filter((r, i) => !i || cmp(r.key, found[i - 1].key) !== 0);
+  if (direction.startsWith('prev')) found = found.slice().reverse();
+  return count ? found.slice(0, count) : found;
+}
+const recordOf = (key, primaryKey, value) => { const r = Object.create(IDBRecord.prototype); r[KEY] = { key: copyKey(key), primaryKey: copyKey(primaryKey), value: cloneValue(value) }; return r; };
 const select = (records, query) => {
   if (query === undefined) return records.slice();
   if (isRange(query)) return records.filter(r => query.includes(r.key));
@@ -12904,6 +13036,20 @@ getters(IDBObjectStore.prototype, {
   transaction() { return txOf(this); },
   indexNames() { return stringList([...storeOf(this).indexes.keys()].sort()); },
 });
+const manyFrom = (o, query, count, all, value) => {
+  const tx = txOf(o), sd = storeOf(o);
+  txActive(tx, false);
+  const found = manyOf(q => select(sd.records, q), query, count, all), req = mkRequest(o, tx);
+  finishSuccess(req, found.map(value));
+  return req;
+};
+const manyIn = (index, query, count, all, value) => {
+  const o = index[KEY];
+  txActive(o.tx, false);
+  const found = manyOf(q => idxSelect(o.idx, q), query, count, all), req = mkRequest(index, o.tx);
+  finishSuccess(req, found.map(value));
+  return req;
+};
 defineProps(IDBObjectStore.prototype, {
   add(value, key) { return storeWrite(this, value, key, false); },
   put(value, key) { return storeWrite(this, value, key, true); },
@@ -12944,26 +13090,9 @@ defineProps(IDBObjectStore.prototype, {
     finishSuccess(req, r ? copyKey(r.key) : undefined);
     return req;
   },
-  getAll(query, count) {
-    const tx = txOf(this), sd = storeOf(this);
-    txActive(tx, false);
-    const req = mkRequest(this, tx);
-    const n = count === undefined ? Infinity : +count >>> 0;
-    const out = [];
-    for (const r of select(sd.records, query)) { if (out.length >= n) break; out.push(cloneValue(r.value)); }
-    finishSuccess(req, out);
-    return req;
-  },
-  getAllKeys(query, count) {
-    const tx = txOf(this), sd = storeOf(this);
-    txActive(tx, false);
-    const req = mkRequest(this, tx);
-    const n = count === undefined ? Infinity : +count >>> 0;
-    const out = [];
-    for (const r of select(sd.records, query)) { if (out.length >= n) break; out.push(copyKey(r.key)); }
-    finishSuccess(req, out);
-    return req;
-  },
+  getAll(query, count) { return manyFrom(this, query, count, false, r => cloneValue(r.value)); },
+  getAllKeys(query, count) { return manyFrom(this, query, count, false, r => copyKey(r.key)); },
+  getAllRecords(options) { return manyFrom(this, options, undefined, true, r => recordOf(r.key, r.key, r.value)); },
   count(query) {
     const tx = txOf(this), sd = storeOf(this);
     txActive(tx, false);
@@ -13093,8 +13222,9 @@ getters(IDBIndex.prototype, {
 defineProps(IDBIndex.prototype, {
   get(query) { const o = this[KEY]; txActive(o.tx, false); const req = mkRequest(this, o.tx); const e = idxSelect(o.idx, query)[0]; finishSuccess(req, e ? cloneValue(e.value) : undefined); return req; },
   getKey(query) { const o = this[KEY]; txActive(o.tx, false); const req = mkRequest(this, o.tx); const e = idxSelect(o.idx, query)[0]; finishSuccess(req, e ? copyKey(e.primaryKey) : undefined); return req; },
-  getAll(query, count) { const o = this[KEY]; txActive(o.tx, false); const req = mkRequest(this, o.tx); const n = count === undefined ? Infinity : +count >>> 0; const out = []; for (const e of idxSelect(o.idx, query)) { if (out.length >= n) break; out.push(cloneValue(e.value)); } finishSuccess(req, out); return req; },
-  getAllKeys(query, count) { const o = this[KEY]; txActive(o.tx, false); const req = mkRequest(this, o.tx); const n = count === undefined ? Infinity : +count >>> 0; const out = []; for (const e of idxSelect(o.idx, query)) { if (out.length >= n) break; out.push(copyKey(e.primaryKey)); } finishSuccess(req, out); return req; },
+  getAll(query, count) { return manyIn(this, query, count, false, e => cloneValue(e.value)); },
+  getAllKeys(query, count) { return manyIn(this, query, count, false, e => copyKey(e.primaryKey)); },
+  getAllRecords(options) { return manyIn(this, options, undefined, true, e => recordOf(e.key, e.primaryKey, e.value)); },
   count(query) { const o = this[KEY]; txActive(o.tx, false); const req = mkRequest(this, o.tx); finishSuccess(req, idxSelect(o.idx, query).length); return req; },
   openCursor(query, direction) { return openCursor(this, query, direction, true); },
   openKeyCursor(query, direction) { return openCursor(this, query, direction, false); },
@@ -13322,7 +13452,7 @@ defineProps(IDBFactory.prototype, {
   cmp(a, b) { return cmp(copyKey(a), copyKey(b)); },
 });
 const factory = Object.create(IDBFactory.prototype);
-({ indexedDB: factory, IDBFactory, IDBRequest, IDBOpenDBRequest, IDBDatabase, IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBKeyRange, IDBVersionChangeEvent });
+({ indexedDB: factory, IDBFactory, IDBRequest, IDBOpenDBRequest, IDBDatabase, IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBKeyRange, IDBRecord, IDBVersionChangeEvent });
 }
 //# chunk audio
 'use strict';
@@ -14744,7 +14874,7 @@ HighlightRegistry.prototype.forEach:1 History.prototype.go:0 History.prototype.p
 IDBCursor.prototype.continue:0 IDBFactory.prototype.open:1 IDBIndex.prototype.count:0 IDBIndex.prototype.getAll:0
 IDBIndex.prototype.getAllKeys:0 IDBIndex.prototype.openCursor:0 IDBIndex.prototype.openKeyCursor:0 IDBKeyRange.bound:2
 IDBKeyRange.lowerBound:1 IDBKeyRange.upperBound:1 IDBObjectStore.prototype.add:1 IDBObjectStore.prototype.count:0
-IDBObjectStore.prototype.getAll:0 IDBObjectStore.prototype.getAllKeys:0 IDBObjectStore.prototype.openCursor:0
+IDBObjectStore.prototype.getAll:0 IDBObjectStore.prototype.getAllKeys:0 IDBObjectStore.prototype.getAllRecords:0 IDBIndex.prototype.getAllRecords:0 IDBObjectStore.prototype.openCursor:0
 IDBObjectStore.prototype.openKeyCursor:0 IDBObjectStore.prototype.put:1 Image:0 ImageData:2 InputDeviceCapabilities:0 KeyframeEffect:1
 LockManager.prototype.request:2 MediaList:0 MediaMetadata:0 MediaSession.prototype.setCameraActive:1
 MediaSession.prototype.setMicrophoneActive:1 MediaSource.prototype.endOfStream:0 MediaStream:0 MediaStreamAudioDestinationNode:1

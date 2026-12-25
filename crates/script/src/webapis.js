@@ -430,6 +430,9 @@ define(PerformanceEventTiming, ['processingStart', 'processingEnd', 'cancelable'
 getters(PerformanceEventTiming.prototype, { target() { const t = this[KEY].target; return t && t.isConnected ? t : null; } });
 define(LargestContentfulPaint, ['renderTime', 'loadTime', 'size', 'id', 'url', 'paintTime', 'presentationTime'], ['paintTime', 'presentationTime', 'size', 'renderTime', 'loadTime', 'id', 'url']);
 getters(LargestContentfulPaint.prototype, { element() { return shown(this[KEY].node); } });
+define(I.PerformanceElementTiming, ['renderTime', 'loadTime', 'intersectionRect', 'identifier', 'naturalWidth', 'naturalHeight', 'id', 'url', 'paintTime', 'presentationTime'],
+  ['paintTime', 'presentationTime', 'renderTime', 'loadTime', 'intersectionRect', 'identifier', 'naturalWidth', 'naturalHeight', 'id', 'url']);
+getters(I.PerformanceElementTiming.prototype, { element() { return shown(this[KEY].node); } });
 define(LayoutShift, ['value', 'hadRecentInput', 'lastInputTime', 'sources'], ['value', 'hadRecentInput', 'lastInputTime', 'sources']);
 define(LayoutShiftAttribution, ['previousRect', 'currentRect']);
 I.defineProps(LayoutShiftAttribution.prototype, { toJSON() { return { previousRect: this.previousRect, currentRect: this.currentRect }; } });
@@ -448,6 +451,12 @@ const entryOf = row => {
     if (url) { const r = I.performance.getEntriesByName(url, 'resource')[0]; if (r) loadTime = r.responseEnd; }
     return make(LargestContentfulPaint, '', 'largest-contentful-paint', at, 0, { renderTime: at, paintTime: at, presentationTime: at, loadTime, size, id: el ? el.id : '', url, node });
   }
+  if (kind === 8) {
+    const [node, identifier, id, x, y, width, height, naturalWidth, naturalHeight] = row.slice(3), image = naturalWidth !== undefined, el = wrap(node);
+    const url = image && el ? String(el.currentSrc || el.src || '') : '', r = url && I.performance.getEntriesByName(url, 'resource')[0];
+    return make(I.PerformanceElementTiming, image ? 'image-paint' : 'text-paint', 'element', at, 0, { renderTime: at, paintTime: at, presentationTime: at, loadTime: r ? r.responseEnd : image ? at : 0,
+      intersectionRect: new I.geometry.DOMRectReadOnly(x, y, width, height), identifier, naturalWidth: naturalWidth ?? 0, naturalHeight: naturalHeight ?? 0, id, url, node });
+  }
   if (kind === 2) {
     const [value, hadRecentInput, moved] = row.slice(3);
     const sources = moved.map(m => {
@@ -462,7 +471,7 @@ const entryOf = row => {
   return make(PerformanceLongTaskTiming, 'self', 'longtask', round(row[3]), Math.round(row[4]), { attribution });
 };
 let last = 0;
-const kept = { 'largest-contentful-paint': [], 'layout-shift': [], longtask: [] };
+const kept = { element: [], 'largest-contentful-paint': [], 'layout-shift': [], longtask: [] };
 const poll = notify => {
   for (const row of N.vitals(last)) {
     last = row[0];
@@ -478,7 +487,7 @@ const T = I.eventTiming;
 T.entry = r => r.entry || (r.entry = timing(r));
 // The entries `observe({ type, buffered: true })` starts with, and from now
 // on notifications of `type`.
-const KINDS = { 'largest-contentful-paint': 1, 'layout-shift': 2, longtask: 4 };
+const KINDS = { 'largest-contentful-paint': 1, 'layout-shift': 2, longtask: 4, element: 8 };
 I.observeVitals = types => {
   let kinds = 0;
   for (const t of types) kinds |= KINDS[t] || 0;

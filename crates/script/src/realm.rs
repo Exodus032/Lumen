@@ -31,6 +31,7 @@ unsafe extern "C" {
     fn JS_CallPrefix(ctx: *mut qjs::JSContext) -> qjs::JSValue;
     fn JS_IllegalConstructor(ctx: *mut qjs::JSContext) -> qjs::JSValue;
     fn JS_MarkLink(obj: qjs::JSValueConst);
+    fn JS_GetHeapSize(ctx: *mut qjs::JSContext) -> usize;
     fn JS_CallRealmHook(
         ctx: *mut qjs::JSContext,
         id: i32,
@@ -157,6 +158,12 @@ pub(crate) fn call_prefix<'js>(ctx: &Ctx<'js>) -> Value<'js> {
 pub(crate) fn mark_late_own(object: &Value<'_>, late: bool) {
     // SAFETY: a live value; the call only sets a flag.
     unsafe { JS_MarkLateOwn(object.as_raw(), late) };
+}
+
+/// The bytes the runtime's heap holds.
+pub(crate) fn heap_size(ctx: &Ctx<'_>) -> usize {
+    // SAFETY: a live context; the call only reads a counter.
+    unsafe { JS_GetHeapSize(ctx.as_raw().as_ptr()) }
 }
 
 /// Script sees the target of the proxy `object` in its place in prototype

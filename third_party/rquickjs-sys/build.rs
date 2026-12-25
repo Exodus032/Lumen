@@ -132,6 +132,7 @@ fn main() {
         "builtin-iterator-zip-keyed.h",
         "builtin-iterator-zip.h",
         "callsite.h",
+        "v8-date.h",
         "cutils.h",
         "dtoa.h",
         "libregexp-opcode.h",

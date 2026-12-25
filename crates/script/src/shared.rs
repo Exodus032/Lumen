@@ -607,7 +607,7 @@ impl RealmRegistry {
     }
 
     /// The live realm of document `doc`.
-    fn shared_of_doc(&self, doc: u32) -> Option<Rc<Shared>> {
+    pub(crate) fn shared_of_doc(&self, doc: u32) -> Option<Rc<Shared>> {
         let contexts = self.contexts.borrow();
         contexts
             .values()

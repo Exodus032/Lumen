@@ -446,9 +446,13 @@ pub(crate) struct DocState {
     pub(crate) child_realms: Option<Rc<dyn lumen_common::script::ChildRealms>>,
     /// Starts an `about:blank` frame from script (see
     /// [`crate::engine::Engine::install_frame_starter`]).
-    pub(crate) frame_starter: Option<Rc<dyn Fn(NodeId) -> bool>>,
+    pub(crate) frame_starter: Option<Rc<dyn Fn(NodeId, bool) -> bool>>,
     /// Frames script started that the engine has not listed yet.
     pub(crate) started_frames: Vec<crate::frames::StartedFrame>,
+    /// Those it discarded before that (their script may still be running),
+    /// and the elements whose listed frame is to go.
+    pub(crate) discarded_frames: Vec<crate::frames::StartedFrame>,
+    pub(crate) moved_frames: Vec<NodeId>,
     /// The document's frame elements, as of the tree version they were
     /// read at.
     pub(crate) frame_specs: crate::frames::FrameSpecs,
@@ -673,6 +677,8 @@ impl DocState {
             child_realms: None,
             frame_starter: None,
             started_frames: Vec::new(),
+            discarded_frames: Vec::new(),
+            moved_frames: Vec::new(),
             frame_specs: Default::default(),
             doc,
         };
@@ -3916,6 +3922,10 @@ impl ScriptHost for DocState {
         self.vitals.shifts = true;
     }
 
+    fn observe_element_paints(&mut self) {
+        self.vitals.elements = true;
+    }
+
     fn session_entry(&self) -> SessionEntry {
         self.entry.clone()
     }
@@ -4431,7 +4441,7 @@ impl ScriptHost for DocState {
             .post_to_sibling(key, message, target_origin, &self.doc.origin())
     }
 
-    fn frame_starter(&self) -> Option<Rc<dyn Fn(NodeId) -> bool>> {
+    fn frame_starter(&self) -> Option<Rc<dyn Fn(NodeId, bool) -> bool>> {
         self.frame_starter.clone()
     }
 }

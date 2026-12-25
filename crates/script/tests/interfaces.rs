@@ -697,6 +697,12 @@ fn platform_objects_have_no_foreign_properties() {
                   document.implementation.createHTMLDocument('').location].join(); })()",
                 "false,true,function,true,",
             ),
+            // The heap's real size.
+            (
+                "(() => { const m = performance.memory, used = m.usedJSHeapSize; globalThis.big = Array.from({ length: 1e5 }, (_, i) => ({ i })); const now = performance.memory;\
+                  return [Object.keys(Object.getPrototypeOf(m)).join(), String(m), own(m), used > 0, m.usedJSHeapSize - used < 1e6, now.usedJSHeapSize - used >= 5e6, now.usedJSHeapSize <= now.totalJSHeapSize && now.totalJSHeapSize <= now.jsHeapSizeLimit].join('|'); })()",
+                "totalJSHeapSize,usedJSHeapSize,jsHeapSizeLimit|[object MemoryInfo]||true|true|true|true",
+            ),
             // The defaults of constructed events, and `click()`.
             (
                 "(() => { const e = new PointerEvent('x'), m = new MouseEvent('x', { button: 2 }); return [e.pointerId, e.pointerType, e.isPrimary, e.width, e.which, m.which].join(); })()",

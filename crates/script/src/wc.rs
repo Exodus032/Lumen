@@ -168,7 +168,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                     ctx: Ctx<'js>,
                     raw: u32,
                     closed: bool,
-                    delegates: bool|
+                    options: u32|
      -> Result<u32> {
         sh.with_doc_mut(|d| {
             let host = node(&ctx, d, raw)?;
@@ -181,7 +181,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                 return Err(Exception::throw_dom(
                     &ctx,
                     "NotSupportedError",
-                    "Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow",
+                    "This element does not support attachShadow",
                 ));
             }
             let data = ShadowRootData {
@@ -190,13 +190,28 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                 } else {
                     ShadowRootMode::Open
                 },
-                delegates_focus: delegates,
+                delegates_focus: options & 1 != 0,
+                clonable: options & 2 != 0,
+                serializable: options & 4 != 0,
+                manual_slots: options & 8 != 0,
+                declarative: false,
             };
+            let made = d.shadow_root(host).and_then(|r| d.shadow_root_data(r));
+            if made.is_some_and(|m| m.declarative && m.mode != data.mode) {
+                return Err(Exception::throw_dom(
+                    &ctx,
+                    "NotSupportedError",
+                    "The requested mode does not match the existing declarative shadow root's mode",
+                ));
+            }
+            if let Some(root) = d.take_declarative_shadow(host) {
+                return Ok(root.index() as u32);
+            }
             d.attach_shadow(host, data).map(|r| r.index() as u32).ok_or_else(|| {
                 Exception::throw_dom(
                     &ctx,
                     "NotSupportedError",
-                    "Failed to execute 'attachShadow' on 'Element': Shadow root cannot be created on a host which already hosts a shadow tree.",
+                    "Shadow root cannot be created on a host which already hosts a shadow tree.",
                 )
             })
         })
@@ -207,11 +222,20 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
      -> Result<Nullable<u32>> {
         sh.with_doc(|d| Ok(opt(d.shadow_root(node(&ctx, d, raw)?))))
     });
-    // [closed, delegatesFocus] of a shadow root; empty for other nodes.
+    // [closed, delegatesFocus, clonable, serializable, manual slots] of a
+    // shadow root; empty for other nodes.
     def!("info", |sh, ctx: Ctx<'js>, raw: u32| -> Result<Vec<bool>> {
         sh.with_doc(|d| {
             Ok(d.shadow_root_data(node(&ctx, d, raw)?)
-                .map(|data| vec![data.mode == ShadowRootMode::Closed, data.delegates_focus])
+                .map(|data| {
+                    vec![
+                        data.mode == ShadowRootMode::Closed,
+                        data.delegates_focus,
+                        data.clonable,
+                        data.serializable,
+                        data.manual_slots,
+                    ]
+                })
                 .unwrap_or_default())
         })
     });
@@ -260,12 +284,34 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
      -> Result<Nullable<u32>> {
         sh.with_doc(|d| {
             let (host, n) = (node(&ctx, d, host)?, node(&ctx, d, n)?);
+            let root = d.shadow_root(host).and_then(|r| d.shadow_root_data(r));
+            if root.is_some_and(|d| d.manual_slots) {
+                return Ok(opt(d.assigned_slot(n)));
+            }
             let name = match d.element(n) {
                 Some(e) => e.attr("slot").unwrap_or(""),
                 None if d.node(n).is_text() => "",
                 None => return Ok(Nullable(None)),
             };
             Ok(opt(d.shadow_root(host).and_then(|r| d.find_slot(r, name))))
+        })
+    });
+    // `slot.assign()`: the slots whose nodes may be others now.
+    def!("assignNodes", |sh,
+                         ctx: Ctx<'js>,
+                         slot: u32,
+                         nodes: Vec<u32>|
+     -> Result<Vec<u32>> {
+        sh.with_doc_mut(|d| {
+            let slot = node(&ctx, d, slot)?;
+            let mut list = Vec::with_capacity(nodes.len());
+            for n in nodes {
+                let n = node(&ctx, d, n)?;
+                if !list.contains(&n) {
+                    list.push(n);
+                }
+            }
+            Ok(ids(d.assign_nodes(slot, list)))
         })
     });
     // Slots in shadow trees inside `root` (inclusive) that have assigned nodes.
@@ -452,10 +498,7 @@ mod tests {
         d.append_child(NodeId::ROOT, html);
         let host = d.create_element("x-a", vec![Attribute::new("id", "h")]);
         d.append_child(html, host);
-        let open = ShadowRootData {
-            mode: ShadowRootMode::Open,
-            delegates_focus: false,
-        };
+        let open = ShadowRootData::default();
         let root = d.attach_shadow(host, open).unwrap();
         let inner = d.create_element("b", vec![]);
         d.append_child(root, inner);

@@ -1,0 +1,13 @@
+[
+["uninitialised","DOMException InvalidStateError: Failed to execute 'dispatchEvent' on 'EventTarget': The event provided is uninitialized."],
+["initialised",true],
+["without a type",true],
+["while dispatched","DOMException InvalidStateError: Failed to execute 'dispatchEvent' on 'EventTarget': The event is already being dispatched."],
+["deleted handler","[true,true,false,{\"value\":1,\"writable\":true,\"enumerable\":true,\"configurable\":true}]"],
+["elementTiming","[\"\",\"<p elementtiming=\\\"x\\\"></p>\"]"],
+["element timing","[[\"text-paint\",\"element\",0,\"words\",\"one\",\"one\",0,0,true,true,false,\"\"],[\"image-paint\",\"element\",0,\"pic\",\"two\",\"two\",20,10,true,true,true,\"data:image/svg+xml\"]]"],
+["where","[30,60,50,40]"],
+["fields","[\"name\",\"entryType\",\"startTime\",\"duration\",\"navigationId\",\"paintTime\",\"presentationTime\",\"renderTime\",\"loadTime\",\"intersectionRect\",\"identifier\",\"naturalWidth\",\"naturalHeight\",\"id\",\"url\"]"],
+["not in the timeline","0"],
+["table finished","yes"]
+]

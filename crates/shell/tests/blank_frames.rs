@@ -399,7 +399,7 @@ f.onload = () => loads++;
 document.body.appendChild(f);
 const w = f.contentWindow, d = f.contentDocument, log = [loads, d.URL, d.compatMode];
 log.push(w.eval('window === self && Array === [].constructor'), w.Array !== Array, new w.Function('return this')() === w);
-log.push(String(w.document.createElement), typeof w.performance.now(), w.innerWidth, w.outerWidth === outerWidth && outerWidth > 0);
+log.push(String(w.document.createElement), typeof w.performance.now(), w.innerWidth + d.documentElement.clientWidth, w.outerWidth === outerWidth && outerWidth > 0);
 const s = d.createElement('script');
 s.textContent = 'window.ran = 1';
 d.body.appendChild(s);
@@ -423,6 +423,39 @@ const state = () => [w.closed, w.parent === window, w.top === top, w.frameElemen
 const before = state();
 f.remove();
 document.title = ['done', before, state(), w.parent, w.top, w.frameElement, d.defaultView, f.contentWindow].join('|');
+</script>"#;
+
+/// An iframe that is inserted again gets a new window and loads again, in
+/// the same task or later, itself or with what holds it; its old window is
+/// closed.
+const MOVED: &str = r#"<body><div id=a></div><div id=b></div><script>
+const f = document.createElement('iframe'), g = document.createElement('iframe'), log = [];
+let loads = 0, own = 0;
+f.onload = () => loads++;
+g.onload = () => { own++; g.contentWindow.ran = (g.contentWindow.ran || 0) + 1; };
+g.srcdoc = '<p>text</p>';
+b.append(g);
+a.append(f);
+const first = f.contentWindow;
+first.mark = 1;
+f.contentDocument.body.append('old');
+document.body.append(f);
+const second = f.contentWindow;
+log.push(loads, second !== first, first.closed, second.closed, second.mark, f.contentDocument.body.textContent === '');
+let fired = 0;
+second.setTimeout(() => fired++, 200);
+setTimeout(() => {
+  second.mark = 2;
+  a.append(f);
+  document.body.append(b);
+  const third = f.contentWindow;
+  third.mark = 3;
+  log.push(loads, third !== second, second.closed, own);
+  setTimeout(() => {
+    log.push(f.contentWindow === third, f.contentWindow.mark, own, g.contentWindow.ran, g.contentDocument.body.textContent, fired, frames.length);
+    document.title = ['done', ...log].join('|');
+  }, 500);
+}, 150);
 </script>"#;
 
 /// `load` and `pageshow` are the window's, with the document as target.
@@ -505,6 +538,14 @@ fn removed_frames_are_closed() {
     assert_eq!(
         run_page(REMOVED).as_deref(),
         Some("done|false,true,true,true,true|true,false,false,false,false|||||")
+    );
+}
+
+#[test]
+fn frames_inserted_again_load_again() {
+    assert_eq!(
+        run_page(MOVED).as_deref(),
+        Some("done|2|true|true|false||true|3|true|true|1|true|3|2|1|text|0|2")
     );
 }
 

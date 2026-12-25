@@ -865,8 +865,9 @@ fn connected_steps(d: &Document, added: &[NodeId]) -> Vec<NodeId> {
 
 /// Start the browsing contexts of `frames` through the host
 /// ([`ScriptHost::frame_starter`]; the host is not borrowed meanwhile: the
-/// frame's engine runs inside). Returns the started ones.
-fn start_frames(sh: &Shared, frames: Vec<NodeId>) -> Vec<u32> {
+/// frame's engine runs inside). Returns the started ones. `inserted`: they
+/// just got their place in the document.
+fn start_frames(sh: &Shared, frames: Vec<NodeId>, inserted: bool) -> Vec<u32> {
     if frames.is_empty() {
         return Vec::new();
     }
@@ -875,7 +876,7 @@ fn start_frames(sh: &Shared, frames: Vec<NodeId>) -> Vec<u32> {
     };
     frames
         .into_iter()
-        .filter(|&f| start(f))
+        .filter(|&f| start(f, inserted))
         .map(|f| f.index() as u32)
         .collect()
 }
@@ -1605,7 +1606,7 @@ pub(crate) fn flush_document_write(s: &Shared, script: NodeId, markup: &str) {
     let in_head = doc.element(parent).is_some_and(|e| e.is("head"));
     let body = doc.body().filter(|_| in_head);
     doc.set_writing(true);
-    let nodes = html.parse_fragment(doc, body.unwrap_or(parent), markup);
+    let nodes = html.parse_fragment_with_shadows(doc, body.unwrap_or(parent), markup);
     doc.set_writing(false);
     let tail = |cell: &std::cell::Cell<Option<NodeId>>, doc: &Document, parent| {
         cell.get().filter(|&t| doc.node(t).parent() == Some(parent))
@@ -2237,7 +2238,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                 let frame = sh.with_doc(|d| d.element(id).is_some_and(|e| e.is("iframe")));
                 if !frame {
                     run_inserted_scripts(&ctx, &sh, &[id], &report)?;
-                } else if !start_frames(&sh, vec![id]).is_empty()
+                } else if !start_frames(&sh, vec![id], true).is_empty()
                     && let Some(loaded) = &frame_loaded.0
                 {
                     loaded.call::<_, ()>((id.index() as u32,))?;
@@ -2482,10 +2483,29 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
      -> Result<String> {
         sh.with_doc(|d| Ok(markup(&sh, d, node(&ctx, d, raw)?, true)))
     });
+    def!("getHTML", |sh,
+                     ctx: Ctx<'js>,
+                     raw: u32,
+                     serializable: bool,
+                     roots: Vec<u32>|
+     -> Result<String> {
+        sh.with_doc(|d| {
+            let id = node(&ctx, d, raw)?;
+            let roots = roots
+                .into_iter()
+                .map(|r| node(&ctx, d, r))
+                .collect::<Result<Vec<NodeId>>>()?;
+            Ok(sh
+                .services
+                .html
+                .serialize_with_shadows(d, id, serializable, &roots))
+        })
+    });
     def!("setInnerHTML", |sh,
                           ctx: Ctx<'js>,
                           raw: u32,
-                          markup: String|
+                          markup: String,
+                          shadows: Opt<bool>|
      -> Result<()> {
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
         let html = sh.services.html.clone();
@@ -2497,7 +2517,12 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             // A shadow root parses in the context of its host, a template's
             // content in that of the template.
             let context = d.shadow_host(id).or(d.template_host(id)).unwrap_or(id);
-            Some(html.parse_fragment(d, context, &markup))
+            // (`setHTMLUnsafe`: with the shadow roots it declares.)
+            Some(if shadows.0 == Some(true) {
+                html.parse_fragment_with_shadows(d, context, &markup)
+            } else {
+                html.parse_fragment(d, context, &markup)
+            })
         });
         let Some(nodes) = nodes else {
             return Err(dom_err(
@@ -3765,6 +3790,11 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         device_memory()
     });
     def!("userAgent", |sh| sh.user_agent());
+    // `performance.memory`: the heap limit and what the heap holds.
+    def!("heap", |sh, ctx: Ctx<'js>| vec![
+        sh.limits.memory_limit as f64,
+        crate::realm::heap_size(&ctx) as f64,
+    ]);
     // `navigator.doNotTrack` (bit 1), `globalPrivacyControl` (bit 2) and
     // `pdfViewerEnabled` (bit 3), read once per document from the engine
     // preferences.
@@ -4964,7 +4994,8 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     // (parsed or `innerHTML` iframes): its browsing context starts now.
     def!("startFrame", |sh, id: u32| !start_frames(
         &sh,
-        vec![NodeId::from_index(id as usize)]
+        vec![NodeId::from_index(id as usize)],
+        false
     )
     .is_empty());
     def!("isProxy", |sh, value: Value<'js>| {
@@ -5018,6 +5049,13 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
         let Some((id, parent)) = link else {
             return Ok(Value::new_undefined(ctx));
         };
+        // (Its element was inserted again and has another frame.)
+        let of_parent = sh.parent_doc.get().and_then(|p| sh.realms.shared_of_doc(p));
+        if name == "frameKept"
+            && of_parent.is_some_and(|p| !p.frame_docs.borrow().contains_key(&sh.doc_id))
+        {
+            return Ok(Value::new_bool(ctx, false));
+        }
         let ask: Function = parent.restore(&ctx)?.get(name)?;
         ask.call((id.index() as u32,))
     });

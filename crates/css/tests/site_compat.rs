@@ -144,6 +144,7 @@ fn shadow_tree_style_scoping() {
             ShadowRootData {
                 mode: ShadowRootMode::Open,
                 delegates_focus: false,
+                ..ShadowRootData::default()
             },
         )
         .unwrap();
@@ -473,6 +474,7 @@ fn slotted_children_use_the_shadow_tree_context() {
             ShadowRootData {
                 mode: ShadowRootMode::Open,
                 delegates_focus: false,
+                ..ShadowRootData::default()
             },
         )
         .unwrap();
@@ -531,6 +533,7 @@ fn slotted_children_get_slotted_rules_from_the_assigning_root() {
             ShadowRootData {
                 mode: ShadowRootMode::Open,
                 delegates_focus: false,
+                ..ShadowRootData::default()
             },
         )
         .unwrap();
@@ -547,6 +550,7 @@ fn slotted_children_get_slotted_rules_from_the_assigning_root() {
             ShadowRootData {
                 mode: ShadowRootMode::Open,
                 delegates_focus: false,
+                ..ShadowRootData::default()
             },
         )
         .unwrap();
@@ -614,6 +618,7 @@ fn shadow_root_attached_after_the_first_compute_is_restyled() {
             ShadowRootData {
                 mode: ShadowRootMode::Open,
                 delegates_focus: false,
+                ..ShadowRootData::default()
             },
         )
         .unwrap();
@@ -897,6 +902,7 @@ fn adopted_sheet_added_to_an_existing_shadow_root_is_picked_up() {
             ShadowRootData {
                 mode: ShadowRootMode::Open,
                 delegates_focus: false,
+                ..ShadowRootData::default()
             },
         )
         .unwrap();

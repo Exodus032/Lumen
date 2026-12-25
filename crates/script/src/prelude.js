@@ -508,7 +508,7 @@ class Event {
   initEvent(type, bubbles, cancelable) {
     const s = evs(this);
     if (s.dispatching) return;
-    s.type = String(type); s.bubbles = !!bubbles; s.cancelable = !!cancelable; s.canceled = false; s.stop = s.stopImm = false;
+    s.type = String(type); s.uninitialized = false; s.bubbles = !!bubbles; s.cancelable = !!cancelable; s.canceled = false; s.stop = s.stopImm = false;
   }
 }
 for (const [i, n] of ['NONE', 'CAPTURING_PHASE', 'AT_TARGET', 'BUBBLING_PHASE'].entries()) { Event[n] = i; Event.prototype[n] = i; }
@@ -610,7 +610,7 @@ class EventTarget {
   when(type, options = {}) { loadChunk('observable'); return I.when(this == null ? G : this, type, options); }
   dispatchEvent(ev) {
     const s = evs(ev);
-    if (s.dispatching) throw domErr('InvalidStateError', 'The event is already being dispatched.');
+    if (s.dispatching || s.uninitialized) throw domErr('InvalidStateError', s.dispatching ? 'The event is already being dispatched.' : 'The event provided is uninitialized.');
     s.trusted = false;
     return dispatch(this == null ? G : this, ev);
   }
@@ -1528,7 +1528,7 @@ I.frameShown = id => N.connected(id) && N.rects(id).length > 0;
 I.windowSize = () => { const own = N.fromParent('windowSize'); if (own) return own; const v = N.viewport(); return [v[0], v[1] + 76]; };
 const frameGone = () => N.frameIsFrame() && N.fromParent('frameKept') === false;
 // A frame without a box has no viewport.
-const frameHidden = () => N.frameIsFrame() && N.fromParent('frameShown') === false;
+const frameHidden = I.frameHidden = () => N.frameIsFrame() && N.fromParent('frameShown') === false;
 getters(G, {
   window() { return G; },
   // (A removed frame has neither, and is closed.)
@@ -1625,13 +1625,14 @@ const windowFns = {
     loadChunk('dom');
     return I.styleDecl(id, true, p);
   },
-  scrollTo(x, y) { if (x && typeof x === 'object') { const sp = scrollPos(); scrollToPoint(x.left ?? sp[0], x.top ?? sp[1]); } else scrollToPoint(x, y); },
-  scroll(x, y) { G.scrollTo(x, y); },
-  scrollBy(x, y) { const sp = scrollPos(); if (x && typeof x === 'object') scrollToPoint(sp[0] + (+x.left || 0), sp[1] + (+x.top || 0)); else scrollToPoint(sp[0] + (+x || 0), sp[1] + (+y || 0)); },
+  scrollTo(...args) { loadChunk('dom'); return I.scrollWindow(args, false, 'scrollTo'); },
+  scroll(...args) { loadChunk('dom'); return I.scrollWindow(args, false, 'scroll'); },
+  scrollBy(...args) { loadChunk('dom'); return I.scrollWindow(args, true, 'scrollBy'); },
   atob(s) { if (!arguments.length) throw argsErr('atob'); return N.atob(String(s)); },
   btoa(s) { if (!arguments.length) throw argsErr('btoa'); return N.btoa(String(s)); },
   reportError(e) { report(e); },
 };
+I.requestFrame = windowFns.requestAnimationFrame;
 defineProps(G, windowFns);
 // Chrome's `length` of platform functions with optional arguments (a
 // top-level loop: nothing of it stays in the heap).
@@ -1740,7 +1741,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'reporting ReportingObserver ReportBody CSPViolationReportBody;'
   + 'win EventCounts PerformanceServerTiming InputDeviceCapabilities TextEvent;'
   + 'svgparts SVGLengthList SVGAnimatedLengthList SVGAnimatedAngle SVGAnimatedPreserveAspectRatio;'
-  + 'idb indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBVersionChangeEvent;'
+  + 'idb indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRecord IDBVersionChangeEvent;'
   + 'ws WebSocket EventSource CloseEvent;'
   + 'rtc RTCPeerConnection webkitRTCPeerConnection RTCSessionDescription RTCIceCandidate RTCDataChannel RTCDataChannelEvent RTCPeerConnectionIceEvent RTCPeerConnectionIceErrorEvent RTCCertificate RTCStatsReport RTCSctpTransport RTCDtlsTransport RTCIceTransport RTCError RTCErrorEvent RTCRtpSender RTCRtpReceiver RTCRtpTransceiver RTCTrackEvent MediaStreamEvent;'
   + 'mstream MediaStream webkitMediaStream MediaStreamTrack MediaStreamTrackEvent OverconstrainedError CanvasCaptureMediaStreamTrack;'

@@ -51,6 +51,8 @@ pub(crate) struct DomSink {
     document: NodeId,
     /// Fragment parse: the caller's document keeps its quirks mode.
     fragment: bool,
+    /// `<template shadowrootmode>` makes shadow roots.
+    shadows: bool,
     /// The name of what is no element; the tree builder asks for none.
     no_name: QualName,
     /// Comments become nodes (scripting on); otherwise they are dropped.
@@ -70,6 +72,7 @@ impl DomSink {
             doc: RefCell::new(Document::new(url.clone())),
             document: NodeId::ROOT,
             fragment: false,
+            shadows: true,
             no_name: QualName::new(None, ns!(), LocalName::from("")),
             keep_comments,
             form_links: RefCell::new(Vec::new()),
@@ -80,12 +83,13 @@ impl DomSink {
     /// Sink creating fragment nodes, unattached, inside an existing
     /// document. The tree builder's document node is a detached placeholder
     /// ([`Self::document`]) for the caller to recycle afterwards.
-    pub(crate) fn for_fragment(mut doc: Document) -> DomSink {
+    pub(crate) fn for_fragment(mut doc: Document, shadows: bool) -> DomSink {
         let document = doc.create_node(NodeData::Comment(String::new()));
         DomSink {
             doc: RefCell::new(doc),
             document,
             fragment: true,
+            shadows,
             no_name: QualName::new(None, ns!(), LocalName::from("")),
             keep_comments: true,
             form_links: RefCell::new(Vec::new()),
@@ -412,16 +416,14 @@ impl TreeSink for DomSink {
     }
 
     /// Declarative shadow DOM (`<template shadowrootmode=open|closed>`):
-    /// HTML documents allow it.
+    /// HTML documents allow it, of fragments those of `setHTMLUnsafe`.
     fn allow_declarative_shadow_roots(&self, _intended_parent: &Handle) -> bool {
-        true
+        self.shadows
     }
 
     /// Attach a shadow root for a declarative shadow template. html5ever has
     /// already created (and pushed) the template but not inserted it; on
     /// success its content goes to the new root (see `get_template_contents`).
-    /// `shadowrootclonable`/`shadowrootserializable` are not represented in
-    /// [`dom::ShadowRootData`] yet.
     fn attach_declarative_shadow(
         &self,
         location: &Handle,
@@ -439,8 +441,8 @@ impl TreeSink for DomSink {
         }
         let attr = |name: &str| attrs.iter().find(|a| &*a.name.local == name);
         let mode = match attr("shadowrootmode").map(|a| &*a.value) {
-            Some("open") => dom::ShadowRootMode::Open,
-            Some("closed") => dom::ShadowRootMode::Closed,
+            Some(m) if m.eq_ignore_ascii_case("open") => dom::ShadowRootMode::Open,
+            Some(m) if m.eq_ignore_ascii_case("closed") => dom::ShadowRootMode::Closed,
             _ => return false,
         };
         // Only valid shadow hosts get one (an `<a>` or `<head>` keeps its
@@ -462,6 +464,11 @@ impl TreeSink for DomSink {
             dom::ShadowRootData {
                 mode,
                 delegates_focus,
+                clonable: attr("shadowrootclonable").is_some(),
+                serializable: attr("shadowrootserializable").is_some(),
+                manual_slots: attr("shadowrootslotassignment")
+                    .is_some_and(|a| a.value.eq_ignore_ascii_case("manual")),
+                declarative: true,
             },
         );
         let Some(root) = root else {

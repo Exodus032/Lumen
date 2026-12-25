@@ -1997,6 +1997,7 @@ mod tests {
                 ShadowRootData {
                     mode: ShadowRootMode::Open,
                     delegates_focus: false,
+                    ..ShadowRootData::default()
                 },
             )
             .unwrap();
@@ -2049,6 +2050,7 @@ mod tests {
                 ShadowRootData {
                     mode: ShadowRootMode::Open,
                     delegates_focus: false,
+                    ..ShadowRootData::default()
                 },
             )
             .unwrap();

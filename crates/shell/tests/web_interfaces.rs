@@ -3,9 +3,11 @@
 
 mod support;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use lumen_common::display::DisplayItem;
+use lumen_common::fakes::MapFetcher;
 use lumen_common::msg::EngineEvent;
 use lumen_common::style::Color;
 use support::Page;
@@ -18,12 +20,19 @@ const BODY: &str = r#"<div id="main" class="box wide"><p class="lead">Hello <b>b
 
 /// Run the table `script` and compare its rows with `expected`.
 fn table(script: &str, expected: &str) {
-    let page = Page::open(&format!(
+    check(&Page::open(&document(script)), expected);
+}
+
+fn document(script: &str) -> String {
+    format!(
         "<!doctype html><html><head><title>case</title></head><body>{BODY}\
          <script>{}</script><script>{script}</script><script>{}</script></body></html>",
         include_str!("../../../tests/interfaces/harness.js"),
         include_str!("../../../tests/interfaces/start.js"),
-    ));
+    )
+}
+
+fn check(page: &Page, expected: &str) {
     let compare = format!(
         "(() => {{ if (!results.length || results.at(-1)[0] !== 'table finished') return 'running';\
          const got = new Map(results);\
@@ -34,7 +43,6 @@ fn table(script: &str, expected: &str) {
         let differences = page.eval(&compare);
         if differences != "running" {
             assert_eq!(differences.replace("\\n", "\n"), "");
-            page.close();
             return;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -54,6 +62,18 @@ macro_rules! tables {
     )*};
 }
 
+/// (A `data:` document has no databases.)
+#[test]
+fn indexed_db_records() {
+    let script = include_str!("../../../tests/interfaces/records.js");
+    let web = MapFetcher::new().with("https://a.test/", "text/html", document(script));
+    let page = Page::visit(Arc::new(web), "https://a.test/");
+    check(
+        &page,
+        include_str!("../../../tests/interfaces/expected/records.json"),
+    );
+}
+
 tables! {
     element_members: "elements",
     internals_and_form_associated_elements: "internals",
@@ -61,6 +81,9 @@ tables! {
     typed_om: "typed",
     matrices: "matrix",
     observables: "observable",
+    shadow_roots: "shadow",
+    scrolling: "scroll",
+    events_and_element_timing: "events",
 }
 
 /// Evaluate `source` until it is `want`.

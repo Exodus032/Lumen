@@ -77,6 +77,15 @@ pub enum Vital {
         recent_input: bool,
         sources: Vec<ShiftSource>,
     },
+    /// The first paint of an element with an `elementtiming` attribute: its
+    /// visible part, relative to the viewport, and an image's natural size.
+    ElementPaint {
+        element: NodeId,
+        identifier: String,
+        id: String,
+        rect: Rect,
+        natural: Option<(u32, u32)>,
+    },
     /// The engine was busy without a break.
     LongTask { start: Instant, duration: Duration },
 }
@@ -709,6 +718,10 @@ pub trait ScriptHost {
     /// A page observes layout shifts from now on.
     fn observe_layout_shifts(&mut self) {}
 
+    /// First paints of elements with `elementtiming` are wanted from now on
+    /// (those until the first input always).
+    fn observe_element_paints(&mut self) {}
+
     /// The custom highlights (`CSS.highlights`), lowest first.
     fn set_highlights(&mut self, highlights: Vec<CustomHighlight>) {
         let _ = highlights;
@@ -1178,7 +1191,9 @@ pub trait ScriptHost {
     /// exist when the call returns), as browsers do on insertion. The caller
     /// must not hold a borrow of this host while calling it (the frame's
     /// engine runs inside). The closure returns whether it started a frame.
-    fn frame_starter(&self) -> Option<Rc<dyn Fn(NodeId) -> bool>> {
+    /// Its second argument tells that the element was just inserted: a frame
+    /// it had before is discarded, and also one of another kind loads anew.
+    fn frame_starter(&self) -> Option<Rc<dyn Fn(NodeId, bool) -> bool>> {
         None
     }
 }

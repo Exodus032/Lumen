@@ -128,6 +128,7 @@ fn shadow_root_styles_are_scoped_to_their_tree() {
             ShadowRootData {
                 mode: ShadowRootMode::Open,
                 delegates_focus: false,
+                ..ShadowRootData::default()
             },
         )
         .unwrap();
