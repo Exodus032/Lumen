@@ -147,6 +147,11 @@ impl DocState {
         if !self.is_fragment_navigation(url) {
             return false;
         }
+        let mut url = url.clone();
+        self.text_directives = crate::text_fragment::take(&mut url);
+        self.target_texts = Vec::new();
+        self.highlights_changed();
+        let url = &url;
         let same = *url == self.doc.url;
         if replace && !same {
             self.entry.state = None;
@@ -171,6 +176,18 @@ impl DocState {
     /// scroll containers around its target): the target's first box, the
     /// document start for `#` and `#top` without such an element.
     pub(crate) fn url_fragment_point(&mut self) -> Option<Point> {
+        if !self.text_directives.is_empty() {
+            self.update_style();
+            self.flush_layout();
+            if self.find_target_texts() {
+                let node = self.target_texts[0].0.node;
+                return self.scroll_into_view_all(
+                    node,
+                    ScrollAlignment::Center,
+                    ScrollAlignment::Nearest,
+                );
+            }
+        }
         let decoded = percent_decode(self.doc.url.fragment()?);
         if let Some(node) = fragment_element(&self.doc) {
             return self.scroll_into_view_all(

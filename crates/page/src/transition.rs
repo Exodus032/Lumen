@@ -24,7 +24,7 @@ use lumen_common::geom::{Point, Rect, Size};
 use lumen_common::image::ImageRef;
 use lumen_common::layout::{GeometryTables, LayoutInput, LayoutTree};
 use lumen_common::msg::LoadKind;
-use lumen_common::script::TransitionStep;
+use lumen_common::script::{NextEntry, TransitionStep};
 use lumen_common::style::{ComputedStyle, Display, StyleChange, Stylesheet};
 use lumen_common::text::TextSystem;
 
@@ -354,18 +354,36 @@ impl Engine {
         &mut self,
         origin: &lumen_common::Origin,
         kind: LoadKind,
+        url: &lumen_common::Url,
+        entry: &lumen_common::msg::SessionEntry,
     ) -> Option<Handover> {
         let state = self.state()?;
-        let types = {
+        let (types, next) = {
             let st = state.borrow();
-            let same = !kind.is_reload() && self.visible && st.doc.origin() == *origin;
-            same.then(|| st.auto_transition()).flatten()
+            let same = st.doc.origin() == *origin;
+            let shown = same && !kind.is_reload() && self.visible;
+            let next = entry.nav.current().filter(|_| same).map(|e| NextEntry {
+                kind: match kind {
+                    LoadKind::Traverse => "traverse",
+                    kind if kind.is_reload() => "reload",
+                    _ if entry.index == st.entry.index => "replace",
+                    _ => "push",
+                },
+                key: e.key,
+                id: e.id,
+                url: url.to_string(),
+                index: entry.nav.at as i32 - st.entry.nav.visible(origin).start as i32,
+                state: e.state.as_deref().map(str::to_owned),
+            });
+            (shown.then(|| st.auto_transition()).flatten(), next)
         };
         if types.is_some() {
             self.ensure_context();
         }
         let goes_on = match self.script_rc() {
-            Some(script) => script.borrow_mut().page_event(true, types.as_deref()),
+            Some(script) => script
+                .borrow_mut()
+                .page_event(true, types.as_deref(), next.as_ref()),
             None => types.is_some(),
         };
         if !goes_on || types.is_none() {
@@ -394,7 +412,7 @@ impl Engine {
         }
         let goes_on = self
             .script_rc()
-            .is_some_and(|s| s.borrow_mut().page_event(false, types.as_deref()));
+            .is_some_and(|s| s.borrow_mut().page_event(false, types.as_deref(), None));
         if types.is_some() && !goes_on {
             state.borrow_mut().end_transition();
         }

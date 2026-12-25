@@ -1415,6 +1415,11 @@ fn detail_object<'js>(
             d.set("traversal", traversal)?;
             "plain"
         }
+        EventDetail::Snap { block, inline } => {
+            d.set("block", related(block))?;
+            d.set("inline", related(inline))?;
+            "snap"
+        }
         EventDetail::Mouse(m) | EventDetail::Drag { mouse: m, .. } => {
             d.set("x", m.pos.x as f64)?;
             d.set("y", m.pos.y as f64)?;
@@ -2008,17 +2013,38 @@ impl ScriptContext for JsContext {
         });
     }
 
-    fn page_event(&mut self, swap: bool, types: Option<&[Box<str>]>) -> bool {
+    fn page_event(
+        &mut self,
+        swap: bool,
+        types: Option<&[Box<str>]>,
+        next: Option<&lumen_common::script::NextEntry>,
+    ) -> bool {
         let types: Option<Vec<String>> = types.map(|t| t.iter().map(|t| t.to_string()).collect());
         let mut goes_on = false;
         self.run(|ctx, i| {
             let name = if swap { "pageswap" } else { "pagereveal" };
+            // [kind, key, id, URL, index, state]
+            let next = next.map(|n| {
+                let (key, id) = (
+                    crate::natives::nav_name(n.key),
+                    crate::natives::nav_name(n.id),
+                );
+                let state = n.state.clone().unwrap_or_default();
+                vec![
+                    n.kind.to_owned(),
+                    key,
+                    id,
+                    n.url.clone(),
+                    n.index.to_string(),
+                    state,
+                ]
+            });
             if types.is_none() && self.call::<_, bool>(ctx, i, "hears", (name,)) != Some(true) {
                 return;
             }
             self.call::<_, ()>(ctx, i, "loadChunk", ("transition",));
             goes_on = self
-                .call::<_, bool>(ctx, i, "pageMoment", (name, types))
+                .call::<_, bool>(ctx, i, "pageMoment", (name, types, next))
                 .unwrap_or(false);
         });
         goes_on

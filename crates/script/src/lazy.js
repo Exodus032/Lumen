@@ -3674,6 +3674,9 @@ defineProps(Document.prototype, {
   // (The chunk with the animations puts its own here.)
   getAnimations() { wc(); return this.getAnimations(); },
 });
+// What script learns of text fragments: that there are any.
+const fragmentDirectives = new WeakMap();
+getters(Document.prototype, { fragmentDirective() { let d = fragmentDirectives.get(this); if (!d) fragmentDirectives.set(this, d = Object.create(G.FragmentDirective.prototype)); return d; } });
 getters(Document.prototype, {
   // (An `about:blank` document has its creator's.)
   // Setting it changes nothing: documents share a realm by origin only
@@ -4181,6 +4184,31 @@ const double = (v, what) => {
 const setting = (name, owner = 'HTMLMediaElement') => `Failed to set the '${name}' property on '${owner}': `;
 
 function isVideoNode(node) { return N.name(node) === 'video'; }
+// `:muted`, `:seeking`, `:buffering` and `:stalled` look at custom states
+// with names of ours. (`muted: null`: the selector looks at the attribute.)
+const MEDIA_STATES = ['muted', 'seeking', 'networkState', 'readyState'];
+function tellStates(s) {
+  const names = [], waits = !s.paused && s.networkState === NET_LOADING && s.readyState <= HAVE_CURRENT_DATA;
+  if (s.muted !== null) names.push(s.muted ? '-lumen-muted' : '-lumen-unmuted');
+  if (s.seeking) names.push('-lumen-seeking');
+  if (waits) names.push('-lumen-buffering');
+  else s.stalled = false;
+  if (s.stalled) names.push('-lumen-stalled');
+  if (waits && !s.stalled && !s.stallTimer) watchStall(s);
+  const told = names.join();
+  if (told !== (s.states ?? '')) M.states(s.node, names);
+  s.states = told;
+}
+// Nothing came for three seconds: `stalled`.
+function watchStall(s) {
+  const at = s.arrived = performance.now();
+  s.stallTimer = setTimeout(() => {
+    s.stallTimer = 0;
+    const el = busy.get(s.node);
+    if (s.arrived === at && !s.ms && el && !s.paused && s.networkState === NET_LOADING) { s.stalled = s.readyState <= HAVE_CURRENT_DATA; fire(el, 'stalled'); }
+    tellStates(s);
+  }, 3000);
+}
 function stateOf(el) {
   const node = nid(el);
   let s = states.get(node);
@@ -4206,7 +4234,8 @@ function stateOf(el) {
       // Played by `autoplay`, so only on screen; script or the user decided.
       auto: false, decided: false };
     let paused = true;
-    Object.defineProperty(s, 'paused', { get: () => paused, set(v) { if (v !== paused) M.playing(node, !(paused = v)); } });
+    Object.defineProperty(s, 'paused', { get: () => paused, set(v) { if (v !== paused) { M.playing(node, !(paused = v)); tellStates(s); } } });
+    for (const k of MEDIA_STATES) { let value = s[k]; Object.defineProperty(s, k, { get: () => value, set(v) { if (v !== value) { value = v; tellStates(s); } } }); }
     states.set(node, s);
   }
   return s;
@@ -4681,7 +4710,7 @@ function onPlayerEvents(el, s, events) {
       if (s.player) M.attachElement(s.player, s.node);
       if (s.readyState < HAVE_METADATA) s.sized = true;
       else fire(el, 'resize');
-    } else if (tag === 'progress') fire(el, 'progress');
+    } else if (tag === 'progress') { s.arrived = performance.now(); if (s.stalled) { s.stalled = false; tellStates(s); } fire(el, 'progress'); }
     else if (tag === 'loaded') { s.networkState = NET_IDLE; fire(el, 'suspend'); }
     else if (tag === 'seeked') {
       s.seeking = false;
@@ -6261,6 +6290,7 @@ I.wheelInit = (d, sp) => {
   const legacy = v => Math.round(-v * 1.2) || 0;
   return { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.x - sp[0], screenY: d.y - sp[1], buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, deltaX: d.dx, deltaY: d.dy, deltaMode: 0, wheelDelta: legacy(d.dy), wheelDeltaX: legacy(d.dx), wheelDeltaY: legacy(d.dy) };
 };
+const SnapEvent = evClass(Event, 'SnapEvent', { snapTargetBlock: null, snapTargetInline: null });
 const PageTransitionEvent = evClass(Event, 'PageTransitionEvent', { persisted: false });
 const ProgressEvent = evClass(Event, 'ProgressEvent', { lengthComputable: false, loaded: 0, total: 0 });
 const MessageEvent = evClass(Event, 'MessageEvent', { data: null, origin: '', lastEventId: '', source: null, ports: [] });
@@ -7440,6 +7470,7 @@ I.winOpen = (url, target, features) => {
 // `dispatchTrusted`) other than mouse/key.
 I.trustedInit = (kind, type, d, targetId, sp) => {
   if (kind === 'wheel') return [I.WheelEvent, I.wheelInit(d, sp)];
+  if (kind === 'snap') return [SnapEvent, { snapTargetBlock: d.block == null ? null : I.wrap(d.block), snapTargetInline: d.inline == null ? null : I.wrap(d.inline) }];
   if (kind === 'drag' && (type === 'dragend' || type === 'drop')) I.dragOp(d.operation);
   if (kind === 'drag') return [I.DragEvent, { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.x - sp[0], screenY: d.y - sp[1], button: 0, buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, detail: 0, which: 1, dataTransfer: I.dragData(type, targetId, d.fileDrag) }];
   if (kind === 'focus') return [I.FocusEvent, { relatedTarget: I.wrap(d.related) }];
@@ -8363,12 +8394,12 @@ toProto(crypto, Crypto.prototype);
 toProto(history, History.prototype);
 I.assign(I, { console: consoleObj, navigator: navigatorObj, performance: performanceObj });
 
-I.assign(I, { AnimationEvent, TransitionEvent, checkMediaLists, printNow, structuredCloneLite, inspect, formatArgs, historyState, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DragEvent,
+I.assign(I, { SnapEvent, AnimationEvent, TransitionEvent, checkMediaLists, printNow, structuredCloneLite, inspect, formatArgs, historyState, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DragEvent,
   FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, FormDataEvent });
 Object.setPrototypeOf(MediaQueryList.prototype, I.handlerProxy);
 const webkitFrames = { webkitRequestAnimationFrame(callback) { return G.requestAnimationFrame(callback); }, webkitCancelAnimationFrame(id) { G.cancelAnimationFrame(id); } };
 ({ CompositionEvent, DragEvent, IdleDeadline, DOMStringList, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, PerformanceTiming, ...webkitFrames, BeforeUnloadEvent, FormDataEvent, MediaQueryListEvent, SecurityPolicyViolationEvent, VisualViewport, visualViewport, Navigator, PluginArray, MimeTypeArray, Plugin, MimeType, NavigatorUAData, Screen, Crypto, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformancePaintTiming,
-  EventCounts, PerformanceServerTiming, PerformanceElementTiming, InputDeviceCapabilities, TextEvent, Storage, MediaQueryList, screen, crypto, CryptoKey, SubtleCrypto, CSS, Location, History, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DataTransfer,
+  SnapEvent, EventCounts, PerformanceServerTiming, PerformanceElementTiming, InputDeviceCapabilities, TextEvent, Storage, MediaQueryList, screen, crypto, CryptoKey, SubtleCrypto, CSS, Location, History, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DataTransfer,
   AnimationEvent, TransitionEvent, FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, CookieStore, CookieChangeEvent, cookieStore,
   ScreenOrientation, SpeechSynthesis, SpeechSynthesisUtterance, speechSynthesis, External, external, BarProp, locationbar: barProp, menubar: barProp, personalbar: barProp, scrollbars: barProp, statusbar: barProp, toolbar: barProp, Clipboard, StorageManager, PerformanceNavigation,
   NetworkInformation, MediaMetadata, MediaSession, Lock, LockManager, UserActivation, BatteryManager, CredentialsContainer, MediaCapabilities, WakeLock, Scheduling });

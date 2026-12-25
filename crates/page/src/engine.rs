@@ -555,6 +555,8 @@ pub(crate) struct Engine {
     pub(crate) snapping: Vec<crate::snap::Snapping>,
     /// `pagereveal` fired for this document.
     pub(crate) revealed: bool,
+    /// What the URL of the document to come names behind `:~:`.
+    pub(crate) text_directives: Vec<crate::text_fragment::TextDirective>,
     /// What the last document left for a view transition to this one.
     pub(crate) handover: Option<crate::transition::Handover>,
     pub(crate) painted_contentful: bool,
@@ -737,6 +739,7 @@ impl Engine {
             painted: false,
             snapping: Vec::new(),
             revealed: false,
+            text_directives: Vec::new(),
             handover: None,
             painted_contentful: false,
             loading: None,
@@ -926,6 +929,7 @@ impl Engine {
                     && (self.scroll_pending
                         || !st.scroll_events.is_empty()
                         || !st.scroll_ended.is_empty()
+                        || !st.snap_events.is_empty()
                         || (st.selection_drag.is_some() && self.pointer_outside_page()))
                 {
                     at(raf_at);
@@ -1053,13 +1057,18 @@ impl Engine {
     }
 
     /// Handle the command, if there is one, and take a turn.
-    fn act(&mut self, queued: Option<EngineCommand>) -> bool {
-        if let Some(cmd) = queued {
+    /// What a command behind it ends takes no turn any more: that one is next.
+    fn act(&mut self, mut queued: Option<EngineCommand>) -> bool {
+        while let Some(cmd) = queued.take() {
             if matches!(cmd, EngineCommand::Shutdown | EngineCommand::Discard) {
                 return false;
             }
             let cmd = self.cmds.latest_resize(cmd);
             self.guarded(|e| e.handle(cmd));
+            self.cmds.receive_all();
+            if self.cmds.cancel_pending() {
+                queued = self.cmds.pop();
+            }
         }
         if self.cmds.disconnected.get() {
             return false;
@@ -1950,6 +1959,7 @@ impl Engine {
             && pending.is_empty()
             && ended.is_empty()
             && autoscroll.is_none()
+            && state.borrow().snap_events.is_empty()
         {
             return;
         }
@@ -1962,6 +1972,19 @@ impl Engine {
         if self.scroll_pending || !pending.is_empty() {
             self.hover_after_scroll();
         }
+        let root = state.borrow().doc.document_element();
+        for node in pending
+            .iter()
+            .copied()
+            .chain(root.filter(|_| self.scroll_pending))
+        {
+            state.borrow_mut().note_snap(node, false);
+        }
+        self.snap_news(true);
+        for node in ended.iter().filter(|n| !pending.contains(n)) {
+            state.borrow_mut().note_snap(*node, true);
+        }
+        self.snap_news(false);
         // `scrollend` follows the last frame an element scrolled in.
         for node in ended.iter().filter(|n| !pending.contains(n)) {
             self.dispatch(
@@ -1998,6 +2021,43 @@ impl Engine {
             if let Some(script) = script {
                 script.borrow_mut().run_animation_frame(timestamp);
             }
+        }
+    }
+
+    /// Fire the snap events due: all, or those of a change to come only.
+    fn snap_news(&mut self, changing: bool) {
+        let Some(state) = self.state() else { return };
+        let due: Vec<crate::snap::SnapNews> = {
+            let mut st = state.borrow_mut();
+            let all = std::mem::take(&mut st.snap_events);
+            let (now, later) = all.into_iter().partition(|n| n.changing || !changing);
+            st.snap_events = later;
+            now
+        };
+        for news in due {
+            let (target, bubbles) = {
+                let st = state.borrow();
+                if !st.doc.is_connected(news.scroller) {
+                    continue;
+                }
+                let root = st.doc.document_element() == Some(news.scroller);
+                (if root { NodeId::ROOT } else { news.scroller }, root)
+            };
+            let kind = if news.changing {
+                "scrollsnapchanging"
+            } else {
+                "scrollsnapchange"
+            };
+            self.dispatch(
+                EventTarget::Node(target),
+                DomEvent {
+                    detail: lumen_common::script::EventDetail::Snap {
+                        block: news.to.0,
+                        inline: news.to.1,
+                    },
+                    ..DomEvent::simple(kind, bubbles, false)
+                },
+            );
         }
     }
 

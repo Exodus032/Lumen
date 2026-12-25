@@ -8,7 +8,10 @@ use lumen_common::display::CornerRadii;
 use lumen_common::geom::{EdgeSizes, Edges, Point, Rect};
 use lumen_common::style::{BorderStyle, BoxShadow, Color, FilterOp};
 
-use super::{Builder, ClipKind, ClipNode, SLOT_CORNER_A, SLOT_CORNER_B, SLOT_CORNER_C, clip_key};
+use super::{
+    Builder, ClipKind, ClipNode, SLOT_CORNER_A, SLOT_CORNER_B, SLOT_CORNER_C, SLOT_CORNER_D,
+    clip_key,
+};
 
 const fn all(v: f32) -> EdgeSizes {
     EdgeSizes::new(v, v, v, v)
@@ -37,6 +40,78 @@ pub(super) fn between(outer: Vec<Point>, inner: Vec<Point>) -> Vec<Point> {
     points
 }
 
+/// The dashes (or dots) of a line `w` wide along the closed `line`, as one
+/// outline: the ways between them are retraced and enclose nothing.
+fn dashes(line: &[Point], w: f32, dotted: bool) -> Vec<Point> {
+    let ends = || line.iter().zip(line.iter().cycle().skip(1));
+    let length: f32 = ends().map(|(a, b)| (b.x - a.x).hypot(b.y - a.y)).sum();
+    let (dash, gap) = match (dotted, w >= 3.0) {
+        (true, _) => (w, w),
+        (false, true) => (2.0 * w, w),
+        (false, false) => (3.0 * w, 2.0 * w),
+    };
+    let count = (length / (dash + gap)).round();
+    if count < 1.0 || w <= 0.0 {
+        return line.to_vec();
+    }
+    let period = length / count;
+    let home = line[0];
+    let mut out = vec![home];
+    let mut add = |shape: &[Point]| {
+        out.extend_from_slice(shape);
+        out.extend([shape[0], home]);
+    };
+    if dotted {
+        for k in 0..count as usize {
+            let Some(c) = point_at(line, k as f32 * period + w / 2.0) else {
+                continue;
+            };
+            let dot: [Point; 16] = std::array::from_fn(|k| {
+                let (y, x) = (k as f32 / 16.0 * std::f32::consts::TAU).sin_cos();
+                Point::new(c.x + x * w / 2.0, c.y + y * w / 2.0)
+            });
+            add(&dot);
+        }
+        return out;
+    }
+    let mut at = 0.0;
+    for (a, b) in ends() {
+        let len = (b.x - a.x).hypot(b.y - a.y);
+        if len <= 0.0 {
+            continue;
+        }
+        let (dx, dy) = ((b.x - a.x) / len, (b.y - a.y) / len);
+        // (Wider than the ring, whose clip has the true edges.)
+        let on = |t: f32, side: f32| {
+            Point::new(a.x + dx * t - dy * side * w, a.y + dy * t + dx * side * w)
+        };
+        let mut k = (at / period).floor();
+        while k * period < at + len {
+            let from = (k * period - at).max(0.0);
+            let to = (k * period + dash - at).min(len);
+            if to > from {
+                add(&[on(from, 1.0), on(to, 1.0), on(to, -1.0), on(from, -1.0)]);
+            }
+            k += 1.0;
+        }
+        at += len;
+    }
+    out
+}
+
+/// The point `at` along the closed `line`.
+fn point_at(line: &[Point], mut at: f32) -> Option<Point> {
+    for (a, b) in line.iter().zip(line.iter().cycle().skip(1)) {
+        let len = (b.x - a.x).hypot(b.y - a.y);
+        if at <= len && len > 0.0 {
+            let t = at / len;
+            return Some(Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
+        }
+        at -= len;
+    }
+    None
+}
+
 impl Builder<'_> {
     /// The clip to `outline` below `parent`.
     fn corner_clip(&mut self, i: u32, slot: u64, parent: u32, points: Vec<Point>) -> u32 {
@@ -61,7 +136,6 @@ impl Builder<'_> {
     }
 
     /// The ring `widths` wide inside `b` (after moving it out by `out`).
-    /// Dashes and dots are drawn solid.
     pub(super) fn shaped_border(
         &mut self,
         i: u32,
@@ -96,8 +170,28 @@ impl Builder<'_> {
         let Some(&(_, first, _)) = sides.iter().find(|s| shown(s)) else {
             return;
         };
-        if sides.iter().all(|s| s.0 <= 0.0 || s.1 == first) {
-            self.fill(ring, r, first, CornerRadii::ZERO);
+        // Dashes and dots go along the middle of the ring.
+        let broken = |s: BorderStyle| matches!(s, BorderStyle::Dashed | BorderStyle::Dotted);
+        let along = |w: f32, style: BorderStyle| {
+            let line = EdgeSizes::new(
+                widths.top / 2.0 - out,
+                widths.right / 2.0 - out,
+                widths.bottom / 2.0 - out,
+                widths.left / 2.0 - out,
+            );
+            dashes(&b.outline(&line), w, style == BorderStyle::Dotted)
+        };
+        let alike = |s: &(f32, Color, BorderStyle), t: &(f32, Color, BorderStyle)| {
+            s.0 <= 0.0 || s.1 == t.1 && (s.2 == t.2 && s.0 == t.0 || !broken(s.2) && !broken(t.2))
+        };
+        if let Some(one) = sides.iter().find(|s| s.0 > 0.0)
+            && sides.iter().all(|s| alike(s, one))
+        {
+            let mut clip = ring;
+            if broken(one.2) {
+                clip = self.corner_clip(i, SLOT_CORNER_D, ring, along(one.0, one.2));
+            }
+            self.fill(clip, r, first, CornerRadii::ZERO);
             return;
         }
         // Sides of several colors meet on the lines from corner to corner.
@@ -119,7 +213,10 @@ impl Builder<'_> {
         for (k, side) in sides.iter().enumerate().filter(|(_, s)| shown(s)) {
             let ((a, ai), (b, bi)) = (corners[k], corners[(k + 1) % 4]);
             let slot = [SLOT_CORNER_B, SLOT_CORNER_C][k % 2];
-            let wedge = self.corner_clip(i, slot, ring, vec![a, b, bi, ai]);
+            let mut wedge = self.corner_clip(i, slot, ring, vec![a, b, bi, ai]);
+            if broken(side.2) {
+                wedge = self.corner_clip(i, SLOT_CORNER_D, wedge, along(side.0, side.2));
+            }
             self.fill(wedge, r, side.1, CornerRadii::ZERO);
         }
     }

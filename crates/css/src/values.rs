@@ -1227,11 +1227,18 @@ pub(crate) const L_NONNEG: LenOpts = LenOpts {
 
 /// `calc-size(<basis>, <calculation>)`.
 pub(crate) fn parse_calc_size(input: &mut Parser<'_>) -> PResult<LenSpec> {
+    calc_size(input, false)
+}
+
+/// [`parse_calc_size`]; `flex`: of `flex-basis`, whose basis may be
+/// `content`.
+pub(crate) fn calc_size(input: &mut Parser<'_>, flex: bool) -> PResult<LenSpec> {
     input.expect_function_matching("calc-size")?;
     input.parse_nested_block(|i| {
         let basis = i.try_parse(|i| -> PResult<Option<SizeBasis>> {
             Ok(match &*lower(&i.expect_ident()?.clone()) {
                 "auto" => Some(SizeBasis::Auto),
+                "content" if flex => Some(SizeBasis::MaxContent),
                 "min-content" => Some(SizeBasis::MinContent),
                 "max-content" => Some(SizeBasis::MaxContent),
                 "fit-content" => Some(SizeBasis::FitContent),

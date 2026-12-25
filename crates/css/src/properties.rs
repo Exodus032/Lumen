@@ -3943,6 +3943,9 @@ fn flex_basis(input: &mut Parser<'_>) -> PResult<LenSpec> {
     if try_kw(input, "content") {
         return Ok(LenSpec::Auto);
     }
+    if let Ok(v) = input.try_parse(|i| crate::values::calc_size(i, true)) {
+        return Ok(v);
+    }
     size(input, false)
 }
 

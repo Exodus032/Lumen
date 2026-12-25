@@ -197,3 +197,70 @@ fn animations_a_script_paused_stay_paused_through_style_changes() {
     );
     assert_eq!(at, "paused 50000 matrix(1, 0, 0, 1, 50, 0) paused");
 }
+
+#[test]
+fn file_buttons_take_author_styles() {
+    let page = open(
+        "<style>input { font: 16px/20px Arial; display: block }
+         .b::file-selector-button { border: 0; padding: 10px 20px; margin-right: 30px }
+         .n::file-selector-button { display: none }</style>
+         <input type=file id=a><input type=file id=b class=b><input type=file id=c class=n>",
+    );
+    let height = |id: &str| page.eval(&format!("$('{id}').getBoundingClientRect().height"));
+    assert_eq!(height("a"), "26");
+    assert_eq!(height("b"), "40");
+    assert_eq!(height("c"), "20");
+    page.eval("$('a').className = 'b'");
+    assert_eq!(height("a"), "40");
+}
+
+#[test]
+fn snapping_tells_script() {
+    let page = open(
+        "<style>#s { width: 300px; height: 50px; overflow: auto; scroll-snap-type: y mandatory }
+         #s > div { height: 50px; scroll-snap-align: start }</style>
+         <div id=s><div id=a>1</div><div id=b>2</div></div><script>const log = [];</script>",
+    );
+    let seen = page.run(
+        "await frame(); await frame();
+         for (const t of ['scrollsnapchanging', 'scrollsnapchange']) $('s').addEventListener(t,
+           e => log.push([t, e.snapTargetBlock.id, e.snapTargetInline, e.constructor.name].join(' ')));
+         $('s').scrollTop = 40; for (let i = 0; i < 6; i++) await frame(); return log.join(', ');",
+    );
+    assert_eq!(
+        seen,
+        "scrollsnapchanging b  SnapEvent, scrollsnapchange b  SnapEvent"
+    );
+}
+
+#[test]
+fn styles_keep_only_what_works() {
+    let page = open("<div id=a></div>");
+    let kept = page.eval(
+        "const s = $('a').style; s.setProperty('margin-trim', 'block'); s.setProperty('foo', '1');
+         s.color = 'var(--x)'; s.setProperty('width', 'calc-size(auto, size)'); s.cssText",
+    );
+    assert_eq!(kept, "color: var(--x); width: calc-size(auto, size);");
+}
+
+#[test]
+fn media_states_are_selectors() {
+    let page = open("<video id=v muted></video><video id=w></video>");
+    let m = "['v', 'w'].map(i => $(i).matches(':muted')).join()";
+    assert_eq!(page.eval(m), "true,false");
+    page.eval("$('v').muted = false; $('w').muted = true");
+    assert_eq!(page.eval(m), "false,true");
+    assert_eq!(
+        page.eval("$('v').matches(':is(:seeking, :buffering, :stalled)')"),
+        "false"
+    );
+}
+
+#[test]
+fn flex_bases_are_calculated() {
+    let page = open(
+        "<style>#f { display: flex; width: 900px } #f > div { flex: 0 0 calc-size(max-content, size + 20px); width: 5px }</style>
+         <div id=f><div id=a><p style='width: 100px'></p></div></div>",
+    );
+    assert_eq!(page.eval("$('a').getBoundingClientRect().width"), "120");
+}

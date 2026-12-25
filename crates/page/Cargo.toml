@@ -12,6 +12,7 @@ lumen-common.workspace = true
 encoding_rs.workspace = true
 flate2.workspace = true
 unicode-segmentation.workspace = true
+icu_normalizer.workspace = true
 
 [dev-dependencies]
 # Damaged input for every reader.

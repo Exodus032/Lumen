@@ -98,7 +98,80 @@ fn choose(stops: &[Stop], now: f32, to: f32, port: (f32, f32), how: Strictness) 
     }
 }
 
+/// The elements a scroller is snapped to: in the block direction and in the
+/// inline one.
+pub(crate) type Snapped = (Option<NodeId>, Option<NodeId>);
+
+/// `scrollsnapchange` (`changing`: `scrollsnapchanging`) of `scroller`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SnapNews {
+    pub scroller: NodeId,
+    pub changing: bool,
+    pub to: Snapped,
+}
+
 impl DocState {
+    /// The snap areas aligned in `scroller` (`None`: the document) at `at`;
+    /// `None` when it does not snap.
+    fn snapped_at(&self, scroller: Option<NodeId>, at: Point) -> Option<Snapped> {
+        let style = self.scroller_style(scroller)?;
+        let (x, y) = snap_type(style)?;
+        let (port, _, range) = self.scrollport(scroller)?;
+        let stops = self.stops(scroller, &port, range);
+        let aligned = |stops: &[Stop], at: f32| {
+            let near = stops.iter().filter(|s| (s.at - at).abs() < 1.0);
+            near.map(|s| s.node).next()
+        };
+        let x = x.and_then(|_| aligned(&stops[0], at.x));
+        let y = y.and_then(|_| aligned(&stops[1], at.y));
+        Some(if style.writing_mode.is_vertical() {
+            (x, y)
+        } else {
+            (y, x)
+        })
+    }
+
+    /// Scroller `node` (the root element: the document) moved, or its
+    /// contents did (`rests`: that is over): note what it snaps to now.
+    pub(crate) fn note_snap(&mut self, node: NodeId, rests: bool) {
+        let scroller = (self.doc.document_element() != Some(node)).then_some(node);
+        let Some(now) = self.scrollport(scroller).map(|s| s.1) else {
+            return;
+        };
+        let goal = self.snap_goals.get(&node).copied();
+        if goal.is_some_and(|g| (g.x - now.x).abs() < 1.0 && (g.y - now.y).abs() < 1.0) {
+            self.snap_goals.remove(&node);
+        }
+        let to = match goal {
+            Some(goal) => goal,
+            // Where the user's scroll would go from here.
+            None if !rests => self.snap_target(scroller, now).unwrap_or(now),
+            None => now,
+        };
+        let Some(to) = self.snapped_at(scroller, to) else {
+            self.snapped.remove(&node);
+            self.snapping.remove(&node);
+            return;
+        };
+        let known = self.snapped.contains_key(&node);
+        let mut news = |changing| {
+            self.snap_events.push(SnapNews {
+                scroller: node,
+                changing,
+                to,
+            });
+        };
+        // (At first it only says where it is.)
+        if known && self.snapping.get(&node) != Some(&to) {
+            news(true);
+        }
+        if rests && self.snapped.get(&node) != Some(&to) {
+            news(false);
+            self.snapped.insert(node, to);
+        }
+        self.snapping.insert(node, to);
+    }
+
     fn scroller_style(&self, scroller: Option<NodeId>) -> Option<&ComputedStyle> {
         let node = scroller.or_else(|| self.doc.document_element())?;
         self.styles.get(node).map(|s| &**s)
@@ -296,6 +369,16 @@ impl DocState {
             {
                 self.set_scroll_offset(n, to);
             }
+        }
+        // (`scrollsnapchange` also comes for what a layout did.)
+        let resting: Vec<NodeId> = (self.layout.scroll_overflow.keys().copied())
+            .chain(self.doc.document_element())
+            .filter(|&n| self.styles.get(n).and_then(|s| snap_type(s)).is_some())
+            .filter(|n| !self.gliding.contains(n) && !self.scroll_events.contains(n))
+            .filter(|n| !self.scroll_ended.contains(n) && !self.snap_goals.contains_key(n))
+            .collect();
+        for n in resting {
+            self.note_snap(n, true);
         }
     }
 

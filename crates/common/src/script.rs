@@ -90,6 +90,19 @@ pub enum Vital {
     LongTask { start: Instant, duration: Duration },
 }
 
+/// Where a navigation goes (`PageSwapEvent.activation`): `key` and `id` as
+/// in the session history, `state` serialized.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NextEntry {
+    /// `NavigationType`.
+    pub kind: &'static str,
+    pub key: u64,
+    pub id: u64,
+    pub url: String,
+    pub index: i32,
+    pub state: Option<String>,
+}
+
 /// One custom highlight: its `::highlight()` and its ranges as
 /// `(start node, offset, end node, offset)`, in tree order each.
 #[derive(Clone, Debug, PartialEq)]
@@ -1560,6 +1573,11 @@ pub enum EventDetail {
     PopState {
         traversal: bool,
     },
+    /// `scrollsnapchange`, `scrollsnapchanging`: the elements snapped to.
+    Snap {
+        block: Option<NodeId>,
+        inline: Option<NodeId>,
+    },
     Mouse(MouseDetail),
     /// `keydown`/`keyup`/`keypress`.
     Key(KeyEvent),
@@ -1818,9 +1836,15 @@ pub trait ScriptContext {
 
     /// Fire `pageswap` (`swap`: the document goes) or `pagereveal` (its first
     /// frame comes) with the types of the view transition between the
-    /// documents, if there is one; whether that goes on.
-    fn page_event(&mut self, swap: bool, types: Option<&[Box<str>]>) -> bool {
-        let _ = (swap, types);
+    /// documents, if there is one; whether that goes on. `next`: the entry
+    /// of the document to come, of the same origin.
+    fn page_event(
+        &mut self,
+        swap: bool,
+        types: Option<&[Box<str>]>,
+        next: Option<&NextEntry>,
+    ) -> bool {
+        let _ = (swap, types, next);
         false
     }
 

@@ -848,6 +848,9 @@ fn pseudo_element(name: &str) -> Option<PseudoElement> {
         "first-line" => PseudoElement::FirstLine,
         "first-letter" => PseudoElement::FirstLetter,
         "backdrop" => PseudoElement::Backdrop,
+        "file-selector-button" | "-webkit-file-upload-button" => PseudoElement::FileButton,
+        "target-text" => PseudoElement::TargetText,
+        "spelling-error" | "grammar-error" | "search-text" => PseudoElement::Unseen,
         "-webkit-scrollbar" => PseudoElement::Scrollbar,
         "-webkit-calendar-picker-indicator" => PseudoElement::CalendarPickerIndicator,
         "-webkit-color-swatch-wrapper" => PseudoElement::ColorSwatchWrapper,
@@ -941,7 +944,20 @@ fn parse_pseudo(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Pseudo> {
                 "playing" => state(ElementState::PLAYING),
                 "paused" => Simple::Paused,
                 // (No timed text cues are elements, no video leaves the page.)
-                "picture-in-picture" | "past" | "future" => Simple::Never,
+                "picture-in-picture" | "volume-locked" | "past" | "future" | "current" => {
+                    Simple::Is(Box::new([]))
+                }
+                // (Script keeps these with the custom states: `MEDIA_STATES`
+                // in `lazy.js`.)
+                "seeking" => Simple::CustomState("-lumen-seeking".into()),
+                "buffering" => Simple::CustomState("-lumen-buffering".into()),
+                "stalled" => Simple::CustomState("-lumen-stalled".into()),
+                "muted" => {
+                    let list = "video:is(:state(-lumen-muted), [muted]:not(:state(-lumen-unmuted))), \
+                                audio:is(:state(-lumen-muted), [muted]:not(:state(-lumen-unmuted)))";
+                    let list = parse_strict_list(&mut Parser::new(list), ctx)?;
+                    Simple::Is(list.into_boxed_slice())
+                }
                 _ => return fail(),
             };
             Ok(Pseudo::Class(simple, B))
