@@ -156,9 +156,11 @@ fn stretch_of(font: &FontDescriptor) -> u16 {
 }
 
 fn nearest_stretch(tenths: u16) -> Stretch {
+    if tenths == 0 {
+        return Stretch::Normal;
+    }
     match tenths {
-        0 => Stretch::Normal,
-        1..563 => Stretch::UltraCondensed,
+        ..563 => Stretch::UltraCondensed,
         ..688 => Stretch::ExtraCondensed,
         ..813 => Stretch::Condensed,
         ..938 => Stretch::SemiCondensed,
