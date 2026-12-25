@@ -358,13 +358,15 @@ fn audio_contexts_take_buffers_and_sinks() {
            await a.decodeAudioData(b).catch(e => out.push(e.name)); \
            out.push(a.outputLatency, a.sinkId === ''); \
            await a.setSinkId('foo').catch(e => out.push(e.name)); \
-           await a.setSinkId({ type: 'none' }); await a.setSinkId({ type: 'none' }); \
+           const p = a.setSinkId({ type: 'none' }); out.push(a.sinkId === ''); await p; \
+           out.push(a.sinkId.type); setTimeout(() => out.push('timer'), 0); \
+           await new Promise(r => setTimeout(r, 5)); await a.setSinkId({ type: 'none' }); \
            out.push(String(a.sinkId), a.sinkId === a.sinkId); await a.setSinkId(''); \
            await a.close(); await a.setSinkId({ type: 'none' }).catch(e => out.push(e.message)); \
            setTimeout(() => console.log('out ' + out.join()), 5); })();",
     );
     assert_eq!(
         wait_for(&mut f, "out "),
-        "out 0,DataCloneError,0,true,NotFoundError,sinkchangenone,[object AudioSinkInfo],true,sinkchange-,Cannot proceed setSinkId on a closed AudioContext."
+        "out 0,DataCloneError,0,true,NotFoundError,true,none,sinkchangenone,timer,[object AudioSinkInfo],true,Cannot proceed setSinkId on a closed AudioContext.,sinkchange-"
     );
 }

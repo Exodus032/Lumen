@@ -251,6 +251,8 @@ pub trait MediaPlayer {
     fn seek(&mut self, seconds: f64);
     fn set_volume(&mut self, volume: f64, muted: bool);
     fn set_rate(&mut self, rate: f64);
+    /// `setSinkId()`.
+    fn set_sink(&mut self, _sink: AudioSink) {}
     /// Cheap (atomics): the `currentTime` getter.
     fn current_time(&self) -> f64;
     fn state(&self) -> PlayerState;
@@ -571,6 +573,18 @@ pub enum AudioParamEvent {
 
 /// Render commands sent from the tab thread to the audio thread (online
 /// contexts) or consumed by an offline render (never on the device thread).
+/// Where sound goes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AudioSink {
+    /// The system's default device.
+    #[default]
+    Default,
+    /// A [`crate::permissions::MediaDevice::id`].
+    Device(String),
+    /// Nowhere: rendered all the same.
+    None,
+}
+
 #[derive(Clone, Debug)]
 pub enum AudioCommand {
     /// `node` / `kind`; `count` is the number of splitter outputs or merger
@@ -690,9 +704,9 @@ pub enum AudioCommand {
     SetState {
         state: AudioContextState,
     },
-    /// `setSinkId({ type: 'none' })`: render, but play nothing.
-    SetSilent {
-        silent: bool,
+    /// Where the context plays.
+    SetSink {
+        sink: AudioSink,
     },
     /// Attach a `ScriptProcessorNode`'s block exchange with the page.
     SetScriptProcessor {

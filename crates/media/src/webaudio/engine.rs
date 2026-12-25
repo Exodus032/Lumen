@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 
 use lumen_common::media::{
     AnalyserMode, AnalyserRing, AudioBufferData, AudioCommand, AudioContextDesc,
-    AudioContextHandle, AudioContextState, AudioEngine, AudioNodeKind, ChannelInterpretation,
+    AudioContextHandle, AudioContextState, AudioEngine, AudioNodeKind, AudioSink,
+    ChannelInterpretation,
 };
 
 use super::bus::{Bus, MAX_CHANNELS, QUANTUM};
@@ -646,8 +647,7 @@ struct Slot {
     resampler: Resampler,
     /// `destination.channelCount`.
     channels: usize,
-    /// It has no output device.
-    silent: bool,
+    sink: AudioSink,
 }
 
 /// One context's output in the device's channel count and rate.
@@ -734,8 +734,6 @@ struct Mixer {
     device_rate: f64,
     contexts: HashMap<u32, Slot>,
     mix_buffer: Vec<f32>,
-    /// Takes what contexts without a device render.
-    unheard: Vec<f32>,
 }
 
 impl Mixer {
@@ -744,7 +742,6 @@ impl Mixer {
             device_rate,
             contexts: HashMap::new(),
             mix_buffer: Vec::new(),
-            unheard: Vec::new(),
         }
     }
 
@@ -752,16 +749,27 @@ impl Mixer {
         self.contexts.values().any(|s| s.shared.running())
     }
 
-    /// A running context has an output device.
-    fn any_heard(&self) -> bool {
-        let mut running = self.contexts.values().filter(|s| s.shared.running());
-        running.any(|s| !s.silent)
+    /// Whether a running context plays to `sink`.
+    fn plays_to(&self, sink: &AudioSink) -> bool {
+        let mut slots = self.contexts.values();
+        slots.any(|s| s.shared.running() && s.sink == *sink)
     }
 
-    /// `seconds` of sound wait in front of the device.
-    fn set_latency(&self, seconds: f64) {
-        for slot in self.contexts.values() {
-            let heard = slot.shared.running() && !slot.silent;
+    /// The sinks of running contexts, but for those of `open`.
+    fn new_sinks(&self, open: &[Output]) -> Vec<AudioSink> {
+        let mut new: Vec<AudioSink> = Vec::new();
+        for slot in self.contexts.values().filter(|s| s.shared.running()) {
+            if !new.contains(&slot.sink) && open.iter().all(|o| o.to != slot.sink) {
+                new.push(slot.sink.clone());
+            }
+        }
+        new
+    }
+
+    /// `seconds` of sound wait in front of `sink`.
+    fn set_latency(&self, sink: &AudioSink, seconds: f64) {
+        for slot in self.contexts.values().filter(|s| s.sink == *sink) {
+            let heard = slot.shared.running() && *sink != AudioSink::None;
             let seconds = if heard { seconds } else { 0.0 };
             slot.shared
                 .latency
@@ -770,10 +778,10 @@ impl Mixer {
     }
 
     /// The widest destination of a running context (at least stereo).
-    fn channels(&self) -> usize {
+    fn channels(&self, sink: &AudioSink) -> usize {
         self.contexts
             .values()
-            .filter(|s| s.shared.running())
+            .filter(|s| s.shared.running() && s.sink == *sink)
             .map(|s| s.channels)
             .fold(2, usize::max)
             .min(MAX_DEVICE_CHANNELS)
@@ -787,7 +795,7 @@ impl Mixer {
                     shared,
                     resampler: Resampler::new(),
                     channels: 2,
-                    silent: false,
+                    sink: AudioSink::Default,
                 };
                 self.contexts.insert(id, slot);
             }
@@ -804,7 +812,7 @@ impl Mixer {
                     Op::Command(AudioCommand::SetChannels { node: 0, count, .. }) => {
                         slot.channels = (*count as usize).clamp(1, MAX_CHANNELS);
                     }
-                    Op::Command(AudioCommand::SetSilent { silent }) => slot.silent = *silent,
+                    Op::Command(AudioCommand::SetSink { sink }) => slot.sink.clone_from(sink),
                     _ => {}
                 }
                 let reap = matches!(op, Op::Reap);
@@ -825,25 +833,29 @@ impl Mixer {
         }
     }
 
-    /// Render `quanta` device-rate quanta of every running context into
-    /// interleaved frames and publish each context's clock.
+    /// Render `quanta` device-rate quanta of every context running to `sink`
+    /// into interleaved frames and publish each context's clock.
     /// AudioWorklet outputs are waited for until `deadline`.
-    fn mix_into(&mut self, quanta: usize, channels: usize, deadline: Instant) -> &[f32] {
+    fn mix_into(
+        &mut self,
+        sink: &AudioSink,
+        quanta: usize,
+        channels: usize,
+        deadline: Instant,
+    ) -> &[f32] {
         self.mix_buffer.clear();
         self.mix_buffer.resize(quanta * QUANTUM * channels, 0.0);
         for slot in self.contexts.values_mut() {
-            if !slot.shared.running() {
+            if !slot.shared.running() || slot.sink != *sink {
                 continue;
             }
             slot.graph.set_deadline(deadline);
-            let mix = if slot.silent {
-                self.unheard.resize(quanta * QUANTUM * channels, 0.0);
-                &mut self.unheard
-            } else {
-                &mut self.mix_buffer
-            };
-            slot.resampler
-                .pull(&mut slot.graph, self.device_rate, channels, mix);
+            slot.resampler.pull(
+                &mut slot.graph,
+                self.device_rate,
+                channels,
+                &mut self.mix_buffer,
+            );
             slot.shared
                 .frames
                 .store(slot.graph.frame(), Ordering::Release);
@@ -857,8 +869,8 @@ impl Mixer {
 // ---------------------------------------------------------------------------
 
 trait Sink {
-    /// Frames the device can take now.
-    fn available(&mut self) -> usize;
+    /// Frames the device can take now; `None`: it is gone.
+    fn available(&mut self) -> Option<usize>;
     /// Frames queued and not played yet when it can take `available`.
     fn queued(&self, available: usize) -> usize;
     /// Writes whole frames; returns the frames consumed.
@@ -874,8 +886,8 @@ struct DeviceSink {
 
 #[cfg(windows)]
 impl Sink for DeviceSink {
-    fn available(&mut self) -> usize {
-        self.out.available().unwrap_or(0) as usize
+    fn available(&mut self) -> Option<usize> {
+        self.out.available().ok().map(|frames| frames as usize)
     }
 
     fn queued(&self, available: usize) -> usize {
@@ -909,10 +921,10 @@ impl NullSink {
 }
 
 impl Sink for NullSink {
-    fn available(&mut self) -> usize {
+    fn available(&mut self) -> Option<usize> {
         let elapsed = self.start.elapsed().as_secs_f64();
         let target = (elapsed * self.rate) as u64;
-        target.saturating_sub(self.written).min(4096) as usize
+        Some(target.saturating_sub(self.written).min(4096) as usize)
     }
 
     fn queued(&self, _available: usize) -> usize {
@@ -999,10 +1011,9 @@ const MIN_WORKLET_WAIT: Duration = Duration::from_millis(10);
 
 /// An open device stream.
 struct Output {
+    to: AudioSink,
     sink: Box<dyn Sink>,
     channels: usize,
-    /// It is a device (or stands in for one).
-    heard: bool,
     dump: Option<WavDump>,
 }
 
@@ -1010,14 +1021,14 @@ fn run_engine(rx: Receiver<EngineMsg>, device_rate: f64, device_channels: usize)
     #[cfg(windows)]
     let _com = crate::sys::com::ComGuard::new();
     let mut mixer = Mixer::new(device_rate);
-    let mut output: Option<Output> = None;
+    let mut outputs: Vec<Output> = Vec::new();
     let null = std::env::var_os("LUMEN_AUDIO_NULL").is_some();
 
     loop {
         if !mixer.any_running() {
             // No device stream and no rendering while every context is
             // suspended/closed: block until a command arrives.
-            output = None;
+            outputs.clear();
             match rx.recv() {
                 Ok(msg) => mixer.apply(msg),
                 Err(_) => break,
@@ -1025,52 +1036,67 @@ fn run_engine(rx: Receiver<EngineMsg>, device_rate: f64, device_channels: usize)
             continue;
         }
         mixer.apply_all(&rx);
-        if !mixer.any_running() {
-            continue;
+        // (One WASAPI stream per device; each has its own pace.)
+        let most = device_channels.max(2);
+        outputs.retain(|o| mixer.plays_to(&o.to) && o.channels == mixer.channels(&o.to).min(most));
+        for to in mixer.new_sinks(&outputs) {
+            let channels = mixer.channels(&to).min(most);
+            outputs.push(Output {
+                sink: open_sink(device_rate, channels, &to, null),
+                channels,
+                dump: outputs
+                    .iter()
+                    .all(|o| o.dump.is_none())
+                    .then(|| WavDump::from_env(device_rate, channels))
+                    .flatten(),
+                to,
+            });
         }
-        let channels = mixer.channels().min(device_channels.max(2));
-        let heard = mixer.any_heard();
-        let out = match &mut output {
-            Some(out) if out.channels == channels && out.heard == heard => out,
-            slot => {
-                *slot = None;
-                slot.insert(Output {
-                    sink: open_sink(device_rate, channels, null || !heard),
-                    channels,
-                    heard,
-                    dump: WavDump::from_env(device_rate, channels),
-                })
+        let mut idle = true;
+        outputs.retain_mut(|out| {
+            let Some(available) = out.sink.available() else {
+                // The endpoint is gone: open it, or what replaced it, again.
+                return false;
+            };
+            let quanta = (available / QUANTUM).min(BATCH);
+            if quanta == 0 {
+                return true;
             }
-        };
-        let available = out.sink.available();
-        let quanta = (available / QUANTUM).min(BATCH);
-        if quanta == 0 {
-            std::thread::sleep(Duration::from_millis(1));
-            continue;
-        }
-        // Processors may use half of the time until the device runs dry.
-        let queued = out.sink.queued(available) as f64 / device_rate;
-        let wait = Duration::from_secs_f64(queued / 2.0).max(MIN_WORKLET_WAIT);
-        let samples = mixer.mix_into(quanta, channels, Instant::now() + wait);
-        if let Some(dump) = out.dump.as_mut() {
-            dump.write(samples);
-        }
-        let written = out.sink.write(samples);
-        if written == 0 {
+            // Processors may use half of the time until the device runs dry.
+            let queued = out.sink.queued(available) as f64 / device_rate;
+            let wait = Duration::from_secs_f64(queued / 2.0).max(MIN_WORKLET_WAIT);
+            let samples = mixer.mix_into(&out.to, quanta, out.channels, Instant::now() + wait);
+            if let Some(dump) = out.dump.as_mut() {
+                dump.write(samples);
+            }
+            let written = out.sink.write(samples);
+            idle &= written == 0;
+            mixer.set_latency(&out.to, queued + written as f64 / device_rate);
+            true
+        });
+        if idle {
             std::thread::sleep(Duration::from_millis(1));
         }
-        mixer.set_latency(queued + written as f64 / device_rate);
     }
 }
 
-fn open_sink(device_rate: f64, channels: usize, null: bool) -> Box<dyn Sink> {
+fn open_sink(device_rate: f64, channels: usize, to: &AudioSink, null: bool) -> Box<dyn Sink> {
     #[cfg(windows)]
-    if !null && let Ok(out) = crate::sys::AudioOut::new(device_rate as u32, channels as u16) {
-        // A new stream is empty.
-        let capacity = out.available().unwrap_or(0) as usize;
-        return Box::new(DeviceSink { out, capacity });
+    {
+        let id = match to {
+            AudioSink::Device(id) => Some(id.as_str()),
+            _ => None,
+        };
+        if !null
+            && *to != AudioSink::None
+            && let Ok(out) = crate::sys::AudioOut::new(device_rate as u32, channels as u16, id)
+        {
+            // A new stream is empty.
+            let capacity = out.available().unwrap_or(0) as usize;
+            return Box::new(DeviceSink { out, capacity });
+        }
     }
-    let _ = null;
+    let _ = (to, null);
     Box::new(NullSink::new(device_rate, channels))
 }
 
@@ -1317,13 +1343,13 @@ mod tests {
     fn current_time_advances_only_while_running() {
         let (mut mixer, shared) = mixer(RATE, Vec::new());
         let set = |state| shared.state.store(state_code(state), Ordering::Release);
-        mixer.mix_into(8, 2, soon());
+        mixer.mix_into(&AudioSink::Default, 8, 2, soon());
         assert_eq!(shared.frames.load(Ordering::Acquire), 1024);
         set(AudioContextState::Suspended);
-        mixer.mix_into(8, 2, soon());
+        mixer.mix_into(&AudioSink::Default, 8, 2, soon());
         assert_eq!(shared.frames.load(Ordering::Acquire), 1024);
         set(AudioContextState::Running);
-        mixer.mix_into(4, 2, soon());
+        mixer.mix_into(&AudioSink::Default, 4, 2, soon());
         assert_eq!(shared.frames.load(Ordering::Acquire), 1536);
     }
 
@@ -1363,7 +1389,7 @@ mod tests {
         // Another rate goes through the resampler.
         let other = Arc::new(OnlineShared::new(44_100.0, AudioContextState::Running));
         add_context(&mut mixer, 2, other, constant());
-        let out = mixer.mix_into(4, 2, soon());
+        let out = mixer.mix_into(&AudioSink::Default, 4, 2, soon());
         assert!(out.iter().all(|v| (v - 2.0).abs() < 1e-6));
         assert_eq!(shared.frames.load(Ordering::Acquire), 512);
     }
@@ -1378,7 +1404,7 @@ mod tests {
             start(1),
         ];
         let (mut mixer, _) = mixer(RATE, stereo);
-        assert_eq!(mixer.channels(), 2);
+        assert_eq!(mixer.channels(&AudioSink::Default), 2);
         let shared = Arc::new(OnlineShared::new(RATE, AudioContextState::Running));
         let surround = vec![
             create(1, AudioNodeKind::ConstantSource),
@@ -1405,8 +1431,8 @@ mod tests {
             start(1),
         ];
         add_context(&mut mixer, 2, shared, surround);
-        assert_eq!(mixer.channels(), 6);
-        let out = mixer.mix_into(1, 6, soon());
+        assert_eq!(mixer.channels(&AudioSink::Default), 6);
+        let out = mixer.mix_into(&AudioSink::Default, 1, 6, soon());
         assert_eq!(out[..6], [1.0, 1.0, 0.0, 0.0, 1.0, 0.0]);
     }
 
@@ -1459,7 +1485,7 @@ mod tests {
             ],
         );
         for _ in 0..50 {
-            let out = mixer.mix_into(2, 2, soon());
+            let out = mixer.mix_into(&AudioSink::Default, 2, 2, soon());
             assert!(out.iter().all(|&v| v == 0.0), "worklet output lags");
         }
         closer.close();
@@ -1487,6 +1513,59 @@ mod tests {
         let quantum = requests.pop().expect("third quantum");
         bridge.reply(quantum.seq, vec![3.0], Vec::new());
         assert!(bridge.process(384, vec![4.0], expired).is_none());
+    }
+
+    #[test]
+    fn each_device_gets_the_sound_of_its_contexts() {
+        let (mut mixer, _) = mixer(RATE, Vec::new());
+        let lamp = AudioSink::Device("lamp".to_owned());
+        let tone = |level: f32, sink: &AudioSink| {
+            vec![
+                AudioCommand::SetSink { sink: sink.clone() },
+                create(1, AudioNodeKind::ConstantSource),
+                AudioCommand::SetParam {
+                    node: 1,
+                    param: 0,
+                    value: f64::from(level),
+                },
+                connect(1, 0),
+                start(1),
+            ]
+        };
+        for (id, level, sink) in [
+            (2, 0.25, &lamp),
+            (3, 0.5, &AudioSink::None),
+            (4, 0.125, &lamp),
+        ] {
+            let shared = Arc::new(OnlineShared::new(RATE, AudioContextState::Running));
+            add_context(&mut mixer, id, shared, tone(level, sink));
+        }
+        let new = mixer.new_sinks(&[]);
+        assert_eq!(new.len(), 3, "{new:?}");
+        for (sink, level) in [
+            (&lamp, 0.375),
+            (&AudioSink::None, 0.5),
+            (&AudioSink::Default, 0.0),
+        ] {
+            assert!(mixer.plays_to(sink));
+            let out = mixer.mix_into(sink, 1, 2, soon());
+            assert_eq!(out[..2], [level; 2], "{sink:?}");
+        }
+        assert!(!mixer.plays_to(&AudioSink::Device("gone".to_owned())));
+    }
+
+    /// Opens every output device there is, silently.
+    #[cfg(windows)]
+    #[test]
+    fn listed_devices_open() {
+        for device in crate::sys::devices::list() {
+            if device.kind == lumen_common::permissions::MediaKind::AudioOutput {
+                let out = crate::sys::AudioOut::new(48_000, 2, Some(&device.id));
+                let out = out.unwrap_or_else(|e| panic!("{}: {e}", device.label));
+                assert!(out.available().is_ok_and(|frames| frames > 0));
+            }
+        }
+        assert!(crate::sys::AudioOut::new(48_000, 2, Some("{0.0.0.00000000}.{gone}")).is_err());
     }
 
     #[test]

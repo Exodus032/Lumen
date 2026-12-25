@@ -11,8 +11,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use lumen_common::media::{
-    AppendError, AppendResult, AudioTap, ControlsState, MediaErrorCode, MediaPlayer, PlayerEvent,
-    PlayerState, ReadyState, SourceBufferId, VideoSurface, VideoSurfaceRef,
+    AppendError, AppendResult, AudioSink, AudioTap, ControlsState, MediaErrorCode, MediaPlayer,
+    PlayerEvent, PlayerState, ReadyState, SourceBufferId, VideoSurface, VideoSurfaceRef,
 };
 use lumen_common::net::{Fetcher, Request};
 use lumen_common::tracks::{PixelFormat, TrackSource, VideoFrame, now_us};
@@ -123,6 +123,7 @@ struct Shared {
     rate: AtomicU32,
     volume: AtomicU32,
     muted: AtomicBool,
+    sink: Mutex<AudioSink>,
     has_audio: AtomicBool,
     has_video: AtomicBool,
     metadata_ready: AtomicBool,
@@ -182,6 +183,7 @@ impl Shared {
             rate: AtomicU32::new(1.0f32.to_bits()),
             volume: AtomicU32::new(1.0f32.to_bits()),
             muted: AtomicBool::new(false),
+            sink: Mutex::default(),
             has_audio: AtomicBool::new(false),
             has_video: AtomicBool::new(false),
             metadata_ready: AtomicBool::new(false),
@@ -731,6 +733,11 @@ impl MediaPlayer for Player {
     fn set_visible(&mut self, visible: bool) {
         self.shared.visible.store(visible, Ordering::Release);
         self.signal.notify();
+    }
+
+    fn set_sink(&mut self, sink: AudioSink) {
+        *self.shared.sink.lock().unwrap_or_else(|e| e.into_inner()) = sink;
+        self.shared.wake();
     }
 
     fn set_volume(&mut self, volume: f64, muted: bool) {
@@ -1841,7 +1848,11 @@ impl PcmQueue {
         let frames = pcm.len() / channels;
         // Positions rounded to milliseconds jitter without a real gap (the
         // first one is exact).
-        let jitter = if self.fresh { 0 } else { self.rate as i64 / 200 };
+        let jitter = if self.fresh {
+            0
+        } else {
+            self.rate as i64 / 200
+        };
         if frames == 0 && offset <= jitter {
             return;
         }
@@ -1887,6 +1898,7 @@ fn run_audio(
     let mut decoder: Option<crate::decode::AudioDecoder> = None;
     let mut decoder_codec: Option<Arc<Codec>> = None;
     let mut device: Option<crate::sys::AudioOut> = None;
+    let mut sink = AudioSink::Default;
     let mut pcm = PcmQueue::default();
     let mut audio_base = 0.0f64;
     let mut seen_seek = 0;
@@ -1932,6 +1944,18 @@ fn run_audio(
             device = None;
             decoder = None;
             decoder_codec = None;
+            pcm.stop();
+            shared.set_audio_clock_active(false);
+        }
+        let wanted = shared
+            .sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if wanted != sink {
+            sink = wanted;
+            device = None;
+            device_failed = false;
             pcm.stop();
             shared.set_audio_clock_active(false);
         }
@@ -2031,7 +2055,11 @@ fn run_audio(
                 && device.is_none()
                 && !tapped
             {
-                match crate::sys::AudioOut::new(dec.sample_rate(), dec.channels()) {
+                let id = match &sink {
+                    AudioSink::Device(id) => Some(id.as_str()),
+                    _ => None,
+                };
+                match crate::sys::AudioOut::new(dec.sample_rate(), dec.channels(), id) {
                     Ok(opened) => {
                         device = Some(opened);
                         pcm.stop();

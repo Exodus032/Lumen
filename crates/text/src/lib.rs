@@ -85,7 +85,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Once, PoisonError};
 use lumen_common::style::{Direction, FontFace};
 use lumen_common::text::{
     ControlCharWidths, FontDescriptor, FontKey, FontMetrics, FontScope, GlyphImage, GlyphKey,
-    ShapedText, TextSystem,
+    ShapedText, TextSystem, join_words,
 };
 
 use crate::entry::ShapeEntry;
@@ -154,9 +154,20 @@ impl Shared {
         font: &FontDescriptor,
         direction: Direction,
     ) -> Option<ShapedText> {
+        self.cached_line(hash, text, font, direction, false)
+    }
+
+    fn cached_line(
+        &self,
+        hash: u64,
+        text: &str,
+        font: &FontDescriptor,
+        direction: Direction,
+        words: bool,
+    ) -> Option<ShapedText> {
         let hit = lock(&self.shapes)
             .get(&hash)
-            .filter(|entry| entry.matches(text, font, direction))
+            .filter(|entry| entry.words == words && entry.matches(text, font, direction))
             .map(|entry| entry.unpack());
         let counter = if hit.is_some() {
             &self.shape_hits
@@ -165,6 +176,25 @@ impl Shared {
         };
         counter.fetch_add(1, Ordering::Relaxed);
         hit
+    }
+
+    fn keep_shape(
+        &self,
+        hash: u64,
+        text: &str,
+        font: &FontDescriptor,
+        direction: Direction,
+        shaped: &ShapedText,
+        words: bool,
+    ) {
+        // Runs over a quarter of the budget are never cached: skip packing.
+        if text.len() <= SHAPE_CACHE_BUDGET / 4
+            && let Some(mut entry) = ShapeEntry::new(text, font, direction, shaped)
+        {
+            entry.words = words;
+            let bytes = entry.boxed_bytes();
+            lock(&self.shapes).insert(hash, Box::new(entry), bytes);
+        }
     }
 
     /// `font` with its scope cleared when the scope has no web fonts, so
@@ -352,14 +382,26 @@ impl TextSystem for LumenTextSystem {
             return shaped;
         }
         let shaped = self.shared.fonts().shape(text, font, direction);
-        // Runs over a quarter of the budget are never cached: skip packing.
-        if text.len() <= SHAPE_CACHE_BUDGET / 4
-            && let Some(entry) = ShapeEntry::new(text, font, direction, &shaped)
-        {
-            let bytes = entry.boxed_bytes();
-            lock(&self.shared.shapes).insert(hash, Box::new(entry), bytes);
-        }
+        self.shared
+            .keep_shape(hash, text, font, direction, &shaped, false);
         shaped
+    }
+
+    fn shape_words(&self, text: &str, font: &FontDescriptor, direction: Direction) -> ShapedText {
+        if !text.contains(' ') {
+            return self.shape_with_direction(text, font, direction);
+        }
+        let font = &*self.shared.effective(font);
+        let hash = !shape_hash(text, font, direction);
+        if let Some(line) = self.shared.cached_line(hash, text, font, direction, true) {
+            return line;
+        }
+        let line = join_words(text, direction, |word| {
+            self.shape_with_direction(word, font, direction)
+        });
+        self.shared
+            .keep_shape(hash, text, font, direction, &line, true);
+        line
     }
 
     fn shape_uncached(
