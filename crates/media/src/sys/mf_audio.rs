@@ -15,34 +15,11 @@ use crate::webaudio::decode::resample;
 /// A decoder silent for this long never returns (seen with the FLAC one).
 const STALLED: Duration = Duration::from_secs(20);
 
-/// The file being decoded, deleted afterwards.
-struct TempFile(std::path::PathBuf);
-
-impl TempFile {
-    // Media Foundation demuxes from a file; decodeAudioData payloads are
-    // small, so one temporary file per decode is acceptable and keeps the
-    // COM byte-stream code out of this crate.
-    fn new(bytes: &[u8]) -> Result<TempFile, String> {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let name = format!("lumen-decode-{}-{}.bin", std::process::id(), n);
-        let file = TempFile(std::env::temp_dir().join(name));
-        std::fs::write(&file.0, bytes).map_err(|e| e.to_string())?;
-        Ok(file)
-    }
-}
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 /// Decode any file Media Foundation can demux (MP3, AAC/M4A, WMA) to PCM at
 /// `target_rate`. It runs on a thread of its own, left behind when the
 /// decoder hangs.
 pub fn decode_media(bytes: &[u8], target_rate: f64) -> Result<AudioBufferData, String> {
-    let file = TempFile::new(bytes)?;
+    let file = bytes.to_vec();
     let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new()
         .name("lumen-audio-file".to_owned())
@@ -64,19 +41,19 @@ pub fn decode_media(bytes: &[u8], target_rate: f64) -> Result<AudioBufferData, S
 
 /// `progress` is called before each packet.
 fn read_file(
-    file: &TempFile,
+    file: &[u8],
     target_rate: f64,
     progress: impl Fn(),
 ) -> Result<AudioBufferData, String> {
-    use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Media::MediaFoundation::{
         IMFMediaType, IMFSourceReader, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
         MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
         MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-        MF_SOURCE_READERF_ENDOFSTREAM, MFAudioFormat_Float, MFAudioFormat_PCM, MFCreateMediaType,
-        MFCreateSourceReaderFromURL, MFMediaType_Audio,
+        MF_SOURCE_READERF_ENDOFSTREAM, MFAudioFormat_Float, MFAudioFormat_PCM,
+        MFCreateMFByteStreamOnStream, MFCreateMediaType, MFCreateSourceReaderFromByteStream,
+        MFMediaType_Audio,
     };
-    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::SHCreateMemStream;
 
     static MF_READY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| mf_startup().is_ok());
     let _com = ComGuard::new();
@@ -84,16 +61,13 @@ fn read_file(
         return Err("Media Foundation is not available".to_owned());
     }
 
-    let wide: Vec<u16> = file
-        .0
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: valid null-terminated path and no attributes.
-    let reader: IMFSourceReader =
-        unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None) }
-            .map_err(|e| format!("open audio: {e}"))?;
+    // SAFETY: the stream copies the bytes; no attributes.
+    let reader: IMFSourceReader = unsafe {
+        let stream = SHCreateMemStream(Some(file)).ok_or("no memory for the file")?;
+        MFCreateMFByteStreamOnStream(&stream)
+            .and_then(|stream| MFCreateSourceReaderFromByteStream(&stream, None))
+            .map_err(|e| format!("open audio: {e}"))?
+    };
     let stream = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
     // SAFETY: standard source-reader configuration.
     unsafe {
@@ -246,4 +220,20 @@ fn read_file(
         sample_rate: out_rate as f64,
         channels: chans,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// (The bytes are in the program: this also runs where files cannot be
+    /// read.)
+    #[test]
+    fn a_file_decodes_from_memory() {
+        let mp3 = include_bytes!("../../tests/fixtures/steps-cbr.mp3");
+        let sound = super::decode_media(mp3, 44_100.0).unwrap();
+        assert_eq!(sound.sample_rate, 44_100.0);
+        assert!(sound.channels[0].len() > 10_000);
+        let loudest = sound.channels[0].iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(loudest > 0.05, "{loudest}");
+        assert!(super::decode_media(b"no sound", 44_100.0).is_err());
+    }
 }

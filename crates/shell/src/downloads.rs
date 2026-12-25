@@ -471,7 +471,7 @@ pub fn show_in_folder(path: &Path) {
         use std::os::windows::process::CommandExt;
         // `explorer /select,"<path>"`: explorer parses its own command line,
         // so the argument must not be re-quoted as a whole.
-        let _ = std::process::Command::new("explorer")
+        let _ = std::process::Command::new(opener())
             .raw_arg(format!("/select,\"{}\"", path.display()))
             .spawn();
     }
@@ -483,13 +483,15 @@ pub fn show_in_folder(path: &Path) {
     }
 }
 
-fn opener() -> &'static str {
+fn opener() -> PathBuf {
     if cfg!(windows) {
-        "explorer"
+        // (With its folder: a bare name is looked for next to Lumen first.)
+        let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        Path::new(&windows).join("explorer.exe")
     } else if cfg!(target_os = "macos") {
-        "open"
+        "open".into()
     } else {
-        "xdg-open"
+        "xdg-open".into()
     }
 }
 

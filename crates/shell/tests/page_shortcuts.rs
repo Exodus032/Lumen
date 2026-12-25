@@ -41,7 +41,7 @@ impl Page {
             text: Arc::new(lumen_text::LumenTextSystem::new()),
             layout: Arc::new(lumen_layout::TaffyLayout::new()),
             display: Arc::new(lumen_paint::Painter::new()),
-            images: Arc::new(lumen_paint::ImageCodec::new()),
+            images: lumen_shell::isolate::images(env!("CARGO_BIN_EXE_lumen")),
             script: Some(Arc::new(lumen_script::ScriptEngine::new())),
             media: Arc::new(lumen_common::fakes::NoMedia),
             canvas: Arc::new(lumen_common::fakes::NoCanvas),

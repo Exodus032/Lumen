@@ -28,6 +28,7 @@
 //! - `player`: decode/present, audio and fetch threads
 //! - [`webaudio`]: Web Audio render graph, AudioParam automation, offline
 //!   rendering, `decodeAudioData` and the process-wide audio thread
+//! - [`remote`]: the decoders in processes without rights
 //! - `pdf`: the built-in PDF viewer's renderer (Windows.Data.Pdf worker)
 //! - [`sys`]: Media Foundation / WASAPI / Windows.Data.Pdf wrappers
 //!   (Windows only)
@@ -54,6 +55,8 @@ mod pdf;
 pub mod player;
 #[cfg(windows)]
 pub mod recorder;
+#[cfg(windows)]
+pub mod remote;
 pub mod segment;
 pub mod source;
 pub mod source_track;

@@ -72,7 +72,7 @@ mod fallback;
 mod fonts;
 mod lru;
 mod raster;
-mod webfont;
+pub mod webfont;
 
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
@@ -444,6 +444,8 @@ impl TextSystem for LumenTextSystem {
         face: &FontFace,
         data: Vec<u8>,
     ) -> lumen_common::Result<()> {
+        // (Not under the lock of the fonts: shaping goes on meanwhile.)
+        let data = webfont::decode(data).map_err(lumen_common::Error::Other)?;
         self.shared
             .fonts()
             .register_web_font(scope, face, data)

@@ -14,11 +14,43 @@ use lumen_common::prefs::EnginePrefs;
 use lumen_shell::history::GlobalHistory;
 use lumen_shell::settings::Settings;
 
+/// The part of the program file that tells Windows' loader how to load it.
+/// (The linker takes whatever has this name.) Only one field is used: the
+/// libraries Lumen is linked with come from System32, so that a file of the
+/// same name next to `lumen.exe`, say in the downloads folder, is not run.
+/// Nothing in `main` would be early enough for that.
+#[cfg(all(windows, target_env = "gnu"))]
+#[unsafe(no_mangle)]
+#[used]
+#[allow(non_upper_case_globals)]
+static _load_config_used: LoadConfig = {
+    use windows_sys::Win32::System::Diagnostics::Debug::IMAGE_LOAD_CONFIG_DIRECTORY64;
+    use windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32;
+    // SAFETY: numbers only; zero means "not stated" in every field.
+    let mut config: IMAGE_LOAD_CONFIG_DIRECTORY64 = unsafe { std::mem::zeroed() };
+    config.Size = size_of::<IMAGE_LOAD_CONFIG_DIRECTORY64>() as u32;
+    config.DependentLoadFlags = LOAD_LIBRARY_SEARCH_SYSTEM32 as u16;
+    LoadConfig(config)
+};
+
+#[cfg(all(windows, target_env = "gnu"))]
+#[repr(C, align(8))]
+struct LoadConfig(windows_sys::Win32::System::Diagnostics::Debug::IMAGE_LOAD_CONFIG_DIRECTORY64);
+
 /// Turns JavaScript off for every tab (no `ScriptEngine` is created).
 const DISABLE_JS: &str = "--disable-javascript";
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    {
+        if lumen_shell::isolate::run_helper(&args) {
+            return;
+        }
+        for (what, error) in lumen_sandbox::harden::protect_process() {
+            eprintln!("lumen: no protection of {what}: {error}");
+        }
+    }
     let settings = Settings::load(Settings::default_path().as_deref());
     let mut prefs = settings.engine_prefs();
     // `--disable-javascript` is authoritative: no script engine at all, so
@@ -93,7 +125,10 @@ fn main() {
         text: Arc::new(lumen_text::LumenTextSystem::new()),
         layout: Arc::new(lumen_layout::TaffyLayout::new()),
         display: painter.clone(),
-        images: Arc::new(lumen_paint::ImageCodec::new()),
+        images: match std::env::current_exe() {
+            Ok(program) => lumen_shell::isolate::images(program),
+            Err(_) => Arc::new(lumen_paint::ImageCodec::new()),
+        },
         script,
         media: media.clone(),
         canvas: Arc::new(lumen_paint::PaintCanvas::new()),

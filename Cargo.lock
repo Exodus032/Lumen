@@ -1270,6 +1270,7 @@ version = "0.1.0"
 dependencies = [
  "lumen-common",
  "lumen-damage",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1295,6 +1296,7 @@ dependencies = [
  "lumen-common",
  "lumen-damage",
  "lumen-net",
+ "lumen-sandbox",
  "nanomp3-core",
  "vp8-decoder",
  "vp8-encoder",
@@ -1342,6 +1344,7 @@ dependencies = [
  "lumen-av1",
  "lumen-common",
  "lumen-damage",
+ "lumen-sandbox",
  "lumen-text",
  "png",
  "resvg",
@@ -1362,6 +1365,13 @@ dependencies = [
  "vp8-decoder",
  "vp8-encoder",
  "webpki-roots 1.0.12",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lumen-sandbox"
+version = "0.1.0"
+dependencies = [
  "windows-sys 0.61.2",
 ]
 
@@ -1397,6 +1407,7 @@ dependencies = [
  "lumen-net",
  "lumen-page",
  "lumen-paint",
+ "lumen-sandbox",
  "lumen-script",
  "lumen-text",
  "png",
@@ -1415,6 +1426,7 @@ dependencies = [
  "harfrust",
  "lumen-common",
  "lumen-damage",
+ "lumen-sandbox",
  "memmap2",
  "png",
  "skrifa",
