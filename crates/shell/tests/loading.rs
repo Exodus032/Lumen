@@ -628,3 +628,25 @@ fn handlers_name_elements_on_pages_without_scripts() {
     tab.click();
     tab.until("named object object");
 }
+
+/// Empty frames script makes while the page loads do not hold up its `load`
+/// (consent managers, YouTube).
+#[test]
+fn blank_frames_do_not_delay_load() {
+    let page = "<body><script>
+        const frame = () => { const f = document.createElement('iframe'); document.body.append(f); return f; };
+        setTimeout(() => { frame(); frame().src = 'about:blank'; const d = frame().contentDocument; d.open(); d.write('<p>x'); d.close(); console.log('frames made'); }, 50);
+        onload = () => console.log('page load ' + (performance.now() < 5000));</script>
+        <script src=late.js async></script>";
+    let mut tab = Tab::open(
+        &[
+            ("", "text/html", page),
+            ("late.js", "text/javascript", "console.log('late')"),
+        ],
+        &["late.js"],
+    );
+    tab.until("frames made");
+    std::thread::sleep(Duration::from_millis(100));
+    tab.answer("late.js");
+    tab.until("page load true");
+}

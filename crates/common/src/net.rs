@@ -45,7 +45,6 @@ pub fn uses_chrome_ua(url: &Url) -> bool {
 pub fn is_chrome_ua_host(host: &str) -> bool {
     is_google_host(host)
         || is_spotify_host(host)
-        || is_youtube_host(host)
         || is_bot_walled_host(host)
         || is_extra_chrome_host(host)
 }
@@ -89,18 +88,6 @@ pub fn user_agent_for(url: &Url) -> &'static str {
     } else {
         LUMEN_USER_AGENT
     }
-}
-
-/// `youtube.com`, `youtube-nocookie.com` (and their subdomains) or
-/// `youtu.be`: YouTube serves anything that is not Chrome-shaped its legacy
-/// ES5 bundles with polyfills (custom elements, Web Animations, fetch),
-/// several megabytes more script that runs far slower in QuickJS than the
-/// ES2021 build Chrome gets.
-fn is_youtube_host(host: &str) -> bool {
-    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
-    ["youtube.com", "youtube-nocookie.com", "youtu.be"]
-        .iter()
-        .any(|d| host == *d || host.strip_suffix(d).is_some_and(|p| p.ends_with('.')))
 }
 
 /// Sites whose bot walls or browser checks block anything that is not
@@ -1162,22 +1149,24 @@ mod tests {
         assert!(!uses_chrome_ua(&other));
     }
 
+    /// YouTube's servers check whether a browser is what it says it is: as
+    /// "Chrome" Lumen gets the first minute of a video and no subtitles.
     #[test]
-    fn youtube_gets_the_chrome_user_agent() {
+    fn youtube_gets_lumens_own_user_agent() {
         for url in [
-            "https://www.youtube.com/",
-            "https://youtube.com/watch?v=x",
+            "https://www.youtube.com/watch?v=x",
             "https://m.youtube.com/",
             "https://www.youtube-nocookie.com/embed/x",
-            "https://youtu.be/x",
-            "https://WWW.YouTube.com./",
             "blob:https://www.youtube.com/0b7a",
         ] {
-            assert_eq!(ua(url), CHROME_USER_AGENT, "{url}");
+            assert_eq!(
+                user_agent_for(&Url::parse(url).unwrap()),
+                LUMEN_USER_AGENT,
+                "{url}"
+            );
         }
-        for url in ["https://notyoutube.com/", "https://youtube.com.example/"] {
-            assert_eq!(ua(url), LUMEN_USER_AGENT, "{url}");
-        }
+        let maker = Url::parse("blob:https://www.google.com/0b7a").unwrap();
+        assert_eq!(user_agent_for(&maker), CHROME_USER_AGENT);
     }
 
     #[test]

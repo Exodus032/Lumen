@@ -2002,7 +2002,9 @@ pub(crate) fn install_frame_starter(
             // (An insertion dispatches the `load` of a blank frame itself.)
             match started.spec.about_blank() {
                 true if !inserted => engine.emit(EngineEvent::LoadFinished),
-                true => {}
+                // The report of that document is no navigation: read later,
+                // it would make the page wait for the frame's load again.
+                true => while started.runtime.from_child.try_recv().is_ok() {},
                 false => realms.initial(element),
             }
         }
