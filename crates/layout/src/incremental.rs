@@ -74,12 +74,12 @@ pub(crate) fn relayout_controls(
 fn rebuild(input: &LayoutInput<'_>, tree: &LayoutTree, id: DomId) -> Option<Patch> {
     let doc = input.document;
     let e = doc.element(id)?;
-    let kind = control::control_kind(id, e, input.images)?;
+    let style = input.styles.get(id)?;
+    let kind = control::control_kind(e, style)?;
     if !matches!(kind, ControlKind::Text { .. } | ControlKind::TextArea) {
         // Button labels, select labels and widgets may change the size.
         return None;
     }
-    let style = input.styles.get(id)?;
     // Its size follows the text.
     if !style.is_displayed() || control::fits_content(style) || style.writing_mode.is_vertical() {
         return None;

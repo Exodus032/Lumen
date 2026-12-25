@@ -443,7 +443,6 @@ pub(crate) fn parse_sheet(
             properties: &mut properties,
             pages: &mut pages,
             extras: &mut extras,
-            cue: None,
             media: None,
             layer: None,
             containers: Vec::new(),
@@ -1001,8 +1000,6 @@ struct SheetParser<'a> {
     properties: &'a mut Vec<PropertyRule>,
     pages: &'a mut Vec<PageRule>,
     extras: &'a mut Extras,
-    /// The selectors just parsed, if there is a `::cue` in them.
-    cue: Option<Arc<str>>,
     media: Option<Arc<MediaChain>>,
     /// Current `@layer` path (outermost blocks included).
     layer: Option<Arc<str>>,
@@ -1885,7 +1882,6 @@ impl SheetParser<'_> {
             properties: self.properties,
             pages: self.pages,
             extras: self.extras,
-            cue: None,
             media,
             layer,
             containers,
@@ -2390,13 +2386,7 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
 
     fn parse_prelude(&mut self, input: &mut Parser<'i>) -> Result<Vec<Selector>, ParseError<()>> {
         let Some(scope) = &self.scope else {
-            let start = input.position();
-            let list = parse_selector_list(input);
-            let text = input.slice_from(start);
-            let named = text.contains("::")
-                && (text.as_bytes().windows(5)).any(|w| w.eq_ignore_ascii_case(b"::cue"));
-            self.cue = named.then(|| text.into());
-            return list;
+            return parse_selector_list(input);
         };
         let mut list = parse_nested_selector_list(input, &scope.roots, Some(&scope.roots))?;
         if !scope.limits.is_empty() {
@@ -2410,13 +2400,18 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
     fn parse_block(
         &mut self,
         selectors: Vec<Selector>,
-        _start: &ParserState,
+        start: &ParserState,
         input: &mut Parser<'i>,
     ) -> Result<(), ParseError<()>> {
         self.seen_rule = true;
-        let cue = self.cue.take();
-        let start = input.position();
+        let source = Source {
+            text: prelude_of(start, input),
+            around: None,
+        };
+        let begin = input.position();
         parse_style_body(
+            &mut self.extras.cues,
+            source,
             input,
             self.base,
             self.rules,
@@ -2427,15 +2422,85 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
             self.quirks,
             self.starting,
         );
-        if let Some(selectors) = cue {
-            self.extras.cues.push(CueRule {
-                selectors,
-                block: input.slice_from(start).into(),
-                media: self.media.clone(),
-            });
-        }
+        source.keep(input.slice_from(begin), &self.media, &mut self.extras.cues);
         Ok(())
     }
+}
+
+/// The selectors of the rules around, as written.
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    text: &'a str,
+    around: Option<&'a Source<'a>>,
+}
+
+impl Source<'_> {
+    /// Whether the rule is about the cues of a video.
+    fn has_cue(&self) -> bool {
+        self.text.contains("::")
+            && (self.text.as_bytes().windows(5)).any(|w| w.eq_ignore_ascii_case(b"::cue"))
+    }
+
+    /// The selectors without nesting.
+    fn flat(&self) -> String {
+        let Some(around) = self.around else {
+            return self.text.to_owned();
+        };
+        let parent = format!(":is({})", around.flat());
+        let mut out = String::new();
+        let mut selector = String::new();
+        let (mut depth, mut quote, mut named) = (0_u32, None, false);
+        let mut chars = self.text.chars();
+        loop {
+            let c = chars.next();
+            if c.is_none() || c == Some(',') && depth == 0 && quote.is_none() {
+                if !named {
+                    out.push_str(&parent);
+                    out.push(' ');
+                }
+                out.push_str(selector.trim());
+                (selector, named) = (String::new(), false);
+                let Some(c) = c else { return out };
+                out.push(c);
+                continue;
+            }
+            let c = c.unwrap_or_default();
+            match c {
+                _ if quote.is_some() => {
+                    if quote == Some(c) {
+                        quote = None;
+                    }
+                }
+                '"' | '\'' => quote = Some(c),
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = depth.saturating_sub(1),
+                '&' => {
+                    selector.push_str(&parent);
+                    named = true;
+                    continue;
+                }
+                _ => {}
+            }
+            selector.push(c);
+        }
+    }
+
+    /// Keep the rule for the cues' document; `block`: its body.
+    fn keep(&self, block: &str, media: &Option<Arc<MediaChain>>, cues: &mut Vec<CueRule>) {
+        if self.has_cue() {
+            cues.push(CueRule {
+                selectors: self.flat().into(),
+                block: block.into(),
+                media: media.clone(),
+            });
+        }
+    }
+}
+
+/// The selectors of a rule that began at `start`; `input` is in its block.
+fn prelude_of<'i>(start: &ParserState, input: &Parser<'i>) -> &'i str {
+    let text = input.slice_from(start.position());
+    text.strip_suffix('{').unwrap_or(text)
 }
 
 /// Parse the body of a style rule with selectors `selectors`: declarations
@@ -2444,6 +2509,8 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
 /// this recursive chain uses.
 #[allow(clippy::too_many_arguments)]
 fn parse_style_body(
+    cues: &mut Vec<CueRule>,
+    source: Source<'_>,
     input: &mut Parser<'_>,
     base: &Url,
     rules: &mut Vec<StyleRule>,
@@ -2455,6 +2522,8 @@ fn parse_style_body(
     starting: bool,
 ) {
     let mut p = NestedParser {
+        cues,
+        source,
         base,
         rules,
         selectors,
@@ -2480,6 +2549,8 @@ fn hides_scrollbar(block: &DeclBlock) -> bool {
 
 /// Body parser of a style rule (CSS nesting).
 struct NestedParser<'a, 'r> {
+    cues: &'r mut Vec<CueRule>,
+    source: Source<'a>,
     base: &'a Url,
     rules: &'r mut Vec<StyleRule>,
     /// The rule's own selectors (what `&` refers to in nested rules).
@@ -2625,6 +2696,8 @@ impl<'i> AtRuleParser<'i> for NestedParser<'_, '_> {
         self.flush();
         let layer = self.layer.clone();
         parse_style_body(
+            self.cues,
+            self.source,
             input,
             self.base,
             self.rules,
@@ -2651,14 +2724,22 @@ impl<'i> QualifiedRuleParser<'i> for NestedParser<'_, '_> {
     fn parse_block(
         &mut self,
         selectors: Vec<Selector>,
-        _start: &ParserState,
+        start: &ParserState,
         input: &mut Parser<'i>,
     ) -> Result<(), ParseError<()>> {
         self.flush();
         let media = self.media.clone();
         let layer = self.layer.clone();
         let containers = self.containers.clone();
+        let around = self.source;
+        let source = Source {
+            text: prelude_of(start, input),
+            around: Some(&around),
+        };
+        let begin = input.position();
         parse_style_body(
+            self.cues,
+            source,
             input,
             self.base,
             self.rules,
@@ -2669,6 +2750,7 @@ impl<'i> QualifiedRuleParser<'i> for NestedParser<'_, '_> {
             self.quirks,
             self.starting,
         );
+        source.keep(input.slice_from(begin), &self.media, self.cues);
         Ok(())
     }
 }

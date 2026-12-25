@@ -5,7 +5,9 @@
 //! changes (resize, scale, attribute changes).
 
 use lumen_common::Url;
-use lumen_common::dom::{Document, ElementData, NodeId};
+use lumen_common::dom::{Document, ElementData, Namespace, NodeId};
+use lumen_common::embed::Embedded;
+use lumen_common::forms::InputType;
 use lumen_common::image::type_supported;
 use lumen_common::style::{MediaContext, StyleEngine};
 
@@ -31,7 +33,14 @@ struct Candidate<'a> {
 /// Elements whose picture the page fetches into the `ImageMap`: `<img>`
 /// and `<video>` (its `poster`, drawn until playback, which Lumen lacks).
 pub(crate) fn is_image_element(el: &ElementData) -> bool {
-    el.is("img") || el.is("video")
+    if el.namespace == Namespace::Svg {
+        return el.name == "image";
+    }
+    el.is("img")
+        || el.is("video")
+        || el.is("object")
+        || el.is("embed")
+        || InputType::of(el) == Some(InputType::Image)
 }
 
 /// A `crossorigin` attribute's state (a CORS settings attribute).
@@ -77,6 +86,25 @@ pub(crate) fn element_source(
         let poster = el.attr("poster").filter(|p| !p.trim().is_empty())?;
         let source = ImageSource::no_cors(doc.resolve_url(poster)?);
         return Some((source, 1.0));
+    }
+    if el.namespace == Namespace::Svg {
+        let href = el.attr("href").or(el.attr("xlink:href"))?.trim();
+        // (The decoder reads those by itself.)
+        if href.is_empty() || href.starts_with("data:") {
+            return None;
+        }
+        return Some((ImageSource::no_cors(doc.resolve_url(href)?), 1.0));
+    }
+    if el.is("input") {
+        let src = el.attr("src").filter(|s| !s.trim().is_empty())?;
+        return Some((ImageSource::no_cors(doc.resolve_url(src)?), 1.0));
+    }
+    if el.is("object") || el.is("embed") {
+        // (Also once it failed: that is known by its source.)
+        return match doc.embedded_source(id)? {
+            Embedded::Image(url) => Some((ImageSource::no_cors(url), 1.0)),
+            _ => None,
+        };
     }
     let cross_origin = match el.attr("crossorigin") {
         None => CrossOrigin::None,

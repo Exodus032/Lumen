@@ -173,6 +173,7 @@ props! {
     VerticalAlign = "vertical-align", false;
     ListStyleType = "list-style-type", true;
     ListStylePosition = "list-style-position", true;
+    ListStyleImage = "list-style-image", true;
     Cursor = "cursor", true;
     PointerEvents = "pointer-events", true;
     UserSelect = "user-select", true;
@@ -543,7 +544,7 @@ impl Shorthand {
             S::PlaceItems => &[P::AlignItems, P::JustifyItems],
             S::PlaceContent => &[P::AlignContent, P::JustifyContent],
             S::PlaceSelf => &[P::AlignSelf, P::JustifySelf],
-            S::ListStyle => &[P::ListStyleType, P::ListStylePosition],
+            S::ListStyle => &[P::ListStyleType, P::ListStylePosition, P::ListStyleImage],
             S::Overflow => &[P::OverflowX, P::OverflowY],
             S::OverscrollBehavior => &[P::OverscrollBehaviorX, P::OverscrollBehaviorY],
             S::TextDecoration => &[
@@ -3407,6 +3408,7 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
             }
         }
         P::ListStylePosition => V::ListStylePosition(kw(input, list_style_position_kw)?),
+        P::ListStyleImage => V::BorderImageSource(layers::background_image(input, ctx)?),
         P::Cursor => V::Cursor(cursor(input)?),
         // SVG's `visiblePainted`, `fill`, `all`, … behave like `auto` for
         // the boxes Lumen hit-tests.
@@ -4653,6 +4655,7 @@ pub(crate) fn parse_shorthand(
         S::ListStyle => {
             let mut ty = None;
             let mut pos = None;
+            let mut image = None;
             let mut nones = 0;
             for _ in 0..3 {
                 if try_kw(input, "none") {
@@ -4665,7 +4668,10 @@ pub(crate) fn parse_shorthand(
                     pos = Some(p);
                     continue;
                 }
-                if input.try_parse(|i| i.expect_url()).is_ok() {
+                if image.is_none()
+                    && let Ok(i) = input.try_parse(|i| layers::background_image(i, ctx))
+                {
+                    image = Some(i);
                     continue;
                 }
                 if ty.is_none()
@@ -4682,7 +4688,12 @@ pub(crate) fn parse_shorthand(
             if nones > 0 && ty.is_none() {
                 ty = Some(Value::ListStyleType(ListStyleType::None));
             }
-            if ty.is_none() && pos.is_none() && nones == 0 && !input.is_exhausted() {
+            if ty.is_none()
+                && pos.is_none()
+                && image.is_none()
+                && nones == 0
+                && !input.is_exhausted()
+            {
                 return fail();
             }
             vec![
@@ -4694,6 +4705,7 @@ pub(crate) fn parse_shorthand(
                     P::ListStylePosition,
                     Value::ListStylePosition(pos.unwrap_or(ListStylePosition::Outside)),
                 ),
+                (P::ListStyleImage, Value::BorderImageSource(image.flatten())),
             ]
         }
         S::Overflow => zip(

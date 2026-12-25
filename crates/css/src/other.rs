@@ -227,7 +227,6 @@ pub(crate) const OTHERS: &[Other] = &[
     inh("interpolate-size", "numeric-only | allow-keywords"),
     own("lighting-color", "<color>"),
     inh("line-break", "auto | loose | normal | strict | anywhere"),
-    inh("list-style-image", "none | <image>"),
     inh("marker-end", "none | <url>"),
     inh("marker-mid", "none | <url>"),
     inh("marker-start", "none | <url>"),
@@ -974,7 +973,5 @@ mod tests {
         assert!(!ok("tab-size", "-1"));
         assert!(ok("perspective-origin", "right 10px top 5%"));
         assert!(ok("shape-outside", "margin-box circle(50%)"));
-        assert!(ok("list-style-image", "conic-gradient(red, blue)"));
-        assert!(!ok("list-style-image", "red"));
     }
 }

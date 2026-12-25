@@ -59,6 +59,7 @@ pub mod datetime;
 pub mod display;
 pub mod display_capture;
 pub mod dom;
+pub mod embed;
 pub mod envelope;
 pub mod error;
 pub mod external;

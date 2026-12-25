@@ -868,6 +868,10 @@ fn pseudo_element(name: &str) -> Option<PseudoElement> {
         "-webkit-calendar-picker-indicator" => PseudoElement::CalendarPickerIndicator,
         "-webkit-color-swatch-wrapper" => PseudoElement::ColorSwatchWrapper,
         "-webkit-color-swatch" => PseudoElement::ColorSwatch,
+        "-webkit-progress-bar" | "-webkit-meter-bar" => PseudoElement::Bar,
+        "-webkit-progress-value" | "-webkit-meter-optimum-value" => PseudoElement::BarValue,
+        "-webkit-meter-suboptimum-value" => PseudoElement::BarFair,
+        "-webkit-meter-even-less-good-value" => PseudoElement::BarPoor,
         n if n.starts_with("-webkit-datetime-edit") => PseudoElement::DateTimeEdit,
         _ => return None,
     })

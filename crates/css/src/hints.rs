@@ -9,15 +9,17 @@ use std::sync::Arc;
 use cssparser::Parser;
 use lumen_common::Url;
 use lumen_common::dom::{Document, ElementData, ElementState, Namespace, NodeId};
+use lumen_common::forms::InputType;
 use lumen_common::style::{
-    BorderStyle, Color, Direction, Float, ListStyleType, TextAlign, VerticalAlign, WhiteSpace,
+    BorderCollapse, BorderStyle, CaptionSide, Color, Direction, Float, ListStyleType, TextAlign,
+    VerticalAlign, WhiteSpace,
 };
 
 use crate::properties::{
-    Prop, PropName, Unparsed, VAlignSpec, Value, ValueCtx, lookup, parse_value_text,
+    Prop, PropName, Unparsed, VAlignSpec, Value, ValueCtx, Wide, lookup, parse_value_text,
 };
 use crate::sheet::{DeclBlock, parse_declaration_list};
-use crate::values::{ColorSpec, Len, LenSpec, parse_color_str};
+use crate::values::{ColorSpec, Len, LenSpec, Unit, parse_color_str};
 
 /// HTML "rules for parsing dimension values": `"100"` → px, `"50%"` → %.
 fn dimension(s: &str) -> Option<LenSpec> {
@@ -99,6 +101,10 @@ pub(crate) const HINT_ATTRS: &[&str] = &[
     "vspace",
     "type",
     "cellspacing",
+    "frame",
+    "rules",
+    "bordercolor",
+    "noshade",
     "dir",
     // (No declarations: `ComputedStyle::inert` and `font_script`.)
     "inert",
@@ -136,7 +142,8 @@ pub(crate) const SVG_HINT_ATTRS: &[&str] = &[
 ];
 
 /// Table attributes whose hints apply to the table's cells.
-pub(crate) const TABLE_CELL_HINT_ATTRS: &[&str] = &["cellpadding", "border"];
+pub(crate) const TABLE_CELL_HINT_ATTRS: &[&str] =
+    &["cellpadding", "border", "rules", "bordercolor"];
 
 /// SVG presentation attributes Lumen styles: [`SVG_HINT_ATTRS`], `fill`,
 /// `stroke` (and an `<svg>`'s `width`/`height`). A value
@@ -219,7 +226,12 @@ pub(crate) fn presentational_hints(
         return svg_hints(el);
     }
     if el.namespace != Namespace::Html
-        || el.attrs.is_empty() && !matches!(el.name.as_str(), "td" | "th" | "bdi") && !is_root
+        || el.attrs.is_empty()
+            && !matches!(
+                el.name.as_str(),
+                "td" | "th" | "bdi" | "thead" | "tbody" | "tfoot" | "colgroup"
+            )
+            && !is_root
     {
         return None;
     }
@@ -240,7 +252,10 @@ pub(crate) fn presentational_hints(
         b.push(Prop::BackgroundColor, c);
     }
     if let Some(v) = attr("background")
-        && matches!(name, "body" | "table" | "td" | "th")
+        && matches!(
+            name,
+            "body" | "table" | "tr" | "td" | "th" | "thead" | "tbody" | "tfoot"
+        )
         && let Ok(u) = base.join(v.trim())
     {
         b.push(
@@ -308,7 +323,26 @@ pub(crate) fn presentational_hints(
                     b.push(Prop::TextAlign, Value::TextAlign(t));
                 }
             }
-            "caption" | "legend" => {
+            "caption" => {
+                let side = match a.as_str() {
+                    "top" => Some(CaptionSide::Top),
+                    "bottom" => Some(CaptionSide::Bottom),
+                    _ => None,
+                };
+                if let Some(side) = side {
+                    b.push(Prop::CaptionSide, Value::CaptionSide(side));
+                }
+            }
+            "hr" => {
+                let (left, right) = match a.as_str() {
+                    "left" => (px(0.0), Value::Length(LenSpec::Auto)),
+                    "right" => (Value::Length(LenSpec::Auto), px(0.0)),
+                    _ => (Value::Length(LenSpec::Auto), Value::Length(LenSpec::Auto)),
+                };
+                b.push(Prop::MarginLeft, left);
+                b.push(Prop::MarginRight, right);
+            }
+            "legend" => {
                 let t = match a.as_str() {
                     "left" => Some(TextAlign::Left),
                     "right" => Some(TextAlign::Right),
@@ -336,7 +370,19 @@ pub(crate) fn presentational_hints(
                     Prop::VerticalAlign,
                     Value::VerticalAlign(VAlignSpec::Kw(VerticalAlign::Top)),
                 ),
-                "middle" | "absmiddle" | "center" => {
+                "texttop" => b.push(
+                    Prop::VerticalAlign,
+                    Value::VerticalAlign(VAlignSpec::Kw(VerticalAlign::TextTop)),
+                ),
+                "absbottom" => b.push(
+                    Prop::VerticalAlign,
+                    Value::VerticalAlign(VAlignSpec::Kw(VerticalAlign::Bottom)),
+                ),
+                "middle" => b.push(
+                    Prop::VerticalAlign,
+                    Value::VerticalAlign(VAlignSpec::Kw(VerticalAlign::BaselineMiddle)),
+                ),
+                "absmiddle" | "center" => {
                     b.push(
                         Prop::VerticalAlign,
                         Value::VerticalAlign(VAlignSpec::Kw(VerticalAlign::Middle)),
@@ -373,7 +419,7 @@ pub(crate) fn presentational_hints(
             );
         }
     }
-    if matches!(
+    if (matches!(
         name,
         "table"
             | "td"
@@ -387,14 +433,16 @@ pub(crate) fn presentational_hints(
             | "object"
             | "video"
             | "marquee"
-    ) && let Some(w) = attr("width").and_then(non_zero_dimension)
+    ) || InputType::of(el) == Some(InputType::Image))
+        && let Some(w) = attr("width").and_then(non_zero_dimension)
     {
         b.push(Prop::Width, Value::Length(w));
     }
-    if matches!(
+    if (matches!(
         name,
         "table" | "td" | "th" | "tr" | "img" | "iframe" | "embed" | "object" | "video" | "marquee"
-    ) && let Some(h) = attr("height").and_then(non_zero_dimension)
+    ) || InputType::of(el) == Some(InputType::Image))
+        && let Some(h) = attr("height").and_then(non_zero_dimension)
     {
         b.push(Prop::Height, Value::Length(h));
     }
@@ -403,7 +451,10 @@ pub(crate) fn presentational_hints(
             b.push(Prop::WhiteSpace, Value::WhiteSpace(WhiteSpace::Nowrap));
         }
         if let Some(table) = table_of(doc, id) {
-            if let Some(pad) = table.attr("cellpadding").and_then(dimension) {
+            // (An integer: `10%` is 10 pixels.)
+            let pad = table.attr("cellpadding").and_then(dimension);
+            if let Some(LenSpec::Len(l)) = pad {
+                let pad = LenSpec::Len(Len::px(if l.unit == Unit::Px { l.v } else { l.v * 100.0 }));
                 for p in [
                     Prop::PaddingTop,
                     Prop::PaddingRight,
@@ -413,29 +464,117 @@ pub(crate) fn presentational_hints(
                     b.push(p, Value::Length(pad.clone()));
                 }
             }
-            if table.attr("border").and_then(non_zero_dimension).is_some() {
-                border(&mut b, 1.0, BorderStyle::Inset);
+            let rules = table.attr("rules").and_then(Rules::parse);
+            let (columns, rows) = match rules {
+                Some(Rules::Rows) => (false, true),
+                Some(Rules::Columns) => (true, false),
+                Some(Rules::All) => (true, true),
+                Some(Rules::Groups | Rules::None) => (false, false),
+                None => {
+                    if table_border(table).is_some_and(|w| w > 0.0) {
+                        let style = match table.attr("bordercolor") {
+                            Some(_) => BorderStyle::Solid,
+                            None => BorderStyle::Inset,
+                        };
+                        border(&mut b, 1.0, style);
+                        inherit_border_color(&mut b);
+                    }
+                    (false, false)
+                }
+            };
+            if columns || rows {
+                rule(&mut b, columns, rows);
             }
         }
     }
     if name == "table" {
-        if let Some(LenSpec::Len(l)) = attr("border").and_then(non_zero_dimension) {
-            border(&mut b, l.v, BorderStyle::Outset);
+        let rules = attr("rules").and_then(Rules::parse);
+        if rules.is_some() {
+            b.push(
+                Prop::BorderCollapse,
+                Value::BorderCollapse(BorderCollapse::Collapse),
+            );
+        }
+        let color = attr("bordercolor").and_then(color);
+        let width = table_border(el).filter(|w| *w > 0.0);
+        if let Some(w) = width {
+            let style = match color {
+                Some(_) => BorderStyle::Solid,
+                None => BorderStyle::Outset,
+            };
+            border(&mut b, w, style);
+        } else if attr("border").is_none() && rules == Some(Rules::All) {
+            border(&mut b, 0.0, BorderStyle::Hidden);
+        }
+        if let Some(c) = color {
+            for p in BORDER_COLORS {
+                b.push(p, c.clone());
+            }
+        }
+        if let Some([top, right, bottom, left]) = attr("frame").and_then(frame_sides) {
+            for (p, on) in [
+                (Prop::BorderTopStyle, top),
+                (Prop::BorderRightStyle, right),
+                (Prop::BorderBottomStyle, bottom),
+                (Prop::BorderLeftStyle, left),
+            ] {
+                let style = if on {
+                    BorderStyle::Solid
+                } else {
+                    BorderStyle::Hidden
+                };
+                b.push(p, Value::BorderStyle(style));
+            }
+            for p in BORDER_WIDTHS {
+                b.push(p, px(1.0));
+            }
         }
         // `cellspacing` maps to `border-spacing` (percentages are ignored).
         if let Some(LenSpec::Len(l)) = attr("cellspacing").and_then(dimension)
-            && l.unit == crate::values::Unit::Px
+            && l.unit == Unit::Px
         {
             let v = LenSpec::Len(l);
             b.push(Prop::BorderSpacing, Value::Spacing(v.clone(), v));
         }
     }
-    if name == "img"
+    if matches!(name, "thead" | "tbody" | "tfoot" | "colgroup")
+        && table_of(doc, id)
+            .and_then(|t| t.attr("rules"))
+            .and_then(Rules::parse)
+            == Some(Rules::Groups)
+    {
+        rule(&mut b, name == "colgroup", name != "colgroup");
+    }
+    if name == "hr" {
+        let color = attr("color").and_then(color);
+        if color.is_some() || el.has_attr("noshade") {
+            for p in BORDER_STYLES {
+                b.push(p, Value::BorderStyle(BorderStyle::Solid));
+            }
+            // (`darkgray`.)
+            let color = color.unwrap_or(Value::Color(ColorSpec::Rgba(Color::rgb(169, 169, 169))));
+            for p in BORDER_COLORS {
+                b.push(p, color.clone());
+            }
+            b.push(Prop::BackgroundColor, color);
+        }
+        if let Some(size) = attr("size").and_then(integer) {
+            if size <= 1 {
+                b.push(Prop::BorderBottomWidth, px(0.0));
+            } else {
+                b.push(Prop::Height, px((size - 2) as f32));
+            }
+        }
+    }
+    if (matches!(name, "img" | "object") || InputType::of(el) == Some(InputType::Image))
         && let Some(LenSpec::Len(l)) = attr("border").and_then(non_zero_dimension)
     {
         border(&mut b, l.v, BorderStyle::Solid);
     }
-    if matches!(name, "img" | "marquee") {
+    if matches!(
+        name,
+        "img" | "marquee" | "object" | "embed" | "iframe" | "input"
+    ) {
         if let Some(h) = attr("hspace").and_then(non_zero_dimension) {
             b.push(Prop::MarginLeft, Value::Length(h.clone()));
             b.push(Prop::MarginRight, Value::Length(h));
@@ -519,23 +658,106 @@ pub(crate) fn meta_color_scheme_key(doc: &Document) -> Option<Box<str>> {
     meta_color_scheme_entry(doc).map(|(c, _)| c.into())
 }
 
+const BORDER_WIDTHS: [Prop; 4] = [
+    Prop::BorderTopWidth,
+    Prop::BorderRightWidth,
+    Prop::BorderBottomWidth,
+    Prop::BorderLeftWidth,
+];
+const BORDER_STYLES: [Prop; 4] = [
+    Prop::BorderTopStyle,
+    Prop::BorderRightStyle,
+    Prop::BorderBottomStyle,
+    Prop::BorderLeftStyle,
+];
+const BORDER_COLORS: [Prop; 4] = [
+    Prop::BorderTopColor,
+    Prop::BorderRightColor,
+    Prop::BorderBottomColor,
+    Prop::BorderLeftColor,
+];
+
 fn border(b: &mut DeclBlock, width: f32, style: BorderStyle) {
-    for p in [
-        Prop::BorderTopWidth,
-        Prop::BorderRightWidth,
-        Prop::BorderBottomWidth,
-        Prop::BorderLeftWidth,
-    ] {
+    for p in BORDER_WIDTHS {
         b.push(p, px(width));
     }
-    for p in [
-        Prop::BorderTopStyle,
-        Prop::BorderRightStyle,
-        Prop::BorderBottomStyle,
-        Prop::BorderLeftStyle,
-    ] {
+    for p in BORDER_STYLES {
         b.push(p, Value::BorderStyle(style));
     }
+}
+
+fn inherit_border_color(b: &mut DeclBlock) {
+    for p in BORDER_COLORS {
+        b.push(p, Value::Wide(Wide::Inherit));
+    }
+}
+
+/// Thin solid lines beside (`columns`) and between (`rows`) the parts of a
+/// table (`rules`).
+fn rule(b: &mut DeclBlock, columns: bool, rows: bool) {
+    // (Top, right, bottom, left.)
+    for (i, on) in [rows, columns, rows, columns].into_iter().enumerate() {
+        if on {
+            b.push(BORDER_WIDTHS[i], px(1.0));
+            b.push(BORDER_STYLES[i], Value::BorderStyle(BorderStyle::Solid));
+        }
+    }
+    inherit_border_color(b);
+}
+
+/// `<table rules>`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rules {
+    None,
+    Groups,
+    Rows,
+    Columns,
+    All,
+}
+
+impl Rules {
+    fn parse(s: &str) -> Option<Rules> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "none" => Rules::None,
+            "groups" => Rules::Groups,
+            "rows" => Rules::Rows,
+            "cols" => Rules::Columns,
+            "all" => Rules::All,
+            _ => return None,
+        })
+    }
+}
+
+/// `<table frame>`: the sides (top, right, bottom, left) with a border.
+fn frame_sides(s: &str) -> Option<[bool; 4]> {
+    Some(match s.to_ascii_lowercase().as_str() {
+        "void" => [false; 4],
+        "above" => [true, false, false, false],
+        "below" => [false, false, true, false],
+        "hsides" => [true, false, true, false],
+        "vsides" => [false, true, false, true],
+        "lhs" => [false, false, false, true],
+        "rhs" => [false, true, false, false],
+        "box" | "border" => [true; 4],
+        _ => return None,
+    })
+}
+
+/// `<table border>` in px; without a number it is 1.
+fn table_border(table: &ElementData) -> Option<f32> {
+    let value = table.attr("border")?;
+    Some(integer(value).map_or(1.0, |n| n.max(0) as f32))
+}
+
+/// HTML's "rules for parsing integers".
+fn integer(s: &str) -> Option<i32> {
+    let s = s.trim_start();
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    let n: i32 = digits[..end].parse().ok()?;
+    Some(if s.starts_with('-') { -n } else { n })
 }
 
 /// Bidi class of `c` restricted to what the directionality algorithm needs:

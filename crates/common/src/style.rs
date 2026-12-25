@@ -215,7 +215,7 @@ pub enum BorderImageLength {
     Length(LengthPercentage),
 }
 
-/// `border-image-source`.
+/// `border-image-source` or `list-style-image`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BorderImageSource {
     Url(Url),
@@ -711,6 +711,16 @@ pub enum BorderStyle {
     Ridge,
     Inset,
     Outset,
+}
+
+impl BorderStyle {
+    /// Drawn with a light and a dark side.
+    pub fn is_3d(self) -> bool {
+        matches!(
+            self,
+            BorderStyle::Inset | BorderStyle::Outset | BorderStyle::Groove | BorderStyle::Ridge
+        )
+    }
 }
 
 /// One entry of `font-family`.
@@ -1806,6 +1816,8 @@ pub enum VerticalAlign {
     Top,
     TextTop,
     Middle,
+    /// The middle on the baseline (`<img align=middle>`).
+    BaselineMiddle,
     Bottom,
     TextBottom,
     /// Raise by this many px (percentages computed against line-height).
@@ -2674,6 +2686,12 @@ pub struct ComputedStyle {
     pub border_style: Edges<BorderStyle>,
     /// `currentColor` already resolved.
     pub border_color: Edges<Color>,
+    /// A border colour is unset: `inset`, `outset`, `groove` and `ridge` are
+    /// drawn in light gray (Chrome; not on tables and their parts).
+    pub border_unset: bool,
+    /// Set by layout on a `<fieldset>`: its first child, the `<legend>`,
+    /// interrupts the upper border.
+    pub has_legend: bool,
     /// Corner radii: top-left, top-right, bottom-right, bottom-left
     /// (elliptical; percentages against the border box).
     pub border_radius: [CornerRadius; 4],
@@ -2821,6 +2839,7 @@ pub struct ComputedStyle {
     pub vertical_align: VerticalAlign,
     pub list_style_type: ListStyleType,
     pub list_style_position: ListStylePosition,
+    pub list_style_image: Option<Arc<BorderImageSource>>,
     pub cursor: Cursor,
     /// Inherited.
     pub pointer_events: PointerEvents,
@@ -3009,6 +3028,8 @@ impl Default for ComputedStyle {
             border_width: Edges::all(0.0),
             border_style: Edges::all(BorderStyle::None),
             border_color: Edges::all(Color::BLACK),
+            border_unset: true,
+            has_legend: false,
             border_radius: [CornerRadius::ZERO; 4],
             background_color: Color::TRANSPARENT,
             background_image: None,
@@ -3076,6 +3097,7 @@ impl Default for ComputedStyle {
             vertical_align: VerticalAlign::Baseline,
             list_style_type: ListStyleType::Disc,
             list_style_position: ListStylePosition::Outside,
+            list_style_image: None,
             cursor: Cursor::Auto,
             pointer_events: PointerEvents::Auto,
             user_select: UserSelect::Auto,
@@ -3209,6 +3231,7 @@ impl ComputedStyle {
             visibility: parent.visibility,
             list_style_type: parent.list_style_type,
             list_style_position: parent.list_style_position,
+            list_style_image: parent.list_style_image.clone(),
             cursor: parent.cursor,
             pointer_events: parent.pointer_events,
             user_select: parent.user_select,
@@ -3403,6 +3426,19 @@ impl ComputedStyle {
             )
             .chain(self.content_image())
             .chain(self.border_image_url())
+            .chain(self.marker_image())
+    }
+
+    /// The `list-style-image` URL of a list item.
+    pub fn marker_image(&self) -> Option<&Url> {
+        match self.list_style_image.as_deref()? {
+            BorderImageSource::Url(url)
+                if self.display == Display::ListItem || self.inline_list_item =>
+            {
+                Some(url)
+            }
+            _ => None,
+        }
     }
 
     /// The `border-image-source` URL, if any.
@@ -3469,6 +3505,15 @@ pub enum PseudoElement {
     ColorSwatchWrapper,
     /// `::-webkit-color-swatch`: `border` (width, color) and `border-radius`.
     ColorSwatch,
+    /// `::-webkit-progress-bar` and `::-webkit-meter-bar`: the whole bar.
+    Bar,
+    /// `::-webkit-progress-value` and `::-webkit-meter-optimum-value`: its
+    /// filled part.
+    BarValue,
+    /// The filled part of a `<meter>` that is less than optimal
+    /// (`::-webkit-meter-suboptimum-value`), and even less.
+    BarFair,
+    BarPoor,
     /// `::highlight(name)`: a custom highlight ([`Self::highlight`]).
     Highlight(u16),
 }
@@ -3519,7 +3564,7 @@ impl PseudoElement {
     }
 
     /// Every pseudo-element a [`StyleMap`] may hold a style of.
-    pub const ALL: [PseudoElement; 12] = [
+    pub const ALL: [PseudoElement; 16] = [
         PseudoElement::Before,
         PseudoElement::After,
         PseudoElement::Marker,
@@ -3532,6 +3577,10 @@ impl PseudoElement {
         PseudoElement::DateTimeEdit,
         PseudoElement::ColorSwatchWrapper,
         PseudoElement::ColorSwatch,
+        PseudoElement::Bar,
+        PseudoElement::BarValue,
+        PseudoElement::BarFair,
+        PseudoElement::BarPoor,
     ];
 }
 

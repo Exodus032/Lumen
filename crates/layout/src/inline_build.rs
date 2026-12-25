@@ -139,6 +139,7 @@ impl<'t> RunBuilder<'t> {
             VerticalAlign::Middle => {
                 parent_font.x_height / 2.0 - (font.above() - font.below()) / 2.0
             }
+            VerticalAlign::BaselineMiddle => -(font.above() - font.below()) / 2.0,
         };
         let has_edges = style.padding.left != Default::default()
             || style.padding.right != Default::default()

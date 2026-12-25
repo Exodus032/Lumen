@@ -2342,6 +2342,11 @@ impl Ctx<'_> {
         {
             return;
         }
+        let sides = [styles.top, styles.right, styles.bottom, styles.left];
+        if sides.iter().any(|s| s.is_3d()) {
+            self.border_3d(clip, rect, widths, colors, styles, radii);
+            return;
+        }
         let visible = |w: f32, s: BorderStyle, c: Color| {
             if w > 0.0
                 && !c.is_transparent()
@@ -2413,7 +2418,13 @@ impl Ctx<'_> {
             if width == 0 {
                 continue;
             }
-            let band = side_band(o, &wi, side);
+            let band = match (style, side) {
+                // (Their patterns run to the corners.)
+                (BorderStyle::Dashed | BorderStyle::Dotted, Side::Left | Side::Right) => {
+                    side_band(o, &Edges::new(0, wi.right, 0, wi.left), side)
+                }
+                _ => side_band(o, &wi, side),
+            };
             match style {
                 BorderStyle::Dashed => self.dashed_band(clip, band, side, width, color),
                 BorderStyle::Dotted => self.dotted_band(clip, band, side, width, color),
@@ -2426,6 +2437,78 @@ impl Ctx<'_> {
                 // Solid; groove/ridge/inset/outset approximated as solid.
                 _ => self.fill_irect(clip, band, color),
             }
+        }
+    }
+
+    /// A border with `inset`, `outset`, `groove` or `ridge` sides: solid ones
+    /// in lighter and darker colors, for the latter two in two halves.
+    fn border_3d(
+        &mut self,
+        clip: Clip,
+        rect: &Rect,
+        widths: &EdgeSizes,
+        colors: &Edges<Color>,
+        styles: &Edges<BorderStyle>,
+        radii: &CornerRadii,
+    ) {
+        use BorderStyle::{Groove, Inset, Outset, Ridge, Solid};
+        let shaded = |of: [BorderStyle; 2]| {
+            // `of`: what `groove` and `ridge` look like in this half.
+            let one = |color: Color, style: BorderStyle, top_left: bool| {
+                let style = match style {
+                    Groove => of[0],
+                    Ridge => of[1],
+                    s => s,
+                };
+                match style {
+                    Inset | Outset => (edge_color(color, top_left == (style == Inset)), Solid),
+                    s => (color, s),
+                }
+            };
+            let sides = [
+                one(colors.top, styles.top, true),
+                one(colors.right, styles.right, false),
+                one(colors.bottom, styles.bottom, false),
+                one(colors.left, styles.left, true),
+            ];
+            let [t, r, b, l] = sides;
+            (
+                Edges::new(t.0, r.0, b.0, l.0),
+                Edges::new(t.1, r.1, b.1, l.1),
+            )
+        };
+        let half = |w: f32, s: BorderStyle| {
+            if matches!(s, Groove | Ridge) {
+                // (Whole device pixels.)
+                (w * self.scale / 2.0).ceil() / self.scale
+            } else {
+                w
+            }
+        };
+        let outer = EdgeSizes::new(
+            half(widths.top, styles.top),
+            half(widths.right, styles.right),
+            half(widths.bottom, styles.bottom),
+            half(widths.left, styles.left),
+        );
+        let (c, s) = shaded([Inset, Outset]);
+        self.border(clip, rect, &outer, &c, &s, radii);
+        let rest = EdgeSizes::new(
+            widths.top - outer.top,
+            widths.right - outer.right,
+            widths.bottom - outer.bottom,
+            widths.left - outer.left,
+        );
+        if rest.top > 0.0 || rest.right > 0.0 || rest.bottom > 0.0 || rest.left > 0.0 {
+            let inside = Rect::new(
+                rect.x + outer.left,
+                rect.y + outer.top,
+                rect.width - outer.left - outer.right,
+                rect.height - outer.top - outer.bottom,
+            );
+            let (c, s) = shaded([Outset, Inset]);
+            let radii = lumen_common::layout::inner_radii(*radii, &outer);
+            self.border(clip, &inside, &rest, &c, &s, &radii);
         }
     }
 
@@ -2531,7 +2614,10 @@ impl Ctx<'_> {
             let (pattern, cap) = if style == BorderStyle::Dotted {
                 (vec![0.0, 2.0 * width], LineCap::Round)
             } else {
-                (vec![3.0 * width, 2.0 * width], LineCap::Butt)
+                {
+                    let (dash, gap) = dash_lengths(width);
+                    (vec![dash, gap], LineCap::Butt)
+                }
             };
             let outline = pb.finish().and_then(|ring| {
                 let dashed = ring.dash(&tiny_skia::StrokeDash::new(pattern, 0.0)?, 1.0)?;
@@ -2547,6 +2633,35 @@ impl Ctx<'_> {
                 return;
             }
         }
+        if style == Some(BorderStyle::Double)
+            && width >= 3.0 * self.scale
+            && visible().all(|(_, s)| s == BorderStyle::Double)
+        {
+            // Two rings, each a third as wide.
+            let part = |k: f32| {
+                let third = |x: f32| {
+                    let line = ((x + 1.0) / 3.0).floor();
+                    if k == 0.0 { line } else { x - line }
+                };
+                EdgeSizes::new(third(w.top), third(w.right), third(w.bottom), third(w.left))
+            };
+            let mut pb = PathBuilder::new();
+            for (from, to) in [
+                (EdgeSizes::new(0.0, 0.0, 0.0, 0.0), part(0.0)),
+                (part(1.0), *w),
+            ] {
+                for edge in [from, to] {
+                    let r = outer.inset(&edge);
+                    if r.width() > 0.0 && r.height() > 0.0 {
+                        push_rounded_rect(&mut pb, &r, &self::inner_radii(radii, &edge));
+                    }
+                }
+            }
+            if let Some(path) = pb.finish() {
+                self.fill_path(clip, &path, FillRule::EvenOdd, color);
+            }
+            return;
+        }
         let mut pb = PathBuilder::new();
         push_rounded_rect(&mut pb, outer, radii);
         if inner.width() > 0.0 && inner.height() > 0.0 {
@@ -2559,8 +2674,8 @@ impl Ctx<'_> {
 
     fn dashed_band(&mut self, clip: Clip, band: IRect, side: Side, width: i32, color: Color) {
         let (start, len) = band_span(band, side);
-        let dash = 3 * width;
-        let gap = 2 * width;
+        let (dash, gap) = dash_lengths(width as f32);
+        let (dash, gap) = (dash as i32, gap as i32);
         let count = ((len + gap) as f32 / (dash + gap) as f32).round().max(1.0) as i32;
         if count <= 1 || len <= dash {
             self.fill_irect(clip, band, color);
@@ -5463,5 +5578,80 @@ mod tests {
                 y1: 4
             }
         );
+    }
+}
+
+/// Chrome's dash and gap lengths for a dashed line `width` thick.
+fn dash_lengths(width: f32) -> (f32, f32) {
+    if width >= 3.0 {
+        (2.0 * width, width)
+    } else {
+        (3.0 * width, 2.0 * width)
+    }
+}
+
+/// The `dark` or light side of a 3D border in `color`, as Chrome (WebKit)
+/// shades them.
+fn edge_color(color: Color, dark: bool) -> Color {
+    let scaled = |c: Color, by: f32| {
+        let part = |v: u8| (f32::from(v) / 255.0 * by * 255.999) as u8;
+        Color::rgba(part(c.r), part(c.g), part(c.b), c.a)
+    };
+    let top = |c: Color| f32::from(c.r.max(c.g).max(c.b)) / 255.0;
+    let light = |c: Color| match top(c) {
+        0.0 => Color::rgba(0x54, 0x54, 0x54, c.a),
+        v => scaled(c, (v + 0.33).min(1.0) / v),
+    };
+    let apart = |c: Color, from: u8| {
+        [c.r, c.g, c.b]
+            .map(|v| u32::from(v.abs_diff(from)).pow(2))
+            .iter()
+            .sum::<u32>()
+    };
+    // Close to black both sides are lighter.
+    let near_black = apart(color, 0) <= 3 * 0x20 * 0x20;
+    let base = if near_black { light(color) } else { color };
+    if dark {
+        if near_black {
+            return base;
+        }
+        let v = top(color);
+        return scaled(color, (v - 0.33).max(0.0) / v);
+    }
+    if apart(base, 255) >= 3 * 0x14 * 0x14 {
+        light(base)
+    } else {
+        base
+    }
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    /// Dark and light sides measured in Chromium 149.
+    #[test]
+    fn border_shades_are_chromiums() {
+        for (color, dark, light) in [
+            ([0, 0, 0], [0x54, 0x54, 0x54], [0xA8, 0xA8, 0xA8]),
+            ([0x11, 0x11, 0x11], [0x65, 0x65, 0x65], [0xB9, 0xB9, 0xB9]),
+            ([0x21, 0x21, 0x21], [0, 0, 0], [0x75, 0x75, 0x75]),
+            ([0x80, 0x80, 0x80], [0x2C, 0x2C, 0x2C], [0xD4, 0xD4, 0xD4]),
+            ([0xEE, 0xEE, 0xEE], [0x9A, 0x9A, 0x9A], [0xEE, 0xEE, 0xEE]),
+            ([0xEB, 0xEB, 0xEB], [0x97, 0x97, 0x97], [0xFF, 0xFF, 0xFF]),
+            ([0x12, 0x34, 0x56], [0, 1, 1], [0x23, 0x67, 0xAA]),
+            ([0xFF, 0x80, 0], [0xAB, 0x56, 0], [0xFF, 0x80, 0]),
+            ([0xFF, 0xFF, 0xFF], [0xAB, 0xAB, 0xAB], [0xFF, 0xFF, 0xFF]),
+        ] {
+            let [r, g, b] = color;
+            for (is_dark, expected) in [(true, dark), (false, light)] {
+                let c = edge_color(Color::rgb(r, g, b), is_dark);
+                let near = [c.r, c.g, c.b]
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.abs_diff(b) <= 1);
+                assert!(near, "{color:x?} {is_dark}: {c:?}");
+            }
+        }
     }
 }

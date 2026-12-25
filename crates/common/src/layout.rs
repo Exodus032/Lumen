@@ -126,6 +126,17 @@ pub struct VideoFragment {
     pub cues: Option<crate::display::FrameContentRef>,
 }
 
+/// How a [`Widget::Bar`] is filled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarFill {
+    /// The accent color (`<progress>`).
+    Accent,
+    /// A `<meter>` by its value.
+    Good,
+    Fair,
+    Poor,
+}
+
 /// The natively drawn part of a form control (only with `appearance:
 /// auto`; `appearance: none` controls are `Widget::Plain`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -143,6 +154,9 @@ pub enum Widget {
     /// `<input type=range>`: track across the content box, thumb at
     /// `fraction` (0 = min … 1 = max, of the content width).
     Range { fraction: f32 },
+    /// `<progress>` and `<meter>`: a bar across the content box, filled
+    /// between two fractions of its width.
+    Bar { from: f32, to: f32, fill: BarFill },
     /// A text-like control with a `::-webkit-calendar-picker-indicator`
     /// (date/time pickers, datalists): `icon` (a `size` px glyph box) ends
     /// `end` px before the content box's inline end, vertically centred,

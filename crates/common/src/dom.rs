@@ -664,6 +664,8 @@ pub struct Document {
     nonces: HashMap<NodeId, String>,
     /// See [`Self::image_density`]; absent: 1.
     image_densities: HashMap<NodeId, f32>,
+    /// See [`Self::image_failed`].
+    failed_images: std::collections::HashSet<NodeId>,
     /// See [`Self::set_writing`].
     writing: bool,
     /// XML-only node facts (see [`xml`]); `None` on ordinary pages.
@@ -745,6 +747,7 @@ impl Document {
             template_hosts: HashMap::new(),
             nonces: HashMap::new(),
             image_densities: HashMap::new(),
+            failed_images: Default::default(),
             writing: false,
             xml: None,
             // Distinct ranges, so a version never matches another document's.
@@ -1013,6 +1016,21 @@ impl Document {
             self.image_densities.insert(id, density)
         };
         old.unwrap_or(1.0) != density
+    }
+
+    /// The image `id` names did not load: it shows its text, or an
+    /// `<object>` its children.
+    pub fn image_failed(&self, id: NodeId) -> bool {
+        self.failed_images.contains(&id)
+    }
+
+    /// Returns whether [`Self::image_failed`] changed.
+    pub fn set_image_failed(&mut self, id: NodeId, failed: bool) -> bool {
+        if failed {
+            self.failed_images.insert(id)
+        } else {
+            self.failed_images.remove(&id)
+        }
     }
 
     /// `element.nonce = nonce`: the attribute does not follow.
@@ -1646,6 +1664,7 @@ impl Document {
                     .for_each(|l| l.retain(|&x| x != n));
             }
             self.image_densities.remove(&n);
+            self.failed_images.remove(&n);
             self.top_layer.retain(|e| e.node != n);
             if let Some(x) = &mut self.xml {
                 x.forget(n);

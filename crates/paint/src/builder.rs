@@ -87,6 +87,7 @@ use lumen_common::display::{MaskPaint, MaskSource};
 use lumen_common::dom::{ElementState, NodeId};
 use lumen_common::geom::{AxisTransform, EdgeSizes, Edges, Point, Rect, Size};
 use lumen_common::image::{DecodedImage, ImageRef};
+use lumen_common::layout::BarFill;
 use lumen_common::layout::{
     Fragment, FragmentId, FragmentKind, GeometryTables, LayoutTree, PositionedGlyph, ScenePart,
     TextFragment, Widget, border_radii, inner_radii, is_item, plane_transform, used_z_index,
@@ -195,7 +196,7 @@ pub(crate) fn build_subset(
 /// Clip-node key slots: a node's key is `fragment * SLOTS + slot`, the same
 /// node in every build of a tree (one node per fragment and slot), so keys
 /// identify nodes across builds and patches.
-const SLOTS: u64 = 19;
+const SLOTS: u64 = 22;
 const SLOT_MASK: u64 = 0;
 const SLOT_ABS_MASK: u64 = 1;
 const SLOT_FIXED_MASK: u64 = 2;
@@ -215,6 +216,8 @@ const SLOT_FIXED_CLIP: u64 = 15;
 const SLOT_CORNER_A: u64 = 16;
 const SLOT_CORNER_B: u64 = 17;
 const SLOT_CORNER_C: u64 = 18;
+/// (And the two after it.)
+const SLOT_LEGEND: u64 = 19;
 
 fn clip_key(frag: u32, slot: u64) -> u64 {
     u64::from(frag) * SLOTS + slot
@@ -1326,12 +1329,95 @@ impl<'a> Builder<'a> {
         self.record(i, UnitKind::Own, start);
     }
 
+    /// The border box of the legend in the border of the fieldset `i`.
+    fn legend_of(&self, i: u32) -> Option<Rect> {
+        let f = self.frag(i);
+        let first = f.style.has_legend.then(|| f.children.first()).flatten()?;
+        Some(self.frag(first.0).rect)
+    }
+
+    /// The border of a fieldset, except behind its legend.
+    fn border_beside(
+        &mut self,
+        i: u32,
+        clip: u32,
+        border: DisplayItem,
+        rect: &Rect,
+        legend: &Rect,
+    ) {
+        let (x0, x1) = (legend.x.max(rect.x), legend.max_x().min(rect.max_x()));
+        let below = legend.max_y();
+        let parts = [
+            Rect::new(rect.x, rect.y, x0 - rect.x, rect.height),
+            Rect::new(x1, rect.y, rect.max_x() - x1, rect.height),
+            Rect::new(x0, below, x1 - x0, rect.max_y() - below),
+        ];
+        for (k, part) in parts.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
+            self.clips.push(ClipNode {
+                kind: ClipKind::Rect {
+                    rect: self.xf.apply_rect(part),
+                    radii: CornerRadii::ZERO,
+                },
+                parent: clip,
+                key: clip_key(i, SLOT_LEGEND + k as u64),
+                scroll: self.frag_shift(i),
+            });
+            let clip = (self.clips.len() - 1) as u32;
+            self.emit(clip, border.clone());
+        }
+    }
+
+    /// The boxes of the table cells in the row, row group or column `i`.
+    fn cells_over(&self, i: u32) -> Vec<Rect> {
+        let part = self.frag(i);
+        let mut out = Vec::new();
+        let mut open = vec![i];
+        if part.style.display == Display::TableColumn {
+            open = vec![self.parent[i as usize]];
+            if open[0] == NONE {
+                return out;
+            }
+        }
+        while let Some(at) = open.pop() {
+            for child in self.frag(at).children.iter().rev() {
+                let f = self.frag(child.0);
+                match f.style.display {
+                    Display::TableCell => {
+                        let middle = f.rect.x + f.rect.width / 2.0;
+                        if part.style.display != Display::TableColumn
+                            || part.rect.x <= middle && middle < part.rect.max_x()
+                        {
+                            out.push(f.rect);
+                        }
+                    }
+                    Display::TableRow | Display::TableRowGroup => open.push(child.0),
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
     fn paint_box_decorations_now(&mut self, i: u32) {
         self.enter(i);
         let Some(op) = self.visible_opacity(i) else {
             return;
         };
-        let f = self.frag(i);
+        let legend = self.legend_of(i);
+        let framed;
+        let f = match legend {
+            // A legend sits in the middle of the upper border.
+            Some(legend) => {
+                let mut f = self.frag(i).clone();
+                f.border.top = f.style.border_width.top;
+                let down = ((legend.height - f.border.top) / 2.0).max(0.0);
+                f.rect.y += down;
+                f.rect.height -= down;
+                framed = f;
+                &framed
+            }
+            None => self.frag(i),
+        };
         if f.rect.is_empty() {
             return;
         }
@@ -1396,6 +1482,24 @@ impl<'a> Builder<'a> {
             && let Some(b) = &shaped
         {
             self.shaped_fill(i, bg_clip, b, background);
+        } else if i != self.canvas_source
+            && !background.is_transparent()
+            && matches!(
+                style.display,
+                Display::TableRow | Display::TableRowGroup | Display::TableColumn
+            )
+        {
+            // The parts of a table lie behind its cells only.
+            for rect in self.cells_over(i) {
+                self.emit(
+                    bg_clip,
+                    DisplayItem::Rect {
+                        rect,
+                        color: background,
+                        radii,
+                    },
+                );
+            }
         } else if i != self.canvas_source && !background.is_transparent() {
             self.emit(
                 bg_clip,
@@ -1438,23 +1542,35 @@ impl<'a> Builder<'a> {
                 );
             }
         } else if !self.paint_border_image(i, clip, op)
-            && let Some((widths, colors)) = painted_border(f, op)
+            && let Some((mut widths, colors)) = painted_border(f, op)
         {
+            let mut rect = f.rect;
+            if style.display == Display::TableCell
+                && style.border_collapse == lumen_common::style::BorderCollapse::Collapse
+            {
+                // A collapsed border lies on the edge: both cells draw all
+                // of it, at the same place.
+                rect = rect.inflate(&widths);
+                widths = widths.map(|w| w * 2.0);
+            }
             match &shaped {
                 Some(b) => {
                     let b = (b, 0.0);
                     self.shaped_border(i, clip, b, &widths, &colors, &style.border_style);
                 }
-                None => self.emit(
-                    clip,
-                    DisplayItem::Border {
-                        rect: f.rect,
+                None => {
+                    let border = DisplayItem::Border {
+                        rect,
                         widths,
                         colors,
                         styles: style.border_style,
                         radii,
-                    },
-                ),
+                    };
+                    match legend {
+                        Some(legend) => self.border_beside(i, clip, border, &rect, &legend),
+                        None => self.emit(clip, border),
+                    }
+                }
             }
         }
         // Outline: outside the border box (by `outline-offset`), not
@@ -1630,6 +1746,42 @@ impl<'a> Builder<'a> {
                     CornerRadii::uniform(d / 2.0),
                 );
                 focus_shape = Some((f.rect, CornerRadii::uniform(CHECKBOX_RADIUS)));
+            }
+            Widget::Bar { from, to, fill } => {
+                let c = f.content_box();
+                if c.is_empty() {
+                    return;
+                }
+                // Half as high as its box, with round ends.
+                let h = (c.height / 2.0).round().max(1.0);
+                let bar = Rect::new(c.x, c.y + ((c.height - h) / 2.0).floor(), c.width, h);
+                let round = CornerRadii::uniform(h / 2.0);
+                self.fill(clip, bar, colors.track, round);
+                let color = match fill {
+                    BarFill::Accent => colors.accent,
+                    BarFill::Good => Color::rgb(0x10, 0x7C, 0x10).with_opacity(op),
+                    BarFill::Fair => Color::rgb(0xFF, 0xB9, 0x00).with_opacity(op),
+                    BarFill::Poor => Color::rgb(0xD8, 0x3B, 0x01).with_opacity(op),
+                };
+                let (from, to) = if rtl {
+                    (1.0 - to, 1.0 - from)
+                } else {
+                    (from, to)
+                };
+                if to > from {
+                    let part =
+                        Rect::new(bar.x + bar.width * from, bar.y, bar.width * (to - from), h);
+                    let r = |on: bool| if on { h / 2.0 } else { 0.0 };
+                    let inside = from > 0.0 && to < 1.0;
+                    let (left, right) = (r(from <= 0.0 || inside), r(to >= 1.0 || inside));
+                    let corner = |r: f32| Size::new(r, r);
+                    let radii =
+                        CornerRadii([corner(left), corner(right), corner(right), corner(left)]);
+                    self.fill(clip, part, color, radii);
+                }
+                let frame = if fill == BarFill::Accent { 0x80 } else { 0x4D };
+                let frame = Color::rgba(0x76, 0x76, 0x76, frame).with_opacity(op);
+                self.ring(clip, bar, frame, round);
             }
             Widget::Indicator {
                 icon,
@@ -3011,7 +3163,20 @@ fn painted_border(f: &Fragment, opacity: f32) -> Option<(EdgeSizes, Edges<Color>
         painted(f.border.bottom, styles.bottom),
         painted(f.border.left, styles.left),
     );
-    let colors = f.style.border_color.map(|c| c.with_opacity(opacity));
+    let mut colors = f.style.border_color.map(|c| c.with_opacity(opacity));
+    if f.style.border_unset {
+        let light = Color::rgb(0xEE, 0xEE, 0xEE).with_opacity(opacity);
+        for (color, style) in [
+            (&mut colors.top, styles.top),
+            (&mut colors.right, styles.right),
+            (&mut colors.bottom, styles.bottom),
+            (&mut colors.left, styles.left),
+        ] {
+            if style.is_3d() {
+                *color = light;
+            }
+        }
+    }
     [
         (widths.top, colors.top),
         (widths.right, colors.right),
@@ -3047,7 +3212,7 @@ const RADIO_RING: f32 = 0.1;
 const RADIO_DOT: f32 = 0.5;
 /// Range: largest thumb diameter (px) and track thickness (of the thumb).
 const RANGE_THUMB: f32 = 16.0;
-const RANGE_TRACK: f32 = 0.25;
+const RANGE_TRACK: f32 = 0.5;
 
 /// Colors of a control's native parts, opacity already applied.
 struct ControlColors {

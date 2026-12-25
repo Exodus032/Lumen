@@ -1369,6 +1369,7 @@ fn line_extent(
                     VerticalAlign::Super => ps + pf.font_size / 3.0 + 1.0,
                     VerticalAlign::Px(v) => ps + v,
                     VerticalAlign::Middle => ps + pf.x_height / 2.0 - (above - below) / 2.0,
+                    VerticalAlign::BaselineMiddle => ps - (above - below) / 2.0,
                     VerticalAlign::TextTop => ps + pf.ascent - above,
                     VerticalAlign::TextBottom => ps - pf.descent + below,
                 };

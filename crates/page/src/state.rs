@@ -12,6 +12,7 @@ use lumen_common::display::{FrameContentRef, Repaint};
 use lumen_common::dom::{
     ChangeLog, Document, DomChange, ElementState, MAX_TRACKED_CHANGES, Namespace, NodeId,
 };
+use lumen_common::embed::Embedded;
 use lumen_common::forms::{InputType, TextSelection, Validity};
 use lumen_common::geom::{EdgeSizes, Point, Rect, Size};
 use lumen_common::layout::{
@@ -283,7 +284,6 @@ pub(crate) struct DocState {
     /// not kept. Entries live until the node is recycled (≈ 100 B each).
     detached_images: HashMap<NodeId, DetachedImage>,
     /// Connected images whose selected source failed to load.
-    failed_images: HashSet<NodeId>,
     /// Decoded images of recent disconnected-`<img>` preloads, newest last,
     /// ≤ [`PRELOAD_KEEP_BYTES`]: a CSS image of the same URL (the usual
     /// reason to preload) takes it instead of fetching and decoding again.
@@ -667,7 +667,6 @@ impl DocState {
             image_checks,
             lazy_images: Default::default(),
             detached_images: HashMap::new(),
-            failed_images: HashSet::new(),
             preloaded: Vec::new(),
             layout_dirty: true,
             full_layout: true,
@@ -1460,7 +1459,7 @@ impl DocState {
             let Some(node) = fragment.node else { continue };
             let is_frame = self.doc.element(node).is_some_and(|e| {
                 e.namespace == Namespace::Html
-                    && (e.is_frame() || crate::frames::embedded_pdf(&self.doc, e).is_some())
+                    && (e.is_frame() || matches!(self.doc.embedded(node), Some(Embedded::Frame(_))))
             });
             if !is_frame || matches!(fragment.kind, FragmentKind::Text(_)) {
                 continue;
@@ -1799,6 +1798,9 @@ impl DocState {
             if svg::is_outermost_svg(&self.doc, node) {
                 self.svg_checks.push(node);
             }
+            if images::is_image_element(el) && !self.image_srcs.contains_key(&node) {
+                self.image_checks.push(node);
+            }
             self.sheets_dirty |= el.name == "style" && !self.has_source(node);
             if el.is_script() {
                 self.script_candidate(node);
@@ -1828,7 +1830,9 @@ impl DocState {
             }
             // Already-known images and links keep their state when moved;
             // their attribute changes are handled in `attribute_changed`.
-            "img" if !self.image_srcs.contains_key(&node) => self.image_checks.push(node),
+            "img" | "object" | "embed" | "input" if !self.image_srcs.contains_key(&node) => {
+                self.image_checks.push(node);
+            }
             "video" => {
                 if !self.image_srcs.contains_key(&node) {
                     self.image_checks.push(node);
@@ -1862,6 +1866,9 @@ impl DocState {
 
     fn attribute_changed(&mut self, element: NodeId, name: &str) {
         let relayout = self.doc.element(element).is_some_and(|el| {
+            (el.is("progress") || el.is("meter"))
+                && matches!(name, "value" | "max" | "min" | "low" | "high" | "optimum")
+                || matches!(name, "alt" | "title") && self.doc.image_failed(element) ||
             LAYOUT_ATTRS.contains(&name)
                 || (FORM_LAYOUT_ATTRS.contains(&name)
                     && forms::kind_of(el).is_some_and(|k| k != Kind::Form && k != Kind::Fieldset))
@@ -1901,6 +1908,12 @@ impl DocState {
                 ));
             }
         }
+        if el.namespace == Namespace::Svg
+            && matches!(name, "href" | "xlink:href")
+            && images::is_image_element(el)
+        {
+            self.image_checks.push(element);
+        }
         if el.namespace != Namespace::Html || !self.doc.is_connected(element) {
             return;
         }
@@ -1909,10 +1922,13 @@ impl DocState {
         }
         match (el.name.as_str(), name) {
             ("img", "src" | "srcset" | "sizes" | "crossorigin" | "loading")
-            | ("video", "poster") => {
+            | ("video", "poster")
+            | ("input", "src" | "type")
+            | ("object", "data" | "type")
+            | ("embed", "src" | "type") => {
                 // (Setting an empty source again fails again.)
                 if !self.image_srcs.contains_key(&element) {
-                    self.failed_images.remove(&element);
+                    self.doc.set_image_failed(element, false);
                 }
                 self.image_checks.push(element);
             }
@@ -1997,7 +2013,7 @@ impl DocState {
         self.images.remove(&node);
         self.videos.remove(&node);
         self.image_srcs.remove(&node);
-        self.failed_images.remove(&node);
+        self.doc.set_image_failed(node, false);
         self.detached_images.remove(&node);
         self.image_checks.retain(|&n| n != node);
         self.lazy_images.forget(node);
@@ -2312,18 +2328,18 @@ impl DocState {
                                 .map_or(1.0, |(_, density)| density);
                                 self.doc.set_image_density(node, density);
                                 self.images.insert(node, image.clone());
-                                self.failed_images.remove(&node);
+                                self.doc.set_image_failed(node, false);
                                 "load"
                             }
                             None => {
                                 self.images.remove(&node);
-                                self.failed_images.insert(node);
+                                self.doc.set_image_failed(node, true);
                                 "error"
                             }
                         };
-                        self.invalidate_box(node);
+                        self.image_changed(node);
                         // A poster is not the `<video>`'s resource: no event.
-                        if self.doc.element(node).is_some_and(|e| e.is("img")) {
+                        if self.doc.element(node).is_some_and(|e| !e.is("video")) {
                             self.tasks.push_back(Task::Event(
                                 EventTarget::Node(node),
                                 DomEvent::simple(event, false, false),
@@ -2496,6 +2512,7 @@ impl DocState {
                 continue;
             };
             let is_img = el.is("img");
+            let is_video = el.is("video");
             let lazy = is_img
                 && el
                     .attr("loading")
@@ -2540,9 +2557,9 @@ impl DocState {
                     self.doc.set_image_density(img, density);
                     if failed {
                         self.images.remove(&img);
-                        self.failed_images.insert(img);
+                        self.doc.set_image_failed(img, true);
                     } else if let Some(image) = d.image {
-                        self.failed_images.remove(&img);
+                        self.doc.set_image_failed(img, false);
                         self.images.insert(img, image);
                     }
                     self.invalidate_box(img);
@@ -2554,12 +2571,12 @@ impl DocState {
                 continue;
             }
             self.image_srcs.insert(img, source.clone());
-            self.failed_images.remove(&img);
+            self.doc.set_image_failed(img, false);
             if let Some(image) = shared {
                 self.images.insert(img, image);
                 self.doc.set_image_density(img, density);
-                self.invalidate_box(img);
-                if is_img {
+                self.image_changed(img);
+                if !is_video {
                     self.tasks.push_back(Task::Event(
                         EventTarget::Node(img),
                         DomEvent::simple("load", false, false),
@@ -2581,14 +2598,18 @@ impl DocState {
     /// or connected.
     fn sourceless_image(&mut self, img: NodeId, earlier: Option<DetachedImage>) {
         if self.image_srcs.remove(&img).is_some() {
-            self.failed_images.remove(&img);
+            self.doc.set_image_failed(img, false);
         }
         if !self.names_source(img) {
-            self.failed_images.remove(&img);
+            self.doc.set_image_failed(img, false);
             return;
         }
         let told = earlier.is_some_and(|d| d.source.is_none() && d.loaded == Some(false));
-        if self.failed_images.insert(img) && !told {
+        let failed = self.doc.set_image_failed(img, true);
+        if failed {
+            self.invalidate_box(img);
+        }
+        if failed && !told {
             self.tasks.push_back(Task::Event(
                 EventTarget::Node(img),
                 DomEvent::simple("error", false, false),
@@ -2596,13 +2617,27 @@ impl DocState {
         }
     }
 
+    /// What the element `node` shows came or went.
+    fn image_changed(&mut self, node: NodeId) {
+        // (An SVG draws its images itself.)
+        match svg::outermost_svg_of(&self.doc, node) {
+            Some(svg) => self.svg_checks.push(svg),
+            None => self.invalidate_box(node),
+        }
+    }
+
     /// Whether the `<img>` `img` has a `src`: without one Chromium reports no
     /// missing source, whatever `srcset` and `<picture>` say (lazy loaders
     /// leave those empty, ESPN's by the dozen).
     fn names_source(&self, img: NodeId) -> bool {
-        self.doc
-            .element(img)
-            .is_some_and(|e| e.is("img") && e.has_attr("src"))
+        self.doc.element(img).is_some_and(|e| {
+            if e.is("object") || e.is("embed") {
+                // (A document in it is a frame's business.)
+                return (e.has_attr("data") || e.has_attr("src"))
+                    && self.doc.embedded_source(img) == Some(Embedded::Nothing);
+            }
+            (e.is("img") || e.is("input")) && e.has_attr("src")
+        })
     }
 
     /// The image another element shows of `source`.
@@ -2637,7 +2672,7 @@ impl DocState {
         };
         self.image_srcs.remove(&img);
         self.images.remove(&img);
-        self.failed_images.remove(&img);
+        self.doc.set_image_failed(img, false);
         let known = self.detached_images.get(&img).map(|d| &d.source);
         if known.is_some_and(|k| k.as_ref() == Some(&source)) {
             return;
@@ -2777,7 +2812,7 @@ impl DocState {
             for s in std::iter::once(style).chain(pseudos) {
                 // `content: url()` boxes size from the image (a background
                 // image never changes layout).
-                if let Some(url) = s.content_image() {
+                for url in s.content_image().into_iter().chain(s.marker_image()) {
                     content_urls.insert(url.clone());
                 }
                 for url in s.css_image_urls() {
@@ -2878,7 +2913,15 @@ impl DocState {
             let vars = |element: NodeId, name: &str| {
                 style_engine.custom_property(doc, styles, element, name)
             };
-            let markup = svg::markup(&self.doc, svg, color, size, &self.styles, &vars);
+            let markup = svg::markup(
+                &self.doc,
+                svg,
+                color,
+                size,
+                &self.styles,
+                &self.images,
+                &vars,
+            );
             entry.color = color;
             entry.size = size;
             entry.external_refs = markup.external_refs;
@@ -3659,7 +3702,7 @@ impl ScriptHost for DocState {
             ));
         } else if !self.image_srcs.contains_key(&element) {
             self.detached_images.remove(&element);
-            self.failed_images.remove(&element);
+            self.doc.set_image_failed(element, false);
             self.image_checks.push(element);
         }
     }
@@ -3738,7 +3781,7 @@ impl ScriptHost for DocState {
                 (Some(_), Some(false)) => (0, 0, ImageState::Broken),
             };
         }
-        if self.failed_images.contains(&element) {
+        if self.doc.image_failed(element) {
             return (0, 0, ImageState::Broken);
         }
         let has_source = self.doc.element(element).is_some_and(|e| {

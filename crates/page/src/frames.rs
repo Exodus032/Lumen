@@ -33,6 +33,7 @@ use std::time::Instant;
 use lumen_common::csp::{Csp, Directive};
 use lumen_common::display::FrameContentRef;
 use lumen_common::dom::NodeId;
+use lumen_common::embed::Embedded;
 use lumen_common::farewell::Hold;
 use lumen_common::geom::{Point, Rect, Size};
 use lumen_common::msg::{
@@ -122,9 +123,9 @@ impl FrameSpec {
         if el.namespace != lumen_common::dom::Namespace::Html {
             return None;
         }
-        if let Some(src) = embedded_pdf(doc, el) {
+        if let Some(Embedded::Frame(src)) = doc.embedded(id) {
             let spec = FrameSpec {
-                src,
+                src: src.as_str().to_owned(),
                 srcdoc: None,
                 name: el.attr("name").unwrap_or("").to_owned(),
                 sandbox: Sandbox::NONE,
@@ -212,30 +213,6 @@ pub(crate) fn doc_security(doc: &lumen_common::dom::Document) -> DocSecurity {
 /// of `origin`.
 pub(crate) fn accepts(target: Option<&Origin>, origin: &Origin) -> bool {
     target.is_none_or(|t| t == origin)
-}
-
-/// The resolved URL of a PDF an `<embed>` (`src`) or `<object>` (`data`)
-/// shows: its `type` is `application/pdf`, or it has none and the URL's
-/// path ends in `.pdf`. Such elements host a frame running the PDF viewer,
-/// as Chrome's plugin placeholder does.
-pub(crate) fn embedded_pdf(
-    doc: &lumen_common::dom::Document,
-    el: &lumen_common::dom::ElementData,
-) -> Option<String> {
-    let attr = if el.is("embed") {
-        "src"
-    } else if el.is("object") {
-        "data"
-    } else {
-        return None;
-    };
-    let url = doc.resolve_url(el.attr(attr)?.trim())?;
-    let pdf = match el.attr("type").map(str::trim) {
-        Some(t) if !t.is_empty() => t.eq_ignore_ascii_case("application/pdf"),
-        _ => url.path().to_ascii_lowercase().ends_with(".pdf"),
-    };
-    (pdf && matches!(url.scheme(), "http" | "https" | "file" | "data" | "blob"))
-        .then(|| url.as_str().to_owned())
 }
 
 /// A same-origin frame its parent's script started synchronously

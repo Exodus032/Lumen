@@ -61,6 +61,9 @@ pub(crate) struct TableData {
     pub cols: u32,
     /// Specified widths from `<col>`/`<colgroup>` (`Auto` = none), per column.
     pub col_widths: Vec<LengthPercentageAuto>,
+    /// The boxes of `<col>` and `<colgroup>` elements: first column, number
+    /// of columns and the box.
+    pub columns: Vec<(u32, u32, NodeId)>,
     pub groups: Vec<NodeId>,
     pub rows: Vec<RowInfo>,
     /// Sorted by start row, then column.
@@ -611,6 +614,8 @@ fn table_inner(
     // First pass: natural heights and baselines.
     let nrows = data.rows.len();
     let mut natural = vec![0.0f32; data.cells.len()];
+    // (Without the cell's own `height`.)
+    let mut inner = vec![0.0f32; data.cells.len()];
     let mut base = vec![0.0f32; data.cells.len()];
     let mut row_h = vec![0.0f32; nrows];
     let mut row_base = vec![None::<f32>; nrows];
@@ -644,6 +649,7 @@ fn table_inner(
         );
         let (_, b, p) = resolved_edges(tree, cell.node, Some(content));
         let mut h = out.size.height;
+        inner[i] = h;
         if let LengthPercentageAuto::Px(spec) = cell.height {
             let s = &tree.node(cell.node).style;
             let bb = if s.box_sizing == lumen_common::style::BoxSizing::BorderBox {
@@ -748,6 +754,20 @@ fn table_inner(
             cursor = y1;
             set_part(tree, g, gi as u32, grid_x0, y0, grid_w, y1 - y0);
         }
+        let (top, height) = match (row_y.first(), row_y.last(), row_h.last()) {
+            (Some(&a), Some(&b), Some(&h)) => (a, b + h - a),
+            _ => (0.0, 0.0),
+        };
+        for &(first, span, node) in &data.columns {
+            let last = ((first + span) as usize).min(n);
+            let Some(columns) = (first as usize..last)
+                .map(|c| (col_x[c], col_x[c] + col_w[c]))
+                .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+            else {
+                continue;
+            };
+            set_part(tree, node, 0, columns.0, top, columns.1 - columns.0, height);
+        }
         for (r, row) in data.rows.iter().enumerate() {
             let gy = group_y[row.group as usize].map_or(0.0, |(a, _)| a);
             let order = data.rows[..r]
@@ -764,8 +784,8 @@ fn table_inner(
             let cw = span_w(cell);
             let offset = match valign(tree, cell.node) {
                 Align::Top => 0.0,
-                Align::Middle => (h - natural[i]) / 2.0,
-                Align::Bottom => h - natural[i],
+                Align::Middle => (h - inner[i]) / 2.0,
+                Align::Bottom => h - inner[i],
                 Align::Baseline => row_base[r0].map_or(0.0, |rb| rb - base[i]),
             }
             .max(0.0);
@@ -795,7 +815,7 @@ fn table_inner(
                 cell.padded = true;
                 clear_cache(tree, cell.node);
                 tree.compute_node(cell.node, cell_input, None)
-            } else if (h - natural[i]).abs() > 0.01 {
+            } else if (h - inner[i]).abs() > 0.01 {
                 tree.compute_node(cell.node, cell_input, None)
             } else {
                 // The first pass already laid the cell out at this size.
@@ -1129,7 +1149,13 @@ pub(crate) fn collapse_borders(tree: &mut BoxTree, grid: NodeId) {
     let mut dedup: HashMap<BorderKey, Arc<ComputedStyle>> = HashMap::new();
     let cell_nodes: Vec<NodeId> = data.cells.iter().map(|c| c.node).collect();
     for (i, node) in cell_nodes.into_iter().enumerate() {
-        let sides = resolved[i];
+        let mut sides = resolved[i];
+        for side in &mut sides {
+            // (Chrome draws thin 3D ones as plain lines.)
+            if side.style.is_3d() && side.width <= 2.0 {
+                side.style = BorderStyle::Solid;
+            }
+        }
         let half = |s: usize| sides[s].width / 2.0;
         let key = (
             Arc::as_ptr(&cell_styles[i]) as usize,
@@ -1187,6 +1213,8 @@ pub(crate) fn collapse_borders(tree: &mut BoxTree, grid: NodeId) {
     ts.border_width.bottom = outer[2] / 2.0;
     ts.border_width.left = outer[3] / 2.0;
     ts.padding = lumen_common::geom::Edges::all(lumen_common::style::LengthPercentage::ZERO);
+    // (The cells draw it.)
+    ts.border_style = lumen_common::geom::Edges::all(BorderStyle::Hidden);
     let g = tree.node_mut(grid);
     g.taffy.border = taffy::Rect {
         top: taffy::LengthPercentage::length(outer[0] / 2.0),
