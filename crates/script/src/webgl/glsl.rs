@@ -1969,6 +1969,10 @@ fn const_eval(
                     return Err("unsupported constant expression".to_string());
                 }
                 v.convert(base.scalar());
+                // (Every argument can be a whole array.)
+                if data.len() + v.data.len() > MAX_TYPE_SLOTS {
+                    return Err("constructor has too many arguments".to_string());
+                }
                 data.extend_from_slice(&v.data);
             }
             let n = ty.slots();
@@ -1991,6 +1995,9 @@ fn const_eval(
             for a in args {
                 let mut v = const_eval(a, consts, values)?;
                 v.convert(elem.base.scalar());
+                if data.len() + v.data.len() > MAX_TYPE_SLOTS {
+                    return Err("array constructor argument count mismatch".to_string());
+                }
                 data.extend_from_slice(&v.data);
             }
             let len = if *n == UNSIZED { args.len() as u32 } else { *n };

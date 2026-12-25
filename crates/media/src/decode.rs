@@ -295,6 +295,16 @@ pub enum AudioDecoder {
 
 impl AudioDecoder {
     pub fn new(codec: &Codec) -> Result<AudioDecoder, Error> {
+        let decoder = AudioDecoder::of(codec)?;
+        // Chrome's limits. (A file that states 1 Hz would play for hours, and
+        // grow as much when it is resampled.)
+        if !(3_000..=768_000).contains(&decoder.sample_rate()) || decoder.channels() == 0 {
+            return Err(Error::Decode("unsupported audio format".to_owned()));
+        }
+        Ok(decoder)
+    }
+
+    fn of(codec: &Codec) -> Result<AudioDecoder, Error> {
         #[cfg(windows)]
         ensure_media_foundation();
         match codec {

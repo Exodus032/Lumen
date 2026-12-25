@@ -11,3 +11,5 @@ publish.workspace = true
 lumen-common.workspace = true
 
 [dev-dependencies]
+# Damaged input for every reader.
+lumen-damage.workspace = true

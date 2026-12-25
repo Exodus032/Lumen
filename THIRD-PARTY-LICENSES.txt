@@ -511,6 +511,7 @@ kodecs-opus 0.2.1
 kurbo 0.13.1
   Apache-2.0 OR MIT
   https://github.com/linebender/kurbo
+  Changed for Lumen, see third_party/kurbo/README-patch.md in its source.
   Copyright (c) 2018 Raph Levien
   Copyright 2018 the Kurbo Authors
   Copyright 2019 the Kurbo Authors
@@ -1174,6 +1175,7 @@ time-core 0.1.9
 tiny-skia 0.12.0
   BSD-3-Clause
   https://github.com/linebender/tiny-skia
+  Changed for Lumen, see third_party/tiny-skia/README-patch.md in its source.
   Copyright (c) 2011 Google Inc. All rights reserved.
   Copyright (c) 2020 Yevhenii Reizner All rights reserved.
   Copyright 2006 The Android Open Source Project

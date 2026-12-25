@@ -19,3 +19,7 @@ zune-jpeg.workspace = true
 gif.workspace = true
 image-webp.workspace = true
 resvg.workspace = true
+
+[dev-dependencies]
+# Damaged input for every reader.
+lumen-damage.workspace = true

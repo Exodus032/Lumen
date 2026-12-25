@@ -1,0 +1,36 @@
+[package]
+edition = "2024"
+rust-version = "1.85"
+name = "kurbo"
+version = "0.13.1"
+description = "A 2D curves library"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/linebender/kurbo"
+
+[lib]
+name = "kurbo"
+path = "src/lib.rs"
+
+[features]
+default = ["std"]
+euclid = ["dep:euclid"]
+libm = ["dep:libm", "polycool/libm", "euclid?/libm"]
+mint = ["dep:mint"]
+schemars = ["schemars/smallvec", "dep:schemars"]
+serde = ["smallvec/serde", "dep:serde"]
+std = ["polycool/std", "euclid?/std"]
+
+[dependencies]
+arrayvec = { version = "0.7.6", default-features = false }
+euclid = { version = "0.22", optional = true, default-features = false }
+libm = { version = "0.2.16", optional = true }
+mint = { version = "0.5.9", optional = true }
+polycool = { version = "0.4.0", default-features = false }
+schemars = { version = "0.8.22", optional = true }
+serde = { version = "1.0.228", features = ["alloc", "derive"], optional = true, default-features = false }
+smallvec = { version = "1.15.1", features = ["const_new"] }
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(nightly)"]

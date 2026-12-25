@@ -268,4 +268,6 @@ fn text_string(raw: &[u8]) -> String {
 }
 
 #[cfg(test)]
+mod damaged;
+#[cfg(test)]
 mod tests;
