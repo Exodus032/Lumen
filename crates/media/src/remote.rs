@@ -591,6 +591,7 @@ fn read_frame(mut r: Reader<'_>) -> WireResult<Nv12Frame> {
 
 /// The helper's side of one video.
 fn serve_video(body: &[u8], to: &mut Answerer) -> io::Result<()> {
+    decode::ensure_media_foundation();
     let decoder = read_codec(body)
         .map_err(|e| Error::Decode(e.to_string()))
         .and_then(|codec| VideoDecoder::new(&codec));

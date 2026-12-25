@@ -15,15 +15,16 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
 use windows_sys::Win32::Security::{
-    CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, FreeSid, PSID, SID_AND_ATTRIBUTES,
-    TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+    CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, FreeSid, PSID, SECURITY_CAPABILITIES,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
 };
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::LibraryLoader::{
-    LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories, SetDllDirectoryW,
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+    SetDllDirectoryW,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, HeapEnableTerminationOnCorruption,
@@ -261,30 +262,13 @@ const ATTRIBUTE_CHILD_PROCESS_POLICY: usize = 0x2_000E;
 /// `PROCESS_CREATION_CHILD_PROCESS_RESTRICTED`
 const NO_CHILD_PROCESSES: u32 = 1;
 
-/// `OBJECT_ATTRIBUTES` of ntdll: an object without a name.
-#[repr(C)]
-struct Unnamed {
-    length: u32,
-    others: [*const c_void; 5],
-}
-
-#[link(name = "ntdll")]
-unsafe extern "system" {
-    /// What `CreateProcess` calls for an AppContainer. That one wants the
-    /// container installed first (a folder and registry entries of the
-    /// user's); Chromium calls this, too.
-    fn NtCreateLowBoxToken(
-        made: *mut HANDLE,
-        from: HANDLE,
-        access: u32,
-        attributes: *const Unnamed,
-        container: PSID,
-        capability_count: u32,
-        capabilities: *const SID_AND_ATTRIBUTES,
-        handle_count: u32,
-        handles: *const HANDLE,
-    ) -> i32;
-}
+/// `CreateAppContainerToken` of kernelbase.dll: the token a process in this
+/// container has, together with the container's place for named objects (which
+/// Windows' libraries need). `CreateProcess` calls it for an AppContainer,
+/// too, but wants the container installed first: a folder and registry
+/// entries of the user's. It is in no import library.
+type CreateAppContainerToken =
+    unsafe extern "system" fn(HANDLE, *const SECURITY_CAPABILITIES, *mut HANDLE) -> i32;
 
 /// The user's token without privileges, in an AppContainer without
 /// capabilities. Nothing about the container is stored on the computer.
@@ -314,24 +298,25 @@ fn contained_token(container: &str) -> io::Result<OwnedHandle> {
             &mut token,
         ))?;
         let without_privileges = OwnedHandle::from_raw_handle(token);
-        let unnamed = Unnamed {
-            length: size_of::<Unnamed>() as u32,
-            others: [null(); 5],
-        };
-        let status = NtCreateLowBoxToken(
-            &mut token,
-            without_privileges.as_raw_handle(),
-            TOKEN_ALL_ACCESS,
-            &unnamed,
-            sid.0,
-            0,
-            null(),
-            0,
-            null(),
+        let create = GetProcAddress(
+            GetModuleHandleW(windows_sys::w!("kernelbase.dll")),
+            windows_sys::s!("CreateAppContainerToken"),
         );
-        if status < 0 {
-            return Err(io::Error::other(format!("token: {status:#x}")));
-        }
+        let create = create.ok_or_else(io::Error::last_os_error)?;
+        // (Its signature is above.)
+        let create = std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            CreateAppContainerToken,
+        >(create);
+        let capabilities = SECURITY_CAPABILITIES {
+            AppContainerSid: sid.0,
+            ..Default::default()
+        };
+        check(create(
+            without_privileges.as_raw_handle(),
+            &capabilities,
+            &mut token,
+        ))?;
         Ok(OwnedHandle::from_raw_handle(token))
     }
 }

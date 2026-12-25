@@ -30,7 +30,7 @@ use crate::mp4::Colour;
 /// Start Media Foundation once for the MIME probes (idempotent; production
 /// starts it in `MediaEngine` and never shuts it down).
 #[cfg(windows)]
-fn ensure_media_foundation() {
+pub(crate) fn ensure_media_foundation() {
     static START: LazyLock<()> = LazyLock::new(|| {
         let _ = crate::sys::com::mf_startup();
     });
