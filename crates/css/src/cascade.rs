@@ -3395,6 +3395,10 @@ impl CustomResolver<'_> {
     }
 }
 
+/// Longest value `var()` may make, in bytes; a longer one is invalid (as in
+/// Chrome). Variables that each name another twice double with every step.
+const MAX_SUBSTITUTED: usize = 2 << 20;
+
 /// Replace `var()`/`env()` in `text`; `None` if a reference without
 /// fallback is missing (invalid at computed-value time).
 pub(crate) fn substitute(
@@ -3473,6 +3477,9 @@ fn subst_into(
                     Ok(value.map(|v| v.to_string()))
                 })?;
                 let Some(piece) = piece else { return fail() };
+                if out.len() + piece.len() > MAX_SUBSTITUTED {
+                    return fail();
+                }
                 part(out, piece.trim());
                 out.push_str(piece.trim());
                 replaced = true;
