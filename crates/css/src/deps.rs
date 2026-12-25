@@ -173,7 +173,10 @@ impl Changed {
             Simple::Empty => self.content,
             Simple::State(f) => self.states.intersects(*f),
             Simple::CustomState(_) => self.states.intersects(ElementState::CUSTOM_STATES),
+            Simple::ViewTransitionType(_) => self.states.intersects(ElementState::VIEW_TRANSITION),
             Simple::Enabled => self.states.intersects(ElementState::DISABLED),
+            Simple::Paused => self.states.intersects(ElementState::PLAYING),
+            Simple::Open => self.states.intersects(ElementState::PICKER_OPEN),
             Simple::ReadOnly => self.states.intersects(ElementState::READ_WRITE),
             Simple::Defined => self.states.intersects(ElementState::DEFINED),
             Simple::Link | Simple::Visited => self.states.intersects(ElementState::VISITED),
@@ -980,11 +983,18 @@ impl Deps {
             }
             Simple::AnyLink => self.attr("href", None, p, compound, outer, ci),
             Simple::Enabled => self.state(ElementState::DISABLED, p, compound, outer, ci),
+            Simple::Paused => self.state(ElementState::PLAYING, p, compound, outer, ci),
+            Simple::ViewTransitionType(_) => {
+                self.state(ElementState::VIEW_TRANSITION, p, compound, outer, ci)
+            }
             Simple::ReadOnly => self.state(ElementState::READ_WRITE, p, compound, outer, ci),
             Simple::Required | Simple::Optional => {
                 self.attr("required", None, p, compound, outer, ci)
             }
-            Simple::Open => self.attr("open", None, p, compound, outer, ci),
+            Simple::Open => {
+                self.attr("open", None, p, compound, outer, ci);
+                self.state(ElementState::PICKER_OPEN, p, compound, outer, ci);
+            }
             Simple::Defined => self.state(ElementState::DEFINED, p, compound, outer, ci),
             // `lang`/`dir` on any ancestor matter: no compound filter.
             Simple::Lang(_) => self.attr("lang", None, p | pos::DESC, &[], outer, ci),
@@ -1776,6 +1786,10 @@ pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog)
             DomChange::Attribute { element, name, old } => {
                 let e = *element;
                 let Some(el) = doc.element(e) else { continue };
+                if doc.is_generated(e) {
+                    m.mark(e, D_SUBTREE);
+                    continue;
+                }
                 head |= el.is("meta") || el.is("base");
                 let name = name.to_ascii_lowercase();
                 let mut hit = m.attr_hit(&name, el, old.as_deref());
@@ -1803,6 +1817,10 @@ pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog)
                 let Some(el) = doc.element(*element) else {
                     continue;
                 };
+                if doc.is_generated(*element) {
+                    m.mark(*element, D_SUBTREE);
+                    continue;
+                }
                 let hit = m.state_hit(*changed, el);
                 if !m.apply(*element, &hit) {
                     return full(head);

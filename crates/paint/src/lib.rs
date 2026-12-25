@@ -33,7 +33,7 @@ use lumen_common::display::{
     DisplayList, DisplayListBuilder, FrameBufferMut, RasterParams, Rasterizer, Repaint,
 };
 use lumen_common::dom::NodeId;
-use lumen_common::geom::Rect;
+use lumen_common::geom::{Point, Rect};
 use lumen_common::image::{DecodedImage, ImageDecoder};
 use lumen_common::layout::LayoutTree;
 use lumen_common::text::TextSystem;
@@ -89,6 +89,41 @@ impl DisplayListBuilder for Painter {
         inside: &dyn Fn(NodeId) -> bool,
     ) -> Option<(DisplayList, Rect)> {
         builder::build_subset(tree, inside)
+    }
+
+    fn build_without(&self, tree: &LayoutTree, omit: &dyn Fn(NodeId) -> bool) -> DisplayList {
+        builder::build_without(tree, omit)
+    }
+
+    fn capture(&self, tree: &LayoutTree) -> Option<(DisplayList, Rect)> {
+        let (list, _) = builder::build_subset(tree, &|_| true)?;
+        Some((list, builder::ink_bounds(tree)))
+    }
+
+    fn picture(
+        &self,
+        list: &DisplayList,
+        area: Rect,
+        scroll: Point,
+        scale: f32,
+        text: &dyn TextSystem,
+    ) -> Option<DecodedImage> {
+        let x0 = (area.x * scale).floor();
+        let y0 = (area.y * scale).floor();
+        let (w, h) = (
+            (area.max_x() * scale).ceil() - x0,
+            (area.max_y() * scale).ceil() - y0,
+        );
+        if !(w >= 1.0 && h >= 1.0 && w * h <= MAX_IMAGE_PIXELS as f32) {
+            return None;
+        }
+        let (w, h) = (w as u32, h as u32);
+        let fixed = (
+            (scroll.x * scale - x0).round(),
+            (scroll.y * scale - y0).round(),
+        );
+        let pixels = raster::picture(list, text, (w, h), (-x0, -y0), fixed, scale)?;
+        Some(DecodedImage::raster(w, h, pixels))
     }
 
     /// Re-paints only the subtrees the incremental relayout replaced, using

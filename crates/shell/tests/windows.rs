@@ -1,0 +1,505 @@
+//! Windows that opened each other, through the real tabs, engines and
+//! network: the scenarios of `tests/popups/windows` must log what Chromium
+//! logs (`chromium.txt`).
+
+use std::cell::RefCell;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lumen_common::msg::{
+    EngineCommand, EngineEvent, InputEvent, Modifiers, MouseButton, TabId, TabMemory,
+};
+use lumen_common::{EngineServices, Point, Size, Url};
+use lumen_shell::clipboard::Clipboard;
+use lumen_shell::history::GlobalHistory;
+use lumen_shell::tabs::{Deliver, OpenMode, TabManager};
+
+const ANSWERS: &str = include_str!("../../../tests/popups/windows/chromium.txt");
+
+struct Never;
+
+impl lumen_common::dom::VisitedLinks for Never {
+    fn is_visited(&self, url: &Url) -> bool {
+        assert!(url.path() != "/crash", "a crash of the page");
+        false
+    }
+}
+
+impl Clipboard for Never {
+    fn copy(&self, _: &str) {}
+
+    fn paste(&self) -> Option<String> {
+        None
+    }
+}
+
+/// What the pages tell the server.
+enum Said {
+    /// The window at this place (-1: the last one) needs a click.
+    Need(isize),
+    /// A scenario's log.
+    Log(String),
+}
+
+/// The pages of `serve.py`.
+fn serve(said: Sender<Said>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // (`localhost` is this address first.)
+    let six = TcpListener::bind(("::1", port)).ok();
+    for listener in [Some(listener), six].into_iter().flatten() {
+        let said = said.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let said = said.clone();
+                std::thread::spawn(move || respond(stream, &said));
+            }
+        });
+    }
+    port
+}
+
+fn respond(mut stream: TcpStream, said: &Sender<Said>) {
+    let mut request = Vec::new();
+    let mut buffer = [0; 4096];
+    let (head, body) = loop {
+        let text = String::from_utf8_lossy(&request).into_owned();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let length = field(head, "content-length").map_or(0, |v| v.parse().unwrap());
+            if body.len() >= length {
+                break (head.to_owned(), body.to_owned());
+            }
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => request.extend_from_slice(&buffer[..n]),
+        }
+    };
+    let path = head.split(' ').nth(1).unwrap();
+    let url = Url::parse("http://a.test").unwrap().join(path).unwrap();
+    let query = |name: &str| {
+        let mut pairs = url.query_pairs();
+        pairs.find(|(k, _)| k == name).map(|(_, v)| v.into_owned())
+    };
+    if let Some(ms) = query("slow") {
+        std::thread::sleep(Duration::from_millis(ms.parse().unwrap()));
+    }
+    let mut more = String::new();
+    for (key, name) in [
+        ("coop", "Cross-Origin-Opener-Policy"),
+        ("csp", "Content-Security-Policy"),
+        ("rp", "Referrer-Policy"),
+    ] {
+        if let Some(value) = query(key) {
+            more += &format!("{name}: {value}\r\n");
+        }
+    }
+    let (mut status, mut kind) = ("200 OK", "text/html; charset=utf-8");
+    let answer = match url.path() {
+        "/need" => {
+            let _ = said.send(Said::Need(body.parse().unwrap()));
+            String::new()
+        }
+        "/log" => {
+            let _ = said.send(Said::Log(body));
+            String::new()
+        }
+        "/headers" => {
+            kind = "application/json";
+            let fields = head.lines().skip(1).filter_map(|l| l.split_once(": "));
+            let fields: Vec<String> = fields
+                .map(|(k, v)| format!("{:?}:{v:?}", k.to_lowercase()))
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        "/redirect" => {
+            status = "302 Found";
+            more += &format!("Location: {}\r\n", query("to").unwrap());
+            String::new()
+        }
+        "/run.html" => include_str!("../../../tests/popups/windows/run.html").to_owned(),
+        "/child.html" => include_str!("../../../tests/popups/windows/child.html").to_owned(),
+        path @ ("/lib.js" | "/scenarios.js") => {
+            kind = "text/javascript";
+            match path {
+                "/lib.js" => include_str!("../../../tests/popups/windows/lib.js"),
+                _ => include_str!("../../../tests/popups/windows/scenarios.js"),
+            }
+            .to_owned()
+        }
+        _ => {
+            status = "404 Not Found";
+            "none".to_owned()
+        }
+    };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+         Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\
+         {more}\r\n{answer}",
+        answer.len()
+    );
+}
+
+fn field<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines()
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim())
+}
+
+/// A browser window.
+struct Browser {
+    tabs: TabManager,
+    events: Receiver<(TabId, u64, EngineEvent)>,
+    said: Receiver<Said>,
+    port: u16,
+    /// Open tabs in the order they opened.
+    order: Vec<TabId>,
+    console: Vec<String>,
+    /// What the last `Eval` gave, and the last report of memory.
+    answer: Option<Result<String, String>>,
+    memory: Option<TabMemory>,
+}
+
+impl Browser {
+    fn new() -> Browser {
+        let (tell, said) = channel();
+        let port = serve(tell);
+        let services = EngineServices {
+            fetcher: Arc::new(lumen_net::NetFetcher::new()),
+            html: Arc::new(lumen_html::Html5everParser::new()),
+            style: Arc::new(lumen_css::CssEngine::new()),
+            text: Arc::new(lumen_text::LumenTextSystem::new()),
+            layout: Arc::new(lumen_layout::TaffyLayout::new()),
+            display: Arc::new(lumen_paint::Painter::new()),
+            images: Arc::new(lumen_paint::ImageCodec::new()),
+            script: Some(Arc::new(lumen_script::ScriptEngine::new())),
+            media: Arc::new(lumen_common::fakes::NoMedia),
+            canvas: Arc::new(lumen_common::fakes::NoCanvas),
+            visited: Arc::new(Never),
+            prefs: Arc::default(),
+        };
+        let (sink, events) = channel();
+        let sink = Mutex::new(sink);
+        let deliver: Deliver = Arc::new(move |tab, epoch, event| {
+            let _ = sink.lock().unwrap().send((tab, epoch, event));
+        });
+        let tabs = TabManager::new(
+            Arc::new(lumen_page::PageSpawner::new(services)),
+            deliver,
+            Rc::new(RefCell::new(GlobalHistory::in_memory())),
+            Arc::new(Never),
+            Size::new(800.0, 600.0),
+            1.0,
+        );
+        Browser {
+            tabs,
+            events,
+            said,
+            port,
+            order: Vec::new(),
+            console: Vec::new(),
+            answer: None,
+            memory: None,
+        }
+    }
+
+    /// A tab goes to `page`, which is not its first one (such a tab may close
+    /// itself).
+    fn open(&mut self, page: &str) {
+        let at = |page| Url::parse(&format!("http://127.0.0.1:{}/{page}", self.port)).unwrap();
+        let (first, page) = (at("child.html"), at(page));
+        self.tabs
+            .open_tab(first, OpenMode::Foreground, None, Instant::now());
+        self.shown();
+        self.tabs.navigate(page.clone());
+        self.shown();
+        assert_eq!(*self.tabs.active().unwrap().url(), page);
+    }
+
+    fn shown(&mut self) {
+        self.until("the page", |b| {
+            let tab = b.tabs.active().unwrap();
+            !tab.is_loading() && tab.frame().is_some()
+        });
+    }
+
+    /// Handles one event, if one comes soon.
+    fn step(&mut self) {
+        let wait = Duration::from_millis(5);
+        let Ok((tab, epoch, event)) = self.events.recv_timeout(wait) else {
+            return;
+        };
+        match &event {
+            EngineEvent::Console(message) => self.console.push(message.text.clone()),
+            EngineEvent::EvalResult(answer) => self.answer = Some(answer.clone()),
+            EngineEvent::Memory(memory) => self.memory = Some(*memory),
+            _ => {}
+        }
+        self.tabs.handle_event(tab, epoch, event, Instant::now());
+        self.order.retain(|&id| self.tabs.has_tab(id));
+        for tab in self.tabs.tabs() {
+            if !self.order.contains(&tab.id()) {
+                self.order.push(tab.id());
+            }
+        }
+    }
+
+    fn until(&mut self, what: &str, mut done: impl FnMut(&mut Browser) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !done(self) {
+            assert!(Instant::now() < deadline, "{what}: {:?}", self.console);
+            self.step();
+        }
+    }
+
+    /// The user goes to the window at `place` and clicks.
+    fn click(&mut self, place: isize) {
+        // (Its next page, with the listener, may be on its way.)
+        let until = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < until {
+            self.step();
+        }
+        let place = place.rem_euclid(self.order.len() as isize) as usize;
+        let Some(&id) = self.order.get(place) else {
+            return;
+        };
+        let tab = self.tabs.tabs().iter().position(|t| t.id() == id).unwrap();
+        self.tabs.activate(tab, Instant::now());
+        let (pos, button) = (Point::new(400.0, 300.0), MouseButton::Left);
+        let modifiers = Modifiers::default();
+        for event in [
+            InputEvent::MouseMove { pos },
+            InputEvent::MouseDown {
+                pos,
+                button,
+                modifiers,
+            },
+            InputEvent::MouseUp {
+                pos,
+                button,
+                modifiers,
+            },
+        ] {
+            self.tabs.send_input(event);
+        }
+    }
+
+    /// The log of the scenario open, clicking where it asks to.
+    fn log(&mut self) -> String {
+        self.click(0);
+        let mut log = None;
+        self.until("the log", |b| {
+            match b.said.try_recv() {
+                Ok(Said::Need(place)) => b.click(place),
+                Ok(Said::Log(text)) => log = Some(text),
+                Err(_) => {}
+            }
+            log.is_some()
+        });
+        log.unwrap()
+    }
+
+    fn eval(&mut self, tab: usize, source: &str) -> String {
+        let id = self.tabs.tabs()[tab].id();
+        let source = source.to_owned();
+        self.tabs.send_to(id, EngineCommand::Eval { source });
+        self.answer = None;
+        self.until("the answer", |b| b.answer.is_some());
+        let answer = self.answer.take().unwrap();
+        answer.unwrap().trim_matches('"').to_owned()
+    }
+
+    fn memory(&mut self) -> TabMemory {
+        self.tabs.send_active(EngineCommand::ReportMemory);
+        self.memory = None;
+        self.until("the memory", |b| b.memory.is_some());
+        self.memory.take().unwrap()
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        self.tabs.shutdown_all();
+    }
+}
+
+/// The scenario `name` as Chromium has it.
+fn scenario(name: &str) {
+    let section = format!("## {name}\n");
+    let at = ANSWERS.find(&section).unwrap() + section.len();
+    let rest = &ANSWERS[at..];
+    let expected = rest[..rest.find("\n## ").unwrap_or(rest.trim_end().len())]
+        // (Here a window without an opener has no name.)
+        .replace(
+            r#""noopener" target="n1" = [true,"n1""#,
+            r#""noopener" target="n1" = [true,"""#,
+        );
+    let mut browser = Browser::new();
+    browser.open(&format!("run.html?{name}"));
+    let log = browser.log();
+    let mut wrong = String::new();
+    let (mut ours, mut theirs) = (log.lines(), expected.lines());
+    loop {
+        match (ours.next(), theirs.next()) {
+            (None, None) => break,
+            (o, t) if o == t => {}
+            (o, t) => {
+                wrong += &format!(
+                    "\n  Lumen    {}\n  Chromium {}",
+                    o.unwrap_or("-"),
+                    t.unwrap_or("-")
+                )
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{name}:{wrong}\n{:?}", browser.console);
+}
+
+macro_rules! scenarios {
+    ($($test:ident $name:literal,)*) => {
+        $(#[test]
+        fn $test() {
+            scenario($name);
+        })*
+    };
+}
+
+scenarios! {
+    blank_windows_are_written_into "blank",
+    an_untouched_blank_window_has_no_load_event "blankLoad",
+    windows_of_the_origin_share_everything "same",
+    writing_ends_the_navigation_under_way "stopped",
+    a_redirect_decides_the_origin "redirected",
+    other_origins_see_what_every_window_shows "cross",
+    an_opener_of_another_origin_is_closed_to_scripts "crossScripts",
+    windows_disown_their_opener "disown",
+    noopener_cuts_the_link "noopener",
+    links_keep_or_cut_the_opener "report",
+    names_find_related_windows "named",
+    windows_open_windows "nested",
+    windows_stay_themselves_as_they_navigate "openerLeaves",
+    sandboxed_frames_open_windows "sandbox",
+    blank_windows_inherit_from_their_opener "inherits",
+    frames_reach_their_origin_across_another "frames",
+    frames_of_another_origin_reach_each_other "siblings",
+    frame_navigations_make_history_entries "history",
+    windows_end_like_documents "leaves",
+    errors_stay_in_their_window "errors",
+    same_origin_policy_cuts "coopSame",
+    same_origin_allow_popups_policy_keeps_plain_windows "coopAllow",
+    noopener_allow_popups_policy_cuts_its_opener "coopNoopener",
+    no_policy_meets_policies "coopNone",
+}
+
+/// Fifty windows opened, used and closed leave nothing behind.
+#[test]
+fn closed_windows_leave_nothing() {
+    let mut browser = Browser::new();
+    browser.open("run.html?none");
+    let mut cycles = |n: usize| {
+        for i in 0..n {
+            let to = ["", "/child.html"][i % 2];
+            browser.click(0);
+            browser.eval(0, &format!("window.w = open('{to}'); w.document.body.append('x'.repeat(100000)); w.onmessage = () => w; 0"));
+            browser.until("the window", |b| b.tabs.tabs().len() == 2);
+            if i % 2 == 1 {
+                browser.until("its page", |b| {
+                    b.eval(0, "String(w.childVar)") == "child value"
+                });
+            }
+            browser.eval(0, "w.close(); w = null; 0");
+            browser.until("its end", |b| b.tabs.tabs().len() == 1);
+        }
+        browser.memory().script
+    };
+    let before = cycles(6);
+    let after = cycles(50);
+    assert!(
+        after < before + 300_000,
+        "the script heap grew from {before} to {after}"
+    );
+}
+
+/// A window whose engine crashes, and one whose opener does, go on.
+#[test]
+fn a_crash_stays_in_its_window() {
+    let mut browser = Browser::new();
+    browser.open("run.html?none");
+    browser.click(0);
+    browser.eval(0, "window.w = open('/child.html'); 0");
+    browser.until("its page", |b| {
+        b.eval(0, "String(w.childVar)") == "child value"
+    });
+    let crash = "setTimeout(() => document.body.innerHTML = '<a href=/crash>x</a>'); 0";
+    browser.eval(1, crash);
+    browser.until("the crash", |b| {
+        b.eval(0, "try { String(w.childVar) } catch (e) { e.name }") != "child value"
+    });
+    assert_eq!(
+        browser.eval(0, "[w.closed, document.title].join()"),
+        "false,run"
+    );
+    // The next document there is an ordinary one.
+    browser.eval(0, "w.location.href = '/child.html?again'; 0");
+    browser.until("the next page", |b| {
+        b.eval(0, "try { String(w.childVar) } catch (e) { e.name }") == "child value"
+    });
+    browser.eval(1, "window.kept = opener; 0");
+    browser.eval(0, crash);
+    browser.until("the other crash", |b| {
+        b.eval(
+            1,
+            "try { String(kept.document.title) } catch (e) { e.name }",
+        ) != "run"
+    });
+    assert_eq!(browser.eval(1, "childFn(1)"), "child got 1");
+}
+
+/// A page and the window it opened are discarded together, never one alone.
+#[test]
+fn linked_windows_are_discarded_together() {
+    let mut browser = Browser::new();
+    browser.open("run.html?none");
+    browser.click(0);
+    browser.eval(0, "window.w = open('/child.html'); 0");
+    browser.until("its page", |b| {
+        b.eval(0, "String(w.childVar)") == "child value"
+    });
+    let later = Instant::now() + Duration::from_secs(1_000_000);
+    browser.tabs.tick(later);
+    assert_eq!(browser.tabs.live_count(), 2);
+    // (One the user opens has nothing to do with them.)
+    let url = Url::parse(&format!("http://127.0.0.1:{}/child.html?own", browser.port)).unwrap();
+    browser
+        .tabs
+        .open_tab(url, OpenMode::Foreground, None, Instant::now());
+    browser.shown();
+    browser.tabs.tick(later);
+    assert_eq!(browser.tabs.live_count(), 1);
+}
+
+/// A window gone takes nobody with it.
+#[test]
+fn the_others_live_on() {
+    let mut browser = Browser::new();
+    browser.open("run.html?none");
+    browser.click(0);
+    browser.eval(0, "window.w = open('/child.html'); 0");
+    browser.until("its page", |b| {
+        b.eval(0, "String(w.childVar)") == "child value"
+    });
+    // The opener goes first.
+    browser.eval(1, "window.kept = opener; 0");
+    browser.tabs.close_tab(0, Instant::now());
+    browser.until("its end", |b| b.tabs.tabs().len() == 1);
+    browser.until("the news", |b| {
+        b.eval(0, "String(kept.closed && opener)") == "null"
+    });
+    assert_eq!(browser.eval(0, "childFn(1)"), "child got 1");
+}

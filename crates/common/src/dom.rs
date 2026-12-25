@@ -62,6 +62,7 @@ use crate::csp::{Csp, Directive, FetchCheck, Inline, is_handler_attribute};
 use crate::forms::ControlState;
 
 pub mod xml;
+pub mod xml_parse;
 
 /// Index of a node in its [`Document`] arena. Only meaningful for the
 /// document that created it.
@@ -192,8 +193,28 @@ impl ElementState {
     /// pseudo-class; see [`ElementData::inline_style`]).
     pub const STYLE_REFUSED: ElementState = ElementState(1 << 22);
 
+    /// On the root element while a view transition runs
+    /// (`:active-view-transition`); logged as changed when its types do.
+    pub const VIEW_TRANSITION: ElementState = ElementState(1 << 23);
+    /// `:target-current`: the active one of a group of scroll markers.
+    pub const TARGET_CURRENT: ElementState = ElementState(1 << 24);
+    /// Its content is in a pseudo-element of its own
+    /// ([`Document::wrapped_lead`]).
+    pub const WRAPPED: ElementState = ElementState(1 << 25);
+    /// A `<select>` with its picker open.
+    pub const PICKER_OPEN: ElementState = ElementState(1 << 26);
+    /// The value of an input with `min`/`max` is within them, or not.
+    pub const IN_RANGE: ElementState = ElementState(1 << 27);
+    pub const OUT_OF_RANGE: ElementState = ElementState(1 << 28);
+    /// `VALID`/`INVALID` after the user changed the control or tried to
+    /// submit its form.
+    pub const USER_VALID: ElementState = ElementState(1 << 29);
+    pub const USER_INVALID: ElementState = ElementState(1 << 30);
+    /// A media element that is not paused.
+    pub const PLAYING: ElementState = ElementState(1 << 31);
+
     /// Number of flag bits (per-bit tables are this long).
-    pub const COUNT: usize = 23;
+    pub const COUNT: usize = 32;
 
     pub const fn bits(self) -> u32 {
         self.0
@@ -260,6 +281,29 @@ impl ElementData {
     /// True if this is the HTML element `name` (e.g. `is("a")`).
     pub fn is(&self, name: &str) -> bool {
         self.namespace == Namespace::Html && self.name == name
+    }
+
+    /// Where it leads, if it is a link: an HTML `<a>`/`<area>` or an SVG
+    /// `<a>` with an `href`.
+    pub fn link_href(&self) -> Option<&str> {
+        match (self.namespace, self.name.as_str()) {
+            (Namespace::Html, "a" | "area") => self.attr("href"),
+            (Namespace::Svg, "a") => self.attr("href").or_else(|| self.attr("xlink:href")),
+            _ => None,
+        }
+    }
+
+    /// An HTML or SVG `<script>`.
+    pub fn is_script(&self) -> bool {
+        self.name == "script" && matches!(self.namespace, Namespace::Html | Namespace::Svg)
+    }
+
+    /// The external file of a `<script>`.
+    pub fn script_src(&self) -> Option<&str> {
+        match self.namespace {
+            Namespace::Svg => self.attr("href").or_else(|| self.attr("xlink:href")),
+            _ => self.attr("src"),
+        }
     }
 
     pub fn attr(&self, name: &str) -> Option<&str> {
@@ -540,6 +584,9 @@ pub struct TopLayerEntry {
     /// The button that opened this popover: its content follows the button
     /// in Tab order.
     pub invoker: Option<NodeId>,
+    /// Closed, but there as long as a transition of `overlay` runs
+    /// ([`Document::settle_top_layer`]).
+    pub leaves: bool,
 }
 
 /// A DOM document: the node arena plus document-level metadata.
@@ -567,6 +614,8 @@ pub struct Document {
     /// The HTTP status of its response (0: none).
     pub status: u16,
     pub quirks_mode: QuirksMode,
+    /// `document.contentType`; `None`: `text/html`.
+    pub content_type: Option<Box<str>>,
     /// Web fonts registered for this document with
     /// `TextSystem::register_web_font`; the page sets a fresh
     /// `FontScope::new_unique()` when it creates the document. Computed
@@ -598,6 +647,11 @@ pub struct Document {
     controls: HashMap<NodeId, ControlState>,
     /// Host → its shadow root; empty (no allocation) without shadow DOM.
     shadow_roots: HashMap<NodeId, NodeId>,
+    /// The types of the running view transition
+    /// (`:active-view-transition-type()`).
+    pub view_transition_types: Vec<Box<str>>,
+    /// See [`Self::generate`]; empty (no allocation) on most pages.
+    generated: HashMap<NodeId, Vec<NodeId>>,
     /// What `slot.assign()` gave the slots of trees with manual assignment;
     /// a node is in one list at most.
     manual_slots: HashMap<NodeId, Vec<NodeId>>,
@@ -670,6 +724,7 @@ impl Document {
             referrer_policy: Default::default(),
             status: 0,
             quirks_mode: QuirksMode::NoQuirks,
+            content_type: None,
             font_scope: crate::text::FontScope::NONE,
             pointer_focus: false,
             focus_start: None,
@@ -683,6 +738,8 @@ impl Document {
             top_layer: Vec::new(),
             controls: HashMap::new(),
             shadow_roots: HashMap::new(),
+            generated: HashMap::new(),
+            view_transition_types: Vec::new(),
             manual_slots: HashMap::new(),
             template_contents: HashMap::new(),
             template_hosts: HashMap::new(),
@@ -1552,6 +1609,14 @@ impl Document {
                         .filter_map(|n| self.shadow_roots.remove(n)),
                 );
             }
+            if !self.generated.is_empty() {
+                trees.extend(
+                    subtree[start..]
+                        .iter()
+                        .filter_map(|n| self.generated.remove(n))
+                        .flatten(),
+                );
+            }
             if !self.template_contents.is_empty() {
                 for n in &subtree[start..] {
                     if let Some(content) = self.template_contents.remove(n) {
@@ -1704,9 +1769,15 @@ impl Document {
         open: bool,
         invoker: Option<NodeId>,
     ) {
-        self.top_layer.retain(|e| e.node != node);
         if open {
-            self.top_layer.push(TopLayerEntry { node, invoker });
+            self.top_layer.retain(|e| e.node != node);
+            self.top_layer.push(TopLayerEntry {
+                node,
+                invoker,
+                leaves: false,
+            });
+        } else if let Some(e) = self.top_layer.iter_mut().find(|e| e.node == node) {
+            e.leaves = true;
         }
         self.set_element_state(node, flag, open);
     }
@@ -1714,6 +1785,25 @@ impl Document {
     /// Open modal dialogs and popovers, bottom to top.
     pub fn top_layer(&self) -> &[TopLayerEntry] {
         &self.top_layer
+    }
+
+    /// `id` is open in the top layer.
+    pub fn in_top_layer(&self, id: NodeId) -> bool {
+        self.top_layer.iter().any(|e| e.node == id && !e.leaves)
+            || self.element_state(id).contains(ElementState::FULLSCREEN)
+    }
+
+    /// `id` was closed and is still in the top layer.
+    pub fn leaves_top_layer(&self, id: NodeId) -> bool {
+        self.top_layer.iter().any(|e| e.node == id && e.leaves)
+    }
+
+    /// The closed elements that `stays` does not hold are gone from the top
+    /// layer; whether there were any.
+    pub fn settle_top_layer(&mut self, stays: impl Fn(NodeId) -> bool) -> bool {
+        let before = self.top_layer.len();
+        self.top_layer.retain(|e| !e.leaves || stays(e.node));
+        self.top_layer.len() != before
     }
 
     /// The modal dialog that makes everything outside it inert.
@@ -1901,7 +1991,18 @@ impl Document {
     /// Text of the first `<title>`, whitespace-collapsed and trimmed; `None`
     /// when absent or empty.
     pub fn title(&self) -> Option<String> {
-        let t = self.elements_by_tag("title").next()?;
+        let svg = self.document_element().filter(|&r| {
+            self.element(r)
+                .is_some_and(|e| e.namespace == Namespace::Svg)
+        });
+        let t = match svg {
+            // (An SVG document's is a child of its root.)
+            Some(root) => self.children(root).find(|&c| {
+                self.element(c)
+                    .is_some_and(|e| e.namespace == Namespace::Svg && e.name == "title")
+            })?,
+            None => self.elements_by_tag("title").next()?,
+        };
         let collapsed = self
             .text_content(t)
             .split_ascii_whitespace()
@@ -2037,6 +2138,12 @@ impl Document {
         !self.shadow_roots.is_empty()
     }
 
+    /// Whether the flat tree differs from the light tree: shadow trees or
+    /// pseudo-elements that are nodes.
+    pub fn has_flat_tree(&self) -> bool {
+        !self.shadow_roots.is_empty() || !self.generated.is_empty()
+    }
+
     /// The shadow root of `host` (open or closed).
     pub fn shadow_root(&self, host: NodeId) -> Option<NodeId> {
         if self.shadow_roots.is_empty() {
@@ -2061,6 +2168,115 @@ impl Document {
 
     pub fn is_shadow_root(&self, id: NodeId) -> bool {
         matches!(self.node(id).data, NodeData::ShadowRoot(_))
+    }
+
+    // --- tree-abiding pseudo-elements that are nodes ---------------------------
+
+    /// Give element `owner` a pseudo-element that behaves like an element
+    /// (`::view-transition`, `::scroll-button()`): it can be animated, hit,
+    /// focused and have pseudo-elements itself. The node is an element named
+    /// like the pseudo-element (`::scroll-marker`) whose parent link is
+    /// `owner`, which does not list it as a child: only the flat tree has it,
+    /// after the children of `owner`. Script never sees the node (see
+    /// [`Self::originating_element`]). Nothing but its style is invalidated.
+    pub fn generate(&mut self, owner: NodeId, name: &str) -> NodeId {
+        debug_assert!(name.starts_with("::"));
+        let id = self.create_node(NodeData::Element(ElementData::new(name, Vec::new())));
+        self.nodes[id.index()].parent = Some(owner);
+        self.generated.entry(owner).or_default().push(id);
+        self.record(DomChange::Inserted { node: id });
+        id
+    }
+
+    /// The selector of pseudo-element node `id`
+    /// (`::view-transition-group(hero)`).
+    pub fn generated_selector(&self, id: NodeId) -> Option<String> {
+        let e = self.element(id).filter(|_| self.is_generated(id))?;
+        Some(match e.attr("name") {
+            Some(name) => format!("{}({name})", e.name),
+            None => e.name.clone(),
+        })
+    }
+
+    /// The pseudo-element node of `owner` that `selector` names.
+    pub fn find_generated(&self, owner: NodeId, selector: &str) -> Option<NodeId> {
+        let (name, argument) = match selector.split_once('(') {
+            Some((name, rest)) => (name, Some(rest.strip_suffix(')')?.trim())),
+            None => (selector, None),
+        };
+        self.generated(owner)
+            .iter()
+            .flat_map(|&g| std::iter::once(g).chain(self.descendants(g)))
+            .find(|&n| {
+                self.element(n)
+                    .is_some_and(|e| e.name == name && e.attr("name") == argument)
+            })
+    }
+
+    /// The types of the view transition that runs now, `None` when it is
+    /// over.
+    pub fn set_view_transition(&mut self, types: Option<Vec<Box<str>>>) {
+        let Some(root) = self.document_element() else {
+            return;
+        };
+        let on = types.is_some();
+        self.view_transition_types = types.unwrap_or_default();
+        if let Some(e) = self.nodes[root.index()].as_element_mut() {
+            e.state = if on {
+                e.state.union(ElementState::VIEW_TRANSITION)
+            } else {
+                e.state.difference(ElementState::VIEW_TRANSITION)
+            };
+        }
+        self.record(DomChange::State {
+            element: root,
+            changed: ElementState::VIEW_TRANSITION,
+        });
+    }
+
+    /// Remove a pseudo-element made by [`Self::generate`].
+    pub fn remove_generated(&mut self, id: NodeId) {
+        let Some(owner) = self.nodes[id.index()].parent else {
+            return;
+        };
+        if let Some(list) = self.generated.get_mut(&owner) {
+            list.retain(|&n| n != id);
+            if list.is_empty() {
+                self.generated.remove(&owner);
+            }
+        }
+        self.nodes[id.index()].parent = None;
+        self.recycle(id);
+    }
+
+    /// The pseudo-elements [`Self::generate`] gave `owner`.
+    pub fn generated(&self, owner: NodeId) -> &[NodeId] {
+        if self.generated.is_empty() {
+            return &[];
+        }
+        self.generated.get(&owner).map_or(&[], |l| l)
+    }
+
+    /// Every element with pseudo-elements that are nodes.
+    pub fn generators(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.generated.keys().copied()
+    }
+
+    /// Whether `id` is (inside) a pseudo-element made by [`Self::generate`].
+    pub fn is_generated(&self, id: NodeId) -> bool {
+        !self.generated.is_empty() && self.element(id).is_some_and(|e| e.name.starts_with("::"))
+    }
+
+    /// The element of the document `id` stands for: itself, or the
+    /// originating element of a pseudo-element.
+    pub fn originating_element(&self, id: NodeId) -> NodeId {
+        let mut n = id;
+        while self.is_generated(n)
+            && let Some(p) = self.node(n).parent
+        {
+            n = p;
+        }
+        n
     }
 
     /// The host of shadow root `root` (`None` for other nodes).
@@ -2172,6 +2388,140 @@ impl Document {
     /// shadow root's children, a filled slot's assigned nodes, else the
     /// DOM children (an empty slot's fallback content included).
     pub fn flat_children(&self, id: NodeId) -> FlatChildren<'_> {
+        if self.generated.is_empty() {
+            return self.dom_flat_children(id);
+        }
+        if self.is_wrapper(id) {
+            let owner = self.originating_element(id);
+            let lead = self.wrapped_lead(owner);
+            let rest = self.dom_flat_children(owner);
+            let rest: Vec<NodeId> = rest.filter(|&c| Some(c) != lead).collect();
+            return FlatChildren::Listed(rest.into_iter());
+        }
+        let generated = self.generated(id);
+        if generated.iter().any(|&g| self.is_wrapper(g)) {
+            let lead = self.wrapped_lead(id).into_iter();
+            let list: Vec<NodeId> = lead.chain(generated.iter().copied()).collect();
+            return FlatChildren::Listed(list.into_iter());
+        }
+        let first = |g: &NodeId| {
+            let e = self.element(*g);
+            e.is_some_and(|e| matches!(e.name.as_str(), "::checkmark" | "::-optgroup-label"))
+        };
+        if generated.iter().any(first) {
+            let (a, b): (Vec<NodeId>, Vec<NodeId>) = generated.iter().partition(|g| first(g));
+            let list: Vec<NodeId> = a
+                .into_iter()
+                .chain(self.dom_flat_children(id))
+                .chain(b)
+                .collect();
+            return FlatChildren::Listed(list.into_iter());
+        }
+        if !generated.is_empty() {
+            return FlatChildren::Generated(Box::new(self.dom_flat_children(id)), generated.iter());
+        }
+        self.dom_flat_children(id)
+    }
+
+    /// `id` is a pseudo-element with the content of its element.
+    fn is_wrapper(&self, id: NodeId) -> bool {
+        self.element(id)
+            .is_some_and(|e| matches!(e.name.as_str(), "::details-content" | "::picker"))
+    }
+
+    /// The child of a `<details>` or `<select>` that stays outside of its
+    /// `::details-content` or `::picker(select)`.
+    pub fn wrapped_lead(&self, id: NodeId) -> Option<NodeId> {
+        let name = if self.element(id)?.is("select") {
+            "button"
+        } else {
+            "summary"
+        };
+        let lead = self
+            .children(id)
+            .find(|&c| self.element(c).is_some_and(|e| e.is(name)))?;
+        // (A `<button>` counts only as the first child.)
+        let first = self.children(id).find(|&c| self.element(c).is_some());
+        (name == "summary" || first == Some(lead)).then_some(lead)
+    }
+
+    /// The `::scroll-marker`s in the group of scroller `owner`, in tree
+    /// order; those in an inner scroller with a group are in that one.
+    pub fn scroll_markers(&self, owner: NodeId) -> Vec<NodeId> {
+        let named = |n: NodeId, name: &str| {
+            let list = self.generated(n).iter().copied();
+            list.into_iter()
+                .find(|&g| self.element(g).is_some_and(|e| e.name == name))
+        };
+        let mut out = Vec::new();
+        let mut stack: Vec<NodeId> = self.dom_flat_children(owner).collect();
+        stack.reverse();
+        while let Some(n) = stack.pop() {
+            out.extend(named(n, "::scroll-marker"));
+            if named(n, "::scroll-marker-group").is_none() {
+                let at = stack.len();
+                stack.extend(self.dom_flat_children(n));
+                stack[at..].reverse();
+            }
+        }
+        out
+    }
+
+    /// The children of `id` as their boxes come: scroll buttons and groups
+    /// of scroll markers are beside their scroller, the markers in the
+    /// group.
+    pub fn layout_children(&self, id: NodeId) -> FlatChildren<'_> {
+        if self.generated.is_empty() {
+            return self.dom_flat_children(id);
+        }
+        let name = |n: NodeId| {
+            let e = self.element(n).filter(|e| e.name.starts_with("::scroll-"));
+            e.map(|e| e.name.as_str())
+        };
+        if name(id) == Some("::scroll-marker-group") {
+            let markers = self.scroll_markers(self.originating_element(id));
+            return FlatChildren::Listed(markers.into_iter());
+        }
+        let mut out = Vec::new();
+        for c in self.flat_children(id).filter(|&c| name(c).is_none()) {
+            let parts = self.generated(c);
+            let placed = |place: &'static str| {
+                parts.iter().copied().filter(move |&g| {
+                    let e = self.element(g);
+                    e.is_some_and(|e| match e.name.as_str() {
+                        "::scroll-marker-group" => e.attr("place") == Some(place),
+                        "::scroll-button" => place == "after",
+                        _ => false,
+                    })
+                })
+            };
+            out.extend(placed("before"));
+            out.push(c);
+            out.extend(placed("after"));
+        }
+        FlatChildren::Listed(out.into_iter())
+    }
+
+    /// Whether `a` and `b` are the same markup.
+    pub fn same_tree(&self, a: NodeId, b: NodeId) -> bool {
+        let same = match (&self.node(a).data, &self.node(b).data) {
+            (NodeData::Element(x), NodeData::Element(y)) => x.name == y.name && x.attrs == y.attrs,
+            (NodeData::Text(x), NodeData::Text(y)) => x == y,
+            (NodeData::Comment(x), NodeData::Comment(y)) => x == y,
+            _ => false,
+        };
+        let (mut x, mut y) = (self.children(a), self.children(b));
+        same && loop {
+            match (x.next(), y.next()) {
+                (None, None) => break true,
+                (Some(x), Some(y)) if self.same_tree(x, y) => {}
+                _ => break false,
+            }
+        }
+    }
+
+    /// [`Self::flat_children`] without pseudo-elements.
+    fn dom_flat_children(&self, id: NodeId) -> FlatChildren<'_> {
         if !self.shadow_roots.is_empty() {
             if let Some(&root) = self.shadow_roots.get(&id) {
                 return FlatChildren::Children(self.children(root));
@@ -2189,6 +2539,13 @@ impl Document {
     /// slot's own children → `None`; a shadow root → `None`; else the parent.
     pub fn flat_parent(&self, id: NodeId) -> Option<NodeId> {
         let parent = self.node(id).parent?;
+        if !self.generated.is_empty()
+            && !self.is_generated(id)
+            && let Some(&w) = self.generated(parent).iter().find(|&&g| self.is_wrapper(g))
+            && self.wrapped_lead(parent) != Some(id)
+        {
+            return Some(w);
+        }
         if self.shadow_roots.is_empty() {
             return Some(parent);
         }
@@ -2197,6 +2554,9 @@ impl Document {
         }
         if self.is_shadow_root(parent) {
             return self.node(parent).parent;
+        }
+        if self.is_generated(id) {
+            return Some(parent);
         }
         if self.shadow_roots.contains_key(&parent) {
             return self.assigned_slot(id);
@@ -2294,6 +2654,9 @@ pub enum FlatChildren<'a> {
     Children(Children<'a>),
     /// A filled slot's assigned nodes.
     Assigned(AssignedNodes<'a>),
+    /// The other children, then the pseudo-elements that are nodes.
+    Generated(Box<FlatChildren<'a>>, std::slice::Iter<'a, NodeId>),
+    Listed(std::vec::IntoIter<NodeId>),
 }
 
 impl Iterator for FlatChildren<'_> {
@@ -2302,6 +2665,8 @@ impl Iterator for FlatChildren<'_> {
         match self {
             FlatChildren::Children(c) => c.next(),
             FlatChildren::Assigned(a) => a.next(),
+            FlatChildren::Generated(c, g) => c.next().or_else(|| g.next().copied()),
+            FlatChildren::Listed(l) => l.next(),
         }
     }
 }

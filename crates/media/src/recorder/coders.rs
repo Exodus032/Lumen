@@ -46,6 +46,7 @@ impl VideoEncoder {
                 gop: GOP,
                 bt709,
                 profile,
+                live: false,
             })?)),
             None => {
                 let config = EncoderConfig::new(width, height, RATE as u32, bitrate)

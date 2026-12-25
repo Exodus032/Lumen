@@ -1,5 +1,5 @@
-//! Pictures: a thread that reads a track and encodes VP8 within a bitrate,
-//! and one that decodes and feeds a track.
+//! Pictures: a thread that reads a track and encodes it (VP8, H.264) within
+//! a bitrate, and one that decodes and feeds a track.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -11,7 +11,13 @@ use std::time::{Duration, Instant};
 use lumen_common::tracks::{PixelFormat, Sample, Track, TrackSource, VideoFrame, now_us};
 use vp8_encoder::{Encoder, EncoderConfig, Picture};
 
-use super::Encoded;
+#[cfg(windows)]
+use lumen_media::{
+    call::{Decoder as SystemDecoder, Format},
+    encode::{H264Config, H264Encoder},
+};
+
+use super::{Codec, Encoded};
 
 const STACK: usize = 1 << 20;
 const MAX_RATE: u32 = 30;
@@ -39,9 +45,12 @@ impl Drop for VideoSender {
 }
 
 impl VideoSender {
+    /// `layer`: one of several sizes, which the peer counts on.
     pub fn start(
         track: Arc<Track>,
+        codec: Codec,
         bitrate: u32,
+        layer: bool,
         out: impl Fn(Encoded) -> bool + Send + 'static,
     ) -> Option<VideoSender> {
         let control = Arc::new(Control {
@@ -55,19 +64,20 @@ impl VideoSender {
         thread::Builder::new()
             .name("lumen-rtc-camera".into())
             .stack_size(STACK)
-            .spawn(move || send_video(&track, &shared, &out))
+            .spawn(move || send_video(&track, codec, layer, &shared, &out))
             .ok()?;
         Some(VideoSender { control })
     }
 }
 
-/// `frame` as tight I420.
+/// `frame` as tight I420 in BT.601, the only matrix of VP8.
 fn i420(frame: &Arc<VideoFrame>) -> Arc<VideoFrame> {
     let (w, h) = (frame.width as usize, frame.height as usize);
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let mut data = Vec::with_capacity(PixelFormat::I420.size(frame.width, frame.height));
     match frame.format {
-        PixelFormat::I420 => return Arc::clone(frame),
+        PixelFormat::I420 if !frame.bt709 => return Arc::clone(frame),
+        PixelFormat::I420 => data.extend_from_slice(&frame.data),
         PixelFormat::Nv12 => {
             let (y, uv) = frame.data.split_at(w * h);
             data.extend_from_slice(y);
@@ -100,11 +110,14 @@ fn i420(frame: &Arc<VideoFrame>) -> Arc<VideoFrame> {
             plane(112, -94, -18);
         }
     }
+    if frame.bt709 && frame.format != PixelFormat::Rgba {
+        lumen_media::yuv::rematrix(&mut data, PixelFormat::I420, w, h, false);
+    }
     Arc::new(VideoFrame {
         width: frame.width,
         height: frame.height,
         format: PixelFormat::I420,
-        bt709: frame.bt709,
+        bt709: false,
         timestamp_us: frame.timestamp_us,
         data,
     })
@@ -133,9 +146,132 @@ fn fit(w: u32, h: u32, pixels: u32) -> (u32, u32) {
     (even(w), even(h))
 }
 
-fn send_video(track: &Arc<Track>, control: &Control, out: &dyn Fn(Encoded) -> bool) {
+/// Encodes one size of picture.
+enum Coder {
+    Vp8(Box<Encoder>),
+    #[cfg(windows)]
+    H264 {
+        encoder: Box<H264Encoder>,
+        size: (u32, u32),
+        nv12: Vec<u8>,
+    },
+}
+
+/// An encoded picture: its data and whether it is a key frame.
+type Coded = (Vec<u8>, bool);
+
+impl Coder {
+    fn new(codec: Codec, (w, h): (u32, u32), fps: u32, bitrate: u32) -> Option<Coder> {
+        match codec {
+            #[cfg(windows)]
+            Codec::H264(profile) => {
+                let encoder = H264Encoder::new(H264Config {
+                    width: w,
+                    height: h,
+                    rate: fps.into(),
+                    bitrate,
+                    // (Key frames come when they are asked for.)
+                    gop: 1 << 16,
+                    // (Chrome reads H.264 of calls so.)
+                    bt709: true,
+                    profile,
+                    live: true,
+                });
+                Some(Coder::H264 {
+                    encoder: Box::new(encoder.ok()?),
+                    size: (w, h),
+                    nv12: Vec::new(),
+                })
+            }
+            Codec::Vp8 => {
+                let config = EncoderConfig::new(w, h, fps, bitrate).with_keyframe_interval(None);
+                Encoder::new(config).ok().map(|e| Coder::Vp8(Box::new(e)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The size `codec` takes for `w`×`h`.
+    fn size_for(codec: Codec, (w, h): (u32, u32)) -> (u32, u32) {
+        match codec {
+            // (The system's encoder wants even sides of at least 48.)
+            Codec::H264(_) => ((w & !1).max(48), (h & !1).max(48)),
+            _ => (w, h),
+        }
+    }
+
+    fn size(&self) -> (u32, u32) {
+        match self {
+            Coder::Vp8(e) => (e.config().width, e.config().height),
+            #[cfg(windows)]
+            Coder::H264 { size, .. } => *size,
+        }
+    }
+
+    fn set_rates(&mut self, bitrate: u32, fps: u32) {
+        match self {
+            Coder::Vp8(e) => e.set_rates(bitrate, fps),
+            #[cfg(windows)]
+            Coder::H264 { encoder, .. } => encoder.set_bitrate(bitrate),
+        }
+    }
+
+    /// `None`: left out to keep the bitrate. An error: start afresh.
+    fn encode(&mut self, frame: &Arc<VideoFrame>, key: bool) -> Result<Option<Coded>, ()> {
+        match self {
+            Coder::Vp8(e) => {
+                let picture = i420(frame);
+                let (w, h) = (frame.width, frame.height);
+                let Some(p) = Picture::from_i420(&picture.data, w, h) else {
+                    return Ok(None);
+                };
+                let coded = e.encode(&p, key).map_err(|_| ())?;
+                Ok(coded.map(|c| (c.data, c.keyframe)))
+            }
+            #[cfg(windows)]
+            Coder::H264 { encoder, nv12, .. } => {
+                lumen_media::yuv::to_nv12(frame, true, nv12);
+                let mut out = Vec::new();
+                let at = frame.timestamp_us;
+                encoder.encode(nv12, at, key, &mut out).map_err(|_| ())?;
+                let key = out.iter().any(|p| p.key);
+                let data = match out.len() {
+                    0 => return Ok(None),
+                    1 => out.remove(0).data,
+                    _ => out.into_iter().flat_map(|p| p.data).collect(),
+                };
+                Ok(Some((data, key)))
+            }
+        }
+    }
+}
+
+/// Largest shared screen that is sent as it is.
+const SCREEN: u32 = 1920 * 1200;
+/// A still screen is sent again so often, to become sharp.
+const REFINE: u32 = 4;
+const REFINE_AFTER: i64 = 250_000;
+
+/// Pictures per second worth sending of a screen: it stays readable, and
+/// what is missing for that is taken from its movement.
+fn screen_rate(bitrate: u32) -> u32 {
+    match bitrate {
+        0..300_000 => 5,
+        300_000..700_000 => 10,
+        700_000..1_500_000 => 15,
+        _ => MAX_RATE,
+    }
+}
+
+fn send_video(
+    track: &Arc<Track>,
+    codec: Codec,
+    layer: bool,
+    control: &Control,
+    out: &dyn Fn(Encoded) -> bool,
+) {
     let reader = track.reader(2, None);
-    let mut encoder: Option<Encoder> = None;
+    let mut coder: Option<Coder> = None;
     let mut rates = (0, 0);
     let mut last: Option<Arc<VideoFrame>> = None;
     let mut due = 0i64;
@@ -144,6 +280,8 @@ fn send_video(track: &Arc<Track>, control: &Control, out: &dyn Fn(Encoded) -> bo
     let mut busy_ms = 0.0f64;
     let mut interval = 1_000_000.0 / f64::from(MAX_RATE);
     let mut pixels = 0;
+    // Times the last picture was sent again, and when it was sent.
+    let (mut refined, mut sent_us) = (REFINE, 0);
     while !control.stop.load(Ordering::Acquire) {
         let next = reader.next(Duration::from_millis(100));
         let fresh = match reader.latest().or(next) {
@@ -151,84 +289,109 @@ fn send_video(track: &Arc<Track>, control: &Control, out: &dyn Fn(Encoded) -> bo
             _ if reader.finished() => return,
             _ => None,
         };
+        if control.bitrate.load(Ordering::Relaxed) == 0 {
+            // This layer rests; it comes back with a key frame.
+            if fresh.is_some() {
+                last = fresh;
+            }
+            control.key.store(true, Ordering::Release);
+            continue;
+        }
+        let detailed = track.detailed();
         let key = control.key.load(Ordering::Acquire);
-        let frame = match (fresh, &last) {
-            (Some(f), _) => f,
+        let blurred = detailed && refined < REFINE && now_us() - sent_us > REFINE_AFTER;
+        let (frame, again) = match (fresh, &last) {
+            (Some(f), _) => (f, false),
             // A still picture is sent again to whoever missed it.
-            (None, Some(f)) if key => {
+            (None, Some(f)) if key || blurred => {
                 let mut again = VideoFrame::clone(f);
                 again.timestamp_us = now_us();
-                Arc::new(again)
+                (Arc::new(again), true)
             }
             _ => continue,
         };
-        let max_rate = control.rate.load(Ordering::Relaxed).clamp(1, MAX_RATE);
-        let step = 1_000_000 / i64::from(max_rate);
-        if frame.timestamp_us + step / 8 < due && due - frame.timestamp_us <= step {
+        let bitrate = control.bitrate.load(Ordering::Relaxed).max(30_000);
+        let mut max_rate = control.rate.load(Ordering::Relaxed).clamp(1, MAX_RATE);
+        let mut step = 1_000_000 / i64::from(max_rate);
+        if detailed {
+            max_rate = max_rate.min(screen_rate(bitrate));
+            // (Two thirds of a processor at most.)
+            step = (1_000_000 / i64::from(max_rate)).max((busy_ms * 1500.0) as i64);
+        }
+        if !again && frame.timestamp_us + step / 8 < due && due - frame.timestamp_us <= step {
+            // The last picture of a movement must not get lost.
+            if detailed {
+                last = Some(frame);
+                refined = 0;
+            }
             continue;
         }
-        if let Some(l) = &last {
+        if let Some(l) = last.as_ref().filter(|_| !again) {
             let gap = (frame.timestamp_us - l.timestamp_us).clamp(1_000, 1_000_000) as f64;
-            interval += (gap - interval) / 8.0;
+            interval += (gap.max(step as f64) - interval) / 8.0;
         }
         due = (due + step).max(frame.timestamp_us + step / 2);
-        let bitrate = control.bitrate.load(Ordering::Relaxed).max(30_000);
         // Sizes change with some reluctance: each change costs a key frame.
-        let ideal = pixels_for(bitrate).min(affordable);
-        if ideal > pixels && pixels_for(bitrate - bitrate / 5).min(affordable) > pixels
+        let ideal = if layer {
+            u32::MAX
+        } else if detailed {
+            SCREEN
+        } else {
+            pixels_for(bitrate).min(affordable)
+        };
+        if ideal > pixels
+            && (detailed || layer || pixels_for(bitrate - bitrate / 5).min(affordable) > pixels)
             || ideal < pixels && pixels_for(bitrate + bitrate / 10).min(affordable) < pixels
         {
             pixels = ideal;
         }
         let scale = f64::from(control.scale.load(Ordering::Relaxed)).max(1000.0) / 1000.0;
         let wanted = |v: u32| ((f64::from(v) / scale) as u32).max(1);
-        let (w, h) = fit(wanted(frame.width), wanted(frame.height), pixels.max(1));
+        let size = fit(wanted(frame.width), wanted(frame.height), pixels.max(1));
+        let (w, h) = Coder::size_for(codec, size);
         last = Some(Arc::clone(&frame));
+        refined = if again { refined + 1 } else { 0 };
+        sent_us = now_us();
         let started = Instant::now();
         let picture = if (w, h) == (frame.width, frame.height) {
-            i420(&frame)
+            Arc::clone(&frame)
         } else {
-            i420(&Arc::new(frame.crop_and_scale(w, h)))
+            Arc::new(frame.crop_and_scale(w, h))
         };
         let fps = ((1_000_000.0 / interval).round() as u32).clamp(1, max_rate);
-        let same = encoder
-            .as_ref()
-            .is_some_and(|e| (e.config().width, e.config().height) == (w, h));
-        if !same {
-            let config = EncoderConfig::new(w, h, fps, bitrate).with_keyframe_interval(None);
-            encoder = Encoder::new(config).ok();
+        if coder.as_ref().is_none_or(|c| c.size() != (w, h)) {
+            coder = Coder::new(codec, (w, h), fps, bitrate);
             rates = (bitrate, fps);
         }
-        let Some(e) = &mut encoder else { return };
+        let Some(c) = &mut coder else { return };
         if rates.0.abs_diff(bitrate) > rates.0 / 20 || rates.1.abs_diff(fps) > 2 {
             rates = (bitrate, fps);
-            e.set_rates(bitrate, fps);
+            c.set_rates(bitrate, fps);
         }
         let key = control.key.swap(false, Ordering::AcqRel);
-        let Some(p) = Picture::from_i420(&picture.data, w, h) else {
-            continue;
-        };
-        let Ok(encoded) = e.encode(&p, key) else {
-            encoder = None;
+        let Ok(coded) = c.encode(&picture, key) else {
+            coder = None;
             continue;
         };
         let took = started.elapsed().as_secs_f64() * 1000.0;
         busy_ms += (took - busy_ms) / 16.0;
-        if busy_ms > 0.7 * interval / 1000.0 && w * h > 320 * 180 {
-            affordable = w * h / 2;
-            busy_ms /= 2.0;
-        } else if busy_ms < 0.15 * interval / 1000.0 && affordable != u32::MAX {
-            affordable = affordable.saturating_mul(2);
+        if !detailed {
+            if busy_ms > 0.7 * interval / 1000.0 && w * h > 320 * 180 {
+                affordable = w * h / 2;
+                busy_ms /= 2.0;
+            } else if busy_ms < 0.15 * interval / 1000.0 && affordable != u32::MAX {
+                affordable = affordable.saturating_mul(2);
+            }
         }
-        let Some(encoded) = encoded else {
+        let Some((data, made_key)) = coded else {
             if key {
                 control.key.store(true, Ordering::Release);
             }
             continue;
         };
         let sent = out(Encoded {
-            key: encoded.keyframe,
-            data: encoded.data,
+            key: made_key,
+            data,
             timestamp: (frame.timestamp_us * 9 / 100) as u32,
             level: None,
             size: (w, h),
@@ -249,9 +412,18 @@ pub(crate) struct VideoStats {
     pub height: AtomicU32,
 }
 
+/// A frame as it came.
+pub(crate) struct CodedFrame {
+    pub codec: Codec,
+    pub key: bool,
+    /// The matrix, if the sender said one; else what the codec means.
+    pub bt709: Option<bool>,
+    pub data: Vec<u8>,
+}
+
 /// Ends its thread when dropped.
 pub(crate) struct VideoReceiver {
-    tx: SyncSender<Vec<u8>>,
+    tx: SyncSender<CodedFrame>,
     pub stats: Arc<VideoStats>,
 }
 
@@ -273,7 +445,7 @@ impl VideoReceiver {
     }
 
     /// `false`: the decoder cannot keep up; go on with a key frame.
-    pub fn push(&self, frame: Vec<u8>) -> bool {
+    pub fn push(&self, frame: CodedFrame) -> bool {
         !matches!(self.tx.try_send(frame), Err(TrySendError::Full(_)))
     }
 }
@@ -281,57 +453,105 @@ impl VideoReceiver {
 /// Pictures held back at most.
 const MAX_HELD: usize = 300;
 
-fn show(source: &TrackSource, rx: &Receiver<Vec<u8>>, stats: &VideoStats, lost: &dyn Fn()) {
-    let mut decoder = vp8_decoder::Decoder::new();
+/// The decoder of what comes now; the peer may change the codec.
+enum Decoding {
+    Vp8(Box<vp8_decoder::Decoder>),
+    #[cfg(windows)]
+    System(Codec, Box<SystemDecoder>),
+}
+
+impl Decoding {
+    fn takes(&self, codec: Codec) -> bool {
+        match self {
+            Decoding::Vp8(_) => codec == Codec::Vp8,
+            #[cfg(windows)]
+            Decoding::System(own, _) => *own == codec,
+        }
+    }
+
+    fn new(codec: Codec) -> Decoding {
+        match codec {
+            #[cfg(windows)]
+            Codec::H264(_) => Decoding::System(codec, Box::new(SystemDecoder::new(Format::H264))),
+            #[cfg(windows)]
+            Codec::Vp9 => Decoding::System(codec, Box::new(SystemDecoder::new(Format::Vp9))),
+            _ => Decoding::Vp8(Box::new(vp8_decoder::Decoder::new())),
+        }
+    }
+
+    /// `false`: only a key frame helps now.
+    fn decode(&mut self, data: &[u8], show: &mut dyn FnMut(VideoFrame)) -> bool {
+        match self {
+            Decoding::Vp8(decoder) => match decoder.decode(data) {
+                Ok(Some(p)) => {
+                    let (width, height) = (p.width, p.height);
+                    let mut out = Vec::with_capacity(PixelFormat::I420.size(width, height));
+                    p.write_i420(&mut out);
+                    show(VideoFrame {
+                        width,
+                        height,
+                        format: PixelFormat::I420,
+                        bt709: false,
+                        timestamp_us: now_us(),
+                        data: out,
+                    });
+                    true
+                }
+                Ok(None) => true,
+                Err(_) => {
+                    decoder.reset();
+                    false
+                }
+            },
+            #[cfg(windows)]
+            Decoding::System(_, decoder) => decoder.decode(data, show).is_ok(),
+        }
+    }
+}
+
+fn show(source: &TrackSource, rx: &Receiver<CodedFrame>, stats: &VideoStats, lost: &dyn Fn()) {
+    let mut decoder: Option<Decoding> = None;
     // Encoded pictures with their arrival, while they are held back.
-    let mut held: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+    let mut held: VecDeque<(Instant, CodedFrame)> = VecDeque::new();
     loop {
         let due = held.front().map(|(at, _)| *at + source.hold());
         let now = Instant::now();
-        let data = match due {
+        let frame = match due {
             Some(due) if due <= now || held.len() >= MAX_HELD => {
                 held.pop_front().expect("a picture").1
             }
             // (The hold may change meanwhile.)
             Some(due) => {
                 match rx.recv_timeout((due - now).min(Duration::from_millis(50))) {
-                    Ok(data) => held.push_back((Instant::now(), data)),
+                    Ok(frame) => held.push_back((Instant::now(), frame)),
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
                 continue;
             }
             None => {
-                let Ok(data) = rx.recv() else { return };
-                held.push_back((Instant::now(), data));
+                let Ok(frame) = rx.recv() else { return };
+                held.push_back((Instant::now(), frame));
                 continue;
             }
         };
-        match decoder.decode(&data) {
-            Ok(Some(p)) => {
-                let (width, height) = (p.width, p.height);
-                let mut out = Vec::with_capacity(PixelFormat::I420.size(width, height));
-                p.write_i420(&mut out);
-                stats.decoded.fetch_add(1, Ordering::Relaxed);
-                stats.width.store(width, Ordering::Relaxed);
-                stats.height.store(height, Ordering::Relaxed);
-                if data.first().is_some_and(|b| b & 1 == 0) {
-                    stats.keys.fetch_add(1, Ordering::Relaxed);
-                }
-                source.push_video(Arc::new(VideoFrame {
-                    width,
-                    height,
-                    format: PixelFormat::I420,
-                    bt709: false,
-                    timestamp_us: now_us(),
-                    data: out,
-                }));
+        if !decoder.as_ref().is_some_and(|d| d.takes(frame.codec)) {
+            decoder = Some(Decoding::new(frame.codec));
+        }
+        let decoder = decoder.as_mut().expect("just made");
+        let mut key = frame.key;
+        let fine = decoder.decode(&frame.data, &mut |mut picture| {
+            picture.bt709 = frame.bt709.unwrap_or(picture.bt709);
+            stats.decoded.fetch_add(1, Ordering::Relaxed);
+            stats.width.store(picture.width, Ordering::Relaxed);
+            stats.height.store(picture.height, Ordering::Relaxed);
+            if std::mem::take(&mut key) {
+                stats.keys.fetch_add(1, Ordering::Relaxed);
             }
-            Ok(None) => {}
-            Err(_) => {
-                decoder.reset();
-                lost();
-            }
+            source.push_video(Arc::new(picture));
+        });
+        if !fine {
+            lost();
         }
     }
 }

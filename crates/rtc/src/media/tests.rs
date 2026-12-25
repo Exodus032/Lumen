@@ -44,7 +44,7 @@ fn config(
             ..ExtensionIds::default()
         },
         cname: "c".into(),
-        send,
+        send: send.into_iter().collect(),
         receive,
     }
 }
@@ -53,6 +53,7 @@ fn sender(rtx: bool) -> SendConfig {
     SendConfig {
         ssrc: SSRC,
         rtx: rtx.then_some((RTX, 97)),
+        rid: None,
         payload: 96,
         codec: Codec::Vp8,
         track: None,
@@ -245,8 +246,8 @@ fn an_outage_is_repaired_with_a_requested_key_frame() {
         link.run(Duration::from_millis(33));
     }
     link.a.media.streams[0]
-        .sender
-        .as_mut()
+        .senders
+        .first_mut()
         .unwrap()
         .history
         .clear();
@@ -254,8 +255,8 @@ fn an_outage_is_repaired_with_a_requested_key_frame() {
     camera.shoot(&mut link, false);
     link.run(Duration::from_millis(1500));
     let asked = link.a.media.streams[0]
-        .sender
-        .as_ref()
+        .senders
+        .first()
         .unwrap()
         .picture_losses;
     assert!(asked > 0);
@@ -354,6 +355,7 @@ fn sound_is_decoded_and_paced() {
             timestamp: u32::from(n) * 960,
             ssrc: 5,
             mid: "0",
+            rid: None,
             audio_level: None,
         };
         let ids = ExtensionIds {

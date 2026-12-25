@@ -961,6 +961,7 @@ fn ratio_only_svg_images_fill_the_available_width() {
         el(&doc, "icon"),
         Arc::new(DecodedImage {
             natural_size: false,
+            inner: None,
             ..DecodedImage::raster(300, 150, vec![0; 300 * 150 * 4])
         }),
     );

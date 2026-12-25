@@ -16,6 +16,7 @@ pub(crate) struct ExtensionIds {
     pub transport_seq: u8,
     pub rid: u8,
     pub repaired_rid: u8,
+    pub color_space: u8,
 }
 
 pub(crate) const MID: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
@@ -23,6 +24,7 @@ pub(crate) const ABS_SEND_TIME: &str = "http://www.webrtc.org/experiments/rtp-hd
 pub(crate) const AUDIO_LEVEL: &str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level";
 pub(crate) const TRANSPORT_SEQ: &str =
     "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
+pub(crate) const COLOR_SPACE: &str = "http://www.webrtc.org/experiments/rtp-hdrext/color-space";
 pub(crate) const RID: &str = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id";
 pub(crate) const REPAIRED_RID: &str = "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id";
 
@@ -36,6 +38,7 @@ impl ExtensionIds {
             transport_seq: id(TRANSPORT_SEQ),
             rid: id(RID),
             repaired_rid: id(REPAIRED_RID),
+            color_space: id(COLOR_SPACE),
         }
     }
 }
@@ -55,6 +58,8 @@ pub(crate) struct Packet {
     pub audio_level: Option<(bool, u8)>,
     /// Number among all packets of the connection.
     pub transport_seq: Option<u16>,
+    /// The matrix of the picture this ends: BT.709 or BT.601.
+    pub bt709: Option<bool>,
     pub payload: Vec<u8>,
 }
 
@@ -78,6 +83,7 @@ impl Packet {
             send_time: None,
             audio_level: None,
             transport_seq: None,
+            bt709: None,
             payload: Vec::new(),
         };
         if first & 0x10 != 0 {
@@ -107,6 +113,13 @@ impl Packet {
                     out.transport_seq = Reader::new(value).u16();
                 } else if id == ids.audio_level {
                     out.audio_level = value.first().map(|v| (v & 128 != 0, v & 127));
+                } else if id == ids.color_space {
+                    // Primaries, transfer, matrix (ITU-T H.273), range.
+                    out.bt709 = match value.get(2) {
+                        Some(1) => Some(true),
+                        Some(5 | 6) => Some(false),
+                        _ => None,
+                    };
                 }
             }
         }
@@ -128,6 +141,8 @@ pub(crate) struct Header<'a> {
     pub timestamp: u32,
     pub ssrc: u32,
     pub mid: &'a str,
+    /// The layer, and whether this is a repair of it.
+    pub rid: Option<(&'a str, bool)>,
     pub audio_level: Option<(bool, u8)>,
 }
 
@@ -140,7 +155,7 @@ impl Header<'_> {
         put16(&mut out, self.seq);
         put32(&mut out, self.timestamp);
         put32(&mut out, self.ssrc);
-        let mut ext = Vec::with_capacity(28);
+        let mut ext = Vec::with_capacity(48);
         let mut push = |id: u8, value: &[u8]| {
             if (1..15).contains(&id) && (1..=16).contains(&value.len()) {
                 ext.push(id << 4 | (value.len() - 1) as u8);
@@ -151,6 +166,11 @@ impl Header<'_> {
         push(ids.abs_send_time, &[0; 3]);
         push(ids.transport_seq, &[0; 2]);
         push(ids.mid, self.mid.as_bytes());
+        match self.rid {
+            Some((rid, false)) => push(ids.rid, rid.as_bytes()),
+            Some((rid, true)) => push(ids.repaired_rid, rid.as_bytes()),
+            None => {}
+        }
         if let Some((voice, level)) = self.audio_level {
             push(ids.audio_level, &[u8::from(voice) << 7 | level]);
         }
@@ -540,9 +560,275 @@ pub(crate) fn packetize_vp8(frame: &[u8], picture: u16) -> Vec<Vec<u8>> {
         .collect()
 }
 
+// ------------------------------------------------------------------- H.264
+
+/// Whether an H.264 payload can be the first of a frame: anything but the
+/// rest of a split unit (RFC 6184 §5.8).
+pub(crate) fn starts_h264(payload: &[u8]) -> bool {
+    match payload {
+        [a, b, ..] if a & 31 == 28 => b & 0x80 != 0,
+        _ => !payload.is_empty(),
+    }
+}
+
+/// The payloads of one encoded frame (Annex B), in packetization mode 1.
+pub(crate) fn packetize_h264(frame: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    // Small units that may share a packet.
+    let mut few: Vec<&[u8]> = Vec::new();
+    let mut size = 1;
+    let flush = |few: &mut Vec<&[u8]>, out: &mut Vec<Vec<u8>>| {
+        match &few[..] {
+            [] => {}
+            [one] => out.push(one.to_vec()),
+            all => {
+                let importance = all.iter().map(|n| n[0] & 0x60).max().unwrap_or(0);
+                let mut p = vec![importance | 24];
+                for nal in all {
+                    put16(&mut p, nal.len() as u16);
+                    p.extend_from_slice(nal);
+                }
+                out.push(p);
+            }
+        }
+        few.clear();
+    };
+    for nal in lumen_media::call::nals(frame) {
+        // (Delimiters say nothing here.)
+        if nal[0] & 31 == 9 {
+            continue;
+        }
+        if !few.is_empty() && size + 2 + nal.len() > PAYLOAD {
+            flush(&mut few, &mut out);
+            size = 1;
+        }
+        if nal.len() <= PAYLOAD {
+            few.push(nal);
+            size += 2 + nal.len();
+            continue;
+        }
+        let (head, rest) = (nal[0], &nal[1..]);
+        let part = rest.len().div_ceil(rest.len().div_ceil(PAYLOAD));
+        let count = rest.len().div_ceil(part);
+        for (i, piece) in rest.chunks(part).enumerate() {
+            let mut p = Vec::with_capacity(piece.len() + 2);
+            p.push(head & 0xe0 | 28);
+            let (start, end) = (i == 0, i + 1 == count);
+            p.push(head & 31 | u8::from(start) << 7 | u8::from(end) << 6);
+            p.extend_from_slice(piece);
+            out.push(p);
+        }
+    }
+    flush(&mut few, &mut out);
+    out
+}
+
+/// The frame in `payloads`: units behind their lengths, and whether a decoder
+/// can start with it.
+pub(crate) fn join_h264(payloads: &[Vec<u8>]) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(payloads.iter().map(|p| p.len() + 4).sum());
+    let mut key = false;
+    let mut unit = |out: &mut Vec<u8>, nal: &[u8]| {
+        if let Some(b) = nal.first() {
+            key |= matches!(b & 31, 5 | 7);
+            out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            out.extend_from_slice(nal);
+        }
+    };
+    // Where the split unit began.
+    let mut open: Option<Vec<u8>> = None;
+    for p in payloads {
+        match p.first().map(|b| b & 31) {
+            Some(1..=23) => unit(&mut out, p),
+            Some(24) => {
+                let mut rest = &p[1..];
+                while let Some((len, more)) = rest.split_first_chunk::<2>() {
+                    let len = usize::from(u16::from_be_bytes(*len));
+                    let Some(nal) = more.get(..len) else { break };
+                    unit(&mut out, nal);
+                    rest = &more[len..];
+                }
+            }
+            Some(28) if p.len() > 2 => {
+                if p[1] & 0x80 != 0 {
+                    open = Some(vec![p[0] & 0xe0 | p[1] & 31]);
+                }
+                if let Some(nal) = &mut open {
+                    nal.extend_from_slice(&p[2..]);
+                }
+                if p[1] & 0x40 != 0
+                    && let Some(nal) = open.take()
+                {
+                    unit(&mut out, &nal);
+                }
+            }
+            _ => {}
+        }
+    }
+    (out, key)
+}
+
+// --------------------------------------------------------------------- VP9
+
+/// The descriptor in front of a VP9 payload (RFC 9628 §4.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Vp9Descriptor {
+    /// It begins and ends a frame of its spatial layer.
+    pub begins: bool,
+    pub ends: bool,
+    /// Its frame refers to earlier pictures.
+    pub delta: bool,
+    pub spatial: u8,
+}
+
+impl Vp9Descriptor {
+    /// The first packet of a picture.
+    pub fn start(&self) -> bool {
+        self.begins && self.spatial == 0
+    }
+}
+
+pub(crate) fn parse_vp9(payload: &[u8]) -> Option<(Vp9Descriptor, &[u8])> {
+    let mut r = Reader::new(payload);
+    let first = r.u8()?;
+    let has = |bit: u8| first & bit != 0;
+    let mut out = Vp9Descriptor {
+        begins: has(0x08),
+        ends: has(0x04),
+        delta: has(0x40),
+        spatial: 0,
+    };
+    let flexible = has(0x10);
+    if has(0x80) && r.u8()? & 0x80 != 0 {
+        r.u8()?;
+    }
+    if has(0x20) {
+        out.spatial = r.u8()? >> 1 & 7;
+        if !flexible {
+            r.u8()?;
+        }
+    }
+    if flexible && has(0x40) {
+        for _ in 0..3 {
+            if r.u8()? & 1 == 0 {
+                break;
+            }
+        }
+    }
+    if has(0x02) {
+        let shape = r.u8()?;
+        if shape & 0x10 != 0 {
+            for _ in 0..4 * (usize::from(shape >> 5) + 1) {
+                r.u8()?;
+            }
+        }
+        if shape & 0x08 != 0 {
+            for _ in 0..r.u8()? {
+                for _ in 0..r.u8()? >> 2 & 3 {
+                    r.u8()?;
+                }
+            }
+        }
+    }
+    let data = r.rest();
+    (!data.is_empty()).then_some((out, data))
+}
+
+/// The picture in `payloads`: the frames of its spatial layers as one
+/// superframe (VP9 bitstream, annex B), and whether it is a key frame.
+pub(crate) fn join_vp9(payloads: &[Vec<u8>]) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(payloads.iter().map(Vec::len).sum::<usize>() + 36);
+    let mut sizes: Vec<u32> = Vec::new();
+    let (mut key, mut from) = (false, 0);
+    for (i, p) in payloads.iter().enumerate() {
+        let Some((d, data)) = parse_vp9(p) else {
+            continue;
+        };
+        if i == 0 {
+            key = !d.delta;
+        }
+        out.extend_from_slice(data);
+        if d.ends {
+            sizes.push((out.len() - from) as u32);
+            from = out.len();
+        }
+    }
+    if (2..=8).contains(&sizes.len()) && from == out.len() {
+        let marker = 0b1101_1000 | (sizes.len() - 1) as u8;
+        out.push(marker);
+        for size in sizes {
+            out.extend_from_slice(&size.to_le_bytes());
+        }
+        out.push(marker);
+    }
+    (out, key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn h264_frames_split_and_join() {
+        let unit = |kind: u8, len: usize| {
+            let mut nal = vec![kind];
+            nal.extend((1..len).map(|i| (i % 255) as u8 + 1));
+            nal
+        };
+        let units = [
+            unit(0x67, 20),
+            unit(0x68, 5),
+            unit(0x65, 5000),
+            unit(0x41, 900),
+        ];
+        let mut frame = Vec::new();
+        for (i, nal) in units.iter().enumerate() {
+            frame.extend_from_slice(if i == 0 { &[0, 0, 0, 1] } else { &[0, 0, 1] });
+            frame.extend_from_slice(nal);
+        }
+        let packets = packetize_h264(&frame);
+        assert!(packets.iter().all(|p| p.len() <= PAYLOAD + 2));
+        assert_eq!(packets[0][0], 0x60 | 24, "the parameter sets share one");
+        assert_eq!(packets.len(), 1 + 5 + 1);
+        let starts: Vec<bool> = packets.iter().map(|p| starts_h264(p)).collect();
+        assert_eq!(starts, [true, true, false, false, false, false, true]);
+        let (joined, key) = join_h264(&packets);
+        let mut wanted = Vec::new();
+        for nal in &units {
+            wanted.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            wanted.extend_from_slice(nal);
+        }
+        assert!(key && joined == wanted);
+        assert!(!join_h264(&packets[6..]).1);
+        assert!(join_h264(&packets[2..5]).0.is_empty(), "no start, no unit");
+    }
+
+    #[test]
+    fn vp9_descriptors_and_layers() {
+        // Picture id, layers (spatial 1), flexible with two references.
+        let p = [0b1111_1000, 0x81, 2, 0b0000_0010, 0b11, 0b10, 7, 8];
+        let (d, data) = parse_vp9(&p).unwrap();
+        assert_eq!(
+            (d.begins, d.ends, d.delta, d.spatial),
+            (true, false, true, 1)
+        );
+        assert_eq!((data, d.start()), (&[7, 8][..], false));
+        // Not flexible, with a structure: two sizes, one group entry.
+        let mut p = vec![0b0010_1110, 0, 9, 0b0011_1000];
+        p.extend([1, 0, 1, 0, 2, 0, 2, 0]);
+        p.extend([1, 0b0000_0100, 5, 42]);
+        let (d, data) = parse_vp9(&p).unwrap();
+        assert_eq!((d.start(), d.ends, data), (true, true, &[42][..]));
+        let layer = |spatial: u8, byte| vec![0b0010_1100, spatial << 1, 0, byte, byte];
+        let (picture, key) = join_vp9(&[layer(0, 1), layer(1, 2)]);
+        let marker = 0b1101_1001;
+        assert_eq!(
+            picture,
+            [1, 1, 2, 2, marker, 2, 0, 0, 0, 2, 0, 0, 0, marker]
+        );
+        assert!(key);
+        assert_eq!(join_vp9(&[layer(0, 1)]).0, [1, 1]);
+    }
 
     fn random(seed: &mut u32) -> u8 {
         *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -565,6 +851,7 @@ mod tests {
             timestamp: 7,
             ssrc: 99,
             mid: "video1",
+            rid: None,
             audio_level: Some((true, 30)),
         };
         let mut raw = h.packet(&ids, &[b"abc", b"def"]);
@@ -582,6 +869,7 @@ mod tests {
                 send_time: Some(0x01_02_03),
                 audio_level: Some((true, 30)),
                 transport_seq: Some(0x04_05),
+                bt709: None,
                 payload: b"abcdef".to_vec(),
             }
         );
@@ -674,6 +962,23 @@ mod tests {
     }
 
     #[test]
+    fn a_packet_tells_the_matrix_of_its_picture() {
+        let ids = ExtensionIds {
+            color_space: 8,
+            ..ExtensionIds::default()
+        };
+        for (matrix, bt709) in [(1, Some(true)), (6, Some(false)), (2, None)] {
+            let raw = [
+                &[0x90, 96, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0xbe, 0xde, 0, 2][..],
+                &[0x83, 1, 1, matrix, 0x10, 0, 0, 0, 7],
+            ]
+            .concat();
+            let p = Packet::parse(&raw, &ids).unwrap();
+            assert_eq!((p.bt709, &p.payload[..]), (bt709, &[7][..]));
+        }
+    }
+
+    #[test]
     fn random_bytes_never_panic() {
         let mut seed = 1;
         let ids = ExtensionIds {
@@ -685,6 +990,9 @@ mod tests {
         for n in 0..30_000usize {
             let mut b: Vec<u8> = (0..n % 90).map(|_| random(&mut seed)).collect();
             let _ = parse_vp8(&b);
+            let _ = parse_vp9(&b);
+            let _ = (starts_h264(&b), join_h264(&[b.clone(), b.clone()]));
+            let _ = join_vp9(&[b.clone(), b.clone()]);
             if let [first, second, high, ..] = &mut b[..] {
                 *first = *first & 0x3f | 0x80;
                 if n % 2 == 0 {

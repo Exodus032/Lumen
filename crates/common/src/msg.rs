@@ -39,6 +39,84 @@ use crate::{Error, Origin, Url};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TabId(pub u64);
 
+impl TabId {
+    /// The next one: tabs come from the shell and from pages that open
+    /// windows.
+    pub fn fresh() -> TabId {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        TabId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// A window a page opened. Its engine runs already: script has its document
+/// before the shell has a tab for it. What the engine tells meanwhile waits
+/// for [`OpenedWindow::attach`]; if the shell drops this, the window closes.
+#[derive(Clone)]
+pub struct OpenedWindow {
+    pub tab: TabId,
+    engine: std::sync::mpsc::Sender<EngineCommand>,
+    events: Arc<LateSink>,
+}
+
+#[derive(Default)]
+struct LateSink(std::sync::Mutex<LateEvents>);
+
+#[derive(Default)]
+struct LateEvents {
+    waiting: Vec<EngineEvent>,
+    sink: Option<Arc<dyn EventSink>>,
+}
+
+impl EventSink for LateSink {
+    fn send(&self, tab: TabId, event: EngineEvent) {
+        let mut events = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match &events.sink {
+            Some(sink) => sink.send(tab, event),
+            None => events.waiting.push(event),
+        }
+    }
+}
+
+impl OpenedWindow {
+    /// The window of the tab `tab`, whose engine listens to `engine` and
+    /// sends its events to the sink returned.
+    pub fn new(
+        tab: TabId,
+        engine: std::sync::mpsc::Sender<EngineCommand>,
+    ) -> (OpenedWindow, Arc<dyn EventSink>) {
+        let events = Arc::new(LateSink::default());
+        let window = OpenedWindow {
+            tab,
+            engine,
+            events: Arc::clone(&events),
+        };
+        (window, events)
+    }
+
+    /// Hand `sink` the engine's events, first those that waited, and get its
+    /// command channel.
+    pub fn attach(&self, sink: Arc<dyn EventSink>) -> std::sync::mpsc::Sender<EngineCommand> {
+        let mut events = self.events.0.lock().unwrap_or_else(|e| e.into_inner());
+        for event in std::mem::take(&mut events.waiting) {
+            sink.send(self.tab, event);
+        }
+        events.sink = Some(sink);
+        self.engine.clone()
+    }
+}
+
+impl std::fmt::Debug for OpenedWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("OpenedWindow").field(&self.tab).finish()
+    }
+}
+
+impl PartialEq for OpenedWindow {
+    fn eq(&self, other: &OpenedWindow) -> bool {
+        self.tab == other.tab
+    }
+}
+
 /// How to load in [`EngineCommand::Navigate`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LoadKind {
@@ -210,6 +288,10 @@ impl NavList {
 pub struct FramePoint {
     pub url: Url,
     pub entry: SessionEntry,
+    /// Whose document an `about:` URL gives again.
+    pub initiator: Initiator,
+    /// The markup of `about:srcdoc` then.
+    pub srcdoc: Option<Arc<str>>,
 }
 
 impl Default for SessionEntry {
@@ -526,15 +608,17 @@ pub struct ValidationMessage {
 /// Shell → engine.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCommand {
+    /// Fetch the icon of the last [`SiteIconEvent::Wanted`].
+    FetchIcon,
     /// The page holds the pointer from now on (`true`), or no more or not:
     /// the user pressed Escape, went elsewhere, or it cannot be had.
     PointerLock(bool),
     /// The session-history entry the next `Navigate` commits to (sent right
     /// before it; without one, the document is alone in its history).
     SetSessionEntry(SessionEntry),
-    /// Between engines of one tab: the frame's next `Navigate` makes an
-    /// entry in the tab's history.
-    PushEntry,
+    /// Between engines of one tab: the frame's next `Navigate` makes no entry
+    /// in the tab's history (`location.replace()`).
+    ReplaceEntry,
     /// From a frame's engine to the tab's own: the browsing context `frame`
     /// went on, to be found again by going back.
     FramePushed {
@@ -542,6 +626,8 @@ pub enum EngineCommand {
         from: Box<FramePoint>,
         to: Box<FramePoint>,
     },
+    /// The frame shows this again.
+    Revisit(Box<FramePoint>),
     /// Load `url`, replacing the current document. Same-document
     /// navigations (see [`LoadKind`]) must not refetch: commit + `ScrollTo`.
     /// `post`: send a POST with this body (form submission, or a
@@ -575,6 +661,9 @@ pub enum EngineCommand {
     /// refetched from the HTTP cache); script timers are throttled to 1 Hz
     /// and animation frames stop.
     SetVisible(bool),
+    /// A hidden tab: send one frame, for a small picture of it. The page
+    /// does not hear of it.
+    Glance,
     /// The shell's current scroll offset (document px at the viewport's
     /// top-left), sent when it changes, at most once per shell frame.
     ScrollPosition(Point),
@@ -666,22 +755,10 @@ pub enum EngineCommand {
     Eval {
         source: String,
     },
-    /// The tab was opened by `window.open` from a document of origin
-    /// `opener` (`None`: the opener is gone): `window.opener` exists. Kept
-    /// across this tab's navigations.
-    SetOpener(Option<String>),
-    /// A `postMessage` from another window: the opener (`from: None`) or
-    /// this document's popup `from: Some(handle)`; `origin` is the sender's.
-    /// Delivered only to a document of the origin `target` (`"*"`: any).
-    WindowMessage {
-        message: crate::script::PostedMessage,
-        origin: String,
-        from: Option<u32>,
-        target: String,
-    },
-    /// `top.postMessage` from a frame that is not a child of this document,
-    /// or an answer to one: like [`EngineCommand::WindowMessage`], from the
-    /// browsing context `from` of this tab ([`crate::script::ScriptHost::post_to_frame`]).
+    /// `postMessage` from the browsing context `from`
+    /// ([`crate::script::ScriptHost::context`]) of another thread; `origin`
+    /// is the sender's. Delivered only to a document of the origin `target`
+    /// (`"*"`: any).
     ContextMessage {
         message: crate::script::PostedMessage,
         origin: String,
@@ -691,8 +768,9 @@ pub enum EngineCommand {
     /// The tab was opened from a sandboxed frame: every document it shows
     /// has the frame's restrictions.
     SetSandbox(Sandbox),
-    /// This document's popup `handle` was closed.
-    PopupClosed(u32),
+    /// Script of another thread closes this window (`popup.close()`): ask
+    /// the page, then answer with [`EngineEvent::CloseWindow`].
+    CloseWindow,
     /// Print the document with these settings (Ctrl+P, the menu), or the
     /// answer to [`EngineEvent::PrintRequest`]. The engine fires
     /// `beforeprint`, lays the document out for paper and answers with one
@@ -760,6 +838,9 @@ pub struct PrintJob {
     /// Each page's document slice `top..bottom` (layout px), in order;
     /// empty: nothing to print.
     pub pages: Vec<(f32, f32)>,
+    /// Per page the slice drawn above its own: the header rows of a table
+    /// that goes on there (missing: none).
+    pub heads: Vec<Option<(f32, f32)>>,
     /// The document title (else its URL): the print job's name.
     pub title: String,
 }
@@ -863,10 +944,40 @@ pub enum Disposition {
     NewForegroundTab,
 }
 
-/// A name for a window script opens, unique in the process.
-pub fn next_popup_handle() -> u32 {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+/// A site's icon: premultiplied RGBA8, at most 32 px on each side.
+#[derive(Clone, PartialEq)]
+pub struct SiteIcon {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl SiteIcon {
+    /// `None`: the pixels are not `width` × `height`.
+    pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Option<SiteIcon> {
+        (width > 0 && height > 0 && pixels.len() as u64 == u64::from(width) * u64::from(height) * 4)
+            .then_some(SiteIcon {
+                width,
+                height,
+                pixels,
+            })
+    }
+}
+
+impl std::fmt::Debug for SiteIcon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SiteIcon({}x{})", self.width, self.height)
+    }
+}
+
+/// How the shell learns a document's icon.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SiteIconEvent {
+    /// It is the one at this address: [`EngineCommand::FetchIcon`] has it
+    /// fetched, if the shell does not know it.
+    Wanted(Url),
+    /// The document's icon; `None`: it has none that works.
+    Found(Option<SiteIcon>),
 }
 
 /// Engine → shell. For one navigation the order is:
@@ -905,6 +1016,8 @@ pub enum EngineEvent {
     /// The document's title changed (`<title>` parsed, `document.title`
     /// set). `""`: the title went away (removed by script); show the URL.
     TitleChanged(String),
+    /// The icon of a loaded top-level document, again whenever it changes.
+    SiteIcon(SiteIconEvent),
     FrameReady(Frame),
     LoadFinished,
     LoadFailed {
@@ -955,38 +1068,24 @@ pub enum EngineEvent {
     /// Follows `NavigationCommitted` when the new document's origin is not
     /// its URL's: a sandboxed tab, or `about:blank` with its creator's.
     DocumentOrigin(Origin),
-    /// `window.open(url, …)` with an opener (user gesture): the shell opens
-    /// `url` in a new foreground tab whose `window.opener` is this document;
-    /// `handle` ([`next_popup_handle`]) names that window in later window
-    /// events, `name` is its `window.name`. Also a link or form (`post`)
-    /// whose target names no window yet.
+    /// `window.open(url, …)` with an opener (user gesture), or a link or form
+    /// (`post`) whose target names no window yet: the shell shows `window` in
+    /// a new foreground tab with the restrictions `sandbox` and navigates it
+    /// to `url` (`None`: its empty document stays).
     OpenPopup {
-        url: Url,
-        handle: u32,
-        name: String,
+        window: OpenedWindow,
+        url: Option<Url>,
         post: Option<Arc<PostData>>,
         initiator: Initiator,
+        sandbox: Sandbox,
     },
-    /// `postMessage` to another window: this document's opener (`to:
-    /// None`) or its popup `to: Some(handle)`; delivered only when `target`
-    /// (`*`, `/` for this document's origin, or an origin) matches the
-    /// receiver's origin.
-    WindowMessage {
-        to: Option<u32>,
-        message: crate::script::PostedMessage,
-        target: String,
-    },
-    /// `popup.close()` (`Some(handle)`) or `window.close()` (`None`; only
-    /// a script-opened tab closes).
-    CloseWindow(Option<u32>),
-    /// `popup.location = url`, or a link or form whose target is the name of
-    /// a popup of this document.
-    NavigatePopup {
-        handle: u32,
-        url: Url,
-        post: Option<Arc<PostData>>,
-        initiator: Initiator,
-    },
+    /// Script closed this window and its page agreed.
+    CloseWindow,
+    /// Script brings this window to the front (`popup.focus()`).
+    FocusWindow,
+    /// This window and those it was connected with know nothing of each other
+    /// any more (`Cross-Origin-Opener-Policy`).
+    WindowsCut,
     /// Scroll so that this document point is at the top of the viewport
     /// (fragment navigation, `window.scrollTo`, `scrollIntoView`).
     ScrollTo(Point),
@@ -1064,6 +1163,8 @@ pub enum EngineEvent {
     /// [`PermissionStore`](crate::permissions::PermissionStore) (the page
     /// hears the outcome from the store, not through a command).
     PermissionPrompt(crate::permissions::PermissionPrompt),
+    /// `getDisplayMedia()`: let the user choose what the page may see.
+    DisplayCapture(crate::display_capture::Request),
     /// Show or close a page notification (the origin may show them); a
     /// click or close goes back through
     /// `PermissionStore::notification_event`.

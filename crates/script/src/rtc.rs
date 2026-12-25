@@ -417,9 +417,10 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         sh.wake();
     });
     // --- transceivers: `kind`, directions and ids as script spells them.
-    def!("codecs", |sh, kind: String| -> Vec<String> {
+    // `codecs(kind, sending)`: a repair format follows what it repairs.
+    def!("codecs", |sh, kind: String, sending: bool| -> Vec<String> {
         let kind = MediaKind::parse(&kind).unwrap_or(MediaKind::Audio);
-        let codecs = sh.services.fetcher.rtc().map(|s| s.codecs(kind));
+        let codecs = sh.services.fetcher.rtc().map(|s| s.codecs(kind, sending));
         codec_rows(&codecs.unwrap_or_default())
     });
     def!("headerExtensions", |sh, kind: String| -> Vec<String> {
@@ -437,7 +438,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                             track: Rest<Value<'js>>|
      -> Result<Value<'js>> {
         // (More arguments than a native takes one by one: track handle and
-        // id, stream ids, encoding, made by `addTrack`.)
+        // id, stream ids, encodings, made by `addTrack`.)
         let [handle, track_id, streams, encoding, by_track] = &track.0[..] else {
             return Err(Exception::throw_type(&ctx, "addTransceiver"));
         };
@@ -448,7 +449,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                 .map(|t| Ok::<_, rquickjs::Error>((track_id.get()?, t)))
                 .transpose()?,
             streams: streams.get()?,
-            encoding: encoding_of(&encoding.get::<Vec<f64>>()?),
+            encodings: encodings_of(&encoding.get::<Vec<Vec<String>>>()?),
             by_track: by_track.get()?,
         };
         let kind = MediaKind::parse(&kind).unwrap_or(MediaKind::Audio);
@@ -530,10 +531,13 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             }
         }
     );
-    def!("setEncoding", |sh, id: u32, tid: u32, numbers: Vec<f64>| {
-        let encoding = encoding_of(&numbers);
-        peer!(sh, id, |p: &mut dyn Peer| p.set_encoding(tid, encoding));
-    });
+    def!(
+        "setEncodings",
+        |sh, id: u32, tid: u32, rows: Vec<Vec<String>>| {
+            let encodings = encodings_of(&rows);
+            peer!(sh, id, |p: &mut dyn Peer| p.set_encodings(tid, encodings));
+        }
+    );
     def!("setCodecs", |sh, id: u32, tid: u32, payloads: Vec<u8>| {
         peer!(sh, id, |p: &mut dyn Peer| p.set_codecs(tid, payloads));
     });
@@ -592,14 +596,21 @@ fn codec_rows(codecs: &[CodecInfo]) -> Vec<String> {
         .collect()
 }
 
-/// `[active, maxBitrate, maxFramerate, scaleResolutionDownBy]`; negative: not
-/// given.
-fn encoding_of(numbers: &[f64]) -> Encoding {
-    let get = |i: usize| numbers.get(i).copied().filter(|n| *n >= 0.0);
-    Encoding {
-        active: get(0) != Some(0.0),
-        max_bitrate: get(1).map(|n| n as u32),
-        max_rate: get(2).map(|n| (n as u32).max(1)),
-        scale: get(3).unwrap_or(1.0).max(1.0),
-    }
+/// `[rid, active, maxBitrate, maxFramerate, scaleResolutionDownBy]` each;
+/// negative: not given.
+fn encodings_of(rows: &[Vec<String>]) -> Vec<Encoding> {
+    let one = |row: &Vec<String>| {
+        let get = |i: usize| {
+            let n: Option<f64> = row.get(i).and_then(|v| v.parse().ok());
+            n.filter(|n| *n >= 0.0)
+        };
+        Encoding {
+            rid: row.first().cloned().unwrap_or_default(),
+            active: get(1) != Some(0.0),
+            max_bitrate: get(2).map(|n| n as u32),
+            max_rate: get(3).map(|n| (n as u32).max(1)),
+            scale: get(4).unwrap_or(1.0).max(1.0),
+        }
+    };
+    rows.iter().map(one).collect()
 }

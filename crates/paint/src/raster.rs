@@ -778,6 +778,64 @@ pub(crate) fn rasterize(
     }
 }
 
+/// The premultiplied pixels of `list` on a transparent canvas of `w`×`h`
+/// device pixels: `origin` and `fixed` are where the points 0 of scrolled and
+/// of viewport-fixed content lie.
+pub(crate) fn picture(
+    list: &DisplayList,
+    text: &dyn TextSystem,
+    (w, h): (u32, u32),
+    origin: (f32, f32),
+    fixed: (f32, f32),
+    scale: f32,
+) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; w as usize * h as usize * 4];
+    let bg = list.background;
+    if bg.a != 0 {
+        let a = u32::from(bg.a);
+        let px = [bg.r, bg.g, bg.b, 255].map(|v| div255(u32::from(v) * a) as u8);
+        buf.chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&px));
+    }
+    let pixmap = PixmapMut::from_bytes(&mut buf, w, h)?;
+    let full = IRect {
+        x0: 0,
+        y0: 0,
+        x1: w as i32,
+        y1: h as i32,
+    };
+    let mut scratch = Scratch::default();
+    scratch.clips.push(Clip {
+        rect: full,
+        geo: full,
+        shapes: 0,
+        id: 0,
+    });
+    let mut ctx = Ctx {
+        pixmap,
+        layers: Vec::new(),
+        mask_buf: &mut scratch.mask,
+        mask: None,
+        mask_key: None,
+        mask_y0: 0,
+        clips: &mut scratch.clips,
+        shapes: &mut scratch.shapes,
+        vectors: &mut scratch.vectors,
+        next_id: 1,
+        full,
+        window: full,
+        scale,
+        ox: origin.0,
+        oy: origin.1,
+        base: origin,
+        fixed_origin: fixed,
+        fixed_depth: 0,
+        text,
+    };
+    ctx.draw_items(&list.items);
+    drop(ctx);
+    Some(buf)
+}
+
 /// The device position of content point 0 along one axis, `dest − scroll ×
 /// scale`, on a 1/256-px grid: a damage redraw (`dest` and `scroll` moved
 /// together by the shell) gets bit-identical coordinates, and with them the
@@ -3756,7 +3814,7 @@ fn full_turn(stops: Vec<Stop>, repeating: bool) -> Vec<Stop> {
 /// `object-fit`/`object-position` (CSS Images 3 §4). `Fill` stretches; the
 /// other modes keep the ratio and place the box by `position` in the free
 /// space (which is negative for `cover`).
-fn object_fit_rect(
+pub(crate) fn object_fit_rect(
     content: Rect,
     natural: (f32, f32),
     fit: ObjectFit,
@@ -5209,6 +5267,7 @@ mod tests {
                         pixels: Vec::new(),
                         vector: Some(source.clone()),
                         natural_size: true,
+                        inner: None,
                         animation: None,
                         origin_clean: true,
                     }),
@@ -5249,6 +5308,7 @@ mod tests {
             pixels: Vec::new(),
             vector: Some(vector),
             natural_size: true,
+            inner: None,
             animation: None,
             origin_clean: true,
         });

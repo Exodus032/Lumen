@@ -104,6 +104,8 @@ pub(crate) enum Simple {
     CustomState(Box<str>),
     /// `:enabled`: a disableable element without `DISABLED`.
     Enabled,
+    /// `:paused`.
+    Paused,
     /// `:read-only`: any element without `READ_WRITE`.
     ReadOnly,
     Required,
@@ -128,6 +130,8 @@ pub(crate) enum Simple {
     /// `:host-context(<compound>)`: the shadow host when it or a
     /// shadow-including ancestor matches.
     HostContext(Box<[Selector]>),
+    /// `:active-view-transition-type(<ident>#)`.
+    ViewTransitionType(Box<[Box<str>]>),
     /// Unsupported states and pseudo-elements: never match.
     Never,
 }
@@ -140,8 +144,16 @@ pub(crate) enum ShadowPseudo {
     Slotted(Box<[Selector]>),
     /// `::part(<ident>+)`: the selector's compounds match the shadow host
     /// (in the host's tree); the element must carry every name in its
-    /// `part` attribute.
-    Part(Box<[Box<str>]>),
+    /// `part` attribute and match the pseudo-classes that follow.
+    Part(Box<[Box<str>]>, Box<[Simple]>),
+    /// A pseudo-element that is a node ([`Document::generate`]): the
+    /// selector's compounds match its originating element, `compound` the
+    /// node itself.
+    Generated {
+        /// With its colons, as the node is named.
+        name: &'static str,
+        compound: Box<[Simple]>,
+    },
 }
 
 /// Whether a simple selector makes its compound able to match the
@@ -530,6 +542,26 @@ fn parse_compound(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Compound> {
                         return fail();
                     }
                     spec.add(s);
+                    // `::part(x):hover`, `::view-transition-new(x):only-child`.
+                    let mut sh = sh;
+                    if let ShadowPseudo::Part(_, own)
+                    | ShadowPseudo::Generated { compound: own, .. } = &mut sh
+                    {
+                        let mut list = std::mem::take(own).into_vec();
+                        while let Ok((s, sp)) = input.try_parse(|i| -> PResult<(Simple, Spec)> {
+                            if !matches!(i.next_including_whitespace()?, Token::Colon) {
+                                return fail();
+                            }
+                            match parse_pseudo(i, ctx.inner())? {
+                                Pseudo::Class(s, sp) => Ok((s, sp)),
+                                _ => fail(),
+                            }
+                        }) {
+                            list.push(s);
+                            spec.add(sp);
+                        }
+                        *own = list.into();
+                    }
                     // `::part(x)::before`, `::slotted(x)::after`.
                     let after = input.try_parse(|i| -> PResult<Option<PseudoElement>> {
                         for _ in 0..2 {
@@ -665,7 +697,75 @@ fn parse_shadow_pseudo(name: &str, input: &mut Parser<'_>, ctx: Ctx<'_>) -> PRes
             if names.is_empty() || !input.is_exhausted() {
                 return fail();
             }
-            Ok(Pseudo::Shadow(ShadowPseudo::Part(names.into()), c))
+            Ok(Pseudo::Shadow(
+                ShadowPseudo::Part(names.into(), Box::default()),
+                c,
+            ))
+        }
+        "view-transition-group"
+        | "view-transition-group-children"
+        | "view-transition-image-pair"
+        | "view-transition-old"
+        | "view-transition-new" => {
+            let mut compound = Vec::new();
+            let mut spec = Spec::default();
+            if let Ok(name) = input.try_parse(|i| i.expect_ident_cloned()) {
+                spec = c;
+                compound.push(Simple::Attr(Box::new(AttrSel {
+                    name: GENERATED_NAME.into(),
+                    op: AttrOp::Equals,
+                    value: name.as_ref().into(),
+                    case_insensitive: None,
+                })));
+            } else if input.try_parse(|i| i.expect_delim('*')).is_err() && input.is_exhausted() {
+                return fail();
+            }
+            while !input.is_exhausted() {
+                match (
+                    input.next_including_whitespace()?.clone(),
+                    input.next_including_whitespace()?.clone(),
+                ) {
+                    (Token::Delim('.'), Token::Ident(class)) => {
+                        spec = c;
+                        compound.push(Simple::Class(class.as_ref().into()));
+                    }
+                    _ => return fail(),
+                }
+            }
+            let name = GENERATED
+                .iter()
+                .find(|g| &g[2..] == name)
+                .expect("listed there");
+            Ok(Pseudo::Shadow(
+                ShadowPseudo::Generated {
+                    name,
+                    compound: compound.into(),
+                },
+                spec,
+            ))
+        }
+        "scroll-button" => {
+            let to = if input.try_parse(|i| i.expect_delim('*')).is_ok() {
+                None
+            } else {
+                Some(match &*lower(&input.expect_ident_cloned()?) {
+                    "up" | "block-start" => "up",
+                    "down" | "block-end" => "down",
+                    "left" | "inline-start" => "left",
+                    "right" | "inline-end" => "right",
+                    _ => return fail(),
+                })
+            };
+            input.expect_exhausted()?;
+            Ok(named_generated("::scroll-button", to))
+        }
+        "picker" => {
+            let of = input.expect_ident_cloned()?;
+            input.expect_exhausted()?;
+            if !of.eq_ignore_ascii_case("select") {
+                return fail();
+            }
+            Ok(named_generated("::picker", Some("select")))
         }
         "highlight" => {
             let name = input.expect_ident_cloned()?;
@@ -679,6 +779,63 @@ fn parse_shadow_pseudo(name: &str, input: &mut Parser<'_>, ctx: Ctx<'_>) -> PRes
             Ok(Pseudo::Element(None))
         }
     }
+}
+
+/// The attribute of a pseudo-element node holding its argument
+/// (`::view-transition-group(<name>)`).
+pub(crate) const GENERATED_NAME: &str = "name";
+
+/// The pseudo-elements that are nodes ([`Document::generate`]).
+pub(crate) const GENERATED: [&str; 13] = [
+    "::view-transition",
+    "::view-transition-group",
+    "::view-transition-group-children",
+    "::view-transition-image-pair",
+    "::view-transition-old",
+    "::view-transition-new",
+    "::details-content",
+    "::scroll-marker",
+    "::scroll-marker-group",
+    "::scroll-button",
+    "::picker",
+    "::picker-icon",
+    "::checkmark",
+];
+
+/// The pseudo-element node without an argument called `name`.
+fn generated_ident(name: &str) -> Option<ShadowPseudo> {
+    let plain = matches!(
+        name,
+        "view-transition"
+            | "details-content"
+            | "scroll-marker"
+            | "scroll-marker-group"
+            | "picker-icon"
+            | "checkmark"
+    );
+    let name = GENERATED.iter().find(|g| plain && &g[2..] == name)?;
+    Some(ShadowPseudo::Generated {
+        name,
+        compound: Box::default(),
+    })
+}
+
+fn named_generated(name: &'static str, argument: Option<&str>) -> Pseudo {
+    let attr = argument.map(|value| {
+        Simple::Attr(Box::new(AttrSel {
+            name: GENERATED_NAME.into(),
+            op: AttrOp::Equals,
+            value: value.into(),
+            case_insensitive: None,
+        }))
+    });
+    Pseudo::Shadow(
+        ShadowPseudo::Generated {
+            name,
+            compound: attr.into_iter().collect(),
+        },
+        Spec { a: 0, b: 0, c: 1 },
+    )
 }
 
 fn pseudo_element(name: &str) -> Option<PseudoElement> {
@@ -704,7 +861,10 @@ fn parse_pseudo(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Pseudo> {
     let tok = input.next_including_whitespace()?.clone();
     match &tok {
         Token::Colon => match input.next_including_whitespace()?.clone() {
-            Token::Ident(name) => Ok(Pseudo::Element(pseudo_element(&lower(&name)))),
+            Token::Ident(name) => match generated_ident(&lower(&name)) {
+                Some(p) => Ok(Pseudo::Shadow(p, Spec { a: 0, b: 0, c: 1 })),
+                None => Ok(Pseudo::Element(pseudo_element(&lower(&name)))),
+            },
             Token::Function(name) => {
                 let name = lower(&name).into_owned();
                 input.parse_nested_block(|i| parse_shadow_pseudo(&name, i, ctx))
@@ -756,6 +916,8 @@ fn parse_pseudo(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Pseudo> {
                 "indeterminate" => state(ElementState::INDETERMINATE),
                 "disabled" => state(ElementState::DISABLED),
                 "enabled" => Simple::Enabled,
+                "target-current" => state(ElementState::TARGET_CURRENT),
+                "-internal-wrapped" => state(ElementState::WRAPPED),
                 "read-write" => state(ElementState::READ_WRITE),
                 "read-only" => Simple::ReadOnly,
                 "placeholder-shown" => state(ElementState::PLACEHOLDER_SHOWN),
@@ -771,9 +933,15 @@ fn parse_pseudo(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Pseudo> {
                 "modal" => state(ElementState::MODAL),
                 "autofill" | "-webkit-autofill" => state(ElementState::AUTOFILL),
                 "host" => Simple::Host(None),
-                "target-within" | "user-invalid" | "user-valid" | "playing" | "paused"
-                | "picture-in-picture" | "current" | "past" | "future" | "local-link" | "blank"
-                | "in-range" | "out-of-range" | "closed" => Simple::Never,
+                "active-view-transition" => state(ElementState::VIEW_TRANSITION),
+                "in-range" => state(ElementState::IN_RANGE),
+                "out-of-range" => state(ElementState::OUT_OF_RANGE),
+                "user-valid" => state(ElementState::USER_VALID),
+                "user-invalid" => state(ElementState::USER_INVALID),
+                "playing" => state(ElementState::PLAYING),
+                "paused" => Simple::Paused,
+                // (No timed text cues are elements, no video leaves the page.)
+                "picture-in-picture" | "past" | "future" => Simple::Never,
                 _ => return fail(),
             };
             Ok(Pseudo::Class(simple, B))
@@ -812,6 +980,10 @@ fn parse_functional_pseudo(name: &str, input: &mut Parser<'_>, ctx: Ctx<'_>) -> 
         "state" => {
             let name = input.expect_ident()?.as_ref().into();
             class(Simple::CustomState(name), B)
+        }
+        "active-view-transition-type" => {
+            let types = input.parse_comma_separated(|i| Ok(i.expect_ident()?.as_ref().into()))?;
+            class(Simple::ViewTransitionType(types.into()), B)
         }
         "not" => {
             let list = parse_strict_list(input, ctx)?;
@@ -938,9 +1110,7 @@ enum Res {
 }
 
 fn is_link(el: &ElementData) -> bool {
-    el.namespace == Namespace::Html
-        && matches!(el.name.as_str(), "a" | "area")
-        && el.has_attr("href")
+    el.link_href().is_some()
 }
 
 impl<'a> MatchCtx<'a> {
@@ -1135,11 +1305,20 @@ impl<'a> MatchCtx<'a> {
                 el.state.contains(ElementState::CUSTOM_STATES)
                     && self.doc.custom_states(id).contains(name)
             }
-            Simple::Enabled => is_form_control(el) && !el.state.contains(ElementState::DISABLED),
+            Simple::Enabled => {
+                (is_form_control(el) || el.name == "::scroll-button")
+                    && !el.state.contains(ElementState::DISABLED)
+            }
             Simple::ReadOnly => !el.state.contains(ElementState::READ_WRITE),
             Simple::Required => is_input_like(el) && el.has_attr("required"),
             Simple::Optional => is_input_like(el) && !el.has_attr("required"),
-            Simple::Open => (el.is("details") || el.is("dialog")) && el.has_attr("open"),
+            Simple::Paused => {
+                (el.is("video") || el.is("audio")) && !el.state.contains(ElementState::PLAYING)
+            }
+            Simple::Open => {
+                (el.is("details") || el.is("dialog")) && el.has_attr("open")
+                    || el.state.contains(ElementState::PICKER_OPEN)
+            }
             Simple::Lang(range) => {
                 let lang = std::iter::once(id)
                     .chain(self.doc.ancestors(id))
@@ -1171,6 +1350,12 @@ impl<'a> MatchCtx<'a> {
                             .filter(|&a| self.doc.node(a).is_element())
                             .any(|a| self.matches_any(list, a))
                     })
+            }
+            Simple::ViewTransitionType(types) => {
+                el.state.contains(ElementState::VIEW_TRANSITION)
+                    && types
+                        .iter()
+                        .any(|t| self.doc.view_transition_types.contains(t))
             }
             Simple::Never => false,
         }

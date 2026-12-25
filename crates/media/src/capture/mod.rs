@@ -1,4 +1,4 @@
-//! Cameras and microphones as [`TrackSource`]s.
+//! Cameras, microphones and shared displays as [`TrackSource`]s.
 //!
 //! `LUMEN_FAKE_MEDIA_DEVICES=1` replaces every device by the ones in
 //! [`fake`]. Under automation (`LUMEN_AUTOMATION`) and without that variable
@@ -6,6 +6,7 @@
 //!
 //! [`TrackSource`]: lumen_common::tracks::TrackSource
 
+pub mod display;
 pub mod fake;
 
 use std::any::Any;

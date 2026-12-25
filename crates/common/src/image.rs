@@ -51,6 +51,10 @@ pub struct DecodedImage {
     /// holds the first frame so a still consumer keeps working; painters
     /// draw [`AnimatedImage::frame_pixels_at`] instead.
     pub animation: Option<Arc<AnimatedImage>>,
+    /// The part of the bitmap (px of it) that fills the image's box; the
+    /// rest is painted around the box (what an element in a view transition
+    /// paints outside of its border box). `None`: all of it.
+    pub inner: Option<crate::geom::Rect>,
     /// Script may read the pixels: the response was same-origin, allowed by
     /// CORS or local to the document. Decoders say `true`; whoever fetched
     /// the bytes knows better.
@@ -66,6 +70,7 @@ impl DecodedImage {
             pixels,
             vector: None,
             natural_size: true,
+            inner: None,
             animation: None,
             origin_clean: true,
         }

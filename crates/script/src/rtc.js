@@ -307,6 +307,7 @@ const nativeId = o => o[KEY].pc[KEY].id;
 // `[id, kind, mid, direction, currentDirection, stopped, trackId, cname, ssrc]`
 // while the engine knows the transceiver.
 const facts = o => { const id = nativeId(o); return id ? R.transceiver(id, o[KEY].tid) || null : null; };
+const isRepair = c => c.mimeType.endsWith('/rtx');
 const codecList = rows => {
   const out = [];
   for (let i = 0; i < rows.length; i += 5) {
@@ -318,12 +319,16 @@ const codecList = rows => {
   }
   return out;
 };
-const capabilities = (kind, args, name) => {
+const capabilities = (kind, args, name, sending) => {
   needArgs(args, 1, 'getCapabilities', name);
   kind = String(kind);
   if (kind !== 'audio' && kind !== 'video') return null;
-  const codecs = codecList(R.codecs(kind));
-  for (const c of codecs) delete c.payloadType;
+  const codecs = [];
+  for (const c of codecList(R.codecs(kind, sending))) {
+    delete c.payloadType;
+    // (One entry stands for all repair formats.)
+    if (!isRepair(c) || !codecs.some(isRepair)) codecs.push(c);
+  }
   return { codecs, headerExtensions: R.headerExtensions(kind).map(uri => ({ direction: 'sendrecv', uri })) };
 };
 const parametersOf = o => {
@@ -342,14 +347,14 @@ const ownStats = async (o, types) => {
   return new RTCStatsReport(TOKEN, rows.map(s => [s.id, s.type, ...Object.entries(s).filter(([k]) => k !== 'id' && k !== 'type' && k !== 'timestamp').flat()]));
 };
 class RTCRtpSender {
-  constructor(token, pc, tid, kind) { if (token !== TOKEN) illegal('RTCRtpSender'); this[KEY] = { pc, tid, kind, track: null, streams: [], encoding: { active: true }, transaction: null }; }
-  static getCapabilities(kind) { return capabilities(kind, arguments.length, 'RTCRtpSender'); }
+  constructor(token, pc, tid, kind) { if (token !== TOKEN) illegal('RTCRtpSender'); this[KEY] = { pc, tid, kind, track: null, streams: [], encodings: [{ active: true }], transaction: null }; }
+  static getCapabilities(kind) { return capabilities(kind, arguments.length, 'RTCRtpSender', true); }
   getParameters() {
     const k = this[KEY], transactionId = G.crypto.randomUUID();
     k.transaction = transactionId;
     // (A setter call has to follow in the same task, or read again.)
     task(() => { if (k.transaction === transactionId) k.transaction = undefined; });
-    return { ...parametersOf(this), encodings: [{ active: true, adaptivePtime: false, networkPriority: 'low', priority: 'low', ...k.encoding }], transactionId };
+    return { ...parametersOf(this), encodings: k.encodings.map(e => ({ active: true, adaptivePtime: false, networkPriority: 'low', priority: 'low', ...e })), transactionId };
   }
   async setParameters(parameters) {
     const k = this[KEY], what = "Failed to execute 'setParameters' on 'RTCRtpSender': ";
@@ -361,11 +366,11 @@ class RTCRtpSender {
     if (k.pc[KEY].closed || !facts(this)) throw domErr('InvalidStateError', what + 'The transceiver is stopped.');
     if (!k.transaction) throw domErr('InvalidStateError', what + 'getParameters() needs to be called before setParameters().');
     if (p.transactionId !== k.transaction) throw domErr('InvalidModificationError', what + 'Read-only field modified in setParameters().');
-    if (!Array.isArray(p.encodings) || p.encodings.length !== 1) throw domErr('InvalidModificationError', what + 'Read-only field modified in setParameters().');
-    const e = readEncoding(p.encodings[0], what);
+    if (!Array.isArray(p.encodings) || p.encodings.length !== k.encodings.length || p.encodings.some((e, i) => e.rid !== k.encodings[i].rid)) throw domErr('InvalidModificationError', what + 'Read-only field modified in setParameters().');
+    const encodings = p.encodings.map(e => readEncoding(e, what));
     k.transaction = null;
-    k.encoding = e;
-    R.setEncoding(nativeId(this), k.tid, encodingNumbers(e));
+    k.encodings = encodings;
+    R.setEncodings(nativeId(this), k.tid, encodings.map(encodingRow));
   }
   replaceTrack(track) {
     const k = this[KEY], pc = k.pc, what = "Failed to execute 'replaceTrack' on 'RTCRtpSender': ";
@@ -395,6 +400,7 @@ const setTrack = (sender, track) => {
 };
 const readEncoding = (d, what) => {
   const e = { active: d.active === undefined || !!d.active };
+  if (d.rid !== undefined) e.rid = String(d.rid);
   const positive = (m, min) => {
     if (d[m] === undefined) return;
     const n = Number(d[m]);
@@ -407,10 +413,10 @@ const readEncoding = (d, what) => {
   positive('scaleResolutionDownBy', 1);
   return e;
 };
-const encodingNumbers = e => [e.active ? 1 : 0, e.maxBitrate ?? -1, e.maxFramerate ?? -1, e.scaleResolutionDownBy ?? 1];
+const encodingRow = e => [e.rid ?? '', e.active ? 1 : 0, e.maxBitrate ?? -1, e.maxFramerate ?? -1, e.scaleResolutionDownBy ?? 1].map(String);
 class RTCRtpReceiver {
   constructor(token, pc, tid, kind, track) { if (token !== TOKEN) illegal('RTCRtpReceiver'); this[KEY] = { pc, tid, kind, track }; }
-  static getCapabilities(kind) { return capabilities(kind, arguments.length, 'RTCRtpReceiver'); }
+  static getCapabilities(kind) { return capabilities(kind, arguments.length, 'RTCRtpReceiver', false); }
   getParameters() {
     const p = { ...parametersOf(this), encodings: [] };
     if (!p.rtcp.cname) delete p.rtcp.cname;
@@ -462,13 +468,17 @@ class RTCRtpTransceiver {
   }
   setCodecPreferences(codecs) {
     const k = this[KEY], what = "Failed to execute 'setCodecPreferences' on 'RTCRtpTransceiver': ";
-    const all = codecList(R.codecs(k.kind)), payloads = [];
+    const all = codecList(R.codecs(k.kind, false)), payloads = [];
+    const repair = [...codecs].some(c => String(c.mimeType).toLowerCase() === 'video/rtx');
     for (const c of codecs) {
       const match = all.find(a => a.mimeType.toLowerCase() === String(c.mimeType).toLowerCase() && a.clockRate === c.clockRate && (a.channels ?? 1) === (c.channels ?? 1) && (a.sdpFmtpLine ?? '') === (c.sdpFmtpLine ?? ''));
       if (!match) throw domErr('InvalidModificationError', what + 'Invalid codec preferences: Missing codec from codec capabilities.');
-      if (!payloads.includes(match.payloadType)) payloads.push(match.payloadType);
+      if (isRepair(match) || payloads.includes(match.payloadType)) continue;
+      payloads.push(match.payloadType);
+      const next = all[all.indexOf(match) + 1];
+      if (repair && next && isRepair(next)) payloads.push(next.payloadType);
     }
-    if (payloads.length && payloads.every(p => all.find(a => a.payloadType === p).mimeType.endsWith('/rtx'))) throw domErr('InvalidModificationError', what + 'Invalid codec preferences: codec list must have a non RTX, RED, FEC or Comfort Noise entry.');
+    if (repair && !payloads.length) throw domErr('InvalidModificationError', what + 'Invalid codec preferences: codec list must have a non RTX, RED, FEC or Comfort Noise entry.');
     if (nativeId(this)) R.setCodecs(nativeId(this), k.tid, payloads);
   }
   getHeaderExtensionsToNegotiate() { return R.headerExtensions(this[KEY].kind).map(uri => ({ direction: 'sendrecv', uri })); }
@@ -548,11 +558,11 @@ const receive = pc => {
   return [...events, ...later];
 };
 const addTransceiver = (pc, kind, init) => {
-  const { direction = 'sendrecv', track = null, list = [], encoding = { active: true }, byTrack = false } = init;
+  const { direction = 'sendrecv', track = null, list = [], encodings = [{ active: true }], byTrack = false } = init;
   const k = pc[KEY];
-  const tid = failed(R.addTransceiver(k.id, kind, direction, track ? streams().handle(track) : 0, track ? track.id : '', list.map(s => s.id), encodingNumbers(encoding), byTrack), 'addTransceiver');
+  const tid = failed(R.addTransceiver(k.id, kind, direction, track ? streams().handle(track) : 0, track ? track.id : '', list.map(s => s.id), encodings.map(encodingRow), byTrack), 'addTransceiver');
   const t = new RTCRtpTransceiver(TOKEN, pc, tid, kind);
-  Object.assign(t[KEY].sender[KEY], { track, streams: list, encoding });
+  Object.assign(t[KEY].sender[KEY], { track, streams: list, encodings });
   k.transceivers.push(t);
   return t;
 };
@@ -869,16 +879,19 @@ class RTCPeerConnection extends EventTarget {
     if (direction === 'stopped') throw new TypeError(what + "Cannot create a transceiver with direction 'stopped'.");
     const list = d.streams === undefined ? [] : [...new Set(d.streams)];
     if (!list.every(isStream)) throw new TypeError(what + "Failed to read the 'streams' property from 'RTCRtpTransceiverInit': Failed to convert value to 'MediaStream'.");
-    const encodings = d.sendEncodings === undefined ? [] : [...d.sendEncodings];
+    let encodings = (d.sendEncodings === undefined ? [] : [...d.sendEncodings]).map(e => readEncoding(e, what));
     if (encodings.length > 1) {
-      for (const e of encodings) if (e.rid === undefined || !/^[a-zA-Z0-9]{1,16}$/.test(e.rid)) throw new TypeError(what + 'Invalid RID value provided.');
+      const rids = encodings.map(e => e.rid);
+      if (rids.some((r, i) => r === undefined || !/^[a-zA-Z0-9]{1,16}$/.test(r) || rids.indexOf(r) !== i)) throw new TypeError(what + 'Invalid RID value provided.');
+      // Sound has no layers; of pictures Chrome sends three at most.
+      encodings = encodings.slice(0, kind === 'audio' ? 1 : 3);
+      const n = encodings.length;
+      if (encodings.every(e => e.scaleResolutionDownBy === undefined)) encodings.forEach((e, i) => { e.scaleResolutionDownBy = 2 ** (n - 1 - i); });
     }
-    // One stream is sent: the best of the layers asked for (RFC 8853 lets
-    // an endpoint without simulcast do so).
-    const best = encodings.length > 1 ? encodings.reduce((a, b) => (b.scaleResolutionDownBy ?? 1) < (a.scaleResolutionDownBy ?? 1) ? b : a) : encodings[0];
-    const encoding = readEncoding(best || {}, what);
+    if (encodings.length === 1) delete encodings[0].rid;
+    if (!encodings.length) encodings = [{ active: true }];
     if (k.closed) throw closedError('addTransceiver');
-    const t = addTransceiver(this, kind, { direction, track, list, encoding });
+    const t = addTransceiver(this, kind, { direction, track, list, encodings });
     negotiation(this);
     return t;
   }

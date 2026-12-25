@@ -29,11 +29,12 @@ use winit::keyboard::{ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, Theme, Window, WindowId};
 
 use crate::ShellDeps;
+use crate::autofill::now_secs;
 use crate::automation::{self, Command};
 use crate::caret::{self, Caret, Overlay, PxRect};
 use crate::chrome::{
     self, BarItem, ChromeLayout, ChromeView, DialogHit, DialogLayout, Fonts, Hit, LayoutOptions,
-    TabView,
+    Mark, TabView,
 };
 use crate::clipboard::{self, SystemClipboard};
 use crate::context_menu::{self, ContextMenu, MenuAction};
@@ -51,6 +52,7 @@ use crate::omnibox::{self, Edit, NEW_TAB_URL, Omnibox};
 use crate::popup::{PopupGeometry, PopupInput};
 use crate::print::{self as printing, ActiveJob, PrintEvent, Printing, Status, Target};
 use crate::settings::Settings;
+use crate::suggest;
 use crate::sys;
 use crate::tabs::{OpenMode, Tab, TabManager};
 use crate::theme::{self as themes, Theme as ChromeTheme};
@@ -72,6 +74,10 @@ mod app_permissions;
 mod app_picker;
 #[path = "app_settings.rs"]
 mod app_settings;
+#[path = "app_share.rs"]
+mod app_share;
+#[path = "app_suggest.rs"]
+mod app_suggest;
 #[path = "app_windows.rs"]
 mod app_windows;
 
@@ -173,6 +179,8 @@ pub enum UserEvent {
     /// A tab started or stopped using a camera or microphone
     /// (`capture_use`).
     Capture(TabId),
+    /// Screen sharing: from its worker threads and sources (`app_share.rs`).
+    Share(app_share::ShareEvent),
     /// One line of the test-only stdin automation channel
     /// (`LUMEN_AUTOMATION=1`; see `automation.rs`).
     Automation(automation::Command),
@@ -414,10 +422,15 @@ struct App {
     zoom_wheel: f64,
     /// Site permission prompts of this window's tabs.
     prompts: app_permissions::PromptUi,
+    /// Pickers for what pages may see, and everything they see now.
+    sharing: app_share::ShareUi,
+    shares: Rc<RefCell<app_share::Shares>>,
     /// Autofill suggestion list and "Save password?" bubble.
     autofill: app_autofill::AutofillUi,
     /// "Save address?" offers.
     addresses: app_address::AddressUi,
+    /// The omnibox's list.
+    suggest: app_suggest::SuggestUi,
     /// The profile's autocomplete entries and saved passwords.
     autofill_stores: Arc<crate::autofill::Stores>,
     /// F11 borderless fullscreen.
@@ -508,6 +521,7 @@ impl App {
                 bookmarks_bar: settings.show_bookmarks_bar.then_some(0),
                 downloads: false,
                 incognito: profile.incognito,
+                shares: common.shares.borrow().count(),
                 tab_scroll: 0.0,
                 offers: 0,
             },
@@ -522,14 +536,18 @@ impl App {
             Arc::new(SystemClipboard),
             viewport,
             zoom,
-        )
-        .with_tab_ids(common.tab_ids.clone());
+        );
         if !options.headless && !automation_enabled() {
             tabs.set_launcher(crate::sys::launch);
         }
         let pages = Arc::clone(&profile.pages);
-        tabs.set_history_sink(Box::new(move |history| {
-            pages.set_history(history.entries())
+        let incognito = profile.incognito;
+        tabs.set_history_sink(Box::new(move |history, page| {
+            if page.path() == "history" {
+                pages.set_history(history.entries());
+            } else if !incognito {
+                pages.set_top_sites(suggest::top_sites(history.entries(), now_secs()));
+            }
         }));
         App {
             text: Arc::clone(&common.text),
@@ -597,8 +615,11 @@ impl App {
             zoom_pressed: false,
             zoom_wheel: 0.0,
             prompts: app_permissions::PromptUi::default(),
+            sharing: app_share::ShareUi::default(),
+            shares: Rc::clone(&common.shares),
             autofill: app_autofill::AutofillUi::default(),
             addresses: app_address::AddressUi::default(),
+            suggest: app_suggest::SuggestUi::default(),
             autofill_stores: profile.autofill,
             fullscreen: false,
             downloads: Rc::clone(&common.downloads),
@@ -953,11 +974,12 @@ impl App {
         }
         let rerender = match action {
             ListAction::RemoveHistory { url, q } => {
-                self.tabs.history_mut().remove(&url);
+                self.forget_page(&url);
                 Some(listing::history_url(&q))
             }
             ListAction::ClearHistory => {
                 self.tabs.history_mut().clear();
+                self.sweep_icons();
                 Some(listing::history_url(""))
             }
             ListAction::RemoveBookmark { url, q } => {
@@ -1438,6 +1460,7 @@ impl App {
                 .then_some(self.bar_items.len()),
             downloads: !self.downloads.borrow().is_empty(),
             incognito: self.incognito,
+            shares: self.share_count(),
             tab_scroll: self.tab_scroll,
             offers: usize::from(self.shown_bubble().is_some())
                 + usize::from(self.shown_address().is_some()),
@@ -1974,6 +1997,9 @@ impl App {
         if self.prompt_pointer(p) {
             return;
         }
+        if self.share_pointer(p) {
+            return;
+        }
         if self.picker_pointer(p) {
             return;
         }
@@ -2271,7 +2297,9 @@ impl App {
                 if self.picker_key(&key, modifiers) {
                     return;
                 }
-                if self.tabs.popup().is_some() {
+                if self.picker_of_share() {
+                    self.share_key(key, modifiers.shift);
+                } else if self.tabs.popup().is_some() {
                     self.popup_key(key, modifiers);
                     if self.tabs.popup().is_none() {
                         // The page sees the release of the key that closed it.
@@ -2319,6 +2347,7 @@ impl App {
             Command::Text(text) => {
                 if self.omnibox.is_focused() {
                     self.omnibox.insert(&text, Some(&self.tabs.history()));
+                    self.update_suggestions();
                     self.request_redraw();
                     return;
                 }
@@ -2401,6 +2430,9 @@ impl App {
             },
             Command::PickerPick(value) => self.automation_picker_pick(&value),
             Command::PickerClose => self.automation_picker_close(),
+            Command::OmniboxList => {
+                eprintln!("lumen-omnibox-list: {}", self.describe_suggestions());
+            }
             Command::ChooseFiles(paths) => {
                 if !self.file_chooser.answer(&paths) {
                     eprintln!("lumen-automation: no file chooser is open");
@@ -2414,6 +2446,7 @@ impl App {
             }
             Command::SavePage(path) => self.save_page(Some(path)),
             Command::Permission(answer) => self.automation_permission(answer),
+            Command::Share(what) => self.automation_share(&what),
             Command::Suggest(pick) => self.automation_suggest(pick),
             Command::SuggestDelete(row) => self.automation_suggest_delete(row),
             Command::Address(answer) => self.automation_address(answer),
@@ -3035,6 +3068,7 @@ impl App {
             || self.autofill_button(state, button)
             || self.downloads_button(state, button)
             || self.zoom_button(state, button)
+            || self.share_button(state, button)
             || self.picker_button(state, button)
             || self.popup_button(state, button)
             || self.find_button(state, button)
@@ -3176,6 +3210,8 @@ impl App {
                     self.request_redraw();
                 }
                 (MouseButton::Left, Hit::Reload) => self.reload_or_stop(),
+                (MouseButton::Left, Hit::ShareStop(i)) => self.stop_share(i),
+                (MouseButton::Left, Hit::ShareSwitch(i)) => self.switch_share(i),
                 (MouseButton::Left, Hit::Menu) => self.open_app_menu(),
                 (MouseButton::Left, Hit::Site) => self.open_site_info(),
                 (MouseButton::Right, hit) => self.chrome_menu(hit, p),
@@ -3334,6 +3370,9 @@ impl App {
         if self.tabs.dialog().is_some() {
             return; // modal
         }
+        if self.share_wheel(delta) {
+            return;
+        }
         if self.modifiers.control_key() && self.pointer.is_some_and(|p| p.y >= self.page_top()) {
             // Ctrl+wheel over the page zooms (one level per notch, per 100
             // px of smooth scrolling); the page gets no wheel event.
@@ -3491,7 +3530,9 @@ impl App {
         KeyContext {
             omnibox_focused: self.omnibox.is_focused(),
             dialog_shown: self.tabs.dialog().is_some(),
-            popup_shown: self.tabs.popup().is_some() || self.context_menu.is_some(),
+            popup_shown: self.tabs.popup().is_some()
+                || self.context_menu.is_some()
+                || self.picker_of_share(),
             loading: self.tabs.active().is_some_and(|t| t.is_loading()),
             find_focused: self.find_focused(),
             fullscreen: self.fullscreen,
@@ -3574,7 +3615,7 @@ impl App {
                 if let Some(key) = keys::dom_key_or_text(&event.logical_key, text) {
                     if self.context_menu.is_some() {
                         self.menu_key(key);
-                    } else {
+                    } else if !self.share_key(key, m.shift) {
                         self.popup_key(key, m);
                         // The page sees the release of the key that closed it.
                         if self.tabs.popup().is_none()
@@ -3711,6 +3752,9 @@ impl App {
     }
 
     fn omnibox_key(&mut self, key: msg::Key, m: Modifiers, text: Option<&str>) {
+        if self.suggest_key(&key, m) {
+            return;
+        }
         match key {
             msg::Key::Named(msg::NamedKey::Enter) => {
                 // Ctrl+Enter: www.….com; Alt+Enter: a new foreground tab.
@@ -3741,20 +3785,25 @@ impl App {
                 // Shift+Delete on the shown suggestion forgets that history
                 // entry; without one it is a plain Delete.
                 match self.omnibox.remove_completion() {
-                    Some(url) => {
-                        self.tabs.history_mut().remove(url.as_str());
-                    }
+                    Some(url) => self.forget_page(url.as_str()),
                     None => self.omnibox.delete(),
                 }
+                self.update_suggestions();
             }
-            _ => match self
-                .omnibox
-                .edit_key(key, m, text, Some(&self.tabs.history()))
-            {
-                Edit::Copy(s) => clipboard::copy(&s),
-                Edit::Paste => self.paste(),
-                Edit::Handled | Edit::Unhandled => {}
-            },
+            _ => {
+                let before = self.omnibox.text().to_owned();
+                match self
+                    .omnibox
+                    .edit_key(key, m, text, Some(&self.tabs.history()))
+                {
+                    Edit::Copy(s) => clipboard::copy(&s),
+                    Edit::Paste => self.paste(),
+                    Edit::Handled | Edit::Unhandled => {}
+                }
+                if self.omnibox.text() != before {
+                    self.update_suggestions();
+                }
+            }
         }
     }
 
@@ -3846,6 +3895,7 @@ impl App {
                 }
                 if self.omnibox.is_focused() {
                     self.omnibox.insert(&s, Some(&self.tabs.history()));
+                    self.update_suggestions();
                     self.request_redraw();
                 } else if let Some(field) = self.tabs.dialog_mut().and_then(Dialog::field_mut) {
                     field.insert(&s, None);
@@ -4062,6 +4112,11 @@ impl App {
         let page_scale = self.page_scale();
         let dialog_layout = self.dialog_layout();
         let bookmarked = self.star_state();
+        let share_lines = self.share_lines();
+        let share_lines = share_lines
+            .into_iter()
+            .map(|l| (l.text, l.switch))
+            .collect();
         let popup = self.popup_geometry().and_then(|g| {
             let list = chrome::build_select_popup(self.tabs.popup()?, &g, &*self.text, &self.theme);
             Some((list, g.rect))
@@ -4122,6 +4177,7 @@ impl App {
             });
         let zoom_bubble = zoom_bubble.or(print_bubble);
         let prompt = self.prompt_overlay();
+        let share = self.share_overlay();
         let autofill = self.autofill_overlays();
         let window_rect = self.window_rect();
         let menu = self.context_menu.as_ref().map(|m| {
@@ -4160,6 +4216,7 @@ impl App {
             .chain(downloads_bubble.iter())
             .chain(popup.iter())
             .chain(picker.iter())
+            .chain(share.iter())
             .chain(preedit.iter())
             .chain(menu.iter())
             .any(|(_, r)| r.y < page_top);
@@ -4239,15 +4296,23 @@ impl App {
 
         // Chrome: only when it may have changed (or the buffer lost it).
         if plan == Redraw::Full {
+            let tab_icons = app_suggest::tab_icons(&self.tabs, &self.pages);
+            let bookmark_icons = app_suggest::bookmark_icons(&self.bar_items, &self.pages);
             let tab_titles: Vec<TabView<'_>> = self
                 .tabs
                 .tabs()
                 .iter()
-                .map(|t| TabView {
-                    title: t.display_title(),
-                    loading: t.is_loading(),
-                    audible: t.audible(),
-                    capturing: capture_use::of(t.id()).any(),
+                .zip(&tab_icons)
+                .map(|(t, icon)| {
+                    let used = capture_use::of(t.id());
+                    TabView {
+                        title: t.display_title(),
+                        icon: Mark::of(t.url(), icon.as_ref()),
+                        loading: t.is_loading(),
+                        audible: t.audible(),
+                        capturing: used.camera || used.microphone,
+                        sharing: used.display,
+                    }
                 })
                 .collect();
             let view = ChromeView {
@@ -4276,9 +4341,11 @@ impl App {
                     active: self.window_focused,
                 },
                 bookmarks: &self.bar_items,
+                bookmark_icons: &bookmark_icons,
                 download_progress: self.downloads.borrow().progress(),
                 downloads_open: self.downloads_open,
                 bookmarked,
+                shares: share_lines,
             };
             let chrome_list = chrome::build_chrome(&layout, &view, &*self.text, &self.fonts);
             let mut regions = frame::HitRegions::from_layout(&layout, self.scale);
@@ -4360,6 +4427,7 @@ impl App {
                     || bubble.is_some()
                     || popup.is_some()
                     || picker.is_some()
+                    || share.is_some()
                     || menu.is_some()
                     || find.is_some()
                     || zoom_bubble.is_some()
@@ -4458,6 +4526,7 @@ impl App {
                 .chain(downloads_bubble.iter())
                 .chain(popup.iter())
                 .chain(picker.iter())
+                .chain(share.iter())
                 .chain(preedit.iter())
                 .chain(menu.iter())
             {
@@ -4615,10 +4684,13 @@ impl App {
             self.open_context_menu(tab, req);
             return;
         }
+        if self.share_event(tab, &event) {
+            return;
+        }
         if self.permission_event(tab, &event) {
             return;
         }
-        if self.autofill_event(tab, &event) {
+        if self.icon_event(tab, epoch, &event) || self.autofill_event(tab, &event) {
             return;
         }
         if self.picker_event(tab, &event) {
@@ -4706,6 +4778,7 @@ impl App {
         let text = text.trim_end_matches(['\r', '\n']);
         if self.omnibox.is_focused() {
             self.omnibox.insert(text, None);
+            self.update_suggestions();
         } else if let Some(field) = self.tabs.dialog_mut().and_then(Dialog::field_mut) {
             field.insert(text, None);
         } else if self.find_focused() {
@@ -4769,6 +4842,7 @@ impl App {
                         | self.close_context_menu()
                         | self.close_suggestions()
                         | self.close_picker()
+                        | self.close_list()
                     {
                         self.request_redraw();
                     }
@@ -4811,6 +4885,7 @@ impl App {
         self.expire_zoom_bubble(now);
         self.expire_downloads(now);
         self.sweep_prompts();
+        self.sync_shares(now);
         self.sweep_autofill();
         if self.printing.expire(now) {
             self.request_redraw();
@@ -4969,6 +5044,7 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::RequestPaste
         | EngineEvent::FileChooser(_)
         | EngineEvent::PermissionPrompt(_)
+        | EngineEvent::DisplayCapture(_)
         | EngineEvent::Notification(_)
         | EngineEvent::ContextMenu(_)
         | EngineEvent::PrintRequest
@@ -4976,9 +5052,10 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::Memory(_)
         | EngineEvent::PdfViewer
         | EngineEvent::Autofill(_)
+        // (Handled before: `App::icon_event`.)
+        | EngineEvent::SiteIcon(_)
         | EngineEvent::ScrollRestoration(_)
-        | EngineEvent::WindowMessage { .. }
-        | EngineEvent::NavigatePopup { .. }
+        | EngineEvent::WindowsCut
         | EngineEvent::DocumentOrigin(_)
         | EngineEvent::NavigationEntry { .. }
         | EngineEvent::NavigationState { .. }
@@ -4999,7 +5076,8 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::OpenSandboxed { .. }
         | EngineEvent::OpenPopup { .. }
         | EngineEvent::Download(_)
-        | EngineEvent::CloseWindow(_)
+        | EngineEvent::CloseWindow
+        | EngineEvent::FocusWindow
         | EngineEvent::CloseAnswer(_)
         | EngineEvent::Stayed
         | EngineEvent::HistoryUpdate { .. }
@@ -6305,6 +6383,7 @@ mod tests {
             pixels: vec![0, 0, 0, 255],
             vector: None,
             natural_size: true,
+            inner: None,
             animation: Some(Arc::new(animation)),
             origin_clean: true,
         })

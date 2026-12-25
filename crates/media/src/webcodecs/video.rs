@@ -457,6 +457,7 @@ impl Encoder {
             bitrate,
             framerate,
             layers,
+            realtime,
             annexb,
             ..
         } = config
@@ -491,6 +492,7 @@ impl Encoder {
                         gop: 3600,
                         bt709: true,
                         profile,
+                        live: realtime,
                     })
                     .map_err(|_| failed())?,
                 ),

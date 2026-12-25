@@ -1360,6 +1360,7 @@ dependencies = [
  "kodecs-opus",
  "lumen-common",
  "lumen-damage",
+ "lumen-media",
  "ring",
  "rustls",
  "vp8-decoder",

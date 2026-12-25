@@ -18,14 +18,15 @@ use crate::properties::{
     ClipPathSpec, FilterSpec, LineHeightSpec, PaintSpec, Prop, RadiusSpec, ShadowSpec, Value,
     WeightSpec,
 };
+use crate::sheet::{DeclBlock, OtherTarget};
 use crate::values::{Calc, ColorSpec, Len, LenSpec, Unit};
 
 /// The keyframes of one property around the current one. `None`: the
 /// element's own value (there is no keyframe at 0 or 1); else the value and
 /// whether it adds to the element's own.
-pub(crate) struct Step<'k> {
-    pub from: Option<(&'k Value, bool)>,
-    pub to: Option<(&'k Value, bool)>,
+pub(crate) struct Step<'k, V = Value> {
+    pub from: Option<(&'k V, bool)>,
+    pub to: Option<(&'k V, bool)>,
     /// How far between the two, eased (easings may leave `0..=1`).
     pub t: f32,
 }
@@ -39,15 +40,26 @@ pub(crate) fn step<'k>(
     easing: TimingFunction,
     css: bool,
 ) -> Option<Step<'k>> {
-    type Stop<'k> = (f32, TimingFunction, Option<(&'k Value, bool)>);
-    let mut stops: Vec<Stop<'k>> = frames
+    let of = |b: &'k DeclBlock| b.decls.iter().rev().find(|d| d.prop == prop);
+    step_of(frames, |b| Some(&of(b)?.value), p, easing, css)
+}
+
+/// [`step`] of what `get` finds in the keyframes.
+pub(crate) fn step_of<'k, V>(
+    frames: &'k [Keyframe],
+    get: impl Fn(&'k DeclBlock) -> Option<&'k V>,
+    p: f32,
+    easing: TimingFunction,
+    css: bool,
+) -> Option<Step<'k, V>> {
+    type Stop<'k, V> = (f32, TimingFunction, Option<(&'k V, bool)>);
+    let mut stops: Vec<Stop<'k, V>> = frames
         .iter()
         .filter_map(|f| {
-            let d = f.block.decls.iter().rev().find(|d| d.prop == prop)?;
             Some((
                 f.offset,
                 f.easing.unwrap_or(easing),
-                Some((&d.value, f.add)),
+                Some((get(&f.block)?, f.add)),
             ))
         })
         .collect();
@@ -98,6 +110,20 @@ pub(crate) fn declared(frames: &[Keyframe]) -> Vec<Prop> {
         }
     }
     props
+}
+
+/// The unmodelled longhands (indices in `OTHERS`) `frames` declare.
+pub(crate) fn declared_others(frames: &[Keyframe]) -> Vec<u8> {
+    let others = frames.iter().flat_map(|f| &f.block.others);
+    let mut all: Vec<u8> = others
+        .filter_map(|d| match d.target {
+            OtherTarget::One(i) => Some(i),
+            OtherTarget::ResetBy(_) => None,
+        })
+        .collect();
+    all.sort_unstable();
+    all.dedup();
+    all
 }
 
 /// The value `t` of the way from `a` to `b`; `None` when there is none
@@ -301,4 +327,99 @@ fn mix_pos(a: &PosSpec, b: &PosSpec, t: f32) -> Option<PosSpec> {
         from_end: a.from_end,
         len: mix_len(&a.len, &b.len, t)?,
     })
+}
+
+/// Computed `texts` of property `name`: numbers with the same unit and
+/// colors mix when all the rest is the same (`None`: the initial value).
+pub(crate) fn mix_texts(name: &str, a: Option<&str>, b: Option<&str>, t: f32) -> Option<String> {
+    let i = crate::other::find(name)?;
+    if !crate::other::OTHERS[usize::from(i)].has_numbers() {
+        return None;
+    }
+    let initial = || {
+        Some(match name {
+            "stroke-dashoffset" => "0px",
+            "fill-opacity"
+            | "stroke-opacity"
+            | "stop-opacity"
+            | "flood-opacity"
+            | "shape-image-threshold" => "1",
+            "offset-distance" => "0px",
+            _ if name.starts_with("scroll-margin-") => "0px",
+            _ => return None,
+        })
+    };
+    mix_numbers(a.or_else(initial)?, b.or_else(initial)?, t)
+}
+
+/// [`mix_texts`] of two computed values.
+pub(crate) fn mix_numbers(a: &str, b: &str, t: f32) -> Option<String> {
+    let mut out = String::with_capacity(a.len().max(b.len()));
+    let (mut x, mut y) = (a, b);
+    loop {
+        let (p, q) = (literal(x), literal(y));
+        if x[..p] != y[..q] {
+            return None;
+        }
+        out.push_str(&x[..p]);
+        (x, y) = (&x[p..], &y[q..]);
+        if x.is_empty() || y.is_empty() {
+            return (x.is_empty() && y.is_empty()).then_some(out);
+        }
+        let ((v, unit, rest), (w, unit2, rest2)) = (number(x)?, number(y)?);
+        // (Zero is zero in every unit.)
+        let unit = match () {
+            () if unit == unit2 || w == 0.0 && unit2 != "%" => unit,
+            () if v == 0.0 && unit != "%" => unit2,
+            () => return None,
+        };
+        let at = v + (w - v) * f64::from(t);
+        // (The channels of a color are whole.)
+        let whole = out.rfind('(').is_some_and(|k| {
+            let name = out[..k].rsplit(|c: char| !c.is_ascii_alphabetic()).next();
+            let open = !out[k..].contains(')');
+            open && matches!(name, Some("rgb" | "rgba")) && out[k..].matches(',').count() < 3
+        });
+        let at = if whole {
+            at.round().clamp(0.0, 255.0)
+        } else {
+            at
+        };
+        out.push_str(&crate::cssom_value::num(at));
+        out.push_str(unit);
+        (x, y) = (rest, rest2);
+    }
+}
+
+/// How much of `text` comes before its first number.
+fn literal(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let digit = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_digit);
+    let mut i = 0;
+    while i < bytes.len() {
+        let word = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-');
+        let start = match bytes[i] {
+            b'-' | b'+' => digit(i + 1) || bytes.get(i + 1) == Some(&b'.') && digit(i + 2),
+            b'.' => digit(i + 1),
+            c => c.is_ascii_digit(),
+        };
+        if start && !word {
+            return i;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// The number `text` starts with, its unit and what follows.
+fn number(text: &str) -> Option<(f64, &str, &str)> {
+    let digits = text
+        .char_indices()
+        .find(|&(i, c)| !(c.is_ascii_digit() || c == '.' || i == 0 && matches!(c, '-' | '+')))
+        .map_or(text.len(), |(i, _)| i);
+    let value = text[..digits].parse().ok()?;
+    let unit = text[digits..]
+        .find(|c: char| !(c.is_ascii_alphabetic() || c == '%'))
+        .map_or(text.len(), |i| digits + i);
+    Some((value, &text[digits..unit], &text[unit..]))
 }
