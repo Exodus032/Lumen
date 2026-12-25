@@ -1150,3 +1150,21 @@ fn calls_with_the_required_arguments_pass() {
     );
     assert_eq!(f.eval("refused"), "");
 }
+
+/// The interfaces' accessors take the window's own objects (Notion's consent
+/// script reads the languages this way).
+#[test]
+fn accessors_take_the_windows_objects() {
+    let mut f = fixture();
+    f.run(ATTEMPT);
+    f.run("const read = (C, k, o) => Reflect.apply(Object.getOwnPropertyDescriptor(C.prototype, k).get, o, []);");
+    check(
+        &mut f,
+        &[
+            ("[read(Navigator, 'language', navigator) === navigator.language, read(Navigator, 'languages', navigator).length > 0, read(Navigator, 'webdriver', navigator), read(Navigator, 'userAgent', clientInformation) === navigator.userAgent].join()", "true,true,false,true"),
+            ("[read(Screen, 'width', screen) === screen.width, read(Performance, 'timeOrigin', performance) === performance.timeOrigin, typeof read(History, 'length', history), read(Document, 'readyState', document), typeof read(Storage, 'length', localStorage)].join()", "true,true,number,loading,number"),
+            ("read(Navigator, 'language', {})", "TypeError: Illegal invocation"),
+            ("read(Navigator, 'language', Navigator.prototype)", "TypeError: Illegal invocation"),
+        ],
+    );
+}

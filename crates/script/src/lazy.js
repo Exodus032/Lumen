@@ -7753,7 +7753,7 @@ for (const [C, tag] of [[Navigator, 'Navigator'], [Screen, 'Screen'], [Crypto, '
 // empty in Chrome; own properties are a well-known automation tell); the
 // getters throw "Illegal invocation" off a navigator.
 const navigatorObj = Object.create(Navigator.prototype);
-const navigatorProxy = (Object.getOwnPropertyDescriptor(G, 'navigator') || {}).value;
+const navigatorProxy = I.navigatorProxy;
 for (const k of Reflect.ownKeys(navigatorMembers)) {
   const d = Object.getOwnPropertyDescriptor(navigatorMembers, k);
   let desc;

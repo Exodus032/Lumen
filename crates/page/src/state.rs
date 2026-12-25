@@ -2367,19 +2367,13 @@ impl DocState {
         }
     }
 
-    /// Whether the `<img>` `img` has attributes or a `<picture>` that should
-    /// give it a source.
+    /// Whether the `<img>` `img` has a `src`: without one Chromium reports no
+    /// missing source, whatever `srcset` and `<picture>` say (lazy loaders
+    /// leave those empty, ESPN's by the dozen).
     fn names_source(&self, img: NodeId) -> bool {
-        let is = |n: NodeId, name: &str| self.doc.element(n).is_some_and(|e| e.is(name));
         self.doc
             .element(img)
-            .is_some_and(|e| e.is("img") && (e.has_attr("src") || e.has_attr("srcset")))
-            || (is(img, "img")
-                && self
-                    .doc
-                    .node(img)
-                    .parent()
-                    .is_some_and(|p| is(p, "picture")))
+            .is_some_and(|e| e.is("img") && e.has_attr("src"))
     }
 
     /// The image another element shows of `source`.
