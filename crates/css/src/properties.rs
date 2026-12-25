@@ -13,15 +13,16 @@ use cssparser::{Parser, Token};
 use lumen_common::Url;
 use lumen_common::flow::{Flow, WritingMode};
 use lumen_common::matrix::Mat4;
+use lumen_common::shape::{Control, ControlOrigin, ShapeCommand};
 use lumen_common::style::{
     Appearance, BackgroundClip, BorderCollapse, BorderStyle, BoxShadow, BoxSizing, CaptionSide,
     Clear, Color, ColorScheme, ContainerType, ContentDistribution, CounterChange, Cursor,
     Direction, Display, FilterOp, FlexDirection, FlexWrap, Float, FontFamily, FontStyle,
     GridAutoFlow, ItemAlignment, ListStylePosition, ListStyleType, ObjectFit, Overflow,
-    OverflowWrap, PointerEvents, Position, ScrollbarWidth, TableLayout, TextAlign, TextBoxTrim,
-    TextDecorationLine, TextDecorationStyle, TextEdgeOver, TextEdgeUnder, TextOverflow,
-    TextTransform, TextWrapStyle, UnderlinePosition, UnicodeBidi, UserSelect, Visibility,
-    WhiteSpace, WordBreak,
+    OverflowWrap, PointerEvents, Position, ScrollbarWidth, SizeBasis, TableLayout, TextAlign,
+    TextBoxTrim, TextDecorationLine, TextDecorationStyle, TextEdgeOver, TextEdgeUnder,
+    TextOverflow, TextTransform, TextWrapStyle, UnderlinePosition, UnicodeBidi, UserSelect,
+    Visibility, WhiteSpace, WordBreak,
 };
 use lumen_common::style::{
     AreaKeyword, AreaKeywordKind, AreaTrack, PositionAnchor, PositionArea, TryOption, TryOrder,
@@ -1061,6 +1062,11 @@ pub(crate) enum ClipPathSpec {
         insets: [LenSpec; 4],
         radii: [LenSpec; 4],
     },
+    Shape {
+        even: bool,
+        from: (LenSpec, LenSpec),
+        commands: Vec<ShapeCommand<LenSpec>>,
+    },
     Circle(RadiusSpec, layers::PosSpec, layers::PosSpec),
     Ellipse(RadiusSpec, RadiusSpec, layers::PosSpec, layers::PosSpec),
     Polygon(Vec<(LenSpec, LenSpec)>),
@@ -1397,6 +1403,133 @@ fn round_radii(i: &mut Parser<'_>) -> PResult<[LenSpec; 4]> {
     Ok(radii)
 }
 
+/// A `<position>` as lengths from the top left corner.
+fn shape_position(i: &mut Parser<'_>) -> PResult<(LenSpec, LenSpec)> {
+    let (x, y) = layers::position(i)?;
+    let of = |p: layers::PosSpec| {
+        if !p.from_end {
+            return p.len;
+        }
+        let len = match p.len {
+            LenSpec::Calc(c) => (*c).clone(),
+            LenSpec::Len(l) => Calc::Len(l),
+            _ => Calc::Len(Len::ZERO),
+        };
+        let less = Calc::Mul(Box::new(len), Box::new(Calc::Num(-1.0)));
+        LenSpec::Calc(Arc::new(Calc::Add(
+            Box::new(Calc::Len(Len::pct(1.0))),
+            Box::new(less),
+        )))
+    };
+    Ok((of(x), of(y)))
+}
+
+/// One command of `shape()`.
+fn shape_command(i: &mut Parser<'_>) -> PResult<ShapeCommand<LenSpec>> {
+    use ShapeCommand as C;
+    let name = ident_lower(i)?;
+    if name == "close" {
+        return Ok(C::Close);
+    }
+    let by = kw(i, |s| match s {
+        "to" => Some(false),
+        "by" => Some(true),
+        _ => None,
+    })?;
+    let pair = |i: &mut Parser<'_>| -> PResult<(LenSpec, LenSpec)> {
+        Ok((parse_length(i, LP)?, parse_length(i, LP)?))
+    };
+    let side = |i: &mut Parser<'_>, sides: [&str; 3]| -> PResult<LenSpec> {
+        if !by && let Ok(at) = i.try_parse(|i| kw(i, |s| sides.iter().position(|k| *k == s))) {
+            return Ok(LenSpec::Len(Len::pct(at as f32 / 2.0)));
+        }
+        parse_length(i, LP)
+    };
+    match name.as_str() {
+        "hline" => {
+            let to = side(i, ["left", "center", "right"])?;
+            return Ok(C::Horizontal { by, to });
+        }
+        "vline" => {
+            let to = side(i, ["top", "center", "bottom"])?;
+            return Ok(C::Vertical { by, to });
+        }
+        _ => {}
+    }
+    let to = if by { pair(i)? } else { shape_position(i)? };
+    let control = |i: &mut Parser<'_>| -> PResult<Control<LenSpec>> {
+        let at = match i.try_parse(pair) {
+            Ok(p) => p,
+            Err(_) => shape_position(i)?,
+        };
+        let from = if try_kw(i, "from") {
+            Some(kw(i, |s| match s {
+                "start" => Some(ControlOrigin::Start),
+                "end" => Some(ControlOrigin::End),
+                "origin" => Some(ControlOrigin::Origin),
+                _ => None,
+            })?)
+        } else {
+            None
+        };
+        Ok(Control { at, from })
+    };
+    Ok(match name.as_str() {
+        "move" => C::Move { by, to },
+        "line" => C::Line { by, to },
+        "curve" => {
+            kw(i, |s| (s == "with").then_some(()))?;
+            let first = control(i)?;
+            let more = i.try_parse(|i| i.expect_delim('/')).is_ok();
+            let second = if more { Some(control(i)?) } else { None };
+            C::Curve {
+                by,
+                to,
+                first,
+                second,
+            }
+        }
+        "smooth" => {
+            let second = if try_kw(i, "with") {
+                Some(control(i)?)
+            } else {
+                None
+            };
+            C::Smooth { by, to, second }
+        }
+        "arc" => {
+            kw(i, |s| (s == "of").then_some(()))?;
+            let rx = parse_length(i, LP)?;
+            let ry = i.try_parse(|i| parse_length(i, LP));
+            let (mut clockwise, mut large, mut rotate) = (None, None, None);
+            while !i.is_exhausted() {
+                let start = i.state();
+                let Ok(word) = ident_lower(i) else {
+                    i.reset(&start);
+                    break;
+                };
+                match word.as_str() {
+                    "cw" | "ccw" if clockwise.is_none() => clockwise = Some(word == "cw"),
+                    "large" | "small" if large.is_none() => large = Some(word == "large"),
+                    "rotate" if rotate.is_none() => {
+                        rotate = Some(crate::values::parse_angle(i)?);
+                    }
+                    _ => return fail(),
+                }
+            }
+            C::Arc {
+                by,
+                to,
+                radii: (rx.clone(), ry.unwrap_or(rx)),
+                clockwise: clockwise.unwrap_or(false),
+                large: large.unwrap_or(false),
+                rotate: rotate.unwrap_or(0.0),
+            }
+        }
+        _ => return fail(),
+    })
+}
+
 fn basic_shape(input: &mut Parser<'_>) -> PResult<ClipPathSpec> {
     let name = lower(&input.expect_function()?.clone()).to_string();
     // A right or bottom edge given from the opposite side, as an inset.
@@ -1494,6 +1627,23 @@ fn basic_shape(input: &mut Parser<'_>) -> PResult<ClipPathSpec> {
                     return fail();
                 };
                 ClipPathSpec::Path(d.into(), points.into())
+            }
+            "shape" => {
+                let rule = i.try_parse(|i| {
+                    kw(i, |s| match s {
+                        "nonzero" => Some(false),
+                        "evenodd" => Some(true),
+                        _ => None,
+                    })
+                });
+                kw(i, |s| (s == "from").then_some(()))?;
+                let from = shape_position(i)?;
+                i.expect_comma()?;
+                ClipPathSpec::Shape {
+                    even: rule.unwrap_or(false),
+                    from,
+                    commands: i.parse_comma_separated(shape_command)?,
+                }
             }
             _ => return fail(),
         })
@@ -1679,22 +1829,57 @@ fn container_names(input: &mut Parser<'_>) -> PResult<Arc<[Arc<str>]>> {
     Ok(names.into())
 }
 
+/// `container-type: normal | [ size | inline-size ] || scroll-state ||
+/// anchored`.
+fn container_type(input: &mut Parser<'_>) -> PResult<Value> {
+    if try_kw(input, "normal") {
+        return Ok(Value::ContainerType(ContainerType::Normal));
+    }
+    let (mut size, mut others) = (None, [false; 2]);
+    while let Ok(word) = input.try_parse(crate::values::ident_lower) {
+        let new = match word.as_str() {
+            "size" => size.replace(ContainerType::Size).is_none(),
+            "inline-size" => size.replace(ContainerType::InlineSize).is_none(),
+            "scroll-state" => !std::mem::replace(&mut others[0], true),
+            "anchored" => !std::mem::replace(&mut others[1], true),
+            _ => false,
+        };
+        if !new {
+            return fail();
+        }
+    }
+    if size.is_none() && others == [false; 2] {
+        return fail();
+    }
+    let value = Value::ContainerType(size.unwrap_or(ContainerType::Normal));
+    if others == [false; 2] {
+        return Ok(value);
+    }
+    let words = [
+        match size {
+            Some(ContainerType::Size) => "size",
+            Some(_) => "inline-size",
+            None => "",
+        },
+        if others[0] { "scroll-state" } else { "" },
+        if others[1] { "anchored" } else { "" },
+    ];
+    let text = words.iter().filter(|w| !w.is_empty()).copied();
+    let text = text.collect::<Vec<_>>().join(" ");
+    Ok(Value::WithText(Box::new(value), text.into()))
+}
+
 /// `container: <'container-name'> [ / <'container-type'> ]?`.
 fn container(input: &mut Parser<'_>) -> PResult<Expanded> {
     let names = container_names(input)?;
     let ty = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
-        kw(input, |s| match s {
-            "normal" => Some(ContainerType::Normal),
-            "inline-size" => Some(ContainerType::InlineSize),
-            "size" => Some(ContainerType::Size),
-            _ => None,
-        })?
+        container_type(input)?
     } else {
-        ContainerType::Normal
+        Value::ContainerType(ContainerType::Normal)
     };
     Ok(vec![
         (P::ContainerName, Value::ContainerNames(names)),
-        (P::ContainerType, Value::ContainerType(ty)),
+        (P::ContainerType, ty),
     ])
 }
 
@@ -2067,6 +2252,10 @@ fn size(input: &mut Parser<'_>, none_kw: bool) -> PResult<LenSpec> {
             "none" if none_kw => Ok(LenSpec::Auto),
             _ => fail(),
         };
+    }
+    if let Ok(v) = input.try_parse(crate::values::parse_calc_size) {
+        let auto = matches!(&v, LenSpec::OfSize(size) if size.0 == SizeBasis::Auto);
+        return if auto && none_kw { fail() } else { Ok(v) };
     }
     parse_length(input, LP_NONNEG)
 }
@@ -3421,8 +3610,8 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
                 | "slider-vertical"
                 | "square-button"
                 | "textarea"
-                | "textfield"
-                | "base-select" => Appearance::Auto,
+                | "textfield" => Appearance::Auto,
+                "base-select" => Appearance::Base,
                 _ => return None,
             })
         })?),
@@ -3447,12 +3636,7 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
             Ok(_) => return fail(),
             Err(_) => V::Length(parse_length(input, LP_NONNEG)?),
         },
-        P::ContainerType => V::ContainerType(kw(input, |s| match s {
-            "normal" => Some(ContainerType::Normal),
-            "inline-size" => Some(ContainerType::InlineSize),
-            "size" => Some(ContainerType::Size),
-            _ => None,
-        })?),
+        P::ContainerType => container_type(input)?,
         P::ContainerName => V::ContainerNames(container_names(input)?),
         // First layer's box (Lumen paints the first layers only).
         P::BackgroundClip => V::BackgroundClip(first_layer(input, |i| {
@@ -3461,6 +3645,7 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
                 "padding-box" => Some(BackgroundClip::PaddingBox),
                 "content-box" => Some(BackgroundClip::ContentBox),
                 "text" => Some(BackgroundClip::Text),
+                "border-area" => Some(BackgroundClip::BorderArea),
                 _ => None,
             })
         })?),

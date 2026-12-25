@@ -12,7 +12,7 @@ use lumen_common::layout::{
 };
 use lumen_common::style::{
     BorderStyle, ComputedStyle, ContainerSize, ContainerType, CornerRadius, Direction, Display,
-    ListStyleType, Overflow,
+    FlexDirection, GapRule, ListStyleType, Overflow, Position,
 };
 use lumen_common::text::FontMetrics;
 use taffy::NodeId;
@@ -214,6 +214,89 @@ struct LineEmit<'c> {
     stack: Vec<OpenBox>,
 }
 
+/// A rule in a gap: where its middle is across, and from where to where it
+/// goes along.
+type GapLine = (f32, f32, f32);
+
+/// The lines between the tracks `own`, along the tracks `other`, but where
+/// an item (`[own start, own end, other start, other end]`, lines counted
+/// from 1) spans the gap.
+fn track_gaps(
+    own: &[taffy::Line<f32>],
+    other: &[taffy::Line<f32>],
+    items: &[[u16; 4]],
+) -> Vec<GapLine> {
+    let mut out = Vec::new();
+    for (i, pair) in own.windows(2).enumerate() {
+        let at = (pair[0].end + pair[1].start) / 2.0;
+        // The grid line in this gap, from 1.
+        let line = i as u16 + 2;
+        let mut open: Option<(f32, f32)> = None;
+        for (k, t) in other.iter().enumerate() {
+            let track = k as u16 + 1;
+            let spanned = items
+                .iter()
+                .any(|s| s[0] < line && line < s[1] && s[2] <= track && track < s[3]);
+            open = match (spanned, open) {
+                (false, None) => Some((t.start, t.end)),
+                (false, Some((from, _))) => Some((from, t.end)),
+                (true, done) => {
+                    out.extend(done.map(|(from, to)| (at, from, to)));
+                    None
+                }
+            };
+        }
+        out.extend(open.map(|(from, to)| (at, from, to)));
+    }
+    out
+}
+
+/// The lines between the items of a flex container (`[main start, main end,
+/// cross start, cross end]`), and between its lines.
+fn flex_gaps(
+    boxes: Vec<[f32; 4]>,
+    main: (f32, f32),
+    cross: (f32, f32),
+) -> (Vec<GapLine>, Vec<GapLine>) {
+    let mut lines: Vec<Vec<[f32; 4]>> = Vec::new();
+    for b in boxes {
+        // Along the line either way (`row-reverse`).
+        let joins = lines.last().is_some_and(|l| {
+            let last = l[l.len() - 1];
+            let on = b[2] < last[3] && b[3] > last[2] || b[2] == last[2];
+            on && (b[0] >= last[1] - 0.01 || b[1] <= last[0] + 0.01)
+        });
+        match lines.last_mut().filter(|_| joins) {
+            Some(l) => l.push(b),
+            None => lines.push(vec![b]),
+        }
+    }
+    for l in &mut lines {
+        l.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    }
+    let extent = |l: &[[f32; 4]]| {
+        let from = l.iter().map(|b| b[2]).fold(f32::MAX, f32::min);
+        let to = l.iter().map(|b| b[3]).fold(f32::MIN, f32::max);
+        (from, to)
+    };
+    lines.sort_by(|a, b| extent(a).0.total_cmp(&extent(b).0));
+    let single = lines.len() == 1;
+    let mut between = Vec::new();
+    for l in &lines {
+        let (from, to) = if single {
+            (cross.0, cross.0 + cross.1)
+        } else {
+            extent(l)
+        };
+        between.extend(l.windows(2).map(|p| ((p[0][1] + p[1][0]) / 2.0, from, to)));
+    }
+    let across = lines.windows(2).map(|p| {
+        let at = (extent(&p[0]).1 + extent(&p[1]).0) / 2.0;
+        (at, main.0, main.0 + main.1)
+    });
+    (between, across.collect())
+}
+
 impl<'a> Emitter<'a> {
     /// `pos`: absolute border-box origins ([`absolute_positions`]).
     pub fn new(
@@ -371,12 +454,134 @@ impl<'a> Emitter<'a> {
                 self.emit_columns(cd, frag, origin, &layout, &children);
             }
             _ => {
+                if matches!(kind, BoxKind::Grid | BoxKind::Flex) {
+                    self.emit_gap_rules(id, frag, origin, &layout, &children);
+                }
                 for &c in &children {
                     self.emit_box(c, Some(frag));
                 }
             }
         }
         frag
+    }
+
+    /// The `column-rule` and `row-rule` lines of a grid or flex container:
+    /// in the middle of each gap, interrupted by what spans it.
+    fn emit_gap_rules(
+        &mut self,
+        id: NodeId,
+        frag: FragmentId,
+        origin: taffy::Point<f32>,
+        layout: &taffy::Layout,
+        children: &[NodeId],
+    ) {
+        let style = self.tree.node(id).style.clone();
+        let columns = GapRule {
+            width: style.column_rule_width,
+            style: style.column_rule_style,
+            color: style.column_rule_color,
+        };
+        let shown = |r: &GapRule| {
+            r.width > 0.0
+                && !matches!(r.style, BorderStyle::None | BorderStyle::Hidden)
+                && !r.color.is_transparent()
+        };
+        let columns = Some(columns).filter(shown);
+        let rows = style.row_rule.as_deref().copied().filter(shown);
+        if columns.is_none() && rows.is_none() {
+            return;
+        }
+        // Lines across: `(center, from, to)`, in the box.
+        let (upright, level): (Vec<GapLine>, Vec<GapLine>);
+        let content = (
+            (
+                layout.border.left + layout.padding.left,
+                layout.border.top + layout.padding.top,
+            ),
+            (layout.content_box_width(), layout.content_box_height()),
+        );
+        if let Some(taffy::DetailedLayoutInfo::Grid(g)) = self.tree.grids.get(&id) {
+            let spans = |at: fn(&taffy::DetailedGridItemsInfo) -> [u16; 4]| -> Vec<[u16; 4]> {
+                g.items.iter().map(at).collect()
+            };
+            let across = spans(|i| [i.column_start, i.column_end, i.row_start, i.row_end]);
+            upright = track_gaps(&g.columns.positions, &g.rows.positions, &across);
+            let along = spans(|i| [i.row_start, i.row_end, i.column_start, i.column_end]);
+            level = track_gaps(&g.rows.positions, &g.columns.positions, &along);
+        } else {
+            let row = matches!(
+                style.flex_direction,
+                FlexDirection::Row | FlexDirection::RowReverse
+            );
+            let boxes: Vec<[f32; 4]> = children
+                .iter()
+                .map(|&c| self.tree.node(c))
+                .filter(|n| !matches!(n.style.position, Position::Absolute | Position::Fixed))
+                .map(|n| {
+                    let (l, m) = (&n.layout, &n.layout.margin);
+                    let x = (l.location.x - m.left, l.location.x + l.size.width + m.right);
+                    let y = (
+                        l.location.y - m.top,
+                        l.location.y + l.size.height + m.bottom,
+                    );
+                    let (main, cross) = if row { (x, y) } else { (y, x) };
+                    [main.0, main.1, cross.0, cross.1]
+                })
+                .collect();
+            let (from, size) = content;
+            let (main, cross) = if row {
+                ((from.0, size.0), (from.1, size.1))
+            } else {
+                ((from.1, size.1), (from.0, size.0))
+            };
+            let (between, lines) = flex_gaps(boxes, main, cross);
+            (upright, level) = if row {
+                (between, lines)
+            } else {
+                (lines, between)
+            };
+        }
+        for (rule, lines, vertical) in [(columns, upright, true), (rows, level, false)] {
+            let Some(rule) = rule else { continue };
+            for (at, from, to) in lines {
+                let mut style = ComputedStyle {
+                    display: Display::Block,
+                    ..Default::default()
+                };
+                let start = at - rule.width / 2.0;
+                let (rect, border) = if vertical {
+                    style.border_width.left = rule.width;
+                    style.border_style.left = rule.style;
+                    style.border_color.left = rule.color;
+                    (
+                        Rect::new(origin.x + start, origin.y + from, rule.width, to - from),
+                        EdgeSizes::new(0.0, 0.0, 0.0, rule.width),
+                    )
+                } else {
+                    style.border_width.top = rule.width;
+                    style.border_style.top = rule.style;
+                    style.border_color.top = rule.color;
+                    (
+                        Rect::new(origin.x + from, origin.y + start, to - from, rule.width),
+                        EdgeSizes::new(rule.width, 0.0, 0.0, 0.0),
+                    )
+                };
+                self.push(
+                    Some(frag),
+                    Fragment {
+                        node: None,
+                        style: Arc::new(style),
+                        rect,
+                        border,
+                        padding: EdgeSizes::ZERO,
+                        kind: FragmentKind::Box,
+                        margin: EdgeSizes::ZERO,
+                        sub: [0; 4],
+                        children: Vec::new(),
+                    },
+                );
+            }
+        }
     }
 
     /// Emit the box `id` of another writing mode, whose border box is
@@ -1654,6 +1859,7 @@ pub(crate) fn container_sizes(frags: &[Fragment]) -> HashMap<DomId, ContainerSiz
                     ContainerSize {
                         width: size.width,
                         height: size.height,
+                        ..Default::default()
                     },
                 )
             })

@@ -36,7 +36,11 @@ const SYNCED: ElementState = ElementState::CHECKED
     .union(ElementState::PLACEHOLDER_SHOWN)
     .union(ElementState::DEFAULT)
     .union(ElementState::VALID)
-    .union(ElementState::INVALID);
+    .union(ElementState::INVALID)
+    .union(ElementState::IN_RANGE)
+    .union(ElementState::OUT_OF_RANGE)
+    .union(ElementState::USER_VALID)
+    .union(ElementState::USER_INVALID);
 
 /// Form-relevant HTML elements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,7 +311,7 @@ pub(crate) fn form_owner(doc: &Document, id: NodeId) -> Option<NodeId> {
 
 /// The form's listed elements in tree order (`form.elements`, which leaves
 /// out image buttons; `with_images` keeps them for submission).
-fn listed_of(doc: &Document, form: NodeId, with_images: bool) -> Vec<NodeId> {
+pub(crate) fn listed_of(doc: &Document, form: NodeId, with_images: bool) -> Vec<NodeId> {
     let root = tree_root(doc, form);
     doc.descendants(root)
         .filter(|&n| {
@@ -1456,6 +1460,25 @@ pub(crate) fn sync_tree(doc: &mut Document, root: NodeId, patterns: &Patterns) -
             } else {
                 on = on.union(ElementState::INVALID);
                 invalid.push(id);
+            }
+            if doc.control(id).is_some_and(|c| c.touched) {
+                on = on.union(if flags.is_valid() {
+                    ElementState::USER_VALID
+                } else {
+                    ElementState::USER_INVALID
+                });
+            }
+            let limited = matches!(k, Kind::Input(t) if t == InputType::Range
+                || (t == InputType::Number || Kind::Input(t).is_date_time())
+                    && (el.has_attr("min") || el.has_attr("max")));
+            if limited {
+                let out = ValidityFlags::RANGE_UNDERFLOW;
+                let out = flags.contains(out) || flags.contains(ValidityFlags::RANGE_OVERFLOW);
+                on = on.union(if out {
+                    ElementState::OUT_OF_RANGE
+                } else {
+                    ElementState::IN_RANGE
+                });
             }
         }
         updates.push((id, on, mask));

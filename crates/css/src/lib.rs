@@ -92,6 +92,7 @@ mod other;
 mod properties;
 mod selectors;
 mod sheet;
+mod subst;
 mod values;
 
 use std::collections::HashMap;
@@ -102,8 +103,8 @@ use lumen_common::dom::{ChangeLog, Document, NodeId};
 use lumen_common::style::DrivenAnimation;
 use lumen_common::style::{
     Color, ColorOrigin, ColorScheme, ComputedStyle, CssDecl, FontFace, MediaContext, MotionControl,
-    MotionTarget, PageStyle, ScriptAnimation, StyleDamage, StyleEngine, StyleInput, StyleMap,
-    StyleOrigin, Stylesheet,
+    MotionTarget, PageStyle, PseudoElement, ScriptAnimation, StyleDamage, StyleEngine, StyleInput,
+    StyleMap, StyleOrigin, Stylesheet,
 };
 use lumen_common::{Error, Result, Url};
 
@@ -267,6 +268,16 @@ impl StyleEngine for CssEngine {
         ))
     }
 
+    fn parse_ua_stylesheet(&self, css: &str, base_url: &Url) -> Arc<dyn Stylesheet> {
+        Arc::new(parse_sheet(
+            css,
+            base_url,
+            StyleOrigin::UserAgent,
+            &[],
+            false,
+        ))
+    }
+
     /// Sheets not created by a `CssEngine` are ignored.
     fn compute_styles(&self, input: &StyleInput<'_>) -> StyleMap {
         let sheets = self.sheets(input);
@@ -290,19 +301,26 @@ impl StyleEngine for CssEngine {
         cascade::set_animation(styles, base, animation);
     }
 
-    fn remove_animation(&self, styles: &mut StyleMap, node: NodeId, id: u32) {
-        cascade::remove_animation(styles, node, id);
+    fn remove_animation(
+        &self,
+        styles: &mut StyleMap,
+        node: NodeId,
+        pseudo: Option<PseudoElement>,
+        id: u32,
+    ) {
+        cascade::remove_animation(styles, node, pseudo, id);
     }
 
     fn control_motion(
         &self,
         styles: &mut StyleMap,
         node: NodeId,
+        pseudo: Option<PseudoElement>,
         name: &str,
         transition: bool,
         control: MotionControl,
     ) {
-        cascade::control_motion(styles, node, name, transition, control);
+        cascade::control_motion(styles, (node, pseudo), name, transition, control);
     }
 
     fn restyle(

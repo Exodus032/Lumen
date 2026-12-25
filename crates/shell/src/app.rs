@@ -6348,6 +6348,7 @@ mod tests {
             pixels: vec![0, 0, 0, 255],
             vector: None,
             natural_size: true,
+            inner: None,
             animation: Some(Arc::new(animation)),
             origin_clean: true,
         })

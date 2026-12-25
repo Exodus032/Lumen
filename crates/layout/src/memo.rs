@@ -29,7 +29,7 @@
 //! control. Scrollable overflow is not compared: nothing in layout depends
 //! on it, and the page's scroll ranges are recomputed from the fragments.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use lumen_common::dom::{Document, NodeId as DomId};
 use lumen_common::layout::{Fragment, LayoutInput, LayoutMemo, LayoutTree};
@@ -98,11 +98,51 @@ pub(crate) struct Memo {
     /// `calls.len()` after the last compaction: patches append the calls
     /// of their records and orphan the replaced ones.
     compacted: usize,
-    /// Some box is trimmed by an ancestor's `text-box-trim`, or
-    /// uses anchor positioning: anchors and the boxes placed
-    /// against them can be anywhere, so nothing (not even a layout
-    /// boundary) is relaid out on its own.
-    pub anchors: bool,
+    pub reach: Reach,
+}
+
+/// Boxes that depend on others outside their own subtree.
+#[derive(Debug, Default)]
+pub(crate) enum Reach {
+    #[default]
+    None,
+    /// Anchors and the boxes placed against them: what holds none of them
+    /// is relaid out on its own as ever (its box stays where it was, and
+    /// so do they).
+    Anchors(HashSet<DomId>),
+    /// Some box is trimmed by an ancestor's `text-box-trim`: nothing (not
+    /// even a layout boundary) is relaid out on its own.
+    Everything,
+}
+
+impl Reach {
+    /// The elements in `tree` that anchor positioning ties together, with
+    /// all their ancestors.
+    pub fn of(tree: &BoxTree, doc: &Document) -> Reach {
+        if tree.trims_across {
+            return Reach::Everything;
+        }
+        let Some(st) = &tree.anchors else {
+            return Reach::None;
+        };
+        let mut all = HashSet::new();
+        for el in st.elements(tree) {
+            let mut at = Some(el);
+            while let Some(n) = at.filter(|&n| all.insert(n)) {
+                at = doc.flat_parent(n);
+            }
+        }
+        Reach::Anchors(all)
+    }
+
+    /// Whether `el` can be relaid out on its own.
+    pub fn leaves(&self, el: DomId) -> bool {
+        match self {
+            Reach::None => true,
+            Reach::Anchors(held) => !held.contains(&el),
+            Reach::Everything => false,
+        }
+    }
 }
 
 impl Memo {
@@ -110,7 +150,7 @@ impl Memo {
     /// boundaries laid out on their own (`out.memo`), which replace main
     /// pass records of the same elements (those subtrees were emitted from
     /// their own pass).
-    pub fn attach(out: &mut LayoutTree, mut main: Records, anchors: bool) {
+    pub fn attach(out: &mut LayoutTree, mut main: Records, reach: Reach) {
         if let Some(extra) = out.memo.take::<Records>() {
             main.absorb(extra);
         }
@@ -120,7 +160,7 @@ impl Memo {
             calls: main.calls,
             records,
             compacted: 0,
-            anchors,
+            reach,
         };
         // Keep only the recorded boxes' calls.
         memo.rebuild();
@@ -351,7 +391,7 @@ pub(crate) fn replay(
     el: DomId,
     boundaries: Option<&Boundaries<'_>>,
 ) -> Option<Replayed> {
-    if memo.anchors {
+    if !memo.reach.leaves(el) {
         return None;
     }
     let item_of = eligible(input.document, input.styles, el)?;

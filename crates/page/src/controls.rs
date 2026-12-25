@@ -197,11 +197,30 @@ impl Engine {
 
     /// `input` (plain `Event`) then `change` — checkboxes, radios, selects, ranges.
     pub(crate) fn fire_input_change(&mut self, node: NodeId) {
+        self.touch(&[node]);
         self.fire(node, "input", true, false, EventDetail::None);
         self.fire(node, "change", true, false, EventDetail::None);
     }
 
+    /// The user changed `controls`, or tried to submit them
+    /// (`:user-valid`, `:user-invalid`).
+    fn touch(&mut self, controls: &[NodeId]) {
+        let Some(state) = self.state() else { return };
+        let mut st = state.borrow_mut();
+        let mut new = false;
+        for &n in controls {
+            if !st.doc.control(n).is_some_and(|c| c.touched) {
+                st.doc.control_mut(n).touched = true;
+                new = true;
+            }
+        }
+        if new {
+            st.sync_forms_flags();
+        }
+    }
+
     fn fire_change(&mut self, node: NodeId) {
+        self.touch(&[node]);
         self.fire(node, "change", true, false, EventDetail::None);
     }
 
@@ -274,6 +293,9 @@ impl Engine {
     /// Keys for a focused form control after an uncanceled `keydown`:
     /// `Some(consumed)`, or `None` when the control does not handle the key.
     pub(crate) fn control_key(&mut self, key: KeyEvent) -> Option<bool> {
+        if self.base_picker_key(key) {
+            return Some(true);
+        }
         let (el, kind) = self.focused_control()?;
         if kind.is_date_time() || kind == Kind::Input(InputType::Color) {
             return self.date_key(el, key);
@@ -1391,6 +1413,8 @@ impl Engine {
         if !novalidate {
             state.borrow_mut().sync_forms_pending();
             self.refresh_patterns();
+            let all = forms::listed_of(&state.borrow().doc, form, true);
+            self.touch(&all);
             let invalid = forms::invalid_controls(&state.borrow().doc, form);
             if !invalid.is_empty() {
                 let mut shown = false;

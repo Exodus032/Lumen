@@ -274,6 +274,7 @@ fn fn_zero(name: &str, outer: Zero) -> Zero {
         | "translate3d"
         | "perspective"
         | "polygon"
+        | "shape"
         | "inset"
         | "circle"
         | "ellipse"
@@ -524,7 +525,7 @@ fn function(p: &mut Parser<'_>, name: &str, ctx: Ctx<'_>, out: &mut String) {
             out.push_str(&quote(&inner));
             out.push(')');
         }
-        "var" | "env" | "attr" => {
+        "var" | "env" | "attr" | "if" | "random" | "sibling-index" | "sibling-count" => {
             out.push_str(name);
             out.push('(');
             out.push_str(&raw_block(p));

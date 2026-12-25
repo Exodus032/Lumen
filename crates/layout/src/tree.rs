@@ -8,7 +8,7 @@ use std::sync::Arc;
 use lumen_common::dom::NodeId as DomId;
 use lumen_common::image::ImageRef;
 use lumen_common::media::VideoSurfaceRef;
-use lumen_common::style::{CalcLength, ComputedStyle, ListStyleType};
+use lumen_common::style::{CalcLength, ComputedStyle, LengthPercentageAuto, ListStyleType};
 use lumen_common::text::ShapedText;
 use taffy::{
     AvailableSpace, BlockContext, Cache, CacheTree, CalcHandle, CoreStyle, Layout,
@@ -215,6 +215,8 @@ pub(crate) struct BoxTree {
     /// The root of a [`crate::turn::Turned`] box: the containing block of
     /// everything out of flow in it.
     pub holds_all: Option<NodeId>,
+    /// The box whose own size `calc-size()` is being asked for.
+    measuring: Option<NodeId>,
     /// Some `text-box-trim` trims a line inside a descendant block: how
     /// that block lays out depends on its ancestors.
     pub trims_across: bool,
@@ -241,6 +243,47 @@ impl BoxTree {
     #[inline]
     pub fn node_mut(&mut self, id: NodeId) -> &mut BoxNode {
         &mut self.nodes[usize::from(id)]
+    }
+
+    /// `calc-size()`: the automatic or intrinsic size as it would be, and
+    /// what the function makes of it.
+    fn calculated_size(&mut self, id: NodeId, inputs: &mut TaffyInput) {
+        let of = |v: LengthPercentageAuto, known: Option<f32>| match v {
+            LengthPercentageAuto::Size(_, f) if known.is_none() => Some(f),
+            _ => None,
+        };
+        let style = &self.nodes[usize::from(id)].style;
+        let known = inputs.known_dimensions;
+        let (w, h) = (of(style.width, known.width), of(style.height, known.height));
+        if w.is_none() && h.is_none() {
+            return;
+        }
+        let node = &self.nodes[usize::from(id)].taffy;
+        let calc = |v, b| self.resolve_calc_value(v, b);
+        let parent = inputs.parent_size.width;
+        let around = (node.padding.resolve_or_zero(parent, calc)
+            + node.border.resolve_or_zero(parent, calc))
+        .sum_axes();
+        let content = node.box_sizing == taffy::BoxSizing::ContentBox;
+        let apply = |f: CalcLength, size: f32, around: f32| {
+            let less = if content { around } else { 0.0 };
+            (f.resolve(size - less) + less).max(around)
+        };
+        let outer = self.measuring.replace(id);
+        let mut probe = TaffyInput {
+            run_mode: RunMode::ComputeSize,
+            ..*inputs
+        };
+        if let Some(f) = w {
+            let own = self.compute_node(id, probe, None).size.width;
+            probe.known_dimensions.width = Some(apply(f, own, around.width));
+        }
+        if let Some(f) = h {
+            let own = self.compute_node(id, probe, None).size.height;
+            probe.known_dimensions.height = Some(apply(f, own, around.height));
+        }
+        self.measuring = outer;
+        inputs.known_dimensions = probe.known_dimensions;
     }
 
     /// Forget a box's cached layout (its style changed between passes).
@@ -282,6 +325,13 @@ impl BoxTree {
                     .resolve_or_zero(parent, calc)
                     .horizontal_axis_sum();
             inputs.known_dimensions.width = Some(pb);
+        }
+        let style = &self.nodes[usize::from(id)].style;
+        if let (LengthPercentageAuto::Size(..), _) | (_, LengthPercentageAuto::Size(..)) =
+            (style.width, style.height)
+            && self.measuring != Some(id)
+        {
+            self.calculated_size(id, &mut inputs);
         }
         // Size containment (`contain: size`, `container-type: size`): the box
         // is as large as an empty one with its `contain-intrinsic-size`; a

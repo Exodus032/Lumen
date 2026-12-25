@@ -92,6 +92,8 @@ pub(crate) enum Drag {
 pub(crate) struct FormUi {
     pub session: Option<EditSession>,
     pub popup: Option<Popup>,
+    /// The select whose page-drawn picker is open.
+    pub base_picker: Option<NodeId>,
     pub drag: Option<Drag>,
     /// The control a `RequestPaste` was sent for.
     pub paste: Option<NodeId>,

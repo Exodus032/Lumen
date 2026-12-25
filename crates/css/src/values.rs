@@ -10,7 +10,7 @@ use std::sync::Arc;
 use cssparser::{ParseError, Parser, Token};
 use lumen_common::style::{
     AnchorFn, AnchorLength, AnchorSide, AnchorSize, CalcLength, Color, ColorOrigin, ColorScheme,
-    ColorSpace,
+    ColorSpace, SizeBasis,
 };
 
 /// Parse result used throughout the crate (our errors carry no payload).
@@ -115,6 +115,14 @@ impl Len {
         };
         Lin::linear(px, 0.0)
     }
+}
+
+/// Whether `unit` (lowercase) is one of a dimension.
+pub(crate) fn is_unit(unit: &str) -> bool {
+    len_from_dimension(1.0, unit).is_some()
+        || degrees(1.0, unit).is_some()
+        || seconds(1.0, unit).is_some()
+        || matches!(unit, "hz" | "khz" | "dpi" | "dpcm" | "dppx" | "x" | "fr")
 }
 
 /// Converts a dimension unit to a [`Len`]; `None` for unknown units.
@@ -321,6 +329,9 @@ pub(crate) enum AnchorFns {
     None,
     Inset,
     Size,
+    /// None, but `size` (in `calc-size()`, where percentages are not of
+    /// it).
+    OfSize,
 }
 
 /// A specified `anchor()` / `anchor-size()`.
@@ -349,6 +360,7 @@ pub(crate) enum MathOp {
     Pow,
     Sqrt,
     Hypot,
+    Progress,
     Log,
     Exp,
 }
@@ -403,6 +415,14 @@ impl MathOp {
             MathOp::Atan2 => x.atan2(y.unwrap_or(1.0)),
             MathOp::Pow => x.powf(y.unwrap_or(1.0)),
             MathOp::Sqrt => x.sqrt(),
+            MathOp::Progress => {
+                let (from, to) = (a[1], a[2]);
+                if from == to {
+                    0.0
+                } else {
+                    ((x - from) / (to - from)).clamp(0.0, 1.0)
+                }
+            }
             MathOp::Hypot => a.iter().map(|v| v * v).sum::<f32>().sqrt(),
             MathOp::Log => match y {
                 Some(b) => x.ln() / b.ln(),
@@ -726,6 +746,7 @@ fn math_op(name: &str) -> Option<(MathOp, usize, usize)> {
         "pow" => (MathOp::Pow, 2, 2),
         "sqrt" => (MathOp::Sqrt, 1, 1),
         "hypot" => (MathOp::Hypot, 1, usize::MAX),
+        "progress" => (MathOp::Progress, 3, 3),
         "log" => (MathOp::Log, 1, 2),
         "exp" => (MathOp::Exp, 1, 1),
         _ => return None,
@@ -920,6 +941,8 @@ fn parse_product(input: &mut Parser<'_>, fns: AnchorFns) -> PResult<(Calc, Kind)
 fn parse_calc_value(input: &mut Parser<'_>, fns: AnchorFns) -> PResult<(Calc, Kind)> {
     match input.next()?.clone() {
         Token::Number { value, .. } => Ok((Calc::Num(value), Kind::Num)),
+        // (Next to `size` there is no room for another basis.)
+        Token::Percentage { .. } if fns == AnchorFns::OfSize => fail(),
         Token::Percentage { unit_value, .. } => Ok((Calc::Len(Len::pct(unit_value)), Kind::Len)),
         Token::Dimension { value, unit, .. } => match len_from_dimension(value, &unit) {
             Some(l) => Ok((Calc::Len(l), Kind::Len)),
@@ -945,6 +968,7 @@ fn parse_calc_value(input: &mut Parser<'_>, fns: AnchorFns) -> PResult<(Calc, Ki
             "infinity" => Ok((Calc::Num(INFINITY), Kind::Num)),
             "-infinity" => Ok((Calc::Num(-INFINITY), Kind::Num)),
             "nan" => Ok((Calc::Num(0.0), Kind::Num)),
+            "size" if fns == AnchorFns::OfSize => Ok((Calc::Len(Len::pct(1.0)), Kind::Len)),
             _ => fail(),
         },
         _ => fail(),
@@ -954,7 +978,7 @@ fn parse_calc_value(input: &mut Parser<'_>, fns: AnchorFns) -> PResult<(Calc, Ki
 fn anchor_fn_allowed(name: &str, fns: AnchorFns) -> bool {
     match &*lower(name) {
         "anchor" => fns == AnchorFns::Inset,
-        "anchor-size" => fns != AnchorFns::None,
+        "anchor-size" => matches!(fns, AnchorFns::Inset | AnchorFns::Size),
         _ => false,
     }
 }
@@ -1082,6 +1106,8 @@ pub(crate) enum LenSpec {
     FitContent,
     /// `stretch`: the containing block's size less the box's margins.
     Stretch,
+    /// `calc-size()`: the calculation, with the size as its percentage.
+    OfSize(Box<(SizeBasis, Arc<Calc>)>),
 }
 
 impl LenSpec {
@@ -1110,6 +1136,7 @@ impl LenSpec {
             | LenSpec::MinContent
             | LenSpec::MaxContent
             | LenSpec::FitContent
+            | LenSpec::OfSize(_)
             | LenSpec::Stretch => {
                 return None;
             }
@@ -1140,6 +1167,7 @@ impl LenSpec {
             | LenSpec::Stretch => false,
             LenSpec::Len(l) => needs_metrics(l.unit),
             LenSpec::Calc(c) => c.needs_metrics(),
+            LenSpec::OfSize(s) => s.1.needs_metrics(),
         }
     }
 
@@ -1153,6 +1181,7 @@ impl LenSpec {
             | LenSpec::Stretch => false,
             LenSpec::Len(l) => matches!(l.unit, Unit::Lh | Unit::Rlh),
             LenSpec::Calc(c) => c.uses_lh_units(),
+            LenSpec::OfSize(s) => s.1.uses_lh_units(),
         }
     }
 
@@ -1167,6 +1196,7 @@ impl LenSpec {
             | LenSpec::Stretch => false,
             LenSpec::Len(l) => is_cq_unit(l.unit),
             LenSpec::Calc(c) => c.uses_cq_units(),
+            LenSpec::OfSize(s) => s.1.uses_cq_units(),
         }
     }
 }
@@ -1194,6 +1224,68 @@ pub(crate) const L_NONNEG: LenOpts = LenOpts {
     percent: false,
     negative: false,
 };
+
+/// `calc-size(<basis>, <calculation>)`.
+pub(crate) fn parse_calc_size(input: &mut Parser<'_>) -> PResult<LenSpec> {
+    input.expect_function_matching("calc-size")?;
+    input.parse_nested_block(|i| {
+        let basis = i.try_parse(|i| -> PResult<Option<SizeBasis>> {
+            Ok(match &*lower(&i.expect_ident()?.clone()) {
+                "auto" => Some(SizeBasis::Auto),
+                "min-content" => Some(SizeBasis::MinContent),
+                "max-content" => Some(SizeBasis::MaxContent),
+                "fit-content" => Some(SizeBasis::FitContent),
+                "any" => None,
+                _ => return fail(),
+            })
+        });
+        let fixed = match basis {
+            Ok(_) => None,
+            // A size of its own: put in for `size`.
+            Err(_) => Some(match parse_sum(i, AnchorFns::None)? {
+                (c, Kind::Len) => c,
+                _ => return fail(),
+            }),
+        };
+        i.expect_comma()?;
+        let sized = !matches!(basis, Ok(None));
+        let fns = if sized {
+            AnchorFns::OfSize
+        } else {
+            AnchorFns::None
+        };
+        let (calc, Kind::Len) = parse_sum(i, fns)? else {
+            return fail();
+        };
+        i.expect_exhausted()?;
+        let calc = Arc::new(Calc::Max(vec![calc, Calc::Len(Len::ZERO)]));
+        Ok(match (basis, fixed) {
+            (Ok(Some(basis)), _) => LenSpec::OfSize(Box::new((basis, calc))),
+            (_, Some(fixed)) => {
+                let mut calc = (*calc).clone();
+                calc.put(&fixed);
+                LenSpec::Calc(Arc::new(calc))
+            }
+            _ => LenSpec::Calc(calc),
+        })
+    })
+}
+
+impl Calc {
+    /// `size` (kept as 100%) becomes `v`.
+    fn put(&mut self, v: &Calc) {
+        match self {
+            Calc::Len(l) if *l == Len::pct(1.0) => *self = v.clone(),
+            Calc::Num(_) | Calc::Len(_) | Calc::Anchor(_) => {}
+            Calc::Add(a, b) | Calc::Mul(a, b) | Calc::Div(a, b) => {
+                a.put(v);
+                b.put(v);
+            }
+            Calc::Min(l) | Calc::Max(l) | Calc::Func(_, l) => l.iter_mut().for_each(|c| c.put(v)),
+            Calc::Clamp(l) => l.iter_mut().for_each(|c| c.put(v)),
+        }
+    }
+}
 
 /// Parse a `<length>` / `<length-percentage>` (incl. math functions).
 pub(crate) fn parse_length(input: &mut Parser<'_>, opts: LenOpts) -> PResult<LenSpec> {
@@ -1799,6 +1891,42 @@ fn parse_color_function(name: &str, input: &mut Parser<'_>) -> PResult<ColorSpec
                 a,
                 oklab_to_rgb(channels[0], c * h.cos(), c * h.sin()),
             )
+        }
+        // The one of black and white that differs most.
+        "contrast-color" => {
+            let c = parse_color(input)?;
+            input.expect_exhausted()?;
+            let c = match c {
+                ColorSpec::Rgba(c) | ColorSpec::Modern(_, c) => c,
+                ColorSpec::System(s) => s.color(ColorScheme::Light),
+                _ => return fail(),
+            };
+            let linear = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.040_45 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            let y = 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b);
+            let white = 1.05 / (y + 0.05) > (y + 0.05) / 0.05;
+            Ok(ColorSpec::Rgba(if white {
+                Color::WHITE
+            } else {
+                Color::BLACK
+            }))
+        }
+        // `color(from <color> srgb r g b / <alpha>)`.
+        "alpha" => {
+            input.expect_ident_matching("from")?;
+            let start = input.position();
+            while input.next().is_ok() {}
+            let text = input.slice_from(start);
+            let (color, alpha) = text.rsplit_once('/').map_or_else(fail, Ok)?;
+            let text = format!("color(from {color} srgb r g b / {alpha})");
+            let mut p = Parser::new(&text);
+            p.parse_entirely(parse_color).map_or_else(|_| fail(), Ok)
         }
         "light-dark" => {
             let light = parse_color(input)?.base().map_or_else(fail, Ok)?;
