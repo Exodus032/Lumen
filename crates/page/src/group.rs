@@ -548,7 +548,8 @@ impl Place {
         let inside = |n: &&Node| {
             let mut between = line(&nodes, n.id).skip(1);
             let foreign = |n: &Node| n.id != self.id && n.host != *host;
-            n.host == *host
+            n.id != self.id
+                && n.host == *host
                 && between.by_ref().take_while(|n| n.id != self.id).any(foreign)
                 && line(&nodes, n.id).any(|n| n.id == self.id)
         };

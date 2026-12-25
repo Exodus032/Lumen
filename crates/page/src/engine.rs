@@ -631,6 +631,8 @@ pub(crate) struct Engine {
     pub(crate) guarded: bool,
     /// The frame whose document asks the user whether to leave.
     pub(crate) asking_frame: Option<NodeId>,
+    /// The next turn without a command ([`Engine::wanted`]).
+    turn_at: Option<Instant>,
 }
 
 /// How an engine that stands on its own ended.
@@ -751,6 +753,7 @@ impl Engine {
             initial: false,
             guarded: false,
             asking_frame: None,
+            turn_at: None,
         }
     }
 
@@ -768,9 +771,10 @@ impl Engine {
             return Some(End::Dropped);
         }
         let started = Instant::now();
-        if pending.is_none() && self.deadline().is_none_or(|t| t > started) {
+        if pending.is_none() && self.turn_at.is_none_or(|t| t > started) {
             return None;
         }
+        self.turn_at = None;
         let mut handled = 0;
         while let Some(mut cmd) = pending.take() {
             match cmd {
@@ -827,12 +831,17 @@ impl Engine {
         }
     }
 
-    /// When the engine next has something to do.
+    /// When the engine next has something to do; it does it when
+    /// [`Self::visit`]ed then.
     pub(crate) fn wanted(&mut self) -> Option<Instant> {
         if self.cmds.queued() || self.ended().is_some() {
             return Some(Instant::now());
         }
-        self.deadline()
+        // (Some deadlines are so long after whenever one asks: the first
+        // answer counts, however often others on this thread have work.)
+        let next = self.deadline();
+        self.turn_at = next.map(|t| self.turn_at.map_or(t, |set| set.min(t)));
+        self.turn_at
     }
 
     /// The earliest moment the loop has work without a command: script

@@ -2677,13 +2677,11 @@ mod tests {
             let tab = TabId::fresh();
             let (tx, rx) = mpsc::channel();
             let (window, sink) = OpenedWindow::new(tab, tx);
-            sink.send(
-                tab,
-                EngineEvent::NavigationCommitted {
-                    url: u("about:blank"),
-                },
-            );
-            sink.send(tab, EngineEvent::FrameReady(frame(0)));
+            if url.is_none_or(|url| url.starts_with("javascript:")) {
+                let url = u("about:blank");
+                sink.send(tab, EngineEvent::NavigationCommitted { url });
+                sink.send(tab, EngineEvent::FrameReady(frame(0)));
+            }
             let engine = self.spawner.spawn(tab, sink);
             std::thread::spawn(move || rx.into_iter().try_for_each(|cmd| engine.send(cmd)));
             let event = EngineEvent::OpenPopup {
