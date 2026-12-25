@@ -1258,7 +1258,7 @@ const METHODS = {
   measureText(text) {
     const k = own(this);
     const t = Object.create(TextMetrics.prototype);
-    Object.defineProperty(t, KEY, { value: measure(k, String(text)), configurable: true });
+    t[KEY] = measure(k, String(text));
     return t;
   },
   drawImage(image, x, y) { recordDrawImage(own(this), arguments); },

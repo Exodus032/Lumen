@@ -259,6 +259,15 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         }
         Ok(())
     });
+    def!("sink", |sh, id: u32, device: String| -> bool {
+        let Some(sink) = crate::mstream::audio_sink(&sh, Some(device)) else {
+            return false;
+        };
+        if let Some(slot) = sh.media.borrow_mut().players.get_mut(&id) {
+            slot.player.set_sink(sink);
+        }
+        true
+    });
     def!("rate", |sh, id: u32, rate: f64| -> Result<()> {
         if let Some(slot) = sh.media.borrow_mut().players.get_mut(&id) {
             slot.player.set_rate(rate);

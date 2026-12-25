@@ -1673,7 +1673,7 @@ impl<'a> OpCtx<'a> {
         let Some(style) = style else {
             return;
         };
-        let Some(spec) = FontSpec::parse(font) else {
+        let Some(spec) = FontSpec::of(font) else {
             return;
         };
         let text = spec.line(content, place.rtl, self.text);

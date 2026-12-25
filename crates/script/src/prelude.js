@@ -1577,6 +1577,7 @@ getters(G, {
 });
 const navigator = lazyObject(() => lazyWin().navigator);
 const performance = lazyObject(() => lazyWin().performance);
+I.navigatorProxy = navigator;
 
 const argsErr = n => new TypeError(`Failed to execute '${n}' on 'Window': 1 argument required, but only 0 present.`);
 const microtask = G.queueMicrotask;

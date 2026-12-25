@@ -254,6 +254,23 @@ fn mp3_and_adts_play() {
     }
 }
 
+/// Another output device in the middle of it (silent, as all tests).
+#[test]
+fn playback_goes_on_at_another_device() {
+    use lumen_common::media::AudioSink;
+    let mut session = Session::open(fixture("fixtures/steps-info.mp3"));
+    session.until_ready();
+    session.player.set_volume(1.0, false);
+    session.player.seek(1.0);
+    session.player.play();
+    session.until("start", |player, _| player.current_time() > 1.2);
+    let other = AudioSink::Device("communications".to_owned());
+    session.player.set_sink(other);
+    session.until("the other device", |player, _| player.current_time() > 1.6);
+    session.player.set_sink(AudioSink::Default);
+    session.until_ended();
+}
+
 /// Media Source takes bare frames and lines them up.
 #[test]
 fn mp3_and_adts_play_from_a_media_source() {

@@ -612,3 +612,49 @@ fn tracks_count_what_they_deliver() {
         "[object MediaStreamTrackAudioStats],[object MediaStreamTrackVideoStats],true,8,true,true,true,null"
     );
 }
+
+/// `setSinkId()` of elements and audio contexts: with Chrome's answers before
+/// and after the page may know the devices.
+#[test]
+fn sound_goes_to_the_device_the_page_chose() {
+    let mut p = page_undecided();
+    p.devices.more.lock().unwrap().push(MediaDevice {
+        kind: MediaKind::AudioOutput,
+        id: r"\\?\SWD#MMDEVAPI#{0.0.0.00000000}.{lamp}#{e6}".to_owned(),
+        label: "Lamp".to_owned(),
+        group: "lamp".to_owned(),
+    });
+    p.setup(
+        "globalThis.why = async p => { try { return String(await p); } catch (e) { return e.name + ': ' + e.message; } };\n\
+         globalThis.a = new Audio(); globalThis.c = new AudioContext()",
+    );
+    let tries = "[a.sinkId, await why(a.setSinkId('foo')), await why(a.setSinkId('default')), a.sinkId, await why(a.setSinkId('')), \
+                 await why(c.setSinkId('foo')), await why(c.setSinkId('default')), c.sinkId]";
+    assert_eq!(
+        p.answer(&format!("return {tries}")),
+        r#"["","SecurityError: No permission to use requested device","undefined","default","undefined","NotFoundError: AudioContext.setSinkId(): failed: the device foo is not found.","NotFoundError: AudioContext.setSinkId(): failed: the device default is not found.",""]"#
+    );
+    p.store.answer(
+        "https://example.com",
+        &[PermissionName::Microphone],
+        Answer::Allow,
+        0,
+    );
+    assert_eq!(
+        p.answer(&format!("return {tries}")),
+        r#"["","NotFoundError: Requested device not found","undefined","default","undefined","NotFoundError: AudioContext.setSinkId(): failed: the device foo is not found.","undefined","default"]"#
+    );
+    assert_eq!(
+        p.answer(
+            "const [d] = (await md.enumerateDevices()).filter(d => d.label === 'Lamp'), id = d.deviceId, out = [];\n\
+             a.src = 'clip.mp4'; c.onsinkchange = () => out.push('change');\n\
+             await a.setSinkId(id); await c.setSinkId(id); await c.setSinkId(id); await sleep(20);\n\
+             const made = new AudioContext({ sinkId: id }), bad = new AudioContext({ sinkId: 'foo' });\n\
+             bad.onerror = e => out.push(e.type); await sleep(50);\n\
+             out.push(id.length, a.sinkId === id, c.sinkId === id, made.sinkId === id, bad.sinkId);\n\
+             for (const x of [c, made, bad]) x.close();\n\
+             return out"
+        ),
+        r#"["change","error",64,true,true,true,""]"#
+    );
+}

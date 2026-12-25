@@ -4137,6 +4137,7 @@ function setRate(el, s, rate) {
 // What a new player starts with.
 function setUp(el, s) {
   M.volume(s.player, s.volume, isMuted(el));
+  if (s.sink) M.sink(s.player, s.sink);
   if (s.rate) M.rate(s.player, s.rate);
 }
 function stopVfc(s) {
@@ -4189,6 +4190,7 @@ function openStream(el, s) {
   s.player = id;
   byPlayer.set(id, s.node);
   M.volume(id, s.volume, isMuted(el));
+  if (s.sink) M.sink(id, s.sink);
   const live = t => t.readyState === 'live';
   const update = () => {
     const shown = video ? ms.getVideoTracks().find(live) : null;
@@ -5096,6 +5098,7 @@ const mediaProto = p => {
       if (n < 0 || n > 1) throw domErr('IndexSizeError', `Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided (${n}) is outside the range [0, 1].`);
       setVolume(this, n, isMuted(this));
     }],
+    sinkId() { return stateOf(this).sink || ''; },
     muted: [function () { return isMuted(this); }, function (v) { setVolume(this, stateOf(this).volume, !!v); }],
     defaultMuted: [function () { return has(this, 'muted'); }, function (v) {
       // Only the default: it does not change what is muted now.
@@ -5154,6 +5157,18 @@ const mediaProto = p => {
     // `canplay`.
     load() { startLoad(this, true); },
     captureStream() { return captureStream(this); },
+    async setSinkId(sinkId) {
+      const id = String(sinkId), s = stateOf(this);
+      if (id === (s.sink || '')) return;
+      I.loadChunk('perm');
+      // (The default device is everyone's.)
+      if (id && id !== 'default') {
+        if (!I.speakers()[1]) throw domErr('SecurityError', 'No permission to use requested device');
+        if (!await I.findSpeaker(id)) throw domErr('NotFoundError', 'Requested device not found');
+      }
+      s.sink = id;
+      if (s.player) M.sink(s.player, id);
+    },
     canPlayType(type) {
       const t = nstr(type).trim();
       if (t === '') return '';
@@ -7752,7 +7767,7 @@ for (const [C, tag] of [[Navigator, 'Navigator'], [Screen, 'Screen'], [Crypto, '
 // empty in Chrome; own properties are a well-known automation tell); the
 // getters throw "Illegal invocation" off a navigator.
 const navigatorObj = Object.create(Navigator.prototype);
-const navigatorProxy = (Object.getOwnPropertyDescriptor(G, 'navigator') || {}).value;
+const navigatorProxy = I.navigatorProxy;
 for (const k of Reflect.ownKeys(navigatorMembers)) {
   const d = Object.getOwnPropertyDescriptor(navigatorMembers, k);
   let desc;
@@ -8233,6 +8248,7 @@ defineProps(Permissions.prototype, {
     const name = desc.name;
     if (name === undefined) return fail("Failed to read the 'name' property from 'PermissionDescriptor': Required member is undefined.");
     if (!PERMISSIONS.has(name)) return fail(`The provided value '${name}' is not a valid enum value of type PermissionName.`);
+    if (name === 'speaker-selection') return fail('The Speaker Selection API is not enabled.');
     if (name === PUSH && !desc.userVisibleOnly) return Promise.reject(domErr('NotSupportedError', "Push Permission without userVisibleOnly:true isn't supported yet."));
     const st = Object.create(PermissionStatus.prototype);
     st[KEY] = { name, state: statusState(name) };
@@ -8371,6 +8387,10 @@ defineProps(InputDeviceInfo.prototype, { getCapabilities() { return structuredCa
 const structuredCaps = c => Object.fromEntries(Object.entries(c || {}).map(([k, v]) => [k, Array.isArray(v) ? [...v] : typeof v === 'object' ? { ...v } : v]));
 const deviceInfo = row => { const d = Object.create((row[0] === 'audiooutput' ? MediaDeviceInfo : InputDeviceInfo).prototype); d[KEY] = row; return d; };
 const deviceRows = () => new Promise(r => platform(id => (P.devices(id), true), r));
+// May the page choose a loudspeaker: `[by its policy, as one who knows them]`;
+// and is `id` one now.
+I.speakers = () => P.speakers();
+I.findSpeaker = async id => (await deviceRows()).some(r => r[0] === 'audiooutput' && r[1] === id);
 const CONSTRAINTS = ['aspectRatio', 'autoGainControl', 'brightness', 'channelCount', 'colorTemperature', 'contrast', 'deviceId', 'displaySurface', 'echoCancellation', 'exposureCompensation', 'exposureMode', 'exposureTime', 'facingMode', 'focusDistance', 'focusMode', 'frameRate', 'groupId', 'height', 'iso', 'latency', 'noiseSuppression', 'pan', 'pointsOfInterest', 'resizeMode', 'restrictOwnAudio', 'sampleRate', 'sampleSize', 'saturation', 'sharpness', 'suppressLocalAudioPlayback', 'tilt', 'torch', 'voiceIsolation', 'whiteBalanceMode', 'width', 'zoom'];
 defineProps(MediaDevices.prototype, {
   async enumerateDevices() {
@@ -14548,7 +14568,14 @@ const sinkOption = (v, what) => {
 const setSink = (ctx, sink) => {
   const k = ctx[KEY];
   k.sink = sink;
-  if (k.engine) A.setSilent(k.engine, sink !== '');
+  if (k.engine) A.setSink(k.engine, typeof sink === 'string' ? sink : null);
+};
+// Whether the context may play to device `id`.
+const findSink = async id => {
+  I.loadChunk('perm');
+  const [allowed, known] = I.speakers();
+  if (!allowed) throw domErr('NotAllowedError', 'Permissions-Policy disallows speaker selection.');
+  if (!known || !await I.findSpeaker(id)) throw domErr('NotFoundError', `AudioContext.setSinkId(): failed: the device ${id} is not found.`);
 };
 class AudioContext extends BaseAudioContext {
   constructor(opts) {
@@ -14566,10 +14593,8 @@ class AudioContext extends BaseAudioContext {
     const active = LIVE ? A.activated() : true;
     super(NODE, { rate: requested || RATE, offline: false, running: active });
     this[KEY].sink = '';
-    if (sink !== '') {
-      setSink(this, sink);
-      if (typeof sink === 'string') setTimeout(() => dispatch(this, new Event('error')), 0);
-    }
+    if (typeof sink !== 'string') setSink(this, sink);
+    else if (sink !== '') findSink(sink).then(() => setSink(this, sink), () => dispatch(this, new Event('error')));
     if (stateOf(this) === 'suspended') watchActivation(this);
   }
   get baseLatency() { return LIVE ? A.baseLatency() : 0.01; }
@@ -14593,17 +14618,17 @@ class AudioContext extends BaseAudioContext {
     setState(this, 'closed');
     return Promise.resolve();
   }
-  // The default device, or none.
-  setSinkId(id) {
-    const what = "Failed to execute 'setSinkId' on 'AudioContext': ", k = this[KEY];
-    try {
-      id = sinkOption(id, what);
-      if (stateOf(this) === 'closed') throw domErr('InvalidStateError', 'Cannot proceed setSinkId on a closed AudioContext.');
-      if (typeof id === 'string' && id) throw domErr('NotFoundError', `AudioContext.setSinkId(): failed: the device ${id} is not found.`);
-    } catch (e) { return Promise.reject(e); }
-    if (typeof id === typeof k.sink) return Promise.resolve();
-    setSink(this, id);
-    return new Promise(resolve => setTimeout(() => { resolve(); dispatch(this, new Event('sinkchange')); }, 0));
+  async setSinkId(id) {
+    const k = this[KEY];
+    id = sinkOption(id, "Failed to execute 'setSinkId' on 'AudioContext': ");
+    if (stateOf(this) === 'closed') throw domErr('InvalidStateError', 'Cannot proceed setSinkId on a closed AudioContext.');
+    if (id === k.sink || typeof id !== 'string' && typeof k.sink !== 'string') return undefined;
+    if (typeof id === 'string' && id) await findSink(id);
+    // (`sinkId` is the new one when the promise resolves; the event is after.)
+    return new Promise(resolve => setTimeout(() => {
+      setSink(this, id); resolve();
+      setTimeout(() => dispatch(this, new Event('sinkchange')), 0);
+    }, 0));
   }
   createMediaElementSource(el) {
     if (!(el instanceof G.HTMLMediaElement)) throw new TypeError("Failed to execute 'createMediaElementSource' on 'AudioContext': parameter 1 is not of type 'HTMLMediaElement'.");
