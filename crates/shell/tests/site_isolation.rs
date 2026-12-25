@@ -313,11 +313,11 @@ fn openers_reach_only_documents_of_their_origin() {
         );
     };
     let post = |target: &str| {
-        tx.send(EngineCommand::WindowMessage {
+        tx.send(EngineCommand::ContextMessage {
             message: Default::default(),
             // (Names the message.)
             origin: format!("for {target}"),
-            from: None,
+            from: 0,
             target: target.to_owned(),
         })
         .unwrap();

@@ -43,7 +43,7 @@ class Page(BaseHTTPRequestHandler):
             NEED.append(int(text))
             return self.reply("ok", headers=[("Access-Control-Allow-Origin", "*")])
         with READY:
-            LOGS[urlsplit(self.path).query] = json.loads(text)
+            LOGS[urlsplit(self.path).query] = text.split("\n")
             READY.notify_all()
         self.reply("ok", headers=[("Access-Control-Allow-Origin", "*")])
 

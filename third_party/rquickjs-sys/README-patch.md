@@ -417,6 +417,10 @@ there and whoever kept it reaches what is there now, as through a
 global. It runs before any script of the new realm. Pinned by
 `crates/shell/tests/site_isolation.rs` (`same_origin_frames_…`).
 
+`JS_GetRealmOf()` names the realm a function was made in: an error that leaves
+a callback of another window is that window's to report (`reportIn`). Pinned by
+`crates/shell/tests/windows.rs` (`errors_stay_in_their_window`).
+
 ## Symbols of the browser
 
 `Symbol()` called by a `lumen:` file, and `Symbol.for('lumen.…')`, which its

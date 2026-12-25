@@ -43,7 +43,7 @@ mod automation;
 mod bubble;
 mod caret;
 mod chrome;
-mod clipboard;
+pub mod clipboard;
 mod context_menu;
 mod dialog;
 mod discard;
@@ -66,7 +66,7 @@ mod session;
 pub mod settings;
 #[allow(unsafe_code)]
 mod sys;
-mod tabs;
+pub mod tabs;
 pub mod theme;
 mod zoom;
 

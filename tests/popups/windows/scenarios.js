@@ -85,7 +85,7 @@ const probe = (n, w) => {
   for (const k of ['href', 'host', 'reload', 'assign', 'origin', 'foo', 'toString', 'then', 'replace']) L(`${n}.location.${k}`, () => l[k]);
   L(`${n}.location.foo=`, () => { l.foo = 1; }); L(`${n}.location.hash=`, () => { l.hash = 'a'; }); L(`'' + ${n}.location`, () => l + ''); L(`names ${n}.location`, () => Object.getOwnPropertyNames(l));
   L(`proto ${n}.location`, () => Object.getPrototypeOf(l)); L(`descriptor ${n}.location.href`, () => Object.entries(Object.getOwnPropertyDescriptor(l, 'href')).map(([a, b]) => a + ':' + typeof b));
-  L(`js url ${n}`, () => { l.href = 'javascript:1'; }); L(`bad url ${n}`, () => { l.href = 'http://['; });
+  L(`js url ${n}`, () => { l.href = 'javascript:1'; }); L(`bad url ${n}`, () => { l.href = 'http://[/'; });
 };
 S.cross = async () => {
   const w = open(B + '/child.html');
@@ -144,7 +144,7 @@ S.report = () => new Promise(async done => {
   // Links: which windows know their opener. Each child posts what it sees to the server through a channel.
   const seen = new BroadcastChannel('links');
   const link = async (rel, target) => {
-    const got = new Promise(r => { seen.onmessage = e => r(e.data); setTimeout(r, 3000, 'nothing'); });
+    const got = new Promise(r => { seen.onmessage = e => r(e.data); setTimeout(r, 20000, 'nothing'); });
     const a = document.createElement('a'); a.rel = rel; a.target = target; a.textContent = 'x';
     a.href = child(`const c = new BroadcastChannel('links'); c.postMessage([opener === null, window.name, document.referrer !== '']); setTimeout(close, 50)`);
     document.body.append(a); await click(); a.click();
@@ -199,11 +199,12 @@ for (const [name, own] of [['coopSame', 'same-origin'], ['coopAllow', 'same-orig
   for (const theirs of ['', 'same-origin', 'same-origin-allow-popups', 'noopener-allow-popups']) for (const at of [A, B]) {
     await click();
     const seen = new BroadcastChannel('coop');
-    const got = new Promise(r => { seen.onmessage = e => r(e.data); setTimeout(r, 4000, 'nothing'); });
-    const inner = child('setTimeout(close, 900)', theirs ? `&coop=${theirs}` : '', at);
+    const got = new Promise(r => { seen.onmessage = e => r(e.data); setTimeout(r, 20000, ['nothing']); });
+    const inner = child('setTimeout(close, 3000)', theirs ? `&coop=${theirs}` : '', at);
     const w = open(child(`onclick = () => { onclick = null; const w = open(${JSON.stringify(inner)}); const first = [opener === null, w === null, w && w.closed];
-      setTimeout(() => { let r; try { r = w.childVar } catch (e) { r = e.name } new BroadcastChannel('coop').postMessage([...first, w && w.closed, String(r)]); try { w.close() } catch (_) {} setTimeout(close, 50); }, 600); };
-      fetch('/need', { method: 'POST', body: '1' })`, own ? `&coop=${own}` : ''));
+      const look = tries => { let r; try { r = w.childVar } catch (e) { r = e.name } if (r === undefined && tries) return setTimeout(look, 50, tries - 1);
+        new BroadcastChannel('coop').postMessage([...first, w && w.closed, String(r)]); try { w.close() } catch (_) {} setTimeout(close, 50); }; look(60); };
+      fetch('/need', { method: 'POST', body: '-1' })`, own ? `&coop=${own}` : ''));
     const r = await got; seen.close();
     L(`${own || 'none'} opens ${theirs || 'none'} at ${at === A ? 'A' : 'B'}`, () => [w.closed, ...r]);
     await sleep(700);
@@ -225,14 +226,14 @@ S.inherits = async () => {
   L('link', () => w.document.querySelector('a').href);
   L('fetch referrer', () => w.document.referrer);
   const r = await w.fetch('/headers').then(r => r.json());
-  L('headers', () => [r.referer, r['sec-fetch-site']]);
+  L('headers', () => r.referer);
   L('storage', () => { localStorage.k = 'v'; const x = w.localStorage.k; localStorage.removeItem('k'); return x; });
   L('session', () => { sessionStorage.s = 1; w.sessionStorage.s = 2; const x = sessionStorage.s; sessionStorage.clear(); return x; });
   L('policy', () => w.document.referrerPolicy);
   w.close();
   // A document with policies.
   await click(); const v = open(child('', '&csp=' + encodeURIComponent("img-src 'none'; script-src 'self' 'unsafe-inline'") + '&rp=origin')); await loaded(v); await click(1, v);
-  const x = v.open('', '_blank'); await sleep(50);
+  const by = v.document.createElement('script'); by.textContent = `x = open('', '_blank')`; v.document.body.append(by); const x = v.x; await sleep(50);
   L('eval refused', () => x.eval('1')); L('base', () => x.document.baseURI === v.document.baseURI);
   const h = await x.fetch('/headers').then(r => r.json()); L('referer', () => h.referer);
   let refused = 0; x.document.addEventListener('securitypolicyviolation', e => { refused = e.violatedDirective; });

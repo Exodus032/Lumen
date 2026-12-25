@@ -454,12 +454,13 @@ fn realms_enforce_their_own_policy() {
         origin: "https://example.com".to_owned(),
         same_origin: true,
         loaded: true,
+        context: None,
     });
     let child_host = Rc::new(RefCell::new(TestHost::new(doc())));
     let mut child = f
         .ctx
         .child_realms()
-        .and_then(|r| r.create(iframe, "https://example.com", "", child_host, &f.services))
+        .and_then(|r| r.create(iframe, "", child_host, &f.services))
         .expect("same-runtime child realm");
     child.run_classic(
         "var CP = trustedTypes.createPolicy('c', { createScript: s => s, createHTML: s => s }); var where = 'child';",

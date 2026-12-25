@@ -259,11 +259,12 @@ fn wasm_memory_of_a_removed_frame_is_detached() {
         origin: "https://example.com".to_owned(),
         same_origin: true,
         loaded: true,
+        context: None,
     });
     let host = Rc::new(RefCell::new(TestHost::new(child_doc)));
     let realms = f.ctx.child_realms().expect("realms");
     let child = realms
-        .create(iframe, "https://example.com", "", host, &f.services)
+        .create(iframe, "", host, &f.services)
         .expect("same-runtime child realm");
     assert_eq!(
         f.eval(
@@ -308,6 +309,7 @@ fn same_origin_frame_realms_share_objects_and_adopt_nodes() {
         origin: "https://example.com".to_owned(),
         same_origin: true,
         loaded: true,
+        context: None,
     });
     let child_host = Rc::new(RefCell::new(TestHost::new(child_doc)));
     let mut child = f
@@ -316,7 +318,6 @@ fn same_origin_frame_realms_share_objects_and_adopt_nodes() {
         .and_then(|r| {
             r.create(
                 iframe,
-                "https://example.com",
                 "",
                 child_host.clone(),
                 &f.services,
@@ -397,6 +398,7 @@ fn cross_origin_frame_window_is_limited() {
         origin: "https://other.example".to_owned(),
         same_origin: false,
         loaded: true,
+        context: Some(99),
     });
     assert_eq!(
         f.eval(
@@ -727,7 +729,7 @@ fn cloned_and_parsed_custom_elements_upgrade_immediately() {
 #[test]
 fn frame_window_name_comes_from_host() {
     let mut f = fixture();
-    f.ctx.set_frame_info("https://parent.test", false);
+    f.ctx.in_foreign_frame();
     f.ctx.set_window_name("c-abc");
     assert_eq!(f.eval("window.name"), "c-abc");
     f.run("window.name = 'renamed'");
