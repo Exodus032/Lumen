@@ -21,7 +21,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = pathlib.Path(__file__).parent
-CASES = ["reflect", "elements", "internals", "rules", "typed", "matrix", "observable", "reporting", "navigation", "vitals", "shadow", "scroll", "records", "events", "timelines", "xpath", "xml", "urlpattern", "trusted", "trusted-open", "violations", "interfaces"]
+CASES = ["reflect", "elements", "internals", "rules", "typed", "matrix", "observable", "reporting", "navigation", "vitals", "shadow", "scroll", "records", "events", "timelines", "smil", "xpath", "xml", "urlpattern", "trusted", "trusted-open", "violations", "interfaces"]
 # Tables that list what each browser has, compared as sets.
 LISTS = ["names", "members"]
 POLICY = {"Content-Security-Policy": "require-trusted-types-for 'script'; trusted-types a b default 'allow-duplicates'"}

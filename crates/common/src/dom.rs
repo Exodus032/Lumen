@@ -286,6 +286,15 @@ impl ElementData {
         }
     }
 
+    /// An animation element of SVG.
+    pub fn is_smil(&self) -> bool {
+        self.namespace == Namespace::Svg
+            && matches!(
+                self.name.as_str(),
+                "animate" | "animateTransform" | "animateMotion" | "set"
+            )
+    }
+
     /// The `style` attribute, unless a content security policy refused it.
     pub fn inline_style(&self) -> Option<&str> {
         self.attr("style")
@@ -607,6 +616,10 @@ pub struct Document {
     has_base: bool,
     /// A `<marquee>` was made: see [`Self::has_marquee`].
     has_marquee: bool,
+    /// The same for [`ElementData::is_smil`] elements.
+    has_smil: bool,
+    /// Values SVG animations give attributes (see [`Self::set_animated`]).
+    animated: HashMap<NodeId, Vec<Attribute>>,
 }
 
 impl Document {
@@ -646,6 +659,8 @@ impl Document {
             tree_version: NEXT_VERSIONS.fetch_add(1 << 40, Ordering::Relaxed),
             has_base: false,
             has_marquee: false,
+            has_smil: false,
+            animated: HashMap::new(),
         }
     }
 
@@ -1174,6 +1189,7 @@ impl Document {
     pub fn create_node(&mut self, data: NodeData) -> NodeId {
         self.has_base |= matches!(&data, NodeData::Element(e) if e.is("base"));
         self.has_marquee |= matches!(&data, NodeData::Element(e) if e.is("marquee"));
+        self.has_smil |= matches!(&data, NodeData::Element(e) if e.is_smil());
         while let Some(id) = self.free.pop() {
             // A revived slot (linked again through a stale id) is in use.
             if self.nodes[id.index()].recycled {
@@ -1184,6 +1200,40 @@ impl Document {
         let id = NodeId::from_index(self.nodes.len());
         self.nodes.push(Node::new(data));
         id
+    }
+
+    /// Whether there may be SVG animations: script runs them.
+    pub fn has_smil(&self) -> bool {
+        self.has_smil
+    }
+
+    /// Animate attribute `name` of an SVG element to `value` (`None`: no
+    /// more). Only drawing and `animVal` see it; `motion` is the transform
+    /// of an `<animateMotion>`.
+    pub fn set_animated(&mut self, id: NodeId, name: &str, value: Option<String>) {
+        let list = self.animated.entry(id).or_default();
+        list.retain(|a| a.name != name);
+        if let Some(value) = value {
+            list.push(Attribute {
+                name: name.to_owned(),
+                value,
+            });
+        } else if list.is_empty() {
+            self.animated.remove(&id);
+        }
+        let version = self.tree_version;
+        self.record(DomChange::Attribute {
+            element: id,
+            name: name.into(),
+            old: None,
+        });
+        // (The tree itself is as it was.)
+        self.tree_version = version;
+    }
+
+    /// The animated attributes of an element.
+    pub fn animated(&self, id: NodeId) -> &[Attribute] {
+        self.animated.get(&id).map_or(&[], Vec::as_slice)
     }
 
     /// Whether there may be a `<marquee>`: script has to move it.
@@ -1413,6 +1463,11 @@ impl Document {
             let start = subtree.len();
             subtree.push(tree);
             subtree.extend(self.descendants(tree));
+            if !self.animated.is_empty() {
+                for n in &subtree[start..] {
+                    self.animated.remove(n);
+                }
+            }
             if !self.shadow_roots.is_empty() {
                 trees.extend(
                     subtree[start..]

@@ -1685,9 +1685,15 @@ impl ScriptContext for JsContext {
         }
     }
 
+    fn smil_changed(&mut self) {
+        self.run(|ctx, i| {
+            self.call::<_, ()>(ctx, i, "late", ("smil", "syncSmil"));
+        });
+    }
+
     fn pointer_lock(&mut self, locked: bool) {
         self.run(|ctx, i| {
-            self.call::<_, ()>(ctx, i, "pointerLocked", (locked,));
+            self.call::<_, ()>(ctx, i, "late", ("dom", "lockAnswered", locked));
         });
     }
 
@@ -1698,7 +1704,7 @@ impl ScriptContext for JsContext {
         let marquees = self.shared.host.borrow().document().has_marquee();
         if marquees {
             self.run(|ctx, i| {
-                self.call::<_, ()>(ctx, i, "marquees", ());
+                self.call::<_, ()>(ctx, i, "late", ("marquee", "moveMarquees"));
             });
         }
         if self.shared.timelines.get() {

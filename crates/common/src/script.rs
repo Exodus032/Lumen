@@ -1582,6 +1582,9 @@ pub trait ScriptContext {
     /// without script, e.g. when a stylesheet or font arrives).
     fn layout_changed(&mut self) {}
 
+    /// The document changed and may have SVG animations.
+    fn smil_changed(&mut self) {}
+
     /// The pointer is locked now, or no more or not.
     fn pointer_lock(&mut self, _locked: bool) {}
 

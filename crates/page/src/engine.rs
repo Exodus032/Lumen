@@ -78,8 +78,8 @@ const TASK_BUDGET: Duration = Duration::from_millis(50);
 const INPUT_BUDGET: Duration = Duration::from_millis(12);
 
 /// The steps of a loop turn, in order (names as in the trace).
-const TURN_STEPS: [&str; 8] = [
-    "frames", "load", "tasks", "script", "gc", "raf", "render", "finish",
+const TURN_STEPS: [&str; 9] = [
+    "frames", "load", "tasks", "script", "smil", "gc", "raf", "render", "finish",
 ];
 
 /// User input makes page script allocate in bursts (typeahead requests and
@@ -1497,6 +1497,24 @@ impl Engine {
         trace.report("turn");
     }
 
+    /// Script runs SVG animations: it hears of changes of the document.
+    fn smil_step(&mut self) {
+        let Some(state) = self.state() else { return };
+        {
+            let mut st = state.borrow_mut();
+            let version = st.doc.tree_version();
+            if !st.doc.has_smil() || std::mem::replace(&mut st.smil_seen, version) == version {
+                return;
+            }
+        }
+        self.ensure_context();
+        if let Content::Page(page) = &self.content
+            && let Some(script) = &page.script
+        {
+            script.borrow_mut().smil_changed();
+        }
+    }
+
     /// The user did something with the current document.
     pub(crate) fn touched(&self) -> bool {
         self.last_input.is_some_and(|t| t > self.time_origin)
@@ -1546,6 +1564,7 @@ impl Engine {
                 }
             }
             "gc" => self.scheduled_collection(now),
+            "smil" => self.smil_step(),
             "raf" => {
                 if self.state().is_some() {
                     self.drag_repeat(now);

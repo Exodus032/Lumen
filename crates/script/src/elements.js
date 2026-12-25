@@ -502,7 +502,7 @@ const G = globalThis;
 I.loadChunk('dom');
 I.loadChunk('svg');
 const { ID, KEY, getters, defineProps, memo, domErr, nid, wrap } = I;
-const { lengthOf, cssPx, PER_UNIT, viewBoxOf, transformListOf, SVGLength, SVGAnimatedLength, SVGAnimatedRect, SVGAnimatedTransformList, SVGPreserveAspectRatio } = I.svgKit;
+const { shown, lengthOf, cssPx, PER_UNIT, viewBoxOf, transformListOf, SVGLength, SVGAnimatedLength, SVGAnimatedRect, SVGAnimatedTransformList, SVGPreserveAspectRatio } = I.svgKit;
 const illegal = name => { throw new TypeError(`Failed to construct '${name}': Illegal constructor`); };
 const make = name => {
   const C = { [name]: class { constructor() { illegal(name); } } }[name];
@@ -532,7 +532,7 @@ const parse = text => {
   const m = /^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)(%|[a-z]*)\s*$/i.exec(text);
   return m ? [+m[1], m[2].toLowerCase()] : null;
 };
-const textOf = k => (k.el ? attr(k.el, k.name) ?? initial(k.el, k.name) : k.text);
+const textOf = k => (k.el ? (k.live ? shown(k.el[ID], k.name) : attr(k.el, k.name)) ?? initial(k.el, k.name) : k.text);
 const partsOf = k => parse(textOf(k)) || [0, ''];
 const write = (k, number, unit) => {
   const text = `${number}${unit}`;
@@ -557,7 +557,7 @@ const short = v => +Math.fround(v).toPrecision(6);
 for (const C of [SVGLength, SVGPreserveAspectRatio, G.SVGSVGElement, G.SVGTextPathElement, G.SVGTextContentElement]) I.touched(C);
 getters(SVGLength.prototype, {
   unitType() { return UNITS.indexOf(partsOf(this[KEY])[1]) + 1; },
-  value: [function () { const k = this[KEY]; return k.el ? lengthOf(k.el, k.name, initial(k.el, k.name)) : partsOf(k)[0] * unitSize(k, partsOf(k)[1]); },
+  value: [function () { const k = this[KEY]; return k.el ? lengthOf(k.el, k.name, initial(k.el, k.name), k.live ? undefined : attr(k.el, k.name) ?? undefined) : partsOf(k)[0] * unitSize(k, partsOf(k)[1]); },
     function (v) { const k = this[KEY], unit = partsOf(k)[1]; write(k, short(number('value', v) / (unitSize(k, unit) || 1)), unit); }],
   valueInSpecifiedUnits: [function () { return partsOf(this[KEY])[0]; }, function (v) { const k = this[KEY]; write(k, short(number('valueInSpecifiedUnits', v)), partsOf(k)[1]); }],
   valueAsString: [function () { return partsOf(this[KEY]).join(''); }, function (v) {
@@ -616,12 +616,12 @@ getters(SVGPreserveAspectRatio.prototype, { align: ratioPart('align', 0, 10), me
 const fit = {
   preserveAspectRatio() { return memo(this, 'ratio', () => { const v = object(SVGPreserveAspectRatio, this); return object(SVGAnimatedPreserveAspectRatio, () => v); }); },
 };
-const box = { viewBox() { return memo(this, 'viewBox', () => object(SVGAnimatedRect, { get: () => viewBoxOf(this) })); } };
+const box = { viewBox() { return memo(this, 'viewBox', () => object(SVGAnimatedRect, { get: live => viewBoxOf(this, live) })); } };
 
 // --- members by class -------------------------------------------------------
 const href = { href() { return I.svgString(this, N.getAttr(nid(this), 'href') === null && N.getAttr(this[ID], 'xlink:href') !== null ? 'xlink:href' : 'href'); } };
 const tests = { requiredExtensions() { more(); return I.svgStrings(this, 'requiredExtensions'); }, systemLanguage() { more(); return I.svgStrings(this, 'systemLanguage'); } };
-const transforms = name => ({ [name]() { return object(SVGAnimatedTransformList, { get: () => transformListOf(this, name) }); } });
+const transforms = name => ({ [name]() { return object(SVGAnimatedTransformList, { get: live => transformListOf(this, name, live) }); } });
 const numeric = (name, initial) => function () { return I.svgNumber(this, name, initial); };
 const enumeration = (name, list, initial) => function () { return I.svgEnum(this, name, list, initial); };
 const string = (name, fallback = '') => [function () { return attr(this, name) ?? fallback; }, function (v) { I.setAttr(nid(this), name, v); }];
@@ -657,6 +657,19 @@ constants(G.SVGMarkerElement, 'SVG_MARKERUNITS_', 'UNKNOWN USERSPACEONUSE STROKE
 constants(G.SVGMarkerElement, 'SVG_MARKER_ORIENT_', 'UNKNOWN AUTO ANGLE');
 // A percentage or number.
 add('SVGGraphicsElement', tests);
+add('SVGMPathElement', href);
+const smil = () => { I.loadChunk('smil'); return I.smil; };
+const smilHandler = type => [function () { nid(this); return I.getHandler(this, type); }, function (v) { nid(this); I.setHandler(this, type, v); }];
+add('SVGAnimationElement', { targetElement() { return smil().target(this); }, onbegin: smilHandler('begin'), onend: smilHandler('end'), onrepeat: smilHandler('repeat'), ...tests });
+defineProps(G.SVGAnimationElement.prototype, {
+  beginElement() { smil().begin(this, 0); },
+  beginElementAt(offset) { I.needArgs(arguments.length, 1, 'beginElementAt', 'SVGAnimationElement'); smil().begin(this, smil().finite(offset, 'beginElementAt')); },
+  endElement() { smil().end(this, 0); },
+  endElementAt(offset) { I.needArgs(arguments.length, 1, 'endElementAt', 'SVGAnimationElement'); smil().end(this, smil().finite(offset, 'endElementAt')); },
+  getCurrentTime() { return smil().time(this); },
+  getSimpleDuration() { return smil().duration(this); },
+  getStartTime() { return smil().startTime(this); },
+});
 add('SVGStopElement', { offset() {
   const el = this, at = () => { const p = parse(attr(el, 'offset') ?? ''); return p ? (p[1] === '%' ? p[0] / 100 : p[0]) : 0; };
   const o = I.svgNumber(el, 'offset');

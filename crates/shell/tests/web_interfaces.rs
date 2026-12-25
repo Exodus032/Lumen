@@ -85,6 +85,7 @@ tables! {
     scrolling: "scroll",
     events_and_element_timing: "events",
     scroll_timelines: "timelines",
+    svg_animations: "smil",
 }
 
 /// Evaluate `source` until it is `want`.

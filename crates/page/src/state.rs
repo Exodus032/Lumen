@@ -360,6 +360,8 @@ pub(crate) struct DocState {
     /// How the document came, and what performance observers want to know.
     pub navigation_timing: Option<NavigationTiming>,
     pub vitals: Vitals,
+    /// [`Document::tree_version`] when script last looked for SVG animations.
+    pub smil_seen: u64,
     /// The element that has the pointer (`requestPointerLock`), and the one
     /// it was asked for.
     pub pointer_lock: Option<NodeId>,
@@ -647,6 +649,7 @@ impl DocState {
             unreached_tasks: Vec::new(),
             navigation_timing: None,
             vitals: Vitals::default(),
+            smil_seen: 0,
             pointer_lock: None,
             pointer_lock_asked: None,
             entry: SessionEntry::default(),

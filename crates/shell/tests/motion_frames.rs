@@ -113,7 +113,9 @@ fn scroll_to(tx: &Sender<EngineCommand>, y: f32) {
 #[test]
 fn only_animations_that_can_show_take_frames() {
     let animated = |animation: &str, wrap: &str| {
-        format!("<div style='{wrap}'><div id=x style='animation:{animation} 1s infinite'></div></div>")
+        format!(
+            "<div style='{wrap}'><div id=x style='animation:{animation} 1s infinite'></div></div>"
+        )
     };
     for name in ["fade", "move", "turn"] {
         let (tx, rx) = open(&animated(name, ""));
@@ -240,4 +242,33 @@ setTimeout(turn, 300);
     );
     assert_eq!(title(&rx, "done"), "done 0 40");
     let _ = tx.send(EngineCommand::Shutdown);
+}
+
+/// SVG animations (SMIL): also without a script in the page, in sight only,
+/// and until they are over.
+#[test]
+fn svg_animations_take_frames_in_sight() {
+    let turning = "<animateTransform attributeName=transform type=rotate from=0 to=360 dur=1s repeatCount=indefinite />";
+    let svg = |inner: &str| {
+        format!(
+            "<svg width=100 height=100><rect width=50 height=50 id=r>{inner}</rect></svg>\
+             <div style='height:3000px'></div>"
+        )
+    };
+    let (tx, rx) = open(&svg(turning));
+    assert!(moving(&rx));
+    tx.send(EngineCommand::ScrollPosition(Point::new(0.0, 2000.0)))
+        .unwrap();
+    assert!(still(&rx));
+    tx.send(EngineCommand::ScrollPosition(Point::ZERO)).unwrap();
+    assert!(moving(&rx));
+
+    // Over: nothing goes on.
+    let (_tx, rx) = open(&svg(
+        "<animate attributeName=x to=40 dur=.3s fill=freeze />",
+    ));
+    assert!(still(&rx));
+    // Hidden: neither.
+    let (_tx, rx) = open(&format!("<div style='display:none'>{}</div>", svg(turning)));
+    assert!(still(&rx));
 }

@@ -12067,6 +12067,8 @@ const { I, N } = this;
 const G = globalThis;
 const { ID, KEY, getters, defineProps, illegal, domErr, wrap } = I;
 const SVGElement = I.SVGElement;
+// An attribute as it is drawn: animated, or its own.
+const shown = (id, name) => (I.smilValue ? I.smilValue(id, name) : null) ?? N.getAttr(id, name);
 const num = (el, name, dflt = 0) => {
   const v = N.getAttr(el[ID], name);
   if (v === null || v === '') return dflt;
@@ -12084,9 +12086,9 @@ class SVGAnimatedLength {
 }
 getters(SVGAnimatedLength.prototype, {
   baseVal() { return lengthVal(this[KEY]); },
-  animVal() { return lengthVal(this[KEY]); },
+  animVal() { const k = this[KEY]; return lengthVal(k.shown || (k.shown = { el: k.el, name: k.name, live: true })); },
 });
-function lengthVal(k) { if (!k.length) { I.loadChunk('svgparts'); k.length = Object.create(SVGLength.prototype); k.length[KEY] = { el: k.el, name: k.name }; } return k.length; }
+function lengthVal(k) { if (!k.length) { I.loadChunk('svgparts'); k.length = Object.create(SVGLength.prototype); k.length[KEY] = { el: k.el, name: k.name, live: k.live }; } return k.length; }
 function animLen(el, name) { const o = Object.create(SVGAnimatedLength.prototype); o[KEY] = { el, name }; return o; }
 class SVGRect { constructor() { illegal(); } }
 const rectFields = (el, read) => el[KEY] && el[KEY].rect;
@@ -12103,7 +12105,7 @@ for (const f of ['x', 'y', 'width', 'height']) {
   });
 }
 class SVGAnimatedRect { constructor() { illegal(); } }
-getters(SVGAnimatedRect.prototype, { baseVal() { return this[KEY].get(); }, animVal() { return this[KEY].get(); } });
+getters(SVGAnimatedRect.prototype, { baseVal() { return this[KEY].get(); }, animVal() { return this[KEY].get(true); } });
 class SVGPoint {
   constructor() { illegal(); }
   matrixTransform(m) {
@@ -12199,20 +12201,21 @@ defineProps(SVGTransformList.prototype, {
 });
 SVGTransformList.prototype[Symbol.iterator] = function () { return this[KEY].items.values(); };
 class SVGAnimatedTransformList { constructor() { illegal(); } }
-getters(SVGAnimatedTransformList.prototype, { baseVal() { return this[KEY].get(); }, animVal() { return this[KEY].get(); } });
+getters(SVGAnimatedTransformList.prototype, { baseVal() { return this[KEY].get(); }, animVal() { return this[KEY].get(true); } });
 class SVGPreserveAspectRatio { constructor() { illegal(); } }
 for (const [k, v] of [['SVG_PRESERVEASPECTRATIO_UNKNOWN', 0], ['SVG_PRESERVEASPECTRATIO_NONE', 1], ['SVG_PRESERVEASPECTRATIO_XMINYMIN', 2], ['SVG_PRESERVEASPECTRATIO_XMIDYMIN', 3], ['SVG_PRESERVEASPECTRATIO_XMAXYMIN', 4], ['SVG_PRESERVEASPECTRATIO_XMINYMID', 5], ['SVG_PRESERVEASPECTRATIO_XMIDYMID', 6], ['SVG_PRESERVEASPECTRATIO_XMAXYMID', 7], ['SVG_PRESERVEASPECTRATIO_XMINYMAX', 8], ['SVG_PRESERVEASPECTRATIO_XMIDYMAX', 9], ['SVG_PRESERVEASPECTRATIO_XMAXYMAX', 10]]) { SVGPreserveAspectRatio[k] = v; SVGPreserveAspectRatio.prototype[k] = v; }
 for (const [k, v] of [['SVG_MEETORSLICE_UNKNOWN', 0], ['SVG_MEETORSLICE_MEET', 1], ['SVG_MEETORSLICE_SLICE', 2]]) { SVGPreserveAspectRatio[k] = v; SVGPreserveAspectRatio.prototype[k] = v; }
 class SVGAnimatedEnumeration { constructor() { illegal(); } }
 // `KEY`: [element, attribute, keywords of values 1…, default value].
 getters(SVGAnimatedEnumeration.prototype, {
-  baseVal: [function () { const [el, name, words, initial] = this[KEY]; const i = words.indexOf(N.getAttr(el[ID], name)); return i < 0 ? initial : i + 1; }, function (v) {
+  baseVal: [function () { return enumOf(this[KEY], N.getAttr); }, function (v) {
     const [el, name, words] = this[KEY], word = words[(v >>> 0) - 1];
     if (!word) throw new TypeError(`Failed to set the 'baseVal' property on 'SVGAnimatedEnumeration': The enumeration value provided is ${v >>> 0 ? 'larger than the largest allowed value' : '0, which is not settable'}.`);
     I.setAttr(el[ID], name, word);
   }],
-  animVal() { return this.baseVal; },
+  animVal() { return enumOf(this[KEY], shown); },
 });
+const enumOf = ([el, name, words, initial], read) => { const i = words.indexOf(read(el[ID], name)); return i < 0 ? initial : i + 1; };
 const animEnum = I.svgEnum = (el, name, words, initial = 1) => { const o = Object.create(SVGAnimatedEnumeration.prototype); o[KEY] = [el, name, words, initial]; return o; };
 class SVGAnimatedNumber { constructor() { illegal(); } }
 // `at`: the component of a one-or-two-number attribute (`stdDeviation`).
@@ -12228,7 +12231,7 @@ getters(SVGAnimatedNumber.prototype, {
     const other = I.svgNumber(el, name, initial, 1 - at).baseVal;
     I.setAttr(el[ID], name, at ? `${other} ${+v || 0}` : `${+v || 0} ${other}`);
   }],
-  animVal() { return this.baseVal; },
+  animVal() { const { el, name, at } = this[KEY], v = at === undefined && I.smilValue ? I.smilValue(el[ID], name) : null; return v === null ? this.baseVal : parseFloat(v) * (/%\s*$/.test(v) ? 0.01 : 1) || 0; },
 });
 I.svgNumber = (el, name, initial, at) => { const o = Object.create(SVGAnimatedNumber.prototype); o[KEY] = { el, name, initial, at }; return o; };
 
@@ -12296,7 +12299,7 @@ const cssPx = (el, prop) => parseFloat(N.cs(el[ID], null, prop)) || 0;
 // Border and padding of a box: left, top, right, bottom.
 const edgesOf = el => ['left', 'top', 'right', 'bottom'].map(s => cssPx(el, `border-${s}-width`) + cssPx(el, `padding-${s}`));
 const viewBoxNumbers = el => {
-  const v = (N.getAttr(el[ID], 'viewBox') || '').trim().split(/[\s,]+/).map(parseFloat);
+  const v = (shown(el[ID], 'viewBox') || '').trim().split(/[\s,]+/).map(parseFloat);
   return v.length === 4 && v.every(n => !isNaN(n)) ? v : null;
 };
 // The size of the viewport an `<svg>` element makes.
@@ -12314,7 +12317,7 @@ const PER_UNIT = { px: 1, in: 96, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6, p
 function lengthOf(el, name, dflt, given) {
   // (`cx`, `r`, … as CSS properties win over the attributes.)
   const css = given === undefined && /^[cr]?[xyr]$/.test(name) && name.length + (name === 'r') === 2 ? N.cs(el[ID], null, name) : '';
-  const text = given ?? (css && css !== '0px' && css !== 'auto' ? css : N.getAttr(el[ID], name) || dflt || '');
+  const text = given ?? (css && css !== '0px' && css !== 'auto' ? css : shown(el[ID], name) || dflt || '');
   const m = /^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)\s*([a-z%]*)/i.exec(text);
   if (!m) return 0;
   const n = parseFloat(m[1]), unit = m[2].toLowerCase();
@@ -12337,7 +12340,7 @@ const fitMatrix = (el, w, h) => {
   const vb = viewBoxNumbers(el);
   if (!vb || !(vb[2] > 0 && vb[3] > 0)) return IDENTITY;
   let sx = w / vb[2], sy = h / vb[3];
-  const par = (N.getAttr(el[ID], 'preserveAspectRatio') || '').trim();
+  const par = (shown(el[ID], 'preserveAspectRatio') || '').trim();
   if (!par.startsWith('none')) sx = sy = /\bslice\b/.test(par) ? Math.max(sx, sy) : Math.min(sx, sy);
   const at = /x(Min|Mid|Max)Y(Min|Mid|Max)/.exec(par) || [, 'Mid', 'Mid'];
   const part = { Min: 0, Mid: .5, Max: 1 };
@@ -12346,13 +12349,18 @@ const fitMatrix = (el, w, h) => {
 };
 const attrMatrix = el => {
   let m = IDENTITY;
-  for (const t of parseTransforms(N.getAttr(el[ID], 'transform'))) m = mul(m, t.m);
+  for (const t of parseTransforms(shown(el[ID], 'transform'))) m = mul(m, t.m);
   return m;
+};
+// What an `<animateMotion>` adds before its own transform.
+const motionMatrix = (el, m) => {
+  const text = I.smilValue ? I.smilValue(el[ID], 'motion') : null;
+  return text ? mul(parseTransforms(text).reduce((a, t) => mul(a, t.m), IDENTITY), m) : m;
 };
 // The element's own `transform`: the property, else the attribute.
 const ownMatrix = el => {
   const css = N.svgTransform(el[ID]);
-  return css.length ? css : attrMatrix(el);
+  return motionMatrix(el, css.length ? css : attrMatrix(el));
 };
 // The content box of an outermost `<svg>` → the window: its own CSS
 // transform, scaled as the page scales it.
@@ -12443,7 +12451,7 @@ function arcTo(x0, y0, rx, ry, deg, large, sweep, x, y, curve, line) {
   }
 }
 const pointsOf = el => {
-  const v = (N.getAttr(el[ID], 'points') || '').match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi) || [];
+  const v = (shown(el[ID], 'points') || '').match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi) || [];
   return Array.from({ length: v.length >> 1 }, (_, i) => [+v[2 * i], +v[2 * i + 1]]);
 };
 const ellipsePath = (cx, cy, rx, ry) => !(rx > 0 && ry > 0) ? '' :
@@ -12452,18 +12460,18 @@ const ellipsePath = (cx, cy, rx, ry) => !(rx > 0 && ry > 0) ? '' :
 const outlineOf = el => {
   const l = (n, d) => lengthOf(el, n, d);
   switch (nameOf(el)) {
-    case 'path': return N.getAttr(el[ID], 'd') || '';
+    case 'path': return shown(el[ID], 'd') || '';
     case 'rect': {
       const x = l('x'), y = l('y'), w = l('width'), h = l('height');
       if (!(w > 0 && h > 0)) return '';
-      const has = n => N.getAttr(el[ID], n) !== null;
+      const has = n => shown(el[ID], n) !== null;
       const rx = Math.min(w / 2, l(has('rx') ? 'rx' : 'ry')), ry = Math.min(h / 2, l(has('ry') ? 'ry' : 'rx'));
       if (!(rx > 0 && ry > 0)) return `M${x} ${y}H${x + w}V${y + h}H${x}Z`;
       const arc = (dx, dy) => `a${rx} ${ry} 0 0 1 ${dx} ${dy}`;
       return `M${x + rx} ${y}H${x + w - rx}${arc(rx, ry)}V${y + h - ry}${arc(-rx, ry)}H${x + rx}${arc(-rx, -ry)}V${y + ry}${arc(rx, -ry)}Z`;
     }
     case 'circle': { const r = l('r'); return ellipsePath(l('cx'), l('cy'), r, r); }
-    case 'ellipse': return ellipsePath(l('cx'), l('cy'), l(N.getAttr(el[ID], 'rx') === null ? 'ry' : 'rx'), l(N.getAttr(el[ID], 'ry') === null ? 'rx' : 'ry'));
+    case 'ellipse': return ellipsePath(l('cx'), l('cy'), l(shown(el[ID], 'rx') === null ? 'ry' : 'rx'), l(shown(el[ID], 'ry') === null ? 'rx' : 'ry'));
     case 'line': return `M${l('x1')} ${l('y1')}L${l('x2')} ${l('y2')}`;
     case 'polyline': case 'polygon': {
       const p = pointsOf(el);
@@ -12560,7 +12568,7 @@ const textRuns = el => {
     chunk = runs.length;
   };
   const visit = e => {
-    const at = n => { const v = N.getAttr(e[ID], n); return v === null || !v.trim() ? null : lengthOf(e, n); };
+    const at = n => { const v = shown(e[ID], n); return v === null || !v.trim() ? null : lengthOf(e, n); };
     if (e !== root && NOT_RENDERED.has(nameOf(e))) return;
     const [ax, ay, dx, dy] = ['x', 'y', 'dx', 'dy'].map(at);
     if (ax !== null || ay !== null) endChunk();
@@ -12621,7 +12629,7 @@ function objectBox(el) {
     case 'circle': { const r = Math.max(0, l('r')); return [l('cx') - r, l('cy') - r, 2 * r, 2 * r]; }
     case 'text': case 'tspan': case 'textPath': return textRuns(el).map(runBox).reduce(unite, null);
     case 'use': {
-      const href = N.getAttr(el[ID], 'href') || N.getAttr(el[ID], 'xlink:href') || '';
+      const href = shown(el[ID], 'href') || N.getAttr(el[ID], 'xlink:href') || '';
       const id = href[0] === '#' ? N.byIdIn(0, href.slice(1)) : null;
       const target = id != null && N.ns(id) === 1 ? wrap(id) : null;
       if (!target || target.contains(el)) return null;
@@ -12667,16 +12675,16 @@ getters(SVGElement.prototype, {
   attributeStyleMap() { return I.memo(this, 'asm', () => { I.loadChunk('typed'); return I.styleMap(this); }); },
   ownerSVGElement() { for (let p = N.parent(this[ID]); p != null && N.kind(p) === 1; p = N.parent(p)) { const i = N.wrap(p); if (i[3] === 1 && i[2] === 'svg') return wrap(p); } return null; },
   viewportElement() { return this.ownerSVGElement; },
-  className() { const o = Object.create(SVGAnimatedString.prototype); o[KEY] = { get: () => N.getAttr(this[ID], 'class') || '', set: v => I.setAttr(this[ID], 'class', String(v)) }; return o; },
+  className() { const o = Object.create(SVGAnimatedString.prototype); o[KEY] = { get: live => (live ? shown : N.getAttr)(this[ID], 'class') || '', set: v => I.setAttr(this[ID], 'class', String(v)) }; return o; },
   style: [function () { I.loadChunk('dom'); return I.memo(this, 'st', () => I.styleDecl(this[ID], false, null)); }, function (v) { I.loadChunk('dom'); this.style.cssText = v == null ? '' : String(v); }],
   tabIndex: [function () { const v = parseInt(N.getAttr(this[ID], 'tabindex'), 10); return isNaN(v) ? (this.localName === 'a' ? 0 : -1) : v; }, function (v) { I.setAttr(this[ID], 'tabindex', String(v | 0)); }],
 });
-const animString = (el, name) => { const o = Object.create(SVGAnimatedString.prototype); o[KEY] = { get: () => N.getAttr(el[ID], name) || '', set: v => I.setAttr(el[ID], name, String(v)) }; return o; };
+const animString = (el, name) => { const o = Object.create(SVGAnimatedString.prototype); o[KEY] = { get: live => (live ? shown : N.getAttr)(el[ID], name) || '', set: v => I.setAttr(el[ID], name, String(v)) }; return o; };
 I.svgString = animString;
 I.svgLength = animLen;
 getters(SVGAnimatedString.prototype, {
   baseVal: [function () { return this[KEY].get(); }, function (v) { this[KEY].set(v); }],
-  animVal() { return this[KEY].get(); },
+  animVal() { return this[KEY].get(true); },
 });
 for (const [C, tag] of [[SVGAnimatedString, 'SVGAnimatedString'], [SVGAnimatedLength, 'SVGAnimatedLength'], [SVGLength, 'SVGLength']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 const geom = cls('SVGGraphicsElement').prototype;
@@ -12725,9 +12733,9 @@ const writeTransform = ({ type, angle, m, at }) => type === 2 ? `translate(${m[4
   : type === 4 ? `rotate(${angle}${at && (at[0] || at[1]) ? ` ${at[0]} ${at[1]}` : ''})` : type === 5 ? `skewX(${angle})` : type === 6 ? `skewY(${angle})` : `matrix(${m.join(' ')})`;
 // Its list writes the attribute when it changes.
 for (const [C, tag] of [[SVGTransformList, 'SVGTransformList'], [SVGAnimatedTransformList, 'SVGAnimatedTransformList'], [SVGAnimatedRect, 'SVGAnimatedRect']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
-function transformListOf(el, name = 'transform') {
+function transformListOf(el, name = 'transform', live = false) {
   const o = Object.create(SVGTransformList.prototype);
-  const items = parseTransforms(N.getAttr(el[ID], name)).map(transformObj);
+  const items = parseTransforms((live ? shown : N.getAttr)(el[ID], name)).map(transformObj);
   const changed = () => I.setAttr(el[ID], name, items.map(t => writeTransform(t[KEY])).join(' '));
   for (const t of items) t[KEY].changed = changed;
   o[KEY] = { items, changed };
@@ -12741,9 +12749,10 @@ defineProps(geo, {
   getTotalLength() { return flatten(outlineOf(this) || '').length; },
   getPointAtLength(distance) { return pointObj(...pointAlong(outlineOf(this) || '', distance)); },
 });
+const smil = () => { I.loadChunk('smil'); return I; };
 const svgEl = cls('SVGSVGElement').prototype;
-const viewBoxOf = el => {
-  const v = (N.getAttr(el[ID], 'viewBox') || '').trim().split(/[\s,]+/).map(parseFloat);
+const viewBoxOf = (el, live) => {
+  const v = ((live ? shown : N.getAttr)(el[ID], 'viewBox') || '').trim().split(/[\s,]+/).map(parseFloat);
   const has = v.length === 4 && v.every(n => !isNaN(n));
   const get = f => { const i = ['x', 'y', 'width', 'height'].indexOf(f); return has ? v[i] : 0; };
   const set = (f, nv) => {
@@ -12769,11 +12778,17 @@ defineProps(svgEl, {
   createSVGAngle() { I.loadChunk('svgmore'); return I.svgAngle(); },
   createSVGNumber() { I.loadChunk('svgmore'); return I.svgNumberValue(0); },
   getElementById(id) { return wrap(N.byIdIn(this[ID], String(id))); },
-  getCurrentTime() { return 0; },
-  animationsPaused() { return false; },
-  setCurrentTime() {},
-  pauseAnimations() {},
-  unpauseAnimations() {},
+  getCurrentTime() { return smil().svgClock.time(this); },
+  animationsPaused() { return smil().svgClock.paused(this); },
+  setCurrentTime(seconds) {
+    const on = "Failed to execute 'setCurrentTime' on 'SVGSVGElement': ";
+    if (!arguments.length) throw new TypeError(`${on}1 argument required, but only 0 present.`);
+    seconds = +seconds;
+    if (!Number.isFinite(seconds)) throw new TypeError(`${on}The provided float value is non-finite.`);
+    smil().svgClock.seek(this, seconds);
+  },
+  pauseAnimations() { smil().svgClock.pause(this); },
+  unpauseAnimations() { smil().svgClock.resume(this); },
   deselectAll() {},
   forceRedraw() {},
 });
@@ -12826,7 +12841,7 @@ defineProps(textP, {
   selectSubString() {},
 });
 for (const [C, tag] of [[SVGPoint, 'SVGPoint'], [SVGMatrix, 'SVGMatrix'], [SVGTransform, 'SVGTransform'], [SVGLength, 'SVGLength'], [SVGAnimatedLength, 'SVGAnimatedLength'], [SVGRect, 'SVGRect'], [SVGAnimatedString, 'SVGAnimatedString'], [SVGAnimatedNumber, 'SVGAnimatedNumber'], [SVGAnimatedEnumeration, 'SVGAnimatedEnumeration'], [SVGPreserveAspectRatio, 'SVGPreserveAspectRatio']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
-I.svgKit = { lengthOf, cssPx, PER_UNIT, viewBoxOf, transformListOf, SVGLength, SVGAnimatedLength, SVGAnimatedRect, SVGAnimatedTransformList, SVGPreserveAspectRatio };
+I.svgKit = { shown, flatten, pointAlong, outlineOf, lengthOf, cssPx, PER_UNIT, viewBoxOf, transformListOf, SVGLength, SVGAnimatedLength, SVGAnimatedRect, SVGAnimatedTransformList, SVGPreserveAspectRatio };
 // Attribute members of the element classes, lengths with units: loaded when
 // one of them is read.
 Object.setPrototypeOf(SVGElement.prototype, I.Element.prototype);
@@ -12837,7 +12852,8 @@ for (const k of ['dataset', 'nonce', 'autofocus']) {
   const get = function () { return html().get.call(this); };
   getters(SVGElement.prototype, { [k]: k === 'dataset' ? get : [get, function (v) { html().set.call(this, v); }] });
 }
-I.lazyLayer(SVGElement.prototype, 'svgparts', ' x y width height x1 y1 x2 y2 cx cy r rx ry fx fy fr dx dy rotate viewBox preserveAspectRatio href target pathLength textLength gradientTransform patternTransform refX refY markerWidth markerHeight markerUnits orientType orientAngle setOrientToAuto setOrientToAngle offset crossOrigin decoding async type media title sheet disabled startOffset method spacing side zoomAndPan createSVGLength getIntersectionList getEnclosureList checkIntersection checkEnclosure suspendRedraw unsuspendRedraw unsuspendRedrawAll download ping rel relList hreflang referrerPolicy requiredExtensions systemLanguage ');
+for (const name of Object.keys(PARENT)) I.lateOwn(BY[name].prototype, 'svgparts');
+I.lazyLayer(SVGElement.prototype, 'svgparts', ' x y width height x1 y1 x2 y2 cx cy r rx ry fx fy fr dx dy rotate viewBox preserveAspectRatio href target pathLength textLength gradientTransform patternTransform refX refY markerWidth markerHeight markerUnits orientType orientAngle setOrientToAuto setOrientToAngle offset crossOrigin decoding async type media title sheet disabled startOffset method spacing side zoomAndPan createSVGLength getIntersectionList getEnclosureList checkIntersection checkEnclosure suspendRedraw unsuspendRedraw unsuspendRedrawAll download ping rel relList hreflang referrerPolicy requiredExtensions systemLanguage targetElement onbegin onend onrepeat beginElement beginElementAt endElement endElementAt getCurrentTime getStartTime getSimpleDuration ');
 ({ SVGPoint, SVGMatrix, SVGTransform, SVGTransformList, SVGAnimatedTransformList, SVGLength, SVGAnimatedLength, SVGAnimatedRect, SVGRect, SVGAnimatedString, SVGAnimatedNumber, SVGAnimatedEnumeration, SVGPreserveAspectRatio });
 }
 //# chunk idb

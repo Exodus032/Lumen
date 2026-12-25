@@ -253,8 +253,7 @@ I.sweep = () => {
     if (e) { e.s = null; weakIds.add(id); }
   }
 };
-I.marquees = () => { loadChunk('marquee'); I.moveMarquees(); };
-I.pointerLocked = on => { loadChunk('dom'); I.lockAnswered(on); };
+I.late = (chunk, name, arg) => { loadChunk(chunk); I[name](arg); };
 I.collect = () => { sweepDirty = true; I.sweep(); };
 
 // ---------------------------------------------------------------------------
@@ -1862,6 +1861,8 @@ const lateMember = k => { loadChunk('util'); return I.lateMember(k); };
     new Proxy({ __proto__: null }, { get(t, k) { loadChunk('win'); return I.windowProperties[k]; } }));
   const lazyOf = N.lazyOf;
   const lazy = k => typeof k === 'string' ? lazyOf(k) : null;
+  // An element that got its `id` since the last `syncNamedElements`.
+  const byId = k => { if (!k) return undefined; const id = N.byIdIn(0, k); return id == null ? undefined : wrap(id); };
   // (Lookups that go on skip the named properties: those of the window are
   // its own, `syncNamedElements`.)
   Object.setPrototypeOf(Window.prototype, N.markLink(new Proxy(properties, {
@@ -1874,7 +1875,8 @@ const lateMember = k => { loadChunk('util'); return I.lateMember(k); };
         if (typeof k !== 'string') return readFrom(lower, k, r);
         if (REPLACED[k]) { if (r !== G) return REPLACED[k](); lateMember(k); return G[k]; }
         const type = r === G ? windowHandler(k) : null;
-        return type === null ? readFrom(lower, k, r) : getHandler(G, type);
+        if (type !== null) return getHandler(G, type);
+        return r === G && !hasMember(lower, k) ? byId(k) : readFrom(lower, k, r);
       }
       loadChunk(chunk);
       // If the page deleted the global since (Discord removes
@@ -1895,7 +1897,7 @@ const lateMember = k => { loadChunk('util'); return I.lateMember(k); };
     },
     has(t, k) {
       const chunk = lazy(k);
-      return (chunk && (!(chunk in loaded) || hasOwn(G, k))) || (typeof k === 'string' && (!!REPLACED[k] || windowHandler(k) !== null)) || hasMember(lower, k);
+      return (chunk && (!(chunk in loaded) || hasOwn(G, k))) || (typeof k === 'string' && (!!REPLACED[k] || windowHandler(k) !== null)) || hasMember(lower, k) || (typeof k === 'string' && byId(k) !== undefined);
     },
   })));
   // The prototypes of a global object's chain stay as they are.
@@ -1954,6 +1956,7 @@ Object.assign(I, {
   fixInterface, touched, arrayMethods,
   assign: Object.assign, addTimer, clearTimer,
   wrap, idOf, ID, EV, KEY, ST, LS, dispatch, evs, report, domErr, staticList, document, navigate, defineProps, getters,
+  listen: EventTarget.prototype.addEventListener, unlisten: EventTarget.prototype.removeEventListener,
   Event, EventTarget, Node, mark() { epoch++; }, getHandler, setHandler, evClass,
   memo, illegal, nstr, toIndex, setAttr, removeAttr, nid, insertNode, removeNode, replaceChildrenWith, liveElements, pin,
   scrollPos, scrollToPoint, PointerEvent, ownState, HTMLElement, SVGElement, Element,
@@ -1964,7 +1967,7 @@ Object.assign(I, {
   RE: RegExp, reExec: RegExp.prototype.exec,
   dirty() { sweepDirty = true; },
   handlerProxy, elementProto, NODE_TRAPS, Comment,
-  loadChunk, lazyLayer, addTimer, addTask,
+  loadChunk, lazyLayer, lateOwn, addTimer, addTask,
   watch(p) { p.then(null, report); },
 });
 // Media element state lives in the `media` chunk: these stubs load it on the

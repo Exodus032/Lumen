@@ -88,7 +88,7 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" | "realms" => INTERFACES,
         "elements" | "svgparts" | "internals" | "named" => ELEMENTS,
         "navigation" | "vitals" | "highlight" | "typed" | "observable" | "reporting" => WEBAPIS,
-        "marquee" => MOTION,
+        "marquee" | "smil" => MOTION,
         _ => LAZY,
     };
     // Tolerate CRLF: shared JS files are edited by several agents.
@@ -3209,6 +3209,22 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             let node = NodeId::from_index(raw as usize);
             sh.host.borrow_mut().remove_animation(node, id);
         }
+    });
+    // The animation elements in the document's SVG images, in tree order.
+    def!("smilElements", |sh| sh.with_doc(|d| {
+        d.descendants(NodeId::ROOT)
+            .filter(|&n| d.element(n).is_some_and(|e| e.is_smil()))
+            .map(|n| n.index() as u32)
+            .collect::<Vec<u32>>()
+    }));
+    // What an attribute is animated to (null: no more).
+    def!("setAnimated", |sh, raw: u32, name: String, value: Option<String>| {
+        sh.with_doc_mut(|d| {
+            let id = NodeId::from_index(raw as usize);
+            if (raw as usize) < d.len() && d.node(id).is_element() {
+                d.set_animated(id, &name, value);
+            }
+        });
     });
     // Whether `I.timelines` wants to know of layouts.
     def!("watchTimelines", |sh, on: bool| sh.timelines.set(on));

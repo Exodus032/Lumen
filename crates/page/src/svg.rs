@@ -258,8 +258,22 @@ fn write_subtree(
                 let mut has_xlink = false;
                 let mut has_color = false;
                 let mut own_style: Option<&str> = None;
-                for attr in &el.attrs {
+                // (An animated value stands in for the attribute's own.)
+                let animated = doc.animated(id);
+                let own = el.attrs.iter();
+                let own = own.filter(|a| !animated.iter().any(|b| b.name == a.name));
+                let mut motion = None;
+                let mut own_matrix = None;
+                for attr in own.chain(animated) {
                     let name = attr.name.as_str();
+                    if name == "motion" && animated.iter().any(|a| std::ptr::eq(a, attr)) {
+                        motion = Some(attr.value.as_str());
+                        continue;
+                    }
+                    if name == "transform" && transform.is_none() && !is_root {
+                        own_matrix = Some(attr.value.as_str());
+                        continue;
+                    }
                     if name == "style" {
                         own_style = el.inline_style();
                         continue;
@@ -345,13 +359,14 @@ fn write_subtree(
                     }
                     write_attr(out, name, &attr.value);
                 }
-                if let Some(m) = transform {
+                let matrix = transform.map(|m| {
                     let [a, b, c, d, e, f] = m.0;
-                    write_attr(
-                        out,
-                        "transform",
-                        &format!("matrix({a} {b} {c} {d} {e} {f})"),
-                    );
+                    format!("matrix({a} {b} {c} {d} {e} {f})")
+                });
+                match (motion, matrix.as_deref().or(own_matrix)) {
+                    (Some(m), Some(t)) => write_attr(out, "transform", &format!("{m} {t}")),
+                    (Some(t), None) | (None, Some(t)) => write_attr(out, "transform", t),
+                    (None, None) => {}
                 }
                 for name in GEOMETRY {
                     if let Some(v) = style.and_then(|s| s.property_text(name)) {

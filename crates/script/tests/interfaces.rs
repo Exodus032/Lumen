@@ -1134,3 +1134,22 @@ fn a_full_resource_timing_buffer_fires_an_event() {
         "1,0.png,1.png,2.png"
     );
 }
+
+/// `window.<id>` finds an element however and whenever it got its id.
+#[test]
+fn elements_are_named_on_the_window_at_once() {
+    let mut f = fixture();
+    assert_eq!(
+        f.eval(
+            "(() => { const d = document.createElement('div'); d.innerHTML = '<b id=late>x</b>'; const before = typeof late;\
+             document.body.append(d); const there = [late.localName, 'late' in window];\
+             d.firstChild.id = 'later'; const then = [typeof late, later === d.firstChild]; d.remove();\
+             return [before, ...there, ...then, typeof later].join(); })()"
+        ),
+        "undefined,b,true,undefined,true,undefined"
+    );
+    assert_eq!(
+        f.eval("typeof Object.getOwnPropertyDescriptor(SVGCircleElement.prototype, 'cx').get"),
+        "function"
+    );
+}
