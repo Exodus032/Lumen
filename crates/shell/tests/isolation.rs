@@ -65,8 +65,8 @@ fn pictures_are_the_same() {
     ];
     let frames = |image: &DecodedImage| {
         let animation = image.animation.as_ref()?;
-        let pixels = animation.wake().iter().map(|f| f.pixels.clone()).collect::<Vec<_>>();
-        Some((animation.plays(), pixels.collect::<Vec<_>>()))
+        let pixels = animation.wake().iter().map(|f| f.pixels.clone()).collect();
+        Some::<(u32, Vec<Vec<u8>>)>((animation.plays(), pixels))
     };
     for (index, file) in files.iter().enumerate() {
         let (a, b) = (here.decode(file, None), there.decode(file, None));
@@ -74,6 +74,8 @@ fn pictures_are_the_same() {
         assert_eq!((a.width, a.height), (b.width, b.height), "file {index}");
         assert!(a.pixels == b.pixels, "file {index}");
         assert!(frames(&a) == frames(&b), "file {index}");
+        let (a, b) = (here.still_size(file), there.still_size(file));
+        assert_eq!(a, b, "file {index}");
         // Damaged ones: the same answer, and the helper goes on.
         for cut in [file.len() / 3, file.len() - 2] {
             let (a, b) = (

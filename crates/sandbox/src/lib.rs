@@ -63,6 +63,8 @@ impl Role {
 pub mod question {
     /// A raster picture (lumen-paint).
     pub const PICTURE: u8 = 1;
+    /// The size of a still raster picture (lumen-paint).
+    pub const PICTURE_SIZE: u8 = 3;
     /// A WOFF or WOFF2 file (lumen-text).
     pub const FONT: u8 = 2;
 }

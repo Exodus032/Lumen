@@ -113,6 +113,7 @@ fn pictures(mut to: Answerer) {
     while let Ok((tag, data)) = to.question() {
         let answered = match tag {
             question::PICTURE => lumen_paint::remote::answer(&data, &mut to),
+            question::PICTURE_SIZE => lumen_paint::remote::answer_size(&data, &mut to),
             question::FONT => lumen_text::webfont::answer(data, &mut to),
             _ => return,
         };

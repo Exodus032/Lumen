@@ -15,7 +15,7 @@ use lumen_common::{Error, Result};
 use lumen_sandbox::Failure;
 use lumen_sandbox::broker::{Broker, Session};
 use lumen_sandbox::channel::Answerer;
-use lumen_sandbox::question::PICTURE;
+use lumen_sandbox::question::{PICTURE, PICTURE_SIZE};
 use lumen_sandbox::wire::{Malformed, Reader, Result as WireResult, Writer};
 
 use crate::codec::{self, MAX_IMAGE_PIXELS};
@@ -47,6 +47,46 @@ impl ImageDecoder for IsolatedImages {
             Err(_) if self.broker.given_up() => codec::decode(bytes, content_type),
             Err(e) => Err(Error::Decode(e.to_string())),
         }
+    }
+
+    fn still_size(&self, bytes: &[u8]) -> Option<(u32, u32)> {
+        if !codec::is_raster(bytes) {
+            return None;
+        }
+        match self.broker.ask(|session| ask_size(session, bytes)) {
+            Ok(size) => size,
+            Err(_) if self.broker.given_up() => codec::still_size(bytes),
+            Err(_) => None,
+        }
+    }
+}
+
+fn ask_size(session: &mut Session, bytes: &[u8]) -> Result<Option<(u32, u32)>, Failure> {
+    let answer = session.ask(PICTURE_SIZE, &[], bytes)?;
+    match (answer.tag, answer.pixels) {
+        // (A still picture's plan: the size, no frames.)
+        (DECODED, 0) => match Plan::read(&answer.body) {
+            Ok(plan) if plan.frames.is_empty() => Ok(Some((plan.width, plan.height))),
+            _ => Err(session.distrust()),
+        },
+        (REFUSED, 0) => Ok(None),
+        _ => Err(session.distrust()),
+    }
+}
+
+/// The helper's side of [`PICTURE_SIZE`].
+pub fn answer_size(bytes: &[u8], to: &mut Answerer) -> io::Result<()> {
+    match codec::still_size(bytes) {
+        Some((width, height)) => {
+            let plan = Plan {
+                width,
+                height,
+                plays: 0,
+                frames: Vec::new(),
+            };
+            to.answer(DECODED, plan.write(), &[])
+        }
+        None => to.answer(REFUSED, Vec::new(), &[]),
     }
 }
 
