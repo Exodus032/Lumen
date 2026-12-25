@@ -18,20 +18,24 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lumen_common::capture_use;
+use lumen_common::display_capture::{Answer, Focus, Grant, Options, Refusal, Request, Surface};
 use lumen_common::dom::NodeId;
 use lumen_common::media::{AudioSink, MediaRecorder, RecorderEvent, RecorderOptions};
+use lumen_common::msg::EngineEvent;
 use lumen_common::permissions::{
     CameraFormat, CaptureRequest, MediaDevice, MediaKind, PermissionName, PermissionState,
 };
 use lumen_common::tracks::{
-    FrameBudget, PixelFormat, Track, TrackKind, TrackSource, VideoFormat, VideoFrame, now_us,
+    FrameBudget, Hint, PixelFormat, Track, TrackKind, TrackSource, VideoFormat, VideoFrame, now_us,
     picture_size,
 };
 use rquickjs::{Array, ArrayBuffer, Ctx, Function, IntoJs, Object, Result, Value};
 
 use crate::hub::HubEvent;
 use crate::natives::Nullable;
-use crate::permissions::{PlatformAnswer, device_ids, reply, state_of, subscribe, visible_devices};
+use crate::permissions::{
+    PlatformAnswer, device_ids, reply, site, state_of, subscribe, visible_devices,
+};
 use crate::shared::Shared;
 
 /// When a canvas is tried again after there was no room for its picture.
@@ -54,6 +58,28 @@ pub(crate) struct Streams {
     next: Cell<u32>,
     /// The tab's, for the pictures of all tracks.
     budget: OnceCell<Arc<FrameBudget>>,
+    /// Brings the display shared last to the front, until the page decided.
+    focus: RefCell<Option<Focus>>,
+}
+
+/// A display the user shares, as tracks: they end it when nobody takes them.
+#[derive(Clone, Debug)]
+pub(crate) struct Display {
+    video: Arc<Track>,
+    audio: Option<Arc<Track>>,
+    surface: Surface,
+    focus: Option<Focus>,
+}
+
+impl From<Grant> for Display {
+    fn from(grant: Grant) -> Display {
+        Display {
+            video: Track::new(&grant.video),
+            audio: grant.audio.as_ref().map(Track::new),
+            surface: grant.surface,
+            focus: grant.focus,
+        }
+    }
 }
 
 struct CanvasCapture {
@@ -282,6 +308,15 @@ pub(crate) fn answer_to_js<'js>(
             adopt(sh, track).into_js(ctx)
         }
         PlatformAnswer::Track(Err(message)) => message.into_js(ctx),
+        PlatformAnswer::Display(Ok(display)) => {
+            *streams(sh).focus.borrow_mut() = display.focus;
+            let row = Array::new(ctx.clone())?;
+            row.set(0, display.surface.as_str())?;
+            row.set(1, adopt(sh, display.video))?;
+            row.set(2, display.audio.map_or(0, |t| adopt(sh, t)))?;
+            row.into_js(ctx)
+        }
+        PlatformAnswer::Display(Err(why)) => (why == Refusal::Denied).into_js(ctx),
         _ => Ok(Value::new_null(ctx.clone())),
     }
 }
@@ -429,14 +464,78 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         *sh.device_watch.borrow_mut() = Some(watch);
     });
 
+    // --- displays ---------------------------------------------------------
+    def!("displayAllowed", |sh| -> bool {
+        let policy = sh.with_doc(|d| {
+            let policy = d.security.as_ref().map(|s| &s.policy);
+            policy.and_then(|p| p.allows_feature("display-capture"))
+        });
+        policy.unwrap_or(true)
+    });
+    // Let the user choose a display. `flags`: audio 1, this tab only 2, this
+    // tab too 4, switching 8, system audio 16, screens 32. 1: asked, 0: the
+    // page has no gesture, -1: refused.
+    def!("openDisplay", |sh,
+                         request: u32,
+                         flags: u32,
+                         prefer: String|
+     -> i32 {
+        if !sh.activation() {
+            return 0;
+        }
+        let Some(origin) = site(&sh).filter(|_| sh.host.borrow().can_prompt()) else {
+            return -1;
+        };
+        let options = Options {
+            audio: flags & 1 != 0,
+            prefer: Surface::parse(&prefer),
+            this_tab: flags & 2 != 0,
+            offer_self: flags & 4 != 0,
+            switching: flags & 8 != 0,
+            system_audio: flags & 16 != 0,
+            monitors: flags & 32 != 0,
+        };
+        let done = reply(&sh, request);
+        let answer = Answer::new(move |answer| {
+            done(PlatformAnswer::Display(answer.map(Display::from)));
+        });
+        sh.host
+            .borrow_mut()
+            .emit(EngineEvent::DisplayCapture(Request {
+                origin,
+                options,
+                answer,
+            }));
+        1
+    });
+    // The page decided whether the display it got last comes to the front.
+    def!("focusDisplay", |sh, focus: bool| -> () {
+        let shown = streams(&sh).focus.borrow_mut().take();
+        if let Some(Focus(show)) = shown.filter(|_| focus) {
+            show();
+        }
+    });
+
     // --- tracks -----------------------------------------------------------
-    // `[live, muted, width, height]` (0: size unknown).
+    // `[live, muted, width, height, source's width, source's height]` (0:
+    // size unknown).
     def!("trackState", |sh, id: u32| -> Vec<u32> {
         let Some(track) = track(&sh, id) else {
-            return vec![0; 4];
+            return vec![0; 6];
         };
         let (w, h) = track.video_size().unwrap_or((0, 0));
-        vec![track.live().into(), track.muted().into(), w, h]
+        let (sw, sh) = track.source().video_size().unwrap_or((0, 0));
+        vec![track.live().into(), track.muted().into(), w, h, sw, sh]
+    });
+    // `contentHint` of pictures.
+    def!("hintTrack", |sh, id: u32, hint: String| -> () {
+        if let Some(track) = track(&sh, id) {
+            track.set_hint(match hint.as_str() {
+                "motion" => Hint::Motion,
+                "detail" | "text" => Hint::Detail,
+                _ => Hint::None,
+            });
+        }
     });
     def!("enableTrack", |sh, id: u32, enabled: bool| -> () {
         if let Some(track) = track(&sh, id) {
@@ -480,23 +579,27 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         let new = Track::new(old.source());
         new.set_enabled(old.enabled());
         new.set_video_format(old.video_format());
+        new.set_hint(old.hint());
         if !old.live() {
             new.stop();
         }
         adopt(&sh, new)
     });
-    // Pictures of `width` × `height` (0: as they come), `rate` at most.
+    // Pictures of `width` × `height` (0: as they come; `fit`: within that),
+    // `rate` at most.
     def!("formatTrack", |sh,
                          id: u32,
                          width: u32,
                          height: u32,
-                         max_rate: f64|
+                         max_rate: f64,
+                         fit: bool|
      -> () {
         if let Some(track) = track(&sh, id) {
             track.set_video_format((width > 0 && height > 0).then_some(VideoFormat {
                 width,
                 height,
                 max_rate,
+                fit,
             }));
         }
     });

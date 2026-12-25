@@ -34,8 +34,8 @@ use lumen_common::msg::{
 };
 use lumen_common::net::{Fetcher, Request, Response};
 use lumen_common::script::{
-    ElementScroll, FrameInfo, ScriptContext, ScriptHost, ScriptService, ScrollAlignment,
-    ViewportInfo,
+    ContextInfo, ElementScroll, FrameInfo, PostedMessage, ScriptContext, ScriptHost, ScriptService,
+    ScrollAlignment, ViewportInfo,
 };
 use lumen_common::style::{
     Color, ColorOrigin, ComputedStyle, MediaContext, PseudoElement, StyleEngine, StyleImport,
@@ -99,6 +99,12 @@ pub struct TestHost {
     pub media_changes: Vec<(NodeId, Option<VideoSurfaceRef>)>,
     /// `frame_list` answer (same-origin child realms in frame tests).
     pub frames: Vec<FrameInfo>,
+    /// The browsing contexts the host knows; its own is `context`. What script
+    /// does with others is in `window_calls`.
+    pub context: u32,
+    pub contexts: HashMap<u32, ContextInfo>,
+    pub closed: HashSet<u32>,
+    pub window_calls: Vec<String>,
     /// Pseudo-element computed styles and border boxes (for
     /// `getComputedStyle(el, '::before')` tests).
     pub pseudo_styles: HashMap<(NodeId, PseudoElement), Arc<ComputedStyle>>,
@@ -221,6 +227,10 @@ impl TestHost {
             images: HashMap::new(),
             media_changes: Vec::new(),
             frames: Vec::new(),
+            context: 0,
+            contexts: HashMap::new(),
+            closed: HashSet::new(),
+            window_calls: Vec::new(),
             pseudo_styles: HashMap::new(),
             pseudo_rects: HashMap::new(),
             canvas: None,
@@ -273,6 +283,61 @@ impl ScriptHost for TestHost {
 
     fn frame_list(&mut self) -> Vec<FrameInfo> {
         self.frames.clone()
+    }
+
+    fn context(&self) -> u32 {
+        self.context
+    }
+
+    fn context_info(&self, id: u32) -> Option<ContextInfo> {
+        self.contexts.get(&id).cloned()
+    }
+
+    fn context_closed(&self, id: u32) -> bool {
+        self.closed.contains(&id)
+    }
+
+    fn open_window(&mut self, url: Option<Url>, name: &str) -> Option<u32> {
+        let id = 1000 + self.contexts.len() as u32;
+        let url = url.map_or_else(|| "blank".to_owned(), |u| u.to_string());
+        self.window_calls.push(format!("open {url} {name:?}"));
+        let info = ContextInfo {
+            top: id,
+            opener: Some(self.context),
+            ..ContextInfo::default()
+        };
+        self.contexts.insert(id, info);
+        Some(id)
+    }
+
+    fn navigate_context(&mut self, id: u32, url: Url, replace: bool) -> bool {
+        self.window_calls.push(format!("go {id} {url} {replace}"));
+        true
+    }
+
+    fn may_close(&mut self, _: u32) -> bool {
+        true
+    }
+
+    fn close_context(&mut self, id: u32, asked: bool) {
+        self.window_calls.push(format!("close {id} {asked}"));
+        self.closed.insert(id);
+    }
+
+    fn focus_context(&mut self, id: u32) {
+        self.window_calls.push(format!("focus {id}"));
+    }
+
+    fn disown_opener(&mut self) {
+        if let Some(own) = self.contexts.get_mut(&self.context) {
+            own.opener = None;
+        }
+    }
+
+    fn post_to_context(&mut self, to: u32, message: PostedMessage, target_origin: &str) {
+        let message = message.json();
+        self.window_calls
+            .push(format!("post {to} {message} {target_origin}"));
     }
 
     fn document(&self) -> &Document {
@@ -1188,7 +1253,7 @@ impl Fixture {
                 EngineEvent::Console(m) => panic!("evaluating {expr}: {}", m.text),
                 _ => None,
             })
-            .unwrap_or_else(|| panic!("no output for {expr}"))
+            .unwrap_or_else(|| panic!("no output for {expr}: {:?}", &host.events[before..]))
     }
 
     pub fn errors(&self) -> Vec<String> {

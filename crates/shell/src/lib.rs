@@ -48,7 +48,7 @@ mod automation;
 mod bubble;
 mod caret;
 mod chrome;
-mod clipboard;
+pub mod clipboard;
 mod context_menu;
 mod credits;
 mod dialog;
@@ -73,10 +73,11 @@ mod popup;
 mod print;
 mod session;
 pub mod settings;
+mod share;
 mod suggest;
 #[allow(unsafe_code)]
 mod sys;
-mod tabs;
+pub mod tabs;
 pub mod theme;
 mod zoom;
 

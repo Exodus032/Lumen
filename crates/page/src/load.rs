@@ -222,7 +222,7 @@ impl Engine {
         match cmd {
             EngineCommand::Eval { .. } => self.load_settling(),
             // Until the next document commits, they are for the one there is.
-            EngineCommand::WindowMessage { .. } | EngineCommand::ContextMessage { .. } => {
+            EngineCommand::ContextMessage { .. } => {
                 self.load_settling()
                     && !(matches!(self.load, Some(Load::Document(..)))
                         && matches!(self.content, Content::Page(_)))

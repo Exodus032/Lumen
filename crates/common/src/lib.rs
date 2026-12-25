@@ -32,7 +32,9 @@
 //!   the process-wide [`media::MediaService`] and [`media::VideoMap`].
 //! - [`tracks`]  — live media tracks behind `MediaStreamTrack`: producers,
 //!   readers, frames and sound blocks.
-//! - [`capture_use`] — which tabs hold a camera or microphone open.
+//! - [`capture_use`] — which tabs hold a camera or microphone open or share
+//!   the screen.
+//! - [`display_capture`] — screen sharing between script and shell.
 //! - [`layout`]  — fragment tree [`layout::LayoutTree`] + [`layout::LayoutEngine`].
 //! - [`display`] — [`display::DisplayList`], builder and [`display::Rasterizer`].
 //! - [`script`]  — JavaScript: [`script::ScriptService`], [`script::ScriptContext`],
@@ -54,6 +56,7 @@ pub mod capture_use;
 pub mod csp;
 pub mod datetime;
 pub mod display;
+pub mod display_capture;
 pub mod dom;
 pub mod envelope;
 pub mod error;

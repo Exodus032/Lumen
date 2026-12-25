@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lumen_common::Url;
+use lumen_common::display_capture::Refusal;
 use lumen_common::msg::EngineEvent;
 use lumen_common::permissions::{
     Answer, CameraFormat, DeviceServices, GeoError, MediaDevice, MediaKind, NotificationAction,
@@ -89,6 +90,8 @@ pub(crate) enum PlatformAnswer {
     Known(Vec<MediaDevice>),
     Formats(Vec<CameraFormat>),
     Track(std::result::Result<Arc<Track>, String>),
+    /// What the user let the page see.
+    Display(std::result::Result<crate::mstream::Display, Refusal>),
     Clipboard(Option<String>),
 }
 
@@ -96,7 +99,7 @@ pub(crate) enum PlatformAnswer {
 /// tuple origin (Chrome's permission delegation: a frame asks in the name
 /// of the page the user is on). `None`: it gets none (insecure, or the top
 /// document is opaque).
-fn site(sh: &Shared) -> Option<String> {
+pub(crate) fn site(sh: &Shared) -> Option<String> {
     let url = sh.client().url;
     let policy = sh.with_doc(|d| d.security.as_ref().map(|s| s.policy.top().clone()));
     let Some(top) = policy else {
@@ -247,7 +250,8 @@ pub(crate) fn answer_to_js<'js>(
         }
         answer @ (PlatformAnswer::Known(_)
         | PlatformAnswer::Formats(_)
-        | PlatformAnswer::Track(_)) => crate::mstream::answer_to_js(ctx, sh, answer)?,
+        | PlatformAnswer::Track(_)
+        | PlatformAnswer::Display(_)) => crate::mstream::answer_to_js(ctx, sh, answer)?,
         PlatformAnswer::Clipboard(text) => match text {
             Some(t) => rquickjs::String::from_str(ctx.clone(), &t)?.into_value(),
             None => Value::new_null(ctx.clone()),
