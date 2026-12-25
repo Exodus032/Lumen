@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::dom::NodeId;
 use crate::geom::{EdgeSizes, Edges, Point, Rect, Size};
-use crate::image::ImageRef;
+use crate::image::{DecodedImage, ImageRef};
 use crate::layout::{LayoutTree, PositionedGlyph};
 use crate::media::VideoSurfaceRef;
 use crate::style::{
@@ -460,6 +460,34 @@ pub trait DisplayListBuilder: Send + Sync {
         inside: &dyn Fn(NodeId) -> bool,
     ) -> Option<(DisplayList, Rect)> {
         let _ = (tree, inside);
+        None
+    }
+
+    /// [`Self::build`] without the subtrees of the elements `omit` accepts
+    /// (stacking contexts that are shown elsewhere).
+    fn build_without(&self, tree: &LayoutTree, omit: &dyn Fn(NodeId) -> bool) -> DisplayList {
+        let _ = omit;
+        self.build(tree)
+    }
+
+    /// All of `tree` ([`LayoutTree::detached`]) on a transparent canvas, and
+    /// what it covers with shadows and blurs around it.
+    fn capture(&self, tree: &LayoutTree) -> Option<(DisplayList, Rect)> {
+        self.build_subset(tree, &|_| true)
+    }
+
+    /// `list` as an image: `area` of the document at `scale` device px per
+    /// CSS px, on a transparent canvas unless the list has a background.
+    /// `scroll` places viewport-fixed content. `None`: too large or empty.
+    fn picture(
+        &self,
+        list: &DisplayList,
+        area: Rect,
+        scroll: Point,
+        scale: f32,
+        text: &dyn TextSystem,
+    ) -> Option<DecodedImage> {
+        let _ = (list, area, scroll, scale, text);
         None
     }
 

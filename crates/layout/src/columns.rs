@@ -118,6 +118,7 @@ fn lpa(v: LengthPercentageAuto, basis: f32) -> Option<f32> {
         LengthPercentageAuto::Calc(c) => Some(c.resolve(basis)),
         LengthPercentageAuto::MinContent | LengthPercentageAuto::MaxContent => Some(0.0),
         LengthPercentageAuto::FitContent => Some(basis),
+        LengthPercentageAuto::Size(_, c) => Some(c.resolve(0.0)),
     }
 }
 

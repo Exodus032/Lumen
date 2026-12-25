@@ -757,7 +757,7 @@ impl Engine {
         if !self.place.is_frame() && !self.initial {
             self.place.set_history_length(entry.length);
         }
-        self.commit(&final_url, &security.origin);
+        self.commit(&final_url, &security.origin, kind);
 
         // JavaScript is decided once per navigation; the document keeps it
         // (the PDF viewer never runs script).
@@ -1049,7 +1049,8 @@ impl Engine {
 
     /// The response arrived: report the final URL and drop the old page
     /// (with its script context and JS heap).
-    fn commit(&mut self, url: &Url, origin: &Origin) {
+    fn commit(&mut self, url: &Url, origin: &Origin, kind: LoadKind) {
+        self.handover = self.swap(origin, kind);
         if !self.initial {
             self.empty = None;
         }
@@ -1098,6 +1099,7 @@ impl Engine {
         self.last_raf = None;
         self.time_origin = self.navigation_start;
         self.painted = false;
+        self.revealed = false;
         self.painted_contentful = false;
         // (A new list: requests of the old document may still end.)
         self.resource_timings = Arc::default();

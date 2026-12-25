@@ -3,7 +3,7 @@
 use lumen_common::style::{
     BoxSizing, CalcLength, Clear, ComputedStyle, ContentDistribution, Direction, Display,
     FlexDirection, FlexWrap, Float, GridAutoFlow, GridLine, ItemAlignment, LengthPercentage,
-    LengthPercentageAuto, Overflow, Position, TextAlign, TrackSize,
+    LengthPercentageAuto, Overflow, Position, SizeBasis, TextAlign, TrackSize,
 };
 
 use crate::tree::calc_handle;
@@ -73,7 +73,8 @@ impl Conv<'_> {
             LengthPercentageAuto::Auto
             | LengthPercentageAuto::MinContent
             | LengthPercentageAuto::MaxContent
-            | LengthPercentageAuto::FitContent => taffy::LengthPercentageAuto::auto(),
+            | LengthPercentageAuto::FitContent
+            | LengthPercentageAuto::Size(..) => taffy::LengthPercentageAuto::auto(),
             LengthPercentageAuto::Px(px) => taffy::LengthPercentageAuto::length(px),
             LengthPercentageAuto::Percent(p) => taffy::LengthPercentageAuto::percent(p),
             LengthPercentageAuto::Calc(c) => self.calc_lp(c).into(),
@@ -86,6 +87,10 @@ impl Conv<'_> {
             LengthPercentageAuto::MinContent => taffy::Dimension::min_content(),
             LengthPercentageAuto::MaxContent => taffy::Dimension::max_content(),
             LengthPercentageAuto::FitContent => taffy::Dimension::fit_content(),
+            // (`BoxTree::compute_node` does the calculation.)
+            // Such a size is none to stretch.
+            LengthPercentageAuto::Size(SizeBasis::Auto, _) => taffy::Dimension::fit_content(),
+            LengthPercentageAuto::Size(basis, _) => self.dimension(basis.size()),
             LengthPercentageAuto::Px(px) => taffy::Dimension::length(px),
             LengthPercentageAuto::Percent(p) => taffy::Dimension::percent(p),
             LengthPercentageAuto::Calc(c) => self.calc_lp(c).into(),
@@ -243,6 +248,34 @@ pub(crate) fn taffy_style(
         height: c.dimension(cs.height),
     };
 
+    // The automatic width of a block fills its containing block.
+    if let LengthPercentageAuto::Size(SizeBasis::Auto, f) = cs.width
+        && role.in_flow_parent
+        && !role.replaced
+        && cs.float == Float::None
+        && !matches!(cs.position, Position::Absolute | Position::Fixed)
+        && matches!(
+            cs.display,
+            Display::Block | Display::ListItem | Display::Flex | Display::Grid
+        )
+    {
+        let px = |v: LengthPercentage| match v {
+            LengthPercentage::Px(v) => v,
+            _ => 0.0,
+        };
+        let around = |v: LengthPercentageAuto| match v {
+            LengthPercentageAuto::Px(v) => v,
+            _ => 0.0,
+        };
+        let mut less = around(cs.margin.left) + around(cs.margin.right);
+        if cs.box_sizing == BoxSizing::ContentBox {
+            less += px(cs.padding.left) + px(cs.padding.right);
+            less += cs.border_width.left + cs.border_width.right;
+        }
+        size.width = c
+            .calc_lp(CalcLength::linear(f.px - f.percent * less, f.percent))
+            .into();
+    }
     // taffy has no intrinsic minimum sizes: a flex or grid item with an
     // automatic width and `min-width: max-content | fit-content` is at least
     // that wide, which (its content being what sizes the track or basis) is

@@ -24,7 +24,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
-use cssparser::{ParseError, Parser, Token};
+use cssparser::Parser;
 use lumen_common::Url;
 use lumen_common::dom::{
     ChangeLog, Document, DomChange, ElementData, ElementState, Namespace, NodeId,
@@ -36,22 +36,22 @@ use lumen_common::geom::{Edges, Size};
 use lumen_common::style::DrivenAnimation;
 use lumen_common::style::{
     AnchorLength, AnchorStyle, AnimationDirection, AnimationFillMode, AnimationRun, Appearance,
-    AppliedDecoration, BorderImage, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow,
-    ClipPath, Color, ColorScheme, ColorSlot, ColorStop, ComputedStyle, Contain, ContainerSize,
-    ContainerType, Containment, Content, ContentItem, CornerRadius, DecorationThickness, Display,
-    FilterOp, Float, FontStyle, FontWeight, Gradient, GradientInterpolation, GradientKind,
-    GradientLayer, GridLineName, ImageLayer, LayerGeometry, LayerSize, LengthPercentage,
-    LengthPercentageAuto, LineHeight, MediaContext, MotionTarget, Overflow, Position,
-    PseudoElement, RadialSize, ShapeRadius, StyleDamage, StyleInput, StyleMap, StyleOrigin,
-    Stylesheet, SvgPaint, TimingFunction, TrackSize, Transform, TransformOp, TransformOrigin,
-    TransitionItem, VerticalAlign,
+    AppliedDecoration, BorderImage, BorderImageLength, BorderImageSource, BorderStyle, BoxKinds,
+    BoxShadow, ClipPath, Color, ColorScheme, ColorSlot, ColorStop, ComputedStyle, Contain,
+    ContainerSize, ContainerType, Containment, Content, ContentItem, CornerRadius,
+    DecorationThickness, Display, FilterOp, Float, FontStyle, FontWeight, GapRule, Gradient,
+    GradientInterpolation, GradientKind, GradientLayer, GridLineName, ImageLayer, LayerGeometry,
+    LayerSize, LengthPercentage, LengthPercentageAuto, LineHeight, MediaContext, MotionTarget,
+    Overflow, Position, PseudoElement, RadialSize, ShapeRadius, StyleDamage, StyleInput, StyleMap,
+    StyleOrigin, Stylesheet, SvgPaint, TimingFunction, TrackSize, Transform, TransformOp,
+    TransformOrigin, TransitionItem, VerticalAlign,
 };
 use lumen_common::style::{Clear, Direction};
 use lumen_common::style::{FontFamily, TextAlign};
 use lumen_common::text::{FontDescriptor, TextSystem};
 
 use crate::keyframes::{ANIMATION_LONGHANDS, Keyframe, TRANSITION_LONGHANDS};
-use crate::motion::{Effect, End, MOp, Motion, MotionProp, MotionValue, transform_reach};
+use crate::motion::{Effect, End, MOp, Motion, MotionProp, MotionValue, Subject, transform_reach};
 
 use crate::customs::CustomMap;
 use crate::deps::{D_SELF, D_SUBTREE, Invalidation, invalidate};
@@ -65,12 +65,13 @@ use crate::properties::{
     LineHeightSpec, PROP_COUNT, PaintSpec, Prop, PropName, RadiusSpec, SchemeSpec, TransformFn,
     Unparsed, VAlignSpec, Value, ValueCtx, WeightSpec, Wide, parse_value_text,
 };
-use crate::selectors::{MatchCtx, Selector, ShadowPseudo};
+use crate::selectors::{MatchCtx, Selector, ShadowPseudo, Simple};
 use crate::sheet::{
     CustomDecl, CustomValue, Decl, DeclBlock, OtherDecl, OtherTarget, OtherValue, QueryContext,
     RegSyntax, Sheet, StyleRule, parse_declaration_list,
 };
-use crate::values::{ColorSpec, LenCtx, LenSpec, Lin, PResult, fail, lower};
+use crate::subst;
+use crate::values::{ColorSpec, LenCtx, LenSpec, Lin, lower};
 
 /// CSS initial values (`ComputedStyle::default()` plus `border-width: medium`).
 static INITIAL: LazyLock<ComputedStyle> = LazyLock::new(|| ComputedStyle {
@@ -266,6 +267,9 @@ struct DocCache {
     container_sizes: HashMap<NodeId, ContainerSize>,
     /// Elements with a `filter: url()`.
     svg_filters: Vec<NodeId>,
+    /// Elements whose style reads their attributes or their place among
+    /// their siblings (`attr()`, `sibling-index()`).
+    tree_deps: HashSet<NodeId>,
 }
 
 impl DocCache {
@@ -287,6 +291,7 @@ impl DocCache {
             motion: Motion::default(),
             container_sizes: input.container_sizes.clone(),
             svg_filters: Vec::new(),
+            tree_deps: HashSet::new(),
         }
     }
 
@@ -503,6 +508,7 @@ pub(crate) fn run(
                         *any |= mark_shadow(doc, ch, &old, &groups, &scopes, m);
                         *any |= mark_containers(doc, &old.container_sizes, input, m);
                         *any |= mark_svg_filters(doc, styles, &old.svg_filters, m);
+                        *any |= mark_tree_deps(doc, ch, &old.tree_deps, m);
                     }
                     if same && marks.as_ref().is_some_and(|(_, any)| !any) {
                         old.groups = groups;
@@ -592,10 +598,12 @@ pub(crate) fn run(
         motion,
         container_sizes,
         mut svg_filters,
+        mut tree_deps,
     } = cache;
     if force_all {
         store.clear();
         aux_deps.clear();
+        tree_deps.clear();
     }
     let mut motion = carried.unwrap_or(motion);
     motion.now = motion_now();
@@ -684,6 +692,17 @@ pub(crate) fn run(
         .filter(|r| r.media.as_ref().is_none_or(|m| m.matches(input.media)))
         .map(|r| &**r)
         .collect();
+    let mut functions: HashMap<&str, &subst::FunctionRule> = HashMap::new();
+    for sheet in sheets
+        .iter()
+        .filter(|s| !s.extras.functions.is_empty() && s.applies(input.media))
+    {
+        for f in &sheet.extras.functions {
+            if f.media.as_ref().is_none_or(|m| m.matches(input.media)) {
+                functions.insert(&f.name, f);
+            }
+        }
+    }
     // `@property` registrations (the last one per name wins): the root
     // starts from every initial value; non-inherited ones reset per element.
     let mut registered: HashMap<&str, &crate::sheet::PropertyRule> = HashMap::new();
@@ -720,6 +739,20 @@ pub(crate) fn run(
         scopes: &scopes,
         has_pseudo_rules: index.has_pseudo_rules()
             || groups.iter().any(|g| g.index.has_pseudo_rules()),
+        box_rules: {
+            let own = |list: &[crate::index::Entry], off: u32| {
+                list.iter().any(|e| {
+                    let r = &rules[(off + e.rule) as usize];
+                    let sel = &r.rule.selectors[e.sel as usize];
+                    r.origin == AUTHOR
+                        && matches!(sel.shadow.as_deref(),
+                            Some(ShadowPseudo::Generated { name, .. })
+                                if !name.starts_with("::view-transition"))
+                })
+            };
+            own(&index.generated, 0)
+                || (groups.iter().zip(&offsets)).any(|(g, &off)| own(&g.index.generated, off))
+        },
         mctx: &mctx,
         vctx: &vctx,
         base: &base,
@@ -736,6 +769,7 @@ pub(crate) fn run(
         aux_dep: Cell::new(false),
         container_sizes: input.container_sizes,
         has_cq: Cell::new(false),
+        has_scroll_cq: Cell::new(false),
         ancestors: Cell::new(None),
         empty: Aux {
             customs: empty_customs.clone(),
@@ -750,6 +784,9 @@ pub(crate) fn run(
         has_starting: Cell::new(false),
         tries: &tries,
         feature_values: &feature_values,
+        functions: &functions,
+        tree_dep: Cell::new(false),
+        siblings: RefCell::default(),
     };
     if incremental
         && let Some(r) = doc.document_element()
@@ -771,6 +808,7 @@ pub(crate) fn run(
         hidden: false,
         damage: StyleDamage::None,
         svg_filters: Vec::new(),
+        tree_deps,
     };
     if let Some((id, out)) = probe {
         out.set(t.probe(styles, id));
@@ -779,6 +817,9 @@ pub(crate) fn run(
     }
     if t.ctx.has_cq.get() {
         styles.set_has_container_queries(true);
+    }
+    if t.ctx.has_scroll_cq.get() {
+        styles.set_has_scroll_queries(true);
     }
     if t.ctx.uses_metrics.get() {
         styles.set_uses_font_metrics(true);
@@ -800,6 +841,10 @@ pub(crate) fn run(
     }
     let store = std::mem::take(&mut t.store);
     let aux_deps = std::mem::take(&mut t.aux_deps);
+    let mut tree_deps = std::mem::take(&mut t.tree_deps);
+    if tree_changed && !tree_deps.is_empty() {
+        tree_deps.retain(|&n| styles.get(n).is_some());
+    }
     let damage = t.damage;
     if probe.is_none() {
         let mut motion = motion.borrow_mut();
@@ -842,6 +887,7 @@ pub(crate) fn run(
             input.container_sizes.clone()
         },
         svg_filters,
+        tree_deps,
     }));
     damage
 }
@@ -855,6 +901,36 @@ fn svg_filter_ops(s: &ComputedStyle) -> impl Iterator<Item = &SvgFilter> {
             FilterOp::Svg(f) => Some(&**f),
             _ => None,
         })
+}
+
+/// Mark the elements of `users` whose attributes or siblings changed.
+fn mark_tree_deps(
+    doc: &Document,
+    changes: &ChangeLog,
+    users: &HashSet<NodeId>,
+    marks: &mut [u8],
+) -> bool {
+    let mut any = false;
+    if users.is_empty() {
+        return any;
+    }
+    let mut mark = |id: NodeId| {
+        if users.contains(&id) {
+            marks[id.index()] |= D_SELF;
+            any = true;
+        }
+    };
+    let mut parents = HashSet::new();
+    for c in &changes.changes {
+        match c {
+            DomChange::Attribute { element, .. } => mark(*element),
+            DomChange::Children { parent } if parents.insert(*parent) => {
+                doc.children(*parent).for_each(&mut mark);
+            }
+            _ => {}
+        }
+    }
+    any
 }
 
 /// Mark the elements of `users` whose SVG filters came, went or changed.
@@ -975,7 +1051,8 @@ fn mark_shadow(
                         mark(e, D_SELF);
                     }
                 }
-                if name == "part" {
+                // (`::part(x):hover` too.)
+                if name == "part" || doc.element(e).is_some_and(|el| el.has_attr("part")) {
                     mark(e, D_SELF);
                 }
                 if name == "name"
@@ -1077,7 +1154,7 @@ fn mark_sheet_diff(
             continue;
         };
         let visited = visited || is_visited_link(el);
-        let mut hit = false;
+        let mut hit = !index.generated.is_empty() && !doc.generated(id).is_empty();
         let ancestors = crate::index::AncestorFilter::of(doc, id, quirks);
         for ix in [&index.elements, &index.pseudos] {
             ix.for_candidates(el, quirks, &ancestors, |e| {
@@ -1127,7 +1204,7 @@ struct Frame {
 /// shadow roots).
 fn element_children(doc: &Document, id: NodeId, out: &mut Vec<NodeId>) {
     let is_el = |c: &NodeId| doc.node(*c).is_element();
-    if doc.has_shadow_roots() {
+    if doc.has_flat_tree() {
         out.extend(doc.flat_children(id).filter(is_el));
     } else {
         out.extend(doc.children(id).filter(is_el));
@@ -1179,6 +1256,8 @@ struct Traversal<'a> {
     hidden: bool,
     /// Elements styled with a `filter: url()`.
     svg_filters: Vec<NodeId>,
+    /// [`DocCache::tree_deps`].
+    tree_deps: HashSet<NodeId>,
     damage: StyleDamage,
 }
 
@@ -1194,7 +1273,10 @@ pub(crate) fn custom_property(
     let mut id = Some(element);
     while let Some(e) = id {
         if let Some((_, aux)) = cache.aux.get(&e) {
-            return aux.customs.get(name).map(|v| v.trim().to_owned());
+            return aux
+                .customs
+                .get(name)
+                .map(|v| v.replace(subst::TAINT, "").trim().to_owned());
         }
         id = parent_element(doc, e);
     }
@@ -1341,6 +1423,8 @@ impl<'a> Traversal<'a> {
             // with it.
             let mut aux_changed = f.parent_aux_changed;
             let mut child_force = f.force || mark & D_SUBTREE != 0;
+            // (Pseudo-elements that are nodes match with their element.)
+            let generated_force = need && doc.has_flat_tree();
             let style = if need {
                 let paux = match parent {
                     Some(p) => self.aux_of(p),
@@ -1348,7 +1432,7 @@ impl<'a> Traversal<'a> {
                 };
                 let parent_style = parent.and_then(|p| styles.get(p).cloned());
                 self.ctx.aux_dep.set(false);
-                let (new, aux) = self.ctx.style_element(
+                let (mut new, mut aux) = self.ctx.style_element(
                     id,
                     styles,
                     el,
@@ -1357,6 +1441,19 @@ impl<'a> Traversal<'a> {
                     &paux,
                     visited,
                 );
+                if let Some(old) = old.as_ref().filter(|_| new.display == Display::None)
+                    && hides_later(id, old, &new, &mut motion.borrow_mut())
+                {
+                    (new, aux) = self.ctx.style_element(
+                        id,
+                        styles,
+                        el,
+                        f.tree,
+                        parent_style.as_ref(),
+                        &paux,
+                        visited,
+                    );
+                }
                 if parent.is_none() && doc.node(id).parent() == Some(NodeId::ROOT) {
                     if self.incremental && old.as_ref().map(|o| o.font_size) != Some(new.font_size)
                     {
@@ -1372,6 +1469,21 @@ impl<'a> Traversal<'a> {
                         child_force = true;
                     }
                     self.ctx.root_line_height.set(lh);
+                }
+                if !self.ctx.typed_customs.is_empty()
+                    && let Some(items) = new.transitions.as_deref()
+                    && old.as_ref().is_some_and(|o| o.display != Display::None)
+                {
+                    let before = self.store.get(&id).map(|(_, a)| a.customs.clone());
+                    let before = before.unwrap_or_else(|| paux.customs.clone());
+                    let ends = (&*before, &*aux.customs);
+                    custom_starts(
+                        id,
+                        ends,
+                        items,
+                        self.ctx.typed_customs,
+                        &mut motion.borrow_mut(),
+                    );
                 }
                 aux_changed = self.record_aux(id, &paux, &aux, f.parent_aux_changed);
                 if svg_filter_ops(&new).next().is_some() {
@@ -1396,12 +1508,12 @@ impl<'a> Traversal<'a> {
                         visited,
                     );
                     self.ctx.starting.set(false);
-                    transition_starts(id, &before, &new, &mut motion.borrow_mut());
+                    transition_starts(id.into(), &before, &new, &mut motion.borrow_mut());
                 }
                 let style = match old {
                     Some(o) if Arc::ptr_eq(&o, &new) || *o == *new => o,
                     Some(o) => {
-                        motion_starts(id, Some(&o), &new, &mut motion.borrow_mut());
+                        motion_starts(id.into(), Some(&o), &new, &mut motion.borrow_mut());
                         let damage = classify(&o, &new);
                         self.bump(damage);
                         self.hidden |= new.display == Display::None && o.display != Display::None;
@@ -1416,15 +1528,27 @@ impl<'a> Traversal<'a> {
                         if self.incremental {
                             self.bump(StyleDamage::Relayout);
                         }
-                        motion_starts(id, None, &new, &mut motion.borrow_mut());
+                        motion_starts(id.into(), None, &new, &mut motion.borrow_mut());
                         styles.set(id, new.clone());
                         changed = true;
                         new
                     }
                 };
                 self.update_pseudo(id, el, f.tree, &style, &aux, styles);
+                if self.ctx.box_rules || style.appearance == Appearance::Base || doc.has_flat_tree()
+                {
+                    let kinds = self.ctx.box_kinds(id, el, f.tree, &style, styles);
+                    if !kinds.is_empty() || !doc.generated(id).is_empty() {
+                        styles.want_boxes(id, kinds);
+                    }
+                }
                 let dep = self.ctx.aux_dep.get();
                 self.set_aux_dep(id, dep);
+                if self.ctx.tree_dep.get() {
+                    self.tree_deps.insert(id);
+                } else if !self.tree_deps.is_empty() {
+                    self.tree_deps.remove(&id);
+                }
                 self.aux[id.index()] = Some(aux);
                 style
             } else {
@@ -1442,7 +1566,9 @@ impl<'a> Traversal<'a> {
                     let dom_parent = doc.node(c).parent();
                     let tree = if dom_parent == Some(id) {
                         f.tree
-                    } else if dom_parent.is_some_and(|p| doc.is_shadow_root(p)) {
+                    } else if doc.has_shadow_roots()
+                        && dom_parent.is_some_and(|p| doc.is_shadow_root(p))
+                    {
                         dom_parent
                     } else {
                         // Assigned to a slot: in its host's tree.
@@ -1455,7 +1581,7 @@ impl<'a> Traversal<'a> {
                         tree,
                         parent_changed: changed,
                         parent_aux_changed: aux_changed,
-                        force: child_force,
+                        force: child_force || generated_force && doc.is_generated(c),
                         visited,
                     }
                 }));
@@ -1537,6 +1663,7 @@ impl<'a> Traversal<'a> {
         } else {
             Vec::new()
         };
+        self.pseudo_motion(id, el, tree, (style, aux), (&old, &new), styles);
         let same = old.len() == new.len()
             && old
                 .iter()
@@ -1564,6 +1691,94 @@ impl<'a> Traversal<'a> {
         }
     }
 }
+
+/// Whether `v` is the value a transition goes to. (An element's `display`
+/// may be blockified by now.)
+fn same_end(v: &MotionValue, end: &MotionValue) -> bool {
+    let shown = |v: &MotionValue| match v {
+        MotionValue::Display(d) => Some(*d != Display::None),
+        _ => None,
+    };
+    v == end || shown(v).is_some_and(|s| shown(end) == Some(s))
+}
+
+/// The declaration of the unmodelled property `i` that wins the cascade:
+/// important ones by reversed origin, then the normal ones.
+fn other_winner<'m>(matched: &[Matched<'m>], i: u8) -> Option<&'m OtherDecl> {
+    let sets = |d: &&OtherDecl| match d.target {
+        OtherTarget::One(k) => k == i,
+        OtherTarget::ResetBy("all") => true,
+        OtherTarget::ResetBy(s) => crate::other::reset_by(s).contains(&i),
+    };
+    (0..3)
+        .find_map(|origin| {
+            important_order(matched, origin)
+                .into_iter()
+                .rev()
+                .find_map(|m| {
+                    let mut list = m.block.others.iter().rev().filter(|d| d.important);
+                    list.find(sets)
+                })
+        })
+        .or_else(|| {
+            matched.iter().rev().find_map(|m| {
+                let mut list = m.block.others.iter().rev().filter(|d| !d.important);
+                list.find(sets)
+            })
+        })
+}
+
+impl<'a> Traversal<'a> {
+    /// The animations and transitions that start or end on the
+    /// pseudo-elements of `id` as their styles go from `old` to `new`.
+    fn pseudo_motion(
+        &mut self,
+        id: NodeId,
+        el: &'a ElementData,
+        tree: Option<NodeId>,
+        (style, aux): (&Arc<ComputedStyle>, &Aux),
+        (old, new): (&[PseudoStyle], &[PseudoStyle]),
+        styles: &StyleMap,
+    ) {
+        let cell = self.ctx.motion;
+        for (k, _) in old {
+            if new.iter().all(|(n, _)| n != k) && !cell.borrow().is_empty() {
+                let pseudo = Some(*k);
+                cell.borrow_mut().cancel(Subject { node: id, pseudo });
+            }
+        }
+        let mut first: Option<Vec<PseudoStyle>> = None;
+        for (k, s) in new {
+            let subject = Subject {
+                node: id,
+                pseudo: Some(*k),
+            };
+            if k.selector().is_none()
+                || (s.animations.is_none()
+                    && s.transitions.is_none()
+                    && !cell.borrow().has(subject))
+            {
+                continue;
+            }
+            let before = old.iter().find(|(o, _)| o == k).map(|(_, s)| &**s);
+            motion_starts(subject, before, s, &mut cell.borrow_mut());
+            let appears = before.is_none_or(|b| b.display == Display::None);
+            if appears && s.transitions.is_some() && self.ctx.has_starting.get() {
+                let first = first.get_or_insert_with(|| {
+                    self.ctx.starting.set(true);
+                    let of = self.ctx.pseudo_styles(id, styles, el, tree, style, aux);
+                    self.ctx.starting.set(false);
+                    of
+                });
+                if let Some((_, from)) = first.iter().find(|(o, _)| o == k) {
+                    transition_starts(subject, from, s, &mut cell.borrow_mut());
+                }
+            }
+        }
+    }
+}
+
+type PseudoStyle = (PseudoElement, Arc<ComputedStyle>);
 
 /// Whether a child's computed style can differ because `old` and `new`
 /// (its parent's styles) differ: some inherited property changed, or one of
@@ -1608,7 +1823,7 @@ fn inherited_changed(old: &ComputedStyle, new: &ComputedStyle) -> bool {
 /// transitions of listed properties whose value changed (none when the
 /// element is or was `display: none`).
 fn motion_starts(
-    id: NodeId,
+    id: Subject,
     old: Option<&ComputedStyle>,
     new: &ComputedStyle,
     motion: &mut Motion,
@@ -1634,7 +1849,7 @@ fn motion_starts(
 }
 
 /// The transitions that start when `id`'s style goes from `old` to `new`.
-fn transition_starts(id: NodeId, old: &ComputedStyle, new: &ComputedStyle, motion: &mut Motion) {
+fn transition_starts(id: Subject, old: &ComputedStyle, new: &ComputedStyle, motion: &mut Motion) {
     let Some(items) = &new.transitions else {
         return;
     };
@@ -1658,10 +1873,153 @@ fn transition_starts(id: NodeId, old: &ComputedStyle, new: &ComputedStyle, motio
             computed_motion_value(new, prop),
         );
         if let (Some(from), Some(to)) = ends
-            && from.interpolates_to(&to)
+            && (item.discrete
+                || sized(new, prop, from.clone()).interpolates_to(&sized(new, prop, to.clone())))
         {
             motion.start_trans(id, (name, prop), item, from, to);
         }
+    }
+    let (a, b) = (
+        old.texts.as_deref().unwrap_or_default(),
+        new.texts.as_deref().unwrap_or_default(),
+    );
+    if a == b {
+        return;
+    }
+    let mut names: Vec<&'static str> = (a.iter().filter(|t| !b.contains(t)))
+        .chain(b.iter().filter(|t| !a.contains(t)))
+        .map(|t| t.name)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    for name in names {
+        let timing = name.starts_with("transition-") || name.starts_with("animation-");
+        let Some(item) = transition_item(items, name).filter(|_| !timing) else {
+            continue;
+        };
+        if crate::other::find(name).is_none() {
+            continue;
+        }
+        let prop = MotionProp::Text(name);
+        if motion.has_trans(id, prop) || motion.take_finished(id, prop) || motion.animates(id, name)
+        {
+            continue;
+        }
+        let value = |s: &ComputedStyle| MotionValue::Text(name, s.property_text(name).cloned());
+        let (from, to) = (value(old), value(new));
+        if item.discrete || from.interpolates_to(&to) {
+            motion.start_trans(id, (name, prop), item, from, to);
+        }
+    }
+}
+
+/// The transitions of registered custom properties that start when the
+/// element's go from `old` to `new` (computed values).
+fn custom_starts(
+    id: NodeId,
+    (old, new): (&CustomMap, &CustomMap),
+    items: &[TransitionItem],
+    typed: &[&crate::sheet::PropertyRule],
+    motion: &mut Motion,
+) {
+    for p in typed {
+        let (Some(a), Some(b)) = (old.get(&p.name), new.get(&p.name)) else {
+            continue;
+        };
+        if a == b {
+            continue;
+        }
+        let Some(item) = transition_item(items, &p.name) else {
+            continue;
+        };
+        if crate::mix::mix_numbers(a, b, 0.5).is_none() && !item.discrete {
+            continue;
+        }
+        let name = custom_name(&p.name);
+        let (id, prop) = (Subject::from(id), MotionProp::Custom(name));
+        if motion.has_trans(id, prop) || motion.take_finished(id, prop) {
+            continue;
+        }
+        let value = |v: &Arc<str>| MotionValue::Text(name, Some(v.clone()));
+        motion.start_trans(id, (name, prop), item, value(a), value(b));
+    }
+}
+
+/// What `block` sets the unmodelled property `i` to.
+fn other_value(block: &DeclBlock, i: u8) -> Option<&OtherValue> {
+    let mut list = block.others.iter().rev();
+    Some(&list.find(|d| d.target == OtherTarget::One(i))?.value)
+}
+
+/// What `block` sets the custom property `name` to, if that is fixed.
+fn custom_tokens<'b>(block: &'b DeclBlock, name: &str) -> Option<&'b Arc<str>> {
+    let d = block.customs.iter().rev().find(|d| *d.name == *name)?;
+    match &d.value {
+        CustomValue::Tokens(t) if !t.contains("var(") => Some(t),
+        _ => None,
+    }
+}
+
+/// `name`, kept for good: a page registers a handful of them.
+fn custom_name(name: &str) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    match names.iter().find(|n| **n == name) {
+        Some(n) => n,
+        None => {
+            let n: &'static str = Box::leak(name.into());
+            names.push(n);
+            n
+        }
+    }
+}
+
+/// The transition that keeps an element shown that `display: none` hides
+/// (`transition-behavior: allow-discrete`).
+fn hides_later(id: NodeId, old: &ComputedStyle, new: &ComputedStyle, motion: &mut Motion) -> bool {
+    if old.display == Display::None || new.display != Display::None {
+        return false;
+    }
+    let items = new.transitions.as_deref().unwrap_or(&[]);
+    let Some(item) = transition_item(items, "display").filter(|t| t.discrete) else {
+        return false;
+    };
+    let id = Subject::from(id);
+    if item.duration.max(0.0) + item.delay <= 0.0
+        || motion.has_trans(id, MotionProp::Display)
+        || motion.take_finished(id, MotionProp::Display)
+    {
+        return false;
+    }
+    let prop = ("display", MotionProp::Display);
+    let ends = [old, new].map(|s| MotionValue::Display(s.display));
+    let [from, to] = ends;
+    motion.start_trans(id, prop, item, from, to);
+    true
+}
+
+/// `v` of `prop` as an animation uses it: with `interpolate-size:
+/// allow-keywords` an automatic size is a size.
+fn sized(style: &ComputedStyle, prop: MotionProp, v: MotionValue) -> MotionValue {
+    use MotionProp as P;
+    let MotionValue::LengthAuto(l) = v else {
+        return v;
+    };
+    let size = match prop {
+        P::Width | P::Height | P::MinWidth | P::MinHeight => true,
+        // (`none`.)
+        P::MaxWidth | P::MaxHeight => !l.is_auto(),
+        _ => false,
+    };
+    match l.basis().filter(|_| size) {
+        Some((basis, c))
+            if style
+                .property_text("interpolate-size")
+                .is_some_and(|t| &**t == "allow-keywords") =>
+        {
+            MotionValue::LengthAuto(LengthPercentageAuto::Size(basis, c))
+        }
+        _ => v,
     }
 }
 
@@ -1683,8 +2041,8 @@ fn transition_item<'t>(items: &'t [TransitionItem], name: &str) -> Option<&'t Tr
                 "border-width" => border("-width"),
                 "border-radius" => border("-radius"),
                 "gap" => matches!(name, "row-gap" | "column-gap"),
-                "flex" => name == "flex-grow",
-                "font" => name == "font-size",
+                "flex" => matches!(name, "flex-grow" | "flex-shrink" | "flex-basis"),
+                "font" => matches!(name, "font-size" | "line-height"),
                 "inset" => matches!(name, "top" | "right" | "bottom" | "left"),
                 "inline-size" => name == "width",
                 "block-size" => name == "height",
@@ -1799,6 +2157,25 @@ fn computed_motion_value(style: &ComputedStyle, prop: MotionProp) -> Option<Moti
             })
         }
         MotionProp::StrokeWidth => MotionValue::Number(style.stroke_width.unwrap_or(1.0)),
+        MotionProp::Display => MotionValue::Display(style.display),
+        MotionProp::LineHeight => MotionValue::LineHeight(style.line_height),
+        MotionProp::WordSpacing => MotionValue::Number(style.word_spacing),
+        MotionProp::TextIndent => MotionValue::Length(style.text_indent),
+        MotionProp::TextShadow => MotionValue::Shadows(style.text_shadow.clone()),
+        MotionProp::TextDecorationColor => MotionValue::Color(style.text_decoration_color),
+        MotionProp::OutlineColor => MotionValue::Color(style.outline_color),
+        MotionProp::OutlineWidth => MotionValue::Number(style.outline_width),
+        MotionProp::OutlineOffset => MotionValue::Number(style.outline_offset),
+        MotionProp::ObjectPosition => {
+            MotionValue::Pair(style.object_position.0, style.object_position.1)
+        }
+        MotionProp::FlexShrink => MotionValue::Number(style.flex_shrink),
+        MotionProp::FlexBasis => MotionValue::LengthAuto(style.flex_basis),
+        MotionProp::ZIndex => MotionValue::Number(style.z_index? as f32),
+        MotionProp::Order => MotionValue::Number(style.order as f32),
+        MotionProp::Text(name) => MotionValue::Text(name, style.property_text(name).cloned()),
+        // (`Ctx::motion_customs`.)
+        MotionProp::Custom(_) => return None,
     })
 }
 
@@ -2002,15 +2379,24 @@ pub(crate) fn set_animation(
             .collect()
     });
     let clock = (a.time, a.rate);
-    motion.set_scripted(a.node, a.id, frames, &a.run, a.iteration_start, clock);
+    let subject = Subject {
+        node: a.node,
+        pseudo: a.pseudo,
+    };
+    motion.set_scripted(subject, a.id, frames, &a.run, a.iteration_start, clock);
 }
 
 /// See [`StyleEngine::remove_animation`].
 ///
 /// [`StyleEngine::remove_animation`]: lumen_common::style::StyleEngine
-pub(crate) fn remove_animation(styles: &mut StyleMap, node: NodeId, id: u32) {
+pub(crate) fn remove_animation(
+    styles: &mut StyleMap,
+    node: NodeId,
+    pseudo: Option<PseudoElement>,
+    id: u32,
+) {
     if let Some(motion) = motion_of(styles) {
-        motion.remove_scripted(node, id);
+        motion.remove_scripted(Subject { node, pseudo }, id);
     }
 }
 
@@ -2019,13 +2405,13 @@ pub(crate) fn remove_animation(styles: &mut StyleMap, node: NodeId, id: u32) {
 /// [`StyleEngine::control_motion`]: lumen_common::style::StyleEngine
 pub(crate) fn control_motion(
     styles: &mut StyleMap,
-    node: NodeId,
+    (node, pseudo): (NodeId, Option<PseudoElement>),
     name: &str,
     transition: bool,
     control: lumen_common::style::MotionControl,
 ) {
     let events = motion_of(styles).map(|motion| {
-        motion.control(node, name, transition, control);
+        motion.control(Subject { node, pseudo }, name, transition, control);
         motion.take_events()
     });
     styles.extend_motion(events.unwrap_or_default());
@@ -2048,7 +2434,8 @@ pub(crate) fn driven_animations(styles: &StyleMap) -> Vec<DrivenAnimation> {
     for (&node, runs) in cache.iter().flat_map(|c| &c.motion.anims) {
         out.extend(runs.iter().filter_map(|a| {
             Some(DrivenAnimation {
-                node,
+                node: node.node,
+                pseudo: node.pseudo,
                 name: a.name.clone(),
                 drive: a.drive.clone()?,
             })
@@ -2074,7 +2461,11 @@ pub(crate) fn set_animation_positions(
     };
     let mut changed = Vec::new();
     for (d, &position) in animations.iter().zip(positions) {
-        let runs = cache.motion.anims.get_mut(&d.node).into_iter().flatten();
+        let subject = Subject {
+            node: d.node,
+            pseudo: d.pseudo,
+        };
+        let runs = cache.motion.anims.get_mut(&subject).into_iter().flatten();
         for a in runs.filter(|a| a.name == d.name && a.position != position) {
             // (A paused one stays where it is.)
             if a.paused.is_some() && a.position.is_some() {
@@ -2176,6 +2567,25 @@ const TRANSITIONABLE: &[(&str, Changed)] = &[
     ("flex-grow", |a, b| a.flex_grow != b.flex_grow),
     ("row-gap", |a, b| a.row_gap != b.row_gap),
     ("column-gap", |a, b| a.column_gap != b.column_gap),
+    ("line-height", |a, b| a.line_height != b.line_height),
+    ("word-spacing", |a, b| a.word_spacing != b.word_spacing),
+    ("text-indent", |a, b| a.text_indent != b.text_indent),
+    ("text-shadow", |a, b| a.text_shadow != b.text_shadow),
+    ("text-decoration-color", |a, b| {
+        a.text_decoration_color != b.text_decoration_color
+    }),
+    ("outline-color", |a, b| a.outline_color != b.outline_color),
+    ("outline-width", |a, b| a.outline_width != b.outline_width),
+    ("outline-offset", |a, b| {
+        a.outline_offset != b.outline_offset
+    }),
+    ("object-position", |a, b| {
+        a.object_position != b.object_position
+    }),
+    ("flex-shrink", |a, b| a.flex_shrink != b.flex_shrink),
+    ("flex-basis", |a, b| a.flex_basis != b.flex_basis),
+    ("z-index", |a, b| a.z_index != b.z_index),
+    ("order", |a, b| a.order != b.order),
 ];
 
 /// Damage between two computed styles of one element.
@@ -2325,7 +2735,14 @@ pub(crate) fn classify(old: &ComputedStyle, new: &ComputedStyle) -> StyleDamage 
 }
 
 /// Unmodelled properties ([`crate::other`]) that layout reads.
-const LAYOUT_TEXTS: [&str; 3] = ["anchor-scope", "field-sizing", "position-visibility"];
+const LAYOUT_TEXTS: [&str; 6] = [
+    "anchor-scope",
+    "field-sizing",
+    "initial-letter",
+    "object-view-box",
+    "overlay",
+    "position-visibility",
+];
 
 struct Ctx<'a> {
     doc: &'a Document,
@@ -2339,6 +2756,9 @@ struct Ctx<'a> {
     scopes: &'a HashMap<NodeId, usize>,
     /// Some index has pseudo-element selectors.
     has_pseudo_rules: bool,
+    /// An author's rule is for a pseudo-element that comes and goes with
+    /// its element's style.
+    box_rules: bool,
     mctx: &'a MatchCtx<'a>,
     vctx: &'a MatchCtx<'a>,
     base: &'a Url,
@@ -2363,6 +2783,8 @@ struct Ctx<'a> {
     /// A matched rule carries `@container` queries (see
     /// [`StyleMap::set_has_container_queries`]).
     has_cq: Cell<bool>,
+    /// One of them asks for `scroll-state()`.
+    has_scroll_cq: Cell<bool>,
     /// The [`AncestorFilter`] of the element being styled, kept by the
     /// top-down walk (else computed per element).
     ancestors: Cell<Option<(NodeId, AncestorFilter)>>,
@@ -2387,6 +2809,13 @@ struct Ctx<'a> {
     /// `@position-try` blocks by name.
     tries: &'a HashMap<&'a str, &'a Arc<DeclBlock>>,
     feature_values: &'a [&'a crate::font_settings::FeatureValuesRule],
+    /// `@function` rules by name.
+    functions: &'a HashMap<&'a str, &'a subst::FunctionRule>,
+    /// The style of the element at hand depends on its attributes or its
+    /// place among its siblings beyond what selectors say.
+    tree_dep: Cell<bool>,
+    /// The parent asked last and the places of its children.
+    siblings: RefCell<(Option<NodeId>, HashMap<NodeId, u32>)>,
 }
 
 impl<'a> Ctx<'a> {
@@ -2411,12 +2840,17 @@ impl<'a> Ctx<'a> {
         }
         for q in &rule.container {
             let mut size = None;
-            if q.needs_size() {
+            let (sized, scrolled) = (q.needs_size(), q.needs_scroll());
+            if sized || scrolled {
                 self.has_cq.set(true);
+                if scrolled {
+                    self.has_scroll_cq.set(true);
+                }
                 let container = self.doc.ancestors(id).find(|&a| {
                     styles.get(a).is_some_and(|s| {
                         let named = |name| s.container_name.iter().any(|n| n == name);
-                        s.container_type != ContainerType::Normal
+                        (!sized || s.container_type != ContainerType::Normal)
+                            && (!scrolled || s.queries_scroll_state())
                             && q.name.as_ref().is_none_or(named)
                     })
                 });
@@ -2502,6 +2936,9 @@ impl<'a> Ctx<'a> {
         let rules = self.rules;
         let sel_of =
             |r: u32, s: u32| -> &'a Selector { &rules[r as usize].rule.selectors[s as usize] };
+        if self.doc.is_generated(id) {
+            return self.for_generated(mctx, styles, id, el, pseudos, f);
+        }
         let doc_ix = if pseudos {
             &self.index.pseudos
         } else {
@@ -2599,12 +3036,13 @@ impl<'a> Ctx<'a> {
                 mctx.shadow.set(scope);
                 for e in &ix.parts {
                     let sel = sel_of(off + e.rule, e.sel);
-                    if let Some(ShadowPseudo::Part(want)) = sel.shadow.as_deref()
+                    if let Some(ShadowPseudo::Part(want, own)) = sel.shadow.as_deref()
                         && kind(sel)
                         && want
                             .iter()
                             .all(|w| names.split_ascii_whitespace().any(|n| n == &**w))
                         && mctx.matches(sel, host)
+                        && (own.is_empty() || mctx.unscoped(|| mctx.match_compound(own, id)))
                         && self.container_ok(styles, id, rules[(off + e.rule) as usize].rule)
                     {
                         f(off + e.rule, sel, sel.specificity | OUTER);
@@ -2613,6 +3051,166 @@ impl<'a> Ctx<'a> {
             }
         }
         mctx.shadow.set(prev);
+    }
+
+    /// [`Self::for_matches`] for a pseudo-element that is a node: the rules
+    /// naming it whose compounds match its originating element.
+    /// The pseudo-element nodes `id` has with `style`.
+    fn box_kinds(
+        &self,
+        id: NodeId,
+        el: &ElementData,
+        tree: Option<NodeId>,
+        style: &ComputedStyle,
+        styles: &StyleMap,
+    ) -> BoxKinds {
+        let mut kinds = BoxKinds::default();
+        let doc = self.doc;
+        if doc.is_generated(id) || style.display == Display::None {
+            return kinds;
+        }
+        let html = el.namespace == Namespace::Html;
+        if html && el.is("select") {
+            if style.appearance == Appearance::Base {
+                kinds.insert(BoxKinds::LABEL);
+                kinds.insert(BoxKinds::ICON);
+                kinds.insert(BoxKinds::PICKER);
+            }
+            return kinds;
+        }
+        if html && (el.is("option") || el.is("optgroup")) {
+            let select = doc
+                .ancestors(id)
+                .find(|&a| doc.element(a).is_some_and(|e| e.is("select")));
+            let base = |s: NodeId| {
+                styles
+                    .get(s)
+                    .is_some_and(|s| s.appearance == Appearance::Base)
+            };
+            if select.is_some_and(base) {
+                kinds.insert(if el.is("option") {
+                    BoxKinds::CHECK
+                } else {
+                    BoxKinds::GROUP_LABEL
+                });
+            }
+            return kinds;
+        }
+        if !self.box_rules {
+            return kinds;
+        }
+        let scrolls = !matches!(style.overflow_x, Overflow::Visible | Overflow::Clip)
+            || !matches!(style.overflow_y, Overflow::Visible | Overflow::Clip)
+            || doc.document_element() == Some(id);
+        if scrolls && let Some(place) = style.property_text("scroll-marker-group") {
+            if place.contains("before") {
+                kinds.insert(BoxKinds::GROUP_BEFORE);
+            } else if place.contains("after") {
+                kinds.insert(BoxKinds::GROUP_AFTER);
+            }
+        }
+        self.generated_rules(self.mctx, id, tree, |r, sel, name, compound| {
+            let rule = &self.rules[r as usize];
+            if rule.origin != AUTHOR {
+                return;
+            }
+            let all = [
+                ("up", BoxKinds::BUTTON_UP),
+                ("left", BoxKinds::BUTTON_LEFT),
+                ("right", BoxKinds::BUTTON_RIGHT),
+                ("down", BoxKinds::BUTTON_DOWN),
+            ];
+            let kind = match name {
+                "::details-content" if html && el.is("details") => BoxKinds::DETAILS,
+                "::scroll-marker" if rule.rule.has_content => BoxKinds::MARKER,
+                "::scroll-button" if scrolls && rule.rule.has_content => {
+                    let to = compound.iter().find_map(|s| match s {
+                        Simple::Attr(a) => Some(&*a.value),
+                        _ => None,
+                    });
+                    let mut on = BoxKinds::default();
+                    for (dir, kind) in all {
+                        if to.is_none_or(|t| t == dir) {
+                            on.insert(kind);
+                        }
+                    }
+                    on
+                }
+                _ => return,
+            };
+            if !kinds.contains(kind)
+                && self.mctx.matches(sel, id)
+                && self.container_ok(styles, id, rule.rule)
+            {
+                kinds.insert(kind);
+            }
+        });
+        kinds
+    }
+
+    /// The rules for pseudo-element nodes of `owner` (in shadow tree
+    /// `tree`): rule, selector, the pseudo-element's name and what else it
+    /// has to match. The shadow scope is the rule's meanwhile.
+    fn generated_rules(
+        &self,
+        mctx: &MatchCtx<'_>,
+        owner: NodeId,
+        tree: Option<NodeId>,
+        mut f: impl FnMut(u32, &'a Selector, &'static str, &'a [Simple]),
+    ) {
+        let rules = self.rules;
+        let mut each = |off: u32, list: &[crate::index::Entry], ua: bool| {
+            for e in list {
+                let r = off + e.rule;
+                let rule = &rules[r as usize];
+                if ua && rule.origin == AUTHOR {
+                    continue;
+                }
+                let sel: &'a Selector = &rule.rule.selectors[e.sel as usize];
+                if let Some(ShadowPseudo::Generated { name, compound }) = sel.shadow.as_deref() {
+                    f(r, sel, name, compound);
+                }
+            }
+        };
+        let group = |root: NodeId| {
+            self.scopes
+                .get(&root)
+                .map(|&g| (&self.groups[g].index, self.offsets[g]))
+        };
+        each(0, &self.index.generated, tree.is_some());
+        let prev = mctx.shadow.get();
+        for root in [tree, self.doc.shadow_root(owner)].into_iter().flatten() {
+            if let Some((ix, off)) = group(root)
+                && let Some(host) = self.doc.shadow_host(root)
+            {
+                mctx.shadow.set(Some((root, host)));
+                each(off, &ix.generated, false);
+            }
+        }
+        mctx.shadow.set(prev);
+    }
+
+    fn for_generated(
+        &self,
+        mctx: &MatchCtx<'_>,
+        styles: &StyleMap,
+        id: NodeId,
+        el: &ElementData,
+        pseudos: bool,
+        mut f: impl FnMut(u32, &'a Selector, u32),
+    ) {
+        let owner = self.doc.originating_element(id);
+        let tree = self.doc.containing_shadow_root(owner);
+        self.generated_rules(mctx, owner, tree, |r, sel, name, compound| {
+            if el.name == name
+                && sel.pseudo.is_some() == pseudos
+                && mctx.matches(sel, owner)
+                && mctx.unscoped(|| mctx.match_compound(compound, id))
+                && self.container_ok(styles, id, self.rules[r as usize].rule)
+            {
+                f(r, sel, sel.specificity);
+            }
+        });
     }
 
     /// Matching rules for `id` (no pseudo-element), one entry per rule
@@ -2737,6 +3335,7 @@ impl<'a> Ctx<'a> {
         #[cfg(test)]
         STYLED.with(|c| c.set(c.get() + 1));
         self.has_starting.set(false);
+        self.tree_dep.set(false);
         if !Arc::ptr_eq(&self.query_customs.borrow(), &paux.customs) {
             *self.query_customs.borrow_mut() = paux.customs.clone();
         }
@@ -2768,7 +3367,7 @@ impl<'a> Ctx<'a> {
         });
         // An element whose style is animated depends on the node itself:
         // it must neither reuse nor seed the shared-style cache.
-        let animated = self.motion.borrow().has(id);
+        let animated = self.motion.borrow().has(id.into());
         if !animated
             && let Some(k) = &key
             && let Some(hit) = self.cache.get(k)
@@ -2781,7 +3380,12 @@ impl<'a> Ctx<'a> {
 
         let inline_block = inline.map(|s| parse_declaration_list(s, Some(self.base), self.quirks));
         let matched = self.matched(&buf, hints.as_ref(), inline_block.as_ref());
-        let customs = compute_customs(&paux.customs, &matched, self.reset_customs);
+        let mut customs =
+            compute_customs(&paux.customs, &matched, self.reset_customs, &self.host(id));
+        if animated {
+            let before = styles.get(id).map(|s| &**s);
+            self.motion_customs(id.into(), &mut customs, before, cq);
+        }
         let is_root = self.doc.node(id).parent() == Some(NodeId::ROOT);
         let parent_style: &ComputedStyle = parent.map_or(initial_style(), |p| p);
         let grid_parent = paux.grid.as_deref();
@@ -2819,11 +3423,12 @@ impl<'a> Ctx<'a> {
         });
         let mut customs = customs;
         if !self.typed_customs.is_empty() {
-            self.compute_registered(&mut customs, &paux.customs, &style, is_root, cq);
+            self.compute_registered(&mut customs, &paux.customs, &style, is_root, cq, id);
         }
         if let Some(vbuf) = &visited_buf {
             let vmatched = self.matched(vbuf, hints.as_ref(), inline_block.as_ref());
-            let vcustoms = compute_customs(&paux.customs, &vmatched, self.reset_customs);
+            let vcustoms =
+                compute_customs(&paux.customs, &vmatched, self.reset_customs, &self.host(id));
             let (v, _) = Builder::new(
                 parent_style,
                 is_root,
@@ -2873,7 +3478,10 @@ impl<'a> Ctx<'a> {
             None => None,
         };
         let aux = Aux { customs, grid };
-        if !animated && let Some(k) = key {
+        if !animated
+            && !self.tree_dep.get()
+            && let Some(k) = key
+        {
             self.cache.insert(k, (style.clone(), aux.clone()));
         }
         (style, aux)
@@ -2895,8 +3503,12 @@ impl<'a> Ctx<'a> {
         let rules = self.rules;
         let mut found: Vec<(PseudoElement, u32, u32)> = Vec::new();
         self.for_matches(self.mctx, styles, id, el, tree, true, |r, sel, s| {
-            if let Some(p) = sel.pseudo.filter(|_| !rules[r as usize].rule.starting) {
-                found.push((p, r, s));
+            if let Some(p) = sel.pseudo {
+                let starting = rules[r as usize].rule.starting;
+                self.has_starting.set(self.has_starting.get() || starting);
+                if !starting || self.starting.get() {
+                    found.push((p, r, s));
+                }
             }
         });
         if found.is_empty() {
@@ -2955,11 +3567,13 @@ impl<'a> Ctx<'a> {
                     buf.iter().any(|&(r, _)| rules[r as usize].origin >= AUTHOR)
                 }
                 // Only top-layer elements have a backdrop.
-                PseudoElement::Backdrop => self.doc.element_state(id).intersects(
-                    ElementState::MODAL
-                        .union(ElementState::POPOVER_OPEN)
-                        .union(ElementState::FULLSCREEN),
-                ),
+                PseudoElement::Backdrop => {
+                    self.doc.element_state(id).intersects(
+                        ElementState::MODAL
+                            .union(ElementState::POPOVER_OPEN)
+                            .union(ElementState::FULLSCREEN),
+                    ) || self.doc.leaves_top_layer(id)
+                }
                 // Style sheets fold it into `scrollbar-width`.
                 PseudoElement::Scrollbar => false,
                 // Any `<input>` (independent of `type`, so changing it never
@@ -2985,11 +3599,24 @@ impl<'a> Ctx<'a> {
                 rules: buf.clone(),
                 cq: cq.map(|(w, h)| (w.to_bits(), h.to_bits())),
             };
-            let s = match self.pseudo_cache.get(&key) {
+            let animated = self.motion.borrow().has(Subject {
+                node: id,
+                pseudo: Some(which),
+            });
+            let s = match self.pseudo_cache.get(&key).filter(|_| !animated) {
                 Some(hit) => hit.clone(),
                 None => {
                     let matched = self.matched(&buf, None, None);
-                    let customs = compute_customs(&aux.customs, &matched, self.reset_customs);
+                    let host = self.host(id);
+                    let mut customs =
+                        compute_customs(&aux.customs, &matched, self.reset_customs, &host);
+                    if animated {
+                        let subject = Subject {
+                            node: id,
+                            pseudo: Some(which),
+                        };
+                        self.motion_customs(subject, &mut customs, Some(style), cq);
+                    }
                     let mut b = Builder::new(
                         style,
                         false,
@@ -3011,7 +3638,7 @@ impl<'a> Ctx<'a> {
                         _ => true,
                     };
                     let s = keep.then(|| Arc::new(s));
-                    if !used_attr {
+                    if !used_attr && !animated && !self.tree_dep.get() {
                         self.pseudo_cache.insert(key, s.clone());
                     }
                     s
@@ -3022,6 +3649,124 @@ impl<'a> Ctx<'a> {
             }
         }
         out
+    }
+
+    /// What the animations and transitions of `subject` make of its custom
+    /// properties. `like`: a style to resolve lengths with.
+    fn motion_customs(
+        &self,
+        subject: Subject,
+        customs: &mut Arc<CustomMap>,
+        like: Option<&ComputedStyle>,
+        cq: Option<(f32, f32)>,
+    ) {
+        let motion = self.motion.borrow();
+        let now = motion.now;
+        let like: &ComputedStyle = match like {
+            Some(s) => s,
+            None => initial_style(),
+        };
+        let typed = |name: &str, text: &str| {
+            let rule = self.typed_customs.iter().find(|p| *p.name == *name)?;
+            compute_typed(text, rule.syntax, |spec| {
+                self.len_ctx(like, false, cq, spec)
+            })
+        };
+        let between = |name: &str, a: &str, b: &str, t: f32| -> Arc<str> {
+            let ends = typed(name, a).zip(typed(name, b));
+            match ends.and_then(|(a, b)| crate::mix::mix_numbers(&a, &b, t)) {
+                Some(v) => v.into(),
+                None => if t < 0.5 { a } else { b }.into(),
+            }
+        };
+        let mut set: Vec<(Arc<str>, Arc<str>)> = Vec::new();
+        let css = motion
+            .anims
+            .get(&subject)
+            .into_iter()
+            .flatten()
+            .filter_map(|a| {
+                let frames = self.keyframes.get(&*a.name)?.frames.clone();
+                Some((frames, a.progress(now)?, a.timing, true))
+            });
+        let scripted = motion.scripted.get(&subject).into_iter().flatten();
+        let scripted = scripted.filter_map(|s| {
+            Some((
+                s.frames.clone(),
+                s.progress(now)?,
+                TimingFunction::Linear,
+                false,
+            ))
+        });
+        for (frames, p, easing, css) in css.chain(scripted) {
+            let mut names: Vec<&Arc<str>> = Vec::new();
+            for d in frames.iter().flat_map(|f| &f.block.customs) {
+                if !names.contains(&&d.name) {
+                    names.push(&d.name);
+                }
+            }
+            for name in names {
+                let get = |b| custom_tokens(b, name);
+                let Some(step) = crate::mix::step_of(&frames, get, p, easing, css) else {
+                    continue;
+                };
+                let own = customs.get(name).cloned();
+                let end = |v: Option<(&Arc<str>, bool)>| v.map(|v| v.0.clone()).or(own.clone());
+                if let (Some(a), Some(b)) = (end(step.from), end(step.to)) {
+                    set.push((name.clone(), between(name, &a, &b, step.t)));
+                }
+            }
+        }
+        let mut retargets = Vec::new();
+        let mut over: Vec<MotionProp> = Vec::new();
+        for t in motion.trans.get(&subject).into_iter().flatten() {
+            let (
+                MotionProp::Custom(name),
+                MotionValue::Text(_, Some(a)),
+                MotionValue::Text(_, Some(b)),
+            ) = (t.prop, &t.from, &t.to)
+            else {
+                continue;
+            };
+            let to = customs.get(name).and_then(|v| typed(name, v));
+            let Some(p) = t.progress(now) else {
+                over.push(t.prop);
+                continue;
+            };
+            let current = between(name, a, b, p);
+            set.push((name.into(), current.clone()));
+            if let Some(to) = to.filter(|to| **to != **b) {
+                retargets.push((t.prop, name, current, to));
+            }
+        }
+        drop(motion);
+        if !set.is_empty() {
+            let map = Arc::make_mut(customs);
+            for (name, v) in set {
+                map.insert(name, v);
+            }
+        }
+        let items = like.transitions.as_deref().unwrap_or(&[]);
+        for (prop, name, from, to) in retargets {
+            let value = |v: Arc<str>| MotionValue::Text(name, Some(v));
+            let mut motion = self.motion.borrow_mut();
+            match transition_item(items, name) {
+                Some(item) => {
+                    motion.retarget_trans(subject, prop, item, value(from), value(to.into()));
+                }
+                None => motion.end_trans(subject, prop, End::Canceled),
+            }
+        }
+        for prop in over {
+            self.motion
+                .borrow_mut()
+                .end_trans(subject, prop, End::Arrived);
+        }
+    }
+
+    /// Element `id` for substitution functions.
+    fn host(&self, id: NodeId) -> ElementHost<'_, 'a> {
+        ElementHost { ctx: self, id }
     }
 
     /// `(ex, ch, normal line height, cap)` in px for the primary font of
@@ -3083,6 +3828,7 @@ impl<'a> Ctx<'a> {
         style: &ComputedStyle,
         is_root: bool,
         cq: Option<(f32, f32)>,
+        id: NodeId,
     ) {
         let mut out: Vec<(&Arc<str>, Option<Arc<str>>)> = Vec::new();
         for p in self.typed_customs {
@@ -3092,13 +3838,20 @@ impl<'a> Ctx<'a> {
             if parent.get(&p.name).is_some_and(|pv| Arc::ptr_eq(pv, v)) {
                 continue;
             }
-            let computed =
-                match compute_typed(v, p.syntax, |spec| self.len_ctx(style, is_root, cq, spec)) {
-                    Some(c) if *c == **v => continue,
-                    Some(c) => Some(Arc::from(c)),
-                    None if p.inherits => parent.get(&p.name).cloned(),
-                    None => p.initial.clone(),
-                };
+            // Numbers of the element (`sibling-index()`) count here.
+            let numbers = subst::contains(v) == subst::Contains::Numbers;
+            let own = numbers
+                .then(|| subst::substitute_for(v, &mut |_| None, &self.host(id), &p.name))
+                .flatten();
+            let text = own.as_deref().unwrap_or(v);
+            let computed = match compute_typed(text, p.syntax, |spec| {
+                self.len_ctx(style, is_root, cq, spec)
+            }) {
+                Some(c) if *c == **v => continue,
+                Some(c) => Some(Arc::from(c)),
+                None if p.inherits => parent.get(&p.name).cloned(),
+                None => p.initial.clone(),
+            };
             out.push((&p.name, computed));
         }
         if out.is_empty() {
@@ -3189,6 +3942,82 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// What substitution functions read of an element ([`subst::Host`]).
+struct ElementHost<'c, 'a> {
+    ctx: &'c Ctx<'a>,
+    id: NodeId,
+}
+
+impl ElementHost<'_, '_> {
+    /// The element itself, noting that the style depends on more of it than
+    /// the rules it matches.
+    fn element(&self) -> NodeId {
+        self.ctx.tree_dep.set(true);
+        self.ctx.doc.originating_element(self.id)
+    }
+}
+
+impl subst::Host for ElementHost<'_, '_> {
+    fn attribute(&self, name: &str) -> Option<String> {
+        let el = self.ctx.doc.element(self.element())?;
+        let value = match el.namespace {
+            Namespace::Html => el.attr(&lower(name)),
+            _ => el.attr(name),
+        };
+        value.map(str::to_owned)
+    }
+
+    fn siblings(&self) -> (u32, u32) {
+        let (doc, id) = (self.ctx.doc, self.element());
+        let Some(parent) = doc.node(id).parent() else {
+            return (1, 1);
+        };
+        let mut seen = self.ctx.siblings.borrow_mut();
+        if seen.0 != Some(parent) {
+            // One pass for all children of a parent.
+            let children = doc.children(parent).filter(|&c| doc.node(c).is_element());
+            seen.1 = children.zip(1..).collect();
+            seen.0 = Some(parent);
+        }
+        let count = seen.1.len() as u32;
+        (seen.1.get(&id).copied().unwrap_or(1), count.max(1))
+    }
+
+    fn media(&self, list: &crate::media::MediaList) -> bool {
+        list.matches(self.ctx.media)
+    }
+
+    fn style(
+        &self,
+        query: &crate::sheet::QueryCondition,
+        custom: &dyn Fn(&str) -> Option<Arc<str>>,
+    ) -> bool {
+        let ctx = QueryContext {
+            size: None,
+            custom,
+            media: self.ctx.media,
+            root_font: self.ctx.root_font.get(),
+        };
+        query.matches(&ctx) == Some(true)
+    }
+
+    fn function(&self, name: &str) -> Option<&subst::FunctionRule> {
+        self.ctx.functions.get(name).copied()
+    }
+
+    fn random(&self, key: &str, shared: bool) -> f32 {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        // (Another page load has other numbers.)
+        static SEED: LazyLock<std::hash::RandomState> = LazyLock::new(Default::default);
+        let id = self.element();
+        let mut h = SEED.build_hasher();
+        self.ctx.doc.font_scope.hash(&mut h);
+        key.hash(&mut h);
+        (!shared).then_some(id.index()).hash(&mut h);
+        (h.finish() >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
 /// One entry per rule (highest matching specificity), in cascade order.
 fn sort_matches(buf: &mut Vec<(u32, u32)>, rules: &[RuleRef<'_>]) {
     buf.sort_unstable_by_key(|&(r, s)| (r, std::cmp::Reverse(s)));
@@ -3211,6 +4040,7 @@ fn compute_customs(
     parent: &Arc<CustomMap>,
     matched: &[Matched<'_>],
     reset: &[(Arc<str>, Option<Arc<str>>)],
+    host: &dyn subst::Host,
 ) -> Arc<CustomMap> {
     // Cascade: normal declarations in order, then important ones in reverse
     // (origin and layer order reversed, so UA/layer winners come last).
@@ -3255,7 +4085,7 @@ fn compute_customs(
     for d in winners {
         match &d.value {
             CustomValue::Tokens(t) => {
-                if contains_substitution(t) {
+                if subst::contains(t) == subst::Contains::Anything {
                     map.remove(&d.name);
                     pending.insert(d.name.clone(), t.clone());
                 } else {
@@ -3278,6 +4108,7 @@ fn compute_customs(
     if !pending.is_empty() {
         let mut r = CustomResolver {
             base: &map,
+            host,
             pending: &pending,
             done: HashMap::new(),
             stack: Vec::new(),
@@ -3313,6 +4144,27 @@ fn compute_typed(
     };
     match syntax {
         RegSyntax::Tokens => None,
+        RegSyntax::Percentage => {
+            let v =
+                p.parse_entirely(|i| Ok::<_, cssparser::ParseError<()>>(i.expect_percentage()?));
+            Some(format!("{}%", num(v.ok()? * 100.0)))
+        }
+        RegSyntax::Angle => {
+            let v = p.parse_entirely(crate::values::parse_angle).ok()?;
+            Some(format!("{}deg", num(v)))
+        }
+        RegSyntax::Color => {
+            let c = p.parse_entirely(crate::values::parse_color).ok()?;
+            Some(match c {
+                ColorSpec::Rgba(c) => crate::cssom_value::rgb_text(
+                    f64::from(c.r),
+                    f64::from(c.g),
+                    f64::from(c.b),
+                    f64::from(c.a) / 255.0,
+                ),
+                _ => value.trim().to_owned(),
+            })
+        }
         RegSyntax::Length | RegSyntax::LengthPercentage => {
             let opts = if syntax == RegSyntax::Length {
                 crate::values::L
@@ -3347,13 +4199,9 @@ fn compute_typed(
     }
 }
 
-fn contains_substitution(text: &str) -> bool {
-    let l = text.to_ascii_lowercase();
-    l.contains("var(") || l.contains("env(")
-}
-
 struct CustomResolver<'m> {
     base: &'m CustomMap,
+    host: &'m dyn subst::Host,
     pending: &'m HashMap<Arc<str>, Arc<str>>,
     done: HashMap<Arc<str>, Option<Arc<str>>>,
     stack: Vec<Arc<str>>,
@@ -3375,7 +4223,8 @@ impl CustomResolver<'_> {
             .get_key_value(name)
             .map(|(k, v)| (k.clone(), v.clone()))?;
         self.stack.push(key.clone());
-        let out = substitute(&text, &mut |r| self.lookup(r));
+        let host = self.host;
+        let out = subst::substitute_custom(&text, &mut |r| self.lookup(r), host);
         self.stack.pop();
         let out = if self.cyclic.contains(&key) {
             None
@@ -3391,108 +4240,6 @@ impl CustomResolver<'_> {
             self.resolve(name)
         } else {
             self.base.get(name).cloned()
-        }
-    }
-}
-
-/// Replace `var()`/`env()` in `text`; `None` if a reference without
-/// fallback is missing (invalid at computed-value time).
-pub(crate) fn substitute(
-    text: &str,
-    lookup: &mut dyn FnMut(&str) -> Option<Arc<str>>,
-) -> Option<String> {
-    let mut out = String::with_capacity(text.len() + 16);
-    let mut input = Parser::new(text);
-    subst_into(&mut input, &mut out, lookup).ok()?;
-    Some(out)
-}
-
-/// Environment variables every page has; on a desktop screen without
-/// cutouts or an on-screen keyboard they are all `0px`.
-fn is_zero_env(name: &str) -> bool {
-    [
-        "safe-area-inset-",
-        "safe-area-max-inset-",
-        "keyboard-inset-",
-    ]
-    .iter()
-    .filter_map(|p| name.strip_prefix(p))
-    .any(|side| {
-        matches!(
-            side,
-            "top" | "right" | "bottom" | "left" | "width" | "height"
-        )
-    })
-}
-
-fn subst_into(
-    input: &mut Parser<'_>,
-    out: &mut String,
-    lookup: &mut dyn FnMut(&str) -> Option<Arc<str>>,
-) -> PResult<()> {
-    // An empty comment keeps what a reference came to apart from its
-    // neighbours (`var(--a)px` is not `1px`), where they could merge.
-    fn part(out: &mut String, next: &str) {
-        let apart = |c: char| c.is_ascii_whitespace() || "()[]{},/:;".contains(c);
-        if !out.ends_with(apart) && !next.starts_with(apart) && !out.is_empty() {
-            out.push_str("/**/");
-        }
-    }
-    let mut replaced = false;
-    loop {
-        let start = input.position();
-        let tok = match input.next_including_whitespace_and_comments() {
-            Ok(t) => t.clone(),
-            Err(_) => return Ok(()),
-        };
-        if std::mem::take(&mut replaced) {
-            part(out, input.slice_from(start));
-        }
-        match &tok {
-            Token::Function(name) if matches!(&*lower(name), "var" | "env") => {
-                let is_var = name.eq_ignore_ascii_case("var");
-                let piece = input.parse_nested_block(|i| -> PResult<Option<String>> {
-                    let refname = i.expect_ident()?.clone();
-                    let value = if is_var && refname.starts_with("--") {
-                        lookup(&refname)
-                    } else if !is_var && is_zero_env(&refname) {
-                        Some(Arc::from("0px"))
-                    } else {
-                        None
-                    };
-                    if i.try_parse(|i| i.expect_comma()).is_ok() {
-                        if let Some(v) = value {
-                            while i.next().is_ok() {}
-                            return Ok(Some(v.to_string()));
-                        }
-                        let mut fb = String::new();
-                        subst_into(i, &mut fb, lookup)?;
-                        return Ok(Some(fb));
-                    }
-                    i.expect_exhausted()?;
-                    Ok(value.map(|v| v.to_string()))
-                })?;
-                let Some(piece) = piece else { return fail() };
-                part(out, piece.trim());
-                out.push_str(piece.trim());
-                replaced = true;
-            }
-            Token::Function(_)
-            | Token::ParenthesisBlock
-            | Token::SquareBracketBlock
-            | Token::CurlyBracketBlock => {
-                out.push_str(input.slice_from(start));
-                let close = match tok {
-                    Token::SquareBracketBlock => "]",
-                    Token::CurlyBracketBlock => "}",
-                    _ => ")",
-                };
-                input.parse_nested_block(|i| -> Result<(), ParseError<()>> {
-                    subst_into(i, out, lookup)
-                })?;
-                out.push_str(close);
-            }
-            _ => out.push_str(input.slice_from(start)),
         }
     }
 }
@@ -4300,7 +5047,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         crate::keyframes::settled_blocks(
             &lists,
             |name| self.ctx.keyframes.get(name).copied(),
-            |name| self.pseudo.is_none() && motion.running(self.id, name),
+            |name| motion.running(self.subject(), name),
         )
     }
     fn build(mut self, matched: &[Matched<'_>]) -> (ComputedStyle, Option<GridNames>) {
@@ -4366,7 +5113,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             );
             // Items without a duration start nothing (`0s` with a delay
             // holds the change back), but let what runs go on.
-            let runs = self.ctx.motion.borrow().trans.contains_key(&self.id);
+            let runs = self.ctx.motion.borrow().trans.contains_key(&self.subject());
             let items: Vec<TransitionItem> = props
                 .iter()
                 .enumerate()
@@ -4375,6 +5122,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                     duration: at(durs, i, 0.0),
                     delay: at(delays, i, 0.0),
                     timing: TimingFunction::from_css(nth(timings, i, "ease")).unwrap_or_default(),
+                    discrete: false,
                 })
                 .filter(|t| runs || t.duration.max(0.0) + t.delay > 0.0)
                 .filter(|t| &*t.property != "none")
@@ -4441,27 +5189,42 @@ impl<'b, 'a> Builder<'b, 'a> {
         let settled = self.settled_animations(&first);
         // So do the running ones with what only mixes as specified.
         let playing = self.playing();
-        let mixed: Vec<DeclBlock> = playing
+        let mixed_blocks: Vec<DeclBlock> = playing
             .iter()
-            .filter_map(|p| self.mixed_block(p, &first))
+            .filter_map(|p| self.mixed_block(p, &first, matched))
             .collect();
         let extended: Vec<Matched<'_>>;
-        let winners = if settled.is_empty() && mixed.is_empty() {
+        let winners = if settled.is_empty() && mixed_blocks.is_empty() {
             first
         } else {
             extended = matched
                 .iter()
                 .copied()
-                .chain(settled.into_iter().chain(&mixed).map(|block| Matched {
-                    block,
-                    origin: AUTHOR,
-                    rank: 0,
-                }))
+                .chain(
+                    settled
+                        .iter()
+                        .copied()
+                        .chain(&mixed_blocks)
+                        .map(|block| Matched {
+                            block,
+                            origin: AUTHOR,
+                            rank: 0,
+                        }),
+                )
                 .collect();
             let mut winners = cascade(&extended, 3, flow);
             motion.set(&mut winners);
             winners
         };
+        let own_blocks = settled
+            .iter()
+            .copied()
+            .chain(&mixed_blocks)
+            .map(|block| Matched {
+                block,
+                origin: AUTHOR,
+                rank: 0,
+            });
         let mut shorthand_cache: Vec<(*const Unparsed, Option<Expanded>)> = Vec::new();
         let order = FIRST
             .into_iter()
@@ -4527,10 +5290,24 @@ impl<'b, 'a> Builder<'b, 'a> {
             }
         }
         self.motion_texts(&winners);
-        self.apply_others(matched);
+        // (Animations and what they leave of the cascade.)
+        let mixed: Vec<Matched<'_>>;
+        let others = if playing.is_empty() && settled.is_empty() {
+            matched
+        } else {
+            mixed = matched.iter().copied().chain(own_blocks).collect();
+            &mixed
+        };
+        self.apply_others(others);
+        self.row_rule();
+        self.s.inert |= self
+            .s
+            .property_text("interactivity")
+            .is_some_and(|t| &**t == "inert");
         self.font_settings();
         self.drive_animations(&winners);
         self.pause_animations(&winners);
+        self.transition_behaviors(&winners);
         self.mask_layers();
         // Chrome's `LayoutTheme::IsControlStyled`: an author border,
         // border radius or background turns the native look off.
@@ -4562,17 +5339,46 @@ impl<'b, 'a> Builder<'b, 'a> {
         self.s.animations = Some(runs.into());
     }
 
+    /// `transition-behavior`.
+    fn transition_behaviors(&mut self, w: &Winners<'_>) {
+        let behaviors = self.s.property_text("transition-behavior");
+        let (Some(items), Some(behaviors)) = (&self.s.transitions, behaviors) else {
+            return;
+        };
+        let behaviors: Vec<&str> = behaviors.split(',').map(str::trim).collect();
+        if !behaviors.contains(&"allow-discrete") {
+            return;
+        }
+        let names: &[Box<str>] = match w[Prop::TransitionProperty as usize] {
+            Some((Value::Anim(l), ..)) => l,
+            _ => &[],
+        };
+        let mut items: Vec<TransitionItem> = items.to_vec();
+        for item in &mut items {
+            let k = names
+                .iter()
+                .position(|n| **n == *item.property)
+                .unwrap_or(0);
+            item.discrete = behaviors[k % behaviors.len()] == "allow-discrete";
+        }
+        self.s.transitions = Some(items.into());
+    }
+
+    fn subject(&self) -> Subject {
+        Subject {
+            node: self.id,
+            pseudo: self.pseudo,
+        }
+    }
+
     /// The running animations that have an effect now, from the lowest.
     fn playing(&self) -> Vec<Playing> {
-        if self.pseudo.is_some() {
-            return Vec::new();
-        }
         let motion = self.ctx.motion.borrow();
         if motion.is_empty() {
             return Vec::new();
         }
         let named = self.s.animations.as_deref().unwrap_or(&[]);
-        let anims = motion.anims.get(&self.id).into_iter().flatten();
+        let anims = motion.anims.get(&self.subject()).into_iter().flatten();
         let css = anims.filter_map(|a| {
             named.iter().find(|r| r.name == a.name)?;
             Some(Playing {
@@ -4583,7 +5389,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                 known: a.effect.is_some(),
             })
         });
-        let scripted = motion.scripted.get(&self.id).into_iter().flatten();
+        let scripted = motion.scripted.get(&self.subject()).into_iter().flatten();
         let scripted = scripted.map(|s| Playing {
             frames: s.frames.clone(),
             at: s.progress(motion.now),
@@ -4596,7 +5402,12 @@ impl<'b, 'a> Builder<'b, 'a> {
 
     /// What `playing` sets of the properties without computed
     /// interpolation, by the cascade `w` without it.
-    fn mixed_block(&self, playing: &Playing, w: &Winners<'_>) -> Option<DeclBlock> {
+    fn mixed_block(
+        &self,
+        playing: &Playing,
+        w: &Winners<'_>,
+        matched: &[Matched<'_>],
+    ) -> Option<DeclBlock> {
         let p = playing.at?;
         let mut block = DeclBlock::default();
         for prop in crate::mix::declared(&playing.frames) {
@@ -4623,10 +5434,47 @@ impl<'b, 'a> Builder<'b, 'a> {
                 }
                 _ => None,
             };
-            let value = mixed.or(if step.t < 0.5 { from } else { to });
+            let hidden = |v: &Option<Value>| matches!(v, Some(Value::Display(Display::None, _)));
+            let value = mixed.or(match step.t {
+                // (Shown all along when either end is.)
+                t if t > 0.0 && t < 1.0 && hidden(&from) => to,
+                t if t > 0.0 && t < 1.0 && hidden(&to) => from,
+                t if t < 0.5 => from,
+                _ => to,
+            });
             if let Some(value) = value {
                 block.push(prop, value);
             }
+        }
+        for i in crate::mix::declared_others(&playing.frames) {
+            let name = crate::other::OTHERS[usize::from(i)].name;
+            let of = |b| other_value(b, i);
+            let css = playing.name.is_some();
+            let step = crate::mix::step_of(&playing.frames, of, p, playing.easing, css);
+            let Some(step) = step else {
+                continue;
+            };
+            let own = || other_winner(matched, i).map(|d| &d.value);
+            let from = step.from.map_or_else(own, |v| Some(v.0));
+            let to = step.to.map_or_else(own, |v| Some(v.0));
+            let text = |v: Option<&OtherValue>| match v {
+                Some(OtherValue::Text(t, _)) => Ok(Some(t.clone())),
+                None => Ok(None),
+                _ => Err(()),
+            };
+            let mixed = match (text(from), text(to)) {
+                (Ok(a), Ok(b)) => crate::mix::mix_texts(name, a.as_deref(), b.as_deref(), step.t),
+                _ => None,
+            };
+            let value = match mixed {
+                Some(t) => Some(OtherValue::Text(t.into(), None)),
+                None => if step.t < 0.5 { from } else { to }.cloned(),
+            };
+            block.others.push(OtherDecl {
+                target: OtherTarget::One(i),
+                important: false,
+                value: value.unwrap_or(OtherValue::Wide(Wide::Unset)),
+            });
         }
         (!block.is_empty()).then_some(block)
     }
@@ -4825,33 +5673,42 @@ impl<'b, 'a> Builder<'b, 'a> {
         mentioned.sort_unstable();
         mentioned.dedup();
         for i in mentioned {
-            let sets = |d: &&OtherDecl| match d.target {
-                OtherTarget::One(k) => k == i,
-                OtherTarget::ResetBy("all") => true,
-                OtherTarget::ResetBy(s) => crate::other::reset_by(s).contains(&i),
-            };
-            // As `cascade`: important declarations by reversed origin, then
-            // the normal ones.
-            let winner = (0..3)
-                .find_map(|origin| {
-                    important_order(matched, origin)
-                        .into_iter()
-                        .rev()
-                        .find_map(|m| {
-                            let mut list = m.block.others.iter().rev().filter(|d| d.important);
-                            list.find(sets)
-                        })
-                })
-                .or_else(|| {
-                    matched.iter().rev().find_map(|m| {
-                        let mut list = m.block.others.iter().rev().filter(|d| !d.important);
-                        list.find(sets)
-                    })
-                });
-            if let Some(d) = winner {
+            if let Some(d) = other_winner(matched, i) {
                 self.apply_other(i, &d.value);
             }
         }
+    }
+
+    /// `row-rule` as layout uses it.
+    fn row_rule(&mut self) {
+        let Some(style) = self.s.property_text("row-rule-style") else {
+            return;
+        };
+        let style = match &**style {
+            "dotted" => BorderStyle::Dotted,
+            "dashed" => BorderStyle::Dashed,
+            "solid" => BorderStyle::Solid,
+            "double" => BorderStyle::Double,
+            "groove" => BorderStyle::Groove,
+            "ridge" => BorderStyle::Ridge,
+            "inset" => BorderStyle::Inset,
+            "outset" => BorderStyle::Outset,
+            _ => return,
+        };
+        let width = self.s.property_text("row-rule-width");
+        let width = width.and_then(|w| w.strip_suffix("px")?.parse().ok());
+        let color = self.s.property_text("row-rule-color").and_then(|c| {
+            let mut i = cssparser::Parser::new(c);
+            crate::values::parse_color(&mut i).ok()
+        });
+        let color = color.map_or(self.s.color, |c| {
+            c.resolve(self.s.color, self.s.color_scheme)
+        });
+        self.s.row_rule = Some(Arc::new(GapRule {
+            width: width.unwrap_or(3.0),
+            style,
+            color,
+        }));
     }
 
     /// The font properties kept as text, for the text system: the parent's
@@ -4880,7 +5737,8 @@ impl<'b, 'a> Builder<'b, 'a> {
             OtherValue::Text(text, base) => Some(self.other_text(def.name, text, base.as_deref())),
             OtherValue::Unparsed(u, name) => {
                 let customs = self.customs;
-                substitute(&u.text, &mut |n| customs.get(n).cloned())
+                let host = self.ctx.host(self.id);
+                subst::substitute_for(&u.text, &mut |n| customs.get(n).cloned(), &host, def.name)
                     .and_then(|t| crate::sheet::other_values(name, t.trim()))
                     .and_then(|l| l.into_iter().find(|(n, _)| *n == def.name))
                     .map(|(_, t)| self.other_text(def.name, &t, u.base.as_ref()))
@@ -4914,7 +5772,40 @@ impl<'b, 'a> Builder<'b, 'a> {
                 return pct.into();
             }
             // Only the user agent puts elements into the top layer.
-            "overlay" => return "none".into(),
+            "overlay" if !self.ctx.doc.in_top_layer(self.id) => return "none".into(),
+            n if n.starts_with("corner-") => {
+                let k = crate::other::corner_curvature(text).unwrap_or(1.0);
+                let k = match k {
+                    f64::INFINITY => "infinity".to_owned(),
+                    f64::NEG_INFINITY => "-infinity".to_owned(),
+                    k => num(k),
+                };
+                return format!("superellipse({k})").into();
+            }
+            "scroll-marker-group" if text != "none" => {
+                let place = if text.contains("before") {
+                    "before"
+                } else {
+                    "after"
+                };
+                let role = if text.contains("tabs") {
+                    "tabs"
+                } else {
+                    "links"
+                };
+                return format!("{place} {role}").into();
+            }
+            "row-rule-width" => {
+                let px = match text {
+                    "thin" => "1px",
+                    "medium" => "3px",
+                    "thick" => "5px",
+                    _ => "",
+                };
+                if !px.is_empty() {
+                    return px.into();
+                }
+            }
             "text-emphasis-style" => {
                 let open = text.split(' ').any(|w| w == "open");
                 let shape = text.split(' ').find(|w| !matches!(*w, "open" | "filled"));
@@ -5069,9 +5960,6 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// Apply running animations and transitions (the interpolation origin
     /// above the cascade).
     fn apply_motion(&mut self, playing: &[Playing]) {
-        if self.pseudo.is_some() {
-            return;
-        }
         let cell = self.ctx.motion;
         if cell.borrow().is_empty() {
             return;
@@ -5082,14 +5970,17 @@ impl<'b, 'a> Builder<'b, 'a> {
         // underlying value changed mid-flight.
         let mut retargets: Vec<(MotionProp, TransitionItem, MotionValue, MotionValue)> = Vec::new();
         let mut over: Vec<(MotionProp, End)> = Vec::new();
-        if let Some(list) = motion.trans.get(&self.id) {
+        if let Some(list) = motion.trans.get(&self.subject()) {
             let items = self.s.transitions.clone();
             for t in list {
+                if matches!(t.prop, MotionProp::Custom(_)) {
+                    continue;
+                }
                 let to = self.own_motion_value(t.prop, true);
                 let Some(p) = t.progress(now) else {
                     // Its time is up, though no tick has said so yet. A
                     // change to anything but its target is a new one.
-                    let there = to.as_ref() == Some(&t.to);
+                    let there = to.as_ref().is_some_and(|to| same_end(to, &t.to));
                     over.push((t.prop, if there { End::Arrived } else { End::Overtaken }));
                     continue;
                 };
@@ -5098,14 +5989,18 @@ impl<'b, 'a> Builder<'b, 'a> {
                     over.push((t.prop, End::Canceled));
                     continue;
                 };
-                let (Some(to), Some(current)) = (to, t.from.interpolate(&t.to, p)) else {
+                let Some(to) = to else {
                     continue;
                 };
-                if to == t.to {
+                let end = |v: &MotionValue| sized(&self.s, t.prop, v.clone());
+                let current = end(&t.from).between(&end(&t.to), p);
+                if same_end(&to, &t.to) {
                     self.set_motion_value(t.prop, current);
                     continue;
                 }
-                if current.interpolates_to(&to) && item.duration.max(0.0) + item.delay > 0.0 {
+                if (item.discrete || current.interpolates_to(&end(&to)))
+                    && item.duration.max(0.0) + item.delay > 0.0
+                {
                     self.set_motion_value(t.prop, current.clone());
                 }
                 retargets.push((t.prop, item.clone(), current, to));
@@ -5118,7 +6013,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             match &p.name {
                 Some(name) if !p.known => {
                     let effect = self.animation_effect(&p.frames, p.easing);
-                    cell.borrow_mut().set_effect(self.id, name, effect);
+                    cell.borrow_mut().set_effect(self.subject(), name, effect);
                 }
                 Some(_) => {}
                 None => scripted.push(self.animation_effect(&p.frames, p.easing)),
@@ -5136,14 +6031,14 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
         let mut motion = cell.borrow_mut();
         if !scripted.is_empty() {
-            motion.set_scripted_effects(self.id, scripted);
+            motion.set_scripted_effects(self.subject(), scripted);
         }
-        motion.set_animated(self.id, names);
+        motion.set_animated(self.subject(), names);
         for (prop, item, from, to) in retargets {
-            motion.retarget_trans(self.id, prop, &item, from, to);
+            motion.retarget_trans(self.subject(), prop, &item, from, to);
         }
         for (prop, end) in over {
-            motion.end_trans(self.id, prop, end);
+            motion.end_trans(self.subject(), prop, end);
         }
     }
 
@@ -5222,7 +6117,8 @@ impl<'b, 'a> Builder<'b, 'a> {
                 None => own(),
             };
             if let (Some(a), Some(b)) = (value(step.from), value(step.to))
-                && let Some(v) = a.interpolate(&b, step.t)
+                && let Some(v) =
+                    sized(&self.s, mprop, a).interpolate(&sized(&self.s, mprop, b), step.t)
             {
                 out.push((mprop, v));
             }
@@ -5356,6 +6252,38 @@ impl<'b, 'a> Builder<'b, 'a> {
             (MotionProp::StrokeWidth, MotionValue::Number(v)) => {
                 self.s.stroke_width = Some(v.max(0.0));
             }
+            (MotionProp::Display, MotionValue::Display(v)) => self.s.display = v,
+            (MotionProp::LineHeight, MotionValue::LineHeight(v)) => self.s.line_height = v,
+            (MotionProp::WordSpacing, MotionValue::Number(v)) => self.s.word_spacing = v,
+            (MotionProp::TextIndent, MotionValue::Length(v)) => self.s.text_indent = v,
+            (MotionProp::TextShadow, MotionValue::Shadows(v)) => self.s.text_shadow = v,
+            (MotionProp::TextDecorationColor, MotionValue::Color(c)) => {
+                self.s.text_decoration_color = c;
+                self.s
+                    .set_color_origin(ColorSlot::TextDecorationColor, None);
+            }
+            (MotionProp::OutlineColor, MotionValue::Color(c)) => {
+                self.s.outline_color = c;
+                self.s.set_color_origin(ColorSlot::OutlineColor, None);
+            }
+            (MotionProp::OutlineWidth, MotionValue::Number(v)) => {
+                self.s.outline_width = v.max(0.0);
+            }
+            (MotionProp::OutlineOffset, MotionValue::Number(v)) => self.s.outline_offset = v,
+            (MotionProp::ObjectPosition, MotionValue::Pair(x, y)) => {
+                self.s.object_position = (x, y);
+            }
+            (MotionProp::FlexShrink, MotionValue::Number(v)) => self.s.flex_shrink = v.max(0.0),
+            (MotionProp::FlexBasis, MotionValue::LengthAuto(v)) => self.s.flex_basis = size(v),
+            (MotionProp::ZIndex, MotionValue::Number(v)) => {
+                self.s.z_index = Some(v.round() as i32);
+            }
+            (MotionProp::Order, MotionValue::Number(v)) => self.s.order = v.round() as i32,
+            (MotionProp::Text(name), MotionValue::Text(_, text)) => {
+                let def = crate::other::find(name).map(|i| &crate::other::OTHERS[usize::from(i)]);
+                let inherited = def.is_some_and(|d| d.inherited);
+                self.s.set_property_text(name, inherited, text);
+            }
             (MotionProp::Top, MotionValue::LengthAuto(v)) => self.s.inset.top = v,
             (MotionProp::Right, MotionValue::LengthAuto(v)) => self.s.inset.right = v,
             (MotionProp::Bottom, MotionValue::LengthAuto(v)) => self.s.inset.bottom = v,
@@ -5477,21 +6405,26 @@ impl<'b, 'a> Builder<'b, 'a> {
             Some(pos) => pos,
             None => {
                 let customs = self.customs;
-                let parsed =
-                    substitute(&u.text, &mut |n| customs.get(n).cloned()).and_then(|text| {
-                        let name = match u.shorthand {
-                            Some(s) => PropName::Short(s),
-                            None => PropName::Long(prop),
-                        };
-                        parse_value_text(
-                            name,
-                            &text,
-                            &ValueCtx {
-                                base: u.base.as_ref(),
-                            },
-                        )
-                        .ok()
-                    });
+                let parsed = subst::substitute_for(
+                    &u.text,
+                    &mut |n| customs.get(n).cloned(),
+                    &self.ctx.host(self.id),
+                    prop.name(),
+                )
+                .and_then(|text| {
+                    let name = match u.shorthand {
+                        Some(s) => PropName::Short(s),
+                        None => PropName::Long(prop),
+                    };
+                    parse_value_text(
+                        name,
+                        &text,
+                        &ValueCtx {
+                            base: u.base.as_ref(),
+                        },
+                    )
+                    .ok()
+                });
                 cache.push((ptr, parsed));
                 cache.len() - 1
             }
@@ -5560,6 +6493,13 @@ impl<'b, 'a> Builder<'b, 'a> {
             LenSpec::MinContent => return LengthPercentageAuto::MinContent,
             LenSpec::MaxContent => return LengthPercentageAuto::MaxContent,
             LenSpec::FitContent => return LengthPercentageAuto::FitContent,
+            LenSpec::OfSize(size) => {
+                let c = self.lin(&LenSpec::Calc(size.1.clone()));
+                return match (size.0, c) {
+                    (basis, Some(c)) => LengthPercentageAuto::Size(basis, c.calc()),
+                    (basis, None) => basis.size(),
+                };
+            }
             // `finish` takes the margins off.
             LenSpec::Stretch => return LengthPercentageAuto::Percent(1.0),
             _ => {}
@@ -5673,6 +6613,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                 LengthPercentageAuto::MinContent => TrackSize::MinContent,
                 LengthPercentageAuto::MaxContent => TrackSize::MaxContent,
                 LengthPercentageAuto::FitContent => TrackSize::FitContent(LengthPercentage::ZERO),
+                LengthPercentageAuto::Size(..) => TrackSize::Auto,
             },
         }
     }
@@ -6533,6 +7474,15 @@ impl<'b, 'a> Builder<'b, 'a> {
                     .map(|(x, y)| (self.lp(x), self.lp(y)))
                     .collect(),
             ),
+            ClipPathSpec::Shape {
+                even,
+                from,
+                commands,
+            } => ClipPath::Shape {
+                even: *even,
+                from: (self.lp(&from.0), self.lp(&from.1)),
+                commands: commands.iter().map(|c| c.map(&|l| self.lp(l))).collect(),
+            },
             ClipPathSpec::Path(d, points) => ClipPath::Path {
                 d: d.clone(),
                 points: points.clone(),
@@ -6644,7 +7594,17 @@ impl<'b, 'a> Builder<'b, 'a> {
 
     fn finish(mut self) -> (ComputedStyle, Option<GridNames>) {
         let parent = self.parent;
-        self.s.isolate = self.f.isolate_parts.iter().any(|&f| f);
+        let isolated = self.f.isolate_parts.iter().any(|&f| f);
+        let captured = self.s.texts.is_some()
+            && self
+                .s
+                .property_text("view-transition-name")
+                .is_some_and(|t| &**t != "none");
+        self.s.isolate = isolated || captured;
+        if captured && !isolated {
+            self.s
+                .set_property_text("isolation", false, Some("auto".into()));
+        }
         if self.f.transform_parts.iter().any(Option::is_some)
             || self.f.motion_parts.iter().any(Option::is_some)
             || self.f.motion_transform.is_some()
@@ -6721,7 +7681,9 @@ impl<'b, 'a> Builder<'b, 'a> {
         if matches!(s.position, Position::Absolute | Position::Fixed) {
             s.float = Float::None;
         }
+        // (Scroll buttons and markers are not laid out in their element.)
         let parent_is_container = !self.is_root
+            && !self.el.name.starts_with("::scroll-")
             && matches!(
                 parent.display,
                 Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
@@ -7491,6 +8453,7 @@ mod tests {
                 ContainerSize {
                     width: 100.0,
                     height: 10.0,
+                    ..Default::default()
                 },
             );
         }
@@ -7501,6 +8464,7 @@ mod tests {
             ContainerSize {
                 width: 400.0,
                 height: 10.0,
+                ..Default::default()
             },
         );
         let n = f.restyle(&mut map);

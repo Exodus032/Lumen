@@ -270,6 +270,7 @@ impl Engine {
         let p = Point::new(x, y);
         if self.move_document_scroll(p) {
             self.emit(EngineEvent::ScrollTo(p));
+            self.snap_later(None);
         }
     }
 
@@ -659,6 +660,9 @@ impl Engine {
                         .is_some_and(|e| is_focusable(e) || is_open_dialog(e))
                 })
             });
+            if self.base_picker_press(element) {
+                return;
+            }
             self.move_focus(focus, false);
             if let Some(state) = self.state()
                 && focus.is_none()
@@ -752,7 +756,10 @@ impl Engine {
                 if engine.pdf_click(target, button, modifiers, pos) => {}
             MouseButton::Left => {
                 engine.autofill_click(target);
-                engine.activation_click(target, detail, Some(pos), false);
+                if !engine.activation_click(target, detail, Some(pos), false) {
+                    engine.box_click(target);
+                    engine.base_picker_click(target);
+                }
                 if detail.click_count == 2 && !engine.click_blocked(target) {
                     engine.dispatch_mouse(target, "dblclick", true, detail);
                 }

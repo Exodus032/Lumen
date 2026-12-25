@@ -88,7 +88,9 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "webgl" => WEBGL,
         "sw" | "swglobal" | "swmore" => SW,
         "worker" => MESSAGING,
-        "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" | "realms" => INTERFACES,
+        "xml" | "trusted" | "urlpattern" | "misc" | "transition" | "svgmore" | "realms" => {
+            INTERFACES
+        }
         "elements" | "svgparts" | "internals" | "named" => ELEMENTS,
         "navigation" | "vitals" | "highlight" | "typed" | "observable" | "reporting" => WEBAPIS,
         "marquee" | "smil" => MOTION,
@@ -652,9 +654,48 @@ fn pseudo(p: Option<&str>) -> Option<PseudoElement> {
         "marker" => Some(PseudoElement::Marker),
         "first-line" => Some(PseudoElement::FirstLine),
         "first-letter" => Some(PseudoElement::FirstLetter),
+        "backdrop" => Some(PseudoElement::Backdrop),
+        "placeholder" => Some(PseudoElement::Placeholder),
+        "selection" => Some(PseudoElement::Selection),
         name => {
             PseudoElement::highlight(name.strip_prefix("highlight(")?.strip_suffix(')')?.trim())
         }
+    }
+}
+
+/// The pseudo-element of an animation's selector (`::before`).
+fn animated_pseudo(selector: Option<&str>) -> Option<PseudoElement> {
+    let selector = selector?;
+    let all = PseudoElement::ANIMATED.into_iter();
+    all.into_iter().find(|p| p.selector() == Some(selector))
+}
+
+/// The node and pseudo-element `ps` (without colons) of element `id` stands
+/// for; `None` for a pseudo-element that is a node and does not exist.
+fn pseudo_target(sh: &Shared, id: NodeId, ps: Option<String>) -> Option<(NodeId, Option<String>)> {
+    // (Names in parentheses keep their case.)
+    let ps = ps.map(|mut p| {
+        let end = p.find('(').unwrap_or(p.len());
+        p[..end].make_ascii_lowercase();
+        p
+    });
+    match ps {
+        Some(ps)
+            if [
+                "view-transition",
+                "scroll-",
+                "picker",
+                "checkmark",
+                "details-content",
+            ]
+            .iter()
+            .any(|p| ps.starts_with(p)) =>
+        {
+            // (Styles first: they are what makes the node.)
+            let selector = format!("::{ps}");
+            Some((sh.with_doc(|d| d.find_generated(id, &selector))?, None))
+        }
+        ps => Some((id, ps)),
     }
 }
 
@@ -1883,6 +1924,10 @@ pub(crate) fn motion_rows<'js>(
         row.set(6, m.iterations)?;
         row.set(7, m.paused)?;
         row.set(8, m.driven)?;
+        if let Some((owner, selector)) = &m.origin {
+            row.set(9, owner.index() as u32)?;
+            row.set(10, &**selector)?;
+        }
         rows.set(k, row)?;
     }
     Ok(rows)
@@ -2808,6 +2853,9 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         if !sh.with_doc(|d| d.node(id).is_element()) {
             return Ok(String::new());
         }
+        let Some((id, ps)) = pseudo_target(&sh, id, ps) else {
+            return Ok(String::new());
+        };
         if prop.starts_with("--") {
             return Ok(sh
                 .host
@@ -2918,6 +2966,9 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                    ps: Option<String>|
      -> Result<Vec<Vec<String>>> {
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let Some((id, ps)) = pseudo_target(&sh, id, ps) else {
+            return Ok(Vec::new());
+        };
         let pseudo = pseudo(ps.as_deref());
         let style = if sh.with_doc(|d| d.node(id).is_element()) {
             sh.host.borrow_mut().computed_style(id, pseudo)
@@ -3239,6 +3290,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let animation = css::ScriptAnimation {
             id,
             node,
+            pseudo: animated_pseudo(words.get(4).map(String::as_str)),
             frames: frames.transpose()?,
             run: css::AnimationRun {
                 name: "".into(),
@@ -3258,17 +3310,21 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         sh.host.borrow_mut().set_animation(animation);
         Ok(())
     });
-    def!("animateStop", |sh, raw: u32, id: u32| {
-        // (Its element may be gone: ids of freed nodes name nothing.)
-        let node = sh.with_doc(|d| {
-            let node = NodeId::from_index(raw as usize);
-            (raw as usize) < d.len() && d.node(node).is_element()
-        });
-        if node {
-            let node = NodeId::from_index(raw as usize);
-            sh.host.borrow_mut().remove_animation(node, id);
+    def!(
+        "animateStop",
+        |sh, raw: u32, id: u32, pseudo: Opt<Option<String>>| {
+            // (Its element may be gone: ids of freed nodes name nothing.)
+            let node = sh.with_doc(|d| {
+                let node = NodeId::from_index(raw as usize);
+                (raw as usize) < d.len() && d.node(node).is_element()
+            });
+            if node {
+                let node = NodeId::from_index(raw as usize);
+                let pseudo = animated_pseudo(pseudo.0.flatten().as_deref());
+                sh.host.borrow_mut().remove_animation(node, pseudo, id);
+            }
         }
-    });
+    );
     // The animation elements in the document's SVG images, in tree order.
     def!("smilElements", |sh| sh.with_doc(|d| {
         d.descendants(NodeId::ROOT)
@@ -3370,7 +3426,8 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                            name: String,
                            transition: bool,
                            what: String,
-                           to: f64|
+                           to: f64,
+                           pseudo: Opt<Option<String>>|
      -> Result<()> {
         use lumen_common::style::MotionControl as C;
         let node = sh.with_doc(|d| node(&ctx, d, raw))?;
@@ -3380,9 +3437,13 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             "run" => C::Pause(false),
             _ => C::Seek(to as f32),
         };
-        sh.host
-            .borrow_mut()
-            .control_motion(node, &name, transition, control);
+        sh.host.borrow_mut().control_motion(
+            node,
+            animated_pseudo(pseudo.0.flatten().as_deref()),
+            &name,
+            transition,
+            control,
+        );
         Ok(())
     });
     // What bringing styles up to date does to animations (`I.motion` rows).

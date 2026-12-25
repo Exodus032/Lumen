@@ -126,8 +126,7 @@ impl LayoutEngine for TaffyLayout {
                 height: taffy::AvailableSpace::Definite(input.viewport.height),
             },
         );
-        // Either way boxes depend on others outside their own subtree.
-        let anchors_used = tree.anchors.is_some() || tree.trims_across;
+        let reach = memo::Reach::of(&tree, input.document);
         let anchored: Vec<(NodeId, NodeId)> = tree.anchors.as_ref().map_or_else(Vec::new, |st| {
             st.links()
                 .filter_map(|(b, a)| Some((tree.node(b).dom?, a)))
@@ -164,8 +163,37 @@ impl LayoutEngine for TaffyLayout {
         out.anchored = anchored;
         out.unfit = overflowing;
         out.position_areas = position_areas;
-        memo::Memo::attach(&mut out, records, anchors_used);
+        memo::Memo::attach(&mut out, records, reach);
         out
+    }
+
+    fn layout_overlay(&self, input: &LayoutInput<'_>, overlay: NodeId) -> LayoutTree {
+        let mut builder = build::Builder::new(
+            input.document,
+            input.styles,
+            input.text,
+            input.images,
+            input.css_images,
+            input.videos,
+            input.viewport,
+        );
+        let Some(root) = builder.build_overlay(overlay) else {
+            return LayoutTree::default();
+        };
+        let mut tree = builder.tree;
+        taffy::compute_root_layout(
+            &mut tree,
+            root,
+            taffy::Size {
+                width: taffy::AvailableSpace::Definite(input.viewport.width),
+                height: taffy::AvailableSpace::Definite(input.viewport.height),
+            },
+        );
+        let pos = emit::absolute_positions(&tree, root, tree.node(root).layout.location);
+        control::layout_inner(&mut tree, &pos);
+        let mut emitter = emit::Emitter::new(tree, pos, None);
+        let root = emitter.emit_box(root, None);
+        emitter.finish(Some(root), input.viewport)
     }
 
     fn relayout_controls(

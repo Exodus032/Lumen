@@ -953,7 +953,7 @@ Object.defineProperty(URLPattern.prototype, Symbol.toStringTag, { value: 'URLPat
 'use strict';
 {
 // Small window interfaces: touch, motion and command events, data transfer
-// items, view transitions, close watchers …
+// items, close watchers …
 const { I, N } = this;
 I.loadChunk('win');
 const { KEY, ID, EV, Event, UIEvent, EventTarget, evClass, dispatch, domErr, getters, defineProps, getHandler, setHandler, needArgs } = I;
@@ -1190,67 +1190,6 @@ I.closeTopWatcher = e => {
   return true;
 };
 
-// --- view transitions -------------------------------------------------------
-// The update runs before the next frame and the new state shows at once:
-// there is no snapshot animation, so `finished` follows `ready`.
-class ViewTransitionTypeSet {
-  constructor() { illegal('ViewTransitionTypeSet'); }
-  has(v) { return this[KEY].has(String(v)); }
-  add(v) { this[KEY].add(String(v)); return this; }
-  delete(v) { return this[KEY].delete(String(v)); }
-  clear() { this[KEY].clear(); }
-  forEach(f, self) { this[KEY].forEach(v => f.call(self, v, v, this)); }
-  keys() { return this[KEY].keys(); }
-  values() { return this[KEY].values(); }
-  entries() { return this[KEY].entries(); }
-  [Symbol.iterator]() { return this[KEY].values(); }
-}
-getters(ViewTransitionTypeSet.prototype, { size() { return this[KEY].size; } });
-class ViewTransition {
-  constructor() { illegal('ViewTransition'); }
-  skipTransition() { this[KEY].skip(domErr('AbortError', 'Transition was skipped')); }
-}
-getters(ViewTransition.prototype, Object.fromEntries(['ready', 'finished', 'updateCallbackDone'].map(k => [k, function () { return this[KEY][k].promise; }])));
-getters(ViewTransition.prototype, { types() { return this[KEY].types; } });
-let current = null;
-I.activeTransition = () => current;
-I.startViewTransition = (doc, options) => {
-  const on = "Failed to execute 'startViewTransition' on 'Document': ";
-  if (options != null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError(`${on}parameter 1 is not of type 'Function'.`);
-  const update = typeof options === 'function' ? options : options && options.update;
-  if (update != null && typeof update !== 'function') throw new TypeError(`${on}Failed to read the 'update' property from 'StartViewTransitionOptions': The given value is not a function.`);
-  const t = Object.create(ViewTransition.prototype);
-  const types = Object.create(ViewTransitionTypeSet.prototype);
-  types[KEY] = new Set([...((options && options.types) || [])].map(String));
-  const s = t[KEY] = { types, called: false, ready: Promise.withResolvers(), finished: Promise.withResolvers(), updateCallbackDone: Promise.withResolvers() };
-  // A skipped transition's rejections are no page errors.
-  s.ready.promise.catch(() => {});
-  s.finished.promise.catch(() => {});
-  const call = async () => {
-    if (s.called) return;
-    s.called = true;
-    try { if (update) await update(); } catch (e) {
-      s.updateCallbackDone.reject(e);
-      s.ready.reject(e);
-      s.finished.reject(e);
-      return;
-    }
-    s.updateCallbackDone.resolve();
-    s.ready.resolve();
-    G.requestAnimationFrame(() => { s.finished.resolve(); if (current === t) current = null; });
-  };
-  s.skip = reason => {
-    s.ready.reject(reason);
-    if (!s.called) G.setTimeout(call, 0);
-    s.updateCallbackDone.promise.then(() => s.finished.resolve(), () => {});
-  };
-  if (current) current[KEY].skip(domErr('AbortError', 'Transition was skipped'));
-  current = t;
-  if (doc.hidden) s.skip(domErr('InvalidStateError', 'Transition was aborted because of invalid state'));
-  else G.requestAnimationFrame(call);
-  return t;
-};
-
 // --- errors and events ------------------------------------------------------
 class QuotaExceededError extends G.DOMException {
   constructor(message = '', options = undefined) {
@@ -1264,8 +1203,157 @@ I.QuotaExceededError = QuotaExceededError;
 const TaskPriorityChangeEvent = I.TaskPriorityChangeEvent = evClass(Event, 'TaskPriorityChangeEvent', { previousPriority: 'user-visible' });
 const WebGLContextEvent = I.WebGLContextEvent = evClass(Event, 'WebGLContextEvent', { statusMessage: '' });
 
-tag(Touch, TouchList, TouchEvent, DeviceMotionEventAcceleration, DeviceMotionEventRotationRate, DeviceMotionEvent, DeviceOrientationEvent, DataTransferItem, DataTransferItemList, CaretPosition, CloseWatcher, ViewTransition, ViewTransitionTypeSet, QuotaExceededError);
-({ Touch, TouchList, TouchEvent, DeviceMotionEvent, DeviceMotionEventAcceleration, DeviceMotionEventRotationRate, DeviceOrientationEvent, DataTransferItem, DataTransferItemList, CaretPosition, CommandEvent, CloseWatcher, ViewTransition, ViewTransitionTypeSet, QuotaExceededError, TaskPriorityChangeEvent, WebGLContextEvent });
+tag(Touch, TouchList, TouchEvent, DeviceMotionEventAcceleration, DeviceMotionEventRotationRate, DeviceMotionEvent, DeviceOrientationEvent, DataTransferItem, DataTransferItemList, CaretPosition, CloseWatcher, QuotaExceededError);
+({ Touch, TouchList, TouchEvent, DeviceMotionEvent, DeviceMotionEventAcceleration, DeviceMotionEventRotationRate, DeviceOrientationEvent, DataTransferItem, DataTransferItemList, CaretPosition, CommandEvent, CloseWatcher, QuotaExceededError, TaskPriorityChangeEvent, WebGLContextEvent });
+}
+//# chunk transition
+'use strict';
+{
+// View transitions (CSS View Transitions 1 and 2). This is the state machine;
+// `page/src/transition.rs` keeps the pictures and the pseudo-elements.
+const { I, N } = this;
+I.loadChunk('win');
+const { KEY, Event, evClass, domErr, getters } = I;
+const G = globalThis;
+const illegal = name => { throw new TypeError(`Failed to construct '${name}': Illegal constructor`); };
+const { requestAnimationFrame, setTimeout, clearTimeout } = G;
+
+class ViewTransitionTypeSet {
+  constructor() { illegal('ViewTransitionTypeSet'); }
+  has(v) { return this[KEY].set.has(String(v)); }
+  add(v) { this[KEY].set.add(String(v)); this[KEY].tell(); return this; }
+  delete(v) { const had = this[KEY].set.delete(String(v)); if (had) this[KEY].tell(); return had; }
+  clear() { this[KEY].set.clear(); this[KEY].tell(); }
+  forEach(f, self) { this[KEY].set.forEach(v => f.call(self, v, v, this)); }
+  keys() { return this[KEY].set.keys(); }
+  values() { return this[KEY].set.values(); }
+  entries() { return this[KEY].set.entries(); }
+  [Symbol.iterator]() { return this[KEY].set.values(); }
+}
+getters(ViewTransitionTypeSet.prototype, { size() { return this[KEY].set.size; } });
+class ViewTransition {
+  constructor() { illegal('ViewTransition'); }
+  skipTransition() { skip(this, domErr('AbortError', 'Transition was skipped. skipTransition() called')); }
+  waitUntil(promise) { const s = this[KEY]; s.waits++; Promise.resolve(promise).then(() => s.waits--, () => s.waits--); }
+}
+getters(ViewTransition.prototype, Object.fromEntries(['ready', 'finished', 'updateCallbackDone'].map(k => [k, function () { return this[KEY][k].promise; }])));
+getters(ViewTransition.prototype, { types() { return this[KEY].types; } });
+
+// Phases: `pending`, `capture` (the old state is kept, nothing is drawn),
+// `run`, `done`.
+let current = null;
+I.activeTransition = () => current;
+const failure = text => { const at = text.indexOf(': '); return domErr(text.slice(0, at), text.slice(at + 2)); };
+const step = (what, types = null) => { const e = (I.wcN || (I.wcN = N.wc())).viewTransition(what, types); return e === '' ? null : failure(e); };
+function make(update, names) {
+  const t = Object.create(ViewTransition.prototype), types = Object.create(ViewTransitionTypeSet.prototype);
+  const s = t[KEY] = { update, types, phase: 'pending', called: false, timer: 0, waits: 0, ready: Promise.withResolvers(), finished: Promise.withResolvers(), updateCallbackDone: Promise.withResolvers() };
+  types[KEY] = { set: new Set(names), tell() { if (current === t) step('types', [...this.set]); } };
+  // A skipped transition's rejections are no page errors.
+  s.ready.promise.catch(() => {});
+  s.finished.promise.catch(() => {});
+  return t;
+}
+function begin(t) {
+  current = t;
+  t[KEY].types[KEY].tell();
+}
+// "Clear a view transition".
+function over(t) {
+  t[KEY].phase = 'done';
+  if (current !== t) return;
+  current = null;
+  step('end');
+  step('types');
+}
+async function call(t) {
+  const s = t[KEY];
+  if (s.called) return;
+  s.called = true;
+  s.timer = setTimeout(() => skip(t, domErr('TimeoutError', 'Transition was aborted because of timeout in DOM update')), 4000);
+  try { if (s.update) await (0, s.update)(); } catch (e) {
+    s.updateCallbackDone.reject(e);
+    s.finished.reject(e);
+    skip(t, e);
+    return;
+  } finally { clearTimeout(s.timer); s.update = null; }
+  s.updateCallbackDone.resolve();
+  activate(t);
+}
+function skip(t, reason) {
+  const s = t[KEY];
+  if (s.phase === 'done') return;
+  over(t);
+  if (!s.called) setTimeout(() => call(t), 0);
+  s.ready.reject(reason);
+  s.updateCallbackDone.promise.then(() => s.finished.resolve(), e => s.finished.reject(e));
+}
+function capture(t) {
+  const s = t[KEY];
+  if (s.phase !== 'pending') return;
+  const e = step('capture');
+  if (e) return skip(t, e);
+  s.phase = 'capture';
+  setTimeout(() => call(t), 0);
+}
+function activate(t) {
+  const s = t[KEY];
+  if (s.phase === 'done') return;
+  const e = step('activate');
+  if (e) return skip(t, e);
+  s.phase = 'run';
+  s.ready.resolve();
+  requestAnimationFrame(() => watch(t));
+}
+// It lasts as long as something moves its pseudo-elements.
+function watch(t) {
+  const s = t[KEY];
+  if (s.phase !== 'run') return;
+  const e = step('check');
+  if (e) return skip(t, e);
+  const own = p => typeof p === 'string' && p.startsWith('::view-transition');
+  if (s.waits || I.cssRuns(undefined).some(r => own(r.pseudo)) || (I.pseudoPlays && I.pseudoPlays(own))) { requestAnimationFrame(() => watch(t)); return; }
+  over(t);
+  s.finished.resolve();
+}
+const invalid = () => domErr('InvalidStateError', 'Transition was aborted because of invalid state');
+I.startViewTransition = (doc, options) => {
+  const on = "Failed to execute 'startViewTransition' on 'Document': ";
+  if (options != null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError(`${on}parameter 1 is not of type 'Function'.`);
+  const update = typeof options === 'function' ? options : options && options.update;
+  if (update != null && typeof update !== 'function') throw new TypeError(`${on}Failed to read the 'update' property from 'StartViewTransitionOptions': The given value is not a function.`);
+  const names = typeof options === 'object' && options && options.types != null ? [...options.types].map(String) : [];
+  I.loadChunk('dom');
+  const t = make(update, names);
+  if (current) skip(current, domErr('AbortError', 'Transition was skipped. New ViewTransition started'));
+  if (doc !== document) { skip(t, invalid()); return t; }
+  begin(t);
+  if (doc.hidden) skip(t, invalid());
+  else requestAnimationFrame(() => capture(t));
+  return t;
+};
+document.addEventListener('visibilitychange', () => { if (document.hidden && current) skip(current, invalid()); });
+
+const PageSwapEvent = evClass(Event, 'PageSwapEvent', { activation: null, viewTransition: null });
+const PageRevealEvent = evClass(Event, 'PageRevealEvent', { viewTransition: null });
+// `pageswap` and `pagereveal`, with the types of the view transition between
+// the documents (null: none). Whether that goes on.
+I.pageMoment = (type, types) => {
+  const swap = type === 'pageswap', t = types && make(null, types), s = t && t[KEY];
+  if (t) {
+    s.called = true;
+    s.updateCallbackDone.resolve();
+    s.phase = swap ? 'swap' : 'capture';
+    if (!swap) begin(t);
+  }
+  const init = swap ? { activation: null, viewTransition: t } : { viewTransition: t };
+  I.dispatch(G, I.trusted(swap ? PageSwapEvent : PageRevealEvent, type, false, false, init));
+  if (!t || s.phase === 'done') return false;
+  if (!swap) activate(t);
+  return true;
+};
+for (const C of [ViewTransition, ViewTransitionTypeSet]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+({ ViewTransition, ViewTransitionTypeSet, PageSwapEvent, PageRevealEvent });
 }
 //# chunk svgmore
 'use strict';
