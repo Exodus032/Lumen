@@ -2748,7 +2748,7 @@ mod tests {
                 sink.send(tab, EngineEvent::FrameReady(frame(0)));
             }
             let engine = self.spawner.spawn(tab, sink);
-            std::thread::spawn(move || rx.into_iter().try_for_each(|cmd| engine.send(cmd)));
+            std::thread::spawn(move || rx.into_iter().all(|cmd| engine.send(cmd).is_ok()));
             let event = EngineEvent::OpenPopup {
                 window,
                 url: url.map(u),
