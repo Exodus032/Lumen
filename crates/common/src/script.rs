@@ -217,6 +217,13 @@ pub trait ScriptService: Send + Sync {
     fn precompile_classic(&self, source: &str, url: &Url, external: bool, wait: bool) {
         let _ = (source, url, external, wait);
     }
+
+    /// Whether documents of `origin` need a realm even when they have no
+    /// script: a service worker counts them among its clients.
+    fn serves(&self, origin: &crate::Origin) -> bool {
+        let _ = origin;
+        false
+    }
 }
 
 /// One child browsing context as script sees it (`window.frames`, named

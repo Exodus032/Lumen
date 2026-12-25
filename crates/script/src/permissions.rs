@@ -385,6 +385,16 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             .read_clipboard(Box::new(move |text| done(PlatformAnswer::Clipboard(text))));
         Ok(true)
     });
+    // Whether the page may choose where its sound goes: by the permissions
+    // policy, and as one who knows the devices.
+    def!("speakers", |sh| -> Vec<bool> {
+        let policy = sh.with_doc(|d| {
+            let policy = d.security.as_ref().map(|s| &s.policy);
+            policy.and_then(|p| p.allows_feature("speaker-selection"))
+        });
+        let known = state_of(&sh, PermissionName::Microphone) == PermissionState::Granted;
+        vec![policy.unwrap_or(true), known]
+    });
     // Show a notification: its id, or 0 without permission.
     def!("notify", |sh,
                     title: String,

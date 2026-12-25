@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use lumen_common::capture_use;
 use lumen_common::dom::NodeId;
-use lumen_common::media::{MediaRecorder, RecorderEvent, RecorderOptions};
+use lumen_common::media::{AudioSink, MediaRecorder, RecorderEvent, RecorderOptions};
 use lumen_common::permissions::{
     CameraFormat, CaptureRequest, MediaDevice, MediaKind, PermissionName, PermissionState,
 };
@@ -283,6 +283,17 @@ pub(crate) fn answer_to_js<'js>(
         }
         PlatformAnswer::Track(Err(message)) => message.into_js(ctx),
         _ => Ok(Value::new_null(ctx.clone())),
+    }
+}
+
+/// Where `setSinkId()` lets sound go: `device` is an id script sees.
+pub(crate) fn audio_sink(sh: &Shared, device: Option<String>) -> Option<AudioSink> {
+    match device.as_deref() {
+        None => Some(AudioSink::None),
+        Some("" | "default") => Some(AudioSink::Default),
+        Some(id) => sh
+            .known_device(MediaKind::AudioOutput, id)
+            .map(AudioSink::Device),
     }
 }
 

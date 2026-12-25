@@ -13,11 +13,11 @@ use lumen_common::Error;
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioClock, IAudioClockAdjustment,
-    IAudioRenderClient, IMMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
+    IAudioRenderClient, IMMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCommunications, eConsole, eRender,
 };
 use windows::Win32::Media::MediaFoundation::MFAudioFormat_Float;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
-use windows::core::GUID;
+use windows::core::{GUID, HSTRING};
 
 use super::com::ComGuard;
 
@@ -101,12 +101,13 @@ pub struct AudioOut {
 }
 
 impl AudioOut {
-    /// Open the default render endpoint at `rate`/`channels` (f32).
-    pub fn new(rate: u32, channels: u16) -> Result<AudioOut, Error> {
+    /// Open a render endpoint at `rate`/`channels` (f32): the default one, or
+    /// `device` ([`lumen_common::permissions::MediaDevice::id`]).
+    pub fn new(rate: u32, channels: u16, device: Option<&str>) -> Result<AudioOut, Error> {
         let rate = rate.max(8000);
         let channels = channels.clamp(1, 8);
         let com = ComGuard::new();
-        let opened = open_stream(rate, channels)?;
+        let opened = open_stream(rate, channels, device)?;
         Ok(AudioOut {
             client: opened.client,
             render: opened.render,
@@ -237,13 +238,19 @@ struct OpenedStream {
     buffer_frames: u32,
 }
 
-fn open_stream(rate: u32, channels: u16) -> Result<OpenedStream, Error> {
+fn open_stream(rate: u32, channels: u16, device: Option<&str>) -> Result<OpenedStream, Error> {
     // SAFETY: COM factory call with a static CLSID.
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&CLSID_MMDEVICE_ENUMERATOR, None, CLSCTX_ALL) }
             .map_err(|e| Error::Decode(format!("audio device enumerator: {e}")))?;
-    // SAFETY: valid enumerator.
-    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+    // SAFETY: valid enumerator, and a string that outlives the call.
+    let device = unsafe {
+        match device {
+            None | Some("default") => enumerator.GetDefaultAudioEndpoint(eRender, eConsole),
+            Some("communications") => enumerator.GetDefaultAudioEndpoint(eRender, eCommunications),
+            Some(id) => enumerator.GetDevice(&HSTRING::from(super::mic::endpoint_id(id))),
+        }
+    }
         .map_err(|e| Error::Decode(format!("no audio output device: {e}")))?;
     // SAFETY: activation on the default endpoint.
     let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }

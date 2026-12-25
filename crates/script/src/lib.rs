@@ -374,6 +374,10 @@ impl ScriptService for ScriptEngine {
         ))
     }
 
+    fn serves(&self, origin: &lumen_common::Origin) -> bool {
+        origin.is_tuple() && self.service_workers.serves(&origin.ascii_serialization())
+    }
+
     fn precompile_classic(&self, source: &str, url: &Url, external: bool, wait: bool) {
         let strip = external && source.len() >= context::STRIP_SOURCE_MIN;
         let limits = precompile::Limits {

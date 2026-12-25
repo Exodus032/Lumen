@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 
 use lumen_common::image::ImageRef;
 use lumen_common::media::{
-    AppendError, AppendResult, AudioTap, ControlsState, MAX_VIDEO_FRAME, MediaPart, MediaPlayer,
-    PlayerEvent, PlayerState, ReadyState, SourceBufferId, VideoSurface, VideoSurfaceRef,
+    AppendError, AppendResult, AudioSink, AudioTap, ControlsState, MAX_VIDEO_FRAME, MediaPart,
+    MediaPlayer, PlayerEvent, PlayerState, ReadyState, SourceBufferId, VideoSurface,
+    VideoSurfaceRef,
 };
 use lumen_common::tracks::{
     AUDIO_RATE, FrameBudget, PixelFormat, Reserved, Sample, Track, TrackNotify, TrackReader,
@@ -129,6 +130,7 @@ struct State {
     playing: bool,
     volume: f32,
     muted: bool,
+    sink: AudioSink,
     /// Played time before `since`.
     played: Duration,
     since: Option<Instant>,
@@ -327,6 +329,10 @@ impl MediaPlayer for LivePlayer {
 
     fn set_rate(&mut self, _rate: f64) {}
 
+    fn set_sink(&mut self, sink: AudioSink) {
+        self.shared.change(|s| s.sink = sink);
+    }
+
     fn current_time(&self) -> f64 {
         lock(&self.shared.state).time()
     }
@@ -463,6 +469,7 @@ fn run(shared: &Arc<Shared>) {
     let mut video: Option<TrackReader> = None;
     let mut voices: Vec<Voice> = Vec::new();
     let mut device: Option<AudioOut> = None;
+    let mut playing_to = AudioSink::Default;
     let mut mixed = Vec::new();
     loop {
         let state = lock(&shared.state);
@@ -495,6 +502,10 @@ fn run(shared: &Arc<Shared>) {
             Vec::new()
         };
         let (volume, tap) = (state.volume, state.tap.clone());
+        if state.sink != playing_to {
+            playing_to = state.sink.clone();
+            device = None;
+        }
         drop(state);
         if changed {
             let same = |r: &TrackReader, t: &Arc<Track>| Arc::ptr_eq(r.track(), t);
@@ -516,7 +527,7 @@ fn run(shared: &Arc<Shared>) {
             if voices.is_empty() || tap.is_some() {
                 device = None;
             } else if device.is_none() {
-                device = AudioOut::new(AUDIO_RATE, 2).ok();
+                device = open_output(&playing_to);
                 if device.is_none() {
                     // No output device: do not make the producers work.
                     voices.clear();
@@ -547,13 +558,22 @@ fn run(shared: &Arc<Shared>) {
             });
             if fed.is_err() {
                 // The endpoint changed: open the new one.
-                device = AudioOut::new(AUDIO_RATE, 2).ok();
+                device = open_output(&playing_to);
             }
         }
     }
     if let Some(tap) = &lock(&shared.state).tap {
         tap.set_playing(false);
     }
+}
+
+fn open_output(sink: &AudioSink) -> Option<AudioOut> {
+    let device = match sink {
+        AudioSink::Default => None,
+        AudioSink::Device(id) => Some(id.as_str()),
+        AudioSink::None => return None,
+    };
+    AudioOut::new(AUDIO_RATE, 2, device).ok()
 }
 
 #[cfg(test)]

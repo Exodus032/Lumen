@@ -129,11 +129,12 @@ impl std::ops::BitOr for Sandbox {
 /// allowlist `self`: a frame gets one when its parent document has it and
 /// the frame is same-origin with the parent or the `allow` attribute names
 /// its origin.
-const FEATURES: [PermissionName; 4] = [
-    PermissionName::Geolocation,
-    PermissionName::Camera,
-    PermissionName::Microphone,
-    PermissionName::ClipboardRead,
+const FEATURES: [&str; 5] = [
+    "geolocation",
+    "camera",
+    "microphone",
+    "clipboard-read",
+    "speaker-selection",
 ];
 
 /// An origin list of the `allow` attribute or the `Permissions-Policy`
@@ -196,8 +197,12 @@ impl PermissionsPolicy {
     /// Whether the document has the policy-controlled feature `name`
     /// (`None`: not controlled by the policy).
     pub fn allows(&self, name: PermissionName) -> Option<bool> {
-        let i = FEATURES.iter().position(|&f| f == name)?;
-        Some(self.enabled[i])
+        self.allows_feature(name.as_str())
+    }
+
+    /// The same for a feature that is no permission.
+    pub fn allows_feature(&self, name: &str) -> Option<bool> {
+        Some(self.enabled[feature(name)?])
     }
 }
 
@@ -286,7 +291,6 @@ impl FrameContainer {
 }
 
 fn feature(name: &str) -> Option<usize> {
-    let name = PermissionName::parse(name)?;
     FEATURES.iter().position(|&f| f == name)
 }
 
