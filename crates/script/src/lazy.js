@@ -7318,8 +7318,7 @@ defineProps(G, {
     if (!wanted) return;
     // Called from another realm of this runtime (`iframe.contentWindow.
     // postMessage` from the parent): the source is that realm's window.
-    const from = N.entrySource();
-    const source = from === -1 ? G.parent : from >= 0 ? (I.loadChunk('wc'), I.frameWindowById(from)) : G;
+    const source = N.entryWindow() || G;
     const ev = new MessageEvent('message', { [I.KEY]: 1, data: payload, ports, origin: own, source });
     I.evs(ev).trusted = true;
     setTimeout(() => dispatch(G, ev), 0);
@@ -9912,10 +9911,10 @@ defineProps(ShadowRoot.prototype, { getAnimations() { return subtreeAnimations(t
 // --- iframe windows -----------------------------------------------------------
 // Same-origin frames are real child realms in this runtime (separate
 // QuickJS context, same heap), so `contentWindow` is the child's global and
-// `contentDocument` its document. Cross-origin frames are isolated on their
-// own thread/realm: only the WindowProxy subset exists here. Until the page
-// has spun up a child realm, the accessor is a live proxy that looks it up
-// again on every property read.
+// `contentDocument` its document. Frames of another origin run on their own
+// thread: only the cross-origin members of a window exist here. Either way
+// it is the same object for as long as the frame is there
+// (`N.becomeWindow`), whatever document it shows.
 function frameInfoOf(id) {
   const list = N.frameList();
   for (const e of list) if (e.element === id) return e;
@@ -9953,21 +9952,6 @@ function frameGo(id, v) {
   if (info && !info.match && isScriptUrl(v)) throw blocked();
   N.frameNavigate(id, v);
 }
-// The Location of a frame that was same-origin when it was asked for (the
-// frame may have moved on since).
-function locationProxy(id) {
-  const go = v => frameGo(id, v);
-  const loc = {};
-  for (const k of ['href', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) {
-    Object.defineProperty(loc, k, {
-      get() { const info = frameInfoOf(id); if (info && !info.match) throw blocked(); return k !== 'href' ? '' : info ? info.url : 'about:blank'; },
-      set(v) { if (k === 'href') go(v); },
-      enumerable: true,
-    });
-  }
-  loc.assign = go; loc.replace = go; loc.reload = () => {};
-  return loc;
-}
 // A cross-origin window's Location (Chrome): `href` can only be set and
 // `replace()` called; reading anything else throws `blocked()` (Google's
 // IMA SDK walks up `parent` probing `location.href` in a `try`).
@@ -9979,65 +9963,9 @@ function crossLocation(go, blocked) {
   loc.replace = go;
   return loc;
 }
-// WindowProxy own keys: the real window's globals plus the window interface's
-// members. Cross-origin frames expose exactly the cross-origin accessible
-// set (Chrome's WindowProxy shape).
-const WINDOW_KEYS = ['window', 'self', 'frames', 'parent', 'top', 'document', 'location', 'length', 'closed', 'opener', 'frameElement', 'postMessage', 'eval'];
+// The members a window shows to another origin (Chrome's WindowProxy shape).
 const CROSS_WINDOW_KEYS = ['window', 'self', 'location', 'closed', 'frames', 'length', 'top', 'opener', 'parent', 'blur', 'close', 'focus', 'postMessage', 'then'];
 const CROSS_WINDOW_SYMBOLS = [Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable];
-// The stand-in document of a same-origin frame whose realm has not started
-// (an `about:blank` frame until the page spins it up): its `document.write`
-// input and its initial serialization, for `blankFrameMarkup`.
-const liteDocs = new WeakMap();
-const liteWritten = new WeakMap();
-const liteInitial = new WeakMap();
-// The stand-in's serialization after its last `document.write`/`close`.
-const liteSnap = new WeakMap();
-// The stand-in's scripts, by frame element, until the frame's realm starts.
-const standInScripts = new WeakMap();
-// What script put into the stand-in document: the page parses it as the
-// frame's initial document (so written scripts run in the frame's realm).
-// The written markup, unless nodes were inserted after the writing (a
-// script appended to the written `<head>`): then the stand-in's tree.
-function blankFrameMarkup(id) {
-  const frame = wrap(id), d = frame && liteDocs.get(frame);
-  if (!d) return null;
-  const written = liteWritten.get(d);
-  const html = d.documentElement ? d.documentElement.outerHTML : '';
-  const markup = written !== undefined ? (html === liteSnap.get(d) ? written : html) : html === liteInitial.get(d) ? null : html;
-  const scripts = d.getElementsByTagName('script');
-  if (markup !== null && scripts.length) standInScripts.set(frame, [...scripts]);
-  return markup;
-}
-// The frame's realm started (its document is about to run its first
-// script): the `load`/`error` events of the scripts that came from the
-// stand-in are replayed on the stand-in's elements, where the page listens
-// (Ad-Shield's adblock check loads adsbygoogle.js in a written frame and
-// waits for the script's `load`).
-// Expandos script put on the stand-in document carry over to the frame's
-// (Boomerang writes `<body onload="document._l()">` after setting
-// `document._l` on the stand-in).
-I.frameRealmStarted = id => {
-  const frame = wrap(id), stand = frame && liteDocs.get(frame), scripts = frame && standInScripts.get(frame);
-  if (!stand && !scripts) return;
-  const w = N.frameWindow(id);
-  if (!w) return;
-  const doc = w.document;
-  if (stand) for (const k of Object.keys(stand)) if (!(k in doc)) doc[k] = stand[k];
-  if (!scripts) return;
-  standInScripts.delete(frame);
-  const replay = e => {
-    const t = e.target;
-    if (!t || t.localName !== 'script') return;
-    const s = scripts[Array.prototype.indexOf.call(doc.getElementsByTagName('script'), t)];
-    if (!s) return;
-    const ev = new Event(e.type);
-    I.evs(ev).trusted = true;
-    dispatch(s, ev);
-  };
-  doc.addEventListener('load', replay, true);
-  doc.addEventListener('error', replay, true);
-};
 // `document.open()`/`write()`/`close()` of this (frame) document after its
 // own parse: a script-created parser (`docwrite.rs`). Written inline
 // scripts run inside `write`, an external one holds the parser until it
@@ -10108,188 +10036,65 @@ function docFinish() {
   I.dispatchTrusted(-1, 'pageshow', true, true, 'plain');
   N.frameLoaded();
 }
-// A bare realm standing in for the built-ins of a frame whose realm has not
-// started (`N.freshRealm`), one per frame element.
-const freshOf = frame => memo(frame, 'fresh', () => ({ g: N.freshRealm() })).g;
-function sameWindow(frame, id) {
+// The window of the frame `id` of another origin; it takes the place of
+// `win`, if script has one.
+function isolatedWindow(id, win) {
   let p;
   const send = framePost(id);
-  const lite = () => memo(frame, 'liteDoc', () => {
-    const d = I.blankDocument(I.liteDocument());
-    liteDocs.set(frame, d);
-    liteInitial.set(d, d.documentElement.outerHTML);
-    let writing = false;
-    const snap = () => liteSnap.set(d, d.documentElement.outerHTML);
-    Object.defineProperties(d, {
-      open: { value() { writing = true; liteWritten.set(d, ''); rawInnerHTML(d.body, ''); snap(); return d; }, configurable: true },
-      close: { value() { writing = false; snap(); }, configurable: true },
-      write: {
-        value(...args) {
-          if (!writing) { rawInnerHTML(d.body, ''); liteWritten.set(d, ''); }
-          const s = args.join('');
-          liteWritten.set(d, liteWritten.get(d) + s);
-          d.body.insertAdjacentHTML('beforeend', s);
-          writing = true;
-          snap();
-        },
-        configurable: true,
-      },
-      writeln: { value(...args) { d.write(...args, '\n'); }, configurable: true },
-    });
-    return d;
-  });
-  const real = () => { const w = N.frameWindow(id); return w === undefined ? null : w; };
+  const loc = crossLocation(v => frameGo(id, v), blocked);
   // The window's members live on the proxy target itself, so reflection
-  // sees real accessors without a `getOwnPropertyDescriptor` trap. The traps
-  // add the window's computed values and fall back to the target's realm for
-  // the rest.
-  const target = {};
-  const overrides = {};
-  Object.defineProperty(target, 'postMessage', { value: send, writable: true, enumerable: true, configurable: true });
-  Object.defineProperty(target, 'frameElement', { value: frame, writable: false, enumerable: true, configurable: true });
-  const addKeys = base => {
-    for (const k of Reflect.ownKeys(base)) {
-      if (Object.prototype.hasOwnProperty.call(target, k)) continue;
-      try {
-        Object.defineProperty(target, k, { get() { return p[k]; }, set(v) { overrides[k] = v; }, enumerable: true, configurable: true });
-      } catch (_) {}
+  // sees real accessors without a `getOwnPropertyDescriptor` trap.
+  const target = Object.create(null);
+  const addKeys = keys => {
+    for (const k of keys) {
+      Object.defineProperty(target, k, {
+        get() { return p[k]; },
+        set(v) { if (k === 'location') frameGo(id, v); },
+        enumerable: false,
+        configurable: true,
+      });
     }
   };
-  addKeys(G);
-  const first = real();
-  if (first) addKeys(first);
-  for (const k of WINDOW_KEYS) {
-    if (Object.prototype.hasOwnProperty.call(target, k)) continue;
-    try {
-      Object.defineProperty(target, k, { get() { return p[k]; }, set(v) { overrides[k] = v; }, enumerable: true, configurable: true });
-    } catch (_) {}
-  }
+  addKeys(CROSS_WINDOW_KEYS);
+  addKeys(CROSS_WINDOW_SYMBOLS);
+  Object.defineProperty(target, 'postMessage', { value: send, writable: true, enumerable: false, configurable: true });
+  const deny = () => { throw blocked(); };
   p = new Proxy(target, {
     get(t, k) {
       if (k === 'postMessage') return send;
-      if (k === 'frameElement') return frame;
-      if (k === 'window' || k === 'self' || k === 'globalThis') return p;
-      if (k === 'parent' || k === 'top') return G;
-      const w = real();
-      if (k === 'document') return w ? w.document : lite();
-      if (k === 'location') return w ? w.location : locationProxy(id);
-      if (k === 'length') return w ? w.length : 0;
-      if (k === 'frames') return p;
-      if (k === 'closed') return false;
-      if (k === 'opener') return null;
-      // The frame's own `eval` (a bare realm's until the frame's realm
-      // exists): Cloudflare compares `contentWindow.eval.toString()` with
-      // `function eval() { [native code] }` and spins otherwise.
-      if (k === 'eval') { const f = w || freshOf(frame); return f ? f.eval : G.eval; }
-      if (k in overrides) return overrides[k];
-      if (w) return Reflect.get(w, k, w);
-      // Until the frame's realm exists its built-ins are a bare realm's of
-      // its own (not this window's), the rest this window's.
-      const f = freshOf(frame);
-      return f && Object.prototype.hasOwnProperty.call(f, k) ? f[k] : G[k];
-    },
-    set(t, k, v) {
-      const w = real();
-      if (w) return Reflect.set(w, k, v, w);
-      t[k] = v;
-      return true;
-    },
-    has(t, k) {
-      return WINDOW_KEYS.includes(k) || Object.prototype.hasOwnProperty.call(t, k) || (real() ? k in real() : k in G);
-    },
-  });
-  return p;
-}
-function isolatedWindow(frame, id) {
-  let p;
-  const send = framePost(id);
-  // A same-origin frame on its own engine: its realm is not reachable from
-  // here, so its globals are stood in for by this realm's (pristine
-  // `JSON`/`Object`/… that bot-detection scripts fetch from a fresh frame)
-  // and its document by an empty one.
-  const info = frameInfoOf(id);
-  const sameOrigin = !!info && info.match;
-  const loc = sameOrigin ? locationProxy(id) : crossLocation(v => frameGo(id, v), blocked);
-  let doc = null;
-  // Same proxy-target layout as `sameWindow`.
-  const target = {};
-  const addKeys = (keys, enumerable) => {
-    for (const k of keys) {
-      if (Object.prototype.hasOwnProperty.call(target, k)) continue;
-      try {
-        Object.defineProperty(target, k, {
-          get() { return p[k]; },
-          set(v) { if (k === 'location') frameGo(id, v); },
-          enumerable,
-          configurable: true,
-        });
-      } catch (_) {}
-    }
-  };
-  if (sameOrigin) {
-    Object.defineProperty(target, 'postMessage', { value: send, writable: true, enumerable: false, configurable: true });
-    Object.defineProperty(target, 'frameElement', { value: frame, writable: false, enumerable: false, configurable: true });
-    addKeys(Reflect.ownKeys(G), true);
-    addKeys(WINDOW_KEYS, true);
-  } else {
-    addKeys(CROSS_WINDOW_KEYS, false);
-    addKeys(CROSS_WINDOW_SYMBOLS, false);
-    Object.defineProperty(target, 'postMessage', { value: send, writable: true, enumerable: false, configurable: true });
-  }
-  const handler = {
-    get(t, k) {
-      if (sameOrigin && (k === 'document' || k === 'contentDocument')) {
-        if (!doc) {
-          doc = I.liteDocument('');
-          // The stand-in document is empty (the frame's realm is not
-          // reachable from here), but its URL tracks the frame navigation.
-          for (const name of ['URL', 'documentURI']) {
-            Object.defineProperty(doc, name, {
-              get() { const info = frameInfoOf(id); return info ? info.url : ''; },
-              configurable: true,
-            });
-          }
-        }
-        return doc;
-      }
-      if (sameOrigin && k === 'eval') return G.eval;
-      if (sameOrigin && typeof k === 'string') {
-        const f = freshOf(frame);
-        if (f && Object.prototype.hasOwnProperty.call(f, k)) return f[k];
-      }
-      if (k === 'postMessage') return send;
-      if (k === 'frameElement') return frame;
-      if (k === 'parent' || k === 'top') return G;
+      if (k === 'parent') return G;
+      if (k === 'top') return G.top;
       if (k === 'window' || k === 'self' || k === 'frames') return p;
       if (k === 'length') return 0;
       if (k === 'closed') return false;
       if (k === 'opener') return null;
       if (k === 'location') return loc;
       if (k === 'focus' || k === 'blur' || k === 'close') return () => {};
-      if (k === 'document' || k === 'eval') throw blocked();
-      if (k === 'toString') return () => '[object Window]';
-      if (sameOrigin && typeof k === 'string' && k in G) return G[k];
       // Anything outside the cross-origin set throws, as in Chrome.
-      if (!sameOrigin && typeof k === 'string' && k !== 'then') throw blocked();
+      if (typeof k === 'string' && k !== 'then') throw blocked();
       return undefined;
     },
     set(t, k, v) {
-      if (k === 'location') { frameGo(id, v); return true; }
+      if (k !== 'location') throw blocked();
+      frameGo(id, v);
       return true;
     },
     has(t, k) {
-      if (sameOrigin) return WINDOW_KEYS.includes(k) || k in G;
-      if (CROSS_WINDOW_KEYS.includes(k)) return true;
+      if (k !== 'then' && CROSS_WINDOW_KEYS.includes(k)) return true;
       throw blocked();
     },
-  };
-  if (!sameOrigin) {
-    handler.getOwnPropertyDescriptor = function (t, k) {
-      if (Reflect.getOwnPropertyDescriptor(t, k)) return Reflect.getOwnPropertyDescriptor(t, k);
+    getOwnPropertyDescriptor(t, k) {
+      const d = Reflect.getOwnPropertyDescriptor(t, k);
+      if (d) return d;
       throw blocked();
-    };
-  }
-  p = new Proxy(target, handler);
+    },
+    getPrototypeOf() { return null; },
+    setPrototypeOf(t, o) { return o === null; },
+    defineProperty: deny,
+    deleteProperty: deny,
+    preventExtensions() { return false; },
+  });
+  if (win) { N.becomeWindow(win, p); p = win; }
   return p;
 }
 // A frame the page has not started yet whose document is not same-origin.
@@ -10301,37 +10106,44 @@ function legacyWindow() {
 function frameWindow(frame) {
   if (!frame.isConnected) return null;
   const id = nid(frame);
-  // A same-origin frame whose realm runs in this runtime: its window
-  // itself (`frameElement.contentWindow === window` there; its
-  // `postMessage` names the calling realm's window as `source`).
+  // A same-origin frame's window is that of its realm (`frameElement
+  // .contentWindow === window` there; its `postMessage` names the calling
+  // realm's window as `source`). One that shows nothing yet starts with an
+  // empty document now.
   let own = N.frameWindow(id);
-  // (A frame not started at insertion, parsed or `innerHTML`, starts now.)
   if (own === undefined && N.startFrame(id)) own = N.frameWindow(id);
-  if (own !== undefined && frameInfoOf(id)?.sameOrigin) return own;
-  // A frame on its own engine that navigates across origins (an OAuth
-  // `authorize` frame redirected back to the page's origin: ASOS' silent
-  // sign-in polls `contentWindow.location.href`) gets the WindowProxy of its
-  // current origin.
-  // (A live same-origin stand-in is kept once the frame's realm starts.)
-  const info = frameInfoOf(id);
-  const key = info ? (info.sameOrigin ? 'same' : (info.match ? 'x:' : 'o:') + info.origin) : null;
-  const slot = memo(frame, 'frameWin', () => ({ key, win: null }));
-  if (slot.win && key !== null && key !== slot.key && (key !== 'same' || slot.key !== null)) slot.win = null;
-  if (!slot.win) {
-    slot.key = key;
-    slot.win = makeFrameWindow(frame, id, info);
-  }
+  if (own !== undefined) return own;
+  const slot = windowSlot(frame), started = frameInfoOf(id) !== null;
+  if (!slot.win) slot.win = started ? isolatedWindow(id) : legacyWindow();
+  else if (started && !slot.started) isolatedWindow(id, slot.win);
+  slot.started = started || slot.started;
   return slot.win;
 }
-function makeFrameWindow(frame, id, info) {
-  if (info) return info.sameOrigin ? sameWindow(frame, id) : isolatedWindow(frame, id);
-  // Not started yet (inserted during this task): `about:blank`/`srcdoc`/
-  // `javascript:` documents are same-origin; the window finds the frame's
-  // realm once it exists.
-  const src = (frame.getAttribute('src') || '').trim();
-  const same = !src || src === 'about:blank' || frame.hasAttribute('srcdoc') || /^javascript:/i.test(src);
-  return same ? sameWindow(frame, id) : legacyWindow();
-}
+// The window of a frame of another origin, as far as script asked for it.
+const windowSlot = frame => memo(frame, 'frameWin', () => ({ win: null, started: false }));
+// The frame's realm in this runtime starts: its window is this one.
+I.frameTaken = id => {
+  const slot = windowSlot(wrap(id)), win = slot.win;
+  slot.win = null;
+  return win;
+};
+// The frame went to another origin and took `win` along.
+I.frameLeft = (id, win) => {
+  I.assign(windowSlot(wrap(id)), { win, started: true });
+  isolatedWindow(id, win);
+};
+// This is the first document of its frame after the empty one, whose global
+// object was `last`: in browsers they have one window, so what script put
+// there is still there (a loader prepares `contentWindow` and sets `src`).
+I.keepWindow = last => {
+  for (const k of [I.LS, Symbol.for('lumen.handlers')]) {
+    if (last[k] && !G[k]) Object.defineProperty(G, k, { value: last[k], configurable: true });
+  }
+  for (const k of Reflect.ownKeys(last)) {
+    if (k in G || (typeof k === 'string' && N.lazyOf(k)) || (Number(k) >= 0 && k !== '')) continue;
+    Object.defineProperty(G, k, Reflect.getOwnPropertyDescriptor(last, k));
+  }
+};
 function parentWindow() {
   if (!N.frameIsFrame()) return G;
   // A parent realm of this runtime: its window itself (`parent ===
@@ -10521,7 +10333,7 @@ function framesObject() {
 I.WC = {
   W, attachShadow, shadowRootOf, assignedSlotOf, assignedNodes, retargeter, trimRelated, sheetOf, styleSheets, adopted, setAdopted, timeline, animate, animationsOf, frameWindow,
 };
-I.assign(I, { ShadowRoot, frameWindowById, parentWindow, framesObject, parentFramesObject, blankFrameMarkup, registerProperty });
+I.assign(I, { ShadowRoot, frameWindowById, parentWindow, framesObject, parentFramesObject, registerProperty });
 for (const [C, tag] of [[ShadowRoot, 'ShadowRoot'], [CustomElementRegistry, 'CustomElementRegistry'], [CSSStyleSheet, 'CSSStyleSheet'], [Animation, 'Animation'], [CSSAnimation, 'CSSAnimation'], [CSSTransition, 'CSSTransition'], [AnimationTimeline, 'AnimationTimeline'], [AnimationEffect, 'AnimationEffect'], [KeyframeEffect, 'KeyframeEffect'], [DocumentTimeline, 'DocumentTimeline'], [CSSRuleList, 'CSSRuleList'], [MediaList, 'MediaList'], [CSSRule, 'CSSRule'], [CSSStyleRule, 'CSSStyleRule'], [CSSGroupingRule, 'CSSGroupingRule'], [CSSConditionRule, 'CSSConditionRule'], [CSSMediaRule, 'CSSMediaRule'], [CSSSupportsRule, 'CSSSupportsRule'], [CSSContainerRule, 'CSSContainerRule'], [CSSScopeRule, 'CSSScopeRule'], [CSSPropertyRule, 'CSSPropertyRule'], [CSSLayerBlockRule, 'CSSLayerBlockRule'], [CSSLayerStatementRule, 'CSSLayerStatementRule'], [CSSImportRule, 'CSSImportRule'], [CSSFontFaceRule, 'CSSFontFaceRule'], [CSSKeyframesRule, 'CSSKeyframesRule'], [CSSKeyframeRule, 'CSSKeyframeRule'], [CSSPageRule, 'CSSPageRule'], [CSSNamespaceRule, 'CSSNamespaceRule'],
   ...[CSSNestedDeclarations, CSSStartingStyleRule, CSSCounterStyleRule, CSSFontPaletteValuesRule, CSSViewTransitionRule, CSSPositionTryRule].map(C => [C, C.name])]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 ({ customElements, CustomElementRegistry, ShadowRoot, StyleSheet, CSSStyleSheet, StyleSheetList, CSSRuleList, CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSPropertyRule, CSSScopeRule, AnimationPlaybackEvent, CSSMediaRule,

@@ -702,6 +702,7 @@ struct JSContext {
     JSValue realm_hook;
     /* Lumen patch: the last match of a RegExp of this realm (`RegExp.$1`) */
     JSValue late_own_hook; /* JS_SetLateOwnHook() */
+    JSValue replaced_members; /* lumen_keep_member() */
     JSValue regexp_subject; /* the string matched, or JS_UNDEFINED */
     JSValue regexp_input; /* `RegExp.input` */
     int regexp_groups[20]; /* start and end of $& and $1 to $9; -1: none */
@@ -1406,6 +1407,7 @@ static const JSOpCode opcode_info[OP_COUNT + (OP_TEMP_END - OP_TEMP_START)] = {
 
 static bool lumen_called_by_platform(JSContext *ctx);
 static int js_keep_during_job(JSContext *ctx, struct JSWeakRefData *wrd);
+static no_inline void lumen_keep_member(JSContext *ctx, JSShapeProperty *prs, JSProperty *pr);
 static int js_is_assignable_global(JSContext *ctx, JSAtom prop);
 static void js_clear_kept_objects(JSRuntime *rt);
 static int JS_InitAtoms(JSRuntime *rt);
@@ -3114,6 +3116,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->realm_id = -1;
     ctx->realm_hook = JS_UNDEFINED;
     ctx->late_own_hook = JS_UNDEFINED;
+    ctx->replaced_members = JS_UNDEFINED;
     ctx->regexp_subject = JS_UNDEFINED;
     ctx->regexp_input = JS_UNDEFINED;
     init_list_head(&ctx->loaded_modules);
@@ -3267,6 +3270,7 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
     JS_MarkValue(rt, ctx->eval_obj, mark_func);
     JS_MarkValue(rt, ctx->realm_hook, mark_func);
     JS_MarkValue(rt, ctx->late_own_hook, mark_func);
+    JS_MarkValue(rt, ctx->replaced_members, mark_func);
 
     JS_MarkValue(rt, ctx->array_proto_values, mark_func);
     for(i = 0; i < JS_NATIVE_ERROR_COUNT; i++) {
@@ -3356,6 +3360,7 @@ void JS_FreeContext(JSContext *ctx)
     JS_FreeValue(ctx, ctx->eval_obj);
     JS_FreeValue(ctx, ctx->realm_hook);
     JS_FreeValue(ctx, ctx->late_own_hook);
+    JS_FreeValue(ctx, ctx->replaced_members);
     JS_FreeValue(ctx, ctx->regexp_subject);
     JS_FreeValue(ctx, ctx->regexp_input);
 
@@ -12736,8 +12741,12 @@ retry:
             /* fast case */
             set_value(ctx, &pr->u.value, val);
             return true;
-        } else if (prs->flags & JS_PROP_LENGTH) {
-            assert(p->class_id == JS_CLASS_ARRAY);
+        } else if ((prs->flags & JS_PROP_LENGTH) && p->class_id != JS_CLASS_ARRAY &&
+                   (prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE)) == JS_PROP_WRITABLE) {
+            lumen_keep_member(ctx, prs, pr);
+            set_value(ctx, &pr->u.value, val);
+            return true;
+        } else if ((prs->flags & JS_PROP_LENGTH) && p->class_id == JS_CLASS_ARRAY) {
             assert(prop == JS_ATOM_length);
             return set_array_length(ctx, p, val, flags);
         } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
@@ -13403,7 +13412,8 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
     prs = find_own_property(&pr, p, prop);
     if (prs) {
         /* the range of the Array length property is always tested before */
-        if ((prs->flags & JS_PROP_LENGTH) && (flags & JS_PROP_HAS_VALUE)) {
+        if ((prs->flags & JS_PROP_LENGTH) && (flags & JS_PROP_HAS_VALUE) &&
+            p->class_id == JS_CLASS_ARRAY) {
             uint32_t array_length;
             if (JS_ToArrayLengthFree(ctx, &array_length,
                                      js_dup(val), false)) {
@@ -13430,6 +13440,7 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
 
         if (flags & (JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE |
                      JS_PROP_HAS_GET | JS_PROP_HAS_SET)) {
+            lumen_keep_member(ctx, prs, pr);
             if (flags & (JS_PROP_HAS_GET | JS_PROP_HAS_SET)) {
                 JSObject *new_getter, *new_setter;
 
@@ -13530,7 +13541,7 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
                         pr->u.value = val1;
                         prs->flags &= ~(JS_PROP_TMASK | JS_PROP_WRITABLE);
                     }
-                } else if (prs->flags & JS_PROP_LENGTH) {
+                } else if ((prs->flags & JS_PROP_LENGTH) && p->class_id == JS_CLASS_ARRAY) {
                     if (flags & JS_PROP_HAS_VALUE) {
                         /* Note: no JS code is executable because
                            'val' is guaranted to be a Uint32 */
@@ -20545,6 +20556,24 @@ static bool lumen_called_by_platform(JSContext *ctx)
     return true;
 }
 
+/* Lumen patch: the realm of the page's function that called the browser
+   (NULL: none did). */
+JS_EXTERN JSContext *JS_GetCallerRealm(JSContext *ctx);
+JSContext *JS_GetCallerRealm(JSContext *ctx)
+{
+    JSStackFrame *sf;
+
+    for(sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame) {
+        if (JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT) {
+            JSObject *p = JS_VALUE_GET_OBJ(sf->cur_func);
+            if (js_class_has_bytecode(p->class_id) &&
+                !p->u.func.function_bytecode->is_platform)
+                return p->u.func.function_bytecode->realm;
+        }
+    }
+    return NULL;
+}
+
 /* Lumen patch: objects whose own properties are defined when needed. Lookups
    that miss reach a link further up the prototype chain; reflection on the
    object itself asks its realm's hook `(object, name, undefined for all or
@@ -20561,6 +20590,51 @@ void JS_MarkLateOwn(JSValueConst obj, bool late)
 {
     if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)
         JS_VALUE_GET_OBJ(obj)->has_late_own = late;
+}
+
+/* Lumen patch: `a` and `b` change places: each becomes what the other was
+   (class, prototype, properties) but keeps its identity, for whoever holds
+   it. So a frame's window stays the same object when the frame navigates:
+   what is behind it moves on, as behind a WindowProxy. A context whose
+   global object was one of them has the other now. */
+JS_EXTERN void JS_SwapObjects(JSContext *ctx, JSValueConst a, JSValueConst b);
+void JS_SwapObjects(JSContext *ctx, JSValueConst a, JSValueConst b)
+{
+    JSObject *p, *q, t;
+    JSProperty *pr;
+    JSShapeProperty *prs;
+    JSContext *c;
+    struct list_head *el;
+
+    if (JS_VALUE_GET_TAG(a) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(b) != JS_TAG_OBJECT)
+        return;
+    p = JS_VALUE_GET_OBJ(a);
+    q = JS_VALUE_GET_OBJ(b);
+    if (p == q)
+        return;
+    t = *p;
+    *p = *q;
+    *q = t;
+    /* what belongs to the identity: the collector's link, weak references
+       and whether the object is somebody's prototype */
+    q->header = p->header;
+    p->header = t.header;
+    q->first_weak_ref = p->first_weak_ref;
+    p->first_weak_ref = t.first_weak_ref;
+    p->is_prototype = q->is_prototype = p->is_prototype | q->is_prototype;
+    list_for_each(el, &ctx->rt->context_list) {
+        c = list_entry(el, JSContext, link);
+        if (JS_VALUE_GET_TAG(c->global_obj) != JS_TAG_OBJECT)
+            continue;
+        if (JS_VALUE_GET_OBJ(c->global_obj) == p) {
+            set_value(c, &c->global_obj, js_dup(b));
+        } else if (JS_VALUE_GET_OBJ(c->global_obj) == q) {
+            set_value(c, &c->global_obj, js_dup(a));
+            prs = find_own_property(&pr, p, JS_ATOM_globalThis);
+            if (prs && !(prs->flags & JS_PROP_TMASK))
+                set_value(c, &pr->u.value, js_dup(a));
+        }
+    }
 }
 
 /* Lumen patch: the bytes the heap holds, without JS_ComputeMemoryUsage()'s
@@ -20866,6 +20940,9 @@ int JS_FixInterface(JSContext *ctx, JSValueConst obj, bool is_ctor, bool lock,
             if (lumen_adopt_member(ctx, &f, p))
                 return -1;
             p->prop[i].u.value = JS_MKPTR(JS_TAG_OBJECT, f);
+            /* (Writes take the slow path: lumen_keep_member().) */
+            if (f->is_member)
+                flags |= JS_PROP_LENGTH;
         }
         if (JS_AtomGetKind(ctx, atom) != JS_ATOM_KIND_STRING) {
             flags &= ~JS_PROP_ENUMERABLE;
@@ -21085,9 +21162,108 @@ static force_inline bool lumen_implements(JSObject *p, JSObject *home)
     }
 }
 
+/* Lumen patch: script replaces what `pr` holds. A member of an interface is
+   remembered: a page that wrapped its own takes another realm's to get at the
+   original (lumen_borrowed_twin()). */
+static no_inline void lumen_keep_member(JSContext *ctx, JSShapeProperty *prs, JSProperty *pr)
+{
+    JSObject *old[2] = { NULL, NULL };
+    int i;
+
+    if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
+        old[0] = pr->u.getset.getter;
+        old[1] = pr->u.getset.setter;
+    } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL &&
+               JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT) {
+        old[0] = JS_VALUE_GET_OBJ(pr->u.value);
+    }
+    for (i = 0; i < 2; i++) {
+        JSContext *realm;
+        JSObject *list;
+        if (!old[i] || !old[i]->is_member || !js_class_has_bytecode(old[i]->class_id))
+            continue;
+        realm = old[i]->u.func.function_bytecode->realm;
+        if (JS_IsUndefined(realm->replaced_members)) {
+            JSValue array = JS_NewArray(realm);
+            if (JS_IsException(array)) {
+                JS_FreeValue(ctx, JS_GetException(realm));
+                return;
+            }
+            realm->replaced_members = array;
+        }
+        list = JS_VALUE_GET_OBJ(realm->replaced_members);
+        if (JS_DefinePropertyValueUint32(realm, realm->replaced_members, list->u.array.count,
+                                         js_dup(JS_MKPTR(JS_TAG_OBJECT, old[i])),
+                                         JS_PROP_C_W_E) < 0)
+            JS_FreeValue(ctx, JS_GetException(realm));
+    }
+}
+
+/* Lumen patch: `f` is a member of an interface that `home`, another realm's,
+   implements, too: that realm's own (owned, or NULL). `object` has the
+   members of a window. */
+static no_inline JSObject *lumen_member_twin(JSContext *ctx, JSObject *f, JSObject *home,
+                                             JSObject *object)
+{
+    JSObject *places[2] = { home, object }, *found = NULL;
+    JSString *name = lumen_own_string(f, JS_ATOM_name), *own;
+    const char *text;
+    int kind = 0, i;
+    uint32_t n;
+    JSAtom key;
+    struct list_head *el;
+
+    if (!name || !(text = JS_ToCString(ctx, JS_MKPTR(JS_TAG_STRING, name))))
+        return NULL;
+    if (!strncmp(text, "get ", 4))
+        kind = 1;
+    else if (!strncmp(text, "set ", 4))
+        kind = 2;
+    key = JS_NewAtom(ctx, kind ? text + 4 : text);
+    JS_FreeCString(ctx, text);
+    if (key == JS_ATOM_NULL)
+        return NULL;
+    for (i = 0; i < 2 && !found; i++) {
+        JSProperty *pr;
+        JSShapeProperty *prs = places[i]->is_exotic ? NULL : find_own_property(&pr, places[i], key);
+        if (!prs)
+            continue;
+        if (kind && (prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET)
+            found = kind == 1 ? pr->u.getset.getter : pr->u.getset.setter;
+        else if (!kind && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL &&
+                 JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT)
+            found = JS_VALUE_GET_OBJ(pr->u.value);
+        if (found && !(js_class_has_bytecode(found->class_id) &&
+                       found->u.func.function_bytecode->is_platform))
+            found = NULL;
+    }
+    JS_FreeAtom(ctx, key);
+    if (!found) {
+        list_for_each(el, &ctx->rt->context_list) {
+            JSContext *c = list_entry(el, JSContext, link);
+            JSObject *list;
+            if (JS_IsUndefined(c->replaced_members))
+                continue;
+            list = JS_VALUE_GET_OBJ(c->replaced_members);
+            for (n = 0; n < list->u.array.count && !found; n++) {
+                JSObject *old = JS_VALUE_GET_OBJ(list->u.array.u.values[n]);
+                if (old->u.func.home_object == home &&
+                    (own = lumen_own_string(old, JS_ATOM_name)) && !js_string_compare(own, name))
+                    found = old;
+            }
+        }
+    }
+    if (!found || found == f)
+        return NULL;
+    js_dup(JS_MKPTR(JS_TAG_OBJECT, found));
+    return found;
+}
+
 /* Lumen patch: the same for an object of another realm or one that stands for
-   another object: 1 yes, 0 no, -1 exception. */
-static no_inline int lumen_implements_slow(JSContext *ctx, JSValueConst this_obj, JSObject *home)
+   another object: 1 yes, 0 no, -1 exception. `*pfound`: the prototype of the
+   other realm that says so. */
+static no_inline int lumen_implements_slow(JSContext *ctx, JSValueConst this_obj, JSObject *home,
+                                           JSObject **pfound)
 {
     JSString *tag = lumen_own_string(home, JS_ATOM_Symbol_toStringTag);
     JSValue v = js_dup(this_obj);
@@ -21108,6 +21284,7 @@ static no_inline int lumen_implements_slow(JSContext *ctx, JSValueConst this_obj
             own = p->is_exotic ? NULL : lumen_own_string(p, JS_ATOM_Symbol_toStringTag);
             if (tag && own && find_own_property1(p, JS_ATOM_constructor) &&
                 !js_string_compare(tag, own)) {
+                *pfound = p;
                 ret = 1;
                 break;
             }
@@ -21127,11 +21304,12 @@ static no_inline int lumen_implements_slow(JSContext *ctx, JSValueConst this_obj
    constructor runs, with Blink's messages. The browser's own calls are not
    checked. Returns 1 with the result in `*pret` when the call ends here. */
 static no_inline int lumen_refuse_call(JSContext *ctx, JSObject *f, JSValueConst this_obj,
-                                       int argc, int needed, bool construct, bool receiver,
-                                       JSValue *pret)
+                                       int argc, JSValueConst *argv, int needed,
+                                       bool construct, bool receiver, JSValue *pret)
 {
     JSContext *realm = f->u.func.function_bytecode->realm;
     JSObject *home = f->u.func.home_object;
+    JSObject *other = NULL;
     JSString *name = lumen_own_string(f, JS_ATOM_name), *of;
     bool promise = f->returns_promise || f->class_id == JS_CLASS_ASYNC_FUNCTION;
     JSValue err;
@@ -21155,13 +21333,23 @@ static no_inline int lumen_refuse_call(JSContext *ctx, JSObject *f, JSValueConst
     }
     if (receiver) {
         ok = JS_VALUE_GET_TAG(this_obj) != JS_TAG_OBJECT ? 0 :
-            lumen_implements_slow(ctx, this_obj, home);
+            lumen_implements_slow(ctx, this_obj, home, &other);
         if (ok < 0) {
             *pret = JS_EXCEPTION;
             return 1;
         }
-        if (ok && argc >= needed)
-            return 0;
+        if (ok && argc >= needed) {
+            /* Borrowed from another realm: it works on that realm's
+               document, the object's own does what is asked. (An adopted
+               node's is not its prototype's: lumen_adopted_twin().) */
+            JSObject *twin = other && !JS_VALUE_GET_OBJ(this_obj)->is_adopted ? lumen_member_twin(ctx, f, other, JS_VALUE_GET_OBJ(this_obj)) : NULL;
+            if (!twin)
+                return 0;
+            *pret = JS_CallInternal(ctx, JS_MKPTR(JS_TAG_OBJECT, twin), this_obj, JS_UNDEFINED,
+                                    argc, argv, 0);
+            JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, twin));
+            return 1;
+        }
         receiver = !ok;
     }
     of = lumen_own_string(home, home->is_constructor ? JS_ATOM_name : JS_ATOM_Symbol_toStringTag);
@@ -21192,7 +21380,8 @@ static no_inline int lumen_refuse_call(JSContext *ctx, JSObject *f, JSValueConst
 }
 
 static force_inline int lumen_check_member(JSContext *ctx, JSObject *f, JSValueConst this_obj,
-                                           int argc, int flags, JSValue *pret)
+                                           int argc, JSValueConst *argv, int flags,
+                                           JSValue *pret)
 {
     JSObject *home = f->u.func.home_object;
     bool construct = (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0, receiver = false;
@@ -21220,7 +21409,7 @@ static force_inline int lumen_check_member(JSContext *ctx, JSObject *f, JSValueC
         if (likely(!receiver && argc >= needed))
             return 0;
     }
-    return lumen_refuse_call(ctx, f, this_obj, argc, needed, construct, receiver, pret);
+    return lumen_refuse_call(ctx, f, this_obj, argc, argv, needed, construct, receiver, pret);
 }
 
 static no_inline int lumen_ask_late_own(JSContext *ctx, JSObject *p, JSAtom prop,
@@ -21470,7 +21659,7 @@ static JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst f
         }
     }
     p = JS_VALUE_GET_OBJ(func_obj);
-    if (p->is_member && lumen_check_member(caller_ctx, p, this_obj, argc, flags, &ret_val))
+    if (p->is_member && lumen_check_member(caller_ctx, p, this_obj, argc, argv, flags, &ret_val))
         return ret_val;
     if (unlikely(p->class_id != JS_CLASS_BYTECODE_FUNCTION)) {
         JSClassCall *call_func;

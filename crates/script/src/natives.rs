@@ -27,7 +27,8 @@ use lumen_common::{Error, Url};
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Opt;
 use rquickjs::{
-    Array, ArrayBuffer, Ctx, Exception, Function, IntoJs, Object, Result, TypedArray, Value,
+    Array, ArrayBuffer, Ctx, Exception, Function, IntoJs, Object, Persistent, Result, TypedArray,
+    Value,
 };
 
 use crate::hub::Parcel;
@@ -815,31 +816,21 @@ fn can_rewrite_url(document: &Url, target: &Url) -> bool {
     matches!(target.scheme(), "http" | "https") || target.path() == document.path()
 }
 
-/// The global object of a new, bare realm in this context's runtime: an
-/// iframe's own built-ins (`Function`, `Object`, `JSON`, …) before its
-/// document's realm exists. Bot checks compare them with the page's (a
-/// fresh frame's `Function.prototype.toString` is not the page's).
-#[allow(unsafe_code)]
-fn fresh_realm<'js>(ctx: &Ctx<'js>, gate: &Rc<crate::csp::Gate>) -> Value<'js> {
-    // SAFETY: `raw` is the live context `ctx` borrows (inside
-    // `Context::with`, the runtime lock is held, so no other thread touches
-    // the runtime). `JS_NewContext` creates a realm in the same runtime;
-    // `JS_GetGlobalObject` returns an owned reference, which `from_raw`
-    // takes over (values are runtime-wide, so it lives in `ctx` like any
-    // other object). Dropping our context reference leaves the realm alive
-    // as long as its objects (its functions keep their realm referenced),
-    // and the garbage collector frees it with them.
-    unsafe {
-        let raw = ctx.as_raw().as_ptr();
-        let fresh = rquickjs::qjs::JS_NewContext(rquickjs::qjs::JS_GetRuntime(raw));
-        if fresh.is_null() {
-            return Value::new_undefined(ctx.clone());
-        }
-        gate.cover(std::ptr::NonNull::new_unchecked(fresh));
-        let global = rquickjs::qjs::JS_GetGlobalObject(fresh);
-        rquickjs::qjs::JS_FreeContext(fresh);
-        Value::from_raw(ctx.clone(), global)
+/// The window of the document `doc` of this runtime: its parent has it, or,
+/// as the outermost one, each document in it.
+fn window_of(sh: &Shared, doc: u32) -> Option<Persistent<Object<'static>>> {
+    let realm = sh.realms.shared_of_doc(doc)?;
+    if let Some(parent) = realm.parent_doc.get() {
+        let parent = sh.realms.shared_of_doc(parent)?;
+        let frame = *parent.frame_docs.borrow().get(&doc)?;
+        return parent.frames.borrow().get(&frame).cloned();
     }
+    let (mut parent, mut window) = (sh.parent_doc.get(), sh.parent_window.borrow().clone());
+    while parent.is_some_and(|p| p != doc) {
+        let above = sh.realms.shared_of_doc(parent?)?;
+        (parent, window) = (above.parent_doc.get(), above.parent_window.borrow().clone());
+    }
+    window
 }
 
 /// The HTML `<script>` and `<iframe>` elements of the inserted subtrees
@@ -2635,6 +2626,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         vec![size.width as f64, size.height as f64]
     });
     def!("viewport", |sh| {
+        sh.host.borrow_mut().settle_viewport();
         let v = sh.host.borrow().viewport();
         vec![
             v.size.width as f64,
@@ -3413,6 +3405,24 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     def!("docOpenable", |sh| sh.script_parser.borrow().is_none()
         && sh.ready_state.get() != ReadyState::Loading);
     def!("docOpen", |sh| {
+        // (No longer the empty document its frame began with.)
+        if let Some(parent) = sh.parent_doc.get().and_then(|p| sh.realms.shared_of_doc(p)) {
+            let frame = parent.frame_docs.borrow().get(&sh.doc_id).copied();
+            if let Some(frame) = frame {
+                parent.initial_frames.borrow_mut().remove(&frame);
+            }
+        }
+        // `document.open()` by script of another document: the address is
+        // that of the document whose script runs.
+        let entry = sh.realms.entry().filter(|&e| e != sh.doc_id);
+        if let Some(caller) = entry.and_then(|e| sh.realms.shared_of_doc(e)) {
+            let mut url = caller.client().url;
+            url.set_fragment(None);
+            sh.with_doc_mut(|d| {
+                d.url = url;
+                d.fallback_base = None;
+            });
+        }
         clear_children(&sh, NodeId::ROOT);
         *sh.script_parser.borrow_mut() = Some(crate::docwrite::ScriptParser::default());
         sh.ready_state.set(ReadyState::Loading);
@@ -5006,8 +5016,12 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
         let _ = &sh;
         is_proxy(&value)
     });
-    def!("freshRealm", |sh, ctx: Ctx<'js>| -> Value<'js> {
-        fresh_realm(&ctx, &sh.gate)
+    // `window` stands for what `next` stood for from now on.
+    def!("becomeWindow", |_sh,
+                          ctx: Ctx<'js>,
+                          window: Value<'js>,
+                          next: Value<'js>| {
+        crate::realm::swap(&ctx, &window, &next)
     });
     def!("frameParent", |sh, ctx: Ctx<'js>| -> Result<Value<'js>> {
         if let Some(window) = sh.parent_window.borrow().as_ref()
@@ -5018,19 +5032,21 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
         Ok(Value::new_undefined(ctx))
     });
     def!("frameIsFrame", |sh| sh.is_frame.get());
-    // The realm whose script called into this one (`postMessage` source):
-    // -1 = the parent, an `<iframe>` id = that child frame, -2 = this realm.
-    def!("entrySource", |sh| -> f64 {
-        let Some(entry) = sh.realms.entry().filter(|&e| e != sh.doc_id) else {
-            return -2.0;
-        };
-        if sh.parent_doc.get() == Some(entry) {
-            return -1.0;
+    // The window whose script called into this realm (`postMessage`'s
+    // source), wherever it is among the documents of this runtime;
+    // `undefined`: this one.
+    def!("entryWindow", |sh, ctx: Ctx<'js>| -> Result<Value<'js>> {
+        let caller = crate::realm::caller(&ctx)
+            .and_then(|c| sh.realms.shared_for(c))
+            .map(|s| s.doc_id)
+            .or_else(|| sh.realms.entry());
+        match caller
+            .filter(|&c| c != sh.doc_id)
+            .and_then(|c| window_of(&sh, c))
+        {
+            Some(window) => Ok(window.restore(&ctx)?.into_value()),
+            None => Ok(Value::new_undefined(ctx)),
         }
-        sh.frame_docs
-            .borrow()
-            .get(&entry)
-            .map_or(-2.0, |e| e.index() as f64)
     });
     // `window.frameElement` of a same-runtime frame: the parent realm's
     // wrapper of its `<iframe>` (its prototypes, methods on the parent's
@@ -5049,17 +5065,19 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
                         ctx: Ctx<'js>,
                         name: String|
      -> Result<Value<'js>> {
+        // (The frame shows another document, or its element was inserted
+        // again and has another frame.)
+        let of_parent = sh.parent_doc.get().and_then(|p| sh.realms.shared_of_doc(p));
+        if name == "frameKept"
+            && (sh.gone.get()
+                || of_parent.is_some_and(|p| !p.frame_docs.borrow().contains_key(&sh.doc_id)))
+        {
+            return Ok(Value::new_bool(ctx, false));
+        }
         let link = sh.frame_element.borrow().clone();
         let Some((id, parent)) = link else {
             return Ok(Value::new_undefined(ctx));
         };
-        // (Its element was inserted again and has another frame.)
-        let of_parent = sh.parent_doc.get().and_then(|p| sh.realms.shared_of_doc(p));
-        if name == "frameKept"
-            && of_parent.is_some_and(|p| !p.frame_docs.borrow().contains_key(&sh.doc_id))
-        {
-            return Ok(Value::new_bool(ctx, false));
-        }
         let ask: Function = parent.restore(&ctx)?.get(name)?;
         ask.call((id.index() as u32,))
     });

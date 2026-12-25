@@ -1,0 +1,13 @@
+is loading true,open
+is own [object HTMLDocument],[object HTMLDocument],open,https://a.test/doc,true
+is sandbox header null,SecurityError,SecurityError,SecurityError,true
+is redirected away null,SecurityError,SecurityError,SecurityError,true
+is redirected home [object HTMLDocument],[object HTMLDocument],open,https://a.test/doc,true
+is sandbox null,SecurityError,SecurityError,SecurityError,true
+is data null,SecurityError,SecurityError,SecurityError,true
+is strict [object HTMLDocument],[object HTMLDocument],undefined,https://a.test/strict,true,undefined,EvalError,2,undefined
+is left true,null,SecurityError,SecurityError,SecurityError,true,SecurityError,objectopen,SecurityError,docvar secret = 'open';,null,https://a.test/doc,SecurityError,SecurityError,0,SecurityError,SecurityError,SecurityError
+is back true,[object HTMLDocument],[object HTMLDocument],open,https://a.test/doc?back,true,undefined,false,objectopen,open,https://a.test/doc
+is nested https://a.test SecurityError,true,null | https://bank.test SecurityError,SecurityError,null,SecurityError
+is domain null,SecurityError,SecurityError,SecurityError,true,SecurityError
+is removed ,true,null,open

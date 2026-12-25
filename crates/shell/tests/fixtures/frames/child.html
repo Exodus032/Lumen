@@ -1,0 +1,5 @@
+<!doctype html><title>child</title><style>p{color:rgb(1,2,3);width:50px;height:20px;margin:0}</style><body><p id=para name=pn>text</p><form name=frm></form><iframe name=deep srcdoc="<b id=x>deep</b>"></iframe><script>
+var own='child'; let lex=5; class K{}; function hit(){return own+para.id}
+window.saw={parent:parent.top===top,fe:frameElement.id,name:window.name,ref:document.referrer,pv:parent.pageVar,pn:parent.document.title,named:parent.frames[window.name]===window,sib:typeof parent.frames.sib,len:parent.length,cookie:document.cookie};
+parent.order.push('child script '+document.readyState);addEventListener('load',()=>parent.order.push('child load'));addEventListener('DOMContentLoaded',()=>parent.order.push('child dcl'));
+</script>

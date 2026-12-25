@@ -351,6 +351,28 @@ object gets a new one with the same handler. Marking an ordinary object fixes
 its prototype, as Web IDL asks for the window's chain. Pinned by
 `crates/script/tests/interfaces.rs` (`prototype_chains_are_those_of_web_idl`).
 
+## Members borrowed from another realm
+
+A member called on an object of another realm that implements the interface
+(`frame.History.prototype.replaceState.call(history)`) is replaced by that
+realm's own (`lumen_member_twin()`): the browser's functions work on their
+realm's document. If script replaced that one, the original is found among
+those `lumen_keep_member()` remembers; so that this costs nothing elsewhere,
+methods of interfaces carry `JS_PROP_LENGTH`, which sends writes the slow way.
+Pinned by `crates/shell/tests/realms.rs`
+(`borrowed_members_work_for_the_document_of_their_object`).
+
+## Windows that outlive their documents
+
+`JS_SwapObjects()` exchanges the contents of two objects, which keep their
+identity. The global object of a frame's next document becomes what stood for
+the frame before (the last document's global, or the proxy of a cross-origin
+window), so `iframe.contentWindow` is one object for as long as the frame is
+there and whoever kept it reaches what is there now, as through a
+`WindowProxy`. The last document's functions have its old contents as their
+global. It runs before any script of the new realm. Pinned by
+`crates/shell/tests/site_isolation.rs` (`same_origin_frames_…`).
+
 ## Symbols of the browser
 
 `Symbol()` called by a `lumen:` file, and `Symbol.for('lumen.…')`, which its

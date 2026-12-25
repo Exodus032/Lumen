@@ -165,6 +165,8 @@ pub(crate) struct DocParts {
     pub services: EngineServices,
     pub out: Outbox,
     pub cmds: Rc<Commands>,
+    pub dialogs: crate::frames::Dialogs,
+    pub within: Option<crate::frames::Within>,
     pub fetch: FetchCx,
     pub marks: Arc<Mutex<FragmentMarks>>,
     pub encoding: &'static Encoding,
@@ -439,6 +441,9 @@ pub(crate) struct DocState {
     pub(crate) services: EngineServices,
     pub out: Outbox,
     pub(crate) cmds: Rc<Commands>,
+    pub(crate) dialogs: crate::frames::Dialogs,
+    /// The place of a frame on its parent's thread.
+    pub(crate) within: Option<crate::frames::Within>,
     /// Set by the engine when the script context is created: worker/fetch
     /// helper threads call it to wake the tab thread.
     pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -673,6 +678,8 @@ impl DocState {
             services: parts.services,
             out: parts.out,
             cmds: parts.cmds,
+            dialogs: parts.dialogs,
+            within: parts.within,
             waker: None,
             child_realms: None,
             frame_starter: None,
@@ -764,8 +771,40 @@ impl DocState {
         self.restyle(Some(Asked::Node(node)));
     }
 
+    /// The viewport has the size the frame's box has in the parent document,
+    /// laid out anew if that changed: script sees at once what its engine
+    /// will be told (`EngineCommand::Resize`).
+    fn fit_frame(&mut self) {
+        let Some(parent) = self.within.as_ref().and_then(|w| w.document.upgrade()) else {
+            return;
+        };
+        let element = self.within.as_ref().expect("checked").element;
+        let size = {
+            // (Its own script asks through this one: it is being laid out.)
+            let Ok(mut parent) = parent.try_borrow_mut() else {
+                return;
+            };
+            parent.update_style_query();
+            parent.flush_layout();
+            crate::frames::frame_box(&parent, element).map(|rect| rect.size())
+        };
+        let Some(size) = size.filter(|&size| size != self.viewport.size) else {
+            return;
+        };
+        self.viewport.size = size;
+        self.set_media(MediaContext {
+            viewport: size,
+            ..self.media.clone()
+        });
+        std::sync::Arc::make_mut(&mut self.layout.scroll).viewport = size;
+        self.geometry_changed();
+    }
+
     /// `asked`: for a question from script instead of a frame.
     fn restyle(&mut self, asked: Option<Asked>) {
+        if asked.is_some() {
+            self.fit_frame();
+        }
         let started = std::time::Instant::now();
         let full = self.restyle_all || self.pending.overflowed || self.sheets_dirty;
         let why = (*crate::engine::TRACE_ENGINE).then(|| {
@@ -3978,6 +4017,10 @@ impl ScriptHost for DocState {
         self.viewport
     }
 
+    fn settle_viewport(&mut self) {
+        self.fit_frame();
+    }
+
     fn emit(&mut self, event: EngineEvent) {
         match &event {
             // A `javascript:` URL runs in the document that asked, never in
@@ -4087,11 +4130,12 @@ impl ScriptHost for DocState {
     }
 
     fn dialog(&mut self, request: DialogRequest) -> DialogReply {
-        if self.cmds.cancel_pending() {
+        let (out, cmds) = &self.dialogs;
+        if cmds.cancel_pending() {
             return DialogReply::default();
         }
-        self.out.emit(EngineEvent::Dialog(request));
-        self.cmds.wait_dialog_reply()
+        out.emit(EngineEvent::Dialog(request));
+        cmds.wait_dialog_reply()
     }
 
     fn print(&mut self, step: lumen_common::script::PrintStep) -> bool {

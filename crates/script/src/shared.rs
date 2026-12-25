@@ -777,6 +777,11 @@ pub(crate) struct Shared {
     pub frames: RefCell<HashMap<NodeId, Persistent<Object<'static>>>>,
     /// Same-runtime child realms' document ids → their `<iframe>` element.
     pub frame_docs: RefCell<HashMap<u32, NodeId>>,
+    /// The child realms that still show the empty document their frame began
+    /// with: the next document of this origin keeps their window.
+    pub initial_frames: RefCell<HashSet<NodeId>>,
+    /// The document is no longer shown.
+    pub gone: Cell<bool>,
     /// The parent realm's document id (same-runtime frames).
     pub parent_doc: Cell<Option<u32>>,
     /// This realm's parent window (a frame's `window.parent`).
@@ -1008,6 +1013,8 @@ impl Shared {
             sticky_activation: Cell::new(false),
             frames: RefCell::new(HashMap::new()),
             frame_docs: RefCell::new(HashMap::new()),
+            initial_frames: RefCell::default(),
+            gone: Cell::new(false),
             parent_doc: Cell::new(None),
             parent_window: RefCell::new(None),
             frame_element: RefCell::new(None),

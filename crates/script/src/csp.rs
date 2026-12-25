@@ -150,18 +150,6 @@ impl Gate {
         self.hooked.set(Some(strings));
     }
 
-    /// The bare realm `fresh` this realm hands to script obeys the same
-    /// policies.
-    pub fn cover(self: &Rc<Self>, fresh: NonNull<qjs::JSContext>) {
-        // (Also without a policy: one may come while the realm lives, and
-        // nothing tells when the garbage collector frees it.)
-        GATES.with_borrow_mut(|g| {
-            g.retain(|_, gate| gate.strong_count() > 0);
-            g.insert(fresh.as_ptr() as usize, Rc::downgrade(self));
-        });
-        hook::install(fresh, true);
-    }
-
     /// Where the running script called the platform: file, line and column of
     /// its innermost frame.
     pub fn caller(&self, ctx: &Ctx<'_>) -> (String, u32, u32) {

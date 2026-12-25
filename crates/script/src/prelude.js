@@ -1356,7 +1356,7 @@ delete G[Symbol.toStringTag]; // (The interface has it.)
 for (const [C, tag] of [[EventTarget, 'EventTarget'], [Event, 'Event'], [Node, 'Node'], [CharacterData, 'CharacterData'], [Text, 'Text'], [Comment, 'Comment'], [DocumentType, 'DocumentType'], [DocumentFragment, 'DocumentFragment'], [Element, 'Element'], [HTMLElement, 'HTMLElement'], [SVGElement, 'SVGElement'], [MathMLElement, 'MathMLElement'], [Document, 'Document'], [HTMLDocument, 'HTMLDocument'], [Window, 'Window'], [NodeList, 'NodeList'], [HTMLCollection, 'HTMLCollection']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 const document = adopt(0, Object.create(HTMLDocument.prototype), true);
 // `document.location` is the document's own ([LegacyUnforgeable]).
-getters(document, { location: [function () { return G.location; }, function (v) { G.location = v; }] });
+getters(document, { location: [function () { return frameGone() ? null : G.location; }, function (v) { if (!frameGone()) G.location = v; }] });
 Object.defineProperty(document, 'location', { configurable: false });
 
 // Document named properties (HTML §3.1.6): `document.someFormName`
