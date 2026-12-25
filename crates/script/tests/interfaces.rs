@@ -1134,3 +1134,19 @@ fn a_full_resource_timing_buffer_fires_an_event() {
         "1,0.png,1.png,2.png"
     );
 }
+
+/// The engine refuses calls with fewer arguments than a function requires:
+/// these are enough of them.
+#[test]
+fn calls_with_the_required_arguments_pass() {
+    let mut f = fixture();
+    f.run(
+        "const calls = [() => matchMedia('all').addEventListener('change', () => {}), () => matchMedia('all').removeEventListener('change', () => {}), () => matchMedia('all').addListener(() => {}),
+           () => screen.addEventListener('change', () => {}), () => visualViewport.addEventListener('resize', () => {}), () => new XMLHttpRequest().addEventListener('load', () => {}),
+           () => CSS.supports('display: grid'), () => console.table(), () => document.createTreeWalker(document), () => document.importNode(document.body), () => new URLSearchParams('a=1').has('a'),
+           () => document.body.scrollIntoView(), () => scrollTo(0, 0), () => scrollBy(), () => history.go(), () => performance.measure('q'), () => getSelection().collapse(null), () => new Event('x').initEvent('y'),
+           () => clearTimeout(), () => getComputedStyle(document.body), () => new Option(), () => document.createElement('div').animate([], 1).addEventListener('finish', () => {})];
+         const refused = calls.map(c => { try { c(); return ''; } catch (e) { return c + ': ' + e.message; } }).filter(Boolean).join('\n');",
+    );
+    assert_eq!(f.eval("refused"), "");
+}

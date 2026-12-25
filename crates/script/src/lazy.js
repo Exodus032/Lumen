@@ -6418,7 +6418,7 @@ getters(MediaQueryList.prototype, {
   onchange: [function () { return getHandler(this, 'change'); }, function (v) { mediaLists.add(this); setHandler(this, 'change', v); }],
 });
 defineProps(MediaQueryList.prototype, {
-  addEventListener(type, cb, opts) { mediaLists.add(this); EventTarget.prototype.addEventListener.call(this, type, cb, opts); },
+  addEventListener(type, cb, ...opts) { mediaLists.add(this); EventTarget.prototype.addEventListener.call(this, type, cb, ...opts); },
   addListener(cb) { this.addEventListener('change', cb); },
   removeListener(cb) { this.removeEventListener('change', cb); },
 });
