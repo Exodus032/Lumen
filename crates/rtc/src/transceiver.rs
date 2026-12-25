@@ -169,6 +169,11 @@ fn extensions(kind: MediaKind) -> Vec<(u8, String)> {
         .collect()
 }
 
+/// The names of layers in packets, which only simulcast needs.
+fn layer_extensions() -> [(u8, String); 2] {
+    [(10, rtp::RID.to_owned()), (11, rtp::REPAIRED_RID.to_owned())]
+}
+
 fn info(c: &Codec, kind: MediaKind) -> CodecInfo {
     CodecInfo {
         mime: format!("{}/{}", kind.as_str(), c.name),
@@ -329,6 +334,10 @@ pub(crate) fn kind_of(m: &Media) -> Option<MediaKind> {
     MediaKind::parse(&m.kind)
 }
 
+fn random_ssrc() -> u32 {
+    u32::from_be_bytes(random_array()).max(1)
+}
+
 fn uuid() -> String {
     let h = u128::from_be_bytes(random_array());
     format!(
@@ -348,6 +357,8 @@ struct Negotiated {
     extensions: Vec<(u8, String)>,
     remote_ssrcs: Vec<u32>,
     remote_fid: Vec<(u32, u32)>,
+    /// Layers the peer takes.
+    layers: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -368,10 +379,11 @@ pub(crate) struct Transceiver {
     pub sender_track: Option<Arc<Track>>,
     pub sender_id: String,
     pub streams: Vec<String>,
-    pub encoding: Encoding,
+    /// At least one; several are layers of the same picture.
+    pub encodings: Vec<Encoding>,
     preferences: Vec<u8>,
-    ssrc: u32,
-    rtx: u32,
+    /// SSRCs of each encoding and of its repetitions.
+    ssrcs: Vec<(u32, u32)>,
     source: Arc<TrackSource>,
     pub track: Arc<Track>,
     pub track_id: String,
@@ -409,10 +421,15 @@ impl Transceiver {
             sender_track,
             sender_id,
             streams: init.streams,
-            encoding: init.encoding,
+            ssrcs: (0..init.encodings.len().max(1))
+                .map(|_| (random_ssrc(), random_ssrc()))
+                .collect(),
+            encodings: if init.encodings.is_empty() {
+                vec![Encoding::default()]
+            } else {
+                init.encodings
+            },
             preferences: Vec::new(),
-            ssrc: u32::from_be_bytes(random_array()).max(1),
-            rtx: u32::from_be_bytes(random_array()).max(1),
             track: Track::new(&source),
             source,
             track_id: uuid(),
@@ -491,20 +508,31 @@ impl Transceiver {
             .collect()
     }
 
+    /// Several layers of the picture are sent.
+    fn layered(&self) -> bool {
+        self.encodings.len() > 1
+    }
+
     fn fill(&self, m: &mut Media, cname: &str) {
         m.kind = self.kind.as_str().to_owned();
         m.formats = m.codecs.iter().map(|c| c.payload.to_string()).collect();
         m.rtcp_mux = true;
         if m.direction.sends() {
             m.msids = self.msids();
+            if self.layered() {
+                // (Layers go by their names, not by numbers.)
+                m.rids = self.encodings.iter().map(|e| e.rid.clone()).collect();
+                return;
+            }
             let ssrc = |id| Ssrc {
                 id,
                 cname: cname.to_owned(),
             };
-            m.ssrcs = vec![ssrc(self.ssrc)];
+            let (own, repair) = self.ssrcs[0];
+            m.ssrcs = vec![ssrc(own)];
             if m.codecs.iter().any(|c| c.is("rtx")) {
-                m.fid = vec![(self.ssrc, self.rtx)];
-                m.ssrcs.push(ssrc(self.rtx));
+                m.fid = vec![(own, repair)];
+                m.ssrcs.push(ssrc(repair));
             }
         }
     }
@@ -548,7 +576,11 @@ impl Transceiver {
             m.codecs.push(c);
         }
         m.extensions = if self.negotiated.extensions.is_empty() {
-            extensions(self.kind)
+            let mut all = extensions(self.kind);
+            if self.layered() {
+                all.extend(layer_extensions());
+            }
+            all
         } else {
             self.negotiated.extensions.clone()
         };
@@ -559,7 +591,7 @@ impl Transceiver {
     /// The section of an answer to `theirs`.
     pub fn answer(&self, m: &mut Media, theirs: &Media, cname: &str) {
         m.codecs = common(&theirs.codecs, &self.codecs());
-        m.extensions = shared_extensions(theirs, self.kind);
+        m.extensions = shared_extensions(theirs, self.kind, self.layered());
         let theirs = theirs.direction.reversed();
         m.direction = Direction::new(
             self.direction.sends() && theirs.sends(),
@@ -577,9 +609,10 @@ impl Transceiver {
     pub fn adopt(&mut self, theirs: &Media) {
         self.negotiated = Negotiated {
             codecs: common(&theirs.codecs, &self.codecs()),
-            extensions: shared_extensions(theirs, self.kind),
+            extensions: shared_extensions(theirs, self.kind, self.layered()),
             remote_ssrcs: theirs.ssrcs.iter().map(|s| s.id).collect(),
             remote_fid: theirs.fid.clone(),
+            layers: theirs.takes.clone(),
         };
         // An answer may leave the extensions out that were offered.
         self.negotiated
@@ -602,19 +635,32 @@ impl Transceiver {
             let coder = coder(c).filter(|k| sends(c, *k))?;
             Some((c.payload, coder))
         });
+        let taken = |e: &&Encoding| n.layers.contains(&e.rid);
+        // A peer that knows nothing of layers gets one.
+        let layered = self.layered() && self.encodings.iter().any(|e| taken(&e));
         let send = first
             .filter(|_| current.sends())
-            .map(|(payload, codec)| SendConfig {
-                ssrc: self.ssrc,
-                rtx: repair(payload).map(|p| (self.rtx, p)),
-                payload,
-                codec,
-                track: self.sender_track.clone(),
-                active: self.encoding.active,
-                max_bitrate: self.encoding.max_bitrate,
-                max_rate: self.encoding.max_rate,
-                scale: self.encoding.scale,
-            });
+            .map(|(payload, codec)| {
+                self.encodings
+                    .iter()
+                    .zip(&self.ssrcs)
+                    .filter(|(e, _)| !layered || taken(e))
+                    .take(if layered { usize::MAX } else { 1 })
+                    .map(|(e, &(ssrc, again))| SendConfig {
+                        ssrc,
+                        rtx: repair(payload).map(|p| (again, p)),
+                        rid: layered.then(|| e.rid.clone()),
+                        payload,
+                        codec,
+                        track: self.sender_track.clone(),
+                        active: e.active,
+                        max_bitrate: e.max_bitrate,
+                        max_rate: e.max_rate,
+                        scale: e.scale,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let receive = current.receives().then(|| ReceiveConfig {
             payloads: n
                 .codecs
@@ -679,8 +725,11 @@ impl Transceiver {
     }
 }
 
-fn shared_extensions(theirs: &Media, kind: MediaKind) -> Vec<(u8, String)> {
-    let ours = extensions(kind);
+fn shared_extensions(theirs: &Media, kind: MediaKind, layered: bool) -> Vec<(u8, String)> {
+    let mut ours = extensions(kind);
+    if layered {
+        ours.extend(layer_extensions());
+    }
     theirs
         .extensions
         .iter()

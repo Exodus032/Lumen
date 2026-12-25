@@ -128,6 +128,8 @@ pub(crate) struct Header<'a> {
     pub timestamp: u32,
     pub ssrc: u32,
     pub mid: &'a str,
+    /// The layer, and whether this is a repair of it.
+    pub rid: Option<(&'a str, bool)>,
     pub audio_level: Option<(bool, u8)>,
 }
 
@@ -140,7 +142,7 @@ impl Header<'_> {
         put16(&mut out, self.seq);
         put32(&mut out, self.timestamp);
         put32(&mut out, self.ssrc);
-        let mut ext = Vec::with_capacity(28);
+        let mut ext = Vec::with_capacity(48);
         let mut push = |id: u8, value: &[u8]| {
             if (1..15).contains(&id) && (1..=16).contains(&value.len()) {
                 ext.push(id << 4 | (value.len() - 1) as u8);
@@ -151,6 +153,11 @@ impl Header<'_> {
         push(ids.abs_send_time, &[0; 3]);
         push(ids.transport_seq, &[0; 2]);
         push(ids.mid, self.mid.as_bytes());
+        match self.rid {
+            Some((rid, false)) => push(ids.rid, rid.as_bytes()),
+            Some((rid, true)) => push(ids.repaired_rid, rid.as_bytes()),
+            None => {}
+        }
         if let Some((voice, level)) = self.audio_level {
             push(ids.audio_level, &[u8::from(voice) << 7 | level]);
         }
@@ -823,6 +830,7 @@ mod tests {
             timestamp: 7,
             ssrc: 99,
             mid: "video1",
+            rid: None,
             audio_level: Some((true, 30)),
         };
         let mut raw = h.packet(&ids, &[b"abc", b"def"]);

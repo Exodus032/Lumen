@@ -6,7 +6,7 @@ use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use lumen_common::rtc::{
-    ChannelInit, Configuration, Direction, Event, MediaKind, Peer, RtcService, SdpKind, Shown,
+    ChannelInit, Configuration, Direction, Encoding, Event, MediaKind, Peer, RtcService, SdpKind, Shown,
     StatValue, TransceiverInit, Which,
 };
 use lumen_common::tracks::{
@@ -570,6 +570,56 @@ fn h264_travels_when_it_is_preferred() {
         .collect();
     p.until(|_| luma(&readers[1]).is_some_and(|l| l.abs_diff(170) < 8));
     p.until(|_| luma(&readers[0]).is_some_and(|l| l.abs_diff(60) < 8));
+}
+
+/// Layers are offered by name; a peer that takes one of them, or none by
+/// name, gets that one.
+#[test]
+fn layers_are_offered_by_name_and_go_to_who_wants_them() {
+    let layer = |rid: &str, scale| Encoding {
+        rid: rid.into(),
+        scale,
+        ..Encoding::default()
+    };
+    let (video, _sound) = fake_tracks(150);
+    let init = TransceiverInit {
+        track: Some(("t".into(), video)),
+        encodings: vec![layer("l", 4.0), layer("h", 1.0)],
+        ..TransceiverInit::default()
+    };
+    for (takes, wanted) in [("", 80), ("a=rid:h recv\r\na=simulcast:recv h\r\n", 320)] {
+        let mut p = Pair::new();
+        let id = p.sides[0]
+            .peer
+            .add_transceiver(MediaKind::Video, init.clone())
+            .unwrap();
+        p.sides[0].peer.set_local(None, "", SHOWN).unwrap();
+        let (_, offer) = p.sides[0].peer.description(Which::PendingLocal).unwrap();
+        assert!(
+            offer.contains("a=rid:l send\r\na=rid:h send\r\na=simulcast:send l;h\r\n"),
+            "{offer}"
+        );
+        assert!(offer.contains("sdes:rtp-stream-id") && !offer.contains("a=ssrc:"));
+        p.sides[1].peer.set_remote(SdpKind::Offer, &offer).unwrap();
+        p.sides[1].peer.set_local(None, "", SHOWN).unwrap();
+        let (_, mut answer) = p.sides[1].peer.description(Which::CurrentLocal).unwrap();
+        answer.push_str(takes);
+        p.sides[0]
+            .peer
+            .set_remote(SdpKind::Answer, &answer)
+            .unwrap();
+        let other = p.sides[1].peer.transceivers()[0].id;
+        let track = p.sides[1].peer.received_track(other).unwrap();
+        let reader = track.reader(100, None);
+        let mut width = 0;
+        p.until(|_| {
+            if let Some(Sample::Video(f)) = reader.latest() {
+                width = f.width;
+            }
+            width > 0
+        });
+        assert_eq!(width, wanted, "transceiver {id}");
+    }
 }
 
 #[test]

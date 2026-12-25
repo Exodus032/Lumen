@@ -104,8 +104,10 @@ pub struct CodecInfo {
 }
 
 /// `RTCRtpEncodingParameters`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Encoding {
+    /// The layer's name when there are several.
+    pub rid: String,
     pub active: bool,
     pub max_bitrate: Option<u32>,
     pub max_rate: Option<u32>,
@@ -116,6 +118,7 @@ pub struct Encoding {
 impl Default for Encoding {
     fn default() -> Encoding {
         Encoding {
+            rid: String::new(),
             active: true,
             max_bitrate: None,
             max_rate: None,
@@ -131,7 +134,8 @@ pub struct TransceiverInit {
     /// The `MediaStreamTrack.id` and what stands behind it.
     pub track: Option<(String, Arc<Track>)>,
     pub streams: Vec<String>,
-    pub encoding: Encoding,
+    /// One per layer to send (simulcast); none: one as it comes.
+    pub encodings: Vec<Encoding>,
     /// Made by `addTrack`.
     pub by_track: bool,
 }
@@ -387,7 +391,8 @@ pub trait Peer {
     /// `replaceTrack`: no negotiation.
     fn set_track(&mut self, transceiver: u32, track: Option<(String, Arc<Track>)>);
     fn set_streams(&mut self, transceiver: u32, streams: Vec<String>);
-    fn set_encoding(&mut self, transceiver: u32, encoding: Encoding);
+    /// As many as there are, in the same order.
+    fn set_encodings(&mut self, transceiver: u32, encodings: Vec<Encoding>);
     /// Codecs of [`RtcService::codecs`] by payload type; none: the default.
     fn set_codecs(&mut self, transceiver: u32, payloads: Vec<u8>);
     fn source_info(&self, transceiver: u32) -> Option<SourceInfo>;

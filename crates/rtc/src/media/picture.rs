@@ -45,10 +45,12 @@ impl Drop for VideoSender {
 }
 
 impl VideoSender {
+    /// `layer`: one of several sizes, which the peer counts on.
     pub fn start(
         track: Arc<Track>,
         codec: Codec,
         bitrate: u32,
+        layer: bool,
         out: impl Fn(Encoded) -> bool + Send + 'static,
     ) -> Option<VideoSender> {
         let control = Arc::new(Control {
@@ -62,7 +64,7 @@ impl VideoSender {
         thread::Builder::new()
             .name("lumen-rtc-camera".into())
             .stack_size(STACK)
-            .spawn(move || send_video(&track, codec, &shared, &out))
+            .spawn(move || send_video(&track, codec, layer, &shared, &out))
             .ok()?;
         Some(VideoSender { control })
     }
@@ -259,6 +261,7 @@ fn screen_rate(bitrate: u32) -> u32 {
 fn send_video(
     track: &Arc<Track>,
     codec: Codec,
+    layer: bool,
     control: &Control,
     out: &dyn Fn(Encoded) -> bool,
 ) {
@@ -281,6 +284,14 @@ fn send_video(
             _ if reader.finished() => return,
             _ => None,
         };
+        if control.bitrate.load(Ordering::Relaxed) == 0 {
+            // This layer rests; it comes back with a key frame.
+            if fresh.is_some() {
+                last = fresh;
+            }
+            control.key.store(true, Ordering::Release);
+            continue;
+        }
         let detailed = track.detailed();
         let key = control.key.load(Ordering::Acquire);
         let blurred = detailed && refined < REFINE && now_us() - sent_us > REFINE_AFTER;
@@ -319,13 +330,17 @@ fn send_video(
         }
         due = (due + step).max(frame.timestamp_us + step / 2);
         // Sizes change with some reluctance: each change costs a key frame.
-        let ideal = if detailed {
+        let ideal = if layer {
+            u32::MAX
+        } else if detailed {
             SCREEN
         } else {
             pixels_for(bitrate).min(affordable)
         };
         if ideal > pixels
-            && (detailed || pixels_for(bitrate - bitrate / 5).min(affordable) > pixels)
+            && (detailed
+                || layer
+                || pixels_for(bitrate - bitrate / 5).min(affordable) > pixels)
             || ideal < pixels && pixels_for(bitrate + bitrate / 10).min(affordable) < pixels
         {
             pixels = ideal;

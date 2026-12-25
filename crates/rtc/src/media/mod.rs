@@ -82,6 +82,8 @@ impl Codec {
 pub(crate) struct SendConfig {
     pub ssrc: u32,
     pub rtx: Option<(u32, u8)>,
+    /// Its name, as one layer of several.
+    pub rid: Option<String>,
     pub payload: u8,
     pub codec: Codec,
     pub track: Option<Arc<Track>>,
@@ -111,7 +113,8 @@ pub(crate) struct MediaConfig {
     pub kind: MediaKind,
     pub ids: ExtensionIds,
     pub cname: String,
-    pub send: Option<SendConfig>,
+    /// Several: layers of the same picture (simulcast).
+    pub send: Vec<SendConfig>,
     pub receive: Option<ReceiveConfig>,
 }
 
@@ -140,7 +143,7 @@ enum Sending {
 struct Sender {
     config: SendConfig,
     worker: Option<Sending>,
-    /// Counts replaced workers: late frames of an old one are dropped.
+    /// Names the worker: late frames of an old one are dropped.
     epoch: u32,
     seq: u16,
     rtx_seq: u16,
@@ -212,7 +215,7 @@ struct Receiver {
 
 struct Stream {
     config: MediaConfig,
-    sender: Option<Sender>,
+    senders: Vec<Sender>,
     receiver: Option<Receiver>,
 }
 
@@ -296,6 +299,8 @@ impl Estimate {
 
 pub(crate) struct Media {
     streams: Vec<Stream>,
+    /// Workers started so far.
+    epochs: u32,
     /// SSRC → transceiver, and whether it carries retransmissions.
     known: HashMap<u32, (u32, bool)>,
     /// Starts a thread's callback into the connection's queue.
@@ -331,6 +336,47 @@ pub(crate) enum Feed {
     KeyWanted,
 }
 
+/// How `share` divides among the layers of one picture: the smallest first,
+/// so that something always arrives; a layer that would get too little for its
+/// size rests (0).
+fn layer_rates(senders: &[Sender], share: u32) -> Vec<u32> {
+    let cap = |s: &Sender| s.config.max_bitrate.unwrap_or(u32::MAX);
+    if let [one] = senders {
+        return vec![share.min(cap(one))];
+    }
+    let pixels = |s: &Sender| {
+        let size = s.config.track.as_ref().and_then(|t| t.video_size());
+        let (w, h) = size.unwrap_or((1280, 720));
+        f64::from(w) * f64::from(h) / (s.config.scale * s.config.scale)
+    };
+    let mut order: Vec<usize> = (0..senders.len()).collect();
+    order.sort_by(|a, b| pixels(&senders[*a]).total_cmp(&pixels(&senders[*b])));
+    let mut rates = vec![0; senders.len()];
+    let mut rest = share;
+    let mut first = true;
+    for at in order {
+        let s = &senders[at];
+        if !s.config.active {
+            continue;
+        }
+        // What Chrome gives each size, at least and at most.
+        let (least, most) = match pixels(s) as u32 {
+            0..60_000 => (50_000, 200_000),
+            60_000..250_000 => (150_000, 700_000),
+            250_000..550_000 => (350_000, 1_200_000),
+            _ => (600_000, 2_500_000),
+        };
+        let rate = rest.min(most).min(cap(s));
+        if !first && rate < least.min(cap(s)) {
+            continue;
+        }
+        first = false;
+        rates[at] = rate;
+        rest -= rate;
+    }
+    rates
+}
+
 /// NTP time (RFC 5905): seconds since 1900 and a fraction, 32 bits each.
 fn ntp() -> u64 {
     let t = SystemTime::now()
@@ -353,6 +399,7 @@ impl Media {
     pub fn new(feed: Arc<dyn Fn(u32, u32, Feed) -> bool + Send + Sync>, now: Instant) -> Media {
         Media {
             streams: Vec::new(),
+            epochs: 0,
             known: HashMap::new(),
             feed,
             out: VecDeque::new(),
@@ -387,9 +434,15 @@ impl Media {
                 .iter()
                 .position(|s| s.config.transceiver == config.transceiver)
                 .map(|at| old.swap_remove(at));
-            let (sender, receiver) = was.map_or((None, None), |s| (s.sender, s.receiver));
+            let (mut before, receiver) =
+                was.map_or((Vec::new(), None), |s| (s.senders, s.receiver));
             let id = config.transceiver;
-            let sender = config.send.clone().map(|c| self.sender(id, c, sender));
+            let mut senders = Vec::new();
+            for c in config.send.clone() {
+                let old = before.iter().position(|s| s.config.ssrc == c.ssrc);
+                let old = old.map(|at| before.swap_remove(at));
+                senders.push(self.sender(id, c, old));
+            }
             let receiver = config.receive.clone().map(|c| match receiver {
                 Some(mut r) => {
                     if let Some(i) = &r.inbound {
@@ -421,14 +474,14 @@ impl Media {
             }
             self.streams.push(Stream {
                 config,
-                sender,
+                senders,
                 receiver,
             });
         }
         self.share_rate();
     }
 
-    fn sender(&self, id: u32, config: SendConfig, old: Option<Sender>) -> Sender {
+    fn sender(&mut self, id: u32, config: SendConfig, old: Option<Sender>) -> Sender {
         let mut s = old.unwrap_or_else(|| Sender {
             config: config.clone(),
             worker: None,
@@ -459,7 +512,7 @@ impl Media {
         let same = same_track && s.config.codec == config.codec;
         if !same || !config.active {
             s.worker = None;
-            s.epoch += 1;
+            s.epoch = 0;
         }
         s.config = config;
         let Some(track) = s.config.track.clone().filter(|_| s.config.active) else {
@@ -467,11 +520,16 @@ impl Media {
         };
         if s.worker.is_none() {
             let feed = Arc::clone(&self.feed);
+            self.epochs += 1;
+            s.epoch = self.epochs;
             let epoch = s.epoch;
+            let layer = s.config.rid.is_some();
             let out = move |frame| feed(id, epoch, Feed::Frame(frame));
             s.worker = match s.config.codec {
                 Codec::Audio(codec) => AudioSender::start(track, codec, out).map(Sending::Audio),
-                codec => VideoSender::start(track, codec, START_RATE, out).map(Sending::Video),
+                codec => {
+                    VideoSender::start(track, codec, START_RATE, layer, out).map(Sending::Video)
+                }
             };
         }
         s
@@ -484,17 +542,20 @@ impl Media {
             .map_or(self.target, |l| self.target.min(l as f64));
         let mut audio = 0.0;
         let mut videos = 0;
-        for s in self.streams.iter().filter_map(|s| s.sender.as_ref()) {
-            match s.worker {
+        for s in &self.streams {
+            match s.senders.iter().find_map(|s| s.worker.as_ref()) {
                 Some(Sending::Audio(_)) => audio += 40_000.0,
                 Some(Sending::Video(_)) => videos += 1,
                 None => {}
             }
         }
         let share = ((total - audio) / f64::from(videos.max(1))).max(f64::from(MIN_RATE) / 2.0);
-        for s in self.streams.iter().filter_map(|s| s.sender.as_ref()) {
-            if let Some(Sending::Video(v)) = &s.worker {
-                let rate = (share as u32).min(s.config.max_bitrate.unwrap_or(u32::MAX));
+        for stream in &self.streams {
+            let rates = layer_rates(&stream.senders, share as u32);
+            for (s, rate) in stream.senders.iter().zip(rates) {
+                let Some(Sending::Video(v)) = &s.worker else {
+                    continue;
+                };
                 v.control.bitrate.store(rate, Ordering::Relaxed);
                 let scale = (s.config.scale * 1000.0) as u32;
                 v.control.scale.store(scale, Ordering::Relaxed);
@@ -524,12 +585,10 @@ impl Media {
                 return;
             }
         };
-        let (config, Some(s)) = (&stream.config, &mut stream.sender) else {
+        let config = &stream.config;
+        let Some(s) = stream.senders.iter_mut().find(|s| s.epoch == epoch) else {
             return;
         };
-        if s.epoch != epoch {
-            return;
-        }
         let timestamp = s.base.wrapping_add(frame.timestamp);
         let video = !matches!(s.config.codec, Codec::Audio(_));
         let payloads = match s.config.codec {
@@ -554,6 +613,7 @@ impl Media {
                 timestamp,
                 ssrc: s.config.ssrc,
                 mid: &config.mid,
+                rid: s.config.rid.as_deref().map(|r| (r, false)),
                 audio_level: frame.level,
             };
             let packet = header.packet(&config.ids, &[&payload]);
@@ -741,7 +801,7 @@ impl Media {
     fn report_ssrc(&self) -> u32 {
         self.streams
             .iter()
-            .find_map(|s| Some(s.sender.as_ref()?.config.ssrc))
+            .find_map(|s| Some(s.senders.first()?.config.ssrc))
             .unwrap_or(self.own_ssrc)
     }
 
@@ -779,8 +839,7 @@ impl Media {
         }
         let mut out = Vec::new();
         let mut rest = reports.chunks(24);
-        for s in &self.streams {
-            let Some(s) = &s.sender else { continue };
+        for s in self.streams.iter().flat_map(|s| &s.senders) {
             let Some((timestamp, at)) = s.last else {
                 continue;
             };
@@ -1143,8 +1202,8 @@ impl Media {
 
     fn sender_of(&mut self, ssrc: u32) -> Option<(&MediaConfig, &mut Sender)> {
         self.streams.iter_mut().find_map(|s| {
-            let sender = s.sender.as_mut()?;
-            (sender.config.ssrc == ssrc).then_some((&s.config, sender))
+            let sender = s.senders.iter_mut().find(|s| s.config.ssrc == ssrc)?;
+            Some((&s.config, sender))
         })
     }
 
@@ -1188,6 +1247,7 @@ impl Media {
                         timestamp: kept.timestamp,
                         ssrc,
                         mid: &config.mid,
+                        rid: s.config.rid.as_deref().map(|r| (r, true)),
                         audio_level: None,
                     };
                     s.rtx_seq = s.rtx_seq.wrapping_add(1);
@@ -1227,9 +1287,12 @@ impl Media {
             } else if loss < 0.02 && self.sending() > self.target * 0.6 {
                 self.target = self.target * 1.05 + 1000.0;
             }
+            // (The lower layers come on top of the picture itself.)
+            let layered = self.streams.iter().any(|s| s.senders.len() > 1);
+            let most = f64::from(MAX_RATE + if layered { 900_000 } else { 0 });
             let top = self
                 .limit
-                .map_or(MAX_RATE.into(), |l| (l as f64 * 1.1).min(MAX_RATE.into()));
+                .map_or(most, |l| (l as f64 * 1.1).min(most));
             self.target = self.target.clamp(MIN_RATE.into(), top.max(MIN_RATE.into()));
             self.share_rate();
         }
@@ -1269,11 +1332,15 @@ impl Media {
                     values,
                 }
             };
-            if let Some(s) = &stream.sender {
+            for (at, s) in stream.senders.iter().enumerate() {
                 let stat = codec("O", s.config.payload, s.config.codec);
                 let mut values = common(s.config.ssrc, &stat.id);
                 let id = format!("OT01{}{}", kind[..1].to_uppercase(), s.config.ssrc);
+                if let Some(rid) = &s.config.rid {
+                    values.push(("rid", Text(rid.clone())));
+                }
                 values.extend([
+                    ("encodingIndex", n(at as u64)),
                     ("packetsSent", n(s.packets.into())),
                     ("bytesSent", n(s.bytes.into())),
                     ("nackCount", n(s.nacks)),
@@ -1310,7 +1377,9 @@ impl Media {
                         values: remote,
                     });
                 }
-                out.push(stat);
+                if at == 0 {
+                    out.push(stat);
+                }
                 out.push(Stat {
                     id,
                     kind: "outbound-rtp",
