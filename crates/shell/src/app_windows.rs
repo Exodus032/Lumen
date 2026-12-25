@@ -324,6 +324,13 @@ impl Browser {
                 let _ = p.send_event(UserEvent::Capture(tab));
             }
         });
+        let trouble_proxy = Arc::clone(&proxy);
+        lumen_common::trouble::listen(move |message| {
+            eprintln!("lumen: {message}");
+            if let Ok(p) = trouble_proxy.lock() {
+                let _ = p.send_event(UserEvent::Trouble(message.to_owned()));
+            }
+        });
         let common = Common {
             text: Arc::clone(&deps.services.text),
             rasterizer: deps.rasterizer,
@@ -599,6 +606,12 @@ impl ApplicationHandler<UserEvent> for Browser {
             UserEvent::Capture(tab) => {
                 if let Some(w) = self.windows.iter().find(|w| w.tabs.has_tab(tab)) {
                     w.request_redraw();
+                }
+                return;
+            }
+            UserEvent::Trouble(message) => {
+                for w in &mut self.windows {
+                    w.show_message(message.clone());
                 }
                 return;
             }

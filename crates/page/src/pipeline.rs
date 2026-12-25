@@ -939,8 +939,13 @@ impl Engine {
         }
         let Some(state) = self.state() else { return };
         {
-            // A script that arrived may ask for more when it runs.
-            let st = state.borrow();
+            // A script that arrived may ask for more when it runs. (What it
+            // inserted may not have been looked at: a rendering update that
+            // is not due yet leaves the changes.)
+            let mut st = state.borrow_mut();
+            if st.doc.has_changes() {
+                st.collect_changes();
+            }
             if st.loader.delays_load() || st.tasks.iter().any(|t| matches!(t, Task::Script(_))) {
                 return;
             }
@@ -1045,6 +1050,7 @@ impl Engine {
         // (A new list: requests of the old document may still end.)
         self.resource_timings = Arc::default();
         self.resource_notes = Arc::default();
+        self.troubles_told = 0;
         self.reset_pointer();
     }
 

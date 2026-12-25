@@ -42,9 +42,11 @@ impl ImageDecoder for IsolatedImages {
         if !codec::is_raster(bytes) {
             return codec::decode(bytes, content_type);
         }
-        self.broker
-            .ask(|session| ask(session, bytes))
-            .map_err(|e| Error::Decode(e.to_string()))?
+        match self.broker.ask(|session| ask(session, bytes)) {
+            Ok(image) => image,
+            Err(_) if self.broker.given_up() => codec::decode(bytes, content_type),
+            Err(e) => Err(Error::Decode(e.to_string())),
+        }
     }
 }
 

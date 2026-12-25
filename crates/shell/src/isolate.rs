@@ -18,16 +18,40 @@ use lumen_common::image::ImageDecoder;
 #[cfg(windows)]
 use lumen_sandbox::{
     Role,
-    broker::{self, Broker},
+    broker::{self, Broker, Fallback},
     channel::Answerer,
     question,
 };
 
-/// Turns the helper processes on.
+/// Turns the helper processes on: `1`, or `force` to decode nothing where no
+/// helper starts. (With `1` that is done in the browser process then, as
+/// without the switch, and Lumen says so.)
 pub const SWITCH: &str = "LUMEN_ISOLATE";
 
 pub fn wanted() -> bool {
-    std::env::var_os(SWITCH).is_some_and(|v| v == "1")
+    std::env::var_os(SWITCH).is_some_and(|v| v == "1") || forced()
+}
+
+fn forced() -> bool {
+    std::env::var_os(SWITCH).is_some_and(|v| v == "force")
+}
+
+/// No helper starts: the shell and the pages' consoles say what follows.
+#[cfg(windows)]
+fn failed(role: Role, here: bool, why: &std::io::Error) {
+    let what = match role {
+        Role::Pictures => "Pictures and compressed fonts",
+        Role::Media => "Sound and video",
+        Role::Pdf => "PDF files",
+    };
+    let follows = if here {
+        "are decoded without protection"
+    } else {
+        "are not decoded"
+    };
+    lumen_common::trouble::report(format!(
+        "{what} {follows}: Lumen's helper process does not start ({why})"
+    ));
 }
 
 /// The picture decoder for `EngineServices::images`. When [`wanted`], it and
@@ -56,8 +80,13 @@ pub struct Decoders {
 pub fn start(program: PathBuf) -> &'static Decoders {
     static DECODERS: OnceLock<Decoders> = OnceLock::new();
     DECODERS.get_or_init(|| {
-        let [pictures, media, pdf] =
-            [Role::Pictures, Role::Media, Role::Pdf].map(|role| Broker::new(program.clone(), role));
+        let fallback = if forced() {
+            Fallback::Never
+        } else {
+            Fallback::Here
+        };
+        let [pictures, media, pdf] = [Role::Pictures, Role::Media, Role::Pdf]
+            .map(|role| Broker::new(program.clone(), role, fallback, failed));
         lumen_text::webfont::isolate(pictures.clone());
         lumen_media::remote::isolate(media.clone(), pdf.clone());
         Decoders {

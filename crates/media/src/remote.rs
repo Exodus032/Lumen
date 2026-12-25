@@ -39,6 +39,17 @@ pub fn isolate(media: Arc<Broker>, pdf: Arc<Broker>) {
     let _ = PROCESSES.set(Processes { media, pdf });
 }
 
+/// Where sound and video are decoded, unless that is here.
+fn media() -> Option<&'static Arc<Broker>> {
+    let broker = &PROCESSES.get()?.media;
+    (!broker.given_up()).then_some(broker)
+}
+
+/// `result`, or `None` when its failure showed that there are no helpers.
+fn unless_given_up<T, E>(broker: &Broker, result: Result<T, E>) -> Option<Result<T, E>> {
+    (result.is_ok() || !broker.given_up()).then_some(result)
+}
+
 // Questions. The first one of a conversation decides what it is about.
 const PROBE: u8 = 1;
 const SOUND_FILE: u8 = 2;
@@ -105,9 +116,9 @@ const PROBES: [Probe; 6] = [
 /// Whether the codec works where it would run; `None` when that is here.
 pub(crate) fn probe(probe: Probe) -> Option<bool> {
     static KNOWN: [OnceLock<bool>; PROBES.len()] = [const { OnceLock::new() }; PROBES.len()];
-    let processes = PROCESSES.get()?;
+    let broker = media()?;
     let ask = || {
-        let answer = processes.media.ask(|session| {
+        let answer = broker.ask(|session| {
             let answer = session.ask(PROBE, &[probe as u8], &[])?;
             match (answer.tag, &answer.body[..], answer.pixels) {
                 (DONE, [found @ 0..=1], 0) => Ok(*found == 1),
@@ -116,7 +127,11 @@ pub(crate) fn probe(probe: Probe) -> Option<bool> {
         });
         answer.unwrap_or(false)
     };
-    Some(*KNOWN[probe as usize].get_or_init(ask))
+    if let Some(known) = KNOWN[probe as usize].get() {
+        return Some(*known);
+    }
+    let found = ask();
+    (!broker.given_up()).then(|| *KNOWN[probe as usize].get_or_init(|| found))
 }
 
 fn answer_probe(body: &[u8]) -> bool {
@@ -421,7 +436,7 @@ fn video_state(decoder: &VideoDecoder) -> Writer {
 impl RemoteVideo {
     /// `None`: decode in this process.
     pub(crate) fn open(codec: &Codec) -> Option<Result<RemoteVideo, Error>> {
-        let broker = &PROCESSES.get()?.media;
+        let broker = media()?;
         let open = || {
             // (A process that ends right now is no fault of this video.)
             for _ in 0..2 {
@@ -440,7 +455,7 @@ impl RemoteVideo {
             }
             Err(stopped(Failure::Lost))
         };
-        Some(open())
+        unless_given_up(broker, open())
     }
 
     fn ask(&mut self, tag: u8, fields: &[u8], data: &[u8]) -> Result<Answer, Error> {
@@ -683,7 +698,7 @@ impl RemoteAudio {
         if matches!(codec, Codec::Pcm { .. }) {
             return None;
         }
-        let broker = &PROCESSES.get()?.media;
+        let broker = media()?;
         let open = || {
             for _ in 0..2 {
                 let mut remote = RemoteAudio {
@@ -700,7 +715,7 @@ impl RemoteAudio {
             }
             Err(stopped(Failure::Lost))
         };
-        Some(open())
+        unless_given_up(broker, open())
     }
 
     fn ask(&mut self, tag: u8, fields: &[u8], data: &[u8]) -> Result<(), Error> {
@@ -801,7 +816,7 @@ fn serve_audio(body: &[u8], to: &mut Answerer) -> io::Result<()> {
 
 /// `decodeAudioData`; `None`: decode in this process.
 pub(crate) fn sound_file(bytes: &[u8], rate: f64) -> Option<Result<AudioBufferData, String>> {
-    let broker = &PROCESSES.get()?.media;
+    let broker = media()?;
     let result = broker.ask(|session| {
         let mut w = Writer::new();
         w.f64(rate);
@@ -841,6 +856,7 @@ pub(crate) fn sound_file(bytes: &[u8], rate: f64) -> Option<Result<AudioBufferDa
             _ => Err(session.distrust()),
         }
     });
+    let result = unless_given_up(broker, result)?;
     Some(result.unwrap_or_else(|e| Err(e.to_string())))
 }
 
@@ -930,7 +946,8 @@ impl RemotePdf {
             };
             Ok((pdf, sizes))
         };
-        Some(open())
+        let result = open();
+        unless_given_up(&PROCESSES.get()?.pdf, result)
     }
 
     /// The caller has checked the size of the request.

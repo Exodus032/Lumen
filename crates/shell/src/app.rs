@@ -137,6 +137,9 @@ struct PointerLock {
 
 /// How long the zoom bubble stays after a zoom change (longer while hovered).
 const ZOOM_BUBBLE_TIME: Duration = Duration::from_secs(2);
+
+/// How long [`App::show_message`] shows a message.
+const MESSAGE_TIME: Duration = Duration::from_secs(15);
 /// How long the downloads bubble opened by a new download stays.
 const DOWNLOADS_BUBBLE_TIME: Duration = Duration::from_secs(5);
 /// Interactive resizing: the viewport request to the tab engine is coalesced
@@ -173,6 +176,8 @@ pub enum UserEvent {
     /// A tab started or stopped using a camera or microphone
     /// (`capture_use`).
     Capture(TabId),
+    /// Something outside of any page does not work (`lumen_common::trouble`).
+    Trouble(String),
     /// One line of the test-only stdin automation channel
     /// (`LUMEN_AUTOMATION=1`; see `automation.rs`).
     Automation(automation::Command),
@@ -406,6 +411,8 @@ struct App {
     zoom_map: Rc<RefCell<ZoomMap>>,
     /// The zoom bubble is shown until this time (extended while hovered).
     zoom_bubble: Option<Instant>,
+    /// A message in the place of the status bubble, until then.
+    message: Option<(String, Instant)>,
     /// The pointer is on the zoom bubble's `Reset` button.
     zoom_reset_hover: bool,
     /// A press on the zoom bubble: swallow its release.
@@ -593,6 +600,7 @@ impl App {
             find_pressed: None,
             zoom_map: Rc::clone(&common.zoom_map),
             zoom_bubble: None,
+            message: None,
             zoom_reset_hover: false,
             zoom_pressed: false,
             zoom_wheel: 0.0,
@@ -693,6 +701,19 @@ impl App {
         }
         self.zoom_pressed = true;
         true
+    }
+
+    /// Say `text` at the bottom of the window for a while.
+    pub(crate) fn show_message(&mut self, text: String) {
+        self.message = Some((text, Instant::now() + MESSAGE_TIME));
+        self.request_redraw();
+    }
+
+    fn expire_message(&mut self, now: Instant) {
+        if self.message.as_ref().is_some_and(|(_, end)| *end <= now) {
+            self.message = None;
+            self.request_redraw();
+        }
     }
 
     /// Hide the zoom bubble once its time is up (kept while hovered).
@@ -4350,13 +4371,16 @@ impl App {
                     && tab.frame().is_some_and(rendered_nothing)
                     && self.tabs.text_input().is_none()
             });
-            let link = active.and_then(|t| t.hovered_link());
+            let status = active
+                .and_then(|t| t.hovered_link())
+                .map(|link| link.as_str())
+                .or(self.message.as_ref().map(|(text, _)| text.as_str()));
             let shown = PageShown {
                 scroll,
                 scale: page_scale,
                 dest,
                 overlays: notice.is_some()
-                    || link.is_some()
+                    || status.is_some()
                     || bubble.is_some()
                     || popup.is_some()
                     || picker.is_some()
@@ -4436,9 +4460,9 @@ impl App {
             }
 
             // Status bubble.
-            if let Some(link) = link {
+            if let Some(status) = status {
                 let (list, rect) = chrome::build_status_bubble(
-                    link.as_str(),
+                    status,
                     page_rect,
                     &*self.text,
                     &self.theme,
@@ -4809,6 +4833,7 @@ impl App {
         self.sync_zoom();
         self.send_viewport(now);
         self.expire_zoom_bubble(now);
+        self.expire_message(now);
         self.expire_downloads(now);
         self.sweep_prompts();
         self.sweep_autofill();
@@ -4839,6 +4864,7 @@ impl App {
             self.caret.next_toggle(now),
             self.tabs.bubble().map(|b| b.deadline()),
             self.zoom_bubble,
+            self.message.as_ref().map(|(_, end)| *end),
             self.printing.deadline(),
             self.downloads_close_at,
             drag,
