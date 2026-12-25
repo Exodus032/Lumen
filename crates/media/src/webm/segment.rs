@@ -296,6 +296,7 @@ fn init_from(header: &Header) -> Init {
                 codec: Some(codec),
                 width,
                 height,
+                turn: track.turn,
                 trex: Trex::default(),
                 edit_start: 0,
             })

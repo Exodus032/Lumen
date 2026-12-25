@@ -19,9 +19,9 @@ use lumen_common::Result;
 
 use crate::audio::vorbis::Timing;
 use crate::audio::wav::PcmFormat;
-use crate::convert::Options;
+use crate::convert::Turn;
 use crate::mp4::fragment::MAX_SAMPLES;
-use crate::mp4::{Codec, Colour, Kind, Matrix, SampleRange};
+use crate::mp4::{Codec, Colour, Kind};
 
 pub use segment::SegmentParser;
 
@@ -52,6 +52,16 @@ pub const ID_DISPLAY_HEIGHT: u32 = 0x54BA;
 pub const ID_COLOUR: u32 = 0x55B0;
 pub const ID_MATRIX_COEFFICIENTS: u32 = 0x55B1;
 pub const ID_RANGE: u32 = 0x55B9;
+pub const ID_TRANSFER: u32 = 0x55BA;
+pub const ID_PRIMARIES: u32 = 0x55BB;
+pub const ID_MAX_CLL: u32 = 0x55BC;
+pub const ID_MASTERING: u32 = 0x55D0;
+pub const ID_LUMINANCE_MAX: u32 = 0x55D9;
+pub const ID_PROJECTION: u32 = 0x7670;
+pub const ID_PROJECTION_TYPE: u32 = 0x7671;
+pub const ID_POSE_YAW: u32 = 0x7673;
+pub const ID_POSE_PITCH: u32 = 0x7674;
+pub const ID_POSE_ROLL: u32 = 0x7675;
 pub const ID_AUDIO: u32 = 0xE1;
 pub const ID_SAMPLING_FREQUENCY: u32 = 0xB5;
 pub const ID_CHANNELS: u32 = 0x9F;
@@ -95,10 +105,9 @@ pub struct Track {
     pub height: u32,
     pub display_width: u32,
     pub display_height: u32,
-    /// `Colour/MatrixCoefficients` (1 = BT.709, 6 = BT.601, …).
-    pub matrix: Option<u8>,
-    /// `Colour/Range` (1 = broadcast/limited, 2 = full).
-    pub full_range: Option<bool>,
+    pub colour: Colour,
+    /// `Projection`: from the stored picture to the shown one.
+    pub turn: Turn,
     pub sample_rate: u32,
     pub channels: u16,
     /// `BitDepth` of PCM.
@@ -111,28 +120,17 @@ impl Track {
     /// The decoder configuration for this track; `None` when no decoder for
     /// its codec exists.
     pub fn codec(&self) -> Option<Codec> {
-        let colour = Colour {
-            matrix: self
-                .matrix
-                .and_then(|code| Matrix::from_code(u16::from(code))),
-            range: self.full_range.map(SampleRange::from_flag),
-        };
-        let matrix = colour
-            .matrix
-            .unwrap_or_else(|| Options::matrix_for_height(self.height));
-        let range = colour.range.unwrap_or_default();
+        let colour = self.colour;
         match self.codec_id.as_str() {
             "V_VP9" => Some(Codec::Vp9 {
                 width: self.width,
                 height: self.height,
-                matrix,
-                range,
+                colour,
             }),
             "V_VP8" => Some(Codec::Vp8 {
                 width: self.width,
                 height: self.height,
-                matrix,
-                range,
+                colour,
             }),
             "A_OPUS" => Some(Codec::Opus {
                 codec_private: self.codec_private.clone().unwrap_or_default(),
@@ -179,7 +177,8 @@ impl Track {
         PcmFormat::new(if float { 3 } else { 1 }, self.bits)
     }
 
-    /// The size published for this track (display size when set, else pixels).
+    /// The size published for this track (display size when set, else pixels),
+    /// upright.
     pub fn display_size(&self) -> (u32, u32) {
         let width = if self.display_width > 0 {
             self.display_width
@@ -191,7 +190,7 @@ impl Track {
         } else {
             self.height
         };
-        (width, height)
+        self.turn.size((width, height))
     }
 
     fn frame_duration(&self, data: &[u8]) -> f64 {
@@ -421,8 +420,8 @@ fn parse_track_entry(payload: &[u8]) -> Option<Track> {
     let mut height = 0u32;
     let mut display_width = 0u32;
     let mut display_height = 0u32;
-    let mut matrix = None;
-    let mut full_range = None;
+    let mut colour = Colour::default();
+    let mut turn = Turn::default();
     let mut sample_rate = 0u32;
     let mut channels = 0u16;
     let mut bits = 0u16;
@@ -447,17 +446,8 @@ fn parse_track_entry(payload: &[u8]) -> Option<Track> {
                         ID_PIXEL_HEIGHT => height = ebml::uint(video.payload) as u32,
                         ID_DISPLAY_WIDTH => display_width = ebml::uint(video.payload) as u32,
                         ID_DISPLAY_HEIGHT => display_height = ebml::uint(video.payload) as u32,
-                        ID_COLOUR => {
-                            for colour in children(video.payload) {
-                                match colour.id {
-                                    ID_MATRIX_COEFFICIENTS => {
-                                        matrix = Some(ebml::uint(colour.payload) as u8)
-                                    }
-                                    ID_RANGE => full_range = Some(ebml::uint(colour.payload) == 2),
-                                    _ => {}
-                                }
-                            }
-                        }
+                        ID_COLOUR => colour = parse_colour(video.payload),
+                        ID_PROJECTION => turn = parse_projection(video.payload),
                         _ => {}
                     }
                 }
@@ -505,12 +495,58 @@ fn parse_track_entry(payload: &[u8]) -> Option<Track> {
         height,
         display_width,
         display_height,
-        matrix,
-        full_range,
+        colour,
+        turn,
         sample_rate,
         channels,
         bits,
     })
+}
+
+fn parse_colour(payload: &[u8]) -> Colour {
+    let mut codes = [2; 3];
+    let mut full = None;
+    let (mut brightest, mut mastered) = (None, None);
+    let peak = |nits: f64| Some(nits as u16).filter(|&nits| nits > 0);
+    for child in children(payload) {
+        let value = || ebml::uint(child.payload);
+        match child.id {
+            ID_PRIMARIES => codes[0] = value() as u16,
+            ID_TRANSFER => codes[1] = value() as u16,
+            ID_MATRIX_COEFFICIENTS => codes[2] = value() as u16,
+            ID_RANGE => full = Some(value()).filter(|r| matches!(r, 1 | 2)).map(|r| r == 2),
+            ID_MAX_CLL => brightest = peak(value() as f64),
+            ID_MASTERING => {
+                let most = children(child.payload).find(|c| c.id == ID_LUMINANCE_MAX);
+                mastered = most.and_then(|c| ebml::float(c.payload)).and_then(peak);
+            }
+            _ => {}
+        }
+    }
+    Colour {
+        peak: brightest.or(mastered),
+        ..Colour::from_codes(codes, full)
+    }
+}
+
+/// A flat picture that is turned, and mirrored if it is seen from behind.
+fn parse_projection(payload: &[u8]) -> Turn {
+    let (mut flat, mut yaw, mut pitch, mut roll) = (true, 0.0, 0.0, 0.0);
+    for child in children(payload) {
+        let degrees = || ebml::float(child.payload).unwrap_or(0.0);
+        match child.id {
+            ID_PROJECTION_TYPE => flat = ebml::uint(child.payload) == 0,
+            ID_POSE_YAW => yaw = degrees(),
+            ID_POSE_PITCH => pitch = degrees(),
+            ID_POSE_ROLL => roll = degrees(),
+            _ => {}
+        }
+    }
+    let behind = yaw.abs() == 180.0;
+    if !flat || pitch != 0.0 || (yaw != 0.0 && !behind) {
+        return Turn::default();
+    }
+    Turn::from_degrees(if behind { -roll } else { roll }, behind)
 }
 
 fn parse_seek_head(payload: &[u8], out: &mut Vec<Seek>) {
@@ -850,14 +886,31 @@ mod tests {
                 height: 0,
                 display_width: 0,
                 display_height: 0,
-                matrix: None,
-                full_range: None,
+                colour: Colour::default(),
+                turn: Turn::default(),
                 sample_rate: 48_000,
                 channels: 2,
                 bits: 0,
                 vorbis: None,
             }],
         }
+    }
+
+    /// Files Chromium turns the same way (ffmpeg writes the projection).
+    #[test]
+    fn projections_turn_the_picture() {
+        let pose = |id: u32, degrees: f64| {
+            let mut element = vec![(id >> 8) as u8, id as u8, 0x88];
+            element.extend(degrees.to_be_bytes());
+            element
+        };
+        let turn = |yaw: f64, roll: f64| {
+            parse_projection(&[pose(ID_POSE_YAW, yaw), pose(ID_POSE_ROLL, roll)].concat())
+        };
+        assert_eq!(turn(0.0, 90.0), Turn::from_degrees(90.0, false));
+        assert_eq!(turn(180.0, -90.0), Turn::from_degrees(90.0, true));
+        assert_eq!(turn(180.0, 0.0), Turn::from_degrees(0.0, true));
+        assert_eq!(turn(45.0, 90.0), Turn::default());
     }
 
     #[test]

@@ -725,6 +725,7 @@ fn init(header: &Header) -> Init {
             codec: Some(header.codec()),
             width: 0,
             height: 0,
+            turn: Default::default(),
             trex: Default::default(),
             edit_start: 0,
         }],

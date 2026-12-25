@@ -2,7 +2,7 @@
 //! header behind it.
 
 use super::moov::Codec;
-use super::sps::{BitReader, Colour, Matrix, Range};
+use super::sps::{BitReader, Colour};
 
 /// An AV1CodecConfigurationRecord (also Matroska's CodecPrivate).
 pub(crate) fn parse_av1c(record: &[u8], width: u32, height: u32) -> Option<Codec> {
@@ -44,6 +44,19 @@ fn sequence_header(units: &[u8]) -> Option<&[u8]> {
     Some(rest)
 }
 
+/// `max_frame_width` and `max_frame_height` of a sequence header.
+pub(crate) fn sequence_size(header: &[u8]) -> Option<(u32, u32)> {
+    let mut r = BitReader::new(header);
+    r.skip(4);
+    if r.bit()? == 1 {
+        r.skip(5);
+    } else {
+        operating_points(&mut r)?;
+    }
+    let (width, height) = (r.bits(4)? + 1, r.bits(4)? + 1);
+    Some((r.bits(width)? + 1, r.bits(height)? + 1))
+}
+
 /// AV1 specification 5.5.1, up to `color_range`.
 fn sequence_colour(header: &[u8]) -> Option<Colour> {
     let mut r = BitReader::new(header);
@@ -82,14 +95,11 @@ fn sequence_colour(header: &[u8]) -> Option<Colour> {
     let gray = profile != 1 && r.bit()? == 1;
     let mut code = [2; 3];
     if r.bit()? == 1 {
-        code = [r.bits(8)?, r.bits(8)?, r.bits(8)?];
+        code = [r.bits(8)? as u16, r.bits(8)? as u16, r.bits(8)? as u16];
     }
     // sRGB is always full range.
     let full = (!gray && code == [1, 13, 0]) || r.bit()? == 1;
-    Some(Colour {
-        matrix: Matrix::from_code(code[2] as u16),
-        range: Some(Range::from_flag(full)),
-    })
+    Some(Colour::from_codes(code, Some(full)))
 }
 
 fn operating_points(r: &mut BitReader<'_>) -> Option<()> {

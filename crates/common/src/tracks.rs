@@ -174,11 +174,23 @@ impl VideoFrame {
         let (sw, sh) = (u64::from(self.width), u64::from(self.height));
         let (tw, th) = (u64::from(width), u64::from(height));
         // The largest centred part of the source with the target's shape.
-        let (cw, ch) = if sw * th > sh * tw {
+        let part = if sw * th > sh * tw {
             ((sh * tw).div_ceil(th).min(sw), sh)
         } else {
             (sw, (sw * th).div_ceil(tw).min(sh))
         };
+        self.part_scaled(part, width, height)
+    }
+
+    /// The whole picture stretched to `width × height` (bilinear).
+    pub fn scale(&self, width: u32, height: u32) -> VideoFrame {
+        let whole = (u64::from(self.width), u64::from(self.height));
+        self.part_scaled(whole, width.max(1), height.max(1))
+    }
+
+    /// The centred part of `cw × ch` pixels, scaled.
+    fn part_scaled(&self, (cw, ch): (u64, u64), width: u32, height: u32) -> VideoFrame {
+        let (sw, sh) = (u64::from(self.width), u64::from(self.height));
         let fx = (sw - cw) as f32 / 2.0 / sw as f32;
         let fy = (sh - ch) as f32 / 2.0 / sh as f32;
         let (part_x, part_y) = (cw as f32 / sw as f32, ch as f32 / sh as f32);

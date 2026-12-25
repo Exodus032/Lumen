@@ -150,7 +150,7 @@ fn parse(mime: &str) -> Option<Parsed> {
 }
 
 /// Classify one `codecs` entry.
-fn classify(codec: &str) -> Option<CodecName> {
+pub(crate) fn classify(codec: &str) -> Option<CodecName> {
     // Chrome knows these in exactly these spellings.
     match codec {
         "opus" | "Opus" => return Some(CodecName::Opus),
@@ -254,10 +254,6 @@ fn av1(rest: &str) -> Option<CodecName> {
     }
     for (part, digits) in colours.iter().zip([1, 3, 2, 2, 2, 1]) {
         number(part, digits)?;
-    }
-    // PQ and HLG: high dynamic range is not converted to the SDR surface.
-    if matches!(colours.get(3), Some(&"16" | &"18")) {
-        return None;
     }
     Some(CodecName::Av1 {
         profile,

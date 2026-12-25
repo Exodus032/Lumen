@@ -1,11 +1,9 @@
-//! NV12 → premultiplied RGBA8 conversion (BT.601/709, limited/full range,
-//! display-aperture crop and a 2:1 box downscale).
+//! NV12 and P010 → premultiplied RGBA8: matrix and range, display-aperture
+//! crop, colours of other spaces than the screen's (`colour`), turning, and
+//! shrinking to what is shown.
 
-use std::ops::Range;
-
-use lumen_common::media::MAX_VIDEO_FRAME;
-
-use crate::mp4::sps::{Matrix, Range as SampleRange};
+use crate::colour::{LEVELS, Look, PLAIN, ToScreen};
+use crate::mp4::sps::{Colour, Matrix, Range as SampleRange};
 
 /// A crop rectangle in coded-frame pixels (even-aligned, from the decoder's
 /// `MF_MT_MINIMUM_DISPLAY_APERTURE`).
@@ -65,6 +63,8 @@ pub struct Nv12Frame {
     pub height: u32,
     pub stride: usize,
     pub crop: Crop,
+    /// P010: two bytes per sample (little endian), the upper bits used.
+    pub deep: bool,
     pub data: FrameData,
     /// Presentation time in seconds.
     pub pts: f64,
@@ -73,42 +73,142 @@ pub struct Nv12Frame {
 }
 
 impl Nv12Frame {
-    /// The display size in pixels (after cropping and the 2:1 downscale).
-    pub fn display_size(&self, max: (u32, u32)) -> (u32, u32) {
-        let scale = if self.crop.width > max.0 || self.crop.height > max.1 {
-            2
+    /// Bytes per sample.
+    fn depth(&self) -> usize {
+        1 + usize::from(self.deep)
+    }
+
+    /// The first `count` bytes of a row of samples from `x` on. Rows below
+    /// the last luma row are those of the chroma plane.
+    fn row(&self, row: usize, x: usize, count: usize) -> &[u8] {
+        &self.data[row * self.stride + x * self.depth()..][..count * self.depth()]
+    }
+}
+
+/// How the picture has to be turned to stand upright.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Turn {
+    /// Rows become columns.
+    pub swap: bool,
+    /// Then: right to left, and bottom to top.
+    pub flip_x: bool,
+    pub flip_y: bool,
+}
+
+impl Turn {
+    /// From the upper left of a transformation matrix, `[a, b, c, d]` with
+    /// `x' = a·x + c·y` and `y' = b·x + d·y`. Any but quarter turns and
+    /// mirrorings are ignored, as in Chromium.
+    pub fn from_matrix([a, b, c, d]: [i32; 4]) -> Turn {
+        match (a != 0, b != 0, c != 0, d != 0) {
+            (true, false, false, true) => Turn {
+                swap: false,
+                flip_x: a < 0,
+                flip_y: d < 0,
+            },
+            (false, true, true, false) => Turn {
+                swap: true,
+                flip_x: c < 0,
+                flip_y: b < 0,
+            },
+            _ => Turn::default(),
+        }
+    }
+
+    /// Counter-clockwise in degrees; mirrored after that.
+    pub fn from_degrees(degrees: f64, mirrored: bool) -> Turn {
+        let quarters = (degrees / 90.0).round();
+        if !((quarters * 90.0 - degrees).abs() < 0.5) {
+            return Turn::default();
+        }
+        let mut turn = Turn::from_matrix(match (quarters as i64).rem_euclid(4) {
+            0 => [1, 0, 0, 1],
+            1 => [0, -1, 1, 0],
+            2 => [-1, 0, 0, -1],
+            _ => [0, 1, -1, 0],
+        });
+        turn.flip_x ^= mirrored;
+        turn
+    }
+
+    /// A size after the turn.
+    pub fn size(self, (width, height): (u32, u32)) -> (u32, u32) {
+        if self.swap {
+            (height, width)
         } else {
-            1
-        };
-        (
-            (self.crop.width / scale).max(1),
-            (self.crop.height / scale).max(1),
-        )
+            (width, height)
+        }
+    }
+
+    /// `from` (RGBA, `width` pixels per row) upright.
+    fn apply(self, from: &[u8], width: usize, out: &mut [u8]) {
+        let from = from.as_chunks::<4>().0;
+        let out = out.as_chunks_mut::<4>().0;
+        let height = from.len() / width;
+        if !self.swap {
+            for (y, row) in out.chunks_exact_mut(width).enumerate() {
+                let y = if self.flip_y { height - 1 - y } else { y };
+                let from = &from[y * width..][..width];
+                if self.flip_x {
+                    for (out, px) in row.iter_mut().zip(from.iter().rev()) {
+                        *out = *px;
+                    }
+                } else {
+                    row.copy_from_slice(from);
+                }
+            }
+            return;
+        }
+        // In squares, so that neither side leaves the cache.
+        const SIDE: usize = 16;
+        for top in (0..width).step_by(SIDE) {
+            for left in (0..height).step_by(SIDE) {
+                for y in top..(top + SIDE).min(width) {
+                    let column = if self.flip_y { width - 1 - y } else { y };
+                    let row = &mut out[y * height..][..height];
+                    for (x, out) in row.iter_mut().enumerate().skip(left).take(SIDE) {
+                        let line = if self.flip_x { height - 1 - x } else { x };
+                        *out = from[line * width + column];
+                    }
+                }
+            }
+        }
     }
 }
 
 /// Conversion parameters.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub matrix: Matrix,
     pub range: SampleRange,
-    /// Frames wider/taller than this are downscaled 2:1 while converting.
-    pub max: (u32, u32),
+    pub look: Look,
+    pub turn: Turn,
 }
 
 impl Default for Options {
     fn default() -> Options {
         Options {
-            // The SPS VUI decides when present; the default matches common
-            // HD content (and MF's own default for >= 720 rows).
             matrix: Matrix::Bt601,
             range: SampleRange::Limited,
-            max: MAX_VIDEO_FRAME,
+            look: PLAIN,
+            turn: Turn::default(),
         }
     }
 }
 
 impl Options {
+    /// For a picture of this height whose stream states `colour`.
+    pub fn new(colour: Colour, height: u32, turn: Turn) -> Options {
+        Options {
+            matrix: colour
+                .matrix
+                .unwrap_or_else(|| Options::matrix_for_height(height)),
+            range: colour.range.unwrap_or_default(),
+            look: Look::of(&colour),
+            turn,
+        }
+    }
+
     /// Default matrix for content without a VUI: BT.709 from 720 rows up.
     pub fn matrix_for_height(height: u32) -> Matrix {
         if height >= 720 {
@@ -119,134 +219,285 @@ impl Options {
     }
 }
 
-/// Convert `frame` into `out` (RGBA8, opaque). Returns the pixel dimensions
-/// written. `out` is resized as needed; only the used prefix is meaningful.
-pub fn convert(frame: &Nv12Frame, opts: Options, out: &mut Vec<u8>) -> (u32, u32) {
-    let scale = if frame.crop.width > opts.max.0 || frame.crop.height > opts.max.1 {
-        2
-    } else {
-        1
-    };
-    let out_w = (frame.crop.width / scale).max(1);
-    let out_h = (frame.crop.height / scale).max(1);
-    let len = out_w as usize * out_h as usize * 4;
-    out.resize(len, 255);
-    // Single-threaded: per-frame thread spawning measured slower and, worse,
-    // highly variable under CPU load (which shows up as dropped frames).
-    convert_rows(frame, &opts, scale, out_w, 0..out_h, out);
-    (out_w, out_h)
+/// How often to halve, or divide otherwise, a picture that need not be larger
+/// than `wanted`.
+pub fn shrink_to(size: (u32, u32), wanted: (u32, u32)) -> u32 {
+    const MOST: u32 = 16;
+    (size.0 / wanted.0.max(1))
+        .min(size.1 / wanted.1.max(1))
+        .clamp(1, MOST)
 }
 
-fn convert_rows(
-    frame: &Nv12Frame,
-    opts: &Options,
-    scale: u32,
-    out_w: u32,
-    rows: Range<u32>,
-    out: &mut [u8],
-) {
-    let (kr, kb) = match opts.matrix {
-        Matrix::Bt601 => (0.299_f32, 0.114_f32),
-        Matrix::Bt709 => (0.2126_f32, 0.0722_f32),
-        Matrix::Bt2020 => (0.2627_f32, 0.0593_f32),
-    };
-    let kg = 1.0 - kr - kb;
-    let (y_scale, y_off, c_scale): (f32, i32, f32) = match opts.range {
-        SampleRange::Limited => (255.0 / 219.0, 16i32, 255.0 / 224.0),
-        SampleRange::Full => (1.0, 0i32, 1.0),
-    };
-    let y_scale = (y_scale * 256.0).round() as i32;
-    let q = |value: f32| (value * 256.0).round() as i32;
-    let r_v = q(2.0 * (1.0 - kr) * c_scale);
-    let b_u = q(2.0 * (1.0 - kb) * c_scale);
-    let g_u = q(2.0 * (1.0 - kb) * kb / kg * c_scale);
-    let g_v = q(2.0 * (1.0 - kr) * kr / kg * c_scale);
+/// The size of a picture of `crop` that is shrunk and turned.
+pub fn converted_size(crop: &Crop, shrink: u32, turn: Turn) -> (u32, u32) {
+    let side = |length: u32| (length / shrink).max(1);
+    turn.size((side(crop.width), side(crop.height)))
+}
 
-    let data: &[u8] = &frame.data;
-    let mut parts = Row::new(if scale == 1 { out_w as usize } else { 0 });
-    let mut chroma_of = None;
-    let stride = frame.stride;
-    let chroma_base = stride.saturating_mul(frame.height as usize);
-    let coded_w = frame.width as usize;
-    let coded_h = frame.height as usize;
-    let out_w_usize = out_w as usize;
-    let crop_x = frame.crop.x as usize;
-    let crop_y = frame.crop.y as usize;
+/// Factors from coded samples to colours.
+struct Factors {
+    light: f32,
+    red: f32,
+    green: (f32, f32),
+    blue: f32,
+    /// Where black is, of 8 bits.
+    black: i32,
+}
 
-    // One output row at a time into a slice; integer math and pre-sliced
-    // planes keep the inner loop free of bounds checks.
-    for (local, oy) in rows.enumerate() {
-        let sy = crop_y + oy as usize * scale as usize;
-        let row_start = local * out_w_usize * 4;
-        let row = &mut out[row_start..row_start + out_w_usize * 4];
-        if sy >= coded_h {
-            row.fill(0);
-            continue;
+impl Factors {
+    fn new(opts: &Options) -> Factors {
+        let (kr, kb) = match opts.matrix {
+            Matrix::Bt601 => (0.299_f32, 0.114_f32),
+            Matrix::Bt709 => (0.2126_f32, 0.0722_f32),
+            Matrix::Bt2020 => (0.2627_f32, 0.0593_f32),
+            Matrix::Smpte240 => (0.212_f32, 0.087_f32),
+        };
+        let kg = 1.0 - kr - kb;
+        let (light, c, black) = match opts.range {
+            SampleRange::Limited => (255.0 / 219.0, 255.0 / 224.0, 16),
+            SampleRange::Full => (1.0, 1.0, 0),
+        };
+        Factors {
+            light,
+            red: 2.0 * (1.0 - kr) * c,
+            green: (
+                2.0 * (1.0 - kb) * kb / kg * c,
+                2.0 * (1.0 - kr) * kr / kg * c,
+            ),
+            blue: 2.0 * (1.0 - kb) * c,
+            black,
         }
-        let y_row = &data[sy * stride..sy * stride + coded_w];
-        let chroma_row_base = chroma_base + (sy / 2) * stride;
-        if scale == 2 {
-            let y2 = if sy + 1 < coded_h {
-                Some(&data[(sy + 1) * stride..(sy + 1) * stride + coded_w])
-            } else {
-                None
-            };
-            for (ox, pixel) in row.chunks_exact_mut(4).enumerate() {
-                let sx = crop_x + ox * 2;
-                let mut sum = y_row[sx] as u32;
-                let mut count = 1u32;
-                if sx + 1 < coded_w {
-                    sum += y_row[sx + 1] as u32;
-                    count += 1;
-                }
-                if let Some(y2) = y2 {
-                    sum += y2[sx] as u32;
-                    count += 1;
-                    if sx + 1 < coded_w {
-                        sum += y2[sx + 1] as u32;
-                        count += 1;
+    }
+}
+
+/// Converts frame after frame. Keeps its tables and rows for the next one.
+#[derive(Default)]
+pub struct Converter {
+    rows: Row,
+    wide: Wide,
+    look: Option<ToScreen>,
+    /// A picture before its turn.
+    lying: Vec<u8>,
+}
+
+impl Converter {
+    /// Convert `frame` into `out` (RGBA8, opaque), each `shrink`² pixels to
+    /// one. Returns the pixel dimensions written. `out` is resized as needed.
+    pub fn convert(
+        &mut self,
+        frame: &Nv12Frame,
+        opts: &Options,
+        shrink: u32,
+        out: &mut Vec<u8>,
+    ) -> (u32, u32) {
+        let size = converted_size(&frame.crop, shrink, opts.turn);
+        out.resize(size.0 as usize * size.1 as usize * 4, 255);
+        if opts.turn == Turn::default() {
+            self.rows(frame, opts, shrink, out);
+            return size;
+        }
+        let mut lying = std::mem::take(&mut self.lying);
+        lying.resize(out.len(), 255);
+        self.rows(frame, opts, shrink, &mut lying);
+        let width = converted_size(&frame.crop, shrink, Turn::default()).0;
+        opts.turn.apply(&lying, width as usize, out);
+        self.lying = lying;
+        size
+    }
+
+    // Single-threaded: per-frame thread spawning measured slower and, worse,
+    // highly variable under CPU load (which shows up as dropped frames).
+    fn rows(&mut self, frame: &Nv12Frame, opts: &Options, shrink: u32, out: &mut [u8]) {
+        let width = converted_size(&frame.crop, shrink, Turn::default()).0 as usize;
+        let factors = Factors::new(opts);
+        let look = opts.look.needed().then(|| {
+            if self.look.as_ref().is_none_or(|look| look.look != opts.look) {
+                self.look = Some(ToScreen::new(opts.look));
+            }
+            self.look.as_ref().expect("made above")
+        });
+        let rows = out.chunks_exact_mut(width * 4).enumerate();
+        if shrink == 1 && !frame.deep && look.is_none() {
+            self.rows.resize(width);
+            let mut chroma_of = None;
+            for (y, row) in rows {
+                self.rows.convert(frame, &factors, y, &mut chroma_of, row);
+            }
+            return;
+        }
+        self.wide.resize(width);
+        for (y, row) in rows {
+            self.wide.read(frame, shrink as usize, y);
+            self.wide.colours(frame.deep, shrink as usize, &factors);
+            let [r, g, b] = &self.wide.colours;
+            match look {
+                Some(look) => look.row(r, g, b, row),
+                None => {
+                    let parts = r.iter().zip(g).zip(b);
+                    for (pixel, ((r, g), b)) in row.as_chunks_mut::<4>().0.iter_mut().zip(parts) {
+                        let narrow = |v: u16| ((u32::from(v) * 255 + 512) >> 10) as u8;
+                        *pixel = [narrow(*r), narrow(*g), narrow(*b), 255];
                     }
                 }
-                let cx = (sx / 2).min(coded_w.saturating_sub(1) / 2);
-                let cy = (sy / 2).min(coded_h.saturating_sub(2) / 2);
-                let uv = chroma_row_base.min(chroma_base + cy * stride) + cx * 2;
-                let y = sum / count;
-                paint_pixel(
-                    pixel,
-                    y as i32,
-                    data[uv] as i32,
-                    data[uv + 1] as i32,
-                    y_off,
-                    y_scale,
-                    r_v,
-                    g_u,
-                    g_v,
-                    b_u,
-                );
             }
+        }
+    }
+}
+
+/// Convert one `frame` in full. See [`Converter`] for more of them.
+pub fn convert(frame: &Nv12Frame, opts: Options, out: &mut Vec<u8>) -> (u32, u32) {
+    Converter::default().convert(frame, &opts, 1, out)
+}
+
+/// The row of a plane with this many rows that is nearest to `row`.
+fn within(row: usize, rows: usize) -> usize {
+    row.min(rows.saturating_sub(1))
+}
+
+/// One row on its way to RGBA in more than 8 bits: of deep samples, of
+/// several rows that become one, or for other colours than the screen's.
+#[derive(Default)]
+struct Wide {
+    /// Sums of the samples of each pixel.
+    luma: Vec<u32>,
+    blue: Vec<u32>,
+    red: Vec<u32>,
+    colours: [Vec<u16>; 3],
+}
+
+impl Wide {
+    fn resize(&mut self, width: usize) {
+        for sums in [&mut self.luma, &mut self.blue, &mut self.red] {
+            sums.resize(width, 0);
+        }
+        for colour in &mut self.colours {
+            colour.resize(width, 0);
+        }
+    }
+
+    /// Sum up what row `y` is made of.
+    fn read(&mut self, frame: &Nv12Frame, shrink: usize, y: usize) {
+        for sums in [&mut self.luma, &mut self.blue, &mut self.red] {
+            sums.fill(0);
+        }
+        let width = self.luma.len();
+        let (x, top) = (
+            frame.crop.x as usize,
+            frame.crop.y as usize + y * shrink,
+        );
+        let (coded_w, coded_h) = (frame.width as usize, frame.height as usize);
+        // (A picture narrower than its shrinking is one pixel wide.)
+        let count = (width * shrink).min(coded_w - x);
+        for row in top..top + shrink {
+            let row = frame.row(within(row, coded_h), x, count);
+            if frame.deep {
+                let samples = row.as_chunks::<2>().0;
+                add_up(samples, shrink, |s| u32::from(u16::from_le_bytes(s)), &mut self.luma);
+            } else {
+                add_up(row, shrink, u32::from, &mut self.luma);
+            }
+        }
+        let (across, chroma_top) = ((shrink / 2).max(1), top / 2);
+        for row in chroma_top..chroma_top + across {
+            let row = coded_h + within(row, coded_h / 2);
+            let row = frame.row(row, 0, coded_w.next_multiple_of(2));
+            if frame.deep {
+                let pairs = row.as_chunks::<4>().0;
+                let pair = |p: [u8; 4]| {
+                    let sample = |a, b| u32::from(u16::from_le_bytes([a, b]));
+                    (sample(p[0], p[1]), sample(p[2], p[3]))
+                };
+                self.add_chroma(pairs, x, shrink, pair);
+            } else {
+                let pair = |p: [u8; 2]| (u32::from(p[0]), u32::from(p[1]));
+                self.add_chroma(row.as_chunks::<2>().0, x, shrink, pair);
+            }
+        }
+    }
+
+    fn add_chroma<T: Copy>(
+        &mut self,
+        pairs: &[T],
+        x: usize,
+        shrink: usize,
+        read: impl Fn(T) -> (u32, u32),
+    ) {
+        let sums = self.blue.iter_mut().zip(&mut self.red).enumerate();
+        for (column, (blue, red)) in sums {
+            let first = (x + column * shrink) / 2;
+            for at in first..first + (shrink / 2).max(1) {
+                let (u, v) = read(pairs[within(at, pairs.len())]);
+                *blue += u;
+                *red += v;
+            }
+        }
+    }
+
+    /// Colours of 10 bits from the sums.
+    fn colours(&mut self, deep: bool, shrink: usize, factors: &Factors) {
+        // A sum's part of the 10-bit value.
+        let unit = if deep { 1.0 / 64.0 } else { 4.0 };
+        let white = if deep && factors.black == 0 {
+            1.0
         } else {
-            // Two rows share their chroma: what it adds is worked out once.
-            let cy = (sy / 2).min(coded_h.saturating_sub(2) / 2);
-            if chroma_of != Some(cy) {
-                chroma_of = Some(cy);
-                let uv_row = &data[chroma_base + cy * stride..][..coded_w.next_multiple_of(2)];
-                let add = |u: i32, v: i32, half: i32| ((u + v + half) >> 8) as i16;
-                parts.r.add(uv_row, crop_x, |_, v| add(0, r_v * v, 128));
-                parts
-                    .g
-                    .add(uv_row, crop_x, |u, v| -add(g_u * u, g_v * v, 128));
-                parts.b.add(uv_row, crop_x, |u, _| add(b_u * u, 0, 128));
+            (LEVELS - 1) as f32 / 1020.0
+        };
+        let luma = unit * white / (shrink * shrink) as f32;
+        let chroma = unit * white / ((shrink / 2).max(1) as f32).powi(2);
+        let (light, black) = (
+            luma * factors.light,
+            factors.black as f32 * 4.0 * white * factors.light,
+        );
+        let middle = 512.0 * white;
+        let (red, blue) = (factors.red, factors.blue);
+        let (green_u, green_v) = factors.green;
+        let round = |value: f32| {
+            // Adding it leaves the rounded value in the lowest bits.
+            const WHOLE: f32 = 12_582_912.0;
+            (value.clamp(0.0, (LEVELS - 1) as f32) + WHOLE).to_bits() as u16
+        };
+        let [r, g, b] = &mut self.colours;
+        let sums = self.luma.iter().zip(&self.blue).zip(&self.red);
+        let out = r.iter_mut().zip(g).zip(b);
+        for (((r, g), b), ((y, u), v)) in out.zip(sums) {
+            let y = *y as i32 as f32 * light - black;
+            let u = *u as i32 as f32 * chroma - middle;
+            let v = *v as i32 as f32 * chroma - middle;
+            *r = round(y + red * v);
+            *g = round(y - green_u * u - green_v * v);
+            *b = round(y + blue * u);
+        }
+    }
+}
+
+/// Add each `shrink` samples to their sum.
+fn add_up<T: Copy>(samples: &[T], shrink: usize, read: impl Fn(T) -> u32, sums: &mut [u32]) {
+    fn each<const N: usize, T: Copy>(
+        samples: &[T],
+        read: impl Fn(T) -> u32,
+        sums: &mut [u32],
+    ) {
+        for (sum, group) in sums.iter_mut().zip(samples.as_chunks::<N>().0) {
+            *sum += group.iter().map(|s| read(*s)).sum::<u32>();
+        }
+    }
+    match shrink {
+        1 => each::<1, T>(samples, read, sums),
+        2 => each::<2, T>(samples, read, sums),
+        3 => each::<3, T>(samples, read, sums),
+        4 => each::<4, T>(samples, read, sums),
+        _ => {
+            for (sum, group) in sums.iter_mut().zip(samples.chunks(shrink)) {
+                // (Only a very narrow picture ends in a shorter group.)
+                let total: u32 = group.iter().map(|s| read(*s)).sum();
+                *sum += total * shrink as u32 / group.len() as u32;
             }
-            let y_row = &y_row[crop_x..][..out_w_usize];
-            for (light, y) in parts.light.iter_mut().zip(y_row) {
-                *light = (((i32::from(*y) - y_off) * y_scale + 128) >> 8) as i16;
-            }
-            parts.write(row);
         }
     }
 }
 
 /// One of the colours of a row.
+#[derive(Default)]
 struct Plane {
     /// What the chroma adds, a value per pixel and one more.
     add: Vec<i16>,
@@ -274,8 +525,9 @@ impl Plane {
     }
 }
 
-/// One row on its way to RGBA, step by step: each a loop the compiler turns
-/// into vector code.
+/// One row on its way to RGBA in 8 bits, step by step: each a loop the
+/// compiler turns into vector code.
+#[derive(Default)]
 struct Row {
     light: Vec<i16>,
     r: Plane,
@@ -283,18 +535,53 @@ struct Row {
     b: Plane,
 }
 
+/// In 1/256.
+fn fixed(factor: f32) -> i32 {
+    (factor * 256.0).round() as i32
+}
+
 impl Row {
-    fn new(width: usize) -> Row {
-        let plane = || Plane {
-            add: vec![0; width + 2],
-            out: vec![0; width],
-        };
-        Row {
-            light: vec![0; width],
-            r: plane(),
-            g: plane(),
-            b: plane(),
+    fn resize(&mut self, width: usize) {
+        self.light.resize(width, 0);
+        for plane in [&mut self.r, &mut self.g, &mut self.b] {
+            plane.add.resize(width + 2, 0);
+            plane.out.resize(width, 0);
         }
+    }
+
+    /// Row `y` of the picture. `chroma_of`: the chroma row that is worked
+    /// out; two rows share it.
+    fn convert(
+        &mut self,
+        frame: &Nv12Frame,
+        factors: &Factors,
+        y: usize,
+        chroma_of: &mut Option<usize>,
+        out: &mut [u8],
+    ) {
+        let (x, y) = (frame.crop.x as usize, frame.crop.y as usize + y);
+        let (coded_w, coded_h) = (frame.width as usize, frame.height as usize);
+        if y >= coded_h {
+            out.fill(0);
+            return;
+        }
+        let cy = within(y / 2, coded_h / 2);
+        if *chroma_of != Some(cy) {
+            *chroma_of = Some(cy);
+            let uv = frame.row(coded_h + cy, 0, coded_w.next_multiple_of(2));
+            let (red, blue) = (fixed(factors.red), fixed(factors.blue));
+            let green = (fixed(factors.green.0), fixed(factors.green.1));
+            let part = |sum: i32| ((sum + 128) >> 8) as i16;
+            self.r.add(uv, x, |_, v| part(red * v));
+            self.g.add(uv, x, |u, v| -part(green.0 * u + green.1 * v));
+            self.b.add(uv, x, |u, _| part(blue * u));
+        }
+        let (scale, black) = (fixed(factors.light), factors.black);
+        let luma = frame.row(y, x, self.light.len());
+        for (light, y) in self.light.iter_mut().zip(luma) {
+            *light = (((i32::from(*y) - black) * scale + 128) >> 8) as i16;
+        }
+        self.write(out);
     }
 
     fn write(&mut self, row: &mut [u8]) {
@@ -306,32 +593,6 @@ impl Row {
             pixel.copy_from_slice(&u32::from_le_bytes([*r, *g, *b, 255]).to_le_bytes());
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn paint_pixel(
-    pixel: &mut [u8],
-    y: i32,
-    u: i32,
-    v: i32,
-    y_off: i32,
-    y_scale: i32,
-    r_v: i32,
-    g_u: i32,
-    g_v: i32,
-    b_u: i32,
-) {
-    let yv = ((y - y_off) * y_scale + 128) >> 8;
-    let uu = u - 128;
-    let vv = v - 128;
-    let r = yv + ((r_v * vv + 128) >> 8);
-    let g = yv - ((g_u * uu + g_v * vv + 128) >> 8);
-    let b = yv + ((b_u * uu + 128) >> 8);
-    pixel[0] = r.clamp(0, 255) as u8;
-    pixel[1] = g.clamp(0, 255) as u8;
-    pixel[2] = b.clamp(0, 255) as u8;
-    pixel[3] = 255;
 }
 
 #[cfg(test)]
@@ -427,6 +688,20 @@ mod tests {
         assert!(g <= 16, "green {g}");
     }
 
+    /// The formula of BT.709 in limited range, in 1/256.
+    fn formula(y: u8, u: u8, v: u8) -> [u8; 4] {
+        let (y, u, v) = (i32::from(y), i32::from(u) - 128, i32::from(v) - 128);
+        let light = ((y - 16) * 298 + 128) >> 8;
+        let add = |sum: i32| (sum + 128) >> 8;
+        let colours = [
+            light + add(459 * v),
+            light - add(55 * u + 136 * v),
+            light + add(541 * u),
+        ];
+        let [r, g, b] = colours.map(|c| c.clamp(0, 255) as u8);
+        [r, g, b, 255]
+    }
+
     /// The fast rows give what the formula gives, pixel by pixel.
     #[test]
     fn rows_are_exact_for_every_crop() {
@@ -458,25 +733,23 @@ mod tests {
                 ..Options::default()
             };
             convert(&frame, opts, &mut out);
-            // BT.709, limited range, in 1/256.
             for (i, got) in out.chunks_exact(4).enumerate() {
                 let (px, py) = (x as usize + i % width as usize, 1 + i / width as usize);
                 let uv = w * h + py / 2 * w + px / 2 * 2;
-                let mut expected = [0; 4];
-                paint_pixel(
-                    &mut expected,
-                    i32::from(data[py * w + px]),
-                    i32::from(data[uv]),
-                    i32::from(data[uv + 1]),
-                    16,
-                    298,
-                    459,
-                    55,
-                    136,
-                    541,
-                );
+                let expected = formula(data[py * w + px], data[uv], data[uv + 1]);
                 assert_eq!(got, expected, "{crop:?} pixel {i}");
             }
+            // The same picture in 16 bits.
+            let deep = Nv12Frame {
+                stride: 2 * w,
+                deep: true,
+                data: data.iter().flat_map(|&v| [0, v]).collect::<Vec<_>>().into(),
+                ..frame
+            };
+            let mut wide = Vec::new();
+            convert(&deep, opts, &mut wide);
+            let off = out.iter().zip(&wide).map(|(a, b)| a.abs_diff(*b));
+            assert!(off.max() <= Some(2), "{crop:?}");
         }
     }
 
@@ -516,13 +789,59 @@ mod tests {
             }
         }
         let mut out = Vec::new();
-        let opts = Options {
-            max: (2, 2),
-            ..Options::default()
-        };
-        assert_eq!(convert(&frame, opts, &mut out), (2, 2));
+        let mut converter = Converter::default();
+        let opts = Options::default();
+        assert_eq!(converter.convert(&frame, &opts, 2, &mut out), (2, 2));
         // Left column averaged (16,16,16,16) -> black; right -> white.
         assert_eq!(pixel(&out, 2, 0, 0), (0, 0, 0));
         assert_eq!(pixel(&out, 2, 1, 1), (255, 255, 255));
+        // Half black, half white.
+        assert_eq!(converter.convert(&frame, &opts, 4, &mut out), (1, 1));
+        assert!((127..=128).contains(&out[0]), "{}", out[0]);
+        assert_eq!(converter.convert(&frame, &opts, 16, &mut out), (1, 1));
+        assert_eq!(out.len(), 4);
+    }
+
+    #[test]
+    fn pictures_shrink_to_what_is_shown() {
+        assert_eq!(shrink_to((1920, 1080), (1920, 1080)), 1);
+        assert_eq!(shrink_to((1920, 1080), (961, 540)), 1);
+        assert_eq!(shrink_to((1920, 1080), (640, 360)), 3);
+        assert_eq!(shrink_to((1920, 1080), (0, 0)), 16);
+    }
+
+    /// `ab/cd/ef` after each turn, as Chromium shows such files.
+    #[test]
+    fn turned_pictures_stand_upright() {
+        let from: Vec<u8> = b"abcdef".iter().flat_map(|&c| [c; 4]).collect();
+        let turned = |turn: Turn| {
+            let mut out = vec![0; from.len()];
+            turn.apply(&from, 2, &mut out);
+            String::from_utf8(out.iter().copied().step_by(4).collect()).unwrap()
+        };
+        const ONE: i32 = 1 << 16;
+        for (matrix, expected) in [
+            ([ONE, 0, 0, ONE], "abcdef"),
+            // Quarter turns: clockwise, half, counter-clockwise.
+            ([0, ONE, -ONE, 0], "ecafdb"),
+            ([-ONE, 0, 0, -ONE], "fedcba"),
+            ([0, -ONE, ONE, 0], "bdface"),
+            // Mirrored.
+            ([-ONE, 0, 0, ONE], "badcfe"),
+            ([ONE, 0, 0, -ONE], "efcdab"),
+            // Not a quarter turn.
+            ([46341, 46341, -46341, 46341], "abcdef"),
+        ] {
+            assert_eq!(turned(Turn::from_matrix(matrix)), expected, "{matrix:?}");
+        }
+        assert_eq!(turned(Turn::from_degrees(90.0, false)), "bdface");
+        assert_eq!(turned(Turn::from_degrees(-90.0, false)), "ecafdb");
+        assert_eq!(turned(Turn::from_degrees(0.0, true)), "badcfe");
+        assert_eq!(turned(Turn::from_degrees(90.0, true)), "fdbeca");
+        for odd in [30.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(Turn::from_degrees(odd, false), Turn::default());
+        }
+        let quarter = Turn::from_degrees(90.0, false);
+        assert_eq!(quarter.size((3, 2)), (2, 3));
     }
 }

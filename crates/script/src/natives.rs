@@ -52,6 +52,8 @@ const WASM: &str = include_str!("wasm.js");
 /// The media stream chunks (`mstream`: streams, tracks, capture devices;
 /// `recorder`: `MediaRecorder`).
 const MSTREAM: &str = include_str!("mstream.js");
+/// The WebCodecs chunk (its own file: only pages that use it pay for it).
+const CODECS: &str = include_str!("codecs.js");
 /// The WebSocket/EventSource chunk (its own file: only pages that use them
 /// pay for it).
 const WS: &str = include_str!("ws.js");
@@ -84,6 +86,7 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "rtc" => RTC,
         "mstream" | "recorder" => MSTREAM,
         "webgl" => WEBGL,
+        "codecs" | "tracks" => CODECS,
         "sw" | "swglobal" | "swmore" => SW,
         "worker" => MESSAGING,
         "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" | "realms" => INTERFACES,
@@ -5168,6 +5171,19 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     // `canvas.rs`).
     def!("canvas", |sh, ctx: Ctx<'js>| -> Result<Object<'js>> {
         crate::canvas::install(&ctx, &sh)
+    });
+    // WebCodecs natives, built when the `codecs` chunk first loads (see
+    // `codecs.rs`).
+    def!("codecs", |sh, ctx: Ctx<'js>| -> Result<Object<'js>> {
+        let page = sh.clone();
+        let realm = crate::codecs::Realm {
+            services: sh.services.clone(),
+            hub: sh.hub.clone(),
+            id: Rc::new(move || page.hub_realm()),
+            handles: sh.canvas_handles.clone(),
+            page: Some(sh.clone()),
+        };
+        crate::codecs::install(&ctx, realm)
     });
     // Software WebGL natives, built when the `webgl` chunk first loads (see
     // `webgl/mod.rs`).

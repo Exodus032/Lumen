@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use super::boxes::{self, Reader};
 use super::moov::{self, Codec, Kind, Trex};
+use crate::convert::Turn;
 
 /// Samples accepted from the `moof`s of one append: hours of audio.
 /// A `trun` states its count without spending bytes on each sample.
@@ -23,6 +24,8 @@ pub struct FragTrack {
     pub codec: Option<Codec>,
     pub width: u32,
     pub height: u32,
+    /// From the stored picture to the shown one.
+    pub turn: Turn,
     pub trex: Trex,
     /// First edit's `media_time` (ticks presentation starts at).
     pub edit_start: i64,
@@ -183,6 +186,7 @@ impl SegmentParser {
                                 codec: t.codec.clone(),
                                 width,
                                 height,
+                                turn: t.turn,
                                 trex: t.trex,
                                 edit_start: t.edit_start,
                             }

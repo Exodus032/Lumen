@@ -53,6 +53,11 @@ impl Handles {
         self.owned.contains(&handle) || self.lent.contains_key(&handle)
     }
 
+    /// Script of this realm made surface `handle`.
+    pub(crate) fn add(&mut self, handle: u32) {
+        self.owned.insert(handle);
+    }
+
     /// The surface of `element`.
     pub(crate) fn of_element(&self, element: NodeId) -> Option<u32> {
         let found = self.lent.iter().find(|(_, e)| **e == Some(element));
@@ -123,6 +128,7 @@ fn in_transit() -> MutexGuard<'static, HashMap<String, Surface>> {
 
 /// Nobody will receive the surface sent under `ticket`.
 pub(crate) fn discard(ticket: &str) {
+    crate::codecs::discard(ticket);
     let surface = in_transit().remove(ticket);
     if let Some(surface) = surface.filter(|s| s.owned) {
         surface.canvas.release(surface.handle);

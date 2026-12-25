@@ -1,16 +1,30 @@
-//! The shared video surface: double-buffered RGBA frames plus the serial the
-//! shell uses to detect changes.
+//! The shared video surface: the current picture as RGBA, no larger than it is
+//! shown, plus the serial the shell uses to detect changes.
+//!
+//! The decoder's frame stays next to a picture that is smaller than it, or
+//! instead of one that nobody looks at: whoever asks for more later gets it
+//! converted then.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lumen_common::image::{DecodedImage, ImageRef};
 use lumen_common::media::{ControlsState, MediaPart, VideoSurface};
 use lumen_common::tracks::{PixelFormat, VideoFrame};
 
+use crate::convert::{Converter, Crop, Nv12Frame, Options, converted_size, shrink_to};
+use crate::frame_queue::Decoded;
+use crate::mp4::Matrix;
+
 /// The matrix of a packed frame: any, as long as both ways use the same.
 const PACKED_BT709: bool = true;
+/// Most pixels of a picture for the screen (halved, a 4K video fits), and of
+/// one for script.
+const MOST_SHOWN: u64 = 2560 * 1440;
+const MOST_READ: u64 = 4096 * 2304;
+/// Script that draws the video wants its next pictures whole, too.
+const READ_WHOLE_MS: u64 = 500;
 
 /// Milliseconds since the process started-ish (monotonic enough for the
 /// "was the surface read recently?" heuristic; wall-clock jumps only make
@@ -22,9 +36,64 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// The current picture.
+#[derive(Default)]
+struct Pictures {
+    image: Option<ImageRef>,
+    /// How often `image` is smaller than `source`.
+    shrink: u32,
+    /// What it was made of, unless it has all of it.
+    source: Option<Decoded>,
+    converter: Converter,
+}
+
+impl Pictures {
+    /// Make `image` of `source`, whose memory is free if it has all of it.
+    fn convert(&mut self, shrink: u32, clean: bool) -> Option<Decoded> {
+        let source = self.source.take()?;
+        let size = converted_size(&source.frame.crop, shrink, source.opts.turn);
+        let mut image = writable(self.image.take(), size);
+        let decoded = Arc::get_mut(&mut image).expect("sole reference");
+        decoded.origin_clean = clean;
+        self.converter
+            .convert(&source.frame, &source.opts, shrink, &mut decoded.pixels);
+        self.image = Some(image);
+        self.shrink = shrink;
+        if shrink == 1 {
+            return Some(source);
+        }
+        self.source = Some(source);
+        None
+    }
+}
+
+/// An image to fill. The previous one is reused in place when nothing else
+/// holds a reference to it (the shell released it), so steady playback does
+/// not allocate per frame.
+fn writable(previous: Option<ImageRef>, (width, height): (u32, u32)) -> ImageRef {
+    let needed = width as usize * height as usize * 4;
+    if let Some(mut old) = previous
+        && let Some(decoded) = Arc::get_mut(&mut old)
+    {
+        (decoded.width, decoded.height) = (width, height);
+        if decoded.pixels.len() < needed / 2 || decoded.pixels.len() > needed * 2 {
+            // (A much smaller picture gives the memory back.)
+            decoded.pixels = Vec::new();
+        }
+        decoded.pixels.resize(needed, 0);
+        return old;
+    }
+    Arc::new(DecodedImage::raster(width, height, vec![0; needed]))
+}
+
 /// State shared between a player's threads and the page/paint/shell.
 pub struct SharedSurface {
-    frame: Mutex<Option<ImageRef>>,
+    pictures: Mutex<Pictures>,
+    /// How large the picture is shown, in device pixels: `width << 32 |
+    /// height`, 0 = unknown.
+    shown: AtomicU64,
+    /// Last time script asked for the whole picture.
+    whole_read_ms: AtomicU64,
     /// Bumped whenever the frame or controls change.
     serial: AtomicU64,
     /// `width << 32 | height`, 0 = unknown.
@@ -34,8 +103,6 @@ pub struct SharedSurface {
     /// Last time `current_frame()` was called.
     last_read_ms: AtomicU64,
     presented: AtomicBool,
-    /// The current frame at half the memory while nobody looks at it.
-    packed: Mutex<Option<VideoFrame>>,
     /// Played or moved to a position: the poster is over.
     touched: AtomicBool,
     /// Part of the media came from another origin without CORS: script may
@@ -52,14 +119,15 @@ impl Default for SharedSurface {
 impl SharedSurface {
     pub fn new() -> SharedSurface {
         SharedSurface {
-            frame: Mutex::new(None),
+            pictures: Mutex::default(),
+            shown: AtomicU64::new(0),
+            whole_read_ms: AtomicU64::new(0),
             serial: AtomicU64::new(0),
             size: AtomicU64::new(0),
             controls: Mutex::new(ControlsState::default()),
             focused: Mutex::new(None),
             last_read_ms: AtomicU64::new(0),
             presented: AtomicBool::new(false),
-            packed: Mutex::new(None),
             touched: AtomicBool::new(false),
             opaque: AtomicBool::new(false),
         }
@@ -82,51 +150,96 @@ impl SharedSurface {
         self.opaque.load(Ordering::Acquire)
     }
 
+    fn pictures(&self) -> MutexGuard<'_, Pictures> {
+        self.pictures.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Publish a new frame. `convert` writes RGBA8 into the reused buffer.
-    ///
-    /// The previous image is reused in place when nothing else holds a
-    /// reference to it (the shell released it), so steady playback does not
-    /// allocate per frame.
     pub fn present_with(&self, width: u32, height: u32, convert: impl FnOnce(&mut Vec<u8>)) {
         if width == 0 || height == 0 {
             return;
         }
-        let mut slot = self.frame.lock().unwrap_or_else(|e| e.into_inner());
-        self.packed.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let previous = slot.take();
-        let mut image = match previous {
-            Some(old) if Arc::strong_count(&old) == 1 => {
-                let mut old = old;
-                let decoded = Arc::get_mut(&mut old).expect("sole reference");
-                let needed = width as usize * height as usize * 4;
-                decoded.width = width;
-                decoded.height = height;
-                if decoded.pixels.len() != needed {
-                    decoded.pixels.resize(needed, 0);
-                }
-                old
-            }
-            _ => Arc::new(DecodedImage::raster(
-                width,
-                height,
-                vec![0u8; width as usize * height as usize * 4],
-            )),
-        };
-        {
-            let decoded = Arc::get_mut(&mut image).expect("fresh image");
-            decoded.origin_clean = !self.is_opaque();
-            convert(&mut decoded.pixels);
-            debug_assert_eq!(decoded.pixels.len(), width as usize * height as usize * 4);
-        }
-        *slot = Some(image);
+        let mut pictures = self.pictures();
+        pictures.source = None;
+        pictures.shrink = 1;
+        let mut image = writable(pictures.image.take(), (width, height));
+        let decoded = Arc::get_mut(&mut image).expect("sole reference");
+        decoded.origin_clean = !self.is_opaque();
+        convert(&mut decoded.pixels);
+        debug_assert_eq!(decoded.pixels.len(), width as usize * height as usize * 4);
+        pictures.image = Some(image);
         self.serial.fetch_add(1, Ordering::Release);
         self.presented.store(true, Ordering::Release);
     }
 
-    /// Keep the current frame as NV12 until somebody looks at it.
+    /// Publish a decoded frame. Returns one the decoder may use again.
+    pub fn present(&self, picture: Decoded) -> Option<Decoded> {
+        let mut pictures = self.pictures();
+        let old = pictures.source.replace(picture);
+        let shrink = self.shrink(&pictures, self.read_whole_recently())?;
+        let done = pictures.convert(shrink, !self.is_opaque());
+        self.serial.fetch_add(1, Ordering::Release);
+        self.presented.store(true, Ordering::Release);
+        old.or(done)
+    }
+
+    /// The same while nobody looks: no work.
+    pub fn present_unseen(&self, picture: Decoded) -> Option<Decoded> {
+        let mut pictures = self.pictures();
+        pictures.image = None;
+        pictures.source.replace(picture)
+    }
+
+    /// How much smaller than its source the picture may be, for the screen or
+    /// for script.
+    fn shrink(&self, pictures: &Pictures, whole: bool) -> Option<u32> {
+        let source = pictures.source.as_ref()?;
+        let crop = &source.frame.crop;
+        let turn = source.opts.turn;
+        let shown = self.shown.load(Ordering::Acquire);
+        let (mut shrink, most) = if whole {
+            (1, MOST_READ)
+        } else if shown == 0 {
+            (1, MOST_SHOWN)
+        } else {
+            let wanted = ((shown >> 32) as u32, shown as u32);
+            (shrink_to(turn.size((crop.width, crop.height)), wanted), MOST_SHOWN)
+        };
+        let pixels = |shrink| {
+            let (width, height) = converted_size(crop, shrink, turn);
+            u64::from(width) * u64::from(height)
+        };
+        while pixels(shrink) > most {
+            shrink += 1;
+        }
+        Some(shrink)
+    }
+
+    /// The current picture, converted now if there is none or too small a one.
+    fn picture(&self, whole: bool) -> Option<ImageRef> {
+        let mut pictures = self.pictures();
+        if let Some(shrink) = self.shrink(&pictures, whole)
+            && (pictures.image.is_none() || pictures.shrink > shrink)
+        {
+            pictures.convert(shrink, !self.is_opaque());
+        }
+        pictures.image.clone()
+    }
+
+    fn read_whole_recently(&self) -> bool {
+        let last = self.whole_read_ms.load(Ordering::Acquire);
+        last != 0 && now_ms().saturating_sub(last) <= READ_WHOLE_MS
+    }
+
+    /// Keep the current picture at half the memory or less until somebody
+    /// looks at it.
     pub fn pack(&self) {
-        let mut slot = self.frame.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(image) = slot.as_ref() else {
+        let mut pictures = self.pictures();
+        if pictures.source.is_some() {
+            pictures.image = None;
+            return;
+        }
+        let Some(image) = pictures.image.as_ref() else {
             return;
         };
         let (width, height) = (image.width, image.height);
@@ -139,42 +252,39 @@ impl SharedSurface {
             format: PixelFormat::Rgba,
             bt709: PACKED_BT709,
             timestamp_us: 0,
-            data: match Arc::try_unwrap(slot.take().expect("checked")) {
+            data: match Arc::try_unwrap(pictures.image.take().expect("checked")) {
                 Ok(image) => image.pixels,
                 Err(shared) => shared.pixels.clone(),
             },
         };
         let mut data = Vec::new();
         crate::yuv::to_nv12(&rgba, PACKED_BT709, &mut data);
-        *self.packed.lock().unwrap_or_else(|e| e.into_inner()) = Some(VideoFrame {
-            format: PixelFormat::Nv12,
-            data,
-            ..rgba
+        pictures.source = Some(Decoded {
+            frame: Nv12Frame {
+                width,
+                height,
+                stride: width as usize,
+                crop: Crop {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+                data: data.into(),
+                ..Nv12Frame::default()
+            },
+            opts: Options {
+                matrix: Matrix::Bt709,
+                ..Options::default()
+            },
         });
-    }
-
-    /// The current frame, unpacked.
-    fn frame(&self) -> Option<ImageRef> {
-        let mut slot = self.frame.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_none() {
-            let packed = self
-                .packed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()?;
-            let mut pixels = Vec::new();
-            crate::yuv::to_rgba(&packed, &mut pixels);
-            let mut image = DecodedImage::raster(packed.width, packed.height, pixels);
-            image.origin_clean = !self.is_opaque();
-            *slot = Some(Arc::new(image));
-        }
-        slot.clone()
     }
 
     /// Drop the current frame (e.g. after a seek until the first new frame).
     pub fn clear_frame(&self) {
-        let mut slot = self.frame.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.take().is_some() {
+        let mut pictures = self.pictures();
+        let had = pictures.image.take().is_some() | pictures.source.take().is_some();
+        if had {
             self.serial.fetch_add(1, Ordering::Release);
         }
     }
@@ -251,7 +361,19 @@ impl std::fmt::Debug for Surface {
 impl VideoSurface for Surface {
     fn current_frame(&self) -> Option<ImageRef> {
         self.0.last_read_ms.store(now_ms(), Ordering::Release);
-        self.0.frame()
+        self.0.picture(false)
+    }
+
+    fn whole_frame(&self) -> Option<ImageRef> {
+        let now = now_ms();
+        self.0.last_read_ms.store(now, Ordering::Release);
+        self.0.whole_read_ms.store(now, Ordering::Release);
+        self.0.picture(true)
+    }
+
+    fn shown_at(&self, width: u32, height: u32) {
+        let size = u64::from(width) << 32 | u64::from(height);
+        self.0.shown.store(size, Ordering::Release);
     }
 
     fn serial(&self) -> u64 {
@@ -306,6 +428,63 @@ mod tests {
         });
         assert_eq!(surface.serial(), before + 1);
         assert_eq!(surface.current_frame().unwrap().pixels[0], 9);
+    }
+
+    fn decoded(width: u32, height: u32, luma: u8) -> Decoded {
+        let mut data = vec![luma; (width * height) as usize];
+        data.resize(data.len() * 3 / 2, 128);
+        Decoded {
+            frame: Nv12Frame {
+                width,
+                height,
+                stride: width as usize,
+                crop: Crop {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+                data: data.into(),
+                ..Nv12Frame::default()
+            },
+            opts: Options::default(),
+        }
+    }
+
+    #[test]
+    fn pictures_are_as_large_as_they_are_shown() {
+        let surface = Surface::new();
+        let size = |image: ImageRef| (image.width, image.height, image.pixels[0]);
+        // All of it is on screen: the decoder gets its memory back.
+        assert!(surface.0.present(decoded(64, 32, 235)).is_some());
+        assert_eq!(size(surface.current_frame().unwrap()), (64, 32, 255));
+        surface.shown_at(20, 10);
+        assert!(surface.0.present(decoded(64, 32, 16)).is_none());
+        assert_eq!(size(surface.current_frame().unwrap()), (21, 10, 0));
+        // Script gets it whole, now and from the next frame on.
+        assert_eq!(size(surface.whole_frame().unwrap()), (64, 32, 0));
+        assert!(surface.0.present(decoded(64, 32, 235)).is_some());
+        assert_eq!(size(surface.current_frame().unwrap()), (64, 32, 255));
+        // Shown larger before the next frame comes.
+        surface.0.whole_read_ms.store(0, Ordering::Release);
+        assert!(surface.0.present(decoded(64, 32, 16)).is_none());
+        surface.shown_at(64, 32);
+        assert_eq!(size(surface.current_frame().unwrap()), (64, 32, 0));
+    }
+
+    #[test]
+    fn unseen_pictures_cost_no_work_until_somebody_looks() {
+        let surface = Surface::new();
+        surface.0.present(decoded(64, 32, 16));
+        assert!(surface.0.present_unseen(decoded(64, 32, 235)).is_none());
+        assert!(surface.0.present_unseen(decoded(64, 32, 235)).is_some());
+        assert!(surface.0.pictures().image.is_none());
+        assert_eq!(surface.current_frame().unwrap().pixels[0], 255);
+        // Packed and unpacked it looks the same.
+        surface.0.pack();
+        assert!(surface.0.pictures().image.is_none());
+        let image = surface.current_frame().unwrap();
+        assert_eq!((image.width, image.pixels[0]), (64, 255));
     }
 
     #[test]

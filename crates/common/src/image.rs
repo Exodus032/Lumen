@@ -297,6 +297,22 @@ impl AnimatedImage {
         self.frames.len()
     }
 
+    /// Times to play through; 0 = forever.
+    pub fn plays(&self) -> u32 {
+        self.plays
+    }
+
+    /// Frame `index` whatever the time is: its pixels as
+    /// [`Self::frame_pixels_at`] gives them, when it starts and how long it
+    /// stays.
+    pub fn frame(&self, index: usize) -> Option<(Arc<Vec<u8>>, Duration, Duration)> {
+        let delay = self.frames.get(index)?.delay;
+        let mut composite = self.composite.lock().unwrap_or_else(|e| e.into_inner());
+        self.composite_to(&mut composite, index);
+        let pixels = Arc::clone(&composite.frame.as_ref()?.1);
+        Some((pixels, Duration::from_millis(self.starts[index]), delay))
+    }
+
     /// Index of the frame shown at `now` (the last frame once a finite
     /// animation has finished). Starts the animation clock on first use.
     pub fn frame_index_at(&self, now: Instant) -> usize {

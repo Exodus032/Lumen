@@ -1297,8 +1297,14 @@ impl WorkerThread {
             | HubEvent::NotificationEvent { .. }
             | HubEvent::Platform { .. }
             | HubEvent::Track { .. }
+            | HubEvent::TrackData { .. }
             | HubEvent::MediaDevices
             | HubEvent::Recorder { .. } => {}
+            HubEvent::Codec { id, event } => {
+                if let Err(e) = crate::codecs::deliver(ctx, i, id, &event) {
+                    self.report_error(ctx, i, e);
+                }
+            }
             HubEvent::WebGlEvicted => {
                 self.call::<_, ()>(ctx, i, "glEvicted", ());
             }
@@ -2101,6 +2107,24 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
                     sh.canvas_handles.clone(),
                     Rc::new(move || page.wake_page()),
                 )
+            })?,
+        )?;
+    }
+    // WebCodecs (the `codecs` chunk).
+    {
+        let sh = s.clone();
+        n.set(
+            "codecs",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Object<'js>> {
+                let worker = sh.clone();
+                let realm = crate::codecs::Realm {
+                    services: sh.services.clone(),
+                    hub: sh.hub.clone(),
+                    id: Rc::new(move || worker.hub_realm()),
+                    handles: sh.canvas_handles.clone(),
+                    page: None,
+                };
+                crate::codecs::install(&ctx, realm)
             })?,
         )?;
     }

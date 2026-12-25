@@ -172,13 +172,63 @@ fn reference_set(r: &mut BitReader<'_>, index: u32, previous: &[i64]) -> Option<
     (offsets.len() <= 2 * MOST as usize).then_some(offsets)
 }
 
+/// The brightest value a keyframe's messages state: that of the pictures, or
+/// failing that of the mastering display.
+pub(crate) fn peak(mut data: &[u8], nal_len: u8) -> Option<Colour> {
+    const PREFIX_SEI: u8 = 39;
+    const MASTERING_DISPLAY: u32 = 137;
+    const LIGHT_LEVEL: u32 = 144;
+    let (mut most, mut mastered) = (None, None);
+    while let Some((prefix, rest)) = data.split_at_checked(usize::from(nal_len)) {
+        let len = prefix.iter().fold(0, |n, b| n << 8 | usize::from(*b));
+        let (unit, rest) = rest.split_at_checked(len)?;
+        data = rest;
+        if unit.first().is_none_or(|b| b >> 1 & 0x3f != PREFIX_SEI) {
+            continue;
+        }
+        let messages = unescape(unit.get(2..)?);
+        let mut left = &messages[..];
+        // (The end is a single bit.)
+        while left.len() > 2 {
+            let mut number = || {
+                let mut sum = 0u32;
+                loop {
+                    let (&byte, rest) = left.split_first()?;
+                    left = rest;
+                    sum += u32::from(byte);
+                    if byte != 255 {
+                        return Some(sum);
+                    }
+                }
+            };
+            let (kind, size) = (number()?, number()?);
+            let (body, rest) = left.split_at_checked(size as usize)?;
+            left = rest;
+            match kind {
+                LIGHT_LEVEL => most = body.first_chunk().map(|b| u16::from_be_bytes(*b)),
+                MASTERING_DISPLAY => {
+                    let light = body.get(16..20).and_then(|b| b.first_chunk());
+                    let nits = light.map(|b| u32::from_be_bytes(*b) / 10_000);
+                    mastered = nits.map(|n| u16::try_from(n).unwrap_or(u16::MAX));
+                }
+                _ => {}
+            }
+        }
+    }
+    let peak = most.filter(|&most| most > 0).or(mastered)?;
+    Some(Colour {
+        peak: Some(peak),
+        ..Colour::default()
+    })
+}
+
 fn push_unit(out: &mut Vec<u8>, unit: &[u8]) {
     out.extend_from_slice(&[0, 0, 0, 1]);
     out.extend_from_slice(unit);
 }
 
 /// The length-prefixed NAL units of a sample with start codes, after
-/// `headers` (which have them).
+/// `headers` (which have them). A prefix of 0 bytes: it has them already.
 pub(crate) fn to_annexb(headers: &[u8], mut data: &[u8], nal_len: u8) -> Vec<u8> {
     let whole = data;
     let mut out = Vec::with_capacity(headers.len() + data.len() + 64);

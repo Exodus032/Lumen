@@ -17,7 +17,7 @@ use lumen_common::media::{
 use lumen_common::net::{Fetcher, Request};
 use lumen_common::tracks::{PixelFormat, TrackSource, VideoFrame, now_us};
 
-use crate::convert::{self, Nv12Frame};
+use crate::convert::{self, Converter, Nv12Frame, Turn};
 use crate::decode::video_available;
 use crate::frame_queue::{Decoded, FrameQueue};
 use crate::idle::{Idle, Use};
@@ -455,6 +455,8 @@ impl Shared {
 struct TrackSlot {
     kind: Kind,
     codec: Option<Arc<Codec>>,
+    /// From the stored pictures to the shown ones.
+    turn: Turn,
     buffer: Buffer,
 }
 
@@ -846,6 +848,7 @@ impl MediaPlayer for Player {
             tracks.push(TrackSlot {
                 kind,
                 codec: None,
+                turn: Turn::default(),
                 buffer: Buffer::Script(SourceTrack::new(kind, quota)),
             });
         }
@@ -898,10 +901,12 @@ impl MediaPlayer for Player {
         let init_segment = parsed.init.is_some();
         let duration = parsed.init.as_ref().and_then(|init| init.duration);
         let mut codec = None;
+        let mut turn = Turn::default();
         if let Some(init) = &parsed.init {
             let track = init.tracks.iter().find(|t| t.kind == kind);
             if let Some(track) = track {
                 codec = track.codec.clone();
+                turn = track.turn;
                 if kind == Kind::Video {
                     if codec.as_ref().is_some_and(|c| !video_available(c)) {
                         return Err(AppendError::Decode(NO_DECODER.to_owned()));
@@ -966,6 +971,7 @@ impl MediaPlayer for Player {
                 .ok_or_else(|| AppendError::Decode("SourceBuffer track missing".to_owned()))?;
             if codec.is_some() {
                 slot.codec = codec.map(Arc::new);
+                slot.turn = turn;
             }
             if let Some(track) = slot.buffer.script() {
                 // Appending to an ended source opens it again.
@@ -1115,47 +1121,52 @@ impl MediaPlayer for Player {
 // ---------------------------------------------------------------------------
 
 /// What the container or the stream's headers state about the colours.
-fn stated_colour(codec: &Codec) -> Colour {
+pub(crate) fn stated_colour(codec: &Codec) -> Colour {
     match codec {
         Codec::Avc { sps, .. } => {
-            sps.first()
-                .and_then(|sps| mp4::sps::parse_sps(sps))
-                .map_or(Colour::default(), |info| Colour {
-                    matrix: info.matrix,
-                    range: info.range,
-                })
+            let info = sps.first().and_then(|sps| mp4::sps::parse_sps(sps));
+            let mut colour = info.map(|info| info.colour).unwrap_or_default();
+            // Chromium shows small H.264 without a description as SMPTE 170M,
+            // primaries included. (Not so the other codecs.)
+            if colour.matrix.is_none()
+                && colour.primaries.is_none()
+                && info.is_some_and(|i| convert::Options::matrix_for_height(i.height) == mp4::Matrix::Bt601)
+            {
+                colour.matrix = Some(mp4::Matrix::Bt601);
+            }
+            colour
         }
-        // WebM carries the colour description inline.
-        Codec::Vp8 { matrix, range, .. } | Codec::Vp9 { matrix, range, .. } => Colour {
-            matrix: Some(*matrix),
-            range: Some(*range),
-        },
-        Codec::Hevc { colour, .. } | Codec::Av1 { colour, .. } => *colour,
+        Codec::Vp8 { colour, .. }
+        | Codec::Vp9 { colour, .. }
+        | Codec::Hevc { colour, .. }
+        | Codec::Av1 { colour, .. } => *colour,
         _ => Colour::default(),
     }
 }
 
 /// Queue a frame that the decoder finished.
-fn decoded(shared: &Shared, queue: &mut FrameQueue, frame: Nv12Frame, colour: Colour) {
+fn decoded(shared: &Shared, queue: &mut FrameQueue, frame: Nv12Frame, colour: Colour, turn: Turn) {
     shared.frames_decoded.fetch_add(1, Ordering::AcqRel);
-    let opts = convert::Options {
-        matrix: colour
-            .matrix
-            .unwrap_or_else(|| convert::Options::matrix_for_height(frame.crop.height)),
-        range: colour.range.unwrap_or_default(),
-        ..convert::Options::default()
-    };
+    let opts = convert::Options::new(colour, frame.crop.height, turn);
     queue.push(frame, opts);
 }
 
-/// The displayed part of a decoded frame. (A full-range or BT.2020 one is
-/// handed on as RGBA: tracks have neither.)
-fn captured_frame(frame: &Nv12Frame, opts: convert::Options) -> VideoFrame {
+/// The displayed part of a decoded frame. (One that tracks have no words for
+/// is handed on as RGBA.)
+fn captured_frame(converter: &mut Converter, frame: &Nv12Frame, opts: &convert::Options) -> VideoFrame {
     let timestamp_us = now_us();
     let bt709 = opts.matrix == mp4::Matrix::Bt709;
-    if opts.range == mp4::SampleRange::Full || opts.matrix == mp4::Matrix::Bt2020 {
+    let mut plain = convert::Options {
+        matrix: opts.matrix,
+        ..convert::Options::default()
+    };
+    if opts.matrix == mp4::Matrix::Bt601 && opts.look.is_bt601() {
+        plain.look = opts.look;
+    }
+    let other_matrix = !matches!(opts.matrix, mp4::Matrix::Bt601 | mp4::Matrix::Bt709);
+    if frame.deep || other_matrix || *opts != plain {
         let mut data = Vec::new();
-        let (width, height) = convert::convert(frame, opts, &mut data);
+        let (width, height) = converter.convert(frame, opts, 1, &mut data);
         return VideoFrame {
             width,
             height,
@@ -1197,28 +1208,31 @@ fn captured_frame(frame: &Nv12Frame, opts: convert::Options) -> VideoFrame {
     }
 }
 
-fn present(shared: &Shared, frame: &Nv12Frame, opts: convert::Options) {
-    let (width, height) = frame.display_size(opts.max);
-    if width == 0 || height == 0 {
-        return;
+/// Show a frame. Returns one whose memory the decoder may use again.
+fn present(shared: &Shared, converter: &mut Converter, picture: Decoded) -> Option<Decoded> {
+    let crop = picture.frame.crop;
+    if crop.width == 0 || crop.height == 0 {
+        return Some(picture);
     }
     shared.frames_presented.fetch_add(1, Ordering::AcqRel);
     if let Some(source) = shared.captured(|c| &c.video) {
-        source.push_video(Arc::new(captured_frame(frame, opts)));
+        source.push_video(Arc::new(captured_frame(converter, &picture.frame, &picture.opts)));
     }
+    let surface = &shared.surface.0;
     // A paused video shows few frames, and script may draw one much later.
-    let visible = shared.surface.0.read_recently(HIDDEN_AFTER_MS)
-        || !shared.surface.0.has_presented()
+    let visible = surface.read_recently(HIDDEN_AFTER_MS)
+        || !surface.has_presented()
         || !shared.playing();
-    if visible {
-        shared.surface.0.present_with(width, height, |pixels| {
-            convert::convert(frame, opts, pixels);
-        });
-        if shared.video_size().is_none() {
-            shared.set_video_size(frame.crop.width, frame.crop.height);
-        }
-        shared.wake();
+    if !visible {
+        return surface.present_unseen(picture);
     }
+    if shared.video_size().is_none() {
+        let (width, height) = picture.opts.turn.size((crop.width, crop.height));
+        shared.set_video_size(width, height);
+    }
+    let free = surface.present(picture);
+    shared.wake();
+    free
 }
 
 /// A picture was looked at this recently: it is on screen.
@@ -1243,6 +1257,8 @@ fn run_decode(
     let mut decoder: Option<crate::decode::VideoDecoder> = None;
     let mut decoder_codec: Option<Codec> = None;
     let mut stated = Colour::default();
+    let mut turn = Turn::default();
+    let mut converter = Converter::default();
     let mut queue = FrameQueue::default();
     let mut idle = Idle::default();
     // No decoder and no frames: nobody looks.
@@ -1279,14 +1295,9 @@ fn run_decode(
             anchor_wall = Instant::now();
             shared.started.store(false, Ordering::Release);
             shared.set_clock(target);
-            match &mut decoder {
-                Some(crate::decode::VideoDecoder::H264(decoder)) => decoder.flush(),
-                // This one keeps its old frames next to the new ones (22 MB
-                // at 1080p, after each loop's first): start over.
-                _ => {
-                    decoder = None;
-                    decoder_codec = None;
-                }
+            if !decoder.as_mut().is_some_and(|decoder| decoder.flush()) {
+                decoder = None;
+                decoder_codec = None;
             }
             queue.clear();
             skipped = None;
@@ -1430,9 +1441,12 @@ fn run_decode(
                 video_done = slot.buffer.eos() && clock + 0.05 >= end;
             }
         } else if has_video {
+            let track_turn;
             let (track_codec, finished, buffered_end, full) = {
                 let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
-                match tracks.iter_mut().find(|s| s.kind == Kind::Video) {
+                let slot = tracks.iter_mut().find(|s| s.kind == Kind::Video);
+                track_turn = slot.as_ref().map_or(turn, |slot| slot.turn);
+                match slot {
                     Some(slot) if slot.buffer.stale(generation) => {
                         (decoder_codec.clone(), false, clock, false)
                     }
@@ -1480,6 +1494,7 @@ fn run_decode(
                 match crate::decode::VideoDecoder::new(codec) {
                     Ok(created) => {
                         stated = stated_colour(codec);
+                        turn = track_turn;
                         decoder = Some(created);
                         decoder_codec = Some(codec.clone());
                     }
@@ -1495,7 +1510,7 @@ fn run_decode(
                 if let Some(mut old) = decoder.take() {
                     let _ = old.signal_eos();
                     while let Ok(Some(frame)) = old.pull() {
-                        decoded(&shared, &mut queue, frame, stated.or(old.colour()));
+                        decoded(&shared, &mut queue, frame, stated.or(old.colour()), turn);
                     }
                 }
                 decoder_codec = None;
@@ -1506,7 +1521,7 @@ fn run_decode(
                 while !queue.full() {
                     match decoder.pull() {
                         Ok(Some(frame)) => {
-                            decoded(&shared, &mut queue, frame, stated.or(decoder.colour()));
+                            decoded(&shared, &mut queue, frame, stated.or(decoder.colour()), turn);
                         }
                         Ok(None) => break,
                         Err(error) => {
@@ -1550,7 +1565,7 @@ fn run_decode(
                     while !queue.full() {
                         match decoder.pull() {
                             Ok(Some(frame)) => {
-                                decoded(&shared, &mut queue, frame, stated.or(decoder.colour()));
+                                decoded(&shared, &mut queue, frame, stated.or(decoder.colour()), turn);
                             }
                             Ok(None) => break,
                             Err(error) => {
@@ -1579,7 +1594,7 @@ fn run_decode(
                     }
                     match decoder.pull() {
                         Ok(Some(frame)) => {
-                            decoded(&shared, &mut queue, frame, stated.or(decoder.colour()));
+                            decoded(&shared, &mut queue, frame, stated.or(decoder.colour()), turn);
                         }
                         Ok(None) => {
                             drained = true;
@@ -1626,8 +1641,7 @@ fn run_decode(
                         anchor_clock = clock;
                         anchor_wall = Instant::now();
                     }
-                    present(&shared, &frame.frame, frame.opts);
-                    reuse(&mut decoder, Some(frame));
+                    reuse(&mut decoder, present(&shared, &mut converter, frame));
                     drop_until = 0.0;
                 }
             }
@@ -1639,8 +1653,7 @@ fn run_decode(
                 shared.started.store(true, Ordering::Release);
                 anchor_clock = clock;
                 anchor_wall = Instant::now();
-                present(&shared, &frame.frame, frame.opts);
-                reuse(&mut decoder, Some(frame));
+                reuse(&mut decoder, present(&shared, &mut converter, frame));
                 drop_until = 0.0;
             }
 
@@ -2456,6 +2469,7 @@ fn fetch_loop(
             slots.push(TrackSlot {
                 kind: track.kind,
                 codec: track.codec.clone().map(Arc::new),
+                turn: track.turn,
                 buffer: buffer.into(),
             });
             cursors.push(Cursor { track, next: 0 });
@@ -2897,6 +2911,7 @@ fn fetch_webm(
             slots.push(TrackSlot {
                 kind: track.kind,
                 codec: track.codec().map(Arc::new),
+                turn: track.turn,
                 buffer: buffer.into(),
             });
         }
@@ -3130,6 +3145,7 @@ fn fetch_audio(
         .push(TrackSlot {
             kind: Kind::Audio,
             codec: Some(file.codec()),
+            turn: Turn::default(),
             buffer: Buffer::File(TrackBuffer {
                 generation: Some(0),
                 ..TrackBuffer::new(Kind::Audio, AUDIO_QUOTA)

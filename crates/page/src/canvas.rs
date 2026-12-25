@@ -16,6 +16,7 @@ use lumen_common::geom::Rect;
 use lumen_common::image::{DecodedImage, ImageRef};
 use lumen_common::layout::FragmentKind;
 use lumen_common::script::ScriptHost;
+use lumen_common::tracks::{PixelFormat, VideoFrame};
 
 use crate::images;
 use crate::state::DocState;
@@ -215,7 +216,7 @@ impl DocState {
     fn drawable(&self, element: NodeId) -> Option<ImageRef> {
         let el = self.doc.element(element)?;
         let image = if el.is("video") {
-            self.videos.get(&element)?.current_frame()?
+            self.videos.get(&element)?.whole_frame()?
         } else if el.is("img") {
             let detached = self.detached_images_image(element);
             match self.images.get(&element).cloned().or(detached) {
@@ -242,8 +243,18 @@ impl DocState {
 
     /// Size and origin-clean flag of [`Self::image_pixels`].
     pub(crate) fn image_info(&self, element: NodeId) -> Option<(u32, u32, bool)> {
-        self.drawable(element)
-            .map(|i| (i.width, i.height, i.origin_clean))
+        let image = self.drawable(element)?;
+        let (width, height) = self
+            .natural_video_size(element)
+            .unwrap_or((image.width, image.height));
+        Some((width, height, image.origin_clean))
+    }
+
+    /// The size script sees a video's frames at: its pixels may not be
+    /// square.
+    fn natural_video_size(&self, element: NodeId) -> Option<(u32, u32)> {
+        let video = self.doc.element(element)?.is("video");
+        self.videos.get(&element).filter(|_| video)?.video_size()
     }
 
     /// Pixels of an `<img>`/`<video>` element for `drawImage`, patterns and
@@ -257,6 +268,20 @@ impl DocState {
                 Some(animation) => (*animation.frame_pixels_at(std::time::Instant::now())).clone(),
                 None => image.pixels.clone(),
             },
+        };
+        let (width, height, pixels) = match self.natural_video_size(element) {
+            Some(size) if size != (width, height) => {
+                let frame = VideoFrame {
+                    width,
+                    height,
+                    format: PixelFormat::Rgba,
+                    bt709: false,
+                    timestamp_us: 0,
+                    data: pixels,
+                };
+                (size.0, size.1, frame.scale(size.0, size.1).data)
+            }
+            _ => (width, height, pixels),
         };
         Some(CanvasImage {
             width,

@@ -69,6 +69,7 @@ pub fn hevc_available(depth: u8) -> bool {
             let codec = StoreCodec::Hevc {
                 headers: Vec::new(),
                 nal_len: 4,
+                deep: false,
             };
             let frames = [
                 include_bytes!("probe/hevc8.bin").as_slice(),
@@ -172,31 +173,147 @@ pub fn video_available(codec: &Codec) -> bool {
 
 /// One video decoder for the track's codec family.
 #[cfg(windows)]
-pub enum VideoDecoder {
+pub struct VideoDecoder {
+    engine: Engine,
+    /// What the stream itself says about its colours.
+    colour: Colour,
+    reads: Reads,
+}
+
+#[cfg(windows)]
+enum Engine {
     H264(H264Decoder),
     Store(StoreDecoder),
     Av1(Av1Decoder),
 }
 
+/// What to look for in the keyframes.
+#[cfg(windows)]
+enum Reads {
+    Nothing,
+    /// The colours in VP9's frame header.
+    Vp9,
+    /// The brightest value in HEVC's messages.
+    Hevc { nal_len: u8 },
+}
+
 #[cfg(windows)]
 impl VideoDecoder {
     pub fn new(codec: &Codec) -> Result<VideoDecoder, Error> {
+        let reads = match codec {
+            Codec::Vp9 { .. } => Reads::Vp9,
+            Codec::Hevc {
+                nal_len, colour, ..
+            } if colour.transfer == Some(16) => Reads::Hevc { nal_len: *nal_len },
+            _ => Reads::Nothing,
+        };
+        Engine::new(codec).map(|engine| VideoDecoder {
+            engine,
+            colour: Colour::default(),
+            reads,
+        })
+    }
+
+    /// Feed one coded frame. `keyframe` is meaningful for H.264
+    /// and HEVC (parameter sets); the others are self-describing.
+    pub fn push(&mut self, data: &[u8], pts: f64, dur: f64, keyframe: bool) -> Result<(), Error> {
+        if keyframe {
+            let colour = match self.reads {
+                Reads::Nothing => None,
+                Reads::Vp9 => crate::webcodecs::keys::vp9(data).map(|(_, colour)| colour),
+                Reads::Hevc { nal_len } => crate::mp4::hevc::peak(data, nal_len),
+            };
+            self.colour = colour.unwrap_or(self.colour);
+        }
+        match &mut self.engine {
+            Engine::H264(decoder) => decoder.push(data, pts, dur, keyframe),
+            Engine::Store(decoder) => decoder.push(data, pts, dur, keyframe),
+            Engine::Av1(decoder) => decoder.push(data, pts, dur),
+        }
+    }
+
+    pub fn pull(&mut self) -> Result<Option<crate::convert::Nv12Frame>, Error> {
+        match &mut self.engine {
+            Engine::H264(decoder) => decoder.pull(),
+            Engine::Store(decoder) => decoder.pull(),
+            Engine::Av1(decoder) => decoder.pull(),
+        }
+    }
+
+    /// A frame the caller is done with: its memory serves the next one.
+    pub fn recycle(&mut self, frame: crate::convert::Nv12Frame) {
+        match &mut self.engine {
+            Engine::H264(decoder) => decoder.recycle(frame),
+            Engine::Store(decoder) => decoder.recycle(frame),
+            Engine::Av1(decoder) => decoder.recycle(frame),
+        }
+    }
+
+    pub fn signal_eos(&mut self) -> Result<(), Error> {
+        match &mut self.engine {
+            Engine::H264(decoder) => decoder.signal_eos(),
+            Engine::Store(decoder) => decoder.signal_eos(),
+            Engine::Av1(decoder) => {
+                decoder.signal_eos();
+                Ok(())
+            }
+        }
+    }
+
+    /// Forget everything for a new position. `false`: a new decoder is
+    /// cheaper. (That of a store package keeps its old frames next to the new
+    /// ones, 22 MB at 1080p, after each loop's first.)
+    pub fn flush(&mut self) -> bool {
+        match &mut self.engine {
+            Engine::H264(decoder) => {
+                decoder.flush();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether to feed another frame already.
+    pub fn takes_more(&self) -> bool {
+        match &self.engine {
+            Engine::Av1(decoder) => decoder.takes_more(),
+            _ => true,
+        }
+    }
+
+    /// What the stream itself says about the last frame's colours, where the
+    /// container and its headers do not.
+    pub fn colour(&self) -> Colour {
+        match &self.engine {
+            Engine::Av1(decoder) => decoder.colour(),
+            _ => self.colour,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Engine {
+    fn new(codec: &Codec) -> Result<Engine, Error> {
         let (codec, width, height) = match codec {
             Codec::Avc { sps, pps, nal_len } => {
-                return H264Decoder::new(sps, pps, *nal_len).map(VideoDecoder::H264);
+                return H264Decoder::new(sps, pps, *nal_len).map(Engine::H264);
             }
             Codec::Vp8 { width, height, .. } => (StoreCodec::Vp8, width, height),
             Codec::Vp9 { width, height, .. } => (StoreCodec::Vp9, width, height),
             Codec::Hevc {
                 headers,
                 nal_len,
+                depth,
                 width,
                 height,
                 ..
             } => {
-                let headers = headers.clone();
-                let nal_len = *nal_len;
-                (StoreCodec::Hevc { headers, nal_len }, width, height)
+                let codec = StoreCodec::Hevc {
+                    headers: headers.clone(),
+                    nal_len: *nal_len,
+                    deep: *depth > 8,
+                };
+                (codec, width, height)
             }
             Codec::Av1 {
                 profile: 0,
@@ -205,65 +322,10 @@ impl VideoDecoder {
                 height,
                 ..
             } if av1_in_windows(*depth) => (StoreCodec::Av1, width, height),
-            Codec::Av1 { .. } => return Av1Decoder::new().map(VideoDecoder::Av1),
+            Codec::Av1 { .. } => return Av1Decoder::new().map(Engine::Av1),
             _ => return Err(Error::Decode("no decoder for this video codec".to_owned())),
         };
-        StoreDecoder::new(codec, *width, *height).map(VideoDecoder::Store)
-    }
-
-    /// Feed one coded frame. `keyframe` is meaningful for H.264
-    /// and HEVC (parameter sets); the others are self-describing.
-    pub fn push(&mut self, data: &[u8], pts: f64, dur: f64, keyframe: bool) -> Result<(), Error> {
-        match self {
-            VideoDecoder::H264(decoder) => decoder.push(data, pts, dur, keyframe),
-            VideoDecoder::Store(decoder) => decoder.push(data, pts, dur, keyframe),
-            VideoDecoder::Av1(decoder) => decoder.push(data, pts, dur),
-        }
-    }
-
-    pub fn pull(&mut self) -> Result<Option<crate::convert::Nv12Frame>, Error> {
-        match self {
-            VideoDecoder::H264(decoder) => decoder.pull(),
-            VideoDecoder::Store(decoder) => decoder.pull(),
-            VideoDecoder::Av1(decoder) => decoder.pull(),
-        }
-    }
-
-    /// A frame the caller is done with: its memory serves the next one.
-    pub fn recycle(&mut self, frame: crate::convert::Nv12Frame) {
-        match self {
-            VideoDecoder::H264(decoder) => decoder.recycle(frame),
-            VideoDecoder::Store(decoder) => decoder.recycle(frame),
-            VideoDecoder::Av1(decoder) => decoder.recycle(frame),
-        }
-    }
-
-    pub fn signal_eos(&mut self) -> Result<(), Error> {
-        match self {
-            VideoDecoder::H264(decoder) => decoder.signal_eos(),
-            VideoDecoder::Store(decoder) => decoder.signal_eos(),
-            VideoDecoder::Av1(decoder) => {
-                decoder.signal_eos();
-                Ok(())
-            }
-        }
-    }
-
-    /// Whether to feed another frame already.
-    pub fn takes_more(&self) -> bool {
-        match self {
-            VideoDecoder::Av1(decoder) => decoder.takes_more(),
-            _ => true,
-        }
-    }
-
-    /// What the stream itself says about the last frame's colours, where the
-    /// container and its headers do not.
-    pub fn colour(&self) -> Colour {
-        match self {
-            VideoDecoder::Av1(decoder) => decoder.colour(),
-            _ => Colour::default(),
-        }
+        StoreDecoder::new(codec, *width, *height).map(Engine::Store)
     }
 }
 

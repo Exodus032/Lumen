@@ -2979,20 +2979,27 @@ impl Ctx<'_> {
         if rect.is_empty() || !opacity.is_finite() || opacity <= 0.0 {
             return;
         }
-        let frame = match poster {
-            Some(poster) if surface.untouched() => Some(ImageRef::clone(poster)),
-            _ => surface.current_frame().or_else(|| poster.cloned()),
+        let fitted = |(width, height): (u32, u32)| {
+            object_fit_rect(*rect, (width as f32, height as f32), fit, position)
         };
-        if let Some(image) = frame
+        let still = poster.filter(|_| surface.untouched());
+        let frame = match still {
+            Some(poster) => Some(ImageRef::clone(poster)),
+            None => {
+                if let Some(size) = surface.video_size() {
+                    let shown = self.map(&fitted(size));
+                    surface.shown_at(shown.width().ceil() as u32, shown.height().ceil() as u32);
+                }
+                surface.current_frame()
+            }
+        };
+        // (A frame may have fewer pixels than the video, or not square ones.)
+        let natural = surface.video_size().filter(|_| still.is_none() && frame.is_some());
+        if let Some(image) = frame.or_else(|| poster.cloned())
             && image.width > 0
             && image.height > 0
         {
-            let tile = object_fit_rect(
-                *rect,
-                (image.width as f32, image.height as f32),
-                fit,
-                position,
-            );
+            let tile = fitted(natural.unwrap_or((image.width, image.height)));
             let tiling = ImageTiling {
                 area: *rect,
                 tile,
