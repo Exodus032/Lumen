@@ -12299,7 +12299,7 @@ const textRuns = el => {
       if (!text) continue;
       space = text.endsWith(' ');
       font ??= ['font-style', 'font-weight', 'font-size', 'font-family'].map(p => N.cs(e[ID], null, p)).join(' ');
-      const m = I.CV.measure(font, text, 0, 0), spacing = cssPx(e, 'letter-spacing');
+      const m = I.CV.measure(font, text, 0, 0, 0), spacing = cssPx(e, 'letter-spacing');
       const width = m[0] + spacing * text.length;
       runs.push({ el: e, text, font, spacing, x, y, width, ascent: m[5], descent: m[6] });
       x += width;
@@ -12316,7 +12316,7 @@ const textRuns = el => {
   return el === root ? runs : runs.filter(r => { for (let e = r.el; e; e = svgParent(e)) if (e === el) return true; return false; });
 };
 // Width of the first `n` characters of a run.
-const advance = (run, n) => n ? I.CV.measure(run.font, run.text.slice(0, n), 0, 0)[0] + run.spacing * n : 0;
+const advance = (run, n) => n ? I.CV.measure(run.font, run.text.slice(0, n), 0, 0, 0)[0] + run.spacing * n : 0;
 const inheritedAttr = (el, name) => { for (let e = el; e; e = svgParent(e)) { const v = N.getAttr(e[ID], name); if (v) return v; } return null; };
 const runBox = r => [r.x, r.y - r.ascent, r.width, r.ascent + r.descent];
 const NOT_RENDERED = new Set(['defs', 'symbol', 'clipPath', 'mask', 'marker', 'pattern', 'linearGradient', 'radialGradient', 'filter', 'title', 'desc', 'metadata', 'style', 'script', 'stop']);

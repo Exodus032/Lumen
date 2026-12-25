@@ -21186,8 +21186,9 @@ static no_inline int lumen_refuse_call(JSContext *ctx, JSObject *f, JSValueConst
         }
         if (ok && argc >= needed) {
             /* Borrowed from another realm: it works on that realm's
-               document, the object's own does what is asked. */
-            JSObject *twin = other ? lumen_member_twin(ctx, f, other, JS_VALUE_GET_OBJ(this_obj)) : NULL;
+               document, the object's own does what is asked. (An adopted
+               node's is not its prototype's: lumen_adopted_twin().) */
+            JSObject *twin = other && !JS_VALUE_GET_OBJ(this_obj)->is_adopted ? lumen_member_twin(ctx, f, other, JS_VALUE_GET_OBJ(this_obj)) : NULL;
             if (!twin)
                 return 0;
             *pret = JS_CallInternal(ctx, JS_MKPTR(JS_TAG_OBJECT, twin), this_obj, JS_UNDEFINED,

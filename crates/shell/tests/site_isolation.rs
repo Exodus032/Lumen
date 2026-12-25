@@ -13,8 +13,8 @@ use lumen_common::fakes::ChannelSink;
 use lumen_common::fetch::Walk;
 use lumen_common::geom::Point;
 use lumen_common::msg::{
-    EngineCommand, EngineEvent, InputEvent, LoadKind, Modifiers, MouseButton, SessionEntry, TabId,
-    TabSpawner,
+    DialogReply, EngineCommand, EngineEvent, InputEvent, LoadKind, Modifiers, MouseButton,
+    SessionEntry, TabId, TabSpawner,
 };
 use lumen_common::net::{Client, Fetcher, Initiator, Request, Response};
 use lumen_common::permissions::{Answer, PermissionName, PermissionStore};
@@ -436,6 +436,46 @@ fn same_origin_frames_end_where_the_origin_does() {
     let logs = in_order(&web, "https://a.test/");
     let want = include_str!("fixtures/frames/security.txt");
     assert_eq!(logs.join("\n"), want.trim_end());
+}
+
+/// `confirm()` in a frame that runs on the page's thread is the tab's dialog,
+/// whose answer the frame gets (nobody else could give it).
+#[test]
+fn same_origin_frames_ask_through_the_tab() {
+    let web = Arc::new(
+        Web::default()
+            .page("https://a.test/", "<body><iframe src='/ask'></iframe>")
+            .page(
+                "https://a.test/ask",
+                &html("console.log('is ' + confirm('sure?')); console.log('end');"),
+            ),
+    );
+    let (tx, rx) = tab(&web, None);
+    go(&tx, "https://a.test/", Initiator::Browser);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (mut asked, mut logs) = (Vec::new(), Vec::new());
+    while !ended(&logs) && Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok((_, EngineEvent::Dialog(request))) => {
+                asked.push(request.message);
+                tx.send(EngineCommand::DialogReply(DialogReply {
+                    accepted: true,
+                    text: None,
+                }))
+                .unwrap();
+            }
+            Ok((_, EngineEvent::Console(m))) => logs.push(m.text),
+            _ => {}
+        }
+    }
+    let _ = tx.send(EngineCommand::Shutdown);
+    assert_eq!(
+        (asked, logs),
+        (
+            vec!["sure?".to_owned()],
+            vec!["is true".to_owned(), "end".to_owned()]
+        )
+    );
 }
 
 /// What the page at `url` says about itself (`is …`), in order.

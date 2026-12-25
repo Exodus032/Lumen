@@ -218,7 +218,7 @@ fn borrowed_members_work_for_the_document_of_their_object() {
             "true",
         ),
         (
-            "const p = W.Document.prototype.createElement.call(document, 'p'); [p.ownerDocument === document, p instanceof HTMLParagraphElement].join()",
+            "p = W.Document.prototype.createElement.call(document, 'p'); [p.ownerDocument === document, p instanceof HTMLParagraphElement].join()",
             "true,true",
         ),
         ("get('Node', 'textContent').call(host)", "t"),
