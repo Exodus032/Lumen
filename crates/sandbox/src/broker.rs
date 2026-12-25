@@ -10,7 +10,7 @@
 
 use std::fs::File;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -72,7 +72,7 @@ struct Helper {
 }
 
 impl Helper {
-    fn start(program: &PathBuf, role: Role) -> io::Result<Helper> {
+    fn start(program: &Path, role: Role) -> io::Result<Helper> {
         static COUNT: AtomicU64 = AtomicU64::new(0);
         let (theirs, ours) = sys::pipe()?;
         // One container per process: they have nothing in common.

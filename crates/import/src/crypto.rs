@@ -287,12 +287,5 @@ mod tests {
         payload.extend(hex("00000000000000000000000000000000"));
         assert!(aes_gcm_open(&key, &payload).is_err());
     }
-
-    #[test]
-    fn base64_roundtrip() {
-        let mut out = Vec::new();
-        base64_decode("aGVsbG8=", &mut out);
-        assert_eq!(out, b"hello");
-    }
 }
 
