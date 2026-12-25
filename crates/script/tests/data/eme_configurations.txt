@@ -1,0 +1,74 @@
+noargs => E TypeError: Failed to execute 'requestMediaKeySystemAccess' on 'Navigator': 2 arguments required, but only 0 present.
+onearg => E TypeError: Failed to execute 'requestMediaKeySystemAccess' on 'Navigator': 2 arguments required, but only 1 present.
+emptyks => E TypeError: Failed to execute 'requestMediaKeySystemAccess' on 'Navigator': The keySystem parameter is empty.
+emptycfg => E TypeError: Failed to execute 'requestMediaKeySystemAccess' on 'Navigator': The supportedConfigurations parameter is empty.
+cfgnotarray => E TypeError: Failed to execute 'requestMediaKeySystemAccess' on 'Navigator': The provided value cannot be converted to a sequence.
+cfgnum => E TypeError: Failed to execute 'requestMediaKeySystemAccess' on 'Navigator': The provided value is not of type 'MediaKeySystemConfiguration'.
+nocaps => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+unknown => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+unknown2 => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+upper => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+nonascii => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+playready => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+basic => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/mp4; codecs=\"avc1.42E01E\"","encryptionScheme":null,"robustness":""}]}
+initTypes => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":["webm","cenc","keyids"],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/mp4; codecs=\"avc1.42E01E\"","encryptionScheme":null,"robustness":""}]}
+initTypesBad => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+initTypesEmpty => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+second => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"b","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/mp4; codecs=\"avc1.42E01E\"","encryptionScheme":null,"robustness":""}]}
+distReq => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+distNot => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/mp4; codecs=\"avc1.42E01E\"","encryptionScheme":null,"robustness":""}]}
+persReq => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+distBad => E TypeError: Failed to execute 'requestMediaKeySystemAccess' on 'Navigator': Failed to read the 'distinctiveIdentifier' property from 'MediaKeySystemConfiguration': The provided value 'foo' is not a valid enum value of type MediaKeysRequirement.
+sessTemp => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/mp4; codecs=\"avc1.42E01E\"","encryptionScheme":null,"robustness":""}]}
+sessPers => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+sessFoo => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+sessEmpty => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":[],"videoCapabilities":[{"contentType":"video/mp4; codecs=\"avc1.42E01E\"","encryptionScheme":null,"robustness":""}]}
+v  => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+v video/mp4 => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+v video/webm => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+v video/mp4; codecs="" => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+v video/mp4;codecs="avc1.42E01E,mp4a.40.2" => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+v audio/mp4; codecs="mp4a.40.2" => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+v video/mp4; codecs="avc1" => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+v video/webm; codecs="vp8" => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/webm; codecs=\"vp8\"","encryptionScheme":null,"robustness":""}]}
+v video/webm; codecs="vp9" => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/webm; codecs=\"vp9\"","encryptionScheme":null,"robustness":""}]}
+v video/webm; codecs="vp09.00.10.08" => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/webm; codecs=\"vp09.00.10.08\"","encryptionScheme":null,"robustness":""}]}
+v video/mp4; codecs="vp09.00.10.08" => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/mp4; codecs=\"vp09.00.10.08\"","encryptionScheme":null,"robustness":""}]}
+v video/webm; codecs="av01.0.04M.08" => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/webm; codecs=\"av01.0.04M.08\"","encryptionScheme":null,"robustness":""}]}
+v video/mp4; codecs="av01.0.04M.08" => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/mp4; codecs=\"av01.0.04M.08\"","encryptionScheme":null,"robustness":""}]}
+v video/mp4; codecs="hvc1.1.6.L93.B0" => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/mp4; codecs=\"hvc1.1.6.L93.B0\"","encryptionScheme":null,"robustness":""}]}
+v video/mp4; codecs="flac" => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+v foo/bar; codecs="avc1.42E01E" => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+v video/webm; codecs="theora" => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+v video/mp4; codecs="avc1.42E01E"; foo=bar => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+v video/ogg; codecs="vorbis" => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+v VIDEO/MP4; CODECS="avc1.42E01E" => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"VIDEO/MP4; CODECS=\"avc1.42E01E\"","encryptionScheme":null,"robustness":""}]}
+v application/mp4; codecs="avc1.42E01E" => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+v foo => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+a audio/mp4 => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+a audio/mp4; codecs="mp4a.40.2" => {"audioCapabilities":[{"contentType":"audio/mp4; codecs=\"mp4a.40.2\"","encryptionScheme":null,"robustness":""}],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[]}
+a audio/webm; codecs="opus" => {"audioCapabilities":[{"contentType":"audio/webm; codecs=\"opus\"","encryptionScheme":null,"robustness":""}],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[]}
+a audio/webm; codecs="vorbis" => {"audioCapabilities":[{"contentType":"audio/webm; codecs=\"vorbis\"","encryptionScheme":null,"robustness":""}],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[]}
+a audio/mp4; codecs="opus" => {"audioCapabilities":[{"contentType":"audio/mp4; codecs=\"opus\"","encryptionScheme":null,"robustness":""}],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[]}
+a audio/mp4; codecs="flac" => {"audioCapabilities":[{"contentType":"audio/mp4; codecs=\"flac\"","encryptionScheme":null,"robustness":""}],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[]}
+a audio/ogg; codecs="vorbis" => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+a video/mp4; codecs="mp4a.40.2" => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+a audio/mpeg => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+a audio/webm; codecs="opus,vorbis" => {"audioCapabilities":[{"contentType":"audio/webm; codecs=\"opus,vorbis\"","encryptionScheme":null,"robustness":""}],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[]}
+a audio/mp4; codecs="mp4a.40.5" => {"audioCapabilities":[{"contentType":"audio/mp4; codecs=\"mp4a.40.5\"","encryptionScheme":null,"robustness":""}],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[]}
+a audio/mp4; codecs="ec-3" => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+robust => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+robustEmpty => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/mp4; codecs=\"avc1.42E01E\"","encryptionScheme":null,"robustness":""}]}
+scheme cenc => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/mp4; codecs=\"avc1.42E01E\"","encryptionScheme":"cenc","robustness":""}]}
+scheme cbcs => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/mp4; codecs=\"avc1.42E01E\"","encryptionScheme":"cbcs","robustness":""}]}
+scheme cbcs-1-9 => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/mp4; codecs=\"avc1.42E01E\"","encryptionScheme":"cbcs-1-9","robustness":""}]}
+scheme cens => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+scheme cbc1 => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+scheme foo => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+scheme  => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+scheme null => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/mp4; codecs=\"avc1.42E01E\"","encryptionScheme":null,"robustness":""}]}
+scheme undefined => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/mp4; codecs=\"avc1.42E01E\"","encryptionScheme":null,"robustness":""}]}
+schemeWebm => {"audioCapabilities":[],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/webm; codecs=\"vp9\"","encryptionScheme":"cbcs","robustness":""}]}
+mixed => {"audioCapabilities":[{"contentType":"audio/mp4; codecs=\"mp4a.40.2\"","encryptionScheme":null,"robustness":""}],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[{"contentType":"video/mp4; codecs=\"avc1.42E01E\"","encryptionScheme":null,"robustness":""},{"contentType":"video/mp4; codecs=\"avc1.42E01E\"","encryptionScheme":null,"robustness":""}]}
+badaudio => E NotSupportedError: Unsupported keySystem or supportedConfigurations.
+emptyvideo => {"audioCapabilities":[{"contentType":"audio/mp4; codecs=\"mp4a.40.2\"","encryptionScheme":null,"robustness":""}],"distinctiveIdentifier":"not-allowed","initDataTypes":[],"label":"","persistentState":"not-allowed","sessionTypes":["temporary"],"videoCapabilities":[]}

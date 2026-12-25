@@ -1,5 +1,10 @@
 //! Shared by the playback tests.
 
+#![allow(dead_code)] // (Every test uses a part.)
+
+pub mod encrypt;
+pub mod fetcher;
+
 use std::time::{Duration, Instant};
 
 use lumen_common::media::MediaPlayer;

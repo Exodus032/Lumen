@@ -442,6 +442,8 @@ fn active_players_come_due_without_timers() {
     let ran = Instant::now();
     f.ctx.run_pending(ran);
     media.player(0).push(PlayerEvent::Duration(10.0));
+    let metadata = PlayerEvent::ReadyState(ReadyState::HaveMetadata);
+    media.player(0).push(metadata);
     let due = f.ctx.next_wakeup().expect("an active player is polled");
     assert!(due <= ran + Duration::from_millis(40), "{:?}", due - ran);
     std::thread::sleep(due.saturating_duration_since(Instant::now()));
@@ -722,6 +724,9 @@ fn an_ended_source_opens_again() {
     let mut f = source(&media);
     media.player(0).buffered.lock().unwrap().push((0.0, 7.5));
     f.run("ms.duration = 8; ms.endOfStream();");
+    assert_eq!(f.eval("v.duration"), "NaN", "not before the metadata");
+    let metadata = PlayerEvent::ReadyState(ReadyState::HaveMetadata);
+    media.player(0).push(metadata);
     f.ctx.run_pending(Instant::now());
     assert_eq!(f.eval("ms.duration + ' ' + v.duration"), "7.5 7.5");
     assert_eq!(f.eval("attempt(() => sb.abort())"), "InvalidStateError");
@@ -755,7 +760,12 @@ fn append_modes_and_generated_timestamps() {
         f.eval("[sb.mode, sb.timestampOffset, ms.duration].join()"),
         "sequence,3,Infinity"
     );
-    assert!(media.player(0).calls().contains(&"sequence true".to_owned()));
+    assert!(
+        media
+            .player(0)
+            .calls()
+            .contains(&"sequence true".to_owned())
+    );
     f.ctx.run_pending(Instant::now());
     f.run(&format!(
         "{why} window.inside = [why(() => {{ sb.mode = 'segments'; }}), why(() => {{ sb.timestampOffset = 1; }}), sb.mode, sb.timestampOffset].join('|')"
