@@ -12302,7 +12302,7 @@ const textRuns = el => {
       font ??= ['font-style', 'font-weight', 'font-size', 'font-family'].map(p => N.cs(e[ID], null, p)).join(' ');
       const m = I.CV.measure(font, text, 0, 0, 0), spacing = cssPx(e, 'letter-spacing');
       const width = m[0] + spacing * text.length;
-      runs.push({ el: e, text, font, spacing, x, y, width, ascent: m[5], descent: m[6] });
+      runs.push({ el: e, text, font, spacing, x, y, width, ascent: m[3], descent: m[4] });
       x += width;
     }
   };
