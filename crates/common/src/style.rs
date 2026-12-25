@@ -3968,6 +3968,12 @@ pub trait Stylesheet: Any + Send + Sync + fmt::Debug {
         &[]
     }
 
+    /// The rules with `::cue` that apply in `media`, in order: the source of
+    /// their selectors and of their blocks.
+    fn cue_rules(&self, _media: &MediaContext) -> Vec<(Arc<str>, Arc<str>)> {
+        Vec::new()
+    }
+
     /// What its `@view-transition` rules say about navigations: whether they
     /// animate, and the types. `None` without such a rule.
     fn view_transition(&self, _media: &MediaContext) -> Option<(bool, Vec<Box<str>>)> {

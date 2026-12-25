@@ -62,11 +62,16 @@ pub fn import(browser: &str, profile: &str, kinds: &[Kind]) -> Report {
         report.errors.push(format!("{browser}: not installed"));
         return report;
     }
-    for p in profiles.iter().filter(|p| profile.is_empty() || p.label == profile) {
+    for p in profiles
+        .iter()
+        .filter(|p| profile.is_empty() || p.label == profile)
+    {
         let source = format!("{} › {}", p.browser.name, p.label);
         let mut extracted = source::extract(p, kinds);
         for (kind, e) in &extracted.errors {
-            report.errors.push(format!("{source}: {}: {e}", kind.label()));
+            report
+                .errors
+                .push(format!("{source}: {}: {e}", kind.label()));
         }
         if extracted.errors.len() < kinds.len() {
             report.sources.push(source);

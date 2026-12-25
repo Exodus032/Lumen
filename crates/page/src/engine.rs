@@ -2218,6 +2218,7 @@ impl Engine {
         }
         st.layout.css_images = Arc::clone(&st.css_images);
         st.layout.transparent_canvas = self.frame_parent.is_some();
+        st.refresh_cues();
         if st.transition.is_some() {
             if st.paint_dirty || self.frame_dirty {
                 st.refresh_transition();

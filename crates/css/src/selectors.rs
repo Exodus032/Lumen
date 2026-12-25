@@ -134,6 +134,8 @@ pub(crate) enum Simple {
     ViewTransitionType(Box<[Box<str>]>),
     /// Unsupported states and pseudo-elements: never match.
     Never,
+    /// `::cue`: no element, but the page knows it (`Stylesheet::cue_rules`).
+    Cue,
 }
 
 /// A shadow-tree pseudo-element ending a selector.
@@ -537,6 +539,13 @@ fn parse_compound(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Compound> {
                         None => simples.push(Simple::Never),
                     }
                 }
+                Pseudo::Cue => {
+                    if ctx.nested {
+                        return fail();
+                    }
+                    spec.c += 1;
+                    simples.push(Simple::Cue);
+                }
                 Pseudo::Shadow(sh, s) => {
                     if ctx.nested {
                         return fail();
@@ -665,6 +674,8 @@ enum Pseudo {
     Class(Simple, Spec),
     /// A pseudo-element; `None` = one Lumen does not style (never matches).
     Element(Option<PseudoElement>),
+    /// `::cue` / `::cue()`.
+    Cue,
     /// `::slotted()` / `::part()`.
     Shadow(ShadowPseudo, Spec),
 }
@@ -767,6 +778,11 @@ fn parse_shadow_pseudo(name: &str, input: &mut Parser<'_>, ctx: Ctx<'_>) -> PRes
             }
             Ok(named_generated("::picker", Some("select")))
         }
+        "cue" => {
+            // (The page's cues have a document of their own: `cue_rules`.)
+            input.parse_comma_separated(|i| parse_compound_arg(i, ctx))?;
+            Ok(Pseudo::Cue)
+        }
         "highlight" => {
             let name = input.expect_ident_cloned()?;
             if !input.is_exhausted() {
@@ -864,9 +880,14 @@ fn parse_pseudo(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Pseudo> {
     let tok = input.next_including_whitespace()?.clone();
     match &tok {
         Token::Colon => match input.next_including_whitespace()?.clone() {
-            Token::Ident(name) => match generated_ident(&lower(&name)) {
-                Some(p) => Ok(Pseudo::Shadow(p, Spec { a: 0, b: 0, c: 1 })),
-                None => Ok(Pseudo::Element(pseudo_element(&lower(&name)))),
+            Token::Ident(name) => match &*lower(&name) {
+                "cue" => Ok(Pseudo::Cue),
+                // (Chrome has no regions.)
+                "cue-region" => fail(),
+                name => Ok(match generated_ident(name) {
+                    Some(p) => Pseudo::Shadow(p, Spec { a: 0, b: 0, c: 1 }),
+                    None => Pseudo::Element(pseudo_element(name)),
+                }),
             },
             Token::Function(name) => {
                 let name = lower(&name).into_owned();
@@ -1373,7 +1394,7 @@ impl<'a> MatchCtx<'a> {
                         .iter()
                         .any(|t| self.doc.view_transition_types.contains(t))
             }
-            Simple::Never => false,
+            Simple::Never | Simple::Cue => false,
         }
     }
 

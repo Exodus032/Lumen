@@ -3,7 +3,6 @@
 //! is decoded by `lumen-av1`.
 
 mod boxes;
-mod colour;
 mod planes;
 
 use std::sync::Arc;
@@ -13,9 +12,9 @@ use lumen_av1::{Decoder, Picture, Settings};
 use lumen_common::Result;
 use lumen_common::image::{AnimatedImage, AnimationFrame, DecodedImage, MAX_ANIMATION_BYTES};
 
+use super::colour::Colours;
 use super::{check_dimensions, decode_err};
 use boxes::{File, Item, Sequence};
-use colour::Colours;
 use planes::{Placement, Planes};
 
 /// `ftyp` with one of the brands of the format.

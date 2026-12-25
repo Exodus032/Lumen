@@ -536,7 +536,9 @@ fn corrupted_data_is_a_decode_error() {
     assert_decode_error(b"", "empty");
     assert_decode_error(b"definitely not an image", "garbage");
     let good_png = png(4, 4, png::ColorType::Rgba, png::BitDepth::Eight, &[7; 64]);
-    assert_decode_error(&good_png[..good_png.len() / 2], "truncated PNG");
+    // (A readable header is enough: the rest shows as far as it goes.)
+    let cut = decode(&good_png[..good_png.len() / 2]).expect("a truncated PNG");
+    assert!(cut.partial && (cut.width, cut.height) == (4, 4));
     let mut bad_crc = good_png.clone();
     bad_crc[20] ^= 0xFF; // inside IHDR
     assert_decode_error(&bad_crc, "PNG with corrupt header");

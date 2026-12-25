@@ -256,6 +256,8 @@ pub(crate) struct DocState {
     /// list, its scroll and size. The page's frame runtime owns the entries;
     /// layout marks the matching fragments [`FragmentKind::Frame`].
     pub frame_contents: HashMap<NodeId, FrameContentRef>,
+    /// The cues over videos.
+    pub cue_layers: HashMap<NodeId, crate::cues::CueLayer>,
     /// Script's view of this document's frames and its parent realm.
     pub frame_bridge: Rc<FrameBridge>,
     /// CSS image URLs fetched or being fetched (once per document; failures
@@ -672,6 +674,7 @@ impl DocState {
             canvases: HashMap::new(),
             css_images: Arc::default(),
             frame_contents: HashMap::new(),
+            cue_layers: HashMap::new(),
             frame_bridge: parts.frame_bridge,
             css_requested: HashSet::new(),
             content_image_urls: HashSet::new(),
@@ -1857,7 +1860,7 @@ impl DocState {
                 self.tasks.push_back(Task::MediaInserted(node));
             }
             "audio" => self.tasks.push_back(Task::MediaInserted(node)),
-            "source" => {
+            "source" | "track" => {
                 if let Some(parent) = self.doc.node(node).parent()
                     && self
                         .doc
@@ -3845,6 +3848,7 @@ impl ScriptHost for DocState {
         match surface {
             Some(surface) => {
                 self.videos.insert(element, surface);
+                self.tell_captions(element);
             }
             None => {
                 self.videos.remove(&element);
@@ -3852,6 +3856,10 @@ impl ScriptHost for DocState {
         }
         // The replaced box's intrinsic size (or the frame) may have changed.
         self.invalidate_box(element);
+    }
+
+    fn media_cues_changed(&mut self, element: NodeId, cues: lumen_common::webvtt::Shown) {
+        self.set_cues(element, cues);
     }
 
     fn computed_style(

@@ -2548,7 +2548,7 @@ fn video_text_tracks_and_cues() {
          v.append(t);
          document.body.append(v);
          const list = v.textTracks;
-         console.log([list.length, list[0] === t.track, t.track.kind, t.track.language, t.track.mode, t.track.cues.length, HTMLTrackElement.LOADED].join(' '));
+         console.log([list.length, list[0] === t.track, t.track.kind, t.track.language, t.track.mode, t.track.cues, HTMLTrackElement.LOADED].join(' '));
          list[0].mode = 'hidden';
          const meta = v.addTextTrack('metadata', 'm');
          meta.addCue(new VTTCue(2, 3, 'b'));
@@ -2562,7 +2562,8 @@ fn video_text_tracks_and_cues() {
     assert_eq!(
         f.host.borrow().logs(),
         [
-            "1 true captions en showing 0 2",
+            // (`default` has its turn in a task.)
+            "1 true captions en disabled  2",
             "2 2 a 2 true hidden",
             " 1  true"
         ]

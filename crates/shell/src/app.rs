@@ -6463,6 +6463,7 @@ mod tests {
             inner: None,
             animation: Some(Arc::new(animation)),
             origin_clean: true,
+            partial: false,
         })
     }
 

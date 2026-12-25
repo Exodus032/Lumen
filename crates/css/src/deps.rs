@@ -1073,7 +1073,8 @@ impl Deps {
             | Simple::Root
             | Simple::Scope
             | Simple::HasAnchor
-            | Simple::Never => {}
+            | Simple::Never
+            | Simple::Cue => {}
         }
     }
 

@@ -122,6 +122,8 @@ pub struct VideoFragment {
     pub surface: VideoSurfaceRef,
     pub poster: Option<ImageRef>,
     pub controls: crate::media::ControlsBar,
+    /// Its cues, drawn over it (set by the page).
+    pub cues: Option<crate::display::FrameContentRef>,
 }
 
 /// The natively drawn part of a form control (only with `appearance:

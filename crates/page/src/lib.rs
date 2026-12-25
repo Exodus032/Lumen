@@ -87,6 +87,7 @@ mod boxes;
 mod canvas;
 mod controls;
 mod css;
+mod cues;
 mod datetime;
 mod dnd;
 mod docs;

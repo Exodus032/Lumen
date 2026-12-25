@@ -1,0 +1,61 @@
+file	full.vtt	12	\bWEBVTT - a title\nKind: captions\n\nNOTE a comment\nover two lines\n\nSTYLE\n::cue { color: lime }\n::cue(b) { color: red }\n\nSTYLE\n::cue(.x) { background: blue }\n\nREGION\nid:fred width:40% lines:3 regionanchor:0%,100% viewportanchor:10%,90% scroll:up\n\n1\n00:00:00.000 --> 00:00:01.000\nFirst\n\nsecond id\n00:01.500 --> 00:02.500 align:start position:10% size:50% line:3\n<b>Bold</b> <i.x.y>it</i>\ntwo lines\n\n00:03.000 --> 00:04.000 line:80%,end position:50%,line-left align:end vertical:rl\nv <v Bob Smith>Hi</v>\n\n00:05.000 --> 00:06.000 region:fred\nin region\n\nno timing here\njust text\n\n00:07.000 --> 00:06.500\nends before\n\n00:08.000 --> 00:09.000\n\n00:10.000-->00:11.000 align:middle position:101% size:-1 line:x vertical:up\ntight\n\n00:12.000 --> 00:13.000 line:-2 size:33.3% align:left\n&amp;&lt;&nbsp;&lrm;x&rlm;&#65;&copy;&bogus;\n00:14.000 --> 00:15.000 align:right position:20%,center\nright after\n\n1000:00:00.000 --> 1000:00:01.000\nlate\n\n00:60.000 --> 00:61.000\nbad seconds\n\n00:16.0 --> 00:17.000\nbad digits\n\n00:18.000 --> 00:19.000 line:5,center line:0\nlast wins\n\n00:20.000 --> 00:21.000 region:none align:center line:100%\nno region
+cue	1	0.0	1.0		true	auto	auto	100.0	center	First
+cue	second id	1.5	2.5		true	3.0	10.0	50.0	start	<b>Bold</b> <i.x.y>it</i>\ntwo lines
+cue		3.0	4.0	rl	false	80.0	50.0	100.0	end	v <v Bob Smith>Hi</v>
+cue		5.0	6.0		true	auto	auto	100.0	center	in region
+cue		7.0	6.5		true	auto	auto	100.0	center	ends before
+cue		8.0	9.0		true	auto	auto	100.0	center	
+cue		10.0	11.0		true	auto	auto	100.0	center	tight
+cue		12.0	13.0		true	-2.0	auto	33.3	left	&amp;&lt;&nbsp;&lrm;x&rlm;&#65;&copy;&bogus;
+cue		14.0	15.0		true	auto	20.0	100.0	right	right after
+cue		18.0	19.0		true	0.0	auto	100.0	center	last wins
+cue		20.0	21.0		false	100.0	auto	100.0	center	no region
+cue		3600000.0	3600001.0		true	auto	auto	100.0	center	late
+file	crlf.vtt	2	WEBVTT\r\n\r\n00:00.000 --> 00:01.000\r\na\r\nb\r\r00:01.000 --> 00:02.000\rc\0d
+cue		0.0	1.0		true	auto	auto	100.0	center	a\nb
+cue		1.0	2.0		true	auto	auto	100.0	center	c�d
+file	nohead.vtt	error	00:00.000 --> 00:01.000\na
+file	badhead.vtt	error	WEBVTTx\n\n00:00.000 --> 00:01.000\na
+file	empty.vtt	0	WEBVTT
+file	nothing.vtt	error	
+file	space.vtt	2	WEBVTT \n00:00.000 --> 00:01.000\nno blank line\n\n00:01.000 --> 00:02.000\nsecond
+cue		0.0	1.0		true	auto	auto	100.0	center	no blank line
+cue		1.0	2.0		true	auto	auto	100.0	center	second
+file	late-style.vtt	2	WEBVTT\n\n00:00.000 --> 00:01.000\na\n\nSTYLE\n::cue{color:red}\n\n00:01.000 --> 00:02.000\nb
+cue		0.0	1.0		true	auto	auto	100.0	center	a
+cue		1.0	2.0		true	auto	auto	100.0	center	b
+file	arrow.vtt	3	WEBVTT\n\nid --> x\n00:00.000 --> 00:01.000\na --> b\n\n00:02.000 --> 00:03.000\nok\n00:03.000 --> 00:04.000\ndirect
+cue		0.0	1.0		true	auto	auto	100.0	center	
+cue		2.0	3.0		true	auto	auto	100.0	center	ok
+cue		3.0	4.0		true	auto	auto	100.0	center	direct
+file	align.vtt	30	WEBVTT\n\n00:00.000 --> 00:00.500 line:50%\nx\n\n00:01.000 --> 00:01.500 line:50.5%\nx\n\n00:02.000 --> 00:02.500 line:.5%\nx\n\n00:03.000 --> 00:03.500 line:5.%\nx\n\n00:04.000 --> 00:04.500 line:-1\nx\n\n00:05.000 --> 00:05.500 line:1e2\nx\n\n00:06.000 --> 00:06.500 line:-5%\nx\n\n00:07.000 --> 00:07.500 line:101%\nx\n\n00:08.000 --> 00:08.500 position:0%\nx\n\n00:09.000 --> 00:09.500 position:50\nx\n\n00:00.000 --> 00:00.500 position:50%,center\nx\n\n00:01.000 --> 00:01.500 position:50%,start\nx\n\n00:02.000 --> 00:02.500 position:50%,line-right\nx\n\n00:03.000 --> 00:03.500 size:100%\nx\n\n00:04.000 --> 00:04.500 size:0%\nx\n\n00:05.000 --> 00:05.500 size:50.25%\nx\n\n00:06.000 --> 00:06.500 vertical:lr\nx\n\n00:07.000 --> 00:07.500 vertical:RL\nx\n\n00:08.000 --> 00:08.500 align:End\nx\n\n00:09.000 --> 00:09.500 Align:end\nx\n\n00:00.000 --> 00:00.500 line:1.5\nx\n\n00:01.000 --> 00:01.500 line:+3\nx\n\n00:02.000 --> 00:02.500 line:--3\nx\n\n00:03.000 --> 00:03.500 line:0\nx\n\n00:04.000 --> 00:04.500 line:3,end\nx\n\n00:05.000 --> 00:05.500 line:3,start\nx\n\n00:06.000 --> 00:06.500 line:3,\nx\n\n00:07.000 --> 00:07.500 line:,start\nx\n\n00:08.000 --> 00:08.500 size:50%size:20%\nx\n\n00:09.000 --> 00:09.500 align:start,x\nx\n\n
+cue		0.0	0.5		false	50.0	auto	100.0	center	x
+cue		0.0	0.5		true	auto	50.0	100.0	center	x
+cue		0.0	0.5		true	1.5	auto	100.0	center	x
+cue		1.0	1.5		false	50.5	auto	100.0	center	x
+cue		1.0	1.5		true	auto	auto	100.0	center	x
+cue		1.0	1.5		true	auto	auto	100.0	center	x
+cue		2.0	2.5		true	auto	auto	100.0	center	x
+cue		2.0	2.5		true	auto	50.0	100.0	center	x
+cue		2.0	2.5		true	auto	auto	100.0	center	x
+cue		3.0	3.5		true	auto	auto	100.0	center	x
+cue		3.0	3.5		true	auto	auto	100.0	center	x
+cue		3.0	3.5		true	0.0	auto	100.0	center	x
+cue		4.0	4.5		true	-1.0	auto	100.0	center	x
+cue		4.0	4.5		true	auto	auto	0.0	center	x
+cue		4.0	4.5		true	3.0	auto	100.0	center	x
+cue		5.0	5.5		true	auto	auto	100.0	center	x
+cue		5.0	5.5		true	auto	auto	50.25	center	x
+cue		5.0	5.5		true	3.0	auto	100.0	center	x
+cue		6.0	6.5		true	auto	auto	100.0	center	x
+cue		6.0	6.5	lr	true	auto	auto	100.0	center	x
+cue		6.0	6.5		true	auto	auto	100.0	center	x
+cue		7.0	7.5		true	auto	auto	100.0	center	x
+cue		7.0	7.5		true	auto	auto	100.0	center	x
+cue		7.0	7.5		true	auto	auto	100.0	center	x
+cue		8.0	8.5		true	auto	0.0	100.0	center	x
+cue		8.0	8.5		true	auto	auto	100.0	center	x
+cue		8.0	8.5		true	auto	auto	100.0	center	x
+cue		9.0	9.5		true	auto	auto	100.0	center	x
+cue		9.0	9.5		true	auto	auto	100.0	center	x
+cue		9.0	9.5		true	auto	auto	100.0	center	x

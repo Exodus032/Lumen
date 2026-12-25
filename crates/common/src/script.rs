@@ -387,6 +387,8 @@ pub enum MediaControl {
     Volume(f64),
     VolumeBy(f64),
     ToggleFullscreen,
+    /// Show the next caption track; none after the last.
+    NextCaptions,
 }
 
 /// A `postMessage` to another window: its data as the script engine wrote
@@ -1127,6 +1129,12 @@ pub trait ScriptHost {
     /// layout. Default: media elements show nothing (test hosts).
     fn media_surface_changed(&mut self, element: NodeId, surface: Option<VideoSurfaceRef>) {
         let _ = (element, surface);
+    }
+
+    /// The cues to draw over the video `element` changed. Default: none are
+    /// drawn.
+    fn media_cues_changed(&mut self, element: NodeId, cues: crate::webvtt::Shown) {
+        let _ = (element, cues);
     }
 
     // --- form controls (phase 3, PLAN.md §9) ---------------------------------

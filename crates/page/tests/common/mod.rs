@@ -478,6 +478,7 @@ impl FakeLayout {
                     } else {
                         lumen_common::media::ControlsBar::None
                     },
+                    cues: None,
                 }),
                 (None, Some(image), _) => FragmentKind::Image(image.clone()),
                 (None, None, Some(widget)) => FragmentKind::Control(widget, doc.element_state(id)),

@@ -3147,6 +3147,27 @@ impl Ctx<'_> {
                 self.rect(clip, &down, white, &CornerRadii::ZERO);
             }
         }
+        // Caption glyph: a box with two lines of text, underlined while on.
+        if !l.captions.is_empty() {
+            let r = l.captions;
+            let (cx, cy) = (r.x + r.width * 0.5, r.y + r.height * 0.5);
+            let ink = if state.captions { white } else { dim };
+            for part in [
+                Rect::new(cx - 9.0, cy - 7.0, 18.0, 2.0),
+                Rect::new(cx - 9.0, cy + 5.0, 18.0, 2.0),
+                Rect::new(cx - 9.0, cy - 5.0, 2.0, 10.0),
+                Rect::new(cx + 7.0, cy - 5.0, 2.0, 10.0),
+                Rect::new(cx - 5.0, cy - 2.0, 4.0, 2.0),
+                Rect::new(cx + 1.0, cy - 2.0, 4.0, 2.0),
+                Rect::new(cx - 5.0, cy + 1.0, 10.0, 2.0),
+            ] {
+                self.rect(clip, &part, ink, &CornerRadii::ZERO);
+            }
+            if state.captions {
+                let under = Rect::new(cx - 9.0, cy + 9.0, 18.0, 2.0);
+                self.rect(clip, &under, white, &CornerRadii::ZERO);
+            }
+        }
         // The control with the keyboard focus.
         if let Some(r) = state
             .focused
@@ -5249,6 +5270,7 @@ mod tests {
                         inner: None,
                         animation: None,
                         origin_clean: true,
+                        partial: false,
                     }),
                     tiling: ImageTiling {
                         area: rect,
@@ -5291,6 +5313,7 @@ mod tests {
             inner: None,
             animation: None,
             origin_clean: true,
+            partial: false,
         });
         let tile = Rect::new(10.0, 10.0, 10.0, 16.0);
         let items = || {

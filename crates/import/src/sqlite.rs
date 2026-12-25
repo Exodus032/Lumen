@@ -40,6 +40,14 @@ impl Value {
         }
     }
 
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::Int(i) => Some(*i as f64),
+            Value::Real(n) => Some(*n),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Value::Text(s) => Some(s),
@@ -61,7 +69,27 @@ impl Value {
 struct Table {
     name: String,
     root: u32,
-    columns: Vec<String>,
+    schema: Schema,
+}
+
+/// What a `CREATE TABLE` statement says that rows do not.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Schema {
+    columns: Vec<Column>,
+    /// The column that is another name of the rowid (`INTEGER PRIMARY KEY`):
+    /// its value in a record is `NULL`.
+    rowid: Option<usize>,
+    /// `WITHOUT ROWID`: the rows are in an index.
+    without_rowid: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Column {
+    name: String,
+    /// REAL affinity: whole numbers are stored as integers.
+    real: bool,
+    /// The value of rows written before the column was added.
+    default: Value,
 }
 
 /// An open database.
@@ -175,7 +203,7 @@ impl Db {
     /// Every table in the schema.
     fn tables(&mut self) -> Result<Vec<Table>> {
         let mut out = Vec::new();
-        self.walk(1, |record| {
+        self.walk(1, |_, record| {
             if let [kind, name, _, root, sql, ..] = record
                 && kind.as_str() == Some("table")
                 && let Some(name) = name.as_str().filter(|n| !n.starts_with("sqlite_"))
@@ -184,10 +212,7 @@ impl Db {
                 out.push(Table {
                     name: name.to_owned(),
                     root,
-                    columns: sql
-                        .as_str()
-                        .map(|s| create_table_columns(s, name))
-                        .unwrap_or_default(),
+                    schema: sql.as_str().map(Schema::parse).unwrap_or_default(),
                 });
             }
             true
@@ -209,24 +234,33 @@ impl Db {
         else {
             return Ok(());
         };
+        if t.schema.without_rowid {
+            return Err(Error::Decode(format!("{table} is WITHOUT ROWID")));
+        }
+        let columns = &t.schema.columns;
         let picks: Vec<Option<usize>> = wanted
             .iter()
-            .map(|w| t.columns.iter().position(|c| c.eq_ignore_ascii_case(w)))
+            .map(|w| columns.iter().position(|c| c.name.eq_ignore_ascii_case(w)))
             .collect();
         let mut row = Vec::with_capacity(picks.len());
-        self.walk(t.root, |record| {
+        self.walk(t.root, |rowid, record| {
             row.clear();
             row.extend(picks.iter().map(|pick| {
-                pick.and_then(|i| record.get(i).cloned())
-                    .unwrap_or(Value::Null)
+                let Some(i) = *pick else { return Value::Null };
+                match record.get(i) {
+                    Some(Value::Null) if t.schema.rowid == Some(i) => Value::Int(rowid),
+                    Some(Value::Int(n)) if columns[i].real => Value::Real(*n as f64),
+                    Some(value) => value.clone(),
+                    None => columns[i].default.clone(),
+                }
             }));
             f(&row)
         })
     }
 
-    /// Call `f` for every record of the table b-tree at `root`, in key order,
-    /// until it returns `false`.
-    fn walk(&mut self, root: u32, mut f: impl FnMut(&[Value]) -> bool) -> Result<()> {
+    /// Call `f` for the rowid and record of every row of the table b-tree at
+    /// `root`, in key order, until it returns `false`.
+    fn walk(&mut self, root: u32, mut f: impl FnMut(i64, &[Value]) -> bool) -> Result<()> {
         // A page belongs to one place of one table, so a file that uses one
         // twice is corrupt: following it could go round in circles or read
         // the same bytes for every record.
@@ -254,13 +288,15 @@ impl Db {
                 PageKind::LeafTable => {
                     let mut free = page.len();
                     for cell in ptrs {
-                        let payload = self.payload(&page, cell, &mut free, &mut seen)?;
-                        if !f(&decode_record(&payload, self.encoding)?) {
+                        let (rowid, payload) = self.payload(&page, cell, &mut free, &mut seen)?;
+                        if !f(rowid, &decode_record(&payload, self.encoding)?) {
                             return Ok(());
                         }
                     }
                 }
-                PageKind::InteriorIndex | PageKind::LeafIndex => {}
+                PageKind::InteriorIndex | PageKind::LeafIndex => {
+                    return Err(Error::Decode("index page in a table".into()));
+                }
             }
         }
         Ok(())
@@ -318,7 +354,7 @@ impl Db {
         ))
     }
 
-    /// The payload of the leaf cell at `cell` of `page`, with its overflow
+    /// The rowid and payload of the leaf cell at `cell` of `page`, with its overflow
     /// chain. `free`: bytes of the page no cell has used yet; `seen`: see
     /// [`Self::walk`].
     fn payload(
@@ -327,13 +363,13 @@ impl Db {
         cell: usize,
         free: &mut usize,
         seen: &mut HashSet<u32>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(i64, Vec<u8>)> {
         if cell >= page.len() {
             return Err(Error::Decode("cell outside page".into()));
         }
         let (payload_len, n) = varint(&page[cell..])?;
         // Table leaf cells carry the rowid varint before the record.
-        let (_, rowid_len) = varint(&page[cell + n..])?;
+        let (rowid, rowid_len) = varint(&page[cell + n..])?;
         let start = cell + n + rowid_len;
         let local = local_payload(payload_len, self.usable);
         let payload_len = payload_len as usize;
@@ -360,7 +396,7 @@ impl Db {
             payload.extend_from_slice(&page[4..4 + want]);
             next = Some(u32::from_be_bytes([page[0], page[1], page[2], page[3]]));
         }
-        Ok(payload)
+        Ok((rowid as i64, payload))
     }
 }
 
@@ -450,33 +486,204 @@ fn local_payload(payload: u64, usable: usize) -> usize {
     }
 }
 
-/// `CREATE TABLE` statement → column names in declaration order.
-fn create_table_columns(sql: &str, _table: &str) -> Vec<String> {
-    let Some(start) = sql.find('(') else {
-        return Vec::new();
-    };
-    let Some(end) = sql.rfind(')') else {
-        return Vec::new();
-    };
-    let Some(body) = sql.get(start + 1..end) else {
-        return Vec::new();
-    };
-    body.split(',')
-        .filter_map(|part| {
-            let part = part.trim_start();
-            // Skip table constraints.
-            let word_end = part.find(char::is_whitespace).unwrap_or(part.len());
-            let first = &part[..word_end];
-            if ["constraint", "primary", "unique", "check", "foreign"]
-                .iter()
-                .any(|w| first.eq_ignore_ascii_case(w))
-            {
-                return None;
+/// A word, name, string or sign of an SQL statement.
+#[derive(Clone, Debug, PartialEq)]
+struct Token {
+    text: String,
+    /// `"a"`, `[a]`, `` `a` `` or `'a'`: never a keyword.
+    quoted: bool,
+}
+
+impl Token {
+    fn is(&self, word: &str) -> bool {
+        !self.quoted && self.text.eq_ignore_ascii_case(word)
+    }
+}
+
+/// Split SQL into tokens, without its comments.
+fn tokens(sql: &str) -> Vec<Token> {
+    let mut out = Vec::new();
+    let mut rest = sql;
+    while let Some(first) = rest.chars().next() {
+        let (text, len) = match first {
+            '-' if rest.starts_with("--") => {
+                rest = rest.split_once('\n').map_or("", |(_, r)| r);
+                continue;
             }
-            let name = first.trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']');
-            (!name.is_empty()).then(|| name.to_owned())
-        })
-        .collect()
+            '/' if rest.starts_with("/*") => {
+                rest = rest[2..].split_once("*/").map_or("", |(_, r)| r);
+                continue;
+            }
+            '"' | '`' | '\'' | '[' => {
+                let close = if first == '[' { ']' } else { first };
+                let mut text = String::new();
+                let mut inside = rest[1..].char_indices().peekable();
+                let mut len = rest.len();
+                while let Some((at, c)) = inside.next() {
+                    if c != close {
+                        text.push(c);
+                    } else if first != '[' && inside.next_if(|(_, c)| *c == close).is_some() {
+                        // Twice is once.
+                        text.push(c);
+                    } else {
+                        len = at + 2;
+                        break;
+                    }
+                }
+                rest = &rest[len..];
+                out.push(Token { text, quoted: true });
+                continue;
+            }
+            c if c.is_ascii_whitespace() => {
+                rest = &rest[1..];
+                continue;
+            }
+            c if is_word(c) => {
+                let len = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+                (&rest[..len], len)
+            }
+            c => (&rest[..c.len_utf8()], c.len_utf8()),
+        };
+        out.push(Token {
+            text: text.to_owned(),
+            quoted: false,
+        });
+        rest = &rest[len..];
+    }
+    out
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$' | '.')
+}
+
+impl Schema {
+    /// The columns of a `CREATE TABLE` statement in the order of the records.
+    fn parse(sql: &str) -> Schema {
+        let tokens = tokens(sql);
+        let mut out = Schema::default();
+        let Some(open) = tokens.iter().position(|t| t.is("(")) else {
+            return out;
+        };
+        let mut depth = 0u32;
+        let mut parts = vec![Vec::new()];
+        let mut rest = tokens[open + 1..].iter();
+        for token in rest.by_ref() {
+            if token.is("(") {
+                depth += 1;
+            } else if token.is(")") {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            } else if depth == 0 && token.is(",") {
+                parts.push(Vec::new());
+                continue;
+            }
+            parts.last_mut().expect("never empty").push(token);
+        }
+        // `WITHOUT ROWID`, `STRICT`: in any order.
+        out.without_rowid = rest.any(|t| t.is("without"));
+
+        let mut key = None;
+        let mut whole = Vec::new();
+        for part in &parts {
+            let Some((name, about)) = part.split_first() else {
+                continue;
+            };
+            let constraint = ["constraint", "primary", "unique", "check", "foreign"];
+            if constraint.iter().any(|w| name.is(w)) {
+                // `PRIMARY KEY (a)`: one column.
+                let at = part.iter().position(|t| t.is("primary"));
+                if let Some([_, _, open, column, close, ..]) = at.map(|at| &part[at..])
+                    && open.is("(")
+                    && (close.is(")") || close.is("asc") || close.is("desc"))
+                {
+                    key = Some(column.text.clone());
+                }
+                continue;
+            }
+            let kind: Vec<&str> = about
+                .iter()
+                .take_while(|t| {
+                    let ends = [
+                        "constraint",
+                        "primary",
+                        "not",
+                        "null",
+                        "unique",
+                        "check",
+                        "default",
+                        "collate",
+                        "references",
+                        "generated",
+                        "as",
+                        "(",
+                    ];
+                    !ends.iter().any(|w| t.is(w))
+                })
+                .map(|t| t.text.as_str())
+                .collect();
+            let kind = kind.join(" ").to_ascii_uppercase();
+            let has = |words: &[&str]| words.iter().any(|w| kind.contains(w));
+            let own = about
+                .windows(2)
+                .position(|w| w[0].is("primary") && w[1].is("key"));
+            if let Some(at) = own
+                && kind == "INTEGER"
+                && !about.get(at + 2).is_some_and(|t| t.is("desc"))
+            {
+                out.rowid = Some(out.columns.len());
+            }
+            whole.push(kind == "INTEGER");
+            out.columns.push(Column {
+                name: name.text.clone(),
+                real: has(&["REAL", "FLOA", "DOUB"])
+                    && !has(&["INT", "CHAR", "CLOB", "TEXT", "BLOB"]),
+                default: default_value(about),
+            });
+        }
+        if let Some(key) = key {
+            let named = |c: &Column| c.name.eq_ignore_ascii_case(&key);
+            out.rowid = out.columns.iter().position(named).filter(|&i| whole[i]);
+        }
+        out
+    }
+}
+
+/// The literal behind `DEFAULT` in a column's definition.
+fn default_value(about: &[&Token]) -> Value {
+    let Some(at) = about.iter().position(|t| t.is("default")) else {
+        return Value::Null;
+    };
+    let mut rest = about[at + 1..].iter().filter(|t| !t.is("(") && !t.is("+"));
+    let Some(mut token) = rest.next() else {
+        return Value::Null;
+    };
+    let negative = token.is("-");
+    if negative {
+        let Some(number) = rest.next() else {
+            return Value::Null;
+        };
+        token = number;
+    }
+    if token.quoted {
+        return Value::Text(token.text.clone());
+    }
+    let sign = if negative { "-" } else { "" };
+    let text = format!("{sign}{}", token.text);
+    if token.is("true") || token.is("false") {
+        Value::Int(token.is("true").into())
+    } else if let Ok(n) = text.parse() {
+        Value::Int(n)
+    } else if token
+        .text
+        .starts_with(|c: char| c.is_ascii_digit() || c == '.')
+    {
+        text.parse().map_or(Value::Null, Value::Real)
+    } else {
+        Value::Null
+    }
 }
 
 /// SQLite varint at `b`; returns (value, length).
@@ -537,8 +744,12 @@ fn decode_record(body: &[u8], encoding: Encoding) -> Result<Vec<Value>> {
         rest = rest.get(len..).unwrap_or(&[]);
         out.push(match kind {
             0 => Value::Null,
-            1..=6 => Value::Int(head.iter().fold(0i64, |acc, b| (acc << 8) | *b as i64)),
-            7 => Value::Real(i64::from_be_bytes(pad8(head)) as f64),
+            1..=6 => Value::Int(integer(head)),
+            // (SQLite has no NaN: it reads as NULL.)
+            7 => match f64::from_be_bytes(pad8(head)) {
+                n if n.is_nan() => Value::Null,
+                n => Value::Real(n),
+            },
             8 => Value::Int(0),
             9 => Value::Int(1),
             n if n % 2 == 1 => match String::from_utf8(decode_text(head, encoding)) {
@@ -549,6 +760,16 @@ fn decode_record(body: &[u8], encoding: Encoding) -> Result<Vec<Value>> {
         });
     }
     Ok(out)
+}
+
+/// A big-endian integer in two's complement.
+fn integer(b: &[u8]) -> i64 {
+    let first = if b.first().is_some_and(|b| b & 0x80 != 0) {
+        -1
+    } else {
+        0
+    };
+    b.iter().fold(first, |acc, b| (acc << 8) | i64::from(*b))
 }
 
 fn pad8(b: &[u8]) -> [u8; 8] {

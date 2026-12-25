@@ -4232,10 +4232,13 @@ pub(crate) fn install_net<'js, R: NetRealm>(
     define_natives!(ctx, n, s, $);
     // --- network ---------------------------------------------------------------------------------------
     def!("netStart", |sh, desc: Object<'js>| -> Result<u32> {
-        // (`FontFace.load()`.)
-        let font = desc.get::<_, Option<bool>>("font")? == Some(true);
-        let destination = if font {
+        let is =
+            |name: &str| Ok::<_, rquickjs::Error>(desc.get::<_, Option<bool>>(name)? == Some(true));
+        // (`FontFace.load()`, `<track src>`.)
+        let destination = if is("font")? {
             Destination::Font
+        } else if is("track")? {
+            Destination::Track
         } else {
             Destination::Other
         };

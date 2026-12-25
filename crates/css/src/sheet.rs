@@ -187,6 +187,16 @@ pub(crate) struct Extras {
     pub functions: Vec<Arc<crate::subst::FunctionRule>>,
     /// `@view-transition` rules, in order.
     pub view_transitions: Vec<ViewTransitionRule>,
+    /// Rules with `::cue`, in order.
+    pub cues: Vec<CueRule>,
+}
+
+/// A rule for the cues of a video, whose document parses it again.
+#[derive(Clone, Debug)]
+pub(crate) struct CueRule {
+    pub selectors: Arc<str>,
+    pub block: Arc<str>,
+    pub media: Option<Arc<MediaChain>>,
 }
 
 /// `@view-transition { navigation; types }`.
@@ -288,6 +298,17 @@ impl Stylesheet for Sheet {
 
     fn font_faces(&self) -> &[FontFace] {
         &self.font_faces
+    }
+
+    fn cue_rules(&self, media: &MediaContext) -> Vec<(Arc<str>, Arc<str>)> {
+        if self.extras.cues.is_empty() || !self.applies(media) {
+            return Vec::new();
+        }
+        let applies = |r: &&CueRule| r.media.as_ref().is_none_or(|m| m.matches(media));
+        let rules = self.extras.cues.iter().filter(applies);
+        rules
+            .map(|r| (r.selectors.clone(), r.block.clone()))
+            .collect()
     }
 
     fn view_transition(&self, media: &MediaContext) -> Option<(bool, Vec<Box<str>>)> {
@@ -422,6 +443,7 @@ pub(crate) fn parse_sheet(
             properties: &mut properties,
             pages: &mut pages,
             extras: &mut extras,
+            cue: None,
             media: None,
             layer: None,
             containers: Vec::new(),
@@ -979,6 +1001,8 @@ struct SheetParser<'a> {
     properties: &'a mut Vec<PropertyRule>,
     pages: &'a mut Vec<PageRule>,
     extras: &'a mut Extras,
+    /// The selectors just parsed, if there is a `::cue` in them.
+    cue: Option<Arc<str>>,
     media: Option<Arc<MediaChain>>,
     /// Current `@layer` path (outermost blocks included).
     layer: Option<Arc<str>>,
@@ -1861,6 +1885,7 @@ impl SheetParser<'_> {
             properties: self.properties,
             pages: self.pages,
             extras: self.extras,
+            cue: None,
             media,
             layer,
             containers,
@@ -2365,7 +2390,13 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
 
     fn parse_prelude(&mut self, input: &mut Parser<'i>) -> Result<Vec<Selector>, ParseError<()>> {
         let Some(scope) = &self.scope else {
-            return parse_selector_list(input);
+            let start = input.position();
+            let list = parse_selector_list(input);
+            let text = input.slice_from(start);
+            let named = text.contains("::")
+                && (text.as_bytes().windows(5)).any(|w| w.eq_ignore_ascii_case(b"::cue"));
+            self.cue = named.then(|| text.into());
+            return list;
         };
         let mut list = parse_nested_selector_list(input, &scope.roots, Some(&scope.roots))?;
         if !scope.limits.is_empty() {
@@ -2383,6 +2414,8 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
         input: &mut Parser<'i>,
     ) -> Result<(), ParseError<()>> {
         self.seen_rule = true;
+        let cue = self.cue.take();
+        let start = input.position();
         parse_style_body(
             input,
             self.base,
@@ -2394,6 +2427,13 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
             self.quirks,
             self.starting,
         );
+        if let Some(selectors) = cue {
+            self.extras.cues.push(CueRule {
+                selectors,
+                block: input.slice_from(start).into(),
+                media: self.media.clone(),
+            });
+        }
         Ok(())
     }
 }

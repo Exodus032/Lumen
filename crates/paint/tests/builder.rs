@@ -2325,6 +2325,7 @@ fn video_fragment_emits_a_video_item() {
             surface: surface.clone(),
             poster: Some(poster.clone()),
             controls: lumen_common::media::ControlsBar::Video,
+            cues: None,
         }),
     );
     let list = tb.build();

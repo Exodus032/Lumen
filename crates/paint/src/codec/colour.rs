@@ -18,6 +18,44 @@ pub struct Colours {
 }
 
 impl Colours {
+    pub fn icc(icc: Option<Icc>) -> Colours {
+        Colours { cicp: None, icc }
+    }
+
+    /// PNG's `gAMA` and `cHRM` chunks: the exponent of the coded values and
+    /// the chromaticities of red, green, blue and white.
+    pub fn stated(gamma: f32, points: Option<[[f32; 2]; 4]>) -> Colours {
+        if !(gamma > 0.0 && gamma.is_finite()) || points.is_none() && (gamma - 0.4545).abs() < 0.001
+        {
+            // (That alone is meant to be sRGB.)
+            return Colours::default();
+        }
+        let curve = Curve::gamma(1.0 / gamma);
+        let to_xyz = points.map_or(SRGB_TO_XYZ, rgb_to_xyz);
+        // (As if it were a profile, but for its white.)
+        Colours::icc(Some(Icc {
+            curves: [curve.clone(), curve.clone(), curve],
+            to_xyz,
+            from_xyz: XYZ_TO_SRGB,
+            gray: false,
+        }))
+    }
+
+    /// The way to sRGB for samples that are sRGB if nothing is stated.
+    pub fn conversion(&self) -> Option<ToSrgb> {
+        self.to_srgb(&self.cicp.unwrap_or(Cicp {
+            primaries: 1,
+            transfer: 13,
+            matrix: 0,
+            full_range: true,
+        }))
+    }
+
+    /// A profile for the other kind of picture says nothing.
+    pub fn is_gray(&self) -> Option<bool> {
+        self.icc.as_ref().map(|icc| icc.gray)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.cicp.is_none() && self.icc.is_none()
     }
@@ -35,7 +73,7 @@ impl Colours {
     /// `None` when the values are sRGB already.
     pub fn to_srgb(&self, cicp: &Cicp) -> Option<ToSrgb> {
         let to = match &self.icc {
-            Some(icc) => ToSrgb::new(&icc.curves, icc.to_xyz, XYZ_D50_TO_SRGB),
+            Some(icc) => ToSrgb::new(&icc.curves, icc.to_xyz, icc.from_xyz),
             None => {
                 let curve = transfer(cicp.transfer);
                 let primaries = primaries(cicp.primaries);
@@ -272,20 +310,33 @@ impl ToSrgb {
     }
 }
 
-/// An ICC profile that is made of curves and a matrix.
+/// An ICC profile that is made of curves and a matrix, or of one curve.
 pub struct Icc {
     curves: [Curve; 3],
-    /// To XYZ with the D50 white.
     to_xyz: Matrix,
+    from_xyz: Matrix,
+    gray: bool,
 }
 
+/// sRGB's colours with the D50 white of ICC profiles.
+const SRGB_TO_XYZ_D50: Matrix = [
+    [0.436_065_7, 0.385_151_5, 0.143_078_4],
+    [0.222_493_2, 0.716_887, 0.060_619_8],
+    [0.013_923_9, 0.097_081_4, 0.714_099_4],
+];
+
 impl Icc {
+    pub fn is_gray(&self) -> bool {
+        self.gray
+    }
+
     /// `None` for other kinds of profiles: the image is taken as it is.
     pub fn parse(profile: &[u8]) -> Option<Icc> {
         let word = |data: &[u8], at: usize| -> Option<u32> {
             Some(u32::from_be_bytes(*data.get(at..)?.first_chunk()?))
         };
-        if profile.get(16..20)? != b"RGB " || profile.get(20..24)? != b"XYZ " {
+        let gray = profile.get(16..20)? == b"GRAY";
+        if !gray && profile.get(16..20)? != b"RGB " || profile.get(20..24)? != b"XYZ " {
             return None;
         }
         let tags = profile.get(132..)?.as_chunks::<12>().0;
@@ -340,10 +391,21 @@ impl Icc {
                 _ => None,
             }
         };
+        if gray {
+            let curve = curve(b"kTRC")?;
+            return Some(Icc {
+                curves: [curve.clone(), curve.clone(), curve],
+                to_xyz: SRGB_TO_XYZ_D50,
+                from_xyz: XYZ_D50_TO_SRGB,
+                gray,
+            });
+        }
         let (r, g, b) = (column(b"rXYZ")?, column(b"gXYZ")?, column(b"bXYZ")?);
         Some(Icc {
             curves: [curve(b"rTRC")?, curve(b"gTRC")?, curve(b"bTRC")?],
             to_xyz: [0, 1, 2].map(|i| [r[i], g[i], b[i]]),
+            from_xyz: XYZ_D50_TO_SRGB,
+            gray,
         })
     }
 }

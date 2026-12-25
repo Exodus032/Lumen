@@ -5,8 +5,8 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
+use super::super::colour::{Cicp, Icc};
 use super::Colours;
-use super::colour::{Cicp, Icc};
 
 /// Of one file. An item takes a few bytes; a grid has 65,536 cells at most.
 const MAX_ITEMS: usize = 1 << 16;

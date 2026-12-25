@@ -17,7 +17,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::dom::NodeId;
+use crate::dom::{Document, NodeId};
 use crate::geom::Rect;
 use crate::image::ImageRef;
 use crate::net::{Fetcher, Request};
@@ -160,6 +160,10 @@ pub trait VideoSurface: Send + Sync {
     fn set_focused_part(&self, part: Option<MediaPart>) {
         let _ = part;
     }
+    /// Whether a caption track is showing ([`ControlsState::captions`]).
+    fn set_captions(&self, on: bool) {
+        let _ = on;
+    }
 }
 
 /// Which native controls bar a media element shows.
@@ -170,6 +174,27 @@ pub enum ControlsBar {
     Audio,
     /// With a fullscreen button.
     Video,
+    /// `Video` with a caption button.
+    Captioned,
+}
+
+impl ControlsBar {
+    /// The bar of the `<video controls>` element `video`.
+    pub fn of_video(doc: &Document, video: NodeId) -> ControlsBar {
+        let captions = doc.children(video).any(|child| {
+            doc.element(child).is_some_and(|e| {
+                e.is("track")
+                    && e.attr("kind").is_none_or(|k| {
+                        k.eq_ignore_ascii_case("subtitles") || k.eq_ignore_ascii_case("captions")
+                    })
+            })
+        });
+        if captions {
+            ControlsBar::Captioned
+        } else {
+            ControlsBar::Video
+        }
+    }
 }
 
 /// One of the native media controls; the order is Tab's (Chrome).
@@ -179,15 +204,17 @@ pub enum MediaPart {
     Timeline,
     Volume,
     Mute,
+    Captions,
     Fullscreen,
 }
 
 impl MediaPart {
-    pub const ALL: [MediaPart; 5] = [
+    pub const ALL: [MediaPart; 6] = [
         MediaPart::Play,
         MediaPart::Timeline,
         MediaPart::Volume,
         MediaPart::Mute,
+        MediaPart::Captions,
         MediaPart::Fullscreen,
     ];
 }
@@ -201,6 +228,8 @@ pub struct ControlsState {
     pub duration: f64,
     /// `0.0..=1.0`, whether or not it is muted.
     pub volume: f64,
+    /// A caption track is showing.
+    pub captions: bool,
     /// The control drawn with a focus ring.
     pub focused: Option<MediaPart>,
 }
@@ -1626,6 +1655,8 @@ pub struct ControlsLayout {
     /// The volume slider (empty in a narrow bar).
     pub volume: Rect,
     pub mute: Rect,
+    /// Empty without caption tracks and in a narrow bar.
+    pub captions: Rect,
     /// Empty for `<audio>` and in a narrow bar.
     pub fullscreen: Rect,
 }
@@ -1637,6 +1668,7 @@ impl ControlsLayout {
             MediaPart::Timeline => self.track,
             MediaPart::Volume => self.volume,
             MediaPart::Mute => self.mute,
+            MediaPart::Captions => self.captions,
             MediaPart::Fullscreen => self.fullscreen,
         }
     }
@@ -1651,7 +1683,8 @@ impl ControlsLayout {
 
 /// Controls geometry for a media element's content box.
 pub fn controls_layout(content: Rect, bar: ControlsBar) -> ControlsLayout {
-    let video = bar == ControlsBar::Video;
+    let captioned = bar == ControlsBar::Captioned;
+    let video = captioned || bar == ControlsBar::Video;
     let height = CONTROLS_HEIGHT.min(content.height.max(0.0));
     let bar = Rect::new(
         content.x,
@@ -1668,6 +1701,11 @@ pub fn controls_layout(content: Rect, bar: ControlsBar) -> ControlsLayout {
         Rect::new(end, bar.y, width, height)
     };
     let fullscreen = if wide && video {
+        take(button)
+    } else {
+        Rect::ZERO
+    };
+    let captions = if wide && captioned {
         take(button)
     } else {
         Rect::ZERO
@@ -1689,6 +1727,7 @@ pub fn controls_layout(content: Rect, bar: ControlsBar) -> ControlsLayout {
         track,
         volume,
         mute,
+        captions,
         fullscreen,
     }
 }
@@ -1761,6 +1800,12 @@ mod tests {
         assert_eq!(l.mute, Rect::new(238.0, 184.0, 36.0, 36.0));
         assert_eq!(l.volume.max_x(), l.mute.x);
         assert!(l.track.x >= l.play.max_x() && l.track.max_x() <= l.volume.x);
+        assert!(l.captions.is_empty());
+
+        let whole = Rect::new(10.0, 20.0, 300.0, 200.0);
+        let l = controls_layout(whole, ControlsBar::Captioned);
+        assert_eq!(l.captions.max_x(), l.fullscreen.x);
+        assert_eq!(l.mute.max_x(), l.captions.x);
         assert_eq!(l.parts().collect::<Vec<_>>(), MediaPart::ALL);
 
         // `<audio>` has nothing to show full screen.

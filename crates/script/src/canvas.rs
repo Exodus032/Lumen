@@ -603,31 +603,17 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
         Nullable(got.map(|(handle, owned)| vec![handle, u32::from(owned)]))
     });
 
-    // Decode an image (PNG/JPEG/GIF/WebP/AVIF/SVG) into a bitmap (`createImageBitmap(Blob)`).
+    // Decode a whole raster image into a bitmap (`createImageBitmap(Blob)`).
     def!("decode", |sh, bytes: Value<'js>| -> Nullable<u32> {
         let Some(bytes) = js_bytes(bytes) else {
             return Nullable(None);
         };
-        let Ok(image) = sh.services.images.decode(&bytes, None) else {
+        let decoded = sh.services.images.decode(&bytes, None);
+        let Some(image) = decoded.ok().filter(|i| i.vector.is_none() && !i.partial) else {
             return Nullable(None);
         };
-        let handle = if let Some(vector) = &image.vector {
-            vector
-                .render(image.width.max(1), image.height.max(1))
-                .and_then(|pixels| {
-                    sh.services.canvas.bitmap_from_pixels(
-                        image.width.max(1),
-                        image.height.max(1),
-                        pixels,
-                        true,
-                    )
-                })
-        } else {
-            sh.services
-                .canvas
-                .bitmap_from_pixels(image.width, image.height, image.pixels, true)
-        };
-        sh.own(handle)
+        let canvas = &sh.services.canvas;
+        sh.own(canvas.bitmap_from_pixels(image.width, image.height, image.pixels, true))
     });
 
     // --- drawing -------------------------------------------------------------

@@ -1962,7 +1962,7 @@ Object.assign(I, {
 I.mediaAttr = (id, name) => {
   if (name !== 'src' && name !== 'type') return null;
   const n = N.name(id);
-  if (n !== 'video' && n !== 'audio' && n !== 'source') return null;
+  if (n !== 'video' && n !== 'audio' && n !== 'source' && n !== 'track') return null;
   loadChunk('media');
   return (I.mediaReady && I.mediaAttr(id, name)) || null;
 };

@@ -584,7 +584,7 @@ impl<'a> Builder<'a> {
                     ratio: None,
                     video,
                     controls: match e.attr("controls") {
-                        Some(_) => ControlsBar::Video,
+                        Some(_) => ControlsBar::of_video(self.doc, id),
                         None => ControlsBar::None,
                     },
                 });

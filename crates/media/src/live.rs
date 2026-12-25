@@ -121,6 +121,10 @@ impl VideoSurface for LiveSurface {
     fn set_focused_part(&self, part: Option<MediaPart>) {
         self.shown.set_focused_part(part);
     }
+
+    fn set_captions(&self, on: bool) {
+        self.shown.set_captions(on);
+    }
 }
 
 #[derive(Default)]
@@ -188,6 +192,7 @@ impl Shared {
             position: state.time(),
             duration: f64::INFINITY,
             volume: f64::from(state.volume),
+            captions: false,
             focused: None,
         };
         drop(state);
@@ -255,6 +260,10 @@ impl VideoSurface for SurfaceOf {
 
     fn set_focused_part(&self, part: Option<MediaPart>) {
         self.0.surface.set_focused_part(part);
+    }
+
+    fn set_captions(&self, on: bool) {
+        self.0.surface.set_captions(on);
     }
 }
 
