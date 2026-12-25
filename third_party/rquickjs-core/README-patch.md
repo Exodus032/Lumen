@@ -1,0 +1,14 @@
+# rquickjs-core 0.15.0, patched for Lumen
+
+Vendored from crates.io (`[patch.crates-io]` in the workspace `Cargo.toml`).
+Changes are marked `Lumen patch`.
+
+- `src/context/owner.rs`, `src/context/opaque.rs`, `src/context/ctx.rs`,
+  `src/class.rs`: the map of class prototypes a `Context` keeps in its
+  `JSContext` was freed with the `Context`, while the `JSContext` lives on as
+  long as script holds a function or a job of it (a frame that was removed or
+  navigated). The next native call there that made a function read the freed
+  map (airbnb.co.uk, nytimes.com). The pointer is null now once the `Context`
+  is gone, and such a context makes prototypes as they are asked for, without
+  keeping them: the map holds references the garbage collector cannot see.
+  Pinned by `crates/shell/tests/dead_realms.rs`.

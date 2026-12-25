@@ -823,7 +823,7 @@ impl DocState {
         self.viewport.size = size;
         self.set_media(MediaContext {
             viewport: size,
-            ..self.media.clone()
+            ..self.media
         });
         std::sync::Arc::make_mut(&mut self.layout.scroll).viewport = size;
         self.geometry_changed();

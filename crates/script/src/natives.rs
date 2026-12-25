@@ -861,7 +861,8 @@ fn connected_steps(d: &Document, added: &[NodeId]) -> Vec<NodeId> {
 /// frame's engine runs inside). Returns the started ones. `inserted`: they
 /// just got their place in the document.
 fn start_frames(sh: &Shared, frames: Vec<NodeId>, inserted: bool) -> Vec<u32> {
-    if frames.is_empty() {
+    // (A document nobody shows has no frames.)
+    if frames.is_empty() || sh.gone.get() {
         return Vec::new();
     }
     let Some(start) = sh.host.borrow().frame_starter() else {

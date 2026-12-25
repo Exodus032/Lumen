@@ -1383,9 +1383,7 @@ impl Drop for WorkerThread {
         for handle in self.shared.canvas_handles.borrow_mut().take_owned() {
             self.shared.services.canvas.release(handle);
         }
-        self.shared
-            .gate
-            .clear(self.context.as_raw().as_ptr() as usize);
+        self.shared.gate.release_values();
         self.internals = None;
         self.heap.store(0, Ordering::Relaxed);
     }
@@ -2082,7 +2080,7 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
         n.set(
             "wasm",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Object<'js>> {
-                crate::wasm::install_with_deadline(&ctx, sh.deadline.clone())
+                crate::wasm::install_with_deadline(&ctx, sh.deadline.clone()).map(|(n, _)| n)
             })?,
         )?;
     }
@@ -2131,15 +2129,21 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
     });
     n.set(
         "fixInterface",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, object: Value<'js>, is_ctor: bool| {
-            crate::realm::fix_interface(&ctx, &object, is_ctor, false)
-        })?,
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, object: Value<'js>, is_ctor: bool| {
+                crate::realm::fix_interface(&ctx, &object, is_ctor, false)
+            },
+        )?,
     )?;
     n.set(
         "member",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, func: Value<'js>, home: Value<'js>, promise: bool| {
-            crate::realm::mark_member(&ctx, &func, &home, promise)
-        })?,
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, func: Value<'js>, home: Value<'js>, promise: bool| {
+                crate::realm::mark_member(&ctx, &func, &home, promise)
+            },
+        )?,
     )?;
     def!("now", |sh| crate::shared::coarse_ms(
         sh.time_origin.elapsed()

@@ -406,6 +406,7 @@ struct JSRuntime {
     JSClass *class_array;
 
     struct list_head context_list; /* list of JSContext.link */
+    JSContext *last_job_ctx; /* Lumen patch: JS_ExecutePendingJob() */
     JSAtom owner_atom; /* Lumen patch: JS_SetRealmHook() */
     /* Lumen patch: files whose errors are muted (JS_MuteScript()) */
     JSAtom *muted_files;
@@ -2927,7 +2928,7 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
     e = js_malloc(ctx, sizeof(*e) + argc * sizeof(JSValue));
     if (!e)
         return -1;
-    e->ctx = ctx;
+    e->ctx = JS_DupContext(ctx); /* Lumen patch: its last function may go before */
     e->job_func = job_func;
     e->argc = argc;
     for(i = 0; i < argc; i++) {
@@ -2963,6 +2964,12 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
 
     if (list_empty(&rt->job_list))
         js_clear_kept_objects(rt); /* (may add finalization jobs) */
+    /* Lumen patch: the caller was given the last job's context until now */
+    if (rt->last_job_ctx) {
+        ctx = rt->last_job_ctx;
+        rt->last_job_ctx = NULL;
+        JS_FreeContext(ctx);
+    }
     if (list_empty(&rt->job_list)) {
         *pctx = NULL;
         return 0;
@@ -2981,6 +2988,9 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
         ret = 1;
     JS_FreeValue(ctx, res);
     js_free(ctx, e);
+    if (rt->last_job_ctx) /* (jobs that ran inside this one) */
+        JS_FreeContext(rt->last_job_ctx);
+    rt->last_job_ctx = ctx;
     *pctx = ctx;
     if (list_empty(&rt->job_list))
         js_clear_kept_objects(rt);
@@ -3088,9 +3098,12 @@ void JS_FreeRuntime(JSRuntime *rt)
         JSJobEntry *e = list_entry(el, JSJobEntry, link);
         for(i = 0; i < e->argc; i++)
             JS_FreeValueRT(rt, e->argv[i]);
+        JS_FreeContext(e->ctx);
         js_free_rt(rt, e);
     }
     init_list_head(&rt->job_list);
+    if (rt->last_job_ctx)
+        JS_FreeContext(rt->last_job_ctx);
     js_clear_kept_objects(rt);
 
     JS_RunGC(rt);
@@ -3616,7 +3629,9 @@ void JS_FreeContext(JSContext *ctx)
 
     list_del(&ctx->link);
     remove_gc_object(&ctx->header);
-    js_free_rt(ctx->rt, ctx);
+    /* Lumen patch: whoever kept the pointer fails here and now */
+    memset(ctx, 0xDD, sizeof(*ctx));
+    js_free_rt(rt, ctx);
 }
 
 JSRuntime *JS_GetRuntime(JSContext *ctx)
@@ -68311,6 +68326,7 @@ static void js_finrec_finalizer(JSRuntime *rt, JSValueConst val)
             js_finrec_free(rt, fre);
         }
         JS_FreeValueRT(rt, frd->cb);
+        JS_FreeContext(frd->ctx);
         js_free_rt(rt, frd);
     }
 }
@@ -68321,6 +68337,7 @@ static void js_finrec_mark(JSRuntime *rt, JSValueConst val,
     JSFinalizationRegistryData *frd = JS_GetOpaque(val, JS_CLASS_FINALIZATION_REGISTRY);
     if (frd) {
         JS_MarkValue(rt, frd->cb, mark_func);
+        mark_func(rt, &frd->ctx->header);
         struct list_head *el;
         list_for_each(el, &frd->entries) {
             JSFinRecEntry *fre = list_entry(el, JSFinRecEntry, link);
@@ -68349,7 +68366,7 @@ static JSValue js_finrec_constructor(JSContext *ctx, JSValueConst new_target,
         return JS_EXCEPTION;
     }
     init_list_head(&frd->entries);
-    frd->ctx = ctx;
+    frd->ctx = JS_DupContext(ctx); /* Lumen patch: not only the prototype's */
     frd->cb = js_dup(cb);
     JS_SetOpaqueInternal(obj, frd);
     return obj;

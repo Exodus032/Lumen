@@ -288,7 +288,7 @@ impl JsContext {
             shared.deadline = p.deadline.clone();
             shared.interrupted = p.interrupted.clone();
             shared.realms = p.realms.clone();
-            shared.doc_id = shared.realms.register(shared.host.clone());
+            shared.doc_id = shared.realms.register(&shared.host);
         }
         *shared.waker.borrow_mut() = shared.host.borrow().waker();
         let shared = Rc::new(shared);
@@ -310,6 +310,10 @@ impl JsContext {
                     let Some(shared) = realms.shared_for(ctx.as_raw().as_ptr() as usize) else {
                         return;
                     };
+                    // (Nobody is told, and nothing would let go of them.)
+                    if shared.gone.get() {
+                        return;
+                    }
                     let mut list = shared.rejections.borrow_mut();
                     if handled {
                         list.retain(|(p, _)| {
@@ -959,26 +963,8 @@ impl Drop for JsContext {
         self.shared.gone.set(true);
         crate::mstream::close(&self.shared);
         self.shared.leave_hub();
-        // Frame links hold `Persistent`s into other contexts of this
-        // runtime: release them while both sides are still alive.
-        self.shared.frames.borrow_mut().clear();
-        self.shared.parent_window.borrow_mut().take();
-        self.shared.frame_element.borrow_mut().take();
         // ICU formatter objects cached for this document (system `icu.dll`).
         crate::intl::clear_cache();
-        // WebAssembly state holds strong JS references (imported functions,
-        // externrefs, cached wrappers): release them while the context is
-        // alive, otherwise the persistent↔native-closure cycles keep
-        // QuickJS's GC object list non-empty when the runtime is freed.
-        if let Some(internals) = self.internals.as_ref() {
-            enter(&self.shared, &self.context, |ctx| {
-                if let Ok(i) = internals.clone().restore(&ctx)
-                    && let Ok(release) = i.get::<_, Function>("__lumenWasmRelease")
-                {
-                    let _ = release.call::<_, ()>(());
-                }
-            });
-        }
         // Workers die with their document. Dropping the senders would end
         // their loops too; the flag also interrupts a running script.
         self.shared.workers.borrow_mut().clear();
@@ -988,12 +974,20 @@ impl Drop for JsContext {
             self.shared.services.canvas.release(handle);
         }
         // Release every JS value held on the Rust side while the runtime lives.
-        self.shared.rejections.borrow_mut().clear();
-        self.shared
-            .gate
-            .clear(self.context.as_raw().as_ptr() as usize);
+        enter(&self.shared, &self.context, |ctx| {
+            self.shared.release_values(&ctx)
+        });
         self.patterns.borrow_mut().clear();
         self.internals = None;
+        // The page's own document ends the runtime. Script of documents that
+        // are gone may have given the platform values since.
+        if self.shared.parent_doc.get().is_none() {
+            enter(&self.shared, &self.context, |ctx| {
+                for realm in self.shared.realms.all() {
+                    realm.release_values(&ctx);
+                }
+            });
+        }
     }
 }
 
