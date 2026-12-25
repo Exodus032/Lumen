@@ -526,6 +526,8 @@ pub struct ValidationMessage {
 /// Shell → engine.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCommand {
+    /// Fetch the icon of the last [`SiteIconEvent::Wanted`].
+    FetchIcon,
     /// The page holds the pointer from now on (`true`), or no more or not:
     /// the user pressed Escape, went elsewhere, or it cannot be had.
     PointerLock(bool),
@@ -869,6 +871,42 @@ pub fn next_popup_handle() -> u32 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A site's icon: premultiplied RGBA8, at most 32 px on each side.
+#[derive(Clone, PartialEq)]
+pub struct SiteIcon {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl SiteIcon {
+    /// `None`: the pixels are not `width` × `height`.
+    pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Option<SiteIcon> {
+        (width > 0 && height > 0 && pixels.len() as u64 == u64::from(width) * u64::from(height) * 4)
+            .then_some(SiteIcon {
+                width,
+                height,
+                pixels,
+            })
+    }
+}
+
+impl std::fmt::Debug for SiteIcon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SiteIcon({}x{})", self.width, self.height)
+    }
+}
+
+/// How the shell learns a document's icon.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SiteIconEvent {
+    /// It is the one at this address: [`EngineCommand::FetchIcon`] has it
+    /// fetched, if the shell does not know it.
+    Wanted(Url),
+    /// The document's icon; `None`: it has none that works.
+    Found(Option<SiteIcon>),
+}
+
 /// Engine → shell. For one navigation the order is:
 /// `LoadStarted` → `NavigationCommitted` → `TitleChanged`? → `FrameReady`+ →
 /// (`LoadFinished` | `LoadFailed`). A `LoadFailed` caused by a fetch or
@@ -905,6 +943,8 @@ pub enum EngineEvent {
     /// The document's title changed (`<title>` parsed, `document.title`
     /// set). `""`: the title went away (removed by script); show the URL.
     TitleChanged(String),
+    /// The icon of a loaded top-level document, again whenever it changes.
+    SiteIcon(SiteIconEvent),
     FrameReady(Frame),
     LoadFinished,
     LoadFailed {

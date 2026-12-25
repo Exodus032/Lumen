@@ -1989,5 +1989,6 @@ I.cspViolation = (id, init) => { loadChunk('win'); I.violationEvent(id >= 0 && N
 // `message` events from another realm (`ScriptContext::deliver_message`).
 I.deliverMessage = (json, origin, fromParent, frame, sibling, win) => { loadChunk('win'); I.winDeliverMessage(json, origin, fromParent, frame, sibling, win); };
 I.popupClosed = h => { loadChunk('wc'); I.wcPopupClosed(h); };
+if (N.isXml()) { loadChunk('xml'); I.mainXml(); }
 I;
 }

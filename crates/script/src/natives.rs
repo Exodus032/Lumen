@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use lumen_common::csp::{Inline, is_handler_attribute};
-use lumen_common::dom::xml::{XML_DOCUMENT, XmlNode, split_name};
+use lumen_common::dom::xml::{DOCUMENT, XML_DOCUMENT, XmlNode, split_name};
+use lumen_common::dom::xml_parse;
 use lumen_common::dom::{
     Document, ElementData, ElementState, FRAGMENT, Namespace, NodeData, NodeId,
 };
@@ -2245,7 +2246,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             if !content_type.is_empty() {
                 d.set_attribute(id, XML_DOCUMENT, "");
             }
-            d.set_attribute(id, "#doc", content_type);
+            d.set_attribute(id, DOCUMENT, content_type);
         });
         Ok(())
     });
@@ -2577,8 +2578,8 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let html = sh.services.html.clone();
         let nodes = sh.with_doc_mut(|d| {
             if d.in_xml_tree(id) {
-                let named = |name: &str| crate::webxml::named_entity(&*html, name);
-                return crate::xml::parse_fragment(d, id, &markup, &named);
+                let named = |name: &str| xml_parse::named_entity(&*html, name);
+                return xml_parse::parse_fragment(d, id, &markup, &named);
             }
             // A shadow root parses in the context of its host, a template's
             // content in that of the template.
@@ -3487,6 +3488,12 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     def!("quirks", |sh| sh.with_doc(
         |d| d.quirks_mode == lumen_common::dom::QuirksMode::Quirks
     ));
+    def!("contentType", |sh| sh.with_doc(|d| d
+        .content_type
+        .as_deref()
+        .unwrap_or("text/html")
+        .to_owned()));
+    def!("isXml", |sh| sh.with_doc(|d| d.is_xml()));
     def!("readyState", |sh| sh.ready_state.get().as_str());
     def!("currentScript", |sh| opt(sh.current_script.get()));
     // What `name` is on `window` (HTML's named access): `[1, id]` for a frame

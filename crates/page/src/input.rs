@@ -1178,7 +1178,7 @@ impl Engine {
             let Some(el) = st.doc.element(focused) else {
                 return false;
             };
-            if !((el.is("a") || el.is("area")) && el.has_attr("href")) {
+            if el.link_href().is_none() {
                 return false;
             }
             focused
@@ -1445,7 +1445,7 @@ pub(crate) fn is_focusable(el: &ElementData) -> bool {
         return true;
     }
     if el.namespace != Namespace::Html {
-        return false;
+        return el.link_href().is_some();
     }
     match el.name.as_str() {
         "a" | "area" => el.has_attr("href"),
@@ -1515,10 +1515,7 @@ pub(crate) fn flat_children(doc: &Document, node: NodeId) -> Vec<NodeId> {
 fn enclosing_link(doc: &Document, node: NodeId) -> Option<Link> {
     event_path(doc, node).find_map(|id| {
         let el = doc.element(id)?;
-        if !(el.is("a") || el.is("area")) {
-            return None;
-        }
-        let url = doc.resolve_url(el.attr("href")?)?;
+        let url = doc.resolve_url(el.link_href()?)?;
         Some(Link {
             url,
             element: Some(id),

@@ -220,6 +220,9 @@ select optgroup option { padding-inline-start: 20px; font-weight: normal; }
 option { padding: 0 2px 1px; min-height: 1.2em; }
 /* SVG content transforms about the origin of its user space. */
 svg:not(:root) { overflow: hidden; }
+/* An SVG document fills the window. */
+svg:root { display: block; width: 100%; height: 100%; }
+svg a:is(:link, :visited) { color: inherit; text-decoration: none; }
 svg :is(a, circle, ellipse, foreignObject, g, image, line, path, polygon, polyline, rect, svg, switch, text, tspan, use) {
   transform-origin: 0 0;
 }

@@ -159,7 +159,7 @@ fn resolve(doc: &Document, url: &str) -> Option<Url> {
     doc.resolve_url(url)
 }
 
-fn media_ok(query: &str, media: &MediaContext, style: &dyn StyleEngine) -> bool {
+pub(crate) fn media_ok(query: &str, media: &MediaContext, style: &dyn StyleEngine) -> bool {
     style
         .media_matches(query, media)
         .unwrap_or_else(|_| !media_never_matches(query))

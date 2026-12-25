@@ -99,6 +99,7 @@ mod focus;
 mod forms;
 mod frames;
 mod framing;
+mod icons;
 mod images;
 mod ime;
 mod input;
@@ -124,6 +125,7 @@ mod svg;
 mod targets;
 mod timelines;
 mod view_source;
+mod viewer;
 mod vitals;
 
 use std::sync::Arc;

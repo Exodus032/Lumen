@@ -88,6 +88,9 @@ pub enum Command {
     PickerPick(String),
     /// `picker-close`: dismiss the open picker (a color keeps its value).
     PickerClose,
+    /// `omnibox-list`: print the rows under the omnibox
+    /// (`lumen-omnibox-list:`).
+    OmniboxList,
     /// `choose-files <path>|<path>…`: answer the pending file chooser
     /// request (announced as `lumen-file-chooser: …`); no paths cancels.
     ChooseFiles(Vec<PathBuf>),
@@ -239,6 +242,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
             Ok(Command::Menu(rest.to_owned()))
         }
         "picker-pick" => Ok(Command::PickerPick(rest.trim().to_owned())),
+        "omnibox-list" => Ok(Command::OmniboxList),
         "picker-close" => Ok(Command::PickerClose),
         "choose-files" => Ok(Command::ChooseFiles(paths(rest))),
         "print" => {

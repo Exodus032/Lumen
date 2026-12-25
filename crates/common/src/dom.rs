@@ -62,6 +62,7 @@ use crate::csp::{Csp, Directive, FetchCheck, Inline, is_handler_attribute};
 use crate::forms::ControlState;
 
 pub mod xml;
+pub mod xml_parse;
 
 /// Index of a node in its [`Document`] arena. Only meaningful for the
 /// document that created it.
@@ -260,6 +261,29 @@ impl ElementData {
     /// True if this is the HTML element `name` (e.g. `is("a")`).
     pub fn is(&self, name: &str) -> bool {
         self.namespace == Namespace::Html && self.name == name
+    }
+
+    /// Where it leads, if it is a link: an HTML `<a>`/`<area>` or an SVG
+    /// `<a>` with an `href`.
+    pub fn link_href(&self) -> Option<&str> {
+        match (self.namespace, self.name.as_str()) {
+            (Namespace::Html, "a" | "area") => self.attr("href"),
+            (Namespace::Svg, "a") => self.attr("href").or_else(|| self.attr("xlink:href")),
+            _ => None,
+        }
+    }
+
+    /// An HTML or SVG `<script>`.
+    pub fn is_script(&self) -> bool {
+        self.name == "script" && matches!(self.namespace, Namespace::Html | Namespace::Svg)
+    }
+
+    /// The external file of a `<script>`.
+    pub fn script_src(&self) -> Option<&str> {
+        match self.namespace {
+            Namespace::Svg => self.attr("href").or_else(|| self.attr("xlink:href")),
+            _ => self.attr("src"),
+        }
     }
 
     pub fn attr(&self, name: &str) -> Option<&str> {
@@ -567,6 +591,8 @@ pub struct Document {
     /// The HTTP status of its response (0: none).
     pub status: u16,
     pub quirks_mode: QuirksMode,
+    /// `document.contentType`; `None`: `text/html`.
+    pub content_type: Option<Box<str>>,
     /// Web fonts registered for this document with
     /// `TextSystem::register_web_font`; the page sets a fresh
     /// `FontScope::new_unique()` when it creates the document. Computed
@@ -670,6 +696,7 @@ impl Document {
             referrer_policy: Default::default(),
             status: 0,
             quirks_mode: QuirksMode::NoQuirks,
+            content_type: None,
             font_scope: crate::text::FontScope::NONE,
             pointer_focus: false,
             focus_start: None,
@@ -1901,7 +1928,18 @@ impl Document {
     /// Text of the first `<title>`, whitespace-collapsed and trimmed; `None`
     /// when absent or empty.
     pub fn title(&self) -> Option<String> {
-        let t = self.elements_by_tag("title").next()?;
+        let svg = self.document_element().filter(|&r| {
+            self.element(r)
+                .is_some_and(|e| e.namespace == Namespace::Svg)
+        });
+        let t = match svg {
+            // (An SVG document's is a child of its root.)
+            Some(root) => self.children(root).find(|&c| {
+                self.element(c)
+                    .is_some_and(|e| e.namespace == Namespace::Svg && e.name == "title")
+            })?,
+            None => self.elements_by_tag("title").next()?,
+        };
         let collapsed = self
             .text_content(t)
             .split_ascii_whitespace()

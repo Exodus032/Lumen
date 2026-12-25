@@ -5,7 +5,8 @@
 //!
 //! The page is a centered search form that submits straight to the
 //! configured search engine (a plain GET form: no script, no images); the
-//! theme's colors are inlined.
+//! theme's colors are inlined. Below it are the sites used most, with their
+//! icons (not in incognito windows).
 //!
 //! Owner: P4-Themes.
 
@@ -13,6 +14,7 @@ use std::fmt::Write as _;
 
 use lumen_common::style::{Color, ColorScheme};
 
+use crate::icons::IconSheet;
 use crate::theme::Theme;
 
 /// Used when the configured template cannot be expressed as a GET form.
@@ -31,7 +33,14 @@ const MAX_BYTES: usize = 2560;
 /// otherwise DuckDuckGo HTML is used. `search_name` is the engine's display
 /// name for the placeholder ("Search DuckDuckGo"); `None` shows the
 /// template's host.
-pub fn html(theme: &Theme, search_template: &str, search_name: Option<&str>) -> String {
+/// `sites`: names and addresses of the sites offered below it.
+pub fn html(
+    theme: &Theme,
+    search_template: &str,
+    search_name: Option<&str>,
+    sites: &[(String, String)],
+    icons: &mut IconSheet<'_>,
+) -> String {
     let (form, name) = match SearchForm::parse(search_template) {
         Some(form) => {
             let name = search_name.map_or_else(|| form.host.clone(), str::to_owned);
@@ -87,10 +96,36 @@ p{{font-size:13px;color:{muted};margin-top:20px}}\
         out,
         "<input type=\"text\" name=\"{query}\" placeholder=\"Search {name}\" \
 autocomplete=\"off\" autofocus aria-label=\"Search\"><button type=\"submit\">Search</button>\
-</form><p>Or type an address in the bar above.</p></main></body></html>",
+</form><p>Or type an address in the bar above.</p>",
         query = esc(&form.query),
         name = esc(&name),
     );
+    if !sites.is_empty() {
+        let hover = &field;
+        let _ = write!(
+            out,
+            "<style>nav{{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin-top:36px}}\
+nav a{{display:block;min-width:0;padding:14px 8px 10px;border-radius:4px;color:{text};\
+font-size:12px;text-decoration:none}}nav a:hover{{background:{hover}}}\
+nav a:focus-visible{{outline:2px solid {accent}}}\
+nav b{{display:block;margin-top:10px;font-weight:400;overflow:hidden;white-space:nowrap;\
+text-overflow:ellipsis}}{base}nav .ic{{width:24px;height:24px;margin:0}}</style>\
+<nav aria-label=\"Most visited\">",
+            base = IconSheet::BASE,
+        );
+        for (title, url) in sites {
+            let _ = write!(
+                out,
+                "<a href=\"{0}\" title=\"{1}\"><span class=\"{2}\"></span><b>{1}</b></a>",
+                esc(url),
+                esc(title),
+                icons.class(url),
+            );
+        }
+        out.push_str("</nav>");
+        out.push_str(&icons.style());
+    }
+    out.push_str("</main></body></html>\n");
     out
 }
 
@@ -192,6 +227,36 @@ fn esc(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::icons::Icons;
+
+    fn page(
+        theme: &Theme,
+        template: &str,
+        name: Option<&str>,
+        sites: &[(String, String)],
+    ) -> String {
+        let mut icons = Icons::default();
+        super::html(
+            theme,
+            template,
+            name,
+            sites,
+            &mut IconSheet::new(&mut icons),
+        )
+    }
+
+    fn html(theme: &Theme, template: &str, name: Option<&str>) -> String {
+        page(theme, template, name, &[])
+    }
+
+    #[test]
+    fn sites_are_links_with_their_names_escaped() {
+        let sites = [("A <b>".to_owned(), "https://a.test/?x=1&y=\"".to_owned())];
+        let page = page(&Theme::default(), FALLBACK_TEMPLATE, None, &sites);
+        assert!(page.contains("href=\"https://a.test/?x=1&amp;y=&quot;\""));
+        assert!(page.contains("<b>A &lt;b&gt;</b>"));
+        assert!(!page.to_ascii_lowercase().contains("<script"));
+    }
     use crate::theme::{ThemeId, resolve};
 
     #[test]

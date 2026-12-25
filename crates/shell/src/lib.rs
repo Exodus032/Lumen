@@ -58,6 +58,7 @@ mod files;
 mod find;
 mod frame;
 pub mod history;
+pub mod icons;
 pub mod internal;
 mod keys;
 mod listing;
@@ -70,6 +71,7 @@ mod popup;
 mod print;
 mod session;
 pub mod settings;
+mod suggest;
 #[allow(unsafe_code)]
 mod sys;
 mod tabs;
