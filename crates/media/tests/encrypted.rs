@@ -32,13 +32,16 @@ fn keys() -> Arc<ContentKeys> {
     Arc::new(keys)
 }
 
+/// Initialization data: its types and the data.
+type InitData = Vec<(&'static str, Vec<u8>)>;
+
 /// The samples of a file in pieces of `slice` bytes, decrypted; how many
 /// were encrypted; and the initialization data.
 fn samples(
     container: Container,
     bytes: &[u8],
     slice: usize,
-) -> (Vec<ParsedSample>, usize, Vec<(&'static str, Vec<u8>)>) {
+) -> (Vec<ParsedSample>, usize, InitData) {
     let mut parser = SegmentParser::new(container);
     let (mut out, mut init) = (Vec::new(), Vec::new());
     for part in bytes.chunks(slice) {
