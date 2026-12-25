@@ -18,6 +18,8 @@ vp8-encoder.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+# AES of the system's CNG (encrypted media).
+windows-sys.workspace = true
 
 [dev-dependencies]
 # Damaged input for every reader.

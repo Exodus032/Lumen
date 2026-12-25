@@ -59,7 +59,7 @@ pub(super) struct AutofillUi {
 }
 
 impl App {
-    fn active_tab(&self) -> Option<TabId> {
+    pub(super) fn active_tab(&self) -> Option<TabId> {
         self.tabs.active().map(|t| t.id())
     }
 
@@ -70,7 +70,7 @@ impl App {
     }
 
     /// The save bubble of the active tab.
-    fn shown_bubble(&self) -> Option<&SaveBubble> {
+    pub(super) fn shown_bubble(&self) -> Option<&SaveBubble> {
         let active = self.active_tab()?;
         self.autofill.bubble.as_ref().filter(|b| b.tab == active)
     }
@@ -122,6 +122,7 @@ impl App {
 
     /// Engine events this module handles; `true` = consumed.
     pub(super) fn autofill_event(&mut self, tab: TabId, event: &EngineEvent) -> bool {
+        self.address_event(tab, event);
         match event {
             EngineEvent::Autofill(event) => {
                 match event {
@@ -135,14 +136,11 @@ impl App {
                         self.autofill_stores
                             .entries
                             .record(&form.entries, now_secs());
-                        if !self.incognito {
-                            self.autofill_stores
-                                .addresses
-                                .record(&form.address, now_secs());
-                        }
+                        self.address_submitted(tab, form);
                         // Incognito windows fill saved passwords but never
                         // write the profile: no save offers there.
-                        if let Some(c) = form.credential.as_ref().filter(|_| !self.incognito) {
+                        let save = !self.incognito && self.settings.save_passwords;
+                        if let Some(c) = form.credential.as_ref().filter(|_| save) {
                             let offer = self.autofill_stores.passwords.offer(
                                 &form.origin,
                                 &c.username,
@@ -152,7 +150,7 @@ impl App {
                         }
                     }
                     AutofillEvent::ScriptLogin { origin, credential } => {
-                        if !self.incognito {
+                        if !self.incognito && self.settings.save_passwords {
                             let offer = self.autofill_stores.passwords.offer(
                                 origin,
                                 &credential.username,
@@ -236,7 +234,11 @@ impl App {
     }
 
     /// Once per event batch: a closed tab's credentials are not kept.
+    /// Then an address waiting for its page (or for the password question to
+    /// be answered) is asked about.
     pub(super) fn sweep_autofill(&mut self) {
+        self.sweep_addresses();
+        self.ask_address();
         let tabs = &self.tabs;
         self.autofill.saves.sweep(|t| tabs.has_tab(t));
         if self
@@ -259,17 +261,24 @@ impl App {
         }
     }
 
-    /// The bubble's username field takes the keys.
+    /// A field of a save bubble takes the keys.
     pub(super) fn bubble_field_focused(&self) -> bool {
+        self.password_field_focused() || self.address_field_focused()
+    }
+
+    fn password_field_focused(&self) -> bool {
         self.autofill.username_focused
             && !self.omnibox.is_focused()
             && self.shown_bubble().is_some_and(|b| b.open)
     }
 
-    /// Committed text (IME, clipboard, automation) for the bubble's
-    /// username field; `true` = taken.
+    /// Committed text (IME, clipboard, automation) for the bubble's focused
+    /// field; `true` = taken.
     pub(super) fn bubble_field_insert(&mut self, text: &str) -> bool {
-        if !self.bubble_field_focused() {
+        if self.address_insert(text) {
+            return true;
+        }
+        if !self.password_field_focused() {
             return false;
         }
         self.autofill.username.insert(text, None);
@@ -308,6 +317,17 @@ impl App {
         if query.trigger == lumen_common::autofill::Trigger::Refresh && !same {
             return;
         }
+        // "Save and fill addresses" off: such a field has its own entries.
+        let plain;
+        let query = if query.address.is_some() && !self.settings.save_addresses {
+            plain = AutofillQuery {
+                address: None,
+                ..query.clone()
+            };
+            &plain
+        } else {
+            query
+        };
         let rows = build_rows(query, &self.autofill_stores);
         if rows.is_empty() {
             self.close_suggestions();
@@ -426,7 +446,7 @@ impl App {
     /// A key for the page while the list may be shown; `true` = consumed
     /// (the page does not get it).
     pub(super) fn autofill_key(&mut self, key: &msg::Key, m: Modifiers) -> bool {
-        if self.bubble_field_key(key, m) {
+        if self.address_key(key, m) || self.bubble_field_key(key, m) {
             return true;
         }
         let active = self.active_tab();
@@ -464,7 +484,7 @@ impl App {
     /// Keys for the bubble's username field while it has focus: editing,
     /// Enter saves, Escape collapses the bubble; nothing reaches the page.
     fn bubble_field_key(&mut self, key: &msg::Key, m: Modifiers) -> bool {
-        if !self.bubble_field_focused() {
+        if !self.password_field_focused() {
             return false;
         }
         match key {
@@ -501,13 +521,7 @@ impl App {
     /// tab has a save offer.
     fn key_icon_rect(&self) -> Option<Rect> {
         self.shown_bubble()?;
-        let star = self.layout().star();
-        Some(Rect::new(
-            star.x - star.width - 2.0,
-            star.y,
-            star.width,
-            star.height,
-        ))
+        Some(self.layout().offer(1))
     }
 
     fn bubble_layout(&self) -> Option<BubbleLayout> {
@@ -533,6 +547,7 @@ impl App {
                 icon,
             ));
         }
+        self.address_overlays(&mut out);
         if let (Some(layout), Some(bubble)) = (self.bubble_layout(), self.shown_bubble()) {
             out.push((
                 chrome::build_password_bubble(
@@ -575,7 +590,8 @@ impl App {
             self.autofill.bubble_hover = bubble_hit;
             self.request_redraw();
         }
-        let mut taken = key_hover || bubble_hit.is_some();
+        let address = self.address_pointer(p);
+        let mut taken = key_hover || bubble_hit.is_some() || address.is_some();
         if let Some(g) = self.suggestions_geometry() {
             let over = !taken && g.rect.contains(p);
             // Off the list no row is previewed (the highlight stays for the
@@ -608,11 +624,13 @@ impl App {
             self.hover = Hit::None;
             self.request_redraw();
         }
-        self.set_cursor(if bubble_hit == Some(BubbleHit::Username) {
-            CursorIcon::Text
-        } else {
-            CursorIcon::Default
-        });
+        self.set_cursor(
+            if bubble_hit == Some(BubbleHit::Username) || address == Some(true) {
+                CursorIcon::Text
+            } else {
+                CursorIcon::Default
+            },
+        );
         true
     }
 
@@ -624,12 +642,18 @@ impl App {
         let Some(p) = self.pointer else { return false };
         let left = button == MouseButton::Left;
         if state == ElementState::Released {
+            if self.address_release(button) {
+                return true;
+            }
             if std::mem::take(&mut self.autofill.key_pressed) {
                 if left
                     && self.key_icon_rect().is_some_and(|r| r.contains(p))
                     && let Some(b) = self.autofill.bubble.as_mut()
                 {
                     b.open = !b.open;
+                    if b.open {
+                        self.fold_address();
+                    }
                     self.request_redraw();
                 }
                 return true;
@@ -695,6 +719,9 @@ impl App {
             return true;
         }
         self.autofill.username_focused = false;
+        if self.address_press(button) {
+            return true;
+        }
         if let Some(g) = self.suggestions_geometry() {
             if g.rect.contains(p) {
                 self.autofill.list_pressed = self

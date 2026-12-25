@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::dom::NodeId;
@@ -82,6 +83,11 @@ pub enum PlayerEvent {
     Loaded,
     /// The last requested seek finished.
     Seeked,
+    /// The media states how it is encrypted: the type of this initialization
+    /// data (`cenc`, `webm`) and the data.
+    Encrypted(&'static str, Vec<u8>),
+    /// Playback cannot go on without (another) key.
+    WaitingForKey,
     Ended,
     Error(MediaErrorCode, String),
 }
@@ -293,9 +299,75 @@ pub trait MediaPlayer {
     /// Whether the element is on screen. A player nobody sees may let go of
     /// what it decoded.
     fn set_visible(&mut self, _visible: bool) {}
+    /// `setMediaKeys()`: where the keys of encrypted media are (`None`: it
+    /// waits).
+    fn set_keys(&mut self, _keys: Option<Arc<ContentKeys>>) {}
     /// `captureStream()`: also push what this player plays into these
     /// sources (`None` stops). Unreadable media is held back.
     fn set_capture(&mut self, _video: Option<Arc<TrackSource>>, _audio: Option<Arc<TrackSource>>) {}
+}
+
+/// The AES-128 keys the sessions of a `MediaKeys` object were given
+/// (`org.w3.clearkey`), shared with the player that decrypts with them. They
+/// are cleared with the last user.
+#[derive(Default)]
+pub struct ContentKeys {
+    keys: Mutex<Vec<ContentKey>>,
+    changes: AtomicU64,
+}
+
+struct ContentKey {
+    session: u32,
+    id: Vec<u8>,
+    key: [u8; 16],
+}
+
+impl Drop for ContentKey {
+    fn drop(&mut self) {
+        self.key.fill(0);
+        std::hint::black_box(&self.key);
+    }
+}
+
+impl ContentKeys {
+    /// `session` has this key (instead of another one with the `id`). The
+    /// newest key of an `id` is used.
+    pub fn insert(&self, session: u32, id: &[u8], key: [u8; 16]) {
+        let mut keys = lock(&self.keys);
+        keys.retain(|k| k.session != session || k.id != id);
+        keys.push(ContentKey {
+            session,
+            id: id.to_vec(),
+            key,
+        });
+        self.changes.fetch_add(1, Ordering::Release);
+    }
+
+    /// The session ended.
+    pub fn close(&self, session: u32) {
+        lock(&self.keys).retain(|k| k.session != session);
+        self.changes.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn get(&self, id: &[u8]) -> Option<[u8; 16]> {
+        let keys = lock(&self.keys);
+        keys.iter().rfind(|k| k.id == id).map(|k| k.key)
+    }
+
+    pub fn contains(&self, id: &[u8]) -> bool {
+        lock(&self.keys).iter().any(|k| k.id == id)
+    }
+
+    /// Another number after every change.
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
+    }
+}
+
+impl fmt::Debug for ContentKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ContentKeys({})", lock(&self.keys).len())
+    }
 }
 
 /// What `new MediaRecorder` and `start()` ask for.

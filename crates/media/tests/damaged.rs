@@ -2,13 +2,19 @@
 //! (H.264, HEVC, AAC, stereo Opus, VP8, VP9) are not run here.
 
 use lumen_av1::{Decoder, Settings};
+use lumen_common::media::ContentKeys;
 use lumen_damage::{Check, Meter, shape};
 use lumen_media::audio::{self, mpeg};
+use lumen_media::crypt::Decryptor;
 use lumen_media::decode::AudioDecoder;
-use lumen_media::mp4::moov::Movie;
 use lumen_media::mp4::Codec;
+use lumen_media::mp4::moov::Movie;
 use lumen_media::segment::{Container, SegmentParser};
 use lumen_media::webm;
+
+#[path = "common/encrypt.rs"]
+#[allow(dead_code)]
+mod encrypt;
 
 #[global_allocator]
 static METER: Meter = Meter;
@@ -36,6 +42,74 @@ fn append(container: Container, bytes: &[u8]) {
     }
 }
 
+/// Encrypted files: how the frames say they are encrypted, and decrypting
+/// them.
+fn decrypt(bytes: &[u8]) {
+    let container = if bytes.starts_with(b"\x1A\x45\xDF\xA3") {
+        Container::Webm
+    } else {
+        Container::Mp4
+    };
+    append(container, bytes);
+    let keys = ContentKeys::default();
+    for n in 0..4 {
+        let (id, key) = encrypt::key(n);
+        keys.insert(1, &id, key);
+    }
+    let mut decryptor = Decryptor::default();
+    if let Ok(out) = SegmentParser::new(container).append(bytes) {
+        for mut sample in out.samples {
+            if let Some(crypt) = &sample.crypt {
+                let _ = decryptor.decrypt(&keys, crypt, &mut sample.data);
+            }
+        }
+    }
+    if container == Container::Mp4
+        && let Ok(movie) = Movie::parse(bytes)
+    {
+        for table in movie.tracks.iter().filter_map(|t| t.crypts.as_ref()) {
+            let _ = table.outside();
+            for i in 0..2000 {
+                let _ = table.look(i);
+            }
+        }
+    }
+}
+
+fn encrypted_files() -> Vec<Vec<u8>> {
+    use encrypt::{Aux, CBCS, CENC, How};
+    let clips = files(&[
+        "data/tiny-frag-a.mp4",
+        "data/tiny.mp4",
+        "data/tiny-vp9-opus.webm",
+    ]);
+    vec![
+        encrypt::mp4(
+            &clips[0],
+            &How {
+                rotate: true,
+                ..CENC
+            },
+        ),
+        encrypt::mp4(
+            &clips[0],
+            &How {
+                clear_lead: true,
+                ..CBCS
+            },
+        ),
+        encrypt::mp4(
+            &clips[0],
+            &How {
+                aux: Aux::Media,
+                ..CENC
+            },
+        ),
+        encrypt::mp4(&clips[1], &CENC),
+        encrypt::webm(&clips[2], true),
+    ]
+}
+
 /// Reads a sound file from the start, and from two places after seeks.
 fn demux(mut bytes: &[u8]) {
     let Ok(Some(mut file)) = audio::open(&mut bytes) else {
@@ -55,7 +129,10 @@ fn demux(mut bytes: &[u8]) {
                 if decoder.as_ref().is_none_or(|(known, _)| *known != codec) {
                     let own = matches!(
                         *codec,
-                        Codec::Vorbis { .. } | Codec::Flac { .. } | Codec::Mp3 { .. } | Codec::Pcm { .. }
+                        Codec::Vorbis { .. }
+                            | Codec::Flac { .. }
+                            | Codec::Mp3 { .. }
+                            | Codec::Pcm { .. }
                     );
                     let new = own.then(|| AudioDecoder::new(&codec).ok()).flatten();
                     decoder = Some((codec, new));
@@ -103,7 +180,12 @@ fn av1_units() -> Vec<Vec<u8>> {
 #[test]
 fn the_samples_are_read() {
     assert!(av1_units().len() > 2);
-    for name in ["steps-16000.flac", "steps-22050.ogg", "steps-cbr.mp3", "steps.aac"] {
+    for name in [
+        "steps-16000.flac",
+        "steps-22050.ogg",
+        "steps-cbr.mp3",
+        "steps.aac",
+    ] {
         let file = files(&[&format!("fixtures/{name}")]).remove(0);
         let mut bytes = &file[..];
         let mut open = audio::open(&mut bytes).expect("no error").expect("known");
@@ -159,6 +241,12 @@ lumen_damage::checks! {
         .memory(160)
         .quick(1000)
         .run(|bytes| append(Container::Mp4, bytes));
+    encrypted => Check::new(encrypted_files())
+        .shape(shape::BOXES)
+        .words(&["encv", "enca", "sinf", "tenc", "senc", "saiz", "saio", "sbgp", "sgpd", "pssh", "seig", "cbcs"])
+        .memory(160)
+        .quick(400)
+        .run(decrypt);
     webm => Check::new(files(&["data/av1-10.webm", "data/vp9-10.webm", "fixtures/sine-mono-48000.webm"]))
         .shape(shape::EBML)
         .quick(1000)

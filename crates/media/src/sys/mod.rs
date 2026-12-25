@@ -7,6 +7,7 @@
 #![allow(unsafe_code)]
 
 pub mod aac;
+pub mod aes;
 pub mod camera;
 pub mod com;
 pub mod devices;

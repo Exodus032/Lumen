@@ -532,6 +532,7 @@ impl Demuxer for MpegDemuxer {
                 data: self.buffer[start + header.skip..self.at].to_vec(),
                 codec: Some(self.codec.clone()),
                 // (The AAC decoder does not answer packet by packet.)
+                crypt: None,
                 span: (header.format == Format::Mp3).then_some(Span {
                     frames,
                     skip: (kept - from) as u32,
@@ -708,6 +709,7 @@ impl StreamParser {
                         dur: header.frames as f64 / header.rate as f64,
                         keyframe: true,
                         data: frame[header.skip..].to_vec(),
+                        crypt: None,
                     });
                 }
                 Found::Frame(..) => return Err("another audio format".to_owned()),
@@ -728,6 +730,8 @@ fn init(header: &Header) -> Init {
             width: 0,
             height: 0,
             trex: Default::default(),
+            crypt: None,
+            encrypted: false,
             edit_start: 0,
         }],
         duration: None,

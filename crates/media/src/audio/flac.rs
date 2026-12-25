@@ -688,6 +688,7 @@ impl Demuxer for FlacDemuxer {
                 keyframe: true,
                 data: frame,
                 codec: Some(self.codec.clone()),
+                crypt: None,
                 span: Some(Span {
                     frames: header.block,
                     skip: 0,

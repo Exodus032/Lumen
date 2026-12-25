@@ -125,6 +125,7 @@ mod css_defaults;
 #[cfg(test)]
 mod damaged;
 mod docwrite;
+mod eme;
 mod fnsource;
 mod forms;
 mod hub;

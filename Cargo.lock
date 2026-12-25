@@ -1299,6 +1299,7 @@ dependencies = [
  "vp8-decoder",
  "vp8-encoder",
  "windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1386,6 +1387,7 @@ dependencies = [
 name = "lumen-shell"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "lumen-common",
  "lumen-css",
  "lumen-html",
