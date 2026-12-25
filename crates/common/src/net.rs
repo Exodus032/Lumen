@@ -489,7 +489,7 @@ pub fn is_internal_page(url: &Url) -> bool {
     url.scheme() == "about"
         && matches!(
             url.path(),
-            "settings" | "bookmarks" | "newtab" | "history" | "downloads"
+            "settings" | "bookmarks" | "newtab" | "history" | "downloads" | "credits"
         )
 }
 
