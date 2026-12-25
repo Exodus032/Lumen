@@ -11,18 +11,21 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use lumen_common::media::{
-    AppendError, AppendResult, AudioSink, AudioTap, ControlsState, MediaErrorCode, MediaPlayer,
-    PlayerEvent, PlayerState, ReadyState, SourceBufferId, VideoSurface, VideoSurfaceRef,
+    AppendError, AppendResult, AudioSink, AudioTap, ContentKeys, ControlsState, MediaErrorCode,
+    MediaPlayer, PlayerEvent, PlayerState, ReadyState, SourceBufferId, VideoSurface,
+    VideoSurfaceRef,
 };
 use lumen_common::net::{Fetcher, Request};
 use lumen_common::tracks::{PixelFormat, TrackSource, VideoFrame, now_us};
 
 use crate::convert::{self, Converter, Nv12Frame, Turn};
+use crate::crypt::{CryptError, Decryptor};
 use crate::decode::video_available;
 use crate::frame_queue::{Decoded, FrameQueue};
 use crate::idle::{Idle, Use};
 use crate::mime;
 use crate::mp4::{self, Append, Codec, Colour, FragTrack, Kind};
+use crate::remote::Loss;
 use crate::segment::SegmentParser;
 use crate::source::RangeLoader;
 use crate::source_track::{Buffer, SourceTrack};
@@ -32,7 +35,8 @@ use crate::track_out::TrackOut;
 
 /// How far ahead of the clock the decoder is allowed to run (seconds).
 const DECODE_AHEAD: f64 = 2.0;
-/// How often a player that holds no decoder looks whether it needs one.
+/// How often a player looks whether it needs a decoder again, or has the key
+/// it waits for.
 const RESTING_WAIT: Duration = Duration::from_millis(50);
 /// A thread with nothing to do until the next call sleeps this long.
 const IDLE_WAIT: Duration = Duration::from_millis(500);
@@ -63,6 +67,9 @@ const RESUME_SECONDS: f64 = 0.3;
 const HIDDEN_AFTER_MS: u64 = 500;
 /// Controls position updates are throttled (the serial drives shell damage).
 const CONTROLS_PERIOD: Duration = Duration::from_millis(250);
+
+/// Decrypted packets in a row without a sound: they had another key.
+const MAX_UNHEARD: usize = 16;
 
 const NO_DECODER: &str = "no decoder for the video codec";
 
@@ -161,8 +168,32 @@ struct Shared {
     visible: AtomicBool,
     /// No decoder and no waiting frames (`idle.rs`).
     resting: AtomicBool,
-    /// Script has not appended what comes next: the clock stands.
+    /// Script has not appended what comes next, or its key is missing: the
+    /// clock stands.
     stalled: AtomicBool,
+    /// A track is encrypted: nothing plays before `keys` are set.
+    encrypted: AtomicBool,
+    keys: Mutex<Option<Arc<ContentKeys>>>,
+}
+
+/// See [`Shared::keys`].
+enum Keys {
+    /// Nothing is encrypted.
+    Clear,
+    /// The element has no `MediaKeys`: not even clear samples play.
+    Missing,
+    Known(Arc<ContentKeys>),
+}
+
+impl Keys {
+    /// Whether `sample` can be decoded.
+    fn open(&self, sample: &crate::track_buffer::Sample) -> bool {
+        match (self, &sample.crypt) {
+            (Keys::Clear, _) | (Keys::Known(_), None) => true,
+            (Keys::Missing, _) => false,
+            (Keys::Known(keys), Some(crypt)) => keys.contains(&crypt.key_id),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -213,6 +244,8 @@ impl Shared {
             visible: AtomicBool::new(true),
             resting: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
+            encrypted: AtomicBool::new(false),
+            keys: Mutex::default(),
         }
     }
 
@@ -389,6 +422,58 @@ impl Shared {
         })
     }
 
+    /// What the player can decrypt with now.
+    fn keys(&self) -> Keys {
+        if !self.encrypted.load(Ordering::Acquire) {
+            return Keys::Clear;
+        }
+        let keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+        keys.clone().map_or(Keys::Missing, Keys::Known)
+    }
+
+    /// Where encrypted media without its key holds playback: the time of the
+    /// first sample to come that cannot be decrypted, and how many tracks
+    /// have one.
+    fn locked(&self, tracks: &Tracks, clock: f64) -> Option<(f64, usize)> {
+        let keys = self.keys();
+        match keys {
+            Keys::Clear => return None,
+            // (All tracks wait.)
+            Keys::Missing => return Some((clock, usize::MAX)),
+            Keys::Known(_) => {}
+        }
+        let generation = self.seek_generation();
+        let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
+        let slots = tracks.iter_mut().filter(|s| !s.buffer.stale(generation));
+        slots
+            .filter_map(|slot| {
+                let sample = slot.buffer.peek()?;
+                (!keys.open(sample)).then_some((sample.pts, 1))
+            })
+            .reduce(|(a, n), (b, m)| (a.min(b), n + m))
+    }
+
+    /// Decrypt `sample`. `false`: its key is gone, and the sample with it.
+    fn decrypt(
+        &self,
+        decryptor: &mut Decryptor,
+        sample: &mut crate::track_buffer::Sample,
+    ) -> lumen_common::Result<bool> {
+        let Some(crypt) = sample.crypt.take() else {
+            return Ok(true);
+        };
+        let Keys::Known(keys) = self.keys() else {
+            return Ok(false);
+        };
+        match decryptor.decrypt(&keys, &crypt, &mut sample.data) {
+            Ok(()) => Ok(true),
+            Err(CryptError::NoKey) => Ok(false),
+            Err(CryptError::Damaged(what)) => {
+                Err(lumen_common::Error::Decode(format!("decryption: {what}")))
+            }
+        }
+    }
+
     fn sync_controls(&self) {
         self.surface.0.set_controls(self.controls());
     }
@@ -516,6 +601,9 @@ pub struct Player {
 impl Player {
     /// What source buffer `index` got: its tracks and samples.
     fn store(&self, index: usize, parsed: Append) -> Result<AppendResult, AppendError> {
+        for (kind, data) in parsed.init_data {
+            self.shared.push_event(PlayerEvent::Encrypted(kind, data));
+        }
         let SourceBufferState { kinds, parser, .. } = &self.source_buffers[index];
         let (timestamp_offset, in_segment) = (parser.timestamp_offset(), parser.in_segment());
         let init_segment = parsed.init.is_some();
@@ -527,6 +615,9 @@ impl Player {
                 return Err(AppendError::Decode(
                     "Initialization segment misses an expected track.".to_owned(),
                 ));
+            }
+            if kinds.iter().any(|&kind| track(kind).is_some_and(|t| t.encrypted)) {
+                self.shared.encrypted.store(true, Ordering::Release);
             }
             if let Some(track) = track(Kind::Video).filter(|_| kinds.contains(&Kind::Video)) {
                 if track.codec.as_ref().is_some_and(|c| !video_available(c)) {
@@ -570,6 +661,7 @@ impl Player {
                     data: sample.data,
                     codec: codec.clone(),
                     span: None,
+                    crypt: sample.crypt,
                 });
             }
         }
@@ -1117,6 +1209,11 @@ impl MediaPlayer for Player {
         self.signal.notify();
     }
 
+    fn set_keys(&mut self, keys: Option<Arc<ContentKeys>>) {
+        *self.shared.keys.lock().unwrap_or_else(|e| e.into_inner()) = keys;
+        self.signal.notify();
+    }
+
     fn origin_clean(&self) -> bool {
         !self.shared.surface.0.is_opaque()
     }
@@ -1264,6 +1361,27 @@ fn present(shared: &Shared, converter: &mut Converter, picture: Decoded) -> Opti
 /// A picture was looked at this recently: it is on screen.
 const READ_MS: u64 = 300;
 
+/// How often a player lost its decoder with the process it was in.
+#[derive(Default)]
+struct Losses {
+    /// The last ones it may have caused, the last ones of others.
+    own: Vec<Instant>,
+    others: Vec<Instant>,
+}
+
+impl Losses {
+    /// Whether to go on after this one.
+    fn bearable(&mut self, now: Instant, loss: Loss) -> bool {
+        let (list, most) = match loss {
+            Loss::Own => (&mut self.own, 2),
+            Loss::Others => (&mut self.others, 10),
+        };
+        list.retain(|then| now.duration_since(*then) < Duration::from_secs(60));
+        list.push(now);
+        list.len() <= most
+    }
+}
+
 /// Give a shown or skipped frame's memory back to the decoder.
 fn reuse(decoder: &mut Option<crate::decode::VideoDecoder>, frame: Option<Decoded>) {
     if let (Some(decoder), Some(frame)) = (decoder, frame) {
@@ -1287,6 +1405,7 @@ fn run_decode(
     let mut converter = Converter::default();
     let mut queue = FrameQueue::default();
     let mut idle = Idle::default();
+    let mut losses = Losses::default();
     // No decoder and no frames: nobody looks.
     let mut resting = false;
     let mut clock = shared.clock();
@@ -1307,6 +1426,10 @@ fn run_decode(
     let mut last_controls = Instant::now();
     // The clock stands until script appended more (`Shared::stalled`).
     let mut stalled = !in_order;
+    // Its key is missing: where the clock has to stop.
+    let mut locked: Option<f64> = None;
+    let mut told = 0;
+    let mut decryptor = Decryptor::default();
 
     loop {
         if shared.stop() {
@@ -1349,6 +1472,27 @@ fn run_decode(
 
         let now = Instant::now();
         let mut reach = f64::INFINITY;
+        let was_locked = locked.is_some();
+        let waiting = shared.locked(&tracks, clock);
+        locked = waiting.map(|(at, _)| at);
+        if shared.metadata_ready.load(Ordering::Acquire) {
+            // One event for each track, as in Chrome; one without `MediaKeys`.
+            let now = waiting.map_or(0, |(_, count)| count);
+            let events = if now == usize::MAX { 1 } else { now };
+            for _ in told..events {
+                shared.push_event(PlayerEvent::WaitingForKey);
+                shared.wake();
+            }
+            told = now;
+        }
+        let opened = was_locked && locked.is_none();
+        if in_order && (locked.is_some() || opened) {
+            reach = locked.unwrap_or(reach);
+            stalled = reach - clock < 0.01;
+            if stalled != shared.stalled.swap(stalled, Ordering::AcqRel) {
+                signal.notify();
+            }
+        }
         if !in_order {
             let tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
             for slot in tracks.iter() {
@@ -1356,11 +1500,16 @@ fn run_decode(
                     reach = reach.min(track.reach(clock));
                 }
             }
+            reach = reach.min(locked.unwrap_or(reach));
             let ahead = reach - clock;
             stalled = ahead < if stalled { RESUME_SECONDS } else { 0.01 };
             if stalled != shared.stalled.swap(stalled, Ordering::AcqRel) {
                 signal.notify();
             }
+        }
+        let held = locked.is_some() && stalled;
+        if held && in_order && shared.ready_state() > ReadyState::HaveCurrentData {
+            shared.set_ready(ReadyState::HaveCurrentData, seen_seek);
         }
         let playing = shared.playing() && !stalled;
         let rate = shared.rate();
@@ -1404,12 +1553,16 @@ fn run_decode(
             // Audio-only element: nothing to present, start the clock where
             // there is something to hear.
             let ready = {
+                let keys = shared.keys();
                 let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
                 tracks.iter_mut().find(|s| s.kind == Kind::Audio).map_or(
                     !shared.has_audio.load(Ordering::Acquire),
                     |slot| {
                         !slot.buffer.stale(generation)
-                            && (slot.buffer.peek().is_some() || slot.buffer.eos())
+                            && match slot.buffer.peek() {
+                                Some(sample) => keys.open(sample),
+                                None => slot.buffer.eos(),
+                            }
                     },
                 )
             };
@@ -1419,6 +1572,32 @@ fn run_decode(
                 anchor_wall = Instant::now();
                 shared.set_clock(clock);
                 shared.started.store(true, Ordering::Release);
+            }
+        }
+
+        if let Some(loss) = decoder.as_ref().and_then(|decoder| decoder.lost()) {
+            // Its process ended. The next one starts at the keyframe before
+            // the position, unless this video ends every process.
+            decoder = None;
+            decoder_codec = None;
+            queue.clear();
+            skipped = None;
+            eos_sent = false;
+            drained = false;
+            let position = drop_until
+                .max(clock)
+                .max(us_to_secs(shared.media_start_us.load(Ordering::Acquire)));
+            let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = tracks.iter_mut().find(|s| s.kind == Kind::Video);
+            let again = slot.filter(|s| s.buffer.can_replay(position));
+            if let Some(slot) = again.filter(|_| losses.bearable(now, loss)) {
+                slot.buffer.replay(position);
+                drop_until = position;
+            } else {
+                drop(tracks);
+                let why = "the decoder process stopped".to_owned();
+                shared.fail(MediaErrorCode::Decode, why);
+                return;
             }
         }
 
@@ -1556,6 +1735,7 @@ fn run_decode(
                             );
                         }
                         Ok(None) => break,
+                        Err(_) if decoder.lost().is_some() => break,
                         Err(error) => {
                             shared.fail(MediaErrorCode::Decode, error.to_string());
                             return;
@@ -1568,29 +1748,43 @@ fn run_decode(
             if let Some(decoder) = decoder.as_mut() {
                 let horizon = clock + DECODE_AHEAD;
                 let mut fed = 0;
+                let keys = shared.keys();
                 while !queue.full() && fed < 16 && decoder.takes_more() {
-                    let sample = {
+                    let mut sample = {
                         let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
                         let slot = tracks
                             .iter_mut()
                             .find(|s| s.kind == Kind::Video && !s.buffer.stale(generation));
                         match slot {
                             Some(slot) => match slot.buffer.peek() {
-                                Some(sample) if sample.dts <= horizon => slot.buffer.take(clock),
+                                Some(sample) if sample.dts <= horizon && keys.open(sample) => {
+                                    slot.buffer.take(clock)
+                                }
                                 _ => None,
                             },
                             None => None,
                         }
                     };
-                    let Some(sample) = sample else {
+                    let Some(sample) = &mut sample else {
                         break;
                     };
                     fed += 1;
                     let bytes = sample.data.len() as u64;
                     shared.video_bytes.fetch_add(bytes, Ordering::AcqRel);
+                    match shared.decrypt(&mut decryptor, sample) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(error) => {
+                            shared.fail(MediaErrorCode::Decode, error.to_string());
+                            return;
+                        }
+                    }
                     if let Err(error) =
                         decoder.push(&sample.data, sample.pts, sample.dur, sample.keyframe)
                     {
+                        if decoder.lost().is_some() {
+                            break;
+                        }
                         shared.fail(MediaErrorCode::Decode, error.to_string());
                         return;
                     }
@@ -1606,6 +1800,7 @@ fn run_decode(
                                 );
                             }
                             Ok(None) => break,
+                            Err(_) if decoder.lost().is_some() => break,
                             Err(error) => {
                                 shared.fail(MediaErrorCode::Decode, error.to_string());
                                 return;
@@ -1644,6 +1839,7 @@ fn run_decode(
                             drained = true;
                             break;
                         }
+                        Err(_) if decoder.lost().is_some() => break,
                         Err(error) => {
                             shared.fail(MediaErrorCode::Decode, error.to_string());
                             return;
@@ -1704,7 +1900,7 @@ fn run_decode(
             video_done = eos_sent && drained && queue.is_empty();
 
             // Ready state progression.
-            if in_order && shared.started.load(Ordering::Acquire) {
+            if in_order && !held && shared.started.load(Ordering::Acquire) {
                 shared.advance_ready(ReadyState::HaveCurrentData, seen_seek);
                 if buffered_ahead >= 2.0 {
                     shared.advance_ready(ReadyState::HaveFutureData, seen_seek);
@@ -1719,13 +1915,14 @@ fn run_decode(
             let shown = shared.started.load(Ordering::Acquire) || video_done;
             if in_order
                 && shown
+                && !held
                 && (taken
                     || (buffered_ahead > 0.0
                         && (to_the_end || full || buffered_ahead >= ENOUGH_SECONDS)))
             {
                 shared.advance_ready(ReadyState::HaveEnoughData, seen_seek);
             }
-        } else if in_order && shared.metadata_ready.load(Ordering::Acquire) {
+        } else if in_order && !held && shared.metadata_ready.load(Ordering::Acquire) {
             // Audio-only element: derive the ready state from the audio
             // buffer (there are no video frames to present).
             let (buffered, has_samples, complete) = {
@@ -1818,7 +2015,7 @@ fn run_decode(
             && shared.ready_state() == ReadyState::HaveEnoughData;
         let wait = if settled {
             IDLE_WAIT
-        } else if resting {
+        } else if resting || held {
             RESTING_WAIT
         } else {
             Duration::from_millis(5)
@@ -1965,6 +2162,11 @@ fn run_audio(
     let mut done = false;
     let mut device_failed = false;
     let mut capture: Option<TrackOut> = None;
+    let mut losses = Losses::default();
+    // No decoder for this codec: do not ask again and again.
+    let mut refused = false;
+    let mut decryptor = Decryptor::default();
+    let mut unheard = 0;
 
     loop {
         if shared.stop() {
@@ -1975,6 +2177,7 @@ fn run_audio(
             seen_seek = generation;
             decoder = None;
             decoder_codec = None;
+            refused = false;
             device = None;
             pcm.stop();
             audio_base = shared.seek_target();
@@ -2097,6 +2300,7 @@ fn run_audio(
             if !draining {
                 decoder = None;
                 decoder_codec = codec.clone();
+                refused = false;
             }
         }
         if (tapped || (!device_failed && !muted))
@@ -2105,9 +2309,10 @@ fn run_audio(
             && shared.started.load(Ordering::Acquire)
             && let Some(codec) = &codec
         {
-            if decoder.is_none() {
+            if decoder.is_none() && !refused {
                 decoder = crate::decode::AudioDecoder::new(codec).ok();
-                if decoder.is_none() {
+                refused = decoder.is_none();
+                if refused {
                     shared.end_audio_wait();
                 }
             }
@@ -2177,12 +2382,13 @@ fn run_audio(
             let horizon = clock + PCM_AHEAD;
             let max_samples = (pcm.rate as f64 * PCM_AHEAD) as usize * pcm.channels as usize;
             let mut pushed = 0;
+            let keys = shared.keys();
             while let Some(dec) = decoder.as_mut()
                 && !draining
                 && pcm.samples.len() < max_samples
                 && pushed < 64
             {
-                let sample = {
+                let mut sample = {
                     let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
                     let mut slot = tracks
                         .iter_mut()
@@ -2190,6 +2396,7 @@ fn run_audio(
                     let next = slot
                         .as_mut()
                         .and_then(|slot| slot.buffer.peek())
+                        .filter(|sample| keys.open(sample))
                         .map(|s| (s.pts, s.span.is_some(), s.codec.clone()));
                     match (slot, next) {
                         (Some(_), Some((_, exact, Some(codec))))
@@ -2206,14 +2413,33 @@ fn run_audio(
                         _ => None,
                     }
                 };
-                let Some(sample) = sample else {
+                let Some(sample) = &mut sample else {
                     break;
                 };
                 pushed += 1;
                 let bytes = sample.data.len() as u64;
                 shared.audio_bytes.fetch_add(bytes, Ordering::AcqRel);
-                let decoded = match decode_sample(dec, &sample) {
+                let encrypted = sample.crypt.is_some();
+                match shared.decrypt(&mut decryptor, sample) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        shared.fail(MediaErrorCode::Decode, error.to_string());
+                        return;
+                    }
+                }
+                let decoded = match decode_sample(dec, sample) {
                     Ok(decoded) => decoded,
+                    // Its process ended: this packet is lost, the next one
+                    // gets a new decoder.
+                    Err(_)
+                        if dec
+                            .lost()
+                            .is_some_and(|loss| losses.bearable(Instant::now(), loss)) =>
+                    {
+                        decoder = None;
+                        break;
+                    }
                     // A damaged packet of a file played in order is skipped,
                     // like a lost one.
                     Err(_) if sample.span.is_some() => continue,
@@ -2222,6 +2448,16 @@ fn run_audio(
                         return;
                     }
                 };
+                // (The AAC decoder passes over what it does not understand.)
+                unheard = match encrypted && decoded.is_empty() {
+                    true => unheard + 1,
+                    false => 0,
+                };
+                if unheard > MAX_UNHEARD {
+                    let message = "the decrypted sound cannot be decoded".to_owned();
+                    shared.fail(MediaErrorCode::Decode, message);
+                    return;
+                }
                 match sample.span {
                     None => pcm.extend(&decoded),
                     Some(span) => {
@@ -2465,6 +2701,21 @@ fn fetch_loop(
         chosen.contains(&Some(index - 1))
     });
 
+    if !movie.pssh.is_empty() {
+        let pssh = std::mem::take(&mut movie.pssh);
+        shared.push_event(PlayerEvent::Encrypted("cenc", pssh));
+    }
+    for track in &mut movie.tracks {
+        let encrypted = track.crypt.as_ref().is_some_and(|c| c.encrypted());
+        shared.encrypted.fetch_or(encrypted, Ordering::AcqRel);
+        if let Some(table) = &mut track.crypts
+            && let Some((start, len)) = table.outside()
+            && len <= MAX_AUX
+        {
+            table.load(start, loader.read(start, len as usize)?);
+        }
+    }
+
     // Publish metadata before samples start flowing.
     if let Some(video) = movie.video_track() {
         let (width, height) = video.display_size();
@@ -2648,6 +2899,10 @@ fn fetch_loop(
                 "MP4 sample too large".to_owned(),
             ));
         }
+        let crypt = match &cursors[track_index].track.crypts {
+            Some(table) => sample_crypt(table, sample_index, &mut loader)?,
+            None => None,
+        };
         let data = loader.read(entry.offset, entry.size as usize)?;
         if data.len() != entry.size as usize {
             return Err(lumen_common::Error::Network(
@@ -2662,6 +2917,7 @@ fn fetch_loop(
             data,
             codec: None,
             span: None,
+            crypt,
         };
         {
             let mut slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
@@ -2689,6 +2945,29 @@ fn fetch_loop(
         }
         signal.notify();
     }
+}
+
+/// Auxiliary encryption data of a file read at once.
+const MAX_AUX: u64 = 8 << 20;
+
+/// How sample `index` of a file is encrypted.
+fn sample_crypt(
+    table: &mp4::crypt::CryptTable,
+    index: usize,
+    loader: &mut RangeLoader,
+) -> lumen_common::Result<Option<Arc<crate::crypt::Crypt>>> {
+    use mp4::crypt::{Look, with_aux};
+    let bad = |e: String| lumen_common::Error::Decode(format!("MP4 encryption: {e}"));
+    let crypt = match table.look(index).map_err(bad)? {
+        Look::Clear => return Ok(None),
+        Look::Known(crypt) => crypt,
+        Look::Aux {
+            protection,
+            at,
+            len,
+        } => with_aux(protection, &loader.read(at, len)?).map_err(bad)?,
+    };
+    Ok(Some(Arc::new(crypt)))
 }
 
 /// Progressive fragmented MP4: stream the `moof`/`mdat` pairs behind the
@@ -2803,14 +3082,19 @@ fn fetch_fragments(
                     parser.jump(cursor);
                     continue;
                 }
-                parser.append(&moof).map_err(|e| bad(&e))?;
+                let parsed = parser.append(&moof).map_err(|e| bad(&e))?;
+                for (kind, data) in parsed.init_data {
+                    shared.push_event(PlayerEvent::Encrypted(kind, data));
+                    shared.wake();
+                }
             }
             b"mdat" if target.is_none() => {
                 if header.size > MAX_MOOV {
                     return Err(lumen_common::Error::TooLarge);
                 }
                 let bytes = loader.read(cursor, header.size as usize)?;
-                let samples = parser.append(&bytes).map_err(|e| bad(&e))?.samples;
+                let parsed = parser.append(&bytes).map_err(|e| bad(&e))?;
+                let samples = parsed.samples;
                 let mut slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
                 for sample in samples {
                     let track = init.tracks.iter().find(|t| t.id == sample.track_id);
@@ -2832,6 +3116,7 @@ fn fetch_fragments(
                             data: sample.data,
                             codec: None,
                             span: None,
+                            crypt: sample.crypt,
                         }])
                         .map_err(|_| lumen_common::Error::Other("media buffer quota".to_owned()))?;
                     buffer.evict_older();
@@ -2915,6 +3200,12 @@ fn fetch_webm(
     let [video_track, audio_track] = choose(codecs.iter().map(Option::as_ref), video)?
         .map(|index| index.map(|index| &header.tracks[index]));
 
+    for track in [audio_track, video_track].into_iter().flatten() {
+        if let Some(id) = &track.key_id {
+            shared.encrypted.store(true, Ordering::Release);
+            shared.push_event(PlayerEvent::Encrypted("webm", id.to_vec()));
+        }
+    }
     if let Some(track) = video_track {
         let (width, height) = track.display_size();
         shared.has_video.store(true, Ordering::Release);
@@ -3127,6 +3418,7 @@ fn fetch_webm(
                             data: frame.data,
                             codec: None,
                             span: None,
+                            crypt: frame.crypt,
                         };
                         if buffer.insert([sample]).is_err() {
                             // Buffer quota: keep the fetch ahead bounded

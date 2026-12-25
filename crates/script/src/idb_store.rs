@@ -181,6 +181,23 @@ fn parse_frames(bytes: &[u8], mut pos: usize) -> Parsed {
     out
 }
 
+/// A whole file and reading one, for tests of damaged ones.
+#[cfg(test)]
+pub(crate) fn sample() -> Vec<u8> {
+    let mut file = header("https://a.example", "db");
+    file.extend(frame(KIND_SNAPSHOT, 1, b"{\"stores\":[]}"));
+    file.extend(frame(KIND_OPS, 2, b"[1,2]"));
+    file.extend(frame(KIND_OPS, 2, b""));
+    file
+}
+
+#[cfg(test)]
+pub(crate) fn read(file: &[u8]) {
+    if let Some(header) = Header::read(&mut std::io::Cursor::new(file)) {
+        parse_frames(file, header.len as usize);
+    }
+}
+
 impl IdbFiles {
     pub(crate) fn set_dir(&mut self, dir: PathBuf) {
         self.dir = Some(dir);

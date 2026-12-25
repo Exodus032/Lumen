@@ -6,10 +6,13 @@
 //! [`ParsedSample`]s, which the player moves into its track buffers.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::boxes::{self, Reader};
+use super::crypt::{self, CryptTable, Look, SampleInfo, TrackCrypt};
 use super::moov::{self, Codec, Kind, Trex};
 use crate::convert::Turn;
+use crate::crypt::Crypt;
 
 /// Samples accepted from the `moof`s of one append: hours of audio.
 /// A `trun` states its count without spending bytes on each sample.
@@ -27,6 +30,10 @@ pub struct FragTrack {
     /// From the stored picture to the shown one.
     pub turn: Turn,
     pub trex: Trex,
+    /// Its encryption (MP4).
+    pub crypt: Option<Arc<TrackCrypt>>,
+    /// Some of its samples are encrypted.
+    pub encrypted: bool,
     /// First edit's `media_time` (ticks presentation starts at).
     pub edit_start: i64,
 }
@@ -48,6 +55,7 @@ pub struct ParsedSample {
     pub dur: f64,
     pub keyframe: bool,
     pub data: Vec<u8>,
+    pub crypt: Option<Arc<Crypt>>,
 }
 
 /// The result of feeding bytes to [`SegmentParser::append`].
@@ -55,6 +63,8 @@ pub struct ParsedSample {
 pub struct Append {
     pub init: Option<Init>,
     pub samples: Vec<ParsedSample>,
+    /// Initialization data for a key system: its type and the data.
+    pub init_data: Vec<(&'static str, Vec<u8>)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -76,6 +86,23 @@ struct PendingSample {
     keyframe: bool,
     size: u32,
     offset: DataOffset,
+    /// Its place in the table of its run, if that has encrypted samples.
+    crypt: Option<(u32, u32)>,
+}
+
+/// How the samples of a `traf` are encrypted.
+struct Encrypted {
+    table: CryptTable,
+    /// Auxiliary data outside the `moof` counts from here.
+    base: u64,
+}
+
+/// What a `moof` states.
+#[derive(Default)]
+struct Fragment {
+    samples: Vec<PendingSample>,
+    encrypted: Vec<Encrypted>,
+    pssh: Vec<u8>,
 }
 
 /// Incremental parser state (one per `SourceBuffer`).
@@ -86,6 +113,7 @@ pub struct SegmentParser {
     stream_pos: u64,
     init: Option<Init>,
     pending_samples: Vec<PendingSample>,
+    encrypted: Vec<Encrypted>,
     /// Absolute start of the `moof` that produced `pending_samples`.
     pending_moof_start: u64,
     /// Bytes of the current `mdat` that `pending_samples` had so far: all,
@@ -119,6 +147,7 @@ impl SegmentParser {
     pub fn reset(&mut self) {
         self.pending.clear();
         self.pending_samples.clear();
+        self.encrypted.clear();
         self.taken = 0;
         self.sequential = 0;
         self.stream_pos = 0;
@@ -188,10 +217,15 @@ impl SegmentParser {
                                 height,
                                 turn: t.turn,
                                 trex: t.trex,
+                                encrypted: t.crypt.as_ref().is_some_and(TrackCrypt::encrypted),
+                                crypt: t.crypt.clone().map(Arc::new),
                                 edit_start: t.edit_start,
                             }
                         })
                         .collect();
+                    if !movie.pssh.is_empty() {
+                        out.init_data.push(("cenc", movie.pssh));
+                    }
                     let init = Init {
                         tracks,
                         duration: Some(movie.duration).filter(|&d| d > 0.0),
@@ -204,17 +238,16 @@ impl SegmentParser {
                         .init
                         .as_ref()
                         .ok_or_else(|| "moof without init segment".to_owned())?;
-                    let mut samples = Vec::new();
-                    parse_moof(
-                        &pending[..size],
-                        init,
-                        &mut self.next_dts,
-                        samples_left,
-                        &mut samples,
-                    )?;
-                    samples_left -= samples.len();
+                    let next_dts = &mut self.next_dts;
+                    let fragment =
+                        parse_moof(&pending[..size], start_abs, init, next_dts, samples_left)?;
+                    samples_left -= fragment.samples.len();
+                    if !fragment.pssh.is_empty() {
+                        out.init_data.push(("cenc", fragment.pssh));
+                    }
                     self.pending_moof_start = start_abs;
-                    self.pending_samples = samples;
+                    self.pending_samples = fragment.samples;
+                    self.encrypted = fragment.encrypted;
                     self.taken = 0;
                     self.sequential = 0;
                 }
@@ -227,7 +260,7 @@ impl SegmentParser {
                             size - header.header,
                             payload_abs,
                             self.pending_moof_start,
-                            &mut self.pending_samples,
+                            (&mut self.pending_samples, &self.encrypted),
                             (&mut self.taken, &mut self.sequential),
                             init,
                             &mut out.samples,
@@ -250,27 +283,47 @@ impl SegmentParser {
 /// When the samples of a `moof` box begin (seconds): the video's, if it has
 /// any.
 pub fn start_time(moof: &[u8], init: &Init) -> Option<f64> {
-    let mut samples = Vec::new();
-    parse_moof(moof, init, &mut HashMap::new(), MAX_SAMPLES, &mut samples).ok()?;
+    let fragment = parse_moof(moof, 0, init, &mut HashMap::new(), MAX_SAMPLES).ok()?;
+    let samples = fragment.samples;
     let first = |kind: Kind| {
         let track = init.tracks.iter().find(|t| t.kind == kind)?;
         let sample = samples.iter().find(|s| s.track_id == track.id)?;
-        let ticks = sample.dts as i64 + sample.cts - track.edit_start;
+        let ticks = presented(sample, track.edit_start);
         Some(ticks as f64 / f64::from(track.timescale))
     };
     first(Kind::Video).or_else(|| first(Kind::Audio))
 }
 
+/// The decode time of `sample` in ticks, moved by the edit list. (Files can
+/// state any 64-bit time.)
+fn decoded(sample: &PendingSample, edit: i64) -> i64 {
+    (sample.dts as i64).saturating_sub(edit)
+}
+
+/// The same for the presentation time.
+fn presented(sample: &PendingSample, edit: i64) -> i64 {
+    (sample.dts as i64)
+        .saturating_add(sample.cts)
+        .saturating_sub(edit)
+}
+
+/// `start`: where the `moof` is.
 fn parse_moof(
     moof: &[u8],
+    start: u64,
     init: &Init,
     next_dts: &mut HashMap<u32, u64>,
     limit: usize,
-    out: &mut Vec<PendingSample>,
-) -> Result<(), String> {
+) -> Result<Fragment, String> {
     let header = boxes::read_header(moof, 0).ok_or("moof truncated")?;
     let payload = &moof[header.header..];
+    let mut fragment = Fragment::default();
+    let out = &mut fragment.samples;
+    let mut shared = None;
     for (traf_header, traf) in boxes::children(payload, 0, payload.len()) {
+        if &traf_header.kind == b"pssh" {
+            fragment.pssh.extend(crypt::pssh_box(traf));
+        }
         if &traf_header.kind != b"traf" {
             continue;
         }
@@ -281,6 +334,7 @@ fn parse_moof(
         let mut default_base_is_moof = false;
         let mut base_dts: Option<u64> = None;
         let mut truns: Vec<&[u8]> = Vec::new();
+        let mut info = SampleInfo::default();
 
         for (h, body) in boxes::children(traf, 0, traf.len()) {
             match &h.kind {
@@ -299,7 +353,7 @@ fn parse_moof(
                         base_data_offset = Some(r.u64().ok_or("tfhd truncated")?);
                     }
                     if flags & 0x000002 != 0 {
-                        let _desc = r.u32().ok_or("tfhd truncated")?;
+                        defaults.entry = r.u32().ok_or("tfhd truncated")?;
                     }
                     if flags & 0x000008 != 0 {
                         defaults.duration = r.u32().ok_or("tfhd truncated")?;
@@ -324,7 +378,7 @@ fn parse_moof(
                     });
                 }
                 b"trun" => truns.push(body),
-                _ => {}
+                kind => info.read(kind, body)?,
             }
         }
         if !have_defaults || track_id == 0 {
@@ -334,6 +388,8 @@ fn parse_moof(
             .or_else(|| next_dts.get(&track_id).copied())
             .unwrap_or(0);
         let mut running: i64 = 0;
+        let first = out.len();
+        let mut runs = Vec::with_capacity(truns.len());
 
         for body in truns {
             let mut r = Reader::new(body);
@@ -343,6 +399,7 @@ fn parse_moof(
             if count as usize > limit - out.len() {
                 return Err("too many samples in one append".to_owned());
             }
+            runs.push((count, defaults.entry.max(1)));
             let mut data_offset: Option<i32> = None;
             if flags & 0x000001 != 0 {
                 data_offset = Some(r.i32().ok_or("trun truncated")?);
@@ -386,10 +443,10 @@ fn parse_moof(
                 }
                 let offset = match (data_offset, base_data_offset) {
                     (Some(_), Some(base)) if !default_base_is_moof => {
-                        DataOffset::Absolute(base + running as u64)
+                        DataOffset::Absolute(base.wrapping_add_signed(running))
                     }
                     (Some(_), _) => DataOffset::MoofRel(running),
-                    (None, Some(base)) => DataOffset::Absolute(base + running as u64),
+                    (None, Some(base)) => DataOffset::Absolute(base.wrapping_add_signed(running)),
                     (None, None) => DataOffset::Sequential,
                 };
                 let keyframe = sample_flags & 0x0001_0000 == 0;
@@ -401,14 +458,32 @@ fn parse_moof(
                     keyframe,
                     size,
                     offset,
+                    crypt: None,
                 });
-                dts += dur as u64;
+                dts = dts.saturating_add(dur.into());
                 running += size as i64;
             }
         }
         next_dts.insert(track_id, dts);
+        let track = init.tracks.iter().find(|t| t.id == track_id);
+        if let Some(track) = track.and_then(|t| t.crypt.as_ref())
+            && let Some(mut table) = info.table(track, runs.into_iter())?
+        {
+            let base = base_data_offset.filter(|_| !default_base_is_moof);
+            if base.is_none_or(|base| base == start) {
+                table.within(moof, &mut shared);
+            }
+            let number = fragment.encrypted.len() as u32;
+            for (i, sample) in out[first..].iter_mut().enumerate() {
+                sample.crypt = Some((number, i as u32));
+            }
+            fragment.encrypted.push(Encrypted {
+                table,
+                base: base.unwrap_or(start),
+            });
+        }
     }
-    Ok(())
+    Ok(fragment)
 }
 
 /// Hand out the `pending` samples whose bytes are in `payload`, the beginning
@@ -419,7 +494,7 @@ fn resolve_mdat(
     size: usize,
     payload_abs: u64,
     moof_start: u64,
-    pending: &mut Vec<PendingSample>,
+    (pending, encrypted): (&mut Vec<PendingSample>, &[Encrypted]),
     (taken, sequential): (&mut usize, &mut u64),
     init: &Init,
     out: &mut Vec<ParsedSample>,
@@ -450,6 +525,32 @@ fn resolve_mdat(
         let Some(data) = payload.get(start..end) else {
             break;
         };
+        let crypt = match sample.crypt {
+            Some((table, index)) => {
+                let Encrypted { table, base } = &encrypted[table as usize];
+                match table.look(index as usize)? {
+                    Look::Clear => None,
+                    Look::Known(crypt) => Some(Arc::new(crypt)),
+                    Look::Aux {
+                        protection,
+                        at,
+                        len,
+                    } => {
+                        let at = base
+                            .checked_add(at)
+                            .and_then(|at| at.checked_sub(payload_abs));
+                        let from = at.ok_or("auxiliary data outside mdat")? as usize;
+                        let to = from.checked_add(len).filter(|&to| to <= size);
+                        let to = to.ok_or("auxiliary data outside mdat")?;
+                        let Some(aux) = payload.get(from..to) else {
+                            break;
+                        };
+                        Some(Arc::new(crypt::with_aux(protection, aux)?))
+                    }
+                }
+            }
+            None => None,
+        };
         done += 1;
         if matches!(sample.offset, DataOffset::Sequential) {
             *sequential += u64::from(sample.size);
@@ -469,11 +570,12 @@ fn resolve_mdat(
         let edit = track.edit_start;
         out.push(ParsedSample {
             track_id: sample.track_id,
-            dts: (sample.dts as i64 - edit) as f64 / ts,
-            pts: (sample.dts as i64 + sample.cts - edit) as f64 / ts,
+            dts: decoded(&sample, edit) as f64 / ts,
+            pts: presented(&sample, edit) as f64 / ts,
             dur: sample.dur as f64 / ts,
             keyframe: sample.keyframe,
             data: data.to_vec(),
+            crypt,
         });
     }
     pending.drain(..done);

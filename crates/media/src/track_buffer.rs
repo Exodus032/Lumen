@@ -7,6 +7,7 @@ use std::sync::Arc;
 use lumen_common::media::AppendError;
 
 use crate::audio::Span;
+use crate::crypt::Crypt;
 use crate::mp4::{Codec, Kind};
 
 /// Coded-frame quota for a video `SourceBuffer`.
@@ -33,6 +34,8 @@ pub struct Sample {
     pub codec: Option<Arc<Codec>>,
     /// Exact PCM accounting, from the audio-only containers.
     pub span: Option<Span>,
+    /// How `data` is encrypted, if it is.
+    pub crypt: Option<Arc<Crypt>>,
 }
 
 /// Coded samples of one track.
@@ -394,6 +397,7 @@ mod tests {
             keyframe: key,
             data: vec![0u8; size],
             codec: None,
+            crypt: None,
             span: None,
         }
     }
@@ -419,6 +423,7 @@ mod tests {
                 keyframe: false,
                 data: vec![1; 1],
                 codec: None,
+                crypt: None,
                 span: None,
             }])
             .unwrap();
@@ -565,6 +570,7 @@ mod tests {
                 keyframe: i == 0,
                 data: vec![0; 4],
                 codec: None,
+                crypt: None,
                 span: None,
             }))
             .expect("fits");

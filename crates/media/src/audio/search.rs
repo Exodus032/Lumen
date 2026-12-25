@@ -35,8 +35,8 @@ pub fn last_at_or_before(
         } else if halve {
             from + distance / 2
         } else {
-            let range = (high.position - best.position).max(1) as f64;
-            let part = ((want - best.position) as f64 / range).clamp(0.0, 1.0);
+            let range = high.position.saturating_sub(best.position).max(1) as f64;
+            let part = (want.saturating_sub(best.position) as f64 / range).clamp(0.0, 1.0);
             // Aim the middle of the window at the estimate.
             from + ((part * distance as f64) as u64)
                 .saturating_sub(window / 2)

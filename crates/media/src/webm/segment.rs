@@ -2,8 +2,8 @@
 //! (`Info`/`Tracks`) and media segments (`Cluster`s), split at arbitrary byte
 //! boundaries like the MP4 segment parser.
 
-use crate::mp4::Trex;
 use crate::mp4::fragment::{Append, FragTrack, Init, MAX_SAMPLES, ParsedSample};
+use crate::mp4::{Kind, Trex};
 
 use super::ebml;
 use super::{
@@ -164,6 +164,13 @@ impl SegmentParser {
                     } else {
                         header.tracks = parse_tracks(payload);
                         let init = init_from(header);
+                        // (Sound first, as in Chrome.)
+                        for kind in [Kind::Audio, Kind::Video] {
+                            let mut tracks = header.tracks.iter().filter(|t| t.kind == kind);
+                            if let Some(id) = tracks.find_map(|t| t.key_id.as_ref()) {
+                                out.init_data.push(("webm", id.to_vec()));
+                            }
+                        }
                         self.init = Some(init.clone());
                         out.init = Some(init);
                     }
@@ -276,6 +283,7 @@ impl SegmentParser {
                 dur: frame.duration,
                 keyframe: frame.keyframe,
                 data: frame.data.clone(),
+                crypt: frame.crypt.clone(),
             });
         }
         Ok(())
@@ -298,6 +306,8 @@ fn init_from(header: &Header) -> Init {
                 height,
                 turn: track.turn,
                 trex: Trex::default(),
+                crypt: None,
+                encrypted: track.key_id.is_some(),
                 edit_start: 0,
             })
         })

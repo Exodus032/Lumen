@@ -1408,9 +1408,73 @@ impl Sctp {
     }
 }
 
+/// For `crate::damaged`: an association that gets `chunks` in one packet.
+#[cfg(test)]
+pub(crate) fn read_chunks(chunks: &[u8]) {
+    let now = Instant::now();
+    let (_, mut b) = tests::associated(now);
+    for round in 0..2 {
+        let mut packet = vec![0x13, 0x88, 0x13, 0x88];
+        put32(&mut packet, b.my_tag);
+        put32(&mut packet, 0);
+        packet.extend_from_slice(chunks);
+        let sum = crc32c(&[&packet]);
+        packet[8..12].copy_from_slice(&sum.to_le_bytes());
+        b.handle(&packet, now + Duration::from_millis(round));
+        while b.poll_event().is_some() || b.poll_out().is_some() {}
+        if let Some(at) = b.timeout() {
+            b.on_timeout(at);
+        }
+        assert!(b.held <= 4 * WINDOW);
+    }
+}
+
+/// Chunks both sides send each other, by packet.
+#[cfg(test)]
+pub(crate) fn sample_chunks() -> Vec<Vec<u8>> {
+    let now = Instant::now();
+    let (mut a, mut b) = tests::associated(now);
+    let how = |unordered| Delivery {
+        unordered,
+        max_retransmits: Some(0),
+        lifetime: None,
+    };
+    a.send(1, 51, b"hello".to_vec(), how(false), now);
+    a.send(2, 53, vec![7; 3000], how(true), now);
+    a.reset(1, now);
+    let mut out = Vec::new();
+    for _ in 0..8 {
+        // Every other packet is lost, so that something is skipped.
+        while let Some(packet) = a.poll_out() {
+            if out.len() % 2 == 0 {
+                b.handle(&packet, now);
+            }
+            out.push(packet[12..].to_vec());
+        }
+        while let Some(packet) = b.poll_out() {
+            a.handle(&packet, now);
+            out.push(packet[12..].to_vec());
+        }
+        if let Some(at) = a.timeout() {
+            a.on_timeout(at);
+        }
+    }
+    out.push(a.init_body());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two sides that are connected.
+    pub(super) fn associated(now: Instant) -> (Sctp, Sctp) {
+        let mut net = Net::new(1, 0);
+        net.now = now;
+        net.run(Duration::ZERO);
+        assert_eq!(net.got[1], [Event::Connected]);
+        (net.a, net.b)
+    }
 
     struct Net {
         a: Sctp,

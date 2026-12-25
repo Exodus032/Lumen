@@ -16,6 +16,17 @@ use skrifa::{DrawMemory, Font, GlyphId, PathSink, ScalerFont};
 /// Flattening tolerance for curves, in device pixels.
 const TOLERANCE: f32 = 0.05;
 
+/// Pixels of the largest glyph picture (one at 2048 px that is four times as
+/// wide as high fits). Fonts can state any size.
+const MAX_PIXELS: usize = 1 << 25;
+/// The same for color glyphs, which take 16 bytes per pixel and layer.
+const MAX_COLOR_PIXELS: usize = 1 << 23;
+/// Pixels of all layers of a color glyph at one time.
+const MAX_LAYER_PIXELS: usize = 2 * MAX_COLOR_PIXELS;
+/// Pixels a color glyph may touch in all: its paint graph can have thousands
+/// of nodes that each fill the whole picture.
+const MAX_PAINTED: usize = 1 << 29;
+
 /// Affine map `(x, y) → (a·x + c·y + e, b·x + d·y + f)`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Affine([f32; 6]);
@@ -252,12 +263,41 @@ fn accumulate(acc: &mut [f32], w: usize, h: usize, p0: (f32, f32), p1: (f32, f32
     }
 }
 
+/// `lines` with what is left or right of a canvas `width` wide moved onto its
+/// edge: the pixels in between are covered as before. [`accumulate`] walks
+/// along every line, however far it goes.
+fn within_columns(lines: &[[f32; 4]], width: f32) -> Vec<[f32; 4]> {
+    let mut out = Vec::with_capacity(lines.len());
+    for &[x0, y0, x1, y1] in lines {
+        if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        // Where it crosses the edges, in its direction.
+        let at = |edge: f32| {
+            let t = (edge - x0) / (x1 - x0);
+            (t > 0.0 && t < 1.0).then_some(t)
+        };
+        let (mut first, mut second) = (at(0.0), at(width));
+        if x1 < x0 {
+            (first, second) = (second, first);
+        }
+        let mut from = (x0, y0);
+        for t in [first, second, Some(1.0)].into_iter().flatten() {
+            let to = (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+            let inside = |x: f32| x.clamp(0.0, width);
+            out.push([inside(from.0), from.1, inside(to.0), to.1]);
+            from = to;
+        }
+    }
+    out
+}
+
 /// Pixel box of device-space (y up) bounds: `(left, top, width, height)`.
 fn pixel_box(b: [f32; 4]) -> Option<(i32, i32, u32, u32)> {
     let (left, bottom) = (b[0].floor(), b[1].floor());
     let (right, top) = (b[2].ceil(), b[3].ceil());
     let (w, h) = (right - left, top - bottom);
-    if !(w >= 1.0 && h >= 1.0 && w <= 16384.0 && h <= 16384.0) {
+    if !(w >= 1.0 && h >= 1.0 && w <= 16384.0 && h <= 16384.0 && w * h <= MAX_PIXELS as f32) {
         return None;
     }
     Some((left as i32, top as i32, w as u32, h as u32))
@@ -405,6 +445,9 @@ pub(crate) fn color_image(
         });
     let (left, top, w, h) = pixel_box(b)?;
     let (w, h) = (w as usize, h as usize);
+    if w * h > MAX_COLOR_PIXELS {
+        return None;
+    }
     let palette = font.palettes().get(0);
     let mut painter = Painter {
         outlines: font.outline_glyphs(),
@@ -414,8 +457,12 @@ pub(crate) fn color_image(
         transforms: vec![to_canvas(left, top).then(&root)],
         clips: Vec::new(),
         layers: vec![(vec![[0.0; 4]; w * h], CompositeMode::SrcOver)],
+        painted: 0,
     };
     glyph.paint(&mut painter).ok()?;
+    if painter.painted > MAX_PAINTED {
+        return None;
+    }
     let (base, _) = painter.layers.into_iter().next()?;
     let mut data = Vec::with_capacity(w * h * 4);
     for px in base {
@@ -452,6 +499,8 @@ struct Painter<'a> {
     /// Coverage of the intersected clips; empty = no clip.
     clips: Vec<Vec<u8>>,
     layers: Vec<(Vec<Rgba>, CompositeMode)>,
+    /// Pixels touched so far, see [`MAX_PAINTED`].
+    painted: usize,
 }
 
 impl Painter<'_> {
@@ -459,8 +508,20 @@ impl Painter<'_> {
         *self.transforms.last().expect("root transform")
     }
 
+    /// Counts a step over the whole picture; `false`: there were too many,
+    /// and the glyph will not be shown.
+    fn step(&mut self) -> bool {
+        self.painted = self.painted.saturating_add(self.w * self.h);
+        self.painted <= MAX_PAINTED
+    }
+
     fn push_clip_lines(&mut self, lines: &Lines) {
-        let mut mask = coverage(&lines.lines, self.w, self.h);
+        if !self.step() {
+            self.clips.push(Vec::new());
+            return;
+        }
+        let lines = within_columns(&lines.lines, self.w as f32);
+        let mut mask = coverage(&lines, self.w, self.h);
         if let Some(outer) = self.clips.last() {
             for (m, &o) in mask.iter_mut().zip(outer) {
                 *m = ((u16::from(*m) * u16::from(o) + 127) / 255) as u8;
@@ -649,6 +710,9 @@ impl PaintSink for Painter<'_> {
     }
 
     fn fill(&mut self, brush: Brush<'_>) {
+        if !self.step() {
+            return;
+        }
         let Some(inverse) = self.transform().invert() else {
             return;
         };
@@ -687,8 +751,13 @@ impl PaintSink for Painter<'_> {
     }
 
     fn push_layer(&mut self, composite_mode: CompositeMode) {
-        self.layers
-            .push((vec![[0.0; 4]; self.w * self.h], composite_mode));
+        let held: usize = self.layers.iter().map(|(pixels, _)| pixels.len()).sum();
+        let mut size = self.w * self.h;
+        if !self.step() || held + size > MAX_LAYER_PIXELS {
+            // (Nothing is seen of what is painted here.)
+            size = 0;
+        }
+        self.layers.push((vec![[0.0; 4]; size], composite_mode));
     }
 
     fn pop_layer(&mut self) {
@@ -862,6 +931,10 @@ pub(crate) fn bitmap_image(font: &Font, glyph: GlyphId, size: f32) -> Option<Gly
         ((sw as f32 * k).round() as usize).max(1),
         ((sh as f32 * k).round() as usize).max(1),
     );
+    // (Uncompressed ones may have less data than their size says.)
+    if rgba.len() != sw * sh * 4 || dw.saturating_mul(dh) > MAX_PIXELS {
+        return None;
+    }
     let data = resample(&rgba, sw, sh, dw, dh);
     let units = size / f32::from(font.units_per_em().max(1));
     let x = bitmap.x_bearing() as f32 * units + bitmap.inner_x_bearing() as f32 * k;
@@ -885,6 +958,10 @@ fn decode_png(bytes: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    if (info.width as usize, info.height as usize) != (w, h) || w * h > MAX_PIXELS {
+        return None;
+    }
     let mut buf = vec![0; reader.output_buffer_size()?];
     let frame = reader.next_frame(&mut buf).ok()?;
     if frame.bit_depth != png::BitDepth::Eight
@@ -985,6 +1062,22 @@ mod tests {
         ];
         let c = coverage(&sq, 3, 3);
         assert_eq!(c, vec![64, 128, 64, 128, 255, 128, 64, 128, 64]);
+    }
+
+    #[test]
+    fn lines_beside_the_canvas_count_at_its_edges() {
+        // A square from far left to the middle, two pixels high.
+        let (l, r) = (-1e9, 2.0);
+        let square = [[l, 1.0, l, 3.0], [l, 3.0, r, 3.0], [r, 3.0, r, 1.0], [r, 1.0, l, 1.0]];
+        let mask = coverage(&within_columns(&square, 4.0), 4, 4);
+        let row = [255, 255, 0, 0];
+        assert_eq!(mask, [[0; 4], row, row, [0; 4]].concat());
+        // A triangle that crosses both edges covers what it did.
+        let near = [[-2.0, 0.0, 6.0, 4.0], [6.0, 4.0, -2.0, 4.0], [-2.0, 4.0, -2.0, 0.0]];
+        let mask = coverage(&within_columns(&near, 4.0), 4, 4);
+        assert_eq!(mask[4], 191, "half of its slope in the second row");
+        assert_eq!(mask[15], 255, "all of the last one");
+        assert_eq!(mask[3], 0);
     }
 
     #[test]

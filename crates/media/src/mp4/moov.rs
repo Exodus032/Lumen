@@ -2,6 +2,7 @@
 //! configuration and the sample table.
 
 use super::boxes::{self, Reader};
+use super::crypt::{self, CryptTable, Protection, SampleInfo, TrackCrypt};
 use super::sps::{self, Colour};
 use super::{av1, hevc};
 use crate::audio::flac::StreamInfo;
@@ -17,7 +18,7 @@ const MAX_SIDE: f64 = 32767.0;
 
 /// Tracks of one movie. An empty `trak` takes eight bytes, and fragments and
 /// samples look their track up by id.
-const MAX_TRACKS: usize = 256;
+pub(crate) const MAX_TRACKS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -162,6 +163,8 @@ pub struct SampleEntry {
 /// Defaults from `mvex/trex` for a fragmented track.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Trex {
+    /// Sample entry, from 1 on (0: not stated).
+    pub entry: u32,
     pub duration: u32,
     pub size: u32,
     pub flags: u32,
@@ -190,6 +193,10 @@ pub struct Track {
     /// `media_time` of the first edit list entry (ticks to subtract).
     pub edit_start: i64,
     pub trex: Trex,
+    /// Its encryption, if any sample entry has one.
+    pub crypt: Option<TrackCrypt>,
+    /// How `samples` are encrypted.
+    pub crypts: Option<CryptTable>,
 }
 
 impl Track {
@@ -282,6 +289,8 @@ pub struct Movie {
     pub tracks: Vec<Track>,
     /// Samples follow in fragments (`mvex`).
     pub fragmented: bool,
+    /// The `pssh` boxes, whole and one behind the other.
+    pub pssh: Vec<u8>,
 }
 
 impl Movie {
@@ -331,6 +340,7 @@ fn parse_moov(payload: &[u8]) -> Result<Movie, String> {
     let mut fragmented = false;
     let mut whole = 0u64;
     let mut matrix = UPRIGHT;
+    let mut pssh = Vec::new();
 
     for (header, body) in boxes::children(payload, 0, payload.len()) {
         match &header.kind {
@@ -375,13 +385,14 @@ fn parse_moov(payload: &[u8]) -> Result<Movie, String> {
                     let mut r = Reader::new(mbody);
                     r.skip(4).ok_or("trex truncated")?;
                     let track_id = r.u32().ok_or("trex truncated")?;
-                    let _desc = r.u32().ok_or("trex truncated")?;
+                    let entry = r.u32().ok_or("trex truncated")?;
                     let default_duration = r.u32().ok_or("trex truncated")?;
                     let default_size = r.u32().ok_or("trex truncated")?;
                     let default_flags = r.u32().ok_or("trex truncated")?;
                     trex_defaults.push((
                         track_id,
                         Trex {
+                            entry,
                             duration: default_duration,
                             size: default_size,
                             flags: default_flags,
@@ -389,6 +400,7 @@ fn parse_moov(payload: &[u8]) -> Result<Movie, String> {
                     ));
                 }
             }
+            b"pssh" => pssh.extend(crypt::pssh_box(body)),
             _ => {}
         }
     }
@@ -411,6 +423,7 @@ fn parse_moov(payload: &[u8]) -> Result<Movie, String> {
         duration,
         tracks,
         fragmented,
+        pssh,
     })
 }
 
@@ -468,9 +481,11 @@ fn parse_trak(payload: &[u8], uniform_left: &mut u32) -> Result<Track, String> {
         samples: Vec::new(),
         edit_start: 0,
         trex: Trex::default(),
+        crypt: None,
+        crypts: None,
     };
     let mut handler = None;
-    let mut tables: Option<Tables> = None;
+    let mut tables: Option<Tables<'_>> = None;
 
     for (header, body) in boxes::children(payload, 0, payload.len()) {
         match &header.kind {
@@ -523,7 +538,9 @@ fn parse_trak(payload: &[u8], uniform_left: &mut u32) -> Result<Track, String> {
     let codec_kind = track.codec.as_ref().map(Codec::kind);
     track.kind = codec_kind.or(handler).unwrap_or(Kind::Video);
     if let Some(mut tables) = tables {
-        if let Some((frame, _)) = track.codec.as_ref().and_then(pcm_frame) {
+        // (Encrypted samples stay as they are: each is a unit.)
+        let pcm = track.codec.as_ref().and_then(pcm_frame);
+        if let Some((frame, _)) = pcm.filter(|_| track.crypt.is_none()) {
             track.samples = tables.pcm(frame, uniform_left)?;
             return Ok(track);
         }
@@ -536,6 +553,10 @@ fn parse_trak(payload: &[u8], uniform_left: &mut u32) -> Result<Track, String> {
             tables.sample_sizes = vec![tables.uniform_size; tables.uniform_count as usize];
         }
         track.samples = tables.build();
+        if let Some(crypt) = &track.crypt {
+            let chunks = tables.chunks(track.samples.len());
+            track.crypts = tables.info.table(crypt, chunks.into_iter())?;
+        }
     }
     Ok(track)
 }
@@ -589,7 +610,7 @@ fn parse_elst(body: &[u8], track: &mut Track) -> Result<(), String> {
 }
 
 #[derive(Default)]
-struct Tables {
+struct Tables<'a> {
     sample_sizes: Vec<u32>,
     /// Size of all `uniform_count` samples, when not zero.
     uniform_size: u32,
@@ -597,11 +618,14 @@ struct Tables {
     stts: Vec<(u32, u32)>,
     ctts: Vec<(u32, i32)>,
     stsc: Vec<(u32, u32)>,
+    /// The sample entries of the `stsc` runs.
+    entries: Vec<u32>,
     chunk_offsets: Vec<u64>,
     keyframes: Option<Vec<u32>>,
+    info: SampleInfo<'a>,
 }
 
-impl Tables {
+impl Tables<'_> {
     /// Raw sound has an entry per frame (of a sample per channel): packets of
     /// neighbours instead. `left` packets are allowed.
     fn pcm(&self, frame: usize, left: &mut u32) -> Result<Vec<SampleEntry>, String> {
@@ -640,6 +664,23 @@ impl Tables {
             }
         }
         Ok(out)
+    }
+
+    /// Samples and sample entry of each chunk of `samples` samples.
+    fn chunks(&self, samples: usize) -> Vec<(u32, u32)> {
+        let mut left = samples as u32;
+        let mut runs = self.stsc.iter().zip(&self.entries).peekable();
+        let mut run = (0, 0);
+        (1..=self.chunk_offsets.len() as u32)
+            .map(|chunk| {
+                while let Some((&(_, count), &entry)) = runs.next_if(|(r, _)| r.0 <= chunk) {
+                    run = (count, entry);
+                }
+                let count = run.0.min(left);
+                left -= count;
+                (count, run.1)
+            })
+            .collect()
     }
 
     fn build(&self) -> Vec<SampleEntry> {
@@ -702,7 +743,7 @@ impl Tables {
                     cts: cts[sample],
                     keyframe,
                 });
-                pos += size as u64;
+                pos = pos.saturating_add(size.into());
                 sample += 1;
             }
         }
@@ -710,7 +751,7 @@ impl Tables {
     }
 }
 
-fn parse_stbl(payload: &[u8], track: &mut Track) -> Result<Tables, String> {
+fn parse_stbl<'a>(payload: &'a [u8], track: &mut Track) -> Result<Tables<'a>, String> {
     let mut tables = Tables::default();
     for (header, body) in boxes::children(payload, 0, payload.len()) {
         match &header.kind {
@@ -747,7 +788,7 @@ fn parse_stbl(payload: &[u8], track: &mut Track) -> Result<Tables, String> {
                 for _ in 0..count {
                     let first = r.u32().ok_or("stsc truncated")?;
                     let spc = r.u32().ok_or("stsc truncated")?;
-                    let _desc = r.u32().ok_or("stsc truncated")?;
+                    tables.entries.push(r.u32().ok_or("stsc truncated")?);
                     tables.stsc.push((first, spc));
                 }
             }
@@ -796,8 +837,11 @@ fn parse_stbl(payload: &[u8], track: &mut Track) -> Result<Tables, String> {
                 keys.sort_unstable();
                 tables.keyframes = Some(keys);
             }
-            _ => {}
+            kind => tables.info.read(kind, body)?,
         }
+    }
+    if let Some(crypt) = &mut track.crypt {
+        crypt.groups = tables.info.take_groups();
     }
     Ok(tables)
 }
@@ -813,7 +857,33 @@ fn parse_stsd(body: &[u8], track: &mut Track) -> Result<(), String> {
     let entry_start = 8 + header.header;
     let entry_end = (8 + header.size as usize).min(body.len());
     let entry = &body[entry_start.min(entry_end)..entry_end];
-    match &header.kind {
+    // (The entries differ in their encryption: a film may begin clear. They
+    // decode alike.)
+    let mut format = header.kind;
+    let mut entries = Vec::new();
+    for (header, entry) in boxes::children(body, 8, body.len()) {
+        // Behind the fixed fields of the entry.
+        let children = match &header.kind {
+            b"encv" => entry.get(VISUAL_FIXED..),
+            b"enca" => entry.get(AUDIO_FIXED..),
+            _ => {
+                entries.push(None);
+                continue;
+            }
+        };
+        let (original, protection) = crypt::parse_sinf(children.unwrap_or(&[]))?;
+        if entries.is_empty() {
+            format = original;
+        }
+        entries.push(Some(protection));
+    }
+    if entries.iter().any(|e: &Option<Protection>| e.is_some()) {
+        track.crypt = Some(TrackCrypt {
+            entries,
+            groups: Vec::new(),
+        });
+    }
+    match &format {
         b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"av01" | b"vp09" => parse_visual(entry, track)?,
         b"mp4a" => track.codec = parse_mp4a(entry, body[0])?,
         b".mp3" | b"ms\0\x55" => {
@@ -829,10 +899,12 @@ fn parse_stsd(body: &[u8], track: &mut Track) -> Result<(), String> {
     Ok(())
 }
 
+/// The fixed fields of a VisualSampleEntry and an AudioSampleEntry.
+const VISUAL_FIXED: usize = 78;
+const AUDIO_FIXED: usize = 28;
+
 /// A VisualSampleEntry of a codec with a configuration record.
 fn parse_visual(entry: &[u8], track: &mut Track) -> Result<(), String> {
-    // Its fixed fields.
-    const FIXED: usize = 78;
     let Some(&[w0, w1, h0, h1]) = entry.get(24..28) else {
         return Ok(());
     };
@@ -842,7 +914,7 @@ fn parse_visual(entry: &[u8], track: &mut Track) -> Result<(), String> {
     );
     track.stored = (width, height);
     let mut stated = Colour::default();
-    for (header, body) in boxes::children(entry, FIXED, entry.len()) {
+    for (header, body) in boxes::children(entry, VISUAL_FIXED, entry.len()) {
         match &header.kind {
             b"avcC" => track.codec = Some(parse_avcc(body)?),
             b"hvcC" => track.codec = Some(hevc::parse_hvcc(body, width, height)?),
@@ -1095,7 +1167,7 @@ fn parse_vpcc(vpcc: &[u8], width: u32, height: u32) -> Option<Codec> {
 /// `dOps` holds the OpusHead fields after the magic, in big endian and with
 /// version 0.
 fn parse_opus(entry: &[u8]) -> Option<Codec> {
-    let dops = boxes::child(entry, 28, entry.len(), b"dOps")?;
+    let dops = boxes::child(entry, AUDIO_FIXED, entry.len(), b"dOps")?;
     let &[
         _,
         channels,
@@ -1124,7 +1196,7 @@ fn parse_opus(entry: &[u8]) -> Option<Codec> {
 
 /// `dfLa` holds FLAC metadata blocks, STREAMINFO first.
 fn parse_flac(entry: &[u8]) -> Option<Codec> {
-    let dfla = boxes::child(entry, 28, entry.len(), b"dfLa")?;
+    let dfla = boxes::child(entry, AUDIO_FIXED, entry.len(), b"dfLa")?;
     Some(StreamInfo::parse(dfla.get(8..)?)?.codec())
 }
 

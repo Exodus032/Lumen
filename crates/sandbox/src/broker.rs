@@ -1,0 +1,366 @@
+//! Helper processes: started when first needed, ended when idle, started
+//! again after a crash.
+//!
+//! What a helper has: its own code, Windows' libraries, the pipes and memory
+//! blocks the browser put into it, and what Windows shows every app (System32,
+//! general settings in the registry). What it does not have: the network, the
+//! user's files, windows of others, the clipboard, child processes, code made
+//! at run time, libraries of others than Microsoft, more memory than its
+//! limit, the environment of the browser.
+
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
+use std::time::{Duration, Instant};
+
+use crate::channel::{Answer, Answerer, Asker, MAX_QUESTION};
+use crate::sys::{self, Contained, Limits};
+use crate::{Failure, HELPER_ARG, Role};
+
+/// An idle helper stays this long.
+const IDLE: Duration = Duration::from_secs(20);
+
+/// A question without an answer after this long: the helper hangs.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// How often [`keep`] looks.
+const LOOK: Duration = Duration::from_secs(2);
+
+/// Idle conversations kept for the next picture.
+const KEPT_SESSIONS: usize = 2;
+
+/// Every helper starts with these: `PROCESS_CREATION_MITIGATION_POLICY_*`,
+/// `..._ALWAYS_ON` each.
+///
+/// (Not `WIN32K_SYSTEM_CALL_DISABLE`: `lumen.exe` is linked with user32.dll,
+/// which does not load without them.)
+const MITIGATIONS: u64 = 1 // data is not run
+    | 3 << 8 // libraries are relocated, or not loaded
+    | 1 << 12 // the heap ends the process on corruption
+    | 1 << 16 // bottom-up random addresses
+    | 1 << 20 // with high entropy
+    | 1 << 24 // strict handle checks
+    | 1 << 32 // no extension points
+    | 1 << 36 // no code made at run time
+    | 1 << 44 // libraries from Microsoft only,
+    | 1 << 48 // (no fonts but the system's in GDI)
+    | 1 << 52 // none from the network,
+    | 1 << 56 // none written by low-integrity programs,
+    | 1 << 60; // System32's first
+
+/// `PROCESS_CREATION_MITIGATION_POLICY2_*`: shadow stacks, also for modules
+/// that do not say they are ready for them (as `lumen.exe`, whose linker
+/// cannot).
+const MITIGATIONS_2: u64 = 3 << 28;
+
+/// Most memory (commit) a helper gets. The largest picture takes 128 MiB
+/// twice; the largest video frames 20 MB each.
+const MEMORY: usize = 3 << 30;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One running helper process.
+struct Helper {
+    process: Contained,
+    control: Mutex<File>,
+    /// When the questions under way were asked.
+    asked: Mutex<Vec<(u64, Instant)>>,
+}
+
+impl Helper {
+    fn start(program: &Path, role: Role) -> io::Result<Helper> {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let (theirs, ours) = sys::pipe()?;
+        // One container per process: they have nothing in common.
+        let container = format!(
+            "Lumen.{}.{}.{}",
+            role.name(),
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        );
+        let process = Contained::start(
+            program,
+            |control| format!("{HELPER_ARG}{}:{control}", role.name()),
+            theirs,
+            &container,
+            &Limits {
+                mitigations: [MITIGATIONS, MITIGATIONS_2],
+                memory: MEMORY,
+            },
+        )?;
+        Ok(Helper {
+            process,
+            control: Mutex::new(ours),
+            asked: Mutex::default(),
+        })
+    }
+
+    /// Start a thread over there that answers.
+    fn converse(&self) -> io::Result<Asker> {
+        let (their_rx, tx) = sys::pipe()?;
+        let (rx, their_tx) = sys::pipe()?;
+        let mut order = [0; 16];
+        let process = &self.process.process;
+        order[..8].copy_from_slice(&sys::give_pipe(their_rx, process)?.to_le_bytes());
+        order[8..].copy_from_slice(&sys::give_pipe(their_tx, process)?.to_le_bytes());
+        lock(&self.control).write_all(&order)?;
+        Ok(Asker::new(rx, tx))
+    }
+}
+
+/// One conversation. Dropping it ends the thread at the other end.
+pub struct Session {
+    asker: Asker,
+    helper: Arc<Helper>,
+    id: u64,
+    guilty: bool,
+}
+
+impl Session {
+    fn timed<T>(
+        &mut self,
+        run: impl FnOnce(&mut Asker, &Helper) -> io::Result<T>,
+    ) -> Result<T, Failure> {
+        if self.helper.process.ended() {
+            return Err(Failure::Lost);
+        }
+        lock(&self.helper.asked).push((self.id, Instant::now()));
+        let result = run(&mut self.asker, &self.helper);
+        lock(&self.helper.asked).retain(|(id, _)| *id != self.id);
+        result.map_err(|e| {
+            self.guilty = true;
+            if e.kind() == io::ErrorKind::InvalidData {
+                self.helper.process.end();
+            }
+            Failure::Lost
+        })
+    }
+
+    /// The question is `fields`, then `data`.
+    pub fn ask(&mut self, tag: u8, fields: &[u8], data: &[u8]) -> Result<Answer, Failure> {
+        if fields.len().saturating_add(data.len()) > MAX_QUESTION {
+            return Err(Failure::Unavailable);
+        }
+        self.timed(|asker, _| asker.ask(tag, fields, data))
+    }
+
+    /// The next `len` bytes of the last answer's pixels, into `out`. All of
+    /// them have to be fetched before the next question; the caller has
+    /// checked [`Answer::pixels`] against what the answer's fields say.
+    pub fn pixels(&mut self, len: usize, out: &mut Vec<u8>) -> Result<(), Failure> {
+        self.timed(|asker, helper| {
+            asker.pixels(len, out, |section| {
+                section.give(Some(&helper.process.process))
+            })
+        })
+    }
+
+    /// The helper sent something that makes no sense: end it.
+    pub fn distrust(&mut self) -> Failure {
+        self.guilty = true;
+        self.helper.process.end();
+        Failure::Lost
+    }
+
+    /// After [`Failure::Lost`]: the helper died over a question of this
+    /// conversation (or at the same moment), not before it.
+    pub fn guilty(&self) -> bool {
+        self.guilty
+    }
+}
+
+#[derive(Default)]
+struct State {
+    helper: Option<Arc<Helper>>,
+    idle: Vec<Session>,
+    /// When the helper was last found in use.
+    used: Option<Instant>,
+}
+
+/// Keeps one role's helper process.
+pub struct Broker {
+    program: PathBuf,
+    role: Role,
+    state: Mutex<State>,
+    /// Held by everyone who asks something that can be asked again; alone by
+    /// who asks again after a crash. So a crash counts against what caused it.
+    turn: RwLock<()>,
+    starts: AtomicU64,
+}
+
+impl Broker {
+    /// `program` is Lumen's own executable.
+    pub fn new(program: PathBuf, role: Role) -> Arc<Broker> {
+        Arc::new(Broker {
+            program,
+            role,
+            state: Mutex::default(),
+            turn: RwLock::default(),
+            starts: AtomicU64::new(0),
+        })
+    }
+
+    /// A new conversation, in a new helper if there is none.
+    pub fn session(self: &Arc<Broker>) -> Result<Session, Failure> {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let mut state = lock(&self.state);
+        state.used = Some(Instant::now());
+        // (Twice: the helper may have ended a moment ago.)
+        for _ in 0..2 {
+            let helper = match &state.helper {
+                Some(helper) if !helper.process.ended() => helper.clone(),
+                _ => {
+                    state.idle.clear();
+                    let helper = Helper::start(&self.program, self.role).map_err(|e| {
+                        eprintln!("lumen: {} process: {e}", self.role.name());
+                        Failure::Unavailable
+                    })?;
+                    let helper = Arc::new(helper);
+                    self.starts.fetch_add(1, Ordering::Relaxed);
+                    if state.helper.replace(helper.clone()).is_none() {
+                        keep(Arc::downgrade(self));
+                    }
+                    helper
+                }
+            };
+            if let Ok(asker) = helper.converse() {
+                return Ok(Session {
+                    asker,
+                    helper,
+                    guilty: false,
+                    id: COUNT.fetch_add(1, Ordering::Relaxed),
+                });
+            }
+            helper.process.end();
+            state.helper = None;
+        }
+        Err(Failure::Unavailable)
+    }
+
+    fn attempt<T>(
+        self: &Arc<Broker>,
+        run: &impl Fn(&mut Session) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let kept = lock(&self.state).idle.pop();
+        let mut session = match kept {
+            Some(session) if !session.helper.process.ended() => session,
+            _ => self.session()?,
+        };
+        let result = run(&mut session)?;
+        let mut state = lock(&self.state);
+        state.used = Some(Instant::now());
+        if state.idle.len() < KEPT_SESSIONS
+            && state
+                .helper
+                .as_ref()
+                .is_some_and(|h| Arc::ptr_eq(h, &session.helper))
+        {
+            state.idle.push(session);
+        }
+        Ok(result)
+    }
+
+    /// Ask something that needs no memory of earlier questions. When the
+    /// helper dies on the way, someone else's question may have been the
+    /// reason: this one is asked once more, alone.
+    pub fn ask<T>(
+        self: &Arc<Broker>,
+        run: impl Fn(&mut Session) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        {
+            let _with_others = self.turn.read().unwrap_or_else(PoisonError::into_inner);
+            match self.attempt(&run) {
+                Err(Failure::Lost) => {}
+                result => return result,
+            }
+        }
+        let _alone = self.turn.write().unwrap_or_else(PoisonError::into_inner);
+        self.attempt(&run)
+    }
+
+    /// Process id of the running helper.
+    pub fn process_id(&self) -> Option<u32> {
+        let state = lock(&self.state);
+        let helper = state.helper.as_ref()?;
+        (!helper.process.ended()).then(|| helper.process.id())
+    }
+
+    /// Helpers started so far.
+    pub fn starts(&self) -> u64 {
+        self.starts.load(Ordering::Relaxed)
+    }
+
+    /// Look after the helper; `false` when there is none any more.
+    fn look(&self) -> bool {
+        let mut state = lock(&self.state);
+        let Some(helper) = &state.helper else {
+            return false;
+        };
+        let hangs = lock(&helper.asked)
+            .iter()
+            .any(|(_, asked)| asked.elapsed() > PATIENCE);
+        if hangs {
+            helper.process.end();
+        }
+        // The state's own reference and those of its idle sessions.
+        let busy = Arc::strong_count(helper) > 1 + state.idle.len();
+        if busy {
+            state.used = Some(Instant::now());
+        }
+        if state.used.is_none_or(|used| used.elapsed() > IDLE) {
+            *state = State::default();
+        }
+        state.helper.is_some()
+    }
+}
+
+/// A thread that lives as long as the helper.
+fn keep(broker: Weak<Broker>) {
+    let _ = std::thread::Builder::new()
+        .name("lumen-helpers".to_owned())
+        .stack_size(64 << 10)
+        .spawn(move || {
+            loop {
+                std::thread::sleep(LOOK);
+                if !broker.upgrade().is_some_and(|b| b.look()) {
+                    return;
+                }
+            }
+        });
+}
+
+/// If `args` start this process as a helper: answer until the browser is
+/// gone, then say so with `true`. `serve` runs once per conversation, on a
+/// thread of its own.
+pub fn run_helper(args: &[String], serve: fn(Role, Answerer)) -> bool {
+    let Some(order) = args.first().and_then(|a| a.strip_prefix(HELPER_ARG)) else {
+        return false;
+    };
+    let order = order
+        .split_once(':')
+        .and_then(|(role, control)| Some((Role::from_name(role)?, control.parse::<u64>().ok()?)));
+    let Some((role, control)) = order else {
+        return true;
+    };
+    sys::faults_are_silent();
+    let _ = sys::libraries_from_system32();
+    let mut control = sys::given_pipe(control);
+    let mut order = [0; 16];
+    while io::Read::read_exact(&mut control, &mut order).is_ok() {
+        let handle = |at: usize| {
+            let mut bytes = [0; 8];
+            bytes.copy_from_slice(&order[at..at + 8]);
+            sys::given_pipe(u64::from_le_bytes(bytes))
+        };
+        let answerer = Answerer::new(handle(0), handle(8));
+        // (Without a thread the pipes close, and the browser sees that.)
+        let _ = std::thread::Builder::new()
+            .name(role.name().to_owned())
+            .spawn(move || serve(role, answerer));
+    }
+    true
+}

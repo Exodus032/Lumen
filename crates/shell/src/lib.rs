@@ -13,6 +13,7 @@
 //! - `history`  — global history (`%APPDATA%\Lumen\history.tsv`), autocomplete,
 //!   the `:visited` set.
 //! - `internal` — `about:settings`/`about:bookmarks`, bookmark store, import status.
+//! - `isolate`  — decoders of untrusted data in processes without rights.
 //! - `discard`  — live-engine cap / hidden-timeout policy.
 //! - `caret`    — text-control caret blinking and its pixel overlay.
 //! - `popup`    — `<select>` drop-down list state and geometry.
@@ -59,6 +60,7 @@ mod find;
 mod frame;
 pub mod history;
 pub mod internal;
+pub mod isolate;
 mod keys;
 mod listing;
 mod menus;

@@ -802,6 +802,28 @@ impl SseParser {
     }
 }
 
+/// For `crate::damaged`: an event stream, whole and in pieces.
+#[cfg(test)]
+pub(crate) fn read_events(bytes: &[u8]) {
+    let mut whole = SseParser::default();
+    let count = whole.feed(bytes).len();
+    let mut pieces = SseParser::default();
+    let mut found = 0;
+    for piece in bytes.chunks(3) {
+        found += pieces.feed(piece).len();
+    }
+    assert_eq!((count, whole.take_retry()), (found, pieces.take_retry()));
+}
+
+/// For `crate::damaged`: what a server sends on an open WebSocket.
+#[cfg(test)]
+pub(crate) fn read_messages(bytes: &[u8]) {
+    let socket = std::io::Cursor::new(bytes.to_vec());
+    let role = tungstenite::protocol::Role::Client;
+    let mut socket = tungstenite::WebSocket::from_raw_socket(socket, role, Some(ws_config()));
+    while socket.read().is_ok() {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

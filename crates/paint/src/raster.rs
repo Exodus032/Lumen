@@ -4270,7 +4270,11 @@ pub(crate) fn apply_filters(
                 if sigma >= 0.5 {
                     blur_coverage(&mut alpha, w, h, sigma);
                 }
-                let (dx, dy) = ((x * scale).round() as isize, (y * scale).round() as isize);
+                // (Farther than the picture is large, nothing is seen of it.)
+                let shift = |by: f32, side: usize| {
+                    ((by * scale).round() as isize).clamp(-(side as isize), side as isize)
+                };
+                let (dx, dy) = (shift(x, w), shift(y, h));
                 let ca = u32::from(color.a);
                 for py in 0..h {
                     let sy = py as isize - dy;

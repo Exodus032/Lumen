@@ -7,19 +7,19 @@ use std::sync::Arc;
 use super::forms::{Edits, Field, Kind, Value};
 use super::{Link, OpenError, PageText, Reader, Refusal, SOFT_HYPHEN, Target};
 
-fn deflate(data: &[u8]) -> Vec<u8> {
+pub(super) fn deflate(data: &[u8]) -> Vec<u8> {
     let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     e.write_all(data).unwrap();
     e.finish().unwrap()
 }
 
-fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
+pub(super) fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
     let head = format!("<< {dict} /Length {} >>\nstream\n", data.len());
     [head.as_bytes(), data, b"\nendstream"].concat()
 }
 
 /// Objects 1… of a document whose pages show `contents` in Helvetica (F1).
-fn document(contents: &[&str]) -> Vec<Vec<u8>> {
+pub(super) fn document(contents: &[&str]) -> Vec<Vec<u8>> {
     let kids: Vec<String> = (0..contents.len())
         .map(|i| format!("{} 0 R", 4 + 2 * i))
         .collect();
@@ -60,7 +60,7 @@ fn append(out: &mut Vec<u8>, first: usize, objects: &[Vec<u8>]) -> Vec<usize> {
 }
 
 /// A file with a cross-reference table.
-fn classic(objects: &[Vec<u8>], trailer: &str) -> Vec<u8> {
+pub(super) fn classic(objects: &[Vec<u8>], trailer: &str) -> Vec<u8> {
     let mut out = b"%PDF-1.4\n".to_vec();
     let offsets = append(&mut out, 1, objects);
     let xref = out.len();
@@ -80,7 +80,7 @@ fn classic(objects: &[Vec<u8>], trailer: &str) -> Vec<u8> {
 
 /// A file with a cross-reference stream (with an Up predictor) whose
 /// non-stream objects are in an object stream.
-fn compressed(objects: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn compressed(objects: &[Vec<u8>]) -> Vec<u8> {
     let mut out = b"%PDF-1.5\n".to_vec();
     let n = objects.len();
     let (packed, table) = (n + 1, n + 2);
@@ -238,7 +238,7 @@ fn foreign_files_have_no_text() {
 
 /// The same document by other programs, with revisions 2 (RC4, 40 bits), 3
 /// (RC4, 128 bits), 4 (AES-128, in object streams), 5 and 6 (AES-256).
-const ENCRYPTED: [&[u8]; 5] = [
+pub(super) const ENCRYPTED: [&[u8]; 5] = [
     include_bytes!("fixtures/r2.pdf"),
     include_bytes!("fixtures/r3.pdf"),
     include_bytes!("fixtures/r4.pdf"),

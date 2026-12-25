@@ -214,6 +214,7 @@ impl Demuxer for WavDemuxer {
             keyframe: true,
             data,
             codec: Some(self.codec.clone()),
+            crypt: None,
             span: Some(Span {
                 frames: frames as u32,
                 skip: 0,
@@ -223,7 +224,8 @@ impl Demuxer for WavDemuxer {
     }
 
     fn offset(&self) -> u64 {
-        self.data + self.next * self.frame_bytes
+        self.data
+            .saturating_add(self.next.saturating_mul(self.frame_bytes))
     }
 
     fn end_time(&self) -> f64 {

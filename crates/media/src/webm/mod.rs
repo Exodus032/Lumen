@@ -13,6 +13,8 @@
 pub mod ebml;
 pub mod segment;
 
+use std::sync::Arc;
+
 use ebml::children;
 use lumen_common::Error;
 use lumen_common::Result;
@@ -20,7 +22,9 @@ use lumen_common::Result;
 use crate::audio::vorbis::Timing;
 use crate::audio::wav::PcmFormat;
 use crate::convert::Turn;
+use crate::crypt::{Crypt, Scheme, Subsample};
 use crate::mp4::fragment::MAX_SAMPLES;
+use crate::mp4::moov::MAX_TRACKS;
 use crate::mp4::{Codec, Colour, Kind};
 
 pub use segment::SegmentParser;
@@ -44,6 +48,12 @@ pub const ID_CODEC_ID: u32 = 0x86;
 pub const ID_CODEC_PRIVATE: u32 = 0x63A2;
 pub const ID_DEFAULT_DURATION: u32 = 0x23E383;
 pub const ID_CODEC_DELAY: u32 = 0x56AA;
+pub const ID_CONTENT_ENCODINGS: u32 = 0x6D80;
+pub const ID_CONTENT_ENCODING: u32 = 0x6240;
+pub const ID_CONTENT_ENCODING_TYPE: u32 = 0x5033;
+pub const ID_CONTENT_ENCRYPTION: u32 = 0x5035;
+pub const ID_CONTENT_ENC_ALGO: u32 = 0x47E1;
+pub const ID_CONTENT_ENC_KEY_ID: u32 = 0x47E2;
 pub const ID_VIDEO: u32 = 0xE0;
 pub const ID_PIXEL_WIDTH: u32 = 0xB0;
 pub const ID_PIXEL_HEIGHT: u32 = 0xBA;
@@ -114,6 +124,8 @@ pub struct Track {
     pub bits: u16,
     /// Packet lengths of a Vorbis track (from its headers).
     pub vorbis: Option<Timing>,
+    /// The key of an encrypted track.
+    pub key_id: Option<Arc<[u8]>>,
 }
 
 impl Track {
@@ -193,9 +205,12 @@ impl Track {
         self.turn.size((width, height))
     }
 
-    fn frame_duration(&self, data: &[u8]) -> f64 {
+    fn frame_duration(&self, data: &[u8], encrypted: bool) -> f64 {
         if self.default_duration_ns > 0 {
             self.default_duration_ns as f64 / 1e9
+        } else if encrypted && matches!(self.codec_id.as_str(), "A_OPUS" | "A_VORBIS") {
+            // (Their packets say it themselves.)
+            0.0
         } else if self.codec_id == "A_OPUS" {
             opus_packet_seconds(data)
         } else if let Some(timing) = &self.vorbis {
@@ -260,6 +275,7 @@ pub struct BlockFrame {
     pub duration: f64,
     pub keyframe: bool,
     pub data: Vec<u8>,
+    pub crypt: Option<Arc<Crypt>>,
 }
 
 /// What a prefix of a WebM file revealed.
@@ -406,6 +422,8 @@ fn parse_tracks(payload: &[u8]) -> Vec<Track> {
     children(payload)
         .filter(|child| child.id == ID_TRACK_ENTRY)
         .filter_map(|child| parse_track_entry(child.payload))
+        // Every block looks its track up.
+        .take(MAX_TRACKS)
         .collect()
 }
 
@@ -425,6 +443,7 @@ fn parse_track_entry(payload: &[u8]) -> Option<Track> {
     let mut sample_rate = 0u32;
     let mut channels = 0u16;
     let mut bits = 0u16;
+    let mut key_id = None;
     for child in children(payload) {
         match child.id {
             ID_TRACK_NUMBER => number = ebml::uint(child.payload),
@@ -439,6 +458,7 @@ fn parse_track_entry(payload: &[u8]) -> Option<Track> {
             ID_CODEC_PRIVATE => codec_private = Some(child.payload.to_vec()),
             ID_DEFAULT_DURATION => default_duration_ns = ebml::uint(child.payload),
             ID_CODEC_DELAY => codec_delay_ns = ebml::uint(child.payload),
+            ID_CONTENT_ENCODINGS => key_id = parse_encryption(child.payload),
             ID_VIDEO => {
                 for video in children(child.payload) {
                     match video.id {
@@ -500,6 +520,7 @@ fn parse_track_entry(payload: &[u8]) -> Option<Track> {
         sample_rate,
         channels,
         bits,
+        key_id,
     })
 }
 
@@ -549,6 +570,66 @@ fn parse_projection(payload: &[u8]) -> Turn {
     Turn::from_degrees(if behind { -roll } else { roll }, behind)
 }
 
+/// The key id of a track's AES encryption (`ContentEncodings`).
+fn parse_encryption(payload: &[u8]) -> Option<Arc<[u8]>> {
+    let mut encodings = children(payload).filter(|c| c.id == ID_CONTENT_ENCODING);
+    encodings.find_map(|encoding| {
+        let child = |id| children(encoding.payload).find(|c| c.id == id);
+        // (Type 0 is compression, algorithm 5 AES.)
+        let encrypted = child(ID_CONTENT_ENCODING_TYPE).is_some_and(|c| ebml::uint(c.payload) == 1);
+        let encryption = child(ID_CONTENT_ENCRYPTION).filter(|_| encrypted)?;
+        let field = |id| children(encryption.payload).find(|c| c.id == id);
+        let aes = field(ID_CONTENT_ENC_ALGO).is_some_and(|c| ebml::uint(c.payload) == 5);
+        field(ID_CONTENT_ENC_KEY_ID)
+            .filter(|_| aes)
+            .map(|c| c.payload.into())
+    })
+}
+
+/// A frame of an encrypted track: how it is encrypted (`None`: it is clear)
+/// and where its data begins. (WebM encryption: a signal byte, an eight-byte
+/// counter, and where clear and encrypted parts take turns.)
+fn frame_encryption(key_id: &Arc<[u8]>, data: &[u8]) -> Option<(Option<Crypt>, usize)> {
+    let (&signal, rest) = data.split_first()?;
+    if signal & 1 == 0 {
+        return Some((None, 1));
+    }
+    let (counter, rest) = rest.split_first_chunk::<8>()?;
+    let mut iv = [0; 16];
+    iv[..8].copy_from_slice(counter);
+    let mut subsamples = Vec::new();
+    let mut start = 9;
+    if signal & 2 != 0 {
+        let (&count, rest) = rest.split_first()?;
+        let offsets = rest.get(..usize::from(count) * 4)?;
+        start += 1 + offsets.len();
+        let len = u32::try_from(data.len() - start).ok()?;
+        let (offsets, _) = offsets.as_chunks::<4>();
+        let mut offsets = offsets.iter().map(|&o| u32::from_be_bytes(o)).chain([len]);
+        let mut at = 0;
+        while at < len || subsamples.is_empty() {
+            let clear = offsets.next().unwrap_or(len);
+            let end = offsets.next().unwrap_or(len);
+            subsamples.push(Subsample {
+                clear: clear.checked_sub(at)?,
+                protected: end.checked_sub(clear)?,
+            });
+            at = end;
+        }
+        if at != len {
+            return None;
+        }
+    }
+    let crypt = Crypt {
+        scheme: Scheme::Cenc,
+        key_id: key_id.clone(),
+        iv,
+        pattern: (0, 0),
+        subsamples,
+    };
+    Some((Some(crypt), start))
+}
+
 fn parse_seek_head(payload: &[u8], out: &mut Vec<Seek>) {
     for child in children(payload) {
         if child.id != ID_SEEK {
@@ -590,7 +671,7 @@ pub fn parse_cues(payload: &[u8], header: &Header, segment_start: u64, out: &mut
                         match position.id {
                             ID_CUE_TRACK => track = ebml::uint(position.payload),
                             ID_CUE_CLUSTER_POSITION => {
-                                cluster = Some(segment_start + ebml::uint(position.payload))
+                                cluster = segment_start.checked_add(ebml::uint(position.payload))
                             }
                             ID_CUE_RELATIVE_POSITION => relative = ebml::uint(position.payload),
                             _ => {}
@@ -781,6 +862,11 @@ fn parse_block(
             let mut sizes = Vec::with_capacity(count);
             let mut previous = first as i64;
             sizes.push(first as usize);
+            // No frame is longer than the block, so the sum stays small.
+            let fits = 0..=payload.len() as i64;
+            if !fits.contains(&previous) {
+                return;
+            }
             for _ in 1..count.saturating_sub(1) {
                 let Some((raw, len)) = ebml::read_vint(payload, pos) else {
                     return;
@@ -788,7 +874,7 @@ fn parse_block(
                 pos += len;
                 let bias = (1i64 << (7 * len - 1)) - 1;
                 previous += raw as i64 - bias;
-                if previous < 0 {
+                if !fits.contains(&previous) {
                     return;
                 }
                 sizes.push(previous as usize);
@@ -804,18 +890,26 @@ fn parse_block(
     let Some(track) = header.track(track_number) else {
         return;
     };
-    let base = (cluster_time + relative as i64) as f64 * header.scale();
+    let base = cluster_time.saturating_add(relative.into()) as f64 * header.scale();
     let mut time = base;
     for size in sizes {
         if payload.len() < pos + size || out.len() >= MAX_SAMPLES {
             return;
         }
-        let data = &payload[pos..pos + size];
+        let mut data = &payload[pos..pos + size];
         pos += size;
+        let mut crypt = None;
+        if let Some(key_id) = &track.key_id {
+            let Some((how, start)) = frame_encryption(key_id, data) else {
+                return;
+            };
+            crypt = how.map(Arc::new);
+            data = &data[start..];
+        }
         let duration = if let Some(duration) = block_duration {
             duration
         } else {
-            track.frame_duration(data)
+            track.frame_duration(data, crypt.is_some())
         };
         out.push(BlockFrame {
             track: track_number,
@@ -823,6 +917,7 @@ fn parse_block(
             duration,
             keyframe,
             data: data.to_vec(),
+            crypt,
         });
         // Laced frames share a block timestamp; each advances by its duration.
         time += duration;
@@ -892,6 +987,7 @@ mod tests {
                 channels: 2,
                 bits: 0,
                 vorbis: None,
+                key_id: None,
             }],
         }
     }

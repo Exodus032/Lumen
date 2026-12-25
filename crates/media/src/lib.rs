@@ -19,6 +19,7 @@
 //! - [`source_track`]: coded frames of a `SourceBuffer`
 //! - [`convert`]: NV12 and P010 → RGBA (matrix, crop, turning, shrinking)
 //! - [`colour`]: other primaries, transfer curves and high dynamic range → sRGB
+//! - [`crypt`]: Common Encryption and WebM encryption
 //! - [`surface`]: the shared, double-buffered video surface
 //! - `capture`: cameras and microphones, real and fake
 //! - `live`: playback of live tracks (`srcObject`)
@@ -29,6 +30,7 @@
 //! - `webcodecs`: codec sessions for script
 //! - [`webaudio`]: Web Audio render graph, AudioParam automation, offline
 //!   rendering, `decodeAudioData` and the process-wide audio thread
+//! - [`remote`]: the decoders in processes without rights
 //! - `pdf`: the built-in PDF viewer's renderer (Windows.Data.Pdf worker)
 //! - [`sys`]: Media Foundation / WASAPI / Windows.Data.Pdf wrappers
 //!   (Windows only)
@@ -40,6 +42,7 @@ pub mod av1;
 pub mod capture;
 pub mod colour;
 pub mod convert;
+pub mod crypt;
 pub mod decode;
 #[cfg(windows)]
 pub mod encode;
@@ -55,6 +58,8 @@ mod pdf;
 pub mod player;
 #[cfg(windows)]
 pub mod recorder;
+#[cfg(windows)]
+pub mod remote;
 pub mod segment;
 pub mod source;
 pub mod source_track;

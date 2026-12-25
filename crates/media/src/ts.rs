@@ -521,6 +521,7 @@ impl Audio {
                 dur,
                 keyframe: true,
                 data: frame[header.skip..].to_vec(),
+                crypt: None,
             });
         }
         self.data.drain(..at);
@@ -540,6 +541,8 @@ fn track(id: u32, kind: Kind, codec: Codec, (width, height): (u32, u32)) -> Frag
         height,
         turn: Turn::default(),
         trex: Default::default(),
+        crypt: None,
+        encrypted: false,
         edit_start: 0,
     }
 }
@@ -552,6 +555,7 @@ fn sample(picture: Picture, step: i64) -> ParsedSample {
         dur: step as f64 / CLOCK,
         keyframe: picture.key,
         data: picture.data,
+        crypt: None,
     }
 }
 
