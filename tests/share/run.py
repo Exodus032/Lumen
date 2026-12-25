@@ -274,7 +274,10 @@ def main():
             time.sleep(0.7)
 
     try:
-        scenario(lumen, shot)
+        if a.measure:
+            measure(lumen, a.measure)
+        else:
+            scenario(lumen, shot)
     finally:
         lumen.close()
 
