@@ -128,6 +128,38 @@ fn named(text: &str) -> Option<Option<AddressField>> {
         .map(|&(_, f)| f)
 }
 
+/// Whether `el` asks for a payment card: nothing typed there is remembered,
+/// also not what does not look like a card number (security code, expiry).
+pub(crate) fn is_payment(doc: &Document, el: NodeId) -> bool {
+    const CARD: [&str; 12] = [
+        "cardholder",
+        "cardname",
+        "cardnumber",
+        "cardno",
+        "cardexp",
+        "creditcard",
+        "nameoncard",
+        "ccnumber",
+        "ccexp",
+        "cvc",
+        "cvv",
+        "securitycode",
+    ];
+    if autocomplete_tokens(doc, el)
+        .iter()
+        .any(|t| t.starts_with("cc-"))
+    {
+        return true;
+    }
+    doc.element(el).is_some_and(|e| {
+        ["name", "id"]
+            .into_iter()
+            .filter_map(|a| e.attr(a))
+            .map(words)
+            .any(|w| CARD.iter().any(|c| w.contains(c)))
+    })
+}
+
 /// Whether the user can edit `el` and it may hold an address value.
 fn eligible(doc: &Document, el: NodeId) -> bool {
     let kind = matches!(

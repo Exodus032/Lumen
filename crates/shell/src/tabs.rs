@@ -413,7 +413,8 @@ impl Tab {
         self.audible
     }
 
-    /// Title for the tab strip / window: page title, else URL, else "New Tab".
+    /// Title for the tab strip / window: page title, else "New Tab", else
+    /// the URL without its scheme.
     pub fn display_title(&self) -> &str {
         if self.url().scheme() == "view-source" {
             // Like Chrome: a source view is titled by its URL.
@@ -423,7 +424,15 @@ impl Tab {
         } else if self.url().as_str() == NEW_TAB_URL {
             "New Tab"
         } else {
-            self.url().as_str()
+            // (The tab has no room for what all addresses have.)
+            let url = self.url().as_str();
+            let rest = url.strip_prefix("https://").or(url.strip_prefix("http://"));
+            rest.map_or(url, |r| {
+                let r = r.strip_prefix("www.").unwrap_or(r);
+                r.strip_suffix('/')
+                    .filter(|h| !h.contains('/'))
+                    .unwrap_or(r)
+            })
         }
     }
 
@@ -764,6 +773,55 @@ impl TabManager {
         tab.sandbox = closed.sandbox;
         self.insert_tab(tab, OpenMode::Foreground, Some(closed.index), now);
         true
+    }
+
+    /// Whether Ctrl+Shift+T has a tab to open.
+    pub fn can_reopen(&self) -> bool {
+        !self.closed.is_empty()
+    }
+
+    /// A second tab right of tab `idx` with its page, back/forward list and a
+    /// copy of its `sessionStorage`, in the foreground.
+    pub fn duplicate(&mut self, idx: usize, now: Instant) {
+        let Some(t) = self.tabs.get_mut(idx) else {
+            return;
+        };
+        let scroll = t.scroll;
+        t.session.current_mut().scroll = scroll;
+        let (session, sandbox) = (t.session.clone(), t.sandbox);
+        let session_storage = t.session_storage.copy();
+        let id = self.alloc_id();
+        let mut tab = Tab::new(id, session.current().url.clone(), now);
+        tab.session = session;
+        tab.session_storage = session_storage;
+        tab.sandbox = sandbox;
+        self.insert_tab(tab, OpenMode::Foreground, Some(idx + 1), now);
+    }
+
+    /// Whether the active tab's page (`initiator`) may open `url` at all.
+    pub fn may_open(&self, initiator: &Initiator, url: &Url) -> bool {
+        self.active()
+            .is_some_and(|t| !refused(t.id, initiator, url))
+    }
+
+    /// The first tab of a window opened for a link.
+    pub fn open_link_window(
+        &mut self,
+        url: Url,
+        initiator: Initiator,
+        sandbox: Sandbox,
+        now: Instant,
+    ) {
+        self.open_tab_with(
+            url,
+            OpenMode::Foreground,
+            None,
+            now,
+            None,
+            initiator,
+            sandbox,
+            None,
+        );
     }
 
     /// Open a link of the active tab's page, or of a frame in it, in a new
@@ -1573,6 +1631,13 @@ impl TabManager {
     pub fn reload(&mut self) {
         if self.active < self.tabs.len() {
             self.reload_tab(self.active, LoadKind::Reload);
+        }
+    }
+
+    /// Reload tab `idx` like [`TabManager::reload`].
+    pub fn reload_at(&mut self, idx: usize) {
+        if idx < self.tabs.len() {
+            self.reload_tab(idx, LoadKind::Reload);
         }
     }
 
@@ -3405,7 +3470,7 @@ mod tests {
             2,
             "active tab keeps its identity when a tab is inserted before it"
         );
-        assert_eq!(h.mgr.tabs()[1].display_title(), "https://c.test/");
+        assert_eq!(h.mgr.tabs()[1].display_title(), "c.test");
         assert!(
             h.mgr.tabs()[1].is_live(),
             "a free live slot: background tab loads"
