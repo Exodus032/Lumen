@@ -130,7 +130,7 @@ document.body.appendChild(f);
 let sync;
 try { sync = !!f.contentWindow.document; } catch (e) { sync = e.name; }
 const d = f.contentWindow.document;
-d.open()._l = function () { parent.ran = this.location.href; };
+d.open()._l = function () { parent.ran = this.location.href === parent.location.href; };
 d.write('<body onload="document._l();">');
 d.close();
 const t = setInterval(() => {
@@ -346,7 +346,7 @@ fn inserted_scripts_and_frames_run_in_tree_order() {
 fn javascript_src_frames_stay_same_origin_blank() {
     assert_eq!(
         run_page(JAVASCRIPT_SRC).as_deref(),
-        Some("done true about:blank true")
+        Some("done true true true")
     );
 }
 

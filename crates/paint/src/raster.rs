@@ -4239,7 +4239,14 @@ fn adjust_radii(radii: &Radii, d: f32) -> Radii {
 /// Apply CSS filter functions in order to a premultiplied RGBA buffer
 /// (`w`×`h`) whose corner is `at` of the page; lengths are CSS px, scaled
 /// to device px by `scale`.
-fn apply_filters(buf: &mut [u8], w: usize, h: usize, ops: &[FilterOp], scale: f32, at: (f32, f32)) {
+pub(crate) fn apply_filters(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    ops: &[FilterOp],
+    scale: f32,
+    at: (f32, f32),
+) {
     for op in ops {
         match *op {
             FilterOp::Svg(ref f) => crate::svg_filter::apply(buf, (w, h), f, at, scale),
@@ -4653,7 +4660,7 @@ fn blur_rgba(buf: &mut [u8], w: usize, h: usize, sigma: f32) {
     }
 }
 
-fn blur_coverage(data: &mut [u8], w: usize, h: usize, sigma: f32) {
+pub(crate) fn blur_coverage(data: &mut [u8], w: usize, h: usize, sigma: f32) {
     if w == 0 || h == 0 {
         return;
     }

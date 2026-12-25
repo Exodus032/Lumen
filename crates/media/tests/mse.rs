@@ -388,3 +388,35 @@ fn mse_webm_with_av1_plays_and_seeks() {
         assert!(shown, "from {from:?}");
     }
 }
+
+/// VP9 in MP4 fragments, put one behind the other.
+#[test]
+fn vp9_in_mp4_plays_in_sequence() {
+    if !lumen_media::decode::vp9_available() {
+        return;
+    }
+    let mut player = Player::open_media_source(true, None);
+    player.set_volume(0.0, true);
+    let sb = player
+        .add_source_buffer("video/mp4; codecs=\"vp09.00.10.08\"")
+        .expect("VP9 SourceBuffer");
+    let bytes = fixture("vp9-frag.mp4");
+    player.append(sb, &bytes).expect("append");
+    player.set_sequence(sb, true);
+    let second = player.append(sb, &bytes).expect("append");
+    assert_eq!((second.timestamp_offset, second.duration), (1.0, None));
+    assert_eq!(player.buffered(sb), [(0.0, 2.0)]);
+    player.set_duration(2.0);
+    player.end_of_stream();
+    player.play();
+    let start = std::time::Instant::now();
+    while !player.take_events().contains(&PlayerEvent::Ended) {
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            player.state()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(player.state().frames_decoded, 20);
+}

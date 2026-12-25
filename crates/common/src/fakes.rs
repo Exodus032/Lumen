@@ -309,7 +309,16 @@ impl crate::canvas::CanvasService for NoCanvas {
     ) {
     }
 
-    fn png(&self, _handle: u32) -> Option<Vec<u8>> {
+    fn region(&self, _: u32, _: i32, _: i32, _: u32, _: u32) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn encode(
+        &self,
+        _handle: u32,
+        _format: crate::canvas::PictureFormat,
+        _quality: Option<f32>,
+    ) -> Option<Vec<u8>> {
         None
     }
 
@@ -329,11 +338,10 @@ impl crate::canvas::CanvasService for NoCanvas {
         &self,
         _font: &str,
         _text: &str,
-        _direction: u8,
-        _align: u8,
+        _place: crate::canvas::TextPlace,
         _text_system: &dyn TextSystem,
-    ) -> [f32; 8] {
-        [0.0; 8]
+    ) -> [f32; 12] {
+        [0.0; 12]
     }
 
     fn hit_test(&self, _path: &[u8], _spec: &crate::canvas::HitTest) -> bool {

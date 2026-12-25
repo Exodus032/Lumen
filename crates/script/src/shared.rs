@@ -677,6 +677,10 @@ pub(crate) struct Shared {
     pub observers_active: Cell<bool>,
     pub visible: Cell<bool>,
     pub ready_state: Cell<ReadyState>,
+    /// The names child frames had when script last asked for the list.
+    pub frame_names: RefCell<HashSet<String>>,
+    /// The last answer of `windowNamed`, for that version of the tree.
+    pub last_named: RefCell<Option<(u64, String, Vec<u32>)>>,
     /// `performance.now()` at the start and end of `DOMContentLoaded` and
     /// window `load` dispatch (0 = not yet): `performance.timing`.
     pub nav_timing: Cell<[f64; 6]>,
@@ -775,6 +779,11 @@ pub(crate) struct Shared {
     pub frames: RefCell<HashMap<NodeId, Persistent<Object<'static>>>>,
     /// Same-runtime child realms' document ids → their `<iframe>` element.
     pub frame_docs: RefCell<HashMap<u32, NodeId>>,
+    /// The child realms that still show the empty document their frame began
+    /// with: the next document of this origin keeps their window.
+    pub initial_frames: RefCell<HashSet<NodeId>>,
+    /// The document is no longer shown.
+    pub gone: Cell<bool>,
     /// The parent realm's document id (same-runtime frames).
     pub parent_doc: Cell<Option<u32>>,
     /// This realm's parent window (a frame's `window.parent`).
@@ -808,6 +817,8 @@ pub(crate) struct Shared {
     /// This document's service worker client endpoint (created lazily when
     /// the page touches `navigator.serviceWorker`).
     pub sw_client: RefCell<Option<Arc<crate::sw::SwClient>>>,
+    /// Whether the document needs one was asked.
+    pub sw_checked: Cell<bool>,
     hub_realm: Cell<Option<u64>>,
     /// Events of this document's workers, ports and channels, in the order
     /// they were sent.
@@ -828,6 +839,13 @@ pub(crate) fn coarse_ms(t: Duration) -> f64 {
 }
 
 impl Shared {
+    /// Whether `name` may be a named property of the window. Most names asked
+    /// for are of no element or frame, and that must cost nothing.
+    pub fn may_name(&self, name: &str) -> bool {
+        let frames = self.frame_names.borrow();
+        self.with_doc(|d| d.may_have_name(name)) || (!frames.is_empty() && frames.contains(name))
+    }
+
     /// The document's `load` event has not finished yet.
     pub fn loading(&self) -> bool {
         let t = self.nav_timing.get();
@@ -941,6 +959,8 @@ impl Shared {
             observers_active: Cell::new(false),
             visible: Cell::new(visible),
             ready_state: Cell::new(ReadyState::Loading),
+            frame_names: RefCell::default(),
+            last_named: RefCell::default(),
             nav_timing: Cell::new([0.0; 6]),
             vitals: RefCell::default(),
             vitals_wanted: Cell::new(0),
@@ -979,6 +999,7 @@ impl Shared {
             shared_workers,
             sw,
             sw_client: RefCell::new(None),
+            sw_checked: Cell::new(false),
             hub_realm: Cell::new(None),
             events_tx,
             events,
@@ -996,6 +1017,8 @@ impl Shared {
             timelines: Cell::new(false),
             frames: RefCell::new(HashMap::new()),
             frame_docs: RefCell::new(HashMap::new()),
+            initial_frames: RefCell::default(),
+            gone: Cell::new(false),
             parent_doc: Cell::new(None),
             parent_window: RefCell::new(None),
             frame_element: RefCell::new(None),
@@ -1228,11 +1251,18 @@ impl Shared {
         if let Some(client) = self.sw_client.borrow().as_ref() {
             return client.id;
         }
+        let (tab, view) = {
+            let host = self.host.borrow();
+            (host.tab(), host.viewport())
+        };
         let client = self.sw.new_client(
             self.doc_url(),
             self.origin_key().as_str().to_owned(),
+            tab,
+            self.is_frame.get(),
             self.waker.borrow().clone(),
         );
+        client.set_view(view.visible, view.focused);
         let id = client.id;
         *self.sw_client.borrow_mut() = Some(client);
         id

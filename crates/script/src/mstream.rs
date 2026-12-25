@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use lumen_common::capture_use;
 use lumen_common::dom::NodeId;
-use lumen_common::media::{MediaRecorder, RecorderEvent, RecorderOptions};
+use lumen_common::media::{AudioSink, MediaRecorder, RecorderEvent, RecorderOptions};
 use lumen_common::permissions::{
     CameraFormat, CaptureRequest, MediaDevice, MediaKind, PermissionName, PermissionState,
 };
@@ -286,6 +286,17 @@ pub(crate) fn answer_to_js<'js>(
     }
 }
 
+/// Where `setSinkId()` lets sound go: `device` is an id script sees.
+pub(crate) fn audio_sink(sh: &Shared, device: Option<String>) -> Option<AudioSink> {
+    match device.as_deref() {
+        None => Some(AudioSink::None),
+        Some("" | "default") => Some(AudioSink::Default),
+        Some(id) => sh
+            .known_device(MediaKind::AudioOutput, id)
+            .map(AudioSink::Device),
+    }
+}
+
 /// A recorder's event for `I.recorderEvent(id, kind, value)`.
 pub(crate) fn recorder_event<'js>(
     ctx: &Ctx<'js>,
@@ -435,6 +446,31 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     def!("stopTrack", |sh, id: u32| -> () {
         if let Some(track) = track(&sh, id) {
             track.stop();
+        }
+    });
+    // `[delivered, discarded, total, latency, average, least, most]`.
+    def!("trackStats", |sh, id: u32| -> Vec<f64> {
+        let s = track(&sh, id).map(|t| t.stats()).unwrap_or_default();
+        vec![
+            s.delivered as f64,
+            s.discarded as f64,
+            s.total as f64,
+            s.latency,
+            s.average,
+            s.least,
+            s.most,
+        ]
+    });
+    def!("resetLatency", |sh, id: u32| -> () {
+        if let Some(track) = track(&sh, id) {
+            track.reset_latency();
+        }
+    });
+    // `jitterBufferTarget` of the receiver whose track it is.
+    def!("holdTrack", |sh, id: u32, ms: f64| -> () {
+        if let Some(track) = track(&sh, id) {
+            let hold = Duration::from_secs_f64(ms.clamp(0.0, 4000.0) / 1000.0);
+            track.source().set_hold(hold);
         }
     });
     def!("cloneTrack", |sh, id: u32| -> u32 {

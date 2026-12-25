@@ -19,7 +19,7 @@ use rquickjs::function::{Constructor, IntoArgs, Rest, This};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{
-    Array, Coerced, Context, Ctx, FromJs, Function, Module, Object, Persistent, Runtime, Value,
+    Array, Context, Ctx, FromJs, Function, Module, Object, Persistent, Runtime, Value,
 };
 
 use crate::ScriptLimits;
@@ -100,11 +100,12 @@ impl ChildRealms for ChildFactory {
     ) -> Option<Box<dyn ScriptContext>> {
         let parent = self.0.upgrade()?;
         let p = &parent.shared;
+        let window = self.window(element);
         let child = JsContext::build(
             host,
             services.clone(),
             p.limits,
-            Some(&parent),
+            Some((&parent, window)),
             p.hub.clone(),
             p.shared_workers.clone(),
             p.sw.clone(),
@@ -116,7 +117,11 @@ impl ChildRealms for ChildFactory {
         p.frames
             .borrow_mut()
             .insert(element, globals(c, &child.context));
-        p.frame_docs.borrow_mut().insert(c.doc_id, element);
+        {
+            let mut docs = p.frame_docs.borrow_mut();
+            docs.retain(|_, e| *e != element);
+            docs.insert(c.doc_id, element);
+        }
         *c.parent_window.borrow_mut() = Some(globals(p, &parent.context));
         c.parent_doc.set(Some(p.doc_id));
         *c.parent_origin.borrow_mut() = Some(origin.to_owned());
@@ -126,27 +131,89 @@ impl ChildRealms for ChildFactory {
             let Ok(i) = parent.internals.clone().restore(&ctx) else {
                 return;
             };
-            *c.frame_element.borrow_mut() = Some((element, Persistent::save(&ctx, i.clone())));
-            // Stand-in documents the parent's script used before (the `wc`
-            // chunk replays their script events and expandos).
-            let Ok(Some(f)) = i.get::<_, Option<Function>>("frameRealmStarted") else {
-                return;
-            };
-            if let Err(rquickjs::Error::Exception) = f.call::<_, ()>((element.index() as u32,))
-                && let Ok(report) = i.get::<_, Function>("report")
-            {
-                let _ = report.call::<_, ()>((ctx.catch(),));
-            }
+            *c.frame_element.borrow_mut() = Some((element, Persistent::save(&ctx, i)));
         });
         Some(Box::new(child))
     }
 
     fn remove(&self, element: NodeId) {
         if let Some(parent) = self.0.upgrade() {
-            let p = &parent.shared;
-            p.frames.borrow_mut().remove(&element);
-            p.frame_docs.borrow_mut().retain(|_, e| *e != element);
+            forget_frame(&parent.shared, element);
         }
+    }
+
+    fn leave(&self, element: NodeId) {
+        let Some(parent) = self.0.upgrade() else {
+            return;
+        };
+        let Some(window) = forget_frame(&parent.shared, element) else {
+            return;
+        };
+        self.ask(&parent, "frameLeft", |ctx, f| {
+            f.call::<_, ()>((element.index() as u32, window.restore(ctx)?))
+        });
+    }
+
+    fn initial(&self, element: NodeId) {
+        if let Some(parent) = self.0.upgrade() {
+            parent.shared.initial_frames.borrow_mut().insert(element);
+        }
+    }
+}
+
+/// The realm of the frame `element` of `parent` is not there any more; its
+/// window.
+fn forget_frame(parent: &Shared, element: NodeId) -> Option<Persistent<Object<'static>>> {
+    parent.initial_frames.borrow_mut().remove(&element);
+    parent.frame_docs.borrow_mut().retain(|_, e| *e != element);
+    parent.frames.borrow_mut().remove(&element)
+}
+
+/// What the global object of a frame's new realm takes the place of.
+struct FrameWindow {
+    window: Persistent<Object<'static>>,
+    /// Its properties and listeners stay ([`Shared::initial_frames`]).
+    keeps: bool,
+}
+
+impl ChildFactory {
+    /// The window script knows the frame `element` by, if it asked.
+    fn window(&self, element: NodeId) -> Option<FrameWindow> {
+        let parent = self.0.upgrade()?;
+        let p = &parent.shared;
+        let keeps = p.initial_frames.borrow_mut().remove(&element);
+        let own = p.frames.borrow().get(&element).cloned();
+        let window = own.or_else(|| {
+            self.ask(&parent, "frameTaken", |ctx, f| {
+                let window: Option<Object> = f.call((element.index() as u32,))?;
+                Ok(window.map(|w| Persistent::save(ctx, w)))
+            })?
+        })?;
+        Some(FrameWindow { window, keeps })
+    }
+
+    /// Call `name` of the parent's `wc` chunk, if script loaded that.
+    fn ask<R>(
+        &self,
+        parent: &Linker,
+        name: &str,
+        call: impl for<'js> FnOnce(&Ctx<'js>, Function<'js>) -> rquickjs::Result<R>,
+    ) -> Option<R> {
+        enter(&parent.shared, &parent.context, |ctx| {
+            let i = parent.internals.clone().restore(&ctx).ok()?;
+            let f = i.get::<_, Option<Function>>(name).ok()??;
+            match call(&ctx, f) {
+                Ok(answer) => Some(answer),
+                Err(rquickjs::Error::Exception) => {
+                    let thrown = ctx.catch();
+                    if let Ok(report) = i.get::<_, Function>("report") {
+                        let _ = report.call::<_, ()>((thrown,));
+                    }
+                    None
+                }
+                Err(_) => None,
+            }
+        })
     }
 }
 
@@ -181,19 +248,21 @@ impl JsContext {
 
     /// `parent`: a realm for a same-origin child frame of that realm, a new
     /// QuickJS context in its runtime, so objects (window, document
-    /// wrappers, functions) cross between parent and child directly.
+    /// wrappers, functions) cross between parent and child directly. Its
+    /// global object becomes the window the parent has for the frame.
     #[allow(clippy::too_many_arguments)]
     #[allow(unsafe_code)]
     fn build(
         host: Rc<RefCell<dyn ScriptHost>>,
         services: EngineServices,
         limits: ScriptLimits,
-        parent: Option<&Linker>,
+        parent: Option<(&Linker, Option<FrameWindow>)>,
         hub: Arc<crate::hub::Hub>,
         shared_workers: Arc<Mutex<crate::worker::SharedWorkers>>,
         sw: Arc<crate::sw::ServiceWorkers>,
         perms: Arc<crate::permissions::Perms>,
     ) -> JsContext {
+        let (parent, window) = parent.map_or((None, None), |(p, w)| (Some(p), w));
         let has_shared_runtime = parent.is_some();
         sw.set_services(&services);
         let runtime = match parent {
@@ -287,6 +356,12 @@ impl JsContext {
             .register_context(context.as_raw().as_ptr() as usize, Rc::downgrade(&shared));
         let internals = enter(&shared, &context, |ctx| {
             let built = (|| {
+                let mut last = None;
+                if let Some(FrameWindow { window, keeps }) = window {
+                    let (window, own) = (window.restore(&ctx)?, ctx.globals());
+                    crate::realm::swap(&ctx, window.as_value(), own.as_value());
+                    last = keeps.then_some(own);
+                }
                 let n = natives::install(&ctx, &shared)?;
                 n.set("primordials", natives::primordials(&ctx)?)?;
                 ctx.globals().set("__lumenNatives", n)?;
@@ -299,13 +374,17 @@ impl JsContext {
                     i.get::<_, Function>("loadChunk")?
                         .call::<_, ()>(("trusted",))?;
                 }
+                if let Some(last) = last {
+                    i.get::<_, Function>("loadChunk")?.call::<_, ()>(("wc",))?;
+                    i.get::<_, Function>("keepWindow")?.call::<_, ()>((last,))?;
+                }
                 Ok::<_, rquickjs::Error>(Persistent::save(&ctx, i))
             })();
             match built {
                 Ok(p) => Some(p),
                 Err(e) => {
                     let msg = match e {
-                        rquickjs::Error::Exception => describe(&ctx.catch()),
+                        rquickjs::Error::Exception => crate::muted::describe(&ctx.catch()),
                         other => other.to_string(),
                     };
                     shared.console(
@@ -416,7 +495,7 @@ impl JsContext {
                 let secs = self.entry_secs.get() as f64;
                 // Where it was interrupted: the looping script's frames.
                 let stack = crate::muted::text(&v, muted)
-                    .or_else(|| v.as_object()?.get::<_, String>("stack").ok())
+                    .or_else(|| Some(crate::muted::describe(&v) + &crate::muted::frames(&v)?))
                     .map(|st| {
                         let lines: Vec<&str> = st.lines().take(6).collect();
                         format!("\n{}", lines.join("\n"))
@@ -437,7 +516,7 @@ impl JsContext {
             let _ = ctx.catch();
             s.console(
                 ConsoleLevel::Error,
-                &format!("Uncaught {}", describe(&v)),
+                &format!("Uncaught {}", crate::muted::describe(&v)),
                 None,
             );
         }
@@ -498,8 +577,7 @@ impl JsContext {
 
     fn eval_classic_inner(&self, source: &str, file: String, strip: Option<u64>) {
         self.run_with(self.shared.limits.script_timeout, |ctx, i| {
-            // Elements parsed so far become `window` named properties.
-            self.call::<_, ()>(ctx, i, "syncNamedElements", ());
+            self.call::<_, ()>(ctx, i, "syncFrames", ());
             let result = if let Some(digest) = strip {
                 eval_stripped(ctx, source, &file, digest).map(drop)
             } else {
@@ -776,6 +854,23 @@ impl JsContext {
 
     /// Deliver service worker messages and `controllerchange`s queued for
     /// this document's client endpoint.
+    /// Service workers know the documents of their origin, and which the user
+    /// looks at.
+    fn meet_service_workers(&self) {
+        let s = &self.shared;
+        if let Some(client) = s.sw_client.borrow().as_ref() {
+            let view = s.host.borrow().viewport();
+            client.set_view(view.visible, view.focused);
+            return;
+        }
+        if !s.sw_checked.replace(true)
+            && s.origin().is_tuple()
+            && s.sw.serves(&s.origin().ascii_serialization())
+        {
+            s.sw_client_id();
+        }
+    }
+
     fn deliver_service_worker<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
         let s = &self.shared;
         let rows = match s.sw_client.borrow().as_ref() {
@@ -863,6 +958,7 @@ impl JsContext {
 
 impl Drop for JsContext {
     fn drop(&mut self) {
+        self.shared.gone.set(true);
         crate::mstream::close(&self.shared);
         self.shared.leave_hub();
         // Frame links hold `Persistent`s into other contexts of this
@@ -1088,16 +1184,6 @@ const EVENT_BUDGET: std::time::Duration = std::time::Duration::from_millis(5);
 const TURN_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Best-effort text of a thrown value.
-fn describe(v: &Value<'_>) -> String {
-    if let Some(text) = crate::muted::text(v, false) {
-        return text;
-    }
-    if let Some(e) = v.as_exception() {
-        return e.message().unwrap_or_else(|| "error".to_owned());
-    }
-    Coerced::<String>::from_js(v.ctx(), v.clone()).map_or_else(|_| "exception".to_owned(), |c| c.0)
-}
-
 fn mouse_button(b: MouseButton) -> u8 {
     match b {
         MouseButton::Left => 0,
@@ -1344,10 +1430,7 @@ impl ScriptContext for JsContext {
                 Err(e) => {
                     let msg = if matches!(e, rquickjs::Error::Exception) {
                         let v = ctx.catch();
-                        let m = v
-                            .as_object()
-                            .and_then(|o| o.get::<_, String>("message").ok())
-                            .unwrap_or_else(|| describe(&v));
+                        let m = crate::muted::message(&v);
                         self.report_value(ctx, i, v, false);
                         m
                     } else {
@@ -1500,6 +1583,7 @@ impl ScriptContext for JsContext {
     }
 
     fn dispatch_event(&mut self, target: EventTarget, event: &DomEvent) -> bool {
+        self.meet_service_workers();
         let s = self.shared.clone();
         let target_id: i64 = match target {
             EventTarget::Window => -1,
@@ -1527,16 +1611,15 @@ impl ScriptContext for JsContext {
                 s.mark_nav_timing(0);
                 s.ready_state
                     .set(s.ready_state.get().max(ReadyState::Interactive));
-                // The whole document is parsed: inline handlers may name
-                // elements after the last script.
-                self.run(|ctx, i| self.call::<_, ()>(ctx, i, "syncNamedElements", ()));
+                // The frames after the last script.
+                self.run(|ctx, i| self.call::<_, ()>(ctx, i, "syncFrames", ()));
             }
             (EventTarget::Window, "load") => {
                 s.mark_nav_timing(2);
                 s.ready_state.set(ReadyState::Complete);
                 // A page without scripts gets its context late (for a media
                 // element): `DOMContentLoaded` was before that.
-                self.run(|ctx, i| self.call::<_, ()>(ctx, i, "syncNamedElements", ()));
+                self.run(|ctx, i| self.call::<_, ()>(ctx, i, "syncFrames", ()));
             }
             _ => {}
         }
@@ -1586,6 +1669,7 @@ impl ScriptContext for JsContext {
     fn run_pending(&mut self, now: Instant) {
         crate::profile::reset();
         let started = Instant::now();
+        self.meet_service_workers();
         let s = self.shared.clone();
         s.clock.set(Some(now));
         s.last_pending.set(Some(now));
@@ -2004,7 +2088,7 @@ impl ScriptContext for JsContext {
         self.shared.ready_state.set(ReadyState::Complete);
         // No script ran while the page loaded: its inline handlers may name
         // elements all the same.
-        self.run(|ctx, i| self.call::<_, ()>(ctx, i, "syncNamedElements", ()));
+        self.run(|ctx, i| self.call::<_, ()>(ctx, i, "syncFrames", ()));
     }
 
     fn child_realms(&mut self) -> Option<Rc<dyn ChildRealms>> {
@@ -2024,21 +2108,6 @@ impl ScriptContext for JsContext {
 
     fn set_window_name(&mut self, name: &str) {
         *self.shared.window_name.borrow_mut() = name.to_owned();
-    }
-
-    fn blank_frame_markup(&mut self, element: NodeId) -> Option<String> {
-        self.run(|ctx, i| {
-            // Defined by the `wc` chunk, which also makes the stand-in
-            // documents: not loaded means script never saw one.
-            let f = i.get::<_, Option<Function>>("blankFrameMarkup").ok()??;
-            match f.call::<_, Option<String>>((element.index() as u32,)) {
-                Ok(markup) => markup,
-                Err(e) => {
-                    self.report_error(ctx, i, e);
-                    None
-                }
-            }
-        })?
     }
 
     fn set_opener(&mut self, origin: Option<&str>) {

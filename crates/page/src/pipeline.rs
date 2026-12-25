@@ -30,7 +30,7 @@ use lumen_common::{Error, Origin, Url};
 
 use crate::css::{self, SheetDecl};
 use crate::docs;
-use crate::engine::Engine;
+use crate::engine::{Content, Engine};
 use crate::forms;
 use crate::frames::FrameMessage;
 use crate::framing;
@@ -57,6 +57,15 @@ pub(crate) struct Navigation {
     kind: LoadKind,
     /// Where it came from, and how much of that its document learns.
     referrer: Option<(Url, ReferrerPolicy)>,
+}
+
+/// A document request of a frame that was answered, on its way to the engine
+/// that shows the document.
+pub(crate) struct Arrival {
+    nav: Navigation,
+    fetched: Fetched,
+    /// [`Engine::navigation_start`].
+    start: Instant,
 }
 
 /// The answer to a document request, when it was here, and how it came.
@@ -172,21 +181,6 @@ impl Engine {
                 LoadKind::Reload | LoadKind::ScriptReload => false,
             };
         if same_document {
-            return;
-        }
-        if self.context_factory.is_some()
-            && let Some(parent) = &self.frame_parent
-            && !shares_parent_realm(&url, &initiator, &parent.container.parent.origin)
-        {
-            // This engine runs in the parent's realm: the document loads in
-            // an engine of its own.
-            parent.send(FrameMessage::Leave {
-                url,
-                kind,
-                post,
-                initiator,
-                entry,
-            });
             return;
         }
         let redirect = self.loading.is_some() && initiator != Initiator::Browser && !self.touched();
@@ -481,8 +475,90 @@ impl Engine {
         self.load = Some(Load::Document(jobs, Box::new(nav)));
     }
 
+    /// The empty document a same-origin frame begins with, for script that
+    /// asks for its window before there is another one. Whether the frame has
+    /// a realm now. (A load in flight goes on.)
+    pub(crate) fn initial_document(&mut self) -> bool {
+        if let Some(creator) = self.frame_parent.as_ref().map(|p| p.creator.clone())
+            && matches!(self.content, Content::Blank)
+        {
+            let load = (self.load.take(), self.loading.take(), self.navigation_start);
+            let entry = self.next_entry.take();
+            let srcdoc = self.frame_srcdoc.replace(Arc::from(""));
+            let timings = std::mem::take(&mut self.resource_timings);
+            let notes = std::mem::take(&mut self.resource_notes);
+            self.initial = true;
+            let url = Url::parse("about:blank").expect("valid URL");
+            self.navigate(url, LoadKind::Normal, None, creator);
+            // (Nothing is fetched. A stage at a time while commands wait.)
+            while self.load.is_some() {
+                self.advance_load();
+            }
+            self.initial = false;
+            self.awaiting_images = false;
+            (self.load, self.loading, self.navigation_start) = load;
+            self.next_entry = entry;
+            self.frame_srcdoc = srcdoc;
+            self.resource_timings = timings;
+            self.resource_notes = notes;
+        }
+        self.ensure_context()
+    }
+
+    /// Go on with a document another engine of this frame asked for.
+    pub(crate) fn continue_load(&mut self, arrival: Arrival) {
+        self.loading = Some(arrival.nav.url.clone());
+        self.navigation_start = arrival.start;
+        self.document_arrived(arrival.nav, arrival.fetched);
+        self.advance_load();
+    }
+
+    /// Whether the document `response` becomes belongs on another thread: a
+    /// frame's documents of its parent's origin live in the parent's runtime,
+    /// all others outside. Known only now, after the last redirect and with
+    /// the response's own restrictions.
+    fn misplaced(&self, response: &lumen_common::Result<Response>, initiator: &Initiator) -> bool {
+        let Some(parent) = &self.frame_parent else {
+            return false;
+        };
+        let shares = parent.scripted
+            && match response {
+                Ok(r)
+                    if framing::check(&r.headers, &r.url, &self.frame_ancestors).is_ok()
+                        && !(r.status >= 400 && r.body.is_empty()) =>
+                {
+                    // The PDF viewer is nobody's document.
+                    let pdf = matches!(
+                        r.mime_type().as_deref(),
+                        Some("application/pdf" | "application/x-pdf")
+                    );
+                    if !pdf && crate::downloads::download_name(r, &r.url).is_some() {
+                        return false;
+                    }
+                    let own = self
+                        .document_csp(r, initiator)
+                        .map_or(Sandbox::NONE, |csp| csp.sandbox());
+                    !pdf && self.document_security(&r.url, initiator, None, own).origin
+                        == parent.container.parent.origin
+                }
+                _ => false,
+            };
+        shares != self.context_factory.is_some()
+    }
+
     /// The document's response is here: commit, parse, ask for its sheets.
-    pub(crate) fn document_arrived(&mut self, nav: Navigation, (response, end, timing): Fetched) {
+    pub(crate) fn document_arrived(&mut self, nav: Navigation, fetched: Fetched) {
+        if self.misplaced(&fetched.0, &nav.initiator)
+            && let Some(parent) = &self.frame_parent
+        {
+            parent.send(FrameMessage::Arrived(Box::new(Arrival {
+                nav,
+                fetched,
+                start: self.navigation_start,
+            })));
+            return;
+        }
+        let (response, end, timing) = fetched;
         let Navigation {
             url,
             initiator,
@@ -855,7 +931,7 @@ impl Engine {
         {
             script.borrow_mut().collect_load_garbage();
         }
-        if self.loading.take().is_some() {
+        if self.loading.take().is_some() && !self.initial {
             self.emit(EngineEvent::LoadFinished);
             self.gc_at = Some(Instant::now() + crate::engine::POST_LOAD_GC_DELAY);
         }
@@ -928,15 +1004,15 @@ impl Engine {
         self.loading = None;
         self.awaiting_images = false;
         self.frames_deadline = None;
+        // Nobody's: the page that asked for `url` learns nothing from it.
+        let origin = Origin::new_opaque();
+        self.report_origin(&url, &origin);
         self.emit(EngineEvent::LoadFailed {
             url: url.clone(),
             error: error.clone(),
         });
         self.reset_pointer();
         let mut doc = docs::error_document(&url, &error);
-        // Nobody's: the page that asked for `url` learns nothing from it.
-        let origin = Origin::new_opaque();
-        self.report_origin(&url, &origin);
         doc.security = Some(Box::new(DocSecurity {
             policy: PermissionsPolicy::top_level(&origin, None),
             sandbox: Sandbox::NONE,
@@ -1076,6 +1152,9 @@ impl Engine {
             services: self.services.clone(),
             out: self.out.clone(),
             cmds: self.cmds.clone(),
+            within: self.within.clone(),
+            dialogs: (self.dialogs.clone())
+                .unwrap_or_else(|| (self.out.clone(), Rc::clone(&self.cmds))),
             fetch,
             marks,
             encoding,
@@ -1300,22 +1379,6 @@ fn stylesheets(doc: &Document, cx: &FetchCx) -> (Vec<SheetSource>, Vec<(usize, S
         });
     }
     (sources, jobs)
-}
-
-/// Whether a frame's document at `url`, navigated to by `initiator`, may
-/// live in the realm of its parent document (of origin `parent`): only the
-/// documents without an address, and only with the parent's origin.
-fn shares_parent_realm(url: &Url, initiator: &Initiator, parent: &Origin) -> bool {
-    url.scheme() == "about"
-        && match url.path() {
-            "srcdoc" => true,
-            "blank" => match initiator {
-                Initiator::Origin(origin) => origin.origin == *parent,
-                Initiator::LocalFile => !parent.is_tuple(),
-                Initiator::Browser => false,
-            },
-            _ => false,
-        }
 }
 
 /// The document's encoding (fallback for its scripts and stylesheets):

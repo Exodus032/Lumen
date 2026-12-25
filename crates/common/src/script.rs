@@ -227,6 +227,13 @@ pub trait ScriptService: Send + Sync {
     fn precompile_classic(&self, source: &str, url: &Url, external: bool, wait: bool) {
         let _ = (source, url, external, wait);
     }
+
+    /// Whether documents of `origin` need a realm even when they have no
+    /// script: a service worker counts them among its clients.
+    fn serves(&self, origin: &crate::Origin) -> bool {
+        let _ = origin;
+        false
+    }
 }
 
 /// One child browsing context as script sees it (`window.frames`, named
@@ -733,6 +740,10 @@ pub trait ScriptHost {
     }
 
     fn viewport(&self) -> ViewportInfo;
+
+    /// A frame's viewport follows its box in the parent document, which script
+    /// may just have changed ([`Self::viewport`] is asked next).
+    fn settle_viewport(&mut self) {}
 
     /// How this document came; `None` in hosts that do not load it.
     fn navigation_timing(&self) -> Option<NavigationTiming> {
@@ -1251,11 +1262,18 @@ pub trait ChildRealms {
         services: &EngineServices,
     ) -> Option<Box<dyn ScriptContext>>;
 
-    /// The frame `element` now shows a document outside this runtime: the
-    /// parent's script no longer finds the realm made for it.
-    fn remove(&self, element: NodeId) {
-        let _ = element;
-    }
+    /// The frame `element` is gone (its element may get another one): the
+    /// parent's script no longer finds its window.
+    fn remove(&self, element: NodeId);
+
+    /// The frame `element` shows a document outside this runtime now: its
+    /// window becomes that of another origin.
+    fn leave(&self, element: NodeId);
+
+    /// The realm of the frame `element` is that of the empty document before
+    /// its first one, which gets the same window if it has the same origin:
+    /// what script put there stays.
+    fn initial(&self, element: NodeId);
 }
 
 /// Load state of an image element ([`ScriptHost::image_state`]).
@@ -1772,12 +1790,4 @@ pub trait ScriptContext {
         let _ = name;
     }
 
-    /// Markup script put into the stand-in document of the `about:blank`
-    /// frame `element` before its realm existed (`document.write` input,
-    /// else the serialized tree if script changed it); the frame's document
-    /// starts from it. `None` if script did not touch it.
-    fn blank_frame_markup(&mut self, element: NodeId) -> Option<String> {
-        let _ = element;
-        None
-    }
 }

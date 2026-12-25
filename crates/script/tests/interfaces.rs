@@ -1153,3 +1153,37 @@ fn elements_are_named_on_the_window_at_once() {
         "function"
     );
 }
+
+/// The engine refuses calls with fewer arguments than a function requires:
+/// these are enough of them.
+#[test]
+fn calls_with_the_required_arguments_pass() {
+    let mut f = fixture();
+    f.run(
+        "const calls = [() => matchMedia('all').addEventListener('change', () => {}), () => matchMedia('all').removeEventListener('change', () => {}), () => matchMedia('all').addListener(() => {}),
+           () => screen.addEventListener('change', () => {}), () => visualViewport.addEventListener('resize', () => {}), () => new XMLHttpRequest().addEventListener('load', () => {}),
+           () => CSS.supports('display: grid'), () => console.table(), () => document.createTreeWalker(document), () => document.importNode(document.body), () => new URLSearchParams('a=1').has('a'),
+           () => document.body.scrollIntoView(), () => scrollTo(0, 0), () => scrollBy(), () => history.go(), () => performance.measure('q'), () => getSelection().collapse(null), () => new Event('x').initEvent('y'),
+           () => clearTimeout(), () => getComputedStyle(document.body), () => new Option(), () => document.createElement('div').animate([], 1).addEventListener('finish', () => {})];
+         const refused = calls.map(c => { try { c(); return ''; } catch (e) { return c + ': ' + e.message; } }).filter(Boolean).join(' | ');",
+    );
+    assert_eq!(f.eval("refused"), "");
+}
+
+/// The interfaces' accessors take the window's own objects (Notion's consent
+/// script reads the languages this way).
+#[test]
+fn accessors_take_the_windows_objects() {
+    let mut f = fixture();
+    f.run(ATTEMPT);
+    f.run("const read = (C, k, o) => Reflect.apply(Object.getOwnPropertyDescriptor(C.prototype, k).get, o, []);");
+    check(
+        &mut f,
+        &[
+            ("[read(Navigator, 'language', navigator) === navigator.language, read(Navigator, 'languages', navigator).length > 0, read(Navigator, 'webdriver', navigator), read(Navigator, 'userAgent', clientInformation) === navigator.userAgent].join()", "true,true,false,true"),
+            ("[read(Screen, 'width', screen) === screen.width, read(Performance, 'timeOrigin', performance) === performance.timeOrigin, typeof read(History, 'length', history), read(Document, 'readyState', document), typeof read(Storage, 'length', localStorage)].join()", "true,true,number,loading,number"),
+            ("read(Navigator, 'language', {})", "TypeError: Illegal invocation"),
+            ("read(Navigator, 'language', Navigator.prototype)", "TypeError: Illegal invocation"),
+        ],
+    );
+}

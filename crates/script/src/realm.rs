@@ -32,6 +32,8 @@ unsafe extern "C" {
     fn JS_IllegalConstructor(ctx: *mut qjs::JSContext) -> qjs::JSValue;
     fn JS_MarkLink(obj: qjs::JSValueConst);
     fn JS_GetHeapSize(ctx: *mut qjs::JSContext) -> usize;
+    fn JS_GetCallerRealm(ctx: *mut qjs::JSContext) -> *mut qjs::JSContext;
+    fn JS_SwapObjects(ctx: *mut qjs::JSContext, a: qjs::JSValueConst, b: qjs::JSValueConst);
     fn JS_CallRealmHook(
         ctx: *mut qjs::JSContext,
         id: i32,
@@ -158,6 +160,21 @@ pub(crate) fn call_prefix<'js>(ctx: &Ctx<'js>) -> Value<'js> {
 pub(crate) fn mark_late_own(object: &Value<'_>, late: bool) {
     // SAFETY: a live value; the call only sets a flag.
     unsafe { JS_MarkLateOwn(object.as_raw(), late) };
+}
+
+/// `a` and `b` become what the other was and keep their identities: the
+/// window of a frame stays one object while its documents change.
+pub(crate) fn swap(ctx: &Ctx<'_>, a: &Value<'_>, b: &Value<'_>) {
+    // SAFETY: live values of the context's runtime, whose lock is held; the
+    // exchange moves the contents and leaves the reference counts alone.
+    unsafe { JS_SwapObjects(ctx.as_raw().as_ptr(), a.as_raw(), b.as_raw()) };
+}
+
+/// The address of the context whose script called the browser.
+pub(crate) fn caller(ctx: &Ctx<'_>) -> Option<usize> {
+    // SAFETY: a live context; the call only walks its runtime's stack.
+    let caller = unsafe { JS_GetCallerRealm(ctx.as_raw().as_ptr()) };
+    (!caller.is_null()).then_some(caller as usize)
 }
 
 /// The bytes the runtime's heap holds.

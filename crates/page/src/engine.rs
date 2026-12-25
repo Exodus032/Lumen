@@ -548,6 +548,12 @@ pub(crate) struct Engine {
     /// Creates the script realm for a same-origin child frame in this
     /// engine's QuickJS runtime (set on local child engines by the parent).
     pub(crate) context_factory: Option<crate::frames::ContextFactory>,
+    /// Where the dialogs of such a child appear.
+    pub(crate) dialogs: Option<crate::frames::Dialogs>,
+    /// Its place in the parent document.
+    pub(crate) within: Option<crate::frames::Within>,
+    /// The document loading is the empty one a frame begins with.
+    pub(crate) initial: bool,
 }
 
 impl Drop for Engine {
@@ -640,6 +646,9 @@ impl Engine {
             frame_early: VecDeque::new(),
             local_due: None,
             context_factory: None,
+            dialogs: None,
+            within: None,
+            initial: false,
         }
     }
 
@@ -2049,7 +2058,7 @@ impl Engine {
         for slot in &self.frames {
             let child = match slot.runtime.as_ref() {
                 Some(rt) => match &rt.local {
-                    Some(local) => local.memory_estimate(),
+                    Some(local) => local.borrow().memory_estimate(),
                     None => slot.memory,
                 },
                 None => TabMemory::default(),

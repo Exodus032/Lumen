@@ -1,6 +1,6 @@
-//! `decodeAudioData` decoders: WAV, Ogg, FLAC and WebM (Vorbis, Opus) through
-//! the demuxers and decoders the media element uses; MP3, AAC (and other
-//! containers Media Foundation understands) through an `IMFSourceReader` on a
+//! `decodeAudioData` decoders: WAV, Ogg, FLAC, MP3, ADTS, MP4 and WebM (Vorbis,
+//! Opus) through the demuxers and decoders the media element uses; other
+//! containers (and codecs) Media Foundation understands through an `IMFSourceReader` on a
 //! temporary file.
 
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use lumen_common::media::AudioBufferData;
 
 use crate::audio::{self, wav};
 use crate::decode::AudioDecoder;
-use crate::mp4::Codec;
+use crate::mp4::{self, Codec};
 
 /// Linear resampling (the same quality a realtime context uses for a
 /// mismatched device rate).
@@ -80,6 +80,15 @@ fn decode_packet(decoder: &mut AudioDecoder, data: &[u8]) -> Result<Vec<f32>, St
     Ok(pcm)
 }
 
+/// What the decoder still holds: a frame of AAC.
+fn flush(decoder: &mut AudioDecoder, pcm: &mut Pcm) -> Result<(), String> {
+    decoder.signal_eos().map_err(|e| e.to_string())?;
+    while let Some(rest) = decoder.pull().map_err(|e| e.to_string())? {
+        pcm.push(&rest);
+    }
+    Ok(())
+}
+
 /// Decode a whole WAV or Ogg file. The streams of a chained Ogg follow each
 /// other in the channel layout of the first.
 fn decode_file(
@@ -122,19 +131,29 @@ fn decode_file(
             pcm.push(&decoded[kept.start * channels..kept.end * channels]);
         }
     }
-    if let Some((.., finished)) = current {
-        append(finished);
+    if let Some((_, mut decoder, mut pcm)) = current {
+        flush(&mut decoder, &mut pcm)?;
+        append(pcm);
     }
     Ok(out)
+}
+
+/// The decoder's delay an OpusHead states. (Windows' decoder cuts it itself,
+/// the one for surround does not.)
+fn pre_skip(codec: &Codec) -> usize {
+    match codec {
+        Codec::Opus { codec_private, .. } => match codec_private.get(10..12) {
+            Some(&[a, b]) => u16::from_le_bytes([a, b]) as usize,
+            _ => 0,
+        },
+        _ => 0,
+    }
 }
 
 /// WebM with an Opus or Vorbis audio track; `None` when the bytes are not
 /// such a file (the caller tries Media Foundation).
 fn decode_webm(bytes: &[u8], target_rate: f64) -> Option<Result<Vec<Vec<f32>>, String>> {
     use crate::webm;
-    if !bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        return None;
-    }
     let scan = webm::scan(bytes).ok()?;
     let track = scan
         .header
@@ -168,11 +187,9 @@ fn decode_webm(bytes: &[u8], target_rate: f64) -> Option<Result<Vec<Vec<f32>>, S
                 pcm.push(&decode_packet(&mut decoder, &frame.data)?);
             }
         }
-        // The pre-skip of the OpusHead in front of the first sample.
-        if let Codec::Opus { codec_private, .. } = &codec
-            && let Some(&[a, b]) = codec_private.get(10..12)
-        {
-            let skip = u16::from_le_bytes([a, b]) as usize;
+        // The pre-skip in front of the first sample.
+        if matches!(decoder, AudioDecoder::OpusSurround(..)) {
+            let skip = pre_skip(&codec);
             for channel in &mut pcm.channels {
                 channel.drain(..skip.min(channel.len()));
             }
@@ -182,17 +199,64 @@ fn decode_webm(bytes: &[u8], target_rate: f64) -> Option<Result<Vec<Vec<f32>>, S
     Some(decode())
 }
 
+/// The sound of an MP4 file, without what its edit list and the length of its
+/// last packet cut off; `None` when it holds no codec of ours.
+fn decode_mp4(bytes: &[u8], target_rate: f64) -> Option<Result<Vec<Vec<f32>>, String>> {
+    let movie = mp4::moov::Movie::parse(bytes).ok()?;
+    let track = movie.audio_track()?;
+    let mut decoder = AudioDecoder::new(track.codec.as_ref()?).ok()?;
+    let scale = track.timescale.max(1) as f64;
+    let start = track.edit_start.max(0) as f64 / scale;
+    let mut pcm = Pcm::new(decoder.sample_rate(), decoder.channels());
+    // (The length of the last packet is in the track's alone.)
+    let mut seconds = track.duration_seconds();
+    let mut feed = |data: &[u8]| decode_packet(&mut decoder, data).map(|part| pcm.push(&part));
+    let fed = if movie.fragmented {
+        mp4::SegmentParser::new().append(bytes).and_then(|parsed| {
+            let mut own = parsed.samples.iter().filter(|s| s.track_id == track.id);
+            seconds = own.clone().map(|sample| sample.dur).sum();
+            own.try_for_each(|sample| feed(&sample.data))
+        })
+    } else {
+        track.samples.iter().try_for_each(|sample| {
+            let from = sample.offset as usize;
+            let data = bytes.get(from..from.saturating_add(sample.size as usize));
+            // (A file cut short.)
+            data.map_or(Ok(()), &mut feed)
+        })
+    };
+    // What the decoder keeps to itself.
+    let kept = match decoder {
+        AudioDecoder::Opus(_) => pre_skip(track.codec.as_ref()?),
+        _ => 0,
+    };
+    let finish = || {
+        fed?;
+        flush(&mut decoder, &mut pcm)?;
+        let frames = |seconds: f64| ((seconds * pcm.rate).round() as usize).saturating_sub(kept);
+        let (start, end) = (frames(start), frames(seconds));
+        for channel in &mut pcm.channels {
+            channel.truncate(end);
+            channel.drain(..start.min(channel.len()));
+        }
+        Ok(pcm.at_rate(target_rate))
+    };
+    Some(finish())
+}
+
 /// Decode audio bytes to PCM at `target_rate`.
 pub fn decode(bytes: &[u8], target_rate: f64) -> Result<AudioBufferData, String> {
-    let channels = if bytes.starts_with(b"OggS") {
-        let file = audio::open(&mut &bytes[..]).map_err(|e| e.to_string())?;
-        file.map(|file| decode_file(file, bytes, target_rate))
-    } else if bytes.starts_with(b"fLaC") || bytes.starts_with(b"ID3") {
-        // An MP3 file may start with the tag too.
+    let channels = if bytes.starts_with(b"OggS") || bytes.starts_with(b"fLaC") {
         let file = audio::open(&mut &bytes[..]).map_err(|e| e.to_string())?;
         file.map(|file| decode_file(file, bytes, target_rate))
     } else if wav::is_wav(bytes) {
         // Other WAV codecs (ADPCM, …) are left to Media Foundation.
+        let file = audio::open(&mut &bytes[..]).ok().flatten();
+        file.map(|file| decode_file(file, bytes, target_rate))
+    } else if bytes.get(4..8) == Some(b"ftyp") {
+        decode_mp4(bytes, target_rate)
+    } else if !bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        // MP3 or ADTS.
         let file = audio::open(&mut &bytes[..]).ok().flatten();
         file.map(|file| decode_file(file, bytes, target_rate))
     } else {

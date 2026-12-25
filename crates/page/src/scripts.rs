@@ -628,6 +628,13 @@ impl Engine {
                 })
                 .collect::<Vec<_>>()
         };
+        // (A service worker knows the documents of its origin, also those
+        // without a script.)
+        let origin = state.borrow().doc.origin();
+        let service = self.services.script.as_ref();
+        if service.is_some_and(|s| s.serves(&origin)) && self.ensure_context() {
+            self.with_script(|ctx| ctx.run_pending(Instant::now()));
+        }
         if scripts.is_empty() || !self.ensure_context() {
             return run;
         }

@@ -432,6 +432,11 @@ struct JSRuntime {
     JSValue *kept_objects;
     int kept_count, kept_size;
     uint32_t kept_epoch;
+    /* Lumen patch: the last value thrown that is no error (js_note_throw) */
+    JSValueConst throw_value;
+    JSAtom throw_file;
+    int throw_line, throw_col;
+    bool asks_assignable; /* see js_is_assignable_global() */
     JSAtom stack_atom;
     JSAtom stack_limit_atom;
     JSValueConst *reaction; /* arguments of the promise reaction that runs */
@@ -697,6 +702,7 @@ struct JSContext {
     JSValue realm_hook;
     /* Lumen patch: the last match of a RegExp of this realm (`RegExp.$1`) */
     JSValue late_own_hook; /* JS_SetLateOwnHook() */
+    JSValue replaced_members; /* lumen_keep_member() */
     JSValue regexp_subject; /* the string matched, or JS_UNDEFINED */
     JSValue regexp_input; /* `RegExp.input` */
     int regexp_groups[20]; /* start and end of $& and $1 to $9; -1: none */
@@ -1248,6 +1254,7 @@ struct JSObject {
     uint8_t returns_promise : 1; /* Lumen patch: errors of the call reject */
     uint8_t is_link : 1; /* Lumen patch: JS_MarkLink() of a proxy */
     uint8_t has_fixed_proto : 1; /* Lumen patch: JS_MarkLink() of another object */
+    uint8_t is_in_json : 1; /* Lumen patch: JSON.stringify() is writing it */
     uint16_t class_id; /* see JS_CLASS_x */
     /* byte offsets: 16/24 */
     JSShape *shape; /* prototype and property names + flag */
@@ -1400,6 +1407,8 @@ static const JSOpCode opcode_info[OP_COUNT + (OP_TEMP_END - OP_TEMP_START)] = {
 
 static bool lumen_called_by_platform(JSContext *ctx);
 static int js_keep_during_job(JSContext *ctx, struct JSWeakRefData *wrd);
+static no_inline void lumen_keep_member(JSContext *ctx, JSShapeProperty *prs, JSProperty *pr);
+static int js_is_assignable_global(JSContext *ctx, JSAtom prop);
 static void js_clear_kept_objects(JSRuntime *rt);
 static int JS_InitAtoms(JSRuntime *rt);
 static JSAtom __JS_NewAtomInit(JSRuntime *rt, const char *str, int len,
@@ -2921,6 +2930,7 @@ void JS_FreeRuntime(JSRuntime *rt)
     for(i = 0; i < rt->muted_count; i++)
         JS_FreeAtomRT(rt, rt->muted_files[i]);
     js_free_rt(rt, rt->muted_files);
+    JS_FreeAtomRT(rt, rt->throw_file);
     JS_FreeAtomRT(rt, rt->stack_atom);
     JS_FreeAtomRT(rt, rt->computed_atom);
     JS_FreeAtomRT(rt, rt->static_init_atom);
@@ -3096,6 +3106,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->error_stack_setter = JS_UNDEFINED;
     if (rt->stack_atom == JS_ATOM_NULL) {
         rt->kept_epoch = 1;
+    rt->throw_value = JS_UNINITIALIZED;
     rt->stack_atom = js_symbol_to_atom(ctx, JS_NewSymbolFromAtom(ctx, JS_ATOM_stack, JS_ATOM_TYPE_PRIVATE));
         rt->stack_limit_atom = JS_NewAtom(ctx, "stackTraceLimit");
         rt->computed_atom = JS_NewAtom(ctx, "<computed>");
@@ -3105,6 +3116,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->realm_id = -1;
     ctx->realm_hook = JS_UNDEFINED;
     ctx->late_own_hook = JS_UNDEFINED;
+    ctx->replaced_members = JS_UNDEFINED;
     ctx->regexp_subject = JS_UNDEFINED;
     ctx->regexp_input = JS_UNDEFINED;
     init_list_head(&ctx->loaded_modules);
@@ -3258,6 +3270,7 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
     JS_MarkValue(rt, ctx->eval_obj, mark_func);
     JS_MarkValue(rt, ctx->realm_hook, mark_func);
     JS_MarkValue(rt, ctx->late_own_hook, mark_func);
+    JS_MarkValue(rt, ctx->replaced_members, mark_func);
 
     JS_MarkValue(rt, ctx->array_proto_values, mark_func);
     for(i = 0; i < JS_NATIVE_ERROR_COUNT; i++) {
@@ -3347,6 +3360,7 @@ void JS_FreeContext(JSContext *ctx)
     JS_FreeValue(ctx, ctx->eval_obj);
     JS_FreeValue(ctx, ctx->realm_hook);
     JS_FreeValue(ctx, ctx->late_own_hook);
+    JS_FreeValue(ctx, ctx->replaced_members);
     JS_FreeValue(ctx, ctx->regexp_subject);
     JS_FreeValue(ctx, ctx->regexp_input);
 
@@ -6664,6 +6678,7 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     p->returns_promise = 0;
     p->is_link = 0;
     p->has_fixed_proto = 0;
+    p->is_in_json = 0;
     p->is_prototype = 0;
     p->first_weak_ref = NULL;
     p->u.opaque = NULL;
@@ -8728,28 +8743,6 @@ fail:
     return b->line_num;
 }
 
-/* in order to avoid executing arbitrary code during the stack trace
-   generation, we only look at simple 'name' properties containing a
-   string. */
-static const char *get_func_name(JSContext *ctx, JSValueConst func)
-{
-    JSProperty *pr;
-    JSShapeProperty *prs;
-    JSValue val;
-
-    if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT)
-        return NULL;
-    prs = find_own_property(&pr, JS_VALUE_GET_OBJ(func), JS_ATOM_name);
-    if (!prs)
-        return NULL;
-    if ((prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
-        return NULL;
-    val = pr->u.value;
-    if (JS_VALUE_GET_TAG(val) != JS_TAG_STRING)
-        return NULL;
-    return JS_ToCString(ctx, val);
-}
-
 /* Lumen patch: errors have V8's `stack`: an own accessor property over a
    stack trace that is taken when the error is made and printed (or handed to
    `Error.prepareStackTrace`) when `stack` is first read. The trace is the
@@ -8767,7 +8760,9 @@ struct JSTraceFrame {
 
 typedef struct JSStackTrace {
     JSValue message; /* the error's at that time; JS_UNINITIALIZED: read later */
-    JSValue filename; /* place of a syntax error in a script, or JS_UNDEFINED */
+    JSValue filename; /* place of a syntax error in a script, or of the first
+                         frame when they are gone; or JS_UNDEFINED */
+    JSValue text; /* what `stack` is, once read or set; else JS_UNINITIALIZED */
     int line_num, col_num;
     int count;
     JSTraceFrame frames[];
@@ -8781,6 +8776,7 @@ static void js_stack_trace_finalizer(JSRuntime *rt, JSValueConst val)
         return;
     JS_FreeValueRT(rt, st->message);
     JS_FreeValueRT(rt, st->filename);
+    JS_FreeValueRT(rt, st->text);
     for (i = 0; i < st->count; i++) {
         JS_FreeValueRT(rt, st->frames[i].func);
         JS_FreeValueRT(rt, st->frames[i].this_obj);
@@ -8795,6 +8791,7 @@ static void js_stack_trace_mark(JSRuntime *rt, JSValueConst val,
     int i;
     if (!st)
         return;
+    JS_MarkValue(rt, st->text, mark_func);
     for (i = 0; i < st->count; i++) {
         JS_MarkValue(rt, st->frames[i].func, mark_func);
         JS_MarkValue(rt, st->frames[i].this_obj, mark_func);
@@ -8956,6 +8953,7 @@ bool JS_IsMutedError(JSValueConst v)
 }
 
 /* The stack of a muted error, read without running code of the page. */
+JSValue JS_GetErrorInfo(JSContext *ctx, JSValueConst v);
 JSValue JS_GetMutedErrorStack(JSContext *ctx, JSValueConst v)
 {
     if (!JS_IsMutedError(v) || JS_VALUE_GET_OBJ(v)->class_id != JS_CLASS_ERROR)
@@ -9122,7 +9120,6 @@ static JSAtom js_bytecode_name(JSFunctionBytecode *b)
 /* the name of a function without an own one, or what it was assigned to */
 static const char *js_debug_name(JSContext *ctx, JSFunctionBytecode *b)
 {
-    char buf[ATOM_GET_STR_BUF_SIZE];
     JSValue s;
     const char *r;
 
@@ -9533,6 +9530,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         goto fail;
     st->count = 0;
     st->filename = JS_UNDEFINED;
+    st->text = JS_UNINITIALIZED;
     st->line_num = line_num;
     st->col_num = col_num;
     st->message = JS_UNINITIALIZED;
@@ -9587,9 +9585,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     }
     if (seen && complete && st->count < limit && !js_trace_async(ctx, &st, &size, limit))
         goto fail_free;
-    /* V8 tells the place of a syntax error in a script that no code loads
-       only in its message; the browser finds it in the stack. */
-    if (filename && st->count == 0)
+    /* (not in the stack: see JS_GetErrorInfo()) */
+    if (filename)
         st->filename = JS_NewString(ctx, filename);
     obj = JS_NewObjectProtoClass(ctx, JS_NULL, JS_CLASS_STACK_TRACE);
     if (JS_IsException(obj)) {
@@ -9714,14 +9711,6 @@ static JSValue js_format_stack(JSContext *ctx, JSValueConst obj, JSStackTrace *s
         dbuf_putstr(&dbuf, s);
     JS_FreeCString(ctx, s);
     JS_FreeValue(ctx, head);
-    if (JS_IsString(st->filename)) {
-        s = JS_ToCString(ctx, st->filename);
-        dbuf_putstr(&dbuf, "\n    at ");
-        dbuf_putstr(&dbuf, s ? s : "<anonymous>");
-        JS_FreeCString(ctx, s);
-        if (st->line_num != -1)
-            dbuf_printf(&dbuf, ":%d:%d", st->line_num, st->col_num);
-    }
     for (i = 0; i < st->count; i++) {
         dbuf_putstr(&dbuf, "\n    at ");
         lumen_print_frame(ctx, &dbuf, &st->frames[i]);
@@ -9737,10 +9726,42 @@ static JSValue js_format_stack(JSContext *ctx, JSValueConst obj, JSStackTrace *s
 
 /* `error.stack` */
 
+/* where the first frame of the page is, "" and 0 if there is none */
+static void js_trace_place(JSContext *ctx, JSStackTrace *st)
+{
+    int i;
+    if (JS_IsString(st->filename))
+        return;
+    st->line_num = st->col_num = 0;
+    for (i = 0; i < st->count; i++) {
+        JSTraceFrame *f = &st->frames[i];
+        JSFunctionBytecode *b = JS_GetFunctionBytecode(f->func);
+        if (b && f->pc >= 0 && b->filename != JS_ATOM_NULL && !b->is_platform) {
+            st->filename = JS_AtomToString(ctx, b->filename);
+            st->line_num = find_line_num(ctx, b, f->pc - 1, &st->col_num);
+            return;
+        }
+    }
+    st->filename = js_empty_string(ctx->rt);
+}
+
+/* `stack` is 'value' from now on; the browser still knows the place */
+static void js_trace_settle(JSContext *ctx, JSStackTrace *st, JSValue value)
+{
+    js_trace_place(ctx, st);
+    set_value(ctx, &st->text, value);
+    while (st->count > 0) {
+        JSTraceFrame *f = &st->frames[--st->count];
+        JS_FreeValue(ctx, f->func);
+        JS_FreeValue(ctx, f->this_obj);
+    }
+}
+
 static JSValue js_error_get_stack(JSContext *ctx, JSValueConst this_val)
 {
     JSObject *p;
     JSValue *slot, trace, ret;
+    JSStackTrace *st;
     bool quiet;
 
     if (JS_VALUE_GET_TAG(this_val) != JS_TAG_OBJECT)
@@ -9752,22 +9773,146 @@ static JSValue js_error_get_stack(JSContext *ctx, JSValueConst this_val)
     trace = js_dup(*slot);
     if (JS_GetClassID(trace) != JS_CLASS_STACK_TRACE)
         return trace;
-    quiet = lumen_called_by_platform(ctx);
-    ret = js_format_stack(ctx, this_val, JS_GetOpaque(trace, JS_CLASS_STACK_TRACE), quiet);
-    slot = js_stack_slot(ctx, p); /* the page's code may have changed it */
-    if (!quiet && !JS_IsException(ret) && slot && js_same_value(ctx, *slot, trace))
-        set_value(ctx, slot, JS_IsUndefined(ret) ? JS_UNINITIALIZED : js_dup(ret));
+    st = JS_GetOpaque(trace, JS_CLASS_STACK_TRACE);
+    if (!JS_IsUninitialized(st->text)) {
+        ret = js_dup(st->text);
+    } else {
+        quiet = lumen_called_by_platform(ctx);
+        ret = js_format_stack(ctx, this_val, st, quiet);
+        /* (the page's code may have set it) */
+        if (!quiet && !JS_IsException(ret) && JS_IsUninitialized(st->text))
+            js_trace_settle(ctx, st, js_dup(ret));
+    }
     JS_FreeValue(ctx, trace);
     return ret;
 }
 
+
+typedef struct JSDOMExceptionData {
+    JSValue name;
+    JSValue message;
+    int code;
+} JSDOMExceptionData;
+
+static JSValue js_symbol_toString(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+
+/* data that 'throw' leaves for JS_GetErrorInfo(): where it was, unless the
+   value is an error, which knows its own place */
+static no_inline void js_note_throw(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc)
+{
+    JSRuntime *rt = ctx->rt;
+    JSValueConst v = rt->current_exception;
+
+    if (b->is_platform || JS_GetClassID(v) == JS_CLASS_ERROR)
+        return;
+    JS_FreeAtom(ctx, rt->throw_file);
+    rt->throw_file = JS_DupAtom(ctx, b->filename);
+    rt->throw_value = v;
+    rt->throw_line = find_line_num(ctx, b, pc, &rt->throw_col);
+}
+
+/* whether 'v' is what was thrown last (the value is not kept alive, so
+   another one may have its address; only a place depends on it) */
+static bool js_is_noted_throw(JSContext *ctx, JSValueConst v)
+{
+    JSValueConst u = ctx->rt->throw_value;
+    if (JS_VALUE_GET_TAG(u) != JS_VALUE_GET_TAG(v))
+        return false;
+    if (JS_VALUE_HAS_REF_COUNT(v))
+        return JS_VALUE_GET_PTR(u) == JS_VALUE_GET_PTR(v);
+    return js_same_value(ctx, u, v);
+}
+
+/* a data property of the object or its prototypes if it is a string, else "" */
+static JSValue js_error_part(JSContext *ctx, JSObject *p, JSAtom prop)
+{
+    for (; p; p = js_next_proto(p)) {
+        JSProperty *pr;
+        JSShapeProperty *prs = p->class_id == JS_CLASS_PROXY ? NULL : find_own_property(&pr, p, prop);
+        if (prs) {
+            if (!(prs->flags & JS_PROP_TMASK) && JS_IsString(pr->u.value))
+                return js_dup(pr->u.value);
+            if ((prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT)
+                return JS_GetProperty(ctx, JS_MKPTR(JS_TAG_OBJECT, p), prop);
+            break;
+        }
+    }
+    return js_empty_string(ctx->rt);
+}
+
+/* What the browser reports of an uncaught 'v', read without running code of
+   the page: [`name: message` of an error, undefined for other objects; file, line
+   and column where it was made or thrown ("" and 0: unknown); its frames, or
+   what the page put in their place; the message of an error]. */
+JSValue JS_GetErrorInfo(JSContext *ctx, JSValueConst v)
+{
+    JSValue tab[6] = { JS_UNDEFINED, js_empty_string(ctx->rt), js_int32(0), js_int32(0),
+                       js_empty_string(ctx->rt), js_empty_string(ctx->rt) };
+    JSValue *slot = NULL;
+    JSStackTrace *st = NULL;
+    JSObject *p = NULL;
+    int i;
+
+    if (!JS_IsObject(v)) {
+        tab[0] = JS_IsSymbol(v) ? js_symbol_toString(ctx, v, 0, NULL) : JS_ToString(ctx, v);
+    } else {
+        p = JS_VALUE_GET_OBJ(v);
+        while (p->class_id == JS_CLASS_PROXY && JS_IsObject(p->u.proxy_data->target))
+            p = JS_VALUE_GET_OBJ(p->u.proxy_data->target);
+        if (p->class_id == JS_CLASS_ERROR || p->class_id == JS_CLASS_DOM_EXCEPTION) {
+            JSValue name, msg;
+            if (p->class_id == JS_CLASS_DOM_EXCEPTION) {
+                JSDOMExceptionData *d = p->u.opaque;
+                name = d ? js_dup(d->name) : js_empty_string(ctx->rt);
+                msg = d ? js_dup(d->message) : js_empty_string(ctx->rt);
+            } else {
+                name = js_error_part(ctx, p, JS_ATOM_name);
+                msg = js_error_part(ctx, p, JS_ATOM_message);
+            }
+            set_value(ctx, &tab[5], js_dup(msg));
+            if (!JS_IsEmptyString(name) && !JS_IsEmptyString(msg))
+                name = JS_ConcatString3(ctx, "", name, ": ");
+            tab[0] = JS_ConcatString(ctx, name, msg);
+            slot = js_stack_slot(ctx, p);
+        }
+    }
+    if (slot && JS_GetClassID(*slot) == JS_CLASS_STACK_TRACE) {
+        st = JS_GetOpaque(*slot, JS_CLASS_STACK_TRACE);
+        slot = &st->text;
+    }
+    if (slot && JS_IsString(*slot))
+        set_value(ctx, &tab[4], js_dup(*slot));
+    if (js_is_noted_throw(ctx, v) && JS_GetClassID(v) != JS_CLASS_ERROR) {
+        set_value(ctx, &tab[1], JS_AtomToString(ctx, ctx->rt->throw_file));
+        tab[2] = js_int32(ctx->rt->throw_line);
+        tab[3] = js_int32(ctx->rt->throw_col);
+    } else if (st) {
+        js_trace_place(ctx, st);
+        set_value(ctx, &tab[1], js_dup(st->filename));
+        tab[2] = js_int32(st->line_num);
+        tab[3] = js_int32(st->col_num);
+    }
+    if (st && st->count > 0) {
+        DynBuf dbuf;
+        js_dbuf_init(ctx, &dbuf);
+        for (i = 0; i < st->count; i++) {
+            dbuf_putstr(&dbuf, "\n    at ");
+            lumen_print_frame(ctx, &dbuf, &st->frames[i]);
+        }
+        set_value(ctx, &tab[4], JS_NewStringLen(ctx, (char *)dbuf.buf, dbuf.size));
+        dbuf_free(&dbuf);
+    }
+    return JS_NewArrayFrom(ctx, countof(tab), tab);
+}
 static JSValue js_error_set_stack(JSContext *ctx, JSValueConst this_val,
                                   JSValueConst value)
 {
     JSValue *slot = NULL;
     if (JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT)
         slot = js_stack_slot(ctx, JS_VALUE_GET_OBJ(this_val));
-    if (slot)
+    if (slot && JS_GetClassID(*slot) == JS_CLASS_STACK_TRACE)
+        js_trace_settle(ctx, JS_GetOpaque(*slot, JS_CLASS_STACK_TRACE), js_dup(value));
+    else if (slot)
         set_value(ctx, slot, JS_IsUndefined(value) ? JS_UNINITIALIZED : js_dup(value));
     return JS_UNDEFINED;
 }
@@ -12596,8 +12741,12 @@ retry:
             /* fast case */
             set_value(ctx, &pr->u.value, val);
             return true;
-        } else if (prs->flags & JS_PROP_LENGTH) {
-            assert(p->class_id == JS_CLASS_ARRAY);
+        } else if ((prs->flags & JS_PROP_LENGTH) && p->class_id != JS_CLASS_ARRAY &&
+                   (prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE)) == JS_PROP_WRITABLE) {
+            lumen_keep_member(ctx, prs, pr);
+            set_value(ctx, &pr->u.value, val);
+            return true;
+        } else if ((prs->flags & JS_PROP_LENGTH) && p->class_id == JS_CLASS_ARRAY) {
             assert(prop == JS_ATOM_length);
             return set_array_length(ctx, p, val, flags);
         } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
@@ -13263,7 +13412,8 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
     prs = find_own_property(&pr, p, prop);
     if (prs) {
         /* the range of the Array length property is always tested before */
-        if ((prs->flags & JS_PROP_LENGTH) && (flags & JS_PROP_HAS_VALUE)) {
+        if ((prs->flags & JS_PROP_LENGTH) && (flags & JS_PROP_HAS_VALUE) &&
+            p->class_id == JS_CLASS_ARRAY) {
             uint32_t array_length;
             if (JS_ToArrayLengthFree(ctx, &array_length,
                                      js_dup(val), false)) {
@@ -13290,6 +13440,7 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
 
         if (flags & (JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE |
                      JS_PROP_HAS_GET | JS_PROP_HAS_SET)) {
+            lumen_keep_member(ctx, prs, pr);
             if (flags & (JS_PROP_HAS_GET | JS_PROP_HAS_SET)) {
                 JSObject *new_getter, *new_setter;
 
@@ -13390,7 +13541,7 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
                         pr->u.value = val1;
                         prs->flags &= ~(JS_PROP_TMASK | JS_PROP_WRITABLE);
                     }
-                } else if (prs->flags & JS_PROP_LENGTH) {
+                } else if ((prs->flags & JS_PROP_LENGTH) && p->class_id == JS_CLASS_ARRAY) {
                     if (flags & JS_PROP_HAS_VALUE) {
                         /* Note: no JS code is executable because
                            'val' is guaranted to be a Uint32 */
@@ -13876,7 +14027,7 @@ static int JS_GetGlobalVarRef(JSContext *ctx, JSAtom prop, JSValue *sp)
         sp[0] = js_dup(ctx->global_var_obj);
     } else {
         int ret;
-        ret = JS_HasProperty(ctx, ctx->global_obj, prop);
+        ret = js_is_assignable_global(ctx, prop);
         if (ret < 0)
             return -1;
         if (ret) {
@@ -13892,6 +14043,20 @@ static int JS_GetGlobalVarRef(JSContext *ctx, JSAtom prop, JSValue *sp)
 /* flag = 0: normal variable write
    flag = 1: initialize lexical variable
 */
+/* Whether strict code may assign to a global it did not declare. V8 does not
+   count what WindowProperties has (named elements): the proxy that stands for
+   it in the window's prototype chain is told what is asked. */
+static int js_is_assignable_global(JSContext *ctx, JSAtom prop)
+{
+    int ret;
+    if (!is_strict_mode(ctx))
+        return JS_HasProperty(ctx, ctx->global_obj, prop);
+    ctx->rt->asks_assignable = true;
+    ret = JS_HasProperty(ctx, ctx->global_obj, prop);
+    ctx->rt->asks_assignable = false;
+    return ret;
+}
+
 static inline int JS_SetGlobalVar(JSContext *ctx, JSAtom prop, JSValue val,
                                   int flag)
 {
@@ -13931,7 +14096,7 @@ static inline int JS_SetGlobalVar(JSContext *ctx, JSAtom prop, JSValue val,
         }
     }
     /* slow path */
-    ret = JS_HasProperty(ctx, ctx->global_obj, prop);
+    ret = js_is_assignable_global(ctx, prop);
     if (ret < 0) {
         JS_FreeValue(ctx, val);
         return -1;
@@ -20396,6 +20561,24 @@ static bool lumen_called_by_platform(JSContext *ctx)
     return true;
 }
 
+/* Lumen patch: the realm of the page's function that called the browser
+   (NULL: none did). */
+JS_EXTERN JSContext *JS_GetCallerRealm(JSContext *ctx);
+JSContext *JS_GetCallerRealm(JSContext *ctx)
+{
+    JSStackFrame *sf;
+
+    for(sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame) {
+        if (JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT) {
+            JSObject *p = JS_VALUE_GET_OBJ(sf->cur_func);
+            if (js_class_has_bytecode(p->class_id) &&
+                !p->u.func.function_bytecode->is_platform)
+                return p->u.func.function_bytecode->realm;
+        }
+    }
+    return NULL;
+}
+
 /* Lumen patch: objects whose own properties are defined when needed. Lookups
    that miss reach a link further up the prototype chain; reflection on the
    object itself asks its realm's hook `(object, name, undefined for all or
@@ -20412,6 +20595,59 @@ void JS_MarkLateOwn(JSValueConst obj, bool late)
 {
     if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)
         JS_VALUE_GET_OBJ(obj)->has_late_own = late;
+}
+
+/* Lumen patch: `a` and `b` change places: each becomes what the other was
+   (class, prototype, properties) but keeps its identity, for whoever holds
+   it. So a frame's window stays the same object when the frame navigates:
+   what is behind it moves on, as behind a WindowProxy. A context whose
+   global object was one of them has the other now. */
+JS_EXTERN void JS_SwapObjects(JSContext *ctx, JSValueConst a, JSValueConst b);
+void JS_SwapObjects(JSContext *ctx, JSValueConst a, JSValueConst b)
+{
+    JSObject *p, *q, t;
+    JSProperty *pr;
+    JSShapeProperty *prs;
+    JSContext *c;
+    struct list_head *el;
+
+    if (JS_VALUE_GET_TAG(a) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(b) != JS_TAG_OBJECT)
+        return;
+    p = JS_VALUE_GET_OBJ(a);
+    q = JS_VALUE_GET_OBJ(b);
+    if (p == q)
+        return;
+    t = *p;
+    *p = *q;
+    *q = t;
+    /* what belongs to the identity: the collector's link, weak references
+       and whether the object is somebody's prototype */
+    q->header = p->header;
+    p->header = t.header;
+    q->first_weak_ref = p->first_weak_ref;
+    p->first_weak_ref = t.first_weak_ref;
+    p->is_prototype = q->is_prototype = p->is_prototype | q->is_prototype;
+    list_for_each(el, &ctx->rt->context_list) {
+        c = list_entry(el, JSContext, link);
+        if (JS_VALUE_GET_TAG(c->global_obj) != JS_TAG_OBJECT)
+            continue;
+        if (JS_VALUE_GET_OBJ(c->global_obj) == p) {
+            set_value(c, &c->global_obj, js_dup(b));
+        } else if (JS_VALUE_GET_OBJ(c->global_obj) == q) {
+            set_value(c, &c->global_obj, js_dup(a));
+            prs = find_own_property(&pr, p, JS_ATOM_globalThis);
+            if (prs && !(prs->flags & JS_PROP_TMASK))
+                set_value(c, &pr->u.value, js_dup(a));
+        }
+    }
+}
+
+/* Lumen patch: the bytes the heap holds, without JS_ComputeMemoryUsage()'s
+   walk of it. */
+JS_EXTERN size_t JS_GetHeapSize(JSContext *ctx);
+size_t JS_GetHeapSize(JSContext *ctx)
+{
+    return ctx->rt->malloc_state.malloc_size;
 }
 
 /* Lumen patch: the own string property `atom` of `p`, or NULL. */
@@ -20650,14 +20886,6 @@ static bool lumen_is_script_member(JSProperty *pr, int flags)
     return f && js_class_has_bytecode(f->class_id) && !f->u.func.function_bytecode->is_platform;
 }
 
-/* Lumen patch: the bytes the heap holds, without JS_ComputeMemoryUsage()'s
-   walk of it. */
-JS_EXTERN size_t JS_GetHeapSize(JSContext *ctx);
-size_t JS_GetHeapSize(JSContext *ctx)
-{
-    return ctx->rt->malloc_state.malloc_size;
-}
-
 /* Lumen patch: a proxy becomes a link (see lumen_shown_proto()), another
    object keeps its prototype for good, as the window does. */
 JS_EXTERN void JS_MarkLink(JSValueConst obj);
@@ -20717,6 +20945,9 @@ int JS_FixInterface(JSContext *ctx, JSValueConst obj, bool is_ctor, bool lock,
             if (lumen_adopt_member(ctx, &f, p))
                 return -1;
             p->prop[i].u.value = JS_MKPTR(JS_TAG_OBJECT, f);
+            /* (Writes take the slow path: lumen_keep_member().) */
+            if (f->is_member)
+                flags |= JS_PROP_LENGTH;
         }
         if (JS_AtomGetKind(ctx, atom) != JS_ATOM_KIND_STRING) {
             flags &= ~JS_PROP_ENUMERABLE;
@@ -20936,9 +21167,108 @@ static force_inline bool lumen_implements(JSObject *p, JSObject *home)
     }
 }
 
+/* Lumen patch: script replaces what `pr` holds. A member of an interface is
+   remembered: a page that wrapped its own takes another realm's to get at the
+   original (lumen_borrowed_twin()). */
+static no_inline void lumen_keep_member(JSContext *ctx, JSShapeProperty *prs, JSProperty *pr)
+{
+    JSObject *old[2] = { NULL, NULL };
+    int i;
+
+    if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
+        old[0] = pr->u.getset.getter;
+        old[1] = pr->u.getset.setter;
+    } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL &&
+               JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT) {
+        old[0] = JS_VALUE_GET_OBJ(pr->u.value);
+    }
+    for (i = 0; i < 2; i++) {
+        JSContext *realm;
+        JSObject *list;
+        if (!old[i] || !old[i]->is_member || !js_class_has_bytecode(old[i]->class_id))
+            continue;
+        realm = old[i]->u.func.function_bytecode->realm;
+        if (JS_IsUndefined(realm->replaced_members)) {
+            JSValue array = JS_NewArray(realm);
+            if (JS_IsException(array)) {
+                JS_FreeValue(ctx, JS_GetException(realm));
+                return;
+            }
+            realm->replaced_members = array;
+        }
+        list = JS_VALUE_GET_OBJ(realm->replaced_members);
+        if (JS_DefinePropertyValueUint32(realm, realm->replaced_members, list->u.array.count,
+                                         js_dup(JS_MKPTR(JS_TAG_OBJECT, old[i])),
+                                         JS_PROP_C_W_E) < 0)
+            JS_FreeValue(ctx, JS_GetException(realm));
+    }
+}
+
+/* Lumen patch: `f` is a member of an interface that `home`, another realm's,
+   implements, too: that realm's own (owned, or NULL). `object` has the
+   members of a window. */
+static no_inline JSObject *lumen_member_twin(JSContext *ctx, JSObject *f, JSObject *home,
+                                             JSObject *object)
+{
+    JSObject *places[2] = { home, object }, *found = NULL;
+    JSString *name = lumen_own_string(f, JS_ATOM_name), *own;
+    const char *text;
+    int kind = 0, i;
+    uint32_t n;
+    JSAtom key;
+    struct list_head *el;
+
+    if (!name || !(text = JS_ToCString(ctx, JS_MKPTR(JS_TAG_STRING, name))))
+        return NULL;
+    if (!strncmp(text, "get ", 4))
+        kind = 1;
+    else if (!strncmp(text, "set ", 4))
+        kind = 2;
+    key = JS_NewAtom(ctx, kind ? text + 4 : text);
+    JS_FreeCString(ctx, text);
+    if (key == JS_ATOM_NULL)
+        return NULL;
+    for (i = 0; i < 2 && !found; i++) {
+        JSProperty *pr;
+        JSShapeProperty *prs = places[i]->is_exotic ? NULL : find_own_property(&pr, places[i], key);
+        if (!prs)
+            continue;
+        if (kind && (prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET)
+            found = kind == 1 ? pr->u.getset.getter : pr->u.getset.setter;
+        else if (!kind && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL &&
+                 JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT)
+            found = JS_VALUE_GET_OBJ(pr->u.value);
+        if (found && !(js_class_has_bytecode(found->class_id) &&
+                       found->u.func.function_bytecode->is_platform))
+            found = NULL;
+    }
+    JS_FreeAtom(ctx, key);
+    if (!found) {
+        list_for_each(el, &ctx->rt->context_list) {
+            JSContext *c = list_entry(el, JSContext, link);
+            JSObject *list;
+            if (JS_IsUndefined(c->replaced_members))
+                continue;
+            list = JS_VALUE_GET_OBJ(c->replaced_members);
+            for (n = 0; n < list->u.array.count && !found; n++) {
+                JSObject *old = JS_VALUE_GET_OBJ(list->u.array.u.values[n]);
+                if (old->u.func.home_object == home &&
+                    (own = lumen_own_string(old, JS_ATOM_name)) && !js_string_compare(own, name))
+                    found = old;
+            }
+        }
+    }
+    if (!found || found == f)
+        return NULL;
+    js_dup(JS_MKPTR(JS_TAG_OBJECT, found));
+    return found;
+}
+
 /* Lumen patch: the same for an object of another realm or one that stands for
-   another object: 1 yes, 0 no, -1 exception. */
-static no_inline int lumen_implements_slow(JSContext *ctx, JSValueConst this_obj, JSObject *home)
+   another object: 1 yes, 0 no, -1 exception. `*pfound`: the prototype of the
+   other realm that says so. */
+static no_inline int lumen_implements_slow(JSContext *ctx, JSValueConst this_obj, JSObject *home,
+                                           JSObject **pfound)
 {
     JSString *tag = lumen_own_string(home, JS_ATOM_Symbol_toStringTag);
     JSValue v = js_dup(this_obj);
@@ -20959,6 +21289,7 @@ static no_inline int lumen_implements_slow(JSContext *ctx, JSValueConst this_obj
             own = p->is_exotic ? NULL : lumen_own_string(p, JS_ATOM_Symbol_toStringTag);
             if (tag && own && find_own_property1(p, JS_ATOM_constructor) &&
                 !js_string_compare(tag, own)) {
+                *pfound = p;
                 ret = 1;
                 break;
             }
@@ -20978,11 +21309,12 @@ static no_inline int lumen_implements_slow(JSContext *ctx, JSValueConst this_obj
    constructor runs, with Blink's messages. The browser's own calls are not
    checked. Returns 1 with the result in `*pret` when the call ends here. */
 static no_inline int lumen_refuse_call(JSContext *ctx, JSObject *f, JSValueConst this_obj,
-                                       int argc, int needed, bool construct, bool receiver,
-                                       JSValue *pret)
+                                       int argc, JSValueConst *argv, int needed,
+                                       bool construct, bool receiver, JSValue *pret)
 {
     JSContext *realm = f->u.func.function_bytecode->realm;
     JSObject *home = f->u.func.home_object;
+    JSObject *other = NULL;
     JSString *name = lumen_own_string(f, JS_ATOM_name), *of;
     bool promise = f->returns_promise || f->class_id == JS_CLASS_ASYNC_FUNCTION;
     JSValue err;
@@ -21006,13 +21338,23 @@ static no_inline int lumen_refuse_call(JSContext *ctx, JSObject *f, JSValueConst
     }
     if (receiver) {
         ok = JS_VALUE_GET_TAG(this_obj) != JS_TAG_OBJECT ? 0 :
-            lumen_implements_slow(ctx, this_obj, home);
+            lumen_implements_slow(ctx, this_obj, home, &other);
         if (ok < 0) {
             *pret = JS_EXCEPTION;
             return 1;
         }
-        if (ok && argc >= needed)
-            return 0;
+        if (ok && argc >= needed) {
+            /* Borrowed from another realm: it works on that realm's
+               document, the object's own does what is asked. (An adopted
+               node's is not its prototype's: lumen_adopted_twin().) */
+            JSObject *twin = other && !JS_VALUE_GET_OBJ(this_obj)->is_adopted ? lumen_member_twin(ctx, f, other, JS_VALUE_GET_OBJ(this_obj)) : NULL;
+            if (!twin)
+                return 0;
+            *pret = JS_CallInternal(ctx, JS_MKPTR(JS_TAG_OBJECT, twin), this_obj, JS_UNDEFINED,
+                                    argc, argv, 0);
+            JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, twin));
+            return 1;
+        }
         receiver = !ok;
     }
     of = lumen_own_string(home, home->is_constructor ? JS_ATOM_name : JS_ATOM_Symbol_toStringTag);
@@ -21043,7 +21385,8 @@ static no_inline int lumen_refuse_call(JSContext *ctx, JSObject *f, JSValueConst
 }
 
 static force_inline int lumen_check_member(JSContext *ctx, JSObject *f, JSValueConst this_obj,
-                                           int argc, int flags, JSValue *pret)
+                                           int argc, JSValueConst *argv, int flags,
+                                           JSValue *pret)
 {
     JSObject *home = f->u.func.home_object;
     bool construct = (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0, receiver = false;
@@ -21071,7 +21414,7 @@ static force_inline int lumen_check_member(JSContext *ctx, JSObject *f, JSValueC
         if (likely(!receiver && argc >= needed))
             return 0;
     }
-    return lumen_refuse_call(ctx, f, this_obj, argc, needed, construct, receiver, pret);
+    return lumen_refuse_call(ctx, f, this_obj, argc, argv, needed, construct, receiver, pret);
 }
 
 static no_inline int lumen_ask_late_own(JSContext *ctx, JSObject *p, JSAtom prop,
@@ -21321,7 +21664,7 @@ static JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst f
         }
     }
     p = JS_VALUE_GET_OBJ(func_obj);
-    if (p->is_member && lumen_check_member(caller_ctx, p, this_obj, argc, flags, &ret_val))
+    if (p->is_member && lumen_check_member(caller_ctx, p, this_obj, argc, argv, flags, &ret_val))
         return ret_val;
     if (unlikely(p->class_id != JS_CLASS_BYTECODE_FUNCTION)) {
         JSClassCall *call_func;
@@ -21912,6 +22255,7 @@ static JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst f
 
         CASE(OP_throw):
             JS_Throw(ctx, *--sp);
+            js_note_throw(ctx, b, pc - b->byte_code_buf - 1);
             goto exception;
 
         CASE(OP_throw_error):
@@ -25756,6 +26100,8 @@ typedef struct JSParseState {
     int unnamed_count, unnamed_size, unnamed_base;
     uint32_t *units; /* bytes of a character beyond its first UTF-16 unit, summed up
                         before each block of COL_BLOCK bytes; NULL if ASCII */
+    JSFunctionDef *last_loc_func; /* what emit_source_loc_at() wrote last ends here */
+    size_t last_loc_end;
     JSFunctionDef *stmt_func;
     int stmt_pc; /* where a statement's code starts in it */
     int stmt_line_num, stmt_col_num;
@@ -27408,9 +27754,14 @@ static void emit_source_loc_at(JSParseState *s, int line_num, int col_num)
     JSFunctionDef *fd = s->cur_func;
     DynBuf *bc = &fd->byte_code;
 
-    dbuf_putc(bc, OP_source_loc);
-    dbuf_put_u32(bc, line_num);
-    dbuf_put_u32(bc, col_num);
+    if (unlikely(bc->allocated_size - bc->size < 9) && dbuf_claim(bc, 9))
+        return;
+    bc->buf[bc->size] = OP_source_loc;
+    put_u32(bc->buf + bc->size + 1, line_num);
+    put_u32(bc->buf + bc->size + 5, col_num);
+    bc->size += 9;
+    s->last_loc_func = fd;
+    s->last_loc_end = bc->size;
 }
 
 #define COL_BLOCK 256
@@ -27492,7 +27843,7 @@ static void js_patch_op_loc(JSParseState *s, int ofs, int line_num, int col_num)
 static void js_drop_op_loc(JSParseState *s)
 {
     DynBuf *bc = &s->cur_func->byte_code;
-    if (!s->is_platform && bc->size >= 9 && bc->buf[bc->size - 9] == OP_source_loc)
+    if (!s->is_platform && s->last_loc_func == s->cur_func && s->last_loc_end == bc->size)
         bc->size -= 9;
 }
 
@@ -30110,7 +30461,6 @@ static __exception int js_parse_expr_paren(JSParseState *s)
 
 static int js_unsupported_keyword(JSParseState *s, JSAtom atom)
 {
-    char buf[ATOM_GET_STR_BUF_SIZE];
     return js_parse_unexpected(s);
 }
 
@@ -33252,6 +33602,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             goto fail;
         break;
     case TOK_THROW:
+        {
+        int line_num = s->token.line_num, col_num = js_col(s);
         if (next_token(s))
             goto fail;
         if (s->got_lf) {
@@ -33260,9 +33612,11 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
         }
         if (js_parse_expr(s))
             goto fail;
+        emit_op_loc_at(s, line_num, col_num);
         emit_op(s, OP_throw);
         if (js_parse_expect_semi(s))
             goto fail;
+        }
         break;
     case TOK_AWAIT:
         /* Check for 'await using' declaration */
@@ -38748,7 +39102,27 @@ typedef struct CodeContext {
 #define M3(op1, op2, op3)       ((uint32_t)(op1) | ((uint32_t)(op2) << 8) | ((uint32_t)(op3) << 16))
 #define M4(op1, op2, op3, op4)  ((uint32_t)(op1) | ((uint32_t)(op2) << 8) | ((uint32_t)(op3) << 16) | ((uint32_t)(op4) << 24))
 
-static bool code_match(CodeContext *s, int pos, ...)
+/* Lumen patch: whether the next instruction can be 'op1' (one or up to four
+   opcodes): most calls of code_match() end here. */
+static force_inline bool code_starts(const CodeContext *s, int pos, uint32_t op1)
+{
+    int op;
+    for (;;) {
+        if (pos >= s->bc_len)
+            return false;
+        op = s->bc_buf[pos];
+        if (op != OP_source_loc)
+            break;
+        pos += 9;
+    }
+    return op == (uint8_t)op1 ||
+        (op1 > 0xff && (op == (uint8_t)(op1 >> 8) || op == (uint8_t)(op1 >> 16) || op == (uint8_t)(op1 >> 24)));
+}
+
+#define code_match(s, pos, op1, ...) \
+    (code_starts(s, pos, op1) && code_match_all(s, pos, op1, __VA_ARGS__))
+
+static bool code_match_all(CodeContext *s, int pos, ...)
 {
     const uint8_t *tab = s->bc_buf;
     int op, len, op1, line_num, col_num, pos_next;
@@ -39166,7 +39540,11 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
             line_num = get_u32(bc_buf + pos + 1);
             col_num = get_u32(bc_buf + pos + 5);
             s->source_loc_size++;
-            goto no_change;
+            if (unlikely(bc_out.allocated_size - bc_out.size < 9))
+                goto no_change;
+            memcpy(bc_out.buf + bc_out.size, bc_buf + pos, 9);
+            bc_out.size += 9;
+            break;
 
         case OP_eval: /* convert scope index to adjusted variable index */
             {
@@ -55284,6 +55662,7 @@ typedef struct {
 
 typedef struct JSONParseRecord {
     JSValue value;
+    struct JSONParseRecord *parent; /* while it is freed */
     union {
         JSONParseRecordObject obj;
         struct {
@@ -55407,214 +55786,189 @@ static JSONParseRecord *json_parse_record_find(JSContext *ctx, JSONParseRecord *
 
 static void json_free_parse_record(JSContext *ctx, JSONParseRecord *pr)
 {
-    int i;
+    JSONParseRecord *top = pr, *child;
     if (!pr)
         return;
-    if (JS_IsObject(pr->value)) {
-        if (js_is_array(ctx, pr->value)) {
-            for(i = 0; i < pr->u.array.count; i++) {
-                json_free_parse_record(ctx, &pr->u.array.elements[i]);
+    pr->parent = NULL;
+    /* (without recursion: the nesting is the page's choice) */
+    for (;;) {
+        child = NULL;
+        if (JS_IsObject(pr->value)) {
+            if (js_is_array(ctx, pr->value)) {
+                if (pr->u.array.count > 0)
+                    child = &pr->u.array.elements[--pr->u.array.count];
+                else
+                    js_free(ctx, pr->u.array.elements);
+            } else if (pr->u.obj.count > 0) {
+                JSONParseRecordEntry *entry = &pr->u.obj.entries[--pr->u.obj.count];
+                JS_FreeAtom(ctx, entry->atom);
+                child = &entry->parse_record;
+            } else {
+                js_free(ctx, pr->u.obj.entries);
+                js_free(ctx, pr->u.obj.hash_table);
             }
-            js_free(ctx, pr->u.array.elements);
-        } else {
-            for(i = 0; i < pr->u.obj.count; i++) {
-                JS_FreeAtom(ctx, pr->u.obj.entries[i].atom);
-                json_free_parse_record(ctx, &pr->u.obj.entries[i].parse_record);
-            }
-            js_free(ctx, pr->u.obj.entries);
-            js_free(ctx, pr->u.obj.hash_table);
         }
+        if (child) {
+            child->parent = pr;
+            pr = child;
+            continue;
+        }
+        JS_FreeValue(ctx, pr->value);
+        pr->value = JS_UNDEFINED; /* fail safe */
+        if (pr == top)
+            break;
+        pr = pr->parent;
     }
-    JS_FreeValue(ctx, pr->value);
-    pr->value = JS_UNDEFINED; /* fail safe */
 }
-
 /* 'pr' can be NULL */
+/* an object or array whose members are being read */
+typedef struct {
+    JSValue val;
+    JSAtom name; /* of the member, in an object */
+    bool is_array;
+    uint32_t idx; /* of the element, in an array */
+    int pr_size;
+    JSONParseRecord *pr;
+} JSONParseFrame;
+
 static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
 {
     JSContext *ctx = s->ctx;
+    /* (Without recursion: the nesting is the page's choice.) */
+    JSONParseFrame *stack = NULL, *f;
+    JSONParseRecord *top = pr;
     JSValue val = JS_NULL;
-    int ret;
+    int depth = 0, size = 0, ret;
 
-    if (js_check_stack_overflow(ctx->rt, 0)) {
-        return JS_ThrowStackOverflow(ctx);
-    }
-
-    if (pr) {
+    if (pr)
         pr->value = JS_UNDEFINED;
-    }
-
-    switch(s->token.val) {
-    case '{':
-        {
-            JSValue prop_val;
-            JSAtom prop_name;
-            JSONParseRecord *pr1;
-            int pr_size;
-
-            if (json_next_token(s))
+    for (;;) {
+        switch (s->token.val) {
+        case '{':
+        case '[':
+            if (depth == size &&
+                js_resize_array(ctx, (void **)&stack, sizeof(*stack), &size, depth + 1))
                 goto fail;
-            val = JS_NewObject(ctx);
-            if (JS_IsException(val))
+            f = &stack[depth];
+            f->is_array = s->token.val == '[';
+            f->val = f->is_array ? JS_NewArray(ctx) : JS_NewObject(ctx);
+            if (JS_IsException(f->val))
                 goto fail;
+            f->name = JS_ATOM_NULL;
+            f->idx = 0;
+            f->pr_size = 0;
+            f->pr = pr;
+            depth++;
             if (pr) {
-                json_parse_record_init_obj(ctx, pr, val);
-                pr_size = 0;
-            }
-            if (s->token.val != '}') {
-                bool is_first;
-                for(is_first = true;; is_first = false) {
-                    if (s->token.val == TOK_STRING) {
-                        prop_name = JS_ValueToAtom(ctx, s->token.u.str.str);
-                        if (prop_name == JS_ATOM_NULL)
-                            goto fail;
-                    } else {
-                        json_parse_error(s, s->token.ptr, is_first ? "Expected property name or '}' in" :
-                                         "Expected double-quoted property name in");
-                        goto fail;
-                    }
-                    if (json_next_token(s))
-                        goto fail1;
-                    if (s->token.val != ':') {
-                        json_parse_error(s, s->token.ptr, "Expected ':' after property name in");
-                        goto fail1;
-                    }
-                    if (json_next_token(s))
-                        goto fail1;
-                    if (pr) {
-                        pr1 = json_parse_record_add(ctx, pr, prop_name, &pr_size);
-                        if (!pr1)
-                            goto fail1;
-                    } else {
-                        pr1 = NULL;
-                    }
-                    prop_val = json_parse_value(s, pr1);
-                    if (JS_IsException(prop_val)) {
-                    fail1:
-                        JS_FreeAtom(ctx, prop_name);
-                        goto fail;
-                    }
-                    ret = JS_DefinePropertyValue(ctx, val, prop_name,
-                                                 prop_val, JS_PROP_C_W_E);
-                    JS_FreeAtom(ctx, prop_name);
-                    if (ret < 0)
-                        goto fail;
-
-                    if (s->token.val == '}')
-                        break;
-                    if (s->token.val != ',') {
-                        json_parse_error(s, s->token.ptr, "Expected ',' or '}' after property value in");
-                        goto fail;
-                    }
-                    if (json_next_token(s))
-                        goto fail;
-                }
+                if (f->is_array)
+                    json_parse_record_init_array(ctx, pr, f->val);
+                else
+                    json_parse_record_init_obj(ctx, pr, f->val);
             }
             if (json_next_token(s))
                 goto fail;
+            if (s->token.val != (f->is_array ? ']' : '}'))
+                goto member;
+            goto end;
+        case TOK_STRING:
+            val = js_dup(s->token.u.str.str);
+            break;
+        case TOK_NUMBER:
+            val = s->token.u.num.val;
+            break;
+        case TOK_IDENT:
+            if (s->token.u.ident.atom == JS_ATOM_null)
+                val = JS_NULL;
+            else
+                val = js_bool(s->token.u.ident.atom == JS_ATOM_true);
+            break;
+        default:
+            json_parse_unexpected(s, s->token.ptr);
+            goto fail;
         }
-        break;
-    case '[':
-        {
-            JSValue el;
-            uint32_t idx;
-            JSONParseRecord *pr1;
-            int pr_size;
-
-            if (json_next_token(s))
-                goto fail;
-            val = JS_NewArray(ctx);
-            if (JS_IsException(val))
-                goto fail;
-            if (pr) {
-                json_parse_record_init_array(ctx, pr, val);
-                pr_size = 0;
-            }
-            if (s->token.val != ']') {
-                for(idx = 0;; idx++) {
-                    if (pr) {
-                        if (js_resize_array(ctx, (void **)&pr->u.array.elements, sizeof(pr->u.array.elements[0]),
-                                            &pr_size, pr->u.array.count + 1))
-                            goto fail;
-                        pr1 = &pr->u.array.elements[pr->u.array.count++];
-                        pr1->value = JS_UNDEFINED;
-                    } else {
-                        pr1 = NULL;
-                    }
-                    el = json_parse_value(s, pr1);
-                    if (JS_IsException(el))
-                        goto fail;
-                    ret = JS_DefinePropertyValueUint32(ctx, val, idx, el, JS_PROP_C_W_E);
-                    if (ret < 0)
-                        goto fail;
-                    if (s->token.val == ']')
-                        break;
-                    if (s->token.val != ',') {
-                        json_parse_error(s, s->token.ptr, "Expected ',' or ']' after array element in");
-                        goto fail;
-                    }
-                    if (json_next_token(s))
-                        goto fail;
-                }
-            }
-            if (json_next_token(s))
-                goto fail;
-        }
-        break;
-    case TOK_STRING:
-        val = js_dup(s->token.u.str.str);
         if (pr) {
             json_parse_record_init_primitive(ctx, pr, val,
                                              s->token.ptr - s->buf_start,
                                              s->buf_ptr - s->token.ptr);
         }
-        if (json_next_token(s))
+        if (json_next_token(s)) {
+            JS_FreeValue(ctx, val);
             goto fail;
-        break;
-    case TOK_NUMBER:
-        val = s->token.u.num.val;
-        if (pr) {
-            json_parse_record_init_primitive(ctx, pr, val,
-                                             s->token.ptr - s->buf_start,
-                                             s->buf_ptr - s->token.ptr);
         }
-        if (json_next_token(s))
-            goto fail;
-        break;
-    case TOK_IDENT:
-        if (s->token.u.ident.atom == JS_ATOM_false ||
-            s->token.u.ident.atom == JS_ATOM_true) {
-            val = js_bool(s->token.u.ident.atom == JS_ATOM_true);
-            if (pr) {
-                json_parse_record_init_primitive(ctx, pr, val,
-                                                 s->token.ptr - s->buf_start,
-                                                 s->buf_ptr - s->token.ptr);
-            }
-        } else if (s->token.u.ident.atom == JS_ATOM_null) {
-            val = JS_NULL;
-            if (pr) {
-                json_parse_record_init_primitive(ctx, pr, val,
-                                                 s->token.ptr - s->buf_start,
-                                                 s->buf_ptr - s->token.ptr);
-            }
+    store:
+        /* 'val' is complete */
+        if (depth == 0)
+            break;
+        f = &stack[depth - 1];
+        if (f->is_array) {
+            ret = JS_DefinePropertyValueUint32(ctx, f->val, f->idx++, val, JS_PROP_C_W_E);
         } else {
-            goto def_token;
+            ret = JS_DefinePropertyValue(ctx, f->val, f->name, val, JS_PROP_C_W_E);
+            JS_FreeAtom(ctx, f->name);
+            f->name = JS_ATOM_NULL;
+        }
+        if (ret < 0)
+            goto fail;
+        if (s->token.val == (f->is_array ? ']' : '}')) {
+        end:
+            if (json_next_token(s))
+                goto fail;
+            val = f->val;
+            depth--;
+            goto store;
+        }
+        if (s->token.val != ',') {
+            json_parse_error(s, s->token.ptr, f->is_array ? "Expected ',' or ']' after array element in" :
+                             "Expected ',' or '}' after property value in");
+            goto fail;
         }
         if (json_next_token(s))
             goto fail;
-        break;
-    default:
-    def_token:
-        json_parse_unexpected(s, s->token.ptr);
-        goto fail;
+    member:
+        pr = f->pr;
+        if (f->is_array) {
+            if (pr) {
+                if (js_resize_array(ctx, (void **)&pr->u.array.elements, sizeof(pr->u.array.elements[0]),
+                                    &f->pr_size, pr->u.array.count + 1))
+                    goto fail;
+                pr = &pr->u.array.elements[pr->u.array.count++];
+                pr->value = JS_UNDEFINED;
+            }
+            continue;
+        }
+        if (s->token.val != TOK_STRING) {
+            json_parse_error(s, s->token.ptr, JS_VALUE_GET_OBJ(f->val)->shape->prop_count == 0 ?
+                             "Expected property name or '}' in" :
+                             "Expected double-quoted property name in");
+            goto fail;
+        }
+        f->name = JS_ValueToAtom(ctx, s->token.u.str.str);
+        if (f->name == JS_ATOM_NULL || json_next_token(s))
+            goto fail;
+        if (s->token.val != ':') {
+            json_parse_error(s, s->token.ptr, "Expected ':' after property name in");
+            goto fail;
+        }
+        if (json_next_token(s))
+            goto fail;
+        if (pr) {
+            pr = json_parse_record_add(ctx, pr, f->name, &f->pr_size);
+            if (!pr)
+                goto fail;
+        }
     }
+    js_free(ctx, stack);
     return val;
  fail:
-    json_free_parse_record(ctx, pr);
-    JS_FreeValue(ctx, val);
+    while (depth > 0) {
+        f = &stack[--depth];
+        JS_FreeAtom(ctx, f->name);
+        JS_FreeValue(ctx, f->val);
+    }
+    js_free(ctx, stack);
+    json_free_parse_record(ctx, top);
     return JS_EXCEPTION;
 }
-
 static JSValue JS_ParseJSON_internal(JSContext *ctx, const char *buf, size_t buf_len,
                                      const char *filename, JSONParseRecord *pr)
 {
@@ -55875,9 +56229,24 @@ static JSValue js_json_rawJSON(JSContext *ctx, JSValueConst this_val,
     return JS_EXCEPTION;
 }
 
+/* an object or array being written */
+typedef struct {
+    JSValue val;
+    JSValue tab; /* the keys, for an object */
+    JSValue indent, sep; /* undefined without indentation */
+    int64_t i, len;
+    bool is_array;
+    bool has_content;
+    bool marks; /* set 'is_in_json' of 'val' */
+} JSONFrame;
+
+#define JS_JSON_SLOW_DEPTH 5000
+
 typedef struct JSONStringifyContext {
     JSValueConst replacer_func;
-    JSValue stack;
+    JSONFrame *stack;
+    int depth, size;
+    bool ran_code; /* of the page: toJSON() or a replacer */
     JSValue property_list;
     JSValue gap;
     JSValue empty;
@@ -55890,19 +56259,33 @@ static JSValue JS_ToQuotedStringFree(JSContext *ctx, JSValue val) {
     return r;
 }
 
+/* 'fn' of the page, with the key as a string */
+static JSValue js_json_call(JSContext *ctx, JSONStringifyContext *jsc, JSValueConst fn,
+                            JSValueConst this_val, JSValueConst key, int argc, JSValueConst val)
+{
+    JSValue name = JS_ToString(ctx, key), ret;
+    JSValueConst args[2] = { name, val };
+    if (JS_IsException(name))
+        return JS_EXCEPTION;
+    jsc->ran_code = true;
+    ret = JS_Call(ctx, fn, this_val, argc, args);
+    JS_FreeValue(ctx, name);
+    return ret;
+}
+
 static JSValue js_json_check(JSContext *ctx, JSONStringifyContext *jsc,
                              JSValueConst holder, JSValue val,
                              JSValueConst key)
 {
     JSValue v;
-    JSValueConst args[2];
 
     if (JS_IsObject(val) || JS_IsBigInt(val)) {
 		JSValue f = JS_GetProperty(ctx, val, JS_ATOM_toJSON);
 		if (JS_IsException(f))
 			goto exception;
 		if (JS_IsFunction(ctx, f)) {
-			v = JS_CallFree(ctx, f, val, 1, &key);
+			v = js_json_call(ctx, jsc, f, val, key, 1, JS_UNDEFINED);
+			JS_FreeValue(ctx, f);
 			JS_FreeValue(ctx, val);
 			val = v;
 			if (JS_IsException(val))
@@ -55913,9 +56296,7 @@ static JSValue js_json_check(JSContext *ctx, JSONStringifyContext *jsc,
 	}
 
     if (!JS_IsUndefined(jsc->replacer_func)) {
-        args[0] = key;
-        args[1] = val;
-        v = JS_Call(ctx, jsc->replacer_func, holder, 2, args);
+        v = js_json_call(ctx, jsc, jsc->replacer_func, holder, key, 2, val);
         JS_FreeValue(ctx, val);
         val = v;
         if (JS_IsException(val))
@@ -55987,19 +56368,16 @@ static void js_put_json_object(JSContext *ctx, DynBuf *d, JSValueConst obj)
     dbuf_printf(d, "object with constructor '%s'", name ? name : "Object");
 }
 
-/* 'val' is already on the 'stack' of objects being written */
-static void js_throw_circular(JSContext *ctx, JSValueConst stack, JSValueConst val)
+/* 'val' is already on the stack of objects being written, at 'start' */
+static void js_throw_circular(JSContext *ctx, JSONStringifyContext *jsc, int start, JSValueConst val)
 {
-    JSObject *p = JS_VALUE_GET_OBJ(stack);
-    JSValue *tab = p->u.array.u.values;
-    int n = p->u.array.count, start = 0, i;
+    JSONFrame *tab = jsc->stack;
+    int n = jsc->depth, i;
     DynBuf d;
 
     js_dbuf_init(ctx, &d);
-    while (start < n - 1 && !js_same_value(ctx, tab[start], val))
-        start++;
     dbuf_putstr(&d, "\n    --> starting at ");
-    js_put_json_object(ctx, &d, tab[start]);
+    js_put_json_object(ctx, &d, tab[start].val);
     for (i = start + 1; i < n; i++) {
         /* two objects, "..." and the last one */
         if (i == start + 3 && i < n - 1) {
@@ -56007,12 +56385,12 @@ static void js_throw_circular(JSContext *ctx, JSValueConst stack, JSValueConst v
             i = n - 1;
         }
         dbuf_putstr(&d, "\n    |     ");
-        js_put_json_key(ctx, &d, tab[i - 1], tab[i]);
+        js_put_json_key(ctx, &d, tab[i - 1].val, tab[i].val);
         dbuf_putstr(&d, " -> ");
-        js_put_json_object(ctx, &d, tab[i]);
+        js_put_json_object(ctx, &d, tab[i].val);
     }
     dbuf_putstr(&d, "\n    --- ");
-    js_put_json_key(ctx, &d, tab[n - 1], val);
+    js_put_json_key(ctx, &d, tab[n - 1].val, val);
     dbuf_putstr(&d, " closes the circle");
     dbuf_putc(&d, '\0');
     if (dbuf_error(&d))
@@ -56022,204 +56400,207 @@ static void js_throw_circular(JSContext *ctx, JSValueConst stack, JSValueConst v
     dbuf_free(&d);
 }
 
-static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
-                          JSValueConst holder, JSValue val,
-                          JSValueConst indent)
+
+static int js_json_push(JSContext *ctx, JSONStringifyContext *jsc, JSValue val)
 {
-    JSValue indent1, sep, sep1, tab, v, prop;
-    JSObject *p;
-    int64_t i, len;
-    int cl, ret;
-    bool has_content;
+    JSObject *p = JS_VALUE_GET_OBJ(val);
+    JSONFrame *f;
+    JSValueConst indent;
+    int i, ret;
 
-    indent1 = JS_UNDEFINED;
-    sep = JS_UNDEFINED;
-    sep1 = JS_UNDEFINED;
-    tab = JS_UNDEFINED;
-    prop = JS_UNDEFINED;
-
-    if (js_check_stack_overflow(ctx->rt, 0)) {
+    if (p->is_in_json) {
+        /* (or in another JSON.stringify() around this one) */
+        for (i = jsc->depth - 1; i >= 0; i--) {
+            if (JS_VALUE_GET_OBJ(jsc->stack[i].val) == p) {
+                js_throw_circular(ctx, jsc, i, val);
+                goto fail;
+            }
+        }
+    }
+    /* Code of the page may go deeper without end, and indentation takes
+       memory by the square of the depth. */
+    if (jsc->depth >= JS_JSON_SLOW_DEPTH && (jsc->ran_code || !JS_IsEmptyString(jsc->gap))) {
         JS_ThrowStackOverflow(ctx);
-        goto exception;
+        goto fail;
     }
+    if (jsc->depth == jsc->size &&
+        js_resize_array(ctx, (void **)&jsc->stack, sizeof(jsc->stack[0]), &jsc->size, jsc->depth + 1))
+        goto fail;
+    f = &jsc->stack[jsc->depth];
+    indent = jsc->depth ? jsc->stack[jsc->depth - 1].indent : jsc->empty;
+    f->val = val;
+    f->tab = JS_UNDEFINED;
+    f->indent = JS_UNDEFINED;
+    f->sep = JS_UNDEFINED;
+    f->i = f->len = 0;
+    f->has_content = false;
+    f->marks = !p->is_in_json;
+    p->is_in_json = 1;
+    jsc->depth++;
+    if (!JS_IsEmptyString(jsc->gap)) {
+        f->indent = JS_ConcatString(ctx, js_dup(indent), js_dup(jsc->gap));
+        if (JS_IsException(f->indent))
+            return -1;
+        f->sep = JS_ConcatString3(ctx, "\n", js_dup(f->indent), "");
+        if (JS_IsException(f->sep))
+            return -1;
+    }
+    ret = js_is_array(ctx, val);
+    if (ret < 0)
+        return -1;
+    f->is_array = ret;
+    if (ret) {
+        if (js_get_length64(ctx, &f->len, val))
+            return -1;
+    } else {
+        if (!JS_IsUndefined(jsc->property_list))
+            f->tab = js_dup(jsc->property_list);
+        else
+            f->tab = js_object_keys(ctx, JS_UNDEFINED, 1, vc(&val),
+                                    JS_ITERATOR_KIND_KEY);
+        if (JS_IsException(f->tab) || js_get_length64(ctx, &f->len, f->tab))
+            return -1;
+    }
+    string_buffer_putc8(jsc->b, ret ? '[' : '{');
+    return 0;
+ fail:
+    JS_FreeValue(ctx, val);
+    return -1;
+}
 
+static void js_json_pop(JSContext *ctx, JSONStringifyContext *jsc)
+{
+    JSONFrame *f = &jsc->stack[--jsc->depth];
+    if (f->marks)
+        JS_VALUE_GET_OBJ(f->val)->is_in_json = 0;
+    JS_FreeValue(ctx, f->val);
+    JS_FreeValue(ctx, f->tab);
+    JS_FreeValue(ctx, f->indent);
+    JS_FreeValue(ctx, f->sep);
+}
+
+/* Writes 'val', or starts an object. */
+static int js_json_write(JSContext *ctx, JSONStringifyContext *jsc, JSValue val)
+{
     if (JS_IsObject(val)) {
-        p = JS_VALUE_GET_OBJ(val);
-        cl = p->class_id;
-        if (cl == JS_CLASS_STRING) {
+        JSObject *p = JS_VALUE_GET_OBJ(val);
+        switch (p->class_id) {
+        case JS_CLASS_STRING:
             val = JS_ToStringFree(ctx, val);
-            if (JS_IsException(val))
-                goto exception;
-            goto concat_primitive;
-        } else if (cl == JS_CLASS_NUMBER) {
+            break;
+        case JS_CLASS_NUMBER:
             val = JS_ToNumberFree(ctx, val);
-            if (JS_IsException(val))
-                goto exception;
-            goto concat_primitive;
-        } else if (cl == JS_CLASS_BOOLEAN || cl == JS_CLASS_BIG_INT) {
+            break;
+        case JS_CLASS_BOOLEAN:
+        case JS_CLASS_BIG_INT:
             set_value(ctx, &val, js_dup(p->u.object_data));
-            goto concat_primitive;
-        } else if (cl == JS_CLASS_RAWJSON) {
-            JSValue val1;
-            val1 = JS_GetProperty(ctx, val, JS_ATOM_rawJSON);
-            if (JS_IsException(val1))
-                goto exception;
-            JS_FreeValue(ctx, val);
-            val = val1;
-            goto concat_value;
-        }
-        v = js_array_includes(ctx, jsc->stack, 1, vc(&val));
-        if (JS_IsException(v))
-            goto exception;
-        if (JS_ToBoolFree(ctx, v)) {
-            js_throw_circular(ctx, jsc->stack, val);
-            goto exception;
-        }
-        indent1 = JS_ConcatString(ctx, js_dup(indent), js_dup(jsc->gap));
-        if (JS_IsException(indent1))
-            goto exception;
-        if (!JS_IsEmptyString(jsc->gap)) {
-            sep = JS_ConcatString3(ctx, "\n", js_dup(indent1), "");
-            if (JS_IsException(sep))
-                goto exception;
-            sep1 = js_new_string8(ctx, " ");
-            if (JS_IsException(sep1))
-                goto exception;
-        } else {
-            sep = js_dup(jsc->empty);
-            sep1 = js_dup(jsc->empty);
-        }
-        v = js_array_push(ctx, jsc->stack, 1, vc(&val), 0);
-        if (check_exception_free(ctx, v))
-            goto exception;
-        ret = js_is_array(ctx, val);
-        if (ret < 0)
-            goto exception;
-        if (ret) {
-            if (js_get_length64(ctx, &len, val))
-                goto exception;
-            string_buffer_putc8(jsc->b, '[');
-            for(i = 0; i < len; i++) {
-                if (i > 0)
-                    string_buffer_putc8(jsc->b, ',');
-                string_buffer_concat_value(jsc->b, sep);
-                v = JS_GetPropertyInt64(ctx, val, i);
-                if (JS_IsException(v))
-                    goto exception;
-                /* XXX: could do this string conversion only when needed */
-                prop = JS_ToStringFree(ctx, js_int64(i));
-                if (JS_IsException(prop)) {
-                    JS_FreeValue(ctx, v);
-                    goto exception;
-                }
-                v = js_json_check(ctx, jsc, val, v, prop);
-                JS_FreeValue(ctx, prop);
-                prop = JS_UNDEFINED;
-                if (JS_IsException(v))
-                    goto exception;
-                if (JS_IsUndefined(v))
-                    v = JS_NULL;
-                if (js_json_to_str(ctx, jsc, val, v, indent1))
-                    goto exception;
+            break;
+        case JS_CLASS_RAWJSON:
+            {
+                JSValue raw = JS_GetProperty(ctx, val, JS_ATOM_rawJSON);
+                JS_FreeValue(ctx, val);
+                return string_buffer_concat_value_free(jsc->b, raw);
             }
-            if (len > 0 && !JS_IsEmptyString(jsc->gap)) {
-                string_buffer_putc8(jsc->b, '\n');
-                string_buffer_concat_value(jsc->b, indent);
-            }
-            string_buffer_putc8(jsc->b, ']');
-        } else {
-            if (!JS_IsUndefined(jsc->property_list))
-                tab = js_dup(jsc->property_list);
-            else
-                tab = js_object_keys(ctx, JS_UNDEFINED, 1, vc(&val),
-                                     JS_ITERATOR_KIND_KEY);
-            if (JS_IsException(tab))
-                goto exception;
-            if (js_get_length64(ctx, &len, tab))
-                goto exception;
-            string_buffer_putc8(jsc->b, '{');
-            has_content = false;
-            for(i = 0; i < len; i++) {
-                JS_FreeValue(ctx, prop);
-                prop = JS_GetPropertyInt64(ctx, tab, i);
-                if (JS_IsException(prop))
-                    goto exception;
-                v = JS_GetPropertyValue(ctx, val, js_dup(prop));
-                if (JS_IsException(v))
-                    goto exception;
-                v = js_json_check(ctx, jsc, val, v, prop);
-                if (JS_IsException(v))
-                    goto exception;
-                if (!JS_IsUndefined(v)) {
-                    if (has_content)
-                        string_buffer_putc8(jsc->b, ',');
-                    prop = JS_ToQuotedStringFree(ctx, prop);
-                    if (JS_IsException(prop)) {
-                        JS_FreeValue(ctx, v);
-                        goto exception;
-                    }
-                    string_buffer_concat_value(jsc->b, sep);
-                    string_buffer_concat_value(jsc->b, prop);
-                    string_buffer_putc8(jsc->b, ':');
-                    string_buffer_concat_value(jsc->b, sep1);
-                    if (js_json_to_str(ctx, jsc, val, v, indent1))
-                        goto exception;
-                    has_content = true;
-                }
-            }
-            if (has_content && JS_VALUE_GET_STRING(jsc->gap)->len != 0) {
-                string_buffer_putc8(jsc->b, '\n');
-                string_buffer_concat_value(jsc->b, indent);
-            }
-            string_buffer_putc8(jsc->b, '}');
+        default:
+            return js_json_push(ctx, jsc, val);
         }
-        if (check_exception_free(ctx, js_array_pop(ctx, jsc->stack, 0, NULL, 0)))
-            goto exception;
-        JS_FreeValue(ctx, val);
-        JS_FreeValue(ctx, tab);
-        JS_FreeValue(ctx, sep);
-        JS_FreeValue(ctx, sep1);
-        JS_FreeValue(ctx, indent1);
-        JS_FreeValue(ctx, prop);
-        return 0;
     }
- concat_primitive:
     switch (JS_VALUE_GET_NORM_TAG(val)) {
     case JS_TAG_STRING:
     case JS_TAG_STRING_ROPE:
         val = JS_ToQuotedStringFree(ctx, val);
-        if (JS_IsException(val))
-            goto exception;
-        goto concat_value;
+        break;
     case JS_TAG_FLOAT64:
-        if (!isfinite(JS_VALUE_GET_FLOAT64(val))) {
+        if (!isfinite(JS_VALUE_GET_FLOAT64(val)))
             val = JS_NULL;
-        }
-        goto concat_value;
+        break;
     case JS_TAG_INT:
     case JS_TAG_BOOL:
     case JS_TAG_NULL:
-    concat_value:
-        return string_buffer_concat_value_free(jsc->b, val);
+    case JS_TAG_EXCEPTION:
+        break;
     case JS_TAG_SHORT_BIG_INT:
     case JS_TAG_BIG_INT:
+        JS_FreeValue(ctx, val);
         JS_ThrowTypeError(ctx, "Do not know how to serialize a BigInt");
-        goto exception;
+        return -1;
     default:
         JS_FreeValue(ctx, val);
         return 0;
     }
-
-exception:
-    JS_FreeValue(ctx, val);
-    JS_FreeValue(ctx, tab);
-    JS_FreeValue(ctx, sep);
-    JS_FreeValue(ctx, sep1);
-    JS_FreeValue(ctx, indent1);
-    JS_FreeValue(ctx, prop);
-    return -1;
+    return string_buffer_concat_value_free(jsc->b, val);
 }
 
+/* The nesting is the page's choice: jsc->stack holds it, not the native
+   stack. The caller pops what an exception leaves. */
+static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc, JSValue val)
+{
+    JSONFrame *f;
+    JSValue v, prop;
+
+    if (js_json_write(ctx, jsc, val))
+        return -1;
+    while (jsc->depth > 0) {
+        f = &jsc->stack[jsc->depth - 1];
+        if (f->i == f->len) {
+            if (f->is_array ? f->len > 0 : f->has_content) {
+                if (!JS_IsEmptyString(jsc->gap)) {
+                    string_buffer_putc8(jsc->b, '\n');
+                    if (jsc->depth > 1)
+                        string_buffer_concat_value(jsc->b, jsc->stack[jsc->depth - 2].indent);
+                }
+            }
+            string_buffer_putc8(jsc->b, f->is_array ? ']' : '}');
+            js_json_pop(ctx, jsc);
+            continue;
+        }
+        if (f->is_array) {
+            if (f->i > 0)
+                string_buffer_putc8(jsc->b, ',');
+            if (!JS_IsUndefined(f->sep))
+                string_buffer_concat_value(jsc->b, f->sep);
+            v = JS_GetPropertyInt64(ctx, f->val, f->i);
+            if (JS_IsException(v))
+                return -1;
+            v = js_json_check(ctx, jsc, f->val, v, js_int64(f->i));
+            f->i++;
+            if (JS_IsException(v))
+                return -1;
+            if (JS_IsUndefined(v))
+                v = JS_NULL;
+        } else {
+            prop = JS_GetPropertyInt64(ctx, f->tab, f->i++);
+            if (JS_IsException(prop))
+                return -1;
+            v = JS_GetPropertyValue(ctx, f->val, js_dup(prop));
+            if (!JS_IsException(v))
+                v = js_json_check(ctx, jsc, f->val, v, prop);
+            if (JS_IsException(v) || JS_IsUndefined(v)) {
+                JS_FreeValue(ctx, prop);
+                if (JS_IsException(v))
+                    return -1;
+                continue;
+            }
+            if (f->has_content)
+                string_buffer_putc8(jsc->b, ',');
+            f->has_content = true;
+            prop = JS_ToQuotedStringFree(ctx, prop);
+            if (JS_IsException(prop)) {
+                JS_FreeValue(ctx, v);
+                return -1;
+            }
+            if (!JS_IsUndefined(f->sep))
+                string_buffer_concat_value(jsc->b, f->sep);
+            string_buffer_concat_value_free(jsc->b, prop);
+            string_buffer_putc8(jsc->b, ':');
+            if (!JS_IsUndefined(f->sep))
+                string_buffer_putc8(jsc->b, ' ');
+        }
+        if (js_json_write(ctx, jsc, v))
+            return -1;
+    }
+    return 0;
+}
 JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
                          JSValueConst replacer, JSValueConst space0)
 {
@@ -56230,7 +56611,9 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
     int64_t i, j, n;
 
     jsc->replacer_func = JS_UNDEFINED;
-    jsc->stack = JS_UNDEFINED;
+    jsc->stack = NULL;
+    jsc->depth = jsc->size = 0;
+    jsc->ran_code = false;
     jsc->property_list = JS_UNDEFINED;
     jsc->gap = JS_UNDEFINED;
     jsc->b = &b_s;
@@ -56239,9 +56622,6 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
     wrapper = JS_UNDEFINED;
 
     string_buffer_init(ctx, jsc->b, 0);
-    jsc->stack = JS_NewArray(ctx);
-    if (JS_IsException(jsc->stack))
-        goto exception;
     if (JS_IsFunction(ctx, replacer)) {
         jsc->replacer_func = replacer;
     } else {
@@ -56339,7 +56719,7 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
         ret = JS_UNDEFINED;
         goto done1;
     }
-    if (js_json_to_str(ctx, jsc, wrapper, val, jsc->empty))
+    if (js_json_to_str(ctx, jsc, val))
         goto exception;
 
     ret = string_buffer_end(jsc->b);
@@ -56354,7 +56734,9 @@ done:
     JS_FreeValue(ctx, jsc->empty);
     JS_FreeValue(ctx, jsc->gap);
     JS_FreeValue(ctx, jsc->property_list);
-    JS_FreeValue(ctx, jsc->stack);
+    while (jsc->depth > 0)
+        js_json_pop(ctx, jsc);
+    js_free(ctx, jsc->stack);
     return ret;
 }
 
@@ -56779,7 +57161,8 @@ static int js_proxy_has(JSContext *ctx, JSValueConst obj, JSAtom atom)
     JSValue method, ret1, atom_val;
     int res;
     JSObject *p;
-    JSValueConst args[2];
+    JSValueConst args[3];
+    int argc = 2;
     bool ret;
 
     if (lumen_no_state(ctx, obj, atom))
@@ -56796,7 +57179,11 @@ static int js_proxy_has(JSContext *ctx, JSValueConst obj, JSAtom atom)
     }
     args[0] = s->target;
     args[1] = atom_val;
-    ret1 = JS_CallFree(ctx, method, s->handler, 2, args);
+    if (ctx->rt->asks_assignable && JS_VALUE_GET_OBJ(obj)->is_link) {
+        ctx->rt->asks_assignable = false;
+        args[argc++] = JS_TRUE;
+    }
+    ret1 = JS_CallFree(ctx, method, s->handler, argc, args);
     JS_FreeValue(ctx, atom_val);
     if (JS_IsException(ret1))
         return -1;
@@ -68124,12 +68511,6 @@ static int _JS_AddIntrinsicCallSite(JSContext *ctx)
 }
 
 /* DOMException */
-typedef struct JSDOMExceptionData {
-    JSValue name;
-    JSValue message;
-    int code;
-} JSDOMExceptionData;
-
 typedef struct JSDOMExceptionNameDef {
     const char * const name;
     const char * const code_name;

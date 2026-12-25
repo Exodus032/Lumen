@@ -11,6 +11,7 @@ publish.workspace = true
 lumen-av1.workspace = true
 lumen-common.workspace = true
 lewton.workspace = true
+nanomp3-core.workspace = true
 # `MediaRecorder`: WebM with VP8 and Opus.
 kodecs-opus.workspace = true
 vp8-encoder.workspace = true

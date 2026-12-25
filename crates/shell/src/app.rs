@@ -176,9 +176,22 @@ pub enum UserEvent {
     Download(DownloadEvent),
     /// The print dialog or a print worker of that window reports.
     Print(WindowId, PrintEvent),
-    /// A page notification was clicked (`true`) or closed by the user
-    /// (posted from WinRT threads; see `permissions.rs`).
-    Notification(u64, bool),
+    /// A notification was clicked (which button: empty for none) or closed
+    /// (`None`) by the user (posted from WinRT threads; see `permissions.rs`).
+    Notification(u64, Option<String>),
+    /// A service worker of the normal or (`true`) the incognito profile asks
+    /// for something.
+    ServiceWorker(bool, ServiceWorkerRequest),
+}
+
+/// What a service worker wants of the browser.
+#[derive(Debug)]
+pub enum ServiceWorkerRequest {
+    Notification(lumen_common::permissions::NotificationAction),
+    /// `clients.openWindow()`: the request's number and the address.
+    Open(u32, Url),
+    /// `client.focus()`.
+    Focus(TabId),
 }
 
 /// Command-line options: `lumen [--size=WxH] [--position=X,Y] [--headless]

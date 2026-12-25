@@ -534,6 +534,8 @@ pub struct Program {
     pub vs_shader: u32,
     pub fs_shader: u32,
     pub linked: bool,
+    /// `validateProgram()` found that it can run.
+    pub validated: bool,
     pub link_attempted: bool,
     pub log: String,
     pub vs: Option<Arc<Compiled>>,
@@ -643,6 +645,7 @@ impl Program {
             vs_shader: 0,
             fs_shader: 0,
             linked: false,
+            validated: false,
             link_attempted: false,
             log: String::new(),
             vs: None,
@@ -776,8 +779,11 @@ pub struct GlContext {
     /// The canvas's surface in the canvas service (0: none yet).
     pub surface: u32,
     pub webgl2: bool,
+    /// The drawing buffer.
     pub width: u32,
     pub height: u32,
+    /// The canvas, which shows the drawing buffer stretched.
+    shown: (u32, u32),
     pub iw: u32,
     pub ih: u32,
     pub sx: f32,
@@ -881,10 +887,11 @@ impl GlContext {
             canvas,
             surface,
             webgl2: opts.webgl2,
-            width,
-            height,
-            iw: width,
-            ih: height,
+            width: 0,
+            height: 0,
+            shown: (0, 0),
+            iw: 0,
+            ih: 0,
             sx: 1.0,
             sy: 1.0,
             alpha: opts.alpha,
@@ -904,7 +911,7 @@ impl GlContext {
             dirty: false,
             blank: false,
             presented: 0,
-            state: GlState::new([0, 0, width as i32, height as i32]),
+            state: GlState::new([0; 4]),
             buffers: HashMap::new(),
             textures: HashMap::new(),
             samplers: HashMap::new(),
@@ -921,37 +928,59 @@ impl GlContext {
             error: 0,
         };
         ctx.resize(width, height);
+        ctx.state.viewport = [0, 0, ctx.width as i32, ctx.height as i32];
+        ctx.state.scissor = ctx.state.viewport;
         ctx
     }
 
-    /// Resize the drawing buffer and reset the default framebuffer state.
+    /// The canvas has a new size: so has the drawing buffer, which has at
+    /// least one pixel and at most what a texture may have. (Viewport and
+    /// scissor box stay as they are.)
     pub fn resize(&mut self, width: u32, height: u32) {
+        self.shown = (width, height);
+        let side = |v: u32| v.clamp(1, super::api::MAX_TEXTURE_SIZE);
+        self.allocate(self.color.format, side(width), side(height));
+    }
+
+    /// `drawingBufferStorage()`; `false`: with an error.
+    pub fn storage(&mut self, format: u32, width: u32, height: u32) -> bool {
+        let has = |name| self.extensions.contains(name);
+        let known = match format {
+            tex::e::RGBA8 => true,
+            tex::e::SRGB8_ALPHA8 => self.webgl2 || has("EXT_sRGB"),
+            tex::e::RGBA16F => has("EXT_color_buffer_float") || has("EXT_color_buffer_half_float"),
+            _ => false,
+        };
+        let sides = 1..=super::api::MAX_TEXTURE_SIZE;
+        let Some(format) = tex::info(format).filter(|_| known) else {
+            self.set_error(g::INVALID_ENUM);
+            return false;
+        };
+        if !sides.contains(&width) || !sides.contains(&height) {
+            self.set_error(g::INVALID_VALUE);
+            return false;
+        }
+        self.allocate(format, width, height);
+        true
+    }
+
+    fn allocate(&mut self, format: Format, width: u32, height: u32) {
         self.width = width;
         self.height = height;
         let (iw, ih) = internal_size(width, height);
         self.iw = iw;
         self.ih = ih;
-        self.sx = if width > 0 {
-            iw as f32 / width as f32
-        } else {
-            1.0
-        };
-        self.sy = if height > 0 {
-            ih as f32 / height as f32
-        } else {
-            1.0
-        };
+        self.sx = iw as f32 / width as f32;
+        self.sy = ih as f32 / height as f32;
         let samples = if self.antialias { ANTIALIAS_SAMPLES } else { 1 };
         let plane = |format, samples| {
             // (At most `MAX_INTERNAL_PIXELS`.)
             Image::multisampled(format, iw, ih, samples).expect("a drawing buffer")
         };
-        self.color = Arc::new(plane(self.color.format, 1));
-        self.samples = (samples > 1).then(|| Arc::new(plane(self.color.format, samples)));
+        self.color = Arc::new(plane(format, 1));
+        self.samples = (samples > 1).then(|| Arc::new(plane(format, samples)));
         self.unresolved = false;
         self.depth_buf = Arc::new(plane(self.depth_buf.format, samples));
-        self.state.viewport = [0, 0, width as i32, height as i32];
-        self.state.scissor = [0, 0, width as i32, height as i32];
         self.presented = 0;
         self.dirty = true;
     }
@@ -1273,10 +1302,10 @@ impl GlContext {
     /// The drawing buffer after its frame was shown or taken.
     fn clear_drawing_buffer(&mut self) {
         for image in [Some(&mut self.color), self.samples.as_mut()] {
-            if let Some(image) = image
-                && let Texels::U8(c) = &mut Arc::make_mut(image).data
-            {
-                c.fill(0);
+            match image.map(|i| &mut Arc::make_mut(i).data) {
+                Some(Texels::U8(c)) => c.fill(0),
+                Some(Texels::F32(c)) => c.fill(0.0),
+                _ => {}
             }
         }
         let depth = Arc::make_mut(&mut self.depth_buf);
@@ -1320,10 +1349,15 @@ impl GlContext {
     /// it does not fit).
     fn write_frame(&mut self, surface: u32) -> u64 {
         self.resolve();
-        let Texels::U8(color) = &self.color.data else {
-            return 0;
+        let bytes: Vec<u8>;
+        let color = match &self.color.data {
+            Texels::U8(color) => color,
+            Texels::F32(color) => {
+                bytes = color.iter().map(|v| (v * 255.0).round() as u8).collect();
+                &bytes
+            }
         };
-        let (w, h) = (self.width as usize, self.height as usize);
+        let (w, h) = (self.shown.0 as usize, self.shown.1 as usize);
         let (iw, ih) = (self.iw as usize, self.ih as usize);
         if surface == 0 || color.is_empty() {
             return 0;
@@ -1516,6 +1550,7 @@ fn fail(program: &mut Program, log: String) {
 /// Link a program from its (already compiled) shaders.
 pub fn link_program(program: &mut Program) {
     program.link_attempted = true;
+    program.validated = false;
     let (Some(vs), Some(fs)) = (program.vs.clone(), program.fs.clone()) else {
         return fail(
             program,

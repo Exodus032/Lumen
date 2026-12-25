@@ -150,18 +150,6 @@ impl Gate {
         self.hooked.set(Some(strings));
     }
 
-    /// The bare realm `fresh` this realm hands to script obeys the same
-    /// policies.
-    pub fn cover(self: &Rc<Self>, fresh: NonNull<qjs::JSContext>) {
-        // (Also without a policy: one may come while the realm lives, and
-        // nothing tells when the garbage collector frees it.)
-        GATES.with_borrow_mut(|g| {
-            g.retain(|_, gate| gate.strong_count() > 0);
-            g.insert(fresh.as_ptr() as usize, Rc::downgrade(self));
-        });
-        hook::install(fresh, true);
-    }
-
     /// Where the running script called the platform: file, line and column of
     /// its innermost frame.
     pub fn caller(&self, ctx: &Ctx<'_>) -> (String, u32, u32) {
@@ -201,10 +189,8 @@ impl Gate {
 
 /// The innermost place in the page's own script on the stack of `error`.
 fn place_of(error: &Value<'_>) -> (String, u32, u32) {
-    let stack = error
-        .as_object()
-        .and_then(|e| e.get::<_, String>("stack").ok())
-        .unwrap_or_default();
+    // (Reading `stack` could run the page's `Error.prepareStackTrace`.)
+    let stack = crate::muted::frames(error).unwrap_or_default();
     stack.lines().find_map(frame).unwrap_or_default()
 }
 

@@ -98,6 +98,9 @@ pub struct PlayerState {
     pub frames_decoded: u32,
     pub frames_dropped: u32,
     pub frames_presented: u32,
+    /// Encoded bytes given to the decoders.
+    pub audio_bytes_decoded: u64,
+    pub video_bytes_decoded: u64,
 }
 
 /// Where a player gets its media bytes.
@@ -224,7 +227,13 @@ pub type SourceBufferId = u32;
 pub struct AppendResult {
     /// An initialization segment was parsed.
     pub init_segment: bool,
+    /// Seconds the initialization segment states.
+    pub duration: Option<f64>,
     pub buffered: Vec<(f64, f64)>,
+    /// `SourceBuffer.timestampOffset`: sequence mode moves it.
+    pub timestamp_offset: f64,
+    /// The bytes end inside a media segment.
+    pub in_segment: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -242,6 +251,8 @@ pub trait MediaPlayer {
     fn seek(&mut self, seconds: f64);
     fn set_volume(&mut self, volume: f64, muted: bool);
     fn set_rate(&mut self, rate: f64);
+    /// `setSinkId()`.
+    fn set_sink(&mut self, _sink: AudioSink) {}
     /// Cheap (atomics): the `currentTime` getter.
     fn current_time(&self) -> f64;
     fn state(&self) -> PlayerState;
@@ -259,6 +270,8 @@ pub trait MediaPlayer {
     /// `SourceBuffer.abort()`.
     fn reset_parser(&mut self, sb: SourceBufferId);
     fn set_timestamp_offset(&mut self, sb: SourceBufferId, offset: f64);
+    /// `SourceBuffer.mode`: `sequence`, or `segments`.
+    fn set_sequence(&mut self, _sb: SourceBufferId, _sequence: bool) {}
     fn set_append_window(&mut self, sb: SourceBufferId, start: f64, end: f64);
     fn change_type(&mut self, sb: SourceBufferId, mime: &str) -> bool;
     fn buffered(&self, sb: SourceBufferId) -> Vec<(f64, f64)>;
@@ -560,6 +573,18 @@ pub enum AudioParamEvent {
 
 /// Render commands sent from the tab thread to the audio thread (online
 /// contexts) or consumed by an offline render (never on the device thread).
+/// Where sound goes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AudioSink {
+    /// The system's default device.
+    #[default]
+    Default,
+    /// A [`crate::permissions::MediaDevice::id`].
+    Device(String),
+    /// Nowhere: rendered all the same.
+    None,
+}
+
 #[derive(Clone, Debug)]
 pub enum AudioCommand {
     /// `node` / `kind`; `count` is the number of splitter outputs or merger
@@ -679,6 +704,10 @@ pub enum AudioCommand {
     SetState {
         state: AudioContextState,
     },
+    /// Where the context plays.
+    SetSink {
+        sink: AudioSink,
+    },
     /// Attach a `ScriptProcessorNode`'s block exchange with the page.
     SetScriptProcessor {
         node: u32,
@@ -774,6 +803,10 @@ pub trait AudioContextHandle: Send + Sync {
     ) -> Option<Vec<f32>>;
     /// Nodes that ended since the last call (`onended` bookkeeping).
     fn take_ended(&self) -> Vec<u32>;
+    /// Seconds until what is rendered now is heard; 0 while nothing plays.
+    fn output_latency(&self) -> f64 {
+        0.0
+    }
     /// `DynamicsCompressorNode.reduction` in dB.
     fn reduction(&self, node: u32) -> f32;
 }
@@ -786,6 +819,8 @@ pub trait AudioEngine: Send + Sync {
     fn device_sample_rate(&self) -> f64;
     /// Channels of the default output device (fallback 2).
     fn device_channels(&self) -> u32;
+    /// Seconds of sound rendered at once, ahead of the output device's queue.
+    fn base_latency(&self) -> f64;
     fn create_context(&self, desc: AudioContextDesc) -> Option<Arc<dyn AudioContextHandle>>;
     /// Decode a media file to PCM at `sample_rate` (WAV in Rust; MP3/AAC via
     /// Media Foundation). Blocking: callers run it on a helper thread.

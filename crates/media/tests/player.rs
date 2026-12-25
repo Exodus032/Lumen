@@ -419,6 +419,7 @@ fn hevc_and_av1_play_or_are_refused() {
         ("av1-8.mp4", true),
         ("av1-10.webm", true),
         ("vp9-10.webm", vp9_available()),
+        ("vp9-10.mp4", vp9_available()),
     ] {
         if !decodes {
             refused(name);

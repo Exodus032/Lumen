@@ -886,19 +886,18 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
 
 // Uncaught errors → window `error` event → console.
 let reporting = false;
+// What an uncaught `e` tells, as V8 does it: errors are read without running
+// code of the page (a getter, `Error.prepareStackTrace`), other objects are
+// converted to strings. `shown`: the text for the console.
 function errorInfo(e) {
-  let text, file = '', line = 0, col = 0;
-  if (e instanceof Error || (e && typeof e === 'object' && 'stack' in e && 'message' in e)) {
-    text = `${e.name || 'Error'}: ${e.message}`;
-    const stack = String(e.stack || '');
-    for (const ln of stack.split('\n')) {
-      const m = /(?:\(|at )([^()\s]+):(\d+):(\d+)\)?\s*$/.exec(ln);
-      if (m && !m[1].startsWith('lumen:')) { file = m[1]; line = +m[2]; col = +m[3]; break; }
-    }
-  } else {
-    try { text = typeof e === 'string' ? e : (loadChunk('win'), I.inspect(e, 1, true)); } catch (_) { text = 'exception'; }
+  const i = N.errorInfo(e);
+  let text = i[0], file = i[1], shown = text;
+  if (text === undefined) {
+    try { text = `${e}`; } catch (_) { text = 'exception'; }
+    try { shown = (loadChunk('win'), I.inspect(e, 1, true)); } catch (_) { shown = text; }
   }
-  return { text, file, line, col };
+  if (i[2] && /<anonymous>$/.test(file)) file = N.docUrl(); // code without a name
+  return { text, shown, file, line: i[2], col: i[3], stack: stackTail(i[4]) };
 }
 function report(e, muted) {
   // Only the console gets the details of a muted error, and nothing here may
@@ -922,13 +921,12 @@ function report(e, muted) {
   }
   if (handled) return;
   if (hidden !== null) N.consoleError('Uncaught ' + hidden, '', 0);
-  else N.consoleError('Uncaught ' + info.text + stackTail(e), info.file, info.line);
+  else N.consoleError('Uncaught ' + info.shown + info.stack, info.file, info.line);
 }
-// The first frames of `e.stack`, as the console shows them under the
-// message (Chrome does too); empty without a stack.
-function stackTail(e) {
-  const s = e && typeof e === 'object' && typeof e.stack === 'string' ? e.stack : '';
-  const frames = s.split('\n').filter(l => /^\s*at /.test(l)).slice(0, 6);
+// The first of an error's frames, as the console shows them under the
+// message (Chrome does too).
+function stackTail(stack) {
+  const frames = stack.split('\n').filter(l => /^\s*at /.test(l)).slice(0, 6);
   return frames.length ? '\n' + frames.join('\n') : '';
 }
 I.report = report;
@@ -940,7 +938,7 @@ I.reportRejection = (promise, reason) => {
   ev[EV].trusted = true;
   if (dispatch(G, ev)) {
     const info = errorInfo(reason);
-    N.consoleError('Uncaught (in promise) ' + info.text + stackTail(reason), info.file, info.line);
+    N.consoleError('Uncaught (in promise) ' + info.shown + info.stack, info.file, info.line);
   }
 };
 
@@ -1338,7 +1336,7 @@ defineProps(Document.prototype, Object.assign({
   // A loaded frame document gets a script-created parser (`wc` chunk).
   write(...parts) {
     const s = parts.join(''), r = N.write(s);
-    if (r === 4) { epoch++; sweepDirty = true; if (/\b(id|name)\s*=/i.test(s)) I.syncNamedElements(); }
+    if (r === 4) { epoch++; sweepDirty = true; }
     else if (r > 1 && this === document) { loadChunk('wc'); I.docWrite(s, r === 3); } else if (!r) N.consoleWarn('document.write() after the document finished parsing is ignored.');
   },
   writeln(...parts) { this.write(parts.join('') + '\n'); },
@@ -1360,15 +1358,13 @@ delete G[Symbol.toStringTag]; // (The interface has it.)
 for (const [C, tag] of [[EventTarget, 'EventTarget'], [Event, 'Event'], [Node, 'Node'], [CharacterData, 'CharacterData'], [Text, 'Text'], [Comment, 'Comment'], [DocumentType, 'DocumentType'], [DocumentFragment, 'DocumentFragment'], [Element, 'Element'], [HTMLElement, 'HTMLElement'], [SVGElement, 'SVGElement'], [MathMLElement, 'MathMLElement'], [Document, 'Document'], [HTMLDocument, 'HTMLDocument'], [Window, 'Window'], [NodeList, 'NodeList'], [HTMLCollection, 'HTMLCollection']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 const document = adopt(0, Object.create(HTMLDocument.prototype), true);
 // `document.location` is the document's own ([LegacyUnforgeable]).
-getters(document, { location: [function () { return G.location; }, function (v) { G.location = v; }] });
+getters(document, { location: [function () { return frameGone() ? null : G.location; }, function (v) { if (!frameGone()) G.location = v; }] });
 Object.defineProperty(document, 'location', { configurable: false });
 
 // Document named properties (HTML §3.1.6): `document.someFormName`
 // resolves to the element when nothing else has the name. A proxy at the
 // end of the lookup chain, so own and prototype properties win and only
-// misses pay for the lookup. (Window named access uses accessors instead:
-// a proxy in the global object's chain would turn undeclared identifiers
-// into `undefined` instead of ReferenceErrors in QuickJS.)
+// misses pay for the lookup.
 const namedLookup = k => typeof k === 'string' && k !== '' && k !== 'then' && !/^(?:__|Symbol\()/.test(k);
 // An element of `tags` (in that preference) whose `attr` is `k`; scans
 // only those tags (few forms/frames/images per page).
@@ -1397,10 +1393,6 @@ I.edit = (command, data, caret) => { loadChunk('editing'); return I.editCommand(
 // Fonts of `@font-face` rules arrived (the `dom` chunk tells `document.fonts`).
 I.fontsChanged = () => {};
 I.print = () => { loadChunk('win'); I.printNow(); };
-// Window named properties: an accessor on the global per element name
-// (defined before each classic script runs and at DOMContentLoaded), never
-// shadowing a real global; assigning replaces it like a declared global.
-const namedDefined = new Set();
 // Child frames are the window's indexed properties (`window[0]`; Chrome's
 // `frames === window`), synced when scripts start and on `frames`/`length`.
 let frameIdx = 0;
@@ -1408,33 +1400,24 @@ let frameIdx = 0;
 // may differ from the element's `name`).
 const frameWin = f => f ? (loadChunk('wc'), I.frameWindowById(f.element)) : undefined;
 const syncFrames = () => {
+  if (!frameIdx && !N.frameList().length) return 0;
   const list = I.docFrames(), n = list.length;
   for (let i = frameIdx; i < n; i++) Object.defineProperty(G, i, { get() { return frameWin(I.docFrames()[i]); }, enumerable: true, configurable: true });
   for (let i = n; i < frameIdx; i++) delete G[i];
-  for (const { name: k } of list) {
-    if (!k || k in G) continue;
-    namedDefined.add(k);
-    Object.defineProperty(G, k, { get() { return frameWin(I.docFrames().find(e => e.name === k)); }, set(v) { Object.defineProperty(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
-  }
   return frameIdx = n;
 };
+// Window named properties (HTML §7.2.2.3): the frame, the element or the
+// elements called `k` now, found below `Window.prototype`.
 const windowNamed = I.windowNamed = k => {
-  const id = N.byIdIn(0, k), el = id != null ? wrap(id) : namedIn(['embed', 'form', 'iframe', 'img', 'object'], 'name', k);
-  if (el && el.localName === 'iframe' && el.getAttribute('name') === k) return el.contentWindow || el;
-  return el || undefined;
+  const found = typeof k === 'string' && k !== '' ? N.windowNamed(k) : null;
+  if (found === null) return undefined;
+  if (found[0]) return frameWin({ element: found[1] });
+  if (found.length > 2) return liveElements(() => (N.windowNamed(k) || []).slice(1));
+  const el = wrap(found[1]);
+  // (A frame that is not listed yet.)
+  return el.localName === 'iframe' && el.getAttribute('name') === k && el.contentWindow || el;
 };
-I.syncNamedElements = () => {
-  if (frameIdx || N.frameList().length) syncFrames();
-  for (const k of N.namedElements()) {
-    if (namedDefined.has(k) || k in G) continue;
-    namedDefined.add(k);
-    Object.defineProperty(G, k, {
-      configurable: true,
-      get() { return windowNamed(k); },
-      set(v) { Object.defineProperty(G, k, { value: v, writable: true, enumerable: true, configurable: true }); },
-    });
-  }
-};
+I.syncFrames = syncFrames;
 Object.setPrototypeOf(document, N.markLink(new Proxy(HTMLDocument.prototype, {
   get(t, k, r) { if (namedLookup(k) && !(k in t)) { const el = docNamed(k); if (el) return el; } return readFrom(t, k, r); },
   has(t, k) { return hasMember(t, k) || (namedLookup(k) && !!docNamed(k)); },
@@ -1546,7 +1529,7 @@ getters(G, {
 const REPLACED = {
   __proto__: null,
   self() { return G; },
-  frames() { I.syncNamedElements(); syncFrames(); return G; },
+  frames() { syncFrames(); return G; },
   parent() { if (!N.frameIsFrame()) return G; if (frameGone()) return null; loadChunk('wc'); return I.parentWindow(); },
   length() { return syncFrames(); },
   origin() { return N.origin(); },
@@ -1579,6 +1562,7 @@ getters(G, {
 });
 const navigator = lazyObject(() => lazyWin().navigator);
 const performance = lazyObject(() => lazyWin().performance);
+I.navigatorProxy = navigator;
 
 const argsErr = n => new TypeError(`Failed to execute '${n}' on 'Window': 1 argument required, but only 0 present.`);
 const microtask = G.queueMicrotask;
@@ -1703,7 +1687,7 @@ if (RAW_N.__chromeUa) G.chrome = lazyObject(() => lazyWin().chromeObj);
 // Names by chunk. (`natives::lazy_globals` cuts this statement out of the
 // script and answers `N.lazyOf(name)` from it: the table is not in the heap.)
 const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamBYOBReader WritableStream WritableStreamDefaultWriter TransformStream ReadableStreamDefaultController ReadableByteStreamController ReadableStreamBYOBRequest WritableStreamDefaultController TransformStreamDefaultController ByteLengthQueuingStrategy CountQueuingStrategy TextEncoderStream TextDecoderStream CompressionStream DecompressionStream;'
-  + 'audio AudioProcessingEvent OfflineAudioCompletionEvent Worklet AudioWorklet AudioParamMap AudioParam AudioNode AudioScheduledSourceNode AudioDestinationNode AudioListener PeriodicWave AudioBuffer BaseAudioContext AudioContext webkitAudioContext OfflineAudioContext webkitOfflineAudioContext GainNode OscillatorNode AudioBufferSourceNode ConstantSourceNode AnalyserNode BiquadFilterNode IIRFilterNode DelayNode DynamicsCompressorNode StereoPannerNode PannerNode ConvolverNode WaveShaperNode ChannelSplitterNode ChannelMergerNode MediaElementAudioSourceNode MediaStreamAudioSourceNode MediaStreamAudioDestinationNode ScriptProcessorNode AudioWorkletNode;'
+  + 'audio AudioProcessingEvent OfflineAudioCompletionEvent Worklet AudioWorklet AudioParamMap AudioParam AudioNode AudioScheduledSourceNode AudioDestinationNode AudioListener PeriodicWave AudioBuffer BaseAudioContext AudioContext AudioSinkInfo OfflineAudioContext GainNode OscillatorNode AudioBufferSourceNode ConstantSourceNode AnalyserNode BiquadFilterNode IIRFilterNode DelayNode DynamicsCompressorNode StereoPannerNode PannerNode ConvolverNode WaveShaperNode ChannelSplitterNode ChannelMergerNode MediaElementAudioSourceNode MediaStreamAudioSourceNode MediaStreamAudioDestinationNode ScriptProcessorNode AudioWorkletNode;'
   + 'net Cache CacheStorage caches fetch Headers Request Response XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload FormData Blob File FileReader AbortController AbortSignal TaskSignal TaskController Scheduler scheduler;'
   + 'url URL URLSearchParams TextEncoder TextDecoder;'
   + 'extra MutationObserver MutationRecord DOMParser XMLSerializer IntersectionObserver IntersectionObserverEntry PerformanceObserver PerformanceObserverEntryList ResizeObserver ResizeObserverEntry Gamepad GamepadButton GamepadHapticActuator GamepadPose GamepadEvent;'
@@ -1724,7 +1708,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'svg SVGAnimatedEnumeration SVGAnimatedNumber SVGAnimatedTransformList SVGMetadataElement SVGPreserveAspectRatio SVGTransformList;'
   + 'svgmore SVGAngle SVGAnimatedBoolean SVGAnimatedInteger SVGAnimatedNumberList SVGNumber SVGNumberList SVGPointList SVGStringList SVGUnitTypes SVGComponentTransferFunctionElement SVGFEBlendElement SVGFEColorMatrixElement SVGFEComponentTransferElement SVGFECompositeElement SVGFEConvolveMatrixElement SVGFEDiffuseLightingElement SVGFEDisplacementMapElement SVGFEDistantLightElement SVGFEDropShadowElement SVGFEFloodElement SVGFEFuncAElement SVGFEFuncBElement SVGFEFuncGElement SVGFEFuncRElement SVGFEGaussianBlurElement SVGFEImageElement SVGFEMergeElement SVGFEMergeNodeElement SVGFEMorphologyElement SVGFEOffsetElement SVGFEPointLightElement SVGFESpecularLightingElement SVGFESpotLightElement SVGFETileElement SVGFETurbulenceElement;'
   + 'trusted trustedTypes TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory;'
-  + 'canvas CanvasRenderingContext2D CanvasGradient CanvasPattern ImageData TextMetrics Path2D ImageBitmap OffscreenCanvas createImageBitmap;'
+  + 'canvas CanvasRenderingContext2D OffscreenCanvasRenderingContext2D ImageBitmapRenderingContext CanvasGradient CanvasPattern ImageData TextMetrics Path2D ImageBitmap OffscreenCanvas createImageBitmap;'
   + 'wasm WebAssembly;'
   + 'range Range StaticRange AbstractRange Selection;'
   + 'worker Worker SharedWorker MessageChannel MessagePort BroadcastChannel;'
@@ -1746,10 +1730,11 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'idb indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRecord IDBVersionChangeEvent;'
   + 'ws WebSocket EventSource CloseEvent;'
   + 'rtc RTCPeerConnection webkitRTCPeerConnection RTCSessionDescription RTCIceCandidate RTCDataChannel RTCDataChannelEvent RTCPeerConnectionIceEvent RTCPeerConnectionIceErrorEvent RTCCertificate RTCStatsReport RTCSctpTransport RTCDtlsTransport RTCIceTransport RTCError RTCErrorEvent RTCRtpSender RTCRtpReceiver RTCRtpTransceiver RTCTrackEvent MediaStreamEvent;'
-  + 'mstream MediaStream webkitMediaStream MediaStreamTrack MediaStreamTrackEvent OverconstrainedError CanvasCaptureMediaStreamTrack;'
+  + 'mstream MediaStream webkitMediaStream MediaStreamTrack MediaStreamTrackAudioStats MediaStreamTrackVideoStats MediaStreamTrackEvent OverconstrainedError CanvasCaptureMediaStreamTrack;'
   + 'recorder MediaRecorder BlobEvent;' +
   'webgl WebGLRenderingContext WebGL2RenderingContext WebGLObject WebGLBuffer WebGLTexture WebGLShader WebGLProgram WebGLFramebuffer WebGLRenderbuffer WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLVertexArrayObject WebGLSampler WebGLQuery WebGLSync WebGLTransformFeedback;'
-  + 'sw ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration;';
+  + 'sw ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration;'
+  + 'swmore NavigationPreloadManager;';
 // Element wrappers reach the `dom` chunk's members (style, classList,
 // geometry, reflected attributes, form controls …) through a proxy spliced
 // into the prototype chain below Element.prototype: the first lookup of a
@@ -1860,30 +1845,26 @@ const lateMember = k => { loadChunk('util'); return I.lateMember(k); };
   const properties = new Proxy(Object.create(lower, { [Symbol.toStringTag]: { value: 'WindowProperties', configurable: true } }),
     new Proxy({ __proto__: null }, { get(t, k) { loadChunk('win'); return I.windowProperties[k]; } }));
   const lazyOf = N.lazyOf;
+  // (null: neither the name of a lazy global nor maybe of an element.)
   const lazy = k => typeof k === 'string' ? lazyOf(k) : null;
-  // An element that got its `id` since the last `syncNamedElements`.
-  const byId = k => { if (!k) return undefined; const id = N.byIdIn(0, k); return id == null ? undefined : wrap(id); };
-  // (Lookups that go on skip the named properties: those of the window are
-  // its own, `syncNamedElements`.)
   Object.setPrototypeOf(Window.prototype, N.markLink(new Proxy(properties, {
     // Also after the chunk loaded: other window-like objects (another
     // realm's stand-ins for this window, `e.source` of a frame's message)
     // inherit from `Window.prototype` and read the window's globals here.
     get(t, k, r) {
       const chunk = lazy(k);
-      if (!chunk) {
-        if (typeof k !== 'string') return readFrom(lower, k, r);
+      if (chunk) {
+        loadChunk(chunk);
+        // If the page deleted the global since (Discord removes
+        // `sessionStorage`), it is gone like in Chrome.
+        const d = Object.getOwnPropertyDescriptor(G, k);
+        if (d) return d.get ? d.get.call(G) : d.value;
+      } else if (typeof k === 'string') {
         if (REPLACED[k]) { if (r !== G) return REPLACED[k](); lateMember(k); return G[k]; }
         const type = r === G ? windowHandler(k) : null;
         if (type !== null) return getHandler(G, type);
-        return r === G && !hasMember(lower, k) ? byId(k) : readFrom(lower, k, r);
       }
-      loadChunk(chunk);
-      // If the page deleted the global since (Discord removes
-      // `sessionStorage`), it is gone like in Chrome.
-      const d = Object.getOwnPropertyDescriptor(G, k);
-      if (!d) return undefined;
-      return d.get ? d.get.call(G) : d.value;
+      return (chunk === null || hasMember(lower, k) ? undefined : windowNamed(k)) ?? readFrom(lower, k, r);
     },
     // Not replaceable: `location = url` navigates, also as the first use.
     set(t, k, v, r) {
@@ -1895,9 +1876,12 @@ const lateMember = k => { loadChunk('util'); return I.lateMember(k); };
       }
       return writeTo(k === 'location' ? G : lower, k, v, r);
     },
-    has(t, k) {
+    // `assign`: strict code assigns to the name; V8 then does not count the
+    // elements (the engine's `js_is_assignable_global`).
+    has(t, k, assign) {
       const chunk = lazy(k);
-      return (chunk && (!(chunk in loaded) || hasOwn(G, k))) || (typeof k === 'string' && (!!REPLACED[k] || windowHandler(k) !== null)) || hasMember(lower, k) || (typeof k === 'string' && byId(k) !== undefined);
+      return (chunk && (!(chunk in loaded) || hasOwn(G, k))) || (typeof k === 'string' && (!!REPLACED[k] || windowHandler(k) !== null)) || hasMember(lower, k)
+        || (chunk !== null && assign !== true && windowNamed(k) !== undefined);
     },
   })));
   // The prototypes of a global object's chain stay as they are.

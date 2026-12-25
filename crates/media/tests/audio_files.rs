@@ -1,4 +1,5 @@
-//! `<audio>` playback of Ogg, FLAC, WAV and the same codecs in WebM and MP4,
+//! `<audio>` playback of Ogg, FLAC, WAV, MP3, ADTS and the same codecs in WebM
+//! and MP4,
 //! over a fetcher that answers byte ranges.
 
 #![cfg(windows)]
@@ -239,6 +240,70 @@ fn wav_plays() {
     check_playback("wav", wav16(3, 8_000), 3.0);
 }
 
+/// Chrome's durations; it estimates that of ADTS.
+#[test]
+fn mp3_and_adts_play() {
+    for (name, duration) in [
+        ("steps-cbr.mp3", 3.0301),
+        ("steps-info.mp3", 3.0),
+        ("steps-vbr.mp3", 3.0),
+        ("steps.aac", 3.0418),
+        ("steps-mp3.mp4", 3.0),
+    ] {
+        check_playback(name, fixture(&format!("fixtures/{name}")), duration);
+    }
+}
+
+/// Another output device in the middle of it (silent, as all tests).
+#[test]
+fn playback_goes_on_at_another_device() {
+    use lumen_common::media::AudioSink;
+    let mut session = Session::open(fixture("fixtures/steps-info.mp3"));
+    session.until_ready();
+    session.player.set_volume(1.0, false);
+    session.player.seek(1.0);
+    session.player.play();
+    session.until("start", |player, _| player.current_time() > 1.2);
+    let other = AudioSink::Device("communications".to_owned());
+    session.player.set_sink(other);
+    session.until("the other device", |player, _| player.current_time() > 1.6);
+    session.player.set_sink(AudioSink::Default);
+    session.until_ended();
+}
+
+/// Media Source takes bare frames and lines them up.
+#[test]
+fn mp3_and_adts_play_from_a_media_source() {
+    for (name, mime) in [("steps-info.mp3", "audio/mpeg"), ("steps.aac", "audio/aac")] {
+        let mut player = Player::open_media_source(false, None);
+        player.set_volume(0.0, true);
+        let sb = player.add_source_buffer(mime).expect(mime);
+        let bytes = fixture(&format!("fixtures/{name}"));
+        let mut end = 0.0;
+        for part in bytes.chunks(4_000) {
+            let appended = player.append(sb, part).expect("append");
+            assert_eq!(appended.buffered.len(), 1, "{name}");
+            assert_eq!(appended.buffered[0].0, 0.0);
+            assert!((appended.buffered[0].1 - appended.timestamp_offset).abs() < 1e-6);
+            end = appended.timestamp_offset;
+        }
+        assert!((3.0..3.05).contains(&end), "{name}: {end}");
+        player.set_duration(end);
+        player.end_of_stream();
+        player.seek(end - 0.4);
+        player.play();
+        let start = Instant::now();
+        while !player.take_events().contains(&PlayerEvent::Ended) {
+            assert!(
+                start.elapsed() < Duration::from_secs(6),
+                "{:?}",
+                player.state()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 #[test]
 fn webm_vorbis_and_mp4_opus_and_flac_play() {
     for (name, codec) in [("steps-opus.mp4", "opus"), ("steps-flac.mp4", "flac")] {
@@ -263,6 +328,8 @@ fn decoded_sound_matches_its_position() {
         ("opus", fixture("fixtures/steps.opus"), 48_000.0),
         ("flac", fixture("fixtures/steps-16000.flac"), 16_000.0),
         ("wav", wav16(3, 8_000), 8_000.0),
+        ("mp3", fixture("fixtures/steps-info.mp3"), 44_100.0),
+        ("vbr mp3", fixture("fixtures/steps-vbr.mp3"), 22_050.0),
     ];
     for (name, data, rate) in files {
         let mut session = Session::open(data);

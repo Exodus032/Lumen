@@ -641,3 +641,62 @@ fn shape_cache_distinguishes_directions() {
         rtl
     );
 }
+
+/// `font-stretch` picks a face of that width, or sets the `wdth` axis of a
+/// variable font (Bahnschrift comes with Windows 10).
+#[test]
+fn font_stretch_narrows_a_variable_font() {
+    let Some(system) = system_with(&["Bahnschrift"]) else {
+        return;
+    };
+    let width = |stretch| {
+        let families = [FontFamily::Named("Bahnschrift".into())];
+        let mut font = desc(&families, 40.0, FontWeight::NORMAL, FontStyle::Normal);
+        font.settings = Some(Arc::new(lumen_common::text::FontSettings {
+            stretch,
+            ..Default::default()
+        }));
+        system.shape("Hamburg", &font).width
+    };
+    assert!(width(750) < width(0) * 0.9, "{} {}", width(750), width(0));
+    assert_eq!(width(1000), width(0));
+}
+
+/// A line shaped by word is its words and spaces one behind the other, also
+/// out of the cache, which keeps it apart from the line shaped as a whole.
+#[test]
+fn words_are_shaped_by_themselves() {
+    let text = LumenTextSystem::new();
+    let font = arial(16.0);
+    for (line, direction, parts) in [
+        (
+            "AV To  a",
+            Direction::Ltr,
+            vec!["AV", " ", "To", " ", " ", "a"],
+        ),
+        ("שלום עולם", Direction::Rtl, vec!["עולם", " ", "שלום"]),
+    ] {
+        let whole = text.shape_with_direction(line, &font, direction);
+        let first = text.shape_words(line, &font, direction);
+        assert_eq!(first, text.shape_words(line, &font, direction), "{line}");
+        assert_eq!(whole, text.shape_with_direction(line, &font, direction));
+        let shaped: Vec<_> = parts
+            .iter()
+            .map(|part| text.shape_with_direction(part, &font, direction))
+            .collect();
+        let width: f32 = shaped.iter().map(|s| s.width).sum();
+        assert_eq!(first.width, width, "{line}");
+        let ids = |s: &lumen_common::text::ShapedText| -> Vec<u16> {
+            s.glyphs.iter().map(|g| g.glyph_id).collect()
+        };
+        let joined: Vec<u16> = shaped.iter().flat_map(ids).collect();
+        assert_eq!(ids(&first), joined);
+        // The clusters are those of the line.
+        let clusters: Vec<u32> = first.glyphs.iter().map(|g| g.cluster).collect();
+        assert_eq!(clusters.len(), line.chars().count());
+        let mut sorted = clusters.clone();
+        sorted.sort_unstable();
+        let offsets: Vec<u32> = line.char_indices().map(|(i, _)| i as u32).collect();
+        assert_eq!(sorted, offsets);
+    }
+}
