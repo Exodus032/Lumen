@@ -1376,7 +1376,7 @@ fn request_headers(
     let chrome = uses_chrome_ua(url);
     // Fetch Metadata: every browser sends it to secure servers, and some
     // refuse scripts without it (fandom.com).
-    let metadata = chrome || url.scheme() == "https";
+    let metadata = chrome || cookie::trustworthy(url);
     let destination = request.destination;
     let navigation = destination.is_navigation();
     let top_level_navigation = destination == Destination::Document;

@@ -20,7 +20,7 @@ import serve
 
 PORT = 8790
 # Those whose clicks go to the page or to the window just opened.
-PLAIN = ["blank", "same", "cross", "crossScripts", "disown", "noopener", "nested", "openerLeaves", "frames", "siblings", "history", "coopSame"]
+PLAIN = ["blank", "same", "cross", "crossScripts", "disown", "noopener", "nested", "openerLeaves", "frames", "siblings", "history", "coopSame", "features", "geometry", "elsewhere"]
 
 
 def main():
@@ -57,6 +57,7 @@ def main():
                         need = serve.NEED.pop(0)
                         time.sleep(0.3)
                         if need >= 0:
+                            do("window 0")
                             do(f"key Ctrl+{need + 1}")
                             time.sleep(0.2)
                         do("click 400 300")

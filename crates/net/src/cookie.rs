@@ -213,7 +213,7 @@ fn is_host(domain: &str) -> bool {
 
 /// Where `Secure` cookies are accepted and sent: encrypted schemes, and the
 /// local machine as in Chrome.
-fn trustworthy(url: &Url) -> bool {
+pub(crate) fn trustworthy(url: &Url) -> bool {
     matches!(url.scheme(), "https" | "wss")
         || url.host_str().is_some_and(|host| {
             host == "localhost"

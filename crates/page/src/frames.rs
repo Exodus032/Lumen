@@ -400,6 +400,8 @@ pub(crate) struct FrameSlot {
     loaded: bool,
     /// It shows a document, and its element asks for another.
     renewed: bool,
+    /// The next document takes the entry of the one there.
+    replaces: bool,
     /// Leaving its document asks it first.
     pub(crate) guarded: bool,
     /// Last memory report of an isolated child engine.
@@ -518,6 +520,7 @@ impl Engine {
         // (An element inserted again has a new frame.)
         let moved = std::mem::take(&mut state.borrow_mut().moved_frames);
         let discarded = std::mem::take(&mut state.borrow_mut().discarded_frames);
+        let sent = std::mem::take(&mut state.borrow_mut().sent_frames);
         let (mut old, gone): (Vec<FrameSlot>, Vec<FrameSlot>) = std::mem::take(&mut self.frames)
             .into_iter()
             .partition(|s| !moved.contains(&s.element));
@@ -538,6 +541,15 @@ impl Engine {
                 Some(pos) => {
                     let mut slot = old.swap_remove(pos);
                     slot.spec.allow.clone_from(&spec.allow);
+                    // Setting `src` navigates, wherever it was before.
+                    if slot.requested
+                        && slot.spec.srcdoc.is_none()
+                        && !slot.spec.src.is_empty()
+                        && sent.contains(&element)
+                    {
+                        slot.requested = false;
+                        slot.renewed = true;
+                    }
                     if slot.spec.name != spec.name {
                         slot.spec.name = spec.name.clone();
                         if let Some(rt) = &slot.runtime {
@@ -595,6 +607,7 @@ impl Engine {
                         lazy: spec.loading == "lazy",
                         doc_size: Size::ZERO,
                         renewed: false,
+                        replaces: false,
                         guarded: false,
                         memory: lumen_common::msg::TabMemory::default(),
                     }
@@ -631,6 +644,9 @@ impl Engine {
                     let mut initiator = client.initiator.clone();
                     if let Some(policy) = slot.spec.referrer {
                         initiator.refer_with(policy);
+                    }
+                    if std::mem::take(&mut slot.replaces) {
+                        let _ = rt.commands.send(EngineCommand::ReplaceEntry);
                     }
                     let _ = rt.commands.send(EngineCommand::Navigate {
                         url: url.clone(),
@@ -920,6 +936,23 @@ impl Engine {
             .collect()
     }
 
+    /// The page's `load` handler for the frame `element` ran: a document it
+    /// asks for there takes the place of the one that has just loaded.
+    fn note_sent_on(&mut self, element: NodeId) {
+        let (Some(state), Some(slot)) = (
+            self.state(),
+            self.frames.iter_mut().find(|s| s.element == element),
+        ) else {
+            return;
+        };
+        let mut st = state.borrow_mut();
+        let st = &mut *st;
+        st.frame_specs.update(&st.doc);
+        let asked = st.frame_specs.list.iter().find(|(id, _)| *id == element);
+        slot.replaces =
+            st.sent_frames.contains(&element) || asked.is_some_and(|(_, spec)| *spec != slot.spec);
+    }
+
     fn handle_frame_event(&mut self, element: NodeId, event: EngineEvent) {
         let index = |engine: &Self| engine.frames.iter().position(|s| s.element == element);
         match event {
@@ -941,6 +974,7 @@ impl Engine {
                     EventTarget::Node(element),
                     DomEvent::simple("load", false, false),
                 );
+                self.note_sent_on(element);
                 self.repaint_existing_frame();
             }
             EngineEvent::LoadFailed { error, .. } => {
@@ -1021,9 +1055,15 @@ impl Engine {
                 self.emit(EngineEvent::External { url, initiator });
             }
             // (The frame has seen to its restrictions.)
-            EngineEvent::CopiedSession(_) | EngineEvent::OpenPopup { .. } => self.emit(event),
+            EngineEvent::CopiedSession(_)
+            | EngineEvent::NextWindow { .. }
+            | EngineEvent::OpenPopup { .. } => self.emit(event),
             // Only of windows.
-            EngineEvent::CloseWindow | EngineEvent::FocusWindow | EngineEvent::WindowsCut => {}
+            EngineEvent::CloseWindow
+            | EngineEvent::FocusWindow
+            | EngineEvent::WindowsCut
+            | EngineEvent::PlaceWindow(_)
+            | EngineEvent::Asleep(_) => {}
             EngineEvent::LinkHovered(link) => self.emit(EngineEvent::LinkHovered(link)),
             EngineEvent::CursorChanged(cursor) => self.emit(EngineEvent::CursorChanged(cursor)),
             // (See `FrameSink`.)

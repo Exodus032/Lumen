@@ -1385,6 +1385,16 @@ pub(crate) fn key_info(k: &KeyEvent) -> (String, String, u32) {
     }
 }
 
+/// Where on the screen the pointer is: `clientX` and `clientY` (whole ones of
+/// a page that does not move its window), from the corner of the window.
+fn on_screen(d: &Object<'_>, s: &Shared, pos: lumen_common::Point) -> rquickjs::Result<()> {
+    let host = s.host.borrow();
+    let (view, place) = (host.viewport(), host.window_place());
+    let css = |v: i32| (v as f32 / view.device_pixel_ratio.max(0.1)).round();
+    d.set("sx", f64::from(pos.x - view.scroll.x + css(place.x)))?;
+    d.set("sy", f64::from(pos.y - view.scroll.y + css(place.y + place.top)))
+}
+
 /// The payload object for `I.dispatchTrusted` (and its kind tag).
 fn detail_object<'js>(
     ctx: &Ctx<'js>,
@@ -1410,6 +1420,7 @@ fn detail_object<'js>(
         EventDetail::Mouse(m) | EventDetail::Drag { mouse: m, .. } => {
             d.set("x", m.pos.x as f64)?;
             d.set("y", m.pos.y as f64)?;
+            on_screen(&d, s, m.pos)?;
             d.set("button", mouse_button(m.button))?;
             d.set("buttons", m.buttons)?;
             d.set("shift", m.modifiers.shift)?;
@@ -1483,6 +1494,7 @@ fn detail_object<'js>(
         EventDetail::Wheel { mouse: m, dx, dy } => {
             d.set("x", m.pos.x as f64)?;
             d.set("y", m.pos.y as f64)?;
+            on_screen(&d, s, m.pos)?;
             d.set("button", 0)?;
             d.set("buttons", m.buttons)?;
             d.set("shift", m.modifiers.shift)?;

@@ -6,8 +6,11 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
-use lumen_common::msg::{Disposition, EngineCommand, EngineEvent, FramePoint, LoadKind, PostData};
+use lumen_common::msg::{
+    Disposition, EngineCommand, EngineEvent, FramePoint, LoadKind, PostData, WindowPlace,
+};
 use lumen_common::net::{Initiator, Response};
 use lumen_common::script::{ContextInfo, PostedMessage};
 use lumen_common::security::Sandbox;
@@ -84,6 +87,35 @@ struct Tab {
     /// Entries in its history (`history.length`).
     length: AtomicU32,
     session_storage: Mutex<SessionStorage>,
+    window: Mutex<WindowPlace>,
+    /// When a document here last used the user's gesture up.
+    gesture_used: Mutex<Option<Instant>>,
+}
+
+/// The place of a discarded tab among the windows connected with it, until
+/// the tab has an engine again.
+pub(crate) struct Sleeper(Place);
+
+impl Sleeper {
+    /// The tab's new engine is there.
+    pub fn wake(&self, out: Outbox, engine: Waker, host: HostLink) -> Place {
+        let tab = Arc::new(Tab {
+            out,
+            length: AtomicU32::new(self.0.history_length()),
+            session_storage: Mutex::default(),
+            window: Mutex::new(self.0.window()),
+            gesture_used: Mutex::default(),
+        });
+        let place = self.0.succeed(engine, host);
+        place.update(|n| n.tab = Arc::clone(&tab));
+        Place { tab, ..place }
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
 }
 
 struct Node {
@@ -190,6 +222,8 @@ impl Place {
             out,
             length: AtomicU32::new(1),
             session_storage: Mutex::default(),
+            window: Mutex::default(),
+            gesture_used: Mutex::default(),
         });
         let node = Node {
             id: next_id(),
@@ -224,6 +258,8 @@ impl Place {
             out,
             length: AtomicU32::new(0),
             session_storage: Mutex::default(),
+            window: Mutex::default(),
+            gesture_used: Mutex::default(),
         });
         // The empty document has the policy of the tab it was opened from,
         // unless a frame of another origin did.
@@ -405,6 +441,58 @@ impl Place {
     /// Another engine has the browsing context now.
     pub fn left(&self) -> bool {
         self.read(|n| n.seat != self.seat).unwrap_or(false)
+    }
+
+    /// The tab is discarded: if other windows know this one, it stays known.
+    pub fn sleep(&self) -> Option<Sleeper> {
+        let (engine, host) = {
+            let nodes = self.group.lock();
+            if nodes.iter().all(|n| Arc::ptr_eq(&n.tab, &self.tab)) {
+                return None;
+            }
+            let own = node(&nodes, self.id).filter(|n| n.parent.is_none())?;
+            (own.engine.clone(), own.host.clone())
+        };
+        let place = self.succeed(engine, host);
+        place.update(|n| n.seated = None);
+        Some(Sleeper(place))
+    }
+
+    /// The contexts in the frames of this document, of `origin`, that show
+    /// one of that origin with one of another in between. (They are on this
+    /// thread.)
+    pub fn beyond_foreign(&self, origin: &Origin) -> Vec<u32> {
+        let nodes = self.group.lock();
+        let beyond = |n: &&Node| {
+            let mut around = line(&nodes, n.id).skip(1);
+            let foreign = around
+                .by_ref()
+                .take_while(|n| n.id != self.id)
+                .any(|n| n.origin != *origin);
+            n.id != self.id && n.origin == *origin && foreign && self.within(n, &nodes)
+        };
+        nodes.iter().filter(beyond).map(|n| n.id).collect()
+    }
+
+    /// The user's gesture is used up for every document of the tab.
+    pub fn use_gesture(&self) {
+        let used = &self.tab.gesture_used;
+        *used.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
+
+    pub fn gesture_used(&self, at: Instant) -> bool {
+        let used = &self.tab.gesture_used;
+        let used = *used.lock().unwrap_or_else(PoisonError::into_inner);
+        used.is_some_and(|used| used >= at)
+    }
+
+    /// Where the browser's window is.
+    pub fn window(&self) -> WindowPlace {
+        *(self.tab.window.lock()).unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set_window(&self, place: WindowPlace) {
+        *(self.tab.window.lock()).unwrap_or_else(PoisonError::into_inner) = place;
     }
 
     /// The engine ends.

@@ -215,6 +215,8 @@ fn window_open_returns_a_window_routed_through_the_shell() {
     f.run("w.location = '/next'; w.location.replace('https://b.example/');");
     let calls = std::mem::take(&mut f.host.borrow_mut().window_calls);
     assert_eq!(calls[0], "open https://auth.example/login \"auth\"");
+    let shape = f.host.borrow().shapes[0].expect("a small window");
+    assert_eq!((shape.width, shape.height), (Some(400), None));
     assert!(calls[1].starts_with("post 1000 ") && calls[1].ends_with(" https://auth.example"));
     assert_eq!(
         calls[2..],

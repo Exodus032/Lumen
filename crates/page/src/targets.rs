@@ -127,8 +127,11 @@ impl DocState {
                 if !noopener {
                     let named = !target.eq_ignore_ascii_case("_blank");
                     let name = if named { target.as_str() } else { "" };
-                    self.new_window(Some(url), post, name, initiator);
+                    self.new_window(Some(url), post, name, initiator, None, None);
                 } else {
+                    if !target.eq_ignore_ascii_case("_blank") {
+                        self.next_window(&target, None);
+                    }
                     self.emit(EngineEvent::OpenUrl {
                         url,
                         disposition: Disposition::NewForegroundTab,

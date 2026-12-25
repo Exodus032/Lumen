@@ -21,7 +21,7 @@ use lumen_common::media::{VideoMap, VideoSurfaceRef};
 use lumen_common::msg::FramePoint;
 use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DialogReply, DialogRequest, Disposition, EngineEvent,
-    SessionEntry,
+    PopupShape, SessionEntry, WindowPlace,
 };
 use lumen_common::net::{Client, Initiator};
 use lumen_common::script::{
@@ -487,6 +487,10 @@ pub(crate) struct DocState {
     /// and the elements whose listed frame is to go.
     pub(crate) discarded_frames: Vec<crate::frames::StartedFrame>,
     pub(crate) moved_frames: Vec<NodeId>,
+    /// Frame elements whose `src` script set, to whatever.
+    pub(crate) sent_frames: Vec<NodeId>,
+    /// See [`ScriptHost::next_window`].
+    next_window: Option<(String, Option<PopupShape>)>,
     /// The document's frame elements, as of the tree version they were
     /// read at.
     pub(crate) frame_specs: crate::frames::FrameSpecs,
@@ -507,7 +511,7 @@ impl DocState {
         self.user_activation
             || self
                 .activated_at
-                .is_some_and(|at| at.elapsed() < ACTIVATION_TIME)
+                .is_some_and(|at| at.elapsed() < ACTIVATION_TIME && !self.place.gesture_used(at))
     }
 
     /// An inline element's client rects also cover the block-level children
@@ -743,6 +747,8 @@ impl DocState {
             started_frames: Vec::new(),
             discarded_frames: Vec::new(),
             moved_frames: Vec::new(),
+            sent_frames: Vec::new(),
+            next_window: None,
             frame_specs: Default::default(),
             doc,
         };
@@ -1786,6 +1792,9 @@ impl DocState {
                     DomEvent::simple("toggle", false, false),
                 ));
             }
+        }
+        if name == "src" && el.is_frame() {
+            self.sent_frames.push(element);
         }
         if el.namespace != Namespace::Html || !self.doc.is_connected(element) {
             return;
@@ -3525,7 +3534,11 @@ impl ScriptHost for DocState {
         }
     }
 
-    fn image_source_repeated(&mut self, element: NodeId) {
+    fn source_repeated(&mut self, element: NodeId) {
+        if self.doc.element(element).is_some_and(|e| e.is_frame()) {
+            self.sent_frames.push(element);
+            return;
+        }
         let hidden = self.detached_images.get(&element);
         if self.images.contains_key(&element) || hidden.is_some_and(|d| d.loaded == Some(true)) {
             self.tasks.push_back(Task::Event(
@@ -4138,7 +4151,21 @@ impl ScriptHost for DocState {
         self.fit_frame();
     }
 
+    fn next_window(&mut self, name: &str, shape: Option<PopupShape>) {
+        self.next_window = Some((name.to_owned(), shape));
+    }
+
+    fn window_place(&self) -> WindowPlace {
+        self.place.window()
+    }
+
+    fn place_window(&mut self, place: WindowPlace) {
+        self.place.set_window(place);
+        self.out.emit(EngineEvent::PlaceWindow(place));
+    }
+
     fn emit(&mut self, event: EngineEvent) {
+        let next_window = self.next_window.take();
         if self.departs(&event) {
             return;
         }
@@ -4200,6 +4227,9 @@ impl ScriptHost for DocState {
             let Some(event) = self.sandboxed_popup(event) else {
                 return;
             };
+            if let Some((name, shape)) = next_window {
+                self.out.emit(EngineEvent::NextWindow { name, shape });
+            }
             event
         } else {
             self.upgraded_navigation(event)
@@ -4257,9 +4287,15 @@ impl ScriptHost for DocState {
         Some(Rc::new(move |id| engines.start(id, &origin)))
     }
 
-    fn open_window(&mut self, url: Option<Url>, name: &str) -> Option<u32> {
+    fn open_window(
+        &mut self,
+        url: Option<Url>,
+        name: &str,
+        shape: Option<PopupShape>,
+        base: Option<Url>,
+    ) -> Option<u32> {
         let initiator = self.client().initiator;
-        self.new_window(url, None, name, initiator)
+        self.new_window(url, None, name, initiator, shape, base)
     }
 
     fn navigate_context(&mut self, id: u32, url: Url, replace: bool) -> bool {
@@ -4352,7 +4388,12 @@ impl ScriptHost for DocState {
         self.activated_at
     }
 
+    fn gesture_used(&self, at: std::time::Instant) -> bool {
+        self.place.gesture_used(at)
+    }
+
     fn consume_activation(&mut self) {
+        self.place.use_gesture();
         self.user_activation = false;
         self.activated_at = None;
     }

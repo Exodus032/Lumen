@@ -10,8 +10,8 @@ use std::time::Instant;
 use lumen_common::dom::NodeId;
 use lumen_common::farewell::Hold;
 use lumen_common::msg::{
-    ConsoleLevel, ConsoleMessage, Disposition, EngineCommand, EngineEvent, OpenedWindow, PostData,
-    TabId,
+    ConsoleLevel, ConsoleMessage, Disposition, EngineCommand, EngineEvent, OpenedWindow, PopupShape,
+    PostData, TabId, WindowPlace,
 };
 use lumen_common::net::{Initiator, ReferrerPolicy, Response};
 use lumen_common::security::Sandbox;
@@ -65,6 +65,8 @@ impl DocState {
         post: Option<Arc<PostData>>,
         name: &str,
         initiator: Initiator,
+        shape: Option<PopupShape>,
+        base: Option<Url>,
     ) -> Option<u32> {
         let shown = url
             .clone()
@@ -98,6 +100,9 @@ impl DocState {
                 )
         });
         if cut || external::is_external(&shown) {
+            if cut {
+                lumen_common::script::ScriptHost::next_window(self, name, shape);
+            }
             let event = EngineEvent::OpenUrl {
                 url: shown,
                 disposition: Disposition::NewForegroundTab,
@@ -116,7 +121,7 @@ impl DocState {
         let creator = Creator {
             initiator: client.initiator,
             url: client.url,
-            base: self.doc.base_url(),
+            base: base.unwrap_or_else(|| self.doc.base_url()),
             referrer_policy: self.doc.referrer_policy,
         };
         let tab = TabId::fresh();
@@ -136,7 +141,23 @@ impl DocState {
                     .of_window(name, out.clone(), wake.clone(), link, empty)
             },
         );
+        let place = self.place.window();
         engine.viewport = self.viewport.size;
+        engine.place.set_window(place);
+        if let Some(shape) = shape {
+            // (As far as one can tell before it is there.)
+            engine.viewport = shape.page(self.viewport.size);
+            let scale = self.viewport.device_pixel_ratio;
+            let px = |v: f32| (v * scale).round() as i32;
+            engine.place.set_window(WindowPlace {
+                x: shape.x.map_or(place.x, |x| px(x as f32)),
+                y: shape.y.map_or(place.y, |y| px(y as f32)),
+                width: px(engine.viewport.width),
+                height: px(engine.viewport.height) + place.top,
+                top: place.top,
+                popup: true,
+            });
+        }
         engine.scale = self.viewport.device_pixel_ratio;
         engine.color_scheme = self.viewport.preferred_color_scheme;
         engine.focused = false;
@@ -152,6 +173,7 @@ impl DocState {
         self.out.emit(EngineEvent::CopiedSession(storage));
         self.out.emit(EngineEvent::OpenPopup {
             window,
+            shape,
             url,
             post,
             initiator,

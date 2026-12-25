@@ -1072,6 +1072,7 @@ impl Engine {
         match cmd {
             EngineCommand::SetSessionEntry(entry) => self.next_entry = Some(entry),
             EngineCommand::ReplaceEntry => self.replaces = true,
+            EngineCommand::SetWindowPlace(place) => self.place.set_window(place),
             EngineCommand::FramePushed { frame, from, to } => self.frame_pushed(frame, *from, *to),
             EngineCommand::Navigate {
                 url,
@@ -1507,6 +1508,14 @@ impl Engine {
             let origin = st.doc.origin();
             drop(st);
             self.activate_frames(&origin);
+            for id in self.place.beyond_foreign(&origin) {
+                let there = self.host.engine(id);
+                if let Some(Ok(frame)) = there.as_ref().map(|e| e.try_borrow())
+                    && let Some(state) = frame.state()
+                {
+                    state.borrow_mut().activated_at = Some(Instant::now());
+                }
+            }
         }
         if self.services.script.is_none() {
             return false;
