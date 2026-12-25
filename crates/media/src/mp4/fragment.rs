@@ -284,10 +284,23 @@ pub fn start_time(moof: &[u8], init: &Init) -> Option<f64> {
     let first = |kind: Kind| {
         let track = init.tracks.iter().find(|t| t.kind == kind)?;
         let sample = samples.iter().find(|s| s.track_id == track.id)?;
-        let ticks = sample.dts as i64 + sample.cts - track.edit_start;
+        let ticks = presented(sample, track.edit_start);
         Some(ticks as f64 / f64::from(track.timescale))
     };
     first(Kind::Video).or_else(|| first(Kind::Audio))
+}
+
+/// The decode time of `sample` in ticks, moved by the edit list. (Files can
+/// state any 64-bit time.)
+fn decoded(sample: &PendingSample, edit: i64) -> i64 {
+    (sample.dts as i64).saturating_sub(edit)
+}
+
+/// The same for the presentation time.
+fn presented(sample: &PendingSample, edit: i64) -> i64 {
+    (sample.dts as i64)
+        .saturating_add(sample.cts)
+        .saturating_sub(edit)
 }
 
 /// `start`: where the `moof` is.
@@ -302,6 +315,7 @@ fn parse_moof(
     let payload = &moof[header.header..];
     let mut fragment = Fragment::default();
     let out = &mut fragment.samples;
+    let mut shared = None;
     for (traf_header, traf) in boxes::children(payload, 0, payload.len()) {
         if &traf_header.kind == b"pssh" {
             fragment.pssh.extend(crypt::pssh_box(traf));
@@ -425,10 +439,10 @@ fn parse_moof(
                 }
                 let offset = match (data_offset, base_data_offset) {
                     (Some(_), Some(base)) if !default_base_is_moof => {
-                        DataOffset::Absolute(base + running as u64)
+                        DataOffset::Absolute(base.wrapping_add_signed(running))
                     }
                     (Some(_), _) => DataOffset::MoofRel(running),
-                    (None, Some(base)) => DataOffset::Absolute(base + running as u64),
+                    (None, Some(base)) => DataOffset::Absolute(base.wrapping_add_signed(running)),
                     (None, None) => DataOffset::Sequential,
                 };
                 let keyframe = sample_flags & 0x0001_0000 == 0;
@@ -442,7 +456,7 @@ fn parse_moof(
                     offset,
                     crypt: None,
                 });
-                dts += dur as u64;
+                dts = dts.saturating_add(dur.into());
                 running += size as i64;
             }
         }
@@ -453,7 +467,7 @@ fn parse_moof(
         {
             let base = base_data_offset.filter(|_| !default_base_is_moof);
             if base.is_none_or(|base| base == start) {
-                table.within(moof);
+                table.within(moof, &mut shared);
             }
             let number = fragment.encrypted.len() as u32;
             for (i, sample) in out[first..].iter_mut().enumerate() {
@@ -552,8 +566,8 @@ fn resolve_mdat(
         let edit = track.edit_start;
         out.push(ParsedSample {
             track_id: sample.track_id,
-            dts: (sample.dts as i64 - edit) as f64 / ts,
-            pts: (sample.dts as i64 + sample.cts - edit) as f64 / ts,
+            dts: decoded(&sample, edit) as f64 / ts,
+            pts: presented(&sample, edit) as f64 / ts,
             dur: sample.dur as f64 / ts,
             keyframe: sample.keyframe,
             data: data.to_vec(),

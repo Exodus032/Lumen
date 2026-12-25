@@ -408,6 +408,10 @@ pub fn from_number(kind: DateKind, n: f64) -> Option<Moment> {
     } else {
         n.round()
     };
+    // (The calendar below counts in integers.)
+    if kind != DateKind::Time && n.abs() > MAX_MS {
+        return None;
+    }
     let time = |ms: f64| {
         let ms = ms as i64;
         Moment {
@@ -1567,6 +1571,10 @@ mod tests {
         assert_eq!(sanitize(DateKind::DateTimeLocal, "2026-12-20t13:45"), "");
         let t = from_number(DateKind::Time, 3_723_100.0).unwrap();
         assert_eq!(serialize(DateKind::Time, &t), "01:02:03.100");
+        for far in [1e300, -1e300, MAX_MS * 1.1] {
+            assert_eq!(from_number(DateKind::Date, far), None);
+            assert_eq!(from_number(DateKind::DateTimeLocal, far), None);
+        }
         let t = from_number(DateKind::Time, -1000.0).unwrap();
         assert_eq!(serialize(DateKind::Time, &t), "23:59:59");
         let m = from_number(DateKind::Month, 12.7).unwrap();

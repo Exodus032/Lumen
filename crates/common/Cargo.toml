@@ -9,3 +9,7 @@ publish.workspace = true
 
 [dependencies]
 url.workspace = true
+
+[dev-dependencies]
+# Damaged input for every reader.
+lumen-damage.workspace = true

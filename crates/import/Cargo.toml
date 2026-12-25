@@ -14,3 +14,5 @@ lumen-common.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
+# Damaged input for every reader.
+lumen-damage.workspace = true

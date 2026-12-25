@@ -18,3 +18,7 @@ png.workspace = true
 unicode-linebreak.workspace = true
 wuff.workspace = true
 brotli-decompressor.workspace = true
+
+[dev-dependencies]
+# Damaged input for every reader.
+lumen-damage.workspace = true

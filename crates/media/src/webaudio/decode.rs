@@ -11,6 +11,10 @@ use crate::audio::{self, wav};
 use crate::decode::AudioDecoder;
 use crate::mp4::{self, Codec};
 
+/// Samples of a file, all channels together: 2 GiB. A few bytes of FLAC can
+/// stand for 65,536 frames.
+const MAX_SAMPLES: usize = 1 << 29;
+
 /// Linear resampling (the same quality a realtime context uses for a
 /// mismatched device rate).
 pub fn resample(input: &[f32], from: f64, to: f64) -> Vec<f32> {
@@ -52,11 +56,16 @@ impl Pcm {
         }
     }
 
-    fn push(&mut self, interleaved: &[f32]) {
+    fn push(&mut self, interleaved: &[f32]) -> Result<(), String> {
         let count = self.channels.len();
+        let held = self.channels.first().map_or(0, Vec::len) * count;
+        if held + interleaved.len() > MAX_SAMPLES {
+            return Err("the file has too much audio".to_owned());
+        }
         for (index, channel) in self.channels.iter_mut().enumerate() {
             channel.extend(interleaved.iter().skip(index).step_by(count));
         }
+        Ok(())
     }
 
     fn at_rate(self, rate: f64) -> Vec<Vec<f32>> {
@@ -84,7 +93,7 @@ fn decode_packet(decoder: &mut AudioDecoder, data: &[u8]) -> Result<Vec<f32>, St
 fn flush(decoder: &mut AudioDecoder, pcm: &mut Pcm) -> Result<(), String> {
     decoder.signal_eos().map_err(|e| e.to_string())?;
     while let Some(rest) = decoder.pull().map_err(|e| e.to_string())? {
-        pcm.push(&rest);
+        pcm.push(&rest)?;
     }
     Ok(())
 }
@@ -108,6 +117,7 @@ fn decode_file(
         }
     };
     let mut current: Option<(Arc<Codec>, AudioDecoder, Pcm)> = None;
+    let mut left = MAX_SAMPLES;
     while let Some(samples) = file.next(&mut bytes).map_err(|e| e.to_string())? {
         for sample in samples {
             let codec = sample.codec.unwrap_or_else(|| file.codec());
@@ -128,7 +138,10 @@ fn decode_file(
             let channels = pcm.channels.len();
             let frames = decoded.len() / channels;
             let kept = sample.span.map_or(0..frames, |span| span.cut(frames).0);
-            pcm.push(&decoded[kept.start * channels..kept.end * channels]);
+            pcm.push(&decoded[kept.start * channels..kept.end * channels])?;
+            left = left
+                .checked_sub(kept.len() * channels)
+                .ok_or("the file has too much audio")?;
         }
     }
     if let Some((_, mut decoder, mut pcm)) = current {
@@ -184,7 +197,7 @@ fn decode_webm(bytes: &[u8], target_rate: f64) -> Option<Result<Vec<Vec<f32>>, S
         let mut pcm = Pcm::new(decoder.sample_rate(), decoder.channels());
         for frame in &frames {
             if !frame.data.is_empty() {
-                pcm.push(&decode_packet(&mut decoder, &frame.data)?);
+                pcm.push(&decode_packet(&mut decoder, &frame.data)?)?;
             }
         }
         // The pre-skip in front of the first sample.
@@ -210,7 +223,7 @@ fn decode_mp4(bytes: &[u8], target_rate: f64) -> Option<Result<Vec<Vec<f32>>, St
     let mut pcm = Pcm::new(decoder.sample_rate(), decoder.channels());
     // (The length of the last packet is in the track's alone.)
     let mut seconds = track.duration_seconds();
-    let mut feed = |data: &[u8]| decode_packet(&mut decoder, data).map(|part| pcm.push(&part));
+    let mut feed = |data: &[u8]| decode_packet(&mut decoder, data).and_then(|part| pcm.push(&part));
     let fed = if movie.fragmented {
         mp4::SegmentParser::new().append(bytes).and_then(|parsed| {
             let mut own = parsed.samples.iter().filter(|s| s.track_id == track.id);

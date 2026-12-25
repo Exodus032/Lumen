@@ -290,7 +290,7 @@ struct Link {
 
 impl Link {
     fn time(&self, position: i64) -> f64 {
-        self.base + (position - self.zero) as f64 / self.rate as f64
+        self.base + position.saturating_sub(self.zero) as f64 / self.rate as f64
     }
 
     /// Position a page's granule stands for, when it has one.
@@ -356,7 +356,9 @@ impl Link {
             if let (Some(position), Some(frames), Some(packet)) =
                 (position, frames, packets.last())
             {
-                let start = position + link.mapping.excess(packet) as i64 - frames;
+                let start = position
+                    .saturating_add(link.mapping.excess(packet).into())
+                    .saturating_sub(frames);
                 // A short last page is cut at its end instead.
                 if !last_page || start > link.first {
                     link.first = start;
@@ -465,7 +467,7 @@ fn last_page<T>(
     let mut window = WINDOW;
     loop {
         let start = to.saturating_sub(window).max(from);
-        let data = source.probe(start, (to - start) as usize)?;
+        let data = source.probe(start, to.saturating_sub(start) as usize)?;
         let last = pages_in(&data, start).filter_map(|page| take(&page)).last();
         if last.is_some() || start == from || window >= MAX_TAIL {
             return Ok(last);
@@ -644,8 +646,11 @@ impl Demuxer for OggDemuxer {
             .rposition(|link| link.base <= target)
             .unwrap_or(0);
         let link = &self.links[self.current];
-        let position = link.zero + ((target - link.base) * link.rate as f64) as i64;
-        let want = position - link.mapping.preroll();
+        let position = ((target - link.base) * link.rate as f64) as i64;
+        let want = link
+            .zero
+            .saturating_add(position)
+            .saturating_sub(link.mapping.preroll());
         let low = Mark {
             offset: link.data,
             position: link.first,
@@ -706,7 +711,10 @@ impl Demuxer for OggDemuxer {
                 frames[0] = link.mapping.first_frames(&packets[0]);
             }
             let total: i64 = frames.iter().map(|&n| n as i64).sum();
-            let counted = granule.map(|end| end + link.mapping.excess(last) as i64 - total);
+            let counted = granule.map(|end| {
+                end.saturating_add(link.mapping.excess(last).into())
+                    .saturating_sub(total)
+            });
             // The stream's last page ends inside its last packets; every
             // other page tells exactly where it ends.
             let start = match (counted, self.position) {
@@ -719,7 +727,7 @@ impl Demuxer for OggDemuxer {
             let mut samples = Vec::with_capacity(packets.len());
             let mut from = start;
             for (data, frames) in packets.into_iter().zip(frames) {
-                let to = from + frames as i64;
+                let to = from.saturating_add(frames.into());
                 if to > self.floor && from < limit {
                     let kept = from.max(link.zero).min(to);
                     let keep = (to.min(limit) - kept).max(0) as u32;

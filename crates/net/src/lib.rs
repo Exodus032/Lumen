@@ -51,6 +51,8 @@
 mod alt_svc;
 mod cache;
 mod cookie;
+#[cfg(test)]
+mod damaged;
 mod h2;
 #[cfg(test)]
 mod h2_loopback;

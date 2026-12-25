@@ -748,7 +748,8 @@ fn decode_gif_settled(bytes: &[u8]) -> Result<DecodedImage> {
         while let Ok(Some(frame)) = decoder.next_frame_info() {
             let geom = FrameGeom::of(frame);
             let cost = u64::from(geom.w) * u64::from(geom.h);
-            if cost > budget {
+            // (The whole frame is decoded, whatever of it is on the canvas.)
+            if cost > budget.min(MAX_IMAGE_PIXELS) {
                 break;
             }
             budget -= cost;
@@ -865,6 +866,10 @@ impl FrameGeom {
     /// `over`: transparent pixels keep what is below.
     fn draw(&self, canvas: &mut [u8], width: u32, height: u32, buf: &[u8], over: bool) {
         let copy_w = self.w.min(width.saturating_sub(self.left)) as usize;
+        if copy_w == 0 {
+            // Beside the canvas.
+            return;
+        }
         for row in 0..self.h.min(height.saturating_sub(self.top)) {
             let src = &buf[row as usize * self.w as usize * 4..][..copy_w * 4];
             let dst_at = ((self.top + row) as usize * width as usize + self.left as usize) * 4;
@@ -884,6 +889,9 @@ impl FrameGeom {
     /// Disposal to background: the frame's area becomes transparent.
     fn clear(&self, canvas: &mut [u8], width: u32, height: u32) {
         let w = self.w.min(width.saturating_sub(self.left)) as usize * 4;
+        if w == 0 {
+            return;
+        }
         for row in 0..self.h.min(height.saturating_sub(self.top)) {
             let at = ((self.top + row) as usize * width as usize + self.left as usize) * 4;
             canvas[at..at + w].fill(0);

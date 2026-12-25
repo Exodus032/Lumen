@@ -26,6 +26,8 @@ use crate::natives::Nullable;
 pub(crate) mod api;
 mod bc;
 #[cfg(test)]
+mod damaged;
+#[cfg(test)]
 mod difftests;
 pub(crate) mod exec;
 pub(crate) mod glsl;

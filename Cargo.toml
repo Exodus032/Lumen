@@ -9,6 +9,7 @@ resolver = "3"
 members = [
     "crates/av1",
     "crates/common",
+    "crates/damage",
     "crates/net",
     "crates/html",
     "crates/css",
@@ -35,6 +36,7 @@ publish = false
 # --- internal crates ---------------------------------------------------------
 lumen-av1 = { path = "crates/av1" }
 lumen-common = { path = "crates/common" }
+lumen-damage = { path = "crates/damage" }
 lumen-net = { path = "crates/net" }
 lumen-html = { path = "crates/html" }
 lumen-css = { path = "crates/css" }
@@ -234,6 +236,10 @@ ruzstd = { path = "third_party/ruzstd" }
 # Builds without nasm, panics that unwind; see
 # third_party/rav1d/README-patch.md.
 rav1d = { path = "third_party/rav1d" }
+# Arcs of infinite radius end; see third_party/kurbo/README-patch.md.
+kurbo = { path = "third_party/kurbo" }
+# Paths with far away points; see third_party/tiny-skia/README-patch.md.
+tiny-skia = { path = "third_party/tiny-skia" }
 
 [profile.dev]
 # Keep our own crates fast to compile but make heavy deps (text shaping,
@@ -248,6 +254,24 @@ debug = "line-tables-only"
 opt-level = 2
 # Dependencies keep their symbols (function names in backtraces), no DWARF.
 debug = false
+# Makes the damaged input of the robustness tests: the readers should be what
+# those tests spend their time on.
+[profile.dev.package.lumen-damage]
+opt-level = 2
+
+# These state guesses about coordinates that far away ones do not keep; the
+# shipped browser has no such checks.
+[profile.dev.package.tiny-skia]
+opt-level = 2
+debug = false
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.tiny-skia-path]
+opt-level = 2
+debug = false
+debug-assertions = false
+overflow-checks = false
 
 [profile.release]
 # panic stays "unwind": a panicking tab thread must not take the browser down.

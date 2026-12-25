@@ -38,7 +38,7 @@ const DEBOUNCE: Duration = Duration::from_secs(1);
 /// … but no later than this after the first unwritten one.
 const MAX_DELAY: Duration = Duration::from_secs(5);
 
-const LS_MAGIC: &[u8; 8] = b"LUMENLS1";
+pub(crate) const LS_MAGIC: &[u8; 8] = b"LUMENLS1";
 
 // ---------------------------------------------------------------------------
 // File helpers (shared by the IndexedDB and CacheStorage stores).
@@ -209,6 +209,23 @@ fn decode(bytes: &[u8], origin: &str) -> Option<Area> {
         area.set(k, v).ok()?;
     }
     r.done().then_some(area)
+}
+
+/// What a stored area holds between its magic and its checksum, and reading
+/// a whole file, for tests of damaged ones.
+#[cfg(test)]
+pub(crate) fn sample() -> Vec<u8> {
+    let mut area = Area::default();
+    for (k, v) in [("key", "value"), ("", "\u{e4}"), ("k", "")] {
+        area.set(k, v).expect("room");
+    }
+    let file = encode(&area, "https://a.example");
+    file[8..file.len() - 8].to_vec()
+}
+
+#[cfg(test)]
+pub(crate) fn read(file: &[u8]) {
+    decode(file, "https://a.example");
 }
 
 /// An area in memory, and when it was last used.

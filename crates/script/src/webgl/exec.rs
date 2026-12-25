@@ -789,8 +789,10 @@ pub struct Machine<'a> {
     pending: Vec<(u32, Mask)>,
     /// Lanes are 2×2 quads (otherwise derivatives are 0).
     pub quads: bool,
-    /// A batch ran into [`BLOCK_LIMIT`].
+    /// A batch ran into `limit`.
     pub stuck: bool,
+    /// Most blocks a batch runs.
+    pub limit: u32,
 }
 
 impl<'a> Machine<'a> {
@@ -819,6 +821,7 @@ impl<'a> Machine<'a> {
             pending: Vec::new(),
             quads,
             stuck: false,
+            limit: BLOCK_LIMIT,
         }
     }
 
@@ -852,7 +855,7 @@ impl<'a> Machine<'a> {
         let mut mask = mask;
         let mut at = 0u32;
         self.pending.clear();
-        for _ in 0..BLOCK_LIMIT {
+        for _ in 0..self.limit {
             let block = &p.blocks[at as usize];
             for op in &p.ops[block.ops.start as usize..block.ops.end as usize] {
                 self.op(op, mask, mask == alive);

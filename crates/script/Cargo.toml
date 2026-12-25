@@ -17,6 +17,8 @@ wasmi.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
+# Damaged input for every reader.
+lumen-damage.workspace = true
 # Hand-authored `.wasm` fixtures in tests (WAT text assembled at test time).
 wat = "1.264.0"
 # The real Web Audio engine for the ScriptProcessor/AudioWorklet render tests
