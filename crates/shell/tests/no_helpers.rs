@@ -10,8 +10,8 @@ use lumen_media::webaudio::decode::decode;
 
 #[test]
 fn decoding_goes_on_here_and_the_console_says_so() {
-    let page = support::Page::open("<p>text");
     let decoders = lumen_shell::isolate::start("no such folder/lumen.exe".into());
+    let page = support::Page::open("<p>text");
     let picture = include_bytes!("../../paint/tests/fixtures/red_8x8.jpg");
     for _ in 0..2 {
         let image = decoders.images.decode(picture, None).unwrap();

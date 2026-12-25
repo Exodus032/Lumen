@@ -4,10 +4,11 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-#[derive(Default)]
+type Listener = Box<dyn Fn(&str) + Send>;
+
 struct Told {
     messages: Vec<String>,
-    listener: Option<Box<dyn Fn(&str) + Send>>,
+    listener: Option<Listener>,
 }
 
 static TOLD: Mutex<Told> = Mutex::new(Told {

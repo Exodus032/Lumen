@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -194,7 +195,19 @@ pub(crate) fn start(start: Start) -> Handle {
     let spawned = thread::Builder::new()
         .name("lumen-rtc".into())
         .stack_size(512 * 1024)
-        .spawn(move || Agent::new(start, own, events).run(&inputs));
+        .spawn(move || {
+            let (last_words, waker) = (events.clone(), start.waker.clone());
+            let run = AssertUnwindSafe(|| Agent::new(start, own, events).run(&inputs));
+            if catch_unwind(run).is_err() {
+                // The page must not wait for a connection that nobody runs.
+                for event in [Event::Ice("failed"), Event::Connection("failed")] {
+                    let _ = last_words.send(event);
+                }
+                if let Some(waker) = waker {
+                    waker();
+                }
+            }
+        });
     if let Err(e) = spawned {
         // Out of threads: the connection stays unconnected.
         eprintln!("WebRTC: cannot start a thread: {e}");
