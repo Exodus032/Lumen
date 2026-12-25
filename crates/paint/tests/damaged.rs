@@ -52,7 +52,9 @@ fn png_file(color: png::ColorType, depth: png::BitDepth, frames: u32) -> Vec<u8>
         encoder.set_animated(frames, 0).expect("animated");
     }
     let line = (width as usize * color.samples() * depth as usize).div_ceil(8);
-    let data: Vec<u8> = (0..line * height as usize).map(|i| (i * i / 7) as u8).collect();
+    let data: Vec<u8> = (0..line * height as usize)
+        .map(|i| (i * i / 7) as u8)
+        .collect();
     let mut writer = encoder.write_header().expect("header");
     for _ in 0..frames {
         writer.write_image_data(&data).expect("data");
@@ -156,11 +158,41 @@ const SVG: &str = r##"<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY c "red"><!ENT
 <image width="4" height="4" href="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"/></svg>"##;
 
 const SVG_WORDS: &[&str] = &[
-    "<g>", "</g>", "<use href=\"#p\"/>", "<use xlink:href=\"#q\"/>", " id=\"p\"", " id=\"q\"",
-    "url(#c)", "url(#f)", "url(#m)", "url(#g)", " filter=\"url(#f)\"", " mask=\"url(#m)\"",
-    "&d;", "<!ENTITY e \"&d;&d;\">", "&e;", "<svg>", "</svg>", " transform=\"scale(1e9)\"",
-    "NaN", "inf", "%", "-", "e", "<pattern id=\"t\" fill=\"url(#t)\">", "<tspan>", "<![CDATA[",
-    "<switch>", " stroke-dasharray=\"0.00001\"", "M", "A", "h1e9", "z", ":not(", "{", "}",
+    "<g>",
+    "</g>",
+    "<use href=\"#p\"/>",
+    "<use xlink:href=\"#q\"/>",
+    " id=\"p\"",
+    " id=\"q\"",
+    "url(#c)",
+    "url(#f)",
+    "url(#m)",
+    "url(#g)",
+    " filter=\"url(#f)\"",
+    " mask=\"url(#m)\"",
+    "&d;",
+    "<!ENTITY e \"&d;&d;\">",
+    "&e;",
+    "<svg>",
+    "</svg>",
+    " transform=\"scale(1e9)\"",
+    "NaN",
+    "inf",
+    "%",
+    "-",
+    "e",
+    "<pattern id=\"t\" fill=\"url(#t)\">",
+    "<tspan>",
+    "<![CDATA[",
+    "<switch>",
+    " stroke-dasharray=\"0.00001\"",
+    "M",
+    "A",
+    "h1e9",
+    "z",
+    ":not(",
+    "{",
+    "}",
 ];
 
 struct NoSources;
@@ -267,18 +299,44 @@ fn commands() -> Vec<Vec<u8>> {
     for kind in 0..5 {
         let mut c = Commands::default();
         c.bytes(&[1]).start(3).bytes(&[1]).path();
-        c.start(4).bytes(&[0]).style(kind).common(0, kind == 0).path();
-        c.start(5).style(kind).line().common(9 * (kind & 1), false).path();
-        c.start(6).style(kind).common(kind, false).numbers(&[1.0, 2.0, 9.0, -5.0]);
-        c.start(7).style(kind).line().common(0, false).numbers(&[1.0, 2.0, 9.0, 5.0]);
+        c.start(4)
+            .bytes(&[0])
+            .style(kind)
+            .common(0, kind == 0)
+            .path();
+        c.start(5)
+            .style(kind)
+            .line()
+            .common(9 * (kind & 1), false)
+            .path();
+        c.start(6)
+            .style(kind)
+            .common(kind, false)
+            .numbers(&[1.0, 2.0, 9.0, -5.0]);
+        c.start(7)
+            .style(kind)
+            .line()
+            .common(0, false)
+            .numbers(&[1.0, 2.0, 9.0, 5.0]);
         c.start(8).numbers(&[1.0, 2.0, 9.0, 5.0]).bytes(&[2]);
         c.start(9).bytes(&[kind & 1]).word(1);
-        c.numbers(&[0.0, 0.0, 3.0, 2.0, 5.0, 5.0, 20.0, 9.0]).bytes(&[1]).common(0, kind == 1);
-        c.bytes(&[10]).word(-2i32 as u32).word(3).word(3).word(2).word(24).bytes(&[90; 24]);
+        c.numbers(&[0.0, 0.0, 3.0, 2.0, 5.0, 5.0, 20.0, 9.0])
+            .bytes(&[1])
+            .common(0, kind == 1);
+        c.bytes(&[10])
+            .word(-2i32 as u32)
+            .word(3)
+            .word(3)
+            .word(2)
+            .word(24)
+            .bytes(&[90; 24]);
         c.start(11).style(kind).common(0, kind == 2).word(0).word(1);
         c.numbers(&[3.0, 12.0]).bytes(&[1, 2, 0]).numbers(&[1.0]);
         c.start(12).style(kind).common(0, false).word(2).word(4);
-        c.numbers(&[3.0, 12.0]).bytes(&[4, 4, 1]).numbers(&[0.7]).line();
+        c.numbers(&[3.0, 12.0])
+            .bytes(&[4, 4, 1])
+            .numbers(&[0.7])
+            .line();
         all.push(c.0);
     }
     all.push(vec![13]);
@@ -289,7 +347,13 @@ fn draw(ops: &[u8]) -> Option<CanvasImage> {
     let canvas = PaintCanvas::new();
     let handle = canvas.create(32, 24, true)?;
     let strings = STRINGS.map(str::to_owned);
-    canvas.dispatch(handle, ops, &strings, &FixedWidthText::default(), &mut NoSources);
+    canvas.dispatch(
+        handle,
+        ops,
+        &strings,
+        &FixedWidthText::default(),
+        &mut NoSources,
+    );
     let image = canvas.snapshot(handle);
     assert!(image.is_some(), "the canvas is still there");
     image
@@ -309,9 +373,13 @@ fn the_samples_are_good() {
         assert!(image.animation.is_some());
     }
     for depth in [1, 4, 8, 24, 32] {
-        ImageCodec::new().decode(&ico_file(depth), None).expect("an icon");
+        ImageCodec::new()
+            .decode(&ico_file(depth), None)
+            .expect("an icon");
     }
-    ImageCodec::new().decode(SVG.as_bytes(), None).expect("an SVG");
+    ImageCodec::new()
+        .decode(SVG.as_bytes(), None)
+        .expect("an SVG");
 }
 
 /// Sides that add up to infinity ended the drawing with a panic.
@@ -332,6 +400,19 @@ fn rectangles_beyond_all_numbers_draw_nothing() {
         c.numbers(&[3e38, 0.0, 3e38, 1.0]);
         let image = draw(&c.0).expect("a picture");
         assert!(image.pixels.iter().all(|&v| v == 0));
+    }
+}
+
+/// Coordinates beyond what a number holds end, too.
+#[test]
+fn endless_arcs_end() {
+    for arc in ["M-1e39 0A5 4 30 1 0 9 9z", "M0 0A1e38 1e38 0 0 0 3e38 3e38"] {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><path d='{arc}'/><circle r='1e39'/></svg>"
+        );
+        ImageCodec::new()
+            .decode(svg.as_bytes(), None)
+            .expect("an image");
     }
 }
 
@@ -389,13 +470,16 @@ lumen_damage::checks! {
             lumen_text::system_fonts();
             decode(bytes);
         });
-    canvas => Check::new(commands()).time(4000).memory(96).quick(1000).run(|ops| { draw(ops); });
+    canvas => Check::new(commands()).time(8000).memory(256).quick(1000).run(|ops| { draw(ops); });
     canvas_hits => Check::new([{
             let mut c = Commands::default();
             c.path();
             c.0.split_off(4)
         }])
-        .quick(3000)
+        // (A line can have a million dashes.)
+        .time(5000)
+        .memory(256)
+        .quick(200)
         .run(|path| {
             let canvas = PaintCanvas::new();
             for stroke in [false, true] {

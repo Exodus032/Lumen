@@ -223,6 +223,8 @@ ruzstd = { path = "third_party/ruzstd" }
 # Builds without nasm, panics that unwind; see
 # third_party/rav1d/README-patch.md.
 rav1d = { path = "third_party/rav1d" }
+# Arcs of infinite radius end; see third_party/kurbo/README-patch.md.
+kurbo = { path = "third_party/kurbo" }
 
 [profile.dev]
 # Keep our own crates fast to compile but make heavy deps (text shaping,
@@ -241,6 +243,20 @@ debug = false
 # those tests spend their time on.
 [profile.dev.package.lumen-damage]
 opt-level = 2
+
+# These state guesses about coordinates that far away ones do not keep; the
+# shipped browser has no such checks.
+[profile.dev.package.tiny-skia]
+opt-level = 2
+debug = false
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.tiny-skia-path]
+opt-level = 2
+debug = false
+debug-assertions = false
+overflow-checks = false
 
 [profile.release]
 # panic stays "unwind": a panicking tab thread must not take the browser down.

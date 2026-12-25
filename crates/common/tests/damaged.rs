@@ -84,6 +84,7 @@ lumen_damage::checks! {
         .run_text(policy);
     dates => Check::texts(&["2024-02-29T23:59:58.120", "2020-W53", "0001-01", "275760-09-13", "12:30", "d MMMM yyyy 'at' HH:mm", "#a1B2c3", "-1.5e10", "8640000000000000"])
         .words(&["-W", "T", ":", "yyyy", "MMM", "dd", "tt", "'", "e", "."])
+        .longest(1000)
         .memory(4)
         .quick(4000)
         .run_text(date);
