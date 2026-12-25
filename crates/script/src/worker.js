@@ -500,7 +500,7 @@ members(MediaCapabilities.prototype, {
       return Promise.reject(new TypeError("Failed to execute 'decodingInfo' on 'MediaCapabilities': The provided value is not a valid MediaDecodingConfiguration."));
     }
     const types = [config.video, config.audio].filter(Boolean).map(c => String(c.contentType || ''));
-    const ok = types.every(t => W.isTypeSupported(t));
+    const ok = types.every(t => W.isTypeSupported(t) && !/^\s*video\/mp2t/i.test(t));
     return Promise.resolve({ supported: ok, smooth: ok, powerEfficient: ok && types.every(t => W.powerEfficient(t)), configuration: config });
   },
   encodingInfo(config) { return Promise.resolve({ supported: false, smooth: false, powerEfficient: false, configuration: config }); },

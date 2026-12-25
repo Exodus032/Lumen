@@ -22,12 +22,12 @@ use crate::decode::video_available;
 use crate::frame_queue::{Decoded, FrameQueue};
 use crate::idle::{Idle, Use};
 use crate::mime;
-use crate::mp4::{self, Codec, Colour, Kind};
+use crate::mp4::{self, Append, Codec, Colour, FragTrack, Kind};
 use crate::segment::SegmentParser;
 use crate::source::RangeLoader;
 use crate::source_track::{Buffer, SourceTrack};
 use crate::surface::Surface;
-use crate::track_buffer::{AUDIO_QUOTA, TrackBuffer, VIDEO_QUOTA};
+use crate::track_buffer::{AUDIO_QUOTA, Sample, TrackBuffer, VIDEO_QUOTA};
 use crate::track_out::TrackOut;
 
 /// How far ahead of the clock the decoder is allowed to run (seconds).
@@ -468,7 +468,8 @@ fn find_slot(tracks: &mut [TrackSlot], kind: Kind) -> Option<&mut TrackSlot> {
 
 /// What every track has (`HTMLMediaElement.buffered`). At the end of the
 /// stream a shorter track does not count.
-fn common_ranges(tracks: &[TrackSlot]) -> Vec<(f64, f64)> {
+fn common_ranges<'a>(tracks: impl Iterator<Item = &'a TrackSlot>) -> Vec<(f64, f64)> {
+    let tracks: Vec<&TrackSlot> = tracks.collect();
     let ended = !tracks.is_empty() && tracks.iter().all(|slot| slot.buffer.eos());
     let ends = tracks.iter().filter_map(|slot| slot.buffer.end_time());
     let end = ends.fold(0.0, f64::max);
@@ -490,7 +491,8 @@ fn common_ranges(tracks: &[TrackSlot]) -> Vec<(f64, f64)> {
 
 struct SourceBufferState {
     id: SourceBufferId,
-    kind: Kind,
+    /// The tracks it fills: pictures, sound or both.
+    kinds: Vec<Kind>,
     parser: SegmentParser,
 }
 
@@ -509,6 +511,96 @@ pub struct Player {
     /// Web Audio tap (`createMediaElementSource`): decoded PCM goes here
     /// instead of the speakers.
     audio_tap: Arc<Mutex<Option<Arc<AudioTap>>>>,
+}
+
+impl Player {
+    /// What source buffer `index` got: its tracks and samples.
+    fn store(&self, index: usize, parsed: Append) -> Result<AppendResult, AppendError> {
+        let SourceBufferState { kinds, parser, .. } = &self.source_buffers[index];
+        let (timestamp_offset, in_segment) = (parser.timestamp_offset(), parser.in_segment());
+        let init_segment = parsed.init.is_some();
+        let duration = parsed.init.as_ref().and_then(|init| init.duration);
+        if let Some(init) = &parsed.init {
+            let track = |kind| init.tracks.iter().find(|t| t.kind == kind);
+            // (Playback would wait for its samples for ever.)
+            if kinds.len() > 1 && kinds.iter().any(|&kind| track(kind).is_none()) {
+                return Err(AppendError::Decode(
+                    "Initialization segment misses an expected track.".to_owned(),
+                ));
+            }
+            if let Some(track) = track(Kind::Video).filter(|_| kinds.contains(&Kind::Video)) {
+                if track.codec.as_ref().is_some_and(|c| !video_available(c)) {
+                    return Err(AppendError::Decode(NO_DECODER.to_owned()));
+                }
+                let size = (track.width, track.height);
+                if size.0 > 0 && size.1 > 0 && self.shared.video_size() != Some(size) {
+                    self.shared.set_video_size(size.0, size.1);
+                    self.shared
+                        .push_event(PlayerEvent::VideoSize(size.0, size.1));
+                }
+            }
+            if self
+                .source_buffers
+                .iter()
+                .all(|s| s.parser.init().is_some())
+            {
+                self.shared.metadata_ready.store(true, Ordering::Release);
+                let generation = self.shared.seek_generation();
+                self.shared
+                    .advance_ready(ReadyState::HaveMetadata, generation);
+            }
+        }
+        // The configuration these samples decode with (the latest init): of
+        // each kind the first track.
+        let known = parser.init().map_or(&[][..], |init| &init.tracks);
+        let mut parts: Vec<(&FragTrack, Option<Arc<Codec>>, Vec<Sample>)> = kinds
+            .iter()
+            .filter_map(|&kind| known.iter().find(|t| t.kind == kind))
+            .map(|track| (track, track.codec.clone().map(Arc::new), Vec::new()))
+            .collect();
+        for sample in parsed.samples {
+            let part = parts.iter_mut().find(|(t, ..)| t.id == sample.track_id);
+            if let Some((_, codec, samples)) = part {
+                samples.push(Sample {
+                    dts: sample.dts,
+                    pts: sample.pts,
+                    dur: sample.dur,
+                    keyframe: sample.keyframe,
+                    data: sample.data,
+                    codec: codec.clone(),
+                    span: None,
+                });
+            }
+        }
+        let buffered = {
+            let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
+            for (track, codec, samples) in parts {
+                let slot = find_slot(&mut tracks, track.kind)
+                    .ok_or_else(|| AppendError::Decode("SourceBuffer track missing".to_owned()))?;
+                if init_segment && codec.is_some() {
+                    slot.codec = codec;
+                    slot.turn = track.turn;
+                }
+                if let Some(track) = slot.buffer.script() {
+                    // Appending to an ended source opens it again.
+                    track.eos = false;
+                    if init_segment {
+                        track.discontinue();
+                    }
+                    track.append(samples);
+                }
+            }
+            common_ranges(tracks.iter().filter(|slot| kinds.contains(&slot.kind)))
+        };
+        self.signal.notify();
+        Ok(AppendResult {
+            init_segment,
+            duration,
+            buffered,
+            timestamp_offset,
+            in_segment,
+        })
+    }
 }
 
 impl std::fmt::Debug for Player {
@@ -778,7 +870,7 @@ impl MediaPlayer for Player {
         let buffered = {
             let tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
             if self.media_source {
-                common_ranges(&tracks)
+                common_ranges(tracks.iter())
             } else {
                 let video = tracks.iter().find(|s| s.kind == Kind::Video);
                 let slot = video.or_else(|| tracks.first());
@@ -828,42 +920,44 @@ impl MediaPlayer for Player {
         if !self.media_source {
             return None;
         }
-        let kind = match mime::source_buffer_kind(mime)? {
-            mime::Kind::Video => Kind::Video,
-            mime::Kind::Audio => Kind::Audio,
-        };
+        let kinds: Vec<Kind> = mime::source_buffer_kinds(mime)?;
+        let container = mime::container(mime)?;
         let id = self.next_source_buffer;
         self.next_source_buffer += 1;
-        let quota = if kind == Kind::Video {
-            VIDEO_QUOTA
-        } else {
-            AUDIO_QUOTA
-        };
         {
             let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
-            if find_slot(&mut tracks, kind).is_some() {
-                // One SourceBuffer per track kind (as in the MSE model).
+            if tracks.iter().any(|slot| kinds.contains(&slot.kind)) {
+                // One track per kind.
                 return None;
             }
-            tracks.push(TrackSlot {
-                kind,
-                codec: None,
-                turn: Turn::default(),
-                buffer: Buffer::Script(SourceTrack::new(kind, quota)),
-            });
+            tracks.extend(kinds.iter().map(|&kind| {
+                let quota = if kind == Kind::Video {
+                    VIDEO_QUOTA
+                } else {
+                    AUDIO_QUOTA
+                };
+                TrackSlot {
+                    kind,
+                    codec: None,
+                    turn: Turn::default(),
+                    buffer: Buffer::Script(SourceTrack::new(kind, quota)),
+                }
+            }));
+        }
+        for kind in &kinds {
+            match kind {
+                Kind::Video => self.shared.has_video.store(true, Ordering::Release),
+                Kind::Audio => {
+                    self.shared.has_audio.store(true, Ordering::Release);
+                    self.shared.audio_done.store(false, Ordering::Release);
+                }
+            }
         }
         self.source_buffers.push(SourceBufferState {
             id,
-            kind,
-            parser: SegmentParser::new(mime::container(mime)?),
+            kinds,
+            parser: SegmentParser::new(container),
         });
-        match kind {
-            Kind::Video => self.shared.has_video.store(true, Ordering::Release),
-            Kind::Audio => {
-                self.shared.has_audio.store(true, Ordering::Release);
-                self.shared.audio_done.store(false, Ordering::Release);
-            }
-        }
         Some(id)
     }
 
@@ -871,13 +965,15 @@ impl MediaPlayer for Player {
         let Some(index) = self.source_buffers.iter().position(|s| s.id == sb) else {
             return;
         };
-        let kind = self.source_buffers.remove(index).kind;
+        let kinds = self.source_buffers.remove(index).kinds;
         let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
-        tracks.retain(|slot| slot.kind != kind);
+        tracks.retain(|slot| !kinds.contains(&slot.kind));
         drop(tracks);
-        match kind {
-            Kind::Video => self.shared.has_video.store(false, Ordering::Release),
-            Kind::Audio => self.shared.has_audio.store(false, Ordering::Release),
+        for kind in kinds {
+            match kind {
+                Kind::Video => self.shared.has_video.store(false, Ordering::Release),
+                Kind::Audio => self.shared.has_audio.store(false, Ordering::Release),
+            }
         }
         self.signal.notify();
     }
@@ -886,136 +982,53 @@ impl MediaPlayer for Player {
         let Some(index) = self.source_buffers.iter().position(|s| s.id == sb) else {
             return Err(AppendError::Decode("unknown SourceBuffer".to_owned()));
         };
-        let kind = self.source_buffers[index].kind;
         {
             // Before the parser sees them: script appends them again.
             let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
-            let track = find_slot(&mut tracks, kind).and_then(|slot| slot.buffer.script());
-            if track.is_some_and(|t| !t.make_room(self.shared.clock(), bytes.len())) {
-                return Err(AppendError::QuotaExceeded);
+            let kinds = &self.source_buffers[index].kinds;
+            let clock = self.shared.clock();
+            for &kind in kinds {
+                // (With pictures in the same bytes, few of them are sound.)
+                let added = if kind == Kind::Audio && kinds.len() > 1 {
+                    0
+                } else {
+                    bytes.len()
+                };
+                let track = find_slot(&mut tracks, kind).and_then(|slot| slot.buffer.script());
+                if track.is_some_and(|t| !t.make_room(clock, added)) {
+                    return Err(AppendError::QuotaExceeded);
+                }
             }
         }
         let parser = &mut self.source_buffers[index].parser;
         let parsed = parser.append(bytes).map_err(AppendError::Decode)?;
-        let (timestamp_offset, in_segment) = (parser.timestamp_offset(), parser.in_segment());
-        let init_segment = parsed.init.is_some();
-        let duration = parsed.init.as_ref().and_then(|init| init.duration);
-        let mut codec = None;
-        let mut turn = Turn::default();
-        if let Some(init) = &parsed.init {
-            let track = init.tracks.iter().find(|t| t.kind == kind);
-            if let Some(track) = track {
-                codec = track.codec.clone();
-                turn = track.turn;
-                if kind == Kind::Video {
-                    if codec.as_ref().is_some_and(|c| !video_available(c)) {
-                        return Err(AppendError::Decode(NO_DECODER.to_owned()));
-                    }
-                    let size = (track.width, track.height);
-                    if size.0 > 0 && size.1 > 0 && self.shared.video_size() != Some(size) {
-                        self.shared.set_video_size(size.0, size.1);
-                        self.shared
-                            .push_event(PlayerEvent::VideoSize(size.0, size.1));
-                    }
-                }
-            }
-            if self
-                .source_buffers
-                .iter()
-                .all(|s| s.parser.init().is_some())
-            {
-                self.shared.metadata_ready.store(true, Ordering::Release);
-                let generation = self.shared.seek_generation();
-                self.shared
-                    .advance_ready(ReadyState::HaveMetadata, generation);
-            }
-        }
-        let track_kinds: Vec<(u32, Kind)> = self.source_buffers[index]
-            .parser
-            .init()
-            .map(|init| init.tracks.iter().map(|t| (t.id, t.kind)).collect())
-            .unwrap_or_default();
-        // The configuration these samples decode with (the latest init).
-        let sample_codec: Option<std::sync::Arc<Codec>> = self.source_buffers[index]
-            .parser
-            .init()
-            .and_then(|init| init.tracks.iter().find(|t| t.kind == kind))
-            .and_then(|t| t.codec.clone())
-            .map(std::sync::Arc::new);
-        let samples: Vec<crate::track_buffer::Sample> = parsed
-            .samples
-            .into_iter()
-            .filter_map(|sample| {
-                let tracked = track_kinds
-                    .iter()
-                    .find(|(id, _)| *id == sample.track_id)
-                    .map(|(_, track_kind)| *track_kind == kind)?;
-                if tracked {
-                    Some(crate::track_buffer::Sample {
-                        dts: sample.dts,
-                        pts: sample.pts,
-                        dur: sample.dur,
-                        keyframe: sample.keyframe,
-                        data: sample.data,
-                        codec: sample_codec.clone(),
-                        span: None,
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let buffered = {
-            let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
-            let slot = find_slot(&mut tracks, kind)
-                .ok_or_else(|| AppendError::Decode("SourceBuffer track missing".to_owned()))?;
-            if codec.is_some() {
-                slot.codec = codec.map(Arc::new);
-                slot.turn = turn;
-            }
-            if let Some(track) = slot.buffer.script() {
-                // Appending to an ended source opens it again.
-                track.eos = false;
-                if init_segment {
-                    track.discontinue();
-                }
-                track.append(samples);
-            }
-            slot.buffer.buffered()
-        };
-        self.signal.notify();
-        Ok(AppendResult {
-            init_segment,
-            duration,
-            buffered,
-            timestamp_offset,
-            in_segment,
-        })
+        self.store(index, parsed)
     }
 
     fn remove(&mut self, sb: SourceBufferId, start: f64, end: f64) -> Vec<(f64, f64)> {
         let Some(state) = self.source_buffers.iter().find(|s| s.id == sb) else {
             return Vec::new();
         };
-        let kind = state.kind;
         let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(slot) = find_slot(&mut tracks, kind) else {
-            return Vec::new();
-        };
-        if let Some(track) = slot.buffer.script() {
-            track.remove(start, end);
+        for &kind in &state.kinds {
+            let slot = find_slot(&mut tracks, kind);
+            if let Some(track) = slot.and_then(|slot| slot.buffer.script()) {
+                track.remove(start, end);
+            }
         }
         self.signal.notify();
-        slot.buffer.buffered()
+        common_ranges(tracks.iter().filter(|slot| state.kinds.contains(&slot.kind)))
     }
 
     fn reset_parser(&mut self, sb: SourceBufferId) {
         if let Some(state) = self.source_buffers.iter_mut().find(|s| s.id == sb) {
             state.parser.reset();
             let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
-            let slot = find_slot(&mut tracks, state.kind);
-            if let Some(track) = slot.and_then(|slot| slot.buffer.script()) {
-                track.discontinue();
+            for &kind in &state.kinds {
+                let slot = find_slot(&mut tracks, kind);
+                if let Some(track) = slot.and_then(|slot| slot.buffer.script()) {
+                    track.discontinue();
+                }
             }
         }
     }
@@ -1042,14 +1055,7 @@ impl MediaPlayer for Player {
         let Some(state) = self.source_buffers.iter_mut().find(|s| s.id == sb) else {
             return false;
         };
-        let Some(kind) = mime::source_buffer_kind(mime) else {
-            return false;
-        };
-        let kind = match kind {
-            mime::Kind::Video => Kind::Video,
-            mime::Kind::Audio => Kind::Audio,
-        };
-        if kind != state.kind {
+        if mime::source_buffer_kinds(mime).is_none_or(|kinds| kinds != state.kinds) {
             return false;
         }
         let Some(container) = mime::container(mime) else {
@@ -1063,13 +1069,8 @@ impl MediaPlayer for Player {
         let Some(state) = self.source_buffers.iter().find(|s| s.id == sb) else {
             return Vec::new();
         };
-        let kind = state.kind;
         let tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
-        tracks
-            .iter()
-            .find(|s| s.kind == kind)
-            .map(|s| s.buffer.buffered())
-            .unwrap_or_default()
+        common_ranges(tracks.iter().filter(|slot| state.kinds.contains(&slot.kind)))
     }
 
     fn set_duration(&mut self, seconds: f64) {
@@ -1079,6 +1080,13 @@ impl MediaPlayer for Player {
     }
 
     fn end_of_stream(&mut self) {
+        for index in 0..self.source_buffers.len() {
+            // (An unfinished end that makes no sense adds nothing.)
+            let rest = self.source_buffers[index].parser.finish();
+            if let Some(rest) = rest.ok().filter(|rest| !rest.samples.is_empty()) {
+                let _ = self.store(index, rest);
+            }
+        }
         {
             let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
             for slot in tracks.iter_mut() {

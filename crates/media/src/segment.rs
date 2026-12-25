@@ -1,5 +1,5 @@
-//! Container-agnostic MSE segment parser: MP4 boxes, WebM EBML clusters or
-//! bare MP3 and ADTS frames, and where their samples go on the timeline of
+//! Container-agnostic MSE segment parser: MP4 boxes, WebM EBML clusters,
+//! transport streams or bare MP3 and ADTS frames, and where their samples go on the timeline of
 //! the presentation.
 
 use crate::audio::mpeg::{self, Format};
@@ -11,6 +11,11 @@ use crate::mp4::fragment::{Append, Init, ParsedSample};
 pub enum Container {
     Mp4,
     Webm,
+    /// A transport stream; whether its pictures and its sound are wanted.
+    Ts {
+        video: bool,
+        audio: bool,
+    },
     /// Frames without timestamps.
     Mpeg(Format),
 }
@@ -18,6 +23,7 @@ pub enum Container {
 enum Inner {
     Mp4(crate::mp4::SegmentParser),
     Webm(crate::webm::SegmentParser),
+    Ts(crate::ts::StreamParser),
     Mpeg(mpeg::StreamParser),
 }
 
@@ -26,6 +32,9 @@ impl Inner {
         match container {
             Container::Mp4 => Inner::Mp4(crate::mp4::SegmentParser::new()),
             Container::Webm => Inner::Webm(crate::webm::SegmentParser::new()),
+            Container::Ts { video, audio } => {
+                Inner::Ts(crate::ts::StreamParser::new(video, audio))
+            }
             Container::Mpeg(format) => Inner::Mpeg(mpeg::StreamParser::new(format)),
         }
     }
@@ -51,6 +60,10 @@ impl SegmentParser {
         match &self.inner {
             Inner::Mp4(_) => Container::Mp4,
             Inner::Webm(_) => Container::Webm,
+            Inner::Ts(parser) => {
+                let (video, audio) = parser.wants();
+                Container::Ts { video, audio }
+            }
             Inner::Mpeg(parser) => Container::Mpeg(parser.format()),
         }
     }
@@ -77,6 +90,7 @@ impl SegmentParser {
         match &self.inner {
             Inner::Mp4(parser) => parser.init(),
             Inner::Webm(parser) => parser.init(),
+            Inner::Ts(parser) => parser.init(),
             Inner::Mpeg(parser) => parser.init(),
         }
     }
@@ -86,7 +100,7 @@ impl SegmentParser {
         match &self.inner {
             Inner::Mp4(parser) => parser.in_segment(),
             Inner::Webm(parser) => parser.in_segment(),
-            Inner::Mpeg(_) => false,
+            Inner::Ts(_) | Inner::Mpeg(_) => false,
         }
     }
 
@@ -95,6 +109,7 @@ impl SegmentParser {
         match &mut self.inner {
             Inner::Mp4(parser) => parser.reset(),
             Inner::Webm(parser) => parser.reset(),
+            Inner::Ts(parser) => parser.reset(),
             Inner::Mpeg(parser) => parser.reset(),
         }
         self.timeline.reset();
@@ -104,6 +119,7 @@ impl SegmentParser {
         match &mut self.inner {
             Inner::Mp4(parser) => parser.clear_init(),
             Inner::Webm(parser) => parser.clear_init(),
+            Inner::Ts(parser) => parser.clear_init(),
             Inner::Mpeg(parser) => parser.clear_init(),
         }
     }
@@ -135,11 +151,25 @@ impl SegmentParser {
     }
 
     pub fn append(&mut self, bytes: &[u8]) -> Result<Append, String> {
-        let mut out = match &mut self.inner {
+        let out = match &mut self.inner {
             Inner::Mp4(parser) => parser.append(bytes)?,
             Inner::Webm(parser) => parser.append(bytes)?,
+            Inner::Ts(parser) => parser.append(bytes)?,
             Inner::Mpeg(parser) => parser.append(bytes)?,
         };
+        Ok(self.placed(out))
+    }
+
+    /// `endOfStream()`: the samples that waited for what follows them.
+    pub fn finish(&mut self) -> Result<Append, String> {
+        let out = match &mut self.inner {
+            Inner::Ts(parser) => parser.finish()?,
+            _ => return Ok(Append::default()),
+        };
+        Ok(self.placed(out))
+    }
+
+    fn placed(&mut self, mut out: Append) -> Append {
         let init = self.init().cloned().unwrap_or_default();
         let timeline = &mut self.timeline;
         if out.init.is_some() {
@@ -149,7 +179,7 @@ impl SegmentParser {
             let track = init.tracks.iter().find(|t| t.id == sample.track_id);
             timeline.place(sample, track.is_some_and(|t| t.kind == Kind::Audio))
         });
-        Ok(out)
+        out
     }
 }
 

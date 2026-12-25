@@ -4789,6 +4789,7 @@ class MediaSource extends EventTarget {
     if (!mime) throw new TypeError(what + 'The type provided is empty');
     if (!M.isTypeSupported(mime)) throw domErr('NotSupportedError', "Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('" + mime + "') is unsupported.");
     if (k.readyState !== 'open') throw domErr('InvalidStateError', "Failed to execute 'addSourceBuffer' on 'MediaSource': The MediaSource's readyState is not 'open'.");
+    if (/^\s*video\/mp2t\s*(;|$)/i.test(mime) && !/;\s*codecs\s*=/i.test(mime)) throw domErr('NotSupportedError', `${what}The type provided ('${mime}') is not supported for SourceBuffer creation.`);
     const id = M.addSb(k.player, mime);
     if (id == null) throw domErr('QuotaExceededError', "Failed to execute 'addSourceBuffer' on 'MediaSource': This MediaSource has reached the limit of SourceBuffer objects it can handle. No additional SourceBuffer objects may be added.");
     const sb = new SourceBuffer(this, id, mime);
@@ -4825,9 +4826,10 @@ class MediaSource extends EventTarget {
       if (k.el) fail(wrap(k.el), states.get(k.el), error === 'network' ? 2 : 3, 'MediaSource ended with a ' + error + ' error.');
       return;
     }
-    // The media is as long as what was appended.
-    changeDuration(this, k.buffers.reduce((end, b) => Math.max(end, M.sbBuffered(k.player, b[KEY].id).at(-1) || 0), 0));
+    // The media is as long as what was appended. (Its last samples may only
+    // come now.)
     M.eos(k.player);
+    changeDuration(this, k.buffers.reduce((end, b) => Math.max(end, M.sbBuffered(k.player, b[KEY].id).at(-1) || 0), 0));
   }
   setLiveSeekableRange(start, end) {
     const what = "Failed to execute 'setLiveSeekableRange' on 'MediaSource': ";
@@ -6648,6 +6650,8 @@ const capabilityInfo = ([source, parts]) => {
     if (p.hdrMetadataType !== undefined || ['pq', 'hlg'].includes(p.transferFunction)) return false;
     // (Files play in any size, scaled down.)
     if (source === 'file') return I.M.canPlayType(p.contentType) !== '';
+    // (Transport streams play, but nobody says so here.)
+    if (/^\s*video\/mp2t/i.test(p.contentType)) return false;
     return I.M.isTypeSupported(p.kind === 'video' ? `${p.contentType}; width=${p.width}; height=${p.height}; framerate=${p.framerate}` : p.contentType);
   };
   const supported = parts.every(p => (source === 'webrtc' ? received(p.kind, p.contentType) : names(p.kind, p.contentType) && plays(p)));

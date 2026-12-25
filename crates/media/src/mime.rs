@@ -21,7 +21,7 @@ use std::sync::LazyLock;
 use lumen_common::media::{CanPlay, MAX_VIDEO_FRAME};
 
 use crate::audio::mpeg::Format;
-use crate::{decode, segment};
+use crate::{decode, mp4, segment};
 
 /// Container flavour: which element/track the type is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +41,8 @@ enum Container {
     Mp3,
     /// AAC with ADTS headers.
     Adts,
+    /// MPEG transport streams: only for Media Source.
+    Ts,
 }
 
 /// A codec string this crate can decode.
@@ -114,6 +116,7 @@ fn parse(mime: &str) -> Option<Parsed> {
         "video/x-m4v" => (Kind::Video, Container::Mp4),
         "audio/mpeg" | "audio/mp3" | "audio/x-mp3" => (Kind::Audio, Container::Mp3),
         "audio/aac" => (Kind::Audio, Container::Adts),
+        "video/mp2t" => (Kind::Video, Container::Ts),
         "video/webm" => (Kind::Video, Container::Webm),
         "audio/webm" => (Kind::Audio, Container::Webm),
         "audio/ogg" | "video/ogg" | "application/ogg" => (Kind::Audio, Container::Ogg),
@@ -290,14 +293,16 @@ fn level_of(codec: CodecName) -> Level {
 /// Whether a classified codec fits a container of `kind`.
 fn fits_container(container: Container, kind: Kind, codec: CodecName) -> bool {
     match codec {
-        CodecName::Avc1 { .. } | CodecName::Hevc { .. } => {
-            container == Container::Mp4 && kind == Kind::Video
+        CodecName::Avc1 { .. } => {
+            matches!(container, Container::Mp4 | Container::Ts) && kind == Kind::Video
         }
+        CodecName::Hevc { .. } => container == Container::Mp4 && kind == Kind::Video,
         CodecName::Av1 { .. } => {
             matches!(container, Container::Mp4 | Container::Webm) && kind == Kind::Video
         }
-        CodecName::Aac { .. } | CodecName::Mpeg4Audio => container == Container::Mp4,
-        CodecName::Mp3 => matches!(container, Container::Mp4 | Container::Mp3),
+        CodecName::Aac { .. } => matches!(container, Container::Mp4 | Container::Ts),
+        CodecName::Mpeg4Audio => container == Container::Mp4,
+        CodecName::Mp3 => matches!(container, Container::Mp4 | Container::Mp3 | Container::Ts),
         CodecName::Vp8 => container == Container::Webm && kind == Kind::Video,
         CodecName::Vp9 => {
             matches!(container, Container::Mp4 | Container::Webm) && kind == Kind::Video
@@ -357,6 +362,9 @@ pub fn can_play(mime: &str) -> CanPlay {
     let Some(parsed) = parse(mime) else {
         return CanPlay::No;
     };
+    if parsed.container == Container::Ts {
+        return CanPlay::No;
+    }
     if parsed.codecs.is_empty() {
         return match parsed.container {
             // The type names the codec.
@@ -406,6 +414,8 @@ pub fn is_type_supported(mime: &str) -> bool {
     match parsed.essence.as_str() {
         // Their types say it all.
         "audio/mpeg" | "audio/aac" => return parsed.codecs.is_empty(),
+        // (Without codecs, too, though no source buffer can be made of it.)
+        "video/mp2t" => {}
         "video/mp4" | "audio/mp4" | "video/webm" | "audio/webm" if !parsed.codecs.is_empty() => {}
         _ => return false,
     }
@@ -415,10 +425,11 @@ pub fn is_type_supported(mime: &str) -> bool {
         };
         if !fits_container(parsed.container, parsed.kind, classified)
             || (parsed.container == Container::Mp4 && codec == "vp9")
-            || matches!(
-                classified,
-                CodecName::Mp3 | CodecName::Mpeg4Audio | CodecName::Aac { object_type: 1 }
-            )
+            || parsed.container != Container::Ts
+                && matches!(
+                    classified,
+                    CodecName::Mp3 | CodecName::Mpeg4Audio | CodecName::Aac { object_type: 1 }
+                )
         {
             return false;
         }
@@ -446,13 +457,6 @@ pub fn is_type_supported(mime: &str) -> bool {
                 Ok(f) if f > 0.0 && f <= 60.0 => {}
                 _ => return false,
             },
-            // High dynamic range is not converted to the SDR surface.
-            "eotf"
-                if value.eq_ignore_ascii_case("smpte2084")
-                    || value.eq_ignore_ascii_case("arib-std-b67") =>
-            {
-                return false;
-            }
             _ => {}
         }
     }
@@ -471,17 +475,16 @@ pub fn power_efficient(mime: &str) -> bool {
     })
 }
 
-/// Track kind of a supported source-buffer MIME type (used by
-/// `MediaPlayer::add_source_buffer`).
-pub fn source_buffer_kind(mime: &str) -> Option<Kind> {
+/// The tracks a source buffer of a supported MIME type fills (used by
+/// `MediaPlayer::add_source_buffer`): pictures, sound or both.
+pub fn source_buffer_kinds(mime: &str) -> Option<Vec<mp4::Kind>> {
     if !is_type_supported(mime) {
         return None;
     }
     let parsed = parse(mime)?;
-    // An audio-only `video/mp4` buffer carries the audio track.
-    let video = parsed.codecs.iter().any(|c| {
+    let is_video = |codec: &String| {
         matches!(
-            classify(c),
+            classify(codec),
             Some(
                 CodecName::Avc1 { .. }
                     | CodecName::Hevc { .. }
@@ -490,12 +493,17 @@ pub fn source_buffer_kind(mime: &str) -> Option<Kind> {
                     | CodecName::Vp9
             )
         )
-    });
-    Some(if parsed.kind == Kind::Video && video {
-        Kind::Video
-    } else {
-        Kind::Audio
-    })
+    };
+    if parsed.codecs.is_empty() {
+        // The types of bare frames say it all; a transport stream's does not.
+        return matches!(parsed.container, Container::Mp3 | Container::Adts)
+            .then(|| vec![mp4::Kind::Audio]);
+    }
+    // An audio-only `video/mp4` buffer carries the audio track.
+    let video = parsed.codecs.iter().any(is_video);
+    let audio = !parsed.codecs.iter().all(is_video);
+    let kinds = [(video, mp4::Kind::Video), (audio, mp4::Kind::Audio)];
+    Some(kinds.into_iter().filter(|k| k.0).map(|k| k.1).collect())
 }
 
 /// The MIME essence (e.g. `"video/mp4"`), lowercased.
@@ -506,6 +514,13 @@ pub fn essence(mime: &str) -> Option<String> {
 /// The parser of a supported source-buffer type.
 pub fn container(mime: &str) -> Option<segment::Container> {
     Some(match parse(mime)?.container {
+        Container::Ts => {
+            let kinds = source_buffer_kinds(mime)?;
+            segment::Container::Ts {
+                video: kinds.contains(&mp4::Kind::Video),
+                audio: kinds.contains(&mp4::Kind::Audio),
+            }
+        }
         Container::Mp4 => segment::Container::Mp4,
         Container::Webm => segment::Container::Webm,
         Container::Mp3 => segment::Container::Mpeg(Format::Mp3),
@@ -574,8 +589,8 @@ mod tests {
         let audio_only = "video/mp4;codecs=\"mp4a.40.2\"";
         assert_eq!(can_play(audio_only), CanPlay::Probably);
         assert!(is_type_supported(audio_only));
-        assert_eq!(source_buffer_kind(audio_only), Some(Kind::Audio));
-        assert_eq!(source_buffer_kind(mime), Some(Kind::Video));
+        assert_eq!(source_buffer_kinds(audio_only), Some(vec![mp4::Kind::Audio]));
+        assert_eq!(source_buffer_kinds(mime), Some(vec![mp4::Kind::Video, mp4::Kind::Audio]));
     }
 
     #[test]
@@ -589,13 +604,12 @@ mod tests {
             "video/mp4; codecs=\"av01.0.05\"",
             "video/mp4; codecs=\"av01.0.5M.08\"",
             "video/mp4; codecs=\"av01.0.05X.08\"",
-            // 4:2:2, 12 bits in the wrong profile, level 6.2, PQ.
+            // 4:2:2, 12 bits in the wrong profile, level 6.2.
             "video/mp4; codecs=\"hvc1.4.10.L93.B0\"",
             "video/mp4; codecs=\"av01.3.05M.08\"",
             "video/mp4; codecs=\"av01.0.05M.12\"",
             "video/mp4; codecs=\"hvc1.1.6.L186.B0\"",
             "video/mp4; codecs=\"av01.0.18M.08\"",
-            "video/mp4; codecs=\"av01.0.05M.10.0.110.09.16.09.0\"",
             // In the wrong container.
             "video/webm; codecs=\"hvc1.1.6.L93.B0\"",
             "audio/mp4; codecs=\"av01.0.05M.08\"",
@@ -622,6 +636,8 @@ mod tests {
             ("video/mp4; codecs=\"av01.1.05M.08\"", true),
             ("video/webm; codecs=\"av01.2.05M.12\"", true),
             ("video/mp4; codecs=\"av01.0.05M.10.0.110.01.01.01.0\"", true),
+            // PQ.
+            ("video/mp4; codecs=\"av01.0.05M.10.0.110.09.16.09.0\"", true),
         ] {
             let expected = if decodes {
                 CanPlay::Probably
@@ -630,8 +646,9 @@ mod tests {
             };
             assert_eq!(can_play(mime), expected, "{mime}");
             assert_eq!(is_type_supported(mime), decodes, "{mime}");
-            let video = decodes.then_some(Kind::Video);
-            assert_eq!(source_buffer_kind(mime), video, "{mime}");
+            let mut kinds = vec![mp4::Kind::Video];
+            kinds.extend(mime.contains("mp4a").then_some(mp4::Kind::Audio));
+            assert_eq!(source_buffer_kinds(mime), decodes.then_some(kinds), "{mime}");
         }
         let eight = "video/mp4; codecs=\"mp4a.40.2, av01.0.05M.08\"";
         assert_eq!(power_efficient(eight), decode::av1_in_windows(8));
@@ -671,7 +688,7 @@ mod tests {
                 if decode::vp9_available() {
                     assert_eq!(can_play(mime), CanPlay::Probably, "{mime}");
                     assert!(is_type_supported(mime), "{mime}");
-                    assert_eq!(source_buffer_kind(mime), Some(Kind::Video));
+                    assert_eq!(source_buffer_kinds(mime), Some(vec![mp4::Kind::Video]));
                 } else {
                     assert_eq!(can_play(mime), CanPlay::No, "{mime}");
                     assert!(!is_type_supported(mime), "{mime}");
@@ -679,7 +696,7 @@ mod tests {
             } else if decode::opus_available() {
                 assert_eq!(can_play(mime), CanPlay::Probably, "{mime}");
                 assert!(is_type_supported(mime), "{mime}");
-                assert_eq!(source_buffer_kind(mime), Some(Kind::Audio));
+                assert_eq!(source_buffer_kinds(mime), Some(vec![mp4::Kind::Audio]));
             } else {
                 assert_eq!(can_play(mime), CanPlay::No, "{mime}");
             }
@@ -687,19 +704,19 @@ mod tests {
         let vorbis = "audio/webm; codecs=\"vorbis\"";
         assert_eq!(can_play(vorbis), CanPlay::Probably);
         assert!(is_type_supported(vorbis));
-        assert_eq!(source_buffer_kind(vorbis), Some(Kind::Audio));
+        assert_eq!(source_buffer_kinds(vorbis), Some(vec![mp4::Kind::Audio]));
         // WebM codecs on an MP4 container are invalid.
         assert_eq!(can_play("video/mp4; codecs=\"vp9\""), CanPlay::No);
         if decode::vp9_available() && decode::opus_available() {
             let combined = "video/webm; codecs=\"vp9, opus\"";
             assert_eq!(can_play(combined), CanPlay::Probably);
             assert!(is_type_supported(combined));
-            assert_eq!(source_buffer_kind(combined), Some(Kind::Video));
+            assert_eq!(source_buffer_kinds(combined), Some(vec![mp4::Kind::Video, mp4::Kind::Audio]));
             // Audio-only in a video WebM.
             let audio_only = "video/webm; codecs=\"opus\"";
             assert_eq!(can_play(audio_only), CanPlay::Probably);
             assert!(is_type_supported(audio_only));
-            assert_eq!(source_buffer_kind(audio_only), Some(Kind::Audio));
+            assert_eq!(source_buffer_kinds(audio_only), Some(vec![mp4::Kind::Audio]));
         }
     }
 
@@ -775,10 +792,39 @@ mod tests {
         )));
         assert!(!is_type_supported(&format!("{base}; framerate=120")));
         assert!(is_type_supported(&format!("{base}; framerate=59.94")));
-        assert!(!is_type_supported(&format!("{base}; eotf=smpte2084")));
-        assert!(!is_type_supported(&format!("{base}; eotf=arib-std-b67")));
+        assert!(is_type_supported(&format!("{base}; eotf=smpte2084")));
+        assert!(is_type_supported(&format!("{base}; eotf=arib-std-b67")));
         assert!(is_type_supported(&format!("{base}; eotf=bt709")));
         assert!(!is_type_supported(&format!("{base}; width=abc")));
+    }
+
+    /// Chrome 159's answers for transport streams.
+    #[test]
+    fn transport_streams_answer_like_chrome() {
+        for (codecs, source) in [
+            ("avc1.42E01E", true),
+            ("mp4a.40.2", true),
+            ("mp4a.40.5", true),
+            ("mp4a.66", true),
+            ("mp4a.67", true),
+            ("mp4a.69", true),
+            ("mp4a.6B", true),
+            ("mp3", true),
+            ("avc1.42E01E,mp4a.40.2", true),
+            ("hvc1.1.6.L93.B0", false),
+            ("ac-3", false),
+            ("opus", false),
+            ("flac", false),
+            ("vp09.00.10.08", false),
+            ("av01.0.05M.08", false),
+        ] {
+            let mime = format!("video/mp2t; codecs=\"{codecs}\"");
+            assert_eq!(is_type_supported(&mime), source, "{mime}");
+            assert_eq!(can_play(&mime), CanPlay::No, "{mime}");
+            assert!(!is_type_supported(&mime.replace("video", "audio")));
+        }
+        assert!(is_type_supported("video/mp2t"));
+        assert!(container("video/mp2t").is_none());
     }
 
     #[test]

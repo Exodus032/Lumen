@@ -24,7 +24,7 @@ use lumen_common::tracks::{
     PixelFormat, Sample, Track, TrackKind, TrackReader, TrackSource, VideoFrame, now_us,
 };
 use rquickjs::class::{JsClass, Readable, Trace, Tracer};
-use rquickjs::object::Constructor;
+use rquickjs::function::Constructor;
 use rquickjs::{ArrayBuffer, Class, Ctx, Function, IntoJs, JsLifetime, Object, Result, Value};
 
 use crate::canvas::Handles;
@@ -38,7 +38,8 @@ enum Payload {
     Frame(Arc<RawFrame>),
     Sound(Arc<RawSound>),
     Chunk(Arc<Vec<u8>>),
-    Image(Arc<DecodedImage>),
+    /// (And whether its file has an alpha channel, used or not.)
+    Image(Arc<DecodedImage>, bool),
 }
 
 /// The native object around a [`Payload`].
@@ -95,7 +96,7 @@ impl Held {
 
     fn image(&self) -> Option<&Arc<DecodedImage>> {
         match &self.0 {
-            Payload::Image(image) => Some(image),
+            Payload::Image(image, _) => Some(image),
             _ => None,
         }
     }
@@ -607,9 +608,17 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
 
     // --- images --------------------------------------------------------------------
     def!("imageOpen", |rl, _op, bytes: Value<'js>, kind: String| -> Nullable<Held> {
-        let image = js_bytes(bytes).and_then(|bytes| rl.services.images.decode(&bytes, Some(&kind)).ok());
+        let Some(bytes) = js_bytes(bytes) else {
+            return Nullable(None);
+        };
+        // (The colour type of a PNG file.)
+        let alpha = bytes.starts_with(b"\x89PNG") && matches!(bytes.get(25), Some(4 | 6));
+        let image = rl.services.images.decode(&bytes, Some(&kind)).ok();
         let image = image.filter(|image| image.vector.is_none() && image.width > 0 && image.height > 0);
-        Nullable(image.map(|image| Held(Payload::Image(Arc::new(image)))))
+        Nullable(image.map(|image| Held(Payload::Image(Arc::new(image), alpha))))
+    });
+    def!("imageType", |_rl, _op, kind: String| -> bool {
+        lumen_common::image::type_supported(&kind)
     });
     // `[frames, plays]`; 0 plays: forever, -1: it does not move.
     def!("imageInfo", |_rl, _op, held: HeldRef<'js>| -> Vec<f64> {
@@ -632,8 +641,9 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
             None => return Ok(Nullable(None)),
         };
         unpremultiply(&mut pixels);
-        let opaque = pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
-        let frame = rgba_frame(image.width, image.height, pixels, true, !opaque);
+        let alpha = matches!(held.0, Payload::Image(_, true))
+            || pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 255);
+        let frame = rgba_frame(image.width, image.height, pixels, true, alpha);
         let us = |time: std::time::Duration| time.as_micros() as f64;
         Ok(Nullable(Some(vec![
             frame_held(frame).into_js(&ctx)?,

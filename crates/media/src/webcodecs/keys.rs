@@ -155,7 +155,8 @@ mod tests {
         assert!(h264(&[0, 1, 9, 0, 2, 0x65, 1], Some(2)));
         // Lengths taken for start codes, and the other way round.
         assert!(!h264(&[0, 0, 0, 2, 0x65, 1], None));
-        assert!(!h264(&[0, 0, 0, 1, 0x65, 1], Some(4)));
+        // (Start codes where lengths should be.)
+        assert!(!h264(&[0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x65, 1], Some(4)));
         assert!(hevc(&[0, 0, 1, 19 << 1, 1], None));
         assert!(!hevc(&[0, 0, 1, 1 << 1, 1], None));
         for len in 0..8 {

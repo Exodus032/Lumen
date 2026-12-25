@@ -752,9 +752,7 @@ I.codecEvent = (id, what, a, b, c, d, e) => {
   } else fail(k, a, b);
 };
 // --- ImageDecoder -----------------------------------------------------------------------------------------------
-const IMAGES = ['image/avif', 'image/bmp', 'image/gif', 'image/jpeg', 'image/png', 'image/webp', 'image/x-icon', 'image/vnd.microsoft.icon', 'image/jpg', 'image/apng'];
-const DECODES = N.imageTypes ? N.imageTypes() : ['image/avif', 'image/gif', 'image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/x-icon', 'image/vnd.microsoft.icon'];
-const isType = t => IMAGES.includes(t) && DECODES.includes(t);
+const isType = t => Q.imageType(t);
 class ImageTrack {
   constructor() { illegal(); }
   get frameCount() { return this[KEY].frames; }
@@ -806,7 +804,7 @@ class ImageDecoder {
     tracks[KEY] = { list: [], ready: promise() };
     const k = this[KEY] = { type, complete: !stream, completed: promise(), tracks, image: null, closed: false, waiting: [], reader: null, failed: false };
     if (!isType(type)) {
-      const error = domErr('NotSupportedError', 'The provided image type is not supported');
+      const error = domErr('NotSupportedError', `The provided image type (${type}) is not supported`);
       k.unsupported = error;
       later(() => closeImage(k, error), 0);
       return;
@@ -844,7 +842,7 @@ class ImageDecoder {
   }
   reset() {
     const k = this[KEY];
-    abort(k, domErr('AbortError', 'Aborted by reset'));
+    abort(k, domErr('AbortError', 'Aborted by reset.'));
   }
   close() { closeImage(this[KEY], domErr('AbortError', 'Aborted by close')); }
 }
@@ -881,7 +879,7 @@ const arrived = (k, bytes) => {
   if (!image) {
     k.failed = true;
     const error = domErr('EncodingError', 'Failed to decode image');
-    abort(k, error);
+    decodeWaiting(k);
     k.tracks[KEY].ready.reject(domErr('InvalidStateError', 'Failed to retrieve track metadata.'));
     k.completed.reject(error);
     return;
@@ -899,8 +897,8 @@ const decodeWaiting = k => {
   k.waiting = [];
   for (const { index, resolve, reject } of waiting) {
     const got = k.image && index < Q.imageInfo(k.image)[0] ? Q.imageFrame(k.image, index) : null;
-    if (!k.image) reject(domErr('EncodingError', 'Failed to decode image'));
-    else if (!got || !got[0]) reject(new RangeError(`Failed to decode frame at index ${index}`));
+    if (!k.image) reject(domErr('EncodingError', `Failed to decode frame at index ${index}`));
+    else if (!got || !got[0]) reject(new RangeError(`The frame index provided (${index}) is outside the range [0, ${Q.imageInfo(k.image)[0]}).`));
     else {
       const [held, timestamp, duration] = got, [format, w, h] = Q.frameInfo(held), f = plainState(held, format, w, h, SRGB);
       f.timestamp = timestamp;

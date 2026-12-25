@@ -22,7 +22,7 @@ const GARBAGE: usize = 8 << 10;
 /// What an MP3 decoder adds in front of the encoder's delay.
 const DECODER_DELAY: u32 = 529;
 /// The bytes [`Header::parse`] looks at.
-const HEADER: usize = 7;
+pub(crate) const HEADER: usize = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -160,7 +160,7 @@ impl Header {
 
 /// What [`find`] saw.
 #[derive(Debug, PartialEq, Eq)]
-enum Found {
+pub(crate) enum Found {
     Frame(usize, Header),
     /// Nothing complete; what may begin a frame begins here.
     More(usize),
@@ -169,7 +169,7 @@ enum Found {
 /// The first whole frame in `data`: a header that fits the stream `like` at
 /// the very start, or one with another behind its frame. `last`: the data ends
 /// the stream.
-fn find(data: &[u8], like: Option<&Header>, last: bool) -> Found {
+pub(crate) fn find(data: &[u8], like: Option<&Header>, last: bool) -> Found {
     let mut at = 0;
     while let Some(skip) = data[at..].iter().position(|&b| b == 0xFF) {
         at += skip;

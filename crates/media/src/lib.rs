@@ -61,6 +61,7 @@ pub mod source_track;
 pub mod surface;
 pub mod track_buffer;
 mod track_out;
+mod ts;
 pub mod webaudio;
 #[cfg(windows)]
 mod webcodecs;
