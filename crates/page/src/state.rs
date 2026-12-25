@@ -140,6 +140,9 @@ pub(crate) enum Task {
     HashChange(Box<(Url, Url)>),
     /// A font of an `@font-face` rule loaded or failed.
     FontsChanged,
+    /// `window.print()` ran while script wrote the document, which is closed
+    /// now.
+    Print,
 }
 
 /// Byte budget of [`DocState::preloaded`] (decoded RGBA): ≈ 70 thumbnails
@@ -178,7 +181,8 @@ pub(crate) struct DocParts {
     pub reported_title: Option<String>,
     pub frame_bridge: Rc<FrameBridge>,
     pub wake: crate::engine::Waker,
-    pub place: crate::targets::Place,
+    pub place: crate::group::Place,
+    pub engines: Rc<crate::host::Host>,
 }
 
 /// Most pending animation/transition starts kept for script.
@@ -377,6 +381,8 @@ pub(crate) struct DocState {
     /// Where this document's entries stood when they were last looked at
     /// (a frame's: [`Self::note_entry`]).
     pub(crate) point: Option<FramePoint>,
+    /// The markup an `about:srcdoc` document was made of.
+    pub(crate) srcdoc: Option<Arc<str>>,
     /// What the frames of the tab showed at the entries of this document.
     pub(crate) frame_points: FramePoints,
     /// A traversal or the load restored a scroll offset in this document.
@@ -432,9 +438,16 @@ pub(crate) struct DocState {
     /// Wakes the engine.
     wake: crate::engine::Waker,
     /// Its browsing context.
-    pub(crate) place: crate::targets::Place,
-    /// Named windows this document opened, with their handles.
-    pub(crate) popups: HashMap<String, u32>,
+    pub(crate) place: crate::group::Place,
+    /// The engines on this thread.
+    pub(crate) engines: Rc<crate::host::Host>,
+    /// The empty document a frame begins with: what replaces it makes no
+    /// history entry.
+    pub(crate) empty: bool,
+    /// Script opened it for writing then.
+    pub(crate) written_at: Option<std::time::Instant>,
+    /// The threads that wait for this document's answer to `beforeunload`.
+    pub(crate) askers: Vec<crate::host::HostLink>,
     /// Scripts `document.write` made (for content security policies).
     written_scripts: HashSet<NodeId>,
     /// `integrity` of module scripts by URL, from the import maps.
@@ -679,6 +692,7 @@ impl DocState {
             pointer_lock_asked: None,
             entry: SessionEntry::default(),
             point: None,
+            srcdoc: None,
             frame_points: FramePoints::default(),
             scroll_restored: false,
             hash_change: None,
@@ -707,7 +721,10 @@ impl DocState {
             loader: Loader::new(parts.fetch),
             wake: parts.wake,
             place: parts.place,
-            popups: HashMap::new(),
+            engines: parts.engines,
+            empty: false,
+            written_at: None,
+            askers: Vec::new(),
             module_integrity: HashMap::new(),
             written_scripts: HashSet::new(),
             early_openings: Vec::new(),
@@ -1889,6 +1906,7 @@ impl DocState {
             Task::Event(EventTarget::Window, _)
             | Task::JavascriptUrl { .. }
             | Task::HashChange(_)
+            | Task::Print
             | Task::FontsChanged => true,
         });
     }
@@ -2972,10 +2990,14 @@ impl DocState {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
         };
-        if !same || self.loader.cx().client.referrer_policy != self.doc.referrer_policy {
+        if !same || self.loader.cx().client.referrer_policy != self.referrer_policy() {
             self.policies_changed();
             self.watch_policies();
         }
+    }
+
+    fn referrer_policy(&self) -> lumen_common::net::ReferrerPolicy {
+        crate::pipeline::referrer_policy(&self.doc, self.place.is_frame())
     }
 
     /// A violation wakes the event loop, whoever found it.
@@ -3004,7 +3026,7 @@ impl DocState {
     pub(crate) fn policies_changed(&mut self) {
         let mut client = self.loader.cx().client.clone();
         client.set_policies(self.doc.csp.clone());
-        client.set_referrer(client.url.clone(), self.doc.referrer_policy);
+        client.set_referrer(client.url.clone(), self.referrer_policy());
         self.loader.set_client(client);
     }
 
@@ -4105,7 +4127,7 @@ impl ScriptHost for DocState {
         if self.doc.url.scheme() != "about" {
             client.url = crate::session::without_fragment(&self.doc.url);
         }
-        client.set_referrer(client.url.clone(), self.doc.referrer_policy);
+        client.set_referrer(client.url.clone(), self.referrer_policy());
         // (A policy script just inserted applies at once.)
         if client.csp != self.doc.csp {
             client.set_policies(self.doc.csp.clone());
@@ -4130,25 +4152,11 @@ impl ScriptHost for DocState {
         }
         let external = matches!(
             &event,
-            EngineEvent::OpenUrl { url, .. }
-                | EngineEvent::OpenPopup { url, .. }
-                | EngineEvent::NavigatePopup { url, .. } if external::is_external(url)
+            EngineEvent::OpenUrl { url, .. } if external::is_external(url)
         );
         match &event {
             EngineEvent::HistoryUpdate { replace, .. } => self.note_entry(!replace),
             EngineEvent::HistoryTraverse(0) => self.note_agreed(None),
-            // (The parent has it done.)
-            EngineEvent::OpenUrl {
-                disposition: Disposition::CurrentTab,
-                url,
-                ..
-            } if self.user_activated
-                && self.place.is_frame()
-                && !external
-                && url.scheme() != "javascript" =>
-            {
-                self.place.push_next();
-            }
             // A `javascript:` URL runs in the document that asked, never in
             // whichever one the tab or frame shows once the message is back.
             EngineEvent::OpenUrl {
@@ -4177,10 +4185,7 @@ impl ScriptHost for DocState {
                 url,
                 disposition: Disposition::NewBackgroundTab | Disposition::NewForegroundTab,
                 ..
-            }
-            | EngineEvent::OpenPopup { url, .. }
-                if !self.activation() =>
-            {
+            } if !self.activation() => {
                 self.out.emit(EngineEvent::Console(ConsoleMessage {
                     level: ConsoleLevel::Warn,
                     text: format!(
@@ -4194,11 +4199,10 @@ impl ScriptHost for DocState {
         }
         let opens = matches!(
             &event,
-            EngineEvent::OpenPopup { .. }
-                | EngineEvent::OpenUrl {
-                    disposition: Disposition::NewBackgroundTab | Disposition::NewForegroundTab,
-                    ..
-                }
+            EngineEvent::OpenUrl {
+                disposition: Disposition::NewBackgroundTab | Disposition::NewForegroundTab,
+                ..
+            }
         );
         let event = if opens {
             let Some(event) = self.sandboxed_popup(event) else {
@@ -4208,27 +4212,13 @@ impl ScriptHost for DocState {
         } else {
             self.upgraded_navigation(event)
         };
-        match &event {
-            EngineEvent::OpenUrl {
-                url,
-                disposition: Disposition::CurrentTab | Disposition::CurrentTabReplace,
-                ..
-            } => self.note_agreed(Some(url)),
-            // (A window without an opener starts afresh.)
-            EngineEvent::OpenPopup { .. } => {
-                let storage = self.place.session_storage();
-                if !storage.is_empty() {
-                    self.out.emit(EngineEvent::CopiedSession(storage.copy()));
-                }
-            }
-            _ => {}
-        }
-        if let EngineEvent::OpenPopup { handle, name, .. } = &event
-            && !external
-            && !name.is_empty()
-            && !self.place.is_frame()
+        if let EngineEvent::OpenUrl {
+            url,
+            disposition: Disposition::CurrentTab | Disposition::CurrentTabReplace,
+            ..
+        } = &event
         {
-            self.popups.insert(name.clone(), *handle);
+            self.note_agreed(Some(url));
         }
         if external {
             // (One gesture opens one program; `Source::gesture` tells.)
@@ -4258,11 +4248,84 @@ impl ScriptHost for DocState {
         (!source.sheets.is_empty()).then_some(true)
     }
 
-    fn frame_depth(&self) -> usize {
-        self.place.depth()
+    fn context(&self) -> u32 {
+        self.place.id()
     }
 
-    fn post_to_frame(&mut self, to: u32, message: PostedMessage, target_origin: &str) {
+    fn context_info(&self, id: u32) -> Option<lumen_common::script::ContextInfo> {
+        self.place.info(id)
+    }
+
+    fn context_closed(&self, id: u32) -> bool {
+        self.place.closed(id)
+    }
+
+    fn context_starter(&self) -> Option<Rc<dyn Fn(u32) -> bool>> {
+        let (engines, origin) = (Rc::clone(&self.engines), self.doc.origin());
+        Some(Rc::new(move |id| engines.start(id, &origin)))
+    }
+
+    fn open_window(&mut self, url: Option<Url>, name: &str) -> Option<u32> {
+        let initiator = self.client().initiator;
+        self.new_window(url, None, name, initiator)
+    }
+
+    fn navigate_context(&mut self, id: u32, url: Url, replace: bool) -> bool {
+        self.navigate_other(id, url, replace)
+    }
+
+    fn may_close(&mut self, id: u32) -> bool {
+        if self.dismissed() {
+            return false;
+        }
+        let may = self
+            .place
+            .may_close(id, &self.doc.origin(), self.doc.sandbox());
+        if let Err(why) = may {
+            if !why.is_empty() {
+                self.out.emit(EngineEvent::Console(ConsoleMessage {
+                    level: ConsoleLevel::Warn,
+                    text: why,
+                    source: None,
+                }));
+            }
+            return false;
+        }
+        true
+    }
+
+    fn close_context(&mut self, id: u32, asked: bool) {
+        self.place.close(id, asked);
+    }
+
+    fn focus_context(&mut self, id: u32) {
+        self.place.focus(id, self.activation());
+    }
+
+    fn disown_opener(&mut self) {
+        self.place.disown_opener();
+    }
+
+    fn detach_frames(&mut self, nodes: &[NodeId]) {
+        self.detach_contexts(nodes);
+    }
+
+    fn document_written(&mut self, open: bool) {
+        self.empty = false;
+        self.completely_loaded = !open;
+        if open {
+            self.written_at = Some(std::time::Instant::now());
+        } else if std::mem::take(&mut self.print_after_load) {
+            self.tasks.push_back(Task::Print);
+            self.wake.wake();
+        }
+    }
+
+    fn contexts_below(&self) -> Vec<u32> {
+        self.place.below(self.engines.link())
+    }
+
+    fn post_to_context(&mut self, to: u32, message: PostedMessage, target_origin: &str) {
         self.place
             .post(to, message, &self.doc.origin(), target_origin);
     }
@@ -4288,7 +4351,9 @@ impl ScriptHost for DocState {
     }
 
     fn ask_frames(&mut self) -> Vec<std::sync::mpsc::Receiver<bool>> {
-        self.frame_bridge.ask()
+        let mut askers = self.askers.clone();
+        askers.push(self.engines.link().clone());
+        self.frame_bridge.ask(&self.place, &askers)
     }
 
     fn activated_at(&self) -> Option<std::time::Instant> {
@@ -4613,40 +4678,10 @@ impl ScriptHost for DocState {
                 url,
                 same_origin,
                 loaded: false,
+                context: None,
             });
         }
         out
-    }
-
-    fn frame_post_message(
-        &mut self,
-        element: NodeId,
-        message: PostedMessage,
-        target_origin: &str,
-    ) -> bool {
-        self.frame_bridge
-            .post_to_child(element, message, target_origin, &self.doc.origin())
-    }
-
-    fn frame_navigate(&mut self, element: NodeId, url: &str) -> bool {
-        let Some(url) = self.doc.resolve_url(url).filter(|_| !self.dismissed()) else {
-            return false;
-        };
-        let initiator = self.client().initiator;
-        if external::is_external(&url) {
-            self.consume_activation();
-        }
-        self.frame_bridge.navigate_child(element, url, initiator)
-    }
-
-    fn post_to_parent(&mut self, message: PostedMessage, target_origin: &str) -> bool {
-        self.frame_bridge
-            .post_to_parent(message, target_origin, &self.doc.origin())
-    }
-
-    fn post_to_sibling(&mut self, key: &str, message: PostedMessage, target_origin: &str) -> bool {
-        self.frame_bridge
-            .post_to_sibling(key, message, target_origin, &self.doc.origin())
     }
 
     fn frame_starter(&self) -> Option<Rc<dyn Fn(NodeId, bool) -> bool>> {

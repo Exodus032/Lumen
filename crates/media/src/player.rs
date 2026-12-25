@@ -25,6 +25,7 @@ use crate::frame_queue::{Decoded, FrameQueue};
 use crate::idle::{Idle, Use};
 use crate::mime;
 use crate::mp4::{self, Codec, Colour, Kind};
+use crate::remote::Loss;
 use crate::segment::SegmentParser;
 use crate::source::RangeLoader;
 use crate::source_track::{Buffer, SourceTrack};
@@ -1321,6 +1322,27 @@ fn present(shared: &Shared, frame: &Nv12Frame, opts: convert::Options) {
 /// A picture was looked at this recently: it is on screen.
 const READ_MS: u64 = 300;
 
+/// How often a player lost its decoder with the process it was in.
+#[derive(Default)]
+struct Losses {
+    /// The last ones it may have caused, the last ones of others.
+    own: Vec<Instant>,
+    others: Vec<Instant>,
+}
+
+impl Losses {
+    /// Whether to go on after this one.
+    fn bearable(&mut self, now: Instant, loss: Loss) -> bool {
+        let (list, most) = match loss {
+            Loss::Own => (&mut self.own, 2),
+            Loss::Others => (&mut self.others, 10),
+        };
+        list.retain(|then| now.duration_since(*then) < Duration::from_secs(60));
+        list.push(now);
+        list.len() <= most
+    }
+}
+
 /// Give a shown or skipped frame's memory back to the decoder.
 fn reuse(decoder: &mut Option<crate::decode::VideoDecoder>, frame: Option<Decoded>) {
     if let (Some(decoder), Some(frame)) = (decoder, frame) {
@@ -1342,6 +1364,7 @@ fn run_decode(
     let mut stated = Colour::default();
     let mut queue = FrameQueue::default();
     let mut idle = Idle::default();
+    let mut losses = Losses::default();
     // No decoder and no frames: nobody looks.
     let mut resting = false;
     let mut clock = shared.clock();
@@ -1380,14 +1403,9 @@ fn run_decode(
             anchor_wall = Instant::now();
             shared.started.store(false, Ordering::Release);
             shared.set_clock(target);
-            match &mut decoder {
-                Some(crate::decode::VideoDecoder::H264(decoder)) => decoder.flush(),
-                // This one keeps its old frames next to the new ones (22 MB
-                // at 1080p, after each loop's first): start over.
-                _ => {
-                    decoder = None;
-                    decoder_codec = None;
-                }
+            if !decoder.as_mut().is_some_and(|decoder| decoder.flush()) {
+                decoder = None;
+                decoder_codec = None;
             }
             queue.clear();
             skipped = None;
@@ -1516,6 +1534,32 @@ fn run_decode(
             }
         }
 
+        if let Some(loss) = decoder.as_ref().and_then(|decoder| decoder.lost()) {
+            // Its process ended. The next one starts at the keyframe before
+            // the position, unless this video ends every process.
+            decoder = None;
+            decoder_codec = None;
+            queue.clear();
+            skipped = None;
+            eos_sent = false;
+            drained = false;
+            let position = drop_until
+                .max(clock)
+                .max(us_to_secs(shared.media_start_us.load(Ordering::Acquire)));
+            let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = tracks.iter_mut().find(|s| s.kind == Kind::Video);
+            let again = slot.filter(|s| s.buffer.can_replay(position));
+            if let Some(slot) = again.filter(|_| losses.bearable(now, loss)) {
+                slot.buffer.replay(position);
+                drop_until = position;
+            } else {
+                drop(tracks);
+                let why = "the decoder process stopped".to_owned();
+                shared.fail(MediaErrorCode::Decode, why);
+                return;
+            }
+        }
+
         if has_video {
             let rests = idle.rests(
                 now,
@@ -1640,6 +1684,7 @@ fn run_decode(
                             decoded(&shared, &mut queue, frame, stated.or(decoder.colour()));
                         }
                         Ok(None) => break,
+                        Err(_) if decoder.lost().is_some() => break,
                         Err(error) => {
                             shared.fail(MediaErrorCode::Decode, error.to_string());
                             return;
@@ -1686,6 +1731,9 @@ fn run_decode(
                     if let Err(error) =
                         decoder.push(&sample.data, sample.pts, sample.dur, sample.keyframe)
                     {
+                        if decoder.lost().is_some() {
+                            break;
+                        }
                         shared.fail(MediaErrorCode::Decode, error.to_string());
                         return;
                     }
@@ -1695,6 +1743,7 @@ fn run_decode(
                                 decoded(&shared, &mut queue, frame, stated.or(decoder.colour()));
                             }
                             Ok(None) => break,
+                            Err(_) if decoder.lost().is_some() => break,
                             Err(error) => {
                                 shared.fail(MediaErrorCode::Decode, error.to_string());
                                 return;
@@ -1727,6 +1776,7 @@ fn run_decode(
                             drained = true;
                             break;
                         }
+                        Err(_) if decoder.lost().is_some() => break,
                         Err(error) => {
                             shared.fail(MediaErrorCode::Decode, error.to_string());
                             return;
@@ -2048,6 +2098,9 @@ fn run_audio(
     let mut done = false;
     let mut device_failed = false;
     let mut capture: Option<TrackOut> = None;
+    let mut losses = Losses::default();
+    // No decoder for this codec: do not ask again and again.
+    let mut refused = false;
     let mut decryptor = Decryptor::default();
     let mut unheard = 0;
 
@@ -2060,6 +2113,7 @@ fn run_audio(
             seen_seek = generation;
             decoder = None;
             decoder_codec = None;
+            refused = false;
             device = None;
             pcm.stop();
             audio_base = shared.seek_target();
@@ -2182,6 +2236,7 @@ fn run_audio(
             if !draining {
                 decoder = None;
                 decoder_codec = codec.clone();
+                refused = false;
             }
         }
         if (tapped || (!device_failed && !muted))
@@ -2190,9 +2245,10 @@ fn run_audio(
             && shared.started.load(Ordering::Acquire)
             && let Some(codec) = &codec
         {
-            if decoder.is_none() {
+            if decoder.is_none() && !refused {
                 decoder = crate::decode::AudioDecoder::new(codec).ok();
-                if decoder.is_none() {
+                refused = decoder.is_none();
+                if refused {
                     shared.end_audio_wait();
                 }
             }
@@ -2310,6 +2366,16 @@ fn run_audio(
                 }
                 let decoded = match decode_sample(dec, sample) {
                     Ok(decoded) => decoded,
+                    // Its process ended: this packet is lost, the next one
+                    // gets a new decoder.
+                    Err(_)
+                        if dec
+                            .lost()
+                            .is_some_and(|loss| losses.bearable(Instant::now(), loss)) =>
+                    {
+                        decoder = None;
+                        break;
+                    }
                     // A damaged packet of a file played in order is skipped,
                     // like a lost one.
                     Err(_) if sample.span.is_some() => continue,

@@ -6,8 +6,8 @@ mod support;
 
 use lumen_common::dom::{ElementState, NodeId};
 use lumen_common::geom::Point;
-use lumen_common::msg::{EngineEvent, Key, KeyEvent, Modifiers, MouseButton, NamedKey};
-use lumen_common::script::{DomEvent, EventDetail, EventTarget, MouseDetail};
+use lumen_common::msg::{Key, KeyEvent, Modifiers, MouseButton, NamedKey};
+use lumen_common::script::{DomEvent, EventDetail, EventTarget, MouseDetail, ScriptService as _};
 use support::*;
 
 fn by_id(f: &Fixture, id: &str) -> NodeId {
@@ -180,6 +180,8 @@ fn focus_moving_inside_a_shadow_tree_is_invisible_outside() {
 #[test]
 fn window_open_returns_a_window_routed_through_the_shell() {
     let mut f = fixture();
+    f.host.borrow_mut().context = 7;
+    f.ctx = lumen_script::ScriptEngine::new().create_context(f.host.clone(), &f.services);
     // `window.open` needs a user gesture: run it from a trusted click.
     f.run(
         "window.w = null;
@@ -204,55 +206,60 @@ fn window_open_returns_a_window_routed_through_the_shell() {
         },
     );
     assert_eq!(
-        f.eval("w !== null && w.closed === false"),
-        "true",
+        f.eval("[w !== null, w.closed, w.opener === window, w.top === w]"),
+        "true,false,true,true",
         "{:?}",
         f.errors()
     );
-    let handle = f
-        .host
-        .borrow()
-        .events
-        .iter()
-        .find_map(|e| match e {
-            EngineEvent::OpenPopup { url, handle, .. } => {
-                assert_eq!(url.as_str(), "https://auth.example/login");
-                Some(*handle)
-            }
-            _ => None,
-        })
-        .expect("OpenPopup");
-    f.run("w.postMessage({ hi: 1 }, 'https://auth.example');");
-    assert!(f.host.borrow().events.iter().any(|e| matches!(
-        e,
-        EngineEvent::WindowMessage { to: Some(h), target, .. } if *h == handle && target == "https://auth.example"
-    )));
-    // The popup answers; its `source` is the popup window.
+    f.run("w.postMessage({ hi: 1 }, 'https://auth.example'); w.focus();");
+    f.run("w.location = '/next'; w.location.replace('https://b.example/');");
+    let calls = std::mem::take(&mut f.host.borrow_mut().window_calls);
+    assert_eq!(calls[0], "open https://auth.example/login \"auth\"");
+    assert!(calls[1].starts_with("post 1000 ") && calls[1].ends_with(" https://auth.example"));
+    assert_eq!(
+        calls[2..],
+        [
+            "focus 1000",
+            "go 1000 https://example.com/next false",
+            "go 1000 https://b.example/ true"
+        ]
+    );
+    // The window answers; `source` is that window.
     f.run("window.got = ''; addEventListener('message', e => { got = e.data + ':' + (e.source === w) + ':' + e.origin; });");
     f.ctx
-        .deliver_window_message("\"ok\"".into(), "https://auth.example", Some(handle));
+        .deliver_message("\"ok\"".into(), "https://auth.example", 1000);
     settle(&mut f);
     assert_eq!(f.eval("got"), "ok:true:https://auth.example");
-    f.ctx.popup_closed(handle);
+    f.run("w.close()");
     assert_eq!(f.eval("w.closed"), "true");
+    assert_eq!(f.host.borrow().window_calls, ["close 1000 false"]);
 }
 
 #[test]
-fn a_script_opened_tab_sees_its_opener() {
+fn a_script_opened_window_sees_its_opener() {
     let mut f = fixture();
     assert_eq!(f.eval("window.opener"), "null");
-    f.ctx.set_opener(Some("https://app.example"));
-    f.run("opener.postMessage('token', 'https://app.example'); window.close();");
-    let events = &f.host.borrow().events;
-    assert!(events.iter().any(|e| matches!(
-        e,
-        EngineEvent::WindowMessage { to: None, target, .. } if target == "https://app.example"
-    )));
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, EngineEvent::CloseWindow(None)))
-    );
+    {
+        let mut host = f.host.borrow_mut();
+        // (Known from here on; the realm asks each time.)
+        let own = lumen_common::script::ContextInfo {
+            top: 7,
+            opener: Some(8),
+            ..Default::default()
+        };
+        host.context = 7;
+        host.contexts.insert(7, own);
+    }
+    f.ctx = lumen_script::ScriptEngine::new().create_context(f.host.clone(), &f.services);
+    f.run("window.o = opener; opener.postMessage('token', 'https://app.example');");
+    assert_eq!(f.eval("[o === opener, o.closed]"), "true,false");
+    f.run("opener = null;");
+    assert_eq!(f.eval("opener"), "null");
+    f.run("opener = 5; close();");
+    assert_eq!(f.eval("[opener, closed]"), "5,true");
+    let calls = &f.host.borrow().window_calls;
+    assert!(calls[0].starts_with("post 8 "), "{calls:?}");
+    assert_eq!(calls[1..], ["close 7 true"]);
 }
 
 #[test]

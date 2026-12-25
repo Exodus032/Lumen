@@ -1841,10 +1841,7 @@ fn popups_need_user_activation() {
     let mut f = fixture();
     f.run("window.w0 = open('/popup')");
     assert_eq!(f.eval("w0"), "null");
-    assert!(!f.host.borrow().events.iter().any(|e| matches!(
-        e,
-        EngineEvent::OpenPopup { .. } | EngineEvent::OpenUrl { .. }
-    )));
+    assert!(f.host.borrow().window_calls.is_empty());
     f.run("document.getElementById('c').addEventListener('click', () => { window.w1 = open('/popup'); window.w2 = open('/x', '', 'noopener'); });");
     let c = id_of(&f, "c");
     let press = DomEvent {
@@ -1861,12 +1858,9 @@ fn popups_need_user_activation() {
     f.ctx.dispatch_event(EventTarget::Node(c), &press);
     assert_eq!(f.eval("navigator.userActivation.isActive"), "true");
     f.eval("open('/x', '', 'noopener')");
-    let events = &f.host.borrow().events;
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, EngineEvent::OpenPopup { url, .. } if url.path() == "/popup"))
-    );
+    let host = f.host.borrow();
+    let events = &host.events;
+    assert_eq!(host.window_calls, ["open https://example.com/popup \"\""]);
     assert!(events.iter().any(|e| matches!(
         e,
         EngineEvent::OpenUrl {

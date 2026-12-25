@@ -122,7 +122,7 @@ fn start(
 }
 
 /// Hand on every whole block the stream has.
-fn read(
+pub(super) fn read(
     capture: &IAudioCaptureClient,
     channels: u16,
     out: &TrackSource,

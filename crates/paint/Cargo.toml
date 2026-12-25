@@ -11,6 +11,7 @@ publish.workspace = true
 lumen-av1.workspace = true
 lumen-common.workspace = true
 lumen-text.workspace = true
+lumen-sandbox.workspace = true
 tiny-skia.workspace = true
 bytemuck.workspace = true
 png.workspace = true

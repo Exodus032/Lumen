@@ -177,7 +177,7 @@ impl Tab {
             text: Arc::new(lumen_text::LumenTextSystem::new()),
             layout: Arc::new(lumen_layout::TaffyLayout::new()),
             display: Arc::new(lumen_paint::Painter::new()),
-            images: Arc::new(lumen_paint::ImageCodec::new()),
+            images: lumen_shell::isolate::images(env!("CARGO_BIN_EXE_lumen")),
             script: Some(Arc::new(lumen_script::ScriptEngine::new())),
             media: Arc::new(lumen_common::fakes::NoMedia),
             canvas: Arc::new(lumen_common::fakes::NoCanvas),
@@ -1020,7 +1020,9 @@ fn a_sandboxed_frame_opens_programs_with_a_token_only() {
         (
             "allow-top-navigation-to-custom-protocols",
             "open('x-app:y')",
-            Err(""),
+            Err(
+                "Blocked opening 'x-app:y' in a new window because the request was made in a sandboxed frame whose 'allow-popups' permission is not set.",
+            ),
         ),
     ] {
         let src = page(
@@ -1040,11 +1042,10 @@ fn a_sandboxed_frame_opens_programs_with_a_token_only() {
         tab.settle();
         tab.console();
         tab.click(220.0);
-        // (`open` is the shell's to refuse or to ask for.)
+        // (`open` is the shell's to ask for.)
         let opened = |e: &EngineEvent| match e {
             EngineEvent::External { url, .. }
             | EngineEvent::OpenSandboxed { url, .. }
-            | EngineEvent::OpenPopup { url, .. }
             | EngineEvent::OpenUrl {
                 url,
                 disposition: Disposition::NewForegroundTab,

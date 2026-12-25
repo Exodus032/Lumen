@@ -24,7 +24,7 @@ use crate::ScriptLimits;
 use crate::natives::{
     self, net_result, percent_decode, spawn_fetch, spawn_stream, stream_head_result,
 };
-use crate::shared::{MEDIA_POLL, NET_POLL, ReadyState, Shared};
+use crate::shared::{MEDIA_POLL, NET_POLL, ReadyState, Shared, Window};
 use crate::worker::{FromWorker, PageEvent};
 
 /// The DOM/window prelude (see `prelude.js`).
@@ -95,38 +95,22 @@ impl ChildRealms for ChildFactory {
     fn create(
         &self,
         element: NodeId,
-        origin: &str,
         name: &str,
         host: Rc<RefCell<dyn ScriptHost>>,
         services: &EngineServices,
     ) -> Option<Box<dyn ScriptContext>> {
         let parent = self.0.upgrade()?;
         let p = &parent.shared;
-        let window = self.window(element);
-        let child = JsContext::build(
-            host,
-            services.clone(),
-            p.limits,
-            Some((&parent, window)),
-            p.hub.clone(),
-            p.shared_workers.clone(),
-            p.sw.clone(),
-            p.perms.clone(),
-        );
+        let child = JsContext::beside(&parent, host, services, self.stand_in(element));
         let c = &child.shared;
-        let globals =
-            |shared, context| enter(shared, context, |ctx| Persistent::save(&ctx, ctx.globals()));
-        p.frames
-            .borrow_mut()
-            .insert(element, globals(c, &child.context));
+        p.frames.borrow_mut().insert(element, c.context);
         {
             let mut docs = p.frame_docs.borrow_mut();
             docs.retain(|_, e| *e != element);
             docs.insert(c.doc_id, element);
         }
-        *c.parent_window.borrow_mut() = Some(globals(p, &parent.context));
+        c.parent_context.set(Some(p.context));
         c.parent_doc.set(Some(p.doc_id));
-        *c.parent_origin.borrow_mut() = Some(origin.to_owned());
         c.is_frame.set(true);
         *c.window_name.borrow_mut() = name.to_owned();
         enter(p, &parent.context, |ctx| {
@@ -138,64 +122,120 @@ impl ChildRealms for ChildFactory {
         Some(Box::new(child))
     }
 
-    fn remove(&self, element: NodeId) {
-        if let Some(parent) = self.0.upgrade() {
-            forget_frame(&parent.shared, element);
+    fn beside(
+        &self,
+        host: Rc<RefCell<dyn ScriptHost>>,
+        services: &EngineServices,
+    ) -> Option<Box<dyn ScriptContext>> {
+        let realm = self.0.upgrade()?;
+        Some(Box::new(JsContext::beside(&realm, host, services, None)))
+    }
+
+    fn alive(&self) -> bool {
+        self.0.upgrade().is_some_and(|l| !l.shared.gone.get())
+    }
+
+    fn remove(&self, id: u32) {
+        if let Some(realm) = self.0.upgrade() {
+            forget_frame(&realm.shared, id);
+            realm.shared.realms.forget_windows(|of, _| of == id);
         }
     }
 
-    fn leave(&self, element: NodeId) {
-        let Some(parent) = self.0.upgrade() else {
-            return;
-        };
-        let Some(window) = forget_frame(&parent.shared, element) else {
-            return;
-        };
-        self.ask(&parent, "frameLeft", |ctx, f| {
-            f.call::<_, ()>((element.index() as u32, window.restore(ctx)?))
-        });
+    fn leave(&self, id: u32) {
+        if let Some(realm) = self.0.upgrade() {
+            forget_frame(&realm.shared, id);
+            let own = realm.shared.realms.window(id).is_some_and(|w| !w.foreign);
+            if own {
+                stand_for_foreign(&realm, id);
+            }
+        }
     }
 
-    fn initial(&self, element: NodeId) {
-        if let Some(parent) = self.0.upgrade() {
-            parent.shared.initial_frames.borrow_mut().insert(element);
+    fn initial(&self, id: u32) {
+        if let Some(realm) = self.0.upgrade() {
+            realm.shared.realms.set_initial(id, true);
         }
     }
 }
 
-/// The realm of the frame `element` of `parent` is not there any more; its
-/// window.
-fn forget_frame(parent: &Shared, element: NodeId) -> Option<Persistent<Object<'static>>> {
-    parent.initial_frames.borrow_mut().remove(&element);
-    parent.frame_docs.borrow_mut().retain(|_, e| *e != element);
-    parent.frames.borrow_mut().remove(&element)
+/// The browsing context `id` is no frame of `parent` whose realm is its child
+/// (any more).
+fn forget_frame(parent: &Shared, id: u32) {
+    let element = {
+        let mut frames = parent.frames.borrow_mut();
+        let element = frames.iter().find(|(_, c)| **c == id).map(|(e, _)| *e);
+        element.inspect(|e| {
+            frames.remove(e);
+        })
+    };
+    if let Some(element) = element {
+        parent.frame_docs.borrow_mut().retain(|_, e| *e != element);
+    }
 }
 
-/// What the global object of a frame's new realm takes the place of.
-struct FrameWindow {
-    window: Persistent<Object<'static>>,
-    /// Its properties and listeners stay ([`Shared::initial_frames`]).
-    keeps: bool,
+/// The window of `id` becomes one of another origin, made by `realm`.
+fn stand_for_foreign(realm: &Linker, id: u32) {
+    let realms = &realm.shared.realms;
+    let Some(window) = realms.window(id) else {
+        return;
+    };
+    let done = ask(realm, "windowLeft", |ctx, f| {
+        f.call::<_, ()>((id, window.object.clone().restore(ctx)?))
+    });
+    if done.is_some() {
+        realms.set_window(
+            id,
+            Window {
+                doc: realm.shared.doc_id,
+                foreign: true,
+                initial: false,
+                ..window
+            },
+        );
+    }
+}
+
+/// Call `name` of the `wc` chunk of `realm`, which loads for it.
+fn ask<R>(
+    realm: &Linker,
+    name: &str,
+    call: impl for<'js> FnOnce(&Ctx<'js>, Function<'js>) -> rquickjs::Result<R>,
+) -> Option<R> {
+    enter(&realm.shared, &realm.context, |ctx| {
+        let i = realm.internals.clone().restore(&ctx).ok()?;
+        let asked = i
+            .get::<_, Function>("loadChunk")
+            .and_then(|load| load.call::<_, ()>(("wc",)))
+            .and_then(|()| i.get::<_, Function>(name))
+            .and_then(|f| call(&ctx, f));
+        match asked {
+            Ok(answer) => Some(answer),
+            Err(rquickjs::Error::Exception) => {
+                let thrown = ctx.catch();
+                if let Ok(report) = i.get::<_, Function>("report") {
+                    let _ = report.call::<_, ()>((thrown,));
+                }
+                None
+            }
+            Err(_) => None,
+        }
+    })
 }
 
 impl ChildFactory {
-    /// The window script knows the frame `element` by, if it asked.
-    fn window(&self, element: NodeId) -> Option<FrameWindow> {
+    /// What script got for the window of the frame `element` before it had a
+    /// browsing context.
+    fn stand_in(&self, element: NodeId) -> Option<Persistent<Object<'static>>> {
         let parent = self.0.upgrade()?;
-        let p = &parent.shared;
-        let keeps = p.initial_frames.borrow_mut().remove(&element);
-        let own = p.frames.borrow().get(&element).cloned();
-        let window = own.or_else(|| {
-            self.ask(&parent, "frameTaken", |ctx, f| {
-                let window: Option<Object> = f.call((element.index() as u32,))?;
-                Ok(window.map(|w| Persistent::save(ctx, w)))
-            })?
-        })?;
-        Some(FrameWindow { window, keeps })
+        self.ask_loaded(&parent, "frameTaken", |ctx, f| {
+            let window: Option<Object> = f.call((element.index() as u32,))?;
+            Ok(window.map(|w| Persistent::save(ctx, w)))
+        })?
     }
 
     /// Call `name` of the parent's `wc` chunk, if script loaded that.
-    fn ask<R>(
+    fn ask_loaded<R>(
         &self,
         parent: &Linker,
         name: &str,
@@ -248,23 +288,44 @@ impl JsContext {
         JsContext::build(host, services, limits, None, hub, shared_workers, sw, perms)
     }
 
-    /// `parent`: a realm for a same-origin child frame of that realm, a new
-    /// QuickJS context in its runtime, so objects (window, document
-    /// wrappers, functions) cross between parent and child directly. Its
-    /// global object becomes the window the parent has for the frame.
+    /// A realm in the runtime of `realm`, for a document of the same origin
+    /// (`stand_in`: what script got for its window before it had one).
+    fn beside(
+        realm: &Linker,
+        host: Rc<RefCell<dyn ScriptHost>>,
+        services: &EngineServices,
+        stand_in: Option<Persistent<Object<'static>>>,
+    ) -> JsContext {
+        let s = &realm.shared;
+        JsContext::build(
+            host,
+            services.clone(),
+            s.limits,
+            Some((realm, stand_in)),
+            s.hub.clone(),
+            s.shared_workers.clone(),
+            s.sw.clone(),
+            s.perms.clone(),
+        )
+    }
+
+    /// `parent`: a realm of the same origin; the new one is another QuickJS
+    /// context in its runtime, so objects (window, document wrappers,
+    /// functions) cross between them directly. Its global object becomes the
+    /// window script there has for the browsing context.
     #[allow(clippy::too_many_arguments)]
     #[allow(unsafe_code)]
     fn build(
         host: Rc<RefCell<dyn ScriptHost>>,
         services: EngineServices,
         limits: ScriptLimits,
-        parent: Option<(&Linker, Option<FrameWindow>)>,
+        parent: Option<(&Linker, Option<Persistent<Object<'static>>>)>,
         hub: Arc<crate::hub::Hub>,
         shared_workers: Arc<Mutex<crate::worker::SharedWorkers>>,
         sw: Arc<crate::sw::ServiceWorkers>,
         perms: Arc<crate::permissions::Perms>,
     ) -> JsContext {
-        let (parent, window) = parent.map_or((None, None), |(p, w)| (Some(p), w));
+        let (parent, stand_in) = parent.map_or((None, None), |(p, w)| (Some(p), w));
         let has_shared_runtime = parent.is_some();
         sw.set_services(&services);
         let runtime = match parent {
@@ -294,6 +355,9 @@ impl JsContext {
             shared.realms = p.realms.clone();
             shared.doc_id = shared.realms.register(&shared.host);
         }
+        let last = shared.realms.take_window(shared.context);
+        let keeps = last.as_ref().is_some_and(|w| w.initial && !w.foreign);
+        let window = last.map(|w| w.object).or(stand_in);
         *shared.waker.borrow_mut() = shared.host.borrow().waker();
         let shared = Rc::new(shared);
         if !has_shared_runtime {
@@ -363,11 +427,20 @@ impl JsContext {
         let internals = enter(&shared, &context, |ctx| {
             let built = (|| {
                 let mut last = None;
-                if let Some(FrameWindow { window, keeps }) = window {
+                if let Some(window) = window {
                     let (window, own) = (window.restore(&ctx)?, ctx.globals());
                     crate::realm::swap(&ctx, window.as_value(), own.as_value());
                     last = keeps.then_some(own);
                 }
+                shared.realms.set_window(
+                    shared.context,
+                    Window {
+                        object: Persistent::save(&ctx, ctx.globals()),
+                        doc: shared.doc_id,
+                        foreign: false,
+                        initial: false,
+                    },
+                );
                 let n = natives::install(&ctx, &shared)?;
                 n.set("primordials", natives::primordials(&ctx)?)?;
                 ctx.globals().set("__lumenNatives", n)?;
@@ -998,15 +1071,24 @@ impl Drop for JsContext {
         });
         self.patterns.borrow_mut().clear();
         self.internals = None;
-        // The page's own document ends the runtime. Script of documents that
-        // are gone may have given the platform values since.
-        if self.shared.parent_doc.get().is_none() {
-            enter(&self.shared, &self.context, |ctx| {
-                for realm in self.shared.realms.all() {
-                    realm.release_values(&ctx);
-                }
-            });
+        let realms = &self.shared.realms;
+        if let Some(other) = realms.live() {
+            // What this one made for windows of other origins would keep it.
+            let host = &self.shared.host;
+            realms.forget_windows(|id, w| w.foreign && host.borrow().context_closed(id));
+            for id in realms.windows_made_by(self.shared.doc_id) {
+                stand_for_foreign(&other, id);
+            }
+            return;
         }
+        // The last document ends the runtime. Script of documents that are
+        // gone may have given the platform values since.
+        enter(&self.shared, &self.context, |ctx| {
+            realms.forget_windows(|_, _| true);
+            for realm in realms.all() {
+                realm.release_values(&ctx);
+            }
+        });
     }
 }
 
@@ -2085,43 +2167,9 @@ impl ScriptContext for JsContext {
         });
     }
 
-    fn deliver_message(
-        &mut self,
-        message: PostedMessage,
-        origin: &str,
-        from_parent: bool,
-        frame: Option<NodeId>,
-    ) {
-        let raw = frame.map_or(0, |f| f.index() as u32 + 1);
+    fn deliver_message(&mut self, message: PostedMessage, origin: &str, from: u32) {
         self.run(|ctx, i| {
-            self.call::<_, ()>(
-                ctx,
-                i,
-                "deliverMessage",
-                (message.json(), origin, from_parent, raw),
-            );
-        });
-    }
-
-    fn deliver_sibling_message(&mut self, message: PostedMessage, origin: &str, name: &str) {
-        self.run(|ctx, i| {
-            self.call::<_, ()>(
-                ctx,
-                i,
-                "deliverMessage",
-                (message.json(), origin, true, 0, name),
-            );
-        });
-    }
-
-    fn deliver_context_message(&mut self, message: PostedMessage, origin: &str, from: u32) {
-        self.run(|ctx, i| {
-            self.call::<_, ()>(
-                ctx,
-                i,
-                "deliverMessage",
-                (message.json(), origin, false, 0, from),
-            );
+            self.call::<_, ()>(ctx, i, "deliverMessage", (message.json(), origin, from));
         });
     }
 
@@ -2137,10 +2185,8 @@ impl ScriptContext for JsContext {
         Some(Rc::new(ChildFactory(Rc::downgrade(linker))))
     }
 
-    fn set_frame_info(&mut self, origin: &str, same_origin: bool) {
+    fn in_foreign_frame(&mut self) {
         self.shared.is_frame.set(true);
-        *self.shared.parent_origin.borrow_mut() = Some(origin.to_owned());
-        let _ = same_origin;
     }
 
     fn forbid_scripts(&mut self) {
@@ -2149,29 +2195,6 @@ impl ScriptContext for JsContext {
 
     fn set_window_name(&mut self, name: &str) {
         *self.shared.window_name.borrow_mut() = name.to_owned();
-    }
-
-    fn set_opener(&mut self, origin: Option<&str>) {
-        *self.shared.opener.borrow_mut() = origin.map(str::to_owned);
-    }
-
-    fn deliver_window_message(&mut self, message: PostedMessage, origin: &str, from: Option<u32>) {
-        // `-1`: the opener; otherwise the popup handle.
-        let from = from.map_or(-1, i64::from);
-        self.run(|ctx, i| {
-            self.call::<_, ()>(
-                ctx,
-                i,
-                "deliverMessage",
-                (message.json(), origin, false, 0, rquickjs::Undefined, from),
-            );
-        });
-    }
-
-    fn popup_closed(&mut self, handle: u32) {
-        self.run(|ctx, i| {
-            self.call::<_, ()>(ctx, i, "popupClosed", (handle,));
-        });
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {

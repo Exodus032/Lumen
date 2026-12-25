@@ -5,7 +5,7 @@ Vendored from the crates.io package (upstream commit `65683b3`, rquickjs
 Changed: `quickjs/quickjs.c`, the messages of `quickjs/libregexp.c`, and
 `build.rs`, which reruns when `quickjs/` changes, compiles the added files and
 passes `-mno-red-zone` on Windows (see "Interpreter speed"). Added in
-`quickjs/`: `quickjs-stress.h`, `callsite.h`, `v8-date.h`, `v8-math.c/.h`, `llvm-atan2.c` and
+`quickjs/`: `stack-guard.c`, `quickjs-stress.h`, `callsite.h`, `v8-date.h`, `v8-math.c/.h`, `llvm-atan2.c` and
 `core-math/`; their licences are in the files.
 
 Do not add atoms to `quickjs-atom.h` or change opcodes: the bytecode in
@@ -417,6 +417,10 @@ there and whoever kept it reaches what is there now, as through a
 global. It runs before any script of the new realm. Pinned by
 `crates/shell/tests/site_isolation.rs` (`same_origin_frames_…`).
 
+`JS_GetRealmOf()` names the realm a function was made in: an error that leaves
+a callback of another window is that window's to report (`reportIn`). Pinned by
+`crates/shell/tests/windows.rs` (`errors_stay_in_their_window`).
+
 ## Symbols of the browser
 
 `Symbol()` called by a `lumen:` file, and `Symbol.for('lumen.…')`, which its
@@ -456,3 +460,12 @@ count is changed then; `gc_flush()` empties the queue before each phase ends.
 `gc_prefetch()` does the same for the next objects of the lists walked. The
 phases are order-independent within themselves, so the collected set is the
 same; a collection of a large heap takes about 9% less time.
+
+## Hardening
+
+With GCC on Windows the engine is built with `-fstack-protector-strong` (the
+guard and what happens when it was changed are in `quickjs/stack-guard.c`, so
+no libssp DLL is needed), `_FORTIFY_SOURCE=3`, local variables that start as
+zero, and without the optimizations that assume there is no signed overflow,
+no access through another type and no null pointer where one was used. The
+stress builds (above) still find what these only make harmless.

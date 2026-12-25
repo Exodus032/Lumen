@@ -121,6 +121,7 @@ fn rtp_packets() -> Vec<Vec<u8>> {
         timestamp: 90_000,
         ssrc: 5,
         mid: "0",
+        rid: None,
         audio_level: Some((true, 9)),
     };
     let mut out = vec![header.packet(&extensions(), &[&[0x90, 0x80, 0x81, 2, 1, 2, 3]])];

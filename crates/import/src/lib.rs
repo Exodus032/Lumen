@@ -20,9 +20,12 @@
 //! cookies are frequently skipped (reported as a note, never as an error).
 //! Firefox cookies are plaintext and import fully.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod crypto;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod dpapi;
 pub mod json;
 pub mod source;
 pub mod sqlite;

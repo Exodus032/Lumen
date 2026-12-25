@@ -18,6 +18,8 @@ use lumen_common::{Error, Url, external};
 
 use crate::engine::Engine;
 use crate::frames::FrameMessage;
+use crate::group::Place;
+use crate::host::HostLink;
 use crate::load::Load;
 use crate::state::DocState;
 
@@ -54,11 +56,8 @@ impl DocState {
             && matches!(
                 event,
                 EngineEvent::OpenUrl { .. }
-                    | EngineEvent::OpenPopup { .. }
-                    | EngineEvent::NavigatePopup { .. }
                     | EngineEvent::HistoryTraverse(_)
                     | EngineEvent::Download(_)
-                    | EngineEvent::CloseWindow(_)
             )
     }
 
@@ -305,14 +304,19 @@ impl Engine {
 }
 
 impl crate::frames::FrameBridge {
-    /// Fire `beforeunload` in the frames on other threads.
-    pub(crate) fn ask(&self) -> Vec<Receiver<bool>> {
+    /// Fire `beforeunload` in the frames on other threads than `askers`, which
+    /// wait for the answers.
+    pub(crate) fn ask(&self, place: &Place, askers: &[HostLink]) -> Vec<Receiver<bool>> {
         self.elsewhere()
             .into_iter()
-            .map(|frame| {
-                let (tx, rx) = mpsc::channel();
-                let _ = frame.0.send(FrameMessage::Ask(tx));
-                let _ = frame.1.send(EngineCommand::Wake);
+            .filter(|frame| !place.on_any(frame.0, askers))
+            .map(|(_, messages, commands)| {
+                let (answer, rx) = mpsc::channel();
+                let _ = messages.send(FrameMessage::Ask {
+                    answer,
+                    askers: askers.to_vec(),
+                });
+                let _ = commands.send(EngineCommand::Wake);
                 rx
             })
             .collect()

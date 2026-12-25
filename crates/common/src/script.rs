@@ -252,6 +252,20 @@ pub struct FrameInfo {
     pub same_origin: bool,
     /// The child's document finished loading.
     pub loaded: bool,
+    /// Its browsing context ([`ScriptHost::context`]), once it has one.
+    pub context: Option<u32>,
+}
+
+/// Where a browsing context is among those that can reach each other: the
+/// frames of a tab, the windows they opened and the ones that opened them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContextInfo {
+    /// `window.parent`, `None` for a tab's own.
+    pub parent: Option<u32>,
+    pub top: u32,
+    pub opener: Option<u32>,
+    /// Its frames in tree order, with their names.
+    pub frames: Vec<(u32, String)>,
 }
 
 /// What became of a navigation with a target ([`ScriptHost::navigate_target`]).
@@ -259,10 +273,10 @@ pub struct FrameInfo {
 pub enum Targeted {
     /// The target is this document's own browsing context.
     Here,
-    /// Another one in this tab; it navigates.
+    /// This other one; it navigates.
+    Context(u32),
+    /// A frame that has no context yet navigates once it does.
     Frame,
-    /// The popup with this handle; it navigates.
-    Popup(u32),
     /// There is one, but this document may not navigate it.
     Refused,
     /// `_blank`, or no context has this name.
@@ -803,9 +817,79 @@ pub trait ScriptHost {
         }
     }
 
-    /// How many documents this one is nested in.
-    fn frame_depth(&self) -> usize {
+    /// This document's browsing context, a number unique in the process
+    /// (0: the host has none).
+    fn context(&self) -> u32 {
         0
+    }
+
+    /// Where the browsing context `id` is; `None` when it is gone, or was cut
+    /// off from this one.
+    fn context_info(&self, id: u32) -> Option<ContextInfo> {
+        let _ = id;
+        None
+    }
+
+    /// `window.closed` of the browsing context `id`.
+    fn context_closed(&self, id: u32) -> bool {
+        let _ = id;
+        false
+    }
+
+    /// Makes sure that the document of a browsing context of this origin on
+    /// this thread has its realm; whether it does. The caller must not hold a
+    /// borrow of this host while calling it.
+    fn context_starter(&self) -> Option<Rc<dyn Fn(u32) -> bool>> {
+        None
+    }
+
+    /// `window.open` of a window that does not exist yet (`url` `None`:
+    /// empty): its browsing context, `None` if it may not open. The user's
+    /// gesture is used up.
+    fn open_window(&mut self, url: Option<Url>, name: &str) -> Option<u32> {
+        let _ = (url, name);
+        None
+    }
+
+    /// Navigate the browsing context `id` for this document (`replace`: its
+    /// current entry); whether this document may.
+    fn navigate_context(&mut self, id: u32, url: Url, replace: bool) -> bool {
+        let _ = (id, url, replace);
+        false
+    }
+
+    /// Whether this document may close the window `id`; if not, the console
+    /// says why.
+    fn may_close(&mut self, id: u32) -> bool {
+        let _ = id;
+        false
+    }
+
+    /// Close the window `id`, which this document may ([`Self::may_close`]);
+    /// `asked`: its page has agreed.
+    fn close_context(&mut self, id: u32, asked: bool) {
+        let _ = (id, asked);
+    }
+
+    /// Bring the window `id` to the front, if this document may.
+    fn focus_context(&mut self, id: u32) {
+        let _ = id;
+    }
+
+    /// `window.opener = null`.
+    fn disown_opener(&mut self) {}
+
+    /// The nodes leave the document: the browsing contexts of the frames
+    /// among and in them are gone at once.
+    fn detach_frames(&mut self, nodes: &[NodeId]) {
+        let _ = nodes;
+    }
+
+    /// Script opened the document for writing (`true`), which ends a
+    /// navigation that began before, or has closed it (`false`): it is
+    /// loaded.
+    fn document_written(&mut self, open: bool) {
+        let _ = open;
     }
 
     /// Script set `window.name`.
@@ -854,6 +938,12 @@ pub trait ScriptHost {
     /// Fire `beforeunload` in the frames of this document that run on other
     /// threads. Each answers whether it objects, or never.
     fn ask_frames(&mut self) -> Vec<std::sync::mpsc::Receiver<bool>> {
+        Vec::new()
+    }
+
+    /// The browsing contexts on this thread that are in frames of this
+    /// document which are not: [`Self::ask_frames`] leaves them out.
+    fn contexts_below(&self) -> Vec<u32> {
         Vec::new()
     }
 
@@ -1225,42 +1315,10 @@ pub trait ScriptHost {
         Vec::new()
     }
 
-    /// `iframe.contentWindow.postMessage`: queue `message` for the child frame
-    /// if its origin matches `target_origin` (`"*"` always matches).
-    fn frame_post_message(
-        &mut self,
-        element: NodeId,
-        message: PostedMessage,
-        target_origin: &str,
-    ) -> bool {
-        let _ = (element, message, target_origin);
-        false
-    }
-
-    /// `iframe.contentWindow.location = url`: navigate the child frame.
-    fn frame_navigate(&mut self, element: NodeId, url: &str) -> bool {
-        let _ = (element, url);
-        false
-    }
-
-    /// `window.parent.postMessage` from a frame: queue `message` for the parent
-    /// window when its origin matches.
-    fn post_to_parent(&mut self, message: PostedMessage, target_origin: &str) -> bool {
-        let _ = (message, target_origin);
-        false
-    }
-
-    /// `postMessage` to the browsing context `to` of this tab: 0 is
-    /// `window.top`, others are the `from` of an earlier message.
-    fn post_to_frame(&mut self, to: u32, message: PostedMessage, target_origin: &str) {
+    /// `postMessage` to the document the browsing context `to` shows, if its
+    /// origin matches `target_origin` (`"*"`: any, `"/"`: this one's).
+    fn post_to_context(&mut self, to: u32, message: PostedMessage, target_origin: &str) {
         let _ = (to, message, target_origin);
-    }
-
-    /// `window.parent.frames[key].postMessage` from a frame to a sibling
-    /// frame (`key`: its index or name in the parent's frame list).
-    fn post_to_sibling(&mut self, key: &str, message: PostedMessage, target_origin: &str) -> bool {
-        let _ = (key, message, target_origin);
-        false
     }
 
     /// Starts the same-origin `about:blank` browsing context of an
@@ -1279,30 +1337,39 @@ pub trait ScriptHost {
 /// realm is running script (synchronous `about:blank` frames). Obtained with
 /// [`ScriptContext::child_realms`].
 pub trait ChildRealms {
-    /// A child realm for the frame `element` (origin and initial
+    /// A child realm for the frame `element` (`name`: its initial
     /// `window.name`): the parent reaches its window as `contentWindow`, it
     /// reaches the parent's as `window.parent`/`window.top`.
     fn create(
         &self,
         element: NodeId,
-        origin: &str,
         name: &str,
         host: Rc<RefCell<dyn ScriptHost>>,
         services: &EngineServices,
     ) -> Option<Box<dyn ScriptContext>>;
 
-    /// The frame `element` is gone (its element may get another one): the
-    /// parent's script no longer finds its window.
-    fn remove(&self, element: NodeId);
+    /// A realm in the same runtime for a document of the same origin that is
+    /// no child of this one: another window, or a frame with a foreign parent.
+    fn beside(
+        &self,
+        host: Rc<RefCell<dyn ScriptHost>>,
+        services: &EngineServices,
+    ) -> Option<Box<dyn ScriptContext>>;
 
-    /// The frame `element` shows a document outside this runtime now: its
-    /// window becomes that of another origin.
-    fn leave(&self, element: NodeId);
+    /// The realm these are made for is still there.
+    fn alive(&self) -> bool;
 
-    /// The realm of the frame `element` is that of the empty document before
-    /// its first one, which gets the same window if it has the same origin:
-    /// what script put there stays.
-    fn initial(&self, element: NodeId);
+    /// The browsing context `id` is gone: script no longer finds its window.
+    fn remove(&self, id: u32);
+
+    /// The browsing context `id` shows a document outside this runtime now:
+    /// its window becomes that of another origin.
+    fn leave(&self, id: u32);
+
+    /// The realm of the browsing context `id` is that of the empty document
+    /// before its first one, which gets the same window if it has the same
+    /// origin: what script put there stays.
+    fn initial(&self, id: u32);
 }
 
 /// The steps of leaving a document ([`ScriptHost::departing`]).
@@ -1795,47 +1862,10 @@ pub trait ScriptContext {
         let _ = (element, action);
     }
 
-    /// Deliver a cross-realm `message` event (`frame` is the sending iframe in this realm when it came from a
-    /// child). The default drops it.
-    fn deliver_message(
-        &mut self,
-        message: PostedMessage,
-        origin: &str,
-        from_parent: bool,
-        frame: Option<NodeId>,
-    ) {
-        let _ = (message, origin, from_parent, frame);
-    }
-
-    /// `window.opener` exists (the tab was opened by `window.open` from a
-    /// document of `origin`; `None`: it does not).
-    fn set_opener(&mut self, origin: Option<&str>) {
-        let _ = origin;
-    }
-
-    /// A `message` from another window: the opener (`from: None`) or this
-    /// document's popup `from: Some(handle)`.
-    fn deliver_window_message(&mut self, message: PostedMessage, origin: &str, from: Option<u32>) {
+    /// Deliver a `message` event of a document of `origin` in the browsing
+    /// context `from`, outside this runtime.
+    fn deliver_message(&mut self, message: PostedMessage, origin: &str, from: u32) {
         let _ = (message, origin, from);
-    }
-
-    /// This document's popup `handle` was closed (`popup.closed`).
-    fn popup_closed(&mut self, handle: u32) {
-        let _ = handle;
-    }
-
-    /// Deliver a `message` event from the browsing context `from` of this tab,
-    /// neither this document's parent nor its child.
-    fn deliver_context_message(&mut self, message: PostedMessage, origin: &str, from: u32) {
-        let _ = (message, origin, from);
-    }
-
-    /// Deliver a `message` event relayed from the sibling frame `name`
-    /// (`parent.frames[…].postMessage` between frames of one parent); its
-    /// `source` is that sibling's window.
-    fn deliver_sibling_message(&mut self, message: PostedMessage, origin: &str, name: &str) {
-        let _ = name;
-        self.deliver_message(message, origin, true, None);
     }
 
     /// A factory for realms of same-origin child frames **in this runtime**
@@ -1857,12 +1887,9 @@ pub trait ScriptContext {
         None
     }
 
-    /// This realm belongs to an iframe: `window.parent`/`top` are a window
-    /// proxy (origin/same-origin of the parent document). Used for isolated
-    /// (cross-origin) frames, whose parent realm is not reachable.
-    fn set_frame_info(&mut self, origin: &str, same_origin: bool) {
-        let _ = (origin, same_origin);
-    }
+    /// This realm belongs to a frame whose parent document is of another
+    /// origin.
+    fn in_foreign_frame(&mut self) {}
 
     /// The document may not run scripts of its own (a sandboxed frame
     /// without `allow-scripts`): no timers, no handler attributes. The realm

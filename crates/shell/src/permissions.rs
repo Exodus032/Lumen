@@ -425,20 +425,10 @@ mod toast {
     /// `HKCU\Software\Classes\AppUserModelId\Lumen.Browser`: the name (and
     /// icon) Windows shows on Lumen's toasts.
     fn register() {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let key = format!(r"HKCU\Software\Classes\AppUserModelId\{AUMID}");
-        let mut values = vec![("DisplayName", "Lumen".to_owned())];
+        let key = format!(r"Software\Classes\AppUserModelId\{AUMID}");
+        crate::sys::set_user_registry_text(&key, "DisplayName", "Lumen");
         if let Ok(exe) = std::env::current_exe() {
-            values.push(("IconUri", exe.display().to_string()));
-        }
-        for (name, value) in values {
-            let _ = std::process::Command::new("reg")
-                .args(["add", &key, "/v", name, "/t", "REG_SZ", "/d", &value, "/f"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            crate::sys::set_user_registry_text(&key, "IconUri", &exe.to_string_lossy());
         }
     }
 

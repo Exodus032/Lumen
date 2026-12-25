@@ -71,7 +71,7 @@ impl Tab {
             text: Arc::new(lumen_text::LumenTextSystem::new()),
             layout: Arc::new(lumen_layout::TaffyLayout::new()),
             display: Arc::new(lumen_paint::Painter::new()),
-            images: Arc::new(lumen_paint::ImageCodec::new()),
+            images: lumen_shell::isolate::images(env!("CARGO_BIN_EXE_lumen")),
             script: Some(Arc::new(lumen_script::ScriptEngine::new())),
             media: Arc::new(lumen_media::MediaEngine::new()),
             canvas: Arc::new(lumen_paint::PaintCanvas::new()),
@@ -319,10 +319,10 @@ fn messages_wait_for_the_loading_documents_listeners() {
         &["slow.js"],
     );
     tab.until("frame");
-    tab.send(EngineCommand::WindowMessage {
+    tab.send(EngineCommand::ContextMessage {
         message: "\"hello\"".into(),
         origin: "https://b.test".to_owned(),
-        from: None,
+        from: 0,
         target: "*".to_owned(),
     });
     tab.click();
@@ -529,10 +529,10 @@ fn messages_do_not_follow_a_navigation() {
         &["next"],
     );
     tab.until("loaded");
-    let message = |text: &str| EngineCommand::WindowMessage {
+    let message = |text: &str| EngineCommand::ContextMessage {
         message: format!("\"{text}\"").as_str().into(),
         origin: "https://b.test".to_owned(),
-        from: None,
+        from: 0,
         target: "*".to_owned(),
     };
     tab.navigate("next");

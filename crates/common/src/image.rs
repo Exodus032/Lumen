@@ -301,6 +301,16 @@ impl AnimatedImage {
         })
     }
 
+    /// The frames as decoded, in order.
+    pub fn frames(&self) -> &[AnimationFrame] {
+        &self.frames
+    }
+
+    /// Times to play through; 0 = forever.
+    pub fn plays(&self) -> u32 {
+        self.plays
+    }
+
     /// Number of frames in one play.
     pub fn frame_count(&self) -> usize {
         self.frames.len()

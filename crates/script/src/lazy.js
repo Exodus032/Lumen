@@ -7558,19 +7558,18 @@ getters(G, {
 });
 // A `message` event delivered from another realm (frame `postMessage`).
 // `window.open`: the browsing context `target` names, or a new tab with a
-// WindowProxy routed through the shell unless `noopener`/`noreferrer`.
+// WindowProxy unless `noopener`/`noreferrer`.
 I.winOpen = (url, target, features) => {
   const given = url !== undefined && url !== '';
-  const u = given ? N.resolve(String(url)) ?? String(url) : 'about:blank';
+  const u = given ? N.resolve(String(url)) : 'about:blank';
+  if (u == null) throw domErr('SyntaxError', `Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '${url}'.`);
   const t = target === undefined ? '_blank' : String(target);
-  const alone = /(^|[\s,])(noopener|noreferrer)([\s,=]|$)/i.test(String(features ?? ''));
+  const alone = /(^|[\s,])(noopener|noreferrer)\s*(=\s*(yes|true|0*[1-9]\d*)?\s*)?([\s,]|$)/i.test(String(features ?? ''));
   if (t !== '' && !/^_blank$/i.test(t)) {
     const found = N.openTarget(given ? u : null, t);
     if (found === 0) { if (given) navigate(u, false); return alone ? null : G; }
-    if (found === 2) return null;
-    if (alone && found !== 3) return null;
-    if (found === 1) { I.loadChunk('wc'); return I.namedWindow(t); }
-    if (found > 3) { I.loadChunk('wc'); return I.popupWindow(found - 4, u); }
+    if (found === -1 || (alone && found !== -2)) return null;
+    if (found !== -2) { I.loadChunk('wc'); return found > 0 ? I.windowOf(found) : I.namedWindow(t); }
   }
   if (alone) {
     const quiet = /(^|[\s,])noreferrer([\s,=]|$)/i.test(String(features));
@@ -7579,10 +7578,10 @@ I.winOpen = (url, target, features) => {
     if (quiet) N.referWith('');
     return null;
   }
-  const h = N.openPopup(u, t === '' || /^_blank$/i.test(t) ? '' : t);
-  if (!h) return null;
+  const context = N.openPopup(given && !/^about:blank$/i.test(u) ? u : null, t === '' || /^_blank$/i.test(t) ? '' : t);
+  if (!context) return null;
   I.loadChunk('wc');
-  return I.popupWindow(h, u);
+  return I.windowOf(context);
 };
 // Event interface and init of a trusted page event (prelude
 // `dispatchTrusted`) other than mouse/key.
@@ -7603,22 +7602,17 @@ I.trustedInit = (kind, type, d, targetId, sp) => {
   if (type === 'beforeunload') return [I.BeforeUnloadEvent, { [KEY]: 1 }];
   return [I.Event, {}];
 };
-// `window.opener` (assignable, as in browsers).
-let openerAssigned = false, openerValue = null;
-I.openerGet = () => openerAssigned ? openerValue : N.openerOrigin() != null ? (I.loadChunk('wc'), I.openerWindow()) : null;
-I.openerSet = v => { openerAssigned = true; openerValue = v; };
-I.winDeliverMessage = (wire, origin, fromParent, frame, sibling, win) => {
+// `window.opener`: `null` disowns it, anything else hides it.
+I.openerGet = () => { const id = N.contextLink(N.context(), 2); return id < 0 ? null : (I.loadChunk('wc'), I.windowOf(id)); };
+I.openerSet = v => { if (v === null) N.disownOpener(); else Object.defineProperty(G, 'opener', { value: v, writable: true, enumerable: true, configurable: true }); };
+I.winDeliverMessage = (wire, origin, from) => {
   let data = null, ports = [];
   if (wire !== '') {
     I.loadChunk('worker');
     try { ({ data, ports } = I.unpackMessage(wire)); } catch (_) {}
   }
-  let source = G;
-  if (win !== undefined) { I.loadChunk('wc'); source = win < 0 ? I.openerWindow() : I.popupWindow(win); }
-  else if (typeof sibling === 'string') { I.loadChunk('wc'); source = I.siblingWindow(sibling); }
-  else if (sibling !== undefined) { I.loadChunk('wc'); source = sibling ? I.contextWindow(sibling) : G.top; }
-  else if (fromParent) source = G.parent;
-  else if (Number(frame) > 0) { I.loadChunk('wc'); source = I.frameWindowById(Number(frame) - 1); }
+  I.loadChunk('wc');
+  const source = I.windowOf(from);
   const ev = new MessageEvent('message', { [I.KEY]: 1, data, ports, origin: origin || '', source });
   // Delivered by the browser: trusted, as in Chrome (Turnstile drops
   // untrusted messages from its widget frame).
@@ -8752,7 +8746,7 @@ defineProps(MediaDevices.prototype, {
   },
   getSupportedConstraints() { return Object.fromEntries(CONSTRAINTS.map(c => [c, true])); },
   getUserMedia(c = undefined) { I.loadChunk('mstream'); return I.mstream.getUserMedia(c, 'MediaDevices'); },
-  getDisplayMedia() { return Promise.reject(domErr('NotAllowedError', 'Permission denied')); },
+  getDisplayMedia(options = undefined) { I.loadChunk('mstream'); return I.mstream.getDisplayMedia(options); },
 });
 let mediaDevicesObj = null;
 // `devicechange`: only what `enumerateDevices()` shows this page counts.
@@ -10492,11 +10486,6 @@ defineProps(ShadowRoot.prototype, { getAnimations() { return subtreeAnimations(t
 // thread: only the cross-origin members of a window exist here. Either way
 // it is the same object for as long as the frame is there
 // (`N.becomeWindow`), whatever document it shows.
-function frameInfoOf(id) {
-  const list = N.frameList();
-  for (const e of list) if (e.element === id) return e;
-  return null;
-}
 // Cross-realm `postMessage` payload: the structured-clone wire (ports in
 // `transfer` move through the hub, buffers are detached).
 function msgWire(v, target, transfer) {
@@ -10516,34 +10505,105 @@ function frameWindowById(id) {
   const el = wrap(id);
   return el ? frameWindow(el) : null;
 }
-function framePost(id) {
-  return { postMessage(data, ...[target, transfer]) { if (!arguments.length) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present."); N.framePostMessage(id, msgWire(data, target, transfer), msgTarget(target)); } }.postMessage;
+// --- windows of other origins -------------------------------------------------
+// What Chrome shows of a window to script of another origin. The members act
+// for the document whose script uses them (`N.context…`), whichever realm made
+// the window; so do the errors.
+const WINDOW_KEYS = ['window', 'self', 'location', 'closed', 'frames', 'length', 'top', 'opener', 'parent', 'blur', 'close', 'focus', 'postMessage', 'then'];
+const LOCATION_KEYS = ['href', 'replace', 'then'];
+const SHOWN_SYMBOLS = [Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable];
+const isIndex = k => typeof k === 'string' && /^(0|[1-9]\d{0,9})$/.test(k);
+const refusal = () => `Blocked a frame with origin "${N.callerOrigin()}" from accessing a cross-origin frame.`;
+const denied = message => N.callerError('SecurityError', message);
+// Access to member `k` of the window of `id` or its Location.
+function noAccess(id, iface, k, set) {
+  const what = typeof k === 'symbol' ? 'a named property' : isIndex(k) ? `an indexed property [${k}]` : `a named property '${k}'`;
+  const why = N.contextClosed(id) ? 'An attempt was made to break through the security policy of the user agent.' : refusal();
+  return denied(`Failed to ${set ? `set ${what} on` : `read ${what} from`} '${iface}': ${why}`);
 }
-const blocked = () => domErr('SecurityError', 'Blocked a frame from accessing a cross-origin frame.');
-const isScriptUrl = v => { const u = N.urlParse(v, null); return !!u && u[2] === 'javascript:'; };
-// Navigate frame `id`. A `javascript:` URL runs only in a document of this
-// one's origin (the frame's engine decides; this is the exception).
-function frameGo(id, v) {
-  v = String(v);
-  const info = frameInfoOf(id);
-  if (info && !info.match && isScriptUrl(v)) throw blocked();
-  N.frameNavigate(id, v);
-}
-// A cross-origin window's Location (Chrome): `href` can only be set and
-// `replace()` called; reading anything else throws `blocked()` (Google's
-// IMA SDK walks up `parent` probing `location.href` in a `try`).
-function crossLocation(go, blocked) {
-  const loc = {};
-  for (const k of ['href', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin', 'assign', 'reload', 'toString']) {
-    Object.defineProperty(loc, k, { get() { throw blocked(); }, set: k === 'href' ? go : undefined, enumerable: true });
+// The proxy with these `members` (an object literal) and no more; `more(k)`: a
+// descriptor of others it has.
+function shownTo(id, iface, keys, members, more, set) {
+  const target = Object.create(null);
+  const shapes = Object.getOwnPropertyDescriptors(members);
+  for (const k of keys) {
+    const d = k === 'then' ? { value: undefined } : shapes[k];
+    d.enumerable = false; d.configurable = true;
+    if ('value' in d) d.writable = false;
+    Object.defineProperty(target, k, d);
   }
-  loc.replace = go;
-  return loc;
+  for (const k of SHOWN_SYMBOLS) Object.defineProperty(target, k, { value: undefined, configurable: true });
+  const all = [...keys, ...SHOWN_SYMBOLS], own = k => all.includes(k), deny = () => { throw denied(refusal()); };
+  return new Proxy(target, {
+    get(t, k) {
+      if (own(k)) { const d = Reflect.getOwnPropertyDescriptor(t, k); if (d.get || !d.set) return d.get ? d.get() : d.value; }
+      const d = more(k);
+      if (d) return d.value;
+      throw noAccess(id, iface, k);
+    },
+    set(t, k, v) {
+      if (!set(k, v)) throw noAccess(id, iface, k, true);
+      return true;
+    },
+    has(t, k) { return own(k) || !!more(k) || deny(); },
+    getOwnPropertyDescriptor(t, k) {
+      const d = Reflect.getOwnPropertyDescriptor(t, k) || more(k);
+      if (d) return d;
+      throw noAccess(id, iface, k);
+    },
+    ownKeys() { return [...more.indices(), ...all]; },
+    getPrototypeOf() { return null; },
+    setPrototypeOf(t, proto) { return proto === null || deny(); },
+    defineProperty: deny, deleteProperty: deny, preventExtensions: deny,
+  });
 }
-// The members a window shows to another origin (Chrome's WindowProxy shape).
-const CROSS_WINDOW_KEYS = ['window', 'self', 'location', 'closed', 'frames', 'length', 'top', 'opener', 'parent', 'blur', 'close', 'focus', 'postMessage', 'then'];
-const CROSS_WINDOW_SYMBOLS = [Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable];
-// `document.open()`/`write()`/`close()` of this (frame) document after its
+const noMore = () => undefined;
+noMore.indices = () => [];
+function foreignWindow(id, win) {
+  let p, location;
+  const link = which => { const to = N.contextLink(id, which); return to < 0 ? null : windowOf(to); };
+  const go = (v, replace) => {
+    v = String(v);
+    const failed = replace ? "Failed to execute 'replace' on 'Location': " : "Failed to set a named property 'href' on 'Location': ";
+    const done = N.contextGo(id, v, replace);
+    if (done === 1) throw denied(`${failed}The current window does not have permission to navigate the target frame to '${N.resolve(v) ?? v}'.`);
+    if (done === 2) throw N.callerError('SyntaxError', `${failed}'${v}' is not a valid URL.`);
+  };
+  const members = {
+    get window() { return p; }, get self() { return p; }, get frames() { return p; },
+    get location() { return location ??= shownTo(id, 'Location', LOCATION_KEYS, { set href(url) { go(url, false); }, replace(url) { go(url, true); } }, noMore, (k, v) => k === 'href' && (go(v, false), true)); },
+    set location(url) { go(url, false); },
+    get closed() { return N.contextClosed(id); },
+    get length() { return N.contextFrames(id).length; },
+    get top() { return link(1); }, get opener() { return link(2); }, get parent() { return link(0) ?? (N.contextClosed(id) ? null : p); },
+    blur() {}, close() { N.contextClose(id); }, focus() { N.contextFocus(id); },
+    postMessage(message, ...[targetOrigin, transfer]) {
+      if (!arguments.length) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.");
+      N.contextPost(id, msgWire(message, targetOrigin, transfer), msgTarget(targetOrigin));
+    },
+  };
+  // Its frames, by index and name.
+  const more = k => {
+    if (typeof k !== 'string') return undefined;
+    const to = isIndex(k) ? N.contextFrames(id)[k] ?? -1 : N.contextFrame(id, k);
+    return to < 0 ? undefined : { value: windowOf(to), writable: false, enumerable: isIndex(k), configurable: true };
+  };
+  more.indices = () => N.contextFrames(id).map((_, i) => String(i));
+  p = shownTo(id, 'Window', WINDOW_KEYS, members, more, (k, v) => k === 'location' && (go(v, false), true));
+  if (win) { N.becomeWindow(win, p); p = win; }
+  return p;
+}
+// The window of the browsing context `id`, one object wherever script gets it.
+function windowOf(id, win) {
+  if (id === N.context()) return G;
+  let w = N.windowOf(id);
+  if (w === undefined) { w = foreignWindow(id, win); N.keepWindow(id, w); }
+  return w;
+}
+I.windowOf = id => windowOf(id);
+// It shows a document of another origin now, in what script has as `win`.
+I.windowLeft = (id, win) => { foreignWindow(id, win); };
+// `document.open()`/`write()`/`close()` of this document after its
 // own parse: a script-created parser (`docwrite.rs`). Written inline
 // scripts run inside `write`, an external one holds the parser until it
 // ran (its `load`/`error`); `close()` with everything parsed fires
@@ -10613,67 +10673,6 @@ function docFinish() {
   I.dispatchTrusted(-1, 'pageshow', true, true, 'plain');
   N.frameLoaded();
 }
-// The window of the frame `id` of another origin; it takes the place of
-// `win`, if script has one.
-function isolatedWindow(id, win) {
-  let p;
-  const send = framePost(id);
-  const loc = crossLocation(v => frameGo(id, v), blocked);
-  // The window's members live on the proxy target itself, so reflection
-  // sees real accessors without a `getOwnPropertyDescriptor` trap.
-  const target = Object.create(null);
-  const addKeys = keys => {
-    for (const k of keys) {
-      Object.defineProperty(target, k, {
-        get() { return p[k]; },
-        set(v) { if (k === 'location') frameGo(id, v); },
-        enumerable: false,
-        configurable: true,
-      });
-    }
-  };
-  addKeys(CROSS_WINDOW_KEYS);
-  addKeys(CROSS_WINDOW_SYMBOLS);
-  Object.defineProperty(target, 'postMessage', { value: send, writable: true, enumerable: false, configurable: true });
-  const deny = () => { throw blocked(); };
-  p = new Proxy(target, {
-    get(t, k) {
-      if (k === 'postMessage') return send;
-      if (k === 'parent') return G;
-      if (k === 'top') return G.top;
-      if (k === 'window' || k === 'self' || k === 'frames') return p;
-      if (k === 'length') return 0;
-      if (k === 'closed') return false;
-      if (k === 'opener') return null;
-      if (k === 'location') return loc;
-      if (k === 'focus' || k === 'blur' || k === 'close') return () => {};
-      // Anything outside the cross-origin set throws, as in Chrome.
-      if (typeof k === 'string' && k !== 'then') throw blocked();
-      return undefined;
-    },
-    set(t, k, v) {
-      if (k !== 'location') throw blocked();
-      frameGo(id, v);
-      return true;
-    },
-    has(t, k) {
-      if (k !== 'then' && CROSS_WINDOW_KEYS.includes(k)) return true;
-      throw blocked();
-    },
-    getOwnPropertyDescriptor(t, k) {
-      const d = Reflect.getOwnPropertyDescriptor(t, k);
-      if (d) return d;
-      throw blocked();
-    },
-    getPrototypeOf() { return null; },
-    setPrototypeOf(t, o) { return o === null; },
-    defineProperty: deny,
-    deleteProperty: deny,
-    preventExtensions() { return false; },
-  });
-  if (win) { N.becomeWindow(win, p); p = win; }
-  return p;
-}
 // A frame the page has not started yet whose document is not same-origin.
 function legacyWindow() {
   const w = { postMessage() {}, parent: G, top: G, opener: null, closed: false, length: 0, frames: null, location: { replace() {}, assign() {}, set href(_) {} }, focus() {}, blur() {}, close() {} };
@@ -10683,31 +10682,23 @@ function legacyWindow() {
 function frameWindow(frame) {
   if (!frame.isConnected) return null;
   const id = nid(frame);
-  // A same-origin frame's window is that of its realm (`frameElement
-  // .contentWindow === window` there; its `postMessage` names the calling
-  // realm's window as `source`). One that shows nothing yet starts with an
-  // empty document now.
-  let own = N.frameWindow(id);
-  if (own === undefined && N.startFrame(id)) own = N.frameWindow(id);
-  if (own !== undefined) return own;
-  const slot = windowSlot(frame), started = frameInfoOf(id) !== null;
-  if (!slot.win) slot.win = started ? isolatedWindow(id) : legacyWindow();
-  else if (started && !slot.started) isolatedWindow(id, slot.win);
-  slot.started = started || slot.started;
-  return slot.win;
+  // One that shows nothing yet starts with an empty document now, if it is of
+  // this origin.
+  let context = N.frameContext(id);
+  if (context < 0 && N.startFrame(id)) context = N.frameContext(id);
+  const slot = windowSlot(frame);
+  if (context < 0) return slot.win ??= legacyWindow();
+  const win = slot.win;
+  slot.win = null;
+  return windowOf(context, win ?? undefined);
 }
-// The window of a frame of another origin, as far as script asked for it.
-const windowSlot = frame => memo(frame, 'frameWin', () => ({ win: null, started: false }));
+// What script got for the window of a frame that had not started.
+const windowSlot = frame => memo(frame, 'frameWin', () => ({ win: null }));
 // The frame's realm in this runtime starts: its window is this one.
 I.frameTaken = id => {
   const slot = windowSlot(wrap(id)), win = slot.win;
   slot.win = null;
   return win;
-};
-// The frame went to another origin and took `win` along.
-I.frameLeft = (id, win) => {
-  I.assign(windowSlot(wrap(id)), { win, started: true });
-  isolatedWindow(id, win);
 };
 // This is the first document of its frame after the empty one, whose global
 // object was `last`: in browsers they have one window, so what script put
@@ -10721,164 +10712,20 @@ I.keepWindow = last => {
     Object.defineProperty(G, k, Reflect.getOwnPropertyDescriptor(last, k));
   }
 };
-function parentWindow() {
-  if (!N.frameIsFrame()) return G;
-  // A parent realm of this runtime: its window itself (`parent ===
-  // frameElement.ownerDocument.defaultView`; its `postMessage` names this
-  // window as `source`).
-  const own = N.frameParent();
-  if (own !== undefined) return own;
-  return memo(G, 'parentWin', () => outerWindow('_parent', N.frameParentOrigin()));
+function linkedWindow(which) {
+  const id = N.contextLink(N.context(), which);
+  return id < 0 ? undefined : windowOf(id);
 }
-// `window.top`: the parent, or the window that is the parent's `top`.
-function topWindow() {
-  if (!N.frameIsFrame()) return G;
-  const own = N.frameParent();
-  if (own !== undefined) return own.top;
-  if (N.frameDepth() < 2) return parentWindow();
-  return memo(G, 'topWin', () => outerWindow('_top', N.frameTopOrigin()));
-}
-// The stand-in for the parent's or the top window on another engine.
-function outerWindow(which, origin) {
-    const top = which === '_top';
-    // Unreachable parent: cross-origin (Chrome's WindowProxy subset; other
-    // members throw) or same-origin on another engine (lenient stand-in).
-    const cross = origin === 'null' || origin !== N.origin();
-    const go = v => {
-      v = String(v);
-      if (cross && isScriptUrl(v)) throw blocked();
-      const url = N.resolve(v) ?? v;
-      if (N.openTarget(url, which) === 2) throw domErr('SecurityError', `Failed to set a named property 'href' on 'Location': The current window does not have permission to navigate the target frame to '${url}'.`);
-    };
-    const loc = cross ? crossLocation(go, blocked) : { get href() { return ''; }, set href(v) { go(v); }, assign: go, replace: go, reload() {} };
-    const send = (data, target, transfer) => { const wire = msgWire(data, target, transfer); if (top) N.postToFrame(0, wire, msgTarget(target)); else N.postToParent(wire, msgTarget(target)); };
-    let p;
-    p = new Proxy({}, {
-      get(t, k) {
-        if (k === 'postMessage') return send;
-        if (k === 'window' || k === 'self') return p;
-        if (k === 'frames') return parentFramesObject();
-        if (k === 'top') return topWindow();
-        // (Windows between the parent and the top are out of sight.)
-        if (k === 'parent') return top || N.frameDepth() < 2 ? p : topWindow();
-        if (k === 'closed') return false;
-        if (k === 'length') return 0;
-        if (k === 'frameElement') return null;
-        if (k === 'location') return loc;
-        if (k === 'document' || k === 'eval') throw blocked();
-        if (k === 'focus' || k === 'blur' || k === 'close') return () => {};
-        if (k === 'opener') return null;
-        if (cross && typeof k === 'string' && k !== 'then') throw blocked();
-        return undefined;
-      },
-      set(t, k, v) {
-        if (k === 'location') { go(v); return true; }
-        if (cross) throw blocked();
-        return true;
-      },
-      has(t, k) {
-        if (['postMessage', 'window', 'self', 'location', 'close', 'closed', 'focus', 'blur', 'frames', 'length', 'top', 'opener', 'parent', 'then'].includes(k)) return true;
-        if (cross) throw blocked();
-        return false;
-      },
-    });
-    return p;
-}
-// `window.parent.frames` from a frame realm: the parent's frame collection.
-// `parent.frames[window.name]` is this frame's own window, as in Chrome;
-// other names/indices are siblings in realms this one cannot see, stood in
-// for by postMessage-only windows relayed through the parent.
-// Windows opened with `window.open` (handles routed by the shell) and this
-// tab's opener: postMessage/close/closed/location subsets of WindowProxy.
-const popupWindows = new Map();
-function popupWindow(h, url) {
-  let w = popupWindows.get(h);
-  if (w) return w;
-  let closed = false;
-  const loc = {};
-  const go = v => { if (!closed) N.popupNavigate(h, String(v)); };
-  Object.defineProperty(loc, 'href', { get() { return url || ''; }, set: go, enumerable: true });
-  loc.assign = go; loc.replace = go; loc.reload = () => {};
-  loc.toString = () => url || '';
-  w = {
-    postMessage(data, ...[target, transfer]) { if (!arguments.length) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present."); if (!closed) N.windowPost(h, msgWire(data, target, transfer), msgTarget(target)); },
-    close() { if (!closed) N.windowClose(h); },
-    focus() {}, blur() {},
-    get closed() { return closed; },
-    get location() { return loc; },
-    set location(v) { go(v); },
-    get opener() { return G; },
-    get length() { return 0; },
-    name: '',
-  };
-  w.window = w; w.self = w; w.frames = w; w.top = w; w.parent = w;
-  w[KEY] = { markClosed() { closed = true; } };
-  popupWindows.set(h, w);
-  return w;
-}
-I.popupWindow = popupWindow;
-I.topWindow = topWindow;
-// The window of a browsing context of this tab `openTarget` found by `name`.
+// `window.parent` and `window.top` in a frame. (A parent realm of this
+// runtime is known without asking the page.)
+function parentWindow() { return N.frameParent() ?? linkedWindow(0) ?? G; }
+I.topWindow = () => linkedWindow(1) ?? N.frameParent()?.top ?? G;
+// The window of a frame `openTarget` found by `name` that has no browsing
+// context yet.
 I.namedWindow = name => {
-  if (/^_parent$/i.test(name)) return parentWindow();
-  if (/^_top$/i.test(name)) return topWindow();
-  // (The parser's newest frames may have no list entry yet.)
   for (const tag of ['iframe', 'frame']) for (const f of N.byTag(0, tag)) if (N.getAttr(f, 'name') === name) return frameWindowById(f);
-  for (const f of N.frameList()) if (f.name === name) return frameWindowById(f.element);
-  return siblingWindow(name);
+  return null;
 };
-I.wcPopupClosed = h => { const w = popupWindows.get(h); if (w) w[KEY].markClosed(); };
-let openerProxy = null;
-I.openerWindow = () => openerProxy || (openerProxy = (() => {
-  const w = {
-    postMessage(data, ...[target, transfer]) { if (!arguments.length) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present."); N.windowPost(-1, msgWire(data, target, transfer), msgTarget(target)); },
-    close() {}, focus() {}, blur() {},
-    get closed() { return N.openerOrigin() == null; },
-    get length() { return 0; },
-  };
-  w.window = w; w.self = w; w.frames = w; w.top = w; w.parent = w;
-  return w;
-})());
-const siblingWindows = new Map();
-function siblingWindow(key) {
-  let w = siblingWindows.get(key);
-  if (!w) {
-    const send = (data, target, transfer) => { N.postToSibling(key, msgWire(data, target, transfer), msgTarget(target)); };
-    w = { postMessage: send, closed: false, opener: null, length: 0 };
-    w.window = w; w.self = w; w.frames = w; w.parent = parentWindow(); w.top = w.parent;
-    siblingWindows.set(key, w);
-  }
-  return w;
-}
-I.siblingWindow = siblingWindow;
-// A browsing context of this tab that sent a message from further away.
-const contextWindows = new Map();
-I.contextWindow = id => {
-  let w = contextWindows.get(id);
-  if (!w) {
-    w = { postMessage(data, ...[target, transfer]) { N.postToFrame(id, msgWire(data, target, transfer), msgTarget(target)); }, closed: false, opener: null, length: 0 };
-    w.window = w; w.self = w; w.frames = w; w.parent = G.top; w.top = G.top;
-    contextWindows.set(id, w);
-  }
-  return w;
-};
-function parentFramesObject() {
-  const own = N.frameName();
-  const sibling = siblingWindow;
-  return new Proxy({}, {
-    get(t, k) {
-      if (k === 'length') return own ? 1 : 0;
-      if (typeof k !== 'string') return undefined;
-      if (own && k === own) return G;
-      // Names reCAPTCHA-style code addresses; plain object members stay absent.
-      if (k === '' || k in Object.prototype || k === 'then') return undefined;
-      return sibling(k);
-    },
-    has(t, k) { return k === 'length' || (own !== '' && k === own); },
-    ownKeys() { return own ? [own, 'length'] : ['length']; },
-    getOwnPropertyDescriptor() { return { configurable: true, enumerable: true }; },
-  });
-}
 function framesObject() {
   return new Proxy({}, {
     get(t, k) {
@@ -10910,7 +10757,7 @@ function framesObject() {
 I.WC = {
   W, attachShadow, assignTo, shadowRootOf, assignedSlotOf, assignedNodes, retargeter, trimRelated, sheetOf, styleSheets, adopted, setAdopted, timeline, animate, animationsOf, frameWindow,
 };
-I.assign(I, { ShadowRoot, frameWindowById, parentWindow, framesObject, parentFramesObject, registerProperty });
+I.assign(I, { ShadowRoot, frameWindowById, parentWindow, framesObject, registerProperty });
 for (const [C, tag] of [[ShadowRoot, 'ShadowRoot'], [CustomElementRegistry, 'CustomElementRegistry'], [CSSStyleSheet, 'CSSStyleSheet'], [Animation, 'Animation'], [CSSAnimation, 'CSSAnimation'], [CSSTransition, 'CSSTransition'], [AnimationTimeline, 'AnimationTimeline'], [AnimationEffect, 'AnimationEffect'], [KeyframeEffect, 'KeyframeEffect'], [DocumentTimeline, 'DocumentTimeline'], [ScrollTimeline, 'ScrollTimeline'], [ViewTimeline, 'ViewTimeline'], [CSSRuleList, 'CSSRuleList'], [MediaList, 'MediaList'], [CSSRule, 'CSSRule'], [CSSStyleRule, 'CSSStyleRule'], [CSSGroupingRule, 'CSSGroupingRule'], [CSSConditionRule, 'CSSConditionRule'], [CSSMediaRule, 'CSSMediaRule'], [CSSSupportsRule, 'CSSSupportsRule'], [CSSContainerRule, 'CSSContainerRule'], [CSSScopeRule, 'CSSScopeRule'], [CSSPropertyRule, 'CSSPropertyRule'], [CSSLayerBlockRule, 'CSSLayerBlockRule'], [CSSLayerStatementRule, 'CSSLayerStatementRule'], [CSSImportRule, 'CSSImportRule'], [CSSFontFaceRule, 'CSSFontFaceRule'], [CSSKeyframesRule, 'CSSKeyframesRule'], [CSSKeyframeRule, 'CSSKeyframeRule'], [CSSPageRule, 'CSSPageRule'], [CSSNamespaceRule, 'CSSNamespaceRule'],
   ...[CSSNestedDeclarations, CSSStartingStyleRule, CSSCounterStyleRule, CSSFontPaletteValuesRule, CSSViewTransitionRule, CSSPositionTryRule].map(C => [C, C.name])]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 ({ customElements, CustomElementRegistry, ShadowRoot, StyleSheet, CSSStyleSheet, StyleSheetList, CSSRuleList, CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSPropertyRule, CSSScopeRule, AnimationPlaybackEvent, CSSMediaRule,

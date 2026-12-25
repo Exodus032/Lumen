@@ -13,6 +13,7 @@
 //! - `history`  — global history (`%APPDATA%\Lumen\history.tsv`), autocomplete,
 //!   the `:visited` set.
 //! - `internal` — `about:settings`/`about:bookmarks`, bookmark store, import status.
+//! - `isolate`  — decoders of untrusted data in processes without rights.
 //! - `discard`  — live-engine cap / hidden-timeout policy.
 //! - `caret`    — text-control caret blinking and its pixel overlay.
 //! - `popup`    — `<select>` drop-down list state and geometry.
@@ -47,7 +48,7 @@ mod automation;
 mod bubble;
 mod caret;
 mod chrome;
-mod clipboard;
+pub mod clipboard;
 mod context_menu;
 mod credits;
 mod dialog;
@@ -59,6 +60,7 @@ mod find;
 mod frame;
 pub mod history;
 pub mod internal;
+pub mod isolate;
 mod keys;
 mod listing;
 mod menus;
@@ -70,9 +72,10 @@ mod popup;
 mod print;
 mod session;
 pub mod settings;
+mod share;
 #[allow(unsafe_code)]
 mod sys;
-mod tabs;
+pub mod tabs;
 pub mod theme;
 mod zoom;
 

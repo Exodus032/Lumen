@@ -113,6 +113,10 @@ pub enum Command {
     /// <names>`): Allow / "Allow while visiting the site", "Allow this
     /// time", Block / "Never allow", or ✕.
     Permission(lumen_common::permissions::Answer),
+    /// `share choose <title>|audio|ok|cancel|stop|switch`: the user's part in
+    /// the picker of `getDisplayMedia()` (announced as `lumen-share: ask
+    /// <origin>`) and in the bar shown while sharing.
+    Share(String),
     /// `notification click [button]|close`: the user clicks (`Some`) or closes
     /// the newest page notification (announced as `lumen-notification: …`).
     Notification(Option<String>),
@@ -282,6 +286,13 @@ pub fn parse(line: &str) -> Result<Command, String> {
                 }
             }))
         }
+        "share" => match rest.trim() {
+            what @ ("audio" | "ok" | "cancel" | "stop" | "switch") => {
+                Ok(Command::Share(what.to_owned()))
+            }
+            what if what.starts_with("choose ") => Ok(Command::Share(what.to_owned())),
+            _ => Err("share needs choose <title>|audio|ok|cancel|stop|switch".to_owned()),
+        },
         "notification" => match rest.trim() {
             "close" => Ok(Command::Notification(None)),
             other => match other.strip_prefix("click") {

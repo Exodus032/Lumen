@@ -100,6 +100,8 @@ mod focus;
 mod forms;
 mod frames;
 mod framing;
+mod group;
+mod host;
 mod images;
 mod ime;
 mod input;
@@ -126,6 +128,7 @@ mod targets;
 mod timelines;
 mod view_source;
 mod vitals;
+mod windows;
 
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -142,7 +145,8 @@ use lumen_common::msg::{EngineCommand, EventSink, TabId, TabSpawner};
 /// address space, only the pages actually touched are committed (RAM).
 pub(crate) const TAB_STACK_SIZE: usize = 64 * 1024 * 1024;
 
-/// Spawns one engine thread per live tab, all sharing `services`.
+/// Spawns an engine thread per live tab, all sharing `services`. (Windows that
+/// pages open come from their engines, `windows.rs`.)
 #[derive(Clone, Debug)]
 pub struct PageSpawner {
     services: EngineServices,
@@ -160,17 +164,19 @@ impl TabSpawner for PageSpawner {
     /// [`lumen_common::msg::EngineEvent::Exited`] to `Shutdown`, or silently
     /// when the returned sender is dropped.
     fn spawn(&self, tab: TabId, sink: Arc<dyn EventSink>) -> Sender<EngineCommand> {
-        let (tx, port) = engine::command_channel(&format!("tab-{}", tab.0));
+        let name = format!("tab-{}", tab.0);
+        let thread = host::HostLink::fresh();
+        let (tx, port) = engine::command_channel(&name, thread.link().clone());
         // (The browser lets the page say goodbye as it quits.)
         let hold = Hold::new();
         let services = self.services.clone();
-        std::thread::Builder::new()
-            .name(format!("tab-{}", tab.0))
-            .stack_size(TAB_STACK_SIZE)
-            // The engine holds `Rc`s and the script context: built and
-            // dropped on its own thread.
-            .spawn(move || engine::Engine::new(services, tab, sink, port).run(hold))
-            .expect("failed to spawn tab thread");
+        thread.take(&name, move |host| {
+            let own = std::rc::Rc::clone(host);
+            let engine = engine::Engine::new(services, tab, sink, port, own, |out, wake, host| {
+                group::Place::of_tab(out.clone(), wake.clone(), host.link().clone())
+            });
+            (engine, hold)
+        });
         tx
     }
 }

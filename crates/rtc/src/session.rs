@@ -1306,9 +1306,11 @@ impl Peer for Session {
         }
     }
 
-    fn set_encoding(&mut self, transceiver: u32, encoding: Encoding) {
-        if let Some(t) = self.transceiver(transceiver) {
-            t.encoding = encoding;
+    fn set_encodings(&mut self, transceiver: u32, encodings: Vec<Encoding>) {
+        if let Some(t) = self.transceiver(transceiver)
+            && t.encodings.len() == encodings.len()
+        {
+            t.encodings = encodings;
             self.configure_media();
         }
     }

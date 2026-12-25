@@ -582,6 +582,21 @@ pub(crate) struct RealmRegistry {
     /// The realm that last collected the runtime's heap, and when that
     /// collection ended.
     pub collected: Cell<Option<(u32, Instant)>>,
+    /// The windows script here can have, by browsing context.
+    windows: RefCell<HashMap<u32, Window>>,
+}
+
+/// The window of a browsing context, one object whatever it shows.
+#[derive(Clone)]
+pub(crate) struct Window {
+    pub object: Persistent<Object<'static>>,
+    /// The document whose realm made it: its global object, or what stands for
+    /// a window of another origin (`foreign`).
+    pub doc: u32,
+    pub foreign: bool,
+    /// It still shows the empty document it began with: its next document, if
+    /// of this origin, keeps the properties and listeners.
+    pub initial: bool,
 }
 
 impl RealmRegistry {
@@ -594,7 +609,65 @@ impl RealmRegistry {
             depth: Cell::new(0),
             entries: RefCell::new(Vec::new()),
             collected: Cell::new(None),
+            windows: RefCell::default(),
         }
+    }
+
+    /// The window of the browsing context `id`.
+    pub(crate) fn window(&self, id: u32) -> Option<Window> {
+        self.windows.borrow().get(&id).cloned()
+    }
+
+    pub(crate) fn set_window(&self, id: u32, window: Window) {
+        let last = self.windows.borrow_mut().insert(id, window);
+        drop(last);
+    }
+
+    pub(crate) fn take_window(&self, id: u32) -> Option<Window> {
+        self.windows.borrow_mut().remove(&id)
+    }
+
+    /// Whether the window of `id` is that of its empty document.
+    pub(crate) fn set_initial(&self, id: u32, initial: bool) {
+        if let Some(window) = self.windows.borrow_mut().get_mut(&id) {
+            window.initial = initial;
+        }
+    }
+
+    /// Let go of the windows `gone` names.
+    pub(crate) fn forget_windows(&self, gone: impl Fn(u32, &Window) -> bool) {
+        let gone: Vec<Window> = {
+            let mut windows = self.windows.borrow_mut();
+            let ids: Vec<u32> = windows
+                .iter()
+                .filter(|(id, w)| gone(**id, w))
+                .map(|(id, _)| *id)
+                .collect();
+            ids.iter().filter_map(|id| windows.remove(id)).collect()
+        };
+        // (Dropping one can run code that asks for these.)
+        drop(gone);
+    }
+
+    /// The windows of other origins that the realm of `doc` made.
+    pub(crate) fn windows_made_by(&self, doc: u32) -> Vec<u32> {
+        let windows = self.windows.borrow();
+        let made = windows.iter().filter(|(_, w)| w.foreign && w.doc == doc);
+        made.map(|(id, _)| *id).collect()
+    }
+
+    /// A realm whose document is there.
+    pub(crate) fn live(&self) -> Option<Rc<crate::context::Linker>> {
+        let linkers = self.linkers.borrow();
+        let mut live = linkers.values().filter_map(std::rc::Weak::upgrade);
+        live.find(|l| !l.shared.gone.get())
+    }
+
+    /// The realm of the browsing context `id`'s document.
+    pub(crate) fn shared_of_context(&self, id: u32) -> Option<Rc<Shared>> {
+        let contexts = self.contexts.borrow();
+        let mut live = contexts.values().filter_map(std::rc::Weak::upgrade);
+        live.find(|s| s.context == id && !s.gone.get())
     }
 
     /// Script of this runtime is running (see [`RealmRegistry::depth`]).
@@ -832,14 +905,11 @@ pub(crate) struct Shared {
     pub sticky_activation: Cell<bool>,
     /// Script animates along scroll timelines (`I.timelinesMoved`).
     pub timelines: Cell<bool>,
-    /// Same-origin child realms' window objects by `<iframe>` element
-    /// (same QuickJS runtime: the parent can use them directly).
-    pub frames: RefCell<HashMap<NodeId, Persistent<Object<'static>>>>,
+    /// The browsing contexts of the frames whose realms are children of this
+    /// one, by `<iframe>` element.
+    pub frames: RefCell<HashMap<NodeId, u32>>,
     /// Same-runtime child realms' document ids → their `<iframe>` element.
     pub frame_docs: RefCell<HashMap<u32, NodeId>>,
-    /// The child realms that still show the empty document their frame began
-    /// with: the next document of this origin keeps their window.
-    pub initial_frames: RefCell<HashSet<NodeId>>,
     /// The document is no longer shown.
     pub gone: Cell<bool>,
     /// It was told so (see `leave.rs`).
@@ -853,14 +923,12 @@ pub(crate) struct Shared {
     pub wasm: RefCell<Option<std::rc::Weak<RefCell<crate::wasm::WasmRt>>>>,
     /// The parent realm's document id (same-runtime frames).
     pub parent_doc: Cell<Option<u32>>,
-    /// This realm's parent window (a frame's `window.parent`).
-    pub parent_window: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The browsing context of that parent.
+    pub parent_context: Cell<Option<u32>>,
     /// A same-runtime frame's `<iframe>` in the parent document and the
     /// parent realm's internals (`window.frameElement` is the parent realm's
     /// wrapper of it; the frame's `load` is dispatched there).
     pub frame_element: RefCell<Option<(NodeId, Persistent<Object<'static>>)>>,
-    /// Origin of the parent window in a frame realm.
-    pub parent_origin: RefCell<Option<String>>,
     /// This realm is an iframe's (`window.frameElement` is non-null).
     pub is_frame: Cell<bool>,
     /// The document may not run scripts (a sandboxed frame without
@@ -869,10 +937,10 @@ pub(crate) struct Shared {
     /// Browsing-context name (`window.name`): the `<iframe name>` it started
     /// with, then whatever script assigned.
     pub window_name: RefCell<String>,
-    /// Origin of the window that opened this tab (`window.opener`), if any.
-    pub opener: RefCell<Option<String>>,
-    /// This realm's document id (unique among a tab's same-runtime realms).
+    /// This realm's document id (unique in the runtime).
     pub doc_id: u32,
+    /// Its browsing context ([`ScriptHost::context`]).
+    pub context: u32,
     /// All same-runtime document realms (parent/child frame links).
     pub realms: Rc<RealmRegistry>,
     /// Cross-realm port/broadcast routing.
@@ -895,6 +963,13 @@ pub(crate) struct Shared {
     peeked: RefCell<Option<PageEvent>>,
     /// This document's own opaque origin, once something asked for it.
     opaque_origin: RefCell<Option<Origin>>,
+}
+
+/// Numbers for the documents of hosts that have no browsing contexts, apart
+/// from those of the ones that have.
+fn next_context() -> u32 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1 << 30);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Resource timing rows kept while the page is asked to make room.
@@ -986,6 +1061,11 @@ impl Shared {
         let activated_at = host.borrow().activated_at();
         let realms = Rc::new(RealmRegistry::new());
         let doc_id = realms.register(&host);
+        let context = match host.borrow().context() {
+            // (A host without browsing contexts: one for each document.)
+            0 => next_context(),
+            id => id,
+        };
         let (events_tx, events) = channel();
         let time_origin = host
             .borrow()
@@ -1085,21 +1165,19 @@ impl Shared {
             timelines: Cell::new(false),
             frames: RefCell::new(HashMap::new()),
             frame_docs: RefCell::new(HashMap::new()),
-            initial_frames: RefCell::default(),
             gone: Cell::new(false),
             left: Cell::new(false),
             dismissal: Cell::new(None),
             guarded: Cell::new(false),
             wasm: RefCell::default(),
             parent_doc: Cell::new(None),
-            parent_window: RefCell::new(None),
+            parent_context: Cell::new(None),
             frame_element: RefCell::new(None),
-            parent_origin: RefCell::new(None),
             is_frame: Cell::new(false),
             no_scripts: Cell::new(false),
             window_name: RefCell::default(),
-            opener: RefCell::default(),
             doc_id,
+            context,
             realms,
         }
     }
@@ -1265,11 +1343,15 @@ impl Shared {
     /// would keep the realm (and, at the end, the runtime) forever.
     pub fn release_values(&self, ctx: &rquickjs::Ctx<'_>) {
         // (Dropping one can run code that asks for these.)
-        let frames = std::mem::take(&mut *self.frames.borrow_mut());
-        let window = self.parent_window.borrow_mut().take();
         let element = self.frame_element.borrow_mut().take();
         let rejections = std::mem::take(&mut *self.rejections.borrow_mut());
-        drop((frames, window, element, rejections));
+        drop((element, rejections));
+        // (The windows of its frames, which go with it.)
+        let frames = std::mem::take(&mut *self.frames.borrow_mut());
+        if !frames.is_empty() {
+            self.realms
+                .forget_windows(|id, _| frames.values().any(|&f| f == id));
+        }
         self.gate.release_values();
         let wasm = self.wasm.borrow().as_ref().and_then(std::rc::Weak::upgrade);
         if let Some(wasm) = wasm {

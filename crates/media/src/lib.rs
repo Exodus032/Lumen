@@ -21,6 +21,7 @@
 //! - [`convert`]: NV12 → RGBA (BT.601/709, crop, 2:1 downscale)
 //! - [`surface`]: the shared, double-buffered video surface
 //! - `capture`: cameras and microphones, real and fake
+//! - `call`: H.264 and VP9 of calls
 //! - `live`: playback of live tracks (`srcObject`)
 //! - `recorder`: `MediaRecorder` (MP4, WebM/Matroska)
 //! - [`yuv`]: pixel formats of live tracks
@@ -28,6 +29,7 @@
 //! - `player`: decode/present, audio and fetch threads
 //! - [`webaudio`]: Web Audio render graph, AudioParam automation, offline
 //!   rendering, `decodeAudioData` and the process-wide audio thread
+//! - [`remote`]: the decoders in processes without rights
 //! - `pdf`: the built-in PDF viewer's renderer (Windows.Data.Pdf worker)
 //! - [`sys`]: Media Foundation / WASAPI / Windows.Data.Pdf wrappers
 //!   (Windows only)
@@ -36,6 +38,8 @@
 
 pub mod audio;
 pub mod av1;
+#[cfg(windows)]
+pub mod call;
 pub mod capture;
 pub mod convert;
 pub mod crypt;
@@ -54,6 +58,8 @@ mod pdf;
 pub mod player;
 #[cfg(windows)]
 pub mod recorder;
+#[cfg(windows)]
+pub mod remote;
 pub mod segment;
 pub mod source;
 pub mod source_track;
