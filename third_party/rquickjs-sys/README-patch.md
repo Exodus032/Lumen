@@ -5,7 +5,7 @@ Vendored from the crates.io package (upstream commit `65683b3`, rquickjs
 Changed: `quickjs/quickjs.c`, the messages of `quickjs/libregexp.c`, and
 `build.rs`, which reruns when `quickjs/` changes, compiles the added files and
 passes `-mno-red-zone` on Windows (see "Interpreter speed"). Added in
-`quickjs/`: `callsite.h`, `v8-date.h`, `v8-math.c/.h`, `llvm-atan2.c` and
+`quickjs/`: `quickjs-stress.h`, `callsite.h`, `v8-date.h`, `v8-math.c/.h`, `llvm-atan2.c` and
 `core-math/`; their licences are in the files.
 
 Do not add atoms to `quickjs-atom.h` or change opcodes: the bytecode in
@@ -239,6 +239,30 @@ exception. Without a hook nothing changes. The context is the realm of the
 eval that was called. Lumen sets it when a realm first uses Trusted Types
 (`crates/script/src/trusted.rs`). Pinned by
 `crates/script/tests/trusted_types.rs`.
+
+## Running out of memory
+
+A page that reaches its memory limit gets a failed allocation somewhere.
+Everything that runs script cleans up after one; the compiler and the setup of
+a context cannot (half-written bytecode, dozens of unchecked calls). They run
+with `JSRuntime.no_fail`: allocations pass the limit, and `js_over_limit()` is
+asked at each token and function, where the error can be thrown. If the system
+itself has no memory then, the process ends, as it does when Rust code asks.
+Pinned by `crates/script/tests/engine_memory.rs`.
+
+## Stress builds
+
+`LUMEN_JS_STRESS=1 cargo test …` builds the engine with `quickjs-stress.h`, for
+tests only. Freed blocks are filled and kept, so that a use of one is noticed;
+reference counts are only touched in live blocks; blocks have a guard at their
+end; whatever is left when a runtime ends is an error. A finding prints the
+place and ends the process with status 99; `addr2line -f -e <exe>` reads the
+addresses. The header lists the environment variables, among them
+`LUMEN_JS_STRESS_GC=N`, a full collection at every Nth new object (1 for small
+programs, 100 and more for pages: tests with a time limit fail below that).
+`engine_memory.rs` then also makes every single allocation of its programs
+fail. `crates/script/tests/misuse.rs` and `crates/shell/tests/dead_realms.rs`
+are the tests most worth running this way.
 
 ## Interpreter speed
 

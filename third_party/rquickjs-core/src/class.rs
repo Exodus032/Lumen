@@ -228,9 +228,11 @@ impl<'js, C: JsClass<'js>> Class<'js, C> {
 
         let prototype = Self::prototype(&ctx)?;
 
-        let prototype = prototype.map(|x| x.as_js_value()).unwrap_or(qjs::JS_NULL);
+        // Lumen patch: `prototype` is held until the object is made; a class
+        // that gives a new one each time was the only holder of it.
+        let proto = (prototype.as_ref()).map_or(qjs::JS_NULL, |x| x.as_js_value());
         let val = unsafe {
-            ctx.handle_exception(qjs::JS_NewObjectProtoClass(ctx.as_ptr(), prototype, id))?
+            ctx.handle_exception(qjs::JS_NewObjectProtoClass(ctx.as_ptr(), proto, id))?
         };
 
         let ptr = Box::into_raw(Box::new(ClassCell::new(value)));

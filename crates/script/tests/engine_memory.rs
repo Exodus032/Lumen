@@ -1,0 +1,131 @@
+//! Small programs of all parts of the engine, each in a runtime of its own
+//! that must end with nothing left. In a stress build ("Stress builds" in
+//! `third_party/rquickjs-sys/README-patch.md`) every allocation of a program
+//! also fails once: the engine must clean up and go on.
+
+#![allow(unsafe_code)]
+
+use std::ffi::{CStr, CString};
+use std::ptr;
+
+use rquickjs::qjs;
+
+unsafe extern "C" {
+    /// The `n`th allocation from now on fails (0: none); returns how many
+    /// there were. Does nothing in an ordinary build.
+    fn JS_StressFailAt(rt: *mut qjs::JSRuntime, n: u64) -> u64;
+}
+
+/// Separated by `//---`; `//module` and `//bytecode` say how to run one.
+const PROGRAMS: &str = include_str!("data/engine_memory.js");
+
+const MODULES: &[(&CStr, &CStr)] = &[
+    (c"m1", c"import {b,default as d} from 'm2';export let a=1;export function f(){return a+b}export {b as c};export * as ns from 'm3';import * as self from 'm1';a=Object.keys(self).length;"),
+    (c"m2", c"import {a} from 'm1';export let b=2;export default class{};export * from 'm3';export async function q(){return a}"),
+    (c"m3", c"export const x=1,y=[1,2];await 0;export {f as g} from 'm1';"),
+    (c"m4", c"import 'm1';throw new Error('m4')"),
+    (c"m5", c"import {nope} from 'm3'"),
+    (c"m6", c"syntax error"),
+];
+
+unsafe extern "C" fn load(
+    ctx: *mut qjs::JSContext,
+    name: *const std::ffi::c_char,
+    _: *mut std::ffi::c_void,
+) -> *mut qjs::JSModuleDef {
+    unsafe {
+        let name = CStr::from_ptr(name);
+        let Some((name, source)) = MODULES.iter().find(|(n, _)| *n == name) else {
+            qjs::JS_ThrowReferenceError(ctx, c"no such module".as_ptr());
+            return ptr::null_mut();
+        };
+        let flags = qjs::JS_EVAL_TYPE_MODULE | qjs::JS_EVAL_FLAG_COMPILE_ONLY;
+        let v = eval(ctx, source, name, flags);
+        if qjs::JS_IsException(v) {
+            return ptr::null_mut();
+        }
+        let module = qjs::JS_VALUE_GET_PTR(v).cast();
+        qjs::JS_FreeValue(ctx, v);
+        module
+    }
+}
+
+unsafe fn eval(ctx: *mut qjs::JSContext, source: &CStr, name: &CStr, flags: u32) -> qjs::JSValue {
+    let len = source.to_bytes().len();
+    unsafe { qjs::JS_Eval(ctx, source.as_ptr(), len as _, name.as_ptr(), flags as i32) }
+}
+
+unsafe fn run(rt: *mut qjs::JSRuntime, ctx: *mut qjs::JSContext, source: &CStr) {
+    unsafe {
+        let text = source.to_bytes();
+        let v = if text.starts_with(b"//module") {
+            eval(ctx, source, c"main", qjs::JS_EVAL_TYPE_MODULE)
+        } else if text.starts_with(b"//bytecode") {
+            let mut v = eval(ctx, source, c"b.js", qjs::JS_EVAL_FLAG_COMPILE_ONLY);
+            if !qjs::JS_IsException(v) {
+                let mut len = 0;
+                let flags = qjs::JS_WRITE_OBJ_BYTECODE as i32;
+                let bytes = qjs::JS_WriteObject(ctx, &raw mut len, v, flags);
+                qjs::JS_FreeValue(ctx, v);
+                v = qjs::JS_EXCEPTION;
+                if !bytes.is_null() {
+                    v = qjs::JS_ReadObject(ctx, bytes, len, qjs::JS_READ_OBJ_BYTECODE as i32);
+                    qjs::js_free(ctx, bytes.cast());
+                }
+                if !qjs::JS_IsException(v) {
+                    v = qjs::JS_EvalFunction(ctx, v);
+                }
+            }
+            v
+        } else {
+            eval(ctx, source, c"https://example.com/a.js", 0)
+        };
+        qjs::JS_FreeValue(ctx, v);
+        qjs::JS_FreeValue(ctx, qjs::JS_GetException(ctx));
+        for _ in 0..100_000 {
+            let mut of = ptr::null_mut();
+            match qjs::JS_ExecutePendingJob(rt, &raw mut of) {
+                0 => return,
+                n if n < 0 => qjs::JS_FreeValue(of, qjs::JS_GetException(of)),
+                _ => {}
+            }
+        }
+        panic!("the jobs do not end: {source:?}");
+    }
+}
+
+/// Runs `source`; its `fail`th allocation fails. Returns how many there were.
+fn once(source: &CStr, fail: u64) -> u64 {
+    // SAFETY: the values and the context are freed before the runtime.
+    unsafe {
+        let rt = qjs::JS_NewRuntime();
+        qjs::JS_SetMaxStackSize(rt, 512 << 10);
+        qjs::JS_SetModuleLoaderFunc(rt, None, Some(load), ptr::null_mut());
+        let ctx = qjs::JS_NewContext(rt);
+        let before = JS_StressFailAt(rt, fail);
+        run(rt, ctx, source);
+        let count = JS_StressFailAt(rt, 0) - before;
+        qjs::JS_FreeContext(ctx);
+        // (Aborts if an object is left.)
+        qjs::JS_FreeRuntime(rt);
+        count
+    }
+}
+
+#[test]
+fn programs_leave_nothing_behind() {
+    let sources = PROGRAMS
+        .split("\n//---\n")
+        .map(|p| CString::new(p).unwrap());
+    let run_all = move || {
+        for source in sources {
+            // More than this is the same code again.
+            let count = once(&source, 0).min(4000);
+            for fail in 1..=count {
+                once(&source, fail);
+            }
+        }
+    };
+    let thread = std::thread::Builder::new().stack_size(64 << 20);
+    thread.spawn(run_all).unwrap().join().unwrap();
+}

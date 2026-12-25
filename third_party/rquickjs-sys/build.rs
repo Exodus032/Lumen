@@ -289,6 +289,9 @@ fn main() {
     for (name, value) in &defines {
         builder.define(name, *value);
     }
+    if env::var_os("LUMEN_JS_STRESS").is_some() {
+        builder.opt_level(1);
+    }
 
     for src in &source_files {
         builder.file(out_dir.join(src));

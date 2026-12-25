@@ -1987,7 +1987,7 @@ static void *js_arena_malloc(JSRuntime *rt, size_t size)
     if (st->fail_at && st->allocs == st->fail_at) {
         if (st->stacks) {
             void *tab[STRESS_DEPTH] = { NULL };
-            js_stress_capture(tab);
+            js_stress_capture(tab, STRESS_DEPTH);
             js_stress_stack("refused", tab, STRESS_DEPTH);
         }
         if (!rt->no_fail)
@@ -2009,7 +2009,7 @@ static void *js_arena_malloc(JSRuntime *rt, size_t size)
     if (st->stacks) {
         s->stacks = calloc(STRESS_DEPTH * 2, sizeof(*s->stacks));
         if (s->stacks)
-            js_stress_capture(s->stacks);
+            js_stress_capture(s->stacks, st->stacks);
     }
     list_add_tail(&s->link, &st->live);
     return s->b.user_data;
@@ -2043,7 +2043,7 @@ static void js_arena_free(JSRuntime *rt, void *ptr)
     s->magic = STRESS_FREED;
     memset(s->b.user_data, STRESS_FILL, s->size);
     if (s->stacks)
-        js_stress_capture(s->stacks + STRESS_DEPTH);
+        js_stress_capture(s->stacks + STRESS_DEPTH, rt->stress.stacks);
     list_del(&s->link);
     list_add_tail(&s->link, &st->kept);
     st->kept_size += s->size + sizeof(*s);
@@ -2112,7 +2112,9 @@ static void js_stress_init(JSRuntime *rt)
     init_list_head(&st->live);
     init_list_head(&st->kept);
     st->gc_every = js_stress_env("LUMEN_JS_STRESS_GC", 0);
-    st->stacks = js_stress_env("LUMEN_JS_STRESS_STACKS", 0) != 0;
+    st->stacks = js_stress_env("LUMEN_JS_STRESS_STACKS", 0);
+    if (st->stacks > STRESS_DEPTH)
+        st->stacks = STRESS_DEPTH;
     st->kept_max = (size_t)js_stress_env("LUMEN_JS_STRESS_KEEP", 32) << 20;
 #ifdef _WIN32
     {
@@ -2132,13 +2134,15 @@ uint64_t JS_StressFailAt(JSRuntime *rt, uint64_t n)
     return rt->stress.allocs;
 }
 
-/* A full collection at every nth new object (0: only when due). */
-void JS_StressGC(JSRuntime *rt, uint32_t n)
+#else
+/* only in a stress build */
+uint64_t JS_StressFailAt(JSRuntime *rt, uint64_t n)
 {
-    rt->stress.gc_every = n;
+    (void)rt;
+    (void)n;
+    return 0;
 }
 
-#else
 
 static void *js_arena_malloc(JSRuntime *rt, size_t size)
 {

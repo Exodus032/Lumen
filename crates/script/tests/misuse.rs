@@ -70,7 +70,13 @@ fn members_survive_misuse() {
             }
             settle(&mut f);
             f.ctx.collect_garbage();
-            f.run("window.name2 = calls > 20000");
+            let calls: usize = f.eval("calls").parse().unwrap();
+            println!(
+                "{calls} calls, errors {:?}",
+                f.errors().iter().take(5).collect::<Vec<_>>()
+            );
+            assert!(f.errors().is_empty(), "{:?}", f.errors());
+            assert!(calls > 20_000, "{calls}");
         })
         .unwrap()
         .join()

@@ -9,8 +9,8 @@
  * reported. A full collection runs at every Nth new object, and any single
  * allocation can be made to fail (JS_StressFailAt()).
  *
- * Environment: LUMEN_JS_STRESS_GC=N (0: only when due), LUMEN_JS_STRESS_STACKS=1
- * (remember where each block was allocated and freed; slow),
+ * Environment: LUMEN_JS_STRESS_GC=N (0: only when due), LUMEN_JS_STRESS_STACKS=N
+ * (remember where each block was allocated and freed, N calls deep; slow),
  * LUMEN_JS_STRESS_KEEP=MiB of freed blocks to keep (default 32).
  * Every finding ends the process with status 99.
  */
@@ -36,7 +36,7 @@ typedef struct JSStressState {
     size_t kept_size, kept_max;
     uint64_t allocs, fail_at;
     uint32_t gc_every, gc_count;
-    bool stacks;
+    int stacks;
     bool refused; /* the failure came where none can be dealt with */
 } JSStressState;
 
@@ -60,10 +60,10 @@ static void js_stress_stack(const char *title, void **tab, int n)
     fprintf(stderr, "\n");
 }
 
-static int js_stress_capture(void **tab)
+static int js_stress_capture(void **tab, int n)
 {
 #ifdef _WIN32
-    return CaptureStackBackTrace(2, STRESS_DEPTH, tab, NULL);
+    return CaptureStackBackTrace(2, n, tab, NULL);
 #else
     return 0;
 #endif
@@ -88,7 +88,7 @@ static __attribute__((noinline, noreturn, cold)) void js_stress_fail(const char 
 {
     void *tab[STRESS_DEPTH] = { NULL };
     fprintf(stderr, "JS STRESS: %s\n", what);
-    js_stress_capture(tab);
+    js_stress_capture(tab, STRESS_DEPTH);
     js_stress_stack("found", tab, STRESS_DEPTH);
     if (s)
         js_stress_describe(s);
