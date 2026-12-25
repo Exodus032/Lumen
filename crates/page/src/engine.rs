@@ -2037,8 +2037,7 @@ impl Engine {
         self.paint_drag_image(&mut list);
         // (A glance is no paint: nobody sees the tab.)
         let first_paint = !self.painted && self.visible;
-        let first_contentful =
-            !self.painted_contentful && self.visible && has_paint_content(&list);
+        let first_contentful = !self.painted_contentful && self.visible && has_paint_content(&list);
         if first_paint || first_contentful {
             self.painted = true;
             self.painted_contentful |= first_contentful;

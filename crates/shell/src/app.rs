@@ -70,10 +70,10 @@ mod app_menus;
 mod app_permissions;
 #[path = "app_picker.rs"]
 mod app_picker;
-#[path = "app_share.rs"]
-mod app_share;
 #[path = "app_settings.rs"]
 mod app_settings;
+#[path = "app_share.rs"]
+mod app_share;
 #[path = "app_windows.rs"]
 mod app_windows;
 
@@ -4088,7 +4088,10 @@ impl App {
         let dialog_layout = self.dialog_layout();
         let bookmarked = self.star_state();
         let share_lines = self.share_lines();
-        let share_lines = share_lines.into_iter().map(|l| (l.text, l.switch)).collect();
+        let share_lines = share_lines
+            .into_iter()
+            .map(|l| (l.text, l.switch))
+            .collect();
         let popup = self.popup_geometry().and_then(|g| {
             let list = chrome::build_select_popup(self.tabs.popup()?, &g, &*self.text, &self.theme);
             Some((list, g.rect))

@@ -2878,7 +2878,12 @@ fn truncate(s: &str, max: usize) -> String {
 
 /// `s` shaped in `font`, cut at a cluster boundary and ended with "…" when
 /// it is wider than `max_w`.
-pub(crate) fn ellipsize(text: &dyn TextSystem, s: &str, font: &FontDescriptor, max_w: f32) -> ShapedText {
+pub(crate) fn ellipsize(
+    text: &dyn TextSystem,
+    s: &str,
+    font: &FontDescriptor,
+    max_w: f32,
+) -> ShapedText {
     let shaped = text.shape(s, font);
     if shaped.width <= max_w {
         return shaped;

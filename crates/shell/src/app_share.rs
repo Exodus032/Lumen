@@ -205,12 +205,7 @@ impl App {
         }
         let mut shares = self.shares.borrow_mut();
         shares.next += 1;
-        let picker = Picker::new(
-            shares.next,
-            tab,
-            request,
-            display::system_audio_offered(),
-        );
+        let picker = Picker::new(shares.next, tab, request, display::system_audio_offered());
         drop(shares);
         if picker.lists_targets() {
             let (id, alive) = (picker.id, Arc::downgrade(&picker.alive));
@@ -295,10 +290,7 @@ impl App {
             .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255])
             .collect();
         let image = ImageRef::from(DecodedImage::raster(w, h, rgba));
-        send(
-            &self.proxy,
-            ShareEvent::Preview(0, Source::Tab(tab), image),
-        );
+        send(&self.proxy, ShareEvent::Preview(0, Source::Tab(tab), image));
     }
 
     /// What the worker threads found; `picker` 0: any that shows it.
@@ -437,7 +429,11 @@ impl App {
             MouseScrollDelta::PixelDelta(d) => (-d.y / 100.0) as f32,
         };
         let layout = self.sharing.pickers[at].layout(self.page_rect());
-        let rows = if rows > 0.0 { rows.ceil() } else { rows.floor() };
+        let rows = if rows > 0.0 {
+            rows.ceil()
+        } else {
+            rows.floor()
+        };
         if self.sharing.pickers[at].scroll(rows as isize, &layout) {
             self.request_page_redraw();
         }
@@ -658,7 +654,11 @@ pub(super) fn share_ended(shares: &Rc<RefCell<Shares>>, id: u64) {
     shares.version += 1;
     let share = shares.list.remove(at);
     if automation_enabled() {
-        eprintln!("lumen-share: off {} {}", share.surface.as_str(), share.title);
+        eprintln!(
+            "lumen-share: off {} {}",
+            share.surface.as_str(),
+            share.title
+        );
     }
 }
 
@@ -896,7 +896,7 @@ mod tests {
         let mut p = TabPicture {
             view: Arc::clone(&view),
             rasterizer: Arc::new(Seen(Arc::clone(&drawn))),
-            text: Arc::new(lumen_common::fakes::FixedWidthText::default()),
+            text: Arc::new(lumen_common::fakes::FixedWidthText),
             drawn: None,
             pixels: Vec::new(),
             planes: Vec::new(),

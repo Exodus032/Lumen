@@ -339,7 +339,11 @@ impl Picker {
         if self.panes().len() > 1 {
             let mut at = inner;
             for &pane in self.panes() {
-                let width = if pane == Surface::Monitor { 120.0 } else { 88.0 };
+                let width = if pane == Surface::Monitor {
+                    120.0
+                } else {
+                    88.0
+                };
                 panes.push((pane, Rect::new(at, y + 88.0, width, BUTTON_H)));
                 at += width;
             }
@@ -656,7 +660,10 @@ mod tests {
         let mut p = Picker::new(1, TabId(1), request, true);
         let tabs = [2, 3].map(|i| (Source::Tab(TabId(i)), format!("Tab {i}")));
         p.offer(true, tabs.to_vec());
-        p.offer(false, vec![target(Surface::Window, 7), target(Surface::Monitor, 1)]);
+        p.offer(
+            false,
+            vec![target(Surface::Window, 7), target(Surface::Monitor, 1)],
+        );
         p
     }
 
@@ -712,7 +719,10 @@ mod tests {
         p.click(Hit::Pane(Surface::Monitor), now);
         let layout = p.layout(PAGE);
         assert!(layout.audio.is_some());
-        assert_eq!(p.click(Hit::Entry(layout.cells[0].0), now), Outcome::Changed);
+        assert_eq!(
+            p.click(Hit::Entry(layout.cells[0].0), now),
+            Outcome::Changed
+        );
         p.click(Hit::Audio, now);
         assert!(p.choice().unwrap().2, "with sound");
         p.click(Hit::Pane(Surface::Window), now);
@@ -767,7 +777,10 @@ mod tests {
                 assert!(inside, "{r:?} in {:?}", l.card);
                 assert_eq!((r.x % 4.0, r.y % 4.0), (0.0, 0.0), "{r:?}");
             }
-            assert_eq!(l.hit(Point::new(l.share.x + 1.0, l.share.y + 1.0)), Some(Hit::Share));
+            assert_eq!(
+                l.hit(Point::new(l.share.x + 1.0, l.share.y + 1.0)),
+                Some(Hit::Share)
+            );
             assert_eq!(l.hit(Point::new(l.card.x - 1.0, l.card.y)), None);
             let first = l.cells[0].0;
             assert!(p.scroll(1, &l));

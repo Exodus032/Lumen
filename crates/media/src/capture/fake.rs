@@ -126,7 +126,8 @@ pub fn open(request: CaptureRequest) -> CaptureResult {
 
 /// A made-up screen or window: title, size, whether its lines scroll, and
 /// when it closes.
-const DISPLAYS: [(Surface, &str, (u32, u32), bool, Option<Duration>); 4] = [
+type Display = (Surface, &'static str, (u32, u32), bool, Option<Duration>);
+const DISPLAYS: [Display; 4] = [
     (Surface::Monitor, "Fake Screen 1", (1920, 1080), true, None),
     (Surface::Monitor, "Fake Screen 2", (1920, 1080), false, None),
     (Surface::Window, "Fake Window", (801, 600), false, None),

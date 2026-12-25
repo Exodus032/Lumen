@@ -14,9 +14,7 @@ use lumen_common::fakes::MapFetcher;
 use lumen_common::geom::Point;
 use lumen_common::msg::{EngineEvent, Modifiers, MouseButton};
 use lumen_common::permissions::PermissionStore;
-use lumen_common::script::{
-    DomEvent, EventDetail, EventTarget, MouseDetail, ScriptService as _,
-};
+use lumen_common::script::{DomEvent, EventDetail, EventTarget, MouseDetail, ScriptService as _};
 use lumen_common::tracks::TrackSource;
 use lumen_media::capture::{display, fake};
 use lumen_script::ScriptEngine;
@@ -48,7 +46,11 @@ impl Page {
     fn wait(&mut self, expr: &str) {
         let until = Instant::now() + Duration::from_secs(60);
         while self.0.eval(expr) != "true" {
-            assert!(Instant::now() < until, "never: {expr}; {:?}", self.0.errors());
+            assert!(
+                Instant::now() < until,
+                "never: {expr}; {:?}",
+                self.0.errors()
+            );
             // (A page may only log so much: ask seldom.)
             for _ in 0..10 {
                 self.0.ctx.run_pending(Instant::now());
@@ -129,21 +131,65 @@ fn wrong_requests_fail_like_in_chromium() {
     let include = "DisplayMediaIncludeOrExclude";
     let plain = |why: &str| format!("TypeError: {API}{why}");
     for (options, wanted) in [
-        ("{ video: false }", plain("either audio or video must be requested")),
-        ("{ video: false, audio: true }", "NotSupportedError: Not supported".into()),
-        ("{ video: { width: { min: 5 } } }", plain("min constraints are not supported")),
-        ("{ video: { width: { max: 1, min: 3 } } }", plain("min constraints are not supported")),
-        ("{ video: { displaySurface: { exact: 'window' } } }", plain("exact constraints are not supported")),
-        ("{ audio: { echoCancellation: { exact: true } } }", plain("exact constraints are not supported")),
-        ("{ video: { advanced: [{ width: 5 }] } }", plain("Advanced constraints are not supported")),
-        ("{ video: { width: { min: 5 } }, selfBrowserSurface: 'foo' }", choice("selfBrowserSurface", include)),
-        ("{ surfaceSwitching: 'foo' }", choice("surfaceSwitching", include)),
+        (
+            "{ video: false }",
+            plain("either audio or video must be requested"),
+        ),
+        (
+            "{ video: false, audio: true }",
+            "NotSupportedError: Not supported".into(),
+        ),
+        (
+            "{ video: { width: { min: 5 } } }",
+            plain("min constraints are not supported"),
+        ),
+        (
+            "{ video: { width: { max: 1, min: 3 } } }",
+            plain("min constraints are not supported"),
+        ),
+        (
+            "{ video: { displaySurface: { exact: 'window' } } }",
+            plain("exact constraints are not supported"),
+        ),
+        (
+            "{ audio: { echoCancellation: { exact: true } } }",
+            plain("exact constraints are not supported"),
+        ),
+        (
+            "{ video: { advanced: [{ width: 5 }] } }",
+            plain("Advanced constraints are not supported"),
+        ),
+        (
+            "{ video: { width: { min: 5 } }, selfBrowserSurface: 'foo' }",
+            choice("selfBrowserSurface", include),
+        ),
+        (
+            "{ surfaceSwitching: 'foo' }",
+            choice("surfaceSwitching", include),
+        ),
         ("{ systemAudio: 'foo' }", choice("systemAudio", include)),
-        ("{ monitorTypeSurfaces: 'foo' }", choice("monitorTypeSurfaces", include)),
-        ("{ windowAudio: 'foo' }", choice("windowAudio", "DisplayMediaSystemWindowOrExclude")),
-        ("5", plain("The provided value is not of type 'DisplayMediaStreamOptions'.")),
-        ("{ controller: {} }", plain("Failed to read the 'controller' property from 'DisplayMediaStreamOptions': Failed to convert value to 'CaptureController'.")),
-        ("{ preferCurrentTab: true, selfBrowserSurface: 'exclude' }", plain("Self-contradictory configuration (selfBrowserSurface and preferCurrentTab).")),
+        (
+            "{ monitorTypeSurfaces: 'foo' }",
+            choice("monitorTypeSurfaces", include),
+        ),
+        (
+            "{ windowAudio: 'foo' }",
+            choice("windowAudio", "DisplayMediaSystemWindowOrExclude"),
+        ),
+        (
+            "5",
+            plain("The provided value is not of type 'DisplayMediaStreamOptions'."),
+        ),
+        (
+            "{ controller: {} }",
+            plain(
+                "Failed to read the 'controller' property from 'DisplayMediaStreamOptions': Failed to convert value to 'CaptureController'.",
+            ),
+        ),
+        (
+            "{ preferCurrentTab: true, selfBrowserSurface: 'exclude' }",
+            plain("Self-contradictory configuration (selfBrowserSurface and preferCurrentTab)."),
+        ),
     ] {
         p.0.run(&format!("ask({options})"));
         assert_eq!(p.out(), wanted, "{options}");
@@ -152,7 +198,9 @@ fn wrong_requests_fail_like_in_chromium() {
     p.0.run("ask({ video: true })");
     assert_eq!(
         p.out(),
-        format!("InvalidStateError: {API}getDisplayMedia() requires transient activation (user gesture).")
+        format!(
+            "InvalidStateError: {API}getDisplayMedia() requires transient activation (user gesture)."
+        )
     );
     let host = p.0.host.borrow();
     let asked = |e: &EngineEvent| matches!(e, EngineEvent::DisplayCapture(_));
@@ -271,7 +319,10 @@ fn the_page_decides_once_whether_a_shared_tab_comes_to_the_front() {
     assert_eq!(share(&mut p, "{}"), 1, "by default");
     p.0.run("globalThis.k = new CaptureController(); k.setFocusBehavior('no-focus-change');");
     assert_eq!(share(&mut p, "{ controller: k }"), 1);
-    assert!(p.0.eval("v.label").starts_with("web-contents-media-stream://"));
+    assert!(
+        p.0.eval("v.label")
+            .starts_with("web-contents-media-stream://")
+    );
     assert_eq!(
         p.0.eval("(() => { try { k.setFocusBehavior('focus-captured-surface'); } catch (e) { return e.name; } })()"),
         "InvalidStateError"

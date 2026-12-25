@@ -33,7 +33,9 @@ use rquickjs::{Array, ArrayBuffer, Ctx, Function, IntoJs, Object, Result, Value}
 
 use crate::hub::HubEvent;
 use crate::natives::Nullable;
-use crate::permissions::{PlatformAnswer, device_ids, reply, site, state_of, subscribe, visible_devices};
+use crate::permissions::{
+    PlatformAnswer, device_ids, reply, site, state_of, subscribe, visible_devices,
+};
 use crate::shared::Shared;
 
 /// When a canvas is tried again after there was no room for its picture.

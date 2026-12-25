@@ -453,7 +453,7 @@ const MAX_HELD: usize = 300;
 
 /// The decoder of what comes now; the peer may change the codec.
 enum Decoding {
-    Vp8(vp8_decoder::Decoder),
+    Vp8(Box<vp8_decoder::Decoder>),
     #[cfg(windows)]
     System(Codec, SystemDecoder),
 }
@@ -473,7 +473,7 @@ impl Decoding {
             Codec::H264(_) => Decoding::System(codec, SystemDecoder::new(Format::H264)),
             #[cfg(windows)]
             Codec::Vp9 => Decoding::System(codec, SystemDecoder::new(Format::Vp9)),
-            _ => Decoding::Vp8(vp8_decoder::Decoder::new()),
+            _ => Decoding::Vp8(Box::new(vp8_decoder::Decoder::new())),
         }
     }
 

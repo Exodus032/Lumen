@@ -69,8 +69,8 @@ mod picker;
 mod popup;
 mod print;
 mod session;
-mod share;
 pub mod settings;
+mod share;
 #[allow(unsafe_code)]
 mod sys;
 mod tabs;
