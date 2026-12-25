@@ -196,7 +196,7 @@ pub struct H264Config {
     pub bt709: bool,
     /// `profile_idc`: 66 (baseline), 77 (main) or 100 (high).
     pub profile: u8,
-    /// For a call: an even bit rate instead of an even quality.
+    /// For a call, or when script asks: an even bit rate instead of an even quality.
     pub live: bool,
 }
 

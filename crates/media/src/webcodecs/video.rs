@@ -457,6 +457,7 @@ impl Encoder {
             bitrate,
             framerate,
             layers,
+            constant,
             realtime,
             annexb,
             ..
@@ -492,7 +493,7 @@ impl Encoder {
                         gop: 3600,
                         bt709: true,
                         profile,
-                        live: realtime,
+                        live: constant || realtime,
                     })
                     .map_err(|_| failed())?,
                 ),
