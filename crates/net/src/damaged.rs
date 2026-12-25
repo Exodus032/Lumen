@@ -139,7 +139,7 @@ fn packet() -> Vec<u8> {
     out
 }
 
-fn gzip(data: &[u8]) -> Vec<u8> {
+fn gzipped(data: &[u8]) -> Vec<u8> {
     use std::io::Write;
     let mut encoder = flate2::GzBuilder::new()
         .filename("page")
@@ -254,7 +254,7 @@ const COOKIES: &[&str] = &[
     "k=v; Domain=.a.example.com; Path=/x; Expires=Wednesday, 09-Nov-99 23:12:40 GMT",
 ];
 
-fn headers(text: &str) {
+fn read_headers(text: &str) {
     let url = Url::parse("https://www.a.example.com/x/y").expect("a URL");
     let mut jar = Jar::default();
     jar.set(text, &url, SiteContext::Strict);
@@ -295,7 +295,7 @@ fn the_samples_are_read() {
     assert_eq!(read_h1(PLAIN_ANSWER.as_bytes()).expect("a body"), b"hello world");
     let page = PAGE.repeat(3);
     for (coding, bytes) in [
-        ("gzip", &gzip(page.as_bytes())[..]),
+        ("gzip", &gzipped(page.as_bytes())[..]),
         ("deflate", &zlib(page.as_bytes())),
         ("br", BROTLI),
         ("zstd", ZSTD),
@@ -352,7 +352,7 @@ lumen_damage::checks! {
         ].concat()])
         .quick(300)
         .run(quic::read_datagram);
-    gzip => Check::new([gzip(PAGE.repeat(3).as_bytes())])
+    gzip => Check::new([gzipped(PAGE.repeat(3).as_bytes())])
         .memory(4)
         .quick(3000)
         .run(|bytes| decode("gzip", bytes));
@@ -384,7 +384,7 @@ lumen_damage::checks! {
         .words(&["Max-Age=", "Expires=", "; ", "Domain=", "Path=/", "SameSite=None", "h3=\":443\"; ma=", "max-age=", "GMT", "-", "[::1]:"])
         .memory(4)
         .quick(3000)
-        .run_text(headers);
+        .run_text(read_headers);
     data_urls => Check::texts(&["data:text/plain;charset=utf-8;base64,aGVsbG8%3D", "data:,a%20b"])
         .words(&[";base64", "%", "%0", ",", "=", "==", "/", "data:"])
         .memory(4)

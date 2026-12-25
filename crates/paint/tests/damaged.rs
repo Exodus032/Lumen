@@ -38,7 +38,7 @@ fn decode(bytes: &[u8]) {
     }
 }
 
-fn png(color: png::ColorType, depth: png::BitDepth, frames: u32) -> Vec<u8> {
+fn png_file(color: png::ColorType, depth: png::BitDepth, frames: u32) -> Vec<u8> {
     let (width, height) = (13u32, 11u32);
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, width, height);
@@ -61,7 +61,7 @@ fn png(color: png::ColorType, depth: png::BitDepth, frames: u32) -> Vec<u8> {
     out
 }
 
-fn gif() -> Vec<u8> {
+fn gif_file() -> Vec<u8> {
     let mut out = Vec::new();
     let palette = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255];
     let mut encoder = gif::Encoder::new(&mut out, 12, 9, &palette).expect("header");
@@ -96,7 +96,7 @@ fn gif() -> Vec<u8> {
 }
 
 /// An icon with a bitmap of each depth and a PNG.
-fn ico(depth: u16) -> Vec<u8> {
+fn ico_file(depth: u16) -> Vec<u8> {
     let mut data = Vec::new();
     for word in [40u32, 8, 16, 1 | u32::from(depth) << 16, 0, 0, 0, 0, 0, 0] {
         data.extend(word.to_le_bytes());
@@ -105,7 +105,7 @@ fn ico(depth: u16) -> Vec<u8> {
     let line = usize::from(8 * depth).div_ceil(32) * 4;
     data.extend((0..colors + 8 * line + 32).map(|i| (i * 37 / 11) as u8));
     let mut out = vec![0, 0, 1, 0, 2, 0];
-    let small = png(png::ColorType::Rgba, png::BitDepth::Eight, 1);
+    let small = png_file(png::ColorType::Rgba, png::BitDepth::Eight, 1);
     let mut at = 6 + 2 * 16;
     for (side, body) in [(if depth == 24 { 4 } else { 8 }, &data), (6, &small)] {
         out.extend([side, side, 0, 0, 1, 0]);
@@ -304,12 +304,12 @@ fn the_samples_are_good() {
         // Every command is read to its end: one byte less is noticed.
         assert!(draw(cut).is_some());
     }
-    for bytes in [gif(), moving_webp()] {
+    for bytes in [gif_file(), moving_webp()] {
         let image = ImageCodec::new().decode(&bytes, None).expect("a picture");
         assert!(image.animation.is_some());
     }
     for depth in [1, 4, 8, 24, 32] {
-        ImageCodec::new().decode(&ico(depth), None).expect("an icon");
+        ImageCodec::new().decode(&ico_file(depth), None).expect("an icon");
     }
     ImageCodec::new().decode(SVG.as_bytes(), None).expect("an SVG");
 }
@@ -337,10 +337,10 @@ fn rectangles_beyond_all_numbers_draw_nothing() {
 
 lumen_damage::checks! {
     png => Check::new([
-            png(png::ColorType::Rgba, png::BitDepth::Eight, 1),
-            png(png::ColorType::Indexed, png::BitDepth::Four, 1),
-            png(png::ColorType::Grayscale, png::BitDepth::One, 1),
-            png(png::ColorType::Rgb, png::BitDepth::Sixteen, 2),
+            png_file(png::ColorType::Rgba, png::BitDepth::Eight, 1),
+            png_file(png::ColorType::Indexed, png::BitDepth::Four, 1),
+            png_file(png::ColorType::Grayscale, png::BitDepth::One, 1),
+            png_file(png::ColorType::Rgb, png::BitDepth::Sixteen, 2),
         ])
         .shape(shape::PNG)
         .words(&["IHDR", "PLTE", "tRNS", "IDAT", "IEND", "acTL", "fdAT", "iCCP", "zTXt"])
@@ -352,7 +352,7 @@ lumen_damage::checks! {
         .time(4000)
         .memory(768)
         .run(decode);
-    gif => Check::new([gif()]).time(4000).memory(512).run(decode);
+    gif => Check::new([gif_file()]).time(4000).memory(512).run(decode);
     webp => Check::new([
             include_bytes!("fixtures/alpha_4x2_lossless.webp").to_vec(),
             include_bytes!("fixtures/green_8x8_lossy.webp").to_vec(),
@@ -373,7 +373,7 @@ lumen_damage::checks! {
         .memory(1024)
         .quick(1000)
         .run(decode);
-    ico => Check::new([1, 4, 8, 24, 32].map(ico))
+    ico => Check::new([1, 4, 8, 24, 32].map(ico_file))
         .time(4000)
         .memory(512)
         .run(decode);

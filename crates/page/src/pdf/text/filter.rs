@@ -38,7 +38,8 @@ pub(super) fn decode(file: &File, stream: &Stream, limit: usize) -> Option<Vec<u
             b"Crypt" => input[..input.len().min(limit)].to_vec(),
             _ => return None,
         };
-        if !file.charge(out.len()) {
+        // (Input can be long and say nothing.)
+        if !file.charge(out.len().max(input.len())) {
             return None;
         }
         data = Some(out);

@@ -137,6 +137,7 @@ impl Check {
                 found: Mutex::new(BTreeMap::new()),
                 slowest: AtomicU64::new(0),
                 largest: AtomicU64::new(0),
+                skipped: AtomicU64::new(0),
                 out: std::env::var_os("LUMEN_DAMAGE_OUT").map(PathBuf::from),
             });
             run.start(length);
@@ -162,6 +163,8 @@ struct Run {
     /// Microseconds and bytes of the most expensive good input.
     slowest: AtomicU64,
     largest: AtomicU64,
+    /// Inputs that ended in [`only_in_development`].
+    skipped: AtomicU64,
     out: Option<PathBuf>,
 }
 
@@ -172,6 +175,13 @@ fn number(name: &str) -> Option<u64> {
             .parse()
             .unwrap_or_else(|_| panic!("{name}={value}: not a number")),
     )
+}
+
+/// Whether a panic is a crates.io library's arithmetic check, which only
+/// builds for development have: the browser as shipped reads on.
+fn only_in_development(panic: &str) -> bool {
+    let library = panic.contains("/registry/src/") || panic.contains("\\registry\\src\\");
+    library && panic.contains(": attempt to ") && panic.ends_with(" with overflow")
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -341,11 +351,13 @@ impl Run {
             let took = began.elapsed();
             let peak = meter::peak(before);
             if result.is_err() {
-                return Some(
-                    PANIC
-                        .with(|p| p.borrow_mut().take())
-                        .unwrap_or_else(|| "panic without a message".to_owned()),
-                );
+                let panic = PANIC.with(|p| p.borrow_mut().take());
+                let panic = panic.unwrap_or_else(|| "panic without a message".to_owned());
+                if only_in_development(&panic) {
+                    self.skipped.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                return Some(panic);
             }
             if peak > check.memory {
                 return Some(format!("held more than {} MiB", check.memory >> 20));
@@ -407,6 +419,10 @@ impl Run {
             self.largest.load(Ordering::Relaxed) >> 10,
             found.len()
         );
+        let skipped = self.skipped.load(Ordering::Relaxed);
+        if skipped > 0 {
+            println!("    {skipped} inputs ended early in a library's overflow checks");
+        }
         if found.is_empty() {
             return;
         }
@@ -495,6 +511,19 @@ mod tests {
                 assert_eq!(input, make());
             }
         }
+    }
+
+    #[test]
+    fn overflow_checks_of_libraries_are_no_findings() {
+        let panic =
+            |place: &str, text: &str| only_in_development(&format!("panic at {place}: {text}"));
+        let library = "C:\\u\\.cargo\\registry\\src\\index-1\\a-1.0\\src\\lib.rs:1:2";
+        assert!(panic(library, "attempt to add with overflow"));
+        assert!(!panic(library, "index out of bounds"));
+        assert!(!panic(
+            "crates\\css\\src\\lib.rs:1:2",
+            "attempt to add with overflow"
+        ));
     }
 
     #[test]

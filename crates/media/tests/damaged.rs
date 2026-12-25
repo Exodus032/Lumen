@@ -129,7 +129,7 @@ fn flac_headers_without_frames_end_soon() {
     assert!(began.elapsed().as_secs() < 120, "{:?}", began.elapsed());
 }
 
-fn wav() -> Vec<u8> {
+fn wave_file() -> Vec<u8> {
     let mut wav = b"RIFF\x44\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x40\x1F\0\0\0\x7D\0\0\x04\0\x10\0data\x20\0\0\0".to_vec();
     wav.extend((0..32).map(|i| i * 7));
     wav
@@ -213,7 +213,7 @@ lumen_damage::checks! {
         .quick(200)
         .run(demux);
     adts => Check::new(files(&["fixtures/steps.aac"])).quick(400).run(demux);
-    wav => Check::new([wav()])
+    wav => Check::new([wave_file()])
         .shape(shape::RIFF)
         .words(&["data", "fmt ", "RF64"])
         .quick(4000)
