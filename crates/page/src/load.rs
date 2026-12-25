@@ -193,6 +193,16 @@ impl Engine {
     /// may show (browsers parse the body only after them).
     pub(crate) fn render_blocked(&self) -> bool {
         matches!(&self.load, Some(Load::Scripts(run)) if run.blocks_rendering())
+            || self.transition_holds()
+    }
+
+    /// A view transition has the old state and waits for the new one.
+    pub(crate) fn transition_holds(&self) -> bool {
+        let state = self.state();
+        state.is_some_and(|s| {
+            s.try_borrow()
+                .is_ok_and(|s| s.transition.as_ref().is_some_and(|t| !t.is_active()))
+        })
     }
 
     /// No frame now: the page must not show yet, or its scripts go first
@@ -222,7 +232,7 @@ impl Engine {
         match cmd {
             EngineCommand::Eval { .. } => self.load_settling(),
             // Until the next document commits, they are for the one there is.
-            EngineCommand::WindowMessage { .. } | EngineCommand::ContextMessage { .. } => {
+            EngineCommand::ContextMessage { .. } => {
                 self.load_settling()
                     && !(matches!(self.load, Some(Load::Document(..)))
                         && matches!(self.content, Content::Page(_)))

@@ -88,7 +88,9 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "webgl" => WEBGL,
         "sw" | "swglobal" | "swmore" => SW,
         "worker" => MESSAGING,
-        "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" | "realms" => INTERFACES,
+        "xml" | "trusted" | "urlpattern" | "misc" | "transition" | "svgmore" | "realms" => {
+            INTERFACES
+        }
         "elements" | "svgparts" | "internals" | "named" => ELEMENTS,
         "navigation" | "vitals" | "highlight" | "typed" | "observable" | "reporting" => WEBAPIS,
         "marquee" | "smil" => MOTION,
@@ -652,9 +654,48 @@ fn pseudo(p: Option<&str>) -> Option<PseudoElement> {
         "marker" => Some(PseudoElement::Marker),
         "first-line" => Some(PseudoElement::FirstLine),
         "first-letter" => Some(PseudoElement::FirstLetter),
+        "backdrop" => Some(PseudoElement::Backdrop),
+        "placeholder" => Some(PseudoElement::Placeholder),
+        "selection" => Some(PseudoElement::Selection),
         name => {
             PseudoElement::highlight(name.strip_prefix("highlight(")?.strip_suffix(')')?.trim())
         }
+    }
+}
+
+/// The pseudo-element of an animation's selector (`::before`).
+fn animated_pseudo(selector: Option<&str>) -> Option<PseudoElement> {
+    let selector = selector?;
+    let all = PseudoElement::ANIMATED.into_iter();
+    all.into_iter().find(|p| p.selector() == Some(selector))
+}
+
+/// The node and pseudo-element `ps` (without colons) of element `id` stands
+/// for; `None` for a pseudo-element that is a node and does not exist.
+fn pseudo_target(sh: &Shared, id: NodeId, ps: Option<String>) -> Option<(NodeId, Option<String>)> {
+    // (Names in parentheses keep their case.)
+    let ps = ps.map(|mut p| {
+        let end = p.find('(').unwrap_or(p.len());
+        p[..end].make_ascii_lowercase();
+        p
+    });
+    match ps {
+        Some(ps)
+            if [
+                "view-transition",
+                "scroll-",
+                "picker",
+                "checkmark",
+                "details-content",
+            ]
+            .iter()
+            .any(|p| ps.starts_with(p)) =>
+        {
+            // (Styles first: they are what makes the node.)
+            let selector = format!("::{ps}");
+            Some((sh.with_doc(|d| d.find_generated(id, &selector))?, None))
+        }
+        ps => Some((id, ps)),
     }
 }
 
@@ -826,18 +867,21 @@ fn can_rewrite_url(document: &Url, target: &Url) -> bool {
 /// The window of the document `doc` of this runtime: its parent has it, or,
 /// as the outermost one, each document in it.
 fn window_of(sh: &Shared, doc: u32) -> Option<Persistent<Object<'static>>> {
-    let realm = sh.realms.shared_of_doc(doc)?;
-    if let Some(parent) = realm.parent_doc.get() {
-        let parent = sh.realms.shared_of_doc(parent)?;
-        let frame = *parent.frame_docs.borrow().get(&doc)?;
-        return parent.frames.borrow().get(&frame).cloned();
-    }
-    let (mut parent, mut window) = (sh.parent_doc.get(), sh.parent_window.borrow().clone());
-    while parent.is_some_and(|p| p != doc) {
-        let above = sh.realms.shared_of_doc(parent?)?;
-        (parent, window) = (above.parent_doc.get(), above.parent_window.borrow().clone());
-    }
-    window
+    let realm = sh.realms.shared_of_doc(doc).filter(|r| !r.gone.get())?;
+    Some(sh.realms.window(realm.context)?.object)
+}
+
+/// The realm whose script called the browser, which may have reached a window
+/// another one made.
+fn calling(ctx: &Ctx<'_>, sh: &Rc<Shared>) -> Rc<Shared> {
+    crate::realm::caller(ctx)
+        .and_then(|c| sh.realms.shared_for(c))
+        .unwrap_or_else(|| sh.clone())
+}
+
+/// Script of another document is at work on this one.
+fn by_another(sh: &Shared) -> bool {
+    sh.realms.entry().is_some_and(|doc| doc != sh.doc_id)
 }
 
 /// The HTML `<script>` and `<iframe>` elements of the inserted subtrees
@@ -1880,6 +1924,10 @@ pub(crate) fn motion_rows<'js>(
         row.set(6, m.iterations)?;
         row.set(7, m.paused)?;
         row.set(8, m.driven)?;
+        if let Some((owner, selector)) = &m.origin {
+            row.set(9, owner.index() as u32)?;
+            row.set(10, &**selector)?;
+        }
         rows.set(k, row)?;
     }
     Ok(rows)
@@ -2805,6 +2853,9 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         if !sh.with_doc(|d| d.node(id).is_element()) {
             return Ok(String::new());
         }
+        let Some((id, ps)) = pseudo_target(&sh, id, ps) else {
+            return Ok(String::new());
+        };
         if prop.starts_with("--") {
             return Ok(sh
                 .host
@@ -2915,6 +2966,9 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                    ps: Option<String>|
      -> Result<Vec<Vec<String>>> {
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let Some((id, ps)) = pseudo_target(&sh, id, ps) else {
+            return Ok(Vec::new());
+        };
         let pseudo = pseudo(ps.as_deref());
         let style = if sh.with_doc(|d| d.node(id).is_element()) {
             sh.host.borrow_mut().computed_style(id, pseudo)
@@ -3236,6 +3290,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let animation = css::ScriptAnimation {
             id,
             node,
+            pseudo: animated_pseudo(words.get(4).map(String::as_str)),
             frames: frames.transpose()?,
             run: css::AnimationRun {
                 name: "".into(),
@@ -3255,17 +3310,21 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         sh.host.borrow_mut().set_animation(animation);
         Ok(())
     });
-    def!("animateStop", |sh, raw: u32, id: u32| {
-        // (Its element may be gone: ids of freed nodes name nothing.)
-        let node = sh.with_doc(|d| {
-            let node = NodeId::from_index(raw as usize);
-            (raw as usize) < d.len() && d.node(node).is_element()
-        });
-        if node {
-            let node = NodeId::from_index(raw as usize);
-            sh.host.borrow_mut().remove_animation(node, id);
+    def!(
+        "animateStop",
+        |sh, raw: u32, id: u32, pseudo: Opt<Option<String>>| {
+            // (Its element may be gone: ids of freed nodes name nothing.)
+            let node = sh.with_doc(|d| {
+                let node = NodeId::from_index(raw as usize);
+                (raw as usize) < d.len() && d.node(node).is_element()
+            });
+            if node {
+                let node = NodeId::from_index(raw as usize);
+                let pseudo = animated_pseudo(pseudo.0.flatten().as_deref());
+                sh.host.borrow_mut().remove_animation(node, pseudo, id);
+            }
         }
-    });
+    );
     // The animation elements in the document's SVG images, in tree order.
     def!("smilElements", |sh| sh.with_doc(|d| {
         d.descendants(NodeId::ROOT)
@@ -3367,7 +3426,8 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                            name: String,
                            transition: bool,
                            what: String,
-                           to: f64|
+                           to: f64,
+                           pseudo: Opt<Option<String>>|
      -> Result<()> {
         use lumen_common::style::MotionControl as C;
         let node = sh.with_doc(|d| node(&ctx, d, raw))?;
@@ -3377,9 +3437,13 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             "run" => C::Pause(false),
             _ => C::Seek(to as f32),
         };
-        sh.host
-            .borrow_mut()
-            .control_motion(node, &name, transition, control);
+        sh.host.borrow_mut().control_motion(
+            node,
+            animated_pseudo(pseudo.0.flatten().as_deref()),
+            &name,
+            transition,
+            control,
+        );
         Ok(())
     });
     // What bringing styles up to date does to animations (`I.motion` rows).
@@ -3563,9 +3627,9 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         Ok(())
     });
     // `document.write`: 1 = buffered for the running parser script, 2 = for
-    // the script-created parser (`docwrite.rs`), 3 = an `about:` frame
-    // document that finished loading (the write opens it again, as in
-    // browsers), 0 = ignored.
+    // the script-created parser (`docwrite.rs`), 3 = an `about:` document, or
+    // one another document writes, that finished loading (the write opens it
+    // again, as in browsers), 0 = ignored.
     def!("write", |sh, markup: String| -> u8 {
         if sh.script_parser.borrow().is_some() {
             return 2;
@@ -3583,9 +3647,8 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                 flush_document_write(&sh, script, &markup);
                 4
             }
-            _ if sh.is_frame.get()
-                && sh.ready_state.get() != ReadyState::Loading
-                && sh.doc_url().scheme() == "about" =>
+            _ if sh.ready_state.get() != ReadyState::Loading
+                && (sh.doc_url().scheme() == "about" || by_another(&sh)) =>
             {
                 3
             }
@@ -3597,14 +3660,14 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     // `open()` replaces the document (not while a parser runs).
     def!("docOpenable", |sh| sh.script_parser.borrow().is_none()
         && sh.ready_state.get() != ReadyState::Loading);
+    def!("docOpens", |sh| sh.is_frame.get()
+        || sh.script_parser.borrow().is_some()
+        || sh.doc_url().scheme() == "about"
+        || by_another(&sh));
     def!("docOpen", |sh| {
-        // (No longer the empty document its frame began with.)
-        if let Some(parent) = sh.parent_doc.get().and_then(|p| sh.realms.shared_of_doc(p)) {
-            let frame = parent.frame_docs.borrow().get(&sh.doc_id).copied();
-            if let Some(frame) = frame {
-                parent.initial_frames.borrow_mut().remove(&frame);
-            }
-        }
+        // (No longer the empty document its window began with.)
+        sh.realms.set_initial(sh.context, false);
+        sh.host.borrow_mut().document_written(true);
         // `document.open()` by script of another document: the address is
         // that of the document whose script runs.
         let entry = sh.realms.entry().filter(|&e| e != sh.doc_id);
@@ -3743,6 +3806,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             sh.ready_state.set(ReadyState::Interactive);
         } else {
             sh.ready_state.set(ReadyState::Complete);
+            sh.host.borrow_mut().document_written(false);
         }
     });
 
@@ -4311,7 +4375,12 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
                       replace: bool,
                       anchor: bool|
      -> Result<bool> {
-        let url = sh.with_doc(|d| d.resolve_url(&href)).ok_or_else(|| {
+        // (The script of another window that sets `location` here navigates.)
+        let by = match anchor {
+            true => sh.clone(),
+            false => calling(&ctx, &sh),
+        };
+        let url = by.with_doc(|d| d.resolve_url(&href)).ok_or_else(|| {
             dom_err(
                 &ctx,
                 "SyntaxError",
@@ -4332,7 +4401,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         } else {
             Disposition::CurrentTab
         };
-        let initiator = sh.navigation_initiator();
+        let initiator = by.navigation_initiator();
         sh.host.borrow_mut().emit(EngineEvent::OpenUrl {
             url,
             disposition,
@@ -4397,25 +4466,25 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         true
     });
     // Navigate the browsing context `target` names to `href` (null: only find
-    // it): 0 this one (the caller navigates), 1 another in this tab, 2 not
-    // allowed, 3 there is none, 4 + handle a popup of this document.
+    // it): its number, 0 this one (the caller navigates), -1 not allowed, -2
+    // there is none, -3 a frame that has none yet.
     def!("openTarget", |sh,
                         href: Option<String>,
                         target: String|
-     -> u32 {
+     -> f64 {
         use lumen_common::script::Targeted;
         let url = match href.map(|href| sh.with_doc(|d| d.resolve_url(&href))) {
-            Some(None) => return 2,
+            Some(None) => return -1.0,
             Some(url) => url,
             None => None,
         };
         let done = sh.host.borrow_mut().navigate_target(url, &target);
         match done {
-            Targeted::Here => 0,
-            Targeted::Frame => 1,
-            Targeted::Refused => 2,
-            Targeted::Missing => 3,
-            Targeted::Popup(handle) => handle.saturating_add(4),
+            Targeted::Here => 0.0,
+            Targeted::Context(id) => f64::from(id),
+            Targeted::Refused => -1.0,
+            Targeted::Missing => -2.0,
+            Targeted::Frame => -3.0,
         }
     });
     // Where links go that name no target.
@@ -4425,61 +4494,29 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             .find_map(|b| d.element(b)?.attr("target"));
         base.unwrap_or_default().to_owned()
     }));
-    def!("frameTopOrigin", |sh| {
-        sh.client().top_level.origin().ascii_serialization()
-    });
-    def!("frameDepth", |sh| sh.host.borrow().frame_depth() as u32);
-    // Script-opened windows (`window.open` with an opener): the shell opens
-    // a tab and routes messages/close/navigation by handle.
-    def!("openPopup", |sh, href: String, name: String| {
-        let Some(url) = sh.with_doc(|d| d.resolve_url(&href)) else {
-            return 0;
+    // `window.open` of a window script will know (null: empty): its browsing
+    // context, 0 if it may not open.
+    def!("openPopup", |sh,
+                       href: Option<String>,
+                       name: String|
+     -> f64 {
+        let url = match href.map(|href| sh.with_doc(|d| d.resolve_url(&href))) {
+            Some(None) => return 0.0,
+            Some(url) => url,
+            None => None,
         };
         if !sh.activation() {
-            sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{url}' in a new window because the request was made outside a user gesture."), None);
-            return 0;
+            let shown = url.as_ref().map_or("about:blank", |u| u.as_str());
+            sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{shown}' in a new window because the request was made outside a user gesture."), None);
+            return 0.0;
         }
         if sh.dismissal.get().is_some() {
-            return 0;
+            return 0.0;
         }
-        let handle = lumen_common::msg::next_popup_handle();
-        let initiator = sh.navigation_initiator();
-        sh.host.borrow_mut().emit(EngineEvent::OpenPopup {
-            url,
-            handle,
-            name,
-            post: None,
-            initiator,
-        });
+        let opened = sh.host.borrow_mut().open_window(url, &name);
         sh.consume_activation();
-        handle
+        opened.map_or(0.0, f64::from)
     });
-    def!("windowPost", |sh, to: i32, json: String, target: String| {
-        let to = u32::try_from(to).ok();
-        let message = posted(&sh, json);
-        sh.host.borrow_mut().emit(EngineEvent::WindowMessage {
-            to,
-            message,
-            target,
-        });
-    });
-    def!("windowClose", |sh, to: i32| {
-        sh.host
-            .borrow_mut()
-            .emit(EngineEvent::CloseWindow(u32::try_from(to).ok()));
-    });
-    def!("popupNavigate", |sh, handle: u32, href: String| {
-        if let Some(url) = sh.with_doc(|d| d.resolve_url(&href)) {
-            let initiator = sh.client().initiator;
-            sh.host.borrow_mut().emit(EngineEvent::NavigatePopup {
-                handle,
-                url,
-                post: None,
-                initiator,
-            });
-        }
-    });
-    def!("openerOrigin", |sh| Nullable(sh.opener.borrow().clone()));
     def!("openWindow", |sh, href: String| {
         let Some(url) = sh.with_doc(|d| d.resolve_url(&href)) else {
             return false;
@@ -5236,17 +5273,171 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     });
 
     // --- frames (same-runtime child realms and cross-origin window proxies) --
-    def!("frameWindow", |sh,
-                         ctx: Ctx<'js>,
-                         id: u32|
-     -> Result<Value<'js>> {
-        let key = NodeId::from_index(id as usize);
-        if let Some(window) = sh.frames.borrow().get(&key)
-            && let Ok(window) = window.clone().restore(&ctx)
-        {
-            return Ok(window.into_value());
+    // The browsing context of the `<iframe>` `id`; -1: it has none yet.
+    def!("frameContext", |sh, id: u32| -> f64 {
+        let element = NodeId::from_index(id as usize);
+        if let Some(&context) = sh.frames.borrow().get(&element) {
+            return f64::from(context);
         }
-        Ok(Value::new_undefined(ctx))
+        let listed = sh.host.borrow_mut().frame_list();
+        let frame = listed.into_iter().find(|f| f.element == element);
+        frame.and_then(|f| f.context).map_or(-1.0, f64::from)
+    });
+    // The window of the browsing context `id`, if it is one of this runtime or
+    // script has got it before.
+    def!("windowOf", |sh,
+                      ctx: Ctx<'js>,
+                      id: u32|
+     -> Result<Value<'js>> {
+        let known = || {
+            sh.realms
+                .window(id)
+                .filter(|w| w.foreign || sh.realms.shared_of_context(id).is_some())
+        };
+        let mut window = known();
+        if window.as_ref().is_none_or(|w| w.foreign) {
+            // (Its document may be of this origin without a realm yet.)
+            let start = sh.host.borrow().context_starter();
+            if start.is_some_and(|start| start(id)) {
+                window = known();
+            }
+        }
+        match window.or_else(|| sh.realms.window(id)) {
+            Some(window) => Ok(window.object.restore(&ctx)?.into_value()),
+            None => Ok(Value::new_undefined(ctx)),
+        }
+    });
+    // `window` stands for the browsing context `id` of another origin.
+    def!("keepWindow", |sh,
+                        ctx: Ctx<'js>,
+                        id: u32,
+                        window: Object<'js>| {
+        sh.realms
+            .forget_windows(|id, w| w.foreign && sh.host.borrow().context_closed(id));
+        sh.realms.set_window(
+            id,
+            crate::shared::Window {
+                object: Persistent::save(&ctx, window),
+                doc: sh.doc_id,
+                foreign: true,
+                initial: false,
+            },
+        );
+    });
+    // --- browsing contexts, for the windows of other origins. What one does
+    // is done for the document whose script called it.
+    def!("context", |sh| sh.context);
+    // What the browsing context `id` is connected with: 0 its parent, 1 the
+    // top, 2 its opener; -1: nothing.
+    def!("contextLink", |sh, id: u32, which: u8| -> f64 {
+        let info = sh.host.borrow().context_info(id);
+        let to = info.and_then(|info| match which {
+            0 => info.parent,
+            1 => Some(info.top),
+            _ => info.opener,
+        });
+        to.map_or(-1.0, f64::from)
+    });
+    def!("contextClosed", |sh, id: u32| sh
+        .host
+        .borrow()
+        .context_closed(id));
+    def!("contextFrames", |sh, id: u32| -> Vec<u32> {
+        let info = sh.host.borrow().context_info(id);
+        info.map_or_else(Vec::new, |i| {
+            i.frames.into_iter().map(|(id, _)| id).collect()
+        })
+    });
+    // Its frame called `name`; -1: none.
+    def!("contextFrame", |sh, id: u32, name: String| -> f64 {
+        let info = sh.host.borrow().context_info(id);
+        let frame = info.and_then(|i| {
+            i.frames
+                .into_iter()
+                .find(|(_, n)| *n == name && !n.is_empty())
+        });
+        frame.map_or(-1.0, |(id, _)| f64::from(id))
+    });
+    // Navigate it: 0 done, 1 not allowed, 2 no valid address.
+    def!("contextGo", |sh,
+                       ctx: Ctx<'js>,
+                       id: u32,
+                       href: String,
+                       replace: bool|
+     -> u8 {
+        let by = calling(&ctx, &sh);
+        let Some(url) = by.with_doc(|d| d.resolve_url(&href)) else {
+            return 2;
+        };
+        // (A `javascript:` URL runs in documents of the caller's origin only.)
+        if url.scheme() == "javascript" {
+            return 1;
+        }
+        let done = by.host.borrow_mut().navigate_context(id, url, replace);
+        u8::from(!done)
+    });
+    def!("contextPost", |sh,
+                         ctx: Ctx<'js>,
+                         id: u32,
+                         json: String,
+                         target: String| {
+        let by = calling(&ctx, &sh);
+        let message = posted(&by, json);
+        by.host.borrow_mut().post_to_context(id, message, &target);
+    });
+    def!("contextFocus", |sh, ctx: Ctx<'js>, id: u32| {
+        calling(&ctx, &sh).host.borrow_mut().focus_context(id)
+    });
+    // `window.close()`. A document of this runtime is asked right here.
+    def!("contextClose", |sh, ctx: Ctx<'js>, id: u32| {
+        let by = calling(&ctx, &sh);
+        if !by.host.borrow_mut().may_close(id) {
+            return;
+        }
+        let own = sh.realms.shared_of_context(id);
+        if let Some(own) = &own
+            && crate::leave::ask(own, false, true) == lumen_common::script::Leave::Stay
+        {
+            return;
+        }
+        by.host.borrow_mut().close_context(id, own.is_some());
+    });
+    def!("disownOpener", |sh| sh.host.borrow_mut().disown_opener());
+    // The origin of the document whose script called, and an error of its
+    // realm.
+    def!("callerOrigin", |sh, ctx: Ctx<'js>| calling(&ctx, &sh)
+        .origin()
+        .ascii_serialization());
+    def!("callerError", |sh,
+                         ctx: Ctx<'js>,
+                         name: String,
+                         message: String|
+     -> Result<Value<'js>> {
+        let by = calling(&ctx, &sh).doc_id;
+        let realm = sh.realms.linker(by).or_else(|| sh.realms.linker(sh.doc_id));
+        let Some(realm) = realm else {
+            return Ok(Value::new_undefined(ctx));
+        };
+        let make: Function = realm.internals.clone().restore(&ctx)?.get("domErr")?;
+        make.call((name, message))
+    });
+    // `error` left the function `callback`: the window it was made in is told,
+    // if that is another one (`false`: it is this one).
+    def!("reportIn", |sh,
+                      ctx: Ctx<'js>,
+                      callback: Value<'js>,
+                      error: Value<'js>|
+     -> Result<bool> {
+        let made_in = sh
+            .realms
+            .shared_for(crate::realm::of_function(&ctx, &callback));
+        let other = made_in.filter(|o| o.doc_id != sh.doc_id && !o.gone.get());
+        let Some(realm) = other.and_then(|o| sh.realms.linker(o.doc_id)) else {
+            return Ok(false);
+        };
+        let report: Function = realm.internals.clone().restore(&ctx)?.get("report")?;
+        report.call::<_, ()>((error,))?;
+        Ok(true)
     });
     // `contentWindow` of an `about:blank` frame not started at insertion
     // (parsed or `innerHTML` iframes): its browsing context starts now.
@@ -5268,12 +5459,11 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
         crate::realm::swap(&ctx, &window, &next)
     });
     def!("frameParent", |sh, ctx: Ctx<'js>| -> Result<Value<'js>> {
-        if let Some(window) = sh.parent_window.borrow().as_ref()
-            && let Ok(window) = window.clone().restore(&ctx)
-        {
-            return Ok(window.into_value());
+        let parent = sh.parent_context.get();
+        match parent.and_then(|id| sh.realms.window(id)) {
+            Some(window) => Ok(window.object.restore(&ctx)?.into_value()),
+            None => Ok(Value::new_undefined(ctx)),
         }
-        Ok(Value::new_undefined(ctx))
     });
     def!("frameIsFrame", |sh| sh.is_frame.get());
     // The window whose script called into this realm (`postMessage`'s
@@ -5341,9 +5531,6 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
         sh.host.borrow_mut().set_window_name(&name);
         *sh.window_name.borrow_mut() = name;
     });
-    def!("frameParentOrigin", |sh| Nullable(
-        sh.parent_origin.borrow().clone()
-    ));
     def!("frameList", |sh, ctx: Ctx<'js>| -> Result<Array<'js>> {
         let info = sh.host.borrow_mut().frame_list();
         *sh.frame_names.borrow_mut() = info
@@ -5369,40 +5556,6 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
             out.set(i, o)?;
         }
         Ok(out)
-    });
-    def!(
-        "framePostMessage",
-        |sh, id: u32, json: String, target: String| {
-            let message = posted(&sh, json);
-            sh.host.borrow_mut().frame_post_message(
-                NodeId::from_index(id as usize),
-                message,
-                &target,
-            )
-        }
-    );
-    def!("frameNavigate", |sh, id: u32, url: String| {
-        let id = NodeId::from_index(id as usize);
-        sh.host.borrow_mut().frame_navigate(id, &url)
-    });
-    def!("postToParent", |sh, json: String, target: String| {
-        let message = posted(&sh, json);
-        sh.host.borrow_mut().post_to_parent(message, &target)
-    });
-    // (0: the top window.)
-    def!("postToFrame", |sh,
-                         to: u32,
-                         json: String,
-                         target: String| {
-        let message = posted(&sh, json);
-        sh.host.borrow_mut().post_to_frame(to, message, &target);
-    });
-    def!("postToSibling", |sh,
-                           key: String,
-                           json: String,
-                           target: String| {
-        let message = posted(&sh, json);
-        sh.host.borrow_mut().post_to_sibling(&key, message, &target)
     });
     def!("docId", |sh| sh.doc_id);
     def!("adopt", |sh,

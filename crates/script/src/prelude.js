@@ -231,10 +231,11 @@ function pin(id) {
 }
 // Whether leaving the page asks it first, as Rust knows it (`N.guard`).
 let guarded = false;
-const guards = () => {
-  const h = G[HS] && G[HS].get('beforeunload'), list = G[LS] && G[LS].get('beforeunload');
-  return !!(h && h.fn) || (!!list && list.some(l => !l.handler)) || (hasOwn(G, 'onbeforeunload') && typeof G.onbeforeunload === 'function');
+const guards = (type = 'beforeunload') => {
+  const h = G[HS] && G[HS].get(type), list = G[LS] && G[LS].get(type), on = 'on' + type;
+  return !!(h && h.fn) || (!!list && list.some(l => !l.handler)) || (hasOwn(G, on) && typeof G[on] === 'function');
 };
+I.hears = guards;
 // `mark()` adds 1 per entry: more means the entry changed the DOM.
 let sweptEpoch = 0;
 I.sweep = () => {
@@ -627,12 +628,12 @@ class EventTarget {
 
 // Event handler content/IDL attributes (`onclick`, `window.onload`, …).
 // Space-delimited name lists (cheaper than Sets of strings).
-const HANDLER_EVENTS = ' pointerlockchange pointerlockerror animationcancel beforematch contentvisibilityautostatechange contextlost contextrestored cuechange mousewheel pointerrawupdate scrollsnapchange scrollsnapchanging transitioncancel abort beforetoggle command emptied gotpointercapture lostpointercapture selectstart transitionrun transitionstart webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend afterprint animationend animationiteration animationstart auxclick beforeinput beforeprint beforeunload blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange ended error focus focusin focusout formdata fullscreenchange fullscreenerror hashchange input invalid keydown keypress keyup languagechange load loadeddata loadedmetadata loadend loadstart message messageerror mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup offline online open pagehide pageshow paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup popstate progress ratechange readystatechange rejectionhandled reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange slotchange stalled storage submit suspend timeout timeupdate toggle transitionend unhandledrejection unload visibilitychange volumechange waiting webkitfullscreenchange webkitfullscreenerror wheel devicemotion deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected ';
-const WINDOW_REFLECTED = ' afterprint beforeprint beforeunload blur error focus hashchange languagechange load message messageerror offline online pagehide pageshow popstate rejectionhandled resize scroll storage unhandledrejection unload ';
+const HANDLER_EVENTS = ' pointerlockchange pointerlockerror animationcancel beforematch contentvisibilityautostatechange contextlost contextrestored cuechange mousewheel pointerrawupdate scrollsnapchange scrollsnapchanging transitioncancel abort beforetoggle command emptied gotpointercapture lostpointercapture selectstart transitionrun transitionstart webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend afterprint animationend animationiteration animationstart auxclick beforeinput beforeprint beforeunload blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange ended error focus focusin focusout formdata fullscreenchange fullscreenerror hashchange input invalid keydown keypress keyup languagechange load loadeddata loadedmetadata loadend loadstart message messageerror mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup offline online open pagehide pagereveal pageshow pageswap paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup popstate progress ratechange readystatechange rejectionhandled reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange slotchange stalled storage submit suspend timeout timeupdate toggle transitionend unhandledrejection unload visibilitychange volumechange waiting webkitfullscreenchange webkitfullscreenerror wheel devicemotion deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected ';
+const WINDOW_REFLECTED = ' afterprint beforeprint beforeunload blur error focus hashchange languagechange load message messageerror offline online pagehide pagereveal pageshow pageswap popstate rejectionhandled resize scroll storage unhandledrejection unload ';
 const WINDOW_EVENTS = ' devicemotion deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected ';
 // Those that are no attributes of elements; `Document` and `Element` have a
 // few of their own.
-const NOT_OF_ELEMENTS = ' pointerlockchange pointerlockerror afterprint beforeprint beforeunload focusin focusout fullscreenchange fullscreenerror hashchange languagechange loadend message messageerror offline online open pagehide pageshow popstate readystatechange rejectionhandled storage timeout unhandledrejection unload visibilitychange webkitfullscreenchange webkitfullscreenerror devicemotion deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected ';
+const NOT_OF_ELEMENTS = ' pointerlockchange pointerlockerror afterprint beforeprint beforeunload focusin focusout fullscreenchange fullscreenerror hashchange languagechange loadend message messageerror offline online open pagehide pagereveal pageshow pageswap popstate readystatechange rejectionhandled storage timeout unhandledrejection unload visibilitychange webkitfullscreenchange webkitfullscreenerror devicemotion deviceorientation deviceorientationabsolute gamepadconnected gamepaddisconnected ';
 const FULLSCREEN_EVENTS = ' fullscreenchange fullscreenerror webkitfullscreenchange webkitfullscreenerror ';
 const windowReflected = type => WINDOW_REFLECTED.includes(' ' + type + ' ');
 // The old names a trusted event reaches listeners by that have none for the
@@ -784,12 +785,12 @@ function invoke(t, ev, phase, wantCapture) {
     if (l.removed || l.capture !== wantCapture) continue;
     if (l.once) { l.removed = true; const i = list.indexOf(l); if (i >= 0) list.splice(i, 1); }
     s.passive = l.passive;
+    const cb = l.cb;
     try {
-      const cb = l.cb;
       if (typeof cb === 'function') cb.call(t, ev);
       else if (cb && typeof cb.handleEvent === 'function') cb.handleEvent(ev);
     } catch (e) {
-      report(e);
+      if (!N.reportIn(cb, e)) report(e);
     }
     s.passive = false;
     if (s.stopImm) break;
@@ -1348,15 +1349,15 @@ defineProps(Document.prototype, Object.assign({
   createComment(s) { return wrap(N.createComment(String(s))); },
   createDocumentFragment() { return wrap(N.createFragment()); },
   getElementById(v) { return wrap(N.byIdIn(docScope(this), String(v))); },
-  // A loaded frame document gets a script-created parser (`wc` chunk).
+  // A loaded document gets a script-created parser (`wc` chunk).
   write(...parts) {
     const s = parts.join(''), r = N.write(s);
     if (r === 4) { epoch++; sweepDirty = true; }
     else if (r > 1 && this === document) { loadChunk('wc'); I.docWrite(s, r === 3); } else if (!r) N.consoleWarn('document.write() after the document finished parsing is ignored.');
   },
   writeln(...parts) { this.write(parts.join('') + '\n'); },
-  open() { if (this === document && N.frameIsFrame()) { loadChunk('wc'); I.docOpen(); } return this; },
-  close() { if (this === document && N.frameIsFrame()) { loadChunk('wc'); I.docClose(); } },
+  open() { if (this === document && N.docOpens()) { loadChunk('wc'); I.docOpen(); } return this; },
+  close() { if (this === document && N.docOpens()) { loadChunk('wc'); I.docClose(); } },
 }, parentNodeMixin));
 class HTMLDocument extends Document { constructor() { illegal(); } }
 defineProps(Document, { parseHTMLUnsafe(html) { loadChunk('dom'); return I.parseHTML(html); } });
@@ -1402,6 +1403,7 @@ I.docFrames = () => N.frameList().filter(e => {
 // remove closing dialogs and toasts). Rows: [node, name, transition,
 // delay s, duration s, iterations].
 // (The `dom` chunk dispatches them.)
+I.trusted = makeTrusted;
 I.motion = (rows, later) => { loadChunk('dom'); I.motionEvents(rows, { addTimer, clearTimer, makeTrusted, dispatch }, later); };
 I.userSelection = (a, ao, f, fo) => { loadChunk('range'); I.setUserSelection(a, ao, f, fo); };
 I.edit = (command, data, caret) => { loadChunk('editing'); return I.editCommand(command, data, caret); };
@@ -1475,7 +1477,7 @@ I.runTimer = id => {
   const t = timerCbs.get(id);
   if (!t) return;
   if (!t.repeat) timerCbs.delete(id);
-  t.cb.apply(G, t.args);
+  try { t.cb.apply(G, t.args); } catch (e) { if (!N.reportIn(t.cb, e)) throw e; }
 };
 const rafs = new Map();
 let rafSeq = 0;
@@ -1526,15 +1528,15 @@ const viewportProp = i => () => N.viewport()[i];
 I.frameKept = id => N.connected(id);
 I.frameShown = id => N.connected(id) && N.rects(id).length > 0;
 I.windowSize = () => { const own = N.fromParent('windowSize'); if (own) return own; const v = N.viewport(); return [v[0], v[1] + 76]; };
-const frameGone = () => N.frameIsFrame() && N.fromParent('frameKept') === false;
+const frameGone = () => (N.frameIsFrame() && N.fromParent('frameKept') === false) || N.contextClosed(N.context());
 // A frame without a box has no viewport.
 // (Asked with every size of the window; a document stays a frame's or not.)
 let framed;
 const frameHidden = I.frameHidden = () => (framed ??= N.frameIsFrame()) && N.fromParent('frameShown') === false;
 getters(G, {
   window() { return G; },
-  // (A removed frame has neither, and is closed.)
-  top() { if (!N.frameIsFrame()) return G; if (frameGone()) return null; loadChunk('wc'); return I.topWindow(); },
+  // (A removed frame and a closed window have neither, and are closed.)
+  top() { if (frameGone()) return null; if (!N.frameIsFrame()) return G; loadChunk('wc'); return I.topWindow(); },
   opener: [function () { loadChunk('win'); return I.openerGet(); }, function (v) { loadChunk('win'); I.openerSet(v); }],
   frameElement() { return frameGone() ? null : N.frameElement(); },
   name: [function () { return N.frameName(); }, function (v) { N.setFrameName(String(v)); }],
@@ -1547,8 +1549,8 @@ const REPLACED = {
   __proto__: null,
   self() { return G; },
   frames() { syncFrames(); return G; },
-  parent() { if (!N.frameIsFrame()) return G; if (frameGone()) return null; loadChunk('wc'); return I.parentWindow(); },
-  length() { return syncFrames(); },
+  parent() { if (frameGone()) return null; if (!N.frameIsFrame()) return G; loadChunk('wc'); return I.parentWindow(); },
+  length() { return frameGone() ? 0 : syncFrames(); },
   origin() { return N.origin(); },
   clientInformation() { return G.navigator; },
   // Whole CSS px, truncated (Chrome's `long`; zoomed viewports are
@@ -1606,12 +1608,11 @@ const windowFns = {
   prompt(msg, def) { return N.dialog(2, msg === undefined ? '' : String(msg), def === undefined ? '' : String(def)); },
   print() { I.print(); },
   stop() {},
-  focus() {},
+  focus() { N.contextFocus(N.context()); },
   blur() {},
   captureEvents() {},
   releaseEvents() {},
-  // Only a script-opened tab closes (the shell checks).
-  close() { N.windowClose(-1); },
+  close() { N.contextClose(N.context()); },
   moveTo() {},
   moveBy() {},
   resizeTo() {},
@@ -1623,7 +1624,7 @@ const windowFns = {
     if (el !== null && typeof el === 'object' && el[OWNER] != null && el[OWNER] !== DOCID) { const w = el.ownerDocument.defaultView; if (w && w !== G) return w.getComputedStyle(el, pseudo); }
     if (el === null || typeof el !== 'object' || !(ID in el) || N.kind(el[ID]) !== 1) throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.");
     const id = el[ID];
-    let p = pseudo == null ? null : String(pseudo).replace(/^:+/, '').toLowerCase();
+    let p = pseudo == null ? null : String(pseudo).replace(/^:+/, '');
     if (p === '') p = null;
     loadChunk('dom');
     return I.styleDecl(id, true, p);
@@ -1712,7 +1713,8 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'intl Intl;'
   + 'xml XMLDocument XPathEvaluator XPathExpression XPathResult;'
   + 'urlpattern URLPattern;'
-  + 'misc Touch TouchList TouchEvent DeviceMotionEvent DeviceMotionEventAcceleration DeviceMotionEventRotationRate DeviceOrientationEvent DataTransferItem DataTransferItemList CaretPosition CommandEvent CloseWatcher ViewTransition ViewTransitionTypeSet QuotaExceededError TaskPriorityChangeEvent WebGLContextEvent;'
+  + 'transition ViewTransition ViewTransitionTypeSet PageSwapEvent PageRevealEvent;'
+  + 'misc Touch TouchList TouchEvent DeviceMotionEvent DeviceMotionEventAcceleration DeviceMotionEventRotationRate DeviceOrientationEvent DataTransferItem DataTransferItemList CaretPosition CommandEvent CloseWatcher QuotaExceededError TaskPriorityChangeEvent WebGLContextEvent;'
   + 'win ErrorEvent FocusEvent InputEvent HashChangeEvent PopStateEvent PromiseRejectionEvent CryptoKey SubtleCrypto PerformanceNavigationTiming PerformanceResourceTiming PerformancePaintTiming PerformanceTiming IdleDeadline DOMStringList SpeechSynthesisEvent SpeechSynthesisErrorEvent webkitRequestAnimationFrame webkitCancelAnimationFrame;'
   + 'dom DOMRectList FontFaceSetLoadEvent WebKitCSSMatrix;'
   + 'named Image Audio Option;'
@@ -1721,7 +1723,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'extra ResizeObserverSize WebKitMutationObserver;'
   + 'forms HTMLAllCollection HTMLFormControlsCollection HTMLOptionsCollection;'
   + 'media TextTrack TextTrackCue TextTrackCueList TextTrackList TrackEvent VTTCue;'
-  + 'wc AnimationPlaybackEvent CSSConditionRule CSSPropertyRule CSSScopeRule CSSNestedDeclarations CSSStartingStyleRule CSSCounterStyleRule CSSFontPaletteValuesRule CSSViewTransitionRule CSSPositionTryRule;'
+  + 'wc AnimationPlaybackEvent CSSConditionRule CSSPropertyRule CSSScopeRule CSSNestedDeclarations CSSStartingStyleRule CSSCounterStyleRule CSSFontPaletteValuesRule CSSViewTransitionRule CSSPositionTryRule CSSFunctionRule CSSFunctionDeclarations;'
   + 'svg SVGAnimatedEnumeration SVGAnimatedNumber SVGAnimatedTransformList SVGMetadataElement SVGPreserveAspectRatio SVGTransformList;'
   + 'svgmore SVGAngle SVGAnimatedBoolean SVGAnimatedInteger SVGAnimatedNumberList SVGNumber SVGNumberList SVGPointList SVGStringList SVGUnitTypes SVGComponentTransferFunctionElement SVGFEBlendElement SVGFEColorMatrixElement SVGFEComponentTransferElement SVGFECompositeElement SVGFEConvolveMatrixElement SVGFEDiffuseLightingElement SVGFEDisplacementMapElement SVGFEDistantLightElement SVGFEDropShadowElement SVGFEFloodElement SVGFEFuncAElement SVGFEFuncBElement SVGFEFuncGElement SVGFEFuncRElement SVGFEGaussianBlurElement SVGFEImageElement SVGFEMergeElement SVGFEMergeNodeElement SVGFEMorphologyElement SVGFEOffsetElement SVGFEPointLightElement SVGFESpecularLightingElement SVGFESpotLightElement SVGFETileElement SVGFETurbulenceElement;'
   + 'trusted trustedTypes TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory;'
@@ -1748,7 +1750,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'idb indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRecord IDBVersionChangeEvent;'
   + 'ws WebSocket EventSource CloseEvent;'
   + 'rtc RTCPeerConnection webkitRTCPeerConnection RTCSessionDescription RTCIceCandidate RTCDataChannel RTCDataChannelEvent RTCPeerConnectionIceEvent RTCPeerConnectionIceErrorEvent RTCCertificate RTCStatsReport RTCSctpTransport RTCDtlsTransport RTCIceTransport RTCError RTCErrorEvent RTCRtpSender RTCRtpReceiver RTCRtpTransceiver RTCTrackEvent MediaStreamEvent;'
-  + 'mstream MediaStream webkitMediaStream MediaStreamTrack MediaStreamTrackAudioStats MediaStreamTrackVideoStats MediaStreamTrackEvent OverconstrainedError CanvasCaptureMediaStreamTrack;'
+  + 'mstream MediaStream webkitMediaStream MediaStreamTrack MediaStreamTrackAudioStats MediaStreamTrackVideoStats MediaStreamTrackEvent OverconstrainedError CanvasCaptureMediaStreamTrack CaptureController;'
   + 'recorder MediaRecorder BlobEvent;' +
   'webgl WebGLRenderingContext WebGL2RenderingContext WebGLObject WebGLBuffer WebGLTexture WebGLShader WebGLProgram WebGLFramebuffer WebGLRenderbuffer WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLVertexArrayObject WebGLSampler WebGLQuery WebGLSync WebGLTransformFeedback;'
   + 'sw ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration;'
@@ -1988,7 +1990,6 @@ I.mediaControl = (id, kind, value) => { loadChunk('media'); if (I.mediaReady) I.
 I.mediaEvents = (id, events) => { loadChunk('media'); if (I.mediaReady) I.mediaEvents(id, events); };
 I.cspViolation = (id, init) => { loadChunk('win'); I.violationEvent(id >= 0 && N.connected(id) ? wrap(id) : document, init); };
 // `message` events from another realm (`ScriptContext::deliver_message`).
-I.deliverMessage = (json, origin, fromParent, frame, sibling, win) => { loadChunk('win'); I.winDeliverMessage(json, origin, fromParent, frame, sibling, win); };
-I.popupClosed = h => { loadChunk('wc'); I.wcPopupClosed(h); };
+I.deliverMessage = (json, origin, from) => { loadChunk('win'); I.winDeliverMessage(json, origin, from); };
 I;
 }

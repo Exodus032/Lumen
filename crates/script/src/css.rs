@@ -260,6 +260,25 @@ fn lpa(v: LengthPercentageAuto, auto: &str) -> String {
         LengthPercentageAuto::MinContent => "min-content".to_owned(),
         LengthPercentageAuto::MaxContent => "max-content".to_owned(),
         LengthPercentageAuto::FitContent => "fit-content".to_owned(),
+        LengthPercentageAuto::Size(basis, c) => {
+            let part = match c.percent {
+                1.0 => "size".to_owned(),
+                n => format!("{} * size", num(n)),
+            };
+            let sum = match c.px {
+                0.0 => part,
+                v if v < 0.0 => format!("{part} - {}", px(-v)),
+                v => format!("{} + {part}", px(v)),
+            };
+            let mut sum = sum;
+            if c.min_px.is_finite() && !(c.min_px == 0.0 && c.px >= 0.0) {
+                sum = format!("max({sum}, {})", px(c.min_px));
+            }
+            if c.max_px.is_finite() {
+                sum = format!("min({sum}, {})", px(c.max_px));
+            }
+            format!("calc-size({}, {sum})", lpa(basis.size(), auto))
+        }
     }
 }
 
@@ -620,6 +639,20 @@ pub(crate) fn canonical(prop: &str) -> &str {
     }
 }
 
+/// The property `-webkit-border-start` and its like stand for.
+fn old_border(prop: &str) -> Option<String> {
+    let rest = prop.strip_prefix("-webkit-border-")?;
+    let (side, part) = rest.split_at(rest.find('-').unwrap_or(rest.len()));
+    let side = match side {
+        "start" => "inline-start",
+        "end" => "inline-end",
+        "before" => "block-start",
+        "after" => "block-end",
+        _ => return None,
+    };
+    Some(format!("border-{side}{part}"))
+}
+
 /// Resolved value of `prop` for an element with style `s` and (if rendered)
 /// first border box `rect`. `None` for unknown properties.
 pub(crate) fn value(s: &ComputedStyle, prop: &str, rect: Option<Rect>) -> Option<String> {
@@ -636,6 +669,9 @@ pub(crate) fn value_of(
     padding: Option<lumen_common::geom::EdgeSizes>,
     replaced: bool,
 ) -> Option<String> {
+    if let Some(name) = old_border(prop) {
+        return value(s, &name, rect);
+    }
     // Used sizes for rendered boxes (what browsers report for width/height).
     let used = |border_box: f32, horizontal: bool| -> String {
         if s.box_sizing == lumen_common::style::BoxSizing::BorderBox {
@@ -814,14 +850,14 @@ pub(crate) fn value_of(
                 String::new()
             }
         }
-        "column-rule" => {
-            let style = value(s, "column-rule-style", rect)?;
-            let mut out = value(s, "column-rule-width", rect)?;
+        "column-rule" | "row-rule" => {
+            let style = value(s, &format!("{prop}-style"), rect)?;
+            let mut out = value(s, &format!("{prop}-width"), rect)?;
             if style != "none" {
                 out.push(' ');
                 out.push_str(&style);
             }
-            format!("{out} {}", value(s, "column-rule-color", rect)?)
+            format!("{out} {}", value(s, &format!("{prop}-color"), rect)?)
         }
         "margin-block"
         | "margin-inline"
@@ -841,6 +877,45 @@ pub(crate) fn value_of(
                 (format!("{prop}-start"), format!("{prop}-end"))
             };
             let (a, b) = (value(s, &a, rect)?, value(s, &b, rect)?);
+            if a == b { a } else { format!("{a} {b}") }
+        }
+        "corner-shape" => {
+            let at = |n: &str| value(s, &format!("corner-{n}-shape"), rect);
+            collapse4([
+                at("top-left")?,
+                at("top-right")?,
+                at("bottom-right")?,
+                at("bottom-left")?,
+            ])
+        }
+        "border-block-color"
+        | "border-block-style"
+        | "border-block-width"
+        | "border-inline-color"
+        | "border-inline-style"
+        | "border-inline-width" => {
+            let (side, part) = prop.rsplit_once('-')?;
+            let a = value(s, &format!("{side}-start-{part}"), rect)?;
+            let b = value(s, &format!("{side}-end-{part}"), rect)?;
+            if a == b { a } else { format!("{a} {b}") }
+        }
+        "corner-block-start-shape" => value(s, "corner-top-shape", rect)?,
+        "corner-block-end-shape" => value(s, "corner-bottom-shape", rect)?,
+        "corner-inline-start-shape" => value(s, "corner-left-shape", rect)?,
+        "corner-inline-end-shape" => value(s, "corner-right-shape", rect)?,
+        "corner-start-start-shape" => value(s, "corner-top-left-shape", rect)?,
+        "corner-start-end-shape" => value(s, "corner-top-right-shape", rect)?,
+        "corner-end-start-shape" => value(s, "corner-bottom-left-shape", rect)?,
+        "corner-end-end-shape" => value(s, "corner-bottom-right-shape", rect)?,
+        "corner-top-shape" | "corner-right-shape" | "corner-bottom-shape" | "corner-left-shape" => {
+            let (a, b) = match prop {
+                "corner-top-shape" => ("top-left", "top-right"),
+                "corner-right-shape" => ("top-right", "bottom-right"),
+                "corner-bottom-shape" => ("bottom-left", "bottom-right"),
+                _ => ("top-left", "bottom-left"),
+            };
+            let at = |n: &str| value(s, &format!("corner-{n}-shape"), rect);
+            let (a, b) = (at(a)?, at(b)?);
             if a == b { a } else { format!("{a} {b}") }
         }
         "scroll-margin" | "scroll-padding" => {
@@ -1617,7 +1692,10 @@ pub(crate) fn value_of(
         "backdrop-filter" => filters(&s.backdrop_filter),
         "clip-path" => s.clip_path.as_deref().map_or("none".into(), clip_path),
         "mix-blend-mode" => kebab(s.mix_blend_mode),
-        "isolation" => if s.isolate { "isolate" } else { "auto" }.into(),
+        "isolation" => match s.property_text("isolation") {
+            Some(t) => t.to_string(),
+            None => if s.isolate { "isolate" } else { "auto" }.into(),
+        },
         "backface-visibility" => if s.backface_hidden {
             "hidden"
         } else {
@@ -1926,6 +2004,75 @@ fn clip_path(c: &ClipPath) -> String {
                 .join(", ")
         ),
         ClipPath::Path { d, .. } => format!("path({d:?})"),
+        ClipPath::Shape {
+            even,
+            from,
+            commands,
+        } => {
+            use lumen_common::shape::{Control, ControlOrigin, ShapeCommand as C};
+            let two = |p: &(LengthPercentage, LengthPercentage)| format!("{} {}", lp(p.0), lp(p.1));
+            let way = |by: &bool| if *by { "by" } else { "to" };
+            let control = |c: &Control<LengthPercentage>| {
+                let from = match c.from {
+                    None => "",
+                    Some(ControlOrigin::Start) => " from start",
+                    Some(ControlOrigin::End) => " from end",
+                    Some(ControlOrigin::Origin) => " from origin",
+                };
+                format!("{}{from}", two(&c.at))
+            };
+            let command = |c: &C<LengthPercentage>| match c {
+                C::Move { by, to } => format!("move {} {}", way(by), two(to)),
+                C::Line { by, to } => format!("line {} {}", way(by), two(to)),
+                C::Horizontal { by, to } => format!("hline {} {}", way(by), lp(*to)),
+                C::Vertical { by, to } => format!("vline {} {}", way(by), lp(*to)),
+                C::Curve {
+                    by,
+                    to,
+                    first,
+                    second,
+                } => {
+                    let second = second
+                        .as_ref()
+                        .map_or(String::new(), |c| format!(" / {}", control(c)));
+                    format!(
+                        "curve {} {} with {}{second}",
+                        way(by),
+                        two(to),
+                        control(first)
+                    )
+                }
+                C::Smooth { by, to, second } => {
+                    let second = second
+                        .as_ref()
+                        .map_or(String::new(), |c| format!(" with {}", control(c)));
+                    format!("smooth {} {}{second}", way(by), two(to))
+                }
+                C::Arc {
+                    by,
+                    to,
+                    radii,
+                    clockwise,
+                    large,
+                    rotate,
+                } => {
+                    let mut out = format!("arc {} {} of {}", way(by), two(to), lp(radii.0));
+                    if radii.0 != radii.1 {
+                        out.push_str(&format!(" {}", lp(radii.1)));
+                    }
+                    out.push_str(if *clockwise { " cw" } else { "" });
+                    out.push_str(if *large { " large" } else { "" });
+                    if *rotate != 0.0 {
+                        out.push_str(&format!(" rotate {}deg", num(*rotate)));
+                    }
+                    out
+                }
+                C::Close => "close".to_owned(),
+            };
+            let commands: Vec<String> = commands.iter().map(command).collect();
+            let rule = if *even { "evenodd " } else { "" };
+            format!("shape({rule}from {}, {})", two(from), commands.join(", "))
+        }
     }
 }
 
@@ -2399,12 +2546,14 @@ mod tests {
                 duration: 0.3,
                 delay: 0.0,
                 timing: TimingFunction::CubicBezier(0.4, 0.0, 0.2, 1.0),
+                discrete: false,
             },
             TransitionItem {
                 property: Arc::from("transform"),
                 duration: 1.0,
                 delay: 0.0,
                 timing: TimingFunction::Ease,
+                discrete: false,
             },
         ]));
         assert_eq!(value(&s, "transition-duration", None).unwrap(), "0.3s, 1s");

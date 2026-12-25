@@ -25,6 +25,9 @@ pub struct TabActivity {
     /// peer: never discarded (a page would stop making sound, a call would
     /// end).
     pub audible: bool,
+    /// The tabs with this number hold on to each other (a page and the
+    /// windows it opened): they stay, or go, together.
+    pub family: u64,
 }
 
 /// Tabs to shut down now: expired hidden tabs first, then the least recently
@@ -35,6 +38,7 @@ pub fn tabs_to_discard(
     max_live: usize,
     timeout: Duration,
 ) -> Vec<TabId> {
+    let tabs = &together(tabs);
     let mut discard = Vec::new();
     let mut keep: Vec<&TabActivity> = Vec::new();
     for t in tabs.iter().filter(|t| t.live) {
@@ -56,20 +60,40 @@ pub fn tabs_to_discard(
                 .then(b.audible.cmp(&a.audible))
                 .then(b.last_used.cmp(&a.last_used))
         });
+        let (stay, go) = keep.split_at(max_live.max(1));
         discard.extend(
-            keep[max_live.max(1)..]
-                .iter()
+            go.iter()
                 .filter(|t| !t.visible && !t.audible)
+                .filter(|t| stay.iter().all(|s| s.family != t.family))
                 .map(|t| t.id),
         );
     }
     discard
 }
 
+/// The tabs as active as the most active one of their family.
+fn together(tabs: &[TabActivity]) -> Vec<TabActivity> {
+    let share = |t: &TabActivity| {
+        let family = || tabs.iter().filter(|o| o.live && o.family == t.family);
+        TabActivity {
+            visible: family().any(|o| o.visible),
+            audible: family().any(|o| o.audible),
+            last_used: family().map(|o| o.last_used).max().unwrap_or(t.last_used),
+            hidden_since: match family().any(|o| o.hidden_since.is_none()) {
+                true => None,
+                false => family().filter_map(|o| o.hidden_since).max(),
+            },
+            ..*t
+        }
+    };
+    tabs.iter().map(share).collect()
+}
+
 /// When the next hidden-timeout discard is due, if any (`None` also when
 /// the timeout is too long to represent, e.g. `Duration::MAX` = never).
 pub fn next_deadline(tabs: &[TabActivity], timeout: Duration) -> Option<Instant> {
-    tabs.iter()
+    together(tabs)
+        .iter()
         .filter(|t| t.live && !t.visible && !t.audible)
         .filter_map(|t| t.hidden_since)
         .min()
@@ -95,7 +119,32 @@ mod tests {
             last_used: now - Duration::from_secs(used_ago),
             hidden_since: hidden_ago.map(|s| now - Duration::from_secs(s)),
             audible: false,
+            family: id,
         }
+    }
+
+    #[test]
+    fn a_page_and_its_windows_go_together() {
+        let now = Instant::now() + Duration::from_secs(86_400);
+        let mut tabs = [
+            tab(1, true, false, 5000, Some(5000), now),
+            tab(2, true, true, 0, None, now),
+            tab(3, true, false, 1, Some(1), now),
+        ];
+        // The opener of the window in front stays, however long it is hidden.
+        tabs[0].family = 2;
+        assert_eq!(tabs_to_discard(&tabs, now, 1, HIDDEN_TIMEOUT), [TabId(3)]);
+        assert_eq!(
+            next_deadline(&tabs, HIDDEN_TIMEOUT),
+            Some(now + HIDDEN_TIMEOUT - Duration::from_secs(1))
+        );
+        // Both long hidden, both go.
+        tabs[1].visible = false;
+        tabs[1].hidden_since = Some(now - Duration::from_secs(4000));
+        tabs[2].visible = true;
+        tabs[2].hidden_since = None;
+        let gone = tabs_to_discard(&tabs, now, 3, HIDDEN_TIMEOUT);
+        assert_eq!(gone, [TabId(1), TabId(2)]);
     }
 
     #[test]

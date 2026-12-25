@@ -84,6 +84,11 @@ const SHORTHANDS: &[Sh] = &[
     sh!("inset": "top" "right" "bottom" "left"),
     sh!("scroll-margin": "scroll-margin-top" "scroll-margin-right" "scroll-margin-bottom" "scroll-margin-left"),
     sh!("scroll-padding": "scroll-padding-top" "scroll-padding-right" "scroll-padding-bottom" "scroll-padding-left"),
+    sh!("corner-shape": "corner-top-left-shape" "corner-top-right-shape" "corner-bottom-right-shape" "corner-bottom-left-shape"),
+    sh!("corner-top-shape": "corner-top-left-shape" "corner-top-right-shape"),
+    sh!("corner-right-shape": "corner-top-right-shape" "corner-bottom-right-shape"),
+    sh!("corner-bottom-shape": "corner-bottom-left-shape" "corner-bottom-right-shape"),
+    sh!("corner-left-shape": "corner-top-left-shape" "corner-bottom-left-shape"),
     sh!("margin-block": "margin-block-start" "margin-block-end"),
     sh!("margin-inline": "margin-inline-start" "margin-inline-end"),
     sh!("padding-block": "padding-block-start" "padding-block-end"),
@@ -124,6 +129,7 @@ const SHORTHANDS: &[Sh] = &[
     sh!("outline": "outline-width" "outline-style" "outline-color"),
     sh!("-webkit-text-stroke": "-webkit-text-stroke-width" "-webkit-text-stroke-color"),
     sh!("column-rule": "column-rule-width" "column-rule-style" "column-rule-color"),
+    sh!("row-rule": "row-rule-width" "row-rule-style" "row-rule-color"),
     sh!("columns": "column-width" "column-count" "column-height" "column-wrap"),
     sh!("border-spacing": "-webkit-border-horizontal-spacing" "-webkit-border-vertical-spacing"),
     sh!("background": "background-image" "background-position-x" "background-position-y" "background-size"
@@ -214,6 +220,18 @@ pub(crate) fn alias(name: &str) -> &str {
         "-webkit-padding-before" => "padding-block-start",
         "-webkit-padding-after" => "padding-block-end",
         "-webkit-border-start" => "border-inline-start",
+        "-webkit-border-start-color" => "border-inline-start-color",
+        "-webkit-border-start-style" => "border-inline-start-style",
+        "-webkit-border-start-width" => "border-inline-start-width",
+        "-webkit-border-end-color" => "border-inline-end-color",
+        "-webkit-border-end-style" => "border-inline-end-style",
+        "-webkit-border-end-width" => "border-inline-end-width",
+        "-webkit-border-before-color" => "border-block-start-color",
+        "-webkit-border-before-style" => "border-block-start-style",
+        "-webkit-border-before-width" => "border-block-start-width",
+        "-webkit-border-after-color" => "border-block-end-color",
+        "-webkit-border-after-style" => "border-block-end-style",
+        "-webkit-border-after-width" => "border-block-end-width",
         "-webkit-border-end" => "border-inline-end",
         "-webkit-border-before" => "border-block-start",
         "-webkit-border-after" => "border-block-end",
@@ -225,6 +243,14 @@ pub(crate) fn alias(name: &str) -> &str {
         "-webkit-max-logical-height" => "max-block-size",
         "-webkit-box-decoration-break" => "box-decoration-break",
         "-webkit-app-region" => "app-region",
+        "corner-start-start-shape" => "corner-top-left-shape",
+        "corner-start-end-shape" => "corner-top-right-shape",
+        "corner-end-start-shape" => "corner-bottom-left-shape",
+        "corner-end-end-shape" => "corner-bottom-right-shape",
+        "corner-block-start-shape" => "corner-top-shape",
+        "corner-block-end-shape" => "corner-bottom-shape",
+        "corner-inline-start-shape" => "corner-left-shape",
+        "corner-inline-end-shape" => "corner-right-shape",
         "word-wrap" => "overflow-wrap",
         "grid-gap" => "gap",
         "grid-row-gap" => "row-gap",
@@ -467,7 +493,10 @@ pub fn expand(
                 .collect(),
         );
     }
-    if lower.contains("var(") || lower.contains("env(") {
+    if name != "content" && crate::subst::contains(value) != crate::subst::Contains::Nothing
+        || lower.contains("var(")
+        || lower.contains("env(")
+    {
         return Some(match sh {
             Some(s) => s
                 .longhands
@@ -658,7 +687,8 @@ fn shorthand_value(sh: &Sh, vals: &[&str]) -> Option<String> {
         let (owner, text) = first.split_once(PENDING)?;
         return (owner == sh.name && vals.iter().all(|v| *v == vals[0])).then(|| text.to_owned());
     }
-    if vals.iter().any(|v| v.to_ascii_lowercase().contains("var(")) {
+    let held = |v: &&str| crate::subst::contains(v) == crate::subst::Contains::Anything;
+    if vals.iter().any(held) {
         return None;
     }
     // CSS-wide keywords: all longhands the same one.
@@ -918,14 +948,18 @@ fn border_triple(
 fn shorthand_slots(sh: &Sh, c: &[Comp<'_>]) -> Option<Vec<Slot>> {
     let name = sh.name;
     match name {
-        "margin" | "padding" | "inset" | "scroll-margin" | "scroll-padding" | "border-width"
-        | "border-style" | "border-color" => box4(c),
+        "margin" | "padding" | "inset" | "scroll-margin" | "scroll-padding" | "corner-shape"
+        | "border-width" | "border-style" | "border-color" => box4(c),
         "margin-block"
         | "margin-inline"
         | "padding-block"
         | "padding-inline"
         | "inset-block"
         | "inset-inline"
+        | "corner-top-shape"
+        | "corner-right-shape"
+        | "corner-bottom-shape"
+        | "corner-left-shape"
         | "scroll-margin-block"
         | "scroll-margin-inline"
         | "scroll-padding-block"
@@ -962,7 +996,8 @@ fn shorthand_slots(sh: &Sh, c: &[Comp<'_>]) -> Option<Vec<Slot>> {
         | "border-block-end"
         | "border-inline-start"
         | "border-inline-end"
-        | "column-rule" => {
+        | "column-rule"
+        | "row-rule" => {
             let (w, s, col) = border_triple(c, false)?;
             Some(vec![
                 or_init(w, "medium"),
@@ -2191,14 +2226,20 @@ fn fold(sh: &Sh, vals: &[&str]) -> Option<String> {
     let t: Vec<&str> = vals.iter().map(|v| strip(v).0).collect();
     let implicit: Vec<bool> = vals.iter().map(|v| strip(v).1).collect();
     match sh.name {
-        "margin" | "padding" | "inset" | "scroll-margin" | "scroll-padding" | "border-width"
-        | "border-style" | "border-color" => Some(collapse4([t[0], t[1], t[2], t[3]])),
+        "margin" | "padding" | "inset" | "scroll-margin" | "scroll-padding" | "corner-shape"
+        | "border-width" | "border-style" | "border-color" => {
+            Some(collapse4([t[0], t[1], t[2], t[3]]))
+        }
         "margin-block"
         | "margin-inline"
         | "padding-block"
         | "padding-inline"
         | "inset-block"
         | "inset-inline"
+        | "corner-top-shape"
+        | "corner-right-shape"
+        | "corner-bottom-shape"
+        | "corner-left-shape"
         | "scroll-margin-block"
         | "scroll-margin-inline"
         | "scroll-padding-block"
@@ -2242,7 +2283,9 @@ fn fold(sh: &Sh, vals: &[&str]) -> Option<String> {
             }
             side_text(t[0], t[4], t[8])
         }
-        "column-rule" => Some(side_text(t[0], t[1], t[2]).unwrap_or_else(|| "medium".into())),
+        "column-rule" | "row-rule" => {
+            Some(side_text(t[0], t[1], t[2]).unwrap_or_else(|| "medium".into()))
+        }
         "outline" => {
             let parts: Vec<&str> = (0..3).filter(|&i| !implicit[i]).map(|i| t[i]).collect();
             Some(if parts.is_empty() {

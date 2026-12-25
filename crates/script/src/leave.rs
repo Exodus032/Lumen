@@ -157,6 +157,13 @@ pub(crate) fn ask(shared: &Rc<Shared>, reload: bool, show: bool) -> Leave {
     }
     let mut realms = Vec::new();
     family(shared, &mut realms);
+    // (Those of this origin in frames of another.)
+    let below = shared.host.borrow().contexts_below();
+    for frame in below {
+        if let Some(frame) = shared.realms.shared_of_context(frame) {
+            family(&frame, &mut realms);
+        }
+    }
     let mut deadline = Instant::now() + ASK_LIMIT;
     let elsewhere: Vec<_> = realms
         .iter()
@@ -259,6 +266,7 @@ pub(crate) fn unload(shared: &Rc<Shared>) {
 /// `nodes` leave the document `shared`: so do the documents of the frames
 /// among them and in them.
 pub(crate) fn removing(shared: &Rc<Shared>, nodes: &[NodeId]) {
+    shared.host.borrow_mut().detach_frames(nodes);
     if shared.frame_docs.borrow().is_empty() {
         return;
     }

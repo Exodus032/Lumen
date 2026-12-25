@@ -26,7 +26,7 @@ dl, dt, dd, ol, ul, menu, dir, fieldset, details, summary, optgroup, frameset, f
   display: block;
 }
 
-:root { color: CanvasText; }
+:root { color: CanvasText; view-transition-name: root; }
 body { margin: 8px; }
 blockquote, figure, listing, p, plaintext, pre, xmp { margin-block: 1em; }
 blockquote, figure { margin-inline: 40px; }
@@ -40,6 +40,7 @@ dialog {
 }
 /* Open dialogs and popovers are painted in the top layer (above every
    stacking context); Chrome centers them with inset 0 + auto margins. */
+:is(dialog:modal, [popover]:popover-open, :fullscreen) { overlay: auto !important; }
 dialog:modal {
   position: fixed; inset-block: 0; overflow: auto;
   max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em);
@@ -75,7 +76,79 @@ ol { list-style-type: decimal; }
 details > summary:first-of-type { display: list-item; list-style: disclosure-closed inside; }
 details[open] > summary:first-of-type { list-style-type: disclosure-open; }
 /* A closed <details> shows only its summary. */
-details:not([open]) > :not(summary:first-of-type) { display: none !important; }
+details:not([open]):not(:-internal-wrapped) > :not(summary:first-of-type) { display: none !important; }
+::details-content { display: block; }
+details:not([open])::details-content { content-visibility: hidden; }
+/* Pseudo-elements that are boxes of their own (crates/page/src/boxes.rs). */
+::scroll-marker-group { display: block; contain: size layout !important; }
+::scroll-marker { cursor: pointer; color: -webkit-link; text-decoration: underline; }
+::scroll-button(*) {
+  display: inline-block; box-sizing: border-box; appearance: auto;
+  padding: 1px 6px; border: 2px outset ButtonBorder; text-align: center;
+  font: 13.3333px Arial; cursor: default; user-select: none; letter-spacing: normal;
+  background-color: ButtonFace; color: ButtonText;
+}
+::scroll-button(*):disabled {
+  color: rgba(16, 16, 16, 0.3); background-color: rgba(239, 239, 239, 0.3);
+  border-color: rgba(118, 118, 118, 0.3);
+}
+/* A select with `appearance: base-select`. */
+select:-internal-wrapped {
+  display: inline-flex; gap: 0.5em; align-items: normal; box-sizing: border-box;
+  padding-block: 0.25em; padding-inline: 0.5em; border: 1px solid currentColor;
+  border-radius: 0.5em; background-color: transparent; color: inherit; font: inherit;
+  letter-spacing: inherit; word-spacing: inherit; text-align: start; white-space: normal;
+  min-inline-size: calc-size(auto, max(size, 24px));
+  min-block-size: calc-size(auto, max(size, 24px, 1lh));
+  user-select: none; overflow: visible; cursor: auto;
+}
+select:-internal-wrapped:enabled:hover {
+  background-color: color-mix(in lab, currentColor 10%, transparent);
+}
+select:-internal-wrapped:enabled:active {
+  background-color: color-mix(in lab, currentColor 20%, transparent);
+}
+select:-internal-wrapped:disabled { color: color-mix(in lab, currentColor 50%, transparent); }
+select:-internal-wrapped > button:first-child {
+  display: contents; interactivity: inert; appearance: none; background: none; border: 0; padding: 0; margin: 0;
+  font: inherit; color: inherit; text-align: inherit; cursor: inherit;
+  letter-spacing: inherit; word-spacing: inherit; box-sizing: content-box;
+}
+selectedcontent { display: block; }
+::picker-icon {
+  display: block; margin-inline-start: auto;
+  content: counter(-internal-none, disclosure-open);
+}
+::picker(select) {
+  display: none; position: fixed; inset: auto; box-sizing: border-box; margin: 0; padding: 0;
+  border: 1px solid; background-color: Canvas; color: CanvasText; overflow: auto;
+  width: fit-content; height: fit-content; min-inline-size: anchor-size(self-inline);
+  min-block-size: 1lh; max-block-size: stretch;
+  position-area: block-end span-inline-end;
+  position-try-order: most-block-size;
+  position-try-fallbacks: block-start span-inline-end, block-end span-inline-start,
+    block-start span-inline-start;
+}
+select:open::picker(select) { display: block; overlay: auto !important; }
+select:-internal-wrapped option {
+  display: flex; align-items: center; gap: 0.5em; white-space: nowrap; padding-block: 0;
+  padding-inline: 0.5em; min-inline-size: 24px; min-block-size: 24px;
+  font: inherit; cursor: auto;
+}
+select:-internal-wrapped option:not(:disabled):hover {
+  background-color: color-mix(in lab, currentColor 10%, transparent);
+}
+select:-internal-wrapped option:not(:disabled):active {
+  background-color: color-mix(in lab, currentColor 20%, transparent);
+}
+select:-internal-wrapped option:disabled {
+  color: color-mix(in lab, currentColor 50%, transparent);
+}
+select:-internal-wrapped :is(optgroup, legend) { font-weight: bold; }
+select:-internal-wrapped optgroup option { font-weight: normal; }
+::-optgroup-label { display: block; padding-inline: 0.5em; }
+option::checkmark { display: block; content: "\2713" / ""; }
+option:not(:checked)::checkmark { visibility: hidden; }
 
 /* Tables */
 table { display: table; box-sizing: border-box; text-indent: 0; border-collapse: separate; border-spacing: 2px; }

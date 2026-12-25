@@ -259,7 +259,7 @@ impl DocState {
 
 impl Engine {
     /// Change the selection of a drop-down (or single list box) to `option`.
-    fn choose_option(&mut self, select: NodeId, option: NodeId) {
+    pub(crate) fn choose_option(&mut self, select: NodeId, option: NodeId) {
         let Some(state) = self.state() else { return };
         let changed = state.borrow_mut().select_options(select, &[option]);
         if changed {
@@ -269,6 +269,9 @@ impl Engine {
 
     pub(crate) fn open_popup(&mut self, select: NodeId) {
         let Some(state) = self.state() else { return };
+        if crate::boxes::is_base_select(&state.borrow().doc, select) {
+            return self.open_base_picker(select);
+        }
         let popup = state.borrow_mut().open_popup(select);
         if let Some(popup) = popup {
             self.emit(EngineEvent::SelectPopup(Some(popup)));

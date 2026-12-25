@@ -97,6 +97,8 @@ pub(crate) struct Media {
     pub fid: Vec<(u32, u32)>,
     /// Send streams named by `a=rid`.
     pub rids: Vec<String>,
+    /// Layers the section's author wants to get (`a=simulcast:recv`).
+    pub takes: Vec<String>,
 }
 
 impl Default for Media {
@@ -120,6 +122,7 @@ impl Default for Media {
             ssrcs: Vec::new(),
             fid: Vec::new(),
             rids: Vec::new(),
+            takes: Vec::new(),
         }
     }
 }
@@ -444,6 +447,17 @@ fn media_line(media: &mut Media, name: &str, value: &str) -> Result<(), &'static
                 push(&mut media.rids, id.to_owned());
             }
         }
+        "simulcast" => {
+            // `send a;b recv c;~d,e`: of alternatives the first, paused or not.
+            let mut words = value.split(' ');
+            while let (Some(way), Some(list)) = (words.next(), words.next()) {
+                if way == "recv" {
+                    for id in list.split(';').filter_map(|l| l.split(',').next()) {
+                        push(&mut media.takes, id.trim_start_matches('~').to_owned());
+                    }
+                }
+            }
+        }
         _ => transport_line(&mut media.transport, name, value)?,
     }
     Ok(())
@@ -548,6 +562,12 @@ impl Writer {
             if !c.params.is_empty() {
                 line!(self, "a=fmtp:{} {}", c.payload, c.params);
             }
+        }
+        for rid in &m.rids {
+            line!(self, "a=rid:{rid} send");
+        }
+        if !m.rids.is_empty() {
+            line!(self, "a=simulcast:send {}", m.rids.join(";"));
         }
         for (a, b) in &m.fid {
             line!(self, "a=ssrc-group:FID {a} {b}");

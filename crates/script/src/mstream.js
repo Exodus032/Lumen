@@ -296,7 +296,13 @@ class MediaStreamTrack extends EventTarget {
   get muted() { return this[KEY].muted; }
   get readyState() { return this[KEY].ended ? 'ended' : 'live'; }
   get contentHint() { return this[KEY].hint; }
-  set contentHint(v) { v = String(v); if (v === '' || (this[KEY].kind === 'audio' ? ['speech', 'speech-recognition', 'music'] : ['motion', 'detail', 'text']).includes(v)) this[KEY].hint = v; }
+  set contentHint(v) {
+    const k = this[KEY], audio = k.kind === 'audio';
+    v = String(v);
+    if (v !== '' && !(audio ? ['speech', 'speech-recognition', 'music'] : ['motion', 'detail', 'text']).includes(v)) return;
+    k.hint = v;
+    if (!audio) T.hintTrack(k.h, v);
+  }
   // (Of pictures only a camera's are counted.)
   get stats() {
     const k = this[KEY];
@@ -361,11 +367,12 @@ const settingsOf = k => {
     const [, , w, h] = T.trackState(k.h);
     if (w) { out.width = w; out.height = h; out.aspectRatio = w / h; }
     out.frameRate = k.rate ?? k.sourceRate;
-    out.resizeMode = k.mode || 'none';
+    out.resizeMode = k.display ? scaled(k) ? 'crop-and-scale' : 'none' : k.mode || 'none';
   }
   return sorted(out);
 };
 const applyVideo = (k, cons) => {
+  if (k.display) return applyDisplay(k, cons);
   if (!Object.keys(cons).length) return null;
   const native = k.native || (() => { const [, , w, h] = T.trackState(k.h); return { w, h, r: k.sourceRate || 30 }; })();
   if (!native.w) return null;
@@ -377,7 +384,23 @@ const applyVideo = (k, cons) => {
 const setFormat = (k, got) => {
   k.mode = got.mode;
   k.rate = got.rate;
-  T.formatTrack(k.h, got.w, got.h, got.rate < got.f.r ? got.rate : 0);
+  T.formatTrack(k.h, got.w, got.h, got.rate < got.f.r ? got.rate : 0, false);
+};
+// A display's pictures keep their shape, whatever shape it takes: a size only
+// bounds them.
+const DISPLAY_RATE = 30, MAX_DISPLAY_RATE = 120;
+const scaled = k => { const [, , w, h, sw, sh] = T.trackState(k.h); return w !== sw || h !== sh; };
+const applyDisplay = (k, cons) => {
+  const [, , , , w, h] = T.trackState(k.h);
+  if (w) {
+    const got = chooseVideo([{ kind: 'videoinput', id: k.settings.deviceId, formats: [{ w, h, r: MAX_DISPLAY_RATE }] }], cons);
+    if (got.failed) return got.failed;
+  }
+  const most = (name, otherwise) => { const c = full(cons, name); return c.exact ?? Math.min(c.ideal ?? otherwise, c.max ?? Infinity); };
+  const side = name => Math.min(Math.max(most(name, Infinity), 2), MAX_SIDE);
+  k.rate = Math.min(Math.max(most('frameRate', DISPLAY_RATE), low(full(cons, 'frameRate'), 0), 1), MAX_DISPLAY_RATE);
+  T.formatTrack(k.h, side('width'), side('height'), k.rate, true);
+  return null;
 };
 // A running microphone keeps its settings.
 const applyAudio = (k, cons) => {
@@ -575,6 +598,83 @@ const getUserMedia = async (c, where) => {
   }
   return new MediaStream(tracks);
 };
+// --- displays -----------------------------------------------------------------------
+const FOCUS = ['focus-capturing-application', 'focus-captured-surface', 'no-focus-change'];
+class CaptureController extends EventTarget {
+  constructor() { super(); Object.defineProperty(this, KEY, { value: { used: false, focus: null, over: false } }); }
+  setFocusBehavior(v) {
+    const what = "Failed to execute 'setFocusBehavior' on 'CaptureController': ", k = this[KEY];
+    needArgs(arguments.length, 1, 'setFocusBehavior', 'CaptureController');
+    v = String(v);
+    if (!FOCUS.includes(v)) throw new TypeError(`${what}The provided value '${v}' is not a valid enum value of type CaptureStartFocusBehavior.`);
+    if (k.over) throw domErr('InvalidStateError', what + 'The window of opportunity for focus-decision is closed.');
+    k.focus = v;
+  }
+}
+tag(CaptureController);
+const getDisplayMedia = async options => {
+  const api = "getDisplayMedia' on 'MediaDevices'", what = `Failed to execute '${api}: `, bad = m => new TypeError(what + m);
+  if (options != null && !isObject(options)) throw bad("The provided value is not of type 'DisplayMediaStreamOptions'.");
+  const o = options ?? {}, member = name => `Failed to read the '${name}' property from 'DisplayMediaStreamOptions': `;
+  const choice = (name, values = ['include', 'exclude'], type = 'DisplayMediaIncludeOrExclude') => {
+    if (o[name] === undefined) return undefined;
+    const v = String(o[name]);
+    if (!values.includes(v)) throw bad(`${member(name)}The provided value '${v}' is not a valid enum value of type ${type}.`);
+    return v;
+  };
+  const audio = wants(o.audio, api), { controller } = o;
+  if (controller !== undefined && !(controller instanceof CaptureController)) throw bad(member('controller') + "Failed to convert value to 'CaptureController'.");
+  const screens = choice('monitorTypeSurfaces'), thisTab = !!o.preferCurrentTab, self = choice('selfBrowserSurface');
+  const switching = choice('surfaceSwitching'), systemAudio = choice('systemAudio');
+  const video = wants(o.video === undefined ? true : o.video, api);
+  choice('windowAudio', ['system', 'window', 'exclude'], 'DisplayMediaSystemWindowOrExclude');
+  if (!T.displayAllowed()) throw domErr('NotAllowedError', what + 'Access to the feature "display-capture" is disallowed by permissions policy.');
+  if (controller) {
+    if (controller[KEY].used) throw domErr('InvalidStateError', what + 'A CaptureController object may only be used with a single getDisplayMedia() invocation.');
+    controller[KEY].used = true;
+  }
+  if (!video) throw audio ? domErr('NotSupportedError', 'Not supported') : bad('either audio or video must be requested');
+  for (const cons of [audio, video]) {
+    if (!cons) continue;
+    if (cons.advanced !== undefined) throw bad('Advanced constraints are not supported');
+    for (const kind of ['min', 'exact']) if (SUPPORTED.some(name => full(cons, name)[kind] !== undefined)) throw bad(`${kind} constraints are not supported`);
+  }
+  const prefer = list(full(video, 'displaySurface').ideal ?? '')[0];
+  if (thisTab && self === 'exclude') throw bad('Self-contradictory configuration (selfBrowserSurface and preferCurrentTab).');
+  if (screens === 'exclude' && prefer === 'monitor') throw bad('Self-contradictory configuration (displaySurface and monitorTypeSurfaces).');
+  if (screens === 'exclude' && systemAudio === 'include') throw bad('Self-contradictory configuration (systemAudio and monitorTypeSurfaces).');
+  const flags = (audio ? 1 : 0) | (thisTab ? 2 : 0) | (self === 'include' ? 4 : 0) | (switching === 'include' ? 8 : 0) | (audio && systemAudio !== 'exclude' ? 16 : 0) | (screens !== 'exclude' ? 32 : 0);
+  let asked = 0;
+  const got = await askRust(id => (asked = T.openDisplay(id, flags, prefer)) > 0, null);
+  if (asked === 0) throw domErr('InvalidStateError', what + 'getDisplayMedia() requires transient activation (user gesture).');
+  if (asked < 0) throw domErr('NotAllowedError', 'Permission denied');
+  if (typeof got === 'boolean') throw got ? domErr('NotAllowedError', 'Permission denied by user') : domErr('NotReadableError', 'Could not start video source');
+  const [surface, v, a] = got, number = new Uint32Array(N.random(4))[0];
+  const id = surface === 'monitor' ? `screen:${number}:0` : surface === 'window' ? `window:${number}:0` : `web-contents-media-stream://${number}:1`;
+  const track = make({
+    h: v, kind: 'video', id: uuid(), label: id, cons: video, display: true, sourceRate: DISPLAY_RATE,
+    settings: { cursor: surface === 'browser' ? 'never' : 'motion', deviceId: id, displaySurface: surface, logicalSurface: true },
+    caps: k => {
+      const [, , , , w, h] = T.trackState(k.h);
+      return { aspectRatio: { max: w, min: 1 / Math.max(h, 1) }, deviceId: id, displaySurface: surface, facingMode: [], frameRate: { max: Math.max(k.rate, DISPLAY_RATE), min: 0 }, height: { max: h, min: 1 }, resizeMode: ['none', 'crop-and-scale'], width: { max: w, min: 1 } };
+    },
+  });
+  // (A size nothing can satisfy leaves the picture as it is.)
+  if (applyDisplay(track[KEY], video)) applyDisplay(track[KEY], {});
+  const sound = a && make({
+    h: a, kind: 'audio', id: uuid(), label: 'System Audio', cons: audio,
+    settings: { autoGainControl: false, channelCount: 2, deviceId: 'loopback', echoCancellation: false, latency: 0.01, noiseSuppression: false, restrictOwnAudio: true, sampleRate: 48000, sampleSize: 16 },
+    caps: { ...audioCaps({ id: 'loopback', group: '' }), restrictOwnAudio: [true] },
+  });
+  // The page has the task in which it gets the stream to say what comes to
+  // the front.
+  G.setTimeout(() => {
+    const k = controller?.[KEY];
+    if (k) k.over = true;
+    T.focusDisplay(!k || k.focus === null || k.focus === 'focus-captured-surface');
+  }, 0);
+  return new MediaStream(sound ? [sound, track] : [track]);
+};
 // --- other sources -------------------------------------------------------------------
 const word = () => N.btoa(String.fromCharCode(...new Uint8Array(N.random(64))));
 const captureCanvas = (el, args) => {
@@ -605,7 +705,7 @@ const capturePlayer = player => {
 };
 const wrapTrack = (h, k = {}) => make({ h, kind: k.kind || 'video', id: k.id || uuid(), label: k.label || '', settings: k.settings || {}, caps: k.caps || {}, sourceRate: k.sourceRate, node: k.node });
 I.mstream = {
-  getUserMedia, capturePlayer, captureCanvas, wrapTrack, OverconstrainedError,
+  getUserMedia, getDisplayMedia, capturePlayer, captureCanvas, wrapTrack, OverconstrainedError,
   handle: t => t[KEY].h,
   hold: (t, ms) => T.holdTrack(t[KEY].h, ms),
   is: v => v instanceof MediaStream,
@@ -632,7 +732,7 @@ I.mstream = {
   },
   watchDevices: () => T.watchDevices(),
 };
-({ MediaStream, webkitMediaStream: MediaStream, MediaStreamTrackAudioStats, MediaStreamTrackVideoStats, MediaStreamTrack, MediaStreamTrackEvent, OverconstrainedError, CanvasCaptureMediaStreamTrack });
+({ MediaStream, webkitMediaStream: MediaStream, MediaStreamTrackAudioStats, MediaStreamTrackVideoStats, MediaStreamTrack, MediaStreamTrackEvent, OverconstrainedError, CanvasCaptureMediaStreamTrack, CaptureController });
 }
 //# chunk recorder
 'use strict';

@@ -547,15 +547,23 @@ pub(crate) fn declaration_valid(name: &str, value: &str) -> Option<bool> {
     if matches!(
         lower_value.as_str(),
         "initial" | "inherit" | "unset" | "revert" | "revert-layer"
-    ) || lower_value.contains("var(")
-        || lower_value.contains("env(")
-    {
+    ) {
         let known = lookup(name).is_some()
             || name == "all"
             || crate::other::find(name).is_some()
             || crate::cssom::shorthand(name)
                 .is_some_and(|s| s.longhands.iter().any(|l| crate::other::find(l).is_some()));
         return known.then_some(true);
+    }
+    match crate::sheet::substituted(name, value) {
+        Ok(true) => {
+            let known = lookup(name).is_some()
+                || crate::other::find(name).is_some()
+                || crate::cssom::shorthand(name).is_some();
+            return known.then(|| crate::subst::well_formed(value));
+        }
+        Ok(false) => {}
+        Err(_) => return Some(false),
     }
     if name == "all" {
         return Some(false);

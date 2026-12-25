@@ -36,12 +36,16 @@ pub struct Entry {
     pub initiator: Initiator,
     /// What the Navigation API shows of it (`url` and `document`: above).
     pub nav: NavEntry,
+    /// The page went on from it by itself: the user has done nothing there,
+    /// and the browser's Back passes it by, as Chrome's does.
+    pub skipped: bool,
 }
 
 impl Entry {
     fn new(url: Url) -> Entry {
         Entry {
             nav: NavEntry::new(url.clone(), 0),
+            skipped: false,
             url,
             title: String::new(),
             document: 0,
@@ -230,8 +234,16 @@ impl SessionHistory {
         self.entries.get(target as usize)
     }
 
+    /// How far the browser's Back goes ([`Entry::skipped`]); `None`: nowhere.
+    pub fn back(&self) -> Option<i32> {
+        let to = self.entries[..self.index]
+            .iter()
+            .rposition(|e| !e.skipped)?;
+        Some(to as i32 - self.index as i32)
+    }
+
     pub fn can_go_back(&self) -> bool {
-        self.index > 0
+        self.back().is_some()
     }
 
     pub fn can_go_forward(&self) -> bool {

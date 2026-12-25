@@ -25,11 +25,12 @@ use lumen_common::forms::InputType;
 use lumen_common::layout::{CssImageMap, ImageMap};
 use lumen_common::media::VideoMap;
 use lumen_common::style::{
-    BorderCollapse, BorderStyle, Color, ComputedStyle, Content, Direction, Display, Float,
-    LengthPercentage, LengthPercentageAuto, ListStylePosition, ListStyleType, Overflow, Position,
-    PseudoElement, StyleMap, TableLayout, TextBoxTrim,
+    Appearance, BorderCollapse, BorderStyle, BoxSizing, Color, ComputedStyle, Content, Direction,
+    Display, Float, LengthPercentage, LengthPercentageAuto, LineHeight, ListStylePosition,
+    ListStyleType, Overflow, Position, PseudoElement, StyleMap, TableLayout, TextBoxTrim,
+    WhiteSpace,
 };
-use lumen_common::text::{FontDescriptor, ShapedText, TextSystem};
+use lumen_common::text::{FontDescriptor, FontMetrics, ShapedText, TextSystem};
 use taffy::NodeId;
 
 use crate::anchor::Named;
@@ -73,6 +74,8 @@ pub(crate) struct Builder<'a> {
     first_line: Option<Pending>,
     first_letter: Option<Pending>,
     next_token: u32,
+    /// How far an `initial-letter` rises above the first line of its block.
+    raised: f32,
     /// Average character widths for control sizing (this layout only).
     avg: AvgCharCache,
     /// The writing mode the tree is laid out in: `styles` are turned from
@@ -100,6 +103,9 @@ struct Flow<'t> {
 
 /// Open popovers and open `<dialog>`s are painted in the top layer.
 fn is_top_layer(doc: &Document, id: DomId, e: &ElementData) -> bool {
+    if doc.leaves_top_layer(id) {
+        return true;
+    }
     if e.namespace == Namespace::Html
         && e.name == "dialog"
         && e.attr("open").is_some()
@@ -108,6 +114,26 @@ fn is_top_layer(doc: &Document, id: DomId, e: &ElementData) -> bool {
         return true;
     }
     e.attr("popover").is_some() && doc.element_state(id).contains(ElementState::POPOVER_OPEN)
+}
+
+/// From where to where the glyphs of `text` have ink.
+fn ink_span(
+    system: &dyn TextSystem,
+    text: &lumen_common::text::ShapedText,
+    size: f32,
+) -> Option<(f32, f32)> {
+    let mut span: Option<(f32, f32)> = None;
+    let mut pen = 0.0;
+    for g in &text.glyphs {
+        let outline = system.glyph_outline(g.font, g.glyph_id)?;
+        let scale = size / outline.units_per_em.max(1.0);
+        for &(x, _) in &outline.points {
+            let x = pen + g.x_offset + x * scale;
+            span = Some(span.map_or((x, x), |(a, b)| (a.min(x), b.max(x))));
+        }
+        pen += g.x_advance;
+    }
+    span
 }
 
 fn is_out_of_flow(style: &ComputedStyle) -> bool {
@@ -271,6 +297,9 @@ struct RowB {
     cells: Vec<(NodeId, u32, u32)>,
 }
 
+/// The node [`Builder::build_overlay`] lays out apart from the document.
+const VIEW_TRANSITION: &str = "::view-transition";
+
 impl<'a> Builder<'a> {
     /// The run's inline content, marked for the quirks-mode line height
     /// rules of the document.
@@ -301,12 +330,40 @@ impl<'a> Builder<'a> {
             first_line: None,
             first_letter: None,
             next_token: 0,
+            raised: 0.0,
             avg: AvgCharCache::default(),
             mode: WritingMode::HorizontalTb,
             physical: styles,
             viewport,
             hoisted: Vec::new(),
         }
+    }
+
+    /// Build the box of `el` in an empty block that fills the viewport
+    /// ([`lumen_common::layout::LayoutEngine::layout_overlay`]).
+    pub fn build_overlay(&mut self, el: DomId) -> Option<NodeId> {
+        let style = self.styles.get(el)?.clone();
+        if !style.is_displayed() {
+            return None;
+        }
+        let around = Arc::new(ComputedStyle {
+            display: Display::Block,
+            position: Position::Relative,
+            width: LengthPercentageAuto::Px(self.viewport.width),
+            height: LengthPercentageAuto::Px(self.viewport.height),
+            ..ComputedStyle::default()
+        });
+        let role = Role {
+            in_flow_parent: false,
+            replaced: false,
+        };
+        let ts = self.taffy_style(&around, Inner::Flow, role);
+        let root = self
+            .tree
+            .push(BoxNode::new(BoxKind::Block, None, around, ts));
+        let b = self.build_box(el, &style, ParentKind::Flow);
+        self.tree.node_mut(root).children.push(b);
+        Some(root)
     }
 
     /// Build the root element's box (always block-level).
@@ -408,7 +465,13 @@ impl<'a> Builder<'a> {
     }
 
     fn style(&self, id: DomId) -> Option<Arc<ComputedStyle>> {
-        if self.hoisted.contains(&id) {
+        if self.hoisted.contains(&id)
+            || self.doc.is_generated(id)
+                && self
+                    .doc
+                    .element(id)
+                    .is_some_and(|e| e.name == VIEW_TRANSITION)
+        {
             return None;
         }
         self.styles.get(id).cloned()
@@ -481,6 +544,10 @@ impl<'a> Builder<'a> {
                     (None, Some(w), Some(h)) => Some(w / h),
                     _ => own_ratio,
                 };
+                let natural = natural.map(|size| {
+                    let part = lumen_common::shape::view_box(style, size);
+                    part.map_or(size, |r| (r.width, r.height))
+                });
                 return Some(Replaced {
                     image,
                     natural,
@@ -553,6 +620,22 @@ impl<'a> Builder<'a> {
                 });
             }
             "iframe" | "frame" | "embed" | "object" => (300.0, 150.0),
+            // The snapshots of a view transition.
+            "::view-transition-old" | "::view-transition-new" => {
+                let image = self.images.get(&id).cloned();
+                let density = self.doc.image_density(id);
+                let natural = image.as_ref().map_or((0.0, 0.0), |i| match i.inner {
+                    Some(r) => (r.width / density, r.height / density),
+                    None => (i.width as f32 / density, i.height as f32 / density),
+                });
+                return Some(Replaced {
+                    image,
+                    natural: Some(natural),
+                    ratio: None,
+                    video: None,
+                    controls: ControlsBar::None,
+                });
+            }
             _ => return None,
         };
         Some(Replaced {
@@ -840,6 +923,34 @@ impl<'a> Builder<'a> {
         mode.unwrap_or(style.writing_mode)
     }
 
+    /// The text of a pseudo-element that is a node.
+    fn own_text(&mut self, id: DomId, style: &Arc<ComputedStyle>) -> Option<String> {
+        if !self.doc.is_generated(id) {
+            return None;
+        }
+        let text = match &style.content {
+            Content::Items(items) => {
+                let items = items.clone();
+                self.counters.content_text(&items)
+            }
+            _ => self.doc.element(id)?.attr("text")?.to_owned(),
+        };
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// The form control `id` is drawn as.
+    fn control(
+        &self,
+        id: DomId,
+        e: &ElementData,
+        style: &ComputedStyle,
+    ) -> Option<control::ControlKind> {
+        if style.appearance == Appearance::Base && e.is("select") {
+            return None;
+        }
+        control::control_kind(id, e, self.images)
+    }
+
     fn build_box_inner(
         &mut self,
         id: DomId,
@@ -853,7 +964,7 @@ impl<'a> Builder<'a> {
             self.first_letter = None;
             return self.build_turned(id, e, style, parent, mode);
         }
-        if let Some(kind) = control::control_kind(id, e, self.images) {
+        if let Some(kind) = self.control(id, e, style) {
             self.first_line = None;
             self.first_letter = None;
             let role = Role {
@@ -935,7 +1046,7 @@ impl<'a> Builder<'a> {
         if inner == Inner::Table {
             self.first_line = None;
             self.first_letter = None;
-            let children: Vec<DomId> = self.doc.flat_children(id).collect();
+            let children: Vec<DomId> = self.doc.layout_children(id).collect();
             return self.build_table(Some(id), style, parent, &children);
         }
         let role = Role {
@@ -988,6 +1099,15 @@ impl<'a> Builder<'a> {
                     self.build_columns_children(node, id, style, inside_marker);
                 } else {
                     self.build_flow_children(node, id, style, inside_marker);
+                }
+                let raised = std::mem::take(&mut self.raised);
+                if raised > 0.0 {
+                    let above = match style.padding.top {
+                        LengthPercentage::Px(v) => v,
+                        _ => 0.0,
+                    };
+                    self.tree.node_mut(node).taffy.padding.top =
+                        taffy::LengthPercentage::length(above + raised);
                 }
                 let trim = style.text_box_trim;
                 if trim != TextBoxTrim::None {
@@ -1186,7 +1306,7 @@ impl<'a> Builder<'a> {
         style: &Arc<ComputedStyle>,
         inside_marker: Option<(String, Arc<ComputedStyle>)>,
     ) {
-        let children: Vec<DomId> = self.doc.flat_children(id).collect();
+        let children: Vec<DomId> = self.doc.layout_children(id).collect();
         let mut data = crate::columns::ColumnData::new(style);
         let mut boxes: Vec<NodeId> = Vec::new();
         let mut marker = inside_marker;
@@ -1348,7 +1468,13 @@ impl<'a> Builder<'a> {
         if parent_style.containment.skips_contents {
             return;
         }
-        let children: Vec<DomId> = self.doc.flat_children(parent).collect();
+        if let Some(text) = self.own_text(parent, parent_style) {
+            let system = self.text;
+            flow.run
+                .get_or_insert_with(|| RunBuilder::new(system, &flow.container))
+                .push_generated(parent, &text, parent_style);
+        }
+        let children: Vec<DomId> = self.doc.layout_children(parent).collect();
         self.collect_child_list(parent, parent_style, flow, &children);
     }
 
@@ -1590,7 +1716,7 @@ impl<'a> Builder<'a> {
                     return;
                 }
                 let replaced = self.replaced(child, e, &style).is_some()
-                    || control::control_kind(child, e, self.images).is_some();
+                    || self.control(child, e, &style).is_some();
                 if style.display == Display::Inline && !replaced && !is_out_of_flow(&style) {
                     self.counters
                         .enter(e, &style, doc.flat_parent(child).unwrap_or(child));
@@ -1650,7 +1776,8 @@ impl<'a> Builder<'a> {
         flow: &mut Flow<'a>,
     ) {
         let text = self.text;
-        let ls = &p.style;
+        let initial = self.initial_letter(&p.style, parent_style, &t[s..e]);
+        let ls = initial.as_ref().unwrap_or(&p.style);
         if ls.float != Float::None {
             let ts = self.taffy_style(
                 ls,
@@ -1687,6 +1814,63 @@ impl<'a> Builder<'a> {
         flow.run
             .get_or_insert_with(|| RunBuilder::new(text, &flow.container))
             .push_text(node, &t[e..], e, parent_style, false);
+    }
+
+    /// The style of an `initial-letter`: a float as high as its lines, from
+    /// the height of capitals on the first to the baseline of the last, and
+    /// as wide as its ink.
+    fn initial_letter(
+        &mut self,
+        style: &Arc<ComputedStyle>,
+        around: &ComputedStyle,
+        letter: &str,
+    ) -> Option<Arc<ComputedStyle>> {
+        let value = style.property_text("initial-letter")?;
+        let mut words = value.split(' ');
+        let size: f32 = words.next()?.parse().ok()?;
+        let sink = match words.next() {
+            Some("raise") => 1.0,
+            None | Some("drop") => size.floor(),
+            Some(n) => n.parse().ok()?,
+        };
+        let metrics = self.text.font_metrics(&FontDescriptor::from_style(around));
+        let line = around.line_height_with(&metrics);
+        let (ascent, descent) = (metrics.ascent.round(), metrics.descent.round());
+        let baseline = ((line - ascent - descent) / 2.0).floor() + ascent;
+        let cap = |m: &FontMetrics, size: f32| match m.cap_height {
+            c if c > 0.0 => c,
+            _ => size * 0.7,
+        };
+        let height = (size - 1.0) * line + cap(&metrics, around.font_size).ceil();
+        // The font whose capitals are that high.
+        let own = self.text.font_metrics(&FontDescriptor::from_style(style));
+        let mut s = (**style).clone();
+        s.font_size = style.font_size * height / cap(&own, style.font_size).max(0.01);
+        let font = FontDescriptor::from_style(&s);
+        let m = self.text.font_metrics(&font);
+        s.line_height =
+            LineHeight::Px((2.0 * height - m.ascent.round() + m.descent.round()).max(0.0));
+        s.height = LengthPercentageAuto::Px(height);
+        s.box_sizing = BoxSizing::ContentBox;
+        s.float = match around.direction {
+            Direction::Ltr => Float::Left,
+            Direction::Rtl => Float::Right,
+        };
+        let raised = (size - sink) * line;
+        let px = |v: LengthPercentageAuto| match v {
+            LengthPercentageAuto::Px(v) => v,
+            _ => 0.0,
+        };
+        let top = baseline - cap(&metrics, around.font_size).ceil();
+        s.margin.top = LengthPercentageAuto::Px(px(s.margin.top) + top - raised);
+        let shaped = self.text.shape(letter, &font);
+        if let Some((from, to)) = ink_span(self.text, &shaped, s.font_size) {
+            s.width = LengthPercentageAuto::Px(to.ceil() - from.floor());
+            s.text_indent = LengthPercentage::Px(-from.floor());
+        }
+        s.white_space = WhiteSpace::Pre;
+        self.raised = self.raised.max(raised.max(0.0));
+        Some(Arc::new(s))
     }
 
     /// Children of a flex/grid container (blockified; text runs become anonymous items).
@@ -1754,8 +1938,15 @@ impl<'a> Builder<'a> {
             return;
         }
         let doc = self.doc;
+        if let Some(text) = self.own_text(parent, parent_style) {
+            let anon_style = anon
+                .get_or_insert_with(|| anon_style(container, Display::Block))
+                .clone();
+            run.get_or_insert_with(|| RunBuilder::new(self.text, &anon_style))
+                .push_generated(parent, &text, &anon_style);
+        }
         let mut parts: Vec<DomId> = Vec::new();
-        for child in doc.flat_children(parent) {
+        for child in doc.layout_children(parent) {
             if let Some(s) = self.style(child)
                 && is_table_part(s.display)
             {
@@ -1876,7 +2067,7 @@ impl<'a> Builder<'a> {
         for &c in children {
             match self.style(c) {
                 Some(s) if s.display == Display::Contents => {
-                    let grand: Vec<DomId> = self.doc.flat_children(c).collect();
+                    let grand: Vec<DomId> = self.doc.layout_children(c).collect();
                     self.flatten(&grand, out);
                 }
                 Some(s) if s.display == Display::None => {}
@@ -2194,7 +2385,7 @@ impl<'a> Builder<'a> {
             style.clone(),
             convert::anonymous_block(),
         ));
-        let children: Vec<DomId> = doc.flat_children(el).collect();
+        let children: Vec<DomId> = doc.layout_children(el).collect();
         let mut flat = Vec::new();
         self.flatten(&children, &mut flat);
         let mut rows: Vec<RowB> = Vec::new();
@@ -2235,7 +2426,7 @@ impl<'a> Builder<'a> {
             style.clone(),
             convert::anonymous_block(),
         ));
-        let children: Vec<DomId> = doc.flat_children(el).collect();
+        let children: Vec<DomId> = doc.layout_children(el).collect();
         let cells = self.row_cells(style, &children, el);
         self.tree.node_mut(node).children = cells.iter().map(|c| c.0).collect();
         self.counters.leave(el);

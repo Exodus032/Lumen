@@ -6,8 +6,8 @@ use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use lumen_common::rtc::{
-    ChannelInit, Configuration, Direction, Event, MediaKind, Peer, RtcService, SdpKind, Shown,
-    StatValue, TransceiverInit, Which,
+    ChannelInit, Configuration, Direction, Encoding, Event, MediaKind, Peer, RtcService, SdpKind,
+    Shown, StatValue, TransceiverInit, Which,
 };
 use lumen_common::tracks::{
     AudioBlock, PixelFormat, Sample, Track, TrackKind, TrackReader, TrackSource, VideoFrame, now_us,
@@ -528,6 +528,100 @@ fn pictures_and_sound_travel_both_ways() {
     assert_eq!(answer.matches("m=").count(), 2, "{answer}");
 }
 
+/// H.264 both ways, chosen by one side's preference; what is only received
+/// (VP9) is offered but never sent.
+#[test]
+fn h264_travels_when_it_is_preferred() {
+    let service = Rtc::default();
+    let sent = service.codecs(MediaKind::Video, true);
+    let of = |list: &[lumen_common::rtc::CodecInfo], what: &str| {
+        list.iter().filter(|c| c.mime == what).count()
+    };
+    assert_eq!(of(&sent, "video/VP9"), 0);
+    if of(&sent, "video/H264") == 0 {
+        eprintln!("no H.264 here");
+        return;
+    }
+    let received = service.codecs(MediaKind::Video, false);
+    assert!(of(&received, "video/H264") > of(&sent, "video/H264"));
+    let mut p = Pair::new();
+    let (video, _sound) = fake_tracks(170);
+    let (back, _back) = fake_tracks(60);
+    let mut ids = Vec::new();
+    for (side, track) in [(0, &video), (1, &back)] {
+        let init = TransceiverInit {
+            track: Some(("t".into(), Arc::clone(track))),
+            by_track: true,
+            ..TransceiverInit::default()
+        };
+        let peer = &mut p.sides[side].peer;
+        ids.push(peer.add_transceiver(MediaKind::Video, init).unwrap());
+    }
+    // VP9 first where the system has it: the peer cannot send that either.
+    p.sides[0].peer.set_codecs(ids[0], vec![98, 99, 108, 109]);
+    p.negotiate(0);
+    let codecs = &p.sides[0].peer.transceivers()[0].codecs;
+    assert_eq!(of(codecs, "video/VP8"), 0, "{codecs:?}");
+    let readers: Vec<TrackReader> = (0..2)
+        .map(|i| {
+            let track = p.sides[i].peer.received_track(ids[i]).unwrap();
+            track.reader(100, None)
+        })
+        .collect();
+    p.until(|_| luma(&readers[1]).is_some_and(|l| l.abs_diff(170) < 8));
+    p.until(|_| luma(&readers[0]).is_some_and(|l| l.abs_diff(60) < 8));
+}
+
+/// Layers are offered by name; a peer that takes one of them, or none by
+/// name, gets that one.
+#[test]
+fn layers_are_offered_by_name_and_go_to_who_wants_them() {
+    let layer = |rid: &str, scale| Encoding {
+        rid: rid.into(),
+        scale,
+        ..Encoding::default()
+    };
+    let (video, _sound) = fake_tracks(150);
+    let init = TransceiverInit {
+        track: Some(("t".into(), video)),
+        encodings: vec![layer("l", 4.0), layer("h", 1.0)],
+        ..TransceiverInit::default()
+    };
+    for (takes, wanted) in [("", 80), ("a=rid:h recv\r\na=simulcast:recv h\r\n", 320)] {
+        let mut p = Pair::new();
+        let id = p.sides[0]
+            .peer
+            .add_transceiver(MediaKind::Video, init.clone())
+            .unwrap();
+        p.sides[0].peer.set_local(None, "", SHOWN).unwrap();
+        let (_, offer) = p.sides[0].peer.description(Which::PendingLocal).unwrap();
+        assert!(
+            offer.contains("a=rid:l send\r\na=rid:h send\r\na=simulcast:send l;h\r\n"),
+            "{offer}"
+        );
+        assert!(offer.contains("sdes:rtp-stream-id") && !offer.contains("a=ssrc:"));
+        p.sides[1].peer.set_remote(SdpKind::Offer, &offer).unwrap();
+        p.sides[1].peer.set_local(None, "", SHOWN).unwrap();
+        let (_, mut answer) = p.sides[1].peer.description(Which::CurrentLocal).unwrap();
+        answer.push_str(takes);
+        p.sides[0]
+            .peer
+            .set_remote(SdpKind::Answer, &answer)
+            .unwrap();
+        let other = p.sides[1].peer.transceivers()[0].id;
+        let track = p.sides[1].peer.received_track(other).unwrap();
+        let reader = track.reader(100, None);
+        let mut width = 0;
+        p.until(|_| {
+            if let Some(Sample::Video(f)) = reader.latest() {
+                width = f.width;
+            }
+            width > 0
+        });
+        assert_eq!(width, wanted, "transceiver {id}");
+    }
+}
+
 #[test]
 fn an_offer_from_chrome_gets_a_matching_answer() {
     loopback();
@@ -538,7 +632,16 @@ fn an_offer_from_chrome_gets_a_matching_answer() {
     let (_, answer) = peer.description(Which::CurrentLocal).unwrap();
     let has = |l: &str| answer.lines().any(|a| a == l);
     assert!(has("m=audio 9 UDP/TLS/RTP/SAVPF 111 0 8"), "{answer}");
-    assert!(has("m=video 9 UDP/TLS/RTP/SAVPF 96 97"));
+    // (Which codecs follow depends on what this Windows has.)
+    let video = answer.lines().find(|l| l.starts_with("m=video"));
+    assert!(video.is_some_and(|l| l.starts_with("m=video 9 UDP/TLS/RTP/SAVPF 96 97")));
+    if has("a=rtpmap:108 H264/90000") {
+        assert!(has(
+            "a=fmtp:108 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+        ));
+        assert!(has("a=fmtp:109 apt=108") && has("a=rtcp-fb:108 nack pli"));
+    }
+    assert!(!answer.contains("AV1") && !answer.contains("H265"));
     assert!(has("a=group:BUNDLE 0 1") && has("a=setup:active") && has("a=rtpmap:96 VP8/90000"));
     assert!(has("a=rtcp-fb:96 nack pli") && has("a=rtcp-fb:96 transport-cc"));
     assert_eq!(answer.lines().filter(|l| *l == "a=recvonly").count(), 2);

@@ -114,6 +114,30 @@ pub enum ContainerType {
 pub struct ContainerSize {
     pub width: f32,
     pub height: f32,
+    /// What `scroll-state()` queries of it see.
+    pub scroll: ScrollBits,
+}
+
+/// How a container is scrolled: four sides each for `stuck`, `snapped`,
+/// `scrollable` and `scrolled`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrollBits(pub u16);
+
+impl ScrollBits {
+    pub const TOP: u16 = 1;
+    pub const RIGHT: u16 = 2;
+    pub const BOTTOM: u16 = 4;
+    pub const LEFT: u16 = 8;
+    pub const ALL: u16 = 15;
+
+    /// The sides of feature `i`.
+    pub fn of(self, i: usize) -> u16 {
+        (self.0 >> (4 * i)) & Self::ALL
+    }
+
+    pub fn set(&mut self, i: usize, sides: u16) {
+        self.0 = self.0 & !(Self::ALL << (4 * i)) | sides << (4 * i);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -416,9 +440,46 @@ pub enum LengthPercentageAuto {
     MinContent,
     MaxContent,
     FitContent,
+    /// `calc-size()`: a function of the size the basis gives.
+    Size(SizeBasis, CalcLength),
+}
+
+/// What `calc-size()` calculates with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SizeBasis {
+    Auto,
+    MinContent,
+    MaxContent,
+    FitContent,
+}
+
+impl SizeBasis {
+    /// The size itself.
+    pub const fn size(self) -> LengthPercentageAuto {
+        match self {
+            SizeBasis::Auto => LengthPercentageAuto::Auto,
+            SizeBasis::MinContent => LengthPercentageAuto::MinContent,
+            SizeBasis::MaxContent => LengthPercentageAuto::MaxContent,
+            SizeBasis::FitContent => LengthPercentageAuto::FitContent,
+        }
+    }
 }
 
 impl LengthPercentageAuto {
+    /// The basis of an automatic or intrinsic size and what is done with it
+    /// (its percentage is of that size).
+    pub fn basis(self) -> Option<(SizeBasis, CalcLength)> {
+        let own = CalcLength::linear(0.0, 1.0);
+        Some(match self {
+            LengthPercentageAuto::Auto => (SizeBasis::Auto, own),
+            LengthPercentageAuto::MinContent => (SizeBasis::MinContent, own),
+            LengthPercentageAuto::MaxContent => (SizeBasis::MaxContent, own),
+            LengthPercentageAuto::FitContent => (SizeBasis::FitContent, own),
+            LengthPercentageAuto::Size(basis, c) => (basis, c),
+            _ => return None,
+        })
+    }
+
     pub const ZERO: LengthPercentageAuto = LengthPercentageAuto::Px(0.0);
 
     /// Resolve against `basis` (the containing block size); `Auto` → `None`.
@@ -427,7 +488,8 @@ impl LengthPercentageAuto {
             LengthPercentageAuto::Auto
             | LengthPercentageAuto::MinContent
             | LengthPercentageAuto::MaxContent
-            | LengthPercentageAuto::FitContent => None,
+            | LengthPercentageAuto::FitContent
+            | LengthPercentageAuto::Size(..) => None,
             LengthPercentageAuto::Px(v) => Some(v),
             LengthPercentageAuto::Percent(p) => Some(p * basis),
             LengthPercentageAuto::Calc(c) => Some(c.resolve(basis)),
@@ -445,6 +507,7 @@ impl LengthPercentageAuto {
             LengthPercentageAuto::MinContent
                 | LengthPercentageAuto::MaxContent
                 | LengthPercentageAuto::FitContent
+                | LengthPercentageAuto::Size(..)
         )
     }
 }
@@ -1188,6 +1251,8 @@ pub struct ScriptAnimation {
     /// Names it among the document's; the higher of two wins.
     pub id: u32,
     pub node: NodeId,
+    /// Of this pseudo-element of `node`.
+    pub pseudo: Option<PseudoElement>,
     /// `None`: as before.
     pub frames: Option<Vec<ScriptKeyframe>>,
     /// Its timing (`paused`: the current time stands still).
@@ -1212,6 +1277,7 @@ pub enum MotionControl {
 #[derive(Clone, Debug)]
 pub struct DrivenAnimation {
     pub node: NodeId,
+    pub pseudo: Option<PseudoElement>,
     pub name: Arc<str>,
     pub drive: Arc<crate::timeline::Drive>,
 }
@@ -1224,6 +1290,8 @@ pub struct TransitionItem {
     pub duration: f32,
     pub delay: f32,
     pub timing: TimingFunction,
+    /// `transition-behavior: allow-discrete`.
+    pub discrete: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1252,6 +1320,53 @@ pub struct MotionEvent {
     pub paused: bool,
     /// By scrolling, not by the clock.
     pub driven: bool,
+    /// Of a pseudo-element: its originating element and its selector (the
+    /// page fills this in for those that are nodes).
+    pub origin: Option<(NodeId, Box<str>)>,
+}
+
+/// A line in the gaps between columns or rows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GapRule {
+    pub width: f32,
+    pub style: BorderStyle,
+    pub color: Color,
+}
+
+/// The pseudo-elements that are nodes and come with an element's style.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BoxKinds(pub u16);
+
+impl BoxKinds {
+    pub const DETAILS: BoxKinds = BoxKinds(1);
+    pub const MARKER: BoxKinds = BoxKinds(1 << 1);
+    pub const GROUP_BEFORE: BoxKinds = BoxKinds(1 << 2);
+    pub const GROUP_AFTER: BoxKinds = BoxKinds(1 << 3);
+    pub const BUTTON_UP: BoxKinds = BoxKinds(1 << 4);
+    pub const BUTTON_LEFT: BoxKinds = BoxKinds(1 << 5);
+    pub const BUTTON_RIGHT: BoxKinds = BoxKinds(1 << 6);
+    pub const BUTTON_DOWN: BoxKinds = BoxKinds(1 << 7);
+    pub const LABEL: BoxKinds = BoxKinds(1 << 8);
+    pub const ICON: BoxKinds = BoxKinds(1 << 9);
+    pub const PICKER: BoxKinds = BoxKinds(1 << 10);
+    pub const CHECK: BoxKinds = BoxKinds(1 << 11);
+    pub const GROUP_LABEL: BoxKinds = BoxKinds(1 << 12);
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn contains(self, other: BoxKinds) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub fn insert(&mut self, other: BoxKinds) {
+        self.0 |= other.0;
+    }
+
+    pub fn remove(&mut self, other: BoxKinds) {
+        self.0 &= !other.0;
+    }
 }
 
 /// An element with running animations or transitions
@@ -1335,6 +1450,13 @@ pub enum ClipPath {
     Path {
         d: Arc<str>,
         points: Arc<[(f32, f32)]>,
+    },
+    /// `shape()`: where it starts and what it does (`even`: with the
+    /// even-odd rule, which its outline does not follow).
+    Shape {
+        even: bool,
+        from: (LengthPercentage, LengthPercentage),
+        commands: Arc<[crate::shape::ShapeCommand<LengthPercentage>]>,
     },
 }
 
@@ -1435,6 +1557,9 @@ impl ClipPath {
                     })
                     .collect(),
             ),
+            ClipPath::Shape { from, commands, .. } => {
+                ClipShape::Polygon(crate::shape::outline(from, commands, b))
+            }
             ClipPath::Path { points, .. } => ClipShape::Polygon(
                 points
                     .iter()
@@ -1501,6 +1626,32 @@ pub enum BlendMode {
 }
 
 impl BlendMode {
+    /// The CSS keyword.
+    pub fn keyword(self) -> &'static str {
+        const ALL: [&str; 17] = [
+            "normal",
+            "multiply",
+            "screen",
+            "overlay",
+            "darken",
+            "lighten",
+            "color-dodge",
+            "color-burn",
+            "hard-light",
+            "soft-light",
+            "difference",
+            "exclusion",
+            "hue",
+            "saturation",
+            "color",
+            "luminosity",
+            "plus-lighter",
+        ];
+        ALL.into_iter()
+            .find(|k| BlendMode::from_keyword(k) == Some(self))
+            .unwrap_or("normal")
+    }
+
     /// The CSS keyword's mode.
     pub fn from_keyword(s: &str) -> Option<BlendMode> {
         use BlendMode as B;
@@ -1963,6 +2114,8 @@ pub enum Appearance {
     None,
     /// `auto` and every non-`none` keyword (`menulist`, `textfield`, …).
     Auto,
+    /// `base-select`: drawn from boxes the page can style.
+    Base,
 }
 
 /// `background-size` / `mask-size` of one image layer.
@@ -1991,6 +2144,8 @@ pub enum BackgroundClip {
     ContentBox,
     /// The glyphs of the element's (and its descendants') text.
     Text,
+    /// Where the border is.
+    BorderArea,
 }
 
 /// Size, position and repetition of the first `background-*` / `mask-*`
@@ -2714,6 +2869,9 @@ pub struct ComputedStyle {
     pub column_rule_color: Color,
     /// `break-inside: avoid` (best effort: a multicol fragmentainer treats the
     /// box as unbreakable; printing keeps the box on one page when it fits).
+    /// `row-rule` (its style is not `none`): column rules' counterpart in
+    /// the row gaps of flex and grid containers.
+    pub row_rule: Option<Arc<GapRule>>,
     pub break_inside_avoid: bool,
     /// `break-before` / `page-break-before` (printing).
     pub break_before: BreakBetween,
@@ -2944,6 +3102,7 @@ impl Default for ComputedStyle {
             column_rule_width: 0.0,
             column_rule_style: BorderStyle::None,
             column_rule_color: Color::BLACK,
+            row_rule: None,
             break_inside_avoid: false,
             break_before: BreakBetween::Auto,
             break_after: BreakBetween::Auto,
@@ -3090,6 +3249,12 @@ impl ComputedStyle {
         self.overflow_x != Overflow::Visible
             || self.overflow_y != Overflow::Visible
             || self.containment.paint
+    }
+
+    /// Whether it is a container for `scroll-state()` queries.
+    pub fn queries_scroll_state(&self) -> bool {
+        self.property_text("container-type")
+            .is_some_and(|t| t.split(' ').any(|w| w == "scroll-state"))
     }
 
     /// The text of a property layout does not model, if not initial.
@@ -3314,6 +3479,31 @@ static HIGHLIGHT_NAMES: std::sync::Mutex<Vec<Box<str>>> = std::sync::Mutex::new(
 const MAX_HIGHLIGHT_NAMES: usize = 4096;
 
 impl PseudoElement {
+    /// The pseudo-elements that can be animated.
+    pub const ANIMATED: [PseudoElement; 7] = [
+        PseudoElement::Before,
+        PseudoElement::After,
+        PseudoElement::Marker,
+        PseudoElement::FirstLetter,
+        PseudoElement::FirstLine,
+        PseudoElement::Placeholder,
+        PseudoElement::Backdrop,
+    ];
+
+    /// The selector of an [animated](Self::ANIMATED) one.
+    pub fn selector(self) -> Option<&'static str> {
+        Some(match self {
+            PseudoElement::Before => "::before",
+            PseudoElement::After => "::after",
+            PseudoElement::Marker => "::marker",
+            PseudoElement::FirstLetter => "::first-letter",
+            PseudoElement::FirstLine => "::first-line",
+            PseudoElement::Placeholder => "::placeholder",
+            PseudoElement::Backdrop => "::backdrop",
+            _ => return None,
+        })
+    }
+
     /// `::highlight(name)`; `None` when there are too many names.
     pub fn highlight(name: &str) -> Option<PseudoElement> {
         let mut names = HIGHLIGHT_NAMES
@@ -3389,12 +3579,15 @@ pub struct StyleMap {
     /// restyle after layout (pages without container queries keep zero
     /// extra cost).
     has_container_queries: bool,
+    /// See [`Self::has_scroll_queries`].
+    scroll_queries: bool,
     /// Some computed value used the metrics of its font (`ex`, `ch`, the
     /// `lh` of a `normal` line height): a web font arriving must restyle.
     uses_font_metrics: bool,
     /// What the last computations did to animations and transitions
     /// (drained by the page with [`StyleMap::take_motion`]).
     motion: Vec<MotionEvent>,
+    boxes: Vec<(NodeId, BoxKinds)>,
     /// What changed since [`StyleMap::record_changes`] (`None`: nobody
     /// asked).
     changes: Option<Vec<StyleChange>>,
@@ -3421,8 +3614,10 @@ impl Clone for StyleMap {
             highlights: self.highlights.clone(),
             engine: None,
             has_container_queries: self.has_container_queries,
+            scroll_queries: self.scroll_queries,
             uses_font_metrics: self.uses_font_metrics,
             motion: Vec::new(),
+            boxes: Vec::new(),
             changes: None,
         }
     }
@@ -3438,8 +3633,10 @@ impl StyleMap {
             highlights: Vec::new(),
             engine: None,
             has_container_queries: false,
+            scroll_queries: false,
             uses_font_metrics: false,
             motion: Vec::new(),
+            boxes: Vec::new(),
             changes: None,
         }
     }
@@ -3479,6 +3676,17 @@ impl StyleMap {
         self.motion.extend(events);
     }
 
+    /// The style engine found that `node` has these pseudo-elements that
+    /// are nodes.
+    pub fn want_boxes(&mut self, node: NodeId, kinds: BoxKinds) {
+        self.boxes.push((node, kinds));
+    }
+
+    /// What [`Self::want_boxes`] recorded since the last call.
+    pub fn take_boxes(&mut self) -> Vec<(NodeId, BoxKinds)> {
+        std::mem::take(&mut self.boxes)
+    }
+
     /// The events recorded since the last call.
     pub fn take_motion(&mut self) -> Vec<MotionEvent> {
         std::mem::take(&mut self.motion)
@@ -3488,6 +3696,15 @@ impl StyleMap {
     /// feeds layout container sizes back and restyles after layout).
     pub fn has_container_queries(&self) -> bool {
         self.has_container_queries
+    }
+
+    /// Whether a rule asked for `scroll-state()` of a container.
+    pub fn has_scroll_queries(&self) -> bool {
+        self.scroll_queries
+    }
+
+    pub fn set_has_scroll_queries(&mut self, on: bool) {
+        self.scroll_queries = on;
     }
 
     /// Set by the style engine when it matched a container-gated rule.
@@ -3741,6 +3958,12 @@ pub trait Stylesheet: Any + Send + Sync + fmt::Debug {
         &[]
     }
 
+    /// What its `@view-transition` rules say about navigations: whether they
+    /// animate, and the types. `None` without such a rule.
+    fn view_transition(&self, _media: &MediaContext) -> Option<(bool, Vec<Box<str>>)> {
+        None
+    }
+
     /// The same sheet with every rule and layer declaration nested under the
     /// `@layer` path `prefix` (`@import … layer(x)`): rule layers become
     /// `x.<rule layer>` (or `x`), and so do its own import layers and
@@ -3872,6 +4095,14 @@ pub struct CssDecl {
     pub important: bool,
 }
 
+/// The `(name, value)` pairs of a block of descriptors (names lowercase).
+pub fn declarations(text: &str) -> impl Iterator<Item = (String, &str)> {
+    split_declarations(text).into_iter().filter_map(|d| {
+        let (name, value) = d.split_once(':')?;
+        Some((name.trim().to_ascii_lowercase(), value.trim()))
+    })
+}
+
 /// The declarations of a block's text (`;` outside strings and brackets).
 fn split_declarations(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
@@ -3925,6 +4156,12 @@ pub trait StyleEngine: Send + Sync {
     ) -> Arc<dyn Stylesheet> {
         let _ = quirks;
         self.parse_stylesheet(css, base_url, media)
+    }
+
+    /// [`Self::parse_stylesheet`] for rules of the browser's own (user-agent
+    /// origin), given to a restyle among the author sheets.
+    fn parse_ua_stylesheet(&self, css: &str, base_url: &Url) -> Arc<dyn Stylesheet> {
+        self.parse_stylesheet(css, base_url, &[])
     }
 
     /// Run selector matching + cascade + inheritance + computation for the
@@ -4001,13 +4238,21 @@ pub trait StyleEngine: Send + Sync {
     fn set_animation(&self, _styles: &mut StyleMap, _base: &Url, _animation: ScriptAnimation) {}
 
     /// Forget an animation of script's.
-    fn remove_animation(&self, _styles: &mut StyleMap, _node: NodeId, _id: u32) {}
+    fn remove_animation(
+        &self,
+        _styles: &mut StyleMap,
+        _node: NodeId,
+        _pseudo: Option<PseudoElement>,
+        _id: u32,
+    ) {
+    }
 
     /// Change a running CSS animation or transition as script asks.
     fn control_motion(
         &self,
         _styles: &mut StyleMap,
         _node: NodeId,
+        _pseudo: Option<PseudoElement>,
         _name: &str,
         _transition: bool,
         _control: MotionControl,

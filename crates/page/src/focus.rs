@@ -12,7 +12,7 @@ use lumen_common::dom::{Document, ElementState, NodeId};
 use lumen_common::forms::InputType;
 use lumen_common::msg::{EngineCommand, EngineEvent, Key, KeyEvent, NamedKey};
 use lumen_common::script::{DomEvent, EventTarget};
-use lumen_common::style::{Overflow, Visibility};
+use lumen_common::style::{Display, FlexDirection, Overflow, Visibility};
 
 use crate::engine::Engine;
 use crate::forms::{self, Kind};
@@ -33,6 +33,53 @@ impl DocState {
             })
         })
     }
+}
+
+/// The children of `node` in the order `reading-flow` and `reading-order`
+/// give them.
+fn reading_flow(st: &DocState, node: NodeId, mut children: Vec<NodeId>) -> Vec<NodeId> {
+    let Some(style) = st.styles.get(node) else {
+        return children;
+    };
+    let Some(flow) = style.property_text("reading-flow") else {
+        return children;
+    };
+    let of = |n: NodeId| st.styles.get(n);
+    let order = |n: NodeId| of(n).map_or(0, |s| s.order);
+    let place = |n: NodeId| {
+        let at = st.layout.fragments.iter().find(|f| f.node == Some(n));
+        // (Whole pixels: rows of one line up to rounding.)
+        at.map_or((0, 0), |f| {
+            (f.rect.y.round() as i64, f.rect.x.round() as i64)
+        })
+    };
+    let flex = matches!(style.display, Display::Flex | Display::InlineFlex);
+    let grid = matches!(style.display, Display::Grid | Display::InlineGrid);
+    match &**flow {
+        "normal" => return children,
+        "flex-visual" if flex => {
+            children.sort_by_key(|&n| order(n));
+            if matches!(
+                style.flex_direction,
+                FlexDirection::RowReverse | FlexDirection::ColumnReverse
+            ) {
+                children.reverse();
+            }
+        }
+        "flex-flow" if flex => children.sort_by_key(|&n| order(n)),
+        "grid-order" if grid => children.sort_by_key(|&n| order(n)),
+        "grid-rows" if grid => children.sort_by_cached_key(|&n| place(n)),
+        "grid-columns" if grid => children.sort_by_cached_key(|&n| {
+            let (y, x) = place(n);
+            (x, y)
+        }),
+        _ => {}
+    }
+    children.sort_by_key(|&n| {
+        let text = of(n).and_then(|s| s.property_text("reading-order"));
+        text.and_then(|t| t.parse::<i32>().ok()).unwrap_or(0)
+    });
+    children
 }
 
 /// Outside the open modal dialog, so inert.
@@ -153,7 +200,7 @@ pub(crate) fn tab_order(
                 .filter(|h| h.1 == node)
                 .map(|h| Step::Visit(h.0, true)),
         );
-        stack.extend(visit(flat_children(doc, node)));
+        stack.extend(visit(reading_flow(st, node, flat_children(doc, node))));
     }
     let gap = before.map(|n| {
         // Those with a positive index all come first.

@@ -1,0 +1,9 @@
+<!doctype html><title>child</title><meta charset=utf-8><body style="margin:0">child
+<iframe name=inner src="about:blank"></iframe>
+<script>
+var childVar = 'child value';
+function childFn(x) { return 'child got ' + x; }
+var atParse = { early: typeof early === 'undefined' ? 'none' : early, opener: opener === null ? 'null' : 'set' };
+addEventListener('message', e => { if (e.data && e.data.ping) e.source.postMessage({ pong: e.data.ping, origin: e.origin, fromOpener: e.source === opener }, '*'); });
+if (location.hash === '#run') (0, eval)(new URLSearchParams(location.search).get('js'));
+</script>

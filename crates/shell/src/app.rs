@@ -72,6 +72,8 @@ mod app_permissions;
 mod app_picker;
 #[path = "app_settings.rs"]
 mod app_settings;
+#[path = "app_share.rs"]
+mod app_share;
 #[path = "app_windows.rs"]
 mod app_windows;
 
@@ -178,6 +180,8 @@ pub enum UserEvent {
     Capture(TabId),
     /// Something outside of any page does not work (`lumen_common::trouble`).
     Trouble(String),
+    /// Screen sharing: from its worker threads and sources (`app_share.rs`).
+    Share(app_share::ShareEvent),
     /// One line of the test-only stdin automation channel
     /// (`LUMEN_AUTOMATION=1`; see `automation.rs`).
     Automation(automation::Command),
@@ -421,6 +425,9 @@ struct App {
     zoom_wheel: f64,
     /// Site permission prompts of this window's tabs.
     prompts: app_permissions::PromptUi,
+    /// Pickers for what pages may see, and everything they see now.
+    sharing: app_share::ShareUi,
+    shares: Rc<RefCell<app_share::Shares>>,
     /// Autofill suggestion list and "Save password?" bubble.
     autofill: app_autofill::AutofillUi,
     /// "Save address?" offers.
@@ -515,6 +522,7 @@ impl App {
                 bookmarks_bar: settings.show_bookmarks_bar.then_some(0),
                 downloads: false,
                 incognito: profile.incognito,
+                shares: common.shares.borrow().count(),
                 tab_scroll: 0.0,
                 offers: 0,
             },
@@ -529,8 +537,7 @@ impl App {
             Arc::new(SystemClipboard),
             viewport,
             zoom,
-        )
-        .with_tab_ids(common.tab_ids.clone());
+        );
         if !options.headless && !automation_enabled() {
             tabs.set_launcher(crate::sys::launch);
         }
@@ -605,6 +612,8 @@ impl App {
             zoom_pressed: false,
             zoom_wheel: 0.0,
             prompts: app_permissions::PromptUi::default(),
+            sharing: app_share::ShareUi::default(),
+            shares: Rc::clone(&common.shares),
             autofill: app_autofill::AutofillUi::default(),
             addresses: app_address::AddressUi::default(),
             autofill_stores: profile.autofill,
@@ -703,8 +712,13 @@ impl App {
         true
     }
 
-    /// Say `text` at the bottom of the window for a while.
-    pub(crate) fn show_message(&mut self, text: String) {
+    /// Say `text` at the bottom of the window for a while, after what is said
+    /// there already.
+    pub(crate) fn show_message(&mut self, text: &str) {
+        let text = match self.message.take() {
+            Some((before, _)) => format!("{before}; {text}"),
+            None => text.to_owned(),
+        };
         self.message = Some((text, Instant::now() + MESSAGE_TIME));
         self.request_redraw();
     }
@@ -1459,6 +1473,7 @@ impl App {
                 .then_some(self.bar_items.len()),
             downloads: !self.downloads.borrow().is_empty(),
             incognito: self.incognito,
+            shares: self.share_count(),
             tab_scroll: self.tab_scroll,
             offers: usize::from(self.shown_bubble().is_some())
                 + usize::from(self.shown_address().is_some()),
@@ -1995,6 +2010,9 @@ impl App {
         if self.prompt_pointer(p) {
             return;
         }
+        if self.share_pointer(p) {
+            return;
+        }
         if self.picker_pointer(p) {
             return;
         }
@@ -2292,7 +2310,9 @@ impl App {
                 if self.picker_key(&key, modifiers) {
                     return;
                 }
-                if self.tabs.popup().is_some() {
+                if self.picker_of_share() {
+                    self.share_key(key, modifiers.shift);
+                } else if self.tabs.popup().is_some() {
                     self.popup_key(key, modifiers);
                     if self.tabs.popup().is_none() {
                         // The page sees the release of the key that closed it.
@@ -2435,6 +2455,7 @@ impl App {
             }
             Command::SavePage(path) => self.save_page(Some(path)),
             Command::Permission(answer) => self.automation_permission(answer),
+            Command::Share(what) => self.automation_share(&what),
             Command::Suggest(pick) => self.automation_suggest(pick),
             Command::SuggestDelete(row) => self.automation_suggest_delete(row),
             Command::Address(answer) => self.automation_address(answer),
@@ -3056,6 +3077,7 @@ impl App {
             || self.autofill_button(state, button)
             || self.downloads_button(state, button)
             || self.zoom_button(state, button)
+            || self.share_button(state, button)
             || self.picker_button(state, button)
             || self.popup_button(state, button)
             || self.find_button(state, button)
@@ -3197,6 +3219,8 @@ impl App {
                     self.request_redraw();
                 }
                 (MouseButton::Left, Hit::Reload) => self.reload_or_stop(),
+                (MouseButton::Left, Hit::ShareStop(i)) => self.stop_share(i),
+                (MouseButton::Left, Hit::ShareSwitch(i)) => self.switch_share(i),
                 (MouseButton::Left, Hit::Menu) => self.open_app_menu(),
                 (MouseButton::Left, Hit::Site) => self.open_site_info(),
                 (MouseButton::Right, hit) => self.chrome_menu(hit, p),
@@ -3355,6 +3379,9 @@ impl App {
         if self.tabs.dialog().is_some() {
             return; // modal
         }
+        if self.share_wheel(delta) {
+            return;
+        }
         if self.modifiers.control_key() && self.pointer.is_some_and(|p| p.y >= self.page_top()) {
             // Ctrl+wheel over the page zooms (one level per notch, per 100
             // px of smooth scrolling); the page gets no wheel event.
@@ -3512,7 +3539,9 @@ impl App {
         KeyContext {
             omnibox_focused: self.omnibox.is_focused(),
             dialog_shown: self.tabs.dialog().is_some(),
-            popup_shown: self.tabs.popup().is_some() || self.context_menu.is_some(),
+            popup_shown: self.tabs.popup().is_some()
+                || self.context_menu.is_some()
+                || self.picker_of_share(),
             loading: self.tabs.active().is_some_and(|t| t.is_loading()),
             find_focused: self.find_focused(),
             fullscreen: self.fullscreen,
@@ -3595,7 +3624,7 @@ impl App {
                 if let Some(key) = keys::dom_key_or_text(&event.logical_key, text) {
                     if self.context_menu.is_some() {
                         self.menu_key(key);
-                    } else {
+                    } else if !self.share_key(key, m.shift) {
                         self.popup_key(key, m);
                         // The page sees the release of the key that closed it.
                         if self.tabs.popup().is_none()
@@ -4083,6 +4112,11 @@ impl App {
         let page_scale = self.page_scale();
         let dialog_layout = self.dialog_layout();
         let bookmarked = self.star_state();
+        let share_lines = self.share_lines();
+        let share_lines = share_lines
+            .into_iter()
+            .map(|l| (l.text, l.switch))
+            .collect();
         let popup = self.popup_geometry().and_then(|g| {
             let list = chrome::build_select_popup(self.tabs.popup()?, &g, &*self.text, &self.theme);
             Some((list, g.rect))
@@ -4143,6 +4177,7 @@ impl App {
             });
         let zoom_bubble = zoom_bubble.or(print_bubble);
         let prompt = self.prompt_overlay();
+        let share = self.share_overlay();
         let autofill = self.autofill_overlays();
         let window_rect = self.window_rect();
         let menu = self.context_menu.as_ref().map(|m| {
@@ -4181,6 +4216,7 @@ impl App {
             .chain(downloads_bubble.iter())
             .chain(popup.iter())
             .chain(picker.iter())
+            .chain(share.iter())
             .chain(preedit.iter())
             .chain(menu.iter())
             .any(|(_, r)| r.y < page_top);
@@ -4264,11 +4300,15 @@ impl App {
                 .tabs
                 .tabs()
                 .iter()
-                .map(|t| TabView {
-                    title: t.display_title(),
-                    loading: t.is_loading(),
-                    audible: t.audible(),
-                    capturing: capture_use::of(t.id()).any(),
+                .map(|t| {
+                    let used = capture_use::of(t.id());
+                    TabView {
+                        title: t.display_title(),
+                        loading: t.is_loading(),
+                        audible: t.audible(),
+                        capturing: used.camera || used.microphone,
+                        sharing: used.display,
+                    }
                 })
                 .collect();
             let view = ChromeView {
@@ -4300,6 +4340,7 @@ impl App {
                 download_progress: self.downloads.borrow().progress(),
                 downloads_open: self.downloads_open,
                 bookmarked,
+                shares: share_lines,
             };
             let chrome_list = chrome::build_chrome(&layout, &view, &*self.text, &self.fonts);
             let mut regions = frame::HitRegions::from_layout(&layout, self.scale);
@@ -4384,6 +4425,7 @@ impl App {
                     || bubble.is_some()
                     || popup.is_some()
                     || picker.is_some()
+                    || share.is_some()
                     || menu.is_some()
                     || find.is_some()
                     || zoom_bubble.is_some()
@@ -4482,6 +4524,7 @@ impl App {
                 .chain(downloads_bubble.iter())
                 .chain(popup.iter())
                 .chain(picker.iter())
+                .chain(share.iter())
                 .chain(preedit.iter())
                 .chain(menu.iter())
             {
@@ -4637,6 +4680,9 @@ impl App {
         }
         if let EngineEvent::ContextMenu(req) = &event {
             self.open_context_menu(tab, req);
+            return;
+        }
+        if self.share_event(tab, &event) {
             return;
         }
         if self.permission_event(tab, &event) {
@@ -4836,6 +4882,7 @@ impl App {
         self.expire_message(now);
         self.expire_downloads(now);
         self.sweep_prompts();
+        self.sync_shares(now);
         self.sweep_autofill();
         if self.printing.expire(now) {
             self.request_redraw();
@@ -4995,6 +5042,7 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::RequestPaste
         | EngineEvent::FileChooser(_)
         | EngineEvent::PermissionPrompt(_)
+        | EngineEvent::DisplayCapture(_)
         | EngineEvent::Notification(_)
         | EngineEvent::ContextMenu(_)
         | EngineEvent::PrintRequest
@@ -5003,8 +5051,7 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::PdfViewer
         | EngineEvent::Autofill(_)
         | EngineEvent::ScrollRestoration(_)
-        | EngineEvent::WindowMessage { .. }
-        | EngineEvent::NavigatePopup { .. }
+        | EngineEvent::WindowsCut
         | EngineEvent::DocumentOrigin(_)
         | EngineEvent::NavigationEntry { .. }
         | EngineEvent::NavigationState { .. }
@@ -5025,7 +5072,8 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::OpenSandboxed { .. }
         | EngineEvent::OpenPopup { .. }
         | EngineEvent::Download(_)
-        | EngineEvent::CloseWindow(_)
+        | EngineEvent::CloseWindow
+        | EngineEvent::FocusWindow
         | EngineEvent::CloseAnswer(_)
         | EngineEvent::Stayed
         | EngineEvent::HistoryUpdate { .. }
@@ -6331,6 +6379,7 @@ mod tests {
             pixels: vec![0, 0, 0, 255],
             vector: None,
             natural_size: true,
+            inner: None,
             animation: Some(Arc::new(animation)),
             origin_clean: true,
         })

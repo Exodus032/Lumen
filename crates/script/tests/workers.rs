@@ -962,12 +962,13 @@ fn objects_of_a_frame_realm_can_be_posted() {
         origin: "https://example.com".to_owned(),
         same_origin: true,
         loaded: true,
+        context: None,
     });
     let host = Rc::new(RefCell::new(TestHost::new(doc_at(url))));
     let mut child = f
         .ctx
         .child_realms()
-        .and_then(|r| r.create(iframe, "https://example.com", "", host.clone(), &f.services))
+        .and_then(|r| r.create(iframe, "", host.clone(), &f.services))
         .expect("same-runtime child realm");
     child.run_classic(
         "var got = [];
