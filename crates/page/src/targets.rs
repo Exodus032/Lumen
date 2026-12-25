@@ -12,7 +12,7 @@ use lumen_common::net::{Initiator, ReferrerPolicy};
 use lumen_common::script::{PostedMessage, ScriptHost as _, Targeted};
 use lumen_common::security::Sandbox;
 use lumen_common::web_storage::SessionStorage;
-use lumen_common::{Origin, Url, site};
+use lumen_common::{Origin, Url, external, site};
 
 use crate::engine::{Outbox, Waker};
 use crate::state::DocState;
@@ -497,7 +497,9 @@ impl DocState {
                 Targeted::Here
             }
             Ok(Found::Frame(to)) => {
-                if self.user_activated && to != 0 {
+                if external::is_external(&url) {
+                    self.consume_activation();
+                } else if self.user_activated && to != 0 {
                     self.place.send(to, EngineCommand::PushEntry);
                 }
                 self.place.navigate(to, url, post, initiator);
@@ -582,6 +584,9 @@ impl DocState {
             Ok(Found::Frame(to)) => {
                 if let Some(url) = url {
                     let initiator = self.client().initiator;
+                    if external::is_external(&url) {
+                        self.consume_activation();
+                    }
                     self.place.navigate(to, url, None, initiator);
                 }
                 Targeted::Frame

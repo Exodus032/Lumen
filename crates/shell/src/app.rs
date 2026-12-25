@@ -512,6 +512,9 @@ impl App {
             zoom,
         )
         .with_tab_ids(common.tab_ids.clone());
+        if !options.headless && !automation_enabled() {
+            tabs.set_launcher(crate::sys::launch);
+        }
         let pages = Arc::clone(&profile.pages);
         tabs.set_history_sink(Box::new(move |history| {
             pages.set_history(history.entries())
@@ -4551,7 +4554,8 @@ impl App {
         // (A new document has not asked for it.)
         let gone = matches!(event, EngineEvent::LoadStarted { .. })
             && self.pointer_lock.as_ref().is_some_and(|l| l.tab == tab);
-        let dialog = matches!(event, EngineEvent::Dialog(_)) && automation_enabled();
+        let dialog = (matches!(event, EngineEvent::Dialog(_)) || self.tabs.dialog().is_none())
+            && automation_enabled();
         let now = Instant::now();
         let handled = match event {
             EngineEvent::CloseAnswer(_) => {
@@ -4896,6 +4900,7 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::LoadFinished
         | EngineEvent::LoadFailed { .. }
         | EngineEvent::OpenUrl { .. }
+        | EngineEvent::External { .. }
         | EngineEvent::OpenSandboxed { .. }
         | EngineEvent::OpenPopup { .. }
         | EngineEvent::Download(_)

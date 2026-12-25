@@ -1994,6 +1994,10 @@ impl ScriptContext for JsContext {
         crate::leave::unload(&self.shared);
     }
 
+    fn consume_activation(&mut self) {
+        self.shared.activated_at.set(None);
+    }
+
     fn guards(&self) -> bool {
         self.shared.guarded.get()
     }

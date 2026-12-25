@@ -847,6 +847,7 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::FrameReady(_) => "FrameReady",
             EngineEvent::LoadFinished => "LoadFinished",
             EngineEvent::LoadFailed { .. } => "LoadFailed",
+            EngineEvent::External { .. } => "External",
             EngineEvent::Stayed => "Stayed",
             EngineEvent::CloseAnswer(_) => "CloseAnswer",
             EngineEvent::Guarded(_) => "Guarded",

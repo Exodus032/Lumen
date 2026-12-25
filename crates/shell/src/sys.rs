@@ -628,6 +628,82 @@ pub fn print_dialog(owner: isize) -> Option<PrinterJob> {
     })
 }
 
+/// The name of the program Windows opens `scheme:` addresses with.
+#[cfg_attr(test, expect(dead_code))]
+pub fn program_for(scheme: &str) -> Option<String> {
+    use windows_sys::Win32::UI::Shell::{
+        ASSOCF_IS_PROTOCOL, ASSOCSTR, ASSOCSTR_EXECUTABLE, ASSOCSTR_FRIENDLYAPPNAME,
+        AssocQueryStringW,
+    };
+    let scheme: Vec<u16> = scheme.encode_utf16().chain(Some(0)).collect();
+    let ask = |what: ASSOCSTR| {
+        let mut out = [0u16; 512];
+        let mut len = out.len() as u32;
+        // SAFETY: NUL-terminated input; `len` is the size of `out`.
+        let result = unsafe {
+            AssocQueryStringW(
+                ASSOCF_IS_PROTOCOL,
+                what,
+                scheme.as_ptr(),
+                std::ptr::null(),
+                out.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        let end = out.iter().position(|&c| c == 0)?;
+        let text = String::from_utf16_lossy(&out[..end]);
+        (result == 0 && !text.trim().is_empty()).then_some(text)
+    };
+    let name = ask(ASSOCSTR_FRIENDLYAPPNAME)?;
+    // (There are several and none is chosen: Windows asks which, and calls
+    // that program "Pick an app".)
+    let undecided = ask(ASSOCSTR_EXECUTABLE)
+        .is_some_and(|path| path.to_ascii_lowercase().ends_with("\\openwith.exe"));
+    Some(if undecided {
+        "another application".to_owned()
+    } else {
+        name
+    })
+}
+
+/// Open `url` ([`lumen_common::external::launchable`]) in its program. It is
+/// the whole of what Windows gets: no command line, no parameters.
+pub fn launch(url: &str) {
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (verb, url) = (wide("open"), wide(url));
+    // (Windows may take its time to find and start the program.)
+    let started = std::thread::Builder::new()
+        .name("lumen-external".to_owned())
+        .spawn(move || {
+            // SAFETY: NUL-terminated strings that outlive the call; COM is
+            // initialized for this thread as shell extensions want it.
+            unsafe {
+                let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+                let none = std::ptr::null();
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    verb.as_ptr(),
+                    url.as_ptr(),
+                    none,
+                    none,
+                    SW_SHOWNORMAL,
+                );
+                if com.is_ok() {
+                    CoUninitialize();
+                }
+            }
+        });
+    if let Err(e) = started {
+        eprintln!("lumen: external program: {e}");
+    }
+}
+
 #[cfg(windows)]
 mod win {
     use std::cell::RefCell;

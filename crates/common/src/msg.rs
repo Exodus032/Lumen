@@ -936,6 +936,12 @@ pub enum EngineEvent {
         /// The document it came from.
         initiator: Initiator,
     },
+    /// The page may ask the user to open `url` in another program
+    /// ([`crate::external`]); nothing is navigated.
+    External {
+        url: Url,
+        initiator: Initiator,
+    },
     /// Like `OpenUrl` into a new tab, from a sandboxed frame without
     /// `allow-popups-to-escape-sandbox`: the tab keeps `sandbox`
     /// ([`EngineCommand::SetSandbox`]).

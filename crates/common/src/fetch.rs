@@ -479,6 +479,10 @@ impl<'a> Walk<'a> {
         }
         // §10.5: web content must not reach `about:`/`file:` (or any other
         // local scheme) through a server redirect.
+        if self.request.destination.is_navigation() && crate::external::is_external(&next) {
+            self.request.check_hop(&next, Some(&self.request.url))?;
+            return Err(Error::External(next.into()));
+        }
         if !matches!(next.scheme(), "http" | "https") {
             return Err(Error::Network(format!(
                 "redirect to a {}: URL refused",

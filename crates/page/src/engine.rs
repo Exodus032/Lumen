@@ -1031,12 +1031,7 @@ impl Engine {
             return;
         }
         match cmd {
-            EngineCommand::SetSessionEntry(entry) => {
-                if !self.place.is_frame() {
-                    self.place.set_history_length(entry.length);
-                }
-                self.next_entry = Some(entry);
-            }
+            EngineCommand::SetSessionEntry(entry) => self.next_entry = Some(entry),
             EngineCommand::PushEntry => self.pushes = true,
             EngineCommand::FramePushed { frame, from, to } => self.frame_pushed(frame, *from, *to),
             EngineCommand::Navigate {
@@ -1489,6 +1484,9 @@ impl Engine {
             let mut st = state.borrow_mut();
             st.activated_at = Some(Instant::now());
             st.user_activated = true;
+            let origin = st.doc.origin();
+            drop(st);
+            self.activate_frames(&origin);
         }
         if self.services.script.is_none() {
             return false;

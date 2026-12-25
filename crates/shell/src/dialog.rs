@@ -34,6 +34,8 @@ pub struct Dialog {
     /// Heading: "example.com says" (the page's origin at the time of the
     /// request), or the shell's own title for its confirms.
     title: String,
+    /// The label of the button that accepts.
+    accept: &'static str,
     /// The prompt's input field (unused for alert/confirm).
     field: Omnibox,
 }
@@ -59,6 +61,11 @@ impl Dialog {
             // (Whatever the page would like to say.)
             message = "Changes you made may not be saved.".to_owned();
         }
+        let accept = match kind {
+            DialogKind::Leave { reload: false } => "Leave",
+            DialogKind::Leave { reload: true } => "Reload",
+            _ => "OK",
+        };
         let mut field = Omnibox::new();
         if kind == DialogKind::Prompt {
             field.focus(&default_text);
@@ -67,6 +74,7 @@ impl Dialog {
             kind,
             message,
             title,
+            accept,
             field,
         }
     }
@@ -74,28 +82,46 @@ impl Dialog {
     /// The shell's "Resend form data?" confirm before reloading, or going
     /// back/forward onto, a page produced by a POST (PLAN.md §9.2).
     pub fn resend_form() -> Dialog {
-        let mut d = Dialog::new(
-            DialogRequest {
-                kind: DialogKind::Confirm,
-                message: "The page that you're looking for used information that you \
-                          entered. Returning to that page might cause any action you \
-                          took to be repeated. Do you want to continue?"
-                    .into(),
-                default_text: String::new(),
+        Dialog::own(
+            "Resend form data?".into(),
+            "The page that you're looking for used information that you \
+             entered. Returning to that page might cause any action you \
+             took to be repeated. Do you want to continue?"
+                .into(),
+            "OK",
+        )
+    }
+
+    /// Whether to open an address in `program`, for the site at `host`
+    /// (`None`: the user typed it, or the page has none).
+    pub fn open_program(program: &str, host: Option<&str>) -> Dialog {
+        Dialog::own(
+            format!("Open {program}?"),
+            match host {
+                Some(host) => format!("{host} wants to open this application."),
+                None => "This address opens in another application.".to_owned(),
             },
-            String::new(),
-        );
-        d.title = "Resend form data?".into();
-        d
+            "Open",
+        )
+    }
+
+    /// A question of the shell's own.
+    fn own(title: String, message: String, accept: &'static str) -> Dialog {
+        let request = DialogRequest {
+            kind: DialogKind::Confirm,
+            message,
+            default_text: String::new(),
+        };
+        Dialog {
+            title,
+            accept,
+            ..Dialog::new(request, String::new())
+        }
     }
 
     /// The label of the button that accepts.
     pub fn accept_label(&self) -> &'static str {
-        match self.kind {
-            DialogKind::Leave { reload: false } => "Leave",
-            DialogKind::Leave { reload: true } => "Reload",
-            _ => "OK",
-        }
+        self.accept
     }
 
     #[cfg(test)]

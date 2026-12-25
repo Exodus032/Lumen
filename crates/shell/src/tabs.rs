@@ -18,6 +18,7 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use lumen_common::capture_use;
+use lumen_common::external;
 use lumen_common::fetch::check_local;
 use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DialogKind, DialogReply, Disposition, EngineCommand, EngineEvent,
@@ -36,6 +37,7 @@ use crate::bubble::Bubble;
 use crate::clipboard::Clipboard;
 use crate::dialog::Dialog;
 use crate::discard::{self, HIDDEN_TIMEOUT, MAX_LIVE, TabActivity};
+use crate::external::{Launcher, report};
 use crate::find::FindBar;
 use crate::history::GlobalHistory;
 use crate::keys::{self, Scroll};
@@ -78,13 +80,15 @@ pub enum OpenMode {
     Background,
 }
 
-/// A navigation waiting for the user to confirm "Resend form data?".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Resend {
+/// What waits for the user to answer a question of the shell's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Question {
     /// Reload the current entry (`history.go(0)` too).
     Reload(LoadKind),
     /// Move `delta` entries (back/forward) onto an entry with a kept body.
     Traverse(i32),
+    /// "Open <program>?": the address, and when the dialog appeared.
+    Launch(String, Instant),
 }
 
 /// The navigation in flight: sent to the engine, not committed yet.
@@ -119,6 +123,10 @@ struct Closing {
     /// When the tab closes without an answer; `None` while the user decides.
     until: Option<Instant>,
 }
+
+/// A press of Enter or a click this soon after "Open <program>?" appeared was
+/// not meant for it.
+const TOO_SOON: Duration = Duration::from_millis(500);
 
 /// How long a page may take to say whether its tab may close.
 const CLOSE_WAIT: Duration = Duration::from_millis(1500);
@@ -197,8 +205,11 @@ pub struct Tab {
     /// The page started a download by itself since the user last interacted
     /// with it.
     auto_download: bool,
+    /// The page has asked for another program; not again until the user
+    /// interacts with it.
+    asked_program: bool,
     /// `dialog` is the shell's "Resend form data?" confirm for this.
-    resend: Option<Resend>,
+    question: Option<Question>,
     /// Body for the first load of a tab opened by a POST submission that
     /// could not load yet (background tab without a free engine slot).
     deferred_post: Option<Arc<PostData>>,
@@ -272,8 +283,9 @@ impl Tab {
             pending: Pending::None,
             sandbox: Sandbox::NONE,
             auto_download: false,
+            asked_program: false,
             pending_entry: false,
-            resend: None,
+            question: None,
             deferred_post: None,
             internal: false,
             memory: None,
@@ -515,6 +527,7 @@ pub struct TabManager {
     closed: Vec<ClosedTab>,
     /// The window closes once every page has let its tab go.
     closing_window: bool,
+    launcher: Launcher,
     /// Hands the history to `about:history` right before such a page loads
     /// (it renders on the tab thread from that copy).
     history_sink: Option<HistorySink>,
@@ -562,6 +575,7 @@ impl TabManager {
             clipboard,
             closed: Vec::new(),
             closing_window: false,
+            launcher: report,
             history_sink: None,
         }
     }
@@ -700,8 +714,13 @@ impl TabManager {
         let id = self.alloc_id();
         // (A `javascript:` URL needs a document to run in: a new tab has
         // none.)
+        let mut elsewhere = None;
         let url = if url.scheme() == "javascript" {
             Url::parse("about:blank").expect("static URL")
+        } else if external::is_external(&url) {
+            // (From the command line, say.)
+            elsewhere = Some(url);
+            Url::parse(NEW_TAB_URL).expect("static URL")
         } else {
             url
         };
@@ -710,7 +729,11 @@ impl TabManager {
         tab.sandbox = sandbox;
         tab.deferred_post = post;
         tab.session_storage = session_storage.unwrap_or_default();
-        self.insert_tab(tab, mode, position, now)
+        let idx = self.insert_tab(tab, mode, position, now);
+        if let Some(url) = elsewhere {
+            self.ask_launch(idx, &url, &Initiator::Browser);
+        }
+        idx
     }
 
     /// Ctrl+Shift+T: reopen the most recently closed tab (with its
@@ -734,7 +757,10 @@ impl TabManager {
     /// restrictions `sandbox`.
     pub fn open_link(&mut self, url: Url, initiator: Initiator, sandbox: Sandbox, now: Instant) {
         let Some(t) = self.active() else { return };
-        if !refused(t.id, &initiator, &url) {
+        if external::is_external(&url) {
+            self.tabs[self.active].asked_program = false;
+            self.ask_launch(self.active, &url, &initiator);
+        } else if !refused(t.id, &initiator, &url) {
             self.open_tab_with(
                 url,
                 OpenMode::Background,
@@ -951,23 +977,29 @@ impl TabManager {
         let Some(t) = self.tabs.get_mut(idx) else {
             return;
         };
+        if reply.accepted
+            && matches!(t.question, Some(Question::Launch(_, at)) if at.elapsed() < TOO_SOON)
+        {
+            return;
+        }
         if t.dialog.take().is_none() {
             return;
         }
         if let Some(closing) = &mut t.closing {
             closing.until = Some(Instant::now() + CLOSE_WAIT);
         }
-        match t.resend.take() {
+        match t.question.take() {
             None => t.send(EngineCommand::DialogReply(reply)),
             Some(_) if !reply.accepted => {}
-            Some(Resend::Reload(kind)) => {
+            Some(Question::Reload(kind)) => {
                 t.remember();
                 t.session.current_mut().scroll = t.scroll;
                 let entry = t.session.current();
                 let (restore, post) = (entry.restore(), entry.post.clone());
                 self.load_current(idx, kind, restore, post);
             }
-            Some(Resend::Traverse(delta)) => {
+            Some(Question::Launch(url, _)) => (self.launcher)(&url),
+            Some(Question::Traverse(delta)) => {
                 t.remember();
                 t.session.current_mut().scroll = t.scroll;
                 if let Some(e) = t.session.go(delta) {
@@ -978,15 +1010,61 @@ impl TabManager {
         }
     }
 
+    /// How addresses for other programs are opened, instead of only saying
+    /// so ([`report`]).
+    pub fn set_launcher(&mut self, launcher: Launcher) {
+        self.launcher = launcher;
+    }
+
+    /// The page of `initiator` in tab `idx` asks to open `url` in another
+    /// program (the engine let it, [`EngineEvent::External`]): ask the user.
+    fn ask_launch(&mut self, idx: usize, url: &Url, initiator: &Initiator) -> bool {
+        let t = &mut self.tabs[idx];
+        let note = |text: String| {
+            let level = ConsoleLevel::Error;
+            let message = ConsoleMessage {
+                level,
+                text,
+                source: None,
+            };
+            eprintln!("{}", console_line(t.id, &message));
+            false
+        };
+        let typed = matches!(initiator, Initiator::Browser);
+        let gesture = typed || (idx == self.active && !t.asked_program);
+        if let Some(why) = external::refusal(url, gesture, Sandbox::NONE) {
+            return note(why);
+        }
+        let Some(program) = crate::external::program(url.scheme()) else {
+            return note(external::unregistered(url.scheme()));
+        };
+        let Some(address) = external::launchable(url).filter(|_| t.dialog.is_none()) else {
+            return false;
+        };
+        let host = match initiator {
+            Initiator::Origin(source) => match &source.origin {
+                Origin::Tuple(_, host, _) => Some(host.to_string()),
+                Origin::Opaque(_) => None,
+            },
+            Initiator::Browser | Initiator::LocalFile => None,
+        };
+        t.asked_program = !typed;
+        t.dialog = Some(Dialog::open_program(&program, host.as_deref()));
+        t.question = Some(Question::Launch(address, Instant::now()));
+        t.close_popup();
+        t.bubble = None;
+        idx == self.active
+    }
+
     /// Show "Resend form data?" on tab `idx` for `resend` (a pending page
     /// dialog is cancelled: the navigation would cancel it anyway).
-    fn ask_resend(&mut self, idx: usize, resend: Resend) {
+    fn ask_resend(&mut self, idx: usize, resend: Question) {
         let t = &mut self.tabs[idx];
-        if t.dialog.is_some() && t.resend.is_none() {
+        if t.dialog.is_some() && t.question.is_none() {
             t.send(EngineCommand::DialogReply(Dialog::cancel()));
         }
         t.dialog = Some(Dialog::resend_form());
-        t.resend = Some(resend);
+        t.question = Some(resend);
         t.close_popup();
         t.bubble = None;
     }
@@ -1121,7 +1199,7 @@ impl TabManager {
         }
         if t.closing.is_none() {
             // (Its script waits for the answer to another dialog.)
-            if t.dialog.take().is_some() && t.resend.take().is_none() {
+            if t.dialog.take().is_some() && t.question.take().is_none() {
                 t.send(EngineCommand::DialogReply(Dialog::cancel()));
             }
             t.closing = Some(Closing {
@@ -1275,7 +1353,7 @@ impl TabManager {
         // has the opener's origin.
         let (url, script) = if url.scheme() == "javascript" {
             let blank = Url::parse("about:blank").expect("static URL");
-            (blank, Some(script_url(url, initiator.clone())))
+            (blank, Some(to_page(url, initiator.clone())))
         } else {
             (url, None)
         };
@@ -1352,6 +1430,7 @@ impl TabManager {
     pub fn navigate(&mut self, url: Url) {
         if !self.tabs.is_empty() {
             self.tabs[self.active].auto_download = false;
+            self.tabs[self.active].asked_program = false;
             self.navigate_tab(self.active, url, None, Initiator::Browser);
         }
     }
@@ -1378,7 +1457,11 @@ impl TabManager {
             // Not a navigation: the engine runs it in the document it
             // shows, if that has the initiator's origin. It must not enter
             // the session history, from where Back would run it elsewhere.
-            t.send(script_url(url, initiator));
+            t.send(to_page(url, initiator));
+            return;
+        }
+        if external::is_external(&url) {
+            t.send(to_page(url, initiator));
             return;
         }
         let pending = Pending::by(&initiator);
@@ -1404,6 +1487,10 @@ impl TabManager {
         post: Option<Arc<PostData>>,
         initiator: Initiator,
     ) {
+        if external::is_external(&url) {
+            self.tabs[idx].send(to_page(url, initiator));
+            return;
+        }
         let pending = Pending::by(&initiator);
         self.tabs[idx].remember();
         let session = &mut self.tabs[idx].session;
@@ -1453,7 +1540,7 @@ impl TabManager {
         match t.session.peek(delta) {
             None => {}
             Some(e) if e.post.is_some() && e.document != t.document => {
-                self.ask_resend(idx, Resend::Traverse(delta));
+                self.ask_resend(idx, Question::Traverse(delta));
             }
             Some(_) => {
                 t.remember();
@@ -1478,7 +1565,7 @@ impl TabManager {
         let t = &mut self.tabs[idx];
         t.session.current_mut().scroll = t.scroll;
         if t.session.current().post.is_some() && t.is_live() {
-            self.ask_resend(idx, Resend::Reload(kind));
+            self.ask_resend(idx, Question::Reload(kind));
         } else {
             t.remember();
             let restore = t.session.current().restore();
@@ -1494,7 +1581,7 @@ impl TabManager {
             t.loading = false;
             t.pending_scroll = None;
             t.dialog = None;
-            t.resend = None;
+            t.question = None;
         }
     }
 
@@ -1545,7 +1632,7 @@ impl TabManager {
         t.awaiting_first_frame = true;
         t.hovered_link = None;
         t.dialog = None;
-        t.resend = None;
+        t.question = None;
         t.popup = None; // the page drops its open list on navigation
         t.bubble = None;
         // (Any other navigation drops it, e.g. the user's.)
@@ -1591,7 +1678,7 @@ impl TabManager {
         t.forget_document();
         t.frame = None;
         t.dialog = None;
-        t.resend = None;
+        t.question = None;
         t.sent_focus = None;
         t.sent_scroll = None;
         t.text_input = None;
@@ -1619,7 +1706,7 @@ impl TabManager {
         self.flush_visit(idx);
         let t = &mut self.tabs[idx];
         t.session.current_mut().scroll = t.scroll;
-        if t.dialog.take().is_some() && t.resend.take().is_none() {
+        if t.dialog.take().is_some() && t.question.take().is_none() {
             t.send(EngineCommand::DialogReply(Dialog::cancel()));
         }
         if let Some(tx) = t.engine.take() {
@@ -1727,6 +1814,7 @@ impl TabManager {
             ) {
                 t.bubble = None;
                 t.auto_download = false;
+                t.asked_program = false;
             }
             t.send(EngineCommand::Input(event));
         }
@@ -1860,7 +1948,7 @@ impl TabManager {
             // The document that is there asks before it goes, whatever comes
             // next.
             EngineEvent::Dialog(request) if matches!(request.kind, DialogKind::Leave { .. }) => {
-                t.resend = None;
+                t.question = None;
                 t.dialog = Some(Dialog::new(request, String::new()));
                 t.close_popup();
                 if let Some(closing) = &mut t.closing {
@@ -2094,6 +2182,11 @@ impl TabManager {
                         self.navigate_tab_replace(idx, url, post, initiator);
                         return true;
                     }
+                    // (No tab for what is not shown in one.)
+                    _ if external::is_external(&url) => {
+                        t.copied_session = None;
+                        return self.ask_launch(idx, &url, &initiator);
+                    }
                     Disposition::NewBackgroundTab => OpenMode::Background,
                     Disposition::NewForegroundTab => OpenMode::Foreground,
                 };
@@ -2111,6 +2204,7 @@ impl TabManager {
                 );
                 true
             }
+            EngineEvent::External { url, initiator } => self.ask_launch(idx, &url, &initiator),
             EngineEvent::OpenSandboxed {
                 url,
                 disposition,
@@ -2120,6 +2214,10 @@ impl TabManager {
             } => {
                 if url.scheme() == "javascript" || refused(tab, &initiator, &url) {
                     return false;
+                }
+                if external::is_external(&url) {
+                    t.copied_session = None;
+                    return self.ask_launch(idx, &url, &initiator);
                 }
                 let mode = match disposition {
                     Disposition::NewBackgroundTab => OpenMode::Background,
@@ -2148,6 +2246,12 @@ impl TabManager {
             } => {
                 if refused(tab, &initiator, &url) {
                     return false;
+                }
+                if external::is_external(&url) {
+                    // (As if its empty tab had closed again.)
+                    t.copied_session = None;
+                    t.send(EngineCommand::PopupClosed(handle));
+                    return self.ask_launch(idx, &url, &initiator);
                 }
                 let window = OpenedWindow { handle, name };
                 self.open_popup_tab(url, post, idx, window, initiator, now);
@@ -2205,7 +2309,7 @@ impl TabManager {
                 t.loading = false;
                 t.frame = None;
                 t.dialog = None;
-                t.resend = None;
+                t.question = None;
                 t.text_input = None;
                 t.popup = None;
                 t.bubble = None;
@@ -2274,7 +2378,7 @@ impl TabManager {
                 };
                 // A page dialog takes over from a pending "Resend form data?"
                 // (the user can reload again).
-                t.resend = None;
+                t.question = None;
                 t.dialog = Some(Dialog::new(request, origin));
                 t.close_popup();
                 visible
@@ -2421,9 +2525,9 @@ impl Pending {
     }
 }
 
-/// The command that runs a `javascript:` URL in a tab's current document
-/// (its engine checks the initiator's origin against it).
-fn script_url(url: Url, initiator: Initiator) -> EngineCommand {
+/// A navigation the page deals with itself (a `javascript:` URL, the address
+/// of another program): nothing of it gets into the tab's history.
+fn to_page(url: Url, initiator: Initiator) -> EngineCommand {
     EngineCommand::Navigate {
         url,
         kind: LoadKind::Normal,
@@ -2967,7 +3071,7 @@ mod tests {
         h.loaded();
         let popup = h.mgr.tabs()[1].id();
         assert_eq!(h.mgr.tabs()[1].url().as_str(), "about:blank");
-        let from_app = script_url(script.clone(), site("https://app.test/"));
+        let from_app = to_page(script.clone(), site("https://app.test/"));
         assert!(
             h.saw(popup, &from_app),
             "runs in the popup's blank document"
@@ -2995,7 +3099,7 @@ mod tests {
         assert!(!page_event(&mut h, 1, event));
         // The user's (typed, a bookmarklet).
         h.mgr.navigate(script.clone());
-        assert!(h.saw(popup, &script_url(script.clone(), Initiator::Browser)));
+        assert!(h.saw(popup, &to_page(script.clone(), Initiator::Browser)));
         let urls: Vec<&str> = h.mgr.tabs()[1]
             .session
             .entries()
@@ -3377,6 +3481,117 @@ mod tests {
         // The page is as alive as before.
         page_event(&mut h, 0, EngineEvent::TitleChanged("still here".into()));
         assert_eq!(h.mgr.active().unwrap().title(), "still here");
+    }
+
+    thread_local! {
+        static LAUNCHED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[test]
+    fn the_user_decides_about_other_programs() {
+        let mut h = harness();
+        h.open("https://a.test/", OpenMode::Foreground);
+        h.loaded();
+        h.mgr
+            .set_launcher(|url| LAUNCHED.with_borrow_mut(|l| l.push(url.to_owned())));
+        let launched = || LAUNCHED.with_borrow_mut(std::mem::take);
+        let asks = |h: &mut Harness, url: &str, from: Initiator| {
+            let event = EngineEvent::External {
+                url: u(url),
+                initiator: from,
+            };
+            page_event(h, 0, event);
+            h.mgr
+                .dialog()
+                .map(|d| (d.title().to_owned(), d.message().to_owned()))
+        };
+        let answer = |h: &mut Harness, accepted| {
+            // (The dialog has been there for a while.)
+            if let Some(Question::Launch(_, at)) = &mut h.mgr.tabs[h.mgr.active].question {
+                *at -= TOO_SOON;
+            }
+            let text = None;
+            h.mgr.answer_dialog(DialogReply { accepted, text });
+        };
+        let a = || {
+            let Initiator::Origin(mut source) = site("https://a.test/") else {
+                unreachable!()
+            };
+            source.gesture = true;
+            Initiator::Origin(source)
+        };
+        let shown = asks(&mut h, "mailto:a@b.c?subject=x y", a()).unwrap();
+        let wants = "a.test wants to open this application.";
+        assert_eq!(shown, ("Open mailto program?".into(), wants.into()));
+        // A key held down does not answer.
+        let yes = DialogReply {
+            accepted: true,
+            text: None,
+        };
+        h.mgr.answer_dialog(yes);
+        assert!(h.mgr.dialog().is_some() && launched().is_empty());
+        // One at a time.
+        page_event(
+            &mut h,
+            0,
+            EngineEvent::External {
+                url: u("tel:1"),
+                initiator: a(),
+            },
+        );
+        answer(&mut h, true);
+        assert_eq!(launched(), ["mailto:a@b.c?subject=x%20y"]);
+        // Again only after the user did something.
+        assert_eq!(asks(&mut h, "tel:1", a()), None);
+        h.mgr.send_input(click(false, false));
+        h.mgr.send_input(key_down(Key::Character('x')));
+        assert!(asks(&mut h, "tel:1", a()).is_some());
+        answer(&mut h, false);
+        // Nothing opens it, or nothing should.
+        for url in ["nosuch:x", "search-ms:x", "c:/a.exe"] {
+            h.mgr.send_input(key_down(Key::Character('x')));
+            assert_eq!(asks(&mut h, url, a()), None, "{url}");
+        }
+        assert!(launched().is_empty());
+
+        // Typed: the page is asked first, the tab stays what it is.
+        let entries = h.mgr.active().unwrap().session.clone();
+        h.mgr.navigate(u("tel:1"));
+        let id = h.active_id();
+        assert!(h.eventually(|h| h.saw(id, &to_page(u("tel:1"), Initiator::Browser))));
+        assert_eq!(h.mgr.active().unwrap().session, entries);
+        assert!(!h.mgr.active().unwrap().is_loading());
+        let (_, message) = asks(&mut h, "tel:1", Initiator::Browser).unwrap();
+        assert_eq!(message, "This address opens in another application.");
+        answer(&mut h, true);
+        assert_eq!(launched(), ["tel:1"]);
+
+        // New windows for them never appear; their opener learns it.
+        h.mgr.send_input(key_down(Key::Character('x')));
+        let popup = EngineEvent::OpenPopup {
+            url: u("tel:2"),
+            handle: 7,
+            name: "w".into(),
+            post: None,
+            initiator: a(),
+        };
+        page_event(&mut h, 0, popup);
+        assert!(h.eventually(|h| h.saw(id, &EngineCommand::PopupClosed(7))));
+        assert!(h.mgr.dialog().is_some());
+        answer(&mut h, true);
+        h.mgr.send_input(key_down(Key::Character('x')));
+        let blank = page_opens("tel:3", Disposition::NewForegroundTab, "https://a.test/");
+        page_event(&mut h, 0, blank);
+        answer(&mut h, true);
+        assert_eq!(launched(), ["tel:2", "tel:3"]);
+        assert_eq!(h.mgr.tabs().len(), 1);
+
+        // A page nobody sees asks for nothing.
+        h.open("https://b.test/", OpenMode::Foreground);
+        h.loaded();
+        assert_eq!(asks(&mut h, "tel:1", a()), None);
+        h.activate(0);
+        assert!(h.mgr.dialog().is_none());
     }
 
     #[test]

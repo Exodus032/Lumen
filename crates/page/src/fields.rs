@@ -560,7 +560,7 @@ impl DocState {
     }
 
     /// Submit without events or validation: `OpenUrl` (popup policy of
-    /// `ScriptHost::emit` applies), a queued `javascript:` task or a note.
+    /// `ScriptHost::emit` applies) or a queued `javascript:` task.
     pub fn submit_now(&mut self, form: NodeId, submitter: Option<NodeId>, coords: (i32, i32)) {
         if !self.doc.is_connected(form) || self.submission_blocked(form, submitter) {
             return;
@@ -612,11 +612,6 @@ impl DocState {
                     self.queue_script_url(url);
                 }
             }
-            Some(Plan::Note(text)) => self.out.emit(EngineEvent::Console(ConsoleMessage {
-                level: ConsoleLevel::Info,
-                text,
-                source: None,
-            })),
             None => {}
         }
     }

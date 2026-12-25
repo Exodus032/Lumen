@@ -7,17 +7,18 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use lumen_common::Url;
 use lumen_common::dom::NodeId;
 use lumen_common::farewell::Hold;
 use lumen_common::msg::{
     DialogKind, DialogRequest, EngineCommand, EngineEvent, LoadKind, SessionEntry,
 };
-use lumen_common::net::{Destination, Request};
+use lumen_common::net::{Destination, Initiator, Request};
 use lumen_common::script::{Departure, DomEvent, EventTarget, Leave, ScriptHost as _};
+use lumen_common::{Error, Url, external};
 
 use crate::engine::Engine;
 use crate::frames::FrameMessage;
+use crate::load::Load;
 use crate::state::DocState;
 
 /// How long the documents in other threads may take to answer.
@@ -145,6 +146,57 @@ impl Engine {
             self.emit(EngineEvent::Stayed);
         }
         false
+    }
+
+    /// A navigation to `url`, which is for another program: the document stays,
+    /// though it is asked like before any other.
+    pub(crate) fn open_elsewhere(&mut self, mut url: Url, kind: LoadKind, initiator: Initiator) {
+        if matches!(self.load, Some(Load::Document(..))) {
+            self.abort_load();
+        }
+        if self.frame_parent.is_some() {
+            // (Nothing more comes: the document around need not wait.)
+            self.emit(EngineEvent::LoadFailed {
+                url: url.clone(),
+                error: Error::Cancelled,
+            });
+        }
+        let agreed = self
+            .state()
+            .is_some_and(|s| s.borrow_mut().take_agreed(&url, kind));
+        let checks = self.navigation_checks(&mut url, kind, &initiator);
+        if checks.iter().all(|check| check.allows(&url, None))
+            && (agreed || self.ask_to_leave(false, true) != Leave::Stay)
+        {
+            self.hand_over(url, initiator);
+        }
+    }
+
+    /// Have the shell ask the user whether to open `url` in its program, if
+    /// `initiator` may.
+    pub(crate) fn hand_over(&mut self, url: Url, initiator: Initiator) {
+        let sandbox = self.document_sandbox();
+        let state = self.state();
+        let acted = || state.as_ref().is_some_and(|s| s.borrow().activation());
+        let refusal = match &initiator {
+            Initiator::Browser => external::refusal(&url, true, sandbox),
+            Initiator::LocalFile => external::refusal(&url, acted(), sandbox),
+            Initiator::Origin(source) => external::refusal(&url, source.gesture, sandbox)
+                .or_else(|| external::refusal(&url, source.gesture, source.sandbox)),
+        };
+        if let Some(why) = refusal {
+            self.console_error(why);
+            return;
+        }
+        if let Some(state) = state {
+            state.borrow_mut().consume_activation();
+        }
+        if let Some(script) = self.script_rc()
+            && let Ok(mut script) = script.try_borrow_mut()
+        {
+            script.consume_activation();
+        }
+        self.emit(EngineEvent::External { url, initiator });
     }
 
     /// Fire `beforeunload`; `show`: ask the user if a document objects.

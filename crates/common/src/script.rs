@@ -1727,6 +1727,9 @@ pub trait ScriptContext {
     /// time, and only once.
     fn unload(&mut self) {}
 
+    /// The user's last gesture is used up.
+    fn consume_activation(&mut self) {}
+
     /// Whether the document listens to `beforeunload`.
     fn guards(&self) -> bool {
         false
