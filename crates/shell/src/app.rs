@@ -5196,7 +5196,8 @@ impl FrameTrace {
 /// Giving memory back after engines shut down: a closed or discarded tab's
 /// engine frees its document on its own thread, and the allocator keeps much
 /// of it committed until compacted (PLAN.md §10.8 P4-Shell (c)). When the
-/// live-engine count drops, a cleanup runs `COMPACT_DELAY` later.
+/// live-engine count drops, a cleanup runs `COMPACT_DELAY` later; also after
+/// loads and hidden tabs ([`TabManager::take_freed`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Compaction {
     /// Live engines at the last poll.
@@ -5233,6 +5234,11 @@ impl Compaction {
     /// When `poll` must run next for a pending cleanup.
     fn deadline(&self) -> Option<Instant> {
         self.at
+    }
+
+    /// Pages let go of memory until `at`; a cleanup after that.
+    fn follow(&mut self, at: Instant) {
+        self.at = Some(self.at.map_or(at, |t| t.max(at)));
     }
 }
 
@@ -6340,6 +6346,16 @@ mod tests {
             c.poll(t1 + COMPACT_DELAY * 3, 1, 1),
             Some(Cleanup { trim_text: false })
         );
+        // A page finished loading, another one a second later: once.
+        let t2 = t1 + COMPACT_DELAY * 4;
+        c.follow(t2);
+        c.follow(t2 + Duration::from_secs(1));
+        assert_eq!(c.poll(t2, 1, 1), None);
+        assert_eq!(
+            c.poll(t2 + Duration::from_secs(1), 1, 1),
+            Some(Cleanup { trim_text: false })
+        );
+        assert_eq!(c.deadline(), None);
     }
 
     fn video_item(rect: Rect, surface: lumen_common::media::VideoSurfaceRef) -> DisplayItem {
@@ -6382,6 +6398,7 @@ mod tests {
             height: 1,
             pixels: vec![0, 0, 0, 255],
             vector: None,
+            stored: None,
             natural_size: true,
             inner: None,
             animation: Some(Arc::new(animation)),

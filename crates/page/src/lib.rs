@@ -114,6 +114,7 @@ mod media_controls;
 mod memory;
 mod motion;
 mod pdf;
+mod pictures;
 mod pipeline;
 mod policy;
 mod print;

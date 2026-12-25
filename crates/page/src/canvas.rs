@@ -42,6 +42,17 @@ impl DocState {
             .collect()
     }
 
+    /// [`Self::shows_in`] for a frame: one without any area counts as shown
+    /// wherever it is (Chromium keeps such frames running), one without a box
+    /// does not.
+    pub(crate) fn frame_shows(&mut self, node: NodeId, view: Rect) -> bool {
+        let boxes = self.layout_rects(node);
+        if boxes.is_empty() {
+            return false;
+        }
+        boxes.iter().all(|r| r.width <= 0.0 || r.height <= 0.0) || self.shows_in(node, view)
+    }
+
     /// Whether a box of `node` is inside `view` and all scroll containers
     /// around it.
     fn shows_in(&mut self, node: NodeId, view: Rect) -> bool {
@@ -253,10 +264,7 @@ impl DocState {
         let (width, height) = (image.width, image.height);
         let pixels = match &image.vector {
             Some(vector) => vector.render(width, height)?,
-            None => match image.animation.as_ref() {
-                Some(animation) => (*animation.frame_pixels_at(std::time::Instant::now())).clone(),
-                None => image.pixels.clone(),
-            },
+            None => image.bitmap()?,
         };
         Some(CanvasImage {
             width,

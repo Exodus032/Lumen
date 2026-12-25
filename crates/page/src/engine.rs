@@ -504,6 +504,12 @@ pub(crate) struct Engine {
     pub(crate) last_frame: Option<Instant>,
     /// Item count of the last page display list: the next one's capacity.
     last_list_len: usize,
+    /// The last look at which pictures need their pixels.
+    pub(crate) pictures: crate::pictures::Review,
+    /// Of a frame: whether it can be seen.
+    pub(crate) in_view: crate::frames::InView,
+    /// What the frames' visibility was last worked out from.
+    pub(crate) frames_seen: Option<(u64, Point, Size, bool)>,
     /// The last emitted display list (shared with the shell's frame), the
     /// base for `DisplayListBuilder::patch`; dropped while hidden.
     pub(crate) last_list: Option<Arc<DisplayList>>,
@@ -708,6 +714,9 @@ impl Engine {
             generation: 0,
             last_frame: None,
             last_list_len: 0,
+            pictures: crate::pictures::Review::default(),
+            in_view: crate::frames::InView::SHOWN,
+            frames_seen: None,
             last_list: None,
             last_doc_size: Size::ZERO,
             gc_at: None,
@@ -868,7 +877,7 @@ impl Engine {
         let raf_at = self.last_raf.map_or(now, |t| t + FRAME_INTERVAL);
         // While a load holds frames back, the load itself brings the next
         // turn: `load_ready`, or the fetch it waits for wakes the engine.
-        let animates = self.visible && !self.render_blocked();
+        let animates = self.renders() && !self.render_blocked();
         if self.load_ready() || self.next_step != 0 {
             at(now);
         }
@@ -935,6 +944,9 @@ impl Engine {
                     }
                 }
             }
+        }
+        if let Some(t) = self.pictures_due() {
+            at(t);
         }
         // A drag goes on while the pointer rests.
         if let Some(drag) = &self.pointer.drag {
@@ -1719,6 +1731,7 @@ impl Engine {
                     self.render(false);
                 }
                 self.wake_lazy_images();
+                self.review_pictures(now);
                 self.watch_canvases();
             }
             _ => {
@@ -1906,7 +1919,7 @@ impl Engine {
     /// `scrollend` and `requestAnimationFrame` callbacks, at most every 16 ms
     /// and only while visible.
     fn animation_frame(&mut self, now: Instant) {
-        if !self.visible
+        if !self.renders()
             || self.render_blocked()
             || self.last_raf.is_some_and(|t| now < t + FRAME_INTERVAL)
         {
@@ -2005,6 +2018,9 @@ impl Engine {
                 .last_frame
                 .is_some_and(|t| t.elapsed() < FRAME_INTERVAL)
         {
+            return;
+        }
+        if !force && self.in_view.throttled && self.painted {
             return;
         }
         let state = match &self.content {

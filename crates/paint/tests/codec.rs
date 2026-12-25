@@ -2,6 +2,7 @@
 //! WebP from tiny checked-in fixtures in `tests/fixtures/`.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lumen_common::Error;
@@ -14,8 +15,14 @@ const ALPHA_WEBP: &[u8] = include_bytes!("fixtures/alpha_4x2_lossless.webp");
 /// 8×8 lossy, opaque green.
 const GREEN_WEBP: &[u8] = include_bytes!("fixtures/green_8x8_lossy.webp");
 
+/// Also checks that the header, if it is enough, says the same size.
 fn decode(bytes: &[u8]) -> lumen_common::Result<DecodedImage> {
-    ImageCodec::new().decode(bytes, None)
+    let image = ImageCodec::new().decode(bytes, None);
+    if let (Ok(image), Some(size)) = (&image, ImageCodec::new().still_size(bytes)) {
+        assert_eq!((image.width, image.height), size);
+        assert!(image.animation.is_none() && image.vector.is_none());
+    }
+    image
 }
 
 fn px(img: &DecodedImage, x: u32, y: u32) -> [u8; 4] {
@@ -133,7 +140,8 @@ fn gif(screen: (u16, u16), frame: (u16, u16, u16, u16), indices: &[u8]) -> Vec<u
 /// broken one.
 #[test]
 fn gif_without_colors_is_transparent() {
-    let pixel = b"GIF89a\x01\0\x01\0\0\0\0!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+    let pixel =
+        b"GIF89a\x01\0\x01\0\0\0\0!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
     let image = decode(pixel).unwrap();
     assert_eq!((image.width, image.height), (1, 1));
     assert_eq!(image.pixels, [0; 4]);
@@ -414,6 +422,45 @@ fn webp_animation_plays_frames() {
 
 /// An animated WebP above the animation budget falls back to the still
 /// first frame (the decoder is reset and read as a single image).
+#[test]
+fn a_resting_animation_keeps_its_file_and_its_clock() {
+    let file = animated_webp(64, 64, &[([200, 0, 0, 255], 50), ([0, 200, 0, 255], 5000)]);
+    let codec: Arc<dyn ImageDecoder> = Arc::new(ImageCodec::new());
+    assert_eq!(codec.still_size(&file), None);
+    let image = DecodedImage::open(file.clone(), None, &codec).unwrap();
+    let animation = image.animation.as_ref().unwrap();
+    let start = Instant::now();
+    let second = start + Duration::from_millis(100);
+    animation.frame_pixels_at(start);
+    let shown = animation.frame_pixels_at(second);
+    let rest = Duration::from_secs(1);
+    assert_eq!(animation.rest(second, rest), Some(second + rest));
+    assert!(!animation.resting(), "used just now");
+    assert_eq!(animation.rest(second + rest, rest), None);
+    assert!(animation.resting());
+    assert_eq!(image.byte_size(), file.len());
+    assert_eq!(animation.frame_index_at(second), 1, "the clock went on");
+    assert_eq!(animation.frame_pixels_at(second), shown);
+}
+
+#[test]
+fn stills_open_undecoded_unless_they_are_small() {
+    let codec: Arc<dyn ImageDecoder> = Arc::new(ImageCodec::new());
+    let file = png(
+        300,
+        200,
+        png::ColorType::Rgb,
+        png::BitDepth::Eight,
+        &[9; 300 * 200 * 3],
+    );
+    let image = DecodedImage::open(file.clone(), None, &codec).unwrap();
+    assert_eq!((image.width, image.height), (300, 200));
+    assert_eq!(image.byte_size(), file.len());
+    assert_eq!(image.bitmap().unwrap()[..4], [9, 9, 9, 255]);
+    let icon = DecodedImage::open(RED_JPEG.to_vec(), None, &codec).unwrap();
+    assert_eq!(icon.byte_size(), 8 * 8 * 4);
+}
+
 #[test]
 fn webp_animation_above_budget_falls_back_to_the_still_frame() {
     let bytes = animated_webp(
