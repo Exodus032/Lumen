@@ -7,6 +7,12 @@
 
 mod support;
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use lumen_common::msg::{EngineCommand, EngineEvent};
+use lumen_common::net::Fetcher;
+
 use support::Page;
 
 /// `keep(w)` puts all kinds of things of the window `w` aside, `use(k)` makes
@@ -206,4 +212,28 @@ fn removed_frames_are_collected() {
     // heap swings by some between collections.)
     assert!(grown.parse::<f64>().unwrap() < 9e6, "{grown}");
     page.close();
+}
+
+/// A document goes with the frames script started in its last moment, which
+/// the engine had not listed: they held the document, and that them.
+#[test]
+fn documents_go_with_frames_started_last() {
+    let web: Arc<dyn Fetcher> = Arc::new(lumen_net::NetFetcher::new());
+    let page = Page::visit(web.clone(), "data:text/html,<body>");
+    // (The end is already asked for when the frame starts.)
+    page.send(EngineCommand::Eval {
+        source: "const until = performance.now() + 200; while (performance.now() < until); \
+                 const f = document.createElement('iframe'); document.body.append(f); f.contentWindow.x = 1"
+            .to_owned(),
+    });
+    page.send(EngineCommand::Shutdown);
+    page.until(|e| matches!(e, EngineEvent::Exited));
+    // Everything a document has holds the services of the page.
+    for _ in 0..400 {
+        if Arc::strong_count(&web) == 1 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("{} still hold the page", Arc::strong_count(&web) - 1);
 }
