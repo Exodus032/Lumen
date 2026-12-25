@@ -128,17 +128,23 @@ impl std::ops::BitOr for Sandbox {
     }
 }
 
-/// The policy-controlled features Lumen has, all with Chrome's default
-/// allowlist `self`: a frame gets one when its parent document has it and
-/// the frame is same-origin with the parent or the `allow` attribute names
-/// its origin.
-const FEATURES: [&str; 5] = [
+/// The policy-controlled features Lumen has. Chrome's default allowlist is
+/// `self` for all but [`UNLOAD`]: a frame gets one when its parent document
+/// has it and the frame is same-origin with the parent or the `allow`
+/// attribute names its origin.
+const FEATURES: [&str; 6] = [
     "geolocation",
     "camera",
     "microphone",
     "clipboard-read",
     "speaker-selection",
+    UNLOAD,
 ];
+
+/// `unload` events, which Chrome is taking away: the default allowlist is
+/// empty, only the `Permissions-Policy` header (and `allow`, in a frame) gives
+/// them back.
+pub const UNLOAD: &str = "unload";
 
 /// An origin list of the `allow` attribute or the `Permissions-Policy`
 /// header.
@@ -171,7 +177,12 @@ impl PermissionsPolicy {
     /// The policy of a top-level document of `origin` whose
     /// `Permissions-Policy` response header is `header`.
     pub fn top_level(origin: &Origin, header: Option<&str>) -> PermissionsPolicy {
-        PermissionsPolicy::declare([true; FEATURES.len()], origin, origin.clone(), header)
+        let enabled = [true; FEATURES.len()];
+        let mut policy = PermissionsPolicy::declare(enabled, origin, origin.clone(), header);
+        for (i, name) in FEATURES.iter().enumerate() {
+            policy.enabled[i] &= *name != UNLOAD || policy.declared[i].is_some();
+        }
+        policy
     }
 
     /// Apply the document's own response header to what it inherited.
@@ -246,7 +257,7 @@ impl FrameContainer {
                     .is_none_or(|l| l.matches(origin))
                 && match &allow[i] {
                     Some(list) => list.matches(origin),
-                    None => *origin == parent.origin,
+                    None => FEATURES[i] != UNLOAD && *origin == parent.origin,
                 }
         });
         PermissionsPolicy::declare(enabled, origin, parent.policy.top.clone(), header)
@@ -347,6 +358,36 @@ mod tests {
         assert_eq!(Sandbox::from_bits(all.bits()), all);
         // A nested frame cannot give itself what its parent lacks.
         assert!((s | all).contains(Sandbox::ORIGIN));
+    }
+
+    /// Chromium 159: `unload` fires only where a header, and in a frame also
+    /// `allow`, asks for it.
+    #[test]
+    fn unload_is_off_unless_asked_for() {
+        let url = Url::parse("https://a.test/").unwrap();
+        let origin = url.origin();
+        let top = |header| DocSecurity {
+            origin: origin.clone(),
+            sandbox: Sandbox::NONE,
+            policy: PermissionsPolicy::top_level(&origin, header),
+        };
+        let has = |p: &PermissionsPolicy| p.allows_feature(UNLOAD).unwrap();
+        assert!(!has(&top(None).policy) && !has(&top(Some("unload=()")).policy));
+        assert!(has(&top(Some("unload=(self)")).policy));
+        let framed = |header, allow: Option<&str>| {
+            let container = FrameContainer {
+                parent: top(header),
+                sandbox: Sandbox::NONE,
+                allow: allow.map(str::to_owned),
+                csp: None,
+                directive: Directive::FrameSrc,
+                src: origin.clone(),
+            };
+            has(&container.policy(&origin, &url, Some("unload=*")))
+        };
+        assert!(framed(Some("unload=*"), Some("unload *")));
+        assert!(!framed(Some("unload=*"), None) && !framed(None, Some("unload *")));
+        assert_eq!(top(None).policy.allows_feature("camera"), Some(true));
     }
 
     #[test]

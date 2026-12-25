@@ -32,12 +32,15 @@ use std::time::Instant;
 use lumen_common::csp::{Csp, Directive};
 use lumen_common::display::FrameContentRef;
 use lumen_common::dom::NodeId;
+use lumen_common::farewell::Hold;
 use lumen_common::geom::{Point, Rect, Size};
 use lumen_common::msg::{
-    Disposition, EngineCommand, EngineEvent, EventSink, LoadKind, PostData, TabId,
+    DialogKind, Disposition, EngineCommand, EngineEvent, EventSink, LoadKind, PostData, TabId,
 };
 use lumen_common::net::{Initiator, ReferrerPolicy};
-use lumen_common::script::{ChildRealms, DomEvent, EventTarget, PostedMessage, ScriptHost as _};
+use lumen_common::script::{
+    ChildRealms, DomEvent, EventDetail, EventTarget, Leave, PostedMessage, ScriptHost as _,
+};
 use lumen_common::security::{DocSecurity, FrameContainer, Sandbox, parse_origin};
 use lumen_common::{Origin, Url};
 
@@ -266,6 +269,15 @@ pub(crate) enum FrameMessage {
     },
     /// Navigate the frame (`contentWindow.location`).
     Navigate { url: Url, initiator: Initiator },
+    /// Parent → child: fire `beforeunload` and answer whether the document or
+    /// one in it objects.
+    Ask(Sender<bool>),
+    /// Parent → child: the element asks for something else now, which the
+    /// next `Navigate` command loads.
+    Renewed {
+        srcdoc: Option<Arc<str>>,
+        container: Box<FrameContainer>,
+    },
     /// Child → parent: the frame shows a document at `url` of `origin` now.
     Committed { url: Url, origin: Origin },
     /// The document the frame navigated to is here, and it belongs on
@@ -362,6 +374,16 @@ impl FrameBridge {
     /// A frame started by script before the next [`Engine::sync_frames`].
     pub fn push_entry(&self, entry: FrameEntry) {
         self.entries.borrow_mut().push(entry);
+    }
+
+    /// What reaches the frames on other threads.
+    pub fn elsewhere(&self) -> Vec<(Sender<FrameMessage>, Sender<EngineCommand>)> {
+        let entries = self.entries.borrow();
+        entries
+            .iter()
+            .filter(|e| e.local.is_none())
+            .map(|e| (e.messages.clone(), e.commands.clone()))
+            .collect()
     }
 
     /// Forget the frame of `element`; whether there was one.
@@ -512,11 +534,24 @@ pub(crate) struct FrameSlot {
     pub doc_size: Size,
     /// The document it shows or was asked for has loaded, or failed to.
     loaded: bool,
+    /// It shows a document, and its element asks for another.
+    renewed: bool,
+    /// Leaving its document asks it first.
+    pub(crate) guarded: bool,
     /// Last memory report of an isolated child engine.
     pub memory: lumen_common::msg::TabMemory,
 }
 
 impl FrameSlot {
+    /// Whether `spec` is another document for this frame, rather than another
+    /// frame.
+    fn navigates_to(&self, spec: &FrameSpec) -> bool {
+        self.requested
+            && self.runtime.is_some()
+            && self.spec.sandbox == spec.sandbox
+            && self.spec.plugin == spec.plugin
+    }
+
     /// Its document is nobody's (sandboxed, `data:`, an error page).
     fn opaque_origin(&self) -> bool {
         !self.origin.is_tuple()
@@ -541,16 +576,31 @@ pub(crate) struct FrameRuntime {
     pub(crate) local: Option<Rc<RefCell<Engine>>>,
 }
 
+impl FrameRuntime {
+    /// The frame is gone, or shows a document elsewhere: the one here goes.
+    /// (An engine with its own thread sees to that itself.)
+    fn close(self) {
+        if let Some(Ok(mut engine)) = self.local.as_ref().map(|e| e.try_borrow_mut()) {
+            engine.leave();
+        }
+    }
+}
+
 /// The sink handed to a frame's child engine: every event is queued and the
 /// parent tab thread is woken (a `Wake` command makes its `recv_timeout`
-/// return, exactly like script's own waker).
+/// return, exactly like script's own waker). The console goes straight to the
+/// tab: what a frame says as it goes has no parent left to pass it on.
 struct FrameSink {
+    out: Outbox,
     events: Sender<EngineEvent>,
     wake: Waker,
 }
 
 impl EventSink for FrameSink {
     fn send(&self, _tab: TabId, event: EngineEvent) {
+        if matches!(event, EngineEvent::Console(_)) {
+            return self.out.emit(event);
+        }
         let _ = self.events.send(event);
         self.wake.wake();
     }
@@ -605,7 +655,9 @@ impl Engine {
         let (mut old, gone): (Vec<FrameSlot>, Vec<FrameSlot>) = std::mem::take(&mut self.frames)
             .into_iter()
             .partition(|s| !moved.contains(&s.element));
-        drop((gone, discarded));
+        let gone = gone.into_iter().filter_map(|slot| slot.runtime);
+        gone.chain(discarded.into_iter().map(|started| started.runtime))
+            .for_each(FrameRuntime::close);
         let mut kept: Vec<FrameSlot> = Vec::with_capacity(specs.len());
         let mut started_or_removed = false;
         for (element, spec, rect) in specs {
@@ -628,6 +680,27 @@ impl Engine {
                                 .send(EngineCommand::SetWindowName(spec.name.clone()));
                         }
                     }
+                    slot
+                }
+                // It asks for another document: its frame goes there.
+                None if old
+                    .iter()
+                    .any(|s| s.element == element && s.navigates_to(&spec)) =>
+                {
+                    let pos = old.iter().position(|s| s.element == element);
+                    let mut slot = old.swap_remove(pos.expect("found above"));
+                    if let Some(rt) = &slot.runtime {
+                        let _ = rt.messages.send(FrameMessage::Renewed {
+                            srcdoc: spec.srcdoc.clone(),
+                            container: Box::new(
+                                spec.container(&security, state.borrow().doc.csp.clone()),
+                            ),
+                        });
+                    }
+                    slot.lazy = spec.loading == "lazy";
+                    slot.spec = spec.clone();
+                    slot.requested = false;
+                    slot.renewed = true;
                     slot
                 }
                 None => {
@@ -655,6 +728,8 @@ impl Engine {
                         origin: security.origin.clone(),
                         lazy: spec.loading == "lazy",
                         doc_size: Size::ZERO,
+                        renewed: false,
+                        guarded: false,
                         memory: lumen_common::msg::TabMemory::default(),
                     }
                 }
@@ -685,7 +760,7 @@ impl Engine {
                     slot.runtime = Some(setup.start(local));
                 }
                 let url = frame_url(&slot.spec, &doc_url);
-                slot.origin = if slot.spec.shares(&security) {
+                let origin = if slot.spec.shares(&security) {
                     security.origin.clone()
                 } else if slot.sandbox.contains(Sandbox::ORIGIN) {
                     Origin::new_opaque()
@@ -704,7 +779,10 @@ impl Engine {
                         initiator,
                     });
                 }
-                slot.url = url;
+                // (Until the new document is there, the old one is.)
+                if !std::mem::take(&mut slot.renewed) {
+                    (slot.url, slot.origin) = (url, origin);
+                }
                 slot.requested = true;
                 slot.lazy = false;
                 slot.loaded = false;
@@ -732,7 +810,9 @@ impl Engine {
         }
         // The old slots are dropped here: their command senders die and the
         // child engine threads exit, freeing their DOM and JS heap.
-        drop(old);
+        for runtime in old.into_iter().filter_map(|slot| slot.runtime) {
+            runtime.close();
+        }
         let map_changed = {
             let mut st = state.borrow_mut();
             let old_map: Vec<NodeId> = st.frame_contents.keys().copied().collect();
@@ -754,13 +834,33 @@ impl Engine {
         }
     }
 
-    /// Drain messages from the parent realm (isolated/cross-origin frame
-    /// engines receive `postMessage` and frame navigations here).
-    pub(crate) fn poll_frame_inbox(&mut self) {
+    /// Take in what the parent sent; some of it does not wait for anything.
+    pub(crate) fn receive_inbox(&mut self) {
         let Some(inbox) = self.frame_inbox.as_ref() else {
             return;
         };
-        self.frame_early.extend(inbox.try_iter());
+        let messages: Vec<FrameMessage> = inbox.try_iter().collect();
+        for message in messages {
+            match message {
+                FrameMessage::Ask(answer) => {
+                    let objects = self.ask_to_leave(false, false) == Leave::Objects;
+                    let _ = answer.send(objects);
+                }
+                FrameMessage::Renewed { srcdoc, container } => {
+                    self.frame_srcdoc = srcdoc;
+                    if let Some(parent) = &mut self.frame_parent {
+                        parent.container = *container;
+                    }
+                }
+                message => self.frame_early.push_back(message),
+            }
+        }
+    }
+
+    /// Drain messages from the parent realm (isolated/cross-origin frame
+    /// engines receive `postMessage` and frame navigations here).
+    pub(crate) fn poll_frame_inbox(&mut self) {
+        self.receive_inbox();
         if !self.takes_messages() {
             return;
         }
@@ -793,6 +893,8 @@ impl Engine {
                     }
                 }
                 FrameMessage::Arrived(arrival) => self.continue_load(*arrival),
+                // (Dealt with on receipt.)
+                FrameMessage::Ask(_) | FrameMessage::Renewed { .. } => {}
                 // Only ever sent child → parent.
                 FrameMessage::Relay { .. } | FrameMessage::Committed { .. } => {}
             }
@@ -829,9 +931,7 @@ impl Engine {
     /// now with a message or command queued, else its own deadline (its
     /// [`Waker`] wakes the parent too).
     fn due(&mut self) -> Option<Instant> {
-        if let Some(inbox) = &self.frame_inbox {
-            self.frame_early.extend(inbox.try_iter());
-        }
+        self.receive_inbox();
         if (!self.frame_early.is_empty() && self.takes_messages()) || self.cmds.queued() {
             return Some(Instant::now());
         }
@@ -923,7 +1023,10 @@ impl Engine {
                     }
                 }
                 // Only ever sent parent → child.
-                FrameMessage::SiblingPost { .. } | FrameMessage::Navigate { .. } => {}
+                FrameMessage::SiblingPost { .. }
+                | FrameMessage::Navigate { .. }
+                | FrameMessage::Ask(_)
+                | FrameMessage::Renewed { .. } => {}
             }
         }
         for (element, event) in events {
@@ -962,7 +1065,9 @@ impl Engine {
         if was_local && let Some(realms) = realms {
             realms.leave(element);
         }
-        drop(left);
+        if let Some(left) = left {
+            left.close();
+        }
         self.update_frame_entries();
         match engine {
             Some(engine) => engine.borrow_mut().continue_load(arrival),
@@ -1091,6 +1196,18 @@ impl Engine {
                 initiator,
                 sandbox,
             } => self.open_from_frame(sandbox, url, disposition, post, initiator),
+            // The document it has stays: there is nothing to wait for.
+            EngineEvent::Stayed => {
+                if let Some(i) = index(self) {
+                    self.frames[i].loaded = true;
+                }
+            }
+            EngineEvent::Guarded(guarded) => {
+                if let Some(i) = index(self) {
+                    self.frames[i].guarded = guarded;
+                }
+            }
+            EngineEvent::CopiedSession(storage) => self.copied_session = Some(storage),
             // A frame's popup opens as a plain new tab (the frame realm is
             // not reachable through the shell's window routing).
             EngineEvent::OpenPopup {
@@ -1102,6 +1219,11 @@ impl Engine {
                 let Some(i) = index(self) else { return };
                 let sandbox = self.frames[i].sandbox;
                 let disposition = Disposition::NewForegroundTab;
+                if let Some(storage) = self.copied_session.take()
+                    && !sandbox.contains(Sandbox::POPUPS)
+                {
+                    self.emit(EngineEvent::CopiedSession(storage));
+                }
                 self.open_from_frame(sandbox, url, disposition, post, initiator);
             }
             EngineEvent::WindowMessage { .. }
@@ -1109,7 +1231,8 @@ impl Engine {
             | EngineEvent::NavigatePopup { .. } => {}
             EngineEvent::LinkHovered(link) => self.emit(EngineEvent::LinkHovered(link)),
             EngineEvent::CursorChanged(cursor) => self.emit(EngineEvent::CursorChanged(cursor)),
-            EngineEvent::Console(message) => self.emit(EngineEvent::Console(message)),
+            // (See `FrameSink`.)
+            EngineEvent::Console(_) => {}
             EngineEvent::AudioPlaying(on) => self.emit(EngineEvent::AudioPlaying(on)),
             EngineEvent::PointerLock(wanted) => {
                 if wanted.is_some() {
@@ -1230,6 +1353,9 @@ impl Engine {
                 self.emit(EngineEvent::PermissionPrompt(prompt))
             }
             EngineEvent::Notification(action) => self.emit(EngineEvent::Notification(action)),
+            EngineEvent::Dialog(request) if matches!(request.kind, DialogKind::Leave { .. }) => {
+                self.frame_asks(element, request);
+            }
             EngineEvent::Dialog(request) => {
                 // Answer inside the child: a frame alert must not block the
                 // tab's UI thread protocol. `confirm` is cancelled, `prompt`
@@ -1288,6 +1414,7 @@ impl Engine {
             | EngineEvent::DocumentOrigin(_)
             | EngineEvent::NavigationEntry { .. }
             | EngineEvent::NavigationState { .. }
+            | EngineEvent::CloseAnswer(_)
             | EngineEvent::Exited => {}
             // Only produced for an automation `@frame` eval.
             EngineEvent::EvalResult(result) => self.emit(EngineEvent::EvalResult(result)),
@@ -1318,6 +1445,26 @@ impl Engine {
     /// Some started child frame has not finished (or failed) its load.
     pub(crate) fn frames_loading(&self) -> bool {
         self.frames.iter().any(|s| s.requested && !s.loaded)
+    }
+
+    /// The user acted in a frame: that activates the documents around it too.
+    fn used_within(&self) {
+        if let Some(state) = self.state() {
+            state.borrow_mut().user_activated = true;
+        }
+    }
+
+    /// The tab goes to save memory: the frames on other threads end without
+    /// a word, too.
+    pub(crate) fn discard_frames(&mut self) {
+        for runtime in self.frames.iter().filter_map(|slot| slot.runtime.as_ref()) {
+            match &runtime.local {
+                Some(local) => local.borrow_mut().discard_frames(),
+                None => {
+                    let _ = runtime.commands.send(EngineCommand::Discard);
+                }
+            }
+        }
     }
 
     /// Drop every child frame (navigation, tab shutdown, crash). Those script
@@ -1398,6 +1545,7 @@ impl Engine {
                     .send(EngineCommand::Input(translate(event, local)));
                 if matches!(event, InputEvent::MouseDown { .. }) {
                     self.enter_frame(element);
+                    self.used_within();
                 }
                 self.hover_frame = Some(element);
                 true
@@ -1456,6 +1604,15 @@ impl Engine {
                     return false;
                 };
                 let _ = rt.commands.send(EngineCommand::Input(event.clone()));
+                if let InputEvent::KeyDown(key) = event {
+                    let keydown = DomEvent {
+                        detail: EventDetail::Key(*key),
+                        ..DomEvent::simple("keydown", true, true)
+                    };
+                    if keydown.is_gesture() {
+                        self.used_within();
+                    }
+                }
                 true
             }
         }
@@ -1705,6 +1862,7 @@ fn context_factory(
 /// What a frame started by script inherits from its parent's engine.
 pub(crate) struct StartEnv {
     services: lumen_common::EngineServices,
+    out: Outbox,
     tab: TabId,
     wake: Waker,
     top: Option<Url>,
@@ -1746,6 +1904,7 @@ struct LocalFrame {
 /// What the engine of a frame starts with, on whatever thread.
 struct FrameSetup {
     services: lumen_common::EngineServices,
+    out: Outbox,
     tab: TabId,
     /// The parent's.
     wake: Waker,
@@ -1793,10 +1952,11 @@ impl FrameSetup {
             }
             None => {
                 let (commands, port) = crate::engine::command_channel("lumen-frame");
+                let hold = Hold::new();
                 std::thread::Builder::new()
                     .name("lumen-frame".to_owned())
                     .stack_size(crate::TAB_STACK_SIZE)
-                    .spawn(move || self.engine(port, events, inbox, parent_tx).run())
+                    .spawn(move || self.engine(port, events, inbox, parent_tx).run(hold))
                     .expect("failed to spawn frame thread");
                 (commands, None)
             }
@@ -1824,6 +1984,7 @@ impl FrameSetup {
             .place
             .of_frame(&self.name, self.container.src.clone(), port.wake.clone());
         let sink = Arc::new(FrameSink {
+            out: self.out,
             events,
             wake: self.wake.clone(),
         });
@@ -1858,6 +2019,7 @@ impl StartEnv {
         let security = doc_security(&st.doc);
         FrameSetup {
             services: self.services.clone(),
+            out: self.out.clone(),
             tab: self.tab,
             wake: self.wake.clone(),
             top: self.top.clone().unwrap_or_else(|| client.url.clone()),
@@ -1904,6 +2066,7 @@ impl StartEnv {
                 .clone()
                 .unwrap_or_else(|| (engine.out.clone(), Rc::clone(&engine.cmds))),
             services: engine.services.clone(),
+            out: engine.out.clone(),
             tab: engine.tab_id(),
             wake: engine.wake.clone(),
             top: engine.frame_top.clone(),

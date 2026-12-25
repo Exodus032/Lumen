@@ -24,7 +24,7 @@ use lumen_common::style::{Cursor, Display, Overflow, StyleMap, Visibility};
 
 use crate::engine::{Content, Engine};
 use crate::state::{DocState, Task};
-use crate::targets::Opening;
+use crate::targets::{Opening, opens_alone};
 
 /// Longest gap between two clicks of a double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
@@ -103,8 +103,7 @@ struct Link {
     element: Option<NodeId>,
     /// The `target` attribute.
     target: Option<String>,
-    /// `rel=noopener`.
-    noopener: bool,
+    rel: Option<String>,
     /// `rel=noreferrer`, `referrerpolicy`.
     referrer: Option<ReferrerPolicy>,
 }
@@ -915,12 +914,13 @@ impl Engine {
                 return;
             }
             let initiator = link.initiator(state.borrow().client());
+            let noopener = opens_alone(link.rel.as_deref(), &target);
             self.with_activation(|_| {
                 state.borrow_mut().open(Opening {
                     url: link.url,
                     post: None,
                     target,
-                    noopener: link.noopener,
+                    noopener,
                     initiator,
                 })
             });
@@ -1013,7 +1013,7 @@ impl Engine {
                     url,
                     element: None,
                     target: None,
-                    noopener: false,
+                    rel: None,
                     referrer: None,
                 }),
                 cursor,
@@ -1523,7 +1523,7 @@ fn enclosing_link(doc: &Document, node: NodeId) -> Option<Link> {
             url,
             element: Some(id),
             target: el.attr("target").map(str::to_owned),
-            noopener: crate::targets::opens_alone(el.attr("rel")),
+            rel: el.attr("rel").map(str::to_owned),
             referrer: crate::targets::own_referrer_policy(el),
         })
     })

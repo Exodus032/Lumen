@@ -970,7 +970,7 @@ pub fn build_dialog(
     push_centered(
         &mut list,
         text,
-        "OK",
+        dialog.accept_label(),
         &fonts.omnibox,
         layout.ok,
         theme.highlight_text,

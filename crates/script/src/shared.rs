@@ -18,13 +18,13 @@ use lumen_common::net::{
 };
 use lumen_common::script::{ACTIVATION_TIME, ScriptHost};
 use lumen_common::security::Sandbox;
+use lumen_common::web_storage::{Area, SessionStorage};
 use lumen_common::{EngineServices, Origin, Url};
 use rquickjs::{Object, Persistent, Value};
 
 use crate::ScriptLimits;
 use crate::fnsource::StrippedSources;
 use crate::net::ScriptResponse;
-use crate::storage::Area;
 use crate::worker::PageEvent;
 
 /// Console rate limit (`PLAN.md` §8.1).
@@ -117,6 +117,8 @@ pub(crate) struct NetState {
     pub next_id: u32,
     /// Streaming fetches whose body has not ended (JS pulls chunks).
     pub streams: HashMap<u32, StreamConn>,
+    /// Body bytes of the `keepalive` requests under way.
+    pub kept: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl NetState {
@@ -132,6 +134,7 @@ impl NetState {
             cancelled: HashSet::new(),
             next_id: 1,
             streams: HashMap::new(),
+            kept: Arc::default(),
         }
     }
 
@@ -564,6 +567,8 @@ pub(crate) struct RealmRegistry {
     /// QuickJS context pointer → that realm's `Shared` (module loader and
     /// promise-rejection routing).
     contexts: RefCell<HashMap<usize, std::rc::Weak<Shared>>>,
+    /// Document id → what script enters that realm with.
+    linkers: RefCell<HashMap<u32, std::rc::Weak<crate::context::Linker>>>,
     /// How many realm entries of this runtime are on the stack. Above zero
     /// the runtime lock is held (script is running): a realm entered then
     /// (a frame started synchronously by `appendChild`) runs nested.
@@ -582,6 +587,7 @@ impl RealmRegistry {
             next: Cell::new(1),
             hosts: RefCell::new(HashMap::new()),
             contexts: RefCell::new(HashMap::new()),
+            linkers: RefCell::default(),
             depth: Cell::new(0),
             entries: RefCell::new(Vec::new()),
             collected: Cell::new(None),
@@ -602,6 +608,16 @@ impl RealmRegistry {
         let mut contexts = self.contexts.borrow_mut();
         contexts.retain(|_, realm| realm.strong_count() > 0);
         contexts.insert(ctx, shared);
+    }
+
+    pub(crate) fn link(&self, doc: u32, realm: &Rc<crate::context::Linker>) {
+        let mut linkers = self.linkers.borrow_mut();
+        linkers.retain(|_, realm| realm.strong_count() > 0);
+        linkers.insert(doc, Rc::downgrade(realm));
+    }
+
+    pub(crate) fn linker(&self, doc: u32) -> Option<Rc<crate::context::Linker>> {
+        self.linkers.borrow().get(&doc)?.upgrade()
     }
 
     /// Every realm script can still reach, shown or not.
@@ -641,14 +657,39 @@ impl RealmRegistry {
     }
 }
 
+/// See [`Shared::session_area`].
+pub(crate) enum SessionArea {
+    Tab(SessionStorage, String),
+    Own(RefCell<Area>),
+}
+
+impl SessionArea {
+    pub fn read<R>(&self, f: impl FnOnce(&Area) -> R) -> R {
+        match self {
+            SessionArea::Tab(tab, key) => tab.read(key, f),
+            SessionArea::Own(area) => f(&area.borrow()),
+        }
+    }
+
+    pub fn write<R>(&self, f: impl FnOnce(&mut Area) -> R) -> R {
+        match self {
+            SessionArea::Tab(tab, key) => tab.write(key, f),
+            SessionArea::Own(area) => f(&mut area.borrow_mut()),
+        }
+    }
+}
+
 pub(crate) struct Shared {
     pub host: Rc<RefCell<dyn ScriptHost>>,
     pub services: EngineServices,
     pub limits: ScriptLimits,
-    pub session_storage: RefCell<Area>,
-    /// This realm's `localStorage` change subscription (created on first
-    /// `localStorage` use or `storage` listener).
+    /// The tab's `sessionStorage` and this document's part of it; an area of
+    /// its own in a document with an opaque origin.
+    pub session_storage: std::cell::OnceCell<SessionArea>,
+    /// This realm's subscriptions to changes of `localStorage` and
+    /// `sessionStorage` (created on first use or `storage` listener).
     pub storage_sub: Cell<Option<u64>>,
+    pub session_sub: Cell<Option<u64>>,
     /// The profile's permission store and platform services.
     pub perms: Arc<crate::permissions::Perms>,
     /// This realm's permission-change subscription (first request,
@@ -798,6 +839,13 @@ pub(crate) struct Shared {
     pub initial_frames: RefCell<HashSet<NodeId>>,
     /// The document is no longer shown.
     pub gone: Cell<bool>,
+    /// It was told so (see `leave.rs`).
+    pub left: Cell<bool>,
+    /// The event of leaving it that is being dispatched: no dialogs, windows
+    /// or navigations.
+    pub dismissal: Cell<Option<&'static str>>,
+    /// The page listens to `beforeunload`.
+    pub guarded: Cell<bool>,
     /// The realm's WebAssembly state, once it is used.
     pub wasm: RefCell<Option<std::rc::Weak<RefCell<crate::wasm::WasmRt>>>>,
     /// The parent realm's document id (same-runtime frames).
@@ -944,8 +992,9 @@ impl Shared {
             host,
             services,
             limits,
-            session_storage: RefCell::new(Area::default()),
+            session_storage: Default::default(),
             storage_sub: Cell::new(None),
+            session_sub: Cell::new(None),
             perms,
             perm_sub: Cell::new(None),
             timers: RefCell::new(Timers::default()),
@@ -1035,6 +1084,9 @@ impl Shared {
             frame_docs: RefCell::new(HashMap::new()),
             initial_frames: RefCell::default(),
             gone: Cell::new(false),
+            left: Cell::new(false),
+            dismissal: Cell::new(None),
+            guarded: Cell::new(false),
             wasm: RefCell::default(),
             parent_doc: Cell::new(None),
             parent_window: RefCell::new(None),
@@ -1075,6 +1127,46 @@ impl Shared {
         );
         self.storage_sub.set(Some(sub));
         sub
+    }
+
+    /// The document's `sessionStorage`: shared with the tab's documents of
+    /// its origin, those in frames only with frames in the same place
+    /// (Chrome's partitions: the top-level site, and whether another site
+    /// is in between).
+    pub fn session_area(&self) -> &SessionArea {
+        self.session_storage.get_or_init(|| {
+            let key = self.origin_key();
+            let Some(origin) = key.storage() else {
+                return SessionArea::Own(RefCell::default());
+            };
+            let client = self.client();
+            let top = client.top_level.origin();
+            let third_party = client.cross_site_ancestor
+                || (self.is_frame.get() && !lumen_common::site::same_site(&top, &self.origin()));
+            let key = if third_party {
+                let top = lumen_common::site::site_key(&top);
+                let nested = u8::from(client.cross_site_ancestor);
+                format!("{origin} {nested} {top}")
+            } else {
+                origin.to_owned()
+            };
+            SessionArea::Tab(self.host.borrow().session_storage(), key)
+        })
+    }
+
+    /// This realm's subscription to changes of [`Self::session_area`]
+    /// (`None`: nobody else can make any).
+    pub fn session_sub(&self) -> Option<u64> {
+        if let Some(sub) = self.session_sub.get() {
+            return Some(sub);
+        }
+        let SessionArea::Tab(tab, key) = self.session_area() else {
+            return None;
+        };
+        let name = format!("{}{}", crate::hub::STORAGE_CHANNEL, tab.id());
+        let sub = self.hub.subscribe(self.hub_realm(), key.clone(), name);
+        self.session_sub.set(Some(sub));
+        Some(sub)
     }
 
     pub fn hub_realm(&self) -> u64 {

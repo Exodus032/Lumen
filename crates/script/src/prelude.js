@@ -229,9 +229,16 @@ function pin(id) {
   const w = e && (e.s || e.r.deref());
   if (w) { e.s = w; weakIds.delete(id); }
 }
+// Whether leaving the page asks it first, as Rust knows it (`N.guard`).
+let guarded = false;
+const guards = () => {
+  const h = G[HS] && G[HS].get('beforeunload'), list = G[LS] && G[LS].get('beforeunload');
+  return !!(h && h.fn) || (!!list && list.some(l => !l.handler)) || (hasOwn(G, 'onbeforeunload') && typeof G.onbeforeunload === 'function');
+};
 // `mark()` adds 1 per entry: more means the entry changed the DOM.
 let sweptEpoch = 0;
 I.sweep = () => {
+  if (guards() !== guarded) N.guard(guarded = !guarded);
   if (epoch - sweptEpoch > 1 && I.ioDirty) I.ioDirty();
   sweptEpoch = epoch;
   if (!sweepDirty) return;
@@ -586,6 +593,7 @@ class EventTarget {
     if (type === 'storage' && t === G) N.storage(0, 7, '', '');
     if (type === 'animationiteration' || type === 'webkitAnimationIteration') I.iterationEvents = true;
     if (type === 'devicechange' && I.perm) I.perm.watchDevices(t);
+    if (t === G && type.endsWith('unload')) { if (type === 'unload') N.wantsUnload(); else if (type === 'beforeunload') N.guard(guarded = true); }
     let list = map.get(type);
     if (!list) map.set(type, (list = []));
     const capture = !!o.capture;
@@ -661,7 +669,7 @@ function callHandler(target, h, ev) {
     return;
   }
   ret = fn.call(target, ev);
-  if (ev.type === 'beforeunload') { if (ret != null) ev.preventDefault(); return; }
+  if (ev.type === 'beforeunload') { if (ret != null) { ev.preventDefault(); if (ev.returnValue === '') ev.returnValue = ret; } return; }
   if (ret === false) ev.preventDefault();
 }
 // Sync the handler entry of `t` for `type` with its content attribute
@@ -840,6 +848,12 @@ function makeTrusted(C, type, bubbles, cancelable, init) {
   ev[EV].trusted = true;
   return ev;
 }
+// Dispatch one of the events of leaving the page, if anyone listens; whether
+// it was canceled.
+I.leaving = (type, bubbles, cancelable) => {
+  const page = type === 'visibilitychange';
+  return (I.listens(G, type) || (page && I.listens(document, type))) && I.dispatchTrusted(page ? 0 : -1, type, bubbles, cancelable, 'plain', {});
+};
 I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
   const target = targetId < 0 ? G : wrap(targetId);
   if (!target) return false;
@@ -862,7 +876,7 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
   } else if (kind === 'key') {
     C = KeyboardEvent;
     init = { key: d.key, code: d.code, keyCode: d.keyCode, charCode: d.charCode, which: d.keyCode || d.charCode, repeat: d.repeat, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, isComposing: d.composing };
-  } else if (kind !== 'plain' || /^(toggle|popstate|hashchange|page(show|hide)|submit)$/.test(type)) {
+  } else if (kind !== 'plain' || /^(toggle|popstate|hashchange|page(show|hide)|beforeunload|submit)$/.test(type)) {
     // Rarer event interfaces live in the win chunk.
     loadChunk('win');
     [C, init] = I.trustedInit(kind, type, d, targetId, scrollPos());
@@ -871,6 +885,7 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
   const ev = makeTrusted(C, type, bubbles, cancelable, init);
   let ok = dispatch(target, ev, target === G && /^(load|page(show|hide)|(before)?unload)$/.test(type) ? document : undefined);
   if (kind === 'drag') return I.dragDone(type, ev, !ok, targetId);
+  if (type === 'beforeunload') return !ok || ev.returnValue !== '';
   // `<form method=dialog>` closes its dialog (dom chunk).
   if (ok && type === 'submit' && targetId >= 0) { loadChunk('dom'); I.dialogSubmit(target, d.submitter); loadChunk('forms'); ok = I.formDataStep(target, d.submitter); }
   if (ok && type === 'reset' && I.formReset) I.formReset(target);

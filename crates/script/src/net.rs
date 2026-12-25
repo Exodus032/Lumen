@@ -7,6 +7,10 @@
 //! Execution is blocking: `fetch`/async XHR call [`execute`] on helper
 //! threads; synchronous XHR and the module loader call it on the tab thread.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use lumen_common::farewell::Hold;
 use lumen_common::fetch::{method_name, safelisted_request_header, visible_headers};
 use lumen_common::integrity::Integrity;
 use lumen_common::net::{
@@ -31,6 +35,41 @@ pub(crate) struct ScriptRequest {
     pub integrity: String,
     /// The request's own referrer policy.
     pub referrer_policy: Option<lumen_common::net::ReferrerPolicy>,
+    /// It outlives the document.
+    pub keepalive: bool,
+}
+
+/// Bytes the bodies of a document's `keepalive` requests may have together.
+pub(crate) const KEEPALIVE_QUOTA: usize = 64 << 10;
+
+/// A `keepalive` request under way: the browser waits for it as it quits, and
+/// its body counts towards the document's [`KEEPALIVE_QUOTA`].
+pub(crate) struct Kept {
+    bytes: usize,
+    all: Arc<AtomicUsize>,
+    _hold: Hold,
+}
+
+impl Kept {
+    /// `None`: the quota is used up.
+    pub fn new(request: &Request, all: &Arc<AtomicUsize>) -> Option<Kept> {
+        let bytes = request.body.as_ref().map_or(0, Vec::len);
+        all.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            Some(used + bytes).filter(|&used| used <= KEEPALIVE_QUOTA)
+        })
+        .ok()?;
+        Some(Kept {
+            bytes,
+            all: Arc::clone(all),
+            _hold: Hold::new(),
+        })
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        self.all.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 /// A finished response visible to script.
@@ -151,6 +190,7 @@ pub(crate) fn plan(client: &Client, base: &Url, req: ScriptRequest) -> Result<Re
     request.cache = req.cache;
     request.unsafe_request = true;
     request.redirect = req.redirect;
+    request.keepalive = req.keepalive;
     if let Some(policy) = req.referrer_policy {
         request.referrer_policy = policy;
     }
@@ -291,6 +331,7 @@ mod tests {
             redirect: Redirect::Follow,
             integrity: String::new(),
             referrer_policy: None,
+            keepalive: false,
         }
     }
 

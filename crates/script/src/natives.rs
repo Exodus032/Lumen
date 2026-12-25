@@ -37,9 +37,9 @@ use crate::shared::{
     MAX_HISTORY_STATE_BYTES, MAX_PARALLEL_FETCHES, NetDone, NetRealm, ReadyState, Shared,
     StreamConn, StreamEvent, StreamHead,
 };
-use crate::storage::{Change, QuotaExceeded};
 use crate::{base64, css};
 use lumen_common::script::{PostedMessage, ScriptHost};
+use lumen_common::web_storage::{Area, Change, QuotaExceeded};
 
 /// Lazily evaluated prelude chunks (`lazy.js`, split at `//# chunk <name>`).
 const LAZY: &str = include_str!("lazy.js");
@@ -592,7 +592,8 @@ fn insert(
 }
 
 /// Detach all children of `id`, recycling those subtrees nothing refers to.
-fn clear_children(s: &Shared, id: NodeId) {
+fn clear_children(s: &Rc<Shared>, id: NodeId) {
+    crate::leave::removing(s, &s.with_doc(|d| d.children(id).collect::<Vec<_>>()));
     let removed: Vec<NodeId> = s.with_doc_mut(|d| {
         let c: Vec<NodeId> = d.children(id).collect();
         d.remove_children(id);
@@ -1177,6 +1178,7 @@ pub(crate) fn script_request(desc: &Object<'_>, destination: Destination) -> Res
         integrity: desc
             .get::<_, Option<String>>("integrity")?
             .unwrap_or_default(),
+        keepalive: desc.get::<_, Option<bool>>("keepalive")? == Some(true),
         referrer_policy: desc
             .get::<_, Option<String>>("referrerPolicy")?
             .and_then(|p| ReferrerPolicy::parse(&p)),
@@ -1277,7 +1279,8 @@ fn net_start(s: &impl NetRealm, req: ScriptRequest) -> u32 {
             wake_now(s);
         }
         Ok(plan) => {
-            if net.threads < MAX_PARALLEL_FETCHES {
+            // (What outlives the document does not wait for the others.)
+            if plan.keepalive || net.threads < MAX_PARALLEL_FETCHES {
                 net.threads += 1;
                 drop(net);
                 spawn_fetch(s, id, plan);
@@ -1289,16 +1292,54 @@ fn net_start(s: &impl NetRealm, req: ScriptRequest) -> u32 {
     id
 }
 
+const TOO_MUCH_KEPT: &str =
+    "Fetch API cannot load a keepalive request: the bodies under way exceed 64 KiB";
+
+/// What `plan` holds while it runs (`Some(None)`: nothing). `None`: it may
+/// not, as there is too much under way already.
+fn kept(s: &impl NetRealm, plan: &Request) -> Option<Option<net::Kept>> {
+    if !plan.keepalive {
+        return Some(None);
+    }
+    net::Kept::new(plan, &s.net().borrow().kept).map(Some)
+}
+
+/// `navigator.sendBeacon`: whether the request is on its way.
+fn send_beacon(s: &Shared, request: ScriptRequest) -> bool {
+    let plan = match s.plan(request) {
+        Ok(plan) => plan,
+        Err(why) => {
+            s.console_error(&why);
+            return false;
+        }
+    };
+    let Some(Some(kept)) = kept(s, &plan) else {
+        return false;
+    };
+    let fetcher = s.services.fetcher.clone();
+    std::thread::Builder::new()
+        .name("lumen-beacon".into())
+        .spawn(move || {
+            let _kept = kept;
+            let _ = net::guarded(|| fetcher.fetch(&plan));
+        })
+        .is_ok()
+}
+
 pub(crate) fn spawn_fetch(s: &impl NetRealm, id: u32, plan: Request) {
     let fetcher = s.services().fetcher.clone();
     let tx = s.net().borrow().tx.clone();
     let fallback = tx.clone();
     let waker = s.waker();
     let failed = waker.clone();
+    let kept = kept(s, &plan);
     let spawned = std::thread::Builder::new()
         .name("lumen-script-fetch".into())
         .spawn(move || {
-            let result = net::execute(&*fetcher, &plan);
+            let result = match kept {
+                Some(_kept) => net::execute(&*fetcher, &plan),
+                None => Err(TOO_MUCH_KEPT.to_owned()),
+            };
             let _ = tx.send(NetDone {
                 id,
                 result,
@@ -1386,7 +1427,8 @@ fn net_stream_start(s: &impl NetRealm, req: ScriptRequest) -> u32 {
                     error: None,
                 },
             );
-            if net.threads < MAX_PARALLEL_FETCHES {
+            // (What outlives the document does not wait for the others.)
+            if plan.keepalive || net.threads < MAX_PARALLEL_FETCHES {
                 net.threads += 1;
                 drop(net);
                 spawn_stream(s, id, plan, tx);
@@ -1443,6 +1485,7 @@ pub(crate) fn spawn_stream(
     let waker = s.waker();
     let failed = waker.clone();
     let thread_waker = waker.clone();
+    let kept = kept(s, &plan);
     let spawned = std::thread::Builder::new()
         .name("lumen-script-stream".into())
         .spawn(move || {
@@ -1451,10 +1494,13 @@ pub(crate) fn spawn_stream(
                 tx: tx.clone(),
                 waker: thread_waker.clone(),
             };
-            let end = match net::guarded(|| fetcher.fetch_stream(&plan, &mut sink)) {
-                Ok(Ok(())) => StreamEvent::End,
-                Ok(Err(e)) => StreamEvent::Fail(e.to_string()),
-                Err(e) => StreamEvent::Fail(e),
+            let end = match kept {
+                Some(_kept) => match net::guarded(|| fetcher.fetch_stream(&plan, &mut sink)) {
+                    Ok(Ok(())) => StreamEvent::End,
+                    Ok(Err(e)) => StreamEvent::Fail(e.to_string()),
+                    Err(e) => StreamEvent::Fail(e),
+                },
+                None => StreamEvent::Fail(TOO_MUCH_KEPT.to_owned()),
             };
             let _ = tx.send(end);
             if let Some(wake) = &thread_waker {
@@ -2231,6 +2277,9 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                     report: Opt<Function<'js>>,
                     frame_loaded: Opt<Function<'js>>|
      -> Result<Vec<u32>> {
+        // (What moves is removed first.)
+        let moved = sh.with_doc(|d| node(&ctx, d, child))?;
+        crate::leave::removing(&sh, &[moved]);
         let (added, steps) = sh.with_doc_mut(|d| {
             let (p, c) = (node(&ctx, d, parent)?, node(&ctx, d, child)?);
             let r = reference.map(|r| node(&ctx, d, r)).transpose()?;
@@ -2263,6 +2312,8 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         Ok(ids(added))
     });
     def!("remove", |sh, ctx: Ctx<'js>, raw: u32| -> Result<()> {
+        let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        crate::leave::removing(&sh, &[id]);
         sh.with_doc_mut(|d| {
             let id = node(&ctx, d, raw)?;
             d.detach(id);
@@ -2591,6 +2642,8 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                           markup: String|
      -> Result<()> {
         let html = sh.services.html.clone();
+        let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        crate::leave::removing(&sh, &[id]);
         sh.with_doc_mut(|d| {
             let id = node(&ctx, d, raw)?;
             let Some(parent) = d.node(id).parent() else {
@@ -3712,6 +3765,11 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     // 2 pages. Blocking time (the print dialog) does not count against the
     // script deadline.
     def!("print", |sh, step: u8| {
+        if let Some(event) = sh.dismissal.get() {
+            let message = format!("Blocked print during {event}.");
+            sh.console(ConsoleLevel::Error, &message, None);
+            return false;
+        }
         let step = match step {
             0 => lumen_common::script::PrintStep::Settings,
             1 => lumen_common::script::PrintStep::Media,
@@ -3730,21 +3788,26 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             1 => DialogKind::Confirm,
             _ => DialogKind::Prompt,
         };
-        if sh.with_doc(|d| d.is_sandboxed(Sandbox::MODALS)) {
-            let name = ["alert", "confirm", "prompt"][match kind {
-                DialogKind::Alert => 0,
-                DialogKind::Confirm => 1,
-                DialogKind::Prompt => 2,
-            }];
-            sh.console(
-                ConsoleLevel::Error,
-                &format!("Ignored call to '{name}()'. The document is sandboxed, and the 'allow-modals' keyword is not set."),
-                None,
-            );
+        let name = match kind {
+            DialogKind::Alert => "alert",
+            DialogKind::Confirm => "confirm",
+            _ => "prompt",
+        };
+        let refusal = if let Some(event) = sh.dismissal.get() {
+            Some(format!("Blocked {name}('{message}') during {event}."))
+        } else if sh.with_doc(|d| d.is_sandboxed(Sandbox::MODALS)) {
+            Some(format!(
+                "Ignored call to '{name}()'. The document is sandboxed, and the 'allow-modals' keyword is not set."
+            ))
+        } else {
+            None
+        };
+        if let Some(why) = refusal {
+            sh.console(ConsoleLevel::Error, &why, None);
             return match kind {
                 DialogKind::Alert => Ok(Value::new_undefined(ctx)),
                 DialogKind::Confirm => false.into_js(&ctx),
-                DialogKind::Prompt => Ok(Value::new_null(ctx)),
+                _ => Ok(Value::new_null(ctx)),
             };
         }
         let reply = sh.paused(|| {
@@ -3757,7 +3820,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         match kind {
             DialogKind::Alert => Ok(Value::new_undefined(ctx)),
             DialogKind::Confirm => reply.accepted.into_js(&ctx),
-            DialogKind::Prompt => {
+            _ => {
                 if reply.accepted {
                     reply.text.unwrap_or_default().into_js(&ctx)
                 } else {
@@ -3765,6 +3828,18 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                 }
             }
         }
+    });
+
+    // --- leaving the page (leave.rs) ----------------------------------------------------------
+    def!("guard", |sh, on: bool| sh.guarded.set(on));
+    def!("beacon", |sh, desc: Object<'js>| -> Result<bool> {
+        Ok(send_beacon(&sh, script_request(&desc, Destination::Other)?))
+    });
+    def!("dismissing", |sh| sh.dismissal.get().is_some());
+    // A listener for `unload`, which most documents do not get.
+    def!("wantsUnload", |sh| if !crate::leave::may_unload(&sh) {
+        let message = "Permissions policy violation: unload is not allowed in this document.";
+        sh.console(ConsoleLevel::Error, message, None);
     });
 
     // --- timers / frames ----------------------------------------------------------------------
@@ -4246,6 +4321,9 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         if sh.host.borrow_mut().navigate_fragment(&url, replace) {
             return Ok(true);
         }
+        if url.scheme() != "javascript" && !crate::leave::may_go(&sh, false) {
+            return Ok(false);
+        }
         let disposition = if replace {
             Disposition::CurrentTabReplace
         } else {
@@ -4358,6 +4436,9 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{url}' in a new window because the request was made outside a user gesture."), None);
             return 0;
         }
+        if sh.dismissal.get().is_some() {
+            return 0;
+        }
         let handle = lumen_common::msg::next_popup_handle();
         let initiator = sh.navigation_initiator();
         sh.host.borrow_mut().emit(EngineEvent::OpenPopup {
@@ -4402,6 +4483,9 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         };
         if !sh.activation() {
             sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{url}' in a new window because the request was made outside a user gesture."), None);
+            return false;
+        }
+        if sh.dismissal.get().is_some() {
             return false;
         }
         let initiator = sh.navigation_initiator();
@@ -4578,9 +4662,11 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         entry.manual_scroll
     });
     def!("historyGo", |sh, delta: i32| {
-        sh.host
-            .borrow_mut()
-            .emit(EngineEvent::HistoryTraverse(delta));
+        if delta != 0 || crate::leave::may_go(&sh, true) {
+            sh.host
+                .borrow_mut()
+                .emit(EngineEvent::HistoryTraverse(delta));
+        }
     });
 
     // --- storage -------------------------------------------------------------------------------------------
@@ -4591,93 +4677,109 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
                      key: String,
                      value: String|
      -> Result<Value<'js>> {
-        let quota = |ctx: &Ctx<'js>| {
-            dom_err(
-                ctx,
-                "QuotaExceededError",
-                &format!("Setting the value of '{key}' exceeded the quota."),
-            )
+        let session = area != 0;
+        // The access check: 5 is what both getters of the window ask first,
+        // 8 the other kinds of site storage.
+        if sh.sandboxed_origin() && op != 7 {
+            let message = match (op, session) {
+                (8, _) => "Access is denied for this document.".to_owned(),
+                _ => format!(
+                    "Failed to read the '{}' property from 'Window': The document is sandboxed and lacks the 'allow-same-origin' flag.",
+                    if session {
+                        "sessionStorage"
+                    } else {
+                        "localStorage"
+                    }
+                ),
+            };
+            return Err(dom_err(&ctx, "SecurityError", &message));
+        }
+        // 7: subscribe to other documents' changes (a `storage` listener);
+        // never throws.
+        if op == 7 {
+            if let Some(origin) = local_origin(&sh) {
+                sh.storage_sub(&origin);
+                sh.session_sub();
+            }
+            return Ok(Value::new_undefined(ctx.clone()));
+        }
+        if op == 8 {
+            return Ok(Value::new_undefined(ctx.clone()));
+        }
+        let origin = if session {
+            String::new()
+        } else {
+            storage_origin(&ctx, &sh)?
         };
-        if area == 0 {
-            // 7: subscribe to other documents' changes (a `storage`
-            // listener); never throws. 8: only the access check, for the
-            // other kinds of site storage.
-            if op == 7 {
-                if let Some(origin) = local_origin(&sh) {
-                    sh.storage_sub(&origin);
-                }
-                return Ok(Value::new_undefined(ctx.clone()));
+        let storage = sh.storage();
+        let read = |f: &dyn Fn(&Area) -> Result<Value<'js>>| {
+            if session {
+                sh.session_area().read(f)
+            } else {
+                f(storage.local().area(&origin))
             }
-            if op == 8 {
-                if sh.sandboxed_origin() {
-                    storage_origin(&ctx, &sh)?;
-                }
-                return Ok(Value::new_undefined(ctx.clone()));
-            }
-            let origin = storage_origin(&ctx, &sh)?;
-            let sub = sh.storage_sub(&origin);
-            let storage = sh.storage();
-            let mut ls = storage.local();
-            // A change: (key, old value, new value); `None` key = cleared.
-            let change = match op {
-                0 => {
-                    return Nullable(ls.area(&origin).get(&key).map(str::to_owned)).into_js(&ctx);
-                }
-                1 => match ls.set(&origin, &key, &value) {
+        };
+        // A change: (key, old value, new value); `None` key = cleared.
+        let change = match op {
+            0 => return read(&|a| Nullable(a.get(&key).map(str::to_owned)).into_js(&ctx)),
+            1 => {
+                let set = if session {
+                    sh.session_area().write(|a| a.set(&key, &value))
+                } else {
+                    storage.local().set(&origin, &key, &value)
+                };
+                match set {
                     Ok(Change::Same) => None,
                     Ok(Change::Changed(old)) => Some((Some(key), old, Some(value))),
-                    Err(QuotaExceeded) => return Err(quota(&ctx)),
-                },
-                2 => ls
-                    .remove(&origin, &key)
-                    .map(|old| (Some(key), Some(old), None)),
-                3 => ls.clear(&origin).then_some((None, None, None)),
-                4 => {
-                    return Nullable(
-                        ls.area(&origin)
-                            .key(key.parse().unwrap_or(usize::MAX))
-                            .map(str::to_owned),
-                    )
-                    .into_js(&ctx);
+                    Err(QuotaExceeded) => {
+                        let message = format!("Setting the value of '{key}' exceeded the quota.");
+                        return Err(dom_err(&ctx, "QuotaExceededError", &message));
+                    }
                 }
-                5 => return (ls.area(&origin).len() as u32).into_js(&ctx),
-                _ => return ls.area(&origin).keys().into_js(&ctx),
-            };
-            drop(ls);
-            if let Some((key, old, new)) = change {
+            }
+            2 => {
+                let old = if session {
+                    sh.session_area().write(|a| a.remove(&key))
+                } else {
+                    storage.local().remove(&origin, &key)
+                };
+                old.map(|old| (Some(key), Some(old), None))
+            }
+            3 => {
+                let had = if session {
+                    sh.session_area().write(Area::clear)
+                } else {
+                    storage.local().clear(&origin)
+                };
+                had.then_some((None, None, None))
+            }
+            4 => {
+                let index = key.parse().unwrap_or(usize::MAX);
+                return read(&|a| Nullable(a.key(index).map(str::to_owned)).into_js(&ctx));
+            }
+            5 => return read(&|a| (a.len() as u32).into_js(&ctx)),
+            _ => return read(&|a| a.keys().into_js(&ctx)),
+        };
+        if let Some((key, old, new)) = change {
+            let sub = if session {
+                sh.session_sub()
+            } else {
                 storage.schedule();
-                if sh.hub.has_peers(sub) {
-                    let url = sh.doc_url().to_string();
-                    sh.hub
-                        .post_peers(sub, crate::hub::HubEvent::Storage { key, old, new, url });
-                }
-            }
-            Ok(Value::new_undefined(ctx.clone()))
-        } else {
-            if sh.sandboxed_origin() {
-                storage_origin(&ctx, &sh)?;
-            }
-            let mut ss = sh.session_storage.borrow_mut();
-            match op {
-                0 => Nullable(ss.get(&key).map(str::to_owned)).into_js(&ctx),
-                1 => match ss.set(&key, &value) {
-                    Ok(_) => Ok(Value::new_undefined(ctx.clone())),
-                    Err(QuotaExceeded) => Err(quota(&ctx)),
-                },
-                2 => {
-                    ss.remove(&key);
-                    Ok(Value::new_undefined(ctx.clone()))
-                }
-                3 => {
-                    ss.clear();
-                    Ok(Value::new_undefined(ctx.clone()))
-                }
-                4 => Nullable(ss.key(key.parse().unwrap_or(usize::MAX)).map(str::to_owned))
-                    .into_js(&ctx),
-                5 => (ss.len() as u32).into_js(&ctx),
-                _ => ss.keys().into_js(&ctx),
+                Some(sh.storage_sub(&origin))
+            };
+            if let Some(sub) = sub.filter(|&sub| sh.hub.has_peers(sub)) {
+                let url = sh.doc_url().to_string();
+                let event = crate::hub::HubEvent::Storage {
+                    session,
+                    key,
+                    old,
+                    new,
+                    url,
+                };
+                sh.hub.post_peers(sub, event);
             }
         }
+        Ok(Value::new_undefined(ctx.clone()))
     });
 
     install_webcrypto(ctx, n)?;
@@ -5313,6 +5415,9 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
             return Ok(out);
         };
         let id = NodeId::from_index(raw as usize);
+        if let Some(from) = sh.realms.shared_of_doc(doc) {
+            crate::leave::removing(&from, &[id]);
+        }
         let map = {
             let src = source.borrow();
             let mut dst = sh.host.borrow_mut();

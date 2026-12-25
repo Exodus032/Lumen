@@ -103,6 +103,7 @@ mod images;
 mod ime;
 mod input;
 mod lazy_images;
+mod leaving;
 mod load;
 mod loader;
 mod media_controls;
@@ -129,6 +130,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use lumen_common::EngineServices;
+use lumen_common::farewell::Hold;
 use lumen_common::msg::{EngineCommand, EventSink, TabId, TabSpawner};
 
 /// Stack reserved for the thread of a tab or frame. Layout and painting
@@ -158,13 +160,15 @@ impl TabSpawner for PageSpawner {
     /// when the returned sender is dropped.
     fn spawn(&self, tab: TabId, sink: Arc<dyn EventSink>) -> Sender<EngineCommand> {
         let (tx, port) = engine::command_channel(&format!("tab-{}", tab.0));
+        // (The browser lets the page say goodbye as it quits.)
+        let hold = Hold::new();
         let services = self.services.clone();
         std::thread::Builder::new()
             .name(format!("tab-{}", tab.0))
             .stack_size(TAB_STACK_SIZE)
             // The engine holds `Rc`s and the script context: built and
             // dropped on its own thread.
-            .spawn(move || engine::Engine::new(services, tab, sink, port).run())
+            .spawn(move || engine::Engine::new(services, tab, sink, port).run(hold))
             .expect("failed to spawn tab thread");
         tx
     }

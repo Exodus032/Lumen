@@ -518,8 +518,22 @@ function describe(k, extra) {
   let body = null, bodyBytes = null;
   if (b.text != null) body = b.text;
   else if (b.bytes) bodyBytes = b.bytes;
-  return Object.assign({ url: k.url, method: k.method, headers: flatHeaders(k.headers), body, bodyBytes, mode: k.mode, credentials: k.credentials, cache: k.cache, redirect: k.redirect, integrity: k.integrity || undefined, referrerPolicy: k.referrerPolicy || undefined }, extra);
+  return Object.assign({ url: k.url, method: k.method, headers: flatHeaders(k.headers), body, bodyBytes, mode: k.mode, credentials: k.credentials, cache: k.cache, redirect: k.redirect, integrity: k.integrity || undefined, referrerPolicy: k.referrerPolicy || undefined, keepalive: k.keepalive || undefined }, extra);
 }
+// `navigator.sendBeacon`: whether the request is on its way. (Another
+// origin's server is asked first about a type a form could not send.)
+I.beacon = (url, data) => {
+  const fail = why => { throw new TypeError(`Failed to execute 'sendBeacon' on 'Navigator': ${why}`); };
+  const href = N.resolve(String(url));
+  if (href == null) fail('The URL argument is ill-formed or unsupported.');
+  if (!/^https?:/.test(href)) fail('Beacons are only supported over HTTP(S).');
+  const ex = extractBody(data === undefined ? null : data);
+  if (ex[2]) fail('sendBeacon cannot have a ReadableStream body.');
+  const headers = new Headers();
+  if (ex[1]) headers.set('content-type', ex[1]);
+  const plain = !ex[1] || /^(text\/plain|multipart\/form-data|application\/x-www-form-urlencoded)\s*(;|$)/i.test(ex[1]);
+  return N.beacon(describe({ url: href, method: 'POST', headers, body: makeBody(ex), mode: plain ? 'no-cors' : 'cors', credentials: 'include', cache: 'default', redirect: 'follow', keepalive: true }));
+};
 
 // Streaming fetches (main realm only; workers fall back to `N.netStart`).
 const pendingStreams = new Map();
@@ -708,6 +722,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     const desc = describe({ url: k.url, method: k.method, headers: k.headers, body: makeBody(ex), mode: 'cors', credentials: k.withCredentials ? 'include' : 'same-origin', cache: 'default' }, {});
     k.send = true;
     if (!k.async) {
+      if (N.dismissing && N.dismissing()) throw domErr('NetworkError', `Failed to execute 'send' on 'XMLHttpRequest': Failed to load '${k.url}': Synchronous XHR in page dismissal. See https://www.chromestatus.com/feature/4664843055398912 for more details.`);
       finish(this, N.netSync(desc));
       return;
     }
@@ -2570,7 +2585,7 @@ function followLink(a) {
   N.referWith(/(^|\s)noreferrer(\s|$)/i.test(rel) ? 'no-referrer' : a.getAttribute('referrerpolicy') || '');
   try {
     if (target === '' || /^javascript:/i.test(href)) navigate(href, false, true);
-    else I.winOpen(href, target, /^_blank$/i.test(target) || /(^|\s)(noopener|noreferrer)(\s|$)/i.test(rel) ? 'noopener' : '');
+    else I.winOpen(href, target, (/^_blank$/i.test(target) && !/(^|\s)opener(\s|$)/i.test(rel)) || /(^|\s)(noopener|noreferrer)(\s|$)/i.test(rel) ? 'noopener' : '');
   } finally { N.referWith(''); }
 }
 const urlParts = p => {
@@ -6761,12 +6776,12 @@ class Storage {
   constructor() { illegal(); }
 }
 // (The native quota error becomes a `QuotaExceededError` object.)
-const store = (area, k, v) => {
-  try { N.storage(area, 1, k, v); } catch (e) { throw e && e.name === 'QuotaExceededError' ? domErr(e.name, e.message) : e; }
+const store = (area, k, v, how) => {
+  try { N.storage(area, 1, k, v); } catch (e) { throw e && e.name === 'QuotaExceededError' ? domErr(e.name, how + e.message) : e; }
 };
 const storageProto = {
   getItem(k) { needArgs(arguments.length, 1, 'getItem', 'Storage'); return N.storage(this[KEY], 0, String(k), ''); },
-  setItem(k, v) { needArgs(arguments.length, 2, 'setItem', 'Storage'); store(this[KEY], String(k), String(v)); },
+  setItem(k, v) { needArgs(arguments.length, 2, 'setItem', 'Storage'); store(this[KEY], String(k), String(v), ''); },
   removeItem(k) { needArgs(arguments.length, 1, 'removeItem', 'Storage'); N.storage(this[KEY], 2, String(k), ''); },
   clear() { N.storage(this[KEY], 3, '', ''); },
   key(i) { return N.storage(this[KEY], 4, String(i >>> 0), ''); },
@@ -6781,7 +6796,7 @@ function makeStorage(area) {
   const own = k => typeof k === 'symbol' || k in Storage.prototype || k === KEY;
   return new Proxy(t, {
     get(o, k, r) { if (own(k)) return Reflect.get(o, k, o); const v = N.storage(area, 0, String(k), ''); return v === null ? undefined : v; },
-    set(o, k, v) { if (own(k)) return Reflect.set(o, k, v); store(area, String(k), String(v)); return true; },
+    set(o, k, v) { if (own(k)) return Reflect.set(o, k, v); store(area, String(k), String(v), `Failed to set a named property '${String(k)}' on 'Storage': `); return true; },
     has(o, k) { return own(k) || N.storage(area, 0, String(k), '') !== null; },
     deleteProperty(o, k) { if (!own(k)) N.storage(area, 2, String(k), ''); return true; },
     ownKeys() { return N.storage(area, 6, '', ''); },
@@ -6789,9 +6804,11 @@ function makeStorage(area) {
   });
 }
 let localStorageObj = null, sessionStorageObj = null;
-// Another same-origin document changed `localStorage` (Rust's hub).
-I.storageEvent = (key, oldValue, newValue, url) => {
-  const ev = new StorageEvent('storage', { key, oldValue, newValue, url, storageArea: localStorageObj || (localStorageObj = makeStorage(0)) });
+const storageArea = session => (session ? sessionStorageObj || (sessionStorageObj = makeStorage(1)) : localStorageObj || (localStorageObj = makeStorage(0)));
+// Another same-origin document changed `localStorage`, or one of this tab
+// `sessionStorage` (Rust's hub).
+I.storageEvent = (session, key, oldValue, newValue, url) => {
+  const ev = new StorageEvent('storage', { key, oldValue, newValue, url, storageArea: storageArea(session) });
   I.evs(ev).trusted = true;
   dispatch(G, ev);
 };
@@ -7331,8 +7348,8 @@ function structuredCloneLite(v, seen = new Map()) {
   return out;
 }
 getters(G, {
-  localStorage() { return localStorageObj || (N.storage(0, 5, '', ''), (localStorageObj = makeStorage(0))); },
-  sessionStorage() { return sessionStorageObj || (N.storage(1, 5, '', ''), (sessionStorageObj = makeStorage(1))); },
+  localStorage() { return localStorageObj || (N.storage(0, 5, '', ''), storageArea(false)); },
+  sessionStorage() { return sessionStorageObj || (N.storage(1, 5, '', ''), storageArea(true)); },
 });
 // A `message` event delivered from another realm (frame `postMessage`).
 // `window.open`: the browsing context `target` names, or a new tab with a
@@ -7809,7 +7826,7 @@ const navigatorMembers = {
   webdriver: false,
   javaEnabled() { return false; },
   getGamepads() { return []; },
-  sendBeacon(url, data) { needArgs(arguments.length, 1, 'sendBeacon', 'Navigator'); try { G.fetch(url, { method: 'POST', body: data, keepalive: true, mode: 'no-cors' }).catch(() => {}); return true; } catch (_) { return false; } },
+  sendBeacon(url, data) { needArgs(arguments.length, 1, 'sendBeacon', 'Navigator'); I.loadChunk('net'); return I.beacon(url, data); },
   vibrate() { return false; },
   registerProtocolHandler() {},
   get clipboard() { return I.clipboard; },

@@ -50,6 +50,15 @@ impl Dialog {
             message.truncate(cut);
             message.push('…');
         }
+        let title = match kind {
+            DialogKind::Leave { reload: false } => "Leave site?".to_owned(),
+            DialogKind::Leave { reload: true } => "Reload site?".to_owned(),
+            _ => format!("{origin} says"),
+        };
+        if matches!(kind, DialogKind::Leave { .. }) {
+            // (Whatever the page would like to say.)
+            message = "Changes you made may not be saved.".to_owned();
+        }
         let mut field = Omnibox::new();
         if kind == DialogKind::Prompt {
             field.focus(&default_text);
@@ -57,7 +66,7 @@ impl Dialog {
         Dialog {
             kind,
             message,
-            title: format!("{origin} says"),
+            title,
             field,
         }
     }
@@ -78,6 +87,15 @@ impl Dialog {
         );
         d.title = "Resend form data?".into();
         d
+    }
+
+    /// The label of the button that accepts.
+    pub fn accept_label(&self) -> &'static str {
+        match self.kind {
+            DialogKind::Leave { reload: false } => "Leave",
+            DialogKind::Leave { reload: true } => "Reload",
+            _ => "OK",
+        }
     }
 
     #[cfg(test)]
@@ -234,6 +252,21 @@ mod tests {
             DialogInput::Reply(Dialog::cancel()),
             "a cancelled prompt returns null"
         );
+    }
+
+    #[test]
+    fn leaving_asks_in_the_browsers_words() {
+        let leave = |reload| req(DialogKind::Leave { reload }, "Free money!", "");
+        let mut d = Dialog::new(leave(false), "a.test".into());
+        assert_eq!((d.title(), d.accept_label()), ("Leave site?", "Leave"));
+        assert_eq!(d.message(), "Changes you made may not be saved.");
+        assert!(d.can_cancel() && d.field().is_none());
+        assert_eq!(
+            d.key(escape(), NONE, None),
+            DialogInput::Reply(Dialog::cancel())
+        );
+        let d = Dialog::new(leave(true), "a.test".into());
+        assert_eq!((d.title(), d.accept_label()), ("Reload site?", "Reload"));
     }
 
     #[test]

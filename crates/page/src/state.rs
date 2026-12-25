@@ -439,6 +439,7 @@ pub(crate) struct DocState {
     pub(crate) module_integrity: HashMap<String, String>,
     /// Navigations of frames without an engine yet.
     pub(crate) early_openings: Vec<crate::targets::Opening>,
+    pub(crate) leaving: crate::leaving::Leaving,
     /// The user clicked or typed in this document at some time.
     pub(crate) user_activated: bool,
     /// [`ScriptHost::activated_at`].
@@ -707,6 +708,7 @@ impl DocState {
             module_integrity: HashMap::new(),
             written_scripts: HashSet::new(),
             early_openings: Vec::new(),
+            leaving: Default::default(),
             user_activated: false,
             activated_at: None,
             activated_before: false,
@@ -4112,8 +4114,12 @@ impl ScriptHost for DocState {
     }
 
     fn emit(&mut self, event: EngineEvent) {
+        if self.departs(&event) {
+            return;
+        }
         match &event {
             EngineEvent::HistoryUpdate { replace, .. } => self.note_entry(!replace),
+            EngineEvent::HistoryTraverse(0) => self.note_agreed(None),
             // (The parent has it done.)
             EngineEvent::OpenUrl {
                 disposition: Disposition::CurrentTab,
@@ -4181,6 +4187,21 @@ impl ScriptHost for DocState {
         } else {
             self.upgraded_navigation(event)
         };
+        match &event {
+            EngineEvent::OpenUrl {
+                url,
+                disposition: Disposition::CurrentTab | Disposition::CurrentTabReplace,
+                ..
+            } => self.note_agreed(Some(url)),
+            // (A window without an opener starts afresh.)
+            EngineEvent::OpenPopup { .. } => {
+                let storage = self.place.session_storage();
+                if !storage.is_empty() {
+                    self.out.emit(EngineEvent::CopiedSession(storage.copy()));
+                }
+            }
+            _ => {}
+        }
         if let EngineEvent::OpenPopup { handle, name, .. } = &event
             && !name.is_empty()
             && !self.place.is_frame()
@@ -4226,6 +4247,22 @@ impl ScriptHost for DocState {
 
     fn activated_before(&self) -> bool {
         self.activated_before
+    }
+
+    fn session_storage(&self) -> lumen_common::web_storage::SessionStorage {
+        self.place.session_storage()
+    }
+
+    fn user_activated(&self) -> bool {
+        self.user_activated
+    }
+
+    fn departing(&mut self, step: lumen_common::script::Departure) {
+        self.depart(step);
+    }
+
+    fn ask_frames(&mut self) -> Vec<std::sync::mpsc::Receiver<bool>> {
+        self.frame_bridge.ask()
     }
 
     fn activated_at(&self) -> Option<std::time::Instant> {
@@ -4566,7 +4603,7 @@ impl ScriptHost for DocState {
     }
 
     fn frame_navigate(&mut self, element: NodeId, url: &str) -> bool {
-        let Some(url) = self.doc.resolve_url(url) else {
+        let Some(url) = self.doc.resolve_url(url).filter(|_| !self.dismissed()) else {
             return false;
         };
         self.frame_bridge

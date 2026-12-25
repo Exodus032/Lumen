@@ -1,12 +1,11 @@
-//! Site storage of a profile: `localStorage` (process-wide, per origin),
-//! `sessionStorage` areas (per context), and the [`SiteStorage`] owner that
-//! also holds the IndexedDB files ([`crate::idb_store`]) and CacheStorage
+//! Site storage of a profile: `localStorage` (process-wide, per origin)
+//! and the [`SiteStorage`] owner that also holds the IndexedDB files ([`crate::idb_store`]) and CacheStorage
 //! ([`crate::cache_store`]).
 //!
-//! Byte budget: each `localStorage` item costs `key.len() + value.len()`
-//! UTF-8 bytes; an origin may hold ≤ [`ORIGIN_QUOTA`] (more →
-//! `QuotaExceededError`), the profile ≤ [`TOTAL_QUOTA`] (more → least
-//! recently used *other* origins are evicted whole, files included).
+//! Budget: an origin may hold what an [`Area`] takes (more →
+//! `QuotaExceededError`), the profile ≤ [`TOTAL_QUOTA`] UTF-8 bytes of keys
+//! and values (more → least recently used *other* origins are evicted whole,
+//! files included).
 //!
 //! Persistence (only once the embedder set a directory with
 //! [`SiteStorage::set_dir`]; tests and incognito engines stay in memory):
@@ -19,20 +18,19 @@
 //! (temporary file + rename), and a damaged file (bad magic or checksum) is
 //! ignored and later deleted.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
+use lumen_common::web_storage::{Area, Change, QuotaExceeded};
 use rquickjs::{Array, Ctx, Function, Object, Result};
 
 use crate::cache_store::CacheStore;
 use crate::idb_store::IdbFiles;
 
-/// Per-origin quota (5 MiB).
-pub(crate) const ORIGIN_QUOTA: usize = 5 << 20;
 /// Profile-wide `localStorage` budget (16 MiB).
 pub(crate) const TOTAL_QUOTA: usize = 16 << 20;
 /// Writes go out this long after the last change …
@@ -41,10 +39,6 @@ const DEBOUNCE: Duration = Duration::from_secs(1);
 const MAX_DELAY: Duration = Duration::from_secs(5);
 
 const LS_MAGIC: &[u8; 8] = b"LUMENLS1";
-
-/// The write would exceed the origin's quota.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct QuotaExceeded;
 
 // ---------------------------------------------------------------------------
 // File helpers (shared by the IndexedDB and CacheStorage stores).
@@ -190,102 +184,44 @@ pub(crate) fn checked<'a>(bytes: &'a [u8], magic: &[u8; 8]) -> Option<&'a [u8]> 
 // Storage areas.
 // ---------------------------------------------------------------------------
 
-/// One storage area (one origin).
+/// The file of `origin`'s area.
+fn encode(area: &Area, origin: &str) -> Vec<u8> {
+    let mut w = Writer::new(LS_MAGIC);
+    w.str(origin);
+    w.u32(area.len() as u32);
+    for (k, v) in area.iter() {
+        w.str(k);
+        w.str(v);
+    }
+    w.finish()
+}
+
+/// The area stored in `bytes` for `origin`; `None` if damaged or not that
+/// origin's.
+fn decode(bytes: &[u8], origin: &str) -> Option<Area> {
+    let mut r = Reader::new(checked(bytes, LS_MAGIC)?);
+    if r.str()? != origin {
+        return None;
+    }
+    let mut area = Area::default();
+    for _ in 0..r.u32()? {
+        let (k, v) = (r.str()?, r.str()?);
+        area.set(k, v).ok()?;
+    }
+    r.done().then_some(area)
+}
+
+/// An area in memory, and when it was last used.
 #[derive(Debug, Default)]
-pub(crate) struct Area {
-    items: BTreeMap<String, String>,
-    bytes: usize,
+struct Loaded {
+    area: Area,
     last_used: u64,
-}
-
-impl Area {
-    pub(crate) fn get(&self, key: &str) -> Option<&str> {
-        self.items.get(key).map(String::as_str)
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    pub(crate) fn key(&self, index: usize) -> Option<&str> {
-        self.items.keys().nth(index).map(String::as_str)
-    }
-
-    pub(crate) fn keys(&self) -> Vec<String> {
-        self.items.keys().cloned().collect()
-    }
-
-    /// Store `value`; returns the byte delta (positive = grew) and the
-    /// previous value. Storing the current value again changes nothing.
-    pub(crate) fn set(
-        &mut self,
-        key: &str,
-        value: &str,
-    ) -> std::result::Result<(isize, Option<String>), QuotaExceeded> {
-        let old = self.items.get(key).map_or(0, |v| key.len() + v.len());
-        let new = key.len() + value.len();
-        if self.bytes - old + new > ORIGIN_QUOTA {
-            return Err(QuotaExceeded);
-        }
-        self.bytes = self.bytes - old + new;
-        let previous = self.items.insert(key.to_owned(), value.to_owned());
-        Ok((new as isize - old as isize, previous))
-    }
-
-    /// Returns the removed value.
-    pub(crate) fn remove(&mut self, key: &str) -> Option<String> {
-        let v = self.items.remove(key)?;
-        self.bytes -= key.len() + v.len();
-        Some(v)
-    }
-
-    /// Returns the freed bytes.
-    pub(crate) fn clear(&mut self) -> usize {
-        self.items.clear();
-        std::mem::take(&mut self.bytes)
-    }
-
-    fn encode(&self, origin: &str) -> Vec<u8> {
-        let mut w = Writer::new(LS_MAGIC);
-        w.str(origin);
-        w.u32(self.items.len() as u32);
-        for (k, v) in &self.items {
-            w.str(k);
-            w.str(v);
-        }
-        w.finish()
-    }
-
-    /// The area stored in `bytes` for `origin`; `None` if damaged or not
-    /// that origin's.
-    fn decode(bytes: &[u8], origin: &str) -> Option<Area> {
-        let mut r = Reader::new(checked(bytes, LS_MAGIC)?);
-        if r.str()? != origin {
-            return None;
-        }
-        let mut area = Area::default();
-        for _ in 0..r.u32()? {
-            let (k, v) = (r.str()?, r.str()?);
-            area.bytes += k.len() + v.len();
-            area.items.insert(k.to_owned(), v.to_owned());
-        }
-        (r.done() && area.bytes <= ORIGIN_QUOTA).then_some(area)
-    }
-}
-
-/// What a `localStorage` write did.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Change {
-    /// The item already had that value.
-    Same,
-    /// Changed; the previous value.
-    Changed(Option<String>),
 }
 
 /// All `localStorage` areas of the profile (loaded ones in memory).
 #[derive(Debug, Default)]
 pub(crate) struct LocalStorage {
-    origins: HashMap<String, Area>,
+    origins: HashMap<String, Loaded>,
     /// Bytes of the loaded areas plus the sizes of the unloaded files.
     total: usize,
     tick: u64,
@@ -351,12 +287,9 @@ impl LocalStorage {
         };
         self.total -= size;
         let path = Self::file(self.dir.as_deref().unwrap_or(Path::new("")), &stem);
-        match std::fs::read(&path)
-            .ok()
-            .and_then(|b| Area::decode(&b, origin))
-        {
+        match std::fs::read(&path).ok().and_then(|b| decode(&b, origin)) {
             Some(area) => {
-                self.total += area.bytes;
+                self.total += area.bytes();
                 area
             }
             None => {
@@ -372,11 +305,12 @@ impl LocalStorage {
         let tick = self.tick;
         if !self.origins.contains_key(origin) {
             let area = self.load(origin);
-            self.origins.insert(origin.to_owned(), area);
+            let loaded = Loaded { area, last_used: 0 };
+            self.origins.insert(origin.to_owned(), loaded);
         }
-        let area = self.origins.get_mut(origin).expect("inserted above");
-        area.last_used = tick;
-        area
+        let loaded = self.origins.get_mut(origin).expect("inserted above");
+        loaded.last_used = tick;
+        &mut loaded.area
     }
 
     fn touch(&mut self, origin: &str) {
@@ -392,14 +326,15 @@ impl LocalStorage {
         value: &str,
     ) -> std::result::Result<Change, QuotaExceeded> {
         let area = self.area(origin);
-        if area.get(key) == Some(value) {
-            return Ok(Change::Same);
+        let before = area.bytes();
+        let change = area.set(key, value)?;
+        let after = area.bytes();
+        if change != Change::Same {
+            self.total = self.total - before + after;
+            self.touch(origin);
+            self.evict(origin);
         }
-        let (delta, previous) = area.set(key, value)?;
-        self.total = (self.total as isize + delta) as usize;
-        self.touch(origin);
-        self.evict(origin);
-        Ok(Change::Changed(previous))
+        Ok(change)
     }
 
     /// Get under the profile budget by evicting least recently used other
@@ -429,7 +364,7 @@ impl LocalStorage {
                 break;
             };
             if let Some(a) = self.origins.remove(&victim) {
-                self.total -= a.bytes;
+                self.total -= a.area.bytes();
             }
             self.dirty.remove(&victim);
             if self.dir.is_some() && persistent(&victim) {
@@ -449,8 +384,8 @@ impl LocalStorage {
     /// Returns whether there was anything to clear.
     pub(crate) fn clear(&mut self, origin: &str) -> bool {
         let area = self.area(origin);
-        let had = area.len() > 0;
-        let freed = area.clear();
+        let freed = area.bytes();
+        let had = area.clear();
         self.total -= freed;
         if had {
             self.touch(origin);
@@ -472,7 +407,7 @@ impl LocalStorage {
         for origin in std::mem::take(&mut self.dirty) {
             let path = Self::file(&dir, &origin_key(&origin));
             match self.origins.get(&origin) {
-                Some(area) if area.len() > 0 => writes.push((path, area.encode(&origin))),
+                Some(l) if !l.area.is_empty() => writes.push((path, encode(&l.area, &origin))),
                 _ => deletes.push(path),
             }
         }
@@ -828,6 +763,8 @@ pub(crate) fn install_natives<'js>(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use lumen_common::web_storage::ORIGIN_QUOTA;
+
     use super::*;
 
     /// A fresh directory under the system temp dir (removed on drop).
@@ -887,16 +824,16 @@ pub(crate) mod tests {
         let mut area = Area::default();
         area.set("k", "v").unwrap();
         area.set("ünï", "\u{1F600}").unwrap();
-        let bytes = area.encode("https://a.example");
-        let back = Area::decode(&bytes, "https://a.example").unwrap();
+        let bytes = encode(&area, "https://a.example");
+        let back = decode(&bytes, "https://a.example").unwrap();
         assert_eq!(back.get("ünï"), Some("\u{1F600}"));
-        assert_eq!(back.bytes, area.bytes);
+        assert_eq!(back, area);
         // Another origin's file, a flipped byte, a truncated file.
-        assert!(Area::decode(&bytes, "https://b.example").is_none());
+        assert!(decode(&bytes, "https://b.example").is_none());
         let mut bad = bytes.clone();
         bad[20] ^= 1;
-        assert!(Area::decode(&bad, "https://a.example").is_none());
-        assert!(Area::decode(&bytes[..bytes.len() - 3], "https://a.example").is_none());
+        assert!(decode(&bad, "https://a.example").is_none());
+        assert!(decode(&bytes[..bytes.len() - 3], "https://a.example").is_none());
     }
 
     #[test]
@@ -937,7 +874,7 @@ pub(crate) mod tests {
         assert_eq!(s.local().area("https://b.example").len(), 0);
         s.local().set("https://c.example", "x", "y").unwrap();
         s.flush();
-        let back = Area::decode(&std::fs::read(&damaged).unwrap(), "https://c.example");
+        let back = decode(&std::fs::read(&damaged).unwrap(), "https://c.example");
         assert_eq!(back.unwrap().get("x"), Some("y"));
         // Eviction removes the evicted origin's file.
         let chunk = "z".repeat(ORIGIN_QUOTA - 10);

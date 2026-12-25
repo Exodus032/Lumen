@@ -101,10 +101,15 @@ impl DocState {
     }
 
     /// Whether navigating to `url` only moves within this document.
-    fn is_fragment_navigation(&self, url: &Url) -> bool {
+    pub(crate) fn is_fragment_navigation(&self, url: &Url) -> bool {
         !self.error_page
             && url.fragment().is_some()
             && without_fragment(&self.doc.url) == without_fragment(url)
+    }
+
+    /// Whether the document is the one `entry` belongs to.
+    pub(crate) fn shows_document(&self, entry: &SessionEntry) -> bool {
+        !self.error_page && entry.document != 0 && entry.document == self.entry.document
     }
 
     /// The document URL becomes `url`: `:target`, and `hashchange` queued
@@ -274,10 +279,7 @@ impl Engine {
         let Some(state) = self.state() else {
             return false;
         };
-        let same = {
-            let st = state.borrow();
-            !st.error_page && entry.document != 0 && entry.document == st.entry.document
-        };
+        let same = state.borrow().shows_document(entry);
         if same && self.traverse_frames(url, entry) {
             return true;
         }
