@@ -1,0 +1,236 @@
+//! `App` glue for the browser's own menus (`menus.rs` says what is in them):
+//! the toolbar's, a tab's, the omnibox's and the site information. They open
+//! as the page's context menu does and share its input. A child module of
+//! `app`.
+
+use std::time::Instant;
+
+use lumen_common::msg::{self, DownloadRequest, TabId};
+use lumen_common::net::{Client, Initiator};
+use lumen_common::permissions::origin_key;
+use lumen_common::{Point, Rect, Url};
+use winit::window::CursorIcon;
+
+use super::{App, Hit, WindowRequest, automation_enabled};
+use crate::chrome;
+use crate::context_menu::{ContextMenu, MenuAction, MenuEntry, TabAction};
+use crate::internal::SETTINGS_URL;
+use crate::menus;
+use crate::omnibox::{self, NEW_TAB_URL};
+use crate::tabs::OpenMode;
+
+impl App {
+    /// Show `entries` at `at`.
+    pub(super) fn open_menu(&mut self, entries: Vec<MenuEntry>, at: Point) {
+        self.tabs.close_popup();
+        self.close_suggestions();
+        let width = chrome::context_menu_width(&entries, &*self.text, &self.fonts.omnibox);
+        let menu = ContextMenu::new(entries, at, width);
+        if automation_enabled() {
+            eprintln!("lumen-context-menu: {}", menu.summary());
+        }
+        self.context_menu = Some(menu);
+        self.menu_pressed = false;
+        self.hover = Hit::None;
+        self.set_cursor(CursorIcon::Default);
+        self.request_redraw();
+    }
+
+    /// Below `button`: from its left edge or up to its right one.
+    fn open_menu_below(&mut self, entries: Vec<MenuEntry>, button: Rect, right: bool) {
+        let width = chrome::context_menu_width(&entries, &*self.text, &self.fonts.omnibox);
+        let x = if right {
+            button.max_x() - width
+        } else {
+            button.x
+        };
+        self.open_menu(entries, Point::new(x, button.max_y() + 4.0));
+    }
+
+    /// The toolbar's menu button; also Alt+F.
+    pub(super) fn open_app_menu(&mut self) {
+        let web = self
+            .tabs
+            .active()
+            .is_some_and(|t| omnibox::view_source_url(t.url()).is_some());
+        let entries = menus::app(web, self.tabs.can_reopen());
+        self.open_menu_below(entries, self.layout().menu, true);
+    }
+
+    /// The icon in front of the address: what is known about the site.
+    pub(super) fn open_site_info(&mut self) {
+        let Some(url) = self.tabs.active().map(|t| t.url().clone()) else {
+            return;
+        };
+        if url.as_str() == NEW_TAB_URL {
+            self.focus_omnibox();
+            return;
+        }
+        let origin = origin_key(&url);
+        let decisions: Vec<_> = self
+            .script
+            .as_ref()
+            .zip(origin.as_deref())
+            .and_then(|(s, origin)| {
+                let row = s.permissions().sites();
+                row.into_iter().find(|row| row.origin == origin)
+            })
+            .map(|row| row.permissions)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&(_, _, automatic)| !automatic)
+            .map(|(name, setting, _)| (name, setting))
+            .collect();
+        let entries = menus::site(&url, origin.as_deref(), &decisions);
+        self.open_menu_below(entries, self.layout().site_icon(), false);
+    }
+
+    /// A right click on the browser's own parts at `p`.
+    pub(super) fn chrome_menu(&mut self, hit: Hit, p: Point) {
+        match hit {
+            Hit::Tab(i) | Hit::CloseTab(i) => {
+                let Some(id) = self.tabs.tabs().get(i).map(|t| t.id()) else {
+                    return;
+                };
+                let entries = menus::tab(id, i, self.tabs.tabs().len(), self.tabs.can_reopen());
+                self.open_menu(entries, p);
+            }
+            Hit::Omnibox => {
+                if !self.omnibox.is_focused() {
+                    self.focus_omnibox();
+                }
+                let entries = menus::omnibox(!self.omnibox.selection().is_empty());
+                self.open_menu(entries, p);
+            }
+            _ => {}
+        }
+    }
+
+    /// Run an item only the browser's menus and links have.
+    pub(super) fn run_menu_action(&mut self, action: MenuAction) {
+        let now = Instant::now();
+        match action {
+            MenuAction::Run(action) => self.run_action(action),
+            MenuAction::OpenSettings => self.open_settings(),
+            MenuAction::SiteSettings => {
+                let url = Url::parse(&format!("{SETTINGS_URL}#sites")).expect("static URL");
+                self.tabs.open_tab(url, OpenMode::Foreground, None, now);
+                self.request_redraw();
+            }
+            MenuAction::Omnibox(c) => {
+                let modifiers = msg::Modifiers {
+                    ctrl: true,
+                    ..msg::Modifiers::default()
+                };
+                self.omnibox_key(msg::Key::Character(c), modifiers, None);
+            }
+            MenuAction::Permission {
+                origin,
+                name,
+                setting,
+            } => {
+                if let Some(script) = &self.script {
+                    script.permissions().set(&origin, name, setting);
+                }
+            }
+            MenuAction::ResetPermissions(origin) => {
+                if let Some(script) = &self.script {
+                    script.permissions().reset_origin(&origin);
+                }
+            }
+            MenuAction::OpenInWindow {
+                url,
+                initiator,
+                sandbox,
+                incognito,
+            } => {
+                if self.tabs.may_open(&initiator, &url) {
+                    self.requests.push(WindowRequest::Link {
+                        url,
+                        initiator,
+                        sandbox,
+                        incognito,
+                    });
+                }
+            }
+            MenuAction::SaveAs { url, initiator } => self.save_target(url, *initiator),
+            MenuAction::Tab(id, action) => self.tab_action(id, action, now),
+            _ => {}
+        }
+    }
+
+    /// "Save link as…": what is at `url`, fetched for the page's document.
+    fn save_target(&mut self, url: Url, initiator: Initiator) {
+        let Some(page) = self.tabs.active().map(|t| t.url().clone()) else {
+            return;
+        };
+        // (The menu offers this for web and `data:` addresses only.)
+        let mut client = Client::top(page);
+        client.initiator = initiator;
+        let filename = match url.as_str().strip_prefix("data:image/") {
+            Some(rest) => {
+                let kind = rest.split([';', ',', '+']).next().unwrap_or_default();
+                format!("image.{}", if kind == "jpeg" { "jpg" } else { kind })
+            }
+            None => DownloadRequest::name_from_url(&url),
+        };
+        let filename = DownloadRequest::sanitize_name(&filename);
+        self.save_as(
+            DownloadRequest {
+                url,
+                filename,
+                mime: None,
+                body: None,
+                client: Some(Box::new(client)),
+                gesture: true,
+            },
+            ("All files", "*.*"),
+        );
+    }
+
+    fn tab_action(&mut self, id: TabId, action: TabAction, now: Instant) {
+        let Some(idx) = self.tabs.tabs().iter().position(|t| t.id() == id) else {
+            return;
+        };
+        let close = |app: &mut App, keep: &dyn Fn(usize) -> bool| {
+            let tabs = app.tabs.tabs().iter().enumerate();
+            let gone: Vec<TabId> = tabs
+                .filter(|(i, _)| !keep(*i))
+                .map(|(_, t)| t.id())
+                .collect();
+            app.as_tabs_close(|tabs| {
+                for id in gone {
+                    if let Some(i) = tabs.tabs().iter().position(|t| t.id() == id) {
+                        tabs.close_tab(i, now);
+                    }
+                }
+            });
+        };
+        match action {
+            TabAction::NewRight => {
+                let url = Url::parse(NEW_TAB_URL).expect("static URL");
+                self.tabs
+                    .open_tab(url, OpenMode::Foreground, Some(idx + 1), now);
+                self.omnibox.focus("");
+            }
+            TabAction::Reload => self.tabs.reload_at(idx),
+            TabAction::Duplicate => {
+                self.tabs.duplicate(idx, now);
+                self.omnibox.blur();
+            }
+            TabAction::Close => self.close_tab(idx),
+            TabAction::CloseOthers => {
+                // (Its neighbours would take turns being shown.)
+                self.activate(idx);
+                close(self, &|i| i == idx);
+            }
+            TabAction::CloseRight => {
+                if self.tabs.active_index() > idx {
+                    self.activate(idx);
+                }
+                close(self, &|i| i <= idx);
+            }
+        }
+        self.request_redraw();
+    }
+}

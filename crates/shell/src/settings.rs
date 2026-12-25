@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lumen_common::Url;
+use lumen_common::address::{Address, AddressField};
 use lumen_common::net::Initiator;
 use lumen_common::prefs::Prefs;
 use lumen_common::security::{Sandbox, parse_origin};
@@ -188,6 +189,12 @@ pub struct Settings {
     /// PDFs download instead of opening in the built-in viewer.
     pub download_pdfs: bool,
 
+    // Autofill.
+    /// Sign-ins are offered for saving.
+    pub save_passwords: bool,
+    /// Submitted addresses are offered for saving, saved ones for filling.
+    pub save_addresses: bool,
+
     // Performance and memory.
     /// Live engines at most (active tab included), 1–16.
     pub max_live_tabs: u8,
@@ -216,6 +223,8 @@ impl Default for Settings {
             do_not_track: false,
             global_privacy_control: false,
             download_pdfs: false,
+            save_passwords: true,
+            save_addresses: true,
             max_live_tabs: crate::discard::MAX_LIVE as u8,
             discard_after_minutes: (crate::discard::HIDDEN_TIMEOUT.as_secs() / 60) as u16,
             throttle_background: true,
@@ -293,6 +302,12 @@ impl Settings {
                 "download_pdfs" => {
                     s.download_pdfs = parse_bool(value).unwrap_or(defaults.download_pdfs);
                 }
+                "save_passwords" => {
+                    s.save_passwords = parse_bool(value).unwrap_or(defaults.save_passwords);
+                }
+                "save_addresses" => {
+                    s.save_addresses = parse_bool(value).unwrap_or(defaults.save_addresses);
+                }
                 "max_live_tabs" => {
                     s.max_live_tabs = parse_num(value, LIVE_TABS_MIN, LIVE_TABS_MAX)
                         .unwrap_or(defaults.max_live_tabs);
@@ -340,6 +355,8 @@ impl Settings {
         put("do_not_track", b(self.do_not_track));
         put("global_privacy_control", b(self.global_privacy_control));
         put("download_pdfs", b(self.download_pdfs));
+        put("save_passwords", b(self.save_passwords));
+        put("save_addresses", b(self.save_addresses));
         put("max_live_tabs", &self.max_live_tabs.to_string());
         put(
             "discard_after_minutes",
@@ -469,6 +486,8 @@ impl Settings {
                 self.global_privacy_control = checked("global_privacy_control");
                 self.download_pdfs = checked("download_pdfs");
             }
+            "passwords" => self.save_passwords = checked("save_passwords"),
+            "addresses" => self.save_addresses = checked("save_addresses"),
             "javascript" => self.javascript = checked("javascript"),
             "performance" => {
                 if let Some(n) =
@@ -535,6 +554,12 @@ pub enum Request {
     PasswordRemove { origin: String, username: String },
     /// `action=address-remove&id=…`: forget one saved address.
     AddressRemove(String),
+    /// `action=address-save&id=…&name=…&address-line1=…`: a saved address with
+    /// the values of its form (`id` empty: a new one).
+    AddressSave { id: String, address: Address },
+    /// `action=address-never-remove&origin=…`: ask about a site's addresses
+    /// again.
+    AddressNeverRemove(String),
     /// `action=never-remove&origin=…`: take a site off "Never saved".
     NeverRemove(String),
     /// A query the bridge does not understand: consumed, nothing changes.
@@ -588,6 +613,22 @@ impl Request {
                 },
                 "address-remove" => match get("id").filter(|i| !i.is_empty()) {
                     Some(id) => Request::AddressRemove(id.to_owned()),
+                    None => Request::Invalid,
+                },
+                "address-save" => {
+                    let mut address = Address::default();
+                    for (k, v) in &pairs {
+                        if let Some(field) = AddressField::from_token(k) {
+                            address.add(field, v.trim().to_owned());
+                        }
+                    }
+                    Request::AddressSave {
+                        id: get("id").unwrap_or("").to_owned(),
+                        address,
+                    }
+                }
+                "address-never-remove" => match get("origin").filter(|o| !o.is_empty()) {
+                    Some(origin) => Request::AddressNeverRemove(origin.to_owned()),
                     None => Request::Invalid,
                 },
                 "never-remove" => match get("origin").filter(|o| !o.is_empty()) {
@@ -892,6 +933,8 @@ mod tests {
             do_not_track: true,
             global_privacy_control: true,
             download_pdfs: true,
+            save_passwords: false,
+            save_addresses: false,
             max_live_tabs: 7,
             discard_after_minutes: 0,
             throttle_background: false,

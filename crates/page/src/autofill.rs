@@ -523,7 +523,7 @@ pub(crate) fn submitted(doc: &Document, form: NodeId, gesture: bool) -> Option<S
         let Some(t) = suggestion_type(doc, n) else {
             continue;
         };
-        if t == InputType::Password || autocomplete_off(doc, n) {
+        if t == InputType::Password || autocomplete_off(doc, n) || address::is_payment(doc, n) {
             continue;
         }
         let name = field_name(doc, n);
