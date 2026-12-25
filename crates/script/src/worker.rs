@@ -397,7 +397,7 @@ pub(crate) fn install_page<'js>(
                         name,
                         client,
                         secure: is_secure(&sh.client().url),
-                        user_agent: lumen_common::net::user_agent_for(&sh.doc_url()).to_owned(),
+                        user_agent: sh.user_agent().to_owned(),
                         caches: Some(Arc::downgrade(&sh.sw)),
                         limits: sh.limits,
                         waker: sh.waker.borrow().clone(),
@@ -478,7 +478,7 @@ pub(crate) fn install_page<'js>(
                         name,
                         client,
                         secure: is_secure(&sh.client().url),
-                        user_agent: lumen_common::net::user_agent_for(&sh.doc_url()).to_owned(),
+                        user_agent: sh.user_agent().to_owned(),
                         caches: Some(Arc::downgrade(&sh.sw)),
                         limits: sh.limits,
                         waker: sh.waker.borrow().clone(),
@@ -963,6 +963,7 @@ pub(crate) fn worker_main_with(
         let built = (|| {
             let n = install_worker(&ctx, &shared)?;
             n.set("primordials", natives::primordials(&ctx)?)?;
+            n.set("markLink", natives::mark_link(&ctx)?)?;
             ctx.globals().set("__lumenWorker", n)?;
             let mut opts = EvalOptions::default();
             opts.filename = Some("lumen:worker".to_owned());
@@ -2095,7 +2096,9 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
             crate::realm::fix_interface(&ctx, &object, is_ctor, false)
         })?,
     )?;
-    def!("now", |sh| sh.time_origin.elapsed().as_secs_f64() * 1000.0);
+    def!("now", |sh| crate::shared::coarse_ms(
+        sh.time_origin.elapsed()
+    ));
     def!("random", |sh,
                     ctx: Ctx<'js>,
                     len: u32|
@@ -2336,6 +2339,7 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
                 };
                 a.set(6, kind)?;
                 a.set(7, sh.secure)?;
+                a.set(8, crate::natives::device_memory())?;
                 Ok(a)
             })?,
         )?;

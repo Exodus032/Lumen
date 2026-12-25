@@ -220,7 +220,8 @@ fn frame(line: &str) -> Option<(String, u32, u32)> {
     let column = parts.next()?.parse().ok()?;
     let line = parts.next()?.parse().ok()?;
     let file = parts.next()?;
-    (!file.starts_with("lumen:") && !file.starts_with('<')).then(|| (file.to_owned(), line, column))
+    (!file.starts_with("lumen:") && !file.starts_with('<') && !file.ends_with("<anonymous>"))
+        .then(|| (file.to_owned(), line, column))
 }
 
 /// The natives both document and worker realms have on `n`.
@@ -263,11 +264,12 @@ pub(crate) fn install_document<'js>(ctx: &Ctx<'js>, n: &Object<'js>, s: &Rc<Shar
     // Whether the event handler attribute with this text may be compiled
     // (setting it reported it if not).
     def!("cspHandler", |sh, _ctx, text: String| -> bool {
-        sh.with_doc(|d| {
-            d.csp
-                .as_ref()
-                .is_none_or(|csp| csp.would_allow_inline(Inline::Handler, &text, ""))
-        })
+        !sh.no_scripts.get()
+            && sh.with_doc(|d| {
+                d.csp
+                    .as_ref()
+                    .is_none_or(|csp| csp.would_allow_inline(Inline::Handler, &text, ""))
+            })
     });
     // Whether script may navigate to the `javascript:` URL with this code.
     def!("cspUrl", |sh, _ctx, code: String| -> bool {
@@ -366,5 +368,9 @@ mod tests {
         assert_eq!(frame("    at f (lumen:win:1:2)"), None);
         assert_eq!(frame("    at eval (native)"), None);
         assert_eq!(frame("    at <anonymous> (<input>:1:2)"), None);
+        assert_eq!(
+            frame("    at eval (eval at f (https://a.test:81/x.js:12:3), <anonymous>:1:2)"),
+            None
+        );
     }
 }

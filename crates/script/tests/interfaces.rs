@@ -558,6 +558,162 @@ fn members_show_when_an_object_is_inspected() {
     }
 }
 
+/// Script that walks, compares or changes prototypes meets the interfaces of
+/// Web IDL only, not the proxies Lumen has between them (expected values:
+/// Chromium's).
+#[test]
+fn prototype_chains_are_those_of_web_idl() {
+    let mut f = fixture();
+    f.run(ATTEMPT);
+    f.run(
+        "const gp = Object.getPrototypeOf, sp = Object.setPrototypeOf, el = n => document.createElement(n);\
+         const chain = o => { const s = []; while ((o = gp(o))) s.push(Object.hasOwn(o, Symbol.toStringTag) ? o[Symbol.toStringTag] : '-'); return s.join(' '); };\
+         const div = el('div'), WP = gp(Window.prototype);\
+         document.body.innerHTML = '<form name=named></form><p id=para></p>'; document.body.appendChild(div);",
+    );
+    check(
+        &mut f,
+        &[
+            ("chain(window)", "Window WindowProperties EventTarget -"),
+            (
+                "chain(document)",
+                "HTMLDocument Document Node EventTarget -",
+            ),
+            (
+                "chain(el('input'))",
+                "HTMLInputElement HTMLElement Element Node EventTarget -",
+            ),
+            (
+                "chain(document.createElementNS('http://www.w3.org/2000/svg', 'svg'))",
+                "SVGSVGElement SVGGraphicsElement SVGElement Element Node EventTarget -",
+            ),
+            (
+                "[new XMLHttpRequest(), matchMedia('all'), new AbortController().signal].map(chain).join('; ')",
+                "XMLHttpRequest XMLHttpRequestEventTarget EventTarget -; MediaQueryList EventTarget -; AbortSignal EventTarget -",
+            ),
+            (
+                "[Node.prototype.__proto__ === EventTarget.prototype, Reflect.getPrototypeOf(document) === HTMLDocument.prototype, gp(Window) === EventTarget,\
+                  EventTarget.prototype.isPrototypeOf(div), div instanceof EventTarget, window instanceof EventTarget].join()",
+                "true,true,true,true,true,true",
+            ),
+            (
+                "[Reflect.ownKeys(WP).map(String), WP.constructor === EventTarget, 'para' in WP, WP.para.localName, Reflect.deleteProperty(WP, 'x'),\
+                  attempt(() => Object.preventExtensions(WP)).split(':')[0]].join()",
+                "Symbol(Symbol.toStringTag),true,true,p,false,TypeError",
+            ),
+            // Setting what is there changes nothing, the global's chain is fixed.
+            (
+                "[window, Window.prototype, WP, EventTarget.prototype, location, document, Node.prototype].map(o => sp(o, gp(o)) === o && Reflect.setPrototypeOf(o, gp(o))).join()",
+                "true,true,true,true,true,true,true",
+            ),
+            (
+                "[window, Window.prototype, WP, EventTarget.prototype, location, Object.prototype].map(o => Reflect.setPrototypeOf(o, {})).join()",
+                "false,false,false,false,false,false",
+            ),
+            (
+                "sp(window, {})",
+                "TypeError: Immutable prototype object '#<Window>' cannot have their prototype set",
+            ),
+            (
+                "sp(Object.prototype, {})",
+                "TypeError: Immutable prototype object 'Object.prototype' cannot have their prototype set",
+            ),
+            (
+                "attempt(() => sp(HTMLElement.prototype, div)).split(':')[0]",
+                "TypeError",
+            ),
+            // What script puts on or into the chain works as in Chrome.
+            (
+                "(() => { gp(Node.prototype).foo = 5; const r = [div.foo, window.foo, document.foo, 'foo' in div]; delete EventTarget.prototype.foo; return [...r, div.foo].join(); })()",
+                "5,5,5,true,",
+            ),
+            (
+                "(() => { sp(Node.prototype, Object.create(EventTarget.prototype, { mid: { value: 7 } })); const p = el('p'); let n = 0; p.onclick = () => n++; p.click();\
+                  const r = [div.mid, document.mid, n, chain(p)]; sp(Node.prototype, EventTarget.prototype); p.click(); return [...r, div.mid, n].join(); })()",
+                "7,7,1,HTMLParagraphElement HTMLElement Element Node - EventTarget -,,2",
+            ),
+            (
+                "(() => { sp(document, Object.create(HTMLDocument.prototype, { mid: { value: 8 } })); const r = [document.mid, document.named === document.forms[0], document.body.localName];\
+                  sp(document, HTMLDocument.prototype); return [...r, document.mid, document.named === document.forms[0]].join(); })()",
+                "8,true,body,,true",
+            ),
+            (
+                "(() => { sp(HTMLSelectElement.prototype, Object.create(HTMLElement.prototype, { mid: { value: 9 } })); const s = el('select');\
+                  s.innerHTML = '<option>a</option><option selected>b</option>'; return [s.mid, s.selectedIndex, s.value, s.title === ''].join(); })()",
+                "9,1,b,true",
+            ),
+            (
+                "(() => { const seen = new Set(); let twice = 0; for (const k in div) { if (seen.has(k)) twice++; seen.add(k); }\
+                  return [twice, ...['addEventListener', 'onclick', 'style', 'nodeName'].map(k => seen.has(k))].join(); })()",
+                "0,true,true,true,true",
+            ),
+            // Not even with the builtins replaced (members in use already).
+            (
+                "(() => { el('i').title; el('textarea').value; const keep = [Reflect.get, Reflect.has, Object.hasOwn, Object.getPrototypeOf, Object.setPrototypeOf];\
+                  Reflect.get = Reflect.has = Object.hasOwn = Object.getPrototypeOf = Object.setPrototypeOf = () => { throw Error('page'); };\
+                  try { const i = el('i'), t = el('textarea'); i.onclick = null; t.value = 'v'; return [i.title, t.value, document.body.nodeName, document.named.nodeName, 'nothing' in window].join(); }\
+                  finally { [Reflect.get, Reflect.has, Object.hasOwn, Object.getPrototypeOf, Object.setPrototypeOf] = keep; } })()",
+                ",v,BODY,FORM,false",
+            ),
+        ],
+    );
+}
+
+/// Platform objects have as own properties what Web IDL says, not the state
+/// Lumen keeps on them, which freezing them does not touch either (expected
+/// values: Chromium's).
+#[test]
+fn platform_objects_have_no_foreign_properties() {
+    let mut f = fixture();
+    f.run(ATTEMPT);
+    f.run("const own = o => Reflect.ownKeys(o).map(String).join(), el = document.createElement('a');");
+    check(
+        &mut f,
+        &[
+            (
+                "(() => { el.addEventListener('q', () => {}); el.onclick = () => {}; el.classList; el.style.color = 'red'; el.exp = 1; return own(el); })()",
+                "exp",
+            ),
+            (
+                "[document, new Event('x'), new XMLHttpRequest(), history, screen, crypto, performance, new Headers(), new URL('http://a/')].map(own).join(';')",
+                "location;isTrusted;;;;;;;",
+            ),
+            (
+                "[Object.getOwnPropertySymbols(window).length, typeof InternalError, Symbol.for('lumen.id') in el, Symbol.keyFor(Symbol.for('app.id'))].join()",
+                "0,undefined,false,app.id",
+            ),
+            (
+                "own(Object.assign({}, new Event('x'), el)) + ' ' + own({ ...document })",
+                "isTrusted,exp location",
+            ),
+            (
+                "(() => { const b = Object.freeze(document.createElement('b')); let n = 0; b.addEventListener('x', () => n++); b.onclick = () => n++; b.dispatchEvent(new Event('x')); b.click(); return n; })()",
+                "2",
+            ),
+            (
+                "(() => { const d = Object.getOwnPropertyDescriptor(document, 'location'); return [d.configurable, d.enumerable, typeof d.set, 'all' in Document.prototype,\
+                  document.implementation.createHTMLDocument('').location].join(); })()",
+                "false,true,function,true,",
+            ),
+            // The heap's real size.
+            (
+                "(() => { const m = performance.memory, used = m.usedJSHeapSize; globalThis.big = Array.from({ length: 1e5 }, (_, i) => ({ i })); const now = performance.memory;\
+                  return [Object.keys(Object.getPrototypeOf(m)).join(), String(m), own(m), used > 0, m.usedJSHeapSize - used < 1e6, now.usedJSHeapSize - used >= 5e6, now.usedJSHeapSize <= now.totalJSHeapSize && now.totalJSHeapSize <= now.jsHeapSizeLimit].join('|'); })()",
+                "totalJSHeapSize,usedJSHeapSize,jsHeapSizeLimit|[object MemoryInfo]||true|true|true|true",
+            ),
+            // The defaults of constructed events, and `click()`.
+            (
+                "(() => { const e = new PointerEvent('x'), m = new MouseEvent('x', { button: 2 }); return [e.pointerId, e.pointerType, e.isPrimary, e.width, e.which, m.which].join(); })()",
+                "0,,false,1,1,3",
+            ),
+            (
+                "(() => { let r; el.onclick = e => { r = [e.isTrusted, e.pointerId, e.pointerType, e.detail, e.isPrimary, e.constructor === PointerEvent].join(); }; el.click(); return r; })()",
+                "false,-1,,0,false,true",
+            ),
+        ],
+    );
+}
+
 /// The attributes Web IDL gives the members of interfaces, as script that
 /// copies, patches or lists them sees them (expected values: Chromium's).
 #[test]

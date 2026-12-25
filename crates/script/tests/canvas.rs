@@ -531,12 +531,7 @@ fn unclean_images_taint_what_is_made_from_them() {
          globalThis.out = [];",
     );
     for (i, origin_clean) in [true, false].into_iter().enumerate() {
-        let id = f
-            .eval(&format!(
-                "imgs[{i}][Object.getOwnPropertySymbols(imgs[{i}]).find(s => String(s) === 'Symbol(lumen.id)')]"
-            ))
-            .parse()
-            .unwrap();
+        let id = f.node_id(&format!("imgs[{i}]"));
         f.host.borrow_mut().images.insert(
             NodeId::from_index(id),
             CanvasImage {
@@ -581,9 +576,10 @@ fn handles_of_other_documents_are_refused() {
         .canvas
         .bitmap_from_pixels(1, 1, vec![42, 42, 42, 255], false)
         .unwrap();
+    f.reveal_state();
     f.run(&format!(
         "const c = new OffscreenCanvas(1, 1).getContext('2d'); \
-         const steal = o => {{ const k = Object.getOwnPropertySymbols(o).find(s => o[s] && o[s].handle !== undefined); \
+         const steal = o => {{ const k = hidden(o).find(s => o[s] && o[s].handle !== undefined); \
            o[k].handle = {foreign}; return o; }}; \
          globalThis.why = f => {{ try {{ return f(); }} catch (e) {{ return e.name; }} }}; \
          globalThis.out = []; \

@@ -55,9 +55,6 @@ update-bindings = ["bindgen"]
 name = "rquickjs_sys"
 path = "src/lib.rs"
 
-[dependencies.libm]
-version = "0.2"
-
 [build-dependencies.bindgen-rs]
 version = "0.72"
 optional = true

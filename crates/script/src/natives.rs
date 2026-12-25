@@ -7,7 +7,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use lumen_common::csp::{Inline, is_handler_attribute};
 use lumen_common::dom::xml::{XML_DOCUMENT, XmlNode, split_name};
@@ -864,8 +863,9 @@ fn connected_steps(d: &Document, added: &[NodeId]) -> Vec<NodeId> {
 
 /// Start the browsing contexts of `frames` through the host
 /// ([`ScriptHost::frame_starter`]; the host is not borrowed meanwhile: the
-/// frame's engine runs inside). Returns the started ones.
-fn start_frames(sh: &Shared, frames: Vec<NodeId>) -> Vec<u32> {
+/// frame's engine runs inside). Returns the started ones. `inserted`: they
+/// just got their place in the document.
+fn start_frames(sh: &Shared, frames: Vec<NodeId>, inserted: bool) -> Vec<u32> {
     if frames.is_empty() {
         return Vec::new();
     }
@@ -874,7 +874,7 @@ fn start_frames(sh: &Shared, frames: Vec<NodeId>) -> Vec<u32> {
     };
     frames
         .into_iter()
-        .filter(|&f| start(f))
+        .filter(|&f| start(f, inserted))
         .map(|f| f.index() as u32)
         .collect()
 }
@@ -989,6 +989,46 @@ fn screen_metrics() -> Option<[f64; 6]> {
 #[cfg(not(windows))]
 fn screen_metrics() -> Option<[f64; 6]> {
     None
+}
+
+/// `navigator.deviceMemory`: the computer's memory in GiB as the Device
+/// Memory API reports it, the nearest power of two between Chrome's bounds
+/// for desktops.
+#[allow(unsafe_code)]
+pub(crate) fn device_memory() -> f64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: writes the live local, whose size `dwLength` gives.
+    let known = unsafe { GlobalMemoryStatusEx(&raw mut status) } != 0;
+    rounded_memory(if known { status.ullTotalPhys } else { 8 << 30 })
+}
+
+fn rounded_memory(bytes: u64) -> f64 {
+    let mib = (bytes >> 20).max(1);
+    let lower = 1 << mib.ilog2();
+    let nearest = if mib - lower <= 2 * lower - mib {
+        lower
+    } else {
+        2 * lower
+    };
+    (nearest as f64 / 1024.0).clamp(2.0, 32.0)
+}
+
+#[cfg(test)]
+mod memory_tests {
+    /// The nearest power of two (reserved memory does not halve 32 GB),
+    /// between 2 and 32.
+    #[test]
+    fn device_memory_is_rounded() {
+        let gib = |g: f64| super::rounded_memory((g * 1024.0 * 1024.0 * 1024.0) as u64);
+        assert_eq!(
+            [1.0, 3.9, 5.0, 7.8, 11.9, 12.5, 31.8, 128.0].map(gib),
+            [2.0, 4.0, 4.0, 8.0, 8.0, 16.0, 32.0, 32.0]
+        );
+    }
 }
 
 /// Whether `value` is a Proxy, asked without running any of its traps (the
@@ -1623,6 +1663,14 @@ pub(crate) fn sync_policies(ctx: &Ctx<'_>, s: &Shared) {
     }
 }
 
+/// `markLink(object)`: see [`crate::realm::mark_link`]; returns the object.
+pub(crate) fn mark_link<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
+    Function::new(ctx.clone(), |object: Value<'js>| {
+        crate::realm::mark_link(&object);
+        object
+    })
+}
+
 /// Build the native object. Its members are installed by [`fill`] on first
 /// use: an empty context (no script, no chunk loaded) pays one function and
 /// one trampoline instead of every native function in the JS heap.
@@ -1666,11 +1714,15 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             crate::realm::mark_late_own(&object, late)
         })?,
     )?;
+    n.set("markLink", mark_link(ctx)?)?;
     n.set(
         "fixInterface",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, object: Value<'js>, is_ctor: bool, lock: bool| {
-            crate::realm::fix_interface(&ctx, &object, is_ctor, lock)
-        })?,
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, object: Value<'js>, is_ctor: bool, lock: bool| {
+                crate::realm::fix_interface(&ctx, &object, is_ctor, lock)
+            },
+        )?,
     )?;
     // The names of all chunks with lazy globals.
     n.set(
@@ -1691,10 +1743,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         })?,
     )?;
     // Whether this document has the Chrome-shaped UA (`window.chrome`).
-    n.set(
-        "__chromeUa",
-        lumen_common::net::user_agent_for(&s.doc_url()).contains(" Chrome/"),
-    )?;
+    n.set("__chromeUa", s.user_agent().contains(" Chrome/"))?;
     Ok(n)
 }
 
@@ -2152,7 +2201,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                 let frame = sh.with_doc(|d| d.element(id).is_some_and(|e| e.is("iframe")));
                 if !frame {
                     run_inserted_scripts(&ctx, &sh, &[id], &report)?;
-                } else if !start_frames(&sh, vec![id]).is_empty()
+                } else if !start_frames(&sh, vec![id], true).is_empty()
                     && let Some(loaded) = &frame_loaded.0
                 {
                     loaded.call::<_, ()>((id.index() as u32,))?;
@@ -2215,16 +2264,24 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                 &format!("'{name}' is not a valid attribute name."),
             ));
         }
+        let mut again = false;
         let changed = sh.with_doc_mut(|d| -> Result<Option<NodeId>> {
             let id = node(&ctx, d, raw)?;
             let name = attr_name(d, id, &name);
             vet_attribute(d, id, &name, &value, cssom.0 == Some(true));
-            if d.element(id).and_then(|e| e.attr(&name)) == Some(value.as_str()) {
-                return Ok(None);
+            let el = d.element(id);
+            if el.and_then(|e| e.attr(&name)) == Some(value.as_str()) {
+                // (An image loads again when its source is set again.)
+                again = name == "src" && el.is_some_and(|e| e.is("img")) && d.is_connected(id);
+                return Ok(again.then_some(id));
             }
             d.set_attribute(id, &name, value);
             Ok(detached_image_source(d, id, &name).then_some(id))
         })?;
+        if again && let Some(id) = changed {
+            sh.host.borrow_mut().image_source_repeated(id);
+            return Ok(false);
+        }
         if let Some(id) = changed {
             sh.host.borrow_mut().detached_image_changed(id);
         }
@@ -3474,7 +3531,12 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     // --- timers / frames ----------------------------------------------------------------------
     def!("timerAdd", |sh, delay: f64, repeat: bool| {
         let now = sh.now();
-        sh.timers.borrow_mut().add(now, delay, repeat)
+        let mut timers = sh.timers.borrow_mut();
+        let id = timers.add(now, delay, repeat);
+        if sh.no_scripts.get() {
+            timers.clear(id);
+        }
+        id
     });
     def!("taskAdd", |sh| {
         let now = sh.now();
@@ -3487,18 +3549,9 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         .set(active));
     // `performance.now()` keeps running inside a task (busy-wait loops and
     // schedulers' deadline checks); timers use the turn's pinned clock.
-    def!("now", |sh| std::time::Instant::now()
-        .saturating_duration_since(sh.time_origin)
-        .as_secs_f64()
-        * 1000.0);
+    def!("now", |sh| sh.since_origin(std::time::Instant::now()));
     def!("navTiming", |sh| sh.nav_timing.get().to_vec());
-    def!("timeOrigin", |sh| {
-        let since = sh.time_origin.elapsed();
-        SystemTime::now()
-            .checked_sub(since)
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
-    });
+    def!("timeOrigin", |sh| sh.unix_origin);
     // `CSS.highlights`, lowest first: names and flat ranges
     // `[node, offset, node, offset, …]`.
     def!("setHighlights", |sh,
@@ -3633,16 +3686,24 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let _ = &sh;
         std::thread::available_parallelism().map_or(4, |n| n.get() as u32)
     });
-    // `navigator.userAgent`: the `User-Agent` header `lumen-net` sends for
-    // the document URL (site interventions included).
-    def!("userAgent", |sh| lumen_common::net::user_agent_for(
-        &sh.doc_url()
-    ));
-    // `navigator.doNotTrack` (bit 1) / `globalPrivacyControl` (bit 2), read
-    // once per document from the engine preferences.
+    def!("deviceMemory", |sh| {
+        let _ = &sh;
+        device_memory()
+    });
+    def!("userAgent", |sh| sh.user_agent());
+    // `performance.memory`: the heap limit and what the heap holds.
+    def!("heap", |sh, ctx: Ctx<'js>| vec![
+        sh.limits.memory_limit as f64,
+        crate::realm::heap_size(&ctx) as f64,
+    ]);
+    // `navigator.doNotTrack` (bit 1), `globalPrivacyControl` (bit 2) and
+    // `pdfViewerEnabled` (bit 3), read once per document from the engine
+    // preferences.
     def!("privacy", |sh| {
         let prefs = sh.services.prefs.get();
-        u32::from(prefs.do_not_track) | (u32::from(prefs.global_privacy_control) << 1)
+        u32::from(prefs.do_not_track)
+            | (u32::from(prefs.global_privacy_control) << 1)
+            | (u32::from(!prefs.download_pdfs) << 2)
     });
     // Source text of a function of a script compiled without it.
     def!("fnSource", |sh,
@@ -4834,7 +4895,8 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     // (parsed or `innerHTML` iframes): its browsing context starts now.
     def!("startFrame", |sh, id: u32| !start_frames(
         &sh,
-        vec![NodeId::from_index(id as usize)]
+        vec![NodeId::from_index(id as usize)],
+        false
     )
     .is_empty());
     def!("isProxy", |sh, value: Value<'js>| {
@@ -4877,6 +4939,26 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
         };
         let wrap: Function = parent.restore(&ctx)?.get("wrap")?;
         wrap.call((id.index() as u32,))
+    });
+    // What the function `name` of the parent realm's internals says about
+    // this frame; `undefined` if the parent does not share the runtime.
+    def!("fromParent", |sh,
+                        ctx: Ctx<'js>,
+                        name: String|
+     -> Result<Value<'js>> {
+        let link = sh.frame_element.borrow().clone();
+        let Some((id, parent)) = link else {
+            return Ok(Value::new_undefined(ctx));
+        };
+        // (Its element was inserted again and has another frame.)
+        let of_parent = sh.parent_doc.get().and_then(|p| sh.realms.shared_of_doc(p));
+        if name == "frameKept"
+            && of_parent.is_some_and(|p| !p.frame_docs.borrow().contains_key(&sh.doc_id))
+        {
+            return Ok(Value::new_bool(ctx, false));
+        }
+        let ask: Function = parent.restore(&ctx)?.get(name)?;
+        ask.call((id.index() as u32,))
     });
     // A script-created parser finished this frame's document: `load` at
     // its `<iframe>` (dispatched by the parent realm, trusted).

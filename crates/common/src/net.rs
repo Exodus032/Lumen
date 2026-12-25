@@ -30,9 +30,13 @@ pub const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
 pub const CHROME_UA_BRANDS: &str =
     "\"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\"";
 
-/// Whether requests and documents at `url` use the Chrome-shaped site
-/// intervention (UA plus the matching client-hint/Sec-Fetch headers).
+/// Whether requests and documents at `url` (a `blob:` one's maker) use the
+/// Chrome-shaped site intervention (UA plus the matching client-hint/Sec-Fetch
+/// headers).
 pub fn uses_chrome_ua(url: &Url) -> bool {
+    if url.scheme() == "blob" {
+        return Url::parse(url.path()).is_ok_and(|made_by| uses_chrome_ua(&made_by));
+    }
     url.host_str().is_some_and(is_chrome_ua_host)
 }
 
@@ -1167,6 +1171,7 @@ mod tests {
             "https://www.youtube-nocookie.com/embed/x",
             "https://youtu.be/x",
             "https://WWW.YouTube.com./",
+            "blob:https://www.youtube.com/0b7a",
         ] {
             assert_eq!(ua(url), CHROME_USER_AGENT, "{url}");
         }

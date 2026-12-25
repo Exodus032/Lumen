@@ -2440,12 +2440,12 @@ getters(Element.prototype, {
     return s ? Math.round(s[3]) : Math.max(clientSize(this, 4, 'top', 'bottom'), N.overflowSize(this[ID])[1] || 0);
   },
   clientWidth() {
-    if (this === document.documentElement) return N.viewport()[0];
+    if (this === document.documentElement) return I.frameHidden() ? 0 : N.viewport()[0];
     const s = scrollInfoOf(this);
     return s ? Math.round(s[4]) : clientSize(this, 3, 'left', 'right', true);
   },
   clientHeight() {
-    if (this === document.documentElement) return N.viewport()[1];
+    if (this === document.documentElement) return I.frameHidden() ? 0 : N.viewport()[1];
     const s = scrollInfoOf(this);
     return s ? Math.round(s[5]) : clientSize(this, 4, 'top', 'bottom', true);
   },
@@ -2740,7 +2740,7 @@ defineProps(HTMLElement.prototype, {
     clicking.add(id);
     try {
       const pre = form && target !== null ? I.preActivate(target) : null;
-      const ev = new PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: G, detail: 1 });
+      const ev = new PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: G, pointerId: -1 });
       if (dispatch(this, ev)) { if (target !== null) activate(target, pre, id); }
       else if (pre) I.revertActivation(pre);
     } finally {
@@ -2808,12 +2808,12 @@ htmlClass('HTMLImageElement', ['img'], p => {
         else return false;
         return true;
       };
-      return new Promise((resolve, reject) => {
+      return new Promise((resolve, reject) => queueMicrotask(() => {
         if (settle(resolve, reject)) return;
         const done = () => { img.removeEventListener('load', done); img.removeEventListener('error', done); settle(resolve, reject); };
         img.addEventListener('load', done);
         img.addEventListener('error', done);
-      });
+      }));
     },
   });
 });
@@ -3356,7 +3356,7 @@ function liteWrapper(f) {
   for (const k of ['createElementNS', 'createTextNode', 'createComment', 'createDocumentFragment', 'createCDATASection', 'createProcessingInstruction']) own(k, P[k]);
   // In an XML document `createElement` keeps the name's case.
   own('createElement', type ? name => I.createXmlElement(type, name) : P.createElement);
-  const fixed = { readyState: 'complete' };
+  const fixed = { readyState: 'complete', location: null };
   if (type) fixed.contentType = type;
   for (const k of Object.keys(fixed)) Object.defineProperty(d, k, { value: fixed[k], configurable: true });
   Object.defineProperty(d, 'all', { get() { return memo(this, 'all', () => liveElements(() => N.byTag(f, '*'))); }, configurable: true });
@@ -3389,6 +3389,8 @@ I.ownerOf = (node, id) => {
 I.liteDocument = liteDocument;
 // CSSOM and timeline of the document (`wc` chunk).
 getters(Document.prototype, {
+  // (Lumen prerenders no pages.)
+  prerendering() { return false; },
   styleSheets() { return wc().styleSheets(this); },
   adoptedStyleSheets: [function () { return wc().adopted(this); }, function (v) { wc().setAdopted(this, v); }],
   timeline() { return wc().timeline; },
@@ -4121,6 +4123,7 @@ function selectResource(el, s, force) {
   s.networkState = NET_LOADING;
   s.force = force;
   fire(el, 'loadstart');
+  if (src === '') { fail(el, s, 4, 'MEDIA_ELEMENT_ERROR: Empty src attribute'); return; }
   const url = s.listed ? nextSource(s) : N.resolve(src);
   if (!url && !s.listed) fail(el, s, 4, src === '' ? 'MEDIA_ELEMENT_ERROR: Empty src attribute' : 'MEDIA_ELEMENT_ERROR: Format error');
   else openUrl(el, s, url);
@@ -5748,6 +5751,8 @@ I.compileHandler = (t, elId, type, src) => {
   const params = t === G && type === 'error' ? 'event, source, lineno, colno, error' : 'event';
   try {
     if (!N.cspHandler(src)) return null;
+    // (It may run while the page loads, and name what was parsed since.)
+    if (I.document.readyState !== 'complete') I.syncNamedElements();
     N.evalPass();
     const make = (I.trustedFunction || I.NativeFunction)('document', 'form', 'element', `with (document) { with (form || {}) { with (element) { return function on${type}(${params}) {\n${src}\n}; } } }`);
     return make.call(t, I.document, form, el);
@@ -7050,7 +7055,7 @@ defineProps(G, {
 // objects with getters (`id`, `stack`, `toString`) and treat a call as
 // "devtools open" (Cloudflare Turnstile then fails).
 const gopd = Object.getOwnPropertyDescriptor, gpo = Object.getPrototypeOf;
-const errorStack = (gopd(Error.prototype, 'stack') || {}).get;
+const errorStack = gopd(new Error(), 'stack').get;
 const isProxyFree = v => { try { return !N.isProxy(v); } catch (_) { return false; } };
 // The value of property `k` found on `o` or its prototypes if it is a data
 // property (the platform's own `stack` getter is called too); else undefined.
@@ -7058,7 +7063,7 @@ function peek(o, k) {
   for (let p = o, n = 0; p !== null && typeof p === 'object' || typeof p === 'function'; n++) {
     if (n > 64 || !isProxyFree(p)) return undefined;
     const d = gopd(p, k);
-    if (d) return 'value' in d ? d.value : (d.get === errorStack && errorStack ? Reflect.apply(errorStack, o, []) : undefined);
+    if (d) return 'value' in d ? d.value : (d.get === errorStack ? Reflect.apply(errorStack, o, []) : undefined);
     p = gpo(p);
   }
   return undefined;
@@ -7176,7 +7181,7 @@ function formatArgs(args) {
 class Location {
   constructor() { illegal(); }
 }
-const location = Object.create(Location.prototype);
+const location = N.markLink(Object.create(Location.prototype));
 Object.defineProperty(location, 'ancestorOrigins', { value: I.stringList([]), enumerable: true });
 for (const part of Object.keys(URLI)) {
   if (part === 'username' || part === 'password') continue;
@@ -7242,7 +7247,7 @@ getters(G, {
   location: [function () { return location; }, function (v) { location.href = v; }],
   history() { return history; },
 });
-for (const [C, tag] of [[Storage, 'Storage'], [MediaQueryList, 'MediaQueryList'], [Location, 'Location'], [History, 'History'], [screen, 'Screen'], [crypto, 'Crypto'], [DataTransfer, 'DataTransfer']]) Object.defineProperty(C.prototype || C, Symbol.toStringTag, { value: tag, configurable: true });
+for (const [C, tag] of [[Storage, 'Storage'], [MediaQueryList, 'MediaQueryList'], [Location, 'Location'], [History, 'History'], [DataTransfer, 'DataTransfer']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 // console, navigator and performance (the prelude exposes lazy proxies;
 // building them here keeps an empty context free of their code).
 const consoleState = { counts: new Map(), timers: new Map(), group: 0 };
@@ -7279,23 +7284,54 @@ const consoleObj = {
   timeStamp() {},
 };
 const UA = N.userAgent();
+// The traps of `Object.getPrototypeOf(Window.prototype)`.
+{
+  const { get, has } = Reflect;
+  const named = k => typeof k === 'string' && k !== '' ? I.windowNamed(k) : undefined;
+  const no = () => false;
+  I.windowProperties = {
+    __proto__: null,
+    get(t, k, r) { return (has(t, k) ? undefined : named(k)) ?? get(t, k, r); },
+    has(t, k) { return has(t, k) || named(k) !== undefined; },
+    defineProperty: no, deleteProperty: no, preventExtensions: no,
+    setPrototypeOf(t, v) { return v === EventTarget.prototype; },
+  };
+}
 const PRIVACY = N.privacy();
 const LANG = N.language ? N.language() : 'en-US';
 // Pages served the Chrome-shaped UA (net.rs site interventions) get the rest
 // of Chrome's shape too: `vendor`, `userAgentData`, `window.chrome`.
 const CHROME_MAJOR = (/ Chrome\/(\d+)/.exec(UA) || [])[1];
-// `navigator.plugins`/`mimeTypes`: Chrome's interfaces, empty (no PDF
-// viewer, as Chrome with "download PDFs" set; `pdfViewerEnabled` agrees).
+// `navigator.plugins`/`mimeTypes`: the lists HTML fixes for browsers that
+// show PDFs themselves, empty when the user has them downloaded.
+const PDF_VIEWER = (PRIVACY & 4) !== 0;
 class PluginArray { constructor() { illegal(); } }
 class MimeTypeArray { constructor() { illegal(); } }
-for (const [C, tag] of [[PluginArray, 'PluginArray'], [MimeTypeArray, 'MimeTypeArray']]) {
-  defineProps(C.prototype, { item() { return null; }, namedItem() { return null; } });
+class Plugin { constructor() { illegal(); } }
+class MimeType { constructor() { illegal(); } }
+for (const C of [PluginArray, MimeTypeArray, Plugin]) {
+  defineProps(C.prototype, {
+    item(index) { needArgs(arguments.length, 1, 'item', C.name); return this[KEY].list[index >>> 0] ?? null; },
+    namedItem(name) { needArgs(arguments.length, 1, 'namedItem', C.name); name = String(name); return this[KEY].list.find(e => (e[KEY].type ?? e[KEY].name) === name) ?? null; },
+  });
   if (C === PluginArray) defineProps(C.prototype, { refresh() {} });
-  Object.defineProperty(C.prototype, 'length', { get() { return 0; }, enumerable: true, configurable: true });
+  Object.defineProperty(C.prototype, 'length', { get() { return this[KEY].list.length; }, enumerable: true, configurable: true });
   Object.defineProperty(C.prototype, Symbol.iterator, { value: Array.prototype[Symbol.iterator], writable: true, configurable: true });
-  Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 }
-const pluginArray = Object.create(PluginArray.prototype), mimeTypeArray = Object.create(MimeTypeArray.prototype);
+getters(Plugin.prototype, { name() { return this[KEY].name; }, filename() { return 'internal-pdf-viewer'; }, description() { return 'Portable Document Format'; } });
+getters(MimeType.prototype, { type() { return this[KEY].type; }, suffixes() { return 'pdf'; }, description() { return 'Portable Document Format'; }, enabledPlugin() { return pluginArray[0]; } });
+for (const [C, tag] of [[PluginArray, 'PluginArray'], [MimeTypeArray, 'MimeTypeArray'], [Plugin, 'Plugin'], [MimeType, 'MimeType']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
+// (Indexed members are enumerable, named ones are not.)
+const pluginList = (C, list, state) => {
+  const o = Object.create(C.prototype);
+  o[KEY] = { ...state, list };
+  list.forEach((e, i) => Object.defineProperty(o, i, { value: e, enumerable: true, configurable: true }));
+  for (const e of list) Object.defineProperty(o, e[KEY].type ?? e[KEY].name, { value: e, configurable: true });
+  return o;
+};
+const pdfTypes = !PDF_VIEWER ? [] : ['application/pdf', 'text/pdf'].map(type => { const m = Object.create(MimeType.prototype); m[KEY] = { type }; return m; });
+const mimeTypeArray = pluginList(MimeTypeArray, pdfTypes);
+const pluginArray = pluginList(PluginArray, !PDF_VIEWER ? [] : ['PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer', 'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'].map(name => pluginList(Plugin, pdfTypes, { name })));
 //# part uadata
 class NavigatorUAData { constructor() { illegal(); } }
 let uaData = null;
@@ -7356,7 +7392,7 @@ const navigatorMembers = {
   globalPrivacyControl: (PRIVACY & 2) !== 0,
   hardwareConcurrency: N.cpus(),
   maxTouchPoints: 0,
-  pdfViewerEnabled: false,
+  pdfViewerEnabled: PDF_VIEWER,
   webdriver: false,
   plugins: pluginArray,
   mimeTypes: mimeTypeArray,
@@ -7368,7 +7404,7 @@ const navigatorMembers = {
   get clipboard() { return I.clipboard; },
   get serviceWorker() { N.storage(0, 8, '', ''); I.loadChunk('sw'); return I.serviceWorker; },
   get permissions() { return permChunk().permissions; },
-  get deviceMemory() { return 8; },
+  get deviceMemory() { return N.deviceMemory(); },
   get connection() { return deviceApis().connection; },
   get mediaSession() { return deviceApis().mediaSession; },
   get locks() { return deviceApis().locks; },
@@ -7686,8 +7722,8 @@ const performanceMembers = {
   get navigation() { return perfNavigation; },
   get eventCounts() { return I.eventTiming.counts; },
   get interactionCount() { return I.eventTiming.interactions; },
-  // Chrome's non-standard `MemoryInfo` (a heap well under its limit).
-  get memory() { return perfMemory; },
+  // Chrome's non-standard `MemoryInfo`: the heap now.
+  get memory() { return Object.create(memoryInfo.prototype, { [KEY]: { value: N.heap() } }); },
   toJSON() { return { timeOrigin: this.timeOrigin }; },
 };
 class PerformanceNavigation { constructor() { illegal(); } }
@@ -7699,7 +7735,16 @@ for (const [k, v] of [['TYPE_NAVIGATE', 0], ['TYPE_RELOAD', 1], ['TYPE_BACK_FORW
 }
 Object.defineProperty(PerformanceNavigation.prototype, Symbol.toStringTag, { value: 'PerformanceNavigation', configurable: true });
 const perfNavigation = Object.create(PerformanceNavigation.prototype);
-const perfMemory = { jsHeapSizeLimit: 4294967296, totalJSHeapSize: 33554432, usedJSHeapSize: 25165824 };
+// (Rounded, as Chrome does, so that the size of one object cannot be told;
+// the engine takes from the system what it uses.)
+const heapUsed = v => Math.min(Math.ceil(v[KEY][1] / 100000) * 100000, v[KEY][0]);
+const memoryInfo = { MemoryInfo: class { constructor() { illegal(); } } }.MemoryInfo;
+getters(memoryInfo.prototype, {
+  totalJSHeapSize() { return heapUsed(this); },
+  usedJSHeapSize() { return heapUsed(this); },
+  jsHeapSizeLimit() { return this[KEY][0]; },
+});
+Object.defineProperty(memoryInfo.prototype, Symbol.toStringTag, { value: 'MemoryInfo', configurable: true });
 for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(performanceMembers))) {
   Object.defineProperty(Performance.prototype, k, Object.assign(d, { enumerable: true }));
 }
@@ -7712,8 +7757,8 @@ class PerformanceTiming {
 }
 const TIMING_FIELDS = ['navigationStart', 'unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'secureConnectionStart', 'requestStart', 'responseStart', 'responseEnd', 'domLoading', 'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd'];
 {
-  const origin = () => Math.round(N.timeOrigin());
-  const mark = i => () => { const t = N.navTiming()[i]; return t ? Math.round(N.timeOrigin() + t) : 0; };
+  const origin = () => Math.floor(N.timeOrigin());
+  const mark = i => () => { const t = N.navTiming()[i]; return t ? Math.floor(N.timeOrigin() + t) : 0; };
   const zero = () => 0;
   const g = {};
   for (const k of TIMING_FIELDS) g[k] = origin;
@@ -7805,7 +7850,7 @@ I.assign(I, { console: consoleObj, navigator: navigatorObj, performance: perform
 I.assign(I, { AnimationEvent, TransitionEvent, checkMediaLists, printNow, structuredCloneLite, inspect, formatArgs, historyState, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DragEvent,
   FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, FormDataEvent });
 Object.setPrototypeOf(MediaQueryList.prototype, I.handlerProxy);
-({ CompositionEvent, DragEvent, IdleDeadline, DOMStringList, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, PerformanceTiming, webkitRequestAnimationFrame: G.requestAnimationFrame, webkitCancelAnimationFrame: G.cancelAnimationFrame, BeforeUnloadEvent, FormDataEvent, MediaQueryListEvent, SecurityPolicyViolationEvent, VisualViewport, visualViewport, Navigator, PluginArray, MimeTypeArray, NavigatorUAData, Screen, Crypto, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformancePaintTiming,
+({ CompositionEvent, DragEvent, IdleDeadline, DOMStringList, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, PerformanceTiming, webkitRequestAnimationFrame: G.requestAnimationFrame, webkitCancelAnimationFrame: G.cancelAnimationFrame, BeforeUnloadEvent, FormDataEvent, MediaQueryListEvent, SecurityPolicyViolationEvent, VisualViewport, visualViewport, Navigator, PluginArray, MimeTypeArray, Plugin, MimeType, NavigatorUAData, Screen, Crypto, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformancePaintTiming,
   EventCounts, PerformanceServerTiming, PerformanceElementTiming, InputDeviceCapabilities, TextEvent, Storage, MediaQueryList, screen, crypto, CryptoKey, SubtleCrypto, CSS, Location, History, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DataTransfer,
   AnimationEvent, TransitionEvent, FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, CookieStore, CookieChangeEvent, cookieStore,
   ScreenOrientation, SpeechSynthesis, SpeechSynthesisUtterance, speechSynthesis, External, external, BarProp, locationbar: barProp, menubar: barProp, personalbar: barProp, scrollbars: barProp, statusbar: barProp, toolbar: barProp, Clipboard, StorageManager, PerformanceNavigation,
@@ -8306,7 +8351,12 @@ I.ceMoveList = nid => {
   for (const c of W.candidates(nid)) if (ceConnected.has(c)) (out || (out = [])).push(c);
   return out;
 };
-I.ceIns = (pid, added, moved) => {
+// The document of a node about to move, if a move to another one matters
+// (`adoptedCallback`).
+let adopts = false;
+const documentOf = id => (N.kind(id) !== 9 && (I.owners || N.inTemplate(id)) ? (I.loadChunk('dom'), I.ownerOf(wrap(id), id)) : I.document);
+I.ceDocument = id => (adopts ? documentOf(id) : null);
+I.ceIns = (pid, added, moved, from) => {
   if (shadows) {
     const hostRoot = W.shadowOf(pid);
     for (const a of added) {
@@ -8318,6 +8368,13 @@ I.ceIns = (pid, added, moved) => {
     if (!ceConnected.delete(c)) continue;
     const d = upgraded.get(c);
     if (d && d.disconnected) callback(wrap(c), d.disconnected, []);
+  }
+  if (from) {
+    const to = documentOf(pid);
+    if (to !== from) for (const a of added) for (const c of W.candidates(a)) {
+      const d = upgraded.get(c);
+      if (d && d.adopted) callback(wrap(c), d.adopted, [from, to]);
+    }
   }
   if (!defs.size || !N.connected(pid)) return;
   for (const a of added) upgradeIn(a, true);
@@ -8373,6 +8430,7 @@ class CustomElementRegistry {
     };
     defs.set(name, d);
     byCtor.set(C, d);
+    if (d.adopted) adopts = true;
     upgradeIn(0, true);
     const w = waiting.get(name);
     if (w) { waiting.delete(name); w[1](C); }
@@ -8391,11 +8449,13 @@ class CustomElementRegistry {
   }
 }
 const customElements = Object.create(CustomElementRegistry.prototype);
-// `createElement` runs the constructor of defined names synchronously.
+// `createElement` runs the constructor of defined names synchronously, but
+// only a document in a window has definitions (Polymer builds elements in the
+// document of template contents).
 const createElement = G.Document.prototype.createElement;
 defineProps(G.Document.prototype, {
   createElement(name, opts) {
-    if (defs.size) {
+    if (defs.size && this === I.document) {
       const local = String(name).toLowerCase();
       const is = opts && typeof opts === 'object' && opts.is != null ? String(opts.is) : null;
       const d = defs.get(is ?? local);
@@ -9683,6 +9743,7 @@ function docFinish() {
   N.docFinish(2);
   I.dispatchTrusted(0, 'readystatechange', false, false, 'plain');
   I.dispatchTrusted(-1, 'load', false, false, 'plain');
+  I.dispatchTrusted(-1, 'pageshow', true, true, 'plain');
   N.frameLoaded();
 }
 // A bare realm standing in for the built-ins of a frame whose realm has not
@@ -9692,7 +9753,7 @@ function sameWindow(frame, id) {
   let p;
   const send = framePost(id);
   const lite = () => memo(frame, 'liteDoc', () => {
-    const d = I.liteDocument('');
+    const d = I.blankDocument(I.liteDocument());
     liteDocs.set(frame, d);
     liteInitial.set(d, d.documentElement.outerHTML);
     let writing = false;
@@ -14649,7 +14710,7 @@ const SHAPES = [
   'Path2D.prototype.addPath:1 Path2D.prototype.arc:5 Path2D.prototype.ellipse:7 Path2D.prototype.roundRect:4 PerformanceEntry:0',
   'PerformanceMark:1 PerformanceNavigationTiming:0 PerformanceObserver.prototype.observe:0 PerformanceObserverEntryList:0',
   'PerformanceObserverEntryList.prototype.getEntriesByName:1 PerformancePaintTiming:0 PerformanceResourceTiming:0 PeriodicWave:1',
-  'PluginArray.prototype.item:1 PluginArray.prototype.namedItem:1 PromiseRejectionEvent:2 ReadableByteStreamController:0',
+  'Plugin.prototype.item:1 Plugin.prototype.namedItem:1 PluginArray.prototype.item:1 PluginArray.prototype.namedItem:1 PromiseRejectionEvent:2 ReadableByteStreamController:0',
   'ReadableByteStreamController.prototype.error:0 ReadableStream.prototype.cancel:0 ReadableStream.prototype.getReader:0',
   'ReadableStreamBYOBReader.prototype.cancel:0 ReadableStreamBYOBRequest:0 ReadableStreamDefaultController:0',
   'ReadableStreamDefaultController.prototype.enqueue:0 ReadableStreamDefaultController.prototype.error:0',

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lumen_common::dom::{Document, NodeId};
 use lumen_common::media::{MediaPlayer, VideoSurfaceRef};
@@ -607,7 +607,7 @@ impl RealmRegistry {
     }
 
     /// The live realm of document `doc`.
-    fn shared_of_doc(&self, doc: u32) -> Option<Rc<Shared>> {
+    pub(crate) fn shared_of_doc(&self, doc: u32) -> Option<Rc<Shared>> {
         let contexts = self.contexts.borrow();
         contexts
             .values()
@@ -664,6 +664,9 @@ pub(crate) struct Shared {
     /// waker-less fetches) are due a poll interval after it.
     pub last_pending: Cell<Option<Instant>>,
     pub time_origin: Instant,
+    /// `performance.timeOrigin`: the same moment in Unix time (fixed, pages
+    /// name things after it).
+    pub unix_origin: f64,
     pub raf_wanted: Cell<bool>,
     /// The animation frame loops that draw WebGL.
     pub gl_pace: crate::webgl::pace::Pace,
@@ -780,6 +783,9 @@ pub(crate) struct Shared {
     pub parent_origin: RefCell<Option<String>>,
     /// This realm is an iframe's (`window.frameElement` is non-null).
     pub is_frame: Cell<bool>,
+    /// The document may not run scripts (a sandboxed frame without
+    /// `allow-scripts`); the realm serves the scripts of its parent.
+    pub no_scripts: Cell<bool>,
     /// Browsing-context name (`window.name`): the `<iframe name>` it started
     /// with, then whatever script assigned.
     pub window_name: RefCell<String>,
@@ -809,6 +815,12 @@ pub(crate) struct Shared {
     opaque_origin: RefCell<Option<Origin>>,
 }
 
+/// Milliseconds as script sees times: no finer than 0.1 ms, High Resolution
+/// Time's limit for documents that are not cross-origin isolated.
+pub(crate) fn coarse_ms(t: Duration) -> f64 {
+    (t.as_micros() / 100) as f64 / 10.0
+}
+
 impl Shared {
     /// The document's `load` event has not finished yet.
     pub fn loading(&self) -> bool {
@@ -820,30 +832,22 @@ impl Shared {
     pub fn mark_nav_timing(&self, i: usize) {
         let mut t = self.nav_timing.get();
         if t[i] == 0.0 {
-            t[i] = self.time_origin.elapsed().as_secs_f64() * 1000.0;
+            t[i] = coarse_ms(self.time_origin.elapsed());
             self.nav_timing.set(t);
         }
     }
 
     /// Milliseconds from the time origin to `at`.
     pub fn since_origin(&self, at: Instant) -> f64 {
-        at.saturating_duration_since(self.time_origin).as_secs_f64() * 1000.0
+        coarse_ms(at.saturating_duration_since(self.time_origin))
     }
 
     /// Record a finished subresource and return its row id. Oldest rows are
     /// dropped beyond [`Shared::perf_limit`] (like the browser resource
     /// timing buffer).
     pub fn record_perf_resource(&self, resource: &lumen_common::script::ResourceTiming) -> u64 {
-        let start = resource
-            .start
-            .saturating_duration_since(self.time_origin)
-            .as_secs_f64()
-            * 1000.0;
-        let end = resource
-            .end
-            .saturating_duration_since(self.time_origin)
-            .as_secs_f64()
-            * 1000.0;
+        let start = self.since_origin(resource.start);
+        let end = self.since_origin(resource.end);
         let id = self.perf_next_id.get();
         self.perf_next_id.set(id.wrapping_add(1).max(1));
         let mut rows = self.perf_resources.borrow_mut();
@@ -853,7 +857,7 @@ impl Shared {
             tainting: resource.tainting,
             initiator: resource.initiator.clone().into_boxed_str(),
             start,
-            duration: (end - start).max(0.0),
+            duration: ((end - start).max(0.0) * 10.0).round() / 10.0,
             transfer_size: resource.transfer_size,
             encoded_body_size: resource.encoded_body_size,
             decoded_body_size: resource.decoded_body_size,
@@ -914,6 +918,10 @@ impl Shared {
             clock: Cell::new(None),
             last_pending: Cell::new(None),
             time_origin,
+            unix_origin: SystemTime::now()
+                .checked_sub(time_origin.elapsed())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0.0, coarse_ms),
             raf_wanted: Cell::new(false),
             gl_pace: Default::default(),
             fullscreen: Cell::new(false),
@@ -978,6 +986,7 @@ impl Shared {
             frame_element: RefCell::new(None),
             parent_origin: RefCell::new(None),
             is_frame: Cell::new(false),
+            no_scripts: Cell::new(false),
             window_name: RefCell::default(),
             opener: RefCell::default(),
             doc_id,
@@ -1105,6 +1114,20 @@ impl Shared {
     /// What this document's requests are made as.
     pub fn client(&self) -> Client {
         NetRealm::client(self)
+    }
+
+    /// `navigator.userAgent`: the `User-Agent` header `lumen-net` sends for
+    /// the document (site interventions included), or for the creator of an
+    /// `about:` one.
+    pub fn user_agent(&self) -> &'static str {
+        let mut url = self.client().url;
+        // (Sandboxed: it does not act for its creator.)
+        if url.scheme() == "about"
+            && let Some(creator) = self.with_doc(|d| d.fallback_base.clone())
+        {
+            url = creator;
+        }
+        lumen_common::net::user_agent_for(&url)
     }
 
     /// Who the navigation script asks for comes from.
