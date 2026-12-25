@@ -1,0 +1,30 @@
+<!doctype html>
+<title>Share</title>
+<style>body { margin: 0; background: #0a7 } button { width: 200px; height: 60px }</style>
+<button id="go">Share</button>
+<video id="v" muted autoplay style="display:block;width:320px"></video>
+<script>
+// `options` of the next request; `state` is what the test looks at.
+let options = { video: true, audio: true }, stream = null, state = 'idle';
+go.onclick = async () => {
+  state = 'asking';
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia(options);
+    const [t] = stream.getVideoTracks();
+    t.onended = () => { state = 'ended'; };
+    v.srcObject = stream;
+    state = 'sharing';
+  } catch (e) { state = e.name + ': ' + e.message; }
+};
+const about = () => {
+  const [t] = stream.getVideoTracks(), s = t.getSettings();
+  return { surface: s.displaySurface, w: s.width, h: s.height, rate: s.frameRate, shown: v.videoWidth + 'x' + v.videoHeight, audio: stream.getAudioTracks().length, hidden: document.hidden, state: t.readyState };
+};
+// The color in the middle of the upper left corner of what is seen.
+const corner = () => {
+  const c = document.createElement('canvas'), x = c.getContext('2d');
+  c.width = v.videoWidth; c.height = v.videoHeight;
+  x.drawImage(v, 0, 0);
+  return [...x.getImageData(8, 8, 1, 1).data].slice(0, 3);
+};
+</script>

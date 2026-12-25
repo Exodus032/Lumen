@@ -1,0 +1,69 @@
+<!doctype html>
+<title>Call</title>
+<video id="v" muted autoplay></video>
+<script>
+// One end of a call; the two ends meet at the server's `/box`.
+//   ?me=a&peer=b[&offer][&codec=H264][&screen] — pictures come from a canvas,
+//   with `screen` from a display the user chooses after a click.
+const q = new URLSearchParams(location.search), me = q.get('me'), peer = q.get('peer');
+const post = m => fetch('/box?to=' + peer, { method: 'POST', body: JSON.stringify(m) });
+const pc = new RTCPeerConnection();
+let log = [], sender;
+pc.onconnectionstatechange = () => log.push(pc.connectionState);
+pc.onicecandidate = e => post({ candidate: e.candidate });
+pc.ontrack = e => { v.srcObject = new MediaStream([e.track]); };
+const canvas = document.createElement('canvas');
+canvas.width = 640; canvas.height = 360;
+const draw = () => {
+  const x = canvas.getContext('2d');
+  x.fillStyle = me === 'a' ? '#00c000' : '#c00000';
+  x.fillRect(0, 0, 640, 360);
+  x.fillStyle = '#fff';
+  x.fillRect(performance.now() / 5 % 600, 160, 40, 40);
+};
+setInterval(draw, 40);
+draw();
+const start = async track => {
+  const t = pc.addTransceiver(track, { direction: 'sendrecv' });
+  sender = t.sender;
+  const want = q.get('codec');
+  if (want) {
+    const all = RTCRtpReceiver.getCapabilities('video').codecs;
+    t.setCodecPreferences([...all.filter(c => c.mimeType === 'video/' + want), ...all.filter(c => c.mimeType === 'video/rtx')]);
+  }
+  if (q.has('offer')) { await pc.setLocalDescription(); post({ sdp: pc.localDescription }); }
+  listen();
+};
+const waiting = [];
+const listen = async () => {
+  for (;;) {
+    const m = await (await fetch('/box?of=' + me)).json();
+    if (m === null) continue;
+    if (m.sdp) {
+      await pc.setRemoteDescription(m.sdp);
+      if (m.sdp.type === 'offer') { await pc.setLocalDescription(); post({ sdp: pc.localDescription }); }
+      for (const c of waiting.splice(0)) await pc.addIceCandidate(c);
+    } else if (m.candidate) {
+      if (pc.remoteDescription) await pc.addIceCandidate(m.candidate).catch(e => log.push(String(e)));
+      else waiting.push(m.candidate);
+    }
+  }
+};
+if (q.has('screen')) document.onclick = async () => start((await navigator.mediaDevices.getDisplayMedia({ video: true })).getVideoTracks()[0]);
+else start(canvas.captureStream(25).getVideoTracks()[0]);
+// What both ends report: codecs, sizes, frames.
+const report = async () => {
+  const all = [...(await pc.getStats()).values()], out = { log, seen: v.videoWidth + 'x' + v.videoHeight };
+  for (const s of all) {
+    if (s.type === 'inbound-rtp' && s.kind === 'video') Object.assign(out, { got: all.find(c => c.id === s.codecId)?.mimeType, decoded: s.framesDecoded, size: s.frameWidth + 'x' + s.frameHeight });
+    if (s.type === 'outbound-rtp' && s.kind === 'video') Object.assign(out, { sent: all.find(c => c.id === s.codecId)?.mimeType, encoded: s.framesEncoded, bytes: s.bytesSent, sentSize: s.frameWidth + 'x' + s.frameHeight });
+  }
+  if (v.videoWidth) {
+    const c = document.createElement('canvas'), x = c.getContext('2d');
+    c.width = v.videoWidth; c.height = v.videoHeight;
+    x.drawImage(v, 0, 0);
+    out.corner = [...x.getImageData(8, 8, 1, 1).data].slice(0, 3);
+  }
+  return out;
+};
+</script>

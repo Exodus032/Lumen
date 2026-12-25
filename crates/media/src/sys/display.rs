@@ -588,131 +588,54 @@ impl Scaler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
-    use windows::Win32::Foundation::COLORREF;
-    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
-    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, FillRect, GetDC, ReleaseDC};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_SHOWNA,
-        ShowWindow, WS_EX_NOACTIVATE, WS_POPUP,
-    };
-    use windows::core::w;
 
-    fn pump() {
-        // SAFETY: messages of this thread's own windows.
-        unsafe {
-            let mut m = MSG::default();
-            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-                DispatchMessageW(&m);
-            }
-        }
-    }
-
-    /// A window of this process, cloaked and beyond every screen, is the only
-    /// thing a test may capture. Where Windows gives no picture of it, the
-    /// test says so and ends.
+    /// Scaling and conversion of a texture of our own. (The capture itself
+    /// has no test: Windows captures no window that nobody can see, and tests
+    /// must not look at others.)
     #[test]
-    fn a_window_of_our_own_nobody_sees_is_captured() {
-        const SIZE: (i32, i32) = (301, 200);
-        // SAFETY: plain window calls on this thread's own window.
-        let window = unsafe {
-            let window = CreateWindowExW(
-                // (No button in the taskbar, no focus.)
-                WS_EX_NOACTIVATE,
-                w!("Static"),
-                w!("lumen capture test"),
-                WS_POPUP,
-                -30_000,
-                -30_000,
-                SIZE.0,
-                SIZE.1,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-            window
-        };
-        // SAFETY: as above.
-        let cloak = |on: bool| unsafe {
-            let on = BOOL::from(on);
-            let at = std::ptr::addr_of!(on).cast();
-            DwmSetWindowAttribute(window, DWMWA_CLOAK, at, size_of::<BOOL>() as u32).unwrap();
-        };
-        cloak(true);
-        // SAFETY: as above.
-        let _ = unsafe { ShowWindow(window, SW_SHOWNA) };
-        // SAFETY: as above.
-        let fill = |color: u32| unsafe {
-            let dc = GetDC(Some(window));
-            let all = rect((SIZE.0 as u32, SIZE.1 as u32));
-            FillRect(dc, &all, CreateSolidBrush(COLORREF(color)));
-            ReleaseDC(Some(window), dc);
-            pump();
-        };
-        fill(0x0000_00ff); // red (0x00BBGGRR)
-        let signal = Arc::new(Signal::default());
-        let target = Target {
-            surface: Surface::Window,
-            id: window.0 as isize,
-            title: String::new(),
-        };
-        // (Windows 11 captures no cloaked window; beyond the screens nobody
-        // sees this one either.)
-        let made = Captured::new(&target, false, &signal).or_else(|_| {
-            cloak(false);
-            pump();
-            Captured::new(&target, false, &signal)
-        });
-        let mut picture = match made {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("not capturable here: {e}");
-                return;
-            }
-        };
-        let mut look = |bound| {
-            let until = Instant::now() + Duration::from_secs(3);
-            loop {
-                pump();
-                match picture.grab(bound, true) {
-                    Grabbed::Frame(f) => return Some(f),
-                    Grabbed::Same if Instant::now() < until => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    _ => return None,
+    fn the_card_scales_and_converts() {
+        let _com = ComGuard::new();
+        let device = device().unwrap();
+        // SAFETY: plain call.
+        let context = unsafe { device.GetImmediateContext() }.unwrap();
+        let (w, h) = (320u32, 200u32);
+        // Left half red, right half blue (B, G, R, A).
+        let pixels: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                if i % w < w / 2 {
+                    [0, 0, 255, 255]
+                } else {
+                    [255, 0, 0, 255]
                 }
-            }
+            })
+            .collect();
+        let desc = D3D11_TEXTURE2D_DESC {
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            ..describe(DXGI_FORMAT_B8G8R8A8_UNORM, (w, h))
         };
-        let Some(first) = look(None) else {
-            eprintln!("Windows gives no picture of a cloaked window");
-            return;
-        };
-        let middle = |f: &lumen_common::tracks::VideoFrame| {
+        let from = texture(&device, &desc).unwrap();
+        // SAFETY: `pixels` holds `h` rows of `4 * w` bytes.
+        unsafe { context.UpdateSubresource(&from, 0, None, pixels.as_ptr().cast(), 4 * w, 0) };
+        let mut frames = FramePool::default();
+        for to in [(320, 200), (160, 100)] {
+            let scaler = match Scaler::new(&device, &context, (w, h), to) {
+                Ok(scaler) => scaler,
+                Err(e) => {
+                    eprintln!("no video processor here: {e}");
+                    return;
+                }
+            };
+            let frame = scaler.read(&context, &from, &mut frames).unwrap();
+            assert_eq!((frame.width, frame.height), to);
             let mut rgba = Vec::new();
-            crate::yuv::to_rgba(f, &mut rgba);
-            let at = 4 * (f.height as usize / 2 * f.width as usize + f.width as usize / 2);
-            [rgba[at], rgba[at + 1], rgba[at + 2]]
-        };
-        eprintln!("{first:?} {:?}", middle(&first));
-        assert_eq!((first.width, first.height), (300, 200));
-        let [r, g, b] = middle(&first);
-        assert!(r > 230 && g < 25 && b < 25, "red: {r} {g} {b}");
-        let small = look(Some((100, 100))).expect("scaled");
-        assert_eq!((small.width, small.height), (100, 66));
-        fill(0x00ff_0000);
-        let until = Instant::now() + Duration::from_secs(5);
-        while !matches!(look(None).map(|f| middle(&f)), Some([0..=25, 0..=25, 230..=255])) {
-            assert!(Instant::now() < until, "the change never came");
-        }
-        // SAFETY: our own window.
-        unsafe { DestroyWindow(window).unwrap() };
-        let until = Instant::now() + Duration::from_secs(5);
-        while !matches!(picture.grab(None, false), Grabbed::Gone) {
-            pump();
-            assert!(Instant::now() < until, "nobody said that it closed");
-            std::thread::sleep(Duration::from_millis(5));
+            crate::yuv::to_rgba(&frame, &mut rgba);
+            let px = |x: u32| {
+                let at = 4 * (to.1 / 2 * to.0 + x) as usize;
+                [rgba[at], rgba[at + 1], rgba[at + 2]]
+            };
+            let (red, blue) = (px(to.0 / 4), px(to.0 * 3 / 4));
+            assert!(matches!(red, [230..=255, 0..=25, 0..=25]), "{red:?}");
+            assert!(matches!(blue, [0..=25, 0..=25, 230..=255]), "{blue:?}");
         }
     }
 }

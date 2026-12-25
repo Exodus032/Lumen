@@ -151,8 +151,9 @@ fn wrong_requests_fail_like_in_chromium() {
         p.out(),
         format!("InvalidStateError: {API}getDisplayMedia() requires transient activation (user gesture).")
     );
-    let asked = p.0.host.borrow().events.len();
-    assert_eq!(asked, 0, "the user was bothered");
+    let host = p.0.host.borrow();
+    let asked = |e: &EngineEvent| matches!(e, EngineEvent::DisplayCapture(_));
+    assert!(!host.events.iter().any(asked), "the user was bothered");
 }
 
 #[test]

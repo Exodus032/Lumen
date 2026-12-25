@@ -3954,6 +3954,44 @@ mod tests {
         );
     }
 
+    /// A tab a page is shown goes on while hidden: it stays visible to its
+    /// page, keeps its frames and follows the window's size.
+    #[test]
+    fn a_watched_tab_goes_on_while_hidden() {
+        let mut h = harness();
+        h.open("https://a.test/", OpenMode::Foreground);
+        h.loaded();
+        h.open("https://b.test/", OpenMode::Foreground);
+        h.loaded();
+        let a = h.mgr.tabs().len() - 2;
+        let id = h.mgr.tabs()[a].id();
+        assert!(h.mgr.tabs()[a].frame().is_none());
+        h.mgr.set_watched(&[id], h.now);
+        h.pump_until(|m| m.tabs()[a].frame().is_some());
+        // In front and behind again: the page notices nothing.
+        h.activate(a);
+        h.activate(a + 1);
+        assert!(h.mgr.tabs()[a].frame().is_some());
+        h.mgr.set_watched(&[], h.now);
+        assert!(h.mgr.tabs()[a].frame().is_none());
+        // (Marks the end of what was said.)
+        h.mgr.set_watched(&[id], h.now);
+        let told = || {
+            let all = h.commands(id).into_iter();
+            all.filter_map(|c| match c {
+                EngineCommand::SetVisible(v) => Some(v),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        let until = Instant::now() + Duration::from_secs(60);
+        while told().len() < 4 {
+            assert!(Instant::now() < until, "{:?}", told());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(told(), [false, true, false, true]);
+    }
+
     #[test]
     fn a_tab_in_a_call_is_never_discarded() {
         use lumen_common::tracks::TrackKind;

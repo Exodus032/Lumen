@@ -1188,7 +1188,7 @@ impl Fixture {
                 EngineEvent::Console(m) => panic!("evaluating {expr}: {}", m.text),
                 _ => None,
             })
-            .unwrap_or_else(|| panic!("no output for {expr}"))
+            .unwrap_or_else(|| panic!("no output for {expr}: {:?}", &host.events[before..]))
     }
 
     pub fn errors(&self) -> Vec<String> {
