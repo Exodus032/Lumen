@@ -302,7 +302,7 @@ fn draw(
     ];
     let media = MediaContext {
         viewport: size,
-        ..page.clone()
+        ..*page
     };
     let lay_out = |doc: &Document| -> LayoutTree {
         let styles = services.style.compute_styles(&StyleInput {
