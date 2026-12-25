@@ -620,7 +620,10 @@ impl Player {
                     "Initialization segment misses an expected track.".to_owned(),
                 ));
             }
-            if kinds.iter().any(|&kind| track(kind).is_some_and(|t| t.encrypted)) {
+            if kinds
+                .iter()
+                .any(|&kind| track(kind).is_some_and(|t| t.encrypted))
+            {
                 self.shared.encrypted.store(true, Ordering::Release);
             }
             if let Some(track) = track(Kind::Video).filter(|_| kinds.contains(&Kind::Video)) {

@@ -126,7 +126,9 @@ impl RangeLoader {
         }
         let end = offset.saturating_add(len as u64);
         // Lengths stated in a file may be anything; what is there is not.
-        let present = self.total.map_or(CHUNK, |total| total.saturating_sub(offset));
+        let present = self
+            .total
+            .map_or(CHUNK, |total| total.saturating_sub(offset));
         let mut out = Vec::with_capacity(len.min(present as usize));
         let mut pos = offset;
         while pos < end {

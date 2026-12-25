@@ -394,9 +394,7 @@ impl Kind {
             Kind::Iir(_) => 10.0,
             Kind::Delay(delay) => delay.max_seconds(),
             Kind::Analyser(_) => AnalyserRing::CAPACITY as f64 / rate,
-            Kind::Convolver(reverb) => {
-                reverb.as_ref().map_or(0.0, |r| r.frames() as f64 / rate)
-            }
+            Kind::Convolver(reverb) => reverb.as_ref().map_or(0.0, |r| r.frames() as f64 / rate),
             Kind::Compressor { .. } => Compressor::tail(),
             Kind::WaveShaper(shaper) => shaper.tail(rate),
             Kind::Worklet(Some(bridge)) if !bridge.is_finished() => f64::INFINITY,
@@ -820,7 +818,8 @@ impl Graph {
             room(&mut self.keep, count);
             room(&mut self.finished, count);
             // A slot reports its source's end and later its id.
-            self.outbox.reserve(2 * count - self.outbox.len().min(2 * count));
+            self.outbox
+                .reserve(2 * count - self.outbox.len().min(2 * count));
         }
         self.nodes[at] = Some(node);
         self.dirty = true;
@@ -1336,9 +1335,7 @@ impl Node {
                 count,
                 Vec::new(),
             ),
-            AudioNodeKind::Merger => {
-                (Kind::Merger, Layout::new(1, Explicit), count, 1, Vec::new())
-            }
+            AudioNodeKind::Merger => (Kind::Merger, Layout::new(1, Explicit), count, 1, Vec::new()),
             AudioNodeKind::Analyser => (
                 Kind::Analyser(ring.unwrap_or_default()),
                 Layout::new(2, Max),
@@ -1403,9 +1400,7 @@ impl Node {
                 0,
                 Vec::new(),
             ),
-            AudioNodeKind::Worklet => {
-                (Kind::Worklet(None), Layout::new(2, Max), 1, 1, Vec::new())
-            }
+            AudioNodeKind::Worklet => (Kind::Worklet(None), Layout::new(2, Max), 1, 1, Vec::new()),
         };
         let mut node = Node::new(new, layout, inputs, outputs, params);
         match node.kind {
@@ -1967,7 +1962,10 @@ mod tests {
             start(&mut g, 1);
             g.render_quantum();
             let widths: Vec<usize> = (1..=6).map(|n| width(&g, n)).collect();
-            assert_eq!(widths, [channels, channels, channels, channels, channels, 2]);
+            assert_eq!(
+                widths,
+                [channels, channels, channels, channels, channels, 2]
+            );
         }
     }
 
@@ -1986,7 +1984,10 @@ mod tests {
         let out = g.render_offline(2, 512);
         assert_eq!(out[1][..200], [0.5; 200]);
         assert_eq!(out[1][200..], [0.0; 312]);
-        let reports: Vec<_> = g.take_reports().map(|r| (r.node, r.ended, r.free)).collect();
+        let reports: Vec<_> = g
+            .take_reports()
+            .map(|r| (r.node, r.ended, r.free))
+            .collect();
         assert_eq!(reports, [(1, true, false)]);
         assert!(g.nodes[index(1)].is_none());
     }
@@ -2019,7 +2020,10 @@ mod tests {
         });
         start(&mut g, 1);
         let out = g.render_offline(1, 512);
-        let echoes: Vec<(usize, f32)> = (0..512).map(|i| (i, out[0][i])).filter(|e| e.1 != 0.0).collect();
+        let echoes: Vec<(usize, f32)> = (0..512)
+            .map(|i| (i, out[0][i]))
+            .filter(|e| e.1 != 0.0)
+            .collect();
         assert_eq!(echoes, [(0, 1.0), (128, 0.5), (256, 0.25), (384, 0.125)]);
     }
 
@@ -2057,8 +2061,20 @@ mod tests {
     fn freeing_nodes_never_changes_the_sound() {
         use AudioNodeKind::*;
         const KINDS: [AudioNodeKind; 14] = [
-            BufferSource, Oscillator, ConstantSource, Gain, Delay, Biquad, StereoPanner, Panner,
-            WaveShaper, Compressor, Convolver, Splitter, Merger, IIRFilter,
+            BufferSource,
+            Oscillator,
+            ConstantSource,
+            Gain,
+            Delay,
+            Biquad,
+            StereoPanner,
+            Panner,
+            WaveShaper,
+            Compressor,
+            Convolver,
+            Splitter,
+            Merger,
+            IIRFilter,
         ];
         let mut freed = 0;
         let mut loud = 0;
@@ -2095,10 +2111,19 @@ mod tests {
                             let when = quantum as f64 * 128.0 / 48_000.0 + dice.unit() * 0.02;
                             let starts = dice.below(5) > 0;
                             for (g, node) in [(&mut kept, node as u32 + 1), (&mut lean, id)] {
-                                g.apply(AudioCommand::CreateNode { node, kind, count, ring: None });
+                                g.apply(AudioCommand::CreateNode {
+                                    node,
+                                    kind,
+                                    count,
+                                    ring: None,
+                                });
                                 match kind {
                                     BufferSource => {
-                                        let wave = |c: usize| (0..frames).map(|i| ((i * (c + 2)) as f32 * 0.05).sin()).collect();
+                                        let wave = |c: usize| {
+                                            (0..frames)
+                                                .map(|i| ((i * (c + 2)) as f32 * 0.05).sin())
+                                                .collect()
+                                        };
                                         g.apply(AudioCommand::SetBuffer {
                                             node,
                                             buffer: Some(AudioBufferData {
@@ -2117,7 +2142,8 @@ mod tests {
                                         curve: vec![-1.0, 0.0, 0.7],
                                     }),
                                     Convolver => {
-                                        let response = vec![(0..500).map(|i| 0.9f32.powi(i)).collect(); 2];
+                                        let response =
+                                            vec![(0..500).map(|i| 0.9f32.powi(i)).collect(); 2];
                                         let reverb = Reverb::new(&response, 48_000.0, true);
                                         g.install(node, Prepared::Reverb(reverb.map(Box::new)));
                                     }
@@ -2130,48 +2156,84 @@ mod tests {
                                     _ => {}
                                 }
                                 if matches!(kind, Gain | StereoPanner) {
-                                    g.apply(AudioCommand::SetParam { node, param: 0, value });
+                                    g.apply(AudioCommand::SetParam {
+                                        node,
+                                        param: 0,
+                                        value,
+                                    });
                                 }
                                 if matches!(kind, Delay) {
-                                    g.apply(AudioCommand::SetParam { node, param: 0, value: value * 0.05 });
+                                    g.apply(AudioCommand::SetParam {
+                                        node,
+                                        param: 0,
+                                        value: value * 0.05,
+                                    });
                                 }
-                                if matches!(kind, BufferSource | Oscillator | ConstantSource) && starts {
-                                    g.apply(AudioCommand::Start { node, when, offset: 0.0, duration: None });
-                                    let length = duration.or((kind != BufferSource).then_some(0.08));
+                                if matches!(kind, BufferSource | Oscillator | ConstantSource)
+                                    && starts
+                                {
+                                    g.apply(AudioCommand::Start {
+                                        node,
+                                        when,
+                                        offset: 0.0,
+                                        duration: None,
+                                    });
+                                    let length =
+                                        duration.or((kind != BufferSource).then_some(0.08));
                                     if let Some(length) = length {
-                                        g.apply(AudioCommand::Stop { node, when: when + length });
+                                        g.apply(AudioCommand::Stop {
+                                            node,
+                                            when: when + length,
+                                        });
                                     }
                                 }
                             }
                             new = Some(node);
                             page.push(PageNode {
                                 held: true,
-                                playing: starts && matches!(kind, BufferSource | Oscillator | ConstantSource),
+                                playing: starts
+                                    && matches!(kind, BufferSource | Oscillator | ConstantSource),
                                 id: Some(id),
                                 kind,
                                 wires: Vec::new(),
                             });
                         }
                         3..=7 => {
-                            let held: Vec<usize> = (0..page.len()).filter(|&i| page[i].held).collect();
+                            let held: Vec<usize> =
+                                (0..page.len()).filter(|&i| page[i].held).collect();
                             if held.is_empty() {
                                 continue;
                             }
                             let pick = held[dice.below(held.len())];
                             let src = new.take().unwrap_or(pick);
-                            let is_source = matches!(page[src].kind, BufferSource | Oscillator | ConstantSource);
+                            let is_source = matches!(
+                                page[src].kind,
+                                BufferSource | Oscillator | ConstantSource
+                            );
                             let dst = held[dice.below(held.len())];
-                            let output = if page[src].kind == Splitter { dice.below(2) as u8 } else { 0 };
+                            let output = if page[src].kind == Splitter {
+                                dice.below(2) as u8
+                            } else {
+                                0
+                            };
                             // Loops only through a delay: they stay quiet.
-                            let param = page[dst].kind == Gain && page[src].kind != Delay && dice.below(4) == 0;
+                            let param = page[dst].kind == Gain
+                                && page[src].kind != Delay
+                                && dice.below(4) == 0;
                             let wire = if dice.below(3) == 0 {
                                 (usize::MAX, output, 0, u8::MAX)
-                            } else if dst > src || is_source || page[dst].kind == Delay && page[src].kind == Gain {
+                            } else if dst > src
+                                || is_source
+                                || page[dst].kind == Delay && page[src].kind == Gain
+                            {
                                 (dst, output, 0, if param { 0 } else { u8::MAX })
                             } else {
                                 continue;
                             };
-                            if matches!(page.get(wire.0).map(|n| n.kind), Some(BufferSource | Oscillator | ConstantSource)) {
+                            if matches!(
+                                page.get(wire.0).map(|n| n.kind),
+                                Some(BufferSource | Oscillator | ConstantSource)
+                            ) {
                                 continue;
                             }
                             let cut = page[src].wires.contains(&wire);
@@ -2189,9 +2251,21 @@ mod tests {
                                 let (src, dst) = (ids(src, own), ids(wire.0, own));
                                 let (_, output, input, param) = wire;
                                 g.apply(if cut {
-                                    AudioCommand::Disconnect { src, dst, output, input, param }
+                                    AudioCommand::Disconnect {
+                                        src,
+                                        dst,
+                                        output,
+                                        input,
+                                        param,
+                                    }
                                 } else {
-                                    AudioCommand::Connect { src, dst, output, input, param }
+                                    AudioCommand::Connect {
+                                        src,
+                                        dst,
+                                        output,
+                                        input,
+                                        param,
+                                    }
                                 });
                             }
                         }
@@ -2222,8 +2296,16 @@ mod tests {
                 lean.render_quantum();
                 assert_eq!(kept.mix().channels(), lean.mix().channels());
                 let (a, b) = (kept.mix().blocks(), lean.mix().blocks());
-                let bits = |b: &[Block]| b.as_flattened().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-                assert!(a.as_flattened().iter().all(|v| v.is_finite()), "seed {seed} runs away");
+                let bits = |b: &[Block]| {
+                    b.as_flattened()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>()
+                };
+                assert!(
+                    a.as_flattened().iter().all(|v| v.is_finite()),
+                    "seed {seed} runs away"
+                );
                 assert!(bits(a) == bits(b), "seed {seed}, quantum {quantum}");
                 loud += usize::from(a[0].iter().any(|v| v.abs() > 0.01));
                 for report in kept.take_reports() {

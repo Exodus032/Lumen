@@ -23,9 +23,9 @@ use crate::audio::wav::PcmFormat;
 use crate::av1::Av1Decoder;
 use crate::mp4::Codec;
 #[cfg(windows)]
-use crate::remote::{self, Loss, Probe, RemoteAudio, RemoteVideo};
-#[cfg(windows)]
 use crate::mp4::Colour;
+#[cfg(windows)]
+use crate::remote::{self, Loss, Probe, RemoteAudio, RemoteVideo};
 
 /// Start Media Foundation once for the MIME probes (idempotent; production
 /// starts it in `MediaEngine` and never shuts it down).

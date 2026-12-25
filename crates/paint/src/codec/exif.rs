@@ -33,6 +33,15 @@ pub(super) fn orientation(exif: &[u8]) -> u8 {
     read().filter(|v| (1..=8).contains(v)).unwrap_or(1) as u8
 }
 
+/// The size of a stored picture once it is turned.
+pub(super) fn turned((width, height): (u32, u32), to: u8) -> (u32, u32) {
+    if to >= 5 {
+        (height, width)
+    } else {
+        (width, height)
+    }
+}
+
 /// RGBA pixels as they are meant to be seen, and their size.
 pub(super) fn turn(pixels: Vec<u8>, width: u32, height: u32, to: u8) -> (Vec<u8>, u32, u32) {
     if !(2..=8).contains(&to) {
