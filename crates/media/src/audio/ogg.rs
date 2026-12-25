@@ -731,6 +731,7 @@ impl Demuxer for OggDemuxer {
                         keyframe: true,
                         data,
                         codec: Some(link.codec.clone()),
+                        crypt: None,
                         span: Some(Span {
                             frames,
                             skip: (kept - from) as u32,

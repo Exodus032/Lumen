@@ -58,10 +58,14 @@ use crate::zoom::{ZoomMap, ZoomStep};
 
 // Phase 4 (PLAN.md §10.6): `App` is split by owner; these child modules add
 // `impl App` blocks and see its private fields.
+#[path = "app_address.rs"]
+mod app_address;
 #[path = "app_autofill.rs"]
 mod app_autofill;
 #[path = "app_frame.rs"]
 mod app_frame;
+#[path = "app_menus.rs"]
+mod app_menus;
 #[path = "app_permissions.rs"]
 mod app_permissions;
 #[path = "app_picker.rs"]
@@ -345,9 +349,9 @@ struct App {
     window_focused: bool,
     /// Physical keys whose `KeyDown` went to the page; their `KeyUp` does too.
     keys_down: Vec<PhysicalKey>,
-    /// A shortcut whose keydown went to the page first, waiting for the
-    /// engine's `KeyUnhandled` (the page did not cancel it).
-    pending_shortcut: Option<PendingShortcut>,
+    /// Shortcuts whose keydown went to the page first, waiting for the
+    /// engine's `KeyUnhandled` (the page did not cancel them), oldest first.
+    pending_shortcuts: Vec<PendingShortcut>,
     /// What the next `render` must redraw (set by the request functions).
     redraw: Cell<Redraw>,
     /// The presented frame drew an overlay (select list, IME composition)
@@ -412,6 +416,8 @@ struct App {
     prompts: app_permissions::PromptUi,
     /// Autofill suggestion list and "Save password?" bubble.
     autofill: app_autofill::AutofillUi,
+    /// "Save address?" offers.
+    addresses: app_address::AddressUi,
     /// The profile's autocomplete entries and saved passwords.
     autofill_stores: Arc<crate::autofill::Stores>,
     /// F11 borderless fullscreen.
@@ -427,6 +433,10 @@ struct App {
     downloads_hover: Option<BubbleHit>,
     /// A press on this bubble part (its release acts when still over it).
     downloads_pressed: Option<BubbleHit>,
+    /// How far the tab strip is scrolled, and the tab and strip that was
+    /// last brought into view ([`App::show_active_tab`]).
+    tab_scroll: f32,
+    tab_shown: (Option<TabId>, usize, f32),
     /// Current user settings (`settings.tsv`); changed via `apply_settings`.
     settings: Settings,
     /// Engine preferences shared with every engine (`EngineServices::prefs`).
@@ -498,6 +508,8 @@ impl App {
                 bookmarks_bar: settings.show_bookmarks_bar.then_some(0),
                 downloads: false,
                 incognito: profile.incognito,
+                tab_scroll: 0.0,
+                offers: 0,
             },
         )
         .height;
@@ -556,7 +568,7 @@ impl App {
             js_enabled: common.js_enabled,
             window_focused: false,
             keys_down: Vec::new(),
-            pending_shortcut: None,
+            pending_shortcuts: Vec::new(),
             redraw: Cell::new(Redraw::None),
             overlay_on_chrome: false,
             page_shown: None,
@@ -585,6 +597,7 @@ impl App {
             zoom_wheel: 0.0,
             prompts: app_permissions::PromptUi::default(),
             autofill: app_autofill::AutofillUi::default(),
+            addresses: app_address::AddressUi::default(),
             autofill_stores: profile.autofill,
             fullscreen: false,
             downloads: Rc::clone(&common.downloads),
@@ -592,6 +605,8 @@ impl App {
             downloads_close_at: None,
             downloads_hover: None,
             downloads_pressed: None,
+            tab_scroll: 0.0,
+            tab_shown: (None, 0, 0.0),
             settings,
             prefs: Arc::clone(&common.prefs),
             theme,
@@ -755,6 +770,12 @@ impl App {
             self.save_page_to(req, path);
             return;
         }
+        self.save_as(req, ("Webpage, HTML only", "*.html"));
+    }
+
+    /// Ask on a helper thread where to save `req` (`filter`: the kind of file
+    /// the dialog names).
+    fn save_as(&mut self, req: msg::DownloadRequest, filter: (&'static str, &'static str)) {
         if automation_enabled() {
             eprintln!("lumen-save-page: dialog {}", req.filename);
             return;
@@ -769,7 +790,6 @@ impl App {
             .name("lumen-save-as".into())
             .spawn(move || {
                 let dir = downloads::download_dir(|k| std::env::var_os(k));
-                let filter = ("Webpage, HTML only", "*.html");
                 if let Some(path) =
                     sys::pick_save_path(owner, dir.as_deref(), &req.filename, filter)
                     && let Ok(p) = proxy.lock()
@@ -893,6 +913,19 @@ impl App {
         self.request_redraw();
     }
 
+    /// The page in tab `editor` changed the bookmarks: the bar, the star, other
+    /// windows and the other pages showing them follow.
+    fn bookmarks_edited(&mut self, editor: TabId) {
+        self.bookmarks_changed = true;
+        self.refresh_bar_items();
+        self.tabs.reload_where(|t| {
+            t.id() != editor
+                && t.is_live()
+                && t.url().scheme() == "about"
+                && t.url().path() == "bookmarks"
+        });
+    }
+
     /// The star: `Some(bookmarked)` for the active page unless the omnibox
     /// is being edited or it is the new-tab page.
     fn star_state(&self) -> Option<bool> {
@@ -925,6 +958,19 @@ impl App {
             ListAction::ClearHistory => {
                 self.tabs.history_mut().clear();
                 Some(listing::history_url(""))
+            }
+            ListAction::RemoveBookmark { url, q } => {
+                self.pages.remove_bookmark(&url);
+                self.bookmarks_edited(tab);
+                Some(listing::bookmarks_url(&q))
+            }
+            ListAction::EditBookmark { url, title, to, q } => {
+                // (What is typed there is typed as in the omnibox; what is no
+                // address leaves the old one.)
+                let to = omnibox::input_url(&to).map_or_else(|| url.clone(), String::from);
+                self.pages.edit_bookmark(&url, &title, &to);
+                self.bookmarks_edited(tab);
+                Some(listing::bookmarks_url(&q))
             }
             ListAction::ShowDownload(id) => {
                 if let Some(d) = self.downloads.borrow().items().iter().find(|d| d.id == id) {
@@ -1216,6 +1262,19 @@ impl App {
             .map(|at| at + RESIZE_SETTLE)
     }
 
+    /// The window is on a display with another scaling now.
+    fn set_scale(&mut self, scale: f64) {
+        self.scale = scale;
+        if let Some(g) = &self.gfx
+            && self.resize_from.is_none()
+        {
+            self.resize_from = Some(g.size);
+        }
+        self.resize_at = Some(Instant::now());
+        self.viewport_dirty = true;
+        self.request_redraw();
+    }
+
     /// Resize the window's client to `w × h` CSS px (as an OS resize does:
     /// winit then reports `Resized`).
     fn set_window_size(&self, w: u32, h: u32) {
@@ -1378,12 +1437,32 @@ impl App {
                 .then_some(self.bar_items.len()),
             downloads: !self.downloads.borrow().is_empty(),
             incognito: self.incognito,
+            tab_scroll: self.tab_scroll,
+            offers: usize::from(self.shown_bubble().is_some())
+                + usize::from(self.shown_address().is_some()),
         };
         ChromeLayout::new(
             (w as f64 / self.scale) as f32,
             self.tabs.tabs().len(),
             &options,
         )
+    }
+
+    /// Scroll the tab strip to the active tab when that, the number of tabs
+    /// or the window's width changed; otherwise it stays where the wheel left
+    /// it.
+    fn show_active_tab(&mut self) {
+        let layout = self.layout();
+        let active = self.tabs.active_index();
+        let now = (
+            self.tabs.active().map(Tab::id),
+            self.tabs.tabs().len(),
+            layout.width,
+        );
+        if self.tab_shown != now {
+            self.tab_shown = now;
+            self.tab_scroll = layout.scroll_to_tab(active);
+        }
     }
 
     fn url_text(&self) -> String {
@@ -1775,6 +1854,11 @@ impl App {
             Some(WindowInit::Adopt(tab)) => {
                 self.tabs.adopt_tab(*tab, now);
             }
+            Some(WindowInit::Link {
+                url,
+                initiator,
+                sandbox,
+            }) => self.tabs.open_link_window(url, *initiator, sandbox, now),
             Some(WindowInit::NewTab) | None => self.new_tab(),
         }
         self.request_redraw();
@@ -2277,6 +2361,7 @@ impl App {
                 self.request_redraw();
             }
             Command::Resize { w, h } => self.set_window_size(w, h),
+            Command::Scale(scale) => self.set_scale(scale),
             Command::ResizeDrag {
                 from,
                 to,
@@ -2330,6 +2415,8 @@ impl App {
             Command::Permission(answer) => self.automation_permission(answer),
             Command::Suggest(pick) => self.automation_suggest(pick),
             Command::SuggestDelete(row) => self.automation_suggest_delete(row),
+            Command::Address(answer) => self.automation_address(answer),
+            Command::AddressField(token, text) => self.automation_address_field(&token, &text),
             Command::Password(answer) => self.automation_password(answer),
             Command::PasswordUsername(text) => self.automation_password_username(&text),
             Command::PasswordReveal => self.automation_password_reveal(),
@@ -2781,17 +2868,7 @@ impl App {
             omnibox::view_source_url(active.url()).is_some(),
             self.settings.search_name(),
         );
-        self.tabs.close_popup();
-        let width = chrome::context_menu_width(&entries, &*self.text, &self.fonts.omnibox);
-        let menu = ContextMenu::new(entries, at, width);
-        if automation_enabled() {
-            eprintln!("lumen-context-menu: {}", menu.summary());
-        }
-        self.context_menu = Some(menu);
-        self.menu_pressed = false;
-        self.hover = Hit::None;
-        self.set_cursor(CursorIcon::Default);
-        self.request_redraw();
+        self.open_menu(entries, at);
     }
 
     /// Close the context menu; whether one was open.
@@ -2915,6 +2992,7 @@ impl App {
             MenuAction::Reload => self.run_action(Action::Reload),
             MenuAction::ViewSource => self.run_action(Action::ViewSource),
             MenuAction::Print => self.run_action(Action::Print),
+            other => self.run_menu_action(other),
         }
         true
     }
@@ -3097,7 +3175,9 @@ impl App {
                     self.request_redraw();
                 }
                 (MouseButton::Left, Hit::Reload) => self.reload_or_stop(),
-                (MouseButton::Left, Hit::Settings) => self.open_settings(),
+                (MouseButton::Left, Hit::Menu) => self.open_app_menu(),
+                (MouseButton::Left, Hit::Site) => self.open_site_info(),
+                (MouseButton::Right, hit) => self.chrome_menu(hit, p),
                 (MouseButton::Left, Hit::Downloads) => self.toggle_downloads(),
                 (MouseButton::Left, Hit::Star) => {
                     if self.star_state().is_some() {
@@ -3237,6 +3317,19 @@ impl App {
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
         self.close_context_menu();
+        if self.pointer.is_some_and(|p| p.y < chrome::TAB_STRIP_H) {
+            // More tabs than fit: the wheel moves the strip.
+            let by = match delta {
+                MouseScrollDelta::LineDelta(x, y) => (x + y) * chrome::STRIP_WHEEL,
+                MouseScrollDelta::PixelDelta(p) => ((p.x + p.y) / self.scale) as f32,
+            };
+            let to = (self.tab_scroll - by).clamp(0.0, self.layout().max_tab_scroll);
+            if to != self.tab_scroll {
+                self.tab_scroll = to;
+                self.request_redraw();
+            }
+            return;
+        }
         if self.tabs.dialog().is_some() {
             return; // modal
         }
@@ -3414,11 +3507,13 @@ impl App {
             return false;
         };
         self.sync_focus();
-        self.pending_shortcut = Some(PendingShortcut {
+        let now = Instant::now();
+        self.pending_shortcuts.retain(|p| p.until >= now);
+        self.pending_shortcuts.push(PendingShortcut {
             tab,
             key,
             action,
-            until: Instant::now() + PendingShortcut::WAIT,
+            until: now + PendingShortcut::WAIT,
         });
         if let Some(trace) = &mut self.trace {
             trace.key(Instant::now());
@@ -3557,6 +3652,7 @@ impl App {
             Action::History => self.open_list_page(HISTORY_URL),
             Action::Downloads => self.open_list_page(DOWNLOADS_URL),
             Action::BookmarkManager => self.open_list_page(BOOKMARKS_URL),
+            Action::AppMenu => self.open_app_menu(),
             Action::NewWindow => self.requests.push(WindowRequest::Open { incognito: false }),
             Action::NewIncognitoWindow => {
                 self.requests.push(WindowRequest::Open { incognito: true });
@@ -3955,6 +4051,7 @@ impl App {
         self.tabs.flush_scroll();
         let now = Instant::now();
         self.update_caret_state(now);
+        self.show_active_tab();
         let caret = self.caret_px(now);
         let layout = self.layout();
         let url_text = self.url_text();
@@ -4160,6 +4257,9 @@ impl App {
                 loading: active.is_some_and(|t| t.is_loading()),
                 omnibox: &self.omnibox,
                 url_text: &url_text,
+                connection: active.map_or(crate::menus::Connection::Browser, |t| {
+                    crate::menus::Connection::of(t.url())
+                }),
                 hover: self.hover,
                 theme: &self.theme,
                 caption: CaptionState {
@@ -4436,15 +4536,20 @@ impl App {
             self.automation_wait_load = false;
             eprintln!("lumen-wait-load: done");
         }
-        if let EngineEvent::KeyUnhandled(key) = &event
-            && let Some(action) = self
-                .pending_shortcut
-                .and_then(|p| p.answer(tab, key, Instant::now()))
-        {
-            // The page let the shortcut through: the browser acts.
-            self.pending_shortcut = None;
-            self.run_action(action);
-            return;
+        if let EngineEvent::KeyUnhandled(key) = &event {
+            // The page let the shortcut through: the browser acts. (Answers
+            // come in order; the page kept what was pressed before.)
+            let now = Instant::now();
+            let pending = &mut self.pending_shortcuts;
+            let answered = pending
+                .iter()
+                .enumerate()
+                .find_map(|(i, p)| Some((i, p.answer(tab, key, now)?)));
+            if let Some((i, action)) = answered {
+                pending.drain(..=i);
+                self.run_action(action);
+                return;
+            }
         }
         let memory_view = self.settings_engine_event(&event);
         if let EngineEvent::OpenUrl { url, post, .. } = &event
@@ -4636,17 +4741,7 @@ impl App {
                 self.viewport_dirty = true;
                 self.request_redraw();
             }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.scale = scale_factor;
-                if let Some(g) = &self.gfx
-                    && self.resize_from.is_none()
-                {
-                    self.resize_from = Some(g.size);
-                }
-                self.resize_at = Some(Instant::now());
-                self.viewport_dirty = true;
-                self.request_redraw();
-            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => self.set_scale(scale_factor),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::CursorMoved { position, .. } if self.pointer_lock.is_some() => {
                 self.locked_pointer_moved(position);

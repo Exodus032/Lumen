@@ -180,7 +180,13 @@ const TOP_BAND: f64 = 5.0;
 
 impl HitRegions {
     pub fn from_layout(layout: &ChromeLayout, scale: f64) -> HitRegions {
-        let mut controls = layout.tabs.clone();
+        // (Tabs scrolled out of the strip are under other parts.)
+        let (start, end) = (layout.strip.x, layout.strip.max_x());
+        let shown = layout.tabs.iter().filter_map(|t| {
+            let (x, right) = (t.x.max(start), t.max_x().min(end));
+            (right > x).then(|| Rect::new(x, t.y, right - x, t.height))
+        });
+        let mut controls: Vec<Rect> = shown.collect();
         controls.push(layout.new_tab);
         HitRegions {
             caption: layout.caption,

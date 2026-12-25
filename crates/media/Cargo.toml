@@ -18,6 +18,8 @@ vp8-encoder.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+# AES of the system's CNG (encrypted media).
+windows-sys.workspace = true
 
 [dev-dependencies]
 # Checks recordings with a decoder that is not the system's.

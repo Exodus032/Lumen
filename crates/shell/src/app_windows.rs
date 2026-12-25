@@ -30,7 +30,9 @@ use lumen_common::capture_use;
 use lumen_common::display::Rasterizer;
 use lumen_common::farewell;
 use lumen_common::msg::{EngineEvent, TabId, TabSpawner};
+use lumen_common::net::Initiator;
 use lumen_common::prefs::EnginePrefs;
+use lumen_common::security::Sandbox;
 use lumen_common::text::TextSystem;
 use lumen_common::web_storage::SessionStorage;
 use winit::application::ApplicationHandler;
@@ -149,12 +151,25 @@ pub(super) enum WindowInit {
     NewTab,
     /// A tab dragged out of another window (engine and history kept).
     Adopt(Box<Tab>),
+    /// "Open link in new window".
+    Link {
+        url: Url,
+        initiator: Box<Initiator>,
+        sandbox: Sandbox,
+    },
 }
 
 /// A window operation a window asks the [`Browser`] for.
 pub(super) enum WindowRequest {
     /// Ctrl+N / Ctrl+Shift+N.
     Open { incognito: bool },
+    /// A new window for a link of a page here.
+    Link {
+        url: Url,
+        initiator: Box<Initiator>,
+        sandbox: Sandbox,
+        incognito: bool,
+    },
     /// Ctrl+Shift+W.
     Close,
     /// A tab dropped away from its strip: a new window of the same profile
@@ -500,6 +515,19 @@ impl Browser {
             match request {
                 WindowRequest::Open { incognito } => {
                     self.open_window(event_loop, incognito, WindowInit::NewTab, None);
+                }
+                WindowRequest::Link {
+                    url,
+                    initiator,
+                    sandbox,
+                    incognito,
+                } => {
+                    let init = WindowInit::Link {
+                        url,
+                        initiator,
+                        sandbox,
+                    };
+                    self.open_window(event_loop, incognito, init, None);
                 }
                 WindowRequest::TearOff { tab, at } => {
                     self.open_window(event_loop, incognito, WindowInit::Adopt(tab), at);

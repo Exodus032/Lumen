@@ -330,6 +330,19 @@ impl App {
                 self.autofill_stores.addresses.remove(&id);
                 Some("Removed the saved address.".to_owned())
             }
+            Request::AddressSave { id, address } => {
+                if let Some(problem) = crate::addresses::problem(&address) {
+                    return Some(format!("Address not saved. {problem}."));
+                }
+                let store = &self.autofill_stores.addresses;
+                let replaced = store.find(&id);
+                store.save(address, replaced.as_ref(), crate::autofill::now_secs());
+                Some("Saved the address.".to_owned())
+            }
+            Request::AddressNeverRemove(origin) => {
+                self.autofill_stores.addresses.remove_never(&origin);
+                None
+            }
             Request::NeverRemove(origin) => {
                 self.autofill_stores.passwords.remove_never(&origin);
                 None

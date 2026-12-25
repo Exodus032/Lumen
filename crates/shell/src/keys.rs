@@ -73,6 +73,8 @@ pub enum Action {
     ToggleBookmarksBar,
     /// Ctrl+Shift+O: `about:bookmarks`.
     BookmarkManager,
+    /// Alt+F / Alt+E: the toolbar's menu.
+    AppMenu,
 }
 
 /// A find-in-page shortcut.
@@ -122,6 +124,9 @@ pub fn dom_shortcut(key: &msg::Key, m: Modifiers) -> Option<Action> {
         },
         msg::Key::Character(c) if alt && !ctrl && c.eq_ignore_ascii_case(&'d') => {
             Some(Action::FocusOmnibox)
+        }
+        msg::Key::Character('f' | 'F' | 'e' | 'E') if alt && !ctrl && !shift => {
+            Some(Action::AppMenu)
         }
         msg::Key::Named(DomKey::F(3)) if !ctrl && !alt && !m.meta => {
             Some(Action::Find(FindKey::Step { forward: !shift }))
