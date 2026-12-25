@@ -1250,6 +1250,8 @@ pub struct MotionEvent {
     /// Iterations (`f32::INFINITY`: never ends); 1 for transitions.
     pub iterations: f32,
     pub paused: bool,
+    /// By scrolling, not by the clock.
+    pub driven: bool,
 }
 
 /// An element with running animations or transitions

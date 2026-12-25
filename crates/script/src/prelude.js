@@ -880,6 +880,7 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
   if (ok && type === 'beforeinput' && d.data && I.textInput) ok = I.textInput(target, d.data);
   if (type === 'resize' && I.checkMediaLists) I.checkMediaLists();
   if (I.ioEvent) I.ioEvent(type);
+  if (type === 'scroll' && I.timelinesMoved) I.timelinesMoved();
   if (!ok && kind === 'clipboard' && type !== 'paste') I.clipboardCommit(ev);
   return !ok;
 };
@@ -1707,7 +1708,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'net Cache CacheStorage caches fetch Headers Request Response XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload FormData Blob File FileReader AbortController AbortSignal TaskSignal TaskController Scheduler scheduler;'
   + 'url URL URLSearchParams TextEncoder TextDecoder;'
   + 'extra MutationObserver MutationRecord DOMParser XMLSerializer IntersectionObserver IntersectionObserverEntry PerformanceObserver PerformanceObserverEntryList ResizeObserver ResizeObserverEntry Gamepad GamepadButton GamepadHapticActuator GamepadPose GamepadEvent;'
-  + 'wc customElements ShadowRoot CSSStyleSheet Animation CSSAnimation CSSTransition CustomElementRegistry StyleSheet StyleSheetList CSSRuleList CSSRule CSSStyleRule CSSGroupingRule CSSMediaRule CSSSupportsRule CSSImportRule CSSFontFaceRule CSSKeyframesRule CSSKeyframeRule CSSPageRule CSSNamespaceRule CSSLayerBlockRule CSSLayerStatementRule CSSContainerRule MediaList AnimationEffect KeyframeEffect AnimationTimeline DocumentTimeline;'
+  + 'wc customElements ShadowRoot CSSStyleSheet Animation CSSAnimation CSSTransition CustomElementRegistry StyleSheet StyleSheetList CSSRuleList CSSRule CSSStyleRule CSSGroupingRule CSSMediaRule CSSSupportsRule CSSImportRule CSSFontFaceRule CSSKeyframesRule CSSKeyframeRule CSSPageRule CSSNamespaceRule CSSLayerBlockRule CSSLayerStatementRule CSSContainerRule MediaList AnimationEffect KeyframeEffect AnimationTimeline DocumentTimeline ScrollTimeline ViewTimeline;'
   + 'intl Intl;'
   + 'xml XMLDocument XPathEvaluator XPathExpression XPathResult;'
   + 'urlpattern URLPattern;'

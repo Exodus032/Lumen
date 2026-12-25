@@ -84,6 +84,7 @@ tables! {
     shadow_roots: "shadow",
     scrolling: "scroll",
     events_and_element_timing: "events",
+    scroll_timelines: "timelines",
 }
 
 /// Evaluate `source` until it is `want`.

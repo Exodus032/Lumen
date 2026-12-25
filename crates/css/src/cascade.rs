@@ -2076,6 +2076,10 @@ pub(crate) fn set_animation_positions(
     for (d, &position) in animations.iter().zip(positions) {
         let runs = cache.motion.anims.get_mut(&d.node).into_iter().flatten();
         for a in runs.filter(|a| a.name == d.name && a.position != position) {
+            // (A paused one stays where it is.)
+            if a.paused.is_some() && a.position.is_some() {
+                continue;
+            }
             let before = a.progress_at(0.0);
             a.position = position;
             if a.progress_at(0.0) != before {

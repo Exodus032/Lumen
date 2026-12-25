@@ -1124,6 +1124,7 @@ Object.defineProperty(StylePropertyMapReadOnly.prototype, Symbol.iterator, { val
 I.cssUnit = (name, args) => { I.needArgs(args.length, 1, name, 'CSS'); return new CSSUnitValue(args[0], name); };
 const classes = { CSSStyleValue, CSSNumericValue, CSSUnitValue, CSSNumericArray, CSSMathValue, CSSMathSum, CSSMathProduct, CSSMathNegate, CSSMathInvert, CSSMathMin, CSSMathMax, CSSMathClamp, CSSKeywordValue, CSSVariableReferenceValue, CSSUnparsedValue, CSSImageValue, CSSTransformComponent, CSSTranslate, CSSScale, CSSRotate, CSSSkew, CSSSkewX, CSSSkewY, CSSPerspective, CSSMatrixComponent, CSSTransformValue, StylePropertyMapReadOnly, StylePropertyMap };
 for (const [name, C] of Object.entries(classes)) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+I.assign(I, { CSSNumericValue, CSSUnitValue, parseNumeric });
 ({ ...classes });
 }
 //# chunk observable

@@ -5,7 +5,7 @@
 use lumen_common::dom::NodeId;
 use lumen_common::geom::Rect;
 use lumen_common::style::DrivenAnimation;
-use lumen_common::timeline::{Axis, Insets, Scroller, Timeline, parse_insets};
+use lumen_common::timeline::{Axis, Insets, Position, Scroller, Timeline, Watched, parse_insets};
 
 use crate::state::DocState;
 
@@ -32,21 +32,36 @@ impl DocState {
 
     /// How far animation `d` is; `None` when its timeline is inactive.
     fn position_of(&self, d: &DrivenAnimation) -> Option<f32> {
-        let (source, axis, view) = match &d.drive.timeline {
+        let at = self.timeline_position(&self.watched(d.node, &d.drive.timeline)?)?;
+        match at.view {
+            Some((subject, view, insets)) => {
+                Some(d.drive.along_view(at.offset, subject, view, insets))
+            }
+            None => d.drive.along_scroll(at.offset, at.range),
+        }
+    }
+
+    /// What `timeline` watches for an animation of `node`.
+    pub(crate) fn watched(&self, node: NodeId, timeline: &Timeline) -> Option<Watched> {
+        let (source, axis, view) = match timeline {
             Timeline::None => return None,
             Timeline::Scroll(scroller, axis) => {
                 let source = match scroller {
                     Scroller::Root => None,
-                    Scroller::Itself => Some(d.node),
-                    Scroller::Nearest => self.scroller_of(d.node),
+                    Scroller::Itself => Some(node),
+                    Scroller::Nearest => self.scroller_of(node),
                 };
                 (source, *axis, None)
             }
-            Timeline::View(axis, insets) => {
-                (self.scroller_of(d.node), *axis, Some((d.node, *insets)))
-            }
-            Timeline::Named(name) => self.named_timeline(d.node, name)?,
+            Timeline::View(axis, insets) => (self.scroller_of(node), *axis, Some((node, *insets))),
+            Timeline::Named(name) => self.named_timeline(node, name)?,
         };
+        Some(Watched { source, axis, view })
+    }
+
+    /// Where a timeline is; `None` when it is inactive.
+    pub(crate) fn timeline_position(&self, watched: &Watched) -> Option<Position> {
+        let axis = watched.axis;
         let along = |r: &Rect| match axis {
             Axis::Vertical => (r.y, r.max_y()),
             Axis::Horizontal => (r.x, r.max_x()),
@@ -54,7 +69,7 @@ impl DocState {
         let pick = |x: f32, y: f32| if axis == Axis::Vertical { y } else { x };
         // The scrollport (content coordinates at offset 0), the offset and
         // how far it goes.
-        let (port, offset, range) = match source {
+        let (port, offset, range) = match watched.source {
             None => {
                 let size = self.viewport.size;
                 let scroll = self.layout.scroll.document;
@@ -72,19 +87,23 @@ impl DocState {
                 (port, pick(offset.x, offset.y), pick(range.x, range.y))
             }
         };
-        let Some((subject, insets)) = view else {
-            return d.drive.along_scroll(offset, range);
+        let view = match watched.view {
+            Some((subject, insets)) => {
+                let (start, end) = along(&self.raw_rect(subject)?);
+                let (from, to) = along(&port);
+                Some(((start - from, end - from), to - from, insets))
+            }
+            None => None,
         };
-        let (start, end) = along(&self.raw_rect(subject)?);
-        let (from, to) = along(&port);
-        Some(
-            d.drive
-                .along_view(offset, (start - from, end - from), to - from, insets),
-        )
+        Some(Position {
+            offset,
+            range,
+            view,
+        })
     }
 
     /// The nearest scroll container around `el` (`None`: the viewport).
-    fn scroller_of(&self, el: NodeId) -> Option<NodeId> {
+    pub(crate) fn scroller_of(&self, el: NodeId) -> Option<NodeId> {
         self.around(el)
             .skip(1)
             .find(|a| self.layout.scroll_overflow.contains_key(a))

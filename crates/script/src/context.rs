@@ -1701,6 +1701,11 @@ impl ScriptContext for JsContext {
                 self.call::<_, ()>(ctx, i, "marquees", ());
             });
         }
+        if self.shared.timelines.get() {
+            self.run(|ctx, i| {
+                self.call::<_, ()>(ctx, i, "timelinesMoved", ());
+            });
+        }
     }
 
     fn navigate_event(&mut self, nav: &NavigateEvent<'_>) -> NavigateResult {

@@ -4,6 +4,8 @@
 
 use std::sync::Arc;
 
+use crate::dom::NodeId;
+
 /// `block | inline | x | y`, for horizontal text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Axis {
@@ -193,31 +195,59 @@ impl Drive {
 
     /// The same for a subject from `start` to `end` in the scrolled content,
     /// seen through `view` px less the insets.
-    pub fn along_view(
-        &self,
-        offset: f32,
-        (start, end): (f32, f32),
-        view: f32,
-        insets: Insets,
-    ) -> f32 {
-        let (near, far) = (insets[0].of(view), view - insets[1].of(view));
-        // Offsets at which the subject's edges meet the scrollport's.
-        let (enters, entered) = (start - far, end - far);
-        let (leaves, left) = (start - near, end - near);
-        let (full, full_end) = (leaves.min(entered), leaves.max(entered));
-        let at = |e: Edge| {
-            let (a, b) = match e.phase {
-                None | Some(Phase::Cover) => (enters, left),
-                Some(Phase::Contain) => (full, full_end),
-                Some(Phase::Entry) => (enters, full),
-                Some(Phase::Exit) => (full_end, left),
-                Some(Phase::EntryCrossing) => (enters, entered),
-                Some(Phase::ExitCrossing) => (leaves, left),
-            };
-            a + e.at.of(b - a)
-        };
+    pub fn along_view(&self, offset: f32, subject: (f32, f32), view: f32, insets: Insets) -> f32 {
+        let at = |edge| view_edge(edge, subject, view, insets);
         between(offset, at(self.start), at(self.end))
     }
+}
+
+/// The scroll offset at which a subject (see [`Drive::along_view`]) is at
+/// `edge`.
+fn view_edge(edge: Edge, (start, end): (f32, f32), view: f32, insets: Insets) -> f32 {
+    let (near, far) = (insets[0].of(view), view - insets[1].of(view));
+    // Offsets at which the subject's edges meet the scrollport's.
+    let (enters, entered) = (start - far, end - far);
+    let (leaves, left) = (start - near, end - near);
+    let (full, full_end) = (leaves.min(entered), leaves.max(entered));
+    let (a, b) = match edge.phase {
+        None | Some(Phase::Cover) => (enters, left),
+        Some(Phase::Contain) => (full, full_end),
+        Some(Phase::Entry) => (enters, full),
+        Some(Phase::Exit) => (full_end, left),
+        Some(Phase::EntryCrossing) => (enters, entered),
+        Some(Phase::ExitCrossing) => (leaves, left),
+    };
+    a + edge.at.of(b - a)
+}
+
+/// Where a `ScrollTimeline` or `ViewTimeline` is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Position {
+    pub offset: f32,
+    /// How far the container scrolls.
+    pub range: f32,
+    /// The subject from its start to its end, the scrollport and its insets.
+    pub view: Option<((f32, f32), f32, Insets)>,
+}
+
+impl Position {
+    /// The scroll offset at `edge`.
+    pub fn at(&self, edge: Edge) -> f32 {
+        match self.view {
+            Some((subject, view, insets)) => view_edge(edge, subject, view, insets),
+            None => edge.at.of(self.range),
+        }
+    }
+}
+
+/// What a scroll timeline watches, found out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Watched {
+    /// The scroll container (`None`: the viewport).
+    pub source: Option<NodeId>,
+    pub axis: Axis,
+    /// The element of a view timeline.
+    pub view: Option<(NodeId, Insets)>,
 }
 
 fn between(v: f32, start: f32, end: f32) -> f32 {

@@ -768,6 +768,8 @@ pub(crate) struct Shared {
     /// this document: unmuted playback is allowed from now on (sticky
     /// activation; never cleared while the document lives).
     pub sticky_activation: Cell<bool>,
+    /// Script animates along scroll timelines (`I.timelinesMoved`).
+    pub timelines: Cell<bool>,
     /// Same-origin child realms' window objects by `<iframe>` element
     /// (same QuickJS runtime: the parent can use them directly).
     pub frames: RefCell<HashMap<NodeId, Persistent<Object<'static>>>>,
@@ -991,6 +993,7 @@ impl Shared {
                 ..MediaState::default()
             }),
             sticky_activation: Cell::new(activated_at.is_some()),
+            timelines: Cell::new(false),
             frames: RefCell::new(HashMap::new()),
             frame_docs: RefCell::new(HashMap::new()),
             parent_doc: Cell::new(None),

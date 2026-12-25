@@ -3948,6 +3948,35 @@ impl ScriptHost for DocState {
         self.vitals.shifts = true;
     }
 
+    fn animation_timeline(
+        &mut self,
+        node: NodeId,
+        name: &str,
+    ) -> Option<lumen_common::timeline::Watched> {
+        self.update_style();
+        self.flush_layout();
+        let driven = self.services.style.driven_animations(&self.styles);
+        let d = driven
+            .iter()
+            .find(|d| d.node == node && &*d.name == name)?;
+        self.watched(node, &d.drive.timeline)
+    }
+
+    fn timeline_position(
+        &mut self,
+        watched: &lumen_common::timeline::Watched,
+    ) -> Option<lumen_common::timeline::Position> {
+        self.update_style();
+        self.flush_layout();
+        DocState::timeline_position(self, watched)
+    }
+
+    fn scroller_of(&mut self, node: NodeId) -> Option<NodeId> {
+        self.update_style();
+        self.flush_layout();
+        DocState::scroller_of(self, node)
+    }
+
     fn lock_pointer(&mut self, node: Option<NodeId>, unadjusted: bool) {
         self.pointer_lock_asked = node;
         self.out

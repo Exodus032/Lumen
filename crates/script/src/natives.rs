@@ -1834,6 +1834,7 @@ pub(crate) fn motion_rows<'js>(
         row.set(5, m.duration)?;
         row.set(6, m.iterations)?;
         row.set(7, m.paused)?;
+        row.set(8, m.driven)?;
         rows.set(k, row)?;
     }
     Ok(rows)
@@ -3208,6 +3209,80 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             let node = NodeId::from_index(raw as usize);
             sh.host.borrow_mut().remove_animation(node, id);
         }
+    });
+    // Whether `I.timelines` wants to know of layouts.
+    def!("watchTimelines", |sh, on: bool| sh.timelines.set(on));
+    // What the CSS animation `name` of a node runs on: `[source, axis,
+    // subject, insets]` (-1: the viewport, none), empty for the clock.
+    def!("cssTimeline", |sh,
+                         ctx: Ctx<'js>,
+                         raw: u32,
+                         name: String|
+     -> Result<Vec<String>> {
+        let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let found = sh.host.borrow_mut().animation_timeline(id, &name);
+        let Some(watched) = found else {
+            return Ok(Vec::new());
+        };
+        let of = |n: Option<NodeId>| n.map_or(-1, |n| n.index() as i32).to_string();
+        let insets = watched.view.map_or(String::new(), |(_, [a, b])| {
+            let one = |o: lumen_common::timeline::Offset| match o.percent {
+                0.0 => format!("{}px", o.px),
+                p => format!("{}%", p * 100.0),
+            };
+            format!("{} {}", one(a), one(b))
+        });
+        let vertical = watched.axis == lumen_common::timeline::Axis::Vertical;
+        Ok(vec![
+            of(watched.source),
+            if vertical { "block" } else { "inline" }.to_owned(),
+            of(watched.view.map(|v| v.0)),
+            insets,
+        ])
+    });
+    // The scroll container around a node (-1: the viewport).
+    def!("scrollerOf", |sh, ctx: Ctx<'js>, raw: u32| -> Result<i32> {
+        let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let found = sh.host.borrow_mut().scroller_of(id);
+        Ok(found.map_or(-1, |n| n.index() as i32))
+    });
+    // A scroll timeline: the scroll offset now, those where the timeline
+    // starts and ends, and those of the edges `from` and `to`. Empty when it
+    // is inactive.
+    def!("timelineAt", |sh,
+                        ctx: Ctx<'js>,
+                        source: i32,
+                        axis: String,
+                        subject: i32,
+                        insets: String,
+                        from: String,
+                        to: String|
+     -> Result<Vec<f32>> {
+        use lumen_common::timeline::{Axis, Edge, Watched, parse_insets};
+        let of = |raw: i32| -> Result<Option<NodeId>> {
+            u32::try_from(raw)
+                .ok()
+                .map(|raw| sh.with_doc(|d| node(&ctx, d, raw)))
+                .transpose()
+        };
+        let subject = of(subject)?;
+        let watched = Watched {
+            source: of(source)?,
+            axis: Axis::parse(&axis).unwrap_or_default(),
+            view: subject.map(|n| (n, parse_insets(&insets))),
+        };
+        let at = sh.host.borrow_mut().timeline_position(&watched);
+        let Some(at) = at.filter(|at| at.view.is_some() || at.range > 0.0) else {
+            return Ok(Vec::new());
+        };
+        let edge = |text: &str, end| at.at(Edge::parse(text, end));
+        Ok(vec![
+            at.offset,
+            edge("", false),
+            edge("", true),
+            edge(&from, false),
+            edge(&to, true),
+        ])
     });
     // A CSS animation or transition: `what` is `cancel`, `pause`, `run` or
     // `seek` (to `to` seconds).

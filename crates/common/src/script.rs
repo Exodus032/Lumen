@@ -482,6 +482,29 @@ pub trait ScriptHost {
         Vec::new()
     }
 
+    /// What the `animation-timeline` of `node`'s CSS animation `name` watches
+    /// (`None`: the clock, or nothing).
+    fn animation_timeline(
+        &mut self,
+        _node: NodeId,
+        _name: &str,
+    ) -> Option<crate::timeline::Watched> {
+        None
+    }
+
+    /// Where a scroll timeline is; `None` when it is inactive.
+    fn timeline_position(
+        &mut self,
+        _watched: &crate::timeline::Watched,
+    ) -> Option<crate::timeline::Position> {
+        None
+    }
+
+    /// The nearest scroll container around `node` (`None`: the viewport).
+    fn scroller_of(&mut self, _node: NodeId) -> Option<NodeId> {
+        None
+    }
+
     /// The CSS `transform` of the SVG element `node` (inside an image) as a
     /// map of its parent's user space; `None` without one.
     fn svg_transform(&mut self, node: NodeId) -> Option<crate::geom::Affine> {
