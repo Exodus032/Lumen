@@ -162,9 +162,9 @@ impl Profile {
         });
         Profile {
             incognito: true,
-            pages,
+            pages: Arc::clone(&pages),
             fetcher,
-            spawner: Arc::new(lumen_page::PageSpawner::new(services)),
+            spawner: crate::site_processes::spawner(services, pages, true),
             history: Rc::new(RefCell::new(history)),
             script,
             autofill,

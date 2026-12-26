@@ -1411,6 +1411,7 @@ dependencies = [
  "lumen-paint",
  "lumen-sandbox",
  "lumen-script",
+ "lumen-site",
  "lumen-text",
  "png",
  "softbuffer",

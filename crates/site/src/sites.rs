@@ -1,0 +1,915 @@
+//! The browser's end of all of it: every tab has a [`Route`] to the engine
+//! that shows its page, in the process of the page's site or, for the
+//! browser's own pages and errors, right here.
+//!
+//! A navigation is the browser's business. It asks for the document itself,
+//! and only the answer says where it belongs: after the last redirect, with
+//! the response's own restrictions, or nowhere at all (a download). The page
+//! that is left never learns where its tab went; the process that shows the
+//! new one gets the answer to its own request for it ([`Route::wants`]).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
+
+use lumen_common::msg::*;
+use lumen_common::net::*;
+use lumen_common::prefs::EnginePrefs;
+use lumen_common::security::{DOWNLOAD_SANDBOXED, Sandbox};
+use lumen_common::web_storage::SessionStorage;
+use lumen_common::{Error, Result, Url};
+use lumen_page::elsewhere::{Arrived, DocumentRequest};
+
+use crate::guard::Site;
+use crate::message::{Opened, Settings, ToSite};
+use crate::paint::{Look, View};
+use crate::process::{Process, Tenant};
+
+/// A process without a tab stays this long: going back to its site is common.
+const LINGER: Duration = Duration::from_secs(10);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn without_fragment(url: &Url) -> Url {
+    let mut url = url.clone();
+    url.set_fragment(None);
+    url
+}
+
+/// Documents that are here before the engine that shows them asks. The
+/// engines of the browser process have this one as their fetcher.
+pub struct Parked {
+    inner: Arc<dyn Fetcher>,
+    documents: Mutex<HashMap<Url, Document>>,
+}
+
+/// The answer to a request for a document.
+#[derive(Clone)]
+struct Document {
+    response: Result<Response>,
+    timing: Option<FetchTiming>,
+}
+
+impl Parked {
+    pub fn new(inner: Arc<dyn Fetcher>) -> Arc<Parked> {
+        let documents = Mutex::default();
+        Arc::new(Parked { inner, documents })
+    }
+
+    fn take(&self, request: &Request) -> Option<Document> {
+        if request.destination != Destination::Document {
+            return None;
+        }
+        lock(&self.documents).remove(&request.url)
+    }
+}
+
+impl Fetcher for Parked {
+    fn fetch(&self, request: &Request) -> Result<Response> {
+        match self.take(request) {
+            Some(document) => document.response,
+            None => self.inner.fetch(request),
+        }
+    }
+
+    fn timing(&self, request: &Request) -> Option<FetchTiming> {
+        self.inner.timing(request)
+    }
+
+    fn fetch_stream(&self, request: &Request, out: &mut dyn FetchStream) -> Result<()> {
+        self.inner.fetch_stream(request, out)
+    }
+
+    fn register_blob(&self, url: &Url, content_type: &str, bytes: Vec<u8>) {
+        self.inner.register_blob(url, content_type, bytes);
+    }
+
+    fn revoke_blob(&self, url: &Url) {
+        self.inner.revoke_blob(url);
+    }
+
+    fn document_cookies(&self, client: &Client) -> String {
+        self.inner.document_cookies(client)
+    }
+
+    fn set_document_cookie(&self, client: &Client, cookie: &str) {
+        self.inner.set_document_cookie(client, cookie);
+    }
+
+    fn websocket(&self, request: WebSocketRequest) -> Result<WebSocketConn> {
+        self.inner.websocket(request)
+    }
+
+    fn event_source(self: Arc<Self>, request: EventSourceRequest) -> Result<EventSourceConn> {
+        Arc::clone(&self.inner).event_source(request)
+    }
+
+    fn rtc(&self) -> Option<&dyn lumen_common::rtc::RtcService> {
+        self.inner.rtc()
+    }
+}
+
+/// What the browser puts in for its site processes.
+pub struct Parts {
+    /// Lumen itself.
+    pub program: PathBuf,
+    /// The network of the profile.
+    pub fetcher: Arc<dyn Fetcher>,
+    /// Engines of this process, for the browser's own pages; their fetcher is
+    /// `parked`.
+    pub local: Arc<dyn TabSpawner>,
+    pub parked: Arc<Parked>,
+    pub prefs: Arc<EnginePrefs>,
+    pub scripts: bool,
+    pub incognito: bool,
+}
+
+/// All site processes of a profile.
+pub struct Sites {
+    parts: Parts,
+    processes: Mutex<HashMap<Site, Arc<Process>>>,
+    own: Weak<Sites>,
+}
+
+impl Sites {
+    pub fn new(parts: Parts) -> Arc<Sites> {
+        Arc::new_cyclic(|own| Sites {
+            parts,
+            processes: Mutex::default(),
+            own: Weak::clone(own),
+        })
+    }
+
+    fn settings(&self) -> Settings {
+        Settings {
+            prefs: self.parts.prefs.get(),
+            scripts: self.parts.scripts,
+            incognito: self.parts.incognito,
+        }
+    }
+
+    /// The process for `site`, a new one if there is none.
+    fn process(&self, site: &Site) -> std::io::Result<Arc<Process>> {
+        let mut processes = lock(&self.processes);
+        if let Some(process) = processes.get(site)
+            && !process.is_over()
+        {
+            return Ok(Arc::clone(process));
+        }
+        let process = Process::start(
+            &self.parts.program,
+            site.clone(),
+            self.settings(),
+            Arc::clone(&self.parts.fetcher),
+        )?;
+        let first = processes.is_empty();
+        processes.insert(site.clone(), Arc::clone(&process));
+        if first {
+            sweep(Weak::clone(&self.own));
+        }
+        Ok(process)
+    }
+
+    /// The process ids, by site (for `about:processes` and tests).
+    pub fn running(&self) -> Vec<(Site, u32)> {
+        let processes = lock(&self.processes);
+        let running = processes.iter().filter(|(_, p)| !p.is_over());
+        running.map(|(site, p)| (site.clone(), p.id())).collect()
+    }
+}
+
+/// Ends the processes nobody needs, as long as there are any.
+fn sweep(sites: Weak<Sites>) {
+    let _ = std::thread::Builder::new()
+        .name("lumen-sites".to_owned())
+        .stack_size(64 << 10)
+        .spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                let Some(sites) = sites.upgrade() else { return };
+                let mut processes = lock(&sites.processes);
+                processes.retain(|_, p| !p.is_over() && p.idle().is_none_or(|idle| idle < LINGER));
+                if processes.is_empty() {
+                    return;
+                }
+            }
+        });
+}
+
+impl TabSpawner for Sites {
+    fn prefs_changed(&self) {
+        let prefs = self.parts.prefs.get();
+        for process in lock(&self.processes).values() {
+            process.tell(&ToSite::Prefs(prefs));
+        }
+    }
+
+    fn spawn(&self, tab: TabId, sink: Arc<dyn EventSink>) -> Sender<EngineCommand> {
+        let (commands, received) = channel();
+        if let Some(sites) = self.own.upgrade() {
+            Route::start(sites, tab, sink, received, State::default());
+        }
+        commands
+    }
+}
+
+/// The engine that shows a tab's page.
+#[derive(Clone, Default)]
+enum Seat {
+    /// None yet.
+    #[default]
+    Empty,
+    Here(Sender<EngineCommand>),
+    There(Arc<Process>, u64),
+}
+
+impl Seat {
+    fn command(&self, command: EngineCommand) {
+        match self {
+            Seat::Empty => {}
+            Seat::Here(engine) => {
+                let _ = engine.send(command);
+            }
+            Seat::There(process, engine) => {
+                process.command(*engine, command);
+            }
+        }
+    }
+
+    fn is(&self, process: &Arc<Process>, engine: u64) -> bool {
+        matches!(self, Seat::There(p, e) if *e == engine && Arc::ptr_eq(p, process))
+    }
+}
+
+/// A navigation on its way.
+#[derive(Clone)]
+struct Trip {
+    url: Url,
+    kind: LoadKind,
+    post: Option<Arc<PostData>>,
+    initiator: Initiator,
+    entry: Option<SessionEntry>,
+    /// The document, for the engine that shows it.
+    document: Option<Document>,
+}
+
+#[derive(Default)]
+struct State {
+    seat: Seat,
+    /// Counts the engines of this process: events of earlier ones are
+    /// nobody's.
+    turn: u64,
+    /// What every engine of the tab has to be told: the last of each kind.
+    standing: Vec<EngineCommand>,
+    /// For the next `Navigate`.
+    entry: Option<SessionEntry>,
+    storage: Option<SessionStorage>,
+    sandbox: Sandbox,
+    /// The latest navigation, and its number.
+    trip: Option<Trip>,
+    trips: u64,
+    /// The tab says that it loads something: the next engine need not.
+    announced: bool,
+    /// The address of the page that is shown.
+    address: Option<Url>,
+    view: Option<Arc<View>>,
+    /// Its picture is still on the screen.
+    before: Option<(Arc<Process>, u64)>,
+    over: bool,
+}
+
+pub struct Route {
+    sites: Arc<Sites>,
+    tab: TabId,
+    sink: Arc<dyn EventSink>,
+    state: Mutex<State>,
+    own: Weak<Route>,
+}
+
+/// Who asked for a document: a request of a process, if one did.
+type Asker = Option<(Arc<Process>, u64)>;
+
+impl Route {
+    fn start(
+        sites: Arc<Sites>,
+        tab: TabId,
+        sink: Arc<dyn EventSink>,
+        commands: Receiver<EngineCommand>,
+        state: State,
+    ) -> Arc<Route> {
+        let route = Arc::new_cyclic(|own| Route {
+            sites,
+            tab,
+            sink,
+            state: Mutex::new(state),
+            own: Weak::clone(own),
+        });
+        let own = Arc::clone(&route);
+        let _ = std::thread::Builder::new()
+            .name(format!("route-{}", tab.0))
+            .stack_size(256 << 10)
+            .spawn(move || {
+                while let Ok(command) = commands.recv() {
+                    if !own.command(command) {
+                        return;
+                    }
+                }
+                own.close();
+            });
+        route
+    }
+
+    fn emit(&self, event: EngineEvent) {
+        self.sink.send(self.tab, event);
+    }
+
+    /// The window wants something. `false`: the tab is over.
+    fn command(self: &Arc<Route>, command: EngineCommand) -> bool {
+        match command {
+            EngineCommand::Navigate {
+                url,
+                kind,
+                post,
+                initiator,
+            } => self.navigate(url, kind, post, initiator),
+            EngineCommand::SetSessionEntry(entry) => lock(&self.state).entry = Some(entry),
+            EngineCommand::SetSessionStorage(storage) => {
+                let mut state = lock(&self.state);
+                state.storage = Some(storage.clone());
+                state
+                    .seat
+                    .command(EngineCommand::SetSessionStorage(storage));
+            }
+            EngineCommand::Stop => {
+                let mut state = lock(&self.state);
+                state.trips += 1;
+                let stopped = state.trip.take().filter(|_| state.announced);
+                state.announced = false;
+                state.seat.command(EngineCommand::Stop);
+                drop(state);
+                if let Some(trip) = stopped {
+                    self.failed(trip.url);
+                }
+            }
+            EngineCommand::Shutdown | EngineCommand::Discard => {
+                let mut state = lock(&self.state);
+                state.over = true;
+                if matches!(state.seat, Seat::Empty) {
+                    drop(state);
+                    self.emit(EngineEvent::Exited);
+                    return false;
+                }
+                state.seat.command(command);
+            }
+            command => {
+                let mut state = lock(&self.state);
+                if let EngineCommand::SetSandbox(sandbox) = &command {
+                    state.sandbox = *sandbox;
+                }
+                if stands(&command) {
+                    let kind = std::mem::discriminant(&command);
+                    state.standing.retain(|c| std::mem::discriminant(c) != kind);
+                    state.standing.push(command.clone());
+                }
+                if matches!(state.seat, Seat::Empty) && needs_page(&command) {
+                    self.sit(&mut state, Seat::Empty, None);
+                }
+                state.seat.command(command);
+            }
+        }
+        true
+    }
+
+    /// The window has let go of the tab.
+    fn close(&self) {
+        let mut state = lock(&self.state);
+        if !state.over {
+            state.seat.command(EngineCommand::Shutdown);
+        }
+        state.over = true;
+        self.leave(&mut state);
+    }
+
+    fn leave(&self, state: &mut State) {
+        for (process, engine) in state.before.take().into_iter().chain(match &state.seat {
+            Seat::There(process, engine) => Some((Arc::clone(process), *engine)),
+            _ => None,
+        }) {
+            process.tell(&ToSite::Forget { tab: engine });
+            process.leave(engine);
+        }
+        state.seat = Seat::Empty;
+    }
+
+    /// A load that comes to nothing: the page stays.
+    fn failed(&self, url: Url) {
+        let error = Error::Cancelled;
+        self.emit(EngineEvent::LoadFailed { url, error });
+    }
+
+    // --- navigation ----------------------------------------------------------
+
+    fn navigate(
+        self: &Arc<Route>,
+        url: Url,
+        kind: LoadKind,
+        post: Option<Arc<PostData>>,
+        initiator: Initiator,
+    ) {
+        let mut state = lock(&self.state);
+        let entry = state.entry.take();
+        // Whoever shows the page now is asked first: it may only have to
+        // scroll, or its user may want to stay.
+        let page = matches!(state.seat, Seat::There(..));
+        let script = url.scheme() == "javascript";
+        let trip = Trip {
+            url: url.clone(),
+            kind,
+            post: post.clone(),
+            initiator: initiator.clone(),
+            entry: entry.clone(),
+            document: None,
+        };
+        let own_page = Site::of(&url).is_none() && !is_wrapped(&url);
+        if page || script || (own_page && !matches!(state.seat, Seat::Empty)) {
+            if !script {
+                state.trips += 1;
+                state.trip = Some(trip);
+            }
+            if let Some(entry) = entry {
+                state.seat.command(EngineCommand::SetSessionEntry(entry));
+            }
+            state.seat.command(EngineCommand::Navigate {
+                url,
+                kind,
+                post,
+                initiator,
+            });
+            return;
+        }
+        state.trips += 1;
+        let number = state.trips;
+        if own_page {
+            self.sit(&mut state, Seat::Empty, Some(trip));
+            return;
+        }
+        let announced = std::mem::replace(&mut state.announced, true);
+        let before = state.trip.replace(trip.clone());
+        drop(state);
+        if let Some(before) = before.filter(|_| announced) {
+            self.failed(before.url);
+        }
+        self.emit(EngineEvent::LoadStarted { url });
+        self.fetch(number, trip, None);
+    }
+
+    /// Ask the server for the document of `trip`.
+    fn fetch(self: &Arc<Route>, number: u64, trip: Trip, asker: Asker) {
+        let own = Arc::clone(self);
+        let sandbox = lock(&self.state).sandbox;
+        // (The process it will most likely need starts meanwhile.)
+        if asker.is_none()
+            && let Some(site) = Site::of(&inner(&trip.url))
+        {
+            let sites = Arc::clone(&self.sites);
+            let _ = std::thread::Builder::new()
+                .stack_size(128 << 10)
+                .spawn(move || sites.process(&site).map(drop));
+        }
+        let started = std::thread::Builder::new()
+            .name("lumen-document".to_owned())
+            .stack_size(1 << 20)
+            .spawn(move || {
+                let parts = &own.sites.parts;
+                let request = DocumentRequest::new(
+                    &inner(&trip.url),
+                    trip.kind,
+                    trip.post.as_deref(),
+                    &trip.initiator,
+                    sandbox,
+                    parts.prefs.get(),
+                );
+                let asked = Request::get(request.request.url.clone(), Destination::Document);
+                let arrived = request.run(&*parts.fetcher, sandbox);
+                let timing = parts.fetcher.timing(&asked);
+                own.arrived(number, trip, arrived, timing, asker);
+            });
+        if let Err(e) = started {
+            eprintln!("lumen: no thread for a document: {e}");
+        }
+    }
+
+    fn arrived(
+        self: &Arc<Route>,
+        number: u64,
+        mut trip: Trip,
+        arrived: Arrived,
+        timing: Option<FetchTiming>,
+        asker: Asker,
+    ) {
+        let answer = |response| {
+            if let Some((process, id)) = &asker
+                && let Some(network) = process.network()
+            {
+                network.answer(*id, response, None);
+            }
+        };
+        let mut state = lock(&self.state);
+        if state.trips != number || state.over {
+            drop(state);
+            answer(Err(Error::Cancelled));
+            return;
+        }
+        // Nothing to show: an engine that asked ends its load itself.
+        let nothing = |mut state: MutexGuard<'_, State>| {
+            state.trip = None;
+            state.announced = false;
+            drop(state);
+            if asker.is_some() {
+                answer(Ok(no_content(&trip.url)));
+            } else {
+                self.failed(trip.url.clone());
+            }
+        };
+        match arrived {
+            Arrived::Nothing => nothing(state),
+            Arrived::Download(file) => {
+                let own = match &trip.initiator {
+                    Initiator::Origin(source) => source.sandbox,
+                    _ => Sandbox::NONE,
+                };
+                let refused = (own | state.sandbox).contains(Sandbox::DOWNLOADS);
+                nothing(state);
+                self.emit(match refused {
+                    true => EngineEvent::Console(ConsoleMessage {
+                        level: ConsoleLevel::Error,
+                        text: DOWNLOAD_SANDBOXED.to_owned(),
+                        source: None,
+                    }),
+                    false => EngineEvent::Download(*file),
+                });
+            }
+            Arrived::External(url) => {
+                nothing(state);
+                let initiator = trip.initiator.clone();
+                self.emit(EngineEvent::External { url, initiator });
+            }
+            Arrived::Document(response, _) => {
+                let site = response.as_ref().ok().and_then(|r| Site::of(&r.url));
+                // (The page that asks and the one that comes are of one site.)
+                if let (Some((process, id)), Some(site)) = (&asker, &site)
+                    && process.site == *site
+                    && state.seat.is_process(process)
+                {
+                    state.trip = None;
+                    drop(state);
+                    if let Some(network) = process.network() {
+                        network.answer(*id, response, timing);
+                    }
+                    return;
+                }
+                if let Ok(response) = &response {
+                    trip.url = shown(&trip.url, &response.url);
+                }
+                trip.post = None;
+                trip.document = Some(Document { response, timing });
+                let seat = site.map(|site| (self.sites.process(&site), site));
+                let there = match seat {
+                    Some((Ok(process), _)) => process
+                        .open(Arc::clone(self) as _)
+                        .map(|engine| Seat::There(process, engine)),
+                    Some((Err(e), site)) => {
+                        eprintln!("lumen: no process for {site:?}: {e}");
+                        let why = format!("Lumen cannot start a process for this site ({e}).");
+                        trip.document = Some(Document {
+                            response: Err(Error::Other(why)),
+                            timing: None,
+                        });
+                        None
+                    }
+                    None => None,
+                };
+                self.sit(&mut state, there.unwrap_or_default(), Some(trip.clone()));
+                drop(state);
+                answer(Err(Error::Cancelled));
+            }
+        }
+    }
+
+    /// The tab goes on in `seat` (`Empty`: an engine of this process), with
+    /// `trip` if that is where it goes.
+    fn sit(self: &Arc<Route>, state: &mut State, seat: Seat, trip: Option<Trip>) {
+        let seat = match seat {
+            Seat::Empty => {
+                state.turn += 1;
+                let sink = Arc::new(Here {
+                    route: Arc::downgrade(self),
+                    turn: state.turn,
+                });
+                Seat::Here(self.sites.parts.local.spawn(self.tab, sink))
+            }
+            seat => seat,
+        };
+        let last = std::mem::replace(&mut state.seat, seat);
+        last.command(EngineCommand::Shutdown);
+        if let Seat::There(process, engine) = last {
+            // (One that was never painted over is not on the screen.)
+            if let Some((process, engine)) = state.before.replace((process, engine)) {
+                process.tell(&ToSite::Forget { tab: engine });
+                process.leave(engine);
+            }
+        }
+        state.view = None;
+        for command in &state.standing {
+            state.seat.command(command.clone());
+        }
+        if let Some(storage) = &state.storage {
+            let storage = storage.clone();
+            state
+                .seat
+                .command(EngineCommand::SetSessionStorage(storage));
+        }
+        let Some(mut trip) = trip else { return };
+        if let Some(entry) = trip.entry.take() {
+            state.seat.command(EngineCommand::SetSessionEntry(entry));
+        }
+        if let (Seat::Here(_), Some(document)) = (&state.seat, trip.document.take()) {
+            let url = without_fragment(&inner(&trip.url));
+            lock(&self.sites.parts.parked.documents).insert(url, document);
+        }
+        state.seat.command(EngineCommand::Navigate {
+            url: trip.url.clone(),
+            kind: trip.kind,
+            post: trip.post.clone(),
+            initiator: trip.initiator.clone(),
+        });
+        state.trip = Some(trip);
+    }
+
+    /// An engine of this tab says something.
+    fn event(&self, event: EngineEvent) {
+        let mut state = lock(&self.state);
+        match &event {
+            // (The window knows since the request went out.)
+            EngineEvent::LoadStarted { .. } if std::mem::take(&mut state.announced) => return,
+            EngineEvent::NavigationCommitted { url } => {
+                state.address = Some(without_fragment(url));
+                state.trip = None;
+            }
+            EngineEvent::LoadFailed { .. } | EngineEvent::Stayed => state.trip = None,
+            EngineEvent::Exited => {
+                self.leave(&mut state);
+            }
+            _ => {}
+        }
+        drop(state);
+        self.emit(event);
+    }
+}
+
+impl Seat {
+    fn is_process(&self, process: &Arc<Process>) -> bool {
+        matches!(self, Seat::There(p, _) if Arc::ptr_eq(p, process))
+    }
+}
+
+/// `view-source:` shows a document of its address.
+fn inner(url: &Url) -> Url {
+    let inner = url.as_str().strip_prefix("view-source:");
+    let inner = inner.and_then(|inner| Url::parse(inner).ok());
+    inner.unwrap_or_else(|| url.clone())
+}
+
+fn is_wrapped(url: &Url) -> bool {
+    url.scheme() == "view-source"
+}
+
+/// The address of the document that came for `asked` from `last`.
+fn shown(asked: &Url, last: &Url) -> Url {
+    let mut url = last.clone();
+    if url.fragment().is_none() {
+        url.set_fragment(inner(asked).fragment());
+    }
+    if is_wrapped(asked) {
+        return Url::parse(&format!("view-source:{url}")).unwrap_or(url);
+    }
+    url
+}
+
+fn no_content(url: &Url) -> Response {
+    Response {
+        url: url.clone(),
+        status: 204,
+        headers: Vec::new(),
+        body: Vec::new(),
+        tainting: Tainting::Basic,
+    }
+}
+
+/// Every engine of a tab has to know the last of these.
+fn stands(command: &EngineCommand) -> bool {
+    matches!(
+        command,
+        EngineCommand::Resize { .. }
+            | EngineCommand::SetVisible(_)
+            | EngineCommand::SetFocus(_)
+            | EngineCommand::SetColorScheme(_)
+            | EngineCommand::SetWindowPlace(_)
+            | EngineCommand::Mute(_)
+            | EngineCommand::SetSandbox(_)
+            | EngineCommand::Accessibility(_)
+    )
+}
+
+/// Answered by a page only: a tab that has none yet gets the empty one.
+fn needs_page(command: &EngineCommand) -> bool {
+    matches!(
+        command,
+        EngineCommand::AskClose
+            | EngineCommand::Eval { .. }
+            | EngineCommand::ReportMemory
+            | EngineCommand::Print(_)
+            | EngineCommand::Find { .. }
+            | EngineCommand::Glance
+            | EngineCommand::Input(_)
+    )
+}
+
+/// The events of an engine of this process.
+struct Here {
+    route: Weak<Route>,
+    turn: u64,
+}
+
+impl EventSink for Here {
+    fn send(&self, _: TabId, event: EngineEvent) {
+        let Some(route) = self.route.upgrade() else {
+            return;
+        };
+        let state = lock(&route.state);
+        if state.turn != self.turn || !matches!(state.seat, Seat::Here(_)) {
+            return;
+        }
+        let first = matches!(event, EngineEvent::FrameReady(_));
+        drop(state);
+        if first {
+            route.painted_over();
+        }
+        route.event(event);
+    }
+}
+
+impl Route {
+    /// The new page has a picture: the one before it goes.
+    fn painted_over(&self) {
+        if let Some((process, engine)) = lock(&self.state).before.take() {
+            process.tell(&ToSite::Forget { tab: engine });
+            process.leave(engine);
+        }
+    }
+
+    fn has(&self, process: &Arc<Process>, engine: u64) -> bool {
+        lock(&self.state).seat.is(process, engine)
+    }
+}
+
+impl Tenant for Route {
+    fn event(&self, from: &Arc<Process>, engine: u64, event: EngineEvent) {
+        if self.has(from, engine) {
+            Route::event(self, event);
+        }
+    }
+
+    fn look(&self, from: &Arc<Process>, engine: u64, look: Look) {
+        let mut state = lock(&self.state);
+        if !state.seat.is(from, engine) {
+            return;
+        }
+        let easel = Arc::clone(&from.easel);
+        let view = state.view.get_or_insert_with(|| {
+            // (What a page did not paint in time is asked for again.)
+            let route = Weak::clone(&self.own);
+            let again = move || {
+                if let Some(route) = route.upgrade() {
+                    route.again();
+                }
+            };
+            View::new(TabId(engine), easel, Box::new(again))
+        });
+        let frame = view.changed(look);
+        drop(state);
+        self.painted_over();
+        self.emit(EngineEvent::FrameReady(frame));
+    }
+
+    fn wants(&self, from: &Arc<Process>, engine: u64, url: &Url, id: u64) -> bool {
+        let mut state = lock(&self.state);
+        if !state.seat.is(from, engine) {
+            return false;
+        }
+        let number = state.trips;
+        let Some(trip) = &mut state.trip else {
+            return false;
+        };
+        if without_fragment(&inner(&trip.url)) != *url {
+            return false;
+        }
+        if let Some(document) = trip.document.take() {
+            state.trip = None;
+            drop(state);
+            if let Some(network) = from.network() {
+                network.answer(id, document.response, document.timing);
+            }
+            return true;
+        }
+        let trip = trip.clone();
+        drop(state);
+        if let Some(route) = self.own.upgrade() {
+            route.fetch(number, trip, Some((Arc::clone(from), id)));
+        }
+        true
+    }
+
+    fn opened(&self, from: &Arc<Process>, opened: Opened) {
+        let tab = TabId::fresh();
+        let (commands, received) = channel();
+        let (window, sink) = OpenedWindow::new(tab, commands);
+        let state = {
+            let own = lock(&self.state);
+            State {
+                seat: Seat::There(Arc::clone(from), opened.tab),
+                sandbox: opened.sandbox,
+                storage: own.storage.as_ref().map(SessionStorage::copy),
+                ..State::default()
+            }
+        };
+        let route = Route::start(Arc::clone(&self.sites), tab, sink, received, state);
+        from.adopt(opened.tab, route);
+        self.emit(EngineEvent::OpenPopup {
+            window,
+            shape: opened.shape,
+            url: opened.url,
+            post: opened.post,
+            initiator: opened.initiator,
+            sandbox: opened.sandbox,
+        });
+    }
+
+    fn lost(&self, from: &Arc<Process>, engine: u64) {
+        let Some(route) = self.own.upgrade() else {
+            return;
+        };
+        let mut state = lock(&self.state);
+        if !state.seat.is(from, engine) {
+            return;
+        }
+        if state.over {
+            state.seat = Seat::Empty;
+            drop(state);
+            self.emit(EngineEvent::Exited);
+            return;
+        }
+        // An error page in its place, whose button loads it again.
+        let url = state.trip.take().map(|t| t.url).or(state.address.clone());
+        let url = url.unwrap_or_else(|| Url::parse("about:blank").expect("valid URL"));
+        state.trips += 1;
+        let why = "This page's process has ended. Reload the page to go on.".to_owned();
+        let trip = Trip {
+            url,
+            kind: LoadKind::Reload,
+            post: None,
+            initiator: Initiator::Browser,
+            entry: None,
+            document: Some(Document {
+                response: Err(Error::Other(why)),
+                timing: None,
+            }),
+        };
+        route.sit(&mut state, Seat::Empty, Some(trip));
+    }
+
+    fn address(&self) -> Option<Url> {
+        lock(&self.state).address.clone()
+    }
+}
+
+impl Route {
+    /// The window paints the page once more, a moment later.
+    fn again(self: &Arc<Route>) {
+        let own = Arc::downgrade(self);
+        let _ = std::thread::Builder::new()
+            .stack_size(64 << 10)
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                let Some(route) = own.upgrade() else { return };
+                let frame = lock(&route.state).view.as_ref().map(|view| view.again());
+                if let Some(frame) = frame {
+                    route.emit(EngineEvent::FrameReady(frame));
+                }
+            });
+    }
+}

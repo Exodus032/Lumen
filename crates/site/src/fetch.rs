@@ -652,6 +652,40 @@ impl Network {
         }
     }
 
+    /// Answer the request `id`, which never came to [`Network::asked`], with a
+    /// response there is already.
+    pub fn answer(&self, id: u64, response: Result<Response>, timing: Option<FetchTiming>) {
+        let flow = Arc::new(Flow::default());
+        (lock(&self.work).running).insert(id, Running::Fetch(Arc::clone(&flow)));
+        let (send, work) = (Arc::clone(&self.send), Arc::clone(&self.work));
+        let pass = move || {
+            let result = response.map(|response| {
+                let head = ResponseHead {
+                    url: response.url,
+                    status: response.status,
+                    headers: response.headers,
+                    tainting: response.tainting,
+                };
+                let _ = send(Tell::Head { id, head })
+                    && response.body.chunks(PART).all(|part| {
+                        let bytes = Bytes(part.to_vec());
+                        flow.take(part.len()) && send(Tell::Part { id, bytes })
+                    });
+            });
+            lock(&work).running.remove(&id);
+            send(Tell::End {
+                id,
+                result: result.map(|()| 0),
+                timing,
+                violations: Vec::new(),
+            });
+        };
+        let _ = std::thread::Builder::new()
+            .name("lumen-site-fetch".to_owned())
+            .stack_size(128 << 10)
+            .spawn(pass);
+    }
+
     fn start(&self, id: u64, request: Box<Request>, flow: Arc<Flow>) {
         let (fetcher, send) = (Arc::clone(&self.fetcher), Arc::clone(&self.send));
         let work = Arc::clone(&self.work);

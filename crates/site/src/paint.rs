@@ -302,6 +302,15 @@ impl View {
             generation: look.serial,
         }
     }
+
+    /// The page as it is, to be painted as a whole.
+    pub fn again(self: &Arc<View>) -> Frame {
+        let look = lock(&self.changes).look.clone();
+        self.changed(Look {
+            damage: ListDamage::All,
+            ..look
+        })
+    }
 }
 
 /// The page as of one change.

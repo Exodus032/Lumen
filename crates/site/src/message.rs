@@ -5,10 +5,12 @@ use std::sync::Arc;
 
 use lumen_common::display::DisplayList;
 use lumen_common::msg::*;
+use lumen_common::net::Initiator;
 use lumen_common::prefs::Prefs;
 use lumen_common::script::{DragOperation, PostedMessage};
+use lumen_common::security::Sandbox;
 use lumen_common::style::Cursor;
-use lumen_common::{a11y, display_capture};
+use lumen_common::{Url, a11y, display_capture};
 
 use crate::fetch::{Ask, Tell};
 use crate::paint::{News, Paint};
@@ -48,11 +50,38 @@ choice!(ToSite {
 
 /// A site's process → the browser.
 pub enum FromSite {
-    Event { tab: u64, event: EngineEvent },
+    Event {
+        tab: u64,
+        event: EngineEvent,
+    },
     Net(Ask),
     Paint(News),
+    /// A page opened a window, whose engine runs here already.
+    Opened(Box<Opened>),
 }
-choice!(FromSite { 0 => Event { tab, event }, 1 => Net(a), 2 => Paint(a) });
+choice!(FromSite { 0 => Event { tab, event }, 1 => Net(a), 2 => Paint(a), 3 => Opened(a) });
+
+/// [`EngineEvent::OpenPopup`] with a number for its engine, one of this
+/// process's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Opened {
+    pub by: u64,
+    pub tab: u64,
+    pub shape: Option<PopupShape>,
+    pub url: Option<Url>,
+    pub post: Option<Arc<PostData>>,
+    pub initiator: Initiator,
+    pub sandbox: Sandbox,
+}
+record!(Opened {
+    by,
+    tab,
+    shape,
+    url,
+    post,
+    initiator,
+    sandbox
+});
 
 /// What every engine of a process needs to know.
 #[derive(Clone, Debug, PartialEq)]

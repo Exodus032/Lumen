@@ -139,7 +139,7 @@ fn main() {
         visited: history.visited(),
         prefs,
     };
-    let spawner = Arc::new(lumen_page::PageSpawner::new(services.clone()));
+    let spawner = lumen_shell::site_processes::spawner(services.clone(), pages.clone(), false);
     let deps = lumen_shell::ShellDeps {
         settings,
         history,

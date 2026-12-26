@@ -80,6 +80,7 @@ pub mod proxy;
 pub mod secure_dns;
 mod session;
 pub mod settings;
+pub mod site_processes;
 mod share;
 mod suggest;
 #[allow(unsafe_code)]

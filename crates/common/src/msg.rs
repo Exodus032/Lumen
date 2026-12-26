@@ -1492,6 +1492,9 @@ pub trait TabSpawner: Send + Sync {
     /// sender also ends the engine (like `Shutdown`, without `Exited`).
     fn spawn(&self, tab: TabId, sink: Arc<dyn EventSink>) -> Sender<EngineCommand>;
 
+    /// The user's settings ([`crate::prefs::EnginePrefs`]) have changed.
+    fn prefs_changed(&self) {}
+
     /// [`Self::spawn`] for the tab whose last engine left `window`.
     fn wake(
         &self,

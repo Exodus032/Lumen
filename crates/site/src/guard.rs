@@ -1,7 +1,12 @@
 //! What a site's process may have. Everything here is decided from what the
 //! browser knows; what the process says about itself is compared with it.
 
-use lumen_common::net::{Client, Initiator, Request, ResponseHead, Source, Tainting};
+use lumen_common::autofill::AutofillEvent;
+use lumen_common::msg::EngineEvent;
+use lumen_common::net::{
+    Client, Initiator, Request, ResponseHead, Source, Tainting, is_internal_page,
+};
+use lumen_common::permissions::NotificationAction;
 use lumen_common::{Origin, Url, site};
 
 /// The site a process is for: scheme and registrable domain.
@@ -11,10 +16,13 @@ pub enum Site {
     Web(String),
     /// Files of this computer the user opened.
     Files,
+    /// Documents without a site: `data:` addresses.
+    Nobody,
 }
 
 impl Site {
-    /// `None`: nobody's (opaque origins), or no page of the web.
+    /// `None`: a page of the browser itself, or one that has whatever site
+    /// made it (`about:blank`).
     pub fn of(url: &Url) -> Option<Site> {
         match url.scheme() {
             "http" | "https" => {
@@ -23,6 +31,7 @@ impl Site {
                 Some(Site::Web(format!("{}://{domain}", url.scheme())))
             }
             "file" => Some(Site::Files),
+            "data" => Some(Site::Nobody),
             _ => None,
         }
     }
@@ -52,8 +61,59 @@ pub fn client_is(site: &Site, client: &Client, tops: impl Fn(&Url) -> bool) -> b
         Initiator::Browser => false,
     };
     // (`about:blank` and `data:` documents have addresses of nobody.)
-    let place = site.has(&client.url) || Site::of(&client.url).is_none();
+    let place = site.has(&client.url) || matches!(Site::of(&client.url), None | Some(Site::Nobody));
     who && place && tops(&client.top_level)
+}
+
+/// Whether an origin that the process names is one of its own.
+fn speaks_for(site: &Site, origin: &str) -> bool {
+    origin == "null" || Url::parse(origin).is_ok_and(|url| site.has(&url))
+}
+
+fn initiates(site: &Site, initiator: &Initiator) -> bool {
+    match initiator {
+        Initiator::Origin(source) => !source.origin.is_tuple() || site.has_origin(source),
+        Initiator::LocalFile => *site == Site::Files,
+        Initiator::Browser => false,
+    }
+}
+
+/// Whether an event may come from `site`'s process. What it says about whose
+/// document it is has to be true, and what only the browser's own pages ask
+/// for does not come from there at all.
+pub fn may_say(site: &Site, event: &EngineEvent) -> bool {
+    let shows = |url: &Url| site.has(url) || matches!(url.scheme(), "about" | "data" | "blob");
+    match event {
+        // (The buttons of the browser's own warnings.)
+        EngineEvent::AllowCertificate { .. } | EngineEvent::BackToSafety => false,
+        EngineEvent::NavigationCommitted { url } | EngineEvent::HistoryUpdate { url, .. } => {
+            let inner = url.as_str().strip_prefix("view-source:");
+            let inner = inner.and_then(|inner| Url::parse(inner).ok());
+            shows(inner.as_ref().unwrap_or(url)) && !is_internal_page(url)
+        }
+        EngineEvent::DocumentOrigin(origin) => !origin.is_tuple() || site.has_origin(origin),
+        EngineEvent::OpenUrl { initiator, .. }
+        | EngineEvent::External { initiator, .. }
+        | EngineEvent::OpenSandboxed { initiator, .. } => initiates(site, initiator),
+        EngineEvent::ContextMenu(request) => initiates(site, &request.initiator),
+        EngineEvent::PermissionPrompt(prompt) => speaks_for(site, &prompt.origin),
+        EngineEvent::Notification(NotificationAction::Show(request)) => {
+            speaks_for(site, &request.origin)
+        }
+        EngineEvent::Autofill(event) => match event {
+            AutofillEvent::Query(query) => speaks_for(site, &query.origin),
+            AutofillEvent::Submitted(form) => speaks_for(site, &form.origin),
+            AutofillEvent::ScriptLogin { origin, .. } | AutofillEvent::LoginForm { origin } => {
+                speaks_for(site, origin)
+            }
+            AutofillEvent::Hide => true,
+        },
+        EngineEvent::Download(file) => {
+            let client = file.client.as_ref();
+            client.is_none_or(|client| initiates(site, &client.initiator))
+        }
+        _ => true,
+    }
 }
 
 /// Make `request` one the process may make, or refuse it.
@@ -187,7 +247,8 @@ mod tests {
         );
         assert_ne!(site("https://a.test/"), site("http://a.test/"));
         assert_ne!(site("https://a.github.io/"), site("https://b.github.io/"));
-        assert_eq!(site("data:text/html,x"), None);
+        assert_eq!(site("data:text/html,x"), Some(Site::Nobody));
+        assert_eq!(site("about:settings"), None);
         assert!(
             site("https://a.test")
                 .unwrap()
@@ -235,6 +296,41 @@ mod tests {
             &Client::top(url("https://m.a.test/")),
             tops
         ));
+    }
+
+    #[test]
+    fn a_process_speaks_only_for_its_own_site() {
+        let own = Site::of(&url("https://a.test/")).unwrap();
+        let says = |event: EngineEvent| may_say(&own, &event);
+        let committed = |s: &str| EngineEvent::NavigationCommitted { url: url(s) };
+        assert!(says(committed("https://www.a.test/x")));
+        assert!(says(committed("view-source:https://a.test/x")));
+        assert!(says(committed("about:blank")));
+        for other in [
+            "https://bank.test/",
+            "view-source:https://bank.test/",
+            "http://a.test/",
+            "about:settings",
+            "file:///C:/x",
+        ] {
+            assert!(!says(committed(other)), "{other}");
+        }
+        assert!(!says(EngineEvent::BackToSafety));
+        let login = |origin: &str| {
+            let origin = origin.to_owned();
+            EngineEvent::Autofill(AutofillEvent::LoginForm { origin })
+        };
+        assert!(says(login("https://login.a.test")));
+        assert!(!says(login("https://bank.test")));
+        let open = |initiator| EngineEvent::OpenUrl {
+            url: url("https://c.test/"),
+            disposition: Default::default(),
+            post: None,
+            initiator,
+        };
+        assert!(says(open(Initiator::of(&url("https://a.test/")))));
+        assert!(!says(open(Initiator::of(&url("https://bank.test/")))));
+        assert!(!says(open(Initiator::Browser)));
     }
 
     #[test]

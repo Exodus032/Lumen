@@ -8,14 +8,24 @@
 //!
 //! - [`guard`]: what a site may have.
 //! - [`fetch`]: the network.
+//! - [`paint`]: the pixels.
+//! - [`engine`]: the life of a site's process; [`process`] is the browser's
+//!   end of it.
+//! - [`sites`]: which process a tab is in.
+//! - [`message`]: what they say to each other.
 //! - [`wire`]: values as bytes; what cannot be is refused when it is read.
 //! - [`types`]: the types of `lumen-common` in messages.
 
 #![forbid(unsafe_code)]
 
+pub mod engine;
 pub mod fetch;
 pub mod guard;
 pub mod message;
 pub mod paint;
+#[cfg(windows)]
+pub mod process;
+#[cfg(windows)]
+pub mod sites;
 pub mod types;
 pub mod wire;
