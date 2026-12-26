@@ -31,8 +31,10 @@ pub(crate) fn inner_text(sh: &Shared, id: NodeId) -> String {
             .take_while(|&n| d.node(n).is_element())
             .collect()
     });
+    let unscripted =
+        |n: NodeId| sh.with_doc(|d| d.scripting && d.element(n).is_some_and(|e| e.is("noscript")));
     for &n in around.iter().rev() {
-        if style(n).is_none_or(|s| s.display == Display::None) {
+        if unscripted(n) || style(n).is_none_or(|s| s.display == Display::None) {
             return sh.with_doc(|d| d.text_content(id));
         }
     }
@@ -41,6 +43,9 @@ pub(crate) fn inner_text(sh: &Shared, id: NodeId) -> String {
     let mut styles = HashMap::new();
     let mut stack = vec![id];
     while let Some(n) = stack.pop() {
+        if unscripted(n) {
+            continue;
+        }
         let Some(s) = style(n).filter(|s| s.display != Display::None) else {
             continue;
         };

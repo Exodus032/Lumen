@@ -355,6 +355,11 @@ pub enum Icon {
     Speaker,
     /// The same crossed out (the tab is muted).
     SpeakerOff,
+    /// Triangle and two bars, filled: play and pause.
+    Play,
+    Pause,
+    /// Arrow into the upper left corner: back to where it came from.
+    Return,
 }
 
 /// One layer of [`DisplayItem::PushMaskLayers`].

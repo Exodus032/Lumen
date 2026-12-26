@@ -474,7 +474,7 @@ impl FakeLayout {
                     surface: surface.clone(),
                     poster: poster.cloned(),
                     controls: if doc.element(id).is_some_and(|e| e.has_attr("controls")) {
-                        lumen_common::media::ControlsBar::Video
+                        lumen_common::media::ControlsBar::VIDEO
                     } else {
                         lumen_common::media::ControlsBar::None
                     },
@@ -868,6 +868,7 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::SiteIcon(_) => "SiteIcon",
             EngineEvent::FrameReady(_) => "FrameReady",
             EngineEvent::LoadFinished => "LoadFinished",
+            EngineEvent::PictureInPicture(_) => "PictureInPicture",
             EngineEvent::LoadFailed { .. } => "LoadFailed",
             EngineEvent::External { .. } => "External",
             EngineEvent::Stayed => "Stayed",
@@ -916,6 +917,7 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::PrintJob(_) => "PrintJob",
             EngineEvent::AudioPlaying(_) => "AudioPlaying",
             EngineEvent::PointerLock(_) => "PointerLock",
+            EngineEvent::Fullscreen(_) => "Fullscreen",
             EngineEvent::Memory(_) => "Memory",
             EngineEvent::PdfViewer => "PdfViewer",
             EngineEvent::AllowCertificate { .. } => "AllowCertificate",

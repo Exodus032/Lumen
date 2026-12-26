@@ -12,7 +12,7 @@ use lumen_common::frameset::{self, Border, Dragged};
 use lumen_common::geom::{Point, Size};
 use lumen_common::msg::{
     ContextMenuRequest, Disposition, DownloadRequest, EngineCommand, EngineEvent, InputEvent, Key,
-    KeyEvent, Modifiers, MouseButton, NamedKey,
+    KeyEvent, Modifiers, MouseButton, NamedKey, PictureInPictureNews,
 };
 use lumen_common::net::{Client, Initiator, ReferrerPolicy};
 use lumen_common::script::{
@@ -50,6 +50,10 @@ pub(crate) struct Pointer {
     pub split: Option<(Border, Point)>,
     /// The frame whose document asked for the pointer (`requestPointerLock`).
     pub lock_frame: Option<NodeId>,
+    /// The frame with what has the whole screen.
+    pub full_frame: Option<NodeId>,
+    /// The frame whose video has a window of its own.
+    pub picture_frame: Option<NodeId>,
     /// Element and button of the last `MouseDown`.
     pub down: Option<(NodeId, MouseButton)>,
     /// Click count of the current press (`detail`).
@@ -80,6 +84,8 @@ impl Default for Pointer {
             buttons: 0,
             split: None,
             lock_frame: None,
+            full_frame: None,
+            picture_frame: None,
             down: None,
             count: 0,
             last_press: None,
@@ -542,6 +548,81 @@ impl Engine {
             && let Some(script) = &page.script
         {
             script.borrow_mut().pointer_lock(locked);
+        }
+    }
+
+    /// The page has the whole screen, or no longer.
+    pub(crate) fn fullscreen_told(&mut self, on: bool) {
+        let frame = self.pointer.full_frame;
+        let own = self.state().and_then(|state| {
+            let mut st = state.borrow_mut();
+            let own = st.full.as_ref().map(|f| f.node);
+            if let Some(frame) = frame {
+                let on = on && own == Some(frame);
+                if st
+                    .doc
+                    .element_state(frame)
+                    .contains(ElementState::FULLSCREEN)
+                    != on
+                {
+                    st.doc
+                        .set_top_layer(frame, ElementState::FULLSCREEN, on, None);
+                }
+            }
+            if !on {
+                st.leave_screen();
+            }
+            own
+        });
+        // (The later one of the page and its frame has it.)
+        let shown = frame.filter(|_| own == frame);
+        self.with_script(|ctx| ctx.fullscreen(on, shown.filter(|_| on)));
+        if let Some(frame) = frame {
+            let on = on && shown.is_some();
+            if !on {
+                self.pointer.full_frame = None;
+            }
+            self.send_to_frame(frame, EngineCommand::Fullscreen(on));
+        }
+    }
+
+    /// News of the window with a video, for the document it is of.
+    pub(crate) fn picture_in_picture(&mut self, news: PictureInPictureNews) {
+        let ends = matches!(
+            news,
+            PictureInPictureNews::Closed { .. } | PictureInPictureNews::Refused
+        );
+        let own = self.state().is_some_and(|s| s.borrow().picture.is_some());
+        if let Some(frame) = self.pointer.picture_frame {
+            // (The later one of the page and its frame has the window.)
+            let news = if own {
+                PictureInPictureNews::Closed { pause: false }
+            } else {
+                news
+            };
+            if ends || own {
+                self.pointer.picture_frame = None;
+            }
+            self.send_to_frame(frame, EngineCommand::PictureInPicture(news));
+            if !own {
+                return;
+            }
+        }
+        if let Some(state) = self.state() {
+            let mut st = state.borrow_mut();
+            if ends {
+                st.picture = None;
+            } else if let Some(picture) = &st.picture {
+                picture.shown();
+            }
+        }
+        if news == PictureInPictureNews::TogglePlay {
+            // (A click on its button is one on the page.)
+            self.with_activation(|engine| {
+                engine.with_script(|ctx| ctx.picture_in_picture(news));
+            });
+        } else {
+            self.with_script(|ctx| ctx.picture_in_picture(news));
         }
     }
 

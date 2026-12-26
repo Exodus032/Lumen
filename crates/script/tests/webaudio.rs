@@ -370,3 +370,22 @@ fn audio_contexts_take_buffers_and_sinks() {
         "out 0,DataCloneError,0,true,NotFoundError,true,none,sinkchangenone,timer,[object AudioSinkInfo],true,Cannot proceed setSinkId on a closed AudioContext.,sinkchange-"
     );
 }
+
+/// `resume()` waits for a gesture; `statechange` comes after the promises
+/// (Tone.js waits for the event).
+#[test]
+fn contexts_wait_for_a_gesture_and_tell_their_state() {
+    let mut f = audio_fixture();
+    f.run(
+        "window.out = []; window.a = new AudioContext(); a.onstatechange = () => out.push('changed ' + a.state);
+         a.resume().then(() => out.push('resumed'), e => out.push(e.name)); 0",
+    );
+    f.pump_until(Duration::from_millis(50), |_| false);
+    assert_eq!(f.eval("out.join() + a.state"), "suspended");
+    f.run("a.close().then(() => out.push('closed')); 0");
+    f.pump_until(Duration::from_millis(100), |_| false);
+    assert_eq!(
+        f.eval("out.join()"),
+        "InvalidStateError,closed,changed closed"
+    );
+}
