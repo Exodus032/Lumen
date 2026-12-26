@@ -49,6 +49,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod a11y;
 pub mod address;
 pub mod autofill;
 pub mod canvas;
@@ -60,6 +61,7 @@ pub mod datetime;
 pub mod direction;
 pub mod display;
 pub mod display_capture;
+pub mod dns;
 pub mod dom;
 pub mod embed;
 pub mod envelope;
@@ -78,6 +80,7 @@ pub mod image;
 pub mod integrity;
 pub mod layout;
 pub mod lookup;
+pub mod mathfont;
 pub mod matrix;
 pub mod media;
 pub mod msg;
@@ -87,6 +90,7 @@ pub mod patience;
 pub mod permissions;
 pub mod planes;
 pub mod prefs;
+pub mod proxy_script;
 pub mod queue;
 pub mod rtc;
 pub mod script;

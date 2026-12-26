@@ -262,27 +262,52 @@ fn position_and_size(input: &mut Parser<'_>) -> PResult<(PosSpec, PosSpec, Optio
     Ok((x, y, size))
 }
 
-/// URL of the first candidate of `image-set()` (strings or `url()`s) whose
-/// `type()`, if it has one, can be decoded.
-fn image_set_url(input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResult<Option<Arc<Url>>> {
+/// The candidates of `image-set()` (strings or `url()`s) whose `type()`, if
+/// they have one, can be decoded.
+fn image_set(input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResult<Option<ImageUrl>> {
     let candidates = input.parse_nested_block(|i| {
         i.parse_comma_separated(|i| {
             let url = i
                 .try_parse(|i| i.expect_url_or_string().map(|u| u.as_ref().to_owned()))
                 .ok();
             let mut decodes = true;
-            while let Ok(token) = i.next() {
-                if matches!(token, Token::Function(name) if name.eq_ignore_ascii_case("type")) {
-                    decodes = i.parse_nested_block(|i| {
-                        Ok(lumen_common::image::type_supported(i.expect_string()?))
-                    })?;
+            let mut density = 1.0;
+            while let Ok(token) = i.next().cloned() {
+                match token {
+                    Token::Function(name) if name.eq_ignore_ascii_case("type") => {
+                        decodes = i.parse_nested_block(|i| {
+                            Ok(lumen_common::image::type_supported(i.expect_string()?))
+                        })?;
+                    }
+                    Token::Dimension { value, unit, .. } => {
+                        let per_px = match &*unit.to_ascii_lowercase() {
+                            "x" | "dppx" => 1.0,
+                            "dpi" => 1.0 / 96.0,
+                            "dpcm" => 2.54 / 96.0,
+                            _ => continue,
+                        };
+                        if value > 0.0 {
+                            density = value * per_px;
+                        }
+                    }
+                    _ => {}
                 }
             }
-            Ok(url.filter(|_| decodes))
+            Ok(url.filter(|_| decodes).map(|u| (u, density)))
         })
     })?;
-    let first = candidates.into_iter().flatten().next();
-    Ok(first.and_then(|u| ctx.resolve(&u)))
+    let mut known = candidates
+        .into_iter()
+        .flatten()
+        .filter_map(|(u, density)| Some((ctx.resolve(&u)?, density)));
+    let Some(first) = known.next() else {
+        return Ok(None);
+    };
+    let others: Vec<_> = known.collect();
+    Ok(Some(ImageUrl {
+        first,
+        others: (!others.is_empty()).then(|| others.into()),
+    }))
 }
 
 /// Whether `name` is a CSS image function Lumen parses but does not render
@@ -295,10 +320,47 @@ fn unrendered_image_fn(name: &str) -> bool {
         || name == "paint"
 }
 
+/// An image and its resolution.
+type Candidate = (Arc<Url>, f32);
+
+/// A `url()`, or the candidates of an `image-set()` by their resolution
+/// (px of the image per CSS px), the first one first.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ImageUrl {
+    first: Candidate,
+    others: Option<Arc<[Candidate]>>,
+}
+
+impl ImageUrl {
+    pub fn one(url: Arc<Url>) -> ImageUrl {
+        ImageUrl {
+            first: (url, 1.0),
+            others: None,
+        }
+    }
+
+    /// The image for a screen of `ratio` device px per CSS px, and its
+    /// resolution: the coarsest that is fine enough, else the finest.
+    pub fn pick(&self, ratio: f32) -> (&Arc<Url>, f32) {
+        let mut best = &self.first;
+        for other in self.others.iter().flat_map(|o| o.iter()) {
+            let better = if best.1 >= ratio {
+                other.1 >= ratio && other.1 < best.1
+            } else {
+                other.1 > best.1
+            };
+            if better {
+                best = other;
+            }
+        }
+        (&best.0, best.1)
+    }
+}
+
 /// One `background-image` layer Lumen renders.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ImageSpec {
-    Url(Arc<Url>),
+    Url(ImageUrl),
     Gradient(Box<crate::gradient::GradientSpec>),
 }
 
@@ -314,11 +376,11 @@ pub(crate) fn background_image(
         return Ok(None);
     }
     if let Ok(url) = input.try_parse(|i| i.expect_url()) {
-        return Ok(ctx.resolve(&url).map(ImageSpec::Url));
+        return Ok(ctx.resolve(&url).map(|u| ImageSpec::Url(ImageUrl::one(u))));
     }
     let name = input.expect_function()?.to_ascii_lowercase();
     if name == "image-set" || name == "-webkit-image-set" {
-        return Ok(image_set_url(input, ctx)?.map(ImageSpec::Url));
+        return Ok(image_set(input, ctx)?.map(ImageSpec::Url));
     }
     if crate::gradient::is_gradient_fn(&name) {
         let g = input.parse_nested_block(|i| crate::gradient::parse_gradient(&name, i))?;
@@ -353,7 +415,7 @@ pub(crate) struct GradientLayerSpec {
 /// A `url()` layer after the first one of a `background-image` list.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ExtraLayerSpec {
-    pub url: Arc<Url>,
+    pub url: ImageUrl,
     /// Position in the layer list (picks its entry of the geometry
     /// longhands' lists).
     pub index: usize,
@@ -373,7 +435,7 @@ pub(crate) struct ImageExtras {
 
 /// [`split_images`]: the first URL, the gradients, the further URLs.
 pub(crate) type SplitImages = (
-    Option<Arc<Url>>,
+    Option<ImageUrl>,
     Option<Arc<[GradientLayerSpec]>>,
     Option<Arc<ImageExtras>>,
 );
@@ -446,7 +508,7 @@ pub(crate) fn mask_image(input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResult<
     }
     let name = input.expect_function()?.to_ascii_lowercase();
     if name == "image-set" || name == "-webkit-image-set" {
-        return Ok(from(image_set_url(input, ctx)?));
+        return Ok(from(image_set(input, ctx)?.map(|u| u.pick(1.0).0.clone())));
     }
     if crate::gradient::is_gradient_fn(&name) {
         let g = input.parse_nested_block(|i| crate::gradient::parse_gradient(&name, i))?;

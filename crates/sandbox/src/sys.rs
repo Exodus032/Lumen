@@ -4,9 +4,9 @@ use std::ffi::{OsStr, c_void};
 use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
@@ -109,6 +109,13 @@ impl Section {
         give(&self.handle, process, Some(FILE_MAP_READ | FILE_MAP_WRITE))
     }
 
+    /// The bytes (only for a section from [`given_section`]).
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `given_section` mapped `self.len` bytes for writing, and in
+        // this process nothing else refers to them. The browser never writes.
+        unsafe { std::slice::from_raw_parts_mut(self.view, self.len) }
+    }
+
     /// Append the bytes of `part` to `out`.
     pub fn append_to(&self, part: Range<usize>, out: &mut Vec<u8>) {
         assert!(part.start <= part.end && part.end <= self.len);
@@ -139,6 +146,30 @@ impl Drop for Section {
         // SAFETY: mapped in `map`, unmapped once.
         unsafe { UnmapViewOfFile(view) };
     }
+}
+
+/// Where `program` is now. An update may have moved this process's own file
+/// and put another in its place, whose helpers speak another version of the
+/// conversations.
+pub fn where_now(program: &Path) -> PathBuf {
+    if !std::env::current_exe().is_ok_and(|own| own == program) {
+        return program.to_owned();
+    }
+    let mut name = vec![0; 32 << 10];
+    let mut len = name.len() as u32;
+    // SAFETY: a buffer of the length told, and this process.
+    let found = unsafe {
+        QueryFullProcessImageNameW(
+            GetCurrentProcess(),
+            PROCESS_NAME_WIN32,
+            name.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    if found == 0 {
+        return program.to_owned();
+    }
+    std::ffi::OsString::from_wide(&name[..len as usize]).into()
 }
 
 /// The section the browser gave this helper.

@@ -922,6 +922,7 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::BackToSafety => "BackToSafety",
             EngineEvent::Unresponsive(_) => "Unresponsive",
             EngineEvent::EvalResult(_) => "EvalResult",
+            EngineEvent::Accessibility(_) => "Accessibility",
         })
         .collect()
 }

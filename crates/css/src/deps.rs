@@ -177,7 +177,9 @@ impl Changed {
             Simple::Enabled => self.states.intersects(ElementState::DISABLED),
             Simple::Paused => self.states.intersects(ElementState::PLAYING),
             Simple::Open => self.states.intersects(ElementState::PICKER_OPEN),
-            Simple::ReadOnly => self.states.intersects(ElementState::READ_WRITE),
+            Simple::ReadOnly | Simple::ReadWrite => {
+                self.states.intersects(ElementState::READ_WRITE)
+            }
             Simple::Defined => self.states.intersects(ElementState::DEFINED),
             Simple::Link | Simple::Visited => self.states.intersects(ElementState::VISITED),
             Simple::Not(l) | Simple::Is(l) | Simple::Has(l) => in_list(l),
@@ -1026,7 +1028,11 @@ impl Deps {
             Simple::ViewTransitionType(_) => {
                 self.state(ElementState::VIEW_TRANSITION, p, compound, outer, ci)
             }
-            Simple::ReadOnly => self.state(ElementState::READ_WRITE, p, compound, outer, ci),
+            // (An editing host's whole content.)
+            Simple::ReadOnly | Simple::ReadWrite => {
+                self.state(ElementState::READ_WRITE, p, compound, outer, ci);
+                self.attr("contenteditable", None, p | pos::DESC, &[], outer, ci);
+            }
             Simple::Required | Simple::Optional => {
                 self.attr("required", None, p, compound, outer, ci)
             }

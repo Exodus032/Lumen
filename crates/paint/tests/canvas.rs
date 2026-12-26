@@ -444,6 +444,34 @@ fn measure_text_reports_width_and_baselines() {
     assert_eq!(measure(spaced, TextPlace::default())[0], 26.0);
 }
 
+/// Of a long dashed line only the dashes around the point are looked at.
+#[test]
+fn dashes_of_a_long_line_are_hit() {
+    let canvas = PaintCanvas::new();
+    let mut path = PathData::default();
+    path.move_to(0.0, 0.0).line_to(400_000.0, 0.0);
+    let hit = |x: f32| {
+        let spec = HitTest {
+            stroke: true,
+            x,
+            y: 0.5,
+            rule: 0,
+            transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            width: 2.0,
+            cap: 0,
+            join: 0,
+            miter: 10.0,
+            dash_offset: 0.0,
+            dash: vec![4.0, 4.0],
+        };
+        canvas.hit_test(&path.0, &spec)
+    };
+    assert_eq!(
+        [2.0, 6.0, 200_002.0, 200_006.0].map(hit),
+        [true, false, true, false]
+    );
+}
+
 #[test]
 fn hit_test_inside_and_outside() {
     let canvas = PaintCanvas::new();

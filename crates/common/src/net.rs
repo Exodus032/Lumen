@@ -14,10 +14,36 @@ use crate::integrity::Integrity;
 use crate::security::Sandbox;
 use crate::{Error, Origin, Result, Url};
 
-/// Lumen's own `User-Agent`: a plain Lumen token, because a Chrome-shaped UA
-/// from a non-Chrome TLS stack trips more bot checks than it passes
-/// (`target/sites/TRIAGE.md`, "UA sniffing").
-pub const LUMEN_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Lumen/0.1";
+/// Lumen's own `User-Agent`. It names no other browser (a Chrome-shaped one
+/// from a non-Chrome TLS stack trips more bot checks than it passes), but has
+/// the engine tokens every browser carries: without them Discourse forums
+/// serve their page for crawlers.
+pub const LUMEN_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
+     AppleWebKit/537.36 (KHTML, like Gecko) Lumen/0.1";
+
+/// Lumen's name for YouTube, whose server checks whether a browser is what it
+/// says it is: this one passed.
+pub const PLAIN_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Lumen/0.1";
+
+/// YouTube's hosts and those its player asks.
+const YOUTUBE_DOMAINS: &[&str] = &[
+    "youtube.com",
+    "youtube-nocookie.com",
+    "youtu.be",
+    "ytimg.com",
+    "googlevideo.com",
+    "ggpht.com",
+    "googleapis.com",
+    "gstatic.com",
+];
+
+fn is_youtube(url: &Url) -> bool {
+    if url.scheme() == "blob" {
+        return Url::parse(url.path()).is_ok_and(|made_by| is_youtube(&made_by));
+    }
+    url.host_str()
+        .is_some_and(|host| YOUTUBE_DOMAINS.iter().any(|d| host_in_domain(host, d)))
+}
 
 /// Chrome-shaped `User-Agent` for site interventions (current stable major,
 /// reduced version as Chrome sends it).
@@ -86,6 +112,8 @@ fn is_extra_chrome_host(host: &str) -> bool {
 pub fn user_agent_for(url: &Url) -> &'static str {
     if uses_chrome_ua(url) {
         CHROME_USER_AGENT
+    } else if is_youtube(url) {
+        PLAIN_USER_AGENT
     } else {
         LUMEN_USER_AGENT
     }
@@ -1243,16 +1271,17 @@ mod tests {
     /// YouTube's servers check whether a browser is what it says it is: as
     /// "Chrome" Lumen gets the first minute of a video and no subtitles.
     #[test]
-    fn youtube_gets_lumens_own_user_agent() {
+    fn youtube_gets_the_plain_user_agent() {
         for url in [
             "https://www.youtube.com/watch?v=x",
             "https://m.youtube.com/",
             "https://www.youtube-nocookie.com/embed/x",
             "blob:https://www.youtube.com/0b7a",
+            "https://rr1---sn-x.googlevideo.com/videoplayback",
         ] {
             assert_eq!(
                 user_agent_for(&Url::parse(url).unwrap()),
-                LUMEN_USER_AGENT,
+                PLAIN_USER_AGENT,
                 "{url}"
             );
         }
@@ -1348,8 +1377,6 @@ mod tests {
             "https://google.evil.com/",
             "https://www.google.com.evil.net/",
             "https://google.example/",
-            "https://www.gstatic.com/",
-            "https://googleapis.com/",
             "file:///C:/google.com/index.html",
             "about:blank",
         ] {

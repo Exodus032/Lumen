@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use lumen_common::media::{
@@ -316,6 +316,9 @@ struct OnlineShared {
     latency: AtomicU64,
     /// The audio thread has not handled the last [`Op::Reap`] yet.
     reaping: AtomicBool,
+    /// See `AudioContextHandle::audible`, and who wants to know.
+    audible: AtomicBool,
+    watcher: OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl OnlineShared {
@@ -326,6 +329,16 @@ impl OnlineShared {
             frames: AtomicU64::new(0),
             latency: AtomicU64::new(0),
             reaping: AtomicBool::new(false),
+            audible: AtomicBool::new(false),
+            watcher: OnceLock::new(),
+        }
+    }
+
+    fn set_audible(&self, audible: bool) {
+        if self.audible.swap(audible, Ordering::AcqRel) != audible
+            && let Some(watcher) = self.watcher.get()
+        {
+            watcher();
         }
     }
 
@@ -379,6 +392,14 @@ impl AudioContextHandle for OnlineHandle {
 
     fn state(&self) -> AudioContextState {
         self.shared.state()
+    }
+
+    fn audible(&self) -> bool {
+        self.shared.running() && self.shared.audible.load(Ordering::Acquire)
+    }
+
+    fn watch_sound(&self, changed: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.shared.watcher.set(changed);
     }
 
     fn output_latency(&self) -> f64 {
@@ -649,6 +670,8 @@ struct Slot {
     channels: usize,
     sink: AudioSink,
     muted: bool,
+    /// Frame of its graph after which it was silent.
+    heard: u64,
 }
 
 impl Slot {
@@ -693,8 +716,16 @@ impl Resampler {
         &self.mixed
     }
 
-    /// Add whole quanta of `graph` to the interleaved `mix`.
-    fn pull(&mut self, graph: &mut Graph, device_rate: f64, channels: usize, mix: &mut [f32]) {
+    /// Add whole quanta of `graph` to the interleaved `mix`. Whether there is
+    /// anything to hear in them.
+    fn pull(
+        &mut self,
+        graph: &mut Graph,
+        device_rate: f64,
+        channels: usize,
+        mix: &mut [f32],
+    ) -> bool {
+        let mut loud = false;
         if self.mixed.channels() != channels {
             self.buf.clear();
             self.pos = 0.0;
@@ -706,13 +737,14 @@ impl Resampler {
                 if bus.is_silent() {
                     continue;
                 }
+                loud = loud || is_loud(bus);
                 for (c, block) in bus.blocks().iter().enumerate() {
                     for (y, x) in chunk[c..].iter_mut().step_by(channels).zip(block) {
                         *y += x;
                     }
                 }
             }
-            return;
+            return loud;
         }
         let step = rate / device_rate.max(1.0);
         for frame in mix.chunks_exact_mut(channels) {
@@ -721,6 +753,7 @@ impl Resampler {
                 let start = self.buf.len();
                 self.buf.resize(start + QUANTUM * channels, 0.0);
                 self.quantum(graph, channels);
+                loud = loud || is_loud(&self.mixed);
                 for (c, block) in self.mixed.blocks().iter().enumerate() {
                     let out = self.buf[start + c..].iter_mut().step_by(channels);
                     for (y, x) in out.zip(block) {
@@ -740,7 +773,13 @@ impl Resampler {
             self.buf.drain(..consumed * channels);
             self.pos -= consumed as f64;
         }
+        loud
     }
+}
+
+/// Above the noise of silence (−80 dB).
+fn is_loud(bus: &Bus) -> bool {
+    !bus.is_silent() && bus.blocks().iter().flatten().any(|x| x.abs() > 1e-4)
 }
 
 /// The mixer owns every online context; the audio thread and the unit tests
@@ -815,6 +854,7 @@ impl Mixer {
                     channels: 2,
                     sink: AudioSink::Default,
                     muted: false,
+                    heard: 0,
                 };
                 self.contexts.insert(id, slot);
             }
@@ -882,10 +922,17 @@ impl Mixer {
                 } else {
                     &mut *mix
                 };
-                slot.resampler.pull(&mut slot.graph, rate, channels, to);
-                slot.shared
-                    .frames
-                    .store(slot.graph.frame(), Ordering::Release);
+                let loud = slot.resampler.pull(&mut slot.graph, rate, channels, to);
+                let frame = slot.graph.frame();
+                slot.shared.frames.store(frame, Ordering::Release);
+                if loud {
+                    slot.heard = frame;
+                }
+                // (A second goes by before it counts as silent.)
+                let audible = loud
+                    || (slot.shared.audible.load(Ordering::Relaxed)
+                        && (frame - slot.heard) as f64 <= slot.shared.rate);
+                slot.shared.set_audible(audible);
             })
         });
         &self.mix_buffer
@@ -1380,8 +1427,28 @@ mod tests {
             let mix = mixer.mix_into(&AudioSink::Default, 8, 2, soon());
             mix.iter().any(|&s| s != 0.0)
         };
+        shared.watcher.set(Arc::new(|| ())).ok();
+        assert!(!shared.audible.load(Ordering::Acquire));
         assert!(mute(false) && !mute(true) && mute(false));
         assert_eq!(shared.frames.load(Ordering::Acquire), 3 * 1024);
+        assert!(shared.audible.load(Ordering::Acquire));
+        // The source stops: silent a second later.
+        mixer.apply(EngineMsg::Op {
+            id: 1,
+            op: Op::Command(AudioCommand::Disconnect {
+                src: 1,
+                dst: 0,
+                output: 0,
+                input: 0,
+                param: u8::MAX,
+            }),
+        });
+        for (batches, audible) in [(20, true), (30, false)] {
+            for _ in 0..batches {
+                mixer.mix_into(&AudioSink::Default, 8, 2, soon());
+            }
+            assert_eq!(shared.audible.load(Ordering::Acquire), audible);
+        }
     }
 
     #[test]

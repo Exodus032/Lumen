@@ -641,6 +641,56 @@ mod backend {
         format!("{left}{mid_a} – {mid_b}{right}")
     }
 
+    /// The name script gets for the time zone `tz` and the one ICU knows it by.
+    fn time_zone(tz: &str) -> Option<(String, String)> {
+        if tz.starts_with(['+', '-']) {
+            // An offset: `+05`, `+0530` or `+05:30`.
+            let digits: String = tz[1..].chars().filter(|&c| c != ':').collect();
+            let shaped = matches!((tz.len(), tz.find(':')), (3 | 5, None) | (6, Some(3)));
+            if !shaped || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let (hours, minutes) = digits.split_at(2);
+            let minutes = if minutes.is_empty() { "00" } else { minutes };
+            if hours > "23" || minutes > "59" {
+                return None;
+            }
+            let sign = if hours == "00" && minutes == "00" {
+                "+"
+            } else {
+                &tz[..1]
+            };
+            let name = format!("{sign}{hours}:{minutes}");
+            let used = format!("GMT{name}");
+            return Some((name, used));
+        }
+        // Names newer than the data of Windows, and what they are there.
+        // (Ürümqi and Juárez: a zone with the same clock today.)
+        const NEWER: [(&str, &str, &str); 4] = [
+            (
+                "America/Ciudad_Juarez",
+                "America/Ciudad_Juarez",
+                "America/Denver",
+            ),
+            ("Europe/Kyiv", "Europe/Kiev", "Europe/Kiev"),
+            ("Asia/Urumqi", "Asia/Urumqi", "Asia/Thimphu"),
+            ("Asia/Kashgar", "Asia/Urumqi", "Asia/Thimphu"),
+        ];
+        // (ICU takes any `GMT+3` for one of its own; the standard knows none.)
+        if tz.contains(['+', '-']) && !tz.contains('/') {
+            return None;
+        }
+        if let Some(name) = icu::canonical_time_zone(tz) {
+            return Some(match name.as_str() {
+                "Etc/UTC" | "Etc/GMT" | "UTC" | "GMT" => ("UTC".to_owned(), "UTC".to_owned()),
+                "Etc/Unknown" => return None,
+                _ => (name.clone(), name),
+            });
+        }
+        let (_, name, used) = NEWER.iter().find(|z| z.0.eq_ignore_ascii_case(tz))?;
+        Some(((*name).to_owned(), (*used).to_owned()))
+    }
+
     pub(crate) fn install<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         let n = crate::natives::private_object(ctx)?;
         macro_rules! def {
@@ -816,9 +866,12 @@ mod backend {
          -> Result<Vec<String>> {
             CACHE.with(|c| c.borrow_mut().segment(&ctx, &locale, &granularity, &input))
         });
-        def!("validateTimeZone", |tz: String| -> bool {
-            icu::valid_time_zone(&tz)
-        });
+        def!(
+            "timeZone",
+            |tz: String| -> crate::natives::Nullable<Vec<String>> {
+                crate::natives::Nullable(time_zone(&tz).map(|(name, used)| vec![name, used]))
+            }
+        );
         def!("canonicalize", |ctx: Ctx<'js>,
                               tags: Vec<String>|
          -> Result<Vec<String>> {
@@ -871,7 +924,7 @@ mod backend {
     /// wrappers close exactly what they open.
     #[allow(unsafe_code, clippy::too_many_arguments)]
     mod icu {
-        use std::ffi::c_void;
+        use std::ffi::{CStr, c_void};
         use std::os::raw::c_char;
 
         type UChar = u16;
@@ -1522,6 +1575,69 @@ mod backend {
             }
         }
 
+        /// The locale's pattern for the fields of `skeleton`.
+        fn best_pattern(locale: &CStr, skeleton: &str) -> Result<String, String> {
+            let mut e = U_ZERO_ERROR;
+            let pg = unsafe { udatpg_open(locale.as_ptr(), &mut e) };
+            if pg.is_null() || e > 0 {
+                return Err(format!(
+                    "cannot open date pattern generator: {}",
+                    err_name(e)
+                ));
+            }
+            let sk = utf16(skeleton);
+            let mut pat = Buf::new();
+            let n = unsafe {
+                udatpg_getBestPattern(
+                    pg,
+                    sk.as_ptr(),
+                    sk.len() as i32,
+                    pat.data.as_mut_ptr(),
+                    pat.data.len() as i32,
+                    &mut e,
+                )
+            };
+            unsafe { udatpg_close(pg) };
+            if e > 0 {
+                return Err(format!("cannot generate date pattern: {}", err_name(e)));
+            }
+            Ok(pat.string(n))
+        }
+
+        fn with_pattern(
+            locale: &CStr,
+            tz: Option<&[u16]>,
+            pattern: &str,
+        ) -> Result<*mut c_void, String> {
+            let pt = utf16(pattern);
+            let mut e = U_ZERO_ERROR;
+            let fmt = unsafe {
+                udat_open(
+                    -2,
+                    -2,
+                    locale.as_ptr(),
+                    tz.map_or(std::ptr::null(), |v| v.as_ptr()),
+                    tz.map_or(-1, |v| v.len() as i32),
+                    pt.as_ptr(),
+                    pt.len() as i32,
+                    &mut e,
+                )
+            };
+            if fmt.is_null() || e > 0 {
+                return Err(format!("cannot open date formatter: {}", err_name(e)));
+            }
+            Ok(fmt)
+        }
+
+        fn pattern_of(fmt: *mut c_void) -> String {
+            let mut buf = Buf::new();
+            let mut e = U_ZERO_ERROR;
+            let n = unsafe {
+                udat_toPattern(fmt, 0, buf.data.as_mut_ptr(), buf.data.len() as i32, &mut e)
+            };
+            buf.string(n)
+        }
+
         impl DateFmt {
             pub(crate) fn open(locale: &str, opts: &str) -> Result<DateFmt, String> {
                 let composed = super::locale_with_ext(locale, opts);
@@ -1532,7 +1648,7 @@ mod backend {
                 let ts = super::opt(opts, "ts").and_then(style_code);
                 let hc = super::opt(opts, "hc");
                 let mut e = U_ZERO_ERROR;
-                let fmt;
+                let mut fmt;
                 if ds.is_some() || ts.is_some() {
                     fmt = unsafe {
                         udat_open(
@@ -1616,60 +1732,27 @@ mod backend {
                     if skel.is_empty() {
                         skel.push_str("yMd");
                     }
-                    let pg = unsafe { udatpg_open(cloc.as_ptr(), &mut e) };
-                    if pg.is_null() || e > 0 {
-                        return Err(format!(
-                            "cannot open date pattern generator: {}",
-                            err_name(e)
-                        ));
-                    }
-                    let sk = utf16(&skel);
-                    let mut pat = Buf::new();
-                    let n = unsafe {
-                        udatpg_getBestPattern(
-                            pg,
-                            sk.as_ptr(),
-                            sk.len() as i32,
-                            pat.data.as_mut_ptr(),
-                            pat.data.len() as i32,
-                            &mut e,
-                        )
-                    };
-                    unsafe { udatpg_close(pg) };
-                    if e > 0 {
-                        return Err(format!("cannot generate date pattern: {}", err_name(e)));
-                    }
-                    let pattern = pat.string(n);
-                    let pt = utf16(&pattern);
-                    e = U_ZERO_ERROR;
-                    fmt = unsafe {
-                        udat_open(
-                            -2,
-                            -2,
-                            cloc.as_ptr(),
-                            tzu.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-                            tzu.as_ref().map_or(-1, |v| v.len() as i32),
-                            pt.as_ptr(),
-                            pt.len() as i32,
-                            &mut e,
-                        )
-                    };
+                    fmt = with_pattern(&cloc, tzu.as_deref(), &best_pattern(&cloc, &skel)?)?;
                 }
                 if fmt.is_null() || e > 0 {
                     return Err(format!("cannot open date formatter: {}", err_name(e)));
                 }
-                let pattern = unsafe {
-                    let mut buf = Buf::new();
-                    let mut e = U_ZERO_ERROR;
-                    let n = udat_toPattern(
-                        fmt,
-                        0,
-                        buf.data.as_mut_ptr(),
-                        buf.data.len() as i32,
-                        &mut e,
-                    );
-                    buf.string(n)
-                };
+                let mut pattern = pattern_of(fmt);
+                // A time style in another hour cycle than the locale's own.
+                if ts.is_some()
+                    && let Some(asked) = hc
+                    && hour_cycle_of(&pattern).is_some_and(|own| own != asked)
+                    && let Some(time) = time_part(&pattern)
+                {
+                    let mut skel = String::from(hour_char(hc, false).0);
+                    skel.extend(pattern[time.clone()].chars().filter(|c| "msz".contains(*c)));
+                    let best = best_pattern(&cloc, &skel);
+                    if let Ok(new) = best {
+                        pattern.replace_range(time, &new);
+                        unsafe { udat_close(fmt) };
+                        fmt = with_pattern(&cloc, tzu.as_deref(), &pattern)?;
+                    }
+                }
                 let hour_cycle = hour_cycle_of(&pattern);
                 let cal = unsafe { udat_getCalendar(fmt) };
                 let calendar = unsafe {
@@ -1780,6 +1863,18 @@ mod backend {
                 }
                 v
             }
+        }
+
+        /// Where the time stands in a date pattern (day period included).
+        fn time_part(pattern: &str) -> Option<std::ops::Range<usize>> {
+            let mut quote = false;
+            let mut fields = pattern.char_indices().filter(|&(_, c)| {
+                quote ^= c == '\'';
+                !quote && "hHkKaBbmsSz".contains(c)
+            });
+            let start = fields.next()?.0;
+            // (Every one of these letters is one byte long.)
+            Some(start..fields.last()?.0 + 1)
         }
 
         fn hour_cycle_of(pattern: &str) -> Option<&'static str> {
@@ -2997,7 +3092,8 @@ mod backend {
         }
 
         // --- locales ---------------------------------------------------------
-        pub(crate) fn valid_time_zone(tz: &str) -> bool {
+        /// The canonical name of a time zone, whose name ignores case.
+        pub(crate) fn canonical_time_zone(tz: &str) -> Option<String> {
             let zone = utf16(tz);
             let mut out = vec![0u16; 128];
             let mut e = U_ZERO_ERROR;
@@ -3011,7 +3107,14 @@ mod backend {
                     &mut e,
                 )
             };
-            n > 0 && e <= 0
+            if n > 0 && e <= 0 {
+                return Some(String::from_utf16_lossy(&out[..n as usize]));
+            }
+            let known = supported_values("timeZone", "en").ok()?;
+            let name = known
+                .into_iter()
+                .find(|k| k.eq_ignore_ascii_case(tz) && k != tz)?;
+            canonical_time_zone(&name)
         }
 
         pub(crate) fn default_time_zone() -> String {
@@ -3040,7 +3143,8 @@ mod backend {
                     &mut e,
                 )
             };
-            if e > 0 || n <= 0 || parsed_len != tag.len() as i32 {
+            // (`und`, no language in particular, is an empty name in ICU.)
+            if e > 0 || n < 0 || tag.is_empty() || parsed_len != tag.len() as i32 {
                 return Err("invalid language tag".to_owned());
             }
             Ok(String::from_utf8_lossy(&out[..n as usize]).into_owned())

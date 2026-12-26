@@ -7,13 +7,14 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use lumen_common::spelling::Spelling;
 use windows::Win32::Globalization::{
-    GetUserDefaultLocaleName, GetUserPreferredUILanguages, IEnumSpellingError, ISpellChecker,
-    ISpellCheckerFactory, MUI_LANGUAGE_NAME, SpellCheckerFactory,
+    GetLocaleInfoEx, GetUserDefaultLocaleName, GetUserPreferredUILanguages, IEnumSpellingError,
+    ISpellChecker, ISpellCheckerFactory, LOCALE_SENGLISHDISPLAYNAME, MUI_LANGUAGE_NAME,
+    SpellCheckerFactory,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -35,6 +36,8 @@ enum Ask {
 pub struct Speller {
     /// To its thread, once there was something to ask.
     asks: Mutex<Option<Sender<Ask>>>,
+    /// Empty: those the user has set up in Windows.
+    languages: Vec<String>,
     learned: Mutex<Learned>,
 }
 
@@ -97,13 +100,75 @@ fn languages() -> Vec<String> {
     out
 }
 
-fn checkers() -> windows::core::Result<Vec<ISpellChecker>> {
+fn factory() -> windows::core::Result<ISpellCheckerFactory> {
     // SAFETY: a documented in-process COM class; COM is initialized on this
     // thread.
-    let factory: ISpellCheckerFactory =
-        unsafe { CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER)? };
+    unsafe { CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER) }
+}
+
+/// `work` on a thread of its own with COM.
+fn with_com<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let thread = std::thread::Builder::new()
+        .name("lumen-spelling".to_owned())
+        .stack_size(1 << 20)
+        .spawn(move || {
+            // SAFETY: paired with the call below, on this thread, after
+            // everything COM on it is dropped.
+            let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let result = work();
+            if com.is_ok() {
+                // SAFETY: see above.
+                unsafe { CoUninitialize() };
+            }
+            result
+        });
+    thread.ok()?.join().ok()
+}
+
+/// The languages Windows has a checker for: their tag and their name, by name.
+pub fn available() -> &'static [(String, String)] {
+    static ALL: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let tags = with_com(|| {
+            let factory = factory().ok()?;
+            // SAFETY: a call on a live object.
+            let all = unsafe { factory.SupportedLanguages() }.ok()?;
+            Some(strings(&all, 500))
+        });
+        let named = tags.flatten().unwrap_or_default().into_iter();
+        let mut out: Vec<(String, String)> = named.map(|t| (t.clone(), name_of(&t))).collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1));
+        out
+    })
+}
+
+/// What `tag` is called in the language of Windows' surface.
+fn name_of(tag: &str) -> String {
+    let mut name = [0u16; 128];
+    // SAFETY: the string is live and null-terminated, the buffer has the length
+    // passed.
+    let len = unsafe {
+        GetLocaleInfoEx(
+            &HSTRING::from(tag),
+            LOCALE_SENGLISHDISPLAYNAME,
+            Some(&mut name),
+        )
+    };
+    match usize::try_from(len) {
+        Ok(len) if len > 1 => String::from_utf16_lossy(&name[..len - 1]),
+        _ => tag.to_owned(),
+    }
+}
+
+fn checkers(chosen: Vec<String>) -> windows::core::Result<Vec<ISpellChecker>> {
+    let factory = factory()?;
     let mut out = Vec::new();
-    for language in languages() {
+    let languages = if chosen.is_empty() {
+        languages()
+    } else {
+        chosen
+    };
+    for language in languages {
         let tag = HSTRING::from(&language);
         // SAFETY: calls on a live object with a live string.
         unsafe {
@@ -172,12 +237,12 @@ fn check(checkers: &[ISpellChecker], text: &str) -> Vec<Range<usize>> {
     out
 }
 
-fn serve(asks: &Receiver<Ask>) {
+fn serve(asks: &Receiver<Ask>, mut languages: Vec<String>) {
     let mut known: Option<Vec<ISpellChecker>> = None;
     for ask in asks {
         // (The dictionaries are loaded for the first word.)
         let checkers = known.get_or_insert_with(|| {
-            checkers().unwrap_or_else(|e| {
+            checkers(std::mem::take(&mut languages)).unwrap_or_else(|e| {
                 eprintln!("lumen: spelling: {e}");
                 Vec::new()
             })
@@ -206,7 +271,7 @@ fn serve(asks: &Receiver<Ask>) {
     }
 }
 
-fn start() -> Option<Sender<Ask>> {
+fn start(languages: Vec<String>) -> Option<Sender<Ask>> {
     let (asks, asked) = channel();
     let spawned = std::thread::Builder::new()
         .name("lumen-spelling".to_owned())
@@ -215,7 +280,7 @@ fn start() -> Option<Sender<Ask>> {
             // SAFETY: paired with the call below, on this thread, after
             // everything COM on it is dropped.
             let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            serve(&asked);
+            serve(&asked, languages);
             if com.is_ok() {
                 // SAFETY: see above.
                 unsafe { CoUninitialize() };
@@ -226,11 +291,13 @@ fn start() -> Option<Sender<Ask>> {
 
 impl Speller {
     /// `file`: where learned words are written down, one per line.
-    pub fn new(file: Option<PathBuf>) -> Speller {
+    /// `languages`: those to check in; none: what is set up in Windows.
+    pub fn new(file: Option<PathBuf>, languages: Vec<String>) -> Speller {
         let text = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok());
         let words = text.unwrap_or_default();
         Speller {
             asks: Mutex::default(),
+            languages,
             learned: Mutex::new(Learned {
                 words: words.lines().map(str::to_owned).collect(),
                 file,
@@ -242,7 +309,7 @@ impl Speller {
         let (reply, answer) = channel();
         let mut asks = self.asks.lock().unwrap_or_else(PoisonError::into_inner);
         if asks.is_none() {
-            *asks = start();
+            *asks = start(self.languages.clone());
         }
         asks.as_ref()?.send(ask(reply)).ok()?;
         drop(asks);
@@ -288,10 +355,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn languages_have_names() {
+        for (tag, name) in available() {
+            assert!(!tag.is_empty() && !name.is_empty());
+        }
+    }
+
+    #[test]
     fn unknown_words_are_found_until_learned() {
         let dir = std::env::temp_dir().join(format!("lumen-spelling-{}", std::process::id()));
         let file = dir.join("dictionary.txt");
-        let speller = Speller::new(Some(file.clone()));
+        let speller = Speller::new(Some(file.clone()), Vec::new());
         // (The first question loads the dictionaries; a computer may have
         // none.)
         let text = "\u{1f600} xqzvbnkw";
@@ -309,7 +383,7 @@ mod tests {
         assert_eq!(&text[wrong[0].clone()], "xqzvbnkw");
         speller.learn("xqzvbnkw");
         assert!(speller.check(text).is_empty());
-        assert!(Speller::new(Some(file)).check(text).is_empty());
+        assert!(Speller::new(Some(file), Vec::new()).check(text).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -362,22 +362,17 @@ impl JsContext {
             let p = &parent.shared;
             shared.deadline = p.deadline.clone();
             shared.interrupted = p.interrupted.clone();
+            shared.over = p.over.clone();
             shared.realms = p.realms.clone();
             shared.doc_id = shared.realms.register(&shared.host);
-        }
-        let last = shared.realms.take_window(shared.context);
-        let keeps = last.as_ref().is_some_and(|w| w.initial && !w.foreign);
-        let window = last.map(|w| w.object).or(stand_in);
-        *shared.waker.borrow_mut() = shared.host.borrow().waker();
-        let shared = Rc::new(shared);
-        if !has_shared_runtime {
+        } else {
             let deadline = shared.deadline.clone();
             let interrupted = shared.interrupted.clone();
             let limit = shared.limits.entry_timeout;
             // (The deadline looked at last, and when to ask next whether the
             // page is to go.)
             let asked = Cell::new((None, Instant::now()));
-            runtime.set_interrupt_handler(Some(Box::new(move || {
+            shared.over = Rc::new(move || {
                 let Some(due) = deadline.get() else {
                     return false;
                 };
@@ -402,8 +397,15 @@ impl JsContext {
                     interrupted.set(true);
                 }
                 over
-            })));
+            });
+            let over = shared.over.clone();
+            runtime.set_interrupt_handler(Some(Box::new(move || over())));
         }
+        let last = shared.realms.take_window(shared.context);
+        let keeps = last.as_ref().is_some_and(|w| w.initial && !w.foreign);
+        let window = last.map(|w| w.object).or(stand_in);
+        *shared.waker.borrow_mut() = shared.host.borrow().waker();
+        let shared = Rc::new(shared);
         if !has_shared_runtime {
             let realms = shared.realms.clone();
             runtime.set_host_promise_rejection_tracker(Some(Box::new(
@@ -2248,12 +2250,12 @@ impl ScriptContext for JsContext {
         {
             return;
         }
-        let realms = self.shared.realms.clone();
-        self.run(|ctx, _| realms.code.sweep(ctx, |doc| realms.lives(doc)));
         // The window of a closed browsing context of another origin comes from
         // the realm of its first, empty document.
         let host = &self.shared.host;
+        let realms = self.shared.realms.clone();
         realms.forget_windows(|id, w| w.foreign && host.borrow().context_closed(id));
+        self.run(|ctx, _| realms.code.sweep(ctx, |doc| realms.lives(doc)));
         self.runtime.run_gc();
         // Finalization callbacks queued by the collection recycle detached
         // subtrees; run them now and collect what they let go.

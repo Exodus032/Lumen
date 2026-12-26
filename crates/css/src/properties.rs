@@ -892,7 +892,7 @@ pub(crate) enum Value {
     /// `background-image`: the first URL layer, the gradient layers and the
     /// further URL layers.
     Image(
-        Option<Arc<Url>>,
+        Option<layers::ImageUrl>,
         Option<Arc<[layers::GradientLayerSpec]>>,
         Option<Arc<layers::ImageExtras>>,
     ),

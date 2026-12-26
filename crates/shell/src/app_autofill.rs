@@ -11,6 +11,8 @@
 //! load ends means the sign-in failed (no offer). Sign-ins done by script
 //! without a navigation are judged by the engine and offered at once.
 
+use crate::a11y::{Part, Parts};
+use lumen_common::a11y::{Role, States};
 use std::time::Instant;
 
 use lumen_common::autofill::{
@@ -889,6 +891,47 @@ impl App {
     pub(super) fn automation_password(&mut self, answer: BubbleAnswer) {
         if !self.answer_bubble(answer) {
             eprintln!("lumen-automation: no password bubble");
+        }
+    }
+
+    /// The list and the bubbles for assistive technology.
+    pub(super) fn autofill_parts(&mut self, p: &mut Parts) {
+        self.address_parts(p);
+        if let (Some(l), Some(bubble)) = (self.bubble_layout(), self.shown_bubble()) {
+            let at = p.add(0, (Part::Bubble, 0), Role::Dialog, bubble.title(), l.rect);
+            let user = &self.autofill.username;
+            let focused = self.autofill.username_focused;
+            let which = (Part::Bubble, 1);
+            p.field(at, which, "Username", user, focused, l.user_value);
+            let reveal = match self.autofill.reveal {
+                true => "Hide password",
+                false => "Show password",
+            };
+            p.button(at, (Part::Bubble, 2), reveal, l.reveal);
+            let (primary, secondary) = bubble.buttons();
+            p.button(at, (Part::Bubble, 3), primary, l.primary);
+            p.button(at, (Part::Bubble, 4), secondary, l.secondary);
+            p.button(at, (Part::Bubble, 5), "Close", l.close);
+        }
+        if let Some(g) = self.suggestions_geometry()
+            && let Some(list) = &self.autofill.list
+        {
+            let at = p.add(0, (Part::List, 0x100), Role::ListBox, "Suggestions", g.rect);
+            for &(i, rect) in &g.rows {
+                let row = &list.rows[i];
+                let name = match row.label.is_empty() {
+                    true => row.value.clone(),
+                    false => format!("{}, {}", row.value, row.label),
+                };
+                let at = p.add(at, (Part::List, 0x101 + i), Role::Option, name, rect);
+                let chosen = list.highlighted() == Some(i);
+                let states = &mut p.node(at).states;
+                states.set(States::CLICKABLE, true);
+                states.set(States::SELECTED, chosen);
+                if chosen {
+                    p.focus(at);
+                }
+            }
         }
     }
 }

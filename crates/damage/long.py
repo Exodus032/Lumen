@@ -1,12 +1,15 @@
 """Long runs of the damaged-input checks, one check at a time on one thread.
 
     python crates/damage/long.py OUT [--from N] [--count N] [--seconds N]
-                                     [--only PART] [--crates NAME...] [--cargo COMMAND]
+                                     [--only TEXT] [--part K/N] [--crates NAME...]
+                                     [--cargo COMMAND]
 
 Reads the inputs FROM up to FROM+COUNT with every reader, at most SECONDS per
 reader. OUT gets `progress.json` (start again with the same OUT to go on where
 it stopped), `findings.txt` and a folder per crate with the inputs behind them; `table.txt`
-is the result. CARGO_TARGET_DIR says where to build, as usual."""
+is the result. CARGO_TARGET_DIR says where to build, as usual.
+Several at a time: each with an OUT of its own and `--part 1/3`, `2/3`, `3/3`,
+which divide the readers."""
 import argparse
 import json
 import os
@@ -26,6 +29,7 @@ p.add_argument("--from", dest="first", type=int, default=0)
 p.add_argument("--count", type=int, default=100_000)
 p.add_argument("--seconds", type=int, default=600)
 p.add_argument("--only", default="")
+p.add_argument("--part", default="1/1")
 p.add_argument("--crates", nargs="+", default=CRATES)
 p.add_argument("--cargo", default="cargo")
 args = p.parse_args()
@@ -123,9 +127,11 @@ def run(key, program, crate, check):
     print(f"{key}: {s}", flush=True)
 
 
-for program, crate in build():
-    for check in checks(program, crate):
-        run(f"{os.path.basename(crate)} {check.rsplit('::', 1)[1]}", program, crate, check)
+part, parts = map(int, args.part.split("/"))
+readers = sorted((os.path.basename(crate), check, program, crate)
+                 for program, crate in build() for check in checks(program, crate))
+for name, check, program, crate in readers[part - 1::parts]:
+    run(f"{name} {check.rsplit('::', 1)[1]}", program, crate, check)
 
 with open(os.path.join(out, "table.txt"), "w", encoding="utf-8") as f:
     f.write("reader | inputs | seconds | slowest ms | most KiB | findings | program ended\n")
