@@ -187,6 +187,7 @@ impl Shared {
         state.version += 1;
         state.woken = true;
         let controls = ControlsState {
+            idle: false,
             paused: !state.playing,
             muted: state.muted,
             position: state.time(),

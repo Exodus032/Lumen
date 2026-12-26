@@ -192,6 +192,16 @@ pub(crate) struct Fallback {
 impl TextRun {
     /// Index of the first glyph whose cluster starts at or after `byte`.
     pub fn glyph_at(&self, byte: usize) -> usize {
+        // (Mostly one glyph per byte.)
+        let before = byte.checked_sub(1).and_then(|i| self.glyphs.get(i));
+        if before.is_none_or(|g| (g.cluster as usize) < byte)
+            && match self.glyphs.get(byte) {
+                Some(g) => g.cluster as usize >= byte,
+                None => self.glyphs.len() == byte,
+            }
+        {
+            return byte;
+        }
         self.glyphs.partition_point(|g| (g.cluster as usize) < byte)
     }
 

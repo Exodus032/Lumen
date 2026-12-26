@@ -688,6 +688,9 @@ pub enum EngineCommand {
     Revisit(Box<FramePoint>),
     /// The window's place changed.
     SetWindowPlace(WindowPlace),
+    /// Between engines: the document of a window that script here may have
+    /// known is gone.
+    WindowLeft,
     /// Load `url`, replacing the current document. Same-document
     /// navigations (see [`LoadKind`]) must not refetch: commit + `ScrollTo`.
     /// `post`: send a POST with this body (form submission, or a

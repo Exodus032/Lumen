@@ -451,6 +451,35 @@ browser's private symbols, so it is no platform object as an argument either.
 Pinned by `crates/script/tests/interfaces.rs` (`calls_are_checked_like_web_idl`,
 `members_come_in_chromes_order`).
 
+## Compiled code belongs to no realm
+
+`JSFunctionBytecode` had a pointer to the realm that compiled it, so every
+frame needed its own copy of a library's functions. The realm is now with each
+closure, in front of its variable references (`js_new_func_env()`,
+`js_func_realm()`); bytecode never changes after it was made. The size is the
+same: 8 bytes less for a function, 8 more for a closure. New calls:
+
+- `JS_IsShareableCode()`: false for code with a tagged template, whose object
+  belongs to a realm.
+- `JS_EvalFunctionThis()`: `JS_EvalFunction()` with a `this`.
+- `JS_GetModuleCode()`, `JS_FreeModuleCode()`, `JS_NewModuleOfCode()`: a module
+  of its own, with its own bindings, from another realm's compiled module.
+
+`crates/script/src/code.rs` uses them. Pinned by
+`crates/shell/tests/shared_code.rs`.
+
+## When to collect
+
+`JS_RunGC()` lowers the threshold of the next automatic collection to 1.5
+times what is left: after a large load it stayed where the largest heap had
+put it. `JS_GetHeapGrowth()` returns what came since the last collection.
+
+`JS_NewArrayBuffer()` takes bytes that the embedder allocated: the body of a
+response, a piece of a video. Upstream counts only the small header, so a page
+that streams video held hundreds of megabytes before it was collected. They
+now count (`JSRuntime.outside`) for as long as the buffer has them; the memory
+limit does not include them. Pinned by `crates/script/tests/engine_memory.rs`.
+
 ## Prefetching in the cycle collector
 
 Marking follows references to objects all over the heap, so nearly every one
@@ -463,9 +492,15 @@ same; a collection of a large heap takes about 9% less time.
 
 ## Hardening
 
-With GCC on Windows the engine is built with `-fstack-protector-strong` (the
-guard and what happens when it was changed are in `quickjs/stack-guard.c`, so
-no libssp DLL is needed), `_FORTIFY_SOURCE=3`, local variables that start as
+With GCC on Windows the engine is built with `-fstack-protector` (functions
+with byte buffers or `alloca`; the guard and what happens when it was changed
+are in `quickjs/stack-guard.c`, so no libssp DLL is needed),
+`_FORTIFY_SOURCE=2`, local variables that start as
 zero, and without the optimizations that assume there is no signed overflow,
 no access through another type and no null pointer where one was used. The
 stress builds (above) still find what these only make harmless.
+
+Measured in processor cycles over eleven script pieces, in pairs: all of it
+together costs 0.5 %. `-fstack-protector-strong` would cost 4 % more,
+`_FORTIFY_SOURCE=3` 2 %, a guard and zeroing in `JS_CallInternal()` up to 10 %
+of a call-heavy script; that function is exempt.

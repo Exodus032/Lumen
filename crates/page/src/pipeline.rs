@@ -1096,6 +1096,10 @@ impl Engine {
         {
             script.borrow_mut().collect_load_garbage();
         }
+        if !self.initial {
+            let settled = Instant::now() + crate::engine::AFTER_ARRIVAL;
+            self.arrives_by = self.arrives_by.min(settled);
+        }
         if self.loading.take().is_some() && !self.initial {
             self.emit(EngineEvent::LoadFinished);
             self.gc_at = Some(Instant::now() + crate::engine::POST_LOAD_GC_DELAY);

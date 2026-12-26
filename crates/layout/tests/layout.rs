@@ -2756,6 +2756,8 @@ fn audio_with_controls_is_300x54_and_without_is_hidden() {
             .close()
             .open("audio", &[("id", "b")])
             .close()
+            .open("audio", &[("id", "c"), ("controls", "")])
+            .close()
     });
     // The UA stylesheet hides `audio:not([controls])`.
     let styles = styles(&doc, |_, el, s| {
@@ -2779,6 +2781,11 @@ fn audio_with_controls_is_300x54_and_without_is_hidden() {
     };
     assert_eq!(f.rect.size(), Size::new(300.0, 54.0));
     assert_eq!(v.controls, lumen_common::media::ControlsBar::Audio);
+    // One without a source has its bar, too.
+    let FragmentKind::Video(v) = &frag(&tree, &doc, "c").kind else {
+        panic!("no bar without a source");
+    };
+    assert!(v.surface.controls().idle);
     assert!(tree.first_fragment_for(el(&doc, "b")).is_none());
 }
 

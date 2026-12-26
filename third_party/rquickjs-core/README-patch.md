@@ -18,3 +18,6 @@ Changes are marked `Lumen patch`.
   `rquickjs-sys/README-patch.md`) running `dead_realms.rs`.
 - `src/value/module.rs`: `Module::declare_without_source`, which passes the
   engine's `JS_EVAL_FLAG_STRIP_SOURCE`.
+- `src/value/module.rs`: `Module::from_value` and `Module::as_raw`, for modules
+  that share compiled code ("Compiled code belongs to no realm" in
+  `rquickjs-sys/README-patch.md`).
