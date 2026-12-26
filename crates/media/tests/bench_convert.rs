@@ -96,6 +96,6 @@ fn bench_1080p() {
             })
             .collect();
         times.sort_by(f64::total_cmp);
-        eprintln!("{name}: median {:.2} ms, p90 {:.2}", times[20], times[36]);
+        eprintln!("{name}: least {:.2} ms, median {:.2}", times[0], times[20]);
     }
 }

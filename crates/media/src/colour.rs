@@ -209,7 +209,19 @@ pub struct ToScreen {
 struct Hlg {
     light: Box<[f32]>,
     glow: Box<[f32]>,
-    tone: Tone,
+    /// The tone curve's factor, by the square root of the light.
+    tone: Box<[f32]>,
+}
+
+/// Pixels that are worked on at a time, step by step: each a loop the
+/// compiler turns into vector code.
+const BLOCK: usize = 16;
+
+/// `value` (0 to `last`) as the nearest index into a table of a power of two.
+fn index(value: f32, last: usize) -> usize {
+    // Adding it leaves the rounded value in the lowest bits.
+    const WHOLE: f32 = 12_582_912.0;
+    (value + WHOLE).to_bits() as usize & last
 }
 
 impl ToScreen {
@@ -251,7 +263,15 @@ impl ToScreen {
                     luminance.powf(0.2) * f32::from(PEAK) / WHITE
                 })
                 .collect(),
-            tone: Tone::new(PEAK),
+            tone: {
+                let tone = Tone::new(PEAK);
+                (0..STEPS)
+                    .map(|i| {
+                        let part = i as f32 / (STEPS - 1) as f32;
+                        tone.gain(part * part * f32::from(PEAK) / WHITE)
+                    })
+                    .collect()
+            },
         });
         ToScreen {
             look,
@@ -265,31 +285,45 @@ impl ToScreen {
     /// Opaque sRGB pixels of the coded values (below [`LEVELS`]) `r`, `g` and
     /// `b`.
     pub fn row(&self, r: &[u16], g: &[u16], b: &[u16], out: &mut [u8]) {
-        // The bars of a film, plain surfaces.
-        let mut last = [u16::MAX; 3];
-        let mut colour = [0; 4];
+        let blocks = r.chunks(BLOCK).zip(g.chunks(BLOCK)).zip(b.chunks(BLOCK));
+        for (out, ((r, g), b)) in out.chunks_mut(4 * BLOCK).zip(blocks) {
+            self.block(r, g, b, out);
+        }
+    }
+
+    fn block(&self, r: &[u16], g: &[u16], b: &[u16], out: &mut [u8]) {
         let [red, green, blue] = &*self.parts;
+        let mut lights = [[0.0f32; 4]; BLOCK];
+        let mut most = [0; BLOCK];
         let values = r.iter().zip(g).zip(b);
-        for (out, ((&r, &g), &b)) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
-            if last != [r, g, b] {
-                last = [r, g, b];
-                let at = last.map(|v| usize::from(v) & (LEVELS - 1));
-                let (r, g, b) = (&red[at[0]], &green[at[1]], &blue[at[2]]);
-                let mut light: [f32; 4] = std::array::from_fn(|i| r[i] + g[i] + b[i]);
-                let most = at[0].max(at[1]).max(at[2]);
-                let gain = match &self.hlg {
-                    Some(hlg) => {
-                        let step = light[3].clamp(0.0, 1.0).sqrt() * (GLOW_STEPS - 1) as f32;
-                        let glow = hlg.glow[step as usize & (GLOW_STEPS - 1)];
-                        glow * hlg.tone.gain(hlg.light[most] * glow)
-                    }
-                    None => self.gain.get(most).copied().unwrap_or(1.0),
-                };
-                light = light.map(|x| (x * gain).clamp(0.0, 1.0).sqrt() * (STEPS - 1) as f32 + 0.5);
-                let code = |x: f32| self.coded[x as usize & (STEPS - 1)];
-                colour = [code(light[0]), code(light[1]), code(light[2]), 255];
+        for ((light, most), ((&r, &g), &b)) in lights.iter_mut().zip(&mut most).zip(values) {
+            let [r, g, b] = [r, g, b].map(|v| usize::from(v) & (LEVELS - 1));
+            *most = r.max(g).max(b);
+            let (r, g, b) = (&red[r], &green[g], &blue[b]);
+            *light = std::array::from_fn(|i| r[i] + g[i] + b[i]);
+        }
+        let mut gains = [1.0f32; BLOCK];
+        if let Some(hlg) = &self.hlg {
+            // (Light of 1.0 on the display's scale.)
+            let bright = f32::from(PEAK) / WHITE;
+            for ((gain, light), &most) in gains.iter_mut().zip(&lights).zip(&most) {
+                let step = light[3].clamp(0.0, 1.0).sqrt() * (GLOW_STEPS - 1) as f32;
+                let glow = hlg.glow[index(step, GLOW_STEPS - 1)];
+                let part = (hlg.light[most] * glow / bright).clamp(0.0, 1.0).sqrt();
+                *gain = glow * hlg.tone[index(part * (STEPS - 1) as f32, STEPS - 1)];
             }
-            *out = colour;
+        } else if let Ok(table) = <&[f32; LEVELS]>::try_from(&*self.gain) {
+            for (gain, &most) in gains.iter_mut().zip(&most) {
+                *gain = table[most & (LEVELS - 1)];
+            }
+        }
+        let mut steps = [[0.0f32; 4]; BLOCK];
+        for ((step, light), gain) in steps.iter_mut().zip(&lights).zip(&gains) {
+            *step = light.map(|x| (x * gain).clamp(0.0, 1.0).sqrt() * (STEPS - 1) as f32);
+        }
+        for (out, step) in out.as_chunks_mut::<4>().0.iter_mut().zip(&steps) {
+            let code = |x: f32| self.coded[index(x, STEPS - 1)];
+            *out = [code(step[0]), code(step[1]), code(step[2]), 255];
         }
     }
 }

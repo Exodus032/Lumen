@@ -219,12 +219,12 @@ fn images_and_tracks_give_frames() {
         "const g = new MediaStreamTrackGenerator({ kind: 'video' }), p = new MediaStreamTrackProcessor({ track: g });
          const r = p.readable.getReader(), w = g.writable.getWriter(), next = r.read(), f = picture(2);
          await tick(20); await w.write(f);
-         const { value, done } = await next, c = new OffscreenCanvas(160, 96), x = c.getContext('2d');
+         const { value, done } = await next, at = value.timestamp === f.timestamp, c = new OffscreenCanvas(160, 96), x = c.getContext('2d');
          x.drawImage(value, 0, 0); const px = x.getImageData(30, 30, 1, 1).data; value.close();
          await w.close(); const end = await r.read();
-         return [g.kind, f.format, done, value.codedWidth, px[0] > 240 && px[1] > 240, end.done].join();",
+         return [g.kind, f.format, done, at, value.codedWidth, px[0] > 240 && px[1] > 240, end.done].join();",
     );
-    assert_eq!(seen, "video,,false,0,true,true");
+    assert_eq!(seen, "video,,false,true,0,true,true");
 }
 
 /// A codec nobody holds any more still reports that its configuration does
