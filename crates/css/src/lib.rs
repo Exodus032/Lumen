@@ -108,7 +108,7 @@ use lumen_common::style::{
 };
 use lumen_common::{Error, Result, Url};
 
-use crate::selectors::{MatchCtx, Selector, parse_selector_list};
+use crate::selectors::{MatchCtx, Selector, parse_script_selector_list};
 use crate::sheet::{Sheet, parse_sheet};
 
 /// The UA stylesheet source (HTML rendering section subset).
@@ -143,7 +143,7 @@ impl SelectorCache {
             return Ok(list.clone());
         }
         let list: Arc<[Selector]> = Parser::new(text)
-            .parse_entirely(parse_selector_list)
+            .parse_entirely(parse_script_selector_list)
             .map_err(|_| Error::Syntax(format!("'{text}' is not a valid selector")))?
             .into();
         let size = entry_bytes(text);

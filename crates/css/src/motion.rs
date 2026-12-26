@@ -858,15 +858,20 @@ impl Trans {
     /// The eased progress `0..=1` (held at 0 during a positive delay);
     /// `None` once it finished.
     pub(crate) fn progress(&self, now: Instant) -> Option<f32> {
-        let t = self.elapsed(now) - self.delay;
+        // (Not shown yet: its clock stands at its start, which a negative
+        // delay puts inside the transition.)
+        let elapsed = if self.unseen > 0 && self.paused.is_none() {
+            let over = self.elapsed(now) - self.delay >= self.duration;
+            if over { f32::INFINITY } else { 0.0 }
+        } else {
+            self.elapsed(now)
+        };
+        let t = elapsed - self.delay;
         if t < 0.0 {
             return Some(0.0);
         }
         if self.duration <= 0.0 || self.duration.is_nan() || t >= self.duration {
             return None;
-        }
-        if self.unseen > 0 {
-            return Some(0.0);
         }
         Some(self.timing.eval(t / self.duration))
     }

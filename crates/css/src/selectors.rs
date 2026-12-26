@@ -247,6 +247,8 @@ struct Ctx<'p> {
     nested: bool,
     /// Inside `:has()`: no nested `:has()`.
     in_has: bool,
+    /// Of a script call: no namespace prefix is declared.
+    script: bool,
     /// The roots of the enclosing `@scope` rule: `:scope` becomes
     /// `:is(<roots>)` (specificity of one pseudo-class).
     scope: Option<&'p [Selector]>,
@@ -258,6 +260,7 @@ impl Ctx<'_> {
         amp: None,
         nested: false,
         in_has: false,
+        script: false,
         scope: None,
     };
 
@@ -272,6 +275,15 @@ impl Ctx<'_> {
 /// Parse a strict selector list (any invalid selector invalidates the list).
 pub(crate) fn parse_selector_list(input: &mut Parser<'_>) -> PResult<Vec<Selector>> {
     input.parse_comma_separated(|i| parse_complex(i, Ctx::TOP))
+}
+
+/// The selectors of a script call (`querySelector`).
+pub(crate) fn parse_script_selector_list(input: &mut Parser<'_>) -> PResult<Vec<Selector>> {
+    let ctx = Ctx {
+        script: true,
+        ..Ctx::TOP
+    };
+    input.parse_comma_separated(|i| parse_complex(i, ctx))
 }
 
 /// A strict selector list where `:scope` names the `@scope` roots `scope`
@@ -303,6 +315,7 @@ pub(crate) fn parse_nested_selector_list(
             amp: Some(&amp),
             nested: false,
             in_has: false,
+            script: false,
             scope,
         };
         let lead = parse_leading_combinator(i);
@@ -469,11 +482,12 @@ fn parse_compound(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Compound> {
     input.skip_whitespace();
 
     // Optional type selector or universal, with optional namespace prefix
-    // (`ns|name`, `*|name`, `|name`; namespaces are not checked).
+    // (`ns|name`, `*|name`, `|name`; namespaces are not checked, but a
+    // script call has none).
     let state = input.state();
     let type_name: Option<Option<String>> = match input.next_including_whitespace().cloned() {
-        Ok(Token::Ident(name)) => Some(after_ns_prefix(input, Some(name.to_string()))?),
-        Ok(Token::Delim('*')) => Some(after_ns_prefix(input, None)?),
+        Ok(Token::Ident(name)) => Some(after_ns_prefix(input, Some(name.to_string()), ctx)?),
+        Ok(Token::Delim('*')) => Some(after_ns_prefix(input, None, ctx)?),
         Ok(Token::Delim('|')) => Some(ns_local_name(input)?),
         _ => {
             input.reset(&state);
@@ -523,7 +537,7 @@ fn parse_compound(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Compound> {
             }
             Token::SquareBracketBlock => {
                 spec.b += 1;
-                let attr = input.parse_nested_block(parse_attr)?;
+                let attr = input.parse_nested_block(|i| parse_attr(i, ctx))?;
                 simples.push(Simple::Attr(Box::new(attr)));
             }
             Token::Colon => match parse_pseudo(input, ctx)? {
@@ -611,9 +625,16 @@ fn parse_compound(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Compound> {
 
 /// After `first` (an ident or `*` = `None`): if a `|` follows, `first` was a
 /// namespace prefix and the local name comes next.
-fn after_ns_prefix(input: &mut Parser<'_>, first: Option<String>) -> PResult<Option<String>> {
+fn after_ns_prefix(
+    input: &mut Parser<'_>,
+    first: Option<String>,
+    ctx: Ctx<'_>,
+) -> PResult<Option<String>> {
     let state = input.state();
     if let Ok(Token::Delim('|')) = input.next_including_whitespace() {
+        if ctx.script && first.is_some() {
+            return fail();
+        }
         return ns_local_name(input);
     }
     input.reset(&state);
@@ -629,10 +650,10 @@ fn ns_local_name(input: &mut Parser<'_>) -> PResult<Option<String>> {
     }
 }
 
-fn parse_attr(input: &mut Parser<'_>) -> PResult<AttrSel> {
+fn parse_attr(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<AttrSel> {
     let name = match input.next()?.clone() {
-        Token::Ident(n) => after_ns_prefix(input, Some(n.to_string()))?,
-        Token::Delim('*') => after_ns_prefix(input, None)?,
+        Token::Ident(n) => after_ns_prefix(input, Some(n.to_string()), ctx)?,
+        Token::Delim('*') => after_ns_prefix(input, None, ctx)?,
         Token::Delim('|') => ns_local_name(input)?,
         _ => return fail(),
     };
@@ -890,10 +911,11 @@ fn parse_pseudo(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Pseudo> {
                 "cue" => Ok(Pseudo::Cue),
                 // (Chrome has no regions.)
                 "cue-region" => fail(),
-                name => Ok(match generated_ident(name) {
-                    Some(p) => Pseudo::Shadow(p, Spec { a: 0, b: 0, c: 1 }),
-                    None => Pseudo::Element(pseudo_element(name)),
-                }),
+                name => match (generated_ident(name), pseudo_element(name)) {
+                    (Some(p), _) => Ok(Pseudo::Shadow(p, Spec { a: 0, b: 0, c: 1 })),
+                    (_, None) if !name.starts_with("-webkit-") && name != "column" => fail(),
+                    (_, known) => Ok(Pseudo::Element(known)),
+                },
             },
             Token::Function(name) => {
                 let name = lower(&name).into_owned();

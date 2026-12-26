@@ -318,7 +318,12 @@ function insertNode(parent, node, ref) {
   epoch++;
   sweepDirty = true;
   const from = I.ceDocument && I.ceDocument(nid);
-  const added = N.insert(pid, nid, rid, fragment, report, frameLoaded, observed ? added => {
+  // (Ranges follow what they are in; `I.ranges` while there are any.)
+  const ranges = I.ranges;
+  if (ranges) { N.checkInsert(pid, nid, rid); ranges.left(nid, fragment); }
+  const added = N.insert(pid, nid, rid, fragment, report, frameLoaded, observed || ranges ? added => {
+    if (ranges) ranges.entered(pid, added);
+    if (!observed) return;
     if (moved) childListRecord(nid, [], moved, null, null);
     else if (oldParent != null) { I.keepWatching(oldParent, [nid]); childListRecord(oldParent, [], [nid], prevSib, nextSib); }
     childListRecord(pid, added, [], N.prev(added[0]), N.next(added[added.length - 1]));
@@ -345,6 +350,7 @@ function removeNode(node) {
   if (observers.length) { prev = N.prev(id); next = N.next(id); }
   const post = I.ceRem ? I.ceRem(p, [id]) : null, doc = I.owners && node.ownerDocument;
   if (observers.length) I.keepWatching(p, [id]);
+  if (I.ranges) I.ranges.left(id);
   if (node[TREE]) splitTrees.add(node[TREE]);
   if (N.focused() != null) { loadChunk('dom'); I.blurRemoved(id, false); }
   N.remove(id);
@@ -361,6 +367,7 @@ function replaceChildrenWith(id, op) {
   const post = I.ceRem ? I.ceRem(id, N.childIds(id)) : null;
   if (N.focused() != null) { loadChunk('dom'); I.blurRemoved(id, true); }
   splitTree(id);
+  if (I.ranges) I.ranges.left(id, true);
   op();
   if (post) post();
   epoch++;
@@ -397,12 +404,13 @@ function removeAttr(id, name, ns = '') {
   if (media) media(null);
   epoch++;
 }
-function setData(id, value) {
+function setData(id, value, at = 0, gone = Infinity, put = 0) {
   if (observers.length) {
     const regs = interested('characterData', id);
     if (regs) I.notify(regs, { type: 'characterData', target: wrap(id), oldValue: N.data(id) });
   }
   N.setData(id, String(value));
+  if (I.ranges) I.ranges.data(id, at, gone, put);
   epoch++;
 }
 

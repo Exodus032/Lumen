@@ -1127,7 +1127,7 @@ class TextDecoder {
   get fatal() { return this[KEY].fatal; }
   get ignoreBOM() { return this[KEY].ignoreBOM; }
   decode(input, opts = {}) {
-    const bytes = input === undefined ? new Uint8Array(0) : input instanceof ArrayBuffer || (G.SharedArrayBuffer && input instanceof G.SharedArrayBuffer) ? new Uint8Array(input) : ArrayBuffer.isView(input) ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength) : null;
+    const bytes = input === undefined ? new Uint8Array(0) : input instanceof ArrayBuffer || (globalThis.SharedArrayBuffer && input instanceof globalThis.SharedArrayBuffer) ? new Uint8Array(input) : ArrayBuffer.isView(input) ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength) : null;
     if (!bytes) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'");
     const s = this[KEY].decode(bytes, !!(opts && opts.stream));
     if (s === null) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid.");
@@ -3887,7 +3887,7 @@ defineProps(Document.prototype, {
     I.evs(ev).uninitialized = true;
     return ev;
   },
-  createRange() { return new G.Range(); },
+  createRange() { const r = new G.Range(); if (this !== document) { r.setStart(this, 0); r.collapse(true); } return r; },
   createTreeWalker(root, whatToShow = 0xffffffff, filter = null) { return treeWalker(root, whatToShow, filter); },
   createNodeIterator(root, whatToShow = 0xffffffff, filter = null) { return nodeIterator(root, whatToShow, filter); },
   importNode(n, deep) {
@@ -3913,7 +3913,7 @@ defineProps(Document.prototype, {
   // Editing commands live in the `editing` chunk.
   execCommand(cmd, ui, value) { if (I.sink && String(cmd).toLowerCase() === 'inserthtml') value = I.sink.html(value, 'Document', 'execCommand'); I.loadChunk('editing'); return I.execCommand(cmd, value); },
   queryCommandSupported(cmd) { I.loadChunk('editing'); return I.queryCommandSupported(cmd); },
-  getSelection() { return G.getSelection(); },
+  getSelection() { return this === document ? G.getSelection() : null; },
   elementFromPoint(x, y) { return hitElement(x, y, 0); },
   elementsFromPoint(x, y) { return hitElements(x, y, 0); },
   exitFullscreen() {
@@ -4078,16 +4078,24 @@ defineProps(Node.prototype, {
   // following (Chrome orders such pairs consistently).
   compareDocumentPosition(other) { return idOf(other) !== undefined && other[I.OWNER] !== this[I.OWNER] ? 37 : N.position(nid(this), other[ID]); },
   isSameNode(other) { return this === other; },
-  isEqualNode(other) { return other != null && ID in other && N.equal(nid(this), other[ID]); },
+  isEqualNode(other) { return other != null && ID in other && (other[I.OWNER] === this[I.OWNER] ? N.equal(nid(this), other[ID]) : equalTrees(this, other)); },
   normalize() {
+    const isText = n => n && n.nodeType === 3 && !(n instanceof CDATASection);
     // (In a loop: a tree can be deeper than the stack.)
     for (let n = this.firstChild; n;) {
       let next;
       // (Empty ones go, the others into the first that is not.)
-      if (n.nodeType === 3 && N.data(n[ID]) !== '') while ((next = n.nextSibling) && next.nodeType === 3) { if (N.data(next[ID]) !== '') setData(n[ID], N.data(n[ID]) + N.data(next[ID])); removeNode(next); }
+      if (isText(n) && n.data !== '') {
+        const len = n.length, rest = [];
+        for (let k = n.nextSibling; isText(k); k = k.nextSibling) rest.push(k);
+        const more = rest.map(k => k.data).join('');
+        if (more) setData(n[ID], n.data + more, len, 0, more.length);
+        let at = len;
+        for (const k of rest) { if (I.ranges) I.ranges.joined(k, n, at); at += k.length; removeNode(k); }
+      }
       next = n.nodeType === 1 ? n.firstChild : null;
       for (let p = n; !next && p && p !== this; p = p.parentNode) next = p.nextSibling;
-      if (n.nodeType === 3 && N.data(n[ID]) === '') removeNode(n);
+      if (isText(n) && n.data === '') removeNode(n);
       n = next;
     }
   },
@@ -4095,6 +4103,18 @@ defineProps(Node.prototype, {
   lookupPrefix(ns) { const id = namespaceScope(this); return id == null || ns == null || ns === '' ? null : xmlN().prefixOf(id, String(ns)); },
   isDefaultNamespace(ns) { return lookupUri(this, null) === (ns == null || ns === '' ? null : String(ns)); },
 });
+// `isEqualNode` for the nodes of two frames.
+function equalTrees(a, b) {
+  const type = a.nodeType;
+  if (type !== b.nodeType || a.nodeName !== b.nodeName || a.nodeValue !== b.nodeValue || a.namespaceURI !== b.namespaceURI || a.childNodes?.length !== b.childNodes?.length) return false;
+  if (type === 10) return a.publicId === b.publicId && a.systemId === b.systemId;
+  if (type === 1) {
+    if (a.prefix !== b.prefix || a.attributes.length !== b.attributes.length) return false;
+    for (const x of a.attributes) if (b.getAttributeNS(x.namespaceURI, x.localName) !== x.value) return false;
+  }
+  for (let c = a.firstChild, d = b.firstChild; c; c = c.nextSibling, d = d.nextSibling) if (!equalTrees(c, d)) return false;
+  return true;
+}
 // The text of `node` before offset `o`, `c` units from there, and the rest.
 const cutData = (node, args, n, member, o, c) => {
   if (args.length < n) throw new TypeError(`Failed to execute '${member}' on 'CharacterData': ${n} argument${n > 1 ? 's' : ''} required, but only ${args.length} present.`);
@@ -4105,10 +4125,10 @@ const cutData = (node, args, n, member, o, c) => {
   return [d.slice(0, o), d.slice(o, end), d.slice(end)];
 };
 defineProps(CharacterData.prototype, {
-  appendData(s) { cutData(this, arguments, 1, 'appendData', 0, 0); this.data += String(s); },
-  insertData(offset, data) { const [a, , b] = cutData(this, arguments, 2, 'insertData', offset, 0); this.data = a + data + b; },
-  deleteData(offset, count) { const [a, , b] = cutData(this, arguments, 2, 'deleteData', offset, count); this.data = a + b; },
-  replaceData(offset, count, data) { const [a, , b] = cutData(this, arguments, 3, 'replaceData', offset, count); this.data = a + data + b; },
+  appendData(s) { cutData(this, arguments, 1, 'appendData', 0, 0); const d = this.data; s = String(s); setData(this[ID], d + s, d.length, 0, s.length); },
+  insertData(offset, data) { const [a, , b] = cutData(this, arguments, 2, 'insertData', offset, 0); data = String(data); setData(this[ID], a + data + b, a.length, 0, data.length); },
+  deleteData(offset, count) { const [a, d, b] = cutData(this, arguments, 2, 'deleteData', offset, count); setData(this[ID], a + b, a.length, d.length); },
+  replaceData(offset, count, data) { const [a, d, b] = cutData(this, arguments, 3, 'replaceData', offset, count); data = String(data); setData(this[ID], a + data + b, a.length, d.length, data.length); },
   substringData(offset, count) { return cutData(this, arguments, 2, 'substringData', offset, count)[1]; },
 });
 getters(Text.prototype, { assignedSlot() { return wc().assignedSlotOf(this); }, wholeText() {
@@ -4120,11 +4140,13 @@ getters(Text.prototype, { assignedSlot() { return wc().assignedSlotOf(this); }, 
 } });
 defineProps(Text.prototype, {
   splitText(offset) {
-    const d = this.data;
-    if (offset > d.length) throw domErr('IndexSizeError');
-    const rest = document.createTextNode(d.slice(offset));
-    this.data = d.slice(0, offset);
-    if (this.parentNode) insertNode(this.parentNode, rest, this.nextSibling);
+    const d = this.data, p = this.parentNode;
+    offset >>>= 0;
+    if (offset > d.length) throw domErr('IndexSizeError', `Failed to execute 'splitText' on 'Text': The offset ${offset} is larger than the Text node's length.`);
+    const rest = (this.ownerDocument || document).createTextNode(d.slice(offset));
+    if (p) insertNode(p, rest, this.nextSibling);
+    if (p && I.ranges) I.ranges.split(this, offset, rest);
+    setData(this[ID], d.slice(0, offset), offset, d.length - offset);
     return rest;
   },
 });
@@ -11970,11 +11992,10 @@ I.loadChunk('dom');
 const G = globalThis;
 // `innerHTML` set without the page's accessor (see the `extra` chunk).
 const rawInnerHTML = (el, v) => { const id = N.content(I.nid(el)); I.replaceChildrenWith(id, () => N.setInnerHTML(id, v)); };
-const { ID, KEY, getters, defineProps, illegal, domErr, document, scrollPos } = I;
-// DOM Ranges and the Selection over the static tree (ranges are not
-// adjusted by later mutations; offsets are clamped when used).
+const { ID, KEY, OWNER, getters, defineProps, illegal, domErr, document, scrollPos } = I;
+// DOM Ranges and the Selection.
 const isNode = n => n !== null && typeof n === 'object' && ID in n;
-const checkNode = n => { if (!isNode(n)) throw new TypeError("parameter 1 is not of type 'Node'."); };
+const checkNode = n => { if (n instanceof G.Attr) throw domErr('InvalidNodeTypeError', 'The node provided is an attribute.'); if (!isNode(n)) throw new TypeError("parameter 1 is not of type 'Node'."); };
 const isCharData = n => n.nodeType === 3 || n.nodeType === 4 || n.nodeType === 7 || n.nodeType === 8;
 const nodeLength = n => (isCharData(n) ? n.data.length : n.nodeType === 10 ? 0 : n.childNodes.length);
 const indexOf = n => { let i = 0; for (let c = n.previousSibling; c; c = c.previousSibling) i++; return i; };
@@ -12013,11 +12034,74 @@ class StaticRange extends AbstractRange {
     return self;
   }
 }
-// (Highlights follow the ranges in them.)
-const moved = () => { if (I.rangeMoved) I.rangeMoved(); };
+// The boundaries of the ranges there are. The tree changes move them: the
+// prelude tells `I.ranges`, which is there while there are ranges.
+const states = [], here = document[OWNER];
+const keep = s => { states.push(new WeakRef(s)); I.ranges = follow; return s; };
+const eachEnd = f => {
+  let n = 0;
+  for (const w of states) {
+    const s = w.deref();
+    if (!s) continue;
+    states[n++] = w;
+    const { sc, so, ec, eo } = s;
+    if (sc[OWNER] === here) f(s, 'sc', 'so', sc[ID]);
+    if (ec[OWNER] === here) f(s, 'ec', 'eo', ec[ID]);
+    if (sc !== s.sc || so !== s.so || ec !== s.ec || eo !== s.eo) moved(s);
+  }
+  states.length = n;
+  if (!n) I.ranges = null;
+};
+const childIndex = (p, id) => N.childIds(p).indexOf(id);
+const follow = {
+  // `id` leaves its parent, or with `all` all children of `id` do.
+  left(id, all) {
+    const p = all ? id : N.parent(id);
+    if (p == null) return;
+    let at = all ? 0 : -1, last = -1, inside = false;
+    const leaf = N.first(id) == null;
+    eachEnd((s, c, o, n) => {
+      const same = n === p;
+      if (same) { if (!s[o]) return; }
+      else {
+        if (n !== last) { last = n; inside = n === id || !leaf && N.contains(id, n); }
+        if (!inside) return;
+      }
+      if (at < 0) at = childIndex(p, id);
+      if (!same) { s[c] = I.wrap(p); s[o] = at; } else if (all) s[o] = 0; else if (s[o] > at) s[o]--;
+    });
+  },
+  entered(p, added) {
+    let at = -1;
+    eachEnd((s, c, o, n) => {
+      if (n !== p || !s[o]) return;
+      if (at < 0) at = childIndex(p, added[0]);
+      if (s[o] > at) s[o] += added.length;
+    });
+  },
+  // `gone` units at `at` of text `id` became `put` ones.
+  data(id, at, gone, put) {
+    eachEnd((s, c, o, n) => { if (n === id && s[o] > at) s[o] = s[o] <= at + gone ? at : s[o] + put - gone; });
+  },
+  split(node, at, rest) {
+    const p = N.parent(node[ID]), i = childIndex(p, node[ID]);
+    eachEnd((s, c, o, n) => {
+      if (n === node[ID] && s[o] > at) { s[c] = rest; s[o] -= at; } else if (n === p && s[o] === i + 1) s[o]++;
+    });
+  },
+  // The text of `node` is now that of `into` from `at`.
+  joined(node, into, at) {
+    const p = N.parent(node[ID]), i = childIndex(p, node[ID]);
+    eachEnd((s, c, o, n) => {
+      if (n === node[ID]) { s[c] = into; s[o] += at; } else if (n === p && s[o] === i) { s[c] = into; s[o] = at; }
+    });
+  },
+};
+// (Highlights follow the ranges in them, the selection its own.)
+const moved = s => { if (I.rangeMoved) I.rangeMoved(); if (sel.range && s === sel.range[KEY]) { if (!inDocument(s.sc)) sel.range = null; changed(); } };
 function newRange(sc, so, ec, eo) {
   const r = Object.create(Range.prototype);
-  r[KEY] = { sc, so, ec, eo };
+  r[KEY] = keep({ sc, so, ec, eo });
   return r;
 }
 function boundary(node, offset) {
@@ -12031,24 +12115,18 @@ function setStart(r, node, offset) {
   offset = boundary(node, offset);
   const s = r[KEY];
   s.sc = node; s.so = offset;
-  moved();
   if (rootOf(s.ec) !== rootOf(node) || cmp(node, offset, s.ec, s.eo) > 0) { s.ec = node; s.eo = offset; }
+  moved(s);
 }
 function setEnd(r, node, offset) {
   offset = boundary(node, offset);
   const s = r[KEY];
   s.ec = node; s.eo = offset;
-  moved();
   if (rootOf(s.sc) !== rootOf(node) || cmp(node, offset, s.sc, s.so) < 0) { s.sc = node; s.so = offset; }
+  moved(s);
 }
 const parentOrThrow = n => { checkNode(n); const p = n.parentNode; if (!p) throw domErr('InvalidNodeTypeError', 'the given Node has no parent.'); return p; };
-// Clamp offsets that later mutations left out of range.
-function live(r) {
-  const s = r[KEY];
-  s.so = Math.min(s.so, nodeLength(s.sc));
-  s.eo = Math.min(s.eo, nodeLength(s.ec));
-  return s;
-}
+const live = r => r[KEY];
 const isContained = (n, s) => rootOf(n) === rootOf(s.sc) && cmp(n, 0, s.sc, s.so) > 0 && cmp(n, nodeLength(n), s.ec, s.eo) < 0;
 const isPartial = (n, s) => contains(n, s.sc) !== contains(n, s.ec);
 function commonAncestor(s) {
@@ -12083,8 +12161,8 @@ function charClone(n, from, count, remove) {
 }
 // cloneContents (remove = false) / extractContents (remove = true).
 function contents(r, remove) {
-  const s = live(r);
-  const frag = document.createDocumentFragment();
+  const own = r[KEY], s = { ...own };
+  const frag = (s.sc.ownerDocument || s.sc).createDocumentFragment();
   if (s.sc === s.ec && s.so === s.eo) return frag;
   if (s.sc === s.ec && isCharData(s.sc)) {
     frag.appendChild(charClone(s.sc, s.so, s.eo - s.so, remove));
@@ -12095,17 +12173,18 @@ function contents(r, remove) {
   if (first && isCharData(first)) frag.appendChild(charClone(s.sc, s.so, nodeLength(s.sc) - s.so, remove));
   else if (first) {
     const c = frag.appendChild(first.cloneNode(false));
-    c.appendChild(contents(newRange(s.sc, s.so, first, nodeLength(first)), remove));
+    c.appendChild(contents({ [KEY]: { sc: s.sc, so: s.so, ec: first, eo: nodeLength(first) } }, remove));
   }
   for (const n of inner) frag.appendChild(remove ? n : n.cloneNode(true));
   if (last && isCharData(last)) frag.appendChild(charClone(s.ec, 0, s.eo, remove));
   else if (last) {
     const c = frag.appendChild(last.cloneNode(false));
-    c.appendChild(contents(newRange(last, 0, s.ec, s.eo), remove));
+    c.appendChild(contents({ [KEY]: { sc: last, so: 0, ec: s.ec, eo: s.eo } }, remove));
   }
-  if (remove) { s.sc = s.ec = nn; s.so = s.eo = no; }
+  if (remove) put(own, nn, no, nn, no);
   return frag;
 }
+const put = (s, sc, so, ec, eo) => { s.sc = sc; s.so = so; s.ec = ec; s.eo = eo; moved(s); };
 // The nodes whose boxes make up the range's client rects.
 function rectNodes(s) {
   if (s.sc === s.ec && isCharData(s.sc)) return [s.sc];
@@ -12138,7 +12217,7 @@ function clientRects(r) {
 class Range extends AbstractRange {
   constructor() {
     const self = Object.create(new.target.prototype);
-    self[KEY] = { sc: document, so: 0, ec: document, eo: 0 };
+    self[KEY] = keep({ sc: document, so: 0, ec: document, eo: 0 });
     return self;
   }
 }
@@ -12157,21 +12236,21 @@ defineProps(Range.prototype, {
   setEndAfter(node) { const p = parentOrThrow(node); setEnd(this, p, indexOf(node) + 1); },
   collapse(toStart = false) {
     const s = this[KEY];
-    if (toStart) { s.ec = s.sc; s.eo = s.so; } else { s.sc = s.ec; s.so = s.eo; }
+    if (toStart) put(s, s.sc, s.so, s.sc, s.so); else put(s, s.ec, s.eo, s.ec, s.eo);
   },
   selectNode(node) {
     const p = parentOrThrow(node);
     const i = indexOf(node);
-    Object.assign(this[KEY], { sc: p, so: i, ec: p, eo: i + 1 });
+    put(this[KEY], p, i, p, i + 1);
   },
   selectNodeContents(node) {
     checkNode(node);
     if (node.nodeType === 10) throw domErr('InvalidNodeTypeError', 'The node provided is of type DocumentType.');
-    Object.assign(this[KEY], { sc: node, so: 0, ec: node, eo: nodeLength(node) });
+    put(this[KEY], node, 0, node, nodeLength(node));
   },
   compareBoundaryPoints(how, source) {
-    how = Number(how);
-    if (!(how >= 0 && how <= 3)) throw domErr('NotSupportedError', 'The comparison method provided must be one of the Range constants.');
+    how = (Number(how) >>> 0) & 0xffff;
+    if (how > 3) throw domErr('NotSupportedError', 'The comparison method provided must be one of the Range constants.');
     if (!(source instanceof Range)) throw new TypeError("parameter 2 is not of type 'Range'.");
     const a = live(this), b = live(source);
     if (rootOf(a.sc) !== rootOf(b.sc)) throw domErr('WrongDocumentError', 'The source range is in a different document than this range.');
@@ -12210,9 +12289,9 @@ defineProps(Range.prototype, {
   cloneRange() { const s = this[KEY]; return newRange(s.sc, s.so, s.ec, s.eo); },
   detach() {},
   deleteContents() {
-    const s = live(this);
+    const s = { ...this[KEY] };
     if (s.sc === s.ec && s.so === s.eo) return;
-    if (s.sc === s.ec && isCharData(s.sc)) { s.sc.replaceData(s.so, s.eo - s.so, ''); s.eo = s.so; return; }
+    if (s.sc === s.ec && isCharData(s.sc)) { s.sc.replaceData(s.so, s.eo - s.so, ''); return; }
     const remove = [];
     const walk = p => {
       for (let c = p.firstChild; c; c = c.nextSibling) {
@@ -12225,32 +12304,33 @@ defineProps(Range.prototype, {
     if (isCharData(s.sc)) s.sc.replaceData(s.so, nodeLength(s.sc) - s.so, '');
     for (const n of remove) if (n.parentNode) n.parentNode.removeChild(n);
     if (isCharData(s.ec)) s.ec.replaceData(0, s.eo, '');
-    s.sc = s.ec = nn; s.so = s.eo = no;
+    put(this[KEY], nn, no, nn, no);
   },
   extractContents() { return contents(this, true); },
   cloneContents() { return contents(this, false); },
   insertNode(node) {
     checkNode(node);
-    const s = live(this);
-    const t = s.sc.nodeType;
-    if (t === 7 || t === 8 || (t === 3 && !s.sc.parentNode) || s.sc === node) throw domErr('HierarchyRequestError', 'The node to be inserted is not allowed here.');
-    let ref = t === 3 ? s.sc : s.sc.childNodes[s.so] || null;
-    const parent = ref ? ref.parentNode : s.sc;
-    if (t === 3) ref = s.sc.splitText(s.so);
+    const s = this[KEY], { sc, so } = s;
+    const t = sc.nodeType, text = t === 3 || t === 4;
+    if (t === 7 || t === 8 || (text && !sc.parentNode) || sc === node) throw domErr('HierarchyRequestError', 'The node to be inserted is not allowed here.');
+    let ref = text ? sc : sc.childNodes[so] || null;
+    const parent = ref ? ref.parentNode : sc;
+    if (node[OWNER] === parent[OWNER]) N.checkInsert(parent[ID], node[ID], ref && ref[ID]);
+    if (text) ref = sc.splitText(so);
     if (node === ref) ref = ref.nextSibling;
     if (node.parentNode) node.parentNode.removeChild(node);
     let offset = ref ? indexOf(ref) : nodeLength(parent);
     offset += node.nodeType === 11 ? nodeLength(node) : 1;
     const collapsed = s.sc === s.ec && s.so === s.eo;
     parent.insertBefore(node, ref);
-    if (collapsed) { s.ec = parent; s.eo = offset; }
+    if (collapsed) put(s, s.sc, s.so, parent, offset);
   },
   surroundContents(newParent) {
     checkNode(newParent);
     const s = live(this);
     const walk = p => {
       for (let c = p.firstChild; c; c = c.nextSibling) {
-        if (isPartial(c, s)) { if (c.nodeType !== 3) throw domErr('InvalidStateError', 'The Range has partially selected a non-Text node.'); walk(c); }
+        if (isPartial(c, s)) { if (c.nodeType !== 3 && c.nodeType !== 4) throw domErr('InvalidStateError', 'The Range has partially selected a non-Text node.'); walk(c); }
       }
     };
     walk(commonAncestor(s));
@@ -12317,7 +12397,12 @@ let fromUser = false;
 const anchor = () => (sel.range ? (sel.backward ? [sel.range[KEY].ec, sel.range[KEY].eo] : [sel.range[KEY].sc, sel.range[KEY].so]) : [null, 0]);
 const focus = () => (sel.range ? (sel.backward ? [sel.range[KEY].sc, sel.range[KEY].so] : [sel.range[KEY].ec, sel.range[KEY].eo]) : [null, 0]);
 let changeQueued = false;
+let last = [];
 const changed = () => {
+  // (An event only for another selection.)
+  const now = sel.range ? [...anchor(), ...focus()] : [];
+  if (now.length === last.length && now.every((v, i) => v === last[i])) return;
+  last = now;
   if (!fromUser) {
     const [a, ao] = anchor(), [f, fo] = focus();
     if (a && f && rootOf(a) === document && rootOf(f) === document) N.setSelection(a[ID], ao, f[ID], fo);
@@ -12327,8 +12412,12 @@ const changed = () => {
   changeQueued = true;
   setTimeout(() => { changeQueued = false; I.dispatch(document, new I.Event('selectionchange')); }, 0);
 };
+// (The selection never leaves its document.)
+const inDocument = n => n[OWNER] === here && N.connected(n[ID]);
 function collapseTo(node, offset) {
-  if (node === null) { sel.range = null; changed(); return; }
+  if (node === null || node === undefined) { if (sel.range) { sel.range = null; changed(); } return; }
+  offset = boundary(node, offset);
+  if (!inDocument(node)) return;
   const r = new Range();
   r.setStart(node, offset);
   sel.range = r; sel.backward = false;
@@ -12410,18 +12499,24 @@ defineProps(Selection.prototype, {
   },
   extend(node, offset = 0) {
     if (!sel.range) throw domErr('InvalidStateError', 'This Selection object doesn\'t have any Ranges.');
+    checkNode(node);
+    if (!inDocument(node)) return;
     const [an, ao] = anchor();
     this.setBaseAndExtent(an, ao, node, offset);
   },
   setBaseAndExtent(an, ao, fn, fo) {
-    const r = new Range();
+    if (an === null || fn === null) { this.removeAllRanges(); return; }
     ao = boundary(an, ao); fo = boundary(fn, fo);
+    if (!inDocument(an) || !inDocument(fn)) return;
+    const r = new Range();
     const backward = rootOf(an) === rootOf(fn) && cmp(fn, fo, an, ao) < 0;
     if (backward) { r.setStart(fn, fo); r.setEnd(an, ao); } else { r.setStart(an, ao); r.setEnd(fn, fo); }
     sel.range = r; sel.backward = backward;
     changed();
   },
   selectAllChildren(node) {
+    boundary(node, 0);
+    if (!inDocument(node)) return;
     const r = new Range();
     r.selectNodeContents(node);
     sel.range = r; sel.backward = false;
@@ -16112,7 +16207,7 @@ function insertText(r, host, data) {
     t.insertData(o, data);
     const rest = document.createRange();
     rest.setStart(t, o + data.length);
-    rest.setEnd(r.endContainer, r.endContainer === t ? r.endOffset + (r.endOffset <= o ? 0 : data.length) : r.endOffset);
+    rest.setEnd(r.endContainer, r.endOffset);
     deleteRange(rest, host);
     caret(t, o + data.length);
     return;
@@ -16145,7 +16240,7 @@ function insertParagraph(r, host) {
   tail.setStart(r.startContainer, r.startOffset);
   tail.setEnd(block, block.childNodes.length);
   const frag = tail.extractContents();
-  const fresh = block === host || /^(H[1-6])$/.test(block.nodeName) && !frag.textContent.length ? document.createElement('div') : block.cloneNode(false);
+  const fresh = block === host || /^(H[1-6])$/.test(block.nodeName) && !frag.textContent.length ? document.createElement(separator) : block.cloneNode(false);
   if (fresh.hasAttribute && fresh.hasAttribute('id')) fresh.removeAttribute('id');
   fresh.appendChild(frag);
   dropEmptyTexts(fresh);
@@ -16213,10 +16308,21 @@ function lines(r, host) {
   let open = null;
   for (const n of kids.slice(from, to + 1)) {
     if (isBlock(n)) { out.push(n); open = null; continue; }
-    if (!open) { open = document.createElement('div'); n.before(open); out.push(open); }
+    if (!open) { open = document.createElement(separator); n.before(open); out.push(open); }
     if (n.nodeName === 'BR' && open.hasChildNodes()) { n.remove(); open = null; } else open.appendChild(n);
   }
   return out;
+}
+// The innermost blocks the range touches; loose inline content of `host`
+// becomes a block first.
+function innerLines(r, host) {
+  const out = new Set();
+  for (const top of lines(r, host)) {
+    const found = texts(top).filter(t => /[^ \t\n\r]/.test(t.data) && r.intersectsNode(t)).map(t => blockOf(t, host));
+    if (!found.length) { let e = r.startContainer; e = blockOf(top.contains(e) ? e : top, host); found.push(e === host ? top : e); }
+    for (const b of found) out.add(b === host ? top : b);
+  }
+  return [...out];
 }
 const rename = (e, tag) => { const to = document.createElement(tag); while (e.firstChild) to.appendChild(e.firstChild); e.replaceWith(to); return to; };
 // Keep the selection over a change of the elements around its texts.
@@ -16232,7 +16338,9 @@ function toggleList(r, host, tag) {
     const blocks = lines(r, host);
     if (blocks.every(b => b.localName === tag)) {
       for (const list of blocks) {
-        for (const li of [...list.children]) list.before(rename(li, 'div'));
+        const items = [...list.children];
+        items.forEach((li, k) => { if (k || (list.previousSibling && !isBlock(list.previousSibling))) list.before(document.createElement('br')); list.before(...li.childNodes); });
+        if (list.nextSibling && !isBlock(list.nextSibling)) list.before(document.createElement('br'));
         list.remove();
       }
       return;
@@ -16244,29 +16352,114 @@ function toggleList(r, host, tag) {
     }
   });
 }
-// Wrap the selected text in elements made by `make`.
-function wrapTexts(r, host, make) {
-  const parts = r.collapsed ? [] : texts(host).filter(t => t.length && r.intersectsNode(t) && !(t === r.startContainer && r.startOffset === t.length) && !(t === r.endContainer && r.endOffset === 0));
+const styleOf = n => G.getComputedStyle(n.nodeType === 1 ? n : n.parentNode);
+// The texts of the range, those at its ends that have some of it.
+const textsIn = (r, host) => (r.collapsed ? [] : texts(host).filter(t => t.length && r.intersectsNode(t) && !(t === r.startContainer && r.startOffset === t.length) && !(t === r.endContainer && r.endOffset === 0)));
+// `f` of each of these texts, cut to what is selected; they stay selected.
+function eachText(r, host, f) {
+  const parts = textsIn(r, host);
   if (!parts.length) return false;
   const { startContainer, startOffset, endContainer, endOffset } = r;
   const done = parts.map(t => {
-    let from = t === startContainer ? startOffset : 0;
-    const to = t === endContainer ? endOffset : t.length;
+    const from = t === startContainer ? startOffset : 0, to = t === endContainer ? endOffset : t.length;
     if (to < t.length) t.splitText(to);
-    if (from > 0) t = t.splitText(from);
-    const last = t.previousSibling;
-    const el = make();
-    if (last && last.nodeType === 1 && el.isEqualNode(last.cloneNode(false)) && parts.includes(last.lastChild)) { last.appendChild(t); return t; }
-    t.replaceWith(el);
-    el.appendChild(t);
-    return t;
+    return from > 0 ? t.splitText(from) : t;
   });
+  for (const t of done) f(t);
   const end = done[done.length - 1];
   sel().setBaseAndExtent(done[0], 0, end, end.length);
   return true;
 }
+// Put `t` in `el`, or in the same element its neighbour just got.
+function wrapText(t, el) {
+  const last = t.previousSibling;
+  if (last && last.nodeType === 1 && el.isEqualNode(last.cloneNode(false))) last.appendChild(t);
+  else { t.replaceWith(el); el.appendChild(t); }
+}
+const wrapTexts = (r, host, make) => eachText(r, host, t => wrapText(t, make()));
+// Split `el` so that of what it holds only the branch with `n` stays in it.
+function isolate(n, el) {
+  for (; n !== el; n = n.parentNode) {
+    const p = n.parentNode;
+    if (n.previousSibling) { const c = p.cloneNode(false); p.before(c); while (p.firstChild !== n) c.append(p.firstChild); }
+    if (n.nextSibling) { const c = p.cloneNode(false); p.after(c); while (n.nextSibling) c.append(n.nextSibling); }
+  }
+}
+// The text styles commands give: the elements that have them, the property,
+// and what takes it away. `made`: the element for it (or, with
+// `styleWithCSS`, a `<span>`).
+const INLINE = {
+  bold: { tags: 'b,strong', css: 'font-weight', on: 'bold', off: 'normal', tag: 'b' },
+  italic: { tags: 'i,em', css: 'font-style', on: 'italic', off: 'normal', tag: 'i' },
+  underline: { tags: 'u', css: 'text-decoration-line', on: 'underline', tag: 'u' },
+  strikethrough: { tags: 's,strike,del', css: 'text-decoration-line', on: 'line-through', tag: 'strike' },
+  subscript: { tags: 'sub', not: 'sup', css: 'vertical-align', on: 'sub', tag: 'sub' },
+  superscript: { tags: 'sup', not: 'sub', css: 'vertical-align', on: 'super', tag: 'sup' },
+  forecolor: { css: 'color', attr: 'color' },
+  backcolor: { css: 'background-color' },
+  fontname: { css: 'font-family', attr: 'face' },
+  fontsize: { css: 'font-size', attr: 'size' },
+};
+INLINE.hilitecolor = INLINE.backcolor;
+const COMMAND_OF = { formatBold: 'bold', formatItalic: 'italic', formatUnderline: 'underline', formatStrikeThrough: 'strikethrough' };
+const SIZES = ['x-small', 'small', 'medium', 'large', 'x-large', 'xx-large', 'xxx-large'];
+// How the next text typed at the caret is to look: [command, value] each.
+let withCss = false, separator = 'div', typing = null;
+const typingNow = () => { const r = typing && range(); return r && r.collapsed && r.startContainer === typing.node && r.startOffset === typing.offset ? typing.styles : (typing = null); };
+function applyInline(r, host, name, value) {
+  const how = INLINE[name], toggles = !!how.on;
+  if (name === 'fontsize') {
+    const m = /^\s*([+-]?)(\d+)/.exec(value);
+    if (!m) return false;
+    value = String(Math.max(1, Math.min(7, (m[1] === '+' ? 3 : m[1] === '-' ? 3 - 2 * +m[2] : 0) + +m[2])));
+  } else if (!toggles && name !== 'fontname') {
+    if (!G.CSS.supports('color', value)) return false;
+  } else if (!toggles && !value) return false;
+  if (r.collapsed) {
+    const styles = new Map(typingNow() || []);
+    if (toggles) value = !(styles.has(name) ? styles.get(name) : has(name, r.startContainer));
+    styles.set(name, value);
+    typing = { node: r.startContainer, offset: r.startOffset, styles };
+    return true;
+  }
+  const on = toggles ? (typeof value === 'boolean' ? value : !textsIn(r, host).every(t => has(name, t))) : true;
+  const make = () => {
+    const css = withCss || (!how.tag && !how.attr), el = document.createElement(css ? 'span' : how.tag || 'font');
+    if (css) el.style.setProperty(how.css, how.on || (name === 'fontsize' ? SIZES[value - 1] : value));
+    else if (how.attr) el.setAttribute(how.attr, name === 'forecolor' ? hexColor(value) : value);
+    return el;
+  };
+  return eachText(r, host, t => {
+    // What gives it another one goes, around this text only.
+    if (toggles && has(name, t) === on) return;
+    const gives = e => (toggles ? e.matches(on ? how.not : how.tags) : how.attr && e.localName === 'font' && e.hasAttribute(how.attr)) || (e.style && e.style.getPropertyValue(how.css) !== '' && !isBlock(e));
+    const rivals = toggles && on && !how.not ? [] : (() => { const out = []; for (let e = t.parentNode; e !== host && e; e = e.parentNode) if (e.nodeType === 1 && !isBlock(e) && gives(e)) out.push(e); return out; })();
+    for (const e of rivals) {
+      isolate(t, e);
+      if (toggles && e.matches(on ? how.not : how.tags)) { const span = e.style.length > 0 && document.createElement('span'); if (span) { span.setAttribute('style', e.getAttribute('style')); span.append(...e.childNodes); e.replaceWith(span); } else e.replaceWith(...e.childNodes); continue; }
+      if (how.attr && e.localName === 'font') e.removeAttribute(how.attr);
+      e.style.removeProperty(how.css);
+      if (!e.style.length) e.removeAttribute('style');
+      if (!e.attributes.length && /^(span|font)$/.test(e.localName)) e.replaceWith(...e.childNodes);
+    }
+    const alone = t.parentNode, el = on && make();
+    if (on && el.localName === 'span' && alone.localName === 'span' && alone !== host && alone.childNodes.length === 1) alone.style.setProperty(how.css, el.style.getPropertyValue(how.css));
+    else if (on) wrapText(t, el);
+    else if (how.off && has(name, t)) { const span = document.createElement('span'); span.style.setProperty(how.css, how.off); wrapText(t, span); }
+  });
+}
+// Text put before the caret `r` gets the styles chosen for it.
+function styleTyped(host, styles, node, from) {
+  const at = range();
+  const r = document.createRange();
+  r.setStart(node, from); r.setEnd(at.startContainer, at.startOffset);
+  sel().removeAllRanges(); sel().addRange(r);
+  for (const [name, value] of styles) applyInline(sel().getRangeAt(0).cloneRange(), host, name, value);
+  sel().collapseToEnd();
+}
 // Commands only `execCommand` has: `false` when there is nothing to do.
 const ALIGNED = { justifyleft: 'left', justifycenter: 'center', justifyright: 'right', justifyfull: 'justify' };
+const FORMAT_BLOCKS = /^(address|article|aside|blockquote|dd|div|dl|dt|footer|h[1-6]|header|hgroup|main|nav|p|pre|section)$/;
 const FORMATTED = 'b,strong,i,em,u,s,strike,del,font,span,big,small,sub,sup,code,mark';
 const RICH = {
   inserthtml: ['', (r, host, v) => { insertHTML(r, host, v); return true; }],
@@ -16280,50 +16473,40 @@ const RICH = {
   }],
   formatblock: ['', (r, host, v) => {
     const tag = v.replace(/^<|>$/g, '').toLowerCase();
-    if (!/^(address|article|aside|blockquote|dd|div|dl|dt|footer|h[1-6]|header|hgroup|main|nav|p|pre|section)$/.test(tag)) return false;
-    keepSelection(r, () => { for (const b of lines(r, host)) if (b.localName !== tag) rename(b, tag); });
+    if (!FORMAT_BLOCKS.test(tag)) return false;
+    keepSelection(r, () => {
+      let last = null;
+      for (const b of innerLines(r, host)) {
+        // (Lines next to each other become one block.)
+        if (last && b.previousSibling === last && FORMAT_BLOCKS.test(b.localName)) { last.append(document.createElement('br'), ...b.childNodes); b.remove(); }
+        else if (b.localName === tag) last = b;
+        else if (FORMAT_BLOCKS.test(b.localName)) last = rename(b, tag);
+        else { last = document.createElement(tag); last.append(...b.childNodes); b.append(last); }
+      }
+    });
     return true;
   }],
   insertunorderedlist: ['insertUnorderedList', (r, host) => { toggleList(r, host, 'ul'); return true; }],
   insertorderedlist: ['insertOrderedList', (r, host) => { toggleList(r, host, 'ol'); return true; }],
   indent: ['formatIndent', (r, host) => { keepSelection(r, () => { const all = lines(r, host), q = document.createElement('blockquote'); q.setAttribute('style', 'margin: 0 0 0 40px; border: none; padding: 0px;'); all[0].before(q); q.append(...all); }); return true; }],
   outdent: ['formatOutdent', (r, host) => { const all = lines(r, host).filter(b => b.localName === 'blockquote'); keepSelection(r, () => { for (const q of all) q.replaceWith(...q.childNodes); }); return all.length > 0; }],
-  forecolor: ['formatFontColor', (r, host, v) => wrapTexts(r, host, () => { const f = document.createElement('font'); f.setAttribute('color', hexColor(v)); return f; })],
-  backcolor: ['formatBackColor', (r, host, v) => wrapTexts(r, host, () => { const f = document.createElement('span'); f.style.backgroundColor = v; return f; })],
-  fontname: ['formatFontName', (r, host, v) => wrapTexts(r, host, () => { const f = document.createElement('font'); f.setAttribute('face', v); return f; })],
-  fontsize: ['', (r, host, v) => wrapTexts(r, host, () => { const f = document.createElement('font'); f.setAttribute('size', v); return f; })],
-  subscript: ['formatSubscript', (r, host) => format(r, host, 'sub')],
-  superscript: ['formatSuperscript', (r, host) => format(r, host, 'sup')],
+  forecolor: ['formatFontColor', (r, host, v) => applyInline(r, host, 'forecolor', v)],
+  backcolor: ['formatBackColor', (r, host, v) => applyInline(r, host, 'backcolor', v)],
+  fontname: ['formatFontName', (r, host, v) => applyInline(r, host, 'fontname', v)],
+  fontsize: ['', (r, host, v) => applyInline(r, host, 'fontsize', v)],
+  subscript: ['formatSubscript', (r, host) => applyInline(r, host, 'subscript')],
+  superscript: ['formatSuperscript', (r, host) => applyInline(r, host, 'superscript')],
   removeformat: ['formatRemove', (r, host) => { keepSelection(r, () => { for (const e of [...host.querySelectorAll(FORMATTED)].filter(e => r.intersectsNode(e))) e.replaceWith(...e.childNodes); }); return true; }],
 };
 RICH.hilitecolor = RICH.backcolor;
-for (const [name, side] of Object.entries(ALIGNED)) RICH[name] = ['formatJustify' + { left: 'Left', center: 'Center', right: 'Right', justify: 'Full' }[side], (r, host) => { keepSelection(r, () => { for (const b of lines(r, host)) b.style.textAlign = side; }); return true; }];
+for (const [name, side] of Object.entries(ALIGNED)) RICH[name] = ['formatJustify' + { left: 'Left', center: 'Center', right: 'Right', justify: 'Full' }[side], (r, host) => { keepSelection(r, () => { for (const b of innerLines(r, host)) b.style.textAlign = side; }); return true; }];
+const colorText = v => { const e = document.createElement('span'); e.style.color = v; document.documentElement.append(e); const c = G.getComputedStyle(e).color; e.remove(); return c; };
 function hexColor(v) {
   const probe = document.createElement('canvas').getContext('2d');
   probe.fillStyle = '#000000';
   probe.fillStyle = v;
   return probe.fillStyle;
 }
-function format(r, host, tag) {
-  if (r.collapsed) return false;
-  const anc = r.commonAncestorContainer;
-  const inTag = (anc.nodeType === 1 ? anc : anc.parentNode).closest(tag);
-  if (inTag && host.contains(inTag) && inTag !== host) {
-    // Already formatted: unwrap the element.
-    const parent = inTag.parentNode;
-    const first = inTag.firstChild, last = inTag.lastChild;
-    while (inTag.firstChild) parent.insertBefore(inTag.firstChild, inTag);
-    inTag.remove();
-    if (first && last) sel().setBaseAndExtent(first, 0, last, last.nodeType === 3 ? last.length : last.childNodes.length);
-    return true;
-  }
-  const el = document.createElement(tag);
-  el.appendChild(r.extractContents());
-  r.insertNode(el);
-  sel().selectAllChildren(el);
-  return true;
-}
-const TAGS = { formatBold: 'b', formatItalic: 'i', formatUnderline: 'u', formatStrikeThrough: 's' };
 // Run `command` (an `inputType`, plus `selectAll`) in the focused
 // editing host; `false` when not applicable. `at`: where the caret goes
 // in inserted composition text (UTF-16 units).
@@ -16395,9 +16578,10 @@ I.editCommand = (command, data, at) => {
         if (joined(inserted.slice(-1) + near.data.slice(cur.endOffset).slice(0, 1))) inserted += ' ';
       }
       const lines = inserted.replace(/\r\n?/g, '\n').split('\n');
+      const styles = typingNow();
       lines.forEach((line, k) => {
         if (k) { insertParagraph(cur, host); cur = range(); }
-        if (line) { insertText(cur, host, line); cur = range(); }
+        if (line) { insertText(cur, host, line); cur = range(); if (styles) { styleTyped(host, styles, cur.startContainer, Math.max(0, cur.startOffset - line.length)); cur = range(); } }
       });
       break;
     }
@@ -16422,7 +16606,7 @@ I.editCommand = (command, data, at) => {
     case 'insertLineBreak': insertLineBreak(r, host); break;
     case 'historyUndo': case 'historyRedo': if (!undoStep(host, command === 'historyUndo')) return true; break;
     default:
-      if (TAGS[command]) { if (!format(r, host, TAGS[command])) return true; break; }
+      if (COMMAND_OF[command]) { if (!applyInline(r, host, COMMAND_OF[command]) || r.collapsed) return true; break; }
       return false;
   }
   fire(host, 'input', command, /^insert(Text|FromPaste|FromDrop|ReplacementText|CompositionText)$/.test(command) ? data || null : null);
@@ -16457,11 +16641,15 @@ function clipboardCommand(type) {
 I.execCommand = (cmd, value) => {
   const name = String(cmd).toLowerCase();
   if (name === 'copy' || name === 'cut') return clipboardCommand(name);
+  // (Settings, whatever is selected.)
+  if (name === 'defaultparagraphseparator') { const v = String(value ?? '').toLowerCase(); if (v === 'div' || v === 'p') separator = v; return true; }
+  if (name === 'stylewithcss' || name === 'usecss') { withCss = (String(value ?? '').toLowerCase() !== 'false') === (name === 'stylewithcss'); return true; }
   if (Object.hasOwn(RICH, name)) {
     const r = range(), host = r && hostOf(r.startContainer);
     if (!host || hostOf(r.endContainer) !== host) return false;
     const before = snapshot(host), text = String(value ?? '');
     if (!RICH[name][1](r, host, text)) return false;
+    if (r.collapsed && Object.hasOwn(INLINE, name)) return true;
     record(host, name);
     HISTORY.get(host).undo.splice(-1, 1, before);
     fire(host, 'input', RICH[name][0], null);
@@ -16474,7 +16662,8 @@ I.execCommand = (cmd, value) => {
   scripted = true;
   try { return I.editCommand(c, c === 'insertText' ? String(value ?? '') : null); } finally { scripted = false; }
 };
-I.queryCommandSupported = cmd => { const name = String(cmd).toLowerCase(); return Object.hasOwn(EXEC, name) || Object.hasOwn(RICH, name); };
+const SETTINGS = /^(defaultparagraphseparator|stylewithcss|usecss)$/;
+I.queryCommandSupported = cmd => { const name = String(cmd).toLowerCase(); return Object.hasOwn(EXEC, name) || Object.hasOwn(RICH, name) || SETTINGS.test(name); };
 // What `queryCommandEnabled` & co. say of `cmd`: states are those of all the
 // text selected in an editing host, `mixed` when only some of it has one.
 const lineOf = (n, line) => { for (let e = n; e && e.nodeType === 1; e = e.parentNode) if (G.getComputedStyle(e).textDecorationLine.includes(line)) return true; return false; };
@@ -16483,6 +16672,26 @@ const STYLED = {
   italic: e => G.getComputedStyle(e).fontStyle !== 'normal',
   underline: e => lineOf(e, 'underline'),
   strikethrough: e => lineOf(e, 'line-through'),
+  subscript: e => G.getComputedStyle(e).verticalAlign === 'sub',
+  superscript: e => G.getComputedStyle(e).verticalAlign === 'super',
+};
+const has = (name, n) => STYLED[name](n.nodeType === 1 ? n : n.parentNode);
+const alignment = e => {
+  const { textAlign, direction } = G.getComputedStyle(e), to = textAlign.replace('-webkit-', '');
+  return to === 'start' ? (direction === 'rtl' ? 'right' : 'left') : to === 'end' ? (direction === 'rtl' ? 'left' : 'right') : to;
+};
+// What a command would set, as it is at the start of the selection.
+const VALUES = {
+  forecolor: e => G.getComputedStyle(e).color,
+  backcolor: e => { for (; e && e.nodeType === 1; e = e.parentNode) { const c = G.getComputedStyle(e).backgroundColor; if (c !== 'rgba(0, 0, 0, 0)') return c; } return 'rgba(0, 0, 0, 0)'; },
+  fontname: e => G.getComputedStyle(e).fontFamily,
+  fontsize: e => { const px = parseFloat(G.getComputedStyle(e).fontSize), at = [10, 13, 16, 18, 24, 32, 48]; let i = 0; while (i < 6 && px * 2 >= at[i] + at[i + 1]) i++; return String(i + 1); },
+  formatblock: (e, r, host) => {
+    const all = textsIn(r, host), last = all[all.length - 1] || r.endContainer;
+    let b = all[0] || r.startContainer;
+    while (b && b !== host && !(b.nodeType === 1 && FORMAT_BLOCKS.test(b.localName) && b.contains(last))) b = b.parentNode;
+    return b && b !== host ? b.localName : '';
+  },
 };
 I.queryCommand = (cmd, doc) => {
   const name = String(cmd).toLowerCase(), out = { enabled: false, state: false, mixed: false, value: '' };
@@ -16491,17 +16700,26 @@ I.queryCommand = (cmd, doc) => {
   if (name === 'selectall') out.enabled = true;
   else if (name === 'copy' || name === 'cut') out.enabled = selectedText()[1] !== '' && (name === 'copy' || !!host || selectedText()[0] !== null);
   else if (name === 'undo' || name === 'redo') { const h = host && HISTORY.get(host); out.enabled = !!h && h[name].length > 0; }
-  else out.enabled = !!host;
+  else out.enabled = !!host || SETTINGS.test(name);
+  if (name === 'defaultparagraphseparator') out.value = separator;
+  if (name === 'stylewithcss') { out.state = withCss; }
+  if (!host) return out;
+  const chosen = r.collapsed && typingNow(), at = textsIn(r, host)[0] || r.startContainer, start = at.nodeType === 1 ? at : at.parentNode;
   if (styled) {
-    if (out.enabled) {
-      const nodes = r.collapsed ? [] : texts(host).filter(t => t.length && r.intersectsNode(t) && !(t === r.startContainer && r.startOffset === t.length) && !(t === r.endContainer && r.endOffset === 0));
-      if (!nodes.length) nodes.push(r.startContainer);
-      const having = nodes.filter(n => styled(n.nodeType === 1 ? n : n.parentNode)).length;
-      out.state = having === nodes.length;
-      out.mixed = having > 0 && !out.state;
-    }
+    const nodes = textsIn(r, host);
+    if (!nodes.length) nodes.push(r.startContainer);
+    const having = nodes.filter(n => has(name, n)).length;
+    out.state = chosen && chosen.has(name) ? chosen.get(name) : having === nodes.length;
+    out.mixed = having > 0 && having < nodes.length;
     out.value = String(out.state);
-  }
+  } else if (Object.hasOwn(ALIGNED, name)) {
+    out.value = alignment(start);
+    out.state = out.value === ALIGNED[name];
+  } else if (/^insert(un)?orderedlist$/.test(name)) {
+    const list = start.closest('ul,ol');
+    out.state = !!list && list !== host && host.contains(list) && list.localName === (name === 'insertorderedlist' ? 'ol' : 'ul');
+    out.value = String(out.state);
+  } else if (Object.hasOwn(VALUES, name)) out.value = chosen && chosen.has(name) && name !== 'fontsize' ? name === 'fontname' ? chosen.get(name) : colorText(chosen.get(name)) : chosen && chosen.has(name) ? chosen.get(name) : VALUES[name](start, r, host);
   return out;
 };
 ({});

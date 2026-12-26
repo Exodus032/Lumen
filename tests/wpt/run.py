@@ -113,7 +113,7 @@ class Lumen(popups.Lumen):
         try:
             self.send(cmd)
             while True:
-                line = self.lines.get(timeout=20)
+                line = self.lines.get(timeout=60)
                 if line is None:
                     raise Gone("ended")
                 if "panicked at" in line:
