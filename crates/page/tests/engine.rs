@@ -119,7 +119,12 @@ fn network_error_emits_load_failed_then_error_page() {
         }
         other => panic!("unexpected {other:?}"),
     }
-    assert!(h.layout.last().text.contains("This site can't be reached"));
+    assert!(
+        h.layout
+            .last()
+            .text
+            .contains("This site can\u{2019}t be reached")
+    );
     assert_eq!(
         h.html.parses.load(Ordering::SeqCst),
         0,
@@ -530,6 +535,7 @@ fn link_hover_and_clicks() {
                 link: Some(next.clone()),
                 image: None,
                 selection: None,
+                misspelled: None,
                 editable: false,
                 initiator: lumen_common::net::Initiator::of(&url_of(HOME)),
                 sandbox: lumen_common::security::Sandbox::NONE,
@@ -1004,8 +1010,8 @@ fn an_empty_error_response_shows_its_status() {
     h.next();
     h.next();
     let text = h.layout.last().text;
-    assert!(text.contains("This page isn't working"), "{text}");
-    assert!(text.contains("HTTP error 503"), "{text}");
+    assert!(text.contains("This page isn\u{2019}t working"), "{text}");
+    assert!(text.contains("HTTP ERROR 503"), "{text}");
     h.shutdown();
 
     let h = Harness::new(

@@ -162,6 +162,9 @@ pub enum Fill {
     Credential { password: String },
     /// A saved address: every empty address field of the form is filled.
     Address(Address),
+    /// A password made up for a new account: `value` goes into every field for
+    /// the new password.
+    NewPassword,
 }
 
 /// Credentials never reach debug output.
@@ -184,6 +187,7 @@ impl std::fmt::Debug for Fill {
             Fill::Entry => f.write_str("Entry"),
             Fill::Credential { .. } => f.write_str("Credential"),
             Fill::Address(_) => f.write_str("Address"),
+            Fill::NewPassword => f.write_str("NewPassword"),
         }
     }
 }
@@ -198,7 +202,7 @@ impl std::fmt::Debug for AutofillCommand {
                 fill,
             } => {
                 let shown = match fill {
-                    Fill::Credential { .. } | Fill::Address(_) => REDACTED,
+                    Fill::Credential { .. } | Fill::Address(_) | Fill::NewPassword => REDACTED,
                     Fill::Datalist | Fill::Entry => value,
                 };
                 f.debug_struct("Accept")

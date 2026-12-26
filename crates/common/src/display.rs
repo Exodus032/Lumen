@@ -353,6 +353,8 @@ pub enum Icon {
     /// Loudspeaker (tab strip: the tab is playing audio): a speaker outline
     /// with two sound waves, stroke 1/12 of the side.
     Speaker,
+    /// The same crossed out (the tab is muted).
+    SpeakerOff,
 }
 
 /// One layer of [`DisplayItem::PushMaskLayers`].

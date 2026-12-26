@@ -15,9 +15,24 @@ use super::{App, Hit, WindowRequest, automation_enabled};
 use crate::chrome;
 use crate::context_menu::{ContextMenu, MenuAction, MenuEntry, TabAction};
 use crate::internal::SETTINGS_URL;
+use crate::keys::Action;
 use crate::menus;
 use crate::omnibox::{self, NEW_TAB_URL};
-use crate::tabs::OpenMode;
+use crate::tabs::{OpenMode, Tab};
+
+/// How the page of `tab` came here: one the user went on to in spite of its
+/// certificate is not secure.
+pub(super) fn connection(fetcher: &lumen_net::NetFetcher, tab: &Tab) -> menus::Connection {
+    let url = tab.url();
+    let shown = url.host_str().and_then(|h| fetcher.certificate(h));
+    match menus::Connection::of(url) {
+        _ if tab.failed() => menus::Connection::Failed,
+        menus::Connection::Secure if shown.is_some_and(|c| c.problem.is_some()) => {
+            menus::Connection::NotSecure
+        }
+        connection => connection,
+    }
+}
 
 impl App {
     /// Show `entries` at `at`.
@@ -53,15 +68,44 @@ impl App {
             .tabs
             .active()
             .is_some_and(|t| omnibox::view_source_url(t.url()).is_some());
-        let entries = menus::app(web, self.tabs.can_reopen());
+        let entries = menus::app(web, self.can_reopen());
         self.open_menu_below(entries, self.layout().menu, true);
+    }
+
+    /// The warning about a certificate was answered: `proceed` with what it
+    /// is for, else back to where the user was.
+    pub(super) fn certificate_answer(&mut self, tab: TabId, proceed: Option<(&str, [u8; 32])>) {
+        if self.active_tab() != Some(tab) {
+            return;
+        }
+        match proceed {
+            Some((host, fingerprint)) => {
+                self.fetcher.allow_certificate(host, fingerprint);
+                self.run_action(Action::Reload);
+            }
+            None if self.tabs.active().is_some_and(|t| t.can_go_back()) => {
+                self.run_action(Action::Back)
+            }
+            None => {
+                self.tabs
+                    .navigate(Url::parse(NEW_TAB_URL).expect("static URL"));
+                self.request_redraw();
+            }
+        }
+    }
+
+    /// Whether Ctrl+Shift+T has a tab or window to open.
+    fn can_reopen(&self) -> bool {
+        self.tabs.can_reopen() || (!self.incognito && !self.closed_windows.borrow().is_empty())
     }
 
     /// The icon in front of the address: what is known about the site.
     pub(super) fn open_site_info(&mut self) {
-        let Some(url) = self.tabs.active().map(|t| t.url().clone()) else {
+        let Some(tab) = self.tabs.active() else {
             return;
         };
+        let url = tab.url().clone();
+        let connection = connection(&self.fetcher, tab);
         if url.as_str() == NEW_TAB_URL {
             self.focus_omnibox();
             return;
@@ -81,7 +125,7 @@ impl App {
             .filter(|&(_, _, automatic)| !automatic)
             .map(|(name, setting, _)| (name, setting))
             .collect();
-        let entries = menus::site(&url, origin.as_deref(), &decisions);
+        let entries = menus::site(&url, connection, origin.as_deref(), &decisions);
         self.open_menu_below(entries, self.layout().site_icon(), false);
     }
 
@@ -89,10 +133,10 @@ impl App {
     pub(super) fn chrome_menu(&mut self, hit: Hit, p: Point) {
         match hit {
             Hit::Tab(i) | Hit::CloseTab(i) => {
-                let Some(id) = self.tabs.tabs().get(i).map(|t| t.id()) else {
+                if i >= self.tabs.tabs().len() {
                     return;
-                };
-                let entries = menus::tab(id, i, self.tabs.tabs().len(), self.tabs.can_reopen());
+                }
+                let entries = menus::tab(self.tabs.tabs(), i, self.can_reopen());
                 self.open_menu(entries, p);
             }
             Hit::Omnibox => {
@@ -114,6 +158,13 @@ impl App {
             MenuAction::OpenSettings => self.open_settings(),
             MenuAction::SiteSettings => {
                 let url = Url::parse(&format!("{SETTINGS_URL}#sites")).expect("static URL");
+                self.tabs.open_tab(url, OpenMode::Foreground, None, now);
+                self.request_redraw();
+            }
+            MenuAction::Certificate(host) => {
+                self.pages.set_certificate(self.fetcher.certificate(&host));
+                let url = crate::certificate::page_url(&host);
+                let url = Url::parse(&url).expect("an escaped host");
                 self.tabs.open_tab(url, OpenMode::Foreground, None, now);
                 self.request_redraw();
             }
@@ -181,6 +232,7 @@ impl App {
                 filename,
                 mime: None,
                 body: None,
+                stream: None,
                 client: Some(Box::new(client)),
                 gesture: true,
             },
@@ -218,11 +270,20 @@ impl App {
                 self.tabs.duplicate(idx, now);
                 self.omnibox.blur();
             }
+            TabAction::Pin(on) => self.tabs.pin(idx, on),
+            TabAction::Mute(on) => self.tabs.mute(idx, on),
+            TabAction::NewWindow => self.requests.push(WindowRequest::DropTab {
+                index: idx,
+                stays: false,
+                on: None,
+                at: None,
+            }),
             TabAction::Close => self.close_tab(idx),
             TabAction::CloseOthers => {
                 // (Its neighbours would take turns being shown.)
                 self.activate(idx);
-                close(self, &|i| i == idx);
+                let pins = self.tabs.pins();
+                close(self, &|i| i == idx || i < pins);
             }
             TabAction::CloseRight => {
                 if self.tabs.active_index() > idx {
