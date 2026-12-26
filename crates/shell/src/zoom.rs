@@ -4,6 +4,7 @@
 //! unit-tested; the app applies the level of the active tab's host.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use lumen_common::Url;
 
@@ -42,6 +43,8 @@ pub fn step(current: u16, up: bool) -> u16 {
 #[derive(Clone, Debug, Default)]
 pub struct ZoomMap {
     levels: HashMap<String, u16>,
+    /// Where they are written down.
+    file: Option<PathBuf>,
 }
 
 fn key(url: &Url) -> &str {
@@ -51,6 +54,56 @@ fn key(url: &Url) -> &str {
 }
 
 impl ZoomMap {
+    /// Where [`Self::load`] finds them.
+    pub fn default_path() -> Option<PathBuf> {
+        std::env::var_os("APPDATA").map(|d| Path::new(&d).join("Lumen").join("zoom.tsv"))
+    }
+
+    /// The levels written down at `file` (`host \t percent` lines).
+    pub fn load(file: PathBuf) -> ZoomMap {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let levels = text.lines().filter_map(|line| {
+            let (host, level) = line.split_once('\t')?;
+            let level = level.parse().ok()?;
+            let known = (LEVELS[0]..=LEVELS[LEVELS.len() - 1]).contains(&level);
+            known.then(|| (host.to_owned(), level))
+        });
+        ZoomMap {
+            levels: levels.collect(),
+            file: Some(file),
+        }
+    }
+
+    /// The levels for an incognito window: these, but what is changed there
+    /// is forgotten.
+    pub fn incognito(&self) -> ZoomMap {
+        ZoomMap {
+            levels: self.levels.clone(),
+            file: None,
+        }
+    }
+
+    /// Every site at the default again.
+    pub fn clear(&mut self) {
+        self.levels.clear();
+        self.save();
+    }
+
+    fn save(&self) {
+        let Some(file) = &self.file else { return };
+        let lines = self.levels.iter().map(|(host, l)| format!("{host}\t{l}\n"));
+        let result = match lines.collect::<String>() {
+            text if text.is_empty() => match std::fs::remove_file(file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+            text => crate::settings::write_atomic(file, text),
+        };
+        if let Err(e) = result {
+            eprintln!("lumen: zoom levels: {e}");
+        }
+    }
+
     /// The level for `url`'s host, `default` without an entry.
     pub fn get(&self, url: &Url, default: u16) -> u16 {
         self.levels.get(key(url)).copied().unwrap_or(default)
@@ -69,6 +122,7 @@ impl ZoomMap {
         } else {
             self.levels.insert(key(url).to_owned(), level);
         }
+        self.save();
         level
     }
 }
@@ -98,6 +152,24 @@ mod tests {
             seen.push(l);
         }
         assert_eq!(seen, LEVELS);
+    }
+
+    #[test]
+    fn levels_are_there_at_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("lumen-zoom-{}", std::process::id()));
+        let file = dir.join("zoom.tsv");
+        let a = url("https://a.test/");
+        let mut map = ZoomMap::load(file.clone());
+        map.apply(&a, ZoomStep::In, 100);
+        let mut private = map.incognito();
+        private.apply(&url("https://secret.test/"), ZoomStep::In, 100);
+        assert_eq!(private.get(&a, 100), 110);
+        let mut map = ZoomMap::load(file.clone());
+        assert_eq!(map.get(&a, 100), 110);
+        assert_eq!(map.get(&url("https://secret.test/"), 100), 100);
+        map.clear();
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

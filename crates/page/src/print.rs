@@ -190,7 +190,9 @@ impl DocState {
             .title()
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| self.doc.url.to_string());
+        let links = self.print_links();
         self.print_emit(PrintJob {
+            links,
             list: Arc::new(list),
             paper,
             area,
@@ -199,6 +201,25 @@ impl DocState {
             heads,
             title,
         });
+    }
+
+    /// The boxes of the links as laid out, with their addresses.
+    fn print_links(&self) -> Vec<(Rect, String)> {
+        let base = self.doc.base_url();
+        let mut links = Vec::new();
+        for name in ["a", "area"] {
+            for n in self.doc.elements_by_tag(name) {
+                let href = self.doc.element(n).and_then(|e| e.link_href());
+                let Some(url) = href.and_then(|h| base.join(h).ok()) else {
+                    continue;
+                };
+                if matches!(url.scheme(), "http" | "https" | "mailto" | "tel") {
+                    let rects = self.layout.visual_rects(n).into_iter();
+                    links.extend(rects.map(|r| (r, url.to_string())));
+                }
+            }
+        }
+        links
     }
 
     /// The paper of the print in progress (after [`Self::print_begin`]).
@@ -290,6 +311,7 @@ fn empty_job() -> PrintJob {
         area: Rect::new(0.0, 0.0, PrintSettings::A4.width, PrintSettings::A4.height),
         scale: 1.0,
         pages: Vec::new(),
+        links: Vec::new(),
         heads: Vec::new(),
         title: String::new(),
     }

@@ -177,7 +177,7 @@ impl DocState {
     /// document start for `#` and `#top` without such an element.
     /// Open what hides `node` until someone looks for it: closed
     /// `<details>` and `hidden=until-found`.
-    fn reveal(&mut self, node: NodeId) {
+    pub(crate) fn reveal(&mut self, node: NodeId) {
         let mut inside = node;
         let above: Vec<NodeId> = self.doc.ancestors(node).collect();
         for n in std::iter::once(node).chain(above) {

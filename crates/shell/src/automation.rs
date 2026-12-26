@@ -143,6 +143,12 @@ pub enum Command {
     PasswordUsername(String),
     /// `password-reveal`: click the bubble's Show/Hide toggle.
     PasswordReveal,
+    /// `restore yes|no`: answer "Restore pages?" (announced as
+    /// `lumen-restore: offered <windows>`).
+    Restore(bool),
+    /// `download <action> [N]`: a button of the `N`th newest download (`pause`,
+    /// `resume`, `cancel`, `retry`, `keep`, `delete`).
+    Download(crate::downloads::DownloadAction, usize),
     /// `quit`: exit the event loop.
     Quit,
 }
@@ -361,6 +367,20 @@ pub fn parse(line: &str) -> Result<Command, String> {
             .parse()
             .map(Command::Window)
             .map_err(|_| "window needs a window index".to_owned()),
+        "restore" => match rest.trim() {
+            "yes" => Ok(Command::Restore(true)),
+            "no" => Ok(Command::Restore(false)),
+            other => Err(format!("restore needs yes|no, not '{other}'")),
+        },
+        "download" => {
+            let (action, index) = rest.trim().split_once(' ').unwrap_or((rest.trim(), "0"));
+            let action = crate::downloads::DownloadAction::parse(action)
+                .ok_or_else(|| format!("no such button of a download: '{action}'"))?;
+            let index = index.trim().parse();
+            index
+                .map(|i| Command::Download(action, i))
+                .map_err(|_| "download needs a row index".to_owned())
+        }
         "quit" => Ok(Command::Quit),
         "" => Err("missing command".to_owned()),
         other => Err(format!("unknown command '{other}'")),

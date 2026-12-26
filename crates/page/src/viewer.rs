@@ -26,6 +26,13 @@ pub(crate) enum Viewer {
         img: NodeId,
         full: bool,
     },
+    /// The warning about a server that cannot prove who it is.
+    Certificate {
+        back: NodeId,
+        proceed: Option<NodeId>,
+        host: String,
+        fingerprint: [u8; 32],
+    },
 }
 
 const TREE_STYLE: &str = "\
@@ -334,6 +341,30 @@ impl Engine {
                     let next = std::mem::replace(other, shown);
                     st.doc.set_text(*text, next);
                 }
+            }
+            Some(Viewer::Certificate {
+                back,
+                proceed,
+                host,
+                fingerprint,
+            }) => {
+                let hit = |n: NodeId| {
+                    std::iter::once(target)
+                        .chain(st.doc.ancestors(target))
+                        .any(|a| a == n)
+                };
+                let event = if hit(*back) {
+                    EngineEvent::BackToSafety
+                } else if proceed.is_some_and(hit) {
+                    EngineEvent::AllowCertificate {
+                        host: host.clone(),
+                        fingerprint: *fingerprint,
+                    }
+                } else {
+                    return;
+                };
+                drop(borrowed);
+                self.emit(event);
             }
             Some(Viewer::Image { img, full }) => {
                 let (img, was_full) = (*img, *full);

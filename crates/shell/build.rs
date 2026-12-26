@@ -13,10 +13,6 @@
 //! manifest. MSVC targets let `link.exe` embed it. Without `windres` the
 //! build still succeeds (warning, toolchain manifest).
 //!
-//! GNU targets are linked with the LLD that comes with rustc: GNU ld cannot
-//! say in a program file that it is ready for shadow stacks (CET), with which
-//! the processor checks every return address of the browser process.
-//!
 //! `LUMEN_NO_SEGMENT_HEAP=1` drops only the heap setting, for A/B
 //! measurements.
 
@@ -66,17 +62,6 @@ fn main() {
         link_arg(&format!("/MANIFESTINPUT:{}", path.display()));
         return;
     }
-    match lld() {
-        Some(folder) => {
-            for arg in ["-fuse-ld=lld", "-Wl,-Xlink=-cetcompat"] {
-                link_arg(arg);
-            }
-            link_arg(&format!("-B{}", folder.display()));
-        }
-        None => println!(
-            "cargo:warning=rustc comes without ld.lld: lumen.exe runs without shadow stacks"
-        ),
-    }
     // RT_MANIFEST (24), id 1 (CREATEPROCESS_MANIFEST_RESOURCE_ID), the
     // language of the toolchain's default manifest; the application icon
     // (group 1: Explorer, taskbar and `frame::window_attributes` use it) and
@@ -100,20 +85,6 @@ fn main() {
             "cargo:warning=`{windres}` failed ({other:?}): lumen.exe keeps the toolchain's manifest (no segment heap)"
         ),
     }
-}
-
-/// The folder of rustc's `ld.lld`.
-fn lld() -> Option<PathBuf> {
-    let output = Command::new(env::var_os("RUSTC")?)
-        .args(["--print", "sysroot"])
-        .output()
-        .ok()?;
-    let sysroot = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
-    let folder = ["lib", "rustlib", &env::var("HOST").ok()?, "bin", "gcc-ld"]
-        .iter()
-        .fold(sysroot, |path, part| path.join(part));
-    let program = format!("ld.lld{}", env::consts::EXE_SUFFIX);
-    folder.join(program).exists().then_some(folder)
 }
 
 /// The resource script compiled into `default-manifest.o`.

@@ -4,6 +4,10 @@
 //! the linker does (data execution prevention, random addresses, system
 //! libraries only from System32) is in lumen-shell's `build.rs` and `main.rs`.
 //!
+//! Not set, because it costs too much: shadow stacks (a mark in the program
+//! file, which only LLD writes). They made scripts 11 % slower on a Zen 5.
+//! Helpers have them.
+//!
 //! Not set, because the process needs it: starting other processes (opening
 //! downloads and links of other programs, the helpers) and code made at run
 //! time (Explorer extensions in file dialogs and printer drivers may; Lumen

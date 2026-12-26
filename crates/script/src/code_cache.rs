@@ -38,6 +38,14 @@ fn dir() -> Option<&'static Path> {
     DIR.get().and_then(Option::as_deref)
 }
 
+/// Delete every entry.
+pub(crate) fn clear() {
+    let Some(dir) = dir() else { return };
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let _ = std::fs::remove_file(entry.path());
+    }
+}
+
 /// This build: the executable's size and modification time.
 static BUILD: LazyLock<u64> = LazyLock::new(|| {
     let mut h = DefaultHasher::new();

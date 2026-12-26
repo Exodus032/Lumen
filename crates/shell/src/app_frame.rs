@@ -144,6 +144,8 @@ impl App {
                 self.hover = Hit::Caption(b);
                 self.pressed = Hit::Caption(b);
             }
+            // (The browser's.)
+            FrameEvent::SessionEnding => {}
             FrameEvent::Click(b) => {
                 self.pressed = Hit::None;
                 self.caption_click(b);
