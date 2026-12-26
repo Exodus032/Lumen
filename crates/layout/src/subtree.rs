@@ -331,10 +331,9 @@ fn boundary_with(
         x: frame.x,
         y: frame.y,
     };
-    keep::settle(input, keeper, tree, node, origin, old, true, Some(node)).map(|laid| {
+    keep::settle(input, keeper, tree, node, origin, old, true, Some(node)).inspect(|laid| {
         // (Everything out of flow stays in a boundary.)
         debug_assert!(laid.is_some());
-        laid
     })
 }
 

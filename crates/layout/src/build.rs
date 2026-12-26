@@ -67,6 +67,9 @@ struct Pending {
     style: Arc<ComputedStyle>,
 }
 
+/// A computed style, what it was converted for and what came of it.
+type Converted = (Arc<ComputedStyle>, (Inner, bool, bool), BoxStyle);
+
 /// How many converted styles a [`Builder`] remembers.
 const RECENT: usize = 61;
 
@@ -103,7 +106,7 @@ pub(crate) struct Builder<'a> {
     /// The element whose box is wanted: built in any case.
     wanted: Option<DomId>,
     /// The last converted styles, by address.
-    recent: Vec<Option<(Arc<ComputedStyle>, (Inner, bool, bool), BoxStyle)>>,
+    recent: Vec<Option<Converted>>,
     /// Quotes start again in the box being built.
     quotes_restart: bool,
     /// Elements whose place among others decides margins in them

@@ -111,11 +111,11 @@ pub(crate) struct RubyColumn {
 /// A box's taffy style. Boxes with the same computed style share one until
 /// something about one of them is changed.
 #[derive(Clone, Debug)]
-pub(crate) struct BoxStyle(Arc<taffy::Style>);
+pub(crate) struct BoxStyle(std::rc::Rc<taffy::Style>);
 
 impl From<taffy::Style> for BoxStyle {
     fn from(style: taffy::Style) -> BoxStyle {
-        BoxStyle(Arc::new(style))
+        BoxStyle(std::rc::Rc::new(style))
     }
 }
 
@@ -129,7 +129,7 @@ impl std::ops::Deref for BoxStyle {
 
 impl std::ops::DerefMut for BoxStyle {
     fn deref_mut(&mut self) -> &mut taffy::Style {
-        Arc::make_mut(&mut self.0)
+        std::rc::Rc::make_mut(&mut self.0)
     }
 }
 

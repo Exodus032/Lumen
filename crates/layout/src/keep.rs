@@ -421,6 +421,7 @@ pub(crate) fn answer(
 /// Lay out `builder`'s box `node` for good after its size is computed:
 /// positions, records, the insides of controls, and where kept boxes come
 /// from.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn settle(
     input: &LayoutInput<'_>,
     keeper: Option<&Keeper<'_>>,
