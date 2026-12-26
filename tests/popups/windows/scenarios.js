@@ -371,3 +371,38 @@ S.elsewhere = async () => {
   const x = w.open('child.html?rel', '_blank'); await loaded(x); L('address', () => [x.location.href, x.opener === w]); x.close();
   w.close();
 };
+S.leaving = async () => {
+  // A page that is going away opens nothing; it may still reach a window there is.
+  const js = `for (const t of ['beforeunload', 'pagehide', 'visibilitychange', 'unload']) addEventListener(t, () => { let r; try { const n = open('', 'known'); r = [String(open('/child.html?' + t, '_blank')), String(open('', 'new' + t, 'width=200,height=200')), n && n !== window]; } catch (e) { r = e.name; } opener.log(t + ' ' + JSON.stringify(r)); });`;
+  window.log = t => LOG.push(t); const k = open('', 'known'); await click();
+  for (const how of ['goes', 'closes']) {
+    const w = open(child(js)); await loaded(w); await click(-1, w); LOG.push(how);
+    if (how === 'goes') { w.location.href = '/child.html?next'; await until(() => w.location.search === '?next'); await click(); }
+    w.close(); await sleep(400); await click();
+  }
+  const f = await frame(child(js.replace('opener.', 'parent.'))); LOG.push('frame'); await click(); f.remove(); await sleep(200);
+  k.close();
+};
+S.screens = async () => {
+  // Where the pointer is on the screen, seen from frames.
+  const say = `addEventListener('click', e => top.postMessage(['click', e.screenX, e.screenY, e.clientX, e.clientY], '*'));`;
+  document.body.append(Object.assign(document.createElement('style'), { textContent: 'iframe { position: fixed; z-index: 2; border: 5px solid; left: 100px; top: 50px; width: 600px; height: 500px }' }));
+  const [ox, oy] = await new Promise(r => { document.addEventListener('click', e => r([e.screenX - e.clientX, e.screenY - e.clientY]), { once: true }); need(0); });
+  for (const [label, at] of [['same', A], ['other', B]]) {
+    const deep = `const s = document.createElement('style'); s.textContent = 'iframe { position: fixed; left: 40px; top: 30px; width: 500px; height: 400px; border: 0 }'; document.head.append(s); const f = document.createElement('iframe'); f.src = ${JSON.stringify(child(say))}; document.body.append(f);`;
+    for (const [depth, js] of [['frame', say], ['inner', deep]]) {
+      const f = await frame(child(js, '', at)); await sleep(700); const m = message(); await need(-1); const e = await m;
+      L(`${label} ${depth}`, () => [e.data[1] - e.data[3] - ox, e.data[2] - e.data[4] - oy]); f.remove(); await sleep(100);
+    }
+  }
+};
+S.focus = async () => {
+  // What a tab and the one it opens are told as the new one closes, each in order. (Without a screen Chromium says nothing to a page it covers, and has small windows leave the focus where it is.)
+  const watch = (w, name) => {
+    const say = e => { if (e.target === w || e.target === w.document) LOG.push(`${name} ${e.type} ${w.document.hasFocus()} ${w.document.visibilityState}`); };
+    for (const t of ['focus', 'blur', 'pagehide', 'visibilitychange']) w.addEventListener(t, say);
+  };
+  const now = (label, ...w) => L(label, () => w.map(w => [w.document.hasFocus(), w.document.visibilityState]));
+  now('before', window); const w = open(child('')); await loaded(w); await sleep(400); now('open', window, w);
+  watch(window, 'opener'); watch(w, 'popup'); w.close(); await sleep(600); LOG.push(...LOG.splice(2).sort((a, b) => a.startsWith('opener') - b.startsWith('opener'))); now('closed', window);
+};

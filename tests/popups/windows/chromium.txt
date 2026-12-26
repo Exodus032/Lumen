@@ -369,3 +369,29 @@ between = boolean false
 ## elsewhere
 blank = ["A/run.html?elsewhere",true]
 address = ["A/child.html?rel",true]
+## leaving
+goes
+beforeunload ["null","null",true]
+pagehide ["null","null",true]
+visibilitychange ["null","null",true]
+closes
+beforeunload ["null","null",true]
+visibilitychange ["null","null",true]
+pagehide ["null","null",true]
+frame
+pagehide ["null","null",true]
+visibilitychange ["null","null",true]
+## screens
+same frame = [105,55]
+same inner = [145,85]
+other frame = [105,55]
+other inner = [145,85]
+## focus
+before = [[true,"visible"]]
+open = [[false,"hidden"],[true,"visible"]]
+popup blur false visible
+popup visibilitychange false hidden
+popup pagehide false hidden
+opener visibilitychange false visible
+opener focus true visible
+closed = [[true,"visible"]]

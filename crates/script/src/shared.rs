@@ -1506,6 +1506,11 @@ impl Shared {
         }
     }
 
+    /// The document is being left, or its window closes: it opens nothing.
+    pub(crate) fn goes_away(&self) -> bool {
+        self.dismissal.get().is_some() || self.host.borrow().context_closed(self.context)
+    }
+
     /// Transient activation: the user acted a moment ago.
     pub fn activation(&self) -> bool {
         let own = self.activated_at.get();
