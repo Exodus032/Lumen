@@ -394,6 +394,7 @@ impl Shared {
 
     fn controls(&self) -> ControlsState {
         ControlsState {
+            idle: false,
             paused: !self.playing() || self.ended.load(Ordering::Acquire),
             muted: self.muted.load(Ordering::Acquire),
             position: self.clock(),

@@ -945,12 +945,13 @@ const pump = p => {
       p.controller.close();
       return false;
     }
-    const [held, at, codes] = got;
+    const [held, at, codes, length] = got;
     p.wants--;
     countsOf(p);
     if (p.video) {
       const [format, w, h] = Q.frameInfo(held), f = plainState(held, format, w, h, fromCodes(codes));
       f.timestamp = at;
+      f.duration = length;
       p.controller.enqueue(frameOf(f));
     } else {
       const [format, rate, channels, frames] = Q.soundInfo(held);
@@ -1003,7 +1004,7 @@ class MediaStreamTrackGenerator extends MediaStreamTrack {
         if (!(chunk instanceof Kind)) throw new TypeError(`Failed to convert value to '${Kind.name}'.`);
         const k = chunk[KEY];
         if (k.closed) throw new TypeError(`${Kind.name} is closed`);
-        const used = g.video ? Q.trackFrame(g.feed, k.held, k.visible, codesOf(k.space)) : Q.trackSound(g.feed, k.held);
+        const used = g.video ? Q.trackFrame(g.feed, k.held, k.visible, codesOf(k.space), k.duration == null ? [k.timestamp] : [k.timestamp, k.duration]) : Q.trackSound(g.feed, k.held);
         chunk.close();
         if (!used) throw domErr('InvalidStateError', 'Stream closed');
       },

@@ -62,7 +62,18 @@
    copy and only four arguments in registers, the System V one splits them over
    registers. The function is private to this file and its address is not
    taken, so its convention is nobody else's business. (build.rs disables the
-   red zone, which Windows does not have.) */
+   red zone, which Windows does not have.)
+
+   Lumen patch: no stack guard here (README-patch.md, "Hardening"). Its only
+   array is the block of alloca() that it computes the size of itself. */
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11
+#define JS_CALL_UNGUARDED __attribute__((no_stack_protector))
+/* Filled in right away: not zeroed first. */
+#define JS_CALL_UNINITIALIZED __attribute__((uninitialized))
+#else
+#define JS_CALL_UNGUARDED
+#define JS_CALL_UNINITIALIZED
+#endif
 #if defined(_WIN64) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #define JS_CALL_ABI __attribute__((sysv_abi))
 #else
@@ -1449,7 +1460,7 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
 static JSValue js_call_bound_function(JSContext *ctx, JSValueConst func_obj,
                                       JSValueConst this_obj,
                                       int argc, JSValueConst *argv, int flags);
-static JS_CALL_ABI JSValue JS_CallInternal(JSContext *ctx, JSValueConst func_obj,
+static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
                                int argc, JSValueConst *argv, int flags);
 static JSValue JS_CallConstructorInternal(JSContext *ctx,
@@ -21981,7 +21992,7 @@ static no_inline JSValue js_throw_call_overflow(JSContext *ctx, JSStackFrame *sf
 }
 
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
-static JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
                                int argc, JSValueConst *argv, int flags)
 {
@@ -21989,7 +22000,8 @@ static JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst f
     JSContext *ctx;
     JSObject *p;
     JSFunctionBytecode *b;
-    JSStackFrame sf_s, *sf = &sf_s;
+    JS_CALL_UNINITIALIZED JSStackFrame sf_s;
+    JSStackFrame *sf = &sf_s;
     uint8_t *pc;
     int opcode, arg_allocated_size, i;
     JSValue *local_buf, *stack_buf, *var_buf, *arg_buf, *sp, ret_val, *pval;

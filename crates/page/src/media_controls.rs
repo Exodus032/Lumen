@@ -129,8 +129,12 @@ impl Engine {
         self.with_script(|ctx| ctx.media_control(element, action));
     }
 
-    /// Activate a button of the controls.
+    /// Activate a button of the controls (without a source they are off).
     fn media_button(&mut self, element: NodeId, part: MediaPart) {
+        let state = self.state();
+        if !state.is_some_and(|s| s.borrow().videos.contains_key(&element)) {
+            return;
+        }
         let action = match part {
             MediaPart::Play => MediaControl::TogglePlay,
             MediaPart::Mute => MediaControl::ToggleMute,

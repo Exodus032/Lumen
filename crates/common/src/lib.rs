@@ -73,6 +73,7 @@ pub mod flow;
 pub mod forms;
 pub mod frameset;
 pub mod geom;
+pub mod hash;
 pub mod image;
 pub mod integrity;
 pub mod layout;
