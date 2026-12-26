@@ -294,6 +294,44 @@ pub fn start_time(moof: &[u8], init: &Init) -> Option<f64> {
     first(Kind::Video).or_else(|| first(Kind::Audio))
 }
 
+/// When the last sample of a `moof` box ends (seconds). `next`: where each
+/// track goes on, for a `moof` that does not say.
+pub fn end_time(moof: &[u8], init: &Init, next: &mut HashMap<u32, u64>) -> Option<f64> {
+    let fragment = parse_moof(moof, 0, init, next, MAX_SAMPLES).ok()?;
+    let ends = fragment.samples.iter().filter_map(|sample| {
+        let track = init.tracks.iter().find(|t| t.id == sample.track_id)?;
+        let ticks = presented(sample, track.edit_start).saturating_add(sample.dur.into());
+        Some(ticks as f64 / f64::from(track.timescale))
+    });
+    ends.reduce(f64::max)
+}
+
+/// The offsets a `mfra` box (the index at the end of a file) has for the last
+/// `moof` of each track: the first of them.
+pub fn last_indexed(mfra: &[u8]) -> Option<u64> {
+    let header = boxes::read_header(mfra, 0)?;
+    let tables = boxes::children(mfra, header.header, mfra.len());
+    let last = tables.filter_map(|(h, body)| {
+        if &h.kind != b"tfra" {
+            return None;
+        }
+        // Version, flags, track, the sizes of three numbers, a count.
+        let wide = *body.first()? == 1;
+        let sizes = *body.get(11)?;
+        let count = u32::from_be_bytes(body.get(12..16)?.try_into().ok()?) as usize;
+        let numbers = [sizes >> 4 & 3, sizes >> 2 & 3, sizes & 3];
+        let rest: usize = numbers.iter().map(|&n| usize::from(n) + 1).sum();
+        let one = rest + if wide { 16 } else { 8 };
+        let entry = body.get(16 + count.checked_sub(1)?.checked_mul(one)?..)?;
+        Some(if wide {
+            u64::from_be_bytes(entry.get(8..16)?.try_into().ok()?)
+        } else {
+            u32::from_be_bytes(entry.get(4..8)?.try_into().ok()?).into()
+        })
+    });
+    last.min()
+}
+
 /// The decode time of `sample` in ticks, moved by the edit list. (Files can
 /// state any 64-bit time.)
 fn decoded(sample: &PendingSample, edit: i64) -> i64 {

@@ -644,7 +644,7 @@ impl<'a> Builder<'a> {
                     video: video
                         .or_else(|| e.has_attr("controls").then(lumen_common::media::no_source)),
                     controls: match e.attr("controls") {
-                        Some(_) => ControlsBar::of_video(self.doc, id),
+                        Some(_) => ControlsBar::of(self.doc, id),
                         None => ControlsBar::None,
                     },
                 });
@@ -660,7 +660,7 @@ impl<'a> Builder<'a> {
                     natural: Some((300.0, 54.0)),
                     ratio: Some(0.0),
                     video: Some(video.unwrap_or_else(lumen_common::media::no_source)),
-                    controls: ControlsBar::Audio,
+                    controls: ControlsBar::of(self.doc, id),
                 });
             }
             // A canvas is a replaced box showing its bitmap (put in the

@@ -5863,6 +5863,10 @@ I.mediaControl = (id, kind, value) => {
     if (at + 1 < all.length) all[at + 1].mode = 'showing';
   } else if (kind === 6) {
     (document.fullscreenElement === el ? document.exitFullscreen() : el.requestFullscreen()).then(undefined, () => {});
+  } else if (kind === 9) {
+    // (Those of Chrome's menu.)
+    const all = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+    el.playbackRate = all.find(r => r > s.rate) ?? all[0];
   } else if (kind === 8) {
     (PICTURE.el === el ? document.exitPictureInPicture() : el.requestPictureInPicture()).then(undefined, () => {});
   } else {
@@ -6844,6 +6848,64 @@ for (const ev of ['resize', 'scroll', 'scrollend']) {
   Object.defineProperty(VisualViewport.prototype, 'on' + ev, { get() { return getHandler(this, ev); }, set(f) { setHandler(this, ev, f); }, configurable: true });
 }
 const visualViewport = Object.create(VisualViewport.prototype);
+// `documentPictureInPicture`: a small window on top of the others, whose
+// document this one fills. There is one at a time, and it goes with the page.
+class DocumentPictureInPicture extends EventTarget { constructor() { throw new TypeError("Failed to construct 'DocumentPictureInPicture': Illegal constructor"); } }
+class DocumentPictureInPictureEvent extends Event {
+  constructor(type, init) {
+    const what = "Failed to construct 'DocumentPictureInPictureEvent': ";
+    if (arguments.length < 2) throw new TypeError(`${what}2 arguments required, but only ${arguments.length} present.`);
+    const at = what + "Failed to read the 'window' property from 'DocumentPictureInPictureEventInit': ";
+    const win = init == null ? undefined : init.window;
+    if (win === undefined) throw new TypeError(at + 'Required member is undefined.');
+    if (win === null || typeof win !== 'object' || win.window !== win) throw new TypeError(at + "Failed to convert value to 'Window'.");
+    super(type, init);
+    this[KEY] = win;
+  }
+}
+getters(DocumentPictureInPictureEvent.prototype, { window() { return this[KEY]; } });
+let onTop = null;
+const documentPictureInPicture = Object.create(DocumentPictureInPicture.prototype);
+getters(DocumentPictureInPicture.prototype, {
+  window() {
+    const w = onTop;
+    // (Its last events still find it here.)
+    if (w && w.closed) setTimeout(() => { if (onTop === w) onTop = null; }, 0);
+    return w;
+  },
+  onenter: [function () { return getHandler(this, 'enter'); }, function (f) { setHandler(this, 'enter', f); }],
+});
+defineProps(DocumentPictureInPicture.prototype, {
+  async requestWindow(options = undefined) {
+    const what = "Failed to execute 'requestWindow' on 'DocumentPictureInPicture': ";
+    const side = name => {
+      const v = options == null ? undefined : options[name];
+      if (v === undefined) return 0;
+      const n = Number(v);
+      if (!isFinite(n) || n <= -1 || n >= 2 ** 64) throw new TypeError(`${what}Failed to read the '${name}' property from 'DocumentPictureInPictureOptions': Value is outside the 'unsigned long long' value range.`);
+      return Math.trunc(n);
+    };
+    const height = side('height'), width = side('width');
+    if (N.frameIsFrame()) throw domErr('NotAllowedError', what + 'Opening a PiP window is only allowed from a top-level browsing context');
+    if (!G.isSecureContext) throw domErr('NotAllowedError', what + 'Document PiP needs a secure context');
+    if (!N.activation()[1]) throw domErr('NotAllowedError', what + 'Document PiP requires user activation');
+    if (width && !height) throw new RangeError(what + 'Height must be specified if width is specified');
+    if (height && !width) throw new RangeError(what + 'Width must be specified if height is specified');
+    const context = N.openPopup(null, '', [NaN, NaN, width || 400, height || 300, 1]);
+    if (!context) throw domErr('NotAllowedError', what + 'The window could not be opened');
+    if (onTop) onTop.close();
+    else addEventListener('pagehide', () => { if (onTop) onTop.close(); });
+    I.loadChunk('wc');
+    const win = onTop = I.windowOf(context);
+    setTimeout(() => {
+      const e = new DocumentPictureInPictureEvent('enter', { bubbles: true, window: win });
+      e[I.EV].trusted = true;
+      dispatch(documentPictureInPicture, e);
+    }, 0);
+    return win;
+  },
+});
+for (const C of [DocumentPictureInPicture, DocumentPictureInPictureEvent]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
 // `screen.orientation`: a landscape desktop display that never rotates.
 class ScreenOrientation extends EventTarget { constructor() { illegal(); } }
 getters(ScreenOrientation.prototype, { type() { return 'landscape-primary'; }, angle() { return 0; } });
@@ -8793,7 +8855,7 @@ I.assign(I, { SnapEvent, AnimationEvent, TransitionEvent, checkMediaLists, print
   FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, FormDataEvent });
 Object.setPrototypeOf(MediaQueryList.prototype, I.handlerProxy);
 const webkitFrames = { webkitRequestAnimationFrame(callback) { return I.requestFrame(callback); }, webkitCancelAnimationFrame(id) { G.cancelAnimationFrame(id); } };
-({ CompositionEvent, DragEvent, IdleDeadline, DOMStringList, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, PerformanceTiming, ...webkitFrames, BeforeUnloadEvent, FormDataEvent, MediaQueryListEvent, SecurityPolicyViolationEvent, VisualViewport, visualViewport, Navigator, PluginArray, MimeTypeArray, Plugin, MimeType, NavigatorUAData, Screen, Crypto, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformancePaintTiming,
+({ DocumentPictureInPicture, DocumentPictureInPictureEvent, documentPictureInPicture, CompositionEvent, DragEvent, IdleDeadline, DOMStringList, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, PerformanceTiming, ...webkitFrames, BeforeUnloadEvent, FormDataEvent, MediaQueryListEvent, SecurityPolicyViolationEvent, VisualViewport, visualViewport, Navigator, PluginArray, MimeTypeArray, Plugin, MimeType, NavigatorUAData, Screen, Crypto, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformancePaintTiming,
   SnapEvent, EventCounts, PerformanceServerTiming, PerformanceElementTiming, InputDeviceCapabilities, TextEvent, Storage, MediaQueryList, screen, crypto, CryptoKey, SubtleCrypto, CSS, Location, History, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DataTransfer,
   AnimationEvent, TransitionEvent, FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, CookieStore, CookieChangeEvent, cookieStore,
   ScreenOrientation, SpeechSynthesis, SpeechSynthesisUtterance, speechSynthesis, External, external, BarProp, locationbar: barProp, menubar: barProp, personalbar: barProp, scrollbars: barProp, statusbar: barProp, toolbar: barProp, Clipboard, StorageManager, PerformanceNavigation,

@@ -2435,6 +2435,7 @@ impl ScriptContext for JsContext {
             MediaControl::ToggleFullscreen => (6u8, 0.0),
             MediaControl::NextCaptions => (7u8, 0.0),
             MediaControl::TogglePicture => (8u8, 0.0),
+            MediaControl::NextSpeed => (9u8, 0.0),
         };
         let raw = element.index() as u32;
         self.run(|ctx, i| {

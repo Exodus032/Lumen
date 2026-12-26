@@ -288,3 +288,57 @@ fn removing_a_focused_popup_fires_focusout_before_it_leaves() {
         f.errors()
     );
 }
+
+/// `documentPictureInPicture`: one window on top of the others, for a page
+/// the user has touched (errors and order as measured in Chromium).
+#[test]
+fn a_page_gets_one_window_on_top() {
+    let mut f = fixture();
+    f.run(
+        "window.said = [];
+         documentPictureInPicture.onenter = e => said.push(['enter', e.window === documentPictureInPicture.window, e.bubbles, e.constructor.name].join(' '));
+         window.ask = o => documentPictureInPicture.requestWindow(o).then(w => said.push('window ' + (w === documentPictureInPicture.window)), e => said.push(e.name + ': ' + e.message.split(': ')[1]));
+         window.told = () => said.splice(0).join();",
+    );
+    f.run("ask()");
+    assert_eq!(
+        f.eval("told()"),
+        "NotAllowedError: Document PiP requires user activation"
+    );
+    let body = f.host.borrow().doc.body().unwrap();
+    let press = |f: &mut Fixture| {
+        let event = DomEvent {
+            event_type: "mousedown",
+            bubbles: true,
+            cancelable: true,
+            detail: EventDetail::Mouse(MouseDetail {
+                pos: Point::ZERO,
+                button: MouseButton::Left,
+                buttons: 1,
+                modifiers: Modifiers::default(),
+                related: None,
+                click_count: 1,
+                movement: Point::ZERO,
+            }),
+        };
+        f.ctx.dispatch_event(EventTarget::Node(body), &event);
+    };
+    press(&mut f);
+    f.run("ask({ width: 300 })");
+    assert_eq!(
+        f.eval("told()"),
+        "RangeError: Height must be specified if width is specified"
+    );
+    f.run("ask({ width: 300, height: 200 })");
+    settle(&mut f);
+    assert_eq!(
+        f.eval("told()"),
+        "window true,enter true true DocumentPictureInPictureEvent"
+    );
+    let shape = f.host.borrow().shapes.last().copied().flatten().unwrap();
+    assert_eq!(
+        (shape.width, shape.height, shape.x, shape.on_top),
+        (Some(300), Some(200), None, true)
+    );
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}

@@ -179,12 +179,17 @@ pub trait VideoSurface: Send + Sync {
 pub enum ControlsBar {
     #[default]
     None,
-    Audio,
+    Audio {
+        speed: bool,
+    },
     /// With a fullscreen button, and where there are `captions`, or the video
     /// may have a window of its own (`picture`), one for that.
     Video {
         captions: bool,
         picture: bool,
+        /// `controlslist` may take these two away.
+        speed: bool,
+        fullscreen: bool,
     },
 }
 
@@ -193,11 +198,27 @@ impl ControlsBar {
     pub const VIDEO: ControlsBar = ControlsBar::Video {
         captions: false,
         picture: true,
+        speed: true,
+        fullscreen: true,
     };
+    pub const AUDIO: ControlsBar = ControlsBar::Audio { speed: true };
 
-    /// The bar of the `<video controls>` element `video`.
-    pub fn of_video(doc: &Document, video: NodeId) -> ControlsBar {
-        let captions = doc.children(video).any(|child| {
+    /// The bar of the `<video controls>` or `<audio controls>` `element`.
+    pub fn of(doc: &Document, element: NodeId) -> ControlsBar {
+        let Some(e) = doc.element(element) else {
+            return ControlsBar::None;
+        };
+        let list = e.attr("controlslist").unwrap_or("");
+        let allows = |no: &str| {
+            !list
+                .split_ascii_whitespace()
+                .any(|word| word.eq_ignore_ascii_case(no))
+        };
+        let speed = allows("noplaybackrate");
+        if !e.is("video") {
+            return ControlsBar::Audio { speed };
+        }
+        let captions = doc.children(element).any(|child| {
             doc.element(child).is_some_and(|e| {
                 e.is("track")
                     && e.attr("kind").is_none_or(|k| {
@@ -205,10 +226,12 @@ impl ControlsBar {
                     })
             })
         });
-        let picture = doc
-            .element(video)
-            .is_some_and(|e| !e.has_attr("disablepictureinpicture"));
-        ControlsBar::Video { captions, picture }
+        ControlsBar::Video {
+            captions,
+            picture: !e.has_attr("disablepictureinpicture"),
+            speed,
+            fullscreen: allows("nofullscreen"),
+        }
     }
 }
 
@@ -219,6 +242,8 @@ pub enum MediaPart {
     Timeline,
     Volume,
     Mute,
+    /// How fast it plays; each press takes the next speed.
+    Speed,
     Captions,
     /// A window of its own.
     Picture,
@@ -226,11 +251,12 @@ pub enum MediaPart {
 }
 
 impl MediaPart {
-    pub const ALL: [MediaPart; 7] = [
+    pub const ALL: [MediaPart; 8] = [
         MediaPart::Play,
         MediaPart::Timeline,
         MediaPart::Volume,
         MediaPart::Mute,
+        MediaPart::Speed,
         MediaPart::Captions,
         MediaPart::Picture,
         MediaPart::Fullscreen,
@@ -246,6 +272,8 @@ pub struct ControlsState {
     pub duration: f64,
     /// `0.0..=1.0`, whether or not it is muted.
     pub volume: f64,
+    /// 1.0: normal speed.
+    pub rate: f64,
     /// A caption track is showing.
     pub captions: bool,
     /// The control drawn with a focus ring.
@@ -274,6 +302,7 @@ impl VideoSurface for NoSource {
         ControlsState {
             paused: true,
             volume: 1.0,
+            rate: 1.0,
             idle: true,
             ..ControlsState::default()
         }
@@ -1709,7 +1738,57 @@ pub const CONTROLS_HEIGHT: f32 = 36.0;
 const CONTROLS_WIDE: f32 = 260.0;
 /// A narrower one has no button for a window of its own.
 const CONTROLS_WIDEST: f32 = 340.0;
+/// ... and a narrower one than this none for the speed.
+const CONTROLS_SPEED: f32 = 400.0;
 const VOLUME_WIDTH: f32 = 48.0;
+const SPEED_WIDTH: f32 = 44.0;
+/// The times make room for a timeline of this width.
+const TRACK_LEAST: f32 = 60.0;
+/// Of the times and the speed, CSS px.
+pub const CONTROLS_FONT: f32 = 12.0;
+
+/// `1:02:03` or `2:03`.
+fn clock(seconds: f64) -> String {
+    let all = if seconds.is_finite() {
+        seconds.max(0.0) as u64
+    } else {
+        0
+    };
+    let (hours, minutes, seconds) = (all / 3600, all / 60 % 60, all % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+/// How much room the times of a film of `duration` need, whatever they are.
+fn time_width(duration: f64) -> f32 {
+    let one = clock(duration).len();
+    // (A live one has no end to show.)
+    let chars = if duration.is_infinite() {
+        "0:00:00".len()
+    } else {
+        2 * one + 3
+    };
+    chars as f32 * CONTROLS_FONT * 0.56 + 6.0
+}
+
+impl ControlsState {
+    /// What the bar says about the time: `0:12 / 1:02`.
+    pub fn time(&self) -> String {
+        if self.duration.is_infinite() {
+            clock(self.position)
+        } else {
+            format!("{} / {}", clock(self.position), clock(self.duration))
+        }
+    }
+
+    /// ... and about the speed: `1.5×`.
+    pub fn speed(&self) -> String {
+        format!("{}×", (self.rate * 100.0).round() / 100.0)
+    }
+}
 
 /// Native controls geometry, shared by the rasterizer (drawing) and the page
 /// (hit testing). All rectangles are in document px.
@@ -1717,10 +1796,15 @@ const VOLUME_WIDTH: f32 = 48.0;
 pub struct ControlsLayout {
     pub bar: Rect,
     pub play: Rect,
+    /// Where it is and how long it takes ([`ControlsState::time`]); empty
+    /// without room for it.
+    pub time: Rect,
     pub track: Rect,
     /// The volume slider (empty in a narrow bar).
     pub volume: Rect,
     pub mute: Rect,
+    /// Empty where `controlslist` says so and in all but a wide bar.
+    pub speed: Rect,
     /// Empty without caption tracks and in a narrow bar.
     pub captions: Rect,
     /// The button for a window of its own; only in a wide bar.
@@ -1736,6 +1820,7 @@ impl ControlsLayout {
             MediaPart::Timeline => self.track,
             MediaPart::Volume => self.volume,
             MediaPart::Mute => self.mute,
+            MediaPart::Speed => self.speed,
             MediaPart::Captions => self.captions,
             MediaPart::Picture => self.picture,
             MediaPart::Fullscreen => self.fullscreen,
@@ -1751,10 +1836,17 @@ impl ControlsLayout {
 }
 
 /// Controls geometry for a media element's content box.
-pub fn controls_layout(content: Rect, bar: ControlsBar) -> ControlsLayout {
-    let (video, captioned, pictured) = match bar {
-        ControlsBar::Video { captions, picture } => (true, captions, picture),
-        ControlsBar::Audio | ControlsBar::None => (false, false, false),
+/// `duration`: of the film, for the room its times take.
+pub fn controls_layout(content: Rect, bar: ControlsBar, duration: f64) -> ControlsLayout {
+    let (full, captioned, pictured, speedy) = match bar {
+        ControlsBar::Video {
+            captions,
+            picture,
+            speed,
+            fullscreen,
+        } => (fullscreen, captions, picture, speed),
+        ControlsBar::Audio { speed } => (false, false, false, speed),
+        ControlsBar::None => (false, false, false, false),
     };
     let height = CONTROLS_HEIGHT.min(content.height.max(0.0));
     let bar = Rect::new(
@@ -1771,7 +1863,7 @@ pub fn controls_layout(content: Rect, bar: ControlsBar) -> ControlsLayout {
         end -= width;
         Rect::new(end, bar.y, width, height)
     };
-    let fullscreen = if wide && video {
+    let fullscreen = if wide && full {
         take(button)
     } else {
         Rect::ZERO
@@ -1786,11 +1878,23 @@ pub fn controls_layout(content: Rect, bar: ControlsBar) -> ControlsLayout {
     } else {
         Rect::ZERO
     };
+    let speed = if speedy && bar.width >= CONTROLS_SPEED && height >= CONTROLS_HEIGHT {
+        take(SPEED_WIDTH)
+    } else {
+        Rect::ZERO
+    };
     let mute = take(button);
     let volume = if wide { take(VOLUME_WIDTH) } else { Rect::ZERO };
     let inset = 8.0_f32.min((bar.width - 2.0 * button) / 2.0).max(0.0);
-    let track_x = play.x + button + inset;
-    let track_w = (end - inset - track_x).max(0.0);
+    let mut track_x = play.x + button + inset;
+    let mut track_w = (end - inset - track_x).max(0.0);
+    let mut time = Rect::new(play.x + button, bar.y, time_width(duration), height);
+    if height >= CONTROLS_HEIGHT && track_w - time.width >= TRACK_LEAST {
+        track_x += time.width;
+        track_w -= time.width;
+    } else {
+        time = Rect::ZERO;
+    }
     let track = Rect::new(
         track_x,
         bar.y + inset.min(height / 2.0),
@@ -1800,9 +1904,11 @@ pub fn controls_layout(content: Rect, bar: ControlsBar) -> ControlsLayout {
     ControlsLayout {
         bar,
         play,
+        time,
         track,
         volume,
         mute,
+        speed,
         captions,
         picture,
         fullscreen,
@@ -1870,35 +1976,64 @@ mod tests {
 
     #[test]
     fn controls_fit_small_and_large_boxes() {
-        let l = controls_layout(Rect::new(10.0, 20.0, 300.0, 200.0), ControlsBar::VIDEO);
+        let l = controls_layout(
+            Rect::new(10.0, 20.0, 300.0, 200.0),
+            ControlsBar::VIDEO,
+            62.0,
+        );
         assert_eq!(l.bar, Rect::new(10.0, 184.0, 300.0, 36.0));
         assert_eq!(l.play, Rect::new(10.0, 184.0, 36.0, 36.0));
         assert_eq!(l.fullscreen, Rect::new(274.0, 184.0, 36.0, 36.0));
         assert_eq!(l.mute, Rect::new(238.0, 184.0, 36.0, 36.0));
         assert_eq!(l.volume.max_x(), l.mute.x);
         assert!(l.track.x >= l.play.max_x() && l.track.max_x() <= l.volume.x);
-        assert!(l.captions.is_empty());
+        assert!(l.captions.is_empty() && l.speed.is_empty());
+        assert!(l.time.is_empty(), "no room beside the timeline");
 
-        let whole = Rect::new(10.0, 20.0, 360.0, 200.0);
+        let whole = Rect::new(10.0, 20.0, 500.0, 200.0);
         let captioned = ControlsBar::Video {
             captions: true,
             picture: true,
+            speed: true,
+            fullscreen: true,
         };
-        let l = controls_layout(whole, captioned);
+        let l = controls_layout(whole, captioned, 62.0);
         assert_eq!(l.captions.max_x(), l.picture.x);
         assert_eq!(l.picture.max_x(), l.fullscreen.x);
-        assert_eq!(l.mute.max_x(), l.captions.x);
+        assert_eq!(l.mute.max_x(), l.speed.x);
+        assert_eq!(l.speed.max_x(), l.captions.x);
+        assert!(l.time.x == l.play.max_x() && l.track.x >= l.time.max_x());
         assert_eq!(l.parts().collect::<Vec<_>>(), MediaPart::ALL);
 
         // `<audio>` has nothing to show full screen.
-        let l = controls_layout(Rect::new(10.0, 20.0, 300.0, 54.0), ControlsBar::Audio);
+        let l = controls_layout(Rect::new(10.0, 20.0, 300.0, 54.0), ControlsBar::AUDIO, 62.0);
         assert_eq!(l.mute, Rect::new(274.0, 38.0, 36.0, 36.0));
         assert_eq!(l.parts().next_back(), Some(MediaPart::Mute));
+        assert!(!l.time.is_empty());
 
-        let l = controls_layout(Rect::new(0.0, 0.0, 20.0, 10.0), ControlsBar::VIDEO);
+        let l = controls_layout(Rect::new(0.0, 0.0, 20.0, 10.0), ControlsBar::VIDEO, 62.0);
         assert_eq!(l.bar, Rect::new(0.0, 0.0, 20.0, 10.0));
         assert_eq!(l.track.width, 0.0);
         assert!(l.track.height >= 0.0);
         assert!(l.volume.is_empty() && l.fullscreen.is_empty());
+    }
+    #[test]
+    fn the_bar_tells_the_time_and_the_speed() {
+        let state = |position, duration, rate| {
+            let s = ControlsState {
+                position,
+                duration,
+                rate,
+                ..ControlsState::default()
+            };
+            (s.time(), s.speed())
+        };
+        assert_eq!(state(12.9, 62.0, 1.0), ("0:12 / 1:02".into(), "1×".into()));
+        assert_eq!(
+            state(3723.0, 36_000.0, 1.25),
+            ("1:02:03 / 10:00:00".into(), "1.25×".into())
+        );
+        assert_eq!(state(65.0, f64::INFINITY, 0.5).0, "1:05");
+        assert_eq!(state(0.0, f64::NAN, 1.0).0, "0:00 / 0:00");
     }
 }
