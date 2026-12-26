@@ -1467,6 +1467,7 @@ impl Card {
             size: codec.size()?,
             shown: shared.surface.0.shown(),
             late: self.pace.late,
+            rate: self.pace.rate,
             heavy: matches!(codec, Codec::Hevc { .. }),
         })
     }

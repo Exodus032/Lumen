@@ -20,6 +20,9 @@ const LEAST: u64 = 640 * 360;
 const FIRST: u64 = 3840 * 2160;
 /// Of the smallest one that joins others, or whose decoder is as costly.
 const JOINS: u64 = 1920 * 1080;
+/// Pixels a second that make one of [`JOINS`] worth the driver: 1080p with 60
+/// pictures a second takes most of a processor core, on the card a sixth.
+const BUSY: u64 = 1920 * 1080 * 45;
 /// How often to look whether a game runs.
 const LOOK: Duration = Duration::from_secs(2);
 
@@ -85,6 +88,8 @@ pub struct Wish {
     pub shown: Option<(u32, u32)>,
     /// The processor does not keep up with it.
     pub late: bool,
+    /// Pictures a second; 0 = not known yet.
+    pub rate: u32,
     /// Its ordinary decoder needs as much memory as the driver (HEVC: 107 MB
     /// for 1080p, 146 MB with ten bits; H.264 and VP9: 30 to 40).
     pub heavy: bool,
@@ -99,7 +104,7 @@ impl Wish {
         }
         let least = if self.late {
             LEAST
-        } else if others || self.heavy {
+        } else if others || self.heavy || all * u64::from(self.rate) >= BUSY {
             JOINS
         } else {
             FIRST
@@ -208,6 +213,7 @@ mod tests {
             size: (height * 16 / 9, height),
             shown: None,
             late: false,
+            rate: 0,
             heavy: false,
         }
     }
@@ -259,6 +265,15 @@ mod tests {
             ..wish(1080)
         };
         assert!(places.claim(heavy).is_some());
+        // So is one with many pictures a second.
+        let fast = |height, rate| Wish {
+            rate,
+            ..wish(height)
+        };
+        assert!(places.claim(fast(1080, 30)).is_none());
+        assert!(places.claim(fast(720, 60)).is_none());
+        assert!(places.claim(fast(1080, 60)).is_some());
+        assert!(places.claim(fast(1440, 30)).is_some());
         assert!(places.claim(wish(1440)).is_none());
         assert!(places.claim(wish(2160)).is_some());
     }

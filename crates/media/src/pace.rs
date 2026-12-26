@@ -10,6 +10,8 @@ pub struct Pace {
     /// Bad spans in a row.
     bad: u32,
     pub late: bool,
+    /// Pictures a second in the last span; 0 = not known yet.
+    pub rate: u32,
 }
 
 impl Pace {
@@ -34,6 +36,8 @@ impl Pace {
         }
         self.from = Some((now, shown, dropped));
         let (all, lost) = (shown.wrapping_sub(all), dropped.wrapping_sub(lost));
+        let millis = now.duration_since(since).as_millis() as u64;
+        self.rate = (u64::from(all.wrapping_add(lost)) * 1000 / millis) as u32;
         // (A tenth of the pictures.)
         self.bad = if lost >= 3 && u64::from(lost) * 10 > u64::from(all) + u64::from(lost) {
             self.bad + 1
@@ -61,7 +65,9 @@ mod tests {
             }
             pace.late
         };
-        assert!(!run(&mut Pace::default(), true, &|_| 2));
+        let mut pace = Pace::default();
+        assert!(!run(&mut pace, true, &|_| 2));
+        assert_eq!(pace.rate, 60);
         // The computer was busy for a moment.
         assert!(!run(&mut Pace::default(), true, &|i| [0, 30]
             [usize::from(i % 8 < 2)]));
