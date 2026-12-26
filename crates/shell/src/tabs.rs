@@ -201,6 +201,8 @@ pub struct Tab {
     /// URL of the document the live engine shows, whatever the tab is
     /// navigating to; `None` before the first one.
     committed_url: Option<Url>,
+    /// That is an error page.
+    failed: bool,
     /// That document's origin: who the tab is for messages, dialogs and
     /// windows it opens (opaque without a document and for error pages).
     origin: Origin,
@@ -296,6 +298,7 @@ impl Tab {
             find: FindBar::default(),
             committed: false,
             committed_url: None,
+            failed: false,
             origin: Origin::new_opaque(),
             pending: Pending::None,
             sandbox: Sandbox::NONE,
@@ -397,12 +400,26 @@ impl Tab {
         }
     }
 
+    /// It shows that its page did not load (but not for its certificate: then
+    /// there is a site).
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
+    /// A new tab nothing was done with.
+    pub fn is_untouched(&self) -> bool {
+        self.url().as_str() == NEW_TAB_URL
+            && !self.session.can_go_back()
+            && !self.session.can_go_forward()
+    }
+
     /// What opens this tab again at the next start.
     pub fn saved(&self) -> SavedTab {
         SavedTab {
             url: self.url().clone(),
             initiator: self.session.current().initiator.clone(),
             sandbox: self.sandbox,
+            title: self.title.clone(),
         }
     }
 
@@ -414,6 +431,7 @@ impl Tab {
     /// The engine is gone, and with it the document's identity.
     fn forget_document(&mut self) {
         self.committed_url = None;
+        self.failed = false;
         self.origin = Origin::new_opaque();
         self.pending = Pending::None;
         self.internal = false;
@@ -587,6 +605,14 @@ struct ClosedTab {
     session_storage: SessionStorage,
     sandbox: Sandbox,
     index: usize,
+    at: Instant,
+}
+
+/// A closed window, for Ctrl+Shift+T like a closed tab.
+pub struct ClosedWindow {
+    tabs: Vec<ClosedTab>,
+    active: usize,
+    pub at: Instant,
 }
 
 impl TabManager {
@@ -703,7 +729,7 @@ impl TabManager {
         )
     }
 
-    /// Open the tabs of `session` (not empty) in this empty window. Only the
+    /// Open the tabs of `session` (not empty) after those of this window. Only the
     /// active one loads while the cap on live engines is one.
     /// `storages`: their `sessionStorage`, as far as it was saved.
     pub fn open_session(
@@ -713,20 +739,25 @@ impl TabManager {
         now: Instant,
     ) {
         let SavedSession { tabs, active } = session;
+        let before = self.tabs.len();
         let storages = Some(storages).filter(|s| s.len() == tabs.len());
         let mut storages = storages.into_iter().flatten();
         let mut tabs: Vec<(SavedTab, Option<SessionStorage>)> =
             tabs.into_iter().map(|tab| (tab, storages.next())).collect();
         let mut open = |(tab, storage): (SavedTab, _), mode, position| {
             let (initiator, sandbox) = (tab.initiator, tab.sandbox);
-            self.open_tab_with(
+            let idx = self.open_tab_with(
                 tab.url, mode, position, now, None, initiator, sandbox, storage,
             );
+            let opened = &mut self.tabs[idx];
+            if !opened.is_live() {
+                opened.title = tab.title;
+            }
         };
         open(tabs.remove(active), OpenMode::Foreground, None);
         for (i, tab) in tabs.into_iter().enumerate() {
             let position = if i < active { i } else { i + 1 };
-            open(tab, OpenMode::Background, Some(position));
+            open(tab, OpenMode::Background, Some(before + position));
         }
     }
 
@@ -784,6 +815,65 @@ impl TabManager {
         tab.sandbox = closed.sandbox;
         self.insert_tab(tab, OpenMode::Foreground, Some(closed.index), now);
         true
+    }
+
+    /// When the last tab was closed that Ctrl+Shift+T opens.
+    pub fn last_closed(&self) -> Option<Instant> {
+        self.closed.last().map(|c| c.at)
+    }
+
+    /// "Clear browsing data": no closed tab comes back.
+    pub fn forget_closed(&mut self) {
+        self.closed.clear();
+    }
+
+    /// What this window has open, to have it again; `None`: only empty tabs.
+    pub fn as_closed(&self, now: Instant) -> Option<ClosedWindow> {
+        if self.tabs.iter().all(Tab::is_untouched) {
+            return None;
+        }
+        let closed = |(index, t): (usize, &Tab)| {
+            let mut session = t.session.clone();
+            session.current_mut().scroll = t.scroll;
+            ClosedTab {
+                session,
+                session_storage: t.session_storage.copy(),
+                sandbox: t.sandbox,
+                index,
+                at: now,
+            }
+        };
+        Some(ClosedWindow {
+            tabs: self.tabs.iter().enumerate().map(closed).collect(),
+            active: self.active,
+            at: now,
+        })
+    }
+
+    /// Open a closed window's tabs in this empty one. (The active one last:
+    /// only that loads.)
+    pub fn reopen_window(&mut self, window: ClosedWindow, now: Instant) {
+        let max_live = std::mem::replace(&mut self.max_live, 0);
+        for closed in window.tabs {
+            let url = closed.session.current().url.clone();
+            let mut tab = Tab::new(TabId::fresh(), url, now);
+            tab.session = closed.session;
+            tab.session_storage = closed.session_storage;
+            tab.sandbox = closed.sandbox;
+            self.insert_tab(tab, OpenMode::Background, None, now);
+        }
+        self.max_live = max_live;
+        self.active = window.active.min(self.tabs.len().saturating_sub(1));
+        self.activate(self.active, now);
+    }
+
+    /// Close an untouched tab that made room for others.
+    pub fn discard_blank(&mut self, id: TabId, now: Instant) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == id)
+            && self.tabs.len() > 1
+        {
+            self.remove_tab(idx, now, false);
+        }
     }
 
     /// Whether Ctrl+Shift+T has a tab to open.
@@ -1401,9 +1491,7 @@ impl TabManager {
         self.shutdown_tab(idx, EngineCommand::Shutdown);
         let mut tab = self.tabs.remove(idx);
         // Remembered for Ctrl+Shift+T unless it never left the new-tab page.
-        let blank = tab.url().as_str() == NEW_TAB_URL
-            && !tab.session.can_go_back()
-            && !tab.session.can_go_forward();
+        let blank = tab.is_untouched();
         if remember && !blank {
             tab.session.current_mut().scroll = tab.scroll;
             if self.closed.len() == MAX_CLOSED {
@@ -1414,6 +1502,7 @@ impl TabManager {
                 session_storage: tab.session_storage,
                 sandbox: tab.sandbox,
                 index: idx,
+                at: now,
             });
         }
         if self.tabs.is_empty() && self.small {
@@ -2325,6 +2414,8 @@ impl TabManager {
                 t.origin = origin;
                 false
             }
+            // (The window's.)
+            EngineEvent::AllowCertificate { .. } | EngineEvent::BackToSafety => false,
             EngineEvent::PdfViewer => {
                 t.pdf_viewer = true;
                 false
@@ -2392,10 +2483,11 @@ impl TabManager {
                 log_load("failed", id);
                 true
             }
-            EngineEvent::LoadFailed { url, .. } => {
+            EngineEvent::LoadFailed { url, error } => {
                 // An error page: shown for `url`, but nobody's document.
                 t.forget_document();
                 t.committed_url = Some(url);
+                t.failed = !matches!(error, Error::Certificate(_));
                 t.pending_entry = false;
                 t.document = 0;
                 t.loading = false;

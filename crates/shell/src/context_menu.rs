@@ -75,6 +75,8 @@ pub enum MenuAction {
     OpenSettings,
     /// The settings' "Site settings" section.
     SiteSettings,
+    /// About the certificate this host showed.
+    Certificate(String),
     Tab(TabId, TabAction),
     /// Ctrl+`char` in the omnibox.
     Omnibox(char),

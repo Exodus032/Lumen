@@ -680,7 +680,7 @@ mod win {
         PostMessageW, SM_CXSIZEFRAME, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WM_CLOSE, WM_NCCALCSIZE,
         WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-        WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WNDPROC, WS_THICKFRAME,
+        WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_QUERYENDSESSION, WNDPROC, WS_THICKFRAME,
     };
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::{ResizeDirection, Window};
@@ -1087,6 +1087,10 @@ mod win {
             WM_NCLBUTTONUP if on_max => {
                 update(hwnd, |s| s.max.release());
                 0
+            }
+            WM_QUERYENDSESSION => {
+                update(hwnd, |_| Some(FrameEvent::SessionEnding));
+                forward()
             }
             WM_NCDESTROY => {
                 // SAFETY: restoring the original procedure on our window.

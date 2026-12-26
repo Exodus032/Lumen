@@ -22,14 +22,14 @@
 //!   its scroll offset); the engine learns the scroll offset only for script
 //!   (`scrollY`, viewport-relative rects) via [`EngineCommand::ScrollPosition`].
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::display::DisplayList;
 use crate::forms::SelectedFile;
 use crate::geom::{EdgeSizes, Point, Rect, Size};
-use crate::net::Initiator;
+use crate::net::{BodyPart, Initiator, ResponseHead};
 use crate::security::Sandbox;
 use crate::style::{Color, ColorScheme, Cursor};
 use crate::web_storage::SessionStorage;
@@ -1070,6 +1070,14 @@ pub enum EngineEvent {
     /// The document's title changed (`<title>` parsed, `document.title`
     /// set). `""`: the title went away (removed by script); show the URL.
     TitleChanged(String),
+    /// The user goes on to `host` although it could not prove who it is (from
+    /// the browser's own warning).
+    AllowCertificate {
+        host: String,
+        fingerprint: [u8; 32],
+    },
+    /// The user does not.
+    BackToSafety,
     /// The icon of a loaded top-level document, again whenever it changes.
     SiteIcon(SiteIconEvent),
     FrameReady(Frame),
@@ -1276,6 +1284,43 @@ pub enum EngineEvent {
     Exited,
 }
 
+/// A body that still arrives: for the first who takes it.
+#[derive(Clone, Debug)]
+pub struct BodyStream {
+    parts: Arc<Mutex<Option<Receiver<BodyPart>>>>,
+    /// Its length, if the server told.
+    pub total: Option<u64>,
+    /// Its version (`ETag`, `Last-Modified`), if a part of it can be asked
+    /// for by its address.
+    pub validator: Option<String>,
+    /// Its address brings it again (it was no form's answer).
+    pub again: bool,
+}
+
+impl BodyStream {
+    pub fn new(parts: Receiver<BodyPart>, head: &ResponseHead, again: bool) -> BodyStream {
+        BodyStream {
+            parts: Arc::new(Mutex::new(Some(parts))),
+            total: head.length(),
+            validator: head.validator().filter(|_| again),
+            again,
+        }
+    }
+
+    pub fn take(&self) -> Option<Receiver<BodyPart>> {
+        self.parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
+impl PartialEq for BodyStream {
+    fn eq(&self, other: &BodyStream) -> bool {
+        Arc::ptr_eq(&self.parts, &other.parts)
+    }
+}
+
 /// A file to save (see [`EngineEvent::Download`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DownloadRequest {
@@ -1289,6 +1334,8 @@ pub struct DownloadRequest {
     /// The already fetched body (navigation downloads); `None`: fetch `url`
     /// (same-origin, `blob:` or `data:` links with `download`).
     pub body: Option<Arc<Vec<u8>>>,
+    /// The body on its way (a navigation's that became a download).
+    pub stream: Option<BodyStream>,
     /// The document that asked: `url` is fetched as its navigation, not as
     /// the user's (`None`: the browser's own download).
     pub client: Option<Box<crate::net::Client>>,
@@ -1321,15 +1368,32 @@ impl DownloadRequest {
             .map(|c| match c {
                 '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
                 c if c.is_control() => '_',
+                // (Turning the reading direction makes one ending look like
+                // another.)
+                '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '_',
                 c => c,
             })
             .collect();
         let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
         if trimmed.is_empty() {
-            "download".to_owned()
-        } else {
-            trimmed.to_owned()
+            return "download".to_owned();
         }
+        let (stem, ext) = match trimmed.rfind('.') {
+            Some(i) if i > 0 && trimmed.len() - i <= 32 => trimmed.split_at(i),
+            _ => (trimmed, ""),
+        };
+        // Names of devices are no files on Windows.
+        let device = stem.split('.').next().unwrap_or(stem).trim_end();
+        let device = device.to_ascii_lowercase();
+        let numbered = |kind: &str| {
+            let n = device.strip_prefix(kind);
+            n.is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+        };
+        let reserved = matches!(device.as_str(), "con" | "prn" | "aux" | "nul")
+            || numbered("com")
+            || numbered("lpt");
+        let stem: String = stem.chars().take(180).collect();
+        format!("{}{stem}{ext}", if reserved { "_" } else { "" })
     }
 }
 

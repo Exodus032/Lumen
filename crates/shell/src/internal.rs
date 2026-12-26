@@ -222,6 +222,8 @@ pub struct Pages {
     icons: Arc<Mutex<Icons>>,
     /// The session's downloads for `about:downloads`, newest first.
     downloads: Mutex<Vec<DownloadRow>>,
+    /// What `about:certificate` shows.
+    certificate: Mutex<Option<lumen_net::ShownCertificate>>,
     /// The normal profile's site permissions ("Site settings").
     permissions: Mutex<Option<Arc<lumen_common::permissions::PermissionStore>>>,
     /// The normal profile's saved passwords and addresses ("Passwords",
@@ -293,6 +295,7 @@ impl Pages {
             top_sites: Mutex::default(),
             icons: Arc::default(),
             downloads: Mutex::default(),
+            certificate: Mutex::default(),
             permissions: Mutex::default(),
             autofill: Mutex::default(),
         }
@@ -319,6 +322,7 @@ impl Pages {
             top_sites: Mutex::default(),
             icons: Arc::new(Mutex::new(Icons::incognito(Arc::clone(&self.icons)))),
             downloads: Mutex::default(),
+            certificate: Mutex::default(),
             // Site settings show (and edit) the normal profile's decisions.
             permissions: Mutex::new(self.permissions()),
             // Saved passwords and addresses are shared with incognito
@@ -379,6 +383,11 @@ impl Pages {
     /// The downloads `about:downloads` shows (newest first).
     pub fn set_downloads(&self, rows: Vec<DownloadRow>) {
         *lock(&self.downloads) = rows;
+    }
+
+    /// The certificate the user wants to see.
+    pub fn set_certificate(&self, shown: Option<lumen_net::ShownCertificate>) {
+        *lock(&self.certificate) = shown;
     }
 
     /// Whether `url` is bookmarked (the omnibox star).
@@ -579,6 +588,13 @@ impl Fetcher for Pages {
                     let body = listing::downloads_body(&lock(&self.downloads));
                     return Ok(self.page(&request.url, "Downloads", &body));
                 }
+                "certificate" => {
+                    let host = query_value(&request.url, "host");
+                    let shown = lock(&self.certificate);
+                    let shown = shown.as_ref().filter(|s| s.host == host);
+                    let body = crate::certificate::body(&host, shown);
+                    return Ok(self.page(&request.url, "Certificate", &body));
+                }
                 "credits" => {
                     let (title, body) = crate::credits::page(request.url.query());
                     return Ok(self.page(&request.url, &esc(&title), &body));
@@ -697,6 +713,7 @@ impl Pages {
              <a class=\"item\" href=\"#startup\">On startup</a>\
              <a class=\"item\" href=\"#search\">Search engine</a>\
              <a class=\"item\" href=\"#privacy\">Privacy and security</a>\
+             <a class=\"item\" href=\"#downloads\">Downloads</a>\
              <a class=\"item\" href=\"#passwords\">Passwords</a>\
              <a class=\"item\" href=\"#addresses\">Addresses</a>\
              <a class=\"item\" href=\"#sites\">Site settings</a>\
@@ -716,6 +733,7 @@ impl Pages {
         startup_section(&mut html, &s, rev);
         search_section(&mut html, &s, rev);
         privacy_section(&mut html, &s, rev);
+        downloads_section(&mut html, &s, rev);
         self.passwords_section(&mut html, &s, rev);
         self.addresses_section(&mut html, &s, rev);
         self.sites_section(&mut html);
@@ -1355,6 +1373,29 @@ fn search_section(html: &mut String, s: &Settings, rev: u64) {
     form_end(html);
 }
 
+fn downloads_section(html: &mut String, s: &Settings, rev: u64) {
+    html.push_str("<section id=\"downloads\"><h2>Downloads</h2>");
+    form_start(html, "downloads", rev);
+    let usual = crate::downloads::download_dir(|k| std::env::var_os(k));
+    let usual = usual.map(|p| p.display().to_string()).unwrap_or_default();
+    let _ = write!(
+        html,
+        "<p class=\"row\"><label>Location<br>\
+         <input class=\"wide\" type=\"text\" name=\"download_folder\" value=\"{}\" \
+         placeholder=\"{}\"></label></p>",
+        esc(&s.download_folder),
+        esc(&usual)
+    );
+    checkbox(
+        html,
+        "ask_download",
+        s.ask_download,
+        "Ask where to save each file before downloading",
+        "",
+    );
+    form_end(html);
+}
+
 fn privacy_section(html: &mut String, s: &Settings, rev: u64) {
     html.push_str("<section id=\"privacy\"><h2>Privacy and security</h2>");
     form_start(html, "privacy", rev);
@@ -1390,8 +1431,19 @@ fn privacy_section(html: &mut String, s: &Settings, rev: u64) {
     html.push_str(
         "<p class=\"label\" id=\"clear\">Clear browsing data</p>\
          <form method=\"get\" action=\"about:settings\">\
-         <input type=\"hidden\" name=\"action\" value=\"clear\">",
+         <input type=\"hidden\" name=\"action\" value=\"clear\">\
+         <p class=\"row\"><label>Time range ",
     );
+    let ranges = [
+        ("1", "Last hour"),
+        ("24", "Last 24 hours"),
+        ("168", "Last 7 days"),
+        ("672", "Last 4 weeks"),
+        ("0", "All time"),
+    ];
+    let ranges = ranges.map(|(value, label)| (value.to_owned(), label.to_owned()));
+    select(html, "hours", &ranges, "0");
+    html.push_str("</label></p>");
     for (value, label, checked) in [
         (
             "history",
@@ -1403,8 +1455,8 @@ fn privacy_section(html: &mut String, s: &Settings, rev: u64) {
             "Cookies and site data (signs you out of most sites)",
             false,
         ),
-        ("cache", "Cached files", true),
         ("downloads", "Download history (the files stay)", false),
+        ("cache", "Cached files", true),
         (
             "sites",
             "Site settings (permissions sites were given or denied)",
@@ -1413,6 +1465,11 @@ fn privacy_section(html: &mut String, s: &Settings, rev: u64) {
         ("passwords", "Passwords and other sign-in data", false),
         ("autofill", "Autofill form data and addresses", false),
     ] {
+        if value == "cache" {
+            html.push_str(
+                "<p class=\"row muted small\">Always cleared completely, whatever the time range:</p>",
+            );
+        }
         let _ = write!(
             html,
             "<p class=\"row\"><label><input type=\"checkbox\" name=\"what\" value=\"{value}\"{}> {}</label></p>",

@@ -985,6 +985,7 @@ impl Engine {
             filename,
             mime,
             body: Some(body),
+            stream: None,
             client: None,
             gesture: true,
         }));

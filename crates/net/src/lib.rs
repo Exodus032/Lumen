@@ -50,6 +50,7 @@
 
 mod alt_svc;
 mod cache;
+mod certs;
 mod cookie;
 #[cfg(test)]
 mod damaged;
@@ -58,6 +59,7 @@ mod h2;
 mod h2_loopback;
 mod h3;
 mod hpack;
+mod hsts;
 mod huffman;
 mod local;
 mod proxy;
@@ -70,23 +72,28 @@ mod tcp;
 
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 pub use lumen_common::fetch::MAX_REDIRECTS;
 use lumen_common::fetch::{SiteContext, Walk, method_name};
 use lumen_common::net::{
-    CHROME_UA_BRANDS, CacheMode, Client, Destination, EventSourceConn, EventSourceRequest,
-    FetchStream, FetchTiming, Fetcher, Initiator, Method, Mode, Request, Response, ResponseHead,
-    SameSite, Tainting, WebSocketConn, WebSocketRequest, user_agent_for, uses_chrome_ua,
+    BodyPart, CHROME_UA_BRANDS, CacheMode, Client, Destination, EventSourceConn,
+    EventSourceRequest, FetchStream, FetchTiming, Fetcher, Initiator, Method, Mode, Request,
+    Response, ResponseHead, SameSite, Tainting, WebSocketConn, WebSocketRequest, user_agent_for,
+    uses_chrome_ua,
 };
+use lumen_common::net_error::NetCode;
 use lumen_common::prefs::{EnginePrefs, Prefs};
 use lumen_common::{Error, Result, Url, site};
 use ureq::http::{HeaderName, HeaderValue};
 
 use crate::cache::MemoryCache;
+pub use crate::certs::Shown as ShownCertificate;
 pub use crate::cookie::CookieIn;
 use crate::cookie::Jar;
+use crate::hsts::Hsts;
 
 /// Maximum (decoded) body size of any response: 32 MiB.
 pub const BODY_LIMIT: usize = 32 * 1024 * 1024;
@@ -130,6 +137,8 @@ pub struct NetFetcher {
     alt_svc: Mutex<alt_svc::AltSvcCache>,
     /// `altsvc.tsv` next to the cookie file, when persistence is enabled.
     alt_svc_file: Option<PathBuf>,
+    /// Sites to visit over HTTPS only.
+    hsts: Mutex<Hsts>,
     /// How the last responses came, by requested URL (newest last).
     /// By initiator and URL: what one origin may see, another may not.
     timings: Mutex<std::collections::VecDeque<(String, FetchTiming)>>,
@@ -175,6 +184,7 @@ impl NetFetcher {
             blobs: Mutex::default(),
             alt_svc: Mutex::default(),
             alt_svc_file: None,
+            hsts: Mutex::default(),
             timings: Mutex::default(),
         }
     }
@@ -193,9 +203,12 @@ impl NetFetcher {
         self.forget_servers();
     }
 
-    /// Drop alternative services (and their file) and TLS session tickets: a
-    /// server can know a client again by either.
+    /// Drop the sites that want HTTPS only, alternative services (and their
+    /// file) and TLS session tickets: a
+    /// server can know a client again by any of them.
     fn forget_servers(&self) {
+        self.hsts().clear();
+        self.tcp.certs().forget();
         self.alt_svc().clear();
         if let Some(path) = &self.alt_svc_file {
             self.alt_svc().save(path, Instant::now());
@@ -212,7 +225,14 @@ impl NetFetcher {
     /// file ("Clear browsing data": cookies); with them everything else that
     /// identifies this profile to servers.
     pub fn clear_cookies(&self) {
-        self.jar().clear();
+        self.jar().clear(0);
+        self.save_cookies();
+        self.forget_servers();
+    }
+
+    /// The same for the cookies made since `from` (Unix seconds).
+    pub fn clear_cookies_since(&self, from: u64) {
+        self.jar().clear(from);
         self.save_cookies();
         self.forget_servers();
     }
@@ -234,12 +254,28 @@ impl NetFetcher {
         let alt_path = path.with_file_name("altsvc.tsv");
         fetcher.alt_svc().load(&alt_path, Instant::now());
         fetcher.alt_svc_file = Some(alt_path);
+        *fetcher.hsts() = Hsts::load(path.with_file_name("hsts.tsv"));
         fetcher
     }
 
     /// The default cookie file, `%APPDATA%\\Lumen\\cookies.tsv`, or `None`.
     pub fn default_cookie_file() -> Option<PathBuf> {
         std::env::var_os("APPDATA").map(|d| Path::new(&d).join("Lumen").join("cookies.tsv"))
+    }
+
+    fn hsts(&self) -> MutexGuard<'_, Hsts> {
+        self.hsts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What `host` showed to prove who it is, on the last connection made.
+    pub fn certificate(&self, host: &str) -> Option<ShownCertificate> {
+        self.tcp.certs().shown(host)
+    }
+
+    /// The user goes on to `host` although its certificate is not good; until
+    /// the browser closes, and for this certificate only.
+    pub fn allow_certificate(&self, host: &str, fingerprint: [u8; 32]) {
+        self.tcp.certs().allow(host, fingerprint);
     }
 
     fn jar(&self) -> MutexGuard<'_, Jar> {
@@ -253,7 +289,7 @@ impl NetFetcher {
         let mut jar = self.jar();
         cookies
             .iter()
-            .filter(|cookie| jar.insert((*cookie).clone()))
+            .filter(|cookie| jar.insert((*cookie).clone(), 0))
             .count()
     }
 
@@ -263,7 +299,7 @@ impl NetFetcher {
             return;
         };
         let mut text = String::new();
-        for c in self.jar().persistent() {
+        for (c, created) in self.jar().persistent() {
             let same_site = match c.same_site {
                 SameSite::Unspecified => "",
                 SameSite::None => "none",
@@ -271,7 +307,7 @@ impl NetFetcher {
                 SameSite::Strict => "strict",
             };
             text.push_str(&format!(
-                "{}{}\t{}\t{}\t{}\t{}\t{}\t{}\t{same_site}\n",
+                "{}{}\t{}\t{}\t{}\t{}\t{}\t{}\t{same_site}\t{created}\n",
                 if c.domain_suffixed { "." } else { "" },
                 c.domain,
                 c.path,
@@ -294,10 +330,10 @@ impl NetFetcher {
     /// Load cookies from a file written by [`NetFetcher::save_cookies`];
     /// lines it would not write are skipped.
     pub fn load_cookies(&self, reader: impl BufRead) {
-        let mut cookies = Vec::new();
+        let mut jar = self.jar();
         for line in reader.lines().map_while(std::result::Result::ok) {
             let cols: Vec<&str> = line.split('\t').collect();
-            // Files of older versions have no `SameSite` column.
+            // Files of older versions have no `SameSite` column, or no last one.
             let (Ok([domain, path, name, value, expires, secure, http_only]), same_site) = (
                 <[&str; 7]>::try_from(&cols[..cols.len().min(7)]),
                 &cols[cols.len().min(7)..],
@@ -308,6 +344,10 @@ impl NetFetcher {
                 "0" => Some(false),
                 "1" => Some(true),
                 _ => None,
+            };
+            let (same_site, created) = match same_site {
+                [same_site, created, ..] => (&[*same_site][..], created.parse().unwrap_or(0)),
+                other => (other, 0),
             };
             let same_site = match same_site {
                 [] | [""] => SameSite::Unspecified,
@@ -321,7 +361,7 @@ impl NetFetcher {
             else {
                 continue;
             };
-            cookies.push(CookieIn {
+            let cookie = CookieIn {
                 domain_suffixed: domain.starts_with('.'),
                 domain: domain.strip_prefix('.').unwrap_or(domain).to_owned(),
                 path: path.to_owned(),
@@ -331,9 +371,9 @@ impl NetFetcher {
                 secure,
                 http_only,
                 same_site,
-            });
+            };
+            jar.insert(cookie, created);
         }
-        self.import_cookies(&cookies);
     }
     fn cache(&self) -> MutexGuard<'_, MemoryCache> {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
@@ -403,6 +443,20 @@ impl NetFetcher {
             self.invalidate(&walk);
         }
         let (walk, hop, sent) = self.follow(request, walk, true)?;
+        if let Some(divert) = &request.divert
+            && hop.status != 204
+        {
+            let head = ResponseHead {
+                url: walk.url.clone(),
+                status: hop.status,
+                headers: hop.headers.clone(),
+                tainting: walk.tainting,
+            };
+            if let Some(parts) = (divert.0)(&head) {
+                pump(hop, parts);
+                return Err(Error::Diverted);
+            }
+        }
         if unsafe_method {
             self.invalidate(&walk);
         }
@@ -456,6 +510,11 @@ impl NetFetcher {
         let prefs = self.prefs.get();
         let mut redirects = Some(0);
         loop {
+            if request.destination == Destination::Document
+                && let Some(secure) = self.hsts().upgrade(&walk.url)
+            {
+                walk.url = secure;
+            }
             let partition = partition(request, &walk);
             if let Some(names) = walk.preflight() {
                 let hop = self.send(
@@ -504,6 +563,13 @@ impl NetFetcher {
                 &walk.url,
                 hop.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             );
+            if walk.url.scheme() == "https"
+                && let Some(header) = hop.header("strict-transport-security")
+                && let Some(host) = walk.url.host_str()
+                && self.certificate(host).is_none_or(|c| c.problem.is_none())
+            {
+                self.hsts().learn(&walk.url, header);
+            }
             walk.check_response(&hop.headers)?;
             if !walk.redirect(hop.status, hop.header("location"))? {
                 self.remember_timing(request, &walk, &hop, started, redirects.unwrap_or(0));
@@ -553,6 +619,38 @@ impl NetFetcher {
     /// over the origin's HTTP/2 connection when its server speaks `h2`,
     /// otherwise over HTTP/1.1.
     fn send(&self, x: &Exchange<'_>, buffered: bool) -> Result<Hop> {
+        self.send_once(x, buffered).map_err(|error| {
+            let proxied = self.proxy.is_some();
+            match &error {
+                Error::Connection(NetCode::CertInvalid) => {
+                    let host = x.url.host_str().unwrap_or_default();
+                    let host = host.trim_start_matches('[').trim_end_matches(']');
+                    let port = x.url.port_or_known_default().unwrap_or(443);
+                    match self.tcp.certs().refused(host, port) {
+                        Some(mut bad) => {
+                            bad.strict = self.hsts().applies(host);
+                            Error::Certificate(Box::new(bad))
+                        }
+                        None => error,
+                    }
+                }
+                // (With a proxy only the proxy is ever connected to.)
+                Error::Connection(NetCode::ConnectionRefused | NetCode::NameNotResolved)
+                    if proxied =>
+                {
+                    Error::Connection(NetCode::ProxyConnectionFailed)
+                }
+                Error::Connection(NetCode::NameNotResolved | NetCode::AddressUnreachable)
+                    if offline() =>
+                {
+                    Error::Connection(NetCode::InternetDisconnected)
+                }
+                _ => error,
+            }
+        })
+    }
+
+    fn send_once(&self, x: &Exchange<'_>, buffered: bool) -> Result<Hop> {
         for (name, value) in &x.headers {
             HeaderName::from_bytes(name.as_bytes())
                 .map(drop)
@@ -823,7 +921,7 @@ fn read_response(request: &Request, walk: Walk<'_>, mut res: Hop) -> Result<Resp
         let capacity = declared.map_or(0, |len| len.min(1 << 20) as usize);
         let mut body = Vec::with_capacity(capacity);
         let h2 = res.is_h2();
-        if let Err(e) = res.reader().read_to_end(&mut body) {
+        if let Err(e) = res.reader(BODY_LIMIT as u64).read_to_end(&mut body) {
             // A truncated compressed body (often an empty one labelled
             // gzip) keeps what was decoded, as in Chrome.
             match read_error(h2, e) {
@@ -889,21 +987,25 @@ impl Hop {
         matches!(self.body, HopBody::H2(_))
     }
 
-    /// The decoded body, limited to [`BODY_LIMIT`]; map errors with
+    /// The decoded body, at most `limit` bytes; map errors with
     /// [`read_error`].
-    fn reader(&mut self) -> Box<dyn Read + '_> {
+    fn reader(&mut self, limit: u64) -> Box<dyn Read + '_> {
         match &mut self.body {
-            HopBody::H1(body) => Box::new(body.with_config().limit(BODY_LIMIT as u64).reader()),
+            HopBody::H1(body) => Box::new(body.with_config().limit(limit).reader()),
             HopBody::H1Coded(body, coding) => {
                 let coding: &'static str = coding;
-                let raw = body.with_config().limit(BODY_LIMIT as u64).reader();
+                let raw = body.with_config().limit(limit).reader();
                 Box::new(H2Reader {
                     inner: content_decoder(coding, raw),
                     encoding: Some(coding),
                     total: 0,
+                    limit,
                 })
             }
-            HopBody::H2(reader) => Box::new(reader),
+            HopBody::H2(reader) => {
+                reader.limit = limit;
+                Box::new(reader)
+            }
             HopBody::H3(body) => Box::new(body),
         }
     }
@@ -999,7 +1101,8 @@ struct H2Reader<'a> {
     inner: Box<dyn Read + Send + 'a>,
     /// The content coding being decoded, if any.
     encoding: Option<&'static str>,
-    total: usize,
+    total: u64,
+    limit: u64,
 }
 
 impl Read for H2Reader<'_> {
@@ -1013,8 +1116,8 @@ impl Read for H2Reader<'_> {
                 _ => e,
             }
         })?;
-        self.total += n;
-        if self.total > BODY_LIMIT {
+        self.total += n as u64;
+        if self.total > self.limit {
             return Err(std::io::Error::other(h2::BodyError(Error::TooLarge)));
         }
         Ok(n)
@@ -1034,6 +1137,7 @@ fn h2_body(
         inner: Box::new(body),
         encoding: None,
         total: 0,
+        limit: BODY_LIMIT as u64,
     };
     if method == Method::Head || matches!(status, 204 | 304) {
         return plain(body);
@@ -1051,6 +1155,35 @@ fn h2_body(
         inner,
         encoding: Some(encoding),
         total: 0,
+        limit: BODY_LIMIT as u64,
+    }
+}
+
+/// Send the body of `hop` to `parts` on a thread of its own; it ends when
+/// nobody takes it any more.
+fn pump(mut hop: Hop, parts: SyncSender<BodyPart>) {
+    let failed = parts.clone();
+    let spawned = std::thread::Builder::new()
+        .name("lumen-body".to_owned())
+        .stack_size(512 << 10)
+        .spawn(move || {
+            let h2 = hop.is_h2();
+            let mut reader = hop.reader(u64::MAX);
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let part = match reader.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => Ok(buf[..n].to_vec()),
+                    Err(e) => Err(read_error(h2, e)),
+                };
+                let last = part.is_err();
+                if parts.send(part).is_err() || last {
+                    return;
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        let _ = failed.try_send(Err(Error::Io(e.to_string())));
     }
 }
 
@@ -1099,7 +1232,9 @@ impl NetFetcher {
         out: &mut dyn FetchStream,
     ) -> Result<()> {
         let key = Self::cache_key(request, &walk);
-        if let Some(hit) = self.cached(request, &mut walk, &key) {
+        if !request.to_file
+            && let Some(hit) = self.cached(request, &mut walk, &key)
+        {
             return stream_buffered(hit, out);
         }
         let unsafe_method = !matches!(request.method, Method::Get | Method::Head | Method::Options);
@@ -1137,11 +1272,16 @@ impl NetFetcher {
         if request.method == Method::Head || matches!(status, 204 | 304) {
             return Ok(());
         }
-        if declared.is_some_and(|len| len > BODY_LIMIT as u64) {
+        let limit = if request.to_file {
+            u64::MAX
+        } else {
+            BODY_LIMIT as u64
+        };
+        if declared.is_some_and(|len| len > limit) {
             return Err(Error::TooLarge);
         }
         let h2 = res.is_h2();
-        let mut reader = res.reader();
+        let mut reader = res.reader(limit);
         let mut buf = vec![0u8; 32 * 1024];
         loop {
             let n = reader.read(&mut buf).map_err(|e| read_error(h2, e))?;
@@ -1545,8 +1685,64 @@ fn log_http3(url: &Url, protocol: &str, elapsed: Duration) {
     }
 }
 
+/// This computer has no route to the internet. (Nothing is sent.)
+fn offline() -> bool {
+    let reaches = |own: &str, there: &str| {
+        std::net::UdpSocket::bind(own).is_ok_and(|s| s.connect(there).is_ok())
+    };
+    !reaches("0.0.0.0:0", "192.0.2.1:9") && !reaches("[::]:0", "[2001:db8::1]:9")
+}
+
+/// What a failed connection means.
+fn code_of(error: &(dyn std::error::Error + 'static)) -> Option<NetCode> {
+    use std::io::ErrorKind as K;
+    let mut at = Some(error);
+    while let Some(e) = at {
+        if let Some(tls) = e.downcast_ref::<rustls::Error>() {
+            return Some(match tls {
+                rustls::Error::InvalidCertificate(_) => NetCode::CertInvalid,
+                _ => NetCode::SslProtocolError,
+            });
+        }
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            if let Some(inner) = io.get_ref()
+                && let Some(code) = code_of(inner)
+            {
+                return Some(code);
+            }
+            // (WSAHOST_NOT_FOUND, WSATRY_AGAIN, WSANO_RECOVERY, WSANO_DATA.)
+            if matches!(io.raw_os_error(), Some(11001..=11004)) {
+                return Some(NetCode::NameNotResolved);
+            }
+            return match io.kind() {
+                K::ConnectionRefused => Some(NetCode::ConnectionRefused),
+                K::ConnectionReset => Some(NetCode::ConnectionReset),
+                K::ConnectionAborted | K::BrokenPipe => Some(NetCode::ConnectionClosed),
+                K::UnexpectedEof => Some(NetCode::EmptyResponse),
+                K::HostUnreachable | K::NetworkUnreachable | K::NetworkDown => {
+                    Some(NetCode::AddressUnreachable)
+                }
+                _ => None,
+            };
+        }
+        at = e.source();
+    }
+    None
+}
+
 fn map_ureq_error(error: ureq::Error) -> Error {
     use std::io::ErrorKind;
+    let code = match &error {
+        ureq::Error::HostNotFound => Some(NetCode::NameNotResolved),
+        ureq::Error::Rustls(e) => code_of(e),
+        ureq::Error::Io(e) if !matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+            code_of(e)
+        }
+        _ => None,
+    };
+    if let Some(code) = code {
+        return Error::Connection(code);
+    }
     match error {
         ureq::Error::Timeout(_) => Error::Timeout,
         ureq::Error::BodyExceedsLimit(_) => Error::TooLarge,

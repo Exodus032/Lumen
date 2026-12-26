@@ -917,6 +917,8 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::PointerLock(_) => "PointerLock",
             EngineEvent::Memory(_) => "Memory",
             EngineEvent::PdfViewer => "PdfViewer",
+            EngineEvent::AllowCertificate { .. } => "AllowCertificate",
+            EngineEvent::BackToSafety => "BackToSafety",
             EngineEvent::EvalResult(_) => "EvalResult",
         })
         .collect()

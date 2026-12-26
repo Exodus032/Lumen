@@ -901,6 +901,7 @@ impl Engine {
                     filename,
                     mime: None,
                     body: None,
+                    stream: None,
                     client: Some(Box::new(client)),
                     gesture: true,
                 }));

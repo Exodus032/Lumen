@@ -80,6 +80,7 @@ pub mod matrix;
 pub mod media;
 pub mod msg;
 pub mod net;
+pub mod net_error;
 pub mod permissions;
 pub mod planes;
 pub mod prefs;

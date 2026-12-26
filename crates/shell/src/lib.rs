@@ -47,6 +47,7 @@ pub mod autofill;
 mod automation;
 mod bubble;
 mod caret;
+mod certificate;
 mod chrome;
 pub mod clipboard;
 mod context_menu;

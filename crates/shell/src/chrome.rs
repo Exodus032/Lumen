@@ -18,7 +18,7 @@ use lumen_common::Url;
 
 use crate::context_menu::{self, ContextMenu, MenuEntry};
 use crate::dialog::Dialog;
-use crate::downloads::{BubbleHit, BubbleLayout, Download, DownloadState};
+use crate::downloads::{BubbleHit, BubbleLayout, Download, DownloadAction};
 use crate::find::{FindBar, FindHit, FindLayout};
 use crate::frame::{self, CaptionButton, CaptionLayout, CaptionState};
 use crate::menus::Connection;
@@ -1223,7 +1223,7 @@ fn push_connection(list: &mut DisplayList, c: Point, connection: Connection, col
                 color,
             );
         }
-        Connection::File | Connection::Browser => {
+        Connection::File | Connection::Browser | Connection::Failed => {
             fill(-2.5, -2.5, 5.0, 1.0, 0.0);
             fill(-2.5, 0.5, 5.0, 1.0, 0.0);
             push_outline(
@@ -2034,16 +2034,21 @@ pub fn build_downloads_bubble(
         theme.surface_text,
     );
     for (i, (row, item)) in layout.rows.iter().zip(items).enumerate() {
-        if matches!(hover, Some(BubbleHit::Row(r) | BubbleHit::Button(r)) if r == i) {
+        let (row, buttons) = (row.rect, &row.buttons);
+        let over = match hover {
+            Some(BubbleHit::Button(r, action)) if r == i => Some(action),
+            _ => None,
+        };
+        if over.is_some() || hover == Some(BubbleHit::Row(i)) {
             list.push(DisplayItem::Rect {
-                rect: *row,
+                rect: row,
                 color: theme.button_hover,
                 radii: CornerRadii::uniform(4.0),
             });
         }
-        let button = BubbleLayout::button(*row);
         let text_x = row.x + 12.0;
-        let text_w = (button.x - 8.0 - text_x).max(0.0);
+        let end = buttons.first().map_or(row.max_x() - 4.0, |b| b.1.x);
+        let text_w = (end - 8.0 - text_x).max(0.0);
         let name = ellipsize(text, &item.name, &fonts.omnibox, text_w);
         let name_line = Rect::new(text_x, row.y + 8.0, text_w, 20.0);
         push_shaped(
@@ -2054,7 +2059,10 @@ pub fn build_downloads_bubble(
             name_line,
             theme.surface_text,
         );
-        let status = ellipsize(text, &item.status_text(), &fonts.small, text_w);
+        // (The buttons are pictures: the line says what the one under the
+        // pointer does.)
+        let status = over.map_or_else(|| item.status_text(), |a| a.label().to_owned());
+        let status = ellipsize(text, &status, &fonts.small, text_w);
         let status_line = Rect::new(text_x, row.y + 30.0, text_w, 16.0);
         push_shaped(
             &mut list,
@@ -2064,32 +2072,77 @@ pub fn build_downloads_bubble(
             status_line,
             theme.surface_muted,
         );
-        let c = Point::new(
-            button.x + button.width / 2.0,
-            button.y + button.height / 2.0,
-        );
-        let has_button = match item.state {
-            DownloadState::Complete | DownloadState::InProgress => true,
-            DownloadState::Failed(_) | DownloadState::Canceled => false,
-        };
-        if has_button && hover == Some(BubbleHit::Button(i)) {
-            list.push(DisplayItem::Rect {
-                rect: button,
-                color: theme.surface_line,
-                radii: CornerRadii::uniform(4.0),
-            });
-        }
-        match item.state {
-            DownloadState::Complete => push_folder(&mut list, c, theme.icon),
-            DownloadState::InProgress => list.push(DisplayItem::Icon {
-                rect: Rect::new(c.x - 5.0, c.y - 5.0, 10.0, 10.0),
-                icon: Icon::Close,
-                color: theme.icon,
-            }),
-            DownloadState::Failed(_) | DownloadState::Canceled => {}
+        for &(action, button) in buttons {
+            if over == Some(action) {
+                list.push(DisplayItem::Rect {
+                    rect: button,
+                    color: theme.surface_line,
+                    radii: CornerRadii::uniform(4.0),
+                });
+            }
+            push_download_action(&mut list, action, button, text, theme, fonts);
         }
     }
     list
+}
+
+fn push_download_action(
+    list: &mut DisplayList,
+    action: DownloadAction,
+    button: Rect,
+    text: &dyn TextSystem,
+    theme: &Theme,
+    fonts: &Fonts,
+) {
+    let c = Point::new(
+        button.x + button.width / 2.0,
+        button.y + button.height / 2.0,
+    );
+    let color = theme.icon;
+    match action {
+        DownloadAction::ShowInFolder => push_folder(list, c, color),
+        DownloadAction::Cancel => list.push(DisplayItem::Icon {
+            rect: Rect::new(c.x - 5.0, c.y - 5.0, 10.0, 10.0),
+            icon: Icon::Close,
+            color,
+        }),
+        DownloadAction::Pause => {
+            for x in [-4.0, 1.0] {
+                list.push(DisplayItem::Rect {
+                    rect: Rect::new(c.x + x, c.y - 5.0, 3.0, 10.0),
+                    color,
+                    radii: CornerRadii::uniform(1.0),
+                });
+            }
+        }
+        DownloadAction::Resume => {
+            list.push(DisplayItem::PushClipPolygon {
+                points: [(-4.0, -6.0), (6.0, 0.0), (-4.0, 6.0)]
+                    .map(|(x, y)| Point::new(c.x + x, c.y + y))
+                    .to_vec()
+                    .into(),
+            });
+            list.push(DisplayItem::Rect {
+                rect: Rect::new(c.x - 6.0, c.y - 6.0, 12.0, 12.0),
+                color,
+                radii: CornerRadii::ZERO,
+            });
+            list.push(DisplayItem::PopClip);
+        }
+        DownloadAction::Retry => {
+            push_centered(list, text, "\u{21BB}", &fonts.icon, button, color);
+        }
+        DownloadAction::Keep | DownloadAction::Delete => {
+            let label = text.shape(action.label(), &fonts.small);
+            let x = c.x - label.width / 2.0;
+            let color = if action == DownloadAction::Keep {
+                theme.surface_muted
+            } else {
+                theme.accent
+            };
+            push_shaped(list, &label, &fonts.small, x, button, color);
+        }
+    }
 }
 
 /// The transient zoom bubble under the omnibox's right end: the level and a
@@ -2191,8 +2244,37 @@ pub fn build_permission_prompt(
     theme: &Theme,
     fonts: &Fonts,
 ) -> DisplayList {
-    use crate::permissions::{PromptHit, button_label};
-    let rect = layout.rect;
+    let labels = |&(answer, r)| (crate::permissions::button_label(answer, layout.stacked), r);
+    let buttons: Vec<(&str, Rect)> = layout.buttons.iter().map(labels).collect();
+    let lines: Vec<(&str, Rect)> = lines.iter().copied().zip(layout.lines.clone()).collect();
+    build_question(
+        layout.rect,
+        (title, layout.title),
+        layout.close,
+        &lines,
+        &buttons,
+        hover,
+        text,
+        theme,
+        fonts,
+    )
+}
+
+/// Draw a question in `rect`: its title, a close mark, lines and buttons.
+/// Rasterize with `scroll = rect.origin()`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_question(
+    rect: Rect,
+    (title, title_area): (&str, Rect),
+    close: Rect,
+    lines: &[(&str, Rect)],
+    buttons: &[(&str, Rect)],
+    hover: Option<crate::permissions::PromptHit>,
+    text: &dyn TextSystem,
+    theme: &Theme,
+    fonts: &Fonts,
+) -> DisplayList {
+    use crate::permissions::PromptHit;
     let mut list = DisplayList::new(rect.size(), theme.surface);
     list.push(DisplayItem::Border {
         rect,
@@ -2201,32 +2283,29 @@ pub fn build_permission_prompt(
         styles: Edges::all(BorderStyle::Solid),
         radii: CornerRadii::ZERO,
     });
-    let shaped = ellipsize(text, title, &fonts.omnibox, layout.title.width);
+    let shaped = ellipsize(text, title, &fonts.omnibox, title_area.width);
     push_shaped(
         &mut list,
         &shaped,
         &fonts.omnibox,
-        layout.title.x,
-        layout.title,
+        title_area.x,
+        title_area,
         theme.surface_text,
     );
     if hover == Some(PromptHit::Close) {
         list.push(DisplayItem::Rect {
-            rect: layout.close,
+            rect: close,
             color: theme.button_hover,
             radii: CornerRadii::uniform(4.0),
         });
     }
-    let c = Point::new(
-        layout.close.x + layout.close.width / 2.0,
-        layout.close.y + layout.close.height / 2.0,
-    );
+    let c = Point::new(close.x + close.width / 2.0, close.y + close.height / 2.0);
     list.push(DisplayItem::Icon {
         rect: Rect::new(c.x - 5.0, c.y - 5.0, 10.0, 10.0),
         icon: Icon::Close,
         color: theme.icon,
     });
-    for (line, r) in lines.iter().zip(&layout.lines) {
+    for (line, r) in lines {
         let shaped = ellipsize(text, line, &fonts.omnibox, r.width);
         push_shaped(
             &mut list,
@@ -2237,7 +2316,7 @@ pub fn build_permission_prompt(
             theme.surface_muted,
         );
     }
-    for (i, &(answer, r)) in layout.buttons.iter().enumerate() {
+    for (i, &(label, r)) in buttons.iter().enumerate() {
         if hover == Some(PromptHit::Button(i)) {
             list.push(DisplayItem::Rect {
                 rect: r,
@@ -2255,7 +2334,7 @@ pub fn build_permission_prompt(
         push_centered(
             &mut list,
             text,
-            button_label(answer, layout.stacked),
+            label,
             &fonts.omnibox,
             r,
             theme.surface_text,

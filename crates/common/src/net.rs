@@ -6,6 +6,7 @@
 //! subresources concurrently.
 
 use std::sync::Arc;
+use std::sync::mpsc::SyncSender;
 use std::time::Instant;
 
 use crate::csp::{Csp, Directive, FetchCheck};
@@ -492,7 +493,13 @@ pub fn is_internal_page(url: &Url) -> bool {
     url.scheme() == "about"
         && matches!(
             url.path(),
-            "settings" | "bookmarks" | "newtab" | "history" | "downloads" | "credits"
+            "settings"
+                | "bookmarks"
+                | "newtab"
+                | "history"
+                | "downloads"
+                | "credits"
+                | "certificate"
         )
 }
 
@@ -593,6 +600,34 @@ pub struct Request {
     pub integrity: Option<Arc<Integrity>>,
     /// The request outlives the document (`sendBeacon`, `keepalive`).
     pub keepalive: bool,
+    /// The body goes to a file: it may be of any size, and is never cached.
+    pub to_file: bool,
+    /// Takes the bodies no document shows.
+    pub divert: Option<Divert>,
+}
+
+/// A part of a body, or why the rest does not come.
+pub type BodyPart = Result<Vec<u8>>;
+
+/// Whoever navigates may take the body of a response that becomes a file: told
+/// the head, it returns where the parts go ([`Fetcher::fetch`] then fails with
+/// [`crate::Error::Diverted`] at once). The end of the channel is the end of
+/// the body.
+#[derive(Clone)]
+pub struct Divert(pub Arc<dyn Fn(&ResponseHead) -> Option<SyncSender<BodyPart>> + Send + Sync>);
+
+impl PartialEq for Divert {
+    fn eq(&self, other: &Divert) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Divert {}
+
+impl std::fmt::Debug for Divert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Divert")
+    }
 }
 
 impl Request {
@@ -625,6 +660,8 @@ impl Request {
             checks: Vec::new(),
             integrity: None,
             keepalive: false,
+            to_file: false,
+            divert: None,
         }
     }
 
@@ -819,6 +856,47 @@ pub struct ResponseHead {
     pub headers: Vec<(String, String)>,
     /// What the request's initiator may read of it.
     pub tainting: Tainting,
+}
+
+impl ResponseHead {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
+    }
+
+    /// The type without its parameters, in lower case.
+    pub fn mime_type(&self) -> Option<String> {
+        let essence = self.header("content-type")?.split(';').next()?.trim();
+        (!essence.is_empty()).then(|| essence.to_ascii_lowercase())
+    }
+
+    fn encoded(&self) -> bool {
+        self.header("content-encoding")
+            .is_some_and(|e| !e.is_empty() && !e.eq_ignore_ascii_case("identity"))
+    }
+
+    /// How long the body is. (It arrives decoded: the length of an encoded
+    /// one says nothing.)
+    pub fn length(&self) -> Option<u64> {
+        if self.encoded() {
+            return None;
+        }
+        self.header("content-length")?.parse().ok()
+    }
+
+    /// What tells this version of the body from others, for asking for the
+    /// rest of it later (`If-Range`).
+    pub fn validator(&self) -> Option<String> {
+        if self.encoded() {
+            return None;
+        }
+        self.header("etag")
+            .filter(|tag| !tag.starts_with("W/"))
+            .or_else(|| self.header("last-modified"))
+            .map(str::to_owned)
+    }
 }
 
 /// How the last response from a URL came (`PerformanceResourceTiming`).

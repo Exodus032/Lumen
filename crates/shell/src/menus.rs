@@ -87,6 +87,8 @@ pub enum Connection {
     File,
     /// One of the browser's own pages.
     Browser,
+    /// The page did not load.
+    Failed,
 }
 
 impl Connection {
@@ -110,6 +112,7 @@ impl Connection {
             Connection::NotSecure => "Connection is not secure",
             Connection::File => "On this computer",
             Connection::Browser => "A page of Lumen",
+            Connection::Failed => "This page did not load",
         }
     }
 }
@@ -125,10 +128,10 @@ fn is_loopback(url: &Url) -> bool {
 /// Site information for the page at `url`, whose `origin` got `decisions`.
 pub fn site(
     url: &Url,
+    connection: Connection,
     origin: Option<&str>,
     decisions: &[(PermissionName, Setting)],
 ) -> Vec<MenuEntry> {
-    let connection = Connection::of(url);
     let title = url.host_str().unwrap_or(match connection {
         Connection::Browser => "Lumen",
         Connection::File => "Local file",
@@ -149,6 +152,10 @@ pub fn site(
             text: "Do not enter passwords or cards here".to_owned(),
             strong: false,
         });
+    }
+    if let Some(host) = url.host_str().filter(|_| url.scheme() == "https") {
+        let action = MenuAction::Certificate(host.to_owned());
+        entries.push(MenuEntry::item("Certificate", None, action));
     }
     let Some(origin) = origin else {
         return entries;
@@ -226,13 +233,19 @@ mod tests {
         assert_eq!(of("data:text/html,x"), Connection::NotSecure);
 
         let url = Url::parse("https://a.test/x").unwrap();
-        let entries = site(&url, Some("https://a.test"), &[]);
+        let of = Connection::of(&url);
+        let entries = site(&url, of, Some("https://a.test"), &[]);
         assert_eq!(
             labels(&entries),
-            ["a.test", "Connection is secure", "Site settings"]
+            [
+                "a.test",
+                "Connection is secure",
+                "Certificate",
+                "Site settings"
+            ]
         );
         let decided = [(PermissionName::Camera, Setting::Allow)];
-        let entries = site(&url, Some("https://a.test"), &decided);
+        let entries = site(&url, of, Some("https://a.test"), &decided);
         assert!(entries.iter().any(|e| matches!(
             e,
             MenuEntry::Item {
@@ -245,6 +258,9 @@ mod tests {
             }
         )));
         assert!(enabled(&entries, "Reset permissions"));
-        assert!(!enabled(&site(&url, None, &[]), "Site settings"));
+        assert!(!enabled(
+            &site(&url, Connection::of(&url), None, &[]),
+            "Site settings"
+        ));
     }
 }

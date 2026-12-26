@@ -189,6 +189,12 @@ pub struct Settings {
     /// PDFs download instead of opening in the built-in viewer.
     pub download_pdfs: bool,
 
+    // Downloads.
+    /// Where files are saved; empty: the user's Downloads folder.
+    pub download_folder: String,
+    /// Each download asks for its place and name.
+    pub ask_download: bool,
+
     // Autofill.
     /// Sign-ins are offered for saving.
     pub save_passwords: bool,
@@ -223,6 +229,8 @@ impl Default for Settings {
             do_not_track: false,
             global_privacy_control: false,
             download_pdfs: false,
+            download_folder: String::new(),
+            ask_download: false,
             save_passwords: true,
             save_addresses: true,
             max_live_tabs: crate::discard::MAX_LIVE as u8,
@@ -302,6 +310,10 @@ impl Settings {
                 "download_pdfs" => {
                     s.download_pdfs = parse_bool(value).unwrap_or(defaults.download_pdfs);
                 }
+                "download_folder" => s.download_folder = value.to_owned(),
+                "ask_download" => {
+                    s.ask_download = parse_bool(value).unwrap_or(defaults.ask_download);
+                }
                 "save_passwords" => {
                     s.save_passwords = parse_bool(value).unwrap_or(defaults.save_passwords);
                 }
@@ -355,6 +367,8 @@ impl Settings {
         put("do_not_track", b(self.do_not_track));
         put("global_privacy_control", b(self.global_privacy_control));
         put("download_pdfs", b(self.download_pdfs));
+        put("download_folder", &self.download_folder);
+        put("ask_download", b(self.ask_download));
         put("save_passwords", b(self.save_passwords));
         put("save_addresses", b(self.save_addresses));
         put("max_live_tabs", &self.max_live_tabs.to_string());
@@ -486,6 +500,16 @@ impl Settings {
                 self.global_privacy_control = checked("global_privacy_control");
                 self.download_pdfs = checked("download_pdfs");
             }
+            "downloads" => {
+                self.ask_download = checked("ask_download");
+                // (A folder that is none leaves the old one.)
+                if let Some(folder) = get("download_folder") {
+                    let folder = folder.trim().trim_matches('"');
+                    if folder.is_empty() || Path::new(folder).is_absolute() {
+                        folder.clone_into(&mut self.download_folder);
+                    }
+                }
+            }
             "passwords" => self.save_passwords = checked("save_passwords"),
             "addresses" => self.save_addresses = checked("save_addresses"),
             "javascript" => self.javascript = checked("javascript"),
@@ -511,6 +535,9 @@ impl Settings {
 /// Data "Clear browsing data" removes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClearData {
+    /// Only what came in the last hours (0: all of it), as far as
+    /// `history`, `cookies` and `downloads` go; the rest goes whole.
+    pub hours: u32,
     pub history: bool,
     /// Cookies and site data (local storage, IndexedDB, Cache Storage),
     /// one choice as in Chrome.
@@ -586,7 +613,10 @@ impl Request {
         if let Some(action) = get("action") {
             return Some(match action {
                 "clear" => {
-                    let mut what = ClearData::default();
+                    let mut what = ClearData {
+                        hours: get("hours").and_then(|h| h.parse().ok()).unwrap_or(0),
+                        ..ClearData::default()
+                    };
                     for (_, v) in pairs.iter().filter(|(k, _)| k == "what") {
                         for item in v.split(',') {
                             match item.trim() {
@@ -709,6 +739,8 @@ pub struct SavedTab {
     pub initiator: Initiator,
     /// The restrictions of a tab a sandboxed frame opened.
     pub sandbox: Sandbox,
+    /// Shown until it loads.
+    pub title: String,
 }
 
 impl SavedTab {
@@ -718,6 +750,7 @@ impl SavedTab {
             url,
             initiator: Initiator::Browser,
             sandbox: Sandbox::NONE,
+            title: String::new(),
         }
     }
 
@@ -728,7 +761,8 @@ impl SavedTab {
             Initiator::Origin(origin) => origin.ascii_serialization(),
         };
         let sandbox = self.sandbox.bits();
-        format!("tab\t{}\t{initiator}\t{sandbox}\n", self.url)
+        let title = self.title.replace(['\t', '\r', '\n'], " ");
+        format!("tab\t{}\t{initiator}\t{sandbox}\t{title}\n", self.url)
     }
 
     /// The fields after `tab`. (Lines without an initiator are from before
@@ -746,12 +780,13 @@ impl SavedTab {
             url,
             initiator,
             sandbox: Sandbox::from_bits(bits),
+            title: fields.next().unwrap_or_default().to_owned(),
         })
     }
 }
 
 /// The tabs open at exit (`%APPDATA%\Lumen\session.tsv`): `version\t1`,
-/// `active\t<index>`, then one `tab\t<url>\t<initiator>\t<sandbox>` line per
+/// `active\t<index>`, then one `tab\t<url>\t<initiator>\t<sandbox>\t<title>` line per
 /// tab in strip order. The initiator is `user`, `file` or an origin.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedSession {
@@ -768,33 +803,66 @@ impl SavedSession {
     pub fn default_path() -> Option<PathBuf> {
         std::env::var_os("APPDATA").map(|d| Path::new(&d).join("Lumen").join("session.tsv"))
     }
+}
+
+/// The windows of [`SavedSession`]s, in one file: a `window` line, then the
+/// window's lines. (Files from before several were saved have none.)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedWindows {
+    pub windows: Vec<SavedSession>,
+    /// Written while Lumen runs (an `open` line): whoever reads that did not
+    /// see it end properly.
+    pub running: bool,
+}
+
+impl SavedWindows {
+    /// Windows restored at most.
+    const MAX_WINDOWS: usize = 20;
 
     /// Read `path`; empty when missing or unreadable. Invalid tabs are
     /// skipped, `active` is clamped to the tabs read.
-    pub fn load(path: &Path) -> SavedSession {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return SavedSession::default();
-        };
-        let mut session = SavedSession::default();
-        for line in text.lines() {
+    pub fn load(path: &Path) -> SavedWindows {
+        let mut saved = SavedWindows::default();
+        let mut window = SavedSession::default();
+        let mut tabs = 0;
+        for line in std::fs::read_to_string(path).unwrap_or_default().lines() {
             let (key, value) = line.split_once('\t').unwrap_or((line, ""));
             match key {
-                "active" => session.active = value.trim().parse().unwrap_or(0),
-                "tab" if session.tabs.len() < SavedSession::MAX_TABS => {
-                    session.tabs.extend(SavedTab::parse(value));
+                "open" => saved.running = value.trim() == "1",
+                "window" => saved.push(std::mem::take(&mut window)),
+                "active" => window.active = value.trim().parse().unwrap_or(0),
+                "tab" if tabs < SavedSession::MAX_TABS => {
+                    window.tabs.extend(SavedTab::parse(value));
+                    tabs += 1;
                 }
                 _ => {}
             }
         }
-        session.active = session.active.min(session.tabs.len().saturating_sub(1));
-        session
+        saved.push(window);
+        saved
+    }
+
+    fn push(&mut self, mut window: SavedSession) {
+        if !window.tabs.is_empty() && self.windows.len() < SavedWindows::MAX_WINDOWS {
+            window.active = window.active.min(window.tabs.len() - 1);
+            self.windows.push(window);
+        }
     }
 
     /// Write atomically.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let mut text = format!("version\t{VERSION}\nactive\t{}\n", self.active);
-        text.extend(self.tabs.iter().map(SavedTab::to_line));
+        let mut text = format!("version\t{VERSION}\nopen\t{}\n", u8::from(self.running));
+        for window in &self.windows {
+            text.push_str(&format!("window\nactive\t{}\n", window.active));
+            text.extend(window.tabs.iter().map(SavedTab::to_line));
+        }
         write_atomic(path, text)
+    }
+
+    /// Whether there is more in it than empty tabs.
+    pub fn worth_restoring(&self) -> bool {
+        let mut tabs = self.windows.iter().flat_map(|w| &w.tabs);
+        tabs.any(|t| t.url.as_str() != crate::omnibox::NEW_TAB_URL)
     }
 }
 
@@ -851,7 +919,7 @@ impl SavedStorage {
 }
 
 /// `path.tmp` then rename over `path` (creating the directory).
-fn write_atomic(path: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()> {
     if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
     {
@@ -933,6 +1001,8 @@ mod tests {
             do_not_track: true,
             global_privacy_control: true,
             download_pdfs: true,
+            download_folder: "D:\\files".into(),
+            ask_download: true,
             save_passwords: false,
             save_addresses: false,
             max_live_tabs: 7,
@@ -1299,35 +1369,44 @@ mod tests {
                     url: u("https://b.test/x?y=1#z"),
                     initiator: Initiator::of(&u("https://evil.test:8443/")),
                     sandbox: Sandbox::parse("allow-scripts allow-popups"),
+                    title: "B".to_owned(),
                 },
                 SavedTab {
                     url: u("file:///C:/b.html"),
                     initiator: Initiator::LocalFile,
                     sandbox: Sandbox::NONE,
+                    title: String::new(),
                 },
             ],
             active: 2,
         };
-        session.save(&path).unwrap();
-        assert_eq!(SavedSession::load(&path), session);
-        // Bad lines skipped, active clamped.
+        let saved = SavedWindows {
+            windows: vec![session.clone(), session.clone()],
+            running: true,
+        };
+        saved.save(&path).unwrap();
+        assert_eq!(SavedWindows::load(&path), saved);
+        // One without windows: bad lines skipped, active clamped.
         std::fs::write(
             &path,
             "version\t1\nactive\t9\ntab\tnot a url\ntab\thttps://b.test/\tuser\tx\ntab\thttps://c.test/\n",
         )
         .unwrap();
         assert_eq!(
-            SavedSession::load(&path),
-            SavedSession {
-                tabs: vec![SavedTab::of_user(u("https://c.test/"))],
-                active: 0
+            SavedWindows::load(&path),
+            SavedWindows {
+                windows: vec![SavedSession {
+                    tabs: vec![SavedTab::of_user(u("https://c.test/"))],
+                    active: 0
+                }],
+                running: false,
             }
         );
         // An opaque origin stays nobody's.
         std::fs::write(&path, "tab\thttps://c.test/\tnull\t0\n").unwrap();
-        let tabs = SavedSession::load(&path).tabs;
+        let tabs = &SavedWindows::load(&path).windows[0].tabs;
         assert!(matches!(&tabs[0].initiator, Initiator::Origin(o) if !o.is_tuple()));
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
-        assert_eq!(SavedSession::load(&path), SavedSession::default());
+        assert_eq!(SavedWindows::load(&path), SavedWindows::default());
     }
 }

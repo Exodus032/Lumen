@@ -94,6 +94,7 @@ mod docs;
 mod downloads;
 mod editing;
 mod engine;
+mod error_page;
 mod fields;
 mod files;
 mod find;

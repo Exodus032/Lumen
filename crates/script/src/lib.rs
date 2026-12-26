@@ -305,9 +305,24 @@ impl ScriptEngine {
     }
 
     /// Clear browsing data: every origin's `localStorage`, IndexedDB
-    /// databases and caches, in memory and on disk.
+    /// databases, caches and service workers, in memory and on disk.
     pub fn clear_site_data(&self) {
+        self.service_workers.unregister_all(|_| true);
         self.storage.clear_all();
+    }
+
+    /// The same for some origins.
+    pub fn clear_site_data_of(&self, origins: &std::collections::HashSet<String>) {
+        self.service_workers
+            .unregister_all(|origin| origins.contains(origin));
+        for origin in origins {
+            self.storage.clear_origin(origin);
+        }
+    }
+
+    /// Delete the compiled scripts kept on disk.
+    pub fn clear_code_cache(&self) {
+        code_cache::clear();
     }
 
     /// Persist service worker registrations in `path` (a profile file: scope

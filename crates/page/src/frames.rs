@@ -1238,6 +1238,8 @@ impl Engine {
             EngineEvent::FindReply { .. } => {}
             // Ctrl+wheel zooms the top-level viewer only.
             EngineEvent::PdfViewer => {}
+            // The warning is answered where its address is in sight.
+            EngineEvent::AllowCertificate { .. } | EngineEvent::BackToSafety => {}
             // Frames do not print on their own (`print_begin` refuses).
             EngineEvent::PrintRequest | EngineEvent::PrintJob(_) => {}
             EngineEvent::Download(request) => self.emit(EngineEvent::Download(request)),
