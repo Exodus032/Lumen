@@ -73,6 +73,7 @@ pub mod permissions;
 mod picker;
 mod popup;
 mod print;
+pub mod proxy;
 mod session;
 pub mod settings;
 mod share;

@@ -509,7 +509,7 @@ mod tests {
         let items = build_items(&req(), false, true, true, Some("Google"));
         assert_eq!(
             summary(items.clone()),
-            "Back|Forward|Reload|-|Save as\u{2026}|Print\u{2026}|Select all|View page source"
+            "Back|Forward|Reload|-|Save as\u{2026}|Print\u{2026}|Save as PDF\u{2026}|Select all|View page source"
         );
         assert!(!items[0].is_enabled());
         assert!(items[1].is_enabled());
@@ -605,7 +605,7 @@ mod tests {
         r.selection = Some("  \n ".into());
         assert_eq!(
             summary(build_items(&r, false, false, true, None)),
-            "Back|Forward|Reload|-|Save as\u{2026}|Print\u{2026}|Select all|View page source"
+            "Back|Forward|Reload|-|Save as\u{2026}|Print\u{2026}|Save as PDF\u{2026}|Select all|View page source"
         );
     }
 
@@ -651,11 +651,13 @@ mod tests {
         assert!(m.step(true));
         assert_eq!(m.highlighted(), Some(5)); // Print…
         assert!(m.step(true));
-        assert_eq!(m.highlighted(), Some(6)); // Select all
+        assert_eq!(m.highlighted(), Some(6)); // Save as PDF…
+        assert!(m.step(true));
+        assert_eq!(m.highlighted(), Some(7)); // Select all
         assert!(m.step(true));
         assert_eq!(m.highlighted(), Some(2)); // wraps past disabled rows
         assert!(m.step(false));
-        assert_eq!(m.highlighted(), Some(6));
+        assert_eq!(m.highlighted(), Some(7));
         let rect = m.rect(Rect::new(0.0, 0.0, 800.0, 600.0));
         assert_eq!(m.item_at(rect, Point::new(5.0, MENU_PAD_Y + 1.0)), None);
         assert_eq!(

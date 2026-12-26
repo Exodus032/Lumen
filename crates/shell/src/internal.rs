@@ -36,8 +36,8 @@ use crate::history::HistoryEntry;
 use crate::icons::{IconSheet, Icons};
 use crate::listing::{self, DownloadRow};
 use crate::settings::{
-    LIVE_TABS_MAX, LIVE_TABS_MIN, MAX_STARTUP_PAGES, REVISION_FIELD, SearchEngine, Settings,
-    Startup, ZOOM_LEVELS,
+    LIVE_TABS_MAX, LIVE_TABS_MIN, MAX_STARTUP_PAGES, ProxyChoice, REVISION_FIELD, SearchEngine,
+    Settings, Startup, ZOOM_LEVELS,
 };
 use crate::theme::{Theme, ThemeId};
 
@@ -714,6 +714,7 @@ impl Pages {
              <a class=\"item\" href=\"#search\">Search engine</a>\
              <a class=\"item\" href=\"#privacy\">Privacy and security</a>\
              <a class=\"item\" href=\"#downloads\">Downloads</a>\
+             <a class=\"item\" href=\"#network\">Network</a>\
              <a class=\"item\" href=\"#spelling\">Spelling</a>\
              <a class=\"item\" href=\"#passwords\">Passwords</a>\
              <a class=\"item\" href=\"#addresses\">Addresses</a>\
@@ -735,6 +736,7 @@ impl Pages {
         search_section(&mut html, &s, rev);
         privacy_section(&mut html, &s, rev);
         downloads_section(&mut html, &s, rev);
+        network_section(&mut html, &s, rev);
         spelling_section(&mut html, &s, rev);
         self.passwords_section(&mut html, &s, rev);
         self.addresses_section(&mut html, &s, rev);
@@ -1371,6 +1373,28 @@ fn search_section(html: &mut String, s: &Settings, rev: u64) {
          <input class=\"wide\" type=\"text\" name=\"search_custom\" value=\"{}\" \
          placeholder=\"https://example.com/search?q=%s\"></label></p>",
         esc(&s.search_custom)
+    );
+    form_end(html);
+}
+
+fn network_section(html: &mut String, s: &Settings, rev: u64) {
+    html.push_str("<section id=\"network\"><h2>Network</h2>");
+    form_start(html, "network", rev);
+    for choice in ProxyChoice::ALL {
+        radio(
+            html,
+            "proxy",
+            choice.as_str(),
+            choice == s.proxy,
+            choice.label(),
+        );
+    }
+    let _ = write!(
+        html,
+        "<p class=\"row\"><input class=\"wide\" type=\"text\" name=\"proxy_server\" \
+         aria-label=\"Proxy server\" value=\"{}\" placeholder=\"proxy.example:8080\"><br>\
+         <span class=\"muted small\">Takes effect the next time Lumen starts.</span></p>",
+        esc(&s.proxy_server)
     );
     form_end(html);
 }

@@ -89,8 +89,9 @@ use lumen_common::geom::{AxisTransform, EdgeSizes, Edges, Point, Rect, Size};
 use lumen_common::image::{DecodedImage, ImageRef};
 use lumen_common::layout::BarFill;
 use lumen_common::layout::{
-    Fragment, FragmentId, FragmentKind, GeometryTables, HighlightSpan, LayoutTree, PositionedGlyph, ScenePart,
-    TextFragment, Widget, border_radii, inner_radii, is_item, plane_transform, used_z_index,
+    Fragment, FragmentId, FragmentKind, GeometryTables, HighlightSpan, LayoutTree, PositionedGlyph,
+    ScenePart, TextFragment, Widget, border_radii, inner_radii, is_item, plane_transform,
+    used_z_index,
 };
 use lumen_common::matrix::Projective;
 use lumen_common::planes::Planes;

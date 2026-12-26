@@ -164,6 +164,43 @@ impl SearchEngine {
     }
 }
 
+/// Which proxy the connections go through.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProxyChoice {
+    /// The one set up in Windows.
+    #[default]
+    System,
+    None,
+    /// [`Settings::proxy_server`].
+    Manual,
+}
+
+impl ProxyChoice {
+    pub const ALL: [ProxyChoice; 3] = [ProxyChoice::System, ProxyChoice::None, ProxyChoice::Manual];
+
+    /// File / form value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProxyChoice::System => "system",
+            ProxyChoice::None => "none",
+            ProxyChoice::Manual => "manual",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ProxyChoice> {
+        ProxyChoice::ALL.into_iter().find(|v| v.as_str() == s)
+    }
+
+    /// Text on the settings page.
+    pub fn label(self) -> &'static str {
+        match self {
+            ProxyChoice::System => "Use the proxy set up in Windows",
+            ProxyChoice::None => "No proxy",
+            ProxyChoice::Manual => "This proxy server:",
+        }
+    }
+}
+
 /// Every user setting. `Default` is the behaviour before phase 4.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -194,6 +231,10 @@ pub struct Settings {
     pub download_folder: String,
     /// Each download asks for its place and name.
     pub ask_download: bool,
+
+    // Network (from the next start on).
+    pub proxy: ProxyChoice,
+    pub proxy_server: String,
 
     /// What the user writes is looked over for misspelled words.
     pub check_spelling: bool,
@@ -234,6 +275,8 @@ impl Default for Settings {
             download_pdfs: false,
             download_folder: String::new(),
             ask_download: false,
+            proxy: ProxyChoice::System,
+            proxy_server: String::new(),
             check_spelling: true,
             save_passwords: true,
             save_addresses: true,
@@ -318,6 +361,8 @@ impl Settings {
                 "ask_download" => {
                     s.ask_download = parse_bool(value).unwrap_or(defaults.ask_download);
                 }
+                "proxy" => s.proxy = ProxyChoice::parse(value).unwrap_or(defaults.proxy),
+                "proxy_server" => s.proxy_server = value.to_owned(),
                 "check_spelling" => {
                     s.check_spelling = parse_bool(value).unwrap_or(defaults.check_spelling);
                 }
@@ -376,6 +421,8 @@ impl Settings {
         put("download_pdfs", b(self.download_pdfs));
         put("download_folder", &self.download_folder);
         put("ask_download", b(self.ask_download));
+        put("proxy", self.proxy.as_str());
+        put("proxy_server", &self.proxy_server);
         put("check_spelling", b(self.check_spelling));
         put("save_passwords", b(self.save_passwords));
         put("save_addresses", b(self.save_addresses));
@@ -517,6 +564,18 @@ impl Settings {
                     if folder.is_empty() || Path::new(folder).is_absolute() {
                         folder.clone_into(&mut self.download_folder);
                     }
+                }
+            }
+            "network" => {
+                if let Some(server) = get("proxy_server")
+                    && (server.is_empty() || crate::proxy::address(server).is_some())
+                {
+                    server.clone_into(&mut self.proxy_server);
+                }
+                if let Some(proxy) = get("proxy").and_then(ProxyChoice::parse)
+                    && (proxy != ProxyChoice::Manual || !self.proxy_server.is_empty())
+                {
+                    self.proxy = proxy;
                 }
             }
             "spelling" => self.check_spelling = checked("check_spelling"),
@@ -1013,6 +1072,8 @@ mod tests {
             download_pdfs: true,
             download_folder: "D:\\files".into(),
             ask_download: true,
+            proxy: ProxyChoice::Manual,
+            proxy_server: "socks5://p.test:1080".into(),
             check_spelling: false,
             save_passwords: false,
             save_addresses: false,

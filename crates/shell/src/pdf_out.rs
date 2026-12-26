@@ -769,6 +769,15 @@ impl<'a, W: Write> Pdf<'a, W> {
                     font_size,
                     glyphs,
                 } => {
+                    // (A line next to the edge of the page is not on it.)
+                    let line = run_bounds(glyphs, *font_size).map(|b| Rect {
+                        y: b.y + font_size * 0.8,
+                        height: b.height - font_size * 2.4,
+                        ..b
+                    });
+                    if !line.is_some_and(|l| l.intersects(&page.seen())) {
+                        continue;
+                    }
                     self.glyphs(page, *color, *font_size, glyphs);
                     let mut emoji = Vec::new();
                     for g in glyphs.iter() {

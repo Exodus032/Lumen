@@ -1520,7 +1520,9 @@ fn detail_object<'js>(
                 InputKind::InsertFromPaste | InputKind::InsertFromDrop => {
                     s.host.borrow().clipboard_text()
                 }
-                InputKind::InsertCompositionText => s.host.borrow().event_text(),
+                InputKind::InsertCompositionText | InputKind::InsertReplacementText => {
+                    s.host.borrow().event_text()
+                }
                 InputKind::InsertText if data.is_none() => s.host.borrow().event_text(),
                 _ => data.map(String::from),
             };

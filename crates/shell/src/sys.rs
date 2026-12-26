@@ -359,6 +359,45 @@ pub fn pick_files(
     Vec::new()
 }
 
+/// The proxy set up in Windows for the user: its servers and the hosts that
+/// are reached directly, both as Windows writes them.
+#[cfg(windows)]
+pub fn system_proxy() -> Option<(String, String)> {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::Networking::WinHttp::{
+        WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WinHttpGetIEProxyConfigForCurrentUser,
+    };
+    let mut config = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
+    // SAFETY: the call fills the live struct.
+    if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut config) } == 0 {
+        return None;
+    }
+    let take = |text: *mut u16| {
+        if text.is_null() {
+            return String::new();
+        }
+        // SAFETY: a null-terminated string of the call above, ours to free,
+        // which happens once and after it is copied.
+        unsafe {
+            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+            let copy = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            GlobalFree(text.cast());
+            copy
+        }
+    };
+    let script = take(config.lpszAutoConfigUrl);
+    let (servers, bypass) = (take(config.lpszProxy), take(config.lpszProxyBypass));
+    if servers.is_empty() && !script.is_empty() {
+        eprintln!("lumen: proxy: setup scripts are not supported ({script})");
+    }
+    (!servers.is_empty()).then_some((servers, bypass))
+}
+
+#[cfg(not(windows))]
+pub fn system_proxy() -> Option<(String, String)> {
+    None
+}
+
 /// The user's regional settings print on US Letter (`LOCALE_IPAPERSIZE`
 /// = 1) rather than A4.
 #[cfg(windows)]

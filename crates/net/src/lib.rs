@@ -162,10 +162,49 @@ impl Default for NetFetcher {
     }
 }
 
+/// See [`use_proxy`].
+static PROXY: OnceLock<ureq::Proxy> = OnceLock::new();
+
+/// Have the fetchers made from now on go through the proxy at `server`
+/// (`http://host:port`, `https:`, `socks4:`, `socks4a:`, `socks5:`) but for
+/// the hosts in `direct` (`host`, `*.domain`, `10.*`), unless the environment
+/// names one.
+pub fn use_proxy(server: &str, direct: &[&str]) -> Result<()> {
+    let bad = |e: &dyn std::fmt::Display| Error::Other(format!("not a proxy: {e}"));
+    let url = Url::parse(server).map_err(|e| bad(&e))?;
+    let protocol = match url.scheme() {
+        "http" => ureq::ProxyProtocol::Http,
+        "https" => ureq::ProxyProtocol::Https,
+        "socks4" => ureq::ProxyProtocol::Socks4,
+        "socks4a" => ureq::ProxyProtocol::Socks4A,
+        // (It finds the hosts itself, as in Chrome.)
+        "socks5" => ureq::ProxyProtocol::Socks5h,
+        other => return Err(bad(&other)),
+    };
+    let mut proxy = ureq::Proxy::builder(protocol).host(url.host_str().unwrap_or_default());
+    if let Some(port) = url.port_or_known_default() {
+        proxy = proxy.port(port);
+    }
+    if !url.username().is_empty() {
+        let plain = |s: &str| {
+            let bytes = lumen_common::net::percent_decode(s.as_bytes());
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        proxy = proxy.username(&plain(url.username()));
+        if let Some(password) = url.password() {
+            proxy = proxy.password(&plain(password));
+        }
+    }
+    let proxy = direct.iter().fold(proxy, |p, host| p.no_proxy(host));
+    let _ = PROXY.set(proxy.build().map_err(|e| bad(&e))?);
+    Ok(())
+}
+
 impl NetFetcher {
     /// Create the fetcher (cheap: no connections are opened until first use).
     pub fn new() -> NetFetcher {
-        NetFetcher::with_tcp(Arc::new(tcp::Tcp::new()), ureq::Proxy::try_from_env())
+        let proxy = ureq::Proxy::try_from_env().or_else(|| PROXY.get().cloned());
+        NetFetcher::with_tcp(Arc::new(tcp::Tcp::new()), proxy)
     }
 
     fn with_tcp(tcp: Arc<tcp::Tcp>, proxy: Option<ureq::Proxy>) -> NetFetcher {

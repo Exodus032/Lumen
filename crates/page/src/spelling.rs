@@ -244,7 +244,15 @@ impl Engine {
         };
         if control {
             let op = |_: &str, _| Some((mark.bytes.clone(), word.clone()));
-            self.edit(mark.node, InputKind::InsertReplacementText, None, &op, false);
+            state.borrow_mut().ime_text = Some(word.clone());
+            self.edit(
+                mark.node,
+                InputKind::InsertReplacementText,
+                None,
+                &op,
+                false,
+            );
+            state.borrow_mut().ime_text = None;
         } else if let Some(host) = host {
             let at = |byte| Boundary {
                 node: mark.node,
@@ -254,7 +262,7 @@ impl Engine {
                 anchor: at(mark.bytes.start),
                 focus: at(editing::floor_char(&text, mark.bytes.end)),
             }));
-            self.rich_edit(host, "insertText", Some(&word));
+            self.rich_edit(host, "insertReplacementText", Some(&word));
         }
         state.borrow_mut().check_spelling(true);
     }

@@ -797,9 +797,9 @@ impl Engine {
             let control = std::iter::once(target)
                 .chain(doc.ancestors(target))
                 .find(|&n| crate::forms::is_text_control(doc, n));
-            let rich = st.editing_host().is_some_and(|host| {
-                target == host || doc.ancestors(target).any(|a| a == host)
-            });
+            let rich = st
+                .editing_host()
+                .is_some_and(|host| target == host || doc.ancestors(target).any(|a| a == host));
             let editable = rich || control.is_some_and(|c| st.is_editable_text(c));
             let selection = match control {
                 Some(c) if doc.focused() == Some(c) => {

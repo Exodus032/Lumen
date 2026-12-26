@@ -1365,8 +1365,8 @@ pub trait ScriptHost {
     }
 
     /// The text of the IME event being dispatched: `CompositionEvent.data`,
-    /// `InputEvent.data` of `insertCompositionText` and of a multi-character
-    /// `insertText` commit; `None` otherwise (`data` is then `null`, or
+    /// `InputEvent.data` of `insertCompositionText`, `insertReplacementText`
+    /// and a multi-character `insertText` commit; `None` otherwise (`data` is then `null`, or
     /// `""` for composition events).
     fn event_text(&self) -> Option<String> {
         None
