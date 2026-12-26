@@ -2300,7 +2300,7 @@ impl Engine {
         if self.visible && !self.revealed {
             self.reveal();
         }
-        // Pattern constraints need the script context (never created for them).
+        // Pattern constraints need the script context (created if a control has one).
         if self.refresh_patterns() {
             state.borrow_mut().update_style();
         }

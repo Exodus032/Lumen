@@ -1,6 +1,8 @@
 //! What the samples mean: code points (`nclx`, the AV1 sequence header) and
 //! ICC profiles, and the way from there to sRGB.
 
+use std::sync::LazyLock;
+
 /// Code points of ISO/IEC 23091-2.
 #[derive(Clone, Copy, Debug)]
 pub struct Cicp {
@@ -72,15 +74,15 @@ impl Colours {
 
     /// `None` when the values are sRGB already.
     pub fn to_srgb(&self, cicp: &Cicp) -> Option<ToSrgb> {
-        // Most pictures: not worth making tables to find that out.
-        if self.icc.is_none() && (cicp.primaries, cicp.transfer) == (1, 13) {
-            return None;
-        }
         let to = match &self.icc {
             Some(icc) => ToSrgb::new(&icc.curves, icc.to_xyz, icc.from_xyz),
             None => {
                 let curve = transfer(cicp.transfer);
                 let primaries = primaries(cicp.primaries);
+                if primaries.is_none() && matches!(curve, Curve::Srgb) {
+                    // (Most pictures: no tables for them.)
+                    return None;
+                }
                 let to_xyz = primaries.map_or(SRGB_TO_XYZ, rgb_to_xyz);
                 ToSrgb::new(&[curve.clone(), curve.clone(), curve], to_xyz, XYZ_TO_SRGB)
             }
@@ -260,30 +262,33 @@ pub struct ToSrgb {
     linear: [Box<[f32; 256]>; 3],
     matrix: Matrix,
     hdr: bool,
-    /// By the square root of the linear value, which spreads the dark ones.
-    coded: Box<[u8]>,
 }
+
+/// Coded sRGB by the square root of the linear value, which spreads the dark
+/// ones.
+static CODED: LazyLock<Box<[u8]>> = LazyLock::new(|| {
+    let coded = |i: usize| {
+        let x = (i as f32 / (STEPS - 1) as f32).powi(2);
+        let y = if x <= 0.003_130_8 {
+            x * 12.92
+        } else {
+            1.055 * x.powf(1.0 / 2.4) - 0.055
+        };
+        (y * 255.0).round() as u8
+    };
+    (0..STEPS).map(coded).collect()
+});
 
 impl ToSrgb {
     fn new(curves: &[Curve; 3], to_xyz: Matrix, from_xyz: Matrix) -> ToSrgb {
         let table =
             |curve: &Curve| Box::new(std::array::from_fn(|i| curve.linear(i as f32 / 255.0)));
-        let coded = |i: usize| {
-            let x = (i as f32 / (STEPS - 1) as f32).powi(2);
-            let y = if x <= 0.003_130_8 {
-                x * 12.92
-            } else {
-                1.055 * x.powf(1.0 / 2.4) - 0.055
-            };
-            (y * 255.0).round() as u8
-        };
         let column = |c: usize| apply(&from_xyz, [to_xyz[0][c], to_xyz[1][c], to_xyz[2][c]]);
         let [r, g, b] = [column(0), column(1), column(2)];
         ToSrgb {
             linear: [table(&curves[0]), table(&curves[1]), table(&curves[2])],
             matrix: [0, 1, 2].map(|i| [r[i], g[i], b[i]]),
             hdr: curves[0].is_hdr(),
-            coded: (0..STEPS).map(coded).collect(),
         }
     }
 
@@ -296,7 +301,7 @@ impl ToSrgb {
         }
         light.map(|x| {
             let at = x.clamp(0.0, 1.0).sqrt() * (STEPS - 1) as f32;
-            self.coded[(at + 0.5) as usize]
+            CODED[(at + 0.5) as usize]
         })
     }
 

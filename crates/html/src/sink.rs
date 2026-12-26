@@ -72,8 +72,10 @@ pub(crate) struct DomSink {
 
 impl DomSink {
     pub(crate) fn new(url: &Url, keep_comments: bool) -> DomSink {
+        let mut doc = Document::new(url.clone());
+        doc.scripting = keep_comments;
         DomSink {
-            doc: RefCell::new(Document::new(url.clone())),
+            doc: RefCell::new(doc),
             document: NodeId::ROOT,
             fragment: false,
             shadows: true,

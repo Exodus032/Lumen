@@ -35,11 +35,59 @@ li { color: color-mix(in oklch, red 20%, light-dark(#fff, hsl(from red h s l)));
 "#;
 
 const WORDS: &[&str] = &[
-    "{", "}", "(", ")", "[", "]", ";", ":", ",", "/*", "*/", "\"", "url(", "var(--a)", "var(--x,",
-    "calc(", "min(", "env(x", ":not(", ":is(", ":has(", ":where(", "::slotted(", ":host(", ":nth-child(",
-    ">", "~", "+", "&", "*", "|", "!important", "@media ", "@supports ", "@layer ", "@container ",
-    "@scope", "inherit", "revert-layer", "%", "px", "fr", "e99", "NaN", "infinity", "-->", "<!--",
-    "--a: var(--b)", "--b: var(--a)var(--a)", "color-mix(in hsl, ", "repeat(9999, ", "rgb(", "from ",
+    "{",
+    "}",
+    "(",
+    ")",
+    "[",
+    "]",
+    ";",
+    ":",
+    ",",
+    "/*",
+    "*/",
+    "\"",
+    "url(",
+    "var(--a)",
+    "var(--x,",
+    "calc(",
+    "min(",
+    "env(x",
+    ":not(",
+    ":is(",
+    ":has(",
+    ":where(",
+    "::slotted(",
+    ":host(",
+    ":nth-child(",
+    ">",
+    "~",
+    "+",
+    "&",
+    "*",
+    "|",
+    "!important",
+    "@media ",
+    "@supports ",
+    "@layer ",
+    "@container ",
+    "@scope",
+    "inherit",
+    "revert-layer",
+    "%",
+    "px",
+    "fr",
+    "e99",
+    "NaN",
+    "infinity",
+    "-->",
+    "<!--",
+    "--a: var(--b)",
+    "--b: var(--a)var(--a)",
+    "color-mix(in hsl, ",
+    "repeat(9999, ",
+    "rgb(",
+    "from ",
 ];
 
 fn document() -> Document {
@@ -104,6 +152,19 @@ fn block(text: &str) {
     let (name, value) = text.split_once(':').unwrap_or(("width", text));
     engine.declaration_valid(name, value);
     engine.parse_color(value, Color::rgb(1, 2, 3));
+}
+
+#[test]
+fn nested_mixes_are_parsed_once() {
+    // (Twice per level, these 40 would take days.)
+    let mix = "color-mix(in hsl, ".repeat(40);
+    let engine = CssEngine::new();
+    for text in [
+        format!("(color: {mix}"),
+        format!("(color: {mix}red{})", ", blue)".repeat(40)),
+    ] {
+        engine.supports(&text);
+    }
 }
 
 #[test]

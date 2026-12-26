@@ -1212,6 +1212,12 @@ impl Engine {
             (caret, in_control, selectable, st.selection)
         };
         state.borrow_mut().selection_drag = None;
+        // The selected text may be dragged: a press alone puts the caret there
+        // once it is released.
+        if draggable && count == 1 && self.on_selection(pos).is_some() {
+            self.pointer.caret_on_release = true;
+            return;
+        }
         if in_control {
             self.apply_user_selection(None);
             return;
@@ -1266,6 +1272,37 @@ impl Engine {
         self.apply_user_selection(selection);
     }
 
+    /// The place in the text at `pos` if that is on the highlight of the
+    /// selection.
+    pub(crate) fn on_selection(&self, pos: Point) -> Option<Boundary> {
+        let state = self.state()?;
+        let st = state.borrow();
+        let sel = st.selection.filter(|s| !s.is_collapsed())?;
+        let c = st.caret_at(pos, self.scroll)?;
+        let (start, end) = sel.ordered(&st.doc);
+        let inside = {
+            compare(&st.doc, start, c) != Ordering::Greater
+                && compare(&st.doc, c, end) != Ordering::Greater
+                && {
+                    // On the highlight, not just between its ends in
+                    // tree order (a click beside the text of a line).
+                    let mut spans = Vec::new();
+                    let frags = st.text_fragments();
+                    let colors = |n: NodeId| st.selection_colors(Some(n));
+                    st.range_spans(start, end, true, &frags, &colors, &mut spans);
+                    let p = st.layout.hit_test_detail(pos, self.scroll);
+                    p.is_some_and(|h| {
+                        spans.iter().any(|s| {
+                            s.fragment as usize == h.fragment.index()
+                                && h.local.x >= s.x0
+                                && h.local.x <= s.x1
+                        })
+                    })
+                }
+        };
+        inside.then_some(c)
+    }
+
     /// Secondary press: outside the selected text it moves the caret there
     /// (the context menu then is not about the selection), inside it keeps
     /// the selection.
@@ -1274,35 +1311,13 @@ impl Engine {
         let Some(state) = self.state() else { return };
         let next = {
             let st = state.borrow();
-            let Some(sel) = st.selection.filter(|s| !s.is_collapsed()) else {
-                return;
-            };
-            let caret = st.caret_at(pos, self.scroll);
-            let (start, end) = sel.ordered(&st.doc);
-            let inside = caret.is_some_and(|c| {
-                compare(&st.doc, start, c) != Ordering::Greater
-                    && compare(&st.doc, c, end) != Ordering::Greater
-                    && {
-                        // On the highlight, not just between its ends in
-                        // tree order (a click beside the text of a line).
-                        let mut spans = Vec::new();
-                        let frags = st.text_fragments();
-                        let colors = |n: NodeId| st.selection_colors(Some(n));
-                        st.range_spans(start, end, true, &frags, &colors, &mut spans);
-                        let p = st.layout.hit_test_detail(pos, self.scroll);
-                        p.is_some_and(|h| {
-                            spans.iter().any(|s| {
-                                s.fragment as usize == h.fragment.index()
-                                    && h.local.x >= s.x0
-                                    && h.local.x <= s.x1
-                            })
-                        })
-                    }
-            });
-            if inside {
+            if st.selection.is_none_or(|s| s.is_collapsed()) {
                 return;
             }
-            caret.map(PageSelection::caret)
+            if self.on_selection(pos).is_some() {
+                return;
+            }
+            st.caret_at(pos, self.scroll).map(PageSelection::caret)
         };
         self.apply_user_selection(next);
     }
@@ -1446,6 +1461,12 @@ impl Engine {
 
     /// Primary button released: the drag selection ends.
     pub(crate) fn selection_mouse_up(&mut self) {
+        if std::mem::take(&mut self.pointer.caret_on_release)
+            && let Some(state) = self.state()
+        {
+            let caret = state.borrow().caret_at(self.pointer.pos, self.scroll);
+            self.apply_user_selection(caret.map(PageSelection::caret));
+        }
         if let Some(state) = self.state() {
             state.borrow_mut().selection_drag = None;
         }

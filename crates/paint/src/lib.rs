@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 mod builder;
+mod busy;
 pub mod canvas;
 mod codec;
 mod raster;

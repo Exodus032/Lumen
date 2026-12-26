@@ -4,9 +4,7 @@
 mod support;
 
 use lumen_common::Point;
-use lumen_common::msg::{
-    EngineCommand, InputEvent, Key, KeyEvent, Modifiers, MouseButton,
-};
+use lumen_common::msg::{EngineCommand, InputEvent, Key, KeyEvent, Modifiers, MouseButton};
 use support::Page;
 
 #[test]
@@ -20,7 +18,9 @@ fn a_pattern_counts_as_soon_as_script_asks() {
         "truefalse,falsetrue,falsetrue"
     );
     assert_eq!(
-        page.run("a.value = 'x'; b.value = '1'; return a.checkValidity() + ' ' + b.checkValidity()"),
+        page.run(
+            "a.value = 'x'; b.value = '1'; return a.checkValidity() + ' ' + b.checkValidity()"
+        ),
         "true false"
     );
     page.close();
@@ -50,7 +50,10 @@ fn details_of_a_group_close_each_other() {
     );
     let open = "return [a, b, c].map(d => d.open)";
     assert_eq!(page.run(open), "true,false,true");
-    assert_eq!(page.run(&format!("b.open = true; {open}")), "true,true,true");
+    assert_eq!(
+        page.run(&format!("b.open = true; {open}")),
+        "true,true,true"
+    );
     assert_eq!(page.run(open), "false,true,true", "in the next task");
     page.close();
 }
@@ -64,9 +67,7 @@ fn image_maps_are_hit_and_clicked() {
          <map name=m><area id=r coords='0,0,20,20' href='#hit'><area id=c shape=circle coords='40,40,9' href='#c'></map>",
     );
     assert_eq!(
-        page.run(
-            "return [[5,5],[40,40],[55,5]].map(p => document.elementFromPoint(...p).id)"
-        ),
+        page.run("return [[5,5],[40,40],[55,5]].map(p => document.elementFromPoint(...p).id)"),
         "r,c,i"
     );
     let pos = Point::new(5.0, 5.0);
@@ -142,14 +143,42 @@ fn editing_commands_change_the_markup() {
         ))
     };
     for (html, command, want) in [
-        ("<b>hello</b>", "'insertText',false,'new'", "true|<b>new</b>|input"),
-        ("abc", "'insertHTML',false,'<i>z</i>'", "true|<i>z</i>|input"),
-        ("abc", "'createLink',false,'http://a/'", "true|<a href=\"http://a/\">abc</a>|input"),
+        (
+            "<b>hello</b>",
+            "'insertText',false,'new'",
+            "true|<b>new</b>|input",
+        ),
+        (
+            "abc",
+            "'insertHTML',false,'<i>z</i>'",
+            "true|<i>z</i>|input",
+        ),
+        (
+            "abc",
+            "'createLink',false,'http://a/'",
+            "true|<a href=\"http://a/\">abc</a>|input",
+        ),
         ("<a href=x>abc</a>", "'unlink'", "true|abc|input"),
-        ("<p>a</p><p>b</p>", "'insertUnorderedList'", "true|<ul><li>a</li><li>b</li></ul>|input"),
-        ("<p>a</p>", "'formatBlock',false,'<h2>'", "true|<h2>a</h2>|input"),
-        ("<p>a</p>", "'justifyCenter'", "true|<p style=\"text-align: center;\">a</p>|input"),
-        ("abc", "'foreColor',false,'red'", "true|<font color=\"#ff0000\">abc</font>|input"),
+        (
+            "<p>a</p><p>b</p>",
+            "'insertUnorderedList'",
+            "true|<ul><li>a</li><li>b</li></ul>|input",
+        ),
+        (
+            "<p>a</p>",
+            "'formatBlock',false,'<h2>'",
+            "true|<h2>a</h2>|input",
+        ),
+        (
+            "<p>a</p>",
+            "'justifyCenter'",
+            "true|<p style=\"text-align: center;\">a</p>|input",
+        ),
+        (
+            "abc",
+            "'foreColor',false,'red'",
+            "true|<font color=\"#ff0000\">abc</font>|input",
+        ),
         ("<b>a</b>", "'removeFormat'", "true|a|input"),
         ("abc", "'noSuchThing'", "false|abc|"),
     ] {
@@ -165,6 +194,74 @@ fn a_direction_follows_the_value() {
     assert_eq!(
         page.run("i.value = '\\u05d0'; return getComputedStyle(i).direction"),
         "rtl"
+    );
+    page.close();
+}
+
+/// `<?…>` in the page's own source; a comment that looks like one stays a
+/// comment.
+#[test]
+fn processing_instructions_of_the_page_are_nodes() {
+    let kinds = "return [...d.childNodes].map(n => n.nodeType + n.nodeName)";
+    let page = Page::open("<!doctype html><div id=d><?doc x?><?xml a?><!--c--></div>");
+    assert_eq!(page.run(kinds), "7doc,8#comment,8#comment");
+    page.close();
+    let page = Page::open("<!doctype html><div id=d><!--?doc x?--></div>");
+    assert_eq!(page.run(kinds), "8#comment");
+    page.close();
+}
+
+#[test]
+fn a_picture_with_sources_takes_the_size_of_the_chosen_one() {
+    let page = Page::open(
+        "<!doctype html><picture><source media='(max-width: 1px)' srcset=x width=5 height=5>\
+         <source srcset=y width=40 height=30><img id=i src=z width=10 height=10></picture>",
+    );
+    assert_eq!(
+        page.run("return getComputedStyle(i).width + getComputedStyle(i).height"),
+        "40px30px"
+    );
+    page.close();
+}
+
+#[test]
+fn what_can_be_written_in_matches_read_write() {
+    let page = Page::open(
+        "<!doctype html><div id=h contenteditable><b id=b>x</b><i id=i contenteditable=false>y</i></div>\
+         <input id=t><input id=c type=checkbox><input id=r readonly>",
+    );
+    assert_eq!(
+        page.run("return [h, b, i, t, c, r].map(e => +e.matches(':read-write'))"),
+        "1,1,0,1,0,0"
+    );
+    page.close();
+}
+
+/// The places Chrome puts the parts of a formula, in the font it takes.
+#[test]
+fn formulas_are_laid_out() {
+    let page = Page::open(
+        "<!doctype html><style>body { margin: 0; font-size: 16px } math { font-family: Cambria Math }</style>\
+         <math id=m display=block><mo id=l>(</mo><mfrac id=f><mi id=a>a</mi><mi id=b>b</mi></mfrac><mo id=r>)</mo></math>\
+         <math><msubsup><mi id=x>x</mi><mi id=i>i</mi><mn id=n>2</mn></msubsup><mo id=p>+</mo><mn id=o>1</mn></math>",
+    );
+    let boxes = "const R = e => e.getBoundingClientRect();";
+    // Over each other, and the brackets as high as both.
+    assert_eq!(
+        page.run(&format!(
+            "{boxes} return [R(a).bottom < R(b).top, R(l).height >= R(f).height, R(l).height < 45, \
+             Math.abs(R(l).left + R(r).right - R(m).width) < 2, R(m).height > 25]"
+        )),
+        "true,true,true,true,true"
+    );
+    // The scripts are smaller, one above and one below; the operator keeps
+    // its distance.
+    assert_eq!(
+        page.run(&format!(
+            "{boxes} return [R(n).top < R(x).top, R(i).bottom > R(x).bottom, R(n).left >= R(x).right, \
+             R(n).height < R(o).height, R(o).left - R(p).right > 3]"
+        )),
+        "true,true,true,true,true"
     );
     page.close();
 }
