@@ -258,8 +258,26 @@ impl<'t> RunBuilder<'t> {
         generated: bool,
     ) {
         let ws = style.white_space;
-        let mut out = String::new();
-        let mut map: Vec<(u32, u32)> = Vec::new();
+        // Most text is one line already: no white space but single spaces.
+        if ws.collapses_spaces() && !src.is_empty() {
+            let mut space = self.prev_space;
+            let plain = src.bytes().all(|b| {
+                let after = std::mem::replace(&mut space, b == b' ');
+                match b {
+                    b' ' => !after,
+                    b'\t' | b'\n' | b'\r' | b'\x0c' => false,
+                    _ => true,
+                }
+            });
+            if plain {
+                self.prev_space = space;
+                let map = vec![(0, base as u32)];
+                self.flush_run(dom, generated, src.to_owned(), map, style);
+                return;
+            }
+        }
+        let mut out = String::with_capacity(src.len());
+        let mut map: Vec<(u32, u32)> = Vec::with_capacity(1);
         let emit = |out: &mut String, map: &mut Vec<(u32, u32)>, ch: char, src_idx: usize| {
             let src_idx = src_idx + base;
             let delta = src_idx as i64 - out.len() as i64;

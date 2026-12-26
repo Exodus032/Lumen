@@ -1,6 +1,32 @@
 //! Geometry primitives. Unless stated otherwise all values are **CSS pixels**
 //! (`f32`), origin top-left, y grows downward.
 
+/// Larger floats are whole numbers.
+const WHOLE: f32 = 8_388_608.0;
+
+/// `v.round()` without a call: the targets' baseline has no instruction for
+/// it, and layout rounds every edge of every box.
+#[inline]
+pub fn round(v: f32) -> f32 {
+    if v.abs() < WHOLE {
+        // (Just under one half: the largest float below 0.5 stays 0.)
+        (v + 0.499_999_97_f32.copysign(v)) as i32 as f32
+    } else {
+        v
+    }
+}
+
+/// `v.floor()`, see [`round`].
+#[inline]
+pub fn floor(v: f32) -> f32 {
+    if v.abs() < WHOLE {
+        let t = v as i32 as f32;
+        if t > v { t - 1.0 } else { t }
+    } else {
+        v
+    }
+}
+
 /// A point in CSS px.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Point {
@@ -335,5 +361,37 @@ impl Edges<f32> {
 
     pub fn vertical(&self) -> f32 {
         self.top + self.bottom
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn halves_round_away_from_zero() {
+        let around = [
+            0.0f32,
+            0.5,
+            1.5,
+            2.5,
+            1.0 / 64.0,
+            7.984_375,
+            1e6 + 0.5,
+            8_388_607.5,
+            9e9,
+        ];
+        for v in around {
+            for v in [v, v.next_down(), v.next_up()] {
+                for v in [v, -v] {
+                    // (MinGW's `roundf` makes 1 of the float below 0.5.)
+                    let exact = f64::from(v);
+                    let whole = (exact.abs() + 0.5).floor().copysign(exact);
+                    assert_eq!(round(v), whole as f32, "{v:?}");
+                    assert_eq!(floor(v), v.floor(), "{v:?}");
+                }
+            }
+        }
+        assert!(round(f32::NAN).is_nan());
     }
 }

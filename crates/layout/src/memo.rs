@@ -32,6 +32,7 @@
 use std::collections::{HashMap, HashSet};
 
 use lumen_common::dom::{Document, NodeId as DomId};
+use lumen_common::hash::QuickMap;
 use lumen_common::layout::{Fragment, LayoutInput, LayoutMemo, LayoutTree};
 use lumen_common::style::{ComputedStyle, Display, PseudoElement, StyleMap};
 use taffy::NodeId;
@@ -94,7 +95,7 @@ impl Records {
 /// The layout engine's memo for a whole tree.
 pub(crate) struct Memo {
     calls: Vec<Call>,
-    records: HashMap<DomId, Record>,
+    records: QuickMap<DomId, Record>,
     /// `calls.len()` after the last compaction: patches append the calls
     /// of their records and orphan the replaced ones.
     compacted: usize,
@@ -154,7 +155,7 @@ impl Memo {
         if let Some(extra) = out.memo.take::<Records>() {
             main.absorb(extra);
         }
-        let mut records = HashMap::with_capacity(main.list.len());
+        let mut records = QuickMap::with_capacity_and_hasher(main.list.len(), Default::default());
         records.extend(main.list);
         let mut memo = Memo {
             calls: main.calls,

@@ -33,6 +33,7 @@ use lumen_common::filter::SvgFilter;
 use lumen_common::flow::Flow;
 use lumen_common::forms::InputType;
 use lumen_common::geom::{Edges, Size};
+use lumen_common::hash::QuickMap;
 use lumen_common::style::DrivenAnimation;
 use lumen_common::style::{
     AnchorLength, AnchorStyle, AnimationDirection, AnimationFillMode, AnimationRun, Appearance,
@@ -252,7 +253,7 @@ struct DocCache {
     /// i.e. not just its parent's custom properties without grid names.
     /// Lets a restyle tell whether an element's children see different
     /// custom properties / grid line names, without keeping the maps.
-    aux: HashMap<NodeId, (u64, Aux)>,
+    aux: QuickMap<NodeId, (u64, Aux)>,
     /// Bit per node: the element's (or its pseudo-elements') declarations
     /// use `var()`/named grid lines or it has a `style` attribute, so a
     /// change of the inherited [`Aux`] must recompute it.
@@ -287,7 +288,7 @@ impl DocCache {
             media: *input.media,
             quirks,
             index: RuleIndex::build(sheets, input.media, quirks),
-            aux: HashMap::new(),
+            aux: QuickMap::default(),
             aux_deps: Vec::new(),
             base: base.clone(),
             url: input.document.url.clone(),
@@ -1217,7 +1218,7 @@ fn element_children(doc: &Document, id: NodeId, out: &mut Vec<NodeId>) {
 /// Drop the styles (and aux fingerprints) of nodes no longer styled:
 /// removed, recycled, under a `display: none` ancestor or too deep. Returns
 /// whether any were dropped.
-fn sweep(doc: &Document, styles: &mut StyleMap, store: &mut HashMap<NodeId, (u64, Aux)>) -> bool {
+fn sweep(doc: &Document, styles: &mut StyleMap, store: &mut QuickMap<NodeId, (u64, Aux)>) -> bool {
     let mut reach = vec![false; doc.len()];
     let mut stack: Vec<(NodeId, u32)> = doc.children(doc.root()).map(|c| (c, 0)).collect();
     let mut children = Vec::new();
@@ -1249,7 +1250,7 @@ struct Traversal<'a> {
     incremental: bool,
     aux: Vec<Option<Aux>>,
     /// [`DocCache::aux`], updated for every recomputed element.
-    store: HashMap<NodeId, (u64, Aux)>,
+    store: QuickMap<NodeId, (u64, Aux)>,
     /// [`DocCache::aux_deps`], updated for every recomputed element.
     aux_deps: Vec<u64>,
     /// [`CustomMap::fingerprint`] by map address (the maps outlive the pass).
@@ -2922,6 +2923,15 @@ impl<'a> Ctx<'a> {
         Some((w.unwrap_or(vp.width), h.unwrap_or(vp.height)))
     }
 
+    /// Whether `id` is in the top layer.
+    fn has_backdrop(&self, id: NodeId) -> bool {
+        self.doc.element_state(id).intersects(
+            ElementState::MODAL
+                .union(ElementState::POPOVER_OPEN)
+                .union(ElementState::FULLSCREEN),
+        ) || self.doc.leaves_top_layer(id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn for_matches(
         &self,
@@ -3507,6 +3517,10 @@ impl<'a> Ctx<'a> {
         let mut found: Vec<(PseudoElement, u32, u32)> = Vec::new();
         self.for_matches(self.mctx, styles, id, el, tree, true, |r, sel, s| {
             if let Some(p) = sel.pseudo {
+                // (The UA sheet has a rule for that of any element.)
+                if p == PseudoElement::Backdrop && !self.has_backdrop(id) {
+                    return;
+                }
                 let starting = rules[r as usize].rule.starting;
                 self.has_starting.set(self.has_starting.get() || starting);
                 if !starting || self.starting.get() {
@@ -3537,15 +3551,15 @@ impl<'a> Ctx<'a> {
                 kinds.push(p);
             }
         }
-        for which in PSEUDOS.into_iter().chain(kinds) {
+        let present = PSEUDOS
+            .into_iter()
+            .filter(|which| found.iter().any(|(p, ..)| p == which));
+        for which in present.chain(kinds) {
             let mut buf: Vec<(u32, u32)> = found
                 .iter()
                 .filter(|(p, ..)| *p == which)
                 .map(|&(_, r, s)| (r, s))
                 .collect();
-            if buf.is_empty() {
-                continue;
-            }
             let eligible = match which {
                 PseudoElement::Before | PseudoElement::After => {
                     buf.iter().any(|&(r, _)| rules[r as usize].rule.has_content)
@@ -3572,13 +3586,8 @@ impl<'a> Ctx<'a> {
                     buf.iter().any(|&(r, _)| rules[r as usize].origin >= AUTHOR)
                 }
                 // Only top-layer elements have a backdrop.
-                PseudoElement::Backdrop => {
-                    self.doc.element_state(id).intersects(
-                        ElementState::MODAL
-                            .union(ElementState::POPOVER_OPEN)
-                            .union(ElementState::FULLSCREEN),
-                    ) || self.doc.leaves_top_layer(id)
-                }
+                // (The others are not in `found`.)
+                PseudoElement::Backdrop => true,
                 // Style sheets fold it into `scrollbar-width`.
                 PseudoElement::Scrollbar | PseudoElement::Unseen => false,
                 // (The UA rule knows which.)
