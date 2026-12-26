@@ -24,6 +24,7 @@ mod codec;
 mod raster;
 #[cfg(windows)]
 pub mod remote;
+mod scale;
 mod svg_filter;
 
 use std::fmt;
@@ -41,7 +42,7 @@ use lumen_common::text::TextSystem;
 
 pub use builder::{ACCENT_DARK, ACCENT_LIGHT, DARK_CANVAS};
 pub use canvas::{MAX_CANVAS_PIXELS, PaintCanvas};
-pub use codec::{MAX_IMAGE_PIXELS, MAX_SVG_PIXELS};
+pub use codec::{MAX_IMAGE_PIXELS, MAX_SVG_PIXELS, own_jpeg};
 
 /// Display-list builder + tiny-skia rasterizer.
 ///

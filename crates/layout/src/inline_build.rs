@@ -380,6 +380,11 @@ impl<'t> RunBuilder<'t> {
         self.first_line = Some(style);
     }
 
+    /// The style of the block the run is in.
+    pub fn container(&self) -> &ComputedStyle {
+        &self.container
+    }
+
     /// Finish the run: implicitly close boxes still open (split by a block),
     /// resolve bidi levels, shape every level run.
     pub fn finish(mut self) -> InlineContent {

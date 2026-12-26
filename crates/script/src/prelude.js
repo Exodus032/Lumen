@@ -126,8 +126,12 @@ const TREE = Symbol('tree');
 const table = new Map();
 const weakIds = new Set();
 const listenerIds = new Set();
-let sweepDirty = false;
+let sweepDirty = false, sweepAll = false;
+// Detached nodes whose wrappers something holds until the next sweep.
+let held = [];
 let epoch = 0;
+// How many of them changed attributes or text only.
+let labels = 0;
 const registry = new FinalizationRegistry(t => {
   const e = table.get(t.id);
   if (e && e.t === t) {
@@ -227,7 +231,7 @@ function promote(ids) {
 function pin(id) {
   const e = table.get(id);
   const w = e && (e.s || e.r.deref());
-  if (w) { e.s = w; weakIds.delete(id); }
+  if (w) { e.s = w; weakIds.delete(id); held.push(id); }
 }
 // Whether leaving the page asks it first, as Rust knows it (`N.guard`).
 let guarded = false;
@@ -236,24 +240,20 @@ const guards = (type = 'beforeunload') => {
   return !!(h && h.fn) || (!!list && list.some(l => !l.handler)) || (hasOwn(G, on) && typeof G[on] === 'function');
 };
 I.hears = guards;
-// `mark()` adds 1 per entry: more means the entry changed the DOM.
-let sweptEpoch = 0;
 I.sweep = () => {
   if (guards() !== guarded) N.guard(guarded = !guarded);
-  if (epoch - sweptEpoch > 1 && I.ioDirty) I.ioDirty();
-  sweptEpoch = epoch;
   if (!sweepDirty) return;
   sweepDirty = false;
   const loose = [];
   for (const t of splitTrees) for (const w of t) { w[TREE] = undefined; loose.push(w); }
   splitTrees.clear();
-  const ids = [];
-  for (const [id, e] of table) if (e.s && id !== 0) ids.push(id);
-  const gone = ids.length ? N.unkeptAmong(ids) : ids;
+  const gone = N.unkept(held, sweepAll).filter(id => { const e = table.get(id); return !!(e && e.s); });
+  held = [];
+  sweepAll = false;
   for (const id of gone) {
-    const e = table.get(id);
     if (I.mediaRemoved) I.mediaRemoved(id);
-    if (e && e.s) loose.push(e.s);
+    const e = table.get(id);
+    if (e && e.s) { loose.push(e.s); if (I.holdWatched) I.holdWatched(e.s); }
   }
   plant(loose);
   for (const id of gone) {
@@ -262,7 +262,7 @@ I.sweep = () => {
   }
 };
 I.late = (chunk, name, arg) => { loadChunk(chunk); I[name](arg); };
-I.collect = () => { sweepDirty = true; I.sweep(); };
+I.collect = () => { sweepDirty = sweepAll = true; I.sweep(); };
 
 // ---------------------------------------------------------------------------
 // Mutation observers (script-originated mutations).
@@ -376,7 +376,7 @@ function setAttr(id, name, value, cssom = false) {
   if (N.setAttr(id, String(name), value, cssom)) keepLoading(id);
   if (ce) ce(value);
   if (media) media(value);
-  epoch++;
+  epoch++; labels++;
 }
 function removeAttr(id, name) {
   if (observers.length) {
@@ -389,7 +389,7 @@ function removeAttr(id, name) {
   if (N.removeAttr(id, String(name))) keepLoading(id);
   if (ce) ce(null);
   if (media) media(null);
-  epoch++;
+  epoch++; labels++;
 }
 function setData(id, value) {
   if (observers.length) {
@@ -397,7 +397,7 @@ function setData(id, value) {
     if (regs) I.notify(regs, { type: 'characterData', target: wrap(id), oldValue: N.data(id) });
   }
   N.setData(id, String(value));
-  epoch++;
+  epoch++; labels++;
 }
 
 // ---------------------------------------------------------------------------
@@ -422,10 +422,11 @@ const liveHandler = {
   },
   set(t, k, v) { if (toIndex(k) < 0) t[k] = v; else if (I.setAt) I.setAt(t, k, v); return true; },
 };
-function liveList(proto, query) {
+// `tree`: the list depends on which nodes there are, not on attributes.
+function liveList(proto, query, tree) {
   const st = { e: -1, ids: null };
   const t = Object.create(proto);
-  t[LIVE] = () => { if (st.e !== epoch) { st.ids = query(); st.e = epoch; } return st.ids; };
+  t[LIVE] = () => { const e = tree ? epoch - labels : epoch; if (st.e !== e) { st.ids = query(); st.e = e; } return st.ids; };
   return new Proxy(t, liveHandler);
 }
 const listMethods = {
@@ -459,8 +460,8 @@ function staticList(wrappers) {
   Object.defineProperty(list, LIVE, { value: wrappers.length });
   return setProto(list, NodeList.prototype);
 }
-const liveNodes = query => liveList(NodeList.prototype, query);
-const liveElements = query => liveList(HTMLCollection.prototype, query);
+const liveNodes = (query, tree) => liveList(NodeList.prototype, query, tree);
+const liveElements = (query, tree) => liveList(HTMLCollection.prototype, query, tree);
 
 // ---------------------------------------------------------------------------
 // Events.
@@ -606,7 +607,7 @@ class EventTarget {
     if (ID in t) listenerIds.add(t[ID]);
     if (o.signal) {
       if (o.signal.aborted) { l.removed = true; list.splice(list.indexOf(l), 1); return; }
-      o.signal.addEventListener('abort', () => t.removeEventListener(type, cb, { capture }));
+      listen.call(o.signal, 'abort', () => unlisten.call(t, type, cb, { capture }));
     }
   }
   removeEventListener(type, cb, opts) {
@@ -625,6 +626,9 @@ class EventTarget {
     return dispatch(this == null ? G : this, ev);
   }
 }
+
+// (Pages replace the methods.)
+const { addEventListener: listen, removeEventListener: unlisten } = EventTarget.prototype;
 
 // Event handler content/IDL attributes (`onclick`, `window.onload`, …).
 // Space-delimited name lists (cheaper than Sets of strings).
@@ -654,7 +658,7 @@ function handlerEntry(t, type, create) {
     h.l = { cb(ev) { return callHandler(target, h, ev); }, capture: false, once: false, passive: false, removed: false, handler: true };
     hs.set(type, h);
     const event = type.startsWith('webkit') && LEGACY_EVENTS.find(e => e.toLowerCase() === type) || type;
-    EventTarget.prototype.addEventListener.call(t, event, h.l.cb);
+    listen.call(t, event, h.l.cb);
     const list = t[LS].get(event);
     list[list.length - 1] = h.l;
   }
@@ -723,6 +727,10 @@ function syncAttrHandler(t, type) {
 const handlerType = (k, t) => (typeof k === 'string' && k.startsWith('on') && !k.includes(' ') && HANDLER_EVENTS.includes(' ' + k.slice(2) + ' ') && !hasOwn(t, k) ? k.slice(2) : null);
 // (Not `instanceof`: an adopted node has another realm's prototypes.)
 const isElement = t => t !== G && ID in t && N.kind(t[ID]) === 1;
+// (Any realm's.)
+const isA = (v, type) => v !== null && typeof v === 'object' && ID in v && (!type || v.nodeType === type);
+// `select[0]`: no class of its own has it.
+const optionOf = (r, k) => typeof k === 'string' && k >= '0' && k < ':' && isA(r, 1) && r.localName === 'select' && toIndex(k) >= 0;
 function getHandler(t, type) {
   syncAttrHandler(t, type);
   const h = handlerEntry(t, type, false);
@@ -748,8 +756,8 @@ function setHandlerOf(type, v) { setHandler(this, type, v); }
 const NODE_TRAPS = { __proto__: null, formNamed, handlerOf, setHandlerOf };
 // (Script sees `EventTarget.prototype` in its place: `N.markLink`.)
 const handlerProxy = N.markLink(new Proxy(EventTarget.prototype, {
-  get(t, k, r) { const y = handlerType(k, t); return y ? handlerOf.call(r, y) : readFrom(t, k, r); },
-  set(t, k, v, r) { const y = handlerType(k, t); if (!y) return writeTo(t, k, v, r); setHandlerOf.call(r, y, v); return true; },
+  get(t, k, r) { const y = handlerType(k, t); return y ? handlerOf.call(r, y) : optionOf(r, k) ? r.options[k] : readFrom(t, k, r); },
+  set(t, k, v, r) { const y = handlerType(k, t); if (!y) { if (!optionOf(r, k)) return writeTo(t, k, v, r); r.options[k] = v; return true; } setHandlerOf.call(r, y, v); return true; },
   has(t, k) { return handlerType(k, t) !== null || hasMember(t, k); },
   // Accessor pairs as in Chrome (`win` chunk): code walks prototypes for the
   // own `onerror` and calls its getter.
@@ -894,7 +902,6 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
   // (The legacy event after `beforeinput`; React listens to it.)
   if (ok && type === 'beforeinput' && d.data && I.textInput) ok = I.textInput(target, d.data);
   if (type === 'resize' && I.checkMediaLists) I.checkMediaLists();
-  if (I.ioEvent) I.ioEvent(type);
   if (type === 'scroll' && I.timelinesMoved) I.timelinesMoved();
   if (!ok && kind === 'clipboard' && type !== 'paste') I.clipboardCommit(ev);
   return !ok;
@@ -1014,7 +1021,7 @@ getters(Node.prototype, {
     if (p == null || N.kind(p) !== 1) return null;
     return wrap(p);
   },
-  childNodes() { const id = nid(this); return memo(this, 'cn', () => liveNodes(() => N.childIds(id))); },
+  childNodes() { const id = nid(this); return memo(this, 'cn', () => liveNodes(() => N.childIds(id), true)); },
   firstChild() { return wrap(N.first(nid(this))); },
   lastChild() { return wrap(N.last(nid(this))); },
   previousSibling() { return wrap(N.prev(nid(this))); },
@@ -1067,12 +1074,12 @@ const parentNodeMixin = {
   },
   querySelector(sel) { const r = N.select(nid(this), String(sel), true); return r.length ? wrap(r[0]) : null; },
   querySelectorAll(sel) { return staticList(wrapAll(N.select(nid(this), String(sel), false))); },
-  getElementsByTagName(name) { const id = nid(this); name = String(name); return liveElements(() => N.byTag(id, name)); },
+  getElementsByTagName(name) { const id = nid(this); name = String(name); return liveElements(() => N.byTag(id, name), true); },
   getElementsByTagNameNS(ns, name) { const id = nid(this); ns = ns === '*' ? null : nstr(ns); name = String(name); return liveElements(() => N.byTagNS(id, ns, name)); },
   getElementsByClassName(names) { const id = nid(this); names = String(names); return liveElements(() => N.byClass(id, names)); },
 };
 const parentNodeGetters = {
-  children() { const id = nid(this); return memo(this, 'ch', () => liveElements(() => N.elementChildIds(id))); },
+  children() { const id = nid(this); return memo(this, 'ch', () => liveElements(() => N.elementChildIds(id), true)); },
   childElementCount() { return N.elementChildIds(nid(this)).length; },
   firstElementChild() { const c = N.elementChildIds(nid(this)); return c.length ? wrap(c[0]) : null; },
   lastElementChild() { const c = N.elementChildIds(nid(this)); return c.length ? wrap(c[c.length - 1]) : null; },
@@ -1307,8 +1314,8 @@ const docScope = d => nid(d);
 const findIn = (scope, tag) => { const r = N.byTag(scope, tag); return r.length ? wrap(r[0]) : null; };
 getters(Document.prototype, Object.assign({
   documentElement() { const c = N.elementChildIds(docScope(this)); return c.length ? wrap(c[0]) : null; },
-  head() { return findIn(docScope(this), 'head'); },
-  body: [function () { const s = docScope(this); const r = N.byTag(s, 'body'); if (r.length) return wrap(r[0]); const f = N.byTag(s, 'frameset'); return f.length ? wrap(f[0]) : null; }, function (v) {
+  head() { return wrap(N.docPart(docScope(this), true)); },
+  body: [function () { return wrap(N.docPart(docScope(this), false)); }, function (v) {
     const html = this.documentElement;
     if (!html) throw domErr('HierarchyRequestError');
     const old = this.body;
@@ -1426,6 +1433,8 @@ const syncFrames = () => {
 // Window named properties (HTML §7.2.2.3): the frame, the element or the
 // elements called `k` now, found below `Window.prototype`.
 const windowNamed = I.windowNamed = k => {
+  // (A frame since the last sync.)
+  if (typeof k === 'string' && `${k >>> 0}` === k) { syncFrames(); if (hasOwn(G, k)) return G[k]; }
   const found = typeof k === 'string' && k !== '' ? N.windowNamed(k) : null;
   if (found === null) return undefined;
   if (found[0]) return frameWin({ element: found[1] });
@@ -1505,8 +1514,6 @@ I.runFrame = ts => {
   }
   // (Those have their own time.)
   if (drawing.size && drawing.size === rafs.size) N.rafWanted(false);
-  // Intersection observers (`extra` chunk) after the callbacks.
-  if (I.ioUpdate) I.ioUpdate();
 };
 
 // location / history
@@ -1581,11 +1588,10 @@ const windowFns = {
   clearTimeout(id) { clearTimer(id); },
   clearInterval(id) { clearTimer(id); },
   requestAnimationFrame(cb) { if (typeof cb !== 'function') throw new TypeError('callback is not a function'); const id = ++rafSeq; rafs.set(id, cb); N.rafWanted(true); return id; },
-  // (Observers may still want the frame: running it with no callbacks is harmless.)
   cancelAnimationFrame(id) {
     rafs.delete(+id);
     undraw(+id);
-    if (!rafs.size && !I.ioUpdate) N.rafWanted(false);
+    if (!rafs.size) N.rafWanted(false);
   },
   requestIdleCallback(cb, opts) { const start = N.now(); return addTimer(() => { loadChunk('win'); cb(I.idleDeadline(start)); }, 1, [], false); },
   cancelIdleCallback(id) { clearTimer(id); },
@@ -1617,6 +1623,8 @@ const windowFns = {
   reportError(e) { report(e); },
 };
 I.requestFrame = windowFns.requestAnimationFrame;
+I.later = windowFns.setTimeout;
+I.styleOf = windowFns.getComputedStyle;
 defineProps(G, windowFns);
 // Chrome's `length` of platform functions with optional arguments (a
 // top-level loop: nothing of it stays in the heap).
@@ -1713,10 +1721,10 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'worker Worker SharedWorker MessageChannel MessagePort BroadcastChannel;'
   + 'dom Attr NamedNodeMap DOMTokenList CSSStyleDeclaration DOMStringMap DOMRect DOMRectReadOnly DOMMatrix DOMMatrixReadOnly FontFace NodeFilter TreeWalker NodeIterator ToggleEvent DOMImplementation FontFaceSet DOMPoint DOMPointReadOnly DOMQuad CDATASection ProcessingInstruction;'
   + 'eme MediaKeySystemAccess MediaKeys MediaKeySession MediaKeyStatusMap MediaKeyMessageEvent MediaEncryptedEvent;'
-  + 'media MediaError MediaSource SourceBuffer SourceBufferList TimeRanges VideoPlaybackQuality;'
+  + 'media MediaError MediaSource PictureInPictureEvent PictureInPictureWindow SourceBuffer SourceBufferList TimeRanges VideoPlaybackQuality;'
   + 'forms RadioNodeList ValidityState;'
   + 'perm PermissionStatus Permissions MediaDevices MediaDeviceInfo InputDeviceInfo Notification Geolocation GeolocationPosition GeolocationCoordinates GeolocationPositionError ClipboardItem;'
-  + 'win SnapEvent CompositionEvent DragEvent BeforeUnloadEvent FormDataEvent MediaQueryListEvent SecurityPolicyViolationEvent VisualViewport visualViewport Navigator PluginArray MimeTypeArray Plugin MimeType NavigatorUAData Screen Crypto Performance PerformanceEntry PerformanceMark PerformanceMeasure Storage MediaQueryList matchMedia localStorage sessionStorage screen crypto CSS structuredClone postMessage getSelection location history Location History WheelEvent PageTransitionEvent ProgressEvent MessageEvent SubmitEvent StorageEvent ClipboardEvent DataTransfer AnimationEvent TransitionEvent cookieStore CookieStore CookieChangeEvent ScreenOrientation SpeechSynthesis SpeechSynthesisUtterance speechSynthesis External external BarProp locationbar menubar personalbar scrollbars statusbar toolbar Clipboard StorageManager PerformanceNavigation NetworkInformation MediaMetadata MediaSession Lock LockManager UserActivation BatteryManager CredentialsContainer MediaCapabilities WakeLock Scheduling;'
+  + 'win DocumentPictureInPicture DocumentPictureInPictureEvent documentPictureInPicture SnapEvent CompositionEvent DragEvent BeforeUnloadEvent FormDataEvent MediaQueryListEvent SecurityPolicyViolationEvent VisualViewport visualViewport Navigator PluginArray MimeTypeArray Plugin MimeType NavigatorUAData Screen Crypto Performance PerformanceEntry PerformanceMark PerformanceMeasure Storage MediaQueryList matchMedia localStorage sessionStorage screen crypto CSS structuredClone postMessage getSelection location history Location History WheelEvent PageTransitionEvent ProgressEvent MessageEvent SubmitEvent StorageEvent ClipboardEvent DataTransfer AnimationEvent TransitionEvent cookieStore CookieStore CookieChangeEvent ScreenOrientation SpeechSynthesis SpeechSynthesisUtterance speechSynthesis External external BarProp locationbar menubar personalbar scrollbars statusbar toolbar Clipboard StorageManager PerformanceNavigation NetworkInformation MediaMetadata MediaSession Lock LockManager UserActivation BatteryManager CredentialsContainer MediaCapabilities WakeLock Scheduling;'
   + 'svg SVGSVGElement SVGGraphicsElement SVGGeometryElement SVGTextContentElement SVGAnimatedString SVGAnimatedLength SVGAnimatedRect SVGLength SVGRect SVGPoint SVGMatrix SVGTransform SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolylineElement SVGPolygonElement SVGGElement SVGUseElement SVGTextElement SVGTSpanElement SVGTextPathElement SVGImageElement SVGAElement SVGDefsElement SVGSymbolElement SVGMarkerElement SVGGradientElement SVGLinearGradientElement SVGRadialGradientElement SVGStopElement SVGPatternElement SVGClipPathElement SVGMaskElement SVGFilterElement SVGForeignObjectElement SVGTitleElement SVGDescElement SVGStyleElement SVGScriptElement SVGViewElement SVGSwitchElement SVGAnimateElement SVGAnimateTransformElement SVGAnimateMotionElement SVGSetElement SVGAnimationElement SVGMPathElement SVGTextPositioningElement;'
   + 'internals ElementInternals CustomStateSet;'
   + 'navigation navigation Navigation NavigateEvent NavigationActivation NavigationCurrentEntryChangeEvent NavigationDestination NavigationHistoryEntry NavigationPrecommitController NavigationTransition;'
@@ -1848,7 +1856,8 @@ const lateMember = k => { loadChunk('util'); return I.lateMember(k); };
     new Proxy({ __proto__: null }, { get(t, k) { loadChunk('win'); return I.windowProperties[k]; } }));
   const lazyOf = N.lazyOf;
   // (null: neither the name of a lazy global nor maybe of an element.)
-  const lazy = k => typeof k === 'string' ? lazyOf(k) : null;
+  // (A digit starts the number of a frame.)
+  const lazy = k => typeof k !== 'string' ? null : k[0] >= '0' && k[0] <= '9' ? undefined : lazyOf(k);
   Object.setPrototypeOf(Window.prototype, N.markLink(new Proxy(properties, {
     // Also after the chunk loaded: other window-like objects (another
     // realm's stand-ins for this window, `e.source` of a frame's message)
@@ -1942,7 +1951,7 @@ Object.assign(I, {
   fixInterface, touched, arrayMethods,
   assign: Object.assign, addTimer, clearTimer, evaluate,
   wrap, idOf, ID, EV, KEY, ST, LS, dispatch, evs, report, domErr, staticList, document, navigate, defineProps, getters,
-  listen: EventTarget.prototype.addEventListener, unlisten: EventTarget.prototype.removeEventListener,
+  listen, unlisten, isA,
   Event, EventTarget, Node, mark() { epoch++; }, getHandler, setHandler, evClass,
   memo, illegal, nstr, toIndex, setAttr, removeAttr, nid, insertNode, removeNode, replaceChildrenWith, liveElements, pin,
   scrollPos, scrollToPoint, PointerEvent, ownState, HTMLElement, SVGElement, Element,
@@ -1951,7 +1960,7 @@ Object.assign(I, {
   HTMLDocument, liveNodes, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, docScope, DocumentType, CharacterData, Text, setData, NodeList, HTMLCollection, liveList, epoch: () => epoch,
   // Saved before page scripts run: `pattern_matches` must not use page code.
   RE: RegExp, reExec: RegExp.prototype.exec,
-  dirty() { sweepDirty = true; },
+  dirty(id) { sweepDirty = true; if (id !== undefined) held.push(id); },
   handlerProxy, elementProto, NODE_TRAPS, Comment,
   loadChunk, lazyLayer, lateOwn, addTimer, addTask,
   watch(p) { p.then(null, report); },

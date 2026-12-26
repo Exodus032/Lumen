@@ -11,7 +11,7 @@
 //! box's final placement (`taffy::Layout`) and its absolute origin
 //! ([`Record`]).
 //!
-//! After changes inside such a box, [`replay`] builds it again on its own,
+//! After changes inside such a box, [`lay_out`] builds it again on its own,
 //! runs the recorded computations with the recorded inputs and compares the
 //! outputs. If every one is the same, a full layout would run exactly as
 //! before outside the box — the parent algorithm sees the same results for
@@ -29,41 +29,88 @@
 //! control. Scrollable overflow is not compared: nothing in layout depends
 //! on it, and the page's scroll ranges are recomputed from the fragments.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use lumen_common::dom::{Document, NodeId as DomId};
 use lumen_common::hash::QuickMap;
-use lumen_common::layout::{Fragment, LayoutInput, LayoutMemo, LayoutTree};
-use lumen_common::style::{ComputedStyle, Display, PseudoElement, StyleMap};
+use lumen_common::layout::{Fragment, LayoutInput};
+use lumen_common::style::{
+    ComputedStyle, Display, LengthPercentage, LengthPercentageAuto, PseudoElement, StyleMap,
+};
 use taffy::NodeId;
 
-use crate::build::Builder;
-use crate::control;
 use crate::convert::{self, Inner};
-use crate::emit::{self, Emitter};
-use crate::subtree::Boundaries;
-use crate::tree::{BoxKind, BoxTree, Call, NO_CALL, Outcome};
+use crate::keep::{self, Keeper, Laid, Outside, flags};
+use crate::tree::{BoxKind, BoxNode, BoxTree, Call, NO_CALL, Outcome};
+
+/// The floats of the block formatting context a box is laid out in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Floats {
+    None,
+    /// All end above the box, and it adds none.
+    Above,
+    /// Some reach down to the box, or are in it.
+    Beside,
+}
+
+impl Floats {
+    /// Those around a box about to be laid out in `ctx`.
+    pub fn around(ctx: &taffy::BlockContext<'_>) -> Floats {
+        if !ctx.has_floats() {
+            Floats::None
+        } else if ctx.has_active_floats(0.0) || ctx.has_adjoining_float(taffy::Clear::Both) {
+            Floats::Beside
+        } else {
+            Floats::Above
+        }
+    }
+
+    /// The box has nothing to do with them (`climbs`: something in it is
+    /// pulled up by a negative margin).
+    pub fn apart(self, climbs: bool) -> bool {
+        self == Floats::None || self == Floats::Above && !climbs
+    }
+}
 
 /// One element box's recorded layout.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Record {
-    /// Absolute border-box origin (before snapping).
-    pos: taffy::Point<f32>,
-    /// Its placement as the parent set it.
-    layout: taffy::Layout,
+    /// Its placement as the parent set it. (Where it is, its fragment
+    /// says.)
+    pub layout: taffy::Layout,
     /// Its first computation in the call list it belongs to (linked
     /// through [`Call::next`], in order; cache misses only: hits return
     /// one of these outcomes).
-    first: u32,
+    pub first: u32,
+    /// [`crate::keep::flags`].
+    pub flags: u16,
+    pub outside: Outside,
+    /// [`crate::tree::BoxNode::ordinal`].
+    pub ordinal: i32,
+    /// [`crate::tree::BoxNode::ends`].
+    pub ends: crate::generated::Ends,
 }
 
 /// The records of the boxes laid out in one pass and their calls; passed
-/// up through [`LayoutTree::memo`] by boundary subtrees laid out on their
-/// own.
+/// up by boundary subtrees laid out on their own.
 #[derive(Default)]
 pub(crate) struct Records {
     pub calls: Vec<Call>,
-    pub list: Vec<(DomId, Record)>,
+    pub list: Vec<Entry>,
+    /// Layout boundaries emitted from their own layout.
+    pub boundaries: Vec<DomId>,
+    /// What the box laid out alone passes on to the ones around it
+    /// ([`flags::PASSED`]).
+    pub passed: u16,
+}
+
+/// A record of a pass.
+pub(crate) struct Entry {
+    pub el: DomId,
+    pub record: Record,
+    /// A kept box: its calls are still in the memo.
+    pub kept: bool,
 }
 
 impl Records {
@@ -76,30 +123,28 @@ impl Records {
             }
             c
         }));
-        self.list.extend(other.list.into_iter().map(|(d, mut r)| {
-            r.first += offset;
-            (d, r)
+        self.list.extend(other.list.into_iter().map(|mut e| {
+            if !e.kept {
+                e.record.first += offset;
+            }
+            e
         }));
-    }
-
-    /// `self` in `tree.memo` (or nothing if empty).
-    pub fn into_memo(self) -> LayoutMemo {
-        if self.list.is_empty() {
-            LayoutMemo::default()
-        } else {
-            LayoutMemo::new(self)
-        }
+        self.boundaries.extend(other.boundaries);
     }
 }
 
 /// The layout engine's memo for a whole tree.
 pub(crate) struct Memo {
-    calls: Vec<Call>,
+    pub calls: Arc<Vec<Call>>,
     records: QuickMap<DomId, Record>,
+    /// Elements emitted from a layout of their own ([`crate::subtree`]).
+    boundaries: HashSet<DomId>,
     /// `calls.len()` after the last compaction: patches append the calls
     /// of their records and orphan the replaced ones.
     compacted: usize,
     pub reach: Reach,
+    /// How many boxes the last pass over the page had.
+    pub boxes: usize,
 }
 
 /// Boxes that depend on others outside their own subtree.
@@ -147,29 +192,73 @@ impl Reach {
 }
 
 impl Memo {
-    /// The memo of a full layout: `main` (main pass), then the records of
-    /// boundaries laid out on their own (`out.memo`), which replace main
-    /// pass records of the same elements (those subtrees were emitted from
-    /// their own pass).
-    pub fn attach(out: &mut LayoutTree, mut main: Records, reach: Reach) {
-        if let Some(extra) = out.memo.take::<Records>() {
-            main.absorb(extra);
-        }
-        let mut records = QuickMap::with_capacity_and_hasher(main.list.len(), Default::default());
-        records.extend(main.list);
+    /// The memo of a full layout. (Of an element with several records the
+    /// last one counts: that of the boundary around it.)
+    pub fn new(records: Records, reach: Reach) -> Memo {
         let mut memo = Memo {
-            calls: main.calls,
-            records,
+            calls: Arc::default(),
+            records: QuickMap::with_capacity_and_hasher(records.list.len(), Default::default()),
+            boundaries: HashSet::new(),
             compacted: 0,
+            boxes: 0,
             reach,
         };
+        memo.add(records);
         // Keep only the recorded boxes' calls.
         memo.rebuild();
-        out.memo = LayoutMemo::new(memo);
+        memo
     }
 
+    fn add(&mut self, new: Records) {
+        let offset = self.calls.len() as u32;
+        Arc::make_mut(&mut self.calls).extend(new.calls.into_iter().map(|mut c| {
+            if c.next != NO_CALL {
+                c.next += offset;
+            }
+            c
+        }));
+        self.records.extend(new.list.into_iter().map(|mut e| {
+            if !e.kept {
+                e.record.first += offset;
+            }
+            (e.el, e.record)
+        }));
+        self.boundaries.extend(new.boundaries);
+    }
+
+    /// Replace the records of the elements `gone`, whose fragments are, by
+    /// `new`. `root`: the element whose content was laid out alone; its own
+    /// record stays valid (what its parent computed did not change), but
+    /// for what may be in it now and in everything around it.
+    pub fn update(&mut self, doc: &Document, gone: &[DomId], root: Option<DomId>, new: Records) {
+        let mut at = root.filter(|_| new.passed != 0);
+        while let Some(n) = at {
+            if let Some(r) = self.records.get_mut(&n) {
+                r.flags |= new.passed;
+            }
+            at = doc.flat_parent(n);
+        }
+        for n in gone {
+            if Some(*n) != root {
+                self.records.remove(n);
+                self.boundaries.remove(n);
+            }
+        }
+        self.add(new);
+        self.compact();
+    }
+
+    pub fn record(&self, el: DomId) -> Option<&Record> {
+        self.records.get(&el)
+    }
+
+    pub fn is_boundary(&self, el: DomId) -> bool {
+        self.boundaries.contains(&el)
+    }
+
+    /// Whether `el` can be laid out alone.
     pub fn has(&self, el: DomId) -> bool {
-        self.records.contains_key(&el)
+        self.record(el).is_some_and(|r| r.flags & flags::ALONE != 0)
     }
 
     /// Drop orphaned calls once they outnumber the live ones.
@@ -209,15 +298,13 @@ impl Memo {
             }
         }
         self.compacted = calls.len();
-        self.calls = calls;
+        self.calls = Arc::new(calls);
     }
 }
 
-/// For every box, the box whose block formatting context it takes part in
-/// (the nearest ancestor not laid out in its parent's), [`NO_CALL`] if
-/// that lies outside `tree`; and whether each such context holds a float
-/// (index `tree.nodes.len()`: the context outside the tree).
-fn float_contexts(tree: &BoxTree) -> (Vec<u32>, Vec<bool>) {
+/// The boxes of a tree from the outside in, with the box around each, and
+/// whether a float is placed in a block formatting context outside `tree`.
+fn outline(tree: &BoxTree) -> (Vec<(u32, u32)>, bool) {
     let n = tree.nodes.len();
     let mut has_parent = vec![false; n];
     for node in &tree.nodes {
@@ -225,86 +312,167 @@ fn float_contexts(tree: &BoxTree) -> (Vec<u32>, Vec<bool>) {
             has_parent[usize::from(c)] = true;
         }
     }
-    let mut root = vec![NO_CALL; n];
-    let mut stack: Vec<usize> = (0..n).filter(|&i| !has_parent[i]).collect();
-    while let Some(p) = stack.pop() {
-        let node = &tree.nodes[p];
-        let inner = if node.in_context { root[p] } else { p as u32 };
-        for &c in &node.children {
-            root[usize::from(c)] = inner;
-            stack.push(usize::from(c));
-        }
+    let mut out = Vec::with_capacity(n);
+    // (box, the one around it, its context lies outside)
+    let mut stack: Vec<(u32, u32, bool)> = (0..n)
+        .filter(|&i| !has_parent[i])
+        .map(|i| (i as u32, NO_CALL, true))
+        .collect();
+    let mut outside = false;
+    while let Some((i, parent, open)) = stack.pop() {
+        out.push((i, parent));
+        let node = &tree.nodes[i as usize];
+        let float = node.taffy.float != taffy::Float::None;
+        outside |= open && float && !crate::tree::is_out_of_flow(&node.taffy);
+        let open = open && node.in_context;
+        stack.extend(
+            node.children
+                .iter()
+                .map(|&c| (usize::from(c) as u32, i, open)),
+        );
     }
-    let mut floats = vec![false; n + 1];
-    for (i, node) in tree.nodes.iter().enumerate() {
-        if node.taffy.float != taffy::Float::None && !crate::tree::is_out_of_flow(&node.taffy) {
-            floats[if root[i] == NO_CALL {
-                n
-            } else {
-                root[i] as usize
-            }] = true;
+    (out, outside)
+}
+
+/// What box `node` itself says about being moved ([`flags::PASSED`]).
+fn own_flags(node: &BoxNode) -> u16 {
+    let px = |v: LengthPercentage| matches!(v, LengthPercentage::Px(_));
+    let mut out = match &node.kind {
+        // (What it holds is part of its record.)
+        BoxKind::Kept(k) => return k.flags & flags::PASSED,
+        // Laid out in whole px.
+        BoxKind::Control(_) | BoxKind::Math(_) => flags::WHOLE,
+        BoxKind::Turned(_) => flags::STUCK,
+        BoxKind::Inline(ic) => {
+            let free = ic
+                .boxes
+                .iter()
+                .all(|b| px(b.style.padding.top) && px(b.style.padding.bottom));
+            if free { 0 } else { flags::WHOLE }
         }
+        _ => 0,
+    };
+    if !keep::moves_freely(&node.style, &node.layout) {
+        out |= flags::WHOLE;
     }
-    (root, floats)
+    if matches!(node.kind, BoxKind::Columns(_)) {
+        out |= flags::COLUMNS;
+    }
+    let (b, p) = (&node.layout.border, &node.layout.padding);
+    if [b.top, b.bottom, p.top, p.bottom] != [0.0; 4] {
+        out |= flags::EDGES;
+    }
+    if node.flags & flags::CANDIDATE != 0 {
+        // Laid out in whole px as well.
+        out |= flags::WHOLE | flags::HOLDS;
+    }
+    if node.top_layer {
+        out |= flags::STUCK;
+    }
+    let up = match node.style.margin.top {
+        LengthPercentageAuto::Px(v) | LengthPercentageAuto::Percent(v) => v < 0.0,
+        LengthPercentageAuto::Auto => false,
+        _ => true,
+    };
+    if up { out | flags::CLIMBS } else { out }
 }
 
 /// Collect the records of `tree`'s element boxes (with `tree.calls`),
-/// except `skip`. A box is recorded when it is its element's principal box
-/// (its own style), is no table or multi-column box, contains every
-/// out-of-flow descendant, no counter instance is used across its edge,
-/// and it is laid out either as a formatting context of its own or in a
-/// block formatting context without floats (whose state it then cannot
-/// see or change; outside `tree`: the caller knows it has none). `None`
+/// except `skip`: those that can be laid out alone or kept later
+/// ([`flags`]). `within`: the tree is that of a layout boundary. `None`
 /// when a float inside `tree` is placed in the context outside it.
 pub(crate) fn collect(
     tree: &mut BoxTree,
-    pos: &[taffy::Point<f32>],
     styles: &StyleMap,
     skip: Option<NodeId>,
+    within: bool,
 ) -> Option<Records> {
-    let (root, floats) = float_contexts(tree);
-    let outside = tree.nodes.len();
-    if floats[outside] {
+    let (order, floats) = outline(tree);
+    if floats {
         return None;
+    }
+    let mut passed = vec![0u16; tree.nodes.len()];
+    for &(i, parent) in order.iter().rev() {
+        let i = i as usize;
+        let node = &tree.nodes[i];
+        if matches!(node.kind, BoxKind::Columns(_)) && passed[i] & flags::EDGES != 0 {
+            passed[i] |= flags::WHOLE;
+        }
+        passed[i] |= own_flags(node);
+        if parent != NO_CALL {
+            passed[parent as usize] |= passed[i];
+        }
     }
     let mut list = Vec::new();
     for (i, node) in tree.nodes.iter().enumerate() {
-        let Some(dom) = node.dom else { continue };
-        let context = if root[i] == NO_CALL {
-            outside
-        } else {
-            root[i] as usize
-        };
-        if node.calls.0 == NO_CALL
-            || (node.in_context && floats[context])
-            || node.escapes
-            || node.counters_cross
-            || skip == Some(NodeId::from(i))
-            || matches!(
-                node.kind,
-                BoxKind::TableWrapper
-                    | BoxKind::Table(_)
-                    | BoxKind::TablePart
-                    | BoxKind::Columns(_)
-            )
-            || !styles
-                .get(dom)
-                .is_some_and(|s| std::sync::Arc::ptr_eq(s, &node.style))
-        {
+        if skip == Some(NodeId::from(i)) {
             continue;
         }
-        list.push((
-            dom,
-            Record {
-                pos: pos[i],
-                layout: node.layout,
-                first: node.calls.0,
-            },
-        ));
+        if matches!(node.kind, BoxKind::Kept(_)) {
+            continue;
+        }
+        let Some(el) = node.table.or(node.dom) else {
+            continue;
+        };
+        if node.calls.0 == NO_CALL || node.escapes {
+            continue;
+        }
+        let (alone, outside) = match node.kind {
+            BoxKind::Block | BoxKind::Inline(_) => (true, Some(Outside::Block)),
+            BoxKind::Flex => (true, Some(Outside::Items)),
+            BoxKind::Grid if crate::subgrid::is_subgrid(node) => continue,
+            BoxKind::Grid => (true, Some(Outside::Items)),
+            BoxKind::Control(_) | BoxKind::Turned(_) => (true, None),
+            BoxKind::Columns(_) => (false, Some(Outside::Items)),
+            BoxKind::TableWrapper => (false, Some(Outside::Table)),
+            _ => continue,
+        };
+        let same = |s: &Arc<ComputedStyle>| Arc::ptr_eq(s, &node.style);
+        if node.table.is_none() && !styles.get(el).is_some_and(same) {
+            continue;
+        }
+        let climbs = passed[i] & flags::CLIMBS != 0;
+        let mut call = node.calls.0;
+        let mut apart = true;
+        while call != NO_CALL {
+            let c = &tree.calls[call as usize];
+            apart &= c.floats.is_none_or(|f| f.apart(climbs));
+            call = c.next;
+        }
+        if !apart {
+            continue;
+        }
+        let mut bits = node.flags | passed[i];
+        if alone && !node.counters_cross {
+            bits |= flags::ALONE;
+        }
+        let bound = node.style.containment.size && node.table.is_some();
+        if outside.is_some() && !bound && bits & (flags::TIED | flags::STUCK) == 0 {
+            bits |= flags::KEEP;
+        }
+        if within {
+            bits |= flags::WITHIN;
+        }
+        if bits & (flags::ALONE | flags::KEEP) != 0 {
+            list.push(Entry {
+                el,
+                record: Record {
+                    layout: node.layout,
+                    first: node.calls.0,
+                    flags: bits,
+                    outside: outside.unwrap_or(Outside::Block),
+                    ordinal: node.ordinal,
+                    ends: node.ends,
+                },
+                kept: false,
+            });
+        }
     }
     Some(Records {
         calls: std::mem::take(&mut tree.calls),
         list,
+        boundaries: Vec::new(),
+        passed: skip.map_or(0, |n| passed[usize::from(n)] & flags::PASSED),
     })
 }
 
@@ -372,123 +540,92 @@ fn eligible<'s>(
     Some(item_of)
 }
 
-/// A recorded box relaid out on its own.
-pub(crate) struct Replayed {
-    /// Snapped fragments, `fragments[0]` = the box, local ids.
-    pub fragments: Vec<Fragment>,
-    /// Records of the boxes inside (the box's own stays as it is).
-    pub records: Records,
-    /// Track lists of the grid containers inside.
-    pub grid_tracks: HashMap<DomId, lumen_common::layout::GridTracks>,
+/// Lay out recorded element `el` alone, at `at` (see the module docs);
+/// `None` when it cannot be done alone or the change reaches outside its
+/// box. `within`: it lies in a layout boundary.
+pub(crate) fn lay_out(
+    input: &LayoutInput<'_>,
+    keeper: &Keeper<'_>,
+    el: DomId,
+    at: taffy::Point<f32>,
+    old: &[Fragment],
+    within: bool,
+) -> Option<Laid> {
+    match lay_out_with(input, keeper, true, el, at, old, within) {
+        Ok(laid) => laid,
+        Err(_) => lay_out_with(input, keeper, false, el, at, old, within)
+            .ok()
+            .flatten(),
+    }
 }
 
-/// Relay out recorded element `el` (see the module docs); `None` when it
-/// cannot be done alone or the change reaches outside its box.
-/// `boundaries`: whether boundaries inside are emitted from their own
-/// layout, as full layout does outside every boundary.
-pub(crate) fn replay(
+/// [`lay_out`] with or without boxes kept in it; the elements that could
+/// not be otherwise.
+fn lay_out_with(
     input: &LayoutInput<'_>,
-    memo: &Memo,
+    keeper: &Keeper<'_>,
+    keep: bool,
     el: DomId,
-    boundaries: Option<&Boundaries<'_>>,
-) -> Option<Replayed> {
-    if !memo.reach.leaves(el) {
-        return None;
+    at: taffy::Point<f32>,
+    old: &[Fragment],
+    within: bool,
+) -> Result<Option<Laid>, Vec<DomId>> {
+    let memo = keeper.memo;
+    let doc = input.document;
+    let focused = |f: DomId| f == el || doc.ancestors(f).any(|a| a == el);
+    if !memo.reach.leaves(el) || doc.focused().is_some_and(focused) {
+        return Ok(None);
     }
-    let item_of = eligible(input.document, input.styles, el)?;
-    let rec = memo.records.get(&el)?;
-    let style = input.styles.get(el)?.clone();
-    let mut builder = Builder::new(
-        input.document,
-        input.styles,
-        input.text,
-        input.images,
-        input.css_images,
-        input.videos,
-        input.viewport,
-    );
-    let node = builder.build_element(el, &style, item_of);
+    let Some(item_of) = eligible(doc, input.styles, el) else {
+        return Ok(None);
+    };
+    let (Some(rec), Some(style)) = (memo.record(el), input.styles.get(el)) else {
+        return Ok(None);
+    };
+    let kept = keep.then_some(keeper);
+    let mut builder = keep::builder(input, kept);
+    let node = builder.build_element(el, style, item_of);
     // Built on its own, every instance its counters use must be its own.
-    if builder.counters_missed() {
-        return None;
-    }
+    let missed = builder.counters_missed();
     let mut tree = builder.tree;
     // Anchor positioning inside reaches outside the box.
-    if tree.anchors.is_some() {
-        return None;
-    }
-    if tree.node(node).counters_cross
+    if missed
+        || tree.anchors.is_some()
+        || tree.nodes.iter().any(|n| n.top_layer)
+        || tree.node(node).counters_cross
         || matches!(
             tree.node(node).kind,
             BoxKind::TableWrapper | BoxKind::Table(_) | BoxKind::TablePart | BoxKind::Columns(_)
         )
     {
-        return None;
+        return Ok(None);
     }
+    let climbs = tree.nodes.iter().any(|n| own_flags(n) & flags::CLIMBS != 0);
     let mut i = rec.first;
     while i != NO_CALL {
         let call = &memo.calls[i as usize];
-        let out = if call.in_bfc {
-            // Laid out in its parent's block formatting context, which has
-            // no floats: its state is the same as a new one's.
-            let mut bfc = taffy::BlockFormattingContext::new();
-            let mut root = bfc.root_block_context();
-            let mut ctx = root.sub_context(0.0, taffy::FloatInsets::ZERO);
-            tree.compute_node(node, call.inputs, Some(&mut ctx))
-        } else {
-            tree.compute_node(node, call.inputs, None)
+        let out = match call.floats {
+            // Laid out in its parent's block formatting context, whose
+            // floats do not matter to it: like in a new one.
+            Some(floats) if floats.apart(climbs) => {
+                let mut bfc = taffy::BlockFormattingContext::new();
+                let mut root = bfc.root_block_context();
+                let mut ctx = root.sub_context(0.0, taffy::FloatInsets::ZERO);
+                tree.compute_node(node, call.inputs, Some(&mut ctx))
+            }
+            Some(_) => return Ok(None),
+            None => tree.compute_node(node, call.inputs, None),
         };
+        if !tree.faults.is_empty() {
+            return Err(std::mem::take(&mut tree.faults));
+        }
         if !out.oof_candidates.is_empty() || Outcome::of(&out) != call.outcome {
-            return None;
+            return Ok(None);
         }
         i = call.next;
     }
     tree.node_mut(node).layout = rec.layout;
-    let pos = emit::absolute_positions(&tree, node, rec.pos);
-    // A new float placed in the parent's context would move what follows.
-    let mut records = collect(&mut tree, &pos, input.styles, Some(node))?;
-    control::layout_inner(&mut tree, &pos);
-    let mut emitter = Emitter::new(tree, pos, boundaries);
-    emitter.emit_box(node, None);
-    let mut out = emitter.into_tree();
-    if out.text_control.is_some() || !out.top_layer.is_empty() {
-        return None;
-    }
-    for f in &mut out.fragments {
-        emit::snap(f);
-    }
-    // Boundaries inside replace their main-pass records (as in full layout).
-    if let Some(r) = out.memo.take::<Records>() {
-        records.absorb(r);
-    }
-    Some(Replayed {
-        fragments: out.fragments,
-        records,
-        grid_tracks: out.grid_tracks,
-    })
-}
-
-/// After splicing in a new subtree for `root` (fragments `old` before):
-/// replace the records of the elements inside by `new`. The root's own
-/// record stays valid: what its parent computed did not change.
-pub(crate) fn update(memo: &mut Memo, old: &[Fragment], root: DomId, new: Records) {
-    for f in old {
-        if let Some(n) = f.node
-            && n != root
-        {
-            memo.records.remove(&n);
-        }
-    }
-    let offset = memo.calls.len() as u32;
-    memo.calls.extend(new.calls.into_iter().map(|mut c| {
-        if c.next != NO_CALL {
-            c.next += offset;
-        }
-        c
-    }));
-    memo.records.extend(new.list.into_iter().map(|(d, mut r)| {
-        r.first += offset;
-        (d, r)
-    }));
-    memo.compact();
+    // (A new float placed in the parent's context would move what follows:
+    // then there are no records.)
+    keep::settle(input, kept, tree, node, at, old, within, Some(node))
 }

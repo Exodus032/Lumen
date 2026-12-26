@@ -171,3 +171,42 @@ fn legends_and_frames() {
         "a frame has no ratio of its own"
     );
 }
+
+/// In quirks mode the browser's own margins are none at the edges of a cell
+/// (below only a paragraph's), and the height of a cell counts its padding.
+#[test]
+fn quirky_margins_and_cell_heights() {
+    let table = "<table cellspacing=0 cellpadding=0><tr><td id=c><center><p id=p>x</p></center></td>\
+         <td><ul id=u><li>y</li></ul></td></tr><tr><td id=h height=50 style='padding:5px'>z</td></tr></table>";
+    let quirks = load(&format!("<body>{table}"));
+    let (cell, p, list) = (quirks.rect("c"), quirks.rect("p"), quirks.rect("u"));
+    assert_eq!(list.y, cell.y);
+    assert_eq!(cell.height, list.height + 16.0);
+    assert_eq!(p.y, cell.y + 8.0);
+    assert_eq!(quirks.rect("h").height, 50.0);
+    let standard = load(&format!("<!DOCTYPE html><body>{table}"));
+    assert_eq!(standard.rect("u").y, standard.rect("c").y + 16.0);
+    assert_eq!(standard.rect("h").height, 60.0);
+}
+
+/// `width` of a `border-box` cell has its padding in it.
+#[test]
+fn border_box_cells() {
+    let page = load(
+        "<!DOCTYPE html><style>td { box-sizing: border-box; padding: 0 20px }</style>\
+         <table cellspacing=0 style='width: 400px'><tr><td id=a style='width: 100px'>x</td><td>y</td></tr></table>",
+    );
+    assert_eq!(page.rect("a").width, 100.0);
+}
+
+/// A positioned button with a ratio fills its insets like any box (the play
+/// buttons over BBC's video cards).
+#[test]
+fn positioned_button_with_a_ratio() {
+    let page = load(
+        "<!DOCTYPE html><div style='position: relative; width: 300px; height: 160px'>\
+         <button id=b style='position: absolute; inset: 0; aspect-ratio: 2; border: 0; padding: 0'></button></div>",
+    );
+    assert_eq!(page.rect("b").width, 300.0);
+    assert_eq!(page.rect("b").height, 150.0);
+}

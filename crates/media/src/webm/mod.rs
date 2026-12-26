@@ -77,6 +77,9 @@ pub const ID_SAMPLING_FREQUENCY: u32 = 0xB5;
 pub const ID_CHANNELS: u32 = 0x9F;
 pub const ID_BIT_DEPTH: u32 = 0x6264;
 pub const ID_CLUSTER: u32 = 0x1F43_B675;
+pub const ID_TAGS: u32 = 0x1254_C367;
+pub const ID_CHAPTERS: u32 = 0x1043_A770;
+pub const ID_ATTACHMENTS: u32 = 0x1941_A469;
 pub const ID_CLUSTER_TIMECODE: u32 = 0xE7;
 pub const ID_SIMPLE_BLOCK: u32 = 0xA3;
 pub const ID_BLOCK_GROUP: u32 = 0xA0;
@@ -695,16 +698,57 @@ pub fn parse_cues(payload: &[u8], header: &Header, segment_start: u64, out: &mut
 /// Parse one complete cluster payload into block frames. `out` takes
 /// [`MAX_SAMPLES`] at most: a seven-byte block can lace 256 empty frames.
 pub fn parse_cluster(payload: &[u8], header: &Header, out: &mut Vec<BlockFrame>) {
-    let mut cluster_time = 0i64;
-    for child in children(payload) {
-        if child.id == ID_CLUSTER_TIMECODE {
-            cluster_time = ebml::uint(child.payload) as i64;
-            break;
-        }
+    parse_piece(payload, &mut 0, header, out);
+}
+
+/// Whether an element ends a cluster of unknown size: it is no part of one.
+pub fn ends_cluster(id: u32) -> bool {
+    matches!(
+        id,
+        ID_CLUSTER
+            | ID_CUES
+            | ID_SEEK_HEAD
+            | ID_INFO
+            | ID_TRACKS
+            | ID_TAGS
+            | ID_CHAPTERS
+            | ID_ATTACHMENTS
+            | ID_SEGMENT
+            | ID_EBML
+    )
+}
+
+/// Whether `head`, the start of an element, is a `SimpleBlock` with a keyframe
+/// of the track `number`.
+pub fn starts_keyframe(head: &[u8], number: u64) -> bool {
+    let Some(element) = ebml::read_element(head, 0) else {
+        return false;
+    };
+    let Some((track, len)) = ebml::read_vint(head, element.header) else {
+        return false;
+    };
+    // (Two bytes of time, then the flags.)
+    element.id == ID_SIMPLE_BLOCK
+        && track == number
+        && head
+            .get(element.header + len + 2)
+            .is_some_and(|flags| flags & 0x80 != 0)
+}
+
+/// The frames of some elements of a cluster whose time is `cluster_time`,
+/// unless they state it themselves.
+pub fn parse_piece(
+    payload: &[u8],
+    cluster_time: &mut i64,
+    header: &Header,
+    out: &mut Vec<BlockFrame>,
+) {
+    if let Some(child) = children(payload).find(|child| child.id == ID_CLUSTER_TIMECODE) {
+        *cluster_time = ebml::uint(child.payload) as i64;
     }
     let start = out.len();
     for child in children(payload) {
-        parse_blocks(child.id, child.payload, cluster_time, header, out);
+        parse_blocks(child.id, child.payload, *cluster_time, header, out);
     }
     fill_durations(&mut out[start..], header);
 }

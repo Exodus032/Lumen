@@ -143,6 +143,7 @@ mod mstream;
 mod muted;
 mod natives;
 mod net;
+mod observe;
 mod offsets;
 mod pac;
 mod permissions;

@@ -673,7 +673,7 @@ async function pipeTo(source, dest, options) {
   };
   if (signal) {
     if (signal.aborted) { onAbort(); reader.releaseLock(); throw signal.reason; }
-    signal.addEventListener('abort', onAbort);
+    I.listen.call(signal, 'abort', onAbort);
   }
   let aborted = false;
   try {
@@ -690,7 +690,7 @@ async function pipeTo(source, dest, options) {
     if (!options.preventCancel) { try { await reader.cancel(e); } catch (_) {} }
     throw e;
   } finally {
-    if (signal) signal.removeEventListener('abort', onAbort);
+    if (signal) I.unlisten.call(signal, 'abort', onAbort);
     if (!aborted) { try { reader.releaseLock(); } catch (_) {} }
   }
 }

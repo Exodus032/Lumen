@@ -16,7 +16,9 @@ use lumen_common::Url;
 use lumen_common::dom::{Document, HtmlParser, NodeId};
 use lumen_common::geom::Size;
 use lumen_common::image::DecodedImage;
-use lumen_common::layout::{ImageMap, LayoutEngine, LayoutInput, LayoutTree};
+use lumen_common::layout::{
+    ImageMap, LayoutDirty, LayoutEngine, LayoutInput, LayoutTree, Relayout,
+};
 use lumen_common::style::{
     ColorScheme, MediaContext, PseudoElement, StyleEngine, StyleInput, StyleMap, Stylesheet,
 };
@@ -67,6 +69,12 @@ fn input<'a>(
     }
 }
 
+/// The element whose content `n` is.
+fn around(doc: &Document, n: NodeId) -> Option<NodeId> {
+    let p = doc.node(n).parent()?;
+    Some(doc.shadow_host(p).unwrap_or(p))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let html = std::fs::read(&args[1]).unwrap();
@@ -112,7 +120,8 @@ fn main() {
         seed ^= seed << 17;
         (seed % n as u64) as usize
     };
-    let (mut patched, mut refused, mut wrong) = (0, 0, 0);
+    let (mut patched, mut moved, mut refused, mut wrong) = (0, 0, 0, 0);
+    let mut t_moved = Duration::ZERO;
     let (mut t_patch, mut t_full, mut t_refused) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     for k in 0..edits {
         let el = targets[rand(targets.len())];
@@ -134,7 +143,7 @@ fn main() {
                     el,
                     Arc::new(DecodedImage::raster(w, h, vec![0; (w * h * 4) as usize])),
                 );
-                doc.node(el).parent().unwrap_or(el)
+                around(&doc, el).unwrap_or(el)
             }
             0 | 1 => {
                 doc.append_text(el, words[k % words.len()]);
@@ -142,15 +151,13 @@ fn main() {
             }
             2 => {
                 doc.set_attribute(el, "style", "padding: 1.5px 3px; margin-top: 2.25px");
-                doc.node(el)
-                    .parent()
+                around(&doc, el)
                     .filter(|&p| doc.element(p).is_some())
                     .unwrap_or(el)
             }
             3 => {
                 doc.set_attribute(el, "hidden", "");
-                doc.node(el)
-                    .parent()
+                around(&doc, el)
                     .filter(|&p| doc.element(p).is_some())
                     .unwrap_or(el)
             }
@@ -161,8 +168,7 @@ fn main() {
                 }
                 None => {
                     doc.set_attribute(el, "style", "font-size: 13.5px");
-                    doc.node(el)
-                        .parent()
+                    around(&doc, el)
                         .filter(|&p| doc.element(p).is_some())
                         .unwrap_or(el)
                 }
@@ -175,6 +181,7 @@ fn main() {
         // As the page does: the parent of every element whose style changed
         // (its pseudo-elements': the element), outermost only.
         let mut roots = vec![root];
+        let mut touched = vec![el];
         for id in doc.ids() {
             if doc.element(id).is_none() || !doc.is_connected(id) {
                 continue;
@@ -187,11 +194,13 @@ fn main() {
             .into_iter()
             .any(|p| old.pseudo(id, p) != st.pseudo(id, p));
             if old.get(id) != st.get(id) {
-                match doc.node(id).parent().filter(|&p| doc.element(p).is_some()) {
+                touched.push(id);
+                match around(&doc, id).filter(|&p| doc.element(p).is_some()) {
                     Some(p) => roots.push(p),
                     None => roots.push(id),
                 }
             } else if pseudo {
+                touched.push(id);
                 roots.push(id);
             }
         }
@@ -203,8 +212,17 @@ fn main() {
         let inp = input(&doc, &st, &text, &images);
         let before: LayoutTree = tree.clone();
         let t0 = Instant::now();
-        let ok = layout.relayout_subtrees(&inp, &mut tree, &roots);
+        let dirty = LayoutDirty {
+            roots: &roots,
+            touched: Some(&touched),
+        };
+        let done = layout.relayout_subtrees(&inp, &mut tree, dirty);
         let dt = t0.elapsed();
+        let ok = done != Relayout::Refused;
+        if done == Relayout::Moved {
+            moved += 1;
+            t_moved += dt;
+        }
         let t1 = Instant::now();
         let full = layout.layout(&inp);
         t_full += t1.elapsed();
@@ -230,9 +248,11 @@ fn main() {
                 let show = |t: &LayoutTree| {
                     i.and_then(|i| t.fragments.get(i)).map(|f| {
                         let s = format!(
-                            "{:?} {:?} b{:?} p{:?} m{:?} ch{:?} {}",
+                            "{:?} {:?} {:?} {:?} b{:?} p{:?} m{:?} ch{:?} {}",
                             f.node.map(desc),
                             f.rect,
+                            f.sub,
+                            (f.style.display, f.style.position),
                             f.border,
                             f.padding,
                             f.margin,
@@ -264,9 +284,10 @@ fn main() {
                         for q in j.saturating_sub(3)..(j + 4).min(t.fragments.len()) {
                             let f = &t.fragments[q];
                             eprintln!(
-                                "   {q} {:?} {:?} {:?} {}",
+                                "   {q} {:?} {:?} {:?} {:?} {}",
                                 f.node.map(desc),
                                 f.rect,
+                                f.sub,
                                 f.style.display,
                                 format!("{:?}", f.kind).chars().take(80).collect::<String>()
                             );
@@ -300,8 +321,10 @@ fn main() {
     }
     if edits > 0 {
         println!(
-            "edits {edits}: patched {patched} (avg {:.3} ms), refused {refused} (avg {:.3} ms), wrong {wrong}; full avg {:.2} ms",
-            t_patch.as_secs_f64() * 1e3 / patched.max(1) as f64,
+            "edits {edits}: patched {} (avg {:.3} ms), rest kept {moved} (avg {:.3} ms), refused {refused} (avg {:.3} ms), wrong {wrong}; full avg {:.2} ms",
+            patched - moved,
+            (t_patch - t_moved).as_secs_f64() * 1e3 / (patched - moved).max(1) as f64,
+            t_moved.as_secs_f64() * 1e3 / moved.max(1) as f64,
             t_refused.as_secs_f64() * 1e3 / refused.max(1) as f64,
             t_full.as_secs_f64() * 1e3 / edits as f64
         );

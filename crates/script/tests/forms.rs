@@ -785,3 +785,17 @@ fn temporal_value_as_number_date_and_steps() {
     }
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
+
+/// `select[i] = option` and `select[i]` (DataTables fills its page lengths so).
+#[test]
+fn select_options_by_index() {
+    let mut f = fixture();
+    f.run("var s = document.createElement('select'); s[0] = new Option('a', '1'); s[1] = new Option('b', '2'); s[1] = new Option('c', '3');");
+    assert_eq!(
+        f.eval("[s.length, s[0].text, s[1].value, s[2]].join()"),
+        "2,a,3,"
+    );
+    f.run("s[0] = null");
+    assert_eq!(f.eval("s.length + s[0].text"), "1c");
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}

@@ -1057,7 +1057,7 @@ class DataTransferItem {
     const { dt, kind, type } = this[KEY];
     if (kind !== 'string') return;
     const text = dt.getData(type);
-    G.setTimeout(() => callback(text), 0);
+    I.later(() => callback(text), 0);
   }
   getAsFile() { const { dt, file } = this[KEY]; return file && dt[KEY].mode !== 'protected' ? file : null; }
 }
@@ -1220,7 +1220,7 @@ class CloseWatcher extends EventTarget {
     const signal = options && options.signal;
     this[KEY] = { open: true, overlays: overlays() };
     if (signal && signal.aborted) { this[KEY].open = false; return; }
-    if (signal) signal.addEventListener('abort', () => this.destroy(), { once: true });
+    if (signal) I.listen.call(signal, 'abort', () => this.destroy(), { once: true });
     watchers.push(this);
   }
   requestClose() {
@@ -1395,7 +1395,7 @@ I.startViewTransition = (doc, options) => {
   else requestAnimationFrame(() => capture(t));
   return t;
 };
-document.addEventListener('visibilitychange', () => { if (document.hidden && current) skip(current, invalid()); });
+I.listen.call(document, 'visibilitychange', () => { if (document.hidden && current) skip(current, invalid()); });
 
 const PageSwapEvent = evClass(Event, 'PageSwapEvent', { activation: null, viewTransition: null });
 const PageRevealEvent = evClass(Event, 'PageRevealEvent', { viewTransition: null });
@@ -1633,7 +1633,7 @@ function reown(w, newId) {
   registry.register(w, t);
   N.wrap(newId);
   table.set(newId, { s: w, r: new WeakRef(w), t });
-  I.dirty();
+  I.dirty(newId);
   if (w[LS]) listenerIds.add(newId);
   N.markAdopted(w);
 }
@@ -1657,6 +1657,7 @@ function handOver(ids) {
     I.leaveTree(w);
     // Objects made for the old id (`childNodes`, `style`, …).
     delete w[CACHE];
+    I.moveWatched?.(w, id);
     return w;
   });
 }

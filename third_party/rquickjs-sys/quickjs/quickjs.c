@@ -29398,8 +29398,13 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
             break;
         }
         /* last_tok is only used to recognize regexps */
-        if (s->token.val == TOK_IDENT &&
-            (token_is_pseudo_keyword(s, JS_ATOM_of) ||
+        /* Lumen patch: a name after a dot is one (`a.in / 2`), and `of` is a
+           variable unless it follows what `for` binds */
+        if (last_tok == '.' || last_tok == TOK_QUESTION_MARK_DOT) {
+            last_tok = TOK_IDENT;
+        } else if (s->token.val == TOK_IDENT &&
+            ((token_is_pseudo_keyword(s, JS_ATOM_of) &&
+              (last_tok == TOK_IDENT || last_tok == ']' || last_tok == '}')) ||
              token_is_pseudo_keyword(s, JS_ATOM_yield))) {
             last_tok = TOK_OF;
         } else {

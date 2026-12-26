@@ -444,7 +444,7 @@ getters(I.Element.prototype, { part: [function () { return memo(this, 'tl part',
       if (v === null || v === undefined) { if (all) delete all[key]; removeAttr(id, a); return; }
       if (!one && (typeof v !== 'object' || typeof v[Symbol.iterator] !== 'function')) throw bad('The provided value cannot be converted to a sequence.');
       const list = one ? [v] : [...v];
-      if (!list.every(e => e instanceof I.Element)) throw bad("Failed to convert value to 'Element'.");
+      if (!list.every(e => I.isA(e, 1))) throw bad("Failed to convert value to 'Element'.");
       if (!all) explicit.set(this, (all = {}));
       setAttr(id, a, '');
       all[key] = list;
@@ -791,7 +791,7 @@ class ElementInternals {
     message = String(message);
     if (bits && message === '') throw new TypeError(on('setValidity') + 'The second argument should not be empty if one or more flags in the first argument are true.');
     if (anchor !== undefined && anchor !== null) {
-      if (!(anchor instanceof I.HTMLElement)) throw new TypeError(on('setValidity') + "parameter 3 is not of type 'HTMLElement'.");
+      if (!I.isA(anchor, 1)) throw new TypeError(on('setValidity') + "parameter 3 is not of type 'HTMLElement'.");
       let n = anchor;
       while (n && n !== k.el) n = n.parentNode || n.host || null;
       if (!n) throw domErr('NotFoundError', on('setValidity') + 'The Element argument should be a shadow-including inclusive descendant of the target element.');

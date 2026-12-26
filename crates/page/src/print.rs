@@ -271,7 +271,7 @@ impl DocState {
         self.layout.scroll = session.screen_scroll;
         // The display-list builder's patch memory now describes the print
         // list: the next frame builds afresh.
-        self.patch_roots = None;
+        self.rebuild_list();
         self.highlights_key = None;
         self.paint_dirty = true;
         self.geometry_changed();
@@ -710,6 +710,7 @@ mod tests {
             text_range: 0..0,
             bidi_level: 0,
             turn: 0,
+            sub: 0,
         })
     }
 

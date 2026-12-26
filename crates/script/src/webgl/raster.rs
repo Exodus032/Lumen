@@ -422,6 +422,11 @@ static WAIT: AtomicU64 = AtomicU64::new(100_000);
 /// thread; the estimate fades meanwhile, so it is tried again.
 fn worker_count(nanoseconds: f64) -> usize {
     const START: f64 = 45_000.0;
+    /// Longer than this nobody shall wait for script on the page.
+    const LONG: f64 = 40_000_000.0;
+    if ALONE.get() && nanoseconds < LONG {
+        return 1;
+    }
     let threads = ((nanoseconds / START).sqrt() as usize).min(cores());
     if threads < 2 {
         return 1;
@@ -448,6 +453,14 @@ fn note_wait(waited: Duration) {
 thread_local! {
     /// What other threads worked for this one ([`take_helper_time`]).
     static HELPERS: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    /// [`draw_alone`].
+    static ALONE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether drawing of this thread is not worth waking other cores for: many
+/// threads are sooner done, but take more time in all.
+pub fn draw_alone(alone: bool) {
+    ALONE.set(alone);
 }
 
 /// Time other threads spent on this one's drawing since the last call.
@@ -463,6 +476,7 @@ fn run_parallel<T: Send, S, R: Send>(
     start: impl Fn() -> S + Sync,
     run: impl Fn(&mut S, T) -> R + Sync,
 ) -> Vec<R> {
+    let counted = lumen_common::tally::start();
     if threads <= 1 || work.len() <= 1 {
         let mut state = start();
         return work.into_iter().map(|item| run(&mut state, item)).collect();
@@ -500,6 +514,9 @@ fn run_parallel<T: Send, S, R: Send>(
         }
         note_wait(start.elapsed());
         HELPERS.set(HELPERS.get() + helped);
+        lumen_common::tally::add(counted, 1, || {
+            format!("WebGL work on {threads} threads (alone: {})", ALONE.get())
+        });
     });
     results.sort_unstable_by_key(|(i, _)| *i);
     results.into_iter().map(|(_, r)| r).collect()

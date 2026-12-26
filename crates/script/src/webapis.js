@@ -516,7 +516,7 @@ I.vitalEntries = type => {
 // `document.visibilityState` over time: the first state, then changes.
 const visibility = [make(VisibilityStateEntry, document.visibilityState, 'visibility-state', 0, 0)];
 I.visibilityEntries = () => visibility.slice();
-document.addEventListener('visibilitychange', () => {
+I.listen.call(document, 'visibilitychange', () => {
   const e = make(VisibilityStateEntry, document.visibilityState, 'visibility-state', N.now(), 0);
   if (visibility.length < 50) visibility.push(e);
   if (I.perfNotify) I.perfNotify(e);
@@ -1202,7 +1202,7 @@ const watch = (source, o, signal) => {
       if (!observers.length) close(s, signal.reason);
     };
     if (signal.aborted) leave();
-    else { signal.addEventListener('abort', leave, { once: true }); s[KEY].teardowns.unshift(() => signal.removeEventListener('abort', leave)); }
+    else { I.listen.call(signal, 'abort', leave, { once: true }); s[KEY].teardowns.unshift(() => I.unlisten.call(signal, 'abort', leave)); }
   }
   if (start) try { k.callback(s); } catch (e) { s.error(e); }
 };
@@ -1218,7 +1218,7 @@ const settle = (source, options, handlers) => new Promise((resolve, reject) => {
   const own = new G.AbortController(), given = options && options.signal;
   const signal = given ? G.AbortSignal.any([own.signal, given]) : own.signal;
   if (signal.aborted) { reject(signal.reason); return; }
-  signal.addEventListener('abort', () => reject(signal.reason));
+  I.listen.call(signal, 'abort', () => reject(signal.reason));
   const done = f => v => { f(v); own.abort(); };
   const yes = done(resolve), no = done(reject), h = handlers(yes, no);
   watch(source, { next: v => { try { h.next(v); } catch (e) { no(e); } }, error: no, complete: () => { try { h.complete(); } catch (e) { no(e); } } }, signal);
@@ -1309,7 +1309,7 @@ class Observable {
     return new Observable(s => {
       let over = false;
       const tell = (f, v) => { if (typeof f !== 'function') return true; try { f(v); return true; } catch (e) { over = true; s.error(e); return false; } };
-      if (typeof abort === 'function') s.signal.addEventListener('abort', () => { if (!over) call(abort, s.signal.reason); });
+      if (typeof abort === 'function') I.listen.call(s.signal, 'abort', () => { if (!over) call(abort, s.signal.reason); });
       if (!tell(subscribe)) return;
       watch(this, {
         next: v => { if (tell(next, v)) s.next(v); },

@@ -41,7 +41,7 @@ class AbortSignal extends EventTarget {
     const s = newSignal();
     for (const x of signals) {
       if (x.aborted) { signalAbort(s, x.reason); return s; }
-      x.addEventListener('abort', () => signalAbort(s, x.reason));
+      I.listen.call(x, 'abort', () => signalAbort(s, x.reason));
     }
     return s;
   }
@@ -564,14 +564,14 @@ I.netHead = (id, head) => {
   const p = pendingStreams.get(id);
   if (!p) { N.netCancel(id); return; }
   pendingStreams.delete(id);
-  if (p.signal) p.signal.removeEventListener('abort', p.onAbort);
+  if (p.signal) I.unlisten.call(p.signal, 'abort', p.onAbort);
   p.resolve(responseFromHead(id, head));
 };
 I.netFail = id => {
   const p = pendingStreams.get(id);
   if (!p) { N.netCancel(id); return; }
   pendingStreams.delete(id);
-  if (p.signal) p.signal.removeEventListener('abort', p.onAbort);
+  if (p.signal) I.unlisten.call(p.signal, 'abort', p.onAbort);
   // Why is for the console only: it may name where a redirect led.
   p.reject(new TypeError('Failed to fetch'));
 };
@@ -602,7 +602,7 @@ async function fetch(input, init = undefined) {
       const entry = { resolve, reject, signal, onAbort: null };
       if (signal) {
         entry.onAbort = () => { if (pendingStreams.delete(id)) { N.netCancel(id); reject(signal.reason); } };
-        signal.addEventListener('abort', entry.onAbort);
+        I.listen.call(signal, 'abort', entry.onAbort);
       }
       pendingStreams.set(id, entry);
       return;
@@ -611,10 +611,10 @@ async function fetch(input, init = undefined) {
     let onAbort = null;
     if (signal) {
       onAbort = () => { if (pending.delete(id)) { N.netCancel(id); reject(signal.reason); } };
-      signal.addEventListener('abort', onAbort);
+      I.listen.call(signal, 'abort', onAbort);
     }
     pending.set(id, res => {
-      if (signal) signal.removeEventListener('abort', onAbort);
+      if (signal) I.unlisten.call(signal, 'abort', onAbort);
       if (res.error != null) reject(new TypeError('Failed to fetch'));
       else resolve(responseFrom(res));
     });
@@ -816,7 +816,7 @@ class TaskSignal extends AbortSignal {
     const s = Object.setPrototypeOf(AbortSignal.any(signals), TaskSignal.prototype), from = init && init.priority;
     if (from instanceof TaskSignal) {
       s[TASK_PRIORITY] = from.priority;
-      from.addEventListener('prioritychange', () => {
+      I.listen.call(from, 'prioritychange', () => {
         const previousPriority = s[TASK_PRIORITY];
         if (previousPriority === from.priority) return;
         s[TASK_PRIORITY] = from.priority;
@@ -857,11 +857,11 @@ defineProps(Scheduler.prototype, {
     return new Promise((resolve, reject) => {
       if (signal && signal.aborted) { reject(signal.reason); return; }
       const t = setTimeout(() => {
-        if (signal) signal.removeEventListener('abort', onAbort);
+        if (signal) I.unlisten.call(signal, 'abort', onAbort);
         try { resolve(cb()); } catch (e) { reject(e); }
       }, Math.max(0, Number(o.delay) || 0));
       const onAbort = () => { clearTimeout(t); reject(signal.reason); };
-      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      if (signal) I.listen.call(signal, 'abort', onAbort, { once: true });
     });
   },
   yield() { return new Promise(r => setTimeout(r, 0)); },
@@ -1270,110 +1270,45 @@ class XMLSerializer {
     return I.X.serialize(node[ID]);
   }
 }
-// --- IntersectionObserver ------------------------------------------------------
-// Checked in the rendering update: `I.runFrame` calls `ioUpdate` after the
-// animation frame callbacks while observers have targets. A frame is
-// requested when targets are added, after script DOM changes (`I.sweep`
-// calls `ioDirty`) and after trusted events that move boxes (`ioEvent`).
-// Root intersection rectangle: the viewport (implicit root or a document)
-// or the root element's border box, grown by `rootMargin`; the target's box
-// is additionally clipped by every scroll-container ancestor (`scrollClip`).
-const observing = new Set();
-const IO_EVENTS = /^(scroll|resize|load|DOMContentLoaded|pageshow|visibilitychange|input|change|toggle|transitionend|animationend)$/;
-const ioWant = () => { const on = observing.size > 0 || resizing.size > 0; N.observing(on); if (on) N.rafWanted(true); };
-I.ioDirty = ioWant;
-I.ioEvent = type => { if (IO_EVENTS.test(type)) ioWant(); };
-I.ioUpdate = () => {
-  if (resizing.size) roUpdate();
-  if (!observing.size) return;
-  const vp = N.viewport();
-  const sp = I.scrollPos();
-  const time = N.now();
-  const due = [];
-  for (const o of observing) if (ioCheck(o[KEY], vp, sp, time)) due.push(o);
-  for (const o of due) {
-    const entries = o[KEY].records.splice(0);
-    if (entries.length) try { o[KEY].cb.call(o, entries, o); } catch (e) { I.report(e); }
+// --- resize and intersection observers -------------------------------------
+// `observe.rs` knows their targets and what each was last told; after a
+// layout it calls `I.resized` and `I.sighted` with what changed. An observer
+// lives for as long as script or one of its targets does: the target holds it
+// (`WATCHED`, by its number), the observer knows its targets by number only.
+const WATCHED = Symbol('watched');
+let observerSerial = 0;
+// Targets outside the document, which nothing else may hold: until observers
+// have been told of that.
+const loose = new Set();
+const hold = (target, id, o, box) => {
+  (target[WATCHED] || (target[WATCHED] = new Map())).set(id, { o, box });
+  if (!target.isConnected) I.holdWatched(target);
+};
+I.holdWatched = w => { if (w[WATCHED]?.size) { loose.add(w); N.observersHold(); } };
+I.looked = () => loose.clear();
+// `gone`: node numbers.
+const release = (gone, id) => { for (const n of gone) { const m = wrap(n)?.[WATCHED]; if (m) m.delete(id); } };
+const observerOf = (target, id) => target?.[WATCHED]?.get(id)?.o;
+// The element's number was `id`; it moves to another realm's document, whose
+// observers go on.
+I.moveWatched = (w, id) => {
+  const watched = w[WATCHED];
+  if (!watched) return;
+  w[WATCHED] = undefined;
+  for (const [n, { o, box }] of watched) {
+    (box ? N.roUnobserve : N.ioUnobserve)(n, id);
+    queueMicrotask(() => o.observe(w, { box }));
   }
 };
-// Client rectangle [x, y, w, h] of an element's boxes, or null when it has none.
-function boxOf(id) {
-  const f = N.rects(id);
-  if (!f.length) return null;
-  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (let i = 0; i < f.length; i += 4) { x0 = Math.min(x0, f[i]); y0 = Math.min(y0, f[i + 1]); x1 = Math.max(x1, f[i] + f[i + 2]); y1 = Math.max(y1, f[i + 1] + f[i + 3]); }
-  return [x0, y0, x1 - x0, y1 - y0];
-}
-// Visible area from the element's scroll-container ancestors, in client px:
-// a target scrolled out of an inner scroller is not intersecting the
-// viewport, even though its box may still be inside it. `[x0, y0, x1, y1]`.
-function scrollClip(el) {
-  let clip = null;
-  for (let p = N.parent(el[ID]); p != null; p = N.parent(p) ?? (I.wcN || (I.wcN = N.wc())).host(p)) {
-    if (N.kind(p) !== 1 || !N.scrollInfo(p).length) continue;
-    const r = wrap(p).getBoundingClientRect();
-    const x0 = r.left, y0 = r.top, x1 = r.left + r.width, y1 = r.top + r.height;
-    clip = clip
-      ? [Math.max(clip[0], x0), Math.max(clip[1], y0), Math.min(clip[2], x1), Math.min(clip[3], y1)]
-      : [x0, y0, x1, y1];
-  }
-  return clip;
-}
-// Whether `root` is a shadow-including inclusive ancestor of `id` (an
-// observer rooted at a custom element sees its shadow tree's targets).
-function flatContains(root, id) {
-  for (let n = id; n != null; n = N.parent(n) ?? (I.wcN || (I.wcN = N.wc())).host(n)) if (n === root) return true;
-  return false;
-}
-function ioCheck(s, vp, sp, time) {
-  let root = null;
-  if (s.root) { const b = boxOf(s.root[ID]); root = b && [b[0] - sp[0], b[1] - sp[1], b[2], b[3]]; }
-  else root = [0, 0, vp[0], vp[1]];
-  if (root) {
-    const m = s.margin.map((v, i) => v[1] ? v[0] * (i % 2 ? root[2] : root[3]) / 100 : v[0]);
-    root = [root[0] - m[3], root[1] - m[0], root[2] + m[1] + m[3], root[3] + m[0] + m[2]];
-  }
-  let queued = false;
-  for (const [target, st] of s.targets) {
-    const b = boxOf(target[ID]);
-    const box = b ? [b[0] - sp[0], b[1] - sp[1], b[2], b[3]] : [0, 0, 0, 0];
-    let hit = null;
-    if (b && root && (!s.root || flatContains(s.root[ID], target[ID]))) {
-      let x0 = Math.max(box[0], root[0]), y0 = Math.max(box[1], root[1]);
-      let x1 = Math.min(box[0] + box[2], root[0] + root[2]), y1 = Math.min(box[1] + box[3], root[1] + root[3]);
-      const clip = scrollClip(target);
-      if (clip) {
-        x0 = Math.max(x0, clip[0]); y0 = Math.max(y0, clip[1]);
-        x1 = Math.min(x1, clip[2]); y1 = Math.min(y1, clip[3]);
-      }
-      if (x1 >= x0 && y1 >= y0) hit = [x0, y0, x1 - x0, y1 - y0];
-    }
-    const isIntersecting = hit !== null;
-    const area = box[2] * box[3];
-    const ratio = !isIntersecting ? 0 : area > 0 ? (hit[2] * hit[3]) / area : 1;
-    let index = 0;
-    if (isIntersecting) { const t = s.thresholds; index = t.findIndex(v => v > ratio); if (index < 0) index = t.length; }
-    if (index === st.index && isIntersecting === st.isIntersecting) continue;
-    st.index = index;
-    st.isIntersecting = isIntersecting;
-    const R = I.DOMRectReadOnly || (I.loadChunk('dom'), I.DOMRectReadOnly);
-    const e = Object.create(IntersectionObserverEntry.prototype);
-    e[KEY] = {
-      time, target, isIntersecting, intersectionRatio: ratio,
-      rootBounds: root && new R(...root), boundingClientRect: new R(...box), intersectionRect: new R(...(hit || [0, 0, 0, 0])),
-    };
-    s.records.push(e);
-    queued = true;
-  }
-  return queued;
-}
-function parseMargin(v) {
-  const parts = String(v).trim().split(/\s+/);
-  const out = parts.map(p => { const m = /^(-?(?:\d+\.?\d*|\.\d+))(px|%)$/.exec(p) || (/^-?0+(?:\.0*)?$/.test(p) && [p, p, 'px']); return m ? [+m[1], m[2] === '%'] : null; });
-  if (!parts.length || parts.length > 4 || out.includes(null)) throw I.domErr('SyntaxError', "Failed to construct 'IntersectionObserver': rootMargin must be specified in pixels or percent.");
-  const [t, r = t, b = t, l = r] = out;
-  return [t, r, b, l];
-}
+const rectOf = (v, at) => new (I.DOMRectReadOnly || (I.loadChunk('dom'), I.DOMRectReadOnly))(v[at], v[at + 1], v[at + 2], v[at + 3]);
+const needElement = (type, count, target) => {
+  if (!count) throw new TypeError(`Failed to execute 'observe' on '${type}': 1 argument required, but only 0 present.`);
+  if (!target || target.nodeType !== 1 || !(ID in target)) throw new TypeError(`Failed to execute 'observe' on '${type}': parameter 1 is not of type 'Element'.`);
+};
+const needCallback = (type, count, cb) => {
+  if (!count) throw new TypeError(`Failed to construct '${type}': 1 argument required, but only 0 present.`);
+  if (typeof cb !== 'function') throw new TypeError(`Failed to construct '${type}': parameter 1 is not of type 'Function'.`);
+};
 // A target of another same-origin realm's document (a frame watching its
 // `frameElement`) is observed by an observer of that document's window,
 // reporting to this one's callback.
@@ -1388,31 +1323,87 @@ function foreignObserve(self, target, make, opts) {
   return true;
 }
 const foreignForget = (self, target) => { const m = self[KEY].shadows; if (m) for (const o of m.values()) target ? o.unobserve(target) : o.disconnect(); };
-class IntersectionObserver {
-  constructor(cb, opts = {}) {
-    if (typeof cb !== 'function') throw new TypeError("Failed to construct 'IntersectionObserver': parameter 1 is not of type 'IntersectionObserverCallback'.");
-    const root = opts.root == null || opts.root.nodeType === 9 ? null : opts.root;
-    if (root) idOf(root);
-    const list = opts.threshold === undefined ? [0] : Array.isArray(opts.threshold) ? opts.threshold.map(Number) : [Number(opts.threshold)];
-    if (list.some(t => !(t >= 0 && t <= 1))) throw new RangeError("Failed to construct 'IntersectionObserver': Threshold values must be numbers between 0 and 1");
-    this[KEY] = { cb, root, rootNode: opts.root ?? null, margin: parseMargin(opts.rootMargin ?? '0px'), thresholds: Object.freeze((list.length ? list : [0]).sort((a, b) => a - b)), targets: new Map(), records: [] };
-  }
-  get root() { return this[KEY].rootNode; }
-  get rootMargin() { return this[KEY].margin.map(v => v[0] + (v[1] ? '%' : 'px')).join(' '); }
-  get thresholds() { return this[KEY].thresholds; }
-  observe(target) {
-    if (!target || target.nodeType !== 1) throw new TypeError("Failed to execute 'observe' on 'IntersectionObserver': parameter 1 is not of type 'Element'.");
-    const s = this[KEY];
-    if (foreignObserve(this, target, (w, cb) => new w.IntersectionObserver(cb, { threshold: [...s.thresholds], rootMargin: this.rootMargin }))) return;
-    if (s.targets.has(target)) return;
-    s.targets.set(target, { index: -1, isIntersecting: false });
-    observing.add(this);
-    ioWant();
-  }
-  unobserve(target) { foreignForget(this, target); const s = this[KEY]; s.targets.delete(target); if (!s.targets.size) observing.delete(this); N.observing(observing.size + resizing.size > 0); }
-  disconnect() { foreignForget(this); this[KEY].targets.clear(); observing.delete(this); N.observing(observing.size + resizing.size > 0); }
-  takeRecords() { return this[KEY].records.splice(0); }
+
+const INCHES = { px: 1 / 96, in: 1, cm: 1 / 2.54, mm: 1 / 25.4, q: 1 / 101.6, pt: 1 / 72, pc: 1 / 6 };
+// `[value, percentage]` of the four sides.
+function parseMargin(v, name) {
+  const fail = why => { throw I.domErr('SyntaxError', "Failed to construct 'IntersectionObserver': " + why); };
+  const parts = String(v).trim().split(/\s+/).filter(Boolean);
+  const out = parts.slice(0, 4).map(p => {
+    const m = /^([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)(px|in|cm|mm|q|pt|pc|%)$/i.exec(p) || (/^[-+]?0*\.?0*$/.test(p) && /0/.test(p) && [p, 0, 'px']);
+    if (!m) fail(`${name} must be specified in absolute length units or percent.`);
+    const unit = m[2].toLowerCase();
+    return unit === '%' ? [+m[1], true] : [unit === 'px' ? +m[1] : +m[1] * INCHES[unit] * 96, false];
+  });
+  if (parts.length > 4) fail(`Extra text found at the end of ${name}.`);
+  const [t = [0, false], r = t, b = t, l = r] = out;
+  return [t, r, b, l];
 }
+const marginText = m => m.map(v => v[0] + (v[1] ? '%' : 'px')).join(' ');
+class IntersectionObserver {
+  constructor(callback, options = {}) {
+    needCallback('IntersectionObserver', arguments.length, callback);
+    const what = "Failed to construct 'IntersectionObserver': ", o = options ?? {}, read = k => `${what}Failed to read the '${k}' property from 'IntersectionObserverInit': `;
+    const delay = o.delay === undefined ? 0 : Number(o.delay), margin = o.rootMargin === undefined ? '0px' : String(o.rootMargin), root = o.root ?? null;
+    if (!Number.isFinite(delay)) throw new TypeError(read('delay') + 'The provided double value is non-finite.');
+    if (root !== null && (typeof root !== 'object' || !(ID in root) || root.nodeType !== 1 && root.nodeType !== 9)) throw new TypeError(read('root') + "The provided value is not of type '(Document or Element)'.");
+    const scroll = o.scrollMargin === undefined ? '0px' : String(o.scrollMargin), asked = o.threshold;
+    const thresholds = (asked === undefined ? [0] : asked !== null && typeof asked === 'object' && asked[Symbol.iterator] ? [...asked] : [asked]).map(Number);
+    if (!thresholds.every(Number.isFinite)) throw new TypeError(read('threshold') + 'The provided double value is non-finite.');
+    const track = !!o.trackVisibility;
+    if (track && delay < 100) throw I.domErr('NotSupportedError', what + "To enable the 'trackVisibility' option, you must also use a 'delay' option with a value of at least 100. Visibility is more expensive to compute than the basic intersection; enabling this option may negatively affect your page's performance. Please make sure you *really* need visibility tracking before enabling the 'trackVisibility' option.");
+    const s = this[KEY] = { cb: callback, id: ++observerSerial, root, margin: parseMargin(margin, 'rootMargin'), scroll: parseMargin(scroll, 'scrollMargin'), track, delay: Math.trunc(delay), records: [] };
+    if (thresholds.some(t => t < 0 || t > 1)) throw new RangeError(what + 'Threshold values must be numbers between 0 and 1');
+    if (!thresholds.length) thresholds.push(0);
+    s.thresholds = Object.freeze(thresholds.sort((a, b) => a - b));
+  }
+  get root() { return this[KEY].root; }
+  get rootMargin() { return marginText(this[KEY].margin); }
+  get scrollMargin() { return marginText(this[KEY].scroll); }
+  get thresholds() { return this[KEY].thresholds; }
+  get delay() { return this[KEY].delay; }
+  get trackVisibility() { return this[KEY].track; }
+  disconnect() { foreignForget(this); release(N.ioUnobserve(this[KEY].id), this[KEY].id); }
+  observe(target) {
+    needElement('IntersectionObserver', arguments.length, target);
+    const s = this[KEY];
+    if (foreignObserve(this, target, (w, cb) => new w.IntersectionObserver(cb, { threshold: [...s.thresholds], rootMargin: this.rootMargin, scrollMargin: this.scrollMargin, trackVisibility: s.track, delay: s.delay }))) return;
+    if (!N.ioObserve(s.id, target[ID])) {
+      // (Known to `observe.rs` only while it has targets.)
+      const margins = [...s.margin, ...s.scroll].flatMap(v => [v[0], +v[1]]);
+      N.ioAdd(s.id, s.root === null ? null : s.root.nodeType === 9 ? -1 : s.root[ID], margins, [...s.thresholds], s.track ? s.delay : null);
+      N.ioObserve(s.id, target[ID]);
+    }
+    hold(target, s.id, this);
+  }
+  takeRecords() { const [at, ...rows] = N.ioNews(); note(at, rows); return this[KEY].records.splice(0); }
+  unobserve(target) { needElement('IntersectionObserver', arguments.length, target); foreignForget(this, target); release(N.ioUnobserve(this[KEY].id, target[ID]), this[KEY].id); }
+}
+// Observers with records to deliver.
+const told = new Set();
+// `rows`: see `observe::seen`.
+function note(time, rows) {
+  for (let i = 0; i < rows.length; i += 18) {
+    const target = wrap(rows[i + 1]), o = observerOf(target, rows[i]);
+    if (!o) continue;
+    const e = Object.create(IntersectionObserverEntry.prototype);
+    e[KEY] = {
+      time, target, isIntersecting: rows[i + 2] !== 0, intersectionRatio: rows[i + 3], isVisible: rows[i + 4] !== 0,
+      boundingClientRect: rectOf(rows, i + 5), intersectionRect: rectOf(rows, i + 9), rootBounds: rows[i + 13] ? rectOf(rows, i + 14) : null,
+    };
+    o[KEY].records.push(e);
+    told.add(o);
+  }
+}
+I.sighted = (time, rows) => {
+  note(time, rows);
+  const due = [...told];
+  told.clear();
+  for (const o of due) {
+    const entries = o[KEY].records.splice(0);
+    if (entries.length) try { o[KEY].cb.call(o, entries, o); } catch (e) { I.report(e); }
+  }
+};
 // For the browser itself (videos play only on screen): `seen(element, bool)`
 // at first and on every change. Page script cannot get at the observer.
 {
@@ -1424,64 +1415,46 @@ class IntersectionObserver {
 }
 function IntersectionObserverEntry() { illegal(); }
 I.getters(IntersectionObserverEntry.prototype, Object.fromEntries(
-  ['time', 'rootBounds', 'boundingClientRect', 'intersectionRect', 'isIntersecting', 'intersectionRatio', 'target'].map(k => [k, function () { return this[KEY][k]; }])));
+  ['time', 'rootBounds', 'boundingClientRect', 'intersectionRect', 'isIntersecting', 'isVisible', 'intersectionRatio', 'target'].map(k => [k, function () { return this[KEY][k]; }])));
 
-
-// --- ResizeObserver -------------------------------------------------------------
-// Checked with the intersection observers in the rendering update. Every
-// observed target reports once initially (also at 0×0, so apps waiting for
-// a first measurement proceed), then whenever its box size changes.
-const resizing = new Set();
-function sizesOf(target) {
-  const b = boxOf(target[ID]);
-  if (!b) return [0, 0, 0, 0, 0, 0];
-  const cs = getComputedStyle(target);
-  const px = k => parseFloat(cs.getPropertyValue(k)) || 0;
-  const padL = px('padding-left'), padT = px('padding-top');
-  const w = Math.max(0, b[2] - padL - px('padding-right') - px('border-left-width') - px('border-right-width'));
-  const h = Math.max(0, b[3] - padT - px('padding-bottom') - px('border-top-width') - px('border-bottom-width'));
-  return [w, h, b[2], b[3], padL, padT];
+const BOXES = ['content-box', 'border-box', 'device-pixel-content-box'];
+class ResizeObserver {
+  constructor(callback) {
+    needCallback('ResizeObserver', arguments.length, callback);
+    this[KEY] = { cb: callback, id: ++observerSerial };
+  }
+  disconnect() { foreignForget(this); release(N.roUnobserve(this[KEY].id), this[KEY].id); }
+  observe(target, options = {}) {
+    needElement('ResizeObserver', arguments.length, target);
+    const s = this[KEY], box = options?.box === undefined ? 'content-box' : String(options.box);
+    if (!BOXES.includes(box)) throw new TypeError(`Failed to execute 'observe' on 'ResizeObserver': Failed to read the 'box' property from 'ResizeObserverOptions': The provided value '${box}' is not a valid enum value of type ResizeObserverBoxOptions.`);
+    if (foreignObserve(this, target, (w, cb) => new w.ResizeObserver(cb), { box })) return;
+    N.roObserve(s.id, target[ID], BOXES.indexOf(box));
+    hold(target, s.id, this, box);
+  }
+  unobserve(target) { needElement('ResizeObserver', arguments.length, target); foreignForget(this, target); release(N.roUnobserve(this[KEY].id, target[ID]), this[KEY].id); }
 }
-function roUpdate() {
-  const due = [];
-  for (const o of resizing) {
-    const s = o[KEY];
-    const entries = [];
-    for (const [target, st] of s.targets) {
-      const z = sizesOf(target);
-      const watch = s.box === 'border-box' ? [z[2], z[3]] : [z[0], z[1]];
-      if (st.last && st.last[0] === watch[0] && st.last[1] === watch[1]) continue;
-      st.last = watch;
-      const R = I.DOMRectReadOnly || (I.loadChunk('dom'), I.DOMRectReadOnly);
-      const e = Object.create(ResizeObserverEntry.prototype);
-      const size = (inline, block) => { const s = Object.create(ResizeObserverSize.prototype); s[KEY] = [inline, block]; return Object.freeze([s]); };
-      e[KEY] = {
-        target, contentRect: new R(z[4], z[5], z[0], z[1]),
-        contentBoxSize: size(z[0], z[1]), borderBoxSize: size(z[2], z[3]), devicePixelContentBoxSize: size(z[0], z[1]),
-      };
-      entries.push(e);
-    }
-    if (entries.length) due.push([o, entries]);
+// `rows`: see `observe::Resized`.
+I.resized = rows => {
+  const due = new Map();
+  for (let i = 0; i < rows.length; i += 11) {
+    const target = wrap(rows[i + 1]), o = observerOf(target, rows[i]);
+    if (!o) continue;
+    const e = Object.create(ResizeObserverEntry.prototype), turned = rows[i + 10] !== 0;
+    const size = at => { const s = Object.create(ResizeObserverSize.prototype); s[KEY] = turned ? [rows[at + 1], rows[at]] : [rows[at], rows[at + 1]]; return Object.freeze([s]); };
+    e[KEY] = { target, contentRect: rectOf(rows, i + 2), contentBoxSize: size(i + 4), borderBoxSize: size(i + 6), devicePixelContentBoxSize: size(i + 8) };
+    if (due.has(o)) due.get(o).push(e); else due.set(o, [e]);
   }
   for (const [o, entries] of due) try { o[KEY].cb.call(o, entries, o); } catch (e) { I.report(e); }
-}
-class ResizeObserver {
-  constructor(cb) {
-    if (typeof cb !== 'function') throw new TypeError("Failed to construct 'ResizeObserver': The callback provided as parameter 1 is not a function.");
-    this[KEY] = { cb, targets: new Map(), box: 'content-box' };
-  }
-  observe(target, opts = {}) {
-    if (!target || target.nodeType !== 1) throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
-    const s = this[KEY];
-    if (foreignObserve(this, target, (w, cb) => new w.ResizeObserver(cb), opts)) return;
-    if (opts.box) s.box = String(opts.box);
-    s.targets.set(target, { last: null });
-    resizing.add(this);
-    ioWant();
-  }
-  unobserve(target) { foreignForget(this, target); const s = this[KEY]; s.targets.delete(target); if (!s.targets.size) resizing.delete(this); N.observing(observing.size + resizing.size > 0); }
-  disconnect() { foreignForget(this); this[KEY].targets.clear(); resizing.delete(this); N.observing(observing.size + resizing.size > 0); }
-}
+};
+I.resizeLoop = () => {
+  I.loadChunk('win');
+  const message = 'ResizeObserver loop completed with undelivered notifications.';
+  const ev = new I.ErrorEvent('error', { cancelable: true, message, filename: N.docUrl() });
+  ev[I.EV].trusted = true;
+  if (I.dispatch(G, ev)) N.consoleError(message, N.docUrl(), 0);
+};
+I.shapeBox = id => { I.loadChunk('svg'); return I.svgShapeBox(wrap(id)); };
 class ResizeObserverSize { constructor() { illegal(); } }
 I.getters(ResizeObserverSize.prototype, { inlineSize() { return this[KEY][0]; }, blockSize() { return this[KEY][1]; } });
 function ResizeObserverEntry() { illegal(); }
@@ -1902,7 +1875,15 @@ function closeCss(v) {
   if (!quote && !stack) return v;
   return v + quote + [...stack].reverse().join('');
 }
-const kebab = s => (s.startsWith('--') ? s : s === 'cssFloat' ? 'float' : s.replace(/^(webkit|moz|ms)(?=[A-Z])/, '-$1').replace(/[A-Z]/g, c => '-' + c.toLowerCase()));
+const kebabs = new Map();
+const kebab = s => {
+  let name = kebabs.get(s);
+  if (name === undefined) {
+    name = s.startsWith('--') ? s : s === 'cssFloat' ? 'float' : s.replace(/^(webkit|moz|ms)(?=[A-Z])/, '-$1').replace(/[A-Z]/g, c => '-' + c.toLowerCase());
+    if (kebabs.size < 1000) kebabs.set(s, name);
+  }
+  return name;
+};
 const camel = s => s.replace(/^-(webkit|moz|ms)-/, '$1-').replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 class CSSStyleDeclaration {
   constructor() { illegal(); }
@@ -2062,7 +2043,8 @@ const styleHandler = {
   },
   get(t, k, r) {
     if (typeof k !== 'string' || k in t) return Reflect.get(t, k, r);
-    const i = toIndex(k);
+    // (Names start with no digit.)
+    const i = k.charCodeAt(0) < 58 ? toIndex(k) : -1;
     if (i >= 0) return t.item(i);
     return declOps.get(t, kebab(k));
   },
@@ -2444,9 +2426,11 @@ I.scrollWindow = (args, relative, method) => scrollApply(null, args, relative, m
 function px(v) { return parseFloat(v) || 0; }
 // Entry `at` of `N.offsets` without the borders; Chrome's `client*` of a table
 // includes them (`tables`).
+// (Inline ones have a size, too.)
+const isReplaced = el => /^(img|input|select|textarea|video|canvas|iframe|embed|object|audio)$/.test(el.localName) || el.localName === 'svg' && !el.ownerSVGElement;
 function clientSize(el, at, from, to, tables) {
   const o = N.offsets(nid(el)), css = p => N.cs(el[ID], null, p), display = css('display');
-  if (!o.length || display === 'inline') return 0;
+  if (!o.length || display === 'inline' && !isReplaced(el)) return 0;
   if (tables && /table$/.test(display)) return Math.round(o[at]);
   return Math.round(o[at] - px(css(`border-${from}-width`)) - px(css(`border-${to}-width`)));
 }
@@ -2456,7 +2440,7 @@ function clientSize(el, at, from, to, tables) {
 I.offsetIn = (target, x, y) => {
   let el = target;
   for (let p; (p = el.parentElement); el = p) {
-    if (N.ns(el[ID]) === 1 ? !el.ownerSVGElement : N.cs(el[ID], null, 'display') !== 'inline' || /^(img|input|select|textarea|video|canvas|iframe|embed|object|audio)$/.test(el.localName)) break;
+    if (N.ns(el[ID]) === 1 ? !el.ownerSVGElement : N.cs(el[ID], null, 'display') !== 'inline' || isReplaced(el)) break;
   }
   const r = el.getBoundingClientRect(), [, , , w, h] = N.offsets(el[ID]);
   const own = N.ns(target[ID]) === 1 ? el : target;
@@ -2785,28 +2769,54 @@ defineProps(Element.prototype, {
 });
 // `:fullscreen` state and the `fullscreenchange` event (the UA stylesheet
 // sizes the element to the viewport). `I.fullscreen` is the current element.
+// The browser gives the screen (`N.askFullscreen`, `I.fullscreenTold`).
+const FULL = { asked: [], left: [] };
+const refuseFullscreen = (el, why) => {
+  const at = el.isConnected ? el : document;
+  setTimeout(() => {
+    const ev = new Event('fullscreenerror', { bubbles: true });
+    ev[EV].trusted = true;
+    dispatch(at, ev);
+  }, 0);
+  return domErr('TypeError', why);
+};
 function requestFullscreen(el) {
-  if (!el.isConnected) {
-    return Promise.reject(domErr('TypeError', "Failed to execute 'requestFullscreen' on 'Element': The element is not connected."));
-  }
-  setPageFullscreen(el);
-  return Promise.resolve();
+  if (!el.isConnected) return Promise.reject(refuseFullscreen(el, 'Element is not connected'));
+  if (!N.mayFill()) return Promise.reject(refuseFullscreen(el, 'Disallowed by permissions policy'));
+  if (!N.activation()[1]) return Promise.reject(refuseFullscreen(el, 'Permissions check failed'));
+  if (!N.askFullscreen(el[ID])) { setPageFullscreen(el); return Promise.resolve(); }
+  return new Promise((resolve, reject) => { FULL.asked.push({ el, resolve, reject }); });
 }
+function exitFullscreen(doc) {
+  if (doc !== document || !I.fullscreen) return Promise.reject(domErr('TypeError', "Failed to execute 'exitFullscreen' on 'Document': Document not active"));
+  if (!N.askFullscreen(null)) { setPageFullscreen(null); return Promise.resolve(); }
+  return new Promise(resolve => { FULL.left.push(resolve); });
+}
+I.fullscreenTold = ([on, frame]) => {
+  if (!on) {
+    setPageFullscreen(null);
+    for (const { el, reject } of FULL.asked.splice(0)) reject(refuseFullscreen(el, 'Permissions check failed'));
+    for (const resolve of FULL.left.splice(0)) resolve();
+    return;
+  }
+  if (frame != null) { setPageFullscreen(wrap(frame)); return; }
+  const asked = FULL.asked.shift();
+  if (!asked) return;
+  if (asked.el.isConnected) { setPageFullscreen(asked.el); asked.resolve(); }
+  else asked.reject(refuseFullscreen(asked.el, 'Element is not connected'));
+};
 function setPageFullscreen(el) {
   const prev = I.fullscreen && I.fullscreen.isConnected ? I.fullscreen : null;
   if (prev === (el || null)) return;
   const id = e => (e ? e[ID] : null);
   N.fullscreen(id(prev), id(el || null));
   I.fullscreen = el || null;
-  dispatch(el || prev || document, new Event('fullscreenchange', { bubbles: true }));
-  dispatch(el || prev || document, new Event('webkitfullscreenchange', { bubbles: true }));
-}
-document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && I.fullscreen) {
-    e.preventDefault();
-    setPageFullscreen(null);
+  for (const type of ['fullscreenchange', 'webkitfullscreenchange']) {
+    const ev = new Event(type, { bubbles: true });
+    ev[EV].trusted = true;
+    dispatch(el || (prev && prev.isConnected ? prev : document), ev);
   }
-});
+}
 // Pointer lock: `N.lockPointer` asks the browser, `I.lockAnswered` hears.
 // Who gave it up itself may have it back without a gesture.
 const LOCK = { el: null, asked: [], freed: false };
@@ -2836,6 +2846,7 @@ I.lockedIn = root => {
   return seen && seen.getRootNode() === root ? seen : null;
 };
 getters(I.Document.prototype, { pointerLockElement() { return I.lockedIn(this); } });
+defineProps(I.Document.prototype, { async exitPictureInPicture() { I.loadChunk('media'); return I.exitPicture(this); } });
 const reflect = (proto, names) => {
   for (const spec of names) {
     const [prop, attr, kind] = spec;
@@ -2970,7 +2981,7 @@ function setPopover(el, open, strict, invoker) {
   }
   queueToggle(el, oldState, newState, invoker);
 }
-document.addEventListener('click', e => {
+I.listen.call(document, 'click', e => {
   if (e.defaultPrevented) return;
   const t = e.target;
   let inv = t;
@@ -2992,7 +3003,7 @@ document.addEventListener('click', e => {
     setPopover(autoStack[i], false, false);
   }
 });
-document.addEventListener('keydown', e => {
+I.listen.call(document, 'keydown', e => {
   if (e.key === 'Escape' && !(I.closeTopWatcher && I.closeTopWatcher(e)) && autoStack.length) setPopover(autoStack[autoStack.length - 1], false, false);
 });
 defineProps(HTMLElement.prototype, {
@@ -3014,7 +3025,7 @@ defineProps(HTMLElement.prototype, {
       clicking.delete(id);
     }
   },
-  showPopover(options = undefined) { setPopover(this, true, true, options && options.source instanceof HTMLElement ? options.source : null); },
+  showPopover(options = undefined) { setPopover(this, true, true, options && I.isA(options.source, 1) ? options.source : null); },
   hidePopover() { setPopover(this, false, true); },
   togglePopover(force) {
     let by;
@@ -3078,9 +3089,9 @@ htmlClass('HTMLImageElement', ['img'], p => {
       };
       return new Promise((resolve, reject) => queueMicrotask(() => {
         if (settle(resolve, reject)) return;
-        const done = () => { img.removeEventListener('load', done); img.removeEventListener('error', done); settle(resolve, reject); };
-        img.addEventListener('load', done);
-        img.addEventListener('error', done);
+        const done = () => { I.unlisten.call(img, 'load', done); I.unlisten.call(img, 'error', done); settle(resolve, reject); };
+        I.listen.call(img, 'load', done);
+        I.listen.call(img, 'error', done);
       }));
     },
   });
@@ -3181,7 +3192,7 @@ function openDialog(dlg, modal) {
     modalStack.push(dlg);
     if (!I.dialogKeys) {
       I.dialogKeys = true;
-      document.addEventListener('keydown', e => {
+      I.listen.call(document, 'keydown', e => {
         const top = modalStack[modalStack.length - 1];
         if (e.key !== 'Escape' || !top || e.defaultPrevented || (I.closeTopWatcher && I.closeTopWatcher(e))) return;
         e.preventDefault();
@@ -3467,7 +3478,7 @@ function filterNode(w, n) {
   try { return Number(typeof f === 'function' ? f.call(null, n) : f.acceptNode(n)); } finally { s.active = false; }
 }
 function walkState(C, root, whatToShow, filter) {
-  if (!(root instanceof I.Node)) throw new TypeError("parameter 1 is not of type 'Node'.");
+  if (!I.isA(root)) throw new TypeError("parameter 1 is not of type 'Node'.");
   const w = Object.create(C.prototype);
   w[WALK] = { root, whatToShow: whatToShow >>> 0, filter: filter == null ? null : filter, active: false, current: root, ref: root, before: true };
   return w;
@@ -3479,7 +3490,7 @@ class TreeWalker {
   get filter() { return this[WALK].filter; }
   get currentNode() { return this[WALK].current; }
   set currentNode(n) {
-    if (!(n instanceof I.Node)) throw new TypeError("Failed to set the 'currentNode' property: not a Node.");
+    if (!I.isA(n)) throw new TypeError("Failed to set the 'currentNode' property: not a Node.");
     this[WALK].current = n;
   }
   parentNode() {
@@ -3665,7 +3676,7 @@ I.getHTML = (node, options, on) => {
   const { serializableShadowRoots = false, shadowRoots = [] } = options, roots = [];
   I.loadChunk('wc');
   for (const r of shadowRoots) {
-    if (!(r instanceof I.ShadowRoot)) throw new TypeError(`Failed to execute 'getHTML' on '${on}': Failed to read the 'shadowRoots' property from 'GetHTMLOptions': Failed to convert value to 'ShadowRoot'.`);
+    if (!I.isA(r, 11)) throw new TypeError(`Failed to execute 'getHTML' on '${on}': Failed to read the 'shadowRoots' property from 'GetHTMLOptions': Failed to convert value to 'ShadowRoot'.`);
     roots.push(nid(r));
   }
   return N.getHTML(N.content(nid(node)), !!serializableShadowRoots, roots);
@@ -3689,7 +3700,7 @@ I.ownerOf = (node, id) => {
   if (N.inTemplate(id)) return I.inertDoc || (I.inertDoc = liteDocument(null));
   const a = N.ancestors(id), root = a.length ? wrap(a[a.length - 1]) : node;
   if (root === document) return document;
-  if (root instanceof Document) return root;
+  if (I.isA(root, 9)) return root;
   return I.owners && (I.owners.get(node) || I.owners.get(root)) || document;
 };
 I.liteDocument = liteDocument;
@@ -3786,7 +3797,7 @@ getters(Document.prototype, {
   designMode: [function () { return 'off'; }, function () {}],
   // (Settable without effect, for old libraries: [LegacyLenientSetter].)
   fullscreenElement: [function () { const e = this === document && I.fullscreen; return e && e.isConnected ? I.WC ? wrap(I.WC.W.retarget(e[ID], 0)) : e : null; }, function () {}],
-  fullscreenEnabled: [function () { return true; }, function () {}],
+  fullscreenEnabled: [function () { return N.mayFill(); }, function () {}],
   fullscreen: [function () { return !!this.fullscreenElement; }, function () {}],
   // The colours are attributes of `<body>` by their old names.
   ...Object.fromEntries([['fgColor', 'text'], ['linkColor', 'link'], ['vlinkColor', 'vlink'], ['alinkColor', 'alink'], ['bgColor', 'bgcolor']].map(([k, a]) => [k, [
@@ -3803,9 +3814,10 @@ getters(Document.prototype, {
   activeViewTransition() { return this === document && I.activeTransition ? I.activeTransition() : null; },
   webkitFullscreenElement() { return this.fullscreenElement; },
   webkitCurrentFullScreenElement() { return this.fullscreenElement; },
-  webkitFullscreenEnabled() { return true; },
+  webkitFullscreenEnabled() { return N.mayFill(); },
   webkitIsFullScreen() { return !!this.fullscreenElement; },
-  pictureInPictureEnabled() { return false; },
+  pictureInPictureEnabled() { I.loadChunk('media'); return I.pictureAllowed(); },
+  pictureInPictureElement() { return I.pictureOf ? I.pictureOf(this) : null; },
   fonts() { fontsAsked = true; return fontFaceSet; },
 });
 // Legacy initializers (`document.createEvent('UIEvents').initUIEvent(…)`;
@@ -3858,10 +3870,7 @@ defineProps(Document.prototype, {
   getSelection() { return G.getSelection(); },
   elementFromPoint(x, y) { return hitElement(x, y, 0); },
   elementsFromPoint(x, y) { return hitElements(x, y, 0); },
-  exitFullscreen() {
-    if (I.fullscreen) setPageFullscreen(null);
-    return Promise.resolve();
-  },
+  exitFullscreen() { return exitFullscreen(this); },
   webkitExitFullscreen() { return this.exitFullscreen(); },
   webkitCancelFullScreen() { return this.exitFullscreen(); },
   clear() {},
@@ -4222,6 +4231,7 @@ function tellStates(s) {
   if (waits) names.push('-lumen-buffering');
   else s.stalled = false;
   if (s.stalled) names.push('-lumen-stalled');
+  if (s.pictured) names.push('-lumen-picture');
   if (waits && !s.stalled && !s.stallTimer) watchStall(s);
   const told = names.join();
   if (told !== (s.states ?? '')) M.states(s.node, names);
@@ -4307,6 +4317,8 @@ function setDuration(el, s, d) {
   if (d === s.duration || (isNaN(d) && isNaN(s.duration))) return;
   s.duration = d;
   fire(el, 'durationchange');
+  // (A recording learns its end when a seek beyond it gets there.)
+  if (!s.ms && currentTimeOf(s) > d) setCurrentTime(el, s, d);
 }
 function rejectPlays(el, s, name, message) {
   const list = s.playPromises;
@@ -4539,8 +4551,12 @@ function startLoad(el, force) {
   const had = s.networkState !== NET_EMPTY, loading = s.networkState === NET_LOADING || s.networkState === NET_IDLE;
   releasePlayer(s);
   stopTick(s);
-  rejectPlays(el, s, 'AbortError', 'The play() request was interrupted by a new load request.');
-  s.paused = true;
+  // (A `play()` that waits for its first source goes on with it.)
+  if (had || !s.waits) {
+    rejectPlays(el, s, 'AbortError', 'The play() request was interrupted by a new load request.');
+    s.paused = true;
+  }
+  s.waits = false;
   s.playing = false;
   s.auto = false;
   s.decided = false;
@@ -4668,6 +4684,8 @@ function setReady(el, s, r) {
   if (r > old) autoplay(el, s);
 }
 function onEnded(el, s) {
+  // (Moved there while paused: nothing played to its end.)
+  if (s.paused) { s.ended = !has(el, 'loop'); return; }
   if (has(el, 'loop')) {
     s.ended = false;
     s.current = 0;
@@ -4676,14 +4694,13 @@ function onEnded(el, s) {
     fire(el, 'timeupdate');
     return;
   }
-  const played = !s.paused;
   s.paused = true;
   s.ended = true;
   endCaptures(s);
   s.playing = false;
   stopTick(s);
   fire(el, 'timeupdate');
-  if (played) fire(el, 'pause');
+  fire(el, 'pause');
   fire(el, 'ended');
 }
 // Videos on screen (Chrome): a muted one that `autoplay` started plays only
@@ -4790,11 +4807,13 @@ function play(el) {
   // behind `play`.)
   const selecting = s.select && !s.stream && (N.getAttr(s.node, 'src') !== null || sourcesOf(s).length > 0);
   if (s.select && !selecting) s.select();
-  if (!selecting && !s.player && !waitsForSource(s)) {
+  // (Without any source it waits for one.)
+  if (!selecting && !s.player && !waitsForSource(s) && s.error) {
     return Promise.reject(domErr('NotSupportedError', 'The element has no supported sources.'));
   }
   s.paused = false;
   s.ended = false;
+  if (s.networkState === NET_EMPTY) task(() => { s.waits = s.networkState === NET_EMPTY; });
   const promise = new Promise((resolve, reject) => { s.playPromises.push({ resolve, reject }); });
   run(s);
   keep(el, s);
@@ -5062,7 +5081,7 @@ class SourceBuffer extends EventTarget {
     const k = this[KEY], mk = k.ms[KEY];
     if (k.removed) throw domErr('InvalidStateError', "Failed to execute 'abort' on 'SourceBuffer': This SourceBuffer has been removed from the parent media source.");
     if (mk.readyState !== 'open') throw domErr('InvalidStateError', "Failed to execute 'abort' on 'SourceBuffer': The parent media source's readyState is not 'open'.");
-    if (k.removing) throw domErr('InvalidStateError', "Failed to execute 'abort' on 'SourceBuffer': The remove() algorithm is still running.");
+    if (k.updating && k.removing) throw domErr('InvalidStateError', "Failed to execute 'abort' on 'SourceBuffer': The remove() algorithm is still running.");
     stopUpdate(this);
     M.abortSb(mk.player, k.id);
     k.inside = false;
@@ -5588,7 +5607,11 @@ getters(HTMLMediaElement.prototype, Object.fromEntries(['encrypted', 'waitingfor
 const mediaInit = p => { Object.setPrototypeOf(p, HTMLMediaElement.prototype); };
 const videoInit = p => {
   mediaInit(p);
-  reflect(p, [['poster', 'poster', 'url'], ['playsInline', 'playsinline', 'bool'], ['disablePictureInPicture', 'disablepictureinpicture', 'bool']]);
+  reflect(p, [['poster', 'poster', 'url'], ['playsInline', 'playsinline', 'bool']]);
+  const reflected = 'disablepictureinpicture';
+  getters(p, { disablePictureInPicture: [function () { return has(this, reflected); }, function (v) {
+    if (v) { setAttr(nid(this), reflected, ''); if (PICTURE.el === this) { M.picture(null); leavePicture(false); } } else this.removeAttribute(reflected);
+  }] });
   getters(p, {
     videoWidth() { return stateOf(this).videoWidth; },
     videoHeight() { return stateOf(this).videoHeight; },
@@ -5622,6 +5645,101 @@ const videoInit = p => {
 I.htmlInits.HTMLVideoElement = videoInit;
 I.htmlInits.HTMLAudioElement = mediaInit;
 htmlClass('HTMLVideoElement', ['video'], videoInit);
+// --- picture-in-picture ----------------------------------------------------
+// `M.picture` asks the browser for the window, `I.pictureNews` hears of it.
+const PICTURE = { el: null, win: null, asked: [] };
+const PICTURE_TOKEN = {};
+class PictureInPictureWindow extends EventTarget {
+  constructor(token, size) {
+    if (token !== PICTURE_TOKEN) throw new TypeError("Failed to construct 'PictureInPictureWindow': Illegal constructor");
+    super();
+    this[KEY] = size;
+  }
+}
+getters(PictureInPictureWindow.prototype, {
+  width() { return this[KEY][0]; },
+  height() { return this[KEY][1]; },
+  onresize: [function () { return I.getHandler(this, 'resize'); }, function (f) { I.setHandler(this, 'resize', f); }],
+});
+Object.defineProperty(PictureInPictureWindow.prototype, Symbol.toStringTag, { value: 'PictureInPictureWindow', configurable: true });
+class PictureInPictureEvent extends I.Event {
+  constructor(type, init) {
+    const what = "Failed to construct 'PictureInPictureEvent': ", at = what + "Failed to read the 'pictureInPictureWindow' property from 'PictureInPictureEventInit': ";
+    if (arguments.length < 2) throw new TypeError(`${what}2 arguments required, but only ${arguments.length} present.`);
+    const win = init == null ? undefined : init.pictureInPictureWindow;
+    if (win === undefined) throw new TypeError(at + 'Required member is undefined.');
+    if (!(win instanceof PictureInPictureWindow)) throw new TypeError(at + "Failed to convert value to 'PictureInPictureWindow'.");
+    super(type, init);
+    this[KEY] = win;
+  }
+}
+getters(PictureInPictureEvent.prototype, { pictureInPictureWindow() { return this[KEY]; } });
+Object.defineProperty(PictureInPictureEvent.prototype, Symbol.toStringTag, { value: 'PictureInPictureEvent', configurable: true });
+const pictureEvent = (el, win, type) => {
+  const e = new PictureInPictureEvent(type, { bubbles: true, pictureInPictureWindow: win });
+  e[I.EV].trusted = true;
+  dispatch(el, e);
+};
+const pictured = (el, on) => { const s = stateOf(el); s.pictured = on; tellStates(s); };
+function leavePicture(pauses) {
+  const { el, win } = PICTURE;
+  if (!el) return;
+  PICTURE.el = PICTURE.win = null;
+  win[KEY] = [0, 0];
+  pictured(el, false);
+  if (pauses) pause(el);
+  pictureEvent(el, win, 'leavepictureinpicture');
+}
+I.pictureNews = ([kind, a, b]) => {
+  if (kind === 0) {
+    const asked = PICTURE.asked.shift();
+    if (asked) {
+      leavePicture(false);
+      PICTURE.el = asked.el;
+      PICTURE.win = new PictureInPictureWindow(PICTURE_TOKEN, [a, b]);
+      pictured(asked.el, true);
+      pictureEvent(asked.el, PICTURE.win, 'enterpictureinpicture');
+      asked.resolve(PICTURE.win);
+    } else if (PICTURE.win && (PICTURE.win[KEY][0] !== a || PICTURE.win[KEY][1] !== b)) {
+      PICTURE.win[KEY] = [a, b];
+      dispatch(PICTURE.win, new Event('resize'));
+    }
+  } else if (kind === 1) {
+    PICTURE.asked.shift()?.reject(domErr('NotAllowedError', "Failed to execute 'requestPictureInPicture' on 'HTMLVideoElement': Picture-in-Picture is not available."));
+  } else if (kind === 2) leavePicture(!!a);
+  else if (PICTURE.el) I.mediaControl(PICTURE.el[I.ID], 0, 0);
+};
+I.pictureAllowed = () => M.pictureAllowed();
+// The element as a document or shadow root sees it.
+I.pictureOf = root => {
+  let el = PICTURE.el;
+  while (el) {
+    const at = el.getRootNode();
+    if (at === root) return el;
+    if (!at.host) return root === document ? el : null;
+    el = at.host;
+  }
+  return null;
+};
+I.exitPicture = doc => {
+  if (doc !== document || !PICTURE.el) throw domErr('InvalidStateError', "Failed to execute 'exitPictureInPicture' on 'Document': There is no Picture-in-Picture element in this document.");
+  M.picture(null);
+  leavePicture(false);
+};
+defineProps(HTMLVideoElement.prototype, {
+  async requestPictureInPicture() {
+    const s = stateOf(this), no = (name, why) => domErr(name, "Failed to execute 'requestPictureInPicture' on 'HTMLVideoElement': " + why);
+    if (!M.pictureAllowed()) throw no('SecurityError', 'Access to the feature "picture-in-picture" is disallowed by permissions policy.');
+    if (s.readyState === HAVE_NOTHING) throw no('InvalidStateError', 'Metadata for the video element are not loaded yet.');
+    if (!s.videoWidth) throw no('InvalidStateError', 'The video element has no video track.');
+    if (has(this, 'disablepictureinpicture')) throw no('InvalidStateError', '"disablePictureInPicture" attribute is present.');
+    if (PICTURE.el === this) return PICTURE.win;
+    if (!PICTURE.el && !N.activation()[1]) throw no('NotAllowedError', "Must be handling a user gesture if there isn't already an element in Picture-in-Picture.");
+    if (!M.picture(s.node)) throw no('NotAllowedError', 'Picture-in-Picture is not available.');
+    return new Promise((resolve, reject) => { PICTURE.asked.push({ el: this, resolve, reject }); });
+  },
+});
+getters(HTMLVideoElement.prototype, Object.fromEntries(['enterpictureinpicture', 'leavepictureinpicture'].map(type => ['on' + type, [function () { return I.getHandler(this, type); }, function (f) { I.setHandler(this, type, f); }]])));
 htmlClass('HTMLAudioElement', ['audio'], mediaInit);
 mediaProto(HTMLMediaElement.prototype);
 I.moreMembers('HTMLMediaElement', HTMLMediaElement.prototype);
@@ -5708,9 +5826,10 @@ I.mediaAttr = (id, name) => {
   };
 };
 I.mediaInserted = id => {
-  if (!N.connected(id)) return;
   const name = N.name(id);
   if (name !== 'video' && name !== 'audio') return;
+  // (Outside the document it starts with its first `<source>`.)
+  if (!N.connected(id) && ![...N.childIds(id)].some(c => N.name(c) === 'source')) return;
   const el = wrap(id);
   if (!el) return;
   if ([...N.childIds(id)].some(c => N.name(c) === 'track')) textTracksOf(el);
@@ -5744,6 +5863,12 @@ I.mediaControl = (id, kind, value) => {
     if (at + 1 < all.length) all[at + 1].mode = 'showing';
   } else if (kind === 6) {
     (document.fullscreenElement === el ? document.exitFullscreen() : el.requestFullscreen()).then(undefined, () => {});
+  } else if (kind === 9) {
+    // (Those of Chrome's menu.)
+    const all = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+    el.playbackRate = all.find(r => r > s.rate) ?? all[0];
+  } else if (kind === 8) {
+    (PICTURE.el === el ? document.exitPictureInPicture() : el.requestPictureInPicture()).then(undefined, () => {});
   } else {
     // The sliders' `input` events come out of the controls (Chrome).
     const moved = () => { const e = new Event('input', { bubbles: true, composed: true }); e[I.EV].trusted = true; dispatch(el, e); };
@@ -5762,7 +5887,7 @@ I.mediaControl = (id, kind, value) => {
   }
 };
 I.mediaReady = true;
-({ MediaError, MediaSource, SourceBuffer, SourceBufferList, TimeRanges, VideoPlaybackQuality, TextTrack, TextTrackList, TextTrackCue, TextTrackCueList, VTTCue, TrackEvent });
+({ MediaError, MediaSource, PictureInPictureEvent, PictureInPictureWindow, SourceBuffer, SourceBufferList, TimeRanges, VideoPlaybackQuality, TextTrack, TextTrackList, TextTrackCue, TextTrackCueList, VTTCue, TrackEvent });
 }
 //# chunk forms
 'use strict';
@@ -5786,7 +5911,7 @@ const popoverInvoker = p => getters(p, {
     return v ? document.getElementById(v) : null;
   }, function (el) {
     if (el == null) { popoverTargets.delete(this); this.removeAttribute('popovertarget'); return; }
-    if (!(el instanceof I.Element)) throw new TypeError(`Failed to set the 'popoverTargetElement' property on '${this.constructor.name}': Failed to convert value to 'Element'.`);
+    if (!I.isA(el, 1)) throw new TypeError(`Failed to set the 'popoverTargetElement' property on '${this.constructor.name}': Failed to convert value to 'Element'.`);
     popoverTargets.set(this, el);
     setAttr(this[ID], 'popovertarget', '');
   }],
@@ -5809,7 +5934,7 @@ const commandInvoker = p => getters(p, {
     return v ? wrap(N.byIdIn(this.getRootNode()[ID], v)) : null;
   }, function (el) {
     if (el == null) { commandTargets.delete(this); this.removeAttribute('commandfor'); return; }
-    if (!(el instanceof I.Element)) throw new TypeError("Failed to set the 'commandForElement' property on 'HTMLButtonElement': Failed to convert value to 'Element'.");
+    if (!I.isA(el, 1)) throw new TypeError("Failed to set the 'commandForElement' property on 'HTMLButtonElement': Failed to convert value to 'Element'.");
     commandTargets.set(this, el);
     setAttr(this[ID], 'commandfor', '');
   }],
@@ -6098,7 +6223,7 @@ const textSelection = p => {
       const id = this[ID];
       if (F.sel(id) === null) return;
       F.setSel(id, 0, 0xffffffff, false);
-      G.setTimeout(() => fire(this, 'select', true, false), 0);
+      I.later(() => fire(this, 'select', true, false), 0);
     },
     setSelectionRange(start, end, dir) { setSel(this, Number(start) >>> 0, Number(end) >>> 0, dir === undefined ? 'none' : String(dir), "execute 'setSelectionRange' on"); },
     setRangeText(repl, start, end, mode) { rangeText(this, arguments.length, String(repl), start, end, mode === undefined ? 'preserve' : String(mode)); },
@@ -6333,7 +6458,7 @@ I.setAt = (list, k, o) => {
   if (!(list instanceof HTMLOptionsCollection)) return;
   const i = +k, select = list[KEY], ids = optionIds(select[ID]);
   if (o === null || o === undefined) { select.remove(i); return; }
-  if (!(o instanceof G.HTMLOptionElement)) throw new TypeError("Failed to set an indexed property on 'HTMLOptionsCollection': parameter 2 is not of type 'HTMLOptionElement'.");
+  if (!I.isA(o, 1) || o.localName !== 'option') throw new TypeError("Failed to set an indexed property on 'HTMLOptionsCollection': parameter 2 is not of type 'HTMLOptionElement'.");
   if (i < ids.length) { const old = wrap(ids[i]); old.parentNode.replaceChild(o, old); return; }
   select.length = i;
   insertNode(select, o, null);
@@ -6642,7 +6767,7 @@ defineProps(DataTransfer.prototype, {
   clearData(f) { const k = this[KEY]; if (k.paste || (k.drag && k.mode !== 'rw')) return; if (f === undefined) k.items.clear(); else k.items.delete(clipFormat(f)); },
   setDragImage(image, x, y) {
     const k = this[KEY];
-    if (!(image instanceof G.Element)) throw new TypeError("Failed to execute 'setDragImage' on 'DataTransfer': parameter 1 is not of type 'Element'.");
+    if (!I.isA(image, 1)) throw new TypeError("Failed to execute 'setDragImage' on 'DataTransfer': parameter 1 is not of type 'Element'.");
     if (k.drag && k.mode === 'rw') forms().dragImage(I.idOf(image), Math.trunc(+x) || 0, Math.trunc(+y) || 0);
   },
 });
@@ -6723,6 +6848,64 @@ for (const ev of ['resize', 'scroll', 'scrollend']) {
   Object.defineProperty(VisualViewport.prototype, 'on' + ev, { get() { return getHandler(this, ev); }, set(f) { setHandler(this, ev, f); }, configurable: true });
 }
 const visualViewport = Object.create(VisualViewport.prototype);
+// `documentPictureInPicture`: a small window on top of the others, whose
+// document this one fills. There is one at a time, and it goes with the page.
+class DocumentPictureInPicture extends EventTarget { constructor() { throw new TypeError("Failed to construct 'DocumentPictureInPicture': Illegal constructor"); } }
+class DocumentPictureInPictureEvent extends Event {
+  constructor(type, init) {
+    const what = "Failed to construct 'DocumentPictureInPictureEvent': ";
+    if (arguments.length < 2) throw new TypeError(`${what}2 arguments required, but only ${arguments.length} present.`);
+    const at = what + "Failed to read the 'window' property from 'DocumentPictureInPictureEventInit': ";
+    const win = init == null ? undefined : init.window;
+    if (win === undefined) throw new TypeError(at + 'Required member is undefined.');
+    if (win === null || typeof win !== 'object' || win.window !== win) throw new TypeError(at + "Failed to convert value to 'Window'.");
+    super(type, init);
+    this[KEY] = win;
+  }
+}
+getters(DocumentPictureInPictureEvent.prototype, { window() { return this[KEY]; } });
+let onTop = null;
+const documentPictureInPicture = Object.create(DocumentPictureInPicture.prototype);
+getters(DocumentPictureInPicture.prototype, {
+  window() {
+    const w = onTop;
+    // (Its last events still find it here.)
+    if (w && w.closed) setTimeout(() => { if (onTop === w) onTop = null; }, 0);
+    return w;
+  },
+  onenter: [function () { return getHandler(this, 'enter'); }, function (f) { setHandler(this, 'enter', f); }],
+});
+defineProps(DocumentPictureInPicture.prototype, {
+  async requestWindow(options = undefined) {
+    const what = "Failed to execute 'requestWindow' on 'DocumentPictureInPicture': ";
+    const side = name => {
+      const v = options == null ? undefined : options[name];
+      if (v === undefined) return 0;
+      const n = Number(v);
+      if (!isFinite(n) || n <= -1 || n >= 2 ** 64) throw new TypeError(`${what}Failed to read the '${name}' property from 'DocumentPictureInPictureOptions': Value is outside the 'unsigned long long' value range.`);
+      return Math.trunc(n);
+    };
+    const height = side('height'), width = side('width');
+    if (N.frameIsFrame()) throw domErr('NotAllowedError', what + 'Opening a PiP window is only allowed from a top-level browsing context');
+    if (!G.isSecureContext) throw domErr('NotAllowedError', what + 'Document PiP needs a secure context');
+    if (!N.activation()[1]) throw domErr('NotAllowedError', what + 'Document PiP requires user activation');
+    if (width && !height) throw new RangeError(what + 'Height must be specified if width is specified');
+    if (height && !width) throw new RangeError(what + 'Width must be specified if height is specified');
+    const context = N.openPopup(null, '', [NaN, NaN, width || 400, height || 300, 1]);
+    if (!context) throw domErr('NotAllowedError', what + 'The window could not be opened');
+    if (onTop) onTop.close();
+    else addEventListener('pagehide', () => { if (onTop) onTop.close(); });
+    I.loadChunk('wc');
+    const win = onTop = I.windowOf(context);
+    setTimeout(() => {
+      const e = new DocumentPictureInPictureEvent('enter', { bubbles: true, window: win });
+      e[I.EV].trusted = true;
+      dispatch(documentPictureInPicture, e);
+    }, 0);
+    return win;
+  },
+});
+for (const C of [DocumentPictureInPicture, DocumentPictureInPictureEvent]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
 // `screen.orientation`: a landscape desktop display that never rotates.
 class ScreenOrientation extends EventTarget { constructor() { illegal(); } }
 getters(ScreenOrientation.prototype, { type() { return 'landscape-primary'; }, angle() { return 0; } });
@@ -6740,7 +6923,7 @@ defineProps(SpeechSynthesis.prototype, {
   getVoices() { return []; },
   speak(u) {
     if (!(u instanceof SpeechSynthesisUtterance)) throw new TypeError("Failed to execute 'speak' on 'SpeechSynthesis': parameter 1 is not of type 'SpeechSynthesisUtterance'.");
-    G.setTimeout(() => dispatch(u, new SpeechSynthesisErrorEvent('error', { utterance: u, error: 'synthesis-unavailable' })), 0);
+    I.later(() => dispatch(u, new SpeechSynthesisErrorEvent('error', { utterance: u, error: 'synthesis-unavailable' })), 0);
   },
   cancel() {}, pause() {}, resume() {},
 });
@@ -6906,7 +7089,7 @@ defineProps(CredentialsContainer.prototype, {
 const legacyMedia = (got, name, c, ok, err) => {
   needArgs(got, 3, name, 'Navigator');
   for (const [i, f] of [[2, ok], [3, err]]) if (typeof f !== 'function') throw new TypeError(`Failed to execute '${name}' on 'Navigator': parameter ${i} is not of type 'Function'.`);
-  if (!G.isSecureContext) { G.setTimeout(() => err(domErr('NotSupportedError', 'Only secure origins are allowed (see: https://goo.gl/Y0ZkNV).')), 0); return; }
+  if (!G.isSecureContext) { I.later(() => err(domErr('NotSupportedError', 'Only secure origins are allowed (see: https://goo.gl/Y0ZkNV).')), 0); return; }
   permChunk();
   I.loadChunk('mstream');
   I.mstream.getUserMedia(c, 'Navigator').then(s => ok(s), e => err(e));
@@ -7050,7 +7233,7 @@ const cookieWrite = (name, value, o) => {
   G.document.cookie = s;
 };
 const cookieChanged = (changed, deleted) => {
-  G.setTimeout(() => cookieStore.dispatchEvent(new CookieChangeEvent('change', { changed, deleted })), 0);
+  I.later(() => cookieStore.dispatchEvent(new CookieChangeEvent('change', { changed, deleted })), 0);
 };
 defineProps(CookieStore.prototype, {
   get(arg) {
@@ -7247,7 +7430,9 @@ const toBytes = v => {
   throw new TypeError("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.");
 };
 const toBuf = u8 => u8.slice().buffer;
-const algName = a => String(a && typeof a === 'object' ? a.name : a);
+// (Names ignore case.)
+const ALGORITHMS = Object.fromEntries('SHA-1 SHA-256 SHA-384 SHA-512 HMAC AES-CBC AES-GCM AES-CTR AES-KW RSASSA-PKCS1-v1_5 RSA-PSS RSA-OAEP ECDSA ECDH Ed25519 X25519 PBKDF2 HKDF'.split(' ').map(n => [n.toUpperCase(), n]));
+const algName = a => { const n = String(a && typeof a === 'object' ? a.name : a); return ALGORITHMS[n.toUpperCase()] ?? n; };
 const hashName = a => {
   const n = algName(a);
   if (!HASH_LEN[n]) throw domErr('NotSupportedError', `Unrecognized algorithm name '${n}'.`);
@@ -8229,8 +8414,8 @@ const storageManager = Object.create(StorageManager.prototype);
 // `queryUsageAndQuota`; a normal profile reports the `estimate()` quota).
 const storageQuota = quota => {
   const o = {
-    queryUsageAndQuota(ok, err) { G.setTimeout(() => { if (typeof ok === 'function') ok(0, quota); }, 0); },
-    requestQuota(size, ok, err) { G.setTimeout(() => { if (typeof ok === 'function') ok(Math.min(Number(size) || 0, quota)); }, 0); },
+    queryUsageAndQuota(ok, err) { I.later(() => { if (typeof ok === 'function') ok(0, quota); }, 0); },
+    requestQuota(size, ok, err) { I.later(() => { if (typeof ok === 'function') ok(Math.min(Number(size) || 0, quota)); }, 0); },
   };
   Object.defineProperty(o, Symbol.toStringTag, { value: 'DeprecatedStorageQuota', configurable: true });
   return o;
@@ -8669,8 +8854,8 @@ I.assign(I, { console: consoleObj, navigator: navigatorObj, performance: perform
 I.assign(I, { SnapEvent, AnimationEvent, TransitionEvent, checkMediaLists, printNow, structuredCloneLite, inspect, formatArgs, historyState, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DragEvent,
   FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, FormDataEvent });
 Object.setPrototypeOf(MediaQueryList.prototype, I.handlerProxy);
-const webkitFrames = { webkitRequestAnimationFrame(callback) { return G.requestAnimationFrame(callback); }, webkitCancelAnimationFrame(id) { G.cancelAnimationFrame(id); } };
-({ CompositionEvent, DragEvent, IdleDeadline, DOMStringList, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, PerformanceTiming, ...webkitFrames, BeforeUnloadEvent, FormDataEvent, MediaQueryListEvent, SecurityPolicyViolationEvent, VisualViewport, visualViewport, Navigator, PluginArray, MimeTypeArray, Plugin, MimeType, NavigatorUAData, Screen, Crypto, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformancePaintTiming,
+const webkitFrames = { webkitRequestAnimationFrame(callback) { return I.requestFrame(callback); }, webkitCancelAnimationFrame(id) { G.cancelAnimationFrame(id); } };
+({ DocumentPictureInPicture, DocumentPictureInPictureEvent, documentPictureInPicture, CompositionEvent, DragEvent, IdleDeadline, DOMStringList, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, PerformanceTiming, ...webkitFrames, BeforeUnloadEvent, FormDataEvent, MediaQueryListEvent, SecurityPolicyViolationEvent, VisualViewport, visualViewport, Navigator, PluginArray, MimeTypeArray, Plugin, MimeType, NavigatorUAData, Screen, Crypto, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformancePaintTiming,
   SnapEvent, EventCounts, PerformanceServerTiming, PerformanceElementTiming, InputDeviceCapabilities, TextEvent, Storage, MediaQueryList, screen, crypto, CryptoKey, SubtleCrypto, CSS, Location, History, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DataTransfer,
   AnimationEvent, TransitionEvent, FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, CookieStore, CookieChangeEvent, cookieStore,
   ScreenOrientation, SpeechSynthesis, SpeechSynthesisUtterance, speechSynthesis, External, external, BarProp, locationbar: barProp, menubar: barProp, personalbar: barProp, scrollbars: barProp, statusbar: barProp, toolbar: barProp, Clipboard, StorageManager, PerformanceNavigation,
@@ -8700,11 +8885,11 @@ const ask = names => new Promise(resolve => {
   const id = P.request(names.join(','));
   // Answers without a prompt still arrive as a task (Chrome: a browser
   // round trip). No one to ask (a host without prompts): dismissed.
-  if (id === 0 || id === -2) { const s = id ? 'dismissed' : stateOf(names); return G.setTimeout(() => resolve(s), 0); }
+  if (id === 0 || id === -2) { const s = id ? 'dismissed' : stateOf(names); return I.later(() => resolve(s), 0); }
   if (id === -1) {
     // Incognito: Chrome denies notification requests after a random delay.
     pending.set(--incognitoSeq, { names, resolve });
-    G.setTimeout(() => P.incognitoDeny(), 1000 + Math.random() * 2000);
+    I.later(() => P.incognitoDeny(), 1000 + Math.random() * 2000);
     return;
   }
   pending.set(id, { names, resolve });
@@ -8766,7 +8951,7 @@ class Notification extends EventTarget {
     k.id = P.notify(k.title, k.body, k.icon, k.tag, (k.silent ? 1 : 0) | (k.requireInteraction ? 2 : 0));
     if (k.id) notes.set(k.id, this);
     // Without permission the notification fails to show (Chrome: `error`).
-    G.setTimeout(() => dispatch(this, new Event(k.id ? 'show' : 'error')), 0);
+    I.later(() => dispatch(this, new Event(k.id ? 'show' : 'error')), 0);
   }
   static get permission() { const s = P.state('notifications'); return s === 'prompt' ? 'default' : s; }
   static get maxActions() { return 2; }
@@ -8783,7 +8968,7 @@ I.noteMembers(Notification, n => {
   const id = n[KEY].id;
   if (!notes.delete(id)) return;
   P.closeNotification(id);
-  G.setTimeout(() => dispatch(n, new Event('close')), 0);
+  I.later(() => dispatch(n, new Event('close')), 0);
 });
 I.notificationEvent = (id, click) => {
   const n = notes.get(id);
@@ -8826,7 +9011,7 @@ let watchSeq = 0;
 // for the permission when nobody decided yet.
 const acquire = w => {
   const fail = (code, m) => { if (w.live() && typeof w.err === 'function') w.err(geoError(code, m)); w.again(); };
-  if (!G.isSecureContext) return G.setTimeout(() => fail(1, 'Only secure origins are allowed (see: https://goo.gl/Y0ZkNV).'), 0);
+  if (!G.isSecureContext) return I.later(() => fail(1, 'Only secure origins are allowed (see: https://goo.gl/Y0ZkNV).'), 0);
   ask(['geolocation']).then(s => {
     if (!w.live()) return;
     if (s !== 'granted') return fail(1, DENIED);
@@ -8834,7 +9019,7 @@ const acquire = w => {
     if (lastFix && maxAge > 0 && Date.now() - lastFix.timestamp <= maxAge) return w.ok(position(lastFix)), w.again();
     if (timeout === 0) return fail(3, 'Timeout expired');
     let done = false, timer = 0;
-    if (Number.isFinite(timeout)) timer = G.setTimeout(() => { if (!done) { done = true; fail(3, 'Timeout expired'); } }, timeout);
+    if (Number.isFinite(timeout)) timer = I.later(() => { if (!done) { done = true; fail(3, 'Timeout expired'); } }, timeout);
     const started = platform(id => P.locate(id, high, Number.isFinite(timeout) ? timeout : null), v => {
       if (done || !w.live()) return;
       done = true;
@@ -8866,7 +9051,7 @@ defineProps(Geolocation.prototype, {
     callbackArgs(ok, err, 'watchPosition');
     const id = ++watchSeq;
     const w = { ok, err, opts: options(opts), live: () => watches.has(id), last: null, timer: 0 };
-    w.again = () => { if (w.live()) w.timer = G.setTimeout(() => acquire(w), WATCH_POLL); };
+    w.again = () => { if (w.live()) w.timer = I.later(() => acquire(w), WATCH_POLL); };
     watches.set(id, w);
     acquire(w);
     return id;
@@ -9003,6 +9188,7 @@ getters(ShadowRoot.prototype, {
     return W.rootNode(r, false) === id ? wrap(r) : null;
   }, function () {}],
   pointerLockElement() { return I.lockedIn(this); },
+  pictureInPictureElement() { return I.pictureOf ? I.pictureOf(this) : null; },
   onslotchange: [function () { return I.getHandler(this, 'slotchange'); }, function (f) { I.setHandler(this, 'slotchange', f); }],
 });
 let shadowSelection = null;
@@ -9010,7 +9196,7 @@ defineProps(ShadowRoot.prototype, {
   getSelection() {
     const id = nid(this);
     I.loadChunk('range');
-    return (shadowSelection ||= new WeakMap()).get(this) || (shadowSelection.set(this, I.selectionOf()), shadowSelection.get(this));
+    return (shadowSelection ||= new WeakMap()).get(this) || (shadowSelection.set(this, I.selectionOf(this)), shadowSelection.get(this));
   },
   elementFromPoint(x, y) { return I.hitElement(x, y, nid(this)); },
   elementsFromPoint(x, y) { return I.hitElements(x, y, nid(this)); },
@@ -9843,7 +10029,7 @@ function sheetOf(el) {
   const id = nid(el);
   // In the document, or in one made by `createHTMLDocument()` (Google's
   // CSS sanitizer parses rules through such a document's `<style>`).
-  if (!N.connected(id) && !(el.getRootNode() instanceof Document)) return null;
+  if (!N.connected(id) && el.getRootNode().nodeType !== 9) return null;
   const name = N.name(id);
   if (name === 'link' && !/(^|\s)stylesheet(\s|$)/i.test(N.getAttr(id, 'rel') || '')) return null;
   if (name === 'style' ? !W.styleAllowed(id) : W.linkSheet(id) === false) return null;
@@ -9933,7 +10119,7 @@ function animationSet(el) {
   }
   return set;
 }
-const getComputedStyle = G.getComputedStyle;
+const getComputedStyle = I.styleOf;
 let animSeq = 0;
 const lateTimer = (f, ms) => I.addTimer(f, ms, [], false);
 class AnimationTimeline {
@@ -9956,7 +10142,7 @@ const scrolls = t => !!t && typeof t[KEY] === 'object';
 const AXES = ['block', 'inline', 'x', 'y'];
 function scrollOptions(o, name) {
   const read = (k, m) => new TypeError(`Failed to construct '${name}': Failed to read the '${k}' property from '${name}Options': ${m}`);
-  const element = (k, d) => { const v = o[k]; if (v === undefined) return d; if (v !== null && !(v instanceof I.Element)) throw read(k, "Failed to convert value to 'Element'."); return v; };
+  const element = (k, d) => { const v = o[k]; if (v === undefined) return d; if (v !== null && !I.isA(v, 1)) throw read(k, "Failed to convert value to 'Element'."); return v; };
   if (o === null || o === undefined) o = {};
   else if (typeof o !== 'object' && typeof o !== 'function') throw new TypeError(`Failed to construct '${name}': The provided value is not of type '${name}Options'.`);
   const axis = o.axis === undefined ? 'block' : String(o.axis);
@@ -10205,7 +10391,7 @@ class AnimationEffect {
 class KeyframeEffect extends AnimationEffect {
   constructor(target, keyframes, options) {
     if (target instanceof KeyframeEffect) { const o = target[KEY]; return makeEffect(o.target, o.frames, Object.assign({}, o.timing), o.pseudo, o.composite); }
-    if (target != null && !(target instanceof G.Element)) throw new TypeError("Failed to construct 'KeyframeEffect': parameter 1 is not of type 'Element'.");
+    if (target != null && !I.isA(target, 1)) throw new TypeError("Failed to construct 'KeyframeEffect': parameter 1 is not of type 'Element'.");
     return readEffect(target, keyframes, options, m => new TypeError(`Failed to construct 'KeyframeEffect': ${m}`));
   }
   get target() { return this[KEY].target; }
@@ -10864,22 +11050,22 @@ let heldScript = -1;
 function docSheet(l) {
   sheetsPending.add(l);
   const done = () => {
-    l.removeEventListener('load', done); l.removeEventListener('error', done);
+    I.unlisten.call(l, 'load', done); I.unlisten.call(l, 'error', done);
     sheetsPending.delete(l);
     if (sheetsPending.size || heldScript < 0) return;
     const id = heldScript;
     heldScript = -1;
     queueMicrotask(() => { N.docUnblock(); N.docRun(id, report); docPump(-1); });
   };
-  l.addEventListener('load', done);
-  l.addEventListener('error', done);
+  I.listen.call(l, 'load', done);
+  I.listen.call(l, 'error', done);
 }
 function docBlock(s) {
   // (Resumed after the event's other listeners: the page's `onerror`
   // attribute handler registers later than this.)
-  const go = () => { s.removeEventListener('load', go); s.removeEventListener('error', go); queueMicrotask(() => { N.docUnblock(); docPump(-1); }); };
-  s.addEventListener('load', go);
-  s.addEventListener('error', go);
+  const go = () => { I.unlisten.call(s, 'load', go); I.unlisten.call(s, 'error', go); queueMicrotask(() => { N.docUnblock(); docPump(-1); }); };
+  I.listen.call(s, 'load', go);
+  I.listen.call(s, 'error', go);
 }
 function docFinish() {
   N.docFinish(1);
@@ -10892,8 +11078,12 @@ function docFinish() {
   N.frameLoaded();
 }
 // A frame the page has not started yet whose document is not same-origin.
-function legacyWindow() {
-  const w = { postMessage() {}, parent: G, top: G, opener: null, closed: false, length: 0, frames: null, location: { replace() {}, assign() {}, set href(_) {} }, focus() {}, blur() {}, close() {} };
+// Script may keep it and use it later: it becomes the real one then.
+function legacyWindow(frame) {
+  const none = { postMessage() {}, parent: G, top: G, opener: null, closed: false, length: 0, location: { replace() {}, assign() {}, set href(_) {} }, focus() {}, blur() {}, close() {}, document: undefined };
+  const w = {}, slot = windowSlot(frame);
+  const now = k => { if (slot.win) frameWindow(frame); return slot.win ? none[k] : w[k]; };
+  for (const k in none) Object.defineProperty(w, k, { get() { return now(k); }, set(v) { now(k); if (!slot.win) w[k] = v; }, enumerable: true });
   w.frames = w; w.window = w; w.self = w;
   return Object.freeze(w);
 }
@@ -10905,7 +11095,7 @@ function frameWindow(frame) {
   let context = N.frameContext(id);
   if (context < 0 && N.startFrame(id)) context = N.frameContext(id);
   const slot = windowSlot(frame);
-  if (context < 0) return slot.win ??= legacyWindow();
+  if (context < 0) return slot.win ??= legacyWindow(frame);
   const win = slot.win;
   slot.win = null;
   return windowOf(context, win ?? undefined);
@@ -11001,7 +11191,7 @@ const allLocales = l => localeList(l).map(t => B.locale(String(t), 'canonical')[
 const pickLocale = l => {
   if (l === undefined) return B.defaultLocale();
   const list = allLocales(l);
-  return list.length ? list[0] : B.defaultLocale();
+  return list.length && !/^und\b/.test(list[0]) ? list[0] : B.defaultLocale();
 };
 const supportedLocales = l => {
   const out = [];
@@ -11022,6 +11212,19 @@ const SIGNS = ['auto', 'never', 'always', 'exceptZero', 'negative'];
 const DISPLAYS = ['symbol', 'narrowSymbol', 'code', 'name'];
 const CUR_SIGNS = ['standard', 'accounting'];
 const ROUNDING = ['ceil', 'floor', 'expand', 'trunc', 'halfCeil', 'halfFloor', 'halfExpand', 'halfTrunc', 'halfEven'];
+
+// --- What is newer in Chrome's locale data than in that of Windows -----------------
+// Numbers with four digits before the comma are not grouped (`1234,50 €`).
+const SPARSE = /^(?:es(?:-ES)?|pt-PT|pl(?:-PL)?|it(?:-IT)?|hu(?:-HU)?|bg(?:-BG)?|sl(?:-SI)?|lv(?:-LV)?|et(?:-EE)?)$/;
+// What stands between a long date and a time, and between a short one and it.
+const DATE_TIME = {
+  long: { es: ' a las ', pt: ' às ', it: ' alle ore ', sv: ' kl. ', cs: ' v ', sk: ' o ', ro: ' la ', bg: ' в ', el: ' στις ', ru: ' в ', sl: ' ob ', et: ', kell ', th: ' เวลา ', id: ' pukul ', ms: ' pada ', ur: ' کو ', sw: ', ', af: ' om ', zh: ' ' },
+  short: { es: ', ', pt: ', ', nl: ', ', da: ', ', sl: ', ', et: ', ', id: ', ', sw: ', ', ur: '، ', zh: ' ' },
+  numeric: { fr: ' ', ca: ' ', sk: ' ' },
+};
+const langOf = l => l.split('-', 1)[0];
+// The locale Windows is asked for.
+const asked = l => (/^ar(?:-AE)?$/.test(l) ? `${l}-u-nu-latn` : l === 'ar-SA' ? 'ar-SA-u-ca-gregory' : l);
 
 // --- NumberFormat ---------------------------------------------------------------
 // English unit names for `style: 'unit'` (the ICU C API has no measure-unit
@@ -11116,7 +11319,7 @@ class NumberFormat {
       ['sign', sign], ['rounding', rounding], ['grouping', group],
       ['minInt', minInt], ['minFrac', minF], ['maxFrac', maxF], ['minSig', minSig], ['maxSig', maxSig],
     ];
-    this[KEY] = { locale, style, currency, currencyDisplay, currencySign, unit, unitDisplay, notation, compactDisplay, sign, signDisplay: sign, rounding, useGrouping, unitDisplay, minF, maxF, minSig, maxSig, opts: pairStr(pairs) };
+    this[KEY] = { locale, asked: asked(locale), style, currency, currencyDisplay, currencySign, unit, unitDisplay, notation, compactDisplay, sign, signDisplay: sign, rounding, useGrouping, unitDisplay, minF, maxF, minSig, maxSig, opts: pairStr(pairs) };
   }
   // ECMA-402: `format` is a getter returning a function bound to the
   // formatter (pages pass `fmt.format` around unbound).
@@ -11127,11 +11330,19 @@ class NumberFormat {
   }
   _parts(n) {
     const s = this[KEY];
-    if (typeof n === 'bigint') return [{ type: 'integer', value: B.numDecimal(s.locale, s.opts, n.toString()) }];
+    if (typeof n === 'bigint') return [{ type: 'integer', value: B.numDecimal(s.asked, s.opts, n.toString()) }];
     if (s.style === 'unit') return this._unitParts(Number(n));
-    const flat = B.numParts(s.locale, s.opts, Number(n));
+    n = Number(n);
+    const sparse = s.useGrouping === undefined && s.notation === 'standard' && SPARSE.test(s.locale);
+    const group = !sparse ? 'auto' : Math.abs(n) * (s.style === 'percent' ? 100 : 1) < 9999.5 ? '0' : '1';
+    const flat = B.numParts(s.asked, group === 'auto' ? s.opts : s.opts.replace('grouping=auto', `grouping=${group}`), n);
     const out = [];
     for (let i = 0; i < flat.length; i += 2) out.push({ type: flat[i], value: flat[i + 1] });
+    if (/^(?:de|it|en|rm)-CH$/.test(s.locale)) for (const p of out) if (p.type === 'group') p.value = "'";
+    if (s.style === 'currency') {
+      if (/^(?:nb|no)\b/.test(s.locale) && out[0].type === 'currency' && out[1].type === 'literal') out.push(out[1], out[0]), out.splice(0, 2);
+      if (langOf(s.locale) === 'hr' && s.currencyDisplay === 'symbol') for (const p of out) if (p.value === 'EUR') p.value = '€';
+    }
     // Windows' ICU predates CLDR 42's British compact symbols (Chrome:
     // 200m, 11k, 1.8bn); server-rendered pages hydrate against Chrome's.
     if (s.notation === 'compact' && s.compactDisplay === 'short' && /^en-GB(?:-|$)/i.test(s.locale)) {
@@ -11156,13 +11367,13 @@ class NumberFormat {
   formatRange(a, b) {
     a = Number(a); b = Number(b);
     if (this[KEY].style === 'unit') return `${this.format(a)} – ${this.format(b)}`;
-    return B.numRange(this[KEY].locale, this[KEY].opts, a, b);
+    return B.numRange(this[KEY].asked, this[KEY].opts, a, b);
   }
   resolvedOptions() {
     const s = this[KEY];
-    const info = pairsObj(B.numResolved(s.locale, s.opts));
+    const info = pairsObj(B.numResolved(s.asked, s.opts));
     const r = {
-      locale: info.locale, numberingSystem: info.numberingSystem, style: s.style,
+      locale: s.asked === s.locale ? info.locale : s.locale, numberingSystem: info.numberingSystem, style: s.style,
       minimumIntegerDigits: +info.minimumIntegerDigits, minimumFractionDigits: +info.minimumFractionDigits,
       maximumFractionDigits: +info.maximumFractionDigits,
       useGrouping: s.useGrouping === undefined ? 'auto' : s.useGrouping === false || s.useGrouping === 'false' ? false : (s.useGrouping === true ? 'always' : String(s.useGrouping)),
@@ -11206,19 +11417,29 @@ class DateTimeFormat {
     if (hc !== undefined && !HCYCLES.includes(hc)) throw rangeErr('hourCycle', hc);
     const hour12 = options.hour12 === undefined ? undefined : !!options.hour12;
     if (hour12 !== undefined) hc = hour12 ? 'h12' : 'h23';
+    if (hc === undefined) hc = /^zh(?:-CN|-Hans|-Hans-CN)?$/.test(locale) ? 'h23' : locale === 'es-MX' ? 'h12' : undefined;
     const tz = options.timeZone === undefined ? undefined : String(options.timeZone);
-    if (tz !== undefined && !B.validateTimeZone(tz)) throw new RangeError(`Invalid time zone specified: ${tz}`);
+    // [the name of it, the name Windows knows it by]
+    const zone = tz === undefined ? undefined : B.timeZone(tz);
+    if (zone === null) throw new RangeError(`Invalid time zone specified: ${tz}`);
     if (ds === undefined && ts === undefined && !Object.keys(comps).length) {
       if (defaults !== 'time') Object.assign(comps, { year: 'numeric', month: 'numeric', day: 'numeric' });
       if (defaults !== 'date') Object.assign(comps, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
     }
+    const shown = locale === 'it' && comps.hour && comps.year && comps.month === 'numeric' ? { ...comps, day: '2-digit', month: '2-digit' } : comps;
     const map = { year: 'y', month: 'mo', day: 'd', weekday: 'wd', era: 'era', hour: 'h', minute: 'mi', second: 's', fractionalSecondDigits: 'fs', timeZoneName: 'tzn' };
-    const pairs = [['ds', ds], ['ts', ts], ['tz', tz], ['hc', hc], ['cal', opt(options, 'calendar', undefined)], ['nu', opt(options, 'numberingSystem', undefined)]];
-    for (const k of Object.keys(comps)) pairs.push([map[k], comps[k]]);
-    this[KEY] = { locale, ds, ts, comps, tz, opts: pairStr(pairs) };
+    const pairs = [['ds', ds], ['ts', ts], ['tz', zone?.[1]], ['hc', hc], ['cal', opt(options, 'calendar', undefined)], ['nu', opt(options, 'numberingSystem', undefined)]];
+    for (const k of Object.keys(shown)) pairs.push([map[k], shown[k]]);
+    // Between the date and the time.
+    const lang = langOf(locale), spelled = ds === 'long' || ds === 'full' || (!ds && comps.month === 'long');
+    let join;
+    if (spelled) join = lang === 'es' && ds === 'full' ? undefined : DATE_TIME.long[lang];
+    else join = DATE_TIME.short[lang] ?? (ds === 'short' || /^(?:numeric|2-digit)$/.test(comps.month) ? DATE_TIME.numeric[lang] : undefined);
+    if (locale === 'pt-PT' || /^zh-(?:TW|HK|Hant)/.test(locale)) join = undefined;
+    this[KEY] = { locale, asked: asked(locale), join, ds, ts, comps, tz: zone?.[0], opts: pairStr(pairs) };
   }
   get format() {
-    const f = d => B.date(this[KEY].locale, this[KEY].opts, this._ms(d));
+    const s = this[KEY], f = s.join === undefined ? d => B.date(s.asked, s.opts, this._ms(d)) : d => this.formatToParts(d).map(p => p.value).join('');
     Object.defineProperty(this, 'format', { value: f, configurable: true });
     return f;
   }
@@ -11228,15 +11449,20 @@ class DateTimeFormat {
     return t;
   }
   formatToParts(d) {
-    const flat = B.dateParts(this[KEY].locale, this[KEY].opts, this._ms(d));
+    const s = this[KEY], flat = B.dateParts(s.asked, s.opts, this._ms(d));
     const out = [];
     for (let i = 0; i < flat.length; i += 2) out.push({ type: flat[i], value: flat[i + 1] });
+    if (s.join !== undefined) {
+      const time = p => p.type === 'hour' || p.type === 'dayPeriod', i = out.findIndex(time);
+      if (i > 1 && out[i - 1].type === 'literal') out[i - 1].value = out[i - 1].value.replace(/[\s,،-]+$/, '') + s.join;
+      else if (i > 0) out.splice(i, 0, { type: 'literal', value: s.join });
+    }
     return out;
   }
   formatRange(a, b) {
     const x = this._ms(a), y = this._ms(b);
     if (x > y) throw new RangeError('Invalid time value');
-    return B.dateRange(this[KEY].locale, this[KEY].opts, x, y);
+    return B.dateRange(this[KEY].asked, this[KEY].opts, x, y);
   }
   formatRangeToParts(a, b) {
     const x = this._ms(a), y = this._ms(b);
@@ -11245,8 +11471,8 @@ class DateTimeFormat {
   }
   resolvedOptions() {
     const s = this[KEY];
-    const info = pairsObj(B.dateResolved(s.locale, s.opts));
-    const r = { locale: info.locale, calendar: info.calendar, numberingSystem: info.numberingSystem, timeZone: info.timeZone };
+    const info = pairsObj(B.dateResolved(s.asked, s.opts));
+    const r = { locale: s.asked === s.locale ? info.locale : s.locale, calendar: info.calendar, numberingSystem: info.numberingSystem, timeZone: s.tz ?? (/^(?:Etc\/)?(?:GMT|UTC)$/.test(info.timeZone) ? 'UTC' : info.timeZone) };
     if (info.hourCycle) { r.hourCycle = info.hourCycle; r.hour12 = info.hourCycle === 'h11' || info.hourCycle === 'h12'; }
     if (s.ds) r.dateStyle = s.ds;
     if (s.ts) r.timeStyle = s.ts;
@@ -11322,6 +11548,9 @@ Object.defineProperty(PluralRules.prototype, Symbol.toStringTag, { value: 'Intl.
 
 // --- RelativeTimeFormat -------------------------------------------------------
 const RT_UNITS = ['second', 'minute', 'hour', 'day', 'week', 'month', 'quarter', 'year'];
+// "2h ago": newer than the Windows data, which has "2 hr. ago".
+const RT_NARROW = /(^|\d) (?:sec|min|hr|wk|mo|yr|qtrs?|days?)\b\.?/;
+const terse = (s, text, unit) => (s.style === 'narrow' && /^en(-US)?$/.test(s.locale) ? text.replace(RT_NARROW, `$1${unit === 'month' ? 'mo' : unit[0]}`) : text);
 const rtUnit = u => {
   u = String(u);
   if (u.endsWith('s')) u = u.slice(0, -1);
@@ -11340,7 +11569,7 @@ class RelativeTimeFormat {
   }
   formatToParts(value, unit) {
     const u = rtUnit(unit);
-    const flat = B.relativeParts(this[KEY].locale, this[KEY].opts, Number(value), u);
+    const flat = B.relativeParts(this[KEY].locale, this[KEY].opts, Number(value), u).map(p => terse(this[KEY], p, u));
     const out = [];
     for (let i = 0; i < flat.length; i += 2) {
       const p = { type: flat[i], value: flat[i + 1] };
@@ -11349,7 +11578,7 @@ class RelativeTimeFormat {
     }
     return out;
   }
-  format(value, unit) { return B.relative(this[KEY].locale, this[KEY].opts, Number(value), rtUnit(unit)); }
+  format(value, unit) { const u = rtUnit(unit); return terse(this[KEY], B.relative(this[KEY].locale, this[KEY].opts, Number(value), u), u); }
   resolvedOptions() { const s = this[KEY]; return { locale: s.locale, style: s.style, numeric: s.numeric, numberingSystem: 'latn' }; }
   static supportedLocalesOf(l) { return supportedLocales(l); }
 }
@@ -12248,11 +12477,31 @@ const sel = { range: null, backward: false };
 let fromUser = false;
 const anchor = () => (sel.range ? (sel.backward ? [sel.range[KEY].ec, sel.range[KEY].eo] : [sel.range[KEY].sc, sel.range[KEY].so]) : [null, 0]);
 const focus = () => (sel.range ? (sel.backward ? [sel.range[KEY].sc, sel.range[KEY].so] : [sel.range[KEY].ec, sel.range[KEY].eo]) : [null, 0]);
+// The selection as `s` has it, that of the document or of one shadow tree: a
+// boundary in a tree further in is at the host, one outside is nowhere.
+// (`null`: the tree the selection is in.)
+const inTree = (node, offset, root) => {
+  if (root === null) return [node, offset];
+  for (let r; (r = rootOf(node)) !== root;) { if (!r.host) return null; offset = indexOf(r.host); node = r.host.parentNode; }
+  return [node, offset];
+};
+const seen = s => {
+  if (!sel.range) return null;
+  const { sc, so, ec, eo } = live(sel.range), root = s[KEY];
+  const a = inTree(sc, so, root), b = inTree(ec, eo, root);
+  if (!a || !b) return null;
+  if (a[0] === sc && b[0] === ec) return sel.range;
+  return newRange(...a, ...b);
+};
+const anchorOf = s => { const r = seen(s); return !r ? [null, 0] : sel.backward ? [r[KEY].ec, r[KEY].eo] : [r[KEY].sc, r[KEY].so]; };
+const focusOf = s => { const r = seen(s); return !r ? [null, 0] : sel.backward ? [r[KEY].sc, r[KEY].so] : [r[KEY].ec, r[KEY].eo]; };
+// In the document or in a shadow tree of it.
+const isShown = node => { let r = rootOf(node); while (r.host) r = rootOf(r.host); return r === document; };
 let changeQueued = false;
 const changed = () => {
   if (!fromUser) {
     const [a, ao] = anchor(), [f, fo] = focus();
-    if (a && f && rootOf(a) === document && rootOf(f) === document) N.setSelection(a[ID], ao, f[ID], fo);
+    if (a && f && isShown(a) && isShown(f)) N.setSelection(a[ID], ao, f[ID], fo);
     else N.setSelection(-1, 0, -1, 0);
   }
   if (changeQueued) return;
@@ -12269,7 +12518,7 @@ function collapseTo(node, offset) {
 // `range.expand(unit)`: to the word, sentence, block or document around it.
 const blockAround = n => {
   let b = n.nodeType === 1 ? n : n.parentNode;
-  while (b && b.nodeType === 1 && b.parentNode && b.parentNode.nodeType === 1 && /^(inline|contents|none)/.test(b.isConnected ? G.getComputedStyle(b).display : '')) b = b.parentNode;
+  while (b && b.nodeType === 1 && b.parentNode && b.parentNode.nodeType === 1 && /^(inline|contents|none)/.test(b.isConnected ? I.styleOf(b).display : '')) b = b.parentNode;
   return b || n;
 };
 defineProps(Range.prototype, { expand(unit = '') {
@@ -12299,32 +12548,33 @@ defineProps(Range.prototype, { expand(unit = '') {
   setEnd(this, ...stop);
 } });
 getters(Selection.prototype, {
-  anchorNode() { return anchor()[0]; },
-  anchorOffset() { return anchor()[1]; },
-  focusNode() { return focus()[0]; },
-  focusOffset() { return focus()[1]; },
-  isCollapsed() { return !sel.range || sel.range.collapsed; },
-  rangeCount() { return sel.range ? 1 : 0; },
-  baseNode() { return anchor()[0]; },
-  baseOffset() { return anchor()[1]; },
-  extentNode() { return focus()[0]; },
-  extentOffset() { return focus()[1]; },
-  type() { return !sel.range ? 'None' : sel.range.collapsed ? 'Caret' : 'Range'; },
+  anchorNode() { return anchorOf(this)[0]; },
+  anchorOffset() { return anchorOf(this)[1]; },
+  focusNode() { return focusOf(this)[0]; },
+  focusOffset() { return focusOf(this)[1]; },
+  isCollapsed() { const r = seen(this); return !r || r.collapsed; },
+  rangeCount() { return seen(this) ? 1 : 0; },
+  baseNode() { return anchorOf(this)[0]; },
+  baseOffset() { return anchorOf(this)[1]; },
+  extentNode() { return focusOf(this)[0]; },
+  extentOffset() { return focusOf(this)[1]; },
+  type() { return !seen(this) ? 'None' : sel.range.collapsed ? 'Caret' : 'Range'; },
   direction() { return !sel.range || sel.range.collapsed ? 'none' : sel.backward ? 'backward' : 'forward'; },
 });
 defineProps(Selection.prototype, {
   getRangeAt(i) {
-    if (Number(i) !== 0 || !sel.range) throw domErr('IndexSizeError', `${i} is not a valid index.`);
-    return sel.range;
+    const range = seen(this);
+    if (Number(i) !== 0 || !range) throw domErr('IndexSizeError', `${i} is not a valid index.`);
+    return range;
   },
   addRange(r) {
     if (!(r instanceof Range)) throw new TypeError("parameter 1 is not of type 'Range'.");
-    if (sel.range || rootOf(r[KEY].sc) !== document) return;
+    if (sel.range || !isShown(r[KEY].sc)) return;
     sel.range = r; sel.backward = false;
     changed();
   },
   removeRange(r) {
-    if (r !== sel.range) throw domErr('NotFoundError', 'The given range isn\'t in document.');
+    if (r !== sel.range || !r) throw domErr('NotFoundError', 'The given range isn\'t in document.');
     sel.range = null;
     changed();
   },
@@ -12366,9 +12616,9 @@ defineProps(Selection.prototype, {
     const first = options[0];
     // (Without the chunk there is no shadow root.)
     I.loadChunk('wc');
-    let roots = first instanceof I.ShadowRoot ? options : first === undefined || first === null ? [] : first.shadowRoots === undefined ? [] : [...first.shadowRoots];
+    let roots = I.isA(first, 11) ? options : first === undefined || first === null ? [] : first.shadowRoots === undefined ? [] : [...first.shadowRoots];
     const bad = () => new TypeError("Failed to execute 'getComposedRanges' on 'Selection': Failed to read the 'shadowRoots' property from 'GetComposedRangesOptions': Failed to convert value to 'ShadowRoot'.");
-    if (!roots.every(r => r instanceof I.ShadowRoot)) throw bad();
+    if (!roots.every(r => I.isA(r, 11))) throw bad();
     if (!sel.range) return [];
     const s = live(sel.range);
     const known = root => roots.some(r => r === root || contains(root, r) || (r.host && contains(root, r.host)));
@@ -12402,7 +12652,8 @@ defineProps(Selection.prototype, {
   toString() {
     if (!sel.range) return '';
     const s = sel.range[KEY];
-    const text = rootOf(s.sc) === document && rootOf(s.ec) === document ? N.selectionText() : undefined;
+    if (!seen(this)) return '';
+    const text = isShown(s.sc) && isShown(s.ec) ? N.selectionText() : undefined;
     return text ?? sel.range.toString();
   },
 });
@@ -12420,9 +12671,9 @@ I.setUserSelection = (a, ao, f, fo) => {
     changed();
   } finally { fromUser = false; }
 };
-I.selection = Object.create(Selection.prototype);
-// A shadow root's `getSelection()` is an object of its own for the selection.
-I.selectionOf = () => Object.create(Selection.prototype);
+// (A shadow root's `getSelection()` is an object of its own.)
+I.selectionOf = root => { const s = Object.create(Selection.prototype); s[KEY] = root; return s; };
+I.selection = I.selectionOf(document);
 ({ AbstractRange, StaticRange, Range, Selection });
 }
 //# chunk svg
@@ -13021,6 +13272,8 @@ const windowBox = el => {
   if (nameOf(outer) !== 'svg' || !N.rects(outer[ID]).length) return null;
   return mapBox(ctmOf(el, true), objectBox(el) || [0, 0, 0, 0]);
 };
+// For observers: its box in the window and the size of its bounding box.
+I.svgShapeBox = el => { const b = windowBox(el); return b ? [...b, ...(objectBox(el) || [0, 0, 0, 0]).slice(2)] : []; };
 // (HTML inside `<foreignObject>` and outermost `<svg>`s are CSS boxes.)
 const clientBoxes = el => { const b = windowBox(el); return b ? [new G.DOMRect(...b)] : []; };
 
@@ -13980,6 +14233,20 @@ Object.defineProperty(IDBFactory.prototype, Symbol.toStringTag, { value: 'IDBFac
 // Documents with an opaque origin (`data:` pages, sandboxed frames) have no
 // databases.
 const allowed = method => { if (!N.idbAllowed()) throw domErr('SecurityError', `Failed to execute '${method}' on 'IDBFactory': access to the Indexed Database API is denied in this context.`); };
+// The requests to open or delete a database run one after another: the next
+// starts when the one before it is answered (its upgrade included).
+const queues = new Map(); // name → what waits
+function inTurn(req, run) {
+  const { name } = req[KEY], waiting = queues.get(name);
+  if (waiting) { waiting.push(run); return; }
+  queues.set(name, []);
+  schedule(run);
+}
+function answer(req, type, bubbles) {
+  fire(req, type, bubbles, bubbles);
+  const { name } = req[KEY], next = queues.get(name).shift();
+  if (next) schedule(next); else queues.delete(name);
+}
 function runOpen(req) {
   const k = req[KEY];
   const name = k.name;
@@ -14013,7 +14280,7 @@ function startUpgrade(req, data, want) {
     db[KEY].tx = null;
     req[KEY].readyState = 'done';
     req[KEY].result = db;
-    fire(req, 'success', false, false);
+    answer(req, 'success', false);
   };
   tx[KEY].onAbort = why => {
     db[KEY].tx = null;
@@ -14022,7 +14289,7 @@ function startUpgrade(req, data, want) {
     data.conns.delete(db);
     req[KEY].readyState = 'done';
     req[KEY].error = why;
-    fire(req, 'error', true, true);
+    answer(req, 'error', true);
   };
   schedule(() => {
     try { fire(req, 'upgradeneeded', false, false, { oldVersion: data.version, newVersion: want }); } catch (_) {}
@@ -14032,12 +14299,12 @@ function startUpgrade(req, data, want) {
 function openSuccess(req, db) {
   req[KEY].readyState = 'done';
   req[KEY].result = db;
-  fire(req, 'success', false, false);
+  answer(req, 'success', false);
 }
 function openFail(req, name, msg) {
   req[KEY].readyState = 'done';
   req[KEY].error = err(name, msg);
-  fire(req, 'error', true, true);
+  answer(req, 'error', true);
 }
 const factoryObj = Object.create(IDBFactory.prototype);
 defineProps(IDBFactory.prototype, {
@@ -14051,7 +14318,7 @@ defineProps(IDBFactory.prototype, {
     }
     allowed('open');
     req[KEY] = { source: null, transaction: null, readyState: 'pending', result: undefined, error: null, kind: 'open', name, version: v };
-    schedule(() => runOpen(req));
+    inTurn(req, () => runOpen(req));
     return req;
   },
   deleteDatabase(name) {
@@ -14071,7 +14338,7 @@ defineProps(IDBFactory.prototype, {
       }
       gone();
     };
-    schedule(run);
+    inTurn(req, run);
     return req;
   },
   async databases() {
@@ -15226,8 +15493,12 @@ const setState = (ctx, state) => {
     for (const nodes of [scriptNodes, workletNodes]) for (const key of [...nodes.keys()]) if (key.startsWith(k.engine + ':')) nodes.delete(key);
   }
   watchEnds(ctx);
-  const event = () => dispatch(ctx, new Event('statechange'));
-  if (k.offline) setTimeout(event, 0); else event();
+  if (state !== 'suspended' && k.resumes) {
+    for (const [done, no] of k.resumes) if (state === 'running') done(); else no(domErr('InvalidStateError', 'AudioContext is going away'));
+    k.resumes = null;
+  }
+  // (Promises come first.)
+  setTimeout(() => dispatch(ctx, new Event('statechange')), 0);
 };
 const checkClosed = (ctx, what) => {
   if (stateOf(ctx) === 'closed') throw domErr('InvalidStateError', `Cannot ${what} a closed AudioContext.`);
@@ -15275,6 +15546,8 @@ class AudioContext extends BaseAudioContext {
     if (typeof sink !== 'string') setSink(this, sink);
     else if (sink !== '') findSink(sink).then(() => setSink(this, sink), () => dispatch(this, new Event('error')));
     if (stateOf(this) === 'suspended') watchActivation(this);
+    // (It starts, although it says already that it runs.)
+    else setTimeout(() => { if (stateOf(this) === 'running') dispatch(this, new Event('statechange')); }, 0);
   }
   get baseLatency() { return LIVE ? A.baseLatency() : 0.01; }
   get outputLatency() { const k = this[KEY]; return k.engine ? A.outputLatency(k.engine) : 0; }
@@ -15283,7 +15556,8 @@ class AudioContext extends BaseAudioContext {
   resume() {
     try { checkClosed(this, 'resume'); } catch (e) { return Promise.reject(e); }
     const k = this[KEY];
-    if (LIVE && k.engine && !A.activated()) { watchActivation(this); return Promise.resolve(); }
+    // Until the user does something with the page the promise waits.
+    if (LIVE && k.engine && !A.activated()) { watchActivation(this); return new Promise((done, no) => { (k.resumes ||= []).push([done, no]); }); }
     setState(this, 'running');
     return Promise.resolve();
   }
@@ -15798,7 +16072,8 @@ const { EV } = I;
 // fires a cancelable `beforeinput` (with target ranges) at the host, applies
 // the change through the DOM (so MutationObservers see it) and fires
 // `input`; the selection follows (the page paints the caret from it).
-const sel = () => G.getSelection();
+const own = I.selectionOf(null);
+const sel = () => own;
 const range = () => { const s = sel(); return s.rangeCount ? s.getRangeAt(0).cloneRange() : null; };
 function hostOf(node) {
   let h = null;
@@ -15814,7 +16089,7 @@ function hostOf(node) {
 // Detached nodes (extracted fragments) have no style: their tag decides.
 const BLOCK_TAGS = /^(ADDRESS|ARTICLE|ASIDE|BLOCKQUOTE|DD|DETAILS|DIV|DL|DT|FIELDSET|FIGCAPTION|FIGURE|FOOTER|FORM|H[1-6]|HEADER|HR|LI|MAIN|NAV|OL|P|PRE|SECTION|TABLE|TD|TH|TR|UL)$/;
 const isBlock = n => n.nodeType === 1 && (n.isConnected
-  ? !/^(inline|inline-block|inline-flex|inline-grid|contents|none)$/.test(G.getComputedStyle(n).display)
+  ? !/^(inline|inline-block|inline-flex|inline-grid|contents|none)$/.test(I.styleOf(n).display)
   : BLOCK_TAGS.test(n.nodeName));
 const blockOf = (n, host) => { for (let e = n; e && e !== host; e = e.parentNode) if (isBlock(e)) return e; return host; };
 function caret(node, offset) { sel().collapse(node, offset); }
@@ -16409,10 +16684,10 @@ I.execCommand = (cmd, value) => {
 I.queryCommandSupported = cmd => { const name = String(cmd).toLowerCase(); return Object.hasOwn(EXEC, name) || Object.hasOwn(RICH, name); };
 // What `queryCommandEnabled` & co. say of `cmd`: states are those of all the
 // text selected in an editing host, `mixed` when only some of it has one.
-const lineOf = (n, line) => { for (let e = n; e && e.nodeType === 1; e = e.parentNode) if (G.getComputedStyle(e).textDecorationLine.includes(line)) return true; return false; };
+const lineOf = (n, line) => { for (let e = n; e && e.nodeType === 1; e = e.parentNode) if (I.styleOf(e).textDecorationLine.includes(line)) return true; return false; };
 const STYLED = {
-  bold: e => +G.getComputedStyle(e).fontWeight >= 600,
-  italic: e => G.getComputedStyle(e).fontStyle !== 'normal',
+  bold: e => +I.styleOf(e).fontWeight >= 600,
+  italic: e => I.styleOf(e).fontStyle !== 'normal',
   underline: e => lineOf(e, 'underline'),
   strikethrough: e => lineOf(e, 'line-through'),
 };

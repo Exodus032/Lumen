@@ -111,6 +111,9 @@ impl Engine {
         }
         let applied = self.with_script(edit).unwrap_or(false);
         if applied {
+            self.note_entry();
+        }
+        if applied {
             state.borrow_mut().repaint_all();
         }
         applied

@@ -89,6 +89,14 @@ impl App {
         }
     }
 
+    /// Above all other windows.
+    pub(super) fn keep_on_top(&self) {
+        if let Some(g) = &self.gfx {
+            g.window
+                .set_window_level(winit::window::WindowLevel::AlwaysOnTop);
+        }
+    }
+
     /// The page moves or sizes its window; whether `event` is that.
     pub(super) fn page_places(&mut self, tab: TabId, epoch: u64, event: &EngineEvent) -> bool {
         let EngineEvent::PlaceWindow(asked) = event else {
