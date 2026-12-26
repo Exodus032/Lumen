@@ -816,8 +816,9 @@ mod backend {
          -> Result<Vec<String>> {
             CACHE.with(|c| c.borrow_mut().segment(&ctx, &locale, &granularity, &input))
         });
-        def!("validateTimeZone", |tz: String| -> bool {
-            icu::valid_time_zone(&tz)
+        // Its name as it is written properly, empty: there is none.
+        def!("timeZone", |tz: String| -> String {
+            icu::time_zone(&tz).unwrap_or_default()
         });
         def!("canonicalize", |ctx: Ctx<'js>,
                               tags: Vec<String>|
@@ -2997,7 +2998,50 @@ mod backend {
         }
 
         // --- locales ---------------------------------------------------------
-        pub(crate) fn valid_time_zone(tz: &str) -> bool {
+        /// The zone that is called `tz`, in upper or lower case, under its
+        /// canonical name; or an offset like `+01:00`.
+        pub(crate) fn time_zone(tz: &str) -> Option<String> {
+            thread_local! {
+                static KNOWN: std::cell::RefCell<std::collections::HashMap<String, Option<String>>> = std::cell::RefCell::default();
+            }
+            if tz.starts_with(['+', '-']) {
+                return offset_zone(tz);
+            }
+            if let Some(known) = KNOWN.with(|known| known.borrow().get(tz).cloned()) {
+                return known;
+            }
+            let zones = supported_values("timeZone", "en").unwrap_or_default();
+            let named = zones.iter().find(|name| name.eq_ignore_ascii_case(tz));
+            let found = named.and_then(|name| canonical_zone(name));
+            KNOWN.with(|known| {
+                let mut known = known.borrow_mut();
+                // (Pages use one or two.)
+                if known.len() >= 64 {
+                    known.clear();
+                }
+                known.insert(tz.to_owned(), found.clone());
+            });
+            found
+        }
+
+        /// `±hh`, `±hhmm` or `±hh:mm`.
+        fn offset_zone(tz: &str) -> Option<String> {
+            let digits = tz[1..].replacen(':', "", 1);
+            let form = match (tz.len(), digits.len()) {
+                (3, 2) | (5, 4) => true,
+                (6, 4) => tz.as_bytes()[3] == b':',
+                _ => false,
+            };
+            if !form || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let hours: u8 = digits[..2].parse().ok()?;
+            let minutes: u8 = digits.get(2..4).unwrap_or("00").parse().ok()?;
+            let sign = &tz[..1];
+            (hours < 24 && minutes < 60).then(|| format!("{sign}{hours:02}:{minutes:02}"))
+        }
+
+        fn canonical_zone(tz: &str) -> Option<String> {
             let zone = utf16(tz);
             let mut out = vec![0u16; 128];
             let mut e = U_ZERO_ERROR;
@@ -3011,7 +3055,14 @@ mod backend {
                     &mut e,
                 )
             };
-            n > 0 && e <= 0
+            if n <= 0 || e > 0 {
+                return None;
+            }
+            let name = String::from_utf16_lossy(&out[..n as usize]);
+            Some(match name.as_str() {
+                "Etc/UTC" | "Etc/GMT" | "Etc/UCT" | "GMT" => "UTC".to_owned(),
+                _ => name,
+            })
         }
 
         pub(crate) fn default_time_zone() -> String {

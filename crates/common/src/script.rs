@@ -389,6 +389,8 @@ pub enum MediaControl {
     ToggleFullscreen,
     /// Show the next caption track; none after the last.
     NextCaptions,
+    /// Into a window of its own, or back.
+    TogglePicture,
 }
 
 /// A `postMessage` to another window: its data as the script engine wrote
@@ -835,6 +837,13 @@ pub trait ScriptHost {
     /// end. The answer is [`ScriptContext::pointer_lock`].
     fn lock_pointer(&mut self, _node: Option<NodeId>, _unadjusted: bool) {}
 
+    /// `requestPictureInPicture()` of the video `node`, or its end. The
+    /// answer is [`ScriptContext::picture_in_picture`]; `false`: there is no
+    /// picture to show.
+    fn picture_in_picture(&mut self, _node: Option<NodeId>) -> bool {
+        false
+    }
+
     /// First paints of elements with `elementtiming` are wanted from now on
     /// (those until the first input always).
     fn observe_element_paints(&mut self) {}
@@ -1078,6 +1087,13 @@ pub trait ScriptHost {
     /// source and later dispatches `load`/`error` to `element` like for a
     /// connected image. Default: images are not loaded (test hosts).
     fn detached_image_changed(&mut self, element: NodeId) {
+        let _ = element;
+    }
+
+    /// The disconnected `<video>` or `<audio>` `element` got `<source>`
+    /// children, which the change log does not report either: the host calls
+    /// [`ScriptContext::media_inserted`] as for a connected one.
+    fn detached_sources(&mut self, element: NodeId) {
         let _ = element;
     }
 
@@ -1855,6 +1871,9 @@ pub trait ScriptContext {
 
     /// The pointer is locked now, or no more or not.
     fn pointer_lock(&mut self, _locked: bool) {}
+
+    /// News of the window with the video.
+    fn picture_in_picture(&mut self, _news: crate::msg::PictureInPictureNews) {}
 
     /// Entries for performance observers (the host is not borrowed).
     fn vitals(&mut self, entries: Vec<Vital>) {

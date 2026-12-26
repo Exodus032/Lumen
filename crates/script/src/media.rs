@@ -147,6 +147,26 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             Ok(())
         })
     });
+    def!("pictureAllowed", |sh| -> bool {
+        let policy = sh.with_doc(|d| {
+            let policy = d.security.as_ref().map(|s| &s.policy);
+            policy.and_then(|p| p.allows_feature("picture-in-picture"))
+        });
+        policy.unwrap_or(true)
+    });
+    // A window for the video (its answer: `I.pictureNews`), or the end of it.
+    def!("picture", |sh,
+                     ctx: Ctx<'js>,
+                     raw: Option<u32>|
+     -> Result<bool> {
+        let id = raw
+            .map(|raw| sh.with_doc(|d| crate::natives::node(&ctx, d, raw)))
+            .transpose()?;
+        if id.is_some() {
+            sh.consume_activation();
+        }
+        Ok(sh.host.borrow_mut().picture_in_picture(id))
+    });
     def!("activated", |sh| -> bool {
         sh.may_play_sound() || crate::mstream::capturing(&sh)
     });

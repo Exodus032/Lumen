@@ -2446,7 +2446,7 @@ fn video_controls_draw_the_bottom_bar() {
             surface,
             None,
             ObjectFit::Contain,
-            ControlsBar::Video,
+            ControlsBar::VIDEO,
         )],
         100,
         100,
@@ -2482,7 +2482,7 @@ fn video_controls_ring_the_focused_part() {
             still.shared(),
             None,
             ObjectFit::Contain,
-            ControlsBar::Video,
+            ControlsBar::VIDEO,
         );
         render(vec![item], 300, 36)
     };

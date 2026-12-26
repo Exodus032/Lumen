@@ -127,6 +127,9 @@ pub enum Command {
     /// value is `<value>` of the open autofill list (announced as
     /// `lumen-suggestions: a|b (label)|…`).
     Suggest(Suggestion),
+    /// `pip point X Y|press|resize W H|capture <path>`:
+    /// the window with a video (announced as `lumen-pip: open WxH|closed`).
+    Pip(String),
     /// `suggest-delete <N>`: Shift+Delete on row `N` (an autocomplete
     /// entry) of the open autofill list.
     SuggestDelete(usize),
@@ -199,6 +202,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "text" => Ok(Command::Text(raw.to_owned())),
         "ime-preedit" => preedit(raw),
         "ime-commit" => Ok(Command::ImeCommit(raw.to_owned())),
+        "pip" => Ok(Command::Pip(rest.trim().to_owned())),
         "ime-cancel" => Ok(Command::ImeCancel),
         "eval" => Ok(Command::Eval(rest.to_owned())),
         "wait-load" => Ok(Command::WaitLoad),

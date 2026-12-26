@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use lumen_common::dom::NodeId;
-use lumen_common::msg::{ConsoleLevel, Key, KeyEvent, MouseButton, NamedKey};
+use lumen_common::msg::{ConsoleLevel, Key, KeyEvent, MouseButton, NamedKey, PictureInPictureNews};
 use lumen_common::net::POLICY_REFUSAL;
 use lumen_common::patience;
 use lumen_common::script::{
@@ -1983,6 +1983,18 @@ impl ScriptContext for JsContext {
         });
     }
 
+    fn picture_in_picture(&mut self, news: PictureInPictureNews) {
+        let news: Vec<u32> = match news {
+            PictureInPictureNews::Shown { width, height } => vec![0, width, height],
+            PictureInPictureNews::Refused => vec![1],
+            PictureInPictureNews::Closed { pause } => vec![2, pause.into()],
+            PictureInPictureNews::TogglePlay => vec![3],
+        };
+        self.run(|ctx, i| {
+            self.call::<_, ()>(ctx, i, "late", ("media", "pictureNews", news));
+        });
+    }
+
     fn layout_changed(&mut self) {
         if self.shared.observers_active.get() {
             self.shared.raf_wanted.set(true);
@@ -2323,6 +2335,7 @@ impl ScriptContext for JsContext {
             MediaControl::VolumeBy(change) => (5u8, change),
             MediaControl::ToggleFullscreen => (6u8, 0.0),
             MediaControl::NextCaptions => (7u8, 0.0),
+            MediaControl::TogglePicture => (8u8, 0.0),
         };
         let raw = element.index() as u32;
         self.run(|ctx, i| {

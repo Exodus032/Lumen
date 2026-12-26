@@ -594,6 +594,8 @@ impl Tab {
 
 /// Owns all tabs. Indices refer to tab-strip order.
 pub struct TabManager {
+    /// See `set_pictured`.
+    pictured: Option<TabId>,
     spawner: Arc<dyn TabSpawner>,
     deliver: Deliver,
     tabs: Vec<Tab>,
@@ -666,6 +668,7 @@ impl TabManager {
         scale: f32,
     ) -> TabManager {
         TabManager {
+            pictured: None,
             spawner,
             deliver,
             tabs: Vec::new(),
@@ -2213,6 +2216,11 @@ impl TabManager {
             .any(|t| t.id == tab && t.epoch == epoch && t.is_live())
     }
 
+    /// The tab with the video that has a window of its own, which goes on.
+    pub fn set_pictured(&mut self, tab: Option<TabId>) {
+        self.pictured = tab;
+    }
+
     pub fn send_to(&mut self, tab: TabId, command: EngineCommand) {
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
             t.send(command);
@@ -2299,7 +2307,10 @@ impl TabManager {
                 } else {
                     t.hidden_since
                 },
-                audible: t.audible || capture_use::of(t.id).any() || rtc::in_use(t.id),
+                audible: t.audible
+                    || self.pictured == Some(t.id)
+                    || capture_use::of(t.id).any()
+                    || rtc::in_use(t.id),
                 family: t.family,
             })
             .collect()
@@ -2890,7 +2901,7 @@ impl TabManager {
                 changed
             }
             // (The window answers.)
-            EngineEvent::PointerLock(_) => false,
+            EngineEvent::PointerLock(_) | EngineEvent::PictureInPicture(_) => false,
             // Phase 4 (PLAN.md §10.4): kept for `about:settings` "About".
             EngineEvent::Memory(memory) => {
                 self.tabs[idx].memory = Some(memory);

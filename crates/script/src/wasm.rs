@@ -348,6 +348,8 @@ pub(crate) fn install_with_deadline<'js>(
                 };
                 let engine = state.borrow().engine.clone();
                 Module::validate(&engine, &bytes).is_ok()
+                    || crate::wasm_atomics::lowered(&bytes)
+                        .is_some_and(|plain| Module::validate(&engine, &plain).is_ok())
             })?,
         )?;
     }
@@ -363,6 +365,10 @@ pub(crate) fn install_with_deadline<'js>(
                     })?;
                     let engine = state.borrow().engine.clone();
                     let module = Module::new(&engine, &bytes)
+                        .or_else(|e| match crate::wasm_atomics::lowered(&bytes) {
+                            Some(plain) => Module::new(&engine, &plain),
+                            None => Err(e),
+                        })
                         .map_err(|e| named_error(&ctx, "CompileError", &e.to_string()))?;
                     let mut st = state.borrow_mut();
                     st.modules.push(module);

@@ -645,3 +645,53 @@ fn many_exports_instantiate_in_linear_time() {
     let got = result.recv_timeout(limit).expect("failed or hangs");
     assert_eq!(got, "60000,59999");
 }
+
+/// Atomic instructions on a memory of its own (ffmpeg.wasm's single-thread
+/// build has them): every width, with offsets, and calls around them.
+#[test]
+fn atomic_instructions_work_without_threads() {
+    let mut body = String::new();
+    // (Every byte is 0x81 at first.)
+    for (ty, widths) in [("i32", &["", "8", "16"][..]), ("i64", &["", "8", "16", "32"])] {
+        for width in widths {
+            let unsigned = if width.is_empty() { "" } else { "_u" };
+            for op in ["add", "sub", "and", "or", "xor", "xchg", "cmpxchg"] {
+                let old = if op == "cmpxchg" {
+                    format!("({ty}.atomic.load{width}{unsigned} offset=8 (i32.const 0))")
+                } else {
+                    String::new()
+                };
+                body += &format!(
+                    "(call $see_{ty} ({ty}.atomic.rmw{width}.{op}{unsigned} offset=8 (i32.const 0) {old} ({ty}.const 0x72)))
+                     (call $see_i64 (i64.atomic.load offset=8 (i32.const 0)))\n"
+                );
+            }
+        }
+    }
+    let bytes = wasm_js(&format!(
+        r#"(module
+             (import "env" "i32" (func $see_i32 (param i32)))
+             (import "env" "i64" (func $see_i64 (param i64)))
+             (memory 1)
+             (data (i32.const 8) "\\81\\81\\81\\81\\81\\81\\81\\81")
+             (func (export "all") {body})
+             (func (export "store") (result i32)
+               (i32.atomic.store16 offset=2 (i32.const 0) (i32.const 0x1ffff))
+               atomic.fence
+               (i32.add (i32.load (i32.const 0)) (memory.atomic.notify (i32.const 0) (i32.const 1))))
+             (func (export "wait") (result i32)
+               (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const -1)))
+             (func (export "after") (result i32) i32.const 7))"#
+    ));
+    let mut f = fixture();
+    f.run(&format!(
+        "const b = {bytes}, seen = []; let hash = 7n;
+         const see = v => {{ seen.push(v); hash = BigInt.asUintN(64, hash * 1000003n ^ BigInt.asUintN(64, BigInt(v))); }};
+         const {{ all, store, wait, after }} = new WebAssembly.Instance(new WebAssembly.Module(b), {{ env: {{ i32: see, i64: see }} }}).exports;
+         all(); let trap; try {{ wait(); }} catch (e) {{ trap = e instanceof WebAssembly.RuntimeError; }}
+         console.log([WebAssembly.validate(b), seen.length, hash, store(), trap, after()].join());"
+    ));
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+    // (Chromium's answer to the same bytes.)
+    assert_eq!(f.host.borrow().logs(), ["true,98,12854207412065133025,-65536,true,7"]);
+}

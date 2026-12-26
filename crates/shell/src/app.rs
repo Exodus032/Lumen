@@ -2294,6 +2294,8 @@ impl App {
             Command::Permission(answer) => self.automation_permission(answer),
             Command::Share(what) => self.automation_share(&what),
             Command::Suggest(pick) => self.automation_suggest(pick),
+            // (`Browser` has it.)
+            Command::Pip(_) => {}
             Command::SuggestDelete(row) => self.automation_suggest_delete(row),
             Command::Address(answer) => self.automation_address(answer),
             Command::AddressField(token, text) => self.automation_address_field(&token, &text),
@@ -4876,7 +4878,7 @@ enum Redraw {
 
 /// Write the softbuffer framebuffer (`0x00RRGGBB`) as an RGB PNG (test
 /// automation `capture`; the harness otherwise uses PrintWindow).
-fn write_png(pixels: &[u32], w: u32, h: u32, path: &str) {
+pub(crate) fn write_png(pixels: &[u32], w: u32, h: u32, path: &str) {
     let file = match std::fs::File::create(path) {
         Ok(f) => f,
         Err(e) => {
@@ -4967,7 +4969,7 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         // The tab-strip speaker: chrome changes only when the state flips,
         // which `TabManager` reports via `handled`.
         EngineEvent::AudioPlaying(_) => Redraw::Full,
-        EngineEvent::PointerLock(_) => Redraw::None,
+        EngineEvent::PointerLock(_) | EngineEvent::PictureInPicture(_) => Redraw::None,
         EngineEvent::LoadStarted { .. }
         | EngineEvent::NavigationCommitted { .. }
         | EngineEvent::TitleChanged(_)

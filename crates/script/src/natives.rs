@@ -356,6 +356,21 @@ fn detached_image_source(doc: &Document, id: NodeId, name: &str) -> bool {
     }) && !doc.is_connected(id)
 }
 
+/// Tell the host if `added` brought sources to the disconnected media element
+/// `parent`.
+fn report_sources(sh: &Shared, parent: NodeId, added: &[NodeId]) {
+    let sources = sh.with_doc(|doc| {
+        let media = |e: &ElementData| e.is("video") || e.is("audio");
+        let source = |id: &NodeId| doc.element(*id).is_some_and(|e| e.is("source"));
+        doc.element(parent).is_some_and(media)
+            && !doc.is_connected(parent)
+            && added.iter().any(source)
+    });
+    if sources {
+        sh.host.borrow_mut().detached_sources(parent);
+    }
+}
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && !name
@@ -2352,6 +2367,8 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             Ok::<_, rquickjs::Error>((added, steps))
         })?;
         sync_policies(&ctx, &sh);
+        let media = sh.with_doc(|d| node(&ctx, d, parent))?;
+        report_sources(&sh, media, &added);
         // Post-connection steps in tree order: inline scripts of the
         // inserted subtrees run, `about:blank` iframes get their browsing
         // context and fire `load` (`frame_loaded`), as in browsers.
@@ -2659,10 +2676,11 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         };
         clear_children(&sh, id);
         sh.with_doc_mut(|d| {
-            for c in nodes {
+            for &c in &nodes {
                 d.append_child(id, c);
             }
         });
+        report_sources(&sh, id, &nodes);
         Ok(())
     });
     def!("insertHTML", |sh,

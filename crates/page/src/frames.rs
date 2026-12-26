@@ -1161,6 +1161,20 @@ impl Engine {
                 }
                 self.emit(EngineEvent::PointerLock(wanted));
             }
+            EngineEvent::PictureInPicture(wanted) => {
+                if wanted.is_some() {
+                    // (The video that had the window till now.)
+                    let own = self.state().is_some_and(|s| s.borrow().picture.is_some());
+                    let other = self.pointer.picture_frame.is_some_and(|f| f != element);
+                    if own || other {
+                        self.picture_in_picture(lumen_common::msg::PictureInPictureNews::Closed {
+                            pause: false,
+                        });
+                    }
+                    self.pointer.picture_frame = Some(element);
+                }
+                self.emit(EngineEvent::PictureInPicture(wanted));
+            }
             EngineEvent::DragOperation(operation) => self.frame_drag_operation(element, operation),
             EngineEvent::KeyUnhandled(key) => {
                 if self.focus_frame == Some(element) {

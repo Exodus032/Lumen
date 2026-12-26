@@ -60,8 +60,10 @@ pub fn decodes(config: &CodecConfig) -> bool {
     else {
         return false;
     };
-    // (All of them run on the processor.)
-    let decodes = match name(codec) {
+    // (The preference for hardware is only a hint, as in Chromium: pages that
+    // state it do not ask again without. No card decodes VP8 there.)
+    let preferred = *hardware == Hardware::Prefer;
+    match name(codec) {
         Some(CodecName::Avc1 { .. }) => match description {
             Some(record) => crate::mp4::moov::parse_avcc(record).is_ok(),
             None => true,
@@ -70,11 +72,11 @@ pub fn decodes(config: &CodecConfig) -> bool {
             let read = |record: &Vec<u8>| crate::mp4::hevc::parse_hvcc(record, 0, 0).is_ok();
             hevc_available(depth) && description.as_ref().is_none_or(read)
         }
-        Some(CodecName::Vp8 | CodecName::Vp9) => vp9_available(),
+        Some(CodecName::Vp8) => !preferred && vp9_available(),
+        Some(CodecName::Vp9) => vp9_available(),
         Some(CodecName::Av1 { .. }) => true,
         _ => false,
-    };
-    decodes && *hardware != Hardware::Prefer
+    }
 }
 
 pub struct Decoder {
@@ -111,6 +113,7 @@ impl Decoder {
             codec,
             description,
             size,
+            hardware,
             ..
         } = config
         else {
@@ -118,6 +121,7 @@ impl Decoder {
         };
         let Some(codec) = name(&codec).filter(|_| works) else {
             return Err(match name(&codec) {
+                Some(CodecName::Vp8) if hardware == Hardware::Prefer => unsupported(),
                 Some(CodecName::Avc1 { .. }) if description.is_some() => {
                     failure("NotSupportedError", "Failed to parse avcC.")
                 }
@@ -404,13 +408,14 @@ pub fn encodes(config: &CodecConfig) -> bool {
         return false;
     };
     let rate = framerate.is_none_or(|rate| rate > 0.0 && rate <= 1000.0);
-    let common = rate && !quantizer && !alpha && *hardware != Hardware::Prefer;
+    let common = rate && !quantizer && !alpha;
     match encoder_profile(codec) {
         Some(None) => {
             let side = 1..=16_383;
             // (The encoder looks at whole pictures: a limit for its memory.)
             let area = u64::from(*width) * u64::from(*height) <= 1 << 26;
             common
+                && *hardware != Hardware::Prefer
                 && area
                 && side.contains(width)
                 && side.contains(height)

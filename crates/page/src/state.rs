@@ -21,8 +21,8 @@ use lumen_common::layout::{
 use lumen_common::media::{VideoMap, VideoSurfaceRef};
 use lumen_common::msg::FramePoint;
 use lumen_common::msg::{
-    ConsoleLevel, ConsoleMessage, DialogReply, DialogRequest, Disposition, EngineEvent, PopupShape,
-    SessionEntry, WindowPlace,
+    ConsoleLevel, ConsoleMessage, DialogReply, DialogRequest, Disposition, EngineEvent,
+    PictureInPicture, PopupShape, SessionEntry, WindowPlace,
 };
 use lumen_common::net::{Client, Initiator};
 use lumen_common::script::{
@@ -187,6 +187,30 @@ const MOTION_LIMIT: usize = 4096;
 /// More repainted nodes than this between two frames: build the display
 /// list afresh.
 const MAX_REPAINTS: usize = 128;
+
+/// A video that has a window of its own, until this goes (with its document
+/// at the latest).
+pub struct Pictured {
+    surface: VideoSurfaceRef,
+    out: Outbox,
+    /// The window goes on with another video.
+    passed_on: bool,
+}
+
+impl Pictured {
+    pub fn shown(&self) {
+        self.surface.set_away(true);
+    }
+}
+
+impl Drop for Pictured {
+    fn drop(&mut self) {
+        self.surface.set_away(false);
+        if !self.passed_on {
+            self.out.emit(EngineEvent::PictureInPicture(None));
+        }
+    }
+}
 
 /// One document and everything derived from it. Lives in an
 /// `Rc<RefCell<…>>` shared with the script context (PLAN.md §8.2 "Roles").
@@ -388,6 +412,8 @@ pub(crate) struct DocState {
     /// it was asked for.
     pub pointer_lock: Option<NodeId>,
     pub pointer_lock_asked: Option<NodeId>,
+    /// The video in a window of its own.
+    pub picture: Option<Pictured>,
     /// The current session-history entry (`history.state` & co.).
     pub entry: SessionEntry,
     /// Where this document's entries stood when they were last looked at
@@ -728,6 +754,7 @@ impl DocState {
             smil_seen: 0,
             pointer_lock: None,
             pointer_lock_asked: None,
+            picture: None,
             entry: SessionEntry::default(),
             point: None,
             srcdoc: None,
@@ -3854,6 +3881,10 @@ impl ScriptHost for DocState {
         }
     }
 
+    fn detached_sources(&mut self, element: NodeId) {
+        self.tasks.push_back(Task::MediaInserted(element));
+    }
+
     fn source_repeated(&mut self, element: NodeId) {
         if self.doc.element(element).is_some_and(|e| e.is_frame()) {
             self.sent_frames.push(element);
@@ -4447,6 +4478,29 @@ impl ScriptHost for DocState {
         self.pointer_lock_asked = node;
         self.out
             .emit(EngineEvent::PointerLock(node.map(|_| unadjusted)));
+    }
+
+    fn picture_in_picture(&mut self, node: Option<NodeId>) -> bool {
+        let Some(node) = node else {
+            // (The end is told as it goes.)
+            self.picture = None;
+            return true;
+        };
+        let found = self.videos.get(&node).cloned();
+        let Some((surface, size)) = found.and_then(|s| Some((s.clone(), s.video_size()?))) else {
+            return false;
+        };
+        if let Some(before) = &mut self.picture {
+            before.passed_on = true;
+        }
+        self.picture = Some(Pictured {
+            surface: surface.clone(),
+            out: self.out.clone(),
+            passed_on: false,
+        });
+        let wanted = PictureInPicture { surface, size };
+        self.out.emit(EngineEvent::PictureInPicture(Some(wanted)));
+        true
     }
 
     fn observe_element_paints(&mut self) {

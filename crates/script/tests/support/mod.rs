@@ -96,6 +96,9 @@ pub struct TestHost {
     /// `image_pixels` answers.
     pub images: HashMap<NodeId, CanvasImage>,
     /// `media_surface_changed` calls, in order.
+    /// `picture_in_picture` calls.
+    pub pictures: Vec<Option<NodeId>>,
+    pub detached_sources: Vec<NodeId>,
     pub media_changes: Vec<(NodeId, Option<VideoSurfaceRef>)>,
     /// `media_cues_changed` calls, in order.
     pub cues: Vec<(NodeId, lumen_common::webvtt::Shown)>,
@@ -230,6 +233,8 @@ impl TestHost {
             canvas_calls: Vec::new(),
             images: HashMap::new(),
             media_changes: Vec::new(),
+            pictures: Vec::new(),
+            detached_sources: Vec::new(),
             cues: Vec::new(),
             frames: Vec::new(),
             context: 0,
@@ -283,6 +288,15 @@ impl TestHost {
 }
 
 impl ScriptHost for TestHost {
+    fn picture_in_picture(&mut self, video: Option<NodeId>) -> bool {
+        self.pictures.push(video);
+        true
+    }
+
+    fn detached_sources(&mut self, element: NodeId) {
+        self.detached_sources.push(element);
+    }
+
     fn tab(&self) -> Option<TabId> {
         self.tab
     }

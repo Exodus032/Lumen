@@ -141,3 +141,27 @@ fn locale_compare_orders_like_chrome() {
         "0,0,1,1"
     );
 }
+
+/// Time zones in any case, by their old names and as offsets (zdf.de has
+/// "utc"), with Chrome's names for them.
+#[test]
+fn time_zones_are_found_like_in_chrome() {
+    let mut f = fixture();
+    f.run(
+        r#"
+        void document.body.style;
+        const at = Date.UTC(2026, 0, 5, 12), out = [];
+        for (const timeZone of ['utc', 'gmt', 'EUROPE/berlin', '+05:30', '-0800', 'GMT+1', 'Mars/Base']) {
+          try {
+            const f = new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', minute: '2-digit' });
+            out.push(f.resolvedOptions().timeZone + ' ' + f.format(at));
+          } catch (e) { out.push(e.name); }
+        }
+        console.log(out.join());
+        "#,
+    );
+    assert_eq!(
+        logs(&f),
+        ["UTC 12:00,UTC 12:00,Europe/Berlin 13:00,+05:30 17:30,-08:00 04:00,RangeError,RangeError"]
+    );
+}

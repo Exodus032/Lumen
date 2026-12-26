@@ -2836,6 +2836,7 @@ I.lockedIn = root => {
   return seen && seen.getRootNode() === root ? seen : null;
 };
 getters(I.Document.prototype, { pointerLockElement() { return I.lockedIn(this); } });
+defineProps(I.Document.prototype, { async exitPictureInPicture() { I.loadChunk('media'); return I.exitPicture(this); } });
 const reflect = (proto, names) => {
   for (const spec of names) {
     const [prop, attr, kind] = spec;
@@ -3805,7 +3806,8 @@ getters(Document.prototype, {
   webkitCurrentFullScreenElement() { return this.fullscreenElement; },
   webkitFullscreenEnabled() { return true; },
   webkitIsFullScreen() { return !!this.fullscreenElement; },
-  pictureInPictureEnabled() { return false; },
+  pictureInPictureEnabled() { I.loadChunk('media'); return I.pictureAllowed(); },
+  pictureInPictureElement() { return I.pictureOf ? I.pictureOf(this) : null; },
   fonts() { fontsAsked = true; return fontFaceSet; },
 });
 // Legacy initializers (`document.createEvent('UIEvents').initUIEvent(…)`;
@@ -4222,6 +4224,7 @@ function tellStates(s) {
   if (waits) names.push('-lumen-buffering');
   else s.stalled = false;
   if (s.stalled) names.push('-lumen-stalled');
+  if (s.pictured) names.push('-lumen-picture');
   if (waits && !s.stalled && !s.stallTimer) watchStall(s);
   const told = names.join();
   if (told !== (s.states ?? '')) M.states(s.node, names);
@@ -4539,8 +4542,12 @@ function startLoad(el, force) {
   const had = s.networkState !== NET_EMPTY, loading = s.networkState === NET_LOADING || s.networkState === NET_IDLE;
   releasePlayer(s);
   stopTick(s);
-  rejectPlays(el, s, 'AbortError', 'The play() request was interrupted by a new load request.');
-  s.paused = true;
+  // (A `play()` that waits for its first source goes on with it.)
+  if (had || !s.waits) {
+    rejectPlays(el, s, 'AbortError', 'The play() request was interrupted by a new load request.');
+    s.paused = true;
+  }
+  s.waits = false;
   s.playing = false;
   s.auto = false;
   s.decided = false;
@@ -4790,11 +4797,13 @@ function play(el) {
   // behind `play`.)
   const selecting = s.select && !s.stream && (N.getAttr(s.node, 'src') !== null || sourcesOf(s).length > 0);
   if (s.select && !selecting) s.select();
-  if (!selecting && !s.player && !waitsForSource(s)) {
+  // (Without any source it waits for one.)
+  if (!selecting && !s.player && !waitsForSource(s) && s.error) {
     return Promise.reject(domErr('NotSupportedError', 'The element has no supported sources.'));
   }
   s.paused = false;
   s.ended = false;
+  if (s.networkState === NET_EMPTY) task(() => { s.waits = s.networkState === NET_EMPTY; });
   const promise = new Promise((resolve, reject) => { s.playPromises.push({ resolve, reject }); });
   run(s);
   keep(el, s);
@@ -5062,7 +5071,7 @@ class SourceBuffer extends EventTarget {
     const k = this[KEY], mk = k.ms[KEY];
     if (k.removed) throw domErr('InvalidStateError', "Failed to execute 'abort' on 'SourceBuffer': This SourceBuffer has been removed from the parent media source.");
     if (mk.readyState !== 'open') throw domErr('InvalidStateError', "Failed to execute 'abort' on 'SourceBuffer': The parent media source's readyState is not 'open'.");
-    if (k.removing) throw domErr('InvalidStateError', "Failed to execute 'abort' on 'SourceBuffer': The remove() algorithm is still running.");
+    if (k.updating && k.removing) throw domErr('InvalidStateError', "Failed to execute 'abort' on 'SourceBuffer': The remove() algorithm is still running.");
     stopUpdate(this);
     M.abortSb(mk.player, k.id);
     k.inside = false;
@@ -5588,7 +5597,11 @@ getters(HTMLMediaElement.prototype, Object.fromEntries(['encrypted', 'waitingfor
 const mediaInit = p => { Object.setPrototypeOf(p, HTMLMediaElement.prototype); };
 const videoInit = p => {
   mediaInit(p);
-  reflect(p, [['poster', 'poster', 'url'], ['playsInline', 'playsinline', 'bool'], ['disablePictureInPicture', 'disablepictureinpicture', 'bool']]);
+  reflect(p, [['poster', 'poster', 'url'], ['playsInline', 'playsinline', 'bool']]);
+  const reflected = 'disablepictureinpicture';
+  getters(p, { disablePictureInPicture: [function () { return has(this, reflected); }, function (v) {
+    if (v) { setAttr(nid(this), reflected, ''); if (PICTURE.el === this) { M.picture(null); leavePicture(false); } } else this.removeAttribute(reflected);
+  }] });
   getters(p, {
     videoWidth() { return stateOf(this).videoWidth; },
     videoHeight() { return stateOf(this).videoHeight; },
@@ -5622,6 +5635,101 @@ const videoInit = p => {
 I.htmlInits.HTMLVideoElement = videoInit;
 I.htmlInits.HTMLAudioElement = mediaInit;
 htmlClass('HTMLVideoElement', ['video'], videoInit);
+// --- picture-in-picture ----------------------------------------------------
+// `M.picture` asks the browser for the window, `I.pictureNews` hears of it.
+const PICTURE = { el: null, win: null, asked: [] };
+const PICTURE_TOKEN = {};
+class PictureInPictureWindow extends EventTarget {
+  constructor(token, size) {
+    if (token !== PICTURE_TOKEN) throw new TypeError("Failed to construct 'PictureInPictureWindow': Illegal constructor");
+    super();
+    this[KEY] = size;
+  }
+}
+getters(PictureInPictureWindow.prototype, {
+  width() { return this[KEY][0]; },
+  height() { return this[KEY][1]; },
+  onresize: [function () { return I.getHandler(this, 'resize'); }, function (f) { I.setHandler(this, 'resize', f); }],
+});
+Object.defineProperty(PictureInPictureWindow.prototype, Symbol.toStringTag, { value: 'PictureInPictureWindow', configurable: true });
+class PictureInPictureEvent extends I.Event {
+  constructor(type, init) {
+    const what = "Failed to construct 'PictureInPictureEvent': ", at = what + "Failed to read the 'pictureInPictureWindow' property from 'PictureInPictureEventInit': ";
+    if (arguments.length < 2) throw new TypeError(`${what}2 arguments required, but only ${arguments.length} present.`);
+    const win = init == null ? undefined : init.pictureInPictureWindow;
+    if (win === undefined) throw new TypeError(at + 'Required member is undefined.');
+    if (!(win instanceof PictureInPictureWindow)) throw new TypeError(at + "Failed to convert value to 'PictureInPictureWindow'.");
+    super(type, init);
+    this[KEY] = win;
+  }
+}
+getters(PictureInPictureEvent.prototype, { pictureInPictureWindow() { return this[KEY]; } });
+Object.defineProperty(PictureInPictureEvent.prototype, Symbol.toStringTag, { value: 'PictureInPictureEvent', configurable: true });
+const pictureEvent = (el, win, type) => {
+  const e = new PictureInPictureEvent(type, { bubbles: true, pictureInPictureWindow: win });
+  e[I.EV].trusted = true;
+  dispatch(el, e);
+};
+const pictured = (el, on) => { const s = stateOf(el); s.pictured = on; tellStates(s); };
+function leavePicture(pauses) {
+  const { el, win } = PICTURE;
+  if (!el) return;
+  PICTURE.el = PICTURE.win = null;
+  win[KEY] = [0, 0];
+  pictured(el, false);
+  if (pauses) pause(el);
+  pictureEvent(el, win, 'leavepictureinpicture');
+}
+I.pictureNews = ([kind, a, b]) => {
+  if (kind === 0) {
+    const asked = PICTURE.asked.shift();
+    if (asked) {
+      leavePicture(false);
+      PICTURE.el = asked.el;
+      PICTURE.win = new PictureInPictureWindow(PICTURE_TOKEN, [a, b]);
+      pictured(asked.el, true);
+      pictureEvent(asked.el, PICTURE.win, 'enterpictureinpicture');
+      asked.resolve(PICTURE.win);
+    } else if (PICTURE.win && (PICTURE.win[KEY][0] !== a || PICTURE.win[KEY][1] !== b)) {
+      PICTURE.win[KEY] = [a, b];
+      dispatch(PICTURE.win, new Event('resize'));
+    }
+  } else if (kind === 1) {
+    PICTURE.asked.shift()?.reject(domErr('NotAllowedError', "Failed to execute 'requestPictureInPicture' on 'HTMLVideoElement': Picture-in-Picture is not available."));
+  } else if (kind === 2) leavePicture(!!a);
+  else if (PICTURE.el) I.mediaControl(PICTURE.el[I.ID], 0, 0);
+};
+I.pictureAllowed = () => M.pictureAllowed();
+// The element as a document or shadow root sees it.
+I.pictureOf = root => {
+  let el = PICTURE.el;
+  while (el) {
+    const at = el.getRootNode();
+    if (at === root) return el;
+    if (!at.host) return root === document ? el : null;
+    el = at.host;
+  }
+  return null;
+};
+I.exitPicture = doc => {
+  if (doc !== document || !PICTURE.el) throw domErr('InvalidStateError', "Failed to execute 'exitPictureInPicture' on 'Document': There is no Picture-in-Picture element in this document.");
+  M.picture(null);
+  leavePicture(false);
+};
+defineProps(HTMLVideoElement.prototype, {
+  async requestPictureInPicture() {
+    const s = stateOf(this), no = (name, why) => domErr(name, "Failed to execute 'requestPictureInPicture' on 'HTMLVideoElement': " + why);
+    if (!M.pictureAllowed()) throw no('SecurityError', 'Access to the feature "picture-in-picture" is disallowed by permissions policy.');
+    if (s.readyState === HAVE_NOTHING) throw no('InvalidStateError', 'Metadata for the video element are not loaded yet.');
+    if (!s.videoWidth) throw no('InvalidStateError', 'The video element has no video track.');
+    if (has(this, 'disablepictureinpicture')) throw no('InvalidStateError', '"disablePictureInPicture" attribute is present.');
+    if (PICTURE.el === this) return PICTURE.win;
+    if (!PICTURE.el && !N.activation()[1]) throw no('NotAllowedError', "Must be handling a user gesture if there isn't already an element in Picture-in-Picture.");
+    if (!M.picture(s.node)) throw no('NotAllowedError', 'Picture-in-Picture is not available.');
+    return new Promise((resolve, reject) => { PICTURE.asked.push({ el: this, resolve, reject }); });
+  },
+});
+getters(HTMLVideoElement.prototype, Object.fromEntries(['enterpictureinpicture', 'leavepictureinpicture'].map(type => ['on' + type, [function () { return I.getHandler(this, type); }, function (f) { I.setHandler(this, type, f); }]])));
 htmlClass('HTMLAudioElement', ['audio'], mediaInit);
 mediaProto(HTMLMediaElement.prototype);
 I.moreMembers('HTMLMediaElement', HTMLMediaElement.prototype);
@@ -5708,9 +5816,10 @@ I.mediaAttr = (id, name) => {
   };
 };
 I.mediaInserted = id => {
-  if (!N.connected(id)) return;
   const name = N.name(id);
   if (name !== 'video' && name !== 'audio') return;
+  // (Outside the document it starts with its first `<source>`.)
+  if (!N.connected(id) && ![...N.childIds(id)].some(c => N.name(c) === 'source')) return;
   const el = wrap(id);
   if (!el) return;
   if ([...N.childIds(id)].some(c => N.name(c) === 'track')) textTracksOf(el);
@@ -5744,6 +5853,8 @@ I.mediaControl = (id, kind, value) => {
     if (at + 1 < all.length) all[at + 1].mode = 'showing';
   } else if (kind === 6) {
     (document.fullscreenElement === el ? document.exitFullscreen() : el.requestFullscreen()).then(undefined, () => {});
+  } else if (kind === 8) {
+    (PICTURE.el === el ? document.exitPictureInPicture() : el.requestPictureInPicture()).then(undefined, () => {});
   } else {
     // The sliders' `input` events come out of the controls (Chrome).
     const moved = () => { const e = new Event('input', { bubbles: true, composed: true }); e[I.EV].trusted = true; dispatch(el, e); };
@@ -5762,7 +5873,7 @@ I.mediaControl = (id, kind, value) => {
   }
 };
 I.mediaReady = true;
-({ MediaError, MediaSource, SourceBuffer, SourceBufferList, TimeRanges, VideoPlaybackQuality, TextTrack, TextTrackList, TextTrackCue, TextTrackCueList, VTTCue, TrackEvent });
+({ MediaError, MediaSource, PictureInPictureEvent, PictureInPictureWindow, SourceBuffer, SourceBufferList, TimeRanges, VideoPlaybackQuality, TextTrack, TextTrackList, TextTrackCue, TextTrackCueList, VTTCue, TrackEvent });
 }
 //# chunk forms
 'use strict';
@@ -9003,6 +9114,7 @@ getters(ShadowRoot.prototype, {
     return W.rootNode(r, false) === id ? wrap(r) : null;
   }, function () {}],
   pointerLockElement() { return I.lockedIn(this); },
+  pictureInPictureElement() { return I.pictureOf ? I.pictureOf(this) : null; },
   onslotchange: [function () { return I.getHandler(this, 'slotchange'); }, function (f) { I.setHandler(this, 'slotchange', f); }],
 });
 let shadowSelection = null;
@@ -11206,14 +11318,18 @@ class DateTimeFormat {
     if (hc !== undefined && !HCYCLES.includes(hc)) throw rangeErr('hourCycle', hc);
     const hour12 = options.hour12 === undefined ? undefined : !!options.hour12;
     if (hour12 !== undefined) hc = hour12 ? 'h12' : 'h23';
-    const tz = options.timeZone === undefined ? undefined : String(options.timeZone);
-    if (tz !== undefined && !B.validateTimeZone(tz)) throw new RangeError(`Invalid time zone specified: ${tz}`);
+    let tz = options.timeZone === undefined ? undefined : String(options.timeZone);
+    if (tz !== undefined) {
+      const zone = B.timeZone(tz);
+      if (!zone) throw new RangeError(`Invalid time zone specified: ${tz}`);
+      tz = zone;
+    }
     if (ds === undefined && ts === undefined && !Object.keys(comps).length) {
       if (defaults !== 'time') Object.assign(comps, { year: 'numeric', month: 'numeric', day: 'numeric' });
       if (defaults !== 'date') Object.assign(comps, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
     }
     const map = { year: 'y', month: 'mo', day: 'd', weekday: 'wd', era: 'era', hour: 'h', minute: 'mi', second: 's', fractionalSecondDigits: 'fs', timeZoneName: 'tzn' };
-    const pairs = [['ds', ds], ['ts', ts], ['tz', tz], ['hc', hc], ['cal', opt(options, 'calendar', undefined)], ['nu', opt(options, 'numberingSystem', undefined)]];
+    const pairs = [['ds', ds], ['ts', ts], ['tz', tz && /^[+-]/.test(tz) ? 'GMT' + tz : tz], ['hc', hc], ['cal', opt(options, 'calendar', undefined)], ['nu', opt(options, 'numberingSystem', undefined)]];
     for (const k of Object.keys(comps)) pairs.push([map[k], comps[k]]);
     this[KEY] = { locale, ds, ts, comps, tz, opts: pairStr(pairs) };
   }
@@ -11246,7 +11362,7 @@ class DateTimeFormat {
   resolvedOptions() {
     const s = this[KEY];
     const info = pairsObj(B.dateResolved(s.locale, s.opts));
-    const r = { locale: info.locale, calendar: info.calendar, numberingSystem: info.numberingSystem, timeZone: info.timeZone };
+    const r = { locale: info.locale, calendar: info.calendar, numberingSystem: info.numberingSystem, timeZone: info.timeZone.replace(/^GMT(?=[+-])/, '') };
     if (info.hourCycle) { r.hourCycle = info.hourCycle; r.hour12 = info.hourCycle === 'h11' || info.hourCycle === 'h12'; }
     if (s.ds) r.dateStyle = s.ds;
     if (s.ts) r.timeStyle = s.ts;
@@ -15226,8 +15342,12 @@ const setState = (ctx, state) => {
     for (const nodes of [scriptNodes, workletNodes]) for (const key of [...nodes.keys()]) if (key.startsWith(k.engine + ':')) nodes.delete(key);
   }
   watchEnds(ctx);
-  const event = () => dispatch(ctx, new Event('statechange'));
-  if (k.offline) setTimeout(event, 0); else event();
+  if (state !== 'suspended' && k.resumes) {
+    for (const [done, no] of k.resumes) if (state === 'running') done(); else no(domErr('InvalidStateError', 'AudioContext is going away'));
+    k.resumes = null;
+  }
+  // (Promises come first.)
+  setTimeout(() => dispatch(ctx, new Event('statechange')), 0);
 };
 const checkClosed = (ctx, what) => {
   if (stateOf(ctx) === 'closed') throw domErr('InvalidStateError', `Cannot ${what} a closed AudioContext.`);
@@ -15275,6 +15395,8 @@ class AudioContext extends BaseAudioContext {
     if (typeof sink !== 'string') setSink(this, sink);
     else if (sink !== '') findSink(sink).then(() => setSink(this, sink), () => dispatch(this, new Event('error')));
     if (stateOf(this) === 'suspended') watchActivation(this);
+    // (It starts, although it says already that it runs.)
+    else setTimeout(() => { if (stateOf(this) === 'running') dispatch(this, new Event('statechange')); }, 0);
   }
   get baseLatency() { return LIVE ? A.baseLatency() : 0.01; }
   get outputLatency() { const k = this[KEY]; return k.engine ? A.outputLatency(k.engine) : 0; }
@@ -15283,7 +15405,8 @@ class AudioContext extends BaseAudioContext {
   resume() {
     try { checkClosed(this, 'resume'); } catch (e) { return Promise.reject(e); }
     const k = this[KEY];
-    if (LIVE && k.engine && !A.activated()) { watchActivation(this); return Promise.resolve(); }
+    // Until the user does something with the page the promise waits.
+    if (LIVE && k.engine && !A.activated()) { watchActivation(this); return new Promise((done, no) => { (k.resumes ||= []).push([done, no]); }); }
     setState(this, 'running');
     return Promise.resolve();
   }

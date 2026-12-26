@@ -71,6 +71,7 @@ mod omnibox;
 mod pdf_out;
 pub mod permissions;
 mod picker;
+mod picture;
 mod popup;
 mod print;
 pub mod proxy;

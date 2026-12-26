@@ -2149,8 +2149,11 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
     def!("setTimer", |sh, delay: f64, repeat: bool| -> u32 {
         sh.timers.borrow_mut().add(Instant::now(), delay, repeat)
     });
-    def!("clearTimer", |sh, id: u32| {
-        sh.timers.borrow_mut().clear(id);
+    def!("clearTimer", |sh, id: f64| {
+        // (Any number may come, and only those of timers mean something.)
+        if id >= 1.0 && id <= f64::from(u32::MAX) {
+            sh.timers.borrow_mut().clear(id as u32);
+        }
     });
     n.set(
         "fixInterface",

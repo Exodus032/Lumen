@@ -12,7 +12,7 @@ use lumen_common::frameset::{self, Border, Dragged};
 use lumen_common::geom::{Point, Size};
 use lumen_common::msg::{
     ContextMenuRequest, Disposition, DownloadRequest, EngineCommand, EngineEvent, InputEvent, Key,
-    KeyEvent, Modifiers, MouseButton, NamedKey,
+    KeyEvent, Modifiers, MouseButton, NamedKey, PictureInPictureNews,
 };
 use lumen_common::net::{Client, Initiator, ReferrerPolicy};
 use lumen_common::script::{
@@ -50,6 +50,8 @@ pub(crate) struct Pointer {
     pub split: Option<(Border, Point)>,
     /// The frame whose document asked for the pointer (`requestPointerLock`).
     pub lock_frame: Option<NodeId>,
+    /// The frame whose video has a window of its own.
+    pub picture_frame: Option<NodeId>,
     /// Element and button of the last `MouseDown`.
     pub down: Option<(NodeId, MouseButton)>,
     /// Click count of the current press (`detail`).
@@ -80,6 +82,7 @@ impl Default for Pointer {
             buttons: 0,
             split: None,
             lock_frame: None,
+            picture_frame: None,
             down: None,
             count: 0,
             last_press: None,
@@ -531,6 +534,46 @@ impl Engine {
             && let Some(script) = &page.script
         {
             script.borrow_mut().pointer_lock(locked);
+        }
+    }
+
+    /// News of the window with a video, for the document it is of.
+    pub(crate) fn picture_in_picture(&mut self, news: PictureInPictureNews) {
+        let ends = matches!(
+            news,
+            PictureInPictureNews::Closed { .. } | PictureInPictureNews::Refused
+        );
+        let own = self.state().is_some_and(|s| s.borrow().picture.is_some());
+        if let Some(frame) = self.pointer.picture_frame {
+            // (The later one of the page and its frame has the window.)
+            let news = if own {
+                PictureInPictureNews::Closed { pause: false }
+            } else {
+                news
+            };
+            if ends || own {
+                self.pointer.picture_frame = None;
+            }
+            self.send_to_frame(frame, EngineCommand::PictureInPicture(news));
+            if !own {
+                return;
+            }
+        }
+        if let Some(state) = self.state() {
+            let mut st = state.borrow_mut();
+            if ends {
+                st.picture = None;
+            } else if let Some(picture) = &st.picture {
+                picture.shown();
+            }
+        }
+        if news == PictureInPictureNews::TogglePlay {
+            // (A click on its button is one on the page.)
+            self.with_activation(|engine| {
+                engine.with_script(|ctx| ctx.picture_in_picture(news));
+            });
+        } else {
+            self.with_script(|ctx| ctx.picture_in_picture(news));
         }
     }
 
