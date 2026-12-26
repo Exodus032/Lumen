@@ -118,6 +118,7 @@ fn custom() -> Settings {
         max_live_tabs: 9,
         discard_after_minutes: 0,
         throttle_background: false,
+        hardware_video: false,
         unknown: vec![("from_the_future".into(), "x".into())],
     }
 }
@@ -219,6 +220,7 @@ fn each_section_applies_only_its_fields() {
                 expected.max_live_tabs = target.max_live_tabs;
                 expected.discard_after_minutes = target.discard_after_minutes;
                 expected.throttle_background = target.throttle_background;
+                expected.hardware_video = target.hardware_video;
             }
             other => panic!("unexpected section {other}"),
         }

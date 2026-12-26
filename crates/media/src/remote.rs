@@ -20,13 +20,16 @@ use lumen_sandbox::channel::{Answer, Answerer};
 use lumen_sandbox::wire::{Malformed, Reader, Result as WireResult, Writer};
 
 use crate::audio::wav::PcmFormat;
-use crate::convert::{Crop, FrameData, Nv12Frame};
+use crate::convert::{Crop, FrameData, Nv12Frame, Turn, converted_size};
 use crate::decode::{self, AudioDecoder, VideoDecoder};
 use crate::mp4::{Codec, Colour, Matrix, SampleRange};
 
 /// The processes to use instead of this one.
 struct Processes {
     media: Arc<Broker>,
+    /// For video on the graphics card and nothing else: its driver needs
+    /// more than the others.
+    video: Arc<Broker>,
     pdf: Arc<Broker>,
 }
 
@@ -34,9 +37,10 @@ static PROCESSES: OnceLock<Processes> = OnceLock::new();
 
 /// Media Foundation, the AV1 decoder and Windows' PDF renderer see no data of
 /// a page in this process from now on (`media`:
-/// [`lumen_sandbox::Role::Media`], `pdf`: [`lumen_sandbox::Role::Pdf`]).
-pub fn isolate(media: Arc<Broker>, pdf: Arc<Broker>) {
-    let _ = PROCESSES.set(Processes { media, pdf });
+/// [`lumen_sandbox::Role::Media`], `video`: [`lumen_sandbox::Role::Video`],
+/// `pdf`: [`lumen_sandbox::Role::Pdf`]).
+pub fn isolate(media: Arc<Broker>, video: Arc<Broker>, pdf: Arc<Broker>) {
+    let _ = PROCESSES.set(Processes { media, video, pdf });
 }
 
 /// Where sound and video are decoded, unless that is here.
@@ -56,11 +60,13 @@ const SOUND_FILE: u8 = 2;
 const OPEN_VIDEO: u8 = 3;
 const OPEN_AUDIO: u8 = 4;
 const OPEN_PDF: u8 = 5;
+const OPEN_VIDEO_ON_CARD: u8 = 6;
 // To an open decoder.
 const PUSH: u8 = 10;
 const PULL: u8 = 11;
 const END: u8 = 12;
 const FLUSH: u8 = 13;
+const WHOLE: u8 = 14;
 // To an open document.
 const RENDER: u8 = 20;
 
@@ -74,6 +80,8 @@ const FRAME: u8 = 2;
 /// Longest side of a video frame, and most bytes per row.
 const MAX_SIDE: u32 = 16_384;
 const MAX_STRIDE: u32 = 65_536;
+/// Most a frame is reduced.
+const MAX_SHRINK: u32 = 256;
 /// Most sound of one file (bytes).
 const MAX_SOUND: usize = 2 << 30;
 
@@ -413,6 +421,8 @@ pub enum Loss {
     Own,
     /// Something else in the process ended it.
     Others,
+    /// The graphics card failed; without it the video goes on.
+    Card,
 }
 
 fn loss(session: &Session) -> Loss {
@@ -427,6 +437,10 @@ fn loss(session: &Session) -> Loss {
 pub struct RemoteVideo {
     session: Session,
     lost: Option<Loss>,
+    /// It is on the graphics card: every failure may be the card's.
+    card: bool,
+    /// How many times smaller the next frames may be.
+    shrink: u32,
     /// It goes on after a seek ([`VideoDecoder::flush`]).
     flushes: bool,
     takes_more: bool,
@@ -446,19 +460,37 @@ fn video_state(decoder: &VideoDecoder) -> Writer {
 impl RemoteVideo {
     /// `None`: decode in this process.
     pub(crate) fn open(codec: &Codec) -> Option<Result<RemoteVideo, Error>> {
-        let broker = media()?;
+        RemoteVideo::open_in(media()?, codec, false)
+    }
+
+    /// `None`: this process decodes, and may use the card.
+    pub(crate) fn open_on_card(codec: &Codec) -> Option<Result<RemoteVideo, Error>> {
+        let broker = &PROCESSES.get()?.video;
+        let opened = RemoteVideo::open_in(broker, codec, true);
+        // (Without that helper there is no card, but still no decoding here.)
+        Some(opened.unwrap_or_else(|| Err(stopped(Failure::Unavailable))))
+    }
+
+    fn open_in(
+        broker: &Arc<Broker>,
+        codec: &Codec,
+        card: bool,
+    ) -> Option<Result<RemoteVideo, Error>> {
+        let question = if card { OPEN_VIDEO_ON_CARD } else { OPEN_VIDEO };
         let open = || {
             // (A process that ends right now is no fault of this video.)
             for _ in 0..2 {
                 let mut remote = RemoteVideo {
                     session: broker.session().map_err(stopped)?,
                     lost: None,
+                    card,
+                    shrink: 1,
                     flushes: matches!(codec, Codec::Avc { .. }),
                     takes_more: true,
                     colour: Colour::default(),
                     spare: Vec::new(),
                 };
-                match remote.command(OPEN_VIDEO, &write_codec(codec), &[]) {
+                match remote.command(question, &write_codec(codec), &[]) {
                     Err(_) if remote.lost.is_some() => {}
                     result => return result.map(|()| remote),
                 }
@@ -474,8 +506,19 @@ impl RemoteVideo {
     }
 
     fn lose(&mut self, failure: Failure) -> Error {
-        self.lost = Some(loss(&self.session));
+        self.lost = Some(if self.card {
+            Loss::Card
+        } else {
+            loss(&self.session)
+        });
         stopped(failure)
+    }
+
+    fn refused(&mut self, answer: &Answer) -> Error {
+        if self.card {
+            self.lost = Some(Loss::Card);
+        }
+        refusal(answer)
     }
 
     fn distrust(&mut self) -> Error {
@@ -499,7 +542,7 @@ impl RemoteVideo {
                 Ok(()) => Ok(()),
                 Err(Malformed) => Err(self.distrust()),
             },
-            (FAILED, 0) => Err(refusal(&answer)),
+            (FAILED, 0) => Err(self.refused(&answer)),
             _ => Err(self.distrust()),
         }
     }
@@ -510,8 +553,25 @@ impl RemoteVideo {
         self.command(PUSH, &w.finish(), data)
     }
 
+    pub fn show_at(&mut self, shrink: u32) {
+        self.shrink = shrink;
+    }
+
     pub fn pull(&mut self) -> Result<Option<Nv12Frame>, Error> {
-        let answer = self.ask(PULL, &[], &[])?;
+        let mut w = Writer::new();
+        w.u32(self.shrink);
+        self.frame(PULL, &w.finish())
+    }
+
+    /// [`VideoDecoder::whole`].
+    pub fn whole(&mut self, pts: f64) -> Option<Nv12Frame> {
+        let mut w = Writer::new();
+        w.f64(pts);
+        self.frame(WHOLE, &w.finish()).ok()?
+    }
+
+    fn frame(&mut self, tag: u8, fields: &[u8]) -> Result<Option<Nv12Frame>, Error> {
+        let answer = self.ask(tag, fields, &[])?;
         match (answer.tag, answer.pixels) {
             (DONE, 0) => match self.state(&answer.body).and_then(Reader::end) {
                 Ok(()) => Ok(None),
@@ -527,7 +587,7 @@ impl RemoteVideo {
                 frame.data = FrameData::Owned(data);
                 Ok(Some(frame))
             }
-            (FAILED, 0) => Err(refusal(&answer)),
+            (FAILED, 0) => Err(self.refused(&answer)),
             _ => Err(self.distrust()),
         }
     }
@@ -578,6 +638,8 @@ fn write_frame(w: &mut Writer, frame: &Nv12Frame) {
     } = frame.crop;
     w.u32(x).u32(y).u32(width).u32(height);
     w.f64(frame.pts).f64(frame.dur).bool(frame.deep);
+    let (shrink, (width, height)) = frame.reduced.unwrap_or_default();
+    w.u32(shrink).u32(width).u32(height);
 }
 
 /// A frame without its pixels; whatever comes out here can be converted.
@@ -590,7 +652,21 @@ fn read_frame(mut r: Reader<'_>) -> WireResult<Nv12Frame> {
         height: r.u32()?,
     };
     let (pts, dur, deep) = (r.f64()?, r.f64()?, r.bool()?);
+    let (shrink, whole) = (r.u32()?, (r.u32()?, r.u32()?));
     r.end()?;
+    let reduced = (shrink > 0).then_some((shrink, whole));
+    let fits = reduced.is_none_or(|(shrink, (width, height))| {
+        let all = Crop {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        (2..=MAX_SHRINK).contains(&shrink)
+            && (1..=MAX_SIDE).contains(&width)
+            && (1..=MAX_SIDE).contains(&height)
+            && converted_size(&all, shrink, Turn::default()) == (crop.width, crop.height)
+    });
     let inside = |at: u32, len: u32, all: u32| at.checked_add(len).is_some_and(|e| e <= all);
     let sane = (1..=MAX_SIDE).contains(&width)
         && (1..=MAX_SIDE).contains(&height)
@@ -600,6 +676,7 @@ fn read_frame(mut r: Reader<'_>) -> WireResult<Nv12Frame> {
         && !(deep && stride % 2 == 1)
         && inside(crop.x, crop.width, width)
         && inside(crop.y, crop.height, height)
+        && fits
         && pts.is_finite()
         && dur.is_finite();
     if !sane {
@@ -614,15 +691,22 @@ fn read_frame(mut r: Reader<'_>) -> WireResult<Nv12Frame> {
         data: FrameData::default(),
         pts,
         dur,
+        reduced,
     })
 }
 
 /// The helper's side of one video.
-fn serve_video(body: &[u8], to: &mut Answerer) -> io::Result<()> {
+fn serve_video(body: &[u8], card: bool, to: &mut Answerer) -> io::Result<()> {
     decode::ensure_media_foundation();
     let decoder = read_codec(body)
         .map_err(|e| Error::Decode(e.to_string()))
-        .and_then(|codec| VideoDecoder::new(&codec));
+        .and_then(|codec| {
+            if card {
+                VideoDecoder::on_card_here(&codec)
+            } else {
+                VideoDecoder::new(&codec)
+            }
+        });
     let mut decoder = match decoder {
         Ok(decoder) => decoder,
         Err(e) => return refuse(to, &e.to_string()),
@@ -632,7 +716,7 @@ fn serve_video(body: &[u8], to: &mut Answerer) -> io::Result<()> {
         let (tag, body) = to.question()?;
         let done = match tag {
             PUSH => push_video(&mut decoder, &body),
-            PULL => match decoder.pull() {
+            PULL | WHOLE => match next_frame(&mut decoder, tag, &body) {
                 Ok(Some(frame)) => {
                     let len = frame_len(&frame).filter(|len| *len <= frame.data.len());
                     match len {
@@ -661,6 +745,20 @@ fn serve_video(body: &[u8], to: &mut Answerer) -> io::Result<()> {
             Err(e) => refuse(to, &e.to_string())?,
         }
     }
+}
+
+fn next_frame(
+    decoder: &mut VideoDecoder,
+    tag: u8,
+    body: &[u8],
+) -> Result<Option<Nv12Frame>, Error> {
+    let mut r = Reader::new(body);
+    let malformed = |e: Malformed| Error::Decode(e.to_string());
+    if tag == WHOLE {
+        return Ok(decoder.whole(r.f64().map_err(malformed)?));
+    }
+    decoder.show_at(r.u32().map_err(malformed)?.clamp(1, MAX_SHRINK));
+    decoder.pull()
 }
 
 fn push_video(decoder: &mut VideoDecoder, body: &[u8]) -> Result<(), Error> {
@@ -1061,7 +1159,8 @@ pub fn serve(mut to: Answerer) {
                     to.answer(DONE, vec![found.into()], &[])?;
                 }
                 SOUND_FILE => answer_sound_file(&body, &mut to)?,
-                OPEN_VIDEO => serve_video(&body, &mut to)?,
+                OPEN_VIDEO => serve_video(&body, false, &mut to)?,
+                OPEN_VIDEO_ON_CARD => serve_video(&body, true, &mut to)?,
                 OPEN_AUDIO => serve_audio(&body, &mut to)?,
                 OPEN_PDF => serve_pdf(&body, &mut to)?,
                 _ => refuse(&mut to, "not a question")?,
