@@ -1533,7 +1533,7 @@ I.interestedStill = (type, id, attr, out) => {
 };
 I.attributeRecord = (id, name, ns) => {
   if (!N.ns(id)) name = name.toLowerCase();
-  ns ||= name.includes(':') || name === 'xmlns' ? xmlN().attributeNamespace(id, name) : '';
+  ns ||= name.includes(':') || name === 'xmlns' ? (I.X ||= N.xml()).attributeNamespace(id, name) : '';
   const local = ns ? name.slice(name.indexOf(':') + 1) : name;
   // (Filters name attributes without a namespace.)
   const regs = I.interested('attributes', id, ns ? null : local);
@@ -2782,6 +2782,8 @@ I.layerIn = (target, x, y) => {
   return [x + s[0], y + s[1]];
 };
 const isRootish = el => el === document.documentElement || el === document.body;
+// (The body measures itself, but in quirks mode.)
+const measuresDocument = el => el === document.documentElement || (el === document.body && document.compatMode === 'BackCompat');
 
 const FOCUSABLE = /^(button|input|select|textarea|iframe)$/;
 // Elements whose `tabIndex` defaults to 0.
@@ -2855,9 +2857,22 @@ I.fragmentNavigated = replace => {
   const p = N.fragmentPoint();
   if (p.length) scrollBox(null, p[0], p[1]);
 };
-function moveFocus(to, reveal) {
+// The frame that has the focus because something in it does: no element here
+// sees events for it.
+let enteredFrame = null;
+const isFrameElement = el => /^i?frame$/.test(el.localName);
+// This document takes the focus from those around it.
+const takeFocus = () => { if (N.fromParent('frameFocused') === undefined) N.focusOwnFrame(); };
+I.enterFrame = id => { moveFocus(wrap(id), false, true); };
+I.focusWindow = () => {
+  const f = wrap(N.focused());
+  if (f && isFrameElement(f)) moveFocus(null);
+  takeFocus();
+};
+function moveFocus(to, reveal, entered = false) {
   const prevId = N.focused();
   const toId = to ? to[ID] : null;
+  if (to) takeFocus();
   if (prevId === toId) return;
   const ring = N.focusRing();
   const prev = wrap(prevId);
@@ -2870,12 +2885,14 @@ function moveFocus(to, reveal) {
     // Nothing has focus while these run; a handler that focuses something
     // else (or removes `to`) wins, as in Chrome.
     N.setFocus(null, false);
-    fire(prev, 'blur', false, to); fire(prev, 'focusout', true, to);
+    if (isFrameElement(prev)) N.unfocusFrame(prevId);
+    if (enteredFrame !== prevId) { fire(prev, 'blur', false, to); fire(prev, 'focusout', true, to); }
     if (N.focused() != null || (to && !to.isConnected)) return;
   }
   if (to) N.setFocus(toId, ring);
+  enteredFrame = entered ? toId : null;
   if (reveal) scrollInto(to, 'if-needed', 'if-needed');
-  if (to) { fire(to, 'focus', false, prev); fire(to, 'focusin', true, prev); }
+  if (to && !entered) { fire(to, 'focus', false, prev); fire(to, 'focusin', true, prev); }
 }
 
 // `el.click()` (synthetic clicks; the page handles trusted ones): the
@@ -2952,12 +2969,12 @@ getters(Element.prototype, {
     if (s) scrollBox(box, +v || 0, s[1]);
   }],
   scrollWidth() {
-    if (isRootish(this)) return Math.round(N.docSize()[0]);
+    if (measuresDocument(this)) return Math.round(N.docSize()[0]);
     const s = scrollInfoOf(this);
     return s ? Math.round(s[2]) : Math.max(clientSize(this, 3, 'left', 'right'), N.overflowSize(this[ID])[0] || 0);
   },
   scrollHeight() {
-    if (isRootish(this)) return Math.round(N.docSize()[1]);
+    if (measuresDocument(this)) return Math.round(N.docSize()[1]);
     const s = scrollInfoOf(this);
     return s ? Math.round(s[3]) : Math.max(clientSize(this, 4, 'top', 'bottom'), N.overflowSize(this[ID])[1] || 0);
   },
@@ -3604,9 +3621,17 @@ htmlClass('HTMLMeterElement', ['meter'], p => reflect(p, [['value', 'value', 'in
 const { adopt, HTMLDocument, liveNodes, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, ErrorEvent, PopStateEvent, HashChangeEvent, InputEvent,
   WheelEvent, MessageEvent, ProgressEvent, docScope } = I;
 const Document = Object.getPrototypeOf(HTMLDocument.prototype).constructor;
+// `[families, weight, style]` of a `font` shorthand.
+const fontParts = font => {
+  const style = document.createElement('i').style;
+  style.font = font;
+  if (!style.fontFamily) throw domErr('SyntaxError', `Could not resolve '${font}' as a font.`);
+  return [style.fontFamily, { normal: 400, bold: 700, bolder: 700, lighter: 100 }[style.fontWeight] || +style.fontWeight || 400, style.fontStyle];
+};
+//# part fonts
 // Script fonts (CSS Font Loading): a face's source (CSS `src` text or font
 // bytes) loads on `load()` (or at once for bytes); the font takes effect
-// for the document once it is loaded and in `document.fonts`.
+// for the document or worker once it is loaded and in its `fonts`.
 const faceBody = k => `font-family: ${JSON.stringify(k.family)}; src: ${k.bytes || k.source == null ? 'url(data:,)' : k.source}; font-style: ${k.style}; font-weight: ${k.weight}; unicode-range: ${k.unicodeRange}`;
 const fontFaces = new Set();
 const registerFace = k => { if (k.data && !k.registered) k.registered = N.addFontFace(faceBody(k), k.data); };
@@ -3680,13 +3705,6 @@ getters(FontFace.prototype, {
   status() { return this[KEY].status; },
   loaded() { return this[KEY].promise; },
 });
-// `[families, weight, style]` of a `font` shorthand.
-const fontParts = font => {
-  const style = document.createElement('i').style;
-  style.font = font;
-  if (!style.fontFamily) throw domErr('SyntaxError', `Could not resolve '${font}' as a font.`);
-  return [style.fontFamily, { normal: 400, bold: 700, bolder: 700, lighter: 100 }[style.fontWeight] || +style.fontWeight || 400, style.fontStyle];
-};
 // The document's `@font-face` rules as (CSS-connected) faces, one object
 // per rule, before the script-added ones.
 const cssFaces = new Map();
@@ -3790,6 +3808,7 @@ for (const ev of ['loading', 'loadingdone', 'loadingerror']) {
   Object.defineProperty(FontFaceSet.prototype, 'on' + ev, I.onAttr(ev));
 }
 const fontFaceSet = Object.create(FontFaceSet.prototype);
+//# end part
 // TreeWalker / NodeIterator (DOM §6.1–6.2) over wrappers.
 const WALK = Symbol('walk');
 function filterNode(w, n) {
@@ -4059,7 +4078,7 @@ I.newDocument = () => Object.setPrototypeOf(I.blankDocument(liteDocument(null, '
 // CSSOM and timeline of the document (`wc` chunk).
 defineProps(Document.prototype, {
   getElementsByName(name) { const s = I.docScope(this); name = String(name); return I.liveNodes(() => N.byTag(s, '*').filter(id => N.getAttr(id, 'name') === name)); },
-  hasFocus() { return !!N.viewport()[6]; },
+  hasFocus() { return I.hasFocus(); },
   // (The chunk with the animations puts its own here.)
   getAnimations() { wc(); return this.getAnimations(); },
 });
@@ -11387,7 +11406,10 @@ function foreignWindow(id, win) {
     get closed() { return N.contextClosed(id); },
     get length() { return N.contextFrames(id).length; },
     get top() { return link(1); }, get opener() { return link(2); }, get parent() { return link(0) ?? (N.contextClosed(id) ? null : p); },
-    blur() {}, close() { N.contextClose(id); }, focus() { N.contextFocus(id); },
+    blur() {}, close() { N.contextClose(id); }, focus() {
+      N.contextFocus(id);
+      for (const el of document.querySelectorAll('iframe, frame')) if (N.frameContext(el[ID]) === id) I.frameFocused(el[ID]);
+    },
     postMessage(message, ...[targetOrigin, transfer]) {
       if (!arguments.length) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.");
       N.contextPost(id, msgWire(message, targetOrigin, transfer), msgTarget(targetOrigin));
@@ -11630,6 +11652,23 @@ const DATE_TIME = {
   numeric: { fr: ' ', ca: ' ', sk: ' ' },
 };
 const langOf = l => l.split('-', 1)[0];
+// Dates: what else is written another way (`parts`, the components asked for).
+const each = (parts, type, f) => { for (const p of parts) if (p.type === type) p.value = f(p.value); };
+const undotted = v => v.replace(/\.$/, '');
+const afterWeekday = parts => { const i = parts.findIndex(p => p.type === 'weekday'); if (parts[i + 1]?.value === ', ') parts[i + 1].value = ' '; };
+const NEWER = {
+  'en-GB': (parts, c) => { if (c.weekday) afterWeekday(parts); },
+  'en-CA': parts => { each(parts, 'month', undotted); each(parts, 'weekday', undotted); },
+  'en-IN': parts => each(parts, 'literal', v => v === '-' ? ' ' : v),
+  'es-MX': (parts, c) => {
+    const day = c.day && c.year && c.month === 'short';
+    each(parts, 'month', undotted); each(parts, 'dayPeriod', v => v.replace(/\s/, ''));
+    if (day) each(parts, 'literal', v => v === ' de ' ? ' ' : v);
+  },
+  nl: parts => each(parts, 'month', undotted),
+  bg: parts => each(parts, 'literal', v => v.replace(/ ч\.$/, '')),
+  el: afterWeekday,
+};
 // The locale Windows is asked for.
 const asked = l => (/^ar(?:-AE)?$/.test(l) ? `${l}-u-nu-latn` : l === 'ar-SA' ? 'ar-SA-u-ca-gregory' : l);
 
@@ -11763,8 +11802,18 @@ class NumberFormat {
     const flat = Number.isNaN(n) ? B.numParts(s.locale, s.opts, n) : B.numParts(s.locale, s.opts, n);
     for (let i = 0; i < flat.length; i += 2) num.push({ type: flat[i], value: flat[i + 1] });
     const u = UNITS[s.unit] || [s.unit, s.unit, s.unit];
-    const abs = Math.abs(n);
-    const cat = Number.isFinite(abs) ? B.plural(s.locale, '', abs) : 'other';
+    const abs = Math.abs(n), finite = Number.isFinite(abs);
+    const cat = finite ? B.plural(s.locale, '', abs) : 'other';
+    // [before the digits, after them], by plural form.
+    const around = finite && ((s.around ??= {})[cat] ??= B.unitAround(s.locale, s.unit, s.unitDisplay === 'long' ? 'full-name' : s.unitDisplay, abs));
+    if (around.length) {
+      const [, gap, name] = /^(\s*)([^]*)$/.exec(around[1]), before = /^([^]*?)(\s*)$/.exec(around[0]);
+      if (gap) num.push({ type: 'literal', value: gap });
+      if (name) num.push({ type: 'unit', value: name });
+      if (before[2]) num.unshift({ type: 'literal', value: before[2] });
+      if (before[1]) num.unshift({ type: 'unit', value: before[1] });
+      return num;
+    }
     const name = s.unitDisplay === 'long' ? (cat === 'one' ? u[0] : u[1]) : u[2];
     if (s.unitDisplay !== 'narrow') num.push({ type: 'literal', value: ' ' });
     num.push({ type: 'unit', value: name });
@@ -11829,24 +11878,27 @@ class DateTimeFormat {
     // [the name of it, the name Windows knows it by]
     const zone = tz === undefined ? undefined : B.timeZone(tz);
     if (zone === null) throw new RangeError(`Invalid time zone specified: ${tz}`);
-    if (ds === undefined && ts === undefined && !Object.keys(comps).length) {
+    // (Hours of nobody's choice have the digits of the locale.)
+    const preset = ds === undefined && ts === undefined && !Object.keys(comps).length;
+    if (preset) {
       if (defaults !== 'time') Object.assign(comps, { year: 'numeric', month: 'numeric', day: 'numeric' });
       if (defaults !== 'date') Object.assign(comps, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
     }
-    const shown = locale === 'it' && comps.hour && comps.year && comps.month === 'numeric' ? { ...comps, day: '2-digit', month: '2-digit' } : comps;
+    const shown = /^it(?:-IT)?$/.test(locale) && comps.day && comps.year && comps.month === 'numeric' ? { ...comps, day: '2-digit', month: '2-digit' } : comps;
     const map = { year: 'y', month: 'mo', day: 'd', weekday: 'wd', era: 'era', hour: 'h', minute: 'mi', second: 's', fractionalSecondDigits: 'fs', timeZoneName: 'tzn' };
     const pairs = [['ds', ds], ['ts', ts], ['tz', zone?.[1]], ['hc', hc], ['cal', opt(options, 'calendar', undefined)], ['nu', opt(options, 'numberingSystem', undefined)]];
     for (const k of Object.keys(shown)) pairs.push([map[k], shown[k]]);
+    if (preset) pairs.push(['hd', '1']);
     // Between the date and the time.
     const lang = langOf(locale), spelled = ds === 'long' || ds === 'full' || (!ds && comps.month === 'long');
     let join;
     if (spelled) join = lang === 'es' && ds === 'full' ? undefined : DATE_TIME.long[lang];
     else join = DATE_TIME.short[lang] ?? (ds === 'short' || /^(?:numeric|2-digit)$/.test(comps.month) ? DATE_TIME.numeric[lang] : undefined);
     if (locale === 'pt-PT' || /^zh-(?:TW|HK|Hant)/.test(locale)) join = undefined;
-    this[KEY] = { locale, asked: asked(locale), join, ds, ts, comps, tz: zone?.[0], opts: pairStr(pairs) };
+    this[KEY] = { locale, asked: asked(locale), join, newer: NEWER[locale] ?? NEWER[lang], ds, ts, comps, tz: zone?.[0], opts: pairStr(pairs) };
   }
   get format() {
-    const s = this[KEY], f = s.join === undefined ? d => B.date(s.asked, s.opts, this._ms(d)) : d => this.formatToParts(d).map(p => p.value).join('');
+    const s = this[KEY], f = s.join === undefined && !s.newer ? d => B.date(s.asked, s.opts, this._ms(d)) : d => this.formatToParts(d).map(p => p.value).join('');
     Object.defineProperty(this, 'format', { value: f, configurable: true });
     return f;
   }
@@ -11864,6 +11916,7 @@ class DateTimeFormat {
       if (i > 1 && out[i - 1].type === 'literal') out[i - 1].value = out[i - 1].value.replace(/[\s,،-]+$/, '') + s.join;
       else if (i > 0) out.splice(i, 0, { type: 'literal', value: s.join });
     }
+    s.newer?.(out, s.comps);
     return out;
   }
   formatRange(a, b) {

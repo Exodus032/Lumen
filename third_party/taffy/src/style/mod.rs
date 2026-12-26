@@ -720,6 +720,8 @@ pub struct Style<S: CheapCloneStr = DefaultCheapStr> {
     /// Whether a child is display:table or not. This affects children of block layouts.
     /// This should really be part of `Display`, but it is currently seperate because table layout isn't implemented
     pub item_is_table: bool,
+    /// Whether it is an anonymous box of line content (Lumen patch)
+    pub item_is_inline_content: bool,
     /// Is it a replaced element like an image or video? Implies `is_compressible_replaced`.
     /// <https://html.spec.whatwg.org/multipage/rendering.html#replaced-elements>
     pub item_is_replaced: bool,
@@ -886,6 +888,7 @@ impl<S: CheapCloneStr> Style<S> {
         dummy: core::marker::PhantomData,
         display: Display::DEFAULT,
         item_is_table: false,
+        item_is_inline_content: false,
         item_is_replaced: false,
         item_fills_available: false,
         item_is_compressible_replaced: false,
@@ -1232,6 +1235,11 @@ impl<S: CheapCloneStr> BlockItemStyle for Style<S> {
     }
 
     #[inline(always)]
+    fn is_inline_content(&self) -> bool {
+        self.item_is_inline_content
+    }
+
+    #[inline(always)]
     fn align_self(&self) -> Option<AlignSelf> {
         self.align_self
     }
@@ -1264,6 +1272,11 @@ impl<T: BlockItemStyle> BlockItemStyle for &'_ T {
     #[inline(always)]
     fn is_table(&self) -> bool {
         (*self).is_table()
+    }
+
+    #[inline(always)]
+    fn is_inline_content(&self) -> bool {
+        (*self).is_inline_content()
     }
 
     #[inline(always)]
@@ -1654,6 +1667,7 @@ mod tests {
             dummy: core::marker::PhantomData,
             display: Default::default(),
             item_is_table: false,
+            item_is_inline_content: false,
             item_is_replaced: false,
             item_fills_available: false,
             item_is_compressible_replaced: false,

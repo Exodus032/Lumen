@@ -813,6 +813,13 @@ mod backend {
          -> Result<String> {
             CACHE.with(|c| c.borrow_mut().plural(&ctx, &locale, &opts, n))
         });
+        def!("unitAround", |locale: String,
+                            unit: String,
+                            width: String,
+                            n: f64|
+         -> Vec<String> {
+            icu::unit_around(&locale, &unit, &width, n).map_or(Vec::new(), Vec::from)
+        });
         def!("pluralCategories", |ctx: Ctx<'js>,
                                   locale: String,
                                   opts: String|
@@ -956,6 +963,28 @@ mod backend {
                 skeleton_len: i32,
                 result: *mut UChar,
                 result_len: i32,
+                status: *mut UErrorCode,
+            ) -> i32;
+
+            fn unumf_openForSkeletonAndLocale(
+                skeleton: *const UChar,
+                skeleton_len: i32,
+                locale: *const c_char,
+                status: *mut UErrorCode,
+            ) -> *mut c_void;
+            fn unumf_close(p: *mut c_void);
+            fn unumf_openResult(status: *mut UErrorCode) -> *mut c_void;
+            fn unumf_closeResult(p: *mut c_void);
+            fn unumf_formatDouble(
+                p: *mut c_void,
+                value: f64,
+                result: *mut c_void,
+                status: *mut UErrorCode,
+            );
+            fn unumf_resultToString(
+                p: *mut c_void,
+                buffer: *mut UChar,
+                len: i32,
                 status: *mut UErrorCode,
             ) -> i32;
 
@@ -1575,6 +1604,66 @@ mod backend {
             }
         }
 
+        /// What stands before and after the digits of `n` in `unit`
+        /// (`kilometer-per-hour`), `width` `short`, `full-name` or `narrow`.
+        pub(super) fn unit_around(
+            locale: &str,
+            unit: &str,
+            width: &str,
+            n: f64,
+        ) -> Option<[String; 2]> {
+            let locale = std::ffi::CString::new(locale).ok()?;
+            let skeleton = utf16(&format!("unit/{unit} unit-width-{width}"));
+            let mut e = U_ZERO_ERROR;
+            let mut out = Buf::new();
+            let len = unsafe {
+                let f = unumf_openForSkeletonAndLocale(
+                    skeleton.as_ptr(),
+                    skeleton.len() as i32,
+                    locale.as_ptr(),
+                    &mut e,
+                );
+                let result = unumf_openResult(&mut e);
+                unumf_formatDouble(f, n.abs(), result, &mut e);
+                let len = unumf_resultToString(
+                    result,
+                    out.data.as_mut_ptr(),
+                    out.data.len() as i32,
+                    &mut e,
+                );
+                unumf_closeResult(result);
+                unumf_close(f);
+                len
+            };
+            if e > 0 {
+                return None;
+            }
+            let text = out.string(len);
+            let first = text.find(char::is_numeric)?;
+            let (last, c) = text.char_indices().rfind(|(_, c)| c.is_numeric())?;
+            Some([
+                text[..first].to_owned(),
+                text[last + c.len_utf8()..].to_owned(),
+            ])
+        }
+
+        /// `pattern` with an hour of `digits` digits.
+        fn with_hour_digits(pattern: &str, digits: usize) -> String {
+            let mut out = String::with_capacity(pattern.len() + 1);
+            let (mut quoted, mut last) = (false, '\0');
+            for c in pattern.chars() {
+                quoted ^= c == '\'';
+                let hour = !quoted && matches!(c, 'H' | 'h' | 'K' | 'k');
+                if !hour {
+                    out.push(c);
+                } else if last != c {
+                    out.extend(std::iter::repeat_n(c, digits));
+                }
+                last = c;
+            }
+            out
+        }
+
         /// The locale's pattern for the fields of `skeleton`.
         fn best_pattern(locale: &CStr, skeleton: &str) -> Result<String, String> {
             let mut e = U_ZERO_ERROR;
@@ -1732,7 +1821,16 @@ mod backend {
                     if skel.is_empty() {
                         skel.push_str("yMd");
                     }
-                    fmt = with_pattern(&cloc, tzu.as_deref(), &best_pattern(&cloc, &skel)?)?;
+                    let mut best = best_pattern(&cloc, &skel)?;
+                    // The digits asked for, not the locale's (as Chrome).
+                    let own = ["hd", "wd"].iter().any(|k| super::opt(opts, k).is_some());
+                    match (super::opt(opts, "h"), super::opt(opts, "mi")) {
+                        _ if own => {}
+                        (Some("2-digit"), _) => best = with_hour_digits(&best, 2),
+                        (Some("numeric"), Some("2-digit")) => best = with_hour_digits(&best, 1),
+                        _ => {}
+                    }
+                    fmt = with_pattern(&cloc, tzu.as_deref(), &best)?;
                 }
                 if fmt.is_null() || e > 0 {
                     return Err(format!("cannot open date formatter: {}", err_name(e)));

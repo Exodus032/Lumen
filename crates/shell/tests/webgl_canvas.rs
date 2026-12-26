@@ -219,3 +219,31 @@ fn multisampling() {
 fn compressed_textures() {
     check("compressed");
 }
+
+/// `self.fonts` of a worker: a font it adds is what its canvases write with.
+#[test]
+fn workers_have_fonts_of_their_own() {
+    let Ok(font) = std::fs::read(r"C:\Windows\Fonts\impact.ttf") else {
+        return; // No Impact on this system.
+    };
+    let bytes = font.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+    let page = Page::open(&format!(
+        "<!doctype html><script>const font = new Uint8Array([{bytes}]);</script>"
+    ));
+    let got = page.run(
+        r#"const work = async e => {
+             const wide = () => { const c = new OffscreenCanvas(9, 9).getContext('2d');
+               c.font = '40px Probe, monospace'; return c.measureText('MMMMMMMM').width; };
+             const before = wide(), f = new FontFace('Probe', e.data);
+             await f.loaded;
+             const same = wide() === before;
+             fonts.add(f);
+             postMessage([same, wide() !== before, fonts.size, fonts.status, fonts.check('9px Probe'),
+               (await fonts.load('bold 9px Probe'))[0] === f, fonts === self.fonts].join());
+           };
+           const w = new Worker(URL.createObjectURL(new Blob(['onmessage=' + work])));
+           return new Promise(r => { w.onmessage = e => r(e.data); w.onerror = e => r(e.message); w.postMessage(font); });"#,
+    );
+    assert_eq!(got, "true,true,1,loaded,true,true,true");
+    page.close();
+}

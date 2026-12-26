@@ -1255,6 +1255,20 @@ fn report_entry(sh: &Shared, host: &mut dyn ScriptHost) {
     }
 }
 
+/// The addresses in the `src` of the `@font-face` block `body`.
+pub(crate) fn font_face_urls(
+    services: &lumen_common::EngineServices,
+    body: &str,
+    base: &Url,
+) -> Vec<String> {
+    let face = services.style.parse_font_face(body, base);
+    let sources = face.iter().flat_map(|f| f.sources.iter());
+    sources
+        .filter_map(|s| s.url())
+        .map(|u| u.to_string())
+        .collect()
+}
+
 /// Bytes of a JS BufferSource (`ArrayBuffer` or any typed-array view).
 #[allow(unsafe_code)]
 pub(crate) fn js_bytes(value: Value<'_>) -> Option<Vec<u8>> {
@@ -3352,14 +3366,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     // registering loaded font data for the document.
     def!("fontFaceUrls", |sh, body: String| -> Vec<String> {
         let base = sh.with_doc(|d| d.url.clone());
-        sh.services
-            .style
-            .parse_font_face(&body, &base)
-            .map(|f| {
-                let urls = f.sources.iter().filter_map(|s| s.url());
-                urls.map(|u| u.to_string()).collect()
-            })
-            .unwrap_or_default()
+        font_face_urls(&sh.services, &body, &base)
     });
     def!("addFontFace", |sh,
                          body: String,
@@ -5793,6 +5800,11 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     });
     def!("contextFocus", |sh, ctx: Ctx<'js>, id: u32| {
         calling(&ctx, &sh).host.borrow_mut().focus_context(id)
+    });
+    def!("focusOwnFrame", |sh| sh.host.borrow_mut().focus_own_frame());
+    def!("unfocusFrame", |sh, id: u32| {
+        let element = NodeId::from_index(id as usize);
+        sh.host.borrow_mut().unfocus_frame(element);
     });
     // `window.close()`. A document of this runtime is asked right here.
     def!("contextClose", |sh, ctx: Ctx<'js>, id: u32| {

@@ -152,9 +152,6 @@ impl Engine {
         if self.locked_input(&event) || self.route_to_frame(&event) {
             return;
         }
-        if matches!(event, InputEvent::MouseDown { .. }) {
-            self.leave_frame();
-        }
         if matches!(event, InputEvent::MouseDown { .. } | InputEvent::KeyDown(_)) {
             self.autofill_gesture();
         }
@@ -214,7 +211,6 @@ impl Engine {
             st.flush_layout();
             st.layout.hit_test_at(pos, self.scroll)
         });
-        let (mut rx, mut ry) = (dx, dy);
         // A canceled `wheel` event suppresses the scroll (listeners on the
         // window, document and body are passive by default, as in Chrome).
         if let Some(element) = hit.and_then(|node| {
@@ -243,17 +239,42 @@ impl Engine {
                 return;
             }
         }
-        if let Some(node) = hit
-            && let Some(state) = self.state()
-        {
+        self.wheel_scroll(hit, dx, dy);
+    }
+
+    /// What a wheel over `hit` scrolls; a frame without room for it leaves
+    /// it to the document around it.
+    pub(crate) fn wheel_scroll(&mut self, hit: Option<NodeId>, mut dx: f32, mut dy: f32) {
+        let Some(state) = self.state() else {
+            return;
+        };
+        let (passes, stop) = {
             let mut st = state.borrow_mut();
-            ry = st.scroll_listbox(node, ry);
-            let (ux, uy) = st.scroll_chain(node, rx, ry);
-            rx = ux;
-            ry = uy;
+            if let Some(node) = hit {
+                dy = st.scroll_listbox(node, dy);
+                (dx, dy) = st.scroll_chain(node, dx, dy);
+            }
+            // (The body's is its own.)
+            let root = st.doc.document_element().and_then(|r| st.styles.get(r));
+            let stop = root.map_or((false, false), |s| {
+                (
+                    s.overscroll_x.stops_chaining(),
+                    s.overscroll_y.stops_chaining(),
+                )
+            });
+            (st.frame_bridge.is_frame(), stop)
+        };
+        if dx == 0.0 && dy == 0.0 {
+            return;
         }
-        if rx != 0.0 || ry != 0.0 {
-            self.scroll_document_by(rx, ry);
+        let before = self.scroll;
+        self.scroll_document_by(dx, dy);
+        if passes && self.scroll == before {
+            let dx = if stop.0 { 0.0 } else { dx };
+            let dy = if stop.1 { 0.0 } else { dy };
+            if dx != 0.0 || dy != 0.0 {
+                self.emit(EngineEvent::WheelPassed { dx, dy });
+            }
         }
     }
 
@@ -325,15 +346,12 @@ impl Engine {
         if !scrolls {
             return false;
         }
-        // Without a scroll container to target the shell scrolls the
-        // document, a frame its own.
+        // Without a scroll container to target the document scrolls.
         let target = self.scroll_key_target();
         let Some(state) = self.state() else {
             return false;
         };
-        if target.is_none() && !state.borrow().frame_bridge.is_frame() {
-            return false;
-        }
+        let is_frame = state.borrow().frame_bridge.is_frame();
         // Chromium's `ScrollableArea::PageStep`: 87.5 % of the scroller's
         // visible height, truncated to whole pixels.
         let visible = target
@@ -367,7 +385,7 @@ impl Engine {
             self.scroll_document_by(dx, dy);
             // What the frame has no room for goes to the page around it, but
             // for Space.
-            return self.scroll != before || key.key == Key::Character(' ');
+            return !is_frame || self.scroll != before || key.key == Key::Character(' ');
         };
         if let Some((dx, dy)) = step {
             let (rx, ry) = match self.state() {
@@ -1349,6 +1367,7 @@ impl Engine {
     /// disabled loses focus, with `blur`/`focusout` (Chrome) — a popup's
     /// button closing the popup must not keep focus inside it.
     pub(crate) fn focus_fixup(&mut self) {
+        self.sync_focus_frame();
         let Some(state) = self.state() else { return };
         let lost = {
             let st = state.borrow();
@@ -1425,6 +1444,7 @@ impl Engine {
             // Nothing has focus while these run, and a handler that focuses
             // something else wins (Chrome).
             state.borrow_mut().doc.set_focus(None);
+            self.leave_frame();
             if !is_frame(o) {
                 self.dispatch(EventTarget::Node(o), focus("blur", false, new));
                 self.dispatch(EventTarget::Node(o), focus("focusout", true, new));

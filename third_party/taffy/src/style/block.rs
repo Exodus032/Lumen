@@ -33,6 +33,12 @@ pub trait BlockItemStyle: CoreStyle {
         false
     }
 
+    /// Whether the item is an anonymous box of line content, which goes beside floats (Lumen patch).
+    #[inline(always)]
+    fn is_inline_content(&self) -> bool {
+        false
+    }
+
     /// How an out-of-flow (absolutely positioned) child is aligned in the block axis of its
     /// static-position rectangle (`align-self`). `None` corresponds to `normal`/`auto`.
     #[inline(always)]

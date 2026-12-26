@@ -1926,3 +1926,72 @@ fn content_url_keeps_the_absolute_image_url() {
         Some(&Url::parse("https://example.com/i2.png").unwrap())
     );
 }
+
+/// Changes of a shadow host's class, state or attributes reach what rules
+/// inside and for its parts ask for them.
+#[test]
+fn host_changes_reach_into_the_shadow_tree() {
+    use lumen_common::dom::ElementState;
+    let mut doc = page(|b| b.open("x-card", &[("id", "host")]).close());
+    let host = find(&doc, "host");
+    let root = doc
+        .attach_shadow(
+            host,
+            ShadowRootData {
+                mode: ShadowRootMode::Open,
+                delegates_focus: false,
+                ..ShadowRootData::default()
+            },
+        )
+        .unwrap();
+    let wrap = el(&mut doc, root, "div", &[("class", "wrap"), ("part", "p")]);
+    let inner = el(&mut doc, wrap, "b", &[]);
+    let engine = CssEngine::new();
+    let base = Url::parse("https://example.com/").unwrap();
+    let author = vec![engine.parse_stylesheet(
+        "x-card[open]::part(p) { z-index: 1 } x-card:hover { opacity: 0.5 } .c::part(p) { order: 2 }",
+        &base,
+        &[],
+    )];
+    let scoped = vec![ScopedSheets {
+        scope: root,
+        sheets: vec![engine.parse_stylesheet(
+            ":host(.on) .wrap { opacity: 0 } :host(:active) b { order: 4 } :host { color: red }",
+            &base,
+            &[],
+        )],
+    }];
+    let media = media();
+    let restyle = |doc: &mut Document, map: &mut lumen_common::style::StyleMap| {
+        let changes = doc.take_changes();
+        let input = StyleInput {
+            document: doc,
+            author_sheets: &author,
+            scoped_sheets: &scoped,
+            media: &media,
+            text: &FixedWidthText,
+            container_sizes: &NO_SIZES,
+        };
+        engine.restyle(&input, map, &changes);
+        let fresh = engine.compute_styles(&input);
+        for id in [host, wrap, inner] {
+            assert_eq!(map.get(id), fresh.get(id), "{id:?}");
+        }
+    };
+    doc.set_change_tracking(true);
+    doc.take_changes();
+    let mut map = lumen_common::style::StyleMap::new(doc.len());
+    restyle(&mut doc, &mut map);
+    for (name, value) in [("class", "on"), ("class", "c"), ("open", ""), ("class", "")] {
+        doc.set_attribute(host, name, value);
+        restyle(&mut doc, &mut map);
+    }
+    for state in [ElementState::HOVER, ElementState::ACTIVE] {
+        for on in [true, false] {
+            doc.set_element_state(host, state, on);
+            restyle(&mut doc, &mut map);
+        }
+    }
+    doc.remove_attribute(host, "open");
+    restyle(&mut doc, &mut map);
+}

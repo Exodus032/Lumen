@@ -338,6 +338,16 @@ pub(crate) fn radio_group(doc: &Document, radio: NodeId) -> Vec<NodeId> {
     if name.is_empty() {
         return vec![radio];
     }
+    radios_named(doc, radio, name)
+}
+
+/// What the arrow keys go through from `radio`: its group, or the unnamed
+/// radio buttons of its form (as in Chrome).
+pub(crate) fn radios_beside(doc: &Document, radio: NodeId) -> Vec<NodeId> {
+    radios_named(doc, radio, attr(doc, radio, "name").unwrap_or(""))
+}
+
+fn radios_named(doc: &Document, radio: NodeId, name: &str) -> Vec<NodeId> {
     let owner = form_owner(doc, radio);
     let root = tree_root(doc, radio);
     // Inclusive: a detached radio is its own tree root (`checked = true`
@@ -346,7 +356,7 @@ pub(crate) fn radio_group(doc: &Document, radio: NodeId) -> Vec<NodeId> {
         .chain(doc.descendants(root))
         .filter(|&n| {
             kind(doc, n) == Some(Kind::Input(InputType::Radio))
-                && attr(doc, n, "name") == Some(name)
+                && attr(doc, n, "name").unwrap_or("") == name
                 && form_owner(doc, n) == owner
         })
         .collect()

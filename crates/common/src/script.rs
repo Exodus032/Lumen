@@ -995,6 +995,15 @@ pub trait ScriptHost {
         let _ = (id, asked);
     }
 
+    /// This document, or something in it, takes the focus: the documents
+    /// around it, which another runtime has, focus its frame.
+    fn focus_own_frame(&mut self) {}
+
+    /// The focus left the frame `element`: nothing in it keeps it.
+    fn unfocus_frame(&mut self, element: NodeId) {
+        let _ = element;
+    }
+
     /// Bring the window `id` to the front, if this document may.
     fn focus_context(&mut self, id: u32) {
         let _ = id;

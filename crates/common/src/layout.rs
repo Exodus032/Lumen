@@ -2509,10 +2509,6 @@ pub fn each_overflow_area(
     }
     let parent = |i: usize| Some(parent[i]).filter(|&p| p != NONE).map(|p| p as usize);
     let root = root.map(FragmentId::index);
-    // The body's overflow is the viewport's unless the root has its own.
-    let propagates = root.and_then(|r| frags.get(r)).is_some_and(|f| {
-        f.style.overflow_x == Overflow::Visible && f.style.overflow_y == Overflow::Visible
-    });
     let is_fixed = |i: usize| fixed.and_then(|v| v.get(i)).copied().unwrap_or(false);
     let transform_of = |f: &Fragment| {
         let inline = matches!(f.kind, FragmentKind::Box) && f.style.display == Display::Inline;
@@ -2539,19 +2535,16 @@ pub fn each_overflow_area(
             if let Some(p) = parent(i)
                 && (!is_fixed(i) || is_fixed(p))
             {
-                let out = f.rect.inflate(&f.margin);
                 let around = inside_of(&mut open, p);
-                grow(&mut around.below, out);
-                // (Its style is that of the element it is in.)
-                if f.style.float == Float::None {
-                    grow(&mut around.inflow, out);
-                }
+                grow(&mut around.below, f.rect);
+                grow(&mut around.inflow, f.rect.inflate(&f.margin));
             }
             continue;
         }
         let s = &f.style;
         let is_box = matches!(f.kind, FragmentKind::Box);
-        let viewport = Some(i) == root || (propagates && parent(i) == root);
+        // (A body whose overflow is the viewport's is `visible` itself.)
+        let viewport = Some(i) == root;
         let scrolls =
             |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
         let container = is_box && !viewport && (scrolls(s.overflow_x) || scrolls(s.overflow_y));
@@ -2578,7 +2571,15 @@ pub fn each_overflow_area(
         area_of(i, area);
 
         let margin_box = f.rect.inflate(&f.margin);
-        let mut out = margin_box;
+        // (A box without an area adds nothing itself, but for an inline one.)
+        let empty = |r: &Rect| r.width <= 0.0 || r.height <= 0.0;
+        let nothing = is_box && s.display != Display::Inline && empty(&f.rect);
+        // (Margins count in lines and inside scroll containers, `inflow`.)
+        let in_line = matches!(
+            s.display,
+            Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
+        );
+        let mut out = if in_line { margin_box } else { f.rect };
         if !clip_x {
             let x = out.x.min(area.x);
             out.width = out.max_x().max(area.max_x()) - x;
@@ -2619,8 +2620,10 @@ pub fn each_overflow_area(
             continue;
         }
         let around = inside_of(&mut open, to);
-        grow(&mut around.below, out);
-        if !out_of_flow && s.float == Float::None && transform.is_none() {
+        if !(nothing && empty(&out)) {
+            grow(&mut around.below, out);
+        }
+        if !out_of_flow && transform.is_none() {
             grow(&mut around.inflow, margin_box);
         }
     }

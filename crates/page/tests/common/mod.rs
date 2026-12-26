@@ -903,6 +903,8 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::Picker(_) => "Picker",
             EngineEvent::Autofill(_) => "Autofill",
             EngineEvent::DragOperation(_) => "DragOperation",
+            EngineEvent::WheelPassed { .. } => "WheelPassed",
+            EngineEvent::FrameFocused => "FrameFocused",
             EngineEvent::ValidationMessage(_) => "ValidationMessage",
             EngineEvent::SetClipboard(_) => "SetClipboard",
             EngineEvent::RequestPaste => "RequestPaste",

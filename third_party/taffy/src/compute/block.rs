@@ -393,6 +393,9 @@ struct BlockItem {
     /// Whether the child is a non-independent block or inline node
     is_in_same_bfc: bool,
 
+    /// Whether the child is an anonymous box of line content
+    is_inline_content: bool,
+
     #[cfg(feature = "float_layout")]
     /// The `float` style of the node
     float: Float,
@@ -1196,6 +1199,7 @@ fn generate_item_list(
 
             let is_block = child_style.is_block();
             let is_table = child_style.is_table();
+            let is_inline_content = child_style.is_inline_content();
             let is_compressible_replaced = child_style.is_compressible_replaced();
             let min_content_width_cap = if is_compressible_replaced {
                 let calc = |val, basis| tree.calc(val, basis);
@@ -1227,6 +1231,7 @@ fn generate_item_list(
                 is_compressible_replaced,
                 min_content_width_cap,
                 is_in_same_bfc,
+                is_inline_content,
                 #[cfg(feature = "float_layout")]
                 float,
                 #[cfg(feature = "float_layout")]
@@ -1453,6 +1458,16 @@ fn determine_content_based_container_width(
         if let Some(direction) = item.float.float_direction() {
             float_contribution.add_float(width, direction, item.clear);
             continue;
+        }
+
+        // Lumen patch: a float before the content on the same lines adds to its width.
+        #[cfg(feature = "float_layout")]
+        if item.is_inline_content || !item.is_in_same_bfc {
+            let margin = item.margin.resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis));
+            float_contribution.add_in_flow(width - item_x_margin_sum, [margin.left, margin.right], item.clear, true);
+            continue;
+        } else {
+            float_contribution.add_in_flow(0.0, [0.0; 2], item.clear, false);
         }
 
         max_child_width = f32_max(max_child_width, width);

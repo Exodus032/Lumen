@@ -5009,6 +5009,8 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::LinkHovered(_)
         | EngineEvent::KeyUnhandled(_)
         | EngineEvent::DragOperation(_)
+        | EngineEvent::FrameFocused
+        | EngineEvent::WheelPassed { .. }
         | EngineEvent::Dialog(_)
         | EngineEvent::SelectPopup(_)
         | EngineEvent::Picker(_)

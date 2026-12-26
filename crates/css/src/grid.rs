@@ -8,7 +8,7 @@ use std::sync::Arc;
 use cssparser::{Parser, Token};
 use lumen_common::style::GridLine;
 
-use crate::values::{LP_NONNEG, LenSpec, PResult, fail, ident_lower, parse_length};
+use crate::values::{LP_NONNEG, LenSpec, PResult, fail, ident_lower, parse_integer, parse_length};
 
 /// A specified track size.
 #[derive(Clone, Debug, PartialEq)]
@@ -114,7 +114,7 @@ type RepeatPattern = (Repeat, Vec<TrackSpec>, Vec<(Arc<str>, usize)>);
 fn repeat(input: &mut Parser<'_>) -> PResult<RepeatPattern> {
     input.expect_function_matching("repeat")?;
     input.parse_nested_block(|i| {
-        let count = if let Ok(n) = i.try_parse(|i| i.expect_integer()) {
+        let count = if let Ok(n) = i.try_parse(parse_integer) {
             if n < 1 {
                 return fail();
             }
@@ -375,7 +375,7 @@ pub(crate) fn grid_line(input: &mut Parser<'_>) -> PResult<GridLineSpec> {
         if !span && input.try_parse(|i| i.expect_ident_matching("span")).is_ok() {
             span = true;
         } else if num.is_none()
-            && let Ok(n) = input.try_parse(|i| i.expect_integer())
+            && let Ok(n) = input.try_parse(parse_integer)
         {
             num = Some(n);
         } else if name.is_none()
