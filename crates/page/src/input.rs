@@ -58,6 +58,8 @@ pub(crate) struct Pointer {
     pub last_press: Option<(NodeId, MouseButton, Instant)>,
     /// A primary press on a draggable element: the source and where.
     pub drag_press: Option<(NodeId, Point)>,
+    /// The press was on selected text, which is not dragged so far.
+    pub caret_on_release: bool,
     /// The HTML drag in progress.
     pub drag: Option<crate::dnd::DragSession>,
     pub drag_image: Option<crate::dnd::DragImage>,
@@ -82,6 +84,7 @@ impl Default for Pointer {
             count: 0,
             last_press: None,
             drag_press: None,
+            caret_on_release: false,
             drag: None,
             drag_image: None,
             press_frame: None,

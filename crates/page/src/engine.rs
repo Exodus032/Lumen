@@ -110,7 +110,16 @@ const INPUT_GC_MAX_COST: Duration = Duration::from_millis(60);
 /// heap) would.
 pub(crate) const POST_LOAD_GC_DELAY: Duration = Duration::from_secs(2);
 
-/// A scheduled collection waits until no input arrived for this long.
+/// A document that did not finish loading by then holds up no other one on its
+/// thread; one that did counts as arriving for `AFTER_ARRIVAL` longer.
+const LONGEST_ARRIVAL: Duration = Duration::from_secs(10);
+pub(crate) const AFTER_ARRIVAL: Duration = Duration::from_secs(1);
+
+/// How often to look whether the script heap grew. (A page that does nothing
+/// has no turns, and is not looked at.)
+const GC_LOOK_INTERVAL: Duration = Duration::from_secs(5);
+/// A scheduled collection waits until no input arrived for this long, and
+/// until the documents in view on its thread are there.
 const GC_INPUT_QUIET: Duration = Duration::from_millis(500);
 /// The window `load` event waits for child frames' loads, but at most this
 /// long after the document's own images (a stalled ad frame must not keep
@@ -548,6 +557,10 @@ pub(crate) struct Engine {
     /// schedule one while collections are cheap (a YouTube-sized heap takes
     /// seconds per full collection; QuickJS's own threshold still runs).
     gc_cost: Duration,
+    /// Until when somebody waits for this document ([`Self::awaited`]).
+    pub(crate) arrives_by: Instant,
+    /// When to look next whether the script heap grew (`GC_LOOK_INTERVAL`).
+    gc_look: Option<Instant>,
     pub last_raf: Option<Instant>,
     /// For the next document: [`DocState::activated_before`].
     pub activated_before: bool,
@@ -785,6 +798,8 @@ impl Engine {
             gc_at: None,
             last_input: None,
             gc_cost: Duration::ZERO,
+            arrives_by: Instant::now() + LONGEST_ARRIVAL,
+            gc_look: None,
             last_raf: None,
             activated_before: false,
             canvases_seen: None,
@@ -958,6 +973,12 @@ impl Engine {
         let next = self.deadline();
         self.turn_at = next.map(|t| self.turn_at.map_or(t, |set| set.min(t)));
         self.turn_at
+    }
+
+    /// Whether the first document here still loads, or did a moment ago (a
+    /// player asks for its picture then).
+    pub(crate) fn awaited(&self, now: Instant) -> bool {
+        now < self.arrives_by
     }
 
     /// The earliest moment the loop has work without a command: script
@@ -1920,6 +1941,16 @@ impl Engine {
     }
 
     fn scheduled_collection(&mut self, now: Instant) {
+        if self.gc_at.is_none()
+            && self.gc_look.is_none_or(|at| at <= now)
+            && let Content::Page(page) = &self.content
+            && let Some(script) = &page.script
+        {
+            self.gc_look = Some(now + GC_LOOK_INTERVAL);
+            if script.borrow().heap_grew() {
+                self.gc_at = Some(now);
+            }
+        }
         // A collection (hundreds of ms on app-sized heaps) never runs
         // while the user is moving, scrolling or typing.
         if let (Some(at), Some(input)) = (self.gc_at, self.last_input)
@@ -1927,6 +1958,9 @@ impl Engine {
             && now < input + GC_INPUT_QUIET
         {
             self.gc_at = Some(input + GC_INPUT_QUIET);
+        }
+        if self.gc_at.is_some_and(|t| t <= now) && self.host.arriving() {
+            self.gc_at = Some(now + GC_INPUT_QUIET);
         }
         if self.gc_at.is_some_and(|t| t <= now) {
             self.gc_at = None;
@@ -2266,7 +2300,7 @@ impl Engine {
         if self.visible && !self.revealed {
             self.reveal();
         }
-        // Pattern constraints need the script context (never created for them).
+        // Pattern constraints need the script context (created if a control has one).
         if self.refresh_patterns() {
             state.borrow_mut().update_style();
         }

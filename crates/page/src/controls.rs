@@ -268,17 +268,19 @@ impl Engine {
         }
     }
 
-    /// Run pending `pattern` checks through the script context (never
-    /// creating one); returns whether flags were re-synced.
+    /// Run pending `pattern` checks through the script context, created for
+    /// them if there is none; returns whether flags were re-synced.
     pub(crate) fn refresh_patterns(&mut self) -> bool {
         let Content::Page(page) = &mut self.content else {
             return false;
         };
         let misses = std::mem::take(&mut page.state.borrow_mut().forms.pattern_misses);
-        if misses.is_empty() {
+        if misses.is_empty() || !self.ensure_context() {
             return false;
         }
-        // (Asked again once there is script.)
+        let Content::Page(page) = &mut self.content else {
+            return false;
+        };
         let Some(script) = page.script.as_ref() else {
             return false;
         };

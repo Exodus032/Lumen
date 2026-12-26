@@ -6,8 +6,8 @@
 //! assembly. A fault there would otherwise be a fault in the process that has
 //! the user's cookies and files. With `LUMEN_ISOLATE=1` that code (and the
 //! raster picture and web font decoders) runs in helper processes, one each
-//! for pictures and fonts, for sound and video, and for PDF, which start when
-//! first needed and end when idle.
+//! for pictures and fonts, for sound and video, for video on the graphics card,
+//! and for PDF, which start when first needed and end when idle.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -40,6 +40,8 @@ fn forced() -> bool {
 #[cfg(windows)]
 fn failed(role: Role, here: bool, why: &std::io::Error) {
     let what = match role {
+        // (The others decode video, too.)
+        Role::Video => return,
         Role::Pictures => "Pictures and compressed fonts",
         Role::Media => "Sound and video",
         Role::Pdf => "PDF files",
@@ -71,6 +73,7 @@ pub struct Decoders {
     pub images: Arc<dyn ImageDecoder>,
     pub pictures: Arc<Broker>,
     pub media: Arc<Broker>,
+    pub video: Arc<Broker>,
     pub pdf: Arc<Broker>,
 }
 
@@ -88,11 +91,15 @@ pub fn start(program: PathBuf) -> &'static Decoders {
         let [pictures, media, pdf] = [Role::Pictures, Role::Media, Role::Pdf]
             .map(|role| Broker::new(program.clone(), role, fallback, failed));
         lumen_text::webfont::isolate(pictures.clone());
-        lumen_media::remote::isolate(media.clone(), pdf.clone());
+        // (Without it there is no video on the graphics card: `Role::Media`
+        // decodes it then, never this process.)
+        let video = Broker::new(program.clone(), Role::Video, Fallback::Never, failed);
+        lumen_media::remote::isolate(media.clone(), video.clone(), pdf.clone());
         Decoders {
             images: Arc::new(lumen_paint::remote::IsolatedImages::new(pictures.clone())),
             pictures,
             media,
+            video,
             pdf,
         }
     })
@@ -103,7 +110,7 @@ pub fn start(program: PathBuf) -> &'static Decoders {
 pub fn run_helper(args: &[String]) -> bool {
     broker::run_helper(args, |role, to| match role {
         Role::Pictures => pictures(to),
-        Role::Media | Role::Pdf => lumen_media::remote::serve(to),
+        Role::Media | Role::Video | Role::Pdf => lumen_media::remote::serve(to),
     })
 }
 

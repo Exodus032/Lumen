@@ -39,17 +39,20 @@ pub enum Role {
     Pictures,
     /// Sound and video: Media Foundation's decoders.
     Media,
+    /// Video on the graphics card, and nothing else.
+    Video,
     /// Windows' PDF renderer.
     Pdf,
 }
 
 impl Role {
-    pub const ALL: [Role; 3] = [Role::Pictures, Role::Media, Role::Pdf];
+    pub const ALL: [Role; 4] = [Role::Pictures, Role::Media, Role::Video, Role::Pdf];
 
     pub fn name(self) -> &'static str {
         match self {
             Role::Pictures => "pictures",
             Role::Media => "media",
+            Role::Video => "video",
             Role::Pdf => "pdf",
         }
     }

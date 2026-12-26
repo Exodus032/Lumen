@@ -778,10 +778,7 @@ fn without_declarations(style: &str, drop: impl Fn(&str) -> bool) -> std::borrow
     let dropped = |decl: &str| {
         decl.split_once(':').is_some_and(|(name, value)| {
             let name = name.trim().to_ascii_lowercase();
-            name.starts_with("--")
-                || value.contains("var(")
-                || nested(value)
-                || drop(&name)
+            name.starts_with("--") || value.contains("var(") || nested(value) || drop(&name)
         })
     };
     if !style.split(';').any(dropped) {
@@ -1096,7 +1093,7 @@ mod tests {
     /// adds its sprite after the icons).
     #[test]
     fn icon_waits_for_its_sprite() {
-        let mut doc = Document::new(Url::parse("https://example.com/").unwrap());
+        let mut doc = Document::new(lumen_common::Url::parse("https://example.com/").unwrap());
         let root = doc.root();
         let svg = el(&mut doc, "svg", Namespace::Svg, Vec::new());
         doc.append_child(root, svg);

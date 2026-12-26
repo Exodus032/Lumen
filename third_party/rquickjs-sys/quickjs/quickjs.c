@@ -434,6 +434,8 @@ struct JSRuntime {
     uint32_t gc_queue_pos;
     JSGCPhaseEnum gc_phase : 8;
     size_t malloc_gc_threshold;
+    size_t malloc_gc_left; /* Lumen patch: what the last collection left */
+    size_t outside; /* Lumen patch: bytes of buffers the embedder allocated */
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     struct list_head string_list; /* list of JSString.link */
 #endif
@@ -1017,7 +1019,7 @@ typedef struct JSFunctionBytecode {
     uint16_t var_ref_count; /* number of local variable references */
     uint16_t closure_var_count;
     int cpool_count;
-    JSContext *realm; /* function realm */
+    /* Lumen patch: no realm here (js_func_realm()): realms share bytecode */
     JSValue *cpool; /* constant pool (self pointer) */
     JSAtom filename;
     int line_num;
@@ -1081,6 +1083,7 @@ typedef struct JSArrayBuffer {
     uint8_t shared; /* if shared, the array buffer cannot be detached */
     uint8_t pinned; /* Lumen patch: JS_PinArrayBuffer() */
     uint8_t *data; /* NULL if detached */
+    size_t outside; /* Lumen patch: its part of JSRuntime.outside */
     struct list_head array_list;
     void *opaque;
     JSReallocArrayBufferDataFunc *realloc_func;
@@ -1321,6 +1324,8 @@ struct JSObject {
         struct { /* JS_CLASS_BYTECODE_FUNCTION: 12/24 bytes */
             /* also used by JS_CLASS_GENERATOR_FUNCTION, JS_CLASS_ASYNC_FUNCTION and JS_CLASS_ASYNC_GENERATOR_FUNCTION */
             struct JSFunctionBytecode *function_bytecode;
+            /* Lumen patch: never NULL, and the function's realm is in front
+               of the first one: js_new_func_env() */
             JSVarRef **var_refs;
             JSObject *home_object; /* for 'super' access */
         } func;
@@ -1867,17 +1872,23 @@ JSValue JS_DupValueRT(JSRuntime *rt, JSValueConst v)
     return js_dup(v);
 }
 
+/* Lumen patch: what a collection could free: also the buffers of responses
+   and media, of which the engine only allocates a small header. */
+static size_t js_heap_size(JSRuntime *rt)
+{
+    return rt->malloc_state.malloc_size + rt->outside;
+}
+
 static void js_trigger_gc(JSRuntime *rt, size_t size)
 {
     bool force_gc;
 #if defined(LUMEN_STRESS)
     force_gc = rt->stress.gc_every && ++rt->stress.gc_count % rt->stress.gc_every == 0;
-    force_gc |= rt->malloc_state.malloc_size + size > rt->malloc_gc_threshold;
+    force_gc |= js_heap_size(rt) + size > rt->malloc_gc_threshold;
 #elif defined(FORCE_GC_AT_MALLOC)
     force_gc = true;
 #else
-    force_gc = ((rt->malloc_state.malloc_size + size) >
-                rt->malloc_gc_threshold);
+    force_gc = js_heap_size(rt) + size > rt->malloc_gc_threshold;
 #endif
     if (force_gc) {
 #ifdef ENABLE_DUMPS // JS_DUMP_GC
@@ -1886,8 +1897,7 @@ static void js_trigger_gc(JSRuntime *rt, size_t size)
         }
 #endif
         JS_RunGC(rt);
-        rt->malloc_gc_threshold = rt->malloc_state.malloc_size +
-            (rt->malloc_state.malloc_size >> 1);
+        rt->malloc_gc_threshold = js_heap_size(rt) + (js_heap_size(rt) >> 1);
     }
 }
 
@@ -7242,6 +7252,22 @@ static JSFunctionBytecode *JS_GetFunctionBytecode(JSValueConst val)
     return p->u.func.function_bytecode;
 }
 
+/* Lumen patch: what is a closure's own, room for `count` variables and its
+   realm. The bytecode belongs to all closures made from it, in all realms. */
+static JSVarRef **js_new_func_env(JSContext *ctx, int count)
+{
+    JSContext **env = js_mallocz(ctx, sizeof(env[0]) + sizeof(JSVarRef *) * count);
+    if (!env)
+        return NULL;
+    env[0] = JS_DupContext(ctx);
+    return (JSVarRef **)(env + 1);
+}
+
+static inline JSContext *js_func_realm(JSObject *p)
+{
+    return ((JSContext **)p->u.func.var_refs)[-1];
+}
+
 static void js_method_set_home_object(JSContext *ctx, JSValue func_obj,
                                       JSValue home_obj)
 {
@@ -7764,7 +7790,8 @@ static void js_bytecode_function_finalizer(JSRuntime *rt, JSValueConst val)
         if (var_refs) {
             for(i = 0; i < b->closure_var_count; i++)
                 free_var_ref(rt, var_refs[i]);
-            js_free_rt(rt, var_refs);
+            JS_FreeContext(((JSContext **)var_refs)[-1]);
+            js_free_rt(rt, (JSContext **)var_refs - 1);
         }
         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
     }
@@ -7784,6 +7811,7 @@ static void js_bytecode_function_mark(JSRuntime *rt, JSValueConst val,
     }
     if (b) {
         if (var_refs) {
+            mark_func(rt, &((JSContext **)var_refs)[-1]->header);
             for(i = 0; i < b->closure_var_count; i++) {
                 JSVarRef *var_ref = var_refs[i];
                 /* Detached var_refs are GC objects; open var_refs are GC
@@ -8120,8 +8148,6 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
             for(i = 0; i < b->cpool_count; i++) {
                 JS_MarkValue(rt, b->cpool[i], mark_func);
             }
-            if (b->realm)
-                mark_func(rt, &b->realm->header);
         }
         break;
     case JS_GC_OBJ_TYPE_VAR_REF:
@@ -8376,6 +8402,25 @@ void JS_RunGC(JSRuntime *rt)
 
     /* free the GC objects in a cycle */
     gc_free_cycles(rt);
+
+    /* Lumen patch: a heap that shrank (a page after loading) does not wait
+       for as much garbage as it had at its largest. */
+    size_t size = js_heap_size(rt), limit = size + (size >> 1);
+    rt->malloc_gc_left = size;
+    if (limit < 2 << 20)
+        limit = 2 << 20;
+    if (rt->malloc_gc_threshold != (size_t)-1 && rt->malloc_gc_threshold > limit)
+        rt->malloc_gc_threshold = limit;
+}
+
+/* Lumen patch: bytes that came since the last collection, and what that
+   left. */
+JS_EXTERN size_t JS_GetHeapGrowth(JSRuntime *rt, size_t *left);
+size_t JS_GetHeapGrowth(JSRuntime *rt, size_t *left)
+{
+    size_t size = js_heap_size(rt);
+    *left = rt->malloc_gc_left;
+    return size > rt->malloc_gc_left ? size - rt->malloc_gc_left : 0;
 }
 
 /* Return false if not an object or if the object has already been
@@ -8595,7 +8640,7 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
                 /* home_object: object will be accounted for in list scan */
                 if (var_refs) {
                     s->memory_used_count++;
-                    s->js_func_size += b->closure_var_count * sizeof(*var_refs);
+                    s->js_func_size += (b->closure_var_count + 1) * sizeof(*var_refs);
                     for (i = 0; i < b->closure_var_count; i++) {
                         if (var_refs[i]) {
                             double ref_count = JS_REF_COUNT(var_refs[i]);
@@ -9440,7 +9485,7 @@ static bool lumen_is_toplevel(JSContext *ctx, JSTraceFrame *f)
         return true;
     p = JS_VALUE_GET_OBJ(f->func);
     b = JS_GetFunctionBytecode(f->func);
-    realm = b ? b->realm : p->class_id == JS_CLASS_C_FUNCTION ? p->u.cfunc.realm : ctx;
+    realm = b ? js_func_realm(p) : p->class_id == JS_CLASS_C_FUNCTION ? p->u.cfunc.realm : ctx;
     return JS_IsObject(f->this_obj) &&
         JS_VALUE_GET_OBJ(f->this_obj) == JS_VALUE_GET_OBJ(realm->global_obj);
 }
@@ -20290,11 +20335,11 @@ static JSValue js_closure2(JSContext *ctx, JSValue func_obj,
     p->u.func.function_bytecode = b;
     p->u.func.home_object = NULL;
     p->u.func.var_refs = NULL;
+    var_refs = js_new_func_env(ctx, b->closure_var_count);
+    if (!var_refs)
+        goto fail;
+    p->u.func.var_refs = var_refs;
     if (b->closure_var_count) {
-        var_refs = js_mallocz(ctx, sizeof(var_refs[0]) * b->closure_var_count);
-        if (!var_refs)
-            goto fail;
-        p->u.func.var_refs = var_refs;
         for(i = 0; i < b->closure_var_count; i++) {
             JSClosureVar *cv = &b->closure_var[i];
             JSVarRef *var_ref;
@@ -20898,7 +20943,7 @@ JSContext *JS_GetCallerRealm(JSContext *ctx)
             JSObject *p = JS_VALUE_GET_OBJ(sf->cur_func);
             if (js_class_has_bytecode(p->class_id) &&
                 !p->u.func.function_bytecode->is_platform)
-                return p->u.func.function_bytecode->realm;
+                return js_func_realm(p);
         }
     }
     return NULL;
@@ -21002,14 +21047,11 @@ static JSValue lumen_clone_function(JSContext *ctx, JSObject *f)
     p = JS_VALUE_GET_OBJ(obj);
     p->u.func.home_object = NULL;
     p->u.func.var_refs = NULL;
-    p->u.func.function_bytecode = NULL;
-    if (b->closure_var_count) {
-        p->u.func.var_refs = js_mallocz(ctx, sizeof(JSVarRef *) * b->closure_var_count);
-        if (!p->u.func.var_refs)
-            goto fail;
-    }
     p->u.func.function_bytecode = b;
     js_dup(JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
+    p->u.func.var_refs = js_new_func_env(js_func_realm(f), b->closure_var_count);
+    if (!p->u.func.var_refs)
+        goto fail;
     for(i = 0; i < b->closure_var_count; i++) {
         p->u.func.var_refs[i] = f->u.func.var_refs[i];
         JS_REF_COUNT(p->u.func.var_refs[i])++;
@@ -21542,7 +21584,7 @@ static no_inline void lumen_keep_member(JSContext *ctx, JSShapeProperty *prs, JS
         JSObject *list;
         if (!old[i] || !old[i]->is_member || !js_class_has_bytecode(old[i]->class_id))
             continue;
-        realm = old[i]->u.func.function_bytecode->realm;
+        realm = js_func_realm(old[i]);
         if (JS_IsUndefined(realm->replaced_members)) {
             JSValue array = JS_NewArray(realm);
             if (JS_IsException(array)) {
@@ -21667,7 +21709,7 @@ static no_inline int lumen_refuse_call(JSContext *ctx, JSObject *f, JSValueConst
                                        int argc, JSValueConst *argv, int needed,
                                        bool construct, bool receiver, JSValue *pret)
 {
-    JSContext *realm = f->u.func.function_bytecode->realm;
+    JSContext *realm = js_func_realm(f);
     JSObject *home = f->u.func.home_object;
     JSObject *other = NULL;
     JSString *name = lumen_own_string(f, JS_ATOM_name), *of;
@@ -21760,7 +21802,7 @@ static force_inline int lumen_check_member(JSContext *ctx, JSObject *f, JSValueC
         if (!home->is_constructor) {
             JSValueConst obj = this_obj;
             if (JS_IsUndefined(obj) || JS_IsNull(obj))
-                obj = f->u.func.function_bytecode->realm->global_obj;
+                obj = js_func_realm(f)->global_obj;
             receiver = JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT ||
                 (JS_VALUE_GET_OBJ(obj)->class_id == JS_CLASS_PROXY &&
                  !lumen_is_platform_proxy(JS_VALUE_GET_OBJ(obj))) ||
@@ -22001,7 +22043,7 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
             sf = &s->frame;
             p = JS_VALUE_GET_OBJ(sf->cur_func);
             b = p->u.func.function_bytecode;
-            ctx = b->realm;
+            ctx = js_func_realm(p);
             var_refs = p->u.func.var_refs;
             local_buf = arg_buf = sf->arg_buf;
             var_buf = sf->var_buf;
@@ -22037,7 +22079,7 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
     if (b->is_platform && JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT &&
         unlikely(JS_VALUE_GET_OBJ(this_obj)->is_adopted) &&
         !(flags & JS_CALL_FLAG_CONSTRUCTOR)) {
-        JSValue twin = lumen_adopted_twin(b->realm, func_obj, this_obj);
+        JSValue twin = lumen_adopted_twin(js_func_realm(p), func_obj, this_obj);
         if (JS_IsException(twin))
             return twin;
         if (!JS_IsUndefined(twin)) {
@@ -22098,7 +22140,7 @@ static JS_CALL_UNGUARDED JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_c
     sf->cur_pc = NULL;
     sf->prev_frame = rt->current_stack_frame;
     rt->current_stack_frame = sf;
-    ctx = b->realm; /* set the current realm */
+    ctx = js_func_realm(p); /* set the current realm */
 
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_STEP
     if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_STEP))
@@ -24996,11 +25038,7 @@ static JSContext *JS_GetFunctionRealm(JSContext *ctx, JSValueConst func_obj)
     case JS_CLASS_GENERATOR_FUNCTION:
     case JS_CLASS_ASYNC_FUNCTION:
     case JS_CLASS_ASYNC_GENERATOR_FUNCTION:
-        {
-            JSFunctionBytecode *b;
-            b = p->u.func.function_bytecode;
-            realm = b->realm;
-        }
+        realm = js_func_realm(p);
         break;
     case JS_CLASS_PROXY:
         {
@@ -36031,11 +36069,11 @@ static int js_create_module_bytecode_function(JSContext *ctx, JSModuleDef *m)
     JS_REF_COUNT(b)++;
     p->u.func.home_object = NULL;
     p->u.func.var_refs = NULL;
+    var_refs = js_new_func_env(ctx, b->closure_var_count);
+    if (!var_refs)
+        goto fail;
+    p->u.func.var_refs = var_refs;
     if (b->closure_var_count) {
-        var_refs = js_mallocz(ctx, sizeof(var_refs[0]) * b->closure_var_count);
-        if (!var_refs)
-            goto fail;
-        p->u.func.var_refs = var_refs;
 
         /* create the global variables. The other variables are
            imported from other modules */
@@ -41927,7 +41965,6 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     b->super_allowed = fd->super_allowed;
     b->arguments_allowed = fd->arguments_allowed;
     b->backtrace_barrier = fd->backtrace_barrier;
-    b->realm = JS_DupContext(ctx);
 
     add_gc_object(ctx->rt, &b->header, JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
 
@@ -41969,9 +42006,6 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
         JSClosureVar *cv = &b->closure_var[i];
         JS_FreeAtomRT(rt, cv->var_name);
     }
-    if (b->realm)
-        JS_FreeContext(b->realm);
-
     JS_FreeAtomRT(rt, b->func_name);
     JS_FreeAtomRT(rt, b->inferred_prefix);
     JS_FreeAtomRT(rt, b->filename);
@@ -43147,6 +43181,135 @@ static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
     JS_FreeCString(ctx, str);
     return ret;
 
+}
+
+/* Lumen patch: the realms of a runtime can share compiled code. Bytecode is
+   never written to once it is made; only the objects of tagged templates in it
+   belong to one realm. */
+static bool lumen_is_shareable(JSContext *ctx, JSFunctionBytecode *b)
+{
+    int i;
+    if (js_check_stack_overflow(ctx->rt, 0))
+        return false;
+    for(i = 0; i < b->cpool_count; i++) {
+        JSValueConst v = b->cpool[i];
+        if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT)
+            return false;
+        if (JS_VALUE_GET_TAG(v) == JS_TAG_FUNCTION_BYTECODE &&
+            !lumen_is_shareable(ctx, JS_VALUE_GET_PTR(v)))
+            return false;
+    }
+    return true;
+}
+
+/* Whether other realms may run a duplicate of the compiled script `code`. */
+JS_EXTERN bool JS_IsShareableCode(JSContext *ctx, JSValueConst code);
+bool JS_IsShareableCode(JSContext *ctx, JSValueConst code)
+{
+    return JS_VALUE_GET_TAG(code) == JS_TAG_FUNCTION_BYTECODE &&
+        lumen_is_shareable(ctx, JS_VALUE_GET_PTR(code));
+}
+
+/* JS_EvalFunction() with a `this`. */
+JS_EXTERN JSValue JS_EvalFunctionThis(JSContext *ctx, JSValue code, JSValueConst this_obj);
+JSValue JS_EvalFunctionThis(JSContext *ctx, JSValue code, JSValueConst this_obj)
+{
+    return JS_EvalFunctionInternal(ctx, code, this_obj, NULL, NULL);
+}
+
+/* What the compiler fills in. */
+static bool lumen_copy_module(JSContext *ctx, JSModuleDef *to, const JSModuleDef *from)
+{
+    int i;
+#define COPY(list) \
+    if (from->list ## _count) { \
+        to->list = js_mallocz(ctx, sizeof(to->list[0]) * from->list ## _count); \
+        if (!to->list) \
+            return false; \
+        to->list ## _size = from->list ## _count; \
+    }
+    COPY(req_module_entries)
+    COPY(export_entries)
+    COPY(star_export_entries)
+    COPY(import_entries)
+#undef COPY
+    for(i = 0; i < from->req_module_entries_count; i++) {
+        to->req_module_entries[i].module_name =
+            JS_DupAtom(ctx, from->req_module_entries[i].module_name);
+        to->req_module_entries[i].attributes = JS_UNDEFINED;
+    }
+    to->req_module_entries_count = from->req_module_entries_count;
+    for(i = 0; i < from->export_entries_count; i++) {
+        const JSExportEntry *f = &from->export_entries[i];
+        JSExportEntry *t = &to->export_entries[i];
+        t->export_type = f->export_type;
+        if (f->export_type == JS_EXPORT_TYPE_LOCAL)
+            t->u.local.var_idx = f->u.local.var_idx;
+        else
+            t->u.req_module_idx = f->u.req_module_idx;
+        t->local_name = JS_DupAtom(ctx, f->local_name);
+        t->export_name = JS_DupAtom(ctx, f->export_name);
+    }
+    to->export_entries_count = from->export_entries_count;
+    for(i = 0; i < from->star_export_entries_count; i++)
+        to->star_export_entries[i].req_module_idx = from->star_export_entries[i].req_module_idx;
+    to->star_export_entries_count = from->star_export_entries_count;
+    for(i = 0; i < from->import_entries_count; i++) {
+        to->import_entries[i] = from->import_entries[i];
+        JS_DupAtom(ctx, from->import_entries[i].import_name);
+    }
+    to->import_entries_count = from->import_entries_count;
+    to->has_tla = from->has_tla;
+    to->func_obj = js_dup(from->func_obj);
+    return true;
+}
+
+/* The code of `m`, which was just compiled, for JS_NewModuleOfCode() in other
+   realms of the runtime; NULL if they cannot have it. It is a module in no
+   realm's list. */
+JS_EXTERN JSModuleDef *JS_GetModuleCode(JSContext *ctx, JSModuleDef *m);
+JSModuleDef *JS_GetModuleCode(JSContext *ctx, JSModuleDef *m)
+{
+    JSModuleDef *code;
+    int i;
+
+    if (!JS_IsShareableCode(ctx, m->func_obj))
+        return NULL;
+    for(i = 0; i < m->req_module_entries_count; i++) {
+        if (!JS_IsUndefined(m->req_module_entries[i].attributes))
+            return NULL;
+    }
+    code = js_new_module_def(ctx, JS_DupAtom(ctx, m->module_name));
+    if (code) {
+        list_del(&code->link);
+        init_list_head(&code->link);
+        if (lumen_copy_module(ctx, code, m))
+            return code;
+        js_free_module_def(ctx, code);
+    }
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    return NULL;
+}
+
+JS_EXTERN void JS_FreeModuleCode(JSContext *ctx, JSModuleDef *code);
+void JS_FreeModuleCode(JSContext *ctx, JSModuleDef *code)
+{
+    js_free_module_def(ctx, code);
+}
+
+/* Like compiling the module again. */
+JS_EXTERN JSValue JS_NewModuleOfCode(JSContext *ctx, JSModuleDef *code);
+JSValue JS_NewModuleOfCode(JSContext *ctx, JSModuleDef *code)
+{
+    JSModuleDef *m = js_new_module_def(ctx, JS_DupAtom(ctx, code->module_name));
+    if (!m)
+        return JS_EXCEPTION;
+    if (!lumen_copy_module(ctx, m, code) || js_resolve_module(ctx, m) < 0) {
+        js_unresolve_modules(ctx, m);
+        js_free_module_def(ctx, m);
+        return JS_EXCEPTION;
+    }
+    return JS_NewModuleValue(ctx, m);
 }
 
 /* Lumen patch: `hook` runs for the argument of this realm's direct and
@@ -44805,7 +44968,6 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
     bc_read_trace(s, "}\n");
 
  nodebug:
-    b->realm = JS_DupContext(ctx);
     return obj;
 
  fail:
@@ -64321,6 +64483,9 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
     abuf->shared = (class_id == JS_CLASS_SHARED_ARRAY_BUFFER);
     abuf->opaque = opaque;
     abuf->realloc_func = realloc_func;
+    abuf->outside = !alloc_flag && realloc_func &&
+        realloc_func != js_array_buffer_realloc ? len : 0;
+    rt->outside += abuf->outside;
     if (alloc_flag && buf)
         memcpy(abuf->data, buf, len);
     JS_SetOpaqueInternal(obj, abuf);
@@ -64329,6 +64494,13 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
     JS_FreeValue(ctx, obj);
     js_free(ctx, abuf);
     return JS_EXCEPTION;
+}
+
+/* Lumen patch: the buffer let go of its bytes. */
+static void js_array_buffer_uncount(JSRuntime *rt, JSArrayBuffer *abuf)
+{
+    rt->outside -= abuf->outside;
+    abuf->outside = 0;
 }
 
 static void *js_array_buffer_realloc(JSRuntime *rt, void *opaque, void *ptr,
@@ -64447,6 +64619,7 @@ static void js_array_buffer_finalizer(JSRuntime *rt, JSValueConst val)
     struct list_head *el, *el1;
 
     if (abuf) {
+        js_array_buffer_uncount(rt, abuf);
         /* The ArrayBuffer finalizer may be called before the typed
            array finalizers using it, so abuf->array_list is not
            necessarily empty. */
@@ -64575,6 +64748,7 @@ void JS_DetachArrayBuffer(JSContext *ctx, JSValueConst obj)
 
     if (!abuf || abuf->detached)
         return;
+    js_array_buffer_uncount(ctx->rt, abuf);
     if (abuf->realloc_func) {
         abuf->realloc_func(ctx->rt, abuf->opaque, abuf->data, 0);
         /* The backing data has been released. Do not release it again when
@@ -64782,6 +64956,7 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
             memset(bs + old_len, 0, new_len - old_len);
     }
     /* neuter the source */
+    js_array_buffer_uncount(ctx->rt, abuf);
     abuf->data = NULL;
     abuf->byte_length = 0;
     abuf->detached = true;
@@ -68815,7 +68990,7 @@ static JSValue js_callsite_get(JSContext *ctx, JSValueConst this_val,
         if (csd->strict)
             return JS_UNDEFINED;
         if (lumen_is_toplevel(ctx, f))
-            return js_dup(b->realm->global_obj);
+            return js_dup(js_func_realm(JS_VALUE_GET_OBJ(f->func))->global_obj);
         return js_dup(f->this_obj);
     case CALLSITE_FUNCTION_NAME:
         s = lumen_func_name(ctx, f->func);

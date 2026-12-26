@@ -1067,6 +1067,7 @@ fn masked(color: Color, mask: MaskImage) -> ComputedStyle {
             position_y: LengthPercentage::Percent(0.5),
             repeat_x: false,
             repeat_y: false,
+            density: 1.0,
         })),
         ..bg(color)
     }
@@ -1308,6 +1309,7 @@ fn wikipedia_icon_end_to_end() {
             position_y: LengthPercentage::Percent(0.5),
             repeat_x: false,
             repeat_y: false,
+            density: 1.0,
         })),
         ..masked(dark, MaskImage::Url(Arc::new(url(ICON))))
     };

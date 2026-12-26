@@ -31,15 +31,64 @@ p::before { content: "x" counter(n); counter-increment: n } p::first-letter { fl
 <div class=c><p>some words to break in columns, some more<br>and more</p><div class=a>abs</div></div>
 <table><caption>c</caption><tr><td rowspan=2>1</td><td colspan=3>2</td></tr><tr><td>3</td></tr></table>
 <div class=t dir=rtl>&#x5D0;&#x5D1; abc<ul><li>1<li>2</ul></div><div class=v>vertical</div><div class=r></div>
-<select><option>a</select><textarea rows=2></textarea><details open><summary>s</summary>d</details><p class=k>end</p>"#;
+<select><option>a</select><textarea rows=2></textarea><details open><summary>s</summary>d</details><p class=k>end</p>
+<math display=block><mo>(</mo><mfrac><mi>a</mi><msqrt><mi>b</mi></msqrt></mfrac><mo>)</mo><munderover><mo>∑</mo><mi>i</mi><mn>9</mn></munderover>
+<mmultiscripts><mi>X</mi><mi>a</mi><mi>b</mi><mprescripts/><mi>c</mi><mi>d</mi></mmultiscripts><mover><mrow><mi>a</mi></mrow><mo>→</mo></mover>
+<mtable><mtr><mtd><mn>1</mn></mtd></mtr></mtable><mroot><mi>x</mi><mspace width=1em /></mroot></math>"#;
 
 const WORDS: &[&str] = &[
-    "<div class=f>", "<div class=g>", "<div class=c>", "<div class=a>", "<div class=l>", "<div class=v>",
-    "<div class=t>", "<p class=s>", "</div>", "<table>", "<td>", "<tr>", "<span>", "display: ", "contents",
-    "inline-flex", "table-cell", "inline-block", "none", "float: left;", "position: fixed;", "width: ",
-    "height: 100%;", "1e9px", "-5px", "1000000%", "calc(1px / 0)", "span 99999", "rowspan=65534", "colspan=1000",
-    "min-content", "max-content", "fit-content", "auto", "0", "1fr", "columns: 1000;", "margin: -1e30px;",
-    "font-size: 1e30px;", "line-height: 0;", "overflow: hidden;", "contain: strict;", "\u{202E}", " ", "\u{AD}",
+    "<math>",
+    "<mrow>",
+    "<msup>",
+    "<mo>",
+    "<munder>",
+    "scriptlevel=99",
+    "minsize=1e9em",
+    "<div class=f>",
+    "<div class=g>",
+    "<div class=c>",
+    "<div class=a>",
+    "<div class=l>",
+    "<div class=v>",
+    "<div class=t>",
+    "<p class=s>",
+    "</div>",
+    "<table>",
+    "<td>",
+    "<tr>",
+    "<span>",
+    "display: ",
+    "contents",
+    "inline-flex",
+    "table-cell",
+    "inline-block",
+    "none",
+    "float: left;",
+    "position: fixed;",
+    "width: ",
+    "height: 100%;",
+    "1e9px",
+    "-5px",
+    "1000000%",
+    "calc(1px / 0)",
+    "span 99999",
+    "rowspan=65534",
+    "colspan=1000",
+    "min-content",
+    "max-content",
+    "fit-content",
+    "auto",
+    "0",
+    "1fr",
+    "columns: 1000;",
+    "margin: -1e30px;",
+    "font-size: 1e30px;",
+    "line-height: 0;",
+    "overflow: hidden;",
+    "contain: strict;",
+    "\u{202E}",
+    " ",
+    "\u{AD}",
 ];
 
 fn page(html: &str) {
@@ -78,6 +127,19 @@ fn page(html: &str) {
     for at in 0..5 {
         tree.hit_test(Point::new(at as f32 * 170.0, at as f32 * 90.0));
     }
+}
+
+/// Each level more than doubled the work.
+#[test]
+fn grids_in_subgrids_in_grids_are_quick() {
+    let style = "<style>.g { display: grid } .s { grid-column: 2 / span 3; display: grid; \
+                 grid-template-columns: subgrid }</style>";
+    let start = std::time::Instant::now();
+    page(&format!(
+        "{style}{}",
+        "<div class=g><div class=s>x".repeat(24)
+    ));
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
 
 lumen_damage::checks! {

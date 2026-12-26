@@ -102,7 +102,8 @@ pub(crate) fn element_source(
     if el.is("object") || el.is("embed") {
         // (Also once it failed: that is known by its source.)
         return match doc.embedded_source(id)? {
-            Embedded::Image(url) => Some((ImageSource::no_cors(url), 1.0)),
+            // (Of a document of its own, for its size.)
+            Embedded::Image(url) | Embedded::Svg(url) => Some((ImageSource::no_cors(url), 1.0)),
             _ => None,
         };
     }
@@ -115,6 +116,32 @@ pub(crate) fn element_source(
     Some((ImageSource { url, cross_origin }, density))
 }
 
+/// The `<source>` of its `<picture>` that `img` shows: the first match
+/// before it.
+pub(crate) fn picture_source(
+    doc: &Document,
+    img: NodeId,
+    media: &MediaContext,
+    style: &dyn StyleEngine,
+) -> Option<NodeId> {
+    let picture = doc.node(img).parent()?;
+    if !doc.element(picture)?.is("picture") || !doc.element(img)?.is("img") {
+        return None;
+    }
+    doc.children(picture).take_while(|&c| c != img).find(|&c| {
+        doc.element(c).is_some_and(|source| {
+            source.is("source")
+                && source
+                    .attr("media")
+                    .is_none_or(|m| media_ok(m, media, style))
+                && source.attr("type").is_none_or(type_supported)
+                && source
+                    .attr("srcset")
+                    .is_some_and(|s| !parse_srcset(s).is_empty())
+        })
+    })
+}
+
 /// The URL `img` should display and its density, or `None` when it has no
 /// usable source.
 fn choose_source(
@@ -124,44 +151,13 @@ fn choose_source(
     style: &dyn StyleEngine,
 ) -> Option<(Url, f32)> {
     let el = doc.element(img)?;
-    let in_picture = doc
-        .node(img)
-        .parent()
-        .is_some_and(|p| doc.element(p).is_some_and(|e| e.is("picture")));
-    if in_picture {
-        // `<source>` siblings before the `<img>`, first match wins.
-        let mut sibling = doc
-            .node(img)
-            .parent()
-            .and_then(|p| doc.node(p).first_child());
-        while let Some(id) = sibling {
-            if id == img {
-                break;
-            }
-            sibling = doc.node(id).next_sibling();
-            let Some(source) = doc.element(id).filter(|e| e.is("source")) else {
-                continue;
-            };
-            let Some(srcset) = source.attr("srcset") else {
-                continue;
-            };
-            if source
-                .attr("media")
-                .is_some_and(|m| !media_ok(m, media, style))
-            {
-                continue;
-            }
-            if source.attr("type").is_some_and(|t| !type_supported(t)) {
-                continue;
-            }
-            let candidates = parse_srcset(srcset);
-            if candidates.is_empty() {
-                continue;
-            }
-            let size = source_size(source.attr("sizes"), media, style);
-            return pick(&candidates, size, media.device_pixel_ratio)
-                .and_then(|(u, density)| Some((resolve(doc, u)?, density)));
-        }
+    if let Some(id) = picture_source(doc, img, media, style)
+        && let Some(source) = doc.element(id)
+    {
+        let candidates = parse_srcset(source.attr("srcset").unwrap_or(""));
+        let size = source_size(source.attr("sizes"), media, style);
+        return pick(&candidates, size, media.device_pixel_ratio)
+            .and_then(|(u, density)| Some((resolve(doc, u)?, density)));
     }
     let mut candidates = el.attr("srcset").map(parse_srcset).unwrap_or_default();
     if let Some(src) = el.attr("src").filter(|s| !s.trim().is_empty()) {

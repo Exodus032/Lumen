@@ -124,7 +124,7 @@ impl FrameSpec {
         if el.namespace != lumen_common::dom::Namespace::Html {
             return None;
         }
-        if let Some(Embedded::Frame(src)) = doc.embedded(id) {
+        if let Some(Embedded::Frame(src) | Embedded::Svg(src)) = doc.embedded(id) {
             let spec = FrameSpec {
                 src: src.as_str().to_owned(),
                 srcdoc: None,
@@ -781,6 +781,11 @@ impl Engine {
                 let _ = rt.commands.send(EngineCommand::Wake);
             }
         }
+    }
+
+    /// Whether anybody can see the document.
+    pub(crate) fn seen(&self) -> bool {
+        self.visible && self.in_view.shown
     }
 
     /// Whether the document gets rendering updates.

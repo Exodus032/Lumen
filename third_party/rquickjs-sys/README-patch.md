@@ -458,6 +458,35 @@ whether a slash starts a regular expression. It took one after a variable
 named `of` (`(a, of/s)`, common in minified code) and after a keyword that is
 a property name (`a.in / 2`), and the script did not parse (tldraw).
 
+## Compiled code belongs to no realm
+
+`JSFunctionBytecode` had a pointer to the realm that compiled it, so every
+frame needed its own copy of a library's functions. The realm is now with each
+closure, in front of its variable references (`js_new_func_env()`,
+`js_func_realm()`); bytecode never changes after it was made. The size is the
+same: 8 bytes less for a function, 8 more for a closure. New calls:
+
+- `JS_IsShareableCode()`: false for code with a tagged template, whose object
+  belongs to a realm.
+- `JS_EvalFunctionThis()`: `JS_EvalFunction()` with a `this`.
+- `JS_GetModuleCode()`, `JS_FreeModuleCode()`, `JS_NewModuleOfCode()`: a module
+  of its own, with its own bindings, from another realm's compiled module.
+
+`crates/script/src/code.rs` uses them. Pinned by
+`crates/shell/tests/shared_code.rs`.
+
+## When to collect
+
+`JS_RunGC()` lowers the threshold of the next automatic collection to 1.5
+times what is left: after a large load it stayed where the largest heap had
+put it. `JS_GetHeapGrowth()` returns what came since the last collection.
+
+`JS_NewArrayBuffer()` takes bytes that the embedder allocated: the body of a
+response, a piece of a video. Upstream counts only the small header, so a page
+that streams video held hundreds of megabytes before it was collected. They
+now count (`JSRuntime.outside`) for as long as the buffer has them; the memory
+limit does not include them. Pinned by `crates/script/tests/engine_memory.rs`.
+
 ## Prefetching in the cycle collector
 
 Marking follows references to objects all over the heap, so nearly every one

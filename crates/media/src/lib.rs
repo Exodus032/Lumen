@@ -38,6 +38,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod accel;
 pub mod audio;
 pub mod av1;
 #[cfg(windows)]

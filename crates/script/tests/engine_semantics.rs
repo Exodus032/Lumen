@@ -233,6 +233,12 @@ fn overflow_frames_and_weak_references() {
 fn division_in_parentheses() {
     let mut f = fixture();
     assert_eq!(f.eval("((of, s) => (1, of/s) + (of/s))(6, 2)"), "6");
-    assert_eq!(f.eval("(a => (a.in/2) + (a?.return/2/1))({ in: 4, return: 8 })"), "6");
-    assert_eq!(f.eval("(() => { let n = 0; for (const x of /a/g.exec('a')) n++; return n; })()"), "1");
+    assert_eq!(
+        f.eval("(a => (a.in/2) + (a?.return/2/1))({ in: 4, return: 8 })"),
+        "6"
+    );
+    assert_eq!(
+        f.eval("(() => { let n = 0; for (const x of /a/g.exec('a')) n++; return n; })()"),
+        "1"
+    );
 }

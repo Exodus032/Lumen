@@ -6550,6 +6550,20 @@ function dragMarkup(el) {
 const PLATFORM = ['text/plain', 'text/uri-list', 'text/html'];
 const targetTypes = items => { const own = [...items.keys()]; return [...PLATFORM.filter(t => items.has(t)), ...own.filter(t => !PLATFORM.includes(t))]; };
 const dragFlat = flat => { const items = new Map(); for (let i = 1; i < flat.length; i += 2) items.set(flat[i], flat[i + 1]); return items; };
+// What is dropped: files, and each folder as an empty one with the files
+// below it in `trees`.
+function droppedFiles(k, all) {
+  const trees = k.trees = new Map();
+  k.files = [];
+  for (const f of all) {
+    const rel = f.webkitRelativePath;
+    if (!rel) { k.files.push(f); continue; }
+    const name = rel.slice(0, rel.indexOf('/'));
+    let folder = k.files.find(d => trees.has(d) && d.name === name);
+    if (!folder) { folder = new G.File([], name); trees.set(folder, []); k.files.push(folder); }
+    trees.get(folder).push(f);
+  }
+}
 // `fileDrag`: the number of a drag from elsewhere (0 for one of this
 // document): files of the OS, or what a document around this frame lets go
 // over it.
@@ -6569,6 +6583,12 @@ I.dragData = (type, targetId, fileDrag) => {
       dragStore.items.set('text/uri-list', url);
       if (link) dragStore.items.set('text/plain', url);
       dragStore.items.set('text/html', dragMarkup(src));
+    } else if (src && src.nodeType === 3) {
+      // The selected text.
+      const s = G.getSelection(), box = document.createElement('div');
+      for (let i = 0; i < s.rangeCount; i++) box.appendChild(s.getRangeAt(i).cloneContents());
+      dragStore.items.set('text/html', box.innerHTML);
+      dragStore.items.set('text/plain', String(s));
     }
   }
   const d = new DataTransfer();
@@ -6577,7 +6597,7 @@ I.dragData = (type, targetId, fileDrag) => {
   k.drag = dragStore;
   if (type === 'drop') {
     k.items = dragFlat(forms().dragItems());
-    if (fileDrag) { I.loadChunk('net'); k.files = forms().dragFiles().map(I.hostFile); }
+    if (fileDrag) { I.loadChunk('net'); droppedFiles(k, forms().dragFiles().map(I.hostFile)); }
   }
   k.target = type !== 'dragstart' && type !== 'drag' && type !== 'dragend';
   k.mode = type === 'dragstart' ? 'rw' : type === 'drop' ? 'ro' : 'protected';
@@ -6603,6 +6623,8 @@ I.dragDone = (type, ev, canceled, targetId) => {
     forms().dragOperation(store.op);
     return store.op !== 'none';
   }
+  // Only the listeners of a `drop` may read it.
+  if (type === 'drop') { const k = ev.dataTransfer[KEY]; k.items = new Map(); k.files = []; k.drag = { ...store, items: k.items, fileTypes: [] }; k.mode = 'protected'; }
   if (type === 'dragend') dragStore = null;
   return canceled;
 };
@@ -7724,7 +7746,7 @@ I.trustedInit = (kind, type, d, targetId, sp) => {
   if (kind === 'wheel') return [I.WheelEvent, I.wheelInit(d, sp)];
   if (kind === 'snap') return [SnapEvent, { snapTargetBlock: d.block == null ? null : I.wrap(d.block), snapTargetInline: d.inline == null ? null : I.wrap(d.inline) }];
   if (kind === 'drag' && (type === 'dragend' || type === 'drop')) I.dragOp(d.operation);
-  if (kind === 'drag') return [I.DragEvent, { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.sx, screenY: d.sy, button: 0, buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, detail: 0, which: 1, dataTransfer: I.dragData(type, targetId, d.fileDrag) }];
+  if (kind === 'drag') return [I.DragEvent, { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.sx, screenY: d.sy, button: 0, buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, detail: 0, which: 1, relatedTarget: I.wrap(d.related), dataTransfer: I.dragData(type, targetId, d.fileDrag) }];
   if (kind === 'focus') return [I.FocusEvent, { relatedTarget: I.wrap(d.related) }];
   if (kind === 'input') return [I.InputEvent, { data: d.data ?? null, inputType: d.inputType, isComposing: d.composing }];
   if (kind === 'composition') return [CompositionEvent, { data: d.data }];

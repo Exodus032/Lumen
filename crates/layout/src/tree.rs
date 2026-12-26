@@ -81,6 +81,8 @@ pub(crate) enum BoxKind {
     /// Form control (`<input>` except `hidden`, `<textarea>`, `<select>`):
     /// an atomic, replaced-like box with an anonymous inner text box.
     Control(Box<ControlBox>),
+    /// A `<math>`, laid out already ([`crate::math`]).
+    Math(Box<crate::math::MathBox>),
     /// Table wrapper box: captions plus the table grid box (our table layout).
     TableWrapper,
     /// Table grid box: row groups → rows → cells (our table layout).
@@ -101,6 +103,15 @@ pub(crate) struct RubyColumn {
     /// The line may break before and after it.
     pub break_before: bool,
     pub break_after: bool,
+}
+
+/// What a box is asked for while a grid sizes its tracks with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sizing {
+    /// How wide it wants to be; heights do not matter.
+    Columns,
+    /// How large it gets, but not where its contents go.
+    Rows,
 }
 
 #[derive(Debug)]
@@ -134,6 +145,8 @@ pub(crate) struct BoxNode {
     /// Some computation returned out-of-flow descendants it does not
     /// contain: never recorded.
     pub escapes: bool,
+    /// The tracks of a grid are being sized with it ([`crate::subgrid`]).
+    pub sizing: Option<Sizing>,
     /// A ruby column: the annotation is its first child, or its last one
     /// under the base.
     pub ruby: Option<RubyColumn>,
@@ -166,6 +179,7 @@ impl BoxNode {
             calls: (NO_CALL, NO_CALL),
             in_context: false,
             escapes: false,
+            sizing: None,
             ruby: None,
             counters_cross: false,
         }
@@ -376,6 +390,14 @@ impl BoxTree {
                 return LayoutOutput::from_outer_size(own.size);
             }
         }
+        match node.sizing {
+            Some(Sizing::Columns) if let Some(width) = inputs.known_dimensions.width => {
+                let height = inputs.known_dimensions.height.unwrap_or(0.0);
+                return LayoutOutput::from_outer_size(taffy::Size { width, height });
+            }
+            Some(_) => inputs.run_mode = RunMode::ComputeSize,
+            None => {}
+        }
         let in_context = ctx.is_some();
         compute_cached_layout(self, id, inputs, |tree, id, inputs| {
             let idx = usize::from(id);
@@ -386,6 +408,7 @@ impl BoxTree {
                 BoxKind::Inline(_) => inline::compute_inline(tree, id, inputs, ctx),
                 BoxKind::Replaced(_) => compute_replaced(tree, id, inputs),
                 BoxKind::Control(_) => control::compute_control(tree, id, inputs),
+                BoxKind::Math(_) => compute_math(tree, id, inputs),
                 BoxKind::TableWrapper => table::compute_wrapper(tree, id, inputs),
                 BoxKind::Table(_) => table::compute_table(tree, id, inputs),
                 BoxKind::Columns(_) => crate::columns::compute_columns(tree, id, inputs, ctx),
@@ -444,6 +467,24 @@ impl BoxTree {
             output
         })
     }
+}
+
+/// The box of a formula: as large as that, unless its style says otherwise.
+fn compute_math(tree: &mut BoxTree, id: NodeId, inputs: TaffyInput) -> LayoutOutput {
+    let node = tree.node(id);
+    let BoxKind::Math(math) = &node.kind else {
+        unreachable!("compute_math on another box")
+    };
+    let calc = |v, b| tree.resolve_calc_value(v, b);
+    let mut out = taffy::compute_leaf_layout(inputs, &node.taffy, calc, |known, _| taffy::Size {
+        width: known.width.unwrap_or(math.width),
+        height: known.height.unwrap_or(math.ascent + math.descent),
+    });
+    let basis = inputs.parent_size.width;
+    let above = node.taffy.border.resolve_or_zero(basis, calc).top
+        + node.taffy.padding.resolve_or_zero(basis, calc).top;
+    out.baselines.first = Some(above + math.ascent);
+    out
 }
 
 /// Sizing of replaced elements (CSS 2.2 §10.3.2 / §10.6.2 with the §10.4 constraints).

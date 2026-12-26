@@ -251,6 +251,29 @@ fn films_outlive_their_helper() {
     }
 }
 
+/// The process that decodes on the graphics card ends in the middle: the film
+/// goes on without the card, in the ordinary helper.
+#[test]
+fn a_film_outlives_the_helper_with_the_graphics_card() {
+    lumen_media::accel::enable(true);
+    let decoders = decoders();
+    let mut film = Film::play("count.mp4");
+    film.until("a picture", |film, _| film.shows());
+    if lumen_media::accel::videos() == 0 {
+        eprintln!("skipping: no graphics card decodes video in a helper here");
+        return;
+    }
+    let starts = decoders.media.starts();
+    end(&decoders.video);
+    film.until("the ordinary helper", |_, _| {
+        lumen_media::accel::videos() == 0 && decoders.media.process_id().is_some()
+    });
+    film.until("the end", |_, events| {
+        events.iter().any(|e| matches!(e, PlayerEvent::Ended))
+    });
+    assert!(decoders.media.starts() >= starts);
+}
+
 fn pdf() -> Vec<u8> {
     let content = "0 0 0 rg 0 0 36 36 re f";
     let objects = [

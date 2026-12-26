@@ -3192,6 +3192,11 @@ impl Ctx<'_> {
         if rect.is_empty() || !opacity.is_finite() || opacity <= 0.0 {
             return;
         }
+        // (Whoever asks a surface for its picture says that somebody looks:
+        // a decoder would run for a video far below the screen.)
+        if self.map(rect).bounds().intersect(clip.rect).is_empty() {
+            return;
+        }
         let fitted = |(width, height): (u32, u32)| {
             object_fit_rect(*rect, (width as f32, height as f32), fit, position)
         };
@@ -4789,7 +4794,8 @@ fn blur_reduced(buf: &mut [u8], w: usize, h: usize, sigma: f32, step: usize) {
     let variance = (sigma / step_f).powi(2) - 0.25;
     // Three boxes of odd widths whose variances add up to it.
     let ideal = (4.0 * variance + 1.0).sqrt();
-    let narrow = (((ideal - 1.0) / 2.0) as usize).max(1);
+    // (Wider ones change nothing more, and their sums must fit.)
+    let narrow = (((ideal - 1.0) / 2.0) as usize).clamp(1, 4096);
     let wl = (2 * narrow + 1) as f32;
     let narrow_boxes = ((12.0 * variance - 3.0 * wl * wl - 12.0 * wl - 9.0) / (-4.0 * wl - 4.0))
         .round()

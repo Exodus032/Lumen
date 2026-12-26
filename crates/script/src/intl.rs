@@ -665,8 +665,13 @@ mod backend {
             return Some((name, used));
         }
         // Names newer than the data of Windows, and what they are there.
-        // (Ürümqi: a zone of the same offset.)
-        const NEWER: [(&str, &str, &str); 3] = [
+        // (Ürümqi and Juárez: a zone with the same clock today.)
+        const NEWER: [(&str, &str, &str); 4] = [
+            (
+                "America/Ciudad_Juarez",
+                "America/Ciudad_Juarez",
+                "America/Denver",
+            ),
             ("Europe/Kyiv", "Europe/Kiev", "Europe/Kiev"),
             ("Asia/Urumqi", "Asia/Urumqi", "Asia/Thimphu"),
             ("Asia/Kashgar", "Asia/Urumqi", "Asia/Thimphu"),
@@ -861,9 +866,12 @@ mod backend {
          -> Result<Vec<String>> {
             CACHE.with(|c| c.borrow_mut().segment(&ctx, &locale, &granularity, &input))
         });
-        def!("timeZone", |tz: String| -> crate::natives::Nullable<Vec<String>> {
-            crate::natives::Nullable(time_zone(&tz).map(|(name, used)| vec![name, used]))
-        });
+        def!(
+            "timeZone",
+            |tz: String| -> crate::natives::Nullable<Vec<String>> {
+                crate::natives::Nullable(time_zone(&tz).map(|(name, used)| vec![name, used]))
+            }
+        );
         def!("canonicalize", |ctx: Ctx<'js>,
                               tags: Vec<String>|
          -> Result<Vec<String>> {
@@ -1625,13 +1633,7 @@ mod backend {
             let mut buf = Buf::new();
             let mut e = U_ZERO_ERROR;
             let n = unsafe {
-                udat_toPattern(
-                    fmt,
-                    0,
-                    buf.data.as_mut_ptr(),
-                    buf.data.len() as i32,
-                    &mut e,
-                )
+                udat_toPattern(fmt, 0, buf.data.as_mut_ptr(), buf.data.len() as i32, &mut e)
             };
             buf.string(n)
         }

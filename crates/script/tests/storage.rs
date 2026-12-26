@@ -274,6 +274,10 @@ fn databases_open_in_turn() {
            }"#,
     );
     let done = |f: &Fixture| f.host.borrow().logs().len() >= 4;
-    assert!(f.pump_until(Duration::from_secs(10), done), "{:?}", f.errors());
+    assert!(
+        f.pump_until(Duration::from_secs(10), done),
+        "{:?}",
+        f.errors()
+    );
     assert_eq!(f.host.borrow().logs(), ["a upgrade", "a s", "b s", "c s"]);
 }

@@ -78,6 +78,8 @@ mod generated;
 mod incremental;
 mod inline;
 mod inline_build;
+mod math;
+mod mathops;
 mod memo;
 mod subgrid;
 mod subtree;
