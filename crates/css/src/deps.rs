@@ -35,7 +35,9 @@ use crate::grid::{GridLineSpec, TrackList};
 use crate::hints::{HINT_ATTRS, SVG_HINT_ATTRS, TABLE_CELL_HINT_ATTRS};
 use crate::index::{PreHashed, key};
 use crate::properties::Value;
-use crate::selectors::{AttrSel, Combinator, MatchCtx, Selector, Simple, attr_value_matches, mentions_has};
+use crate::selectors::{
+    AttrSel, Combinator, MatchCtx, Selector, Simple, attr_value_matches, mentions_has,
+};
 use crate::sheet::{Sheet, StyleRule};
 
 /// Position flags: how a change to a key on element `E` can affect matching.
@@ -644,13 +646,7 @@ struct RelaxCache {
 }
 
 impl RelaxCache {
-    fn relaxed(
-        &mut self,
-        sheet: &Sheet,
-        r: &SelRef,
-        structural: bool,
-        all: &Changed,
-    ) -> &Selector {
+    fn relaxed(&mut self, sheet: &Sheet, r: &SelRef, structural: bool, all: &Changed) -> &Selector {
         let key = (
             std::ptr::from_ref(sheet) as usize,
             r.rule,

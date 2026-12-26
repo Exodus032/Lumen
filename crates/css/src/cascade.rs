@@ -54,7 +54,7 @@ use lumen_common::text::{FontDescriptor, TextSystem};
 use crate::keyframes::{ANIMATION_LONGHANDS, Keyframe, TRANSITION_LONGHANDS};
 use crate::motion::{Effect, End, MOp, Motion, MotionProp, MotionValue, Subject, transform_reach};
 
-use crate::customs::CustomMap;
+use crate::customs::{CustomMap, NameSet};
 use crate::deps::{D_SELF, D_SUBTREE, HasAnswers, Invalidation, invalidate};
 use crate::gradient::{KindSpec, RadialSizeSpec};
 use crate::grid::{GridAreas, GridNames, TrackItem, TrackList, TrackSpec};
@@ -254,10 +254,10 @@ struct DocCache {
     /// Lets a restyle tell whether an element's children see different
     /// custom properties / grid line names, without keeping the maps.
     aux: QuickMap<NodeId, (u64, Aux)>,
-    /// Bit per node: the element's (or its pseudo-elements') declarations
-    /// use `var()`/named grid lines or it has a `style` attribute, so a
-    /// change of the inherited [`Aux`] must recompute it.
-    aux_deps: Vec<u64>,
+    /// By node: what the element's (and its pseudo-elements') declarations
+    /// read of the inherited [`Aux`], so whether a change of it must
+    /// recompute the element.
+    aux_deps: Vec<NameSet>,
     /// The base URL styles were resolved against (`style`/`background`).
     base: Url,
     /// The document URL `base` was computed with.
@@ -783,7 +783,7 @@ pub(crate) fn run(
         pseudo_cache: HashMap::new(),
         metrics: RefCell::new(HashMap::new()),
         uses_metrics: Cell::new(false),
-        aux_dep: Cell::new(false),
+        reads: Cell::new(NameSet::NONE),
         container_sizes: input.container_sizes,
         has_cq: Cell::new(false),
         has_scroll_cq: Cell::new(false),
@@ -1244,7 +1244,7 @@ struct Frame {
     tree: Option<NodeId>,
     parent_changed: bool,
     /// The parent's custom properties / grid line names changed.
-    parent_aux_changed: bool,
+    parent_aux: NameSet,
     force: bool,
     visited: bool,
 }
@@ -1297,7 +1297,7 @@ struct Traversal<'a> {
     /// [`DocCache::aux`], updated for every recomputed element.
     store: QuickMap<NodeId, (u64, Aux)>,
     /// [`DocCache::aux_deps`], updated for every recomputed element.
-    aux_deps: Vec<u64>,
+    aux_deps: Vec<NameSet>,
     /// [`CustomMap::fingerprint`] by map address (the maps outlive the pass).
     fingerprints: HashMap<usize, u64>,
     /// Some element became `display: none` (its descendants lose their
@@ -1380,27 +1380,19 @@ impl<'a> Traversal<'a> {
         self.damage = self.damage.max(d);
     }
 
-    fn aux_dep(&self, id: NodeId) -> bool {
-        let i = id.index();
-        self.aux_deps
-            .get(i / 64)
-            .is_some_and(|w| w & (1 << (i % 64)) != 0)
+    fn reads(&self, id: NodeId) -> NameSet {
+        self.aux_deps.get(id.index()).copied().unwrap_or_default()
     }
 
-    fn set_aux_dep(&mut self, id: NodeId, on: bool) {
+    fn set_reads(&mut self, id: NodeId, reads: NameSet) {
         let i = id.index();
-        if i / 64 >= self.aux_deps.len() {
-            if !on {
+        if i >= self.aux_deps.len() {
+            if reads.is_empty() {
                 return;
             }
-            self.aux_deps.resize(i / 64 + 1, 0);
+            self.aux_deps.resize(i + 1, NameSet::NONE);
         }
-        let w = &mut self.aux_deps[i / 64];
-        if on {
-            *w |= 1 << (i % 64);
-        } else {
-            *w &= !(1 << (i % 64));
-        }
+        self.aux_deps[i] = reads;
     }
 
     fn run(&mut self, styles: &mut StyleMap, force_all: bool) {
@@ -1428,7 +1420,7 @@ impl<'a> Traversal<'a> {
                 parent: None,
                 tree: None,
                 parent_changed: false,
-                parent_aux_changed: false,
+                parent_aux: NameSet::NONE,
                 force: force_all,
                 visited: false,
             })
@@ -1448,11 +1440,11 @@ impl<'a> Traversal<'a> {
             // Children of an element whose custom properties / grid line
             // names changed depend on them only through `var()`, named grid
             // lines or their own custom properties.
-            let aux_dep =
-                f.parent_aux_changed && (self.aux_dep(id) || self.store.contains_key(&id));
-            let need = f.force || f.parent_changed || aux_dep || mark != 0 || old.is_none();
+            let reads = f.parent_aux.meets(self.reads(id))
+                || (!f.parent_aux.is_empty() && self.store.contains_key(&id));
+            let need = f.force || f.parent_changed || reads || mark != 0 || old.is_none();
             if !need
-                && !f.parent_aux_changed
+                && f.parent_aux.is_empty()
                 && !dirty_below.get(id.index()).copied().unwrap_or(true)
             {
                 // Nothing below can change.
@@ -1470,7 +1462,7 @@ impl<'a> Traversal<'a> {
             let mut changed = false;
             // Skipped: same aux as the parent, so what children see changed
             // with it.
-            let mut aux_changed = f.parent_aux_changed;
+            let mut aux_changed = f.parent_aux;
             let mut child_force = f.force || mark & D_SUBTREE != 0;
             // (Pseudo-elements that are nodes match with their element.)
             let generated_force = need && doc.has_flat_tree();
@@ -1480,7 +1472,7 @@ impl<'a> Traversal<'a> {
                     None => self.ctx.empty.clone(),
                 };
                 let parent_style = parent.and_then(|p| styles.get(p).cloned());
-                self.ctx.aux_dep.set(false);
+                self.ctx.reads.set(NameSet::NONE);
                 let (mut new, mut aux) = self.ctx.style_element(
                     id,
                     styles,
@@ -1534,7 +1526,7 @@ impl<'a> Traversal<'a> {
                         &mut motion.borrow_mut(),
                     );
                 }
-                aux_changed = self.record_aux(id, &paux, &aux, f.parent_aux_changed);
+                aux_changed = self.record_aux(id, &paux, &aux, f.parent_aux);
                 if svg_filter_ops(&new).next().is_some() {
                     self.svg_filters.push(id);
                 }
@@ -1591,8 +1583,8 @@ impl<'a> Traversal<'a> {
                         styles.want_boxes(id, kinds);
                     }
                 }
-                let dep = self.ctx.aux_dep.get();
-                self.set_aux_dep(id, dep);
+                let reads = self.ctx.reads.get();
+                self.set_reads(id, reads);
                 if self.ctx.tree_dep.get() {
                     self.tree_deps.insert(id);
                 } else if !self.tree_deps.is_empty() {
@@ -1629,7 +1621,7 @@ impl<'a> Traversal<'a> {
                         parent: Some(id),
                         tree,
                         parent_changed: changed,
-                        parent_aux_changed: aux_changed,
+                        parent_aux: aux_changed,
                         force: child_force || generated_force && doc.is_generated(c),
                         visited,
                     }
@@ -1639,8 +1631,9 @@ impl<'a> Traversal<'a> {
     }
 
     /// Record `id`'s recomputed aux data (its parent's is `paux`) in the
-    /// store; returns whether its children see different data than before.
-    fn record_aux(&mut self, id: NodeId, paux: &Aux, aux: &Aux, parent_aux_changed: bool) -> bool {
+    /// store; returns what of it its children see changed (`parent`: what it
+    /// saw changed itself).
+    fn record_aux(&mut self, id: NodeId, paux: &Aux, aux: &Aux, parent: NameSet) -> NameSet {
         let own = !Arc::ptr_eq(&aux.customs, &paux.customs) || aux.grid.is_some();
         let new = own.then(|| {
             let customs = *self
@@ -1653,11 +1646,19 @@ impl<'a> Traversal<'a> {
             Some(fp) => self.store.insert(id, (fp, aux.clone())),
             None => self.store.remove(&id),
         };
-        match (old.map(|(fp, _)| fp), new) {
-            (Some(o), Some(n)) => o != n,
-            // Both times the parent's custom properties and no grid names.
-            (None, None) => parent_aux_changed,
-            _ => true,
+        // (No names of its own then: the parent's custom properties.)
+        let grid = |a: &Aux| {
+            if a.grid.is_some() {
+                NameSet::GRID
+            } else {
+                NameSet::NONE
+            }
+        };
+        match (&old, new) {
+            (Some((o, _)), Some(n)) if *o == n => NameSet::NONE,
+            (Some((_, old)), _) => old.customs.differing(&aux.customs) | grid(old) | grid(aux),
+            (None, Some(_)) => parent | paux.customs.differing(&aux.customs) | grid(aux),
+            (None, None) => parent,
         }
     }
 
@@ -2826,7 +2827,7 @@ struct Ctx<'a> {
     uses_metrics: Cell<bool>,
     /// Set by [`Ctx::style_element`]/[`Ctx::pseudo_styles`] when a used
     /// declaration depends on the inherited [`Aux`].
-    aux_dep: Cell<bool>,
+    reads: Cell<NameSet>,
     /// Container sizes from the layout pass, for `@container` queries.
     container_sizes: &'a HashMap<NodeId, ContainerSize>,
     /// A matched rule carries `@container` queries (see
@@ -2912,7 +2913,7 @@ impl<'a> Ctx<'a> {
             }
             if q.needs_style() {
                 // Whether it matches depends on what the parent passes on.
-                self.aux_dep.set(true);
+                self.reads.set(NameSet::ALL);
             }
             let customs = self.query_customs.borrow();
             let custom = |name: &str| customs.get(name).cloned();
@@ -3403,14 +3404,14 @@ impl<'a> Ctx<'a> {
             .filter(|v| *v != buf);
 
         let inline = el.inline_style().filter(|s| !s.trim().is_empty());
-        if inline.is_some()
-            || buf
-                .iter()
-                .chain(visited_buf.iter().flatten())
-                .any(|&(r, _)| self.rules[r as usize].rule.uses_aux)
-        {
-            self.aux_dep.set(true);
+        let mut reads = self.reads.get();
+        if let Some(text) = inline {
+            reads |= NameSet::in_text(text) | NameSet::GRID;
         }
+        for &(r, _) in buf.iter().chain(visited_buf.iter().flatten()) {
+            reads |= self.rules[r as usize].rule.reads;
+        }
+        self.reads.set(reads);
         let hints = presentational_hints(self.doc, id, el, self.base);
         let cq = self.cq_ref(styles, id);
         let own = el.has_attr("inert") || el.has_attr("lang");
@@ -3426,12 +3427,16 @@ impl<'a> Ctx<'a> {
         // An element whose style is animated depends on the node itself:
         // it must neither reuse nor seed the shared-style cache.
         let animated = self.motion.borrow().has(id.into());
+        if animated {
+            // (Keyframes may read any.)
+            self.reads.set(NameSet::ALL);
+        }
         if !animated
             && let Some(k) = &key
             && let Some(hit) = self.cache.get(k)
         {
             if hit.0.display == Display::Contents {
-                self.aux_dep.set(true);
+                self.reads.set(reads | NameSet::GRID);
             }
             return hit.clone();
         }
@@ -3530,7 +3535,7 @@ impl<'a> Ctx<'a> {
         let grid = match grid {
             Some(g) => Some(Arc::new(g)),
             None if style.display == Display::Contents => {
-                self.aux_dep.set(true);
+                self.reads.set(self.reads.get() | NameSet::GRID);
                 paux.grid.clone()
             }
             None => None,
@@ -3576,12 +3581,10 @@ impl<'a> Ctx<'a> {
         if found.is_empty() {
             return Vec::new();
         }
-        if found
-            .iter()
-            .any(|&(_, r, _)| rules[r as usize].rule.uses_aux)
-        {
-            self.aux_dep.set(true);
-        }
+        let reads = (found.iter())
+            .map(|&(_, r, _)| rules[r as usize].rule.reads)
+            .fold(self.reads.get(), |a, b| a | b);
+        self.reads.set(reads);
         let cq = self.cq_ref(styles, id);
         let mut out = Vec::new();
         // (Highlights in the order `StyleMap::highlights` lists them.)
@@ -8284,7 +8287,9 @@ mod tests {
         let mut map = f.compute();
         let (spans, body) = (f.spans(), f.doc.children(f.root()).nth(1).unwrap());
         let grow = |f: &mut Fixture, class: &str| {
-            let el = f.doc.create_element("p", vec![Attribute::new("class", class)]);
+            let el = f
+                .doc
+                .create_element("p", vec![Attribute::new("class", class)]);
             f.doc.append_child(body, el);
             el
         };
@@ -8308,6 +8313,9 @@ mod tests {
             html:has(span:nth-child(2)) .c { width: 4px }
             .a + div span { height: 5px } .b ~ * > .c { top: 6px } div:last-child .c { left: 7px }
             body > .a:first-child > :nth-child(2) { right: 8px } .a + .b + div * { order: 3 }
+            .a { --x: 1px } .b { --y: 2px; --z: var(--x) } .modal { --x: 3px } .a.b { display: contents }
+            span { margin-left: var(--x, 0) } .c { margin-top: var(--y, 1px) }
+            .c::before { content: 'x'; width: var(--z, 4px) }
             div:not(.a + div) > .c { z-index: 4 } :is(.b ~ div, .a) > span:only-child { flex-grow: 5 }";
         f.sheets = vec![f.engine.parse_stylesheet(css, &base, &[])];
         let mut map = f.compute();
@@ -8346,6 +8354,24 @@ mod tests {
                     assert_eq!(map.get(id), fresh.get(id), "{id:?} at step {step}");
                 }
             }
+        }
+    }
+
+    /// A changed custom property restyles what reads it, not all that read
+    /// some (a page that sets a width or a pointer place on its root).
+    #[test]
+    fn custom_property_change_restyles_only_its_readers() {
+        let mut f = Fixture::new();
+        let mut map = f.compute();
+        let (root, spans) = (f.root(), f.spans());
+        f.doc.set_attribute(spans[4], "style", "top: var(--at)");
+        f.restyle(&mut map);
+        styled();
+        for at in ["1px", "2px"] {
+            f.doc.set_attribute(root, "style", &format!("--at: {at}"));
+            f.restyle(&mut map);
+            assert_eq!(styled(), 2, "the root and the span that reads it");
+            f.assert_fresh(&map);
         }
     }
 
