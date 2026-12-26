@@ -27,8 +27,46 @@ pub struct HistoryEntry {
     pub visits: u32,
     /// Unix seconds of the last visit.
     pub last_visit: u64,
+    /// Earlier visits, hour by hour (the last one and how many), oldest
+    /// first; what is long ago is one.
+    older: Vec<(u64, u32)>,
     /// [`url_key`] of `url`, kept so the visited set rebuilds without rehashing.
     key: u64,
+}
+
+/// Hours of earlier visits told apart per address.
+const MAX_OLDER: usize = 6;
+
+impl HistoryEntry {
+    /// Remember what is known of it so far as earlier visits.
+    fn turn_page(&mut self) {
+        let older: u32 = self.older.iter().map(|o| o.1).sum();
+        let here = self.visits - older.min(self.visits);
+        if here == 0 {
+            return;
+        }
+        match self.older.last_mut() {
+            Some(last) if last.0 / 3600 == self.last_visit / 3600 => {
+                last.0 = self.last_visit;
+                last.1 += here;
+            }
+            _ => self.older.push((self.last_visit, here)),
+        }
+        if self.older.len() > MAX_OLDER {
+            let (_, n) = self.older.remove(0);
+            self.older[0].1 += n;
+        }
+    }
+}
+
+/// When the user's day began (Unix seconds).
+pub fn today_start() -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let offset = crate::sys::local_utc_offset();
+    let local = now as i64 + offset;
+    (local - local.rem_euclid(86_400) - offset).max(0) as u64
 }
 
 /// An inline autocomplete suggestion.
@@ -103,10 +141,12 @@ impl GlobalHistory {
             }
             h.record(url, title.unwrap_or(""), visits, secs);
         }
-        if h.file_lines > h.cap {
+        // (An address has a line for each hour it was visited in.)
+        if h.file_lines > h.cap * 3 {
             h.compact();
         } else {
             h.rebuild_visited();
+            h.file_lines = h.entries.len();
         }
         h
     }
@@ -165,9 +205,13 @@ impl GlobalHistory {
                 title: String::new(),
                 visits: 0,
                 last_visit: 0,
+                older: Vec::new(),
                 key: url_key(url),
             },
         };
+        if entry.visits > 0 && entry.last_visit / 3600 != secs / 3600 {
+            entry.turn_page();
+        }
         entry.visits = entry.visits.saturating_add(visits);
         entry.last_visit = entry.last_visit.max(secs);
         if !title.is_empty() {
@@ -235,16 +279,49 @@ impl GlobalHistory {
         true
     }
 
-    /// Write `entries` as the whole file (one line each).
+    /// Forget the visits since `from` (Unix seconds); what was visited before
+    /// too stays with those.
+    pub fn remove_since(&mut self, from: u64) {
+        for e in &mut self.entries {
+            if e.last_visit >= from {
+                let kept = e.older.iter().take_while(|o| o.0 < from).count();
+                e.older.truncate(kept);
+                e.visits = e.older.iter().map(|o| o.1).sum();
+                e.last_visit = e.older.pop().map_or(0, |o| o.0);
+            }
+        }
+        self.entries.retain(|e| e.visits > 0);
+        self.entries.sort_by_key(|e| e.last_visit);
+        self.rebuild_visited();
+        self.rewrite_file();
+    }
+
+    /// Whether anything at `host` was visited before `secs`.
+    pub fn visited_before(&self, host: &str, secs: u64) -> bool {
+        self.entries.iter().any(|e| {
+            let first = e.older.first().map_or(e.last_visit, |o| o.0);
+            first < secs
+                && e.url.contains(host)
+                && Url::parse(&e.url).is_ok_and(|u| u.host_str() == Some(host))
+        })
+    }
+
+    /// Write `entries` as the whole file (a line for each hour of visits).
     fn rewrite_file(&mut self) {
         let Some(path) = self.path.clone() else {
             return;
         };
         let mut out = String::with_capacity(self.entries.len() * 64);
         for e in &self.entries {
+            let mut here = e.visits;
+            for (at, n) in &e.older {
+                here = here.saturating_sub(*n);
+                out.push_str(&format!("{at}\t{n}\t{}\t\n", e.url));
+            }
+            let here = here.max(1);
             out.push_str(&format!(
-                "{}\t{}\t{}\t{}\n",
-                e.last_visit, e.visits, e.url, e.title
+                "{}\t{here}\t{}\t{}\n",
+                e.last_visit, e.url, e.title
             ));
         }
         let tmp = path.with_extension("tsv.tmp");
@@ -470,6 +547,31 @@ mod tests {
         assert_eq!(h.entries().len(), 8);
         assert_eq!(h.entries()[7].title, "T29");
         assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 8);
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn forgetting_an_hour_keeps_what_was_before() {
+        let path = temp_path("since");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let (old, new) = (now - 3 * 86_400, now - 60);
+        let text = format!(
+            "{old}\t2\thttps://both.test/\tBoth\n{old}\t1\thttps://old.test/\tOld\n\
+             {new}\t1\thttps://new.test/\tNew\n{new}\t3\thttps://both.test/\tBoth\n"
+        );
+        fs::write(&path, text).unwrap();
+        let mut h = GlobalHistory::open(path.clone());
+        let before = |h: &GlobalHistory, host| h.visited_before(host, now - 86_400);
+        assert!(before(&h, "both.test") && !before(&h, "new.test"));
+        h.remove_since(now - 3600);
+        for h in [&h, &GlobalHistory::open(path.clone())] {
+            let left: Vec<_> = h.entries().iter().map(|e| (&*e.url, e.visits)).collect();
+            assert_eq!(left, [("https://old.test/", 1), ("https://both.test/", 2)]);
+        }
         let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 

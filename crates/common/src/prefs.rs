@@ -16,6 +16,8 @@
 //!   normal timer rates (still no frames, no rAF). Read by `lumen-page`.
 //! - `download_pdfs` — PDF navigations download instead of opening in the
 //!   built-in viewer (Chrome's "Download PDFs"). Read by `lumen-page`.
+//! - `ask_when_slow` — somebody can ask the user about a script that runs too
+//!   long ([`crate::msg::EngineEvent::Unresponsive`]); off = a time limit.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -28,6 +30,7 @@ pub struct Prefs {
     pub global_privacy_control: bool,
     pub throttle_background: bool,
     pub download_pdfs: bool,
+    pub ask_when_slow: bool,
 }
 
 impl Default for Prefs {
@@ -41,6 +44,7 @@ impl Default for Prefs {
             global_privacy_control: false,
             throttle_background: true,
             download_pdfs: false,
+            ask_when_slow: false,
         }
     }
 }
@@ -51,6 +55,7 @@ const DO_NOT_TRACK: u8 = 4;
 const GLOBAL_PRIVACY_CONTROL: u8 = 8;
 const THROTTLE_BACKGROUND: u8 = 16;
 const DOWNLOAD_PDFS: u8 = 32;
+const ASK_WHEN_SLOW: u8 = 64;
 
 impl Prefs {
     fn bits(self) -> u8 {
@@ -72,6 +77,7 @@ impl Prefs {
                 0
             })
             | (if self.download_pdfs { DOWNLOAD_PDFS } else { 0 })
+            | (if self.ask_when_slow { ASK_WHEN_SLOW } else { 0 })
     }
 
     fn from_bits(bits: u8) -> Prefs {
@@ -82,6 +88,7 @@ impl Prefs {
             global_privacy_control: bits & GLOBAL_PRIVACY_CONTROL != 0,
             throttle_background: bits & THROTTLE_BACKGROUND != 0,
             download_pdfs: bits & DOWNLOAD_PDFS != 0,
+            ask_when_slow: bits & ASK_WHEN_SLOW != 0,
         }
     }
 }
@@ -129,6 +136,7 @@ mod tests {
             global_privacy_control: true,
             throttle_background: false,
             download_pdfs: true,
+            ask_when_slow: true,
         };
         p.set(all);
         assert_eq!(p.get(), all);

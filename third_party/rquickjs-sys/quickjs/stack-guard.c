@@ -1,4 +1,4 @@
-/* Lumen: what `-fstack-protector-strong` needs on Windows. GCC's own version
+/* Lumen: what `-fstack-protector` needs on Windows. GCC's own version
  * is a DLL (libssp-0.dll), which would have to be shipped along.
  *
  * A changed guard means that something wrote past an array on the stack: the

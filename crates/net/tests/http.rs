@@ -8,6 +8,7 @@ use std::thread;
 
 use lumen_common::net::LUMEN_USER_AGENT;
 use lumen_common::net::{CacheMode, Client, Destination, Fetcher, Initiator, Method, Request};
+use lumen_common::net_error::NetCode;
 use lumen_common::prefs::EnginePrefs;
 use lumen_common::{Error, Url};
 use lumen_net::{ACCEPT_LANGUAGE, BODY_LIMIT, NetFetcher};
@@ -599,7 +600,7 @@ fn connection_refused_is_network_error() {
     let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
     assert!(matches!(
         NetFetcher::new().fetch(&get(url)),
-        Err(Error::Network(_))
+        Err(Error::Connection(NetCode::ConnectionRefused))
     ));
 }
 
@@ -1579,6 +1580,46 @@ fn cookies_do_not_forge_lines_of_the_cookie_file() {
     assert_eq!(again.document_cookies(&evil), "b=1; c=2");
     assert_eq!(again.document_cookies(&bank), "old=1");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A navigation whose response becomes a file hands its body over at once,
+/// however long it is; what is stored of it is the receiver's.
+#[test]
+fn a_navigation_can_hand_its_body_over() {
+    let len = BODY_LIMIT + 4096;
+    let server = Server::start(move |_| {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {len}\r\n\r\n"
+        );
+        let mut response = head.into_bytes();
+        response.resize(response.len() + len, 7);
+        response
+    });
+    let (sender, parts) = std::sync::mpsc::sync_channel(2);
+    let sender = Mutex::new(Some(sender));
+    let mut request = Request::from_browser(server.url("/big.zip"), Destination::Document);
+    request.divert = Some(lumen_common::net::Divert(Arc::new(move |head| {
+        assert_eq!(head.length(), Some(len as u64));
+        sender.lock().unwrap().take()
+    })));
+    assert_eq!(NetFetcher::new().fetch(&request), Err(Error::Diverted));
+    let got: usize = parts.iter().map(|part| part.unwrap().len()).sum();
+    assert_eq!(got, len);
+}
+
+/// `Strict-Transport-Security` over plain HTTP says nothing.
+#[test]
+fn only_secure_answers_ask_for_https() {
+    let server = Server::start(|_| {
+        b"HTTP/1.1 200 OK\r\nStrict-Transport-Security: max-age=1000\r\n\
+          Content-Length: 2\r\n\r\nok"
+            .to_vec()
+    });
+    let fetcher = NetFetcher::new();
+    for _ in 0..2 {
+        let request = Request::from_browser(server.url("/"), Destination::Document);
+        assert_eq!(fetcher.fetch(&request).unwrap().url.scheme(), "http");
+    }
 }
 
 /// The last response's timing and headers, by the URL requested.

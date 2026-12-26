@@ -58,6 +58,12 @@ pub enum MenuAction {
     ViewSource,
     /// Print the page (Ctrl+P).
     Print,
+    /// The page as a PDF file.
+    SavePdf,
+    /// Write this in place of the misspelled word.
+    Respell(String),
+    /// This word is right.
+    Learn(String),
     /// Open in a window of its own, for the document it is in.
     OpenInWindow {
         url: Url,
@@ -75,6 +81,8 @@ pub enum MenuAction {
     OpenSettings,
     /// The settings' "Site settings" section.
     SiteSettings,
+    /// About the certificate this host showed.
+    Certificate(String),
     Tab(TabId, TabAction),
     /// Ctrl+`char` in the omnibox.
     Omnibox(char),
@@ -94,6 +102,10 @@ pub enum TabAction {
     NewRight,
     Reload,
     Duplicate,
+    Pin(bool),
+    Mute(bool),
+    /// Into a window of its own.
+    NewWindow,
     Close,
     CloseOthers,
     CloseRight,
@@ -184,6 +196,20 @@ pub fn build_items(
     };
     let mut items = Vec::new();
     if req.editable {
+        if let Some((word, suggestions)) = &req.misspelled {
+            for s in suggestions {
+                items.push(MenuEntry::item(s, None, MenuAction::Respell(s.clone())));
+            }
+            if suggestions.is_empty() {
+                items.push(MenuEntry::Note {
+                    text: "No spelling suggestions".to_owned(),
+                    strong: false,
+                });
+            }
+            let learn = MenuAction::Learn(word.clone());
+            items.push(MenuEntry::item("Add to dictionary", None, learn));
+            items.push(MenuEntry::Separator);
+        }
         let has = selection.is_some();
         items.push(MenuEntry::item("Cut", Some("Ctrl+X"), MenuAction::Cut).enabled(has));
         items.push(MenuEntry::item("Copy", Some("Ctrl+C"), MenuAction::Copy).enabled(has));
@@ -283,6 +309,11 @@ pub fn build_items(
         "Print\u{2026}",
         Some("Ctrl+P"),
         MenuAction::Print,
+    ));
+    items.push(MenuEntry::item(
+        "Save as PDF\u{2026}",
+        None,
+        MenuAction::SavePdf,
     ));
     items.push(MenuEntry::item(
         "Select all",
@@ -463,6 +494,7 @@ mod tests {
             image: None,
             selection: None,
             editable: false,
+            misspelled: None,
             initiator: Initiator::Browser,
             sandbox: Sandbox::NONE,
         }
@@ -481,16 +513,16 @@ mod tests {
         let items = build_items(&req(), false, true, true, Some("Google"));
         assert_eq!(
             summary(items.clone()),
-            "Back|Forward|Reload|-|Save as\u{2026}|Print\u{2026}|Select all|View page source"
+            "Back|Forward|Reload|-|Save as\u{2026}|Print\u{2026}|Save as PDF\u{2026}|Select all|View page source"
         );
         assert!(!items[0].is_enabled());
         assert!(items[1].is_enabled());
         assert_eq!(
-            ContextMenu::new(items, Point::ZERO, MIN_W).action(7),
+            ContextMenu::new(items, Point::ZERO, MIN_W).action(8),
             Some(MenuAction::ViewSource)
         );
         let internal = build_items(&req(), false, false, false, None);
-        assert!(!internal[7].is_enabled(), "no source for internal pages");
+        assert!(!internal[8].is_enabled(), "no source for internal pages");
         assert!(!internal[4].is_enabled(), "nor a file");
     }
 
@@ -577,7 +609,7 @@ mod tests {
         r.selection = Some("  \n ".into());
         assert_eq!(
             summary(build_items(&r, false, false, true, None)),
-            "Back|Forward|Reload|-|Save as\u{2026}|Print\u{2026}|Select all|View page source"
+            "Back|Forward|Reload|-|Save as\u{2026}|Print\u{2026}|Save as PDF\u{2026}|Select all|View page source"
         );
     }
 
@@ -623,11 +655,13 @@ mod tests {
         assert!(m.step(true));
         assert_eq!(m.highlighted(), Some(5)); // Print…
         assert!(m.step(true));
-        assert_eq!(m.highlighted(), Some(6)); // Select all
+        assert_eq!(m.highlighted(), Some(6)); // Save as PDF…
+        assert!(m.step(true));
+        assert_eq!(m.highlighted(), Some(7)); // Select all
         assert!(m.step(true));
         assert_eq!(m.highlighted(), Some(2)); // wraps past disabled rows
         assert!(m.step(false));
-        assert_eq!(m.highlighted(), Some(6));
+        assert_eq!(m.highlighted(), Some(7));
         let rect = m.rect(Rect::new(0.0, 0.0, 800.0, 600.0));
         assert_eq!(m.item_at(rect, Point::new(5.0, MENU_PAD_Y + 1.0)), None);
         assert_eq!(

@@ -105,7 +105,7 @@ fn cookies_reach_the_jar_and_the_cookie_file() {
     println!("FILE:\n{saved}");
     // domain, path, name, value, expiry, secure, HttpOnly, SameSite
     assert!(saved.contains(".example.com\t/\tsid\tabc\t"), "{saved}");
-    assert!(saved.lines().any(|l| l.ends_with("\t1\t1\t")), "{saved}");
+    assert!(saved.lines().any(|l| l.ends_with("\t1\t1\t\t0")), "{saved}");
 
     // The file reloads into a fresh jar: the domain cookie is sent to the
     // domain and its subdomains, and only the script-visible one is exposed.

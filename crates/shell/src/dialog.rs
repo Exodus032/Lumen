@@ -36,6 +36,8 @@ pub struct Dialog {
     title: String,
     /// The label of the button that accepts.
     accept: &'static str,
+    /// That of the other one, which Escape is not (it has none of its own).
+    decline: Option<&'static str>,
     /// The prompt's input field (unused for alert/confirm).
     field: Omnibox,
 }
@@ -75,6 +77,7 @@ impl Dialog {
             message,
             title,
             accept,
+            decline: None,
             field,
         }
     }
@@ -105,6 +108,18 @@ impl Dialog {
         )
     }
 
+    /// The page has been busy for long.
+    pub fn unresponsive() -> Dialog {
+        Dialog {
+            decline: Some("Exit page"),
+            ..Dialog::own(
+                "Page unresponsive".into(),
+                "You can wait for it to become responsive or exit the page.".into(),
+                "Wait",
+            )
+        }
+    }
+
     /// A question of the shell's own.
     fn own(title: String, message: String, accept: &'static str) -> Dialog {
         let request = DialogRequest {
@@ -122,6 +137,11 @@ impl Dialog {
     /// The label of the button that accepts.
     pub fn accept_label(&self) -> &'static str {
         self.accept
+    }
+
+    /// The label of the other one.
+    pub fn decline_label(&self) -> &'static str {
+        self.decline.unwrap_or("Cancel")
     }
 
     #[cfg(test)]
@@ -172,11 +192,13 @@ impl Dialog {
     pub fn key(&mut self, key: Key, m: Modifiers, text: Option<&str>) -> DialogInput {
         match key {
             Key::Named(NamedKey::Enter) => DialogInput::Reply(self.accept()),
-            Key::Named(NamedKey::Escape) => DialogInput::Reply(if self.can_cancel() {
-                Dialog::cancel()
-            } else {
-                self.accept()
-            }),
+            Key::Named(NamedKey::Escape) => {
+                DialogInput::Reply(if self.can_cancel() && self.decline.is_none() {
+                    Dialog::cancel()
+                } else {
+                    self.accept()
+                })
+            }
             _ => match self.field_mut().map(|f| f.edit_key(key, m, text, None)) {
                 Some(Edit::Handled) => DialogInput::Edited,
                 Some(Edit::Copy(s)) => DialogInput::Copy(s),

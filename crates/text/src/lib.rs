@@ -437,6 +437,10 @@ impl TextSystem for LumenTextSystem {
         self.shared.fonts().outline(font, glyph_id)
     }
 
+    fn face_glyphs(&self, font: FontKey) -> Option<lumen_common::text::FaceGlyphs> {
+        self.shared.fonts().glyphs(font)
+    }
+
     fn register_web_font(
         &self,
         scope: FontScope,

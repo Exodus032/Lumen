@@ -625,6 +625,23 @@ impl SiteStorage {
         }
     }
 
+    /// The same for one origin.
+    pub(crate) fn clear_origin(&self, origin: &str) {
+        self.local().clear(origin);
+        {
+            let mut idb = lock(&self.idb);
+            for (name, _) in idb.list(origin) {
+                idb.delete(origin, &name);
+            }
+        }
+        let mut caches = lock(&self.caches);
+        for name in caches.names(origin) {
+            caches.delete(origin, &name);
+        }
+        drop(caches);
+        self.flush();
+    }
+
     /// `navigator.storage.estimate()` usage of `origin`: (IndexedDB bytes,
     /// CacheStorage bytes).
     pub(crate) fn usage(&self, origin: &str) -> (u64, u64) {

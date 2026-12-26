@@ -9,7 +9,9 @@ use lumen_common::Url;
 use lumen_common::msg::TabMemory;
 use lumen_common::net::{Destination, Fetcher, Request as NetRequest};
 use lumen_shell::internal::{Bookmarks, MemoryRow, Pages};
-use lumen_shell::settings::{ClearData, Request, SearchEngine, Settings, Startup, is_stale_form};
+use lumen_shell::settings::{
+    ClearData, ProxyChoice, Request, SearchEngine, Settings, Startup, is_stale_form,
+};
 use lumen_shell::theme::ThemeId;
 
 fn pages() -> Pages {
@@ -106,6 +108,11 @@ fn custom() -> Settings {
         do_not_track: false,
         global_privacy_control: true,
         download_pdfs: true,
+        download_folder: "D:\\files".into(),
+        ask_download: true,
+        proxy: ProxyChoice::Manual,
+        proxy_server: "proxy.test:8080".into(),
+        check_spelling: false,
         save_passwords: false,
         save_addresses: false,
         max_live_tabs: 9,
@@ -122,8 +129,8 @@ fn unchanged_forms_reproduce_the_settings() {
         pages.set_settings(shown.clone());
         let html = settings_html(&pages);
         let urls = submissions(&html);
-        // Eight section forms, "Clear browsing data" and "Add an address".
-        assert_eq!(urls.len(), 10, "{urls:?}");
+        // Eleven section forms, "Clear browsing data" and "Add an address".
+        assert_eq!(urls.len(), 13, "{urls:?}");
         // Start from the opposite settings so every field must be carried
         // by some form (the theme is chosen by links, not a form field).
         let mut s = if shown == Settings::default() {
@@ -154,7 +161,7 @@ fn unchanged_forms_reproduce_the_settings() {
                 other => panic!("{url}: {other:?}"),
             }
         }
-        assert_eq!(sections, 8);
+        assert_eq!(sections, 11);
         assert_eq!(s, shown, "forms of {shown:?}");
     }
 }
@@ -196,6 +203,15 @@ fn each_section_applies_only_its_fields() {
                 expected.global_privacy_control = target.global_privacy_control;
                 expected.download_pdfs = target.download_pdfs;
             }
+            "downloads" => {
+                expected.download_folder = target.download_folder.clone();
+                expected.ask_download = target.ask_download;
+            }
+            "network" => {
+                expected.proxy = target.proxy;
+                expected.proxy_server = target.proxy_server.clone();
+            }
+            "spelling" => expected.check_spelling = target.check_spelling,
             "passwords" => expected.save_passwords = target.save_passwords,
             "addresses" => expected.save_addresses = target.save_addresses,
             "javascript" => expected.javascript = target.javascript,
@@ -226,7 +242,7 @@ fn forms_carry_the_settings_revision() {
         .iter()
         .filter(|u| u.query_pairs().any(|(k, _)| k == "section"))
         .collect();
-    assert_eq!(sections.len(), 8);
+    assert_eq!(sections.len(), 11);
     for url in &urls {
         assert!(!is_stale_form(url, shown), "{url}");
     }

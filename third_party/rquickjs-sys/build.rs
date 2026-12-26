@@ -218,7 +218,7 @@ fn main() {
             }
             // Lumen patch: see README-patch.md, "Hardening".
             for flag in [
-                "-fstack-protector-strong",
+                "-fstack-protector",
                 "-ftrivial-auto-var-init=zero",
                 "-fwrapv",
                 "-fno-strict-aliasing",
@@ -228,7 +228,7 @@ fn main() {
             }
             builder.file("quickjs/stack-guard.c");
             if env::var("OPT_LEVEL").is_ok_and(|level| level != "0") {
-                defines.push(("_FORTIFY_SOURCE".into(), Some("3")));
+                defines.push(("_FORTIFY_SOURCE".into(), Some("2")));
             }
         }
     }

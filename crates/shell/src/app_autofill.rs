@@ -13,7 +13,9 @@
 
 use std::time::Instant;
 
-use lumen_common::autofill::{AutofillCommand, AutofillEvent, AutofillQuery, Fill};
+use lumen_common::autofill::{
+    AutofillCommand, AutofillEvent, AutofillQuery, Fill, LoginRole, Trigger,
+};
 use lumen_common::display::DisplayList;
 use lumen_common::msg::{self, EngineCommand, EngineEvent, InputEvent, Modifiers, TabId};
 use lumen_common::{Point, Rect};
@@ -22,8 +24,8 @@ use winit::window::CursorIcon;
 
 use super::{App, Hit, automation_enabled};
 use crate::autofill::{
-    BubbleAnswer, BubbleHit, BubbleLayout, RowKind, SaveBubble, SaveFlow, SaveOffer,
-    SuggestGeometry, SuggestInput, Suggestions, build_rows, now_secs,
+    BubbleAnswer, BubbleHit, BubbleLayout, Row, RowKind, SaveBubble, SaveFlow, SaveOffer,
+    SuggestGeometry, SuggestInput, Suggestions, build_rows, now_secs, suggest_password,
 };
 use crate::automation::Suggestion;
 use crate::chrome;
@@ -56,6 +58,8 @@ pub(super) struct AutofillUi {
     list_hover: bool,
     /// The list row the page previews.
     previewed: Option<usize>,
+    /// The password made up for the field of this query.
+    suggested: Option<(u64, String)>,
 }
 
 impl App {
@@ -314,7 +318,7 @@ impl App {
             .as_ref()
             .is_some_and(|l| l.tab == tab && l.token == query.token);
         // A refreshed datalist never reopens a list the user closed.
-        if query.trigger == lumen_common::autofill::Trigger::Refresh && !same {
+        if query.trigger == Trigger::Refresh && !same {
             return;
         }
         // "Save and fill addresses" off: such a field has its own entries.
@@ -328,7 +332,25 @@ impl App {
         } else {
             query
         };
-        let rows = build_rows(query, &self.autofill_stores);
+        let mut rows = build_rows(query, &self.autofill_stores);
+        if rows.is_empty()
+            && query.login == Some(LoginRole::NewPassword)
+            && query.trigger != Trigger::Typing
+            && self.settings.save_passwords
+            && !self.incognito
+        {
+            // (The same one for the field, however often it asks.)
+            let known = self.autofill.suggested.take();
+            let (_, password) = known
+                .filter(|(token, _)| *token == query.token)
+                .unwrap_or_else(|| (query.token, suggest_password()));
+            self.autofill.suggested = Some((query.token, password.clone()));
+            rows.push(Row {
+                value: "Use suggested password".to_owned(),
+                label: password,
+                kind: RowKind::NewPassword,
+            });
+        }
         if rows.is_empty() {
             self.close_suggestions();
             return;
@@ -404,7 +426,7 @@ impl App {
                 Fill::Address(address) => {
                     self.autofill_stores.addresses.touch(address, now_secs());
                 }
-                Fill::Entry | Fill::Datalist => {}
+                Fill::Entry | Fill::Datalist | Fill::NewPassword => {}
             }
         }
         self.send_to(
