@@ -519,6 +519,10 @@ pub(crate) struct Engine {
     pub(crate) pictures: crate::pictures::Review,
     /// Of a frame: whether it can be seen.
     pub(crate) in_view: crate::frames::InView,
+    /// When resize and intersection observers last looked.
+    pub(crate) observed_at: Option<Instant>,
+    /// Animation frame callbacks ran in this turn.
+    framed: bool,
     /// What the frames' visibility was last worked out from.
     pub(crate) frames_seen: Option<(u64, Point, Size, bool)>,
     /// The last emitted display list (shared with the shell's frame), the
@@ -766,6 +770,8 @@ impl Engine {
             last_list_len: 0,
             pictures: crate::pictures::Review::default(),
             in_view: crate::frames::InView::SHOWN,
+            observed_at: None,
+            framed: false,
             frames_seen: None,
             last_list: None,
             last_doc_size: Size::ZERO,
@@ -995,6 +1001,7 @@ impl Engine {
                         at(t);
                     }
                 }
+                let paints = self.frame_dirty || st.needs_update();
                 if let Some(t) = st.refresh.as_ref().and_then(|r| r.at) {
                     at(t);
                 }
@@ -1016,14 +1023,28 @@ impl Engine {
                 drop(st);
                 if let Some(script) = &page.script {
                     let ctx = script.borrow();
+                    if ctx.has_sights() {
+                        at(now);
+                    }
                     if let Some(t) = self.gc_at {
                         at(t);
                     }
                     if let Some(t) = ctx.next_wakeup() {
                         at(t);
                     }
-                    if animates && let Some(due) = ctx.animation_frame_due() {
-                        at(raf_at.max(due));
+                    let frame = ctx.animation_frame_due().map(|due| raf_at.max(due));
+                    if animates && let Some(t) = frame {
+                        at(t);
+                    }
+                    drop(ctx);
+                    if self.visible
+                        && self.painted
+                        && let Some(due) = self.observers_due(paints)
+                    {
+                        let next = self.observed_at.map_or(due, |t| t + FRAME_INTERVAL);
+                        let next = due.max(next).max(frame_at);
+                        // (With the callbacks, if any are to come.)
+                        at(frame.map_or(next, |t| next.max(t)));
                     }
                 }
             }
@@ -1839,7 +1860,9 @@ impl Engine {
         let now = Instant::now();
         match step {
             "frames" => {
+                self.framed = false;
                 self.poll_frame_inbox();
+                self.find_place();
                 self.poll_frames();
             }
             "load" => {
@@ -1869,6 +1892,10 @@ impl Engine {
                     if woke || ctx.next_wakeup().is_some_and(|t| t <= now) {
                         ctx.run_pending(now);
                     }
+                    // (After the timers of the frame it was seen in.)
+                    if ctx.has_sights() {
+                        ctx.deliver_sights();
+                    }
                 }
             }
             "gc" => self.scheduled_collection(now),
@@ -1893,6 +1920,7 @@ impl Engine {
             _ => {
                 self.autofill_script_login_check();
                 self.sync_frames();
+                self.place_frames();
                 if let Some(state) = self.state() {
                     state.borrow_mut().follow_early();
                 }
@@ -2165,6 +2193,7 @@ impl Engine {
         }
         if wants {
             let timestamp = now.duration_since(self.time_origin).as_secs_f64() * 1000.0;
+            self.framed = true;
             if let Some(script) = script {
                 script.borrow_mut().run_animation_frame(timestamp);
             }
@@ -2228,6 +2257,10 @@ impl Engine {
             return;
         }
         if !force && self.in_view.throttled && self.painted {
+            // Out of view it is not laid out, but is told that it is.
+            if self.visible && self.observers_due(false).is_some_and(|t| t <= Instant::now()) {
+                self.watch_out_of_view();
+            }
             return;
         }
         let state = match &self.content {
@@ -2271,7 +2304,17 @@ impl Engine {
             return;
         }
         st.plan_motion();
-        if !(self.frame_dirty || st.needs_update()) {
+        let paints = self.frame_dirty || st.needs_update();
+        drop(st);
+        let observes = self.visible
+            && self.observers_due(paints).is_some_and(|t| t <= Instant::now())
+            && self.observed_at.is_none_or(|t| t.elapsed() >= FRAME_INTERVAL)
+            && (self.framed
+                || self
+                    .script_rc()
+                    .is_none_or(|s| !s.borrow().wants_animation_frame()));
+        let mut st = state.borrow_mut();
+        if !paints && !observes {
             return;
         }
         if !force
@@ -2297,6 +2340,16 @@ impl Engine {
         if st.update_timelines() {
             st.flush_layout();
         }
+        if self.visible {
+            drop(st);
+            if self.observers_due(true).is_some_and(|t| t <= Instant::now()) {
+                self.run_observers();
+            }
+            st = state.borrow_mut();
+            if !(self.frame_dirty || st.needs_update()) {
+                return;
+            }
+        }
         st.plan_motion();
         let key = (st.layout_epoch, st.highlight_epoch);
         // (Custom highlights also change with the styles alone.)
@@ -2318,6 +2371,7 @@ impl Engine {
             st.patch_roots = None;
         }
         let shown = st.transition_list();
+        let counted = lumen_common::tally::start();
         // The PDF viewer's lists have its highlights added, those of a drag
         // its picture: built afresh.
         let plain = st.pdf.is_none() && self.pointer.drag_image.is_none();
@@ -2327,6 +2381,7 @@ impl Engine {
             Some(list) => Some(list),
             None => self.patched_list(&st.layout, roots, &repainted),
         };
+        let reused = patched.is_some();
         let mut list = match patched {
             Some(list) => list,
             // Room for the previous list's items plus a little growth, so
@@ -2340,6 +2395,7 @@ impl Engine {
                     .build_with_capacity(&st.layout, n + n / 64 + 8),
             },
         };
+        lumen_common::tally::add(counted, 1, || format!("display list (patched: {reused})"));
         if let Some(pdf) = st.pdf.as_deref() {
             pdf.paint_over(&mut list, st.doc.focused());
         }

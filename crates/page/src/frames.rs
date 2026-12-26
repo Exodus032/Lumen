@@ -273,6 +273,7 @@ impl InView {
 #[derive(Clone)]
 pub(crate) struct FrameParent {
     pub tx: Sender<FrameMessage>,
+    pub(crate) place: Arc<crate::observe::FramePlace>,
     pub wake: Waker,
     /// The parent document and the frame's place in it.
     pub container: FrameContainer,
@@ -406,6 +407,9 @@ pub(crate) struct FrameSlot {
     in_view: InView,
     /// Its place was looked at.
     watched: bool,
+    /// What [`Engine::place_frames`] last told it is of these places, wishes
+    /// and this frame.
+    pub(crate) placed: Option<(u64, u8, u64)>,
     /// Last memory report of an isolated child engine.
     pub memory: lumen_common::msg::TabMemory,
 }
@@ -418,6 +422,11 @@ impl FrameSlot {
             && self.runtime.is_some()
             && self.spec.sandbox == spec.sandbox
             && self.spec.plugin == spec.plugin
+    }
+
+    /// Its document is one of `origin`.
+    pub(crate) fn shows(&self, origin: &Origin) -> bool {
+        self.runtime.as_ref().is_some_and(|r| r.local.is_some()) || self.origin == *origin
     }
 
     /// Its document is nobody's (sandboxed, `data:`, an error page).
@@ -435,6 +444,7 @@ pub(crate) struct FrameRuntime {
     pub(crate) messages: Sender<FrameMessage>,
     /// Child → parent messages.
     from_child: Receiver<FrameMessage>,
+    pub(crate) place: Arc<crate::observe::FramePlace>,
     /// What it was last told ([`EngineCommand::Mute`]).
     muted: Cell<bool>,
     /// Send the child the parent's current viewport size.
@@ -616,6 +626,7 @@ impl Engine {
                         guarded: false,
                         in_view: InView::SHOWN,
                         watched: false,
+                        placed: None,
                         memory: lumen_common::msg::TabMemory::default(),
                     }
                 }
@@ -764,7 +775,7 @@ impl Engine {
         let own = st.doc.origin();
         for slot in &mut self.frames {
             let Some(rt) = &slot.runtime else { continue };
-            let foreign = rt.local.is_none() && slot.origin != own;
+            let foreign = !slot.shows(&own);
             let shown = if moved || !slot.watched {
                 slot.watched = true;
                 self.in_view.shown && st.frame_shows(slot.element, view)
@@ -1885,6 +1896,7 @@ impl FrameSetup {
         let (events, event_rx) = mpsc::channel::<EngineEvent>();
         let (messages, inbox) = mpsc::channel::<FrameMessage>();
         let (parent_tx, from_child) = mpsc::channel::<FrameMessage>();
+        let placed = Arc::new(crate::observe::FramePlace::default());
         let place = |wake: &Waker, link: HostLink| match last {
             Some(last) => last.succeed(wake.clone(), link),
             None => {
@@ -1909,7 +1921,8 @@ impl FrameSetup {
                 };
                 let place = place(&port.wake, host.link().clone());
                 let context = place.id();
-                let mut engine = self.engine(&host, place, port, events, inbox, parent_tx);
+                let mut engine =
+                    self.engine(&host, place, port, events, inbox, parent_tx, placed.clone());
                 engine.context_factory = Some(factory);
                 engine.dialogs = Some(dialogs);
                 engine.within = Some(within);
@@ -1922,9 +1935,9 @@ impl FrameSetup {
                 let (commands, port) = crate::engine::command_channel("lumen-frame", link.clone());
                 let place = place(&port.wake, link);
                 let context = place.id();
-                let hold = Hold::new();
+                let (hold, above) = (Hold::new(), placed.clone());
                 there.take("lumen-frame", move |host| {
-                    let engine = self.engine(host, place, port, events, inbox, parent_tx);
+                    let engine = self.engine(host, place, port, events, inbox, parent_tx, above);
                     (engine, hold)
                 });
                 (context, commands, None)
@@ -1936,6 +1949,7 @@ impl FrameSetup {
             events: event_rx,
             messages,
             from_child,
+            place: placed,
             muted: Cell::new(false),
             viewport,
             scale,
@@ -1952,6 +1966,7 @@ impl FrameSetup {
         events: Sender<EngineEvent>,
         inbox: Receiver<FrameMessage>,
         parent: Sender<FrameMessage>,
+        placed: Arc<crate::observe::FramePlace>,
     ) -> Engine {
         let sink = Arc::new(FrameSink {
             out: self.out,
@@ -1967,6 +1982,7 @@ impl FrameSetup {
         engine.frame_srcdoc = self.srcdoc;
         engine.frame_parent = Some(FrameParent {
             tx: parent,
+            place: placed,
             wake: self.wake,
             container: self.container,
             creator: self.creator,

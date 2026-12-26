@@ -446,6 +446,12 @@ pub(crate) struct DocState {
     /// differs from `highlights_key`.
     pub layout_epoch: u64,
     pub highlight_epoch: u64,
+    /// Bumped whenever a box may show elsewhere: layouts, scrolling,
+    /// transforms, clips, the frame's place.
+    pub(crate) geometry_epoch: u64,
+    /// The boxes observers look at, and where this frame is in the tab.
+    pub(crate) observed: lumen_common::sight::BoxIndex,
+    pub(crate) sight: Option<lumen_common::sight::FrameSight>,
     /// The page's custom highlights (`CSS.highlights`), lowest first.
     pub custom_highlights: Vec<CustomHighlight>,
     /// The texts the URL named behind `:~:`, and where they are.
@@ -550,7 +556,7 @@ impl DocState {
     /// fragments around them (Chrome: a custom element left `display:
     /// inline` around its `<header>` measures the header; Microsoft's nav
     /// sized its overflow menu from a 0 px wrapper).
-    fn with_block_in_inline_boxes(&self, node: NodeId, own: Vec<Rect>) -> Vec<Rect> {
+    pub(crate) fn with_block_in_inline_boxes(&self, node: NodeId, own: Vec<Rect>) -> Vec<Rect> {
         use lumen_common::style::{Display, Position};
         let inline = |id: NodeId| {
             self.styles
@@ -755,6 +761,9 @@ impl DocState {
             viewer: None,
             icons: crate::icons::Icons::new(),
             layout_epoch: 0,
+            geometry_epoch: 0,
+            observed: Default::default(),
+            sight: None,
             highlight_epoch: 0,
             custom_highlights: Vec::new(),
             text_directives: Vec::new(),
@@ -938,6 +947,10 @@ impl DocState {
             }
             why
         });
+        let counted = lumen_common::tally::start();
+        if counted.is_some() {
+            self.tally_changes();
+        }
         self.restyle_inner(asked);
         for _ in 0..4 {
             // Pseudo-elements that are nodes come and go with the styles.
@@ -947,6 +960,9 @@ impl DocState {
             self.restyle_inner(asked);
         }
         self.settle_top_layer();
+        lumen_common::tally::add(counted, 1, || {
+            format!("style (full: {full}, for script: {})", asked.is_some())
+        });
         if let Some(why) = why
             && started.elapsed().as_millis() >= 20
         {
@@ -956,6 +972,36 @@ impl DocState {
                 started.elapsed().as_millis()
             );
         }
+    }
+
+    /// Count what the next style update is for (`LUMEN_TRACE_IDLE`).
+    fn tally_changes(&mut self) {
+        use lumen_common::dom::DomChange as C;
+        self.collect_changes();
+        let name = |n: NodeId| self.name_of(n);
+        for change in &self.pending.changes {
+            let what = match change {
+                C::Children { parent } => format!("children of {}", name(*parent)),
+                C::Inserted { node } => format!("insertion of {}", name(*node)),
+                C::Attribute { element, name: a, .. } => format!("{a} of {}", name(*element)),
+                C::Text { node } => {
+                    let parent = self.doc.node(*node).parent();
+                    format!("text in {}", parent.map_or(String::new(), name))
+                }
+                C::State { element, changed } => format!("{changed:?} of {}", name(*element)),
+                C::Recycled { .. } => continue,
+            };
+            lumen_common::tally::add(lumen_common::tally::start(), 1, || format!("change: {what}"));
+        }
+    }
+
+    /// Tag, id and classes of an element, for traces.
+    pub(crate) fn name_of(&self, node: NodeId) -> String {
+        self.doc.element(node).map_or(String::new(), |e| {
+            let id = e.attr("id").map_or(String::new(), |id| format!("#{id}"));
+            let class: String = e.attr("class").unwrap_or("").chars().take(60).collect();
+            format!("{}{id}.{class}", e.name)
+        })
     }
 
     /// Closed dialogs and popovers leave the top layer, but for those with a
@@ -1097,11 +1143,17 @@ impl DocState {
             media: &self.media,
             text: self.services.text.as_ref(),
         };
+        let counted = lumen_common::tally::start();
         self.styles.record_changes();
         let damage = self
             .services
             .style
             .tick_motion(&input, &mut self.styles, nodes);
+        lumen_common::tally::add(counted, 1, || {
+            let nodes = nodes.unwrap_or_default();
+            let names: Vec<String> = nodes.iter().take(3).map(|&n| self.name_of(n)).collect();
+            format!("animate {} ({damage:?}): {names:?}", nodes.len())
+        });
         // (It may be the pass that sees a changed attribute.)
         let mut events = self.styles.take_motion();
         self.name_origins(&mut events);
@@ -1195,6 +1247,11 @@ impl DocState {
                 })
             });
             self.css_scan |= css_images_differ(old, new);
+            if let (Some(o), Some(n)) = (old, new)
+                && (o.clip_path != n.clip_path || o.clip != n.clip)
+            {
+                self.geometry_epoch += 1;
+            }
             if c.pseudo.is_none() && !self.svgs.is_empty() {
                 self.svg_restyled |= self.svgs.contains_key(&c.node);
                 // An image whose content is styled differently (`a:hover path
@@ -1239,7 +1296,14 @@ impl DocState {
     }
 
     /// Something changed that patching the display list does not cover.
+    #[track_caller]
     pub(crate) fn repaint_all(&mut self) {
+        if self.patch_roots.is_some() {
+            let at = std::panic::Location::caller();
+            lumen_common::tally::add(lumen_common::tally::start(), 1, || {
+                format!("new list for {}:{}", at.file(), at.line())
+            });
+        }
         self.paint_dirty = true;
         self.patch_roots = None;
     }
@@ -1336,7 +1400,15 @@ impl DocState {
             let roots: Vec<String> = self.dirty_subtrees.iter().map(name).collect();
             format!("roots {roots:?} controls {}", self.dirty_controls.len())
         });
+        let counted = lumen_common::tally::start().map(|t| (t, self.full_layout_at, self.dirty_subtrees.clone()));
         let patched = self.layout_pass_inner();
+        if let Some((start, at, roots)) = counted {
+            let roots: Vec<String> = roots.iter().take(3).map(|&n| self.name_of(n)).collect();
+            lumen_common::tally::add(Some(start), 1, || match patched {
+                true => format!("layout patch {roots:?}"),
+                false => format!("layout full {:?} {roots:?}", at.map(|l| l.line())),
+            });
+        }
         self.layout_epoch += 1;
         if let Some(why) = why
             && started.elapsed().as_millis() >= 10
@@ -1442,6 +1514,7 @@ impl DocState {
     /// geometry is recomputed on the next query.
     pub(crate) fn geometry_changed(&mut self) {
         self.geometry = GeometryTables::default();
+        self.geometry_epoch += 1;
         self.lazy_images.moved();
         self.motion_plan.stale = true;
     }
@@ -4111,6 +4184,21 @@ impl ScriptHost for DocState {
             }
         }
         Some((rect, padding))
+    }
+
+    fn box_sizes(&mut self, nodes: &[NodeId]) -> Vec<lumen_common::sight::BoxSizes> {
+        self.observed_sizes(nodes)
+    }
+
+    fn sights(
+        &mut self,
+        query: &lumen_common::sight::SightQuery<'_>,
+    ) -> Vec<lumen_common::sight::Sight> {
+        self.observed_sights(query)
+    }
+
+    fn geometry_epochs(&self) -> (u64, u64) {
+        (self.layout_epoch, self.geometry_epoch)
     }
 
     fn overflow_size(&mut self, node: NodeId) -> Option<Size> {

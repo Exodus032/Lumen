@@ -141,6 +141,7 @@ mod mstream;
 mod muted;
 mod natives;
 mod net;
+mod observe;
 mod offsets;
 mod permissions;
 mod pixels;

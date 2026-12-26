@@ -534,6 +534,23 @@ pub trait ScriptHost {
         None
     }
 
+    /// The sizes of the boxes of `nodes`, laid out now, for resize observers.
+    fn box_sizes(&mut self, nodes: &[NodeId]) -> Vec<crate::sight::BoxSizes> {
+        vec![Default::default(); nodes.len()]
+    }
+
+    /// How the targets of `query` show in the layout there is, for
+    /// intersection observers.
+    fn sights(&mut self, query: &crate::sight::SightQuery<'_>) -> Vec<crate::sight::Sight> {
+        vec![Default::default(); query.targets.len()]
+    }
+
+    /// Numbers that change with every layout, and whenever a box may show
+    /// elsewhere (layout, scrolling, transforms, clips, the frame's place).
+    fn geometry_epochs(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
     /// `Element.animate()`: run or change an animation.
     fn set_animation(&mut self, animation: crate::style::ScriptAnimation) {
         let _ = animation;
@@ -1840,10 +1857,39 @@ pub trait ScriptContext {
         let _ = selection;
     }
 
-    /// A layout pass changed box geometry: resize/intersection observers
-    /// check their targets in the next animation frame (sizes also change
-    /// without script, e.g. when a stylesheet or font arrives).
+    /// A layout pass changed box geometry (also without script, e.g. when a
+    /// stylesheet or font arrives).
     fn layout_changed(&mut self) {}
+
+    /// When resize observers (if `sizes`) and intersection observers (if
+    /// `sights`) have to look at their targets (`None`: nothing they see
+    /// changed). `paints`: a frame is coming.
+    fn observers_due(&self, paints: bool, sizes: bool, sights: bool) -> Option<Instant> {
+        let _ = (paints, sizes, sights);
+        None
+    }
+
+    /// Whether intersection observers have targets, and whether what covers
+    /// them matters.
+    fn watches_places(&self) -> (bool, bool) {
+        (false, false)
+    }
+
+    /// Between layout and paint: tell resize observers, in rounds of deeper
+    /// and deeper targets as their callbacks change the layout.
+    fn observe_sizes(&mut self) {}
+
+    /// Look at the targets of intersection observers in the final layout of
+    /// a frame ([`Self::deliver_sights`] tells them).
+    fn observe_sights(&mut self) {}
+
+    /// They saw something they have to be told, in a task of its own.
+    fn has_sights(&self) -> bool {
+        false
+    }
+
+    /// Run the callbacks of intersection observers.
+    fn deliver_sights(&mut self) {}
 
     /// The document changed and may have SVG animations.
     fn smil_changed(&mut self) {}

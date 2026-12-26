@@ -1600,6 +1600,7 @@ function handOver(ids) {
     I.leaveTree(w);
     // Objects made for the old id (`childNodes`, `style`, …).
     delete w[CACHE];
+    I.moveWatched?.(w, id);
     return w;
   });
 }

@@ -2563,6 +2563,29 @@ impl Document {
         FlatChildren::Children(self.children(id))
     }
 
+    /// Whether `id` is a replaced element (its box takes `width`/`height` even
+    /// when `display: inline`).
+    pub fn is_replaced(&self, id: NodeId) -> bool {
+        self.element(id).is_some_and(|e| match e.namespace {
+            Namespace::Html => matches!(
+                e.name.as_str(),
+                "img"
+                    | "video"
+                    | "canvas"
+                    | "iframe"
+                    | "frame"
+                    | "embed"
+                    | "object"
+                    | "input"
+                    | "textarea"
+                    | "select"
+                    | "audio"
+            ),
+            Namespace::Svg => e.name.as_str() == "svg",
+            _ => false,
+        })
+    }
+
     /// Parent of `id` in the flat tree: a shadow root's child → the host;
     /// a host's child → its assigned slot (`None` if unassigned); a filled
     /// slot's own children → `None`; a shadow root → `None`; else the parent.
