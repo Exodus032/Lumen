@@ -189,7 +189,7 @@ impl Browser {
         let deliver: Deliver = Arc::new(move |tab, epoch, event| {
             let _ = sink.lock().unwrap().send((tab, epoch, event));
         });
-        let tabs = TabManager::new(
+        let mut tabs = TabManager::new(
             Arc::new(lumen_page::PageSpawner::new(services)),
             deliver,
             Rc::new(RefCell::new(GlobalHistory::in_memory())),
@@ -197,6 +197,7 @@ impl Browser {
             Size::new(800.0, 600.0),
             1.0,
         );
+        tabs.set_page_focus(true);
         Browser {
             tabs,
             events,
@@ -251,6 +252,13 @@ impl Browser {
             if !self.order.contains(&tab.id()) {
                 self.order.push(tab.id());
             }
+        }
+    }
+
+    fn idle(&mut self, time: Duration) {
+        let end = Instant::now() + time;
+        while Instant::now() < end {
+            self.step();
         }
     }
 
@@ -398,46 +406,51 @@ scenarios! {
     setting_the_same_src_loads_again "sameSrc",
     gestures_reach_frames_across_another_origin "activated",
     script_opens_windows_for_others "elsewhere",
+    pages_that_leave_open_nothing "leaving",
+    pointers_in_frames_are_on_the_screen "screens",
+    focus_and_visibility_have_an_order "focus",
 }
 
-/// Fifty windows opened, used and closed leave nothing behind.
+/// Windows opened, used and closed leave nothing behind, also to a page that
+/// nobody uses afterwards.
 #[test]
 fn closed_windows_leave_nothing() {
     let mut browser = Browser::new();
     browser.open("run.html?none");
-    let mut cycles = |n: usize| {
+    let foreign = format!("http://localhost:{}/child.html", browser.port);
+    let cycles = |browser: &mut Browser, n: usize| {
         for i in 0..n {
-            let to = ["", "/child.html"][i % 2];
+            let to = ["", "/child.html", &foreign][i % 3];
             browser.click(0);
-            browser.eval(0, &format!("window.w = open('{to}'); w.document.body.append('x'.repeat(100000)); w.onmessage = () => w; 0"));
+            browser.eval(
+                0,
+                &format!("window.w = open('{to}'); w.onmessage = () => w; 0"),
+            );
             browser.until("the window", |b| b.tabs.tabs().len() == 2);
-            if i % 2 == 1 {
-                browser.until("its page", |b| {
-                    b.eval(0, "String(w.childVar)") == "child value"
-                });
+            let there = match i % 3 {
+                0 => "w.document.body.append('x'.repeat(100000)); true",
+                1 => "w.childVar === 'child value'",
+                _ => "(() => { try { return !w.document; } catch { return true; } })()",
+            };
+            browser.until("its page", |b| b.eval(0, there) == "true");
+            // (The user has been elsewhere: nothing but the closing itself
+            // has the page look for garbage.)
+            if i + 1 == n {
+                browser.idle(Duration::from_millis(1500));
             }
             browser.eval(0, "w.close(); w = null; 0");
             browser.until("its end", |b| b.tabs.tabs().len() == 1);
         }
-        // (The pages of one origin report a share of their heap each, and a
-        // closed window ends a moment after its tab.)
-        let mut last = browser.memory().script;
-        for _ in 0..20 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            let now = browser.memory().script;
-            if now == last {
-                break;
-            }
-            last = now;
-        }
-        last
     };
-    let before = cycles(6);
-    let after = cycles(50);
-    assert!(
-        after < before + 300_000,
-        "the script heap grew from {before} to {after}"
-    );
+    cycles(&mut browser, 3);
+    browser.idle(Duration::from_secs(3));
+    let before = browser.memory().script;
+    cycles(&mut browser, 30);
+    let mut after = u64::MAX;
+    browser.until("the garbage to go", |b| {
+        after = b.memory().script;
+        after < before + 100_000
+    });
 }
 
 /// A window whose engine crashes, and one whose opener does, go on.

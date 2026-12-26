@@ -1456,15 +1456,19 @@ pub(crate) fn key_info(k: &KeyEvent) -> (String, String, u32) {
 }
 
 /// Where on the screen the pointer is: `clientX` and `clientY` (whole ones of
-/// a page that does not move its window), from the corner of the window.
+/// a page that does not move its window), from the corner of the window, by
+/// way of the frames around the document.
 fn on_screen(d: &Object<'_>, s: &Shared, pos: lumen_common::Point) -> rquickjs::Result<()> {
     let host = s.host.borrow();
-    let (view, place) = (host.viewport(), host.window_place());
+    let (view, place, corner) = (host.viewport(), host.window_place(), host.corner());
     let css = |v: i32| (v as f32 / view.device_pixel_ratio.max(0.1)).round();
-    d.set("sx", f64::from(pos.x - view.scroll.x + css(place.x)))?;
+    d.set(
+        "sx",
+        f64::from((pos.x - view.scroll.x + corner.x + css(place.x)).floor()),
+    )?;
     d.set(
         "sy",
-        f64::from(pos.y - view.scroll.y + css(place.y + place.top)),
+        f64::from((pos.y - view.scroll.y + corner.y + css(place.y + place.top)).floor()),
     )
 }
 
@@ -2239,8 +2243,16 @@ impl ScriptContext for JsContext {
         {
             return;
         }
+<<<<<<< HEAD
         let realms = self.shared.realms.clone();
         self.run(|ctx, _| realms.code.sweep(ctx, |doc| realms.lives(doc)));
+=======
+        // The window of a closed browsing context of another origin comes from
+        // the realm of its first, empty document.
+        let host = &self.shared.host;
+        let realms = &self.shared.realms;
+        realms.forget_windows(|id, w| w.foreign && host.borrow().context_closed(id));
+>>>>>>> b38c2dd4001b00bf4262993c3fed2fa84d3c6998
         self.runtime.run_gc();
         // Finalization callbacks queued by the collection recycle detached
         // subtrees; run them now and collect what they let go.

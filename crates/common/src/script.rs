@@ -931,6 +931,11 @@ pub trait ScriptHost {
         WindowPlace::default()
     }
 
+    /// Where the document's viewport is in that of its tab, CSS px.
+    fn corner(&self) -> Point {
+        Point::ZERO
+    }
+
     /// Move or size this document's small window.
     fn place_window(&mut self, place: WindowPlace) {
         let _ = place;
