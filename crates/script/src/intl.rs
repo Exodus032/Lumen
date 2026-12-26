@@ -1823,7 +1823,9 @@ mod backend {
                     }
                     let mut best = best_pattern(&cloc, &skel)?;
                     // The digits asked for, not the locale's (as Chrome).
+                    let own = ["hd", "wd"].iter().any(|k| super::opt(opts, k).is_some());
                     match (super::opt(opts, "h"), super::opt(opts, "mi")) {
+                        _ if own => {}
                         (Some("2-digit"), _) => best = with_hour_digits(&best, 2),
                         (Some("numeric"), Some("2-digit")) => best = with_hour_digits(&best, 1),
                         _ => {}

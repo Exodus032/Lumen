@@ -11267,7 +11267,9 @@ class DateTimeFormat {
     // [the name of it, the name Windows knows it by]
     const zone = tz === undefined ? undefined : B.timeZone(tz);
     if (zone === null) throw new RangeError(`Invalid time zone specified: ${tz}`);
-    if (ds === undefined && ts === undefined && !Object.keys(comps).length) {
+    // (Hours of nobody's choice have the digits of the locale.)
+    const preset = ds === undefined && ts === undefined && !Object.keys(comps).length;
+    if (preset) {
       if (defaults !== 'time') Object.assign(comps, { year: 'numeric', month: 'numeric', day: 'numeric' });
       if (defaults !== 'date') Object.assign(comps, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
     }
@@ -11275,6 +11277,7 @@ class DateTimeFormat {
     const map = { year: 'y', month: 'mo', day: 'd', weekday: 'wd', era: 'era', hour: 'h', minute: 'mi', second: 's', fractionalSecondDigits: 'fs', timeZoneName: 'tzn' };
     const pairs = [['ds', ds], ['ts', ts], ['tz', zone?.[1]], ['hc', hc], ['cal', opt(options, 'calendar', undefined)], ['nu', opt(options, 'numberingSystem', undefined)]];
     for (const k of Object.keys(shown)) pairs.push([map[k], shown[k]]);
+    if (preset) pairs.push(['hd', '1']);
     // Between the date and the time.
     const lang = langOf(locale), spelled = ds === 'long' || ds === 'full' || (!ds && comps.month === 'long');
     let join;

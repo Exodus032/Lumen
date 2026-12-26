@@ -48,10 +48,12 @@ fn exports_imports_and_reentrancy() {
     f.run(&format!(
         "const instance = new WebAssembly.Instance(new WebAssembly.Module({bytes}), {{ env: {{ twice: x => x * 2 }} }});
          console.log('i32 ' + instance.exports.run(-5));
-         console.log('double ' + instance.exports.double(7));"
+         console.log('double ' + instance.exports.double(7));
+         console.log('none ' + instance.exports.double());"
     ));
     assert!(f.errors().is_empty(), "{:?}", f.errors());
     let logs = f.host.borrow().logs();
+    assert!(logs.iter().any(|l| l == "none 0"), "{logs:?}");
     assert!(logs.iter().any(|l| l == "i32 -10"), "{logs:?}");
     assert!(logs.iter().any(|l| l == "double 14"), "{logs:?}");
 }
