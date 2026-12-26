@@ -182,6 +182,7 @@ const TIMINGS: usize = 256;
 
 /// The [`Fetcher`] of a process without a network.
 pub struct RemoteFetcher {
+    site: Site,
     /// For what needs no rights: `blob:`, `data:`, `about:`.
     local: Arc<dyn Fetcher>,
     send: Send<Ask>,
@@ -199,8 +200,9 @@ fn gone() -> Error {
 }
 
 impl RemoteFetcher {
-    pub fn new(local: Arc<dyn Fetcher>, send: Send<Ask>) -> Arc<RemoteFetcher> {
+    pub fn new(site: Site, local: Arc<dyn Fetcher>, send: Send<Ask>) -> Arc<RemoteFetcher> {
         Arc::new(RemoteFetcher {
+            site,
             local,
             send,
             waiting: Mutex::default(),
@@ -372,8 +374,17 @@ impl RemoteFetcher {
         }
     }
 
-    fn is_local(url: &Url) -> bool {
-        !matches!(url.scheme(), "http" | "https" | "file" | "lumen-file")
+    fn is_local(&self, request: &Request) -> bool {
+        // (A tab that another site sent to `about:blank` is that site's.)
+        if let Initiator::Origin(source) = &request.initiator
+            && request.destination == Destination::Document
+            && source.origin.is_tuple()
+            && !self.site.has_origin(source)
+        {
+            return false;
+        }
+        let asked = ["http", "https", "file", "lumen-file", "lumen-point"];
+        !asked.contains(&request.url.scheme())
     }
 }
 
@@ -384,7 +395,7 @@ fn divert(request: &Request, head: &ResponseHead) -> Option<std::sync::mpsc::Syn
 
 impl Fetcher for RemoteFetcher {
     fn fetch(&self, request: &Request) -> Result<Response> {
-        if RemoteFetcher::is_local(&request.url) {
+        if self.is_local(request) {
             return self.local.fetch(request);
         }
         let mut response: Option<Response> = None;
@@ -415,7 +426,7 @@ impl Fetcher for RemoteFetcher {
     }
 
     fn timing(&self, request: &Request) -> Option<FetchTiming> {
-        if RemoteFetcher::is_local(&request.url) {
+        if self.is_local(request) {
             return self.local.timing(request);
         }
         let timings = lock(&self.timings);
@@ -424,7 +435,7 @@ impl Fetcher for RemoteFetcher {
     }
 
     fn fetch_stream(&self, request: &Request, out: &mut dyn FetchStream) -> Result<()> {
-        if RemoteFetcher::is_local(&request.url) {
+        if self.is_local(request) {
             return self.local.fetch_stream(request, out);
         }
         // (One of them at a time.)
@@ -999,7 +1010,7 @@ mod tests {
             })
         };
         let local = Arc::new(MapFetcher::new());
-        let remote = RemoteFetcher::new(local, send);
+        let remote = RemoteFetcher::new(Site::Nobody, local, send);
         let back: Send<Tell> = {
             let remote = Arc::downgrade(&remote);
             Arc::new(move |tell| {

@@ -7,6 +7,7 @@
 //! what is sent to such a one leaves as a [`Word`].
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -119,6 +120,19 @@ pub enum Word {
         frame: u32,
         url: Url,
     },
+    /// The window has a page in another process now.
+    Away(u32),
+    /// Fire `beforeunload` in the frame; the answer has the same number, and
+    /// says whether a document there objects.
+    Ask {
+        to: u32,
+        id: u64,
+    },
+    Answer {
+        frame: u32,
+        id: u64,
+        objects: bool,
+    },
     /// A window or frame is new or has changed.
     Put(Window),
     Gone(u32),
@@ -140,6 +154,11 @@ pub fn install(way: Arc<dyn Abroad>, first: u32) {
     let _ = WAY.set(way);
 }
 
+/// Other processes may have windows and frames of the groups here.
+pub(crate) fn installed() -> bool {
+    WAY.get().is_some()
+}
+
 pub(crate) fn say(word: Word) {
     if let Some(way) = WAY.get() {
         way.say(word);
@@ -152,6 +171,8 @@ struct Parent {
     up: Sender<FrameMessage>,
     wake: Waker,
     place: Arc<FramePlace>,
+    /// Who waits for a [`Word::Answer`] (nobody does once this is gone).
+    asked: Vec<(u64, Sender<bool>)>,
 }
 
 #[derive(Default)]
@@ -210,6 +231,26 @@ pub fn hear(word: Word) {
         Word::Home { frame, url } => tell_parent(frame, FrameMessage::Home(url)),
         Word::Put(window) => crate::group::put(window),
         Word::Gone(id) => crate::group::gone(id),
+        Word::Away(id) => crate::group::away(id),
+        Word::Ask { to, id } => {
+            let (answer, objects) = channel();
+            let askers = Vec::new();
+            tell_frame(to, FrameMessage::Ask { answer, askers });
+            let _ = std::thread::Builder::new()
+                .stack_size(64 << 10)
+                .spawn(move || {
+                    let objects = objects.recv().unwrap_or(false);
+                    let frame = to;
+                    say(Word::Answer { frame, id, objects });
+                });
+        }
+        Word::Answer { frame, id, objects } => {
+            if let Some(parent) = frames().out.get_mut(&frame)
+                && let Some(at) = parent.asked.iter().position(|(i, _)| *i == id)
+            {
+                let _ = parent.asked.swap_remove(at).1.send(objects);
+            }
+        }
         // Only ever said to the browser.
         Word::Start(..) | Word::Window { .. } => {}
     }
@@ -254,6 +295,7 @@ pub(crate) fn send_away(ticket: u64, start: FrameStart, wake: Waker) -> Option<R
         up,
         wake,
         place: Arc::clone(&place),
+        asked: Vec::new(),
     };
     frames().out.insert(frame, parent);
     say(Word::Start(ticket, Box::new(start)));
@@ -286,9 +328,13 @@ pub(crate) fn send_away(ticket: u64, start: FrameStart, wake: Waker) -> Option<R
                     to: frame,
                     container,
                 }),
-                // (Nobody waits for another process to leave a page.)
                 FrameMessage::Ask { answer, .. } => {
-                    let _ = answer.send(false);
+                    static NEXT: AtomicU64 = AtomicU64::new(1);
+                    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                    if let Some(parent) = frames().out.get_mut(&frame) {
+                        parent.asked.push((id, answer));
+                        say(Word::Ask { to: frame, id });
+                    }
                 }
                 _ => {}
             }
@@ -373,6 +419,31 @@ pub fn open(
         engine.visible = start.visible;
         engine.color_scheme = start.color_scheme;
         engine.focused = false;
+        (engine, hold)
+    });
+    commands
+}
+
+/// Start an engine for a window that had a page of another process: the
+/// window `id` of the group `windows`. `initial`: it shows the empty document
+/// it opened with.
+pub fn open_window(
+    services: EngineServices,
+    (id, windows, initial): (u32, Vec<Window>, bool),
+    tab: TabId,
+    sink: Arc<dyn EventSink>,
+) -> Sender<EngineCommand> {
+    let name = format!("tab-{}", tab.0);
+    let thread = HostLink::fresh();
+    let (commands, port) = command_channel(&name, thread.link().clone());
+    let hold = lumen_common::farewell::Hold::new();
+    thread.take(&name, move |host| {
+        let own = std::rc::Rc::clone(host);
+        let place = |out: &Outbox, wake: &Waker, host: &crate::host::Host| {
+            Place::window_from_abroad(&windows, id, out.clone(), wake.clone(), host.link().clone())
+        };
+        let mut engine = crate::engine::Engine::new(services, tab, sink, port, own, place);
+        engine.initial_abroad = initial;
         (engine, hold)
     });
     commands

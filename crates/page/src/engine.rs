@@ -704,6 +704,9 @@ pub(crate) struct Engine {
     pub(crate) frame_inbox: Option<Receiver<crate::frames::FrameMessage>>,
     /// The document around it is in another process ([`crate::abroad`]).
     pub(crate) from_abroad: bool,
+    /// The window showed the empty document it opened with, in another
+    /// process.
+    pub(crate) initial_abroad: bool,
     /// Taken from `frame_inbox`, not yet processed.
     pub(crate) frame_early: VecDeque<crate::frames::FrameMessage>,
     /// When a same-thread child frame next needs [`Engine::poll_frames`]
@@ -913,6 +916,7 @@ impl Engine {
             frame_parent: None,
             frame_inbox: None,
             from_abroad: false,
+            initial_abroad: false,
             frame_early: VecDeque::new(),
             local_due: None,
             a11y: crate::a11y::Listener::default(),

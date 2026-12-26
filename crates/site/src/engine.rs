@@ -2,6 +2,7 @@
 //! browser for everything else.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -66,6 +67,16 @@ struct Sink {
     send: Send<FromSite>,
     painter: Painter,
     engines: Engines,
+    own: Arc<Own>,
+}
+
+/// What all sinks of a process share.
+#[derive(Default)]
+struct Own {
+    /// The session storage of the window that opens next.
+    copied: Mutex<Option<SessionStorage>>,
+    /// Discarded windows that others know, by their numbers.
+    asleep: Mutex<HashMap<u64, SleepingWindow>>,
 }
 
 impl Sink {
@@ -95,6 +106,9 @@ impl EventSink for Sink {
                 sandbox,
             } => {
                 let opened = window.tab;
+                if let Some(storage) = lock(&self.own.copied).take() {
+                    self.follow(opened.0, &storage);
+                }
                 send(FromSite::Opened(Box::new(Opened {
                     by: tab.0,
                     tab: opened.0,
@@ -109,6 +123,7 @@ impl EventSink for Sink {
                     send: Arc::clone(&self.send),
                     painter: self.painter.clone(),
                     engines: Arc::clone(&self.engines),
+                    own: Arc::clone(&self.own),
                 });
                 let commands = window.attach(sink);
                 lock(&self.engines).insert(opened.0, commands);
@@ -122,9 +137,13 @@ impl EventSink for Sink {
                 }
             }
             EngineEvent::CopiedSession(storage) => {
-                self.follow(tab.0, &storage);
-                let event = EngineEvent::CopiedSession(storage);
-                send(FromSite::Event { tab: tab.0, event });
+                *lock(&self.own.copied) = Some(storage);
+            }
+            EngineEvent::Asleep(window) => {
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                let token = NEXT.fetch_add(1, Ordering::Relaxed);
+                lock(&self.own.asleep).insert(token, window);
+                send(FromSite::Asleep { tab: tab.0, token });
             }
             event if crosses(&event) => {
                 if matches!(event, EngineEvent::Exited) {
@@ -168,7 +187,11 @@ pub fn run(
     };
     let fetcher = {
         let send = Arc::clone(&send);
-        RemoteFetcher::new(local, Arc::new(move |ask| send(FromSite::Net(ask))))
+        RemoteFetcher::new(
+            settings.site.clone(),
+            local,
+            Arc::new(move |ask| send(FromSite::Net(ask))),
+        )
     };
     let sheet = Arc::<GapSheet>::default();
     let way = Way {
@@ -231,6 +254,7 @@ pub fn run(
         send,
         painter: painter.clone(),
         engines: Arc::clone(&engines),
+        own: Arc::default(),
     });
     for message in messages {
         match message {
@@ -266,6 +290,28 @@ pub fn run(
                 let commands = abroad::open(services, *start, TabId(tab), Arc::clone(&sink) as _);
                 lock(&engines).insert(tab, commands);
             }
+            ToSite::Window {
+                tab,
+                id,
+                windows,
+                initial,
+            } => {
+                let services = crew.services.clone();
+                let window = (id, windows, initial);
+                let commands =
+                    abroad::open_window(services, window, TabId(tab), Arc::clone(&sink) as _);
+                lock(&engines).insert(tab, commands);
+            }
+            ToSite::Wake { tab, token } => {
+                let window = lock(&sink.own.asleep).remove(&token);
+                let sink = Arc::clone(&sink) as _;
+                let commands = match window {
+                    Some(window) => crew.spawner.wake(&window, TabId(tab), sink),
+                    None => crew.spawner.spawn(TabId(tab), sink),
+                };
+                lock(&engines).insert(tab, commands);
+            }
+            ToSite::Forsake(token) => drop(lock(&sink.own.asleep).remove(&token)),
             ToSite::Word(word) => abroad::hear(word),
             ToSite::Site(event) => permissions.tell(&event),
             ToSite::Clear(origins) => (crew.clear)(origins.map(|o| o.into_iter().collect())),

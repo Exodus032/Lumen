@@ -18,12 +18,14 @@ use lumen_common::permissions::SiteEvent;
 use lumen_common::web_storage::Step;
 
 use crate::fetch::{Ask, Tell};
+use crate::guard::Site;
 use crate::keep::Kept;
 use crate::paint::{News, Paint};
 use crate::wire::{Get, Malformed, Put, Result, Wire};
 use crate::{choice, plain, record};
 
 /// The browser → a site's process.
+#[derive(Debug)]
 pub enum ToSite {
     /// The first message.
     Start(Settings),
@@ -48,6 +50,21 @@ pub enum ToSite {
         tab: u64,
         start: Box<FrameStart>,
     },
+    /// … and one for the window `id` of a group, whose last page was in
+    /// another process ([`lumen_page::abroad::open_window`]).
+    Window {
+        tab: u64,
+        id: u32,
+        windows: Vec<Window>,
+        initial: bool,
+    },
+    /// The window that fell asleep as `token` gets an engine again.
+    Wake {
+        tab: u64,
+        token: u64,
+    },
+    /// … or never will.
+    Forsake(u64),
     /// From another process.
     Word(Word),
     /// The user decided something about a site, or used a notification.
@@ -70,9 +87,13 @@ choice!(ToSite {
     9 => Site(a),
     10 => Clear(a),
     11 => Finish,
+    12 => Window { tab, id, windows, initial },
+    13 => Wake { tab, token },
+    14 => Forsake(a),
 });
 
 /// A site's process → the browser.
+#[derive(Debug)]
 pub enum FromSite {
     Event {
         tab: u64,
@@ -90,6 +111,11 @@ pub enum FromSite {
         key: String,
         steps: Vec<Step>,
     },
+    /// [`EngineEvent::Asleep`]: the window waits there under this number.
+    Asleep {
+        tab: u64,
+        token: u64,
+    },
     /// See [`ToSite::Finish`].
     Finished,
 }
@@ -101,6 +127,7 @@ choice!(FromSite {
     4 => Word(a),
     5 => Session { tab, key, steps },
     6 => Finished,
+    7 => Asleep { tab, token },
 });
 choice!(Step { 0 => Set(a, b), 1 => Remove(a), 2 => Clear });
 
@@ -153,6 +180,9 @@ choice!(Word {
     9 => Gone(a),
     10 => Placed { to, sight },
     11 => Wants { frame, wanted },
+    12 => Away(a),
+    13 => Ask { to, id },
+    14 => Answer { frame, id, objects },
 });
 
 /// [`EngineEvent::OpenPopup`] with a number for its engine, one of this
@@ -185,6 +215,7 @@ pub struct Settings {
     pub incognito: bool,
     /// Its windows and frames are numbered from here on.
     pub first: u32,
+    pub site: Site,
     /// What the browser keeps for it.
     pub kept: Kept,
 }
@@ -193,8 +224,10 @@ record!(Settings {
     scripts,
     incognito,
     first,
+    site,
     kept
 });
+choice!(Site { 0 => Web(a), 1 => Files, 2 => Nobody });
 record!(Prefs {
     javascript,
     block_third_party_cookies,

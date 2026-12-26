@@ -378,7 +378,7 @@ impl Engine {
             return;
         }
         let policy = OpenerPolicy::of_response(response);
-        let initial = self.empty.is_some();
+        let initial = self.empty.is_some() || std::mem::take(&mut self.initial_abroad);
         if let Some(place) = self.place.follow_policy(policy, origin, initial) {
             let before = self.place.id();
             self.vacate(origin, true);

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,7 @@ use crate::guard::{self, Site};
 use crate::keep::Keeper;
 use crate::message::{FromSite, Opened, Settings, ToSite};
 use crate::paint::{Easel, Memory, News, Pixels, Studio};
-use crate::sites::{Document, Route, Sites};
+use crate::sites::{Document, Moving, Route, Sites, without_fragment};
 use crate::wire::{Origins, decode, encode};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -37,6 +38,8 @@ pub trait Tenant: Send + Sync {
     fn wants(&self, from: &Arc<Process>, engine: u64, url: &Url, id: u64) -> bool;
     /// It opened a window with the engine [`Opened::tab`].
     fn opened(&self, from: &Arc<Process>, opened: Opened);
+    /// Its tab was discarded, and other windows know it.
+    fn asleep(&self, _: &Arc<Process>, _: u64, _: u64) {}
     /// The process is no more.
     fn lost(&self, from: &Arc<Process>, engine: u64);
     /// The address of the page the engine shows.
@@ -69,6 +72,8 @@ pub struct Process {
     keeper: OnceLock<Keeper>,
     /// Files its pages were given, by the number in their name.
     lent: Mutex<Vec<PathBuf>>,
+    /// Discarded windows whose place is there.
+    asleep: AtomicU32,
     /// It has stored everything ([`ToSite::Finish`]).
     finished: (Mutex<bool>, Condvar),
     tenants: Mutex<Tenants>,
@@ -123,6 +128,7 @@ impl Process {
             network: OnceLock::new(),
             keeper: OnceLock::new(),
             lent: Mutex::default(),
+            asleep: AtomicU32::new(0),
             finished: Default::default(),
             tenants: Mutex::new(Tenants {
                 of: HashMap::new(),
@@ -167,7 +173,21 @@ impl Process {
     }
 
     pub fn tell(&self, message: &ToSite) -> bool {
+        self.trace("->", message);
         self.outbox.send(encode(message, &self.origins))
+    }
+
+    /// With `LUMEN_SITE_TRACE`, debug builds say what the processes say.
+    fn trace(&self, way: &str, message: &dyn std::fmt::Debug) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        let on = || std::env::var_os("LUMEN_SITE_TRACE").is_some();
+        if cfg!(debug_assertions) && *ON.get_or_init(on) {
+            let text = format!("{message:?}");
+            if !text.starts_with("Paint") {
+                let text: String = text.chars().take(400).collect();
+                eprintln!("{} {way} {:?} {text}", self.partner.id(), self.site);
+            }
+        }
     }
 
     pub fn id(&self) -> u32 {
@@ -184,9 +204,43 @@ impl Process {
     }
 
     /// A new engine there, for `tenant`; `None`: the process is over.
-    pub fn open(&self, tenant: Arc<dyn Tenant>) -> Option<u64> {
-        let engine = self.enter(tenant)?;
-        self.tell(&ToSite::Open { tab: engine }).then_some(engine)
+    /// `moving`: it goes on with a window that others know.
+    pub(crate) fn open(&self, tenant: Arc<dyn Tenant>, moving: Option<Moving>) -> Option<u64> {
+        let tab = self.enter(tenant)?;
+        let message = match moving {
+            None => ToSite::Open { tab },
+            Some(Moving {
+                id,
+                windows,
+                initial,
+            }) => {
+                if let Some(sites) = self.sites.upgrade() {
+                    frames::settle(&sites, id, tab);
+                }
+                ToSite::Window {
+                    tab,
+                    id,
+                    windows,
+                    initial,
+                }
+            }
+        };
+        self.tell(&message).then_some(tab)
+    }
+
+    /// … for the window that fell asleep there as `token`.
+    pub fn reopen(&self, tenant: Arc<dyn Tenant>, token: u64) -> Option<u64> {
+        let tab = self.enter(tenant)?;
+        self.tell(&ToSite::Wake { tab, token }).then_some(tab)
+    }
+
+    /// A window sleeps there: it is needed, though it has no page.
+    pub fn sleep(&self) {
+        self.asleep.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn wake(&self) {
+        self.asleep.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// … for a frame of a page elsewhere.
@@ -302,6 +356,9 @@ impl Process {
 
     /// How long it has had no engine.
     pub fn idle(&self) -> Option<Duration> {
+        if self.asleep.load(Ordering::Relaxed) > 0 {
+            return None;
+        }
         lock(&self.tenants).empty.map(|since| since.elapsed())
     }
 
@@ -315,6 +372,7 @@ impl Process {
 
     /// `false`: it said something that nobody in its place says.
     fn heard(self: &Arc<Process>, message: FromSite) -> bool {
+        self.trace("<-", &message);
         match message {
             FromSite::Event { tab, event } => {
                 let event = match event {
@@ -364,13 +422,19 @@ impl Process {
                     route.stored(&key, steps);
                 }
             }
+            FromSite::Asleep { tab, token } => {
+                if let Some(tenant) = self.tenant(tab) {
+                    tenant.asleep(self, tab, token);
+                }
+            }
             FromSite::Finished => {
                 *lock(&self.finished.0) = true;
                 self.finished.1.notify_all();
             }
             FromSite::Word(word) => {
+                // (The last tab has closed.)
                 let Some(sites) = self.sites.upgrade() else {
-                    return false;
+                    return true;
                 };
                 return frames::said(&sites, self, word);
             }
@@ -470,6 +534,12 @@ impl Process {
         if self.wanted(&request.url, id) {
             return;
         }
+        // (History of a frame that was elsewhere then.)
+        let sites = self.sites.upgrade();
+        let point = sites.and_then(|sites| frames::unveiled(&sites, self, &request.url));
+        if let Some(point) = &point {
+            request.url = without_fragment(&point.url);
+        }
         if !network.admits_frame(&mut request) {
             let refused = lumen_common::Error::Blocked(guard::REFUSED.to_owned());
             return network.answer(id, Err(refused), None);
@@ -553,10 +623,12 @@ fn listen(process: &Weak<Process>, mut inbox: Inbox) {
             }
             // (Nobody in its place says that: something else runs there now,
             // or a message is not written as it is read.)
-            let kind = message.get(..2).unwrap_or_default();
+            let most = if cfg!(debug_assertions) { 400 } else { 2 };
+            let begin = &message[..message.len().min(most)];
             eprintln!(
-                "lumen: the process of {:?} is ended for what it said {kind:?}",
-                process.site
+                "lumen: the process of {:?} is ended for what it said: {}",
+                process.site,
+                begin.escape_ascii()
             );
         }
         process.lost();

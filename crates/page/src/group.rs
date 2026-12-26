@@ -193,6 +193,12 @@ fn shared_with(ids: &[u32]) -> Option<Arc<Group>> {
 
 fn share(group: &Arc<Group>) {
     if !group.1.swap(true, Ordering::Relaxed) {
+        {
+            let nodes = group.lock();
+            for node in nodes.iter().filter(|n| !n.engine.is_abroad()) {
+                group.tell(&nodes, node.id);
+            }
+        }
         let mut groups = shared();
         groups.retain(|g| g.strong_count() > 0);
         groups.push(Arc::downgrade(group));
@@ -240,6 +246,31 @@ pub(crate) fn gone(id: u32) {
     }
 }
 
+/// The page of the window `id` is in another process now.
+pub(crate) fn away(id: u32) {
+    let Some(group) = shared_with(&[id]) else {
+        return;
+    };
+    if let Some(node) = group.lock().iter_mut().find(|n| n.id == id) {
+        node.seat += 1;
+        node.engine = Waker::abroad(id);
+        node.host = HostLink::nowhere();
+        node.seated = None;
+        node.tab = far_tab(id, node.tab.length.load(Ordering::Relaxed));
+    }
+}
+
+/// Of a tab whose page is in another process.
+fn far_tab(id: u32, length: u32) -> Arc<Tab> {
+    Arc::new(Tab {
+        out: abroad::far(id),
+        length: AtomicU32::new(length),
+        session_storage: Mutex::default(),
+        window: Mutex::default(),
+        gesture_used: Mutex::default(),
+    })
+}
+
 fn enter(nodes: &mut Nodes, window: Window) {
     let address = |origin: &Origin| match origin.is_tuple() {
         true => Url::parse(&origin.ascii_serialization()).unwrap_or_else(|_| blank()),
@@ -268,13 +299,7 @@ fn enter(nodes: &mut Nodes, window: Window) {
     let around = window.parent.and_then(|id| node(nodes, id));
     let tab = match around {
         Some(parent) => Arc::clone(&parent.tab),
-        None => Arc::new(Tab {
-            out: abroad::far(window.id),
-            length: AtomicU32::new(window.history),
-            session_storage: Mutex::default(),
-            window: Mutex::default(),
-            gesture_used: Mutex::default(),
-        }),
+        None => far_tab(window.id, window.history),
     };
     nodes.push(Node {
         id: window.id,
@@ -436,6 +461,10 @@ impl Place {
             host,
             corner: Point::ZERO,
         };
+        // (They may part ways into different processes.)
+        if abroad::installed() {
+            share(&self.group);
+        }
         Place::new(tab, node, Arc::clone(&self.group))
     }
 
@@ -466,29 +495,42 @@ impl Place {
     pub fn from_abroad(windows: &[Window], frame: u32, engine: Waker, host: HostLink) -> Place {
         let ids: Vec<u32> = windows.iter().map(|w| w.id).collect();
         let group = shared_with(&ids).unwrap_or_default();
-        let tab = {
+        let there = {
             let mut nodes = group.lock();
             for window in windows {
                 enter(&mut nodes, window.clone());
             }
-            node(&nodes, frame).map(|n| Arc::clone(&n.tab))
+            node(&nodes, frame).map(|n| (Arc::clone(&n.tab), n.seat))
         };
         share(&group);
+        let (tab, seat) = there.unwrap_or_else(|| (far_tab(frame, 1), 0));
         let place = Place {
-            tab: tab.unwrap_or_else(|| {
-                Arc::new(Tab {
-                    out: abroad::far(frame),
-                    length: AtomicU32::new(1),
-                    session_storage: Mutex::default(),
-                    window: Mutex::default(),
-                    gesture_used: Mutex::default(),
-                })
-            }),
+            tab,
             group,
             id: frame,
-            seat: 0,
+            seat,
         };
         place.succeed(engine, host)
+    }
+
+    /// Of a window that comes from another process.
+    pub fn window_from_abroad(
+        windows: &[Window],
+        id: u32,
+        out: Outbox,
+        engine: Waker,
+        host: HostLink,
+    ) -> Place {
+        let place = Place::from_abroad(windows, id, engine, host);
+        let tab = Arc::new(Tab {
+            out,
+            length: AtomicU32::new(place.history_length()),
+            session_storage: Mutex::default(),
+            window: Mutex::default(),
+            gesture_used: Mutex::default(),
+        });
+        place.update(|n| n.tab = Arc::clone(&tab));
+        Place { tab, ..place }
     }
 
     /// The place of the frame `id` of this document.

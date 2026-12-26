@@ -15,6 +15,7 @@ use lumen_common::autofill::AutofillEvent;
 use lumen_common::display::{FrameBufferMut, RasterParams};
 use lumen_common::geom::{Point, Rect};
 use lumen_common::msg::*;
+use lumen_common::net::Initiator;
 use lumen_common::permissions::PermissionName;
 use lumen_common::security::Sandbox;
 use lumen_common::style::Color;
@@ -33,6 +34,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Windows of one process are numbered from `n << NUMBERS` on.
 pub const NUMBERS: u32 = 20;
+
+/// The scheme of [`Windows::veiled`].
+const POINT: &str = "lumen-point";
 
 /// So many documents wait for a process at most, and so many windows and
 /// frames can be connected.
@@ -69,6 +73,9 @@ pub struct Windows {
     documents: u64,
     /// Documents that go back to the process around the frame.
     home: Vec<Waiting>,
+    /// Places in the history of frames, which the pages around them know by
+    /// number only, and which frame each is of.
+    points: Vec<(u32, FramePoint)>,
 }
 
 impl Windows {
@@ -77,6 +84,13 @@ impl Windows {
         let mut seen = HashSet::new();
         let hosts = self.held.values().filter(|h| h.family == family);
         let hosts = hosts.filter(|h| !h.is_of(except) && seen.insert(h.host.as_ptr()));
+        hosts.filter_map(|h| h.host.upgrade()).collect()
+    }
+
+    fn everyone(&self, family: u64) -> Vec<Arc<Process>> {
+        let mut seen = HashSet::new();
+        let hosts = self.held.values().filter(|h| h.family == family);
+        let hosts = hosts.filter(|h| seen.insert(h.host.as_ptr()));
         hosts.filter_map(|h| h.host.upgrade()).collect()
     }
 
@@ -99,6 +113,41 @@ impl Windows {
             at = next;
         }
         false
+    }
+
+    /// The window that `id` is in.
+    fn top(&self, id: u32) -> u32 {
+        let mut top = id;
+        for _ in 0..64 {
+            match self.held.get(&top).and_then(|h| h.window.parent) {
+                Some(parent) => top = parent,
+                None => break,
+            }
+        }
+        top
+    }
+
+    /// What the page around `frame` gets to know of a place in its history.
+    fn veiled(&mut self, frame: u32, point: FramePoint) -> Option<Box<FramePoint>> {
+        if point.url.scheme() == POINT {
+            return Some(Box::new(point));
+        }
+        if self.points.len() >= MOST {
+            return None;
+        }
+        let number = self.points.len();
+        self.points.push((frame, point));
+        Some(Box::new(FramePoint {
+            url: Url::parse(&format!("{POINT}:{number}")).ok()?,
+            entry: SessionEntry::default(),
+            initiator: Initiator::Origin(Origin::new_opaque().into()),
+            srcdoc: None,
+        }))
+    }
+
+    fn unveiled(&self, url: &Url) -> Option<&(u32, FramePoint)> {
+        let number = url.as_str().strip_prefix(POINT)?.strip_prefix(':')?;
+        self.points.get(number.parse::<usize>().ok()?)
     }
 
     fn family_of(&self, id: u32) -> Vec<Window> {
@@ -196,6 +245,74 @@ pub(crate) fn brought_home(sites: &Sites, process: &Arc<Process>, url: &Url) -> 
     Some(windows.home.swap_remove(at).document)
 }
 
+/// The place in history that `url` stands for, if it is of a frame `process`
+/// runs.
+pub(crate) fn unveiled(sites: &Sites, process: &Arc<Process>, url: &Url) -> Option<FramePoint> {
+    let windows = lock(&sites.windows);
+    let (frame, point) = windows.unveiled(url)?;
+    windows.runs(process, *frame).then(|| point.clone())
+}
+
+/// The window `id`, or the one that is the engine of `from`, goes on in `to`.
+/// Its number and its group, if others are in that.
+pub(crate) fn move_window(
+    sites: &Sites,
+    id: Option<u32>,
+    from: Option<(&Arc<Process>, u64)>,
+    to: Option<&Arc<Process>>,
+) -> Option<(u32, Vec<Window>)> {
+    let mut windows = lock(&sites.windows);
+    let id = match (id, from) {
+        (Some(id), _) => id,
+        (None, Some((process, engine))) => {
+            let mut held = windows.held.iter();
+            let own =
+                |h: &Held| h.is_of(process) && h.window.tab == engine && h.window.parent.is_none();
+            *held.find(|(_, h)| own(h))?.0
+        }
+        (None, None) => return None,
+    };
+    let family = windows.held.get(&id)?.family;
+    let related = |other: &u32| windows.held[other].family == family && windows.top(*other) != id;
+    if !windows.held.keys().any(related) {
+        return None;
+    }
+    if let Some((process, _)) = from
+        && windows.runs(process, id)
+    {
+        say(process, &Word::Away(id));
+    }
+    let held = windows.held.get_mut(&id)?;
+    held.host = to.map_or_else(Weak::new, Arc::downgrade);
+    held.window.origin = Origin::new_opaque();
+    held.window.tab = 0;
+    let word = Word::Put(held.window.clone());
+    for other in windows.everyone(family) {
+        say(&other, &word);
+    }
+    Some((id, windows.family_of(id)))
+}
+
+/// The engine of the window `id` has this number.
+pub fn settle(sites: &Sites, id: u32, engine: u64) {
+    if let Some(held) = lock(&sites.windows).held.get_mut(&id) {
+        held.window.tab = engine;
+    }
+}
+
+/// The window `id` has closed, and maybe no process had it.
+pub fn window_gone(sites: &Sites, id: u32) {
+    let mut windows = lock(&sites.windows);
+    if let Some(held) = windows.held.get(&id)
+        && held.host.upgrade().is_none()
+        && let Some(held) = windows.held.remove(&id)
+    {
+        for other in windows.everyone(held.family) {
+            say(&other, &Word::Gone(id));
+        }
+    }
+}
+
 fn say(process: &Arc<Process>, word: &Word) {
     process.tell(&crate::message::ToSite::Word(word.clone()));
 }
@@ -278,6 +395,20 @@ pub fn said(sites: &Arc<Sites>, from: &Arc<Process>, word: Word) -> bool {
                 say(&around, &word);
             }
         }
+        Word::Ask { to, .. } => {
+            let nest = lock(&sites.windows).nests.get(&to).cloned();
+            if let Some(nest) = nest.filter(|n| n.is_in(from)) {
+                nest.say(&word);
+            }
+        }
+        Word::Answer { frame, .. } => {
+            let nest = lock(&sites.windows).nests.get(&frame).cloned();
+            if let Some(nest) = nest.filter(|n| n.runs_on(from))
+                && let Some(around) = nest.around.upgrade()
+            {
+                say(&around, &word);
+            }
+        }
         Word::Committed { frame, url, origin } => {
             let nest = lock(&sites.windows).nests.get(&frame).cloned();
             if let Some(nest) = nest.filter(|n| n.runs_on(from)) {
@@ -288,7 +419,7 @@ pub fn said(sites: &Arc<Sites>, from: &Arc<Process>, word: Word) -> bool {
             }
         }
         // Only the browser says these.
-        Word::Event { .. } | Word::Home { .. } => return false,
+        Word::Event { .. } | Word::Home { .. } | Word::Away(_) => return false,
     }
     true
 }
@@ -296,7 +427,29 @@ pub fn said(sites: &Arc<Sites>, from: &Arc<Process>, word: Word) -> bool {
 /// A command of one window's script, or of the page around a frame.
 fn pass(sites: &Sites, from: &Arc<Process>, to: u32, command: EngineCommand) {
     let (nest, host, command) = {
-        let windows = lock(&sites.windows);
+        let mut windows = lock(&sites.windows);
+        // (The window hears that a frame in it went on, not where.)
+        let command = match command {
+            EngineCommand::FramePushed {
+                frame,
+                from: a,
+                to: b,
+            } => {
+                if !windows.runs(from, frame) || windows.top(frame) != to {
+                    return;
+                }
+                let (Some(a), Some(b)) = (windows.veiled(frame, *a), windows.veiled(frame, *b))
+                else {
+                    return;
+                };
+                EngineCommand::FramePushed {
+                    frame,
+                    from: a,
+                    to: b,
+                }
+            }
+            command => command,
+        };
         let Some(held) = windows.held.get(&to) else {
             return;
         };
@@ -321,7 +474,10 @@ fn pass(sites: &Sites, from: &Arc<Process>, to: u32, command: EngineCommand) {
                     from: sender,
                     target,
                 },
-                EngineCommand::WindowLeft | EngineCommand::Wake => command,
+                EngineCommand::WindowLeft
+                | EngineCommand::Wake
+                | EngineCommand::FramePushed { .. } => command,
+                EngineCommand::Revisit(_) if windows.is_above(from, to) => command,
                 EngineCommand::CloseWindow if windows.is_above(from, to) => command,
                 EngineCommand::Navigate {
                     url,
@@ -362,10 +518,7 @@ fn begin(sites: &Arc<Sites>, from: &Arc<Process>, number: u64, mut start: FrameS
             return true;
         };
         let own = windows.runs(from, frame) && waiting.from.as_ptr() == Arc::as_ptr(from);
-        let mut top = frame;
-        while let Some(parent) = windows.held.get(&top).and_then(|h| h.window.parent) {
-            top = parent;
-        }
+        let top = windows.top(frame);
         let route = (windows.held.get(&top)).and_then(|h| Some((h.host.upgrade()?, h.window.tab)));
         (own.then_some(waiting), route)
     };
@@ -401,6 +554,7 @@ fn begin(sites: &Arc<Sites>, from: &Arc<Process>, number: u64, mut start: FrameS
             scroll: Point::ZERO,
             view: None,
             choosers: Vec::new(),
+            leaving: false,
         }),
     });
     lock(&sites.windows).nests.insert(frame, Arc::clone(&nest));
@@ -425,6 +579,8 @@ struct State {
     view: Option<Arc<View>>,
     /// Open file choosers of this frame.
     choosers: Vec<u64>,
+    /// It asks the user whether to leave.
+    leaving: bool,
 }
 
 /// A frame whose page runs in another process than the page around it.
@@ -584,6 +740,25 @@ impl Nest {
                     }
                 }
             }
+            EngineCommand::DialogReply(_) => {
+                if !std::mem::take(&mut lock(&self.state).leaving) {
+                    return;
+                }
+            }
+            EngineCommand::Revisit(point) => {
+                let point = (point.url.scheme() == POINT)
+                    .then(|| {
+                        let sites = self.sites.upgrade()?;
+                        let windows = lock(&sites.windows);
+                        let (frame, point) = windows.unveiled(&point.url)?;
+                        (*frame == self.frame).then(|| point.clone())
+                    })
+                    .flatten()
+                    .unwrap_or_else(|| (**point).clone());
+                let mut state = lock(&self.state);
+                state.going = Some(without_fragment(&point.url));
+                return self.command_in(&state, EngineCommand::Revisit(Box::new(point)));
+            }
             EngineCommand::Resize { .. }
             | EngineCommand::SetVisible(_)
             | EngineCommand::Mute(_)
@@ -732,7 +907,7 @@ impl Nest {
         url: Url,
         kind: LoadKind,
         post: Option<Arc<PostData>>,
-        initiator: lumen_common::net::Initiator,
+        initiator: Initiator,
     ) {
         let mut state = lock(&self.state);
         state.going = Some(without_fragment(&url));
@@ -900,8 +1075,8 @@ impl Tenant for Nest {
                 let url = lock(&self.state).url.clone();
                 if let Some(url) = url {
                     let initiator = match url.scheme() {
-                        "file" => lumen_common::net::Initiator::LocalFile,
-                        _ => lumen_common::net::Initiator::Origin(url.origin().into()),
+                        "file" => Initiator::LocalFile,
+                        _ => Initiator::Origin(url.origin().into()),
                     };
                     self.navigate(url, LoadKind::ScriptReload, None, initiator);
                 }
@@ -997,6 +1172,13 @@ impl Tenant for Nest {
             }
             EngineEvent::RequestPaste if route.has_focus(self.frame) => {
                 route.emit(EngineEvent::RequestPaste);
+            }
+            EngineEvent::Dialog(DialogRequest {
+                kind: DialogKind::Leave { .. },
+                ..
+            }) => {
+                lock(&self.state).leaving = true;
+                self.to_parent(event);
             }
             // As in every frame of another origin.
             EngineEvent::Dialog(_) => {
