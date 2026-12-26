@@ -424,6 +424,7 @@ struct JSRuntime {
     JSGCPhaseEnum gc_phase : 8;
     size_t malloc_gc_threshold;
     size_t malloc_gc_left; /* Lumen patch: what the last collection left */
+    size_t outside; /* Lumen patch: bytes of buffers the embedder allocated */
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     struct list_head string_list; /* list of JSString.link */
 #endif
@@ -1071,6 +1072,7 @@ typedef struct JSArrayBuffer {
     uint8_t shared; /* if shared, the array buffer cannot be detached */
     uint8_t pinned; /* Lumen patch: JS_PinArrayBuffer() */
     uint8_t *data; /* NULL if detached */
+    size_t outside; /* Lumen patch: its part of JSRuntime.outside */
     struct list_head array_list;
     void *opaque;
     JSReallocArrayBufferDataFunc *realloc_func;
@@ -1859,17 +1861,23 @@ JSValue JS_DupValueRT(JSRuntime *rt, JSValueConst v)
     return js_dup(v);
 }
 
+/* Lumen patch: what a collection could free: also the buffers of responses
+   and media, of which the engine only allocates a small header. */
+static size_t js_heap_size(JSRuntime *rt)
+{
+    return rt->malloc_state.malloc_size + rt->outside;
+}
+
 static void js_trigger_gc(JSRuntime *rt, size_t size)
 {
     bool force_gc;
 #if defined(LUMEN_STRESS)
     force_gc = rt->stress.gc_every && ++rt->stress.gc_count % rt->stress.gc_every == 0;
-    force_gc |= rt->malloc_state.malloc_size + size > rt->malloc_gc_threshold;
+    force_gc |= js_heap_size(rt) + size > rt->malloc_gc_threshold;
 #elif defined(FORCE_GC_AT_MALLOC)
     force_gc = true;
 #else
-    force_gc = ((rt->malloc_state.malloc_size + size) >
-                rt->malloc_gc_threshold);
+    force_gc = js_heap_size(rt) + size > rt->malloc_gc_threshold;
 #endif
     if (force_gc) {
 #ifdef ENABLE_DUMPS // JS_DUMP_GC
@@ -1878,8 +1886,7 @@ static void js_trigger_gc(JSRuntime *rt, size_t size)
         }
 #endif
         JS_RunGC(rt);
-        rt->malloc_gc_threshold = rt->malloc_state.malloc_size +
-            (rt->malloc_state.malloc_size >> 1);
+        rt->malloc_gc_threshold = js_heap_size(rt) + (js_heap_size(rt) >> 1);
     }
 }
 
@@ -8387,7 +8394,7 @@ void JS_RunGC(JSRuntime *rt)
 
     /* Lumen patch: a heap that shrank (a page after loading) does not wait
        for as much garbage as it had at its largest. */
-    size_t size = rt->malloc_state.malloc_size, limit = size + (size >> 1);
+    size_t size = js_heap_size(rt), limit = size + (size >> 1);
     rt->malloc_gc_left = size;
     if (limit < 2 << 20)
         limit = 2 << 20;
@@ -8400,7 +8407,7 @@ void JS_RunGC(JSRuntime *rt)
 JS_EXTERN size_t JS_GetHeapGrowth(JSRuntime *rt, size_t *left);
 size_t JS_GetHeapGrowth(JSRuntime *rt, size_t *left)
 {
-    size_t size = rt->malloc_state.malloc_size;
+    size_t size = js_heap_size(rt);
     *left = rt->malloc_gc_left;
     return size > rt->malloc_gc_left ? size - rt->malloc_gc_left : 0;
 }
@@ -64459,6 +64466,9 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
     abuf->shared = (class_id == JS_CLASS_SHARED_ARRAY_BUFFER);
     abuf->opaque = opaque;
     abuf->realloc_func = realloc_func;
+    abuf->outside = !alloc_flag && realloc_func &&
+        realloc_func != js_array_buffer_realloc ? len : 0;
+    rt->outside += abuf->outside;
     if (alloc_flag && buf)
         memcpy(abuf->data, buf, len);
     JS_SetOpaqueInternal(obj, abuf);
@@ -64467,6 +64477,13 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
     JS_FreeValue(ctx, obj);
     js_free(ctx, abuf);
     return JS_EXCEPTION;
+}
+
+/* Lumen patch: the buffer let go of its bytes. */
+static void js_array_buffer_uncount(JSRuntime *rt, JSArrayBuffer *abuf)
+{
+    rt->outside -= abuf->outside;
+    abuf->outside = 0;
 }
 
 static void *js_array_buffer_realloc(JSRuntime *rt, void *opaque, void *ptr,
@@ -64585,6 +64602,7 @@ static void js_array_buffer_finalizer(JSRuntime *rt, JSValueConst val)
     struct list_head *el, *el1;
 
     if (abuf) {
+        js_array_buffer_uncount(rt, abuf);
         /* The ArrayBuffer finalizer may be called before the typed
            array finalizers using it, so abuf->array_list is not
            necessarily empty. */
@@ -64713,6 +64731,7 @@ void JS_DetachArrayBuffer(JSContext *ctx, JSValueConst obj)
 
     if (!abuf || abuf->detached)
         return;
+    js_array_buffer_uncount(ctx->rt, abuf);
     if (abuf->realloc_func) {
         abuf->realloc_func(ctx->rt, abuf->opaque, abuf->data, 0);
         /* The backing data has been released. Do not release it again when
@@ -64920,6 +64939,7 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
             memset(bs + old_len, 0, new_len - old_len);
     }
     /* neuter the source */
+    js_array_buffer_uncount(ctx->rt, abuf);
     abuf->data = NULL;
     abuf->byte_length = 0;
     abuf->detached = true;

@@ -474,6 +474,12 @@ same: 8 bytes less for a function, 8 more for a closure. New calls:
 times what is left: after a large load it stayed where the largest heap had
 put it. `JS_GetHeapGrowth()` returns what came since the last collection.
 
+`JS_NewArrayBuffer()` takes bytes that the embedder allocated: the body of a
+response, a piece of a video. Upstream counts only the small header, so a page
+that streams video held hundreds of megabytes before it was collected. They
+now count (`JSRuntime.outside`) for as long as the buffer has them; the memory
+limit does not include them. Pinned by `crates/script/tests/engine_memory.rs`.
+
 ## Prefetching in the cycle collector
 
 Marking follows references to objects all over the heap, so nearly every one

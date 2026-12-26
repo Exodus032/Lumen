@@ -129,3 +129,47 @@ fn programs_leave_nothing_behind() {
     let thread = std::thread::Builder::new().stack_size(64 << 20);
     thread.spawn(run_all).unwrap().join().unwrap();
 }
+
+/// Bytes the engine did not allocate itself count too: a page that streams
+/// video makes one small object for each megabyte.
+#[test]
+fn buffers_from_outside_are_collected_in_time() {
+    use rquickjs::{ArrayBuffer, Context, Ctx, Function, Runtime};
+    use std::sync::Arc;
+
+    struct Part(Vec<u8>, #[allow(dead_code)] Arc<()>);
+    // SAFETY: the bytes are the vector's own and stay where they are.
+    unsafe impl rquickjs::ArrayBufferSource for Part {
+        fn as_ptr(&self) -> *mut u8 {
+            self.0.as_ptr().cast_mut()
+        }
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+    }
+
+    // (A closure's own signature would not tie the two lifetimes.)
+    fn typed<F: for<'js> Fn(Ctx<'js>) -> rquickjs::Result<ArrayBuffer<'js>>>(make: F) -> F {
+        make
+    }
+
+    let held = Arc::new(());
+    let runtime = Runtime::new().unwrap();
+    let context = Context::full(&runtime).unwrap();
+    let mut most = 0;
+    context.with(|ctx| {
+        let count = held.clone();
+        let part = typed(move |ctx| {
+            ArrayBuffer::from_source_immutable(ctx, Part(vec![0; 1 << 20], count.clone()))
+        });
+        let part = Function::new(ctx.clone(), part).unwrap();
+        ctx.globals().set("part", part).unwrap();
+        for _ in 0..300 {
+            // (A cycle: only a collection ends it.)
+            ctx.eval::<(), _>("{ const o = { bytes: part() }; o.self = o; }")
+                .unwrap();
+            most = most.max(Arc::strong_count(&held) - 2);
+        }
+    });
+    assert!((1..40).contains(&most), "{most} MB were held");
+}
