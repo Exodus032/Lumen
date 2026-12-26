@@ -9,9 +9,9 @@
 //! would not fit.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 
 use lumen_common::EngineServices;
 use lumen_common::codecs::{
@@ -21,7 +21,7 @@ use lumen_common::codecs::{
 };
 use lumen_common::image::DecodedImage;
 use lumen_common::tracks::{
-    PixelFormat, Sample, Track, TrackKind, TrackReader, TrackSource, VideoFrame, now_us,
+    AudioBlock, PixelFormat, Sample, Track, TrackKind, TrackReader, TrackSource, VideoFrame, now_us,
 };
 use rquickjs::class::{JsClass, Readable, Trace, Tracer};
 use rquickjs::function::Constructor;
@@ -146,8 +146,46 @@ pub(crate) struct Realm {
 #[derive(Default)]
 struct Open {
     sessions: HashMap<u32, Box<dyn CodecSession>>,
-    readers: HashMap<u32, TrackReader>,
+    /// (With the sound counted, for tracks script feeds.)
+    readers: HashMap<u32, (TrackReader, Option<Heard>)>,
     sources: HashMap<u32, Arc<TrackSource>>,
+    /// Timestamp and duration of the last pictures script put on a track:
+    /// on it they have the time they came at.
+    stamps: VecDeque<(Weak<VideoFrame>, Vec<f64>)>,
+}
+
+/// How many stamps are kept: more than a reader's queue holds.
+const MAX_STAMPS: usize = 64;
+
+/// The sound a reader got from a track that script feeds: its timestamps
+/// count from there.
+#[derive(Default)]
+struct Heard {
+    channels: u16,
+    frames: u64,
+}
+
+impl Heard {
+    fn next(&mut self, block: &AudioBlock) -> i64 {
+        if self.channels != block.channels {
+            *self = Heard {
+                channels: block.channels,
+                frames: 0,
+            };
+        }
+        let at = self.frames * 1_000_000 / u64::from(lumen_common::tracks::AUDIO_RATE);
+        self.frames += block.frames() as u64;
+        at as i64
+    }
+}
+
+impl Open {
+    /// The timestamp and duration script gave `frame`.
+    fn stamp(&self, frame: &Arc<VideoFrame>) -> Option<&[f64]> {
+        let same =
+            |(own, _): &&(Weak<VideoFrame>, _)| std::ptr::eq(own.as_ptr(), &raw const **frame);
+        self.stamps.iter().rev().find(same).map(|(_, s)| &s[..])
+    }
 }
 
 fn part_of(numbers: &[u32]) -> Part {
@@ -782,7 +820,10 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
         Nullable(image.map(|image| Held(Payload::Image(Arc::new(image), alpha))))
     });
     def!("imageType", |_rl, _op, kind: String| -> bool {
-        lumen_common::image::type_supported(&kind)
+        // (Bitmaps only, and no icon files: they hold several.)
+        let other = ["image/svg+xml", "image/x-icon", "image/vnd.microsoft.icon"];
+        !other.iter().any(|t| kind.eq_ignore_ascii_case(t))
+            && lumen_common::image::type_supported(&kind)
     });
     // `[frames, plays]`; 0 plays: forever, -1: it does not move.
     def!("imageInfo", |_rl, _op, held: HeldRef<'js>| -> Vec<f64> {
@@ -840,19 +881,25 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
                 let (hub, realm) = (Arc::clone(&rl.hub), (rl.id)());
                 let notify = move || hub.send_to(realm, HubEvent::TrackData { id });
                 let reader = track.reader(most.clamp(1, 32) as usize, Some(Arc::new(notify)));
-                op.borrow_mut().readers.insert(id, reader);
+                let mut open = op.borrow_mut();
+                let source = track.source();
+                let fed = open.sources.values().any(|own| Arc::ptr_eq(own, source));
+                let reader = (reader, fed.then(Heard::default));
+                open.readers.insert(id, reader);
                 Nullable(Some(id))
             })?,
         )?;
     }
-    // `[held, timestamp, colour]`, null: nothing yet, `false`: it is over.
+    // `[held, timestamp, colour, duration]`, null: nothing yet, `false`: it is
+    // over.
     def!("trackNext", |_rl,
                        op,
                        ctx: Ctx<'js>,
                        id: u32|
      -> Result<Value<'js>> {
         let mut open = op.borrow_mut();
-        let Some(reader) = open.readers.get(&id) else {
+        let open = &mut *open;
+        let Some((reader, heard)) = open.readers.get_mut(&id) else {
             return false.into_js(&ctx);
         };
         let Some(sample) = reader.try_next() else {
@@ -862,29 +909,41 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
             }
             return Nullable::<u32>(None).into_js(&ctx);
         };
+        let mut length = None;
         let (held, at, colour) = match sample {
-            Sample::Video(frame) => (
-                frame_held(track_frame(&frame)),
-                frame.timestamp_us,
-                track_colour(&frame),
-            ),
+            Sample::Video(frame) => {
+                let mut at = frame.timestamp_us as f64;
+                if let Some([stamp, rest @ ..]) = open.stamp(&frame) {
+                    at = *stamp;
+                    length = rest.first().copied();
+                }
+                (frame_held(track_frame(&frame)), at, track_colour(&frame))
+            }
             Sample::Audio(block) => {
-                let bytes = block.samples.iter().flat_map(|s| s.to_ne_bytes()).collect();
+                let at = heard
+                    .as_mut()
+                    .map_or(block.timestamp_us, |h| h.next(&block));
+                let step = usize::from(block.channels.max(1));
+                let bytes = (0..step)
+                    .flat_map(|channel| block.samples.iter().skip(channel).step_by(step))
+                    .flat_map(|s| s.to_ne_bytes())
+                    .collect();
                 let sound = RawSound::new(
-                    (SoundFormat::F32, false),
+                    (SoundFormat::F32, true),
                     lumen_common::tracks::AUDIO_RATE as f32,
                     block.channels.into(),
                     block.frames() as u32,
                     bytes,
                 );
                 let held = Nullable(sound.map(|s| Held(Payload::Sound(Arc::new(s)))));
-                (held, block.timestamp_us, FrameColour::default())
+                (held, at as f64, FrameColour::default())
             }
         };
         vec![
             held.into_js(&ctx)?,
-            (at as f64).into_js(&ctx)?,
+            at.into_js(&ctx)?,
             codes_of(&colour).into_js(&ctx)?,
+            Nullable(length).into_js(&ctx)?,
         ]
         .into_js(&ctx)
     });
@@ -894,7 +953,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
         Nullable(
             open.readers
                 .get(&id)
-                .map(|r| r.counts().map(|n| n as f64).to_vec()),
+                .map(|(r, _)| r.counts().map(|n| n as f64).to_vec()),
         )
     });
     def!("trackClose", |_rl, op, id: u32| -> () {
@@ -928,9 +987,11 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
                         id: u32,
                         held: HeldRef<'js>,
                         part: Vec<u32>,
-                        colour: Vec<i32>|
+                        colour: Vec<i32>,
+                        stamp: Vec<f64>|
      -> bool {
-        let open = op.borrow();
+        let mut open = op.borrow_mut();
+        let open = &mut *open;
         let held = held.borrow();
         let part = part_of(&part);
         let Some((source, frame)) = open
@@ -943,12 +1004,12 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
         if source.wanted()
             && let Some(codecs) = codecs(&rl)
         {
-            source.push_video(Arc::new(live_frame(
-                codecs,
-                frame,
-                part,
-                &colour_of(&colour),
-            )));
+            let frame = Arc::new(live_frame(codecs, frame, part, &colour_of(&colour)));
+            if open.stamps.len() == MAX_STAMPS {
+                open.stamps.pop_front();
+            }
+            open.stamps.push_back((Arc::downgrade(&frame), stamp));
+            source.push_video(frame);
         }
         source.in_use()
     });
