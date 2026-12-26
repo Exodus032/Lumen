@@ -54,12 +54,12 @@ const { setTimeout } = G;
 const compiling = bytes => {
   const data = bytesOf(bytes);
   const job = data && data.byteLength >= ASIDE && setTimeout ? W.compileStart(data) : null;
-  if (job === null) return compiled(bytes);
+  if (job == null) return compiled(bytes);
   return new Promise((done, failed) => {
     const poll = () => {
       try {
         const id = W.compilePoll(job);
-        if (id === null) return void setTimeout(poll, 5);
+        if (id == null) return void setTimeout(poll, 5);
         const m = Object.create(Module.prototype);
         m.__id = id;
         done(m);

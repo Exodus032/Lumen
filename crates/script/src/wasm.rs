@@ -419,7 +419,7 @@ pub(crate) fn install_with<'js>(
             )?,
         )?;
     }
-    // The same on a thread: a job for `compilePoll`; `null`: compile here.
+    // The same on a thread: a job for `compilePoll`; nothing: compile here.
     {
         let state = state.clone();
         w.set(
@@ -443,7 +443,7 @@ pub(crate) fn install_with<'js>(
             })?,
         )?;
     }
-    // The module; `null`: not yet.
+    // The module; nothing: not yet.
     {
         let state = state.clone();
         w.set(

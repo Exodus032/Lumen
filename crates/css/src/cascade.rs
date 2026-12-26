@@ -515,7 +515,7 @@ pub(crate) fn run(
                         if !added.is_empty() || !removed.is_empty() {
                             *any |= mark_sheet_diff(doc, styles, &added, &removed, input.media, m);
                         }
-                        *any |= mark_shadow(doc, ch, &old, &groups, &scopes, m);
+                        *any |= mark_shadow(doc, ch, &old, (sheets, &groups, &scopes), m);
                         *any |= mark_containers(doc, &old.container_sizes, input, m);
                         *any |= mark_svg_filters(doc, styles, &old.svg_filters, m);
                         *any |= mark_tree_deps(doc, ch, &old.tree_deps, m);
@@ -1037,8 +1037,8 @@ fn has_link_deps(sheets: &[&Sheet]) -> bool {
 
 /// Mark what shadow DOM changes affect beyond the sheets' invalidation maps
 /// (which match within one tree): a shadow root whose sheets changed → its
-/// host's subtree; a host's attributes/state (`:host()`, slot assignment
-/// of `::part()` hosts) → its subtree; a host child's attributes/state →
+/// host's subtree; a host's attributes/state → its subtree if some rule
+/// asks for them (`:host()`, `::part()`), else itself; a host child's attributes/state →
 /// itself (`::slotted()`), its `slot` attribute or a slot's `name` →
 /// the host's subtree; child list changes that can move slot assignments
 /// → the host's subtree. Returns whether anything was marked.
@@ -1046,8 +1046,7 @@ fn mark_shadow(
     doc: &Document,
     changes: &ChangeLog,
     old: &DocCache,
-    groups: &[ScopeGroup],
-    scopes: &HashMap<NodeId, usize>,
+    (sheets, groups, scopes): (&[&Sheet], &[ScopeGroup], &HashMap<NodeId, usize>),
     marks: &mut [u8],
 ) -> bool {
     let mut any = false;
@@ -1081,12 +1080,21 @@ fn mark_shadow(
         return any;
     }
     let is_host = |id: NodeId| doc.shadow_root(id).is_some();
+    // (`dir` and `lang` go down the flat tree.)
+    let reaches_in = |change: &DomChange| {
+        matches!(change, DomChange::Attribute { name, .. }
+            if ["dir", "lang", "slot"].iter().any(|n| name.eq_ignore_ascii_case(n)))
+            || sheets.iter().any(|s| s.deps.reaches_into_shadow(change))
+            || groups.iter().any(|g| {
+                (0..g.keep.len() as u32).any(|i| g.sheet(i).deps.reaches_into_shadow(change))
+            })
+    };
     for c in &changes.changes {
         match c {
             DomChange::Attribute { element: e, .. } | DomChange::State { element: e, .. } => {
                 let e = *e;
                 if is_host(e) {
-                    mark(e, D_SUBTREE);
+                    mark(e, if reaches_in(c) { D_SUBTREE } else { D_SELF });
                 }
                 let name = match c {
                     DomChange::Attribute { name, .. } => &**name,

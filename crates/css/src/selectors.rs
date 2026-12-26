@@ -1183,7 +1183,7 @@ impl<'a> MatchCtx<'a> {
     /// The elements that may match `subject`, in lists: `None`, all.
     fn candidates(&self, subject: &[Simple]) -> Option<Vec<&[NodeId]>> {
         /// An index pays off from here on.
-        const MANY: u32 = 8;
+        const MANY: u32 = 3;
         let state = |bit: u32| u64::from(bit).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5bd1_e995;
         let n = self.searches.get();
         if n < MANY {

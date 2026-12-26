@@ -36,7 +36,7 @@ use crate::hints::{HINT_ATTRS, SVG_HINT_ATTRS, TABLE_CELL_HINT_ATTRS};
 use crate::index::{PreHashed, key};
 use crate::properties::Value;
 use crate::selectors::{
-    AttrSel, Combinator, MatchCtx, Selector, Simple, attr_value_matches, mentions_has,
+    AttrSel, Combinator, MatchCtx, Selector, ShadowPseudo, Simple, attr_value_matches, mentions_has,
 };
 use crate::sheet::{Sheet, StyleRule};
 
@@ -716,6 +716,24 @@ pub(crate) struct Deps {
     /// Subjects of selectors with `:has()` in their subject compound (the
     /// possible anchors).
     pub has_subjects: Targets,
+    /// Some selector looks at a host's features inside (`:host(.x) p`,
+    /// `:host-context()`) or styles its parts (`.x::part(y)`).
+    across_shadow: bool,
+}
+
+/// Whether what `sel` matches in one tree depends on the features of an
+/// element of another.
+fn across_shadow(sel: &Selector) -> bool {
+    fn asks(compound: &[Simple]) -> bool {
+        compound.iter().any(|s| match s {
+            Simple::Host(arg) => arg.is_some() || compound.len() > 1,
+            Simple::HostContext(_) => true,
+            Simple::Not(l) | Simple::Is(l) | Simple::Has(l) => l.iter().any(across_shadow),
+            _ => false,
+        })
+    }
+    matches!(sel.shadow.as_deref(), Some(ShadowPseudo::Part(..)))
+        || sel.compounds.iter().any(|c| asks(c))
 }
 
 impl Deps {
@@ -734,6 +752,7 @@ impl Deps {
                     anc_sibling: false,
                 };
                 d.walk(s, pos::SELF, subject, Entry::Subject);
+                d.across_shadow |= across_shadow(s);
                 // `::placeholder` styles exist only with a non-empty attribute.
                 if s.pseudo == Some(PseudoElement::Placeholder) {
                     d.attr("placeholder", None, pos::SELF, &s.compounds[0], subject, 0);
@@ -790,6 +809,22 @@ impl Deps {
         self.has_subjects.finish();
         self.structural_has_anc.shrink_to_fit();
         self.attr_tests.shrink_to_fit();
+    }
+
+    /// Whether the state or attribute `change` of a shadow host may style
+    /// what is in its shadow tree another way by a rule of this sheet.
+    pub(crate) fn reaches_into_shadow(&self, change: &DomChange) -> bool {
+        self.across_shadow
+            && match change {
+                DomChange::State { changed, .. } => (self.states.iter().enumerate())
+                    .any(|(bit, k)| changed.bits() & (1 << bit) != 0 && !k.is_empty()),
+                DomChange::Attribute { name, .. } => match &*name.to_ascii_lowercase() {
+                    "class" => !self.classes.is_empty() || self.attrs.contains_key("class"),
+                    "id" => !self.ids.is_empty() || self.attrs.contains_key("id"),
+                    name => self.attrs.contains_key(name),
+                },
+                _ => true,
+            }
     }
 
     /// Whether every attribute selector on `name` gives `el` the same

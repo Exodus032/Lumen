@@ -724,3 +724,24 @@ fn long_runs_go_on_while_the_user_waits() {
     assert_eq!(f.host.borrow().logs().len(), 4);
     assert_eq!(f.eval("e.count(5) > 5"), "true", "the instance is whole");
 }
+
+/// A module compiled aside is there when its promise resolves, not before.
+#[test]
+fn large_modules_compile_aside() {
+    let bytes = wasm_js(r#"(module (func (export "one") (result i32) i32.const 1))"#);
+    let mut f = fixture();
+    // (A custom section of 2^21 - 1 bytes makes it large.)
+    f.run(&format!(
+        "const small = {bytes}, tail = [0, 255, 255, 127, 1, 120];
+         const large = new Uint8Array(small.length + 4 + 2097151);
+         large.set(small); large.set(tail, small.length);
+         WebAssembly.instantiate(large)
+           .then(r => console.log('large ' + r.instance.exports.one()), e => console.log(e));"
+    ));
+    let end = Instant::now() + std::time::Duration::from_secs(20);
+    while f.host.borrow().logs().is_empty() && Instant::now() < end {
+        pump(&mut f);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(f.host.borrow().logs(), ["large 1"]);
+}
