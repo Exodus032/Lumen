@@ -1260,6 +1260,12 @@ pub enum EngineEvent {
     HistoryTraverse(i32),
     /// A `KeyDown` the page did not consume; the shell applies its default.
     KeyUnhandled(KeyEvent),
+    /// Script in a frame gave the focus to it or something in it. For the
+    /// document around it, never the shell.
+    FrameFocused,
+    /// A wheel over a frame that has no room for it: the document around it
+    /// scrolls instead. Never for the shell.
+    WheelPassed { dx: f32, dy: f32 },
     /// A frame's answer to [`EngineCommand::FrameDrag`]: what a drop there
     /// would do. For the document around it, never the shell.
     DragOperation(crate::script::DragOperation),

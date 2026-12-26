@@ -370,3 +370,26 @@ fn generated_rows_take_their_height() {
     );
     assert_eq!(page.rect("a").y, page.rect("t").y + 30.0);
 }
+
+/// A fixed table of a share of its container has no width of its own:
+/// what shrinks to fit around it takes the space there is.
+#[test]
+fn fixed_tables_of_a_share_fill_the_space() {
+    let page = load(
+        "<!DOCTYPE html><div style='width: 300px'><div style='float: left'>\
+         <table id=t style='table-layout: fixed; width: 100%'><tr><td>a</table></div></div>",
+    );
+    assert_eq!(page.rect("t").width, 300.0);
+}
+
+/// An icon as tall as its line box's block is as wide as its ratio says,
+/// and so is the box that shrinks to fit it.
+#[test]
+fn icons_of_a_share_of_the_height_have_their_width() {
+    let page = load(
+        "<!DOCTYPE html><span id=s style='display: inline-block; height: 40px'>\
+         <svg id=i viewBox='0 0 2 1' style='height: 100%'></svg></span>",
+    );
+    assert_eq!(page.rect("i").width, 80.0);
+    assert_eq!(page.rect("s").width, 80.0);
+}

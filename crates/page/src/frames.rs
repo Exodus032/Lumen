@@ -252,6 +252,8 @@ pub(crate) enum FrameMessage {
     },
     /// Parent → child: whether anyone can see the frame.
     InView(InView),
+    /// Parent → child: something outside has the focus, nothing here.
+    Unfocused,
     /// Child → parent: the frame shows a document at `url` of `origin` now.
     Committed { url: Url, origin: Origin },
     /// The document the frame navigated to is here, and it belongs in
@@ -358,6 +360,14 @@ impl FrameBridge {
         elsewhere
             .filter_map(|e| Some((e.info.context?, e.messages.clone(), e.commands.clone())))
             .collect()
+    }
+
+    /// Nothing in the frame of `element` has the focus any more.
+    pub fn unfocus(&self, element: NodeId) {
+        let entries = self.entries.borrow();
+        if let Some(entry) = entries.iter().find(|e| e.info.element == element) {
+            let _ = entry.messages.send(FrameMessage::Unfocused);
+        }
     }
 
     /// Forget the frame of `element`, if there was one.
@@ -611,8 +621,7 @@ impl Engine {
                     let early = started
                         .iter()
                         .position(|s| {
-                            s.element == element
-                                && (s.spec == spec || s.spec.same_frame(&spec))
+                            s.element == element && (s.spec == spec || s.spec.same_frame(&spec))
                         })
                         .map(|i| started.swap_remove(i));
                     // Script used its empty document and then asked for
@@ -867,6 +876,10 @@ impl Engine {
         for message in std::mem::take(&mut self.frame_early) {
             match message {
                 FrameMessage::Arrived(arrival) => self.continue_load(*arrival),
+                FrameMessage::Unfocused => {
+                    self.leave_frame();
+                    self.move_focus(None, false);
+                }
                 // (Dealt with on receipt.)
                 FrameMessage::Ask { .. }
                 | FrameMessage::Renewed { .. }
@@ -968,6 +981,7 @@ impl Engine {
                 FrameMessage::Arrived(arrival) => self.move_frame(element, *arrival),
                 // Only ever sent parent → child.
                 FrameMessage::Ask { .. }
+                | FrameMessage::Unfocused
                 | FrameMessage::Renewed { .. }
                 | FrameMessage::InView(_) => {}
             }
@@ -1232,6 +1246,13 @@ impl Engine {
                 }
                 self.emit(EngineEvent::PictureInPicture(wanted));
             }
+            EngineEvent::FrameFocused => {
+                self.enter_frame(element);
+                if self.frame_parent.is_some() {
+                    self.emit(EngineEvent::FrameFocused);
+                }
+            }
+            EngineEvent::WheelPassed { dx, dy } => self.wheel_scroll(Some(element), dx, dy),
             EngineEvent::DragOperation(operation) => self.frame_drag_operation(element, operation),
             EngineEvent::KeyUnhandled(key) => {
                 if self.focus_frame == Some(element) {
@@ -1601,17 +1622,7 @@ impl Engine {
             | InputEvent::Text(_)
             | InputEvent::Composition { .. }
             | InputEvent::CompositionEnd { .. } => {
-                let focused = self.state().and_then(|s| s.borrow().doc.focused());
-                if self.focus_frame != focused {
-                    // Script moved the focus out of the frame.
-                    self.leave_frame();
-                }
-                if self.focus_frame.is_none()
-                    && let Some(frame) = focused.filter(|&f| self.runtime_of(f).is_some())
-                {
-                    self.focus_frame = focused;
-                    self.send_to_frame(frame, EngineCommand::SetFocus(self.focused));
-                }
+                self.sync_focus_frame();
                 let Some(element) = self.focus_frame else {
                     return false;
                 };
@@ -1817,6 +1828,27 @@ impl Engine {
     /// Whether the frame `element` shows a document of its own.
     pub(crate) fn has_child_engine(&self, element: NodeId) -> bool {
         self.runtime_of(element).is_some()
+    }
+
+    /// Script moved the focus into a frame or out of one.
+    pub(crate) fn sync_focus_frame(&mut self) {
+        let focused = self.state().and_then(|s| s.borrow().doc.focused());
+        if self.focus_frame == focused {
+            return;
+        }
+        self.leave_frame();
+        if let Some(frame) = focused.filter(|&f| self.runtime_of(f).is_some()) {
+            self.enter_frame(frame);
+        }
+    }
+
+    /// The frame `element` no longer has the focus, nor what is in it.
+    pub(crate) fn unfocus_frame(&mut self, element: NodeId) {
+        self.send_to_frame(element, EngineCommand::SetFocus(false));
+        if let Some(rt) = self.runtime_of(element) {
+            let _ = rt.messages.send(FrameMessage::Unfocused);
+        }
+        self.run_frame(element);
     }
 
     pub(crate) fn send_to_frame(&self, element: NodeId, command: EngineCommand) {

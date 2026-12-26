@@ -1563,6 +1563,11 @@ const frameGone = () => (N.frameIsFrame() && N.fromParent('frameKept') === false
 // (Asked with every size of the window; a document stays a frame's or not.)
 let framed;
 const frameHidden = I.frameHidden = () => (framed ??= N.frameIsFrame()) && N.fromParent('frameShown') === false;
+// Whether this document has the focus: a frame's has it with its element.
+const hasFocus = I.hasFocus = () => (framed === false ? undefined : N.fromParent('frameHasFocus')) ?? !!N.viewport()[6];
+I.frameHasFocus = id => N.focused() === id && hasFocus();
+// The frame `id` or something in it takes the focus.
+I.frameFocused = id => { loadChunk('dom'); I.enterFrame(id); return true; };
 getters(G, {
   window() { return G; },
   // (A removed frame and a closed window have neither, and are closed.)
@@ -1637,7 +1642,7 @@ const windowFns = {
   prompt(msg, def) { return N.dialog(2, msg === undefined ? '' : String(msg), def === undefined ? '' : String(def)); },
   print() { I.print(); },
   stop() {},
-  focus() { N.contextFocus(N.context()); },
+  focus() { N.contextFocus(N.context()); loadChunk('dom'); I.focusWindow(); },
   blur() {},
   captureEvents() {},
   releaseEvents() {},

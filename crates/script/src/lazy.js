@@ -2857,9 +2857,22 @@ I.fragmentNavigated = replace => {
   const p = N.fragmentPoint();
   if (p.length) scrollBox(null, p[0], p[1]);
 };
-function moveFocus(to, reveal) {
+// The frame that has the focus because something in it does: no element here
+// sees events for it.
+let enteredFrame = null;
+const isFrameElement = el => /^i?frame$/.test(el.localName);
+// This document takes the focus from those around it.
+const takeFocus = () => { if (N.fromParent('frameFocused') === undefined) N.focusOwnFrame(); };
+I.enterFrame = id => { moveFocus(wrap(id), false, true); };
+I.focusWindow = () => {
+  const f = wrap(N.focused());
+  if (f && isFrameElement(f)) moveFocus(null);
+  takeFocus();
+};
+function moveFocus(to, reveal, entered = false) {
   const prevId = N.focused();
   const toId = to ? to[ID] : null;
+  if (to) takeFocus();
   if (prevId === toId) return;
   const ring = N.focusRing();
   const prev = wrap(prevId);
@@ -2872,12 +2885,14 @@ function moveFocus(to, reveal) {
     // Nothing has focus while these run; a handler that focuses something
     // else (or removes `to`) wins, as in Chrome.
     N.setFocus(null, false);
-    fire(prev, 'blur', false, to); fire(prev, 'focusout', true, to);
+    if (isFrameElement(prev)) N.unfocusFrame(prevId);
+    if (enteredFrame !== prevId) { fire(prev, 'blur', false, to); fire(prev, 'focusout', true, to); }
     if (N.focused() != null || (to && !to.isConnected)) return;
   }
   if (to) N.setFocus(toId, ring);
+  enteredFrame = entered ? toId : null;
   if (reveal) scrollInto(to, 'if-needed', 'if-needed');
-  if (to) { fire(to, 'focus', false, prev); fire(to, 'focusin', true, prev); }
+  if (to && !entered) { fire(to, 'focus', false, prev); fire(to, 'focusin', true, prev); }
 }
 
 // `el.click()` (synthetic clicks; the page handles trusted ones): the
@@ -3606,9 +3621,17 @@ htmlClass('HTMLMeterElement', ['meter'], p => reflect(p, [['value', 'value', 'in
 const { adopt, HTMLDocument, liveNodes, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, ErrorEvent, PopStateEvent, HashChangeEvent, InputEvent,
   WheelEvent, MessageEvent, ProgressEvent, docScope } = I;
 const Document = Object.getPrototypeOf(HTMLDocument.prototype).constructor;
+// `[families, weight, style]` of a `font` shorthand.
+const fontParts = font => {
+  const style = document.createElement('i').style;
+  style.font = font;
+  if (!style.fontFamily) throw domErr('SyntaxError', `Could not resolve '${font}' as a font.`);
+  return [style.fontFamily, { normal: 400, bold: 700, bolder: 700, lighter: 100 }[style.fontWeight] || +style.fontWeight || 400, style.fontStyle];
+};
+//# part fonts
 // Script fonts (CSS Font Loading): a face's source (CSS `src` text or font
 // bytes) loads on `load()` (or at once for bytes); the font takes effect
-// for the document once it is loaded and in `document.fonts`.
+// for the document or worker once it is loaded and in its `fonts`.
 const faceBody = k => `font-family: ${JSON.stringify(k.family)}; src: ${k.bytes || k.source == null ? 'url(data:,)' : k.source}; font-style: ${k.style}; font-weight: ${k.weight}; unicode-range: ${k.unicodeRange}`;
 const fontFaces = new Set();
 const registerFace = k => { if (k.data && !k.registered) k.registered = N.addFontFace(faceBody(k), k.data); };
@@ -3682,13 +3705,6 @@ getters(FontFace.prototype, {
   status() { return this[KEY].status; },
   loaded() { return this[KEY].promise; },
 });
-// `[families, weight, style]` of a `font` shorthand.
-const fontParts = font => {
-  const style = document.createElement('i').style;
-  style.font = font;
-  if (!style.fontFamily) throw domErr('SyntaxError', `Could not resolve '${font}' as a font.`);
-  return [style.fontFamily, { normal: 400, bold: 700, bolder: 700, lighter: 100 }[style.fontWeight] || +style.fontWeight || 400, style.fontStyle];
-};
 // The document's `@font-face` rules as (CSS-connected) faces, one object
 // per rule, before the script-added ones.
 const cssFaces = new Map();
@@ -3792,6 +3808,7 @@ for (const ev of ['loading', 'loadingdone', 'loadingerror']) {
   Object.defineProperty(FontFaceSet.prototype, 'on' + ev, I.onAttr(ev));
 }
 const fontFaceSet = Object.create(FontFaceSet.prototype);
+//# end part
 // TreeWalker / NodeIterator (DOM §6.1–6.2) over wrappers.
 const WALK = Symbol('walk');
 function filterNode(w, n) {
@@ -4061,7 +4078,7 @@ I.newDocument = () => Object.setPrototypeOf(I.blankDocument(liteDocument(null, '
 // CSSOM and timeline of the document (`wc` chunk).
 defineProps(Document.prototype, {
   getElementsByName(name) { const s = I.docScope(this); name = String(name); return I.liveNodes(() => N.byTag(s, '*').filter(id => N.getAttr(id, 'name') === name)); },
-  hasFocus() { return !!N.viewport()[6]; },
+  hasFocus() { return I.hasFocus(); },
   // (The chunk with the animations puts its own here.)
   getAnimations() { wc(); return this.getAnimations(); },
 });
@@ -11389,7 +11406,10 @@ function foreignWindow(id, win) {
     get closed() { return N.contextClosed(id); },
     get length() { return N.contextFrames(id).length; },
     get top() { return link(1); }, get opener() { return link(2); }, get parent() { return link(0) ?? (N.contextClosed(id) ? null : p); },
-    blur() {}, close() { N.contextClose(id); }, focus() { N.contextFocus(id); },
+    blur() {}, close() { N.contextClose(id); }, focus() {
+      N.contextFocus(id);
+      for (const el of document.querySelectorAll('iframe, frame')) if (N.frameContext(el[ID]) === id) I.frameFocused(el[ID]);
+    },
     postMessage(message, ...[targetOrigin, transfer]) {
       if (!arguments.length) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.");
       N.contextPost(id, msgWire(message, targetOrigin, transfer), msgTarget(targetOrigin));

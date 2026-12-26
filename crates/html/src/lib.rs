@@ -62,6 +62,8 @@ impl HtmlParser for Html5everParser {
         let opts = ParseOpts {
             tree_builder: TreeBuilderOpts {
                 scripting_enabled: scripting,
+                // (Without a doctype it is no quirks mode there.)
+                iframe_srcdoc: url.as_str() == "about:srcdoc",
                 ..TreeBuilderOpts::default()
             },
             ..ParseOpts::default()
