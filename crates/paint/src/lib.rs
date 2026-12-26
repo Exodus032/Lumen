@@ -21,6 +21,7 @@ mod builder;
 pub mod canvas;
 mod codec;
 mod raster;
+mod scale;
 #[cfg(windows)]
 pub mod remote;
 mod svg_filter;
