@@ -1288,7 +1288,7 @@ fn stream_buffered(response: Response, out: &mut dyn FetchStream) -> Result<()> 
 
 impl NetFetcher {
     fn fetch_blob(&self, request: &Request) -> Result<Response> {
-        let key = request.url.as_str().to_owned();
+        let key = without_fragment(&request.url).to_owned();
         let map = self.blobs.lock().unwrap_or_else(PoisonError::into_inner);
         let Some((content_type, bytes)) = map.get(&key) else {
             return Err(Error::Network(format!("blob URL not found: {key}")));

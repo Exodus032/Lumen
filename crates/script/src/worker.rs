@@ -1012,7 +1012,6 @@ pub(crate) fn worker_main_with(
                 crate::wasm_abi::let_wait(&ctx);
             }
             if shared.isolated {
-                i.set("isolated", true)?;
                 show_shared_buffers(&ctx)?;
             }
             Ok::<_, rquickjs::Error>(Persistent::save(&ctx, i))

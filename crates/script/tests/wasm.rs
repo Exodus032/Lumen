@@ -813,7 +813,7 @@ fn workers_share_memory() {
         const url = URL.createObjectURL(new Blob([`onmessage = ({{ data: [module, mem, plain] }}) => {{
           const x = new WebAssembly.Instance(module, {{ m: {{ mem }} }}).exports, words = new Int32Array(mem.buffer);
           x.add(50000);
-          Atomics.add(plain, 0, 1);
+          Atomics.add(structuredClone(plain), 0, 1);
           postMessage('waits');
           const woken = [x.wait(8), Atomics.wait(words, 4, 0)];
           postMessage(woken + ' ' + mem.buffer.byteLength + ' ' + self.crossOriginIsolated);

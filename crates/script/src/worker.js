@@ -335,7 +335,7 @@ function loadChunk(name) {
 const evaluate = eval;
 // (`lateHandlers`: only pages show their handler attributes to scripts that
 // inspect a prototype; here `handlerProxy` alone serves them.)
-const I = { __proto__: null, listen, unlisten: EventTarget.prototype.removeEventListener, lateHandlers() {}, NativeFunction: Function, assign: Object.assign, KEY, EV, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null };
+const I = { __proto__: null, listen, unlisten: EventTarget.prototype.removeEventListener, lateHandlers() {}, NativeFunction: Function, assign: Object.assign, KEY, EV, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null, isolated: W.meta()[9] };
 // Names a chunk defines on first use, so only workers that use them pay.
 const lazy = (chunk, names) => {
   for (const k of names.split(' ')) {
