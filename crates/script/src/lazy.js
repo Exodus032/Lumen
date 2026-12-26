@@ -1533,7 +1533,7 @@ I.interestedStill = (type, id, attr, out) => {
 };
 I.attributeRecord = (id, name, ns) => {
   if (!N.ns(id)) name = name.toLowerCase();
-  ns ||= name.includes(':') || name === 'xmlns' ? xmlN().attributeNamespace(id, name) : '';
+  ns ||= name.includes(':') || name === 'xmlns' ? (I.X ||= N.xml()).attributeNamespace(id, name) : '';
   const local = ns ? name.slice(name.indexOf(':') + 1) : name;
   // (Filters name attributes without a namespace.)
   const regs = I.interested('attributes', id, ns ? null : local);

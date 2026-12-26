@@ -197,12 +197,15 @@ impl Tab {
 
     /// The recorded lines since the last call (after queued tasks ran).
     fn log(&mut self) -> Vec<String> {
-        let mut lines = Vec::new();
-        // A command runs before the tasks queued ahead of it: ask twice.
-        for _ in 0..2 {
+        let mut lines: Vec<String> = Vec::new();
+        // A command runs before the tasks queued ahead of it: they are done
+        // when this one is.
+        self.eval("setTimeout(() => setTimeout(() => log.push('done')))");
+        while lines.last().is_none_or(|l| l != "done") {
             let (text, _) = self.eval("(() => { const r = log.join('|').replaceAll('\"', \"'\"); log = []; return r; })()");
             lines.extend(text.split('|').filter(|l| !l.is_empty()).map(str::to_owned));
         }
+        lines.pop();
         lines
     }
 
