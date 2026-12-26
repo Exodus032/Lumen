@@ -129,6 +129,8 @@ pub struct VideoFragment {
 /// How a [`Widget::Bar`] is filled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarFill {
+    /// Indeterminate: a block that goes to and fro.
+    Busy,
     /// The accent color (`<progress>`).
     Accent,
     /// A `<meter>` by its value.

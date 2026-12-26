@@ -386,22 +386,25 @@ impl CurrentMix {
 
 /// A mix input: an absolute color per scheme, or `currentcolor` (`None`).
 fn mix_input(input: &mut Parser<'_>) -> PResult<Option<[Color; 2]>> {
-    let state = input.state();
-    if let Ok(ColorSpec::CurrentColor) = parse_color(input) {
-        return Ok(None);
+    // (Parsed once: each level of nested mixes would double the work.)
+    match parse_color(input)? {
+        ColorSpec::CurrentColor => Ok(None),
+        color => per_scheme(color).map(Some),
     }
-    input.reset(&state);
-    absolute(input).map(Some)
 }
 
 /// An origin/mix color, per color scheme (not `currentcolor`).
 fn absolute(input: &mut Parser<'_>) -> PResult<[Color; 2]> {
+    per_scheme(parse_color(input)?)
+}
+
+fn per_scheme(color: ColorSpec) -> PResult<[Color; 2]> {
     let base = |b: BaseColor, scheme| match b {
         BaseColor::Rgba(c) => Some(c),
         BaseColor::System(s) => Some(s.color(scheme)),
         BaseColor::CurrentColor => None,
     };
-    let pair = match parse_color(input)? {
+    let pair = match color {
         ColorSpec::Rgba(c) | ColorSpec::Modern(_, c) => Some([c, c]),
         ColorSpec::System(s) => Some([s.color(ColorScheme::Light), s.color(ColorScheme::Dark)]),
         ColorSpec::LightDark(l, d) => base(l, ColorScheme::Light)

@@ -148,6 +148,82 @@ pub(crate) fn still_size(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
+/// What `read` makes of an SVG. usvg and resvg assume at some places that a
+/// size fits an `i32` and panic if it does not (`<image width="1e38">`);
+/// that is no reason for the page to end.
+pub(crate) fn unless_it_panics<T>(read: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).ok()
+}
+
+/// Reads the `data:` images of an SVG, if they are not too large.
+pub(crate) fn embedded_images() -> resvg::usvg::ImageHrefDataResolverFn<'static> {
+    let read = resvg::usvg::ImageHrefResolver::default_data_resolver();
+    Box::new(move |mime, data, options| {
+        let u16_at = |at: usize| data.get(at..at + 2).map(|b| [b[0], b[1]]);
+        let size = match sniff(&data) {
+            Some(Format::Gif) => {
+                let side = |at| u16_at(at).map(|b| u32::from(u16::from_le_bytes(b)));
+                Some((side(6)?, side(8)?))
+            }
+            Some(Format::Png) => {
+                let side =
+                    |at: usize| Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?));
+                Some((side(16)?, side(20)?))
+            }
+            Some(_) => Some(still_size(&data)?),
+            None => None,
+        };
+        if let Some((width, height)) = size {
+            check_dimensions(width, height).ok()?;
+        }
+        read(mime, data, options)
+    })
+}
+
+/// How large the tiles of the patterns in `group` get: the most px a tile
+/// covers when a unit of the image is a pixel, `scale` for a pattern's own
+/// contents. resvg draws a tile whole however little of it is seen.
+fn largest_tile(group: &resvg::usvg::Group, scale: f32, left: &mut u32) -> f32 {
+    use resvg::usvg::{Node, Paint};
+    let mut largest = 0.0_f32;
+    let mut visit = |group: &resvg::usvg::Group, scale: f32, left: &mut u32| {
+        largest = largest.max(largest_tile(group, scale, left));
+    };
+    let mut tiles = Vec::new();
+    for node in group.children() {
+        if *left == 0 {
+            break;
+        }
+        *left -= 1;
+        match node {
+            Node::Group(g) => {
+                visit(g, scale, left);
+                let mut mask = g.mask();
+                while let Some(m) = mask {
+                    visit(m.root(), scale, left);
+                    mask = m.mask();
+                }
+            }
+            Node::Path(path) => {
+                let fill = path.fill().map(|f| f.paint());
+                let stroke = path.stroke().map(|s| s.paint());
+                for paint in [fill, stroke].into_iter().flatten() {
+                    if let Paint::Pattern(pattern) = paint {
+                        let at = path.abs_transform().pre_concat(pattern.transform());
+                        let (sx, sy) = at.get_scale();
+                        let rect = pattern.rect();
+                        tiles.push(rect.width() * rect.height() * sx * sy * scale);
+                        visit(pattern.root(), scale * sx * sy, left);
+                    }
+                }
+            }
+            Node::Text(text) => visit(text.flattened(), scale, left),
+            Node::Image(_) => {}
+        }
+    }
+    tiles.into_iter().fold(largest, f32::max)
+}
+
 /// Parse an SVG once into a [`VectorImage`] with its intrinsic size; the
 /// rasterizer renders it at the size it is drawn. Embedded (`data:`)
 /// raster images are decoded by resvg; external references are never
@@ -174,7 +250,7 @@ fn decode_svg(bytes: &[u8]) -> Result<DecodedImage> {
     // Like `Tree::from_data_nested`: `<image>` never loads external files.
     let mut options = usvg::Options {
         image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_data: embedded_images(),
             resolve_string: Box::new(|_, _| None),
         },
         font_family: "Arial".to_owned(),
@@ -182,7 +258,9 @@ fn decode_svg(bytes: &[u8]) -> Result<DecodedImage> {
     };
     // lumen-text's system-font scan (same fontdb version): one per process.
     options.fontdb = lumen_text::system_fonts();
-    let tree = usvg::Tree::from_xmltree(&xml, &options).map_err(|e| decode_err("SVG", e))?;
+    let tree = unless_it_panics(|| usvg::Tree::from_xmltree(&xml, &options))
+        .ok_or_else(|| Error::Decode("SVG: impossible sizes".to_owned()))?
+        .map_err(|e| decode_err("SVG", e))?;
     drop(xml);
     let size = tree.size();
     let dim = |v: f32| v.round().clamp(1.0, u32::MAX as f32) as u32;
@@ -198,6 +276,7 @@ fn decode_svg(bytes: &[u8]) -> Result<DecodedImage> {
         inner: None,
         stored: None,
         vector: Some(Arc::new(Svg {
+            tile: largest_tile(tree.root(), 1.0, &mut 10_000),
             tree,
             fit,
             source_len: bytes.len(),
@@ -284,6 +363,8 @@ struct Svg {
     tree: resvg::usvg::Tree,
     /// The root's viewBox mapping, if it has one.
     fit: Option<ViewBoxFit>,
+    /// See [`largest_tile`].
+    tile: f32,
     /// Size of the source text, a proxy for the parsed tree's memory.
     source_len: usize,
 }
@@ -297,10 +378,8 @@ impl VectorImage for Svg {
         if u64::from(width) * u64::from(height) > MAX_SVG_PIXELS {
             return None;
         }
-        let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
         let transform = self.viewport_transform(width as f32, height as f32);
-        resvg::render(&self.tree, transform, &mut pixmap.as_mut());
-        Some(pixmap.take())
+        self.draw(width, height, transform)
     }
 
     fn render_part(&self, width: u32, height: u32, part: [u32; 4]) -> Option<Vec<u8>> {
@@ -308,12 +387,10 @@ impl VectorImage for Svg {
         if u64::from(w) * u64::from(h) > MAX_SVG_PIXELS {
             return None;
         }
-        let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
         let transform = self
             .viewport_transform(width as f32, height as f32)
             .post_translate(-(x as f32), -(y as f32));
-        resvg::render(&self.tree, transform, &mut pixmap.as_mut());
-        Some(pixmap.take())
+        self.draw(w, h, transform)
     }
 
     fn byte_size(&self) -> usize {
@@ -334,6 +411,30 @@ impl VectorImage for Svg {
 }
 
 impl Svg {
+    /// The image after `transform` in `width × height` pixels: coarser if a
+    /// pattern in it would be larger than an image may be.
+    fn draw(&self, width: u32, height: u32, transform: tiny_skia::Transform) -> Option<Vec<u8>> {
+        let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
+        let (sx, sy) = transform.get_scale();
+        let tile = self.tile * sx * sy;
+        if tile.is_nan() || tile <= MAX_SVG_PIXELS as f32 {
+            unless_it_panics(|| resvg::render(&self.tree, transform, &mut pixmap.as_mut()));
+            return Some(pixmap.take());
+        }
+        let coarse = (MAX_SVG_PIXELS as f32 / tile).sqrt();
+        let side = |v: u32| ((v as f32 * coarse).ceil() as u32).max(1);
+        let mut small = tiny_skia::Pixmap::new(side(width), side(height))?;
+        let transform = transform.post_scale(coarse, coarse);
+        unless_it_panics(|| resvg::render(&self.tree, transform, &mut small.as_mut()));
+        let paint = tiny_skia::PixmapPaint {
+            quality: tiny_skia::FilterQuality::Bilinear,
+            ..Default::default()
+        };
+        let larger = tiny_skia::Transform::from_scale(1.0 / coarse, 1.0 / coarse);
+        pixmap.draw_pixmap(0, 0, small.as_ref(), &paint, larger, None);
+        Some(pixmap.take())
+    }
+
     /// Tree coordinates → a `w × h` viewport: with a `viewBox`, the
     /// content is mapped per `preserveAspectRatio`; without one, scaled.
     fn viewport_transform(&self, w: f32, h: f32) -> tiny_skia::Transform {

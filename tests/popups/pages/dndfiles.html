@@ -1,0 +1,14 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} .box{width:200px;height:50px;background:#cfc;margin:6px}</style></head><body>
+<div id="zone" class="box">zone</div><div id="other" class="box">other</div><input id="f" type="file"><input id="m" type="file" multiple><textarea id="t"></textarea><label id="l">label <input id="lf" type="file"></label>
+<script>
+for(const t of ['dragstart','dragenter','dragleave','drop','dragend'])document.addEventListener(t,e=>{const x=e.dataTransfer;L([t+'@'+__desc(e.target),x.dropEffect,[...x.types].join(),x.items.length,[...x.items].map(i=>i.kind+':'+i.type).join(),x.files.length].join(' '))});
+for(const t of ['input','change'])document.addEventListener(t,e=>L(t+'@'+e.target.id));
+for(const t of ['dragenter','dragover'])zone.addEventListener(t,e=>e.preventDefault());
+zone.addEventListener('drop',e=>{e.preventDefault();const x=e.dataTransfer;L('files '+[...x.files].map(f=>[f.name,f.type,f.size].join(':')));
+ for(const i of x.items){const n=i.webkitGetAsEntry&&i.webkitGetAsEntry();L('entry '+(n&&[n.name,n.isFile,n.fullPath].join()));const g=i.getAsFile();L('file '+(g&&g.name))}
+ const r=new FileReader();r.onload=()=>L('read '+r.result.length);r.readAsText(x.files[0]);
+ setTimeout(()=>L('later '+x.files.length+' '+x.types.length+' '+x.items.length),50)});
+other.addEventListener('dragover',e=>{e.preventDefault();e.dataTransfer.dropEffect='copy'});other.addEventListener('drop',e=>e.preventDefault());
+const show={eval:"[f,m,lf].map(i=>[...i.files].map(x=>x.name).join('+')).join('|')"};
+window.__steps=[{files:['#zone','a.txt','b.png','c']},{wait:200},{files:['#other','a.txt']},{wait:100},{files:['#f','a.txt','b.txt']},{wait:200},show,{files:['#m','a.txt','b.txt']},{wait:200},show,{files:['#lf','z.html']},{wait:200},show];
+</script></body></html>

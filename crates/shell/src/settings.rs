@@ -312,6 +312,8 @@ pub struct Settings {
     pub discard_after_minutes: u16,
     /// Hidden tabs' timers at ≤ 1 Hz.
     pub throttle_background: bool,
+    /// The graphics card decodes large videos.
+    pub hardware_video: bool,
 
     /// Keys this version does not know, in file order (forward compat).
     pub unknown: Vec<(String, String)>,
@@ -346,6 +348,7 @@ impl Default for Settings {
             max_live_tabs: crate::discard::MAX_LIVE as u8,
             discard_after_minutes: (crate::discard::HIDDEN_TIMEOUT.as_secs() / 60) as u16,
             throttle_background: true,
+            hardware_video: true,
             unknown: Vec::new(),
         }
     }
@@ -450,6 +453,9 @@ impl Settings {
                     s.discard_after_minutes = parse_num(value, 0, DISCARD_MINUTES_MAX)
                         .unwrap_or(defaults.discard_after_minutes);
                 }
+                "hardware_video" => {
+                    s.hardware_video = parse_bool(value).unwrap_or(defaults.hardware_video);
+                }
                 "throttle_background" => {
                     s.throttle_background =
                         parse_bool(value).unwrap_or(defaults.throttle_background);
@@ -506,6 +512,7 @@ impl Settings {
             &self.discard_after_minutes.to_string(),
         );
         put("throttle_background", b(self.throttle_background));
+        put("hardware_video", b(self.hardware_video));
         for (key, value) in &self.unknown {
             put(key, value);
         }
@@ -694,6 +701,7 @@ impl Settings {
                     self.discard_after_minutes = m;
                 }
                 self.throttle_background = checked("throttle_background");
+                self.hardware_video = checked("hardware_video");
             }
             _ => return false,
         }
@@ -1196,6 +1204,7 @@ mod tests {
             max_live_tabs: 7,
             discard_after_minutes: 0,
             throttle_background: false,
+            hardware_video: false,
             unknown: vec![("future_key".into(), "value\twith tab".into())],
         }
     }

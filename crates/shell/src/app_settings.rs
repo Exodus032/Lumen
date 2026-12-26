@@ -254,6 +254,7 @@ impl App {
         {
             super::app_windows::set_spelling(&new);
         }
+        lumen_media::accel::enable(new.hardware_video);
         let (max_live, timeout) = new.discard_policy();
         self.tabs.set_discard_policy(max_live, timeout);
         self.omnibox.set_search_template(new.search_template());

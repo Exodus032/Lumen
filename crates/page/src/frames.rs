@@ -124,7 +124,7 @@ impl FrameSpec {
         if el.namespace != lumen_common::dom::Namespace::Html {
             return None;
         }
-        if let Some(Embedded::Frame(src)) = doc.embedded(id) {
+        if let Some(Embedded::Frame(src) | Embedded::Svg(src)) = doc.embedded(id) {
             let spec = FrameSpec {
                 src: src.as_str().to_owned(),
                 srcdoc: None,

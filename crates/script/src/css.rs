@@ -1218,12 +1218,12 @@ pub(crate) fn value_of(
             .map(px),
         ),
         "list-style-image" => match s.list_style_image.as_deref() {
-            Some(BorderImageSource::Url(url)) => format!("url(\"{url}\")"),
+            Some(BorderImageSource::Url(url, _)) => format!("url(\"{url}\")"),
             Some(BorderImageSource::Gradient(g)) => gradient(g),
             None => "none".into(),
         },
         "border-image-source" => match s.border_image.as_deref().and_then(|b| b.source.as_ref()) {
-            Some(BorderImageSource::Url(u)) => format!("url(\"{u}\")"),
+            Some(BorderImageSource::Url(u, _)) => format!("url(\"{u}\")"),
             Some(BorderImageSource::Gradient(g)) => gradient(g),
             None => "none".into(),
         },

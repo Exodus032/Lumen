@@ -429,6 +429,14 @@ impl TextSystem for LumenTextSystem {
         image
     }
 
+    fn glyph_advance(&self, font: FontKey, glyph_id: u16, size: f32) -> Option<f32> {
+        self.shared.fonts().advance(font, glyph_id, size)
+    }
+
+    fn math_font(&self, font: FontKey) -> Option<Arc<lumen_common::mathfont::MathFont>> {
+        self.shared.fonts().math_font(font)
+    }
+
     fn glyph_outline(
         &self,
         font: FontKey,
