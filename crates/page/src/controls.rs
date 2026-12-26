@@ -194,6 +194,9 @@ impl Engine {
         data: Option<char>,
     ) -> bool {
         let event_type = if before { "beforeinput" } else { "input" };
+        if !before {
+            self.note_entry();
+        }
         self.fire(
             node,
             event_type,
@@ -203,9 +206,18 @@ impl Engine {
         )
     }
 
+    /// The document has something of the user's now.
+    pub(crate) fn note_entry(&mut self) {
+        let Some(state) = self.state() else { return };
+        if !std::mem::replace(&mut state.borrow_mut().entered, true) {
+            self.emit(EngineEvent::Entered);
+        }
+    }
+
     /// `input` (plain `Event`) then `change` — checkboxes, radios, selects, ranges.
     pub(crate) fn fire_input_change(&mut self, node: NodeId) {
         self.touch(&[node]);
+        self.note_entry();
         self.fire(node, "input", true, false, EventDetail::None);
         self.fire(node, "change", true, false, EventDetail::None);
     }

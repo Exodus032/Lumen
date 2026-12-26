@@ -574,6 +574,10 @@ impl ChangeLog {
     }
 }
 
+/// More removed nodes than this are not told apart
+/// ([`Document::take_loosened`]).
+const MAX_LOOSENED: usize = 4096;
+
 /// The next document's first [`Document::tree_version`].
 static NEXT_VERSIONS: AtomicU64 = AtomicU64::new(0);
 
@@ -676,6 +680,10 @@ pub struct Document {
     xml: Option<Box<xml::XmlTables>>,
     /// See [`Self::tree_version`].
     tree_version: u64,
+    /// See [`Self::find_elements`].
+    pub(crate) lookup: crate::lookup::Lookup,
+    /// See [`Self::take_loosened`].
+    loosened: Vec<NodeId>,
     /// A `<base>` element was created here (attached or not): without one,
     /// [`Self::base_url`] needs no search.
     has_base: bool,
@@ -758,6 +766,8 @@ impl Document {
             xml: None,
             // Distinct ranges, so a version never matches another document's.
             tree_version: NEXT_VERSIONS.fetch_add(1 << 40, Ordering::Relaxed),
+            lookup: Default::default(),
+            loosened: Vec::new(),
             has_base: false,
             has_marquee: false,
             has_smil: false,
@@ -1137,6 +1147,7 @@ impl Document {
     /// Mutable access to a node's payload (links stay private). **Not
     /// recorded** in the change log: for tree builders (parser, fakes) only.
     pub fn node_mut(&mut self, id: NodeId) -> &mut Node {
+        self.lookup.changed(id);
         &mut self.nodes[id.index()]
     }
 
@@ -1203,6 +1214,13 @@ impl Document {
             DomChange::Children { .. } | DomChange::Attribute { .. }
         ) {
             self.tree_version += 1;
+        }
+        match &change {
+            DomChange::Children { parent } => self.lookup.changed(*parent),
+            DomChange::Attribute { element, name, .. } if matches!(&**name, "id" | "class") => {
+                self.lookup.changed(*element);
+            }
+            _ => {}
         }
         if self.changes.is_none() {
             return;
@@ -1527,7 +1545,18 @@ impl Document {
         n.parent = None;
         n.prev_sibling = None;
         n.next_sibling = None;
+        if self.loosened.len() <= MAX_LOOSENED {
+            self.loosened.push(node);
+        }
         self.record(DomChange::Children { parent });
+    }
+
+    /// The nodes that were taken out of a parent since the last call (they
+    /// may be back in): only what is below them can have left the document.
+    /// `None`: too many to say.
+    pub fn take_loosened(&mut self) -> Option<Vec<NodeId>> {
+        let all = std::mem::take(&mut self.loosened);
+        (all.len() <= MAX_LOOSENED).then_some(all)
     }
 
     /// Detach all children of `parent` (e.g. `textContent`/`innerHTML` setters).
@@ -2030,14 +2059,19 @@ impl Document {
             .find(|&id| self.node(id).is_element())
     }
 
-    /// The first `<head>` element.
+    /// The `<head>` of the root element.
     pub fn head(&self) -> Option<NodeId> {
-        self.elements_by_tag("head").next()
+        self.root_part("head")
     }
 
-    /// The first `<body>` element.
+    /// The `<body>` of the root element.
     pub fn body(&self) -> Option<NodeId> {
-        self.elements_by_tag("body").next()
+        self.root_part("body")
+    }
+
+    fn root_part(&self, name: &str) -> Option<NodeId> {
+        let mut parts = self.children(self.document_element()?);
+        parts.find(|&id| self.element(id).is_some_and(|e| e.is(name)))
     }
 
     /// Concatenated text of all descendant text nodes (DOM `textContent`).

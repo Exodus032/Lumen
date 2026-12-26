@@ -5041,6 +5041,7 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::NavigationEntry { .. }
         | EngineEvent::NavigationState { .. }
         | EngineEvent::Guarded(_)
+        | EngineEvent::Entered
         | EngineEvent::CopiedSession(_)
         | EngineEvent::NextWindow { .. }
         | EngineEvent::PlaceWindow(_)

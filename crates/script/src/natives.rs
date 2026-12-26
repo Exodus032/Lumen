@@ -7,6 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{LazyLock, Mutex};
 
 use lumen_common::csp::{Inline, is_handler_attribute};
 use lumen_common::dom::xml::{DOCUMENT, XML_DOCUMENT, XmlNode, split_name};
@@ -16,6 +17,7 @@ use lumen_common::dom::{
 };
 use lumen_common::geom::Point;
 use lumen_common::integrity::Integrity;
+use lumen_common::lookup::ElementKey;
 use lumen_common::msg::{
     ConsoleLevel, DialogKind, DialogRequest, Disposition, EngineEvent, PopupShape, WindowPlace,
 };
@@ -34,6 +36,7 @@ use rquickjs::{
     Value,
 };
 
+use crate::code::OwnFile;
 use crate::hub::Parcel;
 use crate::net::{self, ScriptRequest, ScriptResponse};
 use crate::shared::{
@@ -130,14 +133,13 @@ pub(crate) fn primordials<'js>(
     cache: Option<(&crate::code::CodeCache, u32)>,
 ) -> Result<Object<'js>> {
     let source = include_str!("primordials.js");
-    Object::from_value(crate::code::run_own(
-        ctx,
-        cache,
-        "primordials",
-        source,
-        true,
-        None,
-    )?)
+    let file = OwnFile {
+        name: "primordials",
+        id: crate::code::id_of(source),
+        text: &|| source.into(),
+        strict: true,
+    };
+    Object::from_value(file.run(ctx, cache, None)?)
 }
 
 /// Evaluate the lazy chunk `name` (see [`eval_private`]).
@@ -148,27 +150,43 @@ pub(crate) fn eval_chunk<'js>(
     internals: Object<'js>,
     natives: Object<'js>,
 ) -> Result<Object<'js>> {
-    let source =
-        chunk_source(name).ok_or_else(|| type_err(ctx, &format!("unknown chunk {name}")))?;
-    eval_private(ctx, cache, name, &minify(source), internals, natives)
+    // (Finding a chunk in its file and preparing it takes a while, too.)
+    static IDS: LazyLock<Mutex<HashMap<String, (usize, u64)>>> = LazyLock::new(Mutex::default);
+    let text = || chunk_source(name).map(minify);
+    let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
+    let id = match ids.get(name) {
+        Some(id) => *id,
+        None => {
+            let text = text().ok_or_else(|| type_err(ctx, &format!("unknown chunk {name}")))?;
+            let id = crate::code::id_of(&text);
+            ids.insert(name.to_owned(), id);
+            id
+        }
+    };
+    drop(ids);
+    let file = OwnFile {
+        name,
+        id,
+        text: &|| text().unwrap_or_default().into(),
+        strict: false,
+    };
+    run_private(ctx, cache, &file, internals, natives)
 }
 
-/// Evaluate `source` with `{ I, N }` (the realm's internals and native
+/// Run `file` with `{ I, N }` (the realm's internals and native
 /// object) as its top-level `this`: page script, which may already have
 /// replaced any global or builtin, has no way to observe the hand-over.
-pub(crate) fn eval_private<'js>(
+pub(crate) fn run_private<'js>(
     ctx: &Ctx<'js>,
     cache: Option<(&crate::code::CodeCache, u32)>,
-    name: &str,
-    source: &str,
+    file: &OwnFile<'_>,
     internals: Object<'js>,
     natives: Object<'js>,
 ) -> Result<Object<'js>> {
     let this = private_object(ctx)?;
     this.set("I", internals)?;
     this.set("N", natives)?;
-    let value = crate::code::run_own(ctx, cache, name, source, false, Some(this.as_value()))?;
-    Object::from_value(value)
+    Object::from_value(file.run(ctx, cache, Some(this.as_value()))?)
 }
 
 /// The source of a part of a page chunk that worker realms evaluate on its
@@ -2093,11 +2111,34 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             })
             .collect::<Vec<u32>>()
     }));
-    def!("unkeptAmong", |sh, list: Vec<u32>| sh.with_doc(|d| {
-        list.into_iter()
-            .filter(|&i| (i as usize) < d.len() && !is_kept(d, NodeId::from_index(i as usize)))
-            .collect::<Vec<u32>>()
-    }));
+    // The nodes with a wrapper that are not in the document (any more): of
+    // those taken out since the last call and of `also`, or (`all`) of every
+    // one.
+    def!("unkept", |sh, also: Vec<u32>, all: bool| {
+        let loosened = sh.with_doc_mut(Document::take_loosened);
+        let wrapped = sh.wrapped.borrow();
+        sh.with_doc(|d| {
+            let mut found: Vec<NodeId> = Vec::new();
+            match loosened.filter(|_| !all) {
+                Some(mut trees) => {
+                    trees.extend(also.into_iter().map(|i| NodeId::from_index(i as usize)));
+                    trees.retain(|&n| n.index() < d.len() && !is_kept(d, n));
+                    while let Some(tree) = trees.pop() {
+                        for n in std::iter::once(tree).chain(d.shadow_including_descendants(tree)) {
+                            if wrapped.contains(&n) {
+                                found.push(n);
+                            }
+                            trees.extend(d.existing_template_content(n));
+                        }
+                    }
+                }
+                None => found.extend(wrapped.iter().filter(|&&n| !is_kept(d, n))),
+            }
+            found.sort_unstable();
+            found.dedup();
+            ids(found)
+        })
+    });
 
     // --- tree -------------------------------------------------------------------
     doc_fn!("kind", |ctx, d, id| kind(d, id));
@@ -2511,23 +2552,55 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     doc_fn!("byIdIn", |ctx, d, scope, value: String| {
         opt((!value.is_empty())
             .then(|| {
-                d.descendants(scope)
-                    .find(|&n| d.element(n).is_some_and(|e| e.id() == Some(value.as_str())))
+                let mut found = None;
+                d.find_elements(scope, &[ElementKey::Id(&value)], |id, e| {
+                    if e.id() == Some(value.as_str()) {
+                        found = Some(id);
+                    }
+                    found.is_none()
+                });
+                found
             })
             .flatten())
     });
     doc_fn!("byTag", |ctx, d, scope, name: String| {
         let lower = name.to_ascii_lowercase();
-        ids(d.descendants(scope).filter(|&n| {
-            d.element(n).is_some_and(|e| {
-                name == "*"
-                    || if e.namespace == Namespace::Html {
-                        e.name == lower
-                    } else if name.contains(':') {
-                        d.qualified_name(n) == name
+        let key = [ElementKey::Tag(&lower)];
+        // (Of `svg:rect` it is the other half that is the tag.)
+        let keys: &[_] = if name == "*" || name.contains(':') {
+            &[]
+        } else {
+            &key
+        };
+        let mut found = Vec::new();
+        d.find_elements(scope, keys, |n, e| {
+            let is = name == "*"
+                || if e.namespace == Namespace::Html {
+                    e.name == lower
+                } else if name.contains(':') {
+                    d.qualified_name(n) == name
+                } else {
+                    e.name == name && d.prefix(n).is_none()
+                };
+            if is {
+                found.push(n);
+            }
+            true
+        });
+        ids(found)
+    });
+    // `document.head`, or `document.body`: the child of the root element.
+    doc_fn!("docPart", |ctx, d, scope, head: bool| {
+        let root = d.children(scope).find(|&n| d.node(n).is_element());
+        opt(root.and_then(|root| {
+            d.children(root).find(|&n| {
+                d.element(n).is_some_and(|e| {
+                    if head {
+                        e.is("head")
                     } else {
-                        e.name == name && d.prefix(n).is_none()
+                        e.is("body") || e.is("frameset")
                     }
+                })
             })
         }))
     });
@@ -2549,10 +2622,14 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         if wanted.is_empty() {
             Vec::new()
         } else {
-            ids(d.descendants(scope).filter(|&n| {
-                d.element(n)
-                    .is_some_and(|e| wanted.iter().all(|w| e.has_class(w)))
-            }))
+            let mut found = Vec::new();
+            d.find_elements(scope, &[ElementKey::Class(wanted[0])], |n, e| {
+                if wanted.iter().all(|w| e.has_class(w)) {
+                    found.push(n);
+                }
+                true
+            });
+            ids(found)
         }
     });
     def!("select", |sh,
@@ -2765,6 +2842,33 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             .into_iter()
             .flat_map(|r| [r.x as f64, r.y as f64, r.width as f64, r.height as f64])
             .collect())
+    });
+    // For each node the edges of its boxes, then of what the scroll containers
+    // around it leave visible (eight numbers; not a number: there is none).
+    def!("areas", |sh,
+                   ctx: Ctx<'js>,
+                   raw: Vec<u32>|
+     -> Result<Vec<f64>> {
+        let ids = sh.with_doc(|d| {
+            let ids = raw.iter().map(|&raw| node(&ctx, d, raw));
+            ids.collect::<Result<Vec<_>>>()
+        })?;
+        let areas = sh.host.borrow_mut().target_areas(&ids);
+        let edges = |edges: Option<[f64; 4]>| edges.unwrap_or([f64::NAN; 4]);
+        let both = areas.iter().flat_map(|a| [edges(a.border), edges(a.clip)]);
+        Ok(both.flatten().collect())
+    });
+    // For each node ten numbers (`ScriptHost::target_sizes`).
+    def!("sizes", |sh,
+                   ctx: Ctx<'js>,
+                   raw: Vec<u32>|
+     -> Result<Vec<f64>> {
+        let ids = sh.with_doc(|d| {
+            let ids = raw.iter().map(|&raw| node(&ctx, d, raw));
+            ids.collect::<Result<Vec<_>>>()
+        })?;
+        let sizes = sh.host.borrow_mut().target_sizes(&ids);
+        Ok(sizes.into_iter().flatten().map(f64::from).collect())
     });
     // `rects` of UTF-16 units `from..to` of a text node.
     def!("textRects", |sh,

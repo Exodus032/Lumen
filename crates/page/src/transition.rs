@@ -264,7 +264,7 @@ impl Camera<'_> {
                 image: Arc::new(image),
             });
         }
-        let i = self.layout.own_fragment(node, Some(style))?;
+        let i = self.layout.own_fragment(node, Some(style), self.geometry)?;
         let rect = self.layout.fragments[i].rect;
         let exact = self.layout.element_rect(i);
         let size = exact.size();
@@ -538,7 +538,7 @@ impl DocState {
                 around.pop();
             }
             let name = text(style, "view-transition-name").filter(|n| n != "none");
-            let boxed = self.layout.own_fragment(id, Some(style)).is_some();
+            let boxed = (self.layout.own_fragment(id, Some(style), &self.geometry)).is_some();
             if let Some(name) = name.filter(|_| boxed && style.display != Display::Contents) {
                 let name = match name.as_str() {
                     // (No author name has this form: it would need escapes.)
