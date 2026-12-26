@@ -89,7 +89,11 @@ fn center_and_align_place_block_children() {
     assert_eq!(page.rect("c").x, 590.0);
     assert_eq!(page.rect("reset").x, 0.0, "text-align:left stops it");
     assert_eq!(page.rect("r").x, 1180.0);
-    assert_eq!(page.rect("plain").x, 0.0, "plain center only aligns inline content");
+    assert_eq!(
+        page.rect("plain").x,
+        0.0,
+        "plain center only aligns inline content"
+    );
     assert_eq!(page.rect("auto").x, 1180.0, "auto margins win");
 }
 
@@ -115,4 +119,55 @@ fn percentage_columns_widen_auto_table() {
     assert_eq!((page.rect("adv").x, page.rect("adv").width), (890.0, 250.0));
     // 100 % next to other content: as wide as the containing block.
     assert_eq!(page.rect("full").width, VIEWPORT.width);
+}
+
+#[test]
+fn ruby_sits_above_its_base() {
+    let page = load(
+        "<!doctype html><style>body{margin:0;line-height:20px} rt{line-height:10px}</style>\
+         <p id=p style='margin:0'>x<ruby id=r><span id=b>ab</span><rp>(</rp><rt id=t>annotation</rt>\
+         <rp>)</rp></ruby><span id=y>y</span></p>\
+         <p style='margin:0'><ruby style='ruby-position:under'><span id=b2>ab</span>\
+         <rt id=t2>c</rt></ruby></p>",
+    );
+    let (b, t, y) = (page.rect("b"), page.rect("t"), page.rect("y"));
+    assert!((t.max_y() - b.y).abs() < 1.5, "{t:?} above {b:?}");
+    // The column is as wide as the wider of the two, the base in its middle.
+    assert!(t.width > b.width && y.x >= t.max_x() - 0.1);
+    let middle = |r: Rect| r.x + r.width / 2.0;
+    assert!((middle(b) - middle(t)).abs() < 0.6);
+    assert_eq!(b.y, y.y, "one baseline");
+    assert!(page.rect("p").height > 20.0, "the line grows");
+    let (b, t) = (page.rect("b2"), page.rect("t2"));
+    assert!((t.y - b.max_y()).abs() < 1.5, "{t:?} below {b:?}");
+}
+
+#[test]
+fn br_clears_floats() {
+    let page = load(
+        "<!doctype html><style>body{margin:0;line-height:20px} i{float:left;width:9px;height:50px}\
+         b{float:right;width:9px;height:90px}</style>\
+         <i></i><b></b><span id=a>a</span><br clear=left><span id=c>c</span>\
+         <br clear=all><span id=d>d</span><br><span id=e>e</span>",
+    );
+    let y = |id| page.rect(id).y - page.rect("a").y;
+    assert_eq!([y("c"), y("d"), y("e")], [50.0, 90.0, 110.0]);
+}
+
+#[test]
+fn legends_and_frames() {
+    let page = load(
+        "<!doctype html><style>body{margin:0;line-height:20px}</style>\
+         <fieldset id=f style='margin:0;padding:5px;border:2px solid'>\
+         <legend id=l style='padding:0'>abc</legend><div id=d>x</div></fieldset>\
+         <iframe id=i width=100></iframe>",
+    );
+    let (f, l, d) = (page.rect("f"), page.rect("l"), page.rect("d"));
+    assert_eq!(l.y, f.y, "in the upper border");
+    assert!(l.width < f.width / 2.0, "as wide as its text");
+    assert_eq!(d.y, l.max_y() + 5.0);
+    assert!(
+        page.rect("i").height >= 150.0,
+        "a frame has no ratio of its own"
+    );
 }

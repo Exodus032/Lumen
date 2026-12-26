@@ -2438,6 +2438,37 @@ impl Ctx<'_> {
                 _ => self.fill_irect(clip, band, color),
             }
         }
+        // The upright sides ran over the corners: with another color there,
+        // the level ones get their half back.
+        let mitred = |s: BorderStyle, width: i32| match s {
+            BorderStyle::Dashed => true,
+            BorderStyle::Dotted => width < 3,
+            _ => false,
+        };
+        for (level, y, inward) in [(&sides[0], o.y0, 1), (&sides[2], o.y1, -1)] {
+            for (upright, x, along) in [(&sides[3], o.x0, 1), (&sides[1], o.x1, -1)] {
+                let (_, height, color, style) = *level;
+                let (_, width, other, other_style) = *upright;
+                if height == 0
+                    || width == 0
+                    || color == other
+                    || !mitred(style, height)
+                    || !mitred(other_style, width)
+                {
+                    continue;
+                }
+                let (x, y) = (x as f32, y as f32);
+                let inner = x + (along * width) as f32;
+                let mut pb = PathBuilder::new();
+                pb.move_to(x, y);
+                pb.line_to(inner, y);
+                pb.line_to(inner, y + (inward * height) as f32);
+                pb.close();
+                if let Some(path) = pb.finish() {
+                    self.fill_path(clip, &path, FillRule::Winding, color);
+                }
+            }
+        }
     }
 
     /// A border with `inset`, `outset`, `groove` or `ridge` sides: solid ones

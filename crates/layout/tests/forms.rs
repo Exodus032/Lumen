@@ -593,12 +593,14 @@ fn list_box_rows_highlight_checked_options() {
     let o1 = el(&doc, "o1");
     doc.set_element_state(o1, ElementState::CHECKED, true);
     let s = el(&doc, "s");
-    doc.control_mut(s).scroll = Point::new(0.0, 20.0);
+    // (A row has a pixel of padding below its line.)
+    doc.control_mut(s).scroll = Point::new(0.0, 21.0);
+    doc.set_focus(Some(s));
     let tree = layout(&doc, &styles(&doc, |_, _| {}));
     let f = frag(&tree, &doc, "s");
     assert_eq!(widget(f), Widget::Plain);
     // 4 rows by default for `multiple`.
-    assert_eq!(f.rect.height, 4.0 * 20.0 + 6.0);
+    assert_eq!(f.rect.height, 4.0 * 21.0 + 6.0);
     let rows: Vec<&Fragment> = f.children.iter().map(|&c| tree.get(c)).collect();
     // Scrolled by one row: options 1..=4 are visible.
     let ids: Vec<NodeId> = rows.iter().filter_map(|r| r.node).collect();

@@ -2332,6 +2332,14 @@ impl<'a> Builder<'a> {
             self.close_run(&mut flow, run);
         }
         let mut block = BoxNode::new(BoxKind::Block, None, below, convert::anonymous_block());
+        for &line in &flow.blocks {
+            if let BoxKind::Inline(ic) = &mut self.tree.node_mut(line).kind {
+                ic.tight = true;
+                for b in &mut ic.boxes {
+                    b.font = b.font.tight();
+                }
+            }
+        }
         block.taffy.margin.right = taffy::LengthPercentageAuto::length(trailing);
         block.children = flow.blocks;
         let block = self.tree.push(block);

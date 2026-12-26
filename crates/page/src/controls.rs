@@ -278,15 +278,16 @@ impl Engine {
         if misses.is_empty() {
             return false;
         }
-        let results: Vec<Option<bool>> = match page.script.as_ref() {
-            Some(script) => {
-                let mut ctx = script.borrow_mut();
-                misses
-                    .iter()
-                    .map(|(_, pattern, value)| ctx.pattern_matches(pattern, value))
-                    .collect()
-            }
-            None => vec![None; misses.len()],
+        // (Asked again once there is script.)
+        let Some(script) = page.script.as_ref() else {
+            return false;
+        };
+        let results: Vec<Option<bool>> = {
+            let mut ctx = script.borrow_mut();
+            misses
+                .iter()
+                .map(|(_, pattern, value)| ctx.pattern_matches(pattern, value))
+                .collect()
         };
         let mut st = page.state.borrow_mut();
         for ((id, pattern, value), result) in misses.into_iter().zip(results) {

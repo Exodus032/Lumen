@@ -52,6 +52,14 @@ impl FontInfo {
 
     /// The leading above the text: half of it in whole pixels, rounded down
     /// (Blink's `FontHeight::AddLeading`); the rest goes below.
+    /// Without leading.
+    pub fn tight(self) -> FontInfo {
+        FontInfo {
+            line_height: self.ascent + self.descent,
+            ..self
+        }
+    }
+
     fn half_leading(&self) -> f32 {
         ((self.line_height - (self.ascent + self.descent)) / 2.0).floor()
     }
@@ -278,6 +286,9 @@ pub(crate) struct InlineContent {
     /// and the container's `text-box-edge`.
     pub trim: (bool, bool),
     pub text_box_edge: Option<(TextEdgeOver, TextEdgeUnder)>,
+    /// A ruby base: the lines are as high as the fonts, whatever
+    /// `line-height` says.
+    pub tight: bool,
     pub result: Option<InlineResult>,
 }
 
@@ -314,6 +325,7 @@ impl InlineContent {
             quirks: false,
             trim: (false, false),
             text_box_edge: container.text_box_edge,
+            tight: false,
             result: None,
         }
     }
@@ -1370,7 +1382,7 @@ fn line_extent(
         match p.kind {
             PieceKind::Text { run, seg } if i < counted => {
                 let r = &texts[run as usize];
-                let f = r.font();
+                let f = if ic.tight { r.font().tight() } else { r.font() };
                 include(ic.edge_root(r.parent), r.shift, f.above(), f.below());
                 if let Some(fallbacks) = &r.fallbacks {
                     let seg = r.segs[seg as usize];

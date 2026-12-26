@@ -990,7 +990,7 @@ fn hidden_and_none_sides_are_not_drawn() {
     assert_eq!(buf.at(5, 0), WHITE);
     assert_eq!(buf.at(9, 5), WHITE);
     assert_eq!(buf.at(5, 9), 0);
-    assert_eq!(buf.at(0, 5), 0, "groove drawn solid");
+    assert_eq!(buf.at(0, 5), 0x54_54_54, "the outer half of the groove");
 }
 
 #[test]
@@ -998,7 +998,8 @@ fn dashed_and_dotted_borders_have_gaps() {
     for style in [BorderStyle::Dashed, BorderStyle::Dotted] {
         let buf = render(vec![border(2.0, style, [0.0; 4])], 40, 30);
         let top: Vec<u32> = (2..32).map(|x| buf.at(x, 2)).collect();
-        assert_eq!(top[0], RED, "{style:?} starts with ink");
+        // (Its corner is half the left side's, which is black.)
+        assert!(![RED, WHITE, 0].contains(&top[0]), "{style:?} mitres");
         assert!(top.contains(&WHITE), "{style:?} has gaps");
         assert!(
             top.iter().filter(|&&p| p == RED).count() >= 8,

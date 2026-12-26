@@ -566,4 +566,24 @@ mod tests {
         assert!(type_supported("image/avif"));
         assert!(!type_supported("image/jxl"));
     }
+
+    #[test]
+    fn areas_of_image_maps() {
+        let area = |shape: &str, coords: &str| {
+            let doc = lumen_common::fakes::DocBuilder::new("https://example.com/")
+                .open("area", &[("id", "a"), ("shape", shape), ("coords", coords)])
+                .close()
+                .finish();
+            let id = doc.element_by_id("a").unwrap();
+            move |x, y| area_contains(doc.element(id).unwrap(), x, y)
+        };
+        let rect = area("RECT", "20, 0 0 10px");
+        assert!(rect(5.0, 5.0) && !rect(5.0, 10.0) && !rect(20.0, 5.0));
+        let circle = area("circle", "10,10,5");
+        assert!(circle(13.0, 13.0) && !circle(14.0, 14.0));
+        let poly = area("poly", "0,0,20,0,0,20");
+        assert!(poly(5.0, 5.0) && !poly(15.0, 15.0));
+        assert!(area("default", "")(900.0, 900.0));
+        assert!(!area("rect", "1,2")(1.0, 2.0) && !area("poly", "1,1,2,2")(1.0, 1.0));
+    }
 }

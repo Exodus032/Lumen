@@ -1060,6 +1060,52 @@ impl Engine {
         Some(EventTarget::Node(node))
     }
 
+    /// Alt with the `accesskey` of an element: click it, or focus a field.
+    fn access_key(&mut self, key: KeyEvent) -> bool {
+        let Key::Character(typed) = key.key else {
+            return false;
+        };
+        let m = key.modifiers;
+        if !m.alt || m.ctrl || m.meta {
+            return false;
+        }
+        let Some(state) = self.state() else {
+            return false;
+        };
+        let found = {
+            let st = state.borrow();
+            let matches = |n: &NodeId| {
+                st.doc
+                    .element(*n)
+                    .and_then(|e| e.attr("accesskey"))
+                    .is_some_and(|k| {
+                        let mut keys = k.trim().chars();
+                        keys.next()
+                            .is_some_and(|c| c.to_lowercase().eq(typed.to_lowercase()))
+                            && keys.next().is_none()
+                    })
+            };
+            let target = st.doc.descendants(NodeId::ROOT).find(matches);
+            target.map(|n| {
+                let field = crate::forms::is_text_control(&st.doc, n)
+                    || st.doc.element(n).is_some_and(|e| e.is("select"));
+                let focus = st.doc.element(n).is_some_and(is_focusable)
+                    && focus_rendered(&st.doc, &st.styles, n);
+                (n, field, focus)
+            })
+        };
+        let Some((target, field, focus)) = found else {
+            return false;
+        };
+        if focus {
+            self.move_focus(Some(target), true);
+        }
+        if !field {
+            self.synthetic_click(target, Modifiers::default());
+        }
+        true
+    }
+
     fn key_down(&mut self, key: KeyEvent) {
         self.text_suppressed = false;
         if self.pointer.drag.is_some() && key.key == Key::Named(NamedKey::Escape) {
@@ -1130,6 +1176,9 @@ impl Engine {
                 _ => {}
             }
             if plain && engine.scroll_key(key) {
+                return true;
+            }
+            if engine.access_key(key) {
                 return true;
             }
             // Editable content swallows other keys, but not browser

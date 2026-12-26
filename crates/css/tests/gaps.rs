@@ -777,7 +777,7 @@ fn texts_of_values_with_variables() {
     );
     let text = |name| x.property_text(name).map(|t| t.to_string());
     assert_eq!(text("background-attachment").as_deref(), Some("fixed"));
-    let image = text("list-style-image").unwrap_or_default();
+    let image = format!("{:?}", x.list_style_image);
     assert!(image.contains("a.png"), "{image}");
     let (_, x) = styles("#x { --one: 1; width: 7px; width: var(--one)px }");
     assert_eq!(x.width, LengthPercentageAuto::Auto);

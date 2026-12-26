@@ -853,4 +853,22 @@ mod tests {
         assert!(block.decls.iter().any(|d| d.prop == Prop::Fill
             && matches!(&d.value, Value::Unparsed(u) if &*u.text == "var(--tint)")));
     }
+
+    #[test]
+    fn legacy_colors() {
+        for (text, color) in [
+            ("red", (255, 0, 0)),
+            ("#0f0", (0, 255, 0)),
+            ("#336699", (0x33, 0x66, 0x99)),
+            ("336699", (0x33, 0x66, 0x99)),
+            ("f00", (15, 0, 0)),
+            ("chucknorris", (0xC0, 0, 0)),
+            ("#6491a", (0x64, 0x91, 0xA0)),
+        ] {
+            let (r, g, b) = color;
+            assert_eq!(legacy_color(text), Some(Color::rgb(r, g, b)), "{text}");
+        }
+        assert_eq!(legacy_color(" "), None);
+        assert_eq!(legacy_color("transparent"), None);
+    }
 }

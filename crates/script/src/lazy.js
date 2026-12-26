@@ -3200,8 +3200,8 @@ function closeDialog(dlg, rv) {
     if (prev && prev.isConnected && prev !== dlg && !dlg.contains(prev)) moveFocus(prev);
     else moveFocus(null);
   }
-  queueToggle(dlg, 'open', 'closed');
   setTimeout(() => dispatch(dlg, new Event('close')), 0);
+  queueToggle(dlg, 'open', 'closed');
 }
 function requestDialogClose(dlg, rv) {
   if (!dlg.hasAttribute('open')) return;
@@ -5851,12 +5851,11 @@ class ValidityState {
 Object.defineProperty(ValidityState.prototype, Symbol.toStringTag, { value: 'ValidityState', configurable: true });
 getters(ValidityState.prototype, { valid() { return validity(this[KEY])[0] === 0; } });
 // What the page does not know yet is whether a `pattern` matches a value.
-const PATTERN = RegExp, testPattern = Function.prototype.call.bind(RegExp.prototype.test);
 function validity(id) {
   const misses = F.patternMisses(id);
   for (let i = 0; i < misses.length; i += 2) {
     let ok = null;
-    try { new PATTERN(misses[i], 'v'); ok = testPattern(new PATTERN(`^(?:${misses[i]})$`, 'v'), misses[i + 1]); } catch {}
+    try { new I.RE(misses[i], 'v'); ok = Reflect.apply(I.reExec, new I.RE(`^(?:${misses[i]})$`, 'v'), [misses[i + 1]]) !== null; } catch {}
     F.patternResult(id, misses[i], misses[i + 1], ok);
   }
   return F.validity(id);
@@ -6281,8 +6280,10 @@ getters(OPTIONS, {
   selectedIndex: [function () { return this[KEY].selectedIndex; }, function (v) { this[KEY].selectedIndex = v; }],
   length: [function () { return optionIds(this[KEY][ID]).length; }, function (v) { this[KEY].length = v; }],
 });
-OPTIONS[I.SET_INDEX] = function (i, o) {
-  const select = this[KEY], ids = optionIds(select[ID]);
+// `list[i] = value`, which only options take.
+I.setAt = (list, k, o) => {
+  if (!(list instanceof HTMLOptionsCollection)) return;
+  const i = +k, select = list[KEY], ids = optionIds(select[ID]);
   if (o === null || o === undefined) { select.remove(i); return; }
   if (!(o instanceof G.HTMLOptionElement)) throw new TypeError("Failed to set an indexed property on 'HTMLOptionsCollection': parameter 2 is not of type 'HTMLOptionElement'.");
   if (i < ids.length) { const old = wrap(ids[i]); old.parentNode.replaceChild(o, old); return; }
@@ -16040,7 +16041,9 @@ const rename = (e, tag) => { const to = document.createElement(tag); while (e.fi
 function keepSelection(r, change) {
   const at = [r.startContainer, r.startOffset, r.endContainer, r.endOffset];
   change();
-  if (at[0].isConnected && at[2].isConnected) sel().setBaseAndExtent(...at);
+  // (An element may have fewer children now.)
+  const within = (n, o) => Math.min(o, n.nodeType === 1 ? n.childNodes.length : n.length);
+  if (at[0].isConnected && at[2].isConnected) sel().setBaseAndExtent(at[0], within(at[0], at[1]), at[2], within(at[2], at[3]));
 }
 function toggleList(r, host, tag) {
   keepSelection(r, () => {
