@@ -115,12 +115,113 @@ const PSEUDOS: [PseudoElement; 18] = [
 ];
 
 /// A rule that survived media filtering.
+#[derive(Clone, Copy)]
 struct RuleRef<'a> {
     rule: &'a StyleRule,
     origin: u8,
     /// Author-origin cascade layer rank: 0 = unlayered, 1..n = layers in
     /// first-appearance order (see [`layer_ranks`]).
     rank: u32,
+}
+
+/// The rules that apply: the document's (UA, user, author), then each
+/// shadow-tree group's, at `offsets[g]`.
+#[derive(Clone, Copy)]
+struct Rules<'a> {
+    /// All of them, for a pass over the whole document; else empty: a look at
+    /// few elements does not pay for a list of thousands.
+    all: &'a [RuleRef<'a>],
+    sheets: &'a [&'a Sheet],
+    index: &'a RuleIndex,
+    groups: &'a [ScopeGroup],
+    table: &'a RuleTable,
+}
+
+impl<'a> Rules<'a> {
+    fn get(&self, rule: u32) -> RuleRef<'a> {
+        if let Some(r) = self.all.get(rule as usize) {
+            return *r;
+        }
+        self.find(rule)
+    }
+
+    fn find(&self, rule: u32) -> RuleRef<'a> {
+        let rank = self.table.ranks.get(rule as usize).copied();
+        let group = self.table.offsets.partition_point(|&start| start <= rule);
+        let (sheet, r, origin) = match group.checked_sub(1) {
+            None => {
+                let (s, r) = self.index.rules[rule as usize];
+                let sheet = self.sheets[s as usize];
+                (sheet, r, origin_level(sheet.origin))
+            }
+            Some(g) => {
+                let (group, start) = (&self.groups[g], self.table.offsets[g]);
+                let (s, r) = group.index.rules[(rule - start) as usize];
+                (group.sheet(s), r, AUTHOR)
+            }
+        };
+        RuleRef {
+            rule: &sheet.rules[r as usize],
+            origin,
+            rank: rank.unwrap_or(0),
+        }
+    }
+
+    fn len(&self) -> u32 {
+        let of = |index: &RuleIndex| index.rules.len() as u32;
+        of(self.index) + self.groups.iter().map(|g| of(&g.index)).sum::<u32>()
+    }
+}
+
+/// What is known of all rules, as long as the sheets are the same.
+#[derive(Default)]
+struct RuleTable {
+    /// The sheets of the document and of the groups, by address.
+    sheets: Vec<usize>,
+    groups: Vec<Vec<usize>>,
+    /// Where the rules of each group start.
+    offsets: Vec<u32>,
+    /// Layer rank per rule ([`layer_ranks`]); empty without layers.
+    ranks: Vec<u32>,
+}
+
+impl RuleTable {
+    fn is_of(&self, sheets: &[usize], groups: &[ScopeGroup]) -> bool {
+        self.sheets == sheets && self.groups.iter().eq(groups.iter().map(|g| &g.key))
+    }
+
+    fn new(sheets: &[&Sheet], index: &RuleIndex, groups: &[ScopeGroup]) -> RuleTable {
+        let mut all: Vec<&Sheet> = sheets.to_vec();
+        for g in groups {
+            all.extend((0..g.keep.len() as u32).map(|i| g.sheet(i)));
+        }
+        let layers = layer_ranks(&all);
+        let rank_of = |sheet: &Sheet, r: u32| -> u32 {
+            let layer = sheet.rules[r as usize].layer.as_deref();
+            layer.and_then(|l| layers.get(l).copied()).unwrap_or(0)
+        };
+        let mut offsets = Vec::with_capacity(groups.len());
+        let mut count = index.rules.len() as u32;
+        for g in groups {
+            offsets.push(count);
+            count += g.index.rules.len() as u32;
+        }
+        let mut ranks = Vec::new();
+        if !layers.is_empty() {
+            ranks.reserve_exact(count as usize);
+            let own = index.rules.iter();
+            ranks.extend(own.map(|&(s, r)| rank_of(sheets[s as usize], r)));
+            for g in groups {
+                ranks.extend(g.index.rules.iter().map(|&(s, r)| rank_of(g.sheet(s), r)));
+            }
+        }
+        RuleTable {
+            sheets: sheet_key(sheets),
+            groups: groups.iter().map(|g| g.key.clone()).collect(),
+            offsets,
+            ranks,
+        }
+    }
 }
 
 /// Document-wide author-origin layer ranks (`0` = unlayered, `1..n` in
@@ -276,6 +377,10 @@ struct DocCache {
     /// Elements whose style reads their attributes or their place among
     /// their siblings (`attr()`, `sibling-index()`).
     tree_deps: HashSet<NodeId>,
+    table: RuleTable,
+    /// Styles found for elements that are not displayed ([`Mode::Probe`])
+    /// since the last change of anything.
+    probed: HashMap<NodeId, Arc<ComputedStyle>>,
 }
 
 impl DocCache {
@@ -298,6 +403,8 @@ impl DocCache {
             container_sizes: input.container_sizes.clone(),
             svg_filters: Vec::new(),
             tree_deps: HashSet::new(),
+            table: RuleTable::default(),
+            probed: HashMap::new(),
         }
     }
 
@@ -462,6 +569,12 @@ pub(crate) fn run(
         Some(c) if incremental && c.quirks == quirks && c.media == *input.media => (Some(c), None),
         c => (None, c.map(|c| c.motion)),
     };
+    let old = old.map(|mut old| {
+        if probe.is_none() {
+            old.probed = HashMap::new();
+        }
+        old
+    });
     let (marks, cache, base) = match (changes, old) {
         (Some(ch), Some(mut old)) => {
             let (groups, scopes) = scope_groups(input, quirks, &mut old.groups);
@@ -602,6 +715,8 @@ pub(crate) fn run(
         container_sizes,
         mut svg_filters,
         mut tree_deps,
+        table,
+        mut probed,
     } = cache;
     if force_all {
         store.clear();
@@ -619,42 +734,24 @@ pub(crate) fn run(
         motion.forget_effects();
     }
     let motion = RefCell::new(motion);
-    // All rules: the document's (UA, user, author), then each shadow-tree
-    // group's, at `offsets[g]`.
-    let mut rank_sheets: Vec<&Sheet> = sheets.to_vec();
-    for g in &groups {
-        rank_sheets.extend((0..g.keep.len() as u32).map(|i| g.sheet(i)));
-    }
-    let ranks = layer_ranks(&rank_sheets);
-    drop(rank_sheets);
-    let rank_of = |sheet: &Sheet, r: usize| -> u32 {
-        sheet.rules[r]
-            .layer
-            .as_deref()
-            .and_then(|l| ranks.get(l).copied())
-            .unwrap_or(0)
+    let table = if table.is_of(&sheet_ids, &groups) {
+        table
+    } else {
+        RuleTable::new(sheets, &index, &groups)
     };
-    let mut rules: Vec<RuleRef<'_>> = index
-        .rules
-        .iter()
-        .map(|&(s, r)| {
-            let sheet = sheets[s as usize];
-            RuleRef {
-                rule: &sheet.rules[r as usize],
-                origin: origin_level(sheet.origin),
-                rank: rank_of(sheet, r as usize),
-            }
-        })
-        .collect();
-    let mut offsets = Vec::with_capacity(groups.len());
-    for g in &groups {
-        offsets.push(rules.len() as u32);
-        rules.extend(g.index.rules.iter().map(|&(s, r)| RuleRef {
-            rule: &g.sheet(s).rules[r as usize],
-            origin: AUTHOR,
-            rank: rank_of(g.sheet(s), r as usize),
-        }));
-    }
+    let mut rules = Rules {
+        all: &[],
+        sheets,
+        index: &index,
+        groups: &groups,
+        table: &table,
+    };
+    let all: Vec<RuleRef<'_>> = if force_all {
+        (0..rules.len()).map(|r| rules.find(r)).collect()
+    } else {
+        Vec::new()
+    };
+    rules.all = &all;
     let mctx = MatchCtx::new(doc, quirks);
     let mut vctx = MatchCtx::new(doc, quirks);
     vctx.visited_mode = true;
@@ -735,17 +832,17 @@ pub(crate) fn run(
         .collect();
     let ctx = Ctx {
         doc,
-        rules: &rules,
+        rules,
         index: &index,
         groups: &groups,
-        offsets: &offsets,
+        offsets: &table.offsets,
         scopes: &scopes,
         has_pseudo_rules: index.has_pseudo_rules()
             || groups.iter().any(|g| g.index.has_pseudo_rules()),
         box_rules: {
             let own = |list: &[crate::index::Entry], off: u32| {
                 list.iter().any(|e| {
-                    let r = &rules[(off + e.rule) as usize];
+                    let r = rules.get(off + e.rule);
                     let sel = &r.rule.selectors[e.sel as usize];
                     r.origin == AUTHOR
                         && matches!(sel.shadow.as_deref(),
@@ -754,7 +851,7 @@ pub(crate) fn run(
                 })
             };
             own(&index.generated, 0)
-                || (groups.iter().zip(&offsets)).any(|(g, &off)| own(&g.index.generated, off))
+                || (groups.iter().zip(&table.offsets)).any(|(g, &off)| own(&g.index.generated, off))
         },
         mctx: &mctx,
         vctx: &vctx,
@@ -846,7 +943,15 @@ pub(crate) fn run(
         tree_deps.retain(|&n| styles.get(n).is_some());
     }
     let damage = t.damage;
-    if probe.is_none() {
+    if let Some((id, out)) = probe {
+        let style = out.take();
+        if let Some(style) = &style
+            && probed.len() < MAX_PROBED
+        {
+            probed.insert(id, style.clone());
+        }
+        out.set(style);
+    } else {
         let mut motion = motion.borrow_mut();
         if !motion.is_empty() {
             motion.drop_undeclared(styles);
@@ -865,7 +970,6 @@ pub(crate) fn run(
         });
     }
     drop(t);
-    drop(rules);
     *styles.engine_data() = Some(Box::new(DocCache {
         sheets: sheet_ids,
         author,
@@ -888,8 +992,26 @@ pub(crate) fn run(
         },
         svg_filters,
         tree_deps,
+        table,
+        probed,
     }));
     damage
+}
+
+/// So many styles of elements not displayed are kept.
+const MAX_PROBED: usize = 4096;
+
+/// The style found before for `id`, which is not displayed, if nothing has
+/// changed since.
+pub(crate) fn probed(
+    input: &StyleInput<'_>,
+    styles: &StyleMap,
+    id: NodeId,
+) -> Option<Arc<ComputedStyle>> {
+    let cache = styles.engine_data_ref()?.downcast_ref::<DocCache>()?;
+    (cache.media == *input.media)
+        .then(|| cache.probed.get(&id).cloned())
+        .flatten()
 }
 
 /// The SVG filters `s` refers to.
@@ -2763,7 +2885,7 @@ const LAYOUT_TEXTS: [&str; 6] = [
 
 struct Ctx<'a> {
     doc: &'a Document,
-    rules: &'a [RuleRef<'a>],
+    rules: Rules<'a>,
     /// The document's rule index (UA, user and author sheets).
     index: &'a RuleIndex,
     /// Shadow-tree sheet groups, their rules' offsets in `rules`, and each
@@ -2952,7 +3074,7 @@ impl<'a> Ctx<'a> {
         const OUTER: u32 = 2 << 30;
         let rules = self.rules;
         let sel_of =
-            |r: u32, s: u32| -> &'a Selector { &rules[r as usize].rule.selectors[s as usize] };
+            |r: u32, s: u32| -> &'a Selector { &rules.get(r).rule.selectors[s as usize] };
         if self.doc.is_generated(id) {
             return self.for_generated(mctx, styles, id, el, pseudos, f);
         }
@@ -2966,11 +3088,11 @@ impl<'a> Ctx<'a> {
             _ => AncestorFilter::of(self.doc, id, self.quirks),
         };
         doc_ix.for_candidates(el, self.quirks, &ancestors, |e| {
-            if tree.is_some() && rules[e.rule as usize].origin == AUTHOR {
+            if tree.is_some() && rules.get(e.rule).origin == AUTHOR {
                 return;
             }
             let sel = sel_of(e.rule, e.sel);
-            if mctx.matches(sel, id) && self.container_ok(styles, id, rules[e.rule as usize].rule) {
+            if mctx.matches(sel, id) && self.container_ok(styles, id, rules.get(e.rule).rule) {
                 f(e.rule, sel, sel.specificity | OWN);
             }
         });
@@ -2995,7 +3117,7 @@ impl<'a> Ctx<'a> {
             list.for_candidates(el, self.quirks, &ancestors, |e| {
                 let sel = sel_of(off + e.rule, e.sel);
                 if mctx.matches(sel, id)
-                    && self.container_ok(styles, id, rules[(off + e.rule) as usize].rule)
+                    && self.container_ok(styles, id, rules.get(off + e.rule).rule)
                 {
                     f(off + e.rule, sel, sel.specificity | OWN);
                 }
@@ -3010,7 +3132,7 @@ impl<'a> Ctx<'a> {
                 let sel = sel_of(off + e.rule, e.sel);
                 if kind(sel)
                     && mctx.matches(sel, id)
-                    && self.container_ok(styles, id, rules[(off + e.rule) as usize].rule)
+                    && self.container_ok(styles, id, rules.get(off + e.rule).rule)
                 {
                     f(off + e.rule, sel, sel.specificity | INNER);
                 }
@@ -3032,7 +3154,7 @@ impl<'a> Ctx<'a> {
                     && kind(sel)
                     && mctx.matches(sel, slot)
                     && mctx.unscoped(|| arg.iter().any(|a| mctx.matches(a, id)))
-                    && self.container_ok(styles, id, rules[(off + e.rule) as usize].rule)
+                    && self.container_ok(styles, id, rules.get(off + e.rule).rule)
                 {
                     f(off + e.rule, sel, sel.specificity | INNER);
                 }
@@ -3060,7 +3182,7 @@ impl<'a> Ctx<'a> {
                             .all(|w| names.split_ascii_whitespace().any(|n| n == &**w))
                         && mctx.matches(sel, host)
                         && (own.is_empty() || mctx.unscoped(|| mctx.match_compound(own, id)))
-                        && self.container_ok(styles, id, rules[(off + e.rule) as usize].rule)
+                        && self.container_ok(styles, id, rules.get(off + e.rule).rule)
                     {
                         f(off + e.rule, sel, sel.specificity | OUTER);
                     }
@@ -3127,7 +3249,7 @@ impl<'a> Ctx<'a> {
             }
         }
         self.generated_rules(self.mctx, id, tree, |r, sel, name, compound| {
-            let rule = &self.rules[r as usize];
+            let rule = self.rules.get(r);
             if rule.origin != AUTHOR {
                 return;
             }
@@ -3179,7 +3301,7 @@ impl<'a> Ctx<'a> {
         let mut each = |off: u32, list: &[crate::index::Entry], ua: bool| {
             for e in list {
                 let r = off + e.rule;
-                let rule = &rules[r as usize];
+                let rule = rules.get(r);
                 if ua && rule.origin == AUTHOR {
                     continue;
                 }
@@ -3223,7 +3345,7 @@ impl<'a> Ctx<'a> {
                 && sel.pseudo.is_some() == pseudos
                 && mctx.matches(sel, owner)
                 && mctx.unscoped(|| mctx.match_compound(compound, id))
-                && self.container_ok(styles, id, self.rules[r as usize].rule)
+                && self.container_ok(styles, id, self.rules.get(r).rule)
             {
                 f(r, sel, sel.specificity);
             }
@@ -3242,7 +3364,7 @@ impl<'a> Ctx<'a> {
     ) -> Vec<(u32, u32)> {
         let mut buf = Vec::new();
         self.for_matches(mctx, styles, id, el, tree, false, |r, _, s| {
-            if self.rules[r as usize].rule.starting {
+            if self.rules.get(r).rule.starting {
                 self.has_starting.set(true);
                 if !self.starting.get() {
                     return;
@@ -3269,7 +3391,7 @@ impl<'a> Ctx<'a> {
         let mut matched: Vec<Matched<'m>> = Vec::with_capacity(buf.len() + 2);
         let first_author = buf
             .iter()
-            .position(|&(r, _)| rules[r as usize].origin == AUTHOR)
+            .position(|&(r, _)| rules.get(r).origin == AUTHOR)
             .unwrap_or(buf.len());
         for (i, &(r, _s)) in buf.iter().enumerate() {
             if i == first_author
@@ -3281,7 +3403,7 @@ impl<'a> Ctx<'a> {
                     rank: 0,
                 });
             }
-            let rr = &rules[r as usize];
+            let rr = rules.get(r);
             matched.push(Matched {
                 block: &rr.rule.block,
                 origin: rr.origin,
@@ -3366,7 +3488,7 @@ impl<'a> Ctx<'a> {
             || buf
                 .iter()
                 .chain(visited_buf.iter().flatten())
-                .any(|&(r, _)| self.rules[r as usize].rule.uses_aux)
+                .any(|&(r, _)| self.rules.get(r).rule.uses_aux)
         {
             self.aux_dep.set(true);
         }
@@ -3521,7 +3643,7 @@ impl<'a> Ctx<'a> {
         let mut found: Vec<(PseudoElement, u32, u32)> = Vec::new();
         self.for_matches(self.mctx, styles, id, el, tree, true, |r, sel, s| {
             if let Some(p) = sel.pseudo {
-                let starting = rules[r as usize].rule.starting;
+                let starting = rules.get(r).rule.starting;
                 self.has_starting.set(self.has_starting.get() || starting);
                 if !starting || self.starting.get() {
                     found.push((p, r, s));
@@ -3533,7 +3655,7 @@ impl<'a> Ctx<'a> {
         }
         if found
             .iter()
-            .any(|&(_, r, _)| rules[r as usize].rule.uses_aux)
+            .any(|&(_, r, _)| rules.get(r).rule.uses_aux)
         {
             self.aux_dep.set(true);
         }
@@ -3562,7 +3684,7 @@ impl<'a> Ctx<'a> {
             }
             let eligible = match which {
                 PseudoElement::Before | PseudoElement::After => {
-                    buf.iter().any(|&(r, _)| rules[r as usize].rule.has_content)
+                    buf.iter().any(|&(r, _)| rules.get(r).rule.has_content)
                 }
                 PseudoElement::Marker => {
                     style.display == Display::ListItem || style.inline_list_item
@@ -3583,7 +3705,7 @@ impl<'a> Ctx<'a> {
                 PseudoElement::Selection
                 | PseudoElement::TargetText
                 | PseudoElement::Highlight(_) => {
-                    buf.iter().any(|&(r, _)| rules[r as usize].origin >= AUTHOR)
+                    buf.iter().any(|&(r, _)| rules.get(r).origin >= AUTHOR)
                 }
                 // Only top-layer elements have a backdrop.
                 PseudoElement::Backdrop => {
@@ -3606,7 +3728,7 @@ impl<'a> Ctx<'a> {
                 | PseudoElement::ColorSwatch => {
                     el.namespace == Namespace::Html
                         && el.is("input")
-                        && buf.iter().any(|&(r, _)| rules[r as usize].origin >= AUTHOR)
+                        && buf.iter().any(|&(r, _)| rules.get(r).origin >= AUTHOR)
                 }
                 PseudoElement::Bar
                 | PseudoElement::BarValue
@@ -4044,7 +4166,7 @@ impl subst::Host for ElementHost<'_, '_> {
 }
 
 /// One entry per rule (highest matching specificity), in cascade order.
-fn sort_matches(buf: &mut Vec<(u32, u32)>, rules: &[RuleRef<'_>]) {
+fn sort_matches(buf: &mut Vec<(u32, u32)>, rules: Rules<'_>) {
     buf.sort_unstable_by_key(|&(r, s)| (r, std::cmp::Reverse(s)));
     buf.dedup_by_key(|e| e.0);
     // Layers in declaration order (a later layer beats an earlier one),
@@ -4052,8 +4174,8 @@ fn sort_matches(buf: &mut Vec<(u32, u32)>, rules: &[RuleRef<'_>]) {
     // declarations; `!important` regroups by layer (see
     // [`important_order`]).
     buf.sort_unstable_by_key(|&(r, s)| {
-        let rank = rules[r as usize].rank;
-        (rules[r as usize].origin, rank == 0, rank, s, r)
+        let RuleRef { origin, rank, .. } = rules.get(r);
+        (origin, rank == 0, rank, s, r)
     });
 }
 

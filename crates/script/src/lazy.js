@@ -1875,7 +1875,15 @@ function closeCss(v) {
   if (!quote && !stack) return v;
   return v + quote + [...stack].reverse().join('');
 }
-const kebab = s => (s.startsWith('--') ? s : s === 'cssFloat' ? 'float' : s.replace(/^(webkit|moz|ms)(?=[A-Z])/, '-$1').replace(/[A-Z]/g, c => '-' + c.toLowerCase()));
+const kebabs = new Map();
+const kebab = s => {
+  let name = kebabs.get(s);
+  if (name === undefined) {
+    name = s.startsWith('--') ? s : s === 'cssFloat' ? 'float' : s.replace(/^(webkit|moz|ms)(?=[A-Z])/, '-$1').replace(/[A-Z]/g, c => '-' + c.toLowerCase());
+    if (kebabs.size < 1000) kebabs.set(s, name);
+  }
+  return name;
+};
 const camel = s => s.replace(/^-(webkit|moz|ms)-/, '$1-').replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 class CSSStyleDeclaration {
   constructor() { illegal(); }
@@ -2035,7 +2043,8 @@ const styleHandler = {
   },
   get(t, k, r) {
     if (typeof k !== 'string' || k in t) return Reflect.get(t, k, r);
-    const i = toIndex(k);
+    // (Names start with no digit.)
+    const i = k.charCodeAt(0) < 58 ? toIndex(k) : -1;
     if (i >= 0) return t.item(i);
     return declOps.get(t, kebab(k));
   },
