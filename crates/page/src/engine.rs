@@ -653,6 +653,7 @@ pub(crate) struct Engine {
     /// When a same-thread child frame next needs [`Engine::poll_frames`]
     /// (as of the end of the last turn).
     pub(crate) local_due: Option<Instant>,
+    pub(crate) a11y: crate::a11y::Listener,
     /// Creates the script realm for a same-origin child frame in this
     /// engine's QuickJS runtime (set on local child engines by the parent).
     pub(crate) context_factory: Option<crate::frames::ContextFactory>,
@@ -826,6 +827,7 @@ impl Engine {
             frame_inbox: None,
             frame_early: VecDeque::new(),
             local_due: None,
+            a11y: crate::a11y::Listener::default(),
             context_factory: None,
             dialogs: None,
             within: None,
@@ -1043,6 +1045,9 @@ impl Engine {
         }
         // Local child engines have no thread of their own.
         if let Some(t) = self.local_due {
+            at(t);
+        }
+        if let Some(t) = self.a11y.due {
             at(t);
         }
         next
@@ -1369,6 +1374,10 @@ impl Engine {
                 }
             }
             EngineCommand::ReportMemory => self.report_memory(),
+            EngineCommand::Accessibility(on) => self.listen_a11y(on),
+            EngineCommand::AccessibilityAction { target, action } => {
+                self.a11y_action(target, action);
+            }
             EngineCommand::Eval { source } => {
                 // `@frame N <js>`: evaluate in the N-th child frame (test
                 // automation; the frame's `EvalResult` is forwarded).
@@ -1904,6 +1913,7 @@ impl Engine {
                 }
                 self.maybe_finish_load();
                 self.report_guard();
+                self.a11y_step(now);
                 self.local_due = self.frames_due();
             }
         }

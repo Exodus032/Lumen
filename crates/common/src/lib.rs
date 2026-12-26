@@ -49,6 +49,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod a11y;
 pub mod address;
 pub mod autofill;
 pub mod canvas;

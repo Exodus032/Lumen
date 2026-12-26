@@ -3,7 +3,9 @@
 //! `downloads`.)
 
 use super::*;
+use crate::a11y::{Part, Parts};
 use crate::downloads::DownloadAction;
+use lumen_common::a11y::Role;
 
 /// The rows of the bubble, newest first.
 pub(super) fn shown_downloads(list: &Downloads, incognito: bool) -> Vec<&Download> {
@@ -373,6 +375,25 @@ impl App {
                 self.download_action(id, action);
             }
             _ => {}
+        }
+    }
+
+    /// The bubble for assistive technology.
+    pub(super) fn downloads_parts(&self, p: &mut Parts) {
+        let Some(l) = self.downloads_layout() else {
+            return;
+        };
+        let at = p.add(0, (Part::Downloads, 0), Role::Dialog, "Downloads", l.rect);
+        let list = self.downloads.borrow();
+        let shown = shown_downloads(&list, self.incognito);
+        for (i, (item, row)) in shown.iter().zip(&l.rows).enumerate() {
+            let name = format!("{}, {}", item.name, item.status_text());
+            let which = (Part::Downloads, (i + 1) * 8);
+            let at = p.add(at, which, Role::ListItem, name, row.rect);
+            for (k, (action, rect)) in row.buttons.iter().enumerate() {
+                let which = (Part::Downloads, (i + 1) * 8 + k + 1);
+                p.button(at, which, action.label(), *rect);
+            }
         }
     }
 }

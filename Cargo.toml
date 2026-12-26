@@ -214,6 +214,8 @@ windows = { version = "0.101.0", default-features = false, features = [
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_WindowsAndMessaging",
+    # Assistive technology (lumen-shell `sys::uia`): UI Automation.
+    "Win32_UI_Accessibility",
 ] }
 # Web Audio 2026-12-17: Ogg/WebM Vorbis for `decodeAudioData` in lumen-media
 # (Media Foundation has no Vorbis decoder). Pure Rust, no unsafe; no default

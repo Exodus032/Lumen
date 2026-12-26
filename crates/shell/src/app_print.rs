@@ -7,6 +7,7 @@
 //! `lumen-print: dialog <name>` where a file is to be chosen, answered by
 //! `save-page <path>`.
 
+use crate::a11y::Parts;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -529,5 +530,17 @@ impl App {
         open.preview.wheel(by, p, &layout);
         self.request_page_redraw();
         true
+    }
+
+    /// The preview for assistive technology.
+    pub(super) fn preview_parts(&mut self, p: &mut Parts) {
+        if !self.preview_shown() {
+            return;
+        }
+        let page = self.page_rect();
+        if let Some(open) = &mut self.print_ui.open {
+            let layout = open.preview.layout(page);
+            open.preview.parts(&layout, p);
+        }
     }
 }

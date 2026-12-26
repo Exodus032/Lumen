@@ -67,6 +67,8 @@ mod app_autofill;
 #[path = "app_downloads.rs"]
 mod app_downloads;
 use app_downloads::shown_downloads;
+#[path = "app_a11y.rs"]
+mod app_a11y;
 #[path = "app_frame.rs"]
 mod app_frame;
 #[path = "app_menus.rs"]
@@ -205,6 +207,8 @@ pub enum UserEvent {
     Automation(automation::Command),
     /// Progress or outcome of a download worker.
     Download(DownloadEvent),
+    /// Assistive technology did something with that window.
+    Accessibility(WindowId, sys::uia::Asked),
     /// A helper thread of that window's print preview.
     Preview(WindowId, app_print::PreviewEvent),
     /// The print dialog or a print worker of that window reports.
@@ -527,6 +531,8 @@ struct App {
     resize_drag: Option<ResizeDrag>,
     /// The file chooser (native dialog, or automation `choose-files`).
     file_chooser: FileChooser,
+    /// Assistive technology asked for the window's tree.
+    a11y: bool,
     print_ui: app_print::PrintUi,
     /// The print job and the print status bubble.
     printing: Printing,
@@ -697,6 +703,7 @@ impl App {
             viewport_sent_at: None,
             resize_drag: None,
             file_chooser: FileChooser::default(),
+            a11y: false,
             print_ui: app_print::PrintUi::default(),
             printing: Printing::default(),
             os_drop: OsDrop::default(),
@@ -1651,6 +1658,15 @@ impl App {
             Box::new(move |event| {
                 if let Ok(p) = proxy.lock() {
                     let _ = p.send_event(UserEvent::Frame(id, event));
+                }
+            }),
+        );
+        let proxy = self.proxy.clone();
+        sys::uia::install(
+            sys::window_handle(&window),
+            Box::new(move |asked| {
+                if let Ok(p) = proxy.lock() {
+                    let _ = p.send_event(UserEvent::Accessibility(id, asked));
                 }
             }),
         );
@@ -4019,6 +4035,7 @@ impl App {
         let requested = self.redraw.replace(Redraw::None);
         let started = Instant::now();
         self.tabs.flush_scroll();
+        self.a11y_update();
         let now = Instant::now();
         self.update_caret_state(now);
         self.show_active_tab();
@@ -4660,6 +4677,7 @@ impl App {
         let cursor_event = matches!(event, EngineEvent::CursorChanged(_));
         let text_input = matches!(event, EngineEvent::TextInput(_));
         let frame = matches!(event, EngineEvent::FrameReady(_));
+        let told = matches!(event, EngineEvent::Accessibility(_));
         let redraw = engine_redraw(&event);
         let pointer = match event {
             EngineEvent::PointerLock(wanted) if self.tabs.is_live(tab, epoch) => Some(wanted),
@@ -4687,6 +4705,9 @@ impl App {
         }
         if memory_view {
             self.update_memory_view();
+        }
+        if told {
+            self.a11y_update();
         }
         if handled {
             if text_input {
@@ -4772,7 +4793,7 @@ impl App {
             },
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused || self.options.headless;
-                if !focused {
+                if !self.window_focused {
                     // Releases now go to another window.
                     self.keys_down.clear();
                     // Window deactivation dismisses a select list or menu.
@@ -4981,6 +5002,7 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::PrintRequest
         | EngineEvent::PrintJob(_)
         | EngineEvent::Memory(_)
+        | EngineEvent::Accessibility(_)
         | EngineEvent::PdfViewer
         | EngineEvent::AllowCertificate { .. }
         | EngineEvent::BackToSafety

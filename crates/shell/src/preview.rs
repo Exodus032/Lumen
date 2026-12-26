@@ -6,6 +6,8 @@
 //! ([`Preview::settings`]); what else changes (pages, color, headers) is done
 //! here.
 
+use crate::a11y::{Part, Parts};
+use lumen_common::a11y::{Role, States};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -787,6 +789,65 @@ impl Preview {
             Control::Go => "Save".to_owned(),
             Control::Destination => "Save as PDF".to_owned(),
             _ => String::new(),
+        }
+    }
+
+    /// What a control is for, when it does not say so itself.
+    fn purpose(&self, control: Control) -> String {
+        let of_margin = ["Top", "Right", "Bottom", "Left"];
+        match control {
+            Control::PagesField => "Pages to print".to_owned(),
+            Control::Margin(i) => format!("{} margin", of_margin[i % 4]),
+            Control::ScaleField => "Scale in percent".to_owned(),
+            _ => {
+                let rows = self.rows();
+                let row = rows.iter().find(|(_, c)| c.contains(&control));
+                row.map(|r| r.0.to_owned()).unwrap_or_default()
+            }
+        }
+    }
+
+    /// The card for assistive technology.
+    pub fn parts(&self, layout: &Layout, p: &mut Parts) {
+        let card = p.dialog(Part::Print, "Print", layout.card);
+        let which = (Part::Print, 1);
+        let at = p.add(card, which, Role::Status, self.summary(), layout.title);
+        p.node(at).states.set(States::LIVE, true);
+        for (i, &(control, rect)) in layout.controls.iter().enumerate() {
+            let which = (Part::Print, 0x10 + i);
+            let shown = self.shown(control);
+            let at = match control {
+                Control::Go | Control::Cancel | Control::System => {
+                    p.button(card, which, shown, rect)
+                }
+                Control::Headers | Control::Backgrounds => {
+                    let at = p.add(card, which, Role::CheckBox, shown, rect);
+                    let on = match control {
+                        Control::Headers => self.choices.headers,
+                        _ => self.choices.backgrounds,
+                    };
+                    let states = &mut p.node(at).states;
+                    *states = States::CLICKABLE.with(States::TOGGLES);
+                    states.set(States::ON, on);
+                    at
+                }
+                Control::PagesField
+                | Control::Copies
+                | Control::Margin(_)
+                | Control::ScaleField => {
+                    p.value_field(card, which, &self.purpose(control), &shown, rect)
+                }
+                _ => {
+                    let at = p.add(card, which, Role::ComboBox, self.purpose(control), rect);
+                    let node = p.node(at);
+                    node.value = Some(shown);
+                    node.states.set(States::CLICKABLE, true);
+                    at
+                }
+            };
+            if self.focus == Some(control) {
+                p.focus(at);
+            }
         }
     }
 

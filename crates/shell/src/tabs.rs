@@ -146,6 +146,9 @@ pub struct Tab {
     epoch: u64,
     session: SessionHistory,
     title: String,
+    /// Its engine tells of its document, and what it told last.
+    listened: bool,
+    a11y: Option<Arc<lumen_common::a11y::Tree>>,
     /// Its document's icon (`Some(None)`: it has none); `None`: not known
     /// yet.
     icon: Option<Option<ImageRef>>,
@@ -326,6 +329,8 @@ impl Tab {
             deferred_post: None,
             internal: false,
             memory: None,
+            listened: false,
+            a11y: None,
             family: id.0,
             empty: false,
             used: false,
@@ -519,6 +524,12 @@ impl Tab {
 
     pub fn scroll(&self) -> Point {
         self.scroll
+    }
+
+    /// The document as assistive technology sees it
+    /// ([`TabManager::listen_a11y`]).
+    pub fn a11y(&self) -> Option<Arc<lumen_common::a11y::Tree>> {
+        self.a11y.clone().filter(|t| !t.nodes.is_empty())
     }
 
     pub fn hovered_link(&self) -> Option<&Url> {
@@ -1048,6 +1059,26 @@ impl TabManager {
         let pins = self.pins();
         self.tabs.insert(pins, tab);
         self.active = self.tabs.iter().position(|t| t.id == active).unwrap_or(0);
+    }
+
+    /// Assistive technology reads the active tab, and only that one.
+    pub fn listen_a11y(&mut self) {
+        let active = self.active;
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            let on = i == active;
+            if t.listened != on && t.engine.is_some() {
+                t.listened = on;
+                t.a11y = None;
+                t.send(EngineCommand::Accessibility(on));
+            }
+        }
+    }
+
+    /// Assistive technology did `action` with node `target` of the page.
+    pub fn a11y_action(&mut self, target: u64, action: lumen_common::a11y::Action) {
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.send(EngineCommand::AccessibilityAction { target, action });
+        }
     }
 
     /// Have tab `idx` play unheard, or not.
@@ -2054,6 +2085,8 @@ impl TabManager {
         t.question = None;
         t.sent_focus = None;
         t.sent_scroll = None;
+        t.listened = false;
+        t.a11y = None;
         t.text_input = None;
         t.popup = None;
         t.bubble = None;
@@ -2894,6 +2927,13 @@ impl TabManager {
             // (The window answers.)
             EngineEvent::PointerLock(_) => false,
             // Phase 4 (PLAN.md §10.4): kept for `about:settings` "About".
+            EngineEvent::Accessibility(tree) => {
+                let t = &mut self.tabs[idx];
+                if t.listened {
+                    t.a11y = Some(tree);
+                }
+                idx == self.active
+            }
             EngineEvent::Memory(memory) => {
                 self.tabs[idx].memory = Some(memory);
                 false

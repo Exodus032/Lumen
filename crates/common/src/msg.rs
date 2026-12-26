@@ -811,6 +811,14 @@ pub enum EngineCommand {
     /// Report this engine's memory use (phase 4, `about:settings` "About");
     /// answered with one [`EngineEvent::Memory`].
     ReportMemory,
+    /// Tell of the document and its changes
+    /// ([`EngineEvent::Accessibility`]), or no longer.
+    Accessibility(bool),
+    /// Do something with a node of that tree.
+    AccessibilityAction {
+        target: u64,
+        action: crate::a11y::Action,
+    },
     /// Run `source` in the active document's main realm (test automation;
     /// the shell only sends it with `LUMEN_AUTOMATION=1`). Answered with one
     /// [`EngineEvent::EvalResult`].
@@ -1283,6 +1291,8 @@ pub enum EngineEvent {
     /// A right click whose `contextmenu` event nobody canceled: the shell
     /// opens its context menu for what was under the pointer.
     ContextMenu(Box<ContextMenuRequest>),
+    /// The document as assistive technology sees it, frames included.
+    Accessibility(Arc<crate::a11y::Tree>),
     /// `window.print()`: answer with [`EngineCommand::Print`] to print or
     /// [`EngineCommand::PrintDone`] to refuse (script waits for either).
     PrintRequest,

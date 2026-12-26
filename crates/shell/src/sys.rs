@@ -14,6 +14,27 @@ use winit::window::Window;
 #[cfg(windows)]
 pub mod spelling;
 
+#[cfg(windows)]
+pub mod uia;
+
+/// Assistive technology is served on Windows only.
+#[cfg(not(windows))]
+pub mod uia {
+    use std::sync::Arc;
+
+    use crate::a11y::Shown;
+
+    pub type Asked = Option<(u64, lumen_common::a11y::Action)>;
+
+    pub fn install(_: isize, _: Box<dyn Fn(Asked) + Send + Sync>) {}
+
+    pub fn show(_: isize, _: Shown) {}
+
+    pub fn shown(_: isize) -> Arc<Shown> {
+        Arc::default()
+    }
+}
+
 /// Private bytes of this process (what `MEMORY.md` reports), or `None` when
 /// the OS call fails or on other platforms.
 #[cfg(windows)]
@@ -921,9 +942,10 @@ mod win {
         GetWindowLongW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
         HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, NCCALCSIZE_PARAMS,
         PostMessageW, SM_CXSIZEFRAME, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WM_CLOSE, WM_NCCALCSIZE,
-        WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-        WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_QUERYENDSESSION, WNDPROC, WS_THICKFRAME,
+        SWP_NOMOVE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WM_CLOSE, WM_GETOBJECT,
+        WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+        WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_QUERYENDSESSION, WNDPROC,
+        WS_THICKFRAME,
     };
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::{ResizeDirection, Window};
@@ -1345,7 +1367,11 @@ mod win {
                     );
                 }
                 STATE.with_borrow_mut(|s| s.retain(|s| s.hwnd != hwnd));
+                super::uia::remove(hwnd as isize);
                 forward()
+            }
+            WM_GETOBJECT => {
+                super::uia::answer(hwnd as isize, wparam, lparam).unwrap_or_else(forward)
             }
             _ => forward(),
         }

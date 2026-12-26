@@ -964,6 +964,16 @@ impl ApplicationHandler<UserEvent> for Browser {
                 self.windows[idx].frame_event(event);
                 idx
             }
+            UserEvent::Accessibility(id, asked) => {
+                let Some(idx) = self.window_index(id) else {
+                    return;
+                };
+                match asked {
+                    None => self.windows[idx].a11y_asked(),
+                    Some((target, action)) => self.windows[idx].a11y_action(target, action),
+                }
+                idx
+            }
             UserEvent::Preview(id, event) => {
                 let Some(idx) = self.window_index(id) else {
                     return;
