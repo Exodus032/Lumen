@@ -297,7 +297,9 @@ impl Engine {
         ) {
             return nobody;
         }
-        if crate::downloads::download_name(r, &r.url).is_some() {
+        let disposition = r.header("content-disposition");
+        if crate::downloads::download_name(disposition, r.mime_type().as_deref(), &r.url).is_some()
+        {
             return None;
         }
         let own = self

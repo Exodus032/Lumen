@@ -627,6 +627,8 @@ pub enum RowKind {
     Credential {
         password: String,
     },
+    /// A made-up password (the label) for a new account.
+    NewPassword,
     /// "Manage passwords" footer: opens the settings' Passwords section.
     ManagePasswords,
     /// A saved address: fills the form's address fields.
@@ -657,6 +659,7 @@ impl Row {
                 password: password.clone(),
             },
             RowKind::Address(address) => Fill::Address(address.clone()),
+            RowKind::NewPassword => return Some((self.label.clone(), Fill::NewPassword)),
             RowKind::ManagePasswords | RowKind::ManageAddresses => return None,
         };
         Some((self.value.clone(), fill))
@@ -667,11 +670,39 @@ impl Row {
     pub fn marker(&self) -> String {
         match &self.kind {
             RowKind::Credential { .. } => "[password]".to_owned(),
+            RowKind::NewPassword => "[suggested password]".to_owned(),
             RowKind::ManagePasswords => "[Manage passwords]".to_owned(),
             RowKind::Address(_) => "[address]".to_owned(),
             RowKind::ManageAddresses => "[Manage addresses]".to_owned(),
             _ if self.label.is_empty() => self.value.clone(),
             _ => format!("{} ({})", self.value, self.label),
+        }
+    }
+}
+
+/// A password for a new account, like Chrome's: 15 characters with some of
+/// each kind, none that look alike.
+pub fn suggest_password() -> String {
+    const KINDS: [&[u8]; 4] = [
+        b"abcdefghijkmnpqrstuvwxyz",
+        b"ABCDEFGHJKLMNPQRSTUVWXYZ",
+        b"23456789",
+        b"-_.:!",
+    ];
+    loop {
+        let all: Vec<u8> = KINDS.concat();
+        // (What is left of a byte above the last full round is not fair.)
+        let fair = 256 / all.len() * all.len();
+        let random = lumen_net::random_bytes::<64>();
+        let password: Vec<u8> = random
+            .iter()
+            .filter(|&&b| usize::from(b) < fair)
+            .map(|&b| all[usize::from(b) % all.len()])
+            .take(15)
+            .collect();
+        let some_of = |kind: &&[u8]| password.iter().any(|c| kind.contains(c));
+        if password.len() == 15 && KINDS.iter().all(some_of) {
+            return String::from_utf8(password).expect("ASCII");
         }
     }
 }
@@ -1324,6 +1355,7 @@ impl std::fmt::Debug for RowKind {
             RowKind::Entry => "Entry",
             RowKind::Datalist => "Datalist",
             RowKind::Credential { .. } => "Credential",
+            RowKind::NewPassword => "NewPassword",
             RowKind::ManagePasswords => "ManagePasswords",
             RowKind::Address(_) => "Address",
             RowKind::ManageAddresses => "ManageAddresses",
@@ -1851,6 +1883,18 @@ mod tests {
         );
         assert!(s.remove_row(1));
         assert_eq!(s.highlighted(), Some(0));
+    }
+
+    #[test]
+    fn suggested_passwords_are_strong_and_differ() {
+        let (a, b) = (suggest_password(), suggest_password());
+        assert_ne!(a, b);
+        for p in [a, b] {
+            assert_eq!(p.len(), 15);
+            assert!(
+                p.bytes().any(|c| c.is_ascii_digit()) && p.bytes().any(|c| b"-_.:!".contains(&c))
+            );
+        }
     }
 
     #[test]

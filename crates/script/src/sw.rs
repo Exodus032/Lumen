@@ -913,6 +913,18 @@ impl ServiceWorkers {
         true
     }
 
+    /// Unregister the workers of the origins `of` says.
+    pub(crate) fn unregister_all(&self, of: impl Fn(&str) -> bool) {
+        let regs: Vec<_> = {
+            let state = self.inner.lock().unwrap();
+            let regs = state.regs.iter().filter(|r| of(&r.origin));
+            regs.map(|r| (r.origin.clone(), r.id)).collect()
+        };
+        for (origin, id) in regs {
+            self.unregister(&origin, id);
+        }
+    }
+
     /// The worker of `reg` reached `phase`: its clients hear of it.
     fn set_phase(&self, reg: &Registration, phase: Phase) {
         {

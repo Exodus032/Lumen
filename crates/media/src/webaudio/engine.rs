@@ -648,6 +648,7 @@ struct Slot {
     /// `destination.channelCount`.
     channels: usize,
     sink: AudioSink,
+    muted: bool,
 }
 
 impl Slot {
@@ -748,6 +749,8 @@ struct Mixer {
     device_rate: f64,
     contexts: HashMap<u32, Slot>,
     mix_buffer: Vec<f32>,
+    /// Where muted contexts go.
+    unheard: Vec<f32>,
 }
 
 impl Mixer {
@@ -756,6 +759,7 @@ impl Mixer {
             device_rate,
             contexts: HashMap::new(),
             mix_buffer: Vec::new(),
+            unheard: Vec::new(),
         }
     }
 
@@ -810,6 +814,7 @@ impl Mixer {
                     resampler: Resampler::new(),
                     channels: 2,
                     sink: AudioSink::Default,
+                    muted: false,
                 };
                 self.contexts.insert(id, slot);
             }
@@ -827,6 +832,7 @@ impl Mixer {
                         slot.channels = (*count as usize).clamp(1, MAX_CHANNELS);
                     }
                     Op::Command(AudioCommand::SetSink { sink }) => slot.sink.clone_from(sink),
+                    Op::Command(AudioCommand::SetMuted { muted }) => slot.muted = *muted,
                     _ => {}
                 }
                 let reap = matches!(op, Op::Reap);
@@ -863,13 +869,20 @@ impl Mixer {
         self.mix_buffer.clear();
         self.mix_buffer.resize(quanta * QUANTUM * channels, 0.0);
         let (rate, mix) = (self.device_rate, &mut self.mix_buffer);
+        let unheard = &mut self.unheard;
         self.contexts.retain(|_, slot| {
             if !slot.shared.running() || slot.sink != *sink {
                 return true;
             }
             slot.guarded(|slot| {
                 slot.graph.set_deadline(deadline);
-                slot.resampler.pull(&mut slot.graph, rate, channels, mix);
+                let to = if slot.muted {
+                    unheard.resize(mix.len(), 0.0);
+                    &mut *unheard
+                } else {
+                    &mut *mix
+                };
+                slot.resampler.pull(&mut slot.graph, rate, channels, to);
                 slot.shared
                     .frames
                     .store(slot.graph.frame(), Ordering::Release);
@@ -1352,6 +1365,23 @@ mod tests {
         let free = lock(&handle.registry).free.clone();
         assert!(free.contains(&node) && free.contains(&late), "{free:?}");
         assert!(!handle.reap(), "nothing left to ask for");
+    }
+
+    #[test]
+    fn muted_contexts_go_on_unheard() {
+        let source = create(1, AudioNodeKind::ConstantSource);
+        let commands = vec![source, connect(1, 0), start(1)];
+        let (mut mixer, shared) = mixer(RATE, commands);
+        let mut mute = |muted| {
+            mixer.apply(EngineMsg::Op {
+                id: 1,
+                op: Op::Command(AudioCommand::SetMuted { muted }),
+            });
+            let mix = mixer.mix_into(&AudioSink::Default, 8, 2, soon());
+            mix.iter().any(|&s| s != 0.0)
+        };
+        assert!(mute(false) && !mute(true) && mute(false));
+        assert_eq!(shared.frames.load(Ordering::Acquire), 3 * 1024);
     }
 
     #[test]
