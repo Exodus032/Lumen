@@ -628,6 +628,22 @@ pub fn whole(scan: &Scan) -> Result<Option<Vec<u8>>, Error> {
     Ok(Some(module.finish()))
 }
 
+/// The module's own functions that `own` calls by name, in order.
+pub fn calls(scan: &Scan, own: u32) -> Vec<u32> {
+    let body = scan.bodies[own as usize].clone();
+    let code = wasmparser::FunctionBody::new(reader(scan, &body));
+    let ops = code.get_operators_reader().into_iter().flatten();
+    let mut found = Vec::new();
+    for op in ops {
+        if let Ok(Operator::Call { function_index: f }) = op
+            && let Some(own) = f.checked_sub(scan.imported_functions)
+        {
+            found.push(own);
+        }
+    }
+    found
+}
+
 /// What a part refers to outside of itself.
 struct Outside<'a> {
     scan: &'a Scan,

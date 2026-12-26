@@ -10,7 +10,7 @@ use wasmtime::{
     AsContextMut, Caller, Extern, ExternType, FrameInfo, Func, Module, Ref, Table, Trap,
 };
 
-use crate::engine::{How, compiled, engine, later, spread};
+use crate::engine::{How, ahead, compiled, engine, later, spread};
 use crate::park::{self, Woken};
 use crate::scan::{Invalid, Scan};
 use crate::split::{self, Division, Needs};
@@ -227,6 +227,38 @@ impl Compiled {
         made.as_ref().map_err(Clone::clone)
     }
 
+    /// Function `own` is about to run: compile what it calls meanwhile.
+    fn prepare(&self, own: u32) {
+        let Code::Split {
+            division, parts, ..
+        } = &self.0.code
+        else {
+            return;
+        };
+        let mut seen = HashSet::new();
+        let mut work: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+        let mut add = |own: u32| {
+            for f in split::calls(&self.0.scan, own) {
+                let at = division.part_of(f);
+                if parts[at].first.get().is_none() && seen.insert(at) {
+                    let this = self.clone();
+                    work.push(Box::new(move || {
+                        let _ = this.part(at);
+                    }));
+                }
+            }
+        };
+        // Its neighbours are there without asking from now on.
+        add(own);
+        let neighbours = division.parts[division.part_of(own)].clone();
+        neighbours.filter(|&o| o != own).for_each(add);
+        // (The last is done first.)
+        work.reverse();
+        if !work.is_empty() {
+            ahead(work);
+        }
+    }
+
     /// The clock found a thread in `frame`: if that is a frame of this
     /// module, the code there may be worth more.
     pub fn found(&self, frame: &FrameInfo) -> bool {
@@ -427,6 +459,7 @@ impl Split {
             return Err(failed("a module in one piece".to_owned()));
         };
         let at = division.part_of(own);
+        self.compiled.prepare(own);
         let part = self.compiled.part(at).map_err(failed)?;
         let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
         if loaded[at] != Loaded::Not {

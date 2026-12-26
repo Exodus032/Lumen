@@ -2,6 +2,7 @@
 //! that lets running code be asked to stop.
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -71,7 +72,9 @@ pub(crate) fn later(work: impl FnOnce() + Send + 'static) {
                 next
             };
             match next {
-                Some(work) => work(),
+                Some(work) => {
+                    let _ = catch_unwind(AssertUnwindSafe(work));
+                }
                 None => return,
             }
         }
@@ -144,6 +147,31 @@ pub fn spread<R: Send>(work: impl FnOnce() -> R + Send) -> R {
     let out = there.pool.install(work);
     keep(there);
     out
+}
+
+/// Do `work`, the last one first, on threads that are free. What was asked for
+/// long ago may never be done.
+pub(crate) fn ahead(work: Vec<Box<dyn FnOnce() + Send>>) {
+    static STACK: Mutex<Vec<Box<dyn FnOnce() + Send>>> = Mutex::new(Vec::new());
+    const MOST: usize = 256;
+    let Some(there) = compilers() else { return };
+    let count = work.len();
+    {
+        let mut stack = lock(&STACK);
+        stack.extend(work);
+        let old = stack.len().saturating_sub(MOST);
+        stack.drain(..old);
+    }
+    for _ in 0..count {
+        there.pool.spawn(|| {
+            let next = lock(&STACK).pop();
+            // (A failure is found again by who needs the outcome.)
+            if let Some(next) = next {
+                let _ = catch_unwind(AssertUnwindSafe(next));
+            }
+        });
+    }
+    keep(there);
 }
 
 #[derive(Clone, Copy)]
