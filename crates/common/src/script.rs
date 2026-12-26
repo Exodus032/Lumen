@@ -1232,6 +1232,21 @@ pub trait ScriptHost {
         false
     }
 
+    /// Edit the text of a text control as the user does (`command`: an
+    /// `inputType`; `text`: what is inserted), without events. `false`:
+    /// nothing changed.
+    fn edit_control(&mut self, element: NodeId, command: &str, text: &str) -> bool {
+        let _ = (element, command, text);
+        false
+    }
+
+    /// Whether the user may edit the text of `element`, undo its last edit
+    /// and redo an undone one.
+    fn control_edits(&mut self, element: NodeId) -> [bool; 3] {
+        let _ = element;
+        [false; 3]
+    }
+
     /// Set checkedness of a checkbox/radio (dirty; unchecks the rest of a
     /// radio group) or selectedness of an `<option>` (dirty; single-select
     /// `<select>` deselects the others).

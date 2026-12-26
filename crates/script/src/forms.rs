@@ -153,6 +153,24 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         let el = id(&ctx, &sh, raw)?;
         Ok(sh.host.borrow_mut().set_control_value(el, &value))
     });
+    // An edit as the user makes it (`document.execCommand`).
+    def!("edit", |sh,
+                  ctx: Ctx<'js>,
+                  raw: u32,
+                  command: String,
+                  text: String|
+     -> Result<bool> {
+        let el = id(&ctx, &sh, raw)?;
+        Ok(sh.host.borrow_mut().edit_control(el, &command, &text))
+    });
+    // [editable, can undo, can redo].
+    def!("edits", |sh,
+                   ctx: Ctx<'js>,
+                   raw: u32|
+     -> Result<Vec<bool>> {
+        let el = id(&ctx, &sh, raw)?;
+        Ok(sh.host.borrow_mut().control_edits(el).to_vec())
+    });
     // Form flags after bringing them up to date (`checked`, `selected`,
     // `disabled` state …).
     def!("flags", |sh, ctx: Ctx<'js>, raw: u32| -> Result<u32> {

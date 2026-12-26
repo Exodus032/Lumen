@@ -538,7 +538,9 @@ fn svg_hit_group<'a>(
                 image.id()
             }
             Node::Text(text) => {
+                // (Its cells, for either.)
                 hit.fill = rect_hit(text.abs_bounding_box());
+                hit.stroke = hit.fill;
                 text.id()
             }
         };
@@ -559,48 +561,46 @@ fn svg_path_hit(path: &resvg::usvg::Path, p: tiny_skia::Point) -> (bool, bool) {
     };
     let mut local = p;
     inverse.map_points(std::slice::from_mut(&mut local));
-    let polylines = flatten(path.data());
-    // Each subpath's edges; filling closes every subpath, stroking only
-    // the explicitly closed ones.
-    let edges = |line: &Vec<tiny_skia::Point>, closed: bool| {
-        let closing = (closed && line.len() > 1).then(|| [line[line.len() - 1], line[0]]);
-        line.windows(2)
-            .map(|w| (w[0], w[1]))
-            .chain(closing.map(|[a, b]| (a, b)))
-            .collect::<Vec<_>>()
-    };
-    let mut winding = 0i32;
-    for (line, _) in &polylines {
-        for (a, b) in edges(line, true) {
-            winding += crossing(a, b, local);
-        }
-    }
     let inside = match path.fill().map(|f| f.rule()) {
-        Some(resvg::usvg::FillRule::EvenOdd) => winding % 2 != 0,
-        _ => winding != 0,
+        Some(resvg::usvg::FillRule::EvenOdd) => winding(path.data(), local) % 2 != 0,
+        _ => winding(path.data(), local) != 0,
     };
     let on_stroke = path.stroke().is_some_and(|stroke| {
-        let half = stroke.width().get() / 2.0;
-        polylines.iter().any(|(line, closed)| {
-            edges(line, *closed)
-                .into_iter()
-                .any(|(a, b)| segment_distance(a, b, local) <= half)
-        })
+        let stroke = stroke.to_tiny_skia();
+        let dashes = stroke.dash.as_ref();
+        let dashed = dashes.and_then(|d| path.data().clone().dash(d, 1.0));
+        let line = dashed.as_ref().unwrap_or(path.data());
+        let outline = line.stroke(&stroke, 1.0);
+        outline.is_some_and(|o| winding(&o, local) != 0)
     });
     (inside, on_stroke)
 }
 
-/// `path`'s subpaths as polylines (curves subdivided), each with whether
-/// it was explicitly closed.
-fn flatten(path: &tiny_skia::Path) -> Vec<(Vec<tiny_skia::Point>, bool)> {
+/// How often `path`, each subpath closed, goes around `p`.
+fn winding(path: &tiny_skia::Path, p: tiny_skia::Point) -> i32 {
+    let mut n = 0;
+    for line in flatten(path) {
+        n += line
+            .windows(2)
+            .map(|w| crossing(w[0], w[1], p))
+            .sum::<i32>();
+        if let [first, .., last] = line[..] {
+            n += crossing(last, first, p);
+        }
+    }
+    n
+}
+
+/// `path`'s subpaths as polylines (curves subdivided).
+fn flatten(path: &tiny_skia::Path) -> Vec<Vec<tiny_skia::Point>> {
     use tiny_skia::PathSegment;
     const STEPS: usize = 12;
-    type Line = (Vec<tiny_skia::Point>, bool);
+    type Line = Vec<tiny_skia::Point>;
     let mut lines: Vec<Line> = Vec::new();
-    let mut current: Vec<tiny_skia::Point> = Vec::new();
-    let end = |current: &mut Vec<tiny_skia::Point>, lines: &mut Vec<Line>, closed: bool| {
+    let mut current: Line = Vec::new();
+    let end = |current: &mut Line, lines: &mut Vec<Line>| {
         if current.len() > 1 {
-            lines.push((std::mem::take(current), closed));
+            lines.push(std::mem::take(current));
         } else {
             current.clear();
         }
@@ -609,7 +609,7 @@ fn flatten(path: &tiny_skia::Path) -> Vec<(Vec<tiny_skia::Point>, bool)> {
         let last = current.last().copied().unwrap_or_default();
         match seg {
             PathSegment::MoveTo(p) => {
-                end(&mut current, &mut lines, false);
+                end(&mut current, &mut lines);
                 current.push(p);
             }
             PathSegment::LineTo(p) => current.push(p),
@@ -637,12 +637,12 @@ fn flatten(path: &tiny_skia::Path) -> Vec<(Vec<tiny_skia::Point>, bool)> {
             PathSegment::Close => {
                 // The next segment continues from the subpath's start.
                 let start = current.first().copied();
-                end(&mut current, &mut lines, true);
+                end(&mut current, &mut lines);
                 current.extend(start);
             }
         }
     }
-    end(&mut current, &mut lines, false);
+    end(&mut current, &mut lines);
     lines
 }
 
@@ -658,18 +658,6 @@ fn crossing(a: tiny_skia::Point, b: tiny_skia::Point, p: tiny_skia::Point) -> i3
         return -1;
     }
     0
-}
-
-fn segment_distance(a: tiny_skia::Point, b: tiny_skia::Point, p: tiny_skia::Point) -> f32 {
-    let (dx, dy) = (b.x - a.x, b.y - a.y);
-    let len2 = dx * dx + dy * dy;
-    let t = if len2 > 0.0 {
-        (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let (cx, cy) = (a.x + t * dx - p.x, a.y + t * dy - p.y);
-    (cx * cx + cy * cy).sqrt()
 }
 
 /// Pixel size at which to render a vector image drawn over `width × height`

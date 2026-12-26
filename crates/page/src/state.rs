@@ -4715,6 +4715,8 @@ impl ScriptHost for DocState {
 
     fn hit_test(&mut self, point: Point) -> Option<NodeId> {
         self.update_style_query();
+        // (Its shapes as they are now, not as last painted.)
+        self.check_svgs();
         self.flush_layout();
         let node = self.hit_node(point, self.viewport.scroll)?;
         Some(self.doc.originating_element(node))
@@ -5230,6 +5232,51 @@ impl ScriptHost for DocState {
             self.fit_select(element);
         }
         changed
+    }
+
+    fn edit_control(&mut self, element: NodeId, command: &str, text: &str) -> bool {
+        use crate::controls::{deletion, insertion, max_length};
+        self.sync_forms_around(element);
+        // (Script may have focused it only now; a change event some other
+        // control is owed waits for the end of the task.)
+        let session = self.forms.session.as_ref();
+        if self.doc.focused() == Some(element)
+            && session.is_none_or(|s| s.element != element && !s.edited)
+        {
+            self.reconcile_focus();
+        }
+        if !self.is_editable_text(element) {
+            return false;
+        }
+        let (value, sel) = self.text_state(element);
+        let edit = match command {
+            "historyUndo" => return self.step_history(element, false),
+            "historyRedo" => return self.step_history(element, true),
+            "deleteContentBackward" => deletion(&value, sel, true, false),
+            "deleteContentForward" => deletion(&value, sel, false, false),
+            _ => {
+                let text = text.replace("\r\n", "\n");
+                let text = match self.doc.element(element).is_some_and(|e| e.is("textarea")) {
+                    true => text,
+                    false => text.replace(['\r', '\n'], " "),
+                };
+                insertion(max_length(self, element), text)(&value, sel)
+            }
+        };
+        let Some((range, text)) = edit else {
+            return false;
+        };
+        self.apply_edit(element, range, &text, false);
+        true
+    }
+
+    fn control_edits(&mut self, element: NodeId) -> [bool; 3] {
+        self.sync_forms_around(element);
+        let step = |redo| self.can_step_history(element, redo);
+        match self.is_editable_text(element) {
+            true => [true, step(false), step(true)],
+            false => [false; 3],
+        }
     }
 
     fn set_checked(&mut self, element: NodeId, checked: bool) {
