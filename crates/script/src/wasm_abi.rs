@@ -254,9 +254,10 @@ pub(crate) fn shared_class<'js>(ctx: &Ctx<'js>) -> Result<rquickjs::Value<'js>> 
 
 /// `SharedArrayBuffer`s in messages, by ticket: where, how long, how long
 /// they may become (0: no longer).
-fn buffers_sent() -> MutexGuard<'static, HashMap<String, (usize, usize, usize)>> {
-    static SENT: LazyLock<Mutex<HashMap<String, (usize, usize, usize)>>> =
-        LazyLock::new(Mutex::default);
+type Sent = HashMap<String, (usize, usize, usize)>;
+
+fn buffers_sent() -> MutexGuard<'static, Sent> {
+    static SENT: LazyLock<Mutex<Sent>> = LazyLock::new(Mutex::default);
     SENT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

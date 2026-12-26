@@ -546,10 +546,7 @@ impl Scan {
         let (mut module, mut found) = (None, None);
         let range = self.sections.names.clone();
         let reader = wasmparser::BinaryReader::new(&self.bytes[range.clone()], range.start);
-        for part in wasmparser::NameSectionReader::new(reader)
-            .into_iter()
-            .flatten()
-        {
+        for part in wasmparser::NameSectionReader::new(reader).flatten() {
             match part {
                 wasmparser::Name::Module { name, .. } => module = Some(name.to_owned()),
                 wasmparser::Name::Function(map) => {

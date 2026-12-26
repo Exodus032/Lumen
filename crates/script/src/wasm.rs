@@ -51,6 +51,7 @@ use lumen_wasm::wasmtime::{
 };
 use lumen_wasm::{Compiled, Embedder, Instance, Running, engine, improvements};
 use rquickjs::function::{Args, Rest};
+use rquickjs::object::Property;
 use rquickjs::{
     Array, ArrayBuffer, BigInt, Coerced, Ctx, Exception, FromJs, Function, IntoJs, Object,
     Persistent, Result, Value,
@@ -836,7 +837,7 @@ pub(crate) fn install_with<'js>(
             Tag::new(cx, &TagType::new(FuncType::new(engine(), types, [])))
         })?;
         let tag = made.map_err(|e| type_error(ctx, &e.to_string()))?;
-        Ok(register_tag(ctx, state, tag)?)
+        register_tag(ctx, state, tag)
     });
     def!("jsTag", |ctx, state| -> u32 { js_tag(ctx, state) });
     def!("tagLength", |ctx, state, id: u32| -> usize {
@@ -865,11 +866,11 @@ pub(crate) fn install_with<'js>(
     });
     def!("exceptionIs", |ctx, state, object: u32, tag: u32| -> bool {
         let tag = tag_of(state, tag)?;
-        let is = with_store(ctx, state, |cx| {
+        let is = with_store(ctx, state, |cx| -> Wasm<bool> {
             let own = held_exception(state, cx, object)?.tag(&mut *cx)?;
             Ok(Tag::eq(&own, &tag, &*cx))
         })?;
-        Ok(is.unwrap_or_else(|_: lumen_wasm::wasmtime::Error| false))
+        Ok(is.unwrap_or(false))
     });
     def!("exceptionArg", |ctx,
                           state,
@@ -1571,7 +1572,10 @@ fn invoke<'js>(ctx: &Ctx<'js>, state: &State, id: u32, args: &[Value<'js>]) -> R
             _ => {
                 let out = Array::new(ctx.clone())?;
                 for (i, value) in results.into_iter().enumerate() {
-                    out.set(i, to_js(ctx, state, cx, value)?)?;
+                    // (Not `set`: script may have put a setter in between.)
+                    let value = Property::from(to_js(ctx, state, cx, value)?);
+                    let value = value.writable().enumerable().configurable();
+                    out.as_object().prop(i as u32, value)?;
                 }
                 Ok(out.into_value())
             }
@@ -1621,14 +1625,11 @@ fn host_call(
         // (Converting runs JS too: `valueOf`.)
         match types.len() {
             0 => Ok(Vec::new()),
-            1 => Ok(vec![(
-                to_wasm(&ctx, &state, &value, &types[0])?,
-                types[0].clone(),
-            )]),
+            1 => Ok(vec![(to_wasm(&ctx, &state, &value, &types[0])?, &types[0])]),
             n => {
                 let values: Vec<Value<'static>> = helper(&ctx, &state, "list")?.call((value, n))?;
                 let all = values.iter().zip(types);
-                all.map(|(v, ty)| Ok((to_wasm(&ctx, &state, v, &ty)?, ty)))
+                all.map(|(v, ty)| Ok((to_wasm(&ctx, &state, v, ty)?, ty)))
                     .collect()
             }
         }
@@ -1637,7 +1638,7 @@ fn host_call(
     let mut cx = caller.as_context_mut();
     let returned = returned.map_err(|e| throw_js(&ctx, &state, &mut cx, e))?;
     for (slot, (value, ty)) in results.iter_mut().zip(returned) {
-        *slot = match value.into_val(&state, &mut cx, &ty) {
+        *slot = match value.into_val(&state, &mut cx, ty) {
             Ok(value) => value,
             Err(_) => {
                 let e = type_error(&ctx, INCOMPATIBLE);
