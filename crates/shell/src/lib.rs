@@ -52,6 +52,7 @@ mod chrome;
 pub mod clipboard;
 mod context_menu;
 mod credits;
+mod damage;
 mod dialog;
 mod discard;
 mod downloads;

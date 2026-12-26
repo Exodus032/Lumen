@@ -30,11 +30,10 @@ use winit::window::CursorIcon;
 
 use super::app_windows::WindowRequest;
 use super::{
-    App, FrameShown, Hit, ImageShown, PageShown, UserEvent, VideoShown, automation_enabled,
-    frame_damage, frame_serials, image_damage, image_serials, list_damage, page_region,
-    union_damage, video_damage, video_serials,
+    App, Hit, UserEvent, automation_enabled,
 };
 use crate::caret::PxRect;
+use crate::damage::{Live, PageShown, list_damage, page_regions};
 use crate::share::{self, Outcome, Picker, Source};
 use crate::tabs::Tab;
 
@@ -739,9 +738,7 @@ fn share_tab(
         pixels: Vec::new(),
         planes: Vec::new(),
         pool: FramePool::default(),
-        videos: Vec::new(),
-        images: Vec::new(),
-        frames: Vec::new(),
+        live: Live::default(),
     };
     let video = display::feed(move |signal| {
         let _ = tell.send(Arc::clone(signal));
@@ -768,9 +765,7 @@ struct TabPicture {
     /// The same as I420.
     planes: Vec<u8>,
     pool: FramePool,
-    videos: Vec<VideoShown>,
-    images: Vec<ImageShown>,
-    frames: Vec<FrameShown>,
+    live: Live,
 }
 
 impl Picture for TabPicture {
@@ -781,7 +776,7 @@ impl Picture for TabPicture {
 
     /// Videos, animated images and frames change without a new list.
     fn moves(&self) -> bool {
-        !(self.videos.is_empty() && self.images.is_empty() && self.frames.is_empty())
+        !self.live.is_empty()
     }
 
     fn grab(&mut self, bound: Option<(u32, u32)>, again: bool) -> Grabbed {
@@ -801,28 +796,24 @@ impl Picture for TabPicture {
         };
         let list = &*view.list;
         let now = Instant::now();
-        let region = match &self.drawn {
+        let regions = match &self.drawn {
             Some((old, was)) if *was == shown => {
                 let same = Arc::ptr_eq(&old.list, &view.list);
-                let mut damage = video_damage(&self.videos, list);
-                damage = union_damage(damage, image_damage(&self.images, list, now));
-                damage = union_damage(damage, frame_damage(&self.frames, list));
+                let mut damage = self.live.damage(list, now);
                 if !same {
-                    damage = union_damage(damage, list_damage(&old.list, list));
+                    damage = damage.and(list_damage(&old.list, list));
                 }
-                page_region(damage, &shown)
+                page_regions(&damage, list, &shown)
             }
             _ => {
                 self.pixels.clear();
                 self.pixels.resize((w * h) as usize, 0);
                 self.planes.resize(PixelFormat::I420.size(w, h), 0);
-                Some(dest)
+                vec![dest]
             }
         };
-        self.videos = video_serials(list);
-        self.images = image_serials(list, now);
-        self.frames = frame_serials(list);
-        if let Some(r) = region {
+        self.live = Live::of(list, now);
+        for r in &regions {
             let at = Point::new(r.x as f32 / shown.scale, r.y as f32 / shown.scale);
             let params = RasterParams {
                 dest: Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32),
@@ -841,7 +832,7 @@ impl Picture for TabPicture {
             lumen_media::yuv::xrgb_to_i420(&self.pixels, w as usize, rows, &mut self.planes);
         }
         self.drawn = Some((view, shown));
-        if region.is_none() && !again {
+        if regions.is_empty() && !again {
             return Grabbed::Same;
         }
         let planes = &self.planes;
@@ -901,9 +892,7 @@ mod tests {
             pixels: Vec::new(),
             planes: Vec::new(),
             pool: FramePool::default(),
-            videos: Vec::new(),
-            images: Vec::new(),
-            frames: Vec::new(),
+            live: Live::default(),
         };
         assert!(matches!(p.grab(None, true), Grabbed::Same), "no frame yet");
         let show = |x: f32, scroll: f32| {
