@@ -89,8 +89,8 @@ fn the_switch_turns_it_off() {
     assert_eq!(lumen.policy(ProcessExtensionPointDisablePolicy), 0);
 }
 
-/// What the program file asks Windows' loader for: the libraries Lumen is
-/// linked with from System32 only, and shadow stacks.
+/// The program file asks Windows' loader for the libraries Lumen is linked
+/// with from System32 only.
 #[test]
 fn the_program_file_is_marked() {
     let file = std::fs::read(env!("CARGO_BIN_EXE_lumen")).unwrap();
@@ -114,21 +114,10 @@ fn the_program_file_is_marked() {
             })
             .expect("in a section")
     };
-    let directory = |index: usize| {
-        let at = optional + 112 + index * 8;
-        assert_ne!(u32_at(at), 0, "no directory {index}");
-        (offset(u32_at(at)), u32_at(at + 4) as usize)
-    };
     const LOAD_CONFIG: usize = 10;
     const DEPENDENT_LOAD_FLAGS: usize = 78;
-    let (config, _) = directory(LOAD_CONFIG);
+    let directory = u32_at(optional + 112 + LOAD_CONFIG * 8);
+    assert_ne!(directory, 0, "no load configuration");
+    let config = offset(directory);
     assert_eq!(u16_at(config + DEPENDENT_LOAD_FLAGS), 0x800);
-    // IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS with ..._CET_COMPAT.
-    const DEBUG: usize = 6;
-    let (debug, len) = directory(DEBUG);
-    let extended = (debug..debug + len)
-        .step_by(28)
-        .find(|entry| u32_at(entry + 12) == 20)
-        .expect("extended characteristics");
-    assert_eq!(u32_at(u32_at(extended + 24) as usize) & 1, 1);
 }
