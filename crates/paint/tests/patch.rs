@@ -14,8 +14,8 @@ use lumen_common::layout::{
     Fragment, FragmentId, FragmentKind, LayoutTree, PositionedGlyph, TextFragment, Widget,
 };
 use lumen_common::style::{
-    BlendMode, BorderStyle, Color, ComputedStyle, CornerRadius, Display, FilterOp, Float,
-    MaskImage, Overflow, Position, Visibility,
+    BlendMode, BorderStyle, Color, ColorStop, ComputedStyle, CornerRadius, Display, FilterOp,
+    Float, Gradient, GradientKind, LinearDirection, MaskImage, Overflow, Position, Visibility,
 };
 use lumen_common::text::{FontKey, FontMetrics};
 use lumen_paint::Painter;
@@ -51,7 +51,8 @@ const MASK_URL: &str = "https://example.com/mask.png";
 enum Kind {
     Box,
     Text(Vec<PositionedGlyph>),
-    Image,
+    /// Its shade.
+    Image(u8),
     /// A text control: its children are leaves (highlight boxes, text).
     Control,
 }
@@ -181,6 +182,19 @@ impl Gen {
             s.mask_image = MaskImage::Url(Arc::new(Url::parse(MASK_URL).unwrap()));
         }
         if self.rng.chance(6) {
+            let stop = |color| ColorStop {
+                color,
+                position: None,
+            };
+            s.mask_image = MaskImage::Gradient(Arc::new(Gradient {
+                kind: GradientKind::Linear(LinearDirection::Angle(90.0)),
+                stops: vec![stop(Color::BLACK), stop(Color::TRANSPARENT)],
+                repeating: false,
+                hints: Vec::new(),
+                interpolation: None,
+            }));
+        }
+        if self.rng.chance(6) {
             s.mix_blend_mode = BlendMode::Multiply;
         }
         if self.rng.chance(6) {
@@ -255,7 +269,7 @@ impl Gen {
                     style: self.style(depth),
                     rect: self.rect(within),
                     border: 0.0,
-                    kind: Kind::Image,
+                    kind: Kind::Image(200),
                     transform: None,
                     children: Vec::new(),
                 },
@@ -336,7 +350,9 @@ fn flatten(root: &Spec) -> LayoutTree {
                 turn: 0,
                 sub: 0,
             }),
-            Kind::Image => FragmentKind::Image(Arc::new(DecodedImage::raster(2, 2, vec![200; 16]))),
+            Kind::Image(shade) => {
+                FragmentKind::Image(Arc::new(DecodedImage::raster(2, 2, vec![*shade; 16])))
+            }
             Kind::Control => FragmentKind::Control(Widget::Plain, ElementState::NONE),
         };
         let id = tree.push(Fragment {
@@ -471,8 +487,17 @@ fn repaint(g: &mut Gen, doc: &mut Spec, last: &mut Option<NodeId>) -> Option<Rep
     let stacks = |s: &Spec| s.style.opacity < 1.0 || !s.style.filter.is_empty();
     *last = Some(s.node);
     let before = stacks(s);
-    let change = g.rng.below(6);
+    // (A canvas shows another picture.)
+    let drawn = match &mut s.kind {
+        Kind::Image(shade) if g.rng.chance(60) => {
+            *shade = shade.wrapping_add(1);
+            true
+        }
+        _ => false,
+    };
+    let change = if drawn { 6 } else { g.rng.below(6) };
     match change {
+        6 => {}
         0 | 5 => s.style.background_color = color,
         1 => s.style.color = color,
         2 => s.style.opacity = 0.5,
@@ -485,7 +510,7 @@ fn repaint(g: &mut Gen, doc: &mut Spec, last: &mut Option<NodeId>) -> Option<Rep
     Some(Repaint {
         node: s.node,
         restacked: stacks(s) != before,
-        own: matches!(change, 0 | 1 | 5),
+        own: matches!(change, 0 | 1 | 5 | 6),
     })
 }
 

@@ -240,12 +240,8 @@ const guards = (type = 'beforeunload') => {
   return !!(h && h.fn) || (!!list && list.some(l => !l.handler)) || (hasOwn(G, on) && typeof G[on] === 'function');
 };
 I.hears = guards;
-// `mark()` adds 1 per entry: more means the entry changed the DOM.
-let sweptEpoch = 0;
 I.sweep = () => {
   if (guards() !== guarded) N.guard(guarded = !guarded);
-  if (epoch - sweptEpoch > 1 && I.ioDirty) I.ioDirty();
-  sweptEpoch = epoch;
   if (!sweepDirty) return;
   sweepDirty = false;
   const loose = [];
@@ -257,7 +253,7 @@ I.sweep = () => {
   for (const id of gone) {
     if (I.mediaRemoved) I.mediaRemoved(id);
     const e = table.get(id);
-    if (e && e.s) loose.push(e.s);
+    if (e && e.s) { loose.push(e.s); if (I.holdWatched) I.holdWatched(e.s); }
   }
   plant(loose);
   for (const id of gone) {
@@ -906,7 +902,6 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
   // (The legacy event after `beforeinput`; React listens to it.)
   if (ok && type === 'beforeinput' && d.data && I.textInput) ok = I.textInput(target, d.data);
   if (type === 'resize' && I.checkMediaLists) I.checkMediaLists();
-  if (I.ioEvent) I.ioEvent(type);
   if (type === 'scroll' && I.timelinesMoved) I.timelinesMoved();
   if (!ok && kind === 'clipboard' && type !== 'paste') I.clipboardCommit(ev);
   return !ok;
@@ -1519,8 +1514,6 @@ I.runFrame = ts => {
   }
   // (Those have their own time.)
   if (drawing.size && drawing.size === rafs.size) N.rafWanted(false);
-  // Intersection observers (`extra` chunk) after the callbacks.
-  if (I.ioUpdate) I.ioUpdate();
 };
 
 // location / history
@@ -1595,11 +1588,10 @@ const windowFns = {
   clearTimeout(id) { clearTimer(id); },
   clearInterval(id) { clearTimer(id); },
   requestAnimationFrame(cb) { if (typeof cb !== 'function') throw new TypeError('callback is not a function'); const id = ++rafSeq; rafs.set(id, cb); N.rafWanted(true); return id; },
-  // (Observers may still want the frame: running it with no callbacks is harmless.)
   cancelAnimationFrame(id) {
     rafs.delete(+id);
     undraw(+id);
-    if (!rafs.size && !I.ioUpdate) N.rafWanted(false);
+    if (!rafs.size) N.rafWanted(false);
   },
   requestIdleCallback(cb, opts) { const start = N.now(); return addTimer(() => { loadChunk('win'); cb(I.idleDeadline(start)); }, 1, [], false); },
   cancelIdleCallback(id) { clearTimer(id); },
@@ -1631,6 +1623,8 @@ const windowFns = {
   reportError(e) { report(e); },
 };
 I.requestFrame = windowFns.requestAnimationFrame;
+I.later = windowFns.setTimeout;
+I.styleOf = windowFns.getComputedStyle;
 defineProps(G, windowFns);
 // Chrome's `length` of platform functions with optional arguments (a
 // top-level loop: nothing of it stays in the heap).

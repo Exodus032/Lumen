@@ -116,6 +116,7 @@ mod loader;
 mod media_controls;
 mod memory;
 mod motion;
+mod observe;
 mod pdf;
 mod pictures;
 mod pipeline;

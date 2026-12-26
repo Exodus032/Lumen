@@ -357,6 +357,9 @@ impl StyleEngine for CssEngine {
         styles: &mut StyleMap,
         element: NodeId,
     ) -> Option<Arc<ComputedStyle>> {
+        if let Some(style) = cascade::probed(input, styles, element) {
+            return Some(style);
+        }
         let sheets = self.sheets(input);
         let out = std::cell::Cell::new(None);
         cascade::run(&sheets, input, styles, cascade::Mode::Probe(element, &out));

@@ -1,0 +1,89 @@
+ro content box: [t 9,3,100,50 c100x50 b118x64 d100x50] | [t 9,3,120,50 c120x50 b138x64 d120x50] | |
+ro border box: [t 9,3,100,50 c100x50 b118x64 d100x50] | [t 20,20,100,50 c100x50 b144x94 d100x50] | [t 0,0,134,90 c134x90 b138x94 d134x90]
+ro device pixel box: [t 0,0,100.39,50.59 c100.39x50.59 b100.39x50.59 d101x51] | | [t 0,0,101.59,50.59 c101.59x50.59 b101.59x50.59 d102x51]
+ro box-sizing: [t 10,10,80,30 c80x30 b100x50 d80x30] | [t 15,15,70,20 c70x20 b100x50 d70x20]
+ro fractions: [t 0,0,33.33,12.5 c33.33x12.5 b33.33x12.5 d33x13]
+ro transform: [t 0,0,100,50 c100x50 b100x50 d100x50] | | [t 0,0,90,50 c90x50 b90x50 d90x50]
+ro empty box: [t 0,0,0,0 c0x0 b0x0 d0x0] | [t 0,0,0,5 c0x5 b0x5 d0x5] | [t 0,0,0,0 c0x0 b0x0 d0x0]
+ro display none: [t 0,0,0,0 c0x0 b0x0 d0x0] | [t 0,0,10,10 c10x10 b10x10 d10x10] | [t 0,0,0,0 c0x0 b0x0 d0x0]
+ro display contents: [t 0,0,0,0 c0x0 b0x0 d0x0]
+ro inline: [t 0,0,0,0 c0x0 b0x0 d0x0] | | [t 5,5,40,20 c40x20 b50x30 d40x20]
+ro image: [t 4,4,40,30 c40x30 b50x40 d40x30] | [t 4,4,60,30 c60x30 b70x40 d60x30]
+ro canvas: [t 0,0,40,30 c40x30 b40x30 d40x30] | [t 0,0,60,30 c60x30 b60x30 d60x30]
+ro textarea: [t 2,2,100,40 c100x40 b110x50 d100x40] | [t 2,2,100,60 c100x60 b110x70 d100x60]
+ro table cell: [t 4,4,50,20 c50x20 b58x28 d50x20; u 1,1,20,26 c20x26 b22x28 d20x26]
+ro outer svg: [t 3,3,60,40 c60x40 b66x46 d60x40]
+ro svg shapes: [t 0,0,20,10 c20x10 b20x10 d20x10; u 0,0,8,8 c8x8 b8x8 d8x8; v 0,0,7,8 c7x8 b7x8 d7x8] | [t 0,0,30,10 c30x10 b30x10 d30x10]
+ro vertical: [t 4,1,100,50 c50x100 b54x106 d50x100]
+ro scrollbars: [t 0,0,100,50 c100x50 b100x50 d100x50]
+ro several targets: [a; b; c] | [a; c]
+ro observer order: first second | first second
+ro same frame: frame microtask resize next frame
+ro deeper in the same frame: u50+t100 | u60+t120
+ro loop error: 100 error(ResizeObserver loop completed with undelivered notifications.|null|ErrorEvent|true) 201 error(ResizeObserver loop completed with undelivered notifications.|null|ErrorEvent|true) 202
+ro observe again: 1:12x12 | | 1:12x12 | 1:14x14
+ro unobserve: call |
+ro removed target: 10 | 0 | 10
+ro detached target: call
+ro this and arguments: true true 2 true
+ro errors: TypeError: Failed to construct 'ResizeObserver': 1 argument required, but only 0 present. TypeError: Failed to construct 'ResizeObserver': parameter 1 is not of type 'Function'. TypeError: Failed to execute 'observe' on 'ResizeObserver': 1 argument required, but only 0 present. TypeError: Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'. TypeError: Failed to execute 'observe' on 'ResizeObserver': Failed to read the 'box' property from 'ResizeObserverOptions': The provided value 'margin-box' is not a valid enum value of type ResizeObserverBoxOptions. TypeError: Failed to construct 'ResizeObserver': Please use the 'new' operator, this DOM object constructor cannot be called as a function. TypeError: Failed to construct 'ResizeObserverEntry': Illegal constructor
+ro with a replaced getComputedStyle: [t 3,3,10,10 c10x10 b16x16 d10x10] [t +1 t0,0,16,16 i0,0,16,16 r0,0,800,600]
+io in view: [t +1 t0,0,100,50 i0,0,100,50 r0,0,800,600]
+io out of view: [t -0 t0,900,100,50 i0,0,0,0 r0,0,800,600] | [t +1 t0,500,100,50 i0,500,100,50 r0,0,800,600] | [t -0 t0,900,100,50 i0,0,0,0 r0,0,800,600]
+io thresholds: [u +0 t0,600,100,100 i0,600,100,0 r0,0,800,600] | | [u +0.25 t0,575,100,100 i0,575,100,25 r0,0,800,600] | | [u +1 t0,500,100,100 i0,500,100,100 r0,0,800,600] | [u +0.5 t0,-50,100,100 i0,0,100,50 r0,0,800,600] | [u -0 t0,-101,100,100 i0,0,0,0 r0,0,800,600]
+io one threshold: [u -0.3 t0,570,100,100 i0,570,100,30 r0,0,800,600] | | [u +0.5 t0,550,100,100 i0,550,100,50 r0,0,800,600]
+io touching edge: [t +0 t0,600,100,50 i0,600,100,0 r0,0,800,600; u -0 t0,600.5,10,5 i0,0,0,0 r0,0,800,600] | [u +0.1 t0,599.5,10,5 i0,599.5,10,0.5 r0,0,800,600]
+io empty target: [t +1 t0,0,0,0 i0,0,0,0 r0,0,800,600; u +1 t0,0,50,0 i0,0,50,0 r0,0,800,600; v -0 t0,1000,50,0 i0,0,0,0 r0,0,800,600]
+io root margin: [t +0.38 t0,700,100,50 i5,700,95,20 r5,-200,805,920] | [t -0 t0,730,100,50 i0,0,0,0 r5,-200,805,920]
+io negative root margin: [t -0 t0,0,100,50 i0,0,0,0 r0,60,800,480] | [t +0.2 t0,20,100,50 i0,60,100,10 r0,60,800,480]
+io root element: [t -0 t8,158,50,20 i0,0,0,0 r-7,-7,230,130] | [t +0.25 t8,118,50,20 i8,118,50,5 r-7,-7,230,130] |
+io root without overflow: [u +0.6 t8,98,50,30 i8,98,50,18 r0,0,216,116]
+io root is no ancestor: [u -0 t0,0,0,0 i0,0,0,0 r0,0,0,0]
+io root is the target: [t -0 t0,0,0,0 i0,0,0,0 r0,0,0,0]
+io absolute target leaves the root: [u -0 t0,0,0,0 i0,0,0,0 r0,0,0,0]
+io root document: [t +0.2 t0,610,100,50 i0,610,100,10 r-20,-20,840,640] |
+io clipped by a scroller: [u +0.5 t0,90,50,20 i0,90,50,10 r0,0,800,600] | [u +1 t0,60,50,20 i0,60,50,20 r0,0,800,600] | [u +0.5 t0,-10,50,20 i0,0,50,10 r0,0,800,600]
+io root margin does not grow a scroller: [u -0 t0,150,50,20 i0,0,0,0 r-500,-500,1800,1600]
+io scroll margin: [u +0.5 t0,150,50,20 i0,150,50,10 r0,0,800,600]
+io overflow clip: [u +0.5 t0,90,50,20 i0,90,50,10 r0,0,800,600] |
+io overflow clip in one axis: [u +0.2 t190,90,50,20 i190,90,10,20 r0,0,800,600]
+io clip margin: [u +0.45 t0,95,50,20 i0,95,50,9 r0,0,800,600]
+io border and padding clip: [u +0.25 t17,117,50,40 i17,117,50,10 r0,0,800,600]
+io paint containment: [u +0.5 t0,90,50,20 i0,90,50,10 r0,0,800,600]
+io absolute target leaves a scroller: [u +1 t0,100,50,20 i0,100,50,20 r0,0,800,600] | [u -0 t0,100,50,20 i0,0,0,0 r0,0,800,600]
+io sticky: [u +1 t0,200,50,20 i0,200,50,20 r0,100,800,500] | [u -0 t0,50,50,20 i0,0,0,0 r0,100,800,500] |
+io nested scrollers: [w +0.06 t20,20,200,500 i20,20,80,80 r0,0,800,600] | |
+io clip-path around: [u +0.42 t0,0,200,100 i40,10,140,60 r0,0,800,600] | [u +1 t0,0,200,100 i0,0,200,100 r0,0,800,600]
+io clip-path of its own: [t +0.42 t0,0,200,100 i40,10,140,60 r0,0,800,600]
+io clip rect: [u +0.16 t0,0,200,100 i20,10,80,40 r0,0,800,600]
+io transform: [t +0.9 t-20,15,200,100 i0,15,180,100 r0,0,800,600] | [t -0 t900,0,100,50 i0,0,0,0 r0,0,800,600] | [t +1 t0,0,100,50 i0,0,100,50 r0,0,800,600]
+io transformed scroller: [u +0.5 t0,160,100,80 i0,160,100,40 r0,0,800,600]
+io rotated: [t +1 t125,75,50,100 i125,75,50,100 r0,0,800,600]
+io fixed in a scroller: [u +1 t300,300,50,20 i300,300,50,20 r0,0,800,600]
+io display none: [t -0 t0,0,0,0 i0,0,0,0 r0,0,0,0] | [t +1 t0,0,10,10 i0,0,10,10 r0,0,800,600] | [t -0 t0,0,0,0 i0,0,0,0 r0,0,0,0]
+io display contents: [t -0 t0,0,0,0 i0,0,0,0 r0,0,0,0]
+io invisible kinds: [t +1 t0,0,10,10 i0,0,10,10 r0,0,800,600; u +1 t0,10,10,10 i0,10,10,10 r0,0,800,600]
+io inline: [true 1 77]
+io svg shape: [t +0.5 t50,6,20,10 i50,6,10,10 r0,0,800,600]
+io detached and removed: [t +1 t0,0,10,10 i0,0,10,10 r0,0,800,600] | [t -0 t0,0,0,0 i0,0,0,0 r0,0,0,0]
+io detached target: t -0 t0,0,0,0 i0,0,0,0 r0,0,0,0
+io order of entries: b+a+c+ | a-c- / c+a+ c-a-
+io scroll, then see: [false] | after a frame [true]
+io moment of delivery: frame resized seen next frame
+io time: true true true
+io take records: 0 micro 0 called
+io observe again: 1 | | 1 | 1
+io attributes: ,0px 0px 0px 0px,0px 0px 0px 0px,0,false,0 DIV,1px 2% 3px 2%,0px 0px 0px 0px,0/0.5/1,false,0 #document,0px 0px 0px 0px,5px 10% 5px 10%,0.25,false,0 ,0px 0px 0px 0px,0px 0px 0px 0px,0,true,150 ,0px 0px 0px 0px,0px 0px 0px 0px,0,false,0 ,0px 0px 0px 0px,0px 0px 0px 0px,0,false,50 ,0px 0px 0px 0px,0px 0px 0px 0px,0,false,0
+io errors: TypeError: Failed to construct 'IntersectionObserver': 1 argument required, but only 0 present. TypeError: Failed to construct 'IntersectionObserver': parameter 1 is not of type 'Function'. RangeError: Failed to construct 'IntersectionObserver': Threshold values must be numbers between 0 and 1 TypeError: Failed to construct 'IntersectionObserver': Failed to read the 'threshold' property from 'IntersectionObserverInit': The provided double value is non-finite. SyntaxError: Failed to construct 'IntersectionObserver': rootMargin must be specified in absolute length units or percent. SyntaxError: Failed to construct 'IntersectionObserver': rootMargin must be specified in absolute length units or percent. SyntaxError: Failed to construct 'IntersectionObserver': Extra text found at the end of rootMargin. SyntaxError: Failed to construct 'IntersectionObserver': scrollMargin must be specified in absolute length units or percent. NotSupportedError: Failed to construct 'IntersectionObserver': To enable the 'trackVisibility' option, you must also use a 'delay' option with a value of at least 100. Visibility is more expensive to compute than the basic intersection; enabling this option may negatively affect your page's performance. Please make sure you *really* need visibility tracking before enabling the 'trackVisibility' option. NotSupportedError: Failed to construct 'IntersectionObserver': To enable the 'trackVisibility' option, you must also use a 'delay' option with a value of at least 100. Visibility is more expensive to compute than the basic intersection; enabling this option may negatively affect your page's performance. Please make sure you *really* need visibility tracking before enabling the 'trackVisibility' option. TypeError: Failed to construct 'IntersectionObserver': Failed to read the 'root' property from 'IntersectionObserverInit': The provided value is not of type '(Document or Element)'. ok TypeError: Failed to execute 'observe' on 'IntersectionObserver': 1 argument required, but only 0 present. TypeError: Failed to execute 'observe' on 'IntersectionObserver': parameter 1 is not of type 'Element'.
+io visibility: [t true true; u true false; v true false; x true false; y true true; s true false; q true false; z true false] |
+io untracked visibility: [false]
+io implicit root in a frame of the same origin: [t +0.67 t0,0,100,150 i0,0,100,100 r0,0,800,600] | | [t -0 t0,0,100,150 i0,0,0,0 r0,0,800,600]
+io root margin in a frame of the same origin: [t +0.53 t0,0,100,150 i0,0,100,80 r-100,-100,1000,800]
+io document root in a frame of the same origin: [t +1 t0,0,100,150 i0,0,100,150 r0,0,300,200]
+io scaled frame of the same origin: [t +0.33 t0,0,100,150 i0,0,100,50 r0,0,800,600]
+io clipped frame of the same origin: [t +0.21 t0,0,100,150 i0,0,80,40 r0,0,800,600]
+io implicit root in a frame of the cross origin: [t +0.67 t0,0,100,150 i0,0,100,100 rnull] | | [t -0 t0,0,100,150 i0,0,0,0 rnull]
+io root margin in a frame of the cross origin: [t -0 t0,0,100,150 i0,0,0,0 rnull]
+io document root in a frame of the cross origin: [t +1 t0,0,100,150 i0,0,100,150 r0,0,300,200]
+io scaled frame of the cross origin: [t +0.33 t0,0,100,150 i0,0,100,50 rnull]
+io clipped frame of the cross origin: [t +0.21 t0,0,100,150 i0,0,80,40 rnull]
