@@ -876,7 +876,18 @@ I.leaving = (type, bubbles, cancelable) => {
   const page = type === 'visibilitychange';
   return (I.listens(G, type) || (page && I.listens(document, type))) && I.dispatchTrusted(page ? 0 : -1, type, bubbles, cancelable, 'plain', {});
 };
+// Elements whose `load` handlers run: what those write into the frame and
+// close is no further load.
+const inLoad = [];
 I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
+  if (type === 'load' && targetId > 0) {
+    if (inLoad.includes(targetId)) return false;
+    inLoad.push(targetId);
+    try { return sendTrusted(targetId, type, bubbles, cancelable, kind, d); } finally { inLoad.pop(); }
+  }
+  return sendTrusted(targetId, type, bubbles, cancelable, kind, d);
+};
+const sendTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
   const target = targetId < 0 ? G : wrap(targetId);
   if (!target) return false;
   let C = Event, init = {};
