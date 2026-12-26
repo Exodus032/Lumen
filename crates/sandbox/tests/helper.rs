@@ -202,7 +202,9 @@ mod browser {
             let code = policy(id, ProcessDynamicCodePolicy) & 0b11;
             let expected = if role == Role::Site { 0b11 } else { 1 };
             assert_eq!(code, expected, "{} code", role.name());
-            on(ProcessUserShadowStackPolicy, 1, "shadow stacks");
+            if role != Role::Site {
+                on(ProcessUserShadowStackPolicy, 1, "shadow stacks");
+            }
             drop(session);
         }
     }

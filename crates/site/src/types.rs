@@ -774,7 +774,8 @@ impl Wire for PermissionsPolicy {
 record!(DocSecurity {
     origin,
     sandbox,
-    policy
+    policy,
+    isolated
 });
 record!(FrameContainer {
     parent,

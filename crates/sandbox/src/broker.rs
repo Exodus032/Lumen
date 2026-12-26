@@ -113,7 +113,9 @@ impl Helper {
             &container,
             &Limits {
                 mitigations: match role {
-                    Role::Site => [MITIGATIONS | THREADS_MAY_MAKE_CODE, MITIGATIONS_2],
+                    // (WebAssembly leaves many calls at once when something
+                    // is thrown, which shadow stacks take for an attack.)
+                    Role::Site => [MITIGATIONS | THREADS_MAY_MAKE_CODE, 0],
                     _ => [MITIGATIONS, MITIGATIONS_2],
                 },
                 memory: match role {
