@@ -245,24 +245,28 @@ fn structural(s: &Simple) -> bool {
     }
 }
 
-/// `sel` without its [`structural`] (`:first-child`, …) simple
-/// selectors, or `None` when it has a sibling combinator: a child list
-/// change only moves siblings, so every other simple selector of
-/// `sel` matched the same before and after, and an element `sel` matched
-/// before or matches after matches the result. `None` (with sibling
-/// combinators, whose relation may itself have changed) keeps the
-/// conservative "everything" invalidation.
-fn relax_structural(sel: &Selector) -> Option<Selector> {
-    if sel.combinators.iter().any(|c| c.is_sibling()) {
-        return None;
+/// `sel` without its [`structural`] (`:first-child`, …) simple selectors and
+/// without the siblings it asks for (`.x > .a + .b .c` → `.x > .b .c`): a
+/// child list change only moves siblings, so everything else of `sel`
+/// matched the same before and after, and an element `sel` matched before
+/// or matches after matches the result.
+fn relax_structural(sel: &Selector) -> Selector {
+    let mut compounds: Vec<Box<[Simple]>> = Vec::new();
+    let mut combinators: Vec<Combinator> = Vec::new();
+    for (i, c) in sel.compounds.iter().enumerate() {
+        // `combinators[i - 1]` links it to the one right of it.
+        let link = i.checked_sub(1).map(|i| sel.combinators[i]);
+        if link.is_some_and(|l| l.is_sibling()) {
+            continue;
+        }
+        combinators.extend(link);
+        compounds.push(c.iter().filter(|x| !structural(x)).cloned().collect());
     }
-    let mut s = sel.clone();
-    s.compounds = sel
-        .compounds
-        .iter()
-        .map(|c| c.iter().filter(|x| !structural(x)).cloned().collect())
-        .collect();
-    Some(s)
+    Selector {
+        compounds: compounds.into(),
+        combinators: combinators.into(),
+        ..sel.clone()
+    }
 }
 
 /// One selector of a sheet's rules, as an invalidation target.
@@ -283,7 +287,7 @@ struct SelRef {
     sibling: bool,
     /// A structural dependency (sibling combinator / `:nth-*`) with a
     /// featureless subject: candidates are checked against the selector
-    /// with its `:nth-*` simple selectors dropped (see [`relax_structural`]).
+    /// without its siblings and `:nth-*` (see [`relax_structural`]).
     struct_check: bool,
 }
 
@@ -632,9 +636,8 @@ struct Hit<'d> {
 /// selector.
 #[derive(Default)]
 struct RelaxCache {
-    /// Relaxed selectors (`true`: [`relax_structural`] as well; `None`:
-    /// that says nothing).
-    selectors: HashMap<(usize, u32, u32, bool), Option<Selector>>,
+    /// Relaxed selectors (`true`: [`relax_structural`] as well).
+    selectors: HashMap<(usize, u32, u32, bool), Selector>,
     /// Whether a compound of one matches the changed element
     /// ([`Marker::changed_at`]).
     anchors: HashMap<(usize, u32, u32, u32), bool>,
@@ -647,22 +650,21 @@ impl RelaxCache {
         r: &SelRef,
         structural: bool,
         all: &Changed,
-    ) -> Option<&Selector> {
+    ) -> &Selector {
         let key = (
             std::ptr::from_ref(sheet) as usize,
             r.rule,
             r.sel,
             structural,
         );
-        let relaxed = self.selectors.entry(key).or_insert_with(|| {
+        self.selectors.entry(key).or_insert_with(|| {
             let sel = all.relax(&sheet.rules[r.rule as usize].selectors[r.sel as usize]);
             if structural {
                 relax_structural(&sel)
             } else {
-                Some(sel)
+                sel
             }
-        });
-        relaxed.as_ref()
+        })
     }
 }
 
@@ -900,7 +902,7 @@ impl Deps {
                     // `<body>` on each insertion). Inside `:has()` the
                     // relaxed selector still depends on the tree: features
                     // only.
-                    let narrow = o != pos::HAS && relax_structural(sel).is_some();
+                    let narrow = o != pos::HAS && subject.exact;
                     self.structural_self_targets.add_struct(subject, narrow);
                     // The subject is that element or one of its siblings.
                     // Inside a subject compound's `:has()` the subject is
@@ -938,7 +940,7 @@ impl Deps {
                         self.structural_desc
                             .entry(filter)
                             .or_default()
-                            .add_struct(subject, relax_structural(sel).is_some());
+                            .add_struct(subject, subject.exact);
                     }
                 }
             }
@@ -1305,7 +1307,7 @@ impl<'a> Marker<'a> {
             let mut check = |r: &SelRef| {
                 if r.struct_check {
                     let sel = cache.relaxed(t.sheet, r, true, &self.changed);
-                    return sel.is_none_or(|sel| self.mctx.matches(sel, n));
+                    return self.mctx.matches(sel, n);
                 }
                 if !r.exact {
                     return true;
@@ -1323,10 +1325,8 @@ impl<'a> Marker<'a> {
                         Some(&known) => known,
                         None => {
                             let sel = cache.relaxed(t.sheet, r, false, &self.changed);
-                            let matches = sel.is_none_or(|sel| {
-                                let compound = &sel.compounds[r.compound as usize];
-                                self.mctx.match_compound_relaxed(compound, at)
-                            });
+                            let compound = &sel.compounds[r.compound as usize];
+                            let matches = self.mctx.match_compound_relaxed(compound, at);
                             cache.anchors.insert(key, matches);
                             matches
                         }
@@ -1335,9 +1335,8 @@ impl<'a> Marker<'a> {
                         return false;
                     }
                 }
-                cache
-                    .relaxed(t.sheet, r, false, &self.changed)
-                    .is_none_or(|sel| self.mctx.matches(sel, n))
+                let sel = cache.relaxed(t.sheet, r, false, &self.changed);
+                self.mctx.matches(sel, n)
             };
             let mut bucket = |f: u64| {
                 t.targets
@@ -1466,9 +1465,7 @@ impl<'a> Marker<'a> {
             r.compound,
         );
         if !self.has_ancs.contains_key(&key) {
-            let Some(sel) = cache.relaxed(h.sheet, r, false, &self.changed) else {
-                return;
-            };
+            let sel = cache.relaxed(h.sheet, r, false, &self.changed);
             // The tree may have changed as well.
             let settled = |compound: &[Simple]| -> Vec<Simple> {
                 let kept = compound.iter().filter(|s| !structural(s));

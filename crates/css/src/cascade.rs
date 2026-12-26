@@ -8305,7 +8305,10 @@ mod tests {
         // Whatever happens in whatever order, together or not.
         let css = "body:has(.modal) * { color: red } div:has(+ .b) span { top: 1px }
             div.a:has(.b) span { left: 2px } div:not(:has(.a)) > span { right: 3px }
-            html:has(span:nth-child(2)) .c { width: 4px }";
+            html:has(span:nth-child(2)) .c { width: 4px }
+            .a + div span { height: 5px } .b ~ * > .c { top: 6px } div:last-child .c { left: 7px }
+            body > .a:first-child > :nth-child(2) { right: 8px } .a + .b + div * { order: 3 }
+            div:not(.a + div) > .c { z-index: 4 } :is(.b ~ div, .a) > span:only-child { flex-grow: 5 }";
         f.sheets = vec![f.engine.parse_stylesheet(css, &base, &[])];
         let mut map = f.compute();
         let mut seed = 7u32;
