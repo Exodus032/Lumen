@@ -76,6 +76,7 @@ pub mod geom;
 pub mod image;
 pub mod integrity;
 pub mod layout;
+pub mod mathfont;
 pub mod matrix;
 pub mod media;
 pub mod msg;

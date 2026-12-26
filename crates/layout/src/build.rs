@@ -507,6 +507,10 @@ impl<'a> Builder<'a> {
         {
             return None;
         }
+        // (With scripting on it holds raw text.)
+        if self.doc.scripting && self.doc.element(id).is_some_and(|e| e.is("noscript")) {
+            return None;
+        }
         self.styles.get(id).cloned()
     }
 
@@ -575,7 +579,9 @@ impl<'a> Builder<'a> {
                 // Until the image is in, `width`/`height` attributes give its
                 // ratio (HTML maps them to `aspect-ratio: auto w / h`).
                 let attr = |n: &str| {
-                    e.attr(n)
+                    self.doc
+                        .element(self.doc.size_source(id))?
+                        .attr(n)
                         .and_then(|v| v.trim().parse::<f32>().ok())
                         .filter(|v| *v > 0.0)
                 };
@@ -669,8 +675,9 @@ impl<'a> Builder<'a> {
             "embed" | "object" => match self.doc.embedded(id) {
                 Some(Embedded::Nothing) if e.is("object") => return None,
                 Some(Embedded::Nothing) => (0.0, 0.0),
-                Some(Embedded::Image(_)) => {
+                Some(kind @ (Embedded::Image(_) | Embedded::Svg(_))) => {
                     let image = self.images.get(&id).cloned();
+                    let framed = matches!(kind, Embedded::Svg(_));
                     let natural = image.as_ref().map_or(Some((0.0, 0.0)), |i| {
                         i.natural_size.then_some((i.width as f32, i.height as f32))
                     });
@@ -679,7 +686,8 @@ impl<'a> Builder<'a> {
                         .filter(|i| !i.natural_size && i.height > 0)
                         .map(|i| i.width as f32 / i.height as f32);
                     return Some(Replaced {
-                        image,
+                        // (Its frame draws it.)
+                        image: image.filter(|_| !framed),
                         natural,
                         ratio,
                         video: None,
@@ -726,7 +734,7 @@ impl<'a> Builder<'a> {
     ) -> NodeId {
         let (from, to, fill) = control::bar(e);
         let value = match fill {
-            BarFill::Accent | BarFill::Good => PseudoElement::BarValue,
+            BarFill::Accent | BarFill::Busy | BarFill::Good => PseudoElement::BarValue,
             BarFill::Fair => PseudoElement::BarFair,
             BarFill::Poor => PseudoElement::BarPoor,
         };
@@ -1239,6 +1247,24 @@ impl<'a> Builder<'a> {
             };
             return control::build(&mut cx, id, e, style, kind, ts);
         }
+        if crate::math::is_math(e) {
+            self.first_line = None;
+            self.first_letter = None;
+            let role = Role {
+                in_flow_parent: parent == ParentKind::Flow,
+                replaced: false,
+            };
+            let ts = self.taffy_style(style, Inner::Flow, role);
+            let math = crate::math::Math {
+                doc: self.doc,
+                style: &|id| self.style(id),
+                text: self.text,
+            };
+            let kind = BoxKind::Math(Box::new(math.layout(id, e, style)));
+            return self
+                .tree
+                .push(BoxNode::new(kind, Some(id), style.clone(), ts));
+        }
         if (e.is("progress") || e.is("meter")) && e.namespace == Namespace::Html {
             return self.build_bar(id, e, style, parent);
         }
@@ -1595,10 +1621,10 @@ impl<'a> Builder<'a> {
         let mut s = ComputedStyle::inherit_from(marker);
         s.display = Display::InlineBlock;
         let (w, h) = match style.list_style_image.as_deref()? {
-            BorderImageSource::Url(url) => {
+            BorderImageSource::Url(url, density) => {
                 let image = self.css_images?.get(url)?;
                 s.background_image = Some(url.clone());
-                (image.width as f32, image.height as f32)
+                (image.width as f32 / density, image.height as f32 / density)
             }
             BorderImageSource::Gradient(gradient) => {
                 s.background_gradients = Arc::from([Arc::new(GradientLayer {
@@ -2139,7 +2165,8 @@ impl<'a> Builder<'a> {
                         .push_br(child, &style);
                     return;
                 }
-                let replaced = self.replaced(child, e, &style).is_some()
+                let replaced = crate::math::is_math(e)
+                    || self.replaced(child, e, &style).is_some()
                     || self.control(e, &style).is_some()
                     || e.namespace == Namespace::Html && (e.is("progress") || e.is("meter"));
                 if style.display == Display::Inline && !replaced && !is_out_of_flow(&style) {

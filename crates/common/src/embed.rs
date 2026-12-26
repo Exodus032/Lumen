@@ -9,6 +9,8 @@ pub enum Embedded {
     Image(Url),
     /// A document of its own.
     Frame(Url),
+    /// The same, an SVG: its size is that of the picture.
+    Svg(Url),
     /// Nothing Lumen can show: an `<object>` shows its children.
     Nothing,
 }
@@ -74,7 +76,9 @@ impl Document {
                 }
             }
         };
-        Some(if crate::image::type_supported(&mime) {
+        Some(if mime == "image/svg+xml" {
+            Embedded::Svg(url)
+        } else if crate::image::type_supported(&mime) {
             Embedded::Image(url)
         } else if matches!(
             mime.as_str(),
@@ -111,11 +115,12 @@ mod tests {
             match doc.embedded(object).unwrap() {
                 Embedded::Image(_) => "image",
                 Embedded::Frame(_) => "frame",
+                Embedded::Svg(_) => "svg",
                 Embedded::Nothing => "nothing",
             }
         };
         assert_eq!(what(&[("data", "a.png")]), "image");
-        assert_eq!(what(&[("data", "x"), ("type", "image/svg+xml")]), "image");
+        assert_eq!(what(&[("data", "x"), ("type", "image/svg+xml")]), "svg");
         assert_eq!(what(&[("data", "a/b.pdf")]), "frame");
         assert_eq!(what(&[("data", "page")]), "frame");
         assert_eq!(what(&[("data", "a.swf")]), "nothing");

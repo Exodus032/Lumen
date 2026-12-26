@@ -4273,6 +4273,8 @@ struct Flags {
     areas: Option<Arc<GridAreas>>,
     /// Further `background-image` layers (computed in `finish`).
     image_extras: Option<Arc<layers::ImageExtras>>,
+    /// `LayerGeometry::density` of the first URL layer.
+    image_density: f32,
     /// Background geometry longhands given as lists (position-x,
     /// position-y, size, repeat), for layers after the first.
     bg_lists: [Option<Arc<[Value]>>; 4],
@@ -5007,6 +5009,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                 areas: None,
                 gradient: None,
                 image_extras: None,
+                image_density: 1.0,
                 bg_lists: [None, None, None, None],
                 transform_parts: [None, None, None, None],
                 motion_parts: [None, None, None, None],
@@ -6477,6 +6480,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
         if prop == Prop::BackgroundImage {
             self.f.image_extras = None;
+            self.f.image_density = 1.0;
             self.f.gradient = None;
         }
         match prop {
@@ -6732,7 +6736,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             (P::ScrollbarWidth, V::ScrollbarWidth(x)) => self.s.scrollbar_width = *x,
             (P::BorderImageSource, V::BorderImageSource(spec)) => {
                 let source = spec.as_ref().map(|s| match s {
-                    layers::ImageSpec::Url(url) => BorderImageSource::Url((**url).clone()),
+                    layers::ImageSpec::Url(url) => self.image_source(url),
                     layers::ImageSpec::Gradient(g) => BorderImageSource::Gradient(self.gradient(g)),
                 });
                 self.border_image_mut().source = source;
@@ -6913,7 +6917,16 @@ impl<'b, 'a> Builder<'b, 'a> {
                 self.s.set_color_origin(ColorSlot::BackgroundColor, origin);
             }
             (P::BackgroundImage, V::Image(u, g, extras)) => {
-                self.s.background_image = u.as_deref().cloned();
+                let ratio = self.ctx.media.device_pixel_ratio;
+                let (url, density) = match u {
+                    Some(u) => {
+                        let (url, density) = u.pick(ratio);
+                        (Some((**url).clone()), density)
+                    }
+                    None => (None, 1.0),
+                };
+                self.s.background_image = url;
+                self.f.image_density = density;
                 self.s.background_layers = Arc::from([]);
                 self.s.background_gradients = Arc::from([]);
                 self.f.gradient = g.clone();
@@ -7179,7 +7192,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             (P::ListStyleImage, V::BorderImageSource(spec)) => {
                 self.s.list_style_image = spec.as_ref().map(|s| {
                     Arc::new(match s {
-                        layers::ImageSpec::Url(url) => BorderImageSource::Url((**url).clone()),
+                        layers::ImageSpec::Url(url) => self.image_source(url),
                         layers::ImageSpec::Gradient(g) => {
                             BorderImageSource::Gradient(self.gradient(g))
                         }
@@ -7429,6 +7442,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                     position_y: pos(&gs.y),
                     repeat_x: gs.repeat.0,
                     repeat_y: gs.repeat.1,
+                    density: 1.0,
                 }
             }
             None => self.layer_geometry_at(spec.index),
@@ -7512,6 +7526,12 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
     }
 
+    /// The image `url` names on this screen.
+    fn image_source(&self, url: &layers::ImageUrl) -> BorderImageSource {
+        let (url, density) = url.pick(self.ctx.media.device_pixel_ratio);
+        BorderImageSource::Url((**url).clone(), density)
+    }
+
     /// Geometry given with a `background` shorthand layer.
     fn own_layer_geometry(&self, gs: &layers::LayerGeomSpec) -> LayerGeometry {
         let pos = |p: &layers::PosSpec| layers::computed_position(p.from_end, self.lp(&p.len));
@@ -7521,6 +7541,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             position_y: pos(&gs.y),
             repeat_x: gs.repeat.0,
             repeat_y: gs.repeat.1,
+            density: 1.0,
         }
     }
 
@@ -7643,12 +7664,17 @@ impl<'b, 'a> Builder<'b, 'a> {
             let layers: Vec<ImageLayer> = extras
                 .layers
                 .iter()
-                .map(|l| ImageLayer {
-                    url: (*l.url).clone(),
-                    geometry: match &l.geometry {
+                .map(|l| {
+                    let (url, density) = l.url.pick(self.ctx.media.device_pixel_ratio);
+                    let mut geometry = match &l.geometry {
                         Some(gs) => self.own_layer_geometry(gs),
                         None => self.layer_geometry_at(l.index),
-                    },
+                    };
+                    geometry.density = density;
+                    ImageLayer {
+                        url: (**url).clone(),
+                        geometry,
+                    }
                 })
                 .collect();
             // The first URL layer takes its own entry of the lists.
@@ -7657,6 +7683,11 @@ impl<'b, 'a> Builder<'b, 'a> {
                 self.s.background_geometry = (g != LayerGeometry::INITIAL).then(|| Arc::new(g));
             }
             self.s.background_layers = layers.into();
+        }
+        // (After the longhands, which know nothing of it.)
+        let density = self.f.image_density;
+        if self.s.background_geometry().density != density {
+            set_geometry(&mut self.s.background_geometry, |g| g.density = density);
         }
         if let Some(specs) = self.f.gradient.take() {
             self.s.background_gradients = specs

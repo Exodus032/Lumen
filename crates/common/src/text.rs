@@ -492,6 +492,18 @@ pub trait TextSystem: Send + Sync {
     /// Rasterize a glyph; `None` for empty glyphs (e.g. space).
     fn rasterize_glyph(&self, key: &GlyphKey) -> Option<Arc<GlyphImage>>;
 
+    /// The advance of a glyph at `size` px, for glyphs no text shapes to.
+    fn glyph_advance(&self, font: FontKey, glyph_id: u16, size: f32) -> Option<f32> {
+        let _ = (font, glyph_id, size);
+        None
+    }
+
+    /// What the font of a glyph says about formulas (its `MATH` table).
+    fn math_font(&self, font: FontKey) -> Option<Arc<crate::mathfont::MathFont>> {
+        let _ = font;
+        None
+    }
+
     /// Outline of a glyph in font units (canvas `strokeText`); `None` when
     /// the face has no outline (bitmap color glyphs) or the system cannot
     /// provide outlines.

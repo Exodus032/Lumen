@@ -1035,8 +1035,8 @@ fn refresh_header_reload_waits_the_minimum_and_stop_cancels() {
     let fetcher = MapFetcher::new().with_response(page, response);
     let h = Harness::new(
         Arc::new(fetcher),
-        // The header comes first, so the meta (to elsewhere) is ignored.
-        vec![refresh_page(page, "0; url=/elsewhere")],
+        // The meta (to elsewhere) would come later, so it is ignored.
+        vec![refresh_page(page, "5; url=/elsewhere")],
     );
     h.navigate(page);
     h.until_loaded();

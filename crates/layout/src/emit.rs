@@ -11,8 +11,8 @@ use lumen_common::layout::{
     TextControlGeometry, TextFragment, VideoFragment, layout_unit, overflow_areas,
 };
 use lumen_common::style::{
-    BorderStyle, ComputedStyle, ContainerSize, ContainerType, CornerRadius, Direction, Display,
-    FlexDirection, GapRule, ListStyleType, Overflow, Position,
+    BorderStyle, Color, ColorScheme, ComputedStyle, ContainerSize, ContainerType, CornerRadius,
+    Direction, Display, FlexDirection, GapRule, ListStyleType, Overflow, Position,
 };
 use lumen_common::text::FontMetrics;
 use taffy::NodeId;
@@ -320,7 +320,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn push(&mut self, parent: Option<FragmentId>, fragment: Fragment) -> FragmentId {
+    pub(crate) fn push(&mut self, parent: Option<FragmentId>, fragment: Fragment) -> FragmentId {
         let id = self.frags.push(fragment);
         if let Some(p) = parent {
             self.frags.get_mut(p).children.push(id);
@@ -451,6 +451,12 @@ impl<'a> Emitter<'a> {
         match &kind {
             BoxKind::Inline(ic) => self.emit_lines(ic, frag, cx, cy, content_w),
             BoxKind::Control(cb) => self.emit_control(cb, frag, origin, &layout),
+            BoxKind::Math(math) => {
+                // (On its own line it is in the middle.)
+                let block = self.tree.nodes[idx].style.display == Display::Block;
+                let room = if block { content_w - math.width } else { 0.0 };
+                self.emit_math(math, frag, cx + (room / 2.0).max(0.0), cy + math.ascent);
+            }
             BoxKind::Columns(cd) if self.colmap.is_none() => {
                 self.emit_columns(cd, frag, origin, &layout, &children);
             }
@@ -937,6 +943,35 @@ impl<'a> Emitter<'a> {
             self.emit_rows(list, cb.scroll.y, frag, cx, cy, content_w, content_h);
             return;
         }
+        if !cb.ticks.is_empty() {
+            let mut style = ComputedStyle::inherit_from(&self.frags.get_mut(frag).style);
+            style.background_color = match style.color_scheme {
+                ColorScheme::Light => Color::rgb(0x10, 0x10, 0x10),
+                ColorScheme::Dark => Color::WHITE,
+            };
+            let style = Arc::new(style);
+            // (Chrome's places: a little before the middle of the thumb.)
+            const THUMB: f32 = 16.0;
+            for &at in &cb.ticks {
+                let at = if cb.rtl { 1.0 - at } else { at };
+                let x = cx + THUMB / 2.0 - 3.0 + (content_w - THUMB).max(0.0) * at;
+                self.push(
+                    Some(frag),
+                    Fragment {
+                        node: None,
+                        style: style.clone(),
+                        rect: Rect::new(x.floor(), (cy + content_h / 2.0).floor() + 7.0, 1.0, 4.0),
+                        border: EdgeSizes::ZERO,
+                        padding: EdgeSizes::ZERO,
+                        kind: FragmentKind::Box,
+                        margin: EdgeSizes::ZERO,
+                        sub: [0; 4],
+                        children: Vec::new(),
+                    },
+                );
+            }
+            return;
+        }
         let text_h = cb.inner.map_or(cb.strut.line_height, |i| {
             self.tree.node(i).layout.size.height
         });
@@ -1232,7 +1267,7 @@ impl<'a> Emitter<'a> {
         cx: f32,
         content_w: f32,
     ) {
-        let a = marker.shaped.metrics.ascent.round() as i32;
+        let a = marker.shaped.metrics.ascent.round().min(1e7) as i32;
         let offset = a * 2 / 3;
         let size = ((offset + 1) / 2) as f32;
         let gap = (offset + 7) as f32;

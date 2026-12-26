@@ -9,6 +9,7 @@ use fontdb::{Database, Family, Query, Source, Stretch, Style, Weight};
 use harfrust::{
     Buffer, Direction as HbDirection, Feature, Language, ShapeOptions, ShapePlan, ShaperFont,
 };
+use lumen_common::mathfont::MathFont;
 use lumen_common::style::{
     Direction, FontFace, FontFamily, FontMetricOverrides, FontStyle, font_rank,
 };
@@ -16,9 +17,9 @@ use lumen_common::text::{
     ControlCharWidths, FontCaps, FontDescriptor, FontKey, FontMetrics, FontScope, FontScript,
     FontSettings, GlyphImage, GlyphKey, GlyphOutline, OutlineVerb, ShapedGlyph, ShapedText,
 };
-use skrifa::font::Blob;
 use skrifa::font::glyph::outline::DrawOptions;
 use skrifa::font::variation::Variation;
+use skrifa::font::{Blob, Kind, Source as FontData};
 use skrifa::raw::{FontRef, TableProvider};
 use skrifa::string::StringId;
 use skrifa::{DrawMemory, Font, GlyphId, HintOptions, PathSink, RasterTarget, ScalerFont, Tag};
@@ -216,6 +217,8 @@ pub(crate) struct FontState {
     runs: Vec<FontRun>,
     /// Per-character memo of the full-font scan in `last_resort`.
     last_resort: HashMap<char, Option<fontdb::ID>>,
+    /// The last answer of [`Self::math_font`].
+    math_font: Option<(FontKey, Option<Arc<MathFont>>)>,
     buffer: Option<Buffer>,
     /// Web fonts per document scope (empty without `@font-face`).
     web: HashMap<FontScope, Vec<WebFace>>,
@@ -251,6 +254,7 @@ impl FontState {
             scalers: VecDeque::new(),
             runs: Vec::new(),
             last_resort: HashMap::new(),
+            math_font: None,
             buffer: None,
             web: HashMap::new(),
             web_faces: HashMap::new(),
@@ -1374,6 +1378,37 @@ impl FontState {
     // ---- rasterization ----------------------------------------------------
 
     /// Glyph outline in font units (canvas `strokeText`).
+    /// The advance of a glyph at `size` px.
+    pub(crate) fn advance(&self, key: FontKey, glyph_id: u16, size: f32) -> Option<f32> {
+        let face = self.face(key)?;
+        let units = f32::from(face.font.units_per_em().max(1));
+        let glyph = GlyphId::new(u32::from(glyph_id));
+        let wide = face.font.glyph_metrics().h_advance(glyph);
+        Some(wide * size * face.overrides.size_adjust / units)
+    }
+
+    /// The `MATH` table of the face `key` (the last one asked for is kept).
+    pub(crate) fn math_font(&mut self, key: FontKey) -> Option<Arc<MathFont>> {
+        if let Some((of, table)) = &self.math_font
+            && *of == key
+        {
+            return table.clone();
+        }
+        let face = self.face(key)?;
+        let units = face.font.units_per_em();
+        // (`tables()` only knows the tables skrifa itself reads.)
+        let file = match (face.font.source(), face.font.kind()) {
+            (FontData::Blob(data), Kind::Sfnt(_, index)) => FontRef::from_index(data, index).ok(),
+            _ => None,
+        };
+        let table = file
+            .and_then(|f| f.data_for_tag(Tag::new(b"MATH")))
+            .and_then(|t| MathFont::new(t.as_bytes(), units))
+            .map(Arc::new);
+        self.math_font = Some((key, table.clone()));
+        table
+    }
+
     pub(crate) fn outline(&mut self, key: FontKey, glyph_id: u16) -> Option<GlyphOutline> {
         let face = self.face(key)?;
         let adjust = face.overrides.size_adjust.max(f32::MIN_POSITIVE);

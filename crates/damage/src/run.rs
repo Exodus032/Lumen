@@ -19,6 +19,28 @@ const BATCH: u64 = 256;
 /// Kinds of findings after which a run ends.
 const ENOUGH: usize = 40;
 
+/// The cycles this thread has run for.
+#[cfg(windows)]
+fn thread_cycles() -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+    }
+    let mut cycles = 0;
+    // SAFETY: the pseudo handle of this thread is always valid, and `cycles`
+    // is a place for the number.
+    unsafe { QueryThreadCycleTime(GetCurrentThread(), &raw mut cycles) };
+    cycles
+}
+
+/// Nanoseconds, where there is no such count.
+#[cfg(not(windows))]
+fn thread_cycles() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
 /// A test of one of the two lengths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Length {
@@ -284,24 +306,22 @@ impl Run {
         self.report(done, start.elapsed(), endless);
     }
 
-    /// Reads each sample again and again for a second; the shortest time
-    /// counts.
+    /// Reads each sample again and again for a second; the least work counts.
+    /// It is measured in cycles of this thread, so other programs change
+    /// little.
     fn speed(self: Arc<Run>) {
         let stack = self.check.stack;
         let measure = move || {
             for (i, sample) in self.check.samples.iter().enumerate() {
-                let mut best = Duration::MAX;
+                let mut best = u64::MAX;
                 let start = Instant::now();
                 while start.elapsed() < Duration::from_secs(1) {
-                    let began = Instant::now();
+                    let began = thread_cycles();
                     (self.reader)(sample);
-                    best = best.min(began.elapsed());
+                    best = best.min(thread_cycles() - began);
                 }
                 let (name, bytes) = (self.name, sample.len());
-                println!(
-                    "{name} {i}: {bytes} bytes, {:.2} us",
-                    best.as_secs_f64() * 1e6
-                );
+                println!("{name} {i}: {bytes} bytes, {best} cycles");
             }
         };
         let thread = std::thread::Builder::new().stack_size(stack).spawn(measure);

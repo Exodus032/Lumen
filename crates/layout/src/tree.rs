@@ -81,6 +81,8 @@ pub(crate) enum BoxKind {
     /// Form control (`<input>` except `hidden`, `<textarea>`, `<select>`):
     /// an atomic, replaced-like box with an anonymous inner text box.
     Control(Box<ControlBox>),
+    /// A `<math>`, laid out already ([`crate::math`]).
+    Math(Box<crate::math::MathBox>),
     /// Table wrapper box: captions plus the table grid box (our table layout).
     TableWrapper,
     /// Table grid box: row groups → rows → cells (our table layout).
@@ -386,6 +388,7 @@ impl BoxTree {
                 BoxKind::Inline(_) => inline::compute_inline(tree, id, inputs, ctx),
                 BoxKind::Replaced(_) => compute_replaced(tree, id, inputs),
                 BoxKind::Control(_) => control::compute_control(tree, id, inputs),
+                BoxKind::Math(_) => compute_math(tree, id, inputs),
                 BoxKind::TableWrapper => table::compute_wrapper(tree, id, inputs),
                 BoxKind::Table(_) => table::compute_table(tree, id, inputs),
                 BoxKind::Columns(_) => crate::columns::compute_columns(tree, id, inputs, ctx),
@@ -444,6 +447,24 @@ impl BoxTree {
             output
         })
     }
+}
+
+/// The box of a formula: as large as that, unless its style says otherwise.
+fn compute_math(tree: &mut BoxTree, id: NodeId, inputs: TaffyInput) -> LayoutOutput {
+    let node = tree.node(id);
+    let BoxKind::Math(math) = &node.kind else {
+        unreachable!("compute_math on another box")
+    };
+    let calc = |v, b| tree.resolve_calc_value(v, b);
+    let mut out = taffy::compute_leaf_layout(inputs, &node.taffy, calc, |known, _| taffy::Size {
+        width: known.width.unwrap_or(math.width),
+        height: known.height.unwrap_or(math.ascent + math.descent),
+    });
+    let basis = inputs.parent_size.width;
+    let above = node.taffy.border.resolve_or_zero(basis, calc).top
+        + node.taffy.padding.resolve_or_zero(basis, calc).top;
+    out.baselines.first = Some(above + math.ascent);
+    out
 }
 
 /// Sizing of replaced elements (CSS 2.2 §10.3.2 / §10.6.2 with the §10.4 constraints).

@@ -1,0 +1,22 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} li{width:120px;height:24px;background:#eee;margin:4px;list-style:none} .box{width:200px;height:50px;background:#cfc;margin:6px}</style></head><body>
+<ul id="list" style="padding:0"><li draggable="true" id="a">a</li><li draggable="true" id="b">b</li><li draggable="true" id="c">c</li></ul>
+<div id="move" class="box">move</div><div id="link" class="box">link</div><div id="none" class="box">none</div><div id="default" class="box">default</div>
+<div id="outer" class="box"><span id="inner">inner <b id="deep">deep</b></span></div>
+<p id="sel">selected words here</p><div id="stop" draggable="true" class="box">canceled</div>
+<div id="nodrag" draggable="false" class="box"><a id="in" href="#x">link inside</a></div>
+<script>
+let from=null,over=null;
+for(const t of ['dragstart','dragenter','dragleave','drop','dragend'])document.addEventListener(t,e=>{const x=e.dataTransfer;L([t+'@'+__desc(e.target),x.dropEffect,x.effectAllowed,[...x.types].join(),x.items.length,x.files.length,e.relatedTarget?__desc(e.relatedTarget):'-',t==='drop'?'-':e.buttons,e.bubbles,e.cancelable,e.composed].join(' '))});
+list.addEventListener('dragstart',e=>{from=e.target;e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('application/x-id',e.target.id);e.dataTransfer.items.add('<b>x</b>','text/html')});
+list.addEventListener('dragover',e=>{e.preventDefault();const li=e.target.closest('li');over=li});;
+list.addEventListener('drop',e=>{e.preventDefault();if(over&&from&&over!==from)over.after(from);L('got '+e.dataTransfer.getData('application/x-id')+' '+e.dataTransfer.getData('text/html')+' '+[...list.children].map(x=>x.id))});
+for(const k of ['move','link','none'])document.getElementById(k).addEventListener('dragover',e=>{e.preventDefault();e.dataTransfer.dropEffect=k});
+document.getElementById('default').addEventListener('dragover',e=>e.preventDefault());
+for(const t of ['dragenter','dragover'])outer.addEventListener(t,e=>e.preventDefault());
+document.getElementById('stop').addEventListener('dragstart',e=>e.preventDefault());
+document.addEventListener('dragstart',e=>{if(e.target.id==='sel'||e.target.nodeType===3)L('text '+JSON.stringify(e.dataTransfer.getData('text/plain')))});
+const drag=(from,...to)=>[{down:from},{move:from,fx:.7},{move:from,fx:.9},...to.flatMap(t=>[{move:t},{move:t,fx:.6}]),{up:to[to.length-1]},{eval:"[...list.children].map(x=>x.id).join()"}];
+window.__steps=[...drag('#a','#b','#c'),...drag('#b','#move'),...drag('#b','#link'),...drag('#c','#none'),...drag('#c','#default'),...drag('#b','#outer','#deep','#inner'),
+ ...drag('#stop','#move'),...drag('#in','#default'),...drag('#in','#link'),
+ {eval:"getSelection().setBaseAndExtent(sel.firstChild,0,sel.firstChild,14)+''"},{down:'#sel',fx:.02},{move:'#sel',fx:.03},{move:'#sel',fx:.05},{move:'#default'},{move:'#default',fx:.6},{up:'#default'}];
+</script></body></html>
