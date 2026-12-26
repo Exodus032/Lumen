@@ -442,11 +442,17 @@ impl JsContext {
                     },
                 );
                 let n = natives::install(&ctx, &shared)?;
-                n.set("primordials", natives::primordials(&ctx)?)?;
+                let code = crate::code::cache(&shared);
+                n.set("primordials", natives::primordials(&ctx, code)?)?;
                 ctx.globals().set("__lumenNatives", n)?;
-                let mut opts = EvalOptions::default();
-                opts.filename = Some("lumen:prelude".to_owned());
-                let i: Object = ctx.eval_with_options(PRELUDE_MIN.as_str(), opts)?;
+                let i = Object::from_value(crate::code::run_own(
+                    &ctx,
+                    code,
+                    "prelude",
+                    PRELUDE_MIN.as_str(),
+                    true,
+                    None,
+                )?)?;
                 natives::sync_policies(&ctx, &shared);
                 let enforced = shared.with_doc(|d| shared.trusted.of(d).required_by.is_some());
                 if enforced {
@@ -666,7 +672,7 @@ impl JsContext {
         self.run_with(self.shared.limits.script_timeout, |ctx, i| {
             self.call::<_, ()>(ctx, i, "syncFrames", ());
             let result = if let Some(digest) = strip {
-                eval_stripped(ctx, source, &file, digest).map(drop)
+                eval_stripped(ctx, &self.shared, source, &file, digest).map(drop)
             } else {
                 let t0 = std::time::Instant::now();
                 // Compiled on a helper thread (inline parser scripts).
@@ -1087,12 +1093,16 @@ impl Drop for JsContext {
             for id in realms.windows_made_by(self.shared.doc_id) {
                 stand_for_foreign(&other, id);
             }
+            enter(&self.shared, &self.context, |ctx| {
+                realms.code.sweep(&ctx, |doc| realms.lives(doc))
+            });
             return;
         }
         // The last document ends the runtime. Script of documents that are
         // gone may have given the platform values since.
         enter(&self.shared, &self.context, |ctx| {
             realms.forget_windows(|_, _| true);
+            realms.code.clear(&ctx);
             for realm in realms.all() {
                 realm.release_values(&ctx);
             }
@@ -1127,14 +1137,21 @@ pub(crate) const JS_EVAL_FLAG_STRIP_SOURCE: u32 = rquickjs::qjs::JS_EVAL_FLAG_UN
 #[allow(unsafe_code)]
 fn eval_stripped<'js>(
     ctx: &Ctx<'js>,
+    s: &Shared,
     source: &str,
     file: &str,
     digest: u64,
 ) -> rquickjs::Result<Value<'js>> {
     use rquickjs::qjs;
     let t0 = std::time::Instant::now();
+    // Another realm of this runtime has run it.
+    let known = crate::precompile::key(file, source.len(), digest, true);
+    let code = crate::code::cache(s);
+    if let Some(obj) = code.and_then(|(code, doc)| code.script(ctx, known, doc)) {
+        return run_bytecode(ctx, obj);
+    }
     let precompiled = crate::precompile::any()
-        .then(|| crate::precompile::take(crate::precompile::key(file, source.len(), digest, true)))
+        .then(|| crate::precompile::take(known))
         .flatten();
     // Large scripts: compiled bytecode from an earlier load (code_cache.rs).
     let key = crate::code_cache::key(file, source.len(), digest);
@@ -1211,6 +1228,9 @@ fn eval_stripped<'js>(
             ("compile", obj)
         }
     };
+    if let Some((code, doc)) = code {
+        code.keep_script(ctx, known, doc, obj);
+    }
     let loaded = std::time::Instant::now();
     let ret = run_bytecode(ctx, obj);
     if *crate::profile::TRACE {
@@ -2168,6 +2188,8 @@ impl ScriptContext for JsContext {
         {
             return;
         }
+        let realms = self.shared.realms.clone();
+        self.run(|ctx, _| realms.code.sweep(ctx, |doc| realms.lives(doc)));
         self.runtime.run_gc();
         // Finalization callbacks queued by the collection recycle detached
         // subtrees; run them now and collect what they let go.
@@ -2194,7 +2216,8 @@ impl ScriptContext for JsContext {
 
     fn heap_bytes(&self) -> usize {
         let own = usize::try_from(self.runtime.memory_usage().malloc_size).unwrap_or(0);
-        own + self.shared.workers.borrow().heap_bytes()
+        // (The realms of one runtime have a share each: they are added up.)
+        own / self.shared.realms.living().max(1) + self.shared.workers.borrow().heap_bytes()
     }
 
     fn register_import_map(&mut self, json: &str, base: &Url) {
@@ -2437,8 +2460,18 @@ fn declare_external<'js>(
     }
     // Module scripts are fetched with CORS.
     let cors = lumen_common::net::Credentials::SameOrigin;
-    s.stripped.borrow_mut().add(url, source, Some(cors));
-    Module::declare_without_source(ctx.clone(), url, source)
+    let digest = s.stripped.borrow_mut().add(url, source, Some(cors));
+    // (Never the key of a script.)
+    let key = !crate::precompile::key(url, source.len(), digest, true);
+    let code = crate::code::cache(s);
+    if let Some(module) = code.and_then(|(code, doc)| code.module(ctx, key, doc)) {
+        return module;
+    }
+    let module = Module::declare_without_source(ctx.clone(), url, source)?;
+    if let Some((code, doc)) = code {
+        code.keep_module(ctx, key, doc, &module);
+    }
+    Ok(module)
 }
 
 impl Loader for ModuleLoader {

@@ -584,6 +584,8 @@ pub(crate) struct RealmRegistry {
     pub collected: Cell<Option<(u32, Instant)>>,
     /// The windows script here can have, by browsing context.
     windows: RefCell<HashMap<u32, Window>>,
+    /// Compiled code for all of them.
+    pub code: crate::code::CodeCache,
 }
 
 /// The window of a browsing context, one object whatever it shows.
@@ -610,7 +612,25 @@ impl RealmRegistry {
             entries: RefCell::new(Vec::new()),
             collected: Cell::new(None),
             windows: RefCell::default(),
+            code: crate::code::CodeCache::default(),
         }
+    }
+
+    /// More than one realm lives here.
+    pub(crate) fn crowded(&self) -> bool {
+        self.contexts.borrow().len() > 1 && self.living() > 1
+    }
+
+    /// How many documents have a realm here.
+    pub(crate) fn living(&self) -> usize {
+        let contexts = self.contexts.borrow();
+        let live = contexts.values().filter_map(std::rc::Weak::upgrade);
+        live.filter(|s| !s.gone.get()).count()
+    }
+
+    /// Whether the document `doc` still has its realm.
+    pub(crate) fn lives(&self, doc: u32) -> bool {
+        self.shared_of_doc(doc).is_some_and(|s| !s.gone.get())
     }
 
     /// The window of the browsing context `id`.

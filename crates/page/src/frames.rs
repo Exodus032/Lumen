@@ -771,6 +771,11 @@ impl Engine {
         }
     }
 
+    /// Whether anybody can see the document.
+    pub(crate) fn seen(&self) -> bool {
+        self.visible && self.in_view.shown
+    }
+
     /// Whether the document gets rendering updates.
     pub(crate) fn renders(&self) -> bool {
         // (The first one has to be there when it scrolls into view.)
