@@ -82,6 +82,16 @@ impl Drop for AudioNatives {
 }
 
 impl AudioNatives {
+    /// What the user hears of the contexts.
+    pub(crate) fn set_muted(&self, muted: bool) {
+        let offline = self.offline_contexts.borrow();
+        for (id, context) in self.contexts.borrow().iter() {
+            if !offline.contains(id) {
+                context.send(AudioCommand::SetMuted { muted });
+            }
+        }
+    }
+
     /// Script blocks or worklet events wait for delivery.
     fn pending(&self) -> bool {
         if self.scripts.borrow().iter().any(|e| e.bridge.has_pending()) {
@@ -339,6 +349,8 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
         h.contexts.borrow_mut().insert(id, context);
         if offline {
             h.offline_contexts.borrow_mut().insert(id);
+        } else if sh.media.borrow().muted {
+            h.send(id, AudioCommand::SetMuted { muted: true });
         }
         id
     });

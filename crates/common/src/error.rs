@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::net_error::{BadCertificate, NetCode};
+
 /// Shared error type. Packages map their internal errors into one of these
 /// variants; the message is for humans (error pages, logs), not for matching.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,6 +17,12 @@ pub enum Error {
     External(String),
     /// DNS, connect, TLS or protocol failure.
     Network(String),
+    /// The server could not be reached, or not safely.
+    Connection(NetCode),
+    /// Its certificate is not good.
+    Certificate(Box<BadCertificate>),
+    /// A navigation's response became a download ([`crate::net::Divert`]).
+    Diverted,
     /// The operation exceeded its time budget.
     Timeout,
     /// A document's server answered with this error status and an empty body.
@@ -44,6 +52,9 @@ impl fmt::Display for Error {
             Error::UnsupportedScheme(s) => write!(f, "unsupported URL scheme: {s}"),
             Error::External(s) => write!(f, "an address of another program: {s}"),
             Error::Network(s) => write!(f, "network error: {s}"),
+            Error::Connection(code) => write!(f, "network error: {code}"),
+            Error::Certificate(bad) => write!(f, "network error: {}", bad.code),
+            Error::Diverted => f.write_str("saved as a file"),
             Error::Timeout => f.write_str("timed out"),
             Error::Status(code) => write!(f, "HTTP error {code}"),
             Error::TooLarge => f.write_str("resource too large"),

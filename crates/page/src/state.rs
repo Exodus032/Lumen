@@ -424,6 +424,7 @@ pub(crate) struct DocState {
     pub drag_operation: lumen_common::script::DragOperation,
     /// Find in page: query, matches and the active one (`None`: bar closed).
     pub find: Option<crate::find::FindState>,
+    pub(crate) misspelled: Option<Box<crate::spelling::Misspelled>>,
     /// The IME composition in progress (`ime.rs`).
     pub(crate) ime: Option<crate::ime::Composition>,
     /// The text of the IME event being dispatched (`event_text`).
@@ -744,6 +745,7 @@ impl DocState {
             drag_image: None,
             drag_operation: Default::default(),
             find: None,
+            misspelled: None,
             ime: None,
             ime_text: None,
             print_settings: None,

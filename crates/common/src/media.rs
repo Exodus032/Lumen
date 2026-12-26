@@ -864,6 +864,10 @@ pub enum AudioCommand {
     SetSink {
         sink: AudioSink,
     },
+    /// The user muted the page: it plays on, unheard.
+    SetMuted {
+        muted: bool,
+    },
     /// Attach a `ScriptProcessorNode`'s block exchange with the page.
     SetScriptProcessor {
         node: u32,

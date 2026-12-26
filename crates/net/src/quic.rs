@@ -727,23 +727,25 @@ pub(crate) fn quic_suite() -> quic::Suite {
     }
 }
 
-/// The TLS client config for QUIC: `roots` (the same trust store as the
-/// HTTP/1.1 path) and ALPN `h3`.
-pub(crate) fn tls_config(roots: Arc<rustls::RootCertStore>) -> rustls::ClientConfig {
+/// The TLS client config for QUIC: ALPN `h3`, certificates judged as on the
+/// HTTP/1.1 path.
+pub(crate) fn tls_config(certs: Arc<crate::certs::Verifier>) -> rustls::ClientConfig {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         // Chrome sends an ECH GREASE extension on every ClientHello;
         // `with_ech` also selects TLS 1.3 only, which is all QUIC uses.
         .with_ech(rustls::crypto::ring::hpke::grease_mode())
         .expect("ECH GREASE setup")
-        .with_root_certificates(roots)
+        .dangerous()
+        .with_custom_certificate_verifier(certs)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"h3".to_vec()];
     config.cert_decompressors = crate::tcp::cert_decompressors();
     config
 }
 
-fn random_bytes<const N: usize>() -> [u8; N] {
+/// From the system's generator.
+pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
     let provider = rustls::crypto::ring::default_provider();
     provider.secure_random.fill(&mut out).expect("system RNG");
@@ -2497,7 +2499,7 @@ mod tests {
             path: "/".into(),
             headers: Vec::new(),
             deadline: Instant::now() + Duration::from_secs(60),
-            tls: Arc::new(tls_config(Arc::new(rustls::RootCertStore::empty()))),
+            tls: crate::tcp::Tcp::new().quic_config(false),
         };
         (Connection::new(socket, request).unwrap(), peer)
     }

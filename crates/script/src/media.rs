@@ -22,10 +22,13 @@ use rquickjs::{Array, ArrayBuffer, Ctx, Function, Object, Result, Value};
 use crate::natives::{Nullable, js_bytes, node};
 use crate::shared::{MediaSlot, Shared};
 
-fn add_player(sh: &Shared, player: Box<dyn MediaPlayer>, element: Option<NodeId>) -> u32 {
+fn add_player(sh: &Shared, mut player: Box<dyn MediaPlayer>, element: Option<NodeId>) -> u32 {
     let surface = player.surface();
     let id = {
         let mut media = sh.media.borrow_mut();
+        if media.muted {
+            player.set_volume(1.0, true);
+        }
         let id = media.next_id;
         media.next_id = id.wrapping_add(1).max(1);
         media.players.insert(
@@ -35,6 +38,8 @@ fn add_player(sh: &Shared, player: Box<dyn MediaPlayer>, element: Option<NodeId>
                 element,
                 surface: surface.clone(),
                 seen: true,
+                volume: 1.0,
+                muted: false,
             },
         );
         id
@@ -405,8 +410,11 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                     volume: f64,
                     muted: bool|
      -> Result<()> {
-        if let Some(slot) = sh.media.borrow_mut().players.get_mut(&id) {
-            slot.player.set_volume(volume.clamp(0.0, 1.0), muted);
+        let mut media = sh.media.borrow_mut();
+        let silent = media.muted;
+        if let Some(slot) = media.players.get_mut(&id) {
+            (slot.volume, slot.muted) = (volume.clamp(0.0, 1.0), muted);
+            slot.player.set_volume(slot.volume, muted || silent);
         }
         Ok(())
     });
@@ -663,6 +671,15 @@ fn error_index(code: MediaErrorCode) -> u8 {
         MediaErrorCode::Network => 2,
         MediaErrorCode::Decode => 3,
         MediaErrorCode::SrcNotSupported => 4,
+    }
+}
+
+/// The user muted the page, or lets it be heard again.
+pub(crate) fn set_muted(shared: &Shared, muted: bool) {
+    let mut media = shared.media.borrow_mut();
+    media.muted = muted;
+    for slot in media.players.values_mut() {
+        slot.player.set_volume(slot.volume, slot.muted || muted);
     }
 }
 
