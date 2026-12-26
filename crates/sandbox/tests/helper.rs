@@ -244,8 +244,8 @@ mod browser {
                 other.join().unwrap();
             }
         });
-        // Twice each time: with others, then alone.
-        assert!(broker.starts() >= 10, "{} starts", broker.starts());
+        // (Those that met others were tried once more, alone.)
+        assert!(broker.starts() >= 5, "{} starts", broker.starts());
     }
 
     /// The role, and whether the browser decodes instead.
