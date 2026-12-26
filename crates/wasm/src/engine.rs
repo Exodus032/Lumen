@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rayon::ThreadPool;
 use wasmtime::{Collector, Config, Engine, OptLevel, RegallocAlgorithm};
@@ -22,18 +22,6 @@ pub fn engine() -> &'static Engine {
     ENGINE.get_or_init(|| Engine::new(&config()).expect("options this build has"))
 }
 
-/// Compiles in a third of the time code that takes up to twice as long. What
-/// it makes runs in [`engine`].
-pub(crate) fn hasty() -> &'static Engine {
-    static ENGINE: OnceLock<Engine> = OnceLock::new();
-    ENGINE.get_or_init(|| {
-        let mut c = config();
-        c.cranelift_opt_level(OptLevel::None);
-        c.cranelift_regalloc_algorithm(RegallocAlgorithm::SinglePass);
-        Engine::new(&c).expect("options this build has")
-    })
-}
-
 fn config() -> Config {
     let mut c = Config::new();
     c.epoch_interruption(true);
@@ -49,6 +37,8 @@ fn config() -> Config {
     c.wasm_memory64(true);
     c.wasm_threads(true);
     c.shared_memory(true);
+    // (There are only small ones, and code for them is smaller this way.)
+    c.table_lazy_init(false);
     c
 }
 
@@ -91,53 +81,91 @@ pub(crate) fn later(work: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// Run `work`, which may spread over several threads. They end soon after
-/// the last work.
-pub fn spread<R: Send>(work: impl FnOnce() -> R + Send) -> R {
-    static POOL: Mutex<Weak<ThreadPool>> = Mutex::new(Weak::new());
-    static LAST: Mutex<Option<(Arc<ThreadPool>, std::time::Instant)>> = Mutex::new(None);
-    let pool = {
-        let mut kept = lock(&POOL);
-        match kept.upgrade() {
-            Some(pool) => pool,
-            None => {
-                let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
-                let made = rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads.saturating_sub(1).clamp(1, 8))
-                    .thread_name(|_| "lumen-wasm".to_owned())
-                    .stack_size(4 << 20)
-                    .build();
-                let Ok(pool) = made else { return work() };
-                let pool = Arc::new(pool);
-                *kept = Arc::downgrade(&pool);
-                pool
+/// What compiles. It takes much memory, so it goes soon after the last work.
+struct Compilers {
+    pool: ThreadPool,
+    /// In haste: a third of the time for code that takes up to twice as long.
+    hasty: OnceLock<Engine>,
+    well: OnceLock<Engine>,
+}
+
+fn compilers() -> Option<Arc<Compilers>> {
+    static ALIVE: Mutex<Weak<Compilers>> = Mutex::new(Weak::new());
+    let mut alive = lock(&ALIVE);
+    if let Some(there) = alive.upgrade() {
+        return Some(there);
+    }
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.saturating_sub(1).clamp(1, 8))
+        .thread_name(|_| "lumen-wasm".to_owned())
+        .stack_size(4 << 20)
+        .build()
+        .ok()?;
+    let made = Arc::new(Compilers {
+        pool,
+        hasty: OnceLock::new(),
+        well: OnceLock::new(),
+    });
+    *alive = Arc::downgrade(&made);
+    Some(made)
+}
+
+/// They were used just now.
+fn keep(used: Arc<Compilers>) {
+    static LAST: Mutex<Option<(Arc<Compilers>, Instant)>> = Mutex::new(None);
+    const IDLE: Duration = Duration::from_secs(5);
+    let watched = lock(&LAST).replace((used, Instant::now())).is_some();
+    if watched {
+        return;
+    }
+    let wait = || {
+        loop {
+            std::thread::sleep(IDLE);
+            let mut last = lock(&LAST);
+            if last.as_ref().is_none_or(|l| l.1.elapsed() >= IDLE) {
+                let done = last.take();
+                drop(last);
+                drop(done);
+                return;
             }
         }
     };
-    let out = pool.install(work);
-    let idle = Duration::from_secs(5);
-    let running = lock(&LAST)
-        .replace((pool, std::time::Instant::now()))
-        .is_some();
-    if !running {
-        let wait = move || {
-            loop {
-                std::thread::sleep(idle);
-                let mut last = lock(&LAST);
-                if last.as_ref().is_none_or(|l| l.1.elapsed() >= idle) {
-                    let done = last.take();
-                    drop(last);
-                    drop(done);
-                    return;
-                }
-            }
-        };
-        let small = std::thread::Builder::new().stack_size(64 << 10);
-        if small.name("lumen-wasm-idle".into()).spawn(wait).is_err() {
-            lock(&LAST).take();
-        }
+    let small = std::thread::Builder::new().stack_size(64 << 10);
+    if small.name("lumen-wasm-idle".into()).spawn(wait).is_err() {
+        lock(&LAST).take();
     }
+}
+
+/// Run `work`, which may spread over several threads. They end soon after
+/// the last work.
+pub fn spread<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    let Some(there) = compilers() else {
+        return work();
+    };
+    let out = there.pool.install(work);
+    keep(there);
     out
+}
+
+/// The machine code of a valid module, for [`engine`]; `hastily`: rather soon
+/// than good.
+pub(crate) fn compiled(bytes: &[u8], hastily: bool) -> wasmtime::Result<Vec<u8>> {
+    let Some(there) = compilers() else {
+        return engine().precompile_module(bytes);
+    };
+    let which = if hastily { &there.hasty } else { &there.well };
+    let compiler = which.get_or_init(|| {
+        let mut c = config();
+        if hastily {
+            c.cranelift_opt_level(OptLevel::None);
+            c.cranelift_regalloc_algorithm(RegallocAlgorithm::SinglePass);
+        }
+        Engine::new(&c).expect("options this build has")
+    });
+    let code = compiler.precompile_module(bytes);
+    keep(there);
+    code
 }
 
 static RUNNING: AtomicUsize = AtomicUsize::new(0);

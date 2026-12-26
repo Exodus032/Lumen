@@ -225,6 +225,7 @@ fn functions_have_one_identity() {
         panic!("other exports");
     };
     let seen = |store: &mut Store<Script>| {
+        instance.fill(&mut *store, &t, 0).expect("there");
         let Some(Ref::Func(Some(inside))) = t.get(&mut *store, 0) else {
             panic!("nothing there");
         };
@@ -290,6 +291,60 @@ fn hot_parts_are_replaced_while_they_run() {
     let doors = &store.data().doors;
     let door = doors.iter().find(|d| d.0 == raw).expect("known").1;
     assert_eq!(door.to_raw(&mut store), step.to_raw(&mut store));
+}
+
+/// The entries of a table that its module only calls are made when somebody
+/// calls or sees them; what is written there meanwhile stays.
+#[test]
+fn tables_are_filled_when_needed() {
+    let owner = module(
+        r#"(module (type $t (func (param i32) (result i32))) (type $n (func))
+        (table (export "t") 8 funcref)
+        (elem (i32.const 1) $a $b $c $a) (elem (i32.const 2) $d)
+        (func $a (type $t) (i32.add (local.get 0) (i32.const 1)))
+        (func $b (type $t) (i32.const 2))
+        (func $c (type $t) (i32.const 3))
+        (func $d (export "d") (type $t) (i32.const 4))
+        (func (export "drop") (table.set (i32.const 3) (ref.null func)))
+        (func (export "call") (param i32) (result i32)
+          (call_indirect (type $t) (i32.const 40) (local.get 0)))
+        (func (export "wrong") (param i32) (call_indirect (type $n) (local.get 0))))"#,
+        true,
+    );
+    assert_eq!(owner.scan().lazy, [true]);
+    let user = module(
+        r#"(module (type $t (func (param i32) (result i32))) (import "m" "t" (table 8 funcref))
+        (func (export "call") (param i32) (result i32)
+          (call_indirect (type $t) (i32.const 70) (local.get 0))))"#,
+        false,
+    );
+    let mut store = store(false);
+    let instance = owner.instantiate(&mut store, &[]).expect("an instance");
+    let told = |store: &mut Store<Script>, of: &Instance, name: &str, at| {
+        call(store, of, name, &[Val::I32(at)]).map_or_else(
+            |e| e.downcast_ref::<Trap>().expect("a trap").to_string(),
+            |v| format!("{:?}", v.first().map(Val::unwrap_i32)),
+        )
+    };
+    // The types are looked at before anything is compiled.
+    let mismatch = Trap::BadSignature.to_string();
+    assert_eq!(told(&mut store, &instance, "wrong", 1), mismatch);
+    let null = Trap::IndirectCallToNull.to_string();
+    assert_eq!(told(&mut store, &instance, "call", 0), null);
+    call(&mut store, &instance, "drop", &[]).expect("done");
+    assert_eq!(told(&mut store, &instance, "call", 3), null);
+    // (The later segment counts.)
+    assert_eq!(told(&mut store, &instance, "call", 2), "Some(4)");
+    let Some(Extern::Table(t)) = instance.export(&mut store, 0) else {
+        panic!("no table");
+    };
+    // Another module has it: `$a`, never called so far, is in two places.
+    instance.complete(&mut store, &t).expect("all there");
+    let user = user.instantiate(&mut store, &[t.into()]).expect("another");
+    assert_eq!(told(&mut store, &user, "call", 1), "Some(71)");
+    assert_eq!(told(&mut store, &user, "call", 4), "Some(71)");
+    assert_eq!(told(&mut store, &user, "call", 3), null);
+    assert_eq!(told(&mut store, &instance, "call", 1), "Some(41)");
 }
 
 #[test]

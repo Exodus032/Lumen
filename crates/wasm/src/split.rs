@@ -3,15 +3,21 @@
 //! functions is called for the first time.
 //!
 //! The core holds memories, tables, globals, tags and segments of the
-//! original with the same indices, and one table more, the *board*: the
-//! compiled function of each of the module's own functions, or null. The
-//! parts import all that. A function calls another of its part directly; one
-//! of another part through the board, after asking the core's embedder
-//! (`need`) to load that part if there is nothing on the board yet. (The first
-//! version of a part is compiled in haste; one that turns out to run a lot
-//! gets a better one, whose functions take the places on the board.) What
-//! others can get hold of (exports, references, table entries) are the
-//! core's *doors*: functions that do the same and call on.
+//! original with the same indices, one table more, the *board*: the compiled
+//! function of each of the module's own functions, and one global more,
+//! `want`. The parts import all that. A function calls another one through the
+//! board and says which in `want`: where nothing is compiled yet, the board
+//! has a *stub* of the function's type, which asks the core's embedder
+//! (`need`) for the part with that function and calls on. The first version
+//! of a part is compiled in haste; one that turns out to run a lot gets a
+//! better one, whose functions take the places on the board.
+//!
+//! The entries of the module's own tables are made in the same way, if its
+//! code does nothing with them but call them ([`Scan::lazy`]): `want` is the
+//! index then, and the embedder is asked to `fill` the entry.
+//!
+//! What others can get hold of (exports, references, entries of other
+//! tables) are the core's *doors*: functions that call on through the board.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -19,16 +25,16 @@ use std::ops::Range;
 use wasm_encoder::reencode::{Reencode, RoundtripReencoder};
 use wasm_encoder::{
     CodeSection, ConstExpr, ElementSection, Elements, Encode, EntityType, ExportKind,
-    ExportSection, Function, FunctionSection, GlobalSection, HeapType, ImportSection, Instruction,
-    Module, RawSection, RefType, SectionId, TableSection, TableType, TypeSection,
+    ExportSection, Function, FunctionSection, GlobalSection, GlobalType, HeapType, ImportSection,
+    Instruction, Module, RawSection, RefType, SectionId, TableSection, TableType, TypeSection,
 };
 use wasmparser::{
-    BinaryReader, BlockType, ElementSectionReader, GlobalSectionReader, Operator,
-    TableSectionReader, TypeSectionReader, ValType,
+    BinaryReader, BlockType, ElementItems, ElementKind, ElementSectionReader, GlobalSectionReader,
+    Operator, TableSectionReader, TypeSectionReader, ValType,
 };
 
 use crate::body::{Error, ExtraTypes, Refer, rewrite};
-use crate::scan::{Scan, Segment, Signature, names_type};
+use crate::scan::{Scan, Segment, Signature, Slot, names_type};
 
 /// How the functions of a module are divided.
 pub struct Division {
@@ -221,15 +227,65 @@ fn helper_instruction(segment: Segment) -> Instruction<'static> {
     }
 }
 
-/// Before a call of function `own` of another part: have it on the board.
-fn have(own: u32, board: u32, need: u32, out: &mut impl FnMut(&Instruction<'_>)) {
-    out(&Instruction::I32Const(own as i32));
-    out(&Instruction::TableGet(board));
-    out(&Instruction::RefIsNull);
-    out(&Instruction::If(wasm_encoder::BlockType::Empty));
-    out(&Instruction::I32Const(own as i32));
-    out(&Instruction::Call(need));
-    out(&Instruction::End);
+/// A function's body that takes what `want` says, has the embedder `ask` for
+/// it and calls it through `table`.
+fn stub(scan: &Scan, ty: u32, table: u32, ask: impl Fn(&mut Function)) -> Function {
+    let params = scan.of_type(ty).0.len() as u32;
+    let mut f = Function::new([(1, wasm_encoder::ValType::I32)]);
+    f.instruction(&Instruction::GlobalGet(scan.globals.len() as u32));
+    f.instruction(&Instruction::LocalSet(params));
+    ask(&mut f);
+    for p in 0..params {
+        f.instruction(&Instruction::LocalGet(p));
+    }
+    f.instruction(&Instruction::LocalGet(params));
+    f.instruction(&Instruction::ReturnCallIndirect {
+        type_index: ty,
+        table_index: table,
+    });
+    f.instruction(&Instruction::End);
+    f
+}
+
+/// The door of function `own`: it calls on through the `board`.
+fn door(scan: &Scan, own: u32, board: u32, want: u32) -> Function {
+    let ty = scan.functions[(own + scan.imported_functions) as usize];
+    let mut f = Function::new([]);
+    for p in 0..scan.of_type(ty).0.len() as u32 {
+        f.instruction(&Instruction::LocalGet(p));
+    }
+    f.instruction(&Instruction::I32Const(own as i32));
+    f.instruction(&Instruction::GlobalSet(want));
+    f.instruction(&Instruction::I32Const(own as i32));
+    f.instruction(&Instruction::ReturnCallIndirect {
+        type_index: ty,
+        table_index: board,
+    });
+    f.instruction(&Instruction::End);
+    f
+}
+
+fn board_type(scan: &Scan) -> TableType {
+    let size = scan.bodies.len() as u64;
+    TableType {
+        element_type: FUNCREF,
+        minimum: size,
+        maximum: Some(size),
+        table64: false,
+        shared: false,
+    }
+}
+
+const WANT: GlobalType = GlobalType {
+    val_type: wasm_encoder::ValType::I32,
+    mutable: true,
+    shared: false,
+};
+
+/// The types of `functions`, each once, in order.
+fn types_of(scan: &Scan, functions: impl Iterator<Item = u32>) -> Vec<u32> {
+    let types: BTreeSet<u32> = functions.map(|f| scan.functions[f as usize]).collect();
+    types.into_iter().collect()
 }
 
 /// The functions of a scan by where the core has them.
@@ -255,9 +311,9 @@ impl Reencode for Doors<'_> {
         if function < imported {
             return Ok(function);
         }
-        // (After the imports comes `need` and what waits.)
+        // (After the imports come `need`, `fill` and what waits.)
         let place = self.place(function).ok_or(Error::InvalidCodeSectionSize)?;
-        Ok(imported + 1 + u32::from(self.0.waits()) + place)
+        Ok(imported + 2 + u32::from(self.0.waits()) + place)
     }
 }
 
@@ -268,12 +324,14 @@ pub fn doors(scan: &Scan) -> &[u32] {
 }
 
 /// The core of the module. It imports what the original does and, after the
-/// functions, `need` and, if it waits, `wait` (see [`helper_body`]). It exports, in this order: the doors, one function for
-/// each of [`Scan::segments`], all tables and then the board, memories,
-/// globals, tags.
+/// functions, `need`, `fill` and, if it waits, `wait` (see [`helper_body`]).
+/// It exports, in this order: the doors, one function for each of
+/// [`Scan::segments`], all tables and then the board, memories, globals,
+/// tags, `want`, the stubs in lazy tables.
 pub fn core(scan: &Scan) -> Result<Vec<u8>, Error> {
     let mut extra = ExtraTypes::new(scan);
     let need_type = extra.index(&[ValType::I32], &[]);
+    let fill_type = extra.index(&[ValType::I32, ValType::I32], &[]);
     let (i, l) = (ValType::I32, ValType::I64);
     let wait_type = extra.index(&[i, i, l, l, l, l], &[i]);
     let helper_types: Vec<u32> = scan
@@ -294,56 +352,61 @@ pub fn core(scan: &Scan) -> Result<Vec<u8>, Error> {
         imports.import(&i.module, &i.name, re.entity_type(i.ty)?);
     }
     imports.import("", "", EntityType::Function(need_type));
-    let first = match scan.waits() {
-        true => {
-            imports.import("", "", EntityType::Function(wait_type));
-            need + 2
-        }
-        false => need + 1,
-    };
+    imports.import("", "", EntityType::Function(fill_type));
+    if scan.waits() {
+        imports.import("", "", EntityType::Function(wait_type));
+    }
+    let first = need + 2 + u32::from(scan.waits());
+    let want = scan.globals.len() as u32;
 
     let mut functions = FunctionSection::new();
     let mut code = CodeSection::new();
-    for &door in doors {
-        let ty = scan.functions[door as usize];
-        let own = door - scan.imported_functions;
-        functions.function(ty);
-        let mut f = Function::new([]);
-        have(own, board, need, &mut |i| {
-            f.instruction(i);
-        });
-        for p in 0..scan.signature(door).0.len() {
-            f.instruction(&Instruction::LocalGet(p as u32));
-        }
-        f.instruction(&Instruction::I32Const(own as i32));
-        f.instruction(&Instruction::ReturnCallIndirect {
-            type_index: ty,
-            table_index: board,
-        });
-        f.instruction(&Instruction::End);
-        code.function(&f);
+    for &function in doors {
+        functions.function(scan.functions[function as usize]);
+        code.function(&door(scan, function - scan.imported_functions, board, want));
     }
     for (&segment, &ty) in scan.segments.iter().zip(&helper_types) {
         functions.function(ty);
         let mut f = Function::new([]);
-        helper_body(scan, segment, need + 1, &mut f);
+        helper_body(scan, segment, need + 2, &mut f);
         f.instruction(&Instruction::End);
         code.function(&f);
     }
+
+    let stubs = first + (doors.len() + scan.segments.len()) as u32;
+    let own = scan.imported_functions..scan.functions.len() as u32;
+    let waiting = types_of(scan, own.clone());
+    for &ty in &waiting {
+        functions.function(ty);
+        code.function(&stub(scan, ty, board, |f| {
+            f.instruction(&Instruction::LocalGet(scan.of_type(ty).0.len() as u32));
+            f.instruction(&Instruction::Call(need));
+        }));
+    }
+    // For each lazy table those of its own.
+    let mut entries = Vec::new();
+    for (table, _) in scan.lazy.iter().enumerate().filter(|(_, lazy)| **lazy) {
+        let table = table as u32;
+        let slots = scan.slots.iter().filter(|s| s.table == table);
+        for ty in types_of(scan, slots.map(|s| s.function)) {
+            entries.push((table, ty));
+            functions.function(ty);
+            code.function(&stub(scan, ty, table, |f| {
+                f.instruction(&Instruction::I32Const(table as i32));
+                f.instruction(&Instruction::LocalGet(scan.of_type(ty).0.len() as u32));
+                f.instruction(&Instruction::Call(need + 1));
+            }));
+        }
+    }
+    let first_entry = stubs + waiting.len() as u32;
+    let ends = first_entry + entries.len() as u32;
 
     let mut tables = TableSection::new();
     if !scan.sections.tables.is_empty() {
         let r = TableSectionReader::new(reader(scan, &scan.sections.tables))?;
         re.parse_table_section(&mut tables, r)?;
     }
-    let size = scan.bodies.len() as u64;
-    tables.table(TableType {
-        element_type: FUNCREF,
-        minimum: size,
-        maximum: Some(size),
-        table64: false,
-        shared: false,
-    });
+    tables.table(board_type(scan));
 
     let mut exports = ExportSection::new();
     let mut n = 0;
@@ -351,12 +414,13 @@ pub fn core(scan: &Scan) -> Result<Vec<u8>, Error> {
         exports.export(&n.to_string(), kind, index);
         n += 1;
     };
-    let own = (doors.len() + scan.segments.len()) as u32;
-    (0..own).for_each(|i| export(ExportKind::Func, first + i));
+    (first..stubs).for_each(|i| export(ExportKind::Func, i));
     (0..=board).for_each(|i| export(ExportKind::Table, i));
     (0..scan.memories.len() as u32).for_each(|i| export(ExportKind::Memory, i));
     (0..scan.globals.len() as u32).for_each(|i| export(ExportKind::Global, i));
     (0..scan.tags.len() as u32).for_each(|i| export(ExportKind::Tag, i));
+    export(ExportKind::Global, want);
+    (first_entry..ends).for_each(|i| export(ExportKind::Func, i));
 
     let mut module = Module::new();
     module.section(&types(scan, None, extra.list())?);
@@ -370,19 +434,59 @@ pub fn core(scan: &Scan) -> Result<Vec<u8>, Error> {
         &scan.sections.memories,
     );
     copied(&mut module, scan, SectionId::Tag, &scan.sections.tags);
+    let mut globals = GlobalSection::new();
     if !scan.sections.globals.is_empty() {
-        let mut globals = GlobalSection::new();
         let r = GlobalSectionReader::new(reader(scan, &scan.sections.globals))?;
         re.parse_global_section(&mut globals, r)?;
-        module.section(&globals);
     }
+    globals.global(WANT, &ConstExpr::i32_const(0));
+    module.section(&globals);
     module.section(&exports);
+    let mut elements = ElementSection::new();
     if !scan.sections.elements.is_empty() {
-        let mut elements = ElementSection::new();
         let r = ElementSectionReader::new(reader(scan, &scan.sections.elements))?;
-        re.parse_element_section(&mut elements, r)?;
-        module.section(&elements);
+        for element in r {
+            let element = element?;
+            let lazy = match &element.kind {
+                ElementKind::Active { table_index, .. } => table_index.unwrap_or(0),
+                _ => u32::MAX,
+            };
+            let lazy = scan.lazy.get(lazy as usize).and_then(|l| l.then_some(lazy));
+            let (
+                Some(table),
+                ElementKind::Active { offset_expr, .. },
+                ElementItems::Functions(items),
+            ) = (lazy, &element.kind, element.items.clone())
+            else {
+                re.parse_element(&mut elements, element)?;
+                continue;
+            };
+            let mut list = Vec::with_capacity(items.count() as usize);
+            for f in items {
+                let f = f?;
+                if f < scan.imported_functions {
+                    list.push(f);
+                    continue;
+                }
+                let entry = (table, scan.functions[f as usize]);
+                // (Not there: a later segment overwrites it.)
+                let at = place(&entries, &entry).map_or(stubs, |i| first_entry + i);
+                list.push(at);
+            }
+            let offset = re.const_expr(offset_expr.clone())?;
+            elements.active(Some(table), &offset, Elements::Functions(list.into()));
+        }
     }
+    let mut start = Vec::with_capacity(scan.bodies.len());
+    for f in own {
+        start.push(stubs + place(&waiting, &scan.functions[f as usize])?);
+    }
+    elements.active(
+        Some(board),
+        &ConstExpr::i32_const(0),
+        Elements::Functions(start.into()),
+    );
+    module.section(&elements);
     copied(
         &mut module,
         scan,
@@ -408,8 +512,7 @@ impl Refer for Nothing {
     }
 }
 
-/// The functions a part imports, in this order, with `need` after the first
-/// ones. (Each of another type costs time: only those it uses.)
+/// The functions a part imports, in this order. (Each of another type costs time: only those it uses.)
 #[derive(Clone, Default)]
 pub struct Needs {
     /// Functions the original imports, in order.
@@ -423,7 +526,7 @@ pub struct Needs {
 impl Needs {
     /// The index of the part's first own function.
     pub fn first_own(&self) -> u32 {
-        (self.imports.len() + 1 + self.segments.len() + self.doors.len()) as u32
+        (self.imports.len() + self.segments.len() + self.doors.len()) as u32
     }
 }
 
@@ -521,7 +624,8 @@ impl Refer for Outside<'_> {
         let imported = self.scan.imported_functions;
         let board = self.scan.tables.len() as u32;
         let needs = self.needs;
-        let need = needs.imports.len() as u32;
+        let helpers = needs.imports.len() as u32;
+        let want = self.scan.globals.len() as u32;
         let first = needs.first_own();
         let mut put = |i: &Instruction<'_>| i.encode(out);
         match *op {
@@ -536,13 +640,11 @@ impl Refer for Outside<'_> {
             }
             Operator::Call { function_index: f } if f >= imported => {
                 let own = f - imported;
-                let here = self.part.contains(&own);
-                if here && self.direct {
+                if self.direct && self.part.contains(&own) {
                     put(&Instruction::Call(first + own - self.part.start));
                 } else {
-                    if !here {
-                        have(own, board, need, &mut put);
-                    }
+                    put(&Instruction::I32Const(own as i32));
+                    put(&Instruction::GlobalSet(want));
                     put(&Instruction::I32Const(own as i32));
                     put(&Instruction::CallIndirect {
                         type_index: self.scan.functions[f as usize],
@@ -552,13 +654,11 @@ impl Refer for Outside<'_> {
             }
             Operator::ReturnCall { function_index: f } if f >= imported => {
                 let own = f - imported;
-                let here = self.part.contains(&own);
-                if here && self.direct {
+                if self.direct && self.part.contains(&own) {
                     put(&Instruction::ReturnCall(first + own - self.part.start));
                 } else {
-                    if !here {
-                        have(own, board, need, &mut put);
-                    }
+                    put(&Instruction::I32Const(own as i32));
+                    put(&Instruction::GlobalSet(want));
                     put(&Instruction::I32Const(own as i32));
                     put(&Instruction::ReturnCallIndirect {
                         type_index: self.scan.functions[f as usize],
@@ -566,14 +666,36 @@ impl Refer for Outside<'_> {
                     });
                 }
             }
+            Operator::CallIndirect {
+                type_index,
+                table_index,
+            } if self.scan.lazy[table_index as usize] => {
+                put(&Instruction::GlobalSet(want));
+                put(&Instruction::GlobalGet(want));
+                put(&Instruction::CallIndirect {
+                    type_index,
+                    table_index,
+                });
+            }
+            Operator::ReturnCallIndirect {
+                type_index,
+                table_index,
+            } if self.scan.lazy[table_index as usize] => {
+                put(&Instruction::GlobalSet(want));
+                put(&Instruction::GlobalGet(want));
+                put(&Instruction::ReturnCallIndirect {
+                    type_index,
+                    table_index,
+                });
+            }
             Operator::RefFunc { function_index: f } if f >= imported => {
-                let doors = need + 1 + needs.segments.len() as u32;
+                let doors = helpers + needs.segments.len() as u32;
                 put(&Instruction::RefFunc(doors + place(&needs.doors, &f)?));
             }
             _ => match Segment::of(op) {
                 Some(segment) => {
                     let at = place(&needs.segments, &segment)?;
-                    put(&Instruction::Call(need + 1 + at));
+                    put(&Instruction::Call(helpers + at));
                 }
                 None => return Ok(false),
             },
@@ -639,7 +761,6 @@ fn uses(scan: &Scan, op: &Operator<'_>, used: &mut Option<BTreeSet<u32>>) {
 pub fn part(scan: &Scan, range: Range<u32>, direct: bool) -> Result<Part, Error> {
     let imported = scan.imported_functions;
     let mut extra = ExtraTypes::new(scan);
-    let need_type = extra.index(&[ValType::I32], &[]);
     let mut needs = Needs::default();
     // `None`: too many ways to use a type.
     let mut used = Some(BTreeSet::new());
@@ -723,7 +844,6 @@ pub fn part(scan: &Scan, range: Range<u32>, direct: bool) -> Result<Part, Error>
     for &f in &needs.imports {
         import(EntityType::Function(scan.functions[f as usize]));
     }
-    import(EntityType::Function(need_type));
     for &ty in &helper_types {
         import(EntityType::Function(ty));
     }
@@ -733,14 +853,7 @@ pub fn part(scan: &Scan, range: Range<u32>, direct: bool) -> Result<Part, Error>
     for &ty in &scan.tables {
         import(EntityType::Table(re.table_type(ty)?));
     }
-    let size = scan.bodies.len() as u64;
-    import(EntityType::Table(TableType {
-        element_type: FUNCREF,
-        minimum: size,
-        maximum: Some(size),
-        table64: false,
-        shared: false,
-    }));
+    import(EntityType::Table(board_type(scan)));
     for &ty in &scan.memories {
         import(EntityType::Memory(re.memory_type(ty)?));
     }
@@ -753,6 +866,8 @@ pub fn part(scan: &Scan, range: Range<u32>, direct: bool) -> Result<Part, Error>
             func_type_idx: ty,
         }));
     }
+
+    import(EntityType::Global(WANT));
 
     let mut elements = ElementSection::new();
     let own: Vec<u32> = range.clone().map(|o| first + o - range.start).collect();
@@ -778,4 +893,43 @@ pub fn part(scan: &Scan, range: Range<u32>, direct: bool) -> Result<Part, Error>
         module: module.finish(),
         needs,
     })
+}
+
+/// Doors for the functions in `slots` of `table`, which others get to see. It
+/// imports the table, the board and `want`, and puts them in their places.
+pub fn late_doors(scan: &Scan, table: u32, slots: &[Slot]) -> Result<Vec<u8>, Error> {
+    let functions_: BTreeSet<u32> = slots.iter().map(|s| s.function).collect();
+    let used: BTreeSet<u32> = functions_
+        .iter()
+        .map(|&f| scan.functions[f as usize])
+        .collect();
+    let list: Vec<u32> = functions_.into_iter().collect();
+    let mut functions = FunctionSection::new();
+    let mut code = CodeSection::new();
+    for &f in &list {
+        functions.function(scan.functions[f as usize]);
+        code.function(&door(scan, f - scan.imported_functions, 1, 0));
+    }
+    let mut imports = ImportSection::new();
+    let ty = RoundtripReencoder.table_type(scan.tables[table as usize])?;
+    imports.import("", "", EntityType::Table(ty));
+    imports.import("", "", EntityType::Table(board_type(scan)));
+    imports.import("", "", EntityType::Global(WANT));
+    let mut elements = ElementSection::new();
+    for run in slots.chunk_by(|a, b| a.at + 1 == b.at) {
+        let mut doors = Vec::with_capacity(run.len());
+        for slot in run {
+            doors.push(place(&list, &slot.function)?);
+        }
+        // (No table without 64-bit addresses is longer.)
+        let at = ConstExpr::i32_const(run[0].at as u32 as i32);
+        elements.active(Some(0), &at, Elements::Functions(doors.into()));
+    }
+    let mut module = Module::new();
+    module.section(&types(scan, Some(&used), &[])?);
+    module.section(&imports);
+    module.section(&functions);
+    module.section(&elements);
+    module.section(&code);
+    Ok(module.finish())
 }

@@ -141,6 +141,7 @@ pub struct Sections {
 }
 
 /// A table entry the module itself fills when it is instantiated.
+#[derive(Clone, Copy)]
 pub struct Slot {
     pub function: u32,
     pub table: u32,
@@ -167,6 +168,11 @@ pub struct Scan {
     pub taken: Vec<u32>,
     /// Those of the module's own functions, ordered by them.
     pub slots: Vec<Slot>,
+    /// All, by table and place.
+    pub places: Vec<Slot>,
+    /// Tables of its own whose entries the code only calls: those of functions
+    /// that are not compiled yet need not be told from the functions.
+    pub lazy: Vec<bool>,
     /// Each function of the module's own: locals and code.
     pub bodies: Vec<Range<usize>>,
     pub sections: Sections,
@@ -292,6 +298,8 @@ impl Scan {
             start: None,
             taken: Vec::new(),
             slots: Vec::new(),
+            places: Vec::new(),
+            lazy: Vec::new(),
             bodies: Vec::new(),
             sections: Sections::default(),
             customs: Vec::new(),
@@ -316,12 +324,8 @@ impl Scan {
                 .tables
                 .iter()
                 .any(|t| names_type(ValType::Ref(t.element_type)));
-        s.taken.sort_unstable();
-        s.taken.dedup();
-        s.slots.retain(|slot| slot.function >= s.imported_functions);
-        s.slots.sort_by_key(|slot| slot.function);
         let first = s.imported_functions;
-        let found: Vec<(Vec<Segment>, bool)> = todo
+        let found: Vec<Found> = todo
             .into_par_iter()
             .enumerate()
             .with_min_len(64)
@@ -339,11 +343,35 @@ impl Scan {
                 },
             )
             .collect::<Result<_, Invalid>>()?;
-        s.legacy = found.iter().any(|f| f.1);
-        s.segments = found.into_iter().flat_map(|f| f.0).collect();
+        s.legacy = found.iter().any(|f| f.legacy);
+        for table in found.iter().flat_map(|f| &f.read) {
+            s.lazy[*table as usize] = false;
+        }
+        s.arrange_slots();
+        s.segments = found.into_iter().flat_map(|f| f.segments).collect();
         s.segments.sort_unstable();
         s.segments.dedup();
         Ok(s)
+    }
+
+    /// Once it is known which tables are lazy.
+    fn arrange_slots(&mut self) {
+        for slot in &self.places {
+            if !self.lazy[slot.table as usize] {
+                self.taken.push(slot.function);
+            }
+        }
+        self.taken.sort_unstable();
+        self.taken.dedup();
+        // (Later segments overwrite earlier ones.)
+        self.places.reverse();
+        self.places.sort_by_key(|s| (s.table, s.at));
+        self.places.dedup_by_key(|s| (s.table, s.at));
+        let own = self.places.iter().copied();
+        self.slots = own
+            .filter(|s| s.function >= self.imported_functions)
+            .collect();
+        self.slots.sort_by_key(|s| s.function);
     }
 
     fn take(&mut self, payload: Payload<'_>) -> Result<(), BinaryReaderError> {
@@ -375,7 +403,10 @@ impl Scan {
                             self.functions.push(ty);
                             self.imported_functions += 1;
                         }
-                        TypeRef::Table(ty) => self.tables.push(ty),
+                        TypeRef::Table(ty) => {
+                            self.tables.push(ty);
+                            self.lazy.push(false);
+                        }
                         TypeRef::Memory(ty) => self.memories.push(ty),
                         TypeRef::Global(ty) => self.globals.push(ty),
                         TypeRef::Tag(ty) => self.tags.push(ty.func_type_idx),
@@ -399,6 +430,9 @@ impl Scan {
                     if let wasmparser::TableInit::Expr(e) = &table.init {
                         taken(e.get_operators_reader(), &mut self.taken)?;
                     }
+                    let plain = matches!(table.init, wasmparser::TableInit::RefNull);
+                    let functions = table.ty.element_type == wasmparser::RefType::FUNCREF;
+                    self.lazy.push(plain && functions && !table.ty.table64);
                     self.tables.push(table.ty);
                 }
             }
@@ -451,18 +485,24 @@ impl Scan {
                             .map(|at| (table_index.unwrap_or(0), at)),
                         _ => None,
                     };
+                    if let ElementKind::Active { table_index, .. } = &element.kind
+                        && (slot.is_none()
+                            || matches!(element.items, ElementItems::Expressions(..)))
+                    {
+                        self.lazy[table_index.unwrap_or(0) as usize] = false;
+                    }
                     match element.items {
                         ElementItems::Functions(items) => {
                             for (i, f) in items.into_iter().enumerate() {
                                 let function = f?;
-                                self.taken.push(function);
-                                if let Some((table, at)) = slot {
-                                    let at = at + i as u64;
-                                    self.slots.push(Slot {
+                                match slot {
+                                    // (Whether it is taken is told later.)
+                                    Some((table, at)) => self.places.push(Slot {
                                         function,
                                         table,
-                                        at,
-                                    });
+                                        at: at + i as u64,
+                                    }),
+                                    None => self.taken.push(function),
                                 }
                             }
                         }
@@ -553,22 +593,39 @@ fn taken(mut ops: OperatorsReader<'_>, out: &mut Vec<u32>) -> Result<(), BinaryR
     Ok(())
 }
 
-/// Validate one function; what of it needs to be known before it is compiled.
+/// What of a function needs to be known before it is compiled.
+#[derive(Default)]
+struct Found {
+    segments: Vec<Segment>,
+    legacy: bool,
+    /// Tables whose entries it looks at.
+    read: Vec<u32>,
+}
+
+/// Validate one function.
 fn function(
     validator: &mut wasmparser::FuncValidator<ValidatorResources>,
     body: &FunctionBody<'_>,
-) -> Result<(Vec<Segment>, bool), BinaryReaderError> {
+) -> Result<Found, BinaryReaderError> {
     let mut reader = body.get_binary_reader();
     validator.read_locals(&mut reader)?;
     reader.set_features(features());
-    let (mut segments, mut legacy) = (Vec::new(), false);
+    let mut found = Found::default();
     let mut ops = OperatorsReader::new(reader);
     while !ops.eof() {
         let (op, at) = ops.read_with_offset()?;
-        legacy |= matches!(op, Operator::Try { .. });
-        segments.extend(Segment::of(&op));
+        match op {
+            Operator::Try { .. } => found.legacy = true,
+            Operator::TableGet { table }
+            | Operator::TableCopy {
+                src_table: table, ..
+            } => {
+                found.read.push(table);
+            }
+            _ => found.segments.extend(Segment::of(&op)),
+        }
         validator.op(at, &op)?;
     }
     ops.finish()?;
-    Ok((segments, legacy))
+    Ok(found)
 }

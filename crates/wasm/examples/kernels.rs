@@ -39,18 +39,13 @@ fn run() {
     println!("compiled {:?} {:?}", start.elapsed(), compiled.parts());
     let n = number(2, 0) as i32;
     if n == 0 {
-        let start = Instant::now();
-        let mut slowest = std::time::Duration::ZERO;
-        for i in 0..compiled.parts().0 {
-            let one = Instant::now();
+        // Cycles for some parts, against their code.
+        let step = number(5, 1);
+        for i in (0..compiled.parts().0).step_by(step) {
+            let before = cycles();
             compiled.compile_part(i).expect("a part");
-            slowest = slowest.max(one.elapsed());
+            println!("{i} {}", (cycles() - before) / 1000);
         }
-        println!(
-            "all parts one by one: {:?}, slowest {slowest:?}",
-            start.elapsed()
-        );
-        std::thread::sleep(std::time::Duration::from_secs(3));
         return;
     }
     let mut store = Store::new(engine(), Nobody);
@@ -92,4 +87,18 @@ fn run() {
         start.elapsed(),
         compiled.parts()
     );
+}
+
+/// Of the process.
+#[allow(unsafe_code)]
+fn cycles() -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn QueryProcessCycleTime(process: isize, cycles: *mut u64) -> i32;
+    }
+    let mut out = 0;
+    // SAFETY: the own process, and a place for the number.
+    unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut out) };
+    out
 }

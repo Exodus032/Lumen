@@ -1,13 +1,16 @@
 //! Compiled modules and their instances.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use wasmparser::ExternalKind;
-use wasmtime::{AsContextMut, Caller, Extern, ExternType, FrameInfo, Func, Module, Ref, Trap};
+use wasmtime::{
+    AsContextMut, Caller, Extern, ExternType, FrameInfo, Func, Module, Ref, Table, Trap,
+};
 
-use crate::engine::{engine, hasty, later, spread};
+use crate::engine::{compiled, engine, later, spread};
 use crate::park::{self, Woken};
 use crate::scan::{Invalid, Scan};
 use crate::split::{self, Division, Needs};
@@ -94,14 +97,9 @@ fn unsupported(message: String) -> Invalid {
     }
 }
 
-fn compile(bytes: &[u8]) -> Result<Module, String> {
-    Module::new(engine(), bytes).map_err(|e| format!("{e:#}"))
-}
-
-fn compile_hastily(bytes: &[u8]) -> Result<Module, String> {
-    let code = hasty().precompile_module(bytes);
-    code.and_then(|code| own_code(&code))
-        .map_err(|e| format!("{e:#}"))
+fn compile(bytes: &[u8], hastily: bool) -> Result<Module, String> {
+    let code = compiled(bytes, hastily).and_then(|code| own_code(&code));
+    code.map_err(|e| format!("{e:#}"))
 }
 
 #[allow(unsafe_code)]
@@ -129,14 +127,14 @@ impl Compiled {
                 let rewritten = split::whole(&scan).map_err(|e| unsupported(e.to_string()))?;
                 let bytes = rewritten.as_deref().unwrap_or(&scan.bytes);
                 Code::Whole {
-                    module: compile(bytes).map_err(unsupported)?,
+                    module: compile(bytes, false).map_err(unsupported)?,
                     rewritten: rewritten.is_some(),
                 }
             } else {
                 let core = split::core(&scan).map_err(|e| unsupported(e.to_string()))?;
                 let division = Division::new(&scan, part);
                 Code::Split {
-                    core: compile_hastily(&core).map_err(unsupported)?,
+                    core: compile(&core, true).map_err(unsupported)?,
                     parts: division.parts.iter().map(|_| Part::default()).collect(),
                     division,
                 }
@@ -223,7 +221,7 @@ impl Compiled {
                 let range = division.parts[at].clone();
                 let part = split::part(&self.0.scan, range, false).map_err(|e| e.to_string())?;
                 Ok(LoadedPart {
-                    module: compile_hastily(&part.module)?,
+                    module: compile(&part.module, true)?,
                     needs: part.needs,
                 })
             })
@@ -261,7 +259,7 @@ impl Compiled {
         let Ok(part) = split::part(&self.0.scan, range, true) else {
             return;
         };
-        if let Ok(module) = compile(&part.module) {
+        if let Ok(module) = compile(&part.module, false) {
             let needs = part.needs;
             let _ = parts[at].better.set(LoadedPart { module, needs });
             BETTER.fetch_add(1, Ordering::Release);
@@ -286,6 +284,7 @@ impl Compiled {
             compiled: self.clone(),
             links: OnceLock::new(),
             loaded: Mutex::new(vec![Loaded::Not; self.parts().0]),
+            late: Mutex::default(),
         });
         let to = Arc::clone(&split);
         let need = Func::wrap(
@@ -296,6 +295,11 @@ impl Compiled {
         );
         let mut given = imports.to_vec();
         given.push(need.into());
+        let to = Arc::clone(&split);
+        let fill = move |mut caller: Caller<'_, T>, table: i32, at: i32| {
+            to.fill(&mut caller, table as u32, at as u32)
+        };
+        given.push(Func::wrap(&mut store, fill).into());
         if self.0.scan.waits() {
             let of = Arc::clone(&split);
             let wait = move |caller: Caller<'_, T>, op, memory, at, offset, value, timeout| {
@@ -305,10 +309,21 @@ impl Compiled {
         }
         let made = wasmtime::Instance::new(&mut store, core, &given)?;
         let functions = imports.iter().filter(|i| matches!(i, Extern::Func(_)));
+        let mut own: Vec<_> = made.exports(&mut store).map(|e| e.into_extern()).collect();
+        let scan = &self.0.scan;
+        let shared = split::doors(scan).len()
+            + scan.segments.len()
+            + scan.tables.len()
+            + scan.memories.len()
+            + scan.globals.len()
+            + scan.tags.len()
+            + 2;
+        let stubs = own.drain(shared..).filter_map(Extern::into_func);
+        let stubs = stubs.map(|f| f.to_raw(&mut store) as usize).collect();
         let links = Links {
             functions: functions.cloned().collect(),
-            need: need.into(),
-            own: made.exports(&mut store).map(|e| e.into_extern()).collect(),
+            own,
+            stubs,
         };
         let _ = split.links.set(links);
         let start = self.0.scan.start;
@@ -325,15 +340,18 @@ impl Compiled {
 /// What the parts of an instance are linked to.
 struct Links {
     functions: Vec<Extern>,
-    need: Extern,
-    /// The core's exports, in the order of [`split::core`].
+    /// The core's exports, in the order of [`split::core`], without the last:
     own: Vec<Extern>,
+    /// The stubs in lazy tables.
+    stubs: HashSet<usize>,
 }
 
 struct Split {
     compiled: Compiled,
     links: OnceLock<Links>,
     loaded: Mutex<Vec<Loaded>>,
+    /// By function: doors that took the places of stubs.
+    late: Mutex<HashMap<u32, Func>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -415,7 +433,86 @@ impl Split {
         }
         loaded[at] = Loaded::First;
         drop(loaded);
-        self.link(&mut store, at, part)
+        self.link(&mut store, at, part, false)
+    }
+
+    fn table(&self, index: usize) -> Option<Table> {
+        let scan = self.compiled.scan();
+        let before = split::doors(scan).len() + scan.segments.len();
+        match self.links.get()?.own.get(before + index)? {
+            Extern::Table(t) => Some(*t),
+            _ => None,
+        }
+    }
+
+    /// Whether entry `at` of a lazy table is a stub.
+    fn is_stub(&self, mut store: impl AsContextMut, table: &Table, at: u64) -> bool {
+        let Some(Ref::Func(Some(f))) = table.get(&mut store, at) else {
+            return false;
+        };
+        let raw = f.to_raw(&mut store) as usize;
+        self.links.get().is_some_and(|l| l.stubs.contains(&raw))
+    }
+
+    /// Have the function itself in entry `at` of a lazy table.
+    fn fill<T: Embedder + 'static>(
+        &self,
+        mut store: impl AsContextMut<Data = T>,
+        table: u32,
+        at: u32,
+    ) -> wasmtime::Result<()> {
+        let scan = self.compiled.scan();
+        let place = (table, u64::from(at));
+        let slot = scan
+            .places
+            .binary_search_by_key(&place, |s| (s.table, s.at));
+        let function = slot.map(|i| scan.places[i].function);
+        let own = function
+            .ok()
+            .and_then(|f| f.checked_sub(scan.imported_functions));
+        let own = own.ok_or_else(|| wasmtime::Error::msg("no such entry"))?;
+        self.load(&mut store, own)?;
+        match self.table(table as usize) {
+            Some(t) if !self.is_stub(&mut store, &t, at.into()) => Ok(()),
+            _ => Err(wasmtime::Error::msg("the entry stays empty")),
+        }
+    }
+
+    /// Others get to see the entries of `table`: no stubs any more.
+    fn complete<T: Embedder + 'static>(
+        &self,
+        mut store: impl AsContextMut<Data = T>,
+        index: u32,
+    ) -> wasmtime::Result<()> {
+        let scan = self.compiled.scan();
+        let (Some(table), Some(board), Some(want)) = (
+            self.table(index as usize),
+            self.table(scan.tables.len()),
+            self.links.get().and_then(|l| l.own.last()),
+        ) else {
+            return Ok(());
+        };
+        let mut slots = Vec::new();
+        for slot in scan.places.iter().filter(|s| s.table == index) {
+            if self.is_stub(&mut store, &table, slot.at) {
+                slots.push(*slot);
+            }
+        }
+        if slots.is_empty() {
+            return Ok(());
+        }
+        let failed = |m: String| wasmtime::Error::msg(m);
+        let bytes = split::late_doors(scan, index, &slots).map_err(|e| failed(e.to_string()))?;
+        let module = spread(|| compile(&bytes, true)).map_err(failed)?;
+        let given = [table.into(), board.into(), want.clone()];
+        wasmtime::Instance::new(&mut store, &module, &given)?;
+        let mut late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
+        for slot in &slots {
+            if let Some(Ref::Func(Some(f))) = table.get(&mut store, slot.at) {
+                late.insert(slot.function, f);
+            }
+        }
+        Ok(())
     }
 
     /// Have better versions of what is loaded on the board, where there are.
@@ -436,7 +533,7 @@ impl Split {
             }
             loaded[at] = Loaded::Better;
             drop(loaded);
-            self.link(&mut store, at, better)?;
+            self.link(&mut store, at, better, true)?;
         }
         Ok(())
     }
@@ -447,6 +544,7 @@ impl Split {
         mut store: impl AsContextMut<Data = T>,
         at: usize,
         part: &LoadedPart,
+        better: bool,
     ) -> wasmtime::Result<()> {
         let failed = |m: String| wasmtime::Error::msg(m);
         let Code::Split { division, .. } = &self.compiled.0.code else {
@@ -464,7 +562,6 @@ impl Split {
         for &f in &part.needs.imports {
             given.push(links.functions[f as usize].clone());
         }
-        given.push(links.need.clone());
         for segment in &part.needs.segments {
             let place = scan.segments.binary_search(segment);
             let place = place.map_err(|_| missing())?;
@@ -478,25 +575,22 @@ impl Split {
         // Table entries of the module's own making lead straight to the
         // functions from now on. (Nobody but script can tell: see
         // [`Embedder`].)
-        let functions = doors.len() + scan.segments.len();
-        let table = |i: usize| match links.own.get(functions + i) {
-            Some(Extern::Table(t)) => Some(*t),
-            _ => None,
-        };
-        let board = table(scan.tables.len()).ok_or_else(|| failed("no board".into()))?;
+        let board = self
+            .table(scan.tables.len())
+            .ok_or_else(|| failed("no board".into()))?;
         let range = division.parts[at].clone();
         let first = scan.imported_functions;
         let slots = &scan.slots;
         let start = slots.partition_point(|s| s.function < range.start + first);
         let slots = slots[start..].iter();
         let slots = slots.take_while(|s| s.function < range.end + first);
-        // (What a slot with the function has: its door, or the version
-        // before.)
+        // (What a slot with the function has: a stub, its door, or the
+        // version before.)
         let mut before = Vec::new();
         for slot in slots.clone() {
             let old = board.get(&mut store, u64::from(slot.function - first));
             before.push(match old {
-                Some(Ref::Func(Some(f))) => Some(f.to_raw(&mut store)),
+                Some(Ref::Func(f)) => f,
                 _ => None,
             });
         }
@@ -515,24 +609,39 @@ impl Split {
             let raw = f.to_raw(&mut store) as usize;
             store.as_context_mut().data_mut().opened(raw, *own);
         }
+        let late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
         for (slot, before) in slots.zip(before) {
-            let (Some(t), Ok(place)) = (
-                table(slot.table as usize),
-                doors.binary_search(&slot.function),
-            ) else {
+            let Some(t) = self.table(slot.table as usize) else {
                 continue;
             };
-            let Some(Extern::Func(door)) = links.own.get(place) else {
+            let own = u64::from(slot.function - first);
+            let Some(Ref::Func(Some(new))) = board.get(&mut store, own) else {
                 continue;
             };
-            let door = door.to_raw(&mut store);
+            let place = doors.binary_search(&slot.function).ok();
+            let door = place.and_then(|p| links.own[p].clone().into_func());
+            let door = door.or_else(|| late.get(&slot.function).copied());
             // (The program may have put something else there.)
             if let Some(Ref::Func(Some(f))) = t.get(&mut store, slot.at)
-                && let raw = f.to_raw(&mut store)
-                && (raw == door || Some(raw) == before)
-                && let Some(f) = board.get(&mut store, u64::from(slot.function - first))
+                && let raw = f.to_raw(&mut store) as usize
+                && (links.stubs.contains(&raw)
+                    || late
+                        .get(&slot.function)
+                        .map(|d| d.to_raw(&mut store) as usize)
+                        == Some(raw)
+                    || door.map(|d| d.to_raw(&mut store) as usize) == Some(raw)
+                    || before.map(|f| f.to_raw(&mut store) as usize) == Some(raw))
             {
-                t.set(&mut store, slot.at, f)?;
+                // What script knows stays the same.
+                let known = match door {
+                    Some(door) => Some(door),
+                    None => before.filter(|_| better),
+                };
+                if let Some(known) = known {
+                    let raw = new.to_raw(&mut store) as usize;
+                    store.as_context_mut().data_mut().opened(raw, known);
+                }
+                t.set(&mut store, slot.at, Ref::Func(Some(new)))?;
             }
         }
         Ok(())
@@ -563,6 +672,49 @@ impl Instance {
         match &self.0 {
             Kind::Whole(..) => Ok(()),
             Kind::Split(split) => split.improve(store),
+        }
+    }
+
+    fn lazy_table(&self, table: &Table) -> Option<(&Split, u32)> {
+        let Kind::Split(split) = &self.0 else {
+            return None;
+        };
+        let lazy = &split.compiled.scan().lazy;
+        let mut own = (0..lazy.len()).filter(|&i| lazy[i]);
+        let found = own.find(|&i| {
+            let own = split.table(i);
+            own.is_some_and(|own| format!("{own:?}") == format!("{table:?}"))
+        })?;
+        Some((split, found as u32))
+    }
+
+    /// Script looks at entry `at` of `table`, which may be one of this
+    /// instance: have there what the module says.
+    pub fn fill<T: Embedder + 'static>(
+        &self,
+        mut store: impl AsContextMut<Data = T>,
+        table: &Table,
+        at: u64,
+    ) -> wasmtime::Result<()> {
+        match &self.0 {
+            Kind::Split(split) if split.is_stub(&mut store, table, at) => {}
+            _ => return Ok(()),
+        }
+        match self.lazy_table(table) {
+            Some((split, own)) => split.fill(store, own, at as u32),
+            None => Ok(()),
+        }
+    }
+
+    /// Another module gets `table`, which may be one of this instance.
+    pub fn complete<T: Embedder + 'static>(
+        &self,
+        store: impl AsContextMut<Data = T>,
+        table: &Table,
+    ) -> wasmtime::Result<()> {
+        match self.lazy_table(table) {
+            Some((split, own)) => split.complete(store, own),
+            None => Ok(()),
         }
     }
 

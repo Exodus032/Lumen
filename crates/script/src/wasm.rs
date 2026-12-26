@@ -732,9 +732,15 @@ pub(crate) fn install_with<'js>(
                       index: f64|
      -> Value<'js> {
         let table = table_of(state, id)?;
-        with_store(ctx, state, |cx| match table.get(&mut *cx, index as u64) {
-            Some(value) => ref_to_js(ctx, state, cx, value),
-            None => Ok(Value::new_undefined(ctx.clone())),
+        with_store(ctx, state, |cx| {
+            for instance in cx.data().instances.clone() {
+                let there = instance.fill(&mut *cx, &table, index as u64);
+                there.map_err(|e| type_error(ctx, &e.to_string()))?;
+            }
+            match table.get(&mut *cx, index as u64) {
+                Some(value) => ref_to_js(ctx, state, cx, value),
+                None => Ok(Value::new_undefined(ctx.clone())),
+            }
         })?
     });
     // Whether the value was one for the table.
@@ -1459,6 +1465,13 @@ fn link<'js>(
                     Some(_) => {}
                 }
             }
+            with_store(ctx, state, |cx| {
+                for instance in cx.data().instances.clone() {
+                    let there = instance.complete(&mut *cx, &table);
+                    there.map_err(|e| type_error(ctx, &e.to_string()))?;
+                }
+                Ok::<_, rquickjs::Error>(())
+            })??;
             Ok(Ok(table.into()))
         }
         ExternType::Global(ty) => {
