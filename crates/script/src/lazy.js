@@ -1444,7 +1444,7 @@ class TextDecoder {
 {
 const { I, N } = this;
 I.loadChunk('win');
-const { KEY, ID, EventTarget, MessageEvent, dispatch, domErr, idOf, wrap, structuredCloneLite, illegal } = I;
+const { KEY, EV, ID, EventTarget, MessageEvent, dispatch, domErr, idOf, wrap, structuredCloneLite, illegal } = I;
 const G = globalThis;
 let moSeq = 0;
 class MutationObserver {

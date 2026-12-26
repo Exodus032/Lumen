@@ -189,6 +189,9 @@ use std::time::Duration;
 use lumen_common::script::{ScriptContext, ScriptHost, ScriptService};
 use lumen_common::{EngineServices, Url};
 
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub use code::{OwnGlobals, own_globals};
 /// Re-exports of the service worker entry points.
 pub use pac::proxy_script;
 pub use sw::{ServiceWorkerFetcher, ServiceWorkerHost, ServiceWorkers};

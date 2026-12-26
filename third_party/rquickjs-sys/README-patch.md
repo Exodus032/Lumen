@@ -469,6 +469,9 @@ same: 8 bytes less for a function, 8 more for a closure. New calls:
 - `JS_IsShareableCode()`: false for code with a tagged template, whose object
   belongs to a realm.
 - `JS_EvalFunctionThis()`: `JS_EvalFunction()` with a `this`.
+- `JS_GlobalNames()`: the global variables compiled code uses. Only the test
+  `crates/script/tests/own_globals.rs` asks: a name none of the browser's own
+  files declares is a mistake that shows when that line first runs.
 - `JS_GetModuleCode()`, `JS_FreeModuleCode()`, `JS_NewModuleOfCode()`: a module
   of its own, with its own bindings, from another realm's compiled module.
 

@@ -38,6 +38,10 @@ static PRELUDE_MIN: LazyLock<(String, (usize, u64))> = LazyLock::new(|| {
     let id = crate::code::id_of(&text);
     (text, id)
 });
+#[cfg(debug_assertions)]
+pub(crate) fn prelude_text() -> &'static str {
+    &PRELUDE_MIN.0
+}
 /// The chunk defining each lazy global of the window.
 pub(crate) static LAZY_GLOBALS: LazyLock<std::collections::HashMap<&str, &str>> =
     LazyLock::new(|| natives::lazy_globals(prelude()));

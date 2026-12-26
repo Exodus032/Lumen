@@ -1536,12 +1536,7 @@ fn accept_for(destination: Destination, chrome: bool) -> &'static str {
 /// opaque to proxies (HTTPS) or local, like Chromium's
 /// `URLRequestHttpJob::AddExtraHeaders`.
 fn accept_encoding(url: &Url) -> &'static str {
-    let host = url.host_str().unwrap_or_default();
-    let local = match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
-        Ok(ip) => ip.is_loopback(),
-        Err(_) => host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost"),
-    };
-    if url.scheme() == "https" || local {
+    if url.scheme() == "https" || lumen_common::net::on_this_computer(url) {
         "gzip, deflate, br, zstd"
     } else {
         "gzip, deflate"
