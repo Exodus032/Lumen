@@ -127,6 +127,7 @@ mod selection;
 mod selects;
 mod session;
 mod snap;
+mod spelling;
 mod state;
 mod svg;
 mod targets;

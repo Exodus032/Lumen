@@ -663,6 +663,9 @@ pub enum EngineCommand {
     /// The user does not wait for the script any longer
     /// ([`EngineEvent::Unresponsive`]).
     GiveUp,
+    /// Write this in place of the misspelled word clicked last; `None`: the
+    /// word is right, look again.
+    Respell(Option<String>),
     /// Fetch the icon of the last [`SiteIconEvent::Wanted`].
     FetchIcon,
     /// The page holds the pointer from now on (`true`), or no more or not:
@@ -1418,6 +1421,9 @@ pub struct ContextMenuRequest {
     pub selection: Option<String>,
     /// The click was in an editable text control (cut/paste apply).
     pub editable: bool,
+    /// The misspelled word that was clicked, and what may have been meant
+    /// ([`EngineCommand::Respell`]).
+    pub misspelled: Option<(String, Vec<String>)>,
     /// The document that was clicked in, which may be a frame's: it is what
     /// opens `link` and `image`.
     pub initiator: Initiator,

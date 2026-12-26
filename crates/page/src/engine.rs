@@ -886,7 +886,19 @@ impl Engine {
             let input = matches!(cmd, EngineCommand::Input(_));
             let began = Instant::now();
             self.new_task();
+            let writes = matches!(
+                cmd,
+                EngineCommand::Input(
+                    InputEvent::KeyDown(_)
+                        | InputEvent::Text(_)
+                        | InputEvent::CompositionEnd { .. }
+                        | InputEvent::MouseDown { .. }
+                ) | EngineCommand::Paste(_)
+            );
             self.guarded(|e| e.handle(cmd));
+            if writes && let Some(state) = self.state() {
+                state.borrow_mut().check_spelling(false);
+            }
             if input {
                 self.long_task(began);
             }
@@ -1232,6 +1244,14 @@ impl Engine {
             }
             // (The script is through.)
             EngineCommand::GiveUp => {}
+            EngineCommand::Respell(_)
+                if self.focus_frame.is_some_and(|f| self.has_child_engine(f)) =>
+            {
+                if let Some(frame) = self.focus_frame {
+                    self.send_to_frame(frame, cmd);
+                }
+            }
+            EngineCommand::Respell(word) => self.respell(word),
             // Handled by `serve`.
             EngineCommand::Shutdown | EngineCommand::Discard => {}
             EngineCommand::SetSessionStorage(storage) => self.place.set_session_storage(storage),
@@ -2575,6 +2595,7 @@ impl TurnTrace {
 fn command_name(cmd: &EngineCommand) -> &'static str {
     match cmd {
         EngineCommand::GiveUp => "give-up",
+        EngineCommand::Respell(_) => "respell",
         EngineCommand::Navigate { .. } => "navigate",
         EngineCommand::Input(InputEvent::MouseMove { .. }) => "mousemove",
         EngineCommand::Input(InputEvent::MouseDown { .. }) => "mousedown",

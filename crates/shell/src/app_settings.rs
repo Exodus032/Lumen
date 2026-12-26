@@ -217,6 +217,9 @@ impl App {
         // No script engine (`--disable-javascript`): JavaScript stays off.
         prefs.javascript &= self.js_enabled;
         self.prefs.set(prefs);
+        if new.check_spelling != self.settings.check_spelling {
+            super::app_windows::set_spelling(new.check_spelling);
+        }
         let (max_live, timeout) = new.discard_policy();
         self.tabs.set_discard_policy(max_live, timeout);
         self.omnibox.set_search_template(new.search_template());

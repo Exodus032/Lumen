@@ -195,6 +195,9 @@ pub struct Settings {
     /// Each download asks for its place and name.
     pub ask_download: bool,
 
+    /// What the user writes is looked over for misspelled words.
+    pub check_spelling: bool,
+
     // Autofill.
     /// Sign-ins are offered for saving.
     pub save_passwords: bool,
@@ -231,6 +234,7 @@ impl Default for Settings {
             download_pdfs: false,
             download_folder: String::new(),
             ask_download: false,
+            check_spelling: true,
             save_passwords: true,
             save_addresses: true,
             max_live_tabs: crate::discard::MAX_LIVE as u8,
@@ -314,6 +318,9 @@ impl Settings {
                 "ask_download" => {
                     s.ask_download = parse_bool(value).unwrap_or(defaults.ask_download);
                 }
+                "check_spelling" => {
+                    s.check_spelling = parse_bool(value).unwrap_or(defaults.check_spelling);
+                }
                 "save_passwords" => {
                     s.save_passwords = parse_bool(value).unwrap_or(defaults.save_passwords);
                 }
@@ -369,6 +376,7 @@ impl Settings {
         put("download_pdfs", b(self.download_pdfs));
         put("download_folder", &self.download_folder);
         put("ask_download", b(self.ask_download));
+        put("check_spelling", b(self.check_spelling));
         put("save_passwords", b(self.save_passwords));
         put("save_addresses", b(self.save_addresses));
         put("max_live_tabs", &self.max_live_tabs.to_string());
@@ -511,6 +519,7 @@ impl Settings {
                     }
                 }
             }
+            "spelling" => self.check_spelling = checked("check_spelling"),
             "passwords" => self.save_passwords = checked("save_passwords"),
             "addresses" => self.save_addresses = checked("save_addresses"),
             "javascript" => self.javascript = checked("javascript"),
@@ -1004,6 +1013,7 @@ mod tests {
             download_pdfs: true,
             download_folder: "D:\\files".into(),
             ask_download: true,
+            check_spelling: false,
             save_passwords: false,
             save_addresses: false,
             max_live_tabs: 7,

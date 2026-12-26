@@ -55,6 +55,18 @@ use crate::sys;
 use crate::tabs::{ClosedWindow, Deliver, OpenMode, SharedHistory, Tab};
 use crate::zoom::ZoomMap;
 
+/// Have what the user writes looked over, or not.
+pub(super) fn set_spelling(on: bool) {
+    #[cfg(windows)]
+    lumen_common::spelling::install(on.then(|| {
+        let settings = Settings::default_path();
+        let file = settings.map(|p| p.with_file_name("dictionary.txt"));
+        Arc::new(sys::spelling::Speller::new(file)) as _
+    }));
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
 /// Quitting waits at most this long for the pages.
 const FAREWELL_LIMIT: Duration = Duration::from_secs(2);
 
@@ -415,6 +427,7 @@ impl Browser {
                 ZoomMap::default_path().map_or_else(ZoomMap::default, ZoomMap::load),
             )),
         };
+        set_spelling(deps.settings.check_spelling);
         Browser {
             windows: Vec::new(),
             current: 0,

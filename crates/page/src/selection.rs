@@ -910,6 +910,7 @@ impl DocState {
             background,
             color: color.unwrap_or_else(|| f.style.text_fill_color.unwrap_or(f.style.color)),
             underline: color.is_none(),
+            misspelled: false,
         })
     }
 
@@ -988,11 +989,13 @@ impl DocState {
             && self.ime.is_none()
             && self.custom_highlights.is_empty()
             && self.target_texts.is_empty()
+            && self.misspelled.is_none()
         {
             return None;
         }
         let frags = self.text_fragments();
         let mut spans = Vec::new();
+        self.misspelled_spans(&frags, &mut spans);
         // The IME composition's underline, under the other highlights.
         self.composition_spans(&frags, &mut spans);
         for highlight in &self.custom_highlights {

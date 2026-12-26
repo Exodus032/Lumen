@@ -2858,6 +2858,15 @@ impl App {
             MenuAction::ViewSource => self.run_action(Action::ViewSource),
             MenuAction::Print => self.run_action(Action::Print),
             MenuAction::SavePdf => self.save_pdf(),
+            MenuAction::Respell(word) => {
+                self.tabs.send_active(msg::EngineCommand::Respell(Some(word)));
+            }
+            MenuAction::Learn(word) => {
+                if let Some(who) = lumen_common::spelling::get() {
+                    who.learn(&word);
+                }
+                self.tabs.send_active(msg::EngineCommand::Respell(None));
+            }
             other => self.run_menu_action(other),
         }
         true

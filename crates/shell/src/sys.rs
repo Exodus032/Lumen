@@ -11,6 +11,9 @@ use crate::frame::{FrameEvent, HitRegions};
 #[cfg(not(windows))]
 use winit::window::Window;
 
+#[cfg(windows)]
+pub mod spelling;
+
 /// Private bytes of this process (what `MEMORY.md` reports), or `None` when
 /// the OS call fails or on other platforms.
 #[cfg(windows)]

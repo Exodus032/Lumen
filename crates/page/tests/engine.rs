@@ -530,6 +530,7 @@ fn link_hover_and_clicks() {
                 link: Some(next.clone()),
                 image: None,
                 selection: None,
+                misspelled: None,
                 editable: false,
                 initiator: lumen_common::net::Initiator::of(&url_of(HOME)),
                 sandbox: lumen_common::security::Sandbox::NONE,

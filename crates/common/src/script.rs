@@ -1585,6 +1585,8 @@ pub enum InputKind {
     InsertLineBreak,
     InsertFromPaste,
     InsertFromDrop,
+    /// A misspelled word gives way to a suggestion.
+    InsertReplacementText,
     DeleteContentBackward,
     DeleteContentForward,
     DeleteWordBackward,
@@ -1605,6 +1607,7 @@ impl InputKind {
             InputKind::InsertLineBreak => "insertLineBreak",
             InputKind::InsertFromPaste => "insertFromPaste",
             InputKind::InsertFromDrop => "insertFromDrop",
+            InputKind::InsertReplacementText => "insertReplacementText",
             InputKind::DeleteContentBackward => "deleteContentBackward",
             InputKind::DeleteContentForward => "deleteContentForward",
             InputKind::DeleteWordBackward => "deleteWordBackward",

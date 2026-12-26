@@ -89,7 +89,7 @@ use lumen_common::geom::{AxisTransform, EdgeSizes, Edges, Point, Rect, Size};
 use lumen_common::image::{DecodedImage, ImageRef};
 use lumen_common::layout::BarFill;
 use lumen_common::layout::{
-    Fragment, FragmentId, FragmentKind, GeometryTables, LayoutTree, PositionedGlyph, ScenePart,
+    Fragment, FragmentId, FragmentKind, GeometryTables, HighlightSpan, LayoutTree, PositionedGlyph, ScenePart,
     TextFragment, Widget, border_radii, inner_radii, is_item, plane_transform, used_z_index,
 };
 use lumen_common::matrix::Projective;
@@ -100,7 +100,7 @@ use lumen_common::style::{
     BorderStyle, BoxShadow, ClipShape, Color, ColorScheme, ComputedStyle, DecorationThickness,
     Direction, Display, FilterOp, Float, Gradient, GradientLayer, LayerGeometry, LayerSize,
     LengthPercentage, LengthPercentageAuto, MaskImage, Overflow, Position, ScrollbarWidth,
-    Visibility, transform_mat4,
+    TextDecorationLine, TextDecorationStyle, UnderlinePosition, Visibility, transform_mat4,
 };
 
 /// Default canvas color when the root's used color scheme is dark.
@@ -2228,6 +2228,10 @@ impl<'a> Builder<'a> {
                         },
                     );
                 }
+                if span.misspelled {
+                    self.emit(clip, squiggle(span, text, op));
+                    continue;
+                }
                 let (a, b) = (
                     (span.glyphs.0 as usize).min(n),
                     (span.glyphs.1 as usize).min(n),
@@ -2867,6 +2871,32 @@ fn map_runs(xf: &AxisTransform, runs: &[GlyphRun]) -> Arc<[GlyphRun]> {
                 .collect(),
         })
         .collect()
+}
+
+/// The line under a misspelled word.
+fn squiggle(span: &HighlightSpan, text: &TextFragment, op: f32) -> DisplayItem {
+    let color = Color::rgb(217, 48, 37).with_opacity(op);
+    let mut line = TextDecorationLine::NONE;
+    line.underline = true;
+    DisplayItem::Decoration(Arc::new(DecorationRun {
+        line: DecorationLine::Underline,
+        deco: AppliedDecoration {
+            line,
+            style: TextDecorationStyle::Wavy,
+            color,
+            thickness: DecorationThickness::Length(LengthPercentage::Px(1.0)),
+            underline_offset: None,
+            underline_position: UnderlinePosition::Auto,
+            skip_ink: false,
+            font_size: text.font_size,
+        },
+        color,
+        x: span.x0,
+        width: span.x1 - span.x0,
+        baseline: text.baseline,
+        metrics: text.metrics,
+        skip: None,
+    }))
 }
 
 /// Top edge (document px) and thickness of an IME composition's underline.

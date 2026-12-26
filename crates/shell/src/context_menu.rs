@@ -60,6 +60,10 @@ pub enum MenuAction {
     Print,
     /// The page as a PDF file.
     SavePdf,
+    /// Write this in place of the misspelled word.
+    Respell(String),
+    /// This word is right.
+    Learn(String),
     /// Open in a window of its own, for the document it is in.
     OpenInWindow {
         url: Url,
@@ -188,6 +192,20 @@ pub fn build_items(
     };
     let mut items = Vec::new();
     if req.editable {
+        if let Some((word, suggestions)) = &req.misspelled {
+            for s in suggestions {
+                items.push(MenuEntry::item(s, None, MenuAction::Respell(s.clone())));
+            }
+            if suggestions.is_empty() {
+                items.push(MenuEntry::Note {
+                    text: "No spelling suggestions".to_owned(),
+                    strong: false,
+                });
+            }
+            let learn = MenuAction::Learn(word.clone());
+            items.push(MenuEntry::item("Add to dictionary", None, learn));
+            items.push(MenuEntry::Separator);
+        }
         let has = selection.is_some();
         items.push(MenuEntry::item("Cut", Some("Ctrl+X"), MenuAction::Cut).enabled(has));
         items.push(MenuEntry::item("Copy", Some("Ctrl+C"), MenuAction::Copy).enabled(has));
@@ -472,6 +490,7 @@ mod tests {
             image: None,
             selection: None,
             editable: false,
+            misspelled: None,
             initiator: Initiator::Browser,
             sandbox: Sandbox::NONE,
         }

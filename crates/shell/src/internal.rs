@@ -714,6 +714,7 @@ impl Pages {
              <a class=\"item\" href=\"#search\">Search engine</a>\
              <a class=\"item\" href=\"#privacy\">Privacy and security</a>\
              <a class=\"item\" href=\"#downloads\">Downloads</a>\
+             <a class=\"item\" href=\"#spelling\">Spelling</a>\
              <a class=\"item\" href=\"#passwords\">Passwords</a>\
              <a class=\"item\" href=\"#addresses\">Addresses</a>\
              <a class=\"item\" href=\"#sites\">Site settings</a>\
@@ -734,6 +735,7 @@ impl Pages {
         search_section(&mut html, &s, rev);
         privacy_section(&mut html, &s, rev);
         downloads_section(&mut html, &s, rev);
+        spelling_section(&mut html, &s, rev);
         self.passwords_section(&mut html, &s, rev);
         self.addresses_section(&mut html, &s, rev);
         self.sites_section(&mut html);
@@ -1369,6 +1371,20 @@ fn search_section(html: &mut String, s: &Settings, rev: u64) {
          <input class=\"wide\" type=\"text\" name=\"search_custom\" value=\"{}\" \
          placeholder=\"https://example.com/search?q=%s\"></label></p>",
         esc(&s.search_custom)
+    );
+    form_end(html);
+}
+
+fn spelling_section(html: &mut String, s: &Settings, rev: u64) {
+    html.push_str("<section id=\"spelling\"><h2>Spelling</h2>");
+    form_start(html, "spelling", rev);
+    checkbox(
+        html,
+        "check_spelling",
+        s.check_spelling,
+        "Underline misspelled words while you write",
+        "Checked by Windows on this computer, in the languages set up in Windows. A right click \
+         on a word offers corrections.",
     );
     form_end(html);
 }

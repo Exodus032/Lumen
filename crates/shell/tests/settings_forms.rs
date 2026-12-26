@@ -108,6 +108,7 @@ fn custom() -> Settings {
         download_pdfs: true,
         download_folder: "D:\\files".into(),
         ask_download: true,
+        check_spelling: false,
         save_passwords: false,
         save_addresses: false,
         max_live_tabs: 9,
@@ -124,8 +125,8 @@ fn unchanged_forms_reproduce_the_settings() {
         pages.set_settings(shown.clone());
         let html = settings_html(&pages);
         let urls = submissions(&html);
-        // Nine section forms, "Clear browsing data" and "Add an address".
-        assert_eq!(urls.len(), 11, "{urls:?}");
+        // Ten section forms, "Clear browsing data" and "Add an address".
+        assert_eq!(urls.len(), 12, "{urls:?}");
         // Start from the opposite settings so every field must be carried
         // by some form (the theme is chosen by links, not a form field).
         let mut s = if shown == Settings::default() {
@@ -156,7 +157,7 @@ fn unchanged_forms_reproduce_the_settings() {
                 other => panic!("{url}: {other:?}"),
             }
         }
-        assert_eq!(sections, 9);
+        assert_eq!(sections, 10);
         assert_eq!(s, shown, "forms of {shown:?}");
     }
 }
@@ -202,6 +203,7 @@ fn each_section_applies_only_its_fields() {
                 expected.download_folder = target.download_folder.clone();
                 expected.ask_download = target.ask_download;
             }
+            "spelling" => expected.check_spelling = target.check_spelling,
             "passwords" => expected.save_passwords = target.save_passwords,
             "addresses" => expected.save_addresses = target.save_addresses,
             "javascript" => expected.javascript = target.javascript,
@@ -232,7 +234,7 @@ fn forms_carry_the_settings_revision() {
         .iter()
         .filter(|u| u.query_pairs().any(|(k, _)| k == "section"))
         .collect();
-    assert_eq!(sections.len(), 9);
+    assert_eq!(sections.len(), 10);
     for url in &urls {
         assert!(!is_stale_form(url, shown), "{url}");
     }

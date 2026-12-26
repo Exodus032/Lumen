@@ -168,6 +168,8 @@ windows = { version = "0.101.0", default-features = false, features = [
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    # Spelling (lumen-shell `sys::spelling`): ISpellChecker.
+    "Win32_Globalization",
     # VARIANT, for the H.264 encoder's settings (lumen-media `sys::encode`).
     "Win32_System_Ole",
     "Win32_System_Threading",
