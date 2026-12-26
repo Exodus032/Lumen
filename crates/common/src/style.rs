@@ -1388,6 +1388,8 @@ impl BoxKinds {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotionTarget {
     pub node: NodeId,
+    /// Only its pseudo-elements animate.
+    pub pseudo: bool,
     /// Something animates that layout depends on.
     pub layout: bool,
     /// `transform` animates, and how far it can take the element.

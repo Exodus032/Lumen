@@ -129,7 +129,7 @@ impl DocState {
             }
         }
         if changed {
-            self.patch_roots = None;
+            self.rebuild_list();
         }
     }
 

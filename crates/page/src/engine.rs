@@ -547,6 +547,10 @@ pub(crate) struct Engine {
     pub(crate) pictures: crate::pictures::Review,
     /// Of a frame: whether it can be seen.
     pub(crate) in_view: crate::frames::InView,
+    /// When resize and intersection observers last looked.
+    pub(crate) observed_at: Option<Instant>,
+    /// Animation frame callbacks ran in this turn.
+    framed: bool,
     /// What the frames' visibility was last worked out from.
     pub(crate) frames_seen: Option<(u64, Point, Size, bool)>,
     /// The last emitted display list (shared with the shell's frame), the
@@ -758,6 +762,33 @@ impl Drop for Engine {
     }
 }
 
+/// The earliest of several moments, and which line of code wants it (for
+/// `LUMEN_TRACE_IDLE`).
+#[derive(Default)]
+struct Soonest {
+    time: Option<Instant>,
+    by: Option<&'static std::panic::Location<'static>>,
+}
+
+impl Soonest {
+    #[track_caller]
+    fn at(&mut self, t: Instant) {
+        if self.time.is_none_or(|n| t < n) {
+            self.time = Some(t);
+            self.by = Some(std::panic::Location::caller());
+        }
+    }
+
+    fn tell(&self, now: Instant) {
+        if let (Some(t), Some(by)) = (self.time, self.by) {
+            lumen_common::tally::add(lumen_common::tally::start(), 1, || {
+                let soon = if t <= now { "at once" } else { "later" };
+                format!("wake {soon} for {}:{}", by.file(), by.line())
+            });
+        }
+    }
+}
+
 impl Engine {
     pub fn new(
         services: EngineServices,
@@ -799,6 +830,8 @@ impl Engine {
             last_list_len: 0,
             pictures: crate::pictures::Review::default(),
             in_view: crate::frames::InView::SHOWN,
+            observed_at: None,
+            framed: false,
             frames_seen: None,
             last_list: None,
             last_doc_size: Size::ZERO,
@@ -922,6 +955,9 @@ impl Engine {
             }
             let mut trace = TurnTrace::start();
             let name = trace.on().then(|| command_name(&cmd));
+            lumen_common::tally::add(lumen_common::tally::start(), 1, || {
+                format!("command {}", command_name(&cmd))
+            });
             let input = matches!(cmd, EngineCommand::Input(_));
             let began = Instant::now();
             self.new_task();
@@ -995,56 +1031,56 @@ impl Engine {
     /// queued tasks.
     pub(crate) fn deadline(&self) -> Option<Instant> {
         let now = Instant::now();
-        let mut next: Option<Instant> = None;
-        let mut at = |t: Instant| next = Some(next.map_or(t, |n| n.min(t)));
+        let mut next = Soonest::default();
         let frame_at = self.last_frame.map_or(now, |t| t + FRAME_INTERVAL);
         let raf_at = self.last_raf.map_or(now, |t| t + FRAME_INTERVAL);
         // While a load holds frames back, the load itself brings the next
         // turn: `load_ready`, or the fetch it waits for wakes the engine.
         let animates = self.renders() && !self.render_blocked();
         if self.load_ready() || self.next_step != 0 {
-            at(now);
+            next.at(now);
         }
         if self.redirecting() {
-            return next;
+            return next.time;
         }
         match &self.content {
             Content::Blank => {}
             Content::Crashed(_) => {
                 if self.visible && self.frame_dirty {
-                    at(frame_at);
+                    next.at(frame_at);
                 }
             }
             Content::Page(page) => {
                 let st = page.state.borrow();
                 if !st.tasks.is_empty() {
-                    at(now);
+                    next.at(now);
                 }
                 if st.loader.busy() {
-                    at(now + POLL_INTERVAL);
+                    next.at(now + POLL_INTERVAL);
                 }
                 if !self.parser_blocked() && st.doc.csp.as_ref().is_some_and(|csp| csp.pending()) {
-                    at(now);
+                    next.at(now);
                 }
                 if animates && let Some(t) = self.snap_deadline() {
-                    at(t.max(frame_at));
+                    next.at(t.max(frame_at));
                 }
                 if animates {
                     if self.frame_dirty || st.needs_update() {
-                        at(frame_at);
+                        next.at(frame_at);
                     }
                     if let Some(t) = st.motion_plan.deadline() {
-                        at(t);
+                        next.at(t);
                     }
                 }
+                let paints = self.frame_dirty || st.needs_update();
                 if let Some(t) = st.refresh.as_ref().and_then(|r| r.at) {
-                    at(t);
+                    next.at(t);
                 }
                 if let Some(t) = st.forms.autofill.script_login_expiry() {
-                    at(t);
+                    next.at(t);
                 }
                 if let Some(t) = self.frames_deadline {
-                    at(t);
+                    next.at(t);
                 }
                 if animates
                     && (self.scroll_pending
@@ -1053,38 +1089,53 @@ impl Engine {
                         || !st.snap_events.is_empty()
                         || (st.selection_drag.is_some() && self.pointer_outside_page()))
                 {
-                    at(raf_at);
+                    next.at(raf_at);
                 }
                 drop(st);
                 if let Some(script) = &page.script {
                     let ctx = script.borrow();
+                    if ctx.has_sights() {
+                        next.at(now);
+                    }
                     if let Some(t) = self.gc_at {
-                        at(t);
+                        next.at(t);
                     }
                     if let Some(t) = ctx.next_wakeup() {
-                        at(t);
+                        next.at(t);
                     }
-                    if animates && let Some(due) = ctx.animation_frame_due() {
-                        at(raf_at.max(due));
+                    let frame = ctx.animation_frame_due().map(|due| raf_at.max(due));
+                    if animates && let Some(t) = frame {
+                        next.at(t);
+                    }
+                    drop(ctx);
+                    if self.visible
+                        && self.painted
+                        && let Some(due) = self.observers_due(paints)
+                    {
+                        let look = self.observed_at.map_or(due, |t| t + FRAME_INTERVAL);
+                        let look = due.max(look).max(frame_at);
+                        // (With the callbacks, if any are to come.)
+                        next.at(frame.map_or(look, |t| look.max(t)));
                     }
                 }
             }
         }
         if let Some(t) = self.pictures_due() {
-            at(t);
+            next.at(t);
         }
         // A drag goes on while the pointer rests.
         if let Some(drag) = &self.pointer.drag {
-            at(drag.next);
+            next.at(drag.next);
         }
         // Local child engines have no thread of their own.
         if let Some(t) = self.local_due {
-            at(t);
+            next.at(t);
         }
         if let Some(t) = self.a11y.due {
-            at(t);
+            next.at(t);
         }
-        next
+        next.tell(now);
+        next.time
     }
 
     pub fn emit(&self, event: EngineEvent) {
@@ -1893,7 +1944,9 @@ impl Engine {
         let now = Instant::now();
         match step {
             "frames" => {
+                self.framed = false;
                 self.poll_frame_inbox();
+                self.find_place();
                 self.poll_frames();
             }
             "load" => {
@@ -1923,6 +1976,10 @@ impl Engine {
                     if woke || ctx.next_wakeup().is_some_and(|t| t <= now) {
                         ctx.run_pending(now);
                     }
+                    // (After the timers of the frame it was seen in.)
+                    if ctx.has_sights() {
+                        ctx.deliver_sights();
+                    }
                 }
             }
             "gc" => self.scheduled_collection(now),
@@ -1947,6 +2004,7 @@ impl Engine {
             _ => {
                 self.autofill_script_login_check();
                 self.sync_frames();
+                self.place_frames();
                 if let Some(state) = self.state() {
                     state.borrow_mut().follow_early();
                 }
@@ -2233,6 +2291,7 @@ impl Engine {
         }
         if wants {
             let timestamp = now.duration_since(self.time_origin).as_secs_f64() * 1000.0;
+            self.framed = true;
             if let Some(script) = script {
                 script.borrow_mut().run_animation_frame(timestamp);
             }
@@ -2296,6 +2355,14 @@ impl Engine {
             return;
         }
         if !force && self.in_view.throttled && self.painted {
+            // Out of view it is not laid out, but is told that it is.
+            if self.visible
+                && self
+                    .observers_due(false)
+                    .is_some_and(|t| t <= Instant::now())
+            {
+                self.watch_out_of_view();
+            }
             return;
         }
         let state = match &self.content {
@@ -2339,10 +2406,26 @@ impl Engine {
             return;
         }
         st.plan_motion();
-        if !(self.frame_dirty || st.needs_update()) {
+        let paints = self.frame_dirty || st.needs_update();
+        drop(st);
+        let observes = self.visible
+            && self
+                .observers_due(paints)
+                .is_some_and(|t| t <= Instant::now())
+            && (self.framed
+                || self
+                    .observed_at
+                    .is_none_or(|t| t.elapsed() >= FRAME_INTERVAL)
+                    && self
+                        .script_rc()
+                        .is_none_or(|s| !s.borrow().wants_animation_frame()));
+        let mut st = state.borrow_mut();
+        if !paints && !observes {
             return;
         }
+        // (Animation frame callbacks are part of the frame they ran for.)
         if !force
+            && !self.framed
             && self
                 .last_frame
                 .is_some_and(|t| t.elapsed() < FRAME_INTERVAL)
@@ -2365,13 +2448,26 @@ impl Engine {
         if st.update_timelines() {
             st.flush_layout();
         }
+        if self.visible {
+            drop(st);
+            if self
+                .observers_due(true)
+                .is_some_and(|t| t <= Instant::now())
+            {
+                self.run_observers();
+            }
+            st = state.borrow_mut();
+            if !(self.frame_dirty || st.needs_update()) {
+                return;
+            }
+        }
         st.plan_motion();
         let key = (st.layout_epoch, st.highlight_epoch);
         // (Custom highlights also change with the styles alone.)
         if st.highlights_key != Some(key) || !st.custom_highlights.is_empty() {
             let spans = st.highlight_spans();
             if st.layout.highlights != spans {
-                st.patch_roots = None;
+                st.rebuild_list();
                 st.layout.highlights = spans;
             }
             st.highlights_key = Some(key);
@@ -2383,9 +2479,10 @@ impl Engine {
             if st.paint_dirty || self.frame_dirty {
                 st.refresh_transition();
             }
-            st.patch_roots = None;
+            st.rebuild_list();
         }
         let shown = st.transition_list();
+        let counted = lumen_common::tally::start();
         // The PDF viewer's lists have its highlights added, those of a drag
         // its picture: built afresh.
         let plain = st.pdf.is_none() && self.pointer.drag_image.is_none();
@@ -2395,6 +2492,7 @@ impl Engine {
             Some(list) => Some(list),
             None => self.patched_list(&st.layout, roots, &repainted),
         };
+        let reused = patched.is_some();
         let mut list = match patched {
             Some(list) => list,
             // Room for the previous list's items plus a little growth, so
@@ -2408,6 +2506,7 @@ impl Engine {
                     .build_with_capacity(&st.layout, n + n / 64 + 8),
             },
         };
+        lumen_common::tally::add(counted, 1, || format!("display list (patched: {reused})"));
         if let Some(pdf) = st.pdf.as_deref() {
             pdf.paint_over(&mut list, st.doc.focused());
         }
@@ -2471,6 +2570,10 @@ impl Engine {
     ) -> Option<DisplayList> {
         let roots = roots?;
         if self.frame_dirty || (roots.is_empty() && repainted.is_empty()) {
+            let frame = self.frame_dirty;
+            lumen_common::tally::add(lumen_common::tally::start(), 1, || {
+                format!("new list (frame: {frame})")
+            });
             return None;
         }
         let previous = self.last_list.as_ref()?;
