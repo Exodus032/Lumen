@@ -16,21 +16,30 @@ pub(crate) struct KnownStyles {
     full: usize,
 }
 
+/// So many styles with the same key are told apart.
+const PLACES: u64 = 4;
+
 impl KnownStyles {
     pub fn share(&mut self, style: ComputedStyle) -> Arc<ComputedStyle> {
         if self.styles.len() >= self.full {
             self.styles.retain(|_, s| Arc::strong_count(s) > 1);
             self.full = 2 * self.styles.len() + 64;
         }
-        let digest = digest(&style);
-        match self.styles.get(&digest) {
-            Some(known) if **known == style => known.clone(),
-            _ => {
-                let new = Arc::new(style);
-                self.styles.insert(digest, new.clone());
-                new
+        let first = digest(&style);
+        let mut free = first;
+        for key in (0..PLACES).map(|i| first.wrapping_add(i)) {
+            match self.styles.get(&key) {
+                Some(known) if **known == style => return known.clone(),
+                Some(_) => {}
+                None => {
+                    free = key;
+                    break;
+                }
             }
         }
+        let new = Arc::new(style);
+        self.styles.insert(free, new.clone());
+        new
     }
 }
 
@@ -74,6 +83,7 @@ fn digest(s: &ComputedStyle) -> u64 {
         s.border_width.bottom.to_bits(),
         s.opacity.to_bits(),
         s.flex_grow.to_bits(),
+        s.font_weight.0 as u32 | (s.text_align as u32) << 16 | (s.font_style as u32) << 24,
         s.white_space as u32 | (s.cursor as u32) << 8 | (s.visibility as u32) << 16,
         s.decorations.as_ref().map_or(0, |d| d.len() as u32 + 1),
         s.z_index.map_or(0, |z| z as u32 ^ 0x55),

@@ -417,7 +417,12 @@ impl<'a> Emitter<'a> {
     }
 
     /// Add a fragment whose geometry is relative to `at`.
-    pub(crate) fn push_at(&mut self, parent: FragmentId, at: Point, mut fragment: Fragment) -> FragmentId {
+    pub(crate) fn push_at(
+        &mut self,
+        parent: FragmentId,
+        at: Point,
+        mut fragment: Fragment,
+    ) -> FragmentId {
         place(&mut fragment, at);
         self.push(Some(parent), fragment)
     }

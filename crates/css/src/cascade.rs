@@ -59,8 +59,8 @@ use crate::deps::{D_SELF, D_SUBTREE, Invalidation, invalidate};
 use crate::gradient::{KindSpec, RadialSizeSpec};
 use crate::grid::{GridAreas, GridNames, TrackItem, TrackList, TrackSpec};
 use crate::hints::{meta_color_scheme_key, presentational_hints};
-use crate::known::KnownStyles;
 use crate::index::{AncestorFilter, RuleIndex};
+use crate::known::KnownStyles;
 use crate::layers::{self, SizeSpec};
 use crate::properties::{
     ALL_PROPS, ClipPathSpec, ContentPart, ContentSpec, EdgeSpec, Expanded, FilterSpec,
