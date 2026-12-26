@@ -36,8 +36,8 @@ use crate::history::HistoryEntry;
 use crate::icons::{IconSheet, Icons};
 use crate::listing::{self, DownloadRow};
 use crate::settings::{
-    LIVE_TABS_MAX, LIVE_TABS_MIN, MAX_STARTUP_PAGES, ProxyChoice, REVISION_FIELD, SearchEngine,
-    Settings, Startup, ZOOM_LEVELS,
+    DnsChoice, LIVE_TABS_MAX, LIVE_TABS_MIN, MAX_STARTUP_PAGES, ProxyChoice, REVISION_FIELD,
+    SearchEngine, Settings, Startup, ZOOM_LEVELS,
 };
 use crate::theme::{Theme, ThemeId};
 
@@ -525,10 +525,15 @@ impl Pages {
     /// bookmarks added and whether any source was read.
     pub fn apply(&self, report: &Report) -> (bool, usize) {
         let bookmarks = self.bookmarks().add(&report.bookmarks);
+        let counted = |n: usize, one: &str, more: &str| match n {
+            1 => format!("1 {one}"),
+            n => format!("{n} {more}"),
+        };
         let mut summary = format!(
-            "Imported {bookmarks} bookmarks, {} history entries and {} cookies",
-            report.visits.len(),
-            report.cookies.len()
+            "Imported {}, {} and {}",
+            counted(bookmarks, "bookmark", "bookmarks"),
+            counted(report.visits.len(), "history entry", "history entries"),
+            counted(report.cookies.len(), "cookie", "cookies")
         );
         if !report.sources.is_empty() {
             summary.push_str(&format!(" from {}", report.sources.join(", ")));
@@ -838,6 +843,22 @@ impl Pages {
                 crate::autofill::DOTS,
                 esc(&query_component(&c.origin)),
                 esc(&query_component(&c.username))
+            );
+        }
+        html.push_str(
+            "<details><summary>Import passwords</summary><p class=\"muted\">From a CSV file \
+             that another browser or a password manager saved. Passwords you have already are \
+             replaced where the site and username match.</p><p class=\"row\">\
+             <a class=\"btn\" href=\"about:settings?action=passwords-import\">Choose file</a></p>\
+             </details>",
+        );
+        if !saved.is_empty() {
+            html.push_str(
+                "<details><summary>Export passwords</summary><p class=\"warn\">The file is not \
+                 encrypted: anyone who can open it can read all your passwords. Delete it as soon \
+                 as you have used it.</p><p class=\"row\">\
+                 <a class=\"btn\" href=\"about:settings?action=passwords-export\">Save as CSV file</a>\
+                 </p></details>",
             );
         }
         let never = store.map(|s| s.never_sites()).unwrap_or_default();
@@ -1190,6 +1211,7 @@ fn page_html(url: &Url, title: &str, body: &str, theme: &Theme) -> Response {
          border-radius:14px;text-decoration:none}}\
          .btn.on{{background:{hi};color:{hi_text};border-color:{accent};font-weight:bold}}\
          .themes{{margin:4px 0 10px}}\
+         .languages{{columns:2;margin:0 0 10px}}.languages label{{display:block;padding:3px 0}}\
          .theme{{display:inline-block;margin:0 8px 8px 0;padding:5px;border:1px solid {line};\
          border-radius:8px;text-decoration:none;color:{surface_text};vertical-align:top}}\
          .theme.on{{border-color:{accent};background:{hi};color:{hi_text};font-weight:bold}}\
@@ -1376,21 +1398,64 @@ fn search_section(html: &mut String, s: &Settings, rev: u64) {
 fn network_section(html: &mut String, s: &Settings, rev: u64) {
     html.push_str("<section id=\"network\"><h2>Network</h2>");
     form_start(html, "network", rev);
+    html.push_str("<p class=\"label\">Proxy</p>");
+    let field = |html: &mut String, name, label, value: &str, hint, more: &str| {
+        let _ = write!(
+            html,
+            "<p class=\"row\"><input class=\"wide\" type=\"text\" name=\"{name}\" \
+             aria-label=\"{label}\" value=\"{}\" placeholder=\"{hint}\"{more}></p>",
+            esc(value)
+        );
+    };
     for choice in ProxyChoice::ALL {
+        let on = choice == s.proxy;
+        radio(html, "proxy", choice.as_str(), on, choice.label());
+        match choice {
+            ProxyChoice::Manual => {
+                let hint = "proxy.example:8080";
+                field(
+                    html,
+                    "proxy_server",
+                    "Proxy server",
+                    &s.proxy_server,
+                    hint,
+                    "",
+                );
+            }
+            ProxyChoice::Script => {
+                let hint = "https://proxy.example/proxy.pac";
+                field(
+                    html,
+                    "proxy_script",
+                    "Setup script",
+                    &s.proxy_script,
+                    hint,
+                    "",
+                );
+            }
+            _ => {}
+        }
+    }
+    html.push_str("<p class=\"label\">Secure DNS</p>");
+    for choice in DnsChoice::ALL {
         radio(
             html,
-            "proxy",
+            "dns",
             choice.as_str(),
-            choice == s.proxy,
+            choice == s.dns,
             choice.label(),
         );
     }
-    let _ = write!(
-        html,
-        "<p class=\"row\"><input class=\"wide\" type=\"text\" name=\"proxy_server\" \
-         aria-label=\"Proxy server\" value=\"{}\" placeholder=\"proxy.example:8080\"><br>\
-         <span class=\"muted small\">Takes effect the next time Lumen starts.</span></p>",
-        esc(&s.proxy_server)
+    let hint = "https://dns.example/dns-query";
+    let list = " list=\"dns-servers\"";
+    field(html, "dns_server", "DNS server", &s.dns_server, hint, list);
+    html.push_str("<datalist id=\"dns-servers\">");
+    for (name, address) in crate::secure_dns::PROVIDERS {
+        let _ = write!(html, "<option value=\"{address}\">{}</option>", esc(name));
+    }
+    html.push_str(
+        "</datalist><p class=\"muted small\">Encrypts which sites you look up. Changes here take \
+         effect the next time Lumen starts.</p>",
     );
     form_end(html);
 }
@@ -1403,9 +1468,42 @@ fn spelling_section(html: &mut String, s: &Settings, rev: u64) {
         "check_spelling",
         s.check_spelling,
         "Underline misspelled words while you write",
-        "Checked by Windows on this computer, in the languages set up in Windows. A right click \
-         on a word offers corrections.",
+        "Checked by Windows on this computer. A right click on a word offers corrections.",
     );
+    #[cfg(windows)]
+    let available = crate::sys::spelling::available();
+    #[cfg(not(windows))]
+    let available: &[(String, String)] = &[];
+    let unknown = s
+        .spelling_languages
+        .iter()
+        .filter(|t| !available.iter().any(|(tag, _)| tag == *t));
+    let all = available
+        .iter()
+        .map(|(tag, name)| (tag, name))
+        .chain(unknown.map(|t| (t, t)));
+    let chosen = s.spelling_languages.len();
+    let _ = write!(
+        html,
+        "<details><summary>Languages: {}</summary><p class=\"muted small\">None selected: the \
+         languages set up in Windows. More can be added in the Windows settings, under Time &amp; \
+         language.</p><div class=\"languages\">",
+        match chosen {
+            0 => "set up in Windows".to_owned(),
+            n => format!("{n} selected"),
+        }
+    );
+    for (tag, name) in all {
+        let on = s.spelling_languages.contains(tag);
+        let _ = write!(
+            html,
+            "<label><input type=\"checkbox\" name=\"spelling_language\" value=\"{}\"{}> {}</label>",
+            esc(tag),
+            if on { " checked" } else { "" },
+            esc(name)
+        );
+    }
+    html.push_str("</div></details>");
     form_end(html);
 }
 
@@ -1561,6 +1659,14 @@ fn performance_section(html: &mut String, s: &Settings, rev: u64) {
         s.throttle_background,
         "Throttle background tabs",
         "Timers of hidden tabs run at most once a second.",
+    );
+    checkbox(
+        html,
+        "hardware_video",
+        s.hardware_video,
+        "Use hardware acceleration for video",
+        "The graphics card decodes large videos, which takes far less of the processor. Without \
+         one, or while a game has the whole screen, the processor does it.",
     );
     form_end(html);
 }
@@ -1795,7 +1901,7 @@ mod tests {
             ))
             .unwrap();
         let body = String::from_utf8(settings.body).unwrap();
-        assert!(body.contains("Imported 1 bookmarks"));
+        assert!(body.contains("Imported 1 bookmark,"));
         assert!(body.contains("3 cookies skipped"));
 
         let page = pages

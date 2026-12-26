@@ -10,7 +10,7 @@ use lumen_common::msg::TabMemory;
 use lumen_common::net::{Destination, Fetcher, Request as NetRequest};
 use lumen_shell::internal::{Bookmarks, MemoryRow, Pages};
 use lumen_shell::settings::{
-    ClearData, ProxyChoice, Request, SearchEngine, Settings, Startup, is_stale_form,
+    ClearData, DnsChoice, ProxyChoice, Request, SearchEngine, Settings, Startup, is_stale_form,
 };
 use lumen_shell::theme::ThemeId;
 
@@ -112,12 +112,17 @@ fn custom() -> Settings {
         ask_download: true,
         proxy: ProxyChoice::Manual,
         proxy_server: "proxy.test:8080".into(),
+        proxy_script: "https://p.test/p.pac".into(),
+        dns: DnsChoice::Server,
+        dns_server: "https://d.test/q{?dns}".into(),
         check_spelling: false,
+        spelling_languages: vec!["de-DE".into(), "xx-made-up".into()],
         save_passwords: false,
         save_addresses: false,
         max_live_tabs: 9,
         discard_after_minutes: 0,
         throttle_background: false,
+        hardware_video: false,
         unknown: vec![("from_the_future".into(), "x".into())],
     }
 }
@@ -210,8 +215,14 @@ fn each_section_applies_only_its_fields() {
             "network" => {
                 expected.proxy = target.proxy;
                 expected.proxy_server = target.proxy_server.clone();
+                expected.proxy_script = target.proxy_script.clone();
+                expected.dns = target.dns;
+                expected.dns_server = target.dns_server.clone();
             }
-            "spelling" => expected.check_spelling = target.check_spelling,
+            "spelling" => {
+                expected.check_spelling = target.check_spelling;
+                expected.spelling_languages = target.spelling_languages.clone();
+            }
             "passwords" => expected.save_passwords = target.save_passwords,
             "addresses" => expected.save_addresses = target.save_addresses,
             "javascript" => expected.javascript = target.javascript,
@@ -219,6 +230,7 @@ fn each_section_applies_only_its_fields() {
                 expected.max_live_tabs = target.max_live_tabs;
                 expected.discard_after_minutes = target.discard_after_minutes;
                 expected.throttle_background = target.throttle_background;
+                expected.hardware_video = target.hardware_video;
             }
             other => panic!("unexpected section {other}"),
         }

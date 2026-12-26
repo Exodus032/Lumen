@@ -156,8 +156,12 @@ pub(crate) fn plan(client: &Client, base: &Url, req: ScriptRequest) -> Result<Re
             client.url
         ));
     }
-    let method =
-        Method::named(&req.method).ok_or_else(|| format!("unsupported method '{}'", req.method))?;
+    let forbidden = |m: &&str| m.eq_ignore_ascii_case(&req.method);
+    let method = match ["CONNECT", "TRACE", "TRACK"].iter().find(|m| forbidden(m)) {
+        Some(_) => None,
+        None => Method::named(&req.method),
+    }
+    .ok_or_else(|| format!("unsupported method '{}'", req.method))?;
     let no_cors = req.mode == Mode::NoCors;
     if no_cors && !matches!(method, Method::Get | Method::Head | Method::Post) {
         return Err(format!(
@@ -401,7 +405,7 @@ mod tests {
                 .contains("Mixed Content")
         );
         assert!(at("http://localhost/x", "GET", &[], Mode::Cors).is_ok());
-        let request = at("/x", "post", &[("Cookie", "a=b"), ("X-A", "1")], Mode::Cors).unwrap();
+        let request = at("/x", "POST", &[("Cookie", "a=b"), ("X-A", "1")], Mode::Cors).unwrap();
         assert_eq!(request.url.as_str(), "https://a.test/x");
         assert_eq!(request.method, Method::Post);
         assert_eq!(request.headers, [("X-A".to_owned(), "1".to_owned())]);

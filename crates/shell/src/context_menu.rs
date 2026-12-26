@@ -60,6 +60,8 @@ pub enum MenuAction {
     Print,
     /// The page as a PDF file.
     SavePdf,
+    /// A choice in the print preview.
+    PrintOption(crate::preview::Choice),
     /// Write this in place of the misspelled word.
     Respell(String),
     /// This word is right.

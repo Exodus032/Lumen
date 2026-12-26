@@ -15,16 +15,14 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use lumen_common::Error;
 use rustls::ClientConnection;
 use rustls::client::Resumption;
-use ureq::config::Config;
-use ureq::http::Uri;
-use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::ProxyProtocol;
 use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, DefaultConnector, LazyBuffers, NextTimeout, ShutdownHandle,
     Transport,
@@ -32,6 +30,7 @@ use ureq::unversioned::transport::{
 
 use crate::certs::Verifier;
 use crate::h2;
+use crate::proxy::{self, AbsoluteForm};
 
 /// How long a handshaken HTTP/1.1 stream waits for ureq to pick it up.
 const HANDOFF_TTL: Duration = Duration::from_secs(10);
@@ -439,36 +438,12 @@ fn this_computer(host: &str, port: u16) -> Option<[SocketAddr; 2]> {
     })
 }
 
-/// ureq's resolver, with [`this_computer`].
-#[derive(Debug, Default)]
-pub(crate) struct Names(DefaultResolver);
-
-impl Resolver for Names {
-    fn resolve(
-        &self,
-        uri: &Uri,
-        config: &Config,
-        timeout: NextTimeout,
-    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
-        let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
-            Some("https") => 443,
-            _ => 80,
-        });
-        let Some(own) = uri.host().and_then(|h| this_computer(h, port)) else {
-            return self.0.resolve(uri, config, timeout);
-        };
-        let mut addrs = self.empty();
-        own.into_iter().for_each(|a| addrs.push(a));
-        Ok(addrs)
-    }
-}
-
 /// The addresses of `host`, those that did not answer lately last.
 pub(crate) fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, ureq::Error> {
     if let Some(addrs) = this_computer(host, port) {
         return Ok(addrs.to_vec());
     }
-    let mut addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    let mut addrs = lumen_common::dns::resolve(host, port)?;
     if addrs.is_empty() {
         return Err(ureq::Error::HostNotFound);
     }
@@ -561,9 +536,47 @@ fn connect_in_turn(addrs: &[SocketAddr]) -> Result<TcpStream, ureq::Error> {
     })
 }
 
+/// ureq's resolver.
+#[derive(Debug)]
+pub(crate) struct Resolver;
+
+impl ureq::unversioned::resolver::Resolver for Resolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        _config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
+        let tls = uri.scheme_str() == Some("https");
+        let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
+        let host = host.to_owned();
+        let (sender, found) = std::sync::mpsc::channel();
+        // (Windows may take its time.)
+        std::thread::Builder::new()
+            .name("lumen-resolve".to_owned())
+            .stack_size(256 << 10)
+            .spawn(move || {
+                let _ = sender.send(resolve(&host, port));
+            })?;
+        let addrs = match timeout.not_zero() {
+            Some(limit) => found
+                .recv_timeout(*limit)
+                .map_err(|_| ureq::Error::Timeout(timeout.reason))?,
+            None => found.recv().map_err(|_| ureq::Error::HostNotFound)?,
+        }?;
+        let mut out = ureq::unversioned::resolver::Resolver::empty(self);
+        for addr in addrs.into_iter().take(16) {
+            out.push(addr);
+        }
+        Ok(out)
+    }
+}
+
 /// ureq's connector: without a proxy, `https` goes through [`Tcp`] (handoff
 /// or a new connection with Lumen's TLS config) and `http` through
-/// [`connect_tcp`]; anything else through ureq's default chain.
+/// [`connect_tcp`], or to an HTTP proxy with the whole address; anything else
+/// through ureq's default chain.
 #[derive(Debug)]
 pub(crate) struct Connector {
     tcp: Arc<Tcp>,
@@ -593,13 +606,28 @@ impl ureq::unversioned::transport::Connector for Connector {
             .uri
             .host()
             .map(|h| h.trim_start_matches('[').trim_end_matches(']'));
-        let (Some(host), None, None) = (host, details.config.proxy(), chained) else {
-            return self.fallback.connect(details, chained);
-        };
         let buffers = LazyBuffers::new(
             details.config.input_buffer_size(),
             details.config.output_buffer_size(),
         );
+        if let Some(proxy) = details.config.proxy()
+            && !details.needs_tls()
+            && matches!(proxy.protocol(), ProxyProtocol::Http | ProxyProtocol::Https)
+            && let Some(server) = details.uri.authority()
+        {
+            let stream = proxy::connect_plain(proxy, &self.tcp)?;
+            let shutdown = Arc::new(stream.socket().try_clone()?);
+            (details.register_shutdown)(Arc::downgrade(&shutdown) as Weak<dyn ShutdownHandle>)?;
+            return Ok(Some(Box::new(StreamTransport {
+                buffers,
+                stream,
+                absolute: Some(AbsoluteForm::new(proxy, server.as_str())),
+                _shutdown: shutdown,
+            })));
+        }
+        let (Some(host), None, None) = (host, details.config.proxy(), chained) else {
+            return self.fallback.connect(details, chained);
+        };
         if !details.needs_tls() {
             let mut addrs = details.addrs.to_vec();
             slow_last(&mut addrs);
@@ -610,6 +638,7 @@ impl ureq::unversioned::transport::Connector for Connector {
             return Ok(Some(Box::new(StreamTransport {
                 buffers,
                 stream: sock,
+                absolute: None,
                 _shutdown: shutdown,
             })));
         }
@@ -634,6 +663,7 @@ impl ureq::unversioned::transport::Connector for Connector {
         Ok(Some(Box::new(StreamTransport {
             buffers,
             stream: rustls::StreamOwned::new(stream.tls, stream.sock),
+            absolute: None,
             _shutdown: shutdown,
         })))
     }
@@ -659,10 +689,20 @@ impl Stream for rustls::StreamOwned<ClientConnection, TcpStream> {
     }
 }
 
+impl Stream for proxy::Stream {
+    // (What it is to the server.)
+    const TLS: bool = false;
+    fn sock(&self) -> &TcpStream {
+        self.socket()
+    }
+}
+
 /// An HTTP/1.1 stream driven by ureq.
 struct StreamTransport<S> {
     buffers: LazyBuffers,
     stream: S,
+    /// It goes to a proxy that gets whole addresses.
+    absolute: Option<AbsoluteForm>,
     /// Kept alive for ureq's weak shutdown registration.
     _shutdown: Arc<TcpStream>,
 }
@@ -701,9 +741,10 @@ impl<S: Stream> Transport for StreamTransport<S> {
             .sock()
             .set_write_timeout(timeout.not_zero().map(|t| *t))?;
         let output = &self.buffers.output()[..amount];
+        let absolute = self.absolute.as_mut().and_then(|a| a.rewrite(output));
         let result = self
             .stream
-            .write_all(output)
+            .write_all(absolute.as_deref().unwrap_or(output))
             .and_then(|()| self.stream.flush());
         io_result(result, timeout)
     }
@@ -718,6 +759,11 @@ impl<S: Stream> Transport for StreamTransport<S> {
         let result = self.stream.read(input).map(|n| amount = n);
         io_result(result, timeout)?;
         self.buffers.input_appended(amount);
+        if amount > 0
+            && let Some(absolute) = &mut self.absolute
+        {
+            absolute.answered();
+        }
         Ok(amount > 0)
     }
 

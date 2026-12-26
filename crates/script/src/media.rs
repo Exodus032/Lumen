@@ -690,6 +690,7 @@ pub(crate) fn audible_now(shared: &Shared) -> bool {
         .players
         .values()
         .any(|s| s.player.audible())
+        || shared.audio.borrow().as_ref().is_some_and(|a| a.audible())
 }
 
 /// Record `audible`; returns `Some(new)` when it flipped.

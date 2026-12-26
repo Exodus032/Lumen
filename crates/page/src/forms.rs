@@ -2316,7 +2316,7 @@ mod tests {
              --B\r\nContent-Disposition: form-data; name=\"t\"\r\n\r\nl1\r\nl2\r\n--B--\r\n"
         );
         assert_eq!(
-            String::from_utf8(text_plain(&entries)).unwrap(),
+            String::from_utf8(text_plain(&entries, encoding_rs::UTF_8)).unwrap(),
             "q=a b\r\nx=é\r\nup=\r\nt=l1\r\nl2\r\n"
         );
         assert_eq!(escape_part_name("a\"b\r\n"), "a%22b%0D%0A");

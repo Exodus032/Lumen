@@ -361,20 +361,7 @@ fn source_size(sizes: Option<&str>, media: &MediaContext, style: &dyn StyleEngin
 
 #[cfg(test)]
 mod tests {
-    use lumen_common::geom::Size;
-    use lumen_common::style::ColorScheme;
-
     use super::*;
-
-    fn media(width: f32, ratio: f32) -> MediaContext {
-        MediaContext {
-            viewport: Size::new(width, 600.0),
-            device_pixel_ratio: ratio,
-            color_scheme: ColorScheme::Light,
-            scripting: false,
-            print: false,
-        }
-    }
 
     #[test]
     fn srcset_parsing() {

@@ -60,7 +60,7 @@ class Event {
   stopPropagation() { evs(this).stop = true; }
   stopImmediatePropagation() { const s = evs(this); s.stop = s.stopImm = true; }
   preventDefault() { const s = evs(this); if (s.cancelable && !s.passive) s.canceled = true; }
-  initEvent(type, bubbles, cancelable) {
+  initEvent(type, bubbles = false, cancelable = false) {
     const s = evs(this);
     if (s.dispatching) return;
     s.type = String(type); s.bubbles = !!bubbles; s.cancelable = !!cancelable; s.canceled = false; s.stop = s.stopImm = false;
@@ -177,6 +177,8 @@ class EventTarget {
   }
 }
 tag(EventTarget, 'EventTarget');
+// (Scripts replace it.)
+const listen = EventTarget.prototype.addEventListener;
 function handlerEntry(t, type, create) {
   let hs = t[HS];
   if (!hs) {
@@ -194,7 +196,7 @@ function handlerEntry(t, type, create) {
         if (fn.call(t, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) === true) ev.preventDefault();
       } else if (fn.call(t, ev) === false) ev.preventDefault();
     };
-    EventTarget.prototype.addEventListener.call(t, type, h.l);
+    listen.call(t, type, h.l);
     hs.set(type, h);
   }
   return h;
@@ -337,7 +339,7 @@ function loadChunk(name) {
 const evaluate = eval;
 // (`lateHandlers`: only pages show their handler attributes to scripts that
 // inspect a prototype; here `handlerProxy` alone serves them.)
-const I = { __proto__: null, lateHandlers() {}, onAttr: type => { const k = 'on' + type; return Object.getOwnPropertyDescriptor({ get [k]() { return getHandler(this, type); }, set [k](f) { setHandler(this, type, f); } }, k); }, NativeFunction: Function, assign: Object.assign, KEY, EV, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null };
+const I = { __proto__: null, listen, unlisten: EventTarget.prototype.removeEventListener, lateHandlers() {}, onAttr: type => { const k = 'on' + type; return Object.getOwnPropertyDescriptor({ get [k]() { return getHandler(this, type); }, set [k](f) { setHandler(this, type, f); } }, k); }, NativeFunction: Function, assign: Object.assign, KEY, EV, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null };
 // Names a chunk defines on first use, so only workers that use them pay.
 const lazy = (chunk, names) => {
   for (const k of names.split(' ')) {
@@ -523,7 +525,7 @@ function importScripts(...urls) {
   for (const u of urls) W.importScript(I.sink ? I.sink.url(u, 'WorkerGlobalScope', 'importScripts') : String(u));
 }
 const needArgs = (n, name) => { if (!n) throw new TypeError(`Failed to execute '${name}' on 'WorkerGlobalScope': 1 argument required, but only 0 present.`); };
-function structuredClone(value, options) {
+function structuredClone(value, options = undefined) {
   needArgs(arguments.length, 'structuredClone');
   return I.structuredClone(value, options, "'structuredClone' on 'WorkerGlobalScope'");
 }

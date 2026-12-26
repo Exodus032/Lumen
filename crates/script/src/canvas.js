@@ -1121,14 +1121,14 @@ function whenLoaded(img) {
   if (C.elementInfo(img[ID])) return Promise.resolve();
   return new Promise((resolve, reject) => {
     const done = ok => {
-      img.removeEventListener('load', onLoad);
-      img.removeEventListener('error', onError);
+      I.unlisten.call(img, 'load', onLoad);
+      I.unlisten.call(img, 'error', onError);
       if (ok) resolve(); else reject(domErr('InvalidStateError', 'The source image could not be decoded.'));
     };
     const onLoad = () => done(true);
     const onError = () => done(false);
-    img.addEventListener('load', onLoad);
-    img.addEventListener('error', onError);
+    I.listen.call(img, 'load', onLoad);
+    I.listen.call(img, 'error', onError);
   });
 }
 
@@ -1427,7 +1427,7 @@ defineProps(CanvasRenderingContext2D.prototype, {
     const k = own(this), n = arguments.length, what = execute('drawFocusIfNeeded', 'CanvasRenderingContext2D');
     count(n, 1, what);
     const el = n > 1 ? element : path, p = n > 1 ? pathOf(path, what) : null;
-    if (!(el instanceof I.Element)) throw new TypeError(`${what}parameter ${n > 1 ? 2 : 1} is not of type 'Element'.`);
+    if (!I.isA(el, 1)) throw new TypeError(`${what}parameter ${n > 1 ? 2 : 1} is not of type 'Element'.`);
     if (G.document.activeElement !== el || el === k.canvas || !k.canvas.contains(el)) return;
     // The ring of a focused element, whatever the drawing state.
     const shape = p || currentPath(k), s = k.s;

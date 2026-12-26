@@ -40,6 +40,7 @@
 // `unsafe` is denied everywhere except the `sys` module (PLAN.md §10.2).
 #![deny(unsafe_code)]
 
+mod a11y;
 mod address_bubble;
 pub mod addresses;
 mod app;
@@ -68,12 +69,15 @@ mod listing;
 mod menus;
 mod newtab;
 mod omnibox;
+pub mod passwords_csv;
 mod pdf_out;
 pub mod permissions;
 mod picker;
 mod popup;
+mod preview;
 mod print;
 pub mod proxy;
+pub mod secure_dns;
 mod session;
 pub mod settings;
 mod share;

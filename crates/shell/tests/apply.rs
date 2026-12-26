@@ -153,7 +153,7 @@ fn applied_report_produces_a_summary() {
     assert!(any, "a read source is reported");
     assert_eq!(added, 1);
     let status = pages.status_snapshot();
-    assert!(status.summary.contains("1 bookmarks"), "{}", status.summary);
+    assert!(status.summary.contains("1 bookmark,"), "{}", status.summary);
     assert!(status.summary.contains("Example 1"), "{}", status.summary);
     assert!(!status.running);
 }

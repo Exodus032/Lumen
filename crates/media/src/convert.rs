@@ -21,6 +21,21 @@ pub enum FrameData {
     /// Still in the decoder's output buffer.
     #[cfg(windows)]
     Decoder(crate::sys::nv12::LockedFrame),
+    /// On the graphics card. (Players get a copy, [`crate::decode`].)
+    #[cfg(windows)]
+    Card(crate::sys::card::CardFrame),
+    #[cfg(windows)]
+    Mapped(crate::sys::card::Mapped),
+}
+
+impl FrameData {
+    /// Let go of the graphics card, if the pixels are in memory of its.
+    pub fn detach(&mut self) {
+        #[cfg(windows)]
+        if let FrameData::Mapped(frame) = self {
+            *self = FrameData::Owned(frame.bytes().to_vec());
+        }
+    }
 }
 
 impl std::ops::Deref for FrameData {
@@ -31,6 +46,10 @@ impl std::ops::Deref for FrameData {
             FrameData::Owned(data) => data,
             #[cfg(windows)]
             FrameData::Decoder(frame) => frame.bytes(),
+            #[cfg(windows)]
+            FrameData::Card(_) => &[],
+            #[cfg(windows)]
+            FrameData::Mapped(frame) => frame.bytes(),
         }
     }
 }
@@ -70,9 +89,18 @@ pub struct Nv12Frame {
     pub pts: f64,
     /// Frame duration in seconds (0 when unknown).
     pub dur: f64,
+    /// It is this many times smaller than the video's picture, whose visible
+    /// size follows: enough for where it is shown.
+    pub reduced: Option<(u32, (u32, u32))>,
 }
 
 impl Nv12Frame {
+    /// The visible size of the picture as the video has it.
+    pub fn size(&self) -> (u32, u32) {
+        let own = (self.crop.width, self.crop.height);
+        self.reduced.map_or(own, |(_, size)| size)
+    }
+
     /// Bytes per sample.
     fn depth(&self) -> usize {
         1 + usize::from(self.deep)
@@ -668,7 +696,7 @@ mod tests {
         match &mut frame.data {
             FrameData::Owned(data) => data,
             #[cfg(windows)]
-            FrameData::Decoder(_) => unreachable!(),
+            _ => unreachable!(),
         }
     }
 

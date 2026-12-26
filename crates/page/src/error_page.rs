@@ -112,6 +112,12 @@ fn text(url: &Url, error: &Error) -> Text {
                     &[],
                     name,
                 ),
+                NetCode::TunnelConnectionFailed => make(
+                    REACH,
+                    format!("The proxy server does not connect to *{host}*."),
+                    CONNECTION,
+                    name,
+                ),
                 NetCode::ProxyConnectionFailed => make(
                     "No internet",
                     "There is something wrong with the proxy server, or the address is \

@@ -30,6 +30,7 @@ use tungstenite::{Connector, client_tls_with_config};
 use tungstenite::{Error as WsError, HandshakeError};
 
 use crate::cookie::Jar;
+use crate::route::Routes;
 use crate::{TIMEOUT, blocks_cookies, proxy, tcp};
 
 /// How long a blocking WebSocket read waits before commands are checked.
@@ -89,7 +90,7 @@ pub(crate) struct Profile {
     pub jar: Arc<Mutex<Jar>>,
     pub prefs: Arc<EnginePrefs>,
     pub tcp: Arc<tcp::Tcp>,
-    pub proxy: Option<ureq::Proxy>,
+    pub routes: Arc<Routes>,
 }
 
 /// Open a WebSocket: returns immediately, the handshake and IO run on the
@@ -168,7 +169,7 @@ fn ws_session(
         .port_or_known_default()
         .unwrap_or(if tls { 443 } else { 80 });
     let stream = proxy::connect(
-        profile.proxy.as_ref(),
+        profile.routes.first(url).as_ref(),
         &profile.tcp,
         host.trim_matches(['[', ']']),
         port,

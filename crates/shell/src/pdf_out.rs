@@ -1209,6 +1209,13 @@ pub fn write<W: Write>(
             }
             y += tall;
         }
+        if let Some(marks) = job.marks.get(index) {
+            let _ = writeln!(page.ops, "q 0.75 0 0 -0.75 0 {} cm", N(height));
+            page.clips = vec![Rect::new(0.0, 0.0, job.paper.width, job.paper.height)];
+            page.fixed = Point::ZERO;
+            pdf.items(&mut page, marks)?;
+            page.ops.push_str("Q\n");
+        }
         let content = pdf.stream("/Filter /FlateDecode", &deflate(page.ops.as_bytes()))?;
         let object = pdf.reserve();
         let links = if links.is_empty() {
@@ -1286,6 +1293,7 @@ mod tests {
             scale: 1.0,
             pages: vec![(0.0, 800.0), (800.0, 1600.0)],
             heads: Vec::new(),
+            marks: Vec::new(),
             title: "T\u{e4}st".into(),
             links: vec![(
                 Rect::new(10.0, 810.0, 40.0, 20.0),

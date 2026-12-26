@@ -141,3 +141,44 @@ fn locale_compare_orders_like_chrome() {
         "0,0,1,1"
     );
 }
+
+/// What Chrome's newer locale data has and that of Windows lacks (expected
+/// text from headless Chromium).
+#[test]
+fn newer_locale_data() {
+    let mut f = fixture();
+    f.run("void document.body.style; var at = new Date(Date.UTC(2027, 0, 15, 8)); var show = (l, o) => at.toLocaleString(l, { timeZone: 'UTC', ...o }).replace(/\\s/g, ' ');");
+    let money = "['es-ES','it-IT','pl-PL','de-DE'].map(l => [1234.5, 12345.5].map(n => n.toLocaleString(l, { style: 'currency', currency: 'EUR' })).join()).join('|').replace(/\\s/g, ' ')";
+    assert_eq!(
+        f.eval(money),
+        "1234,50 €,12.345,50 €|1234,50 €,12.345,50 €|1234,50 €,12 345,50 €|1.234,50 €,12.345,50 €"
+    );
+    assert_eq!(f.eval("show('zh-CN')"), "2027/1/15 08:00:00");
+    assert_eq!(
+        f.eval("show('es', { dateStyle: 'long', timeStyle: 'short' })"),
+        "15 de enero de 2027 a las 8:00"
+    );
+    assert_eq!(f.eval("(12).toLocaleString('ar')"), "12");
+    // A style keeps to the hour cycle that was asked for.
+    assert_eq!(
+        f.eval("show('de', { timeStyle: 'short', hour12: true })"),
+        "8:00 AM"
+    );
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+#[test]
+fn names_of_time_zones_and_locales() {
+    let mut f = fixture();
+    f.run("void document.body.style; var zone = z => { try { return new Intl.DateTimeFormat('en', { timeZone: z }).resolvedOptions().timeZone; } catch (e) { return e.name; } };");
+    assert_eq!(
+        f.eval("['Europe/Kyiv','europe/berlin','US/Pacific','utc','Etc/GMT','+0530','Asia/Urumqi','GMT+3','+25:00','no/where'].map(zone).join()"),
+        "Europe/Kiev,Europe/Berlin,America/Los_Angeles,UTC,UTC,+05:30,Asia/Urumqi,RangeError,RangeError,RangeError"
+    );
+    assert_eq!(
+        f.eval("new Date(0).toLocaleTimeString('en-GB', { timeZone: '+05:30' })"),
+        "05:30:00"
+    );
+    assert_eq!(f.eval("Intl.getCanonicalLocales('und').join()"), "und");
+    assert_eq!(f.eval("(1.5).toLocaleString('und')"), "1.5");
+}

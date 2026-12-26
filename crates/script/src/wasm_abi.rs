@@ -36,7 +36,7 @@ use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
-use rquickjs::{ArrayBuffer, ArrayBufferSource, Ctx, Result};
+use rquickjs::{ArrayBuffer, ArrayBufferSource, Ctx, Exception, Result};
 use wasmi::Caller;
 
 use crate::wasm::{Host, WasmRt};
@@ -131,4 +131,21 @@ pub(crate) fn js_ctx(ptr: JsCtxPtr) -> Ctx<'static> {
 pub(crate) fn caller_mut<'a>(ptr: *mut ()) -> &'a mut Caller<'a, Host> {
     // SAFETY: see above; the pointer was produced from a live `Caller`.
     unsafe { &mut *(ptr as *mut Caller<'a, Host>) }
+}
+
+/// Throws an error that no `catch` sees, as when QuickJS is interrupted.
+pub(crate) fn throw_uncatchable(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
+    match Exception::from_message(ctx.clone(), message) {
+        Ok(exception) => {
+            // SAFETY: a live error object of this context.
+            unsafe {
+                rquickjs::qjs::JS_SetUncatchableError(
+                    ctx.as_raw().as_ptr(),
+                    exception.as_object().as_raw(),
+                );
+            }
+            exception.throw()
+        }
+        Err(e) => e,
+    }
 }

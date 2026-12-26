@@ -16,9 +16,12 @@
 //!   `ArrayBuffer` when the generation changed; JS views over the old one
 //!   throw, as the spec requires. RAM is bounded by the store limiter
 //!   (512 MiB of linear memory per tab).
-//! * **Fuel follows the entry deadline.** `Config::consume_fuel` and a fuel
-//!   refill proportional to the remaining script-entry budget make a runaway
-//!   wasm loop trap instead of hanging the tab.
+//! * **Fuel is handed out in slices.** When one is used up, whoever may
+//!   interrupt the realm's scripts is asked ([`Over`]): wasm runs on for as
+//!   long as a script may. A start function runs like an exported one
+//!   ([`start_as_export`]).
+//! * **Large modules are compiled on a thread of their own** unless the page
+//!   wants to wait for them.
 //! * **Re-entrancy.** A wasm→JS import call runs the JS function with the
 //!   current `Caller` recorded in [`Host`]; an exported wasm function called
 //!   from that JS goes back through the same store (`wasm_abi::caller_mut`).
@@ -33,7 +36,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::{Rc, Weak};
-use std::time::Instant;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use rquickjs::function::Rest;
 use rquickjs::object::Property;
@@ -43,13 +46,19 @@ use rquickjs::{
 };
 use wasmi::errors::{ErrorKind, HostError, LimiterError, TableError};
 use wasmi::{
-    AsContext, AsContextMut, Caller, Engine, Extern, ExternRef, ExternType, Func, FuncType, Global,
-    Linker, Memory, MemoryType, Module, Mutability, Nullable, Ref, RefType, ResourceLimiter, Store,
-    StoreContextMut, Table, TableType, Val, ValType,
+    AsContext, AsContextMut, Caller, CustomFuelCosts, Engine, Extern, ExternRef, ExternType, Func,
+    FuncType, Global, Linker, Memory, MemoryType, Module, Mutability, Nullable, Ref, RefType,
+    ResourceLimiter, ResumableCall, Store, StoreContextMut, Table, TableType, Val, ValType,
 };
 
 use crate::natives::js_bytes;
 use crate::wasm_abi;
+
+/// Whether the running script (and the wasm it called) has to end.
+pub(crate) type Over = Rc<dyn Fn() -> bool>;
+
+/// Fuel between two questions (a fraction of a second).
+const FUEL_SLICE: u64 = 10_000_000;
 
 /// 64 KiB wasm pages.
 const PAGE: usize = 64 << 10;
@@ -98,6 +107,17 @@ impl MemorySlot {
     }
 }
 
+/// A compiled module.
+#[derive(Clone)]
+struct Compiled {
+    module: Module,
+    /// Its start function, exported under this name of ours.
+    start: Option<Rc<str>>,
+}
+
+/// What a compiling thread sends.
+type Outcome = std::result::Result<(Module, Option<String>), String>;
+
 struct TableSlot {
     table: Table,
     element: RefType,
@@ -112,7 +132,9 @@ pub(crate) struct WasmRt {
     engine: Engine,
     /// Taken out while wasm executes so host callbacks can borrow the state.
     store: Option<Store<Host>>,
-    modules: Vec<Module>,
+    modules: Vec<Compiled>,
+    compiling: HashMap<u32, Receiver<Outcome>>,
+    next_job: u32,
     funcs: Vec<FuncSlot>,
     memories: Vec<MemorySlot>,
     tables: Vec<TableSlot>,
@@ -130,8 +152,7 @@ pub(crate) struct WasmRt {
     /// The `Caller` of the host callback whose JS runs right now (see
     /// `wasm_abi::caller_mut`).
     active: Rc<Cell<*mut ()>>,
-    /// The running script entry's deadline, shared with the realm (fuel).
-    deadline: Rc<Cell<Option<Instant>>>,
+    over: Over,
     /// `BigInt → [lo, hi]` helper installed by the chunk.
     bigint_parts: Option<rquickjs::Persistent<Function<'static>>>,
 }
@@ -166,6 +187,31 @@ impl fmt::Display for JsThrown {
 }
 
 impl HostError for JsThrown {}
+
+/// The script that called has to end.
+#[derive(Debug)]
+struct Aborted;
+
+impl fmt::Display for Aborted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("interrupted")
+    }
+}
+
+impl HostError for Aborted {}
+
+/// What an error that is not wasm's own throws.
+fn foreign_error(
+    ctx: &Ctx<'_>,
+    state: &Rc<RefCell<WasmRt>>,
+    e: &wasmi::Error,
+) -> Option<rquickjs::Error> {
+    if let Some(thrown) = e.downcast_ref::<JsThrown>() {
+        return Some(rethrow(ctx, state, thrown.0));
+    }
+    e.downcast_ref::<Aborted>()
+        .map(|a| wasm_abi::throw_uncatchable(ctx, &a.to_string()))
+}
 
 impl Host {
     fn allocate(&mut self, bytes: usize) -> bool {
@@ -226,10 +272,6 @@ impl<'a, 'c> StoreSel<'a, 'c> {
             StoreSel::Caller(caller) => caller.as_context_mut(),
         }
     }
-
-    fn owned(&self) -> bool {
-        matches!(self, StoreSel::Owned(_))
-    }
 }
 
 /// Run `f` with the realm's store, or with the active host `Caller` when
@@ -288,19 +330,25 @@ pub(crate) fn install<'js>(
     ctx: &Ctx<'js>,
     shared: &Rc<crate::shared::Shared>,
 ) -> Result<Object<'js>> {
-    let (natives, state) = install_with_deadline(ctx, shared.deadline.clone())?;
+    let (natives, state) = install_with(ctx, shared.over.clone())?;
     *shared.wasm.borrow_mut() = Some(Rc::downgrade(&state));
     Ok(natives)
 }
 
-/// [`install`] for realms without a document (dedicated workers): only the
-/// entry deadline is shared.
-pub(crate) fn install_with_deadline<'js>(
+/// [`install`] for realms without a document (workers).
+pub(crate) fn install_with<'js>(
     ctx: &Ctx<'js>,
-    deadline: Rc<Cell<Option<Instant>>>,
+    over: Over,
 ) -> Result<(Object<'js>, Rc<RefCell<WasmRt>>)> {
     let mut config = wasmi::Config::default();
     config.consume_fuel(true);
+    // (Translating a function on its first call is not interrupted: wasmi
+    // cannot go on from there.)
+    config.fuel_cost(CustomFuelCosts {
+        bytes_copied_per_fuel: 64,
+        fuel_per_bytes_translated: 0,
+        fuel_per_bytes_validated: 0,
+    });
     config.set_max_recursion_depth(1024);
     let engine = Engine::new(&config);
     let callbacks = Rc::new(RefCell::new(Vec::new()));
@@ -322,6 +370,8 @@ pub(crate) fn install_with_deadline<'js>(
         engine: engine.clone(),
         store: Some(store),
         modules: Vec::new(),
+        compiling: HashMap::new(),
+        next_job: 0,
         funcs: Vec::new(),
         memories: Vec::new(),
         tables: Vec::new(),
@@ -331,7 +381,7 @@ pub(crate) fn install_with_deadline<'js>(
         callbacks,
         errors,
         active,
-        deadline,
+        over,
         bigint_parts: None,
     }));
     *weak_slot.borrow_mut() = Some(Rc::downgrade(&state));
@@ -362,11 +412,53 @@ pub(crate) fn install_with_deadline<'js>(
                         type_error(&ctx, "WebAssembly.compile: argument must be a BufferSource")
                     })?;
                     let engine = state.borrow().engine.clone();
-                    let module = Module::new(&engine, &bytes)
-                        .map_err(|e| named_error(&ctx, "CompileError", &e.to_string()))?;
-                    let mut st = state.borrow_mut();
-                    st.modules.push(module);
-                    Ok((st.modules.len() - 1) as u32)
+                    let compiled = compile(&engine, bytes)
+                        .map_err(|e| named_error(&ctx, "CompileError", &e))?;
+                    Ok(add_module(&state, compiled))
+                },
+            )?,
+        )?;
+    }
+    // The same on a thread: a job for `compilePoll`; `null`: compile here.
+    {
+        let state = state.clone();
+        w.set(
+            "compileStart",
+            Function::new(ctx.clone(), move |value: Value<'js>| -> Option<u32> {
+                let bytes = js_bytes(value)?;
+                let mut st = state.borrow_mut();
+                let engine = st.engine.clone();
+                let (done, outcome) = channel();
+                std::thread::Builder::new()
+                    .name("lumen-wasm-compile".to_owned())
+                    .stack_size(2 << 20)
+                    .spawn(move || {
+                        let _ = done.send(compile(&engine, bytes));
+                    })
+                    .ok()?;
+                let job = st.next_job;
+                st.next_job = job.wrapping_add(1);
+                st.compiling.insert(job, outcome);
+                Some(job)
+            })?,
+        )?;
+    }
+    // The module; `null`: not yet.
+    {
+        let state = state.clone();
+        w.set(
+            "compilePoll",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, job: u32| -> Result<Option<u32>> {
+                    let outcome = match state.borrow().compiling.get(&job).map(Receiver::try_recv) {
+                        Some(Err(TryRecvError::Empty)) => return Ok(None),
+                        Some(Ok(outcome)) => outcome,
+                        _ => Err("out of memory".to_owned()),
+                    };
+                    state.borrow_mut().compiling.remove(&job);
+                    let compiled = outcome.map_err(|e| named_error(&ctx, "CompileError", &e))?;
+                    Ok(Some(add_module(&state, compiled)))
                 },
             )?,
         )?;
@@ -393,7 +485,7 @@ pub(crate) fn install_with_deadline<'js>(
                     let module = module_of(&state, id)?;
                     let out = Array::new(ctx.clone())?;
                     let mut n = 0;
-                    for section in module.custom_sections() {
+                    for section in module.module.custom_sections() {
                         if section.name() == name {
                             out.set(n, ArrayBuffer::new_copy(ctx.clone(), section.data())?)?;
                             n += 1;
@@ -688,7 +780,112 @@ pub(crate) fn install_with_deadline<'js>(
 
 // --- handles -----------------------------------------------------------------
 
-fn module_of(state: &Rc<RefCell<WasmRt>>, id: u32) -> Result<Module> {
+fn compile(engine: &Engine, bytes: Vec<u8>) -> Outcome {
+    let compiled = match start_as_export(&bytes) {
+        Some((bytes, name)) => {
+            let module = Module::new(engine, &bytes).map_err(|e| e.to_string())?;
+            match module.get_export(&name) {
+                Some(ExternType::Func(ty)) if ty.params().is_empty() && ty.results().is_empty() => {
+                }
+                _ => return Err("invalid start function type".to_owned()),
+            }
+            (module, Some(name))
+        }
+        None => (
+            Module::new(engine, &bytes).map_err(|e| e.to_string())?,
+            None,
+        ),
+    };
+    Ok(compiled)
+}
+
+fn add_module(state: &Rc<RefCell<WasmRt>>, (module, start): (Module, Option<String>)) -> u32 {
+    let mut st = state.borrow_mut();
+    let start = start.map(Rc::from);
+    st.modules.push(Compiled { module, start });
+    (st.modules.len() - 1) as u32
+}
+
+/// A LEB128 number at the start of `bytes` and its length.
+fn leb(bytes: &[u8]) -> Option<(u32, usize)> {
+    let mut value = 0u64;
+    for (i, &b) in bytes.iter().take(5).enumerate() {
+        value |= u64::from(b & 0x7f) << (7 * i);
+        if b & 0x80 == 0 {
+            return Some((u32::try_from(value).ok()?, i + 1));
+        }
+    }
+    None
+}
+
+fn push_leb(out: &mut Vec<u8>, mut value: u32) {
+    while value >= 0x80 {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+/// The module `bytes` with an export (of the name given back) in place of its
+/// start function: wasmi would run that one in a single go. `None`: there is
+/// none, or the module is damaged.
+fn start_as_export(bytes: &[u8]) -> Option<(Vec<u8>, String)> {
+    const EXPORTS: u8 = 7;
+    const START: u8 = 8;
+    // (Id, where it begins, its content.)
+    let mut start: Option<(usize, std::ops::Range<usize>)> = None;
+    let mut exports: Option<(usize, std::ops::Range<usize>)> = None;
+    let mut at = 8;
+    while at < bytes.len() {
+        let (len, n) = leb(&bytes[at + 1..])?;
+        let content = at + 1 + n..(at + 1 + n).checked_add(len as usize)?;
+        bytes.get(content.clone())?;
+        let end = content.end;
+        match bytes[at] {
+            EXPORTS if exports.is_none() && start.is_none() => exports = Some((at, content)),
+            START if start.is_none() => start = Some((at, content)),
+            EXPORTS | START => return None,
+            _ => {}
+        }
+        at = end;
+    }
+    let (start_at, start) = start?;
+    let (func, n) = leb(&bytes[start.clone()])?;
+    if n != start.len() {
+        return None;
+    }
+    let (count, entries) = match &exports {
+        Some((_, content)) => {
+            let (count, n) = leb(&bytes[content.clone()])?;
+            (count, content.start + n..content.end)
+        }
+        None => (0, 0..0),
+    };
+    let entries = &bytes[entries];
+    let mut name = "lumen:start".to_owned();
+    while entries.windows(name.len()).any(|w| w == name.as_bytes()) {
+        name.push('\'');
+    }
+    let mut section = Vec::with_capacity(entries.len() + name.len() + 16);
+    push_leb(&mut section, count.checked_add(1)?);
+    section.extend_from_slice(entries);
+    push_leb(&mut section, name.len() as u32);
+    section.extend_from_slice(name.as_bytes());
+    section.push(0);
+    push_leb(&mut section, func);
+    let mut out = Vec::with_capacity(bytes.len() + name.len() + 16);
+    out.extend_from_slice(&bytes[..exports.as_ref().map_or(start_at, |e| e.0)]);
+    out.push(EXPORTS);
+    push_leb(&mut out, u32::try_from(section.len()).ok()?);
+    out.extend_from_slice(&section);
+    if let Some((_, content)) = exports {
+        out.extend_from_slice(&bytes[content.end..start_at]);
+    }
+    out.extend_from_slice(&bytes[start.end..]);
+    Some((out, name))
+}
+
+fn module_of(state: &Rc<RefCell<WasmRt>>, id: u32) -> Result<Compiled> {
     state
         .borrow()
         .modules
@@ -847,10 +1044,14 @@ fn export_kind(ty: &ExternType) -> &'static str {
 }
 
 fn module_info<'js>(ctx: &Ctx<'js>, state: &Rc<RefCell<WasmRt>>, id: u32) -> Result<Object<'js>> {
-    let module = module_of(state, id).map_err(|_| type_error(ctx, "invalid WebAssembly.Module"))?;
+    let Compiled { module, start } =
+        module_of(state, id).map_err(|_| type_error(ctx, "invalid WebAssembly.Module"))?;
     let out = Object::new(ctx.clone())?;
     let exports = Array::new(ctx.clone())?;
-    for (i, export) in module.exports().enumerate() {
+    let own = module
+        .exports()
+        .filter(|e| start.as_deref() != Some(e.name()));
+    for (i, export) in own.enumerate() {
         let item = Object::new(ctx.clone())?;
         item.set("name", export.name())?;
         item.set("kind", export_kind(export.ty()))?;
@@ -913,7 +1114,8 @@ fn instantiate<'js>(
     id: u32,
     imports: Value<'js>,
 ) -> Result<Object<'js>> {
-    let module = module_of(state, id).map_err(|_| type_error(ctx, "invalid WebAssembly.Module"))?;
+    let Compiled { module, start } =
+        module_of(state, id).map_err(|_| type_error(ctx, "invalid WebAssembly.Module"))?;
     let mut linker: Linker<Host> = Linker::new(&state.borrow().engine);
     for import in module.imports() {
         let module_name = import.module();
@@ -992,17 +1194,18 @@ fn instantiate<'js>(
         }
     }
     let instantiated = with_store(ctx, state, |sel| {
-        let owned = sel.owned();
         let mut cx = sel.ctx();
-        if owned {
-            // For the start function.
-            set_fuel(state, &mut cx);
+        let instance = linker.instantiate_and_start(&mut cx, &module)?;
+        if let Some(start) = start.as_deref().and_then(|s| instance.get_func(&cx, s)) {
+            let ran = run(state, &mut cx, start, &[], &mut []);
+            // It may have grown a memory, also when it trapped.
+            sync_memories(ctx, state, &cx);
+            ran?;
         }
-        let instance = linker.instantiate_and_start(&mut cx, &module);
-        // The start function may have grown a memory, also when it trapped.
-        sync_memories(ctx, state, &cx);
-        let instance = instance?;
-        let exports = instance.exports(&cx).map(|export| {
+        let own = instance
+            .exports(&cx)
+            .filter(|e| start.as_deref() != Some(e.name()));
+        let exports = own.map(|export| {
             let name = export.name().to_owned();
             let (kind, id) = match export.into_extern() {
                 Extern::Func(func) => ("func", register_func(state, &cx, func)),
@@ -1063,10 +1266,6 @@ fn invoke_func<'js>(
         .map(|(value, param)| js_to_val(ctx, state, value.clone(), *param))
         .collect::<Result<Vec<_>>>()?;
     let called = with_store(ctx, state, |sel| {
-        if sel.owned() {
-            let mut cx = sel.ctx();
-            set_fuel(state, &mut cx);
-        }
         let mut cx = sel.ctx();
         let params: Vec<Val> = params.into_iter().map(|p| p.into_val(&mut cx)).collect();
         let mut results: Vec<Val> = ty
@@ -1074,7 +1273,7 @@ fn invoke_func<'js>(
             .iter()
             .map(|t| Val::default_for_ty(*t))
             .collect();
-        let outcome = func.call(&mut cx, &params, &mut results);
+        let outcome = run(state, &mut cx, func, &params, &mut results);
         // The call may have grown linear memory from inside wasm; detach the
         // old aliases before returning to JavaScript.
         sync_memories(ctx, state, &cx);
@@ -1098,15 +1297,29 @@ fn invoke_func<'js>(
     }
 }
 
-/// Refills wasmi's fuel from the remaining script-entry budget.
-fn set_fuel(state: &Rc<RefCell<WasmRt>>, cx: &mut StoreContextMut<'_, Host>) {
-    let deadline = state.borrow().deadline.get();
-    let remaining = deadline
-        .map(|d| d.saturating_duration_since(Instant::now()))
-        .unwrap_or_else(|| std::time::Duration::from_secs(10));
-    // ≈ 250M fuel/second: a runaway loop traps around the entry deadline.
-    let fuel = (remaining.as_nanos() / 4).min(u64::MAX as u128) as u64;
-    let _ = cx.set_fuel(fuel.max(10_000));
+/// Call `func`, for as long as the realm's scripts may run.
+fn run(
+    state: &Rc<RefCell<WasmRt>>,
+    cx: &mut StoreContextMut<'_, Host>,
+    func: Func,
+    params: &[Val],
+    results: &mut [Val],
+) -> std::result::Result<(), wasmi::Error> {
+    let over = state.borrow().over.clone();
+    let mut call = func.call_resumable(&mut *cx, params, results)?;
+    loop {
+        call = match call {
+            ResumableCall::Finished => return Ok(()),
+            ResumableCall::HostTrap(trap) => return Err(trap.into_host_error()),
+            ResumableCall::OutOfFuel(rest) => {
+                if over() {
+                    return Err(wasmi::Error::host(Aborted));
+                }
+                cx.set_fuel(rest.required_fuel().max(FUEL_SLICE))?;
+                rest.resume(&mut *cx, results)?
+            }
+        };
+    }
 }
 
 /// The JS function of an import, called from wasm.
@@ -1561,8 +1774,8 @@ fn instantiate_error(
     state: &Rc<RefCell<WasmRt>>,
     e: wasmi::Error,
 ) -> rquickjs::Error {
-    if let Some(thrown) = e.downcast_ref::<JsThrown>() {
-        return rethrow(ctx, state, thrown.0);
+    if let Some(error) = foreign_error(ctx, state, &e) {
+        return error;
     }
     let name = match e.kind() {
         ErrorKind::Linker(_) | ErrorKind::Instantiation(_) => "LinkError",
@@ -1572,15 +1785,10 @@ fn instantiate_error(
 }
 
 fn call_error(ctx: &Ctx<'_>, state: &Rc<RefCell<WasmRt>>, e: wasmi::Error) -> rquickjs::Error {
-    if let Some(thrown) = e.downcast_ref::<JsThrown>() {
-        return rethrow(ctx, state, thrown.0);
+    if let Some(error) = foreign_error(ctx, state, &e) {
+        return error;
     }
-    let message = if matches!(e.kind(), ErrorKind::Fuel(_)) {
-        "WebAssembly execution ran out of fuel (script deadline)".to_owned()
-    } else {
-        e.to_string()
-    };
-    named_error(ctx, "RuntimeError", &message)
+    named_error(ctx, "RuntimeError", &e.to_string())
 }
 
 fn rethrow(ctx: &Ctx<'_>, state: &Rc<RefCell<WasmRt>>, index: u32) -> rquickjs::Error {

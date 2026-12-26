@@ -25,6 +25,7 @@
 //! to save (Chrome would save into the profile) and never touches the
 //! store, so nothing of it reaches the disk.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -517,6 +518,29 @@ impl PasswordStore {
                 password: password.to_owned(),
                 last_used: now,
             }),
+        }
+        self.write(&inner);
+    }
+
+    /// Save or update all of `entries` at once.
+    pub fn save_all(&self, entries: &[crate::passwords_csv::Entry], now: u64) {
+        let mut inner = lock(&self.inner);
+        let mut known: HashMap<(String, String), usize> = HashMap::new();
+        for (i, c) in inner.credentials.iter().enumerate() {
+            known.insert((c.origin.clone(), c.username.clone()), i);
+        }
+        for e in entries {
+            let key = (e.origin.clone(), e.username.clone());
+            let next = inner.credentials.len();
+            match *known.entry(key).or_insert(next) {
+                i if i < next => inner.credentials[i].password.clone_from(&e.password),
+                _ => inner.credentials.push(Credential {
+                    origin: e.origin.clone(),
+                    username: e.username.clone(),
+                    password: e.password.clone(),
+                    last_used: now,
+                }),
+            }
         }
         self.write(&inner);
     }

@@ -2,6 +2,8 @@
 //! while Lumen runs, and the offer to open it again when Lumen did not end
 //! properly. (The files are in `settings`.)
 
+use crate::a11y::{Part, Parts};
+use lumen_common::a11y::Role;
 use std::time::Instant;
 
 use lumen_common::display::DisplayList;
@@ -240,5 +242,16 @@ impl App {
             }
         }
         true
+    }
+
+    /// The question for assistive technology.
+    pub(super) fn restore_parts(&self, p: &mut Parts) {
+        let Some(l) = self.restore_layout() else {
+            return;
+        };
+        let at = p.dialog(Part::Prompt, TITLE, l.rect);
+        p.add(at, (Part::Prompt, 0x10), Role::Text, TEXT, l.text);
+        p.button(at, (Part::Prompt, 1), BUTTON, l.button);
+        p.button(at, (Part::Prompt, 0x20), "Close", l.close);
     }
 }

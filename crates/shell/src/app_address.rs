@@ -3,7 +3,9 @@
 //! under its key, takes the pointer and, while its form is open, the keys.
 //! A child module of `app`; `app_autofill`'s hooks call the ones below.
 
+use crate::a11y::{Part, Parts};
 use lumen_common::Rect;
+use lumen_common::a11y::Role;
 use lumen_common::autofill::SubmittedForm;
 use lumen_common::display::DisplayList;
 use lumen_common::msg::{self, EngineEvent, Modifiers, TabId};
@@ -394,5 +396,33 @@ impl App {
         form.fields[i].focus(text);
         form.fields[i].end(false);
         self.request_redraw();
+    }
+
+    /// The bubble for assistive technology.
+    pub(super) fn address_parts(&mut self, p: &mut Parts) {
+        let Some(l) = self.address_layout() else {
+            return;
+        };
+        let Some(bubble) = self.shown_address() else {
+            return;
+        };
+        let at = p.add(
+            0,
+            (Part::Bubble, 0x100),
+            Role::Dialog,
+            bubble.title(),
+            l.rect,
+        );
+        for (i, (line, rect)) in bubble.lines().iter().zip(&l.lines).enumerate() {
+            let which = (Part::Bubble, 0x110 + i);
+            p.add(at, which, Role::Text, line.text.clone(), *rect);
+        }
+        let (accept, decline) = bubble.buttons();
+        p.button(at, (Part::Bubble, 0x101), accept, l.accept);
+        p.button(at, (Part::Bubble, 0x102), decline, l.decline);
+        if let Some(rect) = l.edit {
+            p.button(at, (Part::Bubble, 0x103), "Edit", rect);
+        }
+        p.button(at, (Part::Bubble, 0x104), "Close", l.close);
     }
 }

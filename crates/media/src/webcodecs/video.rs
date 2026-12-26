@@ -530,7 +530,7 @@ impl Encoder {
             let nv12 = half_chroma(&picture.frame, [x, y, w, h]);
             let data = match nv12.data {
                 crate::convert::FrameData::Owned(data) => data,
-                crate::convert::FrameData::Decoder(frame) => frame.bytes().to_vec(),
+                other => other.to_vec(),
             };
             let frame = VideoFrame {
                 width: nv12.width,

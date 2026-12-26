@@ -1,6 +1,8 @@
 //! The omnibox's list ([`crate::suggest`]) in the window: when it opens,
 //! its keys, the pointer; and the site icons it and the tabs show.
 
+use crate::a11y::{Part as A11yPart, Parts};
+use lumen_common::a11y::{Role, States};
 use std::time::Instant;
 
 use lumen_common::display::DisplayList;
@@ -379,6 +381,25 @@ impl App {
             self.tabs.send_to(tab, EngineCommand::FetchIcon);
         }
         true
+    }
+
+    /// The list for assistive technology.
+    pub(super) fn suggest_parts(&self, p: &mut Parts) {
+        let (Some(list), Some(rect)) = (&self.suggest.list, self.suggest_rect()) else {
+            return;
+        };
+        let at = p.add(0, (A11yPart::List, 0), Role::ListBox, "Suggestions", rect);
+        for (i, row) in list.rows.iter().enumerate() {
+            let name = match row.title == row.text() {
+                true => row.title.clone(),
+                false => format!("{}, {}", row.title, row.text()),
+            };
+            let row = List::row_rect(rect, i);
+            let at = p.add(at, (A11yPart::List, i + 1), Role::Option, name, row);
+            let states = &mut p.node(at).states;
+            states.set(States::CLICKABLE, true);
+            states.set(States::SELECTED, list.chosen == i);
+        }
     }
 }
 

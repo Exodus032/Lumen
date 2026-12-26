@@ -479,7 +479,7 @@ mod tests {
     fn stops_and_radial() {
         let g = parse(
             "repeating-radial-gradient",
-            "circle 10px at right 5px top, #fc0 0 20%, 40%, #c30",
+            "circle 10px at right 5px top 0, #fc0 0 20%, 40%, #c30",
         )
         .unwrap();
         assert!(g.repeating);
@@ -540,12 +540,8 @@ mod tests {
         let g = parse("linear-gradient", "in oklch longer hue 45deg, red, blue").unwrap();
         assert_eq!(g.interpolation.unwrap().text(), "in oklch longer hue");
         assert_eq!(g.kind, KindSpec::Linear(LinearDirection::Angle(45.0)));
-        assert!(
-            parse("conic-gradient", "in srgb, red, blue")
-                .unwrap()
-                .interpolation
-                .is_none()
-        );
+        let g = parse("conic-gradient", "in srgb, red, blue").unwrap();
+        assert!(g.interpolation.unwrap().is_srgb());
         assert!(parse("linear-gradient", "in foo, red, blue").is_none());
     }
 }

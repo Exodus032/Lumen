@@ -161,6 +161,7 @@ pub fn read_frame(
         data: FrameData::Decoder(locked),
         pts,
         dur,
+        reduced: None,
     })
 }
 

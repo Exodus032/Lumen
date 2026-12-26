@@ -1598,3 +1598,17 @@ fn cross_origin_reflects_its_states() {
         r#"[null,"anonymous","","use-credentials","USE-credentials","anonymous","x",null,null]"#
     );
 }
+
+/// Scripts that replace `addEventListener` (consent managers do) see the
+/// page's own calls, not those the engine makes for its objects.
+#[test]
+fn replaced_add_event_listener_sees_only_the_page() {
+    let mut f = fixture();
+    f.run(
+        "var seen = []; const real = EventTarget.prototype.addEventListener;
+         EventTarget.prototype.addEventListener = function (type, ...rest) { seen.push(type); return real.call(this, type, ...rest); };
+         const c = new AbortController(); AbortSignal.any([c.signal]); new ReadableStream().pipeTo(new WritableStream(), { signal: c.signal });
+         document.body.addEventListener('click', () => {});",
+    );
+    assert_eq!(f.eval("seen.join()"), "click");
+}

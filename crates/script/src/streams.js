@@ -852,7 +852,7 @@ function pipe(source, dest, { preventAbort, preventCancel, preventClose, signal 
   const finish = (bad, e) => {
     unlockWriter(w);
     unlock(r);
-    if (stop) signal.removeEventListener('abort', stop);
+    if (stop) I.unlisten.call(signal, 'abort', stop);
     if (bad) out.reject(e); else out.resolve();
   };
   const written = () => { const last = writing; return after(last, () => (last === writing ? undefined : written())); };
@@ -870,7 +870,7 @@ function pipe(source, dest, { preventAbort, preventCancel, preventClose, signal 
       end(() => Promise.all(both.map(f => f())), true, reason);
     };
     if (signal.aborted) { stop(); return out.promise; }
-    signal.addEventListener('abort', stop);
+    I.listen.call(signal, 'abort', stop);
   }
   const step = () => {
     if (over) return;

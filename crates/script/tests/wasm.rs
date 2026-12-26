@@ -645,3 +645,82 @@ fn many_exports_instantiate_in_linear_time() {
     let got = result.recv_timeout(limit).expect("failed or hangs");
     assert_eq!(got, "60000,59999");
 }
+
+/// Lets scripts go on that often.
+struct Waits(std::cell::Cell<u32>);
+
+impl lumen_common::patience::Patience for Waits {
+    fn leaving(&self) -> bool {
+        false
+    }
+    fn go_on(&self) -> bool {
+        let left = self.0.get();
+        self.0.set(left.saturating_sub(1));
+        left > 0
+    }
+    fn done(&self) {}
+}
+
+fn impatient() -> Fixture {
+    let limit = std::time::Duration::from_millis(50);
+    let engine = lumen_script::ScriptEngine::with_limits(lumen_script::ScriptLimits {
+        entry_timeout: limit,
+        script_timeout: limit,
+        ..lumen_script::ScriptLimits::default()
+    });
+    fixture_with(&engine, doc(), lumen_common::fakes::MapFetcher::new())
+}
+
+const COUNT: &str = r#"(module
+    (import "e" "tick" (func $tick (param i32)))
+    (global $n (mut i32) (i32.const 0))
+    (func $count (export "count") (param $to i32) (result i32)
+      (loop $l
+        (global.set $n (i32.add (global.get $n) (i32.const 1)))
+        (br_if $l (i32.lt_u (global.get $n) (local.get $to))))
+      (global.get $n))
+    (func $s (drop (call $count (i32.const 3))) (call $tick (global.get $n)))
+    (start $s))"#;
+
+/// wasm runs for as long as the user waits, also when JavaScript that wasm
+/// called calls wasm.
+#[test]
+fn long_runs_go_on_while_the_user_waits() {
+    use lumen_common::patience;
+    let bytes = wasm_js(COUNT);
+    let mut f = impatient();
+    patience::set(Some(std::rc::Rc::new(Waits(1000.into()))));
+    f.run(&format!(
+        "const m = new WebAssembly.Module({bytes});
+         const e = new WebAssembly.Instance(m, {{ e: {{ tick(n) {{ console.log('tick ' + n); }} }} }}).exports;
+         console.log(Object.keys(e) + ' ' + WebAssembly.Module.exports(m).length);
+         const t = performance.now();
+         console.log(e.count(80000000));
+         console.log(performance.now() - t > 60);"
+    ));
+    assert_eq!(
+        f.host.borrow().logs(),
+        ["tick 3", "count 1", "80000000", "true"],
+        "{:?}",
+        f.errors()
+    );
+    // ... and ends when the user has waited enough, in a start function too.
+    let forever = wasm_js(r#"(module (func $s (loop $l (br $l))) (start $s))"#);
+    for source in [
+        "const z = new WebAssembly.Instance(new WebAssembly.Module(FOREVER), {});",
+        "try { e.count(-1); } catch (x) { console.log('caught'); }",
+    ] {
+        patience::set(Some(std::rc::Rc::new(Waits(2.into()))));
+        let start = Instant::now();
+        f.run(&source.replace("FOREVER", &forever));
+        assert!(start.elapsed().as_secs() < 10);
+        assert!(
+            f.errors().iter().any(|e| e.contains("aborted")),
+            "{:?}",
+            f.errors()
+        );
+    }
+    patience::set(None);
+    assert_eq!(f.host.borrow().logs().len(), 4);
+    assert_eq!(f.eval("e.count(5) > 5"), "true", "the instance is whole");
+}
