@@ -2486,7 +2486,10 @@ pub fn overflow_areas(
         areas[i] = area;
 
         let margin_box = f.rect.inflate(&f.margin);
-        let mut out = margin_box;
+        // (A box without an area adds nothing itself, but for an inline one.)
+        let empty = |r: &Rect| r.width <= 0.0 || r.height <= 0.0;
+        let nothing = is_box && s.display != Display::Inline && empty(&f.rect);
+        let mut out = if nothing { f.rect } else { margin_box };
         if !clip_x {
             let x = out.x.min(area.x);
             out.width = out.max_x().max(area.max_x()) - x;
@@ -2528,7 +2531,9 @@ pub fn overflow_areas(
         if is_fixed(i) && !is_fixed(to) {
             continue;
         }
-        grow(&mut below[to], out);
+        if !(nothing && empty(&out)) {
+            grow(&mut below[to], out);
+        }
         if !out_of_flow && s.float == Float::None && transform.is_none() {
             grow(&mut inflow[to], margin_box);
         }

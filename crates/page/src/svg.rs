@@ -12,9 +12,10 @@
 //! and `<use href="#id">` targets outside the subtree (icon sprites
 //! elsewhere in the page) are copied into a trailing `<defs>`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 use lumen_common::dom::{Document, ElementData, Namespace, NodeData, NodeId};
 use lumen_common::geom::{Affine, Rect};
@@ -117,6 +118,24 @@ pub(crate) struct Markup {
     /// Copied `<use>` targets from outside the subtree (or tried to): the
     /// image depends on other parts of the document.
     pub external_refs: bool,
+    /// The loaded images it shows, named in `text` by where they are in
+    /// memory (which their key counts on while the holder keeps them).
+    pub sources: Vec<Arc<DecodedImage>>,
+}
+
+impl Markup {
+    /// The markup with the images in it, for the decoder.
+    pub(crate) fn inlined(self) -> String {
+        let mut text = self.text;
+        for image in &self.sources {
+            text = text.replace(&source_name(image), &data_url(image));
+        }
+        text
+    }
+}
+
+fn source_name(image: &Arc<DecodedImage>) -> String {
+    format!("lumen-image:{:x};", Arc::as_ptr(image).addr())
 }
 
 /// Serialize the `<svg>` element `svg` as a standalone SVG document whose
@@ -146,6 +165,7 @@ pub(crate) fn markup(
         .map(|(k, n)| (n, k))
         .collect();
     let missing = Cell::new(false);
+    let sources = RefCell::new(Vec::new());
     let w = Writer {
         doc,
         prefixes: &prefixes,
@@ -153,6 +173,7 @@ pub(crate) fn markup(
         images,
         vars,
         missing: &missing,
+        sources: &sources,
     };
     let root_info = Root {
         color,
@@ -184,6 +205,7 @@ pub(crate) fn markup(
         key: hasher.finish(),
         text: out,
         external_refs,
+        sources: sources.into_inner(),
     }
 }
 
@@ -198,6 +220,8 @@ struct Writer<'a> {
     vars: &'a dyn Fn(NodeId, &str) -> Option<String>,
     /// Some `<use>` names an element the document does not have.
     missing: &'a Cell<bool>,
+    /// [`Markup::sources`].
+    sources: &'a RefCell<Vec<Arc<DecodedImage>>>,
 }
 
 /// The document element being serialized: its `color`, the hit-test ids of
@@ -227,6 +251,7 @@ fn write_subtree(
         images,
         vars,
         missing,
+        sources,
     } = *w;
     let root_color = root.map(|r| r.color);
     let numbers = root.map(|r| r.numbers);
@@ -350,7 +375,11 @@ fn write_subtree(
                         && !attr.value.trim_start().starts_with("data:")
                     {
                         if let Some(image) = images.get(&id) {
-                            write_attr(out, name, &data_url(image));
+                            write_attr(out, name, &source_name(image));
+                            let mut sources = sources.borrow_mut();
+                            if !sources.iter().any(|s| Arc::ptr_eq(s, image)) {
+                                sources.push(Arc::clone(image));
+                            }
                         }
                         continue;
                     }

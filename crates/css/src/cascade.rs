@@ -439,6 +439,7 @@ pub(crate) fn run(
 ) -> StyleDamage {
     let doc = input.document;
     let quirks = doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks;
+    let mut steps = Steps::start();
     let tick = matches!(mode, Mode::Tick(_));
     let probe = match mode {
         Mode::Probe(id, out) => Some((id, out)),
@@ -487,7 +488,9 @@ pub(crate) fn run(
                     for g in &groups {
                         dep_sheets.extend((0..g.keep.len() as u32).map(|i| g.sheet(i)));
                     }
+                    steps.lap("rules");
                     let inv = invalidate(doc, &dep_sheets, ch);
+                    steps.lap("invalidation");
                     drop(dep_sheets);
                     // The base URL moves only with `<base>` or the
                     // document URL (`pushState`).
@@ -586,6 +589,10 @@ pub(crate) fn run(
         }
     };
     let force_all = marks.is_none();
+    steps.lap("marks");
+    let marked = marks
+        .as_ref()
+        .map_or(doc.len(), |m| m.iter().filter(|&&m| m != 0).count());
     let DocCache {
         sheets: sheet_ids,
         author,
@@ -801,6 +808,7 @@ pub(crate) fn run(
         ctx.root_line_height.set(lh);
     }
 
+    steps.lap("preparing");
     let mut t = Traversal {
         ctx,
         marks,
@@ -843,6 +851,8 @@ pub(crate) fn run(
     if incremental && (force_all || tree_changed || t.hidden) && sweep(doc, styles, &mut t.store) {
         t.damage = StyleDamage::Relayout;
     }
+    steps.lap("cascade");
+    steps.report(marked);
     let store = std::mem::take(&mut t.store);
     let aux_deps = std::mem::take(&mut t.aux_deps);
     let mut tree_deps = std::mem::take(&mut t.tree_deps);
@@ -894,6 +904,34 @@ pub(crate) fn run(
         tree_deps,
     }));
     damage
+}
+
+/// What the parts of a slow style pass took (`LUMEN_TRACE_ENGINE`).
+struct Steps(Option<(std::time::Instant, String)>);
+
+impl Steps {
+    fn start() -> Steps {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("LUMEN_TRACE_ENGINE").is_some());
+        Steps(ON.then(|| (std::time::Instant::now(), String::new())))
+    }
+
+    fn lap(&mut self, name: &str) {
+        if let Some((last, parts)) = &mut self.0 {
+            use std::fmt::Write;
+            let ms = last.elapsed().as_millis();
+            if ms >= 2 {
+                let _ = write!(parts, " {name} {ms}");
+            }
+            *last = std::time::Instant::now();
+        }
+    }
+
+    fn report(&self, marked: usize) {
+        if let Some((_, parts)) = self.0.as_ref().filter(|(_, p)| !p.is_empty()) {
+            eprintln!("lumen-css: {marked} elements marked, ms:{parts}");
+        }
+    }
 }
 
 /// The SVG filters `s` refers to.

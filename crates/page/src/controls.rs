@@ -1133,7 +1133,7 @@ impl Engine {
                 let next = {
                     let state = self.state()?;
                     let st = state.borrow();
-                    let group: Vec<NodeId> = forms::radio_group(&st.doc, el)
+                    let group: Vec<NodeId> = forms::radios_beside(&st.doc, el)
                         .into_iter()
                         .filter(|&r| r == el || !forms::is_disabled(&st.doc, r))
                         .collect();

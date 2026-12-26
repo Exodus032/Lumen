@@ -2308,11 +2308,13 @@ impl Engine {
             }
             Content::Page(page) => page.state.clone(),
         };
+        let mut laps = Laps::of("frame");
         {
             let mut st = state.borrow_mut();
             st.set_media(self.media());
             st.update_style();
         }
+        Laps::lap(&mut laps, "style");
         if self.visible && !self.revealed {
             self.reveal();
         }
@@ -2364,6 +2366,7 @@ impl Engine {
             st.flush_layout();
         }
         st.plan_motion();
+        Laps::lap(&mut laps, "layout");
         let key = (st.layout_epoch, st.highlight_epoch);
         // (Custom highlights also change with the styles alone.)
         if st.highlights_key != Some(key) || !st.custom_highlights.is_empty() {
@@ -2389,6 +2392,7 @@ impl Engine {
         let plain = st.pdf.is_none() && self.pointer.drag_image.is_none();
         let roots = st.patch_roots.replace(Vec::new()).filter(|_| plain);
         let repainted = std::mem::take(&mut st.repainted);
+        Laps::lap(&mut laps, "before painting");
         let patched = match shown {
             Some(list) => Some(list),
             None => self.patched_list(&st.layout, roots, &repainted),
@@ -2424,6 +2428,7 @@ impl Engine {
                     .paint_timing(first_paint, first_contentful);
             }
         }
+        Laps::lap(&mut laps, "list");
         self.last_list_len = list.items.len();
         let size = st.layout.document_size;
         st.paint_dirty = false;
@@ -2444,6 +2449,7 @@ impl Engine {
                 script.vitals(vitals);
             }
         }
+        Laps::lap(&mut laps, "vitals and sending");
         // The caret follows the frame that shows the new text.
         state.borrow_mut().sync_text_input();
         // Geometry changed: resize/intersection observers re-check.
@@ -2620,6 +2626,45 @@ static SLOW_TURN: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
         .unwrap_or(50);
     Duration::from_millis(ms)
 });
+
+/// With [`TRACE_ENGINE`]: what the parts of a slow step took, on one line.
+pub(crate) struct Laps {
+    what: &'static str,
+    start: Instant,
+    last: Instant,
+    parts: String,
+}
+
+impl Laps {
+    pub(crate) fn of(what: &'static str) -> Option<Laps> {
+        let now = Instant::now();
+        (*TRACE_ENGINE).then(|| Laps {
+            what,
+            start: now,
+            last: now,
+            parts: String::new(),
+        })
+    }
+
+    pub(crate) fn lap(laps: &mut Option<Laps>, name: &str) {
+        let Some(laps) = laps else { return };
+        let ms = laps.last.elapsed().as_millis();
+        if ms >= 2 {
+            use std::fmt::Write;
+            let _ = write!(laps.parts, " {name} {ms}");
+        }
+        laps.last = Instant::now();
+    }
+}
+
+impl Drop for Laps {
+    fn drop(&mut self) {
+        if self.start.elapsed() >= *SLOW_TURN {
+            let ms = self.start.elapsed().as_millis();
+            eprintln!("lumen-engine: {} {ms} ms:{}", self.what, self.parts);
+        }
+    }
+}
 
 struct TurnTrace {
     start: Option<Instant>,
