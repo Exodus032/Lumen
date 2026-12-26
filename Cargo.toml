@@ -112,7 +112,7 @@ flate2 = "1.1.11"
 # MVP+reference types+bulk memory) in lumen-script. Interpreter, no JIT/codegen;
 # no default features: no `wat` (JS only accepts bytes; tests add it as a
 # dev-dependency) and no `memory64`.
-wasmi = { version = "2.0.5", default-features = false, features = ["std", "validate", "simd"] }
+wasmi = { version = "2.0.5", default-features = false, features = ["std", "validate", "simd", "auto-dispatch"] }
 # Web-platform wave 2026-12-11: WebSocket handshake and framing (RFC 6455) in
 # lumen-net. TLS through the rustls 0.23 already linked by ureq (webpki roots,
 # ring provider); no native-tls, no second rustls major.
