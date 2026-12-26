@@ -29,7 +29,11 @@ use lumen_common::Url;
 use lumen_common::capture_use;
 use lumen_common::display::{DisplayListBuilder, Rasterizer};
 use lumen_common::farewell;
-use lumen_common::msg::{EngineEvent, PopupShape, TabId, TabSpawner};
+use lumen_common::geom::Point;
+use lumen_common::msg::{
+    EngineCommand, EngineEvent, PictureInPicture, PictureInPictureNews, PopupShape, TabId,
+    TabSpawner,
+};
 use lumen_common::net::Initiator;
 use lumen_common::prefs::EnginePrefs;
 use lumen_common::security::Sandbox;
@@ -50,6 +54,7 @@ use crate::downloads::{DownloadEvent, Downloads};
 use crate::frame::FrameEvent;
 use crate::history::GlobalHistory;
 use crate::internal::Pages;
+use crate::picture::{PictureWindow, Wish};
 use crate::settings::{SavedSession, SavedStorage, SavedWindows, Settings, Startup};
 use crate::sys;
 use crate::tabs::{ClosedWindow, Deliver, OpenMode, SharedHistory, Tab};
@@ -264,6 +269,8 @@ pub(super) struct Browser {
     saved: Option<SavedWindows>,
     /// When to look whether that changed.
     session_look: Option<Instant>,
+    /// The window with a page's video.
+    picture: Option<PictureWindow>,
 }
 
 /// The service workers of a profile reach the browser through its event loop.
@@ -312,6 +319,136 @@ impl Browser {
         self.current = idx;
         self.windows[idx].focus_tab(tab);
         Some(idx)
+    }
+
+    /// A page in window `idx` wants a window for a video, or no longer.
+    fn picture_wanted(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        idx: usize,
+        by: (TabId, u64),
+        wanted: Option<PictureInPicture>,
+    ) {
+        let Some(video) = wanted else {
+            if self
+                .picture
+                .as_ref()
+                .is_some_and(|p| (p.tab, p.epoch) == by)
+            {
+                self.close_picture();
+            }
+            return;
+        };
+        let before = self.picture.as_ref().map(|p| p.tab);
+        if let Some(before) = before.filter(|&t| t != by.0) {
+            self.picture_news(before, PictureInPictureNews::Closed { pause: false });
+        }
+        if let Some(picture) = &mut self.picture {
+            picture.show(by, video);
+        } else {
+            let app = &self.windows[idx];
+            let (near, headless) = (app.window_place(), self.options.headless);
+            match PictureWindow::open(event_loop, by, video, near, app.scale, headless) {
+                Ok(picture) => self.picture = Some(picture),
+                Err(e) => {
+                    self.windows[idx].show_message("The video's window could not open");
+                    eprintln!("lumen: picture-in-picture: {e}");
+                    self.picture_news(by.0, PictureInPictureNews::Refused);
+                    return;
+                }
+            }
+        }
+        for w in &mut self.windows {
+            w.tabs.set_pictured(Some(by.0));
+        }
+        if let Some(news) = self.picture.as_ref().map(PictureWindow::news) {
+            if let PictureInPictureNews::Shown { width, height } = news {
+                eprintln!("lumen-pip: open {width}x{height}");
+            }
+            self.picture_news(by.0, news);
+        }
+    }
+
+    fn picture_news(&mut self, tab: TabId, news: PictureInPictureNews) {
+        if let Some(w) = self.windows.iter_mut().find(|w| w.tabs.has_tab(tab)) {
+            w.tabs.send_to(tab, EngineCommand::PictureInPicture(news));
+        }
+    }
+
+    fn picture_wish(&mut self, wish: Wish) {
+        let Some(picture) = &self.picture else {
+            return;
+        };
+        let (tab, news) = (picture.tab, picture.news());
+        match wish {
+            Wish::Resized => self.picture_news(tab, news),
+            Wish::TogglePlay => self.picture_news(tab, PictureInPictureNews::TogglePlay),
+            Wish::Close | Wish::Return => {
+                let pause = wish == Wish::Close;
+                self.close_picture();
+                self.picture_news(tab, PictureInPictureNews::Closed { pause });
+                if !pause {
+                    self.focus_tab(tab);
+                }
+            }
+        }
+    }
+
+    fn close_picture(&mut self) {
+        self.picture = None;
+        for w in &mut self.windows {
+            w.tabs.set_pictured(None);
+        }
+        eprintln!("lumen-pip: closed");
+    }
+
+    /// Show the video's next picture, as long as its page is there.
+    fn look_at_picture(&mut self, now: Instant) -> Option<Instant> {
+        let picture = self.picture.as_mut()?;
+        let (tab, epoch) = (picture.tab, picture.epoch);
+        let next = picture
+            .look(now)
+            .filter(|_| self.windows.iter().any(|w| w.tabs.is_live(tab, epoch)));
+        if next.is_none() {
+            self.close_picture();
+        }
+        next
+    }
+
+    fn automation_picture(&mut self, what: &str) {
+        let Some(picture) = &mut self.picture else {
+            eprintln!("lumen-pip: none");
+            return;
+        };
+        let (word, rest) = what.split_once(' ').unwrap_or((what, ""));
+        let mut numbers = rest.split(' ').filter_map(|n| n.parse::<f32>().ok());
+        let pair = numbers.next().zip(numbers.next());
+        let wish = match (word, pair) {
+            ("capture", _) => {
+                picture.capture(rest.to_owned());
+                None
+            }
+            ("point", Some((x, y))) => {
+                picture.point(Some(Point::new(x, y)));
+                None
+            }
+            // (`point` first: the button there is pressed.)
+            ("press", _) => {
+                picture.press(true);
+                picture.press(false)
+            }
+            ("resize", Some((width, height))) => {
+                picture.resize(width, height);
+                None
+            }
+            _ => {
+                eprintln!("lumen-automation: pip point X Y|press|resize W H|capture PATH");
+                None
+            }
+        };
+        if let Some(wish) = wish {
+            self.picture_wish(wish);
+        }
     }
 
     /// The window that did what a service worker asked for.
@@ -444,6 +581,7 @@ impl Browser {
             incognito: None,
             options,
             opened: 0,
+            picture: None,
             settings: deps.settings,
             compaction: Compaction::default(),
             session_storages: None,
@@ -864,6 +1002,10 @@ impl ApplicationHandler<UserEvent> for Browser {
                 }
                 return;
             }
+            UserEvent::Automation(Command::Pip(what)) => {
+                self.automation_picture(&what);
+                return;
+            }
             UserEvent::Automation(cmd) => {
                 let idx = self.current;
                 let Some(app) = self.windows.get_mut(idx) else {
@@ -882,6 +1024,12 @@ impl ApplicationHandler<UserEvent> for Browser {
                 let Some(idx) = self.windows.iter().position(|w| w.tabs.has_tab(tab)) else {
                     return;
                 };
+                if let EngineEvent::PictureInPicture(wanted) = event {
+                    if self.windows[idx].tabs.is_live(tab, epoch) {
+                        self.picture_wanted(event_loop, idx, (tab, epoch), wanted);
+                    }
+                    return;
+                }
                 let to_front = matches!(event, EngineEvent::FocusWindow);
                 self.windows[idx].engine_event(tab, epoch, event);
                 if to_front && self.windows[idx].tabs.has_tab(tab) {
@@ -1033,6 +1181,13 @@ impl ApplicationHandler<UserEvent> for Browser {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let Some(picture) = self.picture.as_mut().filter(|p| p.id() == id) {
+            let wish = picture.event(event, &*self.common.rasterizer, &*self.common.text);
+            if let Some(wish) = wish {
+                self.picture_wish(wish);
+            }
+            return;
+        }
         let Some(idx) = self.window_index(id) else {
             return;
         };
@@ -1053,7 +1208,7 @@ impl ApplicationHandler<UserEvent> for Browser {
         let windows = &self.windows;
         let exists = |t| windows.iter().any(|w| w.tabs.has_tab(t));
         self.common.shares.borrow().end_lost(exists);
-        let mut deadline = None;
+        let mut deadline = self.look_at_picture(now);
         let (mut live, mut live_web) = (0, 0);
         // (Pages in several windows can be connected.)
         if let [only] = &mut self.windows[..] {
@@ -1097,6 +1252,7 @@ impl ApplicationHandler<UserEvent> for Browser {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.picture = None;
         let windows = std::mem::take(&mut self.windows);
         self.save_session(&windows, false);
         self.windows = windows;

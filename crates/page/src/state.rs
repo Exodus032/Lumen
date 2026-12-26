@@ -15,19 +15,20 @@ use lumen_common::dom::{
 use lumen_common::embed::Embedded;
 use lumen_common::forms::{InputType, TextSelection, Validity};
 use lumen_common::geom::{EdgeSizes, Point, Rect, Size};
+use lumen_common::image::DecodedImage;
 use lumen_common::layout::{
     CssImageMap, FragmentHit, FragmentKind, GeometryTables, ImageMap, LayoutInput, LayoutTree,
 };
 use lumen_common::media::{VideoMap, VideoSurfaceRef};
 use lumen_common::msg::FramePoint;
 use lumen_common::msg::{
-    ConsoleLevel, ConsoleMessage, DialogReply, DialogRequest, Disposition, EngineEvent, PopupShape,
-    SessionEntry, WindowPlace,
+    ConsoleLevel, ConsoleMessage, DialogReply, DialogRequest, Disposition, EngineEvent,
+    PictureInPicture, PopupShape, SessionEntry, WindowPlace,
 };
 use lumen_common::net::{Client, Initiator};
 use lumen_common::script::{
     ACTIVATION_TIME, CustomHighlight, DomEvent, ElementScroll, EventTarget, ImageState,
-    NavigationTiming, PostedMessage, ScriptHost, ScrollAlignment, TargetArea, ViewportInfo,
+    NavigationTiming, PostedMessage, ScriptHost, ScrollAlignment, ViewportInfo,
 };
 use lumen_common::security::Sandbox;
 use lumen_common::style::{
@@ -187,6 +188,47 @@ const MOTION_LIMIT: usize = 4096;
 /// More repainted nodes than this between two frames: build the display
 /// list afresh.
 const MAX_REPAINTS: usize = 128;
+
+/// The element with the whole screen: that is over when it or its document
+/// goes.
+pub struct FillsScreen {
+    pub node: NodeId,
+    out: Outbox,
+    /// The browser knows.
+    over: bool,
+}
+
+impl Drop for FillsScreen {
+    fn drop(&mut self) {
+        if !self.over {
+            self.out.emit(EngineEvent::Fullscreen(false));
+        }
+    }
+}
+
+/// A video that has a window of its own, until this goes (with its document
+/// at the latest).
+pub struct Pictured {
+    surface: VideoSurfaceRef,
+    out: Outbox,
+    /// The window goes on with another video.
+    passed_on: bool,
+}
+
+impl Pictured {
+    pub fn shown(&self) {
+        self.surface.set_away(true);
+    }
+}
+
+impl Drop for Pictured {
+    fn drop(&mut self) {
+        self.surface.set_away(false);
+        if !self.passed_on {
+            self.out.emit(EngineEvent::PictureInPicture(None));
+        }
+    }
+}
 
 /// One document and everything derived from it. Lives in an
 /// `Rc<RefCell<…>>` shared with the script context (PLAN.md §8.2 "Roles").
@@ -392,6 +434,10 @@ pub(crate) struct DocState {
     /// it was asked for.
     pub pointer_lock: Option<NodeId>,
     pub pointer_lock_asked: Option<NodeId>,
+    /// What has the whole screen, or asked for it.
+    pub full: Option<FillsScreen>,
+    /// The video in a window of its own.
+    pub picture: Option<Pictured>,
     /// The current session-history entry (`history.state` & co.).
     pub entry: SessionEntry,
     /// Where this document's entries stood when they were last looked at
@@ -450,6 +496,12 @@ pub(crate) struct DocState {
     /// differs from `highlights_key`.
     pub layout_epoch: u64,
     pub highlight_epoch: u64,
+    /// Bumped whenever a box may show elsewhere: layouts, scrolling,
+    /// transforms, clips, the frame's place.
+    pub(crate) geometry_epoch: u64,
+    /// The boxes observers look at, and where this frame is in the tab.
+    pub(crate) observed: lumen_common::sight::BoxIndex,
+    pub(crate) sight: Option<lumen_common::sight::FrameSight>,
     /// The page's custom highlights (`CSS.highlights`), lowest first.
     pub custom_highlights: Vec<CustomHighlight>,
     /// The texts the URL named behind `:~:`, and where they are.
@@ -462,6 +514,8 @@ pub(crate) struct DocState {
     pub(crate) snapping: HashMap<NodeId, crate::snap::Snapped>,
     /// Where scripts are scrolling scrollers that snap.
     pub(crate) snap_goals: HashMap<NodeId, Point>,
+    /// What [`Self::snap_after_layout`] last looked at.
+    pub(crate) snap_settled: Option<crate::snap::Settled>,
     /// The events of that to come.
     pub(crate) snap_events: Vec<crate::snap::SnapNews>,
     pub highlights_key: Option<(u64, u64)>,
@@ -531,6 +585,28 @@ pub(crate) struct DocState {
 }
 
 impl DocState {
+    /// `node` has the screen, or asks for it.
+    pub fn fill_screen(&mut self, node: NodeId) {
+        match &mut self.full {
+            Some(full) => full.node = node,
+            None => {
+                self.full = Some(FillsScreen {
+                    node,
+                    out: self.out.clone(),
+                    over: false,
+                });
+            }
+        }
+    }
+
+    /// The browser has ended it.
+    pub fn leave_screen(&mut self) {
+        if let Some(full) = &mut self.full {
+            full.over = true;
+        }
+        self.full = None;
+    }
+
     /// The document goes away: the frames the engine has not listed, and no
     /// script starts another.
     pub(crate) fn close_frames(&mut self) -> Vec<crate::frames::StartedFrame> {
@@ -549,7 +625,7 @@ impl DocState {
     }
 
     /// The border boxes of `node` (document px) in the current layout.
-    fn rects_now(&self, node: NodeId) -> Vec<Rect> {
+    pub(crate) fn rects_now(&self, node: NodeId) -> Vec<Rect> {
         let rects = self.layout.document_rects_in(
             node,
             self.styles.get(node),
@@ -559,54 +635,13 @@ impl DocState {
         self.with_block_in_inline_boxes(node, rects)
     }
 
-    /// What the scroll containers above `node` (across shadow roots) leave
-    /// visible in the current layout. `known`: of the parents asked about
-    /// before.
-    fn scroller_clip(
-        &self,
-        node: NodeId,
-        known: &mut HashMap<NodeId, Option<[f64; 4]>>,
-    ) -> Option<[f64; 4]> {
-        let above = |n: NodeId| {
-            self.doc
-                .node(n)
-                .parent()
-                .or_else(|| self.doc.shadow_host(n))
-        };
-        let mut path = Vec::new();
-        let mut clip = None;
-        for parent in std::iter::successors(above(node), |&p| above(p)) {
-            if let Some(&found) = known.get(&parent) {
-                clip = found;
-                break;
-            }
-            path.push(parent);
-        }
-        for &parent in path.iter().rev() {
-            if (self.layout.scroll_extent_in(parent, &self.geometry)).is_some() {
-                let own = TargetArea::bounds(&self.rects_now(parent)).unwrap_or_default();
-                clip = Some(match clip {
-                    None => own,
-                    Some(outer) => [
-                        own[0].max(outer[0]),
-                        own[1].max(outer[1]),
-                        own[2].min(outer[2]),
-                        own[3].min(outer[3]),
-                    ],
-                });
-            }
-            known.insert(parent, clip);
-        }
-        clip
-    }
-
     /// An inline element's client rects also cover the block-level children
     /// it contains, each as wide as the anonymous block-in-inline box around
     /// it (its block container's content box), and drop the empty line
     /// fragments around them (Chrome: a custom element left `display:
     /// inline` around its `<header>` measures the header; Microsoft's nav
     /// sized its overflow menu from a 0 px wrapper).
-    fn with_block_in_inline_boxes(&self, node: NodeId, own: Vec<Rect>) -> Vec<Rect> {
+    pub(crate) fn with_block_in_inline_boxes(&self, node: NodeId, own: Vec<Rect>) -> Vec<Rect> {
         use lumen_common::style::{Display, Position};
         let inline = |id: NodeId| {
             self.styles
@@ -786,6 +821,8 @@ impl DocState {
             smil_seen: 0,
             pointer_lock: None,
             pointer_lock_asked: None,
+            full: None,
+            picture: None,
             entry: SessionEntry::default(),
             point: None,
             srcdoc: None,
@@ -813,6 +850,9 @@ impl DocState {
             viewer: None,
             icons: crate::icons::Icons::new(),
             layout_epoch: 0,
+            geometry_epoch: 0,
+            observed: Default::default(),
+            sight: None,
             highlight_epoch: 0,
             custom_highlights: Vec::new(),
             text_directives: Vec::new(),
@@ -820,6 +860,7 @@ impl DocState {
             snapped: HashMap::new(),
             snapping: HashMap::new(),
             snap_goals: HashMap::new(),
+            snap_settled: None,
             snap_events: Vec::new(),
             highlights_key: None,
             marks: parts.marks,
@@ -1001,6 +1042,7 @@ impl DocState {
             }
             why
         });
+        let counted = lumen_common::tally::start();
         self.restyle_inner(asked);
         for _ in 0..4 {
             // Pseudo-elements that are nodes come and go with the styles.
@@ -1010,6 +1052,9 @@ impl DocState {
             self.restyle_inner(asked);
         }
         self.settle_top_layer();
+        lumen_common::tally::add(counted, 1, || {
+            format!("style (full: {full}, for script: {})", asked.is_some())
+        });
         if let Some(why) = why
             && started.elapsed().as_millis() >= 20
         {
@@ -1019,6 +1064,41 @@ impl DocState {
                 started.elapsed().as_millis()
             );
         }
+    }
+
+    /// Count what the next style update is for (`LUMEN_TRACE_IDLE`).
+    fn tally_changes(&self) {
+        use lumen_common::dom::DomChange as C;
+        let name = |n: NodeId| self.name_of(n);
+        for change in &self.pending.changes {
+            let what = match change {
+                C::Children { parent } | C::Texts { parent, .. } => {
+                    format!("children of {}", name(*parent))
+                }
+                C::Inserted { node } => format!("insertion of {}", name(*node)),
+                C::Attribute {
+                    element, name: a, ..
+                } => format!("{a} of {}", name(*element)),
+                C::Text { node, .. } => {
+                    let parent = self.doc.node(*node).parent();
+                    format!("text in {}", parent.map_or(String::new(), name))
+                }
+                C::State { element, changed } => format!("{changed:?} of {}", name(*element)),
+                C::Recycled { .. } | C::Removed { .. } => continue,
+            };
+            lumen_common::tally::add(lumen_common::tally::start(), 1, || {
+                format!("change: {what}")
+            });
+        }
+    }
+
+    /// Tag, id and classes of an element, for traces.
+    pub(crate) fn name_of(&self, node: NodeId) -> String {
+        self.doc.element(node).map_or(String::new(), |e| {
+            let id = e.attr("id").map_or(String::new(), |id| format!("#{id}"));
+            let class: String = e.attr("class").unwrap_or("").chars().take(60).collect();
+            format!("{}{id}.{class}", e.name)
+        })
     }
 
     /// Closed dialogs and popovers leave the top layer, but for those with a
@@ -1081,6 +1161,15 @@ impl DocState {
             self.motion_plan.stale = true;
             self.queue_unloaded_images();
         } else if sheets_changed || containers_changed || !self.pending.is_empty() {
+            if lumen_common::tally::start().is_some() {
+                self.tally_changes();
+                lumen_common::tally::add(lumen_common::tally::start(), 1, || {
+                    format!(
+                        "change: sheets {sheets_changed}, containers {containers_changed}, others {}",
+                        !self.pending.is_empty()
+                    )
+                });
+            }
             let input = StyleInput {
                 document: &self.doc,
                 author_sheets: &self.sheets,
@@ -1160,11 +1249,17 @@ impl DocState {
             media: &self.media,
             text: self.services.text.as_ref(),
         };
+        let counted = lumen_common::tally::start();
         self.styles.record_changes();
         let damage = self
             .services
             .style
             .tick_motion(&input, &mut self.styles, nodes);
+        lumen_common::tally::add(counted, 1, || {
+            let nodes = nodes.unwrap_or_default();
+            let names: Vec<String> = nodes.iter().take(3).map(|&n| self.name_of(n)).collect();
+            format!("animate {} ({damage:?}): {names:?}", nodes.len())
+        });
         // (It may be the pass that sees a changed attribute.)
         let mut events = self.styles.take_motion();
         self.name_origins(&mut events);
@@ -1228,9 +1323,35 @@ impl DocState {
             self.services
                 .layout
                 .refresh_scroll_overflow(&mut self.layout, self.media.viewport);
-            self.clamp_scroll();
-            self.geometry_changed();
-            // Intersection observers see boxes where they are painted.
+            let scrolled = self.clamp_scroll();
+            // Only what is inside them is anywhere else now: observers look
+            // again if that is a box of theirs, and animations if one runs
+            // there.
+            let mut moved: Vec<NodeId> = changes
+                .iter()
+                .filter(|c| c.damage == StyleDamage::Transform && c.pseudo.is_none())
+                .map(|c| c.node)
+                .collect();
+            moved.sort_unstable();
+            let inside = |n: NodeId| {
+                std::iter::successors(Some(n), |&n| self.doc.flat_parent(n))
+                    .any(|n| moved.binary_search(&n).is_ok())
+            };
+            let seen = self.observed.nodes().any(inside);
+            let replan =
+                (self.motion_plan.nodes()).any(|n| self.doc.flat_parent(n).is_some_and(inside));
+            if self.lazy_images.waits_for(inside) {
+                self.lazy_images.moved();
+            }
+            self.geometry = std::mem::take(&mut self.geometry).transformed();
+            self.geometry_epoch += u64::from(seen);
+            if replan {
+                self.motion_plan.moved();
+            }
+            if scrolled {
+                self.geometry_changed();
+            }
+            // Timelines follow boxes where they are painted.
             self.layout_ran = true;
         }
         if damage == StyleDamage::Relayout {
@@ -1259,6 +1380,11 @@ impl DocState {
                 })
             });
             self.css_scan |= css_images_differ(old, new);
+            if let (Some(o), Some(n)) = (old, new)
+                && (o.clip_path != n.clip_path || o.clip != n.clip)
+            {
+                self.geometry_epoch += 1;
+            }
             if c.pseudo.is_none() && !self.svgs.is_empty() {
                 self.svg_restyled |= self.svgs.contains_key(&c.node);
                 // An image whose content is styled differently (`a:hover path
@@ -1290,6 +1416,11 @@ impl DocState {
         if everywhere {
             self.repaint_all();
         }
+        self.repaint(painted);
+    }
+
+    /// Only what `painted` says paints differently.
+    pub(crate) fn repaint(&mut self, painted: Vec<Repaint>) {
         self.paint_dirty |= !painted.is_empty();
         for p in painted {
             if !self.repainted.contains(&p) {
@@ -1303,9 +1434,21 @@ impl DocState {
     }
 
     /// Something changed that patching the display list does not cover.
+    #[track_caller]
     pub(crate) fn repaint_all(&mut self) {
         self.paint_dirty = true;
-        self.patch_roots = None;
+        self.rebuild_list();
+    }
+
+    /// The next display list is built afresh.
+    #[track_caller]
+    pub(crate) fn rebuild_list(&mut self) {
+        if self.patch_roots.take().is_some() {
+            let at = std::panic::Location::caller();
+            lumen_common::tally::add(lumen_common::tally::start(), 1, || {
+                format!("new list for {}:{}", at.file(), at.line())
+            });
+        }
     }
 
     /// Bring layout up to date (after [`Self::update_style`]): incrementally
@@ -1400,7 +1543,16 @@ impl DocState {
             let roots: Vec<String> = self.dirty_subtrees.iter().map(name).collect();
             format!("roots {roots:?} controls {}", self.dirty_controls.len())
         });
+        let counted = lumen_common::tally::start()
+            .map(|t| (t, self.full_layout_at, self.dirty_subtrees.clone()));
         let patched = self.layout_pass_inner();
+        if let Some((start, at, roots)) = counted {
+            let roots: Vec<String> = roots.iter().take(3).map(|&n| self.name_of(n)).collect();
+            lumen_common::tally::add(Some(start), 1, || match patched {
+                true => format!("layout patch {roots:?}"),
+                false => format!("layout full {:?} {roots:?}", at.map(|l| l.line())),
+            });
+        }
         self.layout_epoch += 1;
         if let Some(why) = why
             && started.elapsed().as_millis() >= 10
@@ -1468,7 +1620,7 @@ impl DocState {
                 fragments.shrink_to(fragments.len() + fragments.len() / 8);
             }
         } else {
-            self.patch_roots = None;
+            self.rebuild_list();
             self.layout = LayoutTree::default();
             self.layout = layout_page(
                 &self.services,
@@ -1506,6 +1658,7 @@ impl DocState {
     /// geometry is recomputed on the next query.
     pub(crate) fn geometry_changed(&mut self) {
         self.geometry = GeometryTables::default();
+        self.geometry_epoch += 1;
         self.snap_areas.take();
         self.lazy_images.moved();
         self.motion_plan.stale = true;
@@ -1513,7 +1666,8 @@ impl DocState {
 
     /// Clamp the inner scroll offsets to the fresh layout's ranges and forget
     /// the ones whose element is gone or no longer scrolls.
-    fn clamp_scroll(&mut self) {
+    /// Whether any moved.
+    fn clamp_scroll(&mut self) -> bool {
         let stale: Vec<NodeId> = self
             .layout
             .scroll
@@ -1529,16 +1683,19 @@ impl DocState {
             .keys()
             .filter_map(|&n| self.layout.scroll_range(n).map(|r| (n, r)))
             .collect();
+        let mut moved = !stale.is_empty();
         let scroll = Arc::make_mut(&mut self.layout.scroll);
         for n in stale {
             scroll.offsets.remove(&n);
         }
         for (n, range) in ranges {
             if let Some(offset) = scroll.offsets.get_mut(&n) {
-                offset.x = offset.x.clamp(0.0, range.x);
-                offset.y = offset.y.clamp(0.0, range.y);
+                let to = Point::new(offset.x.clamp(0.0, range.x), offset.y.clamp(0.0, range.y));
+                moved |= to != *offset;
+                *offset = to;
             }
         }
+        moved
     }
 
     /// Mark the fragments of `<iframe>` elements that have a frame runtime
@@ -1733,9 +1890,10 @@ impl DocState {
         for (i, change) in log.changes.iter().enumerate() {
             match change {
                 DomChange::Children { parent: node }
+                | DomChange::Texts { parent: node, .. }
                 | DomChange::Attribute { element: node, .. }
                     if self.in_transition(*node) => {}
-                DomChange::Children { parent } => {
+                DomChange::Children { parent } | DomChange::Texts { parent, .. } => {
                     // An element inserted (by itself) into `parent`: whether
                     // that changes layout depends on its style.
                     match log.changes.get(i + 1) {
@@ -1751,7 +1909,7 @@ impl DocState {
                     self.svg_changed(*parent);
                     self.fonts_scan |= self.fonts_skipped;
                 }
-                DomChange::Text { node } => {
+                DomChange::Text { node, .. } => {
                     if let Some(parent) = self.doc.node(*node).parent() {
                         self.invalidate_subtree(parent);
                         self.content_changed(parent);
@@ -1780,17 +1938,23 @@ impl DocState {
                         self.fit_select(select);
                     }
                     // (Also when only the order in the top layer changed.)
-                    if changed.intersects(ElementState::MODAL | ElementState::POPOVER_OPEN) {
+                    if changed.intersects(
+                        ElementState::MODAL | ElementState::POPOVER_OPEN | ElementState::FULLSCREEN,
+                    ) {
                         self.invalidate_layout();
                     }
                 }
                 DomChange::Recycled { node } => self.purge(*node),
                 // Covered by the parent's `Children` entry recorded just before.
-                DomChange::Inserted { .. } => {}
+                DomChange::Inserted { .. } | DomChange::Removed { .. } => {}
             }
         }
         if roots.is_empty() {
             return;
+        }
+        let gone = |f: &FillsScreen| !self.doc.is_connected(f.node);
+        if self.full.as_ref().is_some_and(gone) {
+            self.full = None;
         }
         if self.pointer_lock.is_some_and(|n| !self.doc.is_connected(n)) {
             self.pointer_lock = None;
@@ -2518,7 +2682,7 @@ impl DocState {
                     // subtree must be laid out again; backgrounds just repaint.
                     let content = self.content_image_urls.contains(&url);
                     Arc::make_mut(&mut self.css_images).insert(url, image);
-                    self.patch_roots = None;
+                    self.rebuild_list();
                     self.paint_dirty = true;
                     if content {
                         self.invalidate_layout();
@@ -3140,7 +3304,18 @@ impl DocState {
             Laps::lap(&mut laps, "decoding");
             match image {
                 Some(image) => {
-                    self.images.insert(svg, image);
+                    let size = |i: &DecodedImage| (i.width, i.height, i.natural_size);
+                    let old = self.images.insert(svg, image.clone());
+                    if old.is_some_and(|old| size(&old) == size(&image))
+                        && self.show_image(svg, &image)
+                    {
+                        self.repaint(vec![Repaint {
+                            node: svg,
+                            restacked: false,
+                            own: true,
+                        }]);
+                        continue;
+                    }
                 }
                 None => {
                     self.images.remove(&svg);
@@ -3150,7 +3325,7 @@ impl DocState {
                 Some(parent) => self.invalidate_subtree(parent),
                 None => self.invalidate_layout(),
             }
-            self.patch_roots = None;
+            self.rebuild_list();
         }
         let used: HashSet<u64> = self.svgs.values().filter_map(|e| e.key).collect();
         self.svg_cache.retain(|key, _| used.contains(key));
@@ -3276,7 +3451,7 @@ impl DocState {
             self.restyle_all = true;
         }
         self.invalidate_layout();
-        self.patch_roots = None;
+        self.rebuild_list();
     }
 
     /// Report a changed `document.title`; a title that went away is
@@ -3923,6 +4098,10 @@ impl ScriptHost for DocState {
         }
     }
 
+    fn detached_sources(&mut self, element: NodeId) {
+        self.tasks.push_back(Task::MediaInserted(element));
+    }
+
     fn source_repeated(&mut self, element: NodeId) {
         if self.doc.element(element).is_some_and(|e| e.is_frame()) {
             self.sent_frames.push(element);
@@ -4116,55 +4295,6 @@ impl ScriptHost for DocState {
         self.rects_now(node)
     }
 
-    fn target_areas(&mut self, targets: &[NodeId]) -> Vec<TargetArea> {
-        self.update_style_query();
-        self.flush_layout();
-        let mut clips = HashMap::new();
-        let mut areas = Vec::with_capacity(targets.len());
-        for &target in targets {
-            let rects = if self.in_transition(target) {
-                self.layout_box(target).into_iter().collect()
-            } else {
-                self.rects_now(target)
-            };
-            areas.push(TargetArea {
-                border: TargetArea::bounds(&rects),
-                clip: self.scroller_clip(target, &mut clips),
-            });
-        }
-        areas
-    }
-
-    fn target_sizes(&mut self, targets: &[NodeId]) -> Vec<[f32; 10]> {
-        self.update_style_query();
-        self.flush_layout();
-        let size = |&target: &NodeId| {
-            let rects = if self.in_transition(target) {
-                self.layout_box(target).into_iter().collect()
-            } else {
-                self.rects_now(target)
-            };
-            let [x0, y0, x1, y1] = TargetArea::bounds(&rects).unwrap_or_default();
-            let style = self.styles.get(target);
-            let edges = self.layout.used_edges(target, style, &self.geometry);
-            let padding = edges.map(|(_, padding)| padding).unwrap_or_default();
-            let border = style.map(|s| s.border_width).unwrap_or_default();
-            [
-                (x1 - x0) as f32,
-                (y1 - y0) as f32,
-                padding.top,
-                padding.right,
-                padding.bottom,
-                padding.left,
-                border.top,
-                border.right,
-                border.bottom,
-                border.left,
-            ]
-        };
-        targets.iter().map(size).collect()
-    }
-
     fn text_rects(&mut self, node: NodeId, bytes: std::ops::Range<usize>) -> Vec<Rect> {
         self.update_node_style(node);
         self.flush_layout();
@@ -4248,6 +4378,21 @@ impl ScriptHost for DocState {
             }
         }
         Some((rect, padding))
+    }
+
+    fn box_sizes(&mut self, nodes: &[NodeId]) -> Vec<lumen_common::sight::BoxSizes> {
+        self.observed_sizes(nodes)
+    }
+
+    fn sights(
+        &mut self,
+        query: &lumen_common::sight::SightQuery<'_>,
+    ) -> Vec<lumen_common::sight::Sight> {
+        self.observed_sights(query)
+    }
+
+    fn geometry_epochs(&self) -> (u64, u64) {
+        (self.layout_epoch, self.geometry_epoch)
     }
 
     fn overflow_size(&mut self, node: NodeId) -> Option<Size> {
@@ -4562,6 +4707,40 @@ impl ScriptHost for DocState {
         self.pointer_lock_asked = node;
         self.out
             .emit(EngineEvent::PointerLock(node.map(|_| unadjusted)));
+    }
+
+    fn ask_fullscreen(&mut self, node: Option<NodeId>) -> bool {
+        match node {
+            Some(node) => {
+                self.fill_screen(node);
+                self.out.emit(EngineEvent::Fullscreen(true));
+            }
+            None => self.out.emit(EngineEvent::Fullscreen(false)),
+        }
+        true
+    }
+
+    fn picture_in_picture(&mut self, node: Option<NodeId>) -> bool {
+        let Some(node) = node else {
+            // (The end is told as it goes.)
+            self.picture = None;
+            return true;
+        };
+        let found = self.videos.get(&node).cloned();
+        let Some((surface, size)) = found.and_then(|s| Some((s.clone(), s.video_size()?))) else {
+            return false;
+        };
+        if let Some(before) = &mut self.picture {
+            before.passed_on = true;
+        }
+        self.picture = Some(Pictured {
+            surface: surface.clone(),
+            out: self.out.clone(),
+            passed_on: false,
+        });
+        let wanted = PictureInPicture { surface, size };
+        self.out.emit(EngineEvent::PictureInPicture(Some(wanted)));
+        true
     }
 
     fn observe_element_paints(&mut self) {

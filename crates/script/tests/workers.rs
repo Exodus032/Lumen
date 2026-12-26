@@ -1005,3 +1005,14 @@ fn objects_of_a_frame_realm_can_be_posted() {
     );
     assert_eq!(f.eval("child.got.join('|')"), "true|true|true|4|true|early");
 }
+
+/// Any number may be given for a timer that is not there.
+#[test]
+fn workers_clear_timers_that_never_were() {
+    let mut f = fixture();
+    let js = format!(
+        "{SETTLE} const code = `for (const id of [-1, NaN, 1.5, 1e30, undefined, 'x']) {{ clearTimeout(id); clearInterval(id); }} postMessage('fine')`;
+         settle(new Worker(URL.createObjectURL(new Blob([code])))).then(r => console.log('done ' + r));"
+    );
+    assert_eq!(outcome(&mut f, &js), "fine");
+}

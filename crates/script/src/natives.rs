@@ -374,6 +374,21 @@ fn detached_image_source(doc: &Document, id: NodeId, name: &str) -> bool {
     }) && !doc.is_connected(id)
 }
 
+/// Tell the host if `added` brought sources to the disconnected media element
+/// `parent`.
+fn report_sources(sh: &Shared, parent: NodeId, added: &[NodeId]) {
+    let sources = sh.with_doc(|doc| {
+        let media = |e: &ElementData| e.is("video") || e.is("audio");
+        let source = |id: &NodeId| doc.element(*id).is_some_and(|e| e.is("source"));
+        doc.element(parent).is_some_and(media)
+            && !doc.is_connected(parent)
+            && added.iter().any(source)
+    });
+    if sources {
+        sh.host.borrow_mut().detached_sources(parent);
+    }
+}
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && !name
@@ -618,29 +633,6 @@ fn clear_children(s: &Rc<Shared>, id: NodeId) {
     for c in removed {
         s.recycle_if_unreferenced(c);
     }
-}
-
-/// Whether `id` is a replaced element (its box takes `width`/`height` even
-/// when `display: inline`).
-fn is_replaced(d: &Document, id: NodeId) -> bool {
-    d.element(id).is_some_and(|e| match e.namespace {
-        Namespace::Html => matches!(
-            e.name.as_str(),
-            "img"
-                | "video"
-                | "canvas"
-                | "iframe"
-                | "frame"
-                | "embed"
-                | "object"
-                | "input"
-                | "textarea"
-                | "select"
-                | "audio"
-        ),
-        Namespace::Svg => e.name.as_str() == "svg",
-        _ => false,
-    })
 }
 
 /// Whether element `id` is laid out as a flex or grid item (its flat-tree
@@ -2035,10 +2027,31 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             for (raw, on) in [(old, false), (new, true)] {
                 let Some(raw) = raw else { continue };
                 let id = node(&ctx, d, raw)?;
-                d.set_element_state(id, ElementState::FULLSCREEN, on);
+                if d.element_state(id).contains(ElementState::FULLSCREEN) != on {
+                    d.set_top_layer(id, ElementState::FULLSCREEN, on, None);
+                }
             }
             Ok(())
         })
+    });
+    // `requestFullscreen()` of a node, or its end; whether the answer comes
+    // later (`I.fullscreenTold`).
+    def!("askFullscreen", |sh,
+                           ctx: Ctx<'js>,
+                           raw: Option<u32>|
+     -> Result<bool> {
+        let id = raw
+            .map(|raw| sh.with_doc(|d| node(&ctx, d, raw)))
+            .transpose()?;
+        Ok(sh.host.borrow_mut().ask_fullscreen(id))
+    });
+    // Whether documents here may fill the screen at all.
+    def!("mayFill", |sh| -> bool {
+        let policy = sh.with_doc(|d| {
+            let policy = d.security.as_ref().map(|s| &s.policy);
+            policy.and_then(|p| p.allows_feature("fullscreen"))
+        });
+        policy.unwrap_or(true)
     });
     // `requestPointerLock()` of a node, or its end; `false` in a sandbox
     // that forbids it.
@@ -2393,6 +2406,8 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             Ok::<_, rquickjs::Error>((added, steps))
         })?;
         sync_policies(&ctx, &sh);
+        let media = sh.with_doc(|d| node(&ctx, d, parent))?;
+        report_sources(&sh, media, &added);
         // Post-connection steps in tree order: inline scripts of the
         // inserted subtrees run, `about:blank` iframes get their browsing
         // context and fire `load` (`frame_loaded`), as in browsers.
@@ -2736,10 +2751,11 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         };
         clear_children(&sh, id);
         sh.with_doc_mut(|d| {
-            for c in nodes {
+            for &c in &nodes {
                 d.append_child(id, c);
             }
         });
+        report_sources(&sh, id, &nodes);
         Ok(())
     });
     def!("insertHTML", |sh,
@@ -2803,33 +2819,6 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             .into_iter()
             .flat_map(|r| [r.x as f64, r.y as f64, r.width as f64, r.height as f64])
             .collect())
-    });
-    // For each node the edges of its boxes, then of what the scroll containers
-    // around it leave visible (eight numbers; not a number: there is none).
-    def!("areas", |sh,
-                   ctx: Ctx<'js>,
-                   raw: Vec<u32>|
-     -> Result<Vec<f64>> {
-        let ids = sh.with_doc(|d| {
-            let ids = raw.iter().map(|&raw| node(&ctx, d, raw));
-            ids.collect::<Result<Vec<_>>>()
-        })?;
-        let areas = sh.host.borrow_mut().target_areas(&ids);
-        let edges = |edges: Option<[f64; 4]>| edges.unwrap_or([f64::NAN; 4]);
-        let both = areas.iter().flat_map(|a| [edges(a.border), edges(a.clip)]);
-        Ok(both.flatten().collect())
-    });
-    // For each node ten numbers (`ScriptHost::target_sizes`).
-    def!("sizes", |sh,
-                   ctx: Ctx<'js>,
-                   raw: Vec<u32>|
-     -> Result<Vec<f64>> {
-        let ids = sh.with_doc(|d| {
-            let ids = raw.iter().map(|&raw| node(&ctx, d, raw));
-            ids.collect::<Result<Vec<_>>>()
-        })?;
-        let sizes = sh.host.borrow_mut().target_sizes(&ids);
-        Ok(sizes.into_iter().flatten().map(f64::from).collect())
     });
     // `rects` of UTF-16 units `from..to` of a text node.
     def!("textRects", |sh,
@@ -3069,7 +3058,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         } else {
             None
         };
-        let replaced = rect.is_some() && pseudo.is_none() && sh.with_doc(|d| is_replaced(d, id));
+        let replaced = rect.is_some() && pseudo.is_none() && sh.with_doc(|d| d.is_replaced(id));
         let value = match tracks {
             Some(t) if prop == "grid-template-columns" => {
                 css::with_line_names(&t.columns, &style, true)
@@ -3147,7 +3136,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             }
             _ => None,
         };
-        let replaced = rect.is_some() && pseudo.is_none() && sh.with_doc(|d| is_replaced(d, id));
+        let replaced = rect.is_some() && pseudo.is_none() && sh.with_doc(|d| d.is_replaced(id));
         Ok(css::COMPUTED
             .iter()
             .map(|(p, _)| {
@@ -4078,9 +4067,87 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     });
     def!("timerClear", |sh, id: u32| sh.timers.borrow_mut().clear(id));
     def!("rafWanted", |sh, wanted: bool| sh.raf_wanted.set(wanted));
-    def!("observing", |sh, active: bool| sh
-        .observers_active
-        .set(active));
+    // --- resize and intersection observers (observe.rs) ---------------------------------------
+    def!("roObserve", |sh,
+                       ctx: Ctx<'js>,
+                       observer: u32,
+                       raw: u32,
+                       kind: u8|
+     -> Result<()> {
+        use crate::observe::BoxKind;
+        let (id, shape) = sh.with_doc(|d| -> Result<_> {
+            let id = node(&ctx, d, raw)?;
+            Ok((id, crate::observe::is_shape(d, id)))
+        })?;
+        let kind = match kind {
+            0 => BoxKind::Content,
+            1 => BoxKind::Border,
+            _ => BoxKind::DevicePixelContent,
+        };
+        sh.observers.observe_size(observer, id, kind, shape);
+        Ok(())
+    });
+    // (Both give the nodes no longer observed.)
+    def!("roUnobserve", |sh, observer: u32, raw: Opt<u32>| sh
+        .observers
+        .unobserve_size(
+            observer,
+            raw.0.map(|r| NodeId::from_index(r as usize))
+        ));
+    // Targets that left the document are held until the next look.
+    def!("observersHold", |sh| sh.observers.hold());
+    // What was seen and not told yet: when, and the rows.
+    def!("ioNews", |sh| {
+        let (at, mut rows) = sh.observers.take_news();
+        rows.insert(0, at);
+        rows
+    });
+    // `root`: null, the tab's viewport; -1: the document's. `margins`: value
+    // and whether it is a percentage, four of the root and four of scrollers.
+    def!("ioAdd", |sh,
+                   observer: u32,
+                   root: Option<i64>,
+                   margins: Vec<f64>,
+                   thresholds: Vec<f64>,
+                   delay: Option<f64>| {
+        use lumen_common::sight::{Margin, SightRoot};
+        let side = |i: usize| Margin {
+            value: margins.get(2 * i).copied().unwrap_or(0.0) as f32,
+            percent: margins.get(2 * i + 1).is_some_and(|&p| p != 0.0),
+        };
+        let root = match root {
+            None => SightRoot::Tab,
+            Some(id) => match usize::try_from(id) {
+                Ok(id) => SightRoot::Element(NodeId::from_index(id)),
+                Err(_) => SightRoot::Document,
+            },
+        };
+        sh.observers.add(crate::observe::SightObserver::new(
+            observer,
+            root,
+            [0, 1, 2, 3].map(side),
+            [4, 5, 6, 7].map(side),
+            thresholds,
+            delay,
+        ));
+    });
+    def!("ioObserve", |sh,
+                       ctx: Ctx<'js>,
+                       observer: u32,
+                       raw: u32|
+     -> Result<bool> {
+        let (id, shape) = sh.with_doc(|d| -> Result<_> {
+            let id = node(&ctx, d, raw)?;
+            Ok((id, crate::observe::is_shape(d, id)))
+        })?;
+        Ok(sh.observers.observe_sight(observer, id, shape))
+    });
+    def!("ioUnobserve", |sh, observer: u32, raw: Opt<u32>| sh
+        .observers
+        .unobserve_sight(
+            observer,
+            raw.0.map(|r| NodeId::from_index(r as usize))
+        ));
     // `performance.now()` keeps running inside a task (busy-wait loops and
     // schedulers' deadline checks); timers use the turn's pinned clock.
     def!("now", |sh| sh.since_origin(std::time::Instant::now()));

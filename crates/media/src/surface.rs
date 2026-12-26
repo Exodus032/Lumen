@@ -123,6 +123,8 @@ pub struct SharedSurface {
     controls: Mutex<ControlsState>,
     focused: Mutex<Option<MediaPart>>,
     captions: AtomicBool,
+    /// In a window of its own.
+    away: AtomicBool,
     /// Last time `current_frame()` was called.
     last_read_ms: AtomicU64,
     presented: AtomicBool,
@@ -161,6 +163,7 @@ impl SharedSurface {
             controls: Mutex::new(ControlsState::default()),
             focused: Mutex::new(None),
             captions: AtomicBool::new(false),
+            away: AtomicBool::new(false),
             last_read_ms: AtomicU64::new(0),
             presented: AtomicBool::new(false),
             near: AtomicBool::new(true),
@@ -568,6 +571,16 @@ impl VideoSurface for Surface {
 
     fn untouched(&self) -> bool {
         !self.0.touched.load(Ordering::Acquire)
+    }
+
+    fn set_away(&self, away: bool) {
+        if self.0.away.swap(away, Ordering::AcqRel) != away {
+            self.0.serial.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn is_away(&self) -> bool {
+        self.0.away.load(Ordering::Acquire)
     }
 
     fn set_captions(&self, on: bool) {

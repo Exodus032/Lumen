@@ -118,6 +118,10 @@ fn is_top_layer(doc: &Document, id: DomId, e: &ElementData) -> bool {
     {
         return true;
     }
+    if doc.element_state(id).contains(ElementState::FULLSCREEN) {
+        // (The root element fills the viewport where it is.)
+        return doc.document_element() != Some(id);
+    }
     e.attr("popover").is_some() && doc.element_state(id).contains(ElementState::POPOVER_OPEN)
 }
 

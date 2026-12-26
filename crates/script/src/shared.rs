@@ -831,9 +831,7 @@ pub(crate) struct Shared {
     pub gl_pace: crate::webgl::pace::Pace,
     /// The document has a fullscreen element.
     pub fullscreen: Cell<bool>,
-    /// Intersection/resize observers have targets (layout changes then
-    /// request an animation frame so they re-check).
-    pub observers_active: Cell<bool>,
+    pub observers: crate::observe::Observers,
     pub visible: Cell<bool>,
     pub ready_state: Cell<ReadyState>,
     /// The names child frames had when script last asked for the list.
@@ -1133,7 +1131,7 @@ impl Shared {
             raf_wanted: Cell::new(false),
             gl_pace: Default::default(),
             fullscreen: Cell::new(false),
-            observers_active: Cell::new(false),
+            observers: Default::default(),
             visible: Cell::new(visible),
             ready_state: Cell::new(ReadyState::Loading),
             frame_names: RefCell::default(),
@@ -1518,6 +1516,7 @@ impl Shared {
     /// wrapped any more.
     pub fn unwrapped(&self, node: NodeId) {
         self.wrapped.borrow_mut().remove(&node);
+        self.observers.forget(node);
         let top = self.with_doc(|d| {
             if node.index() >= d.len() {
                 return None;

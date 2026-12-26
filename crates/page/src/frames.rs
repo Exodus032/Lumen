@@ -164,7 +164,11 @@ impl FrameSpec {
             srcdoc,
             name: el.attr("name").unwrap_or("").to_owned(),
             sandbox: attr("sandbox").map(Sandbox::parse).unwrap_or_default(),
-            allow: attr("allow").map(str::to_owned),
+            allow: match attr("allowfullscreen").or(attr("webkitallowfullscreen")) {
+                // (Listed last: `allow` knows better.)
+                Some(_) => Some(format!("{}; fullscreen *", attr("allow").unwrap_or(""))),
+                None => attr("allow").map(str::to_owned),
+            },
             referrer: attr("referrerpolicy").and_then(ReferrerPolicy::parse),
             loading: attr("loading").unwrap_or("").trim().to_ascii_lowercase(),
             plugin: false,
@@ -278,6 +282,7 @@ impl InView {
 #[derive(Clone)]
 pub(crate) struct FrameParent {
     pub tx: Sender<FrameMessage>,
+    pub(crate) place: Arc<crate::observe::FramePlace>,
     pub wake: Waker,
     /// The parent document and the frame's place in it.
     pub container: FrameContainer,
@@ -413,6 +418,9 @@ pub(crate) struct FrameSlot {
     in_view: InView,
     /// Its place was looked at.
     watched: bool,
+    /// What [`Engine::place_frames`] last told it is of these places, wishes
+    /// and this frame.
+    pub(crate) placed: Option<(u64, u8, u64)>,
     /// Last memory report of an isolated child engine.
     pub memory: lumen_common::msg::TabMemory,
 }
@@ -422,6 +430,11 @@ impl FrameSlot {
     /// frame.
     fn navigates_to(&self, spec: &FrameSpec) -> bool {
         self.requested && self.runtime.is_some() && self.spec.same_frame(spec)
+    }
+
+    /// Its document is one of `origin`.
+    pub(crate) fn shows(&self, origin: &Origin) -> bool {
+        self.runtime.as_ref().is_some_and(|r| r.local.is_some()) || self.origin == *origin
     }
 
     /// Its document is nobody's (sandboxed, `data:`, an error page).
@@ -439,6 +452,7 @@ pub(crate) struct FrameRuntime {
     pub(crate) messages: Sender<FrameMessage>,
     /// Child → parent messages.
     from_child: Receiver<FrameMessage>,
+    pub(crate) place: Arc<crate::observe::FramePlace>,
     /// What it was last told ([`EngineCommand::Mute`]).
     muted: Cell<bool>,
     /// … and [`EngineCommand::Accessibility`].
@@ -637,6 +651,7 @@ impl Engine {
                         guarded: false,
                         in_view: InView::SHOWN,
                         watched: false,
+                        placed: None,
                         memory: lumen_common::msg::TabMemory::default(),
                     }
                 }
@@ -785,7 +800,7 @@ impl Engine {
         let own = st.doc.origin();
         for slot in &mut self.frames {
             let Some(rt) = &slot.runtime else { continue };
-            let foreign = rt.local.is_none() && slot.origin != own;
+            let foreign = !slot.shows(&own);
             let shown = if moved || !slot.watched {
                 slot.watched = true;
                 self.in_view.shown && st.frame_shows(slot.element, view)
@@ -1190,6 +1205,32 @@ impl Engine {
                     self.pointer.lock_frame = Some(element);
                 }
                 self.emit(EngineEvent::PointerLock(wanted));
+            }
+            EngineEvent::Fullscreen(true) => {
+                self.pointer.full_frame = Some(element);
+                if let Some(state) = self.state() {
+                    state.borrow_mut().fill_screen(element);
+                }
+                self.emit(EngineEvent::Fullscreen(true));
+            }
+            EngineEvent::Fullscreen(false) => {
+                if self.pointer.full_frame == Some(element) {
+                    self.emit(EngineEvent::Fullscreen(false));
+                }
+            }
+            EngineEvent::PictureInPicture(wanted) => {
+                if wanted.is_some() {
+                    // (The video that had the window till now.)
+                    let own = self.state().is_some_and(|s| s.borrow().picture.is_some());
+                    let other = self.pointer.picture_frame.is_some_and(|f| f != element);
+                    if own || other {
+                        self.picture_in_picture(lumen_common::msg::PictureInPictureNews::Closed {
+                            pause: false,
+                        });
+                    }
+                    self.pointer.picture_frame = Some(element);
+                }
+                self.emit(EngineEvent::PictureInPicture(wanted));
             }
             EngineEvent::DragOperation(operation) => self.frame_drag_operation(element, operation),
             EngineEvent::KeyUnhandled(key) => {
@@ -1936,6 +1977,7 @@ impl FrameSetup {
         let (events, event_rx) = mpsc::channel::<EngineEvent>();
         let (messages, inbox) = mpsc::channel::<FrameMessage>();
         let (parent_tx, from_child) = mpsc::channel::<FrameMessage>();
+        let placed = Arc::new(crate::observe::FramePlace::default());
         let place = |wake: &Waker, link: HostLink| match last {
             Some(last) => last.succeed(wake.clone(), link),
             None => {
@@ -1960,7 +2002,8 @@ impl FrameSetup {
                 };
                 let place = place(&port.wake, host.link().clone());
                 let context = place.id();
-                let mut engine = self.engine(&host, place, port, events, inbox, parent_tx);
+                let mut engine =
+                    self.engine(&host, place, port, events, inbox, parent_tx, placed.clone());
                 engine.context_factory = Some(factory);
                 engine.dialogs = Some(dialogs);
                 engine.within = Some(within);
@@ -1973,9 +2016,9 @@ impl FrameSetup {
                 let (commands, port) = crate::engine::command_channel("lumen-frame", link.clone());
                 let place = place(&port.wake, link);
                 let context = place.id();
-                let hold = Hold::new();
+                let (hold, above) = (Hold::new(), placed.clone());
                 there.take("lumen-frame", move |host| {
-                    let engine = self.engine(host, place, port, events, inbox, parent_tx);
+                    let engine = self.engine(host, place, port, events, inbox, parent_tx, above);
                     (engine, hold)
                 });
                 (context, commands, None)
@@ -1987,6 +2030,7 @@ impl FrameSetup {
             events: event_rx,
             messages,
             from_child,
+            place: placed,
             muted: Cell::new(false),
             listened: Cell::new(false),
             viewport,
@@ -1996,6 +2040,7 @@ impl FrameSetup {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn engine(
         self,
         host: &Rc<Host>,
@@ -2004,6 +2049,7 @@ impl FrameSetup {
         events: Sender<EngineEvent>,
         inbox: Receiver<FrameMessage>,
         parent: Sender<FrameMessage>,
+        placed: Arc<crate::observe::FramePlace>,
     ) -> Engine {
         let sink = Arc::new(FrameSink {
             out: self.out,
@@ -2019,6 +2065,7 @@ impl FrameSetup {
         engine.frame_srcdoc = self.srcdoc;
         engine.frame_parent = Some(FrameParent {
             tx: parent,
+            place: placed,
             wake: self.wake,
             container: self.container,
             creator: self.creator,

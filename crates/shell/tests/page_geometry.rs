@@ -359,3 +359,20 @@ fn event_offsets_are_relative_to_the_nearest_box() {
     assert_eq!(at("t", 70, 420), "25,10");
     page.close();
 }
+
+/// Images, videos and the like have a client size without a block box, which
+/// players and canvas libraries go by.
+#[test]
+fn inline_replaced_elements_have_a_client_size() {
+    let page = Page::open(
+        "<!doctype html><img width=30 height=20><video width=300></video>\
+         <canvas width=50 height=40 style='padding:1px;border:2px solid'></canvas>\
+         <iframe width=300 height=100></iframe><svg width=24 height=16></svg><span>abc</span>",
+    );
+    assert_eq!(
+        page.eval(
+            "[...document.body.children].map(e => e.clientWidth + 'x' + e.clientHeight).join()"
+        ),
+        "30x20,300x150,52x42,300x100,24x16,0x0"
+    );
+}

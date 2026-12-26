@@ -2326,7 +2326,7 @@ fn video_fragment_emits_a_video_item() {
         FragmentKind::Video(VideoFragment {
             surface: surface.clone(),
             poster: Some(poster.clone()),
-            controls: lumen_common::media::ControlsBar::Video,
+            controls: lumen_common::media::ControlsBar::VIDEO,
             cues: None,
         }),
     );
@@ -2360,7 +2360,7 @@ fn video_fragment_emits_a_video_item() {
         )
     );
     assert_eq!(item.5, 1.0);
-    assert_eq!(item.6, lumen_common::media::ControlsBar::Video);
+    assert_eq!(item.6, lumen_common::media::ControlsBar::VIDEO);
     // The `overflow: hidden` + inner border radii path runs before it.
     assert!(matches!(list.items[0], DisplayItem::PushClip { .. }));
 }

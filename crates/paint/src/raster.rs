@@ -914,13 +914,7 @@ fn scope_end(items: &[DisplayItem], start: usize) -> usize {
     let mut depth = 0usize;
     for (i, item) in items.iter().enumerate().skip(start) {
         match item {
-            DisplayItem::PushClip { .. }
-            | DisplayItem::PushMask { .. }
-            | DisplayItem::PushMaskLayers { .. }
-            | DisplayItem::PushGradientMask { .. }
-            | DisplayItem::PushTextMask { .. }
-            | DisplayItem::PushFilter { .. }
-            | DisplayItem::PushClipPolygon { .. } => depth += 1,
+            item if item.opens() => depth += 1,
             DisplayItem::PopClip => {
                 depth -= 1;
                 if depth == 0 {
@@ -931,6 +925,22 @@ fn scope_end(items: &[DisplayItem], start: usize) -> usize {
         }
     }
     items.len()
+}
+
+/// `src` scaled by `sx`, `sy` with its corner at `x0`, `y0`.
+fn image_paint(
+    src: PixmapRef<'_>,
+    spread: SpreadMode,
+    quality: FilterQuality,
+    opacity: f32,
+    [sx, sy, x0, y0]: [f32; 4],
+) -> Paint<'_> {
+    let transform = Transform::from_row(sx, 0.0, 0.0, sy, x0, y0);
+    Paint {
+        shader: Pattern::new(src, spread, quality, opacity, transform),
+        anti_alias: false,
+        ..Paint::default()
+    }
 }
 
 fn solid_paint(color: Color, anti_alias: bool) -> Paint<'static> {
@@ -1000,9 +1010,24 @@ impl Ctx<'_> {
     fn draw_items(&mut self, items: &[DisplayItem]) {
         // Items up to here belong to a layer already drawn through its map.
         let mut done = 0;
+        // Up to here nothing drawn would show; only what is open matters.
+        let hidden = self.hidden_items(items);
         for (i, item) in items.iter().enumerate() {
             if i < done {
                 continue;
+            }
+            if i < hidden {
+                match item {
+                    DisplayItem::PushClip { .. }
+                    | DisplayItem::PopClip
+                    | DisplayItem::PushFixed
+                    | DisplayItem::PopFixed => {}
+                    item if item.opens() => {
+                        done = scope_end(items, i) + 1;
+                        continue;
+                    }
+                    _ => continue,
+                }
             }
             if let DisplayItem::PushFilter { ops, bounds } = item
                 && let Some(&FilterOp::Map(map)) = ops.last()
@@ -1098,6 +1123,70 @@ impl Ctx<'_> {
                 DisplayItem::Frame { rect, content } => self.frame(clip, rect, content),
             }
         }
+    }
+
+    /// How many of `items` come before the last one that fills everything
+    /// that shows of them with an opaque color: a card, the page behind a
+    /// dialog's sheet. Redrawing a small part of the page mostly meets one.
+    fn hidden_items(&self, items: &[DisplayItem]) -> usize {
+        let clip = self.clip();
+        let area = clip.rect;
+        if area.is_empty() || !self.layers.is_empty() || self.shape_clipped(clip, area) {
+            return 0;
+        }
+        let mut hidden = 0;
+        // Scopes open around the item, and those of them that change what
+        // the item draws.
+        let (mut open, mut cut) = (0usize, None::<usize>);
+        let mut fixed = self.fixed_depth;
+        for (i, item) in items.iter().enumerate() {
+            let at = |r: &Rect| {
+                let (ox, oy) = match fixed {
+                    0 => self.base,
+                    _ => self.fixed_origin,
+                };
+                FRect {
+                    x0: r.x * self.scale + ox,
+                    y0: r.y * self.scale + oy,
+                    x1: r.max_x() * self.scale + ox,
+                    y1: r.max_y() * self.scale + oy,
+                }
+            };
+            let fills = |rect: &Rect, radii: &CornerRadii| {
+                let r = at(rect);
+                if r.width() <= 0.0 || r.height() <= 0.0 {
+                    return false;
+                }
+                let radii = scaled_radii(radii, self.scale, &r);
+                if radii.iter().all(|&(x, _)| x <= 0.0) {
+                    r.snap().contains(area)
+                } else {
+                    RoundedShape::new(r, radii).covers(area)
+                }
+            };
+            match item {
+                DisplayItem::PushFixed => fixed += 1,
+                DisplayItem::PopFixed => fixed = fixed.saturating_sub(1),
+                DisplayItem::PopClip => {
+                    open = open.saturating_sub(1);
+                    cut = cut.filter(|&c| c < open);
+                }
+                item if item.opens() => {
+                    let whole = matches!(item, DisplayItem::PushClip { rect, radii } if cut.is_none() && fills(rect, radii));
+                    if !whole {
+                        cut = cut.or(Some(open));
+                    }
+                    open += 1;
+                }
+                DisplayItem::Rect { rect, color, radii }
+                    if color.a == 255 && cut.is_none() && fills(rect, radii) =>
+                {
+                    hidden = i;
+                }
+                _ => {}
+            }
+        }
+        hidden
     }
 
     fn map(&self, r: &Rect) -> FRect {
@@ -1292,6 +1381,25 @@ impl Ctx<'_> {
         let stride = self.pixmap.width() as usize * 4;
         let x0 = region.x0 as usize * 4;
         let data = self.pixmap.data_mut();
+        // Only blended or made transparent: row by row, in place.
+        let opacity = match &ops[..] {
+            [] | [FilterOp::Blend(_)] => Some(255),
+            &[FilterOp::Opacity(a)] | &[FilterOp::Opacity(a), FilterOp::Blend(_)] => {
+                Some((a.clamp(0.0, 1.0) * 255.0).round() as u32)
+            }
+            _ => None,
+        };
+        if let Some(opacity) = opacity {
+            let mode = match ops.last() {
+                Some(&FilterOp::Blend(mode)) => mode,
+                _ => BlendMode::Normal,
+            };
+            for (back, y) in saved.chunks_exact(w * 4).zip(region.y0 as usize..) {
+                let row = &mut data[y * stride + x0..y * stride + x0 + w * 4];
+                composite_row(row, back, opacity, mode);
+            }
+            return;
+        }
         let mut buf = Vec::with_capacity(w * h * 4);
         for y in region.y0 as usize..region.y1 as usize {
             buf.extend_from_slice(&data[y * stride + x0..y * stride + x0 + w * 4]);
@@ -2010,7 +2118,32 @@ impl Ctx<'_> {
         let Some(rect) = area.to_rect() else {
             return;
         };
-        self.fill_rect(clip, area, rect, &solid_paint(color, false));
+        if color.a == 255 || self.shape_clipped(clip, area) {
+            self.fill_rect(clip, area, rect, &solid_paint(color, false));
+            return;
+        }
+        // (Overlays cover whole pages: tiny-skia's sums, a row at a time.)
+        let c = tiny_skia::Color::from_rgba8(color.r, color.g, color.b, color.a).premultiply();
+        let own = [c.red(), c.green(), c.blue(), c.alpha()].map(|v| (v * 255.0 + 0.5) as u16);
+        let rest = 255 - own[3];
+        let width = self.pixmap.width() as usize;
+        // Four pixels at a time, which compilers turn into wide additions.
+        let own: [u16; 16] = std::array::from_fn(|k| own[k % 4]);
+        let over = |d: &mut u8, c: u16| *d = (c + ((u16::from(*d) * rest + 255) >> 8)) as u8;
+        let data = self.pixmap.data_mut();
+        for y in area.y0 as usize..area.y1 as usize {
+            let row =
+                &mut data[(y * width + area.x0 as usize) * 4..(y * width + area.x1 as usize) * 4];
+            let (wide, last) = row.as_chunks_mut::<16>();
+            for px in wide {
+                for (d, &c) in px.iter_mut().zip(&own) {
+                    over(d, c);
+                }
+            }
+            for (d, &c) in last.iter_mut().zip(&own) {
+                over(d, c);
+            }
+        }
     }
 
     /// Anti-aliased path fill, clipped through the mask when it crosses the
@@ -3197,6 +3330,13 @@ impl Ctx<'_> {
         if self.map(rect).bounds().intersect(clip.rect).is_empty() {
             return;
         }
+        if surface.is_away() {
+            self.empty_seat(clip, rect, opacity);
+            if controls != ControlsBar::None {
+                self.video_controls(clip, rect, controls, &surface.controls(), opacity);
+            }
+            return;
+        }
         let fitted = |(width, height): (u32, u32)| {
             object_fit_rect(*rect, (width as f32, height as f32), fit, position)
         };
@@ -3230,6 +3370,32 @@ impl Ctx<'_> {
         }
         if controls != ControlsBar::None {
             self.video_controls(clip, rect, controls, &surface.controls(), opacity);
+        }
+    }
+
+    /// Where a video would be that has a window of its own: black, with the
+    /// sign for that.
+    fn empty_seat(&mut self, clip: Clip, rect: &Rect, opacity: f32) {
+        let alpha = |a: f32| (a * opacity.min(1.0)).round() as u8;
+        let black = Color::rgba(0, 0, 0, alpha(255.0));
+        self.rect(clip, rect, black, &CornerRadii::ZERO);
+        let ink = Color::rgba(255, 255, 255, alpha(140.0));
+        let scale = (rect.width.min(rect.height) / 8.0 / 10.0).clamp(1.0, 4.0);
+        let (cx, cy) = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+        self.picture_sign(clip, (cx, cy), scale, ink);
+    }
+
+    /// A frame with a small one in its corner.
+    fn picture_sign(&mut self, clip: Clip, (cx, cy): (f32, f32), scale: f32, ink: Color) {
+        for (x, y, w, h) in [
+            (-9.0, -7.0, 18.0, 2.0),
+            (-9.0, 5.0, 18.0, 2.0),
+            (-9.0, -5.0, 2.0, 10.0),
+            (7.0, -5.0, 2.0, 10.0),
+            (0.0, -1.0, 5.0, 4.0),
+        ] {
+            let part = Rect::new(cx + x * scale, cy + y * scale, w * scale, h * scale);
+            self.rect(clip, &part, ink, &CornerRadii::ZERO);
         }
     }
 
@@ -3303,6 +3469,11 @@ impl Ctx<'_> {
                 self.rect(clip, &across, white, &CornerRadii::ZERO);
                 self.rect(clip, &down, white, &CornerRadii::ZERO);
             }
+        }
+        if !l.picture.is_empty() {
+            let r = l.picture;
+            let at = (r.x + r.width * 0.5, r.y + r.height * 0.5);
+            self.picture_sign(clip, at, 1.0, white);
         }
         // Caption glyph: a box with two lines of text, underlined while on.
         if !l.captions.is_empty() {
@@ -3451,19 +3622,85 @@ impl Ctx<'_> {
         } else {
             FilterQuality::Bilinear
         };
-        let spread = if tiling.repeat_x || tiling.repeat_y {
+        // (One tile that covers everything does not repeat.)
+        let inside = fill.x0 >= r.x0 - 0.01
+            && fill.x1 <= r.x1 + 0.01
+            && fill.y0 >= r.y0 - 0.01
+            && fill.y1 <= r.y1 + 0.01;
+        let spread = if !inside {
             SpreadMode::Repeat
         } else {
             SpreadMode::Pad
         };
         let (x0, y0) = (r.x0 + part_x as f32 * sx, r.y0 + part_y as f32 * sy);
-        let transform = Transform::from_row(sx, 0.0, 0.0, sy, x0, y0);
-        let paint = Paint {
-            shader: Pattern::new(src, spread, quality, opacity, transform),
-            anti_alias: false,
-            ..Paint::default()
-        };
+        if spread == SpreadMode::Pad && sx > 0.0 && sy > 0.0 {
+            // Where no rounded clip cuts it: at once.
+            let nearest = aligned || (sx, sy) == (1.0, 1.0);
+            let placed = crate::scale::Placed {
+                x0,
+                y0,
+                sx,
+                sy,
+                nearest,
+            };
+            let straight = self.uncut_rows(clip, fill.snap()).intersect(area);
+            if !straight.is_empty() {
+                let stride = self.pixmap.width() as usize;
+                let part = crate::scale::Area {
+                    x: straight.x0 as usize..straight.x1 as usize,
+                    y: straight.y0 as usize..straight.y1 as usize,
+                    width: stride,
+                };
+                let size = (pixels.width as usize, pixels.height as usize);
+                let dst = self.pixmap.data_mut();
+                crate::scale::draw(dst, &part, pixels.bytes(), size, placed, opacity);
+                let (above, below) = (
+                    IRect {
+                        y1: straight.y0,
+                        ..area
+                    },
+                    IRect {
+                        y0: straight.y1,
+                        ..area
+                    },
+                );
+                for part in [above, below] {
+                    let Some(rect) = part.to_rect().filter(|_| !part.is_empty()) else {
+                        continue;
+                    };
+                    let paint = image_paint(src, spread, quality, opacity, [sx, sy, x0, y0]);
+                    self.fill_rect(clip, part, rect, &paint);
+                }
+                return;
+            }
+        }
+        let paint = image_paint(src, spread, quality, opacity, [sx, sy, x0, y0]);
         self.fill_rect(clip, area, area_rect, &paint);
+    }
+
+    /// The rows of `area` that no rounded clip cuts: most of a picture with
+    /// rounded corners (empty: too few to bother). The same whatever part of
+    /// the window is drawn.
+    fn uncut_rows(&self, clip: Clip, area: IRect) -> IRect {
+        let area = area.intersect(clip.geo).intersect(self.window);
+        if !self.shape_clipped(clip, area) {
+            return area;
+        }
+        let rows = |cut: i32| IRect {
+            y0: area.y0 + cut,
+            y1: area.y1 - cut,
+            ..area
+        };
+        let half = (area.y1 - area.y0) / 2;
+        for cut in [4, 8, 16, 32, 64] {
+            if cut >= half {
+                break;
+            }
+            if !self.shape_clipped(clip, rows(cut)) {
+                return rows(cut);
+            }
+        }
+        rows(half)
     }
 
     /// A background gradient layer: a linear or radial gradient shader over
@@ -4551,6 +4788,44 @@ pub(crate) fn apply_filters(
     }
 }
 
+/// Composite the premultiplied `row`, made transparent by `opacity`, onto
+/// the backdrop `back` with `mode`: `row` becomes the result.
+fn composite_row(row: &mut [u8], back: &[u8], opacity: u32, mode: BlendMode) {
+    for (px, back) in row.chunks_exact_mut(4).zip(back.chunks_exact(4)) {
+        let px: &mut [u8; 4] = px.try_into().expect("four");
+        let back: [u8; 4] = back.try_into().expect("four");
+        if px[3] == 0 && *px == [0; 4] {
+            *px = back;
+            continue;
+        }
+        if opacity < 255 {
+            *px = px.map(|v| div255(u32::from(v) * opacity) as u8);
+        }
+        match mode {
+            BlendMode::PlusLighter => {
+                for (v, b) in px.iter_mut().zip(back) {
+                    *v = v.saturating_add(b);
+                }
+            }
+            BlendMode::Normal => {
+                if px[3] < 255 {
+                    let inv = 255 - u32::from(px[3]);
+                    for (v, b) in px.iter_mut().zip(back) {
+                        *v = (u32::from(*v) + div255(u32::from(b) * inv)).min(255) as u8;
+                    }
+                }
+            }
+            _ if back[3] == 0 => {}
+            _ if px[3] == 0 => *px = back,
+            _ => {
+                let mut out = back;
+                blend_pixel(mode, px, &mut out);
+                *px = out;
+            }
+        }
+    }
+}
+
 /// Composite premultiplied source `src` onto backdrop `dst` with `mode`
 /// (Compositing and Blending §5: `Co = Cs·(1−αb) + Cb·(1−αs) +
 /// αs·αb·B(Cb, Cs)` on premultiplied colors).
@@ -4955,6 +5230,27 @@ fn icon_path(icon: Icon, x0: f32, y0: f32, side: f32) -> Option<Path> {
             &[
                 &[(0.035, 0.035), (0.965, 0.965)],
                 &[(0.965, 0.035), (0.035, 0.965)],
+            ],
+            0.1,
+        ),
+        Icon::Play => {
+            svg_path(&mut pb, "M8 5v14l11-7z", x0, y0, side / 24.0);
+            return pb.finish();
+        }
+        Icon::Pause => {
+            svg_path(
+                &mut pb,
+                "M6 19h4V5H6v14zM14 5v14h4V5h-4z",
+                x0,
+                y0,
+                side / 24.0,
+            );
+            return pb.finish();
+        }
+        Icon::Return => (
+            &[
+                &[(0.9, 0.9), (0.15, 0.15)],
+                &[(0.6, 0.1), (0.1, 0.1), (0.1, 0.6)],
             ],
             0.1,
         ),

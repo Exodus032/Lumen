@@ -512,15 +512,18 @@ fn scenes() -> Vec<(&'static str, u64)> {
 /// cut where the window (not the destination) cuts it, which moves a few
 /// edge pixels there by ±1. (Recorded again when dashed, dotted, double and
 /// 3D borders became Chrome's; with solid ones in their place the scenes
-/// had stayed the same.)
+/// had stayed the same. And when images came to be scaled in integers: with
+/// tiny-skia scaling them the scenes had stayed the same; 1 670 of the 3.4
+/// million channels moved, by at most 3, and one pixel of an unsmoothed image
+/// took its neighbour, both being equally near.)
 const EXPECTED: &[u64] = &[
-    0x2c0a_a695_7d58_d9d4,
-    0xa530_f830_55a1_eb5e,
-    0xfd1a_0573_09ff_4f54,
-    0x3e1c_2de1_4378_25c7,
+    0x1483_227e_fe7b_0204,
+    0x89a9_a2a2_b01b_78ca,
+    0x8517_efe1_f144_1184,
+    0xb77f_f528_7383_bb62,
     0xbf5a_b2cb_00f8_f218,
-    0x6b63_0110_0552_1912,
-    0x4656_f9e4_a69b_cf0e,
+    0x942b_5c5f_3cd8_0c76,
+    0x41ec_ef6f_e567_52e2,
 ];
 
 #[test]

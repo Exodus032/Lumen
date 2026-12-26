@@ -1,0 +1,263 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>observers</title>
+<!-- ResizeObserver and IntersectionObserver, one line per case. The title
+     becomes "done" and `lines` holds the log; `chromium.txt` is Chromium's
+     at 800x600, scale 1. -->
+<style>
+  html { overflow: hidden; }
+  body { margin: 0; font: 16px/20px Arial; }
+  #host { position: relative; }
+</style>
+<div id="host"></div>
+<script>
+const host = document.getElementById('host'), lines = [];
+const num = v => String(Math.round(v * 100) / 100);
+const rect = r => (r ? [r.x, r.y, r.width, r.height].map(num).join(',') : String(r));
+const size = s => s.map(b => num(b.inlineSize) + 'x' + num(b.blockSize)).join('+');
+const frame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r)));
+const settle = async () => { for (let i = 0; i < 4; i++) await frame(); };
+const $ = s => host.querySelector(s);
+const failed = f => { try { f(); return 'ok'; } catch (e) { return `${e.name}: ${e.message}`; } };
+
+// Entries of the observers in `run`, a `|` after each step.
+async function test(name, html, run, ...steps) {
+  scrollTo(0, 0);
+  host.innerHTML = html;
+  const log = [];
+  const stop = await run(log);
+  for (const step of [null, ...steps]) {
+    if (step) { log.push('|'); await step(log); }
+    await settle();
+  }
+  if (stop) stop();
+  host.innerHTML = '';
+  lines.push(name + ': ' + log.join(' '));
+}
+const RO = (options, targets = '#t', entry) => log => {
+  const o = new ResizeObserver(entries => {
+    log.push('[' + entries.map(entry || (e => `${e.target.id} ${rect(e.contentRect)} c${size(e.contentBoxSize)} b${size(e.borderBoxSize)} d${size(e.devicePixelContentBoxSize)}`)).join('; ') + ']');
+  });
+  for (const t of host.querySelectorAll(targets)) o.observe(t, options);
+  return () => o.disconnect();
+};
+const place = e => `${e.target.id} ${e.isIntersecting ? '+' : '-'}${num(e.intersectionRatio)} t${rect(e.boundingClientRect)} i${rect(e.intersectionRect)} r${rect(e.rootBounds)}`;
+const IO = (options, targets = '#t', entry = place) => log => {
+  const o = new IntersectionObserver(entries => log.push('[' + entries.map(entry).join('; ') + ']'),
+    typeof options === 'function' ? options() : options);
+  for (const t of host.querySelectorAll(targets)) o.observe(t);
+  return () => o.disconnect();
+};
+const box = (style, inner = '', id = 't') => `<div id="${id}" style="${style}">${inner}</div>`;
+const css = (s, style) => () => { $(s).style.cssText += ';' + style; };
+
+const cases = [
+  // --- ResizeObserver: what is measured ---
+  ['ro content box', box('width:100px;height:50px;padding:3px 5px 7px 9px;border:2px solid'), RO(), css('#t', 'width:120px'), css('#t', 'padding:20px'), css('#t', 'border-width:9px')],
+  ['ro border box', box('width:100px;height:50px;padding:3px 5px 7px 9px;border:2px solid'), RO({ box: 'border-box' }), css('#t', 'padding:20px'), css('#t', 'padding:0;width:134px;height:90px')],
+  ['ro device pixel box', box('width:100.4px;height:50.6px;margin-left:.3px'), RO({ box: 'device-pixel-content-box' }), css('#t', 'width:100.45px'), css('#t', 'width:101.6px')],
+  ['ro box-sizing', box('width:100px;height:50px;padding:10px;box-sizing:border-box'), RO(), css('#t', 'padding:15px')],
+  ['ro fractions', box('width:33.33px;height:12.5px'), RO()],
+  ['ro transform', box('width:100px;height:50px;transform:scale(2)'), RO(), css('#t', 'transform:scale(3) rotate(20deg)'), css('#t', 'width:90px')],
+  ['ro empty box', box('width:0;height:0'), RO(), css('#t', 'height:5px'), css('#t', 'height:0')],
+  ['ro display none', box('display:none;width:10px;height:10px'), RO(), css('#t', 'display:block'), css('#t', 'display:none')],
+  ['ro display contents', box('display:contents', '<p>x</p>'), RO()],
+  ['ro inline', '<span id="t">text</span>', RO(), css('#t', 'padding:5px;font-size:30px'), css('#t', 'display:inline-block;width:40px;height:20px')],
+  ['ro image', '<img id="t" width="40" height="30" style="padding:4px;border:1px solid">', RO(), () => { $('#t').width = 60; }],
+  ['ro canvas', '<canvas id="t" width="40" height="30"></canvas>', RO(), () => { $('#t').width = 60; }],
+  ['ro textarea', '<textarea id="t" style="width:100px;height:40px;padding:2px;border:3px solid"></textarea>', RO(), css('#t', 'height:60px')],
+  ['ro table cell', '<table style="border-spacing:0"><tr><td id="t" style="width:50px;height:20px;padding:4px"></td><td id="u" style="padding:1px;width:20px">a</td></tr></table>', RO({}, '#t,#u')],
+  ['ro outer svg', '<svg id="t" width="60" height="40" style="padding:3px"></svg>', RO()],
+  ['ro svg shapes', '<svg width="60" height="40"><rect id="t" x="5" y="6" width="20" height="10"/><circle id="u" cx="10" cy="10" r="4" transform="scale(3)"/><g id="v"><rect width="7" height="8"/></g></svg>', RO({}, '#t,#u,#v'), () => { $('#t').setAttribute('width', 30); }],
+  ['ro vertical', box('writing-mode:vertical-rl;width:100px;height:50px;padding:1px 2px 3px 4px'), RO()],
+  ['ro scrollbars', box('width:100px;height:50px;overflow:scroll;scrollbar-width:none', '<div style="height:200px"></div>'), RO()],
+  // --- ResizeObserver: delivery ---
+  ['ro several targets', box('width:10px;height:10px', '', 'a') + box('width:20px;height:10px', '', 'b') + box('width:30px;height:10px', '', 'c'), RO({}, '#a,#b,#c', e => e.target.id), () => { $('#c').style.width = '31px'; $('#a').style.width = '11px'; }],
+  ['ro observer order', box('width:10px;height:10px'), log => {
+    const first = new ResizeObserver(() => log.push('first')), second = new ResizeObserver(() => log.push('second'));
+    second.observe($('#t')); first.observe($('#t'));
+    return () => { first.disconnect(); second.disconnect(); };
+  }, css('#t', 'width:11px')],
+  ['ro same frame', box('width:10px;height:10px'), log => new Promise(done => requestAnimationFrame(() => {
+    const o = new ResizeObserver(() => log.push('resize'));
+    o.observe($('#t'));
+    log.push('frame');
+    requestAnimationFrame(() => log.push('next frame'));
+    queueMicrotask(() => log.push('microtask'));
+    done(() => o.disconnect());
+  }))],
+  ['ro deeper in the same frame', box('width:100px;height:50px', box('width:50%;height:10px', '', 'u')), log => {
+    const o = new ResizeObserver(entries => {
+      log.push(entries.map(e => e.target.id + num(e.contentRect.width)).join('+'));
+      if (entries[0].target.id === 't') $('#u').style.height = 10 + entries[0].contentRect.width + 'px';
+    });
+    o.observe($('#u')); o.observe($('#t'));
+    return () => o.disconnect();
+  }, () => new Promise(r => requestAnimationFrame(() => { $('#t').style.width = '120px'; requestAnimationFrame(r); }))],
+  ['ro loop error', box('width:100px;height:50px'), log => {
+    let n = 0;
+    const o = new ResizeObserver(entries => { log.push(num(entries[0].contentRect.width)); if (n++ < 2) $('#t').style.width = 200 + n + 'px'; });
+    const said = e => { log.push(`error(${e.message}|${e.error}|${e.constructor.name}|${e.cancelable})`); e.preventDefault(); };
+    addEventListener('error', said);
+    o.observe($('#t'));
+    return () => { o.disconnect(); removeEventListener('error', said); };
+  }],
+  ['ro observe again', box('width:10px;height:10px;padding:1px'), log => {
+    const o = new ResizeObserver(entries => log.push(entries.length + ':' + size(entries[0].borderBoxSize)));
+    o.observe($('#t')); o.observe($('#t'));
+    log.o = o;
+    return () => o.disconnect();
+  }, log => log.o.observe($('#t')), log => log.o.observe($('#t'), { box: 'border-box' }), css('#t', 'padding:2px')],
+  ['ro unobserve', box('width:10px;height:10px'), log => {
+    const o = new ResizeObserver(() => { log.push('call'); o.unobserve($('#t')); });
+    o.observe($('#t'));
+  }, css('#t', 'width:20px')],
+  ['ro removed target', box('width:10px;height:10px'), log => {
+    const o = new ResizeObserver(entries => log.push(num(entries[0].contentRect.width)));
+    log.t = $('#t'); o.observe(log.t);
+    return () => o.disconnect();
+  }, log => log.t.remove(), log => host.append(log.t)],
+  ['ro detached target', '', log => {
+    const t = document.createElement('div'); t.style.width = '10px';
+    const o = new ResizeObserver(() => log.push('call'));
+    o.observe(t);
+    return () => o.disconnect();
+  }],
+  ['ro this and arguments', box('width:10px;height:10px'), log => new Promise(done => {
+    const o = new ResizeObserver(function (a, b) { log.push(this === o, b === o, arguments.length, Array.isArray(a)); done(() => o.disconnect()); });
+    o.observe($('#t'));
+  })],
+  ['ro errors', box(''), log => {
+    const o = new ResizeObserver(() => {});
+    log.push(failed(() => new ResizeObserver()), failed(() => new ResizeObserver(1)), failed(() => o.observe()), failed(() => o.observe(document)),
+      failed(() => o.observe($('#t'), { box: 'margin-box' })), failed(() => ResizeObserver(() => {})), failed(() => new ResizeObserverEntry()));
+  }],
+  ['ro with a replaced getComputedStyle', box('width:10px;height:10px;padding:3px'), log => {
+    const real = getComputedStyle, rects = Element.prototype.getBoundingClientRect;
+    window.getComputedStyle = () => { log.push('called'); return real(document.body); };
+    Element.prototype.getBoundingClientRect = function () { log.push('rect'); return rects.call(this); };
+    const stop = RO()(log), stop2 = IO()(log);
+    return () => { stop(); stop2(); window.getComputedStyle = real; Element.prototype.getBoundingClientRect = rects; };
+  }],
+  // --- IntersectionObserver: geometry ---
+  ['io in view', box('width:100px;height:50px'), IO()],
+  ['io out of view', box('position:absolute;top:900px;width:100px;height:50px'), IO(), () => scrollTo(0, 400), () => scrollTo(0, 0)],
+  ['io thresholds', box('height:600px') + box('width:100px;height:100px', '', 'u') + box('height:2000px', '', 'v'), IO({ threshold: [0, .25, .5, 1] }, '#u'), () => scrollTo(0, 10), () => scrollTo(0, 25), () => scrollTo(0, 40), () => scrollTo(0, 100), () => scrollTo(0, 650), () => scrollTo(0, 701)],
+  ['io one threshold', box('height:570px') + box('width:100px;height:100px', '', 'u') + box('height:2000px', '', 'v'), IO({ threshold: .5 }, '#u'), () => scrollTo(0, 19), () => scrollTo(0, 20)],
+  ['io touching edge', box('position:absolute;top:600px;width:100px;height:50px') + box('position:absolute;top:600.5px;width:10px;height:5px', '', 'u') + box('height:3000px', '', 'v'), IO({}, '#t,#u'), () => scrollTo(0, 1)],
+  ['io empty target', box('width:0;height:0') + box('width:50px;height:0', '', 'u') + box('position:absolute;top:1000px;width:50px;height:0', '', 'v'), IO({ threshold: [0, .5] }, '#t,#u,#v')],
+  ['io root margin', box('position:absolute;top:700px;width:100px;height:50px'), IO({ rootMargin: '200px 10px 20% -5px' }), css('#t', 'top:730px')],
+  ['io negative root margin', box('position:absolute;top:0;width:100px;height:50px'), IO({ rootMargin: '-60px 0px' }), css('#t', 'top:20px')],
+  ['io root element', box('width:200px;height:100px;overflow:auto;padding:5px;border:3px solid;scrollbar-width:none', box('height:150px', '', 'u') + box('width:50px;height:20px') + box('height:300px', '', 'v')), IO(() => ({ root: $('#t'), rootMargin: '10px' }), '#t #t'), () => { $('#t').scrollTop = 40; }, () => { $('#t').scrollTop = 45; }],
+  ['io root without overflow', box('display:flow-root;width:200px;height:100px;padding:5px;border:3px solid', box('margin-top:90px;width:50px;height:30px', '', 'u')), IO(() => ({ root: $('#t') }), '#u')],
+  ['io root is no ancestor', box('width:200px;height:100px') + box('width:50px;height:20px', '', 'u'), IO(() => ({ root: $('#t') }), '#u')],
+  ['io root is the target', box('width:200px;height:100px'), IO(() => ({ root: $('#t') }))],
+  ['io absolute target leaves the root', box('width:200px;height:100px;overflow:hidden', box('position:absolute;top:10px;width:50px;height:20px', '', 'u')), IO(() => ({ root: $('#t') }), '#u')],
+  ['io root document', box('position:absolute;top:610px;width:100px;height:50px'), IO({ root: document, rootMargin: '20px' }), css('#t', 'top:0')],
+  ['io clipped by a scroller', box('width:200px;height:100px;overflow:hidden', box('height:90px', '', 'v') + box('width:50px;height:20px', '', 'u') + box('height:90px', '', 'w')), IO({ threshold: [0, .5, 1] }, '#u'), () => { $('#t').scrollTop = 30; }, () => { $('#t').scrollTop = 120; }],
+  ['io root margin does not grow a scroller', box('width:200px;height:100px;overflow:auto;scrollbar-width:none', box('height:150px', '', 'v') + box('width:50px;height:20px', '', 'u')), IO({ rootMargin: '500px' }, '#u')],
+  ['io scroll margin', box('width:200px;height:100px;overflow:auto;scrollbar-width:none', box('height:150px', '', 'v') + box('width:50px;height:20px', '', 'u')), IO({ scrollMargin: '60px' }, '#u')],
+  ['io overflow clip', box('display:flow-root;width:200px;height:100px;overflow:clip', box('margin-top:90px;width:50px;height:20px', '', 'u')), IO({}, '#u'), css('#t', 'overflow:visible')],
+  ['io overflow clip in one axis', box('display:flow-root;width:200px;height:100px;overflow-x:clip', box('margin:90px 0 0 190px;width:50px;height:20px', '', 'u')), IO({}, '#u')],
+  ['io clip margin', box('display:flow-root;width:200px;height:100px;overflow:clip;overflow-clip-margin:4px', box('margin-top:95px;width:50px;height:20px', '', 'u')), IO({}, '#u')],
+  ['io border and padding clip', box('width:200px;height:100px;overflow:hidden;padding:10px;border:7px solid', box('margin-top:100px;width:50px;height:40px', '', 'u')), IO({}, '#u')],
+  ['io paint containment', box('display:flow-root;width:200px;height:100px;contain:paint', box('margin-top:90px;width:50px;height:20px', '', 'u')), IO({}, '#u')],
+  ['io absolute target leaves a scroller', box('width:200px;height:20px;overflow:hidden', box('position:absolute;top:100px;width:50px;height:20px', '', 'u')), IO({}, '#u'), css('#t', 'position:relative')],
+  ['io sticky', box('height:200px') + box('position:sticky;top:0;width:50px;height:20px', '', 'u') + box('height:2000px', '', 'v'), IO({ rootMargin: '-100px 0px 0px 0px' }, '#u'), () => scrollTo(0, 150), () => scrollTo(0, 1000)],
+  ['io nested scrollers', box('width:100px;height:100px;overflow:hidden', box('width:80px;height:300px;overflow:hidden;margin:20px', box('width:200px;height:500px', '', 'w'), 'v')), IO({}, '#w'), () => { $('#t').scrollTop = 100; }, () => { $('#v').scrollTop = 150; }],
+  ['io clip-path around', box('width:200px;height:100px;clip-path:inset(10px 20px 30px 40px)', box('width:200px;height:100px', '', 'u')), IO({ threshold: [0, .5, 1] }, '#u'), css('#t', 'clip-path:none')],
+  ['io clip-path of its own', box('width:200px;height:100px;clip-path:inset(10px 20px 30px 40px)'), IO()],
+  ['io clip rect', box('position:absolute;width:200px;height:100px;clip:rect(10px 100px 50px 20px)', box('width:200px;height:100px', '', 'u')), IO({}, '#u')],
+  ['io transform', box('width:100px;height:50px;transform:translate(30px,40px) scale(2)'), IO(), css('#t', 'transform:translateX(900px)'), css('#t', 'transform:none')],
+  ['io transformed scroller', box('width:100px;height:100px;overflow:hidden;transform-origin:0 0;transform:scale(2)', box('margin-top:80px;width:50px;height:40px', '', 'u')), IO({}, '#u')],
+  ['io rotated', box('margin:100px;width:100px;height:50px;transform:rotate(90deg)'), IO()],
+  ['io fixed in a scroller', box('width:100px;height:20px;overflow:hidden', box('position:fixed;top:300px;left:300px;width:50px;height:20px', '', 'u')), IO({}, '#u')],
+  ['io display none', box('display:none;width:10px;height:10px'), IO(), css('#t', 'display:block'), css('#t', 'display:none')],
+  ['io display contents', box('display:contents', 'text'), IO()],
+  ['io invisible kinds', box('visibility:hidden;width:10px;height:10px') + box('opacity:0;width:10px;height:10px', '', 'u'), IO({}, '#t,#u')],
+  ['io inline', '<div style="width:60px"><span id="t">words on several lines</span></div>', IO({}, '#t', e => `${e.isIntersecting} ${num(e.intersectionRatio)} ${e.boundingClientRect.height}`)],
+  ['io svg shape', '<svg width="60" height="40" style="display:block"><rect id="t" x="50" y="6" width="20" height="10"/></svg>', IO()],
+  ['io detached and removed', box('width:10px;height:10px'), IO(), () => { $('#t').remove(); }],
+  ['io detached target', '', log => {
+    const t = document.createElement('div'), o = new IntersectionObserver(e => log.push(e.map(place)));
+    t.id = 't'; o.observe(t);
+    return () => o.disconnect();
+  }],
+  // --- IntersectionObserver: delivery and interface ---
+  ['io order of entries', box('width:10px;height:10px', '', 'a') + box('width:10px;height:10px', '', 'b') + box('width:10px;height:10px', '', 'c'), log => {
+    const others = [];
+    const id = e => e.map(x => x.target.id + (x.isIntersecting ? '+' : '-')).join('');
+    // (Chromium's order of the observers changes from run to run.)
+    const o = new IntersectionObserver(e => log.push(id(e))), p = new IntersectionObserver(e => others.push(id(e)));
+    p.observe($('#c')); o.observe($('#b')); o.observe($('#a')); p.observe($('#a')); o.observe($('#c')); o.observe($('#b'));
+    return () => { o.disconnect(); p.disconnect(); log.push('/', ...others); };
+  }, () => { for (const s of ['#c', '#a']) $(s).style.display = 'none'; }],
+  ['io scroll, then see', box('position:absolute;top:900px;width:10px;height:10px'), IO({}, '#t', e => String(e.isIntersecting)), async log => { scrollTo(0, 500); await frame(); log.push('after a frame'); }],
+  ['io moment of delivery', box('width:10px;height:10px'), log => new Promise(done => requestAnimationFrame(() => {
+    const o = new IntersectionObserver(() => log.push('seen')), r = new ResizeObserver(() => log.push('resized'));
+    o.observe($('#t')); r.observe($('#t'));
+    log.push('frame');
+    requestAnimationFrame(() => log.push('next frame'));
+    done(() => { o.disconnect(); r.disconnect(); });
+  }))],
+  ['io time', box('width:10px;height:10px'), log => new Promise(done => requestAnimationFrame(at => {
+    const asked = performance.now();
+    const o = new IntersectionObserver(e => log.push(e[0].time >= at, e[0].time <= performance.now(), e[0].time - asked < 200));
+    o.observe($('#t'));
+    done(() => o.disconnect());
+  }))],
+  ['io take records', box('width:10px;height:10px'), async log => {
+    const o = new IntersectionObserver(() => log.push('called'));
+    o.observe($('#t'));
+    log.push(o.takeRecords().length);
+    const r = new ResizeObserver(() => queueMicrotask(() => log.push('micro', o.takeRecords().length)));
+    r.observe($('#t'));
+    return () => { o.disconnect(); r.disconnect(); };
+  }],
+  ['io observe again', box('width:10px;height:10px'), log => {
+    log.o = new IntersectionObserver(e => log.push(e.length));
+    log.o.observe($('#t')); log.o.observe($('#t'));
+    return () => log.o.disconnect();
+  }, log => log.o.observe($('#t')), log => { log.o.unobserve($('#t')); log.o.observe($('#t')); }, log => { log.o.disconnect(); log.o.observe($('#t')); }],
+  ['io attributes', box(''), log => {
+    const of = o => { const i = new IntersectionObserver(() => {}, o); return [i.root && i.root.nodeName, i.rootMargin, i.scrollMargin, i.thresholds.join('/'), i.trackVisibility, i.delay].join(','); };
+    log.push(of(), of({ root: host, rootMargin: '1px 2% 3px', threshold: [.5, 0, 1] }), of({ root: document, scrollMargin: '5px 10%', threshold: .25 }), of({ trackVisibility: true, delay: 150 }), of({ threshold: [] }), of({ delay: 50 }), of({ root: null, rootMargin: '' }));
+  }],
+  ['io errors', box(''), log => {
+    const make = o => failed(() => new IntersectionObserver(() => {}, o));
+    log.push(failed(() => new IntersectionObserver()), failed(() => new IntersectionObserver({})), make({ threshold: 2 }), make({ threshold: 'x' }), make({ rootMargin: '1em' }), make({ rootMargin: '1' }), make({ rootMargin: '1px 2px 3px 4px 5px' }),
+      make({ scrollMargin: '1vh' }), make({ trackVisibility: true }), make({ trackVisibility: true, delay: 99 }), make({ root: 1 }), make({ rootMargin: '+1.5px -.5%' }),
+      failed(() => new IntersectionObserver(() => {}).observe()), failed(() => new IntersectionObserver(() => {}).observe(document)));
+  }],
+  ['io visibility', box('width:100px;height:50px') + box('width:100px;height:50px;opacity:.5', '', 'u') + box('width:100px;height:50px', '', 'v') + box('position:absolute;left:50px;top:120px;width:100px;height:10px;background:red', '', 'w') + box('width:100px;height:50px;transform:rotate(3deg)', '', 'x') + box('margin-top:20px;width:100px;height:50px;transform:translateX(5px)', '', 'y') + box('width:100px;height:50px;transform:scale(.5)', '', 's') + box('width:100px;height:50px;transform:scale(1.2,1)', '', 'q') + box('width:100px;height:50px;filter:blur(1px)', '', 'z'),
+    IO({ trackVisibility: true, delay: 100 }, '#t,#u,#v,#x,#y,#z,#s,#q', e => `${e.target.id} ${e.isIntersecting} ${e.isVisible}`), async () => { $('#w').remove(); await new Promise(r => setTimeout(r, 250)); }],
+  ['io untracked visibility', box('width:100px;height:50px'), IO({}, '#t', e => String(e.isVisible))],
+  // --- in frames ---
+  ...[['same origin', '', ''], ['cross origin', 'sandbox="allow-scripts"', '']].flatMap(([kind, sandbox]) => [
+    ['io implicit root in a frame of the ' + kind, '', log => inFrame(log, sandbox, 'top:500px;left:20px;width:300px;height:200px;border:0', '{}'), () => { $('iframe').style.top = '590px'; }, () => { $('iframe').style.top = '700px'; }],
+    ['io root margin in a frame of the ' + kind, '', log => inFrame(log, sandbox, 'top:620px;left:20px;width:300px;height:200px;border:0', '{ rootMargin: "100px" }')],
+    ['io document root in a frame of the ' + kind, '', log => inFrame(log, sandbox, 'top:500px;left:20px;width:300px;height:200px;border:0', '{ root: document }')],
+    ['io scaled frame of the ' + kind, '', log => inFrame(log, sandbox, 'top:500px;left:20px;width:300px;height:200px;border:0;transform:scale(2);transform-origin:0 0', '{}')],
+    ['io clipped frame of the ' + kind, '<div id="clip" style="position:absolute;top:50px;left:10px;width:80px;height:60px;overflow:hidden"></div>', log => inFrame(log, sandbox, 'top:20px;left:0;width:300px;height:200px;border:0', '{}', '#clip')],
+  ]),
+];
+function inFrame(log, sandbox, style, options, into) {
+  const page = `<body style="margin:0;height:1000px"><div id="t" style="width:100px;height:150px"></div><script>
+    const num = ${num}; const rect = ${rect};
+    new IntersectionObserver(e => parent.postMessage(e.map(${place}).join('; '), '*'), ${options}).observe(document.getElementById('t'));
+  <\/script>`;
+  // (The first of another process may come before it knows its place.)
+  const said = e => { if (/^\[/.test(log[log.length - 1])) log.pop(); log.push('[' + e.data + ']'); };
+  addEventListener('message', said);
+  (into ? $(into) : host).insertAdjacentHTML('beforeend', `<iframe ${sandbox} style="position:absolute;${style}"></iframe>`);
+  $('iframe').srcdoc = page;
+  return new Promise(r => { $('iframe').onload = async () => { await settle(); await new Promise(r => setTimeout(r, 150)); r(() => removeEventListener('message', said)); }; });
+}
+(async () => {
+  const only = new URLSearchParams(location.search).get('only');
+  // (Room to scroll.)
+  document.body.style.height = '3000px';
+  for (const c of cases) if (!only || c[0].includes(only)) await test(...c);
+  document.title = 'done ' + lines.length;
+})();
+</script>

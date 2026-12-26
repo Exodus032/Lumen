@@ -5,7 +5,7 @@
 //! - Loops whose canvases are all out of view (or in a hidden tab) get one
 //!   frame per second.
 //! - Loops with expensive frames get about half a core while the user does
-//!   nothing.
+//!   nothing, and a quarter once that has been so for a while.
 //!
 //! Everything else runs at full speed. Callbacks that draw no WebGL are
 //! never held back, and the time callbacks see is the real one.
@@ -22,6 +22,8 @@ use super::tabs::Tab;
 const CHEAP: Duration = Duration::from_millis(8);
 /// The user counts as interacting for this long after an input event.
 const ACTIVE: Duration = Duration::from_secs(2);
+/// Without input for this long, nobody seems to be looking closely.
+const AWAY: Duration = Duration::from_secs(30);
 /// Time between frames nobody sees, and the longest pause after any frame.
 const SLOW: Duration = Duration::from_secs(1);
 
@@ -92,6 +94,11 @@ impl Watch {
 }
 
 impl Facts {
+    /// Somebody is at it, or takes the pictures.
+    fn active(&self, now: Instant) -> bool {
+        !self.held.is_empty() || self.input.is_some_and(|t| now < t + ACTIVE)
+    }
+
     fn wake(&mut self) {
         for notify in self.asleep.drain(..) {
             notify();
@@ -105,6 +112,8 @@ impl Facts {
 pub(crate) struct Loops {
     /// Known once the realm has a context.
     tab: Option<Arc<Tab>>,
+    /// Since when.
+    joined: Option<Instant>,
     /// Makes what wakes the realm from another thread.
     notice: Option<Box<dyn Fn() -> Notify>>,
     /// [`Facts::asleep`] has the realm's notice.
@@ -124,8 +133,8 @@ struct Frame {
     start: Instant,
     /// Processor time its rendering took.
     cost: Duration,
-    /// When it has paid for that.
-    paid: Instant,
+    /// What the loop's frames cost, at least.
+    usual: Duration,
     /// Surfaces it drew to (0: the canvas is no element's).
     surfaces: Vec<u32>,
 }
@@ -135,15 +144,21 @@ pub(crate) type Pace = Rc<RefCell<Loops>>;
 impl Loops {
     pub fn join(&mut self, tab: &Arc<Tab>, notice: Box<dyn Fn() -> Notify>) {
         self.tab = Some(tab.clone());
+        self.joined.get_or_insert_with(Instant::now);
         self.notice = Some(notice);
     }
 
     /// An animation frame callback runs.
     pub fn start(&mut self, now: Instant) {
+        super::raster::draw_alone(
+            self.tab
+                .as_ref()
+                .is_some_and(|t| !t.watch.facts().active(now)),
+        );
         self.now = Some(Frame {
             start: now,
             cost: Duration::ZERO,
-            paid: now,
+            usual: Duration::ZERO,
             surfaces: Vec::new(),
         });
     }
@@ -172,15 +187,23 @@ impl Loops {
     /// The callback of loop `id` (0: of none yet) is done. Returns the loop
     /// that what it asked for belongs to, 0 when it drew nothing.
     pub fn finish(&mut self, id: u32) -> u32 {
+        super::raster::draw_alone(false);
         let before = self.last.remove(&id);
-        let Some(mut frame) = self.now.take().filter(|f| !f.surfaces.is_empty()) else {
+        let Some(mut frame) = self.now.take() else {
             return 0;
         };
-        // One expensive frame (compiling, uploading) says nothing yet.
-        let usual = before.map_or(Duration::ZERO, |b| b.cost).min(frame.cost);
-        if usual > CHEAP {
-            frame.paid = frame.start + (usual * 2).min(SLOW);
+        if frame.surfaces.is_empty() {
+            // (Many draw every other time only.)
+            return match before.filter(|b| frame.start < b.start + SLOW) {
+                Some(before) => {
+                    self.last.insert(id, before);
+                    id
+                }
+                None => 0,
+            };
         }
+        // One expensive frame (compiling, uploading) says nothing yet.
+        frame.usual = before.map_or(Duration::ZERO, |b| b.cost).min(frame.cost);
         let id = if id == 0 {
             self.next = self.next.wrapping_add(1).max(1);
             self.next
@@ -201,7 +224,8 @@ impl Loops {
     pub fn due(&mut self, id: Option<u32>, now: Instant) -> Option<Instant> {
         let mut facts = self.tab.as_ref()?.watch.facts();
         let held = !facts.held.is_empty();
-        let active = held || facts.input.is_some_and(|t| now < t + ACTIVE);
+        let active = facts.active(now);
+        let away = facts.input.max(self.joined).is_some_and(|t| now > t + AWAY);
         let seen = |surface: &u32| {
             held || facts.views.get(surface) != Some(&false)
                 || self.read.get(surface).is_some_and(|t| now < *t + SLOW)
@@ -211,8 +235,12 @@ impl Loops {
                 frame.start + SLOW
             } else if active {
                 frame.start
+            } else if away {
+                frame.start + (frame.usual * 4).min(SLOW)
+            } else if frame.usual > CHEAP {
+                frame.start + (frame.usual * 2).min(SLOW)
             } else {
-                frame.paid
+                frame.start
             }
         };
         let due = match id {
@@ -315,10 +343,36 @@ mod tests {
         assert_eq!(t.rate(1, 100 * MS), 5);
         // However expensive, some frames come.
         assert_eq!(t.rate(1, 3 * SLOW), 1);
+        // Later they get less of it, until somebody comes back.
+        t.now += AWAY;
+        assert_eq!(t.rate(1, 4 * MS), 63);
+        assert_eq!(t.rate(1, 8 * MS), 31);
+        assert_eq!(t.rate(1, 30 * MS), 8);
+        t.tab.watch.input(t.now);
+        t.now += ACTIVE;
+        assert_eq!(t.rate(1, 30 * MS), 16);
         // One expensive frame does not hold the next one back.
         let id = t.frame(0, 1, 5 * MS);
         t.frame(id, 1, 900 * MS);
         assert!(!t.waits(id));
+    }
+
+    #[test]
+    fn frames_that_draw_nothing_keep_the_loop() {
+        let mut t = Test::new();
+        let id = t.running(1, 100 * MS);
+        let idle = |t: &mut Test| {
+            t.loops.start(t.now);
+            t.loops.finish(id)
+        };
+        assert_eq!(idle(&mut t), id);
+        assert!(t.waits(id), "still pays for the one before");
+        t.now += 200 * MS;
+        assert!(!t.waits(id));
+        assert_eq!(idle(&mut t), id);
+        assert!(!t.waits(id));
+        t.now += SLOW;
+        assert_eq!(idle(&mut t), 0, "no longer one that draws");
     }
 
     #[test]
@@ -397,6 +451,7 @@ mod tests {
         t.loops.start(t.now);
         assert_eq!(t.loops.finish(0), 0);
         let id = t.running(1, 100 * MS);
+        t.now += SLOW;
         t.loops.start(t.now);
         assert_eq!(t.loops.finish(id), 0, "it stopped drawing");
         assert_eq!(t.loops.due(None, t.now), None);

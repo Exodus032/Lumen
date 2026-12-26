@@ -40,7 +40,8 @@ class Module {
 // (The policies answer before the promise's job runs.)
 const later = (member, then) => {
   try { permit(member); } catch (e) { return Promise.reject(e); }
-  return Promise.resolve().then(then);
+  // (At once: the bytes count as they are now.)
+  return new Promise(done => done(then()));
 };
 const compiled = bytes => {
   const m = Object.create(Module.prototype);
@@ -59,6 +60,7 @@ const compiling = bytes => {
     const poll = () => {
       try {
         const id = W.compilePoll(job);
+        // (Nothing yet is `undefined` here.)
         if (id == null) return void setTimeout(poll, 5);
         const m = Object.create(Module.prototype);
         m.__id = id;
