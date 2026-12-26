@@ -167,6 +167,11 @@ impl Shared {
         self.len() == 0
     }
 
+    /// Copy the pixels from the `at`th on. (As [`Shared::append_to`].)
+    pub fn copy_pixels(&self, at: usize, out: &mut [u32]) {
+        self.0.copy_pixels(at, out);
+    }
+
     /// Append the bytes `part` to `out`. Whoever writes them may do so at any
     /// time: they are copied once, and only the copy is looked at.
     pub fn append_to(&self, part: std::ops::Range<usize>, out: &mut Vec<u8>) {
@@ -185,6 +190,10 @@ impl Given {
 
     pub fn bytes_mut(&mut self) -> &mut [u8] {
         self.0.bytes_mut()
+    }
+
+    pub fn pixels_mut(&mut self) -> &mut [u32] {
+        self.0.pixels_mut()
     }
 }
 

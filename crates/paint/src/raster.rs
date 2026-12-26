@@ -5249,6 +5249,7 @@ mod tests {
         scale: f32,
     ) -> Vec<u32> {
         let list = DisplayList {
+            remote: None,
             items,
             size: lumen_common::geom::Size::new(w as f32, h as f32),
             background: Color::WHITE,

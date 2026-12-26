@@ -116,6 +116,23 @@ impl Section {
         unsafe { std::slice::from_raw_parts_mut(self.view, self.len) }
     }
 
+    /// As [`Section::bytes_mut`], as pixels.
+    pub fn pixels_mut(&mut self) -> &mut [u32] {
+        // SAFETY: as there; a view begins at a multiple of 64 KiB, and every
+        // bit pattern is a number.
+        unsafe { std::slice::from_raw_parts_mut(self.view.cast(), self.len / 4) }
+    }
+
+    /// Copy the pixels from `at` on to `out`.
+    pub fn copy_pixels(&self, at: usize, out: &mut [u32]) {
+        assert!(at <= self.len / 4 && out.len() <= self.len / 4 - at);
+        // SAFETY: as in `append_to`.
+        unsafe {
+            let from = self.view.cast::<u32>().add(at);
+            std::ptr::copy_nonoverlapping(from, out.as_mut_ptr(), out.len());
+        }
+    }
+
     /// Append the bytes of `part` to `out`.
     pub fn append_to(&self, part: Range<usize>, out: &mut Vec<u8>) {
         assert!(part.start <= part.end && part.end <= self.len);

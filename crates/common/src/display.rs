@@ -447,6 +447,8 @@ pub struct DisplayList {
     pub items: Vec<DisplayItem>,
     /// Extent of the content (document size for pages).
     pub size: Size,
+    /// The page is painted by another process: `items` is empty.
+    pub remote: Option<RemotePageRef>,
     /// Canvas background (propagated from root/body per CSS); fills the
     /// whole target before items are drawn.
     pub background: Color,
@@ -457,12 +459,70 @@ impl DisplayList {
         DisplayList {
             items: Vec::new(),
             size,
+            remote: None,
             background,
         }
     }
 
     pub fn push(&mut self, item: DisplayItem) {
         self.items.push(item);
+    }
+}
+
+/// What differs between two display lists of a page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ListDamage {
+    /// Pixel-identical.
+    None,
+    /// Only pixels inside this document rect may differ (scrolled content).
+    Rect(Rect),
+    /// Only pixels inside this **viewport** rect may differ (fixed content;
+    /// the scroll offset does not move it).
+    Fixed(Rect),
+    /// Unknown: redraw everything.
+    All,
+}
+
+/// A page that lives and is painted in another process.
+pub trait RemotePage: Send + Sync {
+    /// Which page this is: two lists of one page differ only by what
+    /// [`RemotePage::damage_since`] says.
+    fn page(&self) -> u64;
+
+    /// Counts the changes of what the page looks like.
+    fn serial(&self) -> u64;
+
+    /// What has changed since it was at `serial`.
+    fn damage_since(&self, serial: u64) -> ListDamage;
+
+    /// Nothing is on it: no text, no picture, no control.
+    fn is_empty(&self) -> bool;
+
+    /// As [`Rasterizer::rasterize`]. What the other process does not paint in
+    /// time stays as it is in `target`.
+    fn paint(&self, target: &mut FrameBufferMut<'_>, params: &RasterParams);
+}
+
+#[derive(Clone)]
+pub struct RemotePageRef(pub Arc<dyn RemotePage>);
+
+impl std::ops::Deref for RemotePageRef {
+    type Target = dyn RemotePage;
+
+    fn deref(&self) -> &Self::Target {
+        &*self.0
+    }
+}
+
+impl std::fmt::Debug for RemotePageRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RemotePage({}, {})", self.page(), self.serial())
+    }
+}
+
+impl PartialEq for RemotePageRef {
+    fn eq(&self, other: &RemotePageRef) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 

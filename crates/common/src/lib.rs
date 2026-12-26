@@ -96,6 +96,7 @@ pub mod script;
 pub mod security;
 pub mod sha2;
 pub mod shape;
+pub mod shown;
 pub mod site;
 pub mod spelling;
 pub mod stored;

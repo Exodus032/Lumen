@@ -150,6 +150,9 @@ impl Rasterizer for Painter {
         target: &mut FrameBufferMut<'_>,
         params: &RasterParams,
     ) {
+        if let Some(page) = &list.remote {
+            return page.paint(target, params);
+        }
         let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
         raster::rasterize(&mut scratch, list, text, target, params);
     }
