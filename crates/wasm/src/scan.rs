@@ -176,6 +176,9 @@ pub struct Scan {
     pub segments: Vec<Segment>,
     /// Exception handling as before 2024.
     pub legacy: bool,
+    /// Its types are functions that name no other type: one that is not used
+    /// can be any other.
+    pub plain: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -260,6 +263,14 @@ impl From<BinaryReaderError> for Invalid {
     }
 }
 
+/// Whether `ty` refers to a type of the module.
+pub fn names_type(ty: ValType) -> bool {
+    match ty {
+        ValType::Ref(r) => r.type_index().is_some(),
+        _ => false,
+    }
+}
+
 type Todo<'a> = (FuncToValidate<ValidatorResources>, FunctionBody<'a>);
 
 impl Scan {
@@ -286,6 +297,7 @@ impl Scan {
             customs: Vec::new(),
             segments: Vec::new(),
             legacy: false,
+            plain: true,
         };
         let mut validator = Validator::new_with_features(features());
         let mut todo: Vec<Todo<'_>> = Vec::new();
@@ -298,6 +310,12 @@ impl Scan {
             }
             s.take(payload)?;
         }
+        s.plain &= s.types.iter().all(Option::is_some)
+            && !s.globals.iter().any(|g| names_type(g.content_type))
+            && !s
+                .tables
+                .iter()
+                .any(|t| names_type(ValType::Ref(t.element_type)));
         s.taken.sort_unstable();
         s.taken.dedup();
         s.slots.retain(|slot| slot.function >= s.imported_functions);
@@ -333,9 +351,14 @@ impl Scan {
             Payload::TypeSection(r) => {
                 self.sections.types = r.range();
                 for group in r {
-                    for ty in group?.into_types() {
+                    let group = group?;
+                    self.plain &= !group.is_explicit_rec_group();
+                    for ty in group.into_types() {
+                        self.plain &= ty.is_final && ty.supertype_idx.is_none();
                         self.types.push(match ty.composite_type.inner {
                             CompositeInnerType::Func(f) => {
+                                let types = f.params().iter().chain(f.results());
+                                self.plain &= !types.copied().any(names_type);
                                 Some((f.params().into(), f.results().into()))
                             }
                             _ => None,

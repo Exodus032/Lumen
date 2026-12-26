@@ -1,41 +1,94 @@
 //! The one engine of the process, the threads that compile, and the clock
 //! that lets running code be asked to stop.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use rayon::ThreadPool;
-use wasmtime::{Collector, Config, Engine};
+use wasmtime::{Collector, Config, Engine, OptLevel, RegallocAlgorithm};
 
 /// How often running code is looked after.
 const TICK: Duration = Duration::from_millis(50);
 
-/// Stack a chain of calls may take. (The threads that run pages have more,
-/// see lumen-page.)
-pub const MAX_STACK: usize = 1 << 20;
+/// Stack a chain of calls may take. Functions compiled in haste keep all
+/// their values there: 1 MiB, as in Chromium, was not enough to start a game.
+/// (The threads that run script have more than this and QuickJS's own limit.)
+pub const MAX_STACK: usize = 8 << 20;
 
 pub fn engine() -> &'static Engine {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
+    ENGINE.get_or_init(|| Engine::new(&config()).expect("options this build has"))
+}
+
+/// Compiles in a third of the time code that takes up to twice as long. What
+/// it makes runs in [`engine`].
+pub(crate) fn hasty() -> &'static Engine {
+    static ENGINE: OnceLock<Engine> = OnceLock::new();
     ENGINE.get_or_init(|| {
-        let mut c = Config::new();
-        c.epoch_interruption(true);
-        c.max_wasm_stack(MAX_STACK);
-        c.collector(Collector::Copying);
-        c.wasm_backtrace_max_frames(std::num::NonZeroUsize::new(20));
-        // What Chromium ships and the engine leaves off.
-        c.wasm_function_references(true);
-        c.wasm_gc(true);
-        c.wasm_exceptions(true);
-        c.wasm_memory64(true);
-        c.wasm_threads(true);
-        c.shared_memory(true);
+        let mut c = config();
+        c.cranelift_opt_level(OptLevel::None);
+        c.cranelift_regalloc_algorithm(RegallocAlgorithm::SinglePass);
         Engine::new(&c).expect("options this build has")
     })
 }
 
+fn config() -> Config {
+    let mut c = Config::new();
+    c.epoch_interruption(true);
+    c.max_wasm_stack(MAX_STACK);
+    // (There are none of those, but one may not be larger than the other.)
+    c.async_stack_size(2 * MAX_STACK);
+    c.collector(Collector::Copying);
+    c.wasm_backtrace_max_frames(std::num::NonZeroUsize::new(20));
+    // What Chromium ships and the engine leaves off.
+    c.wasm_function_references(true);
+    c.wasm_gc(true);
+    c.wasm_exceptions(true);
+    c.wasm_memory64(true);
+    c.wasm_threads(true);
+    c.shared_memory(true);
+    c
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Run `work` after what was asked for before, on a thread that ends when
+/// there is no more.
+pub(crate) fn later(work: impl FnOnce() + Send + 'static) {
+    type Work = Box<dyn FnOnce() + Send>;
+    /// The work, while there is a thread for it.
+    static QUEUE: Mutex<Option<VecDeque<Work>>> = Mutex::new(None);
+    let mut queue = lock(&QUEUE);
+    if let Some(queue) = &mut *queue {
+        queue.push_back(Box::new(work));
+        return;
+    }
+    let thread = std::thread::Builder::new()
+        .name("lumen-wasm-better".to_owned())
+        .stack_size(4 << 20);
+    let started = thread.spawn(|| {
+        loop {
+            let next = {
+                let mut queue = lock(&QUEUE);
+                let next = queue.as_mut().and_then(VecDeque::pop_front);
+                if next.is_none() {
+                    *queue = None;
+                }
+                next
+            };
+            match next {
+                Some(work) => work(),
+                None => return,
+            }
+        }
+    });
+    if started.is_ok() {
+        *queue = Some(VecDeque::from([Box::new(work) as Work]));
+    }
 }
 
 /// Run `work`, which may spread over several threads. They end soon after

@@ -59,7 +59,7 @@ static WORKER_PRELUDE_MIN: LazyLock<String> = LazyLock::new(|| minify(WORKER_PRE
 /// A worker runs its own QuickJS context; like tab threads (`TAB_STACK_SIZE`),
 /// reserve enough native stack for [`ScriptLimits::max_stack`] plus Rust
 /// frames (Windows reserves, it does not commit).
-pub(crate) const WORKER_STACK_SIZE: usize = 16 * 1024 * 1024;
+pub(crate) const WORKER_STACK_SIZE: usize = 32 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Page side: Worker objects owned by one document's context.

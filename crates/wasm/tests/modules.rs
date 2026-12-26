@@ -9,7 +9,7 @@ use lumen_wasm::wasmtime::{
     Error, Extern, Func, MemoryTypeBuilder, Ref, SharedMemory, Store, Trap, UpdateDeadline, Val,
     WasmBacktrace,
 };
-use lumen_wasm::{Compiled, Embedder, Instance, engine};
+use lumen_wasm::{Compiled, Embedder, Instance, Running, engine, improvements};
 
 #[derive(Default)]
 struct Script {
@@ -235,6 +235,61 @@ fn functions_have_one_identity() {
     assert!(seen(&mut store));
     call(&mut store, &instance, "f", &[]).expect("a call");
     assert!(seen(&mut store) && !store.data().doors.is_empty());
+}
+
+/// Code that runs for long gets a better version while it does; what script
+/// or a table holds stays the same function.
+#[test]
+fn hot_parts_are_replaced_while_they_run() {
+    let wat = r#"(module (table (export "t") 1 funcref) (elem (i32.const 0) $step)
+        (global $n (mut i32) (i32.const 0)) (type $s (func (param i32) (result i32)))
+        (func $step (export "step") (type $s) (local $i i32)
+          (loop $l (global.set $n (i32.add (global.get $n) (i32.const 1)))
+            (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 1000))))
+          (i32.add (local.get 0) (i32.const 1)))
+        (func (export "run") (param $to i32) (result i32 i32) (local $i i32)
+          (loop $l (local.set $i (call_indirect (type $s) (call $step (local.get $i)) (i32.const 0)))
+            (br_if $l (i32.lt_u (local.get $i) (local.get $to))))
+          (local.get $i) (global.get $n)))"#;
+    let module = module(wat, true);
+    let mut store = store(false);
+    let instance = module.instantiate(&mut store, &[]).expect("an instance");
+    let (watched, seen) = (instance.clone(), improvements());
+    let applied = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&applied);
+    store.epoch_deadline_callback(move |mut cx| {
+        let frames = WasmBacktrace::force_capture(&cx);
+        watched.compiled().found(&frames.frames()[0]);
+        if improvements() > seen {
+            cx.set_epoch_deadline(1 << 40);
+            watched.improve(&mut cx)?;
+            done.store(true, Ordering::Relaxed);
+        }
+        Ok(UpdateDeadline::Continue(1))
+    });
+    let mut rounds = 0;
+    while !applied.load(Ordering::Relaxed) {
+        let _running = Running::new();
+        let out = call(&mut store, &instance, "run", &[Val::I32(200_000)]).expect("a result");
+        rounds += 1;
+        assert_eq!(out[0].unwrap_i32(), 200_000);
+        let n = (rounds * 200_000_000_u64) as i32;
+        assert_eq!(out[1].unwrap_i32(), n);
+        assert!(rounds < 200, "never better");
+    }
+    let Some(Extern::Table(t)) = instance.export(&mut store, 0) else {
+        panic!("no table");
+    };
+    let Some(Extern::Func(step)) = instance.export(&mut store, 1) else {
+        panic!("no function");
+    };
+    let Some(Ref::Func(Some(inside))) = t.get(&mut store, 0) else {
+        panic!("nothing there");
+    };
+    let raw = inside.to_raw(&mut store) as usize;
+    let doors = &store.data().doors;
+    let door = doors.iter().find(|d| d.0 == raw).expect("known").1;
+    assert_eq!(door.to_raw(&mut store), step.to_raw(&mut store));
 }
 
 #[test]

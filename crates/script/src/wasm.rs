@@ -49,7 +49,7 @@ use lumen_wasm::wasmtime::{
     StoreContextMut, Table, TableType, Tag, TagType, ThrownException, Trap, UpdateDeadline, Val,
     ValType, WasmBacktrace,
 };
-use lumen_wasm::{Compiled, Embedder, Running, engine};
+use lumen_wasm::{Compiled, Embedder, Instance, Running, engine, improvements};
 use rquickjs::function::{Args, Rest};
 use rquickjs::{
     Array, ArrayBuffer, BigInt, Coerced, Ctx, Exception, FromJs, Function, IntoJs, Object,
@@ -233,6 +233,10 @@ pub(crate) struct Host {
     /// through, and the function script knows.
     doors: HashMap<usize, Func>,
     limits: Limits,
+    /// Those that may have better code to take, and what
+    /// [`improvements`] was when they last did.
+    instances: Vec<Instance>,
+    improved: usize,
 }
 
 impl Embedder for Host {
@@ -325,6 +329,22 @@ impl fmt::Display for Aborted {
 
 impl std::error::Error for Aborted {}
 
+/// Let the instances take better code, if there is some.
+fn improve(cx: &mut StoreContextMut<'_, Host>) -> Wasm<()> {
+    if cx.data().improved == improvements() {
+        return Ok(());
+    }
+    cx.data_mut().improved = improvements();
+    // (The clock must not strike meanwhile: who would answer may be the
+    // caller.)
+    cx.set_epoch_deadline(u64::MAX / 2);
+    for instance in cx.data().instances.clone() {
+        instance.improve(&mut *cx)?;
+    }
+    cx.set_epoch_deadline(1);
+    Ok(())
+}
+
 // --- the store ---------------------------------------------------------------
 
 /// Run `f` with the realm's store, or with the active host `Caller` when
@@ -411,12 +431,22 @@ pub(crate) fn install_with<'js>(
             may_wait,
             doors: HashMap::new(),
             limits: Limits(0),
+            instances: Vec::new(),
+            improved: 0,
         };
         let mut store = Store::new(engine(), host);
         store.limiter(|host| &mut host.limits);
-        store.epoch_deadline_callback(|cx| match (cx.data().over)() {
-            true => Err(Aborted.into()),
-            false => Ok(UpdateDeadline::Continue(1)),
+        store.epoch_deadline_callback(|mut cx| {
+            if (cx.data().over)() {
+                return Err(Aborted.into());
+            }
+            let frames = WasmBacktrace::force_capture(&cx);
+            if let Some(frame) = frames.frames().first() {
+                let mut instances = cx.data().instances.iter();
+                instances.any(|i| i.compiled().found(frame));
+            }
+            improve(&mut cx)?;
+            Ok(UpdateDeadline::Continue(1))
         });
         store.set_epoch_deadline(1);
         RefCell::new(WasmRt {
@@ -479,7 +509,7 @@ pub(crate) fn install_with<'js>(
         let made = made.map_err(|e| raise(ctx, state, "CompileError", &format!("{place}: {e}")))?;
         Ok(add_module(state, made))
     });
-    // The same on a thread: a job for `compilePoll`; `null`: compile here.
+    // The same on a thread: a job for `compilePoll`; nothing: compile here.
     def!("compileStart", |_ctx,
                           state,
                           bytes: Value<'js>|
@@ -503,7 +533,7 @@ pub(crate) fn install_with<'js>(
         st.compiling.insert(job, outcome);
         Ok(Some(job))
     });
-    // The module; `null`: not yet.
+    // The module; nothing: not yet.
     def!("compilePoll", |ctx,
                          state,
                          job: u32,
@@ -1283,6 +1313,11 @@ fn instantiate<'js>(
         made.map_err(|e| thrown(ctx, state, cx, e, Some(place)))
     })?;
     let instance = made?;
+    if instance.improves() {
+        with_store(ctx, state, |cx| {
+            cx.data_mut().instances.push(instance.clone());
+        })?;
+    }
     let out = Array::new(ctx.clone())?;
     for (i, export) in module.scan().exports.iter().enumerate() {
         let item = Array::new(ctx.clone())?;
@@ -1501,6 +1536,8 @@ fn invoke<'js>(ctx: &Ctx<'js>, state: &State, id: u32, args: &[Value<'js>]) -> R
         let given = given.collect::<Wasm<Vec<Val>>>();
         let given = given.map_err(|_| type_error(ctx, INCOMPATIBLE))?;
         let mut results = vec![Val::I32(0); ty.results().len()];
+        let improved = improve(cx);
+        improved.map_err(|e| type_error(ctx, &e.to_string()))?;
         let running = Running::new();
         let outcome = func.call(&mut *cx, &given, &mut results);
         drop(running);
@@ -1544,6 +1581,7 @@ fn host_call(
 
     let args = {
         let mut cx = caller.as_context_mut();
+        improve(&mut cx)?;
         // Wasm may have grown its memory before calling this import; detach
         // the stale aliases before the callback can look at `memory.buffer`
         // views.

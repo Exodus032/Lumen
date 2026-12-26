@@ -7,10 +7,13 @@
 //! compiled function of each of the module's own functions, or null. The
 //! parts import all that. A function calls another of its part directly; one
 //! of another part through the board, after asking the core's embedder
-//! (`need`) to load that part if there is nothing on the board yet. What
+//! (`need`) to load that part if there is nothing on the board yet. (The first
+//! version of a part is compiled in haste; one that turns out to run a lot
+//! gets a better one, whose functions take the places on the board.) What
 //! others can get hold of (exports, references, table entries) are the
 //! core's *doors*: functions that do the same and call on.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use wasm_encoder::reencode::{Reencode, RoundtripReencoder};
@@ -20,12 +23,12 @@ use wasm_encoder::{
     Module, RawSection, RefType, SectionId, TableSection, TableType, TypeSection,
 };
 use wasmparser::{
-    BinaryReader, ElementSectionReader, GlobalSectionReader, Operator, TableSectionReader,
-    TypeSectionReader, ValType,
+    BinaryReader, BlockType, ElementSectionReader, GlobalSectionReader, Operator,
+    TableSectionReader, TypeSectionReader, ValType,
 };
 
 use crate::body::{Error, ExtraTypes, Refer, rewrite};
-use crate::scan::{Scan, Segment, Signature};
+use crate::scan::{Scan, Segment, Signature, names_type};
 
 /// How the functions of a module are divided.
 pub struct Division {
@@ -70,10 +73,27 @@ fn reader<'a>(scan: &'a Scan, range: &Range<usize>) -> BinaryReader<'a> {
     )
 }
 
-/// The type section: the original's types and `extra`.
-fn types(scan: &Scan, extra: &[Signature]) -> Result<TypeSection, Error> {
+/// The type section: the original's types and `extra`. (Every type costs
+/// time: those not in `used` become one.)
+fn types(
+    scan: &Scan,
+    used: Option<&BTreeSet<u32>>,
+    extra: &[Signature],
+) -> Result<TypeSection, Error> {
     let mut section = TypeSection::new();
-    if !scan.sections.types.is_empty() {
+    if let Some(used) = used.filter(|_| scan.plain) {
+        let mut re = RoundtripReencoder;
+        for i in 0..scan.types.len() as u32 {
+            if used.contains(&i) {
+                let (params, results) = scan.of_type(i);
+                let params = re.val_types(params.to_vec())?;
+                let results = re.val_types(results.to_vec())?;
+                section.ty().function(params, results);
+            } else {
+                section.ty().function([], []);
+            }
+        }
+    } else if !scan.sections.types.is_empty() {
         let r = TypeSectionReader::new(reader(scan, &scan.sections.types))?;
         RoundtripReencoder.parse_type_section(&mut section, r)?;
     }
@@ -339,7 +359,7 @@ pub fn core(scan: &Scan) -> Result<Vec<u8>, Error> {
     (0..scan.tags.len() as u32).for_each(|i| export(ExportKind::Tag, i));
 
     let mut module = Module::new();
-    module.section(&types(scan, extra.list())?);
+    module.section(&types(scan, None, extra.list())?);
     module.section(&imports);
     module.section(&functions);
     module.section(&tables);
@@ -388,17 +408,31 @@ impl Refer for Nothing {
     }
 }
 
-/// The index of the first own function in a part that imports `doors`.
-pub fn first_own(scan: &Scan, doors: &[u32]) -> u32 {
-    scan.imported_functions + 1 + (scan.segments.len() + doors.len()) as u32
+/// The functions a part imports, in this order, with `need` after the first
+/// ones. (Each of another type costs time: only those it uses.)
+#[derive(Clone, Default)]
+pub struct Needs {
+    /// Functions the original imports, in order.
+    pub imports: Vec<u32>,
+    /// Of [`Scan::segments`], in order.
+    pub segments: Vec<Segment>,
+    /// The functions whose doors it takes references of.
+    pub doors: Vec<u32>,
+}
+
+impl Needs {
+    /// The index of the part's first own function.
+    pub fn first_own(&self) -> u32 {
+        (self.imports.len() + 1 + self.segments.len() + self.doors.len()) as u32
+    }
 }
 
 /// Where in the original the instruction at `offset` in the rewritten body
-/// of `function` was; `part`: it was made for that part, with those doors.
+/// of `function` was; `part`: it was made for that part, `direct` or not.
 pub fn original_offset(
     scan: &Scan,
     function: u32,
-    part: Option<(Range<u32>, &[u32])>,
+    part: Option<(Range<u32>, &Needs, bool)>,
     offset: usize,
 ) -> Option<usize> {
     let mut extra = ExtraTypes::new(scan);
@@ -411,12 +445,12 @@ pub fn original_offset(
     let mut body = Vec::new();
     match part {
         None => rewrite(scan, function, &mut Nothing, &mut extra, &mut body, trace),
-        Some((part, doors)) => {
+        Some((part, needs, direct)) => {
             let mut outside = Outside {
                 scan,
                 part,
-                doors: doors.to_vec(),
-                first: first_own(scan, doors),
+                needs,
+                direct,
             };
             rewrite(scan, function, &mut outside, &mut extra, &mut body, trace)
         }
@@ -444,7 +478,7 @@ pub fn whole(scan: &Scan) -> Result<Option<Vec<u8>>, Error> {
         let payload = payload?;
         match payload {
             wasmparser::Payload::TypeSection(_) => {
-                module.section(&types(scan, extra.list())?);
+                module.section(&types(scan, None, extra.list())?);
             }
             wasmparser::Payload::CodeSectionStart { .. } => {
                 module.section(&code);
@@ -467,11 +501,14 @@ pub fn whole(scan: &Scan) -> Result<Option<Vec<u8>>, Error> {
 struct Outside<'a> {
     scan: &'a Scan,
     part: Range<u32>,
-    /// The doors it takes references of, in order of their imports.
-    doors: Vec<u32>,
-    /// Where the part's own functions begin among its functions; known after
-    /// a first pass that finds the doors.
-    first: u32,
+    needs: &'a Needs,
+    direct: bool,
+}
+
+fn place<T: Ord>(list: &[T], item: &T) -> Result<u32, Error> {
+    let at = list.binary_search(item);
+    at.map(|i| i as u32)
+        .map_err(|_| Error::InvalidCodeSectionSize)
 }
 
 impl Refer for Outside<'_> {
@@ -483,15 +520,29 @@ impl Refer for Outside<'_> {
     ) -> Result<bool, Error> {
         let imported = self.scan.imported_functions;
         let board = self.scan.tables.len() as u32;
-        let (need, helpers) = (imported, imported + 1);
+        let needs = self.needs;
+        let need = needs.imports.len() as u32;
+        let first = needs.first_own();
         let mut put = |i: &Instruction<'_>| i.encode(out);
         match *op {
+            Operator::Call { function_index: f } if f < imported => {
+                put(&Instruction::Call(place(&needs.imports, &f)?));
+            }
+            Operator::ReturnCall { function_index: f } if f < imported => {
+                put(&Instruction::ReturnCall(place(&needs.imports, &f)?));
+            }
+            Operator::RefFunc { function_index: f } if f < imported => {
+                put(&Instruction::RefFunc(place(&needs.imports, &f)?));
+            }
             Operator::Call { function_index: f } if f >= imported => {
                 let own = f - imported;
-                if self.part.contains(&own) {
-                    put(&Instruction::Call(self.first + own - self.part.start));
+                let here = self.part.contains(&own);
+                if here && self.direct {
+                    put(&Instruction::Call(first + own - self.part.start));
                 } else {
-                    have(own, board, need, &mut put);
+                    if !here {
+                        have(own, board, need, &mut put);
+                    }
                     put(&Instruction::I32Const(own as i32));
                     put(&Instruction::CallIndirect {
                         type_index: self.scan.functions[f as usize],
@@ -501,10 +552,13 @@ impl Refer for Outside<'_> {
             }
             Operator::ReturnCall { function_index: f } if f >= imported => {
                 let own = f - imported;
-                if self.part.contains(&own) {
-                    put(&Instruction::ReturnCall(self.first + own - self.part.start));
+                let here = self.part.contains(&own);
+                if here && self.direct {
+                    put(&Instruction::ReturnCall(first + own - self.part.start));
                 } else {
-                    have(own, board, need, &mut put);
+                    if !here {
+                        have(own, board, need, &mut put);
+                    }
                     put(&Instruction::I32Const(own as i32));
                     put(&Instruction::ReturnCallIndirect {
                         type_index: self.scan.functions[f as usize],
@@ -513,18 +567,13 @@ impl Refer for Outside<'_> {
                 }
             }
             Operator::RefFunc { function_index: f } if f >= imported => {
-                let at = self.doors.iter().position(|&d| d == f).unwrap_or_else(|| {
-                    self.doors.push(f);
-                    self.doors.len() - 1
-                });
-                let helpers_end = helpers + self.scan.segments.len() as u32;
-                put(&Instruction::RefFunc(helpers_end + at as u32));
+                let doors = need + 1 + needs.segments.len() as u32;
+                put(&Instruction::RefFunc(doors + place(&needs.doors, &f)?));
             }
             _ => match Segment::of(op) {
                 Some(segment) => {
-                    let at = self.scan.segments.binary_search(&segment);
-                    let at = at.map_err(|_| Error::InvalidCodeSectionSize)?;
-                    put(&Instruction::Call(helpers + at as u32));
+                    let at = place(&needs.segments, &segment)?;
+                    put(&Instruction::Call(need + 1 + at));
                 }
                 None => return Ok(false),
             },
@@ -533,21 +582,107 @@ impl Refer for Outside<'_> {
     }
 }
 
-/// A part, ready to be compiled. It imports, in this order: the original's
-/// imported functions, `need`, the functions for segments, `doors`, all
+/// A part, ready to be compiled. It imports the functions it needs, all
 /// tables and the board, memories, globals, tags.
 pub struct Part {
     pub module: Vec<u8>,
-    /// The functions whose doors it imports.
-    pub doors: Vec<u32>,
+    pub needs: Needs,
 }
 
-/// The part with the module's own functions `range`.
-pub fn part(scan: &Scan, range: Range<u32>) -> Result<Part, Error> {
+fn note(used: &mut Option<BTreeSet<u32>>, ty: Option<u32>) {
+    match (used, ty) {
+        (Some(used), Some(ty)) => {
+            used.insert(ty);
+        }
+        (used, _) => *used = None,
+    }
+}
+
+/// Adds the types that `op` names.
+fn uses(scan: &Scan, op: &Operator<'_>, used: &mut Option<BTreeSet<u32>>) {
+    let block = match op {
+        Operator::Block { blockty }
+        | Operator::Loop { blockty }
+        | Operator::If { blockty }
+        | Operator::Try { blockty } => blockty,
+        Operator::TryTable { try_table } => &try_table.ty,
+        Operator::CallIndirect { type_index, .. }
+        | Operator::ReturnCallIndirect { type_index, .. } => {
+            return note(used, Some(*type_index));
+        }
+        Operator::Call { function_index } | Operator::ReturnCall { function_index } => {
+            return note(used, Some(scan.functions[*function_index as usize]));
+        }
+        Operator::TypedSelect { ty } if names_type(*ty) => return note(used, None),
+        // (Nothing else can name one of a plain module's types, but these.)
+        Operator::RefNull { .. }
+        | Operator::CallRef { .. }
+        | Operator::ReturnCallRef { .. }
+        | Operator::RefTestNonNull { .. }
+        | Operator::RefTestNullable { .. }
+        | Operator::RefCastNonNull { .. }
+        | Operator::RefCastNullable { .. }
+        | Operator::BrOnCast { .. }
+        | Operator::BrOnCastFail { .. } => return note(used, None),
+        _ => return,
+    };
+    match block {
+        BlockType::FuncType(ty) => note(used, Some(*ty)),
+        BlockType::Type(ty) if names_type(*ty) => note(used, None),
+        _ => {}
+    }
+}
+
+/// The part with the module's own functions `range`. They call each other
+/// directly, or (not `direct`) through the board, where a better version of
+/// the part may take their places.
+pub fn part(scan: &Scan, range: Range<u32>, direct: bool) -> Result<Part, Error> {
     let imported = scan.imported_functions;
     let mut extra = ExtraTypes::new(scan);
     let need_type = extra.index(&[ValType::I32], &[]);
-    let helper_types: Vec<u32> = scan
+    let mut needs = Needs::default();
+    // `None`: too many ways to use a type.
+    let mut used = Some(BTreeSet::new());
+    for &tag in &scan.tags {
+        note(&mut used, Some(tag));
+    }
+    for own in range.clone() {
+        note(&mut used, Some(scan.functions[(imported + own) as usize]));
+        let body = scan.bodies[own as usize].clone();
+        let code = wasmparser::FunctionBody::new(reader(scan, &body));
+        for local in code.get_locals_reader()? {
+            if names_type(local?.1) {
+                used = None;
+            }
+        }
+        let mut ops = code.get_operators_reader()?;
+        while !ops.eof() {
+            let op = ops.read()?;
+            match op {
+                Operator::Call { function_index: f }
+                | Operator::ReturnCall { function_index: f }
+                | Operator::RefFunc { function_index: f }
+                    if f < imported =>
+                {
+                    note(&mut used, Some(scan.functions[f as usize]));
+                    needs.imports.push(f);
+                }
+                Operator::RefFunc { function_index: f } => {
+                    note(&mut used, Some(scan.functions[f as usize]));
+                    needs.doors.push(f);
+                }
+                _ => needs.segments.extend(Segment::of(&op)),
+            }
+            uses(scan, &op, &mut used);
+        }
+    }
+    needs.imports.sort_unstable();
+    needs.imports.dedup();
+    needs.segments.sort_unstable();
+    needs.segments.dedup();
+    needs.doors.sort_unstable();
+    needs.doors.dedup();
+    let helper_types: Vec<u32> = needs
         .segments
         .iter()
         .map(|&s| {
@@ -555,27 +690,13 @@ pub fn part(scan: &Scan, range: Range<u32>) -> Result<Part, Error> {
             extra.index(&params, &results)
         })
         .collect();
+    let first = needs.first_own();
     let mut outside = Outside {
         scan,
         part: range.clone(),
-        doors: Vec::new(),
-        first: 0,
+        needs: &needs,
+        direct,
     };
-    // (Its own functions come after the doors it imports.)
-    for own in range.clone() {
-        let body = scan.bodies[own as usize].clone();
-        let code = wasmparser::FunctionBody::new(reader(scan, &body));
-        let mut ops = code.get_operators_reader()?;
-        while !ops.eof() {
-            if let Operator::RefFunc { function_index: f } = ops.read()?
-                && f >= imported
-                && !outside.doors.contains(&f)
-            {
-                outside.doors.push(f);
-            }
-        }
-    }
-    outside.first = first_own(scan, &outside.doors);
 
     let mut functions = FunctionSection::new();
     let mut code = CodeSection::new();
@@ -599,14 +720,14 @@ pub fn part(scan: &Scan, range: Range<u32>) -> Result<Part, Error> {
     let mut import = |ty| {
         imports.import("", "", ty);
     };
-    for &ty in &scan.functions[..imported as usize] {
-        import(EntityType::Function(ty));
+    for &f in &needs.imports {
+        import(EntityType::Function(scan.functions[f as usize]));
     }
     import(EntityType::Function(need_type));
     for &ty in &helper_types {
         import(EntityType::Function(ty));
     }
-    for &door in &outside.doors {
+    for &door in &needs.doors {
         import(EntityType::Function(scan.functions[door as usize]));
     }
     for &ty in &scan.tables {
@@ -634,29 +755,27 @@ pub fn part(scan: &Scan, range: Range<u32>) -> Result<Part, Error> {
     }
 
     let mut elements = ElementSection::new();
-    let own: Vec<u32> = range
-        .clone()
-        .map(|o| outside.first + o - range.start)
-        .collect();
+    let own: Vec<u32> = range.clone().map(|o| first + o - range.start).collect();
     elements.active(
         Some(scan.tables.len() as u32),
         &ConstExpr::i32_const(range.start as i32),
         Elements::Functions(own.into()),
     );
-    if !outside.doors.is_empty() {
-        let first = imported + 1 + scan.segments.len() as u32;
-        let refs: Vec<u32> = (0..outside.doors.len() as u32).map(|i| first + i).collect();
+    // (What is referred to in code has to be declared.)
+    let doors = first - needs.doors.len() as u32..first;
+    let refs: Vec<u32> = (0..needs.imports.len() as u32).chain(doors).collect();
+    if !refs.is_empty() {
         elements.declared(Elements::Functions(refs.into()));
     }
 
     let mut module = Module::new();
-    module.section(&types(scan, extra.list())?);
+    module.section(&types(scan, used.as_ref(), extra.list())?);
     module.section(&imports);
     module.section(&functions);
     module.section(&elements);
     module.section(&code);
     Ok(Part {
         module: module.finish(),
-        doors: outside.doors,
+        needs,
     })
 }

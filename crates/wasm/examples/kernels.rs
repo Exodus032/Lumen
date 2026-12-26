@@ -18,23 +18,65 @@ impl Embedder for Nobody {
 }
 
 fn main() {
+    let thread = std::thread::Builder::new().stack_size(32 << 20);
+    thread
+        .spawn(run)
+        .expect("a thread")
+        .join()
+        .expect("no panic");
+}
+
+fn run() {
     let args: Vec<String> = std::env::args().collect();
     let number = |i: usize, or: usize| args.get(i).map_or(or, |s| s.parse().expect("a number"));
     let bytes: Arc<[u8]> = std::fs::read(&args[1]).expect("a file").into();
+    let start = Instant::now();
+    lumen_wasm::validate(bytes.clone()).expect("valid");
+    println!("scanned {:?}", start.elapsed());
     let start = Instant::now();
     let compiled = Compiled::with_sizes(bytes, number(3, 256 << 10), number(4, 64 << 10));
     let compiled = compiled.expect("a valid module");
     println!("compiled {:?} {:?}", start.elapsed(), compiled.parts());
     let n = number(2, 0) as i32;
     if n == 0 {
+        let start = Instant::now();
+        let mut slowest = std::time::Duration::ZERO;
+        for i in 0..compiled.parts().0 {
+            let one = Instant::now();
+            compiled.compile_part(i).expect("a part");
+            slowest = slowest.max(one.elapsed());
+        }
+        println!(
+            "all parts one by one: {:?}, slowest {slowest:?}",
+            start.elapsed()
+        );
         std::thread::sleep(std::time::Duration::from_secs(3));
         return;
     }
     let mut store = Store::new(engine(), Nobody);
-    store.epoch_deadline_callback(|_| Ok(lumen_wasm::wasmtime::UpdateDeadline::Continue(1)));
+    let (watched, made) = (compiled.clone(), Arc::new(std::sync::OnceLock::new()));
+    let instance: Arc<std::sync::OnceLock<lumen_wasm::Instance>> = made.clone();
+    let mut seen = 0;
+    store.epoch_deadline_callback(move |mut cx| {
+        if let Some(f) = lumen_wasm::wasmtime::WasmBacktrace::force_capture(&cx)
+            .frames()
+            .first()
+        {
+            watched.found(f);
+        }
+        if lumen_wasm::improvements() != seen
+            && let Some(i) = instance.get()
+        {
+            seen = lumen_wasm::improvements();
+            cx.set_epoch_deadline(1_000_000);
+            i.improve(&mut cx)?;
+        }
+        Ok(lumen_wasm::wasmtime::UpdateDeadline::Continue(1))
+    });
     store.set_epoch_deadline(1);
     let _running = Running::new();
     let instance = compiled.instantiate(&mut store, &[]).expect("an instance");
+    let _ = made.set(instance.clone());
     let at = compiled.scan().exports.iter().position(|e| e.name == "run");
     let Some(Extern::Func(run)) = instance.export(&mut store, at.expect("`run`")) else {
         panic!("`run` is no function");

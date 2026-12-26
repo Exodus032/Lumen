@@ -13,6 +13,6 @@ mod scan;
 mod split;
 
 pub use engine::{MAX_STACK, Running, engine, spread};
-pub use module::{Compiled, Embedder, Instance, validate};
+pub use module::{Compiled, Embedder, Instance, improvements, validate};
 pub use scan::{Export, Import, Invalid, Scan, Signature, features};
 pub use {wasmparser, wasmtime};

@@ -176,23 +176,23 @@ Object.assign(Module, {
 // Large modules take a while: they are compiled aside.
 const ASIDE = 1 << 16;
 const compiling = (b, where) => {
-  const job = b.byteLength >= ASIDE && setTimeout ? W.compileStart(b) : null;
-  if (job === null) return W.compile(b, where);
+  const job = b.byteLength >= ASIDE && setTimeout ? W.compileStart(b) : undefined;
+  if (job === undefined) return W.compile(b, where);
   return new Promise((done, failed) => {
     const poll = () => {
       try {
         const id = W.compilePoll(job, where);
-        if (id === null) setTimeout(poll, 5); else done(id);
+        if (id === undefined) setTimeout(poll, 5); else done(id);
       } catch (e) { failed(e); }
     };
     poll();
   });
 };
-// The arguments are checked at once, the rest comes later.
+// (What happens to `bytes` later does not matter.)
 const compiled = (bytes, options, where, more) => {
-  let b, s;
-  try { b = source(bytes, where, more); permit(where); s = settle(options); } catch (e) { return Promise.reject(e); }
-  return Promise.resolve().then(() => compiling(b, where)).then(id => moduleObject(id, s));
+  let made, s;
+  try { const b = source(bytes, where, more); permit(where); s = settle(options); made = compiling(b, where); } catch (e) { return Promise.reject(e); }
+  return Promise.resolve(made).then(id => moduleObject(id, s));
 };
 
 // --- instances ---------------------------------------------------------------
@@ -262,7 +262,7 @@ const growWithMemory = () => {
     const id = sources.get(this);
     if (id === undefined) return Reflect.apply(resize, this, [length]);
     const more = Math.trunc(+length) - this.byteLength;
-    if (!(more >= 0) || more % 65536 || W.memoryGrow(id, more / 65536) === null) throw new RangeError('ArrayBuffer.prototype.resize: Invalid length parameter');
+    if (!(more >= 0) || more % 65536 || W.memoryGrow(id, more / 65536) === undefined) throw new RangeError('ArrayBuffer.prototype.resize: Invalid length parameter');
   } }.resize });
 };
 const methods = (C, members) => {
@@ -276,7 +276,7 @@ methods(Memory, {
   grow(delta) {
     const where = 'WebAssembly.Memory.grow()', id = receiver(this, 'Memory', 'Memory.grow()'), wide = W.memoryType(id)[0];
     const n = address(delta, wide, `${where}: Argument 0`), old = W.memoryGrow(id, n);
-    if (old === null || old === undefined) throw new RangeError(`${where}: Maximum memory size exceeded`);
+    if (old === undefined) throw new RangeError(`${where}: Maximum memory size exceeded`);
     return outward(old, wide);
   },
   get buffer() { return bufferOf(receiver(this, 'Memory', 'Memory.buffer')); },
@@ -287,7 +287,7 @@ methods(Memory, {
   },
   toResizableBuffer() {
     const where = 'WebAssembly.Memory.toResizableBuffer()', id = receiver(this, 'Memory', 'Memory.toResizableBuffer()'), [, shared, maximum] = W.memoryType(id);
-    if (maximum === null || maximum === undefined) throw new TypeError(`${where}: Memory must have a maximum`);
+    if (maximum == null) throw new TypeError(`${where}: Memory must have a maximum`);
     if (shared) throw new TypeError(`${where}: Shared memories are not supported`);
     if (!resizable.has(id)) {
       growWithMemory();
@@ -356,7 +356,7 @@ function Global(desc, value) {
   if (type === 'v128') throw new TypeError(`${where}: A global of type 'v128' cannot be created in JavaScript`);
   if (value === undefined) value = type in ZERO ? ZERO[type] : arguments.length < 2 ? blank(type) : FUNCTIONS.has(type) ? null : undefined;
   const id = W.globalNew(type, mutable, value);
-  if (id === null || id === undefined) throw new TypeError(`${where}: ${misfit(type)}`);
+  if (id === undefined) throw new TypeError(`${where}: ${misfit(type)}`);
   return wrap('Global', id, own(new.target, Global));
 }
 methods(Global, {

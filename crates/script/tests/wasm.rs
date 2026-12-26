@@ -816,3 +816,25 @@ fn modules_go_where_memories_do_not() {
         f.errors()
     );
 }
+
+/// A module that is compiled aside, as large ones are.
+#[test]
+fn large_modules_are_compiled_aside() {
+    let data = "x".repeat(70_000);
+    let wat = format!(
+        r#"(module (memory (export "m") 2) (data (i32.const 5) "{data}") (func (export "f") (result i32) (i32.load8_u (i32.const 70004))))"#
+    );
+    let bytes = wasm_js(&wat);
+    let mut f = fixture();
+    f.run(&format!(
+        "const bytes = {bytes};
+         WebAssembly.instantiate(bytes).then(({{ instance, module }}) => console.log(instance.exports.f(), WebAssembly.Module.exports(module).length));
+         bytes[bytes.length - 1] = 0; bytes[3] = 0;
+         WebAssembly.compile(bytes).catch(e => console.log(e.name));"
+    ));
+    let done = |f: &Fixture| f.host.borrow().logs().len() == 2;
+    f.pump_until(std::time::Duration::from_secs(20), done);
+    let mut logs = f.host.borrow().logs();
+    logs.sort();
+    assert_eq!(logs, ["120 2", "CompileError"], "{:?}", f.errors());
+}

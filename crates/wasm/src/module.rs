@@ -1,20 +1,23 @@
 //! Compiled modules and their instances.
 
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use wasmparser::ExternalKind;
 use wasmtime::{AsContextMut, Caller, Extern, ExternType, FrameInfo, Func, Module, Ref, Trap};
 
-use crate::engine::{engine, spread};
+use crate::engine::{engine, hasty, later, spread};
 use crate::park::{self, Woken};
 use crate::scan::{Invalid, Scan};
-use crate::split::{self, Division};
+use crate::split::{self, Division, Needs};
 
 /// Modules with less code are compiled in one piece.
-const WHOLE: usize = 256 << 10;
+const WHOLE: usize = 32 << 10;
 /// Code in one part.
-const PART: usize = 64 << 10;
+const PART: usize = 16 << 10;
+/// A part in which the clock finds a thread so often gets better code.
+const HOT: u32 = 2;
 
 /// What a store has to know.
 pub trait Embedder {
@@ -46,13 +49,41 @@ enum Code {
     Split {
         core: Module,
         division: Division,
-        parts: Vec<OnceLock<Result<LoadedPart, String>>>,
+        parts: Vec<Part>,
     },
+}
+
+#[derive(Default)]
+struct Part {
+    /// Compiled in haste, when one of its functions is called.
+    first: OnceLock<Result<LoadedPart, String>>,
+    /// Compiled well, if it runs a lot.
+    better: OnceLock<LoadedPart>,
+    seen: AtomicU32,
+}
+
+impl Part {
+    fn versions(&self) -> impl Iterator<Item = (&LoadedPart, bool)> {
+        let first = self.first.get().and_then(|p| p.as_ref().ok());
+        let better = self.better.get();
+        first
+            .map(|p| (p, false))
+            .into_iter()
+            .chain(better.map(|p| (p, true)))
+    }
+}
+
+/// How many better versions there have been, of any module.
+static BETTER: AtomicUsize = AtomicUsize::new(0);
+
+/// Changes when some instance may have better code to take.
+pub fn improvements() -> usize {
+    BETTER.load(Ordering::Acquire)
 }
 
 struct LoadedPart {
     module: Module,
-    doors: Vec<u32>,
+    needs: Needs,
 }
 
 fn unsupported(message: String) -> Invalid {
@@ -65,6 +96,19 @@ fn unsupported(message: String) -> Invalid {
 
 fn compile(bytes: &[u8]) -> Result<Module, String> {
     Module::new(engine(), bytes).map_err(|e| format!("{e:#}"))
+}
+
+fn compile_hastily(bytes: &[u8]) -> Result<Module, String> {
+    let code = hasty().precompile_module(bytes);
+    code.and_then(|code| own_code(&code))
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[allow(unsafe_code)]
+fn own_code(code: &[u8]) -> wasmtime::Result<Module> {
+    // SAFETY: the engine's own output for a valid module, made right now and
+    // changed by nobody.
+    unsafe { Module::deserialize(engine(), code) }
 }
 
 /// Whether `bytes` are a module.
@@ -92,8 +136,8 @@ impl Compiled {
                 let core = split::core(&scan).map_err(|e| unsupported(e.to_string()))?;
                 let division = Division::new(&scan, part);
                 Code::Split {
-                    core: compile(&core).map_err(unsupported)?,
-                    parts: division.parts.iter().map(|_| OnceLock::new()).collect(),
+                    core: compile_hastily(&core).map_err(unsupported)?,
+                    parts: division.parts.iter().map(|_| Part::default()).collect(),
                     division,
                 }
             };
@@ -119,7 +163,7 @@ impl Compiled {
         match &self.0.code {
             Code::Whole { .. } => (1, 1),
             Code::Split { parts, .. } => {
-                let done = parts.iter().filter(|p| p.get().is_some()).count();
+                let done = parts.iter().filter(|p| p.first.get().is_some()).count();
                 (parts.len(), done)
             }
         }
@@ -144,22 +188,27 @@ impl Compiled {
             Code::Split {
                 division, parts, ..
             } => {
-                let loaded = |p: &OnceLock<Result<LoadedPart, String>>| {
-                    p.get()
-                        .is_some_and(|p| p.as_ref().is_ok_and(|p| is(&p.module)))
-                };
-                let at = parts.iter().position(loaded)?;
-                let doors = &parts[at].get()?.as_ref().ok()?.doors;
+                let mut all = parts.iter().enumerate();
+                let (at, (part, direct)) = all.find_map(|(at, p)| {
+                    let mut versions = p.versions();
+                    Some((at, versions.find(|(p, _)| is(&p.module))?))
+                })?;
+                let needs = &part.needs;
                 let range = division.parts[at].clone();
-                let first = split::first_own(scan, doors);
+                let first = needs.first_own();
                 let own = frame.func_index().checked_sub(first)? + range.start;
                 let function = own + scan.imported_functions;
-                let part = Some((range, doors.as_slice()));
+                let part = Some((range, needs, direct));
                 let offset = frame.func_offset();
                 let offset = offset.and_then(|o| split::original_offset(scan, function, part, o));
                 Some((function, offset))
             }
         }
+    }
+
+    #[doc(hidden)]
+    pub fn compile_part(&self, at: usize) -> Result<(), String> {
+        self.part(at).map(drop)
     }
 
     fn part(&self, at: usize) -> Result<&LoadedPart, String> {
@@ -169,17 +218,54 @@ impl Compiled {
         else {
             return Err("a module in one piece".to_owned());
         };
-        let made = parts[at].get_or_init(|| {
+        let made = parts[at].first.get_or_init(|| {
             spread(|| {
                 let range = division.parts[at].clone();
-                let part = split::part(&self.0.scan, range).map_err(|e| e.to_string())?;
+                let part = split::part(&self.0.scan, range, false).map_err(|e| e.to_string())?;
                 Ok(LoadedPart {
-                    module: compile(&part.module)?,
-                    doors: part.doors,
+                    module: compile_hastily(&part.module)?,
+                    needs: part.needs,
                 })
             })
         });
         made.as_ref().map_err(Clone::clone)
+    }
+
+    /// The clock found a thread in `frame`: if that is a frame of this
+    /// module, the code there may be worth more.
+    pub fn found(&self, frame: &FrameInfo) -> bool {
+        let Code::Split { parts, .. } = &self.0.code else {
+            return false;
+        };
+        let range = frame.module().image_range();
+        let at = parts.iter().position(|p| {
+            let mut versions = p.versions();
+            versions.any(|(p, _)| p.module.image_range() == range)
+        });
+        let Some(at) = at else { return false };
+        if parts[at].seen.fetch_add(1, Ordering::Relaxed) + 1 == HOT {
+            let this = self.clone();
+            later(move || this.improve(at));
+        }
+        true
+    }
+
+    fn improve(&self, at: usize) {
+        let Code::Split {
+            division, parts, ..
+        } = &self.0.code
+        else {
+            return;
+        };
+        let range = division.parts[at].clone();
+        let Ok(part) = split::part(&self.0.scan, range, true) else {
+            return;
+        };
+        if let Ok(module) = compile(&part.module) {
+            let needs = part.needs;
+            let _ = parts[at].better.set(LoadedPart { module, needs });
+            BETTER.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Make an instance with `imports` in the module's order. Its start
@@ -199,7 +285,7 @@ impl Compiled {
         let split = Arc::new(Split {
             compiled: self.clone(),
             links: OnceLock::new(),
-            loaded: Mutex::new(vec![false; self.parts().0]),
+            loaded: Mutex::new(vec![Loaded::Not; self.parts().0]),
         });
         let to = Arc::clone(&split);
         let need = Func::wrap(
@@ -247,7 +333,14 @@ struct Links {
 struct Split {
     compiled: Compiled,
     links: OnceLock<Links>,
-    loaded: Mutex<Vec<bool>>,
+    loaded: Mutex<Vec<Loaded>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Loaded {
+    Not,
+    First,
+    Better,
 }
 
 impl Split {
@@ -316,30 +409,72 @@ impl Split {
         };
         let at = division.part_of(own);
         let part = self.compiled.part(at).map_err(failed)?;
-        if std::mem::replace(
-            &mut self.loaded.lock().unwrap_or_else(PoisonError::into_inner)[at],
-            true,
-        ) {
+        let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+        if loaded[at] != Loaded::Not {
             return Ok(());
         }
+        loaded[at] = Loaded::First;
+        drop(loaded);
+        self.link(&mut store, at, part)
+    }
+
+    /// Have better versions of what is loaded on the board, where there are.
+    fn improve<T: Embedder + 'static>(
+        &self,
+        mut store: impl AsContextMut<Data = T>,
+    ) -> wasmtime::Result<()> {
+        let Code::Split { parts, .. } = &self.compiled.0.code else {
+            return Ok(());
+        };
+        for (at, part) in parts.iter().enumerate() {
+            let Some(better) = part.better.get() else {
+                continue;
+            };
+            let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+            if loaded[at] != Loaded::First {
+                continue;
+            }
+            loaded[at] = Loaded::Better;
+            drop(loaded);
+            self.link(&mut store, at, better)?;
+        }
+        Ok(())
+    }
+
+    /// Have the functions of `part`, a version of part `at`, on the board.
+    fn link<T: Embedder + 'static>(
+        &self,
+        mut store: impl AsContextMut<Data = T>,
+        at: usize,
+        part: &LoadedPart,
+    ) -> wasmtime::Result<()> {
+        let failed = |m: String| wasmtime::Error::msg(m);
+        let Code::Split { division, .. } = &self.compiled.0.code else {
+            return Err(failed("a module in one piece".to_owned()));
+        };
         let links = self
             .links
             .get()
             .ok_or_else(|| failed("not linked".into()))?;
         let scan = self.compiled.scan();
         let doors = split::doors(scan);
-        let helpers = doors.len()..doors.len() + scan.segments.len();
-        let mut given = links.functions.clone();
+        let own = doors.len() + scan.segments.len()..;
+        let missing = || failed("nothing to link to".into());
+        let mut given = Vec::new();
+        for &f in &part.needs.imports {
+            given.push(links.functions[f as usize].clone());
+        }
         given.push(links.need.clone());
-        given.extend_from_slice(&links.own[helpers.clone()]);
-        for door in &part.doors {
-            let place = doors
-                .binary_search(door)
-                .map_err(|_| failed("no door".into()))?;
+        for segment in &part.needs.segments {
+            let place = scan.segments.binary_search(segment);
+            let place = place.map_err(|_| missing())?;
+            given.push(links.own[doors.len() + place].clone());
+        }
+        for door in &part.needs.doors {
+            let place = doors.binary_search(door).map_err(|_| missing())?;
             given.push(links.own[place].clone());
         }
-        given.extend_from_slice(&links.own[helpers.end..]);
-        wasmtime::Instance::new(&mut store, &part.module, &given)?;
+        given.extend_from_slice(&links.own[own]);
         // Table entries of the module's own making lead straight to the
         // functions from now on. (Nobody but script can tell: see
         // [`Embedder`].)
@@ -351,6 +486,21 @@ impl Split {
         let board = table(scan.tables.len()).ok_or_else(|| failed("no board".into()))?;
         let range = division.parts[at].clone();
         let first = scan.imported_functions;
+        let slots = &scan.slots;
+        let start = slots.partition_point(|s| s.function < range.start + first);
+        let slots = slots[start..].iter();
+        let slots = slots.take_while(|s| s.function < range.end + first);
+        // (What a slot with the function has: its door, or the version
+        // before.)
+        let mut before = Vec::new();
+        for slot in slots.clone() {
+            let old = board.get(&mut store, u64::from(slot.function - first));
+            before.push(match old {
+                Some(Ref::Func(Some(f))) => Some(f.to_raw(&mut store)),
+                _ => None,
+            });
+        }
+        wasmtime::Instance::new(&mut store, &part.module, &given)?;
         let from = doors.partition_point(|&d| d < range.start + first);
         for (place, &door) in doors.iter().enumerate().skip(from) {
             if door >= range.end + first {
@@ -365,12 +515,7 @@ impl Split {
             let raw = f.to_raw(&mut store) as usize;
             store.as_context_mut().data_mut().opened(raw, *own);
         }
-        let slots = &scan.slots;
-        let from = slots.partition_point(|s| s.function < range.start + first);
-        for slot in &slots[from..] {
-            if slot.function >= range.end + first {
-                break;
-            }
+        for (slot, before) in slots.zip(before) {
             let (Some(t), Ok(place)) = (
                 table(slot.table as usize),
                 doors.binary_search(&slot.function),
@@ -383,7 +528,8 @@ impl Split {
             let door = door.to_raw(&mut store);
             // (The program may have put something else there.)
             if let Some(Ref::Func(Some(f))) = t.get(&mut store, slot.at)
-                && f.to_raw(&mut store) == door
+                && let raw = f.to_raw(&mut store)
+                && (raw == door || Some(raw) == before)
                 && let Some(f) = board.get(&mut store, u64::from(slot.function - first))
             {
                 t.set(&mut store, slot.at, f)?;
@@ -404,6 +550,22 @@ enum Kind {
 }
 
 impl Instance {
+    /// Whether it may ever have better code to take.
+    pub fn improves(&self) -> bool {
+        matches!(self.0, Kind::Split(_))
+    }
+
+    /// Take better code that has been made since (see [`improvements`]).
+    pub fn improve<T: Embedder + 'static>(
+        &self,
+        store: impl AsContextMut<Data = T>,
+    ) -> wasmtime::Result<()> {
+        match &self.0 {
+            Kind::Whole(..) => Ok(()),
+            Kind::Split(split) => split.improve(store),
+        }
+    }
+
     pub fn compiled(&self) -> &Compiled {
         match &self.0 {
             Kind::Whole(c, ..) => c,

@@ -21,7 +21,8 @@
 //!   streaming. `LUMEN_HTTP2=0` disables HTTP/2.
 //! * `http`/`https` through **one** shared [`ureq::Agent`]: rustls, connection
 //!   pool, 30 s connect/response/per-read
-//!   timeouts and a [`BODY_LIMIT`] of 32 MiB on the decoded body (→
+//!   timeouts and a [`BODY_LIMIT`] of 32 MiB on the decoded body
+//!   ([`SCRIPT_BODY_LIMIT`] for script's own requests; →
 //!   [`Error::TooLarge`]). Non-2xx statuses are returned as `Ok(Response)`.
 //! * Redirects (at most [`MAX_REDIRECTS`], only to `http`/`https` URLs) are
 //!   followed by one loop for all protocols, [`NetFetcher::follow`]. It
@@ -100,8 +101,11 @@ use crate::hsts::Hsts;
 pub use crate::quic::random_bytes;
 use crate::route::Routes;
 
-/// Maximum (decoded) body size of any response: 32 MiB.
+/// Maximum (decoded) body size of responses the engine reads: 32 MiB.
 pub const BODY_LIMIT: usize = 32 * 1024 * 1024;
+/// The same for what script asks for itself (`fetch()`, XHR): games come as
+/// one large WebAssembly module and one large file of data.
+pub const SCRIPT_BODY_LIMIT: usize = 512 * 1024 * 1024;
 /// Connect, response-header and per-read timeout.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// Total budget for one HTTP/3 attempt (handshake + response) before falling
@@ -973,6 +977,17 @@ fn has_authorization(headers: &[(String, String)]) -> bool {
         .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
 }
 
+/// How long the decoded body of the response may be.
+fn body_limit(request: &Request) -> u64 {
+    if request.to_file {
+        u64::MAX
+    } else if request.unsafe_request {
+        SCRIPT_BODY_LIMIT as u64
+    } else {
+        BODY_LIMIT as u64
+    }
+}
+
 /// Read the body of the final hop.
 fn read_response(request: &Request, walk: Walk<'_>, mut res: Hop) -> Result<Response> {
     let status = res.status;
@@ -981,14 +996,15 @@ fn read_response(request: &Request, walk: Walk<'_>, mut res: Hop) -> Result<Resp
         Vec::new()
     } else {
         let declared = res.declared_length();
-        if declared.is_some_and(|len| len > BODY_LIMIT as u64) {
+        let limit = body_limit(request);
+        if declared.is_some_and(|len| len > limit) {
             return Err(Error::TooLarge);
         }
         // (A header alone reserves no more than this.)
         let capacity = declared.map_or(0, |len| len.min(1 << 20) as usize);
         let mut body = Vec::with_capacity(capacity);
         let h2 = res.is_h2();
-        if let Err(e) = res.reader(BODY_LIMIT as u64).read_to_end(&mut body) {
+        if let Err(e) = res.reader(limit).read_to_end(&mut body) {
             // A truncated compressed body (often an empty one labelled
             // gzip) keeps what was decoded, as in Chrome.
             match read_error(h2, e) {
@@ -1339,11 +1355,7 @@ impl NetFetcher {
         if request.method == Method::Head || matches!(status, 204 | 304) {
             return Ok(());
         }
-        let limit = if request.to_file {
-            u64::MAX
-        } else {
-            BODY_LIMIT as u64
-        };
+        let limit = body_limit(request);
         if declared.is_some_and(|len| len > limit) {
             return Err(Error::TooLarge);
         }
