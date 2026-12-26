@@ -1268,6 +1268,7 @@ impl TabManager {
             self.sync_focus(idx);
         }
         self.revive(idx);
+        self.stand_in(idx);
     }
 
     /// Keep exactly `tabs` going although they may be hidden: pages are shown
@@ -1310,17 +1311,21 @@ impl TabManager {
                 _ => (LoadKind::Traverse, entry.restore()),
             };
             let post = self.tabs[idx].deferred_post.take();
-            let discarded = self.tabs[idx].discarded;
             self.load_current(idx, kind, restore, post);
-            let t = &mut self.tabs[idx];
-            let last = t.left.take().filter(|_| discarded && !t.watched);
-            if let Some((frame, scroll)) = last.and_then(|last| last.frame()) {
-                t.frame = Some(frame);
-                t.scroll = scroll;
-                t.stand_in = Some(StandIn::default());
-            }
-        } else {
-            self.tabs[idx].left = None;
+        }
+    }
+
+    /// Show what tab `idx` showed when it was left until its page sends a
+    /// frame: hidden ones keep none.
+    fn stand_in(&mut self, idx: usize) {
+        let t = &mut self.tabs[idx];
+        let Some(last) = t.left.take().filter(|_| t.frame.is_none()) else {
+            return;
+        };
+        if let Some((frame, scroll)) = last.frame() {
+            t.frame = Some(frame);
+            t.scroll = scroll;
+            t.stand_in = Some(StandIn::default());
         }
     }
 
@@ -2746,7 +2751,9 @@ impl TabManager {
                 if let Some(stand_in) = &mut t.stand_in {
                     let target = t.pending_scroll.unwrap_or(Point::ZERO);
                     let since = *stand_in.since.get_or_insert(now);
-                    let waits = t.loading
+                    // (A page that was there all the time is as it was.)
+                    let waits = t.awaiting_first_frame
+                        && t.loading
                         && !is_there(&frame, target, viewport)
                         && now.saturating_duration_since(since) < last_picture::PATIENCE;
                     if waits {
@@ -4512,10 +4519,16 @@ mod tests {
         assert_eq!(shown(&h), (true, there));
         h.loaded();
         assert_eq!(shown(&h), (false, there));
-        // One that is still there needs none.
+        // One that is still there shows it until its next frame.
         h.activate(1);
+        h.loaded();
+        let (_, picture) = h.mgr.take_leaving().unwrap();
+        picture.keep(vec![0xFF; 80 * 60], 80, 1.0, there);
+        picture.wait();
         h.activate(0);
-        assert!(h.mgr.tabs()[0].left.is_none() && h.mgr.tabs()[0].stand_in.is_none());
+        assert_eq!(shown(&h), (true, there));
+        h.pump_until(|m| m.active().unwrap().stand_in.is_none());
+        assert_eq!(shown(&h), (false, there));
     }
 
     #[test]

@@ -1470,12 +1470,13 @@ impl Card {
         if !self.may(shared, codec) {
             return None;
         }
+        let wish = self.wish(shared, codec)?;
         // (A cold driver takes its time: the processor begins, `moves` does
-        // the rest.)
-        if !crate::accel::is_awake() && self.warmth.is_none() {
+        // the rest. Where that costs as much memory it does not.)
+        if !wish.heavy && !crate::accel::is_awake() && self.warmth.is_none() {
             return None;
         }
-        let claim = crate::accel::claim(self.wish(shared, codec)?)?;
+        let claim = crate::accel::claim(wish)?;
         let decoder = VideoDecoder::on_card(codec, claim);
         self.warmth = None;
         if decoder.is_none() {
