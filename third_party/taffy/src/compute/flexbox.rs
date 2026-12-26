@@ -1431,7 +1431,9 @@ fn collect_flex_lines<'a>(
                             // So first item in the line does not contribute a gap to the line length
                             let gap_contribution = if idx == 0 { 0.0 } else { main_axis_gap };
                             line_length += child.hypothetical_outer_size.main(constants.dir) + gap_contribution;
-                            line_length > main_axis_available_space && idx != 0
+                            // (Lumen patch: sums of widths that were measured are off by less than
+                            // a layout unit, 1/64 px.)
+                            line_length > main_axis_available_space + 1.0 / 64.0 && idx != 0
                         })
                         .map(|(idx, _)| idx)
                         .unwrap_or(flex_items.len());
@@ -1701,15 +1703,15 @@ fn determine_container_main_size(
                             // contribution (an inherent-size measure of the item would return it), floored
                             // by the item's main-axis padding+border, so measuring the item can be skipped.
                             // Min/max clamping is applied in the same way as for measured contributions.
+                            // Lumen patch: the limits are of the item without its margins.
                             (_, Some(pref), _) => {
                                 let item_pb_main = item.padding.main_axis_sum(constants.dir)
                                     + item.border.main_axis_sum(constants.dir);
                                 let inner_main_size = pref.max(item_pb_main);
                                 if constants.is_row {
-                                    (inner_main_size + margin_sum).maybe_clamp(style_min, style_max)
+                                    inner_main_size.maybe_clamp(style_min, style_max) + margin_sum
                                 } else {
-                                    (inner_main_size.max(item.flex_basis) + margin_sum)
-                                        .maybe_clamp(style_min, style_max)
+                                    inner_main_size.max(item.flex_basis).maybe_clamp(style_min, style_max) + margin_sum
                                 }
                             }
 
@@ -1809,10 +1811,9 @@ fn determine_container_main_size(
                                 // Ultimately, this was not found by reading the spec, but by trial and error fixing tests to align with Webkit/Firefox output.
                                 // (see the `flex_basis_unconstraint_row` and `flex_basis_uncontraint_column` generated tests which demonstrate this)
                                 if constants.is_row {
-                                    (inner_main_size + margin_sum).maybe_clamp(style_min, style_max)
+                                    inner_main_size.maybe_clamp(style_min, style_max) + margin_sum
                                 } else {
-                                    (inner_main_size.max(item.flex_basis) + margin_sum)
-                                        .maybe_clamp(style_min, style_max)
+                                    inner_main_size.max(item.flex_basis).maybe_clamp(style_min, style_max) + margin_sum
                                 }
                             }
                         };

@@ -210,3 +210,163 @@ fn positioned_button_with_a_ratio() {
     assert_eq!(page.rect("b").width, 300.0);
     assert_eq!(page.rect("b").height, 150.0);
 }
+
+/// The limits of a flex item do not count its margins (the pictures of
+/// Google's consent windows were squeezed).
+#[test]
+fn margins_are_outside_the_limits_of_flex_items() {
+    let page = load(
+        "<!DOCTYPE html><div id=c style='display: flex; flex-direction: column; width: 300px'>\
+         <div id=i style='max-height: 64px; min-height: 40px; margin: 12px 0'>\
+         <p style='height: 60px; margin: 0'></p></div></div>",
+    );
+    assert_eq!(page.rect("i").height, 60.0);
+    assert_eq!(page.rect("c").height, 84.0);
+}
+
+/// Boxes without an area do not make the page scroll (livescore.com).
+#[test]
+fn empty_boxes_add_no_overflow() {
+    let page = |size: &str| {
+        load(&format!(
+            "<!DOCTYPE html><body style='margin: 0'><div style='position: absolute; left: 1340px; {size}'></div>"
+        ))
+    };
+    assert_eq!(
+        page("width: 0; height: 40px").tree.document_size.width,
+        1280.0
+    );
+    assert_eq!(
+        page("width: 30px; height: 0").tree.document_size.width,
+        1280.0
+    );
+    assert_eq!(
+        page("width: 9px; height: 9px").tree.document_size.width,
+        1349.0
+    );
+}
+
+/// A body with its own scroll container (the root has an overflow as well)
+/// keeps what sticks out of it from the document.
+#[test]
+fn a_scrolling_body_holds_its_overflow() {
+    let width = |style: &str| {
+        load(&format!(
+            "<!DOCTYPE html><html style='overflow-x: hidden'><body style='margin: 0; {style}'>\
+             <div style='margin: 0 -35px'>x</div>"
+        ))
+        .tree
+        .document_size
+        .width
+    };
+    assert_eq!(width(""), 1315.0);
+    assert_eq!(width("overflow-x: hidden"), 1280.0);
+}
+
+#[test]
+fn positioned_inputs_with_a_ratio_take_their_size_from_their_insets() {
+    let page = load(
+        "<!DOCTYPE html><div style='position: relative; width: 300px; height: 160px'>\
+         <input id=a style='position: absolute; top: 0; bottom: 0; aspect-ratio: 9/16; padding: 0; border: 0'>\
+         <input id=b style='position: absolute; left: 0; right: 0; aspect-ratio: 2/1; padding: 0; border: 0'></div>",
+    );
+    let size = |id: &str| (page.rect(id).width, page.rect(id).height);
+    assert_eq!(size("a"), (90.0, 160.0));
+    assert_eq!(size("b"), (300.0, 150.0));
+}
+
+/// A box as wide as its content has room for the floats beside its text
+/// (the "[show]" of a table heading), a block below them does not add.
+#[test]
+fn floats_before_text_widen_a_box_that_fits_its_content() {
+    let float = "<span style='float: right; width: 50px; height: 9px'></span>";
+    let width = |html: &str| {
+        load(&format!(
+            "<!DOCTYPE html><div style='display: table'><b id=t style='display: block'>{html}</b></div>"
+        ))
+        .rect("t")
+        .width
+    };
+    let text = width("some words");
+    assert_eq!(width(&format!("{float}some words")), text + 50.0);
+    assert_eq!(width(&format!("some words{float}")), text + 50.0);
+    assert_eq!(
+        width(&format!(
+            "{float}<div style='overflow: hidden'>some words</div>"
+        )),
+        text + 50.0
+    );
+    assert_eq!(width(&format!("{float}<div>some words</div>")), text);
+}
+
+/// Cells ask for a width; a table that is narrower gives them less, down to
+/// their content or `min-width`.
+#[test]
+fn a_table_is_as_wide_as_it_says_whatever_its_cells_ask() {
+    let widths = |cells: &[&str]| {
+        let cells: String = cells
+            .iter()
+            .enumerate()
+            .map(|(i, style)| format!("<td id=c{i} style='padding: 0; {style}'>a"))
+            .collect();
+        let page = load(&format!(
+            "<!DOCTYPE html><table id=t cellspacing=0 style='width: 200px'><tr>{cells}</table>"
+        ));
+        let mut out = vec![page.rect("t").width];
+        out.extend((0..3).map(|i| page.rect(&format!("c{i}")).width));
+        out
+    };
+    let w = "width: 150px";
+    assert_eq!(widths(&["width: 50%", w, w]), [200.0, 100.0, 50.0, 50.0]);
+    let min = "min-width: 80px";
+    assert_eq!(widths(&[min, min, w])[..3], [200.0, 80.0, 80.0]);
+}
+
+/// Widths that were measured add up to the box made for them: the last item
+/// does not wrap.
+#[test]
+fn a_flex_row_as_wide_as_its_items_is_one_line() {
+    for size in [15, 17, 19] {
+        let page = load(&format!(
+            "<!DOCTYPE html><div style='display: inline-flex'><div id=u style='display: flex; flex-wrap: wrap; \
+             column-gap: 1.3em; font-size: {size}px'><b>About</b><b>Academics</b><b id=l>Research & Medicine</b></div></div>"
+        ));
+        assert_eq!(page.rect("l").y, page.rect("u").y, "{size}px");
+    }
+}
+
+#[test]
+fn grid_lines_and_repeats_take_calc() {
+    let page = load(
+        "<!DOCTYPE html><div style='display: grid; width: 400px; grid-template-columns: repeat(calc(2 * 2), 1fr)'>\
+         <p id=a style='grid-column: 1 / span calc(1 + 2)'></p></div>",
+    );
+    assert_eq!(page.rect("a").width, 300.0);
+}
+
+/// The first cell of a right-to-left row is its rightmost one.
+#[test]
+fn cells_go_from_right_to_left() {
+    let page = load("<!DOCTYPE html><table dir=rtl cellspacing=0><tr><td id=a>a<td id=b>b</table>");
+    assert!(page.rect("a").x > page.rect("b").x);
+}
+
+/// `tr::before` is a cell of its own (the row numbers of Wikipedia's lists).
+#[test]
+fn generated_cells_take_a_column() {
+    let page = load(
+        "<!DOCTYPE html><style>td { padding: 0 } tr::before { content: ''; display: table-cell; padding: 0 20px }</style>\
+         <table id=t cellspacing=0><tr><td id=a>a</table>",
+    );
+    assert_eq!(page.rect("a").x, page.rect("t").x + 40.0);
+}
+
+/// Space above the body of a table: `tbody::before`.
+#[test]
+fn generated_rows_take_their_height() {
+    let page = load(
+        "<!DOCTYPE html><style>td { padding: 0 } tbody::before { content: ''; display: block; height: 30px }</style>\
+         <table id=t cellspacing=0><tr><td id=a>a</table>",
+    );
+    assert_eq!(page.rect("a").y, page.rect("t").y + 30.0);
+}

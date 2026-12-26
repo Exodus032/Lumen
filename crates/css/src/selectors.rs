@@ -10,12 +10,19 @@
 //! pseudo-elements `::before ::after ::marker ::first-line ::first-letter`
 //! (recorded on the selector, matched against the originating element).
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 
 use cssparser::{Parser, Token, parse_nth};
-use lumen_common::dom::{Document, ElementData, ElementState, Namespace, NodeId};
+use lumen_common::dom::{
+    Document, ElementData, ElementState, NAME_ATTRIBUTE as F_ATTR, NAME_CLASS as F_CLASS,
+    NAME_ID as F_ID, NAME_TAG as F_TAG, Namespace, NodeId, name_key as feature,
+};
 use lumen_common::style::{Direction, PseudoElement};
 
+use crate::deps::subject_features;
+use crate::index::PreHashed;
 use crate::values::{PResult, fail, lower};
 
 /// Combinator between two compounds (relationship of the *left* compound to
@@ -175,7 +182,7 @@ fn mentions_host(s: &Simple) -> bool {
 /// Whether a simple selector contains `:has()` anywhere (directly or inside
 /// `:not()`/`:is()`/`:nth-child(… of S)`/…), so whether its match can have
 /// been changed by a change inside that `:has()`.
-fn mentions_has(s: &Simple) -> bool {
+pub(crate) fn mentions_has(s: &Simple) -> bool {
     let in_list = |l: &[Selector]| {
         l.iter()
             .any(|sel| sel.compounds.iter().flatten().any(mentions_has))
@@ -972,9 +979,7 @@ fn parse_pseudo(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Pseudo> {
                 "paused" => Simple::Paused,
                 "picture-in-picture" => Simple::CustomState("-lumen-picture".into()),
                 // (No timed text cues are elements.)
-                "volume-locked" | "past" | "future" | "current" => {
-                    Simple::Is(Box::new([]))
-                }
+                "volume-locked" | "past" | "future" | "current" => Simple::Is(Box::new([])),
                 // (Script keeps these with the custom states: `MEDIA_STATES`
                 // in `lazy.js`.)
                 "seeking" => Simple::CustomState("-lumen-seeking".into()),
@@ -1144,7 +1149,13 @@ pub(crate) struct MatchCtx<'a> {
     /// ancestors or siblings. `None`: document-tree rules, where `:host`
     /// never matches.
     pub shadow: Cell<Option<(NodeId, NodeId)>>,
+    /// Searches of `:has()` so far, and what they look in once they are many.
+    searches: Cell<u32>,
+    index: OnceCell<ByFeature>,
 }
+
+/// The elements of a document by [`feature`] of theirs.
+type ByFeature = HashMap<u64, Vec<NodeId>, BuildHasherDefault<PreHashed>>;
 
 enum Res {
     Matched,
@@ -1166,7 +1177,53 @@ impl<'a> MatchCtx<'a> {
             visited_mode: false,
             anchor: Cell::new(None),
             shadow: Cell::new(None),
+            searches: Cell::new(0),
+            index: OnceCell::new(),
         }
+    }
+
+    /// The elements that may match `subject`, in lists: `None`, all.
+    fn candidates(&self, subject: &[Simple]) -> Option<Vec<&[NodeId]>> {
+        /// An index pays off from here on.
+        const MANY: u32 = 3;
+        let state = |bit: u32| u64::from(bit).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5bd1_e995;
+        let n = self.searches.get();
+        if n < MANY {
+            self.searches.set(n + 1);
+            return None;
+        }
+        let index = self.index.get_or_init(|| {
+            let mut index = ByFeature::default();
+            for id in self.doc.ids() {
+                let Some(el) = self.doc.element(id) else {
+                    continue;
+                };
+                let mut add = |f: u64| {
+                    let list = index.entry(f).or_default();
+                    if list.last() != Some(&id) {
+                        list.push(id);
+                    }
+                };
+                add(feature(F_TAG, &el.name));
+                el.id().into_iter().for_each(|i| add(feature(F_ID, i)));
+                el.classes().for_each(|c| add(feature(F_CLASS, c)));
+                (el.attrs.iter()).for_each(|a| add(feature(F_ATTR, &a.name)));
+                (0..ElementState::COUNT as u32)
+                    .filter(|b| el.state.bits() & (1 << b) != 0)
+                    .for_each(|b| add(state(b)));
+            }
+            index
+        });
+        let list = |f: u64| index.get(&f).map_or(&[][..], Vec::as_slice);
+        if let Some(features) = subject_features(subject) {
+            return Some(features.into_iter().map(|(f, _)| list(f)).collect());
+        }
+        subject.iter().find_map(|s| match s {
+            Simple::State(s) if s.bits().count_ones() == 1 => {
+                Some(vec![list(state(s.bits().trailing_zeros()))])
+            }
+            _ => None,
+        })
     }
 
     fn el(&self, id: NodeId) -> &ElementData {
@@ -1406,6 +1463,10 @@ impl<'a> MatchCtx<'a> {
     fn match_has(&self, list: &[Selector], anchor: NodeId) -> bool {
         let prev = self.anchor.replace(Some(anchor));
         let found = list.iter().any(|rel| {
+            // (What matches has the anchor where it belongs.)
+            if let Some(lists) = self.candidates(&rel.compounds[0]) {
+                return lists.into_iter().flatten().any(|&d| self.matches(rel, d));
+            }
             let siblings = rel.combinators.last().is_some_and(|c| c.is_sibling());
             if siblings {
                 let mut cur = self.next_element(anchor);

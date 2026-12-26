@@ -708,6 +708,27 @@ fn radio_groups_are_exclusive_per_form() {
     h.shutdown();
 }
 
+/// Radio buttons nobody named (React Aria's) are no group, but the arrow
+/// keys go from one to the next.
+#[test]
+fn arrow_keys_reach_unnamed_radios() {
+    let radio = |id: &'static str| [("id", id), ("type", "radio")];
+    let doc = page(|b| {
+        b.open("form", &[])
+            .open("input", &radio("r1"))
+            .close()
+            .open("input", &radio("r2"))
+            .close()
+            .close()
+    });
+    let r2 = id(&doc, "r2");
+    let h = plain(doc);
+    named(&h, NamedKey::Tab);
+    named(&h, NamedKey::ArrowDown);
+    assert!(settle(&h).checked.contains(&r2));
+    h.shutdown();
+}
+
 #[test]
 fn labels_forward_clicks() {
     let doc = page(|b| {

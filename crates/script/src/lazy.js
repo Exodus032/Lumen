@@ -2458,6 +2458,8 @@ I.layerIn = (target, x, y) => {
   return [x + s[0], y + s[1]];
 };
 const isRootish = el => el === document.documentElement || el === document.body;
+// (The body measures itself, but in quirks mode.)
+const measuresDocument = el => el === document.documentElement || (el === document.body && document.compatMode === 'BackCompat');
 
 const FOCUSABLE = /^(button|input|select|textarea|iframe)$/;
 // Elements whose `tabIndex` defaults to 0.
@@ -2628,12 +2630,12 @@ getters(Element.prototype, {
     if (s) scrollBox(box, +v || 0, s[1]);
   }],
   scrollWidth() {
-    if (isRootish(this)) return Math.round(N.docSize()[0]);
+    if (measuresDocument(this)) return Math.round(N.docSize()[0]);
     const s = scrollInfoOf(this);
     return s ? Math.round(s[2]) : Math.max(clientSize(this, 3, 'left', 'right'), N.overflowSize(this[ID])[0] || 0);
   },
   scrollHeight() {
-    if (isRootish(this)) return Math.round(N.docSize()[1]);
+    if (measuresDocument(this)) return Math.round(N.docSize()[1]);
     const s = scrollInfoOf(this);
     return s ? Math.round(s[3]) : Math.max(clientSize(this, 4, 'top', 'bottom'), N.overflowSize(this[ID])[1] || 0);
   },
@@ -11223,6 +11225,23 @@ const DATE_TIME = {
   numeric: { fr: ' ', ca: ' ', sk: ' ' },
 };
 const langOf = l => l.split('-', 1)[0];
+// Dates: what else is written another way (`parts`, the components asked for).
+const each = (parts, type, f) => { for (const p of parts) if (p.type === type) p.value = f(p.value); };
+const undotted = v => v.replace(/\.$/, '');
+const afterWeekday = parts => { const i = parts.findIndex(p => p.type === 'weekday'); if (parts[i + 1]?.value === ', ') parts[i + 1].value = ' '; };
+const NEWER = {
+  'en-GB': (parts, c) => { if (c.weekday) afterWeekday(parts); },
+  'en-CA': parts => { each(parts, 'month', undotted); each(parts, 'weekday', undotted); },
+  'en-IN': parts => each(parts, 'literal', v => v === '-' ? ' ' : v),
+  'es-MX': (parts, c) => {
+    const day = c.day && c.year && c.month === 'short';
+    each(parts, 'month', undotted); each(parts, 'dayPeriod', v => v.replace(/\s/, ''));
+    if (day) each(parts, 'literal', v => v === ' de ' ? ' ' : v);
+  },
+  nl: parts => each(parts, 'month', undotted),
+  bg: parts => each(parts, 'literal', v => v.replace(/ ч\.$/, '')),
+  el: afterWeekday,
+};
 // The locale Windows is asked for.
 const asked = l => (/^ar(?:-AE)?$/.test(l) ? `${l}-u-nu-latn` : l === 'ar-SA' ? 'ar-SA-u-ca-gregory' : l);
 
@@ -11356,8 +11375,18 @@ class NumberFormat {
     const flat = Number.isNaN(n) ? B.numParts(s.locale, s.opts, n) : B.numParts(s.locale, s.opts, n);
     for (let i = 0; i < flat.length; i += 2) num.push({ type: flat[i], value: flat[i + 1] });
     const u = UNITS[s.unit] || [s.unit, s.unit, s.unit];
-    const abs = Math.abs(n);
-    const cat = Number.isFinite(abs) ? B.plural(s.locale, '', abs) : 'other';
+    const abs = Math.abs(n), finite = Number.isFinite(abs);
+    const cat = finite ? B.plural(s.locale, '', abs) : 'other';
+    // [before the digits, after them], by plural form.
+    const around = finite && ((s.around ??= {})[cat] ??= B.unitAround(s.locale, s.unit, s.unitDisplay === 'long' ? 'full-name' : s.unitDisplay, abs));
+    if (around.length) {
+      const [, gap, name] = /^(\s*)([^]*)$/.exec(around[1]), before = /^([^]*?)(\s*)$/.exec(around[0]);
+      if (gap) num.push({ type: 'literal', value: gap });
+      if (name) num.push({ type: 'unit', value: name });
+      if (before[2]) num.unshift({ type: 'literal', value: before[2] });
+      if (before[1]) num.unshift({ type: 'unit', value: before[1] });
+      return num;
+    }
     const name = s.unitDisplay === 'long' ? (cat === 'one' ? u[0] : u[1]) : u[2];
     if (s.unitDisplay !== 'narrow') num.push({ type: 'literal', value: ' ' });
     num.push({ type: 'unit', value: name });
@@ -11422,24 +11451,27 @@ class DateTimeFormat {
     // [the name of it, the name Windows knows it by]
     const zone = tz === undefined ? undefined : B.timeZone(tz);
     if (zone === null) throw new RangeError(`Invalid time zone specified: ${tz}`);
-    if (ds === undefined && ts === undefined && !Object.keys(comps).length) {
+    // (Hours of nobody's choice have the digits of the locale.)
+    const preset = ds === undefined && ts === undefined && !Object.keys(comps).length;
+    if (preset) {
       if (defaults !== 'time') Object.assign(comps, { year: 'numeric', month: 'numeric', day: 'numeric' });
       if (defaults !== 'date') Object.assign(comps, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
     }
-    const shown = locale === 'it' && comps.hour && comps.year && comps.month === 'numeric' ? { ...comps, day: '2-digit', month: '2-digit' } : comps;
+    const shown = /^it(?:-IT)?$/.test(locale) && comps.day && comps.year && comps.month === 'numeric' ? { ...comps, day: '2-digit', month: '2-digit' } : comps;
     const map = { year: 'y', month: 'mo', day: 'd', weekday: 'wd', era: 'era', hour: 'h', minute: 'mi', second: 's', fractionalSecondDigits: 'fs', timeZoneName: 'tzn' };
     const pairs = [['ds', ds], ['ts', ts], ['tz', zone?.[1]], ['hc', hc], ['cal', opt(options, 'calendar', undefined)], ['nu', opt(options, 'numberingSystem', undefined)]];
     for (const k of Object.keys(shown)) pairs.push([map[k], shown[k]]);
+    if (preset) pairs.push(['hd', '1']);
     // Between the date and the time.
     const lang = langOf(locale), spelled = ds === 'long' || ds === 'full' || (!ds && comps.month === 'long');
     let join;
     if (spelled) join = lang === 'es' && ds === 'full' ? undefined : DATE_TIME.long[lang];
     else join = DATE_TIME.short[lang] ?? (ds === 'short' || /^(?:numeric|2-digit)$/.test(comps.month) ? DATE_TIME.numeric[lang] : undefined);
     if (locale === 'pt-PT' || /^zh-(?:TW|HK|Hant)/.test(locale)) join = undefined;
-    this[KEY] = { locale, asked: asked(locale), join, ds, ts, comps, tz: zone?.[0], opts: pairStr(pairs) };
+    this[KEY] = { locale, asked: asked(locale), join, newer: NEWER[locale] ?? NEWER[lang], ds, ts, comps, tz: zone?.[0], opts: pairStr(pairs) };
   }
   get format() {
-    const s = this[KEY], f = s.join === undefined ? d => B.date(s.asked, s.opts, this._ms(d)) : d => this.formatToParts(d).map(p => p.value).join('');
+    const s = this[KEY], f = s.join === undefined && !s.newer ? d => B.date(s.asked, s.opts, this._ms(d)) : d => this.formatToParts(d).map(p => p.value).join('');
     Object.defineProperty(this, 'format', { value: f, configurable: true });
     return f;
   }
@@ -11457,6 +11489,7 @@ class DateTimeFormat {
       if (i > 1 && out[i - 1].type === 'literal') out[i - 1].value = out[i - 1].value.replace(/[\s,،-]+$/, '') + s.join;
       else if (i > 0) out.splice(i, 0, { type: 'literal', value: s.join });
     }
+    s.newer?.(out, s.comps);
     return out;
   }
   formatRange(a, b) {

@@ -23,6 +23,66 @@ struct Shared {
     fingerprint: OnceLock<u64>,
 }
 
+/// Some names of custom properties, as bits of a filter: two sets that share
+/// a name share a bit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NameSet(u32);
+
+impl NameSet {
+    pub(crate) const NONE: NameSet = NameSet(0);
+    pub(crate) const ALL: NameSet = NameSet(!0);
+    /// The grid lines' names.
+    pub(crate) const GRID: NameSet = NameSet(1 << 31);
+
+    fn one(name: &str) -> NameSet {
+        let hash = name.bytes().fold(0x811c_9dc5u32, |h, b| {
+            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+        });
+        NameSet(1 << ((hash >> 16) % 31))
+    }
+
+    /// Every custom property that `text`, a value or declarations, names.
+    pub(crate) fn in_text(text: &str) -> NameSet {
+        let mut set = NameSet::NONE;
+        let mut rest = text;
+        while let Some(at) = rest.find("--") {
+            let name = &rest[at..];
+            let end = name
+                .find(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                .unwrap_or(name.len());
+            // (A custom function reads what it likes.)
+            if name[end..].starts_with(['\\', '(']) {
+                return NameSet::ALL;
+            }
+            set |= NameSet::one(&name[..end]);
+            rest = &name[end..];
+        }
+        set
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub(crate) fn meets(self, other: NameSet) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+
+impl std::ops::BitOr for NameSet {
+    type Output = NameSet;
+
+    fn bitor(self, other: NameSet) -> NameSet {
+        NameSet(self.0 | other.0)
+    }
+}
+
+impl std::ops::BitOrAssign for NameSet {
+    fn bitor_assign(&mut self, other: NameSet) {
+        self.0 |= other.0;
+    }
+}
+
 fn entry_hash(name: &str, value: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::hash::DefaultHasher::new();
@@ -88,6 +148,24 @@ impl CustomMap {
         }
     }
 
+    /// The names whose values differ between the two.
+    pub(crate) fn differing(&self, other: &CustomMap) -> NameSet {
+        let shared = |m: &CustomMap| m.shared.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
+        let mut set = NameSet::NONE;
+        let mut look = |name: &Arc<str>| {
+            if self.get(name) != other.get(name) {
+                set |= NameSet::one(name);
+            }
+        };
+        self.own.keys().chain(other.own.keys()).for_each(&mut look);
+        if shared(self) != shared(other) {
+            let maps = [self, other].map(|m| m.shared.as_ref());
+            let names = maps.iter().flatten().flat_map(|s| s.map.keys());
+            names.for_each(&mut look);
+        }
+        set
+    }
+
     /// Hash of the properties, however they are split and ordered.
     pub(crate) fn fingerprint(&self) -> u64 {
         let shared = self.shared.as_ref().map_or(0, |s| {
@@ -118,6 +196,32 @@ impl FromIterator<(Arc<str>, Arc<str>)> for CustomMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_in_text() {
+        let set = NameSet::in_text("calc(var(--a-b) * 2) var(--c, var(--d_1))");
+        for name in ["--a-b", "--c", "--d_1"] {
+            assert!(set.meets(NameSet::one(name)), "{name}");
+        }
+        assert_eq!(set.0.count_ones(), 3);
+        assert_eq!(NameSet::in_text("--f(1px)"), NameSet::ALL);
+        assert_eq!(NameSet::in_text("1px - 2px"), NameSet::NONE);
+    }
+
+    #[test]
+    fn differing_names() {
+        let entries = |v: &str| -> CustomMap {
+            let name = |i: usize| Arc::from(format!("--p{i}"));
+            (0..99).map(|i| (name(i), Arc::from(v))).collect()
+        };
+        let a = entries("x");
+        let mut b = a.clone();
+        assert_eq!(a.differing(&b), NameSet::NONE);
+        b.insert(Arc::from("--p3"), Arc::from("y"));
+        assert_eq!(a.differing(&b), NameSet::one("--p3"));
+        assert_eq!(a.differing(&entries("x")), NameSet::NONE);
+        assert!(a.differing(&entries("y")).meets(NameSet::one("--p98")));
+    }
 
     /// The same properties read and hash the same whether they are shared
     /// or a map's own.

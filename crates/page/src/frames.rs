@@ -117,6 +117,11 @@ impl FrameSpecs {
 }
 
 impl FrameSpec {
+    /// Whether `other` is another document for the same frame.
+    fn same_frame(&self, other: &FrameSpec) -> bool {
+        self.sandbox == other.sandbox && self.plugin == other.plugin
+    }
+
     /// The request of the HTML `<iframe>` or `<frame>` `id` of `doc`; `None` for other
     /// nodes.
     fn read(doc: &lumen_common::dom::Document, id: NodeId) -> Option<FrameSpec> {
@@ -424,10 +429,7 @@ impl FrameSlot {
     /// Whether `spec` is another document for this frame, rather than another
     /// frame.
     fn navigates_to(&self, spec: &FrameSpec) -> bool {
-        self.requested
-            && self.runtime.is_some()
-            && self.spec.sandbox == spec.sandbox
-            && self.spec.plugin == spec.plugin
+        self.requested && self.runtime.is_some() && self.spec.same_frame(spec)
     }
 
     /// Its document is one of `origin`.
@@ -608,9 +610,23 @@ impl Engine {
                     started_or_removed = true;
                     let early = started
                         .iter()
-                        .position(|s| s.element == element && s.spec == spec)
+                        .position(|s| {
+                            s.element == element
+                                && (s.spec == spec || s.spec.same_frame(&spec))
+                        })
                         .map(|i| started.swap_remove(i));
+                    // Script used its empty document and then asked for
+                    // another one.
+                    let renewed = early.as_ref().is_some_and(|s| s.spec != spec);
                     if let Some(started) = &early {
+                        if renewed {
+                            let _ = started.runtime.messages.send(FrameMessage::Renewed {
+                                srcdoc: spec.srcdoc.clone(),
+                                container: Box::new(
+                                    spec.container(&security, state.borrow().doc.csp.clone()),
+                                ),
+                            });
+                        }
                         let to = &started.runtime.commands;
                         let _ = to.send(EngineCommand::SetVisible(env.visible));
                         let _ = to.send(EngineCommand::SetColorScheme(env.color_scheme));
@@ -630,7 +646,7 @@ impl Engine {
                         lazy: spec.loading == "lazy",
                         doc_size: Size::ZERO,
                         a11y: None,
-                        renewed: false,
+                        renewed,
                         replaces: false,
                         guarded: false,
                         in_view: InView::SHOWN,

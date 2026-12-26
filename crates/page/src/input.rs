@@ -325,15 +325,12 @@ impl Engine {
         if !scrolls {
             return false;
         }
-        // Without a scroll container to target the shell scrolls the
-        // document, a frame its own.
+        // Without a scroll container to target the document scrolls.
         let target = self.scroll_key_target();
         let Some(state) = self.state() else {
             return false;
         };
-        if target.is_none() && !state.borrow().frame_bridge.is_frame() {
-            return false;
-        }
+        let is_frame = state.borrow().frame_bridge.is_frame();
         // Chromium's `ScrollableArea::PageStep`: 87.5 % of the scroller's
         // visible height, truncated to whole pixels.
         let visible = target
@@ -367,7 +364,7 @@ impl Engine {
             self.scroll_document_by(dx, dy);
             // What the frame has no room for goes to the page around it, but
             // for Space.
-            return self.scroll != before || key.key == Key::Character(' ');
+            return !is_frame || self.scroll != before || key.key == Key::Character(' ');
         };
         if let Some((dx, dy)) = step {
             let (rx, ry) = match self.state() {
