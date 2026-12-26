@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 const MOST: usize = 4;
 /// Pixels of the smallest one, also as it is shown.
 const LEAST: u64 = 640 * 360;
-/// Of the smallest one that starts the driver.
-const FIRST: u64 = 2560 * 1440;
+/// Of the smallest one that starts the driver: up to 1440p our own decoders
+/// need 60 MB less than the card, from there on the picture counts more.
+const FIRST: u64 = 3840 * 2160;
 /// Of the smallest one that joins others, or whose decoder is as costly.
 const JOINS: u64 = 1920 * 1080;
 /// How often to look whether a game runs.
@@ -258,6 +259,7 @@ mod tests {
             ..wish(1080)
         };
         assert!(places.claim(heavy).is_some());
-        assert!(places.claim(wish(1440)).is_some());
+        assert!(places.claim(wish(1440)).is_none());
+        assert!(places.claim(wish(2160)).is_some());
     }
 }
