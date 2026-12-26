@@ -476,11 +476,7 @@ impl RemoteVideo {
         codec: &Codec,
         card: bool,
     ) -> Option<Result<RemoteVideo, Error>> {
-        let question = if card {
-            OPEN_VIDEO_ON_CARD
-        } else {
-            OPEN_VIDEO
-        };
+        let question = if card { OPEN_VIDEO_ON_CARD } else { OPEN_VIDEO };
         let open = || {
             // (A process that ends right now is no fault of this video.)
             for _ in 0..2 {

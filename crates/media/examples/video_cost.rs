@@ -65,7 +65,11 @@ impl Meter {
 
     /// Megabytes, cycles so far, and whether a graphics driver is loaded.
     fn read(&mut self) -> (f64, f64, bool) {
-        let ids = HELPERS.get().into_iter().flatten().filter_map(|b| b.process_id());
+        let ids = HELPERS
+            .get()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b.process_id());
         let ids: Vec<String> = ids
             .chain([std::process::id()])
             .map(|id| id.to_string())

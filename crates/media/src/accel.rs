@@ -85,8 +85,7 @@ impl Places {
     /// The videos on the card that stay there.
     fn holders(&mut self) -> Vec<Arc<Entry>> {
         let stays = |e: &Arc<Entry>| !e.revoked.load(Ordering::Acquire);
-        self.0
-            .retain(|e| e.upgrade().as_ref().is_some_and(stays));
+        self.0.retain(|e| e.upgrade().as_ref().is_some_and(stays));
         self.0.iter().filter_map(Weak::upgrade).collect()
     }
 
@@ -162,9 +161,10 @@ mod tests {
         assert!(places.claim(LEAST * 2).is_none());
         assert!(!held.iter().any(over));
         let larger = places.claim(LEAST * 6).unwrap();
-        assert_eq!(held.iter().map(over).collect::<Vec<_>>(), [
-            false, true, false, false
-        ]);
+        assert_eq!(
+            held.iter().map(over).collect::<Vec<_>>(),
+            [false, true, false, false]
+        );
         // Whoever ends makes room.
         drop(larger);
         drop(held.remove(0));

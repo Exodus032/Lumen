@@ -26,6 +26,8 @@ pub struct FrameQueue {
     frames: VecDeque<Decoded>,
     /// Another decoder follows soon.
     pub bridges: bool,
+    /// It is there, and has to start while the frames of the old one last.
+    pub starts: bool,
 }
 
 impl FrameQueue {
@@ -33,6 +35,9 @@ impl FrameQueue {
         let (Some(first), Some(last)) = (self.frames.front(), self.frames.back()) else {
             return false;
         };
+        if self.starts {
+            return false;
+        }
         let count = self.frames.len();
         // From one picture to the last one's end.
         let between = (last.frame.pts - first.frame.pts) / (count - 1).max(1) as f64;
@@ -45,6 +50,7 @@ impl FrameQueue {
     }
 
     pub fn push(&mut self, frame: Nv12Frame, opts: Options) {
+        self.starts = false;
         // (In order already, but for streams that do not state how far they
         // reorder.)
         let at = self.frames.iter().rposition(|f| f.frame.pts <= frame.pts);
@@ -72,6 +78,38 @@ impl FrameQueue {
 
     pub fn clear(&mut self) {
         self.frames.clear();
+    }
+}
+
+#[cfg(test)]
+mod changes {
+    use super::*;
+
+    #[test]
+    fn a_new_decoder_starts_while_the_old_frames_last() {
+        let mut queue = FrameQueue {
+            bridges: true,
+            ..FrameQueue::default()
+        };
+        let push = |queue: &mut FrameQueue, i: u32| {
+            let frame = Nv12Frame {
+                pts: f64::from(i) / 60.0,
+                ..Nv12Frame::default()
+            };
+            queue.push(frame, Options::default());
+        };
+        let mut held = 0;
+        while !queue.full() {
+            push(&mut queue, held);
+            held += 1;
+        }
+        assert_eq!(held, 12);
+        queue.bridges = false;
+        assert!(queue.full());
+        queue.starts = true;
+        assert!(!queue.full());
+        push(&mut queue, held);
+        assert!(queue.full());
     }
 }
 

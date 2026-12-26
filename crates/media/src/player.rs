@@ -20,9 +20,9 @@ use lumen_common::tracks::{PixelFormat, TrackSource, VideoFrame, now_us};
 
 use crate::convert::{self, Converter, Nv12Frame, Turn};
 use crate::crypt::{CryptError, Decryptor};
-#[cfg(windows)]
-use crate::decode::VideoDecoder;
 use crate::decode::video_available;
+#[cfg(windows)]
+use crate::decode::{VideoDecoder, Warmth};
 use crate::frame_queue::{Decoded, FrameQueue};
 use crate::idle::{Idle, Use};
 use crate::mime;
@@ -1422,6 +1422,8 @@ struct Card {
     /// It failed: not before this time again.
     after: Option<Instant>,
     failures: u32,
+    /// The card gets ready while the video still plays without it.
+    warmth: Option<Warmth>,
 }
 
 /// A card that failed so often is left alone…
@@ -1450,6 +1452,7 @@ impl Card {
         }
         let claim = crate::accel::claim(codec.size()?)?;
         let decoder = VideoDecoder::on_card(codec, claim);
+        self.warmth = None;
         if decoder.is_none() {
             self.refused = Some(codec.clone());
         }
@@ -1457,13 +1460,23 @@ impl Card {
     }
 
     /// Whether the next keyframe should go to another kind of decoder.
-    fn moves(&self, shared: &Shared, decoder: &VideoDecoder, codec: &Codec) -> bool {
-        match decoder.claim() {
-            Some(claim) => claim.is_over() || shared.encrypted.load(Ordering::Acquire),
-            None => {
-                self.may(shared, codec) && codec.size().is_some_and(crate::accel::has_room)
-            }
+    fn moves(&mut self, shared: &Shared, decoder: &VideoDecoder, codec: &Codec) -> bool {
+        if let Some(claim) = decoder.claim() {
+            return claim.is_over() || shared.encrypted.load(Ordering::Acquire);
         }
+        if !self.may(shared, codec) || !codec.size().is_some_and(crate::accel::has_room) {
+            self.warmth = None;
+            return false;
+        }
+        let warmth = self
+            .warmth
+            .get_or_insert_with(|| VideoDecoder::warm_up(codec));
+        let ready = warmth.ready();
+        if ready == Some(false) {
+            self.warmth = None;
+            self.refused = Some(codec.clone());
+        }
+        ready == Some(true)
     }
 }
 
@@ -1728,9 +1741,7 @@ fn run_decode(
                     resting = true;
                     let surface = &shared.surface.0;
                     let pts = surface.reduced();
-                    let whole = decoder
-                        .as_mut()
-                        .and_then(|decoder| decoder.whole(pts?));
+                    let whole = decoder.as_mut().and_then(|decoder| decoder.whole(pts?));
                     if let Some(frame) = whole {
                         surface.refine(frame);
                     }
@@ -1829,6 +1840,7 @@ fn run_decode(
                         stated = stated_colour(codec);
                         turn = track_turn;
                         decoder = Some(created);
+                        queue.starts = !queue.is_empty();
                         decoder_codec = Some(codec.clone());
                     }
                     Err(error) => {
@@ -1846,10 +1858,11 @@ fn run_decode(
             passed_key &= moves;
             // Too few pictures to bridge the change: at the next keyframe,
             // then in any case.
-            let mut passes_key =
-                moves && next_is_key && playing && !queue.full() && !passed_key;
+            let mut passes_key = moves && next_is_key && playing && !queue.full() && !passed_key;
             passed_key |= passes_key;
-            if (moves && next_is_key && !passes_key) || decoder_codec.as_ref() != track_codec.as_ref() {
+            if (moves && next_is_key && !passes_key)
+                || decoder_codec.as_ref() != track_codec.as_ref()
+            {
                 // `changeType` or another quality: the next samples need a new
                 // decoder. So do they when the video comes to the graphics
                 // card or leaves it. The frames the old one still has come
@@ -1873,8 +1886,8 @@ fn run_decode(
                     // (While it plays, the next one is there soon.)
                     let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
                     let slot = tracks.iter_mut().find(|s| s.kind == Kind::Video);
-                    if let Some(slot) = slot
-                        .filter(|s| !s.buffer.stale(generation) && s.buffer.can_replay(clock))
+                    if let Some(slot) =
+                        slot.filter(|s| !s.buffer.stale(generation) && s.buffer.can_replay(clock))
                     {
                         slot.buffer.replay(clock);
                         drop_until = clock;

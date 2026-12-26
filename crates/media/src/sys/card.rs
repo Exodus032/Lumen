@@ -104,6 +104,31 @@ unsafe impl Send for Card {}
 // SAFETY: as above.
 unsafe impl Sync for Card {}
 
+/// A video's part of the [`Card`].
+struct Shared(ManuallyDrop<Arc<Card>>);
+
+impl std::ops::Deref for Shared {
+    type Target = Card;
+
+    fn deref(&self) -> &Card {
+        &self.0
+    }
+}
+
+impl Drop for Shared {
+    /// The driver takes up to a tenth of a second to end: not on the thread
+    /// that shows pictures.
+    fn drop(&mut self) {
+        // SAFETY: taken once, here.
+        let card = unsafe { ManuallyDrop::take(&mut self.0) };
+        if let Some(card) = Arc::into_inner(card) {
+            let end = std::thread::Builder::new().name("video-card".to_owned());
+            // (Without a thread it ends here.)
+            let _ = end.spawn(move || drop(card));
+        }
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -217,7 +242,7 @@ impl Card {
 
 /// One video's way to the card and back.
 pub struct Reader {
-    card: Arc<Card>,
+    card: Shared,
     failed: AtomicBool,
     /// Textures the processor reads, for the next pictures.
     spare: Mutex<Vec<Staging>>,
@@ -227,15 +252,15 @@ pub struct Reader {
 impl Reader {
     /// An error: decode without the card.
     pub fn open(profile: Profile, size: (u32, u32)) -> std::result::Result<Arc<Reader>, Error> {
-        let card =
-            Card::shared().map_err(|e| Error::Decode(format!("no graphics card for video: {e}")))?;
+        let card = Card::shared()
+            .map_err(|e| Error::Decode(format!("no graphics card for video: {e}")))?;
         if !card.decodes(profile, size) {
             let (width, height) = size;
             let what = format!("the graphics card takes no {profile:?} of {width}x{height}");
             return Err(Error::Decode(what));
         }
         Ok(Arc::new(Reader {
-            card,
+            card: Shared(ManuallyDrop::new(card)),
             failed: AtomicBool::new(false),
             spare: Mutex::default(),
             scaler: Mutex::default(),
@@ -474,9 +499,7 @@ impl CardFrame {
             bottom,
             back: 1,
         };
-        let staging = self
-            .reader
-            .staging(format, (right - left, bottom - top))?;
+        let staging = self.reader.staging(format, (right - left, bottom - top))?;
         // SAFETY: textures of one device and format; the part lies in both.
         unsafe {
             self.reader.card.context.CopySubresourceRegion(

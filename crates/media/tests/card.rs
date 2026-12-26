@@ -51,7 +51,10 @@ fn card() -> Option<Card> {
 fn switch(on: bool) {
     let since = Instant::now();
     while accel::videos() > 0 {
-        assert!(since.elapsed() < Duration::from_secs(10), "it is never free");
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "it is never free"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
     accel::enable(on);
@@ -150,7 +153,10 @@ impl Watched {
             .map(|pair| (pair[1].1.duration_since(pair[0].1), pair[0].0))
             .max();
         let (longest, at) = longest.expect("pictures");
-        eprintln!("longest stand {longest:?} at {at}, {} pictures", numbers.len());
+        eprintln!(
+            "longest stand {longest:?} at {at}, {} pictures",
+            numbers.len()
+        );
         assert!(longest <= most, "picture {at} stood for {longest:?}");
     }
 }

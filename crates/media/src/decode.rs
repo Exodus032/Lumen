@@ -9,10 +9,14 @@
 pub use crate::sys::{AacDecoder, H264Decoder, OpusDecoder, StoreCodec, StoreDecoder};
 
 #[cfg(windows)]
+use std::sync::atomic::{AtomicU8, Ordering};
+#[cfg(windows)]
 use std::sync::{Arc, LazyLock};
 
 use lumen_common::Error;
 
+#[cfg(windows)]
+use crate::accel::Claim;
 use crate::audio::flac::FlacDecoder;
 use crate::audio::mpeg::Mp3Decoder;
 #[cfg(windows)]
@@ -21,15 +25,13 @@ use crate::audio::vorbis::VorbisDecoder;
 use crate::audio::wav::PcmFormat;
 #[cfg(windows)]
 use crate::av1::Av1Decoder;
+#[cfg(windows)]
+use crate::convert::Nv12Frame;
 use crate::mp4::Codec;
 #[cfg(windows)]
 use crate::mp4::Colour;
 #[cfg(windows)]
 use crate::remote::{self, Loss, Probe, RemoteAudio, RemoteVideo};
-#[cfg(windows)]
-use crate::accel::Claim;
-#[cfg(windows)]
-use crate::convert::Nv12Frame;
 #[cfg(windows)]
 use crate::sys::card::{Pipe, Profile, Reader};
 
@@ -216,6 +218,31 @@ pub struct VideoDecoder {
     reads: Reads,
 }
 
+/// [`VideoDecoder::warm_up`]: the card stays ready until this is dropped.
+#[cfg(windows)]
+pub struct Warmth {
+    state: Arc<AtomicU8>,
+    _until: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(windows)]
+const PENDING: u8 = 0;
+#[cfg(windows)]
+const READY: u8 = 1;
+#[cfg(windows)]
+const REFUSED: u8 = 2;
+
+#[cfg(windows)]
+impl Warmth {
+    /// Whether the card takes the video, once that is known.
+    pub fn ready(&self) -> Option<bool> {
+        match self.state.load(Ordering::Acquire) {
+            PENDING => None,
+            state => Some(state == READY),
+        }
+    }
+}
+
 #[cfg(windows)]
 enum Engine {
     H264(H264Decoder),
@@ -253,6 +280,37 @@ impl VideoDecoder {
         };
         decoder.claim = Some(claim);
         Some(decoder)
+    }
+
+    /// Have the card ready for `codec`, so that [`Self::on_card`] takes no
+    /// time: a process may have to start, and a driver.
+    pub fn warm_up(codec: &Codec) -> Warmth {
+        let (codec, state) = (codec.clone(), Arc::new(AtomicU8::new(PENDING)));
+        let (until, over) = std::sync::mpsc::channel::<()>();
+        let told = Arc::clone(&state);
+        let run = move || {
+            let decoder = match RemoteVideo::open_on_card(&codec) {
+                Some(remote) => {
+                    remote.map(|remote| VideoDecoder::with(&codec, Engine::Remote(remote), None))
+                }
+                None => VideoDecoder::on_card_here(&codec),
+            };
+            let end = if decoder.is_ok() { READY } else { REFUSED };
+            told.store(end, Ordering::Release);
+            // (It keeps the card awake.)
+            let _ = over.recv();
+        };
+        if std::thread::Builder::new()
+            .name("video-card".to_owned())
+            .spawn(run)
+            .is_err()
+        {
+            state.store(REFUSED, Ordering::Release);
+        }
+        Warmth {
+            state,
+            _until: until,
+        }
     }
 
     /// [`Self::on_card`] in this process.
