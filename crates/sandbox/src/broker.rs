@@ -264,12 +264,13 @@ impl Broker {
                 Some(helper) if !helper.process.ended() => helper.clone(),
                 _ => {
                     state.idle.clear();
-                    let helper = Helper::start(&self.program, self.role).map_err(|e| {
-                        let here = self.fallback == Fallback::Here && self.starts() == 0;
-                        self.given_up.store(here, Ordering::Release);
-                        (self.on_failure)(self.role, here, &e);
-                        Failure::Unavailable
-                    })?;
+                    let helper =
+                        Helper::start(&sys::where_now(&self.program), self.role).map_err(|e| {
+                            let here = self.fallback == Fallback::Here && self.starts() == 0;
+                            self.given_up.store(here, Ordering::Release);
+                            (self.on_failure)(self.role, here, &e);
+                            Failure::Unavailable
+                        })?;
                     let helper = Arc::new(helper);
                     self.starts.fetch_add(1, Ordering::Relaxed);
                     if state.helper.replace(helper.clone()).is_none() {

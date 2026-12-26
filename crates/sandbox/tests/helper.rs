@@ -20,6 +20,8 @@ fn main() {
     println!("only the cause of a crash fails: ok");
     browser::lies_end_the_helper();
     println!("lies end the helper: ok");
+    browser::an_update_changes_nothing();
+    println!("an update changes nothing: ok");
     browser::no_helper_at_all();
     println!("no helper at all: ok");
 }
@@ -246,6 +248,19 @@ mod browser {
         });
         // (Those that met others were tried once more, alone.)
         assert!(broker.starts() >= 5, "{} starts", broker.starts());
+    }
+
+    /// The program was moved away for a new one since it started: the helpers
+    /// are of the old one.
+    pub fn an_update_changes_nothing() {
+        let own = std::env::current_exe().unwrap();
+        let away = own.with_extension("old");
+        std::fs::rename(&own, &away).unwrap();
+        std::fs::write(&own, b"the next version").unwrap();
+        let answer = broker(Role::Pictures).ask(|s| echo(s, b"still here"));
+        std::fs::remove_file(&own).unwrap();
+        std::fs::rename(&away, &own).unwrap();
+        assert_eq!(answer, Ok(b"still here".to_vec()));
     }
 
     /// The role, and whether the browser decodes instead.
