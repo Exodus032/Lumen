@@ -410,6 +410,10 @@ struct Subject<'s> {
     /// The selector being walked is the outermost one itself, not one
     /// inside its `:is()`, `:not()`, ….
     outermost: bool,
+    /// The compound of the outermost selector whose element the subject of
+    /// the one being walked is (`.b:not(:has(.c))` in `.a > .b:not(…) > p`);
+    /// [`SelRef::ANY`]: another element.
+    same: u32,
     /// The compound holding the `:has()` this subject is inside of (a
     /// dependency of its inner selector), if any.
     anc: Option<u32>,
@@ -756,6 +760,7 @@ impl Deps {
                     sel: si as u32,
                     exact: checkable(s),
                     outermost: true,
+                    same: SelRef::ANY,
                     anc: None,
                     anc_sibling: false,
                 };
@@ -781,6 +786,7 @@ impl Deps {
                                     sel: 0,
                                     exact: false,
                                     outermost: true,
+                                    same: SelRef::ANY,
                                     anc: None,
                                     anc_sibling: false,
                                 },
@@ -982,9 +988,16 @@ impl Deps {
         entry: Entry<'_>,
     ) {
         let outer = subject;
+        // The compound of the outermost selector with the same element.
+        let same = match ci {
+            _ if outer.outermost => ci,
+            0 => outer.same,
+            _ => SelRef::ANY,
+        };
         // Of the selectors inside `s`.
         let subject = Subject {
             outermost: false,
+            same: SelRef::ANY,
             ..outer
         };
         match s {
@@ -1046,7 +1059,7 @@ impl Deps {
             }
             Simple::Not(list) | Simple::Is(list) => {
                 for s in list.iter() {
-                    self.walk(s, p, subject, entry);
+                    self.walk(s, p, Subject { same, ..subject }, entry);
                 }
             }
             // Matched against the host's tree.
@@ -1071,11 +1084,10 @@ impl Deps {
                     // `:has()` in an ancestor/sibling compound: a change
                     // inside it can turn the match on or off for the
                     // anchor's subjects (see `Marker::mark_has_anc`).
-                    let compound = if outer.outermost { ci } else { SelRef::ANY };
                     for s in list.iter() {
                         let lead = s.compounds.len().saturating_sub(2);
                         let sub = Subject {
-                            anc: Some(compound),
+                            anc: Some(same),
                             anc_sibling: s.combinators.get(lead).is_some_and(|c| c.is_sibling()),
                             ..subject
                         };
@@ -1087,7 +1099,7 @@ impl Deps {
                                 rule: subject.rule,
                                 sel: subject.sel,
                                 exact: false,
-                                compound,
+                                compound: same,
                                 sibling: sub.anc_sibling,
                                 struct_check: false,
                             },

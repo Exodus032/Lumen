@@ -803,6 +803,49 @@ fn restyle_equals_full_recompute_randomized() {
     );
 }
 
+/// `:has()` inside `:is()` and `:not()`, each rule on its own: others in the
+/// same sheet would mark what one of them forgets.
+#[test]
+fn nested_has_restyles_equal_a_full_recompute() {
+    let engine = CssEngine::new();
+    let m = media(800.0, ColorScheme::Light);
+    for selector in [
+        ".a:not(:has(.b)) > :not(.c)",
+        ".a:not(:has(> .b)) .c",
+        ".a:not(:has(+ .b)) *",
+        ".a:is(:has(.b), .c) + *",
+        ".a:has(.c) > .b:not(:has(span)) > :not(em)",
+        ":is(.a > .b:has(.c)) *",
+        ":is(.a .b:not(:has([data-x])) > .c)",
+        ":is(.a:not(:has(.b > .c)) > :not(.b))::after",
+        ":not(:is(.a:has(.b), .c)) > .b",
+        ":is(:not(:has(.a)), .b) > span",
+        ".a:not(:is(.b:has(:hover))) :first-child",
+        "div:not(:is(:not(:has(.a)))) > *",
+    ] {
+        let s = sheets(
+            &engine,
+            &[&format!("{selector} {{ content: 'x'; padding-left: 3px }}")],
+        );
+        for seed in 0..60u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut doc = random_doc(&mut rng);
+            let mut map = compute(&engine, &doc, &s, &m);
+            doc.set_change_tracking(true);
+            for step in 0..6 {
+                for _ in 0..1 + rng.below(3) {
+                    mutate(&mut doc, &mut rng);
+                }
+                let changes = doc.take_changes();
+                restyle(&engine, &doc, &s, &m, &mut map, &changes);
+                let fresh = compute(&engine, &doc, &s, &m);
+                let context = format!("{selector} seed {seed} step {step}");
+                assert_same(&doc, &map, &fresh, &context);
+            }
+        }
+    }
+}
+
 /// Sheets the sheet-set property test inserts and removes (with the
 /// document's own [`PROPERTY_CSS`]).
 const SHEET_POOL: &[&str] = &[

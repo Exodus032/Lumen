@@ -8342,7 +8342,8 @@ mod tests {
         let sheets = vec![engine.parse_stylesheet(
             ":is(.a .b > .c:has(.d)) { padding-left: 5px } \
              :is(.a .b > .c:has(.d))::after { content: 'x' } \
-             :is(.p:not(:has(.x > .e)) > .c) { margin-left: 7px }",
+             :is(.p:not(:has(.x > .e)) > .c) { margin-left: 7px } \
+             .g:not(:has(.d)) > :not(.f) { margin-right: 9px }",
             &base,
             &[],
         )];
@@ -8357,6 +8358,8 @@ mod tests {
         let b = add(html, "b");
         let c = add(b, "c");
         let others: Vec<NodeId> = (0..100).map(|_| add(b, "other")).collect();
+        let g = add(b, "g");
+        let deep = add(g, "h");
         doc.set_change_tracking(true);
         let media = MediaContext {
             viewport: Size::new(800.0, 600.0),
@@ -8409,6 +8412,11 @@ mod tests {
         assert_eq!(class(others[50], "x other"), set);
         let inside = others[51];
         assert_eq!(class(inside, "e"), set);
+        // The one the `:has()` is about is named outside of the `:not()`.
+        let right = |map: &StyleMap| map.get(deep).unwrap().margin.right.clone();
+        let set = right(&map);
+        put(&mut doc, &mut map, deep, "d");
+        assert_ne!(right(&map), set);
     }
 
     #[test]
