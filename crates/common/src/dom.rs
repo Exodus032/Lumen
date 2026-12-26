@@ -1115,7 +1115,7 @@ impl Document {
     /// Mutable access to a node's payload (links stay private). **Not
     /// recorded** in the change log: for tree builders (parser, fakes) only.
     pub fn node_mut(&mut self, id: NodeId) -> &mut Node {
-        self.lookup.clear();
+        self.lookup.changed(id);
         &mut self.nodes[id.index()]
     }
 
@@ -1183,18 +1183,12 @@ impl Document {
         ) {
             self.tree_version += 1;
         }
-        // (Building a detached tree leaves what is known of the document's.)
-        if self.lookup.in_use() {
-            let changed = match &change {
-                DomChange::Children { parent } => Some(*parent),
-                DomChange::Attribute { element, name, .. } => {
-                    matches!(&**name, "id" | "class").then_some(*element)
-                }
-                _ => None,
-            };
-            if changed.is_some_and(|id| self.is_connected(id)) {
-                self.lookup.clear();
+        match &change {
+            DomChange::Children { parent } => self.lookup.changed(*parent),
+            DomChange::Attribute { element, name, .. } if matches!(&**name, "id" | "class") => {
+                self.lookup.changed(*element);
             }
+            _ => {}
         }
         if self.changes.is_none() {
             return;

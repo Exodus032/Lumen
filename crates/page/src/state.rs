@@ -244,6 +244,8 @@ pub(crate) struct DocState {
     /// fragments or scroll state change ([`Self::geometry_changed`]).
     pub(crate) geometry: GeometryTables,
     /// See [`Self::snap_areas`]; of the same layout and styles.
+    /// The user typed or chose something ([`EngineEvent::Entered`]).
+    pub(crate) entered: bool,
     pub(crate) snap_areas: std::cell::OnceCell<Vec<(u32, Option<NodeId>)>>,
     pub images: ImageMap,
     /// Media surfaces of this document's `<video>`/`<audio>` elements
@@ -723,6 +725,7 @@ impl DocState {
             layout: LayoutTree::default(),
             geometry: GeometryTables::default(),
             snap_areas: Default::default(),
+            entered: false,
             // Pre-decoded images (image documents) are kept as they are.
             image_srcs: HashMap::new(),
             images,

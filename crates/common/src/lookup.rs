@@ -117,8 +117,8 @@ impl Index {
     }
 }
 
-/// The index of a document, if it has one, and what walks have cost since its
-/// tree changed.
+/// The index of a document, if it has one, and what walks have cost since the
+/// last one.
 #[derive(Debug, Default)]
 pub(crate) struct Lookup {
     index: OnceLock<Index>,
@@ -133,14 +133,12 @@ impl Clone for Lookup {
 }
 
 impl Lookup {
-    /// Whether there is anything to [`Self::clear`].
-    pub(crate) fn in_use(&mut self) -> bool {
-        *self.walked.get_mut() != 0
-    }
-
-    /// The tree, an `id` or a `class` changed.
-    pub(crate) fn clear(&mut self) {
-        *self = Lookup::default();
+    /// The children, `id` or `class` of `node` changed. (Building a tree that
+    /// is not in the document leaves the index right.)
+    pub(crate) fn changed(&mut self, node: NodeId) {
+        if (self.index.get()).is_some_and(|index| index.place(node).is_some()) {
+            *self = Lookup::default();
+        }
     }
 }
 
@@ -189,11 +187,10 @@ impl Document {
             }
         }
         if !keys.is_empty() {
-            // (At least 1: `Lookup::in_use`.)
             let walked = lookup.walked.load(Ordering::Relaxed);
             lookup
                 .walked
-                .store(walked.saturating_add(seen.max(1)), Ordering::Relaxed);
+                .store(walked.saturating_add(seen), Ordering::Relaxed);
         }
     }
 

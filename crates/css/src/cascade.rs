@@ -935,7 +935,6 @@ pub(crate) fn run(
         });
     }
     drop(t);
-    drop(rules);
     *styles.engine_data() = Some(Box::new(DocCache {
         sheets: sheet_ids,
         author,
@@ -8404,7 +8403,7 @@ mod tests {
             let changes = doc.take_changes();
             engine.restyle(&input(&doc, &sheets, &media), &mut map, &changes);
             assert!(styled() < 10, "no whole-document restyle");
-            map.get(c).unwrap().margin.left.clone()
+            map.get(c).unwrap().margin.left
         };
         let none = class(others[50], "x");
         let set = class(b, "b p");
@@ -8413,7 +8412,7 @@ mod tests {
         let inside = others[51];
         assert_eq!(class(inside, "e"), set);
         // The one the `:has()` is about is named outside of the `:not()`.
-        let right = |map: &StyleMap| map.get(deep).unwrap().margin.right.clone();
+        let right = |map: &StyleMap| map.get(deep).unwrap().margin.right;
         let set = right(&map);
         put(&mut doc, &mut map, deep, "d");
         assert_ne!(right(&map), set);
