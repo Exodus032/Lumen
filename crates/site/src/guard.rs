@@ -4,7 +4,7 @@
 use lumen_common::autofill::AutofillEvent;
 use lumen_common::msg::EngineEvent;
 use lumen_common::net::{
-    Client, Initiator, Request, ResponseHead, Source, Tainting, is_internal_page,
+    Client, Destination, Initiator, Request, ResponseHead, Source, Tainting, is_internal_page,
 };
 use lumen_common::permissions::NotificationAction;
 use lumen_common::{Origin, Url, site};
@@ -118,6 +118,24 @@ pub fn may_say(site: &Site, event: &EngineEvent) -> bool {
 
 /// Make `request` one the process may make, or refuse it.
 pub fn admit(site: &Site, request: &mut Request, tops: impl Fn(&Url) -> bool) -> bool {
+    // Documents are the browser's to fetch: it decides which process gets
+    // them.
+    !request.destination.is_navigation() && may_ask(site, request, tops)
+}
+
+/// As [`admit`], for the document of a frame: the browser fetches it, and the
+/// process gets it if it is one of its site ([`keeps_frame`]).
+pub fn admit_frame(site: &Site, request: &mut Request, tops: impl Fn(&Url) -> bool) -> bool {
+    request.destination == Destination::Frame && may_ask(site, request, tops)
+}
+
+/// Whether the document of a frame that came from `last` stays in the process
+/// that asked for it.
+pub fn keeps_frame(site: &Site, last: &Url) -> bool {
+    site.has(last) || !matches!(last.scheme(), "http" | "https" | "file")
+}
+
+fn may_ask(site: &Site, request: &mut Request, tops: impl Fn(&Url) -> bool) -> bool {
     match &request.initiator {
         Initiator::Origin(source) => {
             if source.origin.is_tuple() && !site.has_origin(source) {
@@ -137,11 +155,6 @@ pub fn admit(site: &Site, request: &mut Request, tops: impl Fn(&Url) -> bool) ->
         "file" if *site == Site::Files => {}
         _ => return false,
     }
-    // Documents are the browser's to fetch: it decides which process gets
-    // them.
-    if request.destination.is_navigation() {
-        return false;
-    }
     match &request.top_level {
         Some(top) if tops(top) => {}
         // Nobody's request (no cookies of a first party).
@@ -150,8 +163,6 @@ pub fn admit(site: &Site, request: &mut Request, tops: impl Fn(&Url) -> bool) ->
             request.cross_site_ancestor = true;
         }
     }
-    // (Said by the engine, but only the user's own choice counts.)
-    request.sandboxed = false;
     true
 }
 
@@ -230,8 +241,6 @@ pub fn hides(head: &ResponseHead, start: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use lumen_common::net::Destination;
-
     use super::*;
 
     fn url(s: &str) -> Url {
@@ -285,6 +294,13 @@ mod tests {
         let mut page = from("https://a.test/");
         page.destination = Destination::Document;
         assert!(!admit(&own, &mut page, tops));
+        assert!(!admit_frame(&own, &mut page, tops));
+        page.destination = Destination::Frame;
+        assert!(!admit(&own, &mut page, tops));
+        assert!(admit_frame(&own, &mut page, tops));
+        // … of which it gets only those of its own site.
+        assert!(keeps_frame(&own, &url("https://x.a.test/f")));
+        assert!(!keeps_frame(&own, &url("https://b.test/f")));
         // A first party it is not under: a stranger's request.
         let mut lied = from("https://a.test/");
         lied.top_level = Some(url("https://bank.test/"));

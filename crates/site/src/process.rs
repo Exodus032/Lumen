@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use lumen_common::Url;
 use lumen_common::msg::{EngineCommand, EngineEvent};
-use lumen_common::net::{Destination, Fetcher};
+use lumen_common::net::{Destination, Fetcher, Request};
 use lumen_sandbox::partner::{Inbox, Outbox, Partner};
 
 use crate::fetch::{Ask, Network};
@@ -57,6 +57,9 @@ struct Tenants {
 /// The numbers a process gives to the engines of windows its pages open begin
 /// at 1, the browser's here.
 const OURS: u64 = 1 << 32;
+
+/// Said in place of a frame's document of another site.
+const ELSEWHERE: &str = "This frame's site has a process of its own.";
 
 struct Bench(Weak<Process>);
 
@@ -239,7 +242,39 @@ impl Process {
             }
             return;
         }
+        if let Ask::Fetch { request, .. } = &ask
+            && request.destination == Destination::Frame
+            && let Ask::Fetch { id, request } = ask
+        {
+            return self.frame(network, id, *request);
+        }
         network.asked(ask);
+    }
+
+    /// The document of a frame. The process learns of one of another site
+    /// only that it is not here.
+    fn frame(self: &Arc<Process>, network: &Network, id: u64, mut request: Request) {
+        if !network.admits_frame(&mut request) {
+            let refused = lumen_common::Error::Blocked(guard::REFUSED.to_owned());
+            return network.answer(id, Err(refused), None);
+        }
+        let (own, fetcher) = (Arc::downgrade(self), network.fetcher());
+        let _ = std::thread::Builder::new()
+            .name("lumen-document".to_owned())
+            .stack_size(1 << 20)
+            .spawn(move || {
+                let mut response = fetcher.fetch(&request);
+                let timing = fetcher.timing(&request);
+                let Some(process) = own.upgrade() else { return };
+                if let Ok(document) = &response
+                    && !guard::keeps_frame(&process.site, &document.url)
+                {
+                    response = Err(lumen_common::Error::Blocked(ELSEWHERE.to_owned()));
+                }
+                if let Some(network) = process.network() {
+                    network.answer(id, response, timing);
+                }
+            });
     }
 
     fn lost(self: &Arc<Process>) {

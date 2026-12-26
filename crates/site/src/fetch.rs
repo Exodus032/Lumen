@@ -573,6 +573,15 @@ impl Network {
         }
     }
 
+    pub fn fetcher(&self) -> Arc<dyn Fetcher> {
+        Arc::clone(&self.fetcher)
+    }
+
+    /// See [`guard::admit_frame`].
+    pub fn admits_frame(&self, request: &mut Request) -> bool {
+        guard::admit_frame(&self.site, request, &*self.tops)
+    }
+
     fn tell(&self, tell: Tell) {
         (self.send)(tell);
     }
