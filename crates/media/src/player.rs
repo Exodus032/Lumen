@@ -1723,7 +1723,9 @@ fn run_decode(
 
             waits = false;
             if decoder.is_none() && permit.is_none() && track_codec.is_some() {
-                permit = Permit::take(now);
+                let (width, height) = shared.video_size().unwrap_or_default();
+                let pixels = u64::from(width) * u64::from(height);
+                permit = Permit::take(now, pixels, shared.surface.shared().awaited());
                 waits = permit.is_none();
             }
             if decoder.is_none()

@@ -230,7 +230,12 @@ impl SharedSurface {
 
     /// The picture that was let go has to come back.
     pub fn missed(&self) -> bool {
-        self.gone() && (self.near.load(Ordering::Acquire) || self.recalled.load(Ordering::Acquire))
+        self.gone() && self.awaited()
+    }
+
+    /// Near the viewport, or somebody waits for the picture.
+    pub fn awaited(&self) -> bool {
+        self.near.load(Ordering::Acquire) || self.recalled.load(Ordering::Acquire)
     }
 
     /// Publish a decoded frame. Returns one the decoder may use again.

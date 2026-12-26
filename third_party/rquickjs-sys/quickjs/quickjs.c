@@ -423,6 +423,7 @@ struct JSRuntime {
     uint32_t gc_queue_pos;
     JSGCPhaseEnum gc_phase : 8;
     size_t malloc_gc_threshold;
+    size_t malloc_gc_left; /* Lumen patch: what the last collection left */
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     struct list_head string_list; /* list of JSString.link */
 #endif
@@ -8383,6 +8384,25 @@ void JS_RunGC(JSRuntime *rt)
 
     /* free the GC objects in a cycle */
     gc_free_cycles(rt);
+
+    /* Lumen patch: a heap that shrank (a page after loading) does not wait
+       for as much garbage as it had at its largest. */
+    size_t size = rt->malloc_state.malloc_size, limit = size + (size >> 1);
+    rt->malloc_gc_left = size;
+    if (limit < 2 << 20)
+        limit = 2 << 20;
+    if (rt->malloc_gc_threshold != (size_t)-1 && rt->malloc_gc_threshold > limit)
+        rt->malloc_gc_threshold = limit;
+}
+
+/* Lumen patch: bytes that came since the last collection, and what that
+   left. */
+JS_EXTERN size_t JS_GetHeapGrowth(JSRuntime *rt, size_t *left);
+size_t JS_GetHeapGrowth(JSRuntime *rt, size_t *left)
+{
+    size_t size = rt->malloc_state.malloc_size;
+    *left = rt->malloc_gc_left;
+    return size > rt->malloc_gc_left ? size - rt->malloc_gc_left : 0;
 }
 
 /* Return false if not an object or if the object has already been

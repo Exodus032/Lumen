@@ -104,6 +104,9 @@ const INPUT_GC_MAX_COST: Duration = Duration::from_millis(60);
 /// heap) would.
 pub(crate) const POST_LOAD_GC_DELAY: Duration = Duration::from_secs(2);
 
+/// How often to look whether the script heap grew. (A page that does nothing
+/// has no turns, and is not looked at.)
+const GC_LOOK_INTERVAL: Duration = Duration::from_secs(5);
 /// A scheduled collection waits until no input arrived for this long.
 const GC_INPUT_QUIET: Duration = Duration::from_millis(500);
 /// The window `load` event waits for child frames' loads, but at most this
@@ -524,6 +527,8 @@ pub(crate) struct Engine {
     /// schedule one while collections are cheap (a YouTube-sized heap takes
     /// seconds per full collection; QuickJS's own threshold still runs).
     gc_cost: Duration,
+    /// When to look next whether the script heap grew (`GC_LOOK_INTERVAL`).
+    gc_look: Option<Instant>,
     pub last_raf: Option<Instant>,
     /// For the next document: [`DocState::activated_before`].
     pub activated_before: bool,
@@ -729,6 +734,7 @@ impl Engine {
             gc_at: None,
             last_input: None,
             gc_cost: Duration::ZERO,
+            gc_look: None,
             last_raf: None,
             activated_before: false,
             canvases_seen: None,
@@ -1812,6 +1818,16 @@ impl Engine {
     }
 
     fn scheduled_collection(&mut self, now: Instant) {
+        if self.gc_at.is_none()
+            && self.gc_look.is_none_or(|at| at <= now)
+            && let Content::Page(page) = &self.content
+            && let Some(script) = &page.script
+        {
+            self.gc_look = Some(now + GC_LOOK_INTERVAL);
+            if script.borrow().heap_grew() {
+                self.gc_at = Some(now);
+            }
+        }
         // A collection (hundreds of ms on app-sized heaps) never runs
         // while the user is moving, scrolling or typing.
         if let (Some(at), Some(input)) = (self.gc_at, self.last_input)

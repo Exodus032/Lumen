@@ -1942,6 +1942,13 @@ pub trait ScriptContext {
     /// Run a full garbage collection (tab hidden, memory pressure).
     fn collect_garbage(&mut self);
 
+    /// Whether so much came to the heap since the last collection that the
+    /// next quiet moment should have one. The engine by itself waits until
+    /// a heap is half as large again.
+    fn heap_grew(&self) -> bool {
+        false
+    }
+
     /// Collect what loading the page left behind, unless the heap is so
     /// large that this stalls the page (it was collected while it grew, and
     /// the engine collects again a little later).

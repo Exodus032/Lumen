@@ -3192,6 +3192,11 @@ impl Ctx<'_> {
         if rect.is_empty() || !opacity.is_finite() || opacity <= 0.0 {
             return;
         }
+        // (Whoever asks a surface for its picture says that somebody looks:
+        // a decoder would run for a video far below the screen.)
+        if self.map(rect).bounds().intersect(clip.rect).is_empty() {
+            return;
+        }
         let fitted = |(width, height): (u32, u32)| {
             object_fit_rect(*rect, (width as f32, height as f32), fit, position)
         };

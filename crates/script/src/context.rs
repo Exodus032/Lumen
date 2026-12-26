@@ -1294,6 +1294,17 @@ fn run_bytecode<'js>(ctx: &Ctx<'js>, obj: rquickjs::qjs::JSValue) -> rquickjs::R
     }
 }
 
+/// Growth of a heap that is worth a collection in between
+/// ([`ScriptContext::heap_grew`]), and how often there is one.
+const GROWN_HEAP: usize = 24 << 20;
+const GROWN_HEAP_GC_INTERVAL: Duration = Duration::from_secs(20);
+
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    // (Not in the generated bindings: `README-patch.md` of rquickjs-sys.)
+    fn JS_GetHeapGrowth(rt: *mut rquickjs::qjs::JSRuntime, left: *mut usize) -> usize;
+}
+
 /// Heaps beyond 2/3 of this are not collected at the end of a load: that
 /// takes 100 ms and more.
 const LOAD_GC_MAX_THRESHOLD: rquickjs::qjs::size_t = 36 << 20;
@@ -2198,6 +2209,22 @@ impl ScriptContext for JsContext {
             self.runtime.run_gc();
         }
         collected.set(Some((realm, Instant::now())));
+    }
+
+    fn heap_grew(&self) -> bool {
+        let collected = self.shared.realms.collected.get();
+        if collected.is_some_and(|(_, at)| at.elapsed() < GROWN_HEAP_GC_INTERVAL) {
+            return false;
+        }
+        let mut left = 0;
+        // SAFETY: the context and its runtime are alive; the call only reads
+        // two numbers.
+        #[allow(unsafe_code)]
+        let growth = unsafe {
+            let raw = self.context.as_raw().as_ptr();
+            JS_GetHeapGrowth(rquickjs::qjs::JS_GetRuntime(raw), &mut left)
+        };
+        growth > GROWN_HEAP.max(left / 8)
     }
 
     fn collect_load_garbage(&mut self) {
