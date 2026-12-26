@@ -50,7 +50,7 @@ use crate::natives::{
     stream_head_result, url_parts, url_set,
 };
 use crate::net::{self, ScriptRequest, ScriptResponse};
-use crate::shared::{NetRealm, NetState, SocketState, Timers};
+use crate::shared::{NetRealm, NetState, Pace, SocketState, Timers};
 
 /// The dedicated-worker global prelude (`worker.js`).
 const WORKER_PRELUDE: &str = include_str!("worker.js");
@@ -1277,7 +1277,7 @@ impl WorkerThread {
                 .shared
                 .timers
                 .borrow()
-                .next_due(true)
+                .next_due(Pace::Full)
                 .is_some_and(|due| due <= now)
             {
                 self.entry(|ctx, i| self.run_timers(ctx, i, now));
@@ -1376,7 +1376,7 @@ impl WorkerThread {
     /// from a helper thread.
     fn wait_duration(&self) -> Option<Duration> {
         let now = Instant::now();
-        let at = self.shared.timers.borrow().next_due(true)?;
+        let at = self.shared.timers.borrow().next_due(Pace::Full)?;
         Some(at.saturating_duration_since(now))
     }
 }
@@ -1676,7 +1676,7 @@ impl WorkerThread {
             if s.interrupted.get() {
                 break;
             }
-            let Some(timer) = s.timers.borrow_mut().pop_due(now, limit, true) else {
+            let Some(timer) = s.timers.borrow_mut().pop_due(now, limit, Pace::Full) else {
                 break;
             };
             {
