@@ -159,7 +159,11 @@ impl FrameSpec {
             srcdoc,
             name: el.attr("name").unwrap_or("").to_owned(),
             sandbox: attr("sandbox").map(Sandbox::parse).unwrap_or_default(),
-            allow: attr("allow").map(str::to_owned),
+            allow: match attr("allowfullscreen").or(attr("webkitallowfullscreen")) {
+                // (Listed last: `allow` knows better.)
+                Some(_) => Some(format!("{}; fullscreen *", attr("allow").unwrap_or(""))),
+                None => attr("allow").map(str::to_owned),
+            },
             referrer: attr("referrerpolicy").and_then(ReferrerPolicy::parse),
             loading: attr("loading").unwrap_or("").trim().to_ascii_lowercase(),
             plugin: false,
@@ -1174,6 +1178,32 @@ impl Engine {
                     self.pointer.lock_frame = Some(element);
                 }
                 self.emit(EngineEvent::PointerLock(wanted));
+            }
+            EngineEvent::Fullscreen(true) => {
+                self.pointer.full_frame = Some(element);
+                if let Some(state) = self.state() {
+                    state.borrow_mut().fill_screen(element);
+                }
+                self.emit(EngineEvent::Fullscreen(true));
+            }
+            EngineEvent::Fullscreen(false) => {
+                if self.pointer.full_frame == Some(element) {
+                    self.emit(EngineEvent::Fullscreen(false));
+                }
+            }
+            EngineEvent::PictureInPicture(wanted) => {
+                if wanted.is_some() {
+                    // (The video that had the window till now.)
+                    let own = self.state().is_some_and(|s| s.borrow().picture.is_some());
+                    let other = self.pointer.picture_frame.is_some_and(|f| f != element);
+                    if own || other {
+                        self.picture_in_picture(lumen_common::msg::PictureInPictureNews::Closed {
+                            pause: false,
+                        });
+                    }
+                    self.pointer.picture_frame = Some(element);
+                }
+                self.emit(EngineEvent::PictureInPicture(wanted));
             }
             EngineEvent::DragOperation(operation) => self.frame_drag_operation(element, operation),
             EngineEvent::KeyUnhandled(key) => {

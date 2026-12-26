@@ -164,6 +164,14 @@ pub trait VideoSurface: Send + Sync {
     fn set_captions(&self, on: bool) {
         let _ = on;
     }
+    /// The picture is in a window of its own (`requestPictureInPicture()`):
+    /// where the element is something else shows.
+    fn set_away(&self, away: bool) {
+        let _ = away;
+    }
+    fn is_away(&self) -> bool {
+        false
+    }
 }
 
 /// Which native controls bar a media element shows.
@@ -172,13 +180,21 @@ pub enum ControlsBar {
     #[default]
     None,
     Audio,
-    /// With a fullscreen button.
-    Video,
-    /// `Video` with a caption button.
-    Captioned,
+    /// With a fullscreen button, and where there are `captions`, or the video
+    /// may have a window of its own (`picture`), one for that.
+    Video {
+        captions: bool,
+        picture: bool,
+    },
 }
 
 impl ControlsBar {
+    /// That of a video without anything special.
+    pub const VIDEO: ControlsBar = ControlsBar::Video {
+        captions: false,
+        picture: true,
+    };
+
     /// The bar of the `<video controls>` element `video`.
     pub fn of_video(doc: &Document, video: NodeId) -> ControlsBar {
         let captions = doc.children(video).any(|child| {
@@ -189,11 +205,10 @@ impl ControlsBar {
                     })
             })
         });
-        if captions {
-            ControlsBar::Captioned
-        } else {
-            ControlsBar::Video
-        }
+        let picture = doc
+            .element(video)
+            .is_some_and(|e| !e.has_attr("disablepictureinpicture"));
+        ControlsBar::Video { captions, picture }
     }
 }
 
@@ -205,16 +220,19 @@ pub enum MediaPart {
     Volume,
     Mute,
     Captions,
+    /// A window of its own.
+    Picture,
     Fullscreen,
 }
 
 impl MediaPart {
-    pub const ALL: [MediaPart; 6] = [
+    pub const ALL: [MediaPart; 7] = [
         MediaPart::Play,
         MediaPart::Timeline,
         MediaPart::Volume,
         MediaPart::Mute,
         MediaPart::Captions,
+        MediaPart::Picture,
         MediaPart::Fullscreen,
     ];
 }
@@ -1689,6 +1707,8 @@ pub const CONTROLS_HEIGHT: f32 = 36.0;
 /// From this width on the bar has a volume slider (and, for video, a
 /// fullscreen button).
 const CONTROLS_WIDE: f32 = 260.0;
+/// A narrower one has no button for a window of its own.
+const CONTROLS_WIDEST: f32 = 340.0;
 const VOLUME_WIDTH: f32 = 48.0;
 
 /// Native controls geometry, shared by the rasterizer (drawing) and the page
@@ -1703,6 +1723,8 @@ pub struct ControlsLayout {
     pub mute: Rect,
     /// Empty without caption tracks and in a narrow bar.
     pub captions: Rect,
+    /// The button for a window of its own; only in a wide bar.
+    pub picture: Rect,
     /// Empty for `<audio>` and in a narrow bar.
     pub fullscreen: Rect,
 }
@@ -1715,6 +1737,7 @@ impl ControlsLayout {
             MediaPart::Volume => self.volume,
             MediaPart::Mute => self.mute,
             MediaPart::Captions => self.captions,
+            MediaPart::Picture => self.picture,
             MediaPart::Fullscreen => self.fullscreen,
         }
     }
@@ -1729,8 +1752,10 @@ impl ControlsLayout {
 
 /// Controls geometry for a media element's content box.
 pub fn controls_layout(content: Rect, bar: ControlsBar) -> ControlsLayout {
-    let captioned = bar == ControlsBar::Captioned;
-    let video = captioned || bar == ControlsBar::Video;
+    let (video, captioned, pictured) = match bar {
+        ControlsBar::Video { captions, picture } => (true, captions, picture),
+        ControlsBar::Audio | ControlsBar::None => (false, false, false),
+    };
     let height = CONTROLS_HEIGHT.min(content.height.max(0.0));
     let bar = Rect::new(
         content.x,
@@ -1747,6 +1772,11 @@ pub fn controls_layout(content: Rect, bar: ControlsBar) -> ControlsLayout {
         Rect::new(end, bar.y, width, height)
     };
     let fullscreen = if wide && video {
+        take(button)
+    } else {
+        Rect::ZERO
+    };
+    let picture = if wide && pictured && bar.width >= CONTROLS_WIDEST {
         take(button)
     } else {
         Rect::ZERO
@@ -1774,6 +1804,7 @@ pub fn controls_layout(content: Rect, bar: ControlsBar) -> ControlsLayout {
         volume,
         mute,
         captions,
+        picture,
         fullscreen,
     }
 }
@@ -1839,7 +1870,7 @@ mod tests {
 
     #[test]
     fn controls_fit_small_and_large_boxes() {
-        let l = controls_layout(Rect::new(10.0, 20.0, 300.0, 200.0), ControlsBar::Video);
+        let l = controls_layout(Rect::new(10.0, 20.0, 300.0, 200.0), ControlsBar::VIDEO);
         assert_eq!(l.bar, Rect::new(10.0, 184.0, 300.0, 36.0));
         assert_eq!(l.play, Rect::new(10.0, 184.0, 36.0, 36.0));
         assert_eq!(l.fullscreen, Rect::new(274.0, 184.0, 36.0, 36.0));
@@ -1848,9 +1879,14 @@ mod tests {
         assert!(l.track.x >= l.play.max_x() && l.track.max_x() <= l.volume.x);
         assert!(l.captions.is_empty());
 
-        let whole = Rect::new(10.0, 20.0, 300.0, 200.0);
-        let l = controls_layout(whole, ControlsBar::Captioned);
-        assert_eq!(l.captions.max_x(), l.fullscreen.x);
+        let whole = Rect::new(10.0, 20.0, 360.0, 200.0);
+        let captioned = ControlsBar::Video {
+            captions: true,
+            picture: true,
+        };
+        let l = controls_layout(whole, captioned);
+        assert_eq!(l.captions.max_x(), l.picture.x);
+        assert_eq!(l.picture.max_x(), l.fullscreen.x);
         assert_eq!(l.mute.max_x(), l.captions.x);
         assert_eq!(l.parts().collect::<Vec<_>>(), MediaPart::ALL);
 
@@ -1859,7 +1895,7 @@ mod tests {
         assert_eq!(l.mute, Rect::new(274.0, 38.0, 36.0, 36.0));
         assert_eq!(l.parts().next_back(), Some(MediaPart::Mute));
 
-        let l = controls_layout(Rect::new(0.0, 0.0, 20.0, 10.0), ControlsBar::Video);
+        let l = controls_layout(Rect::new(0.0, 0.0, 20.0, 10.0), ControlsBar::VIDEO);
         assert_eq!(l.bar, Rect::new(0.0, 0.0, 20.0, 10.0));
         assert_eq!(l.track.width, 0.0);
         assert!(l.track.height >= 0.0);

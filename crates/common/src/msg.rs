@@ -657,6 +657,27 @@ pub struct ValidationMessage {
     pub text: String,
 }
 
+/// The video for a window of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PictureInPicture {
+    pub surface: crate::media::VideoSurfaceRef,
+    /// Of the video, in CSS px.
+    pub size: (u32, u32),
+}
+
+/// What happens to such a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureInPictureNews {
+    /// It is there, or has another size now (CSS px).
+    Shown { width: u32, height: u32 },
+    /// There is none.
+    Refused,
+    /// The user closed it. `pause`: and is done with the video.
+    Closed { pause: bool },
+    /// The user pressed its play button.
+    TogglePlay,
+}
+
 /// Shell → engine.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCommand {
@@ -671,6 +692,11 @@ pub enum EngineCommand {
     /// The page holds the pointer from now on (`true`), or no more or not:
     /// the user pressed Escape, went elsewhere, or it cannot be had.
     PointerLock(bool),
+    /// The page has the whole screen now, or no longer (or not).
+    Fullscreen(bool),
+    /// What became of the window the page asked for with
+    /// [`EngineEvent::PictureInPicture`].
+    PictureInPicture(PictureInPictureNews),
     /// The session-history entry the next `Navigate` commits to (sent right
     /// before it; without one, the document is alone in its history).
     SetSessionEntry(SessionEntry),
@@ -1283,6 +1309,13 @@ pub enum EngineEvent {
     /// `requestPointerLock()` (`Some`: with `unadjustedMovement`?) or its end
     /// (`None`). The shell answers with [`EngineCommand::PointerLock`].
     PointerLock(Option<bool>),
+    /// `requestFullscreen()` or its end. The shell answers with
+    /// [`EngineCommand::Fullscreen`].
+    Fullscreen(bool),
+    /// A video wants a small window of its own that stays on top
+    /// (`requestPictureInPicture()`), or no more (`None`). The shell answers
+    /// with [`EngineCommand::PictureInPicture`].
+    PictureInPicture(Option<PictureInPicture>),
     /// Save `url` as a file instead of displaying it: a navigation answered
     /// with `Content-Disposition: attachment` or a type no document shows
     /// (its body comes along), or an `<a download>` activation (the shell
