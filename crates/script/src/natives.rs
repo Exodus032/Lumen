@@ -2727,6 +2727,33 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             .flat_map(|r| [r.x as f64, r.y as f64, r.width as f64, r.height as f64])
             .collect())
     });
+    // For each node the edges of its boxes, then of what the scroll containers
+    // around it leave visible (eight numbers; not a number: there is none).
+    def!("areas", |sh,
+                   ctx: Ctx<'js>,
+                   raw: Vec<u32>|
+     -> Result<Vec<f64>> {
+        let ids = sh.with_doc(|d| {
+            let ids = raw.iter().map(|&raw| node(&ctx, d, raw));
+            ids.collect::<Result<Vec<_>>>()
+        })?;
+        let areas = sh.host.borrow_mut().target_areas(&ids);
+        let edges = |edges: Option<[f64; 4]>| edges.unwrap_or([f64::NAN; 4]);
+        let both = areas.iter().flat_map(|a| [edges(a.border), edges(a.clip)]);
+        Ok(both.flatten().collect())
+    });
+    // For each node ten numbers (`ScriptHost::target_sizes`).
+    def!("sizes", |sh,
+                   ctx: Ctx<'js>,
+                   raw: Vec<u32>|
+     -> Result<Vec<f64>> {
+        let ids = sh.with_doc(|d| {
+            let ids = raw.iter().map(|&raw| node(&ctx, d, raw));
+            ids.collect::<Result<Vec<_>>>()
+        })?;
+        let sizes = sh.host.borrow_mut().target_sizes(&ids);
+        Ok(sizes.into_iter().flatten().map(f64::from).collect())
+    });
     // `rects` of UTF-16 units `from..to` of a text node.
     def!("textRects", |sh,
                        ctx: Ctx<'js>,

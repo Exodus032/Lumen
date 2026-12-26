@@ -2243,16 +2243,12 @@ impl ScriptContext for JsContext {
         {
             return;
         }
-<<<<<<< HEAD
         let realms = self.shared.realms.clone();
         self.run(|ctx, _| realms.code.sweep(ctx, |doc| realms.lives(doc)));
-=======
         // The window of a closed browsing context of another origin comes from
         // the realm of its first, empty document.
         let host = &self.shared.host;
-        let realms = &self.shared.realms;
         realms.forget_windows(|id, w| w.foreign && host.borrow().context_closed(id));
->>>>>>> b38c2dd4001b00bf4262993c3fed2fa84d3c6998
         self.runtime.run_gc();
         // Finalization callbacks queued by the collection recycle detached
         // subtrees; run them now and collect what they let go.

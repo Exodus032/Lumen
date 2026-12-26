@@ -1277,7 +1277,7 @@ class XMLSerializer {
 // calls `ioDirty`) and after trusted events that move boxes (`ioEvent`).
 // Root intersection rectangle: the viewport (implicit root or a document)
 // or the root element's border box, grown by `rootMargin`; the target's box
-// is additionally clipped by every scroll-container ancestor (`scrollClip`).
+// is additionally clipped by every scroll-container ancestor.
 const observing = new Set();
 const IO_EVENTS = /^(scroll|resize|load|DOMContentLoaded|pageshow|visibilitychange|input|change|toggle|transitionend|animationend)$/;
 const ioWant = () => { const on = observing.size > 0 || resizing.size > 0; N.observing(on); if (on) N.rafWanted(true); };
@@ -1289,8 +1289,16 @@ I.ioUpdate = () => {
   const vp = N.viewport();
   const sp = I.scrollPos();
   const time = N.now();
-  const due = [];
-  for (const o of observing) if (ioCheck(o[KEY], vp, sp, time)) due.push(o);
+  const due = [], ids = [];
+  // (All in one question: each one brings styles and layout up to date.)
+  for (const o of observing) {
+    const s = o[KEY];
+    if (s.root) ids.push(s.root[ID]);
+    for (const target of s.targets.keys()) ids.push(target[ID]);
+  }
+  if (I.flushSheets) I.flushSheets();
+  const areas = { list: N.areas(ids), at: 0 };
+  for (const o of observing) if (ioCheck(o[KEY], vp, sp, time, areas)) due.push(o);
   for (const o of due) {
     const entries = o[KEY].records.splice(0);
     if (entries.length) try { o[KEY].cb.call(o, entries, o); } catch (e) { I.report(e); }
@@ -1304,30 +1312,19 @@ function boxOf(id) {
   for (let i = 0; i < f.length; i += 4) { x0 = Math.min(x0, f[i]); y0 = Math.min(y0, f[i + 1]); x1 = Math.max(x1, f[i] + f[i + 2]); y1 = Math.max(y1, f[i + 1] + f[i + 3]); }
   return [x0, y0, x1 - x0, y1 - y0];
 }
-// Visible area from the element's scroll-container ancestors, in client px:
-// a target scrolled out of an inner scroller is not intersecting the
-// viewport, even though its box may still be inside it. `[x0, y0, x1, y1]`.
-function scrollClip(el) {
-  let clip = null;
-  for (let p = N.parent(el[ID]); p != null; p = N.parent(p) ?? (I.wcN || (I.wcN = N.wc())).host(p)) {
-    if (N.kind(p) !== 1 || !N.scrollInfo(p).length) continue;
-    const r = wrap(p).getBoundingClientRect();
-    const x0 = r.left, y0 = r.top, x1 = r.left + r.width, y1 = r.top + r.height;
-    clip = clip
-      ? [Math.max(clip[0], x0), Math.max(clip[1], y0), Math.min(clip[2], x1), Math.min(clip[3], y1)]
-      : [x0, y0, x1, y1];
-  }
-  return clip;
-}
 // Whether `root` is a shadow-including inclusive ancestor of `id` (an
 // observer rooted at a custom element sees its shadow tree's targets).
 function flatContains(root, id) {
   for (let n = id; n != null; n = N.parent(n) ?? (I.wcN || (I.wcN = N.wc())).host(n)) if (n === root) return true;
   return false;
 }
-function ioCheck(s, vp, sp, time) {
+function ioCheck(s, vp, sp, time, areas) {
+  // The next eight numbers of `N.areas`: the box, then the clip.
+  const a = areas.list;
+  const next = () => { const i = areas.at; areas.at += 8; return i; };
+  const boxAt = i => (a[i] === a[i] ? [a[i] - sp[0], a[i + 1] - sp[1], a[i + 2] - a[i], a[i + 3] - a[i + 1]] : null);
   let root = null;
-  if (s.root) { const b = boxOf(s.root[ID]); root = b && [b[0] - sp[0], b[1] - sp[1], b[2], b[3]]; }
+  if (s.root) root = boxAt(next());
   else root = [0, 0, vp[0], vp[1]];
   if (root) {
     const m = s.margin.map((v, i) => v[1] ? v[0] * (i % 2 ? root[2] : root[3]) / 100 : v[0]);
@@ -1335,16 +1332,17 @@ function ioCheck(s, vp, sp, time) {
   }
   let queued = false;
   for (const [target, st] of s.targets) {
-    const b = boxOf(target[ID]);
-    const box = b ? [b[0] - sp[0], b[1] - sp[1], b[2], b[3]] : [0, 0, 0, 0];
+    const i = next(), b = boxAt(i);
+    const box = b || [0, 0, 0, 0];
     let hit = null;
     if (b && root && (!s.root || flatContains(s.root[ID], target[ID]))) {
       let x0 = Math.max(box[0], root[0]), y0 = Math.max(box[1], root[1]);
       let x1 = Math.min(box[0] + box[2], root[0] + root[2]), y1 = Math.min(box[1] + box[3], root[1] + root[3]);
-      const clip = scrollClip(target);
-      if (clip) {
-        x0 = Math.max(x0, clip[0]); y0 = Math.max(y0, clip[1]);
-        x1 = Math.min(x1, clip[2]); y1 = Math.min(y1, clip[3]);
+      // What the scroll containers around it leave visible: a target scrolled
+      // out of an inner one is not in the viewport, though its box may be.
+      if (a[i + 4] === a[i + 4]) {
+        x0 = Math.max(x0, a[i + 4] - sp[0]); y0 = Math.max(y0, a[i + 5] - sp[1]);
+        x1 = Math.min(x1, a[i + 6] - sp[0]); y1 = Math.min(y1, a[i + 7] - sp[1]);
       }
       if (x1 >= x0 && y1 >= y0) hit = [x0, y0, x1 - x0, y1 - y0];
     }
@@ -1443,11 +1441,22 @@ function sizesOf(target) {
   return [w, h, b[2], b[3], padL, padT];
 }
 function roUpdate() {
-  const due = [];
+  const due = [], ids = [];
+  for (const o of resizing) for (const target of o[KEY].targets.keys()) ids.push(target[ID]);
+  if (I.flushSheets) I.flushSheets();
+  const sizes = N.sizes(ids);
+  let at = -10;
   for (const o of resizing) {
     const s = o[KEY];
     const entries = [];
     for (const [target, st] of s.targets) {
+      at += 10;
+      // (Most did not change.)
+      const old = st.sizes;
+      let same = old !== undefined;
+      for (let i = 0; same && i < 10; i++) same = old[i] === sizes[at + i];
+      if (same) continue;
+      st.sizes = sizes.slice(at, at + 10);
       const z = sizesOf(target);
       const watch = s.box === 'border-box' ? [z[2], z[3]] : [z[0], z[1]];
       if (st.last && st.last[0] === watch[0] && st.last[1] === watch[1]) continue;
@@ -4307,6 +4316,8 @@ function setDuration(el, s, d) {
   if (d === s.duration || (isNaN(d) && isNaN(s.duration))) return;
   s.duration = d;
   fire(el, 'durationchange');
+  // (A recording learns its end when a seek beyond it gets there.)
+  if (!s.ms && currentTimeOf(s) > d) setCurrentTime(el, s, d);
 }
 function rejectPlays(el, s, name, message) {
   const list = s.playPromises;
@@ -4668,6 +4679,8 @@ function setReady(el, s, r) {
   if (r > old) autoplay(el, s);
 }
 function onEnded(el, s) {
+  // (Moved there while paused: nothing played to its end.)
+  if (s.paused) { s.ended = !has(el, 'loop'); return; }
   if (has(el, 'loop')) {
     s.ended = false;
     s.current = 0;
@@ -4676,14 +4689,13 @@ function onEnded(el, s) {
     fire(el, 'timeupdate');
     return;
   }
-  const played = !s.paused;
   s.paused = true;
   s.ended = true;
   endCaptures(s);
   s.playing = false;
   stopTick(s);
   fire(el, 'timeupdate');
-  if (played) fire(el, 'pause');
+  fire(el, 'pause');
   fire(el, 'ended');
 }
 // Videos on screen (Chrome): a muted one that `autoplay` started plays only

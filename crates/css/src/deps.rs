@@ -243,6 +243,30 @@ fn structural(s: &Simple) -> bool {
     }
 }
 
+/// `compound` without its [`structural`] simple selectors: what it matched
+/// before a child list change and what it matches after also matches this. Of
+/// an `:is()` that has one inside, the subjects of its selectors stay (GitHub's
+/// `:is(.a .b > .c:has(.d))::after` would else be about every element).
+fn settled(compound: &[Simple]) -> Vec<Simple> {
+    let relaxed = |s: &Simple| match s {
+        s if !structural(s) => Some(s.clone()),
+        Simple::Is(list) => {
+            let list: Vec<Selector> = list
+                .iter()
+                .map(|sel| Selector {
+                    compounds: Box::new([settled(&sel.compounds[0]).into()]),
+                    combinators: Box::default(),
+                    ..sel.clone()
+                })
+                .collect();
+            let any = list.iter().any(|sel| sel.compounds[0].is_empty());
+            (!any).then(|| Simple::Is(list.into()))
+        }
+        _ => None,
+    };
+    compound.iter().filter_map(relaxed).collect()
+}
+
 /// `sel` without its [`structural`] (`:first-child`, …) simple
 /// selectors, or `None` when it has a sibling combinator: a child list
 /// change only moves siblings, so every other simple selector of
@@ -255,11 +279,7 @@ fn relax_structural(sel: &Selector) -> Option<Selector> {
         return None;
     }
     let mut s = sel.clone();
-    s.compounds = sel
-        .compounds
-        .iter()
-        .map(|c| c.iter().filter(|x| !structural(x)).cloned().collect())
-        .collect();
+    s.compounds = sel.compounds.iter().map(|c| settled(c).into()).collect();
     Some(s)
 }
 
@@ -1392,11 +1412,7 @@ impl<'a> Marker<'a> {
             let Some(sel) = cache.relaxed(h.sheet, r, false, &self.changed) else {
                 return;
             };
-            // The tree may have changed as well.
-            let settled = |compound: &[Simple]| -> Vec<Simple> {
-                let kept = compound.iter().filter(|s| !structural(s));
-                kept.cloned().collect()
-            };
+            // (The tree may have changed as well: `settled`.)
             // Selectors are right-to-left: `compounds[0]` is the subject and
             // `combinators[ci - 1]` connects the anchor to its right.
             let ci = r.compound as usize;

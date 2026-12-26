@@ -27,7 +27,7 @@ use lumen_common::msg::{
 use lumen_common::net::{Client, Initiator};
 use lumen_common::script::{
     ACTIVATION_TIME, CustomHighlight, DomEvent, ElementScroll, EventTarget, ImageState,
-    NavigationTiming, PostedMessage, ScriptHost, ScrollAlignment, ViewportInfo,
+    NavigationTiming, PostedMessage, ScriptHost, ScrollAlignment, TargetArea, ViewportInfo,
 };
 use lumen_common::security::Sandbox;
 use lumen_common::style::{
@@ -542,6 +542,58 @@ impl DocState {
             || self
                 .activated_at
                 .is_some_and(|at| at.elapsed() < ACTIVATION_TIME && !self.place.gesture_used(at))
+    }
+
+    /// The border boxes of `node` (document px) in the current layout.
+    fn rects_now(&self, node: NodeId) -> Vec<Rect> {
+        let rects = self.layout.document_rects_in(
+            node,
+            self.styles.get(node),
+            self.viewport.scroll,
+            &self.geometry,
+        );
+        self.with_block_in_inline_boxes(node, rects)
+    }
+
+    /// What the scroll containers above `node` (across shadow roots) leave
+    /// visible in the current layout. `known`: of the parents asked about
+    /// before.
+    fn scroller_clip(
+        &self,
+        node: NodeId,
+        known: &mut HashMap<NodeId, Option<[f64; 4]>>,
+    ) -> Option<[f64; 4]> {
+        let above = |n: NodeId| {
+            self.doc
+                .node(n)
+                .parent()
+                .or_else(|| self.doc.shadow_host(n))
+        };
+        let mut path = Vec::new();
+        let mut clip = None;
+        for parent in std::iter::successors(above(node), |&p| above(p)) {
+            if let Some(&found) = known.get(&parent) {
+                clip = found;
+                break;
+            }
+            path.push(parent);
+        }
+        for &parent in path.iter().rev() {
+            if (self.layout.scroll_extent_in(parent, &self.geometry)).is_some() {
+                let own = TargetArea::bounds(&self.rects_now(parent)).unwrap_or_default();
+                clip = Some(match clip {
+                    None => own,
+                    Some(outer) => [
+                        own[0].max(outer[0]),
+                        own[1].max(outer[1]),
+                        own[2].min(outer[2]),
+                        own[3].min(outer[3]),
+                    ],
+                });
+            }
+            known.insert(parent, clip);
+        }
+        clip
     }
 
     /// An inline element's client rects also cover the block-level children
@@ -3515,10 +3567,10 @@ impl DocState {
         // Most elements asked about do not scroll, whatever moves inside.
         self.update_node_style(element);
         self.flush_layout();
-        self.layout.scroll_extent(element)?;
+        self.layout.scroll_extent_in(element, &self.geometry)?;
         self.update_style_query();
         self.flush_layout();
-        let (scroll, client) = self.layout.scroll_extent(element)?;
+        let (scroll, client) = self.layout.scroll_extent_in(element, &self.geometry)?;
         Some(ElementScroll {
             offset: self.layout.scroll.offset(element),
             scroll,
@@ -4022,13 +4074,56 @@ impl ScriptHost for DocState {
             return self.layout_box(node).into_iter().collect();
         }
         self.flush_layout();
-        let rects = self.layout.document_rects_in(
-            node,
-            self.styles.get(node),
-            self.viewport.scroll,
-            &self.geometry,
-        );
-        self.with_block_in_inline_boxes(node, rects)
+        self.rects_now(node)
+    }
+
+    fn target_areas(&mut self, targets: &[NodeId]) -> Vec<TargetArea> {
+        self.update_style_query();
+        self.flush_layout();
+        let mut clips = HashMap::new();
+        let mut areas = Vec::with_capacity(targets.len());
+        for &target in targets {
+            let rects = if self.in_transition(target) {
+                self.layout_box(target).into_iter().collect()
+            } else {
+                self.rects_now(target)
+            };
+            areas.push(TargetArea {
+                border: TargetArea::bounds(&rects),
+                clip: self.scroller_clip(target, &mut clips),
+            });
+        }
+        areas
+    }
+
+    fn target_sizes(&mut self, targets: &[NodeId]) -> Vec<[f32; 10]> {
+        self.update_style_query();
+        self.flush_layout();
+        let size = |&target: &NodeId| {
+            let rects = if self.in_transition(target) {
+                self.layout_box(target).into_iter().collect()
+            } else {
+                self.rects_now(target)
+            };
+            let [x0, y0, x1, y1] = TargetArea::bounds(&rects).unwrap_or_default();
+            let style = self.styles.get(target);
+            let edges = self.layout.used_edges(target, style, &self.geometry);
+            let padding = edges.map(|(_, padding)| padding).unwrap_or_default();
+            let border = style.map(|s| s.border_width).unwrap_or_default();
+            [
+                (x1 - x0) as f32,
+                (y1 - y0) as f32,
+                padding.top,
+                padding.right,
+                padding.bottom,
+                padding.left,
+                border.top,
+                border.right,
+                border.bottom,
+                border.left,
+            ]
+        };
+        targets.iter().map(size).collect()
     }
 
     fn text_rects(&mut self, node: NodeId, bytes: std::ops::Range<usize>) -> Vec<Rect> {
@@ -4044,7 +4139,8 @@ impl ScriptHost for DocState {
     ) -> Option<(lumen_common::geom::EdgeSizes, lumen_common::geom::EdgeSizes)> {
         self.update_node_style(node);
         self.flush_layout();
-        self.layout.used_edges(node, self.styles.get(node))
+        self.layout
+            .used_edges(node, self.styles.get(node), &self.geometry)
     }
 
     fn layout_box(&mut self, node: NodeId) -> Option<Rect> {
@@ -4052,18 +4148,20 @@ impl ScriptHost for DocState {
         if self.in_transition(node) {
             let style = self.styles.get(node).cloned();
             let tree = self.transition_layout()?;
-            let i = tree.own_fragment(node, style.as_ref())?;
+            let i = tree.own_fragment(node, style.as_ref(), &GeometryTables::default())?;
             return Some(tree.element_rect(i));
         }
         self.flush_layout();
-        let i = self.layout.own_fragment(node, self.styles.get(node))?;
+        let style = self.styles.get(node);
+        let i = self.layout.own_fragment(node, style, &self.geometry)?;
         Some(self.layout.element_rect(i))
     }
 
     fn offset_box(&mut self, node: NodeId) -> Option<(Rect, Rect)> {
         self.update_node_style(node);
         self.flush_layout();
-        let found = self.layout.own_fragment(node, self.styles.get(node));
+        let style = self.styles.get(node);
+        let found = self.layout.own_fragment(node, style, &self.geometry);
         let is_inline = found.is_none_or(|i| {
             let f = &self.layout.fragments[i];
             f.style.display == Display::Inline && matches!(f.kind, FragmentKind::Box)
