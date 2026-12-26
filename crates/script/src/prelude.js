@@ -1857,7 +1857,8 @@ const lateMember = k => { loadChunk('util'); return I.lateMember(k); };
     new Proxy({ __proto__: null }, { get(t, k) { loadChunk('win'); return I.windowProperties[k]; } }));
   const lazyOf = N.lazyOf;
   // (null: neither the name of a lazy global nor maybe of an element.)
-  const lazy = k => typeof k === 'string' ? lazyOf(k) : null;
+  // (A digit starts the number of a frame.)
+  const lazy = k => typeof k !== 'string' ? null : (k.charCodeAt(0) ^ 48) < 10 ? undefined : lazyOf(k);
   Object.setPrototypeOf(Window.prototype, N.markLink(new Proxy(properties, {
     // Also after the chunk loaded: other window-like objects (another
     // realm's stand-ins for this window, `e.source` of a frame's message)

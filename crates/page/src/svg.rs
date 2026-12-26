@@ -1092,6 +1092,30 @@ mod tests {
         (doc, svg, circle)
     }
 
+    /// An icon whose sprite is not there yet depends on the document (Discourse
+    /// adds its sprite after the icons).
+    #[test]
+    fn icon_waits_for_its_sprite() {
+        let mut doc = Document::new(Url::parse("https://example.com/").unwrap());
+        let root = doc.root();
+        let svg = el(&mut doc, "svg", Namespace::Svg, Vec::new());
+        doc.append_child(root, svg);
+        let href = vec![Attribute::new("href", "#later")];
+        let icon = el(&mut doc, "use", Namespace::Svg, href);
+        doc.append_child(svg, icon);
+        let styles = StyleMap::new(doc.len());
+        let m = markup(
+            &doc,
+            svg,
+            Color::BLACK,
+            None,
+            &styles,
+            &ImageMap::default(),
+            &no_vars,
+        );
+        assert!(m.external_refs);
+    }
+
     #[test]
     fn serializes_standalone_xml() {
         let (doc, svg, circle) = svg_doc();

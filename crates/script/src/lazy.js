@@ -10985,7 +10985,7 @@ const allLocales = l => localeList(l).map(t => B.locale(String(t), 'canonical')[
 const pickLocale = l => {
   if (l === undefined) return B.defaultLocale();
   const list = allLocales(l);
-  return list.length ? list[0] : B.defaultLocale();
+  return list.length && !/^und\b/.test(list[0]) ? list[0] : B.defaultLocale();
 };
 const supportedLocales = l => {
   const out = [];
@@ -11213,14 +11213,16 @@ class DateTimeFormat {
     if (hour12 !== undefined) hc = hour12 ? 'h12' : 'h23';
     if (hc === undefined) hc = /^zh(?:-CN|-Hans|-Hans-CN)?$/.test(locale) ? 'h23' : locale === 'es-MX' ? 'h12' : undefined;
     const tz = options.timeZone === undefined ? undefined : String(options.timeZone);
-    if (tz !== undefined && !B.validateTimeZone(tz)) throw new RangeError(`Invalid time zone specified: ${tz}`);
+    // [the name of it, the name Windows knows it by]
+    const zone = tz === undefined ? undefined : B.timeZone(tz);
+    if (zone === null) throw new RangeError(`Invalid time zone specified: ${tz}`);
     if (ds === undefined && ts === undefined && !Object.keys(comps).length) {
       if (defaults !== 'time') Object.assign(comps, { year: 'numeric', month: 'numeric', day: 'numeric' });
       if (defaults !== 'date') Object.assign(comps, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
     }
     const shown = locale === 'it' && comps.hour && comps.year && comps.month === 'numeric' ? { ...comps, day: '2-digit', month: '2-digit' } : comps;
     const map = { year: 'y', month: 'mo', day: 'd', weekday: 'wd', era: 'era', hour: 'h', minute: 'mi', second: 's', fractionalSecondDigits: 'fs', timeZoneName: 'tzn' };
-    const pairs = [['ds', ds], ['ts', ts], ['tz', tz], ['hc', hc], ['cal', opt(options, 'calendar', undefined)], ['nu', opt(options, 'numberingSystem', undefined)]];
+    const pairs = [['ds', ds], ['ts', ts], ['tz', zone?.[1]], ['hc', hc], ['cal', opt(options, 'calendar', undefined)], ['nu', opt(options, 'numberingSystem', undefined)]];
     for (const k of Object.keys(shown)) pairs.push([map[k], shown[k]]);
     // Between the date and the time.
     const lang = langOf(locale), spelled = ds === 'long' || ds === 'full' || (!ds && comps.month === 'long');
@@ -11228,7 +11230,7 @@ class DateTimeFormat {
     if (spelled) join = lang === 'es' && ds === 'full' ? undefined : DATE_TIME.long[lang];
     else join = DATE_TIME.short[lang] ?? (ds === 'short' || /^(?:numeric|2-digit)$/.test(comps.month) ? DATE_TIME.numeric[lang] : undefined);
     if (locale === 'pt-PT' || /^zh-(?:TW|HK|Hant)/.test(locale)) join = undefined;
-    this[KEY] = { locale, asked: asked(locale), join, ds, ts, comps, tz, opts: pairStr(pairs) };
+    this[KEY] = { locale, asked: asked(locale), join, ds, ts, comps, tz: zone?.[0], opts: pairStr(pairs) };
   }
   get format() {
     const s = this[KEY], f = s.join === undefined ? d => B.date(s.asked, s.opts, this._ms(d)) : d => this.formatToParts(d).map(p => p.value).join('');
@@ -11264,7 +11266,7 @@ class DateTimeFormat {
   resolvedOptions() {
     const s = this[KEY];
     const info = pairsObj(B.dateResolved(s.asked, s.opts));
-    const r = { locale: s.asked === s.locale ? info.locale : s.locale, calendar: info.calendar, numberingSystem: info.numberingSystem, timeZone: info.timeZone };
+    const r = { locale: s.asked === s.locale ? info.locale : s.locale, calendar: info.calendar, numberingSystem: info.numberingSystem, timeZone: s.tz ?? (/^(?:Etc\/)?(?:GMT|UTC)$/.test(info.timeZone) ? 'UTC' : info.timeZone) };
     if (info.hourCycle) { r.hourCycle = info.hourCycle; r.hour12 = info.hourCycle === 'h11' || info.hourCycle === 'h12'; }
     if (s.ds) r.dateStyle = s.ds;
     if (s.ts) r.timeStyle = s.ts;
@@ -14023,6 +14025,20 @@ Object.defineProperty(IDBFactory.prototype, Symbol.toStringTag, { value: 'IDBFac
 // Documents with an opaque origin (`data:` pages, sandboxed frames) have no
 // databases.
 const allowed = method => { if (!N.idbAllowed()) throw domErr('SecurityError', `Failed to execute '${method}' on 'IDBFactory': access to the Indexed Database API is denied in this context.`); };
+// The requests to open or delete a database run one after another: the next
+// starts when the one before it is answered (its upgrade included).
+const queues = new Map(); // name → what waits
+function inTurn(req, run) {
+  const { name } = req[KEY], waiting = queues.get(name);
+  if (waiting) { waiting.push(run); return; }
+  queues.set(name, []);
+  schedule(run);
+}
+function answer(req, type, bubbles) {
+  fire(req, type, bubbles, bubbles);
+  const { name } = req[KEY], next = queues.get(name).shift();
+  if (next) schedule(next); else queues.delete(name);
+}
 function runOpen(req) {
   const k = req[KEY];
   const name = k.name;
@@ -14056,7 +14072,7 @@ function startUpgrade(req, data, want) {
     db[KEY].tx = null;
     req[KEY].readyState = 'done';
     req[KEY].result = db;
-    fire(req, 'success', false, false);
+    answer(req, 'success', false);
   };
   tx[KEY].onAbort = why => {
     db[KEY].tx = null;
@@ -14065,7 +14081,7 @@ function startUpgrade(req, data, want) {
     data.conns.delete(db);
     req[KEY].readyState = 'done';
     req[KEY].error = why;
-    fire(req, 'error', true, true);
+    answer(req, 'error', true);
   };
   schedule(() => {
     try { fire(req, 'upgradeneeded', false, false, { oldVersion: data.version, newVersion: want }); } catch (_) {}
@@ -14075,12 +14091,12 @@ function startUpgrade(req, data, want) {
 function openSuccess(req, db) {
   req[KEY].readyState = 'done';
   req[KEY].result = db;
-  fire(req, 'success', false, false);
+  answer(req, 'success', false);
 }
 function openFail(req, name, msg) {
   req[KEY].readyState = 'done';
   req[KEY].error = err(name, msg);
-  fire(req, 'error', true, true);
+  answer(req, 'error', true);
 }
 const factoryObj = Object.create(IDBFactory.prototype);
 defineProps(IDBFactory.prototype, {
@@ -14094,7 +14110,7 @@ defineProps(IDBFactory.prototype, {
     }
     allowed('open');
     req[KEY] = { source: null, transaction: null, readyState: 'pending', result: undefined, error: null, kind: 'open', name, version: v };
-    schedule(() => runOpen(req));
+    inTurn(req, () => runOpen(req));
     return req;
   },
   deleteDatabase(name) {
@@ -14114,7 +14130,7 @@ defineProps(IDBFactory.prototype, {
       }
       gone();
     };
-    schedule(run);
+    inTurn(req, run);
     return req;
   },
   async databases() {

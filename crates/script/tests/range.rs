@@ -184,3 +184,20 @@ fn element_from_point_retargets_shadow_hits() {
     );
     assert_eq!(logs, ["true", "true", "true", "true"]);
 }
+
+/// A shadow root's own selection has the places inside it, the document's
+/// the host (CKEditor's custom element edits so).
+#[test]
+fn selections_inside_shadow_trees() {
+    let mut f = fixture();
+    f.run("var host = document.createElement('div'); document.body.append(host); var root = host.attachShadow({ mode: 'open' }); root.innerHTML = '<p>abc</p>'; var text = root.firstChild.firstChild; root.getSelection().setBaseAndExtent(text, 1, text, 2);");
+    assert_eq!(
+        f.eval("(s => [s.anchorNode === text, s.anchorOffset, s.focusOffset, s.type].join())(root.getSelection())"),
+        "true,1,2,Range"
+    );
+    assert_eq!(
+        f.eval("(s => [s.anchorNode === host.parentNode, s.anchorNode === text].join())(document.getSelection())"),
+        "true,false"
+    );
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}

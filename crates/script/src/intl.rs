@@ -641,6 +641,51 @@ mod backend {
         format!("{left}{mid_a} – {mid_b}{right}")
     }
 
+    /// The name script gets for the time zone `tz` and the one ICU knows it by.
+    fn time_zone(tz: &str) -> Option<(String, String)> {
+        if tz.starts_with(['+', '-']) {
+            // An offset: `+05`, `+0530` or `+05:30`.
+            let digits: String = tz[1..].chars().filter(|&c| c != ':').collect();
+            let shaped = matches!((tz.len(), tz.find(':')), (3 | 5, None) | (6, Some(3)));
+            if !shaped || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let (hours, minutes) = digits.split_at(2);
+            let minutes = if minutes.is_empty() { "00" } else { minutes };
+            if hours > "23" || minutes > "59" {
+                return None;
+            }
+            let sign = if hours == "00" && minutes == "00" {
+                "+"
+            } else {
+                &tz[..1]
+            };
+            let name = format!("{sign}{hours}:{minutes}");
+            let used = format!("GMT{name}");
+            return Some((name, used));
+        }
+        // Names newer than the data of Windows, and what they are there.
+        // (Ürümqi: a zone of the same offset.)
+        const NEWER: [(&str, &str, &str); 3] = [
+            ("Europe/Kyiv", "Europe/Kiev", "Europe/Kiev"),
+            ("Asia/Urumqi", "Asia/Urumqi", "Asia/Thimphu"),
+            ("Asia/Kashgar", "Asia/Urumqi", "Asia/Thimphu"),
+        ];
+        // (ICU takes any `GMT+3` for one of its own; the standard knows none.)
+        if tz.contains(['+', '-']) && !tz.contains('/') {
+            return None;
+        }
+        if let Some(name) = icu::canonical_time_zone(tz) {
+            return Some(match name.as_str() {
+                "Etc/UTC" | "Etc/GMT" | "UTC" | "GMT" => ("UTC".to_owned(), "UTC".to_owned()),
+                "Etc/Unknown" => return None,
+                _ => (name.clone(), name),
+            });
+        }
+        let (_, name, used) = NEWER.iter().find(|z| z.0.eq_ignore_ascii_case(tz))?;
+        Some(((*name).to_owned(), (*used).to_owned()))
+    }
+
     pub(crate) fn install<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         let n = crate::natives::private_object(ctx)?;
         macro_rules! def {
@@ -816,8 +861,8 @@ mod backend {
          -> Result<Vec<String>> {
             CACHE.with(|c| c.borrow_mut().segment(&ctx, &locale, &granularity, &input))
         });
-        def!("validateTimeZone", |tz: String| -> bool {
-            icu::valid_time_zone(&tz)
+        def!("timeZone", |tz: String| -> crate::natives::Nullable<Vec<String>> {
+            crate::natives::Nullable(time_zone(&tz).map(|(name, used)| vec![name, used]))
         });
         def!("canonicalize", |ctx: Ctx<'js>,
                               tags: Vec<String>|
@@ -3045,7 +3090,8 @@ mod backend {
         }
 
         // --- locales ---------------------------------------------------------
-        pub(crate) fn valid_time_zone(tz: &str) -> bool {
+        /// The canonical name of a time zone, whose name ignores case.
+        pub(crate) fn canonical_time_zone(tz: &str) -> Option<String> {
             let zone = utf16(tz);
             let mut out = vec![0u16; 128];
             let mut e = U_ZERO_ERROR;
@@ -3059,7 +3105,14 @@ mod backend {
                     &mut e,
                 )
             };
-            n > 0 && e <= 0
+            if n > 0 && e <= 0 {
+                return Some(String::from_utf16_lossy(&out[..n as usize]));
+            }
+            let known = supported_values("timeZone", "en").ok()?;
+            let name = known
+                .into_iter()
+                .find(|k| k.eq_ignore_ascii_case(tz) && k != tz)?;
+            canonical_time_zone(&name)
         }
 
         pub(crate) fn default_time_zone() -> String {
@@ -3088,7 +3141,8 @@ mod backend {
                     &mut e,
                 )
             };
-            if e > 0 || n <= 0 || parsed_len != tag.len() as i32 {
+            // (`und`, no language in particular, is an empty name in ICU.)
+            if e > 0 || n < 0 || tag.is_empty() || parsed_len != tag.len() as i32 {
                 return Err("invalid language tag".to_owned());
             }
             Ok(String::from_utf8_lossy(&out[..n as usize]).into_owned())

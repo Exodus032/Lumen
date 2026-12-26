@@ -259,3 +259,21 @@ fn storage_events_reach_other_documents() {
         "no event in the changing document"
     );
 }
+
+/// Openings of one database run one after another: the second waits for the
+/// upgrade of the first and finds its stores.
+#[test]
+fn databases_open_in_turn() {
+    let mut f = fixture();
+    f.run(
+        r#"for (const t of ['a', 'b', 'c']) {
+             const req = indexedDB.open('same', 1);
+             req.onblocked = () => console.log(t + ' blocked');
+             req.onupgradeneeded = () => { console.log(t + ' upgrade'); req.result.createObjectStore('s'); };
+             req.onsuccess = () => console.log(t + ' ' + [...req.result.objectStoreNames]);
+           }"#,
+    );
+    let done = |f: &Fixture| f.host.borrow().logs().len() >= 4;
+    assert!(f.pump_until(Duration::from_secs(10), done), "{:?}", f.errors());
+    assert_eq!(f.host.borrow().logs(), ["a upgrade", "a s", "b s", "c s"]);
+}

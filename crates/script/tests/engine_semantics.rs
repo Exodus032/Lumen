@@ -226,3 +226,13 @@ fn overflow_frames_and_weak_references() {
         .join()
         .unwrap();
 }
+
+/// A slash after a variable called `of` or a keyword as a property name
+/// divides, also where the parser looks ahead for an arrow function (tldraw).
+#[test]
+fn division_in_parentheses() {
+    let mut f = fixture();
+    assert_eq!(f.eval("((of, s) => (1, of/s) + (of/s))(6, 2)"), "6");
+    assert_eq!(f.eval("(a => (a.in/2) + (a?.return/2/1))({ in: 4, return: 8 })"), "6");
+    assert_eq!(f.eval("(() => { let n = 0; for (const x of /a/g.exec('a')) n++; return n; })()"), "1");
+}
