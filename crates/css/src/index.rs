@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use lumen_common::dom::{Document, ElementData, NodeId};
+use lumen_common::dom::{Document, ElementData, ElementState, NodeId};
 use lumen_common::style::MediaContext;
 
 use crate::selectors::{BucketKey, Combinator, Selector, Simple};
@@ -180,13 +180,48 @@ impl AncestorFilter {
     }
 }
 
+/// What an element must have to match a selector without id, class and tag;
+/// checked before anything else, as each of them is tried on every element.
+#[derive(Clone, Copy)]
+enum Need {
+    Nothing,
+    /// Attributes, whichever.
+    Attributes,
+    /// All of these states.
+    State(ElementState),
+}
+
+impl Need {
+    fn of(sel: &Selector) -> Need {
+        let mut need = Need::Nothing;
+        for s in sel.compounds[0].iter() {
+            match s {
+                Simple::State(f) => return Need::State(*f),
+                Simple::Attr(_) | Simple::Link | Simple::Visited | Simple::AnyLink => {
+                    need = Need::Attributes
+                }
+                _ => {}
+            }
+        }
+        need
+    }
+
+    fn met(self, el: &ElementData) -> bool {
+        match self {
+            Need::Nothing => true,
+            Need::Attributes => !el.attrs.is_empty(),
+            Need::State(f) => el.state.contains(f),
+        }
+    }
+}
+
 /// Rules bucketed by the subject compound's most selective simple selector.
 #[derive(Default)]
 pub(crate) struct Index {
     ids: Buckets,
     classes: Buckets,
     tags: Buckets,
-    universal: Vec<Entry>,
+    universal: Vec<(Need, Entry)>,
     len: usize,
 }
 
@@ -211,7 +246,15 @@ impl Index {
                 self.classes.entry(k).or_default().push(e)
             }
             BucketKey::Tag(t) => self.tags.entry(key(t, true)).or_default().push(e),
-            BucketKey::Universal => self.universal.push(e),
+            BucketKey::Universal => match sel.subject_tags() {
+                // `:is(ul, ol) …`: under each.
+                Some(tags) => {
+                    for t in tags {
+                        self.tags.entry(key(t, true)).or_default().push(e);
+                    }
+                }
+                None => self.universal.push((Need::of(sel), e)),
+            },
         }
     }
 
@@ -252,7 +295,11 @@ impl Index {
             bucket(&self.classes, key(c, quirks), &mut each);
         }
         bucket(&self.tags, key(&el.name, true), &mut each);
-        self.universal.iter().for_each(each);
+        for (need, e) in &self.universal {
+            if need.met(el) {
+                each(e);
+            }
+        }
     }
 }
 

@@ -277,6 +277,7 @@ impl Host {
             && !self.engine(id).is_some_and(|e| !Rc::ptr_eq(&e, engine))
         {
             self.left(&origin, id);
+            engine.borrow().place.tell_windows();
         }
     }
 }

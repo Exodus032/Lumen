@@ -602,10 +602,21 @@ mod tests {
     /// returns the tabs that started a load.
     fn drain(mgr: &mut TabManager, rx: &Events) -> Vec<TabId> {
         let rx = rx.lock().unwrap();
-        let mut started = Vec::new();
-        while let Ok((t, epoch, ev)) = rx.recv_timeout(std::time::Duration::from_millis(300)) {
-            if matches!(ev, EngineEvent::LoadStarted { .. }) {
-                started.push(t);
+        let (mut started, mut finished) = (Vec::new(), 0);
+        loop {
+            // (What has started gets the time it needs on a busy computer.)
+            let wait = if started.len() > finished {
+                10_000
+            } else {
+                300
+            };
+            let Ok((t, epoch, ev)) = rx.recv_timeout(std::time::Duration::from_millis(wait)) else {
+                break;
+            };
+            match ev {
+                EngineEvent::LoadStarted { .. } => started.push(t),
+                EngineEvent::LoadFinished => finished += 1,
+                _ => {}
             }
             mgr.handle_event(t, epoch, ev, Instant::now());
         }

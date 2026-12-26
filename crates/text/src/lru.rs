@@ -1,6 +1,6 @@
 //! A byte-budgeted LRU map used for the glyph and shaped-run caches.
 
-use std::collections::HashMap;
+use lumen_common::hash::QuickMap;
 use std::hash::Hash;
 use std::mem::size_of;
 
@@ -12,7 +12,7 @@ use std::mem::size_of;
 /// so the O(n log n) eviction pass runs rarely. Entries costing more than a
 /// quarter of the budget are never stored.
 pub(crate) struct ByteLru<K, V> {
-    map: HashMap<K, Slot<V>>,
+    map: QuickMap<K, Slot<V>>,
     bytes: usize,
     budget: usize,
     tick: u64,
@@ -31,7 +31,7 @@ impl<K: Hash + Eq, V> ByteLru<K, V> {
 
     pub(crate) fn new(budget: usize) -> Self {
         ByteLru {
-            map: HashMap::new(),
+            map: QuickMap::default(),
             bytes: 0,
             budget,
             tick: 0,

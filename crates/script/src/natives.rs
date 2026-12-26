@@ -4584,7 +4584,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{shown}' in a new window because the request was made outside a user gesture."), None);
             return 0.0;
         }
-        if sh.dismissal.get().is_some() {
+        if sh.goes_away() {
             return 0.0;
         }
         let opened = sh
@@ -4604,7 +4604,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
                 sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{url}' in a new window because the request was made outside a user gesture."), None);
                 return false;
             }
-            if sh.dismissal.get().is_some() {
+            if sh.goes_away() {
                 return false;
             }
             let initiator = sh.navigation_initiator();
