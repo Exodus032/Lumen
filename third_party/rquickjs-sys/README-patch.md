@@ -463,9 +463,15 @@ same; a collection of a large heap takes about 9% less time.
 
 ## Hardening
 
-With GCC on Windows the engine is built with `-fstack-protector-strong` (the
-guard and what happens when it was changed are in `quickjs/stack-guard.c`, so
-no libssp DLL is needed), `_FORTIFY_SOURCE=3`, local variables that start as
+With GCC on Windows the engine is built with `-fstack-protector` (functions
+with byte buffers or `alloca`; the guard and what happens when it was changed
+are in `quickjs/stack-guard.c`, so no libssp DLL is needed),
+`_FORTIFY_SOURCE=2`, local variables that start as
 zero, and without the optimizations that assume there is no signed overflow,
 no access through another type and no null pointer where one was used. The
 stress builds (above) still find what these only make harmless.
+
+Measured in processor cycles over eleven script pieces, in pairs: all of it
+together costs 0.5 %. `-fstack-protector-strong` would cost 4 % more,
+`_FORTIFY_SOURCE=3` 2 %, a guard and zeroing in `JS_CallInternal()` up to 10 %
+of a call-heavy script; that function is exempt.
