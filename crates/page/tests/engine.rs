@@ -1041,8 +1041,8 @@ fn refresh_header_reload_waits_the_minimum_and_stop_cancels() {
     let fetcher = MapFetcher::new().with_response(page, response);
     let h = Harness::new(
         Arc::new(fetcher),
-        // The header comes first, so the meta (to elsewhere) is ignored.
-        vec![refresh_page(page, "0; url=/elsewhere")],
+        // The meta (to elsewhere) would come later, so it is ignored.
+        vec![refresh_page(page, "5; url=/elsewhere")],
     );
     h.navigate(page);
     h.until_loaded();
@@ -1163,5 +1163,31 @@ fn view_source_lists_the_fetched_source() {
         1,
         "only the generated listing is parsed"
     );
+    h.shutdown();
+}
+
+/// Without internet the page is tried again by itself.
+#[test]
+fn an_offline_page_comes_back_with_the_internet() {
+    struct Offline;
+    impl lumen_common::net::Fetcher for Offline {
+        fn fetch(
+            &self,
+            _: &lumen_common::net::Request,
+        ) -> lumen_common::Result<lumen_common::net::Response> {
+            Err(Error::Connection(
+                lumen_common::net_error::NetCode::InternetDisconnected,
+            ))
+        }
+    }
+    let h = Harness::new(Arc::new(Offline), vec![]);
+    h.navigate("https://a.test/x");
+    let start = std::time::Instant::now();
+    h.until(|e| {
+        matches!(e, EngineEvent::OpenUrl { url, disposition: Disposition::CurrentTabReplace, .. }
+            if url.as_str() == "https://a.test/x")
+    });
+    assert!(h.layout.last().text.contains("No internet"));
+    assert!(start.elapsed() >= Duration::from_secs(4));
     h.shutdown();
 }

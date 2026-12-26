@@ -21,6 +21,8 @@ use lumen_common::tracks::{PixelFormat, TrackSource, VideoFrame, now_us};
 use crate::convert::{self, Converter, Nv12Frame, Turn};
 use crate::crypt::{CryptError, Decryptor};
 use crate::decode::video_available;
+#[cfg(windows)]
+use crate::decode::{VideoDecoder, Warmth};
 use crate::frame_queue::{Decoded, FrameQueue};
 use crate::idle::{Idle, Use};
 use crate::mime;
@@ -301,6 +303,14 @@ impl Shared {
 
     fn seek_target(&self) -> f64 {
         us_to_secs(self.seek_target_us.load(Ordering::Acquire))
+    }
+
+    /// What `buffer` holds from before the clock is not needed again. (Until
+    /// a seek is done the clock may show the old position.)
+    fn advance(&self, buffer: &mut TrackBuffer) {
+        if self.seek_ack.load(Ordering::Acquire) == self.seek_generation() {
+            buffer.playhead = buffer.playhead.max(self.clock());
+        }
     }
 
     fn ack_seek(&self, generation: u64) {
@@ -1280,7 +1290,7 @@ pub(crate) fn stated_colour(codec: &Codec) -> Colour {
 /// Queue a frame that the decoder finished.
 fn decoded(shared: &Shared, queue: &mut FrameQueue, frame: Nv12Frame, colour: Colour, turn: Turn) {
     shared.frames_decoded.fetch_add(1, Ordering::AcqRel);
-    let opts = convert::Options::new(colour, frame.crop.height, turn);
+    let opts = convert::Options::new(colour, frame.size().1, turn);
     queue.push(frame, opts);
 }
 
@@ -1352,7 +1362,10 @@ fn present(shared: &Shared, converter: &mut Converter, picture: Decoded) -> Opti
         return Some(picture);
     }
     shared.frames_presented.fetch_add(1, Ordering::AcqRel);
-    if let Some(source) = shared.captured(|c| &c.video) {
+    // (The next pictures come whole, once a track wants them.)
+    if let Some(source) = shared.captured(|c| &c.video)
+        && picture.frame.reduced.is_none()
+    {
         source.push_video(Arc::new(captured_frame(
             converter,
             &picture.frame,
@@ -1369,7 +1382,7 @@ fn present(shared: &Shared, converter: &mut Converter, picture: Decoded) -> Opti
         return surface.present_unseen(picture);
     }
     if shared.video_size().is_none() {
-        let (width, height) = picture.opts.turn.size((crop.width, crop.height));
+        let (width, height) = picture.opts.turn.size(picture.frame.size());
         shared.set_video_size(width, height);
     }
     let free = surface.present(picture);
@@ -1394,6 +1407,7 @@ impl Losses {
         let (list, most) = match loss {
             Loss::Own => (&mut self.own, 2),
             Loss::Others => (&mut self.others, 10),
+            Loss::Card => return true,
         };
         list.retain(|then| now.duration_since(*then) < Duration::from_secs(60));
         list.push(now);
@@ -1402,10 +1416,84 @@ impl Losses {
 }
 
 /// Give a shown or skipped frame's memory back to the decoder.
-fn reuse(decoder: &mut Option<crate::decode::VideoDecoder>, frame: Option<Decoded>) {
+fn reuse(decoder: &mut Option<VideoDecoder>, frame: Option<Decoded>) {
     if let (Some(decoder), Some(frame)) = (decoder, frame) {
         decoder.recycle(frame.frame);
     }
+}
+
+/// Whether and when this video may be decoded on the graphics card.
+#[derive(Default)]
+struct Card {
+    /// What the card did not take.
+    refused: Option<Codec>,
+    /// It failed: not before this time again.
+    after: Option<Instant>,
+    failures: u32,
+    /// The card gets ready while the video still plays without it.
+    warmth: Option<Warmth>,
+}
+
+/// A card that failed so often is left alone…
+const CARD_FAILURES: u32 = 3;
+/// …and until then for this long.
+const CARD_AGAIN: Duration = Duration::from_secs(30);
+
+impl Card {
+    fn failed(&mut self, now: Instant) {
+        self.failures += 1;
+        self.after = Some(now + CARD_AGAIN);
+    }
+
+    fn may(&self, shared: &Shared, codec: &Codec) -> bool {
+        // (Decrypted samples stay where they are.)
+        !shared.encrypted.load(Ordering::Acquire)
+            && self.failures < CARD_FAILURES
+            && self.after.is_none_or(|after| Instant::now() >= after)
+            && self.refused.as_ref() != Some(codec)
+    }
+
+    /// A decoder on the card, if there is room and it takes the video.
+    fn open(&mut self, shared: &Shared, codec: &Codec) -> Option<VideoDecoder> {
+        if !self.may(shared, codec) {
+            return None;
+        }
+        let claim = crate::accel::claim(codec.size()?)?;
+        let decoder = VideoDecoder::on_card(codec, claim);
+        self.warmth = None;
+        if decoder.is_none() {
+            self.refused = Some(codec.clone());
+        }
+        decoder
+    }
+
+    /// Whether the next keyframe should go to another kind of decoder.
+    fn moves(&mut self, shared: &Shared, decoder: &VideoDecoder, codec: &Codec) -> bool {
+        if let Some(claim) = decoder.claim() {
+            return claim.is_over() || shared.encrypted.load(Ordering::Acquire);
+        }
+        if !self.may(shared, codec) || !codec.size().is_some_and(crate::accel::has_room) {
+            self.warmth = None;
+            return false;
+        }
+        let warmth = self
+            .warmth
+            .get_or_insert_with(|| VideoDecoder::warm_up(codec));
+        let ready = warmth.ready();
+        if ready == Some(false) {
+            self.warmth = None;
+            self.refused = Some(codec.clone());
+        }
+        ready == Some(true)
+    }
+}
+
+/// How much smaller than they are the next pictures are wanted.
+fn shrink_wanted(shared: &Shared) -> u32 {
+    if shared.captured(|c| &c.video).is_some() {
+        return 1;
+    }
+    shared.surface.0.next_shrink()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1417,7 +1505,7 @@ fn run_decode(
     in_order: bool,
 ) {
     let mut woken = 0;
-    let mut decoder: Option<crate::decode::VideoDecoder> = None;
+    let mut decoder: Option<VideoDecoder> = None;
     let mut decoder_codec: Option<Codec> = None;
     let mut stated = Colour::default();
     let mut turn = Turn::default();
@@ -1425,6 +1513,11 @@ fn run_decode(
     let mut queue = FrameQueue::default();
     let mut idle = Idle::default();
     let mut losses = Losses::default();
+    let mut card = Card::default();
+    // Samples are of no use before the next keyframe.
+    let mut until_key = false;
+    // The video moves between card and processor, and let a keyframe pass.
+    let mut passed_key = false;
     // No decoder and no frames: nobody looks.
     let mut resting = false;
     // From opening a decoder to its first picture.
@@ -1598,8 +1691,12 @@ fn run_decode(
         }
 
         if let Some(loss) = decoder.as_ref().and_then(|decoder| decoder.lost()) {
-            // Its process ended. The next one starts at the keyframe before
-            // the position, unless this video ends every process.
+            // Its process ended, or the graphics card failed. The next one
+            // starts at the keyframe before the position, unless this video
+            // ends every process.
+            if loss == Loss::Card {
+                card.failed(now);
+            }
             decoder = None;
             decoder_codec = None;
             queue.clear();
@@ -1615,6 +1712,9 @@ fn run_decode(
             if let Some(slot) = again.filter(|_| losses.bearable(now, loss)) {
                 slot.buffer.replay(position);
                 drop_until = position;
+            } else if loss == Loss::Card {
+                // (Script took away what is on the screen.)
+                until_key = true;
             } else {
                 drop(tracks);
                 let why = "the decoder process stopped".to_owned();
@@ -1647,6 +1747,12 @@ fn run_decode(
                     drop_until = clock;
                 } else if ready {
                     resting = true;
+                    let surface = &shared.surface.0;
+                    let pts = surface.reduced();
+                    let whole = decoder.as_mut().and_then(|decoder| decoder.whole(pts?));
+                    if let Some(frame) = whole {
+                        surface.refine(frame);
+                    }
                     decoder = None;
                     decoder_codec = None;
                     queue.clear();
@@ -1676,10 +1782,15 @@ fn run_decode(
             }
         } else if has_video {
             let track_turn;
+            let next_is_key;
             let (track_codec, finished, buffered_end, full) = {
                 let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
-                let slot = tracks.iter_mut().find(|s| s.kind == Kind::Video);
+                let mut slot = tracks.iter_mut().find(|s| s.kind == Kind::Video);
                 track_turn = slot.as_ref().map_or(turn, |slot| slot.turn);
+                next_is_key = slot.as_mut().is_some_and(|slot| {
+                    !slot.buffer.stale(generation)
+                        && slot.buffer.peek().is_some_and(|sample| sample.keyframe)
+                });
                 match slot {
                     Some(slot) if slot.buffer.stale(generation) => {
                         (decoder_codec.clone(), false, clock, false)
@@ -1712,7 +1823,7 @@ fn run_decode(
                         };
                         let end = slot.buffer.end_time().unwrap_or(0.0);
                         let full = match &slot.buffer {
-                            Buffer::File(buffer) => shared.video_full(buffer, end),
+                            Buffer::File(buffer) => buffer.eos || shared.video_full(buffer, end),
                             Buffer::Script(_) => false,
                         };
                         (codec, finished, end, full)
@@ -1724,18 +1835,22 @@ fn run_decode(
 
             waits = false;
             if decoder.is_none() && permit.is_none() && track_codec.is_some() {
-                permit = Permit::take(now);
+                let (width, height) = shared.video_size().unwrap_or_default();
+                let pixels = u64::from(width) * u64::from(height);
+                permit = Permit::take(now, pixels, shared.surface.shared().awaited());
                 waits = permit.is_none();
             }
             if decoder.is_none()
                 && permit.is_some()
                 && let Some(codec) = &track_codec
             {
-                match crate::decode::VideoDecoder::new(codec) {
+                let made = card.open(&shared, codec);
+                match made.map_or_else(|| VideoDecoder::new(codec), Ok) {
                     Ok(created) => {
                         stated = stated_colour(codec);
                         turn = track_turn;
                         decoder = Some(created);
+                        queue.starts = !queue.is_empty();
                         decoder_codec = Some(codec.clone());
                     }
                     Err(error) => {
@@ -1744,9 +1859,24 @@ fn run_decode(
                     }
                 }
             }
-            if decoder_codec.as_ref() != track_codec.as_ref() {
+            let moves = !eos_sent
+                && decoder
+                    .as_ref()
+                    .zip(track_codec.as_ref())
+                    .is_some_and(|(decoder, codec)| card.moves(&shared, decoder, codec));
+            queue.bridges = moves;
+            passed_key &= moves;
+            // Too few pictures to bridge the change: at the next keyframe,
+            // then in any case.
+            let mut passes_key = moves && next_is_key && playing && !queue.full() && !passed_key;
+            passed_key |= passes_key;
+            if (moves && next_is_key && !passes_key)
+                || decoder_codec.as_ref() != track_codec.as_ref()
+            {
                 // `changeType` or another quality: the next samples need a new
-                // decoder. The frames the old one still has come first.
+                // decoder. So do they when the video comes to the graphics
+                // card or leaves it. The frames the old one still has come
+                // first.
                 if let Some(mut old) = decoder.take() {
                     let _ = old.signal_eos();
                     while let Ok(Some(frame)) = old.pull() {
@@ -1756,8 +1886,34 @@ fn run_decode(
                 decoder_codec = None;
             }
 
+            // The screen or script wants more of the picture than it has.
+            if let Some(pts) = shared.surface.0.wants_whole() {
+                let whole = decoder.as_mut().and_then(|decoder| decoder.whole(pts));
+                if let Some(frame) = whole {
+                    shared.surface.0.refine(frame);
+                    shared.wake();
+                } else if !playing {
+                    // (While it plays, the next one is there soon.)
+                    let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
+                    let slot = tracks.iter_mut().find(|s| s.kind == Kind::Video);
+                    if let Some(slot) =
+                        slot.filter(|s| !s.buffer.stale(generation) && s.buffer.can_replay(clock))
+                    {
+                        slot.buffer.replay(clock);
+                        drop_until = clock;
+                        decoder = None;
+                        decoder_codec = None;
+                        queue.clear();
+                        skipped = None;
+                        eos_sent = false;
+                        drained = false;
+                    }
+                }
+            }
+
             // Drain decoder output into the frame queue.
             if let Some(decoder) = decoder.as_mut() {
+                decoder.show_at(shrink_wanted(&shared));
                 while !queue.full() {
                     match decoder.pull() {
                         Ok(Some(frame)) => {
@@ -1781,7 +1937,13 @@ fn run_decode(
 
             // Feed samples up to the decode horizon.
             if let Some(decoder) = decoder.as_mut() {
-                let horizon = clock + DECODE_AHEAD;
+                // (A picture shows until the next one, however late that comes:
+                // the first one after a seek needs to know the next.)
+                let horizon = if shared.started.load(Ordering::Acquire) {
+                    clock + DECODE_AHEAD
+                } else {
+                    f64::INFINITY
+                };
                 let mut fed = 0;
                 let keys = shared.keys();
                 while !queue.full() && fed < 16 && decoder.takes_more() {
@@ -1792,6 +1954,8 @@ fn run_decode(
                             .find(|s| s.kind == Kind::Video && !s.buffer.stale(generation));
                         match slot {
                             Some(slot) => match slot.buffer.peek() {
+                                // (The next decoder's.)
+                                Some(sample) if moves && sample.keyframe && !passes_key => None,
                                 Some(sample) if sample.dts <= horizon && keys.open(sample) => {
                                     slot.buffer.take(clock)
                                 }
@@ -1804,6 +1968,11 @@ fn run_decode(
                         break;
                     };
                     fed += 1;
+                    passes_key &= !sample.keyframe;
+                    if until_key && !sample.keyframe {
+                        continue;
+                    }
+                    until_key = false;
                     let bytes = sample.data.len() as u64;
                     shared.video_bytes.fetch_add(bytes, Ordering::AcqRel);
                     match shared.decrypt(&mut decryptor, sample) {
@@ -1920,11 +2089,11 @@ fn run_decode(
                     drop_until = 0.0;
                 }
             }
-            // The first picture is there; what shows or plays goes on, the
-            // others hold their permit until they rest.
+            // The first picture is there; what is on the screen goes on, the
+            // others hold their permit until they rest, playing or not.
             if drop_until == 0.0
                 && shared.started.load(Ordering::Acquire)
-                && (playing || shared.visible.load(Ordering::Acquire))
+                && shared.surface.0.awaited()
             {
                 permit = None;
             }
@@ -1996,7 +2165,11 @@ fn run_decode(
             }
         }
 
+        // (Script seeks to the end when it learns that a recording has one
+        // before the time it asked for: that seek is the one to finish.)
+        let beyond = |end: f64| shared.seek_target() > end + 0.001;
         if (shared.started.load(Ordering::Acquire) || video_done)
+            && !(seeking.is_some() && in_order && shared.duration_opt().is_some_and(beyond))
             && let Some(generation) = seeking.take()
         {
             shared.push_event(PlayerEvent::Seeked);
@@ -3152,7 +3325,7 @@ fn fetch_fragments(
                         continue;
                     };
                     let buffer = slot.buffer.file();
-                    buffer.playhead = buffer.playhead.max(shared.clock());
+                    shared.advance(buffer);
                     buffer
                         .insert([crate::track_buffer::Sample {
                             dts: sample.dts,
@@ -3266,13 +3439,22 @@ fn fetch_webm(
     } else {
         shared.audio_done.store(true, Ordering::Release);
     }
-    match header.duration {
-        Some(duration) if duration.is_finite() && duration > 0.0 => {
+    let start = WebmPlace {
+        offset: scan.first_cluster.unwrap_or(scan.segment_start),
+        cluster: None,
+    };
+    let stated = header.duration.filter(|d| d.is_finite() && *d > 0.0);
+    let duration = match stated {
+        Some(duration) => Some(duration),
+        None => short_webm_end(&mut loader, header, start)?,
+    };
+    match duration {
+        Some(duration) => {
             shared.set_duration(duration);
             shared.push_event(PlayerEvent::Duration(duration));
         }
         // A live recording: it does not say how long it is.
-        _ => shared.push_event(PlayerEvent::Duration(f64::INFINITY)),
+        None => shared.push_event(PlayerEvent::Duration(f64::INFINITY)),
     }
     shared.metadata_ready.store(true, Ordering::Release);
     shared.advance_ready(ReadyState::HaveMetadata, shared.seek_generation());
@@ -3303,10 +3485,12 @@ fn fetch_webm(
 
     let video_number = video_track.map(|track| track.number);
     let audio_number = audio_track.map(|track| track.number);
-    let first_cluster = scan.first_cluster.unwrap_or(scan.segment_start);
-    let mut cursor = first_cluster;
-    // Cluster time → offset, built while reading (bounded).
-    let mut index: Vec<(f64, u64)> = Vec::new();
+    let mut place = start;
+    // Time → where to read from, built while reading (bounded).
+    let mut index: Vec<(f64, WebmPlace)> = Vec::new();
+    // The end of what was read, for a file that does not state its duration.
+    let mut end_time = 0.0f64;
+    let mut endless = duration.is_none();
     let mut seen_seek = 0;
     let mut video_floor = 0.0f64;
     let mut audio_floor = 0.0f64;
@@ -3329,12 +3513,16 @@ fn fetch_webm(
                 .iter()
                 .rev()
                 .find(|(time, _)| *time <= video_floor)
-                .map(|&(time, offset)| (time, offset));
+                .copied();
             let from_cues = cues
                 .iter()
                 .rev()
                 .find(|cue| cue.time <= target + 0.5)
-                .map(|cue| (cue.time, cue.cluster));
+                .map(|cue| {
+                    let offset = cue.cluster.max(start.offset);
+                    let cluster = None;
+                    (cue.time, WebmPlace { offset, cluster })
+                });
             let selected = match (from_index, from_cues) {
                 (Some(a), Some(b)) => {
                     if a.0 >= b.0 {
@@ -3345,9 +3533,9 @@ fn fetch_webm(
                 }
                 (Some(a), None) => a,
                 (None, Some(b)) => b,
-                (None, None) => (0.0, first_cluster),
+                (None, None) => (0.0, start),
             };
-            cursor = selected.1.max(first_cluster);
+            place = selected.1;
             // Keep the keyframe the cue/index points at, even when the GOP is
             // longer than the preroll window; the decoder drops frames until
             // the seek target.
@@ -3368,6 +3556,9 @@ fn fetch_webm(
                 slot.buffer.file().playhead = target;
             }
         }
+        if at_end && endless && learns_end(shared, end_time) {
+            endless = false;
+        }
         if at_end {
             signal.wait(&mut woken, IDLE_WAIT);
             continue;
@@ -3386,52 +3577,21 @@ fn fetch_webm(
             continue;
         }
 
-        let head = loader.read(cursor, 16)?;
-        if head.len() < 2 {
-            finish_fetch(shared, tracks);
-            at_end = true;
-            continue;
+        let step = read_webm(&mut loader, header, video_number, place)?;
+        let first = step.frames.iter().find(|frame| match video_number {
+            Some(number) => frame.track == number,
+            None => audio_number == Some(frame.track),
+        });
+        // (Where a seek can start again.)
+        let start = first.filter(|frame| frame.keyframe).map(|frame| frame.time);
+        for frame in &step.frames {
+            end_time = end_time.max(frame.time + frame.duration);
         }
-        let Some(element) = crate::webm::ebml::read_element(&head, 0) else {
-            return Err(lumen_common::Error::Decode(
-                "invalid WebM element header".to_owned(),
-            ));
-        };
-        if element.id != crate::webm::ID_CLUSTER {
-            // Skip metadata elements (Cues at the end, Tags, …).
-            match element.size {
-                Some(size) if size <= crate::webm::MAX_ELEMENT => {
-                    cursor += element.header as u64 + size;
-                    continue;
-                }
-                _ => {
-                    return Err(lumen_common::Error::Decode(format!(
-                        "unexpected WebM element 0x{:X} at {cursor}",
-                        element.id
-                    )));
-                }
-            }
-        }
-        let Some(size) = element.size else {
-            return Err(lumen_common::Error::Decode(
-                "unknown-size WebM cluster".to_owned(),
-            ));
-        };
-        if size > crate::webm::MAX_ELEMENT {
-            return Err(lumen_common::Error::Decode(
-                "WebM cluster too large".to_owned(),
-            ));
-        }
-        let payload = loader.read(cursor + element.header as u64, size as usize)?;
-        let truncated = payload.len() < size as usize;
-        let mut frames = Vec::new();
-        crate::webm::parse_cluster(&payload, header, &mut frames);
 
-        let mut cluster_time = f64::INFINITY;
         let mut quota_hit = false;
         {
             let mut slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
-            for frame in frames {
+            for frame in step.frames {
                 if let Some(track) = header.track(frame.track) {
                     // Frames of tracks without a decoder or without a
                     // selected track slot are skipped.
@@ -3450,12 +3610,9 @@ fn fetch_webm(
                     if frame.time + frame.duration.max(0.0) <= floor {
                         continue;
                     }
-                    if track.kind == Kind::Video {
-                        cluster_time = cluster_time.min(frame.time);
-                    }
                     if let Some(slot) = slots.iter_mut().find(|slot| slot.kind == track.kind) {
                         let buffer = slot.buffer.file();
-                        buffer.playhead = buffer.playhead.max(shared.clock());
+                        shared.advance(buffer);
                         let sample = crate::track_buffer::Sample {
                             dts: frame.time,
                             pts: frame.time,
@@ -3481,25 +3638,180 @@ fn fetch_webm(
             signal.wait(&mut woken, IDLE_WAIT);
             continue;
         }
-        if cluster_time.is_finite() {
-            index.push((cluster_time, cursor));
+        if let Some(time) = start.filter(|&t| index.last().is_none_or(|&(last, _)| last < t)) {
+            index.push((time, place));
             if index.len() > 100_000 {
                 index.drain(..index.len() - 100_000);
             }
         }
-        cursor += element.header as u64 + size;
-        loader.drop_before(cursor.saturating_sub(1 << 20));
+        place = step.next;
+        loader.drop_before(place.offset.saturating_sub(1 << 20));
         let fetched = loader.fetched_bytes();
         if fetched.saturating_sub(last_progress) >= 1 << 20 {
             last_progress = fetched;
             shared.push_event(PlayerEvent::Progress);
         }
         signal.notify();
-        if truncated {
+        if step.end {
+            // (Before the player finds that a seek beyond the end is done.)
+            if endless && learns_end(shared, end_time) {
+                endless = false;
+            }
             finish_fetch(shared, tracks);
             at_end = true;
         }
     }
+}
+
+/// A file that did not state its duration was read to its `end`. Chromium finds
+/// that as it plays or seeks, not before. Whether it is known now.
+fn learns_end(shared: &Shared, end: f64) -> bool {
+    let known = end > 0.0 && (shared.seek_generation() != 0 || shared.playing());
+    if known {
+        shared.set_duration(end);
+        shared.push_event(PlayerEvent::Duration(end));
+        shared.sync_controls();
+        shared.wake();
+    }
+    known
+}
+
+/// A position in a WebM file.
+#[derive(Clone, Copy, Debug)]
+struct WebmPlace {
+    offset: u64,
+    /// Between the elements of a cluster of unknown size: its time.
+    cluster: Option<i64>,
+}
+
+struct WebmStep {
+    frames: Vec<crate::webm::BlockFrame>,
+    next: WebmPlace,
+    /// Nothing follows.
+    end: bool,
+}
+
+/// Bytes read at once of a cluster of unknown size. (A recorder may write all
+/// of an hour into one.)
+const WEBM_PIECE: u64 = 256 << 10;
+
+/// Read the element at `at`: the frames of a cluster, or, if nobody knows how
+/// long that is, of its next piece, which ends before a keyframe of the track
+/// `video`.
+fn read_webm(
+    loader: &mut RangeLoader,
+    header: &crate::webm::Header,
+    video: Option<u64>,
+    at: WebmPlace,
+) -> lumen_common::Result<WebmStep> {
+    use crate::webm::{ID_CLUSTER, MAX_ELEMENT, ebml::read_element, ends_cluster};
+    let invalid = |what: String| lumen_common::Error::Decode(what);
+    let element_at = |loader: &mut RangeLoader, offset: u64| {
+        let head = loader.read(offset, 16)?;
+        if head.len() < 2 {
+            return Ok(None);
+        }
+        match read_element(&head, 0) {
+            Some(element) => Ok(Some((element, head))),
+            // (Cut off in the middle of a header.)
+            None if head.len() < 12 => Ok(None),
+            None => Err(invalid("invalid WebM element header".to_owned())),
+        }
+    };
+    let step = |offset: u64, cluster: Option<i64>| WebmStep {
+        frames: Vec::new(),
+        next: WebmPlace { offset, cluster },
+        end: false,
+    };
+    let Some(mut time) = at.cluster else {
+        let Some((element, _)) = element_at(loader, at.offset)? else {
+            return Ok(WebmStep {
+                end: true,
+                ..step(at.offset, None)
+            });
+        };
+        let start = at.offset + element.header as u64;
+        let cluster = element.id == ID_CLUSTER;
+        return match element.size {
+            None if cluster => Ok(step(start, Some(0))),
+            Some(size) if size > MAX_ELEMENT && cluster => {
+                Err(invalid("WebM cluster too large".to_owned()))
+            }
+            Some(size) if cluster => {
+                let payload = loader.read(start, size as usize)?;
+                let mut out = step(start + size, None);
+                out.end = payload.len() < size as usize;
+                crate::webm::parse_cluster(&payload, header, &mut out.frames);
+                Ok(out)
+            }
+            // Metadata (Cues at the end, Tags, …).
+            Some(size) if size <= MAX_ELEMENT => Ok(step(start + size, None)),
+            _ => Err(invalid(format!(
+                "unexpected WebM element 0x{:X} at {}",
+                element.id, at.offset
+            ))),
+        };
+    };
+    let mut end = at.offset;
+    let mut closed = false;
+    while end < at.offset + WEBM_PIECE {
+        let Some((element, head)) = element_at(loader, end)? else {
+            break;
+        };
+        if ends_cluster(element.id) {
+            closed = true;
+            break;
+        }
+        let size = element.size.filter(|&size| size <= MAX_ELEMENT);
+        let size = size.ok_or_else(|| {
+            invalid(format!(
+                "unexpected WebM element 0x{:X} at {end}",
+                element.id
+            ))
+        })?;
+        if end > at.offset && video.is_some_and(|n| crate::webm::starts_keyframe(&head, n)) {
+            break;
+        }
+        end += element.header as u64 + size;
+    }
+    if end == at.offset {
+        return Ok(WebmStep {
+            end: !closed,
+            ..step(end, None)
+        });
+    }
+    let payload = loader.read(at.offset, (end - at.offset) as usize)?;
+    let mut frames = Vec::new();
+    crate::webm::parse_piece(&payload, &mut time, header, &mut frames);
+    Ok(WebmStep {
+        frames,
+        next: WebmPlace {
+            offset: end,
+            cluster: (!closed).then_some(time),
+        },
+        end: (payload.len() as u64) < end - at.offset,
+    })
+}
+
+/// How long a recording is that does not say so, if it is so short that
+/// Chromium knows when it has read the start.
+fn short_webm_end(
+    loader: &mut RangeLoader,
+    header: &crate::webm::Header,
+    mut place: WebmPlace,
+) -> lumen_common::Result<Option<f64>> {
+    let mut end = 0.0f64;
+    while end <= 5.0 && place.offset < 5_000_000 {
+        let step = read_webm(loader, header, None, place)?;
+        for frame in &step.frames {
+            end = end.max(frame.time + frame.duration);
+        }
+        if step.end {
+            return Ok((0.0 < end && end <= 5.0).then_some(end));
+        }
+        place = step.next;
+    }
+    Ok(None)
 }
 
 /// Progressive Ogg, FLAC, WAV, MP3 and ADTS: stream the demuxer's samples into the audio
@@ -3609,7 +3921,7 @@ fn fetch_audio(
                 let mut slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(slot) = slots.first_mut() {
                     let buffer = slot.buffer.file();
-                    buffer.playhead = buffer.playhead.max(shared.clock());
+                    shared.advance(buffer);
                     buffer.push(samples);
                 }
             }

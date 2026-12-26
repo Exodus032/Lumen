@@ -146,6 +146,9 @@ pub struct Tab {
     epoch: u64,
     session: SessionHistory,
     title: String,
+    /// Its engine tells of its document, and what it told last.
+    listened: bool,
+    a11y: Option<Arc<lumen_common::a11y::Tree>>,
     /// Its document's icon (`Some(None)`: it has none); `None`: not known
     /// yet.
     icon: Option<Option<ImageRef>>,
@@ -267,6 +270,8 @@ pub struct Tab {
     sleeping: Option<SleepingWindow>,
     /// The page wants to be asked before it is left.
     guarded: bool,
+    /// The user entered something there ([`EngineEvent::Entered`]).
+    entered: bool,
     before: Option<Box<Before>>,
     closing: Option<Closing>,
     /// The page let its tab go, as the whole window closes.
@@ -326,6 +331,8 @@ impl Tab {
             deferred_post: None,
             internal: false,
             memory: None,
+            listened: false,
+            a11y: None,
             family: id.0,
             empty: false,
             used: false,
@@ -335,6 +342,7 @@ impl Tab {
             next_window: None,
             sleeping: None,
             guarded: false,
+            entered: false,
             before: None,
             closing: None,
             let_go: false,
@@ -455,6 +463,7 @@ impl Tab {
         self.pending = Pending::None;
         self.internal = false;
         self.guarded = false;
+        self.entered = false;
         self.before = None;
         self.closing = None;
     }
@@ -519,6 +528,12 @@ impl Tab {
 
     pub fn scroll(&self) -> Point {
         self.scroll
+    }
+
+    /// The document as assistive technology sees it
+    /// ([`TabManager::listen_a11y`]).
+    pub fn a11y(&self) -> Option<Arc<lumen_common::a11y::Tree>> {
+        self.a11y.clone().filter(|t| !t.nodes.is_empty())
     }
 
     pub fn hovered_link(&self) -> Option<&Url> {
@@ -1050,6 +1065,26 @@ impl TabManager {
         self.active = self.tabs.iter().position(|t| t.id == active).unwrap_or(0);
     }
 
+    /// Assistive technology reads the active tab, and only that one.
+    pub fn listen_a11y(&mut self) {
+        let active = self.active;
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            let on = i == active;
+            if t.listened != on && t.engine.is_some() {
+                t.listened = on;
+                t.a11y = None;
+                t.send(EngineCommand::Accessibility(on));
+            }
+        }
+    }
+
+    /// Assistive technology did `action` with node `target` of the page.
+    pub fn a11y_action(&mut self, target: u64, action: lumen_common::a11y::Action) {
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.send(EngineCommand::AccessibilityAction { target, action });
+        }
+    }
+
     /// Have tab `idx` play unheard, or not.
     pub fn mute(&mut self, idx: usize, muted: bool) {
         if let Some(t) = self.tabs.get_mut(idx) {
@@ -1145,12 +1180,13 @@ impl TabManager {
         t.session.current_mut().scroll = t.scroll;
         t.close_popup();
         t.bubble = None;
-        if !t.watched {
-            t.send(EngineCommand::SetVisible(false));
-        }
+        // (`blur` comes before `visibilitychange`, as in Chrome.)
         if t.sent_focus == Some(true) {
             t.sent_focus = Some(false);
             t.send(EngineCommand::SetFocus(false));
+        }
+        if !t.watched {
+            t.send(EngineCommand::SetVisible(false));
         }
         if !t.watched {
             t.frame = None;
@@ -2054,6 +2090,8 @@ impl TabManager {
         t.question = None;
         t.sent_focus = None;
         t.sent_scroll = None;
+        t.listened = false;
+        t.a11y = None;
         t.text_input = None;
         t.popup = None;
         t.bubble = None;
@@ -2298,7 +2336,7 @@ impl TabManager {
                 } else {
                     t.hidden_since
                 },
-                audible: t.audible || capture_use::of(t.id).any() || rtc::in_use(t.id),
+                needed: t.audible || t.entered || capture_use::of(t.id).any() || rtc::in_use(t.id),
                 family: t.family,
             })
             .collect()
@@ -2364,6 +2402,10 @@ impl TabManager {
             }
             EngineEvent::Guarded(guarded) => {
                 t.guarded = guarded;
+                return false;
+            }
+            EngineEvent::Entered => {
+                t.entered = true;
                 return false;
             }
             EngineEvent::CopiedSession(storage) => {
@@ -2460,6 +2502,7 @@ impl TabManager {
             EngineEvent::LoadStarted { .. }
             | EngineEvent::Stayed
             | EngineEvent::Guarded(_)
+            | EngineEvent::Entered
             | EngineEvent::CopiedSession(_)
             | EngineEvent::NextWindow { .. }
             | EngineEvent::CloseAnswer(_) => unreachable!("handled above"),
@@ -2512,6 +2555,7 @@ impl TabManager {
                     t.icon = None;
                     t.icon_wanted = None;
                     t.guarded = false;
+                    t.entered = false;
                 }
                 t.pending_visit = Some(url);
                 true
@@ -2608,6 +2652,12 @@ impl TabManager {
             EngineEvent::LoadFailed { url, error } => {
                 // An error page: shown for `url`, but nobody's document.
                 t.forget_document();
+                t.memory = None;
+                t.audible = false;
+                t.text_input = None;
+                t.popup = None;
+                t.bubble = None;
+                t.pdf_viewer = false;
                 t.committed_url = Some(url);
                 t.failed = !matches!(error, Error::Certificate(_));
                 t.pending_entry = false;
@@ -2698,6 +2748,9 @@ impl TabManager {
             }
             EngineEvent::CloseWindow => {
                 // (Its page is hidden first, as in Chrome.)
+                if t.sent_focus.take() == Some(true) {
+                    t.send(EngineCommand::SetFocus(false));
+                }
                 t.send(EngineCommand::SetVisible(false));
                 self.remove_tab(idx, now, true);
                 true
@@ -2888,6 +2941,13 @@ impl TabManager {
             // (The window answers.)
             EngineEvent::PointerLock(_) => false,
             // Phase 4 (PLAN.md §10.4): kept for `about:settings` "About".
+            EngineEvent::Accessibility(tree) => {
+                let t = &mut self.tabs[idx];
+                if t.listened {
+                    t.a11y = Some(tree);
+                }
+                idx == self.active
+            }
             EngineEvent::Memory(memory) => {
                 self.tabs[idx].memory = Some(memory);
                 false
@@ -4210,6 +4270,15 @@ mod tests {
         h.open("https://bg.test/", OpenMode::Background);
         assert!(!h.mgr.tabs()[5].is_live());
         assert_eq!(h.spawner.spawns.load(Ordering::SeqCst), 6);
+
+        // What the user entered keeps its tab, until it shows another page.
+        page_event(&mut h, 0, EngineEvent::Entered);
+        for i in [3, 4, 2] {
+            h.activate(i);
+            h.loaded();
+        }
+        let live: Vec<bool> = h.mgr.tabs()[..5].iter().map(Tab::is_live).collect();
+        assert_eq!(live, [true, false, true, false, true]);
     }
 
     #[test]
@@ -5295,6 +5364,16 @@ mod tests {
         assert!(h.mgr.bubble().is_none(), "navigation hides it");
         h.loaded();
         assert_eq!(h.mgr.text_input(), None, "a new document has no focus");
+        h.inject(EngineEvent::TextInput(Some(state)));
+        h.mgr.navigate(u("https://c.test/"));
+        h.inject(EngineEvent::LoadStarted {
+            url: u("https://c.test/"),
+        });
+        h.inject(EngineEvent::LoadFailed {
+            url: u("https://c.test/"),
+            error: Error::Timeout,
+        });
+        assert_eq!(h.mgr.text_input(), None, "nor has an error page");
     }
 
     #[test]

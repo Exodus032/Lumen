@@ -144,6 +144,7 @@ fn collect_items(
             node.kind,
             BoxKind::Replaced(_)
                 | BoxKind::Control(_)
+                | BoxKind::Math(_)
                 | BoxKind::TableWrapper
                 | BoxKind::Table(_)
                 | BoxKind::TablePart

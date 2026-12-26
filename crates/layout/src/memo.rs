@@ -341,7 +341,7 @@ fn own_flags(node: &BoxNode) -> u16 {
         // (What it holds is part of its record.)
         BoxKind::Kept(k) => return k.flags & flags::PASSED,
         // Laid out in whole px.
-        BoxKind::Control(_) => flags::WHOLE,
+        BoxKind::Control(_) | BoxKind::Math(_) => flags::WHOLE,
         BoxKind::Turned(_) => flags::STUCK,
         BoxKind::Inline(ic) => {
             let free = ic

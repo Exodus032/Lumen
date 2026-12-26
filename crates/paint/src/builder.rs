@@ -1774,7 +1774,7 @@ impl<'a> Builder<'a> {
                 let round = CornerRadii::uniform(h / 2.0);
                 self.fill(clip, bar, colors.track, round);
                 let color = match fill {
-                    BarFill::Accent => colors.accent,
+                    BarFill::Accent | BarFill::Busy => colors.accent,
                     BarFill::Good => Color::rgb(0x10, 0x7C, 0x10).with_opacity(op),
                     BarFill::Fair => Color::rgb(0xFF, 0xB9, 0x00).with_opacity(op),
                     BarFill::Poor => Color::rgb(0xD8, 0x3B, 0x01).with_opacity(op),
@@ -1795,7 +1795,22 @@ impl<'a> Builder<'a> {
                         CornerRadii([corner(left), corner(right), corner(right), corner(left)]);
                     self.fill(clip, part, color, radii);
                 }
-                let frame = if fill == BarFill::Accent { 0x80 } else { 0x4D };
+                if fill == BarFill::Busy
+                    && let Some(image) = crate::busy::block(bar.width, h, color)
+                {
+                    self.emit(
+                        clip,
+                        DisplayItem::Image {
+                            rect: bar,
+                            image,
+                            fit: lumen_common::style::ObjectFit::Fill,
+                            position: Default::default(),
+                            opacity: 1.0,
+                        },
+                    );
+                }
+                let accent = matches!(fill, BarFill::Accent | BarFill::Busy);
+                let frame = if accent { 0x80 } else { 0x4D };
                 let frame = Color::rgba(0x76, 0x76, 0x76, frame).with_opacity(op);
                 self.ring(clip, bar, frame, round);
             }
@@ -2432,7 +2447,7 @@ impl<'a> Builder<'a> {
             Gradient(Arc<GradientLayer>),
         }
         let (src, iw, ih) = match source {
-            BorderImageSource::Url(url) => match self.tree.css_images.get(url) {
+            BorderImageSource::Url(url, _) => match self.tree.css_images.get(url) {
                 Some(img) => (Src::Image(img.clone()), img.width as f32, img.height as f32),
                 None => return false,
             },
@@ -3134,7 +3149,8 @@ fn layer_tiling(
     positioning: Rect,
     painting: Rect,
 ) -> Option<ImageTiling> {
-    let (iw, ih) = (image.width as f32, image.height as f32);
+    let natural = |px: u32| px as f32 / geometry.density;
+    let (iw, ih) = (natural(image.width), natural(image.height));
     if iw <= 0.0 || ih <= 0.0 || painting.is_empty() {
         return None;
     }

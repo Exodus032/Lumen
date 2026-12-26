@@ -307,6 +307,7 @@ impl Engine {
             kind: InputKind::InsertCompositionText,
             data: None,
         };
+        self.note_entry();
         state.borrow_mut().ime_text = Some(text.to_owned());
         self.fire(el, "beforeinput", true, false, input);
         let start = {

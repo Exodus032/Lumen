@@ -38,7 +38,7 @@ pub(crate) const NET_POLL: Duration = Duration::from_millis(10);
 /// Poll interval while a media player is loading/playing/seeking.
 pub(crate) const MEDIA_POLL: Duration = Duration::from_millis(40);
 /// Size limit of one `history.state`.
-pub(crate) const MAX_HISTORY_STATE_BYTES: usize = 64 << 10;
+pub(crate) const MAX_HISTORY_STATE_BYTES: usize = 2 << 20;
 
 /// One `PerformanceResourceTiming` row kept by the engine (times relative to
 /// the document's time origin).
@@ -589,6 +589,8 @@ pub(crate) struct RealmRegistry {
     pub collected: Cell<Option<(u32, Instant)>>,
     /// The windows script here can have, by browsing context.
     windows: RefCell<HashMap<u32, Window>>,
+    /// Compiled code for all of them.
+    pub code: crate::code::CodeCache,
 }
 
 /// The window of a browsing context, one object whatever it shows.
@@ -615,7 +617,25 @@ impl RealmRegistry {
             entries: RefCell::new(Vec::new()),
             collected: Cell::new(None),
             windows: RefCell::default(),
+            code: crate::code::CodeCache::default(),
         }
+    }
+
+    /// More than one realm lives here.
+    pub(crate) fn crowded(&self) -> bool {
+        self.contexts.borrow().len() > 1 && self.living() > 1
+    }
+
+    /// How many documents have a realm here.
+    pub(crate) fn living(&self) -> usize {
+        let contexts = self.contexts.borrow();
+        let live = contexts.values().filter_map(std::rc::Weak::upgrade);
+        live.filter(|s| !s.gone.get()).count()
+    }
+
+    /// Whether the document `doc` still has its realm.
+    pub(crate) fn lives(&self, doc: u32) -> bool {
+        self.shared_of_doc(doc).is_some_and(|s| !s.gone.get())
     }
 
     /// The window of the browsing context `id`.
@@ -794,6 +814,9 @@ pub(crate) struct Shared {
     pub deadline: Rc<Cell<Option<Instant>>>,
     /// The interrupt handler fired during the running entry.
     pub interrupted: Rc<Cell<bool>>,
+    /// Asks both whether the running script has to end; who is not QuickJS
+    /// (wasm) asks it too.
+    pub over: Rc<dyn Fn() -> bool>,
     /// The page's clock during `run_pending` (fake clocks in tests).
     pub clock: Cell<Option<Instant>>,
     /// When `run_pending` last ran: polled helpers (active media players,
@@ -1099,6 +1122,7 @@ impl Shared {
             wrapped: RefCell::new(HashSet::new()),
             deadline: Rc::new(Cell::new(None)),
             interrupted: Rc::new(Cell::new(false)),
+            over: Rc::new(|| false),
             clock: Cell::new(None),
             last_pending: Cell::new(None),
             time_origin,
@@ -1504,6 +1528,11 @@ impl Shared {
         if let Some(top) = top {
             self.recycle_if_unreferenced(top);
         }
+    }
+
+    /// The document is being left, or its window closes: it opens nothing.
+    pub(crate) fn goes_away(&self) -> bool {
+        self.dismissal.get().is_some() || self.host.borrow().context_closed(self.context)
     }
 
     /// Transient activation: the user acted a moment ago.

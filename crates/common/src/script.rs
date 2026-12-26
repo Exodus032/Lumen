@@ -361,6 +361,35 @@ pub enum ScrollAlignment {
     CenterIfNeeded,
 }
 
+/// See [`ScriptHost::target_areas`]. Edges `[left, top, right, bottom]` in
+/// document px.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TargetArea {
+    /// The union of the element's border boxes; `None` when not rendered.
+    pub border: Option<[f64; 4]>,
+    /// What the scroll containers around it leave visible; `None` when there
+    /// are none.
+    pub clip: Option<[f64; 4]>,
+}
+
+impl TargetArea {
+    /// The edges `[left, top, right, bottom]` of all of `rects`.
+    pub fn bounds(rects: &[Rect]) -> Option<[f64; 4]> {
+        let edges = rects.iter().map(|r| {
+            let (x, y) = (f64::from(r.x), f64::from(r.y));
+            [x, y, x + f64::from(r.width), y + f64::from(r.height)]
+        });
+        edges.reduce(|a, b| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        })
+    }
+}
+
 /// Inner-scroll geometry of a scroll-container element.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ElementScroll {
@@ -482,6 +511,29 @@ pub trait ScriptHost {
     /// not rendered). `getBoundingClientRect` = union − scroll;
     /// `offsetWidth`/`clientWidth` derive from the first rect.
     fn layout_rects(&mut self, node: NodeId) -> Vec<Rect>;
+
+    /// Where the targets of `IntersectionObserver`s are, all at once.
+    fn target_areas(&mut self, targets: &[NodeId]) -> Vec<TargetArea> {
+        let area = |&target: &NodeId| TargetArea {
+            border: TargetArea::bounds(&self.layout_rects(target)),
+            clip: None,
+        };
+        targets.iter().map(area).collect()
+    }
+
+    /// What the targets of `ResizeObserver`s measure (px): the width and
+    /// height of the border box, padding and border (top, right, bottom,
+    /// left).
+    fn target_sizes(&mut self, targets: &[NodeId]) -> Vec<[f32; 10]> {
+        let size = |&target: &NodeId| {
+            let [x0, y0, x1, y1] =
+                TargetArea::bounds(&self.layout_rects(target)).unwrap_or_default();
+            let mut size = [0.0; 10];
+            size[..2].copy_from_slice(&[(x1 - x0) as f32, (y1 - y0) as f32]);
+            size
+        };
+        targets.iter().map(size).collect()
+    }
 
     /// [`Self::layout_rects`] of the bytes `bytes` of a text node.
     fn text_rects(&mut self, node: NodeId, bytes: std::ops::Range<usize>) -> Vec<Rect> {
@@ -929,6 +981,11 @@ pub trait ScriptHost {
     /// Where the browser's window is.
     fn window_place(&self) -> WindowPlace {
         WindowPlace::default()
+    }
+
+    /// Where the document's viewport is in that of its tab, CSS px.
+    fn corner(&self) -> Point {
+        Point::ZERO
     }
 
     /// Move or size this document's small window.
@@ -1947,6 +2004,13 @@ pub trait ScriptContext {
 
     /// Run a full garbage collection (tab hidden, memory pressure).
     fn collect_garbage(&mut self);
+
+    /// Whether so much came to the heap since the last collection that the
+    /// next quiet moment should have one. The engine by itself waits until
+    /// a heap is half as large again.
+    fn heap_grew(&self) -> bool {
+        false
+    }
 
     /// Collect what loading the page left behind, unless the heap is so
     /// large that this stalls the page (it was collected while it grew, and

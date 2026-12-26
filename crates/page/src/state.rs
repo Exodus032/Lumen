@@ -28,7 +28,7 @@ use lumen_common::msg::{
 use lumen_common::net::{Client, Initiator};
 use lumen_common::script::{
     ACTIVATION_TIME, CustomHighlight, DomEvent, ElementScroll, EventTarget, ImageState,
-    NavigationTiming, PostedMessage, ScriptHost, ScrollAlignment, ViewportInfo,
+    NavigationTiming, PostedMessage, ScriptHost, ScrollAlignment, TargetArea, ViewportInfo,
 };
 use lumen_common::security::Sandbox;
 use lumen_common::style::{
@@ -244,6 +244,10 @@ pub(crate) struct DocState {
     /// Derived geometry of `layout` for script queries; reset whenever its
     /// fragments or scroll state change ([`Self::geometry_changed`]).
     pub(crate) geometry: GeometryTables,
+    /// See [`Self::snap_areas`]; of the same layout and styles.
+    /// The user typed or chose something ([`EngineEvent::Entered`]).
+    pub(crate) entered: bool,
+    pub(crate) snap_areas: std::cell::OnceCell<Vec<(u32, Option<NodeId>)>>,
     pub images: ImageMap,
     /// Media surfaces of this document's `<video>`/`<audio>` elements
     /// (attached and detached by script, fed to layout).
@@ -495,9 +499,9 @@ pub(crate) struct DocState {
     /// The declared refresh (`<meta http-equiv=refresh>`, `Refresh` header)
     /// still to come; taken when due or canceled.
     pub refresh: Option<crate::refresh::Refresh>,
-    /// A refresh was declared (later declarations are ignored, even after
-    /// the first was canceled).
-    refresh_declared: bool,
+    /// The delay of the last refresh that counted (also after it was
+    /// canceled): see [`Self::declare_refresh`].
+    refresh_declared: Option<std::time::Duration>,
     /// The `load` event fired: declared refreshes start their timer at once.
     pub(crate) completely_loaded: bool,
     pub(crate) services: EngineServices,
@@ -545,6 +549,58 @@ impl DocState {
             || self
                 .activated_at
                 .is_some_and(|at| at.elapsed() < ACTIVATION_TIME && !self.place.gesture_used(at))
+    }
+
+    /// The border boxes of `node` (document px) in the current layout.
+    fn rects_now(&self, node: NodeId) -> Vec<Rect> {
+        let rects = self.layout.document_rects_in(
+            node,
+            self.styles.get(node),
+            self.viewport.scroll,
+            &self.geometry,
+        );
+        self.with_block_in_inline_boxes(node, rects)
+    }
+
+    /// What the scroll containers above `node` (across shadow roots) leave
+    /// visible in the current layout. `known`: of the parents asked about
+    /// before.
+    fn scroller_clip(
+        &self,
+        node: NodeId,
+        known: &mut HashMap<NodeId, Option<[f64; 4]>>,
+    ) -> Option<[f64; 4]> {
+        let above = |n: NodeId| {
+            self.doc
+                .node(n)
+                .parent()
+                .or_else(|| self.doc.shadow_host(n))
+        };
+        let mut path = Vec::new();
+        let mut clip = None;
+        for parent in std::iter::successors(above(node), |&p| above(p)) {
+            if let Some(&found) = known.get(&parent) {
+                clip = found;
+                break;
+            }
+            path.push(parent);
+        }
+        for &parent in path.iter().rev() {
+            if (self.layout.scroll_extent_in(parent, &self.geometry)).is_some() {
+                let own = TargetArea::bounds(&self.rects_now(parent)).unwrap_or_default();
+                clip = Some(match clip {
+                    None => own,
+                    Some(outer) => [
+                        own[0].max(outer[0]),
+                        own[1].max(outer[1]),
+                        own[2].min(outer[2]),
+                        own[3].min(outer[3]),
+                    ],
+                });
+            }
+            known.insert(parent, clip);
+        }
+        clip
     }
 
     /// An inline element's client rects also cover the block-level children
@@ -671,6 +727,8 @@ impl DocState {
             media,
             layout: LayoutTree::default(),
             geometry: GeometryTables::default(),
+            snap_areas: Default::default(),
+            entered: false,
             // Pre-decoded images (image documents) are kept as they are.
             image_srcs: HashMap::new(),
             images,
@@ -784,7 +842,7 @@ impl DocState {
             activated_at: None,
             activated_before: false,
             refresh: None,
-            refresh_declared: false,
+            refresh_declared: None,
             completely_loaded: false,
             services: parts.services,
             out: parts.out,
@@ -1120,6 +1178,7 @@ impl DocState {
     /// repaint for paint-only changes, move transformed boxes, relayout the
     /// changed subtrees otherwise.
     fn apply_style_damage(&mut self, damage: StyleDamage) {
+        self.snap_areas.take();
         let Some(mut changes) = self.styles.take_changes() else {
             // A style engine that does not say what changed.
             if damage != StyleDamage::None {
@@ -1535,6 +1594,7 @@ impl DocState {
     /// geometry is recomputed on the next query.
     pub(crate) fn geometry_changed(&mut self) {
         self.geometry = GeometryTables::default();
+        self.snap_areas.take();
         self.lazy_images.moved();
         self.motion_plan.stale = true;
     }
@@ -1582,7 +1642,11 @@ impl DocState {
             let Some(node) = fragment.node else { continue };
             let is_frame = self.doc.element(node).is_some_and(|e| {
                 e.namespace == Namespace::Html
-                    && (e.is_frame() || matches!(self.doc.embedded(node), Some(Embedded::Frame(_))))
+                    && (e.is_frame()
+                        || matches!(
+                            self.doc.embedded(node),
+                            Some(Embedded::Frame(_) | Embedded::Svg(_))
+                        ))
             });
             if !is_frame || matches!(fragment.kind, FragmentKind::Text(_)) {
                 continue;
@@ -2097,6 +2161,17 @@ impl DocState {
                     self.check_picture(parent);
                 }
             }
+            ("source", "width" | "height") => {
+                let parent = self.doc.node(element).parent();
+                let imgs: Vec<NodeId> = parent
+                    .into_iter()
+                    .flat_map(|p| self.doc.children(p))
+                    .filter(|&c| self.doc.element(c).is_some_and(|e| e.is("img")))
+                    .collect();
+                for img in imgs {
+                    self.doc.touch_attribute(img, "width");
+                }
+            }
             ("script", "src") => self.script_candidate(element),
             ("style", "media" | "type") => self.sheets_dirty = true,
             ("link", "rel" | "href" | "media" | "type" | "disabled") => {
@@ -2502,7 +2577,9 @@ impl DocState {
                         };
                         self.image_changed(node);
                         // A poster is not the `<video>`'s resource: no event.
-                        if self.doc.element(node).is_some_and(|e| !e.is("video")) {
+                        // (An SVG document has the event of its frame.)
+                        let document = matches!(self.doc.embedded(node), Some(Embedded::Svg(_)));
+                        if !document && self.doc.element(node).is_some_and(|e| !e.is("video")) {
                             self.tasks.push_back(Task::Event(
                                 EventTarget::Node(node),
                                 DomEvent::simple(event, false, false),
@@ -2747,8 +2824,12 @@ impl DocState {
                 }
                 continue;
             }
-            let wanted =
-                images::element_source(&self.doc, img, &self.media, self.services.style.as_ref());
+            let style = self.services.style.as_ref();
+            if is_img {
+                let source = images::picture_source(&self.doc, img, &self.media, style);
+                self.doc.set_size_source(img, source);
+            }
+            let wanted = images::element_source(&self.doc, img, &self.media, style);
             let earlier = self
                 .detached_images
                 .remove(&img)
@@ -2793,7 +2874,7 @@ impl DocState {
                 self.images.insert(img, image);
                 self.doc.set_image_density(img, density);
                 self.image_changed(img);
-                if !is_video {
+                if !is_video && !matches!(self.doc.embedded(img), Some(Embedded::Svg(_))) {
                     self.tasks.push_back(Task::Event(
                         EventTarget::Node(img),
                         DomEvent::simple("load", false, false),
@@ -3319,7 +3400,7 @@ impl DocState {
 
     /// After the document was installed: the `Refresh` response header, then
     /// the parser-inserted `<meta http-equiv=refresh>` elements in tree order
-    /// (the first valid declaration wins).
+    /// (see [`Self::declare_refresh`] for several).
     pub fn scan_refresh(&mut self, header: Option<&str>) {
         if let Some(content) = header {
             self.declare_refresh(content);
@@ -3333,7 +3414,7 @@ impl DocState {
 
     /// A connected `<meta>` (parsed or inserted by script).
     fn meta_inserted(&mut self, meta: NodeId) {
-        if self.refresh_declared || self.error_page {
+        if self.error_page {
             return;
         }
         let Some(el) = self.doc.element(meta) else {
@@ -3411,14 +3492,15 @@ impl DocState {
     }
 
     fn declare_refresh(&mut self, content: &str) {
-        if self.refresh_declared {
-            return;
-        }
         let Some(mut refresh) = crate::refresh::parse(content, &self.doc.url, &self.doc.base_url())
         else {
             return;
         };
-        self.refresh_declared = true;
+        // (A later one counts unless it would come after the earlier.)
+        if self.refresh_declared.is_some_and(|d| refresh.delay > d) {
+            return;
+        }
+        self.refresh_declared = Some(refresh.delay);
         if self.completely_loaded {
             refresh.arm(std::time::Instant::now());
         }
@@ -3627,10 +3709,10 @@ impl DocState {
         // Most elements asked about do not scroll, whatever moves inside.
         self.update_node_style(element);
         self.flush_layout();
-        self.layout.scroll_extent(element)?;
+        self.layout.scroll_extent_in(element, &self.geometry)?;
         self.update_style_query();
         self.flush_layout();
-        let (scroll, client) = self.layout.scroll_extent(element)?;
+        let (scroll, client) = self.layout.scroll_extent_in(element, &self.geometry)?;
         Some(ElementScroll {
             offset: self.layout.scroll.offset(element),
             scroll,
@@ -4134,13 +4216,56 @@ impl ScriptHost for DocState {
             return self.layout_box(node).into_iter().collect();
         }
         self.flush_layout();
-        let rects = self.layout.document_rects_in(
-            node,
-            self.styles.get(node),
-            self.viewport.scroll,
-            &self.geometry,
-        );
-        self.with_block_in_inline_boxes(node, rects)
+        self.rects_now(node)
+    }
+
+    fn target_areas(&mut self, targets: &[NodeId]) -> Vec<TargetArea> {
+        self.update_style_query();
+        self.flush_layout();
+        let mut clips = HashMap::new();
+        let mut areas = Vec::with_capacity(targets.len());
+        for &target in targets {
+            let rects = if self.in_transition(target) {
+                self.layout_box(target).into_iter().collect()
+            } else {
+                self.rects_now(target)
+            };
+            areas.push(TargetArea {
+                border: TargetArea::bounds(&rects),
+                clip: self.scroller_clip(target, &mut clips),
+            });
+        }
+        areas
+    }
+
+    fn target_sizes(&mut self, targets: &[NodeId]) -> Vec<[f32; 10]> {
+        self.update_style_query();
+        self.flush_layout();
+        let size = |&target: &NodeId| {
+            let rects = if self.in_transition(target) {
+                self.layout_box(target).into_iter().collect()
+            } else {
+                self.rects_now(target)
+            };
+            let [x0, y0, x1, y1] = TargetArea::bounds(&rects).unwrap_or_default();
+            let style = self.styles.get(target);
+            let edges = self.layout.used_edges(target, style, &self.geometry);
+            let padding = edges.map(|(_, padding)| padding).unwrap_or_default();
+            let border = style.map(|s| s.border_width).unwrap_or_default();
+            [
+                (x1 - x0) as f32,
+                (y1 - y0) as f32,
+                padding.top,
+                padding.right,
+                padding.bottom,
+                padding.left,
+                border.top,
+                border.right,
+                border.bottom,
+                border.left,
+            ]
+        };
+        targets.iter().map(size).collect()
     }
 
     fn text_rects(&mut self, node: NodeId, bytes: std::ops::Range<usize>) -> Vec<Rect> {
@@ -4156,7 +4281,8 @@ impl ScriptHost for DocState {
     ) -> Option<(lumen_common::geom::EdgeSizes, lumen_common::geom::EdgeSizes)> {
         self.update_node_style(node);
         self.flush_layout();
-        self.layout.used_edges(node, self.styles.get(node))
+        self.layout
+            .used_edges(node, self.styles.get(node), &self.geometry)
     }
 
     fn layout_box(&mut self, node: NodeId) -> Option<Rect> {
@@ -4164,18 +4290,20 @@ impl ScriptHost for DocState {
         if self.in_transition(node) {
             let style = self.styles.get(node).cloned();
             let tree = self.transition_layout()?;
-            let i = tree.own_fragment(node, style.as_ref())?;
+            let i = tree.own_fragment(node, style.as_ref(), &GeometryTables::default())?;
             return Some(tree.element_rect(i));
         }
         self.flush_layout();
-        let i = self.layout.own_fragment(node, self.styles.get(node))?;
+        let style = self.styles.get(node);
+        let i = self.layout.own_fragment(node, style, &self.geometry)?;
         Some(self.layout.element_rect(i))
     }
 
     fn offset_box(&mut self, node: NodeId) -> Option<(Rect, Rect)> {
         self.update_node_style(node);
         self.flush_layout();
-        let found = self.layout.own_fragment(node, self.styles.get(node));
+        let style = self.styles.get(node);
+        let found = self.layout.own_fragment(node, style, &self.geometry);
         let is_inline = found.is_none_or(|i| {
             let f = &self.layout.fragments[i];
             f.style.display == Display::Inline && matches!(f.kind, FragmentKind::Box)
@@ -4623,6 +4751,10 @@ impl ScriptHost for DocState {
         self.place.window()
     }
 
+    fn corner(&self) -> Point {
+        self.place.corner()
+    }
+
     fn place_window(&mut self, place: WindowPlace) {
         self.place.set_window(place);
         self.out.emit(EngineEvent::PlaceWindow(place));
@@ -5045,7 +5177,16 @@ impl ScriptHost for DocState {
 
     fn drag_file_types(&self) -> Vec<String> {
         self.file_drag.as_ref().map_or_else(Vec::new, |d| {
-            d.files.iter().map(|f| f.mime.clone()).collect()
+            // (A folder is one of them, without a type.)
+            let mut folders = HashSet::new();
+            let types = d
+                .files
+                .iter()
+                .filter_map(|f| match f.relative_path.split_once('/') {
+                    None => Some(f.mime.clone()),
+                    Some((folder, _)) => folders.insert(folder).then(String::new),
+                });
+            types.collect()
         })
     }
 

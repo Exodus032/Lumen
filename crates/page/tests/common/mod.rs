@@ -873,6 +873,7 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::Stayed => "Stayed",
             EngineEvent::CloseAnswer(_) => "CloseAnswer",
             EngineEvent::Guarded(_) => "Guarded",
+            EngineEvent::Entered => "Entered",
             EngineEvent::CopiedSession(_) => "CopiedSession",
             EngineEvent::LinkHovered(_) => "LinkHovered",
             EngineEvent::CursorChanged(_) => "CursorChanged",
@@ -921,6 +922,7 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::BackToSafety => "BackToSafety",
             EngineEvent::Unresponsive(_) => "Unresponsive",
             EngineEvent::EvalResult(_) => "EvalResult",
+            EngineEvent::Accessibility(_) => "Accessibility",
         })
         .collect()
 }

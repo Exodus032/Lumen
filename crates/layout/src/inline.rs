@@ -291,6 +291,8 @@ pub(crate) struct InlineContent {
     /// The document is in quirks mode: the line height calculation quirk
     /// (Quirks Mode §3.3) applies, so `<td><img height=5></td>` is 5px tall.
     pub quirks: bool,
+    /// The block is a list item, whose own line height always counts.
+    pub list_item: bool,
     /// Whether the first line's over and the last line's under side are
     /// trimmed (`text-box-trim` of the container or of an ancestor whose
     /// first or last formatted line this is, see `Builder::trim_text_box`),
@@ -334,6 +336,7 @@ impl InlineContent {
             ellipsis: None,
             line_clamp: 0,
             quirks: false,
+            list_item: false,
             trim: (false, false),
             text_box_edge: container.text_box_edge,
             tight: false,
@@ -584,10 +587,11 @@ fn delta_of(deltas: &[(u32, f32)], root: Option<u32>) -> f32 {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Sizing {
-    Min,
-    Max,
-    /// Content width, and content height when definite (percentage
-    /// heights of atomic inlines resolve against it).
+    /// With the content height when definite: percentage heights of atomic
+    /// inlines resolve against it, and with them the widths of images.
+    Min(Option<f32>),
+    Max(Option<f32>),
+    /// Content width and height.
     Definite(f32, Option<f32>),
 }
 
@@ -597,6 +601,11 @@ impl Sizing {
             Sizing::Definite(w, _) => Some(w),
             _ => None,
         }
+    }
+
+    fn height(self) -> Option<f32> {
+        let (Sizing::Min(h) | Sizing::Max(h) | Sizing::Definite(_, h)) = self;
+        h
     }
 }
 
@@ -654,8 +663,8 @@ fn measure_atom(tree: &mut BoxTree, node: NodeId, parent: Option<u32>, sizing: S
             AvailableSpace::Definite((w - margin.left - margin.right).max(0.0)),
             RunMode::PerformLayout,
         ),
-        Sizing::Min => (AvailableSpace::MinContent, RunMode::ComputeSize),
-        Sizing::Max => (AvailableSpace::MaxContent, RunMode::ComputeSize),
+        Sizing::Min(_) => (AvailableSpace::MinContent, RunMode::ComputeSize),
+        Sizing::Max(_) => (AvailableSpace::MaxContent, RunMode::ComputeSize),
     };
     let out = tree.compute_node(
         node,
@@ -663,10 +672,7 @@ fn measure_atom(tree: &mut BoxTree, node: NodeId, parent: Option<u32>, sizing: S
             taffy::Size::NONE,
             taffy::Size {
                 width: basis,
-                height: match sizing {
-                    Sizing::Definite(_, h) => h,
-                    _ => None,
-                },
+                height: sizing.height(),
             },
             taffy::Size {
                 width: avail,
@@ -853,9 +859,9 @@ fn indent(ic: &InlineContent, basis: Option<f32>) -> f32 {
 }
 
 /// Min-content inline size: the widest unbreakable sequence.
-fn min_content(tree: &mut BoxTree, ic: &InlineContent) -> f32 {
+fn min_content(tree: &mut BoxTree, ic: &InlineContent, height: Option<f32>) -> f32 {
     let mut atoms = Vec::new();
-    let pieces = build_pieces(tree, ic, Sizing::Min, &mut atoms);
+    let pieces = build_pieces(tree, ic, Sizing::Min(height), &mut atoms);
     let mut best = 0.0f32;
     let mut cur = indent(ic, None).max(0.0);
     let mut trail = 0.0f32;
@@ -886,9 +892,9 @@ fn min_content(tree: &mut BoxTree, ic: &InlineContent) -> f32 {
 }
 
 /// Max-content inline size: the widest forced line.
-fn max_content(tree: &mut BoxTree, ic: &InlineContent) -> f32 {
+fn max_content(tree: &mut BoxTree, ic: &InlineContent, height: Option<f32>) -> f32 {
     let mut atoms = Vec::new();
-    let pieces = build_pieces(tree, ic, Sizing::Max, &mut atoms);
+    let pieces = build_pieces(tree, ic, Sizing::Max(height), &mut atoms);
     let mut best = 0.0f32;
     let mut cur = indent(ic, None).max(0.0);
     let mut trail = 0.0f32;
@@ -957,6 +963,14 @@ fn compute_inline_inner(
     let is_scroll =
         style.overflow.x.is_scroll_container() || style.overflow.y.is_scroll_container();
     let known = inputs.known_dimensions.or(node_size);
+    // The percentage basis for atomic heights. An anonymous box is skipped
+    // (CSS 2 §9.2.1.1): its parent's basis applies (w3schools' consent
+    // iframe, `height: 100%` beside a fixed backdrop sibling).
+    let content_h = match known.height {
+        Some(h) => Some((h - pb.height).max(0.0)),
+        None if t.node(id).dom.is_none() => inputs.parent_size.height,
+        None => None,
+    };
 
     let border_w = match known.width {
         Some(w) => w,
@@ -964,15 +978,15 @@ fn compute_inline_inner(
             let content = match inputs.available_space.width {
                 AvailableSpace::Definite(a) => {
                     let a = (a - pb.width).max(0.0);
-                    let max = max_content(tree, ic);
+                    let max = max_content(tree, ic, content_h);
                     if max <= a {
                         max
                     } else {
-                        a.max(min_content(tree, ic))
+                        a.max(min_content(tree, ic, content_h))
                     }
                 }
-                AvailableSpace::MinContent => min_content(tree, ic),
-                AvailableSpace::MaxContent => max_content(tree, ic),
+                AvailableSpace::MinContent => min_content(tree, ic, content_h),
+                AvailableSpace::MaxContent => max_content(tree, ic, content_h),
             };
             content + pb.width
         }
@@ -1000,14 +1014,6 @@ fn compute_inline_inner(
 
     let perform = inputs.run_mode == RunMode::PerformLayout;
     let mut candidates = OofCandidates::new();
-    // The percentage basis for atomic heights. An anonymous box is skipped
-    // (CSS 2 §9.2.1.1): its parent's basis applies (w3schools' consent
-    // iframe, `height: 100%` beside a fixed backdrop sibling).
-    let content_h = match known.height {
-        Some(h) => Some((h - pb.height).max(0.0)),
-        None if tree.node(id).dom.is_none() => inputs.parent_size.height,
-        None => None,
-    };
     let lines = match ctx {
         Some(ctx) if !is_scroll => {
             let mut lines = layout_lines(
@@ -1351,6 +1357,7 @@ fn line_extent(
     };
     let text_like = |p: &Piece| matches!(p.kind, PieceKind::Text { .. } | PieceKind::Break(_));
     let root_counts = !ic.quirks
+        || ic.list_item
         || pieces[..counted]
             .iter()
             .any(|p| text_like(p) && p.kind.owner(ic, atoms).is_none());
@@ -1379,7 +1386,8 @@ fn line_extent(
     };
     let mut edge_aligned: Vec<u32> = Vec::new();
     for (i, p) in pieces.iter().enumerate() {
-        let counts = !ic.quirks || text_like(p);
+        // (With the quirk what a box holds counts for it, not for those around it.)
+        let mut counts = !ic.quirks || text_like(p);
         let mut b = p.kind.owner(ic, atoms);
         while let Some(x) = b {
             if stamp[x as usize] == line_no {
@@ -1387,7 +1395,8 @@ fn line_extent(
             }
             let bx = &ic.boxes[x as usize];
             b = bx.parent;
-            if !counts && !has_vertical_edges(&bx.style) {
+            let holds = std::mem::replace(&mut counts, !ic.quirks);
+            if !holds && !has_vertical_edges(&bx.style) {
                 continue;
             }
             stamp[x as usize] = line_no;

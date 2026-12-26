@@ -124,7 +124,7 @@ impl FrameSpec {
         if el.namespace != lumen_common::dom::Namespace::Html {
             return None;
         }
-        if let Some(Embedded::Frame(src)) = doc.embedded(id) {
+        if let Some(Embedded::Frame(src) | Embedded::Svg(src)) = doc.embedded(id) {
             let spec = FrameSpec {
                 src: src.as_str().to_owned(),
                 srcdoc: None,
@@ -394,6 +394,8 @@ pub(crate) struct FrameSlot {
     requested: bool,
     /// The child's last document size (for scrollbars/metadata).
     pub doc_size: Size,
+    /// What assistive technology gets to know of it.
+    pub(crate) a11y: Option<Arc<lumen_common::a11y::Tree>>,
     /// The document it shows or was asked for has loaded, or failed to.
     loaded: bool,
     /// It shows a document, and its element asks for another.
@@ -437,11 +439,13 @@ pub(crate) struct FrameRuntime {
     from_child: Receiver<FrameMessage>,
     /// What it was last told ([`EngineCommand::Mute`]).
     muted: Cell<bool>,
+    /// … and [`EngineCommand::Accessibility`].
+    pub(crate) listened: Cell<bool>,
     /// Send the child the parent's current viewport size.
     viewport: Size,
     scale: f32,
     /// The child's scroll offset (the parent forwards `ScrollPosition`).
-    scroll: Point,
+    pub(crate) scroll: Point,
     /// The engine of a frame of this origin, which has its realm in this
     /// document's QuickJS runtime: this one steps it each turn. (Script may
     /// ask for its document meanwhile: [`install_frame_starter`].)
@@ -611,6 +615,7 @@ impl Engine {
                         origin: security.origin.clone(),
                         lazy: spec.loading == "lazy",
                         doc_size: Size::ZERO,
+                        a11y: None,
                         renewed: false,
                         replaces: false,
                         guarded: false,
@@ -781,6 +786,11 @@ impl Engine {
                 let _ = rt.commands.send(EngineCommand::Wake);
             }
         }
+    }
+
+    /// Whether anybody can see the document.
+    pub(crate) fn seen(&self) -> bool {
+        self.visible && self.in_view.shown
     }
 
     /// Whether the document gets rendering updates.
@@ -964,6 +974,9 @@ impl Engine {
         let messages = runtime.messages.clone();
         let commands = runtime.commands.clone();
         slot.loaded = false;
+        // (The new one takes itself for seen until it is told.)
+        slot.in_view = InView::SHOWN;
+        slot.watched = false;
         let left = slot.runtime.replace(runtime);
         if was_local && let Some(realms) = realms {
             realms.leave(context);
@@ -1047,6 +1060,11 @@ impl Engine {
                 // The parent list itself is unchanged: re-emit it so the
                 // shell damages only the frame rect (serial compare).
                 self.repaint_existing_frame();
+            }
+            EngineEvent::Accessibility(tree) => {
+                if let Some(i) = index(self) {
+                    self.frames[i].a11y = Some(tree);
+                }
             }
             EngineEvent::LoadFinished => {
                 let Some(i) = index(self) else { return };
@@ -1139,6 +1157,7 @@ impl Engine {
             EngineEvent::CopiedSession(_)
             | EngineEvent::NextWindow { .. }
             | EngineEvent::OpenPopup { .. } => self.emit(event),
+            EngineEvent::Entered => self.note_entry(),
             // Only of windows.
             EngineEvent::CloseWindow
             | EngineEvent::FocusWindow
@@ -1480,6 +1499,7 @@ impl Engine {
                 let Some(rt) = slot.runtime.as_ref() else {
                     return false;
                 };
+                self.tell_corner(slot, rt);
                 let element = slot.element;
                 let _ = rt
                     .commands
@@ -1510,6 +1530,7 @@ impl Engine {
                 let slot = &self.frames[index];
                 let local = self.frame_local_point(slot, pos);
                 if let Some(rt) = &slot.runtime {
+                    self.tell_corner(slot, rt);
                     let _ = rt.commands.send(EngineCommand::Input(InputEvent::Wheel {
                         pos: local,
                         dx,
@@ -1582,6 +1603,13 @@ impl Engine {
         self.frames
             .iter()
             .position(|s| s.element == target && s.runtime.is_some())
+    }
+
+    /// The frame's document is about to say where on the screen a pointer is.
+    fn tell_corner(&self, slot: &FrameSlot, rt: &FrameRuntime) {
+        let (at, scroll) = (slot.rect, self.scroll);
+        let corner = Point::new(at.x - scroll.x, at.y - scroll.y);
+        self.place.set_corner(rt.context, corner);
     }
 
     fn frame_local_point(&self, slot: &FrameSlot, pos: Point) -> Point {
@@ -1699,6 +1727,13 @@ impl Engine {
             rect.width,
             rect.height,
         )
+    }
+
+    pub(crate) fn tell_corner_of(&self, element: NodeId) {
+        let slot = self.frames.iter().find(|s| s.element == element);
+        if let Some((slot, rt)) = slot.and_then(|s| Some((s, s.runtime.as_ref()?))) {
+            self.tell_corner(slot, rt);
+        }
     }
 
     /// `pos` of this document in the space of the frame's.
@@ -1937,6 +1972,7 @@ impl FrameSetup {
             messages,
             from_child,
             muted: Cell::new(false),
+            listened: Cell::new(false),
             viewport,
             scale,
             scroll: Point::ZERO,

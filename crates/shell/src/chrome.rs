@@ -1287,7 +1287,7 @@ fn push_star(list: &mut DisplayList, c: Point, r: f32, color: Color) {
 /// by the caller to `area`; scrolled horizontally so the caret stays
 /// visible.
 #[expect(clippy::too_many_arguments, reason = "plain drawing helper")]
-fn draw_field_text(
+pub(crate) fn draw_field_text(
     list: &mut DisplayList,
     text: &dyn TextSystem,
     field: &Omnibox,
@@ -2517,7 +2517,7 @@ pub fn build_find_bar(
 }
 
 /// A 12 × 6 px chevron centred on `c`, pointing up or down (2 px stroke, measured vertically).
-fn push_chevron(list: &mut DisplayList, c: Point, up: bool, color: Color) {
+pub(crate) fn push_chevron(list: &mut DisplayList, c: Point, up: bool, color: Color) {
     let (half_w, half_h, t) = (6.0, 3.0, 2.0);
     // Tip and arm ends of the V's upper edge; the lower edge is `t` below.
     let (tip_y, end_y) = if up {

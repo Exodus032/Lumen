@@ -574,6 +574,10 @@ impl ChangeLog {
     }
 }
 
+/// More removed nodes than this are not told apart
+/// ([`Document::take_loosened`]).
+const MAX_LOOSENED: usize = 4096;
+
 /// The next document's first [`Document::tree_version`].
 static NEXT_VERSIONS: AtomicU64 = AtomicU64::new(0);
 
@@ -614,6 +618,8 @@ pub struct Document {
     /// The HTTP status of its response (0: none).
     pub status: u16,
     pub quirks_mode: QuirksMode,
+    /// Parsed with scripting on: `<noscript>` is not rendered.
+    pub scripting: bool,
     /// `document.contentType`; `None`: `text/html`.
     pub content_type: Option<Box<str>>,
     /// Web fonts registered for this document with
@@ -664,6 +670,8 @@ pub struct Document {
     nonces: HashMap<NodeId, String>,
     /// See [`Self::image_density`]; absent: 1.
     image_densities: HashMap<NodeId, f32>,
+    /// See [`Self::size_source`].
+    size_sources: HashMap<NodeId, NodeId>,
     /// See [`Self::image_failed`].
     failed_images: std::collections::HashSet<NodeId>,
     /// See [`Self::set_writing`].
@@ -672,6 +680,10 @@ pub struct Document {
     xml: Option<Box<xml::XmlTables>>,
     /// See [`Self::tree_version`].
     tree_version: u64,
+    /// See [`Self::find_elements`].
+    pub(crate) lookup: crate::lookup::Lookup,
+    /// See [`Self::take_loosened`].
+    loosened: Vec<NodeId>,
     /// A `<base>` element was created here (attached or not): without one,
     /// [`Self::base_url`] needs no search.
     has_base: bool,
@@ -726,6 +738,7 @@ impl Document {
             referrer_policy: Default::default(),
             status: 0,
             quirks_mode: QuirksMode::NoQuirks,
+            scripting: false,
             content_type: None,
             font_scope: crate::text::FontScope::NONE,
             pointer_focus: false,
@@ -747,11 +760,14 @@ impl Document {
             template_hosts: HashMap::new(),
             nonces: HashMap::new(),
             image_densities: HashMap::new(),
+            size_sources: HashMap::new(),
             failed_images: Default::default(),
             writing: false,
             xml: None,
             // Distinct ranges, so a version never matches another document's.
             tree_version: NEXT_VERSIONS.fetch_add(1 << 40, Ordering::Relaxed),
+            lookup: Default::default(),
+            loosened: Vec::new(),
             has_base: false,
             has_marquee: false,
             has_smil: false,
@@ -1008,6 +1024,32 @@ impl Document {
         self.image_densities.get(&id).copied().unwrap_or(1.0)
     }
 
+    /// The element whose `width` and `height` size the `<img>` `id`: the
+    /// `<source>` of its `<picture>` it shows, when that has one of them,
+    /// else itself.
+    pub fn size_source(&self, id: NodeId) -> NodeId {
+        self.size_sources
+            .get(&id)
+            .copied()
+            .filter(|&s| {
+                self.element(s)
+                    .is_some_and(|e| e.has_attr("width") || e.has_attr("height"))
+            })
+            .unwrap_or(id)
+    }
+
+    /// `<img>` `id` shows what the `<source>` `source` names.
+    pub fn set_size_source(&mut self, id: NodeId, source: Option<NodeId>) {
+        let old = self.size_source(id);
+        match source {
+            Some(s) => self.size_sources.insert(id, s),
+            None => self.size_sources.remove(&id),
+        };
+        if self.size_source(id) != old {
+            self.touch_attribute(id, "width");
+        }
+    }
+
     /// Returns whether [`Self::image_density`] changed.
     pub fn set_image_density(&mut self, id: NodeId, density: f32) -> bool {
         let old = if density == 1.0 {
@@ -1105,6 +1147,7 @@ impl Document {
     /// Mutable access to a node's payload (links stay private). **Not
     /// recorded** in the change log: for tree builders (parser, fakes) only.
     pub fn node_mut(&mut self, id: NodeId) -> &mut Node {
+        self.lookup.changed(id);
         &mut self.nodes[id.index()]
     }
 
@@ -1171,6 +1214,13 @@ impl Document {
             DomChange::Children { .. } | DomChange::Attribute { .. }
         ) {
             self.tree_version += 1;
+        }
+        match &change {
+            DomChange::Children { parent } => self.lookup.changed(*parent),
+            DomChange::Attribute { element, name, .. } if matches!(&**name, "id" | "class") => {
+                self.lookup.changed(*element);
+            }
+            _ => {}
         }
         if self.changes.is_none() {
             return;
@@ -1495,7 +1545,18 @@ impl Document {
         n.parent = None;
         n.prev_sibling = None;
         n.next_sibling = None;
+        if self.loosened.len() <= MAX_LOOSENED {
+            self.loosened.push(node);
+        }
         self.record(DomChange::Children { parent });
+    }
+
+    /// The nodes that were taken out of a parent since the last call (they
+    /// may be back in): only what is below them can have left the document.
+    /// `None`: too many to say.
+    pub fn take_loosened(&mut self) -> Option<Vec<NodeId>> {
+        let all = std::mem::take(&mut self.loosened);
+        (all.len() <= MAX_LOOSENED).then_some(all)
     }
 
     /// Detach all children of `parent` (e.g. `textContent`/`innerHTML` setters).
@@ -1674,6 +1735,7 @@ impl Document {
                     .for_each(|l| l.retain(|&x| x != n));
             }
             self.image_densities.remove(&n);
+            self.size_sources.remove(&n);
             self.failed_images.remove(&n);
             self.top_layer.retain(|e| e.node != n);
             if let Some(x) = &mut self.xml {
@@ -1993,14 +2055,19 @@ impl Document {
             .find(|&id| self.node(id).is_element())
     }
 
-    /// The first `<head>` element.
+    /// The `<head>` of the root element.
     pub fn head(&self) -> Option<NodeId> {
-        self.elements_by_tag("head").next()
+        self.root_part("head")
     }
 
-    /// The first `<body>` element.
+    /// The `<body>` of the root element.
     pub fn body(&self) -> Option<NodeId> {
-        self.elements_by_tag("body").next()
+        self.root_part("body")
+    }
+
+    fn root_part(&self, name: &str) -> Option<NodeId> {
+        let mut parts = self.children(self.document_element()?);
+        parts.find(|&id| self.element(id).is_some_and(|e| e.is(name)))
     }
 
     /// Concatenated text of all descendant text nodes (DOM `textContent`).

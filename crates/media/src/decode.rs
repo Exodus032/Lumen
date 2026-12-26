@@ -9,10 +9,14 @@
 pub use crate::sys::{AacDecoder, H264Decoder, OpusDecoder, StoreCodec, StoreDecoder};
 
 #[cfg(windows)]
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU8, Ordering};
+#[cfg(windows)]
+use std::sync::{Arc, LazyLock};
 
 use lumen_common::Error;
 
+#[cfg(windows)]
+use crate::accel::Claim;
 use crate::audio::flac::FlacDecoder;
 use crate::audio::mpeg::Mp3Decoder;
 #[cfg(windows)]
@@ -21,11 +25,15 @@ use crate::audio::vorbis::VorbisDecoder;
 use crate::audio::wav::PcmFormat;
 #[cfg(windows)]
 use crate::av1::Av1Decoder;
+#[cfg(windows)]
+use crate::convert::Nv12Frame;
 use crate::mp4::Codec;
 #[cfg(windows)]
 use crate::mp4::Colour;
 #[cfg(windows)]
 use crate::remote::{self, Loss, Probe, RemoteAudio, RemoteVideo};
+#[cfg(windows)]
+use crate::sys::card::{Pipe, Profile, Reader};
 
 /// Start Media Foundation once for the MIME probes (idempotent; production
 /// starts it in `MediaEngine` and never shuts it down).
@@ -199,9 +207,40 @@ pub fn video_available(codec: &Codec) -> bool {
 #[cfg(windows)]
 pub struct VideoDecoder {
     engine: Engine,
+    /// It decodes on the graphics card of this process: the way back.
+    pipe: Option<Pipe>,
+    /// Its right to the card, wherever that is used.
+    claim: Option<Claim>,
+    /// No more input follows.
+    ended: bool,
     /// What the stream itself says about its colours.
     colour: Colour,
     reads: Reads,
+}
+
+/// [`VideoDecoder::warm_up`]: the card stays ready until this is dropped.
+#[cfg(windows)]
+pub struct Warmth {
+    state: Arc<AtomicU8>,
+    _until: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(windows)]
+const PENDING: u8 = 0;
+#[cfg(windows)]
+const READY: u8 = 1;
+#[cfg(windows)]
+const REFUSED: u8 = 2;
+
+#[cfg(windows)]
+impl Warmth {
+    /// Whether the card takes the video, once that is known.
+    pub fn ready(&self) -> Option<bool> {
+        match self.state.load(Ordering::Acquire) {
+            PENDING => None,
+            state => Some(state == READY),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -228,6 +267,60 @@ enum Reads {
 #[cfg(windows)]
 impl VideoDecoder {
     pub fn new(codec: &Codec) -> Result<VideoDecoder, Error> {
+        let engine = Engine::new(codec)?;
+        Ok(VideoDecoder::with(codec, engine, None))
+    }
+
+    /// On the graphics card. `None`: it does not take this video. After
+    /// [`Loss::Card`], too, the video needs [`Self::new`].
+    pub fn on_card(codec: &Codec, claim: Claim) -> Option<VideoDecoder> {
+        let mut decoder = match RemoteVideo::open_on_card(codec) {
+            Some(remote) => VideoDecoder::with(codec, Engine::Remote(remote.ok()?), None),
+            None => VideoDecoder::on_card_here(codec).ok()?,
+        };
+        decoder.claim = Some(claim);
+        Some(decoder)
+    }
+
+    /// Have the card ready for `codec`, so that [`Self::on_card`] takes no
+    /// time: a process may have to start, and a driver.
+    pub fn warm_up(codec: &Codec) -> Warmth {
+        let (codec, state) = (codec.clone(), Arc::new(AtomicU8::new(PENDING)));
+        let (until, over) = std::sync::mpsc::channel::<()>();
+        let told = Arc::clone(&state);
+        let run = move || {
+            let decoder = match RemoteVideo::open_on_card(&codec) {
+                Some(remote) => {
+                    remote.map(|remote| VideoDecoder::with(&codec, Engine::Remote(remote), None))
+                }
+                None => VideoDecoder::on_card_here(&codec),
+            };
+            let end = if decoder.is_ok() { READY } else { REFUSED };
+            told.store(end, Ordering::Release);
+            // (It keeps the card awake.)
+            let _ = over.recv();
+        };
+        if std::thread::Builder::new()
+            .name("video-card".to_owned())
+            .spawn(run)
+            .is_err()
+        {
+            state.store(REFUSED, Ordering::Release);
+        }
+        Warmth {
+            state,
+            _until: until,
+        }
+    }
+
+    /// [`Self::on_card`] in this process.
+    pub(crate) fn on_card_here(codec: &Codec) -> Result<VideoDecoder, Error> {
+        let reader = reader(codec)?;
+        let engine = Engine::on_card(codec, Arc::clone(&reader))?;
+        Ok(VideoDecoder::with(codec, engine, Some(Pipe::new(reader))))
+    }
+
+    fn with(codec: &Codec, engine: Engine, pipe: Option<Pipe>) -> VideoDecoder {
         let reads = match codec {
             Codec::Vp9 { .. } => Reads::Vp9,
             Codec::Hevc {
@@ -235,14 +328,40 @@ impl VideoDecoder {
             } if colour.transfer == Some(16) => Reads::Hevc { nal_len: *nal_len },
             _ => Reads::Nothing,
         };
-        let engine = Engine::new(codec)?;
         // (A helper process looks itself.)
         let remote = matches!(engine, Engine::Remote(_));
-        Ok(VideoDecoder {
+        VideoDecoder {
             engine,
+            pipe,
+            claim: None,
+            ended: false,
             colour: Colour::default(),
             reads: if remote { Reads::Nothing } else { reads },
-        })
+        }
+    }
+
+    /// The right to the card it uses.
+    pub fn claim(&self) -> Option<&Claim> {
+        self.claim.as_ref()
+    }
+
+    /// The next pictures are shown this many times smaller. (Only those from
+    /// the graphics card come so, see [`Nv12Frame::reduced`].)
+    pub fn show_at(&mut self, shrink: u32) {
+        if let Some(pipe) = &mut self.pipe {
+            pipe.show_at(shrink);
+        } else if let Engine::Remote(decoder) = &mut self.engine {
+            decoder.show_at(shrink);
+        }
+    }
+
+    /// The picture for `pts`, one of the last that came reduced, whole.
+    pub fn whole(&mut self, pts: f64) -> Option<Nv12Frame> {
+        match (&mut self.pipe, &mut self.engine) {
+            (Some(pipe), _) => pipe.whole(pts),
+            (None, Engine::Remote(decoder)) => decoder.whole(pts),
+            _ => None,
+        }
     }
 
     /// Feed one coded frame. `keyframe` is meaningful for H.264
@@ -256,25 +375,51 @@ impl VideoDecoder {
             };
             self.colour = colour.unwrap_or(self.colour);
         }
-        match &mut self.engine {
+        self.ended = false;
+        if let Some(pipe) = &mut self.pipe {
+            pipe.fed();
+        }
+        let done = match &mut self.engine {
             Engine::H264(decoder) => decoder.push(data, pts, dur, keyframe),
             Engine::Store(decoder) => decoder.push(data, pts, dur, keyframe),
             Engine::Av1(decoder) => decoder.push(data, pts, dur),
             Engine::Remote(decoder) => decoder.push(data, pts, dur, keyframe),
-        }
+        };
+        self.checked(done)
     }
 
-    pub fn pull(&mut self) -> Result<Option<crate::convert::Nv12Frame>, Error> {
-        match &mut self.engine {
+    pub fn pull(&mut self) -> Result<Option<Nv12Frame>, Error> {
+        if self.pipe.is_none() {
+            return self.pull_engine();
+        }
+        while self.pipe.as_ref().is_some_and(Pipe::has_room) {
+            let Some(frame) = self.pull_engine()? else {
+                break;
+            };
+            if !self.pipe.as_mut().is_some_and(|pipe| pipe.take(frame)) {
+                break;
+            }
+        }
+        let ended = self.ended;
+        let frame = self.pipe.as_mut().and_then(|pipe| pipe.next(ended));
+        if self.lost().is_some() {
+            return Err(Error::Decode("the graphics card failed".to_owned()));
+        }
+        Ok(frame)
+    }
+
+    fn pull_engine(&mut self) -> Result<Option<Nv12Frame>, Error> {
+        let done = match &mut self.engine {
             Engine::H264(decoder) => decoder.pull(),
             Engine::Store(decoder) => decoder.pull(),
             Engine::Av1(decoder) => decoder.pull(),
             Engine::Remote(decoder) => decoder.pull(),
-        }
+        };
+        self.checked(done)
     }
 
     /// A frame the caller is done with: its memory serves the next one.
-    pub fn recycle(&mut self, frame: crate::convert::Nv12Frame) {
+    pub fn recycle(&mut self, frame: Nv12Frame) {
         match &mut self.engine {
             Engine::H264(decoder) => decoder.recycle(frame),
             Engine::Store(decoder) => decoder.recycle(frame),
@@ -284,6 +429,7 @@ impl VideoDecoder {
     }
 
     pub fn signal_eos(&mut self) -> Result<(), Error> {
+        self.ended = true;
         match &mut self.engine {
             Engine::H264(decoder) => decoder.signal_eos(),
             Engine::Store(decoder) => decoder.signal_eos(),
@@ -299,6 +445,10 @@ impl VideoDecoder {
     /// cheaper. (That of a store package keeps its old frames next to the new
     /// ones, 22 MB at 1080p, after each loop's first.)
     pub fn flush(&mut self) -> bool {
+        self.ended = false;
+        if let Some(pipe) = &mut self.pipe {
+            pipe.clear();
+        }
         match &mut self.engine {
             Engine::H264(decoder) => {
                 decoder.flush();
@@ -314,12 +464,28 @@ impl VideoDecoder {
     pub fn lost(&self) -> Option<Loss> {
         match &self.engine {
             Engine::Remote(decoder) => decoder.lost(),
-            _ => None,
+            _ => {
+                let failed = self.pipe.as_ref().is_some_and(Pipe::failed);
+                failed.then_some(Loss::Card)
+            }
         }
+    }
+
+    /// An error of a decoder on the card may be the card's.
+    fn checked<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        if result.is_err()
+            && let Some(pipe) = &self.pipe
+        {
+            pipe.fail();
+        }
+        result
     }
 
     /// Whether to feed another frame already.
     pub fn takes_more(&self) -> bool {
+        if self.pipe.as_ref().is_some_and(|pipe| !pipe.has_room()) {
+            return false;
+        }
         match &self.engine {
             Engine::Av1(decoder) => decoder.takes_more(),
             Engine::Remote(decoder) => decoder.takes_more(),
@@ -344,10 +510,30 @@ impl Engine {
         if let Some(remote) = RemoteVideo::open(codec) {
             return remote.map(Engine::Remote);
         }
+        if let Codec::Avc { sps, pps, nal_len } = codec {
+            return H264Decoder::new(sps, pps, *nal_len).map(Engine::H264);
+        }
+        if let Some((codec, width, height)) = Engine::in_store(codec) {
+            return StoreDecoder::new(codec, width, height).map(Engine::Store);
+        }
+        match codec {
+            Codec::Av1 { .. } => Av1Decoder::new().map(Engine::Av1),
+            _ => Err(Error::Decode("no decoder for this video codec".to_owned())),
+        }
+    }
+
+    fn on_card(codec: &Codec, card: Arc<Reader>) -> Result<Engine, Error> {
+        if let Codec::Avc { sps, pps, nal_len } = codec {
+            return H264Decoder::on_card(sps, pps, *nal_len, card).map(Engine::H264);
+        }
+        let (codec, width, height) = Engine::in_store(codec)
+            .ok_or_else(|| Error::Decode("no decoder for the card".to_owned()))?;
+        StoreDecoder::on_card(codec, width, height, card).map(Engine::Store)
+    }
+
+    /// Those that Windows gets from its store.
+    fn in_store(codec: &Codec) -> Option<(StoreCodec, u32, u32)> {
         let (codec, width, height) = match codec {
-            Codec::Avc { sps, pps, nal_len } => {
-                return H264Decoder::new(sps, pps, *nal_len).map(Engine::H264);
-            }
             Codec::Vp8 { width, height, .. } => (StoreCodec::Vp8, width, height),
             Codec::Vp9 { width, height, .. } => (StoreCodec::Vp9, width, height),
             Codec::Hevc {
@@ -372,11 +558,33 @@ impl Engine {
                 height,
                 ..
             } if av1_in_windows(*depth) => (StoreCodec::Av1, width, height),
-            Codec::Av1 { .. } => return Av1Decoder::new().map(Engine::Av1),
-            _ => return Err(Error::Decode("no decoder for this video codec".to_owned())),
+            _ => return None,
         };
-        StoreDecoder::new(codec, *width, *height).map(Engine::Store)
+        Some((codec, *width, *height))
     }
+}
+
+/// The way to the graphics card for a video it decodes.
+#[cfg(windows)]
+fn reader(codec: &Codec) -> Result<Arc<Reader>, Error> {
+    let none = || Error::Decode("no decoder for the card".to_owned());
+    let size = codec.size().ok_or_else(none)?;
+    let profile = match codec {
+        Codec::Avc { .. } => Profile::H264,
+        Codec::Hevc { depth: ..=8, .. } => Profile::Hevc,
+        Codec::Hevc { .. } => Profile::Hevc10,
+        Codec::Vp9 { .. } => Profile::Vp9,
+        // (Its decoder in Windows comes from the store; `Av1Decoder` does
+        // not know the card.)
+        Codec::Av1 {
+            profile: 0, depth, ..
+        } if av1_in_windows(*depth) => match depth {
+            ..=8 => Profile::Av1,
+            _ => Profile::Av1Deep,
+        },
+        _ => return Err(none()),
+    };
+    Reader::open(profile, size)
 }
 
 /// One audio decoder for the track's codec family. Except for AAC, the PCM

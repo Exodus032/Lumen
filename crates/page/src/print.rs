@@ -6,7 +6,8 @@
 //! Flow (Chrome's modal print): [`DocState::print_begin`] (settings from
 //! the shell) → `beforeprint` → [`DocState::print_media`] → media-query
 //! `change` events → [`DocState::print_pages`] (layout, pagination, the
-//! job; blocks until the shell's dialog closes, then the screen media
+//! job; blocks until the shell's dialog closes, laying out again for each
+//! change of the settings in it, then the screen media
 //! returns) → `afterprint` → `change` events. With a script realm the steps
 //! run from script
 //! (`window.print()` or `ScriptContext::print`), so page listeners see them
@@ -47,6 +48,14 @@ pub(crate) struct PrintSession {
     paper: Size,
     /// The page area on the paper (CSS px).
     area: Rect,
+}
+
+impl PrintSession {
+    /// The viewport the document is laid out in, before it is shrunk to fit.
+    fn viewport(&self) -> Size {
+        let scale = self.settings.scale.clamp(0.1, 10.0);
+        Size::new(self.area.width / scale, self.area.height / scale)
+    }
 }
 
 impl DocState {
@@ -91,8 +100,8 @@ impl DocState {
     /// [`lumen_common::script::PrintStep::Media`]: print media, the page
     /// area as viewport.
     pub(crate) fn print_media(&mut self) {
-        if let Some(area) = self.print_session.as_deref().map(|s| s.area) {
-            self.set_print_viewport(area.size());
+        if let Some(size) = self.print_session.as_deref().map(PrintSession::viewport) {
+            self.set_print_viewport(size);
         }
     }
 
@@ -155,22 +164,28 @@ impl DocState {
     /// hand the job to the shell, wait for its dialog to close, then return
     /// to the screen.
     pub(crate) fn print_pages(&mut self) {
-        let Some((settings, paper, area)) = self
-            .print_session
-            .as_deref()
-            .map(|s| (s.settings, s.paper, s.area))
-        else {
-            return;
-        };
+        while let Some(job) = self.lay_out_pages() {
+            // (The user changes the settings while looking at a preview.)
+            if !self.print_emit(job) {
+                break;
+            }
+            self.print_media();
+        }
+    }
+
+    fn lay_out_pages(&mut self) -> Option<PrintJob> {
+        let session = self.print_session.as_deref()?;
+        let (settings, paper, area) = (session.settings, session.paper, session.area);
+        let view = session.viewport();
         if !self.media.print {
-            self.set_print_viewport(area.size());
+            self.set_print_viewport(view);
         }
         self.load_images_for_print();
         self.flush_layout();
         let content_width = self.layout.document_size.width;
-        if content_width > area.width + 0.5 {
-            let k = (content_width / area.width).min(MAX_SHRINK);
-            self.set_print_viewport(Size::new(area.width * k, area.height * k));
+        if content_width > view.width + 0.5 {
+            let k = (content_width / view.width).min(MAX_SHRINK);
+            self.set_print_viewport(Size::new(view.width * k, view.height * k));
             self.update_style();
             self.flush_layout();
         }
@@ -191,7 +206,7 @@ impl DocState {
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| self.doc.url.to_string());
         let links = self.print_links();
-        self.print_emit(PrintJob {
+        Some(PrintJob {
             links,
             list: Arc::new(list),
             paper,
@@ -199,8 +214,9 @@ impl DocState {
             scale,
             pages,
             heads,
+            marks: Vec::new(),
             title,
-        });
+        })
     }
 
     /// The boxes of the links as laid out, with their addresses.
@@ -227,14 +243,22 @@ impl DocState {
         self.print_session.as_deref().map(|s| s.paper)
     }
 
-    /// Hand `job` to the shell, wait for its dialog to close, then return
-    /// to the screen.
-    pub(crate) fn print_emit(&mut self, job: PrintJob) {
+    /// Hand `job` to the shell and wait: `true` when it wants another one
+    /// with new settings (now those of the session), `false` when its dialog
+    /// closed; the screen is back then.
+    pub(crate) fn print_emit(&mut self, job: PrintJob) -> bool {
         self.out.emit(EngineEvent::PrintJob(Box::new(job)));
-        if !self.cmds.cancel_pending() {
-            self.cmds.wait_print_done();
+        if !self.cmds.cancel_pending()
+            && let Some(settings) = self.cmds.wait_print_done()
+        {
+            let (paper, area) = self.page_box(&settings);
+            if let Some(session) = self.print_session.as_deref_mut() {
+                (session.settings, session.paper, session.area) = (settings, paper, area);
+                return true;
+            }
         }
         self.print_end();
+        false
     }
 
     /// Back to the screen media, viewport and scroll offsets.
@@ -313,6 +337,7 @@ fn empty_job() -> PrintJob {
         pages: Vec::new(),
         links: Vec::new(),
         heads: Vec::new(),
+        marks: Vec::new(),
         title: String::new(),
     }
 }

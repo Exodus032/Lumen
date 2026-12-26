@@ -15,7 +15,7 @@ use taffy::{
     NodeId, ResolveOrZero, RunMode, compute_grid_layout, style_helpers,
 };
 
-use crate::tree::{BoxKind, BoxNode, BoxTree, TaffyInput, fit_content, is_out_of_flow};
+use crate::tree::{BoxKind, BoxNode, BoxTree, Sizing, TaffyInput, fit_content, is_out_of_flow};
 
 /// Which axes of a grid box are subgridded.
 #[derive(Clone, Copy, PartialEq)]
@@ -270,6 +270,7 @@ fn size_tracks(
     inputs: TaffyInput,
 ) -> Option<(f32, Measured)> {
     let grid = tree.node(id);
+    let aligned = grid.taffy.align_items;
     let mut style = grid.taffy.clone();
     if !rows {
         style.grid_template_rows = Vec::new();
@@ -294,6 +295,8 @@ fn size_tracks(
         };
         let s = &mut tree.node_mut(*item).taffy;
         saved.push((s.grid_column.clone(), s.grid_row.clone(), margin));
+        // (Baselines come from a layout.)
+        let baseline = rows && s.align_self.unwrap_or(aligned) == taffy::AlignItems::BASELINE;
         s.grid_column = line(area.columns);
         // For the columns every item gets a row to itself.
         s.grid_row = line(if rows { area.rows } else { (k, k + 1) });
@@ -303,11 +306,19 @@ fn size_tracks(
             top: add(own.top, around.top, margin.top),
             bottom: add(own.bottom, around.bottom, margin.bottom),
         };
+        // Laying the items out as well would double the work with every grid in
+        // a subgrid in a grid, and so would their heights for the columns.
+        tree.node_mut(*item).sizing = match (rows, baseline) {
+            (false, _) => Some(Sizing::Columns),
+            (true, false) => Some(Sizing::Rows),
+            (true, true) => None,
+        };
     }
     let measured = measure(tree, stand_in, inputs);
     for ((item, ..), (column, row, margin)) in items.iter().zip(saved) {
         let s = &mut tree.node_mut(*item).taffy;
         (s.grid_column, s.grid_row, s.margin) = (column, row, margin);
+        tree.node_mut(*item).sizing = None;
     }
     tree.grids.remove(&stand_in);
     tree.nodes.pop();

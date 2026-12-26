@@ -72,6 +72,13 @@ pub(crate) struct TableData {
     pub vspacing: f32,
     /// `table-layout: fixed` with a non-auto width.
     pub fixed: bool,
+    /// That width is a percentage: its max-content width is as wide as it
+    /// gets, so whatever shrinks to fit around it takes the space there is
+    /// (Booking's calendar, in the browsers since Netscape).
+    pub fills: bool,
+    /// The document is in quirks mode: the height of a cell counts its
+    /// borders and padding.
+    pub quirks: bool,
     pub rtl: bool,
 }
 
@@ -357,6 +364,16 @@ fn spread(widths: &mut [f32], cols: &[usize], weights: &[f32], extra: f32) {
     }
 }
 
+/// Border-box width of a cell with the `width` `px`.
+fn outer_width(tree: &BoxTree, cell: NodeId, px: f32, basis: Option<f32>) -> f32 {
+    let (_, b, p) = resolved_edges(tree, cell, basis);
+    let around = b.left + b.right + p.left + p.right;
+    match tree.node(cell).taffy.box_sizing {
+        taffy::BoxSizing::BorderBox => px.max(around),
+        taffy::BoxSizing::ContentBox => px + around,
+    }
+}
+
 fn auto_columns(tree: &mut BoxTree, data: &TableData) -> Columns {
     let n = data.cols as usize;
     let mut cols = Columns {
@@ -384,8 +401,7 @@ fn auto_columns(tree: &mut BoxTree, data: &TableData) -> Columns {
         let mut pct = None;
         match cell.width {
             LengthPercentageAuto::Px(px) => {
-                let (_, b, p) = resolved_edges(tree, cell.node, None);
-                let bb = px + b.left + b.right + p.left + p.right;
+                let bb = outer_width(tree, cell.node, px, None);
                 min = min.max(bb);
                 max = min.max(bb);
                 fixed = true;
@@ -475,47 +491,51 @@ fn distribute(cols: &Columns, avail: f32) -> Vec<f32> {
 fn fixed_columns(tree: &BoxTree, data: &TableData, content: f32) -> (Vec<f32>, f32) {
     let n = data.cols as usize;
     let space = (content - data.hspacing * (n + 1) as f32).max(0.0);
-    let mut w: Vec<Option<f32>> = data
-        .col_widths
-        .iter()
-        .take(n)
-        .map(|v| v.resolve(space))
-        .collect();
-    w.resize(n, None);
+    // (A width, and whether it is a share of the table.)
+    let share = |v: &LengthPercentageAuto| matches!(v, LengthPercentageAuto::Percent(_));
+    let given = data.col_widths.iter().take(n);
+    let mut w: Vec<(Option<f32>, bool)> = given.map(|v| (v.resolve(space), share(v))).collect();
+    w.resize(n, (None, false));
     for cell in data.cells.iter().filter(|c| c.row == 0) {
         let Some(cw) = cell.width.resolve(space) else {
             continue;
         };
-        let (_, b, p) = resolved_edges(tree, cell.node, Some(space));
-        let bb = cw + b.left + b.right + p.left + p.right;
+        let bb = outer_width(tree, cell.node, cw, Some(space));
         let span = cell.colspan as usize;
         let per = (bb - data.hspacing * (span - 1) as f32).max(0.0) / span as f32;
         for slot in w.iter_mut().skip(cell.col as usize).take(span) {
-            if slot.is_none() {
-                *slot = Some(per);
+            if slot.0.is_none() {
+                *slot = (Some(per), share(&cell.width));
             }
         }
     }
-    let specified: f32 = w.iter().flatten().sum();
-    let unset = w.iter().filter(|v| v.is_none()).count();
-    let mut out: Vec<f32> = w.iter().map(|v| v.unwrap_or(0.0)).collect();
+    let specified: f32 = w.iter().filter_map(|v| v.0).sum();
+    let unset = w.iter().filter(|v| v.0.is_none()).count();
+    let mut out: Vec<f32> = w.iter().map(|v| v.0.unwrap_or(0.0)).collect();
     let extra = space - specified;
     if extra > 0.0 {
         if unset > 0 {
             for (o, v) in out.iter_mut().zip(&w) {
-                if v.is_none() {
+                if v.0.is_none() {
                     *o = extra / unset as f32;
                 }
             }
         } else {
-            let all: Vec<usize> = (0..n).collect();
+            // Lengths grow before shares do.
+            let mut wide: Vec<usize> = (0..n).filter(|&c| !w[c].1).collect();
+            if wide.is_empty() {
+                wide = (0..n).collect();
+            }
             let weights = out.clone();
-            spread(&mut out, &all, &weights, extra);
+            spread(&mut out, &wide, &weights, extra);
         }
     }
     let min = specified + data.hspacing * (n + 1) as f32;
     (out, min)
 }
+
+/// Max-content width of a table that [`TableData::fills`], as in Chromium.
+const FILLING: f32 = 1_000_000.0;
 
 /// Layout of the table grid box.
 pub(crate) fn compute_table(tree: &mut BoxTree, id: NodeId, inputs: TaffyInput) -> LayoutOutput {
@@ -560,7 +580,8 @@ fn table_inner(
         ),
         None => {
             let (_, min) = fixed_columns(tree, data, 0.0);
-            (min + pb.width, min + pb.width)
+            let max = if data.fills { FILLING } else { min };
+            (min + pb.width, max + pb.width)
         }
     };
     let width = match inputs.known_dimensions.width {
@@ -652,7 +673,7 @@ fn table_inner(
         inner[i] = h;
         if let LengthPercentageAuto::Px(spec) = cell.height {
             let s = &tree.node(cell.node).style;
-            let bb = if s.box_sizing == lumen_common::style::BoxSizing::BorderBox {
+            let bb = if data.quirks || s.box_sizing == lumen_common::style::BoxSizing::BorderBox {
                 spec
             } else {
                 spec + b.top + b.bottom + p.top + p.bottom
@@ -709,9 +730,23 @@ fn table_inner(
     if let Some(mh) = min_h {
         let extra = mh - (rows_sum + spacing_h + pb.height);
         if extra > 0.0 && nrows > 0 {
-            for h in &mut row_h {
-                *h += extra / nrows as f32;
+            // Rows without a height of their own share it, by their heights.
+            let mut own: Vec<bool> = (data.rows.iter())
+                .map(|r| matches!(r.height, LengthPercentageAuto::Px(_)))
+                .collect();
+            for cell in data.cells.iter().filter(|c| c.rowspan == 1) {
+                own[cell.row as usize] |= matches!(cell.height, LengthPercentageAuto::Px(_));
             }
+            let filled = |r: &usize| row_h[*r] > 0.0;
+            let mut grow: Vec<usize> = (0..nrows).filter(|&r| !own[r]).filter(filled).collect();
+            if grow.is_empty() {
+                grow = (0..nrows).filter(filled).collect();
+            }
+            if grow.is_empty() {
+                grow = (0..nrows).collect();
+            }
+            let weights = row_h.clone();
+            spread(&mut row_h, &grow, &weights, extra);
         }
     }
     let mut row_y = Vec::with_capacity(nrows);
@@ -838,8 +873,15 @@ fn table_inner(
             };
             let (_, b, p) = resolved_edges(tree, cell.node, Some(content));
             let row_node = data.rows[r0].node;
+            // (Its left edge: that of its last column from right to left.)
+            let first = if data.rtl {
+                (cell.col + cell.colspan).min(data.cols) - 1
+            } else {
+                cell.col
+            };
+            let cell_x = col_x[first as usize];
             let location = taffy::Point {
-                x: col_x[cell.col as usize] - grid_x0,
+                x: cell_x - grid_x0,
                 y: 0.0,
             };
             let order = tree
@@ -863,7 +905,7 @@ fn table_inner(
                 },
             );
             let abs = taffy::Point {
-                x: col_x[cell.col as usize],
+                x: cell_x,
                 y: row_y[r0],
             };
             out.oof_candidates.translate(abs);

@@ -14,6 +14,7 @@
 //! * Tables: wrapper + grid boxes with anonymous table objects, the slot
 //!   grid (`colspan`/`rowspan`) and collapsed borders (`table`).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::turn::{Turned, TurnedStyles};
@@ -105,6 +106,9 @@ pub(crate) struct Builder<'a> {
     recent: Vec<Option<(Arc<ComputedStyle>, (Inner, bool, bool), BoxStyle)>>,
     /// Quotes start again in the box being built.
     quotes_restart: bool,
+    /// Elements whose place among others decides margins in them
+    /// ([`Self::quirky_margin`]).
+    edged: HashSet<DomId>,
 }
 
 /// Children being collected for a block container.
@@ -348,7 +352,9 @@ impl<'a> Builder<'a> {
     /// The run's inline content, marked for the quirks-mode line height
     /// rules of the document.
     fn finish_run(&self, run: RunBuilder<'_>) -> crate::inline::InlineContent {
+        let list_item = run.container().display == Display::ListItem;
         let mut content = run.finish();
+        content.list_item = list_item;
         content.quirks = self.doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks;
         content
     }
@@ -385,6 +391,7 @@ impl<'a> Builder<'a> {
             wanted: None,
             recent: Vec::new(),
             quotes_restart: false,
+            edged: HashSet::new(),
         }
     }
 
@@ -599,6 +606,10 @@ impl<'a> Builder<'a> {
         {
             return None;
         }
+        // (With scripting on it holds raw text.)
+        if self.doc.scripting && self.doc.element(id).is_some_and(|e| e.is("noscript")) {
+            return None;
+        }
         self.styles.get(id).cloned()
     }
 
@@ -690,7 +701,9 @@ impl<'a> Builder<'a> {
                 // Until the image is in, `width`/`height` attributes give its
                 // ratio (HTML maps them to `aspect-ratio: auto w / h`).
                 let attr = |n: &str| {
-                    e.attr(n)
+                    self.doc
+                        .element(self.doc.size_source(id))?
+                        .attr(n)
                         .and_then(|v| v.trim().parse::<f32>().ok())
                         .filter(|v| *v > 0.0)
                 };
@@ -785,8 +798,9 @@ impl<'a> Builder<'a> {
             "embed" | "object" => match self.doc.embedded(id) {
                 Some(Embedded::Nothing) if e.is("object") => return None,
                 Some(Embedded::Nothing) => (0.0, 0.0),
-                Some(Embedded::Image(_)) => {
+                Some(kind @ (Embedded::Image(_) | Embedded::Svg(_))) => {
                     let image = self.images.get(&id).cloned();
+                    let framed = matches!(kind, Embedded::Svg(_));
                     let natural = image.as_ref().map_or(Some((0.0, 0.0)), |i| {
                         i.natural_size.then_some((i.width as f32, i.height as f32))
                     });
@@ -795,7 +809,8 @@ impl<'a> Builder<'a> {
                         .filter(|i| !i.natural_size && i.height > 0)
                         .map(|i| i.width as f32 / i.height as f32);
                     return Some(Replaced {
-                        image,
+                        // (Its frame draws it.)
+                        image: image.filter(|_| !framed),
                         natural,
                         ratio,
                         video: None,
@@ -842,7 +857,7 @@ impl<'a> Builder<'a> {
     ) -> NodeId {
         let (from, to, fill) = control::bar(e);
         let value = match fill {
-            BarFill::Accent | BarFill::Good => PseudoElement::BarValue,
+            BarFill::Accent | BarFill::Busy | BarFill::Good => PseudoElement::BarValue,
             BarFill::Fair => PseudoElement::BarFair,
             BarFill::Poor => PseudoElement::BarPoor,
         };
@@ -1190,7 +1205,7 @@ impl<'a> Builder<'a> {
         if quotes.is_some() {
             n.flags |= flags::CANDIDATE;
         }
-        if crossing.inside {
+        if crossing.inside || self.edged.remove(&id) {
             n.flags |= flags::TIED;
         }
         node
@@ -1373,6 +1388,24 @@ impl<'a> Builder<'a> {
             };
             return control::build(&mut cx, id, e, style, kind, (*ts).clone());
         }
+        if crate::math::is_math(e) {
+            self.first_line = None;
+            self.first_letter = None;
+            let role = Role {
+                in_flow_parent: parent == ParentKind::Flow,
+                replaced: false,
+            };
+            let ts = self.taffy_style(style, Inner::Flow, role);
+            let math = crate::math::Math {
+                doc: self.doc,
+                style: &|id| self.style(id),
+                text: self.text,
+            };
+            let kind = BoxKind::Math(Box::new(math.layout(id, e, style)));
+            return self
+                .tree
+                .push(BoxNode::new(kind, Some(id), style.clone(), ts));
+        }
         if (e.is("progress") || e.is("meter")) && e.namespace == Namespace::Html {
             return self.build_bar(id, e, style, parent);
         }
@@ -1458,6 +1491,14 @@ impl<'a> Builder<'a> {
             replaced: false,
         };
         let mut ts = self.shared_taffy_style(style, inner, role);
+        if self.doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks {
+            if self.quirky_margin(id, style, true) {
+                ts.margin.top = taffy::LengthPercentageAuto::length(0.0);
+            }
+            if self.quirky_margin(id, style, false) {
+                ts.margin.bottom = taffy::LengthPercentageAuto::length(0.0);
+            }
+        }
         if self.legend == Some(id) {
             self.legend = None;
             self.fit_legend(id, style, &mut ts);
@@ -1482,7 +1523,12 @@ impl<'a> Builder<'a> {
             ts.min_size.height = taffy::LengthPercentageAuto::length(line);
         }
         let button = e.namespace == Namespace::Html && e.name == "button";
-        if button && role.in_flow_parent && style.width == LengthPercentageAuto::Auto {
+        if button
+            && role.in_flow_parent
+            && style.width == LengthPercentageAuto::Auto
+            && (style.aspect_ratio.is_none()
+                || !matches!(style.position, Position::Absolute | Position::Fixed))
+        {
             // A block-level button is a widget: `width: auto` shrink-wraps
             // its content instead of filling the line (Photopea's
             // `display: block; margin: 30px auto` buttons are centred pills).
@@ -1653,6 +1699,97 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Whether `id` is more than white space and inline boxes around it.
+    fn shows(&self, id: DomId) -> bool {
+        if let Some(text) = self.doc.text(id) {
+            return !text.trim_ascii().is_empty();
+        }
+        match self.style(id).map(|s| s.display) {
+            None | Some(Display::None) => false,
+            Some(Display::Inline)
+                if !self
+                    .doc
+                    .element(id)
+                    .is_some_and(|e| e.is("img") || e.is("br")) =>
+            {
+                self.doc.children(id).any(|c| self.shows(c))
+            }
+            Some(_) => true,
+        }
+    }
+
+    /// In quirks mode the margin the style sheet of the browser gives to
+    /// paragraphs, lists and headings is none at the top of the page and of a
+    /// table cell, nor (`start` false) that of a paragraph at the bottom of a
+    /// cell.
+    fn quirky_margin(&mut self, id: DomId, style: &ComputedStyle, start: bool) -> bool {
+        let html = |id| {
+            self.doc
+                .element(id)
+                .filter(|e| e.namespace == Namespace::Html)
+        };
+        let Some(e) = html(id) else { return false };
+        let em = match &*e.name {
+            "p" => 1.0,
+            _ if !start => return false,
+            "ul" | "ol" | "dl" | "menu" | "dir" | "blockquote" | "pre" | "listing"
+            | "plaintext" | "xmp" | "h3" => 1.0,
+            "h1" => 0.67,
+            "h2" => 0.83,
+            "h4" => 1.33,
+            "h5" => 1.67,
+            "h6" => 2.33,
+            _ => return false,
+        };
+        let margin = if start {
+            style.margin.top
+        } else {
+            style.margin.bottom
+        };
+        if !matches!(margin, LengthPercentageAuto::Px(v) if (v - em * style.font_size).abs() < 0.01)
+        {
+            return false;
+        }
+        let mut at = id;
+        loop {
+            let mut beside = at;
+            while let Some(next) = if start {
+                self.doc.node(beside).prev_sibling()
+            } else {
+                self.doc.node(beside).next_sibling()
+            } {
+                beside = next;
+                if self.shows(beside) {
+                    return false;
+                }
+            }
+            let Some(up) = self.doc.node(at).parent() else {
+                return false;
+            };
+            let Some(e) = html(up) else { return false };
+            match &*e.name {
+                "td" | "th" => return true,
+                "body" => return start,
+                _ => {}
+            }
+            let Some(style) = self.style(up) else {
+                return false;
+            };
+            let (border, padding) = if start {
+                (style.border_width.top, style.padding.top)
+            } else {
+                (style.border_width.bottom, style.padding.bottom)
+            };
+            let through = style.display.is_inline_level() || style.display == Display::Block;
+            if !through || border != 0.0 || padding.resolve(1.0) != 0.0 {
+                return false;
+            }
+            // (What is in `up` depends on what is around it.)
+            self.edged.insert(up);
+            at = up;
+        }
+    }
+
     /// `ts` for the `<legend>` `id` of a fieldset: as wide as its content, at
     /// the place `text-align` names, and the fieldset's padding below it.
     fn fit_legend(&mut self, id: DomId, style: &ComputedStyle, ts: &mut taffy::Style) {
@@ -1751,10 +1888,10 @@ impl<'a> Builder<'a> {
         let mut s = ComputedStyle::inherit_from(marker);
         s.display = Display::InlineBlock;
         let (w, h) = match style.list_style_image.as_deref()? {
-            BorderImageSource::Url(url) => {
+            BorderImageSource::Url(url, density) => {
                 let image = self.css_images?.get(url)?;
                 s.background_image = Some(url.clone());
-                (image.width as f32, image.height as f32)
+                (image.width as f32 / density, image.height as f32 / density)
             }
             BorderImageSource::Gradient(gradient) => {
                 s.background_gradients = Arc::from([Arc::new(GradientLayer {
@@ -2295,7 +2432,8 @@ impl<'a> Builder<'a> {
                         .push_br(child, &style);
                     return;
                 }
-                let replaced = self.replaced(child, e, &style).is_some()
+                let replaced = crate::math::is_math(e)
+                    || self.replaced(child, e, &style).is_some()
                     || self.control(e, &style).is_some()
                     || e.namespace == Namespace::Html && (e.is("progress") || e.is("meter"));
                 if style.display == Display::Inline && !replaced && !is_out_of_flow(&style) {
@@ -3060,6 +3198,9 @@ impl<'a> Builder<'a> {
                 style.border_spacing.height
             },
             fixed: style.table_layout == TableLayout::Fixed && !style.width.is_auto(),
+            quirks: self.doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks,
+            fills: style.table_layout == TableLayout::Fixed
+                && matches!(style.width, LengthPercentageAuto::Percent(_)),
             rtl: style.direction == Direction::Rtl,
             ..TableData::default()
         };

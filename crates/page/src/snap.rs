@@ -228,6 +228,29 @@ impl DocState {
         })
     }
 
+    /// The first box of each snap area and the scroller around it. (A page
+    /// with twenty carousels asks for the areas of each after every layout.)
+    fn snap_areas(&self) -> &[(u32, Option<NodeId>)] {
+        self.snap_areas.get_or_init(|| {
+            let mut areas = Vec::new();
+            let mut parents = None;
+            let mut seen = std::collections::HashSet::new();
+            for (i, f) in self.layout.fragments.iter().enumerate() {
+                if f.style.property_text("scroll-snap-align").is_none()
+                    || matches!(f.kind, FragmentKind::Text(_))
+                {
+                    continue;
+                }
+                let node = f.node.filter(|n| self.doc.element(*n).is_some());
+                if node.is_some_and(|n| seen.insert(n)) {
+                    let parents = parents.get_or_insert_with(|| self.fragment_parents());
+                    areas.push((i as u32, self.scroller_around(parents, i as u32)));
+                }
+            }
+            areas
+        })
+    }
+
     /// Where `scroller`'s snap areas align: horizontally, vertically.
     fn stops(&self, scroller: Option<NodeId>, port: &Rect, range: Point) -> [Vec<Stop>; 2] {
         let mut out = [Vec::new(), Vec::new()];
@@ -235,19 +258,13 @@ impl DocState {
             return out;
         };
         let pad = scroll_sides(own, "padding", port.size());
-        let parents = self.fragment_parents();
-        let mut seen = std::collections::HashSet::new();
-        for (i, f) in self.layout.fragments.iter().enumerate() {
-            let Some(align) = f.style.property_text("scroll-snap-align") else {
+        for &(i, around) in self.snap_areas() {
+            let f = &self.layout.fragments[i as usize];
+            let (Some(node), Some(align)) = (f.node, f.style.property_text("scroll-snap-align"))
+            else {
                 continue;
             };
-            let Some(node) = f.node.filter(|n| self.doc.element(*n).is_some()) else {
-                continue;
-            };
-            if matches!(f.kind, FragmentKind::Text(_))
-                || !seen.insert(node)
-                || self.scroller_around(&parents, i as u32) != scroller
-            {
+            if around != scroller {
                 continue;
             }
             let (block, inline) = align.split_once(' ').unwrap_or((align, align));

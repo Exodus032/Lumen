@@ -66,7 +66,14 @@ impl HtmlParser for Html5everParser {
             },
             ..ParseOpts::default()
         };
-        let mut parser = parse_document(DomSink::new(url, scripting), opts);
+        let mut sink = DomSink::new(url, scripting);
+        // (ASCII in every encoding pages come in.)
+        let has = |tag: &[u8]| {
+            let mut rest = bytes.split(|&b| b == b'<').skip(1);
+            rest.any(|p| p.starts_with(tag))
+        };
+        sink.instructions = scripting && has(b"?") && !has(b"!--?");
+        let mut parser = parse_document(sink, opts);
 
         let mut decoder = encoding.new_decoder_without_bom_handling();
         let mut src = &bytes[bom_len..];

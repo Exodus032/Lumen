@@ -30,6 +30,7 @@ pub mod json;
 pub mod source;
 pub mod sqlite;
 
+use lumen_common::Error;
 pub use source::{Bookmark, Browser, Cookie, Extracted, Kind, Profile, Visit};
 
 /// Everything a profile import produced.
@@ -69,9 +70,11 @@ pub fn import(browser: &str, profile: &str, kinds: &[Kind]) -> Report {
         let source = format!("{} › {}", p.browser.name, p.label);
         let mut extracted = source::extract(p, kinds);
         for (kind, e) in &extracted.errors {
-            report
-                .errors
-                .push(format!("{source}: {}: {e}", kind.label()));
+            let kind = kind.label();
+            report.errors.push(match e {
+                Error::Decode(_) => format!("Damaged and left out: {kind} of {source}."),
+                e => format!("Not readable: {kind} of {source} ({e})."),
+            });
         }
         if extracted.errors.len() < kinds.len() {
             report.sources.push(source);

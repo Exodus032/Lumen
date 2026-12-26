@@ -80,6 +80,8 @@ mod incremental;
 mod inline;
 mod inline_build;
 mod keep;
+mod math;
+mod mathops;
 mod memo;
 mod subgrid;
 mod subtree;

@@ -720,6 +720,9 @@ pub struct Policy {
     report_to: Option<String>,
 }
 
+/// Most places of one `report-uri` that are told.
+const MAX_REPORT_URIS: usize = 32;
+
 impl Policy {
     /// `text` (no commas); `url` is where it came from, `notes` receives what
     /// the console says about it.
@@ -782,10 +785,16 @@ impl Policy {
                 ),
                 "upgrade-insecure-requests" => out.upgrade = true,
                 "report-uri" => {
-                    out.report_uri = value
-                        .split_ascii_whitespace()
-                        .map(str::to_owned)
-                        .collect();
+                    // (Each gets a copy of every report, the policy in it.)
+                    out.report_uri = Vec::new();
+                    for uri in value.split_ascii_whitespace() {
+                        if out.report_uri.len() == MAX_REPORT_URIS {
+                            break;
+                        }
+                        if !out.report_uri.iter().any(|u| u == uri) {
+                            out.report_uri.push(uri.to_owned());
+                        }
+                    }
                 }
                 "report-to" => {
                     out.report_to = value
@@ -2257,6 +2266,16 @@ mod tests {
         assert!(
             csp.reports(&violations[0], &u(PAGE)).is_empty(),
             "sent once"
+        );
+    }
+
+    #[test]
+    fn few_places_get_reports() {
+        let uris: String = (0..90).map(|i| format!(" /r{} /r0", i)).collect();
+        let policy = csp(&format!("img-src 'none'; report-uri{uris}"));
+        assert_eq!(
+            policy.policies()[0].policy.report_uri.len(),
+            MAX_REPORT_URIS
         );
     }
 

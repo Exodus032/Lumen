@@ -743,3 +743,33 @@ fn svg_hit_test_finds_the_topmost_painted_shape() {
     assert_eq!(hit(36.0, 2.0)[0], "back");
     assert!(hit(50.0, 50.0).is_empty());
 }
+
+/// Sizes that do not fit the numbers of the SVG libraries, and patterns whose
+/// tiles would be gigabytes.
+#[test]
+fn impossible_svg_sizes_are_survived() {
+    let gif = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+    let svg = |inside: &str| {
+        let text = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='30' viewBox='0 0 40 30'>{inside}</svg>"
+        );
+        ImageCodec::new().decode(text.as_bytes(), None)
+    };
+    for size in ["width='1e38' height='4'", "width='4' height='.0000001'"] {
+        if let Ok(image) = svg(&format!("<image {size} href='{gif}'/>")) {
+            image.vector.unwrap().render(40, 30);
+        }
+    }
+    let image = svg(
+        "<pattern id='p' width='4' height='4' patternUnits='userSpaceOnUse'><rect width='4' height='4' fill='red'/></pattern>\
+         <rect width='40' height='30' fill='url(#p)'/>",
+    )
+    .unwrap();
+    // A tile would be 40,000 px wide.
+    let part = image
+        .vector
+        .unwrap()
+        .render_part(400_000, 300_000, [100_000, 100_000, 8, 8])
+        .unwrap();
+    assert_eq!(part[4 * 27..][..4], [255, 0, 0, 255]);
+}

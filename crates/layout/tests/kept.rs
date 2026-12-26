@@ -58,7 +58,7 @@ const PAGE: &str = r#"<!doctype html>
 <section><p class="first">First line and letter of a paragraph that has more than one line of text, so that both show.</p><div class="stick"><p>Sticks</p></div></section>
 <form><input value="abc"><p>Label <textarea rows="2">text</textarea></p><button><span>Press</span></button><select><option>a</option></select></form>
 <div class="v"><p>Upright</p></div>
-<fieldset><legend>Legend</legend><p>In a fieldset</p></fieldset>
+<math><mfrac><mi>a</mi><mn>2</mn></mfrac></math><fieldset><legend>Legend</legend><p>In a fieldset</p></fieldset>
 <footer><p>The end</p><p>really</p></footer>"#;
 
 struct Page {
@@ -182,7 +182,9 @@ fn random_edits_match_full_layouts() {
     let url = Url::parse("https://example.com/").unwrap();
     let mut moved = 0;
     for seed in 1..=12u64 {
-        let doc = Html5everParser::new().parse(PAGE.as_bytes(), None, &url, false);
+        // Every third page in quirks mode.
+        let html = &PAGE[if seed % 3 == 0 { "<!doctype html>".len() } else { 0 }..];
+        let doc = Html5everParser::new().parse(html.as_bytes(), None, &url, false);
         let sheets: Vec<Arc<dyn Stylesheet>> = doc
             .descendants(doc.root())
             .filter(|&n| doc.element(n).is_some_and(|e| e.is("style")))

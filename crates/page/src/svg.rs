@@ -12,6 +12,7 @@
 //! and `<use href="#id">` targets outside the subtree (icon sprites
 //! elsewhere in the page) are copied into a trailing `<defs>`.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -144,12 +145,14 @@ pub(crate) fn markup(
         .enumerate()
         .map(|(k, n)| (n, k))
         .collect();
+    let missing = Cell::new(false);
     let w = Writer {
         doc,
         prefixes: &prefixes,
         styles,
         images,
         vars,
+        missing: &missing,
     };
     let root_info = Root {
         color,
@@ -168,7 +171,8 @@ pub(crate) fn markup(
             write_subtree(&w, target, &mut defs, None, &mut refs);
         }
     }
-    let external_refs = !refs.is_empty();
+    // (A sprite may come later: Discourse's does.)
+    let external_refs = !refs.is_empty() || missing.get();
     if !defs.is_empty() {
         // Before the root's end tag.
         let end = out.rfind("</svg>").unwrap_or(out.len());
@@ -192,6 +196,8 @@ struct Writer<'a> {
     /// What its `<image>` elements loaded.
     images: &'a ImageMap,
     vars: &'a dyn Fn(NodeId, &str) -> Option<String>,
+    /// Some `<use>` names an element the document does not have.
+    missing: &'a Cell<bool>,
 }
 
 /// The document element being serialized: its `color`, the hit-test ids of
@@ -220,6 +226,7 @@ fn write_subtree(
         styles,
         images,
         vars,
+        missing,
     } = *w;
     let root_color = root.map(|r| r.color);
     let numbers = root.map(|r| r.numbers);
@@ -363,11 +370,13 @@ fn write_subtree(
                             }),
                         };
                         if let Some(fragment) = fragment {
-                            if let Some(target) = doc.element_by_id(&fragment)
-                                && !inside(target)
-                                && !refs.contains(&target)
-                            {
-                                refs.push(target);
+                            match doc.element_by_id(&fragment) {
+                                Some(target) => {
+                                    if !inside(target) && !refs.contains(&target) {
+                                        refs.push(target);
+                                    }
+                                }
+                                None => missing.set(true),
                             }
                             write_attr(out, name, &format!("#{fragment}"));
                             continue;
@@ -432,7 +441,7 @@ fn write_subtree(
                             "transform" | "transform-origin" | "translate" | "rotate" | "scale"
                         ) || (is_root && matches!(name, "opacity" | "display" | "filter" | "color"))
                     };
-                    if own.contains(['t', 'T']) || is_root {
+                    if own.contains(['t', 'T']) || own.contains("--") || is_root {
                         without_declarations(own, boxed)
                     } else {
                         std::borrow::Cow::Borrowed(own)
@@ -452,6 +461,8 @@ fn write_subtree(
                     )),
                     (_, own) => own,
                 };
+                // (usvg reads no further than a declaration without a name.)
+                let own_style = own_style.filter(|own| !own.trim().is_empty());
                 match own_style.as_deref() {
                     Some(own) if !computed.is_empty() => {
                         let own = own.trim_end().trim_end_matches(';');
@@ -738,18 +749,37 @@ fn family_name(family: &FontFamily) -> String {
     match family {
         FontFamily::Named(name) => format!("'{}'", name.replace(['\'', ';'], "")),
         FontFamily::Serif => "serif".to_owned(),
-        FontFamily::SansSerif | FontFamily::SystemUi => "sans-serif".to_owned(),
+        FontFamily::SansSerif => "sans-serif".to_owned(),
+        FontFamily::SystemUi => "'Segoe UI',sans-serif".to_owned(),
         FontFamily::Monospace => "monospace".to_owned(),
         FontFamily::Cursive => "cursive".to_owned(),
         FontFamily::Fantasy => "fantasy".to_owned(),
     }
 }
 
-/// `style` without the declarations whose (lowercase) name `drop` picks.
+/// Whether `value` has a function in a function.
+fn nested(value: &str) -> bool {
+    let mut depth = 0;
+    value.chars().any(|c| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        depth > 1
+    })
+}
+
+/// `style` without the declarations whose (lowercase) name `drop` picks, and
+/// without those the reader of `usvg` stops at: custom properties, `var()`
+/// and functions in functions (`color-mix(in srgb, var(--x) 50%, …)` on
+/// Airbnb's hearts). The cascade's values stand for them.
 fn without_declarations(style: &str, drop: impl Fn(&str) -> bool) -> std::borrow::Cow<'_, str> {
     let dropped = |decl: &str| {
-        decl.split_once(':')
-            .is_some_and(|(name, _)| drop(&name.trim().to_ascii_lowercase()))
+        decl.split_once(':').is_some_and(|(name, value)| {
+            let name = name.trim().to_ascii_lowercase();
+            name.starts_with("--") || value.contains("var(") || nested(value) || drop(&name)
+        })
     };
     if !style.split(';').any(dropped) {
         return std::borrow::Cow::Borrowed(style);
@@ -1057,6 +1087,30 @@ mod tests {
         );
         doc.append_child(svg, use_el);
         (doc, svg, circle)
+    }
+
+    /// An icon whose sprite is not there yet depends on the document (Discourse
+    /// adds its sprite after the icons).
+    #[test]
+    fn icon_waits_for_its_sprite() {
+        let mut doc = Document::new(lumen_common::Url::parse("https://example.com/").unwrap());
+        let root = doc.root();
+        let svg = el(&mut doc, "svg", Namespace::Svg, Vec::new());
+        doc.append_child(root, svg);
+        let href = vec![Attribute::new("href", "#later")];
+        let icon = el(&mut doc, "use", Namespace::Svg, href);
+        doc.append_child(svg, icon);
+        let styles = StyleMap::new(doc.len());
+        let m = markup(
+            &doc,
+            svg,
+            Color::BLACK,
+            None,
+            &styles,
+            &ImageMap::default(),
+            &no_vars,
+        );
+        assert!(m.external_refs);
     }
 
     #[test]

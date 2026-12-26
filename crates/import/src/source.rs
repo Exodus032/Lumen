@@ -176,7 +176,21 @@ fn chromium_profiles(browser: &Browser) -> Vec<Profile> {
             dir,
         });
     }
+    distinct(&mut out);
     out
+}
+
+/// Profiles of the same name get that of their folder, too: a profile is
+/// chosen by its label.
+fn distinct(profiles: &mut [Profile]) {
+    let labels: Vec<String> = profiles.iter().map(|p| p.label.clone()).collect();
+    for p in profiles {
+        if labels.iter().filter(|l| **l == p.label).count() > 1
+            && let Some(folder) = p.dir.file_name()
+        {
+            p.label = format!("{} ({})", p.label, folder.to_string_lossy());
+        }
+    }
 }
 
 /// Profile directory → user-chosen name, from `Local State`.
@@ -240,6 +254,7 @@ fn firefox_profiles(browser: &Browser) -> Vec<Profile> {
             }
         }
     }
+    distinct(&mut out);
     out
 }
 
@@ -318,7 +333,7 @@ pub struct Extracted {
     pub bookmarks: Vec<Bookmark>,
     pub visits: Vec<Visit>,
     pub cookies: Vec<Cookie>,
-    /// Human-readable notes (skipped counts, missing files).
+    /// Human-readable notes (skipped counts).
     pub notes: Vec<String>,
     /// The kinds that failed, with the reason; the others are complete.
     pub errors: Vec<(Kind, Error)>,
@@ -347,7 +362,6 @@ fn extract_bookmarks(profile: &Profile, out: &mut Extracted) -> Result<()> {
             let path = profile.dir.join("Bookmarks");
             let text = std::fs::read_to_string(&path).unwrap_or_default();
             if text.is_empty() {
-                out.notes.push("no bookmark file".into());
                 return Ok(());
             }
             let json = json::parse(&text)?;
@@ -365,7 +379,9 @@ fn extract_bookmarks(profile: &Profile, out: &mut Extracted) -> Result<()> {
             Ok(())
         }
         Family::Firefox => {
-            let mut db = open_db(&profile.dir, "places.sqlite")?;
+            let Some(mut db) = open_db(&profile.dir, "places.sqlite")? else {
+                return Ok(());
+            };
             // Places are collected first (only bookmarked ones), then the
             // folder chain of each bookmark resolves from a map.
             let mut folders = std::collections::HashMap::new();
@@ -381,7 +397,16 @@ fn extract_bookmarks(profile: &Profile, out: &mut Extracted) -> Result<()> {
                             id,
                             (
                                 row[1].as_i64().unwrap_or(0),
-                                row[2].as_str().unwrap_or("").to_owned(),
+                                // (The roots have names for programs.)
+                                match row[4].as_str() {
+                                    Some("toolbar_____") => "Bookmarks bar",
+                                    Some("menu________") => "Bookmarks menu",
+                                    Some("unfiled_____") => "Other bookmarks",
+                                    Some("mobile______") => "Mobile bookmarks",
+                                    Some("root________") => "",
+                                    _ => row[2].as_str().unwrap_or(""),
+                                }
+                                .to_owned(),
                             ),
                         );
                     }
@@ -487,7 +512,9 @@ const CHROMIUM_EPOCH_OFFSET: u64 = 11_644_473_600;
 fn extract_history(profile: &Profile, out: &mut Extracted) -> Result<()> {
     match profile.browser.family {
         Family::Chromium => {
-            let mut db = open_db(&profile.dir, "History")?;
+            let Some(mut db) = open_db(&profile.dir, "History")? else {
+                return Ok(());
+            };
             db.scan(
                 "urls",
                 &["url", "title", "visit_count", "last_visit_time"],
@@ -512,7 +539,9 @@ fn extract_history(profile: &Profile, out: &mut Extracted) -> Result<()> {
             Ok(())
         }
         Family::Firefox => {
-            let mut db = open_db(&profile.dir, "places.sqlite")?;
+            let Some(mut db) = open_db(&profile.dir, "places.sqlite")? else {
+                return Ok(());
+            };
             db.scan(
                 "moz_places",
                 &["url", "title", "visit_count", "last_visit_date"],
@@ -569,7 +598,6 @@ fn extract_chromium_cookies(profile: &Profile, out: &mut Extracted) -> Result<()
         profile.dir.join("Cookies")
     };
     if !path.exists() {
-        out.notes.push("no cookie file".into());
         return Ok(());
     }
     let key = match chromium_key(&profile.dir) {
@@ -653,7 +681,9 @@ fn same_site(value: Option<i64>) -> SameSite {
 }
 
 fn extract_firefox_cookies(profile: &Profile, out: &mut Extracted) -> Result<()> {
-    let mut db = open_db(&profile.dir, "cookies.sqlite")?;
+    let Some(mut db) = open_db(&profile.dir, "cookies.sqlite")? else {
+        return Ok(());
+    };
     db.scan(
         "moz_cookies",
         &[
@@ -742,12 +772,10 @@ fn base64_into(text: &str, out: &mut Vec<u8>) {
     }
 }
 
-fn open_db(dir: &Path, name: &str) -> Result<Db> {
+/// `None`: the profile has no such file (nothing was ever kept in it).
+fn open_db(dir: &Path, name: &str) -> Result<Option<Db>> {
     let path = dir.join(name);
-    if !path.exists() {
-        return Err(Error::Io(format!("{}: missing", path.display())));
-    }
-    Db::open(&path)
+    path.exists().then(|| Db::open(&path)).transpose()
 }
 
 fn http_url(url: &str) -> bool {

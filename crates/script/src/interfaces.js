@@ -1102,6 +1102,63 @@ function itemsOf(dt) {
   const files = k.files ? k.files.map(f => item(f, 'file', f.type, f)) : ((k.drag && k.drag.fileTypes) || []).map((type, i) => item(i, 'file', type, null));
   return [...dt.types.filter(t => t !== 'Files').map(t => item(t, 'string', t, null)), ...files];
 }
+// `webkitGetAsEntry()`: dropped files and folders (classes no page names).
+const tagged = (C, name) => { Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true }); return C; };
+const later = (f, ...args) => { if (typeof f === 'function') G.setTimeout(() => f(...args), 0); };
+const FileSystem = tagged(class { }, 'DOMFileSystem');
+const Entry = class {
+  get isFile() { return !!this[KEY].file; }
+  get isDirectory() { return !this[KEY].file; }
+  get name() { return this[KEY].path.slice(this[KEY].path.lastIndexOf('/') + 1); }
+  get fullPath() { return this[KEY].path; }
+  get filesystem() { return this[KEY].fs; }
+  getParent(ok) { const { path, fs } = this[KEY]; later(ok, folder(fs, path.slice(0, path.lastIndexOf('/')) || '/')); }
+};
+const FileEntry = tagged(class extends Entry { file(ok) { later(ok, this[KEY].file); } }, 'FileEntry');
+const DirectoryReader = tagged(class {
+  // (All at once, then none, which ends a page's loop.)
+  readEntries(ok) { const k = this[KEY], list = k.done ? [] : k.list(); k.done = true; later(ok, list); }
+}, 'DirectoryReader');
+const DirectoryEntry = tagged(class extends Entry {
+  createReader() { const r = Object.create(DirectoryReader.prototype), { fs, path } = this[KEY]; r[KEY] = { done: false, list: () => below(fs, path) }; return r; }
+  getFile(path, options, ok, bad) { this[KEY].find(path, true, ok, bad); }
+  getDirectory(path, options, ok, bad) { this[KEY].find(path, false, ok, bad); }
+}, 'DirectoryEntry');
+const make = (C, state) => { const e = Object.create(C.prototype); e[KEY] = state; return e; };
+function folder(fs, path) {
+  const base = path === '/' ? '' : path;
+  return make(DirectoryEntry, { fs, path, find(name, isFile, ok, bad) {
+    const at = String(name).startsWith('/') ? String(name) : base + '/' + name;
+    const parent = at.slice(0, at.lastIndexOf('/')) || '/';
+    const found = below(fs, parent).find(e => e.fullPath === at);
+    if (found && found.isFile === isFile) later(ok, found);
+    else later(bad, found ? domErr('TypeMismatchError', 'The path supplied exists, but was not an entry of requested type.') : domErr('NotFoundError', 'A requested file or directory could not be found at the time an operation was processed.'));
+  } });
+}
+// The entries right below folder `path`.
+function below(fs, path) {
+  const base = path === '/' ? '/' : path + '/', out = new Map();
+  for (const [at, file] of fs[KEY].files) {
+    if (!at.startsWith(base)) continue;
+    const rest = at.slice(base.length), cut = rest.indexOf('/'), child = base + (cut < 0 ? rest : rest.slice(0, cut));
+    if (!out.has(child)) out.set(child, cut < 0 ? make(FileEntry, { fs, path: child, file }) : folder(fs, child));
+  }
+  return [...out.values()];
+}
+Object.defineProperties(FileSystem.prototype, { name: { get() { return this[KEY].name; }, configurable: true }, root: { get() { return folder(this, '/'); }, configurable: true } });
+defineProps(DataTransferItem.prototype, { webkitGetAsEntry() {
+  const { dt, kind, file } = this[KEY], k = dt[KEY];
+  if (kind !== 'file' || !file || !k.files || !k.files.includes(file)) return null;
+  if (!k.fs) {
+    const files = new Map();
+    for (const f of k.files) {
+      const tree = k.trees && k.trees.get(f);
+      if (tree) for (const t of tree) files.set('/' + t.webkitRelativePath, t); else files.set('/' + f.name, f);
+    }
+    k.fs = make(FileSystem, { files, name: 'Dropped files' });
+  }
+  return k.trees && k.trees.has(file) ? folder(k.fs, '/' + file.name) : make(FileEntry, { fs: k.fs, path: '/' + file.name, file });
+} });
 getters(DataTransferItemList.prototype, { length() { return itemsOf(this[KEY]).length; } });
 DataTransferItemList.prototype[Symbol.iterator] = function () { return itemsOf(this[KEY])[Symbol.iterator](); };
 const index = k => (typeof k === 'string' && /^(?:0|[1-9]\d*)$/.test(k) ? +k : -1);
@@ -1163,7 +1220,7 @@ class CloseWatcher extends EventTarget {
     const signal = options && options.signal;
     this[KEY] = { open: true, overlays: overlays() };
     if (signal && signal.aborted) { this[KEY].open = false; return; }
-    if (signal) signal.addEventListener('abort', () => this.destroy(), { once: true });
+    if (signal) I.listen.call(signal, 'abort', () => this.destroy(), { once: true });
     watchers.push(this);
   }
   requestClose() {
@@ -1338,7 +1395,7 @@ I.startViewTransition = (doc, options) => {
   else requestAnimationFrame(() => capture(t));
   return t;
 };
-document.addEventListener('visibilitychange', () => { if (document.hidden && current) skip(current, invalid()); });
+I.listen.call(document, 'visibilitychange', () => { if (document.hidden && current) skip(current, invalid()); });
 
 const PageSwapEvent = evClass(Event, 'PageSwapEvent', { activation: null, viewTransition: null });
 const PageRevealEvent = evClass(Event, 'PageRevealEvent', { viewTransition: null });
@@ -1576,7 +1633,7 @@ function reown(w, newId) {
   registry.register(w, t);
   N.wrap(newId);
   table.set(newId, { s: w, r: new WeakRef(w), t });
-  I.dirty();
+  I.dirty(newId);
   if (w[LS]) listenerIds.add(newId);
   N.markAdopted(w);
 }

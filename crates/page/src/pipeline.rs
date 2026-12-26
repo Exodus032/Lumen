@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use encoding_rs::{Encoding, UTF_8};
 use lumen_common::csp::{Csp, Directive, FetchCheck};
@@ -22,6 +22,7 @@ use lumen_common::net::{
     CacheMode, Client, Destination, FetchTiming, Initiator, Method, ReferrerPolicy, Request,
     Response, Source, Tainting, is_internal_page,
 };
+use lumen_common::net_error::NetCode;
 use lumen_common::script::{DomEvent, EventTarget, NavigationTiming};
 use lumen_common::security::{DocSecurity, PermissionsPolicy, Sandbox};
 use lumen_common::site;
@@ -45,6 +46,9 @@ use crate::session::{fragment_element, without_fragment};
 use crate::state::{DocParts, DocState, SheetSource, Task};
 use crate::viewer::Viewer;
 use crate::windows::Seat;
+
+/// How often a page is tried again while there is no internet.
+const OFFLINE_RETRY: Duration = Duration::from_secs(5);
 
 /// A navigation whose response is awaited.
 pub(crate) struct Navigation {
@@ -1092,6 +1096,10 @@ impl Engine {
         {
             script.borrow_mut().collect_load_garbage();
         }
+        if !self.initial {
+            let settled = Instant::now() + crate::engine::AFTER_ARRIVAL;
+            self.arrives_by = self.arrives_by.min(settled);
+        }
         if self.loading.take().is_some() && !self.initial {
             self.emit(EngineEvent::LoadFinished);
             self.gc_at = Some(Instant::now() + crate::engine::POST_LOAD_GC_DELAY);
@@ -1256,6 +1264,17 @@ impl Engine {
         );
         if let (Some(viewer), Some(st)) = (viewer, self.state()) {
             st.borrow_mut().viewer = Some(Box::new(viewer));
+        }
+        // Without internet: try again until there is some, as Chrome does.
+        // (That it is missing is known without sending anything.)
+        if matches!(error, Error::Connection(NetCode::InternetDisconnected))
+            && let Some(st) = self.state()
+        {
+            st.borrow_mut().refresh = Some(crate::refresh::Refresh {
+                url,
+                delay: OFFLINE_RETRY,
+                at: Some(Instant::now() + OFFLINE_RETRY),
+            });
         }
         self.frame_dirty = true;
         self.render(true);
