@@ -20,8 +20,8 @@ use lumen_common::fakes::{
 use lumen_common::forms::{ControlState, InputType};
 use lumen_common::geom::{EdgeSizes, Point, Rect, Size};
 use lumen_common::layout::{
-    CaretLine, Fragment, FragmentId, FragmentKind, LayoutEngine, LayoutInput, LayoutTree,
-    TextControlGeometry, VideoFragment, Widget,
+    CaretLine, Fragment, FragmentId, FragmentKind, LayoutDirty, LayoutEngine, LayoutInput,
+    LayoutTree, Relayout, TextControlGeometry, VideoFragment, Widget,
 };
 use lumen_common::media::{
     AppendError, AppendResult, CanPlay, MediaPlayer, MediaService, PlayerEvent, PlayerSource,
@@ -387,14 +387,14 @@ impl LayoutEngine for FakeLayout {
         &self,
         input: &LayoutInput<'_>,
         tree: &mut LayoutTree,
-        roots: &[NodeId],
-    ) -> bool {
+        dirty: LayoutDirty<'_>,
+    ) -> Relayout {
         if !self.incremental.load(Ordering::SeqCst) {
-            return false;
+            return Relayout::Refused;
         }
-        self.subtrees.lock().unwrap().push(roots.to_vec());
+        self.subtrees.lock().unwrap().push(dirty.roots.to_vec());
         *tree = self.build(input);
-        true
+        Relayout::Within(dirty.roots.to_vec())
     }
 
     fn layout(&self, input: &LayoutInput<'_>) -> LayoutTree {
@@ -474,7 +474,7 @@ impl FakeLayout {
                     surface: surface.clone(),
                     poster: poster.cloned(),
                     controls: if doc.element(id).is_some_and(|e| e.has_attr("controls")) {
-                        lumen_common::media::ControlsBar::Video
+                        lumen_common::media::ControlsBar::VIDEO
                     } else {
                         lumen_common::media::ControlsBar::None
                     },
@@ -868,11 +868,13 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::SiteIcon(_) => "SiteIcon",
             EngineEvent::FrameReady(_) => "FrameReady",
             EngineEvent::LoadFinished => "LoadFinished",
+            EngineEvent::PictureInPicture(_) => "PictureInPicture",
             EngineEvent::LoadFailed { .. } => "LoadFailed",
             EngineEvent::External { .. } => "External",
             EngineEvent::Stayed => "Stayed",
             EngineEvent::CloseAnswer(_) => "CloseAnswer",
             EngineEvent::Guarded(_) => "Guarded",
+            EngineEvent::Entered => "Entered",
             EngineEvent::CopiedSession(_) => "CopiedSession",
             EngineEvent::LinkHovered(_) => "LinkHovered",
             EngineEvent::CursorChanged(_) => "CursorChanged",
@@ -915,6 +917,7 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::PrintJob(_) => "PrintJob",
             EngineEvent::AudioPlaying(_) => "AudioPlaying",
             EngineEvent::PointerLock(_) => "PointerLock",
+            EngineEvent::Fullscreen(_) => "Fullscreen",
             EngineEvent::Memory(_) => "Memory",
             EngineEvent::PdfViewer => "PdfViewer",
             EngineEvent::AllowCertificate { .. } => "AllowCertificate",

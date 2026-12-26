@@ -46,7 +46,10 @@ fn simple(r: &mut Rng, depth: usize) -> String {
             .to_owned(),
         9 => format!(":not({})", compound(r, 1)),
         10 => format!(":is({}, {})", complex(r, 1), compound(r, 1)),
-        11 => format!(":has({})", compound(r, 1)),
+        11 => {
+            let lead = r.pick(&["", "", "> ", "+ ", "~ "]);
+            format!(":has({lead}{})", complex(r, 1))
+        }
         _ => format!(":nth-child(1 of {})", compound(r, 1)),
     }
 }
@@ -78,7 +81,7 @@ fn change(r: &mut Rng, doc: &mut Document, body: NodeId) {
         .filter(|&n| doc.element(n).is_some())
         .collect();
     let el = all[r.below(all.len())];
-    match r.below(12) {
+    match r.below(15) {
         0..=3 => {
             let mut list: Vec<&str> = CLASSES.to_vec();
             list.retain(|_| r.below(3) == 0);
@@ -112,6 +115,25 @@ fn change(r: &mut Rng, doc: &mut Document, body: NodeId) {
             match doc.node(el).parent() {
                 Some(p) if r.below(2) == 0 => doc.insert_before(p, new, el),
                 _ => doc.append_child(el, new),
+            }
+        }
+        11 | 12 => {
+            // Text comes, changes and goes.
+            let text = r.pick(&["", "x"]);
+            match doc.children(el).find(|&c| doc.text(c).is_some()) {
+                Some(t) if r.below(2) == 0 => doc.set_text(t, text),
+                Some(t) => doc.detach(t),
+                None => {
+                    let t = doc.create_text(text);
+                    doc.append_child(el, t);
+                }
+            }
+        }
+        13 => {
+            // Elsewhere, not into itself.
+            let to = all[r.below(all.len())];
+            if to != el && !doc.ancestors(to).any(|a| a == el) {
+                doc.append_child(to, el);
             }
         }
         _ if all.len() > 8 + doc.descendants(el).count() => doc.detach(el),

@@ -35,6 +35,7 @@ fn card() -> Option<Card> {
     static ONE: Mutex<()> = Mutex::new(());
     let card = Card(ONE.lock().unwrap_or_else(|e| e.into_inner()));
     let _ = lumen_media::MediaEngine::new().media_foundation_available();
+    accel::ANY_SIZE.store(true, Ordering::SeqCst);
     switch(true);
     let mut player = Watched::file("count.mp4");
     player.until(|w| !w.seen.is_empty());
@@ -162,7 +163,7 @@ impl Watched {
 }
 
 /// A busy machine alone holds a picture this long at times.
-const SMOOTH: Duration = Duration::from_millis(if cfg!(debug_assertions) { 400 } else { 120 });
+const SMOOTH: Duration = Duration::from_millis(if cfg!(debug_assertions) { 1000 } else { 120 });
 /// Another decoder has to work its way up from the last keyframe.
 const RECOVERED: Duration = Duration::from_millis(if cfg!(debug_assertions) { 1200 } else { 600 });
 

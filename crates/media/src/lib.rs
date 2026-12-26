@@ -57,8 +57,9 @@ pub mod live;
 pub mod mime;
 pub mod mp4;
 #[cfg(windows)]
-mod pdf;
+mod pace;
 #[cfg(windows)]
+mod pdf;
 pub mod player;
 #[cfg(windows)]
 pub mod recorder;

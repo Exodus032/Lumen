@@ -63,6 +63,7 @@ use crate::gradient::{KindSpec, RadialSizeSpec};
 use crate::grid::{GridAreas, GridNames, TrackItem, TrackList, TrackSpec};
 use crate::hints::{meta_color_scheme_key, presentational_hints};
 use crate::index::{AncestorFilter, RuleIndex};
+use crate::known::KnownStyles;
 use crate::layers::{self, SizeSpec};
 use crate::properties::{
     ALL_PROPS, ClipPathSpec, ContentPart, ContentSpec, EdgeSpec, Expanded, FilterSpec,
@@ -119,12 +120,105 @@ const PSEUDOS: [PseudoElement; 18] = [
 ];
 
 /// A rule that survived media filtering.
+#[derive(Clone, Copy)]
 struct RuleRef<'a> {
     rule: &'a StyleRule,
     origin: u8,
     /// Author-origin cascade layer rank: 0 = unlayered, 1..n = layers in
     /// first-appearance order (see [`layer_ranks`]).
     rank: u32,
+}
+
+/// All rules by number: the document's (UA, user, author), then each
+/// shadow-tree group's, from `offsets[g]` on. Looked up one by one: a question
+/// about one element must not go over the thousands a page has.
+struct Rules<'a> {
+    sheets: &'a [&'a Sheet],
+    index: &'a RuleIndex,
+    groups: &'a [ScopeGroup],
+    offsets: &'a [u32],
+    facts: &'a RuleFacts,
+}
+
+impl<'a> Rules<'a> {
+    fn get(&self, r: u32) -> RuleRef<'a> {
+        let at = |rules: &[(u32, u32)], r: u32| rules[r as usize];
+        let (sheet, i, origin) = if (r as usize) < self.index.rules.len() {
+            let (s, i) = at(&self.index.rules, r);
+            let sheet = self.sheets[s as usize];
+            (sheet, i, origin_level(sheet.origin))
+        } else {
+            let g = self.offsets.partition_point(|&off| off <= r) - 1;
+            let group = &self.groups[g];
+            let (s, i) = at(&group.index.rules, r - self.offsets[g]);
+            (group.sheet(s), i, AUTHOR)
+        };
+        RuleRef {
+            rule: &sheet.rules[i as usize],
+            origin,
+            rank: self.facts.ranks.get(r as usize).copied().unwrap_or(0),
+        }
+    }
+}
+
+/// What holds for a set of sheets, kept from one restyle to the next.
+#[derive(Default)]
+struct RuleFacts {
+    /// Those sheets (by address) in order, and how many of the document's.
+    key: Vec<usize>,
+    /// The layer rank of each rule; empty without layers.
+    ranks: Vec<u32>,
+    /// Author rules give boxes to pseudo-elements that are nodes.
+    box_rules: bool,
+}
+
+impl RuleFacts {
+    fn new(
+        key: Vec<usize>,
+        sheets: &[&Sheet],
+        index: &RuleIndex,
+        groups: &[ScopeGroup],
+    ) -> RuleFacts {
+        let mut all: Vec<&Sheet> = sheets.to_vec();
+        for g in groups {
+            all.extend((0..g.keep.len() as u32).map(|i| g.sheet(i)));
+        }
+        let by_name = layer_ranks(&all);
+        let mut ranks = Vec::new();
+        if !by_name.is_empty() {
+            let rank = |sheet: &Sheet, r: u32| {
+                let layer = sheet.rules[r as usize].layer.as_deref();
+                layer.and_then(|l| by_name.get(l).copied()).unwrap_or(0)
+            };
+            ranks.extend(
+                index
+                    .rules
+                    .iter()
+                    .map(|&(s, r)| rank(sheets[s as usize], r)),
+            );
+            for g in groups {
+                ranks.extend(g.index.rules.iter().map(|&(s, r)| rank(g.sheet(s), r)));
+            }
+        }
+        fn boxes<'s>(index: &RuleIndex, sheet: &dyn Fn(u32) -> &'s Sheet) -> bool {
+            index.generated.iter().any(|e| {
+                let (s, r) = index.rules[e.rule as usize];
+                let sheet = sheet(s);
+                let sel = &sheet.rules[r as usize].selectors[e.sel as usize];
+                origin_level(sheet.origin) == AUTHOR
+                    && matches!(sel.shadow.as_deref(),
+                        Some(ShadowPseudo::Generated { name, .. })
+                            if !name.starts_with("::view-transition"))
+            })
+        }
+        let box_rules = boxes(index, &|s| sheets[s as usize])
+            || groups.iter().any(|g| boxes(&g.index, &|s| g.sheet(s)));
+        RuleFacts {
+            key,
+            ranks,
+            box_rules,
+        }
+    }
 }
 
 /// Document-wide author-origin layer ranks (`0` = unlayered, `1..n` in
@@ -171,6 +265,39 @@ struct Matched<'a> {
 struct Aux {
     customs: Arc<CustomMap>,
     grid: Option<Arc<GridNames>>,
+}
+
+/// The [`Aux`] of the elements a pass visits: all of them, or, for a
+/// restyle, a few.
+enum Auxes {
+    All(Vec<Option<Aux>>),
+    Some(QuickMap<NodeId, Aux>),
+}
+
+impl Auxes {
+    fn new(nodes: usize, few: bool) -> Auxes {
+        if few {
+            Auxes::Some(QuickMap::default())
+        } else {
+            Auxes::All(vec![None; nodes])
+        }
+    }
+
+    fn get(&self, id: NodeId) -> Option<&Aux> {
+        match self {
+            Auxes::All(v) => v[id.index()].as_ref(),
+            Auxes::Some(m) => m.get(&id),
+        }
+    }
+
+    fn set(&mut self, id: NodeId, aux: Aux) {
+        match self {
+            Auxes::All(v) => v[id.index()] = Some(aux),
+            Auxes::Some(m) => {
+                m.insert(id, aux);
+            }
+        }
+    }
 }
 
 /// The rule index of one distinct list of shadow-tree sheets, shared by
@@ -280,6 +407,11 @@ struct DocCache {
     /// Elements whose style reads their attributes or their place among
     /// their siblings (`attr()`, `sibling-index()`).
     tree_deps: HashSet<NodeId>,
+    known: KnownStyles,
+    facts: RuleFacts,
+    /// Styles found for elements that are not displayed ([`Mode::Probe`])
+    /// since the last change of anything.
+    probed: HashMap<NodeId, Arc<ComputedStyle>>,
 }
 
 impl DocCache {
@@ -302,6 +434,9 @@ impl DocCache {
             container_sizes: input.container_sizes.clone(),
             svg_filters: Vec::new(),
             tree_deps: HashSet::new(),
+            known: KnownStyles::default(),
+            facts: RuleFacts::default(),
+            probed: HashMap::new(),
         }
     }
 
@@ -466,6 +601,12 @@ pub(crate) fn run(
         Some(c) if incremental && c.quirks == quirks && c.media == *input.media => (Some(c), None),
         c => (None, c.map(|c| c.motion)),
     };
+    let old = old.map(|mut old| {
+        if probe.is_none() {
+            old.probed = HashMap::new();
+        }
+        old
+    });
     let (marks, cache, base) = match (changes, old) {
         (Some(ch), Some(mut old)) => {
             let (groups, scopes) = scope_groups(input, quirks, &mut old.groups);
@@ -490,7 +631,7 @@ pub(crate) fn run(
                     for g in &groups {
                         dep_sheets.extend((0..g.keep.len() as u32).map(|i| g.sheet(i)));
                     }
-                    let inv = invalidate(doc, &dep_sheets, ch);
+                    let inv = invalidate(doc, styles, &dep_sheets, ch);
                     drop(dep_sheets);
                     // The base URL moves only with `<base>` or the
                     // document URL (`pushState`).
@@ -606,6 +747,9 @@ pub(crate) fn run(
         container_sizes,
         mut svg_filters,
         mut tree_deps,
+        known,
+        mut facts,
+        mut probed,
     } = cache;
     if force_all {
         store.clear();
@@ -623,42 +767,25 @@ pub(crate) fn run(
         motion.forget_effects();
     }
     let motion = RefCell::new(motion);
-    // All rules: the document's (UA, user, author), then each shadow-tree
-    // group's, at `offsets[g]`.
-    let mut rank_sheets: Vec<&Sheet> = sheets.to_vec();
-    for g in &groups {
-        rank_sheets.extend((0..g.keep.len() as u32).map(|i| g.sheet(i)));
-    }
-    let ranks = layer_ranks(&rank_sheets);
-    drop(rank_sheets);
-    let rank_of = |sheet: &Sheet, r: usize| -> u32 {
-        sheet.rules[r]
-            .layer
-            .as_deref()
-            .and_then(|l| ranks.get(l).copied())
-            .unwrap_or(0)
-    };
-    let mut rules: Vec<RuleRef<'_>> = index
-        .rules
-        .iter()
-        .map(|&(s, r)| {
-            let sheet = sheets[s as usize];
-            RuleRef {
-                rule: &sheet.rules[r as usize],
-                origin: origin_level(sheet.origin),
-                rank: rank_of(sheet, r as usize),
-            }
-        })
-        .collect();
     let mut offsets = Vec::with_capacity(groups.len());
+    let mut count = index.rules.len();
     for g in &groups {
-        offsets.push(rules.len() as u32);
-        rules.extend(g.index.rules.iter().map(|&(s, r)| RuleRef {
-            rule: &g.sheet(s).rules[r as usize],
-            origin: AUTHOR,
-            rank: rank_of(g.sheet(s), r as usize),
-        }));
+        offsets.push(count as u32);
+        count += g.index.rules.len();
     }
+    let mut key = sheet_ids.clone();
+    key.push(groups.len());
+    key.extend(groups.iter().flat_map(|g| g.key.iter().copied()));
+    if facts.key != key {
+        facts = RuleFacts::new(key, sheets, &index, &groups);
+    }
+    let rules = Rules {
+        sheets,
+        index: &index,
+        groups: &groups,
+        offsets: &offsets,
+        facts: &facts,
+    };
     let mctx = MatchCtx::new(doc, quirks);
     let mut vctx = MatchCtx::new(doc, quirks);
     vctx.visited_mode = true;
@@ -746,20 +873,7 @@ pub(crate) fn run(
         scopes: &scopes,
         has_pseudo_rules: index.has_pseudo_rules()
             || groups.iter().any(|g| g.index.has_pseudo_rules()),
-        box_rules: {
-            let own = |list: &[crate::index::Entry], off: u32| {
-                list.iter().any(|e| {
-                    let r = &rules[(off + e.rule) as usize];
-                    let sel = &r.rule.selectors[e.sel as usize];
-                    r.origin == AUTHOR
-                        && matches!(sel.shadow.as_deref(),
-                            Some(ShadowPseudo::Generated { name, .. })
-                                if !name.starts_with("::view-transition"))
-                })
-            };
-            own(&index.generated, 0)
-                || (groups.iter().zip(&offsets)).any(|(g, &off)| own(&g.index.generated, off))
-        },
+        box_rules: facts.box_rules,
         mctx: &mctx,
         vctx: &vctx,
         base: &base,
@@ -794,6 +908,7 @@ pub(crate) fn run(
         functions: &functions,
         tree_dep: Cell::new(false),
         siblings: RefCell::default(),
+        known: RefCell::new(known),
     };
     if incremental
         && let Some(r) = doc.document_element()
@@ -808,7 +923,7 @@ pub(crate) fn run(
         ctx,
         marks,
         incremental,
-        aux: vec![None; doc.len()],
+        aux: Auxes::new(doc.len(), incremental),
         store,
         aux_deps,
         fingerprints: HashMap::new(),
@@ -834,13 +949,10 @@ pub(crate) fn run(
     // Nodes can only stop being styled when the tree changed or an element
     // became `display: none`.
     let tree_changed = changes.is_some_and(|c| {
-        c.changes.iter().any(|c| {
-            matches!(
-                c,
-                DomChange::Children { .. }
-                    | DomChange::Recycled { .. }
-                    | DomChange::Inserted { .. }
-            )
+        c.changes.iter().any(|c| match c {
+            DomChange::Children { .. } => true,
+            DomChange::Recycled { node } => styles.get(*node).is_some(),
+            _ => false,
         })
     });
     if incremental && (force_all || tree_changed || t.hidden) && sweep(doc, styles, &mut t.store) {
@@ -853,7 +965,15 @@ pub(crate) fn run(
         tree_deps.retain(|&n| styles.get(n).is_some());
     }
     let damage = t.damage;
-    if probe.is_none() {
+    if let Some((id, out)) = probe {
+        let style = out.take();
+        if let Some(style) = &style
+            && probed.len() < MAX_PROBED
+        {
+            probed.insert(id, style.clone());
+        }
+        out.set(style);
+    } else {
         let mut motion = motion.borrow_mut();
         if !motion.is_empty() {
             motion.drop_undeclared(styles);
@@ -871,8 +991,8 @@ pub(crate) fn run(
                 .is_some_and(|s| svg_filter_ops(s).next().is_some())
         });
     }
+    let known = t.ctx.known.take();
     drop(t);
-    drop(rules);
     *styles.engine_data() = Some(Box::new(DocCache {
         sheets: sheet_ids,
         author,
@@ -895,8 +1015,27 @@ pub(crate) fn run(
         },
         svg_filters,
         tree_deps,
+        known,
+        facts,
+        probed,
     }));
     damage
+}
+
+/// So many styles of elements not displayed are kept.
+const MAX_PROBED: usize = 4096;
+
+/// The style found before for `id`, which is not displayed, if nothing has
+/// changed since.
+pub(crate) fn probed(
+    input: &StyleInput<'_>,
+    styles: &StyleMap,
+    id: NodeId,
+) -> Option<Arc<ComputedStyle>> {
+    let cache = styles.engine_data_ref()?.downcast_ref::<DocCache>()?;
+    (cache.media == *input.media)
+        .then(|| cache.probed.get(&id).cloned())
+        .flatten()
 }
 
 /// The SVG filters `s` refers to.
@@ -1086,7 +1225,10 @@ fn mark_shadow(
                     mark(*node, D_SUBTREE);
                 }
             }
-            DomChange::Text { .. } | DomChange::Recycled { .. } => {}
+            DomChange::Text { .. }
+            | DomChange::Texts { .. }
+            | DomChange::Removed { .. }
+            | DomChange::Recycled { .. } => {}
         }
     }
     any
@@ -1251,7 +1393,7 @@ struct Traversal<'a> {
     ctx: Ctx<'a>,
     marks: Option<Vec<u8>>,
     incremental: bool,
-    aux: Vec<Option<Aux>>,
+    aux: Auxes,
     /// [`DocCache::aux`], updated for every recomputed element.
     store: QuickMap<NodeId, (u64, Aux)>,
     /// [`DocCache::aux_deps`], updated for every recomputed element.
@@ -1393,6 +1535,8 @@ impl<'a> Traversal<'a> {
             .collect();
         stack.reverse();
         let mut children = Vec::new();
+        let counted = lumen_common::tally::start();
+        let (mut styled, mut first) = (0, None);
         // The walk's current flat-tree path: each element with the ancestor
         // filter of its children (a superset of their DOM ancestors').
         let mut path: Vec<(NodeId, AncestorFilter)> = Vec::new();
@@ -1425,6 +1569,10 @@ impl<'a> Traversal<'a> {
                 (Some(_), None) => AncestorFilter::of(doc, id, self.ctx.quirks),
             };
             self.ctx.ancestors.set(Some((id, filter)));
+            if need {
+                styled += 1;
+                first.get_or_insert((id, mark, aux_dep));
+            }
             let mut changed = false;
             // Skipped: same aux as the parent, so what children see changed
             // with it.
@@ -1556,7 +1704,7 @@ impl<'a> Traversal<'a> {
                 } else if !self.tree_deps.is_empty() {
                     self.tree_deps.remove(&id);
                 }
-                self.aux[id.index()] = Some(aux);
+                self.aux.set(id, aux);
                 style
             } else {
                 old.expect("checked above")
@@ -1594,6 +1742,14 @@ impl<'a> Traversal<'a> {
                 }));
             }
         }
+        if let Some((id, mark, vars)) = first.filter(|_| styled > 8) {
+            lumen_common::tally::add(counted, styled, || {
+                let el = doc.element(id);
+                let name = el.map_or("", |e| &*e.name);
+                let class = el.and_then(|e| e.attr("class")).unwrap_or("");
+                format!("elements styled from {name}.{class} (mark {mark}, variables {vars})")
+            });
+        }
     }
 
     /// Record `id`'s recomputed aux data (its parent's is `paux`) in the
@@ -1622,7 +1778,7 @@ impl<'a> Traversal<'a> {
     /// Aux data of `id` when this pass did not style it: its own from the
     /// store, else its parent's custom properties and no grid names.
     fn aux_of(&mut self, id: NodeId) -> Aux {
-        if let Some(a) = &self.aux[id.index()] {
+        if let Some(a) = self.aux.get(id) {
             return a.clone();
         }
         if self.store.is_empty() {
@@ -1638,7 +1794,7 @@ impl<'a> Traversal<'a> {
                 grid: None,
             },
         };
-        self.aux[id.index()] = Some(aux.clone());
+        self.aux.set(id, aux.clone());
         aux
     }
 
@@ -2757,7 +2913,7 @@ const LAYOUT_TEXTS: [&str; 6] = [
 
 struct Ctx<'a> {
     doc: &'a Document,
-    rules: &'a [RuleRef<'a>],
+    rules: &'a Rules<'a>,
     /// The document's rule index (UA, user and author sheets).
     index: &'a RuleIndex,
     /// Shadow-tree sheet groups, their rules' offsets in `rules`, and each
@@ -2826,6 +2982,7 @@ struct Ctx<'a> {
     /// place among its siblings beyond what selectors say.
     tree_dep: Cell<bool>,
     /// The parent asked last and the places of its children.
+    known: RefCell<KnownStyles>,
     siblings: RefCell<(Option<NodeId>, HashMap<NodeId, u32>)>,
 }
 
@@ -2954,8 +3111,7 @@ impl<'a> Ctx<'a> {
         const OWN: u32 = 1 << 30;
         const OUTER: u32 = 2 << 30;
         let rules = self.rules;
-        let sel_of =
-            |r: u32, s: u32| -> &'a Selector { &rules[r as usize].rule.selectors[s as usize] };
+        let sel_of = |r: u32, s: u32| -> &'a Selector { &rules.get(r).rule.selectors[s as usize] };
         if self.doc.is_generated(id) {
             return self.for_generated(mctx, styles, id, el, pseudos, f);
         }
@@ -2969,11 +3125,11 @@ impl<'a> Ctx<'a> {
             _ => AncestorFilter::of(self.doc, id, self.quirks),
         };
         doc_ix.for_candidates(el, self.quirks, &ancestors, |e| {
-            if tree.is_some() && rules[e.rule as usize].origin == AUTHOR {
+            if tree.is_some() && rules.get(e.rule).origin == AUTHOR {
                 return;
             }
             let sel = sel_of(e.rule, e.sel);
-            if mctx.matches(sel, id) && self.container_ok(styles, id, rules[e.rule as usize].rule) {
+            if mctx.matches(sel, id) && self.container_ok(styles, id, rules.get(e.rule).rule) {
                 f(e.rule, sel, sel.specificity | OWN);
             }
         });
@@ -2998,7 +3154,7 @@ impl<'a> Ctx<'a> {
             list.for_candidates(el, self.quirks, &ancestors, |e| {
                 let sel = sel_of(off + e.rule, e.sel);
                 if mctx.matches(sel, id)
-                    && self.container_ok(styles, id, rules[(off + e.rule) as usize].rule)
+                    && self.container_ok(styles, id, rules.get(off + e.rule).rule)
                 {
                     f(off + e.rule, sel, sel.specificity | OWN);
                 }
@@ -3013,7 +3169,7 @@ impl<'a> Ctx<'a> {
                 let sel = sel_of(off + e.rule, e.sel);
                 if kind(sel)
                     && mctx.matches(sel, id)
-                    && self.container_ok(styles, id, rules[(off + e.rule) as usize].rule)
+                    && self.container_ok(styles, id, rules.get(off + e.rule).rule)
                 {
                     f(off + e.rule, sel, sel.specificity | INNER);
                 }
@@ -3035,7 +3191,7 @@ impl<'a> Ctx<'a> {
                     && kind(sel)
                     && mctx.matches(sel, slot)
                     && mctx.unscoped(|| arg.iter().any(|a| mctx.matches(a, id)))
-                    && self.container_ok(styles, id, rules[(off + e.rule) as usize].rule)
+                    && self.container_ok(styles, id, rules.get(off + e.rule).rule)
                 {
                     f(off + e.rule, sel, sel.specificity | INNER);
                 }
@@ -3063,7 +3219,7 @@ impl<'a> Ctx<'a> {
                             .all(|w| names.split_ascii_whitespace().any(|n| n == &**w))
                         && mctx.matches(sel, host)
                         && (own.is_empty() || mctx.unscoped(|| mctx.match_compound(own, id)))
-                        && self.container_ok(styles, id, rules[(off + e.rule) as usize].rule)
+                        && self.container_ok(styles, id, rules.get(off + e.rule).rule)
                     {
                         f(off + e.rule, sel, sel.specificity | OUTER);
                     }
@@ -3130,7 +3286,7 @@ impl<'a> Ctx<'a> {
             }
         }
         self.generated_rules(self.mctx, id, tree, |r, sel, name, compound| {
-            let rule = &self.rules[r as usize];
+            let rule = self.rules.get(r);
             if rule.origin != AUTHOR {
                 return;
             }
@@ -3182,7 +3338,7 @@ impl<'a> Ctx<'a> {
         let mut each = |off: u32, list: &[crate::index::Entry], ua: bool| {
             for e in list {
                 let r = off + e.rule;
-                let rule = &rules[r as usize];
+                let rule = rules.get(r);
                 if ua && rule.origin == AUTHOR {
                     continue;
                 }
@@ -3226,7 +3382,7 @@ impl<'a> Ctx<'a> {
                 && sel.pseudo.is_some() == pseudos
                 && mctx.matches(sel, owner)
                 && mctx.unscoped(|| mctx.match_compound(compound, id))
-                && self.container_ok(styles, id, self.rules[r as usize].rule)
+                && self.container_ok(styles, id, self.rules.get(r).rule)
             {
                 f(r, sel, sel.specificity);
             }
@@ -3245,7 +3401,7 @@ impl<'a> Ctx<'a> {
     ) -> Vec<(u32, u32)> {
         let mut buf = Vec::new();
         self.for_matches(mctx, styles, id, el, tree, false, |r, _, s| {
-            if self.rules[r as usize].rule.starting {
+            if self.rules.get(r).rule.starting {
                 self.has_starting.set(true);
                 if !self.starting.get() {
                     return;
@@ -3272,7 +3428,7 @@ impl<'a> Ctx<'a> {
         let mut matched: Vec<Matched<'m>> = Vec::with_capacity(buf.len() + 2);
         let first_author = buf
             .iter()
-            .position(|&(r, _)| rules[r as usize].origin == AUTHOR)
+            .position(|&(r, _)| rules.get(r).origin == AUTHOR)
             .unwrap_or(buf.len());
         for (i, &(r, _s)) in buf.iter().enumerate() {
             if i == first_author
@@ -3284,7 +3440,7 @@ impl<'a> Ctx<'a> {
                     rank: 0,
                 });
             }
-            let rr = &rules[r as usize];
+            let rr = rules.get(r);
             matched.push(Matched {
                 block: &rr.rule.block,
                 origin: rr.origin,
@@ -3369,7 +3525,7 @@ impl<'a> Ctx<'a> {
             || buf
                 .iter()
                 .chain(visited_buf.iter().flatten())
-                .any(|&(r, _)| self.rules[r as usize].rule.uses_aux)
+                .any(|&(r, _)| self.rules.get(r).rule.uses_aux)
         {
             self.aux_dep.set(true);
         }
@@ -3480,7 +3636,11 @@ impl<'a> Ctx<'a> {
                     .collect();
             }
         }
-        let style = Arc::new(style);
+        let style = if animated {
+            Arc::new(style)
+        } else {
+            self.known.borrow_mut().share(style)
+        };
         let customs = if customs.is_empty() && paux.customs.is_empty() {
             paux.customs.clone()
         } else {
@@ -3528,7 +3688,7 @@ impl<'a> Ctx<'a> {
                 if p == PseudoElement::Backdrop && !self.has_backdrop(id) {
                     return;
                 }
-                let starting = rules[r as usize].rule.starting;
+                let starting = rules.get(r).rule.starting;
                 self.has_starting.set(self.has_starting.get() || starting);
                 if !starting || self.starting.get() {
                     found.push((p, r, s));
@@ -3538,10 +3698,7 @@ impl<'a> Ctx<'a> {
         if found.is_empty() {
             return Vec::new();
         }
-        if found
-            .iter()
-            .any(|&(_, r, _)| rules[r as usize].rule.uses_aux)
-        {
+        if found.iter().any(|&(_, r, _)| rules.get(r).rule.uses_aux) {
             self.aux_dep.set(true);
         }
         let cq = self.cq_ref(styles, id);
@@ -3569,7 +3726,7 @@ impl<'a> Ctx<'a> {
                 .collect();
             let eligible = match which {
                 PseudoElement::Before | PseudoElement::After => {
-                    buf.iter().any(|&(r, _)| rules[r as usize].rule.has_content)
+                    buf.iter().any(|&(r, _)| rules.get(r).rule.has_content)
                 }
                 PseudoElement::Marker => {
                     style.display == Display::ListItem || style.inline_list_item
@@ -3590,7 +3747,7 @@ impl<'a> Ctx<'a> {
                 PseudoElement::Selection
                 | PseudoElement::TargetText
                 | PseudoElement::Highlight(_) => {
-                    buf.iter().any(|&(r, _)| rules[r as usize].origin >= AUTHOR)
+                    buf.iter().any(|&(r, _)| rules.get(r).origin >= AUTHOR)
                 }
                 // Only top-layer elements have a backdrop.
                 // (The others are not in `found`.)
@@ -3608,7 +3765,7 @@ impl<'a> Ctx<'a> {
                 | PseudoElement::ColorSwatch => {
                     el.namespace == Namespace::Html
                         && el.is("input")
-                        && buf.iter().any(|&(r, _)| rules[r as usize].origin >= AUTHOR)
+                        && buf.iter().any(|&(r, _)| rules.get(r).origin >= AUTHOR)
                 }
                 PseudoElement::Bar
                 | PseudoElement::BarValue
@@ -3664,7 +3821,7 @@ impl<'a> Ctx<'a> {
                         }
                         _ => true,
                     };
-                    let s = keep.then(|| Arc::new(s));
+                    let s = keep.then(|| self.known.borrow_mut().share(s));
                     if !used_attr && !animated && !self.tree_dep.get() {
                         self.pseudo_cache.insert(key, s.clone());
                     }
@@ -4046,7 +4203,7 @@ impl subst::Host for ElementHost<'_, '_> {
 }
 
 /// One entry per rule (highest matching specificity), in cascade order.
-fn sort_matches(buf: &mut Vec<(u32, u32)>, rules: &[RuleRef<'_>]) {
+fn sort_matches(buf: &mut Vec<(u32, u32)>, rules: &Rules<'_>) {
     buf.sort_unstable_by_key(|&(r, s)| (r, std::cmp::Reverse(s)));
     buf.dedup_by_key(|e| e.0);
     // Layers in declaration order (a later layer beats an earlier one),
@@ -4054,14 +4211,47 @@ fn sort_matches(buf: &mut Vec<(u32, u32)>, rules: &[RuleRef<'_>]) {
     // declarations; `!important` regroups by layer (see
     // [`important_order`]).
     buf.sort_unstable_by_key(|&(r, s)| {
-        let rank = rules[r as usize].rank;
-        (rules[r as usize].origin, rank == 0, rank, s, r)
+        let rank = rules.get(r).rank;
+        (rules.get(r).origin, rank == 0, rank, s, r)
     });
 }
 
 // ---------------------------------------------------------------------------
 // Custom properties and var() substitution
 // ---------------------------------------------------------------------------
+
+/// The last declaration of each custom property, in order of the first ones.
+#[derive(Default)]
+struct CustomWinners<'a> {
+    list: Vec<&'a CustomDecl>,
+    /// Name → place in `list`, once that is long: a design system's root has
+    /// a thousand.
+    places: HashMap<&'a str, usize>,
+}
+
+impl<'a> CustomWinners<'a> {
+    fn put(&mut self, d: &'a CustomDecl) {
+        const SHORT: usize = 12;
+        let found = if self.list.len() < SHORT {
+            self.list.iter().position(|w| w.name == d.name)
+        } else {
+            if self.places.is_empty() {
+                let places = self.list.iter().enumerate();
+                self.places.extend(places.map(|(i, w)| (&*w.name, i)));
+            }
+            self.places.get(&*d.name).copied()
+        };
+        match found {
+            Some(i) => self.list[i] = d,
+            None => {
+                if !self.places.is_empty() {
+                    self.places.insert(&d.name, self.list.len());
+                }
+                self.list.push(d);
+            }
+        }
+    }
+}
 
 fn compute_customs(
     parent: &Arc<CustomMap>,
@@ -4071,13 +4261,10 @@ fn compute_customs(
 ) -> Arc<CustomMap> {
     // Cascade: normal declarations in order, then important ones in reverse
     // (origin and layer order reversed, so UA/layer winners come last).
-    let mut winners: Vec<&CustomDecl> = Vec::new();
+    let mut winners = CustomWinners::default();
     for m in matched {
         for d in m.block.customs.iter().filter(|d| !d.important) {
-            match winners.iter_mut().find(|w| w.name == d.name) {
-                Some(w) => *w = d,
-                None => winners.push(d),
-            }
+            winners.put(d);
         }
     }
     // Important: reverse origin order, unlayered before layers (loses), the
@@ -4085,10 +4272,7 @@ fn compute_customs(
     for origin in (0..=2u8).rev() {
         for m in important_order(matched, origin) {
             for d in m.block.customs.iter().filter(|d| d.important) {
-                match winners.iter_mut().find(|w| w.name == d.name) {
-                    Some(w) => *w = d,
-                    None => winners.push(d),
-                }
+                winners.put(d);
             }
         }
     }
@@ -4096,6 +4280,7 @@ fn compute_customs(
     let resets = reset
         .iter()
         .any(|(name, init)| parent.get(name) != init.as_ref());
+    let winners = winners.list;
     if winners.is_empty() && !resets {
         return parent.clone();
     }
@@ -5221,6 +5406,11 @@ impl<'b, 'a> Builder<'b, 'a> {
         let settled = self.settled_animations(&first);
         // So do the running ones with what only mixes as specified.
         let playing = self.playing();
+        let unknown = |name: &str| !self.ctx.keyframes.contains_key(name);
+        if self.ctx.motion.borrow().has_empty(self.subject(), &unknown) {
+            let mut motion = self.ctx.motion.borrow_mut();
+            motion.set_empty(self.subject(), &unknown);
+        }
         let mixed_blocks: Vec<DeclBlock> = playing
             .iter()
             .filter_map(|p| self.mixed_block(p, &first, matched))
@@ -8384,6 +8574,91 @@ mod tests {
         f.restyle(&mut map);
         assert_eq!(padding(&map), LengthPercentage::ZERO);
         f.assert_fresh(&map);
+    }
+
+    #[test]
+    fn has_inside_is_keeps_the_subject() {
+        // A child list change is about the `.c`s, not about every element.
+        let engine = CssEngine::new();
+        let base = Url::parse("https://example.com/").unwrap();
+        let sheets = vec![engine.parse_stylesheet(
+            ":is(.a .b > .c:has(.d)) { padding-left: 5px } \
+             :is(.a .b > .c:has(.d))::after { content: 'x' } \
+             :is(.p:not(:has(.x > .e)) > .c) { margin-left: 7px } \
+             .g:not(:has(.d)) > :not(.f) { margin-right: 9px }",
+            &base,
+            &[],
+        )];
+        let mut doc = Document::new(base);
+        let mut add = |parent: NodeId, class: &str| {
+            let element = doc.create_element("div", vec![]);
+            doc.set_attribute(element, "class", class);
+            doc.append_child(parent, element);
+            element
+        };
+        let html = add(NodeId::ROOT, "a");
+        let b = add(html, "b");
+        let c = add(b, "c");
+        let others: Vec<NodeId> = (0..100).map(|_| add(b, "other")).collect();
+        let g = add(b, "g");
+        let deep = add(g, "h");
+        doc.set_change_tracking(true);
+        let media = MediaContext {
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        fn input<'a>(
+            document: &'a Document,
+            author_sheets: &'a [Arc<dyn Stylesheet>],
+            media: &'a MediaContext,
+        ) -> StyleInput<'a> {
+            StyleInput {
+                document,
+                author_sheets,
+                scoped_sheets: &[],
+                container_sizes: &NO_SIZES,
+                media,
+                text: &FixedWidthText,
+            }
+        }
+        let mut map = engine.compute_styles(&input(&doc, &sheets, &media));
+        let put = |doc: &mut Document, map: &mut StyleMap, parent: NodeId, class: &str| {
+            let element = doc.create_element("div", vec![]);
+            doc.set_attribute(element, "class", class);
+            doc.append_child(parent, element);
+            styled();
+            let changes = doc.take_changes();
+            engine.restyle(&input(doc, &sheets, &media), map, &changes);
+            assert!(styled() < 10, "no whole-document restyle");
+        };
+        put(&mut doc, &mut map, others[50], "x");
+        assert_eq!(map.get(c).unwrap().padding.left, LengthPercentage::ZERO);
+        put(&mut doc, &mut map, c, "d");
+        assert_eq!(map.get(c).unwrap().padding.left, LengthPercentage::Px(5.0));
+        assert!(map.pseudo(c, PseudoElement::After).is_some());
+        // So is a class of what the `:has()` looks for.
+        let mut class = |element: NodeId, class: &str| {
+            doc.set_attribute(element, "class", class);
+            styled();
+            let changes = doc.take_changes();
+            engine.restyle(&input(&doc, &sheets, &media), &mut map, &changes);
+            assert!(styled() < 10, "no whole-document restyle");
+            map.get(c).unwrap().margin.left
+        };
+        let none = class(others[50], "x");
+        let set = class(b, "b p");
+        assert_ne!(none, set);
+        assert_eq!(class(others[50], "x other"), set);
+        let inside = others[51];
+        assert_eq!(class(inside, "e"), set);
+        // The one the `:has()` is about is named outside of the `:not()`.
+        let right = |map: &StyleMap| map.get(deep).unwrap().margin.right;
+        let set = right(&map);
+        put(&mut doc, &mut map, deep, "d");
+        assert_ne!(right(&map), set);
     }
 
     #[test]

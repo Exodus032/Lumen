@@ -2780,7 +2780,7 @@ fn audio_with_controls_is_300x54_and_without_is_hidden() {
         panic!("expected a video fragment, got {:?}", f.kind);
     };
     assert_eq!(f.rect.size(), Size::new(300.0, 54.0));
-    assert_eq!(v.controls, lumen_common::media::ControlsBar::Audio);
+    assert_eq!(v.controls, lumen_common::media::ControlsBar::AUDIO);
     // One without a source has its bar, too.
     let FragmentKind::Video(v) = &frag(&tree, &doc, "c").kind else {
         panic!("no bar without a source");

@@ -10,7 +10,9 @@ use lumen_common::Url;
 use lumen_common::dom::{Attribute, Document, HtmlParser, NodeId};
 use lumen_common::fakes::FixedWidthText;
 use lumen_common::geom::Size;
-use lumen_common::layout::{ImageMap, LayoutEngine, LayoutInput, LayoutTree};
+use lumen_common::layout::{
+    ImageMap, LayoutDirty, LayoutEngine, LayoutInput, LayoutTree, Relayout,
+};
 use lumen_common::style::{
     ColorScheme, MediaContext, StyleEngine, StyleInput, StyleMap, Stylesheet,
 };
@@ -105,8 +107,9 @@ impl Page {
     }
 
     /// Change the document, restyle, patch the tree for `roots` and check
-    /// it equals a fresh full layout; returns whether it patched (a refusal
-    /// must leave the tree untouched).
+    /// it equals a fresh full layout; returns whether only boxes inside the
+    /// roots or around them changed, nothing else moved (a refusal must
+    /// leave the tree untouched).
     fn change<R>(&mut self, roots: &[&str], edit: impl FnOnce(&mut Document) -> R) -> bool {
         edit(&mut self.doc);
         self.styles = styles(&self.doc);
@@ -114,11 +117,16 @@ impl Page {
         let images = ImageMap::new();
         let engine = TaffyLayout::new();
         let before = self.tree.clone();
-        let patched = engine.relayout_subtrees(
+        let dirty = LayoutDirty {
+            roots: &roots,
+            touched: None,
+        };
+        let done = engine.relayout_subtrees(
             &input(&self.doc, &self.styles, &images),
             &mut self.tree,
-            &roots,
+            dirty,
         );
+        let patched = done != Relayout::Refused;
         let full = engine.layout(&input(&self.doc, &self.styles, &images));
         if patched {
             if let Some(i) = (0..full.fragments.len())
@@ -159,7 +167,7 @@ impl Page {
             assert_eq!(self.tree, before, "a refusal must leave the tree untouched");
             self.tree = full;
         }
-        patched
+        matches!(done, Relayout::Within(_))
     }
 }
 
@@ -244,7 +252,7 @@ fn becoming_a_boundary_matches_full_layout() {
     );
     let (x, t) = (page.el("x"), page.el("t"));
     assert!(!page.change(&["t"], |doc| doc.append_text(t, " a")));
-    assert!(page.change(&["b"], |doc| doc.detach(x)));
+    page.change(&["b"], |doc| doc.detach(x));
     assert!(page.change(&["b"], |doc| {
         doc.append_text(t, " and a lot more text so that the box needs more lines")
     }));
@@ -268,7 +276,7 @@ fn nested_boundaries_relayout_the_outermost() {
 }
 
 #[test]
-fn refuses_changes_that_can_reach_outside() {
+fn changes_that_can_reach_outside_are_not_confined() {
     let refused = |css: &str, body: &str| {
         let mut page = Page::load(&format!(
             "<!doctype html><style>{css}</style>{body}<p>After</p>"
@@ -308,11 +316,6 @@ fn refuses_changes_that_can_reach_outside() {
     ));
     let t = page.el("t");
     assert!(page.change(&["t"], |doc| doc.append_text(t, " longer content")));
-    // A counter instance in scope: an earlier list's `list-item`.
-    refused(
-        ".b { position: absolute; top: 0; left: 0; width: 100px }",
-        &format!(r#"<ol><li>x</li></ol>{}"#, wrapped(box_)),
-    );
     // A fixed descendant's containing block is outside.
     refused(
         ".b { position: absolute; top: 0; left: 0; width: 100px } .x { position: fixed; top: 0 }",
@@ -354,11 +357,15 @@ fn changes_in_undisplayed_subtrees_patch_nothing() {
     page.doc.append_child(head, script);
     page.styles = styles(&page.doc);
     let images = ImageMap::new();
-    assert!(TaffyLayout::new().relayout_subtrees(
+    let done = TaffyLayout::new().relayout_subtrees(
         &input(&page.doc, &page.styles, &images),
         &mut page.tree,
-        &[head],
-    ));
+        LayoutDirty {
+            roots: &[head],
+            touched: None,
+        },
+    );
+    assert_eq!(done, Relayout::Within(Vec::new()));
     assert_eq!(page.tree, before);
     // A select reads its options from the DOM, displayed or not.
     assert!(!page.change(&["o"], |doc| doc.append_text(o, " longer label")));

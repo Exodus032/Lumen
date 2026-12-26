@@ -96,6 +96,11 @@ pub struct TestHost {
     /// `image_pixels` answers.
     pub images: HashMap<NodeId, CanvasImage>,
     /// `media_surface_changed` calls, in order.
+    /// Full screen is answered later.
+    pub fullscreen_waits: bool,
+    /// `picture_in_picture` calls.
+    pub pictures: Vec<Option<NodeId>>,
+    pub detached_sources: Vec<NodeId>,
     pub media_changes: Vec<(NodeId, Option<VideoSurfaceRef>)>,
     /// `media_cues_changed` calls, in order.
     pub cues: Vec<(NodeId, lumen_common::webvtt::Shown)>,
@@ -230,6 +235,9 @@ impl TestHost {
             canvas_calls: Vec::new(),
             images: HashMap::new(),
             media_changes: Vec::new(),
+            pictures: Vec::new(),
+            fullscreen_waits: false,
+            detached_sources: Vec::new(),
             cues: Vec::new(),
             frames: Vec::new(),
             context: 0,
@@ -283,6 +291,19 @@ impl TestHost {
 }
 
 impl ScriptHost for TestHost {
+    fn ask_fullscreen(&mut self, _: Option<NodeId>) -> bool {
+        self.fullscreen_waits
+    }
+
+    fn picture_in_picture(&mut self, video: Option<NodeId>) -> bool {
+        self.pictures.push(video);
+        true
+    }
+
+    fn detached_sources(&mut self, element: NodeId) {
+        self.detached_sources.push(element);
+    }
+
     fn tab(&self) -> Option<TabId> {
         self.tab
     }

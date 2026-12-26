@@ -197,6 +197,23 @@ pub enum DisplayItem {
     PopFixed,
 }
 
+impl DisplayItem {
+    /// It begins a clip, mask or layer, which a [`DisplayItem::PopClip`]
+    /// ends.
+    pub fn opens(&self) -> bool {
+        matches!(
+            self,
+            DisplayItem::PushClip { .. }
+                | DisplayItem::PushMask { .. }
+                | DisplayItem::PushMaskLayers { .. }
+                | DisplayItem::PushGradientMask { .. }
+                | DisplayItem::PushTextMask { .. }
+                | DisplayItem::PushFilter { .. }
+                | DisplayItem::PushClipPolygon { .. }
+        )
+    }
+}
+
 /// Which line a [`DecorationRun`] draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecorationLine {
@@ -355,6 +372,11 @@ pub enum Icon {
     Speaker,
     /// The same crossed out (the tab is muted).
     SpeakerOff,
+    /// Triangle and two bars, filled: play and pause.
+    Play,
+    Pause,
+    /// Arrow into the upper left corner: back to where it came from.
+    Return,
 }
 
 /// One layer of [`DisplayItem::PushMaskLayers`].

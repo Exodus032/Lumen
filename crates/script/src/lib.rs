@@ -144,6 +144,7 @@ mod mstream;
 mod muted;
 mod natives;
 mod net;
+mod observe;
 mod offsets;
 mod pac;
 mod permissions;
@@ -165,6 +166,7 @@ mod vitals;
 mod wasm;
 #[allow(unsafe_code)]
 mod wasm_abi;
+mod wasm_atomics;
 mod wc;
 /// Windows CNG backend (`bcrypt.dll`): the crate's crypto `unsafe` island.
 #[allow(unsafe_code)]

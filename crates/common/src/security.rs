@@ -136,10 +136,10 @@ impl std::ops::BitOr for Sandbox {
 }
 
 /// The policy-controlled features Lumen has. Chrome's default allowlist is
-/// `self` for all but [`UNLOAD`]: a frame gets one when its parent document
+/// `self` for all but [`UNLOAD`] and [`PICTURE`]: a frame gets one when its parent document
 /// has it and the frame is same-origin with the parent or the `allow`
 /// attribute names its origin.
-const FEATURES: [&str; 8] = [
+const FEATURES: [&str; 10] = [
     "geolocation",
     "camera",
     "microphone",
@@ -147,6 +147,8 @@ const FEATURES: [&str; 8] = [
     "speaker-selection",
     "display-capture",
     "encrypted-media",
+    "fullscreen",
+    PICTURE,
     UNLOAD,
 ];
 
@@ -154,6 +156,9 @@ const FEATURES: [&str; 8] = [
 /// empty, only the `Permissions-Policy` header (and `allow`, in a frame) gives
 /// them back.
 pub const UNLOAD: &str = "unload";
+
+/// The default allowlist is everyone.
+const PICTURE: &str = "picture-in-picture";
 
 /// An origin list of the `allow` attribute or the `Permissions-Policy`
 /// header.
@@ -266,7 +271,9 @@ impl FrameContainer {
                     .is_none_or(|l| l.matches(origin))
                 && match &allow[i] {
                     Some(list) => list.matches(origin),
-                    None => FEATURES[i] != UNLOAD && *origin == parent.origin,
+                    None => {
+                        FEATURES[i] == PICTURE || FEATURES[i] != UNLOAD && *origin == parent.origin
+                    }
                 }
         });
         PermissionsPolicy::declare(enabled, origin, parent.policy.top.clone(), header)

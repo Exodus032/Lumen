@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use lumen_common::dom::{Document, ElementData, Namespace, NodeId as DomId};
-use lumen_common::geom::{EdgeSizes, Rect};
+use lumen_common::geom::{EdgeSizes, Point, Rect};
 use lumen_common::layout::{Fragment, FragmentId, FragmentKind, PositionedGlyph, TextFragment};
 use lumen_common::mathfont::{MathConstant as C, MathFont, MathPart};
 use lumen_common::style::{ComputedStyle, Direction, Display, Position, TextAlign};
@@ -1392,7 +1392,14 @@ impl Item {
 
 impl Emitter<'_> {
     /// The inside of `math`, its baseline starting at (`x`, `y`).
-    pub(crate) fn emit_math(&mut self, math: &MathBox, parent: FragmentId, x: f32, y: f32) {
+    pub(crate) fn emit_math(
+        &mut self,
+        math: &MathBox,
+        parent: FragmentId,
+        at: Point,
+        x: f32,
+        y: f32,
+    ) {
         let fragment = |node, style: &Arc<ComputedStyle>, rect, kind| Fragment {
             node,
             style: style.clone(),
@@ -1409,23 +1416,25 @@ impl Emitter<'_> {
                 Item::Box(dx, dy, b) => {
                     let (x, y) = (x + dx, y + dy);
                     let rect = Rect::new(x, y - b.ascent, b.width, b.ascent + b.descent);
-                    let own = self.push(
-                        Some(parent),
+                    let own = self.push_at(
+                        parent,
+                        at,
                         Fragment {
                             border: b.border,
                             padding: b.padding,
                             ..fragment(b.node, &b.style, rect, FragmentKind::Box)
                         },
                     );
-                    self.emit_math(b, own, x, y);
+                    self.emit_math(b, own, at, x, y);
                 }
                 Item::Rule(r) => {
                     let mut line = ComputedStyle::inherit_from(&math.style);
                     line.display = Display::Block;
                     line.background_color = math.style.color;
                     let rect = Rect::new(x + r.x, y + r.y, r.width, r.height);
-                    self.push(
-                        Some(parent),
+                    self.push_at(
+                        parent,
+                        at,
                         fragment(None, &Arc::new(line), rect, FragmentKind::Box),
                     );
                 }
@@ -1450,9 +1459,11 @@ impl Emitter<'_> {
                         text_range: t.range.clone(),
                         bidi_level: 0,
                         turn: 0,
+                        sub: 0,
                     };
-                    self.push(
-                        Some(parent),
+                    self.push_at(
+                        parent,
+                        at,
                         fragment(t.node, &math.style, rect, FragmentKind::Text(text)),
                     );
                 }
