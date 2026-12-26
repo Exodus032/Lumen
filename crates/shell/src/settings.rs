@@ -4,7 +4,7 @@
 //! parsing of `about:settings?…` requests ([`Request`]).
 //!
 //! File format (same family as `history.tsv`/`bookmarks.tsv`): UTF-8, one
-//! `key\tvalue` pair per line, first line `version\t1`; list settings repeat
+//! `key\tvalue` pair per line, first line `version\t2`; list settings repeat
 //! their key (`startup_page\t<url>` per page). Unknown keys are kept in
 //! [`Settings::unknown`] and written back unchanged (a newer Lumen's
 //! settings survive an older one); unparsable values fall back to the
@@ -26,10 +26,11 @@ use lumen_common::prefs::Prefs;
 use lumen_common::security::{Sandbox, parse_origin};
 use lumen_common::web_storage::SessionStorage;
 
+use crate::discard::Live;
 use crate::theme::ThemeId;
 
 /// Current file format version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Page zoom bounds, percent.
 pub const ZOOM_MIN: u16 = 25;
@@ -38,7 +39,7 @@ pub const ZOOM_MAX: u16 = 500;
 pub const ZOOM_LEVELS: [u16; 15] = [
     25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 300, 500,
 ];
-/// Live-engine cap bounds.
+/// Live-engine cap bounds (and 0: as many as memory allows).
 pub const LIVE_TABS_MIN: u8 = 1;
 pub const LIVE_TABS_MAX: u8 = 16;
 /// Longest hidden-tab timeout, minutes (one day).
@@ -305,7 +306,8 @@ pub struct Settings {
     pub save_addresses: bool,
 
     // Performance and memory.
-    /// Live engines at most (active tab included), 1–16.
+    /// Live engines at most (active tab included), 1–16; 0: as many as
+    /// memory allows.
     pub max_live_tabs: u8,
     /// Hidden tabs are discarded after this many minutes; 0 = only by the
     /// live-tab cap.
@@ -345,8 +347,8 @@ impl Default for Settings {
             spelling_languages: Vec::new(),
             save_passwords: true,
             save_addresses: true,
-            max_live_tabs: crate::discard::MAX_LIVE as u8,
-            discard_after_minutes: (crate::discard::HIDDEN_TIMEOUT.as_secs() / 60) as u16,
+            max_live_tabs: 0,
+            discard_after_minutes: 0,
             throttle_background: true,
             hardware_video: true,
             unknown: Vec::new(),
@@ -373,6 +375,7 @@ impl Settings {
         let mut s = Settings::default();
         let defaults = Settings::default();
         let mut pages_seen = false;
+        let mut version = 1;
         for line in text.lines() {
             let line = line.strip_suffix('\r').unwrap_or(line);
             if line.is_empty() {
@@ -382,7 +385,7 @@ impl Settings {
             match key {
                 // Any version is read the same way (newer files keep their
                 // extra keys in `unknown`).
-                "version" => {}
+                "version" => version = value.parse().unwrap_or(1),
                 "theme" => s.theme = ThemeId::parse(value).unwrap_or(defaults.theme),
                 "page_zoom" => {
                     s.page_zoom =
@@ -446,8 +449,8 @@ impl Settings {
                     s.save_addresses = parse_bool(value).unwrap_or(defaults.save_addresses);
                 }
                 "max_live_tabs" => {
-                    s.max_live_tabs = parse_num(value, LIVE_TABS_MIN, LIVE_TABS_MAX)
-                        .unwrap_or(defaults.max_live_tabs);
+                    s.max_live_tabs =
+                        parse_num(value, 0, LIVE_TABS_MAX).unwrap_or(defaults.max_live_tabs);
                 }
                 "discard_after_minutes" => {
                     s.discard_after_minutes = parse_num(value, 0, DISCARD_MINUTES_MAX)
@@ -462,6 +465,12 @@ impl Settings {
                 }
                 _ => s.unknown.push((key.to_owned(), value.to_owned())),
             }
+        }
+        // Version 1 wrote its defaults, three tabs and ten minutes, whether
+        // the user had chosen them or not.
+        if version < 2 && (s.max_live_tabs, s.discard_after_minutes) == (3, 10) {
+            s.max_live_tabs = defaults.max_live_tabs;
+            s.discard_after_minutes = defaults.discard_after_minutes;
         }
         s
     }
@@ -538,17 +547,18 @@ impl Settings {
         }
     }
 
-    /// The discard policy: live-engine cap and hidden-tab timeout
-    /// (`Duration::MAX` = never by time).
-    pub fn discard_policy(&self) -> (usize, Duration) {
+    /// The discard policy: how many tabs stay live, and the hidden-tab
+    /// timeout (`Duration::MAX` = never by time).
+    pub fn discard_policy(&self) -> (Live, Duration) {
         let timeout = match self.discard_after_minutes {
             0 => Duration::MAX,
             m => Duration::from_secs(u64::from(m) * 60),
         };
-        (
-            usize::from(self.max_live_tabs.clamp(LIVE_TABS_MIN, LIVE_TABS_MAX)),
-            timeout,
-        )
+        let live = match self.max_live_tabs {
+            0 => Live::Memory,
+            n => Live::AtMost(usize::from(n.min(LIVE_TABS_MAX))),
+        };
+        (live, timeout)
     }
 
     /// Default page zoom as a factor.
@@ -690,9 +700,7 @@ impl Settings {
             "addresses" => self.save_addresses = checked("save_addresses"),
             "javascript" => self.javascript = checked("javascript"),
             "performance" => {
-                if let Some(n) =
-                    get("max_live_tabs").and_then(|v| parse_num(v, LIVE_TABS_MIN, LIVE_TABS_MAX))
-                {
+                if let Some(n) = get("max_live_tabs").and_then(|v| parse_num(v, 0, LIVE_TABS_MAX)) {
                     self.max_live_tabs = n;
                 }
                 if let Some(m) =
@@ -1240,10 +1248,7 @@ mod tests {
             ..Prefs::default()
         };
         assert_eq!(s.engine_prefs(), engine);
-        assert_eq!(
-            s.discard_policy(),
-            (crate::discard::MAX_LIVE, crate::discard::HIDDEN_TIMEOUT)
-        );
+        assert_eq!(s.discard_policy(), (Live::Memory, Duration::MAX));
         assert_eq!(s.zoom_factor(), 1.0);
         assert_eq!(
             s.search_template(),
@@ -1257,7 +1262,7 @@ mod tests {
         let s = everything_changed();
         s.save(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.starts_with("version\t1\n"), "{text}");
+        assert!(text.starts_with("version\t2\n"), "{text}");
         assert_eq!(
             text.matches("startup_page\t").count(),
             2,
@@ -1296,6 +1301,18 @@ mod tests {
         let again = Settings::parse(&s.to_tsv());
         assert_eq!(again, s);
         assert!(s.to_tsv().contains("sidebar\tleft\nsidebar\tright\n"));
+    }
+
+    #[test]
+    fn the_old_defaults_for_hidden_tabs_were_nobodys_choice() {
+        let live = |text: &str| {
+            let s = Settings::parse(text);
+            (s.max_live_tabs, s.discard_after_minutes)
+        };
+        let old = "version\t1\nmax_live_tabs\t3\ndiscard_after_minutes\t10\n";
+        assert_eq!(live(old), (0, 0));
+        assert_eq!(live(&old.replace("\t3", "\t5")), (5, 10));
+        assert_eq!(live(&old.replace("version\t1", "version\t2")), (3, 10));
     }
 
     #[test]
@@ -1449,13 +1466,16 @@ mod tests {
             "about:settings?section=performance&max_live_tabs=5&discard_after_minutes=0",
             &d,
         );
-        assert_eq!(s.discard_policy(), (5, Duration::MAX));
+        assert_eq!(s.discard_policy(), (Live::AtMost(5), Duration::MAX));
         assert!(!s.throttle_background);
         let s = updated(
             "about:settings?section=performance&max_live_tabs=0&discard_after_minutes=30&throttle_background=on",
             &s,
         );
-        assert_eq!(s.discard_policy(), (1, Duration::from_secs(1800)));
+        assert_eq!(
+            s.discard_policy(),
+            (Live::Memory, Duration::from_secs(1800))
+        );
         assert!(s.throttle_background);
     }
 

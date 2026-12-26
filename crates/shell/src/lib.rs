@@ -56,6 +56,8 @@ mod credits;
 mod damage;
 mod dialog;
 mod discard;
+mod footprint;
+mod last_picture;
 mod downloads;
 mod external;
 mod files;

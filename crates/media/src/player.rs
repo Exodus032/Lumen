@@ -18,6 +18,7 @@ use lumen_common::media::{
 use lumen_common::net::{Fetcher, Request};
 use lumen_common::tracks::{PixelFormat, TrackSource, VideoFrame, now_us};
 
+use crate::accel::Wish;
 use crate::convert::{self, Converter, Nv12Frame, Turn};
 use crate::crypt::{CryptError, Decryptor};
 use crate::decode::video_available;
@@ -27,6 +28,7 @@ use crate::frame_queue::{Decoded, FrameQueue};
 use crate::idle::{Idle, Use};
 use crate::mime;
 use crate::mp4::{self, Append, Codec, Colour, FragTrack, Kind};
+use crate::pace::Pace;
 use crate::remote::Loss;
 use crate::segment::SegmentParser;
 use crate::source::RangeLoader;
@@ -1438,6 +1440,7 @@ struct Card {
     failures: u32,
     /// The card gets ready while the video still plays without it.
     warmth: Option<Warmth>,
+    pace: Pace,
 }
 
 /// A card that failed so often is left alone…
@@ -1459,12 +1462,27 @@ impl Card {
             && self.refused.as_ref() != Some(codec)
     }
 
+    fn wish(&self, shared: &Shared, codec: &Codec) -> Option<Wish> {
+        Some(Wish {
+            size: codec.size()?,
+            shown: shared.surface.0.shown(),
+            late: self.pace.late,
+            heavy: matches!(codec, Codec::Hevc { .. }),
+        })
+    }
+
     /// A decoder on the card, if there is room and it takes the video.
     fn open(&mut self, shared: &Shared, codec: &Codec) -> Option<VideoDecoder> {
         if !self.may(shared, codec) {
             return None;
         }
-        let claim = crate::accel::claim(codec.size()?)?;
+        let wish = self.wish(shared, codec)?;
+        // (A cold driver takes its time: the processor begins, `moves` does
+        // the rest. Where that costs as much memory it does not.)
+        if !wish.heavy && !crate::accel::is_awake() && self.warmth.is_none() {
+            return None;
+        }
+        let claim = crate::accel::claim(wish)?;
         let decoder = VideoDecoder::on_card(codec, claim);
         self.warmth = None;
         if decoder.is_none() {
@@ -1478,7 +1496,8 @@ impl Card {
         if let Some(claim) = decoder.claim() {
             return claim.is_over() || shared.encrypted.load(Ordering::Acquire);
         }
-        if !self.may(shared, codec) || !codec.size().is_some_and(crate::accel::has_room) {
+        let wish = self.wish(shared, codec);
+        if !self.may(shared, codec) || !wish.is_some_and(crate::accel::has_room) {
             self.warmth = None;
             return false;
         }
@@ -1560,6 +1579,8 @@ fn run_decode(
         if generation != seen_seek {
             seen_seek = generation;
             let target = shared.seek_target();
+            // A loop that nobody sees starts again without a decoder.
+            let unseen = ended && !shared.visible.load(Ordering::Acquire);
             clock = target;
             anchor_clock = target;
             anchor_wall = Instant::now();
@@ -1571,9 +1592,11 @@ fn run_decode(
             }
             queue.clear();
             skipped = None;
-            resting = false;
-            idle = Idle::default();
-            shared.resting.store(false, Ordering::Release);
+            if !unseen {
+                resting = false;
+                idle = Idle::default();
+                shared.resting.store(false, Ordering::Release);
+            }
             drop_until = target;
             eos_sent = false;
             drained = false;
@@ -1736,6 +1759,7 @@ fn run_decode(
                     now,
                     Use {
                         playing,
+                        ended,
                         wanted: Permit::wanted(now),
                         visible: shared.visible.load(Ordering::Acquire),
                         read: shared.surface.0.read_recently(READ_MS)
@@ -1753,6 +1777,7 @@ fn run_decode(
                     drop_until = clock;
                 } else if ready {
                     resting = true;
+                    card.warmth = None;
                     let surface = &shared.surface.0;
                     let pts = surface.reduced();
                     let whole = decoder.as_mut().and_then(|decoder| decoder.whole(pts?));
@@ -1778,13 +1803,32 @@ fn run_decode(
         if has_video && resting {
             // The clock runs on alone; what it passes is not needed again.
             let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slot) = tracks.iter_mut().find(|s| s.kind == Kind::Video) {
+            let slot = tracks.iter_mut().find(|s| s.kind == Kind::Video);
+            if let Some(slot) = slot.filter(|s| !s.buffer.stale(generation)) {
+                let mut full = false;
                 if let Buffer::File(buffer) = &mut slot.buffer {
                     buffer.playhead = clock;
+                    let end = buffer.end_time().unwrap_or(0.0);
+                    full = buffer.eos || shared.video_full(buffer, end);
                 }
                 slot.buffer.replay(clock);
                 let end = slot.buffer.end_time().unwrap_or(0.0);
                 video_done = slot.buffer.eos() && clock + 0.05 >= end;
+                // The new position is there as soon as its samples are.
+                if !started && !slot.buffer.is_empty() {
+                    shared.started.store(true, Ordering::Release);
+                    anchor_clock = clock;
+                    anchor_wall = now;
+                    drop_until = 0.0;
+                }
+                if in_order && !held && shared.started.load(Ordering::Acquire) {
+                    let ready = if full || end - clock >= ENOUGH_SECONDS {
+                        ReadyState::HaveEnoughData
+                    } else {
+                        ReadyState::HaveCurrentData
+                    };
+                    shared.advance_ready(ready, seen_seek);
+                }
             }
         } else if has_video {
             let track_turn;
@@ -1864,6 +1908,14 @@ fn run_decode(
                         return;
                     }
                 }
+            }
+            if decoder.as_ref().is_some_and(|d| d.claim().is_none()) {
+                let seen = playing
+                    && shared.started.load(Ordering::Acquire)
+                    && shared.surface.0.read_recently(READ_MS);
+                let shown = shared.frames_presented.load(Ordering::Acquire);
+                let dropped = shared.frames_dropped.load(Ordering::Acquire);
+                card.pace.look(now, seen, shown, dropped);
             }
             let moves = !eos_sent
                 && decoder

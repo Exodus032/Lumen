@@ -35,23 +35,37 @@ pub mod uia {
     }
 }
 
-/// Private bytes of this process (what `MEMORY.md` reports), or `None` when
-/// the OS call fails or on other platforms.
+/// What Lumen takes, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryUse {
+    pub browser: u64,
+    /// The private memory of the helper processes.
+    pub helpers: u64,
+    /// Blocks that belong to several processes, counted once.
+    pub shared: u64,
+}
+
+impl MemoryUse {
+    pub fn sum(&self) -> u64 {
+        self.browser + self.helpers + self.shared
+    }
+}
+
+/// Private bytes of `process`.
 #[cfg(windows)]
-pub fn process_private_bytes() -> Option<u64> {
+fn private_bytes(process: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
     };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
     // SAFETY: `counters` is a plain-data struct, zero is a valid value for
-    // every field; the call writes at most `cb` bytes into it and the pseudo
-    // handle from `GetCurrentProcess` needs no closing.
+    // every field; the call writes at most `cb` bytes into it. `process` is
+    // the caller's live handle.
     unsafe {
         let mut counters: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
         counters.cb = size;
         let ok = K32GetProcessMemoryInfo(
-            GetCurrentProcess(),
+            process,
             (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
             size,
         );
@@ -59,9 +73,149 @@ pub fn process_private_bytes() -> Option<u64> {
     }
 }
 
+/// The processes this one has started and that still run.
+#[cfg(windows)]
+fn children() -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut found = Vec::new();
+    // SAFETY: the entry is a plain-data struct that says its size; the
+    // snapshot is closed after its last use.
+    unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if all == INVALID_HANDLE_VALUE {
+            return found;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(all, &raw mut entry);
+        while more != 0 {
+            if entry.th32ParentProcessID == std::process::id() {
+                found.push(entry.th32ProcessID);
+            }
+            more = Process32NextW(all, &raw mut entry);
+        }
+        CloseHandle(all);
+    }
+    found
+}
+
+/// Bytes of the memory blocks (not files) mapped into this process.
+#[cfg(windows)]
+fn shared_bytes() -> u64 {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery,
+    };
+    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let (mut at, mut sum) = (0usize, 0);
+    loop {
+        let mut region = MEMORY_BASIC_INFORMATION::default();
+        let size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+        // SAFETY: a question about an address, whatever is there; the answer
+        // goes into the live local of the size given.
+        if unsafe { VirtualQuery(at as *const _, &raw mut region, size) } == 0 {
+            return sum;
+        }
+        if region.State == MEM_COMMIT && region.Type == MEM_MAPPED {
+            let mut name = [0u16; 64];
+            // SAFETY: as above; the name is cut to the buffer.
+            let file = unsafe {
+                let process = GetCurrentProcess();
+                K32GetMappedFileNameW(process, at as *const _, name.as_mut_ptr(), 64)
+            };
+            if file == 0 {
+                sum += region.RegionSize as u64;
+            }
+        }
+        at = region.BaseAddress as usize + region.RegionSize;
+    }
+}
+
+/// What Lumen takes with its helpers. (Some milliseconds: for people and
+/// tests.)
+#[cfg(windows)]
+pub fn memory_use() -> MemoryUse {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let of = |id: u32| {
+        // SAFETY: a plain call; the handle is closed after its only use.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+            if process.is_null() {
+                return 0;
+            }
+            let bytes = private_bytes(process).unwrap_or(0);
+            CloseHandle(process);
+            bytes
+        }
+    };
+    MemoryUse {
+        browser: process_private_bytes().unwrap_or(0),
+        helpers: children().into_iter().map(of).sum(),
+        shared: shared_bytes(),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn memory_use() -> MemoryUse {
+    MemoryUse::default()
+}
+
+/// Private bytes of this process (what `MEMORY.md` reports), or `None` when
+/// the OS call fails or on other platforms.
+#[cfg(windows)]
+pub fn process_private_bytes() -> Option<u64> {
+    // SAFETY: a plain call; the pseudo handle needs no closing.
+    private_bytes(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() })
+}
+
 #[cfg(not(windows))]
 pub fn process_private_bytes() -> Option<u64> {
     None
+}
+
+/// The computer's memory; zeros where nobody says.
+#[cfg(windows)]
+pub fn memory() -> crate::footprint::Memory {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Memory::{
+        CreateMemoryResourceNotification, LowMemoryResourceNotification,
+        QueryMemoryResourceNotification,
+    };
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    /// Windows' signal that memory is low; it lives as long as the process.
+    static SIGNAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let signal = *SIGNAL.get_or_init(|| {
+        // SAFETY: a plain call; null when there is no such object.
+        unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) as usize }
+    });
+    let mut low = 0;
+    if signal != 0 {
+        // SAFETY: a handle that is never closed, and a live out-pointer.
+        unsafe { QueryMemoryResourceNotification(signal as HANDLE, &raw mut low) };
+    }
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: writes the live local, whose size `dwLength` gives.
+    let known = unsafe { GlobalMemoryStatusEx(&raw mut status) } != 0;
+    let known = |bytes| if known { bytes } else { 0 };
+    crate::footprint::Memory {
+        total: known(status.ullTotalPhys),
+        free: known(status.ullAvailPhys),
+        commit_left: known(status.ullAvailPageFile),
+        low: low != 0,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn memory() -> crate::footprint::Memory {
+    Default::default()
 }
 
 /// Encryption for the current Windows user: saved passwords on disk.
@@ -1619,5 +1773,12 @@ mod tests {
     fn private_bytes_are_plausible() {
         let bytes = super::process_private_bytes().expect("K32GetProcessMemoryInfo");
         assert!(bytes > 100_000, "{bytes}");
+        let used = super::memory_use();
+        assert!(
+            used.sum() >= used.browser && used.browser > 100_000,
+            "{used:?}"
+        );
+        let memory = super::memory();
+        assert!(memory.total > memory.free && memory.free > 0, "{memory:?}");
     }
 }

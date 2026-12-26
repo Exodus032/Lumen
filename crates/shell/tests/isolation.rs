@@ -271,6 +271,7 @@ fn films_outlive_their_helper() {
 #[test]
 fn a_film_outlives_the_helper_with_the_graphics_card() {
     lumen_media::accel::enable(true);
+    lumen_media::accel::ANY_SIZE.store(true, std::sync::atomic::Ordering::Relaxed);
     let decoders = decoders();
     let mut film = Film::play("count.mp4");
     film.until("a picture", |film, _| film.shows());

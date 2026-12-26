@@ -35,6 +35,7 @@ fn card() -> Option<Card> {
     static ONE: Mutex<()> = Mutex::new(());
     let card = Card(ONE.lock().unwrap_or_else(|e| e.into_inner()));
     let _ = lumen_media::MediaEngine::new().media_foundation_available();
+    accel::ANY_SIZE.store(true, Ordering::SeqCst);
     switch(true);
     let mut player = Watched::file("count.mp4");
     player.until(|w| !w.seen.is_empty());

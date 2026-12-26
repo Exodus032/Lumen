@@ -156,6 +156,7 @@ windows-sys = { version = "0.61.2", features = [
     # PrintDlgEx and the GDI print job (StartDoc/StartPage/EndDoc).
     "Win32_Storage_Xps",
     "Win32_Graphics_Printing",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

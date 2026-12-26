@@ -1062,6 +1062,16 @@ fn jpeg_decoder(bytes: &[u8]) -> zune_jpeg::JpegDecoder<ZCursor<&[u8]>> {
     zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), jpeg_options(ColorSpace::RGBA))
 }
 
+/// Size and RGBA pixels of a JPEG this process has made itself. (Everybody
+/// else's go through [`ImageCodec`], in a helper process.)
+pub fn own_jpeg(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = jpeg_decoder(bytes);
+    let pixels = decoder.decode().ok()?;
+    let info = decoder.info()?;
+    let (width, height) = (u32::from(info.width), u32::from(info.height));
+    (pixels.len() == rgba_len(width, height)).then_some((width, height, pixels))
+}
+
 fn decode_jpeg(bytes: &[u8], room: &mut dyn Room) -> Result<Decoded> {
     let mut decoder = jpeg_decoder(bytes);
     decoder

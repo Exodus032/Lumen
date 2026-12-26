@@ -2,7 +2,9 @@
 # what each browser has in use, to find what grows without end. One headless
 # Lumen per page, side by side, each with a fresh profile. All of them end
 # with this script, also when it is interrupted.
-# Output: one line per minute with the private MB of each page, then the
+# Output: one line per minute with the private MB of each page, the browser's
+# and its helpers' together (the automation command `memory` says how they
+# divide, and what they share), then the
 # processor seconds each page used.
 # Usage: powershell -File crates\shell\examples\soak.ps1 [-Minutes 20]
 #   [-Exe <lumen.exe>] [-Size 1280x900] <url> [<url> …]

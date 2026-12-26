@@ -1,8 +1,10 @@
 //! Which videos are decoded on the graphics card.
 //!
 //! It is for the few largest ones: small ones cost less than the way to the
-//! card and back, and many at once would wait for each other. While a game
-//! has the screen the card is its alone. Whoever loses the card moves to an
+//! card and back, and many at once would wait for each other. The first one
+//! brings the driver along, some 80 MB whatever its size: it has to be large,
+//! or more than the processor manages; others may join it. While a game has
+//! the screen the card is its alone. Whoever loses the card moves to an
 //! ordinary decoder at the next keyframe, so that nobody sees it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,8 +13,13 @@ use std::time::{Duration, Instant};
 
 /// Videos on the card at the same time.
 const MOST: usize = 4;
-/// Pixels of the smallest one.
+/// Pixels of the smallest one, also as it is shown.
 const LEAST: u64 = 640 * 360;
+/// Of the smallest one that starts the driver: up to 1440p our own decoders
+/// need 60 MB less than the card, from there on the picture counts more.
+const FIRST: u64 = 3840 * 2160;
+/// Of the smallest one that joins others, or whose decoder is as costly.
+const JOINS: u64 = 1920 * 1080;
 /// How often to look whether a game runs.
 const LOOK: Duration = Duration::from_secs(2);
 
@@ -20,6 +27,15 @@ const LOOK: Duration = Duration::from_secs(2);
 pub const SWITCH: &str = "LUMEN_VIDEO_HARDWARE";
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// For tests with small films: the card is worth it for every one from
+/// [`LEAST`] pixels.
+#[doc(hidden)]
+pub static ANY_SIZE: AtomicBool = AtomicBool::new(false);
+
+fn any_size() -> bool {
+    switch() == Some(true) || ANY_SIZE.load(Ordering::Relaxed)
+}
 
 /// The user's setting.
 pub fn enable(on: bool) {
@@ -61,6 +77,38 @@ fn game_runs() -> bool {
     false
 }
 
+/// A video that would like to use the card.
+#[derive(Clone, Copy, Debug)]
+pub struct Wish {
+    pub size: (u32, u32),
+    /// In device pixels on the screen, if that is known.
+    pub shown: Option<(u32, u32)>,
+    /// The processor does not keep up with it.
+    pub late: bool,
+    /// Its ordinary decoder needs as much memory as the driver (HEVC: 107 MB
+    /// for 1080p, 146 MB with ten bits; H.264 and VP9: 30 to 40).
+    pub heavy: bool,
+}
+
+impl Wish {
+    /// Its pixels, if it is worth the card at all.
+    fn pixels(self, others: bool) -> Option<u64> {
+        let all = pixels(self.size);
+        if any_size() {
+            return (all >= LEAST).then_some(all);
+        }
+        let least = if self.late {
+            LEAST
+        } else if others || self.heavy {
+            JOINS
+        } else {
+            FIRST
+        };
+        let seen = self.shown.is_none_or(|shown| pixels(shown) >= LEAST);
+        (all >= least && seen).then_some(all)
+    }
+}
+
 #[derive(Debug)]
 struct Entry {
     pixels: u64,
@@ -90,20 +138,20 @@ impl Places {
     }
 
     /// `Ok`: there is room, once the one inside has left.
-    fn room(&mut self, pixels: u64) -> Result<Option<Arc<Entry>>, ()> {
+    fn room(&mut self, wish: Wish) -> Result<(u64, Option<Arc<Entry>>), ()> {
         let holders = self.holders();
-        if pixels < LEAST {
-            return Err(());
-        }
+        let pixels = wish.pixels(!holders.is_empty()).ok_or(())?;
         if holders.len() < MOST {
-            return Ok(None);
+            return Ok((pixels, None));
         }
         let smallest = holders.into_iter().min_by_key(|e| e.pixels);
-        smallest.filter(|e| e.pixels < pixels).map(Some).ok_or(())
+        let smaller = smallest.filter(|e| e.pixels < pixels).ok_or(())?;
+        Ok((pixels, Some(smaller)))
     }
 
-    fn claim(&mut self, pixels: u64) -> Option<Claim> {
-        if let Some(smaller) = self.room(pixels).ok()? {
+    fn claim(&mut self, wish: Wish) -> Option<Claim> {
+        let (pixels, smaller) = self.room(wish).ok()?;
+        if let Some(smaller) = smaller {
             smaller.revoked.store(true, Ordering::Release);
         }
         let entry = Arc::new(Entry {
@@ -121,17 +169,23 @@ fn pixels((width, height): (u32, u32)) -> u64 {
     u64::from(width) * u64::from(height)
 }
 
-/// Whether [`claim`] would give a video of this size the card.
-pub fn has_room(size: (u32, u32)) -> bool {
+/// Whether [`claim`] would give this video the card.
+pub fn has_room(wish: Wish) -> bool {
     allowed() && {
         let mut places = PLACES.lock().unwrap_or_else(|e| e.into_inner());
-        places.room(pixels(size)).is_ok()
+        places.room(wish).is_ok()
     }
 }
 
-pub fn claim(size: (u32, u32)) -> Option<Claim> {
+pub fn claim(wish: Wish) -> Option<Claim> {
     let mut places = PLACES.lock().unwrap_or_else(|e| e.into_inner());
-    allowed().then(|| places.claim(pixels(size))).flatten()
+    allowed().then(|| places.claim(wish)).flatten()
+}
+
+/// Whether a video has started the driver already. (The [`SWITCH`] says that
+/// waiting for it is fine.)
+pub fn is_awake() -> bool {
+    any_size() || videos() > 0
 }
 
 /// Videos on the card now.
@@ -149,18 +203,26 @@ pub use crate::sys::card::{FAULT, fault};
 mod tests {
     use super::*;
 
+    fn wish(height: u32) -> Wish {
+        Wish {
+            size: (height * 16 / 9, height),
+            shown: None,
+            late: false,
+            heavy: false,
+        }
+    }
+
     #[test]
     fn the_largest_videos_get_the_card() {
         let mut places = Places::default();
         let over = |c: &Claim| c.0.revoked.load(Ordering::Acquire);
-        assert!(places.claim(LEAST - 1).is_none());
-        let mut held: Vec<Claim> = [4, 2, 3, 5]
-            .map(|n| places.claim(LEAST * n).unwrap())
+        let mut held: Vec<Claim> = [2160, 1440, 1620, 2880]
+            .map(|n| places.claim(wish(n)).unwrap())
             .into();
         // No larger than the smallest: it stays without.
-        assert!(places.claim(LEAST * 2).is_none());
+        assert!(places.claim(wish(1440)).is_none());
         assert!(!held.iter().any(over));
-        let larger = places.claim(LEAST * 6).unwrap();
+        let larger = places.claim(wish(4320)).unwrap();
         assert_eq!(
             held.iter().map(over).collect::<Vec<_>>(),
             [false, true, false, false]
@@ -168,6 +230,36 @@ mod tests {
         // Whoever ends makes room.
         drop(larger);
         drop(held.remove(0));
-        assert!(places.claim(LEAST).is_some());
+        assert!(places.claim(wish(1440)).is_some());
+    }
+
+    #[test]
+    fn the_first_one_has_to_be_worth_the_driver() {
+        let mut places = Places::default();
+        assert!(places.claim(wish(1080)).is_none());
+        let late = |height| Wish {
+            late: true,
+            ..wish(height)
+        };
+        assert!(places.claim(late(240)).is_none());
+        let first = places.claim(late(720)).unwrap();
+        // The driver is there: large ones join.
+        assert!(places.claim(wish(1080)).is_some());
+        assert!(places.claim(wish(720)).is_none());
+        // Shown as a stamp nobody needs it.
+        let stamp = Wish {
+            shown: Some((320, 180)),
+            ..wish(2160)
+        };
+        assert!(places.claim(stamp).is_none());
+        drop(first);
+        assert!(places.claim(wish(1080)).is_none());
+        let heavy = Wish {
+            heavy: true,
+            ..wish(1080)
+        };
+        assert!(places.claim(heavy).is_some());
+        assert!(places.claim(wish(1440)).is_none());
+        assert!(places.claim(wish(2160)).is_some());
     }
 }

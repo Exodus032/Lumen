@@ -15,6 +15,8 @@ const PAUSED_UNSEEN: Duration = Duration::from_secs(1);
 #[derive(Clone, Copy, Debug)]
 pub struct Use {
     pub playing: bool,
+    /// It is over: whoever plays it again starts at the beginning.
+    pub ended: bool,
     /// Other videos wait for a decoder.
     pub wanted: bool,
     /// The element is in the viewport of a visible tab.
@@ -46,16 +48,18 @@ impl Idle {
         }
         let start = match self.since {
             Some((start, playing)) if playing == use_.playing => start,
+            // (One that loops only comes by its end.)
+            Some((start, _)) if use_.ended && !use_.visible => start,
             _ => {
                 self.since = Some((now, use_.playing));
                 now
             }
         };
         let limit = match (use_.playing, use_.visible) {
-            (false, true) => PAUSED,
+            (false, true) if !use_.ended => PAUSED,
             (_, false) if use_.wanted && !looked_at => Duration::ZERO,
             (true, _) => UNREAD,
-            (false, false) => PAUSED_UNSEEN,
+            (false, _) => PAUSED_UNSEEN,
         };
         self.resting = now.duration_since(start) >= limit;
         self.resting
@@ -72,6 +76,7 @@ mod tests {
         let at = |s: f64| start + Duration::from_secs_f64(s);
         let video = |playing, visible, read| Use {
             playing,
+            ended: false,
             wanted: false,
             visible,
             read,
@@ -90,6 +95,14 @@ mod tests {
         assert!(!idle.rests(at(25.2), video(true, true, false)), "played on");
         assert!(!idle.rests(at(26.0), video(false, false, false)));
         assert!(idle.rests(at(27.0), video(false, false, false)));
+        // One that is over is not played on.
+        let over = Use {
+            ended: true,
+            ..video(false, true, true)
+        };
+        let mut idle = Idle::default();
+        assert!(!idle.rests(at(0.0), over));
+        assert!(idle.rests(at(1.1), over));
         // At once when others need decoders, unless it shows.
         let wanted = |visible| Use {
             wanted: true,
