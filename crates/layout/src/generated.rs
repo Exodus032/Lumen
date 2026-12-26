@@ -27,14 +27,56 @@ pub(crate) struct Generated {
     /// Instances in scope, outermost first (a stack: scopes nest in tree order).
     counters: Vec<Counter>,
     quote_depth: u32,
-    /// Element boxes being built, outermost first: the instance count when
-    /// the box was entered and whether its subtree read or changed an
-    /// instance created before that, or a quote ([`Self::open_box`]).
-    frames: Vec<(usize, bool)>,
+    /// Element boxes being built, outermost first ([`Self::open_box`]).
+    frames: Vec<Frame>,
     /// An operation found no instance of its counter (or read every
     /// instance of one: `counters()`). In a box built on its own an outer
     /// instance could have been in scope ([`crate::memo`]).
     pub missed: bool,
+}
+
+/// How many counters an element resets whose last values are kept.
+const RESETS: usize = 3;
+
+/// The last values of the counters an element resets.
+pub(crate) type Ends = [Option<i32>; RESETS];
+
+/// An element box being built.
+#[derive(Debug, Default)]
+struct Frame {
+    /// The instance count when the box was entered.
+    len: usize,
+    /// Its subtree read or changed an instance created before that, or a
+    /// quote.
+    touched: bool,
+    /// Its subtree found no instance of a counter.
+    missed: bool,
+    /// The same of its element's own counter properties and marker.
+    own: (bool, bool),
+    /// Quotes start again in it ([`Generated::enter_boundary`]).
+    restart: bool,
+    /// The element's own properties are done ([`Generated::enter_content`]):
+    /// the instance count then.
+    content: Option<usize>,
+    /// The instances the element resets, at most [`RESETS`]. Whatever its
+    /// content makes of them, they start from the same value.
+    resets: [Option<usize>; RESETS],
+}
+
+/// How counters and quotes cross the edge of an element's box.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Crossing {
+    /// They do ([`crate::tree::BoxNode::counters_cross`]).
+    pub any: bool,
+    /// Some operation in it found no instance of its counter: one from
+    /// outside could have been in scope.
+    pub missed: bool,
+    /// They do, or could, in what the box contains (as opposed to the
+    /// element's own counter properties and marker).
+    pub inside: bool,
+    /// The last values of the counters the element resets, which what comes
+    /// after it can see.
+    pub ends: Ends,
 }
 
 /// The element's name if it is an HTML element (list defaults apply).
@@ -52,7 +94,10 @@ impl Generated {
     /// An element box starts (before its element's own counter
     /// properties apply).
     pub fn open_box(&mut self) {
-        self.frames.push((self.counters.len(), false));
+        self.frames.push(Frame {
+            len: self.counters.len(),
+            ..Frame::default()
+        });
     }
 
     /// The element box opened last ends (after [`Self::leave`]): whether
@@ -60,16 +105,62 @@ impl Generated {
     /// created before it, or an instance it created stays in scope after
     /// it (for its following siblings) — or quotes do: it has some, whose
     /// marks depend on the depth outside.
-    pub fn close_box(&mut self) -> bool {
-        let (len, touched) = self.frames.pop().expect("open box");
-        touched || self.counters.len() > len
+    pub fn close_box(&mut self) -> Crossing {
+        let f = self.frames.pop().expect("open box");
+        Crossing {
+            any: f.touched || f.own.0 || self.counters.len() > f.len,
+            missed: f.missed || f.own.1,
+            inside: f.touched || f.missed,
+            ends: f.resets.map(|i| Some(self.counters.get(i?)?.value)),
+        }
+    }
+
+    /// The element's own counter properties and marker are done; what
+    /// follows is the content of its box.
+    pub fn enter_content(&mut self) {
+        let f = self.frames.last_mut().expect("open box");
+        f.own.0 |= std::mem::take(&mut f.touched);
+        f.own.1 |= std::mem::take(&mut f.missed);
+        f.content = Some(self.counters.len());
+    }
+
+    /// The content of the box, left out, leaves the counters the element
+    /// resets at `ends`.
+    pub fn skip_content(&mut self, ends: Ends) {
+        let resets = self.frames.last().expect("open box").resets;
+        for (i, end) in resets.into_iter().zip(ends) {
+            if let (Some(i), Some(end)) = (i, end) {
+                self.counters[i].value = end;
+            }
+        }
+    }
+
+    /// The element whose box is being entered resets instance `i`.
+    fn note_reset(&mut self, i: usize) {
+        if let Some(f) = self.frames.last_mut()
+            && f.content.is_none()
+        {
+            let free = f.resets.iter_mut().find(|r| r.is_none_or(|r| r == i));
+            if let Some(r) = free {
+                *r = Some(i);
+            }
+        }
+    }
+
+    /// No instance (of some counter) is in scope.
+    fn miss(&mut self) {
+        self.missed = true;
+        for f in &mut self.frames {
+            f.missed = true;
+        }
     }
 
     /// A quote (`open-quote`, `no-close-quote`, …) is used: every open box
-    /// depends on the quote depth it is entered with.
+    /// depends on the quote depth it is entered with, up to the one where
+    /// quotes start again.
     fn quoted(&mut self) {
-        for f in &mut self.frames {
-            f.1 = true;
+        for f in self.frames.iter_mut().rev().take_while(|f| !f.restart) {
+            f.touched = true;
         }
     }
 
@@ -77,8 +168,10 @@ impl Generated {
     /// was created depends on it.
     fn touch(&mut self, i: usize) {
         for f in &mut self.frames {
-            if f.0 > i {
-                f.1 = true;
+            if f.content.is_some() && f.resets.contains(&Some(i)) {
+                f.own.0 = true;
+            } else if f.len.max(f.content.unwrap_or(0)) > i {
+                f.touched = true;
             }
         }
     }
@@ -91,7 +184,7 @@ impl Generated {
                 Some(i)
             }
             None => {
-                self.missed = true;
+                self.miss();
                 None
             }
         }
@@ -104,9 +197,11 @@ impl Generated {
             && self.counters[i].scope_parent == scope_parent
         {
             self.touch(i);
+            self.note_reset(i);
             self.counters[i].value = value;
             return;
         }
+        self.note_reset(self.counters.len());
         self.counters.push(Counter {
             name: name.clone(),
             value,
@@ -230,6 +325,7 @@ impl Generated {
     /// Entering a layout boundary: quote nesting restarts at depth 0 inside
     /// it; returns the outer depth for [`Self::leave_boundary`].
     pub fn enter_boundary(&mut self) -> u32 {
+        self.frames.last_mut().expect("open box").restart = true;
         std::mem::take(&mut self.quote_depth)
     }
 
@@ -260,7 +356,7 @@ impl Generated {
                     style,
                 } => {
                     // Every instance in scope, outer ones too.
-                    self.missed = true;
+                    self.miss();
                     let mut first = true;
                     for i in 0..self.counters.len() {
                         if self.counters[i].name != *name {

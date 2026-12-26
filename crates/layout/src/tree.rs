@@ -20,6 +20,7 @@ use taffy::{
 
 use crate::control::{self, ControlBox};
 use crate::inline::{self, InlineContent};
+use crate::memo::Floats;
 use crate::table::{self, TableData};
 
 pub(crate) type TaffyInput = taffy::LayoutInput;
@@ -92,6 +93,8 @@ pub(crate) enum BoxKind {
     TablePart,
     /// A box in another writing mode, laid out in a tree of its own.
     Turned(Box<crate::turn::Turned>),
+    /// The box of an element that is as it was in the layout before.
+    Kept(crate::keep::Kept),
 }
 
 /// How a ruby base with its annotation sits in the line.
@@ -103,13 +106,38 @@ pub(crate) struct RubyColumn {
     pub break_after: bool,
 }
 
+/// A box's taffy style. Boxes with the same computed style share one until
+/// something about one of them is changed.
+#[derive(Clone, Debug)]
+pub(crate) struct BoxStyle(Arc<taffy::Style>);
+
+impl From<taffy::Style> for BoxStyle {
+    fn from(style: taffy::Style) -> BoxStyle {
+        BoxStyle(Arc::new(style))
+    }
+}
+
+impl std::ops::Deref for BoxStyle {
+    type Target = taffy::Style;
+
+    fn deref(&self) -> &taffy::Style {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for BoxStyle {
+    fn deref_mut(&mut self) -> &mut taffy::Style {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct BoxNode {
     pub kind: BoxKind,
     /// Originating element; `None` for anonymous boxes.
     pub dom: Option<DomId>,
     pub style: Arc<ComputedStyle>,
-    pub taffy: taffy::Style,
+    pub taffy: BoxStyle,
     pub children: Vec<NodeId>,
     pub marker: Option<Box<Marker>>,
     /// Open popover / modal dialog: its fragment roots the top layer.
@@ -117,7 +145,8 @@ pub(crate) struct BoxNode {
     /// Top-layer element's `::backdrop` style, and whether it is a modal
     /// dialog (its backdrop makes the rest of the document inert).
     pub backdrop: Option<(Arc<ComputedStyle>, bool)>,
-    cache: Cache,
+    /// (Not for boxes that answer without it.)
+    cache: Option<Box<Cache>>,
     pub layout: Layout,
     pub hoisted: Vec<NodeId>,
     /// First baseline (from the border-box top) of the last full layout.
@@ -138,8 +167,17 @@ pub(crate) struct BoxNode {
     /// under the base.
     pub ruby: Option<RubyColumn>,
     /// An element box whose subtree used a counter instance created before
-    /// it, or that created one in scope after it: never recorded.
+    /// it, or that created one in scope after it, or that found none: never
+    /// laid out alone.
     pub counters_cross: bool,
+    /// The wrapper box of this table element (whose own box is the grid).
+    pub table: Option<DomId>,
+    /// [`crate::keep::flags`] of its own.
+    pub flags: u16,
+    /// Its number in the list, if its marker shows one.
+    pub ordinal: i32,
+    /// The last values of the counters it resets.
+    pub ends: crate::generated::Ends,
 }
 
 impl BoxNode {
@@ -147,18 +185,18 @@ impl BoxNode {
         kind: BoxKind,
         dom: Option<DomId>,
         style: Arc<ComputedStyle>,
-        taffy: taffy::Style,
+        taffy: impl Into<BoxStyle>,
     ) -> BoxNode {
         BoxNode {
             kind,
             dom,
             style,
-            taffy,
+            taffy: taffy.into(),
             children: Vec::new(),
             marker: None,
             top_layer: false,
             backdrop: None,
-            cache: Cache::new(),
+            cache: None,
             layout: Layout::with_order(0),
             hoisted: Vec::new(),
             first_baseline: None,
@@ -168,6 +206,10 @@ impl BoxNode {
             escapes: false,
             ruby: None,
             counters_cross: false,
+            table: None,
+            flags: 0,
+            ordinal: 0,
+            ends: Default::default(),
         }
     }
 }
@@ -189,6 +231,17 @@ pub(crate) struct Outcome {
 }
 
 impl Outcome {
+    pub fn output(&self) -> LayoutOutput {
+        LayoutOutput {
+            size: self.size,
+            baselines: self.baselines,
+            top_margin: self.top_margin,
+            bottom_margin: self.bottom_margin,
+            margins_can_collapse_through: self.collapse_through,
+            ..LayoutOutput::HIDDEN
+        }
+    }
+
     pub fn of(o: &LayoutOutput) -> Outcome {
         Outcome {
             size: o.size,
@@ -205,8 +258,8 @@ impl Outcome {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Call {
     pub inputs: TaffyInput,
-    /// Run inside the parent's block formatting context.
-    pub in_bfc: bool,
+    /// Run inside the parent's block formatting context: the floats there.
+    pub floats: Option<Floats>,
     pub outcome: Outcome,
     pub next: u32,
 }
@@ -235,6 +288,11 @@ pub(crate) struct BoxTree {
     /// Some `text-box-trim` trims a line inside a descendant block: how
     /// that block lays out depends on its ancestors.
     pub trims_across: bool,
+    /// The computations of the layout before, which [`BoxKind::Kept`] boxes
+    /// answer from.
+    pub recorded: Option<Arc<Vec<Call>>>,
+    /// Elements that cannot be kept after all.
+    pub faults: Vec<DomId>,
 }
 
 /// Register a mixed length so taffy can resolve it exactly through
@@ -303,7 +361,7 @@ impl BoxTree {
 
     /// Forget a box's cached layout (its style changed between passes).
     pub(crate) fn clear_layout_cache(&mut self, id: NodeId) {
-        self.node_mut(id).cache.clear();
+        self.node_mut(id).cache = None;
     }
 
     /// Layout entry point for every node (with an optional block formatting
@@ -362,12 +420,13 @@ impl BoxTree {
                     | BoxKind::Grid
                     | BoxKind::Inline(_)
                     | BoxKind::Columns(_)
+                    | BoxKind::Kept(_)
             )
         {
             let (w, h) = node.style.containment.intrinsic;
             let calc = |v, b| self.resolve_calc_value(v, b);
             let own =
-                taffy::compute_leaf_layout(inputs, &node.taffy, calc, |known, _| taffy::Size {
+                taffy::compute_leaf_layout(inputs, &*node.taffy, calc, |known, _| taffy::Size {
                     width: known.width.unwrap_or(w),
                     height: known.height.unwrap_or(h),
                 });
@@ -376,19 +435,35 @@ impl BoxTree {
                 return LayoutOutput::from_outer_size(own.size);
             }
         }
-        let in_context = ctx.is_some();
+        let mut ctx = ctx;
+        let floats = ctx.as_deref().map(Floats::around);
         compute_cached_layout(self, id, inputs, |tree, id, inputs| {
             let idx = usize::from(id);
+            if let BoxKind::Kept(kept) = &tree.nodes[idx].kind {
+                return match crate::keep::answer(tree, kept, &inputs, floats) {
+                    Some(outcome) => outcome.output(),
+                    None => {
+                        let el = kept.el;
+                        tree.faults.push(el);
+                        LayoutOutput::HIDDEN
+                    }
+                };
+            }
+            let mark = ctx.as_deref().map(BlockContext::float_mark);
             let mut output = match &tree.nodes[idx].kind {
-                BoxKind::Block | BoxKind::TablePart => compute_block_layout(tree, id, inputs, ctx),
+                BoxKind::Block | BoxKind::TablePart => {
+                    compute_block_layout(tree, id, inputs, ctx.as_deref_mut())
+                }
                 BoxKind::Flex => fit_content(tree, id, inputs, compute_flexbox_layout),
                 BoxKind::Grid => compute_grid(tree, id, inputs),
-                BoxKind::Inline(_) => inline::compute_inline(tree, id, inputs, ctx),
+                BoxKind::Inline(_) => inline::compute_inline(tree, id, inputs, ctx.as_deref_mut()),
                 BoxKind::Replaced(_) => compute_replaced(tree, id, inputs),
                 BoxKind::Control(_) => control::compute_control(tree, id, inputs),
                 BoxKind::TableWrapper => table::compute_wrapper(tree, id, inputs),
                 BoxKind::Table(_) => table::compute_table(tree, id, inputs),
-                BoxKind::Columns(_) => crate::columns::compute_columns(tree, id, inputs, ctx),
+                BoxKind::Columns(_) => {
+                    crate::columns::compute_columns(tree, id, inputs, ctx.as_deref_mut())
+                }
                 BoxKind::Turned(_) => {
                     let taken = std::mem::replace(&mut tree.nodes[idx].kind, BoxKind::Block);
                     let BoxKind::Turned(mut turned) = taken else {
@@ -398,6 +473,12 @@ impl BoxTree {
                     tree.nodes[idx].kind = BoxKind::Turned(turned);
                     out
                 }
+                BoxKind::Kept(_) => unreachable!("answered above"),
+            };
+            // Its floats are placed among those around it.
+            let floats = match (floats, ctx.as_deref().map(BlockContext::float_mark)) {
+                (Some(_), after) if after != mark => Some(Floats::Beside),
+                (floats, _) => floats,
             };
             if tree.nodes[idx].style.containment.layout {
                 // Layout containment: the box has no baseline, the ones around
@@ -417,15 +498,18 @@ impl BoxTree {
                 }
             }
             let node = &mut tree.nodes[idx];
-            node.in_context |= in_context;
+            node.in_context |= floats.is_some();
             // Replaced boxes have no descendants that could change (and so
             // are never relaid out on their own).
-            if node.dom.is_some() && !node.escapes && !matches!(node.kind, BoxKind::Replaced(_)) {
+            if (node.dom.is_some() || node.table.is_some())
+                && !node.escapes
+                && !matches!(node.kind, BoxKind::Replaced(_) | BoxKind::Table(_))
+            {
                 if output.oof_candidates.is_empty() {
                     let at = tree.calls.len() as u32;
                     tree.calls.push(Call {
                         inputs,
-                        in_bfc: in_context,
+                        floats,
                         outcome: Outcome::of(&output),
                         next: NO_CALL,
                     });
@@ -810,15 +894,19 @@ impl LayoutContainingBlock for BoxTree {
 
 impl CacheTree for BoxTree {
     fn cache_get(&self, id: NodeId, inputs: &TaffyInput) -> Option<LayoutOutput> {
-        self.node(id).cache.get(inputs)
+        self.node(id).cache.as_ref()?.get(inputs)
     }
 
     fn cache_store(&mut self, id: NodeId, inputs: &TaffyInput, output: LayoutOutput) {
-        self.node_mut(id).cache.store(inputs, output);
+        let node = self.node_mut(id);
+        if !matches!(node.kind, BoxKind::Kept(_)) {
+            let cache = node.cache.get_or_insert_with(|| Box::new(Cache::new()));
+            cache.store(inputs, output);
+        }
     }
 
     fn cache_clear(&mut self, id: NodeId) {
-        self.node_mut(id).cache.clear();
+        self.node_mut(id).cache = None;
     }
 }
 

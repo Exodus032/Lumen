@@ -29,22 +29,18 @@
 //!
 //! [`LayoutEngine::relayout_subtrees`]: lumen_common::layout::LayoutEngine::relayout_subtrees
 
-use std::collections::HashMap;
-
 use lumen_common::dom::{Document, Namespace, NodeId as DomId};
 use lumen_common::geom::EdgeSizes;
 use lumen_common::layout::{
-    Fragment, FragmentId, FragmentKind, GridTracks, LayoutInput, LayoutTree,
+    Fragment, FragmentId, FragmentKind, LayoutDirty, LayoutInput, LayoutMemo, LayoutTree, Relayout,
 };
 use lumen_common::style::{
-    ComputedStyle, Display, LengthPercentage, LengthPercentageAuto, Position, PseudoElement,
-    StyleMap,
+    ComputedStyle, Display, LengthPercentage, LengthPercentageAuto, Position, StyleMap,
 };
 
-use crate::build::Builder;
-use crate::control;
-use crate::emit::{self, Emitter};
-use crate::memo::{self, Memo, Records};
+use crate::emit::{self, Emitted};
+use crate::keep::{self, Keeper, Laid};
+use crate::memo::{self, Memo};
 use crate::tree::BoxKind;
 
 /// Box kinds a boundary can have: block containers, flex and grid
@@ -180,7 +176,7 @@ fn candidate(doc: &Document, styles: &StyleMap, el: DomId, style: &ComputedStyle
             | Display::TableCaption
     );
     let horizontal = !styles.get(parent)?.writing_mode.is_vertical();
-    (flow_parent && horizontal && counter_free_scope(doc, styles, el)).then_some(fixed_height)
+    (flow_parent && horizontal).then_some(fixed_height)
 }
 
 /// `Some(fixed_height)` when the box's width and position cannot depend on
@@ -214,81 +210,68 @@ fn fixed_geometry(style: &ComputedStyle) -> Option<bool> {
     free.then_some(false)
 }
 
-/// Whether element `id` (or its pseudo-element style `style`) creates or
-/// changes a counter instance: `counter-*` properties, `display:
-/// list-item`, or an HTML list element.
-fn touches_counters(doc: &Document, id: DomId, style: &ComputedStyle) -> bool {
-    style.counter_reset.is_some()
-        || style.counter_increment.is_some()
-        || style.counter_set.is_some()
-        || style.display == Display::ListItem
-        || style.inline_list_item
-        || doc.element(id).is_some_and(|e| {
-            e.namespace == Namespace::Html && matches!(e.name.as_str(), "ol" | "ul" | "menu")
-        })
-}
-
-/// No counter instance is in scope at `el` (CSS Lists 3 §4.4: an instance
-/// is visible to its element, the following siblings and their
-/// descendants): neither `el`, its ancestors, their `::before`/`::marker`
-/// nor any preceding sibling of them touches counters. Conservative:
-/// undisplayed elements count too.
-fn counter_free_scope(doc: &Document, styles: &StyleMap, el: DomId) -> bool {
-    let touches = |id: DomId| styles.get(id).is_some_and(|s| touches_counters(doc, id, s));
-    let mut a = el;
-    loop {
-        if touches(a) {
-            return false;
-        }
-        if a != el
-            && [PseudoElement::Before, PseudoElement::Marker]
-                .into_iter()
-                .any(|p| {
-                    styles
-                        .pseudo(a, p)
-                        .is_some_and(|s| touches_counters(doc, a, s))
-                })
-        {
-            return false;
-        }
-        let mut sibling = doc.node(a).prev_sibling();
-        while let Some(s) = sibling {
-            if touches(s) {
-                return false;
-            }
-            sibling = doc.node(s).prev_sibling();
-        }
-        match doc.node(a).parent() {
-            Some(p) if doc.element(p).is_some() => a = p,
-            _ => return true,
-        }
-    }
-}
-
 /// Lay out boundary `el` on its own in `frame` (document coordinates):
 /// snapped fragments, `fragments[0]` = the boundary's box, local ids; the
 /// focused text control's geometry if it is inside; the records of the
-/// boxes inside in `memo` ([`Records`]). `None` if `el` does not build a
-/// boundary box.
+/// boxes inside. Boxes `keeper` has are taken out of the fragments `old`.
+/// `None` if `el` does not build a boundary box.
 pub(crate) fn layout_boundary(
     input: &LayoutInput<'_>,
     el: DomId,
     frame: &Frame,
-) -> Option<LayoutTree> {
-    let style = input.styles.get(el)?.clone();
-    let mut builder = Builder::new(
-        input.document,
-        input.styles,
-        input.text,
-        input.images,
-        input.css_images,
-        input.videos,
-        input.viewport,
-    );
-    let node = builder.build_subtree(el, &style);
+    keeper: Option<&Keeper<'_>>,
+    old: &[Fragment],
+) -> Option<Emitted> {
+    let laid = lay_out_boundary(input, el, frame, keeper, old)?;
+    Some(emit_boundary(laid, frame, keeper, old))
+}
+
+/// The fragments of boundary `laid`.
+fn emit_boundary(
+    laid: Laid,
+    frame: &Frame,
+    keeper: Option<&Keeper<'_>>,
+    old: &[Fragment],
+) -> Emitted {
+    let mut out = laid.emit(None, keeper, old);
+    // The boundary is laid out with zero margins (the frame positions it);
+    // the full layout's margin goes on the fragment so the scrollable
+    // overflow of its ancestors matches a full layout.
+    let first = out.frags.get_mut(FragmentId(0));
+    first.margin = frame.margin;
+    first.sub = frame.sub;
+    out
+}
+
+/// The layout part of [`layout_boundary`].
+fn lay_out_boundary(
+    input: &LayoutInput<'_>,
+    el: DomId,
+    frame: &Frame,
+    keeper: Option<&Keeper<'_>>,
+    old: &[Fragment],
+) -> Option<Laid> {
+    match boundary_with(input, el, frame, keeper, old) {
+        Err(_) => boundary_with(input, el, frame, None, old).ok().flatten(),
+        Ok(laid) => laid,
+    }
+}
+
+fn boundary_with(
+    input: &LayoutInput<'_>,
+    el: DomId,
+    frame: &Frame,
+    keeper: Option<&Keeper<'_>>,
+    old: &[Fragment],
+) -> Result<Option<Laid>, Vec<DomId>> {
+    let Some(style) = input.styles.get(el) else {
+        return Ok(None);
+    };
+    let mut builder = keep::builder(input, keeper);
+    let node = builder.build_subtree(el, style);
     let mut tree = builder.tree;
-    if !is_boundary_kind(&tree.node(node).kind) {
-        return None;
+    if !is_boundary_kind(&tree.node(node).kind) || tree.node(node).counters_cross {
+        return Ok(None);
     }
     let length = taffy::LengthPercentage::length;
     let auto = taffy::LengthPercentageAuto::auto();
@@ -344,45 +327,35 @@ pub(crate) fn layout_boundary(
             ),
         },
     );
-    let pos = emit::absolute_positions(
-        &tree,
-        node,
-        taffy::Point {
-            x: frame.x,
-            y: frame.y,
-        },
-    );
-    let records = memo::collect(&mut tree, &pos, input.styles, Some(node)).unwrap_or_default();
-    control::layout_inner(&mut tree, &pos);
-    let mut emitter = Emitter::new(tree, pos, None);
-    emitter.emit_box(node, None);
-    let mut out = emitter.into_tree();
-    out.memo = records.into_memo();
-    for f in &mut out.fragments {
-        emit::snap(f);
-    }
-    if let Some(first) = out.fragments.first_mut() {
-        // The boundary is laid out with zero margins (the frame positions
-        // it); the full layout's margin goes on the fragment so the
-        // scrollable overflow of its ancestors matches a full layout.
-        first.margin = frame.margin;
-        first.sub = frame.sub;
-    }
-    Some(out)
+    let origin = taffy::Point {
+        x: frame.x,
+        y: frame.y,
+    };
+    keep::settle(input, keeper, tree, node, origin, old, true, Some(node)).map(|laid| {
+        // (Everything out of flow stays in a boundary.)
+        debug_assert!(laid.is_some());
+        laid
+    })
 }
 
-/// A relaid-out subtree, ready to be spliced in.
+/// A subtree laid out again, ready to be spliced in.
 struct Patch {
     /// Its element.
     el: DomId,
     /// The element's fragment and one past its subtree in the old tree.
     at: usize,
     end: usize,
-    fragments: Vec<Fragment>,
-    /// Records of the boxes inside ([`crate::memo`]).
-    records: Records,
-    /// Track lists of the grid containers inside.
-    grid_tracks: HashMap<DomId, GridTracks>,
+    laid: Laid,
+    place: Place,
+}
+
+/// What a [`Patch`] is laid out in.
+enum Place {
+    /// It is a layout boundary with this frame.
+    Boundary(Frame),
+    /// It lies in one.
+    Inside,
+    Outside,
 }
 
 /// The boxes tried for one relayout may hold together at most this part of
@@ -396,51 +369,100 @@ const REPLAY_SHARE: usize = 4;
 /// This many recorded boxes are tried per change whatever their size.
 const MIN_REPLAYS: usize = 3;
 
-/// Patch `tree` after changes inside the subtrees of `roots`; `false`
-/// (tree untouched) unless each change lies inside a recorded box whose
-/// relayout leaves everything outside it as it was ([`crate::memo`]) or
-/// inside a layout boundary, and the patched subtrees hold neither the old
-/// nor the new focused text control.
+/// So often is the page laid out with fewer and fewer boxes kept.
+const MAX_TRIES: usize = 4;
+
+/// Changes in more places than this are not looked at one by one.
+const MAX_PATCHES: usize = 128;
+
+/// Bring `tree` up to date after the changes `dirty`: each change that lies
+/// inside a recorded box whose relayout leaves everything outside it as it
+/// was ([`crate::memo`]) or inside a layout boundary patches that box;
+/// otherwise the page is laid out again with every box kept that has
+/// nothing changed in it ([`crate::keep`]).
 pub(crate) fn relayout_subtrees(
     input: &LayoutInput<'_>,
     tree: &mut LayoutTree,
-    roots: &[DomId],
-) -> bool {
-    let mut memo = tree.memo.take::<Memo>();
-    // Some boxes reach across others (`Memo::reach`); a tree without its
-    // memo (a clone) does not know which.
-    let stuck = match &memo {
-        Some(m) => matches!(m.reach, memo::Reach::Everything),
-        None => !tree.anchored.is_empty(),
+    dirty: LayoutDirty<'_>,
+) -> Relayout {
+    let Some(mut memo) = tree.memo.take::<Memo>() else {
+        return Relayout::Refused;
     };
-    if stuck {
-        if let Some(m) = memo {
-            tree.memo = lumen_common::layout::LayoutMemo::new(m);
+    let done = relayout(input, tree, &mut memo, dirty);
+    tree.memo = LayoutMemo::new(memo);
+    done
+}
+
+fn relayout(
+    input: &LayoutInput<'_>,
+    tree: &mut LayoutTree,
+    memo: &mut Memo,
+    dirty: LayoutDirty<'_>,
+) -> Relayout {
+    let doc = input.document;
+    // Some boxes reach across others (`Memo::reach`).
+    if matches!(memo.reach, memo::Reach::Everything) {
+        return Relayout::Refused;
+    }
+    // (The root's own box changes only here.)
+    let shown =
+        |r: &DomId| doc.document_element() == Some(*r) || !undisplayed(doc, input.styles, *r);
+    let roots: Vec<DomId> = dirty.roots.iter().copied().filter(shown).collect();
+    if roots.is_empty() {
+        return Relayout::Within(Vec::new());
+    }
+    let all = |r: &DomId| std::iter::once(*r).chain(doc.shadow_including_descendants(*r));
+    let mut keeper = match dirty.touched {
+        Some(t) => Keeper::new(doc, memo, tree, roots.iter().chain(t).copied()),
+        None => Keeper::new(doc, memo, tree, roots.iter().flat_map(all)),
+    };
+    let patches = if roots.len() <= MAX_PATCHES {
+        plan(input, tree, &keeper, &roots)
+    } else {
+        None
+    };
+    let Some(mut patches) = patches else {
+        let mut laid = keep::page(input, Some(&keeper), &tree.fragments);
+        for _ in 1..MAX_TRIES {
+            // (What is built after all may change the size of others.)
+            let Err(faults) = &laid else { break };
+            keeper.give_up(doc, faults);
+            laid = keep::page(input, Some(&keeper), &tree.fragments);
         }
-        return false;
+        let Ok(Some(mut page)) = laid else {
+            return Relayout::Refused;
+        };
+        drop(keeper);
+        memo.reach = std::mem::take(&mut page.reach);
+        memo.boxes = page.boxes;
+        let (records, gone) = page.install(tree, input.viewport);
+        memo.update(doc, &gone, None, records);
+        return Relayout::Moved;
+    };
+    let bx = Boundaries::new(input);
+    // Highest index first: splicing only renumbers fragments after it.
+    patches.sort_by_key(|p| std::cmp::Reverse(p.at));
+    let old = &tree.fragments;
+    let done: Vec<_> = patches
+        .into_iter()
+        .map(|p| {
+            let out = match &p.place {
+                Place::Boundary(frame) => emit_boundary(p.laid, frame, Some(&keeper), old),
+                Place::Inside => p.laid.emit(None, Some(&keeper), old),
+                Place::Outside => p.laid.emit(Some(&bx), Some(&keeper), old),
+            };
+            (p.el, p.at..p.end, out)
+        })
+        .collect();
+    drop(keeper);
+    let within = done.iter().map(|d| d.0).collect();
+    for (el, range, mut out) in done {
+        let records = std::mem::take(&mut out.records);
+        let gone = splice(tree, range, out);
+        memo.update(doc, &gone, Some(el), records);
     }
-    let patches = plan(input, tree, memo.as_ref(), roots);
-    let ok = patches.is_some();
-    if let Some(mut patches) = patches {
-        // Highest index first: splicing only renumbers fragments after it.
-        patches.sort_by_key(|p| std::cmp::Reverse(p.at));
-        for mut p in patches {
-            if let Some(m) = memo.as_mut() {
-                let records = std::mem::take(&mut p.records);
-                memo::update(m, &tree.fragments[p.at..p.end], p.el, records);
-            }
-            splice(tree, p);
-        }
-        tree.resolve_transforms();
-        let fixed = tree.viewport_fixed();
-        (tree.document_size, tree.scroll_overflow) =
-            emit::scroll_overflow(&tree.fragments, fixed.as_deref(), tree.root, input.viewport);
-        tree.container_sizes = emit::container_sizes(&tree.fragments);
-    }
-    if let Some(m) = memo {
-        tree.memo = lumen_common::layout::LayoutMemo::new(m);
-    }
-    ok
+    emit::measure(tree, input.viewport);
+    Relayout::Within(within)
 }
 
 /// The patches for `roots` (disjoint subtrees), or `None` if some change
@@ -448,18 +470,15 @@ pub(crate) fn relayout_subtrees(
 fn plan(
     input: &LayoutInput<'_>,
     tree: &LayoutTree,
-    memo: Option<&Memo>,
+    keeper: &Keeper<'_>,
     roots: &[DomId],
 ) -> Option<Vec<Patch>> {
     let doc = input.document;
+    let memo = keeper.memo;
     let bx = Boundaries::new(input);
     let mut patches: Vec<Patch> = Vec::new();
     let mut tried = 0;
     for &root in roots {
-        if undisplayed(doc, input.styles, root) {
-            // No box inside before or after the change.
-            continue;
-        }
         // Box ancestry of the change: the flat tree's element ancestors.
         let mut chain = vec![root];
         while let Some(p) = doc
@@ -470,7 +489,7 @@ fn plan(
         }
         // The outermost boundary around the change: full layout emits its
         // subtree from its own layout, so nothing above it inside is tried.
-        let outermost = chain.iter().rposition(|&a| bx.boundary(a).is_some());
+        let outermost = chain.iter().rposition(|&a| memo.is_boundary(a));
         let mut replays = 0;
         let mut found = None;
         for (i, &a) in chain.iter().enumerate() {
@@ -478,18 +497,19 @@ fn plan(
                 found = Some(None);
                 break;
             }
-            if memo.is_some_and(|m| !m.reach.leaves(a)) {
+            if !memo.reach.leaves(a) {
                 break;
             }
             if Some(i) == outermost {
-                let fixed_height = bx.boundary(a).expect("boundary");
-                found = Some(Some(boundary_patch(input, tree, a, fixed_height)?));
+                // (It may have stopped being one.)
+                let fixed_height = bx.boundary(a)?;
+                found = Some(Some(boundary_patch(input, tree, keeper, a, fixed_height)?));
                 break;
             }
-            let Some(memo) = memo.filter(|m| m.has(a)) else {
+            if !memo.has(a) {
                 continue;
-            };
-            let (at, end) = subtree_range(tree, a)?;
+            }
+            let (at, end) = subtree_range(tree, keeper, a)?;
             tried += end - at;
             if replays >= MIN_REPLAYS && REPLAY_SHARE * tried > tree.fragments.len() {
                 break;
@@ -499,15 +519,24 @@ fn plan(
             if 2 * (end - at) > tree.fragments.len() {
                 break;
             }
-            let inner = if outermost.is_some() { None } else { Some(&bx) };
-            if let Some(r) = memo::replay(input, memo, a, inner) {
+            let place = if outermost.is_some() {
+                Place::Inside
+            } else {
+                Place::Outside
+            };
+            let exact = tree.fragments[at].exact_rect();
+            let origin = taffy::Point {
+                x: exact.x,
+                y: exact.y,
+            };
+            let within = outermost.is_some();
+            if let Some(laid) = memo::lay_out(input, keeper, a, origin, &tree.fragments, within) {
                 found = Some(Some(Patch {
                     el: a,
                     at,
                     end,
-                    fragments: r.fragments,
-                    records: r.records,
-                    grid_tracks: r.grid_tracks,
+                    laid,
+                    place,
                 }));
                 break;
             }
@@ -531,9 +560,9 @@ fn plan(
 /// first fragment is its box, generated content it originates comes after,
 /// inside it), unless it holds a top-layer root (the patch would lose its
 /// place in the top-layer lists) or the focused text control.
-fn subtree_range(tree: &LayoutTree, el: DomId) -> Option<(usize, usize)> {
-    let at = tree.fragments.iter().position(|f| f.node == Some(el))?;
-    let end = emit::subtree_end(&tree.fragments, at);
+fn subtree_range(tree: &LayoutTree, keeper: &Keeper<'_>, el: DomId) -> Option<(usize, usize)> {
+    let at = keeper.fragment(el)?;
+    let end = emit::spread_end(&tree.fragments, at);
     if tree
         .top_layer
         .iter()
@@ -555,10 +584,11 @@ fn subtree_range(tree: &LayoutTree, el: DomId) -> Option<(usize, usize)> {
 fn boundary_patch(
     input: &LayoutInput<'_>,
     tree: &LayoutTree,
+    keeper: &Keeper<'_>,
     el: DomId,
     fixed_height: bool,
 ) -> Option<Patch> {
-    let (at, end) = subtree_range(tree, el)?;
+    let (at, end) = subtree_range(tree, keeper, el)?;
     let old = &tree.fragments[at];
     if !matches!(old.kind, FragmentKind::Box) {
         return None;
@@ -573,18 +603,22 @@ fn boundary_patch(
         return None;
     }
     let frame = Frame::new(old, input.styles.get(el)?, fixed_height);
-    let mut out = layout_boundary(input, el, &frame)?;
-    if out.text_control.is_some() || !out.top_layer.is_empty() {
+    if doc
+        .focused()
+        .is_some_and(|f| f == el || doc.ancestors(f).any(|a| a == el))
+    {
         return None;
     }
-    let records = out.memo.take::<Records>().unwrap_or_default();
+    let laid = lay_out_boundary(input, el, &frame, Some(keeper), &tree.fragments)?;
+    if laid.tree.nodes.iter().any(|n| n.top_layer) {
+        return None;
+    }
     Some(Patch {
         el,
         at,
         end,
-        fragments: out.fragments,
-        records,
-        grid_tracks: out.grid_tracks,
+        laid,
+        place: Place::Boundary(frame),
     })
 }
 
@@ -612,27 +646,26 @@ fn undisplayed(doc: &Document, styles: &StyleMap, el: DomId) -> bool {
     hidden
 }
 
-/// Replace fragments `at..end` (a whole subtree) by `p.fragments` (local
-/// ids), renumbering every later fragment.
-fn splice(tree: &mut LayoutTree, p: Patch) {
-    let (at, end) = (p.at, p.end);
-    if !tree.grid_tracks.is_empty() {
-        for f in &tree.fragments[at..end] {
-            if let Some(n) = f.node {
-                tree.grid_tracks.remove(&n);
-            }
-        }
+/// Replace fragments `range` (a whole subtree) by those of `new` (local
+/// ids), renumbering every later fragment. Returns the nodes of the
+/// fragments that are gone.
+fn splice(tree: &mut LayoutTree, range: std::ops::Range<usize>, new: Emitted) -> Vec<DomId> {
+    let (at, end) = (range.start, range.end);
+    let delta = new.frags.len() as i64 - range.len() as i64;
+    let gone = new.frags.assemble(&mut tree.fragments, range);
+    for n in &gone {
+        tree.grid_tracks.remove(n);
     }
-    tree.grid_tracks.extend(p.grid_tracks);
-    let delta = p.fragments.len() as i64 - (end - at) as i64;
+    tree.grid_tracks.extend(new.grid_tracks);
     if delta != 0 {
         let shift = |c: &mut FragmentId| {
             if c.index() >= end {
                 c.0 = (i64::from(c.0) + delta) as u32;
             }
         };
+        let after = (end as i64 + delta) as usize;
         for (i, f) in tree.fragments.iter_mut().enumerate() {
-            if i < at || i >= end {
+            if i < at || i >= after {
                 f.children.iter_mut().for_each(&shift);
             }
         }
@@ -640,32 +673,11 @@ fn splice(tree: &mut LayoutTree, p: Patch) {
             shift(r);
         }
         // Top-layer roots and backdrops outside the patch (patches never
-        // contain one, see `relayout_subtrees`) move with their fragments.
+        // contain one, see `subtree_range`) move with their fragments.
         tree.top_layer.iter_mut().for_each(&shift);
         tree.backdrops
             .iter_mut()
             .for_each(|b| shift(&mut b.fragment));
     }
-    let offset = at as u32;
-    let fragments = p.fragments.into_iter().map(|mut f| {
-        for c in &mut f.children {
-            c.0 += offset;
-        }
-        f
-    });
-    reserve_for_splice(&mut tree.fragments, delta);
-    tree.fragments.splice(at..end, fragments);
-}
-
-/// Before a splice that grows `fragments` by `delta`: if it no longer fits,
-/// grow by `delta` plus 1/16 headroom instead of letting `Vec` double (a
-/// whole page's fragments are megabytes; typing into a suggestion box grows
-/// them a little per key).
-pub(crate) fn reserve_for_splice<T>(fragments: &mut Vec<T>, delta: i64) {
-    let Ok(grow) = usize::try_from(delta) else {
-        return;
-    };
-    if fragments.len() + grow > fragments.capacity() {
-        fragments.reserve_exact(grow + fragments.len() / 16);
-    }
+    gone
 }

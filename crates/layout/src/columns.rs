@@ -20,6 +20,8 @@ use taffy::{
     ResolveOrZero, SizingMode,
 };
 
+use lumen_common::layout::layout_unit;
+
 use crate::emit::absolute_positions;
 use crate::tree::{BoxKind, BoxTree, TaffyInput, is_out_of_flow};
 
@@ -132,6 +134,9 @@ fn collect_items(
     out: &mut Vec<Item>,
 ) {
     let node = tree.node(id);
+    // As the emitter has it ([`crate::emit::unit_layout`]): the breaks are
+    // where its boxes and lines are.
+    let layout = crate::emit::unit_layout(&node.layout);
     let top = pos[usize::from(id)].y;
     // `break-inside: avoid` (and all atomic boxes) cannot be fragmented.
     let atomic = node.style.break_inside_avoid
@@ -147,7 +152,7 @@ fn collect_items(
                 | BoxKind::Columns(_)
         );
     if atomic {
-        let h = node.layout.size.height;
+        let h = layout.size.height;
         if h > 0.0 {
             out.push(Item {
                 top,
@@ -160,15 +165,16 @@ fn collect_items(
     match &node.kind {
         BoxKind::Inline(ic) => {
             if let Some(res) = &ic.result {
-                let base = top + node.layout.border.top + node.layout.padding.top - res.trim_start;
-                let end = top + node.layout.size.height;
+                let base =
+                    top + layout.border.top + layout.padding.top - layout_unit(res.trim_start);
+                let end = top + layout.size.height;
                 for line in &res.lines {
-                    let t = base + line.top;
+                    let t = base + layout_unit(line.top);
                     out.push(Item {
                         top: t,
-                        bottom: (t + line.height).min(end.max(t)),
+                        bottom: (t + layout_unit(line.height)).min(end.max(t)),
                         lift: if trim {
-                            crate::inline::over_trim(ic, line)
+                            layout_unit(crate::inline::over_trim(ic, line))
                         } else {
                             0.0
                         },
@@ -187,7 +193,7 @@ fn collect_items(
                 collect_items(tree, pos, c, trim, out);
             }
             if out.len() == before {
-                let h = node.layout.size.height;
+                let h = layout.size.height;
                 if h > 0.0 {
                     out.push(Item {
                         top,
@@ -473,7 +479,7 @@ impl ColumnMap {
     }
 
     pub fn x_shift(&self, c: usize) -> f32 {
-        let step = c as f32 * (self.width + self.gap);
+        let step = layout_unit(c as f32 * (self.width + self.gap));
         if self.rtl { -step } else { step }
     }
 

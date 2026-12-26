@@ -289,7 +289,7 @@ fn prepare_with(
         list.and_then(|l| l.get(option)?.rule)
     };
     if let std::collections::hash_map::Entry::Vacant(e) = st.placed.entry(node) {
-        let base = tree.node(node).taffy.clone();
+        let base = (*tree.node(node).taffy).clone();
         let rules = a
             .rules
             .iter()
@@ -331,8 +331,8 @@ fn prepare_with(
     p.area = g.from_area.then_some((owner, g.region));
     let base = choice_rule.and_then(|k| p.rules.get(k)).unwrap_or(&p.base);
     let rewritten = g.style(base);
-    if tree.node(node).taffy != rewritten {
-        tree.node_mut(node).taffy = rewritten;
+    if *tree.node(node).taffy != rewritten {
+        tree.node_mut(node).taffy = rewritten.into();
         tree.clear_layout_cache(node);
     }
     // Against the initial containing block, the default overflow alignment

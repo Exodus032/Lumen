@@ -170,6 +170,39 @@ struct Aux {
     grid: Option<Arc<GridNames>>,
 }
 
+/// The [`Aux`] of the elements a pass visits: all of them, or, for a
+/// restyle, a few.
+enum Auxes {
+    All(Vec<Option<Aux>>),
+    Some(QuickMap<NodeId, Aux>),
+}
+
+impl Auxes {
+    fn new(nodes: usize, few: bool) -> Auxes {
+        if few {
+            Auxes::Some(QuickMap::default())
+        } else {
+            Auxes::All(vec![None; nodes])
+        }
+    }
+
+    fn get(&self, id: NodeId) -> Option<&Aux> {
+        match self {
+            Auxes::All(v) => v[id.index()].as_ref(),
+            Auxes::Some(m) => m.get(&id),
+        }
+    }
+
+    fn set(&mut self, id: NodeId, aux: Aux) {
+        match self {
+            Auxes::All(v) => v[id.index()] = Some(aux),
+            Auxes::Some(m) => {
+                m.insert(id, aux);
+            }
+        }
+    }
+}
+
 /// The rule index of one distinct list of shadow-tree sheets, shared by
 /// every shadow root with exactly these sheets (all instances of one
 /// component).
@@ -805,7 +838,7 @@ pub(crate) fn run(
         ctx,
         marks,
         incremental,
-        aux: vec![None; doc.len()],
+        aux: Auxes::new(doc.len(), incremental),
         store,
         aux_deps,
         fingerprints: HashMap::new(),
@@ -1248,7 +1281,7 @@ struct Traversal<'a> {
     ctx: Ctx<'a>,
     marks: Option<Vec<u8>>,
     incremental: bool,
-    aux: Vec<Option<Aux>>,
+    aux: Auxes,
     /// [`DocCache::aux`], updated for every recomputed element.
     store: QuickMap<NodeId, (u64, Aux)>,
     /// [`DocCache::aux_deps`], updated for every recomputed element.
@@ -1553,7 +1586,7 @@ impl<'a> Traversal<'a> {
                 } else if !self.tree_deps.is_empty() {
                     self.tree_deps.remove(&id);
                 }
-                self.aux[id.index()] = Some(aux);
+                self.aux.set(id, aux);
                 style
             } else {
                 old.expect("checked above")
@@ -1619,7 +1652,7 @@ impl<'a> Traversal<'a> {
     /// Aux data of `id` when this pass did not style it: its own from the
     /// store, else its parent's custom properties and no grid names.
     fn aux_of(&mut self, id: NodeId) -> Aux {
-        if let Some(a) = &self.aux[id.index()] {
+        if let Some(a) = self.aux.get(id) {
             return a.clone();
         }
         if self.store.is_empty() {
@@ -1635,7 +1668,7 @@ impl<'a> Traversal<'a> {
                 grid: None,
             },
         };
-        self.aux[id.index()] = Some(aux.clone());
+        self.aux.set(id, aux.clone());
         aux
     }
 

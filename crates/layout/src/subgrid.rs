@@ -24,8 +24,17 @@ struct Subgridded {
     rows: bool,
 }
 
+/// Whether the grid around `node` has a say in its tracks.
+pub(crate) fn is_subgrid(node: &BoxNode) -> bool {
+    let s = subgridded_node(node);
+    s.columns || s.rows
+}
+
 fn subgridded(tree: &BoxTree, id: NodeId) -> Subgridded {
-    let node = tree.node(id);
+    subgridded_node(tree.node(id))
+}
+
+fn subgridded_node(node: &BoxNode) -> Subgridded {
     let is = |style: &ComputedStyle, name| {
         style
             .property_text(name)

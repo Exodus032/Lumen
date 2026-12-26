@@ -768,12 +768,11 @@ fn table_inner(
             };
             set_part(tree, node, 0, columns.0, top, columns.1 - columns.0, height);
         }
+        let mut in_group = vec![0u32; data.groups.len()];
         for (r, row) in data.rows.iter().enumerate() {
             let gy = group_y[row.group as usize].map_or(0.0, |(a, _)| a);
-            let order = data.rows[..r]
-                .iter()
-                .filter(|o| o.group == row.group)
-                .count() as u32;
+            let order = in_group[row.group as usize];
+            in_group[row.group as usize] += 1;
             set_part(tree, row.node, order, 0.0, row_y[r] - gy, grid_w, row_h[r]);
         }
         // Cells: final size, alignment, position (relative to their row).

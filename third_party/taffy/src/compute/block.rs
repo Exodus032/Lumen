@@ -955,7 +955,11 @@ fn generate_item_list(
     node: NodeId,
     node_inner_size: Size<Option<f32>>,
 ) -> Vec<BlockItem> {
-    tree.child_ids(node)
+    // Lumen patch: the list has its size from the start (long lists of large items were copied
+    // again and again while they grew).
+    let mut items = Vec::with_capacity(tree.child_count(node));
+    let list = tree
+        .child_ids(node)
         .map(|child_node_id| (child_node_id, tree.get_block_child_style(child_node_id)))
         .filter(|(_, style)| style.box_generation_mode() != BoxGenerationMode::None)
         .enumerate()
@@ -1051,7 +1055,9 @@ fn generate_item_list(
                 oof_candidates: OofCandidates::new(),
             }
         })
-        .collect()
+        ;
+    items.extend(list);
+    items
 }
 
 /// Resolve the `stretch` sizing keyword for an item's height style. In the block axis the

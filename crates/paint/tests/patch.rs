@@ -334,6 +334,7 @@ fn flatten(root: &Spec) -> LayoutTree {
                 text_range: 0..0,
                 bidi_level: 0,
                 turn: 0,
+                sub: 0,
             }),
             Kind::Image => FragmentKind::Image(Arc::new(DecodedImage::raster(2, 2, vec![200; 16]))),
             Kind::Control => FragmentKind::Control(Widget::Plain, ElementState::NONE),
