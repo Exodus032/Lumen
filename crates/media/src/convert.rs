@@ -21,6 +21,11 @@ pub enum FrameData {
     /// Still in the decoder's output buffer.
     #[cfg(windows)]
     Decoder(crate::sys::nv12::LockedFrame),
+    /// On the graphics card: nothing to read before it was fetched.
+    #[cfg(windows)]
+    Card(crate::sys::card::CardFrame),
+    #[cfg(windows)]
+    Mapped(crate::sys::card::Mapped),
 }
 
 impl std::ops::Deref for FrameData {
@@ -31,6 +36,10 @@ impl std::ops::Deref for FrameData {
             FrameData::Owned(data) => data,
             #[cfg(windows)]
             FrameData::Decoder(frame) => frame.bytes(),
+            #[cfg(windows)]
+            FrameData::Card(_) => &[],
+            #[cfg(windows)]
+            FrameData::Mapped(frame) => frame.bytes(),
         }
     }
 }
@@ -73,6 +82,16 @@ pub struct Nv12Frame {
 }
 
 impl Nv12Frame {
+    /// This frame in ordinary memory, if it is on the graphics card, and how
+    /// much it still has to be shrunk. `Err`: the card failed.
+    pub fn fetched(&self, shrink: u32) -> Result<Option<(Nv12Frame, u32)>, ()> {
+        match &self.data {
+            #[cfg(windows)]
+            FrameData::Card(data) => data.fetch(self, shrink).map(Some).ok_or(()),
+            _ => Ok(None),
+        }
+    }
+
     /// Bytes per sample.
     fn depth(&self) -> usize {
         1 + usize::from(self.deep)
@@ -668,7 +687,7 @@ mod tests {
         match &mut frame.data {
             FrameData::Owned(data) => data,
             #[cfg(windows)]
-            FrameData::Decoder(_) => unreachable!(),
+            _ => unreachable!(),
         }
     }
 

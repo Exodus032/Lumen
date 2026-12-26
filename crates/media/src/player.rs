@@ -1352,11 +1352,10 @@ fn present(shared: &Shared, converter: &mut Converter, picture: Decoded) -> Opti
     }
     shared.frames_presented.fetch_add(1, Ordering::AcqRel);
     if let Some(source) = shared.captured(|c| &c.video) {
-        source.push_video(Arc::new(captured_frame(
-            converter,
-            &picture.frame,
-            &picture.opts,
-        )));
+        if let Ok(fetched) = picture.frame.fetched(1) {
+            let frame = fetched.as_ref().map_or(&picture.frame, |(frame, _)| frame);
+            source.push_video(Arc::new(captured_frame(converter, frame, &picture.opts)));
+        }
     }
     let surface = &shared.surface.0;
     // A paused video shows few frames, and script may draw one much later.
@@ -1393,6 +1392,7 @@ impl Losses {
         let (list, most) = match loss {
             Loss::Own => (&mut self.own, 2),
             Loss::Others => (&mut self.others, 10),
+            Loss::Card => return true,
         };
         list.retain(|then| now.duration_since(*then) < Duration::from_secs(60));
         list.push(now);
@@ -1424,6 +1424,8 @@ fn run_decode(
     let mut queue = FrameQueue::default();
     let mut idle = Idle::default();
     let mut losses = Losses::default();
+    // Whether to try the graphics card.
+    let mut card = std::env::var_os("LUMEN_NO_CARD").is_none();
     // No decoder and no frames: nobody looks.
     let mut resting = false;
     // From opening a decoder to its first picture.
@@ -1597,8 +1599,10 @@ fn run_decode(
         }
 
         if let Some(loss) = decoder.as_ref().and_then(|decoder| decoder.lost()) {
-            // Its process ended. The next one starts at the keyframe before
-            // the position, unless this video ends every process.
+            // Its process ended, or the graphics card failed. The next one
+            // starts at the keyframe before the position, unless this video
+            // ends every process.
+            card &= loss != Loss::Card;
             decoder = None;
             decoder_codec = None;
             queue.clear();
@@ -1730,7 +1734,13 @@ fn run_decode(
                 && permit.is_some()
                 && let Some(codec) = &track_codec
             {
-                match crate::decode::VideoDecoder::new(codec) {
+                // (Decrypted samples stay where they are.)
+                let made = if card && !shared.encrypted.load(Ordering::Acquire) {
+                    crate::decode::VideoDecoder::on_card(codec)
+                } else {
+                    crate::decode::VideoDecoder::new(codec)
+                };
+                match made {
                     Ok(created) => {
                         stated = stated_colour(codec);
                         turn = track_turn;

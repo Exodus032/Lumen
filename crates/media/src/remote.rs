@@ -413,6 +413,8 @@ pub enum Loss {
     Own,
     /// Something else in the process ended it.
     Others,
+    /// The graphics card failed; without it the video goes on.
+    Card,
 }
 
 fn loss(session: &Session) -> Loss {

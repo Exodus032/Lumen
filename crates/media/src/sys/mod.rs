@@ -9,6 +9,7 @@
 pub mod aac;
 pub mod aes;
 pub mod camera;
+pub mod card;
 pub mod com;
 pub mod devices;
 pub mod display;

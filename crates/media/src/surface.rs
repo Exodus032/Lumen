@@ -56,12 +56,21 @@ impl Pictures {
     /// Make `image` of `source`, whose memory is free if it has all of it.
     fn convert(&mut self, shrink: u32, clean: bool) -> Option<Decoded> {
         let source = self.source.take()?;
+        let Ok(fetched) = source.frame.fetched(shrink) else {
+            // (The picture before stays until another decoder has this one.)
+            return Some(source);
+        };
+        let (frame, rest) = match &fetched {
+            Some((frame, rest)) => (frame, *rest),
+            None => (&source.frame, shrink),
+        };
         let size = converted_size(&source.frame.crop, shrink, source.opts.turn);
         let mut image = writable(self.image.take(), size);
         let decoded = Arc::get_mut(&mut image).expect("sole reference");
         decoded.origin_clean = clean;
         self.converter
-            .convert(&source.frame, &source.opts, shrink, &mut decoded.pixels);
+            .convert(frame, &source.opts, rest, &mut decoded.pixels);
+        drop(fetched);
         self.image = Some(image);
         self.shrink = shrink;
         if shrink == 1 {
@@ -311,7 +320,12 @@ impl SharedSurface {
     /// looks at it.
     pub fn pack(&self) {
         let mut pictures = self.pictures();
-        if pictures.source.is_some() {
+        if let Some(source) = &mut pictures.source {
+            // (A picture on the graphics card would keep all of that.)
+            if let Ok(Some((mut frame, _))) = source.frame.fetched(1) {
+                frame.data = frame.data.to_vec().into();
+                source.frame = frame;
+            }
             pictures.image = None;
             return;
         }

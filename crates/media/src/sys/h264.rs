@@ -1,6 +1,7 @@
 //! H.264 decoder wrapper around the Media Foundation decoder MFT.
 
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
 
 use lumen_common::Error;
 use windows::Win32::Media::MediaFoundation::{
@@ -15,6 +16,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::GUID;
 
+use super::card::Reader;
 use super::com::ComGuard;
 use super::nv12::{
     Geometry, OutputBuffer, limit_memory, make_sample, read_frame, seconds_to_100ns, select_output,
@@ -33,13 +35,20 @@ pub struct H264Decoder {
     /// Input the MFT rejected with `MF_E_NOTACCEPTING`.
     pending: Option<IMFSample>,
     output: OutputBuffer,
+    /// It decodes on the graphics card.
+    card: Option<Arc<Reader>>,
     started: bool,
     drained: bool,
     _com: ComGuard,
 }
 
 impl H264Decoder {
-    pub fn new(sps: &[Vec<u8>], pps: &[Vec<u8>], nal_len: u8) -> Result<H264Decoder, Error> {
+    pub fn new(
+        sps: &[Vec<u8>],
+        pps: &[Vec<u8>],
+        nal_len: u8,
+        card: Option<Arc<Reader>>,
+    ) -> Result<H264Decoder, Error> {
         let com = ComGuard::new();
         // SAFETY: COM factory call with a static CLSID; the MFT is used only
         // on this thread.
@@ -48,6 +57,7 @@ impl H264Decoder {
                 .map_err(|e| Error::Decode(format!("H.264 decoder MFT: {e}")))?;
 
         limit_memory(&transform);
+        let card = card.filter(|card| card.attach(&transform));
 
         let input = unsafe { MFCreateMediaType() }
             .map_err(|e| Error::Decode(format!("MFCreateMediaType: {e}")))?;
@@ -98,6 +108,7 @@ impl H264Decoder {
             nal_len: nal_len.min(4),
             pending: None,
             output: OutputBuffer::default(),
+            card,
             started: false,
             drained: false,
             _com: com,
@@ -211,6 +222,9 @@ impl H264Decoder {
                 let (geometry, info) = select_output(&self.transform, "H.264", false)?;
                 self.geometry = geometry;
                 self.info = info;
+                if self.card.is_some() {
+                    Reader::hold(&self.transform);
+                }
                 return Ok(None);
             }
             Err(e) => return Err(Error::Decode(format!("H.264 ProcessOutput: {e}"))),
@@ -225,6 +239,11 @@ impl H264Decoder {
         let dur = unsafe { sample.GetSampleDuration() }
             .map(|t| t as f64 / 10_000_000.0)
             .unwrap_or(0.0);
+        if let Some(card) = &self.card
+            && let Some(frame) = card.frame(&sample, &self.geometry, pts, dur)
+        {
+            return Ok(Some(Some(frame)));
+        }
         read_frame(&sample, &self.geometry, pts, dur).map(|frame| Some(Some(frame)))
     }
 
@@ -249,6 +268,10 @@ impl H264Decoder {
         unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
             .map_err(|e| Error::Decode(format!("H.264 drain: {e}")))?;
         Ok(())
+    }
+
+    pub fn card(&self) -> Option<&Reader> {
+        self.card.as_deref()
     }
 
     pub fn is_drained(&self) -> bool {

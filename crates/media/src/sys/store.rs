@@ -6,6 +6,7 @@
 //! decodes VP8 too. Output is NV12, or P010 for more than 8 bits.
 
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
 
 use lumen_common::Error;
 use windows::Win32::Media::MediaFoundation::{
@@ -21,6 +22,7 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 
+use super::card::Reader;
 use super::com::ComGuard;
 use super::nv12::{
     Geometry, OutputBuffer, limit_memory, make_sample, read_frame, seconds_to_100ns, select_output,
@@ -113,6 +115,13 @@ fn find_decoder(codec: &StoreCodec) -> Result<IMFTransform, Error> {
         .map_err(|e| Error::Decode(format!("{label} decoder MFT: {e}")))
 }
 
+#[cfg(test)]
+pub fn all(codec: &StoreCodec) -> Vec<IMFTransform> {
+    let found = enumerate(codec).unwrap_or_default();
+    // SAFETY: activate objects on this MTA thread.
+    found.iter().filter_map(|a| unsafe { a.ActivateObject::<IMFTransform>() }.ok()).collect()
+}
+
 /// One decoder. Create it on the thread that will use it (COM MTA).
 pub struct StoreDecoder {
     transform: IMFTransform,
@@ -121,13 +130,20 @@ pub struct StoreDecoder {
     codec: StoreCodec,
     pending: Option<IMFSample>,
     output: OutputBuffer,
+    /// It decodes on the graphics card.
+    card: Option<Arc<Reader>>,
     started: bool,
     drained: bool,
     _com: ComGuard,
 }
 
 impl StoreDecoder {
-    pub fn new(codec: StoreCodec, width: u32, height: u32) -> Result<StoreDecoder, Error> {
+    pub fn new(
+        codec: StoreCodec,
+        width: u32,
+        height: u32,
+        card: Option<Arc<Reader>>,
+    ) -> Result<StoreDecoder, Error> {
         let com = ComGuard::new();
         let width = width.max(2) & !1;
         let height = height.max(2) & !1;
@@ -135,6 +151,7 @@ impl StoreDecoder {
         if matches!(codec, StoreCodec::Hevc { .. } | StoreCodec::Av1) {
             limit_memory(&transform);
         }
+        let card = card.filter(|card| card.attach(&transform));
         let input = unsafe { MFCreateMediaType() }
             .map_err(|e| Error::Decode(format!("MFCreateMediaType: {e}")))?;
         // SAFETY: plain attribute writes on a valid media type.
@@ -165,6 +182,9 @@ impl StoreDecoder {
         // Unlike the H.264 MFT this decoder refuses input until an output
         // type has been selected, so negotiate it eagerly.
         let (geometry, info) = select_output(&transform, codec.label(), codec.deep())?;
+        if card.is_some() {
+            Reader::hold(&transform);
+        }
         let mut decoder = StoreDecoder {
             transform,
             info,
@@ -172,6 +192,7 @@ impl StoreDecoder {
             codec,
             pending: None,
             output: OutputBuffer::default(),
+            card,
             started: false,
             drained: false,
             _com: com,
@@ -308,6 +329,11 @@ impl StoreDecoder {
         let dur = unsafe { sample.GetSampleDuration() }
             .map(|t| t as f64 / 10_000_000.0)
             .unwrap_or(0.0);
+        if let Some(card) = &self.card
+            && let Some(frame) = card.frame(&sample, &self.geometry, pts, dur)
+        {
+            return Ok(Some(frame));
+        }
         read_frame(&sample, &self.geometry, pts, dur).map(Some)
     }
 
@@ -332,6 +358,10 @@ impl StoreDecoder {
         unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
             .map_err(|e| Error::Decode(format!("{} drain: {e}", self.codec.label())))?;
         Ok(())
+    }
+
+    pub fn card(&self) -> Option<&Reader> {
+        self.card.as_deref()
     }
 
     pub fn is_drained(&self) -> bool {

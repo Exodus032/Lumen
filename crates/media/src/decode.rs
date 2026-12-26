@@ -9,7 +9,7 @@
 pub use crate::sys::{AacDecoder, H264Decoder, OpusDecoder, StoreCodec, StoreDecoder};
 
 #[cfg(windows)]
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use lumen_common::Error;
 
@@ -26,6 +26,8 @@ use crate::mp4::Codec;
 use crate::mp4::Colour;
 #[cfg(windows)]
 use crate::remote::{self, Loss, Probe, RemoteAudio, RemoteVideo};
+#[cfg(windows)]
+use crate::sys::card::{Profile, Reader};
 
 /// Start Media Foundation once for the MIME probes (idempotent; production
 /// starts it in `MediaEngine` and never shuts it down).
@@ -162,7 +164,7 @@ fn on_helper(codec: StoreCodec, frames: [&'static [u8]; 2]) -> [bool; 2] {
 
 #[cfg(windows)]
 fn decodes_one(codec: &StoreCodec, frame: &[u8]) -> Result<bool, Error> {
-    let mut decoder = StoreDecoder::new(codec.clone(), 64, 64)?;
+    let mut decoder = StoreDecoder::new(codec.clone(), 64, 64, None)?;
     decoder.push(frame, 0.0, 0.04, true)?;
     decoder.signal_eos()?;
     // (The first answers may be about the output format.)
@@ -228,6 +230,17 @@ enum Reads {
 #[cfg(windows)]
 impl VideoDecoder {
     pub fn new(codec: &Codec) -> Result<VideoDecoder, Error> {
+        VideoDecoder::with(codec, false)
+    }
+
+    /// On the graphics card where that works. The frames may be there
+    /// ([`crate::convert::Nv12Frame::fetched`]), and after [`Loss::Card`] the
+    /// video needs [`Self::new`].
+    pub fn on_card(codec: &Codec) -> Result<VideoDecoder, Error> {
+        VideoDecoder::with(codec, true)
+    }
+
+    fn with(codec: &Codec, card: bool) -> Result<VideoDecoder, Error> {
         let reads = match codec {
             Codec::Vp9 { .. } => Reads::Vp9,
             Codec::Hevc {
@@ -235,7 +248,7 @@ impl VideoDecoder {
             } if colour.transfer == Some(16) => Reads::Hevc { nal_len: *nal_len },
             _ => Reads::Nothing,
         };
-        let engine = Engine::new(codec)?;
+        let engine = Engine::new(codec, card)?;
         // (A helper process looks itself.)
         let remote = matches!(engine, Engine::Remote(_));
         Ok(VideoDecoder {
@@ -256,21 +269,23 @@ impl VideoDecoder {
             };
             self.colour = colour.unwrap_or(self.colour);
         }
-        match &mut self.engine {
+        let done = match &mut self.engine {
             Engine::H264(decoder) => decoder.push(data, pts, dur, keyframe),
             Engine::Store(decoder) => decoder.push(data, pts, dur, keyframe),
             Engine::Av1(decoder) => decoder.push(data, pts, dur),
             Engine::Remote(decoder) => decoder.push(data, pts, dur, keyframe),
-        }
+        };
+        self.checked(done)
     }
 
     pub fn pull(&mut self) -> Result<Option<crate::convert::Nv12Frame>, Error> {
-        match &mut self.engine {
+        let done = match &mut self.engine {
             Engine::H264(decoder) => decoder.pull(),
             Engine::Store(decoder) => decoder.pull(),
             Engine::Av1(decoder) => decoder.pull(),
             Engine::Remote(decoder) => decoder.pull(),
-        }
+        };
+        self.checked(done)
     }
 
     /// A frame the caller is done with: its memory serves the next one.
@@ -314,8 +329,29 @@ impl VideoDecoder {
     pub fn lost(&self) -> Option<Loss> {
         match &self.engine {
             Engine::Remote(decoder) => decoder.lost(),
-            _ => None,
+            _ => self
+                .card()
+                .is_some_and(|card| card.failed())
+                .then_some(Loss::Card),
         }
+    }
+
+    fn card(&self) -> Option<&Reader> {
+        match &self.engine {
+            Engine::H264(decoder) => decoder.card(),
+            Engine::Store(decoder) => decoder.card(),
+            Engine::Av1(_) | Engine::Remote(_) => None,
+        }
+    }
+
+    /// An error of a decoder on the card may be the card's.
+    fn checked<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        if result.is_err()
+            && let Some(card) = self.card()
+        {
+            card.fail();
+        }
+        result
     }
 
     /// Whether to feed another frame already.
@@ -340,13 +376,14 @@ impl VideoDecoder {
 
 #[cfg(windows)]
 impl Engine {
-    fn new(codec: &Codec) -> Result<Engine, Error> {
+    fn new(codec: &Codec, card: bool) -> Result<Engine, Error> {
         if let Some(remote) = RemoteVideo::open(codec) {
             return remote.map(Engine::Remote);
         }
+        let card = if card { reader(codec) } else { None };
         let (codec, width, height) = match codec {
             Codec::Avc { sps, pps, nal_len } => {
-                return H264Decoder::new(sps, pps, *nal_len).map(Engine::H264);
+                return H264Decoder::new(sps, pps, *nal_len, card).map(Engine::H264);
             }
             Codec::Vp8 { width, height, .. } => (StoreCodec::Vp8, width, height),
             Codec::Vp9 { width, height, .. } => (StoreCodec::Vp9, width, height),
@@ -375,8 +412,49 @@ impl Engine {
             Codec::Av1 { .. } => return Av1Decoder::new().map(Engine::Av1),
             _ => return Err(Error::Decode("no decoder for this video codec".to_owned())),
         };
-        StoreDecoder::new(codec, *width, *height).map(Engine::Store)
+        StoreDecoder::new(codec, *width, *height, card).map(Engine::Store)
     }
+}
+
+/// The way to the graphics card for a video it decodes.
+#[cfg(windows)]
+fn reader(codec: &Codec) -> Option<Arc<Reader>> {
+    let (profile, size) = match codec {
+        Codec::Avc { sps, .. } => {
+            let info = crate::mp4::sps::parse_sps(sps.first()?)?;
+            (Profile::H264, (info.width, info.height))
+        }
+        Codec::Hevc {
+            depth,
+            width,
+            height,
+            ..
+        } => {
+            let profile = if *depth > 8 {
+                Profile::Hevc10
+            } else {
+                Profile::Hevc
+            };
+            (profile, (*width, *height))
+        }
+        Codec::Vp9 { width, height, .. } => (Profile::Vp9, (*width, *height)),
+        Codec::Av1 {
+            profile: 0,
+            depth,
+            width,
+            height,
+            ..
+        } if av1_in_windows(*depth) => {
+            let profile = if *depth > 8 {
+                Profile::Av1Deep
+            } else {
+                Profile::Av1
+            };
+            (profile, (*width, *height))
+        }
+        _ => return None,
+    };
+    Reader::open(profile, size)
 }
 
 /// One audio decoder for the track's codec family. Except for AAC, the PCM
