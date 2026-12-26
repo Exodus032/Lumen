@@ -177,6 +177,22 @@ impl Engine {
         foreign: u32,
         pos: Point,
     ) -> bool {
+        self.dispatch_drag_between(node, None, event_type, cancelable, operation, foreign, pos)
+    }
+
+    /// [`Self::dispatch_drag`] with the element the pointer comes from
+    /// (`dragenter`) or goes to (`dragleave`).
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_drag_between(
+        &mut self,
+        node: NodeId,
+        related: Option<NodeId>,
+        event_type: &'static str,
+        cancelable: bool,
+        operation: DragOperation,
+        foreign: u32,
+        pos: Point,
+    ) -> bool {
         let mouse = MouseDetail {
             pos,
             button: MouseButton::Left,
@@ -186,7 +202,7 @@ impl Engine {
                 0
             },
             modifiers: Modifiers::default(),
-            related: None,
+            related,
             click_count: 0,
             movement: Point::default(),
         };
@@ -250,12 +266,18 @@ impl Engine {
     ) -> (Option<DropTarget>, DragOperation) {
         let new = self.drop_target_at(pos);
         if new != old {
-            if let Some(DropTarget::Element(n)) = new {
-                self.dispatch_drag(n, "dragenter", true, DragOperation::None, foreign, pos);
+            let element = |t| match t {
+                Some(DropTarget::Element(n)) => Some(n),
+                _ => None,
+            };
+            let (from, to) = (element(old), element(new));
+            let none = DragOperation::None;
+            if let Some(n) = to {
+                self.dispatch_drag_between(n, from, "dragenter", true, none, foreign, pos);
             }
             match old {
                 Some(DropTarget::Element(o)) => {
-                    self.dispatch_drag(o, "dragleave", false, DragOperation::None, foreign, pos);
+                    self.dispatch_drag_between(o, to, "dragleave", false, none, foreign, pos);
                 }
                 Some(DropTarget::Frame(f)) => {
                     self.send_frame_drag(f, FileDragPhase::Leave, pos, None, Vec::new());
@@ -272,6 +294,8 @@ impl Engine {
                     let told = self.state().map(|s| s.borrow().drag_operation);
                     told.filter(|&o| o != DragOperation::None)
                         .unwrap_or(DragOperation::Copy)
+                } else if self.takes_dropped_files(n, files) {
+                    DragOperation::Copy
                 } else {
                     DragOperation::None
                 }
@@ -289,6 +313,23 @@ impl Engine {
             None => DragOperation::None,
         };
         (new, operation)
+    }
+
+    /// Whether `node` is a file input that takes these files dropped on it:
+    /// several only with `multiple`.
+    fn takes_dropped_files(&self, node: NodeId, files: &[SelectedFile]) -> bool {
+        let Some(state) = self.state() else {
+            return false;
+        };
+        let st = state.borrow();
+        forms::kind(&st.doc, node) == Some(Kind::Input(InputType::File))
+            && !forms::is_disabled(&st.doc, node)
+            && (files.len() == 1
+                || !files.is_empty()
+                    && st
+                        .doc
+                        .element(node)
+                        .is_some_and(|e| e.has_attr("multiple") || e.has_attr("webkitdirectory")))
     }
 
     /// The button of a drag was released at `pos` over `target`: `drop`
@@ -507,14 +548,14 @@ impl Engine {
         let input = match target {
             Some(DropTarget::Element(t)) => {
                 let st = state.borrow();
-                (forms::kind(&st.doc, t) == Some(Kind::Input(InputType::File))
-                    && !forms::is_disabled(&st.doc, t))
-                .then_some(t)
+                (forms::kind(&st.doc, t) == Some(Kind::Input(InputType::File))).then_some(t)
             }
             _ => None,
         };
         if let Some(input) = input {
-            self.take_files(input, files);
+            if self.takes_dropped_files(input, &files) {
+                self.take_files(input, files);
+            }
         } else if let Ok(url) = Url::from_file_path(&files[0].path) {
             self.emit(EngineEvent::OpenUrl {
                 url,
@@ -552,12 +593,22 @@ impl Engine {
 
     // --- drags from this document --------------------------------------------------
 
+    /// The text node a single press at `pos` would drag the selected text by.
+    fn pressed_selection(&self, element: NodeId, pos: Point) -> Option<NodeId> {
+        let state = self.state()?;
+        if self.pointer.count != 1 || state.borrow().text_drop_target(element).is_some() {
+            return None;
+        }
+        self.on_selection(pos).map(|at| at.node)
+    }
+
     /// A primary press on `element`: remember it if it can start a drag;
     /// `true` when it can (the press then places no selection drag).
     pub(crate) fn drag_mouse_down(&mut self, element: NodeId, pos: Point) -> bool {
         let source = self
             .state()
-            .and_then(|s| drag_source(&s.borrow().doc, element));
+            .and_then(|s| drag_source(&s.borrow().doc, element))
+            .or_else(|| self.pressed_selection(element, pos));
         self.pointer.drag_press = source.map(|s| (s, pos));
         source.is_some()
     }
@@ -589,6 +640,7 @@ impl Engine {
                 return false;
             }
             // The press becomes the drag: no selection drag, no click.
+            self.pointer.caret_on_release = false;
             state.borrow_mut().selection_drag = None;
             self.pointer.down = None;
             self.pointer.drag_image = self.make_drag_image(source, from);

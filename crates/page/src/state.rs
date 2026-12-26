@@ -492,9 +492,9 @@ pub(crate) struct DocState {
     /// The declared refresh (`<meta http-equiv=refresh>`, `Refresh` header)
     /// still to come; taken when due or canceled.
     pub refresh: Option<crate::refresh::Refresh>,
-    /// A refresh was declared (later declarations are ignored, even after
-    /// the first was canceled).
-    refresh_declared: bool,
+    /// The delay of the last refresh that counted (also after it was
+    /// canceled): see [`Self::declare_refresh`].
+    refresh_declared: Option<std::time::Duration>,
     /// The `load` event fired: declared refreshes start their timer at once.
     pub(crate) completely_loaded: bool,
     pub(crate) services: EngineServices,
@@ -780,7 +780,7 @@ impl DocState {
             activated_at: None,
             activated_before: false,
             refresh: None,
-            refresh_declared: false,
+            refresh_declared: None,
             completely_loaded: false,
             services: parts.services,
             out: parts.out,
@@ -1485,7 +1485,11 @@ impl DocState {
             let Some(node) = fragment.node else { continue };
             let is_frame = self.doc.element(node).is_some_and(|e| {
                 e.namespace == Namespace::Html
-                    && (e.is_frame() || matches!(self.doc.embedded(node), Some(Embedded::Frame(_))))
+                    && (e.is_frame()
+                        || matches!(
+                            self.doc.embedded(node),
+                            Some(Embedded::Frame(_) | Embedded::Svg(_))
+                        ))
             });
             if !is_frame || matches!(fragment.kind, FragmentKind::Text(_)) {
                 continue;
@@ -1987,6 +1991,17 @@ impl DocState {
                     self.check_picture(parent);
                 }
             }
+            ("source", "width" | "height") => {
+                let parent = self.doc.node(element).parent();
+                let imgs: Vec<NodeId> = parent
+                    .into_iter()
+                    .flat_map(|p| self.doc.children(p))
+                    .filter(|&c| self.doc.element(c).is_some_and(|e| e.is("img")))
+                    .collect();
+                for img in imgs {
+                    self.doc.touch_attribute(img, "width");
+                }
+            }
             ("script", "src") => self.script_candidate(element),
             ("style", "media" | "type") => self.sheets_dirty = true,
             ("link", "rel" | "href" | "media" | "type" | "disabled") => {
@@ -2392,7 +2407,9 @@ impl DocState {
                         };
                         self.image_changed(node);
                         // A poster is not the `<video>`'s resource: no event.
-                        if self.doc.element(node).is_some_and(|e| !e.is("video")) {
+                        // (An SVG document has the event of its frame.)
+                        let document = matches!(self.doc.embedded(node), Some(Embedded::Svg(_)));
+                        if !document && self.doc.element(node).is_some_and(|e| !e.is("video")) {
                             self.tasks.push_back(Task::Event(
                                 EventTarget::Node(node),
                                 DomEvent::simple(event, false, false),
@@ -2634,8 +2651,12 @@ impl DocState {
                 }
                 continue;
             }
-            let wanted =
-                images::element_source(&self.doc, img, &self.media, self.services.style.as_ref());
+            let style = self.services.style.as_ref();
+            if is_img {
+                let source = images::picture_source(&self.doc, img, &self.media, style);
+                self.doc.set_size_source(img, source);
+            }
+            let wanted = images::element_source(&self.doc, img, &self.media, style);
             let earlier = self
                 .detached_images
                 .remove(&img)
@@ -2680,7 +2701,7 @@ impl DocState {
                 self.images.insert(img, image);
                 self.doc.set_image_density(img, density);
                 self.image_changed(img);
-                if !is_video {
+                if !is_video && !matches!(self.doc.embedded(img), Some(Embedded::Svg(_))) {
                     self.tasks.push_back(Task::Event(
                         EventTarget::Node(img),
                         DomEvent::simple("load", false, false),
@@ -3207,7 +3228,7 @@ impl DocState {
 
     /// After the document was installed: the `Refresh` response header, then
     /// the parser-inserted `<meta http-equiv=refresh>` elements in tree order
-    /// (the first valid declaration wins).
+    /// (see [`Self::declare_refresh`] for several).
     pub fn scan_refresh(&mut self, header: Option<&str>) {
         if let Some(content) = header {
             self.declare_refresh(content);
@@ -3221,7 +3242,7 @@ impl DocState {
 
     /// A connected `<meta>` (parsed or inserted by script).
     fn meta_inserted(&mut self, meta: NodeId) {
-        if self.refresh_declared || self.error_page {
+        if self.error_page {
             return;
         }
         let Some(el) = self.doc.element(meta) else {
@@ -3299,14 +3320,15 @@ impl DocState {
     }
 
     fn declare_refresh(&mut self, content: &str) {
-        if self.refresh_declared {
-            return;
-        }
         let Some(mut refresh) = crate::refresh::parse(content, &self.doc.url, &self.doc.base_url())
         else {
             return;
         };
-        self.refresh_declared = true;
+        // (A later one counts unless it would come after the earlier.)
+        if self.refresh_declared.is_some_and(|d| refresh.delay > d) {
+            return;
+        }
+        self.refresh_declared = Some(refresh.delay);
         if self.completely_loaded {
             refresh.arm(std::time::Instant::now());
         }
@@ -4937,7 +4959,16 @@ impl ScriptHost for DocState {
 
     fn drag_file_types(&self) -> Vec<String> {
         self.file_drag.as_ref().map_or_else(Vec::new, |d| {
-            d.files.iter().map(|f| f.mime.clone()).collect()
+            // (A folder is one of them, without a type.)
+            let mut folders = HashSet::new();
+            let types = d
+                .files
+                .iter()
+                .filter_map(|f| match f.relative_path.split_once('/') {
+                    None => Some(f.mime.clone()),
+                    Some((folder, _)) => folders.insert(folder).then(String::new),
+                });
+            types.collect()
         })
     }
 

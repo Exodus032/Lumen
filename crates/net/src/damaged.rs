@@ -384,7 +384,8 @@ lumen_damage::checks! {
             // Text, a message in two parts around a ping, 16-bit length, close.
             [&b"\x81\x02hi\x01\x02ab\x89\x01p\x80\x01c\x82\x7E\x00\x80"[..], &[9; 128], b"\x88\x04\x03\xE8ok"].concat(),
         ])
-        .memory(8)
+        // (A message may be 16 MiB; its frame says so before it comes.)
+        .memory(24)
         .quick(5000)
         .run(socket::read_messages);
     event_stream => Check::texts(&["\u{FEFF}id: 1\r\nevent: a\rdata: x\ndata:y\n\nretry: 100\n: c\n\ndata\n\n"])

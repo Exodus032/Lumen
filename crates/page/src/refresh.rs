@@ -1,6 +1,7 @@
 //! Declarative refresh: `<meta http-equiv="refresh" content="5; url=…">` and
 //! the HTTP `Refresh` header (HTML §4.2.5.3 "shared declarative refresh
-//! steps"). The first declaration of a document wins; the refresh comes due
+//! steps"). Of several the one due first counts, of those the last (Chrome); it
+//! comes due
 //! `delay` after the document has completely loaded (or after the
 //! declaration, when it appears later) and becomes a replacing navigation
 //! (`OpenUrl { disposition: CurrentTabReplace }`). The pending refresh lives
