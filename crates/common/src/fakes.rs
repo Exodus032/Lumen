@@ -465,6 +465,8 @@ pub struct StillSurface {
     pub serial: AtomicU64,
     pub state: ControlsState,
     pub untouched: bool,
+    /// How often somebody asked for the frame.
+    pub asked: AtomicU64,
 }
 
 impl StillSurface {
@@ -485,6 +487,7 @@ impl StillSurface {
 
 impl VideoSurface for StillSurface {
     fn current_frame(&self) -> Option<ImageRef> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
         self.frame.clone()
     }
 

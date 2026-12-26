@@ -34,11 +34,14 @@ pub struct Idle {
 impl Idle {
     /// Whether the player should hold no decoder now.
     pub fn rests(&mut self, now: Instant, use_: Use) -> bool {
-        // A paused video needs no decoder to be looked at, only to go on.
-        if !use_.playing && self.resting {
+        let looked_at = use_.playing && use_.read;
+        // A paused video needs no decoder to be looked at, only to go on; one
+        // that plays unseen needs none because others wait no more.
+        let same = self.since.is_some_and(|(_, p)| p == use_.playing);
+        if self.resting && (!use_.playing || (same && !looked_at)) {
             return true;
         }
-        if use_.playing && use_.read {
+        if looked_at {
             self.since = None;
         }
         let start = match self.since {
@@ -49,9 +52,9 @@ impl Idle {
             }
         };
         let limit = match (use_.playing, use_.visible) {
-            (true, _) => UNREAD,
             (false, true) => PAUSED,
-            (false, false) if use_.wanted => Duration::ZERO,
+            (_, false) if use_.wanted && !looked_at => Duration::ZERO,
+            (true, _) => UNREAD,
             (false, false) => PAUSED_UNSEEN,
         };
         self.resting = now.duration_since(start) >= limit;
@@ -94,5 +97,15 @@ mod tests {
         };
         assert!(!Idle::default().rests(start, wanted(true)));
         assert!(Idle::default().rests(start, wanted(false)));
+        // One that plays unseen too, until somebody looks.
+        let plays = |read| Use {
+            wanted: true,
+            ..video(true, false, read)
+        };
+        let mut idle = Idle::default();
+        assert!(!idle.rests(at(0.0), plays(true)));
+        assert!(idle.rests(at(0.1), plays(false)));
+        assert!(idle.rests(at(0.2), video(true, false, false)));
+        assert!(!idle.rests(at(0.3), plays(true)));
     }
 }

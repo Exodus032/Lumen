@@ -116,6 +116,8 @@ mod audio;
 mod base64;
 mod cache_store;
 mod canvas;
+#[allow(unsafe_code)]
+mod code;
 mod code_cache;
 mod codec;
 mod codecs;
