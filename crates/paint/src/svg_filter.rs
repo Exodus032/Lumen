@@ -6,6 +6,8 @@ use std::sync::Arc;
 use lumen_common::filter::SvgFilter;
 use resvg::{tiny_skia, usvg};
 
+use crate::codec::{embedded_images, unless_it_panics};
+
 /// Filter the premultiplied RGBA buffer `buf` (`w`×`h`), whose pixel (0, 0)
 /// is `at` of the page (its px, `scale` pixels each).
 pub(crate) fn apply(
@@ -19,16 +21,17 @@ pub(crate) fn apply(
         let markup = filter.document((w, h), at, scale, "layer")?;
         let options = usvg::Options {
             image_href_resolver: usvg::ImageHrefResolver {
-                resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+                resolve_data: embedded_images(),
                 resolve_string: Box::new(move |href, _| {
                     (href == "layer").then(|| usvg::ImageKind::PNG(png.clone()))
                 }),
             },
             ..usvg::Options::default()
         };
-        let tree = usvg::Tree::from_str(&markup, &options).ok()?;
+        let tree = unless_it_panics(|| usvg::Tree::from_str(&markup, &options))?.ok()?;
         let mut out = tiny_skia::Pixmap::new(w as u32, h as u32)?;
-        resvg::render(&tree, tiny_skia::Transform::identity(), &mut out.as_mut());
+        let same = tiny_skia::Transform::identity();
+        unless_it_panics(|| resvg::render(&tree, same, &mut out.as_mut()))?;
         Some(out)
     });
     // A filter in error leaves the box as it is.

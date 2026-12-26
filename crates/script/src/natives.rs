@@ -125,62 +125,49 @@ pub(crate) fn private_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 }
 
 /// The builtins `messaging.js` uses, as they are before page script runs.
-pub(crate) fn primordials<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-    let mut opts = EvalOptions::default();
-    opts.filename = Some("lumen:primordials".to_owned());
-    ctx.eval_with_options(include_str!("primordials.js"), opts)
+pub(crate) fn primordials<'js>(
+    ctx: &Ctx<'js>,
+    cache: Option<(&crate::code::CodeCache, u32)>,
+) -> Result<Object<'js>> {
+    let source = include_str!("primordials.js");
+    Object::from_value(crate::code::run_own(
+        ctx,
+        cache,
+        "primordials",
+        source,
+        true,
+        None,
+    )?)
 }
 
 /// Evaluate the lazy chunk `name` (see [`eval_private`]).
 pub(crate) fn eval_chunk<'js>(
     ctx: &Ctx<'js>,
+    cache: Option<(&crate::code::CodeCache, u32)>,
     name: &str,
     internals: Object<'js>,
     natives: Object<'js>,
 ) -> Result<Object<'js>> {
     let source =
         chunk_source(name).ok_or_else(|| type_err(ctx, &format!("unknown chunk {name}")))?;
-    eval_private(ctx, name, minify(source), internals, natives)
+    eval_private(ctx, cache, name, &minify(source), internals, natives)
 }
 
 /// Evaluate `source` with `{ I, N }` (the realm's internals and native
 /// object) as its top-level `this`: page script, which may already have
 /// replaced any global or builtin, has no way to observe the hand-over.
-///
-/// `unsafe` (`PLAN.md` §2.1): rquickjs cannot evaluate with a chosen `this`.
-#[allow(unsafe_code)]
 pub(crate) fn eval_private<'js>(
     ctx: &Ctx<'js>,
+    cache: Option<(&crate::code::CodeCache, u32)>,
     name: &str,
-    source: String,
+    source: &str,
     internals: Object<'js>,
     natives: Object<'js>,
 ) -> Result<Object<'js>> {
-    use rquickjs::qjs;
     let this = private_object(ctx)?;
     this.set("I", internals)?;
     this.set("N", natives)?;
-    let mut code = source.into_bytes();
-    let len = code.len();
-    code.push(0);
-    let file = std::ffi::CString::new(format!("lumen:{name}")).unwrap_or_default();
-    // SAFETY: `ctx` is live and its runtime lock held; `code` and `file` are
-    // NUL-terminated and outlive the call; `this` is only borrowed by it. The
-    // result is an owned value or the exception marker, which owns nothing.
-    let value = unsafe {
-        let ret = qjs::JS_EvalThis(
-            ctx.as_raw().as_ptr(),
-            this.as_raw(),
-            code.as_ptr().cast(),
-            len as _,
-            file.as_ptr(),
-            qjs::JS_EVAL_TYPE_GLOBAL as i32,
-        );
-        if qjs::JS_IsException(ret) {
-            return Err(rquickjs::Error::Exception);
-        }
-        Value::from_raw(ctx.clone(), ret)
-    };
+    let value = crate::code::run_own(ctx, cache, name, source, false, Some(this.as_value()))?;
     Object::from_value(value)
 }
 
@@ -3965,7 +3952,12 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     def!("timerClear", |sh, id: u32| sh.timers.borrow_mut().clear(id));
     def!("rafWanted", |sh, wanted: bool| sh.raf_wanted.set(wanted));
     // --- resize and intersection observers (observe.rs) ---------------------------------------
-    def!("roObserve", |sh, ctx: Ctx<'js>, observer: u32, raw: u32, kind: u8| -> Result<()> {
+    def!("roObserve", |sh,
+                       ctx: Ctx<'js>,
+                       observer: u32,
+                       raw: u32,
+                       kind: u8|
+     -> Result<()> {
         use crate::observe::BoxKind;
         let (id, shape) = sh.with_doc(|d| -> Result<_> {
             let id = node(&ctx, d, raw)?;
@@ -3982,7 +3974,10 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     // (Both give the nodes no longer observed.)
     def!("roUnobserve", |sh, observer: u32, raw: Opt<u32>| sh
         .observers
-        .unobserve_size(observer, raw.0.map(|r| NodeId::from_index(r as usize))));
+        .unobserve_size(
+            observer,
+            raw.0.map(|r| NodeId::from_index(r as usize))
+        ));
     // Targets that left the document are held until the next look.
     def!("observersHold", |sh| sh.observers.hold());
     // What was seen and not told yet: when, and the rows.
@@ -4020,7 +4015,11 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             delay,
         ));
     });
-    def!("ioObserve", |sh, ctx: Ctx<'js>, observer: u32, raw: u32| -> Result<bool> {
+    def!("ioObserve", |sh,
+                       ctx: Ctx<'js>,
+                       observer: u32,
+                       raw: u32|
+     -> Result<bool> {
         let (id, shape) = sh.with_doc(|d| -> Result<_> {
             let id = node(&ctx, d, raw)?;
             Ok((id, crate::observe::is_shape(d, id)))
@@ -4029,7 +4028,10 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     });
     def!("ioUnobserve", |sh, observer: u32, raw: Opt<u32>| sh
         .observers
-        .unobserve_sight(observer, raw.0.map(|r| NodeId::from_index(r as usize))));
+        .unobserve_sight(
+            observer,
+            raw.0.map(|r| NodeId::from_index(r as usize))
+        ));
     // `performance.now()` keeps running inside a task (busy-wait loops and
     // schedulers' deadline checks); timers use the turn's pinned clock.
     def!("now", |sh| sh.since_origin(std::time::Instant::now()));
@@ -4624,7 +4626,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{shown}' in a new window because the request was made outside a user gesture."), None);
             return 0.0;
         }
-        if sh.dismissal.get().is_some() {
+        if sh.goes_away() {
             return 0.0;
         }
         let opened = sh
@@ -4644,7 +4646,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
                 sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{url}' in a new window because the request was made outside a user gesture."), None);
                 return false;
             }
-            if sh.dismissal.get().is_some() {
+            if sh.goes_away() {
                 return false;
             }
             let initiator = sh.navigation_initiator();
@@ -4676,7 +4678,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             return Err(dom_err(
                 &ctx,
                 "DataCloneError",
-                "The history state object is larger than 64 KiB.",
+                "The history state object is too large.",
             ));
         }
         let current = sh.doc_url();
@@ -4777,7 +4779,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             return Err(dom_err(
                 &ctx,
                 "DataCloneError",
-                "The navigation state object is larger than 64 KiB.",
+                "The navigation state object is too large.",
             ));
         }
         let state: Option<std::sync::Arc<str>> = json.map(Into::into);
@@ -5294,7 +5296,7 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
                    natives: Object<'js>|
      -> Result<Object<'js>> {
         let _ = &sh;
-        eval_chunk(&ctx, &name, internals, natives)
+        eval_chunk(&ctx, crate::code::cache(&sh), &name, internals, natives)
     });
     // Form-control natives, built on first use (see `forms.rs`).
     def!("forms", |sh, ctx: Ctx<'js>| -> Result<Object<'js>> {

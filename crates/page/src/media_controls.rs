@@ -62,7 +62,10 @@ impl DocState {
     /// The controls of a media element that take the keyboard focus. With
     /// nothing to play its buttons are disabled.
     fn media_stops(&mut self, element: NodeId) -> Vec<MediaPart> {
-        let playable = self.videos.contains_key(&element);
+        let named = |n| self.doc.element(n).is_some_and(|e| e.has_attr("src"));
+        let playable = self.videos.contains_key(&element)
+            || named(element)
+            || self.doc.children(element).any(named);
         let Some(layout) = self.media_layout(element) else {
             return Vec::new();
         };
@@ -129,8 +132,12 @@ impl Engine {
         self.with_script(|ctx| ctx.media_control(element, action));
     }
 
-    /// Activate a button of the controls.
+    /// Activate a button of the controls (without a source they are off).
     fn media_button(&mut self, element: NodeId, part: MediaPart) {
+        let state = self.state();
+        if !state.is_some_and(|s| s.borrow().videos.contains_key(&element)) {
+            return;
+        }
         let action = match part {
             MediaPart::Play => MediaControl::TogglePlay,
             MediaPart::Mute => MediaControl::ToggleMute,

@@ -129,6 +129,8 @@ pub struct VideoFragment {
 /// How a [`Widget::Bar`] is filled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarFill {
+    /// Indeterminate: a block that goes to and fro.
+    Busy,
     /// The accent color (`<progress>`).
     Accent,
     /// A `<meter>` by its value.
@@ -265,7 +267,7 @@ impl Fragment {
 /// `v` cut to the 1/64 px grid (Chrome's `LayoutUnit`), tolerating the
 /// error of `f32` sums.
 pub fn layout_unit(v: f32) -> f32 {
-    (v * 64.0 + 0.05).floor() / 64.0
+    crate::geom::floor(v * 64.0 + 0.05) / 64.0
 }
 
 /// Width of the classic scrollbar Lumen paints (Chrome on Windows reserves
@@ -946,9 +948,9 @@ impl LayoutTree {
         );
         let p = &f.style.padding;
         let basis = parent.map(|a| {
-                let a = &self.fragments[a];
-                a.exact_rect().width - a.border.horizontal() - a.padding.horizontal()
-            });
+            let a = &self.fragments[a];
+            a.exact_rect().width - a.border.horizontal() - a.padding.horizontal()
+        });
         // The fragment's padding is snapped; the value it came from is
         // within a pixel (a table cell's or a control's own is not).
         let padding = |spec: Lp, used: f32| {
@@ -1525,7 +1527,11 @@ impl LayoutTree {
                 *slot = u32::MAX;
             }
         }
-        let _ = self.sticky_deltas(parent, sticky);
+        if sticky_any {
+            let _ = self.sticky_deltas(parent, sticky);
+        } else {
+            sticky.clear();
+        }
         // Trans**lations**: painting moves content by the negative of the
         // offsets, and by sticky displacements.
         let fixed = self.viewport_fixed();
@@ -1547,6 +1553,11 @@ impl LayoutTree {
                 (child[p], abs[p], fix[p])
             };
             let is_box = !matches!(f.kind, FragmentKind::Text(_));
+            if !is_box && f.children.is_empty() {
+                // Text goes with the box it is in.
+                own[i] = pc;
+                continue;
+            }
             let fixed_here = fixed.as_ref().is_some_and(|v| v[i]);
             // Only the fixed subtree's root ignores its ancestors' inner
             // scroll offsets; inside it (dialogs, popup menus) scroll

@@ -29,9 +29,7 @@ use winit::event_loop::EventLoopProxy;
 use winit::window::CursorIcon;
 
 use super::app_windows::WindowRequest;
-use super::{
-    App, Hit, UserEvent, automation_enabled,
-};
+use super::{App, Hit, UserEvent, automation_enabled};
 use crate::caret::PxRect;
 use crate::damage::{Live, PageShown, list_damage, page_regions};
 use crate::share::{self, Outcome, Picker, Source};

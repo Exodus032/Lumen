@@ -18,12 +18,13 @@
 #![forbid(unsafe_code)]
 
 mod builder;
+mod busy;
 pub mod canvas;
 mod codec;
 mod raster;
-mod scale;
 #[cfg(windows)]
 pub mod remote;
+mod scale;
 mod svg_filter;
 
 use std::fmt;

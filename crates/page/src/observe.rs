@@ -3,8 +3,8 @@
 //! otherwise), what they see of this document's boxes, and where a frame's
 //! document is in the tab.
 
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
 use lumen_common::dom::NodeId;
@@ -89,7 +89,12 @@ impl DocState {
         })
     }
 
-    fn frame_sight(&mut self, element: NodeId, same_origin: bool, cover: bool) -> Option<FrameSight> {
+    fn frame_sight(
+        &mut self,
+        element: NodeId,
+        same_origin: bool,
+        cover: bool,
+    ) -> Option<FrameSight> {
         self.with_boxes(std::iter::once(element), |boxes, scene, _| {
             boxes.frame(scene, element, same_origin, cover)
         })

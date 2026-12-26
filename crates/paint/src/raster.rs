@@ -2132,7 +2132,8 @@ impl Ctx<'_> {
         let over = |d: &mut u8, c: u16| *d = (c + ((u16::from(*d) * rest + 255) >> 8)) as u8;
         let data = self.pixmap.data_mut();
         for y in area.y0 as usize..area.y1 as usize {
-            let row = &mut data[(y * width + area.x0 as usize) * 4..(y * width + area.x1 as usize) * 4];
+            let row =
+                &mut data[(y * width + area.x0 as usize) * 4..(y * width + area.x1 as usize) * 4];
             let (wide, last) = row.as_chunks_mut::<16>();
             for px in wide {
                 for (d, &c) in px.iter_mut().zip(&own) {
@@ -3324,6 +3325,11 @@ impl Ctx<'_> {
         if rect.is_empty() || !opacity.is_finite() || opacity <= 0.0 {
             return;
         }
+        // (Whoever asks a surface for its picture says that somebody looks:
+        // a decoder would run for a video far below the screen.)
+        if self.map(rect).bounds().intersect(clip.rect).is_empty() {
+            return;
+        }
         let fitted = |(width, height): (u32, u32)| {
             object_fit_rect(*rect, (width as f32, height as f32), fit, position)
         };
@@ -3384,15 +3390,18 @@ impl Ctx<'_> {
             Color::rgba(0, 0, 0, alpha(150.0)),
             &CornerRadii::ZERO,
         );
-        let white = Color::rgba(255, 255, 255, alpha(235.0));
         let dim = Color::rgba(255, 255, 255, alpha(110.0));
+        let white = match state.idle {
+            true => dim,
+            false => Color::rgba(255, 255, 255, alpha(235.0)),
+        };
         // The progress and volume sliders, filled up to their value.
         let played = if state.duration.is_finite() && state.duration > 0.0 {
             (state.position / state.duration).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
-        let loud = if state.muted {
+        let loud = if state.muted || state.idle {
             0.0
         } else {
             state.volume.clamp(0.0, 1.0) as f32
@@ -3407,6 +3416,9 @@ impl Ctx<'_> {
             let filled = Rect::new(track.x, track.y, track.width * fraction, track.height);
             if filled.width > 0.0 {
                 self.rect(clip, &filled, white, &CornerRadii::ZERO);
+            }
+            if state.idle {
+                continue;
             }
             let knob = Rect::new(track.x + track.width * fraction - 3.0, cy - 3.0, 6.0, 6.0);
             self.rect(clip, &knob, white, &CornerRadii::uniform(3.0));
@@ -5019,7 +5031,8 @@ fn blur_reduced(buf: &mut [u8], w: usize, h: usize, sigma: f32, step: usize) {
     let variance = (sigma / step_f).powi(2) - 0.25;
     // Three boxes of odd widths whose variances add up to it.
     let ideal = (4.0 * variance + 1.0).sqrt();
-    let narrow = (((ideal - 1.0) / 2.0) as usize).max(1);
+    // (Wider ones change nothing more, and their sums must fit.)
+    let narrow = (((ideal - 1.0) / 2.0) as usize).clamp(1, 4096);
     let wl = (2 * narrow + 1) as f32;
     let narrow_boxes = ((12.0 * variance - 3.0 * wl * wl - 12.0 * wl - 9.0) / (-4.0 * wl - 4.0))
         .round()

@@ -5,16 +5,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use lumen_common::dom::NodeId as DomId;
-use lumen_common::geom::{EdgeSizes, Edges, Point, Rect, Size};
+use lumen_common::geom::{EdgeSizes, Edges, Point, Rect, Size, round};
 use lumen_common::layout::{
     Backdrop, Fragment, FragmentId, FragmentKind, GridTracks, LayoutTree, PositionedGlyph,
     TextControlGeometry, TextFragment, VideoFragment, layout_unit, overflow_areas,
 };
 use lumen_common::style::{
-    BorderStyle, ComputedStyle, ContainerSize, ContainerType, CornerRadius, Direction, Display,
-    FlexDirection, GapRule, ListStyleType, Overflow, Position,
+    BorderStyle, Color, ColorScheme, ComputedStyle, ContainerSize, ContainerType, CornerRadius,
+    Direction, Display, FlexDirection, GapRule, ListStyleType, Overflow, Position,
 };
-use lumen_common::text::FontMetrics;
 use taffy::NodeId;
 
 use crate::columns::{ColumnData, ColumnMap};
@@ -320,7 +319,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn push(&mut self, parent: Option<FragmentId>, fragment: Fragment) -> FragmentId {
+    pub(crate) fn push(&mut self, parent: Option<FragmentId>, fragment: Fragment) -> FragmentId {
         let id = self.frags.push(fragment);
         if let Some(p) = parent {
             self.frags.get_mut(p).children.push(id);
@@ -451,6 +450,12 @@ impl<'a> Emitter<'a> {
         match &kind {
             BoxKind::Inline(ic) => self.emit_lines(ic, frag, cx, cy, content_w),
             BoxKind::Control(cb) => self.emit_control(cb, frag, origin, &layout),
+            BoxKind::Math(math) => {
+                // (On its own line it is in the middle.)
+                let block = self.tree.nodes[idx].style.display == Display::Block;
+                let room = if block { content_w - math.width } else { 0.0 };
+                self.emit_math(math, frag, cx + (room / 2.0).max(0.0), cy + math.ascent);
+            }
             BoxKind::Columns(cd) if self.colmap.is_none() => {
                 self.emit_columns(cd, frag, origin, &layout, &children);
             }
@@ -937,6 +942,35 @@ impl<'a> Emitter<'a> {
             self.emit_rows(list, cb.scroll.y, frag, cx, cy, content_w, content_h);
             return;
         }
+        if !cb.ticks.is_empty() {
+            let mut style = ComputedStyle::inherit_from(&self.frags.get_mut(frag).style);
+            style.background_color = match style.color_scheme {
+                ColorScheme::Light => Color::rgb(0x10, 0x10, 0x10),
+                ColorScheme::Dark => Color::WHITE,
+            };
+            let style = Arc::new(style);
+            // (Chrome's places: a little before the middle of the thumb.)
+            const THUMB: f32 = 16.0;
+            for &at in &cb.ticks {
+                let at = if cb.rtl { 1.0 - at } else { at };
+                let x = cx + THUMB / 2.0 - 3.0 + (content_w - THUMB).max(0.0) * at;
+                self.push(
+                    Some(frag),
+                    Fragment {
+                        node: None,
+                        style: style.clone(),
+                        rect: Rect::new(x.floor(), (cy + content_h / 2.0).floor() + 7.0, 1.0, 4.0),
+                        border: EdgeSizes::ZERO,
+                        padding: EdgeSizes::ZERO,
+                        kind: FragmentKind::Box,
+                        margin: EdgeSizes::ZERO,
+                        sub: [0; 4],
+                        children: Vec::new(),
+                    },
+                );
+            }
+            return;
+        }
         let text_h = cb.inner.map_or(cb.strut.line_height, |i| {
             self.tree.node(i).layout.size.height
         });
@@ -1232,7 +1266,7 @@ impl<'a> Emitter<'a> {
         cx: f32,
         content_w: f32,
     ) {
-        let a = marker.shaped.metrics.ascent.round() as i32;
+        let a = marker.shaped.metrics.ascent.round().min(1e7) as i32;
         let offset = a * 2 / 3;
         let size = ((offset + 1) / 2) as f32;
         let gap = (offset + 7) as f32;
@@ -1429,7 +1463,7 @@ impl<'a> Emitter<'a> {
             // `text-overflow: ellipsis`.
             let mut line_text: Vec<FragmentId> = Vec::new();
             let mut line_right = 0.0f32;
-            let mut last_text: Option<(Option<DomId>, Arc<ComputedStyle>, FontMetrics, f32)> = None;
+            let mut last_text: Option<(u32, f32)> = None;
             let mut last_text_parent = ifc;
             for k in line.start..crate::inline::shown_end(res, line) {
                 let p = res.pieces[res.visual_at(k as usize)];
@@ -1506,7 +1540,7 @@ impl<'a> Emitter<'a> {
                         let shift = r.shift + res.delta(ic, li, r.parent);
                         let (dx, dy) = res.rel(r.parent);
                         let text_baseline = baseline - shift + dy;
-                        last_text = Some((Some(r.dom), r.style.clone(), r.metrics, text_baseline));
+                        last_text = Some((run, text_baseline));
                         last_text_parent = parent;
                         let bytes = r.text.as_bytes();
                         let (g0, g1) = (r.glyph_at(s.start as usize), r.glyph_at(end as usize));
@@ -1626,8 +1660,10 @@ impl<'a> Emitter<'a> {
             if let Some(e) = &ic.ellipsis
                 && !line_text.is_empty()
                 && (clamp_end || line_right > cx + content_w + 0.5)
-                && let Some((node, style, metrics, text_baseline)) = last_text.clone()
+                && let Some((run, text_baseline)) = last_text
             {
+                let last = &texts[run as usize];
+                let (node, style, metrics) = (Some(last.dom), last.style.clone(), last.metrics);
                 let edge = cx + content_w;
                 // It follows the last character that fits beside it.
                 let limit = edge - e.width + 0.01;
@@ -1922,14 +1958,14 @@ pub(crate) fn snap(f: &mut Fragment) {
         && t.turn % 2 != 0
     {
         // A size with a middle that turns whole px into whole px.
-        let w = r.width.round();
-        let h = r.height.round();
+        let w = round(r.width);
+        let h = round(r.height);
         let h = if (w + h) % 2.0 == 0.0 { h } else { h + 1.0 };
         let (cx, cy) = (r.x + r.width / 2.0, r.y + r.height / 2.0);
-        f.rect = Rect::new((cx - w / 2.0).round(), (cy - h / 2.0).round(), w, h);
+        f.rect = Rect::new(round(cx - w / 2.0), round(cy - h / 2.0), w, h);
         let dx = f.rect.x + w / 2.0 - cx;
         let dy = f.rect.y + h / 2.0 - cy;
-        let baseline = (t.baseline + dy).round();
+        let baseline = round(t.baseline + dy);
         for g in &mut t.glyphs {
             g.x += dx;
             g.y += baseline - t.baseline;
@@ -1943,7 +1979,7 @@ pub(crate) fn snap(f: &mut Fragment) {
     f.sub = sub_pixels(&exact, &f.rect);
     if let FragmentKind::Text(t) = &mut f.kind {
         let dx = f.rect.x - r.x;
-        let baseline = t.baseline.round();
+        let baseline = round(t.baseline);
         let dy = baseline - t.baseline;
         t.baseline = baseline;
         for g in &mut t.glyphs {
@@ -1962,7 +1998,7 @@ pub(crate) fn sub_pixels(r: &Rect, snapped: &Rect) -> [i8; 4] {
         x0 + layout_unit(r.width) - snapped.max_x(),
         y0 + layout_unit(r.height) - snapped.max_y(),
     ]
-    .map(|d| (d * 64.0).round() as i8)
+    .map(|d| round(d * 64.0) as i8)
 }
 
 /// A border box `r` with border `b` and padding `p`, every edge on whole CSS
@@ -1972,11 +2008,8 @@ pub(crate) fn sub_pixels(r: &Rect, snapped: &Rect) -> [i8; 4] {
 /// depending on the box's fractional position (style snaps widths to device
 /// pixels, e.g. 1px → 0.8 CSS px at 125 %).
 pub(crate) fn snap_box(r: Rect, b: EdgeSizes, p: EdgeSizes) -> (Rect, EdgeSizes, EdgeSizes) {
-    let (x0, y0) = (r.x.round(), r.y.round());
-    let (x1, y1) = (
-        (r.x + r.width).round().max(x0),
-        (r.y + r.height).round().max(y0),
-    );
+    let (x0, y0) = (round(r.x), round(r.y));
+    let (x1, y1) = (round(r.x + r.width).max(x0), round(r.y + r.height).max(y0));
     let bl = (x0 + snap_width(b.left)).min(x1);
     let bt = (y0 + snap_width(b.top)).min(y1);
     let br = (x1 - snap_width(b.right)).max(bl);
@@ -1988,17 +2021,17 @@ pub(crate) fn snap_box(r: Rect, b: EdgeSizes, p: EdgeSizes) -> (Rect, EdgeSizes,
         bottom: y1 - bb,
     };
     let padding = EdgeSizes {
-        left: ((r.x + b.left + p.left).round() - bl).max(0.0),
-        top: ((r.y + b.top + p.top).round() - bt).max(0.0),
-        right: (br - (r.x + r.width - b.right - p.right).round()).max(0.0),
-        bottom: (bb - (r.y + r.height - b.bottom - p.bottom).round()).max(0.0),
+        left: (round(r.x + b.left + p.left) - bl).max(0.0),
+        top: (round(r.y + b.top + p.top) - bt).max(0.0),
+        right: (br - round(r.x + r.width - b.right - p.right)).max(0.0),
+        bottom: (bb - round(r.y + r.height - b.bottom - p.bottom)).max(0.0),
     };
     (Rect::new(x0, y0, x1 - x0, y1 - y0), border, padding)
 }
 
 /// A border width on whole CSS px: rounded, but at least 1 px when non-zero.
 pub(crate) fn snap_width(w: f32) -> f32 {
-    if w > 0.0 { w.round().max(1.0) } else { 0.0 }
+    if w > 0.0 { round(w).max(1.0) } else { 0.0 }
 }
 
 /// The padding and content boxes of a box at absolute `origin` as its

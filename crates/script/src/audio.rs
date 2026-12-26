@@ -82,6 +82,11 @@ impl Drop for AudioNatives {
 }
 
 impl AudioNatives {
+    /// Whether one of the contexts makes a sound.
+    pub(crate) fn audible(&self) -> bool {
+        self.contexts.borrow().values().any(|c| c.audible())
+    }
+
     /// What the user hears of the contexts.
     pub(crate) fn set_muted(&self, muted: bool) {
         let offline = self.offline_contexts.borrow();
@@ -349,8 +354,13 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
         h.contexts.borrow_mut().insert(id, context);
         if offline {
             h.offline_contexts.borrow_mut().insert(id);
-        } else if sh.media.borrow().muted {
-            h.send(id, AudioCommand::SetMuted { muted: true });
+        } else {
+            if sh.media.borrow().muted {
+                h.send(id, AudioCommand::SetMuted { muted: true });
+            }
+            if let (Some(context), Some(waker)) = (h.context(id), &*sh.waker.borrow()) {
+                context.watch_sound(waker.clone());
+            }
         }
         id
     });

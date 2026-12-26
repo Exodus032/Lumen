@@ -167,7 +167,6 @@ fn is_text(f: &Fragment) -> bool {
     matches!(f.kind, FragmentKind::Text(_))
 }
 
-
 /// The own fragments of elements in one layout.
 #[derive(Default)]
 pub struct BoxIndex {
@@ -278,9 +277,8 @@ impl BoxIndex {
             (border.height - f.border.vertical() - padding.vertical() - bar_y).max(0.0),
         );
         let dpr = scene.device_pixel_ratio;
-        let device = |from: f32, length: f32| {
-            ((from + length) * dpr).round() - (from * dpr).round()
-        };
+        let device =
+            |from: f32, length: f32| ((from + length) * dpr).round() - (from * dpr).round();
         BoxSizes {
             content,
             border: border.size(),
@@ -498,7 +496,13 @@ impl BoxIndex {
     }
 
     /// Where the document in the frame `element` is in the tab.
-    pub fn frame(&mut self, scene: &Scene<'_>, element: NodeId, same: bool, cover: bool) -> Option<FrameSight> {
+    pub fn frame(
+        &mut self,
+        scene: &Scene<'_>,
+        element: NodeId,
+        same: bool,
+        cover: bool,
+    ) -> Option<FrameSight> {
         let i = self.get(element)?;
         self.parents(scene.tree);
         let f = &scene.tree.fragments[i];
@@ -529,7 +533,10 @@ impl BoxIndex {
         Some(match &scene.frame {
             None => own,
             Some(outer) => FrameSight {
-                scale: Size::new(scale.width * outer.scale.width, scale.height * outer.scale.height),
+                scale: Size::new(
+                    scale.width * outer.scale.width,
+                    scale.height * outer.scale.height,
+                ),
                 offset: outer.outward(&content).origin(),
                 tab: outer.tab,
                 same_origin: same && outer.same_origin,

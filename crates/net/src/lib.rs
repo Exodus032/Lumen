@@ -38,10 +38,10 @@
 //!   directories as an HTML listing), `about:blank` and `about:newtab`.
 //! * A bounded in-memory LRU cache (8 MiB total budget, `GET` only) honouring
 //!   `Cache-Control`/`Expires`, `Vary` and [`CacheMode`].
-//! * With a proxy (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`) everything goes
-//!   through it: HTTP over ureq's HTTP/1.1, WebSockets through a tunnel
-//!   (`proxy.rs`), no HTTP/3, WebRTC only over TURN relays reached through
-//!   it by TCP or TLS.
+//! * With a proxy (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`, [`use_proxy`];
+//!   `route.rs` says which one for whom) everything goes through it: HTTP over
+//!   ureq's HTTP/1.1, WebSockets through a tunnel (`proxy.rs`), no HTTP/3,
+//!   WebRTC only over TURN relays reached through it by TCP or TLS.
 //!
 //! When a response carries no `Content-Type`, one is sniffed from the body
 //! (image magic bytes, HTML signatures, otherwise `text/plain`) and added.
@@ -54,6 +54,7 @@ mod certs;
 mod cookie;
 #[cfg(test)]
 mod damaged;
+mod doh;
 mod h2;
 #[cfg(test)]
 mod h2_loopback;
@@ -66,6 +67,7 @@ mod proxy;
 mod quic;
 #[cfg(test)]
 mod quic_loopback;
+mod route;
 mod sniff;
 mod socket;
 mod tcp;
@@ -93,8 +95,10 @@ use crate::cache::MemoryCache;
 pub use crate::certs::Shown as ShownCertificate;
 pub use crate::cookie::CookieIn;
 use crate::cookie::Jar;
+pub use crate::doh::{secure_dns_address, use_secure_dns};
 use crate::hsts::Hsts;
 pub use crate::quic::random_bytes;
+use crate::route::Routes;
 
 /// Maximum (decoded) body size of any response: 32 MiB.
 pub const BODY_LIMIT: usize = 32 * 1024 * 1024;
@@ -122,7 +126,7 @@ pub struct NetFetcher {
     anonymous: OnceLock<ureq::Agent>,
     /// TLS for both agents and HTTP/3, and the HTTP/2 connection pool.
     tcp: Arc<tcp::Tcp>,
-    proxy: Option<ureq::Proxy>,
+    routes: Arc<Routes>,
     rtc: lumen_rtc::Rtc,
     /// [`H3_TIMEOUT`] except in tests.
     h3_timeout: Duration,
@@ -162,60 +166,59 @@ impl Default for NetFetcher {
     }
 }
 
-/// See [`use_proxy`].
-static PROXY: OnceLock<ureq::Proxy> = OnceLock::new();
+/// How to reach the servers.
+pub enum ProxyConfig {
+    /// Through `server` (`http://host:port`, `https:`, `socks4:`, `socks4a:`,
+    /// `socks5:`) but for the hosts `bypass` names, as Windows writes them.
+    Server { server: String, bypass: String },
+    /// As the setup script at the address says.
+    Script {
+        address: Url,
+        compile: lumen_common::proxy_script::Compile,
+    },
+}
 
-/// Have the fetchers made from now on go through the proxy at `server`
-/// (`http://host:port`, `https:`, `socks4:`, `socks4a:`, `socks5:`) but for
-/// the hosts in `direct` (`host`, `*.domain`, `10.*`), unless the environment
-/// names one.
-pub fn use_proxy(server: &str, direct: &[&str]) -> Result<()> {
-    let bad = |e: &dyn std::fmt::Display| Error::Other(format!("not a proxy: {e}"));
-    let url = Url::parse(server).map_err(|e| bad(&e))?;
-    let protocol = match url.scheme() {
-        "http" => ureq::ProxyProtocol::Http,
-        "https" => ureq::ProxyProtocol::Https,
-        "socks4" => ureq::ProxyProtocol::Socks4,
-        "socks4a" => ureq::ProxyProtocol::Socks4A,
-        // (It finds the hosts itself, as in Chrome.)
-        "socks5" => ureq::ProxyProtocol::Socks5h,
-        other => return Err(bad(&other)),
+/// See [`use_proxy`].
+static ROUTES: OnceLock<Arc<Routes>> = OnceLock::new();
+
+/// Have the fetchers made from now on go where `config` says, unless the
+/// environment names a proxy.
+pub fn use_proxy(config: ProxyConfig) -> Result<()> {
+    let routes = match config {
+        ProxyConfig::Server { server, bypass } => Routes::fixed(&server, &bypass)?,
+        ProxyConfig::Script { address, compile } => Routes::script(address, compile),
     };
-    let mut proxy = ureq::Proxy::builder(protocol).host(url.host_str().unwrap_or_default());
-    if let Some(port) = url.port_or_known_default() {
-        proxy = proxy.port(port);
-    }
-    if !url.username().is_empty() {
-        let plain = |s: &str| {
-            let bytes = lumen_common::net::percent_decode(s.as_bytes());
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        proxy = proxy.username(&plain(url.username()));
-        if let Some(password) = url.password() {
-            proxy = proxy.password(&plain(password));
-        }
-    }
-    let proxy = direct.iter().fold(proxy, |p, host| p.no_proxy(host));
-    let _ = PROXY.set(proxy.build().map_err(|e| bad(&e))?);
+    let _ = ROUTES.set(Arc::new(routes));
     Ok(())
 }
 
 impl NetFetcher {
     /// Create the fetcher (cheap: no connections are opened until first use).
     pub fn new() -> NetFetcher {
-        let proxy = ureq::Proxy::try_from_env().or_else(|| PROXY.get().cloned());
-        NetFetcher::with_tcp(Arc::new(tcp::Tcp::new()), proxy)
+        let routes = match ureq::Proxy::try_from_env() {
+            Some(proxy) => Arc::new(Routes::from(Some(proxy))),
+            None => ROUTES.get().cloned().unwrap_or_default(),
+        };
+        NetFetcher::with_routes(Arc::new(tcp::Tcp::new()), routes)
     }
 
-    fn with_tcp(tcp: Arc<tcp::Tcp>, proxy: Option<ureq::Proxy>) -> NetFetcher {
+    fn with_tcp(tcp: Arc<tcp::Tcp>, routes: impl Into<Routes>) -> NetFetcher {
+        NetFetcher::with_routes(tcp, Arc::new(routes.into()))
+    }
+
+    fn with_routes(tcp: Arc<tcp::Tcp>, routes: Arc<Routes>) -> NetFetcher {
         NetFetcher {
-            agent: new_agent(&tcp, proxy.clone(), false),
+            agent: new_agent(&tcp, false),
             anonymous: OnceLock::new(),
-            rtc: proxy.clone().map_or_else(Default::default, |proxy| {
-                lumen_rtc::Rtc::through(proxy::tunnel(proxy, Arc::clone(&tcp)))
-            }),
+            rtc: match routes.always_direct() {
+                true => Default::default(),
+                false => {
+                    let tunnel = proxy::tunnel(Arc::clone(&routes), Arc::clone(&tcp));
+                    lumen_rtc::Rtc::through(tunnel)
+                }
+            },
             tcp,
-            proxy,
+            routes,
             h3_timeout: H3_TIMEOUT,
             cache: Mutex::default(),
             cookie_file: None,
@@ -423,8 +426,7 @@ impl NetFetcher {
     }
 
     fn anonymous(&self) -> &ureq::Agent {
-        self.anonymous
-            .get_or_init(|| new_agent(&self.tcp, self.proxy.clone(), true))
+        self.anonymous.get_or_init(|| new_agent(&self.tcp, true))
     }
 
     /// The cache entry `request` uses at the current hop of `walk`. Entries
@@ -662,8 +664,24 @@ impl NetFetcher {
     /// over the origin's HTTP/2 connection when its server speaks `h2`,
     /// otherwise over HTTP/1.1.
     fn send(&self, x: &Exchange<'_>, buffered: bool) -> Result<Hop> {
-        self.send_once(x, buffered).map_err(|error| {
-            let proxied = self.proxy.is_some();
+        let ways = self.routes.of(x.url);
+        let last = ways.len() - 1;
+        for (i, proxy) in ways.into_iter().enumerate() {
+            match self.send_by(x, buffered, proxy.as_ref()) {
+                Err(Error::Connection(NetCode::ProxyConnectionFailed)) if i < last => {
+                    if let Some(proxy) = proxy {
+                        self.routes.avoid(proxy);
+                    }
+                }
+                result => return result,
+            }
+        }
+        Err(Error::Connection(NetCode::ProxyConnectionFailed))
+    }
+
+    fn send_by(&self, x: &Exchange<'_>, buffered: bool, by: Option<&ureq::Proxy>) -> Result<Hop> {
+        self.send_once(x, buffered, by).map_err(|error| {
+            let proxied = by.is_some();
             match &error {
                 Error::Connection(NetCode::CertInvalid) => {
                     let host = x.url.host_str().unwrap_or_default();
@@ -693,7 +711,7 @@ impl NetFetcher {
         })
     }
 
-    fn send_once(&self, x: &Exchange<'_>, buffered: bool) -> Result<Hop> {
+    fn send_once(&self, x: &Exchange<'_>, buffered: bool, by: Option<&ureq::Proxy>) -> Result<Hop> {
         for (name, value) in &x.headers {
             HeaderName::from_bytes(name.as_bytes())
                 .map(drop)
@@ -705,14 +723,16 @@ impl NetFetcher {
                 })
                 .map_err(|e| Error::Other(format!("invalid request: {e}")))?;
         }
-        if buffered && let Some(hop) = self.try_h3(x) {
+        // (A proxy takes no UDP.)
+        if buffered
+            && by.is_none()
+            && let Some(hop) = self.try_h3(x)
+        {
             return Ok(hop);
         }
         let key = match (x.url.host_str(), x.url.port_or_known_default()) {
             (Some(host), Some(port))
-                if x.url.scheme() == "https"
-                    && self.tcp.http2_enabled()
-                    && self.proxy.is_none() =>
+                if x.url.scheme() == "https" && self.tcp.http2_enabled() && by.is_none() =>
             {
                 Some(tcp::PoolKey {
                     host: host
@@ -730,7 +750,7 @@ impl NetFetcher {
         {
             return Ok(hop);
         }
-        match self.send_h1(x) {
+        match self.send_h1(x, by) {
             // ureq's new connection came back `h2` and joined the pool.
             Err(ureq::Error::Other(e)) if e.is::<tcp::UseHttp2>() => {
                 let hop = match &key {
@@ -837,7 +857,11 @@ impl NetFetcher {
     }
 
     /// One HTTP/1.1 exchange through ureq.
-    fn send_h1(&self, x: &Exchange<'_>) -> std::result::Result<Hop, ureq::Error> {
+    fn send_h1(
+        &self,
+        x: &Exchange<'_>,
+        by: Option<&ureq::Proxy>,
+    ) -> std::result::Result<Hop, ureq::Error> {
         let agent = if x.anonymous {
             self.anonymous()
         } else {
@@ -861,8 +885,8 @@ impl NetFetcher {
             builder = builder.header(name, value);
         }
         let result = match x.body {
-            Some(body) => agent.run(builder.body(body)?),
-            None => agent.run(builder.body(())?),
+            Some(body) => run(agent, builder.body(body)?, by),
+            None => run(agent, builder.body(())?, by),
         };
         if *LOG_REQUESTS {
             match &result {
@@ -1394,7 +1418,7 @@ impl Fetcher for NetFetcher {
             jar: Arc::clone(&self.jar),
             prefs: Arc::clone(&self.prefs),
             tcp: Arc::clone(&self.tcp),
-            proxy: self.proxy.clone(),
+            routes: Arc::clone(&self.routes),
         };
         Ok(socket::websocket(request, profile))
     }
@@ -1437,9 +1461,24 @@ pub(crate) fn blocks_cookies(prefs: Prefs, client: &Client, url: &Url) -> bool {
 
 /// A ureq agent with the fetcher's configuration (own pool and jar; TLS
 /// connections through `tcp`, see `tcp.rs`).
-fn new_agent(tcp: &Arc<tcp::Tcp>, proxy: Option<ureq::Proxy>, anonymous: bool) -> ureq::Agent {
+fn run(
+    agent: &ureq::Agent,
+    request: ureq::http::Request<impl ureq::AsSendBody>,
+    by: Option<&ureq::Proxy>,
+) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    match by {
+        Some(proxy) => {
+            let request = agent.configure_request(request);
+            agent.run(request.proxy(Some(proxy.clone())).build())
+        }
+        None => agent.run(request),
+    }
+}
+
+fn new_agent(tcp: &Arc<tcp::Tcp>, anonymous: bool) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
-        .proxy(proxy)
+        // (Each request says which.)
+        .proxy(None)
         .http_status_as_error(false)
         // Redirects are followed by `NetFetcher::follow`.
         .max_redirects(0)
@@ -1453,7 +1492,7 @@ fn new_agent(tcp: &Arc<tcp::Tcp>, proxy: Option<ureq::Proxy>, anonymous: bool) -
     ureq::Agent::with_parts(
         config,
         tcp::Connector::new(Arc::clone(tcp), anonymous),
-        ureq::unversioned::resolver::DefaultResolver::default(),
+        tcp::Resolver,
     )
 }
 
@@ -1778,6 +1817,7 @@ fn map_ureq_error(error: ureq::Error) -> Error {
     let code = match &error {
         ureq::Error::HostNotFound => Some(NetCode::NameNotResolved),
         ureq::Error::Rustls(e) => code_of(e),
+        ureq::Error::ConnectProxyFailed(_) => Some(NetCode::TunnelConnectionFailed),
         ureq::Error::Io(e) if !matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
             code_of(e)
         }
@@ -1818,16 +1858,12 @@ impl NetFetcher {
     }
 
     /// One exchange over HTTP/3 when the origin advertised an `h3`
-    /// alternative service. `None` when it is not eligible (a proxy takes
-    /// no UDP) or the QUIC
+    /// alternative service. `None` when it is not eligible or the QUIC
     /// attempt failed (the caller then uses TCP); a failure also clears the
     /// alternative service so the next request does not pay the timeout
     /// again.
     fn try_h3(&self, x: &Exchange<'_>) -> Option<Hop> {
-        if !matches!(x.method, Method::Get | Method::Head)
-            || x.url.scheme() != "https"
-            || self.proxy.is_some()
-        {
+        if !matches!(x.method, Method::Get | Method::Head) || x.url.scheme() != "https" {
             return None;
         }
         let alt = self.alt_svc().get(x.partition, x.url, Instant::now())?;

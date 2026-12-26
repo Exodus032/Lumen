@@ -99,8 +99,47 @@ pub(crate) fn byte_offset(text: &str, unit: u32) -> usize {
     text.len()
 }
 
+/// The nodes below `id` as they are shown: with shadow trees, and slots with
+/// what is in them, but without what pseudo-elements add.
+pub(crate) fn shown_below(doc: &Document, id: NodeId) -> Box<dyn Iterator<Item = NodeId> + '_> {
+    if !doc.has_shadow_roots() {
+        return Box::new(doc.descendants(id));
+    }
+    let added =
+        move |n: NodeId| doc.is_generated(n) || doc.ancestors(n).any(|a| doc.is_generated(a));
+    Box::new(doc.flat_descendants(id).filter(move |&n| !added(n)))
+}
+
+/// The one after `node` in the same place, as shown; `None`: the last there.
+fn shown_sibling(doc: &Document, node: NodeId) -> Option<NodeId> {
+    if doc.has_shadow_roots()
+        && let Some(slot) = doc.assigned_slot(node)
+    {
+        return doc.assigned_nodes(slot).skip_while(|&n| n != node).nth(1);
+    }
+    doc.node(node).next_sibling()
+}
+
+/// Where `node` is shown; for what is not in a slot, where it is.
+fn shown_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
+    if doc.has_shadow_roots() && !doc.is_generated(node) {
+        if let Some(slot) = doc.assigned_slot(node) {
+            return Some(slot);
+        }
+        let parent = doc.node(node).parent()?;
+        return doc.shadow_host(parent).or(Some(parent));
+    }
+    doc.node(node).parent()
+}
+
 fn index_in_parent(doc: &Document, node: NodeId) -> u32 {
     let mut i = 0;
+    if doc.has_shadow_roots()
+        && let Some(slot) = doc.assigned_slot(node)
+    {
+        let before = doc.assigned_nodes(slot).take_while(|&n| n != node);
+        return before.count() as u32;
+    }
     let mut n = node;
     while let Some(p) = doc.node(n).prev_sibling() {
         i += 1;
@@ -113,9 +152,9 @@ fn index_in_parent(doc: &Document, node: NodeId) -> u32 {
 fn path(doc: &Document, node: NodeId) -> Vec<u32> {
     let mut out = Vec::new();
     let mut n = node;
-    while doc.node(n).parent().is_some() {
+    while let Some(parent) = shown_parent(doc, n) {
         out.push(index_in_parent(doc, n));
-        n = doc.node(n).parent().unwrap_or(n);
+        n = parent;
     }
     out.reverse();
     out
@@ -137,17 +176,19 @@ pub(crate) fn compare(doc: &Document, a: Boundary, b: Boundary) -> Ordering {
 fn skip_subtree(doc: &Document, node: NodeId) -> Option<NodeId> {
     let mut n = node;
     loop {
-        if let Some(s) = doc.node(n).next_sibling() {
+        if let Some(s) = shown_sibling(doc, n) {
             return Some(s);
         }
-        n = doc.node(n).parent()?;
+        n = shown_parent(doc, n)?;
     }
 }
 
 fn next_in_tree(doc: &Document, node: NodeId) -> Option<NodeId> {
-    doc.node(node)
-        .first_child()
-        .or_else(|| skip_subtree(doc, node))
+    let first = match doc.shadow_root(node) {
+        Some(root) => doc.node(root).first_child(),
+        None => (doc.assigned_nodes(node).next()).or_else(|| doc.node(node).first_child()),
+    };
+    first.or_else(|| skip_subtree(doc, node))
 }
 
 fn child_at(doc: &Document, parent: NodeId, index: u32) -> Option<NodeId> {
@@ -356,13 +397,13 @@ impl DocState {
         let has_text = |d: NodeId| doc.text(d).is_some_and(|t| !t.is_empty());
         let last_text = |n: NodeId| {
             std::iter::once(n)
-                .chain(doc.descendants(n))
+                .chain(shown_below(doc, n))
                 .filter(|&d| has_text(d))
                 .last()
         };
         let first_text = |n: NodeId| {
             std::iter::once(n)
-                .chain(doc.descendants(n))
+                .chain(shown_below(doc, n))
                 .find(|&d| has_text(d))
         };
         let children: Vec<NodeId> = doc.children(at.node).collect();
@@ -444,9 +485,7 @@ impl DocState {
                 })
             };
             let block = nearest_block(at.node)?;
-            let texts: Vec<NodeId> = self
-                .doc
-                .descendants(block)
+            let texts: Vec<NodeId> = shown_below(&self.doc, block)
                 .filter(|&d| self.doc.text(d).is_some_and(|t| !t.is_empty()))
                 .collect();
             let k = texts.iter().position(|&t| t == at.node)?;
@@ -641,8 +680,7 @@ impl DocState {
             .collect();
         let doc = &self.doc;
         // Rendered text nodes in tree order with their text.
-        let nodes: Vec<NodeId> = doc
-            .descendants(NodeId::ROOT)
+        let nodes: Vec<NodeId> = shown_below(doc, NodeId::ROOT)
             .filter(|n| rendered.contains(n) && self.selectable(*n))
             .collect();
         let at = self.text_position(at)?;
@@ -1212,6 +1250,12 @@ impl Engine {
             (caret, in_control, selectable, st.selection)
         };
         state.borrow_mut().selection_drag = None;
+        // The selected text may be dragged: a press alone puts the caret there
+        // once it is released.
+        if draggable && count == 1 && self.on_selection(pos).is_some() {
+            self.pointer.caret_on_release = true;
+            return;
+        }
         if in_control {
             self.apply_user_selection(None);
             return;
@@ -1224,14 +1268,8 @@ impl Engine {
             return;
         };
         if count == 1 {
-            let target = state
-                .borrow()
-                .doc
-                .ancestors(at.node)
-                .find(|&n| state.borrow().doc.element(n).is_some())
-                .unwrap_or(element);
             let prevented = self.dispatch(
-                EventTarget::Node(target),
+                EventTarget::Node(at.node),
                 DomEvent {
                     event_type: "selectstart",
                     bubbles: true,
@@ -1266,6 +1304,37 @@ impl Engine {
         self.apply_user_selection(selection);
     }
 
+    /// The place in the text at `pos` if that is on the highlight of the
+    /// selection.
+    pub(crate) fn on_selection(&self, pos: Point) -> Option<Boundary> {
+        let state = self.state()?;
+        let st = state.borrow();
+        let sel = st.selection.filter(|s| !s.is_collapsed())?;
+        let c = st.caret_at(pos, self.scroll)?;
+        let (start, end) = sel.ordered(&st.doc);
+        let inside = {
+            compare(&st.doc, start, c) != Ordering::Greater
+                && compare(&st.doc, c, end) != Ordering::Greater
+                && {
+                    // On the highlight, not just between its ends in
+                    // tree order (a click beside the text of a line).
+                    let mut spans = Vec::new();
+                    let frags = st.text_fragments();
+                    let colors = |n: NodeId| st.selection_colors(Some(n));
+                    st.range_spans(start, end, true, &frags, &colors, &mut spans);
+                    let p = st.layout.hit_test_detail(pos, self.scroll);
+                    p.is_some_and(|h| {
+                        spans.iter().any(|s| {
+                            s.fragment as usize == h.fragment.index()
+                                && h.local.x >= s.x0
+                                && h.local.x <= s.x1
+                        })
+                    })
+                }
+        };
+        inside.then_some(c)
+    }
+
     /// Secondary press: outside the selected text it moves the caret there
     /// (the context menu then is not about the selection), inside it keeps
     /// the selection.
@@ -1274,35 +1343,13 @@ impl Engine {
         let Some(state) = self.state() else { return };
         let next = {
             let st = state.borrow();
-            let Some(sel) = st.selection.filter(|s| !s.is_collapsed()) else {
-                return;
-            };
-            let caret = st.caret_at(pos, self.scroll);
-            let (start, end) = sel.ordered(&st.doc);
-            let inside = caret.is_some_and(|c| {
-                compare(&st.doc, start, c) != Ordering::Greater
-                    && compare(&st.doc, c, end) != Ordering::Greater
-                    && {
-                        // On the highlight, not just between its ends in
-                        // tree order (a click beside the text of a line).
-                        let mut spans = Vec::new();
-                        let frags = st.text_fragments();
-                        let colors = |n: NodeId| st.selection_colors(Some(n));
-                        st.range_spans(start, end, true, &frags, &colors, &mut spans);
-                        let p = st.layout.hit_test_detail(pos, self.scroll);
-                        p.is_some_and(|h| {
-                            spans.iter().any(|s| {
-                                s.fragment as usize == h.fragment.index()
-                                    && h.local.x >= s.x0
-                                    && h.local.x <= s.x1
-                            })
-                        })
-                    }
-            });
-            if inside {
+            if st.selection.is_none_or(|s| s.is_collapsed()) {
                 return;
             }
-            caret.map(PageSelection::caret)
+            if self.on_selection(pos).is_some() {
+                return;
+            }
+            st.caret_at(pos, self.scroll).map(PageSelection::caret)
         };
         self.apply_user_selection(next);
     }
@@ -1446,6 +1493,12 @@ impl Engine {
 
     /// Primary button released: the drag selection ends.
     pub(crate) fn selection_mouse_up(&mut self) {
+        if std::mem::take(&mut self.pointer.caret_on_release)
+            && let Some(state) = self.state()
+        {
+            let caret = state.borrow().caret_at(self.pointer.pos, self.scroll);
+            self.apply_user_selection(caret.map(PageSelection::caret));
+        }
         if let Some(state) = self.state() {
             state.borrow_mut().selection_drag = None;
         }

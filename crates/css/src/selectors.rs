@@ -106,7 +106,9 @@ pub(crate) enum Simple {
     Enabled,
     /// `:paused`.
     Paused,
-    /// `:read-only`: any element without `READ_WRITE`.
+    /// `:read-write`: `READ_WRITE`, or inside an editing host.
+    ReadWrite,
+    /// `:read-only`: any other element.
     ReadOnly,
     Required,
     Optional,
@@ -946,7 +948,7 @@ fn parse_pseudo(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Pseudo> {
                 "enabled" => Simple::Enabled,
                 "target-current" => state(ElementState::TARGET_CURRENT),
                 "-internal-wrapped" => state(ElementState::WRAPPED),
-                "read-write" => state(ElementState::READ_WRITE),
+                "read-write" => Simple::ReadWrite,
                 "read-only" => Simple::ReadOnly,
                 "placeholder-shown" => state(ElementState::PLACEHOLDER_SHOWN),
                 "default" => state(ElementState::DEFAULT),
@@ -1347,7 +1349,8 @@ impl<'a> MatchCtx<'a> {
                 (is_form_control(el) || el.name == "::scroll-button")
                     && !el.state.contains(ElementState::DISABLED)
             }
-            Simple::ReadOnly => !el.state.contains(ElementState::READ_WRITE),
+            Simple::ReadWrite => self.is_read_write(el, id),
+            Simple::ReadOnly => !self.is_read_write(el, id),
             Simple::Required => is_input_like(el) && el.has_attr("required"),
             Simple::Optional => is_input_like(el) && !el.has_attr("required"),
             Simple::Paused => {
@@ -1425,6 +1428,20 @@ impl<'a> MatchCtx<'a> {
         });
         self.anchor.set(prev);
         found
+    }
+
+    fn is_read_write(&self, el: &ElementData, id: NodeId) -> bool {
+        if el.state.contains(ElementState::READ_WRITE) || is_form_control(el) {
+            return el.state.contains(ElementState::READ_WRITE);
+        }
+        let host = |n| {
+            let v = self.doc.element(n)?.attr("contenteditable")?;
+            Some(!v.eq_ignore_ascii_case("false"))
+        };
+        std::iter::once(id)
+            .chain(self.doc.ancestors(id))
+            .find_map(host)
+            .unwrap_or(false)
     }
 
     fn match_nth(&self, n: &Nth, id: NodeId) -> bool {
@@ -1654,6 +1671,24 @@ impl Selector {
             }
         }
         key
+    }
+
+    /// The tags the subject has one of, when an `:is()` of it says so.
+    pub fn subject_tags(&self) -> Option<Vec<&str>> {
+        self.compounds[0].iter().find_map(|s| {
+            let Simple::Is(list) = s else { return None };
+            let mut tags = Vec::with_capacity(list.len());
+            for sel in list {
+                let tag = sel.compounds[0].iter().find_map(|s| match s {
+                    Simple::Tag { lower, .. } => Some(&**lower),
+                    _ => None,
+                })?;
+                if !tags.contains(&tag) {
+                    tags.push(tag);
+                }
+            }
+            (!tags.is_empty()).then_some(tags)
+        })
     }
 
     /// True if the selector can never match (e.g. an unsupported

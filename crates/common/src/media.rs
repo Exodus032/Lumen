@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::dom::{Document, NodeId};
 use crate::geom::Rect;
@@ -232,6 +232,42 @@ pub struct ControlsState {
     pub captions: bool,
     /// The control drawn with a focus ring.
     pub focused: Option<MediaPart>,
+    /// There is nothing to play: the bar is grey.
+    pub idle: bool,
+}
+
+/// What a media element with controls shows before it has a source.
+struct NoSource;
+
+impl VideoSurface for NoSource {
+    fn current_frame(&self) -> Option<ImageRef> {
+        None
+    }
+
+    fn serial(&self) -> u64 {
+        0
+    }
+
+    fn video_size(&self) -> Option<(u32, u32)> {
+        None
+    }
+
+    fn controls(&self) -> ControlsState {
+        ControlsState {
+            paused: true,
+            volume: 1.0,
+            idle: true,
+            ..ControlsState::default()
+        }
+    }
+}
+
+/// The surface of media elements without a source: only their bar shows.
+pub fn no_source() -> VideoSurfaceRef {
+    static SURFACE: OnceLock<VideoSurfaceRef> = OnceLock::new();
+    SURFACE
+        .get_or_init(|| VideoSurfaceRef(Arc::new(NoSource)))
+        .clone()
 }
 
 /// `Arc<dyn VideoSurface>` with pointer equality (fragments and display items
@@ -892,6 +928,12 @@ pub trait AudioContextHandle: Send + Sync {
     /// Queue a graph/state command (never blocks).
     fn send(&self, command: AudioCommand);
     fn state(&self) -> AudioContextState;
+    /// It has made a sound within the last second. `changed` is called on
+    /// another thread whenever that changes ([`Self::watch_sound`]).
+    fn audible(&self) -> bool {
+        false
+    }
+    fn watch_sound(&self, _changed: Arc<dyn Fn() + Send + Sync>) {}
     /// Output-clock time in seconds; frozen while suspended or closed.
     fn current_time(&self) -> f64;
     fn sample_rate(&self) -> f64;

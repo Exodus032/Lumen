@@ -103,7 +103,7 @@ impl App {
         {
             let now = self.window_place();
             // (It stays on its screen.)
-            let area = sys::work_area(now.x, now.y);
+            let area = sys::work_area(now);
             let to = fit(
                 *asked,
                 area.unwrap_or([0, 0, i32::MAX / 2, i32::MAX / 2]),
@@ -184,6 +184,12 @@ mod tests {
         assert_eq!(fit(at(210, 130, 9999, 9999)), (0, 0, 2048, 1104));
         assert_eq!(fit(at(-500, -500, 300, 300)), (0, 0, 300, 300));
         assert_eq!(fit(at(9999, 9999, 300, 300)), (1748, 804, 300, 300));
+        // On a screen to the left of the first, half as dense again.
+        let left = |p| super::fit(p, [-2880, -200, 2880, 1560], smallest(1.5));
+        let p = left(at(-2000, -100, 400, 300));
+        assert_eq!((p.x, p.y, p.width, p.height), (-2000, -100, 400, 300));
+        let p = left(at(100, 1500, 20, 20));
+        assert_eq!((p.x, p.y, p.width, p.height), (-267, 1210, 267, 150));
     }
 
     #[test]

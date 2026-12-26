@@ -413,7 +413,10 @@ impl Live {
                     let (list, scroll, _) = content.snapshot();
                     live.frames.push(FrameLive {
                         serial,
-                        live: list.as_deref().map(|l| Live::of(l, now)).unwrap_or_default(),
+                        live: list
+                            .as_deref()
+                            .map(|l| Live::of(l, now))
+                            .unwrap_or_default(),
                         list,
                         scroll,
                     });
@@ -482,7 +485,9 @@ impl Live {
                 DisplayItem::PopFixed => fixed = fixed.saturating_sub(1),
                 DisplayItem::Video { rect, surface, .. } => {
                     // (Not drawn yet: a redraw is coming.)
-                    let Some(old) = videos.next() else { return false };
+                    let Some(old) = videos.next() else {
+                        return false;
+                    };
                     if *old != (surface_id(surface), surface.serial())
                         && (fixed > 0 || rect.intersects(&view))
                     {
@@ -490,7 +495,9 @@ impl Live {
                     }
                 }
                 DisplayItem::Frame { rect, content } => {
-                    let Some(old) = frames.next() else { return false };
+                    let Some(old) = frames.next() else {
+                        return false;
+                    };
                     if (fixed > 0 || rect.intersects(&view))
                         && let (Some(list), scroll, _) = content.snapshot()
                         && old.live.moved(&list, seen_in(rect, scroll))
@@ -507,7 +514,12 @@ impl Live {
     /// When an animated image in `view` (document px) changes next, and
     /// whether one already did: the shell repaints only then, so finished
     /// animations and those out of view cost nothing.
-    pub fn images_due(&self, list: &DisplayList, view: Rect, now: Instant) -> (bool, Option<Instant>) {
+    pub fn images_due(
+        &self,
+        list: &DisplayList,
+        view: Rect,
+        now: Instant,
+    ) -> (bool, Option<Instant>) {
         let (mut due, mut next) = (false, None::<Instant>);
         if self.images.is_empty() && self.frames.is_empty() {
             return (due, next);
@@ -781,8 +793,8 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    use lumen_common::style::Color;
     use lumen_common::display::{CornerRadii, FrameContentRef, ImageTiling};
+    use lumen_common::style::Color;
 
     use super::*;
 
@@ -903,7 +915,8 @@ mod tests {
         assert_eq!(regions, [px(18, 398), px(698, 398)]);
         // Many of them end up in few areas, which cover all.
         let dots = |on: f32| {
-            let dot = |i: usize| rect_item((i % 8) as f32 * 95.0, (i / 8) as f32 * 95.0, 5.0 + on, 5.0);
+            let dot =
+                |i: usize| rect_item((i % 8) as f32 * 95.0, (i / 8) as f32 * 95.0, 5.0 + on, 5.0);
             list((0..48).map(dot).collect())
         };
         let (old, new) = (dots(0.0), dots(1.0));
@@ -915,7 +928,8 @@ mod tests {
         assert!(regions.len() <= MAX_REGIONS);
         for i in 0..48u32 {
             let (x, y) = (i % 8 * 95, i / 8 * 95);
-            let holds = |r: &PxRect| r.x <= x && r.y <= y && r.x + r.w >= x + 6 && r.y + r.h >= y + 5;
+            let holds =
+                |r: &PxRect| r.x <= x && r.y <= y && r.x + r.w >= x + 6 && r.y + r.h >= y + 5;
             assert!(regions.iter().any(holds), "{x},{y}");
         }
     }
@@ -936,7 +950,11 @@ mod tests {
         let mut items = old.items.clone();
         items[1] = rect_item(10.0, 10.0, 20.0, 30.0);
         let shown = |d: Damage| d.settle(&old, Point::ZERO).unwrap();
-        assert!(shown(list_damage(&old, &list(items))).iter().all(|r| *r == layer));
+        assert!(
+            shown(list_damage(&old, &list(items)))
+                .iter()
+                .all(|r| *r == layer)
+        );
         // Also with items more or less.
         let mut items = old.items.clone();
         items.insert(1, rect_item(10.0, 10.0, 20.0, 30.0));
@@ -967,9 +985,17 @@ mod tests {
         };
         let (old, new) = (list(items(20.0)), list(items(21.0)));
         // Scrolled so that the first is under the fixed header.
-        let rects = list_damage(&old, &new).settle(&new, Point::new(0.0, 120.0)).unwrap();
-        assert!(rects.contains(&Rect::new(90.0, 0.0, 210.0, 50.0)), "{rects:?}");
-        assert!(rects.contains(&Rect::new(500.0, 20.0, 21.0, 20.0)), "{rects:?}");
+        let rects = list_damage(&old, &new)
+            .settle(&new, Point::new(0.0, 120.0))
+            .unwrap();
+        assert!(
+            rects.contains(&Rect::new(90.0, 0.0, 210.0, 50.0)),
+            "{rects:?}"
+        );
+        assert!(
+            rects.contains(&Rect::new(500.0, 20.0, 21.0, 20.0)),
+            "{rects:?}"
+        );
     }
 
     #[test]
@@ -1232,6 +1258,9 @@ mod tests {
         assert!(changed.iter().all(|r| r.height == 10.0), "{changed:?}");
         // Scrolled: all of it.
         content.set_scroll(Point::new(0.0, 60.0));
-        assert_eq!(areas(live.damage(&page, now)), [Rect::new(100.0, 200.0, 300.0, 250.0)]);
+        assert_eq!(
+            areas(live.damage(&page, now)),
+            [Rect::new(100.0, 200.0, 300.0, 250.0)]
+        );
     }
 }

@@ -116,6 +116,8 @@ mod audio;
 mod base64;
 mod cache_store;
 mod canvas;
+#[allow(unsafe_code)]
+mod code;
 mod code_cache;
 mod codec;
 mod codecs;
@@ -143,6 +145,7 @@ mod natives;
 mod net;
 mod observe;
 mod offsets;
+mod pac;
 mod permissions;
 mod pixels;
 mod precompile;
@@ -185,6 +188,7 @@ use lumen_common::script::{ScriptContext, ScriptHost, ScriptService};
 use lumen_common::{EngineServices, Url};
 
 /// Re-exports of the service worker entry points.
+pub use pac::proxy_script;
 pub use sw::{ServiceWorkerFetcher, ServiceWorkerHost, ServiceWorkers};
 
 /// Per-context resource limits (`PLAN.md` §8.1).

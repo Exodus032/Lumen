@@ -177,6 +177,8 @@ class EventTarget {
   }
 }
 tag(EventTarget, 'EventTarget');
+// (Scripts replace it.)
+const listen = EventTarget.prototype.addEventListener;
 function handlerEntry(t, type, create) {
   let hs = t[HS];
   if (!hs) {
@@ -194,7 +196,7 @@ function handlerEntry(t, type, create) {
         if (fn.call(t, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) === true) ev.preventDefault();
       } else if (fn.call(t, ev) === false) ev.preventDefault();
     };
-    EventTarget.prototype.addEventListener.call(t, type, h.l);
+    listen.call(t, type, h.l);
     hs.set(type, h);
   }
   return h;
@@ -333,7 +335,7 @@ function loadChunk(name) {
 const evaluate = eval;
 // (`lateHandlers`: only pages show their handler attributes to scripts that
 // inspect a prototype; here `handlerProxy` alone serves them.)
-const I = { __proto__: null, lateHandlers() {}, NativeFunction: Function, assign: Object.assign, KEY, EV, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null };
+const I = { __proto__: null, listen, unlisten: EventTarget.prototype.removeEventListener, lateHandlers() {}, NativeFunction: Function, assign: Object.assign, KEY, EV, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null };
 // Names a chunk defines on first use, so only workers that use them pay.
 const lazy = (chunk, names) => {
   for (const k of names.split(' ')) {

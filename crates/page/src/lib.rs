@@ -81,6 +81,7 @@
 
 #![forbid(unsafe_code)]
 
+mod a11y;
 mod address;
 mod autofill;
 mod boxes;

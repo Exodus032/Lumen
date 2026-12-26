@@ -2327,6 +2327,26 @@ fn video(
     }
 }
 
+/// Asking wakes the decoder of a video.
+#[test]
+fn videos_outside_the_drawn_area_are_not_asked_for_their_frame() {
+    let frame = Arc::new(DecodedImage::raster(1, 1, vec![255, 0, 0, 255]));
+    let surface = || Arc::new(StillSurface::new(Some(frame.clone()), Some((1, 1))));
+    let (seen, below) = (surface(), surface());
+    let at = |y: f32, surface: &Arc<StillSurface>| {
+        video(
+            Rect::new(0.0, y, 4.0, 4.0),
+            VideoSurfaceRef(surface.clone()),
+            None,
+            ObjectFit::Contain,
+            ControlsBar::None,
+        )
+    };
+    render(vec![at(0.0, &seen), at(5000.0, &below)], 8, 8);
+    let asked = |s: &StillSurface| s.asked.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!((asked(&seen), asked(&below)), (1, 0));
+}
+
 #[test]
 fn video_contain_letterboxes_the_frame() {
     let frame = Arc::new(DecodedImage::raster(

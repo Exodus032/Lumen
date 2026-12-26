@@ -14,8 +14,8 @@ use lumen_common::layout::{
     Fragment, FragmentId, FragmentKind, LayoutTree, PositionedGlyph, TextFragment, Widget,
 };
 use lumen_common::style::{
-    BlendMode, BorderStyle, Color, ColorStop, ComputedStyle, CornerRadius, Display, FilterOp, Float,
-    Gradient, GradientKind, LinearDirection, MaskImage, Overflow, Position, Visibility,
+    BlendMode, BorderStyle, Color, ColorStop, ComputedStyle, CornerRadius, Display, FilterOp,
+    Float, Gradient, GradientKind, LinearDirection, MaskImage, Overflow, Position, Visibility,
 };
 use lumen_common::text::{FontKey, FontMetrics};
 use lumen_paint::Painter;

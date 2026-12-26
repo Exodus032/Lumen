@@ -704,7 +704,7 @@ const capturePlayer = player => {
   return [own(ids[1], 'audio'), own(ids[0], 'video')].filter(Boolean);
 };
 // The state of a track that script feeds (`MediaStreamTrackGenerator`).
-const generated = (h, kind) => { const id = uuid(); return { h, kind, id, label: id, sourceRate: 30, settings: { deviceId: id }, caps: { deviceId: id } }; };
+const generated = (h, kind) => { const id = uuid(); return { h, kind, id, label: uuid(), sourceRate: 30, settings: { deviceId: id }, caps: { deviceId: id } }; };
 const wrapTrack = (h, k = {}) => make({ h, kind: k.kind || 'video', id: k.id || uuid(), label: k.label || '', settings: k.settings || {}, caps: k.caps || {}, sourceRate: k.sourceRate, node: k.node });
 I.mstream = {
   getUserMedia, getDisplayMedia, capturePlayer, captureCanvas, wrapTrack, OverconstrainedError,

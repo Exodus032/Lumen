@@ -327,7 +327,7 @@ impl DocState {
         let named = std::iter::successors(Some(node), |&n| {
             self.doc.node(n).parent().filter(|_| n != outermost)
         })
-            .any(|n| self.doc.element(n).is_some_and(|e| e.id().is_some()));
+        .any(|n| self.doc.element(n).is_some_and(|e| e.id().is_some()));
         let mut images = if named {
             self.svgs_using_others()
         } else {
@@ -398,11 +398,8 @@ impl DocState {
             base.y + origin.y.resolve(base.height),
         );
         let far = |a: f32, b: f32, o: f32| (a - o).abs().max((b - o).abs());
-        let distance = far(bounds.x, bounds.max_x(), origin.x).hypot(far(
-            bounds.y,
-            bounds.max_y(),
-            origin.y,
-        ));
+        let distance =
+            far(bounds.x, bounds.max_x(), origin.x).hypot(far(bounds.y, bounds.max_y(), origin.y));
         let r = reach.scale * distance + reach.px + reach.percent * base.width.max(base.height);
         let bounds = Rect::new(origin.x - r, origin.y - r, 2.0 * r, 2.0 * r);
         // As the boxes around it paint it, which scroll it on the way.
@@ -411,10 +408,7 @@ impl DocState {
             Some(p) => {
                 let around = layout.shifted_rect_in(p, geometry);
                 let rect = &layout.fragments[p].rect;
-                let by = Point::new(
-                    shift.x - (around.x - rect.x),
-                    shift.y - (around.y - rect.y),
-                );
+                let by = Point::new(shift.x - (around.x - rect.x), shift.y - (around.y - rect.y));
                 layout.painted_in(p, &bounds.translate(by.x, by.y), geometry)
             }
             None => bounds.translate(shift.x, shift.y),

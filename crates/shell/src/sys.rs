@@ -14,6 +14,27 @@ use winit::window::Window;
 #[cfg(windows)]
 pub mod spelling;
 
+#[cfg(windows)]
+pub mod uia;
+
+/// Assistive technology is served on Windows only.
+#[cfg(not(windows))]
+pub mod uia {
+    use std::sync::Arc;
+
+    use crate::a11y::Shown;
+
+    pub type Asked = Option<(u64, lumen_common::a11y::Action)>;
+
+    pub fn install(_: isize, _: Box<dyn Fn(Asked) + Send + Sync>) {}
+
+    pub fn show(_: isize, _: Shown) {}
+
+    pub fn shown(_: isize) -> Arc<Shown> {
+        Arc::default()
+    }
+}
+
 /// Private bytes of this process (what `MEMORY.md` reports), or `None` when
 /// the OS call fails or on other platforms.
 #[cfg(windows)]
@@ -359,10 +380,17 @@ pub fn pick_files(
     Vec::new()
 }
 
-/// The proxy set up in Windows for the user: its servers and the hosts that
-/// are reached directly, both as Windows writes them.
+/// The proxy set up in Windows for the user, as Windows writes it down.
+pub struct SystemProxy {
+    /// Address of a setup script.
+    pub script: String,
+    pub servers: String,
+    /// Hosts reached directly.
+    pub bypass: String,
+}
+
 #[cfg(windows)]
-pub fn system_proxy() -> Option<(String, String)> {
+pub fn system_proxy() -> Option<SystemProxy> {
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::Networking::WinHttp::{
         WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WinHttpGetIEProxyConfigForCurrentUser,
@@ -385,17 +413,88 @@ pub fn system_proxy() -> Option<(String, String)> {
             copy
         }
     };
-    let script = take(config.lpszAutoConfigUrl);
-    let (servers, bypass) = (take(config.lpszProxy), take(config.lpszProxyBypass));
-    if servers.is_empty() && !script.is_empty() {
-        eprintln!("lumen: proxy: setup scripts are not supported ({script})");
-    }
-    (!servers.is_empty()).then_some((servers, bypass))
+    let found = SystemProxy {
+        script: take(config.lpszAutoConfigUrl),
+        servers: take(config.lpszProxy),
+        bypass: take(config.lpszProxyBypass),
+    };
+    (!found.script.is_empty() || !found.servers.is_empty()).then_some(found)
 }
 
 #[cfg(not(windows))]
-pub fn system_proxy() -> Option<(String, String)> {
+pub fn system_proxy() -> Option<SystemProxy> {
     None
+}
+
+/// The DNS servers Windows asks, those of the connected adapters.
+#[cfg(windows)]
+pub fn dns_servers() -> Vec<std::net::IpAddr> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+    };
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_FRIENDLY_NAME;
+    // (Aligned for the list; the size Microsoft recommends to start with.)
+    let mut buffer = vec![0u64; 2 << 10];
+    for _ in 0..3 {
+        let mut size = (buffer.len() * 8) as u32;
+        // SAFETY: the call writes at most `size` bytes into the live buffer.
+        let result = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC.into(),
+                flags,
+                std::ptr::null(),
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        const TOO_SMALL: u32 = windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+        match result {
+            0 => break,
+            TOO_SMALL => buffer = vec![0u64; size as usize / 8 + 1],
+            _ => return Vec::new(),
+        }
+    }
+    let mut out = Vec::new();
+    let mut adapter: *const IP_ADAPTER_ADDRESSES_LH = buffer.as_ptr().cast();
+    // SAFETY: the call above (or the zeroed buffer) left a list whose links
+    // and addresses all lie in the buffer, which is alive and not written to;
+    // each address is as its family says.
+    unsafe {
+        while let Some(a) = adapter.as_ref() {
+            let mut server = a.FirstDnsServerAddress;
+            while let Some(s) = server.as_ref()
+                && a.OperStatus == IfOperStatusUp
+            {
+                if let Some(address) = s.Address.lpSockaddr.as_ref() {
+                    match address.sa_family {
+                        AF_INET => {
+                            let v4 = &*s.Address.lpSockaddr.cast::<SOCKADDR_IN>();
+                            let bits = u32::from_be(v4.sin_addr.S_un.S_addr);
+                            out.push(std::net::Ipv4Addr::from_bits(bits).into());
+                        }
+                        AF_INET6 => {
+                            let v6 = &*s.Address.lpSockaddr.cast::<SOCKADDR_IN6>();
+                            out.push(std::net::Ipv6Addr::from(v6.sin6_addr.u.Byte).into());
+                        }
+                        _ => {}
+                    }
+                }
+                server = s.Next;
+            }
+            adapter = a.Next;
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn dns_servers() -> Vec<std::net::IpAddr> {
+    Vec::new()
 }
 
 /// The user's regional settings print on US Letter (`LOCALE_IPAPERSIZE`
@@ -559,6 +658,129 @@ impl Drop for PrinterJob {
     }
 }
 
+/// The printers set up for the user, by name, and the one Windows prefers.
+#[cfg(windows)]
+pub fn printers() -> (Vec<String>, Option<String>) {
+    use windows_sys::Win32::Graphics::Printing::{
+        EnumPrintersW, GetDefaultPrinterW, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL,
+        PRINTER_INFO_4W,
+    };
+    let flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
+    let (mut size, mut count) = (0u32, 0u32);
+    // SAFETY: with no buffer the call only tells the size it needs.
+    unsafe {
+        let nobody = std::ptr::null();
+        let none = std::ptr::null_mut();
+        EnumPrintersW(flags, nobody, 4, none, 0, &mut size, &mut count);
+    }
+    // (Aligned for the entries at its start.)
+    let mut buffer = vec![0u64; size as usize / 8 + 1];
+    let mut names = Vec::new();
+    // SAFETY: the call writes at most the size passed into the live buffer:
+    // `count` entries, whose strings end in a zero and lie in it, too.
+    unsafe {
+        let len = (buffer.len() * 8) as u32;
+        let at = buffer.as_mut_ptr().cast();
+        if EnumPrintersW(flags, std::ptr::null(), 4, at, len, &mut size, &mut count) != 0 {
+            let all: *const PRINTER_INFO_4W = buffer.as_ptr().cast();
+            for i in 0..count as usize {
+                let name = (*all.add(i)).pPrinterName;
+                if !name.is_null() {
+                    let len = (0..).take_while(|&i| *name.add(i) != 0).count();
+                    names.push(String::from_utf16_lossy(std::slice::from_raw_parts(
+                        name, len,
+                    )));
+                }
+            }
+        }
+    }
+    names.sort_by_key(|n| n.to_lowercase());
+    let mut usual = [0u16; 512];
+    let mut len = usual.len() as u32;
+    // SAFETY: the buffer has the length passed.
+    let known = unsafe { GetDefaultPrinterW(usual.as_mut_ptr(), &mut len) } != 0;
+    let usual = known.then(|| {
+        let end = usual.iter().position(|&u| u == 0).unwrap_or(usual.len());
+        String::from_utf16_lossy(&usual[..end])
+    });
+    (names, usual)
+}
+
+#[cfg(not(windows))]
+pub fn printers() -> (Vec<String>, Option<String>) {
+    (Vec::new(), None)
+}
+
+/// The printer `name` with paper `paper` (`DMPAPER_…`); `Err`: why not.
+#[cfg(windows)]
+pub fn open_printer(
+    name: &str,
+    paper: i16,
+    landscape: bool,
+    color: bool,
+) -> Result<PrinterJob, String> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateDCW, DEVMODEW, DM_COLOR, DM_IN_BUFFER, DM_ORIENTATION, DM_OUT_BUFFER, DM_PAPERSIZE,
+        DMCOLOR_COLOR, DMCOLOR_MONOCHROME, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT,
+    };
+    use windows_sys::Win32::Graphics::Printing::{
+        ClosePrinter, DocumentPropertiesW, OpenPrinterW, PRINTER_HANDLE,
+    };
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let failed = |what: &str| format!("{what} failed ({})", std::io::Error::last_os_error());
+    // SAFETY: the name is null-terminated and outlives the calls; the printer
+    // is closed once; the device mode lies in a live, zeroed buffer of the
+    // size the driver asked for, aligned for it, and is changed only in the
+    // public part every one has.
+    unsafe {
+        let mut printer = PRINTER_HANDLE::default();
+        if OpenPrinterW(wide.as_ptr(), &mut printer, std::ptr::null()) == 0 {
+            return Err(failed("OpenPrinter"));
+        }
+        let ask = |out: *mut DEVMODEW, with: *const DEVMODEW, mode| {
+            let nobody = std::ptr::null_mut();
+            DocumentPropertiesW(nobody, printer, wide.as_ptr(), out, with, mode)
+        };
+        let size = ask(std::ptr::null_mut(), std::ptr::null(), 0);
+        let room = usize::try_from(size)
+            .unwrap_or(0)
+            .max(size_of::<DEVMODEW>());
+        let mut buffer = vec![0u64; room / 8 + 1];
+        let mode: *mut DEVMODEW = buffer.as_mut_ptr().cast();
+        let known = size > 0 && ask(mode, std::ptr::null(), DM_OUT_BUFFER) >= 0;
+        if known {
+            let place = &mut (*mode).Anonymous1.Anonymous1;
+            place.dmPaperSize = paper;
+            place.dmOrientation = match landscape {
+                true => DMORIENT_LANDSCAPE as i16,
+                false => DMORIENT_PORTRAIT as i16,
+            };
+            (*mode).dmColor = match color {
+                true => DMCOLOR_COLOR,
+                false => DMCOLOR_MONOCHROME,
+            };
+            (*mode).dmFields |= DM_PAPERSIZE | DM_ORIENTATION | DM_COLOR;
+            ask(mode, mode, DM_IN_BUFFER | DM_OUT_BUFFER);
+        }
+        ClosePrinter(printer);
+        let mode = if known {
+            mode.cast_const()
+        } else {
+            std::ptr::null()
+        };
+        let dc = CreateDCW(std::ptr::null(), wide.as_ptr(), std::ptr::null(), mode);
+        if dc.is_null() {
+            return Err(failed("CreateDC"));
+        }
+        Ok(PrinterJob {
+            dc,
+            copies: 1,
+            collate: true,
+            ranges: Vec::new(),
+        })
+    }
+}
+
 /// The Windows print dialog (printer, copies, page range), modal to
 /// `owner`. Blocks until it closes, so call it on a helper thread (COM is
 /// initialized apartment-threaded there, as the dialog requires). `None`
@@ -704,12 +926,13 @@ mod win {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    use lumen_common::msg::WindowPlace;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ScreenToClient,
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ScreenToClient,
     };
     use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -720,9 +943,10 @@ mod win {
         GetWindowLongW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
         HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, NCCALCSIZE_PARAMS,
         PostMessageW, SM_CXSIZEFRAME, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WM_CLOSE, WM_NCCALCSIZE,
-        WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-        WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_QUERYENDSESSION, WNDPROC, WS_THICKFRAME,
+        SWP_NOMOVE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WM_CLOSE, WM_GETOBJECT,
+        WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+        WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_QUERYENDSESSION, WNDPROC,
+        WS_THICKFRAME,
     };
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::{ResizeDirection, Window};
@@ -919,19 +1143,26 @@ mod win {
         }
     }
 
-    /// The part of the screen nearest to a point that windows may cover (no
-    /// taskbar): `[x, y, width, height]`, device px.
-    pub fn work_area(x: i32, y: i32) -> Option<[i32; 4]> {
+    /// What windows may cover (no taskbar) of the screen that most of the
+    /// window at `place` is on, or the nearest: `[x, y, width, height]`,
+    /// device px.
+    pub fn work_area(place: WindowPlace) -> Option<[i32; 4]> {
+        let rect = RECT {
+            left: place.x,
+            top: place.y,
+            right: place.x + place.width,
+            bottom: place.y + place.height,
+        };
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             rcMonitor: empty_rect(),
             rcWork: empty_rect(),
             dwFlags: 0,
         };
-        // SAFETY: plain queries; the second fills the live local, whose size
-        // `cbSize` gives.
+        // SAFETY: plain queries of live locals; the second fills one, whose
+        // size `cbSize` gives.
         let known = unsafe {
-            let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+            let monitor = MonitorFromRect(&raw const rect, MONITOR_DEFAULTTONEAREST);
             GetMonitorInfoW(monitor, &raw mut info) != 0
         };
         let r = info.rcWork;
@@ -1144,7 +1375,11 @@ mod win {
                     );
                 }
                 STATE.with_borrow_mut(|s| s.retain(|s| s.hwnd != hwnd));
+                super::uia::remove(hwnd as isize);
                 forward()
+            }
+            WM_GETOBJECT => {
+                super::uia::answer(hwnd as isize, wparam, lparam).unwrap_or_else(forward)
             }
             _ => forward(),
         }
@@ -1171,7 +1406,7 @@ pub fn set_regions(_window: &Window, _regions: HitRegions) {}
 pub fn set_dark_mode(_window: &Window, _dark: bool) {}
 
 #[cfg(not(windows))]
-pub fn work_area(_x: i32, _y: i32) -> Option<[i32; 4]> {
+pub fn work_area(_place: lumen_common::msg::WindowPlace) -> Option<[i32; 4]> {
     None
 }
 

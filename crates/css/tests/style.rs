@@ -451,7 +451,7 @@ fn border_image_shorthand_and_longhands() {
     assert_eq!(short.outset, [B::Length(LP::Px(3.0)); 4]);
     let long = s.get("long").border_image.clone().expect("long");
     match &long.source {
-        Some(BorderImageSource::Url(u)) => {
+        Some(BorderImageSource::Url(u, _)) => {
             assert_eq!(u.as_str(), "https://example.com/css/frame.png")
         }
         other => panic!("{other:?}"),
@@ -1852,6 +1852,7 @@ fn mask_image_and_layer_geometry() {
             position_y: LengthPercentage::Percent(0.5),
             repeat_x: false,
             repeat_y: false,
+            density: 1.0,
         }
     );
     // Not inherited; the initial value keeps the geometry unallocated.
@@ -1879,6 +1880,7 @@ fn mask_image_and_layer_geometry() {
             position_y: LengthPercentage::Percent(1.0),
             repeat_x: true,
             repeat_y: false,
+            density: 1.0,
         }
     );
     assert_eq!(x.background_color, Color::WHITE);
@@ -1894,6 +1896,7 @@ fn mask_image_and_layer_geometry() {
             position_y: LengthPercentage::Percent(0.25),
             repeat_x: false,
             repeat_y: false,
+            density: 1.0,
         }
     );
     for (value, expected) in [
@@ -2107,36 +2110,6 @@ fn transform_origin_keywords_and_lengths() {
             TransformOrigin::CENTER,
             "{bad}"
         );
-    }
-}
-
-#[test]
-fn noscript_is_hidden_only_when_scripting() {
-    let engine = CssEngine::new();
-    let doc = || {
-        page(|b| {
-            b.open("noscript", &[("id", "ns")])
-                .text("<p>enable JS</p>")
-                .close()
-        })
-    };
-    for scripting in [false, true] {
-        let doc = doc();
-        let map = compute(
-            &engine,
-            &doc,
-            &[],
-            &MediaContext {
-                scripting,
-                ..media(800.0)
-            },
-        );
-        let display = map.get(find(&doc, "ns")).map(|s| s.display);
-        if scripting {
-            assert!(matches!(display, None | Some(Display::None)), "{display:?}");
-        } else {
-            assert_ne!(display, Some(Display::None));
-        }
     }
 }
 

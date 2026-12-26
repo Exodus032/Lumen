@@ -213,7 +213,8 @@ fn form_relevant(doc: &Document, changes: &[DomChange], i: usize) -> bool {
             &**name == "contenteditable"
                 || (FORM_ATTRS.contains(&&**name) && forms::kind(doc, *element).is_some())
         }
-        DomChange::State { .. } | DomChange::Recycled { .. }
+        DomChange::State { .. }
+        | DomChange::Recycled { .. }
         | DomChange::Inserted { .. }
         | DomChange::Removed { .. } => false,
     }

@@ -118,6 +118,9 @@ pub(crate) fn control_kind(e: &ElementData, style: &ComputedStyle) -> Option<Con
     }
 }
 
+/// How much higher the marks of its `list` make a range.
+const RANGE_TICKS: f32 = 6.0;
+
 /// How far and how a `<progress>` or `<meter>` is filled.
 pub(crate) fn bar(e: &ElementData) -> (f32, f32, BarFill) {
     let num = |name: &str| {
@@ -130,7 +133,7 @@ pub(crate) fn bar(e: &ElementData) -> (f32, f32, BarFill) {
         return match num("value") {
             Some(v) => (0.0, (v / max).clamp(0.0, 1.0) as f32, BarFill::Accent),
             // (It only says that something goes on.)
-            None => (0.2, 0.4, BarFill::Accent),
+            None => (0.0, 0.0, BarFill::Busy),
         };
     }
     let min = num("min").unwrap_or(0.0);
@@ -239,6 +242,8 @@ pub(crate) struct ControlBox {
     pub lift: Option<f32>,
     /// `field-sizing: content`: the natural size is the inner text's.
     pub fits_text: bool,
+    /// Tick marks of a range: fractions of its values.
+    pub ticks: Vec<f32>,
 }
 
 /// `field-sizing: content`.
@@ -499,6 +504,7 @@ pub(crate) fn build(
         baseline: true,
         lift: None,
         fits_text: false,
+        ticks: Vec::new(),
     };
     let fits = fits_content(style);
     let stored_value = doc.control(id).and_then(|s| s.value.as_deref());
@@ -538,6 +544,26 @@ pub(crate) fn build(
                 };
             }
             cb.natural = RANGE_SIZE;
+            if let Some(list) = e.attr("list").and_then(|l| cx.doc.element_by_id(l))
+                && auto
+            {
+                let step = match e.attr("step") {
+                    Some(s) if s.trim().eq_ignore_ascii_case("any") => None,
+                    s => Some(num(s).filter(|s| *s > 0.0).unwrap_or(1.0)),
+                };
+                let valid = |v: &f32| {
+                    let steps = step.map_or(0.0, |s| (v - min) / s);
+                    *v >= min && *v <= max && (steps - steps.round()).abs() < 1e-3
+                };
+                let options = cx.doc.descendants(list).filter_map(|o| cx.doc.element(o));
+                cb.ticks = options
+                    .filter(|o| o.is("option") && !o.has_attr("disabled") && max > min)
+                    .filter_map(|o| num(o.attr("value")).filter(valid))
+                    .map(|v| (v - min) / (max - min))
+                    .collect();
+                // (Below the track.)
+                cb.natural.1 += RANGE_TICKS;
+            }
             cb.baseline = false;
             cb.lift = Some(0.0);
         }
@@ -606,14 +632,16 @@ pub(crate) fn build(
         }
         ControlKind::Button(t) => {
             let label: Cow<'_, str> = match stored_value.or(e.attr("value")) {
-                Some(v) => strip_newlines(v),
+                Some(v) => Cow::Borrowed(v),
                 None => Cow::Borrowed(match t {
                     InputType::Submit => "Submit",
                     InputType::Reset => "Reset",
                     _ => "",
                 }),
             };
-            let vs = inner_style(style, WhiteSpace::Pre);
+            // (`pre` by the user agent sheet: a page may let it wrap.)
+            let vs = inner_style(style, style.white_space);
+            cb.fits_text = style.white_space.wraps() || label.contains(['\r', '\n']);
             let mut run = RunBuilder::new(cx.text, &vs);
             if !label.is_empty() {
                 run.push_generated(id, &label, &vs);
@@ -1420,7 +1448,13 @@ pub(crate) fn layout_inner(tree: &mut BoxTree, pos: &[taffy::Point<f32>]) {
         };
         let Some(inner) = cb.inner else { continue };
         let (_, content) = crate::emit::snapped_boxes(origin, &node.layout);
-        let w = (content.width - cb.start_reserve - cb.end_reserve).max(0.0);
+        let mut w = (content.width - cb.start_reserve - cb.end_reserve).max(0.0);
+        if cb.fits_text {
+            // (What fits its text exactly must not break it for the snapping.)
+            let l = &node.layout;
+            let sides = l.border.left + l.border.right + l.padding.left + l.padding.right;
+            w = w.max(l.size.width - sides) + 0.01;
+        }
         let out = tree.compute_node(
             inner,
             inline::input(

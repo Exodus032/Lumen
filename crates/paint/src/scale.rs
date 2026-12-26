@@ -137,7 +137,9 @@ fn over(dst: &mut [u8], src: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use tiny_skia::{FilterQuality, Paint, Pattern, PixmapMut, PixmapRef, Rect, SpreadMode, Transform};
+    use tiny_skia::{
+        FilterQuality, Paint, Pattern, PixmapMut, PixmapRef, Rect, SpreadMode, Transform,
+    };
 
     use super::*;
 
@@ -208,7 +210,11 @@ mod tests {
                 );
             let far = ours.iter().zip(&theirs).map(|(a, b)| a.abs_diff(*b)).max();
             assert!(far.unwrap() <= 3, "{far:?} with {opaque} {opacity} {sx}");
-            let sum: u64 = ours.iter().zip(&theirs).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+            let sum: u64 = ours
+                .iter()
+                .zip(&theirs)
+                .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                .sum();
             assert!((sum as f64) < 0.5 * ours.len() as f64, "{sum}");
         }
     }
@@ -227,7 +233,14 @@ mod tests {
         };
         let part = |x: std::ops::Range<usize>, y: std::ops::Range<usize>| {
             let mut dst = back.clone();
-            draw(&mut dst, &Area { x, y, width: 100 }, &src, (50, 40), placed, 1.0);
+            draw(
+                &mut dst,
+                &Area { x, y, width: 100 },
+                &src,
+                (50, 40),
+                placed,
+                1.0,
+            );
             dst
         };
         let (whole, cut) = (part(0..100, 0..100), part(30..71, 13..37));
@@ -260,7 +273,10 @@ mod tests {
             for _ in 0..20 {
                 draw(&mut dst, &area, &src, (w, h), placed, 1.0);
             }
-            eprintln!("{:.2} ns per pixel", t.elapsed().as_nanos() as f64 / 20.0 / 1_024_000.0);
+            eprintln!(
+                "{:.2} ns per pixel",
+                t.elapsed().as_nanos() as f64 / 20.0 / 1_024_000.0
+            );
         }
     }
 }

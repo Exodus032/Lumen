@@ -56,15 +56,17 @@ use crate::tabs::{ClosedWindow, Deliver, OpenMode, SharedHistory, Tab};
 use crate::zoom::ZoomMap;
 
 /// Have what the user writes looked over, or not.
-pub(super) fn set_spelling(on: bool) {
+pub(super) fn set_spelling(settings: &Settings) {
     #[cfg(windows)]
-    lumen_common::spelling::install(on.then(|| {
-        let settings = Settings::default_path();
-        let file = settings.map(|p| p.with_file_name("dictionary.txt"));
-        Arc::new(sys::spelling::Speller::new(file)) as _
+    lumen_common::spelling::install(settings.check_spelling.then(|| {
+        let file = Settings::default_path().map(|p| p.with_file_name("dictionary.txt"));
+        Arc::new(sys::spelling::Speller::new(
+            file,
+            settings.spelling_languages.clone(),
+        )) as _
     }));
     #[cfg(not(windows))]
-    let _ = on;
+    let _ = settings;
 }
 
 /// Quitting waits at most this long for the pages.
@@ -431,7 +433,8 @@ impl Browser {
                 ZoomMap::default_path().map_or_else(ZoomMap::default, ZoomMap::load),
             )),
         };
-        set_spelling(deps.settings.check_spelling);
+        set_spelling(&deps.settings);
+        lumen_media::accel::enable(deps.settings.hardware_video);
         Browser {
             windows: Vec::new(),
             current: 0,
@@ -510,7 +513,7 @@ impl Browser {
         let from = opener.window_place();
         let cascade = (f64::from(CASCADE) * scale).round() as i32;
         let wanted = app_small::place(shape, from, opener.page_viewport(), (scale, zoom), cascade);
-        let area = sys::work_area(from.x, from.y);
+        let area = sys::work_area(from);
         let place = match area {
             Some(area) => app_small::fit(wanted, area, app_small::smallest(scale)),
             None => wanted,
@@ -962,6 +965,23 @@ impl ApplicationHandler<UserEvent> for Browser {
                 self.windows[idx].frame_event(event);
                 idx
             }
+            UserEvent::Accessibility(id, asked) => {
+                let Some(idx) = self.window_index(id) else {
+                    return;
+                };
+                match asked {
+                    None => self.windows[idx].a11y_asked(),
+                    Some((target, action)) => self.windows[idx].a11y_action(target, action),
+                }
+                idx
+            }
+            UserEvent::Preview(id, event) => {
+                let Some(idx) = self.window_index(id) else {
+                    return;
+                };
+                self.windows[idx].preview_event(event);
+                idx
+            }
             UserEvent::Print(id, event) => {
                 let Some(idx) = self.window_index(id) else {
                     return;
@@ -992,6 +1012,13 @@ impl ApplicationHandler<UserEvent> for Browser {
                     return;
                 };
                 self.windows[idx].start_print(tab, false, Some(path));
+                idx
+            }
+            UserEvent::PasswordsFile(id, asked, path) => {
+                let Some(idx) = self.window_index(id) else {
+                    return;
+                };
+                self.windows[idx].passwords_file(asked, &path);
                 idx
             }
             UserEvent::SavePage(id, req, path) => {

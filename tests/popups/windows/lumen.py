@@ -21,7 +21,7 @@ import serve
 
 PORT = 8790
 # Those whose clicks go to the page or to the window just opened.
-PLAIN = ["blank", "same", "cross", "crossScripts", "disown", "noopener", "nested", "openerLeaves", "frames", "siblings", "history", "coopSame", "features", "geometry", "elsewhere"]
+PLAIN = ["blank", "same", "cross", "crossScripts", "disown", "noopener", "nested", "openerLeaves", "frames", "siblings", "history", "coopSame", "features", "geometry", "elsewhere", "leaving", "screens", "focus"]
 
 
 class Six(ThreadingHTTPServer):

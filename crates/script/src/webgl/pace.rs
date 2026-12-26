@@ -150,7 +150,11 @@ impl Loops {
 
     /// An animation frame callback runs.
     pub fn start(&mut self, now: Instant) {
-        super::raster::draw_alone(self.tab.as_ref().is_some_and(|t| !t.watch.facts().active(now)));
+        super::raster::draw_alone(
+            self.tab
+                .as_ref()
+                .is_some_and(|t| !t.watch.facts().active(now)),
+        );
         self.now = Some(Frame {
             start: now,
             cost: Duration::ZERO,

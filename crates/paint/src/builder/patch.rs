@@ -137,9 +137,10 @@ impl Table {
             && list.size == self.size
             && list.background == self.background
             && signature(&list.items) == self.sig
-            && self.pushes.iter().all(|&(i, _)| {
-                list.items.get(i as usize).is_some_and(DisplayItem::opens)
-            })
+            && self
+                .pushes
+                .iter()
+                .all(|&(i, _)| list.items.get(i as usize).is_some_and(DisplayItem::opens))
     }
 }
 
@@ -951,9 +952,11 @@ fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &DisplayList) -> (Displ
         let (oa, na) = if adjacent {
             (r.end, ne)
         } else {
-            while s.src.peek().is_some_and(|i| {
-                i.opens() || matches!(i, DisplayItem::PopClip)
-            }) {
+            while s
+                .src
+                .peek()
+                .is_some_and(|i| i.opens() || matches!(i, DisplayItem::PopClip))
+            {
                 s.skip_old();
             }
             s.transition();

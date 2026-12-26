@@ -21,6 +21,21 @@ pub enum FrameData {
     /// Still in the decoder's output buffer.
     #[cfg(windows)]
     Decoder(crate::sys::nv12::LockedFrame),
+    /// On the graphics card. (Players get a copy, [`crate::decode`].)
+    #[cfg(windows)]
+    Card(crate::sys::card::CardFrame),
+    #[cfg(windows)]
+    Mapped(crate::sys::card::Mapped),
+}
+
+impl FrameData {
+    /// Let go of the graphics card, if the pixels are in memory of its.
+    pub fn detach(&mut self) {
+        #[cfg(windows)]
+        if let FrameData::Mapped(frame) = self {
+            *self = FrameData::Owned(frame.bytes().to_vec());
+        }
+    }
 }
 
 impl std::ops::Deref for FrameData {
@@ -31,6 +46,10 @@ impl std::ops::Deref for FrameData {
             FrameData::Owned(data) => data,
             #[cfg(windows)]
             FrameData::Decoder(frame) => frame.bytes(),
+            #[cfg(windows)]
+            FrameData::Card(_) => &[],
+            #[cfg(windows)]
+            FrameData::Mapped(frame) => frame.bytes(),
         }
     }
 }
@@ -70,9 +89,18 @@ pub struct Nv12Frame {
     pub pts: f64,
     /// Frame duration in seconds (0 when unknown).
     pub dur: f64,
+    /// It is this many times smaller than the video's picture, whose visible
+    /// size follows: enough for where it is shown.
+    pub reduced: Option<(u32, (u32, u32))>,
 }
 
 impl Nv12Frame {
+    /// The visible size of the picture as the video has it.
+    pub fn size(&self) -> (u32, u32) {
+        let own = (self.crop.width, self.crop.height);
+        self.reduced.map_or(own, |(_, size)| size)
+    }
+
     /// Bytes per sample.
     fn depth(&self) -> usize {
         1 + usize::from(self.deep)
@@ -318,7 +346,7 @@ impl Converter {
             self.look.as_ref().expect("made above")
         });
         let rows = out.chunks_exact_mut(width * 4).enumerate();
-        if shrink == 1 && !frame.deep && look.is_none() {
+        if shrink == 1 && look.is_none() {
             self.rows.resize(width);
             let mut chroma_of = None;
             for (y, row) in rows {
@@ -430,8 +458,8 @@ impl Wide {
             let first = (x + column * shrink) / 2;
             for at in first..first + (shrink / 2).max(1) {
                 let (u, v) = read(pairs[within(at, pairs.len())]);
-                *blue += u;
-                *red += v;
+                *blue = blue.wrapping_add(u);
+                *red = red.wrapping_add(v);
             }
         }
     }
@@ -477,7 +505,8 @@ impl Wide {
 fn add_up<T: Copy>(samples: &[T], shrink: usize, read: impl Fn(T) -> u32, sums: &mut [u32]) {
     fn each<const N: usize, T: Copy>(samples: &[T], read: impl Fn(T) -> u32, sums: &mut [u32]) {
         for (sum, group) in sums.iter_mut().zip(samples.as_chunks::<N>().0) {
-            *sum += group.iter().map(|s| read(*s)).sum::<u32>();
+            let total = group.iter().fold(0u32, |t, s| t.wrapping_add(read(*s)));
+            *sum = sum.wrapping_add(total);
         }
     }
     match shrink {
@@ -495,6 +524,33 @@ fn add_up<T: Copy>(samples: &[T], shrink: usize, read: impl Fn(T) -> u32, sums: 
     }
 }
 
+// The loops over pixels below say `wrapping`: nothing in them can overflow,
+// and the checks this crate is built with (for its readers) would keep the
+// compiler from making vector code of them, which costs four times as much.
+
+/// A coded sample as the integer path reads it.
+trait Sample: Copy {
+    /// Bits below those of 8.
+    const MORE: u32;
+    const MIDDLE: i32 = 128 << Self::MORE;
+    fn wide(self) -> i32;
+}
+
+impl Sample for u8 {
+    const MORE: u32 = 0;
+    fn wide(self) -> i32 {
+        i32::from(self)
+    }
+}
+
+/// P010, little endian. (14 bits: products stay small.)
+impl Sample for [u8; 2] {
+    const MORE: u32 = 6;
+    fn wide(self) -> i32 {
+        i32::from(u16::from_le_bytes(self) >> 2)
+    }
+}
+
 /// One of the colours of a row.
 #[derive(Default)]
 struct Plane {
@@ -504,22 +560,27 @@ struct Plane {
 }
 
 impl Plane {
-    fn add(&mut self, uv: &[u8], crop_x: usize, add: impl Fn(i32, i32) -> i16) {
-        let uv = &uv[crop_x / 2 * 2..];
+    /// `uv`: from the pair on that the first pixel belongs to.
+    fn add<S: Sample>(&mut self, uv: &[[S; 2]], odd: bool, add: impl Fn(i32, i32) -> i16) {
+        let of = |pair: &[S; 2]| {
+            let [u, v] = pair.map(|s| s.wide().wrapping_sub(S::MIDDLE));
+            add(u, v)
+        };
+        let (mut uv, mut first) = (uv, 0);
         // (An odd crop starts with the second pixel of a pair.)
-        let odd = crop_x % 2;
-        if odd == 1 {
-            self.add[0] = add(i32::from(uv[0]) - 128, i32::from(uv[1]) - 128);
+        if odd && let Some((pair, pairs)) = uv.split_first() {
+            self.add[0] = of(pair);
+            (uv, first) = (pairs, 1);
         }
-        let pairs = self.add[odd..].chunks_exact_mut(2);
-        for (pair, c) in pairs.zip(uv[2 * odd..].chunks_exact(2)) {
-            pair.fill(add(i32::from(c[0]) - 128, i32::from(c[1]) - 128));
+        let to = &mut self.add[first..];
+        for (pair, c) in to.as_chunks_mut::<2>().0.iter_mut().zip(uv) {
+            *pair = [of(c); 2];
         }
     }
 
     fn light(&mut self, light: &[i16]) {
         for ((out, light), add) in self.out.iter_mut().zip(light).zip(&self.add) {
-            *out = (light + add).clamp(0, 255) as u8;
+            *out = light.wrapping_add(*add).clamp(0, 255) as u8;
         }
     }
 }
@@ -565,22 +626,54 @@ impl Row {
             return;
         }
         let cy = within(y / 2, coded_h / 2);
-        if *chroma_of != Some(cy) {
+        let uv = (*chroma_of != Some(cy)).then(|| {
             *chroma_of = Some(cy);
-            let uv = frame.row(coded_h + cy, 0, coded_w.next_multiple_of(2));
-            let (red, blue) = (fixed(factors.red), fixed(factors.blue));
-            let green = (fixed(factors.green.0), fixed(factors.green.1));
-            let part = |sum: i32| ((sum + 128) >> 8) as i16;
-            self.r.add(uv, x, |_, v| part(red * v));
-            self.g.add(uv, x, |u, v| -part(green.0 * u + green.1 * v));
-            self.b.add(uv, x, |u, _| part(blue * u));
-        }
-        let (scale, black) = (fixed(factors.light), factors.black);
+            frame.row(
+                coded_h + cy,
+                x / 2 * 2,
+                coded_w.next_multiple_of(2) - x / 2 * 2,
+            )
+        });
         let luma = frame.row(y, x, self.light.len());
-        for (light, y) in self.light.iter_mut().zip(luma) {
-            *light = (((i32::from(*y) - black) * scale + 128) >> 8) as i16;
+        let odd = x % 2 == 1;
+        if frame.deep {
+            let uv = uv.map(|uv| uv.as_chunks::<2>().0.as_chunks::<2>().0);
+            self.values(factors, luma.as_chunks::<2>().0, uv, odd);
+        } else {
+            self.values(factors, luma, uv.map(|uv| uv.as_chunks::<2>().0), odd);
         }
         self.write(out);
+    }
+
+    /// `uv`: if it is another row than before.
+    fn values<S: Sample>(
+        &mut self,
+        factors: &Factors,
+        luma: &[S],
+        uv: Option<&[[S; 2]]>,
+        odd: bool,
+    ) {
+        let shift = 8 + S::MORE;
+        let half = 1i32 << (shift - 1);
+        if let Some(uv) = uv {
+            let (red, blue) = (fixed(factors.red), fixed(factors.blue));
+            let green = (fixed(factors.green.0), fixed(factors.green.1));
+            let part = |sum: i32| (sum.wrapping_add(half) >> shift) as i16;
+            self.r.add(uv, odd, |_, v| part(red.wrapping_mul(v)));
+            self.g.add(uv, odd, |u, v| {
+                let sum = green
+                    .0
+                    .wrapping_mul(u)
+                    .wrapping_add(green.1.wrapping_mul(v));
+                part(sum).wrapping_neg()
+            });
+            self.b.add(uv, odd, |u, _| part(blue.wrapping_mul(u)));
+        }
+        let (scale, black) = (fixed(factors.light), factors.black << S::MORE);
+        for (light, y) in self.light.iter_mut().zip(luma) {
+            let y = y.wide().wrapping_sub(black).wrapping_mul(scale);
+            *light = (y.wrapping_add(half) >> shift) as i16;
+        }
     }
 
     fn write(&mut self, row: &mut [u8]) {
@@ -603,7 +696,7 @@ mod tests {
         match &mut frame.data {
             FrameData::Owned(data) => data,
             #[cfg(windows)]
-            FrameData::Decoder(_) => unreachable!(),
+            _ => unreachable!(),
         }
     }
 

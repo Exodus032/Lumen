@@ -127,6 +127,9 @@ pub(crate) const HINT_ATTRS: &[&str] = &[
     "fill",
     "stroke",
     "stroke-width",
+    "mathcolor",
+    "mathbackground",
+    "mathsize",
     "background",
     "text",
     "color",
@@ -197,6 +200,21 @@ pub(crate) const TABLE_CELL_HINT_ATTRS: &[&str] =
 /// containing `var()` (resolved at computed-value time, as Chrome does for
 /// presentation attributes) is kept unparsed; e.g. GitHub's hero background
 /// uses `fill="var(--brand-color-canvas-subtle)"`.
+/// The attributes every MathML element has for its looks.
+fn math_hints(el: &ElementData) -> Option<DeclBlock> {
+    let mut text = String::new();
+    for (name, property) in [
+        ("mathcolor", "color"),
+        ("mathbackground", "background-color"),
+        ("mathsize", "font-size"),
+    ] {
+        if let Some(v) = el.attr(name).filter(|v| !v.contains([';', '!', '{', '}'])) {
+            text.push_str(&format!("{property}:{v};"));
+        }
+    }
+    (!text.is_empty()).then(|| parse_declaration_list(&text, None, false))
+}
+
 fn svg_hints(el: &ElementData) -> Option<DeclBlock> {
     let mut text = String::new();
     for a in &el.attrs {
@@ -272,6 +290,9 @@ pub(crate) fn presentational_hints(
     if el.namespace == Namespace::Svg {
         return svg_hints(el);
     }
+    if el.namespace == Namespace::MathMl {
+        return math_hints(el);
+    }
     if el.namespace != Namespace::Html
         || el.attrs.is_empty()
             && !matches!(
@@ -285,6 +306,10 @@ pub(crate) fn presentational_hints(
     let mut b = DeclBlock::default();
     let name = el.name.as_str();
     let attr = |n: &str| el.attr(n);
+    let sized = |n: &str| match name {
+        "img" => doc.element(doc.size_source(id))?.attr(n),
+        _ => el.attr(n),
+    };
 
     if is_root && let Some(scheme) = meta_color_scheme(doc) {
         b.push(Prop::ColorScheme, scheme);
@@ -307,7 +332,7 @@ pub(crate) fn presentational_hints(
     {
         b.push(
             Prop::BackgroundImage,
-            Value::Image(Some(Arc::new(u)), None, None),
+            Value::Image(Some(crate::layers::ImageUrl::one(Arc::new(u))), None, None),
         );
     }
     if name == "body" {
@@ -511,7 +536,7 @@ pub(crate) fn presentational_hints(
             | "video"
             | "marquee"
     ) || InputType::of(el) == Some(InputType::Image))
-        && let Some(w) = attr("width").and_then(non_zero_dimension)
+        && let Some(w) = sized("width").and_then(non_zero_dimension)
     {
         b.push(Prop::Width, Value::Length(w));
     }
@@ -519,7 +544,7 @@ pub(crate) fn presentational_hints(
         name,
         "table" | "td" | "th" | "tr" | "img" | "iframe" | "embed" | "object" | "video" | "marquee"
     ) || InputType::of(el) == Some(InputType::Image))
-        && let Some(h) = attr("height").and_then(non_zero_dimension)
+        && let Some(h) = sized("height").and_then(non_zero_dimension)
     {
         b.push(Prop::Height, Value::Length(h));
     }

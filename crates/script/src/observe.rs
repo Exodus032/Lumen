@@ -230,7 +230,11 @@ impl Observers {
         let mut sights = self.sights.borrow_mut();
         let mut gone = Vec::new();
         if let Some(o) = sights.iter_mut().find(|o| o.id == observer) {
-            gone.extend(o.targets.extract_if(.., ends).map(|t| t.node.index() as u32));
+            gone.extend(
+                o.targets
+                    .extract_if(.., ends)
+                    .map(|t| t.node.index() as u32),
+            );
         }
         sights.retain(|o| !o.targets.is_empty());
         drop(sights);
@@ -315,7 +319,13 @@ pub fn resized(sh: &Shared, depth: usize, shapes: Shapes<'_>) -> Resized {
     }
     let sizes = sh.host.borrow_mut().box_sizes(&nodes);
     let pictures: Vec<Option<Vec<f64>>> = if sh.observers.has_shapes() {
-        let shaped: Vec<bool> = sh.observers.sizes.borrow().iter().map(|t| t.shape).collect();
+        let shaped: Vec<bool> = sh
+            .observers
+            .sizes
+            .borrow()
+            .iter()
+            .map(|t| t.shape)
+            .collect();
         let shaped = shaped.into_iter().zip(&nodes);
         shaped.map(|(shape, &n)| shape.then(|| shapes(n))).collect()
     } else {
@@ -332,7 +342,8 @@ pub fn resized(sh: &Shared, depth: usize, shapes: Shapes<'_>) -> Resized {
         if t.told == Some(size) {
             continue;
         }
-        let deep = sh.with_doc(|d| std::iter::successors(Some(t.node), |&n| d.flat_parent(n)).count());
+        let deep =
+            sh.with_doc(|d| std::iter::successors(Some(t.node), |&n| d.flat_parent(n)).count());
         if deep <= depth {
             out.skipped = true;
             continue;
@@ -340,7 +351,8 @@ pub fn resized(sh: &Shared, depth: usize, shapes: Shapes<'_>) -> Resized {
         out.depth = out.depth.min(deep);
         t.told = Some(size);
         let c = s.content;
-        out.rows.extend([f64::from(t.observer), t.node.index() as f64]);
+        out.rows
+            .extend([f64::from(t.observer), t.node.index() as f64]);
         out.rows.extend(
             [
                 c.x,
@@ -364,14 +376,14 @@ pub fn resized(sh: &Shared, depth: usize, shapes: Shapes<'_>) -> Resized {
 }
 
 fn in_svg(d: &Document, node: NodeId) -> bool {
-    d.element(node).is_some_and(|e| e.namespace == Namespace::Svg)
+    d.element(node)
+        .is_some_and(|e| e.namespace == Namespace::Svg)
 }
 
 /// Whether the element is drawn by an `<svg>` around it, without a CSS box.
 pub fn is_shape(d: &Document, node: NodeId) -> bool {
-    let holds = |&p: &NodeId| {
-        in_svg(d, p) && d.element(p).is_none_or(|e| &*e.name != "foreignObject")
-    };
+    let holds =
+        |&p: &NodeId| in_svg(d, p) && d.element(p).is_none_or(|e| &*e.name != "foreignObject");
     in_svg(d, node) && d.node(node).parent().as_ref().is_some_and(holds)
 }
 
@@ -417,7 +429,8 @@ pub fn seen(sh: &Shared, shapes: Shapes<'_>) -> Vec<f64> {
         asked.clear();
         for (i, t) in o.targets.iter_mut().enumerate() {
             if let Some(delay) = o.cover {
-                let due = t.at.map(|at| at + std::time::Duration::from_secs_f64(delay / 1000.0));
+                let due =
+                    t.at.map(|at| at + std::time::Duration::from_secs_f64(delay / 1000.0));
                 if let Some(due) = due.filter(|&due| due > now) {
                     waits = Some(waits.map_or(due, |w| w.min(due)));
                     continue;
@@ -468,7 +481,11 @@ fn tell(observer: u32, thresholds: &[f64], t: &mut Seen, sight: &Sight, rows: &m
     }
     t.told = Some((reached, visible));
     rows.extend([f64::from(observer), t.node.index() as f64]);
-    rows.extend([f64::from(u8::from(reached > 0)), ratio, f64::from(u8::from(visible))]);
+    rows.extend([
+        f64::from(u8::from(reached > 0)),
+        ratio,
+        f64::from(u8::from(visible)),
+    ]);
     rows.extend(numbers(sight.target));
     rows.extend(numbers(sight.seen.unwrap_or(Rect::ZERO)));
     rows.push(f64::from(u8::from(sight.root.is_some())));

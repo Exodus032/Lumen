@@ -667,6 +667,8 @@ pub struct Document {
     /// The HTTP status of its response (0: none).
     pub status: u16,
     pub quirks_mode: QuirksMode,
+    /// Parsed with scripting on: `<noscript>` is not rendered.
+    pub scripting: bool,
     /// `document.contentType`; `None`: `text/html`.
     pub content_type: Option<Box<str>>,
     /// Web fonts registered for this document with
@@ -717,6 +719,8 @@ pub struct Document {
     nonces: HashMap<NodeId, String>,
     /// See [`Self::image_density`]; absent: 1.
     image_densities: HashMap<NodeId, f32>,
+    /// See [`Self::size_source`].
+    size_sources: HashMap<NodeId, NodeId>,
     /// See [`Self::image_failed`].
     failed_images: std::collections::HashSet<NodeId>,
     /// See [`Self::set_writing`].
@@ -779,6 +783,7 @@ impl Document {
             referrer_policy: Default::default(),
             status: 0,
             quirks_mode: QuirksMode::NoQuirks,
+            scripting: false,
             content_type: None,
             font_scope: crate::text::FontScope::NONE,
             pointer_focus: false,
@@ -800,6 +805,7 @@ impl Document {
             template_hosts: HashMap::new(),
             nonces: HashMap::new(),
             image_densities: HashMap::new(),
+            size_sources: HashMap::new(),
             failed_images: Default::default(),
             writing: false,
             xml: None,
@@ -1059,6 +1065,32 @@ impl Document {
     /// natural size is the image's divided by this.
     pub fn image_density(&self, id: NodeId) -> f32 {
         self.image_densities.get(&id).copied().unwrap_or(1.0)
+    }
+
+    /// The element whose `width` and `height` size the `<img>` `id`: the
+    /// `<source>` of its `<picture>` it shows, when that has one of them,
+    /// else itself.
+    pub fn size_source(&self, id: NodeId) -> NodeId {
+        self.size_sources
+            .get(&id)
+            .copied()
+            .filter(|&s| {
+                self.element(s)
+                    .is_some_and(|e| e.has_attr("width") || e.has_attr("height"))
+            })
+            .unwrap_or(id)
+    }
+
+    /// `<img>` `id` shows what the `<source>` `source` names.
+    pub fn set_size_source(&mut self, id: NodeId, source: Option<NodeId>) {
+        let old = self.size_source(id);
+        match source {
+            Some(s) => self.size_sources.insert(id, s),
+            None => self.size_sources.remove(&id),
+        };
+        if self.size_source(id) != old {
+            self.touch_attribute(id, "width");
+        }
     }
 
     /// Returns whether [`Self::image_density`] changed.
@@ -1821,6 +1853,7 @@ impl Document {
                     .for_each(|l| l.retain(|&x| x != n));
             }
             self.image_densities.remove(&n);
+            self.size_sources.remove(&n);
             self.failed_images.remove(&n);
             self.top_layer.retain(|e| e.node != n);
             if let Some(x) = &mut self.xml {

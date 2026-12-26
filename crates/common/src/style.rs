@@ -51,6 +51,9 @@ impl Color {
 
     /// Multiply alpha by `opacity` (0..=1), used to approximate `opacity`.
     pub fn with_opacity(self, opacity: f32) -> Color {
+        if opacity >= 1.0 {
+            return self;
+        }
         let a = (self.a as f32 * opacity.clamp(0.0, 1.0)).round() as u8;
         Color { a, ..self }
     }
@@ -218,7 +221,8 @@ pub enum BorderImageLength {
 /// `border-image-source` or `list-style-image`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BorderImageSource {
-    Url(Url),
+    /// With the px of the image per CSS px (`image-set()`).
+    Url(Url, f32),
     Gradient(Gradient),
 }
 
@@ -2185,6 +2189,8 @@ pub struct LayerGeometry {
     /// `false` = `no-repeat` on that axis.
     pub repeat_x: bool,
     pub repeat_y: bool,
+    /// Px of the image per CSS px of its natural size (`image-set()`).
+    pub density: f32,
 }
 
 impl LayerGeometry {
@@ -2195,6 +2201,7 @@ impl LayerGeometry {
         position_y: LengthPercentage::Percent(0.0),
         repeat_x: true,
         repeat_y: true,
+        density: 1.0,
     };
 }
 
@@ -3434,7 +3441,7 @@ impl ComputedStyle {
     /// The `list-style-image` URL of a list item.
     pub fn marker_image(&self) -> Option<&Url> {
         match self.list_style_image.as_deref()? {
-            BorderImageSource::Url(url)
+            BorderImageSource::Url(url, _)
                 if self.display == Display::ListItem || self.inline_list_item =>
             {
                 Some(url)
@@ -3446,7 +3453,7 @@ impl ComputedStyle {
     /// The `border-image-source` URL, if any.
     pub fn border_image_url(&self) -> Option<&Url> {
         match self.border_image.as_deref()?.source.as_ref()? {
-            BorderImageSource::Url(url) => Some(url),
+            BorderImageSource::Url(url, _) => Some(url),
             BorderImageSource::Gradient(_) => None,
         }
     }

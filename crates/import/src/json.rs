@@ -87,7 +87,10 @@ impl Parser<'_> {
             self.i += 1;
             Ok(())
         } else {
-            Err(Error::Decode(format!("expected '{}' at {}", c as char, self.i)))
+            Err(Error::Decode(format!(
+                "expected '{}' at {}",
+                c as char, self.i
+            )))
         }
     }
 
@@ -121,7 +124,10 @@ impl Parser<'_> {
 
     fn number(&mut self) -> Result<Json> {
         let start = self.i;
-        while matches!(self.b.get(self.i), Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')) {
+        while matches!(
+            self.b.get(self.i),
+            Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+        ) {
             self.i += 1;
         }
         let text = std::str::from_utf8(&self.b[start..self.i])
@@ -133,7 +139,11 @@ impl Parser<'_> {
         self.eat(b'"')?;
         let mut out = String::new();
         loop {
-            let chunk = self.i + self.b[self.i..].iter().position(|&c| c == b'"' || c == b'\\' || c < 0x20).unwrap_or(self.b.len() - self.i);
+            let chunk = self.i
+                + self.b[self.i..]
+                    .iter()
+                    .position(|&c| c == b'"' || c == b'\\' || c < 0x20)
+                    .unwrap_or(self.b.len() - self.i);
             out.push_str(
                 std::str::from_utf8(&self.b[self.i..chunk])
                     .map_err(|_| Error::Decode("bad UTF-8 in string".into()))?,
@@ -154,7 +164,10 @@ impl Parser<'_> {
     }
 
     fn escape(&mut self, out: &mut String) -> Result<()> {
-        let c = *self.b.get(self.i).ok_or_else(|| Error::Decode("truncated escape".into()))?;
+        let c = *self
+            .b
+            .get(self.i)
+            .ok_or_else(|| Error::Decode("truncated escape".into()))?;
         self.i += 1;
         out.push(match c {
             b'"' => '"',
@@ -168,7 +181,10 @@ impl Parser<'_> {
             b'u' => {
                 let mut code = 0u32;
                 for _ in 0..4 {
-                    let d = *self.b.get(self.i).ok_or_else(|| Error::Decode("bad \\u".into()))?;
+                    let d = *self
+                        .b
+                        .get(self.i)
+                        .ok_or_else(|| Error::Decode("bad \\u".into()))?;
                     code = (code << 4)
                         | (d as char)
                             .to_digit(16)

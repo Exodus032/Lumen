@@ -531,6 +531,7 @@ impl PdfView {
         }
         PrintJob {
             heads: Vec::new(),
+            marks: Vec::new(),
             list: Arc::new(list),
             paper,
             area: Rect::new(0.0, 0.0, paper.width, paper.height),
@@ -641,18 +642,15 @@ impl DocState {
     /// Print the PDF's pages (`EngineCommand::Print` on a viewer document,
     /// after [`DocState::print_begin`]).
     pub(crate) fn print_pdf(&mut self) {
-        let Some(paper) = self.print_paper() else {
-            return;
-        };
         // With the values typed so far.
         self.with_pdf(|view, st| {
             view.sync_fields(st, true);
             view.settle();
         });
-        let Some(job) = self.pdf.as_deref().map(|v| v.print_job(paper)) else {
-            return;
-        };
-        self.print_emit(job);
+        while let Some(paper) = self.print_paper()
+            && let Some(job) = self.pdf.as_deref().map(|v| v.print_job(paper))
+            && self.print_emit(job)
+        {}
     }
 }
 

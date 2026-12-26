@@ -1435,8 +1435,9 @@ impl<'a> Builder<'a> {
             r if native && r.is_zero() => CornerRadii::uniform(NATIVE_FRAME_RADIUS),
             r => r,
         };
-        let shaped = lumen_common::corner::shapes(style)
-            .filter(|_| !radii.is_zero())
+        let shaped = (!radii.is_zero())
+            .then(|| lumen_common::corner::shapes(style))
+            .flatten()
             .map(|shapes| corners::ShapedBox {
                 rect: f.rect,
                 radii,
@@ -1580,8 +1581,11 @@ impl<'a> Builder<'a> {
         // Outline: outside the border box (by `outline-offset`), not
         // affecting layout; corners follow the border radii.
         let ow = style.outline_width;
+        if ow <= 0.0 || style.outline_style == BorderStyle::None {
+            return;
+        }
         let color = style.outline_color.with_opacity(op);
-        if ow > 0.0 && style.outline_style != BorderStyle::None && !color.is_transparent() {
+        if !color.is_transparent() {
             let out = style.outline_offset + ow;
             if let Some(b) = &shaped {
                 let (w, c) = (
@@ -1772,7 +1776,7 @@ impl<'a> Builder<'a> {
                 let round = CornerRadii::uniform(h / 2.0);
                 self.fill(clip, bar, colors.track, round);
                 let color = match fill {
-                    BarFill::Accent => colors.accent,
+                    BarFill::Accent | BarFill::Busy => colors.accent,
                     BarFill::Good => Color::rgb(0x10, 0x7C, 0x10).with_opacity(op),
                     BarFill::Fair => Color::rgb(0xFF, 0xB9, 0x00).with_opacity(op),
                     BarFill::Poor => Color::rgb(0xD8, 0x3B, 0x01).with_opacity(op),
@@ -1793,7 +1797,22 @@ impl<'a> Builder<'a> {
                         CornerRadii([corner(left), corner(right), corner(right), corner(left)]);
                     self.fill(clip, part, color, radii);
                 }
-                let frame = if fill == BarFill::Accent { 0x80 } else { 0x4D };
+                if fill == BarFill::Busy
+                    && let Some(image) = crate::busy::block(bar.width, h, color)
+                {
+                    self.emit(
+                        clip,
+                        DisplayItem::Image {
+                            rect: bar,
+                            image,
+                            fit: lumen_common::style::ObjectFit::Fill,
+                            position: Default::default(),
+                            opacity: 1.0,
+                        },
+                    );
+                }
+                let accent = matches!(fill, BarFill::Accent | BarFill::Busy);
+                let frame = if accent { 0x80 } else { 0x4D };
                 let frame = Color::rgba(0x76, 0x76, 0x76, frame).with_opacity(op);
                 self.ring(clip, bar, frame, round);
             }
@@ -2434,7 +2453,7 @@ impl<'a> Builder<'a> {
             Gradient(Arc<GradientLayer>),
         }
         let (src, iw, ih) = match source {
-            BorderImageSource::Url(url) => match self.tree.css_images.get(url) {
+            BorderImageSource::Url(url, _) => match self.tree.css_images.get(url) {
                 Some(img) => (Src::Image(img.clone()), img.width as f32, img.height as f32),
                 None => return false,
             },
@@ -3136,7 +3155,8 @@ fn layer_tiling(
     positioning: Rect,
     painting: Rect,
 ) -> Option<ImageTiling> {
-    let (iw, ih) = (image.width as f32, image.height as f32);
+    let natural = |px: u32| px as f32 / geometry.density;
+    let (iw, ih) = (natural(image.width), natural(image.height));
     if iw <= 0.0 || ih <= 0.0 || painting.is_empty() {
         return None;
     }
@@ -3212,6 +3232,9 @@ fn gradient_tiling(
 /// Painted border sides of `f` (widths zeroed for `none`/`hidden` sides)
 /// and their colors times `opacity`; `None` when no side is visible.
 fn painted_border(f: &Fragment, opacity: f32) -> Option<(EdgeSizes, Edges<Color>)> {
+    if f.border == EdgeSizes::ZERO {
+        return None;
+    }
     let styles = f.style.border_style;
     let painted = |w: f32, s: BorderStyle| {
         if w > 0.0 && !matches!(s, BorderStyle::None | BorderStyle::Hidden) {

@@ -10,10 +10,6 @@ area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, 
 input[type="hidden" i] { display: none !important; }
 dialog:not([open]) { display: none; }
 [popover]:not(:popover-open) { display: none; }
-/* Scripting on: <noscript> holds raw text and is not rendered. */
-@media (scripting: enabled) {
-  noscript { display: none !important; }
-}
 audio:not([controls]) { display: none; }
 select option, select optgroup { display: none; }
 /* Shadow DOM: slots only pass their assigned nodes through. */
@@ -40,7 +36,7 @@ dialog {
 }
 /* Open dialogs and popovers are painted in the top layer (above every
    stacking context); Chrome centers them with inset 0 + auto margins. */
-:is(dialog:modal, [popover]:popover-open, :fullscreen) { overlay: auto !important; }
+dialog:modal, [popover]:popover-open, :fullscreen { overlay: auto !important; }
 dialog:modal {
   position: fixed; inset-block: 0; overflow: auto;
   max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em);
@@ -241,6 +237,7 @@ button, input[type="button" i], input[type="submit" i], input[type="reset" i] {
   background-color: ButtonFace; color: ButtonText; text-align: center; cursor: default;
   box-sizing: border-box;
 }
+input:is([type="submit" i], [type="reset" i], [type="button" i]) { white-space: pre; }
 /* Chrome's `:-internal-autofill-selected` look for browser-filled fields. */
 input:autofill, textarea:autofill, select:autofill {
   background-image: none !important;
@@ -334,3 +331,15 @@ svg :is(a, circle, ellipse, foreignObject, g, image, line, path, polygon, polyli
 /* (It moves in a shadow tree, see the `marquee` chunk.) */
 marquee { display: inline-block; width: -webkit-fill-available; overflow: hidden; text-align: initial; white-space: nowrap; }
 marquee[direction="up" i], marquee[direction="down" i] { white-space: initial; }
+/* MathML Core. What scripts, fractions and operators do to their contents is
+   in the layout (`math.rs`). */
+math {
+  direction: ltr; font-family: math; font-weight: normal; font-style: normal; line-height: normal;
+  letter-spacing: normal; word-spacing: normal; text-indent: 0; text-transform: none; white-space: nowrap;
+}
+math[display="block" i] { display: block; }
+math merror { border: 1px solid red; background-color: lightyellow; }
+math mphantom { visibility: hidden; }
+math mfrac { padding-inline: 1px; }
+math mtd { padding: 0.5ex 0.4em; text-align: center; }
+math :is(annotation, annotation-xml) { display: none; }

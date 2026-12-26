@@ -688,6 +688,9 @@ pub enum EngineCommand {
     Revisit(Box<FramePoint>),
     /// The window's place changed.
     SetWindowPlace(WindowPlace),
+    /// Between engines: the document of a window that script here may have
+    /// known is gone.
+    WindowLeft,
     /// Load `url`, replacing the current document. Same-document
     /// navigations (see [`LoadKind`]) must not refetch: commit + `ScrollTo`.
     /// `post`: send a POST with this body (form submission, or a
@@ -811,6 +814,14 @@ pub enum EngineCommand {
     /// Report this engine's memory use (phase 4, `about:settings` "About");
     /// answered with one [`EngineEvent::Memory`].
     ReportMemory,
+    /// Tell of the document and its changes
+    /// ([`EngineEvent::Accessibility`]), or no longer.
+    Accessibility(bool),
+    /// Do something with a node of that tree.
+    AccessibilityAction {
+        target: u64,
+        action: crate::a11y::Action,
+    },
     /// Run `source` in the active document's main realm (test automation;
     /// the shell only sends it with `LUMEN_AUTOMATION=1`). Answered with one
     /// [`EngineEvent::EvalResult`].
@@ -856,13 +867,15 @@ pub enum EngineCommand {
 /// How to lay a document out for printing ([`EngineCommand::Print`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PrintSettings {
-    /// Portrait paper size, CSS px (96 per inch); `@page { size }` wins.
+    /// Paper size, CSS px (96 per inch); `@page { size }` wins.
     pub paper: Size,
     /// Page margins, CSS px; `@page { margin }` wins.
     pub margins: EdgeSizes,
     /// "Background graphics": backgrounds and colors print as on screen
     /// (off: Chrome's default, see `ComputedStyle::print_color_adjust_exact`).
     pub backgrounds: bool,
+    /// How large the document is on the paper (1: as laid out).
+    pub scale: f32,
 }
 
 impl PrintSettings {
@@ -879,6 +892,7 @@ impl PrintSettings {
             paper,
             margins: EdgeSizes::all(Self::DEFAULT_MARGIN),
             backgrounds: false,
+            scale: 1.0,
         }
     }
 }
@@ -903,6 +917,9 @@ pub struct PrintJob {
     /// Per page the slice drawn above its own: the header rows of a table
     /// that goes on there (missing: none).
     pub heads: Vec<Option<(f32, f32)>>,
+    /// Per page what the browser writes into the margins, on the paper (CSS
+    /// px; missing: nothing). The engine leaves it empty.
+    pub marks: Vec<DisplayList>,
     /// The document title (else its URL): the print job's name.
     pub title: String,
     /// Where the document's links are (its px), and where they lead.
@@ -1277,6 +1294,8 @@ pub enum EngineEvent {
     /// A right click whose `contextmenu` event nobody canceled: the shell
     /// opens its context menu for what was under the pointer.
     ContextMenu(Box<ContextMenuRequest>),
+    /// The document as assistive technology sees it, frames included.
+    Accessibility(Arc<crate::a11y::Tree>),
     /// `window.print()`: answer with [`EngineCommand::Print`] to print or
     /// [`EngineCommand::PrintDone`] to refuse (script waits for either).
     PrintRequest,

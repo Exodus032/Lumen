@@ -33,6 +33,7 @@ use lumen_common::filter::SvgFilter;
 use lumen_common::flow::Flow;
 use lumen_common::forms::InputType;
 use lumen_common::geom::{Edges, Size};
+use lumen_common::hash::QuickMap;
 use lumen_common::style::DrivenAnimation;
 use lumen_common::style::{
     AnchorLength, AnchorStyle, AnimationDirection, AnimationFillMode, AnimationRun, Appearance,
@@ -353,7 +354,7 @@ struct DocCache {
     /// i.e. not just its parent's custom properties without grid names.
     /// Lets a restyle tell whether an element's children see different
     /// custom properties / grid line names, without keeping the maps.
-    aux: HashMap<NodeId, (u64, Aux)>,
+    aux: QuickMap<NodeId, (u64, Aux)>,
     /// Bit per node: the element's (or its pseudo-elements') declarations
     /// use `var()`/named grid lines or it has a `style` attribute, so a
     /// change of the inherited [`Aux`] must recompute it.
@@ -392,7 +393,7 @@ impl DocCache {
             media: *input.media,
             quirks,
             index: RuleIndex::build(sheets, input.media, quirks),
-            aux: HashMap::new(),
+            aux: QuickMap::default(),
             aux_deps: Vec::new(),
             base: base.clone(),
             url: input.document.url.clone(),
@@ -1339,7 +1340,7 @@ fn element_children(doc: &Document, id: NodeId, out: &mut Vec<NodeId>) {
 /// Drop the styles (and aux fingerprints) of nodes no longer styled:
 /// removed, recycled, under a `display: none` ancestor or too deep. Returns
 /// whether any were dropped.
-fn sweep(doc: &Document, styles: &mut StyleMap, store: &mut HashMap<NodeId, (u64, Aux)>) -> bool {
+fn sweep(doc: &Document, styles: &mut StyleMap, store: &mut QuickMap<NodeId, (u64, Aux)>) -> bool {
     let mut reach = vec![false; doc.len()];
     let mut stack: Vec<(NodeId, u32)> = doc.children(doc.root()).map(|c| (c, 0)).collect();
     let mut children = Vec::new();
@@ -1371,7 +1372,7 @@ struct Traversal<'a> {
     incremental: bool,
     aux: Vec<Option<Aux>>,
     /// [`DocCache::aux`], updated for every recomputed element.
-    store: HashMap<NodeId, (u64, Aux)>,
+    store: QuickMap<NodeId, (u64, Aux)>,
     /// [`DocCache::aux_deps`], updated for every recomputed element.
     aux_deps: Vec<u64>,
     /// [`CustomMap::fingerprint`] by map address (the maps outlive the pass).
@@ -3058,6 +3059,15 @@ impl<'a> Ctx<'a> {
         Some((w.unwrap_or(vp.width), h.unwrap_or(vp.height)))
     }
 
+    /// Whether `id` is in the top layer.
+    fn has_backdrop(&self, id: NodeId) -> bool {
+        self.doc.element_state(id).intersects(
+            ElementState::MODAL
+                .union(ElementState::POPOVER_OPEN)
+                .union(ElementState::FULLSCREEN),
+        ) || self.doc.leaves_top_layer(id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn for_matches(
         &self,
@@ -3073,8 +3083,7 @@ impl<'a> Ctx<'a> {
         const OWN: u32 = 1 << 30;
         const OUTER: u32 = 2 << 30;
         let rules = self.rules;
-        let sel_of =
-            |r: u32, s: u32| -> &'a Selector { &rules.get(r).rule.selectors[s as usize] };
+        let sel_of = |r: u32, s: u32| -> &'a Selector { &rules.get(r).rule.selectors[s as usize] };
         if self.doc.is_generated(id) {
             return self.for_generated(mctx, styles, id, el, pseudos, f);
         }
@@ -3643,6 +3652,10 @@ impl<'a> Ctx<'a> {
         let mut found: Vec<(PseudoElement, u32, u32)> = Vec::new();
         self.for_matches(self.mctx, styles, id, el, tree, true, |r, sel, s| {
             if let Some(p) = sel.pseudo {
+                // (The UA sheet has a rule for that of any element.)
+                if p == PseudoElement::Backdrop && !self.has_backdrop(id) {
+                    return;
+                }
                 let starting = rules.get(r).rule.starting;
                 self.has_starting.set(self.has_starting.get() || starting);
                 if !starting || self.starting.get() {
@@ -3653,10 +3666,7 @@ impl<'a> Ctx<'a> {
         if found.is_empty() {
             return Vec::new();
         }
-        if found
-            .iter()
-            .any(|&(_, r, _)| rules.get(r).rule.uses_aux)
-        {
+        if found.iter().any(|&(_, r, _)| rules.get(r).rule.uses_aux) {
             self.aux_dep.set(true);
         }
         let cq = self.cq_ref(styles, id);
@@ -3673,15 +3683,15 @@ impl<'a> Ctx<'a> {
                 kinds.push(p);
             }
         }
-        for which in PSEUDOS.into_iter().chain(kinds) {
+        let present = PSEUDOS
+            .into_iter()
+            .filter(|which| found.iter().any(|(p, ..)| p == which));
+        for which in present.chain(kinds) {
             let mut buf: Vec<(u32, u32)> = found
                 .iter()
                 .filter(|(p, ..)| *p == which)
                 .map(|&(_, r, s)| (r, s))
                 .collect();
-            if buf.is_empty() {
-                continue;
-            }
             let eligible = match which {
                 PseudoElement::Before | PseudoElement::After => {
                     buf.iter().any(|&(r, _)| rules.get(r).rule.has_content)
@@ -3708,13 +3718,8 @@ impl<'a> Ctx<'a> {
                     buf.iter().any(|&(r, _)| rules.get(r).origin >= AUTHOR)
                 }
                 // Only top-layer elements have a backdrop.
-                PseudoElement::Backdrop => {
-                    self.doc.element_state(id).intersects(
-                        ElementState::MODAL
-                            .union(ElementState::POPOVER_OPEN)
-                            .union(ElementState::FULLSCREEN),
-                    ) || self.doc.leaves_top_layer(id)
-                }
+                // (The others are not in `found`.)
+                PseudoElement::Backdrop => true,
                 // Style sheets fold it into `scrollbar-width`.
                 PseudoElement::Scrollbar | PseudoElement::Unseen => false,
                 // (The UA rule knows which.)
@@ -4409,6 +4414,8 @@ struct Flags {
     areas: Option<Arc<GridAreas>>,
     /// Further `background-image` layers (computed in `finish`).
     image_extras: Option<Arc<layers::ImageExtras>>,
+    /// `LayerGeometry::density` of the first URL layer.
+    image_density: f32,
     /// Background geometry longhands given as lists (position-x,
     /// position-y, size, repeat), for layers after the first.
     bg_lists: [Option<Arc<[Value]>>; 4],
@@ -5143,6 +5150,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                 areas: None,
                 gradient: None,
                 image_extras: None,
+                image_density: 1.0,
                 bg_lists: [None, None, None, None],
                 transform_parts: [None, None, None, None],
                 motion_parts: [None, None, None, None],
@@ -6618,6 +6626,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
         if prop == Prop::BackgroundImage {
             self.f.image_extras = None;
+            self.f.image_density = 1.0;
             self.f.gradient = None;
         }
         match prop {
@@ -6873,7 +6882,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             (P::ScrollbarWidth, V::ScrollbarWidth(x)) => self.s.scrollbar_width = *x,
             (P::BorderImageSource, V::BorderImageSource(spec)) => {
                 let source = spec.as_ref().map(|s| match s {
-                    layers::ImageSpec::Url(url) => BorderImageSource::Url((**url).clone()),
+                    layers::ImageSpec::Url(url) => self.image_source(url),
                     layers::ImageSpec::Gradient(g) => BorderImageSource::Gradient(self.gradient(g)),
                 });
                 self.border_image_mut().source = source;
@@ -7054,7 +7063,16 @@ impl<'b, 'a> Builder<'b, 'a> {
                 self.s.set_color_origin(ColorSlot::BackgroundColor, origin);
             }
             (P::BackgroundImage, V::Image(u, g, extras)) => {
-                self.s.background_image = u.as_deref().cloned();
+                let ratio = self.ctx.media.device_pixel_ratio;
+                let (url, density) = match u {
+                    Some(u) => {
+                        let (url, density) = u.pick(ratio);
+                        (Some((**url).clone()), density)
+                    }
+                    None => (None, 1.0),
+                };
+                self.s.background_image = url;
+                self.f.image_density = density;
                 self.s.background_layers = Arc::from([]);
                 self.s.background_gradients = Arc::from([]);
                 self.f.gradient = g.clone();
@@ -7320,7 +7338,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             (P::ListStyleImage, V::BorderImageSource(spec)) => {
                 self.s.list_style_image = spec.as_ref().map(|s| {
                     Arc::new(match s {
-                        layers::ImageSpec::Url(url) => BorderImageSource::Url((**url).clone()),
+                        layers::ImageSpec::Url(url) => self.image_source(url),
                         layers::ImageSpec::Gradient(g) => {
                             BorderImageSource::Gradient(self.gradient(g))
                         }
@@ -7570,6 +7588,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                     position_y: pos(&gs.y),
                     repeat_x: gs.repeat.0,
                     repeat_y: gs.repeat.1,
+                    density: 1.0,
                 }
             }
             None => self.layer_geometry_at(spec.index),
@@ -7653,6 +7672,12 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
     }
 
+    /// The image `url` names on this screen.
+    fn image_source(&self, url: &layers::ImageUrl) -> BorderImageSource {
+        let (url, density) = url.pick(self.ctx.media.device_pixel_ratio);
+        BorderImageSource::Url((**url).clone(), density)
+    }
+
     /// Geometry given with a `background` shorthand layer.
     fn own_layer_geometry(&self, gs: &layers::LayerGeomSpec) -> LayerGeometry {
         let pos = |p: &layers::PosSpec| layers::computed_position(p.from_end, self.lp(&p.len));
@@ -7662,6 +7687,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             position_y: pos(&gs.y),
             repeat_x: gs.repeat.0,
             repeat_y: gs.repeat.1,
+            density: 1.0,
         }
     }
 
@@ -7784,12 +7810,17 @@ impl<'b, 'a> Builder<'b, 'a> {
             let layers: Vec<ImageLayer> = extras
                 .layers
                 .iter()
-                .map(|l| ImageLayer {
-                    url: (*l.url).clone(),
-                    geometry: match &l.geometry {
+                .map(|l| {
+                    let (url, density) = l.url.pick(self.ctx.media.device_pixel_ratio);
+                    let mut geometry = match &l.geometry {
                         Some(gs) => self.own_layer_geometry(gs),
                         None => self.layer_geometry_at(l.index),
-                    },
+                    };
+                    geometry.density = density;
+                    ImageLayer {
+                        url: (**url).clone(),
+                        geometry,
+                    }
                 })
                 .collect();
             // The first URL layer takes its own entry of the lists.
@@ -7798,6 +7829,11 @@ impl<'b, 'a> Builder<'b, 'a> {
                 self.s.background_geometry = (g != LayerGeometry::INITIAL).then(|| Arc::new(g));
             }
             self.s.background_layers = layers.into();
+        }
+        // (After the longhands, which know nothing of it.)
+        let density = self.f.image_density;
+        if self.s.background_geometry().density != density {
+            set_geometry(&mut self.s.background_geometry, |g| g.density = density);
         }
         if let Some(specs) = self.f.gradient.take() {
             self.s.background_gradients = specs

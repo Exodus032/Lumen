@@ -91,6 +91,11 @@ const TURN_STEPS: [&str; 9] = [
 /// collects (again every this long while input continues).
 const INPUT_GC_DELAY: Duration = Duration::from_secs(1);
 
+/// A window's document leaves a realm of about a megabyte to the pages that
+/// share its heap; an idle one of them would keep it. Several windows that
+/// close together are one collection.
+const WINDOW_GC_DELAY: Duration = Duration::from_secs(1);
+
 /// The input-burst collection waits at least this long after the latest
 /// input, so it runs between keystrokes rather than delaying one.
 const INPUT_GC_PAUSE: Duration = Duration::from_millis(150);
@@ -105,7 +110,16 @@ const INPUT_GC_MAX_COST: Duration = Duration::from_millis(60);
 /// heap) would.
 pub(crate) const POST_LOAD_GC_DELAY: Duration = Duration::from_secs(2);
 
-/// A scheduled collection waits until no input arrived for this long.
+/// A document that did not finish loading by then holds up no other one on its
+/// thread; one that did counts as arriving for `AFTER_ARRIVAL` longer.
+const LONGEST_ARRIVAL: Duration = Duration::from_secs(10);
+pub(crate) const AFTER_ARRIVAL: Duration = Duration::from_secs(1);
+
+/// How often to look whether the script heap grew. (A page that does nothing
+/// has no turns, and is not looked at.)
+const GC_LOOK_INTERVAL: Duration = Duration::from_secs(5);
+/// A scheduled collection waits until no input arrived for this long, and
+/// until the documents in view on its thread are there.
 const GC_INPUT_QUIET: Duration = Duration::from_millis(500);
 /// The window `load` event waits for child frames' loads, but at most this
 /// long after the document's own images (a stalled ad frame must not keep
@@ -290,6 +304,14 @@ impl Commands {
         self.disconnected.get() || self.backlog.borrow().iter().any(ends)
     }
 
+    /// The owner is gone without a word: what it had to say about the end
+    /// comes first (it lets go right after `Shutdown`).
+    fn dropped(&self) -> bool {
+        let ends =
+            |cmd: &EngineCommand| matches!(cmd, EngineCommand::Shutdown | EngineCommand::Discard);
+        self.disconnected.get() && !self.backlog.borrow().iter().any(ends)
+    }
+
     /// What is being done is over: the document is about to go elsewhere, or
     /// for good.
     pub fn superseded(&self) -> bool {
@@ -456,9 +478,15 @@ impl Commands {
         .flatten()
     }
 
-    /// Block until the shell's print dialog for the job closed.
-    pub fn wait_print_done(&self) {
-        let _ = self.wait_for(|cmd| (*cmd == EngineCommand::PrintDone).then_some(()));
+    /// Block until the shell's print dialog for the job closed (`None`), or
+    /// wants the document with other settings.
+    pub fn wait_print_done(&self) -> Option<PrintSettings> {
+        self.wait_for(|cmd| match cmd {
+            EngineCommand::Print(settings) => Some(Some(*settings)),
+            EngineCommand::PrintDone => Some(None),
+            _ => None,
+        })
+        .flatten()
     }
 }
 
@@ -539,6 +567,10 @@ pub(crate) struct Engine {
     /// schedule one while collections are cheap (a YouTube-sized heap takes
     /// seconds per full collection; QuickJS's own threshold still runs).
     gc_cost: Duration,
+    /// Until when somebody waits for this document ([`Self::awaited`]).
+    pub(crate) arrives_by: Instant,
+    /// When to look next whether the script heap grew (`GC_LOOK_INTERVAL`).
+    gc_look: Option<Instant>,
     pub last_raf: Option<Instant>,
     /// For the next document: [`DocState::activated_before`].
     pub activated_before: bool,
@@ -651,6 +683,7 @@ pub(crate) struct Engine {
     /// When a same-thread child frame next needs [`Engine::poll_frames`]
     /// (as of the end of the last turn).
     pub(crate) local_due: Option<Instant>,
+    pub(crate) a11y: crate::a11y::Listener,
     /// Creates the script realm for a same-origin child frame in this
     /// engine's QuickJS runtime (set on local child engines by the parent).
     pub(crate) context_factory: Option<crate::frames::ContextFactory>,
@@ -805,6 +838,8 @@ impl Engine {
             gc_at: None,
             last_input: None,
             gc_cost: Duration::ZERO,
+            arrives_by: Instant::now() + LONGEST_ARRIVAL,
+            gc_look: None,
             last_raf: None,
             activated_before: false,
             canvases_seen: None,
@@ -853,6 +888,7 @@ impl Engine {
             frame_inbox: None,
             frame_early: VecDeque::new(),
             local_due: None,
+            a11y: crate::a11y::Listener::default(),
             context_factory: None,
             dialogs: None,
             within: None,
@@ -891,7 +927,7 @@ impl Engine {
             return Some(End::Moved);
         }
         let mut pending = self.ready_command();
-        if self.cmds.disconnected.get() {
+        if pending.is_none() && self.cmds.dropped() {
             return Some(End::Dropped);
         }
         let started = Instant::now();
@@ -966,7 +1002,7 @@ impl Engine {
         if self.moved {
             Some(End::Moved)
         } else {
-            self.cmds.disconnected.get().then_some(End::Dropped)
+            self.cmds.dropped().then_some(End::Dropped)
         }
     }
 
@@ -981,6 +1017,12 @@ impl Engine {
         let next = self.deadline();
         self.turn_at = next.map(|t| self.turn_at.map_or(t, |set| set.min(t)));
         self.turn_at
+    }
+
+    /// Whether the first document here still loads, or did a moment ago (a
+    /// player asks for its picture then).
+    pub(crate) fn awaited(&self, now: Instant) -> bool {
+        now < self.arrives_by
     }
 
     /// The earliest moment the loop has work without a command: script
@@ -1087,6 +1129,9 @@ impl Engine {
         }
         // Local child engines have no thread of their own.
         if let Some(t) = self.local_due {
+            next.at(t);
+        }
+        if let Some(t) = self.a11y.due {
             next.at(t);
         }
         next.tell(now);
@@ -1282,6 +1327,9 @@ impl Engine {
                 post,
                 initiator,
             } => self.navigate(url, kind, post, initiator),
+            EngineCommand::WindowLeft => {
+                self.gc_at.get_or_insert(Instant::now() + WINDOW_GC_DELAY);
+            }
             EngineCommand::Revisit(point) => {
                 if point.url.scheme() == "about" {
                     self.frame_srcdoc = point.srcdoc;
@@ -1414,6 +1462,10 @@ impl Engine {
                 }
             }
             EngineCommand::ReportMemory => self.report_memory(),
+            EngineCommand::Accessibility(on) => self.listen_a11y(on),
+            EngineCommand::AccessibilityAction { target, action } => {
+                self.a11y_action(target, action);
+            }
             EngineCommand::Eval { source } => {
                 // `@frame N <js>`: evaluate in the N-th child frame (test
                 // automation; the frame's `EvalResult` is forwarded).
@@ -1956,12 +2008,23 @@ impl Engine {
                 }
                 self.maybe_finish_load();
                 self.report_guard();
+                self.a11y_step(now);
                 self.local_due = self.frames_due();
             }
         }
     }
 
     fn scheduled_collection(&mut self, now: Instant) {
+        if self.gc_at.is_none()
+            && self.gc_look.is_none_or(|at| at <= now)
+            && let Content::Page(page) = &self.content
+            && let Some(script) = &page.script
+        {
+            self.gc_look = Some(now + GC_LOOK_INTERVAL);
+            if script.borrow().heap_grew() {
+                self.gc_at = Some(now);
+            }
+        }
         // A collection (hundreds of ms on app-sized heaps) never runs
         // while the user is moving, scrolling or typing.
         if let (Some(at), Some(input)) = (self.gc_at, self.last_input)
@@ -1969,6 +2032,9 @@ impl Engine {
             && now < input + GC_INPUT_QUIET
         {
             self.gc_at = Some(input + GC_INPUT_QUIET);
+        }
+        if self.gc_at.is_some_and(|t| t <= now) && self.host.arriving() {
+            self.gc_at = Some(now + GC_INPUT_QUIET);
         }
         if self.gc_at.is_some_and(|t| t <= now) {
             self.gc_at = None;
@@ -2288,7 +2354,11 @@ impl Engine {
         }
         if !force && self.in_view.throttled && self.painted {
             // Out of view it is not laid out, but is told that it is.
-            if self.visible && self.observers_due(false).is_some_and(|t| t <= Instant::now()) {
+            if self.visible
+                && self
+                    .observers_due(false)
+                    .is_some_and(|t| t <= Instant::now())
+            {
                 self.watch_out_of_view();
             }
             return;
@@ -2313,7 +2383,7 @@ impl Engine {
         if self.visible && !self.revealed {
             self.reveal();
         }
-        // Pattern constraints need the script context (never created for them).
+        // Pattern constraints need the script context (created if a control has one).
         if self.refresh_patterns() {
             state.borrow_mut().update_style();
         }
@@ -2337,9 +2407,13 @@ impl Engine {
         let paints = self.frame_dirty || st.needs_update();
         drop(st);
         let observes = self.visible
-            && self.observers_due(paints).is_some_and(|t| t <= Instant::now())
+            && self
+                .observers_due(paints)
+                .is_some_and(|t| t <= Instant::now())
             && (self.framed
-                || self.observed_at.is_none_or(|t| t.elapsed() >= FRAME_INTERVAL)
+                || self
+                    .observed_at
+                    .is_none_or(|t| t.elapsed() >= FRAME_INTERVAL)
                     && self
                         .script_rc()
                         .is_none_or(|s| !s.borrow().wants_animation_frame()));
@@ -2374,7 +2448,10 @@ impl Engine {
         }
         if self.visible {
             drop(st);
-            if self.observers_due(true).is_some_and(|t| t <= Instant::now()) {
+            if self
+                .observers_due(true)
+                .is_some_and(|t| t <= Instant::now())
+            {
                 self.run_observers();
             }
             st = state.borrow_mut();

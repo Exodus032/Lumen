@@ -102,6 +102,21 @@ pub enum Codec {
 }
 
 impl Codec {
+    /// The size of a video's pictures.
+    pub fn size(&self) -> Option<(u32, u32)> {
+        match self {
+            Codec::Avc { sps, .. } => {
+                let info = crate::mp4::sps::parse_sps(sps.first()?)?;
+                Some((info.width, info.height))
+            }
+            Codec::Hevc { width, height, .. }
+            | Codec::Av1 { width, height, .. }
+            | Codec::Vp8 { width, height, .. }
+            | Codec::Vp9 { width, height, .. } => Some((*width, *height)),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> Kind {
         match self {
             Codec::Avc { .. }
