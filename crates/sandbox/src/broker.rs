@@ -22,8 +22,9 @@ use crate::{Failure, HELPER_ARG, Role};
 /// An idle helper stays this long.
 const IDLE: Duration = Duration::from_secs(20);
 
-/// A question without an answer after this long: the helper hangs.
-const PATIENCE: Duration = Duration::from_secs(60);
+/// A question without an answer after [`keep`] looked this often (a minute):
+/// the helper hangs. Not a time: the computer may have slept meanwhile.
+const PATIENCE: u64 = 30;
 
 /// How often [`keep`] looks.
 const LOOK: Duration = Duration::from_secs(2);
@@ -75,8 +76,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Helper {
     process: Contained,
     control: Mutex<File>,
-    /// When the questions under way were asked.
-    asked: Mutex<Vec<(u64, Instant)>>,
+    /// The questions under way, and at which look they were asked.
+    asked: Mutex<Vec<(u64, u64)>>,
+    looks: AtomicU64,
     /// A conversation broke off. The process may take a moment to end after
     /// that; nobody starts something new with it meanwhile.
     broken: AtomicBool,
@@ -107,6 +109,7 @@ impl Helper {
             process,
             control: Mutex::new(ours),
             asked: Mutex::default(),
+            looks: AtomicU64::new(0),
             broken: AtomicBool::new(false),
         })
     }
@@ -144,7 +147,7 @@ impl Session {
         if self.helper.process.ended() {
             return Err(Failure::Lost);
         }
-        lock(&self.helper.asked).push((self.id, Instant::now()));
+        lock(&self.helper.asked).push((self.id, self.helper.looks.load(Ordering::Relaxed)));
         let result = run(&mut self.asker, &self.helper);
         lock(&self.helper.asked).retain(|(id, _)| *id != self.id);
         result.map_err(|e| {
@@ -367,9 +370,10 @@ impl Broker {
         let Some(helper) = &state.helper else {
             return false;
         };
+        let look = helper.looks.fetch_add(1, Ordering::Relaxed) + 1;
         let hangs = lock(&helper.asked)
             .iter()
-            .any(|(_, asked)| asked.elapsed() > PATIENCE);
+            .any(|(_, asked)| look - asked > PATIENCE);
         if hangs {
             helper.process.end();
         }
