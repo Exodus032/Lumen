@@ -371,6 +371,9 @@ struct DocCache {
     /// their siblings (`attr()`, `sibling-index()`).
     tree_deps: HashSet<NodeId>,
     facts: RuleFacts,
+    /// Styles found for elements that are not displayed ([`Mode::Probe`])
+    /// since the last change of anything.
+    probed: HashMap<NodeId, Arc<ComputedStyle>>,
 }
 
 impl DocCache {
@@ -394,6 +397,7 @@ impl DocCache {
             svg_filters: Vec::new(),
             tree_deps: HashSet::new(),
             facts: RuleFacts::default(),
+            probed: HashMap::new(),
         }
     }
 
@@ -558,6 +562,12 @@ pub(crate) fn run(
         Some(c) if incremental && c.quirks == quirks && c.media == *input.media => (Some(c), None),
         c => (None, c.map(|c| c.motion)),
     };
+    let old = old.map(|mut old| {
+        if probe.is_none() {
+            old.probed = HashMap::new();
+        }
+        old
+    });
     let (marks, cache, base) = match (changes, old) {
         (Some(ch), Some(mut old)) => {
             let (groups, scopes) = scope_groups(input, quirks, &mut old.groups);
@@ -582,7 +592,7 @@ pub(crate) fn run(
                     for g in &groups {
                         dep_sheets.extend((0..g.keep.len() as u32).map(|i| g.sheet(i)));
                     }
-                    let inv = invalidate(doc, &dep_sheets, ch);
+                    let inv = invalidate(doc, styles, &dep_sheets, ch);
                     drop(dep_sheets);
                     // The base URL moves only with `<base>` or the
                     // document URL (`pushState`).
@@ -699,6 +709,7 @@ pub(crate) fn run(
         mut svg_filters,
         mut tree_deps,
         mut facts,
+        mut probed,
     } = cache;
     if force_all {
         store.clear();
@@ -897,13 +908,10 @@ pub(crate) fn run(
     // Nodes can only stop being styled when the tree changed or an element
     // became `display: none`.
     let tree_changed = changes.is_some_and(|c| {
-        c.changes.iter().any(|c| {
-            matches!(
-                c,
-                DomChange::Children { .. }
-                    | DomChange::Recycled { .. }
-                    | DomChange::Inserted { .. }
-            )
+        c.changes.iter().any(|c| match c {
+            DomChange::Children { .. } => true,
+            DomChange::Recycled { node } => styles.get(*node).is_some(),
+            _ => false,
         })
     });
     if incremental && (force_all || tree_changed || t.hidden) && sweep(doc, styles, &mut t.store) {
@@ -916,7 +924,15 @@ pub(crate) fn run(
         tree_deps.retain(|&n| styles.get(n).is_some());
     }
     let damage = t.damage;
-    if probe.is_none() {
+    if let Some((id, out)) = probe {
+        let style = out.take();
+        if let Some(style) = &style
+            && probed.len() < MAX_PROBED
+        {
+            probed.insert(id, style.clone());
+        }
+        out.set(style);
+    } else {
         let mut motion = motion.borrow_mut();
         if !motion.is_empty() {
             motion.drop_undeclared(styles);
@@ -958,8 +974,25 @@ pub(crate) fn run(
         svg_filters,
         tree_deps,
         facts,
+        probed,
     }));
     damage
+}
+
+/// So many styles of elements not displayed are kept.
+const MAX_PROBED: usize = 4096;
+
+/// The style found before for `id`, which is not displayed, if nothing has
+/// changed since.
+pub(crate) fn probed(
+    input: &StyleInput<'_>,
+    styles: &StyleMap,
+    id: NodeId,
+) -> Option<Arc<ComputedStyle>> {
+    let cache = styles.engine_data_ref()?.downcast_ref::<DocCache>()?;
+    (cache.media == *input.media)
+        .then(|| cache.probed.get(&id).cloned())
+        .flatten()
 }
 
 /// The SVG filters `s` refers to.
@@ -1149,7 +1182,10 @@ fn mark_shadow(
                     mark(*node, D_SUBTREE);
                 }
             }
-            DomChange::Text { .. } | DomChange::Recycled { .. } => {}
+            DomChange::Text { .. }
+            | DomChange::Texts { .. }
+            | DomChange::Removed { .. }
+            | DomChange::Recycled { .. } => {}
         }
     }
     any
@@ -1456,6 +1492,8 @@ impl<'a> Traversal<'a> {
             .collect();
         stack.reverse();
         let mut children = Vec::new();
+        let counted = lumen_common::tally::start();
+        let (mut styled, mut first) = (0, None);
         // The walk's current flat-tree path: each element with the ancestor
         // filter of its children (a superset of their DOM ancestors').
         let mut path: Vec<(NodeId, AncestorFilter)> = Vec::new();
@@ -1488,6 +1526,10 @@ impl<'a> Traversal<'a> {
                 (Some(_), None) => AncestorFilter::of(doc, id, self.ctx.quirks),
             };
             self.ctx.ancestors.set(Some((id, filter)));
+            if need {
+                styled += 1;
+                first.get_or_insert((id, mark, aux_dep));
+            }
             let mut changed = false;
             // Skipped: same aux as the parent, so what children see changed
             // with it.
@@ -1656,6 +1698,14 @@ impl<'a> Traversal<'a> {
                     }
                 }));
             }
+        }
+        if let Some((id, mark, vars)) = first.filter(|_| styled > 8) {
+            lumen_common::tally::add(counted, styled, || {
+                let el = doc.element(id);
+                let name = el.map_or("", |e| &*e.name);
+                let class = el.and_then(|e| e.attr("class")).unwrap_or("");
+                format!("elements styled from {name}.{class} (mark {mark}, variables {vars})")
+            });
         }
     }
 
@@ -5303,6 +5353,11 @@ impl<'b, 'a> Builder<'b, 'a> {
         let settled = self.settled_animations(&first);
         // So do the running ones with what only mixes as specified.
         let playing = self.playing();
+        let unknown = |name: &str| !self.ctx.keyframes.contains_key(name);
+        if self.ctx.motion.borrow().has_empty(self.subject(), &unknown) {
+            let mut motion = self.ctx.motion.borrow_mut();
+            motion.set_empty(self.subject(), &unknown);
+        }
         let mixed_blocks: Vec<DeclBlock> = playing
             .iter()
             .filter_map(|p| self.mixed_block(p, &first, matched))
