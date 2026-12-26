@@ -2,11 +2,11 @@
 //! information menus), as entries for [`crate::context_menu`].
 
 use lumen_common::Url;
-use lumen_common::msg::TabId;
 use lumen_common::permissions::{PermissionName, Setting};
 
 use crate::context_menu::{MenuAction, MenuEntry, TabAction};
 use crate::keys::{Action, FindKey};
+use crate::tabs::Tab;
 use crate::zoom::ZoomStep;
 
 fn run(label: &str, shortcut: Option<&'static str>, action: Action) -> MenuEntry {
@@ -48,18 +48,36 @@ pub fn app(web: bool, closed: bool) -> Vec<MenuEntry> {
     ]
 }
 
-/// The menu of tab `idx` (called `tab`) of `count`.
-pub fn tab(tab: TabId, idx: usize, count: usize, closed: bool) -> Vec<MenuEntry> {
-    let item =
-        |label, shortcut, action| MenuEntry::item(label, shortcut, MenuAction::Tab(tab, action));
+/// The menu of tab `idx` of `tabs`.
+pub fn tab(tabs: &[Tab], idx: usize, closed: bool) -> Vec<MenuEntry> {
+    let (tab, count) = (&tabs[idx], tabs.len());
+    let item = |label, shortcut, action| {
+        MenuEntry::item(label, shortcut, MenuAction::Tab(tab.id(), action))
+    };
+    let (pinned, muted) = (tab.pinned(), tab.muted());
+    let others = tabs
+        .iter()
+        .enumerate()
+        .any(|(i, t)| i != idx && !t.pinned());
     vec![
         item("New tab to the right", None, TabAction::NewRight),
         MenuEntry::Separator,
         item("Reload", Some("Ctrl+R"), TabAction::Reload),
         item("Duplicate", None, TabAction::Duplicate),
+        item(
+            if pinned { "Unpin tab" } else { "Pin tab" },
+            None,
+            TabAction::Pin(!pinned),
+        ),
+        item(
+            if muted { "Unmute tab" } else { "Mute tab" },
+            None,
+            TabAction::Mute(!muted),
+        ),
+        item("Move tab to new window", None, TabAction::NewWindow).enabled(count > 1),
         MenuEntry::Separator,
         item("Close", Some("Ctrl+W"), TabAction::Close),
-        item("Close other tabs", None, TabAction::CloseOthers).enabled(count > 1),
+        item("Close other tabs", None, TabAction::CloseOthers).enabled(others),
         item("Close tabs to the right", None, TabAction::CloseRight).enabled(idx + 1 < count),
         MenuEntry::Separator,
         run("Reopen closed tab", Some("Ctrl+Shift+T"), Action::ReopenTab).enabled(closed),
@@ -196,6 +214,8 @@ pub fn site(
 
 #[cfg(test)]
 mod tests {
+    use lumen_common::msg::TabId;
+
     use super::*;
 
     fn labels(entries: &[MenuEntry]) -> Vec<&str> {
@@ -209,8 +229,12 @@ mod tests {
 
     #[test]
     fn a_tab_offers_what_its_place_allows() {
-        let id = TabId(3);
-        let only = tab(id, 0, 1, false);
+        let now = std::time::Instant::now();
+        let tabs = |n: u64| -> Vec<Tab> {
+            let blank = || Url::parse("about:blank").unwrap();
+            (0..n).map(|i| Tab::new(TabId(i), blank(), now)).collect()
+        };
+        let only = tab(&tabs(1), 0, false);
         for label in [
             "Close other tabs",
             "Close tabs to the right",
@@ -218,7 +242,7 @@ mod tests {
         ] {
             assert!(!enabled(&only, label), "{label}");
         }
-        let last = tab(id, 4, 5, true);
+        let last = tab(&tabs(5), 4, true);
         assert!(enabled(&last, "Close other tabs") && enabled(&last, "Reopen closed tab"));
         assert!(!enabled(&last, "Close tabs to the right"));
     }

@@ -2166,6 +2166,13 @@ impl ScriptContext for JsContext {
         );
     }
 
+    fn set_muted(&mut self, muted: bool) {
+        crate::media::set_muted(&self.shared, muted);
+        if let Some(audio) = &*self.shared.audio.borrow() {
+            audio.set_muted(muted);
+        }
+    }
+
     fn before_unload(&mut self, reload: bool, show: bool) -> Leave {
         crate::leave::ask(&self.shared, reload, show)
     }

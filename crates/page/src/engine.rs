@@ -503,6 +503,8 @@ pub(crate) struct Engine {
     pub visible: bool,
     /// A hidden tab sends a frame ([`EngineCommand::Glance`]).
     glancing: bool,
+    /// The user does not want to hear the page.
+    pub(crate) muted: bool,
     /// The page area has keyboard focus (`SetFocus`).
     pub focused: bool,
     /// Shell scroll offset (`ScrollPosition`).
@@ -755,6 +757,7 @@ impl Engine {
             scale: 1.0,
             visible: true,
             glancing: false,
+            muted: false,
             focused: true,
             scroll: Point::ZERO,
             color_scheme: ColorScheme::Light,
@@ -1262,6 +1265,13 @@ impl Engine {
             EngineCommand::Resize { viewport, scale } => self.set_viewport(viewport, scale),
             EngineCommand::SetVisible(visible) => self.set_visible(visible),
             EngineCommand::Glance => self.glance(),
+            EngineCommand::Mute(muted) => {
+                self.muted = muted;
+                if let Some(script) = self.script_rc() {
+                    script.borrow_mut().set_muted(muted);
+                }
+                self.mute_frames();
+            }
             EngineCommand::SetWindowName(name) => self.set_script_window_name(name),
             EngineCommand::Input(event) => {
                 self.last_input = Some(Instant::now());
@@ -1627,6 +1637,9 @@ impl Engine {
         {
             let url = page.state.borrow().doc.url.clone();
             ctx.run_classic(&source, &url, None);
+        }
+        if self.muted {
+            ctx.set_muted(true);
         }
         page.script = Some(Rc::new(RefCell::new(ctx)));
         self.deliver_resource_timings();

@@ -1022,17 +1022,13 @@ impl Pages {
             for profile in profiles.iter().filter(|p| p.browser.id == browser.id) {
                 let _ = write!(
                     html,
-                    "<tr><td class=\"name\">{}<br><span class=\"muted\">{}</span></td><td>",
+                    "<tr><td class=\"name\">{}<br><span class=\"muted\">{}</span></td><td class=\"small\">",
                     esc(browser.name),
                     esc(&profile.label)
                 );
                 html.push_str(&link("Import all", profile, None));
                 for kind in [Kind::Bookmarks, Kind::History, Kind::Cookies] {
-                    html.push_str(&link(
-                        &format!("<span class=\"small\">{}</span>", capitalized(kind.label())),
-                        profile,
-                        Some(kind),
-                    ));
+                    html.push_str(&link(&capitalized(kind.label()), profile, Some(kind)));
                 }
                 html.push_str("</td></tr>");
             }

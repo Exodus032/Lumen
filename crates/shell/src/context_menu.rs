@@ -102,6 +102,10 @@ pub enum TabAction {
     NewRight,
     Reload,
     Duplicate,
+    Pin(bool),
+    Mute(bool),
+    /// Into a window of its own.
+    NewWindow,
     Close,
     CloseOthers,
     CloseRight,
@@ -514,7 +518,7 @@ mod tests {
         assert!(!items[0].is_enabled());
         assert!(items[1].is_enabled());
         assert_eq!(
-            ContextMenu::new(items, Point::ZERO, MIN_W).action(7),
+            ContextMenu::new(items, Point::ZERO, MIN_W).action(8),
             Some(MenuAction::ViewSource)
         );
         let internal = build_items(&req(), false, false, false, None);

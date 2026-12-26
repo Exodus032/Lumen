@@ -1918,6 +1918,9 @@ pub trait ScriptContext {
     /// timers ≥ 1 s apart) or unthrottle timers.
     fn set_visible(&mut self, visible: bool);
 
+    /// Nothing the document plays is heard, whatever it does.
+    fn set_muted(&mut self, _muted: bool) {}
+
     /// Fire `beforeunload` in the document and those of its frames in this
     /// runtime (the others: [`ScriptHost::ask_frames`]). A document that
     /// objects and that the user has used shows [`DialogKind::Leave`]

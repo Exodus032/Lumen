@@ -810,6 +810,7 @@ pub struct SavedTab {
     pub sandbox: Sandbox,
     /// Shown until it loads.
     pub title: String,
+    pub pinned: bool,
 }
 
 impl SavedTab {
@@ -820,6 +821,7 @@ impl SavedTab {
             initiator: Initiator::Browser,
             sandbox: Sandbox::NONE,
             title: String::new(),
+            pinned: false,
         }
     }
 
@@ -831,7 +833,11 @@ impl SavedTab {
         };
         let sandbox = self.sandbox.bits();
         let title = self.title.replace(['\t', '\r', '\n'], " ");
-        format!("tab\t{}\t{initiator}\t{sandbox}\t{title}\n", self.url)
+        let pinned = if self.pinned { "\tpinned" } else { "" };
+        format!(
+            "tab\t{}\t{initiator}\t{sandbox}\t{title}{pinned}\n",
+            self.url
+        )
     }
 
     /// The fields after `tab`. (Lines without an initiator are from before
@@ -850,6 +856,7 @@ impl SavedTab {
             initiator,
             sandbox: Sandbox::from_bits(bits),
             title: fields.next().unwrap_or_default().to_owned(),
+            pinned: fields.next() == Some("pinned"),
         })
     }
 }
@@ -1446,12 +1453,14 @@ mod tests {
                     initiator: Initiator::of(&u("https://evil.test:8443/")),
                     sandbox: Sandbox::parse("allow-scripts allow-popups"),
                     title: "B".to_owned(),
+                    pinned: true,
                 },
                 SavedTab {
                     url: u("file:///C:/b.html"),
                     initiator: Initiator::LocalFile,
                     sandbox: Sandbox::NONE,
                     title: String::new(),
+                    pinned: false,
                 },
             ],
             active: 2,

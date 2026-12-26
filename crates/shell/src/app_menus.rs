@@ -133,10 +133,10 @@ impl App {
     pub(super) fn chrome_menu(&mut self, hit: Hit, p: Point) {
         match hit {
             Hit::Tab(i) | Hit::CloseTab(i) => {
-                let Some(id) = self.tabs.tabs().get(i).map(|t| t.id()) else {
+                if i >= self.tabs.tabs().len() {
                     return;
-                };
-                let entries = menus::tab(id, i, self.tabs.tabs().len(), self.can_reopen());
+                }
+                let entries = menus::tab(self.tabs.tabs(), i, self.can_reopen());
                 self.open_menu(entries, p);
             }
             Hit::Omnibox => {
@@ -270,11 +270,20 @@ impl App {
                 self.tabs.duplicate(idx, now);
                 self.omnibox.blur();
             }
+            TabAction::Pin(on) => self.tabs.pin(idx, on),
+            TabAction::Mute(on) => self.tabs.mute(idx, on),
+            TabAction::NewWindow => self.requests.push(WindowRequest::DropTab {
+                index: idx,
+                stays: false,
+                on: None,
+                at: None,
+            }),
             TabAction::Close => self.close_tab(idx),
             TabAction::CloseOthers => {
                 // (Its neighbours would take turns being shown.)
                 self.activate(idx);
-                close(self, &|i| i == idx);
+                let pins = self.tabs.pins();
+                close(self, &|i| i == idx || i < pins);
             }
             TabAction::CloseRight => {
                 if self.tabs.active_index() > idx {

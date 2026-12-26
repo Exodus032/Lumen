@@ -724,6 +724,8 @@ pub enum EngineCommand {
     /// A hidden tab: send one frame, for a small picture of it. The page
     /// does not hear of it.
     Glance,
+    /// Nothing the page plays is heard (or it is again).
+    Mute(bool),
     /// The shell's current scroll offset (document px at the viewport's
     /// top-left), sent when it changes, at most once per shell frame.
     ScrollPosition(Point),

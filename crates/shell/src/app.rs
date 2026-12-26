@@ -554,6 +554,7 @@ impl App {
                 tab_scroll: 0.0,
                 offers: 0,
                 small,
+                pinned: 0,
             },
         )
         .height;
@@ -1263,6 +1264,7 @@ impl App {
             offers: usize::from(self.shown_bubble().is_some())
                 + usize::from(self.shown_address().is_some()),
             small: self.small,
+            pinned: self.tabs.pins(),
         };
         ChromeLayout::new(
             (w as f64 / self.scale) as f32,
@@ -1687,7 +1689,7 @@ impl App {
             }
             Some(WindowInit::Reopen(window)) => self.tabs.reopen_window(window, now),
             Some(WindowInit::Adopt(tab) | WindowInit::Small(tab)) => {
-                self.tabs.adopt_tab(*tab, now);
+                self.tabs.adopt_tab(*tab, None, now);
             }
             Some(WindowInit::Link {
                 url,
@@ -1742,36 +1744,63 @@ impl App {
     }
 
     /// A dragged tab released at `p`: near the strip it stays where the drag
-    /// put it; further away (or outside the window) it moves into a new
-    /// window there, unless it is the window's only tab.
+    /// put it; dropped on the strip of another window it goes there; anywhere
+    /// else it moves into a new window, unless it is the window's only tab.
     fn drop_tab(&mut self, drag: TabDrag, p: Point) {
         let window = self.window_rect();
         let near = p.y > -TAB_DETACH
             && p.y < chrome::TAB_STRIP_H + TAB_DETACH
             && p.x >= window.x
             && p.x <= window.max_x();
-        if near {
+        if near && window.contains(p) {
             return;
         }
-        let Some(tab) = self.tabs.detach_tab(drag.index, Instant::now()) else {
-            return;
-        };
-        // The new window's tab strip lands under the pointer.
-        let at = self.gfx.as_ref().and_then(|g| {
+        let desktop = |dx: f32, dy: f32| {
+            let g = self.gfx.as_ref()?;
             let origin = g.window.inner_position().ok()?;
             let s = self.scale;
             Some((
-                origin.x + (f64::from(p.x - 48.0) * s) as i32,
-                origin.y + (f64::from(p.y - 16.0) * s) as i32,
+                origin.x + (f64::from(p.x - dx) * s) as i32,
+                origin.y + (f64::from(p.y - dy) * s) as i32,
             ))
-        });
-        self.omnibox.blur();
-        self.find_focus = false;
-        self.requests.push(WindowRequest::TearOff {
-            tab: Box::new(tab),
-            at,
+        };
+        self.requests.push(WindowRequest::DropTab {
+            index: drag.index,
+            stays: near,
+            // (Over this window's page there may be another one behind it.)
+            on: desktop(0.0, 0.0).filter(|_| !window.contains(p)),
+            // The new window's tab strip lands under the pointer.
+            at: desktop(48.0, 16.0),
         });
         self.request_redraw();
+    }
+
+    /// A tab went to another window.
+    fn tab_left(&mut self) {
+        self.omnibox.blur();
+        self.find_focus = false;
+        self.request_redraw();
+    }
+
+    /// Where a tab dropped at `at` (physical desktop px) goes in this strip.
+    fn place_in_strip(&self, at: (i32, i32)) -> Option<usize> {
+        if self.small {
+            return None;
+        }
+        let origin = self.gfx.as_ref()?.window.inner_position().ok()?;
+        let p = Point::new(
+            (f64::from(at.0 - origin.x) / self.scale) as f32,
+            (f64::from(at.1 - origin.y) / self.scale) as f32,
+        );
+        let inside = p.x >= 0.0
+            && p.x < self.window_rect().max_x()
+            && (0.0..chrome::TAB_STRIP_H).contains(&p.y);
+        inside.then(|| {
+            let layout = self.layout();
+            let middle = |r: &Rect| r.x + r.width / 2.0;
+            let after = layout.tabs.iter().position(|r| p.x < middle(r));
+            after.unwrap_or(layout.tabs.len())
+        })
     }
 
     fn on_pointer_move(&mut self, p: Point) {
@@ -4165,6 +4194,7 @@ impl App {
                         icon: Mark::of(t.url(), icon.as_ref()),
                         loading: t.is_loading(),
                         audible: t.audible(),
+                        muted: t.muted(),
                         capturing: used.camera || used.microphone,
                         sharing: used.display,
                     }

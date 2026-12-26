@@ -117,7 +117,7 @@ fn text(url: &Url, error: &Error) -> Text {
                     "There is something wrong with the proxy server, or the address is \
                      incorrect."
                         .to_owned(),
-                    &["Checking the proxy address in the Windows settings"],
+                    &["Checking the proxy address"],
                     name,
                 ),
                 _ => make(
@@ -177,6 +177,15 @@ fn text(url: &Url, error: &Error) -> Text {
             ),
             &[],
             "ERR_INVALID_URL",
+        ),
+        Error::Blocked(_) if lumen_common::fetch::check_port(url).is_err() => make(
+            REACH,
+            format!(
+                "The webpage at *{url}* might be temporarily down or it may have moved \
+                 permanently to a new web address."
+            ),
+            &[],
+            "ERR_UNSAFE_PORT",
         ),
         Error::Blocked(why) => make(
             "This content is blocked",

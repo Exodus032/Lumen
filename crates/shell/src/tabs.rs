@@ -154,6 +154,10 @@ pub struct Tab {
     loading: bool,
     /// The engine reported audible playback (`EngineEvent::AudioPlaying`).
     audible: bool,
+    /// The user does not want to hear it.
+    muted: bool,
+    /// Kept at the start of the strip, as its icon only.
+    pinned: bool,
     /// Only the visible tab, and one a page watches, keeps its display list.
     frame: Option<Frame>,
     /// A page is shown this tab: it goes on as if visible.
@@ -270,7 +274,7 @@ pub struct Tab {
 }
 
 impl Tab {
-    fn new(id: TabId, url: Url, now: Instant) -> Tab {
+    pub(crate) fn new(id: TabId, url: Url, now: Instant) -> Tab {
         Tab {
             id,
             engine: None,
@@ -279,6 +283,8 @@ impl Tab {
             title: String::new(),
             loading: false,
             audible: false,
+            muted: false,
+            pinned: false,
             icon: None,
             icon_wanted: None,
             frame: None,
@@ -431,6 +437,7 @@ impl Tab {
             initiator: self.session.current().initiator.clone(),
             sandbox: self.sandbox,
             title: self.title.clone(),
+            pinned: self.pinned,
         }
     }
 
@@ -460,6 +467,14 @@ impl Tab {
     /// Whether the engine reported audible playback (tab-strip speaker).
     pub fn audible(&self) -> bool {
         self.audible
+    }
+
+    pub fn muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn pinned(&self) -> bool {
+        self.pinned
     }
 
     /// The icon of its document; `None`: not known (yet).
@@ -627,6 +642,7 @@ struct ClosedTab {
     session: SessionHistory,
     session_storage: SessionStorage,
     sandbox: Sandbox,
+    pinned: bool,
     index: usize,
     at: Instant,
 }
@@ -767,6 +783,7 @@ impl TabManager {
         let mut storages = storages.into_iter().flatten();
         let mut tabs: Vec<(SavedTab, Option<SessionStorage>)> =
             tabs.into_iter().map(|tab| (tab, storages.next())).collect();
+        let mut pinned = Vec::new();
         let mut open = |(tab, storage): (SavedTab, _), mode, position| {
             let (initiator, sandbox) = (tab.initiator, tab.sandbox);
             let idx = self.open_tab_with(
@@ -776,11 +793,19 @@ impl TabManager {
             if !opened.is_live() {
                 opened.title = tab.title;
             }
+            if tab.pinned {
+                pinned.push(opened.id);
+            }
         };
         open(tabs.remove(active), OpenMode::Foreground, None);
         for (i, tab) in tabs.into_iter().enumerate() {
             let position = if i < active { i } else { i + 1 };
             open(tab, OpenMode::Background, Some(before + position));
+        }
+        for idx in 0..self.tabs.len() {
+            if pinned.contains(&self.tabs[idx].id) {
+                self.pin(idx, true);
+            }
         }
     }
 
@@ -836,6 +861,7 @@ impl TabManager {
         tab.session = closed.session;
         tab.session_storage = closed.session_storage;
         tab.sandbox = closed.sandbox;
+        tab.pinned = closed.pinned;
         self.insert_tab(tab, OpenMode::Foreground, Some(closed.index), now);
         true
     }
@@ -862,6 +888,7 @@ impl TabManager {
                 session,
                 session_storage: t.session_storage.copy(),
                 sandbox: t.sandbox,
+                pinned: t.pinned,
                 index,
                 at: now,
             }
@@ -883,6 +910,7 @@ impl TabManager {
             tab.session = closed.session;
             tab.session_storage = closed.session_storage;
             tab.sandbox = closed.sandbox;
+            tab.pinned = closed.pinned;
             self.insert_tab(tab, OpenMode::Background, None, now);
         }
         self.max_live = max_live;
@@ -912,13 +940,14 @@ impl TabManager {
         };
         let scroll = t.scroll;
         t.session.current_mut().scroll = scroll;
-        let (session, sandbox) = (t.session.clone(), t.sandbox);
+        let (session, sandbox, pinned) = (t.session.clone(), t.sandbox, t.pinned);
         let session_storage = t.session_storage.copy();
         let id = TabId::fresh();
         let mut tab = Tab::new(id, session.current().url.clone(), now);
         tab.session = session;
         tab.session_storage = session_storage;
         tab.sandbox = sandbox;
+        tab.pinned = pinned;
         self.insert_tab(tab, OpenMode::Foreground, Some(idx + 1), now);
     }
 
@@ -978,7 +1007,12 @@ impl TabManager {
         position: Option<usize>,
         now: Instant,
     ) -> usize {
-        let idx = position.unwrap_or(self.tabs.len()).min(self.tabs.len());
+        let pins = self.pins();
+        let idx = position.unwrap_or(self.tabs.len());
+        let idx = match tab.pinned {
+            true => idx.min(pins),
+            false => idx.clamp(pins, self.tabs.len()),
+        };
         if !self.tabs.is_empty() && idx <= self.active {
             self.active += 1;
         }
@@ -998,12 +1032,45 @@ impl TabManager {
         idx
     }
 
+    /// How many tabs are pinned (they come first).
+    pub fn pins(&self) -> usize {
+        self.tabs.iter().take_while(|t| t.pinned).count()
+    }
+
+    /// Pin tab `idx`, or let it go: it moves to where the pinned ones end.
+    pub fn pin(&mut self, idx: usize, pinned: bool) {
+        if self.tabs.get(idx).is_none_or(|t| t.pinned == pinned) {
+            return;
+        }
+        let active = self.tabs[self.active].id;
+        let mut tab = self.tabs.remove(idx);
+        tab.pinned = pinned;
+        let pins = self.pins();
+        self.tabs.insert(pins, tab);
+        self.active = self.tabs.iter().position(|t| t.id == active).unwrap_or(0);
+    }
+
+    /// Have tab `idx` play unheard, or not.
+    pub fn mute(&mut self, idx: usize, muted: bool) {
+        if let Some(t) = self.tabs.get_mut(idx) {
+            t.muted = muted;
+            t.send(EngineCommand::Mute(muted));
+        }
+    }
+
     /// Ctrl+Shift+PageUp/PageDown and tab dragging: move tab `from` to
     /// strip position `to` (clamped); the same tab stays active. Whether
     /// anything moved.
     pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
-        let to = to.min(self.tabs.len().saturating_sub(1));
-        if from >= self.tabs.len() || from == to {
+        if from >= self.tabs.len() {
+            return false;
+        }
+        let pins = self.pins();
+        let to = match self.tabs[from].pinned {
+            true => to.min(pins - 1),
+            false => to.clamp(pins, self.tabs.len() - 1),
+        };
+        if from == to {
             return false;
         }
         let active = self.tabs[self.active].id;
@@ -1036,17 +1103,26 @@ impl TabManager {
         Some(tab)
     }
 
-    /// Add a tab taken from another window at the end of the strip, in the
-    /// foreground (its engine keeps running; it gets this window's
+    /// The only tab of a window that closes for it.
+    pub fn take_only_tab(&mut self, now: Instant) -> Option<Tab> {
+        if self.tabs.len() != 1 {
+            return None;
+        }
+        self.hide(0, now);
+        self.active = 0;
+        self.tabs.pop()
+    }
+
+    /// Add a tab taken from another window at `position` (default: the end of
+    /// the strip), in the foreground (its engine keeps running; it gets this window's
     /// viewport and focus state).
-    pub fn adopt_tab(&mut self, mut tab: Tab, now: Instant) -> usize {
+    pub fn adopt_tab(&mut self, mut tab: Tab, position: Option<usize>, now: Instant) -> usize {
         tab.hidden_since.get_or_insert(now);
         tab.sent_focus = None;
         if self.place != WindowPlace::default() {
             tab.send(EngineCommand::SetWindowPlace(self.place));
         }
-        let idx = self.tabs.len();
-        self.insert_tab(tab, OpenMode::Foreground, Some(idx), now)
+        self.insert_tab(tab, OpenMode::Foreground, position, now)
     }
 
     /// Make tab `idx` the visible one.
@@ -1526,6 +1602,7 @@ impl TabManager {
                 session: tab.session,
                 session_storage: tab.session_storage,
                 sandbox: tab.sandbox,
+                pinned: tab.pinned,
                 index: idx,
                 at: now,
             });
@@ -1992,6 +2069,9 @@ impl TabManager {
         }
         if !visible && !t.watched {
             t.send(EngineCommand::SetVisible(false));
+        }
+        if t.muted {
+            t.send(EngineCommand::Mute(true));
         }
         self.sync_focus(idx);
     }
@@ -5218,6 +5298,33 @@ mod tests {
     }
 
     #[test]
+    fn pinned_tabs_stay_in_front_and_come_back() {
+        let mut h = harness();
+        for url in ["https://b.test/", "https://c.test/"] {
+            h.mgr.open_tab(u(url), OpenMode::Foreground, None, h.now);
+        }
+        let id = h.mgr.tabs()[2].id();
+        h.mgr.pin(2, true);
+        assert_eq!((h.mgr.tabs()[0].id(), h.mgr.active_index()), (id, 0));
+        assert!(!h.mgr.move_tab(0, 2) && !h.mgr.move_tab(1, 0));
+        assert_eq!(
+            h.mgr
+                .open_tab(u("https://d.test/"), OpenMode::Background, Some(0), h.now),
+            1
+        );
+        let session = SavedSession {
+            tabs: h.mgr.tabs().iter().map(Tab::saved).collect(),
+            active: 2,
+        };
+        let mut other = harness();
+        other.mgr.open_session(session, Vec::new(), h.now);
+        assert_eq!(other.mgr.pins(), 1);
+        assert_eq!(other.mgr.tabs()[0].url().as_str(), "https://c.test/");
+        h.mgr.pin(0, false);
+        assert_eq!((h.mgr.pins(), h.mgr.active_index()), (0, 0));
+    }
+
+    #[test]
     fn moving_tabs_keeps_the_active_tab() {
         let mut h = harness();
         h.open("https://a.test/", OpenMode::Foreground);
@@ -5264,7 +5371,7 @@ mod tests {
             h.mgr.detach_tab(0, h.now).is_none(),
             "a window's only tab stays"
         );
-        other.adopt_tab(tab, h.now);
+        other.adopt_tab(tab, None, h.now);
         assert!(other.has_tab(b) && !h.mgr.has_tab(b));
         assert_eq!(
             h.spawner.spawns.load(Ordering::SeqCst),

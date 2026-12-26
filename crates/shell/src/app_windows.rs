@@ -219,10 +219,14 @@ pub(super) enum WindowRequest {
     /// A picker for what a page may see opened: it needs every tab of the
     /// profile.
     ShareTabs,
-    /// A tab dropped away from its strip: a new window of the same profile
-    /// with its outer top-left at `at` (physical desktop px).
-    TearOff {
-        tab: Box<Tab>,
+    /// Tab `index` was dropped away from its strip (`on` that point of the
+    /// desktop, in physical px): it goes to the window whose strip is there,
+    /// or into a new one with its outer top-left at `at`, unless it `stays`
+    /// then (it was dropped close to where it was).
+    DropTab {
+        index: usize,
+        stays: bool,
+        on: Option<(i32, i32)>,
         at: Option<(i32, i32)>,
     },
     /// A small window a page opened.
@@ -535,7 +539,7 @@ impl Browser {
             return;
         };
         let id = tab.id();
-        self.windows[idx].tabs.adopt_tab(*tab, Instant::now());
+        self.windows[idx].tabs.adopt_tab(*tab, None, Instant::now());
         self.focus_tab(id);
     }
 
@@ -589,6 +593,45 @@ impl Browser {
         }
         app.tabs.shutdown_all();
         drop(app);
+        self.window_gone(event_loop, idx);
+    }
+
+    /// The other window of the profile of window `idx` whose tab strip is at
+    /// `on` of the desktop, and the place in it.
+    fn strip_at(&self, idx: usize, on: (i32, i32)) -> Option<(usize, usize)> {
+        let incognito = self.windows[idx].incognito;
+        let mut others = self.windows.iter().enumerate();
+        others.find_map(|(i, w)| {
+            let fits = i != idx && w.incognito == incognito;
+            let place = fits.then(|| w.place_in_strip(on)).flatten()?;
+            Some((i, place))
+        })
+    }
+
+    /// Tab `index` of window `idx` goes to window `to` at `position`. Whether
+    /// it was the last one.
+    fn give_tab(&mut self, idx: usize, index: usize, (to, position): (usize, usize)) -> bool {
+        let now = Instant::now();
+        self.windows[idx].tab_left();
+        let from = &mut self.windows[idx].tabs;
+        let tab = from.detach_tab(index, now);
+        let emptied = tab.is_none();
+        let Some(tab) = tab.or_else(|| from.take_only_tab(now)) else {
+            return false;
+        };
+        let id = tab.id();
+        self.windows[to].tabs.adopt_tab(tab, Some(position), now);
+        self.focus_tab(id);
+        emptied
+    }
+
+    /// Window `idx` has given its last tab away.
+    fn remove_window(&mut self, event_loop: &ActiveEventLoop, idx: usize) {
+        drop(self.windows.remove(idx));
+        self.window_gone(event_loop, idx);
+    }
+
+    fn window_gone(&mut self, event_loop: &ActiveEventLoop, idx: usize) {
         if self.incognito.is_some() && !self.windows.iter().any(|w| w.incognito) {
             self.incognito = None;
             self.common.downloads.borrow_mut().forget_private();
@@ -725,7 +768,7 @@ impl Browser {
                 w.tabs.clear_session_storage();
             }
         }
-        let mut close = false;
+        let (mut close, mut emptied) = (false, false);
         for request in requests {
             match request {
                 WindowRequest::Open { incognito } => {
@@ -751,9 +794,23 @@ impl Browser {
                 WindowRequest::Reopen(window) => {
                     self.open_window(event_loop, incognito, WindowInit::Reopen(window), None);
                 }
-                WindowRequest::TearOff { tab, at } => {
-                    self.open_window(event_loop, incognito, WindowInit::Adopt(tab), at);
-                }
+                WindowRequest::DropTab {
+                    index,
+                    stays,
+                    on,
+                    at,
+                } => match on.and_then(|on| self.strip_at(idx, on)) {
+                    Some(to) => emptied |= self.give_tab(idx, index, to),
+                    None if stays => {}
+                    None => {
+                        self.windows[idx].tab_left();
+                        let tabs = &mut self.windows[idx].tabs;
+                        if let Some(tab) = tabs.detach_tab(index, Instant::now()) {
+                            let init = WindowInit::Adopt(Box::new(tab));
+                            self.open_window(event_loop, incognito, init, at);
+                        }
+                    }
+                },
                 WindowRequest::Small { tab, shape } => {
                     self.open_small(event_loop, idx, tab, shape);
                 }
@@ -762,7 +819,9 @@ impl Browser {
                 WindowRequest::ShareTabs => self.offer_tabs(idx),
             }
         }
-        if close {
+        if emptied {
+            self.remove_window(event_loop, idx);
+        } else if close {
             self.close_window(event_loop, idx);
         }
     }
