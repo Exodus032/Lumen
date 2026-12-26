@@ -2963,6 +2963,9 @@ impl<'a> Builder<'a> {
         let parent_dom = dom
             .or_else(|| children.first().and_then(|&c| doc.flat_parent(c)))
             .unwrap_or_else(|| doc.root());
+        if let Some(el) = dom {
+            stray_rows.extend(self.generated_row(el, &gs, PseudoElement::Before));
+        }
         for &c in &flat {
             let s = self.style(c);
             let display = s.as_ref().map(|s| s.display);
@@ -3011,6 +3014,14 @@ impl<'a> Builder<'a> {
                     stray_cells.push(c);
                 }
             }
+        }
+        if let Some(row) = dom.and_then(|el| self.generated_row(el, &gs, PseudoElement::After)) {
+            if !stray_cells.is_empty() {
+                let cells = std::mem::take(&mut stray_cells);
+                let r = self.anon_row(&gs, &cells, parent_dom);
+                stray_rows.push(r);
+            }
+            stray_rows.push(row);
         }
         self.flush_stray(
             &gs,
@@ -3234,7 +3245,7 @@ impl<'a> Builder<'a> {
         let children: Vec<DomId> = doc.layout_children(el).collect();
         let mut flat = Vec::new();
         self.flatten(&children, &mut flat);
-        let mut rows: Vec<RowB> = Vec::new();
+        let mut rows = Vec::from_iter(self.generated_row(el, style, PseudoElement::Before));
         let mut stray: Vec<DomId> = Vec::new();
         for c in flat {
             match self.style(c) {
@@ -3256,6 +3267,7 @@ impl<'a> Builder<'a> {
             let r = self.anon_row(style, &stray, el);
             rows.push(r);
         }
+        rows.extend(self.generated_row(el, style, PseudoElement::After));
         self.tree.node_mut(node).children = rows.iter().map(|r| r.node).collect();
         self.counters.leave(el);
         GroupB { node, kind, rows }
@@ -3273,7 +3285,9 @@ impl<'a> Builder<'a> {
             convert::anonymous_block(),
         ));
         let children: Vec<DomId> = doc.layout_children(el).collect();
-        let cells = self.row_cells(style, &children, el);
+        let mut cells = Vec::from_iter(self.generated_cell(el, style, PseudoElement::Before));
+        cells.extend(self.row_cells(style, &children, el));
+        cells.extend(self.generated_cell(el, style, PseudoElement::After));
         self.tree.node_mut(node).children = cells.iter().map(|c| c.0).collect();
         self.counters.leave(el);
         RowB {
@@ -3304,6 +3318,76 @@ impl<'a> Builder<'a> {
             height: LengthPercentageAuto::Auto,
             cells,
         }
+    }
+
+    /// The row of the `::before` or `::after` of a table or row group `el`
+    /// (space above the rows).
+    fn generated_row(
+        &mut self,
+        el: DomId,
+        style: &Arc<ComputedStyle>,
+        which: PseudoElement,
+    ) -> Option<RowB> {
+        let ps = self.pseudo(el, which)?;
+        let Content::Items(items) = &ps.content else {
+            return None;
+        };
+        let (row_style, height, cell) = match ps.display {
+            Display::None | Display::TableCaption | Display::TableColumn => return None,
+            Display::TableRow => {
+                self.counters.enter_pseudo(&ps, el);
+                let content = self.counters.content_text(items);
+                let cs = anon_style(&ps, Display::TableCell);
+                let cell = self.build_pseudo_box(el, &cs, &content, ParentKind::Item);
+                self.prepare_cell(cell);
+                (ps.clone(), ps.height, (cell, 1, 1))
+            }
+            _ => (
+                anon_style(style, Display::TableRow),
+                LengthPercentageAuto::Auto,
+                self.generated_cell(el, style, which)?,
+            ),
+        };
+        let mut row = BoxNode::new(
+            BoxKind::TablePart,
+            None,
+            row_style,
+            convert::anonymous_block(),
+        );
+        row.children = vec![cell.0];
+        Some(RowB {
+            node: self.tree.push(row),
+            height,
+            cells: vec![cell],
+        })
+    }
+
+    /// The cell of the `::before` or `::after` of a row (Wikipedia numbers
+    /// rows with one).
+    fn generated_cell(
+        &mut self,
+        row: DomId,
+        style: &Arc<ComputedStyle>,
+        which: PseudoElement,
+    ) -> Option<(NodeId, u32, u32)> {
+        let ps = self.pseudo(row, which)?;
+        let Content::Items(items) = &ps.content else {
+            return None;
+        };
+        if !ps.is_displayed() {
+            return None;
+        }
+        if ps.display == Display::TableCell {
+            self.counters.enter_pseudo(&ps, row);
+            let content = self.counters.content_text(items);
+            let cell = self.build_pseudo_box(row, &ps, &content, ParentKind::Item);
+            self.prepare_cell(cell);
+            return Some((cell, 1, 1));
+        }
+        let (node, mut flow) = self.empty_cell(style);
+        self.collect_pseudo(row, which, &mut flow);
+        self.finish_flow(node, flow);
+        Some((node, 1, 1))
     }
 
     /// Cells of a row: cell elements, and anonymous cells around other content.
@@ -3362,6 +3446,18 @@ impl<'a> Builder<'a> {
         content: &[DomId],
         dom_parent: DomId,
     ) -> (NodeId, u32, u32) {
+        let (node, mut flow) = self.empty_cell(parent);
+        let style = flow.container.clone();
+        let parent_style = self.style(dom_parent).unwrap_or(style);
+        for &c in content {
+            self.collect(c, &parent_style, &mut flow);
+        }
+        self.finish_flow(node, flow);
+        (node, 1, 1)
+    }
+
+    /// An anonymous cell in a row of style `parent`, to be filled.
+    fn empty_cell(&mut self, parent: &ComputedStyle) -> (NodeId, Flow<'a>) {
         let style = anon_style(parent, Display::TableCell);
         let node = self.tree.push(BoxNode::new(
             BoxKind::Block,
@@ -3369,19 +3465,14 @@ impl<'a> Builder<'a> {
             style.clone(),
             convert::anonymous_block(),
         ));
-        let mut flow = Flow {
-            container: style.clone(),
+        let flow = Flow {
+            container: style,
             blocks: Vec::new(),
             run: None,
             open: Vec::new(),
             anon: None,
         };
-        let parent_style = self.style(dom_parent).unwrap_or_else(|| style.clone());
-        for &c in content {
-            self.collect(c, &parent_style, &mut flow);
-        }
-        self.finish_flow(node, flow);
-        (node, 1, 1)
+        (node, flow)
     }
 }
 

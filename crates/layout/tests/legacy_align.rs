@@ -350,3 +350,23 @@ fn cells_go_from_right_to_left() {
     let page = load("<!DOCTYPE html><table dir=rtl cellspacing=0><tr><td id=a>a<td id=b>b</table>");
     assert!(page.rect("a").x > page.rect("b").x);
 }
+
+/// `tr::before` is a cell of its own (the row numbers of Wikipedia's lists).
+#[test]
+fn generated_cells_take_a_column() {
+    let page = load(
+        "<!DOCTYPE html><style>td { padding: 0 } tr::before { content: ''; display: table-cell; padding: 0 20px }</style>\
+         <table id=t cellspacing=0><tr><td id=a>a</table>",
+    );
+    assert_eq!(page.rect("a").x, page.rect("t").x + 40.0);
+}
+
+/// Space above the body of a table: `tbody::before`.
+#[test]
+fn generated_rows_take_their_height() {
+    let page = load(
+        "<!DOCTYPE html><style>td { padding: 0 } tbody::before { content: ''; display: block; height: 30px }</style>\
+         <table id=t cellspacing=0><tr><td id=a>a</table>",
+    );
+    assert_eq!(page.rect("a").y, page.rect("t").y + 30.0);
+}
