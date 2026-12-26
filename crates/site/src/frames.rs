@@ -494,7 +494,10 @@ fn pass(sites: &Sites, from: &Arc<Process>, to: u32, command: EngineCommand) {
                 }
                 _ => return,
             };
-            (None, held.host.upgrade(), command)
+            // (Known here before the engine there has taken its place.)
+            let engine = held.window.parent.is_none().then_some(held.window.tab);
+            let host = held.host.upgrade().map(|host| (host, engine));
+            (None, host, command)
         }
     };
     let far = lock(&sites.windows).nests.get(&to).cloned();
@@ -502,10 +505,13 @@ fn pass(sites: &Sites, from: &Arc<Process>, to: u32, command: EngineCommand) {
         far.ordered(from, command);
     } else if let Some(nest) = nest {
         nest.ordered(from, command);
-    } else if let Some(host) = host
+    } else if let Some((host, engine)) = host
         && !Arc::ptr_eq(&host, from)
     {
-        say(&host, &Word::Command { to, command });
+        match engine {
+            Some(engine) => drop(host.command(engine, command)),
+            None => say(&host, &Word::Command { to, command }),
+        }
     }
 }
 

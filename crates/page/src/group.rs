@@ -262,6 +262,10 @@ pub(crate) fn away(id: u32) {
         node.engine = Waker::abroad(id);
         node.host = HostLink::nowhere();
         node.seated = None;
+        // (What it shows now is not for the documents here, nor whose it is
+        // as long as nobody says so.)
+        node.origin = Origin::new_opaque();
+        node.url = blank();
         // (A frame stays in its tab.)
         if node.parent.is_none() {
             node.tab = far_tab(id, node.tab.length.load(Ordering::Relaxed));
