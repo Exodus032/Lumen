@@ -740,7 +740,7 @@ impl<'a, W: Write> Pdf<'a, W> {
                 }
                 DisplayItem::PushFixed => {
                     let by = page.fixed;
-                    let _ = write!(page.ops, "q 1 0 0 1 {} {} cm\n", N(by.x), N(by.y));
+                    let _ = writeln!(page.ops, "q 1 0 0 1 {} {} cm", N(by.x), N(by.y));
                     let view = page.seen().translate(-by.x, -by.y);
                     page.clips.push(view);
                     opened.push(true);
@@ -783,7 +783,7 @@ impl<'a, W: Write> Pdf<'a, W> {
                     for g in glyphs.iter() {
                         let face = self.face(g.font, g.glyph_id);
                         if self.colored(face, g.glyph_id) {
-                            emoji.push(g.clone());
+                            emoji.push(*g);
                         }
                     }
                     if !emoji.is_empty() {
@@ -852,7 +852,7 @@ impl<'a, W: Write> Pdf<'a, W> {
                     page.ops.push_str("q ");
                     page.rect(rect);
                     let (dx, dy) = (rect.x - scroll.x, rect.y - scroll.y);
-                    let _ = write!(page.ops, "W n 1 0 0 1 {} {} cm\n", N(dx), N(dy));
+                    let _ = writeln!(page.ops, "W n 1 0 0 1 {} {} cm", N(dx), N(dy));
                     let inside = page.seen().intersection(rect).unwrap_or(Rect::ZERO);
                     page.clips.push(inside.translate(-dx, -dy));
                     let fixed = std::mem::replace(&mut page.fixed, scroll);
@@ -1015,7 +1015,7 @@ impl<'a, W: Write> Pdf<'a, W> {
         let count = self.offsets.len() + 1;
         let mut table = format!("xref\n0 {count}\n0000000000 65535 f \n");
         for offset in &self.offsets {
-            let _ = write!(table, "{offset:010} 00000 n \n");
+            let _ = writeln!(table, "{offset:010} 00000 n ");
         }
         let _ = write!(
             table,
@@ -1082,9 +1082,9 @@ fn spelled(c: char) -> String {
 }
 
 fn draw(page: &mut Page, image: usize, at: &Rect) {
-    let _ = write!(
+    let _ = writeln!(
         page.ops,
-        "q {} 0 0 {} {} {} cm /I{image} Do Q\n",
+        "q {} 0 0 {} {} {} cm /I{image} Do Q",
         N(at.width),
         N(-at.height),
         N(at.x),

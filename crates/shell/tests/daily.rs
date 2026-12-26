@@ -22,7 +22,7 @@ fn find(page: &Page, query: &str, next: bool) -> (u32, u32) {
         next,
     });
     match page.until(|e| matches!(e, EngineEvent::FindReply { .. })) {
-        EngineEvent::FindReply { matches, active } => (matches as u32, active as u32),
+        EngineEvent::FindReply { matches, active } => (matches, active),
         _ => unreachable!(),
     }
 }

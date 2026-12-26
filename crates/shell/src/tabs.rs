@@ -5300,7 +5300,7 @@ mod tests {
     #[test]
     fn pinned_tabs_stay_in_front_and_come_back() {
         let mut h = harness();
-        for url in ["https://b.test/", "https://c.test/"] {
+        for url in ["https://a.test/", "https://b.test/", "https://c.test/"] {
             h.mgr.open_tab(u(url), OpenMode::Foreground, None, h.now);
         }
         let id = h.mgr.tabs()[2].id();

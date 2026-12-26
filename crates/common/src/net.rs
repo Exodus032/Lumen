@@ -614,7 +614,10 @@ pub type BodyPart = Result<Vec<u8>>;
 /// [`crate::Error::Diverted`] at once). The end of the channel is the end of
 /// the body.
 #[derive(Clone)]
-pub struct Divert(pub Arc<dyn Fn(&ResponseHead) -> Option<SyncSender<BodyPart>> + Send + Sync>);
+pub struct Divert(pub Arc<DivertFn>);
+
+/// Where the body of a response goes, if not to who asked.
+pub type DivertFn = dyn Fn(&ResponseHead) -> Option<SyncSender<BodyPart>> + Send + Sync;
 
 impl PartialEq for Divert {
     fn eq(&self, other: &Divert) -> bool {

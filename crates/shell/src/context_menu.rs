@@ -522,7 +522,7 @@ mod tests {
             Some(MenuAction::ViewSource)
         );
         let internal = build_items(&req(), false, false, false, None);
-        assert!(!internal[7].is_enabled(), "no source for internal pages");
+        assert!(!internal[8].is_enabled(), "no source for internal pages");
         assert!(!internal[4].is_enabled(), "nor a file");
     }
 
