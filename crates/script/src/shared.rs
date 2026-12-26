@@ -38,7 +38,7 @@ pub(crate) const NET_POLL: Duration = Duration::from_millis(10);
 /// Poll interval while a media player is loading/playing/seeking.
 pub(crate) const MEDIA_POLL: Duration = Duration::from_millis(40);
 /// Size limit of one `history.state`.
-pub(crate) const MAX_HISTORY_STATE_BYTES: usize = 64 << 10;
+pub(crate) const MAX_HISTORY_STATE_BYTES: usize = 2 << 20;
 
 /// One `PerformanceResourceTiming` row kept by the engine (times relative to
 /// the document's time origin).

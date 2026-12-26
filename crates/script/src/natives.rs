@@ -4623,7 +4623,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             return Err(dom_err(
                 &ctx,
                 "DataCloneError",
-                "The history state object is larger than 64 KiB.",
+                "The history state object is too large.",
             ));
         }
         let current = sh.doc_url();
@@ -4724,7 +4724,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             return Err(dom_err(
                 &ctx,
                 "DataCloneError",
-                "The navigation state object is larger than 64 KiB.",
+                "The navigation state object is too large.",
             ));
         }
         let state: Option<std::sync::Arc<str>> = json.map(Into::into);

@@ -336,7 +336,9 @@ impl<'a> Builder<'a> {
     /// The run's inline content, marked for the quirks-mode line height
     /// rules of the document.
     fn finish_run(&self, run: RunBuilder<'_>) -> crate::inline::InlineContent {
+        let list_item = run.container().display == Display::ListItem;
         let mut content = run.finish();
+        content.list_item = list_item;
         content.quirks = self.doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks;
         content
     }
@@ -1350,6 +1352,14 @@ impl<'a> Builder<'a> {
             replaced: false,
         };
         let mut ts = self.taffy_style(style, inner, role);
+        if self.doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks {
+            if self.quirky_margin(id, style, true) {
+                ts.margin.top = taffy::LengthPercentageAuto::length(0.0);
+            }
+            if self.quirky_margin(id, style, false) {
+                ts.margin.bottom = taffy::LengthPercentageAuto::length(0.0);
+            }
+        }
         if self.legend == Some(id) {
             self.legend = None;
             self.fit_legend(id, style, &mut ts);
@@ -1374,7 +1384,12 @@ impl<'a> Builder<'a> {
             ts.min_size.height = taffy::LengthPercentageAuto::length(line);
         }
         let button = e.namespace == Namespace::Html && e.name == "button";
-        if button && role.in_flow_parent && style.width == LengthPercentageAuto::Auto {
+        if button
+            && role.in_flow_parent
+            && style.width == LengthPercentageAuto::Auto
+            && (style.aspect_ratio.is_none()
+                || !matches!(style.position, Position::Absolute | Position::Fixed))
+        {
             // A block-level button is a widget: `width: auto` shrink-wraps
             // its content instead of filling the line (Photopea's
             // `display: block; margin: 30px auto` buttons are centred pills).
@@ -1521,6 +1536,95 @@ impl<'a> Builder<'a> {
                 }
                 at = next;
             }
+        }
+    }
+
+    /// Whether `id` is more than white space and inline boxes around it.
+    fn shows(&self, id: DomId) -> bool {
+        if let Some(text) = self.doc.text(id) {
+            return !text.trim_ascii().is_empty();
+        }
+        match self.style(id).map(|s| s.display) {
+            None | Some(Display::None) => false,
+            Some(Display::Inline)
+                if !self
+                    .doc
+                    .element(id)
+                    .is_some_and(|e| e.is("img") || e.is("br")) =>
+            {
+                self.doc.children(id).any(|c| self.shows(c))
+            }
+            Some(_) => true,
+        }
+    }
+
+    /// In quirks mode the margin the style sheet of the browser gives to
+    /// paragraphs, lists and headings is none at the top of the page and of a
+    /// table cell, nor (`start` false) that of a paragraph at the bottom of a
+    /// cell.
+    fn quirky_margin(&self, id: DomId, style: &ComputedStyle, start: bool) -> bool {
+        let html = |id| {
+            self.doc
+                .element(id)
+                .filter(|e| e.namespace == Namespace::Html)
+        };
+        let Some(e) = html(id) else { return false };
+        let em = match &*e.name {
+            "p" => 1.0,
+            _ if !start => return false,
+            "ul" | "ol" | "dl" | "menu" | "dir" | "blockquote" | "pre" | "listing"
+            | "plaintext" | "xmp" | "h3" => 1.0,
+            "h1" => 0.67,
+            "h2" => 0.83,
+            "h4" => 1.33,
+            "h5" => 1.67,
+            "h6" => 2.33,
+            _ => return false,
+        };
+        let margin = if start {
+            style.margin.top
+        } else {
+            style.margin.bottom
+        };
+        if !matches!(margin, LengthPercentageAuto::Px(v) if (v - em * style.font_size).abs() < 0.01)
+        {
+            return false;
+        }
+        let mut at = id;
+        loop {
+            let mut beside = at;
+            while let Some(next) = if start {
+                self.doc.node(beside).prev_sibling()
+            } else {
+                self.doc.node(beside).next_sibling()
+            } {
+                beside = next;
+                if self.shows(beside) {
+                    return false;
+                }
+            }
+            let Some(up) = self.doc.node(at).parent() else {
+                return false;
+            };
+            let Some(e) = html(up) else { return false };
+            match &*e.name {
+                "td" | "th" => return true,
+                "body" => return start,
+                _ => {}
+            }
+            let Some(style) = self.style(up) else {
+                return false;
+            };
+            let (border, padding) = if start {
+                (style.border_width.top, style.padding.top)
+            } else {
+                (style.border_width.bottom, style.padding.bottom)
+            };
+            let through = style.display.is_inline_level() || style.display == Display::Block;
+            if !through || border != 0.0 || padding.resolve(1.0) != 0.0 {
+                return false;
+            }
+            at = up;
         }
     }
 
@@ -2926,6 +3030,9 @@ impl<'a> Builder<'a> {
                 style.border_spacing.height
             },
             fixed: style.table_layout == TableLayout::Fixed && !style.width.is_auto(),
+            quirks: self.doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks,
+            fills: style.table_layout == TableLayout::Fixed
+                && matches!(style.width, LengthPercentageAuto::Percent(_)),
             rtl: style.direction == Direction::Rtl,
             ..TableData::default()
         };

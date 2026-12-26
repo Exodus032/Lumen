@@ -320,15 +320,18 @@ impl Engine {
             return false;
         }
         // Without a scroll container to target the shell scrolls the
-        // document.
-        let Some(target) = self.scroll_key_target() else {
+        // document, a frame its own.
+        let target = self.scroll_key_target();
+        let Some(state) = self.state() else {
             return false;
         };
+        if target.is_none() && !state.borrow().frame_bridge.is_frame() {
+            return false;
+        }
         // Chromium's `ScrollableArea::PageStep`: 87.5 % of the scroller's
         // visible height, truncated to whole pixels.
-        let visible = self
-            .state()
-            .and_then(|state| {
+        let visible = target
+            .and_then(|target| {
                 let st = state.borrow();
                 st.layout
                     .scroll_extent(target)
@@ -347,6 +350,19 @@ impl Engine {
             Key::Character(' ') => Some((0.0, if m.shift { -page } else { page })),
             _ => None,
         };
+        let far = if matches!(key.key, Key::Named(NamedKey::End)) {
+            1e9
+        } else {
+            -1e9
+        };
+        let Some(target) = target else {
+            let before = self.scroll;
+            let (dx, dy) = step.unwrap_or((0.0, far));
+            self.scroll_document_by(dx, dy);
+            // What the frame has no room for goes to the page around it, but
+            // for Space.
+            return self.scroll != before || key.key == Key::Character(' ');
+        };
         if let Some((dx, dy)) = step {
             let (rx, ry) = match self.state() {
                 Some(state) => state.borrow_mut().scroll_chain(target, dx, dy),
@@ -358,11 +374,6 @@ impl Engine {
             }
             return true;
         }
-        let far = if matches!(key.key, Key::Named(NamedKey::End)) {
-            1e9
-        } else {
-            -1e9
-        };
         // Home/End never chain into the document.
         let _ = self
             .state()
@@ -1094,7 +1105,7 @@ impl Engine {
                             && keys.next().is_none()
                     })
             };
-            let target = st.doc.descendants(NodeId::ROOT).find(matches);
+            let target = (st.doc.shadow_including_descendants(NodeId::ROOT)).find(matches);
             target.map(|n| {
                 let field = crate::forms::is_text_control(&st.doc, n)
                     || st.doc.element(n).is_some_and(|e| e.is("select"));
