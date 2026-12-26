@@ -114,6 +114,7 @@ fn main() {
         return;
     }
     lumen_media::accel::enable(true);
+    lumen_media::accel::ANY_SIZE.store(true, std::sync::atomic::Ordering::Relaxed);
     if std::env::var_os("LUMEN_ISOLATE").is_some() {
         let program = std::env::current_exe().unwrap();
         let [media, video, pdf] = [Role::Media, Role::Video, Role::Pdf].map(|role| {

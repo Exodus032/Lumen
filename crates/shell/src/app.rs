@@ -395,6 +395,8 @@ struct App {
     /// The active page's display list as last rasterized into the buffer
     /// (shares the tab's `Arc`), and how: the base for page-only damage.
     page_shown: Option<(Arc<DisplayList>, PageShown)>,
+    /// Whose page that is.
+    page_of: Option<TabId>,
     /// Serials of the video items in the last rasterized list, in item
     /// order, and their rects: a frame change damages only those rects.
     video_shown: Vec<VideoShown>,
@@ -642,6 +644,7 @@ impl App {
             redraw: Cell::new(Redraw::None),
             overlay_on_chrome: false,
             page_shown: None,
+            page_of: None,
             video_shown: Vec::new(),
             image_shown: Vec::new(),
             frame_shown: Vec::new(),
@@ -2303,6 +2306,17 @@ impl App {
             },
             Command::PickerPick(value) => self.automation_picker_pick(&value),
             Command::PickerClose => self.automation_picker_close(),
+            Command::Memory => {
+                let used = crate::sys::memory_use();
+                let mb = |bytes: u64| bytes >> 20;
+                eprintln!(
+                    "lumen-memory: browser {} helpers {} shared {} sum {}",
+                    mb(used.browser),
+                    mb(used.helpers),
+                    mb(used.shared),
+                    mb(used.sum())
+                );
+            }
             Command::OmniboxList => {
                 eprintln!("lumen-omnibox-list: {}", self.describe_suggestions());
             }
@@ -4165,6 +4179,23 @@ impl App {
         let (w, h) = (w.get(), h.get());
         let old_size = self.resize_from.take();
         let size_changed = old_size.is_some() || gfx.size != (w, h);
+        // A tab was left: the buffer still shows its page.
+        if let Some((tab, picture)) = self.tabs.take_leaving()
+            && self.page_of == Some(tab)
+            && let Some((_, shown)) = &self.page_shown
+            && !shown.overlays
+            && !size_changed
+            && !self.resize_stretched
+            && self.surface_ready
+            && let Ok(buffer) = gfx.surface.buffer_mut()
+            && buffer.age() == 1
+        {
+            let (w, dest) = (w as usize, shown.dest);
+            let rows = dest.y as usize * w..(dest.y + dest.h) as usize * w;
+            if let Some(page) = buffer.get(rows) {
+                picture.keep(page.to_vec(), w, shown.scale, shown.scroll);
+            }
+        }
         if size_changed && !self.resize_stretched && self.surface_ready {
             // The buffer still holds the last presented frame (age 1): keep
             // its pixels before the surface is reallocated, so intermediate
@@ -4424,6 +4455,7 @@ impl App {
                 damage.push(r);
             }
             self.page_shown = frame.map(|(l, _)| (Arc::clone(l), shown));
+            self.page_of = active.map(|t| t.id());
             self.video_shown = video_serials(list);
             self.image_shown = image_serials(list, Instant::now());
             self.frame_shown = frame_serials(list);

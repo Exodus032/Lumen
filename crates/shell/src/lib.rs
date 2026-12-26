@@ -55,6 +55,8 @@ mod context_menu;
 mod credits;
 mod dialog;
 mod discard;
+mod footprint;
+mod last_picture;
 mod downloads;
 mod external;
 mod files;

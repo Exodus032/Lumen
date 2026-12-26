@@ -22,6 +22,10 @@ use crate::{Failure, HELPER_ARG, Role};
 /// An idle helper stays this long.
 const IDLE: Duration = Duration::from_secs(20);
 
+/// The graphics driver in it takes 80 MB, and starts beside the video while
+/// that plays without: it goes sooner.
+const IDLE_VIDEO: Duration = Duration::from_secs(4);
+
 /// A question without an answer after [`keep`] looked this often (a minute):
 /// the helper hangs. Not a time: the computer may have slept meanwhile.
 const PATIENCE: u64 = 30;
@@ -382,11 +386,15 @@ impl Broker {
         if busy {
             state.used = Some(Instant::now());
         }
-        let unused = state.used.map_or(IDLE, |used| used.elapsed());
+        let idle = match self.role {
+            Role::Video => IDLE_VIDEO,
+            _ => IDLE,
+        };
+        let unused = state.used.map_or(idle, |used| used.elapsed());
         if unused >= KEPT_FOR {
             state.idle.clear();
         }
-        if unused >= IDLE {
+        if unused >= idle {
             *state = State::default();
         }
         state.helper.is_some()

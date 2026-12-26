@@ -18,6 +18,7 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use lumen_common::capture_use;
+use lumen_common::display::DisplayItem;
 use lumen_common::external;
 use lumen_common::fetch::check_local;
 use lumen_common::image::ImageRef;
@@ -31,16 +32,18 @@ use lumen_common::rtc;
 use lumen_common::security::Sandbox;
 use lumen_common::style::{ColorScheme, Cursor};
 use lumen_common::web_storage::SessionStorage;
-use lumen_common::{Error, Origin, Point, Size, Url};
+use lumen_common::{Error, Origin, Point, Rect, Size, Url};
 
 use crate::bubble::Bubble;
 use crate::clipboard::Clipboard;
 use crate::dialog::Dialog;
-use crate::discard::{self, HIDDEN_TIMEOUT, MAX_LIVE, TabActivity};
+use crate::discard::{self, FEWEST, Live, MOST_HIDDEN, Rules, TabActivity};
 use crate::external::{Launcher, report};
 use crate::find::FindBar;
+use crate::footprint::{self, Footprint};
 use crate::history::GlobalHistory;
 use crate::keys::{self, Scroll};
+use crate::last_picture::{self, LastPicture};
 use crate::omnibox::NEW_TAB_URL;
 use crate::popup::Popup;
 use crate::session::SessionHistory;
@@ -272,6 +275,10 @@ pub struct Tab {
     guarded: bool,
     /// The user entered something there ([`EngineEvent::Entered`]).
     entered: bool,
+    /// What it showed when it was left.
+    left: Option<LastPicture>,
+    /// That stands in for the page since it was opened again.
+    stand_in: Option<StandIn>,
     before: Option<Box<Before>>,
     closing: Option<Closing>,
     /// The page let its tab go, as the whole window closes.
@@ -343,6 +350,8 @@ impl Tab {
             sleeping: None,
             guarded: false,
             entered: false,
+            left: None,
+            stand_in: None,
             before: None,
             closing: None,
             let_go: false,
@@ -597,6 +606,17 @@ impl Tab {
         }
     }
 
+    /// The next frame of the page.
+    fn take_frame(&mut self, frame: Frame, viewport: Size) {
+        self.frame = Some(frame);
+        let target = if std::mem::take(&mut self.awaiting_first_frame) {
+            self.pending_scroll.unwrap_or(Point::ZERO)
+        } else {
+            self.pending_scroll.unwrap_or(self.scroll)
+        };
+        self.scroll = self.clamp(target, viewport);
+    }
+
     fn clamp(&self, p: Point, viewport: Size) -> Point {
         let Some(frame) = &self.frame else {
             return Point::new(p.x.max(0.0), p.y.max(0.0));
@@ -605,6 +625,28 @@ impl Tab {
         let max_y = (frame.document_size.height - viewport.height).max(0.0);
         Point::new(p.x.clamp(0.0, max_x), p.y.clamp(0.0, max_y))
     }
+}
+
+/// A [`LastPicture`] shown in place of a page that loads again.
+#[derive(Debug, Default)]
+struct StandIn {
+    /// When the page had a first frame.
+    since: Option<Instant>,
+    /// Its latest one.
+    next: Option<Frame>,
+}
+
+/// Whether `frame` has something to read at `target`.
+fn is_there(frame: &Frame, target: Point, viewport: Size) -> bool {
+    let view = Rect::new(target.x, target.y, viewport.width, viewport.height);
+    frame.document_size.height + 1.0 >= view.max_y()
+        && frame.display_list.items.iter().any(|item| {
+            let DisplayItem::Glyphs { glyphs, .. } = item else {
+                return false;
+            };
+            let first = glyphs.first();
+            first.is_some_and(|g| (view.y..view.max_y()).contains(&g.y))
+        })
 }
 
 /// Owns all tabs. Indices refer to tab-strip order.
@@ -617,10 +659,13 @@ pub struct TabManager {
     viewport: Size,
     scale: f32,
     history: SharedHistory,
-    max_live: usize,
+    live: Live,
+    footprint: Footprint,
     hidden_timeout: Duration,
     /// When pages will have let go of much memory ([`Self::take_freed`]).
     freed: Option<Instant>,
+    /// The window still shows this tab, which was left.
+    leaving: Option<TabId>,
     /// The window's page area has keyboard focus (window focused, omnibox not).
     page_focus: bool,
     /// OS light/dark preference, sent to every engine.
@@ -689,9 +734,11 @@ impl TabManager {
             viewport,
             scale,
             history,
-            max_live: MAX_LIVE,
-            hidden_timeout: HIDDEN_TIMEOUT,
+            live: Live::Memory,
+            footprint: Footprint::new(TabId::fresh().0),
+            hidden_timeout: Duration::MAX,
             freed: None,
+            leaving: None,
             page_focus: false,
             color_scheme: ColorScheme::Light,
             clipboard,
@@ -918,7 +965,7 @@ impl TabManager {
     /// Open a closed window's tabs in this empty one. (The active one last:
     /// only that loads.)
     pub fn reopen_window(&mut self, window: ClosedWindow, now: Instant) {
-        let max_live = std::mem::replace(&mut self.max_live, 0);
+        let live = std::mem::replace(&mut self.live, Live::AtMost(0));
         for closed in window.tabs {
             let url = closed.session.current().url.clone();
             let mut tab = Tab::new(TabId::fresh(), url, now);
@@ -928,7 +975,7 @@ impl TabManager {
             tab.pinned = closed.pinned;
             self.insert_tab(tab, OpenMode::Background, None, now);
         }
-        self.max_live = max_live;
+        self.live = live;
         self.active = window.active.min(self.tabs.len().saturating_sub(1));
         self.activate(self.active, now);
     }
@@ -1038,7 +1085,8 @@ impl TabManager {
         match mode {
             OpenMode::Foreground => self.activate(idx, now),
             OpenMode::Background => {
-                if self.live_count() < self.max_live {
+                let (rules, _) = self.rules(now);
+                if self.live_count() < rules.most {
                     let post = self.tabs[idx].deferred_post.take();
                     self.load_current(idx, LoadKind::Normal, None, post);
                 }
@@ -1180,6 +1228,13 @@ impl TabManager {
         t.session.current_mut().scroll = t.scroll;
         t.close_popup();
         t.bubble = None;
+        t.left = None;
+        let shows = t.frame.is_some() && !t.awaiting_first_frame && t.stand_in.is_none();
+        if shows && !t.internal && !t.watched {
+            t.left = Some(LastPicture::default());
+            self.leaving = Some(t.id);
+        }
+        t.stand_in = None;
         // (`blur` comes before `visibilitychange`, as in Chrome.)
         if t.sent_focus == Some(true) {
             t.sent_focus = Some(false);
@@ -1193,6 +1248,7 @@ impl TabManager {
         }
         t.hovered_link = None;
         t.hidden_since = Some(now);
+        self.footprint.ask_soon();
         self.freed = Some(now + FREED_AFTER_HIDING);
     }
 
@@ -1254,8 +1310,38 @@ impl TabManager {
                 _ => (LoadKind::Traverse, entry.restore()),
             };
             let post = self.tabs[idx].deferred_post.take();
+            let discarded = self.tabs[idx].discarded;
             self.load_current(idx, kind, restore, post);
+            let t = &mut self.tabs[idx];
+            let last = t.left.take().filter(|_| discarded && !t.watched);
+            if let Some((frame, scroll)) = last.and_then(|last| last.frame()) {
+                t.frame = Some(frame);
+                t.scroll = scroll;
+                t.stand_in = Some(StandIn::default());
+            }
+        } else {
+            self.tabs[idx].left = None;
         }
+    }
+
+    /// The tab that was left since the last call, and where its picture goes.
+    pub fn take_leaving(&mut self) -> Option<(TabId, LastPicture)> {
+        let id = self.leaving.take()?;
+        let left = self.tabs.iter().find(|t| t.id == id)?.left.clone()?;
+        Some((id, left))
+    }
+
+    /// The page itself is shown from now on, as far as it is.
+    fn end_stand_in(&mut self, idx: usize) -> bool {
+        let viewport = self.viewport;
+        let t = &mut self.tabs[idx];
+        let waiting = t.stand_in.as_mut().and_then(|s| s.next.take());
+        let Some(frame) = waiting else {
+            return false;
+        };
+        t.stand_in = None;
+        t.take_frame(frame, viewport);
+        true
     }
 
     /// Send `SetFocus` to tab `idx`'s engine if its keyboard focus changed:
@@ -2187,6 +2273,9 @@ impl TabManager {
     /// user scroll closes the select list and the validation bubble.
     pub fn scroll_to(&mut self, p: Point) -> bool {
         let viewport = self.viewport;
+        if self.active < self.tabs.len() {
+            self.end_stand_in(self.active);
+        }
         let Some(t) = self.tabs.get_mut(self.active) else {
             return false;
         };
@@ -2291,10 +2380,10 @@ impl TabManager {
             .any(|t| t.id == tab && t.epoch == epoch && t.is_live() && t.internal)
     }
 
-    /// Live-engine cap (≥ 1) and hidden-tab timeout (phase 4 settings);
-    /// applied at the next [`TabManager::tick`].
-    pub fn set_discard_policy(&mut self, max_live: usize, hidden_timeout: Duration) {
-        self.max_live = max_live.max(1);
+    /// How many tabs stay live, and the hidden-tab timeout (phase 4
+    /// settings); applied at the next [`TabManager::tick`].
+    pub fn set_discard_policy(&mut self, live: Live, hidden_timeout: Duration) {
+        self.live = live;
         self.hidden_timeout = hidden_timeout;
     }
 
@@ -2318,8 +2407,22 @@ impl TabManager {
             self.close_answered(idx, true, now);
         }
         let closing = self.tabs.iter().filter_map(deadline).min();
+        // The page behind a last picture has had its time.
+        let patience = |t: &Tab| {
+            let stand_in = t.stand_in.as_ref()?;
+            stand_in.next.as_ref()?;
+            Some(stand_in.since? + last_picture::PATIENCE)
+        };
+        let shows = self.tabs.get(self.active).and_then(patience);
+        let shows = shows.filter(|at| *at > now || !self.end_stand_in(self.active));
         let discard = discard::next_deadline(&self.activities(), self.hidden_timeout);
-        closing.into_iter().chain(discard).min()
+        // With more live tabs than the fewest: does memory still allow it?
+        let looks = self.live == Live::Memory && self.live_count() > FEWEST;
+        let look = looks.then(|| now + footprint::LOOK);
+        (closing.into_iter().chain(discard))
+            .chain(look)
+            .chain(shows)
+            .min()
     }
 
     fn activities(&self) -> Vec<TabActivity> {
@@ -2338,14 +2441,50 @@ impl TabManager {
                 },
                 needed: t.audible || t.entered || capture_use::of(t.id).any() || rtc::in_use(t.id),
                 family: t.family,
+                bytes: 0,
             })
             .collect()
     }
 
+    /// The policy now, and what each tab takes.
+    fn rules(&mut self, now: Instant) -> (Rules, Vec<TabActivity>) {
+        let mut tabs = self.activities();
+        let mut rules = Rules {
+            most: FEWEST,
+            budget: u64::MAX,
+            timeout: self.hidden_timeout,
+        };
+        match self.live {
+            Live::AtMost(most) => rules.most = most,
+            Live::Memory => {
+                let memory = self.footprint.memory(now);
+                let live = |t: &&mut TabActivity| t.live;
+                let told: Vec<Option<u64>> = (self.tabs.iter())
+                    .filter(|t| t.is_live())
+                    .map(|t| t.memory.as_ref().map(TabMemory::total))
+                    .collect();
+                let real = self.footprint.real(&told);
+                for (tab, bytes) in tabs.iter_mut().filter(live).zip(real) {
+                    tab.bytes = bytes;
+                }
+                let hidden = tabs.iter().filter(|t| t.live && !t.visible);
+                let mine = hidden.fold((0, 0), |sum, t| (sum.0 + t.bytes, sum.1 + 1));
+                let others = self.footprint.share(mine);
+                if !memory.is_short() {
+                    rules.most = (1 + MOST_HIDDEN).saturating_sub(others.1).max(FEWEST);
+                    rules.budget = memory.budget().saturating_sub(others.0);
+                }
+            }
+        }
+        (rules, tabs)
+    }
+
     fn enforce(&mut self, now: Instant) {
-        for id in
-            discard::tabs_to_discard(&self.activities(), now, self.max_live, self.hidden_timeout)
-        {
+        if self.live == Live::Memory && self.live_count() > FEWEST && self.footprint.asks(now) {
+            self.request_memory();
+        }
+        let (rules, tabs) = self.rules(now);
+        for id in discard::tabs_to_discard(&tabs, now, &rules) {
             if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
                 self.shutdown_tab(idx, EngineCommand::Discard);
                 self.tabs[idx].discarded = true;
@@ -2485,7 +2624,7 @@ impl TabManager {
                 | EngineEvent::ScrollRestoration(_)
                 | EngineEvent::HistoryTraverse(_) => return false,
                 EngineEvent::FrameReady(frame) => {
-                    if visible || t.watched {
+                    if (visible || t.watched) && t.stand_in.is_none() {
                         t.frame = Some(frame.clone());
                         t.scroll = t.clamp(t.scroll, viewport);
                     }
@@ -2604,17 +2743,31 @@ impl TabManager {
                 {
                     return false;
                 }
-                t.frame = Some(frame);
-                let target = if std::mem::take(&mut t.awaiting_first_frame) {
-                    t.pending_scroll.unwrap_or(Point::ZERO)
-                } else {
-                    t.pending_scroll.unwrap_or(t.scroll)
-                };
-                t.scroll = t.clamp(target, viewport);
+                if let Some(stand_in) = &mut t.stand_in {
+                    let target = t.pending_scroll.unwrap_or(Point::ZERO);
+                    let since = *stand_in.since.get_or_insert(now);
+                    let waits = t.loading
+                        && !is_there(&frame, target, viewport)
+                        && now.saturating_duration_since(since) < last_picture::PATIENCE;
+                    if waits {
+                        // (What comes into view there loads meanwhile.)
+                        let most = frame.document_size.height - viewport.height;
+                        let at = Point::new(target.x, target.y.min(most).max(0.0));
+                        stand_in.next = Some(frame);
+                        if t.sent_scroll.replace(at) != Some(at) {
+                            t.send(EngineCommand::ScrollPosition(at));
+                        }
+                        return false;
+                    }
+                    t.stand_in = None;
+                }
+                t.take_frame(frame, viewport);
                 visible
             }
             EngineEvent::LoadFinished => {
                 self.freed = Some(Instant::now() + FREED_AFTER_LOAD);
+                self.end_stand_in(idx);
+                let t = &mut self.tabs[idx];
                 let id = t.id;
                 t.loading = false;
                 t.pending_scroll = None;
@@ -3180,7 +3333,7 @@ mod tests {
         let deliver: Deliver = Arc::new(move |tab, epoch, ev| {
             let _ = tx.send((tab, epoch, ev));
         });
-        let mgr = TabManager::new(
+        let mut mgr = TabManager::new(
             spawner.clone(),
             deliver,
             Rc::new(RefCell::new(GlobalHistory::in_memory())),
@@ -3188,6 +3341,7 @@ mod tests {
             Size::new(800.0, 600.0),
             1.0,
         );
+        mgr.set_discard_policy(Live::AtMost(3), Duration::from_secs(600));
         Harness {
             mgr,
             rx,
@@ -4264,7 +4418,7 @@ mod tests {
         assert_eq!(discarded, [false, true], "`document.wasDiscarded`");
         let live: Vec<bool> = h.mgr.tabs().iter().map(Tab::is_live).collect();
         assert_eq!(live, [true, false, false, true, true]);
-        assert_eq!(h.mgr.live_count(), MAX_LIVE);
+        assert_eq!(h.mgr.live_count(), 3);
 
         // Background tabs beyond the cap don't spawn engines.
         h.open("https://bg.test/", OpenMode::Background);
@@ -4281,6 +4435,89 @@ mod tests {
         assert_eq!(live, [true, false, true, false, true]);
     }
 
+    /// Hidden tabs stay as memory allows, and few when the computer is short
+    /// of it.
+    #[test]
+    fn memory_decides_how_many_tabs_stay() {
+        use crate::footprint::Memory;
+        const GB: u64 = 1 << 30;
+        fn plenty() -> Memory {
+            Memory {
+                total: 16 * GB,
+                free: 8 * GB,
+                commit_left: 8 * GB,
+                low: false,
+            }
+        }
+        fn short() -> Memory {
+            Memory {
+                low: true,
+                ..plenty()
+            }
+        }
+        let live = |h: &Harness| -> Vec<usize> {
+            let tabs = h.mgr.tabs().iter().enumerate();
+            tabs.filter(|(_, t)| t.is_live()).map(|(i, _)| i).collect()
+        };
+        let mut h = harness();
+        h.mgr.set_discard_policy(Live::Memory, Duration::MAX);
+        h.mgr.footprint = Footprint::with(u64::MAX - 9, plenty);
+        for i in 0..6 {
+            h.open(&format!("https://t{i}.test/"), OpenMode::Foreground);
+            h.loaded();
+            h.now += Duration::from_secs(10);
+        }
+        assert_eq!(live(&h), [0, 1, 2, 3, 4, 5]);
+        assert!(h.mgr.tick(h.now).is_some(), "it looks again");
+        // Each of 200 MB: three hidden ones fit.
+        for i in 0..6 {
+            let report = TabMemory {
+                dom: 200 << 20,
+                ..TabMemory::default()
+            };
+            page_event(&mut h, i, EngineEvent::Memory(report));
+        }
+        h.mgr.tick(h.now);
+        assert_eq!(live(&h), [2, 3, 4, 5]);
+        h.mgr.footprint = Footprint::with(u64::MAX - 9, short);
+        h.mgr.tick(h.now);
+        assert_eq!(live(&h), [3, 4, 5]);
+        assert_eq!(h.mgr.tick(h.now), None, "nothing to look for");
+    }
+
+    /// A discarded tab shows what it showed until its page is there again.
+    #[test]
+    fn the_last_picture_stands_in_for_a_discarded_tab() {
+        let mut h = harness();
+        h.open("https://a.test/", OpenMode::Foreground);
+        h.loaded();
+        h.mgr.scroll_to(Point::new(0.0, 700.0));
+        h.open("https://b.test/", OpenMode::Foreground);
+        let (id, picture) = h.mgr.take_leaving().unwrap();
+        assert_eq!(id, h.mgr.tabs()[0].id());
+        assert!(h.mgr.take_leaving().is_none());
+        picture.keep(vec![0xFF; 80 * 60], 80, 1.0, Point::new(0.0, 700.0));
+        picture.wait();
+        h.loaded();
+        h.mgr.shutdown_tab(0, EngineCommand::Discard);
+        h.mgr.tabs[0].discarded = true;
+        h.activate(0);
+        let shown = |h: &Harness| {
+            let tab = h.mgr.active().unwrap();
+            let list = &tab.frame().unwrap().display_list;
+            let picture = matches!(list.items[..], [DisplayItem::Image { .. }]);
+            (picture, tab.scroll())
+        };
+        let there = Point::new(0.0, 700.0);
+        assert_eq!(shown(&h), (true, there));
+        h.loaded();
+        assert_eq!(shown(&h), (false, there));
+        // One that is still there needs none.
+        h.activate(1);
+        h.activate(0);
+        assert!(h.mgr.tabs()[0].left.is_none() && h.mgr.tabs()[0].stand_in.is_none());
+    }
+
     #[test]
     fn hidden_timeout_discards() {
         let mut h = harness();
@@ -4291,7 +4528,7 @@ mod tests {
         let hidden_at = h.now;
         assert_eq!(
             h.mgr.tick(h.now + Duration::from_secs(300)),
-            Some(hidden_at + HIDDEN_TIMEOUT)
+            Some(hidden_at + Duration::from_secs(600))
         );
         assert!(h.mgr.tabs()[0].is_live());
         assert_eq!(h.mgr.tick(h.now + Duration::from_secs(601)), None);

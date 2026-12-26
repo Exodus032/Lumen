@@ -1058,14 +1058,19 @@ impl Pages {
     }
 
     fn about_section(&self, html: &mut String) {
+        let used = crate::sys::memory_use();
         let _ = write!(
             html,
             "<section id=\"about\"><h2>About Lumen</h2>\
              <p>Lumen {}, a low-memory browser.</p>\
-             <p>Lumen is made possible by other <a href=\"{}\">free software</a>.</p><p>Browser process memory (private): <b>{}</b></p>",
+             <p>Lumen is made possible by other <a href=\"{}\">free software</a>.</p><p>Memory: <b>{}</b> ({} in the browser itself, {} in its helpers, \
+             {} shared between them)</p>",
             esc(env!("CARGO_PKG_VERSION")),
             crate::credits::CREDITS_URL,
-            crate::sys::process_private_bytes().map_or_else(|| "unknown".to_owned(), mb)
+            mb(used.sum()),
+            mb(used.browser),
+            mb(used.helpers),
+            mb(used.shared)
         );
         let rows = lock(&self.memory).clone();
         if rows.is_empty() {
@@ -1619,14 +1624,14 @@ fn privacy_section(html: &mut String, s: &Settings, rev: u64) {
 fn performance_section(html: &mut String, s: &Settings, rev: u64) {
     html.push_str(
         "<section id=\"performance\"><h2>Performance and memory</h2>\
-         <p class=\"muted small\">Tabs beyond the limit, and hidden tabs after the timeout, are \
-         discarded: their memory is freed and they reload when shown again.</p>",
+         <p class=\"muted small\">Hidden tabs stay loaded as long as together they need little \
+         memory. Others are discarded: their memory is freed and they reload when shown again.</p>",
     );
     form_start(html, "performance", rev);
-    let tabs: Vec<(String, String)> = (LIVE_TABS_MIN..=LIVE_TABS_MAX)
-        .map(|n| (n.to_string(), n.to_string()))
-        .collect();
-    html.push_str("<p class=\"row\"><label>Tabs kept loaded at most ");
+    let automatic = ("0".to_owned(), "as memory allows".to_owned());
+    let counts = (LIVE_TABS_MIN..=LIVE_TABS_MAX).map(|n| (n.to_string(), format!("at most {n}")));
+    let tabs: Vec<(String, String)> = std::iter::once(automatic).chain(counts).collect();
+    html.push_str("<p class=\"row\"><label>Tabs kept loaded ");
     select(html, "max_live_tabs", &tabs, &s.max_live_tabs.to_string());
     html.push_str("</label></p>");
     let mut minutes: Vec<u16> = vec![0, 1, 5, 10, 15, 30, 60, 120, 240];
