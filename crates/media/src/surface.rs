@@ -38,7 +38,8 @@ pub fn now_ms() -> u64 {
 
 /// How long a reader waits for a picture that was let go.
 const RECALL: Duration = Duration::from_millis(300);
-/// A picture looked at this recently stays.
+/// A picture looked at this recently stays, and a video whose picture was
+/// asked for this recently is on the screen.
 const KEEP_MS: u64 = 3000;
 
 /// The current picture.
@@ -230,12 +231,13 @@ impl SharedSurface {
 
     /// The picture that was let go has to come back.
     pub fn missed(&self) -> bool {
-        self.gone() && self.awaited()
+        self.gone() && (self.near.load(Ordering::Acquire) || self.recalled.load(Ordering::Acquire))
     }
 
-    /// Near the viewport, or somebody waits for the picture.
+    /// Somebody waits for the picture: script that draws it, or the video is
+    /// on the screen (drawing asks for it) and not just near it.
     pub fn awaited(&self) -> bool {
-        self.near.load(Ordering::Acquire) || self.recalled.load(Ordering::Acquire)
+        self.recalled.load(Ordering::Acquire) || self.read_recently(KEEP_MS)
     }
 
     /// Publish a decoded frame. Returns one the decoder may use again.

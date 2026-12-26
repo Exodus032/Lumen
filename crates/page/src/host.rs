@@ -298,7 +298,10 @@ impl Host {
             // hold up a visible player at each of its requests.)
             let mut waits = self.look();
             if !(waits || self.arriving()) || unseen_at.elapsed() >= UNSEEN_PATIENCE {
-                for _ in 0..self.lodgers.borrow().len() {
+                // (Not in the loop's head: the list would stay borrowed, and
+                // an engine that ends leaves it.)
+                let all = self.lodgers.borrow().len();
+                for _ in 0..all {
                     if self.seen(unseen).is_none() {
                         unseen = 0;
                     }

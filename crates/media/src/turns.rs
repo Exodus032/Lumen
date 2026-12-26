@@ -2,8 +2,8 @@
 //!
 //! A decoder of Windows takes 30 MB for a small video and 100 MB for a large
 //! one. A page with thirty videos would open all of them together just to
-//! show thirty still pictures; here they take turns, and those near the
-//! viewport never wait for the others. What shows or plays keeps its decoder
+//! show thirty still pictures; here they take turns, and those on the
+//! screen never wait for the others. What shows or plays keeps its decoder
 //! without counting.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 /// Videos opening at once.
 const MOST: usize = 4;
-/// Pixels of the videos opening at once away from the viewport (two in full
+/// Pixels of the videos opening at once that are not on the screen (two in full
 /// HD); a larger one opens alone.
 const MOST_PIXELS: u64 = 4 << 20;
 /// One that has no picture by then waits for the network, and does not hold
@@ -24,7 +24,7 @@ struct Taken {
     id: u64,
     since: Instant,
     pixels: u64,
-    near: bool,
+    shown: bool,
 }
 
 #[derive(Default)]
@@ -44,13 +44,13 @@ fn turns() -> MutexGuard<'static, Option<Turns>> {
 pub struct Permit(u64);
 
 impl Permit {
-    /// For a video of so many `pixels`, `near` the viewport or not. `None`:
+    /// For a video of so many `pixels`, `shown` on the screen or not. `None`:
     /// ask again in a moment.
-    pub fn take(now: Instant, pixels: u64, near: bool) -> Option<Permit> {
+    pub fn take(now: Instant, pixels: u64, shown: bool) -> Option<Permit> {
         let mut turns = turns();
         turns
             .get_or_insert_default()
-            .take(now, pixels, near)
+            .take(now, pixels, shown)
             .map(Permit)
     }
 
@@ -70,11 +70,11 @@ impl Drop for Permit {
 }
 
 impl Turns {
-    fn take(&mut self, now: Instant, pixels: u64, near: bool) -> Option<u64> {
+    fn take(&mut self, now: Instant, pixels: u64, shown: bool) -> Option<u64> {
         self.taken
             .retain(|taken| now.saturating_duration_since(taken.since) < PATIENCE);
-        let full = if near {
-            self.taken.iter().filter(|taken| taken.near).count() >= MOST
+        let full = if shown {
+            self.taken.iter().filter(|taken| taken.shown).count() >= MOST
         } else {
             let opening: u64 = self.taken.iter().map(|taken| taken.pixels).sum();
             self.taken.len() >= MOST || (opening > 0 && opening + pixels > MOST_PIXELS)
@@ -88,7 +88,7 @@ impl Turns {
             id: self.next,
             since: now,
             pixels,
-            near,
+            shown,
         });
         Some(self.next)
     }

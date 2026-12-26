@@ -419,7 +419,18 @@ fn closed_windows_leave_nothing() {
             browser.eval(0, "w.close(); w = null; 0");
             browser.until("its end", |b| b.tabs.tabs().len() == 1);
         }
-        browser.memory().script
+        // (The pages of one origin report a share of their heap each, and a
+        // closed window ends a moment after its tab.)
+        let mut last = browser.memory().script;
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let now = browser.memory().script;
+            if now == last {
+                break;
+            }
+            last = now;
+        }
+        last
     };
     let before = cycles(6);
     let after = cycles(50);

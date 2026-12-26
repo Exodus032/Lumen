@@ -1921,11 +1921,11 @@ fn run_decode(
                     drop_until = 0.0;
                 }
             }
-            // The first picture is there; what shows or plays goes on, the
-            // others hold their permit until they rest.
+            // The first picture is there; what is on the screen goes on, the
+            // others hold their permit until they rest, playing or not.
             if drop_until == 0.0
                 && shared.started.load(Ordering::Acquire)
-                && (playing || shared.visible.load(Ordering::Acquire))
+                && shared.surface.0.awaited()
             {
                 permit = None;
             }
