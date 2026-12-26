@@ -15,13 +15,16 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use lumen_common::Error;
 use rustls::ClientConnection;
 use rustls::client::Resumption;
+use ureq::config::Config;
+use ureq::http::Uri;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, DefaultConnector, LazyBuffers, NextTimeout, ShutdownHandle,
     Transport,
@@ -423,8 +426,48 @@ const MAX_SLOW: usize = 64;
 /// Addresses another family beat ([`connect_tcp`]).
 static SLOW: Mutex<Vec<(SocketAddr, Instant)>> = Mutex::new(Vec::new());
 
+/// The addresses of a name below `localhost`: this computer, whatever a name
+/// server would say (RFC 6761).
+fn this_computer(host: &str, port: u16) -> Option<[SocketAddr; 2]> {
+    let name = host.strip_suffix('.').unwrap_or(host).as_bytes();
+    let end = name.len().checked_sub(b".localhost".len())?;
+    name[end..].eq_ignore_ascii_case(b".localhost").then(|| {
+        [
+            (Ipv4Addr::LOCALHOST, port).into(),
+            (Ipv6Addr::LOCALHOST, port).into(),
+        ]
+    })
+}
+
+/// ureq's resolver, with [`this_computer`].
+#[derive(Debug, Default)]
+pub(crate) struct Names(DefaultResolver);
+
+impl Resolver for Names {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+            Some("https") => 443,
+            _ => 80,
+        });
+        let Some(own) = uri.host().and_then(|h| this_computer(h, port)) else {
+            return self.0.resolve(uri, config, timeout);
+        };
+        let mut addrs = self.empty();
+        own.into_iter().for_each(|a| addrs.push(a));
+        Ok(addrs)
+    }
+}
+
 /// The addresses of `host`, those that did not answer lately last.
 pub(crate) fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, ureq::Error> {
+    if let Some(addrs) = this_computer(host, port) {
+        return Ok(addrs.to_vec());
+    }
     let mut addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
     if addrs.is_empty() {
         return Err(ureq::Error::HostNotFound);
@@ -703,6 +746,13 @@ mod tests {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
     use super::*;
+
+    #[test]
+    fn names_below_localhost_are_this_computer() {
+        let own = |host| this_computer(host, 80).is_some();
+        assert!(own("a.localhost") && own("a.b.LocalHost."));
+        assert!(!own("localhost") && !own("notlocalhost") && !own("a.localhost.example"));
+    }
 
     /// An IPv4 server whose host also has an IPv6 address nobody answers at:
     /// the first connection waits a moment, the next not at all.

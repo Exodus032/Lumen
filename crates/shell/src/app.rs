@@ -4450,6 +4450,7 @@ impl App {
         let page_px: u64 = damage.iter().map(|r| u64::from(r.w) * u64::from(r.h)).sum();
         if let Some(path) = self.automation_capture.take() {
             write_png(&buffer, w, h, &path);
+            eprintln!("lumen-capture: {path}");
         }
         let presented = match plan {
             Redraw::Page => {

@@ -1453,7 +1453,7 @@ fn new_agent(tcp: &Arc<tcp::Tcp>, proxy: Option<ureq::Proxy>, anonymous: bool) -
     ureq::Agent::with_parts(
         config,
         tcp::Connector::new(Arc::clone(tcp), anonymous),
-        ureq::unversioned::resolver::DefaultResolver::default(),
+        tcp::Names::default(),
     )
 }
 
