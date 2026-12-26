@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use lumen_common::display::{DisplayItem, FrameBufferMut, RasterParams, Rasterizer};
 use lumen_common::fakes::MapFetcher;
 use lumen_common::media::VideoSurfaceRef;
-use lumen_common::msg::{EngineCommand, EngineEvent, Frame, LoadKind, TabId, TabSpawner};
+use lumen_common::msg::{EngineCommand, EngineEvent, Frame, LoadKind, TabId};
 use lumen_common::{EngineServices, Point, Rect, Size, Url};
 use lumen_paint::Painter;
 
@@ -151,7 +151,8 @@ impl Page {
         // (In a process of its own only its pixels are seen here.)
         let frame = self.frame.borrow();
         let elsewhere = (frame.as_ref()).is_some_and(|f| f.display_list.remote.is_some());
-        elsewhere || self.surface().is_some_and(|s| s.current_frame().is_some())
+        (elsewhere && self.pixel() != Some(0x00_00_FF))
+            || self.surface().is_some_and(|s| s.current_frame().is_some())
     }
 
     /// What the screen shows inside the video's upper left quarter.

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use lumen_common::forms::SelectedFile;
 use lumen_common::msg::{
     EngineCommand, EngineEvent, FileChooserRequest, FileDragPhase, InputEvent, LoadKind, Modifiers,
-    MouseButton, TabId, TabSpawner,
+    MouseButton, TabId,
 };
 use lumen_common::{EngineServices, Point, Size, Url};
 

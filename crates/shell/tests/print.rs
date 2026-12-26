@@ -7,9 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use lumen_common::msg::{
-    EngineCommand, EngineEvent, LoadKind, PrintJob, PrintSettings, TabId, TabSpawner,
-};
+use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, PrintJob, PrintSettings, TabId};
 use lumen_common::style::Color;
 use lumen_common::{EngineServices, Size, Url};
 

@@ -685,6 +685,7 @@ impl Nest {
     /// The engine it has goes; its picture stays for the moment.
     fn leave(&self, state: &mut State) {
         if let Some((process, engine)) = state.seat.take() {
+            say(&process, &Word::Away(self.frame));
             process.command(engine, EngineCommand::Shutdown);
             if let Some(before) = state.before.replace((process, engine)) {
                 forget(before);
@@ -769,6 +770,12 @@ impl Nest {
         say(&home, &home_word);
     }
 
+    /// Who has sent it where it goes.
+    pub(crate) fn sent_by(&self) -> Option<Initiator> {
+        let state = lock(&self.state);
+        state.going.as_ref().map(|going| going.initiator.clone())
+    }
+
     /// It is sent to `url`.
     fn sent(&self, state: &mut State, url: &Url, initiator: &Initiator, push: bool) {
         let push = !std::mem::take(&mut state.replaces) && push;
@@ -820,6 +827,11 @@ impl Nest {
                         true => route.focus(self.frame),
                         false => route.unfocus(self.frame),
                     }
+                }
+            }
+            EngineCommand::Eval { .. } => {
+                if !route.is_some_and(|r| r.is_asked()) {
+                    return;
                 }
             }
             EngineCommand::DialogReply(_) => {
@@ -904,6 +916,23 @@ impl Nest {
             state.start.scale = *scale;
         }
         let press = matches!(command, EngineCommand::Input(InputEvent::MouseDown { .. }));
+        let command = match (command, &state.seat) {
+            (
+                EngineCommand::Navigate {
+                    url,
+                    kind,
+                    post,
+                    initiator,
+                },
+                Some((process, _)),
+            ) => EngineCommand::Navigate {
+                initiator: guard::introduced(&initiator, &url, &process.site),
+                url,
+                kind,
+                post,
+            },
+            (command, _) => command,
+        };
         // (The page around it does not know how far the frame is scrolled.)
         let command = match command {
             EngineCommand::Input(event) => EngineCommand::Input(within(event, state.scroll)),
@@ -1123,9 +1152,10 @@ fn within(mut event: InputEvent, scroll: Point) -> InputEvent {
     event
 }
 
+/// Its picture is not needed any more. (The engine says itself when it has
+/// ended.)
 fn forget((process, engine): (Arc<Process>, u64)) {
     process.tell(&crate::message::ToSite::Forget { tab: engine });
-    process.leave(engine);
 }
 
 impl Tenant for Nest {
@@ -1134,6 +1164,16 @@ impl Tenant for Nest {
             let state = lock(&self.state);
             let current = state.seat.as_ref();
             if !current.is_some_and(|(p, e)| *e == engine && Arc::ptr_eq(p, from)) {
+                drop(state);
+                match event {
+                    EngineEvent::Console(_) => {
+                        if let Some(route) = self.route.upgrade() {
+                            route.emit(event);
+                        }
+                    }
+                    EngineEvent::Exited => from.leave(engine),
+                    _ => {}
+                }
                 return;
             }
         }
@@ -1163,6 +1203,33 @@ impl Tenant for Nest {
                     self.command(EngineCommand::ReplaceEntry);
                 }
                 self.navigate(url, LoadKind::Normal, post, initiator);
+            }
+            // (Restricted like the frame.)
+            EngineEvent::OpenUrl {
+                url,
+                disposition,
+                post,
+                initiator,
+            } => {
+                let sandbox = lock(&self.state).start.container.sandbox;
+                if sandbox.contains(Sandbox::POPUPS) {
+                    return;
+                }
+                route.emit(match sandbox.contains(Sandbox::POPUPS_INHERIT) {
+                    true => EngineEvent::OpenSandboxed {
+                        url,
+                        disposition,
+                        post,
+                        initiator,
+                        sandbox,
+                    },
+                    false => EngineEvent::OpenUrl {
+                        url,
+                        disposition,
+                        post,
+                        initiator,
+                    },
+                });
             }
             EngineEvent::HistoryTraverse(0) => {
                 let url = lock(&self.state).url.clone();
@@ -1278,7 +1345,6 @@ impl Tenant for Nest {
                 self.command(EngineCommand::DialogReply(DialogReply::default()));
             }
             EngineEvent::External { .. }
-            | EngineEvent::OpenUrl { .. }
             | EngineEvent::OpenSandboxed { .. }
             | EngineEvent::LinkHovered(_)
             | EngineEvent::CursorChanged(_)
@@ -1291,9 +1357,11 @@ impl Tenant for Nest {
             | EngineEvent::HistoryTraverse(_)
             | EngineEvent::EvalResult(_) => route.emit(event),
             EngineEvent::Exited => {
-                if let Some(seat) = lock(&self.state).seat.take() {
+                let seat = lock(&self.state).seat.take();
+                if let Some(seat) = seat {
                     forget(seat);
                 }
+                from.leave(engine);
             }
             // Of a tab, not of a frame in it.
             _ => {}

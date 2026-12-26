@@ -417,6 +417,10 @@ struct State {
     passes: u8,
     /// How far the page is scrolled.
     scroll: Point,
+    /// Automation has asked a frame in it so often.
+    asked: u32,
+    /// The last address the user himself sent it to.
+    typed: Option<Url>,
     /// For the first engine, before there was one.
     early: Vec<EngineCommand>,
     /// … and after the document that comes first.
@@ -427,6 +431,8 @@ struct State {
     slept: Option<SleepingWindow>,
     /// Its last engine has ended.
     gone: bool,
+    /// Holds the route until the tab is over.
+    keep: Option<Arc<Route>>,
     /// The page has not said yet where the last press went, …
     pressed: bool,
     /// … and these keys came after it.
@@ -490,18 +496,25 @@ impl Route {
         });
         // (What its pages store for the session outlives their processes.)
         (lock(&route.state).storage).get_or_insert_with(SessionStorage::default);
+        lock(&route.state).keep = Some(Arc::clone(&route));
         let own = Arc::clone(&route);
         let _ = std::thread::Builder::new()
             .name(format!("route-{}", tab.0))
             .stack_size(256 << 10)
             .spawn(move || {
                 own.wait_for_last();
+                let route = Arc::downgrade(&own);
+                drop(own);
                 while let Ok(command) = commands.recv() {
-                    if !own.command(command) {
+                    let Some(route) = route.upgrade() else { return };
+                    if !route.command(command) {
+                        route.release();
                         return;
                     }
                 }
-                own.close();
+                if let Some(route) = route.upgrade() {
+                    route.close();
+                }
             });
         route
     }
@@ -654,6 +667,11 @@ impl Route {
                 if let EngineCommand::Input(InputEvent::MouseDown { .. }) = &command {
                     state.pressed = state.focus.is_some();
                 }
+                if let EngineCommand::Eval { source } = &command
+                    && source.starts_with("@frame")
+                {
+                    state.asked += 1;
+                }
                 if let EngineCommand::ScrollPosition(to) = &command {
                     state.scroll = *to;
                 }
@@ -679,14 +697,23 @@ impl Route {
         true
     }
 
-    /// The window has let go of the tab.
+    /// The window has let go of the tab. Its engine may still have something
+    /// to say, and says when it has ended.
     fn close(&self) {
         let mut state = lock(&self.state);
-        if !state.over {
+        if !std::mem::replace(&mut state.over, true) {
             state.seat.command(EngineCommand::Shutdown);
         }
-        state.over = true;
-        self.leave(&mut state);
+        if state.gone || matches!(state.seat, Seat::Empty) {
+            drop(state);
+            self.release();
+        }
+    }
+
+    fn release(&self) {
+        // (Not dropped with the lock: it may be the last.)
+        let keep = lock(&self.state).keep.take();
+        drop(keep);
     }
 
     fn leave(&self, state: &mut State) {
@@ -695,7 +722,9 @@ impl Route {
             _ => None,
         }) {
             process.tell(&ToSite::Forget { tab: engine });
-            process.leave(engine);
+        }
+        if let Seat::There(process, engine) = &state.seat {
+            process.leave(*engine);
         }
         if let Some(id) = state.window.take() {
             frames::window_gone(&self.sites, id);
@@ -720,6 +749,7 @@ impl Route {
     ) {
         let mut state = lock(&self.state);
         let entry = state.entry.take();
+        state.typed = (initiator == Initiator::Browser).then(|| url.clone());
         // Whoever shows the page now is asked first: it may only have to
         // scroll, or its user may want to stay.
         let page = matches!(state.seat, Seat::There(..));
@@ -861,6 +891,7 @@ impl Route {
             }
             // (The page that asks looks whether its user has just acted.)
             Arrived::External(url) if asker.is_some() => {
+                state.typed = (trip.initiator == Initiator::Browser).then(|| url.clone());
                 state.trip = None;
                 state.announced = false;
                 drop(state);
@@ -958,7 +989,6 @@ impl Route {
             // (One that was never painted over is not on the screen.)
             if let Some((process, engine)) = state.before.replace((process, engine)) {
                 process.tell(&ToSite::Forget { tab: engine });
-                process.leave(engine);
             }
         }
         state.view = None;
@@ -980,7 +1010,9 @@ impl Route {
         if let Some(entry) = trip.entry.take() {
             state.seat.command(EngineCommand::SetSessionEntry(entry));
         }
-        if let (Seat::Here(_), Some(document)) = (&state.seat, trip.document.take()) {
+        if matches!(state.seat, Seat::Here(_))
+            && let Some(document) = trip.document.take()
+        {
             let url = without_fragment(&inner(&trip.url));
             lock(&self.sites.parts.parked.documents).insert(url, document);
         }
@@ -1031,6 +1063,12 @@ impl Route {
                 drop(leaving);
                 state.gone = true;
                 self.changed.notify_all();
+                if state.over {
+                    let keep = state.keep.take();
+                    drop(state);
+                    self.emit(event);
+                    return drop(keep);
+                }
             }
             _ => {}
         }
@@ -1164,7 +1202,6 @@ impl Route {
     fn painted_over(&self) {
         if let Some((process, engine)) = lock(&self.state).before.take() {
             process.tell(&ToSite::Forget { tab: engine });
-            process.leave(engine);
         }
     }
 
@@ -1181,7 +1218,13 @@ impl Tenant for Route {
             return;
         }
         if self.has(from, engine) {
-            Route::event(self, event);
+            return Route::event(self, event);
+        }
+        // Of one that leaves: its last words, and that it is gone.
+        match event {
+            EngineEvent::Console(_) => self.emit(event),
+            EngineEvent::Exited => from.leave(engine),
+            _ => {}
         }
     }
 
@@ -1269,6 +1312,10 @@ impl Tenant for Route {
         Tenant::event(self, from, engine, event);
     }
 
+    fn was_sent_to(&self, url: &Url) -> bool {
+        lock(&self.state).typed.as_ref() == Some(url)
+    }
+
     fn asleep(&self, from: &Arc<Process>, engine: u64, token: u64) {
         from.sleep();
         let process = Arc::clone(from);
@@ -1341,6 +1388,14 @@ impl Route {
         let origin = address.map(|url| url.origin().ascii_serialization());
         (origin.and_then(|origin| Url::parse(&origin).ok()))
             .unwrap_or_else(|| Url::parse("about:blank").expect("valid URL"))
+    }
+
+    /// Whether automation waits for an answer of a frame.
+    pub(crate) fn is_asked(&self) -> bool {
+        let asked = &mut lock(&self.state).asked;
+        let was = *asked > 0;
+        *asked = asked.saturating_sub(1);
+        was
     }
 
     pub(crate) fn pointer_passes(&self) -> bool {

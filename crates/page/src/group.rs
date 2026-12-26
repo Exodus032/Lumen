@@ -256,7 +256,10 @@ pub(crate) fn away(id: u32) {
         node.engine = Waker::abroad(id);
         node.host = HostLink::nowhere();
         node.seated = None;
-        node.tab = far_tab(id, node.tab.length.load(Ordering::Relaxed));
+        // (A frame stays in its tab.)
+        if node.parent.is_none() {
+            node.tab = far_tab(id, node.tab.length.load(Ordering::Relaxed));
+        }
     }
 }
 

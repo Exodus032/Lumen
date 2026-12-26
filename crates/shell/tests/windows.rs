@@ -456,6 +456,11 @@ fn closed_windows_leave_nothing() {
 /// A window whose engine crashes, and one whose opener does, go on.
 #[test]
 fn a_crash_stays_in_its_window() {
+    // (It looks at what its own process has made: a page in another shows
+    // only pixels here.)
+    if lumen_shell::site_processes::wanted() {
+        return;
+    }
     let mut browser = Browser::new();
     browser.open("run.html?none");
     browser.click(0);

@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use lumen_common::media::MediaService;
 use lumen_common::msg::{
     EngineCommand, EngineEvent, InputEvent, Key, KeyEvent, LoadKind, Modifiers, NamedKey, TabId,
-    TabSpawner,
 };
 use lumen_common::net::Fetcher;
 use lumen_common::{EngineServices, Size, Url};

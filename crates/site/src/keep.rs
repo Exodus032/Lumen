@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -13,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use lumen_common::Url;
 use lumen_common::disk::{self, Disk, Entry, Own, Stores, fnv64};
 use lumen_common::permissions::*;
+use lumen_common::spelling::{self, Spelling};
 
 use crate::fetch::{Bytes, RemoteFetcher};
 use crate::guard::{Site, speaks_for};
@@ -65,6 +67,12 @@ pub enum Want {
     },
     Remove(String),
     List(String),
+    /// The words of a text that are spelled wrong, …
+    Misspelled(String),
+    /// … what one was meant to be, …
+    Meant(String),
+    /// … and one that the user says is right.
+    Learn(String),
 }
 choice!(Want {
     0 => State { origin, name },
@@ -80,6 +88,9 @@ choice!(Want {
     10 => Cut { path, len },
     11 => Remove(a),
     12 => List(a),
+    13 => Misspelled(a),
+    14 => Meant(a),
+    15 => Learn(a),
 });
 
 #[derive(Clone, Debug, PartialEq)]
@@ -91,6 +102,8 @@ pub enum Got {
     Text(Option<String>),
     Bytes(Bytes),
     Files(Vec<FileEntry>),
+    Ranges(Vec<Range<usize>>),
+    Words(Vec<String>),
     Done,
     /// There is no such file.
     Missing,
@@ -107,6 +120,8 @@ choice!(Got {
     7 => Done,
     8 => Missing,
     9 => Failed(a),
+    10 => Ranges(a),
+    11 => Words(a),
 });
 
 #[derive(Clone, Debug, PartialEq)]
@@ -273,6 +288,27 @@ impl DeviceServices for Remote {
     }
 }
 
+impl Spelling for Remote {
+    fn check(&self, text: &str) -> Vec<Range<usize>> {
+        let Got::Ranges(mut ranges) = self.0.get(Want::Misspelled(text.to_owned())) else {
+            return Vec::new();
+        };
+        ranges.retain(|r| text.get(r.clone()).is_some());
+        ranges
+    }
+
+    fn suggestions(&self, word: &str) -> Vec<String> {
+        match self.0.get(Want::Meant(word.to_owned())) {
+            Got::Words(words) => words,
+            _ => Vec::new(),
+        }
+    }
+
+    fn learn(&self, word: &str) {
+        self.0.want(Want::Learn(word.to_owned()), Box::new(drop));
+    }
+}
+
 /// Where a process's own stores think they are.
 pub fn stores(remote: Arc<Remote>, incognito: bool, kept: Kept) -> Stores {
     let here = |name: &str, kept: bool| kept.then(|| PathBuf::from(name));
@@ -361,6 +397,12 @@ impl Keeper {
 
     /// Never waits.
     pub fn wanted(&self, id: u64, want: Want) {
+        let want = match want {
+            want @ (Want::Misspelled(_) | Want::Meant(_) | Want::Learn(_)) => {
+                return self.spell(id, want);
+            }
+            want => want,
+        };
         let Some(stores) = &self.stores else {
             return (self.answer)(id, Got::Missing);
         };
@@ -424,6 +466,34 @@ impl Keeper {
                 let to = files.get_or_insert_with(|| self.start(stores));
                 let _ = to.send((id, want));
             }
+        }
+    }
+
+    fn spell(&self, id: u64, want: Want) {
+        let answer = Arc::clone(&self.answer);
+        let Some(spelling) = spelling::get() else {
+            return answer(id, Got::Nothing);
+        };
+        // (It may look into dictionaries.)
+        let started = std::thread::Builder::new()
+            .name("lumen-spelling".to_owned())
+            .stack_size(256 << 10)
+            .spawn(move || {
+                answer(
+                    id,
+                    match want {
+                        Want::Misspelled(text) => Got::Ranges(spelling.check(&text)),
+                        Want::Meant(word) => Got::Words(spelling.suggestions(&word)),
+                        Want::Learn(word) => {
+                            spelling.learn(&word);
+                            Got::Done
+                        }
+                        _ => Got::Nothing,
+                    },
+                );
+            });
+        if started.is_err() {
+            (self.answer)(id, Got::Nothing);
         }
     }
 
@@ -618,7 +688,10 @@ impl Shelves {
             | Want::NoNotes(_)
             | Want::Position { .. }
             | Want::Devices
-            | Want::Clipboard => Err(refused()),
+            | Want::Clipboard
+            | Want::Misspelled(_)
+            | Want::Meant(_)
+            | Want::Learn(_) => Err(refused()),
         }
     }
 

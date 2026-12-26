@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use lumen_common::fakes::MapFetcher;
 use lumen_common::msg::{
-    EngineCommand, EngineEvent, InputEvent, LoadKind, Modifiers, MouseButton, TabId, TabSpawner,
+    EngineCommand, EngineEvent, InputEvent, LoadKind, Modifiers, MouseButton, TabId,
 };
 use lumen_common::permissions::{
     Answer, CaptureCallback, CaptureRequest, ClipboardCallback, DeviceServices, DevicesCallback,

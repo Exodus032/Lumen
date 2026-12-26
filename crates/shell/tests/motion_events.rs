@@ -6,7 +6,7 @@ mod support;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId, TabSpawner};
+use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId};
 use lumen_common::{EngineServices, Size, Url};
 
 use support::Page;

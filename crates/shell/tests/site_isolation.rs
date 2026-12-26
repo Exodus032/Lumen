@@ -14,7 +14,7 @@ use lumen_common::fetch::Walk;
 use lumen_common::geom::Point;
 use lumen_common::msg::{
     DialogReply, EngineCommand, EngineEvent, InputEvent, LoadKind, Modifiers, MouseButton,
-    SessionEntry, TabId, TabSpawner,
+    SessionEntry, TabId,
 };
 use lumen_common::net::{Client, Fetcher, Initiator, Request, Response};
 use lumen_common::permissions::{Answer, PermissionName, PermissionStore};

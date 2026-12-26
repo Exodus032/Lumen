@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId, TabSpawner};
+use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId};
 use lumen_common::net::Initiator;
 use lumen_common::{EngineServices, Size, Url};
 

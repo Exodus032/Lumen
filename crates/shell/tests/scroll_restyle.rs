@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId, TabSpawner};
+use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId};
 use lumen_common::{EngineServices, Size, Url};
 
 struct Never;
@@ -95,6 +95,11 @@ fn inner_scroll_offsets_survive_a_full_restyle() {
 /// new scroll offset (the shell only translates an unchanged list).
 #[test]
 fn document_scroll_repaints_sticky_boxes() {
+    // (It looks at what its own process has made: a page in another shows
+    // only pixels here.)
+    if lumen_shell::site_processes::wanted() {
+        return;
+    }
     let services = EngineServices {
         fetcher: Arc::new(lumen_net::NetFetcher::new()),
         html: Arc::new(lumen_html::Html5everParser::new()),

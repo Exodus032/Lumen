@@ -42,6 +42,10 @@ pub trait Tenant: Send + Sync {
     fn wants(&self, from: &Arc<Process>, engine: u64, url: &Url, id: u64) -> bool;
     /// It opened a window with the engine [`Opened::tab`].
     fn opened(&self, from: &Arc<Process>, opened: Opened);
+    /// The user sent it to this address himself.
+    fn was_sent_to(&self, _: &Url) -> bool {
+        false
+    }
     /// Its tab was discarded, and other windows know it.
     fn asleep(&self, _: &Arc<Process>, _: u64, _: u64) {}
     /// The document `page` there is to be printed.
@@ -454,6 +458,20 @@ impl Process {
                             initiator: Initiator::Browser,
                         }
                     }
+                    // (The user's own wish needs no click on the page.)
+                    EngineEvent::External {
+                        url,
+                        initiator: Initiator::Browser,
+                    } => {
+                        let sent = self.tenant(tab).is_some_and(|t| t.was_sent_to(&url));
+                        if !sent {
+                            return true;
+                        }
+                        EngineEvent::External {
+                            url,
+                            initiator: Initiator::Browser,
+                        }
+                    }
                     event if !guard::may_say(&self.site, &event) => return false,
                     event => event,
                 };
@@ -613,7 +631,18 @@ impl Process {
         if let Some(point) = &point {
             request.url = without_fragment(&point.url);
         }
-        if !network.admits_frame(&mut request) {
+        // (Whoever sent the frame there may be of another site.)
+        let moving = self.moving(&request.url);
+        let sender = moving.and_then(|nest| nest.sent_by());
+        if sender.is_some() {
+            let nobody = lumen_common::Origin::new_opaque();
+            request.initiator = Initiator::Origin(nobody.into());
+        }
+        let admitted = network.admits_frame(&mut request);
+        if let Some(sender) = sender {
+            request.initiator = sender;
+        }
+        if !admitted {
             let refused = lumen_common::Error::Blocked(guard::REFUSED.to_owned());
             return network.answer(id, Err(refused), None);
         }
@@ -640,6 +669,11 @@ impl Process {
             });
     }
 
+    /// The frame with a page of its own here that is on its way to `url`.
+    fn moving(self: &Arc<Process>, url: &Url) -> Option<Arc<Nest>> {
+        self.all().iter().find_map(|(_, t)| t.frame(self, url))
+    }
+
     /// The document of a frame is of another site: what its process gets
     /// instead.
     fn send_away(
@@ -648,8 +682,7 @@ impl Process {
         last: Url,
         document: Document,
     ) -> lumen_common::Result<Response> {
-        let moving = self.all().iter().find_map(|(_, t)| t.frame(self, asked));
-        if let Some(nest) = moving {
+        if let Some(nest) = self.moving(asked) {
             nest.goes_on(last, document);
             return Err(lumen_common::Error::Cancelled);
         }

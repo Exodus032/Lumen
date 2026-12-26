@@ -11,7 +11,7 @@ use lumen_common::fetch::Walk;
 use lumen_common::geom::Point;
 use lumen_common::msg::{
     DialogKind, DialogReply, Disposition, EngineCommand, EngineEvent, InputEvent, LoadKind,
-    Modifiers, MouseButton, TabId, TabSpawner,
+    Modifiers, MouseButton, TabId,
 };
 use lumen_common::net::{Fetcher, Initiator, Request, Response};
 use lumen_common::web_storage::SessionStorage;

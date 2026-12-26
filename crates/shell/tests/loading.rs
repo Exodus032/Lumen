@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use lumen_common::fakes::{ChannelSink, MapFetcher};
 use lumen_common::msg::{
-    EngineCommand, EngineEvent, InputEvent, LoadKind, Modifiers, MouseButton, TabId, TabSpawner,
+    EngineCommand, EngineEvent, InputEvent, LoadKind, Modifiers, MouseButton, TabId,
 };
 use lumen_common::net::{Fetcher, Initiator, Request, Response};
 use lumen_common::{EngineServices, Point, Size, Url};

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use lumen_common::autofill::{AutofillCommand, AutofillEvent};
 use lumen_common::msg::{
-    EngineCommand, EngineEvent, InputEvent, LoadKind, Modifiers, MouseButton, TabId, TabSpawner,
+    EngineCommand, EngineEvent, InputEvent, LoadKind, Modifiers, MouseButton, TabId,
 };
 use lumen_common::{EngineServices, Point, Size, Url};
 

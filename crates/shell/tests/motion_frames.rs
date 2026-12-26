@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId, TabSpawner};
+use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId};
 use lumen_common::{EngineServices, Point, Size, Url};
 
 struct Never;

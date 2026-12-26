@@ -249,6 +249,7 @@ pub fn run(
     }
     let remote = Arc::new(Remote(Arc::clone(&fetcher)));
     disk::install(Arc::clone(&remote) as _);
+    lumen_common::spelling::install(Some(Arc::clone(&remote) as _));
     {
         let fetcher = Arc::clone(&fetcher);
         lumen_common::forms::set_lender(Box::new(move |name| {

@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
 use lumen_common::fakes::{ChannelSink, MapFetcher, NoMedia};
-use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId, TabSpawner};
+use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId};
 use lumen_common::net::{Initiator, Response, Tainting};
 use lumen_common::{EngineServices, Size, Url};
 

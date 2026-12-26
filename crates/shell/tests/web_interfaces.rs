@@ -173,6 +173,11 @@ fn painted(page: &Page, background: Color, text: Color, want: bool) {
 
 #[test]
 fn custom_highlights_paint_their_ranges() {
+    // (It looks at what its own process has made: a page in another shows
+    // only pixels here.)
+    if lumen_shell::site_processes::wanted() {
+        return;
+    }
     let page = Page::open(
         "<!doctype html><style>::highlight(mark) { background-color: rgb(1, 2, 3); color: rgb(4, 5, 6) }</style><p id=p>one two three</p>",
     );

@@ -2,7 +2,7 @@
 //! style, layout, paint.
 use std::sync::Arc;
 
-use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId, TabSpawner};
+use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId};
 use lumen_common::{EngineServices, Size, Url};
 use lumen_shell::internal::{Bookmarks, Pages};
 

@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use lumen_common::msg::{
     EngineCommand, EngineEvent, InputEvent, Key, KeyEvent, LoadKind, Modifiers, NamedKey, TabId,
-    TabSpawner,
 };
 use lumen_common::{EngineServices, Size, Url};
 
