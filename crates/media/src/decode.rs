@@ -27,7 +27,11 @@ use crate::mp4::Colour;
 #[cfg(windows)]
 use crate::remote::{self, Loss, Probe, RemoteAudio, RemoteVideo};
 #[cfg(windows)]
-use crate::sys::card::{Profile, Reader};
+use crate::accel::Claim;
+#[cfg(windows)]
+use crate::convert::Nv12Frame;
+#[cfg(windows)]
+use crate::sys::card::{Pipe, Profile, Reader};
 
 /// Start Media Foundation once for the MIME probes (idempotent; production
 /// starts it in `MediaEngine` and never shuts it down).
@@ -164,7 +168,7 @@ fn on_helper(codec: StoreCodec, frames: [&'static [u8]; 2]) -> [bool; 2] {
 
 #[cfg(windows)]
 fn decodes_one(codec: &StoreCodec, frame: &[u8]) -> Result<bool, Error> {
-    let mut decoder = StoreDecoder::new(codec.clone(), 64, 64, None)?;
+    let mut decoder = StoreDecoder::new(codec.clone(), 64, 64)?;
     decoder.push(frame, 0.0, 0.04, true)?;
     decoder.signal_eos()?;
     // (The first answers may be about the output format.)
@@ -201,6 +205,12 @@ pub fn video_available(codec: &Codec) -> bool {
 #[cfg(windows)]
 pub struct VideoDecoder {
     engine: Engine,
+    /// It decodes on the graphics card of this process: the way back.
+    pipe: Option<Pipe>,
+    /// Its right to the card, wherever that is used.
+    claim: Option<Claim>,
+    /// No more input follows.
+    ended: bool,
     /// What the stream itself says about its colours.
     colour: Colour,
     reads: Reads,
@@ -230,17 +240,29 @@ enum Reads {
 #[cfg(windows)]
 impl VideoDecoder {
     pub fn new(codec: &Codec) -> Result<VideoDecoder, Error> {
-        VideoDecoder::with(codec, false)
+        let engine = Engine::new(codec)?;
+        Ok(VideoDecoder::with(codec, engine, None))
     }
 
-    /// On the graphics card where that works. The frames may be there
-    /// ([`crate::convert::Nv12Frame::fetched`]), and after [`Loss::Card`] the
-    /// video needs [`Self::new`].
-    pub fn on_card(codec: &Codec) -> Result<VideoDecoder, Error> {
-        VideoDecoder::with(codec, true)
+    /// On the graphics card. `None`: it does not take this video. After
+    /// [`Loss::Card`], too, the video needs [`Self::new`].
+    pub fn on_card(codec: &Codec, claim: Claim) -> Option<VideoDecoder> {
+        let mut decoder = match RemoteVideo::open_on_card(codec) {
+            Some(remote) => VideoDecoder::with(codec, Engine::Remote(remote.ok()?), None),
+            None => VideoDecoder::on_card_here(codec)?,
+        };
+        decoder.claim = Some(claim);
+        Some(decoder)
     }
 
-    fn with(codec: &Codec, card: bool) -> Result<VideoDecoder, Error> {
+    /// [`Self::on_card`] in this process.
+    pub(crate) fn on_card_here(codec: &Codec) -> Option<VideoDecoder> {
+        let reader = reader(codec)?;
+        let engine = Engine::on_card(codec, Arc::clone(&reader)).ok()?;
+        Some(VideoDecoder::with(codec, engine, Some(Pipe::new(reader))))
+    }
+
+    fn with(codec: &Codec, engine: Engine, pipe: Option<Pipe>) -> VideoDecoder {
         let reads = match codec {
             Codec::Vp9 { .. } => Reads::Vp9,
             Codec::Hevc {
@@ -248,14 +270,40 @@ impl VideoDecoder {
             } if colour.transfer == Some(16) => Reads::Hevc { nal_len: *nal_len },
             _ => Reads::Nothing,
         };
-        let engine = Engine::new(codec, card)?;
         // (A helper process looks itself.)
         let remote = matches!(engine, Engine::Remote(_));
-        Ok(VideoDecoder {
+        VideoDecoder {
             engine,
+            pipe,
+            claim: None,
+            ended: false,
             colour: Colour::default(),
             reads: if remote { Reads::Nothing } else { reads },
-        })
+        }
+    }
+
+    /// The right to the card it uses.
+    pub fn claim(&self) -> Option<&Claim> {
+        self.claim.as_ref()
+    }
+
+    /// The next pictures are shown this many times smaller. (Only those from
+    /// the graphics card come so, see [`Nv12Frame::reduced`].)
+    pub fn show_at(&mut self, shrink: u32) {
+        if let Some(pipe) = &mut self.pipe {
+            pipe.show_at(shrink);
+        } else if let Engine::Remote(decoder) = &mut self.engine {
+            decoder.show_at(shrink);
+        }
+    }
+
+    /// The picture for `pts`, one of the last that came reduced, whole.
+    pub fn whole(&mut self, pts: f64) -> Option<Nv12Frame> {
+        match (&mut self.pipe, &mut self.engine) {
+            (Some(pipe), _) => pipe.whole(pts),
+            (None, Engine::Remote(decoder)) => decoder.whole(pts),
+            _ => None,
+        }
     }
 
     /// Feed one coded frame. `keyframe` is meaningful for H.264
@@ -269,6 +317,10 @@ impl VideoDecoder {
             };
             self.colour = colour.unwrap_or(self.colour);
         }
+        self.ended = false;
+        if let Some(pipe) = &mut self.pipe {
+            pipe.fed();
+        }
         let done = match &mut self.engine {
             Engine::H264(decoder) => decoder.push(data, pts, dur, keyframe),
             Engine::Store(decoder) => decoder.push(data, pts, dur, keyframe),
@@ -278,7 +330,27 @@ impl VideoDecoder {
         self.checked(done)
     }
 
-    pub fn pull(&mut self) -> Result<Option<crate::convert::Nv12Frame>, Error> {
+    pub fn pull(&mut self) -> Result<Option<Nv12Frame>, Error> {
+        if self.pipe.is_none() {
+            return self.pull_engine();
+        }
+        while self.pipe.as_ref().is_some_and(Pipe::has_room) {
+            let Some(frame) = self.pull_engine()? else {
+                break;
+            };
+            if !self.pipe.as_mut().is_some_and(|pipe| pipe.take(frame)) {
+                break;
+            }
+        }
+        let ended = self.ended;
+        let frame = self.pipe.as_mut().and_then(|pipe| pipe.next(ended));
+        if self.lost().is_some() {
+            return Err(Error::Decode("the graphics card failed".to_owned()));
+        }
+        Ok(frame)
+    }
+
+    fn pull_engine(&mut self) -> Result<Option<Nv12Frame>, Error> {
         let done = match &mut self.engine {
             Engine::H264(decoder) => decoder.pull(),
             Engine::Store(decoder) => decoder.pull(),
@@ -289,7 +361,7 @@ impl VideoDecoder {
     }
 
     /// A frame the caller is done with: its memory serves the next one.
-    pub fn recycle(&mut self, frame: crate::convert::Nv12Frame) {
+    pub fn recycle(&mut self, frame: Nv12Frame) {
         match &mut self.engine {
             Engine::H264(decoder) => decoder.recycle(frame),
             Engine::Store(decoder) => decoder.recycle(frame),
@@ -299,6 +371,7 @@ impl VideoDecoder {
     }
 
     pub fn signal_eos(&mut self) -> Result<(), Error> {
+        self.ended = true;
         match &mut self.engine {
             Engine::H264(decoder) => decoder.signal_eos(),
             Engine::Store(decoder) => decoder.signal_eos(),
@@ -314,6 +387,10 @@ impl VideoDecoder {
     /// cheaper. (That of a store package keeps its old frames next to the new
     /// ones, 22 MB at 1080p, after each loop's first.)
     pub fn flush(&mut self) -> bool {
+        self.ended = false;
+        if let Some(pipe) = &mut self.pipe {
+            pipe.clear();
+        }
         match &mut self.engine {
             Engine::H264(decoder) => {
                 decoder.flush();
@@ -329,33 +406,28 @@ impl VideoDecoder {
     pub fn lost(&self) -> Option<Loss> {
         match &self.engine {
             Engine::Remote(decoder) => decoder.lost(),
-            _ => self
-                .card()
-                .is_some_and(|card| card.failed())
-                .then_some(Loss::Card),
-        }
-    }
-
-    fn card(&self) -> Option<&Reader> {
-        match &self.engine {
-            Engine::H264(decoder) => decoder.card(),
-            Engine::Store(decoder) => decoder.card(),
-            Engine::Av1(_) | Engine::Remote(_) => None,
+            _ => {
+                let failed = self.pipe.as_ref().is_some_and(Pipe::failed);
+                failed.then_some(Loss::Card)
+            }
         }
     }
 
     /// An error of a decoder on the card may be the card's.
     fn checked<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
         if result.is_err()
-            && let Some(card) = self.card()
+            && let Some(pipe) = &self.pipe
         {
-            card.fail();
+            pipe.fail();
         }
         result
     }
 
     /// Whether to feed another frame already.
     pub fn takes_more(&self) -> bool {
+        if self.pipe.as_ref().is_some_and(|pipe| !pipe.has_room()) {
+            return false;
+        }
         match &self.engine {
             Engine::Av1(decoder) => decoder.takes_more(),
             Engine::Remote(decoder) => decoder.takes_more(),
@@ -376,15 +448,34 @@ impl VideoDecoder {
 
 #[cfg(windows)]
 impl Engine {
-    fn new(codec: &Codec, card: bool) -> Result<Engine, Error> {
+    fn new(codec: &Codec) -> Result<Engine, Error> {
         if let Some(remote) = RemoteVideo::open(codec) {
             return remote.map(Engine::Remote);
         }
-        let card = if card { reader(codec) } else { None };
+        if let Codec::Avc { sps, pps, nal_len } = codec {
+            return H264Decoder::new(sps, pps, *nal_len).map(Engine::H264);
+        }
+        if let Some((codec, width, height)) = Engine::in_store(codec) {
+            return StoreDecoder::new(codec, width, height).map(Engine::Store);
+        }
+        match codec {
+            Codec::Av1 { .. } => Av1Decoder::new().map(Engine::Av1),
+            _ => Err(Error::Decode("no decoder for this video codec".to_owned())),
+        }
+    }
+
+    fn on_card(codec: &Codec, card: Arc<Reader>) -> Result<Engine, Error> {
+        if let Codec::Avc { sps, pps, nal_len } = codec {
+            return H264Decoder::on_card(sps, pps, *nal_len, card).map(Engine::H264);
+        }
+        let (codec, width, height) = Engine::in_store(codec)
+            .ok_or_else(|| Error::Decode("no decoder for the card".to_owned()))?;
+        StoreDecoder::on_card(codec, width, height, card).map(Engine::Store)
+    }
+
+    /// Those that Windows gets from its store.
+    fn in_store(codec: &Codec) -> Option<(StoreCodec, u32, u32)> {
         let (codec, width, height) = match codec {
-            Codec::Avc { sps, pps, nal_len } => {
-                return H264Decoder::new(sps, pps, *nal_len, card).map(Engine::H264);
-            }
             Codec::Vp8 { width, height, .. } => (StoreCodec::Vp8, width, height),
             Codec::Vp9 { width, height, .. } => (StoreCodec::Vp9, width, height),
             Codec::Hevc {
@@ -409,10 +500,9 @@ impl Engine {
                 height,
                 ..
             } if av1_in_windows(*depth) => (StoreCodec::Av1, width, height),
-            Codec::Av1 { .. } => return Av1Decoder::new().map(Engine::Av1),
-            _ => return Err(Error::Decode("no decoder for this video codec".to_owned())),
+            _ => return None,
         };
-        StoreDecoder::new(codec, *width, *height, card).map(Engine::Store)
+        Some((codec, *width, *height))
     }
 }
 

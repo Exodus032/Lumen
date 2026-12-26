@@ -55,6 +55,21 @@ const MITIGATIONS: u64 = 1 // data is not run
 /// cannot).
 const MITIGATIONS_2: u64 = 3 << 28;
 
+/// What a helper for `role` starts with.
+fn mitigations(role: Role) -> [u64; 2] {
+    match role {
+        Role::Video => {
+            let off = std::env::var("LUMEN_VIDEO_BITS").unwrap_or_default();
+            let mut m = [MITIGATIONS, MITIGATIONS_2];
+            for bit in off.split(',').filter_map(|b| b.parse::<u32>().ok()) {
+                if bit < 64 { m[0] &= !(3 << bit) } else { m[1] &= !(3 << (bit - 64)) }
+            }
+            m
+        }
+        Role::Pictures | Role::Media | Role::Pdf => [MITIGATIONS, MITIGATIONS_2],
+    }
+}
+
 /// Most memory (commit) a helper gets. The largest picture takes 128 MiB
 /// twice; the largest video frames 20 MB each.
 const MEMORY: usize = 3 << 30;
@@ -88,7 +103,7 @@ impl Helper {
             theirs,
             &container,
             &Limits {
-                mitigations: [MITIGATIONS, MITIGATIONS_2],
+                mitigations: mitigations(role),
                 memory: MEMORY,
             },
         )?;

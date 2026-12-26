@@ -13,7 +13,7 @@ use lumen_common::image::{DecodedImage, ImageRef};
 use lumen_common::media::{ControlsState, MediaPart, VideoSurface};
 use lumen_common::tracks::{PixelFormat, VideoFrame};
 
-use crate::convert::{Converter, Crop, Nv12Frame, Options, converted_size, shrink_to};
+use crate::convert::{Converter, Crop, Nv12Frame, Options, Turn, converted_size, shrink_to};
 use crate::frame_queue::Decoded;
 use crate::mp4::Matrix;
 
@@ -49,6 +49,8 @@ struct Pictures {
     shrink: u32,
     /// What it was made of, unless it has all of it.
     source: Option<Decoded>,
+    /// The size of the last source, and its turn.
+    whole: ((u32, u32), Turn),
     converter: Converter,
 }
 
@@ -56,28 +58,33 @@ impl Pictures {
     /// Make `image` of `source`, whose memory is free if it has all of it.
     fn convert(&mut self, shrink: u32, clean: bool) -> Option<Decoded> {
         let source = self.source.take()?;
-        let Ok(fetched) = source.frame.fetched(shrink) else {
-            // (The picture before stays until another decoder has this one.)
-            return Some(source);
-        };
-        let (frame, rest) = match &fetched {
-            Some((frame, rest)) => (frame, *rest),
-            None => (&source.frame, shrink),
-        };
-        let size = converted_size(&source.frame.crop, shrink, source.opts.turn);
+        let had = source.frame.reduced.map_or(1, |(shrink, _)| shrink);
+        let rest = (shrink / had).max(1);
+        let size = converted_size(&source.frame.crop, rest, source.opts.turn);
         let mut image = writable(self.image.take(), size);
         let decoded = Arc::get_mut(&mut image).expect("sole reference");
         decoded.origin_clean = clean;
         self.converter
-            .convert(frame, &source.opts, rest, &mut decoded.pixels);
-        drop(fetched);
+            .convert(&source.frame, &source.opts, rest, &mut decoded.pixels);
         self.image = Some(image);
-        self.shrink = shrink;
-        if shrink == 1 {
+        self.shrink = had * rest;
+        if self.shrink == 1 {
             return Some(source);
         }
         self.source = Some(source);
         None
+    }
+
+    fn set_source(&mut self, source: Decoded) -> Option<Decoded> {
+        self.whole = (source.frame.size(), source.opts.turn);
+        self.source.replace(source)
+    }
+
+    /// How much smaller than the video's picture the source is.
+    fn reduced(&self) -> u32 {
+        let source = self.source.as_ref();
+        let reduced = source.and_then(|source| source.frame.reduced);
+        reduced.map_or(1, |(shrink, _)| shrink)
     }
 }
 
@@ -124,6 +131,8 @@ pub struct SharedSurface {
     gone: AtomicBool,
     /// …and somebody waits for it.
     recalled: AtomicBool,
+    /// The decoder made the picture smaller than somebody wants it now.
+    coarse: AtomicBool,
     arrived: Condvar,
     /// Wakes the thread that decodes.
     wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -156,6 +165,7 @@ impl SharedSurface {
             near: AtomicBool::new(true),
             gone: AtomicBool::new(false),
             recalled: AtomicBool::new(false),
+            coarse: AtomicBool::new(false),
             arrived: Condvar::new(),
             wake: OnceLock::new(),
             touched: AtomicBool::new(false),
@@ -245,8 +255,8 @@ impl SharedSurface {
     /// Publish a decoded frame. Returns one the decoder may use again.
     pub fn present(&self, picture: Decoded) -> Option<Decoded> {
         let mut pictures = self.pictures();
-        let old = pictures.source.replace(picture);
-        let shrink = self.shrink(&pictures, self.read_whole_recently())?;
+        let old = pictures.set_source(picture);
+        let shrink = self.shrink(&pictures, self.read_whole_recently());
         let done = pictures.convert(shrink, !self.is_opaque());
         self.arrive();
         self.serial.fetch_add(1, Ordering::Release);
@@ -259,15 +269,64 @@ impl SharedSurface {
         let mut pictures = self.pictures();
         pictures.image = None;
         self.arrive();
-        pictures.source.replace(picture)
+        pictures.set_source(picture)
+    }
+
+    /// How much smaller the decoder may make the next pictures.
+    pub fn next_shrink(&self) -> u32 {
+        let pictures = self.pictures();
+        if pictures.whole.0 == (0, 0) {
+            return 1;
+        }
+        self.shrink(&pictures, self.read_whole_recently())
+    }
+
+    /// The picture that is too small now for what it is wanted for, by its
+    /// time.
+    pub fn wants_whole(&self) -> Option<f64> {
+        if !self.coarse.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let pictures = self.pictures();
+        let source = pictures.source.as_ref()?;
+        (pictures.reduced() > 1).then_some(source.frame.pts)
+    }
+
+    /// If the shown picture is one that the decoder reduced: its time.
+    pub fn reduced(&self) -> Option<f64> {
+        let pictures = self.pictures();
+        let source = pictures.source.as_ref()?;
+        (pictures.reduced() > 1).then_some(source.frame.pts)
+    }
+
+    /// The shown picture again, with all of its pixels.
+    pub fn refine(&self, frame: Nv12Frame) {
+        let mut pictures = self.pictures();
+        let Some(source) = pictures.source.as_mut() else {
+            return;
+        };
+        if source.frame.pts != frame.pts {
+            return;
+        }
+        source.frame = frame;
+        if pictures.image.is_some() {
+            let shrink = self.shrink(&pictures, self.read_whole_recently());
+            pictures.convert(shrink, !self.is_opaque());
+        }
+        self.arrive();
+        self.serial.fetch_add(1, Ordering::Release);
     }
 
     /// How much smaller than its source the picture may be, for the screen or
     /// for script.
-    fn shrink(&self, pictures: &Pictures, whole: bool) -> Option<u32> {
-        let source = pictures.source.as_ref()?;
-        let crop = &source.frame.crop;
-        let turn = source.opts.turn;
+    fn shrink(&self, pictures: &Pictures, whole: bool) -> u32 {
+        let ((width, height), turn) = pictures.whole;
+        let crop = &Crop {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
         let shown = self.shown.load(Ordering::Acquire);
         let (mut shrink, most) = if whole {
             (1, MOST_READ)
@@ -287,7 +346,7 @@ impl SharedSurface {
         while pixels(shrink) > most {
             shrink += 1;
         }
-        Some(shrink)
+        shrink
     }
 
     /// The current picture, converted now if there is none or too small a one.
@@ -303,10 +362,25 @@ impl SharedSurface {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
-        if let Some(shrink) = self.shrink(&pictures, whole)
-            && (pictures.image.is_none() || pictures.shrink > shrink)
-        {
-            pictures.convert(shrink, !self.is_opaque());
+        if pictures.source.is_some() {
+            let shrink = self.shrink(&pictures, whole);
+            if pictures.reduced() > shrink {
+                self.coarse.store(true, Ordering::Release);
+                self.wake();
+                if whole {
+                    // (Script gets all of it; the screen shows this one until
+                    // the other is there.)
+                    pictures = self
+                        .arrived
+                        .wait_timeout_while(pictures, RECALL, |p| p.reduced() > shrink)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            }
+            let best = shrink.max(pictures.reduced());
+            if pictures.image.is_none() || pictures.shrink > best {
+                pictures.convert(shrink, !self.is_opaque());
+            }
         }
         pictures.image.clone()
     }
@@ -321,11 +395,7 @@ impl SharedSurface {
     pub fn pack(&self) {
         let mut pictures = self.pictures();
         if let Some(source) = &mut pictures.source {
-            // (A picture on the graphics card would keep all of that.)
-            if let Ok(Some((mut frame, _))) = source.frame.fetched(1) {
-                frame.data = frame.data.to_vec().into();
-                source.frame = frame;
-            }
+            source.frame.data.detach();
             pictures.image = None;
             return;
         }

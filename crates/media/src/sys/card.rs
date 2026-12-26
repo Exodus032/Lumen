@@ -1,20 +1,27 @@
 //! Video decoding on the graphics card: the decoders of Windows write their
-//! pictures into textures of a shared Direct3D 11 device. A picture stays
-//! there until somebody looks at it; a small one is scaled there first, so
-//! that little has to be copied back.
+//! pictures into textures of a shared Direct3D 11 device. Each is copied back
+//! at once, in the background and no larger than it is shown; a picture is
+//! handed out when its copy is there ([`Pipe`]). Nobody waits for the card: a
+//! card that has little to do is slow (5 to 13 ms for a copy).
 //!
 //! Nothing depends on it: every failure (a lost device, a size the card does
-//! not take) marks the [`Reader`], and the player goes on without it.
+//! not take, no answer) marks the [`Reader`], and the player goes on without.
 
+use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{E_FAIL, HMODULE, RECT};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_WAS_STILL_DRAWING, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter1, IDXGIFactory6,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFDXGIBuffer, IMFDXGIDeviceManager, IMFSample, IMFTransform, MF_SA_D3D11_AWARE,
@@ -25,13 +32,34 @@ use windows::core::{GUID, Interface, Result};
 use super::nv12::Geometry;
 use crate::convert::{Crop, FrameData, Nv12Frame, Turn, converted_size};
 
-/// Videos that decode on the card at the same time; more would wait for each
-/// other.
-const MOST_VIDEOS: usize = 4;
-/// Smaller ones cost less than the way to the card and back.
-const LEAST_PIXELS: u32 = 640 * 360;
-/// Pictures the player holds: those that wait and the shown one.
-const HELD: u32 = 5;
+/// Copies under way: they last longer than the card needs for one.
+const AHEAD: usize = 3;
+/// Pictures handed out small that can still be had whole: those that wait to
+/// be shown, the shown one, and the one before.
+const KEPT: usize = 5;
+/// Pictures this side holds in the decoder's memory.
+const HELD: u32 = (AHEAD + KEPT) as u32;
+/// A card that takes longer hangs. (Windows resets one after two seconds.)
+const PATIENCE: Duration = Duration::from_secs(1);
+
+/// What tests let go wrong, one of [`fault`].
+#[doc(hidden)]
+pub static FAULT: AtomicU8 = AtomicU8::new(0);
+
+#[doc(hidden)]
+pub mod fault {
+    pub const NONE: u8 = 0;
+    /// As after a reset of the driver.
+    pub const LOST: u8 = 1;
+    /// Nothing is ever finished.
+    pub const HANGS: u8 = 2;
+    /// There is no card.
+    pub const MISSING: u8 = 3;
+}
+
+fn fault(kind: u8) -> bool {
+    FAULT.load(Ordering::Relaxed) == kind
+}
 
 /// What decodes, for the card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,28 +105,44 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Card {
-    fn new() -> Result<Card> {
-        let mut device = None;
-        let which = std::env::var("LUMEN_ADAPTER").ok().and_then(|s| s.parse::<u32>().ok());
-        let mut flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        if std::env::var_os("LUMEN_QUIET").is_some() {
-            flags |= D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
+    /// The card that needs the least power of those a screen is connected to:
+    /// it is awake anyway. (Another one would be woken for the video.)
+    fn adapter() -> Result<IDXGIAdapter1> {
+        // SAFETY: plain calls.
+        unsafe {
+            let factory: IDXGIFactory6 = CreateDXGIFactory1()?;
+            let by_power = |i| {
+                factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    i,
+                    DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+                )
+            };
+            let awake = |adapter: &IDXGIAdapter1| {
+                let real = adapter
+                    .GetDesc1()
+                    .is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0);
+                real && adapter.EnumOutputs(0).is_ok()
+            };
+            (0..)
+                .map_while(|i| by_power(i).ok())
+                .find(awake)
+                .ok_or_else(|| E_FAIL.into())
         }
+    }
+
+    fn new() -> Result<Card> {
+        if fault(fault::MISSING) {
+            return Err(E_FAIL.into());
+        }
+        let adapter = Card::adapter()?;
+        let mut device = None;
         // SAFETY: valid out-pointers; plain calls on the new objects.
         unsafe {
-            let adapter = match which {
-                Some(n) => {
-                    let f: windows::Win32::Graphics::Dxgi::IDXGIFactory1 = windows::Win32::Graphics::Dxgi::CreateDXGIFactory1()?;
-                    Some(f.EnumAdapters(n)?)
-                }
-                None => None,
-            };
-            let kind = if adapter.is_some() { windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
             D3D11CreateDevice(
-                adapter.as_ref(),
-                kind,
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
-                flags,
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                 None,
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -167,27 +211,6 @@ impl Card {
     }
 }
 
-/// One of the [`MOST_VIDEOS`].
-struct Place;
-
-static PLACES: AtomicUsize = AtomicUsize::new(0);
-
-impl Place {
-    fn take() -> Option<Place> {
-        let more = |n| (n < MOST_VIDEOS).then_some(n + 1);
-        PLACES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, more)
-            .ok()
-            .map(|_| Place)
-    }
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        PLACES.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// One video's way to the card and back.
 pub struct Reader {
     card: Arc<Card>,
@@ -195,16 +218,11 @@ pub struct Reader {
     /// Textures the processor reads, for the next pictures.
     spare: Mutex<Vec<Staging>>,
     scaler: Mutex<Option<Scaler>>,
-    _place: Place,
 }
 
 impl Reader {
     /// `None`: decode without the card.
     pub fn open(profile: Profile, size: (u32, u32)) -> Option<Arc<Reader>> {
-        if size.0.saturating_mul(size.1) < LEAST_PIXELS {
-            return None;
-        }
-        let place = Place::take()?;
         let card = Card::shared()?;
         card.decodes(profile, size).then(|| {
             Arc::new(Reader {
@@ -212,7 +230,6 @@ impl Reader {
                 failed: AtomicBool::new(false),
                 spare: Mutex::default(),
                 scaler: Mutex::default(),
-                _place: place,
             })
         })
     }
@@ -293,6 +310,7 @@ impl Reader {
             }),
             pts,
             dur,
+            reduced: None,
         })
     }
 
@@ -319,23 +337,38 @@ impl Reader {
         })
     }
 
-    /// Read `staging`, whose first `size` pixels are the picture.
-    fn map(self: &Arc<Reader>, staging: Staging) -> Result<Mapped> {
+    /// Read `staging`; `None`: its copy is not finished.
+    fn map(self: &Arc<Reader>, staging: Staging) -> Result<std::result::Result<Mapped, Staging>> {
+        if fault(fault::LOST) {
+            return Err(DXGI_ERROR_DEVICE_REMOVED.into());
+        }
+        if fault(fault::HANGS) {
+            return Ok(Err(staging));
+        }
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        let without_waiting = D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32;
         // SAFETY: a staging texture of this context; `Mapped` unmaps it.
-        unsafe {
-            self.card
-                .context
-                .Map(&staging.texture, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+        let mapped = unsafe {
+            self.card.context.Map(
+                &staging.texture,
+                0,
+                D3D11_MAP_READ,
+                without_waiting,
+                Some(&mut map),
+            )
+        };
+        match mapped {
+            Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(Err(staging)),
+            other => other?,
         }
         let rows = staging.size.1 as usize + staging.size.1.div_ceil(2) as usize;
-        Ok(Mapped {
+        Ok(Ok(Mapped {
             ptr: map.pData.cast(),
             stride: map.RowPitch as usize,
             len: map.RowPitch as usize * rows,
             staging: ManuallyDrop::new(staging),
             reader: Arc::clone(self),
-        })
+        }))
     }
 }
 
@@ -373,37 +406,72 @@ pub struct CardFrame {
 // free-threaded; the context they are used with is protected.
 unsafe impl Send for CardFrame {}
 
-impl CardFrame {
-    /// The picture of `frame`, whose data this is, in memory: scaled down
-    /// already if the card can do that. `None`: the card failed.
-    pub fn fetch(&self, frame: &Nv12Frame, shrink: u32) -> Option<(Nv12Frame, u32)> {
-        if shrink > 1
-            && let Ok(small) = self.scaled(frame, shrink)
-        {
-            return Some((small, 1));
-        }
-        let whole = self.whole(frame).ok();
-        if whole.is_none() {
-            self.reader.fail();
-        }
-        whole.map(|whole| (whole, shrink))
-    }
+/// A copy the card makes.
+struct Copy {
+    staging: Staging,
+    /// What will be in it, without the pixels.
+    frame: Nv12Frame,
+    since: Instant,
+}
 
-    fn format(frame: &Nv12Frame) -> DXGI_FORMAT {
-        if frame.deep {
+impl CardFrame {
+    /// Start to copy the picture of `frame`, whose data this is, `shrink`
+    /// times smaller if the card can do that.
+    fn copy(&self, frame: &Nv12Frame, shrink: u32) -> Result<Copy> {
+        let format = if frame.deep {
             DXGI_FORMAT_P010
         } else {
             DXGI_FORMAT_NV12
-        }
+        };
+        let small = (shrink > 1).then(|| self.scaled(frame, format, shrink));
+        let (staging, crop, shrink) = match small {
+            Some(Ok((staging, crop))) => (staging, crop, shrink),
+            _ => {
+                let (staging, crop) = self.whole(frame, format)?;
+                (staging, crop, 1)
+            }
+        };
+        // SAFETY: a plain call: the copy starts now, not when it is read.
+        unsafe { self.reader.card.context.Flush() };
+        Ok(Copy {
+            frame: Nv12Frame {
+                width: staging.size.0,
+                height: staging.size.1,
+                stride: 0,
+                crop,
+                deep: frame.deep,
+                data: FrameData::default(),
+                pts: frame.pts,
+                dur: frame.dur,
+                reduced: (shrink > 1).then_some((shrink, frame.size())),
+            },
+            staging,
+            since: Instant::now(),
+        })
     }
 
-    fn whole(&self, frame: &Nv12Frame) -> Result<Nv12Frame> {
-        let reader = &self.reader;
-        let size = (frame.width, frame.height);
-        let staging = reader.staging(CardFrame::format(frame), size)?;
-        // SAFETY: textures of one device, of the same format and size.
+    /// The visible part.
+    fn whole(&self, frame: &Nv12Frame, format: DXGI_FORMAT) -> Result<(Staging, Crop)> {
+        let crop = frame.crop;
+        // (Pairs of samples have one colour.)
+        let (left, top) = (crop.x & !1, crop.y & !1);
+        let end = |at: u32, len: u32, all: u32| (at + len).next_multiple_of(2).min(all);
+        let right = end(crop.x, crop.width, frame.width);
+        let bottom = end(crop.y, crop.height, frame.height);
+        let part = D3D11_BOX {
+            left,
+            top,
+            front: 0,
+            right,
+            bottom,
+            back: 1,
+        };
+        let staging = self
+            .reader
+            .staging(format, (right - left, bottom - top))?;
+        // SAFETY: textures of one device and format; the part lies in both.
         unsafe {
-            reader.card.context.CopySubresourceRegion(
+            self.reader.card.context.CopySubresourceRegion(
                 &staging.texture,
                 0,
                 0,
@@ -411,25 +479,24 @@ impl CardFrame {
                 0,
                 &self.texture,
                 self.index,
-                None,
+                Some(&part),
             );
         }
-        let mapped = reader.map(staging)?;
-        Ok(Nv12Frame {
-            width: frame.width,
-            height: frame.height,
-            stride: mapped.stride,
-            crop: frame.crop,
-            deep: frame.deep,
-            data: FrameData::Mapped(mapped),
-            pts: frame.pts,
-            dur: frame.dur,
-        })
+        let crop = Crop {
+            x: crop.x - left,
+            y: crop.y - top,
+            ..crop
+        };
+        Ok((staging, crop))
     }
 
-    fn scaled(&self, frame: &Nv12Frame, shrink: u32) -> Result<Nv12Frame> {
+    fn scaled(
+        &self,
+        frame: &Nv12Frame,
+        format: DXGI_FORMAT,
+        shrink: u32,
+    ) -> Result<(Staging, Crop)> {
         let reader = &self.reader;
-        let format = CardFrame::format(frame);
         let to = converted_size(&frame.crop, shrink, Turn::default());
         let key = (format, (frame.width, frame.height), frame.crop, to);
         let mut scaler = lock(&reader.scaler);
@@ -447,22 +514,161 @@ impl CardFrame {
                 .context
                 .CopyResource(&staging.texture, &scaler.target);
         }
-        let mapped = reader.map(staging)?;
-        Ok(Nv12Frame {
-            width: scaler.size.0,
-            height: scaler.size.1,
-            stride: mapped.stride,
-            crop: Crop {
-                x: 0,
-                y: 0,
-                width: to.0,
-                height: to.1,
-            },
-            deep: frame.deep,
-            data: FrameData::Mapped(mapped),
-            pts: frame.pts,
-            dur: frame.dur,
-        })
+        let crop = Crop {
+            x: 0,
+            y: 0,
+            width: to.0,
+            height: to.1,
+        };
+        Ok((staging, crop))
+    }
+}
+
+/// The pictures of one video between the decoder and the player.
+pub struct Pipe {
+    reader: Arc<Reader>,
+    copies: VecDeque<Copy>,
+    /// What was handed out smaller than it is.
+    kept: VecDeque<Nv12Frame>,
+    /// How much smaller the next ones may be.
+    shrink: u32,
+    /// Since when the decoder has had input and given no picture, and how
+    /// much.
+    fed: Option<(Instant, u32)>,
+}
+
+impl Pipe {
+    pub fn new(reader: Arc<Reader>) -> Pipe {
+        Pipe {
+            reader,
+            copies: VecDeque::new(),
+            kept: VecDeque::new(),
+            shrink: 1,
+            fed: None,
+        }
+    }
+
+    pub fn show_at(&mut self, shrink: u32) {
+        self.shrink = shrink.max(1);
+    }
+
+    pub fn failed(&self) -> bool {
+        self.reader.failed()
+    }
+
+    pub fn fail(&self) {
+        self.reader.fail();
+    }
+
+    /// Whether there is room for another picture.
+    pub fn has_room(&self) -> bool {
+        self.copies.len() < AHEAD
+    }
+
+    /// A sample went to the decoder.
+    pub fn fed(&mut self) {
+        // (Reordering takes at most sixteen.)
+        const MOST: u32 = 24;
+        let (since, count) = self.fed.get_or_insert((Instant::now(), 0));
+        *count += 1;
+        if *count > MOST && since.elapsed() > PATIENCE {
+            self.fail();
+        }
+    }
+
+    /// A picture came out of the decoder; `false`: the card failed.
+    pub fn take(&mut self, frame: Nv12Frame) -> bool {
+        self.fed = None;
+        let FrameData::Card(data) = &frame.data else {
+            // (The decoder decided against the card.)
+            self.fail();
+            return false;
+        };
+        let Ok(copy) = data.copy(&frame, self.shrink) else {
+            self.fail();
+            return false;
+        };
+        if copy.frame.reduced.is_some() {
+            if self.kept.len() == KEPT {
+                self.kept.pop_front();
+            }
+            self.kept.push_back(frame);
+        }
+        self.copies.push_back(copy);
+        true
+    }
+
+    /// The next picture whose copy is there; `wait`: there will be no more
+    /// calls if there is none.
+    pub fn next(&mut self, wait: bool) -> Option<Nv12Frame> {
+        loop {
+            let copy = self.copies.pop_front()?;
+            match self.finish(copy) {
+                Ok(frame) => return Some(frame),
+                Err(Some(copy)) if wait => {
+                    self.copies.push_front(copy);
+                    std::thread::sleep(Duration::from_micros(500));
+                }
+                Err(copy) => {
+                    if let Some(copy) = copy {
+                        self.copies.push_front(copy);
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// `Err`: not yet, or never (`None`).
+    fn finish(&self, copy: Copy) -> std::result::Result<Nv12Frame, Option<Copy>> {
+        let Copy {
+            staging,
+            frame,
+            since,
+        } = copy;
+        match self.reader.map(staging) {
+            Ok(Ok(mapped)) => Ok(Nv12Frame {
+                stride: mapped.stride,
+                data: FrameData::Mapped(mapped),
+                ..frame
+            }),
+            Ok(Err(staging)) if since.elapsed() < PATIENCE => Err(Some(Copy {
+                staging,
+                frame,
+                since,
+            })),
+            _ => {
+                self.fail();
+                Err(None)
+            }
+        }
+    }
+
+    /// The picture for `pts`, which was handed out smaller, with all of its
+    /// pixels.
+    pub fn whole(&mut self, pts: f64) -> Option<Nv12Frame> {
+        let frame = self.kept.iter().find(|f| f.pts == pts)?;
+        let FrameData::Card(data) = &frame.data else {
+            return None;
+        };
+        let Ok(mut copy) = data.copy(frame, 1) else {
+            self.fail();
+            return None;
+        };
+        loop {
+            match self.finish(copy) {
+                Ok(frame) => return Some(frame),
+                Err(again) => copy = again?,
+            }
+            std::thread::sleep(Duration::from_micros(500));
+        }
+    }
+
+    /// After a seek.
+    pub fn clear(&mut self) {
+        self.copies.clear();
+        self.kept.clear();
+        self.fed = None;
     }
 }
 
@@ -621,31 +827,6 @@ impl Scaler {
             );
             ManuallyDrop::drop(&mut stream.pInputSurface);
             done
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn probe() {
-        let _com = super::super::com::ComGuard::new();
-        let _ = super::super::mf_startup();
-        let card = Card::new().unwrap();
-        // SAFETY: plain calls.
-        unsafe {
-            let dxgi: windows::Win32::Graphics::Dxgi::IDXGIDevice = card.device.cast().unwrap();
-            let desc = dxgi.GetAdapter().unwrap().GetDesc().unwrap();
-            eprintln!("{}", String::from_utf16_lossy(&desc.Description));
-        }
-        for p in [Profile::H264, Profile::Hevc, Profile::Hevc10, Profile::Vp9, Profile::Av1, Profile::Av1Deep] {
-            eprintln!("{p:?}: 1080p {} 4K {} odd {}", card.decodes(p, (1920, 1080)), card.decodes(p, (3840, 2160)), card.decodes(p, (850, 478)));
-        }
-        let reader = Reader::open(Profile::H264, (1920, 1080)).unwrap();
-        for codec in [super::super::StoreCodec::Vp9, super::super::StoreCodec::Av1] {
-            for t in super::super::store::all(&codec) { eprintln!("{codec:?} attaches: {}", reader.attach(&t)); }
         }
     }
 }

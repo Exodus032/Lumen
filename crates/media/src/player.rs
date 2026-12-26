@@ -20,6 +20,8 @@ use lumen_common::tracks::{PixelFormat, TrackSource, VideoFrame, now_us};
 
 use crate::convert::{self, Converter, Nv12Frame, Turn};
 use crate::crypt::{CryptError, Decryptor};
+#[cfg(windows)]
+use crate::decode::VideoDecoder;
 use crate::decode::video_available;
 use crate::frame_queue::{Decoded, FrameQueue};
 use crate::idle::{Idle, Use};
@@ -1280,7 +1282,7 @@ pub(crate) fn stated_colour(codec: &Codec) -> Colour {
 /// Queue a frame that the decoder finished.
 fn decoded(shared: &Shared, queue: &mut FrameQueue, frame: Nv12Frame, colour: Colour, turn: Turn) {
     shared.frames_decoded.fetch_add(1, Ordering::AcqRel);
-    let opts = convert::Options::new(colour, frame.crop.height, turn);
+    let opts = convert::Options::new(colour, frame.size().1, turn);
     queue.push(frame, opts);
 }
 
@@ -1352,11 +1354,15 @@ fn present(shared: &Shared, converter: &mut Converter, picture: Decoded) -> Opti
         return Some(picture);
     }
     shared.frames_presented.fetch_add(1, Ordering::AcqRel);
-    if let Some(source) = shared.captured(|c| &c.video) {
-        if let Ok(fetched) = picture.frame.fetched(1) {
-            let frame = fetched.as_ref().map_or(&picture.frame, |(frame, _)| frame);
-            source.push_video(Arc::new(captured_frame(converter, frame, &picture.opts)));
-        }
+    // (The next pictures come whole, once a track wants them.)
+    if let Some(source) = shared.captured(|c| &c.video)
+        && picture.frame.reduced.is_none()
+    {
+        source.push_video(Arc::new(captured_frame(
+            converter,
+            &picture.frame,
+            &picture.opts,
+        )));
     }
     let surface = &shared.surface.0;
     // A paused video shows few frames, and script may draw one much later.
@@ -1368,7 +1374,7 @@ fn present(shared: &Shared, converter: &mut Converter, picture: Decoded) -> Opti
         return surface.present_unseen(picture);
     }
     if shared.video_size().is_none() {
-        let (width, height) = picture.opts.turn.size((crop.width, crop.height));
+        let (width, height) = picture.opts.turn.size(picture.frame.size());
         shared.set_video_size(width, height);
     }
     let free = surface.present(picture);
@@ -1402,10 +1408,71 @@ impl Losses {
 }
 
 /// Give a shown or skipped frame's memory back to the decoder.
-fn reuse(decoder: &mut Option<crate::decode::VideoDecoder>, frame: Option<Decoded>) {
+fn reuse(decoder: &mut Option<VideoDecoder>, frame: Option<Decoded>) {
     if let (Some(decoder), Some(frame)) = (decoder, frame) {
         decoder.recycle(frame.frame);
     }
+}
+
+/// Whether and when this video may be decoded on the graphics card.
+#[derive(Default)]
+struct Card {
+    /// What the card did not take.
+    refused: Option<Codec>,
+    /// It failed: not before this time again.
+    after: Option<Instant>,
+    failures: u32,
+}
+
+/// A card that failed so often is left alone…
+const CARD_FAILURES: u32 = 3;
+/// …and until then for this long.
+const CARD_AGAIN: Duration = Duration::from_secs(30);
+
+impl Card {
+    fn failed(&mut self, now: Instant) {
+        self.failures += 1;
+        self.after = Some(now + CARD_AGAIN);
+    }
+
+    fn may(&self, shared: &Shared, codec: &Codec) -> bool {
+        // (Decrypted samples stay where they are.)
+        !shared.encrypted.load(Ordering::Acquire)
+            && self.failures < CARD_FAILURES
+            && self.after.is_none_or(|after| Instant::now() >= after)
+            && self.refused.as_ref() != Some(codec)
+    }
+
+    /// A decoder on the card, if there is room and it takes the video.
+    fn open(&mut self, shared: &Shared, codec: &Codec) -> Option<VideoDecoder> {
+        if !self.may(shared, codec) {
+            return None;
+        }
+        let claim = crate::accel::claim(codec.size()?)?;
+        let decoder = VideoDecoder::on_card(codec, claim);
+        if decoder.is_none() {
+            self.refused = Some(codec.clone());
+        }
+        decoder
+    }
+
+    /// Whether the next keyframe should go to another kind of decoder.
+    fn moves(&self, shared: &Shared, decoder: &VideoDecoder, codec: &Codec) -> bool {
+        match decoder.claim() {
+            Some(claim) => claim.is_over() || shared.encrypted.load(Ordering::Acquire),
+            None => {
+                self.may(shared, codec) && codec.size().is_some_and(crate::accel::has_room)
+            }
+        }
+    }
+}
+
+/// How much smaller than they are the next pictures are wanted.
+fn shrink_wanted(shared: &Shared) -> u32 {
+    if shared.captured(|c| &c.video).is_some() {
+        return 1;
+    }
+    shared.surface.0.next_shrink()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1417,7 +1484,7 @@ fn run_decode(
     in_order: bool,
 ) {
     let mut woken = 0;
-    let mut decoder: Option<crate::decode::VideoDecoder> = None;
+    let mut decoder: Option<VideoDecoder> = None;
     let mut decoder_codec: Option<Codec> = None;
     let mut stated = Colour::default();
     let mut turn = Turn::default();
@@ -1425,8 +1492,9 @@ fn run_decode(
     let mut queue = FrameQueue::default();
     let mut idle = Idle::default();
     let mut losses = Losses::default();
-    // Whether to try the graphics card.
-    let mut card = std::env::var_os("LUMEN_NO_CARD").is_none();
+    let mut card = Card::default();
+    // Samples are of no use before the next keyframe.
+    let mut until_key = false;
     // No decoder and no frames: nobody looks.
     let mut resting = false;
     // From opening a decoder to its first picture.
@@ -1603,7 +1671,9 @@ fn run_decode(
             // Its process ended, or the graphics card failed. The next one
             // starts at the keyframe before the position, unless this video
             // ends every process.
-            card &= loss != Loss::Card;
+            if loss == Loss::Card {
+                card.failed(now);
+            }
             decoder = None;
             decoder_codec = None;
             queue.clear();
@@ -1619,6 +1689,9 @@ fn run_decode(
             if let Some(slot) = again.filter(|_| losses.bearable(now, loss)) {
                 slot.buffer.replay(position);
                 drop_until = position;
+            } else if loss == Loss::Card {
+                // (Script took away what is on the screen.)
+                until_key = true;
             } else {
                 drop(tracks);
                 let why = "the decoder process stopped".to_owned();
@@ -1651,6 +1724,14 @@ fn run_decode(
                     drop_until = clock;
                 } else if ready {
                     resting = true;
+                    let surface = &shared.surface.0;
+                    let pts = surface.reduced();
+                    let whole = decoder
+                        .as_mut()
+                        .and_then(|decoder| decoder.whole(pts?));
+                    if let Some(frame) = whole {
+                        surface.refine(frame);
+                    }
                     decoder = None;
                     decoder_codec = None;
                     queue.clear();
@@ -1680,10 +1761,15 @@ fn run_decode(
             }
         } else if has_video {
             let track_turn;
+            let next_is_key;
             let (track_codec, finished, buffered_end, full) = {
                 let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
-                let slot = tracks.iter_mut().find(|s| s.kind == Kind::Video);
+                let mut slot = tracks.iter_mut().find(|s| s.kind == Kind::Video);
                 track_turn = slot.as_ref().map_or(turn, |slot| slot.turn);
+                next_is_key = slot.as_mut().is_some_and(|slot| {
+                    !slot.buffer.stale(generation)
+                        && slot.buffer.peek().is_some_and(|sample| sample.keyframe)
+                });
                 match slot {
                     Some(slot) if slot.buffer.stale(generation) => {
                         (decoder_codec.clone(), false, clock, false)
@@ -1735,13 +1821,8 @@ fn run_decode(
                 && permit.is_some()
                 && let Some(codec) = &track_codec
             {
-                // (Decrypted samples stay where they are.)
-                let made = if card && !shared.encrypted.load(Ordering::Acquire) {
-                    crate::decode::VideoDecoder::on_card(codec)
-                } else {
-                    crate::decode::VideoDecoder::new(codec)
-                };
-                match made {
+                let made = card.open(&shared, codec);
+                match made.map_or_else(|| VideoDecoder::new(codec), Ok) {
                     Ok(created) => {
                         stated = stated_colour(codec);
                         turn = track_turn;
@@ -1754,9 +1835,17 @@ fn run_decode(
                     }
                 }
             }
-            if decoder_codec.as_ref() != track_codec.as_ref() {
+            let moves = next_is_key
+                && !eos_sent
+                && decoder
+                    .as_ref()
+                    .zip(track_codec.as_ref())
+                    .is_some_and(|(decoder, codec)| card.moves(&shared, decoder, codec));
+            if moves || decoder_codec.as_ref() != track_codec.as_ref() {
                 // `changeType` or another quality: the next samples need a new
-                // decoder. The frames the old one still has come first.
+                // decoder. So do they when the video comes to the graphics
+                // card or leaves it. The frames the old one still has come
+                // first.
                 if let Some(mut old) = decoder.take() {
                     let _ = old.signal_eos();
                     while let Ok(Some(frame)) = old.pull() {
@@ -1766,8 +1855,34 @@ fn run_decode(
                 decoder_codec = None;
             }
 
+            // The screen or script wants more of the picture than it has.
+            if let Some(pts) = shared.surface.0.wants_whole() {
+                let whole = decoder.as_mut().and_then(|decoder| decoder.whole(pts));
+                if let Some(frame) = whole {
+                    shared.surface.0.refine(frame);
+                    shared.wake();
+                } else if !playing {
+                    // (While it plays, the next one is there soon.)
+                    let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
+                    let slot = tracks.iter_mut().find(|s| s.kind == Kind::Video);
+                    if let Some(slot) = slot
+                        .filter(|s| !s.buffer.stale(generation) && s.buffer.can_replay(clock))
+                    {
+                        slot.buffer.replay(clock);
+                        drop_until = clock;
+                        decoder = None;
+                        decoder_codec = None;
+                        queue.clear();
+                        skipped = None;
+                        eos_sent = false;
+                        drained = false;
+                    }
+                }
+            }
+
             // Drain decoder output into the frame queue.
             if let Some(decoder) = decoder.as_mut() {
+                decoder.show_at(shrink_wanted(&shared));
                 while !queue.full() {
                     match decoder.pull() {
                         Ok(Some(frame)) => {
@@ -1814,6 +1929,10 @@ fn run_decode(
                         break;
                     };
                     fed += 1;
+                    if until_key && !sample.keyframe {
+                        continue;
+                    }
+                    until_key = false;
                     let bytes = sample.data.len() as u64;
                     shared.video_bytes.fetch_add(bytes, Ordering::AcqRel);
                     match shared.decrypt(&mut decryptor, sample) {

@@ -43,7 +43,21 @@ pub struct H264Decoder {
 }
 
 impl H264Decoder {
-    pub fn new(
+    pub fn new(sps: &[Vec<u8>], pps: &[Vec<u8>], nal_len: u8) -> Result<H264Decoder, Error> {
+        H264Decoder::with(sps, pps, nal_len, None)
+    }
+
+    /// One that decodes on the graphics card, or an error.
+    pub fn on_card(
+        sps: &[Vec<u8>],
+        pps: &[Vec<u8>],
+        nal_len: u8,
+        card: Arc<Reader>,
+    ) -> Result<H264Decoder, Error> {
+        H264Decoder::with(sps, pps, nal_len, Some(card))
+    }
+
+    fn with(
         sps: &[Vec<u8>],
         pps: &[Vec<u8>],
         nal_len: u8,
@@ -57,7 +71,9 @@ impl H264Decoder {
                 .map_err(|e| Error::Decode(format!("H.264 decoder MFT: {e}")))?;
 
         limit_memory(&transform);
-        let card = card.filter(|card| card.attach(&transform));
+        if card.as_ref().is_some_and(|card| !card.attach(&transform)) {
+            return Err(Error::Decode("H.264 decoder without the card".to_owned()));
+        }
 
         let input = unsafe { MFCreateMediaType() }
             .map_err(|e| Error::Decode(format!("MFCreateMediaType: {e}")))?;
@@ -268,10 +284,6 @@ impl H264Decoder {
         unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
             .map_err(|e| Error::Decode(format!("H.264 drain: {e}")))?;
         Ok(())
-    }
-
-    pub fn card(&self) -> Option<&Reader> {
-        self.card.as_deref()
     }
 
     pub fn is_drained(&self) -> bool {

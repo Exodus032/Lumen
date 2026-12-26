@@ -97,6 +97,7 @@ fn open(bytes: Vec<u8>, mode: &str, mime: Option<&String>) -> Player {
 }
 
 fn main() {
+    lumen_media::accel::enable(true);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let bytes = std::fs::read(&args[0]).unwrap();
     let seconds: f64 = args[1].parse().unwrap();

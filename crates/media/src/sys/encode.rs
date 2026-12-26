@@ -484,7 +484,7 @@ mod tests {
             found.retain(|n| n[0] & 31 == kind);
             found
         };
-        let mut decoder = H264Decoder::new(&of(7), &of(8), 4, None).expect("decoder");
+        let mut decoder = H264Decoder::new(&of(7), &of(8), 4).expect("decoder");
         let mut lumas = Vec::new();
         let mut take = |decoder: &mut H264Decoder| {
             while let Some(f) = decoder.pull().expect("decode") {

@@ -30,3 +30,11 @@ pub use h264::H264Decoder;
 pub use opus::OpusDecoder;
 pub use store::{StoreCodec, StoreDecoder};
 pub use wasapi::{AudioError, AudioOut, enable_sound};
+
+/// Whether a program draws on the whole screen for itself (a game).
+pub fn full_screen_game() -> bool {
+    use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    // SAFETY: a question without arguments.
+    let state = unsafe { SHQueryUserNotificationState() };
+    state.is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
+}

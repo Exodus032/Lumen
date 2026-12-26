@@ -115,13 +115,6 @@ fn find_decoder(codec: &StoreCodec) -> Result<IMFTransform, Error> {
         .map_err(|e| Error::Decode(format!("{label} decoder MFT: {e}")))
 }
 
-#[cfg(test)]
-pub fn all(codec: &StoreCodec) -> Vec<IMFTransform> {
-    let found = enumerate(codec).unwrap_or_default();
-    // SAFETY: activate objects on this MTA thread.
-    found.iter().filter_map(|a| unsafe { a.ActivateObject::<IMFTransform>() }.ok()).collect()
-}
-
 /// One decoder. Create it on the thread that will use it (COM MTA).
 pub struct StoreDecoder {
     transform: IMFTransform,
@@ -138,7 +131,21 @@ pub struct StoreDecoder {
 }
 
 impl StoreDecoder {
-    pub fn new(
+    pub fn new(codec: StoreCodec, width: u32, height: u32) -> Result<StoreDecoder, Error> {
+        StoreDecoder::with(codec, width, height, None)
+    }
+
+    /// One that decodes on the graphics card, or an error.
+    pub fn on_card(
+        codec: StoreCodec,
+        width: u32,
+        height: u32,
+        card: Arc<Reader>,
+    ) -> Result<StoreDecoder, Error> {
+        StoreDecoder::with(codec, width, height, Some(card))
+    }
+
+    fn with(
         codec: StoreCodec,
         width: u32,
         height: u32,
@@ -151,7 +158,10 @@ impl StoreDecoder {
         if matches!(codec, StoreCodec::Hevc { .. } | StoreCodec::Av1) {
             limit_memory(&transform);
         }
-        let card = card.filter(|card| card.attach(&transform));
+        if card.as_ref().is_some_and(|card| !card.attach(&transform)) {
+            let label = codec.label();
+            return Err(Error::Decode(format!("{label} decoder without the card")));
+        }
         let input = unsafe { MFCreateMediaType() }
             .map_err(|e| Error::Decode(format!("MFCreateMediaType: {e}")))?;
         // SAFETY: plain attribute writes on a valid media type.
@@ -358,10 +368,6 @@ impl StoreDecoder {
         unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
             .map_err(|e| Error::Decode(format!("{} drain: {e}", self.codec.label())))?;
         Ok(())
-    }
-
-    pub fn card(&self) -> Option<&Reader> {
-        self.card.as_deref()
     }
 
     pub fn is_drained(&self) -> bool {
