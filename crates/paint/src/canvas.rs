@@ -1482,7 +1482,24 @@ impl<'a> OpCtx<'a> {
             extra.or(clip)
         };
         match stroke {
-            Some(stroke) => pixmap.stroke_path(path, &paint, stroke, ctm, mask),
+            Some(stroke) => {
+                let seen = [0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32];
+                let (mut plain, mut dashes) = (stroke, None);
+                let undashed;
+                if let Some(dash) = &stroke.dash {
+                    undashed = Stroke {
+                        dash: None,
+                        ..stroke.clone()
+                    };
+                    plain = &undashed;
+                    dashes = dashed(path, dash, stroke, ctm, seen);
+                    if dashes.is_none() {
+                        return;
+                    }
+                }
+                let path = dashes.as_ref().unwrap_or(path);
+                pixmap.stroke_path(path, &paint, plain, ctm, mask);
+            }
             None => pixmap.fill_path(path, &paint, rule, ctm, mask),
         }
     }
@@ -1968,16 +1985,85 @@ fn rect_path(x: f32, y: f32, w: f32, h: f32) -> Option<Path> {
     Some(PathBuilder::from_rect(Rect::from_xywh(x, y, w, h)?))
 }
 
-/// What a stroke covers in user space, exact enough after `ctm`.
-fn stroke_outline(path: &Path, stroke: &Stroke, ctm: Transform) -> Option<Path> {
+/// How fine curves have to be for `ctm`.
+fn resolution(ctm: Transform) -> f32 {
     let scale = ctm.sx.hypot(ctm.ky).max(ctm.kx.hypot(ctm.sy));
-    let scale = if scale.is_finite() {
+    if scale.is_finite() {
         scale.clamp(1e-3, 1e3)
     } else {
         1.0
+    }
+}
+
+/// The dashes of `path` whose stroke may reach `seen` (left, top, right,
+/// bottom after `ctm`): a long line has a million of them.
+fn dashed(
+    path: &Path,
+    dash: &StrokeDash,
+    stroke: &Stroke,
+    ctm: Transform,
+    seen: [f32; 4],
+) -> Option<Path> {
+    let all = path.dash(dash, resolution(ctm))?;
+    if all.len() < 4096 {
+        return Some(all);
+    }
+    let [left, top, right, bottom] = seen;
+    let mut corners = [(left, top), (right, top), (right, bottom), (left, bottom)]
+        .map(|(x, y)| Point::from_xy(x, y));
+    ctm.invert()?.map_points(&mut corners);
+    // Mitres and round or square ends; and a hairline is a pixel wide.
+    let reach = stroke.width * stroke.miter_limit.max(2.0) + 2.0 / resolution(ctm);
+    let bounds = |points: &[Point]| {
+        points.iter().fold(
+            [f32::MAX, f32::MAX, f32::MIN, f32::MIN],
+            |[l, t, r, b], p| [l.min(p.x), t.min(p.y), r.max(p.x), b.max(p.y)],
+        )
     };
+    let near = bounds(&corners);
+    let mut out = PathBuilder::new();
+    let mut part: Vec<PathSegment> = Vec::new();
+    let mut flush = |part: &mut Vec<PathSegment>| {
+        let mut points = Vec::with_capacity(8);
+        for segment in &*part {
+            match *segment {
+                PathSegment::MoveTo(p) | PathSegment::LineTo(p) => points.push(p),
+                PathSegment::QuadTo(c, p) => points.extend([c, p]),
+                PathSegment::CubicTo(c, d, p) => points.extend([c, d, p]),
+                PathSegment::Close => {}
+            }
+        }
+        let [l, t, r, b] = bounds(&points);
+        let apart = l - reach > near[2]
+            || r + reach < near[0]
+            || t - reach > near[3]
+            || b + reach < near[1];
+        for segment in part.drain(..).filter(|_| !apart) {
+            match segment {
+                PathSegment::MoveTo(p) => out.move_to(p.x, p.y),
+                PathSegment::LineTo(p) => out.line_to(p.x, p.y),
+                PathSegment::QuadTo(c, p) => out.quad_to(c.x, c.y, p.x, p.y),
+                PathSegment::CubicTo(c, d, p) => out.cubic_to(c.x, c.y, d.x, d.y, p.x, p.y),
+                PathSegment::Close => out.close(),
+            }
+        }
+    };
+    for segment in all.segments() {
+        if matches!(segment, PathSegment::MoveTo(_)) {
+            flush(&mut part);
+        }
+        part.push(segment);
+    }
+    flush(&mut part);
+    out.finish()
+}
+
+/// What a stroke covers in user space, exact enough after `ctm`; dashes only
+/// as far as they may reach `seen`.
+fn stroke_outline(path: &Path, stroke: &Stroke, ctm: Transform, seen: [f32; 4]) -> Option<Path> {
+    let scale = resolution(ctm);
     match &stroke.dash {
-        Some(dash) => path.dash(dash, scale)?.stroke(stroke, scale),
+        Some(dash) => dashed(path, dash, stroke, ctm, seen)?.stroke(stroke, scale),
         None => path.stroke(stroke, scale),
     }
 }
@@ -1994,7 +2080,8 @@ fn shape_mask(
     match stroke {
         None => mask.fill_path(path, rule, true, ctm),
         Some(line) => {
-            if let Some(outline) = stroke_outline(path, &stroke_of(line), ctm) {
+            let seen = [0.0, 0.0, width as f32, height as f32];
+            if let Some(outline) = stroke_outline(path, &stroke_of(line), ctm, seen) {
                 mask.fill_path(&outline, rule, true, ctm);
             }
         }
@@ -2020,7 +2107,8 @@ fn tile_mask(
 ) -> Option<Mask> {
     let mut mask = shape_mask(width, height, path, rule, ctm, None)?;
     if let Some(stroke) = stroke
-        && let Some(outline) = stroke_outline(path, stroke, ctm)
+        && let Some(outline) =
+            stroke_outline(path, stroke, ctm, [0.0, 0.0, width as f32, height as f32])
     {
         mask.fill_path(&outline, rule, true, ctm);
     }
@@ -2109,7 +2197,8 @@ fn hit_test(path: &[u8], spec: &HitTest) -> bool {
             dash: spec.dash.clone(),
         });
         rule = FillRule::Winding;
-        match stroke_outline(&path, &stroke, ctm) {
+        let at = [spec.x, spec.y, spec.x, spec.y];
+        match stroke_outline(&path, &stroke, ctm, at) {
             Some(outline) => path = outline,
             None => return false,
         }

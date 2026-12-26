@@ -320,12 +320,15 @@ fn unrendered_image_fn(name: &str) -> bool {
         || name == "paint"
 }
 
+/// An image and its resolution.
+type Candidate = (Arc<Url>, f32);
+
 /// A `url()`, or the candidates of an `image-set()` by their resolution
 /// (px of the image per CSS px), the first one first.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ImageUrl {
-    first: (Arc<Url>, f32),
-    others: Option<Arc<[(Arc<Url>, f32)]>>,
+    first: Candidate,
+    others: Option<Arc<[Candidate]>>,
 }
 
 impl ImageUrl {
