@@ -5,7 +5,7 @@
 //! contexts ([`crate::group`]); an engine for it is built there on request
 //! ([`Reservation`]).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::panic::{self, AssertUnwindSafe};
 use std::rc::{Rc, Weak};
@@ -152,6 +152,8 @@ pub(crate) struct Host {
     lodgers: RefCell<Vec<(Rc<RefCell<Engine>>, Hold)>>,
     /// Every engine here, by its browsing context.
     engines: RefCell<HashMap<u32, Weak<RefCell<Engine>>>>,
+    /// See [`Self::arriving`].
+    arriving: Cell<bool>,
     /// The realms here: a document finds the runtime of its origin by them.
     realms: RefCell<Vec<(Origin, Rc<dyn ChildRealms>)>>,
 }
@@ -162,6 +164,7 @@ impl Host {
             link,
             lodgers: RefCell::default(),
             engines: RefCell::default(),
+            arriving: Cell::default(),
             realms: RefCell::default(),
         }
     }
@@ -235,14 +238,33 @@ impl Host {
         lodgers.get(n).map(|(e, _)| e.borrow().seen())
     }
 
-    /// Whether one of those that can be seen has work now.
-    fn seen_waits(&self) -> bool {
+    /// Whether one of those that can be seen has work now, and whether one
+    /// still arrives ([`Engine::awaited`]).
+    fn look(&self) -> bool {
         let now = Instant::now();
+        let (mut waits, mut arriving) = (false, false);
+        for (engine, _) in &*self.lodgers.borrow() {
+            let mut engine = engine.borrow_mut();
+            if engine.seen() {
+                waits |= engine.wanted().is_some_and(|at| at <= now);
+                arriving |= engine.awaited(now);
+            }
+        }
+        self.arriving.set(arriving);
+        waits
+    }
+
+    /// Whether somebody waits for a document here to appear: what can be done
+    /// later is.
+    pub fn arriving(&self) -> bool {
+        self.arriving.get()
+    }
+
+    /// Whether the engine `n` has work now.
+    fn waits(&self, n: usize) -> bool {
         let lodgers = self.lodgers.borrow();
-        lodgers.iter().any(|(e, _)| {
-            let mut engine = e.borrow_mut();
-            engine.seen() && engine.wanted().is_some_and(|at| at <= now)
-        })
+        let due = lodgers.get(n).and_then(|(e, _)| e.borrow_mut().wanted());
+        due.is_some_and(|at| at <= Instant::now())
     }
 
     /// Give the engine `n` its turn. Whether it stays.
@@ -271,17 +293,20 @@ impl Host {
                 n += usize::from(!seen || self.visit(n));
             }
             // What nobody can see comes after what somebody waits for: a page's
-            // players off the screen load when those on it have nothing to do.
-            let mut waits = self.seen_waits();
-            if !waits || unseen_at.elapsed() >= UNSEEN_PATIENCE {
+            // players off the screen load when those on it are there. (Their
+            // turns take long; one between two answers of the network would
+            // hold up a visible player at each of its requests.)
+            let mut waits = self.look();
+            if !(waits || self.arriving()) || unseen_at.elapsed() >= UNSEEN_PATIENCE {
                 for _ in 0..self.lodgers.borrow().len() {
                     if self.seen(unseen).is_none() {
                         unseen = 0;
                     }
                     let turn = self.seen(unseen) == Some(false);
+                    let worked = turn && self.waits(unseen);
                     unseen += usize::from(!turn || self.visit(unseen));
-                    waits = self.seen_waits();
-                    if turn && waits {
+                    waits = self.look();
+                    if worked && (waits || self.arriving()) {
                         break;
                     }
                 }
@@ -299,7 +324,16 @@ impl Host {
             }
             let due = {
                 let lodgers = self.lodgers.borrow();
-                let due = |(e, _): &(Rc<RefCell<Engine>>, Hold)| e.borrow_mut().wanted();
+                let due = |(e, _): &(Rc<RefCell<Engine>>, Hold)| {
+                    let mut engine = e.borrow_mut();
+                    let at = engine.wanted()?;
+                    let held = self.arriving() && !engine.seen();
+                    Some(if held {
+                        at.max(unseen_at + UNSEEN_PATIENCE)
+                    } else {
+                        at
+                    })
+                };
                 lodgers.iter().filter_map(due).min()
             };
             self.link.sleep(due);
