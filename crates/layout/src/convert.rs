@@ -485,6 +485,14 @@ pub(crate) fn anonymous_block() -> taffy::Style {
     }
 }
 
+/// The anonymous box around line content between blocks.
+pub(crate) fn anonymous_lines() -> taffy::Style {
+    taffy::Style {
+        item_is_inline_content: true,
+        ..anonymous_block()
+    }
+}
+
 pub(crate) fn clear(clear: Clear) -> taffy::Clear {
     match clear {
         Clear::None => taffy::Clear::None,

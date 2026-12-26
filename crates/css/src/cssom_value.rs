@@ -550,10 +550,10 @@ fn function(p: &mut Parser<'_>, name: &str, ctx: Ctx<'_>, out: &mut String) {
                 }
             }
         }
-        "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "lab" | "lch" | "oklab" | "oklch" => {
+        "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "lab" | "lch" | "oklab" | "oklch" | "color" => {
             let state = p.state();
             match p.parse_nested_block(|p| -> Result<String, cssparser::ParseError<()>> {
-                color_fn(name, p).ok_or_else(|| p.new_error_for_next_token())
+                crate::color_fns::text(name, p).ok_or_else(|| p.new_error_for_next_token())
             }) {
                 Ok(s) => out.push_str(&s),
                 Err(_) => {
@@ -596,6 +596,8 @@ fn fn_name(name: &str) -> &str {
         "scalez" => "scaleZ",
         "skewx" => "skewX",
         "skewy" => "skewY",
+        "rgba" => "rgb",
+        "hsla" => "hsl",
         _ => name,
     }
 }
@@ -610,6 +612,11 @@ fn fn_post(name: &str, prop: &str, inner: String) -> String {
         | "conic-gradient"
         | "repeating-conic-gradient" => gradient_args(&inner),
         "color-mix" => color_mix_args(&inner),
+        // `from <color> xyz …`
+        "color" => match split_top(&inner, ' ')[..] {
+            ["from", _, "xyz", ..] => inner.replacen(" xyz ", " xyz-d65 ", 1),
+            _ => inner,
+        },
         // Scale factors are numbers; these filters end at 1.
         "path" => path_args(&inner),
         "ray" => {
@@ -712,7 +719,12 @@ fn gradient_args(inner: &str) -> String {
             || matches!(word, "to" | "from" | "at" | "in" | "circle" | "ellipse");
         if config && !rest.is_empty() {
             stops = rest;
-            let config = gradient_config(first);
+            // Colors of other kinds than `rgb()` mix in oklab anyway.
+            let modern = rest.iter().any(|s| {
+                let color = s.split('(').next().unwrap_or("");
+                matches!(color, "color" | "lab" | "lch" | "oklab" | "oklch")
+            });
+            let config = gradient_config(first, if modern { "in oklab" } else { "in srgb" });
             if !config.is_empty() {
                 out.push(config);
             }
@@ -730,8 +742,9 @@ fn gradient_args(inner: &str) -> String {
     out.join(", ")
 }
 
-/// The part of a gradient before its stops, without its default values.
-fn gradient_config(s: &str) -> String {
+/// The part of a gradient before its stops, without its default values
+/// (`space`: what its colors mix in).
+fn gradient_config(s: &str, space: &str) -> String {
     let words = split_top(s, ' ');
     let end = |from: usize, stop: &[&str]| {
         (from..words.len())
@@ -739,6 +752,9 @@ fn gradient_config(s: &str) -> String {
             .unwrap_or(words.len())
     };
     let mut out: Vec<String> = Vec::new();
+    let mut method = None;
+    let circle = words.contains(&"circle");
+    let mut sized = false;
     let mut i = 0;
     while i < words.len() {
         match words[i] {
@@ -774,20 +790,29 @@ fn gradient_config(s: &str) -> String {
                 i += 2;
             }
             "in" => {
-                out.push(words[i..].join(" "));
-                break;
+                let hue = words.get(i + 3) == Some(&"hue");
+                let e = (i + if hue { 4 } else { 2 }).min(words.len());
+                method = Some(match words[i..e] {
+                    ["in", "xyz"] => "in xyz-d65".to_owned(),
+                    ["in", space, "shorter", _] => format!("in {space}"),
+                    _ => words[i..e].join(" "),
+                });
+                i = e;
             }
             "ellipse" | "farthest-corner" | "180deg" => i += 1,
-            "circle" => {
-                out.insert(0, "circle".into());
-                i += 1;
-            }
+            "circle" => i += 1,
             w => {
+                sized |= circle && is_numeric(w);
                 out.push(w.to_owned());
                 i += 1;
             }
         }
     }
+    // (One length says that it is a circle.)
+    if circle && !sized {
+        out.insert(0, "circle".into());
+    }
+    out.extend(method.filter(|m| m != space));
     out.join(" ")
 }
 
@@ -809,6 +834,12 @@ fn color_mix_args(inner: &str) -> String {
         }
     };
     let mut out: Vec<String> = Vec::with_capacity(3);
+    let space = space.strip_suffix(" shorter hue").unwrap_or(space);
+    let space = if space == "in xyz" {
+        "in xyz-d65"
+    } else {
+        space
+    };
     if space != "in oklab" {
         out.push(space.to_owned());
     }
@@ -1020,159 +1051,6 @@ pub(crate) fn rgb_text(r: f64, g: f64, b: f64, a: f64) -> String {
         format!("rgb({}, {}, {})", c(r), c(g), c(b))
     } else {
         format!("rgba({}, {}, {}, {})", c(r), c(g), c(b), alpha_text(a))
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Arg {
-    N(f64),
-    /// Percentage (0–100).
-    P(f64),
-    /// Angle in degrees.
-    A(f64),
-    None,
-}
-
-fn color_args(p: &mut Parser<'_>) -> Option<(Vec<Arg>, Option<Arg>)> {
-    let mut args = Vec::new();
-    let mut alpha = None;
-    let mut slash = false;
-    let mut commas = false;
-    while let Ok(t) = p.next() {
-        let a = match t.clone() {
-            Token::Number { value, .. } => Arg::N(value as f64),
-            Token::Percentage { unit_value, .. } => Arg::P(unit_value as f64 * 100.0),
-            Token::Dimension { value, unit, .. } => {
-                let v = value as f64;
-                Arg::A(match &*unit.to_ascii_lowercase() {
-                    "deg" => v,
-                    "grad" => v * 0.9,
-                    "rad" => v.to_degrees(),
-                    "turn" => v * 360.0,
-                    _ => return None,
-                })
-            }
-            Token::Ident(s) if s.eq_ignore_ascii_case("none") => Arg::None,
-            Token::Comma => {
-                commas = true;
-                continue;
-            }
-            Token::Delim('/') => {
-                slash = true;
-                continue;
-            }
-            _ => return None,
-        };
-        if slash {
-            alpha = Some(a);
-        } else {
-            args.push(a);
-        }
-    }
-    if commas && args.len() == 4 {
-        alpha = args.pop();
-    }
-    (args.len() == 3).then_some((args, alpha))
-}
-
-fn alpha_of(a: Option<Arg>) -> Option<f64> {
-    Some(match a {
-        None => 1.0,
-        Some(Arg::N(v)) => v,
-        Some(Arg::P(v)) => v / 100.0,
-        Some(Arg::None) => 0.0,
-        Some(Arg::A(_)) => return None,
-    })
-    .map(|v| v.clamp(0.0, 1.0))
-}
-
-fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
-    let h = h.rem_euclid(360.0);
-    let (s, l) = (s.clamp(0.0, 1.0), l.clamp(0.0, 1.0));
-    let k = |n: f64| (n + h / 30.0) % 12.0;
-    let q = s * l.min(1.0 - l);
-    let f = |n: f64| 255.0 * (l - q * (k(n) - 3.0).min(9.0 - k(n)).clamp(-1.0, 1.0));
-    (f(0.0), f(8.0), f(4.0))
-}
-
-/// The canonical text of a color function's arguments, `None` for forms
-/// kept generic (relative colors, `calc()`, …).
-fn color_fn(name: &str, p: &mut Parser<'_>) -> Option<String> {
-    let (args, alpha) = color_args(p)?;
-    let a = alpha_of(alpha)?;
-    let pct_or_num = |x: Arg, scale: f64| match x {
-        Arg::N(v) => Some(v),
-        Arg::P(v) => Some(v * scale),
-        Arg::None => Some(0.0),
-        Arg::A(_) => None,
-    };
-    let hue = |x: Arg| match x {
-        Arg::N(v) | Arg::A(v) => Some(v),
-        Arg::None => Some(0.0),
-        Arg::P(_) => None,
-    };
-    match name {
-        "rgb" | "rgba" => {
-            let c = |x: Arg| match x {
-                Arg::P(v) => Some(v * 255.0 / 100.0),
-                other => pct_or_num(other, 1.0),
-            };
-            Some(rgb_text(c(args[0])?, c(args[1])?, c(args[2])?, a))
-        }
-        "hsl" | "hsla" => {
-            let h = hue(args[0])?;
-            let s = pct_or_num(args[1], 1.0)? / 100.0;
-            let l = pct_or_num(args[2], 1.0)? / 100.0;
-            let (r, g, b) = hsl_to_rgb(h, s, l);
-            Some(rgb_text(r, g, b, a))
-        }
-        "hwb" => {
-            let h = hue(args[0])?;
-            let (mut w, mut bl) = (
-                pct_or_num(args[1], 1.0)? / 100.0,
-                pct_or_num(args[2], 1.0)? / 100.0,
-            );
-            if w + bl >= 1.0 {
-                let gray = w / (w + bl) * 255.0;
-                return Some(rgb_text(gray, gray, gray, a));
-            }
-            w = w.clamp(0.0, 1.0);
-            bl = bl.clamp(0.0, 1.0);
-            let (r, g, b) = hsl_to_rgb(h, 1.0, 0.5);
-            let f = |c: f64| c * (1.0 - w - bl) + w * 255.0;
-            Some(rgb_text(f(r), f(g), f(b), a))
-        }
-        _ => {
-            let (l_scale, c_scale) = match name {
-                "lab" => (1.0, 1.25),
-                "lch" => (1.0, 1.5),
-                "oklab" | "oklch" => (0.01, 0.004),
-                _ => return None,
-            };
-            let comp = |x: Arg, scale: f64| match x {
-                Arg::None => Some("none".to_owned()),
-                other => pct_or_num(other, scale).map(num),
-            };
-            let l = match args[0] {
-                Arg::None => "none".to_owned(),
-                x => num(pct_or_num(x, l_scale)?.max(0.0)),
-            };
-            let second = comp(args[1], c_scale)?;
-            let third = if name.ends_with("ch") {
-                match args[2] {
-                    Arg::None => "none".to_owned(),
-                    x => num(hue(x)?),
-                }
-            } else {
-                comp(args[2], c_scale)?
-            };
-            let mut s = format!("{name}({l} {second} {third}");
-            if a < 1.0 {
-                let _ = write!(s, " / {}", num(a));
-            }
-            s.push(')');
-            Some(s)
-        }
     }
 }
 
@@ -1401,7 +1279,14 @@ fn simplify(n: Node) -> Node {
                         Node::V(v, u) if u.is_empty() => k /= v,
                         other => rest.push(Node::Inv(Box::new(other))),
                     },
-                    Node::Prod(inner) => rest.extend(inner),
+                    Node::Prod(inner) => {
+                        for f in inner {
+                            match f {
+                                Node::V(v, u) if u.is_empty() => k *= v,
+                                f => rest.push(f),
+                            }
+                        }
+                    }
                     other => rest.push(other),
                 }
             }
@@ -1442,6 +1327,24 @@ fn scale(n: Node, k: f64) -> Node {
     match n {
         Node::V(v, u) => Node::V(v * k, u),
         Node::Sum(t) => simplify(Node::Sum(t.into_iter().map(|x| scale(x, k)).collect())),
+        Node::Prod(mut f) => {
+            let first = match f.first() {
+                Some(Node::V(v, u)) if u.is_empty() => {
+                    let v = *v * k;
+                    f.remove(0);
+                    v
+                }
+                _ => k,
+            };
+            if first != 1.0 || f.is_empty() {
+                f.insert(0, Node::V(first, String::new()));
+            }
+            if f.len() == 1 {
+                f.pop().expect("one factor")
+            } else {
+                Node::Prod(f)
+            }
+        }
         other => Node::Prod(vec![Node::V(k, String::new()), other]),
     }
 }
@@ -1574,13 +1477,13 @@ fn ser(n: &Node) -> String {
             let mut s = String::new();
             for (i, t) in sorted.into_iter().enumerate() {
                 if i == 0 {
-                    s.push_str(&ser(t));
+                    s.push_str(&ser_term(t));
                 } else if is_negative(t) {
                     s.push_str(" - ");
-                    s.push_str(&ser(&negate(t.clone())));
+                    s.push_str(&ser_term(&negate(t.clone())));
                 } else {
                     s.push_str(" + ");
-                    s.push_str(&ser(t));
+                    s.push_str(&ser_term(t));
                 }
             }
             s
@@ -1609,6 +1512,13 @@ fn ser(n: &Node) -> String {
             args.iter().map(ser).collect::<Vec<_>>().join(", ")
         ),
         Node::Raw(s) => s.clone(),
+    }
+}
+
+fn ser_term(n: &Node) -> String {
+    match n {
+        Node::Prod(_) | Node::Inv(_) => format!("({})", ser(n)),
+        other => ser(other),
     }
 }
 

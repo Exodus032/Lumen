@@ -13,9 +13,6 @@ use lumen_common::style::{MediaContext, StyleEngine};
 
 use crate::css::media_never_matches;
 
-/// Default `font-size` for `em` in `sizes`.
-const SIZES_EM_PX: f32 = 16.0;
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Descriptor {
     /// None given: `1x`.
@@ -355,156 +352,16 @@ fn parse_descriptors(descriptors: &[&str]) -> Option<Descriptor> {
     Some(result)
 }
 
-/// The `sizes` attribute: the length of the first entry whose media
-/// condition matches; default `100vw`.
+/// The `sizes` attribute, default `100vw`.
 fn source_size(sizes: Option<&str>, media: &MediaContext, style: &dyn StyleEngine) -> f32 {
-    let viewport_width = media.viewport.width;
-    let Some(sizes) = sizes else {
-        return viewport_width;
-    };
-    for entry in split_top_level(sizes) {
-        let entry = entry.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        let (condition, length) = split_size_entry(entry);
-        let Some(px) = parse_length(length, media) else {
-            continue;
-        };
-        if condition.is_empty() || media_ok(condition, media, style) {
-            return px;
-        }
-    }
-    viewport_width
-}
-
-/// Split at commas outside parentheses.
-fn split_top_level(s: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0u32;
-    let mut start = 0;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                parts.push(&s[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&s[start..]);
-    parts
-}
-
-/// `(media condition) length` → (condition, length); the length is the last
-/// component (a function like `calc(…)` counts as one).
-fn split_size_entry(entry: &str) -> (&str, &str) {
-    if entry.ends_with(')') {
-        let mut depth = 0i32;
-        for (i, c) in entry.char_indices().rev() {
-            match c {
-                ')' => depth += 1,
-                '(' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        let name_start = entry[..i]
-                            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
-                            .map_or(0, |p| p + 1);
-                        if name_start == i {
-                            // A bare parenthesised group is a condition, not a length.
-                            return (entry, "");
-                        }
-                        return (entry[..name_start].trim(), &entry[name_start..]);
-                    }
-                }
-                _ => {}
-            }
-        }
-        return (entry, "");
-    }
-    match entry.rfind(|c: char| c.is_ascii_whitespace()) {
-        Some(p) => (entry[..p].trim(), &entry[p + 1..]),
-        None => ("", entry),
-    }
-}
-
-/// A `sizes` length in CSS px: `px`, `em`/`rem`, `vw`/`vh`/`vmin`/`vmax`,
-/// `0`, `auto` (= `100vw`), and `calc()`/`min()`/`max()` of sums of those.
-fn parse_length(s: &str, media: &MediaContext) -> Option<f32> {
-    let s = s.trim();
-    let (vw, vh) = (media.viewport.width, media.viewport.height);
-    if s.eq_ignore_ascii_case("auto") {
-        return Some(vw);
-    }
-    let lower = s.to_ascii_lowercase();
-    for (name, combine) in [
-        ("min(", f32::min as fn(f32, f32) -> f32),
-        ("max(", f32::max),
-    ] {
-        if let Some(args) = lower.strip_prefix(name).and_then(|r| r.strip_suffix(')')) {
-            return split_top_level(args)
-                .into_iter()
-                .map(|a| parse_length(a, media))
-                .try_fold(None, |acc: Option<f32>, v| {
-                    v.map(|v| Some(acc.map_or(v, |a| combine(a, v))))
-                })?;
-        }
-    }
-    if let Some(expr) = lower
-        .strip_prefix("calc(")
-        .and_then(|r| r.strip_suffix(')'))
-    {
-        // Sums and differences of lengths (whitespace around operators).
-        let mut total = 0.0;
-        let mut sign = 1.0;
-        for token in expr.split_ascii_whitespace() {
-            match token {
-                "+" => sign = 1.0,
-                "-" => sign = -1.0,
-                t => {
-                    total += sign * parse_length(t, media)?;
-                    sign = 1.0;
-                }
-            }
-        }
-        return (total >= 0.0).then_some(total);
-    }
-    let unit_start = lower
-        .find(|c: char| c.is_ascii_alphabetic())
-        .unwrap_or(lower.len());
-    let (number, unit) = lower.split_at(unit_start);
-    let value: f32 = number.parse().ok()?;
-    let px = match unit {
-        "" if value == 0.0 => 0.0,
-        "px" => value,
-        "em" | "rem" => value * SIZES_EM_PX,
-        "vw" => value * vw / 100.0,
-        "vh" => value * vh / 100.0,
-        "vmin" => value * vw.min(vh) / 100.0,
-        "vmax" => value * vw.max(vh) / 100.0,
-        _ => return None,
-    };
-    (px >= 0.0 && px.is_finite()).then_some(px)
+    sizes
+        .and_then(|s| style.source_size(s, media))
+        .unwrap_or(media.viewport.width)
 }
 
 #[cfg(test)]
 mod tests {
-    use lumen_common::geom::Size;
-    use lumen_common::style::ColorScheme;
-
     use super::*;
-
-    fn media(width: f32, ratio: f32) -> MediaContext {
-        MediaContext {
-            viewport: Size::new(width, 600.0),
-            device_pixel_ratio: ratio,
-            color_scheme: ColorScheme::Light,
-            scripting: false,
-            print: false,
-        }
-    }
 
     #[test]
     fn srcset_parsing() {
@@ -536,31 +393,6 @@ mod tests {
         assert_eq!(pick(&w, 800.0, 1.0), Some(("m.png", 1.0)));
         assert_eq!(pick(&w, 400.0, 1.0), Some(("s.png", 1.0)));
         assert_eq!(pick(&w, 800.0, 2.0), Some(("l.png", 2.0)));
-    }
-
-    #[test]
-    fn sizes_lengths() {
-        let m = media(1000.0, 1.0);
-        assert_eq!(parse_length("50vw", &m), Some(500.0));
-        assert_eq!(parse_length("2em", &m), Some(32.0));
-        assert_eq!(parse_length("calc(50vw - 100px)", &m), Some(400.0));
-        assert_eq!(parse_length("min(300px, 50vw)", &m), Some(300.0));
-        assert_eq!(parse_length("-1px", &m), None);
-        assert_eq!(
-            split_size_entry("(max-width: 600px) 100vw"),
-            ("(max-width: 600px)", "100vw")
-        );
-        assert_eq!(
-            split_size_entry("calc(100vw - 2em)"),
-            ("", "calc(100vw - 2em)")
-        );
-        assert_eq!(
-            split_size_entry("(min-width: 1px) calc(1px + 2px)"),
-            ("(min-width: 1px)", "calc(1px + 2px)")
-        );
-        assert!(type_supported("image/WEBP; q=1"));
-        assert!(type_supported("image/avif"));
-        assert!(!type_supported("image/jxl"));
     }
 
     #[test]

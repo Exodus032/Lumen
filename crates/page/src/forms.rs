@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lumen_common::Url;
+use lumen_common::charset::{self, Encoding, UTF_8};
 use lumen_common::datetime::{self, DateKind};
 use lumen_common::dom::{Document, ElementData, ElementState, Namespace, NodeData, NodeId};
 use lumen_common::forms::{
@@ -337,6 +338,16 @@ pub(crate) fn radio_group(doc: &Document, radio: NodeId) -> Vec<NodeId> {
     if name.is_empty() {
         return vec![radio];
     }
+    radios_named(doc, radio, name)
+}
+
+/// What the arrow keys go through from `radio`: its group, or the unnamed
+/// radio buttons of its form (as in Chrome).
+pub(crate) fn radios_beside(doc: &Document, radio: NodeId) -> Vec<NodeId> {
+    radios_named(doc, radio, attr(doc, radio, "name").unwrap_or(""))
+}
+
+fn radios_named(doc: &Document, radio: NodeId, name: &str) -> Vec<NodeId> {
     let owner = form_owner(doc, radio);
     let root = tree_root(doc, radio);
     // Inclusive: a detached radio is its own tree root (`checked = true`
@@ -345,7 +356,7 @@ pub(crate) fn radio_group(doc: &Document, radio: NodeId) -> Vec<NodeId> {
         .chain(doc.descendants(root))
         .filter(|&n| {
             kind(doc, n) == Some(Kind::Input(InputType::Radio))
-                && attr(doc, n, "name") == Some(name)
+                && attr(doc, n, "name").unwrap_or("") == name
                 && form_owner(doc, n) == owner
         })
         .collect()
@@ -632,8 +643,12 @@ pub(crate) fn value(doc: &Document, id: NodeId) -> Option<String> {
 /// Store a dirty value and put the caret at its end (a date/time editor
 /// follows the new value again).
 fn store_value(doc: &mut Document, id: NodeId, value: String) {
+    // (The caret stays where the value does.)
+    let same = raw_value(doc, id) == value;
     let state = doc.control_mut(id);
-    state.selection = TextSelection::caret(editing::to_u32(value.len()));
+    if !same {
+        state.selection = TextSelection::caret(editing::to_u32(value.len()));
+    }
     state.value = Some(value);
     state.dirty_value = true;
     if let Some(e) = &mut state.date_edit {
@@ -1643,7 +1658,10 @@ pub(crate) fn entry_list(
                 }
             }
             Kind::Input(InputType::Hidden) if name.eq_ignore_ascii_case("_charset_") => {
-                out.push((name.to_owned(), text("UTF-8".to_owned())));
+                out.push((
+                    name.to_owned(),
+                    text(form_encoding(doc, form).name().to_owned()),
+                ));
             }
             Kind::Button => {
                 out.push((
@@ -1693,8 +1711,9 @@ fn crlf(s: &str) -> Cow<'_, str> {
 }
 
 /// `application/x-www-form-urlencoded` byte serializer.
-fn urlencode_into(out: &mut String, s: &str) {
-    for &b in s.as_bytes() {
+fn urlencode_into(out: &mut String, s: &str, encoding: &'static Encoding) {
+    // (`&#1234;` for what the encoding lacks: escaped as the rest.)
+    for &b in &*charset::encode_html(encoding, s) {
         match b {
             b' ' => out.push('+'),
             b'*' | b'-' | b'.' | b'_' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => {
@@ -1720,20 +1739,20 @@ fn entry_text(value: &EntryValue) -> &str {
     }
 }
 
-pub(crate) fn urlencoded(entries: &[(String, EntryValue)]) -> String {
+pub(crate) fn urlencoded(entries: &[(String, EntryValue)], encoding: &'static Encoding) -> String {
     let mut out = String::new();
     for (i, (name, value)) in entries.iter().enumerate() {
         if i > 0 {
             out.push('&');
         }
-        urlencode_into(&mut out, &crlf(name));
+        urlencode_into(&mut out, &crlf(name), encoding);
         out.push('=');
-        urlencode_into(&mut out, &crlf(entry_text(value)));
+        urlencode_into(&mut out, &crlf(entry_text(value)), encoding);
     }
     out
 }
 
-pub(crate) fn text_plain(entries: &[(String, EntryValue)]) -> Vec<u8> {
+pub(crate) fn text_plain(entries: &[(String, EntryValue)], encoding: &'static Encoding) -> Vec<u8> {
     let mut out = String::new();
     for (name, value) in entries {
         out.push_str(&crlf(name));
@@ -1741,7 +1760,7 @@ pub(crate) fn text_plain(entries: &[(String, EntryValue)]) -> Vec<u8> {
         out.push_str(&crlf(entry_text(value)));
         out.push_str("\r\n");
     }
-    out.into_bytes()
+    charset::encode_html(encoding, &out).into_owned()
 }
 
 fn escape_part_name(s: &str) -> String {
@@ -1752,18 +1771,23 @@ fn escape_part_name(s: &str) -> String {
 
 /// `multipart/form-data`: file parts carry the file's name, type and its
 /// contents read now (an unreadable file sends an empty part, as Chrome).
-pub(crate) fn multipart(entries: &[(String, EntryValue)], boundary: &str) -> Vec<u8> {
+pub(crate) fn multipart(
+    entries: &[(String, EntryValue)],
+    boundary: &str,
+    encoding: &'static Encoding,
+) -> Vec<u8> {
+    let encode = |s: &str| charset::encode_html(encoding, s).into_owned();
     let mut out = Vec::new();
     for (name, value) in entries {
         out.extend_from_slice(b"--");
         out.extend_from_slice(boundary.as_bytes());
         out.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
-        out.extend_from_slice(escape_part_name(name).as_bytes());
+        out.extend_from_slice(&encode(&escape_part_name(name)));
         out.push(b'"');
         match value {
             EntryValue::Text(t) => {
                 out.extend_from_slice(b"\r\n\r\n");
-                out.extend_from_slice(crlf(t).as_bytes());
+                out.extend_from_slice(&encode(&crlf(t)));
             }
             EntryValue::File(_) | EntryValue::Blob(_) => {
                 let (filename, mime, bytes) = match value {
@@ -1779,7 +1803,7 @@ pub(crate) fn multipart(entries: &[(String, EntryValue)], boundary: &str) -> Vec
                     mime
                 };
                 out.extend_from_slice(b"; filename=\"");
-                out.extend_from_slice(escape_part_name(filename).as_bytes());
+                out.extend_from_slice(&encode(&escape_part_name(filename)));
                 out.extend_from_slice(b"\"\r\nContent-Type: ");
                 out.extend_from_slice(mime.as_bytes());
                 out.extend_from_slice(b"\r\n\r\n");
@@ -1840,6 +1864,16 @@ pub(crate) fn action(doc: &Document, form: NodeId, submitter: Option<NodeId>) ->
     }
 }
 
+/// What `form` sends its text in: the first encoding of `accept-charset`, else
+/// the document's.
+pub(crate) fn form_encoding(doc: &Document, form: NodeId) -> &'static Encoding {
+    let stated = attr(doc, form, "accept-charset").and_then(|list| {
+        list.split_ascii_whitespace()
+            .find_map(|label| Encoding::for_label(label.as_bytes()))
+    });
+    stated.unwrap_or(doc.encoding).output_encoding()
+}
+
 /// The navigation for submitting `form` (no events, no validation).
 pub(crate) fn plan_submission(
     doc: &Document,
@@ -1872,8 +1906,9 @@ pub(crate) fn plan_submission(
         .unwrap_or("")
         .to_owned();
     let entries = changed.unwrap_or_else(|| entry_list(doc, form, submitter, coords));
+    let encoding = form_encoding(doc, form);
     if method != "post" {
-        url.set_query(Some(&urlencoded(&entries)));
+        url.set_query(Some(&urlencoded(&entries, encoding)));
         return Some(Plan::Open {
             url,
             target,
@@ -1885,7 +1920,7 @@ pub(crate) fn plan_submission(
         .trim()
         .to_ascii_lowercase();
     if url.scheme() == "mailto" {
-        let body = mail_body(&entries, enctype == "text/plain");
+        let body = mail_body(&entries, enctype == "text/plain", encoding);
         let query = match url.query().filter(|q| !q.is_empty()) {
             Some(query) => format!("{query}&{body}"),
             None => body,
@@ -1900,12 +1935,15 @@ pub(crate) fn plan_submission(
     let (content_type, body) = match enctype.as_str() {
         "multipart/form-data" => (
             format!("multipart/form-data; boundary={boundary}"),
-            multipart(&entries, boundary),
+            multipart(&entries, boundary, encoding),
         ),
-        "text/plain" => ("text/plain;charset=UTF-8".to_owned(), text_plain(&entries)),
+        "text/plain" => (
+            format!("text/plain;charset={}", encoding.name()),
+            text_plain(&entries, encoding),
+        ),
         _ => (
             "application/x-www-form-urlencoded".to_owned(),
-            urlencoded(&entries).into_bytes(),
+            urlencoded(&entries, encoding).into_bytes(),
         ),
     };
     Some(Plan::Open {
@@ -1918,17 +1956,17 @@ pub(crate) fn plan_submission(
 /// The `body=` a form posted to `mailto:` writes the letter with, as Chromium
 /// has it: `text/plain` is read as if it were url-encoded and ends with an
 /// empty line; anything else counts as url-encoded.
-fn mail_body(entries: &[(String, EntryValue)], plain: bool) -> String {
-    let mut text = urlencoded(entries);
+fn mail_body(entries: &[(String, EntryValue)], plain: bool, encoding: &'static Encoding) -> String {
+    let mut text = urlencoded(entries, encoding);
     if plain {
-        text = String::from_utf8_lossy(&text_plain(entries))
+        text = String::from_utf8_lossy(&text_plain(entries, UTF_8))
             .replace('&', "\r\n")
             .replace('+', " ");
         let decoded = lumen_common::net::percent_decode(text.as_bytes());
         text = String::from_utf8_lossy(&decoded).into_owned() + "\r\n";
     }
     let mut out = "body=".to_owned();
-    urlencode_into(&mut out, &crlf(&text));
+    urlencode_into(&mut out, &crlf(&text), UTF_8);
     out.replace('+', "%20")
 }
 
@@ -2279,7 +2317,7 @@ mod tests {
         );
         assert!(post.is_none());
         let entries = entry_list(&doc, form, None, (0, 0));
-        let body = String::from_utf8(multipart(&entries, "B")).unwrap();
+        let body = String::from_utf8(multipart(&entries, "B", UTF_8)).unwrap();
         assert_eq!(
             body,
             "--B\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\na b\r\n\
@@ -2288,7 +2326,7 @@ mod tests {
              --B\r\nContent-Disposition: form-data; name=\"t\"\r\n\r\nl1\r\nl2\r\n--B--\r\n"
         );
         assert_eq!(
-            String::from_utf8(text_plain(&entries)).unwrap(),
+            String::from_utf8(text_plain(&entries, encoding_rs::UTF_8)).unwrap(),
             "q=a b\r\nx=é\r\nup=\r\nt=l1\r\nl2\r\n"
         );
         assert_eq!(escape_part_name("a\"b\r\n"), "a%22b%0D%0A");

@@ -421,7 +421,7 @@ pub(crate) fn install_with<'js>(
             )?,
         )?;
     }
-    // The same on a thread: a job for `compilePoll`; `null`: compile here.
+    // The same on a thread: a job for `compilePoll`; nothing: compile here.
     {
         let state = state.clone();
         w.set(
@@ -445,7 +445,7 @@ pub(crate) fn install_with<'js>(
             })?,
         )?;
     }
-    // The module; `null`: not yet.
+    // The module; nothing: not yet.
     {
         let state = state.clone();
         w.set(
@@ -1258,18 +1258,11 @@ fn invoke_func<'js>(
             .ok_or_else(|| type_error(ctx, "invalid WebAssembly function"))?;
         (slot.func, slot.ty.clone())
     };
-    if args.len() < ty.params().len() {
-        return Err(type_error(
-            ctx,
-            &format!(
-                "WebAssembly function expects {} arguments, got {}",
-                ty.params().len(),
-                args.len()
-            ),
-        ));
-    }
+    // (Arguments left out are `undefined`.)
+    let missing = Value::new_undefined(ctx.clone());
     let params = args
         .iter()
+        .chain(std::iter::repeat(&missing))
         .zip(ty.params())
         .map(|(value, param)| js_to_val(ctx, state, value.clone(), *param))
         .collect::<Result<Vec<_>>>()?;

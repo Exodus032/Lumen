@@ -39,7 +39,7 @@ enum Cond {
     Or(Vec<Cond>),
     Feature(Feature),
     /// Unknown / unparsable: evaluates to false.
-    False,
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -104,25 +104,41 @@ impl MediaQuery {
             Some(MediaType::Print) => ctx.print,
             Some(MediaType::Never) => false,
         };
-        let r = type_matches && self.cond.as_ref().is_none_or(|c| c.eval(ctx));
-        r != self.negated
+        if !type_matches {
+            return self.negated;
+        }
+        let r = self.cond.as_ref().map_or(Some(true), |c| c.eval(ctx));
+        r.is_some_and(|r| r != self.negated)
     }
 }
 
 impl Cond {
-    fn eval(&self, ctx: &MediaContext) -> bool {
+    /// `None`: unknown (what is not understood says nothing, nor does its
+    /// opposite).
+    fn eval(&self, ctx: &MediaContext) -> Option<bool> {
+        let any = |v: &[Cond], decisive: bool| {
+            let mut out = Some(!decisive);
+            for c in v {
+                match c.eval(ctx) {
+                    Some(b) if b == decisive => return Some(decisive),
+                    None => out = None,
+                    _ => {}
+                }
+            }
+            out
+        };
         match self {
-            Cond::Not(c) => !c.eval(ctx),
-            Cond::And(v) => v.iter().all(|c| c.eval(ctx)),
-            Cond::Or(v) => v.iter().any(|c| c.eval(ctx)),
+            Cond::Not(c) => c.eval(ctx).map(|b| !b),
+            Cond::And(v) => any(v, false),
+            Cond::Or(v) => any(v, true),
             Cond::Feature(f) => f.eval(ctx),
-            Cond::False => false,
+            Cond::Unknown => None,
         }
     }
 }
 
 impl Feature {
-    fn eval(&self, ctx: &MediaContext) -> bool {
+    fn eval(&self, ctx: &MediaContext) -> Option<bool> {
         let lctx = LenCtx::approx(16.0, ctx.viewport.width, ctx.viewport.height);
         let num = |v: &MValue| -> Option<f32> {
             match v {
@@ -148,7 +164,7 @@ impl Feature {
                 *op == Op::Eq && matches!(v, MValue::Ident(i) if accepted.contains(&i.as_str()))
             })
         };
-        match self.name.as_str() {
+        Some(match self.name.as_str() {
             "width" | "device-width" | "inline-size" => numeric(w),
             "height" | "device-height" | "block-size" => numeric(h),
             "aspect-ratio" | "device-aspect-ratio" => numeric(if h > 0.0 { w / h } else { 0.0 }),
@@ -195,9 +211,41 @@ impl Feature {
             "overflow-block" => ident(&["scroll"], true),
             "overflow-inline" if ctx.print => ident(&["none"], false),
             "overflow-inline" => ident(&["scroll"], true),
-            _ => false,
-        }
+            _ => return None,
+        })
     }
+}
+
+/// The `sizes` of an image: the length of the first entry whose condition
+/// holds, in px.
+pub(crate) fn source_size(text: &str, ctx: &MediaContext) -> Option<f32> {
+    let lctx = LenCtx::approx(16.0, ctx.viewport.width, ctx.viewport.height);
+    let mut found = None;
+    let _ = Parser::new(text).parse_comma_separated(|i| -> PResult<()> {
+        let entry = i.try_parse(|i| -> PResult<Option<f32>> {
+            let length = |i: &mut Parser<'_>| -> PResult<f32> {
+                let spec = crate::values::parse_length(i, crate::values::L_NONNEG)?;
+                i.expect_exhausted()?;
+                match spec.eval(&lctx) {
+                    Some(l) => Ok(l.resolve(0.0).max(0.0)),
+                    None => fail(),
+                }
+            };
+            if let Ok(px) = i.try_parse(length) {
+                return Ok(Some(px));
+            }
+            let cond = parse_condition(i, true)?;
+            let px = length(i)?;
+            Ok((cond.eval(ctx) == Some(true)).then_some(px))
+        });
+        if let Ok(Some(px)) = entry {
+            found.get_or_insert(px);
+        }
+        // (What does not parse is no entry.)
+        while i.next().is_ok() {}
+        Ok(())
+    });
+    found
 }
 
 /// Parse a media query list from text (`media` attributes, `matchMedia`).
@@ -319,11 +367,11 @@ fn parse_in_parens(input: &mut Parser<'_>) -> PResult<Cond> {
                 return Ok(Cond::Feature(f));
             }
             while i.next().is_ok() {}
-            Ok(Cond::False)
+            Ok(Cond::Unknown)
         }),
         Token::Function(_) => input.parse_nested_block(|i| {
             while i.next().is_ok() {}
-            Ok(Cond::False)
+            Ok(Cond::Unknown)
         }),
         _ => fail(),
     }

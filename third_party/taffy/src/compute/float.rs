@@ -880,6 +880,25 @@ impl FloatIntrinsicWidthCalculator {
         self.widest = self.widest.max(width);
     }
 
+    /// Add in-flow content `width` wide between its margins (start, end): line content and
+    /// independent formatting contexts go `beside` the floats before it, other blocks reach
+    /// below them (Lumen patch).
+    pub fn add_in_flow(&mut self, width: f32, margins: [f32; 2], clear: Clear, beside: bool) {
+        if matches!(clear, Clear::Left | Clear::Both) {
+            self.side_sums[0] = 0.0;
+        }
+        if matches!(clear, Clear::Right | Clear::Both) {
+            self.side_sums[1] = 0.0;
+        }
+        let mut total = width + margins[0] + margins[1];
+        if beside && !matches!(self.available_width, AvailableSpace::MinContent) {
+            total = width + self.side_sums[0].max(margins[0]) + self.side_sums[1].max(margins[1]);
+        }
+        self.widest = self.widest.max(width + margins[0] + margins[1]);
+        self.contribution = self.contribution.max(total);
+        self.side_sums = [0.0; 2];
+    }
+
     /// Get the computed float contribution to intrinsic width
     pub fn result(&self) -> f32 {
         match self.available_width {

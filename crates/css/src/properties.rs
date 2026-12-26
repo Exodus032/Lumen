@@ -32,7 +32,7 @@ use lumen_common::style::{
 use crate::values::{
     AnchorFns, Calc, ColorSpec, L, L_NONNEG, LP, LP_NONNEG, Len, LenOpts, LenSpec, PResult, fail,
     ident_lower, lower, parse_anchored, parse_angle, parse_color, parse_integer, parse_length,
-    parse_number,
+    parse_number, parse_percentage,
 };
 
 macro_rules! props {
@@ -1041,7 +1041,8 @@ impl ShadowSpec {
             spread: px(&self.spread),
             color: self
                 .color
-                .unwrap_or(ColorSpec::CurrentColor)
+                .as_ref()
+                .unwrap_or(&ColorSpec::CurrentColor)
                 .resolve(current, scheme),
             inset: self.inset,
         }
@@ -3047,10 +3048,11 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
         P::Opacity => {
             let state = input.state();
             if let Ok(Token::Percentage { unit_value, .. }) = input.next().cloned() {
-                V::Number(unit_value.clamp(0.0, 1.0))
+                V::Number(unit_value)
             } else {
                 input.reset(&state);
-                V::Number(parse_number(input)?.clamp(0.0, 1.0))
+                let n = input.try_parse(parse_number);
+                V::Number(n.or_else(|_| parse_percentage(input))?)
             }
         }
         P::ZIndex => {
@@ -3410,13 +3412,18 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
         P::ListStylePosition => V::ListStylePosition(kw(input, list_style_position_kw)?),
         P::ListStyleImage => V::BorderImageSource(layers::background_image(input, ctx)?),
         P::Cursor => V::Cursor(cursor(input)?),
-        // SVG's `visiblePainted`, `fill`, `all`, … behave like `auto` for
-        // the boxes Lumen hit-tests.
         P::PointerEvents => V::PointerEvents(kw(input, |s| {
             Some(match s {
                 "none" => PointerEvents::None,
-                "auto" | "visiblepainted" | "visiblefill" | "visiblestroke" | "visible"
-                | "painted" | "fill" | "stroke" | "all" | "bounding-box" => PointerEvents::Auto,
+                "auto" => PointerEvents::Auto,
+                "visiblepainted" => PointerEvents::VisiblePainted,
+                "visiblefill" => PointerEvents::VisibleFill,
+                "visiblestroke" => PointerEvents::VisibleStroke,
+                "visible" => PointerEvents::Visible,
+                "painted" => PointerEvents::Painted,
+                "fill" => PointerEvents::Fill,
+                "stroke" => PointerEvents::Stroke,
+                "all" | "bounding-box" => PointerEvents::All,
                 _ => return None,
             })
         })?),
@@ -4541,7 +4548,7 @@ pub(crate) fn parse_shorthand(
             zip(sh.longhands(), [Value::Pos(x), Value::Pos(y)])
         }
         S::BackgroundPosition => {
-            let mut all = input.parse_comma_separated(layers::position)?;
+            let mut all = input.parse_comma_separated(layers::bg_position)?;
             if all.len() == 1 {
                 let (x, y) = all.swap_remove(0);
                 zip(sh.longhands(), [Value::Pos(x), Value::Pos(y)])

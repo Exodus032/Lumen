@@ -129,10 +129,14 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     def!("element", |sh,
                      ctx,
                      uri: String,
-                     qname: String|
+                     qname: String,
+                     whole: rquickjs::function::Opt<bool>|
      -> Result<u32> {
         sh.with_doc_mut(|d| {
-            let (prefix, local) = split_name(&qname);
+            let (prefix, local) = match whole.0 {
+                Some(true) => (None, qname.as_str()),
+                _ => split_name(&qname),
+            };
             let Some(namespace) = d.intern_namespace(&uri) else {
                 return Err(Exception::throw_range(
                     &ctx,
@@ -233,6 +237,20 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             let id = node(&ctx, d, raw)?;
             Ok(Nullable(d.locate_prefix(id, &uri).map(str::to_owned)))
         })
+    });
+    // Whether `name` can be a name in the DOM: 0 an element's, 1 an
+    // attribute's, 2 a prefix, 3 a doctype's.
+    def!("validName", |_sh, _ctx, name: String, what: u8| -> bool {
+        let without = |more: &[u8]| {
+            let bad = |c: u8| matches!(c, b'\0' | b'\t' | b'\n' | 0x0C | b'\r' | b' ' | b'>');
+            !name.bytes().any(|c| bad(c) || more.contains(&c))
+        };
+        match what {
+            0 => crate::natives::valid_element_name(&name),
+            1 => crate::natives::valid_attribute_name(&name),
+            2 => !name.is_empty() && without(b"/"),
+            _ => without(b""),
+        }
     });
     def!("isName", |_sh, _ctx, name: String| -> bool {
         name.starts_with(xml_parse::is_name_start) && name.chars().all(xml_parse::is_name_char)

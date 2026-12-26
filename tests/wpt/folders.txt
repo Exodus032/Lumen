@@ -1,0 +1,53 @@
+# Folders of web-platform-tests that are run (see run.py).
+# Taken from https://github.com/web-platform-tests/wpt at commit
+# ce7ec4ba11aa2ceac6c330dbde92af3caa1494bc (3-Clause BSD License); the tests
+# themselves are not in this repository.
+FileAPI
+IndexedDB
+custom-elements
+dom
+domparsing
+editing
+encoding
+fetch/api
+html
+intersection-observer
+mathml/presentation-markup
+mathml/relations
+pointerevents
+resize-observer
+selection
+shadow-dom
+streams
+svg
+uievents
+url
+webmessaging
+webstorage
+workers
+xhr
+css/CSS2
+css/css-animations
+css/css-backgrounds
+css/css-cascade
+css/css-color
+css/css-display
+css/css-flexbox
+css/css-grid
+css/css-images
+css/css-lists
+css/css-overflow
+css/css-position
+css/css-pseudo
+css/css-sizing
+css/css-tables
+css/css-text
+css/css-transforms
+css/css-transitions
+css/css-ui
+css/css-values
+css/css-variables
+css/css-writing-modes
+css/cssom
+css/cssom-view
+css/selectors

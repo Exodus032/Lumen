@@ -4523,6 +4523,7 @@ impl App {
         let page_px: u64 = damage.iter().map(|r| u64::from(r.w) * u64::from(r.h)).sum();
         if let Some(path) = self.automation_capture.take() {
             write_png(&buffer, w, h, &path);
+            eprintln!("lumen-capture: {path}");
         }
         let presented = match plan {
             Redraw::Page => {
@@ -5012,6 +5013,8 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::LinkHovered(_)
         | EngineEvent::KeyUnhandled(_)
         | EngineEvent::DragOperation(_)
+        | EngineEvent::FrameFocused
+        | EngineEvent::WheelPassed { .. }
         | EngineEvent::Dialog(_)
         | EngineEvent::SelectPopup(_)
         | EngineEvent::Picker(_)
