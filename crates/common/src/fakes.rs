@@ -183,8 +183,9 @@ impl Fetcher for MapFetcher {
         let mut walk = Walk::new(request)?;
         if request.url.scheme() == "blob" {
             let blobs = self.blobs.lock().unwrap();
+            let key = request.url.as_str().split('#').next().unwrap_or_default();
             let (content_type, body) = blobs
-                .get(request.url.as_str())
+                .get(key)
                 .ok_or_else(|| Error::Network(format!("not found: {}", request.url)))?;
             return Ok(Response {
                 url: request.url.clone(),

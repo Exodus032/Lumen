@@ -328,6 +328,7 @@ impl Registration {
             client: Client::top(script_url.clone()),
             origin: OriginKey::tuple(self.origin.clone()),
             secure: true,
+            isolated: false,
             user_agent: lumen_common::net::user_agent_for(&script_url).to_owned(),
             caches: Some(self.manager.clone()),
             limits: manager.limits,

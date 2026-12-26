@@ -1595,6 +1595,11 @@ fn a_navigation_can_hand_its_body_over() {
         response.resize(response.len() + len, 7);
         response
     });
+    // What script asks for may be as long.
+    let mut asked = Request::from_browser(server.url("/game.data"), Destination::Other);
+    asked.unsafe_request = true;
+    let whole = NetFetcher::new().fetch(&asked).map(|r| r.body.len());
+    assert_eq!(whole, Ok(len));
     let (sender, parts) = std::sync::mpsc::sync_channel(2);
     let sender = Mutex::new(Some(sender));
     let mut request = Request::from_browser(server.url("/big.zip"), Destination::Document);

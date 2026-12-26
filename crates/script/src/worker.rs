@@ -41,7 +41,7 @@ use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{
     Array, ArrayBuffer, Context, Ctx, Exception, FromJs, Function, Module, Object, Persistent,
-    Result, Runtime, Value,
+    Result, Runtime, Value, object::Property,
 };
 
 use crate::ScriptLimits;
@@ -62,7 +62,7 @@ static WORKER_PRELUDE_MIN: LazyLock<String> = LazyLock::new(|| {
 /// A worker runs its own QuickJS context; like tab threads (`TAB_STACK_SIZE`),
 /// reserve enough native stack for [`ScriptLimits::max_stack`] plus Rust
 /// frames (Windows reserves, it does not commit).
-pub(crate) const WORKER_STACK_SIZE: usize = 16 * 1024 * 1024;
+pub(crate) const WORKER_STACK_SIZE: usize = 32 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Page side: Worker objects owned by one document's context.
@@ -408,6 +408,7 @@ pub(crate) fn install_page<'js>(
                         name,
                         client,
                         secure: is_secure(&sh.client().url),
+                        isolated: sh.isolated(),
                         user_agent: sh.user_agent().to_owned(),
                         caches: Some(Arc::downgrade(&sh.sw)),
                         limits: sh.limits,
@@ -489,6 +490,7 @@ pub(crate) fn install_page<'js>(
                         name,
                         client,
                         secure: is_secure(&sh.client().url),
+                        isolated: sh.isolated(),
                         user_agent: sh.user_agent().to_owned(),
                         caches: Some(Arc::downgrade(&sh.sw)),
                         limits: sh.limits,
@@ -556,6 +558,8 @@ pub(crate) struct WorkerOptions {
     pub(crate) origin: OriginKey,
     /// `isSecureContext`, from the creator.
     pub(crate) secure: bool,
+    /// `crossOriginIsolated`, from the creator.
+    pub(crate) isolated: bool,
     /// The creator's user agent string (a host can have its own).
     pub(crate) user_agent: String,
     /// CacheStorage (`None`: an audio worklet).
@@ -673,6 +677,7 @@ pub(crate) struct WorkerShared {
     pub(crate) origin: OriginKey,
     pub(crate) caches: Option<std::sync::Weak<crate::sw::ServiceWorkers>>,
     secure: bool,
+    isolated: bool,
     module: bool,
     name: String,
     user_agent: String,
@@ -727,6 +732,11 @@ pub(crate) struct WorkerShared {
 }
 
 impl WorkerShared {
+    /// Whether its thread may sleep in `Atomics.wait`.
+    fn may_wait(&self) -> bool {
+        self.sw.is_none() && self.worklet.is_none()
+    }
+
     /// When a script that starts now has to have ended. A page's workers may
     /// compute for as long as they like (nobody waits for them, and they end
     /// with the page).
@@ -898,6 +908,7 @@ pub(crate) fn worker_main_with(
         user_agent: options.user_agent.clone(),
         caches: options.caches.clone(),
         secure: options.secure,
+        isolated: options.isolated,
         url: options.url.clone(),
         origin: options.origin.clone(),
         module: options.module,
@@ -1003,6 +1014,12 @@ pub(crate) fn worker_main_with(
             let i = Object::from_value(prelude.run(&ctx, None, None)?)?;
             // (The prelude reads the Trusted Types directives itself.)
             shared.gate.set_policies(&ctx, shared.client.csp.clone());
+            if shared.may_wait() {
+                crate::wasm_abi::let_wait(&ctx);
+            }
+            if shared.isolated {
+                show_shared_buffers(&ctx)?;
+            }
             Ok::<_, rquickjs::Error>(Persistent::save(&ctx, i))
         })();
         match built {
@@ -2107,13 +2124,14 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
             stack,
         });
     });
-    // WebAssembly in the worker realm: same wasmi natives as the document.
+    // WebAssembly in the worker realm: same natives as the document.
     {
         let sh = s.clone();
         n.set(
             "wasm",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Object<'js>> {
-                crate::wasm::install_with(&ctx, sh.over.clone()).map(|(n, _)| n)
+                let may_wait = sh.may_wait();
+                crate::wasm::install_with(&ctx, sh.over.clone(), may_wait).map(|(n, _)| n)
             })?,
         )?;
     }
@@ -2483,6 +2501,7 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
                 a.set(6, kind)?;
                 a.set(7, sh.secure)?;
                 a.set(8, crate::natives::device_memory())?;
+                a.set(9, sh.isolated)?;
                 Ok(a)
             })?,
         )?;
@@ -2553,6 +2572,16 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
     Ok(n)
 }
 
+/// Makes `SharedArrayBuffer` of a new realm of an isolated document one that
+/// workers can have, and a property of `globalThis` again (the realms'
+/// scripts take it away).
+pub(crate) fn show_shared_buffers(ctx: &Ctx<'_>) -> Result<()> {
+    crate::wasm_abi::share_buffers(ctx);
+    let class = crate::wasm_abi::shared_class(ctx)?;
+    let property = Property::from(class).writable().configurable();
+    ctx.globals().prop("SharedArrayBuffer", property)
+}
+
 /// Cross-realm `MessagePort`/`BroadcastChannel` natives shared by the page
 /// and worker realms.
 fn install_messaging<'js>(
@@ -2583,6 +2612,21 @@ fn install_messaging<'js>(
         "isPinned",
         Function::new(ctx.clone(), |value: Value<'js>| {
             crate::wasm_abi::is_pinned(&value)
+        })?,
+    )?;
+    n.set(
+        "sharedSend",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, value: Value<'js>, ticket: String, most: f64| {
+                crate::wasm_abi::send_shared(&ctx, &value, ticket, most as usize)
+            },
+        )?,
+    )?;
+    n.set(
+        "sharedTake",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, ticket: String| {
+            crate::wasm_abi::take_shared(&ctx, &ticket)
         })?,
     )?;
     n.set(
@@ -2723,6 +2767,7 @@ fn install_child_workers<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Ob
                         name,
                         client: sh.client.clone(),
                         secure: sh.secure,
+                        isolated: sh.isolated,
                         user_agent: sh.user_agent.clone(),
                         caches: sh.caches.clone(),
                         limits: sh.limits,

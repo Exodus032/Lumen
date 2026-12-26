@@ -511,3 +511,11 @@ Measured in processor cycles over eleven script pieces, in pairs: all of it
 together costs 0.5 %. `-fstack-protector-strong` would cost 4 % more,
 `_FORTIFY_SOURCE=3` 2 %, a guard and zeroing in `JS_CallInternal()` up to 10 %
 of a call-heavy script; that function is exempt.
+
+## Shared memory
+
+`JS_SetAtomicsHooks()` hands `Atomics.wait` and `Atomics.notify` to the
+embedder: threads that wait in WebAssembly wait in the same place, and one
+that waits asks now and then whether its script is to end
+(`JS_IsInterrupted()`). `JS_SetArrayBufferBytes()` lets the resizable buffer
+of a WebAssembly memory grow with it.

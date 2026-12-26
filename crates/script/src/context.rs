@@ -495,6 +495,10 @@ impl JsContext {
                     i.get::<_, Function>("loadChunk")?
                         .call::<_, ()>(("trusted",))?;
                 }
+                if shared.isolated() {
+                    i.set("isolated", true)?;
+                    crate::worker::show_shared_buffers(&ctx)?;
+                }
                 if let Some(last) = last {
                     i.get::<_, Function>("loadChunk")?.call::<_, ()>(("wc",))?;
                     i.get::<_, Function>("keepWindow")?.call::<_, ()>((last,))?;

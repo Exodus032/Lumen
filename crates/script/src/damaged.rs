@@ -48,15 +48,8 @@ fn read_json(text: &str) {
 }
 
 fn module(bytes: &[u8]) {
-    let mut config = wasmi::Config::default();
-    config.consume_fuel(true);
-    config.set_max_recursion_depth(1024);
-    let engine = wasmi::Engine::new(&config);
-    if let Ok(module) = wasmi::Module::new(&engine, bytes) {
-        module.imports().for_each(drop);
-        module.exports().for_each(drop);
-        module.custom_sections().for_each(drop);
-    }
+    // (Divided as large modules are.)
+    let _ = lumen_wasm::Compiled::with_sizes(bytes.into(), 0, 1);
 }
 
 const WAT: &str = r#"(module (import "m" "f" (func $f (param i32) (result i32))) (memory (export "mem") 1 2)
