@@ -35,17 +35,18 @@ fn has_rtl(s: &str) -> bool {
         })
 }
 
-/// Fast path: whether the IFC needs the bidi algorithm at all.
+/// Fast path: whether the IFC needs the bidi algorithm at all. Without
+/// anything right-to-left, embeddings and isolates (every block of the UA
+/// sheet is one) only make even levels: the order stays.
 pub(crate) fn needs_bidi<'a>(
     container: &ComputedStyle,
     boxes: &[InlineBox],
     mut texts: impl Iterator<Item = &'a str>,
 ) -> bool {
     container.direction == Direction::Rtl
-        || container.unicode_bidi != UnicodeBidi::Normal
-        || boxes
-            .iter()
-            .any(|b| b.style.unicode_bidi != UnicodeBidi::Normal)
+        || boxes.iter().any(|b| {
+            b.style.unicode_bidi != UnicodeBidi::Normal && b.style.direction == Direction::Rtl
+        })
         || texts.any(has_rtl)
 }
 

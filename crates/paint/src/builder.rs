@@ -1432,8 +1432,9 @@ impl<'a> Builder<'a> {
             r if native && r.is_zero() => CornerRadii::uniform(NATIVE_FRAME_RADIUS),
             r => r,
         };
-        let shaped = lumen_common::corner::shapes(style)
-            .filter(|_| !radii.is_zero())
+        let shaped = (!radii.is_zero())
+            .then(|| lumen_common::corner::shapes(style))
+            .flatten()
             .map(|shapes| corners::ShapedBox {
                 rect: f.rect,
                 radii,
@@ -1577,8 +1578,11 @@ impl<'a> Builder<'a> {
         // Outline: outside the border box (by `outline-offset`), not
         // affecting layout; corners follow the border radii.
         let ow = style.outline_width;
+        if ow <= 0.0 || style.outline_style == BorderStyle::None {
+            return;
+        }
         let color = style.outline_color.with_opacity(op);
-        if ow > 0.0 && style.outline_style != BorderStyle::None && !color.is_transparent() {
+        if !color.is_transparent() {
             let out = style.outline_offset + ow;
             if let Some(b) = &shaped {
                 let (w, c) = (
@@ -3175,6 +3179,9 @@ fn gradient_tiling(
 /// Painted border sides of `f` (widths zeroed for `none`/`hidden` sides)
 /// and their colors times `opacity`; `None` when no side is visible.
 fn painted_border(f: &Fragment, opacity: f32) -> Option<(EdgeSizes, Edges<Color>)> {
+    if f.border == EdgeSizes::ZERO {
+        return None;
+    }
     let styles = f.style.border_style;
     let painted = |w: f32, s: BorderStyle| {
         if w > 0.0 && !matches!(s, BorderStyle::None | BorderStyle::Hidden) {

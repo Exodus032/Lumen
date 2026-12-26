@@ -51,6 +51,9 @@ impl Color {
 
     /// Multiply alpha by `opacity` (0..=1), used to approximate `opacity`.
     pub fn with_opacity(self, opacity: f32) -> Color {
+        if opacity >= 1.0 {
+            return self;
+        }
         let a = (self.a as f32 * opacity.clamp(0.0, 1.0)).round() as u8;
         Color { a, ..self }
     }
