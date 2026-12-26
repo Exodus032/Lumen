@@ -885,7 +885,7 @@ I.ceRem = (pid, removed) => {
 I.ceAttr = (id, name) => {
   const post = ceAttr(id, name);
   if (!faces.size || !/^(?:disabled|form|id)$/.test(name)) return post;
-  return v => { if (post) post(v); if (name !== 'id' || N.name(id) === 'form') tellAll(); };
+  return (v, ns) => { if (post) post(v, ns); if (name !== 'id' || N.name(id) === 'form') tellAll(); };
 };
 I.ceGone = id => { faces.delete(id); ceGone(id); };
 for (const C of [ElementInternals, CustomStateSet]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });

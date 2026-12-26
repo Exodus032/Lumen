@@ -53,8 +53,10 @@ use crate::net::{self, ScriptRequest, ScriptResponse};
 use crate::shared::{NetRealm, NetState, SocketState, Timers};
 
 /// The dedicated-worker global prelude (`worker.js`).
-const WORKER_PRELUDE: &str = include_str!("worker.js");
-static WORKER_PRELUDE_MIN: LazyLock<String> = LazyLock::new(|| minify(WORKER_PRELUDE));
+static WORKER_PRELUDE_MIN: LazyLock<String> = LazyLock::new(|| {
+    let own = crate::natives::own_script;
+    minify(own("worker.js", include_str!("worker.js")))
+});
 
 /// A worker runs its own QuickJS context; like tab threads (`TAB_STACK_SIZE`),
 /// reserve enough native stack for [`ScriptLimits::max_stack`] plus Rust
@@ -2216,6 +2218,7 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
         let _ = &sh;
         ArrayBuffer::new(ctx, text.into_bytes())
     });
+    crate::decoder::install(&ctx, &n)?;
     def!("utf8Decode", |sh,
                         bytes: String,
                         fatal: bool,

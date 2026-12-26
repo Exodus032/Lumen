@@ -71,6 +71,10 @@ pub(crate) struct DomSink {
 }
 
 impl DomSink {
+    pub(crate) fn set_encoding(&self, encoding: &'static encoding_rs::Encoding) {
+        self.doc.borrow_mut().encoding = encoding;
+    }
+
     pub(crate) fn new(url: &Url, keep_comments: bool) -> DomSink {
         let mut doc = Document::new(url.clone());
         doc.scripting = keep_comments;

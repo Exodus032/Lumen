@@ -29,9 +29,10 @@ const badNamespace = (ns, qname) => {
   const p = prefixOf(qname);
   return (p !== null && !ns) || (p === 'xml' && ns !== XML_NS) || ((qname === 'xmlns' || p === 'xmlns') !== (ns === XMLNS_NS));
 };
-const checkName = (n, member) => {
+// (`what`: 0 an element's name, 1 an attribute's.)
+const checkName = (n, member, what = 0) => {
   const p = prefixOf(n);
-  if (p === '' || n.endsWith(':') || !X.isName(p === null ? n : n.slice(p.length + 1)) || (p && !X.isName(p))) throw domErr('InvalidCharacterError', fail('Document', member, `The qualified name provided ('${n}') contains the invalid name-start character '${n[0] || ''}'.`));
+  if ((p !== null && !X.validName(p, 2)) || !X.validName(p === null ? n : n.slice(p.length + 1), what)) throw domErr('InvalidCharacterError', fail('Document', member, `The qualified name provided ('${n}') contains the invalid name-start character '${n[0] || ''}'.`));
 };
 I.createNS = (ns, qname) => {
   ns = ns == null ? '' : String(ns);
@@ -40,13 +41,14 @@ I.createNS = (ns, qname) => {
   return wrap(X.element(ns, qname));
 };
 I.checkAttrNS = (ns, qname) => {
-  checkName(qname, 'setAttributeNS');
+  checkName(qname, 'setAttributeNS', 1);
   if (badNamespace(ns, qname)) throw domErr('NamespaceError', fail('Element', 'setAttributeNS', `'${ns}' is an invalid namespace for attributes.`));
 };
 I.createXmlElement = (type, name) => {
   name = String(name);
-  if (!X.isName(name)) throw domErr('InvalidCharacterError', fail('Document', 'createElement', `The tag name provided ('${name}') is not a valid name.`));
-  return wrap(X.element(type === 'application/xhtml+xml' ? NS[0] : '', name));
+  if (!X.validName(name, 0)) throw domErr('InvalidCharacterError', fail('Document', 'createElement', `The tag name provided ('${name}') is not a valid name.`));
+  // (All of it is the local name.)
+  return wrap(X.element(type === 'application/xhtml+xml' ? NS[0] : '', name, true));
 };
 // The page's own document is an XML one.
 I.mainXml = () => {
@@ -55,7 +57,7 @@ I.mainXml = () => {
   Object.defineProperty(d, 'createElement', { value: name => I.createXmlElement(type, name), writable: true, configurable: true });
 };
 I.createCdata = (doc, data) => {
-  if (!(doc instanceof XMLDocument)) throw domErr('NotSupportedError', fail('Document', 'createCDATASection', 'This operation is not supported for HTML documents.'));
+  if (doc.contentType === 'text/html') throw domErr('NotSupportedError', fail('Document', 'createCDATASection', 'This operation is not supported for HTML documents.'));
   if (data.includes(']]>')) throw domErr('InvalidCharacterError', fail('Document', 'createCDATASection', "String cannot contain ']]>' since that is the end delimiter of a CData section."));
   return wrap(X.cdata(data));
 };
@@ -64,15 +66,15 @@ I.createInstruction = (doc, target, data) => {
   if (data.includes('?>')) throw domErr('InvalidCharacterError', fail('Document', 'createProcessingInstruction', `The data provided ('${data}') contains '?>'.`));
   return wrap(X.instruction(target, data));
 };
-I.createDoctype = (name, publicId, systemId) => {
+I.createDoctype = (doc, name, publicId, systemId) => {
   if (systemId === undefined) throw new TypeError(fail('DOMImplementation', 'createDocumentType', '3 arguments required, but fewer present.'));
   name = String(name);
-  checkName(name, 'createDocumentType');
-  return wrap(X.doctype(name, String(publicId), String(systemId)));
+  if (!X.validName(name, 3)) throw domErr('InvalidCharacterError', fail('DOMImplementation', 'createDocumentType', `The qualified name provided ('${name}') contains the invalid name-start character '${name[0]}'.`));
+  return I.own(doc, wrap(X.doctype(name, String(publicId), String(systemId))));
 };
 I.createXmlDocument = (ns, qname, doctype) => {
   ns = ns == null ? '' : String(ns);
-  qname = qname == null ? '' : String(qname);
+  qname = qname === null ? '' : String(qname);
   if (doctype != null && !(doctype instanceof G.DocumentType)) throw new TypeError(fail('DOMImplementation', 'createDocument', "parameter 3 is not of type 'DocumentType'."));
   if (qname !== '') {
     checkName(qname, 'createDocument');

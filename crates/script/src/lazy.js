@@ -1119,58 +1119,19 @@ class TextEncoder {
 }
 class TextDecoder {
   constructor(label = 'utf-8', opts = {}) {
-    const l = String(label).trim().toLowerCase();
-    // UTF-16 (little/big endian) is used by media demuxers; the rest is UTF-8.
-    const enc = l === 'utf-16le' || l === 'utf-16' ? 'utf-16le' : l === 'utf-16be' ? 'utf-16be' : ['utf-8', 'utf8', 'unicode-1-1-utf-8', 'unicode11utf8', 'unicode20utf8', 'x-unicode20utf8'].includes(l) ? 'utf-8' : null;
-    if (!enc) throw new RangeError(`Failed to construct 'TextDecoder': The encoding label provided ('${label}') is invalid.`);
-    this[KEY] = { fatal: !!opts.fatal, ignoreBOM: !!opts.ignoreBOM, pending: [], bomSeen: false, enc };
+    const d = N.textDecoder(String(label), !!opts.fatal, !!opts.ignoreBOM);
+    if (!d) throw new RangeError(`Failed to construct 'TextDecoder': The encoding label provided ('${label}') is invalid.`);
+    this[KEY] = { fatal: !!opts.fatal, ignoreBOM: !!opts.ignoreBOM, enc: d[0], decode: d[1] };
   }
   get encoding() { return this[KEY].enc; }
   get fatal() { return this[KEY].fatal; }
   get ignoreBOM() { return this[KEY].ignoreBOM; }
   decode(input, opts = {}) {
-    const k = this[KEY];
-    let bytes = input === undefined ? new Uint8Array(0) : input instanceof ArrayBuffer ? new Uint8Array(input) : ArrayBuffer.isView(input) ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength) : null;
+    const bytes = input === undefined ? new Uint8Array(0) : input instanceof ArrayBuffer || (G.SharedArrayBuffer && input instanceof G.SharedArrayBuffer) ? new Uint8Array(input) : ArrayBuffer.isView(input) ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength) : null;
     if (!bytes) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'");
-    if (k.pending.length) { const b = new Uint8Array(k.pending.length + bytes.length); b.set(k.pending); b.set(bytes, k.pending.length); bytes = b; k.pending = []; }
-    if (k.enc !== 'utf-8') {
-      let end = bytes.length;
-      if (opts.stream && (end & 1)) { k.pending = [bytes[end - 1]]; end -= 1; }
-      let s = '';
-      const be = k.enc === 'utf-16be';
-      for (let i = 0; i < end; i += 8192) {
-        const units = [];
-        for (let j = i; j < Math.min(i + 8192, end); j += 2) units.push(be ? (bytes[j] << 8) | bytes[j + 1] : bytes[j] | (bytes[j + 1] << 8));
-        s += String.fromCharCode.apply(null, units);
-      }
-      if (end & 1) {
-        if (k.fatal) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid.");
-        s += String.fromCharCode(bytes[end - 1]);
-      }
-      const skipBom = !k.ignoreBOM && !k.bomSeen;
-      if (end > 0) k.bomSeen = true;
-      if (!opts.stream) k.bomSeen = false;
-      if (skipBom && s.charCodeAt(0) === 0xfeff) s = s.slice(1);
-      return s;
-    }
-    let end = bytes.length;
-    if (opts.stream) {
-      // Hold back an incomplete trailing sequence.
-      for (let i = Math.max(0, end - 3); i < end; i++) {
-        const b = bytes[i];
-        const need = b >= 0xf0 ? 4 : b >= 0xe0 ? 3 : b >= 0xc0 ? 2 : 0;
-        if (need && i + need > end) { k.pending = Array.from(bytes.subarray(i)); end = i; break; }
-      }
-    }
-    let s = '';
-    const part = bytes.subarray(0, end);
-    for (let i = 0; i < part.length; i += 8192) s += String.fromCharCode.apply(null, part.subarray(i, i + 8192));
-    const skipBom = !k.ignoreBOM && !k.bomSeen;
-    if (end > 0) k.bomSeen = true;
-    if (!opts.stream) k.bomSeen = false;
-    const out = N.utf8Decode(s, k.fatal, !skipBom);
-    if (out === null) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid.");
-    return out;
+    const s = this[KEY].decode(bytes, !!(opts && opts.stream));
+    if (s === null) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid.");
+    return s;
   }
 }
 ({ URL, webkitURL: URL, URLSearchParams, TextEncoder, TextDecoder });
@@ -1182,13 +1143,20 @@ const { I, N } = this;
 I.loadChunk('win');
 const { KEY, ID, EventTarget, MessageEvent, dispatch, domErr, idOf, wrap, structuredCloneLite, illegal } = I;
 const G = globalThis;
+let moSeq = 0;
 class MutationObserver {
   constructor(cb) {
     if (typeof cb !== 'function') throw new TypeError("Failed to construct 'MutationObserver': parameter 1 is not of type 'MutationCallback'.");
-    this[KEY] = { cb, records: [] };
+    this[KEY] = { cb, records: [], seq: moSeq++ };
   }
   observe(target, opts = {}) {
     const id = idOf(target);
+    const bad = what => { throw new TypeError(`Failed to execute 'observe' on 'MutationObserver': The options object may only set ${what}.`); };
+    if (opts.attributes !== undefined && !opts.attributes) {
+      if (opts.attributeOldValue) bad("'attributeOldValue' to true when 'attributes' is true or not present");
+      if (opts.attributeFilter !== undefined) bad("'attributeFilter' when 'attributes' is true or not present");
+    }
+    if (opts.characterData !== undefined && !opts.characterData && opts.characterDataOldValue) bad("'characterDataOldValue' to true when 'characterData' is true or not present");
     const o = {
       childList: !!opts.childList,
       attributes: opts.attributes !== undefined ? !!opts.attributes : opts.attributeOldValue !== undefined || opts.attributeFilter !== undefined,
@@ -1196,7 +1164,7 @@ class MutationObserver {
       subtree: !!opts.subtree,
       attributeOldValue: !!opts.attributeOldValue,
       characterDataOldValue: !!opts.characterDataOldValue,
-      attributeFilter: opts.attributeFilter ? [...opts.attributeFilter].map(a => String(a).toLowerCase()) : null,
+      attributeFilter: opts.attributeFilter ? [...opts.attributeFilter].map(String) : null,
     };
     if (!o.childList && !o.attributes && !o.characterData) throw new TypeError("Failed to execute 'observe' on 'MutationObserver': The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.");
     I.observe(this, id, o);
@@ -1211,22 +1179,28 @@ I.getters(MutationRecord.prototype, Object.fromEntries(['type', 'target', 'added
 let moQueued = false;
 const pendingMOs = new Set();
 I.notify = (regs, rec) => {
-  for (const r of regs) {
-    const o = r.opts;
+  // One record per observer, with the old value if any of its options ask.
+  const wants = new Map();
+  for (const { mo, opts: o } of regs) wants.set(mo, wants.get(mo) || (rec.type === 'attributes' && o.attributeOldValue) || (rec.type === 'characterData' && o.characterDataOldValue));
+  for (const [mo, old] of wants) {
     const copy = Object.create(MutationRecord.prototype);
     const fields = copy[KEY] = Object.assign({ __proto__: null, previousSibling: null, nextSibling: null, attributeName: null, attributeNamespace: null, oldValue: null }, rec);
     fields.addedNodes ||= I.staticList([]);
     fields.removedNodes ||= I.staticList([]);
-    if (!((rec.type === 'attributes' && o.attributeOldValue) || (rec.type === 'characterData' && o.characterDataOldValue))) fields.oldValue = null;
-    r.mo[KEY].records.push(copy);
-    pendingMOs.add(r.mo);
+    if (!old) fields.oldValue = null;
+    mo[KEY].records.push(copy);
+    pendingMOs.add(mo);
   }
+  tellSoon();
+};
+function tellSoon() {
   if (!moQueued) {
     moQueued = true;
     queueMicrotask(() => {
       moQueued = false;
-      const list = [...pendingMOs];
+      const list = [...pendingMOs].sort((a, b) => a[KEY].seq - b[KEY].seq);
       pendingMOs.clear();
+      I.left.clear();
       for (const mo of list) {
         const recs = mo[KEY].records.splice(0);
         if (recs.length) {
@@ -1236,11 +1210,39 @@ I.notify = (regs, rec) => {
     });
   }
 };
+// Nodes that left `parent` stay observed by those that observe all below it
+// until their callbacks ran (DOM "transient registered observers").
+I.keepWatching = (parent, ids) => {
+  let above = null;
+  const regs = I.observers.filter(r => r.opts.subtree && (r.target === parent || (above ||= N.ancestors(parent)).includes(r.target)));
+  for (const [id, more] of I.left) if (id === parent || (above ||= N.ancestors(parent)).includes(id)) regs.push(...more);
+  if (!regs.length) return;
+  for (const id of ids) I.left.set(id, [...I.left.get(id) || [], ...regs]);
+  tellSoon();
+};
+I.interestedStill = (type, id, attr, out) => {
+  const above = N.ancestors(id);
+  for (const [root, regs] of I.left) {
+    if (root !== id && !above.includes(root)) continue;
+    for (const r of regs) if (r.opts[type] && (type !== 'attributes' || !r.opts.attributeFilter || r.opts.attributeFilter.includes(attr))) (out ||= []).push(r);
+  }
+  return out;
+};
+I.attributeRecord = (id, name, ns) => {
+  if (!N.ns(id)) name = name.toLowerCase();
+  ns ||= name.includes(':') || name === 'xmlns' ? xmlN().attributeNamespace(id, name) : '';
+  const local = ns ? name.slice(name.indexOf(':') + 1) : name;
+  // (Filters name attributes without a namespace.)
+  const regs = I.interested('attributes', id, ns ? null : local);
+  if (regs) I.notify(regs, { type: 'attributes', target: wrap(id), attributeName: local, attributeNamespace: ns || null, oldValue: N.getAttr(id, name) });
+};
 I.observe = (mo, target, opts) => {
   const existing = I.observers.find(r => r.mo === mo && r.target === target);
-  if (existing) existing.opts = opts; else I.observers.push({ mo, target, opts });
+  if (existing) { existing.opts = opts; stopWatching(r => r === existing); } else I.observers.push({ mo, target, opts });
 };
+const stopWatching = f => { for (const [id, regs] of I.left) { const rest = regs.filter(r => !f(r)); if (rest.length) I.left.set(id, rest); else I.left.delete(id); } };
 I.disconnect = mo => {
+  stopWatching(r => r.mo === mo);
   for (let i = I.observers.length - 1; i >= 0; i--) if (I.observers[i].mo === mo) I.observers.splice(i, 1);
 };
 
@@ -1652,10 +1654,13 @@ function tokenList(el, attr) {
     has(o, k) { const i = toIndex(k); return i >= 0 ? i < o.length : k in o; },
   });
 }
-const tokens = t => { const v = N.getAttr(t[KEY][0], t[KEY][1]); return v ? v.split(/[ \t\n\f\r]+/).filter(Boolean) : []; };
+const tokens = t => { const v = N.getAttr(t[KEY][0], t[KEY][1]); return v ? [...new Set(v.split(/[ \t\n\f\r]+/).filter(Boolean))] : []; };
 // The `<iframe sandbox>` keywords Chrome supports.
 const SANDBOX_TOKENS = ' allow-downloads allow-forms allow-modals allow-orientation-lock allow-pointer-lock allow-popups allow-popups-to-escape-sandbox allow-presentation allow-same-origin allow-scripts allow-storage-access-by-user-activation allow-top-navigation allow-top-navigation-by-user-activation allow-top-navigation-to-custom-protocols ';
-const setTokens = (t, list) => setAttr(t[KEY][0], t[KEY][1], [...new Set(list)].join(' '));
+const setTokens = (t, list) => { const v = [...new Set(list)].join(' '); if (v || N.getAttr(t[KEY][0], t[KEY][1]) !== null) setAttr(t[KEY][0], t[KEY][1], v); };
+// Attributes with a list of what they can be, but for `sandbox`.
+const LINK_TYPES = { link: ' alternate dns-prefetch expect icon manifest modulepreload next pingback preconnect prefetch preload prerender prev search stylesheet compression-dictionary ', a: ' noreferrer noopener opener ' };
+LINK_TYPES.area = LINK_TYPES.form = LINK_TYPES.a;
 const checkToken = s => {
   s = String(s);
   if (s === '') throw domErr('SyntaxError', 'The token provided must not be empty.');
@@ -1667,7 +1672,7 @@ getters(DOMTokenList.prototype, {
   value: [function () { return N.getAttr(this[KEY][0], this[KEY][1]) || ''; }, function (v) { setAttr(this[KEY][0], this[KEY][1], String(v)); }],
 });
 defineProps(DOMTokenList.prototype, {
-  item(i) { return tokens(this)[i] ?? null; },
+  item(i) { return tokens(this)[i >>> 0] ?? null; },
   contains(s) {
     s = String(s);
     const v = N.getAttr(this[KEY][0], this[KEY][1]);
@@ -1685,8 +1690,20 @@ defineProps(DOMTokenList.prototype, {
     if (!has && force !== false) { this.add(s); return true; }
     return has;
   },
-  replace(a, b) { a = checkToken(a); b = checkToken(b); const t = tokens(this); const i = t.indexOf(a); if (i < 0) return false; t[i] = b; setTokens(this, t); return true; },
-  supports(s) { return this[KEY][1] !== 'sandbox' || SANDBOX_TOKENS.includes(' ' + String(s).toLowerCase() + ' '); },
+  replace(a, b) {
+    a = String(a); b = String(b);
+    if (b === '') checkToken(b);
+    checkToken(a); checkToken(b);
+    const t = tokens(this);
+    if (!t.includes(a)) return false;
+    setTokens(this, t.map(x => (x === a ? b : x)));
+    return true;
+  },
+  supports(s) {
+    const [id, attr] = this[KEY], known = attr === 'sandbox' ? SANDBOX_TOKENS : attr === 'rel' ? LINK_TYPES[N.name(id)] : null;
+    if (!known) throw new TypeError("Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.");
+    return known.includes(' ' + String(s).toLowerCase() + ' ');
+  },
   toString() { return this.value; },
 });
 I.arrayMethods(DOMTokenList);
@@ -1742,6 +1759,10 @@ defineProps(Attr.prototype, {
   isEqualNode(other) { return !!other && other.nodeType === 2 && other.localName === this.localName && other.namespaceURI === this.namespaceURI && other.value === this.value; },
   normalize() {},
   cloneNode() { return attrNode(null, this[KEY][1], this.value, attrUri(this)); },
+  // (An element's declarations count for its attributes.)
+  lookupNamespaceURI(prefix) { const e = this.ownerElement; return e && e.lookupNamespaceURI(prefix); },
+  lookupPrefix(ns) { const e = this.ownerElement; return e && e.lookupPrefix(ns); },
+  isDefaultNamespace(ns) { return this.lookupNamespaceURI(null) === (ns == null || ns === '' ? null : String(ns)); },
 });
 class NamedNodeMap {
   constructor() { illegal(); }
@@ -3681,8 +3702,8 @@ I.liteWrapper = liteWrapper;
 // `DOMParser`, `createHTMLDocument`): the tree's document, else the one
 // that created (or cloned/imported) the node.
 I.own = (doc, w) => {
-  if (doc && doc !== document) I.owners.set(w, doc);
-  else I.owners.delete(w);
+  if (doc && doc !== document) (I.owners || (I.owners = new WeakMap())).set(w, doc);
+  else if (I.owners) I.owners.delete(w);
   return w;
 };
 I.ownerOf = (node, id) => {
@@ -3690,9 +3711,36 @@ I.ownerOf = (node, id) => {
   const a = N.ancestors(id), root = a.length ? wrap(a[a.length - 1]) : node;
   if (root === document) return document;
   if (root instanceof Document) return root;
-  return I.owners && (I.owners.get(node) || I.owners.get(root)) || document;
+  // (A detached tree has one document: its root's.)
+  return I.owners && I.owners.get(root) || document;
 };
 I.liteDocument = liteDocument;
+// The names an HTMLCollection has members for: ids, and `name`s of HTML
+// elements.
+I.namesOf = list => {
+  const names = new Set();
+  for (const el of list) {
+    const id = N.getAttr(el, 'id'), name = !N.ns(el) && N.getAttr(el, 'name');
+    if (id) names.add(id);
+    if (name) names.add(name);
+  }
+  return [...names];
+};
+// The base URL of a node's document: its first `<base href>`, else its URL.
+I.baseOf = node => {
+  const doc = node.nodeType === 9 ? node : node.ownerDocument;
+  if (!doc || doc === document) return N.baseUrl();
+  const base = N.byTag(doc[ID], 'base').find(id => N.getAttr(id, 'href') !== null);
+  if (base === undefined) return doc.URL;
+  try { return new G.URL(N.getAttr(base, 'href'), doc.URL).href; } catch { return doc.URL; }
+};
+// A copy of a document: its own of the same type, with copies of its children.
+I.cloneDocument = (doc, deep) => {
+  const type = doc.contentType, d = liteDocument(null, type === 'text/html' ? '' : type);
+  for (const k of ['URL', 'documentURI']) Object.defineProperty(d, k, { value: doc.URL, configurable: true });
+  if (deep) for (const c of N.childIds(doc[ID])) d.appendChild(wrap(N.clone(c, true)));
+  return d;
+};
 // `new Document()`: an empty XML document that is no `XMLDocument`.
 I.newDocument = () => Object.setPrototypeOf(I.blankDocument(liteDocument(null, 'application/xml')), Document.prototype);
 // CSSOM and timeline of the document (`wc` chunk).
@@ -3717,9 +3765,7 @@ getters(Document.prototype, {
     if (v !== own && !v.includes('.')) fail(`'${v}' is a top-level domain.`);
   }],
   referrer() { return this === I.document ? N.docReferrer() : ''; },
-  characterSet() { return 'UTF-8'; },
-  charset() { return 'UTF-8'; },
-  inputEncoding() { return 'UTF-8'; },
+  ...Object.fromEntries(['characterSet', 'charset', 'inputEncoding'].map(k => [k, function () { return this === document ? N.charset() : 'UTF-8'; }])),
   contentType() { return this === document ? N.contentType() : 'text/html'; },
   styleSheets() { return wc().styleSheets(this); },
   adoptedStyleSheets: [function () { return wc().adopted(this); }, function (v) { wc().setAdopted(this, v); }],
@@ -3741,7 +3787,7 @@ defineProps(DOMImplementation.prototype, {
     I.loadChunk('xml');
     return I.createXmlDocument(ns, qname, doctype);
   },
-  createDocumentType(name, publicId, systemId) { I.loadChunk('xml'); return I.createDoctype(name, publicId, systemId); },
+  createDocumentType(name, publicId, systemId) { I.loadChunk('xml'); return I.createDoctype(this[KEY], name, publicId, systemId); },
   hasFeature() { return true; },
 });
 getters(Document.prototype, {
@@ -3772,7 +3818,7 @@ getters(Document.prototype, {
     ownState(this).xmlStandalone = !!v;
   }],
   doctype() { for (const c of N.childIds(docScope(this))) if (N.kind(c) === 10) return wrap(c); return null; },
-  implementation() { return memo(this, 'im', () => Object.create(DOMImplementation.prototype)); },
+  implementation() { return memo(this, 'im', () => { const im = Object.create(DOMImplementation.prototype); im[KEY] = this; return im; }); },
   scrollingElement() { return N.quirks() ? this.body : this.documentElement; },
   forms() { return this.getElementsByTagName('form'); },
   images() { return this.getElementsByTagName('img'); },
@@ -3825,16 +3871,16 @@ defineProps(UIEvent.prototype, { initUIEvent: legacyInit(['view', 'detail']) });
 defineProps(MouseEvent.prototype, { initMouseEvent: legacyInit(['view', 'detail', 'screenX', 'screenY', 'clientX', 'clientY', 'ctrlKey', 'altKey', 'shiftKey', 'metaKey', 'button', 'relatedTarget']) });
 defineProps(KeyboardEvent.prototype, { initKeyboardEvent: legacyInit(['view', 'key', 'location', 'ctrlKey', 'altKey', 'shiftKey', 'metaKey']) });
 defineProps(Document.prototype, {
-  createAttribute(n) { n = String(n); this.createElement(n); I.loadChunk('dom'); return I.attrNode(null, n.toLowerCase()); },
-  createAttributeNS(ns, n) { ns = ns == null ? '' : String(ns); n = String(n); I.loadChunk('xml'); I.checkAttrNS(ns, n); return I.attrNode(null, n, '', ns); },
+  createAttribute(n) { N.checkAttrName(n = String(n)); return I.own(this, attrNode(null, this.contentType === 'text/html' ? n.toLowerCase() : n)); },
+  createAttributeNS(ns, n) { ns = ns == null ? '' : String(ns); n = String(n); I.loadChunk('xml'); I.checkAttrNS(ns, n); return I.own(this, attrNode(null, n, '', ns)); },
   createCDATASection(data) { I.loadChunk('xml'); return I.createCdata(this, String(data)); },
   createProcessingInstruction(target, data) { I.loadChunk('xml'); return I.createInstruction(this, String(target), String(data)); },
   evaluate(expression, contextNode) { I.loadChunk('xml'); return I.xpathEvaluate(this, 'Document', arguments); },
   createExpression(expression) { I.loadChunk('xml'); return I.xpathCompile('Document', arguments); },
   createNSResolver(nodeResolver) { return nodeResolver; },
   createEvent(kind) {
-    const k = String(kind).toLowerCase().replace(/s$/, '');
-    const C = { event: Event, htmlevent: Event, uievent: UIEvent, mouseevent: MouseEvent, keyboardevent: KeyboardEvent, focusevent: FocusEvent, customevent: CustomEvent, messageevent: MessageEvent, errorevent: ErrorEvent, popstateevent: PopStateEvent, hashchangeevent: HashChangeEvent, pointerevent: PointerEvent, inputevent: InputEvent, progressevent: ProgressEvent, wheelevent: WheelEvent }[k];
+    const k = String(kind).toLowerCase();
+    const C = { event: Event, events: Event, htmlevents: Event, svgevents: Event, uievent: UIEvent, uievents: UIEvent, mouseevent: MouseEvent, mouseevents: MouseEvent, keyboardevent: KeyboardEvent, focusevent: FocusEvent, customevent: CustomEvent, messageevent: MessageEvent, hashchangeevent: HashChangeEvent, compositionevent: G.CompositionEvent, dragevent: G.DragEvent, storageevent: G.StorageEvent, touchevent: G.TouchEvent, devicemotionevent: G.DeviceMotionEvent, deviceorientationevent: G.DeviceOrientationEvent }[k];
     const own = { textevent: G.TextEvent, beforeunloadevent: I.BeforeUnloadEvent }[k];
     if (!C && !own) throw domErr('NotSupportedError', `The provided event type ('${kind}') is invalid.`);
     const ev = own ? new own('', { [KEY]: 1 }) : new C('');
@@ -3845,13 +3891,25 @@ defineProps(Document.prototype, {
   createTreeWalker(root, whatToShow = 0xffffffff, filter = null) { return treeWalker(root, whatToShow, filter); },
   createNodeIterator(root, whatToShow = 0xffffffff, filter = null) { return nodeIterator(root, whatToShow, filter); },
   importNode(n, deep) {
+    if (n instanceof Attr) return I.own(this, n.cloneNode());
     if (I.foreign(n)) return I.importForeign(n);
     const c = wrap(N.clone(nid(n), !!deep));
     I.mediaCloned(c[ID]);
     if (I.ceUpgrade && this === document) I.ceUpgrade(c[ID]);
     return I.owners ? I.own(this, c) : c;
   },
-  adoptNode(n) { if (n.parentNode) removeNode(n); return I.adoptForeign(n); },
+  adoptNode(n) {
+    if (n instanceof Attr) {
+      if (n.ownerElement) n.ownerElement.removeAttributeNode(n);
+      return I.own(this, n);
+    }
+    if (n instanceof Document) throw domErr('NotSupportedError', "Failed to execute 'adoptNode' on 'Document': The node provided is of type '#document', which may not be adopted.");
+    if (I.ShadowRoot && n instanceof I.ShadowRoot) throw domErr('HierarchyRequestError', "Failed to execute 'adoptNode' on 'Document': The node provided is a shadow root, which may not be adopted.");
+    if (n.parentNode) removeNode(n);
+    n = I.adoptForeign(n);
+    // (The contents of a template stay in its document.)
+    return N.inTemplate(idOf(n)) ? n : I.owners || this !== document ? I.own(this, n) : n;
+  },
   // Editing commands live in the `editing` chunk.
   execCommand(cmd, ui, value) { if (I.sink && String(cmd).toLowerCase() === 'inserthtml') value = I.sink.html(value, 'Document', 'execCommand'); I.loadChunk('editing'); return I.execCommand(cmd, value); },
   queryCommandSupported(cmd) { I.loadChunk('editing'); return I.queryCommandSupported(cmd); },
@@ -4025,7 +4083,8 @@ defineProps(Node.prototype, {
     // (In a loop: a tree can be deeper than the stack.)
     for (let n = this.firstChild; n;) {
       let next;
-      if (n.nodeType === 3) while ((next = n.nextSibling) && next.nodeType === 3) { setData(n[ID], N.data(n[ID]) + N.data(next[ID])); removeNode(next); }
+      // (Empty ones go, the others into the first that is not.)
+      if (n.nodeType === 3 && N.data(n[ID]) !== '') while ((next = n.nextSibling) && next.nodeType === 3) { if (N.data(next[ID]) !== '') setData(n[ID], N.data(n[ID]) + N.data(next[ID])); removeNode(next); }
       next = n.nodeType === 1 ? n.firstChild : null;
       for (let p = n; !next && p && p !== this; p = p.parentNode) next = p.nextSibling;
       if (n.nodeType === 3 && N.data(n[ID]) === '') removeNode(n);
@@ -4036,12 +4095,21 @@ defineProps(Node.prototype, {
   lookupPrefix(ns) { const id = namespaceScope(this); return id == null || ns == null || ns === '' ? null : xmlN().prefixOf(id, String(ns)); },
   isDefaultNamespace(ns) { return lookupUri(this, null) === (ns == null || ns === '' ? null : String(ns)); },
 });
+// The text of `node` before offset `o`, `c` units from there, and the rest.
+const cutData = (node, args, n, member, o, c) => {
+  if (args.length < n) throw new TypeError(`Failed to execute '${member}' on 'CharacterData': ${n} argument${n > 1 ? 's' : ''} required, but only ${args.length} present.`);
+  const d = node.data;
+  o >>>= 0;
+  if (o > d.length) throw domErr('IndexSizeError', `Failed to execute '${member}' on 'CharacterData': The offset ${o} is greater than the node's length (${d.length}).`);
+  const end = Math.min(d.length, o + (c >>> 0));
+  return [d.slice(0, o), d.slice(o, end), d.slice(end)];
+};
 defineProps(CharacterData.prototype, {
-  appendData(s) { this.data += String(s); },
-  insertData(o, s) { const d = this.data; this.data = d.slice(0, o) + s + d.slice(o); },
-  deleteData(o, c) { const d = this.data; this.data = d.slice(0, o) + d.slice(o + c); },
-  replaceData(o, c, s) { const d = this.data; this.data = d.slice(0, o) + s + d.slice(o + c); },
-  substringData(o, c) { return this.data.substr(o, c); },
+  appendData(s) { cutData(this, arguments, 1, 'appendData', 0, 0); this.data += String(s); },
+  insertData(offset, data) { const [a, , b] = cutData(this, arguments, 2, 'insertData', offset, 0); this.data = a + data + b; },
+  deleteData(offset, count) { const [a, , b] = cutData(this, arguments, 2, 'deleteData', offset, count); this.data = a + b; },
+  replaceData(offset, count, data) { const [a, , b] = cutData(this, arguments, 3, 'replaceData', offset, count); this.data = a + data + b; },
+  substringData(offset, count) { return cutData(this, arguments, 2, 'substringData', offset, count)[1]; },
 });
 getters(Text.prototype, { assignedSlot() { return wc().assignedSlotOf(this); }, wholeText() {
   const text = n => n && (n.nodeType === 3 || n.nodeType === 4);
@@ -9123,7 +9191,7 @@ function upgrade(el, d) {
   if (d.attributeChanged) {
     for (const a of d.observed) {
       const v = N.getAttr(id, a);
-      if (v !== null) callback(el, d.attributeChanged, [a, null, v]);
+      if (v !== null) callback(el, d.attributeChanged, [a, null, v, null]);
     }
   }
   if (N.connected(id)) connectedReaction(el, d);
@@ -9231,9 +9299,9 @@ I.ceAttr = (id, name) => {
   const old = N.getAttr(id, name);
   const p = slotAttr ? N.parent(id) : null;
   const before = slotAttr && p != null ? W.slotFor(p, id) : null;
-  return v => {
+  return (v, ns) => {
     if (slotAttr && p != null) { slotChanged(before); slotChanged(W.slotFor(p, id)); }
-    if (d && d.attributeChanged && d.observed.includes(name)) callback(wrap(id), d.attributeChanged, [name, old, v]);
+    if (d && d.attributeChanged && d.observed.includes(name)) callback(wrap(id), d.attributeChanged, [name, old, v, ns || null]);
   };
 };
 I.ceGone = id => { upgraded.delete(id); ceConnected.delete(id); };
