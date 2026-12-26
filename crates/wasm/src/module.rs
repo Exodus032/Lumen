@@ -10,7 +10,7 @@ use wasmtime::{
     AsContextMut, Caller, Extern, ExternType, FrameInfo, Func, Module, Ref, Table, Trap,
 };
 
-use crate::engine::{compiled, engine, later, spread};
+use crate::engine::{How, compiled, engine, later, spread};
 use crate::park::{self, Woken};
 use crate::scan::{Invalid, Scan};
 use crate::split::{self, Division, Needs};
@@ -97,8 +97,8 @@ fn unsupported(message: String) -> Invalid {
     }
 }
 
-fn compile(bytes: &[u8], hastily: bool) -> Result<Module, String> {
-    let code = compiled(bytes, hastily).and_then(|code| own_code(&code));
+fn compile(bytes: &[u8], hastily: bool, spread: bool) -> Result<Module, String> {
+    let code = compiled(bytes, How { hastily, spread }).and_then(|code| own_code(&code));
     code.map_err(|e| format!("{e:#}"))
 }
 
@@ -127,14 +127,14 @@ impl Compiled {
                 let rewritten = split::whole(&scan).map_err(|e| unsupported(e.to_string()))?;
                 let bytes = rewritten.as_deref().unwrap_or(&scan.bytes);
                 Code::Whole {
-                    module: compile(bytes, false).map_err(unsupported)?,
+                    module: compile(bytes, false, true).map_err(unsupported)?,
                     rewritten: rewritten.is_some(),
                 }
             } else {
                 let core = split::core(&scan).map_err(|e| unsupported(e.to_string()))?;
                 let division = Division::new(&scan, part);
                 Code::Split {
-                    core: compile(&core, true).map_err(unsupported)?,
+                    core: compile(&core, true, true).map_err(unsupported)?,
                     parts: division.parts.iter().map(|_| Part::default()).collect(),
                     division,
                 }
@@ -217,13 +217,11 @@ impl Compiled {
             return Err("a module in one piece".to_owned());
         };
         let made = parts[at].first.get_or_init(|| {
-            spread(|| {
-                let range = division.parts[at].clone();
-                let part = split::part(&self.0.scan, range, false).map_err(|e| e.to_string())?;
-                Ok(LoadedPart {
-                    module: compile(&part.module, true)?,
-                    needs: part.needs,
-                })
+            let range = division.parts[at].clone();
+            let part = split::part(&self.0.scan, range, false).map_err(|e| e.to_string())?;
+            Ok(LoadedPart {
+                module: compile(&part.module, true, false)?,
+                needs: part.needs,
             })
         });
         made.as_ref().map_err(Clone::clone)
@@ -259,7 +257,7 @@ impl Compiled {
         let Ok(part) = split::part(&self.0.scan, range, true) else {
             return;
         };
-        if let Ok(module) = compile(&part.module, false) {
+        if let Ok(module) = compile(&part.module, false, false) {
             let needs = part.needs;
             let _ = parts[at].better.set(LoadedPart { module, needs });
             BETTER.fetch_add(1, Ordering::Release);
@@ -506,7 +504,7 @@ impl Split {
         }
         let failed = |m: String| wasmtime::Error::msg(m);
         let bytes = split::late_doors(scan, index, &slots).map_err(|e| failed(e.to_string()))?;
-        let module = spread(|| compile(&bytes, true)).map_err(failed)?;
+        let module = compile(&bytes, true, true).map_err(failed)?;
         let given = [table.into(), board.into(), want.clone()];
         wasmtime::Instance::new(&mut store, &module, &given)?;
         let mut late = self.late.lock().unwrap_or_else(PoisonError::into_inner);

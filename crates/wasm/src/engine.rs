@@ -84,9 +84,8 @@ pub(crate) fn later(work: impl FnOnce() + Send + 'static) {
 /// What compiles. It takes much memory, so it goes soon after the last work.
 struct Compilers {
     pool: ThreadPool,
-    /// In haste: a third of the time for code that takes up to twice as long.
-    hasty: OnceLock<Engine>,
-    well: OnceLock<Engine>,
+    /// One for each [`How`].
+    engines: [OnceLock<Engine>; 4],
 }
 
 fn compilers() -> Option<Arc<Compilers>> {
@@ -104,8 +103,7 @@ fn compilers() -> Option<Arc<Compilers>> {
         .ok()?;
     let made = Arc::new(Compilers {
         pool,
-        hasty: OnceLock::new(),
-        well: OnceLock::new(),
+        engines: Default::default(),
     });
     *alive = Arc::downgrade(&made);
     Some(made)
@@ -148,22 +146,34 @@ pub fn spread<R: Send>(work: impl FnOnce() -> R + Send) -> R {
     out
 }
 
-/// The machine code of a valid module, for [`engine`]; `hastily`: rather soon
-/// than good.
-pub(crate) fn compiled(bytes: &[u8], hastily: bool) -> wasmtime::Result<Vec<u8>> {
+#[derive(Clone, Copy)]
+pub(crate) struct How {
+    /// In a third of the time code that takes up to twice as long.
+    pub hastily: bool,
+    /// On several threads. (Not worth it for a few functions: most of it
+    /// would be waiting for each other.)
+    pub spread: bool,
+}
+
+/// The machine code of a valid module, for [`engine`].
+pub(crate) fn compiled(bytes: &[u8], how: How) -> wasmtime::Result<Vec<u8>> {
     let Some(there) = compilers() else {
         return engine().precompile_module(bytes);
     };
-    let which = if hastily { &there.hasty } else { &there.well };
-    let compiler = which.get_or_init(|| {
+    let which = usize::from(how.hastily) + 2 * usize::from(how.spread);
+    let compiler = there.engines[which].get_or_init(|| {
         let mut c = config();
-        if hastily {
+        c.parallel_compilation(how.spread);
+        if how.hastily {
             c.cranelift_opt_level(OptLevel::None);
             c.cranelift_regalloc_algorithm(RegallocAlgorithm::SinglePass);
         }
         Engine::new(&c).expect("options this build has")
     });
-    let code = compiler.precompile_module(bytes);
+    let code = match how.spread {
+        true => there.pool.install(|| compiler.precompile_module(bytes)),
+        false => compiler.precompile_module(bytes),
+    };
     keep(there);
     code
 }
