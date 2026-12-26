@@ -36,7 +36,7 @@ dialog {
 }
 /* Open dialogs and popovers are painted in the top layer (above every
    stacking context); Chrome centers them with inset 0 + auto margins. */
-:is(dialog:modal, [popover]:popover-open, :fullscreen) { overlay: auto !important; }
+dialog:modal, [popover]:popover-open, :fullscreen { overlay: auto !important; }
 dialog:modal {
   position: fixed; inset-block: 0; overflow: auto;
   max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em);

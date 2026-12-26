@@ -240,6 +240,7 @@ impl Engine {
         files: Vec<SelectedFile>,
     ) {
         let pos = self.to_frame(frame, pos);
+        self.tell_corner_of(frame);
         self.send_to_frame(
             frame,
             EngineCommand::FrameDrag {

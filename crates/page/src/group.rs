@@ -15,7 +15,7 @@ use lumen_common::net::{Initiator, Response};
 use lumen_common::script::{ContextInfo, PostedMessage};
 use lumen_common::security::Sandbox;
 use lumen_common::web_storage::SessionStorage;
-use lumen_common::{Origin, Url, site};
+use lumen_common::{Origin, Point, Url, site};
 
 use crate::engine::{Outbox, Waker};
 use crate::host::{HostLink, Reservation};
@@ -138,6 +138,8 @@ struct Node {
     /// Reaches its engine, which runs on `host`.
     engine: Waker,
     host: HostLink,
+    /// A frame's place in the viewport around it, CSS px.
+    corner: Point,
     /// The origin of the document it shows or is about to: others of that
     /// origin go to the same thread.
     seated: Option<Origin>,
@@ -239,6 +241,7 @@ impl Place {
             policy: OpenerPolicy::UnsafeNone,
             engine,
             host,
+            corner: Point::ZERO,
             seated: None,
         };
         Place::new(tab, node, Arc::default())
@@ -283,6 +286,7 @@ impl Place {
             policy,
             engine,
             host,
+            corner: Point::ZERO,
         };
         Place::new(tab, node, Arc::clone(&self.group))
     }
@@ -303,6 +307,7 @@ impl Place {
             policy: OpenerPolicy::UnsafeNone,
             engine,
             host,
+            corner: Point::ZERO,
             seated: None,
         };
         Place::new(Arc::clone(&self.tab), node, Arc::clone(&self.group))
@@ -495,10 +500,46 @@ impl Place {
         *(self.tab.window.lock()).unwrap_or_else(PoisonError::into_inner) = place;
     }
 
+    /// The frame `id` is at `corner` of this viewport.
+    pub fn set_corner(&self, id: u32, corner: Point) {
+        let mut nodes = self.group.lock();
+        if let Some(n) = nodes.iter_mut().find(|n| n.id == id) {
+            n.corner = corner;
+        }
+    }
+
+    /// Where this viewport is in the tab's.
+    pub fn corner(&self) -> Point {
+        let nodes = self.group.lock();
+        line(&nodes, self.id).fold(Point::ZERO, |at, n| {
+            Point::new(at.x + n.corner.x, at.y + n.corner.y)
+        })
+    }
+
     /// The engine ends.
     pub fn leave(&self) {
         let own = |n: &Node| n.id == self.id && n.seat == self.seat;
-        self.group.lock().retain(|n| !own(n));
+        let window = {
+            let mut nodes = self.group.lock();
+            let window = nodes.iter().any(|n| own(n) && n.parent.is_none());
+            nodes.retain(|n| !own(n));
+            window
+        };
+        if window {
+            self.tell_windows();
+        }
+    }
+
+    /// The other windows here learn that this one's document is gone: its
+    /// whole realm may be garbage of theirs.
+    pub fn tell_windows(&self) {
+        let nodes = self.group.lock();
+        for n in nodes
+            .iter()
+            .filter(|n| n.parent.is_none() && n.id != self.id)
+        {
+            n.engine.send(EngineCommand::WindowLeft);
+        }
     }
 
     pub fn send(&self, to: u32, command: EngineCommand) {
@@ -581,7 +622,10 @@ impl Place {
 
     pub fn info(&self, id: u32) -> Option<ContextInfo> {
         let nodes = self.group.lock();
-        if closed(&nodes, id) {
+        // (A window that closes keeps everything until its documents have
+        // been told; a frame that is removed is out at once.)
+        let leaves = |n: &Node| n.parent.is_none() && Arc::ptr_eq(&n.tab, &self.tab);
+        if line(&nodes, id).any(|n| n.closed && !leaves(n)) {
             return None;
         }
         let own = node(&nodes, id)?;

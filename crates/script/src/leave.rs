@@ -266,7 +266,12 @@ pub(crate) fn unload(shared: &Rc<Shared>) {
 /// `nodes` leave the document `shared`: so do the documents of the frames
 /// among them and in them.
 pub(crate) fn removing(shared: &Rc<Shared>, nodes: &[NodeId]) {
+    // (Told while they still have the windows around them.)
+    unload_frames(shared, nodes);
     shared.host.borrow_mut().detach_frames(nodes);
+}
+
+fn unload_frames(shared: &Rc<Shared>, nodes: &[NodeId]) {
     if shared.frame_docs.borrow().is_empty() {
         return;
     }
