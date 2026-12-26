@@ -60,6 +60,7 @@ use crate::gradient::{KindSpec, RadialSizeSpec};
 use crate::grid::{GridAreas, GridNames, TrackItem, TrackList, TrackSpec};
 use crate::hints::{meta_color_scheme_key, presentational_hints};
 use crate::index::{AncestorFilter, RuleIndex};
+use crate::known::KnownStyles;
 use crate::layers::{self, SizeSpec};
 use crate::properties::{
     ALL_PROPS, ClipPathSpec, ContentPart, ContentSpec, EdgeSpec, Expanded, FilterSpec,
@@ -263,6 +264,39 @@ struct Aux {
     grid: Option<Arc<GridNames>>,
 }
 
+/// The [`Aux`] of the elements a pass visits: all of them, or, for a
+/// restyle, a few.
+enum Auxes {
+    All(Vec<Option<Aux>>),
+    Some(QuickMap<NodeId, Aux>),
+}
+
+impl Auxes {
+    fn new(nodes: usize, few: bool) -> Auxes {
+        if few {
+            Auxes::Some(QuickMap::default())
+        } else {
+            Auxes::All(vec![None; nodes])
+        }
+    }
+
+    fn get(&self, id: NodeId) -> Option<&Aux> {
+        match self {
+            Auxes::All(v) => v[id.index()].as_ref(),
+            Auxes::Some(m) => m.get(&id),
+        }
+    }
+
+    fn set(&mut self, id: NodeId, aux: Aux) {
+        match self {
+            Auxes::All(v) => v[id.index()] = Some(aux),
+            Auxes::Some(m) => {
+                m.insert(id, aux);
+            }
+        }
+    }
+}
+
 /// The rule index of one distinct list of shadow-tree sheets, shared by
 /// every shadow root with exactly these sheets (all instances of one
 /// component).
@@ -371,6 +405,7 @@ struct DocCache {
     /// their siblings (`attr()`, `sibling-index()`).
     tree_deps: HashSet<NodeId>,
     has_answers: HasAnswers,
+    known: KnownStyles,
     facts: RuleFacts,
     /// Styles found for elements that are not displayed ([`Mode::Probe`])
     /// since the last change of anything.
@@ -398,6 +433,7 @@ impl DocCache {
             svg_filters: Vec::new(),
             tree_deps: HashSet::new(),
             has_answers: HasAnswers::default(),
+            known: KnownStyles::default(),
             facts: RuleFacts::default(),
             probed: HashMap::new(),
         }
@@ -720,6 +756,7 @@ pub(crate) fn run(
         mut svg_filters,
         mut tree_deps,
         mut has_answers,
+        known,
         mut facts,
         mut probed,
     } = cache;
@@ -881,6 +918,7 @@ pub(crate) fn run(
         functions: &functions,
         tree_dep: Cell::new(false),
         siblings: RefCell::default(),
+        known: RefCell::new(known),
     };
     if incremental
         && let Some(r) = doc.document_element()
@@ -896,7 +934,7 @@ pub(crate) fn run(
         ctx,
         marks,
         incremental,
-        aux: vec![None; doc.len()],
+        aux: Auxes::new(doc.len(), incremental),
         store,
         aux_deps,
         fingerprints: HashMap::new(),
@@ -966,6 +1004,7 @@ pub(crate) fn run(
                 .is_some_and(|s| svg_filter_ops(s).next().is_some())
         });
     }
+    let known = t.ctx.known.take();
     drop(t);
     *styles.engine_data() = Some(Box::new(DocCache {
         sheets: sheet_ids,
@@ -990,6 +1029,7 @@ pub(crate) fn run(
         svg_filters,
         tree_deps,
         has_answers,
+        known,
         facts,
         probed,
     }));
@@ -1403,7 +1443,7 @@ struct Traversal<'a> {
     ctx: Ctx<'a>,
     marks: Option<Vec<u8>>,
     incremental: bool,
-    aux: Vec<Option<Aux>>,
+    aux: Auxes,
     /// [`DocCache::aux`], updated for every recomputed element.
     store: QuickMap<NodeId, (u64, Aux)>,
     /// [`DocCache::aux_deps`], updated for every recomputed element.
@@ -1706,7 +1746,7 @@ impl<'a> Traversal<'a> {
                 } else if !self.tree_deps.is_empty() {
                     self.tree_deps.remove(&id);
                 }
-                self.aux[id.index()] = Some(aux);
+                self.aux.set(id, aux);
                 style
             } else {
                 old.expect("checked above")
@@ -1789,7 +1829,7 @@ impl<'a> Traversal<'a> {
     /// Aux data of `id` when this pass did not style it: its own from the
     /// store, else its parent's custom properties and no grid names.
     fn aux_of(&mut self, id: NodeId) -> Aux {
-        if let Some(a) = &self.aux[id.index()] {
+        if let Some(a) = self.aux.get(id) {
             return a.clone();
         }
         if self.store.is_empty() {
@@ -1805,7 +1845,7 @@ impl<'a> Traversal<'a> {
                 grid: None,
             },
         };
-        self.aux[id.index()] = Some(aux.clone());
+        self.aux.set(id, aux.clone());
         aux
     }
 
@@ -2989,6 +3029,7 @@ struct Ctx<'a> {
     /// place among its siblings beyond what selectors say.
     tree_dep: Cell<bool>,
     /// The parent asked last and the places of its children.
+    known: RefCell<KnownStyles>,
     siblings: RefCell<(Option<NodeId>, HashMap<NodeId, u32>)>,
 }
 
@@ -3646,7 +3687,11 @@ impl<'a> Ctx<'a> {
                     .collect();
             }
         }
-        let style = Arc::new(style);
+        let style = if animated {
+            Arc::new(style)
+        } else {
+            self.known.borrow_mut().share(style)
+        };
         let customs = if customs.is_empty() && paux.customs.is_empty() {
             paux.customs.clone()
         } else {
@@ -3828,7 +3873,7 @@ impl<'a> Ctx<'a> {
                         }
                         _ => true,
                     };
-                    let s = keep.then(|| Arc::new(s));
+                    let s = keep.then(|| self.known.borrow_mut().share(s));
                     if !used_attr && !animated && !self.tree_dep.get() {
                         self.pseudo_cache.insert(key, s.clone());
                     }

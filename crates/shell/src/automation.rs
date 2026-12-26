@@ -91,6 +91,9 @@ pub enum Command {
     /// `omnibox-list`: print the rows under the omnibox
     /// (`lumen-omnibox-list:`).
     OmniboxList,
+    /// `memory`: print `lumen-memory: browser <MB> helpers <MB> shared <MB>
+    /// sum <MB>`: private memory of the processes, and what they share once.
+    Memory,
     /// `choose-files <path>|<path>…`: answer the pending file chooser
     /// request (announced as `lumen-file-chooser: …`); no paths cancels.
     ChooseFiles(Vec<PathBuf>),
@@ -257,6 +260,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
         }
         "picker-pick" => Ok(Command::PickerPick(rest.trim().to_owned())),
         "omnibox-list" => Ok(Command::OmniboxList),
+        "memory" => Ok(Command::Memory),
         "picker-close" => Ok(Command::PickerClose),
         "choose-files" => Ok(Command::ChooseFiles(paths(rest))),
         "print" => {

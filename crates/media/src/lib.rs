@@ -59,6 +59,7 @@ pub mod mp4;
 #[cfg(windows)]
 mod pdf;
 #[cfg(windows)]
+mod pace;
 pub mod player;
 #[cfg(windows)]
 pub mod recorder;

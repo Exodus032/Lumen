@@ -18,6 +18,7 @@ use lumen_common::media::{
 use lumen_common::net::{Fetcher, Request};
 use lumen_common::tracks::{PixelFormat, TrackSource, VideoFrame, now_us};
 
+use crate::accel::Wish;
 use crate::convert::{self, Converter, Nv12Frame, Turn};
 use crate::crypt::{CryptError, Decryptor};
 use crate::decode::video_available;
@@ -27,6 +28,7 @@ use crate::frame_queue::{Decoded, FrameQueue};
 use crate::idle::{Idle, Use};
 use crate::mime;
 use crate::mp4::{self, Append, Codec, Colour, FragTrack, Kind};
+use crate::pace::Pace;
 use crate::remote::Loss;
 use crate::segment::SegmentParser;
 use crate::source::RangeLoader;
@@ -408,8 +410,13 @@ impl Shared {
             paused: !self.playing() || self.ended.load(Ordering::Acquire),
             muted: self.muted.load(Ordering::Acquire),
             position: self.clock(),
-            duration: self.duration(),
+            duration: match self.duration_opt() {
+                // (It has begun without one: it is live.)
+                None if self.metadata_ready.load(Ordering::Acquire) => f64::INFINITY,
+                known => known.unwrap_or(f64::NAN),
+            },
             volume: f64::from(self.volume()),
+            rate: self.rate(),
             captions: false,
             focused: None,
         }
@@ -979,6 +986,7 @@ impl MediaPlayer for Player {
         self.shared
             .rate
             .store((rate as f32).to_bits(), Ordering::Release);
+        self.shared.sync_controls();
         self.signal.notify();
     }
 
@@ -1432,6 +1440,7 @@ struct Card {
     failures: u32,
     /// The card gets ready while the video still plays without it.
     warmth: Option<Warmth>,
+    pace: Pace,
 }
 
 /// A card that failed so often is left alone…
@@ -1453,12 +1462,28 @@ impl Card {
             && self.refused.as_ref() != Some(codec)
     }
 
+    fn wish(&self, shared: &Shared, codec: &Codec) -> Option<Wish> {
+        Some(Wish {
+            size: codec.size()?,
+            shown: shared.surface.0.shown(),
+            late: self.pace.late,
+            rate: self.pace.rate,
+            heavy: matches!(codec, Codec::Hevc { .. }),
+        })
+    }
+
     /// A decoder on the card, if there is room and it takes the video.
     fn open(&mut self, shared: &Shared, codec: &Codec) -> Option<VideoDecoder> {
         if !self.may(shared, codec) {
             return None;
         }
-        let claim = crate::accel::claim(codec.size()?)?;
+        let wish = self.wish(shared, codec)?;
+        // (A cold driver takes its time: the processor begins, `moves` does
+        // the rest. Where that costs as much memory it does not.)
+        if !wish.heavy && !crate::accel::is_awake() && self.warmth.is_none() {
+            return None;
+        }
+        let claim = crate::accel::claim(wish)?;
         let decoder = VideoDecoder::on_card(codec, claim);
         self.warmth = None;
         if decoder.is_none() {
@@ -1472,7 +1497,8 @@ impl Card {
         if let Some(claim) = decoder.claim() {
             return claim.is_over() || shared.encrypted.load(Ordering::Acquire);
         }
-        if !self.may(shared, codec) || !codec.size().is_some_and(crate::accel::has_room) {
+        let wish = self.wish(shared, codec);
+        if !self.may(shared, codec) || !wish.is_some_and(crate::accel::has_room) {
             self.warmth = None;
             return false;
         }
@@ -1554,6 +1580,8 @@ fn run_decode(
         if generation != seen_seek {
             seen_seek = generation;
             let target = shared.seek_target();
+            // A loop that nobody sees starts again without a decoder.
+            let unseen = ended && !shared.visible.load(Ordering::Acquire);
             clock = target;
             anchor_clock = target;
             anchor_wall = Instant::now();
@@ -1565,9 +1593,11 @@ fn run_decode(
             }
             queue.clear();
             skipped = None;
-            resting = false;
-            idle = Idle::default();
-            shared.resting.store(false, Ordering::Release);
+            if !unseen {
+                resting = false;
+                idle = Idle::default();
+                shared.resting.store(false, Ordering::Release);
+            }
             drop_until = target;
             eos_sent = false;
             drained = false;
@@ -1730,6 +1760,7 @@ fn run_decode(
                     now,
                     Use {
                         playing,
+                        ended,
                         wanted: Permit::wanted(now),
                         visible: shared.visible.load(Ordering::Acquire),
                         read: shared.surface.0.read_recently(READ_MS)
@@ -1747,6 +1778,7 @@ fn run_decode(
                     drop_until = clock;
                 } else if ready {
                     resting = true;
+                    card.warmth = None;
                     let surface = &shared.surface.0;
                     let pts = surface.reduced();
                     let whole = decoder.as_mut().and_then(|decoder| decoder.whole(pts?));
@@ -1772,13 +1804,32 @@ fn run_decode(
         if has_video && resting {
             // The clock runs on alone; what it passes is not needed again.
             let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slot) = tracks.iter_mut().find(|s| s.kind == Kind::Video) {
+            let slot = tracks.iter_mut().find(|s| s.kind == Kind::Video);
+            if let Some(slot) = slot.filter(|s| !s.buffer.stale(generation)) {
+                let mut full = false;
                 if let Buffer::File(buffer) = &mut slot.buffer {
                     buffer.playhead = clock;
+                    let end = buffer.end_time().unwrap_or(0.0);
+                    full = buffer.eos || shared.video_full(buffer, end);
                 }
                 slot.buffer.replay(clock);
                 let end = slot.buffer.end_time().unwrap_or(0.0);
                 video_done = slot.buffer.eos() && clock + 0.05 >= end;
+                // The new position is there as soon as its samples are.
+                if !started && !slot.buffer.is_empty() {
+                    shared.started.store(true, Ordering::Release);
+                    anchor_clock = clock;
+                    anchor_wall = now;
+                    drop_until = 0.0;
+                }
+                if in_order && !held && shared.started.load(Ordering::Acquire) {
+                    let ready = if full || end - clock >= ENOUGH_SECONDS {
+                        ReadyState::HaveEnoughData
+                    } else {
+                        ReadyState::HaveCurrentData
+                    };
+                    shared.advance_ready(ready, seen_seek);
+                }
             }
         } else if has_video {
             let track_turn;
@@ -1858,6 +1909,14 @@ fn run_decode(
                         return;
                     }
                 }
+            }
+            if decoder.as_ref().is_some_and(|d| d.claim().is_none()) {
+                let seen = playing
+                    && shared.started.load(Ordering::Acquire)
+                    && shared.surface.0.read_recently(READ_MS);
+                let shown = shared.frames_presented.load(Ordering::Acquire);
+                let dropped = shared.frames_dropped.load(Ordering::Acquire);
+                card.pace.look(now, seen, shown, dropped);
             }
             let moves = !eos_sent
                 && decoder
@@ -2950,10 +3009,15 @@ fn fetch_loop(
         shared.audio_done.store(false, Ordering::Release);
     }
     let fragmented = movie.fragmented && movie.tracks.iter().all(|t| t.samples.is_empty());
-    let duration = if fragmented && movie.duration <= 0.0 {
-        f64::INFINITY
-    } else {
-        movie.duration
+    let moov = fragmented.then(|| {
+        let size = (moov_len as u32 + 8).to_be_bytes();
+        [&size[..], b"moov", &moov_bytes].concat()
+    });
+    let duration = match &moov {
+        Some(moov) if movie.duration <= 0.0 => {
+            fragments_end(&mut loader, moov, moov_offset + moov_len)?.unwrap_or(f64::INFINITY)
+        }
+        _ => movie.duration,
     };
     shared.set_duration(duration);
     shared.push_event(PlayerEvent::Duration(duration));
@@ -2995,9 +3059,7 @@ fn fetch_loop(
     if !has_audio {
         shared.audio_done.store(true, Ordering::Release);
     }
-    if fragmented {
-        let size = (moov_len as u32 + 8).to_be_bytes();
-        let moov = [&size[..], b"moov", &moov_bytes].concat();
+    if let Some(moov) = moov {
         let first = moov_offset + moov_len;
         return fetch_fragments(shared, tracks, signal, loader, &moov, first, &ids);
     }
@@ -3187,6 +3249,47 @@ fn sample_crypt(
         } => with_aux(protection, &loader.read(at, len)?).map_err(bad)?,
     };
     Ok(Some(Arc::new(crypt)))
+}
+
+/// A file of fragments that does not say how long it is, but has an index at
+/// its end or is no longer than this (bytes), is looked at for that.
+const LOOK_THROUGH: u64 = 8 << 20;
+
+/// Where the fragments from `first` on end (seconds), as Chromium finds out
+/// before it plays.
+fn fragments_end(
+    loader: &mut RangeLoader,
+    moov: &[u8],
+    first: u64,
+) -> lumen_common::Result<Option<f64>> {
+    let init = mp4::SegmentParser::new().append(moov).ok();
+    let (Some(init), Some(total)) = (init.and_then(|a| a.init), loader.total()?) else {
+        return Ok(None);
+    };
+    // The last box says how long the index is.
+    let tail = loader.read(total.saturating_sub(16).max(first), 16)?;
+    let mut place = None;
+    if let Some(size) = tail.strip_prefix(b"\0\0\0\x10mfro\0\0\0\0")
+        && let Ok(size) = size.try_into().map(u32::from_be_bytes)
+        && u64::from(size) <= MAX_MOOV.min(total - first)
+    {
+        let index = loader.read(total - u64::from(size), size as usize)?;
+        place = mp4::fragment::last_indexed(&index).filter(|at| (first..total).contains(at));
+    }
+    let Some(mut place) = place.or((total <= LOOK_THROUGH).then_some(first)) else {
+        return Ok(None);
+    };
+    let mut next = std::collections::HashMap::new();
+    let mut end = None::<f64>;
+    while let Some(header) = mp4::boxes::read_header(&loader.read(place, 16)?, 0) {
+        if &header.kind == b"moof" && header.size <= MAX_MOOV {
+            let moof = loader.read(place, header.size as usize)?;
+            let ends = mp4::fragment::end_time(&moof, &init, &mut next);
+            end = end.into_iter().chain(ends).reduce(f64::max);
+        }
+        place = place.saturating_add(header.size);
+    }
+    Ok(end.filter(|&end| end > 0.0))
 }
 
 /// Progressive fragmented MP4: stream the `moof`/`mdat` pairs behind the

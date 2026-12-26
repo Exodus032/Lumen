@@ -18,7 +18,7 @@ use lumen_common::layout::{
 };
 
 use crate::control::{self, AvgCharCache, ControlKind};
-use crate::emit::{self, Emitter};
+use crate::emit::Emitter;
 use crate::tree::BoxTree;
 
 /// A rebuilt control, ready to be spliced in.
@@ -137,11 +137,8 @@ fn rebuild(input: &LayoutInput<'_>, tree: &LayoutTree, id: DomId) -> Option<Patc
     control::layout_inner(&mut boxes, &pos);
     let mut emitter = Emitter::new(boxes, pos, None);
     emitter.emit_box(node, None);
-    let mut out = emitter.into_tree();
-    for f in &mut out.fragments {
-        emit::snap(f);
-    }
-    let mut frags = out.fragments.into_iter();
+    let out = emitter.snapped();
+    let mut frags = out.frags.into_vec().into_iter();
     let mut control = frags.next()?;
     if control.rect != old.rect || control.border != old.border || control.padding != old.padding {
         return None;
@@ -193,7 +190,7 @@ fn splice(
             .iter_mut()
             .for_each(|b| shift(&mut b.fragment));
     }
-    crate::subtree::reserve_for_splice(&mut tree.fragments, new as i64 - old as i64);
+    crate::frags::reserve(&mut tree.fragments, new as i64 - old as i64);
     tree.fragments.splice(first..first + old, children);
     control.children = (first..first + new).map(|i| FragmentId(i as u32)).collect();
     tree.fragments[at] = control;

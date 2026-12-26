@@ -389,6 +389,8 @@ pub enum MediaControl {
     ToggleFullscreen,
     /// Show the next caption track; none after the last.
     NextCaptions,
+    /// The next of the usual speeds; the slowest after the fastest.
+    NextSpeed,
     /// Into a window of its own, or back.
     TogglePicture,
 }

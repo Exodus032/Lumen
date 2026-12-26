@@ -22,6 +22,7 @@ use taffy::{
 };
 
 use crate::bidi;
+use crate::keep::Outside;
 use crate::tree::{BoxKind, BoxTree, TaffyInput, relative_offset};
 
 /// Tolerance for "fits on the line" comparisons.
@@ -699,6 +700,7 @@ fn measure_atom(tree: &mut BoxTree, node: NodeId, parent: Option<u32>, sizing: S
         BoxKind::Control(_) => out.baselines.first,
         _ if clips => None,
         BoxKind::Inline(_) | BoxKind::Block => out.baselines.last,
+        BoxKind::Kept(k) if k.outside == Outside::Block => out.baselines.last,
         _ => out.baselines.first,
     };
     Atom {
@@ -1115,7 +1117,9 @@ fn find_slot(
     content_w: f32,
     after: Option<usize>,
 ) -> (Slot, f32) {
-    if !ctx.has_floats() {
+    // (Floats that end above make no difference at all: the lines are the same
+    // to the last bit wherever the box is, see `crate::keep`.)
+    if !ctx.has_active_floats(y + inset.top) {
         return (
             Slot {
                 x: 0.0,
@@ -1792,7 +1796,7 @@ fn layout_lines(
         // float beside its whole height (CSS 2 §9.5, as Chrome): take the
         // slot for that height when it is narrower and the content still
         // fits there.
-        let (slot, avail) = if height > strut_h + EPS && env.ctx.has_floats() {
+        let (slot, avail) = if height > strut_h + EPS && env.ctx.has_active_floats(y + inset.top) {
             let (tall, tall_y) = find_slot(env.ctx, y, height, inset, content_w, None);
             let tall_avail = tall.width - ind;
             let narrower = (tall.x - slot.x).abs() > EPS || tall.width < slot.width - EPS;

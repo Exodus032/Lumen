@@ -99,7 +99,7 @@ fn video_surface_layout_paint_and_controls() {
 
     // Native controls: the play rect starts playback.
     let content = fragment.content_box();
-    let controls = controls_layout(content, ControlsBar::VIDEO);
+    let controls = controls_layout(content, ControlsBar::VIDEO, 10.0);
     click(&h, Point::new(controls.play.x + 2.0, controls.play.y + 2.0));
     let _ = drain(&h, Duration::from_millis(50));
     assert!(

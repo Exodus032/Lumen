@@ -1,5 +1,23 @@
-//! Cycles of the whole process per task: `hot_bench <filter> <runs> pages...`.
+//! What style, layout, painting and small changes of a page cost, in cycles
+//! of the whole process (`QueryProcessCycleTime`; the smallest of many short
+//! runs counts, so other programs matter little).
+//!
+//!     hot_bench <filter> <runs> [saved pages...]
+//!
+//! `filter` is part of a task's name or `all`. Tasks of a made-up page of 1,500
+//! paragraphs run in a real engine; those of saved pages (`cascade`, `boxes`,
+//! `painting`, `one edit`) call the parts directly. `PN`: number of paragraphs.
+//! `PROF=file` samples stacks (read them with `sym.py`), `STEPS=prefix` counts
+//! instructions by function (`cnt.sh`), `TALLY=1` allocations, `STYLES=1` how
+//! many computed styles there are.
+//!
+//! Not built with the workspace: `hb.sh` copies it to the examples of
+//! lumen-shell in a snapshot.
 #![allow(clippy::all)]
+// How a relayout is asked for (the interface changed).
+macro_rules! EDIT { ($l:expr, $i:expr, $t:expr, $e:expr) => {
+    if $l.relayout_subtrees(&$i, &mut $t, lumen_common::layout::LayoutDirty { roots: &[$e], touched: Some(&[$e]) }) == lumen_common::layout::Relayout::Refused { $t = $l.layout(&$i); }
+} }
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -94,6 +112,12 @@ const CASES: &[(&str, usize, &str, &str)] = &[
     ("text edit", 10, "", "{const e=d.children[I*7+1];e.firstChild.data='t'+Math.random();e.offsetHeight}"),
     ("append p", 6, "", "{const e=document.createElement('p');e.textContent='new';d.append(e);e.offsetTop}"),
     ("remove p", 6, "", "d.lastChild.remove();d.offsetHeight"),
+    ("insert in front", 6, "", "{const e=document.createElement('p');e.textContent='new';d.prepend(e);e.offsetTop}"),
+    ("move to front", 6, "", "d.prepend(d.children[700+I]);d.offsetHeight"),
+    ("16 edits, one read", 5, "", "for(let i=0;i<16;i++)d.children[i*70+I].firstChild.data='e'+i+Math.random();d.offsetHeight"),
+    ("100 edits, one read", 5, "", "for(let i=0;i<100;i++)d.children[i*13+I].style.paddingTop=1+I+'px';d.offsetHeight"),
+    ("write/read x100", 3, "", "for(let i=0;i<100;i++){const e=d.children[i*13+1];e.style.paddingTop=2+I+'px';e.offsetHeight}"),
+    ("write/rect x100", 3, "", "for(let i=0;i<100;i++){const e=d.children[i*13+1];e.style.width=200+I+i+'px';e.getBoundingClientRect().height}"),
     ("elementFromPoint x50", 5, "", "for(let i=0;i<50;i++)document.elementFromPoint(5+i%300,5+i*13+I)"),
     ("scrollTop x50", 5, "", "for(let i=0;i<50;i++){s.scrollTop=i*3+I;s.firstChild.getBoundingClientRect().y}"),
     ("frame", 1, "", "FRAMES"),
@@ -395,8 +419,32 @@ fn main() {
             for _ in 0..runs.max(8) { ON.store(true, std::sync::atomic::Ordering::Relaxed); let t = cycles(); f(); best = best.min(cycles() - t); ON.store(false, std::sync::atomic::Ordering::Relaxed); }
             println!("{:28} {:9.2} Mc", format!("{what} {name}"), best as f64 / 1e6);
         };
+        if std::env::var("STYLES").is_ok() {
+            let all: Vec<_> = doc.ids().filter_map(|n| styles.get(n)).collect();
+            let mut by: std::collections::HashMap<usize, (usize, &lumen_common::style::ComputedStyle)> = Default::default();
+            for a in &all { by.entry(Arc::as_ptr(a) as usize).or_insert((0, a)).0 += 1; }
+            let distinct: Vec<&lumen_common::style::ComputedStyle> = by.values().map(|v| v.1).collect();
+            let mut uniq: Vec<&lumen_common::style::ComputedStyle> = Vec::new();
+            let mut keys: std::collections::HashMap<String, usize> = Default::default();
+            let lines = |s: &lumen_common::style::ComputedStyle| format!("{s:?}");
+            for s in &distinct { if keys.insert(lines(s), 1).is_none() { uniq.push(s); } }
+            println!("{name}: styled {} arcs {} ({} KB) distinct values {}", all.len(), distinct.len(), distinct.len() * std::mem::size_of::<lumen_common::style::ComputedStyle>() / 1024, uniq.len());
+        }
         time("cascade", &mut || { std::hint::black_box(engine.compute_styles(&input)); });
         time("boxes", &mut || { std::hint::black_box(layout.layout(&li())); });
         time("painting", &mut || { std::hint::black_box(painter.build(&tree)); });
+        if on("one edit") {
+            // A paragraph a third down the page gets longer and shorter.
+            let mut doc = doc.clone();
+            let ps: Vec<_> = doc.descendants(doc.root()).filter(|&n| doc.element(n).is_some_and(|e| e.is("p") || e.is("li")) && tree.fragments.iter().any(|f| f.node == Some(n) && f.rect.width > 100.0)).collect();
+            let Some(&el) = ps.get(ps.len() / 3) else { continue };
+            let mut tree = layout.layout(&LayoutInput { document: &doc, styles: &styles, viewport: Size::new(1280.0, 724.0), text: &text, images: &images, css_images: None, videos: lumen_common::media::empty_video_map() });
+            let mut added = None;
+            time("one edit", &mut || {
+                match added.take() { Some(n) => doc.detach(n), None => added = Some(doc.append_text(el, &" and some more words in it".repeat(12))) }
+                let input = LayoutInput { document: &doc, styles: &styles, viewport: Size::new(1280.0, 724.0), text: &text, images: &images, css_images: None, videos: lumen_common::media::empty_video_map() };
+                EDIT!(layout, input, tree, el);
+            });
+        }
     }
 }

@@ -278,7 +278,7 @@ fn draw(
     let mut room = size;
     if made.controls != ControlsBar::None {
         let whole = Rect::new(0.0, 0.0, size.width, size.height);
-        room.height -= controls_layout(whole, made.controls).bar.height;
+        room.height -= controls_layout(whole, made.controls, 0.0).bar.height;
     }
     let mut boxes: Vec<CueBox> = shown
         .cues

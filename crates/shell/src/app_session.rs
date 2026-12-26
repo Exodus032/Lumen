@@ -15,6 +15,7 @@ use winit::window::CursorIcon;
 use super::app_windows::WindowRequest;
 use super::{App, automation_enabled};
 use crate::chrome;
+use crate::discard::Live;
 use crate::permissions::PromptHit;
 use crate::settings::{SavedSession, SavedStorage, SavedTab, SavedWindows, Startup};
 use crate::tabs::Tab;
@@ -136,10 +137,10 @@ impl App {
         storages: Vec<SessionStorage>,
         now: Instant,
     ) {
-        let (max_live, timeout) = self.settings.discard_policy();
-        self.tabs.set_discard_policy(1, timeout);
+        let (live, timeout) = self.settings.discard_policy();
+        self.tabs.set_discard_policy(Live::AtMost(1), timeout);
         self.tabs.open_session(session, storages, now);
-        self.tabs.set_discard_policy(max_live, timeout);
+        self.tabs.set_discard_policy(live, timeout);
     }
 
     /// The tabs open here, as they are written down.

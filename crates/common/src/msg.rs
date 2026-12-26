@@ -125,6 +125,9 @@ pub struct PopupShape {
     pub y: Option<i32>,
     pub width: Option<i32>,
     pub height: Option<i32>,
+    /// Above all other windows, in the lower right corner (Document
+    /// Picture-in-Picture).
+    pub on_top: bool,
 }
 
 impl PopupShape {

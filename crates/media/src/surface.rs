@@ -282,6 +282,12 @@ impl SharedSurface {
         pictures.set_source(picture)
     }
 
+    /// How large it is on the screen in device pixels, once it was painted.
+    pub fn shown(&self) -> Option<(u32, u32)> {
+        let shown = self.shown.load(Ordering::Acquire);
+        (shown != 0).then_some(((shown >> 32) as u32, shown as u32))
+    }
+
     /// How much smaller the decoder may make the next pictures.
     pub fn next_shrink(&self) -> u32 {
         let pictures = self.pictures();

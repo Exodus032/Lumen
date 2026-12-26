@@ -254,7 +254,7 @@ impl Turned {
 
     /// Put `fragments`, laid out in the turned box's own coordinates, in
     /// its box `outer` of the tree around it.
-    pub fn place(&self, fragments: &mut [Fragment], outer: &Rect) {
+    pub fn place<'f>(&self, fragments: impl Iterator<Item = &'f mut Fragment>, outer: &Rect) {
         for f in fragments {
             if let FragmentKind::Text(t) = &mut f.kind {
                 // Turned about its middle.

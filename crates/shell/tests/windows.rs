@@ -498,6 +498,12 @@ fn linked_windows_are_discarded_together() {
     browser.until("its page", |b| {
         b.eval(0, "String(w.childVar)") == "child value"
     });
+    let settings = lumen_shell::settings::Settings {
+        discard_after_minutes: 10,
+        ..Default::default()
+    };
+    let (live, timeout) = settings.discard_policy();
+    browser.tabs.set_discard_policy(live, timeout);
     let later = Instant::now() + Duration::from_secs(1_000_000);
     browser.tabs.tick(later);
     assert_eq!(browser.tabs.live_count(), 2);

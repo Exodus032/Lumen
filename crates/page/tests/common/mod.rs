@@ -20,8 +20,8 @@ use lumen_common::fakes::{
 use lumen_common::forms::{ControlState, InputType};
 use lumen_common::geom::{EdgeSizes, Point, Rect, Size};
 use lumen_common::layout::{
-    CaretLine, Fragment, FragmentId, FragmentKind, LayoutEngine, LayoutInput, LayoutTree,
-    TextControlGeometry, VideoFragment, Widget,
+    CaretLine, Fragment, FragmentId, FragmentKind, LayoutDirty, LayoutEngine, LayoutInput,
+    LayoutTree, Relayout, TextControlGeometry, VideoFragment, Widget,
 };
 use lumen_common::media::{
     AppendError, AppendResult, CanPlay, MediaPlayer, MediaService, PlayerEvent, PlayerSource,
@@ -387,14 +387,14 @@ impl LayoutEngine for FakeLayout {
         &self,
         input: &LayoutInput<'_>,
         tree: &mut LayoutTree,
-        roots: &[NodeId],
-    ) -> bool {
+        dirty: LayoutDirty<'_>,
+    ) -> Relayout {
         if !self.incremental.load(Ordering::SeqCst) {
-            return false;
+            return Relayout::Refused;
         }
-        self.subtrees.lock().unwrap().push(roots.to_vec());
+        self.subtrees.lock().unwrap().push(dirty.roots.to_vec());
         *tree = self.build(input);
-        true
+        Relayout::Within(dirty.roots.to_vec())
     }
 
     fn layout(&self, input: &LayoutInput<'_>) -> LayoutTree {

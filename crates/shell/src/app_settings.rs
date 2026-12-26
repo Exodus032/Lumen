@@ -255,8 +255,8 @@ impl App {
             super::app_windows::set_spelling(&new);
         }
         lumen_media::accel::enable(new.hardware_video);
-        let (max_live, timeout) = new.discard_policy();
-        self.tabs.set_discard_policy(max_live, timeout);
+        let (live, timeout) = new.discard_policy();
+        self.tabs.set_discard_policy(live, timeout);
         self.omnibox.set_search_template(new.search_template());
         let theme_changed = new.theme != self.settings.theme;
         let bar_changed = new.show_bookmarks_bar != self.settings.show_bookmarks_bar;

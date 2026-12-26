@@ -130,6 +130,8 @@ let sweepDirty = false, sweepAll = false;
 // Detached nodes whose wrappers something holds until the next sweep.
 let held = [];
 let epoch = 0;
+// How many of them changed attributes or text only.
+let labels = 0;
 const registry = new FinalizationRegistry(t => {
   const e = table.get(t.id);
   if (e && e.t === t) {
@@ -374,7 +376,7 @@ function setAttr(id, name, value, cssom = false) {
   if (N.setAttr(id, String(name), value, cssom)) keepLoading(id);
   if (ce) ce(value);
   if (media) media(value);
-  epoch++;
+  epoch++; labels++;
 }
 function removeAttr(id, name) {
   if (observers.length) {
@@ -387,7 +389,7 @@ function removeAttr(id, name) {
   if (N.removeAttr(id, String(name))) keepLoading(id);
   if (ce) ce(null);
   if (media) media(null);
-  epoch++;
+  epoch++; labels++;
 }
 function setData(id, value) {
   if (observers.length) {
@@ -395,7 +397,7 @@ function setData(id, value) {
     if (regs) I.notify(regs, { type: 'characterData', target: wrap(id), oldValue: N.data(id) });
   }
   N.setData(id, String(value));
-  epoch++;
+  epoch++; labels++;
 }
 
 // ---------------------------------------------------------------------------
@@ -420,10 +422,11 @@ const liveHandler = {
   },
   set(t, k, v) { if (toIndex(k) < 0) t[k] = v; else if (I.setAt) I.setAt(t, k, v); return true; },
 };
-function liveList(proto, query) {
+// `tree`: the list depends on which nodes there are, not on attributes.
+function liveList(proto, query, tree) {
   const st = { e: -1, ids: null };
   const t = Object.create(proto);
-  t[LIVE] = () => { if (st.e !== epoch) { st.ids = query(); st.e = epoch; } return st.ids; };
+  t[LIVE] = () => { const e = tree ? epoch - labels : epoch; if (st.e !== e) { st.ids = query(); st.e = e; } return st.ids; };
   return new Proxy(t, liveHandler);
 }
 const listMethods = {
@@ -457,8 +460,8 @@ function staticList(wrappers) {
   Object.defineProperty(list, LIVE, { value: wrappers.length });
   return setProto(list, NodeList.prototype);
 }
-const liveNodes = query => liveList(NodeList.prototype, query);
-const liveElements = query => liveList(HTMLCollection.prototype, query);
+const liveNodes = (query, tree) => liveList(NodeList.prototype, query, tree);
+const liveElements = (query, tree) => liveList(HTMLCollection.prototype, query, tree);
 
 // ---------------------------------------------------------------------------
 // Events.
@@ -1018,7 +1021,7 @@ getters(Node.prototype, {
     if (p == null || N.kind(p) !== 1) return null;
     return wrap(p);
   },
-  childNodes() { const id = nid(this); return memo(this, 'cn', () => liveNodes(() => N.childIds(id))); },
+  childNodes() { const id = nid(this); return memo(this, 'cn', () => liveNodes(() => N.childIds(id), true)); },
   firstChild() { return wrap(N.first(nid(this))); },
   lastChild() { return wrap(N.last(nid(this))); },
   previousSibling() { return wrap(N.prev(nid(this))); },
@@ -1071,12 +1074,12 @@ const parentNodeMixin = {
   },
   querySelector(sel) { const r = N.select(nid(this), String(sel), true); return r.length ? wrap(r[0]) : null; },
   querySelectorAll(sel) { return staticList(wrapAll(N.select(nid(this), String(sel), false))); },
-  getElementsByTagName(name) { const id = nid(this); name = String(name); return liveElements(() => N.byTag(id, name)); },
+  getElementsByTagName(name) { const id = nid(this); name = String(name); return liveElements(() => N.byTag(id, name), true); },
   getElementsByTagNameNS(ns, name) { const id = nid(this); ns = ns === '*' ? null : nstr(ns); name = String(name); return liveElements(() => N.byTagNS(id, ns, name)); },
   getElementsByClassName(names) { const id = nid(this); names = String(names); return liveElements(() => N.byClass(id, names)); },
 };
 const parentNodeGetters = {
-  children() { const id = nid(this); return memo(this, 'ch', () => liveElements(() => N.elementChildIds(id))); },
+  children() { const id = nid(this); return memo(this, 'ch', () => liveElements(() => N.elementChildIds(id), true)); },
   childElementCount() { return N.elementChildIds(nid(this)).length; },
   firstElementChild() { const c = N.elementChildIds(nid(this)); return c.length ? wrap(c[0]) : null; },
   lastElementChild() { const c = N.elementChildIds(nid(this)); return c.length ? wrap(c[c.length - 1]) : null; },
@@ -1721,7 +1724,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'media MediaError MediaSource PictureInPictureEvent PictureInPictureWindow SourceBuffer SourceBufferList TimeRanges VideoPlaybackQuality;'
   + 'forms RadioNodeList ValidityState;'
   + 'perm PermissionStatus Permissions MediaDevices MediaDeviceInfo InputDeviceInfo Notification Geolocation GeolocationPosition GeolocationCoordinates GeolocationPositionError ClipboardItem;'
-  + 'win SnapEvent CompositionEvent DragEvent BeforeUnloadEvent FormDataEvent MediaQueryListEvent SecurityPolicyViolationEvent VisualViewport visualViewport Navigator PluginArray MimeTypeArray Plugin MimeType NavigatorUAData Screen Crypto Performance PerformanceEntry PerformanceMark PerformanceMeasure Storage MediaQueryList matchMedia localStorage sessionStorage screen crypto CSS structuredClone postMessage getSelection location history Location History WheelEvent PageTransitionEvent ProgressEvent MessageEvent SubmitEvent StorageEvent ClipboardEvent DataTransfer AnimationEvent TransitionEvent cookieStore CookieStore CookieChangeEvent ScreenOrientation SpeechSynthesis SpeechSynthesisUtterance speechSynthesis External external BarProp locationbar menubar personalbar scrollbars statusbar toolbar Clipboard StorageManager PerformanceNavigation NetworkInformation MediaMetadata MediaSession Lock LockManager UserActivation BatteryManager CredentialsContainer MediaCapabilities WakeLock Scheduling;'
+  + 'win DocumentPictureInPicture DocumentPictureInPictureEvent documentPictureInPicture SnapEvent CompositionEvent DragEvent BeforeUnloadEvent FormDataEvent MediaQueryListEvent SecurityPolicyViolationEvent VisualViewport visualViewport Navigator PluginArray MimeTypeArray Plugin MimeType NavigatorUAData Screen Crypto Performance PerformanceEntry PerformanceMark PerformanceMeasure Storage MediaQueryList matchMedia localStorage sessionStorage screen crypto CSS structuredClone postMessage getSelection location history Location History WheelEvent PageTransitionEvent ProgressEvent MessageEvent SubmitEvent StorageEvent ClipboardEvent DataTransfer AnimationEvent TransitionEvent cookieStore CookieStore CookieChangeEvent ScreenOrientation SpeechSynthesis SpeechSynthesisUtterance speechSynthesis External external BarProp locationbar menubar personalbar scrollbars statusbar toolbar Clipboard StorageManager PerformanceNavigation NetworkInformation MediaMetadata MediaSession Lock LockManager UserActivation BatteryManager CredentialsContainer MediaCapabilities WakeLock Scheduling;'
   + 'svg SVGSVGElement SVGGraphicsElement SVGGeometryElement SVGTextContentElement SVGAnimatedString SVGAnimatedLength SVGAnimatedRect SVGLength SVGRect SVGPoint SVGMatrix SVGTransform SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolylineElement SVGPolygonElement SVGGElement SVGUseElement SVGTextElement SVGTSpanElement SVGTextPathElement SVGImageElement SVGAElement SVGDefsElement SVGSymbolElement SVGMarkerElement SVGGradientElement SVGLinearGradientElement SVGRadialGradientElement SVGStopElement SVGPatternElement SVGClipPathElement SVGMaskElement SVGFilterElement SVGForeignObjectElement SVGTitleElement SVGDescElement SVGStyleElement SVGScriptElement SVGViewElement SVGSwitchElement SVGAnimateElement SVGAnimateTransformElement SVGAnimateMotionElement SVGSetElement SVGAnimationElement SVGMPathElement SVGTextPositioningElement;'
   + 'internals ElementInternals CustomStateSet;'
   + 'navigation navigation Navigation NavigateEvent NavigationActivation NavigationCurrentEntryChangeEvent NavigationDestination NavigationHistoryEntry NavigationPrecommitController NavigationTransition;'
