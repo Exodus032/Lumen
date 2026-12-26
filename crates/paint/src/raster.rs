@@ -3330,6 +3330,13 @@ impl Ctx<'_> {
         if self.map(rect).bounds().intersect(clip.rect).is_empty() {
             return;
         }
+        if surface.is_away() {
+            self.empty_seat(clip, rect, opacity);
+            if controls != ControlsBar::None {
+                self.video_controls(clip, rect, controls, &surface.controls(), opacity);
+            }
+            return;
+        }
         let fitted = |(width, height): (u32, u32)| {
             object_fit_rect(*rect, (width as f32, height as f32), fit, position)
         };
@@ -3363,6 +3370,32 @@ impl Ctx<'_> {
         }
         if controls != ControlsBar::None {
             self.video_controls(clip, rect, controls, &surface.controls(), opacity);
+        }
+    }
+
+    /// Where a video would be that has a window of its own: black, with the
+    /// sign for that.
+    fn empty_seat(&mut self, clip: Clip, rect: &Rect, opacity: f32) {
+        let alpha = |a: f32| (a * opacity.min(1.0)).round() as u8;
+        let black = Color::rgba(0, 0, 0, alpha(255.0));
+        self.rect(clip, rect, black, &CornerRadii::ZERO);
+        let ink = Color::rgba(255, 255, 255, alpha(140.0));
+        let scale = (rect.width.min(rect.height) / 8.0 / 10.0).clamp(1.0, 4.0);
+        let (cx, cy) = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+        self.picture_sign(clip, (cx, cy), scale, ink);
+    }
+
+    /// A frame with a small one in its corner.
+    fn picture_sign(&mut self, clip: Clip, (cx, cy): (f32, f32), scale: f32, ink: Color) {
+        for (x, y, w, h) in [
+            (-9.0, -7.0, 18.0, 2.0),
+            (-9.0, 5.0, 18.0, 2.0),
+            (-9.0, -5.0, 2.0, 10.0),
+            (7.0, -5.0, 2.0, 10.0),
+            (0.0, -1.0, 5.0, 4.0),
+        ] {
+            let part = Rect::new(cx + x * scale, cy + y * scale, w * scale, h * scale);
+            self.rect(clip, &part, ink, &CornerRadii::ZERO);
         }
     }
 
@@ -3436,6 +3469,11 @@ impl Ctx<'_> {
                 self.rect(clip, &across, white, &CornerRadii::ZERO);
                 self.rect(clip, &down, white, &CornerRadii::ZERO);
             }
+        }
+        if !l.picture.is_empty() {
+            let r = l.picture;
+            let at = (r.x + r.width * 0.5, r.y + r.height * 0.5);
+            self.picture_sign(clip, at, 1.0, white);
         }
         // Caption glyph: a box with two lines of text, underlined while on.
         if !l.captions.is_empty() {
@@ -5192,6 +5230,27 @@ fn icon_path(icon: Icon, x0: f32, y0: f32, side: f32) -> Option<Path> {
             &[
                 &[(0.035, 0.035), (0.965, 0.965)],
                 &[(0.965, 0.035), (0.035, 0.965)],
+            ],
+            0.1,
+        ),
+        Icon::Play => {
+            svg_path(&mut pb, "M8 5v14l11-7z", x0, y0, side / 24.0);
+            return pb.finish();
+        }
+        Icon::Pause => {
+            svg_path(
+                &mut pb,
+                "M6 19h4V5H6v14zM14 5v14h4V5h-4z",
+                x0,
+                y0,
+                side / 24.0,
+            );
+            return pb.finish();
+        }
+        Icon::Return => (
+            &[
+                &[(0.9, 0.9), (0.15, 0.15)],
+                &[(0.6, 0.1), (0.1, 0.1), (0.1, 0.6)],
             ],
             0.1,
         ),

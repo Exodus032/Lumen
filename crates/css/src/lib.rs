@@ -108,7 +108,9 @@ use lumen_common::style::{
 };
 use lumen_common::{Error, Result, Url};
 
-use crate::selectors::{MatchCtx, Selector, parse_selector_list};
+use lumen_common::lookup::ElementKey;
+
+use crate::selectors::{BucketKey, MatchCtx, Selector, parse_selector_list};
 use crate::sheet::{Sheet, parse_sheet};
 
 /// The UA stylesheet source (HTML rendering section subset).
@@ -399,15 +401,22 @@ impl StyleEngine for CssEngine {
     ) -> Result<Vec<NodeId>> {
         let list = self.parsed(selectors)?;
         let m = match_ctx(doc, Some(scope));
+        let keys: Option<Vec<_>> = (list.iter())
+            .map(|s| match s.bucket_key() {
+                BucketKey::Id(id) => Some(ElementKey::Id(id)),
+                BucketKey::Class(class) => Some(ElementKey::Class(class)),
+                BucketKey::Tag(tag) => Some(ElementKey::Tag(tag)),
+                BucketKey::Universal => None,
+            })
+            .collect();
+        let keys = keys.unwrap_or_default();
         let mut out = Vec::new();
-        for id in doc.descendants(scope) {
-            if doc.node(id).is_element() && matches_list(&m, &list, id) {
+        doc.find_elements(scope, &keys, |id, _| {
+            if matches_list(&m, &list, id) {
                 out.push(id);
-                if first_only {
-                    break;
-                }
             }
-        }
+            !(first_only && !out.is_empty())
+        });
         Ok(out)
     }
 

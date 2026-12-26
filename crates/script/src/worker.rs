@@ -988,8 +988,13 @@ pub(crate) fn worker_main_with(
             n.set("markLink", natives::mark_link(&ctx)?)?;
             ctx.globals().set("__lumenWorker", n)?;
             let source = WORKER_PRELUDE_MIN.as_str();
-            let i = crate::code::run_own(&ctx, None, "worker", source, true, None)?;
-            let i = Object::from_value(i)?;
+            let prelude = crate::code::OwnFile {
+                name: "worker",
+                id: crate::code::id_of(source),
+                text: &|| source.into(),
+                strict: true,
+            };
+            let i = Object::from_value(prelude.run(&ctx, None, None)?)?;
             // (The prelude reads the Trusted Types directives itself.)
             shared.gate.set_policies(&ctx, shared.client.csp.clone());
             Ok::<_, rquickjs::Error>(Persistent::save(&ctx, i))
@@ -2159,8 +2164,11 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
     def!("setTimer", |sh, delay: f64, repeat: bool| -> u32 {
         sh.timers.borrow_mut().add(Instant::now(), delay, repeat)
     });
-    def!("clearTimer", |sh, id: u32| {
-        sh.timers.borrow_mut().clear(id);
+    def!("clearTimer", |sh, id: f64| {
+        // (Any number may come, and only those of timers mean something.)
+        if id >= 1.0 && id <= f64::from(u32::MAX) {
+            sh.timers.borrow_mut().clear(id as u32);
+        }
     });
     n.set(
         "fixInterface",
@@ -2361,7 +2369,13 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
                     "'use strict';{{const {{I,N}}=this;const G=globalThis,{{KEY,EventTarget,Event,domErr,getters,defineProps,illegal,dispatch,needArgs}}=I;\n{before}\n{}\n{after}\n}}",
                     minify(part)
                 );
-                natives::eval_private(&ctx, None, &name, &source, internals, natives)
+                let part = crate::code::OwnFile {
+                    name: &name,
+                    id: crate::code::id_of(&source),
+                    text: &|| source.as_str().into(),
+                    strict: false,
+                };
+                natives::run_private(&ctx, None, &part, internals, natives)
             },
         )?,
     )?;

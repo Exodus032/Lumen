@@ -642,16 +642,16 @@ impl LayoutTree {
         style: &Arc<ComputedStyle>,
         geometry: &GeometryTables,
     ) -> Vec<Rect> {
-        let own = |f: &&Fragment| f.node == Some(node) && Arc::ptr_eq(&f.style, style);
-        let is_text = |f: &Fragment| matches!(f.kind, FragmentKind::Text(_));
+        let mut own = geometry
+            .fragments_of(self, node)
+            .filter(|&i| Arc::ptr_eq(&self.fragments[i].style, style))
+            .peekable();
+        let is_text = |i: usize| matches!(self.fragments[i].kind, FragmentKind::Text(_));
         // The text of a list item's marker carries the item's node and
         // style, but is no box of it.
-        let boxes = self.fragments.iter().find(own).is_some_and(|f| !is_text(f));
-        self.fragments
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| own(f) && !(boxes && is_text(f)))
-            .map(|(i, _)| self.painted_in(i, &self.element_rect(i), geometry))
+        let boxes = own.peek().is_some_and(|&i| !is_text(i));
+        own.filter(|&i| !(boxes && is_text(i)))
+            .map(|i| self.painted_in(i, &self.element_rect(i), geometry))
             .collect()
     }
 
@@ -813,12 +813,15 @@ impl LayoutTree {
     /// style (an inline element's absolutely positioned `::before` comes before
     /// the element's box). Without such a box (or `style`) the first one
     /// positioned alike.
-    pub fn own_fragment(&self, node: NodeId, style: Option<&Arc<ComputedStyle>>) -> Option<usize> {
+    pub fn own_fragment(
+        &self,
+        node: NodeId,
+        style: Option<&Arc<ComputedStyle>>,
+        geometry: &GeometryTables,
+    ) -> Option<usize> {
         let mut first = None;
-        for (i, f) in self.fragments.iter().enumerate() {
-            if f.node != Some(node) {
-                continue;
-            }
+        for i in geometry.fragments_of(self, node) {
+            let f = &self.fragments[i];
             match style {
                 Some(style) if !Arc::ptr_eq(&f.style, style) => {
                     // (A table's grid box is not positioned: its wrapper is.)
@@ -844,7 +847,7 @@ impl LayoutTree {
     ) -> Vec<Rect> {
         // The boxes of the element's pseudo-elements are not part of its
         // client rects.
-        let Some(own) = self.own_fragment(node, style) else {
+        let Some(own) = self.own_fragment(node, style, geometry) else {
             return Vec::new();
         };
         let mut rects = self.visual_rects_in(node, &self.fragments[own].style, geometry);
@@ -881,7 +884,7 @@ impl LayoutTree {
         if scroll == Point::ZERO || rects.is_empty() {
             return;
         }
-        let Some(i) = self.fragments.iter().position(|f| f.node == Some(node)) else {
+        let Some(i) = geometry.fragments_of(self, node).next() else {
             return;
         };
         let fixed = geometry.fixed.get_or_init(|| self.viewport_fixed());
@@ -916,8 +919,9 @@ impl LayoutTree {
         &self,
         node: NodeId,
         style: Option<&Arc<ComputedStyle>>,
+        geometry: &GeometryTables,
     ) -> Option<(EdgeSizes, EdgeSizes)> {
-        let i = self.own_fragment(node, style)?;
+        let i = self.own_fragment(node, style, geometry)?;
         let id = FragmentId(i as u32);
         let parent = || {
             self.fragments[..i]
@@ -1428,11 +1432,19 @@ impl LayoutTree {
     /// `node`, in CSS px: `scrollWidth`/`scrollHeight` and
     /// `clientWidth`/`clientHeight`. `None` for non-containers.
     pub fn scroll_extent(&self, node: NodeId) -> Option<(Size, Size)> {
+        self.scroll_extent_in(node, &GeometryTables::default())
+    }
+
+    /// [`Self::scroll_extent`] with derived tables computed for this tree.
+    pub fn scroll_extent_in(
+        &self,
+        node: NodeId,
+        geometry: &GeometryTables,
+    ) -> Option<(Size, Size)> {
         let overflow = *self.scroll_overflow.get(&node)?;
-        let i = self
-            .fragments
-            .iter()
-            .position(|f| f.node == Some(node) && matches!(f.kind, FragmentKind::Box))?;
+        let i = geometry
+            .fragments_of(self, node)
+            .find(|&i| matches!(self.fragments[i].kind, FragmentKind::Box))?;
         let client_rect = self.scroll_client_rect(i)?;
         let client = client_rect.size();
         // Overflow measured from the padding-box origin, never below the
@@ -2550,13 +2562,76 @@ pub fn overflow_areas(
 /// keeps one instead of redoing passes over every fragment per call.
 #[derive(Default)]
 pub struct GeometryTables {
+    by_node: std::cell::OnceCell<ByNode>,
+    /// Somebody asked for the fragments of a node: the next one gets a table.
+    asked: std::cell::Cell<bool>,
     maps: std::cell::OnceCell<(Option<Vec<AxisTransform>>, Option<Planes>)>,
     shifts: std::cell::OnceCell<Option<Vec<Point>>>,
     fixed: std::cell::OnceCell<Option<Vec<bool>>>,
     overflow: std::cell::OnceCell<Vec<Rect>>,
 }
 
+/// The fragments of each node, ascending.
+struct ByNode {
+    /// Node `n` has `list[start[n]..start[n + 1]]`.
+    start: Vec<u32>,
+    list: Vec<u32>,
+}
+
+impl ByNode {
+    fn new(fragments: &[Fragment]) -> ByNode {
+        let nodes = || fragments.iter().map(|f| f.node.map(NodeId::index));
+        let count = nodes().flatten().max().map_or(0, |n| n + 1);
+        // Counts, then where each node's end is; filled from behind.
+        let mut start = vec![0u32; count + 1];
+        for n in nodes().flatten() {
+            start[n] += 1;
+        }
+        let mut sum = 0;
+        for s in &mut start {
+            sum += *s;
+            *s = sum;
+        }
+        let mut list = vec![0; sum as usize];
+        for (i, n) in nodes().enumerate().rev() {
+            if let Some(n) = n {
+                start[n] -= 1;
+                list[start[n] as usize] = i as u32;
+            }
+        }
+        ByNode { start, list }
+    }
+
+    fn of(&self, node: NodeId) -> &[u32] {
+        let n = node.index();
+        match (self.start.get(n), self.start.get(n + 1)) {
+            (Some(&from), Some(&to)) => &self.list[from as usize..to as usize],
+            _ => &[],
+        }
+    }
+}
+
 impl GeometryTables {
+    /// The fragments of `tree` that `node` generated, ascending.
+    fn fragments_of<'a>(
+        &'a self,
+        tree: &'a LayoutTree,
+        node: NodeId,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let known = self.by_node.get().is_some() || self.asked.replace(true);
+        let table = known.then(|| self.by_node.get_or_init(|| ByNode::new(&tree.fragments)));
+        let search = table.is_none().then(|| {
+            let all = tree.fragments.iter().enumerate();
+            all.filter(move |(_, f)| f.node == Some(node))
+                .map(|(i, _)| i)
+        });
+        let listed = table.map_or(&[][..], |t| t.of(node));
+        listed
+            .iter()
+            .map(|&i| i as usize)
+            .chain(search.into_iter().flatten())
+    }
+
     /// [`LayoutTree::plane_transforms`] and the planes of `tree`.
     fn maps(&self, tree: &LayoutTree) -> (Option<&[AxisTransform]>, Option<&Planes>) {
         let (axis, planes) = self.maps.get_or_init(|| {

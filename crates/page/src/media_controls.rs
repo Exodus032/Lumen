@@ -142,6 +142,7 @@ impl Engine {
             MediaPart::Play => MediaControl::TogglePlay,
             MediaPart::Mute => MediaControl::ToggleMute,
             MediaPart::Captions => MediaControl::NextCaptions,
+            MediaPart::Picture => MediaControl::TogglePicture,
             MediaPart::Fullscreen => MediaControl::ToggleFullscreen,
             MediaPart::Timeline | MediaPart::Volume => return,
         };

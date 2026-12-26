@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use lumen_common::dom::NodeId;
 use lumen_common::geom::Point;
 use lumen_common::media::{MediaErrorCode, PlayerEvent, ReadyState};
-use lumen_common::msg::{EngineEvent, Modifiers, MouseButton};
+use lumen_common::msg::{EngineEvent, Modifiers, MouseButton, PictureInPictureNews};
 use lumen_common::script::{DomEvent, EventDetail, EventTarget, MouseDetail};
 use support::*;
 
@@ -259,12 +259,23 @@ fn seeking_seeked_ended_and_loop() {
         "timeupdate,seeked,canplay,canplaythrough"
     );
 
-    // `ended` stops the element; `loop` restarts from zero.
+    // A paused element that was moved to its end has ended without an event
+    // (as in Chrome).
     player.push(PlayerEvent::Ended);
     f.ctx.run_pending(Instant::now());
-    assert_eq!(f.eval("v.ended"), "true");
-    assert_eq!(f.eval("log.includes('ended')"), "true");
-    f.run("v.loop = true");
+    assert_eq!(
+        f.eval("v.ended + ' ' + log.includes('ended')"),
+        "true false"
+    );
+    // `ended` stops one that plays; `loop` restarts from zero.
+    f.run("v.muted = true; v.play()");
+    player.push(PlayerEvent::Ended);
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(
+        f.eval("[v.ended, v.paused, log.includes('ended')].join()"),
+        "true,true,true"
+    );
+    f.run("v.loop = true; v.play()");
     player.push(PlayerEvent::Ended);
     f.ctx.run_pending(Instant::now());
     assert_eq!(f.eval("v.ended"), "false");
@@ -1180,4 +1191,181 @@ fn decoding_info_checks_its_configuration() {
         "powerEfficienttrue",
     ];
     assert_eq!(f.eval("out.join('\\n')"), want.join("\n"));
+}
+
+/// `abort()` is refused while a `remove()` runs, not after it.
+#[test]
+fn abort_is_allowed_after_a_remove() {
+    let media = FakeMedia::new();
+    let mut f = source(&media);
+    f.run("sb.appendBuffer(new TextEncoder().encode('init'))");
+    f.ctx.run_pending(Instant::now());
+    f.run("ms.duration = 8; sb.remove(0, 1)");
+    assert_eq!(f.eval("attempt(() => sb.abort())"), "InvalidStateError");
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(
+        f.eval("sb.updating + ' ' + attempt(() => sb.abort())"),
+        "false ok"
+    );
+}
+
+/// A `<source>` in a video that is in no document starts it.
+#[test]
+fn sources_start_a_detached_video() {
+    let media = FakeMedia::new();
+    loaded(&media);
+    let mut f = media_fixture(media.clone());
+    f.run(
+        "window.d = document.createElement('video'); const s = document.createElement('source');
+         s.src = 'https://example.com/d.mp4'; d.append(s); 0",
+    );
+    let videos = std::mem::take(&mut f.host.borrow_mut().detached_sources);
+    assert_eq!(videos.len(), 1);
+    f.ctx.media_inserted(videos[0]);
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(
+        f.eval("d.readyState + ' ' + d.currentSrc"),
+        "4 https://example.com/d.mp4"
+    );
+}
+
+/// Without a source yet, `play()` waits for one.
+#[test]
+fn play_waits_for_a_source() {
+    let media = FakeMedia::new();
+    loaded(&media);
+    let mut f = media_fixture(media.clone());
+    f.run(
+        "window.r = 'pending'; window.d = document.createElement('video'); d.muted = true;
+         d.play().then(() => r = 'plays', e => r = e.name); 0",
+    );
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("r + ' ' + d.paused"), "pending false");
+    f.run("d.src = 'https://example.com/d.mp4'");
+    f.ctx.run_pending(Instant::now());
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("r"), "plays");
+}
+
+/// What lets a page ask for more than usual.
+fn gesture(f: &mut Fixture, node: NodeId) {
+    let press = DomEvent {
+        event_type: "mousedown",
+        ..click()
+    };
+    f.ctx.dispatch_event(EventTarget::Node(node), &press);
+}
+
+const PICTURE: &str = "\
+    window.said = []; window.v = document.getElementById('v');
+    for (const type of ['enterpictureinpicture', 'leavepictureinpicture'])
+      v.addEventListener(type, e => said.push([type.slice(0, 5), e instanceof PictureInPictureEvent, e.bubbles, e.isTrusted,
+        e.pictureInPictureWindow.width, document.pictureInPictureElement === v].join(' ')));
+    window.ask = () => v.requestPictureInPicture().then(w => { window.w = w; said.push('window ' + w.width + 'x' + w.height); }, e => said.push(e.name + ': ' + e.message.split(': ')[1]));
+    window.told = () => said.splice(0).join();";
+
+/// Picture-in-picture: who may have the window, and the order of what
+/// happens (as measured in Chromium).
+#[test]
+fn picture_in_picture_goes_like_in_chrome() {
+    let media = FakeMedia::new();
+    let mut f = media_fixture(media.clone());
+    f.run(PICTURE);
+    assert_eq!(f.eval("document.pictureInPictureEnabled"), "true");
+    f.run("ask()");
+    assert_eq!(
+        f.eval("told()"),
+        "InvalidStateError: Metadata for the video element are not loaded yet."
+    );
+    loaded(&media);
+    start(&mut f);
+    f.run("v.disablePictureInPicture = true; ask()");
+    assert_eq!(
+        f.eval("told()"),
+        "InvalidStateError: \"disablePictureInPicture\" attribute is present."
+    );
+    f.run("v.disablePictureInPicture = false; ask()");
+    assert_eq!(
+        f.eval("told()"),
+        "NotAllowedError: Must be handling a user gesture if there isn't already an element in Picture-in-Picture."
+    );
+    f.run("document.exitPictureInPicture().catch(e => said.push(e.name))");
+    assert_eq!(f.eval("told()"), "InvalidStateError");
+    assert!(f.host.borrow().pictures.is_empty());
+
+    let v = vnode(&f);
+    gesture(&mut f, v);
+    // (The gesture is used up.)
+    f.run("ask(); ask()");
+    assert_eq!(f.host.borrow().pictures, [Some(v)]);
+    assert!(f.eval("told()").starts_with("NotAllowedError: Must be"));
+    let shown = |width, height| PictureInPictureNews::Shown { width, height };
+    f.ctx.picture_in_picture(shown(400, 225));
+    assert_eq!(
+        f.eval("told()"),
+        "enter true true true 400 true,window 400x225"
+    );
+    assert_eq!(
+        f.eval("v.requestPictureInPicture() instanceof Promise"),
+        "true"
+    );
+    f.run("w.onresize = () => said.push('resize ' + w.width)");
+    f.ctx.picture_in_picture(shown(400, 225));
+    f.ctx.picture_in_picture(shown(320, 180));
+    assert_eq!(f.eval("told()"), "resize 320");
+
+    f.run("document.exitPictureInPicture().then(() => said.push('left'))");
+    assert_eq!(f.host.borrow().pictures, [Some(v), None]);
+    assert_eq!(f.eval("told()"), "leave true true true 0 false,left");
+
+    // Closed by the user, who wants no more of it.
+    f.run("v.muted = true; v.play()");
+    f.ctx.run_pending(Instant::now());
+    gesture(&mut f, v);
+    f.run("ask()");
+    f.ctx.picture_in_picture(shown(400, 225));
+    f.ctx.picture_in_picture(PictureInPictureNews::TogglePlay);
+    assert_eq!(f.eval("v.paused"), "true");
+    f.ctx.picture_in_picture(PictureInPictureNews::TogglePlay);
+    assert_eq!(f.eval("v.paused"), "false");
+    f.run("told()");
+    f.ctx
+        .picture_in_picture(PictureInPictureNews::Closed { pause: true });
+    assert_eq!(
+        f.eval("told() + ' ' + v.paused"),
+        "leave true true true 0 false true"
+    );
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// The attribute ends it, and a shadow tree shows only its host.
+#[test]
+fn picture_in_picture_ends_with_the_attribute() {
+    let media = FakeMedia::new();
+    loaded(&media);
+    let mut f = media_fixture(media.clone());
+    f.run(PICTURE);
+    let v = vnode(&f);
+    f.run(
+        "window.host = document.createElement('div'); document.body.append(host);
+         window.root = host.attachShadow({ mode: 'open' }); root.append(v);",
+    );
+    f.ctx.media_inserted(v);
+    f.ctx.run_pending(Instant::now());
+    gesture(&mut f, v);
+    f.run("ask()");
+    f.ctx.picture_in_picture(PictureInPictureNews::Shown {
+        width: 400,
+        height: 225,
+    });
+    assert_eq!(
+        f.eval(
+            "[document.pictureInPictureElement === host, root.pictureInPictureElement === v].join()"
+        ),
+        "true,true"
+    );
+    f.run("said.length = 0; v.disablePictureInPicture = true");
+    assert_eq!(f.eval("told()"), "leave true true true 0 false");
+    assert_eq!(f.host.borrow().pictures.last(), Some(&None));
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
 }

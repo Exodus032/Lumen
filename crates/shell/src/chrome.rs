@@ -263,6 +263,18 @@ impl ChromeLayout {
         }
     }
 
+    /// No tabs and no toolbar: a page has the whole screen.
+    pub fn none(width: f32) -> ChromeLayout {
+        ChromeLayout {
+            strip: Rect::ZERO,
+            omnibox: Rect::ZERO,
+            caption: CaptionLayout::new(0.0, 0.0),
+            shares: Vec::new(),
+            height: 0.0,
+            ..ChromeLayout::small(width, &LayoutOptions::default())
+        }
+    }
+
     fn small(width: f32, options: &LayoutOptions) -> ChromeLayout {
         let caption = CaptionLayout::new(width, TAB_STRIP_H);
         let title = (width - caption.reserved_width() - 12.0 - 8.0).max(0.0);

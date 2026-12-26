@@ -126,7 +126,9 @@ const TREE = Symbol('tree');
 const table = new Map();
 const weakIds = new Set();
 const listenerIds = new Set();
-let sweepDirty = false;
+let sweepDirty = false, sweepAll = false;
+// Detached nodes whose wrappers something holds until the next sweep.
+let held = [];
 let epoch = 0;
 const registry = new FinalizationRegistry(t => {
   const e = table.get(t.id);
@@ -227,7 +229,7 @@ function promote(ids) {
 function pin(id) {
   const e = table.get(id);
   const w = e && (e.s || e.r.deref());
-  if (w) { e.s = w; weakIds.delete(id); }
+  if (w) { e.s = w; weakIds.delete(id); held.push(id); }
 }
 // Whether leaving the page asks it first, as Rust knows it (`N.guard`).
 let guarded = false;
@@ -243,12 +245,12 @@ I.sweep = () => {
   const loose = [];
   for (const t of splitTrees) for (const w of t) { w[TREE] = undefined; loose.push(w); }
   splitTrees.clear();
-  const ids = [];
-  for (const [id, e] of table) if (e.s && id !== 0) ids.push(id);
-  const gone = ids.length ? N.unkeptAmong(ids) : ids;
+  const gone = N.unkept(held, sweepAll).filter(id => { const e = table.get(id); return !!(e && e.s); });
+  held = [];
+  sweepAll = false;
   for (const id of gone) {
-    const e = table.get(id);
     if (I.mediaRemoved) I.mediaRemoved(id);
+    const e = table.get(id);
     if (e && e.s) { loose.push(e.s); if (I.holdWatched) I.holdWatched(e.s); }
   }
   plant(loose);
@@ -258,7 +260,7 @@ I.sweep = () => {
   }
 };
 I.late = (chunk, name, arg) => { loadChunk(chunk); I[name](arg); };
-I.collect = () => { sweepDirty = true; I.sweep(); };
+I.collect = () => { sweepDirty = sweepAll = true; I.sweep(); };
 
 // ---------------------------------------------------------------------------
 // Mutation observers (script-originated mutations).
@@ -1309,8 +1311,8 @@ const docScope = d => nid(d);
 const findIn = (scope, tag) => { const r = N.byTag(scope, tag); return r.length ? wrap(r[0]) : null; };
 getters(Document.prototype, Object.assign({
   documentElement() { const c = N.elementChildIds(docScope(this)); return c.length ? wrap(c[0]) : null; },
-  head() { return findIn(docScope(this), 'head'); },
-  body: [function () { const s = docScope(this); const r = N.byTag(s, 'body'); if (r.length) return wrap(r[0]); const f = N.byTag(s, 'frameset'); return f.length ? wrap(f[0]) : null; }, function (v) {
+  head() { return wrap(N.docPart(docScope(this), true)); },
+  body: [function () { return wrap(N.docPart(docScope(this), false)); }, function (v) {
     const html = this.documentElement;
     if (!html) throw domErr('HierarchyRequestError');
     const old = this.body;
@@ -1716,7 +1718,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'worker Worker SharedWorker MessageChannel MessagePort BroadcastChannel;'
   + 'dom Attr NamedNodeMap DOMTokenList CSSStyleDeclaration DOMStringMap DOMRect DOMRectReadOnly DOMMatrix DOMMatrixReadOnly FontFace NodeFilter TreeWalker NodeIterator ToggleEvent DOMImplementation FontFaceSet DOMPoint DOMPointReadOnly DOMQuad CDATASection ProcessingInstruction;'
   + 'eme MediaKeySystemAccess MediaKeys MediaKeySession MediaKeyStatusMap MediaKeyMessageEvent MediaEncryptedEvent;'
-  + 'media MediaError MediaSource SourceBuffer SourceBufferList TimeRanges VideoPlaybackQuality;'
+  + 'media MediaError MediaSource PictureInPictureEvent PictureInPictureWindow SourceBuffer SourceBufferList TimeRanges VideoPlaybackQuality;'
   + 'forms RadioNodeList ValidityState;'
   + 'perm PermissionStatus Permissions MediaDevices MediaDeviceInfo InputDeviceInfo Notification Geolocation GeolocationPosition GeolocationCoordinates GeolocationPositionError ClipboardItem;'
   + 'win SnapEvent CompositionEvent DragEvent BeforeUnloadEvent FormDataEvent MediaQueryListEvent SecurityPolicyViolationEvent VisualViewport visualViewport Navigator PluginArray MimeTypeArray Plugin MimeType NavigatorUAData Screen Crypto Performance PerformanceEntry PerformanceMark PerformanceMeasure Storage MediaQueryList matchMedia localStorage sessionStorage screen crypto CSS structuredClone postMessage getSelection location history Location History WheelEvent PageTransitionEvent ProgressEvent MessageEvent SubmitEvent StorageEvent ClipboardEvent DataTransfer AnimationEvent TransitionEvent cookieStore CookieStore CookieChangeEvent ScreenOrientation SpeechSynthesis SpeechSynthesisUtterance speechSynthesis External external BarProp locationbar menubar personalbar scrollbars statusbar toolbar Clipboard StorageManager PerformanceNavigation NetworkInformation MediaMetadata MediaSession Lock LockManager UserActivation BatteryManager CredentialsContainer MediaCapabilities WakeLock Scheduling;'
@@ -1955,7 +1957,7 @@ Object.assign(I, {
   HTMLDocument, liveNodes, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, docScope, DocumentType, CharacterData, Text, setData, NodeList, HTMLCollection, liveList, epoch: () => epoch,
   // Saved before page scripts run: `pattern_matches` must not use page code.
   RE: RegExp, reExec: RegExp.prototype.exec,
-  dirty() { sweepDirty = true; },
+  dirty(id) { sweepDirty = true; if (id !== undefined) held.push(id); },
   handlerProxy, elementProto, NODE_TRAPS, Comment,
   loadChunk, lazyLayer, lateOwn, addTimer, addTask,
   watch(p) { p.then(null, report); },

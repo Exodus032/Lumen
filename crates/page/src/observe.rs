@@ -77,14 +77,7 @@ impl DocState {
         let nodes = query.targets.iter().map(|t| t.node).chain(root);
         self.with_boxes(nodes, |boxes, scene, st| {
             boxes.sights(scene, query, |node| {
-                let own = st.layout.document_rects_in(
-                    node,
-                    st.styles.get(node),
-                    st.viewport.scroll,
-                    &st.geometry,
-                );
-                let all = st.with_block_in_inline_boxes(node, own);
-                all.into_iter().reduce(|a, b| a.union(&b))
+                st.rects_now(node).into_iter().reduce(|a, b| a.union(&b))
             })
         })
     }

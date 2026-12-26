@@ -69,20 +69,44 @@ fn document_all_is_an_htmldda_object() {
 #[test]
 fn fullscreen_api_tracks_the_element_and_fires_changes() {
     let mut f = fixture();
-    f.run("window.__fs = 0; document.addEventListener('fullscreenchange', () => window.__fs++);");
+    f.run(
+        "window.said = []; const a = document.getElementById('a');
+         for (const type of ['fullscreenchange', 'fullscreenerror'])
+           document.addEventListener(type, e => said.push([type, e.target.id, e.isTrusted, document.fullscreenElement?.id].join(' ')));
+         window.ask = () => a.requestFullscreen().then(() => said.push('resolved'), e => said.push(e.name + ': ' + e.message));
+         window.told = () => said.splice(0).join();",
+    );
     assert_eq!(f.eval("document.fullscreenEnabled"), "true");
-    assert_eq!(f.eval("document.fullscreenElement"), "null");
+    f.run("ask()");
+    f.ctx.run_pending(Instant::now());
+    f.ctx.run_pending(Instant::now());
     assert_eq!(
-        f.eval("(document.getElementById('a').requestFullscreen(), document.fullscreenElement.id)"),
-        "a"
+        f.eval("told()"),
+        "TypeError: Permissions check failed,fullscreenerror a true "
     );
-    assert_eq!(
-        f.eval("document.getElementById('a').requestFullscreen() instanceof Promise"),
-        "true"
-    );
-    f.eval("document.exitFullscreen()");
-    assert_eq!(f.eval("document.fullscreenElement"), "null");
-    assert_eq!(f.eval("window.__fs"), "2");
+    let a = f.host.borrow().doc.element_by_id("a").expect("a");
+    let press = DomEvent {
+        event_type: "mousedown",
+        ..click(a)
+    };
+    f.ctx.dispatch_event(EventTarget::Node(a), &press);
+    // The page waits for the browser.
+    f.host.borrow_mut().fullscreen_waits = true;
+    f.run("ask()");
+    assert_eq!(f.eval("told() + document.fullscreenElement"), "null");
+    f.ctx.fullscreen(true, None);
+    assert_eq!(f.eval("told()"), "fullscreenchange a true a,resolved");
+    f.run("document.exitFullscreen().then(() => said.push('left'))");
+    assert_eq!(f.eval("told()"), "");
+    f.ctx.fullscreen(false, None);
+    assert_eq!(f.eval("told()"), "fullscreenchange a true ,left");
+    // Something in a frame has it.
+    f.ctx.fullscreen(true, Some(a));
+    assert_eq!(f.eval("told()"), "fullscreenchange a true a");
+    f.ctx.fullscreen(false, None);
+    f.run("told(); ask()");
+    f.ctx.fullscreen(false, None);
+    assert_eq!(f.eval("told()"), "TypeError: Permissions check failed");
 }
 
 #[test]

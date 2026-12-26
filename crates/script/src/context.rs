@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use lumen_common::dom::NodeId;
-use lumen_common::msg::{ConsoleLevel, Key, KeyEvent, MouseButton, NamedKey};
+use lumen_common::msg::{ConsoleLevel, Key, KeyEvent, MouseButton, NamedKey, PictureInPictureNews};
 use lumen_common::net::POLICY_REFUSAL;
 use lumen_common::patience;
 use lumen_common::script::{
@@ -31,8 +31,11 @@ use crate::worker::{FromWorker, PageEvent};
 /// The DOM/window prelude (see `prelude.js`).
 const PRELUDE: &str = include_str!("prelude.js");
 /// The prelude without comments and indentation, built once per process.
-static PRELUDE_MIN: LazyLock<String> =
-    LazyLock::new(|| natives::minify(&natives::without_lazy_globals(PRELUDE)));
+static PRELUDE_MIN: LazyLock<(String, (usize, u64))> = LazyLock::new(|| {
+    let text = natives::minify(&natives::without_lazy_globals(PRELUDE));
+    let id = crate::code::id_of(&text);
+    (text, id)
+});
 /// The chunk defining each lazy global of the window.
 pub(crate) static LAZY_GLOBALS: LazyLock<std::collections::HashMap<&str, &str>> =
     LazyLock::new(|| natives::lazy_globals(PRELUDE));
@@ -477,14 +480,13 @@ impl JsContext {
                 let code = crate::code::cache(&shared);
                 n.set("primordials", natives::primordials(&ctx, code)?)?;
                 ctx.globals().set("__lumenNatives", n)?;
-                let i = Object::from_value(crate::code::run_own(
-                    &ctx,
-                    code,
-                    "prelude",
-                    PRELUDE_MIN.as_str(),
-                    true,
-                    None,
-                )?)?;
+                let prelude = crate::code::OwnFile {
+                    name: "prelude",
+                    id: PRELUDE_MIN.1,
+                    text: &|| PRELUDE_MIN.0.as_str().into(),
+                    strict: true,
+                };
+                let i = Object::from_value(prelude.run(&ctx, code, None)?)?;
                 natives::sync_policies(&ctx, &shared);
                 let enforced = shared.with_doc(|d| shared.trusted.of(d).required_by.is_some());
                 if enforced {
@@ -1301,7 +1303,10 @@ fn eval_stripped<'js>(
 /// owned by the caller (consumed by [`run_bytecode`]); on failure the
 /// exception is pending in `ctx`.
 #[allow(unsafe_code)]
-fn read_bytecode(ctx: &Ctx<'_>, bytes: &[u8]) -> rquickjs::Result<rquickjs::qjs::JSValue> {
+pub(crate) fn read_bytecode(
+    ctx: &Ctx<'_>,
+    bytes: &[u8],
+) -> rquickjs::Result<rquickjs::qjs::JSValue> {
     use rquickjs::qjs;
     // SAFETY: `ctx` is live and its runtime lock held (inside
     // `Context::with`). `bytes` is bytecode QuickJS wrote: in this runtime,
@@ -1999,6 +2004,26 @@ impl ScriptContext for JsContext {
         });
     }
 
+    fn fullscreen(&mut self, on: bool, frame: Option<NodeId>) {
+        self.run(|ctx, i| {
+            let frame = frame.map(|n| n.index() as u32);
+            let answer: Vec<u32> = [u32::from(on)].into_iter().chain(frame).collect();
+            self.call::<_, ()>(ctx, i, "late", ("dom", "fullscreenTold", answer));
+        });
+    }
+
+    fn picture_in_picture(&mut self, news: PictureInPictureNews) {
+        let news: Vec<u32> = match news {
+            PictureInPictureNews::Shown { width, height } => vec![0, width, height],
+            PictureInPictureNews::Refused => vec![1],
+            PictureInPictureNews::Closed { pause } => vec![2, pause.into()],
+            PictureInPictureNews::TogglePlay => vec![3],
+        };
+        self.run(|ctx, i| {
+            self.call::<_, ()>(ctx, i, "late", ("media", "pictureNews", news));
+        });
+    }
+
     fn layout_changed(&mut self) {
         let marquees = self.shared.host.borrow().document().has_marquee();
         if marquees {
@@ -2409,6 +2434,7 @@ impl ScriptContext for JsContext {
             MediaControl::VolumeBy(change) => (5u8, change),
             MediaControl::ToggleFullscreen => (6u8, 0.0),
             MediaControl::NextCaptions => (7u8, 0.0),
+            MediaControl::TogglePicture => (8u8, 0.0),
         };
         let raw = element.index() as u32;
         self.run(|ctx, i| {
