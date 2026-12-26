@@ -1145,12 +1145,13 @@ impl TabManager {
         t.session.current_mut().scroll = t.scroll;
         t.close_popup();
         t.bubble = None;
-        if !t.watched {
-            t.send(EngineCommand::SetVisible(false));
-        }
+        // (`blur` comes before `visibilitychange`, as in Chrome.)
         if t.sent_focus == Some(true) {
             t.sent_focus = Some(false);
             t.send(EngineCommand::SetFocus(false));
+        }
+        if !t.watched {
+            t.send(EngineCommand::SetVisible(false));
         }
         if !t.watched {
             t.frame = None;
@@ -2698,6 +2699,9 @@ impl TabManager {
             }
             EngineEvent::CloseWindow => {
                 // (Its page is hidden first, as in Chrome.)
+                if t.sent_focus.take() == Some(true) {
+                    t.send(EngineCommand::SetFocus(false));
+                }
                 t.send(EngineCommand::SetVisible(false));
                 self.remove_tab(idx, now, true);
                 true

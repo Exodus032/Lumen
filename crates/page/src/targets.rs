@@ -171,7 +171,11 @@ impl DocState {
     /// does not exist is the caller's to make.
     pub(crate) fn navigate_named(&mut self, url: Option<Url>, target: &str) -> Targeted {
         if self.dismissed() {
-            return Targeted::Refused;
+            // (It may still have a window there is.)
+            return match self.aim(target, None) {
+                Ok(Found::Context(to)) if url.is_none() => Targeted::Context(to),
+                _ => Targeted::Refused,
+            };
         }
         if self.awaits_frame(target) {
             if let Some(url) = url {

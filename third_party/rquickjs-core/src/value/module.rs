@@ -297,6 +297,19 @@ impl<'js> Module<'js, Declared> {
             | flags;
 
         let module_val = unsafe { ctx.eval_raw(source, name.as_c_str(), flag as i32)? };
+        // SAFETY: an owned module value or the exception marker.
+        unsafe { Self::from_value(ctx, module_val) }
+    }
+
+    /// The module a function of QuickJS returned.
+    ///
+    /// # Safety
+    /// `module_val` must be an owned module value of `ctx` that is declared
+    /// but not linked, or the exception marker.
+    pub unsafe fn from_value(
+        ctx: Ctx<'js>,
+        module_val: qjs::JSValue,
+    ) -> Result<Module<'js, Declared>> {
         let module_val = unsafe { ctx.handle_exception(module_val)? };
         debug_assert_eq!(qjs::JS_TAG_MODULE, unsafe {
             qjs::JS_VALUE_GET_TAG(module_val)
@@ -311,6 +324,11 @@ impl<'js> Module<'js, Declared> {
         // holds an extra reference that we must release.
         unsafe { qjs::JS_FreeValue(ctx.as_ptr(), module_val) };
         unsafe { Ok(Module::from_ptr(ctx, module_ptr)) }
+    }
+
+    /// The module as QuickJS knows it; it belongs to its context.
+    pub fn as_raw(&self) -> *mut qjs::JSModuleDef {
+        self.ptr.as_ptr()
     }
 
     /// Declare a rust native module but don't evaluate it.

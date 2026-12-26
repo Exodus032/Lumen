@@ -1659,6 +1659,24 @@ impl Selector {
         key
     }
 
+    /// The tags the subject has one of, when an `:is()` of it says so.
+    pub fn subject_tags(&self) -> Option<Vec<&str>> {
+        self.compounds[0].iter().find_map(|s| {
+            let Simple::Is(list) = s else { return None };
+            let mut tags = Vec::with_capacity(list.len());
+            for sel in list {
+                let tag = sel.compounds[0].iter().find_map(|s| match s {
+                    Simple::Tag { lower, .. } => Some(&**lower),
+                    _ => None,
+                })?;
+                if !tags.contains(&tag) {
+                    tags.push(tag);
+                }
+            }
+            (!tags.is_empty()).then_some(tags)
+        })
+    }
+
     /// True if the selector can never match (e.g. an unsupported
     /// pseudo-element or state).
     pub fn never_matches(&self) -> bool {

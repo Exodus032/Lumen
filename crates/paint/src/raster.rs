@@ -3192,6 +3192,11 @@ impl Ctx<'_> {
         if rect.is_empty() || !opacity.is_finite() || opacity <= 0.0 {
             return;
         }
+        // (Whoever asks a surface for its picture says that somebody looks:
+        // a decoder would run for a video far below the screen.)
+        if self.map(rect).bounds().intersect(clip.rect).is_empty() {
+            return;
+        }
         let fitted = |(width, height): (u32, u32)| {
             object_fit_rect(*rect, (width as f32, height as f32), fit, position)
         };
@@ -3252,15 +3257,18 @@ impl Ctx<'_> {
             Color::rgba(0, 0, 0, alpha(150.0)),
             &CornerRadii::ZERO,
         );
-        let white = Color::rgba(255, 255, 255, alpha(235.0));
         let dim = Color::rgba(255, 255, 255, alpha(110.0));
+        let white = match state.idle {
+            true => dim,
+            false => Color::rgba(255, 255, 255, alpha(235.0)),
+        };
         // The progress and volume sliders, filled up to their value.
         let played = if state.duration.is_finite() && state.duration > 0.0 {
             (state.position / state.duration).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
-        let loud = if state.muted {
+        let loud = if state.muted || state.idle {
             0.0
         } else {
             state.volume.clamp(0.0, 1.0) as f32
@@ -3275,6 +3283,9 @@ impl Ctx<'_> {
             let filled = Rect::new(track.x, track.y, track.width * fraction, track.height);
             if filled.width > 0.0 {
                 self.rect(clip, &filled, white, &CornerRadii::ZERO);
+            }
+            if state.idle {
+                continue;
             }
             let knob = Rect::new(track.x + track.width * fraction - 3.0, cy - 3.0, 6.0, 6.0);
             self.rect(clip, &knob, white, &CornerRadii::uniform(3.0));

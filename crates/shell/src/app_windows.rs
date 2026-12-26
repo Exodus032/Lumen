@@ -510,7 +510,7 @@ impl Browser {
         let from = opener.window_place();
         let cascade = (f64::from(CASCADE) * scale).round() as i32;
         let wanted = app_small::place(shape, from, opener.page_viewport(), (scale, zoom), cascade);
-        let area = sys::work_area(from.x, from.y);
+        let area = sys::work_area(from);
         let place = match area {
             Some(area) => app_small::fit(wanted, area, app_small::smallest(scale)),
             None => wanted,

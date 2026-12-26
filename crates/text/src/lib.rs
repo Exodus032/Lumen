@@ -75,7 +75,6 @@ mod raster;
 pub mod webfont;
 
 use std::borrow::Cow;
-use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
@@ -258,7 +257,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn shape_hash(text: &str, font: &FontDescriptor, direction: Direction) -> u64 {
-    let mut hasher = DefaultHasher::new();
+    let mut hasher = lumen_common::hash::QuickHasher::default();
     text.hash(&mut hasher);
     font.families.hash(&mut hasher);
     font.size.to_bits().hash(&mut hasher);

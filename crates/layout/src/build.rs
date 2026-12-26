@@ -629,7 +629,8 @@ impl<'a> Builder<'a> {
                     // (Only what it shows has a ratio.)
                     ratio: natural.is_none().then_some(0.0),
                     natural: natural.or(Some((300.0, 150.0))),
-                    video,
+                    video: video
+                        .or_else(|| e.has_attr("controls").then(lumen_common::media::no_source)),
                     controls: match e.attr("controls") {
                         Some(_) => ControlsBar::of_video(self.doc, id),
                         None => ControlsBar::None,
@@ -646,7 +647,7 @@ impl<'a> Builder<'a> {
                     image: None,
                     natural: Some((300.0, 54.0)),
                     ratio: Some(0.0),
-                    video,
+                    video: Some(video.unwrap_or_else(lumen_common::media::no_source)),
                     controls: ControlsBar::Audio,
                 });
             }
