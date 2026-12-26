@@ -1434,7 +1434,7 @@ const syncFrames = () => {
 // elements called `k` now, found below `Window.prototype`.
 const windowNamed = I.windowNamed = k => {
   // (A frame since the last sync.)
-  if (toIndex(k) >= 0) { syncFrames(); return hasOwn(G, k) ? G[k] : undefined; }
+  if (typeof k === 'string' && `${k >>> 0}` === k) { syncFrames(); if (hasOwn(G, k)) return G[k]; }
   const found = typeof k === 'string' && k !== '' ? N.windowNamed(k) : null;
   if (found === null) return undefined;
   if (found[0]) return frameWin({ element: found[1] });
@@ -1858,7 +1858,7 @@ const lateMember = k => { loadChunk('util'); return I.lateMember(k); };
   const lazyOf = N.lazyOf;
   // (null: neither the name of a lazy global nor maybe of an element.)
   // (A digit starts the number of a frame.)
-  const lazy = k => typeof k !== 'string' ? null : (k.charCodeAt(0) ^ 48) < 10 ? undefined : lazyOf(k);
+  const lazy = k => typeof k !== 'string' ? null : k[0] >= '0' && k[0] <= '9' ? undefined : lazyOf(k);
   Object.setPrototypeOf(Window.prototype, N.markLink(new Proxy(properties, {
     // Also after the chunk loaded: other window-like objects (another
     // realm's stand-ins for this window, `e.source` of a frame's message)
