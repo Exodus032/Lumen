@@ -3245,6 +3245,7 @@ fn absolute_box_overflows_its_containing_block_not_a_static_scroller() {
         "footer" => {
             s.position = Position::Absolute;
             s.inset.top = px(100.0);
+            s.width = px(20.0);
             s.height = px(60.0);
         }
         _ => {}

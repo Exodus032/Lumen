@@ -55,7 +55,7 @@ use crate::keyframes::{ANIMATION_LONGHANDS, Keyframe, TRANSITION_LONGHANDS};
 use crate::motion::{Effect, End, MOp, Motion, MotionProp, MotionValue, Subject, transform_reach};
 
 use crate::customs::CustomMap;
-use crate::deps::{D_SELF, D_SUBTREE, Invalidation, invalidate};
+use crate::deps::{D_SELF, D_SUBTREE, HasAnswers, Invalidation, invalidate};
 use crate::gradient::{KindSpec, RadialSizeSpec};
 use crate::grid::{GridAreas, GridNames, TrackItem, TrackList, TrackSpec};
 use crate::hints::{meta_color_scheme_key, presentational_hints};
@@ -277,6 +277,7 @@ struct DocCache {
     /// Elements whose style reads their attributes or their place among
     /// their siblings (`attr()`, `sibling-index()`).
     tree_deps: HashSet<NodeId>,
+    has_answers: HasAnswers,
 }
 
 impl DocCache {
@@ -299,6 +300,7 @@ impl DocCache {
             container_sizes: input.container_sizes.clone(),
             svg_filters: Vec::new(),
             tree_deps: HashSet::new(),
+            has_answers: HasAnswers::default(),
         }
     }
 
@@ -468,6 +470,7 @@ pub(crate) fn run(
         (Some(ch), Some(mut old)) => {
             let (groups, scopes) = scope_groups(input, quirks, &mut old.groups);
             let same = old.sheets == sheet_key(sheets);
+            let mut answers = std::mem::take(&mut old.has_answers);
             let diff = match mode {
                 Mode::Sheets(_) if !same => old.diff(sheets),
                 _ if same => Some((Vec::new(), Vec::new())),
@@ -489,7 +492,7 @@ pub(crate) fn run(
                         dep_sheets.extend((0..g.keep.len() as u32).map(|i| g.sheet(i)));
                     }
                     steps.lap("rules");
-                    let inv = invalidate(doc, &dep_sheets, ch);
+                    let inv = invalidate(doc, &dep_sheets, ch, &mut answers);
                     steps.lap("invalidation");
                     drop(dep_sheets);
                     // The base URL moves only with `<base>` or the
@@ -517,6 +520,7 @@ pub(crate) fn run(
                         *any |= mark_svg_filters(doc, styles, &old.svg_filters, m);
                         *any |= mark_tree_deps(doc, ch, &old.tree_deps, m);
                     }
+                    old.has_answers = answers;
                     if same && marks.as_ref().is_some_and(|(_, any)| !any) {
                         old.groups = groups;
                         old.scopes = scopes;
@@ -610,11 +614,13 @@ pub(crate) fn run(
         container_sizes,
         mut svg_filters,
         mut tree_deps,
+        mut has_answers,
     } = cache;
     if force_all {
         store.clear();
         aux_deps.clear();
         tree_deps.clear();
+        has_answers = HasAnswers::default();
     }
     let mut motion = carried.unwrap_or(motion);
     motion.now = motion_now();
@@ -902,6 +908,7 @@ pub(crate) fn run(
         },
         svg_filters,
         tree_deps,
+        has_answers,
     }));
     damage
 }
@@ -7977,6 +7984,7 @@ mod tests {
 
     use super::*;
     use crate::CssEngine;
+    use lumen_common::dom::Attribute;
     use lumen_common::style::{MotionChange, MotionEvent};
 
     const CSS: &str = "
@@ -8263,6 +8271,79 @@ mod tests {
         f.doc.set_attribute(root, "class", "");
         f.restyle(&mut map);
         f.assert_fresh(&map);
+    }
+
+    /// `body:has(.x) *` styles everything another way only when its answer
+    /// changes, not whenever a node comes or goes (GitHub, CKEditor).
+    #[test]
+    fn has_answers_are_remembered() {
+        let mut f = Fixture::new();
+        let base = Url::parse("https://example.com/").unwrap();
+        let css = "body:has(.modal) * { color: red }";
+        f.sheets = vec![f.engine.parse_stylesheet(css, &base, &[])];
+        let mut map = f.compute();
+        let (spans, body) = (f.spans(), f.doc.children(f.root()).nth(1).unwrap());
+        let grow = |f: &mut Fixture, class: &str| {
+            let el = f.doc.create_element("p", vec![Attribute::new("class", class)]);
+            f.doc.append_child(body, el);
+            el
+        };
+        grow(&mut f, "x");
+        f.restyle(&mut map);
+        styled();
+        grow(&mut f, "x");
+        f.restyle(&mut map);
+        let n = styled();
+        assert!(n <= 3, "{n} elements restyled");
+        let modal = grow(&mut f, "modal");
+        f.restyle(&mut map);
+        assert!(styled() > 400);
+        f.assert_fresh(&map);
+        f.doc.detach(modal);
+        f.restyle(&mut map);
+        f.assert_fresh(&map);
+        // Whatever happens in whatever order, together or not.
+        let css = "body:has(.modal) * { color: red } div:has(+ .b) span { top: 1px }
+            div.a:has(.b) span { left: 2px } div:not(:has(.a)) > span { right: 3px }
+            html:has(span:nth-child(2)) .c { width: 4px }";
+        f.sheets = vec![f.engine.parse_stylesheet(css, &base, &[])];
+        let mut map = f.compute();
+        let mut seed = 7u32;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as usize % n
+        };
+        let mut away: Vec<NodeId> = Vec::new();
+        for step in 0..400 {
+            let span = spans[next(6)];
+            let el = match (next(2), f.doc.node(span).parent()) {
+                (1, Some(div)) if div != body => div,
+                _ => span,
+            };
+            match next(5) {
+                0 if f.doc.node(el).parent().is_some() => {
+                    f.doc.detach(el);
+                    away.push(el);
+                }
+                1 if !away.is_empty() => {
+                    let back = away.swap_remove(next(away.len()));
+                    let to = f.doc.node(spans[next(6)]).parent().filter(|&d| d != back);
+                    let inside = to.filter(|&d| !f.doc.ancestors(d).any(|a| a == back));
+                    f.doc.append_child(inside.unwrap_or(body), back);
+                }
+                _ => {
+                    let class = ["", "a", "b", "a b", "c", "modal"][next(6)];
+                    f.doc.set_attribute(el, "class", class);
+                }
+            }
+            if next(3) > 0 {
+                f.restyle(&mut map);
+                let fresh = f.compute();
+                for id in f.doc.ids().filter(|&id| f.doc.is_connected(id)) {
+                    assert_eq!(map.get(id), fresh.get(id), "{id:?} at step {step}");
+                }
+            }
+        }
     }
 
     #[test]

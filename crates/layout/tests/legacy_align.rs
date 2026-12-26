@@ -210,3 +210,29 @@ fn positioned_button_with_a_ratio() {
     assert_eq!(page.rect("b").width, 300.0);
     assert_eq!(page.rect("b").height, 150.0);
 }
+
+/// The limits of a flex item do not count its margins (the pictures of
+/// Google's consent windows were squeezed).
+#[test]
+fn margins_are_outside_the_limits_of_flex_items() {
+    let page = load(
+        "<!DOCTYPE html><div id=c style='display: flex; flex-direction: column; width: 300px'>\
+         <div id=i style='max-height: 64px; min-height: 40px; margin: 12px 0'>\
+         <p style='height: 60px; margin: 0'></p></div></div>",
+    );
+    assert_eq!(page.rect("i").height, 60.0);
+    assert_eq!(page.rect("c").height, 84.0);
+}
+
+/// Boxes without an area do not make the page scroll (livescore.com).
+#[test]
+fn empty_boxes_add_no_overflow() {
+    let page = |size: &str| {
+        load(&format!(
+            "<!DOCTYPE html><body style='margin: 0'><div style='position: absolute; left: 1340px; {size}'></div>"
+        ))
+    };
+    assert_eq!(page("width: 0; height: 40px").tree.document_size.width, 1280.0);
+    assert_eq!(page("width: 30px; height: 0").tree.document_size.width, 1280.0);
+    assert_eq!(page("width: 9px; height: 9px").tree.document_size.width, 1349.0);
+}

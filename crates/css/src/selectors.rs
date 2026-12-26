@@ -175,7 +175,7 @@ fn mentions_host(s: &Simple) -> bool {
 /// Whether a simple selector contains `:has()` anywhere (directly or inside
 /// `:not()`/`:is()`/`:nth-child(… of S)`/…), so whether its match can have
 /// been changed by a change inside that `:has()`.
-fn mentions_has(s: &Simple) -> bool {
+pub(crate) fn mentions_has(s: &Simple) -> bool {
     let in_list = |l: &[Selector]| {
         l.iter()
             .any(|sel| sel.compounds.iter().flatten().any(mentions_has))

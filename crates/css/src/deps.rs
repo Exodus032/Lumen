@@ -35,7 +35,7 @@ use crate::grid::{GridLineSpec, TrackList};
 use crate::hints::{HINT_ATTRS, SVG_HINT_ATTRS, TABLE_CELL_HINT_ATTRS};
 use crate::index::{PreHashed, key};
 use crate::properties::Value;
-use crate::selectors::{AttrSel, Combinator, MatchCtx, Selector, Simple, attr_value_matches};
+use crate::selectors::{AttrSel, Combinator, MatchCtx, Selector, Simple, attr_value_matches, mentions_has};
 use crate::sheet::{Sheet, StyleRule};
 
 /// Position flags: how a change to a key on element `E` can affect matching.
@@ -1138,8 +1138,72 @@ thread_local! {
 /// non-subject compound.
 type HasAncKey = (usize, u32, u32, u32);
 
+/// What the `:has()`s in non-subject compounds said when styles were last
+/// computed, by the element they were asked of. A change that leaves the
+/// answer as it was styles no element another way (`body:has(.modal) *` is
+/// asked for every node that comes or goes).
+#[derive(Default)]
+pub(crate) struct HasAnswers {
+    /// The sheets (by address) the keys are of.
+    sheets: Vec<usize>,
+    by_anchor: HashMap<NodeId, HashMap<HasAncKey, bool>>,
+}
+
+impl HasAnswers {
+    const MAX_ANCHORS: usize = 4096;
+
+    /// Forget what is not known any more: other sheets, elements that were
+    /// not in the document or are others now.
+    fn refresh(&mut self, doc: &Document, sheets: &[&Sheet], changes: &ChangeLog) {
+        let same = self.sheets.len() == sheets.len()
+            && (self.sheets.iter())
+                .zip(sheets)
+                .all(|(&old, &new)| old == std::ptr::from_ref(new) as usize);
+        if !same || self.by_anchor.len() > Self::MAX_ANCHORS {
+            self.by_anchor.clear();
+            self.sheets.clear();
+            self.sheets
+                .extend(sheets.iter().map(|&s| std::ptr::from_ref(s) as usize));
+        }
+        if self.by_anchor.is_empty() {
+            return;
+        }
+        let new: HashSet<NodeId> = (changes.changes.iter())
+            .filter_map(|c| match c {
+                DomChange::Inserted { node } | DomChange::Recycled { node } => Some(*node),
+                _ => None,
+            })
+            .collect();
+        if !new.is_empty() {
+            self.by_anchor
+                .retain(|a, _| !new.contains(a) && !doc.ancestors(*a).any(|p| new.contains(&p)));
+        }
+    }
+}
+
+/// The `:has()`s of a compound, if nothing else of it mentions one.
+fn has_part(compound: &[Simple]) -> Option<Vec<Simple>> {
+    let only = |list: &[Selector]| {
+        list.iter().all(|s| {
+            s.compounds.len() == 1 && s.compounds[0].iter().all(|s| matches!(s, Simple::Has(_)))
+        })
+    };
+    let mut part = Vec::new();
+    for s in compound {
+        match s {
+            Simple::Has(_) => part.push(s.clone()),
+            Simple::Not(list) if only(list) => part.push(s.clone()),
+            s if mentions_has(s) => return None,
+            _ => {}
+        }
+    }
+    (!part.is_empty()).then_some(part)
+}
+
 /// What such a selector says whatever changed, and where its subjects are.
 struct HasAncSel {
+    /// [`has_part`] of the anchors' compound.
+    has: Option<Vec<Simple>>,
     subject: Vec<Simple>,
     /// The compound of the anchors; `None`: inside an `:is()`, so the
     /// anchor may be anywhere.
@@ -1169,12 +1233,18 @@ struct Marker<'a> {
     /// Those selectors, prepared, and the subtrees to search for their
     /// subjects ([`Marker::mark_below`]).
     has_ancs: HashMap<HasAncKey, HasAncSel>,
+    answers: &'a mut HasAnswers,
     marks: Vec<u8>,
     any: bool,
 }
 
 impl<'a> Marker<'a> {
-    fn new(doc: &'a Document, sheets: &'a [&'a Sheet], changed: Changed) -> Marker<'a> {
+    fn new(
+        doc: &'a Document,
+        sheets: &'a [&'a Sheet],
+        changed: Changed,
+        answers: &'a mut HasAnswers,
+    ) -> Marker<'a> {
         let quirks = doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks;
         let anchors = Hit {
             pos: pos::SELF,
@@ -1200,6 +1270,7 @@ impl<'a> Marker<'a> {
             cache: RelaxCache::default(),
             expanded: HashSet::new(),
             has_ancs: HashMap::new(),
+            answers,
             marks: vec![0; doc.len()],
             any: false,
         }
@@ -1407,7 +1478,9 @@ impl<'a> Marker<'a> {
             // `combinators[ci - 1]` connects the anchor to its right.
             let ci = r.compound as usize;
             let combinator = ci.checked_sub(1).and_then(|i| sel.combinators.get(i));
+            let whole = &h.sheet.rules[r.rule as usize].selectors[r.sel as usize];
             let prepared = HasAncSel {
+                has: whole.compounds.get(ci).and_then(|c| has_part(c)),
                 subject: settled(&sel.compounds[0]),
                 anchor: sel.compounds.get(ci).map(|c| settled(c)),
                 combinator: combinator.copied(),
@@ -1430,7 +1503,7 @@ impl<'a> Marker<'a> {
                 if !self.expanded.insert((key, a)) {
                     break;
                 }
-                self.has_anc_anchor(a, &mut sel);
+                self.has_anc_anchor(a, key, &mut sel);
                 // A `:has(+ …)`/`:has(~ …)` inner selector can also anchor
                 // on a preceding sibling of an ancestor; a descendant one
                 // only on the ancestors themselves.
@@ -1439,7 +1512,7 @@ impl<'a> Marker<'a> {
                     if !self.expanded.insert((key, b)) {
                         break;
                     }
-                    self.has_anc_anchor(b, &mut sel);
+                    self.has_anc_anchor(b, key, &mut sel);
                     before = doc.node(b).prev_sibling();
                 }
             }
@@ -1449,12 +1522,23 @@ impl<'a> Marker<'a> {
 
     /// Mark the subjects next to `a`, if it can be an anchor of `sel`, and
     /// note where others are.
-    fn has_anc_anchor(&mut self, a: NodeId, sel: &mut HasAncSel) {
+    fn has_anc_anchor(&mut self, a: NodeId, key: HasAncKey, sel: &mut HasAncSel) {
         let doc = self.doc;
         if !doc.node(a).is_element()
             || !(sel.anchor.as_ref()).is_some_and(|c| self.mctx.match_compound(c, a))
         {
+            // (Nobody asks its `:has()`.)
+            if let Some(known) = self.answers.by_anchor.get_mut(&a) {
+                known.remove(&key);
+            }
             return;
+        }
+        if let Some(has) = &sel.has {
+            let now = self.mctx.match_compound(has, a);
+            let known = self.answers.by_anchor.entry(a).or_default();
+            if known.insert(key, now) == Some(now) {
+                return;
+            }
         }
         match sel.combinator {
             Some(Combinator::Child) if sel.direct => {
@@ -1637,9 +1721,16 @@ impl<'a> Marker<'a> {
 
 /// Elements invalidated by `changes` under `sheets` (all sheets, whatever
 /// their media: conservative).
-pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog) -> Invalidated {
+pub(crate) fn invalidate(
+    doc: &Document,
+    sheets: &[&Sheet],
+    changes: &ChangeLog,
+    answers: &mut HasAnswers,
+) -> Invalidated {
     let mut head = false;
+    answers.refresh(doc, sheets, changes);
     if changes.overflowed {
+        *answers = HasAnswers::default();
         return Invalidated {
             inv: Invalidation::Full,
             head,
@@ -1649,7 +1740,7 @@ pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog)
         inv: Invalidation::Full,
         head,
     };
-    let mut m = Marker::new(doc, sheets, Changed::of(doc, changes));
+    let mut m = Marker::new(doc, sheets, Changed::of(doc, changes), answers);
     let empty = m.any_sheet(|d| !d.empty.is_empty());
     let has = m.any_sheet(|d| d.has);
     let dir_pseudo = m.any_sheet(|d| d.dir_pseudo);
