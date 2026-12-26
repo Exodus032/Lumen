@@ -20,6 +20,19 @@ use lumen_common::{Origin, Point, Url, site};
 use crate::engine::{Outbox, Waker};
 use crate::host::{HostLink, Reservation};
 
+/// The value of a header without its parameters.
+fn token<'a>(response: &'a Response, name: &str) -> &'a str {
+    let value = response.header(name).unwrap_or_default();
+    value.split(';').next().unwrap_or_default().trim()
+}
+
+/// Whether `Cross-Origin-Embedder-Policy` asks for nothing but what agrees to
+/// be embedded.
+pub(crate) fn embeds_carefully(response: &Response) -> bool {
+    let policy = token(response, "cross-origin-embedder-policy");
+    matches!(policy, "require-corp" | "credentialless")
+}
+
 /// `Cross-Origin-Opener-Policy`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum OpenerPolicy {
@@ -41,16 +54,9 @@ impl OpenerPolicy {
         if response.url.scheme() != "https" && !(response.url.scheme() == "http" && local) {
             return OpenerPolicy::UnsafeNone;
         }
-        let token = |name: &str| {
-            let value = response.header(name).unwrap_or_default();
-            let token = value.split(';').next().unwrap_or_default();
-            token.trim().to_owned()
-        };
-        match token("cross-origin-opener-policy").as_str() {
-            "same-origin" => match token("cross-origin-embedder-policy").as_str() {
-                "require-corp" | "credentialless" => OpenerPolicy::SameOriginIsolated,
-                _ => OpenerPolicy::SameOrigin,
-            },
+        match token(response, "cross-origin-opener-policy") {
+            "same-origin" if embeds_carefully(response) => OpenerPolicy::SameOriginIsolated,
+            "same-origin" => OpenerPolicy::SameOrigin,
             "same-origin-allow-popups" => OpenerPolicy::AllowPopups,
             "noopener-allow-popups" => OpenerPolicy::NoopenerAllowPopups,
             _ => OpenerPolicy::UnsafeNone,

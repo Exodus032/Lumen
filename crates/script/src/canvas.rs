@@ -129,6 +129,7 @@ fn in_transit() -> MutexGuard<'static, HashMap<String, Surface>> {
 /// Nobody will receive the surface sent under `ticket`.
 pub(crate) fn discard(ticket: &str) {
     crate::codecs::discard(ticket);
+    crate::wasm::discard(ticket);
     let surface = in_transit().remove(ticket);
     if let Some(surface) = surface.filter(|s| s.owned) {
         surface.canvas.release(surface.handle);

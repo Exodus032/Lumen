@@ -406,7 +406,20 @@ impl Engine {
             origin,
             sandbox,
             policy,
+            isolated: false,
         }
+    }
+
+    /// Whether the document of `response` is `crossOriginIsolated`.
+    fn isolates(&self, response: &Response, own: &DocSecurity) -> bool {
+        let Some(frame) = &self.frame_parent else {
+            return OpenerPolicy::of_response(response) == OpenerPolicy::SameOriginIsolated;
+        };
+        // (Frames of other origins would need `allow`, and to agree.)
+        let parent = &frame.container.parent;
+        parent.isolated
+            && parent.origin == own.origin
+            && (response.url.scheme() == "about" || crate::group::embeds_carefully(response))
     }
 
     /// Request the document of a navigation; [`Self::advance_load`] takes it
@@ -786,8 +799,9 @@ impl Engine {
             _ => None,
         };
         let restrictions = csp.as_ref().map_or(Sandbox::NONE, Csp::sandbox);
-        let security =
+        let mut security =
             self.document_security(&final_url, &initiator, policy.as_deref(), restrictions);
+        security.isolated = self.isolates(&response, &security);
         if let Initiator::Origin(source) = &initiator
             && source.origin != security.origin
             && kind == LoadKind::Normal
@@ -1231,6 +1245,7 @@ impl Engine {
             policy: PermissionsPolicy::top_level(&origin, None),
             sandbox: Sandbox::NONE,
             origin,
+            isolated: false,
         }));
         let title = doc.title();
         if let Some(title) = &title {

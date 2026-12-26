@@ -19,6 +19,8 @@ pub struct DocSecurity {
     pub origin: Origin,
     pub sandbox: Sandbox,
     pub policy: PermissionsPolicy,
+    /// `crossOriginIsolated`: it may share memory with its workers.
+    pub isolated: bool,
 }
 
 impl DocSecurity {
@@ -29,6 +31,7 @@ impl DocSecurity {
             policy: PermissionsPolicy::top_level(&origin, None),
             sandbox: Sandbox::NONE,
             origin,
+            isolated: false,
         }
     }
 }
@@ -379,6 +382,7 @@ mod tests {
             origin: origin.clone(),
             sandbox: Sandbox::NONE,
             policy: PermissionsPolicy::top_level(&origin, header),
+            isolated: false,
         };
         let has = |p: &PermissionsPolicy| p.allows_feature(UNLOAD).unwrap();
         assert!(!has(&top(None).policy) && !has(&top(Some("unload=()")).policy));

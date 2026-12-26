@@ -366,8 +366,8 @@ lazy('uadata', 'NavigatorUAData');
 lazy('violation', 'SecurityPolicyViolationEvent');
 lazy('trustedtypes', 'trustedTypes TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory');
 I.cspViolation = (_, init) => { loadChunk('violation'); I.violationEvent(G, init); };
-// (The engine's own versions would hide the scope's; without cross-origin
-// isolation there is no `SharedArrayBuffer`.)
+// (The engine's own versions would hide the scope's; `SharedArrayBuffer` comes back
+// where there is cross-origin isolation.)
 for (const k of ['performance', 'queueMicrotask', 'atob', 'btoa', 'navigator', 'SharedArrayBuffer']) delete G[k];
 // The page chunks the parts come from read the document's timings here.
 const timeOrigin = Date.now() - W.now();
@@ -546,7 +546,7 @@ getters(SCOPE, {
   location() { return location; },
   navigator() { return navigator; },
   isSecureContext() { return meta[7]; },
-  crossOriginIsolated() { return false; },
+  crossOriginIsolated() { return meta[9]; },
 });
 replaceable(SCOPE, 'origin', () => meta[1]);
 members(SCOPE, {

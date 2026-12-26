@@ -11,7 +11,7 @@ publish.workspace = true
 lumen-common.workspace = true
 rquickjs.workspace = true
 flate2.workspace = true
-wasmi.workspace = true
+lumen-wasm.workspace = true
 # ECMA-402: the system UI language (`Win32_Globalization`); ICU itself is
 # linked from icu.dll by `intl.rs`.
 windows-sys.workspace = true
