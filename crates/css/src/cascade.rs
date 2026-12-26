@@ -8527,7 +8527,7 @@ mod tests {
         f.restyle(&mut map);
         styled();
         for at in ["1px", "2px"] {
-            f.doc.set_attribute(root, "style", &format!("--at: {at}"));
+            f.doc.set_attribute(root, "style", format!("--at: {at}"));
             f.restyle(&mut map);
             assert_eq!(styled(), 2, "the root and the span that reads it");
             f.assert_fresh(&map);
