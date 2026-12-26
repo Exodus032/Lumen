@@ -286,11 +286,9 @@ fn prints_have_the_lazy_images() {
         unreachable!()
     };
     // (Pixels from another process do not say what they show.)
-    if job.list.remote.is_some() {
-        assert_eq!(page.eval("i.complete"), "true");
-    } else {
-        assert!(format!("{:?}", job.list).contains("Image"));
-    }
+    let elsewhere = job.list.remote.is_some();
+    assert!(elsewhere || format!("{:?}", job.list).contains("Image"));
     page.send(EngineCommand::PrintDone);
+    assert_eq!(page.eval("i.complete"), "true");
     page.close();
 }

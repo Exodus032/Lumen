@@ -15,7 +15,7 @@ use lumen_common::autofill::AutofillEvent;
 use lumen_common::display::{FrameBufferMut, RasterParams};
 use lumen_common::geom::{Point, Rect};
 use lumen_common::msg::*;
-use lumen_common::net::Initiator;
+use lumen_common::net::{Destination, Initiator, Request};
 use lumen_common::permissions::PermissionName;
 use lumen_common::security::Sandbox;
 use lumen_common::style::Color;
@@ -25,7 +25,7 @@ use lumen_page::abroad::{FrameStart, Journey, Window, Word};
 use crate::guard::{self, Site};
 use crate::message::Opened;
 use crate::paint::{Inlay, InlayParams, Look, View};
-use crate::process::{Process, Tenant};
+use crate::process::{Loss, Process, Tenant};
 use crate::sites::{Document, Route, Sites, stands, without_fragment};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -786,6 +786,39 @@ impl Nest {
         });
     }
 
+    /// The address of the page it is in.
+    fn top(&self) -> Url {
+        lock(&self.state).start.top.clone()
+    }
+
+    /// Its document is loaded once more, in another process.
+    fn again(&self) {
+        let (Some(sites), Some(own)) = (self.sites.upgrade(), self.own.upgrade()) else {
+            return;
+        };
+        let request = {
+            let mut state = lock(&self.state);
+            let Some(url) = state.url.clone() else { return };
+            let initiator = state.start.journey.initiator.clone();
+            self.sent(&mut state, &url, &initiator, false);
+            Request {
+                initiator,
+                top_level: Some(state.start.top.clone()),
+                cross_site_ancestor: true,
+                ..Request::get(without_fragment(&url), Destination::Frame)
+            }
+        };
+        let _ = std::thread::Builder::new()
+            .name("lumen-document".to_owned())
+            .stack_size(1 << 20)
+            .spawn(move || {
+                let response = sites.fetcher().fetch(&request);
+                let last = response.as_ref().map_or(&request.url, |r| &r.url).clone();
+                let timing = None;
+                own.goes_on(last, Document { response, timing });
+            });
+    }
+
     fn end(&self) {
         let mut state = lock(&self.state);
         self.leave(&mut state);
@@ -1171,7 +1204,7 @@ impl Tenant for Nest {
                             route.emit(event);
                         }
                     }
-                    EngineEvent::Exited => from.leave(engine),
+                    EngineEvent::Exited => from.leave_frame(engine, self.top()),
                     _ => {}
                 }
                 return;
@@ -1231,6 +1264,7 @@ impl Tenant for Nest {
                     },
                 });
             }
+            EngineEvent::Unresponsive(slow) => route.slow(self.frame, slow),
             EngineEvent::HistoryTraverse(0) => {
                 let url = lock(&self.state).url.clone();
                 if let Some(url) = url {
@@ -1260,7 +1294,9 @@ impl Tenant for Nest {
             | EngineEvent::Entered
             | EngineEvent::Guarded(_)
             | EngineEvent::AudioPlaying(_)
-            | EngineEvent::DragOperation(_) => self.to_parent(event),
+            | EngineEvent::DragOperation(_)
+            | EngineEvent::FrameFocused
+            | EngineEvent::WheelPassed { .. } => self.to_parent(event),
             EngineEvent::LoadFailed { error, .. } => {
                 let error = match error {
                     Error::Blocked(_) => Error::Blocked(String::new()),
@@ -1361,7 +1397,7 @@ impl Tenant for Nest {
                 if let Some(seat) = seat {
                     forget(seat);
                 }
-                from.leave(engine);
+                from.leave_frame(engine, self.top());
             }
             // Of a tab, not of a frame in it.
             _ => {}
@@ -1435,7 +1471,7 @@ impl Tenant for Nest {
         }
     }
 
-    fn lost(&self, from: &Arc<Process>, engine: u64) {
+    fn lost(&self, from: &Arc<Process>, engine: u64, loss: Loss) {
         let mut state = lock(&self.state);
         if !(state.seat.as_ref()).is_some_and(|(p, e)| *e == engine && Arc::ptr_eq(p, from)) {
             return;
@@ -1443,12 +1479,23 @@ impl Tenant for Nest {
         state.seat = None;
         state.view = None;
         drop(state);
-        self.to_parent(EngineEvent::LoadFinished);
         self.repaint(None);
+        if loss == Loss::Beside {
+            return self.again();
+        }
+        if let Some(route) = self.route.upgrade() {
+            let text = "The process of a frame in this page has ended.".to_owned();
+            route.emit(EngineEvent::Console(ConsoleMessage {
+                level: ConsoleLevel::Error,
+                text,
+                source: None,
+            }));
+        }
+        self.to_parent(EngineEvent::LoadFinished);
     }
 
     fn address(&self) -> Option<Url> {
-        Some(lock(&self.state).start.top.clone())
+        Some(self.top())
     }
 
     /// In the name of the page it is in, if that passed the permission on.
@@ -1480,7 +1527,7 @@ pub struct Inlays {
 }
 
 impl Inlays {
-    fn nest(&self, frame: u32) -> Option<Arc<Nest>> {
+    pub(crate) fn nest(&self, frame: u32) -> Option<Arc<Nest>> {
         let nest = lock(&self.sites.upgrade()?.windows)
             .nests
             .get(&frame)

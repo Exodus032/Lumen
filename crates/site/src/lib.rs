@@ -27,6 +27,7 @@ pub mod message;
 pub mod paint;
 #[cfg(windows)]
 pub mod process;
+mod pulse;
 #[cfg(windows)]
 pub mod sites;
 pub mod types;

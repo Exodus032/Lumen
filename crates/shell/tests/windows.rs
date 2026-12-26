@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lumen_common::msg::{
-    EngineCommand, EngineEvent, InputEvent, Modifiers, MouseButton, TabId, TabMemory,
+    EngineCommand, EngineEvent, InputEvent, Modifiers, MouseButton, TabId, TabMemory, TabSpawner,
 };
 use lumen_common::{EngineServices, Point, Size, Url};
 use lumen_shell::clipboard::Clipboard;
@@ -164,6 +164,9 @@ struct Browser {
     /// What the last `Eval` gave, and the last report of memory.
     answer: Option<Result<String, String>>,
     memory: Option<TabMemory>,
+    /// If pages run in processes of their own.
+    #[cfg(windows)]
+    sites: Option<Arc<lumen_site::sites::Sites>>,
 }
 
 impl Browser {
@@ -189,8 +192,18 @@ impl Browser {
         let deliver: Deliver = Arc::new(move |tab, epoch, event| {
             let _ = sink.lock().unwrap().send((tab, epoch, event));
         });
+        let program = env!("CARGO_BIN_EXE_lumen");
+        #[cfg(windows)]
+        let sites = lumen_shell::site_processes::wanted().then(|| {
+            let network = Arc::clone(&services.fetcher);
+            lumen_shell::site_processes::sites(services.clone(), network, false, program.into())
+        });
+        #[cfg(windows)]
+        let engines = sites.clone().map(|sites| sites as Arc<dyn TabSpawner>);
+        #[cfg(not(windows))]
+        let engines: Option<Arc<dyn TabSpawner>> = None;
         let mut tabs = TabManager::new(
-            lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen")),
+            engines.unwrap_or_else(|| lumen_shell::site_processes::engines(services, program)),
             deliver,
             Rc::new(RefCell::new(GlobalHistory::in_memory())),
             Arc::new(Never),
@@ -207,6 +220,8 @@ impl Browser {
             console: Vec::new(),
             answer: None,
             memory: None,
+            #[cfg(windows)]
+            sites,
         }
     }
 
@@ -325,6 +340,16 @@ impl Browser {
         self.until("the answer", |b| b.answer.is_some());
         let answer = self.answer.take().unwrap();
         answer.unwrap().trim_matches('"').to_owned()
+    }
+
+    /// What says why there is no page runs no scripts.
+    fn is_message(&mut self, tab: usize) -> bool {
+        let id = self.tabs.tabs()[tab].id();
+        let source = "1".to_owned();
+        self.tabs.send_to(id, EngineCommand::Eval { source });
+        self.answer = None;
+        self.until("the answer", |b| b.answer.is_some());
+        self.answer.take().unwrap().is_err()
     }
 
     fn memory(&mut self) -> TabMemory {
@@ -533,6 +558,50 @@ fn linked_windows_are_discarded_together() {
     let see = "[opener !== null, opener.closed, opener.name, opener.document.title].join()";
     assert_eq!(browser.eval(1, see), "true,false,first,run");
     assert_eq!(browser.eval(0, "opener === null"), "true");
+}
+
+/// A site's process ends: because one of its pages does not answer, or for a
+/// reason nobody knows. Who had no part in it goes on where it was.
+#[cfg(windows)]
+#[test]
+fn a_lost_process_is_blamed_on_the_right_page() {
+    let mut browser = Browser::new();
+    let Some(sites) = browser.sites.clone() else {
+        return;
+    };
+    browser.open("run.html?none");
+    let url = Url::parse(&format!("http://127.0.0.1:{}/child.html", browser.port)).unwrap();
+    let site = lumen_site::guard::Site::of(&url).unwrap();
+    let open = OpenMode::Foreground;
+    browser.tabs.open_tab(url, open, None, Instant::now());
+    browser.shown();
+    browser.eval(1, "history.pushState(5, '', '?there'); 0");
+    let here = "[location.search, history.state].join()";
+
+    // (The browser's first engine there.)
+    let process = sites.of(&site).unwrap();
+    process.end_for(1 << 32);
+    browser.until("another process", |_| {
+        sites.of(&site).is_some_and(|p| p.id() != process.id())
+    });
+    browser.shown();
+    assert_eq!(browser.eval(1, here), "?there,5");
+    // (The message about the page is not one with scripts.)
+    assert!(browser.is_message(0));
+    browser.tabs.activate(0, Instant::now());
+    browser.shown();
+    browser.tabs.reload();
+    browser.until("the page again", |b| {
+        !b.is_message(0) && b.eval(0, "location.search + document.title") == "?nonerun"
+    });
+
+    // The page in sight says so, the other one waits until it is.
+    let process = sites.of(&site).unwrap();
+    process.end();
+    browser.until("the message", |b| b.is_message(0));
+    browser.tabs.activate(1, Instant::now());
+    browser.shown();
+    assert_eq!(browser.eval(1, here), "?there,5");
 }
 
 /// A window gone takes nobody with it.

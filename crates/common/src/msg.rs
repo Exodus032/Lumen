@@ -687,6 +687,8 @@ pub enum EngineCommand {
     /// The user does not wait for the script any longer
     /// ([`EngineEvent::Unresponsive`]).
     GiveUp,
+    /// Whether it still answers ([`EngineEvent::Pong`]).
+    Ping,
     /// Write this in place of the misspelled word clicked last; `None`: the
     /// word is right, look again.
     Respell(Option<String>),
@@ -1139,6 +1141,11 @@ pub enum EngineEvent {
     /// A script has been running for long and still does (`true`, repeatedly),
     /// or is through at last. ([`EngineCommand::GiveUp`] ends it.)
     Unresponsive(bool),
+    /// To [`EngineCommand::Ping`].
+    Pong,
+    /// The page is gone and had no part in it (its process has ended): it can
+    /// be loaded again.
+    PageLost,
     /// The icon of a loaded top-level document, again whenever it changes.
     SiteIcon(SiteIconEvent),
     FrameReady(Frame),
@@ -1267,7 +1274,10 @@ pub enum EngineEvent {
     FrameFocused,
     /// A wheel over a frame that has no room for it: the document around it
     /// scrolls instead. Never for the shell.
-    WheelPassed { dx: f32, dy: f32 },
+    WheelPassed {
+        dx: f32,
+        dy: f32,
+    },
     /// A frame's answer to [`EngineCommand::FrameDrag`]: what a drop there
     /// would do. For the document around it, never the shell.
     DragOperation(crate::script::DragOperation),

@@ -62,15 +62,16 @@ impl Wire for Sandbox {
 
 // --- network -----------------------------------------------------------------
 
-plain!(Method {
-    Get,
-    Head,
-    Post,
-    Put,
-    Delete,
-    Patch,
-    Options
-});
+impl Wire for Method {
+    fn put(&self, to: &mut Put<'_>) {
+        to.out.str(lumen_common::fetch::method_name(*self));
+    }
+    fn get(from: &mut Get<'_>) -> Result<Method> {
+        // (Scripts can make up more than there is room for: no server gets
+        // one with such a name.)
+        Ok(Method::named(from.from.str()?).unwrap_or(Method::Other("?")))
+    }
+}
 plain!(Destination {
     Document,
     Frame,

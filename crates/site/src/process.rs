@@ -1,6 +1,6 @@
 //! A site's process, as the browser sees it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -11,7 +11,7 @@ use lumen_common::Url;
 use lumen_common::disk::Stores;
 use lumen_common::display::DisplayList;
 use lumen_common::forms::{LENT, SelectedFile};
-use lumen_common::msg::{EngineCommand, EngineEvent, PrintJob};
+use lumen_common::msg::{EngineCommand, EngineEvent, InputEvent, PrintJob};
 use lumen_common::net::{Destination, Fetcher, Initiator, Request, Response, Tainting};
 use lumen_common::permissions::{PermissionName, PermissionPrompt};
 use lumen_common::shown::Damage;
@@ -25,11 +25,23 @@ use crate::guard::{self, Site};
 use crate::keep::Keeper;
 use crate::message::{FromSite, Opened, Printed, Settings, ToSite};
 use crate::paint::{Easel, Inlay, Look, Memory, News, Pixels, Studio, View};
+use crate::pulse::{Need, Pulse};
 use crate::sites::{Document, Moving, Route, Sites, without_fragment};
 use crate::wire::{Origins, decode, encode};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What an engine's process ended of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Loss {
+    /// Nobody knows which of its engines it was.
+    Crash,
+    /// The engine did not answer any more.
+    Own,
+    /// Another one did not.
+    Beside,
 }
 
 /// Who gets what comes from the engine of a tab.
@@ -51,7 +63,7 @@ pub trait Tenant: Send + Sync {
     /// The document `page` there is to be printed.
     fn prints(&self, _: &Arc<Process>, _: u64, _: u64, _: Printed) {}
     /// The process is no more.
-    fn lost(&self, from: &Arc<Process>, engine: u64);
+    fn lost(&self, from: &Arc<Process>, engine: u64, loss: Loss);
     /// The address of the page the engine shows.
     fn address(&self) -> Option<Url>;
     /// In whose name its documents use the permission, if they have it.
@@ -93,6 +105,13 @@ pub struct Process {
 
 struct Tenants {
     of: HashMap<u64, Arc<dyn Tenant>>,
+    /// Of the engines somebody waits for.
+    pulses: HashMap<u64, Pulse>,
+    /// The engine the process was ended for.
+    stuck: Option<u64>,
+    /// The addresses of the pages that the last frames were in: what they
+    /// sent as they went comes after them.
+    gone: VecDeque<Url>,
     /// Since when there is none.
     empty: Option<Instant>,
     next: u64,
@@ -157,6 +176,9 @@ impl Process {
             finished: Default::default(),
             tenants: Mutex::new(Tenants {
                 of: HashMap::new(),
+                pulses: HashMap::new(),
+                stuck: None,
+                gone: VecDeque::new(),
                 empty: Some(Instant::now()),
                 next: OURS,
                 over: false,
@@ -165,7 +187,13 @@ impl Process {
         let own = Arc::downgrade(&process);
         let tops = Arc::new(move |url: &Url| {
             own.upgrade().is_some_and(|p| {
-                let tenants: Vec<_> = lock(&p.tenants).of.values().cloned().collect();
+                let tenants: Vec<_> = {
+                    let tenants = lock(&p.tenants);
+                    if tenants.gone.contains(url) {
+                        return true;
+                    }
+                    tenants.of.values().cloned().collect()
+                };
                 tenants.iter().any(|t| t.address().as_ref() == Some(url)) || p.site.has(url)
             })
         });
@@ -303,7 +331,86 @@ impl Process {
             }
             _ => {}
         }
-        self.tell(&ToSite::Command { tab, command })
+        let ask = self.is_waited_for(engine, &command);
+        let told = self.tell(&ToSite::Command { tab, command });
+        if ask {
+            let command = EngineCommand::Ping;
+            self.tell(&ToSite::Command { tab, command });
+        }
+        told
+    }
+
+    /// Whether the engine is to say that it has come as far as `command`.
+    fn is_waited_for(&self, engine: u64, command: &EngineCommand) -> bool {
+        let now = Instant::now();
+        let mut tenants = lock(&self.tenants);
+        if !tenants.of.contains_key(&engine) {
+            return false;
+        }
+        let pulse = tenants.pulses.entry(engine);
+        match command {
+            EngineCommand::Input(
+                InputEvent::MouseDown { .. } | InputEvent::KeyDown(_) | InputEvent::Text(_),
+            )
+            | EngineCommand::Navigate {
+                initiator: Initiator::Browser,
+                ..
+            } => pulse.or_default().waits(now),
+            EngineCommand::GiveUp => pulse.or_default().stops(now),
+            EngineCommand::Shutdown | EngineCommand::Discard => {
+                pulse.or_default().ends(now);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Looks after the engines that do not answer.
+    pub fn check(self: &Arc<Process>) {
+        let now = Instant::now();
+        let mut ask = Vec::new();
+        {
+            let mut tenants = lock(&self.tenants);
+            let tenants = &mut *tenants;
+            for (engine, pulse) in &mut tenants.pulses {
+                match pulse.needs(now) {
+                    None => {}
+                    Some(Need::Ask) => {
+                        ask.extend(tenants.of.get(engine).map(|t| (*engine, Arc::clone(t))))
+                    }
+                    Some(Need::End) => {
+                        tenants.stuck.get_or_insert(*engine);
+                    }
+                }
+            }
+        }
+        if let Some(engine) = lock(&self.tenants).stuck {
+            return self.end_for(engine);
+        }
+        for (engine, tenant) in ask {
+            tenant.event(self, engine, EngineEvent::Unresponsive(true));
+        }
+    }
+
+    /// End it because of one of its engines: the pages of the others are
+    /// loaded again.
+    pub fn end_for(&self, engine: u64) {
+        lock(&self.tenants).stuck = Some(engine);
+        eprintln!(
+            "lumen: the process of {:?} does not answer and is ended",
+            self.site
+        );
+        self.end();
+    }
+
+    fn beats(self: &Arc<Process>, engine: u64) {
+        let asked = {
+            let mut tenants = lock(&self.tenants);
+            (tenants.pulses.remove(&engine)).is_some_and(|mut pulse| pulse.beats())
+        };
+        if asked && let Some(tenant) = self.tenant(engine) {
+            tenant.event(self, engine, EngineEvent::Unresponsive(false));
+        }
     }
 
     /// Whether the area `key` of a tab's `sessionStorage` is its site's.
@@ -413,9 +520,20 @@ impl Process {
     pub fn leave(&self, engine: u64) {
         let mut tenants = lock(&self.tenants);
         tenants.of.remove(&engine);
+        tenants.pulses.remove(&engine);
         if tenants.of.is_empty() {
             tenants.empty = Some(Instant::now());
         }
+    }
+
+    /// … that of a frame in a page at `top`, of another site.
+    pub fn leave_frame(&self, engine: u64, top: Url) {
+        {
+            let mut tenants = lock(&self.tenants);
+            tenants.gone.truncate(15);
+            tenants.gone.push_front(top);
+        }
+        self.leave(engine);
     }
 
     /// How long it has had no engine.
@@ -440,6 +558,10 @@ impl Process {
         match message {
             FromSite::Event { tab, event } => {
                 let event = match event {
+                    EngineEvent::Pong => {
+                        self.beats(tab);
+                        return true;
+                    }
                     // (Nobody but the user can have dropped it there.)
                     EngineEvent::OpenUrl {
                         url,
@@ -704,13 +826,19 @@ impl Process {
         lock(&self.files).clear();
         // (Whoever waits for its pixels waits no longer.)
         self.easel.painted(0, Vec::new());
-        let tenants: Vec<_> = {
+        let (tenants, stuck): (Vec<_>, _) = {
             let mut tenants = lock(&self.tenants);
             tenants.over = true;
-            tenants.of.drain().collect()
+            tenants.pulses.clear();
+            (tenants.of.drain().collect(), tenants.stuck)
         };
         for (engine, tenant) in tenants {
-            tenant.lost(self, engine);
+            let loss = match stuck {
+                None => Loss::Crash,
+                Some(stuck) if stuck == engine => Loss::Own,
+                Some(_) => Loss::Beside,
+            };
+            tenant.lost(self, engine, loss);
         }
         if let Some(sites) = self.sites.upgrade() {
             frames::lost(&sites, self);

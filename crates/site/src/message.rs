@@ -513,6 +513,7 @@ choice!(EngineCommand {
     45 => Discard,
     46 => Fullscreen(a),
     47 => PictureInPicture(a),
+    48 => Ping,
 });
 
 choice!(EngineEvent {
@@ -579,6 +580,10 @@ choice!(EngineEvent {
     60 => Entered,
     61 => Fullscreen(a),
     62 => PictureInPicture(a),
+    63 => Pong,
+    64 => PageLost,
+    65 => FrameFocused,
+    66 => WheelPassed { dx, dy },
 });
 
 // --- accessibility -----------------------------------------------------------

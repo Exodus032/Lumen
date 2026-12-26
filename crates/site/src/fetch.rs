@@ -640,6 +640,11 @@ impl Network {
         Arc::clone(&self.fetcher)
     }
 
+    /// Whether it waits for an answer.
+    pub fn is_busy(&self) -> bool {
+        !lock(&self.work).running.is_empty()
+    }
+
     /// See [`guard::admit_frame`].
     pub fn admits_frame(&self, request: &mut Request) -> bool {
         guard::admit_frame(&self.site, request, &*self.tops)

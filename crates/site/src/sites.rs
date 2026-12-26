@@ -33,7 +33,7 @@ use crate::guard::{self, Site};
 use crate::keep::{self, Kept};
 use crate::message::{Opened, Printed, Settings, ToSite};
 use crate::paint::{Look, View};
-use crate::process::{Process, Tenant};
+use crate::process::{Loss, Process, Tenant};
 
 /// A process without a tab stays this long: going back to its site is common.
 const LINGER: Duration = Duration::from_secs(10);
@@ -252,11 +252,51 @@ impl Sites {
         Ok(process)
     }
 
+    /// The process for `site`, if there is one.
+    pub fn of(&self, site: &Site) -> Option<Arc<Process>> {
+        lock(&self.processes).get(site).cloned()
+    }
+
+    pub(crate) fn fetcher(&self) -> Arc<dyn Fetcher> {
+        Arc::clone(&self.parts.fetcher)
+    }
+
     /// The process ids, by site (for `about:processes` and tests).
     pub fn running(&self) -> Vec<(Site, u32)> {
         let processes = lock(&self.processes);
         let running = processes.iter().filter(|(_, p)| !p.is_over());
         running.map(|(site, p)| (site.clone(), p.id())).collect()
+    }
+}
+
+impl Drop for Sites {
+    /// What the last pages sent as they went is still under way.
+    fn drop(&mut self) {
+        let last: Vec<_> = self.all();
+        if last.is_empty() {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("lumen-sites".to_owned())
+            .stack_size(64 << 10)
+            .spawn(move || {
+                let until = Instant::now() + 2 * PATIENCE;
+                for process in &last {
+                    process.finish();
+                }
+                for process in &last {
+                    process.has_finished(until);
+                }
+                let busy = |p: &Arc<Process>| {
+                    !p.is_over() && p.network().is_some_and(|network| network.is_busy())
+                };
+                loop {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if Instant::now() > until || !last.iter().any(busy) {
+                        return;
+                    }
+                }
+            });
     }
 }
 
@@ -267,8 +307,11 @@ fn sweep(sites: Weak<Sites>) {
         .stack_size(64 << 10)
         .spawn(move || {
             loop {
-                std::thread::sleep(Duration::from_secs(2));
+                std::thread::sleep(Duration::from_secs(1));
                 let Some(sites) = sites.upgrade() else { return };
+                for process in sites.all() {
+                    process.check();
+                }
                 let mut processes = lock(&sites.processes);
                 let mut old = Vec::new();
                 processes.retain(|_, p| {
@@ -415,6 +458,8 @@ struct State {
     /// So often may the page pass the last thing the pointer did on to such
     /// a frame.
     passes: u8,
+    /// The frame of another process whose script the user is asked about.
+    slow: Option<u32>,
     /// How far the page is scrolled.
     scroll: Point,
     /// Automation has asked a frame in it so often.
@@ -557,6 +602,12 @@ impl Route {
         }
     }
 
+    /// A frame of another process does not answer, or does again.
+    pub(crate) fn slow(&self, frame: u32, slow: bool) {
+        lock(&self.state).slow = slow.then_some(frame);
+        self.emit(EngineEvent::Unresponsive(slow));
+    }
+
     pub(crate) fn emit(&self, event: EngineEvent) {
         self.sink.send(self.tab, event);
     }
@@ -616,6 +667,13 @@ impl Route {
         if let Some(nest) = self.for_frame(&command) {
             nest.command(command);
             return true;
+        }
+        if command == EngineCommand::GiveUp {
+            let frame = lock(&self.state).slow.take();
+            if let Some(nest) = frame.and_then(|frame| self.inlays().nest(frame)) {
+                nest.command(command);
+                return true;
+            }
         }
         match command {
             EngineCommand::Navigate {
@@ -1324,7 +1382,7 @@ impl Tenant for Route {
         Tenant::event(self, from, engine, EngineEvent::Asleep(slept));
     }
 
-    fn lost(&self, from: &Arc<Process>, engine: u64) {
+    fn lost(&self, from: &Arc<Process>, engine: u64, loss: Loss) {
         let Some(route) = self.own.upgrade() else {
             return;
         };
@@ -1338,11 +1396,26 @@ impl Tenant for Route {
             self.emit(EngineEvent::Exited);
             return;
         }
+        // Who is not to blame comes back by itself: now if in sight, else when
+        // the user does. (If that was wrong, the next time is in sight.)
+        let hidden = state.standing.contains(&EngineCommand::SetVisible(false));
+        if loss == Loss::Beside || loss == Loss::Crash && hidden {
+            state.seat = Seat::Empty;
+            state.trips += 1;
+            state.trip = None;
+            drop(state);
+            self.emit(EngineEvent::PageLost);
+            return;
+        }
         // An error page in its place, whose button loads it again.
         let url = state.trip.take().map(|t| t.url).or(state.address.clone());
         let url = url.unwrap_or_else(|| Url::parse("about:blank").expect("valid URL"));
         state.trips += 1;
-        let why = "This page's process has ended. Reload the page to go on.".to_owned();
+        let why = match loss {
+            Loss::Own => "This page did not answer any more and was ended. Reload it to go on.",
+            _ => "This page's process has ended. Reload the page to go on.",
+        };
+        let why = why.to_owned();
         let trip = Trip {
             url,
             kind: LoadKind::Reload,

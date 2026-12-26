@@ -109,6 +109,8 @@ pub fn may_say(site: &Site, event: &EngineEvent) -> bool {
     match event {
         // (The buttons of the browser's own warnings.)
         EngineEvent::AllowCertificate { .. } | EngineEvent::BackToSafety => false,
+        // (Said by the browser about the process.)
+        EngineEvent::PageLost => false,
         EngineEvent::NavigationCommitted { url } | EngineEvent::HistoryUpdate { url, .. } => {
             let inner = url.as_str().strip_prefix("view-source:");
             let inner = inner.and_then(|inner| Url::parse(inner).ok());

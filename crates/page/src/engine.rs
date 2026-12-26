@@ -1380,6 +1380,7 @@ impl Engine {
             }
             // (The script is through.)
             EngineCommand::GiveUp => {}
+            EngineCommand::Ping => self.out.emit(EngineEvent::Pong),
             EngineCommand::Respell(_)
                 if self.focus_frame.is_some_and(|f| self.has_child_engine(f)) =>
             {
@@ -2858,6 +2859,7 @@ impl TurnTrace {
 fn command_name(cmd: &EngineCommand) -> &'static str {
     match cmd {
         EngineCommand::GiveUp => "give-up",
+        EngineCommand::Ping => "ping",
         EngineCommand::Respell(_) => "respell",
         EngineCommand::Navigate { .. } => "navigate",
         EngineCommand::Input(InputEvent::MouseMove { .. }) => "mousemove",

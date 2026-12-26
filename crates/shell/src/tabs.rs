@@ -2962,6 +2962,16 @@ impl TabManager {
                 t.bubble = None;
                 visible
             }
+            EngineEvent::Pong => false,
+            EngineEvent::PageLost => {
+                // Like one discarded; the one in sight is loaded at once.
+                self.shutdown_tab(idx, EngineCommand::Shutdown);
+                self.tabs[idx].discarded = true;
+                if visible {
+                    self.show(idx, now);
+                }
+                visible
+            }
             EngineEvent::HistoryUpdate {
                 url,
                 replace,
