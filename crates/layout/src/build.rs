@@ -1240,7 +1240,18 @@ impl<'a> Builder<'a> {
                 in_flow_parent: parent == ParentKind::Flow,
                 replaced: true,
             };
-            let ts = self.taffy_style(style, Inner::Flow, role);
+            let mut ts = self.taffy_style(style, Inner::Flow, role);
+            // An aspect ratio makes a positioned control as tall or wide as
+            // its insets say, but does not take its own width from it.
+            if style.aspect_ratio.is_some() {
+                if is_out_of_flow(style) {
+                    ts.item_is_replaced = false;
+                } else if style.width == LengthPercentageAuto::Auto
+                    && style.height != LengthPercentageAuto::Auto
+                {
+                    ts.aspect_ratio = None;
+                }
+            }
             let mut cx = control::Ctx {
                 doc: self.doc,
                 styles: self.styles,

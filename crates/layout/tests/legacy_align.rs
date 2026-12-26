@@ -232,7 +232,45 @@ fn empty_boxes_add_no_overflow() {
             "<!DOCTYPE html><body style='margin: 0'><div style='position: absolute; left: 1340px; {size}'></div>"
         ))
     };
-    assert_eq!(page("width: 0; height: 40px").tree.document_size.width, 1280.0);
-    assert_eq!(page("width: 30px; height: 0").tree.document_size.width, 1280.0);
-    assert_eq!(page("width: 9px; height: 9px").tree.document_size.width, 1349.0);
+    assert_eq!(
+        page("width: 0; height: 40px").tree.document_size.width,
+        1280.0
+    );
+    assert_eq!(
+        page("width: 30px; height: 0").tree.document_size.width,
+        1280.0
+    );
+    assert_eq!(
+        page("width: 9px; height: 9px").tree.document_size.width,
+        1349.0
+    );
+}
+
+/// A body with its own scroll container (the root has an overflow as well)
+/// keeps what sticks out of it from the document.
+#[test]
+fn a_scrolling_body_holds_its_overflow() {
+    let width = |style: &str| {
+        load(&format!(
+            "<!DOCTYPE html><html style='overflow-x: hidden'><body style='margin: 0; {style}'>\
+             <div style='margin: 0 -35px'>x</div>"
+        ))
+        .tree
+        .document_size
+        .width
+    };
+    assert_eq!(width(""), 1315.0);
+    assert_eq!(width("overflow-x: hidden"), 1280.0);
+}
+
+#[test]
+fn positioned_inputs_with_a_ratio_take_their_size_from_their_insets() {
+    let page = load(
+        "<!DOCTYPE html><div style='position: relative; width: 300px; height: 160px'>\
+         <input id=a style='position: absolute; top: 0; bottom: 0; aspect-ratio: 9/16; padding: 0; border: 0'>\
+         <input id=b style='position: absolute; left: 0; right: 0; aspect-ratio: 2/1; padding: 0; border: 0'></div>",
+    );
+    let size = |id: &str| (page.rect(id).width, page.rect(id).height);
+    assert_eq!(size("a"), (90.0, 160.0));
+    assert_eq!(size("b"), (300.0, 150.0));
 }

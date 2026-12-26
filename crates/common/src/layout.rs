@@ -2432,10 +2432,6 @@ pub fn overflow_areas(
         }
     }
     let root = root.map(FragmentId::index);
-    // The body's overflow is the viewport's unless the root has its own.
-    let propagates = root.and_then(|r| frags.get(r)).is_some_and(|f| {
-        f.style.overflow_x == Overflow::Visible && f.style.overflow_y == Overflow::Visible
-    });
     let is_fixed = |i: usize| fixed.and_then(|v| v.get(i)).copied().unwrap_or(false);
     let transform_of = |f: &Fragment| {
         let inline = matches!(f.kind, FragmentKind::Box) && f.style.display == Display::Inline;
@@ -2461,7 +2457,8 @@ pub fn overflow_areas(
     for (i, f) in frags.iter().enumerate().rev() {
         let s = &f.style;
         let is_box = matches!(f.kind, FragmentKind::Box);
-        let viewport = Some(i) == root || (propagates && root == Some(parent[i]));
+        // (A body whose overflow is the viewport's is `visible` itself.)
+        let viewport = Some(i) == root;
         let scrolls =
             |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
         let container = is_box && !viewport && (scrolls(s.overflow_x) || scrolls(s.overflow_y));

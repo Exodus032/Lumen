@@ -2474,6 +2474,8 @@ I.layerIn = (target, x, y) => {
   return [x + s[0], y + s[1]];
 };
 const isRootish = el => el === document.documentElement || el === document.body;
+// (The body measures itself, but in quirks mode.)
+const measuresDocument = el => el === document.documentElement || (el === document.body && document.compatMode === 'BackCompat');
 
 const FOCUSABLE = /^(button|input|select|textarea|iframe)$/;
 // Elements whose `tabIndex` defaults to 0.
@@ -2644,12 +2646,12 @@ getters(Element.prototype, {
     if (s) scrollBox(box, +v || 0, s[1]);
   }],
   scrollWidth() {
-    if (isRootish(this)) return Math.round(N.docSize()[0]);
+    if (measuresDocument(this)) return Math.round(N.docSize()[0]);
     const s = scrollInfoOf(this);
     return s ? Math.round(s[2]) : Math.max(clientSize(this, 3, 'left', 'right'), N.overflowSize(this[ID])[0] || 0);
   },
   scrollHeight() {
-    if (isRootish(this)) return Math.round(N.docSize()[1]);
+    if (measuresDocument(this)) return Math.round(N.docSize()[1]);
     const s = scrollInfoOf(this);
     return s ? Math.round(s[3]) : Math.max(clientSize(this, 4, 'top', 'bottom'), N.overflowSize(this[ID])[1] || 0);
   },
