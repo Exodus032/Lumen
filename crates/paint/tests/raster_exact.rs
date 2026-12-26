@@ -510,15 +510,17 @@ fn scenes() -> Vec<(&'static str, u64)> {
 /// "inset destination", "fractional destination"): since damage redraws must
 /// match full redraws, an anti-aliased path crossing a destination edge is
 /// cut where the window (not the destination) cuts it, which moves a few
-/// edge pixels there by ±1.
+/// edge pixels there by ±1. (Recorded again when dashed, dotted, double and
+/// 3D borders became Chrome's; with solid ones in their place the scenes
+/// had stayed the same.)
 const EXPECTED: &[u64] = &[
-    0x90bb_6a2d_669f_0a57,
-    0x53a3_d1ef_cf1b_9b33,
-    0x7499_bcb6_0c30_30d7,
-    0x7dda_991f_a738_4818,
-    0x682c_1d37_0057_5299,
-    0x0a7c_c89a_f1d5_8c38,
-    0xe832_a83a_6828_031c,
+    0x2c0a_a695_7d58_d9d4,
+    0xa530_f830_55a1_eb5e,
+    0xfd1a_0573_09ff_4f54,
+    0x3e1c_2de1_4378_25c7,
+    0xbf5a_b2cb_00f8_f218,
+    0x6b63_0110_0552_1912,
+    0x4656_f9e4_a69b_cf0e,
 ];
 
 #[test]

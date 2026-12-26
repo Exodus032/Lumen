@@ -1629,17 +1629,30 @@ impl<'a> Emitter<'a> {
                 && let Some((node, style, metrics, text_baseline)) = last_text.clone()
             {
                 let edge = cx + content_w;
-                let start = if clamp_end {
-                    line_right.min(edge - e.width).max(cx)
-                } else {
-                    (edge - e.width).max(cx)
-                };
+                // It follows the last character that fits beside it.
+                let limit = edge - e.width + 0.01;
+                let mut start = cx;
                 for &f in &line_text {
-                    if let FragmentKind::Text(t) = &mut self.frags.get_mut(f).kind {
-                        t.glyphs.retain(|g| g.x < start);
-                    }
                     let frag = self.frags.get_mut(f);
-                    frag.rect.width = (start.min(frag.rect.max_x()) - frag.rect.x).max(0.0);
+                    let mut end = frag.rect.max_x();
+                    let FragmentKind::Text(t) = &mut frag.kind else {
+                        continue;
+                    };
+                    if end > limit {
+                        let mut starts: Vec<f32> = t.glyphs.iter().map(|g| g.x).collect();
+                        starts.sort_by(f32::total_cmp);
+                        // Where a glyph ends: at the next one.
+                        let end_of = |x: f32| {
+                            let next = starts.partition_point(|&s| s <= x + 0.01);
+                            starts.get(next).copied().unwrap_or(end)
+                        };
+                        let fits = starts.iter().map(|&x| end_of(x)).filter(|&e| e <= limit);
+                        let cut = fits.fold(frag.rect.x, f32::max);
+                        t.glyphs.retain(|g| g.x + 0.01 < cut);
+                        end = cut;
+                    }
+                    frag.rect.width = (end - frag.rect.x).max(0.0);
+                    start = start.max(end.min(limit));
                 }
                 let mut glyphs = Vec::with_capacity(e.glyphs.len());
                 let mut x = start;

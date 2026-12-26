@@ -420,7 +420,7 @@ const liveHandler = {
     if (i >= 0) { const ids = t[LIVE](); return i < ids.length ? { value: wrap(ids[i]), enumerable: true, configurable: true, writable: false } : undefined; }
     return describe(t, k);
   },
-  set(t, k, v) { if (toIndex(k) >= 0) return true; t[k] = v; return true; },
+  set(t, k, v) { if (toIndex(k) < 0) t[k] = v; else if (I.setAt) I.setAt(t, k, v); return true; },
 };
 function liveList(proto, query) {
   const st = { e: -1, ids: null };

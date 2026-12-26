@@ -777,7 +777,7 @@ fn texts_of_values_with_variables() {
     );
     let text = |name| x.property_text(name).map(|t| t.to_string());
     assert_eq!(text("background-attachment").as_deref(), Some("fixed"));
-    let image = text("list-style-image").unwrap_or_default();
+    let image = format!("{:?}", x.list_style_image);
     assert!(image.contains("a.png"), "{image}");
     let (_, x) = styles("#x { --one: 1; width: 7px; width: var(--one)px }");
     assert_eq!(x.width, LengthPercentageAuto::Auto);
@@ -790,7 +790,8 @@ fn cue_rules_are_handed_out() {
     let url = lumen_common::Url::parse("https://a.example/").unwrap();
     let sheet = engine.parse_stylesheet(
         "video::cue { color: red } @media print { ::cue { color: blue } }
-         p { color: green } a, ::cue(b, .x) { opacity: .5; } ::cue(a b) { top: 0 } ::cue() {}",
+         p { color: green } a, ::cue(b, .x) { opacity: .5; } ::cue(a b) { top: 0 } ::cue() {}
+         .v, .w { color: red; &::cue { color: lime; } video::cue(i), & > video::cue { top: 0 } }",
         &url,
         &[],
     );
@@ -809,6 +810,11 @@ fn cue_rules_are_handed_out() {
     let expected = [
         ("video::cue", "color: red"),
         ("a, ::cue(b, .x)", "opacity: .5;"),
+        (":is(.v, .w)::cue", "color: lime;"),
+        (
+            ":is(.v, .w) video::cue(i),:is(.v, .w) > video::cue",
+            "top: 0",
+        ),
     ];
     assert_eq!(rules, expected.map(|(s, b)| (s.to_owned(), b.to_owned())));
 }

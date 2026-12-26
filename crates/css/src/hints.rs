@@ -8,16 +8,19 @@ use std::sync::Arc;
 
 use cssparser::Parser;
 use lumen_common::Url;
+use lumen_common::direction::auto_direction;
 use lumen_common::dom::{Document, ElementData, ElementState, Namespace, NodeId};
+use lumen_common::forms::InputType;
 use lumen_common::style::{
-    BorderStyle, Color, Direction, Float, ListStyleType, TextAlign, VerticalAlign, WhiteSpace,
+    BorderCollapse, BorderStyle, CaptionSide, Clear, Color, Direction, Float, ListStyleType,
+    TextAlign, VerticalAlign, WhiteSpace,
 };
 
 use crate::properties::{
-    Prop, PropName, Unparsed, VAlignSpec, Value, ValueCtx, lookup, parse_value_text,
+    Prop, PropName, Unparsed, VAlignSpec, Value, ValueCtx, Wide, lookup, parse_value_text,
 };
 use crate::sheet::{DeclBlock, parse_declaration_list};
-use crate::values::{ColorSpec, Len, LenSpec, parse_color_str};
+use crate::values::{ColorSpec, Len, LenSpec, Unit, parse_color_str};
 
 /// HTML "rules for parsing dimension values": `"100"` → px, `"50%"` → %.
 fn dimension(s: &str) -> Option<LenSpec> {
@@ -41,7 +44,48 @@ fn non_zero_dimension(s: &str) -> Option<LenSpec> {
 }
 
 fn color(s: &str) -> Option<Value> {
-    parse_color_str(s).map(|c: Color| Value::Color(ColorSpec::Rgba(c)))
+    legacy_color(s).map(|c: Color| Value::Color(ColorSpec::Rgba(c)))
+}
+
+/// HTML's rules for parsing a legacy color value.
+fn legacy_color(s: &str) -> Option<Color> {
+    let s = s.trim_matches(|c: char| c.is_ascii_whitespace());
+    if s.is_empty() || s.eq_ignore_ascii_case("transparent") {
+        return None;
+    }
+    // (`abc` is three digits.)
+    let named = !s.bytes().all(|b| b.is_ascii_hexdigit()) && !s.contains(['#', '(']);
+    if (named || s.starts_with('#') && matches!(s.len(), 4 | 7))
+        && let Some(c) = parse_color_str(s)
+    {
+        return Some(c);
+    }
+    let s = s.strip_prefix('#').unwrap_or(s);
+    let mut digits: Vec<u8> = Vec::new();
+    for c in s.chars().take(128) {
+        match c.to_digit(16) {
+            Some(d) => digits.push(d as u8),
+            // (Two for what takes two code units.)
+            None => digits.extend(std::iter::repeat_n(0, c.len_utf16())),
+        }
+    }
+    while digits.is_empty() || !digits.len().is_multiple_of(3) {
+        digits.push(0);
+    }
+    let len = digits.len() / 3;
+    let mut parts = [&digits[..len], &digits[len..2 * len], &digits[2 * len..]];
+    if len > 8 {
+        parts = parts.map(|p| &p[len - 8..]);
+    }
+    while parts[0].len() > 2 && parts.iter().all(|p| p[0] == 0) {
+        parts = parts.map(|p| &p[1..]);
+    }
+    let [r, g, b] = parts.map(|p| match p {
+        [one] => *one,
+        [a, b, ..] => a * 16 + b,
+        [] => 0,
+    });
+    Some(Color::rgb(r, g, b))
 }
 
 fn px(n: f32) -> Value {
@@ -99,6 +143,15 @@ pub(crate) const HINT_ATTRS: &[&str] = &[
     "vspace",
     "type",
     "cellspacing",
+    "frame",
+    "rules",
+    "bordercolor",
+    "noshade",
+    "clear",
+    "topmargin",
+    "leftmargin",
+    "marginheight",
+    "marginwidth",
     "dir",
     // (No declarations: `ComputedStyle::inert` and `font_script`.)
     "inert",
@@ -136,7 +189,8 @@ pub(crate) const SVG_HINT_ATTRS: &[&str] = &[
 ];
 
 /// Table attributes whose hints apply to the table's cells.
-pub(crate) const TABLE_CELL_HINT_ATTRS: &[&str] = &["cellpadding", "border"];
+pub(crate) const TABLE_CELL_HINT_ATTRS: &[&str] =
+    &["cellpadding", "border", "rules", "bordercolor"];
 
 /// SVG presentation attributes Lumen styles: [`SVG_HINT_ATTRS`], `fill`,
 /// `stroke` (and an `<svg>`'s `width`/`height`). A value
@@ -219,7 +273,12 @@ pub(crate) fn presentational_hints(
         return svg_hints(el);
     }
     if el.namespace != Namespace::Html
-        || el.attrs.is_empty() && !matches!(el.name.as_str(), "td" | "th" | "bdi") && !is_root
+        || el.attrs.is_empty()
+            && !matches!(
+                el.name.as_str(),
+                "td" | "th" | "bdi" | "thead" | "tbody" | "tfoot" | "colgroup"
+            )
+            && !is_root
     {
         return None;
     }
@@ -240,7 +299,10 @@ pub(crate) fn presentational_hints(
         b.push(Prop::BackgroundColor, c);
     }
     if let Some(v) = attr("background")
-        && matches!(name, "body" | "table" | "td" | "th")
+        && matches!(
+            name,
+            "body" | "table" | "tr" | "td" | "th" | "thead" | "tbody" | "tfoot"
+        )
         && let Ok(u) = base.join(v.trim())
     {
         b.push(
@@ -248,10 +310,40 @@ pub(crate) fn presentational_hints(
             Value::Image(Some(Arc::new(u)), None, None),
         );
     }
-    if name == "body"
-        && let Some(c) = attr("text").and_then(color)
+    if name == "body" {
+        if let Some(c) = attr("text").and_then(color) {
+            b.push(Prop::Color, c);
+        }
+        for (names, props) in [
+            (
+                ["marginheight", "topmargin"],
+                [Prop::MarginTop, Prop::MarginBottom],
+            ),
+            (
+                ["marginwidth", "leftmargin"],
+                [Prop::MarginLeft, Prop::MarginRight],
+            ),
+        ] {
+            let value = names.iter().find_map(|n| attr(n)).and_then(dimension);
+            if let Some(v) = value {
+                for prop in props {
+                    b.push(prop, Value::Length(v.clone()));
+                }
+            }
+        }
+    }
+    if name == "br"
+        && let Some(c) = attr("clear")
     {
-        b.push(Prop::Color, c);
+        let side = match c.trim().to_ascii_lowercase().as_str() {
+            "left" => Some(Clear::Left),
+            "right" => Some(Clear::Right),
+            "all" | "both" => Some(Clear::Both),
+            _ => None,
+        };
+        if let Some(side) = side {
+            b.push(Prop::Clear, Value::Clear(side));
+        }
     }
     // `<body link/vlink/alink>`: the legacy default colors of links in the
     // document (HTML §15.3.1). Chrome applies them to `:link`, `:visited`
@@ -308,7 +400,26 @@ pub(crate) fn presentational_hints(
                     b.push(Prop::TextAlign, Value::TextAlign(t));
                 }
             }
-            "caption" | "legend" => {
+            "caption" => {
+                let side = match a.as_str() {
+                    "top" => Some(CaptionSide::Top),
+                    "bottom" => Some(CaptionSide::Bottom),
+                    _ => None,
+                };
+                if let Some(side) = side {
+                    b.push(Prop::CaptionSide, Value::CaptionSide(side));
+                }
+            }
+            "hr" => {
+                let (left, right) = match a.as_str() {
+                    "left" => (px(0.0), Value::Length(LenSpec::Auto)),
+                    "right" => (Value::Length(LenSpec::Auto), px(0.0)),
+                    _ => (Value::Length(LenSpec::Auto), Value::Length(LenSpec::Auto)),
+                };
+                b.push(Prop::MarginLeft, left);
+                b.push(Prop::MarginRight, right);
+            }
+            "legend" => {
                 let t = match a.as_str() {
                     "left" => Some(TextAlign::Left),
                     "right" => Some(TextAlign::Right),
@@ -336,7 +447,19 @@ pub(crate) fn presentational_hints(
                     Prop::VerticalAlign,
                     Value::VerticalAlign(VAlignSpec::Kw(VerticalAlign::Top)),
                 ),
-                "middle" | "absmiddle" | "center" => {
+                "texttop" => b.push(
+                    Prop::VerticalAlign,
+                    Value::VerticalAlign(VAlignSpec::Kw(VerticalAlign::TextTop)),
+                ),
+                "absbottom" => b.push(
+                    Prop::VerticalAlign,
+                    Value::VerticalAlign(VAlignSpec::Kw(VerticalAlign::Bottom)),
+                ),
+                "middle" => b.push(
+                    Prop::VerticalAlign,
+                    Value::VerticalAlign(VAlignSpec::Kw(VerticalAlign::BaselineMiddle)),
+                ),
+                "absmiddle" | "center" => {
                     b.push(
                         Prop::VerticalAlign,
                         Value::VerticalAlign(VAlignSpec::Kw(VerticalAlign::Middle)),
@@ -373,7 +496,7 @@ pub(crate) fn presentational_hints(
             );
         }
     }
-    if matches!(
+    if (matches!(
         name,
         "table"
             | "td"
@@ -387,14 +510,16 @@ pub(crate) fn presentational_hints(
             | "object"
             | "video"
             | "marquee"
-    ) && let Some(w) = attr("width").and_then(non_zero_dimension)
+    ) || InputType::of(el) == Some(InputType::Image))
+        && let Some(w) = attr("width").and_then(non_zero_dimension)
     {
         b.push(Prop::Width, Value::Length(w));
     }
-    if matches!(
+    if (matches!(
         name,
         "table" | "td" | "th" | "tr" | "img" | "iframe" | "embed" | "object" | "video" | "marquee"
-    ) && let Some(h) = attr("height").and_then(non_zero_dimension)
+    ) || InputType::of(el) == Some(InputType::Image))
+        && let Some(h) = attr("height").and_then(non_zero_dimension)
     {
         b.push(Prop::Height, Value::Length(h));
     }
@@ -403,7 +528,10 @@ pub(crate) fn presentational_hints(
             b.push(Prop::WhiteSpace, Value::WhiteSpace(WhiteSpace::Nowrap));
         }
         if let Some(table) = table_of(doc, id) {
-            if let Some(pad) = table.attr("cellpadding").and_then(dimension) {
+            // (An integer: `10%` is 10 pixels.)
+            let pad = table.attr("cellpadding").and_then(dimension);
+            if let Some(LenSpec::Len(l)) = pad {
+                let pad = LenSpec::Len(Len::px(if l.unit == Unit::Px { l.v } else { l.v * 100.0 }));
                 for p in [
                     Prop::PaddingTop,
                     Prop::PaddingRight,
@@ -413,29 +541,117 @@ pub(crate) fn presentational_hints(
                     b.push(p, Value::Length(pad.clone()));
                 }
             }
-            if table.attr("border").and_then(non_zero_dimension).is_some() {
-                border(&mut b, 1.0, BorderStyle::Inset);
+            let rules = table.attr("rules").and_then(Rules::parse);
+            let (columns, rows) = match rules {
+                Some(Rules::Rows) => (false, true),
+                Some(Rules::Columns) => (true, false),
+                Some(Rules::All) => (true, true),
+                Some(Rules::Groups | Rules::None) => (false, false),
+                None => {
+                    if table_border(table).is_some_and(|w| w > 0.0) {
+                        let style = match table.attr("bordercolor") {
+                            Some(_) => BorderStyle::Solid,
+                            None => BorderStyle::Inset,
+                        };
+                        border(&mut b, 1.0, style);
+                        inherit_border_color(&mut b);
+                    }
+                    (false, false)
+                }
+            };
+            if columns || rows {
+                rule(&mut b, columns, rows);
             }
         }
     }
     if name == "table" {
-        if let Some(LenSpec::Len(l)) = attr("border").and_then(non_zero_dimension) {
-            border(&mut b, l.v, BorderStyle::Outset);
+        let rules = attr("rules").and_then(Rules::parse);
+        if rules.is_some() {
+            b.push(
+                Prop::BorderCollapse,
+                Value::BorderCollapse(BorderCollapse::Collapse),
+            );
+        }
+        let color = attr("bordercolor").and_then(color);
+        let width = table_border(el).filter(|w| *w > 0.0);
+        if let Some(w) = width {
+            let style = match color {
+                Some(_) => BorderStyle::Solid,
+                None => BorderStyle::Outset,
+            };
+            border(&mut b, w, style);
+        } else if attr("border").is_none() && rules == Some(Rules::All) {
+            border(&mut b, 0.0, BorderStyle::Hidden);
+        }
+        if let Some(c) = color {
+            for p in BORDER_COLORS {
+                b.push(p, c.clone());
+            }
+        }
+        if let Some([top, right, bottom, left]) = attr("frame").and_then(frame_sides) {
+            for (p, on) in [
+                (Prop::BorderTopStyle, top),
+                (Prop::BorderRightStyle, right),
+                (Prop::BorderBottomStyle, bottom),
+                (Prop::BorderLeftStyle, left),
+            ] {
+                let style = if on {
+                    BorderStyle::Solid
+                } else {
+                    BorderStyle::Hidden
+                };
+                b.push(p, Value::BorderStyle(style));
+            }
+            for p in BORDER_WIDTHS {
+                b.push(p, px(1.0));
+            }
         }
         // `cellspacing` maps to `border-spacing` (percentages are ignored).
         if let Some(LenSpec::Len(l)) = attr("cellspacing").and_then(dimension)
-            && l.unit == crate::values::Unit::Px
+            && l.unit == Unit::Px
         {
             let v = LenSpec::Len(l);
             b.push(Prop::BorderSpacing, Value::Spacing(v.clone(), v));
         }
     }
-    if name == "img"
+    if matches!(name, "thead" | "tbody" | "tfoot" | "colgroup")
+        && table_of(doc, id)
+            .and_then(|t| t.attr("rules"))
+            .and_then(Rules::parse)
+            == Some(Rules::Groups)
+    {
+        rule(&mut b, name == "colgroup", name != "colgroup");
+    }
+    if name == "hr" {
+        let color = attr("color").and_then(color);
+        if color.is_some() || el.has_attr("noshade") {
+            for p in BORDER_STYLES {
+                b.push(p, Value::BorderStyle(BorderStyle::Solid));
+            }
+            // (`darkgray`.)
+            let color = color.unwrap_or(Value::Color(ColorSpec::Rgba(Color::rgb(169, 169, 169))));
+            for p in BORDER_COLORS {
+                b.push(p, color.clone());
+            }
+            b.push(Prop::BackgroundColor, color);
+        }
+        if let Some(size) = attr("size").and_then(integer) {
+            if size <= 1 {
+                b.push(Prop::BorderBottomWidth, px(0.0));
+            } else {
+                b.push(Prop::Height, px((size - 2) as f32));
+            }
+        }
+    }
+    if (matches!(name, "img" | "object") || InputType::of(el) == Some(InputType::Image))
         && let Some(LenSpec::Len(l)) = attr("border").and_then(non_zero_dimension)
     {
         border(&mut b, l.v, BorderStyle::Solid);
     }
-    if matches!(name, "img" | "marquee") {
+    if matches!(
+        name,
+        "img" | "marquee" | "object" | "embed" | "iframe" | "input"
+    ) {
         if let Some(h) = attr("hspace").and_then(non_zero_dimension) {
             b.push(Prop::MarginLeft, Value::Length(h.clone()));
             b.push(Prop::MarginRight, Value::Length(h));
@@ -519,104 +735,111 @@ pub(crate) fn meta_color_scheme_key(doc: &Document) -> Option<Box<str>> {
     meta_color_scheme_entry(doc).map(|(c, _)| c.into())
 }
 
+const BORDER_WIDTHS: [Prop; 4] = [
+    Prop::BorderTopWidth,
+    Prop::BorderRightWidth,
+    Prop::BorderBottomWidth,
+    Prop::BorderLeftWidth,
+];
+const BORDER_STYLES: [Prop; 4] = [
+    Prop::BorderTopStyle,
+    Prop::BorderRightStyle,
+    Prop::BorderBottomStyle,
+    Prop::BorderLeftStyle,
+];
+const BORDER_COLORS: [Prop; 4] = [
+    Prop::BorderTopColor,
+    Prop::BorderRightColor,
+    Prop::BorderBottomColor,
+    Prop::BorderLeftColor,
+];
+
 fn border(b: &mut DeclBlock, width: f32, style: BorderStyle) {
-    for p in [
-        Prop::BorderTopWidth,
-        Prop::BorderRightWidth,
-        Prop::BorderBottomWidth,
-        Prop::BorderLeftWidth,
-    ] {
+    for p in BORDER_WIDTHS {
         b.push(p, px(width));
     }
-    for p in [
-        Prop::BorderTopStyle,
-        Prop::BorderRightStyle,
-        Prop::BorderBottomStyle,
-        Prop::BorderLeftStyle,
-    ] {
+    for p in BORDER_STYLES {
         b.push(p, Value::BorderStyle(style));
     }
 }
 
-/// Bidi class of `c` restricted to what the directionality algorithm needs:
-/// `Some(Rtl)` for R/AL, `Some(Ltr)` for L, `None` for weak/neutral.
-fn strong_direction(c: char) -> Option<Direction> {
-    let u = c as u32;
-    let rtl = matches!(u,
-        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF);
-    if rtl {
-        Some(Direction::Rtl)
-    } else if c.is_alphabetic() {
-        Some(Direction::Ltr)
-    } else {
-        None
+fn inherit_border_color(b: &mut DeclBlock) {
+    for p in BORDER_COLORS {
+        b.push(p, Value::Wide(Wide::Inherit));
     }
 }
 
-/// HTML "auto directionality": the first strong character of the
-/// element's descendant text, skipping `script`/`style`/`textarea` and
-/// descendants with their own `dir` attribute (and `<bdi>`); LTR when none.
-pub(crate) fn auto_direction(doc: &Document, id: NodeId) -> Direction {
-    let mut stack: Vec<NodeId> = doc.children(id).collect();
-    stack.reverse();
-    while let Some(n) = stack.pop() {
-        let node = doc.node(n);
-        if let Some(t) = node.as_text() {
-            if let Some(d) = t.chars().find_map(strong_direction) {
-                return d;
-            }
-        } else if let Some(e) = node.as_element() {
-            let skip = e.has_attr("dir")
-                || (e.namespace == Namespace::Html
-                    && matches!(e.name.as_str(), "script" | "style" | "textarea" | "bdi"));
-            if !skip {
-                let start = stack.len();
-                stack.extend(doc.children(n));
-                stack[start..].reverse();
-            }
+/// Thin solid lines beside (`columns`) and between (`rows`) the parts of a
+/// table (`rules`).
+fn rule(b: &mut DeclBlock, columns: bool, rows: bool) {
+    // (Top, right, bottom, left.)
+    for (i, on) in [rows, columns, rows, columns].into_iter().enumerate() {
+        if on {
+            b.push(BORDER_WIDTHS[i], px(1.0));
+            b.push(BORDER_STYLES[i], Value::BorderStyle(BorderStyle::Solid));
         }
     }
-    Direction::Ltr
+    inherit_border_color(b);
 }
 
-/// The element's directionality (HTML §3.2.6.4), used by `:dir()`.
-pub(crate) fn directionality(doc: &Document, id: NodeId) -> Direction {
-    for n in std::iter::once(id).chain(doc.ancestors(id)) {
-        let Some(e) = doc.element(n) else { continue };
-        match e
-            .attr("dir")
-            .map(|d| d.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("ltr") => return Direction::Ltr,
-            Some("rtl") => return Direction::Rtl,
-            Some("auto") => return auto_direction(doc, n),
-            _ if e.is("bdi") => return auto_direction(doc, n),
-            _ => {}
-        }
+/// `<table rules>`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rules {
+    None,
+    Groups,
+    Rows,
+    Columns,
+    All,
+}
+
+impl Rules {
+    fn parse(s: &str) -> Option<Rules> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "none" => Rules::None,
+            "groups" => Rules::Groups,
+            "rows" => Rules::Rows,
+            "cols" => Rules::Columns,
+            "all" => Rules::All,
+            _ => return None,
+        })
     }
-    Direction::Ltr
+}
+
+/// `<table frame>`: the sides (top, right, bottom, left) with a border.
+fn frame_sides(s: &str) -> Option<[bool; 4]> {
+    Some(match s.to_ascii_lowercase().as_str() {
+        "void" => [false; 4],
+        "above" => [true, false, false, false],
+        "below" => [false, false, true, false],
+        "hsides" => [true, false, true, false],
+        "vsides" => [false, true, false, true],
+        "lhs" => [false, false, false, true],
+        "rhs" => [false, true, false, false],
+        "box" | "border" => [true; 4],
+        _ => return None,
+    })
+}
+
+/// `<table border>` in px; without a number it is 1.
+fn table_border(table: &ElementData) -> Option<f32> {
+    let value = table.attr("border")?;
+    Some(integer(value).map_or(1.0, |n| n.max(0) as f32))
+}
+
+/// HTML's "rules for parsing integers".
+fn integer(s: &str) -> Option<i32> {
+    let s = s.trim_start();
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    let n: i32 = digits[..end].parse().ok()?;
+    Some(if s.starts_with('-') { -n } else { n })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen_common::fakes::DocBuilder;
-
-    #[test]
-    fn auto_directionality() {
-        let doc = DocBuilder::new("https://example.com/")
-            .open("div", &[("id", "a"), ("dir", "auto")])
-            .open("span", &[("dir", "ltr")])
-            .text("Hello")
-            .close()
-            .text("123 שלום")
-            .close()
-            .finish();
-        let a = doc.element_by_id("a").unwrap();
-        assert_eq!(auto_direction(&doc, a), Direction::Rtl);
-        assert_eq!(directionality(&doc, a), Direction::Rtl);
-    }
 
     #[test]
     fn svg_fill_var_is_kept_for_substitution() {
@@ -629,5 +852,23 @@ mod tests {
         let block = svg_hints(&el).unwrap();
         assert!(block.decls.iter().any(|d| d.prop == Prop::Fill
             && matches!(&d.value, Value::Unparsed(u) if &*u.text == "var(--tint)")));
+    }
+
+    #[test]
+    fn legacy_colors() {
+        for (text, color) in [
+            ("red", (255, 0, 0)),
+            ("#0f0", (0, 255, 0)),
+            ("#336699", (0x33, 0x66, 0x99)),
+            ("336699", (0x33, 0x66, 0x99)),
+            ("f00", (15, 0, 0)),
+            ("chucknorris", (0xC0, 0, 0)),
+            ("#6491a", (0x64, 0x91, 0xA0)),
+        ] {
+            let (r, g, b) = color;
+            assert_eq!(legacy_color(text), Some(Color::rgb(r, g, b)), "{text}");
+        }
+        assert_eq!(legacy_color(" "), None);
+        assert_eq!(legacy_color("transparent"), None);
     }
 }

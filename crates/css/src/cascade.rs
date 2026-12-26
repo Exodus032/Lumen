@@ -93,7 +93,7 @@ fn origin_level(o: StyleOrigin) -> u8 {
 
 const AUTHOR: u8 = 2;
 
-const PSEUDOS: [PseudoElement; 14] = [
+const PSEUDOS: [PseudoElement; 18] = [
     PseudoElement::Before,
     PseudoElement::After,
     PseudoElement::Marker,
@@ -106,6 +106,10 @@ const PSEUDOS: [PseudoElement; 14] = [
     PseudoElement::DateTimeEdit,
     PseudoElement::ColorSwatchWrapper,
     PseudoElement::ColorSwatch,
+    PseudoElement::Bar,
+    PseudoElement::BarValue,
+    PseudoElement::BarFair,
+    PseudoElement::BarPoor,
     PseudoElement::FileButton,
     PseudoElement::TargetText,
 ];
@@ -3590,6 +3594,10 @@ impl<'a> Ctx<'a> {
                         && el.is("input")
                         && buf.iter().any(|&(r, _)| rules[r as usize].origin >= AUTHOR)
                 }
+                PseudoElement::Bar
+                | PseudoElement::BarValue
+                | PseudoElement::BarFair
+                | PseudoElement::BarPoor => el.is("progress") || el.is("meter"),
             };
             if !eligible {
                 continue;
@@ -4613,6 +4621,7 @@ fn copy_prop(prop: Prop, dst: &mut ComputedStyle, src: &ComputedStyle) {
         P::VerticalAlign => dst.vertical_align = src.vertical_align,
         P::ListStyleType => dst.list_style_type = src.list_style_type,
         P::ListStylePosition => dst.list_style_position = src.list_style_position,
+        P::ListStyleImage => dst.list_style_image.clone_from(&src.list_style_image),
         P::Cursor => dst.cursor = src.cursor,
         P::PointerEvents => dst.pointer_events = src.pointer_events,
         P::UserSelect => dst.user_select = src.user_select,
@@ -6883,7 +6892,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                     c.resolve_full(self.s.color, self.s.color_origin(ColorSlot::Color), scheme);
                 *edge(&mut self.s.border_color, i) = color;
                 self.s.set_color_origin(ColorSlot::border(i), origin);
-                self.f.border_color_current[i] = false;
+                self.f.border_color_current[i] = matches!(c, ColorSpec::CurrentColor);
             }
             (
                 P::BorderTopLeftRadius
@@ -7167,6 +7176,16 @@ impl<'b, 'a> Builder<'b, 'a> {
             }
             (P::ListStyleType, V::ListStyleType(t)) => self.s.list_style_type = *t,
             (P::ListStylePosition, V::ListStylePosition(p)) => self.s.list_style_position = *p,
+            (P::ListStyleImage, V::BorderImageSource(spec)) => {
+                self.s.list_style_image = spec.as_ref().map(|s| {
+                    Arc::new(match s {
+                        layers::ImageSpec::Url(url) => BorderImageSource::Url((**url).clone()),
+                        layers::ImageSpec::Gradient(g) => {
+                            BorderImageSource::Gradient(self.gradient(g))
+                        }
+                    })
+                });
+            }
             (P::Cursor, V::Cursor(c)) => self.s.cursor = *c,
             (P::PointerEvents, V::PointerEvents(p)) => self.s.pointer_events = *p,
             (P::UserSelect, V::UserSelect(u)) => self.s.user_select = *u,
@@ -7772,6 +7791,11 @@ impl<'b, 'a> Builder<'b, 'a> {
         // snapped to device pixels like browsers do.
         let dpr = self.ctx.media.device_pixel_ratio.max(0.01);
         let color_origin = s.color_origin(ColorSlot::Color);
+        s.border_unset = self.f.border_color_current.contains(&true)
+            && !matches!(
+                self.el.name.as_str(),
+                "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "colgroup" | "col"
+            );
         for i in 0..4 {
             if self.f.border_color_current[i] {
                 *edge(&mut s.border_color, i) = s.color;

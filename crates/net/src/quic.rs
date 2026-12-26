@@ -13,7 +13,7 @@
 //! by [`MAX_CRYPTO_GAP`].
 
 use std::collections::BTreeMap;
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -2314,10 +2314,8 @@ fn bind_socket(addr: SocketAddr) -> Result<UdpSocket> {
 /// back to the HTTP/1.1 path.
 pub(crate) fn fetch(request: H3Request) -> Result<H3Response> {
     let deadline = request.deadline;
-    let addrs: Vec<SocketAddr> = (request.connect_host.as_str(), request.port)
-        .to_socket_addrs()
-        .map_err(|e| Error::Network(format!("QUIC DNS failed: {e}")))?
-        .collect();
+    let addrs = crate::tcp::resolve(&request.connect_host, request.port)
+        .map_err(|e| Error::Network(format!("QUIC DNS failed: {e}")))?;
     let Some(addr) = addrs.first().copied() else {
         return Err(Error::Network("QUIC DNS returned no addresses".into()));
     };

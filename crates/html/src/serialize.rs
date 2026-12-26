@@ -3,6 +3,7 @@
 //! Iterative (explicit stack), so arbitrarily deep trees cannot overflow
 //! the thread stack. A `<template>` serializes its content fragment.
 
+use lumen_common::dom::xml::XmlNode;
 use lumen_common::dom::{Document, ElementData, Namespace, NodeData, NodeId, ShadowRootMode};
 
 /// HTML elements serialized without children or an end tag.
@@ -101,11 +102,21 @@ pub(crate) fn serialize(
                     escape(text, false, &mut out);
                 }
             }
-            NodeData::Comment(text) => {
-                out.push_str("<!--");
-                out.push_str(text);
-                out.push_str("-->");
-            }
+            NodeData::Comment(text) => match doc.xml_node(id) {
+                // (With a `?` at the end, as Chrome writes it.)
+                Some(XmlNode::Instruction { target }) => {
+                    out.push_str("<?");
+                    out.push_str(target);
+                    out.push(' ');
+                    out.push_str(text);
+                    out.push_str("?>");
+                }
+                _ => {
+                    out.push_str("<!--");
+                    out.push_str(text);
+                    out.push_str("-->");
+                }
+            },
             NodeData::Doctype { name } => {
                 out.push_str("<!DOCTYPE ");
                 out.push_str(name);

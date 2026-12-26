@@ -1888,12 +1888,12 @@ fn range_track_progress_and_centred_thumb() {
     match &items[2] {
         DisplayItem::Rect { rect, color, .. } => {
             assert_eq!(*color, ACCENT_LIGHT);
-            assert_eq!(*rect, r(12.0, 18.0, 50.0, 4.0));
+            assert_eq!(*rect, r(12.0, 16.0, 50.0, 8.0));
         }
         other => panic!("{other:?}"),
     }
     match &items[0] {
-        DisplayItem::Rect { rect, .. } => assert_eq!(*rect, r(12.0, 18.0, 100.0, 4.0)),
+        DisplayItem::Rect { rect, .. } => assert_eq!(*rect, r(12.0, 16.0, 100.0, 8.0)),
         other => panic!("{other:?}"),
     }
     // Ends: the thumb stays inside the content box.

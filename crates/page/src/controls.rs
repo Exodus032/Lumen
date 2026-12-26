@@ -117,10 +117,18 @@ fn snap(
     };
     found.unwrap_or(target)
 }
-/// The `<details>` whose summary `n` is (its first `<summary>` child).
+/// The `<details>` whose summary `n` is (its first `<summary>` child). A
+/// closed one without a summary shows a label of its own and nothing else.
 fn details_of_summary(st: &DocState, n: NodeId) -> Option<NodeId> {
     let doc = &st.doc;
-    if !doc.element(n)?.is("summary") {
+    let el = doc.element(n)?;
+    if el.is("details") && !el.has_attr("open") {
+        let bare = !doc
+            .children(n)
+            .any(|c| doc.element(c).is_some_and(|e| e.is("summary")));
+        return bare.then_some(n);
+    }
+    if !el.is("summary") {
         return None;
     }
     let details = doc.node(n).parent()?;
@@ -270,15 +278,16 @@ impl Engine {
         if misses.is_empty() {
             return false;
         }
-        let results: Vec<Option<bool>> = match page.script.as_ref() {
-            Some(script) => {
-                let mut ctx = script.borrow_mut();
-                misses
-                    .iter()
-                    .map(|(_, pattern, value)| ctx.pattern_matches(pattern, value))
-                    .collect()
-            }
-            None => vec![None; misses.len()],
+        // (Asked again once there is script.)
+        let Some(script) = page.script.as_ref() else {
+            return false;
+        };
+        let results: Vec<Option<bool>> = {
+            let mut ctx = script.borrow_mut();
+            misses
+                .iter()
+                .map(|(_, pattern, value)| ctx.pattern_matches(pattern, value))
+                .collect()
         };
         let mut st = page.state.borrow_mut();
         for ((id, pattern, value), result) in misses.into_iter().zip(results) {

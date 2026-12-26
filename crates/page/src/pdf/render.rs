@@ -478,6 +478,7 @@ impl PageImage {
             animation: None,
             origin_clean: true,
             partial: false,
+            turned: None,
         })
     }
 }

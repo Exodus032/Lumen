@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use lumen_common::dom::NodeId as DomId;
 use lumen_common::style::{
-    BorderStyle, ComputedStyle, Direction, LengthPercentage, LengthPercentageAuto, Overflow,
+    BorderStyle, Clear, ComputedStyle, Direction, LengthPercentage, LengthPercentageAuto, Overflow,
     TextAlign, TextEdgeOver, TextEdgeUnder, TextOverflow, TextWrapStyle, VerticalAlign, WhiteSpace,
 };
 use lumen_common::text::{FontMetrics, ShapedGlyph, ShapedText};
@@ -52,6 +52,14 @@ impl FontInfo {
 
     /// The leading above the text: half of it in whole pixels, rounded down
     /// (Blink's `FontHeight::AddLeading`); the rest goes below.
+    /// Without leading.
+    pub fn tight(self) -> FontInfo {
+        FontInfo {
+            line_height: self.ascent + self.descent,
+            ..self
+        }
+    }
+
     fn half_leading(&self) -> f32 {
         ((self.line_height - (self.ascent + self.descent)) / 2.0).floor()
     }
@@ -213,10 +221,23 @@ pub(crate) enum Item {
     Text(u32),
     Start(u32),
     End(u32),
-    Atomic { node: NodeId, parent: Option<u32> },
-    Float { node: NodeId, parent: Option<u32> },
-    Abs { node: NodeId, parent: Option<u32> },
-    Break { parent: Option<u32> },
+    Atomic {
+        node: NodeId,
+        parent: Option<u32>,
+    },
+    Float {
+        node: NodeId,
+        parent: Option<u32>,
+    },
+    Abs {
+        node: NodeId,
+        parent: Option<u32>,
+    },
+    /// `clear`: the next line starts below floats.
+    Break {
+        parent: Option<u32>,
+        clear: Clear,
+    },
 }
 
 /// `::first-line` restyling of the IFC's first line: the same runs shaped
@@ -265,6 +286,9 @@ pub(crate) struct InlineContent {
     /// and the container's `text-box-edge`.
     pub trim: (bool, bool),
     pub text_box_edge: Option<(TextEdgeOver, TextEdgeUnder)>,
+    /// A ruby base: the lines are as high as the fonts, whatever
+    /// `line-height` says.
+    pub tight: bool,
     pub result: Option<InlineResult>,
 }
 
@@ -301,6 +325,7 @@ impl InlineContent {
             quirks: false,
             trim: (false, false),
             text_box_edge: container.text_box_edge,
+            tight: false,
             result: None,
         }
     }
@@ -356,7 +381,7 @@ impl InlineContent {
             Item::Float { parent, .. }
             | Item::Abs { parent, .. }
             | Item::Atomic { parent, .. }
-            | Item::Break { parent } => parent,
+            | Item::Break { parent, .. } => parent,
             other => unreachable!("{other:?} has no recorded parent"),
         }
     }
@@ -450,6 +475,8 @@ pub(crate) struct Atom {
     pub padding: taffy::Rect<f32>,
     /// Baseline from the border-box top; `None` = bottom margin edge.
     pub baseline: Option<f32>,
+    /// Height of the ruby annotation above the base.
+    annotation: f32,
     pub valign: VerticalAlign,
     candidates: OofCandidates,
 }
@@ -643,7 +670,15 @@ fn measure_atom(tree: &mut BoxTree, node: NodeId, parent: Option<u32>, sizing: S
     // formatting contexts.)
     let scrolls = |o: Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);
     let clips = scrolls(n.style.overflow_x) || scrolls(n.style.overflow_y);
+    let annotation = match n.ruby {
+        Some(r) if !r.under => n
+            .children
+            .first()
+            .map_or(0.0, |&c| tree.node(c).layout.size.height),
+        _ => 0.0,
+    };
     let baseline = match &n.kind {
+        _ if n.ruby.is_some_and(|r| r.under) => out.baselines.first,
         BoxKind::Replaced(_) => None,
         BoxKind::Control(_) => out.baselines.first,
         _ if clips => None,
@@ -658,6 +693,7 @@ fn measure_atom(tree: &mut BoxTree, node: NodeId, parent: Option<u32>, sizing: S
         border,
         padding,
         baseline,
+        annotation,
         valign: n.style.vertical_align,
         candidates: out.oof_candidates,
     }
@@ -744,6 +780,7 @@ fn build_pieces(
                 let wraps = parent
                     .map_or(ic.white_space, |b| ic.boxes[b as usize].style.white_space)
                     .wraps();
+                let ruby = tree.node(node).ruby;
                 let mut p = Piece::new(
                     PieceKind::Atomic(atoms.len() as u32),
                     atom.size.width + atom.margin.left + atom.margin.right,
@@ -752,7 +789,7 @@ fn build_pieces(
                 // The opportunity before an atomic precedes the opening
                 // edges of the inline boxes it starts (their padding moves
                 // to the next line with it, as in Chrome).
-                if wraps {
+                if wraps && ruby.is_none_or(|r| r.break_before) {
                     let opening = pieces
                         .iter()
                         .rev()
@@ -763,7 +800,7 @@ fn build_pieces(
                         _ => p.break_before = true,
                     }
                 }
-                p.break_after = wraps;
+                p.break_after = wraps && ruby.is_none_or(|r| r.break_after);
                 atoms.push(atom);
                 pieces.push(p);
             }
@@ -1262,7 +1299,8 @@ fn child_order(tree: &BoxTree, parent: NodeId, child: NodeId) -> u32 {
 
 /// Vertical extent of one line relative to its root baseline (y down).
 /// Records each atom's final baseline shift and the deltas of
-/// line-box-aligned (`top`/`bottom`) inline boxes. Returns `(top, bottom)`.
+/// line-box-aligned (`top`/`bottom`) inline boxes. Ruby annotations may
+/// stick out by `room` above the line. Returns `(top, bottom)`.
 #[allow(clippy::too_many_arguments)]
 fn line_extent(
     ic: &InlineContent,
@@ -1273,6 +1311,7 @@ fn line_extent(
     shifts: &mut [f32],
     stamp: &mut [u32],
     line_no: u32,
+    room: f32,
     deltas: &mut Vec<(u32, f32)>,
 ) -> (f32, f32) {
     // The line height quirk: inline boxes (the root one included) holding
@@ -1343,7 +1382,7 @@ fn line_extent(
         match p.kind {
             PieceKind::Text { run, seg } if i < counted => {
                 let r = &texts[run as usize];
-                let f = r.font();
+                let f = if ic.tight { r.font().tight() } else { r.font() };
                 include(ic.edge_root(r.parent), r.shift, f.above(), f.below());
                 if let Some(fallbacks) = &r.fallbacks {
                     let seg = r.segs[seg as usize];
@@ -1369,11 +1408,12 @@ fn line_extent(
                     VerticalAlign::Super => ps + pf.font_size / 3.0 + 1.0,
                     VerticalAlign::Px(v) => ps + v,
                     VerticalAlign::Middle => ps + pf.x_height / 2.0 - (above - below) / 2.0,
+                    VerticalAlign::BaselineMiddle => ps - (above - below) / 2.0,
                     VerticalAlign::TextTop => ps + pf.ascent - above,
                     VerticalAlign::TextBottom => ps - pf.descent + below,
                 };
                 shifts[a as usize] = shift;
-                include(root, shift, above, below);
+                include(root, shift, above - atom.annotation.min(room), below);
             }
             _ => {}
         }
@@ -1723,6 +1763,7 @@ fn layout_lines(
                 &mut shifts,
                 &mut stamp,
                 line_no as u32,
+                if first_line { inset.top } else { 0.0 },
                 &mut deltas,
             )
         };
@@ -1896,6 +1937,13 @@ fn layout_lines(
             extra,
         });
         y += height;
+        if let PieceKind::Break(at) = pieces[end - 1].kind
+            && let Item::Break { clear, .. } = ic.items[at as usize]
+            && clear != Clear::None
+            && let Some(below) = env.ctx.cleared_threshold(crate::convert::clear(clear))
+        {
+            y = y.max(below - inset.top);
+        }
         i = end;
         for node in deferred.drain(..) {
             place_float(tree, &mut env, node, y, None);

@@ -33,7 +33,7 @@ pub(crate) struct Replaced {
     /// Natural size in CSS px (image size, or a UA default for other replaced elements).
     pub natural: Option<(f32, f32)>,
     /// Natural aspect ratio (width / height) when it doesn't follow from
-    /// `natural` (an `<svg>` `viewBox`).
+    /// `natural` (an `<svg>` `viewBox`); 0 when there is none (a frame).
     pub ratio: Option<f32>,
     /// The playback surface of a `<video>`/`<audio>` element, if the page
     /// attached one; its frame fills the content box.
@@ -45,10 +45,12 @@ pub(crate) struct Replaced {
 impl Replaced {
     /// Natural aspect ratio (width / height), if there is one.
     pub fn natural_ratio(&self) -> Option<f32> {
-        self.ratio.or_else(|| {
-            let (w, h) = self.natural?;
-            (w > 0.0 && h > 0.0).then(|| w / h)
-        })
+        self.ratio
+            .or_else(|| {
+                let (w, h) = self.natural?;
+                (h > 0.0).then(|| w / h)
+            })
+            .filter(|&r| r > 0.0)
     }
 }
 
@@ -92,6 +94,15 @@ pub(crate) enum BoxKind {
     Turned(Box<crate::turn::Turned>),
 }
 
+/// How a ruby base with its annotation sits in the line.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RubyColumn {
+    pub under: bool,
+    /// The line may break before and after it.
+    pub break_before: bool,
+    pub break_after: bool,
+}
+
 #[derive(Debug)]
 pub(crate) struct BoxNode {
     pub kind: BoxKind,
@@ -123,6 +134,9 @@ pub(crate) struct BoxNode {
     /// Some computation returned out-of-flow descendants it does not
     /// contain: never recorded.
     pub escapes: bool,
+    /// A ruby column: the annotation is its first child, or its last one
+    /// under the base.
+    pub ruby: Option<RubyColumn>,
     /// An element box whose subtree used a counter instance created before
     /// it, or that created one in scope after it: never recorded.
     pub counters_cross: bool,
@@ -152,6 +166,7 @@ impl BoxNode {
             calls: (NO_CALL, NO_CALL),
             in_context: false,
             escapes: false,
+            ruby: None,
             counters_cross: false,
         }
     }

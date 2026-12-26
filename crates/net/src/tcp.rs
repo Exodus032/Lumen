@@ -406,18 +406,92 @@ fn timeout_or_io(e: io::Error) -> ureq::Error {
     }
 }
 
+/// How long the addresses of one family have the field to themselves (Chrome).
+const FALLBACK: Duration = Duration::from_millis(300);
+/// How long an address that did not answer in time comes last.
+const SLOW_TTL: Duration = Duration::from_secs(10 * 60);
+/// Such addresses remembered at once.
+const MAX_SLOW: usize = 64;
+
+/// Addresses another family beat ([`connect_tcp`]).
+static SLOW: Mutex<Vec<(SocketAddr, Instant)>> = Mutex::new(Vec::new());
+
+/// The addresses of `host`, those that did not answer lately last.
 pub(crate) fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, ureq::Error> {
-    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    let mut addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
     if addrs.is_empty() {
         return Err(ureq::Error::HostNotFound);
     }
+    slow_last(&mut addrs);
     Ok(addrs)
 }
 
-/// Connect to the first address that answers, splitting the connect budget
-/// over the addresses geometrically (½, ¼, …) like ureq, so one blackholed
-/// address family does not eat all of it.
+fn slow_last(addrs: &mut [SocketAddr]) {
+    let mut slow = lock(&SLOW);
+    if slow.is_empty() {
+        return;
+    }
+    slow.retain(|(_, at)| at.elapsed() < SLOW_TTL);
+    addrs.sort_by_key(|a| slow.iter().any(|(s, _)| s == a));
+}
+
+/// Connect to the first address that answers. The addresses of the family
+/// that comes first are tried one after the other; if none has answered
+/// after [`FALLBACK`], or all failed, those of the other family are, too, and
+/// the first connection wins.
 pub(crate) fn connect_tcp(addrs: &[SocketAddr]) -> Result<TcpStream, ureq::Error> {
+    let Some(first) = addrs.first() else {
+        return Err(ureq::Error::HostNotFound);
+    };
+    let (own, other): (Vec<SocketAddr>, Vec<SocketAddr>) =
+        addrs.iter().partition(|a| a.is_ipv4() == first.is_ipv4());
+    if other.is_empty() {
+        return connect_in_turn(&own);
+    }
+    let (sender, results) = std::sync::mpsc::channel();
+    let start = |addrs: Vec<SocketAddr>| {
+        let sender = sender.clone();
+        // (The loser's connection closes when it cannot be handed over.)
+        std::thread::Builder::new()
+            .name("net-connect".to_owned())
+            .stack_size(128 << 10)
+            .spawn(move || {
+                let _ = sender.send(connect_in_turn(&addrs));
+            })
+    };
+    start(own.clone())?;
+    let mut last = match results.recv_timeout(FALLBACK) {
+        Ok(Ok(sock)) => return Ok(sock),
+        Ok(Err(e)) => Some(e),
+        Err(_) => None,
+    };
+    start(other)?;
+    drop(sender);
+    while let Ok(result) = results.recv() {
+        match result {
+            Ok(sock) => {
+                if sock
+                    .peer_addr()
+                    .is_ok_and(|a| a.is_ipv4() != first.is_ipv4())
+                {
+                    let mut slow = lock(&SLOW);
+                    slow.retain(|(a, _)| !own.contains(a));
+                    slow.extend(own.iter().map(|a| (*a, Instant::now())));
+                    let extra = slow.len().saturating_sub(MAX_SLOW);
+                    slow.drain(..extra);
+                }
+                return Ok(sock);
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or(ureq::Error::HostNotFound))
+}
+
+/// Connect to the first of `addrs` that answers, splitting the connect budget
+/// over the addresses geometrically (½, ¼, …) like ureq, so one blackholed
+/// address does not eat all of it.
+fn connect_in_turn(addrs: &[SocketAddr]) -> Result<TcpStream, ureq::Error> {
     let total = 2.0 * (1.0 - 0.5_f64.powi(addrs.len() as i32));
     let mut weight = 1.0;
     let mut last = None;
@@ -437,9 +511,9 @@ pub(crate) fn connect_tcp(addrs: &[SocketAddr]) -> Result<TcpStream, ureq::Error
     })
 }
 
-/// ureq's connector: `https` without a proxy goes through [`Tcp`] (handoff
-/// or a new connection with Lumen's TLS config); anything else through
-/// ureq's default chain.
+/// ureq's connector: without a proxy, `https` goes through [`Tcp`] (handoff
+/// or a new connection with Lumen's TLS config) and `http` through
+/// [`connect_tcp`]; anything else through ureq's default chain.
 #[derive(Debug)]
 pub(crate) struct Connector {
     tcp: Arc<Tcp>,
@@ -469,11 +543,26 @@ impl ureq::unversioned::transport::Connector for Connector {
             .uri
             .host()
             .map(|h| h.trim_start_matches('[').trim_end_matches(']'));
-        let (Some(host), true, None, None) =
-            (host, details.needs_tls(), details.config.proxy(), chained)
-        else {
+        let (Some(host), None, None) = (host, details.config.proxy(), chained) else {
             return self.fallback.connect(details, chained);
         };
+        let buffers = LazyBuffers::new(
+            details.config.input_buffer_size(),
+            details.config.output_buffer_size(),
+        );
+        if !details.needs_tls() {
+            let mut addrs = details.addrs.to_vec();
+            slow_last(&mut addrs);
+            let sock = connect_tcp(&addrs)?;
+            sock.set_nodelay(true)?;
+            let shutdown = Arc::new(sock.try_clone()?);
+            (details.register_shutdown)(Arc::downgrade(&shutdown) as Weak<dyn ShutdownHandle>)?;
+            return Ok(Some(Box::new(StreamTransport {
+                buffers,
+                stream: sock,
+                _shutdown: shutdown,
+            })));
+        }
         let key = PoolKey {
             host: host.to_owned(),
             port: details.uri.port_u16().unwrap_or(443),
@@ -492,29 +581,47 @@ impl ureq::unversioned::transport::Connector for Connector {
         };
         let shutdown = Arc::new(stream.sock.try_clone()?);
         (details.register_shutdown)(Arc::downgrade(&shutdown) as Weak<dyn ShutdownHandle>)?;
-        Ok(Some(Box::new(TlsTransport {
-            buffers: LazyBuffers::new(
-                details.config.input_buffer_size(),
-                details.config.output_buffer_size(),
-            ),
+        Ok(Some(Box::new(StreamTransport {
+            buffers,
             stream: rustls::StreamOwned::new(stream.tls, stream.sock),
             _shutdown: shutdown,
         })))
     }
 }
 
-/// An HTTP/1.1 TLS stream driven by ureq.
-struct TlsTransport {
+/// What HTTP/1.1 runs over: a socket, or a TLS session on one.
+trait Stream: Read + Write + Send + Sync + 'static {
+    const TLS: bool;
+    fn sock(&self) -> &TcpStream;
+}
+
+impl Stream for TcpStream {
+    const TLS: bool = false;
+    fn sock(&self) -> &TcpStream {
+        self
+    }
+}
+
+impl Stream for rustls::StreamOwned<ClientConnection, TcpStream> {
+    const TLS: bool = true;
+    fn sock(&self) -> &TcpStream {
+        &self.sock
+    }
+}
+
+/// An HTTP/1.1 stream driven by ureq.
+struct StreamTransport<S> {
     buffers: LazyBuffers,
-    stream: rustls::StreamOwned<ClientConnection, TcpStream>,
+    stream: S,
     /// Kept alive for ureq's weak shutdown registration.
     _shutdown: Arc<TcpStream>,
 }
 
-impl std::fmt::Debug for TlsTransport {
+impl<S: Stream> std::fmt::Debug for StreamTransport<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TlsTransport")
-            .field("peer", &self.stream.sock.peer_addr().ok())
+        f.debug_struct("StreamTransport")
+            .field("tls", &S::TLS)
+            .field("peer", &self.stream.sock().peer_addr().ok())
             .finish()
     }
 }
@@ -533,7 +640,7 @@ fn io_result(result: io::Result<()>, timeout: NextTimeout) -> Result<(), ureq::E
     }
 }
 
-impl Transport for TlsTransport {
+impl<S: Stream> Transport for StreamTransport<S> {
     fn buffers(&mut self) -> &mut dyn Buffers {
         &mut self.buffers
     }
@@ -541,7 +648,7 @@ impl Transport for TlsTransport {
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
         let timeout = timeout.for_write();
         self.stream
-            .sock
+            .sock()
             .set_write_timeout(timeout.not_zero().map(|t| *t))?;
         let output = &self.buffers.output()[..amount];
         let result = self
@@ -554,7 +661,7 @@ impl Transport for TlsTransport {
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
         let timeout = timeout.for_read();
         self.stream
-            .sock
+            .sock()
             .set_read_timeout(timeout.not_zero().map(|t| *t))?;
         let input = self.buffers.input_append_buf();
         let mut amount = 0;
@@ -567,7 +674,7 @@ impl Transport for TlsTransport {
     fn is_open(&mut self) -> bool {
         // Like ureq's TCP probe: an idle pooled connection has nothing to
         // read; EOF, an error or unexpected bytes mean it is unusable.
-        let sock = &self.stream.sock;
+        let sock = self.stream.sock();
         if sock.set_nonblocking(true).is_err() {
             return false;
         }
@@ -577,7 +684,7 @@ impl Transport for TlsTransport {
     }
 
     fn is_tls(&self) -> bool {
-        true
+        S::TLS
     }
 }
 
@@ -589,6 +696,25 @@ mod tests {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
     use super::*;
+
+    /// An IPv4 server whose host also has an IPv6 address nobody answers at:
+    /// the first connection waits a moment, the next not at all.
+    #[test]
+    fn a_dead_address_family_costs_a_moment_once() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let v4 = server.local_addr().unwrap();
+        // (Documentation addresses: no route, or no answer.)
+        let dead: SocketAddr = format!("[2001:db8::{:x}]:{}", v4.port(), v4.port())
+            .parse()
+            .unwrap();
+        let start = Instant::now();
+        let sock = connect_tcp(&[dead, v4]).unwrap();
+        assert_eq!(sock.peer_addr().unwrap(), v4);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let mut addrs = [dead, v4];
+        slow_last(&mut addrs);
+        assert_eq!(addrs, [v4, dead]);
+    }
 
     /// A valid brotli stream of uncompressed meta-blocks (RFC 7932 §9.2:
     /// WBITS 16, then `ISLAST=0, MNIBBLES=4, MLEN-1, ISUNCOMPRESSED=1` per

@@ -80,7 +80,12 @@ pub(crate) fn inner_text(sh: &Shared, id: NodeId) -> String {
 /// The children that can have boxes: a shadow host's only through a slot.
 fn rendered_children(doc: &Document, id: NodeId) -> impl Iterator<Item = NodeId> {
     let host = doc.shadow_root(id).is_some();
+    // (Of a closed one its summary.)
+    let closed = doc
+        .element(id)
+        .is_some_and(|e| e.is("details") && !e.has_attr("open"));
     doc.children(id)
+        .filter(move |&c| !closed || doc.node(c).is_element())
         .filter(move |&c| !host || doc.assigned_slot(c).is_some())
 }
 

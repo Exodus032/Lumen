@@ -5,7 +5,9 @@
 //! changes (resize, scale, attribute changes).
 
 use lumen_common::Url;
-use lumen_common::dom::{Document, ElementData, NodeId};
+use lumen_common::dom::{Document, ElementData, Namespace, NodeId};
+use lumen_common::embed::Embedded;
+use lumen_common::forms::InputType;
 use lumen_common::image::type_supported;
 use lumen_common::style::{MediaContext, StyleEngine};
 
@@ -31,7 +33,14 @@ struct Candidate<'a> {
 /// Elements whose picture the page fetches into the `ImageMap`: `<img>`
 /// and `<video>` (its `poster`, drawn until playback, which Lumen lacks).
 pub(crate) fn is_image_element(el: &ElementData) -> bool {
-    el.is("img") || el.is("video")
+    if el.namespace == Namespace::Svg {
+        return el.name == "image";
+    }
+    el.is("img")
+        || el.is("video")
+        || el.is("object")
+        || el.is("embed")
+        || InputType::of(el) == Some(InputType::Image)
 }
 
 /// A `crossorigin` attribute's state (a CORS settings attribute).
@@ -77,6 +86,25 @@ pub(crate) fn element_source(
         let poster = el.attr("poster").filter(|p| !p.trim().is_empty())?;
         let source = ImageSource::no_cors(doc.resolve_url(poster)?);
         return Some((source, 1.0));
+    }
+    if el.namespace == Namespace::Svg {
+        let href = el.attr("href").or(el.attr("xlink:href"))?.trim();
+        // (The decoder reads those by itself.)
+        if href.is_empty() || href.starts_with("data:") {
+            return None;
+        }
+        return Some((ImageSource::no_cors(doc.resolve_url(href)?), 1.0));
+    }
+    if el.is("input") {
+        let src = el.attr("src").filter(|s| !s.trim().is_empty())?;
+        return Some((ImageSource::no_cors(doc.resolve_url(src)?), 1.0));
+    }
+    if el.is("object") || el.is("embed") {
+        // (Also once it failed: that is known by its source.)
+        return match doc.embedded_source(id)? {
+            Embedded::Image(url) => Some((ImageSource::no_cors(url), 1.0)),
+            _ => None,
+        };
     }
     let cross_origin = match el.attr("crossorigin") {
         None => CrossOrigin::None,
@@ -188,6 +216,50 @@ fn pick<'a>(candidates: &[Candidate<'a>], size: f32, ratio: f32) -> Option<(&'a 
     best_above
         .or(best_below)
         .map(|(density, url)| (url, if density > 0.0 { density } else { 1.0 }))
+}
+
+/// Whether the `<area>` `area` covers the point of its image.
+pub(crate) fn area_contains(area: &ElementData, x: f32, y: f32) -> bool {
+    let shape = area.attr("shape").unwrap_or("rect").to_ascii_lowercase();
+    if shape == "default" {
+        return true;
+    }
+    let coords: Vec<f32> = area
+        .attr("coords")
+        .unwrap_or("")
+        .split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let digits = s
+                .find(|c: char| !matches!(c, '0'..='9' | '.' | '-' | '+'))
+                .unwrap_or(s.len());
+            s[..digits].parse().unwrap_or(0.0)
+        })
+        .collect();
+    match (shape.as_str(), &*coords) {
+        ("circle" | "circ", [cx, cy, r, ..]) => {
+            *r > 0.0 && (x - cx).powi(2) + (y - cy).powi(2) <= r * r
+        }
+        ("poly" | "polygon", points) if points.len() >= 6 => {
+            // (Even-odd.)
+            let points: Vec<[f32; 2]> = points.as_chunks().0.to_vec();
+            let mut inside = false;
+            let mut previous = points[points.len() - 1];
+            for &[px, py] in &points {
+                let [qx, qy] = previous;
+                if (py > y) != (qy > y) && x < (qx - px) * (y - py) / (qy - py) + px {
+                    inside = !inside;
+                }
+                previous = [px, py];
+            }
+            inside
+        }
+        ("circle" | "circ" | "poly" | "polygon", _) => false,
+        (_, [x0, y0, x1, y1, ..]) => {
+            (x0.min(*x1)..x0.max(*x1)).contains(&x) && (y0.min(*y1)..y0.max(*y1)).contains(&y)
+        }
+        _ => false,
+    }
 }
 
 /// HTML "parse a srcset attribute": candidates with valid descriptors.
@@ -493,5 +565,25 @@ mod tests {
         assert!(type_supported("image/WEBP; q=1"));
         assert!(type_supported("image/avif"));
         assert!(!type_supported("image/jxl"));
+    }
+
+    #[test]
+    fn areas_of_image_maps() {
+        let area = |shape: &str, coords: &str| {
+            let doc = lumen_common::fakes::DocBuilder::new("https://example.com/")
+                .open("area", &[("id", "a"), ("shape", shape), ("coords", coords)])
+                .close()
+                .finish();
+            let id = doc.element_by_id("a").unwrap();
+            move |x, y| area_contains(doc.element(id).unwrap(), x, y)
+        };
+        let rect = area("RECT", "20, 0 0 10px");
+        assert!(rect(5.0, 5.0) && !rect(5.0, 10.0) && !rect(20.0, 5.0));
+        let circle = area("circle", "10,10,5");
+        assert!(circle(13.0, 13.0) && !circle(14.0, 14.0));
+        let poly = area("poly", "0,0,20,0,0,20");
+        assert!(poly(5.0, 5.0) && !poly(15.0, 15.0));
+        assert!(area("default", "")(900.0, 900.0));
+        assert!(!area("rect", "1,2")(1.0, 2.0) && !area("poly", "1,1,2,2")(1.0, 1.0));
     }
 }

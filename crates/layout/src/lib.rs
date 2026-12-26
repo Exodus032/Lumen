@@ -73,6 +73,7 @@ mod columns;
 mod control;
 mod convert;
 mod emit;
+mod fallback;
 mod generated;
 mod incremental;
 mod inline;

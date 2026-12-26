@@ -32,7 +32,7 @@ use lumen_common::display::Icon;
 use lumen_common::dom::{Document, ElementData, ElementState, Namespace, NodeId as DomId};
 use lumen_common::forms::{InputType, TextSelection};
 use lumen_common::geom::{Edges, Point, Size};
-use lumen_common::layout::{CaretLine, ImageMap, SCROLLBAR_WIDTH, Widget};
+use lumen_common::layout::{BarFill, CaretLine, SCROLLBAR_WIDTH, Widget};
 use lumen_common::style::{
     Appearance, BorderStyle, Color, ColorScheme, ComputedStyle, Direction, Display, FontWeight,
     LengthPercentage, LengthPercentageAuto, Overflow, PseudoElement, ScrollbarWidth, StyleMap,
@@ -79,10 +79,12 @@ pub(crate) enum ControlKind {
     DateTime(DateKind),
     /// `<input type=color>`: Chrome's swatch button.
     Color,
+    /// `<progress>` and `<meter>` with the native look.
+    Bar,
 }
 
 /// The control kind of element `id`, or `None` if it is no control box.
-pub(crate) fn control_kind(id: DomId, e: &ElementData, images: &ImageMap) -> Option<ControlKind> {
+pub(crate) fn control_kind(e: &ElementData, style: &ComputedStyle) -> Option<ControlKind> {
     if e.namespace != Namespace::Html {
         return None;
     }
@@ -96,15 +98,12 @@ pub(crate) fn control_kind(id: DomId, e: &ElementData, images: &ImageMap) -> Opt
         "input" => {
             let t = InputType::parse(e.attr("type"));
             Some(match t {
-                InputType::Hidden => return None,
-                InputType::Image if images.contains_key(&id) => return None,
+                InputType::Hidden | InputType::Image => return None,
                 InputType::Checkbox => ControlKind::Checkbox,
                 InputType::Radio => ControlKind::Radio,
                 InputType::Range => ControlKind::Range,
                 InputType::File => ControlKind::File,
-                InputType::Submit | InputType::Reset | InputType::Button | InputType::Image => {
-                    ControlKind::Button(t)
-                }
+                InputType::Submit | InputType::Reset | InputType::Button => ControlKind::Button(t),
                 InputType::Color => ControlKind::Color,
                 _ if DateKind::of(t).is_some() => {
                     ControlKind::DateTime(DateKind::of(t).unwrap_or(DateKind::Date))
@@ -114,8 +113,49 @@ pub(crate) fn control_kind(id: DomId, e: &ElementData, images: &ImageMap) -> Opt
                 },
             })
         }
+        "progress" | "meter" if style.native_frame => Some(ControlKind::Bar),
         _ => None,
     }
+}
+
+/// How far and how a `<progress>` or `<meter>` is filled.
+pub(crate) fn bar(e: &ElementData) -> (f32, f32, BarFill) {
+    let num = |name: &str| {
+        e.attr(name)
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+    };
+    if e.is("progress") {
+        let max = num("max").filter(|m| *m > 0.0).unwrap_or(1.0);
+        return match num("value") {
+            Some(v) => (0.0, (v / max).clamp(0.0, 1.0) as f32, BarFill::Accent),
+            // (It only says that something goes on.)
+            None => (0.2, 0.4, BarFill::Accent),
+        };
+    }
+    let min = num("min").unwrap_or(0.0);
+    let max = num("max").unwrap_or(1.0).max(min);
+    let value = num("value").unwrap_or(0.0).clamp(min, max);
+    let low = num("low").unwrap_or(min).clamp(min, max);
+    let high = num("high").unwrap_or(max).clamp(low, max);
+    let best = num("optimum").unwrap_or((min + max) / 2.0).clamp(min, max);
+    let inside = (low..=high).contains(&value);
+    let fill = match () {
+        () if (low..=high).contains(&best) => match inside {
+            true => BarFill::Good,
+            false => BarFill::Fair,
+        },
+        // The best is at one end: the value there, between, or at the other.
+        () if best < low && value <= low || best > high && value >= high => BarFill::Good,
+        () if inside => BarFill::Fair,
+        () => BarFill::Poor,
+    };
+    let to = if max > min {
+        (value - min) / (max - min)
+    } else {
+        0.0
+    };
+    (0.0, to as f32, fill)
 }
 
 /// HTML "rules for parsing non-negative integers" (leading digits).
@@ -192,8 +232,11 @@ pub(crate) struct ControlBox {
     pub text: Option<Box<TextEdit>>,
     /// List boxes only.
     pub list: Option<Box<ListBox>>,
-    /// Whether the box has a text baseline (else: bottom margin edge).
+    /// Whether the box has a text baseline.
     pub baseline: bool,
+    /// Without one: how far the baseline is above the lower border edge
+    /// (`None`: it is the bottom margin edge).
+    pub lift: Option<f32>,
     /// `field-sizing: content`: the natural size is the inner text's.
     pub fits_text: bool,
 }
@@ -454,6 +497,7 @@ pub(crate) fn build(
         text: None,
         list: None,
         baseline: true,
+        lift: None,
         fits_text: false,
     };
     let fits = fits_content(style);
@@ -472,6 +516,7 @@ pub(crate) fn build(
             };
             cb.natural = (CHECK_SIZE, CHECK_SIZE);
             cb.baseline = false;
+            cb.lift = Some(0.0);
         }
         ControlKind::Range => {
             let num = |v: Option<&str>| {
@@ -493,6 +538,13 @@ pub(crate) fn build(
                 };
             }
             cb.natural = RANGE_SIZE;
+            cb.baseline = false;
+            cb.lift = Some(0.0);
+        }
+        ControlKind::Bar => {
+            let (from, to, fill) = bar(e);
+            cb.widget = Widget::Bar { from, to, fill };
+            cb.natural = (0.0, 0.0);
             cb.baseline = false;
         }
         ControlKind::Text { password } => {
@@ -550,20 +602,16 @@ pub(crate) fn build(
             };
             cb.natural = (44.0, 23.0);
             cb.baseline = false;
+            cb.lift = Some(5.0);
         }
         ControlKind::Button(t) => {
-            let label: Cow<'_, str> = match t {
-                InputType::Image => {
-                    Cow::Borrowed(e.attr("alt").filter(|a| !a.is_empty()).unwrap_or("Submit"))
-                }
-                _ => match stored_value.or(e.attr("value")) {
-                    Some(v) => strip_newlines(v),
-                    None => Cow::Borrowed(match t {
-                        InputType::Submit => "Submit",
-                        InputType::Reset => "Reset",
-                        _ => "",
-                    }),
-                },
+            let label: Cow<'_, str> = match stored_value.or(e.attr("value")) {
+                Some(v) => strip_newlines(v),
+                None => Cow::Borrowed(match t {
+                    InputType::Submit => "Submit",
+                    InputType::Reset => "Reset",
+                    _ => "",
+                }),
             };
             let vs = inner_style(style, WhiteSpace::Pre);
             let mut run = RunBuilder::new(cx.text, &vs);
@@ -727,6 +775,10 @@ pub(crate) fn build(
         }
         ControlKind::ListBox => {
             cb.center = false;
+            // (An option's least height and lower padding.)
+            let line = line.max(style.font_size * 1.2) + 1.0;
+            cb.baseline = false;
+            cb.lift = Some(3.0);
             let list = build_list(cx, id, style, line);
             let widest = list
                 .rows
@@ -1025,7 +1077,10 @@ fn build_text(
             line,
         )
     };
-    let ws = if multiline {
+    let unwrapped = matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::Nowrap)
+        || e.attr("wrap")
+            .is_some_and(|w| w.eq_ignore_ascii_case("off"));
+    let ws = if multiline && !unwrapped {
         WhiteSpace::PreWrap
     } else {
         WhiteSpace::Pre
@@ -1202,7 +1257,13 @@ fn build_list(
     row_height: f32,
 ) -> ListBox {
     let doc = cx.doc;
-    let (sel_bg, sel_text) = highlight_colors(style.color_scheme);
+    // Gray while the keyboard is elsewhere.
+    let (sel_bg, sel_text) = match style.color_scheme {
+        ColorScheme::Light if doc.focused() != Some(id) => {
+            (Color::rgb(0xCE, 0xCE, 0xCE), style.color)
+        }
+        scheme => highlight_colors(scheme),
+    };
     let mut rows = Vec::new();
     for (el, group, in_group) in select_items(doc, id) {
         if doc.element(el).is_some_and(|e| e.has_attr("hidden")) {
@@ -1293,6 +1354,8 @@ pub(crate) fn compute_control(
             0.0
         };
         out.baselines.first = Some(top + off + cb.strut.above());
+    } else if let Some(lift) = cb.lift {
+        out.baselines.first = Some(out.size.height - lift);
     }
     out
 }

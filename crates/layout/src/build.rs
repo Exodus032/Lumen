@@ -20,15 +20,17 @@ use crate::turn::{Turned, TurnedStyles};
 use lumen_common::dom::{
     Document, ElementData, ElementState, Namespace, NodeData, NodeId as DomId,
 };
+use lumen_common::embed::Embedded;
 use lumen_common::flow::WritingMode;
 use lumen_common::forms::InputType;
-use lumen_common::layout::{CssImageMap, ImageMap};
+use lumen_common::image::DecodedImage;
+use lumen_common::layout::{BarFill, CssImageMap, ImageMap};
 use lumen_common::media::VideoMap;
 use lumen_common::style::{
-    Appearance, BorderCollapse, BorderStyle, BoxSizing, Color, ComputedStyle, Content, Direction,
-    Display, Float, LengthPercentage, LengthPercentageAuto, LineHeight, ListStylePosition,
-    ListStyleType, Overflow, Position, PseudoElement, StyleMap, TableLayout, TextBoxTrim,
-    WhiteSpace,
+    Appearance, BorderCollapse, BorderImageSource, BorderStyle, BoxSizing, Color, ComputedStyle,
+    Content, Direction, Display, Float, GradientLayer, LayerGeometry, LengthPercentage,
+    LengthPercentageAuto, LineHeight, ListStylePosition, ListStyleType, Overflow, Position,
+    PseudoElement, StyleMap, TableLayout, TextAlign, TextBoxTrim, WhiteSpace,
 };
 use lumen_common::text::{FontDescriptor, FontMetrics, ShapedText, TextSystem};
 use taffy::NodeId;
@@ -36,6 +38,7 @@ use taffy::NodeId;
 use crate::anchor::Named;
 use crate::control::{self, AvgCharCache};
 use crate::convert::{self, Conv, Inner, Role};
+use crate::fallback::{self, Fallback};
 use crate::generated::{Generated, marker_text};
 use crate::inline_build::{RunBuilder, first_letter_range};
 use crate::subtree;
@@ -71,6 +74,8 @@ pub(crate) struct Builder<'a> {
     videos: &'a VideoMap,
     pub tree: BoxTree,
     counters: Generated,
+    /// The next box to build with this element is its fieldset's legend.
+    legend: Option<DomId>,
     first_line: Option<Pending>,
     first_letter: Option<Pending>,
     next_token: u32,
@@ -276,10 +281,37 @@ fn canvas_dim(e: &ElementData, name: &str, default: f32) -> f32 {
 }
 
 /// An anonymous box style inheriting from `parent` with `display`.
+/// Whether `display` is `value`, one the layout has no own type for.
+fn is_display(style: &ComputedStyle, value: &str) -> bool {
+    style
+        .property_text("display")
+        .is_some_and(|d| &**d == value)
+}
+
 fn anon_style(parent: &ComputedStyle, display: Display) -> Arc<ComputedStyle> {
     let mut s = ComputedStyle::inherit_from(parent);
     s.display = display;
     Arc::new(s)
+}
+
+/// A list item's marker in its first line.
+enum InsideMarker {
+    Text(String, Arc<ComputedStyle>),
+    Image(NodeId),
+}
+
+impl InsideMarker {
+    /// Begin the line of the list item `id` with it.
+    fn start(self, id: DomId, run: &mut RunBuilder<'_>) {
+        match self {
+            InsideMarker::Text(text, style) => {
+                run.open_box(id, &style, true);
+                run.push_generated(id, &text, &style);
+                run.close_box();
+            }
+            InsideMarker::Image(node) => run.push_atomic(node),
+        }
+    }
 }
 
 /// A row group / row under construction.
@@ -327,6 +359,7 @@ impl<'a> Builder<'a> {
             videos,
             tree: BoxTree::default(),
             counters: Generated::default(),
+            legend: None,
             first_line: None,
             first_letter: None,
             next_token: 0,
@@ -521,7 +554,13 @@ impl<'a> Builder<'a> {
         }
         let natural = match e.name.as_str() {
             "img" => {
-                let image = self.images.get(&id).cloned();
+                let mut image = self.images.get(&id).cloned();
+                if style
+                    .property_text("image-orientation")
+                    .is_some_and(|o| &**o == "none")
+                {
+                    image = image.map(|i| DecodedImage::as_stored(&i));
+                }
                 // An SVG with only a viewBox has a ratio but no natural size;
                 // an image that is not in yet is empty.
                 let density = self.doc.image_density(id);
@@ -557,12 +596,20 @@ impl<'a> Builder<'a> {
                 });
             }
             "input" if InputType::of(e) == Some(InputType::Image) => {
-                let image = self.images.get(&id).cloned()?;
-                let natural = Some((image.width as f32, image.height as f32));
+                let image = self.images.get(&id).cloned();
+                let natural = image
+                    .as_ref()
+                    .map_or((0.0, 0.0), |i| (i.width as f32, i.height as f32));
                 return Some(Replaced {
-                    image: Some(image),
-                    natural,
-                    ratio: None,
+                    ratio: image
+                        .as_ref()
+                        .filter(|i| !i.natural_size && i.height > 0)
+                        .map(|i| i.width as f32 / i.height as f32),
+                    natural: image
+                        .as_ref()
+                        .is_none_or(|i| i.natural_size)
+                        .then_some(natural),
+                    image,
                     video: None,
                     controls: ControlsBar::None,
                 });
@@ -576,12 +623,12 @@ impl<'a> Builder<'a> {
                     .as_ref()
                     .and_then(|v| v.video_size())
                     .map(|(w, h)| (w as f32, h as f32))
-                    .or_else(|| image.as_ref().map(|i| (i.width as f32, i.height as f32)))
-                    .unwrap_or((300.0, 150.0));
+                    .or_else(|| image.as_ref().map(|i| (i.width as f32, i.height as f32)));
                 return Some(Replaced {
                     image,
-                    natural: Some(natural),
-                    ratio: None,
+                    // (Only what it shows has a ratio.)
+                    ratio: natural.is_none().then_some(0.0),
+                    natural: natural.or(Some((300.0, 150.0))),
                     video,
                     controls: match e.attr("controls") {
                         Some(_) => ControlsBar::of_video(self.doc, id),
@@ -594,12 +641,12 @@ impl<'a> Builder<'a> {
             // UA hides it (`audio:not([controls]){display:none}`), so it
             // generates no box.
             "audio" => {
-                let video = self.videos.get(&id).cloned()?;
+                let video = self.videos.get(&id).cloned();
                 return Some(Replaced {
                     image: None,
                     natural: Some((300.0, 54.0)),
-                    ratio: None,
-                    video: Some(video),
+                    ratio: Some(0.0),
+                    video,
                     controls: ControlsBar::Audio,
                 });
             }
@@ -619,7 +666,29 @@ impl<'a> Builder<'a> {
                     controls: ControlsBar::None,
                 });
             }
-            "iframe" | "frame" | "embed" | "object" => (300.0, 150.0),
+            "embed" | "object" => match self.doc.embedded(id) {
+                Some(Embedded::Nothing) if e.is("object") => return None,
+                Some(Embedded::Nothing) => (0.0, 0.0),
+                Some(Embedded::Image(_)) => {
+                    let image = self.images.get(&id).cloned();
+                    let natural = image.as_ref().map_or(Some((0.0, 0.0)), |i| {
+                        i.natural_size.then_some((i.width as f32, i.height as f32))
+                    });
+                    let ratio = image
+                        .as_ref()
+                        .filter(|i| !i.natural_size && i.height > 0)
+                        .map(|i| i.width as f32 / i.height as f32);
+                    return Some(Replaced {
+                        image,
+                        natural,
+                        ratio,
+                        video: None,
+                        controls: ControlsBar::None,
+                    });
+                }
+                _ => (300.0, 150.0),
+            },
+            "iframe" | "frame" => (300.0, 150.0),
             // The snapshots of a view transition.
             "::view-transition-old" | "::view-transition-new" => {
                 let image = self.images.get(&id).cloned();
@@ -641,10 +710,203 @@ impl<'a> Builder<'a> {
         Some(Replaced {
             image: None,
             natural: Some(natural),
-            ratio: None,
+            ratio: Some(0.0),
             video: None,
             controls: ControlsBar::None,
         })
+    }
+
+    /// A `<progress>` or `<meter>` styled by the page: a bar in a bar.
+    fn build_bar(
+        &mut self,
+        id: DomId,
+        e: &ElementData,
+        style: &Arc<ComputedStyle>,
+        parent: ParentKind,
+    ) -> NodeId {
+        let (from, to, fill) = control::bar(e);
+        let value = match fill {
+            BarFill::Accent | BarFill::Good => PseudoElement::BarValue,
+            BarFill::Fair => PseudoElement::BarFair,
+            BarFill::Poor => PseudoElement::BarPoor,
+        };
+        let part = |b: &Self, which: PseudoElement, color: Color| {
+            let mut s = match b.pseudo(id, which) {
+                Some(s) => (*s).clone(),
+                None => {
+                    let mut s = ComputedStyle::inherit_from(style);
+                    s.background_color = color;
+                    s
+                }
+            };
+            if s.is_displayed() {
+                s.display = Display::Block;
+            }
+            s.box_sizing = BoxSizing::BorderBox;
+            s
+        };
+        let whole = LengthPercentageAuto::Percent(1.0);
+        let mut bar = part(self, PseudoElement::Bar, Color::rgb(0x80, 0x80, 0x80));
+        if bar.height.is_auto() {
+            bar.height = whole;
+        }
+        let mut filled = part(self, value, Color::rgb(0, 0x80, 0));
+        filled.width = LengthPercentageAuto::Percent(to - from);
+        filled.margin.left = LengthPercentageAuto::Percent(if style.direction == Direction::Rtl {
+            1.0 - to
+        } else {
+            from
+        });
+        if filled.height.is_auto() {
+            filled.height = whole;
+        }
+        let role = Role {
+            in_flow_parent: true,
+            replaced: false,
+        };
+        let mut children = Vec::new();
+        for s in [Arc::new(filled), Arc::new(bar)] {
+            if s.display == Display::None {
+                continue;
+            }
+            let ts = self.taffy_style(&s, Inner::Flow, role);
+            let mut node = BoxNode::new(BoxKind::Block, None, s, ts);
+            node.children = std::mem::take(&mut children);
+            children.push(self.tree.push(node));
+        }
+        let role = Role {
+            in_flow_parent: parent == ParentKind::Flow,
+            replaced: true,
+        };
+        let ts = self.taffy_style(style, Inner::Flow, role);
+        let mut node = BoxNode::new(BoxKind::Block, Some(id), style.clone(), ts);
+        node.children = children;
+        self.tree.push(node)
+    }
+
+    /// What an image that did not load shows in its place.
+    fn build_fallback(
+        &mut self,
+        id: DomId,
+        style: &Arc<ComputedStyle>,
+        parent: ParentKind,
+        what: Fallback,
+    ) -> NodeId {
+        let is_img = self.doc.element(id).is_some_and(|e| e.is("img"));
+        let mut s = (**style).clone();
+        let icon = |b: &mut Self| {
+            let ts = b.taffy_style(
+                &anon_style(style, Display::InlineBlock),
+                Inner::Flow,
+                Role {
+                    in_flow_parent: false,
+                    replaced: true,
+                },
+            );
+            b.tree.push(BoxNode::new(
+                BoxKind::Replaced(Replaced {
+                    image: Some(fallback::icon()),
+                    natural: Some((fallback::ICON_SIZE, fallback::ICON_SIZE)),
+                    ratio: None,
+                    video: None,
+                    controls: ControlsBar::None,
+                }),
+                None,
+                anon_style(style, Display::InlineBlock),
+                ts,
+            ))
+        };
+        let mut run = None;
+        let mut children = Vec::new();
+        match what {
+            Fallback::Text(text) => {
+                if s.display == Display::Inline {
+                    s.display = Display::InlineBlock;
+                    if is_img {
+                        // It flows like text: the size stated for the
+                        // picture does not count.
+                        s.width = LengthPercentageAuto::Auto;
+                        s.height = LengthPercentageAuto::Auto;
+                    }
+                }
+                let inner = anon_style(&s, Display::Inline);
+                let mut r = RunBuilder::new(self.text, &inner);
+                let icon = icon(self);
+                r.push_float(icon);
+                r.push_generated(id, &text, &inner);
+                run = Some(r);
+            }
+            Fallback::Icon => {
+                s.width = LengthPercentageAuto::Auto;
+                s.height = LengthPercentageAuto::Auto;
+                let role = Role {
+                    in_flow_parent: parent == ParentKind::Flow,
+                    replaced: true,
+                };
+                let ts = self.taffy_style(&s, Inner::Flow, role);
+                let kind = BoxKind::Replaced(Replaced {
+                    image: Some(fallback::icon()),
+                    natural: Some((fallback::ICON_SIZE, fallback::ICON_SIZE)),
+                    ratio: None,
+                    video: None,
+                    controls: ControlsBar::None,
+                });
+                return self
+                    .tree
+                    .push(BoxNode::new(kind, Some(id), Arc::new(s), ts));
+            }
+            Fallback::Frame => {
+                if s.display == Display::Inline {
+                    s.display = Display::InlineBlock;
+                }
+                s.overflow_x = Overflow::Hidden;
+                s.overflow_y = Overflow::Hidden;
+                let mut frame = ComputedStyle::inherit_from(&s);
+                frame.display = Display::Block;
+                frame.box_sizing = BoxSizing::BorderBox;
+                frame.width = LengthPercentageAuto::Percent(1.0);
+                frame.height = LengthPercentageAuto::Percent(1.0);
+                frame.line_height = LineHeight::Px(0.0);
+                let line = Color::rgb(0xC0, 0xC0, 0xC0);
+                frame.border_width = lumen_common::geom::Edges::all(1.0);
+                frame.border_style = lumen_common::geom::Edges::all(BorderStyle::Solid);
+                frame.border_color = lumen_common::geom::Edges::all(line);
+                frame.padding = lumen_common::geom::Edges::all(LengthPercentage::Px(1.0));
+                frame.overflow_x = Overflow::Hidden;
+                frame.overflow_y = Overflow::Hidden;
+                let frame = Arc::new(frame);
+                let role = Role {
+                    in_flow_parent: true,
+                    replaced: false,
+                };
+                let ts = self.taffy_style(&frame, Inner::Flow, role);
+                let picture = icon(self);
+                let mut node = BoxNode::new(BoxKind::Block, None, frame, ts);
+                node.children = vec![picture];
+                children.push(self.tree.push(node));
+            }
+            Fallback::Nothing => {
+                s.display = Display::InlineBlock;
+                s.width = LengthPercentageAuto::Px(0.0);
+                s.height = LengthPercentageAuto::Px(0.0);
+            }
+        }
+        let role = Role {
+            in_flow_parent: parent == ParentKind::Flow,
+            replaced: false,
+        };
+        let ts = self.taffy_style(&s, Inner::Flow, role);
+        let kind = match run {
+            Some(run) => {
+                let content = self.finish_run(run);
+                children.extend(inline_children(&content));
+                BoxKind::Inline(Box::new(content))
+            }
+            None => BoxKind::Block,
+        };
+        let mut node = BoxNode::new(kind, Some(id), Arc::new(s), ts);
+        node.children = children;
+        self.tree.push(node)
     }
 
     /// The replaced content of a `content: url()` box: the decoded image
@@ -865,6 +1127,7 @@ impl<'a> Builder<'a> {
             mode,
             physical: self.physical,
             counters: std::mem::take(&mut self.counters),
+            legend: None,
             ..Builder::new(
                 self.doc,
                 &styles.map,
@@ -939,16 +1202,11 @@ impl<'a> Builder<'a> {
     }
 
     /// The form control `id` is drawn as.
-    fn control(
-        &self,
-        id: DomId,
-        e: &ElementData,
-        style: &ComputedStyle,
-    ) -> Option<control::ControlKind> {
+    fn control(&self, e: &ElementData, style: &ComputedStyle) -> Option<control::ControlKind> {
         if style.appearance == Appearance::Base && e.is("select") {
             return None;
         }
-        control::control_kind(id, e, self.images)
+        control::control_kind(e, style)
     }
 
     fn build_box_inner(
@@ -964,7 +1222,7 @@ impl<'a> Builder<'a> {
             self.first_letter = None;
             return self.build_turned(id, e, style, parent, mode);
         }
-        if let Some(kind) = self.control(id, e, style) {
+        if let Some(kind) = self.control(e, style) {
             self.first_line = None;
             self.first_letter = None;
             let role = Role {
@@ -980,6 +1238,17 @@ impl<'a> Builder<'a> {
                 tree: &mut self.tree,
             };
             return control::build(&mut cx, id, e, style, kind, ts);
+        }
+        if (e.is("progress") || e.is("meter")) && e.namespace == Namespace::Html {
+            return self.build_bar(id, e, style, parent);
+        }
+        if (e.is("img") || e.is("input"))
+            && e.namespace == Namespace::Html
+            && style.content_image().is_none()
+            && !self.images.contains_key(&id)
+            && let Some(f) = fallback::fallback(self.doc, id, e, style)
+        {
+            return self.build_fallback(id, style, parent, f);
         }
         if let Some(mut rep) = self.replaced(id, e, style) {
             if self.mode.is_vertical() {
@@ -1054,6 +1323,29 @@ impl<'a> Builder<'a> {
             replaced: false,
         };
         let mut ts = self.taffy_style(style, inner, role);
+        if self.legend == Some(id) {
+            self.legend = None;
+            self.fit_legend(id, style, &mut ts);
+        }
+        if e.has_attr("contenteditable")
+            && self.doc.node(id).first_child().is_none()
+            && !e
+                .attr("contenteditable")
+                .is_some_and(|v| v.eq_ignore_ascii_case("false"))
+            && !style.display.is_inline_level()
+            && matches!(style.min_height, LengthPercentageAuto::Auto)
+        {
+            // A line to write in.
+            let metrics = self.text.font_metrics(&FontDescriptor::from_style(style));
+            let mut line = style.line_height_with(&metrics);
+            if style.box_sizing == BoxSizing::BorderBox {
+                line += style.padding.top.resolve(0.0)
+                    + style.padding.bottom.resolve(0.0)
+                    + style.border_width.top
+                    + style.border_width.bottom;
+            }
+            ts.min_size.height = taffy::LengthPercentageAuto::length(line);
+        }
         let button = e.namespace == Namespace::Html && e.name == "button";
         if button && role.in_flow_parent && style.width == LengthPercentageAuto::Auto {
             // A block-level button is a widget: `width: auto` shrink-wraps
@@ -1068,6 +1360,24 @@ impl<'a> Builder<'a> {
             self.tree.node_mut(node).center_content = true;
         }
 
+        if e.is("fieldset") && e.namespace == Namespace::Html && inner == Inner::Flow {
+            self.legend = self.doc.flat_children(id).find(|&c| {
+                self.doc.element(c).is_some_and(|e| e.is("legend"))
+                    && self
+                        .style(c)
+                        .is_some_and(|s| s.display != Display::None && !is_out_of_flow(&s))
+            });
+            if self.legend.is_some() {
+                // The legend takes the place of the upper border.
+                let n = self.tree.node_mut(node);
+                n.taffy.border.top = taffy::LengthPercentage::length(0.0);
+                n.taffy.padding.top = taffy::LengthPercentage::length(0.0);
+                n.style = Arc::new(ComputedStyle {
+                    has_legend: true,
+                    ..(**style).clone()
+                });
+            }
+        }
         let mut inside_marker = None;
         if style.display == Display::ListItem || style.inline_list_item {
             inside_marker = self.marker(id, node, style);
@@ -1187,6 +1497,28 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// `ts` for the `<legend>` `id` of a fieldset: as wide as its content, at
+    /// the place `text-align` names, and the fieldset's padding below it.
+    fn fit_legend(&mut self, id: DomId, style: &ComputedStyle, ts: &mut taffy::Style) {
+        if style.width.is_auto() {
+            ts.size.width = taffy::Dimension::fit_content();
+        }
+        let auto = taffy::LengthPercentageAuto::auto();
+        match style.text_align {
+            TextAlign::Center | TextAlign::WebkitCenter => {
+                (ts.margin.left, ts.margin.right) = (auto, auto);
+            }
+            TextAlign::Right | TextAlign::WebkitRight => ts.margin.left = auto,
+            _ if style.direction == Direction::Rtl => ts.margin.left = auto,
+            _ => {}
+        }
+        let below = self.doc.flat_parent(id).and_then(|p| self.styles.get(p));
+        if let Some(LengthPercentage::Px(v)) = below.map(|p| p.padding.top) {
+            let own = style.margin.bottom.resolve(0.0).unwrap_or(0.0);
+            ts.margin.bottom = taffy::LengthPercentageAuto::length(own + v);
+        }
+    }
+
     /// The list item's marker: an outside marker is attached to `node`; an
     /// inside marker is returned as generated text to put in the first line.
     fn marker(
@@ -1194,7 +1526,7 @@ impl<'a> Builder<'a> {
         id: DomId,
         node: NodeId,
         style: &Arc<ComputedStyle>,
-    ) -> Option<(String, Arc<ComputedStyle>)> {
+    ) -> Option<InsideMarker> {
         let pseudo = self.pseudo(id, PseudoElement::Marker);
         let ms = pseudo.clone().unwrap_or_else(|| style.clone());
         // An inline-level list item's marker is always inside.
@@ -1204,6 +1536,10 @@ impl<'a> Builder<'a> {
             pseudo.as_ref().map(|p| &p.content),
             Some(Content::None | Content::Items(_))
         );
+        if !generated && let Some(image) = self.marker_image(style, &ms, outside) {
+            self.counters.list_item();
+            return Some(InsideMarker::Image(image));
+        }
         if outside
             && !generated
             && matches!(
@@ -1223,9 +1559,19 @@ impl<'a> Builder<'a> {
             }));
             return None;
         }
-        let (text, ms) = self.marker_text(id, style)?;
+        let (text, mut ms) = self.marker_text(id, style)?;
         if !outside {
-            return Some((text, ms));
+            if matches!(
+                ms.list_style_type,
+                ListStyleType::DisclosureOpen | ListStyleType::DisclosureClosed
+            ) && !generated
+            {
+                // (Its symbol is no taller than the text.)
+                let metrics = self.text.font_metrics(&FontDescriptor::from_style(&ms));
+                let line = ms.line_height_with(&metrics);
+                Arc::make_mut(&mut ms).line_height = LineHeight::Px(line);
+            }
+            return Some(InsideMarker::Text(text, ms));
         }
         let shaped = self.text.shape(&text, &FontDescriptor::from_style(&ms));
         let line_height = ms.line_height_with(&shaped.metrics);
@@ -1236,6 +1582,60 @@ impl<'a> Builder<'a> {
             symbol: None,
         }));
         None
+    }
+
+    /// The box of a `list-style-image`, for the item's first line: an outside
+    /// one hangs before its start. `None` without a picture.
+    fn marker_image(
+        &mut self,
+        style: &ComputedStyle,
+        marker: &Arc<ComputedStyle>,
+        outside: bool,
+    ) -> Option<NodeId> {
+        let mut s = ComputedStyle::inherit_from(marker);
+        s.display = Display::InlineBlock;
+        let (w, h) = match style.list_style_image.as_deref()? {
+            BorderImageSource::Url(url) => {
+                let image = self.css_images?.get(url)?;
+                s.background_image = Some(url.clone());
+                (image.width as f32, image.height as f32)
+            }
+            BorderImageSource::Gradient(gradient) => {
+                s.background_gradients = Arc::from([Arc::new(GradientLayer {
+                    gradient: gradient.clone(),
+                    geometry: LayerGeometry::default(),
+                    urls_above: 0,
+                })]);
+                // (Half the ascent, as a default object size.)
+                let metrics = self.text.font_metrics(&FontDescriptor::from_style(marker));
+                let side = metrics.ascent / 2.0;
+                (side, side)
+            }
+        };
+        s.background_geometry = None;
+        s.width = LengthPercentageAuto::Px(w);
+        s.height = LengthPercentageAuto::Px(h);
+        // Chrome's distance to the text.
+        const GAP: f32 = 7.0;
+        let before = LengthPercentageAuto::Px(if outside { -(w + GAP) } else { 0.0 });
+        let after = LengthPercentageAuto::Px(GAP);
+        (s.margin.left, s.margin.right) = match style.direction {
+            Direction::Ltr => (before, after),
+            Direction::Rtl => (after, before),
+        };
+        let role = Role {
+            in_flow_parent: false,
+            replaced: true,
+        };
+        let ts = self.taffy_style(&s, Inner::Flow, role);
+        let kind = BoxKind::Replaced(Replaced {
+            image: None,
+            natural: Some((w, h)),
+            ratio: None,
+            video: None,
+            controls: ControlsBar::None,
+        });
+        Some(self.tree.push(BoxNode::new(kind, None, Arc::new(s), ts)))
     }
 
     /// The marker's text and style; `None` when it has none.
@@ -1264,7 +1664,7 @@ impl<'a> Builder<'a> {
         node: NodeId,
         id: DomId,
         style: &Arc<ComputedStyle>,
-        inside_marker: Option<(String, Arc<ComputedStyle>)>,
+        inside_marker: Option<InsideMarker>,
     ) {
         let text = self.text;
         let mut flow = Flow {
@@ -1274,11 +1674,30 @@ impl<'a> Builder<'a> {
             open: Vec::new(),
             anon: None,
         };
-        if let Some((m, ms)) = inside_marker {
+        if let Some(marker) = inside_marker {
             let run = flow.run.get_or_insert_with(|| RunBuilder::new(text, style));
-            run.open_box(id, &ms, true);
-            run.push_generated(id, &m, &ms);
-            run.close_box();
+            marker.start(id, run);
+        }
+        if let Some(e) = self.doc.element(id)
+            && e.is("details")
+            && !self
+                .doc
+                .children(id)
+                .any(|c| self.doc.element(c).is_some_and(|c| c.is("summary")))
+        {
+            // The summary it shows without one of its own.
+            let mut run = RunBuilder::new(text, style);
+            let kind = if e.has_attr("open") {
+                ListStyleType::DisclosureOpen
+            } else {
+                ListStyleType::DisclosureClosed
+            };
+            let label = marker_text(kind, 0).unwrap_or_default() + "Details";
+            let metrics = text.font_metrics(&FontDescriptor::from_style(style));
+            let mut s = (**style).clone();
+            s.line_height = LineHeight::Px(style.line_height_with(&metrics));
+            run.push_generated(id, &label, &Arc::new(s));
+            self.close_run(&mut flow, run);
         }
         self.collect_pseudo(id, PseudoElement::Before, &mut flow);
         self.collect_children(id, style, &mut flow);
@@ -1304,7 +1723,7 @@ impl<'a> Builder<'a> {
         node: NodeId,
         id: DomId,
         style: &Arc<ComputedStyle>,
-        inside_marker: Option<(String, Arc<ComputedStyle>)>,
+        inside_marker: Option<InsideMarker>,
     ) {
         let children: Vec<DomId> = self.doc.layout_children(id).collect();
         let mut data = crate::columns::ColumnData::new(style);
@@ -1358,7 +1777,7 @@ impl<'a> Builder<'a> {
         children: &[DomId],
         before: bool,
         after: bool,
-        inside_marker: Option<(String, Arc<ComputedStyle>)>,
+        inside_marker: Option<InsideMarker>,
         boxes: &mut Vec<NodeId>,
         data: &mut crate::columns::ColumnData,
     ) {
@@ -1369,13 +1788,11 @@ impl<'a> Builder<'a> {
             open: Vec::new(),
             anon: None,
         };
-        if let Some((m, ms)) = inside_marker {
+        if let Some(marker) = inside_marker {
             let run = flow
                 .run
                 .get_or_insert_with(|| RunBuilder::new(self.text, style));
-            run.open_box(id, &ms, true);
-            run.push_generated(id, &m, &ms);
-            run.close_box();
+            marker.start(id, run);
         }
         if before {
             self.collect_pseudo(id, PseudoElement::Before, &mut flow);
@@ -1723,7 +2140,8 @@ impl<'a> Builder<'a> {
                     return;
                 }
                 let replaced = self.replaced(child, e, &style).is_some()
-                    || self.control(child, e, &style).is_some();
+                    || self.control(e, &style).is_some()
+                    || e.namespace == Namespace::Html && (e.is("progress") || e.is("meter"));
                 if style.display == Display::Inline && !replaced && !is_out_of_flow(&style) {
                     self.counters
                         .enter(e, &style, doc.flat_parent(child).unwrap_or(child));
@@ -1746,7 +2164,11 @@ impl<'a> Builder<'a> {
                         run.close_box();
                     }
                     self.collect_pseudo(child, PseudoElement::Before, flow);
-                    self.collect_children(child, &style, flow);
+                    if is_display(&style, "ruby") {
+                        self.collect_ruby(child, &style, flow);
+                    } else {
+                        self.collect_children(child, &style, flow);
+                    }
                     self.collect_pseudo(child, PseudoElement::After, flow);
                     flow.open.pop();
                     if let Some(run) = flow.run.as_mut() {
@@ -1768,6 +2190,205 @@ impl<'a> Builder<'a> {
             }
             _ => {}
         }
+    }
+
+    /// The children of a `<ruby>`: each annotation with the base before it.
+    fn collect_ruby(&mut self, id: DomId, style: &Arc<ComputedStyle>, flow: &mut Flow<'a>) {
+        let doc = self.doc;
+        // The character at the inner side of a neighbour.
+        let edge = |nodes: &[DomId], last: bool| -> Option<char> {
+            let mut text = String::new();
+            for &n in nodes {
+                match doc.text(n) {
+                    Some(t) => text.push_str(t),
+                    None => text.push_str(&doc.text_content(n)),
+                }
+            }
+            if last {
+                text.chars().next_back()
+            } else {
+                text.chars().next()
+            }
+        };
+        let siblings: Vec<DomId> = doc
+            .flat_parent(id)
+            .map(|p| doc.flat_children(p).collect())
+            .unwrap_or_default();
+        let at = siblings.iter().position(|&n| n == id);
+        let outside = |step: isize| {
+            let i = at?.checked_add_signed(step)?;
+            edge(&[*siblings.get(i)?], step < 0)
+        };
+        let mut previous = outside(-1);
+        let children: Vec<DomId> = doc
+            .flat_children(id)
+            .filter(|&c| match doc.element(c) {
+                Some(_) => self.style(c).is_some_and(|s| s.display != Display::None),
+                None => doc.text(c).is_some(),
+            })
+            .collect();
+        let is_text = |c: DomId| {
+            self.style(c)
+                .is_some_and(|s| is_display(&s, "ruby-text") && !is_out_of_flow(&s))
+        };
+        let ends: Vec<usize> = (0..children.len())
+            .filter(|&i| doc.element(children[i]).is_some() && is_text(children[i]))
+            .collect();
+        let mut start = 0;
+        for &end in &ends {
+            let base = &children[start..end];
+            start = end + 1;
+            let next = match children.get(start) {
+                Some(&n) => edge(&[n], false),
+                None => outside(1),
+            };
+            let breaks = |a: Option<char>, b: Option<char>| match (a, b) {
+                (Some(a), Some(b)) => {
+                    let pair = String::from_iter([a, b]);
+                    self.text
+                        .shape(&pair, &FontDescriptor::from_style(style))
+                        .breaks
+                        .iter()
+                        .any(|at| at.offset == a.len_utf8())
+                }
+                _ => true,
+            };
+            let column = crate::tree::RubyColumn {
+                under: style
+                    .property_text("ruby-position")
+                    .is_some_and(|p| &**p == "under"),
+                break_before: breaks(previous, edge(base, false)),
+                break_after: breaks(edge(base, true), next),
+            };
+            previous = edge(base, true);
+            let b = self.ruby_column(style, base, children[end], column);
+            flow.run
+                .get_or_insert_with(|| RunBuilder::new(self.text, &flow.container))
+                .push_atomic(b);
+        }
+        self.collect_child_list(id, style, flow, &children[start..]);
+    }
+
+    /// The box of the ruby base `base` with the annotation `rt`.
+    fn ruby_column(
+        &mut self,
+        style: &Arc<ComputedStyle>,
+        base: &[DomId],
+        rt: DomId,
+        column: crate::tree::RubyColumn,
+    ) -> NodeId {
+        let doc = self.doc;
+        let mut above = (*self.style(rt).expect("an annotation has a style")).clone();
+        above.display = Display::Block;
+        let mut below = ComputedStyle::inherit_from(style);
+        below.display = Display::Block;
+        let metrics = self.text.font_metrics(&FontDescriptor::from_style(style));
+        below.line_height = LineHeight::Px(metrics.ascent.round() + metrics.descent.round());
+        let align = style
+            .property_text("ruby-align")
+            .map_or("space-around", |a| &**a);
+        let widths = [
+            self.plain_width(base, &below),
+            self.plain_width(&doc.flat_children(rt).collect::<Vec<_>>(), &above),
+        ];
+        let widest = widths[0].0.max(widths[1].0);
+        for (s, (width, count)) in [&mut below, &mut above].into_iter().zip(widths) {
+            s.text_align = match align {
+                "start" => TextAlign::Start,
+                _ => TextAlign::Center,
+            };
+            // Ideographs spread over the free space.
+            let free = widest - width;
+            if count > 0 && free > 0.0 {
+                let (gap, indent) = match align {
+                    "space-around" => (free / count as f32, free / count as f32 / 2.0),
+                    "space-between" if count > 1 => (free / (count - 1) as f32, 0.0),
+                    _ => continue,
+                };
+                s.text_align = TextAlign::Start;
+                s.letter_spacing += gap;
+                s.text_indent = LengthPercentage::Px(indent);
+                // (The gap after the last one needs no room.)
+                s.white_space = WhiteSpace::Nowrap;
+            }
+        }
+        if above.line_height == LineHeight::Normal {
+            let metrics = self.text.font_metrics(&FontDescriptor::from_style(&above));
+            above.line_height = LineHeight::Px(metrics.ascent.round() + metrics.descent.round());
+        }
+        // The room after the last ideograph takes no space.
+        let trailing = -below.text_indent.resolve(0.0);
+        above.margin.right = LengthPercentageAuto::Px(-above.text_indent.resolve(0.0));
+        let below = Arc::new(below);
+        let mut flow = Flow {
+            container: below.clone(),
+            blocks: Vec::new(),
+            run: None,
+            open: Vec::new(),
+            anon: None,
+        };
+        self.collect_child_list(rt, &below, &mut flow, base);
+        if let Some(run) = flow.run.take() {
+            self.close_run(&mut flow, run);
+        }
+        let mut block = BoxNode::new(BoxKind::Block, None, below, convert::anonymous_block());
+        for &line in &flow.blocks {
+            if let BoxKind::Inline(ic) = &mut self.tree.node_mut(line).kind {
+                ic.tight = true;
+                for b in &mut ic.boxes {
+                    b.font = b.font.tight();
+                }
+            }
+        }
+        block.taffy.margin.right = taffy::LengthPercentageAuto::length(trailing);
+        block.children = flow.blocks;
+        let block = self.tree.push(block);
+        let annotation = self.build_box(rt, &Arc::new(above), ParentKind::Flow);
+        let outer = anon_style(style, Display::InlineBlock);
+        let role = Role {
+            in_flow_parent: false,
+            replaced: false,
+        };
+        let ts = self.taffy_style(&outer, Inner::Flow, role);
+        let mut node = BoxNode::new(BoxKind::Block, None, outer, ts);
+        node.children = if column.under {
+            vec![block, annotation]
+        } else {
+            vec![annotation, block]
+        };
+        node.ruby = Some(column);
+        self.tree.push(node)
+    }
+
+    /// The width of the text `nodes`, and its number of characters when all
+    /// of them are ideographs or kana (0 otherwise).
+    fn plain_width(&self, nodes: &[DomId], style: &ComputedStyle) -> (f32, usize) {
+        let mut text = String::new();
+        let mut plain = true;
+        for &n in nodes {
+            match self.doc.text(n) {
+                Some(t) => text.push_str(t),
+                None => {
+                    plain = false;
+                    text.push_str(&self.doc.text_content(n));
+                }
+            }
+        }
+        let text = text.trim();
+        let cjk = |c: char| matches!(c, '\u{3005}'..='\u{3007}' | '\u{3041}'..='\u{30FF}' | '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}');
+        let count = if plain && text.chars().all(cjk) {
+            text.chars().count()
+        } else {
+            0
+        };
+        let width = self
+            .text
+            .shape(text, &FontDescriptor::from_style(style))
+            .width;
+        (
+            width + style.letter_spacing * text.chars().count() as f32,
+            count,
+        )
     }
 
     /// Split a text node for `::first-letter` (range `s..e` of `t`).
@@ -2191,6 +2812,7 @@ impl<'a> Builder<'a> {
         let mut captions: Vec<NodeId> = Vec::new();
         let mut groups: Vec<GroupB> = Vec::new();
         let mut col_widths: Vec<LengthPercentageAuto> = Vec::new();
+        let mut column_boxes = Vec::new();
         // Consecutive rows / stray content outside row groups.
         let mut stray_rows: Vec<RowB> = Vec::new();
         let mut stray_cells: Vec<DomId> = Vec::new();
@@ -2214,7 +2836,9 @@ impl<'a> Builder<'a> {
                     let b = self.build_box(c, &s, ParentKind::Item);
                     captions.push(b);
                 }
-                Some(Display::TableColumn) => self.columns(c, &mut col_widths),
+                Some(Display::TableColumn) => {
+                    self.columns(c, &mut col_widths, &mut column_boxes);
+                }
                 Some(Display::TableRowGroup) => {
                     self.flush_stray(
                         &gs,
@@ -2339,7 +2963,10 @@ impl<'a> Builder<'a> {
         col_widths.resize(cols as usize, LengthPercentageAuto::Auto);
         data.col_widths = col_widths;
         data.groups = group_nodes.clone();
-        self.tree.node_mut(grid).children = group_nodes;
+        data.columns = column_boxes;
+        // (Behind the rows.)
+        let columns = data.columns.iter().map(|c| c.2);
+        self.tree.node_mut(grid).children = columns.chain(group_nodes).collect();
         self.tree.node_mut(grid).kind = BoxKind::Table(Box::new(data));
         if collapse {
             table::collapse_borders(&mut self.tree, grid);
@@ -2355,8 +2982,13 @@ impl<'a> Builder<'a> {
         wrapper
     }
 
-    /// Record `<col>`/`<colgroup>` widths (`span` attributes).
-    fn columns(&mut self, el: DomId, out: &mut Vec<LengthPercentageAuto>) {
+    /// Record `<col>`/`<colgroup>` widths (`span` attributes) and boxes.
+    fn columns(
+        &mut self,
+        el: DomId,
+        out: &mut Vec<LengthPercentageAuto>,
+        boxes: &mut Vec<(u32, u32, NodeId)>,
+    ) {
         let doc = self.doc;
         let Some(e) = doc.element(el) else { return };
         let Some(style) = self.style(el) else { return };
@@ -2367,7 +2999,27 @@ impl<'a> Builder<'a> {
                     .is_some_and(|s| s.display == Display::TableColumn)
             })
             .collect();
+        let mut column = |tree: &mut BoxTree,
+                          el: DomId,
+                          style: &Arc<ComputedStyle>,
+                          first: usize,
+                          end: usize| {
+            let node = BoxNode::new(
+                BoxKind::TablePart,
+                Some(el),
+                style.clone(),
+                convert::anonymous_block(),
+            );
+            boxes.push((first as u32, (end - first) as u32, tree.push(node)));
+        };
+        let first = out.len();
         if e.is("colgroup") && !cols.is_empty() {
+            let end: usize = cols
+                .iter()
+                .filter_map(|&c| doc.element(c))
+                .map(|c| attr_int(c, "span").unwrap_or(1).clamp(1, 1000) as usize)
+                .sum();
+            column(&mut self.tree, el, &style, first, first + end);
             for c in cols {
                 let (Some(ce), Some(cs)) = (doc.element(c), self.style(c)) else {
                     continue;
@@ -2378,10 +3030,12 @@ impl<'a> Builder<'a> {
                 } else {
                     cs.width
                 };
+                column(&mut self.tree, c, &cs, out.len(), out.len() + span as usize);
                 out.extend(std::iter::repeat_n(w, span as usize));
             }
         } else {
             let span = attr_int(e, "span").unwrap_or(1).clamp(1, 1000);
+            column(&mut self.tree, el, &style, first, first + span as usize);
             out.extend(std::iter::repeat_n(style.width, span as usize));
         }
     }

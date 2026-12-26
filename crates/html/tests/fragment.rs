@@ -299,3 +299,24 @@ fn fragment_parse_records_only_helper_recycling() {
             .any(|c| matches!(c, DomChange::Children { parent } if *parent == ctx))
     );
 }
+
+#[test]
+fn processing_instructions() {
+    use lumen_common::dom::xml::XmlNode;
+    for (html, target, out) in [
+        ("<?pi some data?>", Some("pi"), "<?pi some data?>"),
+        ("<?a>", Some("a"), "<?a ?>"),
+        ("<?lit$1$>", None, "<!--?lit$1$-->"),
+        ("<?xml version='1.0'?>", None, "<!--?xml version='1.0'?-->"),
+        // Not to be told from a comment that looks like one.
+        ("<!--?a b?--><?a b?>", None, "<!--?a b?--><!--?a b?-->"),
+    ] {
+        let (text, nodes, doc) = inner("div", html);
+        assert_eq!(text, out);
+        let found = match doc.xml_node(nodes[0]) {
+            Some(XmlNode::Instruction { target }) => Some(&**target),
+            _ => None,
+        };
+        assert_eq!(found, target, "{html}");
+    }
+}

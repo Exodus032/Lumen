@@ -142,7 +142,8 @@ fn fragment(doc: &mut Document, context: NodeId, html: &str, shadows: bool) -> V
                 .is_some_and(|e| e.namespace == dom::Namespace::Html && e.is("form"))
         });
 
-    let sink = DomSink::for_fragment(taken, shadows);
+    let mut sink = DomSink::for_fragment(taken, shadows);
+    sink.instructions = html.contains("<?") && !html.contains("<!--?");
     let placeholder = sink.document();
     let (context, form) = (sink.existing(context), form.map(|f| sink.existing(f)));
     let opts = ParseOpts {

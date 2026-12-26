@@ -163,6 +163,7 @@ td, th { display: table-cell; padding: 1px; }
 th { font-weight: bold; text-align: -internal-center; }
 thead, tbody, tfoot, table > tr { vertical-align: middle; }
 tr, td, th { vertical-align: inherit; }
+thead, tbody, tfoot, tr { border-color: inherit; }
 
 /* Phrasing content */
 b, strong { font-weight: bolder; }
@@ -177,7 +178,9 @@ s, strike, del { text-decoration: line-through; }
 abbr[title], acronym[title] { text-decoration: underline dotted; }
 mark { background-color: Mark; color: MarkText; }
 nobr { white-space: nowrap; }
-rt { font-size: 50%; }
+ruby { display: ruby; text-indent: 0; }
+rt { text-indent: 0; line-height: normal; }
+ruby > rt { display: ruby-text; font-size: 50%; text-align: start; }
 
 /* Links */
 :link { color: -webkit-link; }
@@ -204,6 +207,7 @@ hr {
 }
 iframe { border: 2px inset; }
 video { object-fit: contain; }
+embed:not([src], [type]) { display: none; }
 fieldset {
   margin-inline: 2px; border: groove 2px ThreeDFace;
   padding: 0.35em 0.75em 0.625em;
@@ -281,6 +285,11 @@ input[type="radio" i] { margin: 3px 3px 0 5px; }
 input[type="range" i] {
   margin: 2px; padding: 0; border: none; background-color: transparent; cursor: default;
 }
+progress, meter {
+  display: inline-block; box-sizing: border-box; height: 1em; vertical-align: -0.2em; appearance: auto;
+}
+progress { width: 10em; }
+meter { width: 5em; }
 /* Focus: a 2 px accent ring around the border box (layout unchanged). Checkboxes, radios and
    ranges get theirs from paint. */
 input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-visible {

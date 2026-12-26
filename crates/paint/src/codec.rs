@@ -194,6 +194,7 @@ fn decode_svg(bytes: &[u8]) -> Result<DecodedImage> {
         animation: None,
         origin_clean: true,
         partial: false,
+        turned: None,
         inner: None,
         stored: None,
         vector: Some(Arc::new(Svg {
@@ -612,9 +613,8 @@ impl Straight {
             convert(&mut self.pixels, &to);
         }
         premultiply(&mut self.pixels);
-        let (pixels, width, height) =
-            exif::turn(self.pixels, self.width, self.height, self.orientation);
-        let mut image = DecodedImage::raster(width, height, pixels);
+        let mut image =
+            DecodedImage::upright(self.width, self.height, self.pixels, self.orientation);
         image.partial = self.partial;
         Ok(image)
     }
@@ -1042,6 +1042,7 @@ fn decode_gif_animation(bytes: &[u8]) -> Result<Option<DecodedImage>> {
         animation,
         origin_clean: true,
         partial: false,
+        turned: None,
     }))
 }
 
@@ -1324,6 +1325,7 @@ fn decode_webp_animation(
         animation: Some(Arc::new(animation)),
         origin_clean: true,
         partial: false,
+        turned: None,
     }))
 }
 

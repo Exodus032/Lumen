@@ -175,6 +175,34 @@ impl DocState {
     /// Scroll position for the document URL's fragment (scrolling the inner
     /// scroll containers around its target): the target's first box, the
     /// document start for `#` and `#top` without such an element.
+    /// Open what hides `node` until someone looks for it: closed
+    /// `<details>` and `hidden=until-found`.
+    fn reveal(&mut self, node: NodeId) {
+        let mut inside = node;
+        let above: Vec<NodeId> = self.doc.ancestors(node).collect();
+        for n in std::iter::once(node).chain(above) {
+            let Some(e) = self.doc.element(n) else {
+                continue;
+            };
+            if e.attr("hidden")
+                .is_some_and(|h| h.eq_ignore_ascii_case("until-found"))
+            {
+                self.tasks.push_back(Task::Event(
+                    EventTarget::Node(n),
+                    DomEvent::simple("beforematch", true, false),
+                ));
+                self.doc.remove_attribute(n, "hidden");
+            } else if n != node
+                && e.is("details")
+                && !e.has_attr("open")
+                && !self.doc.element(inside).is_some_and(|e| e.is("summary"))
+            {
+                self.doc.set_attribute(n, "open", "");
+            }
+            inside = n;
+        }
+    }
+
     pub(crate) fn url_fragment_point(&mut self) -> Option<Point> {
         if !self.text_directives.is_empty() {
             self.update_style();
@@ -190,6 +218,7 @@ impl DocState {
         }
         let decoded = percent_decode(self.doc.url.fragment()?);
         if let Some(node) = fragment_element(&self.doc) {
+            self.reveal(node);
             return self.scroll_into_view_all(
                 node,
                 ScrollAlignment::Start,

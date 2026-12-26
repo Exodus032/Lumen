@@ -71,9 +71,144 @@ pub struct DecodedImage {
     /// The file ended early or is damaged: it is shown as far as it goes,
     /// but `createImageBitmap` refuses it.
     pub partial: bool,
+    /// The decoder turned it upright.
+    pub turned: Option<Arc<Turned>>,
+}
+
+/// How a picture was turned, and as it is stored once someone asks.
+#[derive(Debug)]
+pub struct Turned {
+    orientation: u8,
+    stored: OnceLock<Arc<DecodedImage>>,
+}
+
+impl Turned {
+    fn by(orientation: u8) -> Option<Arc<Turned>> {
+        (2..=8).contains(&orientation).then(|| {
+            Arc::new(Turned {
+                orientation,
+                stored: OnceLock::new(),
+            })
+        })
+    }
+}
+
+/// `Orientation` (1 to 8) of the TIFF structure of an Exif segment; 1 when
+/// it says nothing.
+pub fn orientation(exif: &[u8]) -> u8 {
+    let exif = exif.strip_prefix(b"Exif\0\0").unwrap_or(exif);
+    let read = || {
+        let little = match exif.first_chunk::<4>()? {
+            b"II*\0" => true,
+            b"MM\0*" => false,
+            _ => return None,
+        };
+        let short = |at: usize| {
+            let bytes = *exif.get(at..)?.first_chunk()?;
+            Some(if little {
+                u16::from_le_bytes(bytes)
+            } else {
+                u16::from_be_bytes(bytes)
+            })
+        };
+        let long = |at: usize| {
+            let (a, b) = (u32::from(short(at)?), u32::from(short(at + 2)?));
+            Some(if little { b << 16 | a } else { a << 16 | b })
+        };
+        let directory = long(4)? as usize;
+        let count = usize::from(short(directory)?);
+        let entry = (0..count)
+            .map(|i| directory + 2 + 12 * i)
+            .find(|&at| short(at) == Some(0x112))?;
+        // One SHORT.
+        (short(entry + 2)? == 3 && long(entry + 4)? == 1).then(|| short(entry + 8))?
+    };
+    read().filter(|v| (1..=8).contains(v)).unwrap_or(1) as u8
+}
+
+/// The orientation of a JPEG or PNG file. A camera states it at the start,
+/// so this looks for it there, without a decoder (files are decoded in
+/// another process).
+fn file_orientation(file: &[u8]) -> u8 {
+    let head = &file[..file.len().min(4096)];
+    let tag: &[u8] = if head.starts_with(b"\xFF\xD8") {
+        b"Exif\0\0"
+    } else if head.starts_with(b"\x89PNG") {
+        b"eXIf"
+    } else {
+        return 1;
+    };
+    head.windows(tag.len())
+        .position(|w| w == tag)
+        .map_or(1, |at| orientation(&file[at + tag.len()..]))
+}
+
+/// RGBA pixels turned by the Exif orientation `to`, and their size.
+pub fn turn(pixels: Vec<u8>, width: u32, height: u32, to: u8) -> (Vec<u8>, u32, u32) {
+    if !(2..=8).contains(&to) {
+        return (pixels, width, height);
+    }
+    let (w, h) = (width as usize, height as usize);
+    // Where the first stored pixel goes, and the steps along a stored row
+    // and from row to row there.
+    let across = to >= 5;
+    let (out_w, out_h) = if across { (h, w) } else { (w, h) };
+    let (right, down) = (4isize, 4 * out_w as isize);
+    let ends = (right * (out_w as isize - 1), down * (out_h as isize - 1));
+    let (start, x_step, y_step) = match to {
+        2 => (ends.0, -right, down),
+        3 => (ends.0 + ends.1, -right, -down),
+        4 => (ends.1, right, -down),
+        5 => (0, down, right),
+        6 => (ends.0, down, -right),
+        7 => (ends.0 + ends.1, -down, -right),
+        _ => (ends.1, -down, right),
+    };
+    let mut out = vec![0; pixels.len()];
+    for (y, row) in pixels.chunks_exact(w * 4).enumerate() {
+        let mut at = start + y as isize * y_step;
+        for pixel in row.as_chunks::<4>().0 {
+            out[at as usize..][..4].copy_from_slice(pixel);
+            at += x_step;
+        }
+    }
+    (out, out_w as u32, out_h as u32)
 }
 
 impl DecodedImage {
+    /// A picture stored with the Exif `orientation`, upright.
+    pub fn upright(width: u32, height: u32, pixels: Vec<u8>, orientation: u8) -> DecodedImage {
+        let (pixels, width, height) = turn(pixels, width, height, orientation);
+        let mut image = DecodedImage::raster(width, height, pixels);
+        image.turned = Turned::by(orientation);
+        image
+    }
+
+    /// `image` as it is stored (`image-orientation: none`).
+    pub fn as_stored(image: &Arc<DecodedImage>) -> Arc<DecodedImage> {
+        let Some(turned) = &image.turned else {
+            return image.clone();
+        };
+        let back = match turned.orientation {
+            6 => 8,
+            8 => 6,
+            same => same,
+        };
+        let make = || {
+            let upright = image.bitmap().unwrap_or_default();
+            if upright.len() != image.width as usize * image.height as usize * 4 {
+                return image.clone();
+            }
+            let (pixels, width, height) = turn(upright, image.width, image.height, back);
+            Arc::new(DecodedImage {
+                origin_clean: image.origin_clean,
+                partial: image.partial,
+                ..DecodedImage::raster(width, height, pixels)
+            })
+        };
+        turned.stored.get_or_init(make).clone()
+    }
+
     /// A raster image (`pixels.len() == width * height * 4`).
     pub fn raster(width: u32, height: u32, pixels: Vec<u8>) -> DecodedImage {
         DecodedImage {
@@ -87,6 +222,7 @@ impl DecodedImage {
             animation: None,
             origin_clean: true,
             partial: false,
+            turned: None,
         }
     }
 
@@ -97,11 +233,13 @@ impl DecodedImage {
         content_type: Option<&str>,
         decoder: &Arc<dyn ImageDecoder>,
     ) -> Result<DecodedImage> {
+        let turned = Turned::by(file_orientation(&file));
         let file = match StoredImage::open(file, decoder) {
             Ok(stored) => {
                 let (width, height) = stored.size();
                 let mut image = DecodedImage::raster(width, height, Vec::new());
                 image.stored = Some(Arc::new(stored));
+                image.turned = turned;
                 return Ok(image);
             }
             Err(file) => file,
@@ -698,5 +836,56 @@ pub trait ImageDecoder: Send + Sync {
     fn still_size(&self, bytes: &[u8]) -> Option<(u32, u32)> {
         let _ = bytes;
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_byte_orders_are_read() {
+        let little = b"Exif\0\0II*\0\x08\0\0\0\x02\0\0\x01\x03\0\x01\0\0\0\x09\0\0\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0";
+        let big = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x03\0\0";
+        assert_eq!(orientation(little), 6);
+        assert_eq!(orientation(big), 3);
+        for len in 0..little.len() - 4 {
+            assert_eq!(orientation(&little[..len]), 1);
+        }
+    }
+
+    #[test]
+    fn pictures_are_shown_as_stored() {
+        let exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0";
+        assert_eq!(
+            file_orientation(&[b"\xFF\xD8\xFF\xE1\0\0".as_slice(), exif].concat()),
+            6
+        );
+        assert_eq!(file_orientation(&[b"RIFF".as_slice(), exif].concat()), 1);
+        assert_eq!(file_orientation(b"\xFF\xD8Exif\0\0"), 1);
+        let stored: Vec<u8> = b"abcdef".iter().flat_map(|&c| [c; 4]).collect();
+        for to in 1..=8 {
+            let upright = Arc::new(DecodedImage::upright(2, 3, stored.clone(), to));
+            let back = DecodedImage::as_stored(&upright);
+            assert_eq!((back.width, back.height), (2, 3));
+            assert_eq!(back.pixels, stored, "{to}");
+        }
+    }
+
+    #[test]
+    fn every_orientation_turns_its_own_way() {
+        // a b
+        // c d
+        // e f
+        let stored: Vec<u8> = b"abcdef".iter().flat_map(|&c| [c; 4]).collect();
+        let expected = [
+            "abcdef", "badcfe", "fedcba", "efcdab", "acebdf", "ecafdb", "fdbeca", "bdface",
+        ];
+        for (to, expected) in (1..).zip(expected) {
+            let (out, w, h) = turn(stored.clone(), 2, 3, to);
+            assert_eq!((w, h), if to < 5 { (2, 3) } else { (3, 2) });
+            let out: String = out.iter().step_by(4).map(|&b| b as char).collect();
+            assert_eq!(out, expected, "{to}");
+        }
     }
 }

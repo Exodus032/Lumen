@@ -2,7 +2,7 @@
 //! images → `load` → `LoadFinished`; error pages and `javascript:` URLs.
 //! Same-document navigations are in `session`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -848,6 +848,7 @@ impl Engine {
         cx.quirks = doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks;
         self.mark_visited(&mut doc);
         // Form flags (`:checked`, `:disabled`, `:invalid`, …) before the first style.
+        close_details_groups(&mut doc);
         let pattern_misses = forms::sync(&mut doc, &forms::Patterns::default());
         let target = fragment_element(&doc);
         doc.set_target(target);
@@ -1560,6 +1561,22 @@ impl Engine {
             self.emit(EngineEvent::ScrollTo(point));
         }
         target
+    }
+}
+
+/// Of the `<details>` with one `name` only the first stays open.
+fn close_details_groups(doc: &mut Document) {
+    let mut names = HashSet::new();
+    let extra: Vec<NodeId> = doc
+        .elements_by_tag("details")
+        .filter(|&n| {
+            let e = doc.element(n).filter(|e| e.has_attr("open"));
+            e.and_then(|e| e.attr("name"))
+                .is_some_and(|name| !name.is_empty() && !names.insert(name))
+        })
+        .collect();
+    for n in extra {
+        doc.remove_attribute(n, "open");
     }
 }
 

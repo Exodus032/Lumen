@@ -17,6 +17,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use lumen_common::dom::{Document, ElementData, Namespace, NodeData, NodeId};
 use lumen_common::geom::{Affine, Rect};
+use lumen_common::image::DecodedImage;
+use lumen_common::layout::ImageMap;
 use lumen_common::style::{
     Color, ComputedStyle, Display, FontFamily, FontStyle, StyleMap, SvgPaint, Visibility,
     transform_mat4,
@@ -124,6 +126,7 @@ pub(crate) fn markup(
     color: Color,
     size: Option<(f32, f32)>,
     styles: &StyleMap,
+    images: &ImageMap,
     vars: &dyn Fn(NodeId, &str) -> Option<String>,
 ) -> Markup {
     let mut out = String::new();
@@ -145,6 +148,7 @@ pub(crate) fn markup(
         doc,
         prefixes: &prefixes,
         styles,
+        images,
         vars,
     };
     let root_info = Root {
@@ -185,6 +189,8 @@ struct Writer<'a> {
     doc: &'a Document,
     prefixes: &'a HashSet<&'a str>,
     styles: &'a StyleMap,
+    /// What its `<image>` elements loaded.
+    images: &'a ImageMap,
     vars: &'a dyn Fn(NodeId, &str) -> Option<String>,
 }
 
@@ -212,6 +218,7 @@ fn write_subtree(
         doc,
         prefixes,
         styles,
+        images,
         vars,
     } = *w;
     let root_color = root.map(|r| r.color);
@@ -329,6 +336,15 @@ fn write_subtree(
                         // only `currentColor` (Airbnb's `fill="currentcolor"`
                         // logo painted black).
                         write_attr(out, name, "currentColor");
+                        continue;
+                    }
+                    if el.name == "image"
+                        && matches!(name, "href" | "xlink:href")
+                        && !attr.value.trim_start().starts_with("data:")
+                    {
+                        if let Some(image) = images.get(&id) {
+                            write_attr(out, name, &data_url(image));
+                        }
                         continue;
                     }
                     if el.name == "use" && (name == "href" || name == "xlink:href") {
@@ -814,6 +830,96 @@ pub(crate) fn own_transform(
     })
 }
 
+/// Most pixels of a picture in an SVG; larger ones are drawn smaller.
+const MAX_INLINE_PIXELS: f32 = 4e6;
+
+/// `image` as a PNG in a `data:` URL, the one way into an SVG's markup.
+fn data_url(image: &DecodedImage) -> String {
+    let (mut w, mut h) = (image.width.max(1), image.height.max(1));
+    let rendered;
+    let pixels = match &image.vector {
+        Some(vector) => {
+            // (Sharp also when it is drawn larger.)
+            let scale = (MAX_INLINE_PIXELS / (w as f32 * h as f32)).sqrt().min(2.0);
+            w = ((w as f32 * scale) as u32).max(1);
+            h = ((h as f32 * scale) as u32).max(1);
+            rendered = vector.render(w, h).unwrap_or_default();
+            &rendered
+        }
+        None => {
+            rendered = image.bitmap().unwrap_or_default();
+            &rendered
+        }
+    };
+    // Every `step`th pixel of a picture that is too large.
+    let step = ((w as f32 * h as f32 / MAX_INLINE_PIXELS).sqrt().ceil() as u32).max(1);
+    let (columns, rows) = (w / step, h / step);
+    let mut data = Vec::with_capacity((columns as usize * 4 + 1) * rows as usize);
+    for y in 0..rows {
+        // (No filter.)
+        data.push(0);
+        for x in 0..columns {
+            let at = ((y * step) as usize * w as usize + (x * step) as usize) * 4;
+            let Some(&[r, g, b, a]) = pixels.get(at..).and_then(|p| p.first_chunk()) else {
+                data.extend([0; 4]);
+                continue;
+            };
+            let straight = |v: u8| match a {
+                0 => 0,
+                a => ((u32::from(v) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8,
+            };
+            data.extend([straight(r), straight(g), straight(b), a]);
+        }
+    }
+    format!(
+        "data:image/png;base64,{}",
+        lumen_common::sha2::base64(&stored_png(columns, rows, &data))
+    )
+}
+
+/// A PNG of filtered RGBA rows, without compression.
+fn stored_png(width: u32, height: u32, rows: &[u8]) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8; 4], data: &[u8]| {
+        out.extend((data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend(kind);
+        out.extend(data);
+        let crc = out[start..].iter().fold(!0_u32, |crc, &byte| {
+            (0..8).fold(crc ^ u32::from(byte), |c, _| {
+                (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg())
+            })
+        });
+        out.extend((!crc).to_be_bytes());
+    };
+    let mut header = Vec::with_capacity(13);
+    header.extend(width.to_be_bytes());
+    header.extend(height.to_be_bytes());
+    header.extend([8, 6, 0, 0, 0]);
+    chunk(b"IHDR", &header);
+    let mut stream = vec![0x78, 0x01];
+    let mut blocks = rows.chunks(0xFFFF).peekable();
+    while let Some(block) = blocks.next() {
+        let len = block.len() as u16;
+        stream.push(u8::from(blocks.peek().is_none()));
+        stream.extend(len.to_le_bytes());
+        stream.extend((!len).to_le_bytes());
+        stream.extend(block);
+    }
+    let (mut a, mut b) = (1_u32, 0_u32);
+    for part in rows.chunks(5552) {
+        for &byte in part {
+            a += u32::from(byte);
+            b += a;
+        }
+        (a, b) = (a % 65521, b % 65521);
+    }
+    stream.extend((b << 16 | a).to_be_bytes());
+    chunk(b"IDAT", &stream);
+    chunk(b"IEND", &[]);
+    out
+}
+
 /// CSS text of a computed SVG paint; `None` for a paint server, whose
 /// `url(#id)` only the original attribute can name.
 fn css_paint(paint: SvgPaint) -> Option<String> {
@@ -966,6 +1072,7 @@ mod tests {
             Color::rgb(0, 102, 204),
             None,
             &StyleMap::new(doc.len()),
+            &ImageMap::default(),
             &no_vars,
         );
         assert_eq!(
@@ -987,6 +1094,7 @@ mod tests {
                 Color::rgb(0, 102, 204),
                 None,
                 &StyleMap::new(doc.len()),
+                &ImageMap::default(),
                 &no_vars
             )
             .key,
@@ -999,6 +1107,7 @@ mod tests {
                 Color::BLACK,
                 None,
                 &StyleMap::new(doc.len()),
+                &ImageMap::default(),
                 &no_vars
             )
             .key,
@@ -1020,6 +1129,7 @@ mod tests {
             Color::BLACK,
             None,
             &StyleMap::new(doc.len()),
+            &ImageMap::default(),
             &no_vars,
         );
         assert!(m.text.contains("<use xlink:href=\"#i\""), "{}", m.text);
@@ -1031,6 +1141,7 @@ mod tests {
             Color::BLACK,
             None,
             &StyleMap::new(doc.len()),
+            &ImageMap::default(),
             &no_vars,
         );
         assert!(
@@ -1083,7 +1194,15 @@ mod tests {
                 ..Default::default()
             }),
         );
-        let m = markup(&doc, svg, Color::BLACK, None, &styles, &no_vars);
+        let m = markup(
+            &doc,
+            svg,
+            Color::BLACK,
+            None,
+            &styles,
+            &ImageMap::default(),
+            &no_vars,
+        );
         assert!(!m.text.contains("var("), "{}", m.text);
         assert!(m.text.contains("style=\"fill:rgb(1,2,3)"), "{}", m.text);
     }
@@ -1118,7 +1237,15 @@ mod tests {
                 ..Default::default()
             }),
         );
-        let m = markup(&doc, svg, Color::BLACK, None, &styles, &no_vars);
+        let m = markup(
+            &doc,
+            svg,
+            Color::BLACK,
+            None,
+            &styles,
+            &ImageMap::default(),
+            &no_vars,
+        );
         let style = m
             .text
             .split("style=\"")
@@ -1142,6 +1269,7 @@ mod tests {
             Color::BLACK,
             Some((2158.0, 2368.5)),
             &StyleMap::new(doc.len()),
+            &ImageMap::default(),
             &no_vars,
         );
         let root = &m.text[..m.text.find('>').unwrap()];
@@ -1180,7 +1308,15 @@ mod tests {
                 ..Default::default()
             }),
         );
-        let m = markup(&doc, svg, Color::BLACK, None, &styles, &no_vars);
+        let m = markup(
+            &doc,
+            svg,
+            Color::BLACK,
+            None,
+            &styles,
+            &ImageMap::default(),
+            &no_vars,
+        );
         assert!(
             m.text
                 .contains(";fill:rgb(23,28,37);stroke:rgb(59,82,132);color:"),
@@ -1211,6 +1347,7 @@ mod tests {
             Color::BLACK,
             None,
             &StyleMap::new(doc.len()),
+            &ImageMap::default(),
             &no_vars,
         );
         assert!(m.text.contains("fill=\"currentColor\""), "{}", m.text);
@@ -1241,6 +1378,7 @@ mod tests {
             Color::BLACK,
             None,
             &StyleMap::new(doc.len()),
+            &ImageMap::default(),
             &no_vars,
         );
         let cid = format!("lumen-clip-{}", g.index());
@@ -1284,6 +1422,7 @@ mod tests {
             Color::rgb(255, 255, 255),
             None,
             &styles,
+            &ImageMap::default(),
             &no_vars,
         );
         assert!(
@@ -1315,7 +1454,15 @@ mod tests {
                 ..Default::default()
             }),
         );
-        let m = markup(&doc, svg, Color::BLACK, None, &styles, &no_vars);
+        let m = markup(
+            &doc,
+            svg,
+            Color::BLACK,
+            None,
+            &styles,
+            &ImageMap::default(),
+            &no_vars,
+        );
         assert!(m.text.contains("fill:rgb(4,5,6)"), "{}", m.text);
     }
 
@@ -1346,7 +1493,15 @@ mod tests {
                 ..Default::default()
             }),
         );
-        let m = markup(&doc, svg, Color::BLACK, None, &styles, &no_vars);
+        let m = markup(
+            &doc,
+            svg,
+            Color::BLACK,
+            None,
+            &styles,
+            &ImageMap::default(),
+            &no_vars,
+        );
         assert_eq!(m.text.matches("style=").count(), 1, "{}", m.text);
         // The computed values follow the element's own and win.
         assert!(

@@ -57,6 +57,10 @@ pub(crate) struct DomSink {
     no_name: QualName,
     /// Comments become nodes (scripting on); otherwise they are dropped.
     keep_comments: bool,
+    /// `<?target data?>` makes a processing instruction. The tokenizer has
+    /// them as comments, so only for sources where no other comment looks
+    /// like one.
+    pub(crate) instructions: bool,
     /// Parser form associations `(control, form)` from
     /// [`TreeSink::associate_with_form`]; resolved in [`TreeSink::finish`].
     form_links: RefCell<Vec<(NodeId, NodeId)>>,
@@ -75,6 +79,7 @@ impl DomSink {
             shadows: true,
             no_name: QualName::new(None, ns!(), LocalName::from("")),
             keep_comments,
+            instructions: false,
             form_links: RefCell::new(Vec::new()),
             declarative_roots: RefCell::default(),
         }
@@ -92,6 +97,7 @@ impl DomSink {
             shadows,
             no_name: QualName::new(None, ns!(), LocalName::from("")),
             keep_comments: true,
+            instructions: false,
             form_links: RefCell::new(Vec::new()),
             declarative_roots: RefCell::default(),
         }
@@ -137,6 +143,21 @@ impl DomSink {
 }
 
 /// See [`Element::depth`]; also 0 for the document.
+/// Target and data of the processing instruction the comment `?…` stands for.
+fn instruction(text: &str) -> Option<(&str, &str)> {
+    let text = text.strip_prefix('?')?;
+    let end = text
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .unwrap_or(text.len());
+    let (target, rest) = text.split_at(end);
+    let named = target.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !target.eq_ignore_ascii_case("xml")
+        && !target.eq_ignore_ascii_case("xml-stylesheet");
+    let ended = rest.is_empty() || rest.starts_with(|c: char| c == '?' || c.is_ascii_whitespace());
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    (named && ended).then(|| (target, rest.strip_suffix('?').unwrap_or(rest)))
+}
+
 fn depth(element: &Option<Rc<Element>>) -> u32 {
     element.as_ref().map_or(0, |e| e.depth.get())
 }
@@ -228,8 +249,21 @@ impl TreeSink for DomSink {
         if !self.keep_comments {
             return Handle::Dropped;
         }
+        let mut doc = self.doc.borrow_mut();
+        if self.instructions
+            && let Some((target, data)) = instruction(&text)
+        {
+            let node = doc.create_node(NodeData::Comment(data.to_owned()));
+            doc.set_xml_node(
+                node,
+                dom::xml::XmlNode::Instruction {
+                    target: target.into(),
+                },
+            );
+            return Handle::Node(node, None);
+        }
         let comment = NodeData::Comment(String::from(&*text));
-        Handle::Node(self.doc.borrow_mut().create_node(comment), None)
+        Handle::Node(doc.create_node(comment), None)
     }
 
     fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> Handle {
