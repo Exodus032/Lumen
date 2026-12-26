@@ -89,6 +89,17 @@ pub(crate) struct Arrival {
     pub(crate) abroad: Option<u64>,
 }
 
+impl Arrival {
+    /// For the process it goes to.
+    pub(crate) fn journey(&mut self) -> crate::abroad::Journey {
+        crate::abroad::Journey {
+            initiator: self.nav.initiator.clone(),
+            fragment: self.nav.url.fragment().map(str::to_owned),
+            from: self.push_from.take().map(Box::new),
+        }
+    }
+}
+
 /// The answer to a document request, when it was here, and how it came.
 pub(crate) type Fetched = (lumen_common::Result<Response>, Instant, Option<FetchTiming>);
 
@@ -231,7 +242,7 @@ impl Engine {
             }
             return;
         }
-        self.push_from = from;
+        self.push_from = from.or_else(|| self.from_elsewhere.take());
         let redirect = self.loading.is_some() && initiator != Initiator::Browser && !self.touched();
         self.abort_load();
         self.emit(EngineEvent::LoadStarted { url: url.clone() });

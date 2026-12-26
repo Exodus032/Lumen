@@ -148,7 +148,10 @@ impl Page {
 
     /// The decoder delivered a picture.
     fn decoded(&self) -> bool {
-        self.surface().is_some_and(|s| s.current_frame().is_some())
+        // (In a process of its own only its pixels are seen here.)
+        let frame = self.frame.borrow();
+        let elsewhere = (frame.as_ref()).is_some_and(|f| f.display_list.remote.is_some());
+        elsewhere || self.surface().is_some_and(|s| s.current_frame().is_some())
     }
 
     /// What the screen shows inside the video's upper left quarter.

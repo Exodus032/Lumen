@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use lumen_common::disk::Stores;
@@ -27,10 +27,11 @@ use lumen_common::{Error, Origin, Result, Url};
 use lumen_page::abroad::Window;
 use lumen_page::elsewhere::{Arrived, DocumentRequest};
 
+use crate::fetch::{Violations, violations};
 use crate::frames::{self, Inlays, NUMBERS, Nest, Windows};
-use crate::guard::Site;
+use crate::guard::{self, Site};
 use crate::keep::{self, Kept};
-use crate::message::{Opened, Settings, ToSite};
+use crate::message::{Opened, Printed, Settings, ToSite};
 use crate::paint::{Look, View};
 use crate::process::{Process, Tenant};
 
@@ -166,6 +167,8 @@ pub struct Sites {
     /// Counts them.
     started: AtomicU32,
     pub(crate) windows: Mutex<Windows>,
+    /// Tabs whose discarded page has not gone yet.
+    leaving: Mutex<HashMap<TabId, Arc<Route>>>,
     /// What the profile keeps for its sites.
     stores: Option<Stores>,
     own: Weak<Sites>,
@@ -180,6 +183,7 @@ impl Sites {
             processes: Mutex::default(),
             started: AtomicU32::new(0),
             windows: Mutex::default(),
+            leaving: Mutex::default(),
             own: Weak::clone(own),
         });
         if let Some(stores) = &sites.stores {
@@ -331,16 +335,7 @@ impl TabSpawner for Sites {
         let (commands, received) = channel();
         let route = Route::start(sites, tab, sink, received, State::default());
         // (Before the first command: the window has the way to it only now.)
-        let engine = slept.process.reopen(Arc::clone(&route) as _, slept.token);
-        if let Some(engine) = engine {
-            let mut state = lock(&route.state);
-            state.seat = Seat::There(Arc::clone(&slept.process), engine);
-            if let Some(storage) = state.storage.clone() {
-                state
-                    .seat
-                    .command(EngineCommand::SetSessionStorage(storage));
-            }
-        }
+        route.wake_up(slept);
         commands
     }
 
@@ -412,6 +407,8 @@ struct State {
     announced: bool,
     /// The address of the page that is shown.
     address: Option<Url>,
+    /// It has shown more than the empty document it opened with.
+    used: bool,
     view: Option<Arc<View>>,
     /// The frame of another process that has the keyboard.
     focus: Option<u32>,
@@ -422,8 +419,14 @@ struct State {
     scroll: Point,
     /// For the first engine, before there was one.
     early: Vec<EngineCommand>,
+    /// … and after the document that comes first.
+    late: Vec<EngineCommand>,
     /// Its number among the windows of its group, if others know it.
     window: Option<u32>,
+    /// The place it left there when it was discarded.
+    slept: Option<SleepingWindow>,
+    /// Its last engine has ended.
+    gone: bool,
     /// The page has not said yet where the last press went, …
     pressed: bool,
     /// … and these keys came after it.
@@ -438,6 +441,8 @@ pub struct Route {
     tab: TabId,
     sink: Arc<dyn EventSink>,
     state: Mutex<State>,
+    /// Something in it that somebody waits for.
+    changed: Condvar,
     own: Weak<Route>,
 }
 
@@ -480,6 +485,7 @@ impl Route {
             tab,
             sink,
             state: Mutex::new(state),
+            changed: Condvar::new(),
             own: Weak::clone(own),
         });
         // (What its pages store for the session outlives their processes.)
@@ -489,6 +495,7 @@ impl Route {
             .name(format!("route-{}", tab.0))
             .stack_size(256 << 10)
             .spawn(move || {
+                own.wait_for_last();
                 while let Ok(command) = commands.recv() {
                     if !own.command(command) {
                         return;
@@ -497,6 +504,44 @@ impl Route {
                 own.close();
             });
         route
+    }
+
+    /// The tab was discarded a moment ago: its window's place is known only
+    /// when that page has gone.
+    fn wait_for_last(self: &Arc<Route>) {
+        let last = lock(&self.sites.leaving).get(&self.tab).cloned();
+        let Some(last) = last.filter(|last| !Arc::ptr_eq(last, self)) else {
+            return;
+        };
+        let state = lock(&last.state);
+        let wait = last
+            .changed
+            .wait_timeout_while(state, PATIENCE, |s| !s.gone);
+        let slept = match wait {
+            Ok((mut state, _)) => state.slept.take(),
+            Err(_) => None,
+        };
+        if let Some(slept) = slept
+            && let Some(slept) = slept.0.downcast_ref::<Slept>()
+        {
+            self.wake_up(slept);
+        }
+    }
+
+    /// Its window goes on where it fell asleep.
+    fn wake_up(self: &Arc<Route>, slept: &Slept) {
+        let mut state = lock(&self.state);
+        if !matches!(state.seat, Seat::Empty) {
+            return;
+        }
+        let own = Arc::clone(self) as _;
+        if let Some(engine) = slept.process.reopen(own, slept.token) {
+            state.seat = Seat::There(Arc::clone(&slept.process), engine);
+            if let Some(storage) = state.storage.clone() {
+                let command = EngineCommand::SetSessionStorage(storage);
+                state.seat.command(command);
+            }
+        }
     }
 
     pub(crate) fn emit(&self, event: EngineEvent) {
@@ -524,6 +569,19 @@ impl Route {
 
     /// The window wants something. `false`: the tab is over.
     fn command(self: &Arc<Route>, command: EngineCommand) -> bool {
+        {
+            let mut state = lock(&self.state);
+            let ends = matches!(
+                command,
+                EngineCommand::Stop | EngineCommand::Shutdown | EngineCommand::Discard
+            );
+            let goes = matches!(&command, EngineCommand::Navigate { url, .. } if url.scheme() != "javascript");
+            let empty = matches!(state.seat, Seat::Empty);
+            if empty && state.trip.is_some() && !(ends || goes || stands(&command)) {
+                state.late.push(command);
+                return true;
+            }
+        }
         if let EngineCommand::Input(event) = &command
             && frames::is_typed(event)
         {
@@ -579,6 +637,10 @@ impl Route {
                     drop(state);
                     self.emit(EngineEvent::Exited);
                     return false;
+                }
+                if matches!(command, EngineCommand::Discard) {
+                    let own = Arc::clone(self);
+                    lock(&self.sites.leaving).insert(self.tab, own);
                 }
                 state.seat.command(command);
             }
@@ -731,12 +793,17 @@ impl Route {
                     parts.prefs.get(),
                 );
                 let asked = Request::get(request.request.url.clone(), Destination::Document);
+                let checks = Request {
+                    checks: request.request.checks.clone(),
+                    ..Request::get(trip.url.clone(), Destination::Document)
+                };
                 let arrived = match is_blank(&trip.url) {
                     true => Arrived::Document(Ok(blank(&trip.url)), Origin::new_opaque()),
                     false => request.run(&*parts.fetcher, sandbox),
                 };
                 let timing = parts.fetcher.timing(&asked);
-                own.arrived(number, trip, arrived, timing, asker);
+                let refused = violations(&checks);
+                own.arrived((number, trip), arrived, (timing, refused), asker);
             });
         if let Err(e) = started {
             eprintln!("lumen: no thread for a document: {e}");
@@ -745,10 +812,9 @@ impl Route {
 
     fn arrived(
         self: &Arc<Route>,
-        number: u64,
-        mut trip: Trip,
+        (number, mut trip): (u64, Trip),
         arrived: Arrived,
-        timing: Option<FetchTiming>,
+        (timing, refused): (Option<FetchTiming>, Violations),
         asker: Asker,
     ) {
         let answer = |response| {
@@ -793,6 +859,13 @@ impl Route {
                     false => EngineEvent::Download(*file),
                 });
             }
+            // (The page that asks looks whether its user has just acted.)
+            Arrived::External(url) if asker.is_some() => {
+                state.trip = None;
+                state.announced = false;
+                drop(state);
+                answer(Err(Error::External(url.to_string())));
+            }
             Arrived::External(url) => {
                 nothing(state);
                 let initiator = trip.initiator.clone();
@@ -811,7 +884,7 @@ impl Route {
                     state.trip = None;
                     drop(state);
                     if let Some(network) = process.network() {
-                        network.answer(*id, response, timing);
+                        network.answer_with(*id, response, timing, refused);
                     }
                     return;
                 }
@@ -861,7 +934,7 @@ impl Route {
         Some(Moving {
             id,
             windows,
-            initial: state.address.is_none(),
+            initial: !state.used,
         })
     }
 
@@ -915,8 +988,16 @@ impl Route {
             url: trip.url.clone(),
             kind: trip.kind,
             post: trip.post.clone(),
-            initiator: trip.initiator.clone(),
+            initiator: match (&state.seat, Site::of(&trip.url)) {
+                (Seat::There(..), Some(site)) => {
+                    guard::introduced(&trip.initiator, &trip.url, &site)
+                }
+                _ => trip.initiator.clone(),
+            },
         });
+        for command in std::mem::take(&mut state.late) {
+            state.seat.command(command);
+        }
         state.trip = Some(trip);
     }
 
@@ -928,6 +1009,7 @@ impl Route {
             EngineEvent::LoadStarted { .. } if std::mem::take(&mut state.announced) => return,
             EngineEvent::NavigationCommitted { url } => {
                 state.address = Some(without_fragment(url));
+                state.used |= !is_blank(url);
                 // (One in another process got its document from here: the trip
                 // ended then, and this may be the next one.)
                 if matches!(state.seat, Seat::Here(_)) {
@@ -942,6 +1024,13 @@ impl Route {
             EngineEvent::Stayed => state.trip = None,
             EngineEvent::Exited => {
                 self.leave(&mut state);
+                let mut leaving = lock(&self.sites.leaving);
+                if (leaving.get(&self.tab)).is_some_and(|r| std::ptr::eq(Arc::as_ptr(r), self)) {
+                    leaving.remove(&self.tab);
+                }
+                drop(leaving);
+                state.gone = true;
+                self.changed.notify_all();
             }
             _ => {}
         }
@@ -1063,6 +1152,14 @@ impl EventSink for Here {
 }
 
 impl Route {
+    /// The frames of other processes in its page.
+    fn inlays(&self) -> Arc<Inlays> {
+        Arc::new(Inlays {
+            sites: Arc::downgrade(&self.sites),
+            route: Weak::clone(&self.own),
+        })
+    }
+
     /// The new page has a picture: the one before it goes.
     fn painted_over(&self) {
         if let Some((process, engine)) = lock(&self.state).before.take() {
@@ -1102,10 +1199,7 @@ impl Tenant for Route {
                     route.again();
                 }
             };
-            let frames = Arc::new(Inlays {
-                sites: Arc::downgrade(&self.sites),
-                route: Weak::clone(&self.own),
-            });
+            let frames = self.inlays();
             View::new(TabId(engine), easel, Box::new(again), frames)
         });
         let frame = view.changed(look);
@@ -1169,10 +1263,17 @@ impl Tenant for Route {
         });
     }
 
+    fn prints(&self, from: &Arc<Process>, engine: u64, page: u64, job: Printed) {
+        let list = from.printed(page, &job, self.inlays());
+        let event = EngineEvent::PrintJob(Box::new(job.job(list)));
+        Tenant::event(self, from, engine, event);
+    }
+
     fn asleep(&self, from: &Arc<Process>, engine: u64, token: u64) {
         from.sleep();
         let process = Arc::clone(from);
         let slept = SleepingWindow(Arc::new(Slept { process, token }));
+        lock(&self.state).slept = Some(slept.clone());
         Tenant::event(self, from, engine, EngineEvent::Asleep(slept));
     }
 

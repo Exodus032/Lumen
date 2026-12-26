@@ -12,12 +12,15 @@ use lumen_common::security::Sandbox;
 use lumen_common::sight::FrameSight;
 use lumen_common::style::Cursor;
 use lumen_common::{Url, a11y, display_capture};
-use lumen_page::abroad::{FrameStart, Window, Word};
+use lumen_page::abroad::{FrameStart, Journey, Window, Word};
 
 use lumen_common::permissions::SiteEvent;
 use lumen_common::web_storage::Step;
 
-use crate::fetch::{Ask, Tell};
+use lumen_common::style::Color;
+use lumen_common::{Rect, Size};
+
+use crate::fetch::{Ask, Bytes, Tell};
 use crate::guard::Site;
 use crate::keep::Kept;
 use crate::paint::{News, Paint};
@@ -65,6 +68,12 @@ pub enum ToSite {
     },
     /// … or never will.
     Forsake(u64),
+    /// Write these pages of the printed document `page` as a PDF file.
+    Pdf {
+        order: u64,
+        page: u64,
+        job: Box<Printed>,
+    },
     /// From another process.
     Word(Word),
     /// The user decided something about a site, or used a notification.
@@ -90,6 +99,7 @@ choice!(ToSite {
     12 => Window { tab, id, windows, initial },
     13 => Wake { tab, token },
     14 => Forsake(a),
+    15 => Pdf { order, page, job },
 });
 
 /// A site's process → the browser.
@@ -116,6 +126,18 @@ pub enum FromSite {
         tab: u64,
         token: u64,
     },
+    /// [`EngineEvent::PrintJob`]: the document to be printed is the page
+    /// `page` there, until the browser forgets it.
+    Print {
+        tab: u64,
+        page: u64,
+        job: Box<Printed>,
+    },
+    /// The answer to [`ToSite::Pdf`]; empty: it did not work.
+    Pdf {
+        order: u64,
+        file: Bytes,
+    },
     /// See [`ToSite::Finish`].
     Finished,
 }
@@ -128,6 +150,8 @@ choice!(FromSite {
     5 => Session { tab, key, steps },
     6 => Finished,
     7 => Asleep { tab, token },
+    8 => Print { tab, page, job },
+    9 => Pdf { order, file },
 });
 choice!(Step { 0 => Set(a, b), 1 => Remove(a), 2 => Clear });
 
@@ -157,7 +181,13 @@ record!(FrameStart {
     color_scheme,
     container,
     creator,
+    journey,
     windows
+});
+record!(Journey {
+    initiator,
+    fragment,
+    from
 });
 record!(FrameSight {
     scale,
@@ -175,7 +205,7 @@ choice!(Word {
     4 => Renewed { to, container },
     5 => Event { frame, event },
     6 => Committed { frame, url, origin },
-    7 => Home { frame, url },
+    7 => Home { frame, url, journey },
     8 => Put(a),
     9 => Gone(a),
     10 => Placed { to, sight },
@@ -206,6 +236,81 @@ record!(Opened {
     initiator,
     sandbox
 });
+
+/// A [`PrintJob`] without the document itself, and without its links, which
+/// only the PDF file has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Printed {
+    pub size: Size,
+    pub background: Color,
+    pub paper: Size,
+    pub area: Rect,
+    pub scale: f32,
+    pub pages: Vec<(f32, f32)>,
+    pub heads: Vec<Option<(f32, f32)>>,
+    pub notes: Vec<[String; 4]>,
+    pub title: String,
+}
+record!(Printed {
+    size,
+    background,
+    paper,
+    area,
+    scale,
+    pages,
+    heads,
+    notes,
+    title
+});
+
+impl Printed {
+    pub fn of(job: &PrintJob) -> Printed {
+        Printed {
+            size: job.list.size,
+            background: job.list.background,
+            paper: job.paper,
+            area: job.area,
+            scale: job.scale,
+            pages: job.pages.clone(),
+            heads: job.heads.clone(),
+            notes: job.notes.clone(),
+            title: job.title.clone(),
+        }
+    }
+
+    /// The job it is of, whose document is `list`.
+    pub fn job(self, list: Arc<DisplayList>) -> PrintJob {
+        PrintJob {
+            list,
+            paper: self.paper,
+            area: self.area,
+            scale: self.scale,
+            pages: self.pages,
+            heads: self.heads,
+            marks: Vec::new(),
+            notes: self.notes,
+            title: self.title,
+            links: Vec::new(),
+        }
+    }
+
+    /// Paper as large as there is, and an area on it. (Its pixels are made in
+    /// the browser process.)
+    pub fn is_sound(&self) -> bool {
+        let paper = self.paper;
+        let sheet = Rect::new(0.0, 0.0, paper.width, paper.height);
+        let good = |v: f32| v.is_finite() && v >= 1.0;
+        good(paper.width)
+            && good(paper.height)
+            && paper.width * paper.height <= 20.0e6
+            && self.area.intersection(&sheet) == Some(self.area)
+            && self.scale.is_finite()
+            && self.scale > 0.0
+            && self.pages.len() <= 100_000
+            && (self.pages.iter().chain(self.heads.iter().flatten()))
+                .all(|(top, bottom)| top.is_finite() && bottom.is_finite() && top <= bottom)
+    }
+}
 
 /// What every engine of a process needs to know.
 #[derive(Clone, Debug, PartialEq)]
@@ -258,6 +363,7 @@ stays!(
     SleepingWindow,
     OpenedWindow,
     PictureInPicture,
+    PrintJob,
     display_capture::Request,
     DisplayList,
     BodyStream
@@ -356,17 +462,6 @@ record!(ContextMenuRequest {
     misspelled,
     initiator,
     sandbox
-});
-record!(PrintJob {
-    list,
-    paper,
-    area,
-    scale,
-    pages,
-    heads,
-    marks,
-    title,
-    links
 });
 
 choice!(EngineCommand {

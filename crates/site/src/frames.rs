@@ -20,7 +20,7 @@ use lumen_common::permissions::PermissionName;
 use lumen_common::security::Sandbox;
 use lumen_common::style::Color;
 use lumen_common::{Error, Origin, Url};
-use lumen_page::abroad::{FrameStart, Window, Word};
+use lumen_page::abroad::{FrameStart, Journey, Window, Word};
 
 use crate::guard::{self, Site};
 use crate::message::Opened;
@@ -497,7 +497,10 @@ fn pass(sites: &Sites, from: &Arc<Process>, to: u32, command: EngineCommand) {
             (None, held.host.upgrade(), command)
         }
     };
-    if let Some(nest) = nest {
+    let far = lock(&sites.windows).nests.get(&to).cloned();
+    if let (None, Some(far), EngineCommand::Navigate { .. }) = (&nest, far, &command) {
+        far.ordered(from, command);
+    } else if let Some(nest) = nest {
         nest.ordered(from, command);
     } else if let Some(host) = host
         && !Arc::ptr_eq(&host, from)
@@ -536,6 +539,18 @@ fn begin(sites: &Arc<Sites>, from: &Arc<Process>, number: u64, mut start: FrameS
     };
     // (No more of the tab's address than its site needs.)
     start.top = route.site_address();
+    let mut waiting = waiting;
+    let honest = guard::initiates(&from.site, &start.journey.initiator);
+    let site = Site::of(&waiting.url);
+    let (true, Some(site)) = (honest, site) else {
+        return true;
+    };
+    if waiting.url.fragment().is_none() {
+        (waiting.url).set_fragment(start.journey.fragment.as_deref());
+    }
+    start.journey.initiator = guard::introduced(&start.journey.initiator, &waiting.url, &site);
+    start.journey.from =
+        (start.journey.from.take()).and_then(|point| lock(&sites.windows).veiled(frame, *point));
     let nest = Arc::new_cyclic(|own| Nest {
         sites: Arc::downgrade(sites),
         route: Arc::downgrade(&route),
@@ -549,6 +564,7 @@ fn begin(sites: &Arc<Sites>, from: &Arc<Process>, number: u64, mut start: FrameS
             standing: Vec::new(),
             document: None,
             going: None,
+            replaces: false,
             url: None,
             origin: None,
             scroll: Point::ZERO,
@@ -562,6 +578,14 @@ fn begin(sites: &Arc<Sites>, from: &Arc<Process>, number: u64, mut start: FrameS
     true
 }
 
+/// Where the frame has been sent.
+struct Going {
+    url: Url,
+    initiator: Initiator,
+    /// With an entry of its own in the history.
+    push: bool,
+}
+
 struct State {
     start: FrameStart,
     seat: Option<(Arc<Process>, u64)>,
@@ -570,8 +594,9 @@ struct State {
     standing: Vec<EngineCommand>,
     /// For the engine when it asks.
     document: Option<(Url, Document)>,
-    /// Where the frame has sent itself.
-    going: Option<Url>,
+    going: Option<Going>,
+    /// The next document takes the entry of the one there.
+    replaces: bool,
     url: Option<Url>,
     /// … and origin of the document it shows.
     origin: Option<Origin>,
@@ -630,7 +655,7 @@ impl Nest {
             windows,
             ..state.start.clone()
         };
-        let creator = start.creator.clone();
+        let initiator = start.journey.initiator.clone();
         let Some(engine) = process.open_frame(own, start) else {
             drop(state);
             return self.to_parent(EngineEvent::LoadFinished);
@@ -652,7 +677,7 @@ impl Nest {
                 url,
                 kind: LoadKind::Normal,
                 post: None,
-                initiator: creator,
+                initiator,
             },
         );
     }
@@ -669,13 +694,55 @@ impl Nest {
 
     /// The frame's next document came from `url`: of a site this process is
     /// not for.
-    pub(crate) fn goes_on(&self, url: Url, document: Document) {
-        let around = self.around.upgrade();
-        let Some(home) = around.filter(|p| guard::keeps_frame(&p.site, &url)) else {
-            return self.show(url, document);
-        };
+    pub(crate) fn goes_on(&self, mut url: Url, document: Document) {
         let Some(sites) = self.sites.upgrade() else {
             return;
+        };
+        let around = self.around.upgrade();
+        let home = around.filter(|p| guard::keeps_frame(&p.site, &url));
+        let Some(site) = home
+            .as_ref()
+            .map(|p| p.site.clone())
+            .or_else(|| Site::of(&url))
+        else {
+            return;
+        };
+        let (going, left) = {
+            let mut state = lock(&self.state);
+            let going = state.going.take();
+            let left = state.url.clone().zip(state.origin.clone());
+            (going, left)
+        };
+        let blank = || Initiator::Origin(Origin::new_opaque().into());
+        let (initiator, push, fragment) = match going {
+            Some(going) => {
+                let fragment = going.url.fragment().map(str::to_owned);
+                (going.initiator, going.push, fragment)
+            }
+            None => (blank(), false, None),
+        };
+        if url.fragment().is_none() {
+            url.set_fragment(fragment.as_deref());
+        }
+        // (The page around the frame may go back to where it was, but does
+        // not learn where that is.)
+        let from = left.filter(|_| push).and_then(|(url, origin)| {
+            let point = FramePoint {
+                url,
+                entry: SessionEntry::default(),
+                initiator: Initiator::Origin(origin.into()),
+                srcdoc: None,
+            };
+            lock(&sites.windows).veiled(self.frame, point)
+        });
+        let journey = Journey {
+            initiator: guard::introduced(&initiator, &url, &site),
+            fragment,
+            from,
+        };
+        let Some(home) = home else {
+            lock(&self.state).start.journey = journey;
+            return self.show(url, document);
         };
         {
             let mut windows = lock(&sites.windows);
@@ -694,7 +761,22 @@ impl Nest {
         }
         self.end();
         let frame = self.frame;
-        say(&home, &Word::Home { frame, url });
+        let home_word = Word::Home {
+            frame,
+            url,
+            journey,
+        };
+        say(&home, &home_word);
+    }
+
+    /// It is sent to `url`.
+    fn sent(&self, state: &mut State, url: &Url, initiator: &Initiator, push: bool) {
+        let push = !std::mem::take(&mut state.replaces) && push;
+        state.going = Some(Going {
+            url: url.clone(),
+            initiator: initiator.clone(),
+            push,
+        });
     }
 
     fn end(&self) {
@@ -756,7 +838,7 @@ impl Nest {
                     .flatten()
                     .unwrap_or_else(|| (**point).clone());
                 let mut state = lock(&self.state);
-                state.going = Some(without_fragment(&point.url));
+                self.sent(&mut state, &point.url, &point.initiator, false);
                 return self.command_in(&state, EngineCommand::Revisit(Box::new(point)));
             }
             EngineCommand::Resize { .. }
@@ -806,6 +888,16 @@ impl Nest {
             let kind = std::mem::discriminant(&command);
             state.standing.retain(|c| std::mem::discriminant(c) != kind);
             state.standing.push(command.clone());
+        }
+        match &command {
+            EngineCommand::ReplaceEntry => state.replaces = true,
+            EngineCommand::Navigate {
+                url,
+                kind,
+                initiator,
+                ..
+            } => self.sent(&mut state, url, initiator, *kind == LoadKind::Normal),
+            _ => {}
         }
         if let EngineCommand::Resize { viewport, scale } = &command {
             state.start.viewport = *viewport;
@@ -910,7 +1002,7 @@ impl Nest {
         initiator: Initiator,
     ) {
         let mut state = lock(&self.state);
-        state.going = Some(without_fragment(&url));
+        self.sent(&mut state, &url, &initiator, kind == LoadKind::Normal);
         let command = EngineCommand::Navigate {
             url,
             kind,
@@ -1067,6 +1159,7 @@ impl Tenant for Nest {
                     return;
                 }
                 if disposition == Disposition::CurrentTabReplace {
+                    lock(&self.state).replaces = true;
                     self.command(EngineCommand::ReplaceEntry);
                 }
                 self.navigate(url, LoadKind::Normal, post, initiator);
@@ -1302,12 +1395,12 @@ impl Tenant for Nest {
     }
 
     fn frame(&self, from: &Arc<Process>, url: &Url) -> Option<Arc<Nest>> {
-        let mut state = lock(&self.state);
+        let state = lock(&self.state);
         let on = (state.seat.as_ref()).is_some_and(|(p, _)| Arc::ptr_eq(p, from));
-        if !on || state.going.as_ref() != Some(url) {
+        let going = state.going.as_ref();
+        if !on || !going.is_some_and(|going| without_fragment(&going.url) == *url) {
             return None;
         }
-        state.going = None;
         self.own.upgrade()
     }
 }

@@ -133,6 +133,15 @@ pub fn serve(to: lumen_sandbox::channel::Answerer) {
                 (Some(script), None) => script.clear_site_data(),
                 (None, _) => {}
             }),
+            pdf: {
+                let (painter, text) = (Arc::clone(&painter), Arc::clone(&text));
+                Box::new(move |mut job| {
+                    let font = crate::chrome::Fonts::default().small;
+                    job.marks = crate::preview::marks(&job, &*text, &font);
+                    let file = crate::pdf_out::write(&job, Vec::new(), &*painter, &*text, |_| {});
+                    file.unwrap_or_default()
+                })
+            },
             finish: Box::new(move || {
                 if let Some(script) = &finishing {
                     script.flush_storage();

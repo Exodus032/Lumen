@@ -47,7 +47,7 @@ use lumen_common::security::{DocSecurity, FrameContainer, Sandbox, parse_origin}
 use lumen_common::style::Color;
 use lumen_common::{Origin, Url};
 
-use crate::abroad::FrameStart;
+use crate::abroad::{FrameStart, Journey};
 use crate::engine::{CommandPort, Commands, Content, Engine, Outbox, Waker};
 use crate::group::Place;
 use crate::host::{Host, HostLink, Reservation};
@@ -257,7 +257,7 @@ pub(crate) enum FrameMessage {
     Arrived(Box<Arrival>),
     /// Child → parent: a frame that ran in another process goes on here, at
     /// this address.
-    Home(Url),
+    Home(Url, Box<Journey>),
 }
 
 /// Whether anyone can see a frame.
@@ -861,7 +861,7 @@ impl Engine {
                 | FrameMessage::Renewed { .. }
                 | FrameMessage::InView(_) => {}
                 // Only ever sent child → parent.
-                FrameMessage::Committed { .. } | FrameMessage::Home(_) => {}
+                FrameMessage::Committed { .. } | FrameMessage::Home(..) => {}
             }
         }
     }
@@ -955,7 +955,9 @@ impl Engine {
                     self.update_frame_entries();
                 }
                 FrameMessage::Arrived(arrival) => self.move_frame(element, Some(*arrival), None),
-                FrameMessage::Home(url) => self.move_frame(element, None, Some(url)),
+                FrameMessage::Home(url, journey) => {
+                    self.move_frame(element, None, Some((url, *journey)));
+                }
                 // Only ever sent parent → child.
                 FrameMessage::Ask { .. }
                 | FrameMessage::Renewed { .. }
@@ -970,7 +972,12 @@ impl Engine {
     /// The document that arrived for the frame `element` does not belong in
     /// the frame's engine: another one takes over with it.
     /// (`home`: it comes from another process, for the document there.)
-    fn move_frame(&mut self, element: NodeId, mut arrival: Option<Arrival>, home: Option<Url>) {
+    fn move_frame(
+        &mut self,
+        element: NodeId,
+        mut arrival: Option<Arrival>,
+        mut home: Option<(Url, Journey)>,
+    ) {
         let Some(state) = self.state() else { return };
         let Some(i) = self.frames.iter().position(|s| s.element == element) else {
             return;
@@ -988,8 +995,10 @@ impl Engine {
                 }
             }
         };
-        let abroad = arrival.as_mut().and_then(|a| a.abroad.take());
-        let (setup, seat, realms) = {
+        let abroad = arrival
+            .as_mut()
+            .and_then(|a| Some((a.abroad.take()?, a.journey())));
+        let (mut setup, seat, realms) = {
             let st = state.borrow();
             let local = || {
                 let here = home.is_none() && abroad.is_none();
@@ -1003,10 +1012,10 @@ impl Engine {
                 st.child_realms.clone(),
             )
         };
-        let creator = setup.creator.clone();
+        setup.from = home.as_mut().and_then(|(_, j)| j.from.take());
         let runtime = match abroad {
             None => setup.start(seat, Some(&place)),
-            Some(document) => match setup.send_away(document, &place) {
+            Some((document, journey)) => match setup.send_away(document, journey, &place) {
                 Some((runtime, page)) => {
                     // (What it shows is not this process's to know.)
                     arrival = None;
@@ -1043,12 +1052,12 @@ impl Engine {
             }
             (_, None) => {}
         }
-        if let Some(url) = home {
+        if let Some((url, journey)) = home {
             let _ = commands.send(EngineCommand::Navigate {
                 url,
                 kind: LoadKind::Normal,
                 post: None,
-                initiator: creator,
+                initiator: journey.initiator,
             });
         }
         self.wake.wake();
@@ -1996,12 +2005,20 @@ struct FrameSetup {
     scripted: bool,
     name: String,
     place: Place,
+    /// The place in its history that it leaves for the first document
+    /// ([`crate::abroad::Journey`]).
+    from: Option<Box<lumen_common::msg::FramePoint>>,
 }
 
 impl FrameSetup {
     /// The frame at `last` goes to the process that has `document`: the way
     /// to it, and what is painted here in its place.
-    fn send_away(self, document: u64, last: &Place) -> Option<(FrameRuntime, Arc<DisplayList>)> {
+    fn send_away(
+        self,
+        document: u64,
+        journey: Journey,
+        last: &Place,
+    ) -> Option<(FrameRuntime, Arc<DisplayList>)> {
         let context = last.id();
         let start = FrameStart {
             frame: context,
@@ -2016,6 +2033,7 @@ impl FrameSetup {
             color_scheme: self.color_scheme,
             container: self.container,
             creator: self.creator,
+            journey,
             windows: last.outlines(),
         };
         let relay = crate::abroad::send_away(document, start, self.wake)?;
@@ -2144,6 +2162,7 @@ impl FrameSetup {
             scripted: self.scripted,
         });
         engine.frame_inbox = Some(inbox);
+        engine.from_elsewhere = self.from.map(|from| *from);
         engine.viewport = self.viewport;
         engine.scale = self.scale;
         engine.visible = self.visible;
@@ -2178,6 +2197,7 @@ impl StartEnv {
             scripted: st.child_realms.is_some(),
             name: spec.name.clone(),
             place: self.place.clone(),
+            from: None,
         }
     }
 

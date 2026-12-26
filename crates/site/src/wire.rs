@@ -349,6 +349,21 @@ impl<T: Wire> Wire for Vec<T> {
     }
 }
 
+impl Wire for [String; 4] {
+    fn put(&self, to: &mut Put<'_>) {
+        for text in self {
+            text.put(to);
+        }
+    }
+    fn get(from: &mut Get<'_>) -> Result<[String; 4]> {
+        let mut out = [const { String::new() }; 4];
+        for text in &mut out {
+            *text = Wire::get(from)?;
+        }
+        Ok(out)
+    }
+}
+
 macro_rules! tuple {
     ($($t:ident $i:tt),*) => {
         impl<$($t: Wire),*> Wire for ($($t,)*) {

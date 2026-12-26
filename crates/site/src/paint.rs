@@ -248,6 +248,7 @@ impl Easel {
         tab: u64,
         target: &mut FrameBufferMut<'_>,
         params: &RasterParams,
+        patience: Duration,
         page_under: Color,
         mixed: bool,
         transparent: &dyn Fn(u32) -> bool,
@@ -289,7 +290,7 @@ impl Easel {
             return false;
         };
         let rows = (have / row) as u32;
-        let end = Instant::now() + PATIENCE;
+        let end = Instant::now() + patience;
         let mut y = 0;
         while y < high {
             let band = rows.min(high - y);
@@ -493,6 +494,13 @@ struct Changes {
     look: Look,
 }
 
+/// Writes a job as a PDF file.
+pub type Paper =
+    Box<dyn Fn(&lumen_common::msg::PrintJob) -> Option<Vec<u8>> + std::marker::Send + Sync>;
+
+/// So long may a part of a printed page take.
+const PAPER_PATIENCE: Duration = Duration::from_secs(30);
+
 /// A page in another process, as its window sees it.
 pub struct View {
     id: u64,
@@ -501,6 +509,8 @@ pub struct View {
     changes: Mutex<Changes>,
     /// Called when a page that did not paint in time may be asked again.
     late: Box<dyn Fn() + std::marker::Send + Sync>,
+    /// Paper waits longer than a window, and can be had as a file.
+    paper: Option<Paper>,
     frames: Arc<dyn Inlay>,
     /// Where the frames of other processes were seen last, in the page (or
     /// the window, if they stay where they are).
@@ -532,9 +542,24 @@ impl View {
                 },
             }),
             late,
+            paper: None,
             frames,
             gaps: Mutex::default(),
         })
+    }
+
+    /// Of a document on its way to paper.
+    pub fn of_print(
+        tab: u64,
+        easel: Arc<Easel>,
+        paper: Paper,
+        frames: Arc<dyn Inlay>,
+    ) -> Arc<View> {
+        let mut view = View::new(TabId(tab), easel, Box::new(|| {}), frames);
+        if let Some(view) = Arc::get_mut(&mut view) {
+            view.paper = Some(paper);
+        }
+        view
     }
 
     /// `part` of the viewport of `frame` (all of it: `None`) looks different:
@@ -568,6 +593,10 @@ impl View {
             self.tab,
             target,
             params,
+            match self.paper {
+                Some(_) => PAPER_PATIENCE,
+                None => PATIENCE,
+            },
             under,
             mixed,
             &transparent,
@@ -726,6 +755,10 @@ impl RemotePage for Shot {
 
     fn is_empty(&self) -> bool {
         lock(&self.view.changes).look.empty
+    }
+
+    fn pdf(&self, job: &lumen_common::msg::PrintJob) -> Option<Vec<u8>> {
+        self.view.paper.as_ref()?(job)
     }
 
     fn paint(&self, target: &mut FrameBufferMut<'_>, params: &RasterParams) {

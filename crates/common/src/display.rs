@@ -513,6 +513,11 @@ pub trait RemotePage: Send + Sync {
     /// Nothing is on it: no text, no picture, no control.
     fn is_empty(&self) -> bool;
 
+    /// The pages of `job`, whose list this is, as a PDF file.
+    fn pdf(&self, _job: &crate::msg::PrintJob) -> Option<Vec<u8>> {
+        None
+    }
+
     /// As [`Rasterizer::rasterize`]. What the other process does not paint in
     /// time stays as it is in `target`.
     fn paint(&self, target: &mut FrameBufferMut<'_>, params: &RasterParams);

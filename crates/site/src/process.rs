@@ -2,25 +2,29 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use lumen_common::Url;
 use lumen_common::disk::Stores;
+use lumen_common::display::DisplayList;
 use lumen_common::forms::{LENT, SelectedFile};
-use lumen_common::msg::{EngineCommand, EngineEvent};
+use lumen_common::msg::{EngineCommand, EngineEvent, PrintJob};
 use lumen_common::net::{Destination, Fetcher, Initiator, Request, Response, Tainting};
 use lumen_common::permissions::{PermissionName, PermissionPrompt};
+use lumen_common::shown::Damage;
 use lumen_page::abroad::{ELSEWHERE, FrameStart};
 use lumen_sandbox::partner::{Inbox, Outbox, Partner};
 
-use crate::fetch::{Ask, Network, Tell};
+use crate::engine::PRINTED;
+use crate::fetch::{Ask, Network, Tell, violations};
 use crate::frames::{self, Nest};
 use crate::guard::{self, Site};
 use crate::keep::Keeper;
-use crate::message::{FromSite, Opened, Settings, ToSite};
-use crate::paint::{Easel, Memory, News, Pixels, Studio};
+use crate::message::{FromSite, Opened, Printed, Settings, ToSite};
+use crate::paint::{Easel, Inlay, Look, Memory, News, Pixels, Studio, View};
 use crate::sites::{Document, Moving, Route, Sites, without_fragment};
 use crate::wire::{Origins, decode, encode};
 
@@ -40,6 +44,8 @@ pub trait Tenant: Send + Sync {
     fn opened(&self, from: &Arc<Process>, opened: Opened);
     /// Its tab was discarded, and other windows know it.
     fn asleep(&self, _: &Arc<Process>, _: u64, _: u64) {}
+    /// The document `page` there is to be printed.
+    fn prints(&self, _: &Arc<Process>, _: u64, _: u64, _: Printed) {}
     /// The process is no more.
     fn lost(&self, from: &Arc<Process>, engine: u64);
     /// The address of the page the engine shows.
@@ -72,6 +78,8 @@ pub struct Process {
     keeper: OnceLock<Keeper>,
     /// Files its pages were given, by the number in their name.
     lent: Mutex<Vec<PathBuf>>,
+    /// PDF files on their way.
+    files: Mutex<HashMap<u64, Sender<Vec<u8>>>>,
     /// Discarded windows whose place is there.
     asleep: AtomicU32,
     /// It has stored everything ([`ToSite::Finish`]).
@@ -90,6 +98,18 @@ struct Tenants {
 /// The numbers a process gives to the engines of windows its pages open begin
 /// at 1, the browser's here.
 const OURS: u64 = 1 << 32;
+
+/// A printed document there; it goes with the last that has its list.
+struct Sheets {
+    process: Arc<Process>,
+    page: u64,
+}
+
+impl Drop for Sheets {
+    fn drop(&mut self) {
+        self.process.tell(&ToSite::Forget { tab: self.page });
+    }
+}
 
 struct Bench(Weak<Process>);
 
@@ -128,6 +148,7 @@ impl Process {
             network: OnceLock::new(),
             keeper: OnceLock::new(),
             lent: Mutex::default(),
+            files: Mutex::default(),
             asleep: AtomicU32::new(0),
             finished: Default::default(),
             tenants: Mutex::new(Tenants {
@@ -325,6 +346,45 @@ impl Process {
             && self.knows(&prompt.origin)
     }
 
+    /// The pages of `job`, whose document is `page` there, as a PDF file.
+    fn pdf(&self, page: u64, job: &PrintJob) -> Option<Vec<u8>> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let order = NEXT.fetch_add(1, Ordering::Relaxed);
+        let (to, file) = channel();
+        lock(&self.files).insert(order, to);
+        let job = Box::new(Printed::of(job));
+        let sent = self.tell(&ToSite::Pdf { order, page, job });
+        // (Nobody sends any more if the process ends.)
+        let file = file.recv().ok().filter(|file| sent && !file.is_empty());
+        lock(&self.files).remove(&order);
+        file
+    }
+
+    /// The list of a document of its that is to be printed.
+    pub fn printed(
+        self: &Arc<Process>,
+        page: u64,
+        job: &Printed,
+        frames: Arc<dyn Inlay>,
+    ) -> Arc<DisplayList> {
+        let paper = Sheets {
+            process: Arc::clone(self),
+            page,
+        };
+        let paper = Box::new(move |job: &PrintJob| paper.process.pdf(paper.page, job));
+        let view = View::of_print(page, Arc::clone(&self.easel), paper, frames);
+        let look = Look {
+            serial: 0,
+            damage: Damage::ALL,
+            backdrops: Vec::new(),
+            size: job.size,
+            background: job.background,
+            empty: false,
+            mixed: false,
+        };
+        view.changed(look).display_list
+    }
+
     /// Have it store everything; [`Self::has_finished`] waits for that.
     pub fn finish(&self) {
         *lock(&self.finished.0) = false;
@@ -425,6 +485,19 @@ impl Process {
             FromSite::Asleep { tab, token } => {
                 if let Some(tenant) = self.tenant(tab) {
                     tenant.asleep(self, tab, token);
+                }
+            }
+            FromSite::Print { tab, page, job } => {
+                if page < PRINTED || !job.is_sound() {
+                    return false;
+                }
+                if let Some(tenant) = self.tenant(tab) {
+                    tenant.prints(self, tab, page, *job);
+                }
+            }
+            FromSite::Pdf { order, file } => {
+                if let Some(to) = lock(&self.files).remove(&order) {
+                    let _ = to.send(file.0);
                 }
             }
             FromSite::Finished => {
@@ -555,9 +628,10 @@ impl Process {
                 let Some(network) = process.network() else {
                     return;
                 };
+                let refused = violations(&request);
                 let last = response.as_ref().ok().map(|r| r.url.clone());
                 match last.filter(|url| !guard::keeps_frame(&process.site, url)) {
-                    None => network.answer(id, response, timing),
+                    None => network.answer_with(id, response, timing, refused),
                     Some(last) => {
                         let document = Document { response, timing };
                         network.answer(id, process.send_away(&request.url, last, document), None);
@@ -594,6 +668,7 @@ impl Process {
 
     fn lost(self: &Arc<Process>) {
         self.partner.end();
+        lock(&self.files).clear();
         // (Whoever waits for its pixels waits no longer.)
         self.easel.painted(0, Vec::new());
         let tenants: Vec<_> = {

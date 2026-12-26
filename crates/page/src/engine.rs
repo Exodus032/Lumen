@@ -707,6 +707,8 @@ pub(crate) struct Engine {
     /// The window showed the empty document it opened with, in another
     /// process.
     pub(crate) initial_abroad: bool,
+    /// The place its frame left for the first document here ([`crate::abroad`]).
+    pub(crate) from_elsewhere: Option<lumen_common::msg::FramePoint>,
     /// Taken from `frame_inbox`, not yet processed.
     pub(crate) frame_early: VecDeque<crate::frames::FrameMessage>,
     /// When a same-thread child frame next needs [`Engine::poll_frames`]
@@ -917,6 +919,7 @@ impl Engine {
             frame_inbox: None,
             from_abroad: false,
             initial_abroad: false,
+            from_elsewhere: None,
             frame_early: VecDeque::new(),
             local_due: None,
             a11y: crate::a11y::Listener::default(),

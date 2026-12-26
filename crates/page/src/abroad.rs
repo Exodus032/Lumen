@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use lumen_common::display::GapSheet;
-use lumen_common::msg::{EngineCommand, EngineEvent, EventSink, TabId};
+use lumen_common::msg::{EngineCommand, EngineEvent, EventSink, FramePoint, TabId};
 use lumen_common::net::Initiator;
 use lumen_common::security::FrameContainer;
 use lumen_common::sight::FrameSight;
@@ -49,6 +49,16 @@ pub struct Window {
     pub history: u32,
 }
 
+/// How a frame came to the document that it shows in another process.
+#[derive(Clone, Debug)]
+pub struct Journey {
+    /// Who sent it there.
+    pub initiator: Initiator,
+    pub fragment: Option<String>,
+    /// The place in its history that it left with an entry of its own.
+    pub from: Option<Box<FramePoint>>,
+}
+
 /// What a frame's engine begins with.
 #[derive(Clone, Debug)]
 pub struct FrameStart {
@@ -65,6 +75,7 @@ pub struct FrameStart {
     pub color_scheme: ColorScheme,
     pub container: FrameContainer,
     pub creator: Initiator,
+    pub journey: Journey,
     /// The group it belongs to.
     pub windows: Vec<Window>,
 }
@@ -119,6 +130,7 @@ pub enum Word {
     Home {
         frame: u32,
         url: Url,
+        journey: Journey,
     },
     /// The window has a page in another process now.
     Away(u32),
@@ -228,7 +240,11 @@ pub fn hear(word: Word) {
         Word::Committed { frame, url, origin } => {
             tell_parent(frame, FrameMessage::Committed { url, origin });
         }
-        Word::Home { frame, url } => tell_parent(frame, FrameMessage::Home(url)),
+        Word::Home {
+            frame,
+            url,
+            journey,
+        } => tell_parent(frame, FrameMessage::Home(url, Box::new(journey))),
         Word::Put(window) => crate::group::put(window),
         Word::Gone(id) => crate::group::gone(id),
         Word::Away(id) => crate::group::away(id),
@@ -414,6 +430,7 @@ pub fn open(
         });
         engine.frame_inbox = Some(inbox);
         engine.from_abroad = true;
+        engine.from_elsewhere = start.journey.from.map(|from| *from);
         engine.viewport = start.viewport;
         engine.scale = start.scale;
         engine.visible = start.visible;

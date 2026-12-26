@@ -949,6 +949,8 @@ pub struct PrintJob {
     /// Per page what the browser writes into the margins, on the paper (CSS
     /// px; missing: nothing). The engine leaves it empty.
     pub marks: Vec<DisplayList>,
+    /// The text of these: above left and right, below left and right.
+    pub notes: Vec<[String; 4]>,
     /// The document title (else its URL): the print job's name.
     pub title: String,
     /// Where the document's links are (its px), and where they lead.

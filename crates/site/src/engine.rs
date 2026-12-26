@@ -17,10 +17,10 @@ use lumen_common::{EngineServices, Url};
 use lumen_page::abroad::{self, Abroad, Word};
 use lumen_sandbox::partner::{Inbox, Outbox};
 
-use crate::fetch::{RemoteFetcher, Send};
+use crate::fetch::{Bytes, RemoteFetcher, Send};
 use crate::frames::NUMBERS;
 use crate::keep::{self, Remote};
-use crate::message::{FromSite, Opened, Settings, ToSite, crosses};
+use crate::message::{FromSite, Opened, Printed, Settings, ToSite, crosses};
 use crate::paint::Painter;
 use crate::wire::{Origins, decode, encode};
 
@@ -38,6 +38,8 @@ pub struct Crew {
     pub clear: Box<dyn Fn(Option<HashSet<String>>)>,
     /// Write what is still to be stored.
     pub finish: Box<dyn Fn()>,
+    /// Write a job as a PDF file, with its notes in the margins.
+    pub pdf: Box<dyn Fn(PrintJob) -> Vec<u8>>,
 }
 
 /// The way to the windows and frames of other processes.
@@ -70,11 +72,16 @@ struct Sink {
     own: Arc<Own>,
 }
 
+/// The numbers of printed documents begin here.
+pub const PRINTED: u64 = 1 << 62;
+
 /// What all sinks of a process share.
 #[derive(Default)]
 struct Own {
     /// The session storage of the window that opens next.
     copied: Mutex<Option<SessionStorage>>,
+    /// Documents on their way to paper, by the numbers of their pages.
+    printed: Mutex<HashMap<u64, PrintJob>>,
     /// Discarded windows that others know, by their numbers.
     asleep: Mutex<HashMap<u64, SleepingWindow>>,
 }
@@ -150,6 +157,22 @@ impl EventSink for Sink {
                     lock(&self.engines).remove(&tab.0);
                 }
                 send(FromSite::Event { tab: tab.0, event });
+            }
+            EngineEvent::PrintJob(job) => {
+                static NEXT: AtomicU64 = AtomicU64::new(PRINTED);
+                let page = NEXT.fetch_add(1, Ordering::Relaxed);
+                self.painter.show(
+                    TabId(page),
+                    Frame {
+                        display_list: Arc::clone(&job.list),
+                        document_size: job.list.size,
+                        generation: 0,
+                    },
+                );
+                let printed = Box::new(Printed::of(&job));
+                lock(&self.own.printed).insert(page, *job);
+                let (tab, job) = (tab.0, printed);
+                send(FromSite::Print { tab, page, job });
             }
             EngineEvent::DisplayCapture(request) => {
                 request
@@ -283,7 +306,20 @@ pub fn run(
                     let _ = engine.send(command);
                 }
             }
-            ToSite::Forget { tab } => painter.gone(TabId(tab)),
+            ToSite::Forget { tab } => {
+                lock(&sink.own.printed).remove(&tab);
+                painter.gone(TabId(tab));
+            }
+            ToSite::Pdf { order, page, job } => {
+                let whole = lock(&sink.own.printed).get(&page).cloned();
+                let file = whole.map(|whole| {
+                    let mut job = job.job(whole.list);
+                    job.links = whole.links;
+                    (crew.pdf)(job)
+                });
+                let file = Bytes(file.unwrap_or_default());
+                (sink.send)(FromSite::Pdf { order, file });
+            }
             ToSite::Paint(paint) => painter.paint(paint),
             ToSite::Frame { tab, start } => {
                 let services = crew.services.clone();

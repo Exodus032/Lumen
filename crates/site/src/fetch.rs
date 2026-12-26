@@ -729,6 +729,17 @@ impl Network {
     /// Answer the request `id`, which never came to [`Network::asked`], with a
     /// response there is already.
     pub fn answer(&self, id: u64, response: Result<Response>, timing: Option<FetchTiming>) {
+        self.answer_with(id, response, timing, Vec::new());
+    }
+
+    /// … and what the policies of its request refused.
+    pub fn answer_with(
+        &self,
+        id: u64,
+        response: Result<Response>,
+        timing: Option<FetchTiming>,
+        violations: Violations,
+    ) {
         let flow = Arc::new(Flow::default());
         (lock(&self.work).running).insert(id, Running::Fetch(Arc::clone(&flow)));
         let (send, work) = (Arc::clone(&self.send), Arc::clone(&self.work));
@@ -751,7 +762,7 @@ impl Network {
                 id,
                 result: result.map(|()| 0),
                 timing,
-                violations: Vec::new(),
+                violations,
             });
         };
         let _ = std::thread::Builder::new()
@@ -963,6 +974,14 @@ impl FetchStream for Passing<'_> {
     }
 }
 
+/// See [`Tell::End`].
+pub type Violations = Vec<Vec<ViolationText>>;
+
+pub fn violations(request: &Request) -> Violations {
+    let own = |csp: &Arc<Csp>| csp.take_text();
+    request.checks.iter().map(|c| own(&c.csp)).collect()
+}
+
 fn serve(fetcher: &dyn Fetcher, send: &Send<Tell>, id: u64, request: &Request, flow: &Flow) {
     if lock(&flow.state).stopped {
         return;
@@ -978,12 +997,11 @@ fn serve(fetcher: &dyn Fetcher, send: &Send<Tell>, id: u64, request: &Request, f
     if result.is_ok() {
         out.release();
     }
-    let own = |csp: &Arc<Csp>| csp.take_text();
     send(Tell::End {
         id,
         result: result.map(|()| 0),
         timing: fetcher.timing(request),
-        violations: request.checks.iter().map(|c| own(&c.csp)).collect(),
+        violations: violations(request),
     });
 }
 

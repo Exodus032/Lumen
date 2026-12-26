@@ -4,7 +4,8 @@
 use lumen_common::autofill::AutofillEvent;
 use lumen_common::msg::EngineEvent;
 use lumen_common::net::{
-    Client, Destination, Initiator, Request, ResponseHead, Source, Tainting, is_internal_page,
+    Client, Destination, Initiator, ReferrerPolicy, Request, ResponseHead, Source, Tainting,
+    is_internal_page,
 };
 use lumen_common::permissions::NotificationAction;
 use lumen_common::{Origin, Url, site};
@@ -76,6 +77,28 @@ pub(crate) fn initiates(site: &Site, initiator: &Initiator) -> bool {
         Initiator::LocalFile => *site == Site::Files,
         Initiator::Browser => false,
     }
+}
+
+/// `initiator` for a process of `site`, which shows the document at `to` it
+/// led to: of another site's address no more than the document learns.
+pub fn introduced(initiator: &Initiator, to: &Url, site: &Site) -> Initiator {
+    let Initiator::Origin(source) = initiator else {
+        return initiator.clone();
+    };
+    if site.has_origin(source) {
+        return initiator.clone();
+    }
+    let told = |from: &(Url, ReferrerPolicy)| from.1.referrer(&from.0, to);
+    let told = source.referrer.as_deref().and_then(told);
+    let told = told.and_then(|from| Url::parse(&from).ok());
+    Initiator::Origin(Source {
+        origin: source.origin.clone(),
+        csp: None,
+        form: None,
+        referrer: told.map(|from| (from, ReferrerPolicy::UnsafeUrl).into()),
+        sandbox: source.sandbox,
+        gesture: source.gesture,
+    })
 }
 
 /// Whether an event may come from `site`'s process. What it says about whose
