@@ -6,10 +6,14 @@
 //! What an engine says about itself is never believed: the browser knows for
 //! which site it started the process.
 //!
+//! - [`guard`]: what a site may have.
+//! - [`fetch`]: the network.
 //! - [`wire`]: values as bytes; what cannot be is refused when it is read.
-//! - [`types`]: the messages between engines and the window.
+//! - [`types`]: the types of `lumen-common` in messages.
 
 #![forbid(unsafe_code)]
 
+pub mod fetch;
+pub mod guard;
 pub mod types;
 pub mod wire;
