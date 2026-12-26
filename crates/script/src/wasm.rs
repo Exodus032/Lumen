@@ -58,7 +58,7 @@ use crate::wasm_abi;
 pub(crate) type Over = Rc<dyn Fn() -> bool>;
 
 /// Fuel between two questions (a fraction of a second).
-const FUEL_SLICE: u64 = 100_000_000;
+const FUEL_SLICE: u64 = 10_000_000;
 
 /// 64 KiB wasm pages.
 const PAGE: usize = 64 << 10;
