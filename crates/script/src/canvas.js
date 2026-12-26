@@ -15,7 +15,7 @@ const dirtyStates = new Set();
 let scheduled = false;
 
 const toULong = v => Math.trunc(Number(v)) >>> 0;
-const later = G.setTimeout;
+const { later } = I;
 // --- Web IDL ------------------------------------------------------------------
 const execute = (m, iface) => `Failed to execute '${m}' on '${iface}': `;
 const count = (got, n, what) => { if (got < n) throw new TypeError(`${what}${n} argument${n > 1 ? 's' : ''} required, but only ${got} present.`); };

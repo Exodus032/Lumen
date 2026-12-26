@@ -509,9 +509,12 @@ pub enum DomChange {
     /// Children of `parent` were inserted, removed or reordered (includes
     /// text merged by [`Document::append_text`] into a new node).
     Children { parent: NodeId },
+    /// Texts or comments among the children of `parent` were, and no
+    /// element: no selector but `:empty` tells the difference.
+    Texts { parent: NodeId },
     /// `node` (with its whole subtree) was just inserted into a connected
     /// parent by [`Document::append_child`] or [`Document::insert_before`];
-    /// always recorded right after that parent's `Children` entry. Lets
+    /// always recorded right after that parent's `Children` or `Texts` entry. Lets
     /// consumers restyle/relayout only the inserted subtree instead of
     /// every child of `parent`.
     Inserted { node: NodeId },
@@ -1165,10 +1168,23 @@ impl Document {
         }
     }
 
+    /// Note that `child` came to or left the children of `parent`.
+    fn record_child(&mut self, parent: NodeId, child: NodeId) {
+        let text = matches!(
+            self.nodes[child.index()].data,
+            NodeData::Text(_) | NodeData::Comment(_)
+        );
+        self.record(if text {
+            DomChange::Texts { parent }
+        } else {
+            DomChange::Children { parent }
+        });
+    }
+
     fn record(&mut self, change: DomChange) {
         if matches!(
             change,
-            DomChange::Children { .. } | DomChange::Attribute { .. }
+            DomChange::Children { .. } | DomChange::Texts { .. } | DomChange::Attribute { .. }
         ) {
             self.tree_version += 1;
         }
@@ -1176,7 +1192,7 @@ impl Document {
             return;
         }
         let subject = match &change {
-            DomChange::Children { parent } => Some(*parent),
+            DomChange::Children { parent } | DomChange::Texts { parent } => Some(*parent),
             DomChange::Attribute { element, .. } | DomChange::State { element, .. } => {
                 Some(*element)
             }
@@ -1420,7 +1436,7 @@ impl Document {
             None => self.nodes[parent.index()].first_child = Some(child),
         }
         self.nodes[parent.index()].last_child = Some(child);
-        self.record(DomChange::Children { parent });
+        self.record_child(parent, child);
         self.record(DomChange::Inserted { node: child });
     }
 
@@ -1448,7 +1464,7 @@ impl Document {
             Some(p) => self.nodes[p.index()].next_sibling = Some(child),
             None => self.nodes[parent.index()].first_child = Some(child),
         }
-        self.record(DomChange::Children { parent });
+        self.record_child(parent, child);
         self.record(DomChange::Inserted { node: child });
     }
 
@@ -1495,7 +1511,7 @@ impl Document {
         n.parent = None;
         n.prev_sibling = None;
         n.next_sibling = None;
-        self.record(DomChange::Children { parent });
+        self.record_child(parent, node);
     }
 
     /// Detach all children of `parent` (e.g. `textContent`/`innerHTML` setters).

@@ -486,7 +486,7 @@ pub(crate) fn run(
                     for g in &groups {
                         dep_sheets.extend((0..g.keep.len() as u32).map(|i| g.sheet(i)));
                     }
-                    let inv = invalidate(doc, &dep_sheets, ch);
+                    let inv = invalidate(doc, styles, &dep_sheets, ch);
                     drop(dep_sheets);
                     // The base URL moves only with `<base>` or the
                     // document URL (`pushState`).
@@ -830,13 +830,10 @@ pub(crate) fn run(
     // Nodes can only stop being styled when the tree changed or an element
     // became `display: none`.
     let tree_changed = changes.is_some_and(|c| {
-        c.changes.iter().any(|c| {
-            matches!(
-                c,
-                DomChange::Children { .. }
-                    | DomChange::Recycled { .. }
-                    | DomChange::Inserted { .. }
-            )
+        c.changes.iter().any(|c| match c {
+            DomChange::Children { .. } => true,
+            DomChange::Recycled { node } => styles.get(*node).is_some(),
+            _ => false,
         })
     });
     if incremental && (force_all || tree_changed || t.hidden) && sweep(doc, styles, &mut t.store) {
@@ -1082,7 +1079,7 @@ fn mark_shadow(
                     mark(*node, D_SUBTREE);
                 }
             }
-            DomChange::Text { .. } | DomChange::Recycled { .. } => {}
+            DomChange::Text { .. } | DomChange::Texts { .. } | DomChange::Recycled { .. } => {}
         }
     }
     any
@@ -5201,6 +5198,11 @@ impl<'b, 'a> Builder<'b, 'a> {
         let settled = self.settled_animations(&first);
         // So do the running ones with what only mixes as specified.
         let playing = self.playing();
+        let unknown = |name: &str| !self.ctx.keyframes.contains_key(name);
+        if self.ctx.motion.borrow().has_empty(self.subject(), &unknown) {
+            let mut motion = self.ctx.motion.borrow_mut();
+            motion.set_empty(self.subject(), &unknown);
+        }
         let mixed_blocks: Vec<DeclBlock> = playing
             .iter()
             .filter_map(|p| self.mixed_block(p, &first, matched))

@@ -517,7 +517,7 @@ impl LayoutTree {
 
     /// Every fragment's parent in painting (index = fragment): top-layer
     /// roots are independent of their DOM ancestors.
-    pub(crate) fn paint_parents(&self, parent: &mut Vec<u32>) {
+    pub fn paint_parents(&self, parent: &mut Vec<u32>) {
         let n = self.fragments.len();
         parent.clear();
         parent.resize(n, NO_PARENT);
@@ -670,7 +670,7 @@ impl LayoutTree {
 
     /// The bounds of `rect`, in fragment `i`'s layout coordinates, as
     /// painted.
-    pub(crate) fn painted_in(&self, i: usize, rect: &Rect, geometry: &GeometryTables) -> Rect {
+    pub fn painted_in(&self, i: usize, rect: &Rect, geometry: &GeometryTables) -> Rect {
         let (axis, planes) = geometry.maps(self);
         let shifts = geometry.shifts.get_or_init(|| self.scroll_shifts());
         let rect = match axis {

@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use lumen_common::canvas::CanvasImage;
+use lumen_common::display::Repaint;
 use lumen_common::dom::NodeId;
 use lumen_common::geom::Rect;
 use lumen_common::image::{DecodedImage, ImageRef};
@@ -161,7 +162,7 @@ impl DocState {
         if changed.is_empty() {
             return;
         }
-        let mut dirty = false;
+        let (mut drawn, mut dirty) = (Vec::new(), false);
         for node in changed {
             let handle = self.canvases.get(&node).map(|e| e.handle);
             let shown = handle.is_some()
@@ -182,8 +183,15 @@ impl DocState {
             match image {
                 Some(image) => {
                     self.images.insert(node, Arc::clone(&image));
-                    self.update_canvas_fragments(node, Some(&image));
-                    dirty = true;
+                    if self.show_image(node, &image) {
+                        drawn.push(Repaint {
+                            node,
+                            restacked: false,
+                            own: true,
+                        });
+                    } else {
+                        dirty = true;
+                    }
                 }
                 None => {
                     if self.images.remove(&node).is_some() {
@@ -193,24 +201,26 @@ impl DocState {
                 }
             }
         }
+        self.repaint(drawn);
         if dirty {
             self.repaint_all();
         }
     }
 
-    /// Replace the image of the canvas's fragments in the current layout
-    /// tree (a canvas animating does not relayout the page).
-    fn update_canvas_fragments(&mut self, node: NodeId, image: Option<&Arc<DecodedImage>>) {
+    /// Replace the image of `node`'s fragments in the current layout tree by
+    /// one of the same size (a canvas or an inline `<svg>` that animates
+    /// does not relayout the page). Whether it shows one.
+    pub(crate) fn show_image(&mut self, node: NodeId, image: &Arc<DecodedImage>) -> bool {
+        let mut any = false;
         for fragment in &mut self.layout.fragments {
             if fragment.node == Some(node)
                 && let FragmentKind::Image(_) = fragment.kind
             {
-                match image {
-                    Some(image) => fragment.kind = FragmentKind::Image(Arc::clone(image)),
-                    None => fragment.kind = FragmentKind::Box,
-                }
+                fragment.kind = FragmentKind::Image(Arc::clone(image));
+                any = true;
             }
         }
+        any
     }
 
     fn clear_canvas_fragments(&mut self, node: NodeId) {

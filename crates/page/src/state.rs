@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use encoding_rs::Encoding;
 use lumen_common::display::{FrameContentRef, Repaint};
+use lumen_common::image::DecodedImage;
 use lumen_common::dom::{
     ChangeLog, Document, DomChange, ElementState, MAX_TRACKED_CHANGES, Namespace, NodeId,
 };
@@ -981,7 +982,7 @@ impl DocState {
         let name = |n: NodeId| self.name_of(n);
         for change in &self.pending.changes {
             let what = match change {
-                C::Children { parent } => format!("children of {}", name(*parent)),
+                C::Children { parent } | C::Texts { parent } => format!("children of {}", name(*parent)),
                 C::Inserted { node } => format!("insertion of {}", name(*node)),
                 C::Attribute { element, name: a, .. } => format!("{a} of {}", name(*element)),
                 C::Text { node } => {
@@ -1217,8 +1218,29 @@ impl DocState {
                 .layout
                 .refresh_scroll_overflow(&mut self.layout, self.media.viewport);
             self.clamp_scroll();
-            self.geometry_changed();
-            // Intersection observers see boxes where they are painted.
+            // Only what is inside them is anywhere else now: observers look
+            // again if that is a box of theirs, and animations if one runs
+            // there.
+            let mut moved: Vec<NodeId> = changes
+                .iter()
+                .filter(|c| c.damage == StyleDamage::Transform && c.pseudo.is_none())
+                .map(|c| c.node)
+                .collect();
+            moved.sort_unstable();
+            let inside = |n: NodeId| {
+                std::iter::successors(Some(n), |&n| self.doc.flat_parent(n))
+                    .any(|n| moved.binary_search(&n).is_ok())
+            };
+            let seen = self.observed.nodes().any(inside);
+            let replan = (self.motion_plan.nodes())
+                .any(|n| self.doc.flat_parent(n).is_some_and(inside));
+            self.geometry = GeometryTables::default();
+            self.geometry_epoch += u64::from(seen);
+            self.motion_plan.stale |= replan;
+            if self.lazy_images.waits_for(inside) {
+                self.lazy_images.moved();
+            }
+            // Timelines follow boxes where they are painted.
             self.layout_ran = true;
         }
         if damage == StyleDamage::Relayout {
@@ -1283,6 +1305,11 @@ impl DocState {
         if everywhere {
             self.repaint_all();
         }
+        self.repaint(painted);
+    }
+
+    /// Only what `painted` says paints differently.
+    pub(crate) fn repaint(&mut self, painted: Vec<Repaint>) {
         self.paint_dirty |= !painted.is_empty();
         for p in painted {
             if !self.repainted.contains(&p) {
@@ -1298,14 +1325,19 @@ impl DocState {
     /// Something changed that patching the display list does not cover.
     #[track_caller]
     pub(crate) fn repaint_all(&mut self) {
-        if self.patch_roots.is_some() {
+        self.paint_dirty = true;
+        self.rebuild_list();
+    }
+
+    /// The next display list is built afresh.
+    #[track_caller]
+    pub(crate) fn rebuild_list(&mut self) {
+        if self.patch_roots.take().is_some() {
             let at = std::panic::Location::caller();
             lumen_common::tally::add(lumen_common::tally::start(), 1, || {
                 format!("new list for {}:{}", at.file(), at.line())
             });
         }
-        self.paint_dirty = true;
-        self.patch_roots = None;
     }
 
     /// Bring layout up to date (after [`Self::update_style`]): incrementally
@@ -1476,7 +1508,7 @@ impl DocState {
                 fragments.shrink_to(fragments.len() + fragments.len() / 8);
             }
         } else {
-            self.patch_roots = None;
+            self.rebuild_list();
             self.layout = LayoutTree::default();
             self.layout = layout_page(
                 &self.services,
@@ -1737,9 +1769,10 @@ impl DocState {
         for (i, change) in log.changes.iter().enumerate() {
             match change {
                 DomChange::Children { parent: node }
+                | DomChange::Texts { parent: node }
                 | DomChange::Attribute { element: node, .. }
                     if self.in_transition(*node) => {}
-                DomChange::Children { parent } => {
+                DomChange::Children { parent } | DomChange::Texts { parent } => {
                     // An element inserted (by itself) into `parent`: whether
                     // that changes layout depends on its style.
                     match log.changes.get(i + 1) {
@@ -2509,7 +2542,7 @@ impl DocState {
                     // subtree must be laid out again; backgrounds just repaint.
                     let content = self.content_image_urls.contains(&url);
                     Arc::make_mut(&mut self.css_images).insert(url, image);
-                    self.patch_roots = None;
+                    self.rebuild_list();
                     self.paint_dirty = true;
                     if content {
                         self.invalidate_layout();
@@ -3123,7 +3156,18 @@ impl DocState {
                 .clone();
             match image {
                 Some(image) => {
-                    self.images.insert(svg, image);
+                    let size = |i: &DecodedImage| (i.width, i.height, i.natural_size);
+                    let old = self.images.insert(svg, image.clone());
+                    if old.is_some_and(|old| size(&old) == size(&image))
+                        && self.show_image(svg, &image)
+                    {
+                        self.repaint(vec![Repaint {
+                            node: svg,
+                            restacked: false,
+                            own: true,
+                        }]);
+                        continue;
+                    }
                 }
                 None => {
                     self.images.remove(&svg);
@@ -3133,7 +3177,7 @@ impl DocState {
                 Some(parent) => self.invalidate_subtree(parent),
                 None => self.invalidate_layout(),
             }
-            self.patch_roots = None;
+            self.rebuild_list();
         }
         let used: HashSet<u64> = self.svgs.values().filter_map(|e| e.key).collect();
         self.svg_cache.retain(|key, _| used.contains(key));
@@ -3259,7 +3303,7 @@ impl DocState {
             self.restyle_all = true;
         }
         self.invalidate_layout();
-        self.patch_roots = None;
+        self.rebuild_list();
     }
 
     /// Report a changed `document.title`; a title that went away is

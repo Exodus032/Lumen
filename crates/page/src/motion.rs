@@ -181,6 +181,11 @@ impl MotionPlan {
             .any(|t| t.motion.fresh || t.motion.end.is_some_and(|e| e <= now));
     }
 
+    /// The elements with something running.
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.targets.iter().map(|t| t.motion.node)
+    }
+
     /// The next instant an animation needs a rendering update.
     pub(crate) fn deadline(&self) -> Option<Instant> {
         let next = self
@@ -218,12 +223,14 @@ impl DocState {
             Vec::new()
         } else {
             let fragments = self.fragments_of(&targets);
+            let mut parents = Vec::new();
+            self.layout.paint_parents(&mut parents);
             targets
                 .iter()
                 .zip(fragments)
                 .map(|(t, own)| Target {
                     motion: *t,
-                    shows: t.fresh || self.motion_shows(t, &own, &targets),
+                    shows: t.fresh || self.motion_shows(t, &own, &targets, &parents),
                     asked: None,
                     task: 0,
                 })
@@ -231,7 +238,8 @@ impl DocState {
         };
     }
 
-    /// The fragments of each target, in one pass.
+    /// The fragments of each target, in one pass: those of its
+    /// pseudo-elements when only these animate and have boxes.
     fn fragments_of(&self, targets: &[MotionTarget]) -> Vec<Vec<usize>> {
         let slots: HashMap<NodeId, usize> = targets
             .iter()
@@ -244,34 +252,50 @@ impl DocState {
                 out[slot].push(i);
             }
         }
+        for (t, own) in targets.iter().zip(&mut out) {
+            let Some(style) = self.styles.get(t.node).filter(|_| t.pseudo) else {
+                continue;
+            };
+            let of_pseudo =
+                |&i: &usize| !std::sync::Arc::ptr_eq(&self.layout.fragments[i].style, style);
+            if own.iter().any(of_pseudo) {
+                own.retain(of_pseudo);
+            }
+        }
         out
     }
 
     /// Whether target `t` with fragments `own` may show or move something
     /// visible.
-    fn motion_shows(&self, t: &MotionTarget, own: &[usize], targets: &[MotionTarget]) -> bool {
-        if t.layout {
-            return true;
-        }
+    fn motion_shows(
+        &self,
+        t: &MotionTarget,
+        own: &[usize],
+        targets: &[MotionTarget],
+        parents: &[u32],
+    ) -> bool {
         if self.styles.get(t.node).is_none() {
             // Script animates an element that is not in the document, or in
             // a hidden part of it.
             return false;
         }
-        if own.is_empty() {
-            // Content of an inline `<svg>` shows as part of its image, and
-            // of the images that `<use>` it; anything else without a box
-            // (`display: contents`) may pass values on.
-            return match self.images_showing(t.node) {
-                Some(images) => images
-                    .iter()
-                    .filter_map(|&svg| {
-                        let fragments = &self.layout.fragments;
-                        fragments.iter().position(|f| f.node == Some(svg))
-                    })
-                    .any(|i| self.subtree_shows(i, None)),
-                None => true,
-            };
+        // Content of an inline `<svg>` shows as part of its image, and of the
+        // images that `<use>` it.
+        if own.is_empty()
+            && let Some(images) = self.images_showing(t.node)
+        {
+            return images
+                .iter()
+                .filter_map(|&svg| {
+                    let fragments = &self.layout.fragments;
+                    fragments.iter().position(|f| f.node == Some(svg))
+                })
+                .any(|i| self.subtree_shows(i, None, parents));
+        }
+        // (Anything else without a box, as `display: contents`, may pass
+        // values on.)
+        if t.layout || own.is_empty() {
+            return true;
         }
         // Under a transparent ancestor (unless that is animating).
         let hidden = self.doc.ancestors(t.node).any(|a| {
@@ -281,84 +305,110 @@ impl DocState {
         !hidden
             && own
                 .iter()
-                .any(|&i| self.subtree_shows(i, t.transform.as_ref()))
+                .any(|&i| self.subtree_shows(i, t.transform.as_ref(), parents))
     }
 
     /// The inline `<svg>` images `node`'s style is drawn in; `None` when it
     /// is no SVG content.
     fn images_showing(&self, node: NodeId) -> Option<Vec<NodeId>> {
         let outermost = crate::svg::outermost_svg_of(&self.doc, node)?;
-        let mut images = self.svgs_using_others();
+        // (A `<use>` names what it copies.)
+        let named = std::iter::successors(Some(node), |&n| {
+            self.doc.node(n).parent().filter(|_| n != outermost)
+        })
+            .any(|n| self.doc.element(n).is_some_and(|e| e.id().is_some()));
+        let mut images = if named {
+            self.svgs_using_others()
+        } else {
+            Vec::new()
+        };
         images.push(outermost);
         Some(images)
     }
 
     /// Whether a visible fragment of the subtree at `root` is painted near
     /// the viewport, wherever a transform within `reach` moves it.
-    fn subtree_shows(&self, root: usize, reach: Option<&TransformReach>) -> bool {
-        let layout = &self.layout;
+    /// `parents`: [`LayoutTree::paint_parents`].
+    fn subtree_shows(&self, root: usize, reach: Option<&TransformReach>, parents: &[u32]) -> bool {
+        let (layout, geometry) = (&self.layout, &self.geometry);
         let end = layout.subtree_end(root);
-        let own = &layout.fragments[root];
-        // Rotated boxes around or inside: where they paint is not worked
-        // out (nor for other transforms around or inside an animated one).
-        let crosses = |i: usize| {
-            i < end && (i > root || layout.subtree_end(i) > root) && (i != root || reach.is_none())
-        };
-        let rotated = layout.fragments[..end].iter().enumerate().any(|(i, f)| {
-            (f.style.transform_matrix.is_some() || f.style.space.is_some()) && crosses(i)
+        let visible = (root..end).filter(|&i| {
+            let f = &layout.fragments[i];
+            f.style.visibility == Visibility::Visible && !f.rect.is_empty()
         });
-        // Bounds of what the subtree paints: as painted, or before its own
-        // transform when that one animates.
-        let mut bounds: Option<Rect> = None;
-        for (i, f) in layout.fragments[root..end].iter().enumerate() {
-            if f.style.visibility != Visibility::Visible || f.rect.is_empty() {
-                continue;
-            }
-            let rect = match reach {
-                None => layout.painted_rect_in(root + i, &self.geometry),
-                Some(_) => layout.shifted_rect_in(root + i, &self.geometry),
-            };
-            bounds = Some(bounds.map_or(rect, |b| b.union(&rect)));
-        }
-        let Some(mut bounds) = bounds else {
-            return false;
-        };
-        if rotated {
-            return true;
-        }
-        if let Some(reach) = reach {
-            let other = layout.transforms.iter().any(|&(id, _)| crosses(id.index()));
-            if other || (own.style.display == Display::Inline && own.kind == FragmentKind::Box) {
-                return true;
-            }
-            let base = layout.shifted_rect_in(root, &self.geometry);
-            let origin = own.style.transform_origin;
-            let origin = Point::new(
-                base.x + origin.x.resolve(base.width),
-                base.y + origin.y.resolve(base.height),
-            );
-            let far = |a: f32, b: f32, o: f32| (a - o).abs().max((b - o).abs());
-            let distance = far(bounds.x, bounds.max_x(), origin.x).hypot(far(
-                bounds.y,
-                bounds.max_y(),
-                origin.y,
-            ));
-            let r = reach.scale * distance + reach.px + reach.percent * base.width.max(base.height);
-            bounds = Rect::new(origin.x - r, origin.y - r, 2.0 * r, 2.0 * r);
-        }
         let view = &self.viewport;
-        let at = if layout.viewport_fixed_in(root, &self.geometry) {
+        let at = if layout.viewport_fixed_in(root, geometry) {
             Point::ZERO
         } else {
             view.scroll
         };
-        Rect::new(
+        let near = Rect::new(
             at.x - NEARBY,
             at.y - NEARBY,
             view.size.width + 2.0 * NEARBY,
             view.size.height + 2.0 * NEARBY,
-        )
-        .intersects(&bounds)
+        );
+        let Some(reach) = reach else {
+            return (visible.map(|i| layout.painted_rect_in(i, geometry)))
+                .reduce(|a, b| a.union(&b))
+                .is_some_and(|bounds| near.intersects(&bounds));
+        };
+        let own = &layout.fragments[root];
+        if own.style.display == Display::Inline && own.kind == FragmentKind::Box {
+            return true;
+        }
+        // Where the subtree is before its own transform: what other
+        // transforms inside move is known as painted now.
+        let inside = layout.transforms.iter();
+        let inside = inside.skip_while(|(id, _)| id.index() <= root);
+        let turned = inside.take_while(|(id, _)| id.index() < end).count() > 0;
+        let back = turned.then(|| layout.painted_map(root, geometry).invert());
+        let from = layout.shifted_rect_in(root, geometry);
+        let shift = Point::new(from.x - own.rect.x, from.y - own.rect.y);
+        let bounds = visible.map(|i| match &back {
+            None => {
+                let r = layout.shifted_rect_in(i, geometry);
+                Some(r.translate(-shift.x, -shift.y))
+            }
+            Some(Some(back)) => Some(back.apply_bounds(&layout.painted_rect_in(i, geometry))),
+            // Flat now: no telling.
+            Some(None) => None,
+        });
+        let Some(bounds) = bounds.reduce(|a, b| Some(a?.union(&b?))) else {
+            return false;
+        };
+        let Some(bounds) = bounds else {
+            return true;
+        };
+        let base = own.rect;
+        let origin = own.style.transform_origin;
+        let origin = Point::new(
+            base.x + origin.x.resolve(base.width),
+            base.y + origin.y.resolve(base.height),
+        );
+        let far = |a: f32, b: f32, o: f32| (a - o).abs().max((b - o).abs());
+        let distance = far(bounds.x, bounds.max_x(), origin.x).hypot(far(
+            bounds.y,
+            bounds.max_y(),
+            origin.y,
+        ));
+        let r = reach.scale * distance + reach.px + reach.percent * base.width.max(base.height);
+        let bounds = Rect::new(origin.x - r, origin.y - r, 2.0 * r, 2.0 * r);
+        // As the boxes around it paint it, which scroll it on the way.
+        let parent = parents.get(root).map(|&p| p as usize);
+        let bounds = match parent.filter(|&p| p < root) {
+            Some(p) => {
+                let around = layout.shifted_rect_in(p, geometry);
+                let rect = &layout.fragments[p].rect;
+                let by = Point::new(
+                    shift.x - (around.x - rect.x),
+                    shift.y - (around.y - rect.y),
+                );
+                layout.painted_in(p, &bounds.translate(by.x, by.y), geometry)
+            }
+            None => bounds.translate(shift.x, shift.y),
+        };
+        near.intersects(&bounds)
     }
 }
 
@@ -386,6 +436,7 @@ mod tests {
         let target = |node, shows| Target {
             motion: MotionTarget {
                 node,
+                pseudo: false,
                 layout: false,
                 transform: None,
                 from: now,

@@ -29,6 +29,7 @@
 //!
 //! [`DisplayListBuilder::patch`]: lumen_common::display::DisplayListBuilder::patch
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::iter::Peekable;
@@ -66,6 +67,19 @@ fn watch(node: NodeId) {
         }
         w.insert(node);
     });
+}
+
+/// Leave [`plan`]: a build is the way (`LUMEN_TRACE_IDLE` says why).
+macro_rules! decline {
+    () => {
+        decline!("")
+    };
+    ($($why:tt)*) => {{
+        lumen_common::tally::add(lumen_common::tally::start(), 1, || {
+            format!("no patch: {}:{} {}", file!(), line!(), format_args!($($why)*))
+        });
+        return None;
+    }};
 }
 
 /// Keys of clips whose fragment was replaced (never equal to a live key).
@@ -124,17 +138,7 @@ impl Table {
             && list.background == self.background
             && signature(&list.items) == self.sig
             && self.pushes.iter().all(|&(i, _)| {
-                matches!(
-                    list.items.get(i as usize),
-                    Some(
-                        DisplayItem::PushClip { .. }
-                            | DisplayItem::PushMask { .. }
-                            | DisplayItem::PushMaskLayers { .. }
-                            | DisplayItem::PushTextMask { .. }
-                            | DisplayItem::PushFilter { .. }
-                            | DisplayItem::PushClipPolygon { .. }
-                    )
-                )
+                list.items.get(i as usize).is_some_and(DisplayItem::opens)
             })
     }
 }
@@ -203,8 +207,12 @@ pub(crate) fn patch(
     roots: &[NodeId],
     repainted: &[Repaint],
 ) -> Option<DisplayList> {
-    let table = LAST.with(|l| l.borrow_mut().take())?;
-    let (builder, plan) = plan(&table, tree, list, roots, repainted)?;
+    let Some(table) = LAST.with(|l| l.borrow_mut().take()) else {
+        decline!("no table");
+    };
+    let Some((builder, plan)) = plan(&table, tree, list, roots, repainted) else {
+        decline!("{} roots, {repainted:?}", roots.len());
+    };
     let (list, table) = apply(table, builder, plan, list);
     store(table);
     Some(list)
@@ -227,6 +235,7 @@ enum Op {
     Deco(u32),
     Content(u32),
     Own(u32),
+    Picture(u32),
 }
 
 /// Old items `start..end`, painted by the calls with `seq` in
@@ -242,7 +251,9 @@ struct Range {
 struct Plan {
     regions: Vec<Region>,
     ranges: Vec<Range>,
-    /// Fragments repainted by [`Op::Own`]; their subtrees stay.
+    /// [`layers_now`].
+    layers: Vec<(u32, DisplayItem)>,
+    /// Fragments repainted by [`Op::Own`] and [`Op::Picture`]; their subtrees stay.
     own: HashSet<u32>,
 }
 
@@ -257,7 +268,7 @@ fn plan<'t>(
 ) -> Option<(Builder<'t>, Plan)> {
     let root = tree.root.filter(|r| r.index() < tree.fragments.len())?;
     if roots.is_empty() && repainted.is_empty() {
-        return None;
+        decline!();
     }
     let n = tree.fragments.len();
     let mut b = Builder::new(tree, root);
@@ -294,7 +305,7 @@ fn plan<'t>(
                 tree.fragments[target as usize].kind,
                 FragmentKind::Control(..)
             ) => {}
-            None => return None,
+            None => decline!(),
         }
         found.push(path);
     }
@@ -307,7 +318,7 @@ fn plan<'t>(
     // A scene paints as a whole: planes change places with their depth.
     let scenes = b.planes.as_ref().map_or(0, |p| p.scene_count());
     if scenes != table.scenes {
-        return None;
+        decline!();
     }
     for path in &mut found {
         let planes = b.planes.as_ref().filter(|_| scenes > 0);
@@ -326,25 +337,27 @@ fn plan<'t>(
         hits += 1;
         let i = i as u32;
         if hits > MAX_REPAINTED || i == b.canvas_source {
-            return None;
+            decline!();
         }
         let mut path = b.painted_path(root.0, i)?;
         for w in path.windows(2) {
             b.parent[w[1] as usize] = w[0];
         }
         let plain = match f.kind {
-            FragmentKind::Text(_) => true,
+            FragmentKind::Text(_) | FragmentKind::Image(_) => true,
             FragmentKind::Box => f.style.background_clip != BackgroundClip::Text,
             _ => false,
         };
         // Without relayouts the fragments have their old numbers.
         if itself && plain && roots.is_empty() {
-            let mut units = table
-                .units_in(i, i + 1)
-                .iter()
-                .filter(|u| u.kind == UnitKind::Own);
-            if let (Some(u), None) = (units.next(), units.next()) {
-                own.push((path, *u));
+            // (An image paints twice: its box and the picture.)
+            let parts = 1 + usize::from(matches!(f.kind, FragmentKind::Image(_)));
+            let units = table.units_in(i, i + 1).iter();
+            let units: Vec<&Unit> = units
+                .filter(|u| matches!(u.kind, UnitKind::Own | UnitKind::Picture))
+                .collect();
+            if units.len() == parts {
+                own.extend(units.into_iter().map(|u| (path.clone(), *u)));
                 continue;
             }
             watch(node);
@@ -362,12 +375,12 @@ fn plan<'t>(
             path.truncate(k + 1);
         }
         if path.last() == Some(&root.0) {
-            return None;
+            decline!("{node:?} itself {itself} plain {plain}");
         }
         found.push(path);
     }
     if (found.is_empty() && own.is_empty()) || !table.matches(list) {
-        return None;
+        decline!();
     }
     found.sort_unstable_by_key(|p| p[p.len() - 1]);
     let mut paths: Vec<(Vec<u32>, u32)> = Vec::with_capacity(found.len());
@@ -422,7 +435,7 @@ fn plan<'t>(
         b.init(i as usize);
     }
     if b.list.background != list.background {
-        return None;
+        decline!();
     }
 
     // Match each region with its old painting calls.
@@ -440,7 +453,7 @@ fn plan<'t>(
         let old_end = match whole {
             Some(u) => {
                 if u.node != node || u.end_frag <= old {
-                    return None;
+                    decline!();
                 }
                 let inner = table.units_in(old + 1, u.end_frag);
                 let mut seq_lo = u.seq;
@@ -451,10 +464,10 @@ fn plan<'t>(
                 }
                 if u.kind == UnitKind::Sc {
                     if !b.is_stacking_context(a) {
-                        return None;
+                        decline!();
                     }
                     if inner.iter().any(|x| x.start < u.start || x.end > u.end) {
-                        return None;
+                        decline!();
                     }
                     ranges.push(Range {
                         start: u.start,
@@ -470,11 +483,11 @@ fn plan<'t>(
                         || b.is_item(a)
                         || f.style.display.is_inline_level();
                     if b.is_stacking_context(a) || !atomic {
-                        return None;
+                        decline!();
                     }
                     let entries = b.zero_entries(a)?;
                     if !entries.is_empty() && !b.is_positioned(a) {
-                        return None;
+                        decline!();
                     }
                     // The old block: the box's call, then its subtree's
                     // zero-list entries, back to back.
@@ -483,13 +496,13 @@ fn plan<'t>(
                     let mut cur = u.end;
                     for x in sorted {
                         if x.start < u.start {
-                            return None;
+                            decline!();
                         }
                         if x.end <= cur {
                             continue;
                         }
                         if x.start != cur {
-                            return None;
+                            decline!();
                         }
                         cur = x.end;
                     }
@@ -515,11 +528,11 @@ fn plan<'t>(
                 let deco = units.iter().find(|u| u.kind == UnitKind::Deco)?;
                 let content = units.iter().find(|u| u.kind == UnitKind::Content)?;
                 if !block || deco.node != node || content.node != node {
-                    return None;
+                    decline!();
                 }
                 let old_end = content.end_frag;
                 if old_end <= old || !table.units_in(old + 1, old_end).is_empty() {
-                    return None;
+                    decline!();
                 }
                 ranges.push(Range {
                     start: deco.start,
@@ -546,22 +559,28 @@ fn plan<'t>(
         });
         fd += delta;
     }
-    if table.frags as i64 + fd != n as i64 || !same_layers(&b, table, list, &regions, &init) {
-        return None;
+    if table.frags as i64 + fd != n as i64 {
+        decline!();
     }
+    let Some(layers) = layers_now(&b, table, list, &regions, &init) else {
+        decline!();
+    };
     ranges.extend(own.iter().map(|(_, u)| Range {
         start: u.start,
         end: u.end,
         seq_lo: u.seq,
         done_lo: u.done,
-        op: Op::Own(u.frag),
+        op: match u.kind {
+            UnitKind::Picture => Op::Picture(u.frag),
+            _ => Op::Own(u.frag),
+        },
     }));
     // Calls that painted nothing share their position with a neighbour;
     // the call order (`seq`) puts them in painting order.
     ranges.sort_unstable_by_key(|r| (r.start, r.seq_lo));
     let disjoint = ranges.windows(2).all(|w| w[0].end <= w[1].start);
     if !disjoint || ranges.last().is_some_and(|r| r.end as usize > table.items) {
-        return None;
+        decline!();
     }
     let own = own.iter().map(|(_, u)| u.frag).collect();
     Some((
@@ -570,20 +589,23 @@ fn plan<'t>(
             regions,
             ranges,
             own,
+            layers,
         },
     ))
 }
 
-/// Whether the regions' ancestors (those of `init` outside `regions`) paint
-/// into the layers they had in the old list: a layer's bounds, and that of an
-/// isolated group its existence, depend on everything inside.
-fn same_layers(
+/// The layers of the regions' ancestors (those of `init` outside `regions`)
+/// that cover something else than in the old list, by item index: a layer's
+/// bounds depend on everything inside. `None` when some came or went (an
+/// isolated group's do too).
+fn layers_now(
     b: &Builder<'_>,
     table: &Table,
     list: &DisplayList,
     regions: &[Region],
     init: &[u32],
-) -> bool {
+) -> Option<Vec<(u32, DisplayItem)>> {
+    let mut changed = Vec::new();
     let is_layer = |key: u64| {
         matches!(
             key % SLOTS,
@@ -614,13 +636,13 @@ fn same_layers(
         if init.binary_search(&frag).is_err() {
             continue;
         }
-        let new = layers.get(&(u64::from(frag) * SLOTS + key % SLOTS));
-        if new.is_none_or(|node| list.items.get(at as usize) != Some(&push_item(node))) {
-            return false;
+        let new = push_item(layers.get(&(u64::from(frag) * SLOTS + key % SLOTS))?);
+        if *list.items.get(at as usize)? != new {
+            changed.push((at, new));
         }
         unseen.remove(&u64::from(frag));
     }
-    unseen.is_empty()
+    unseen.is_empty().then_some(changed)
 }
 
 /// Old fragment index → new, `None` inside a replaced subtree.
@@ -724,6 +746,8 @@ struct Splice<'t, 'l> {
     src: Peekable<Iter<'l, DisplayItem>>,
     pos: u32,
     old_pushes: Peekable<IntoIter<(u32, u64)>>,
+    /// What stands in for old items, by their index.
+    layers: Peekable<IntoIter<(u32, DisplayItem)>>,
     /// Builder node per clip key.
     nodes: HashMap<u64, u32>,
     /// Clips pushed at this point of the old list (keys, push items).
@@ -773,18 +797,13 @@ impl<'l> Splice<'_, 'l> {
     }
 
     /// The next old item and, for a push, its clip key (new numbering).
-    fn next_old(&mut self) -> Option<(&'l DisplayItem, u64)> {
-        let item = self.src.next()?;
+    fn next_old(&mut self) -> Option<(Cow<'l, DisplayItem>, u64)> {
+        let mut item = Cow::Borrowed(self.src.next()?);
+        if let Some((_, new)) = self.layers.next_if(|(at, _)| *at == self.pos) {
+            item = Cow::Owned(new);
+        }
         let mut key = 0;
-        if matches!(
-            item,
-            DisplayItem::PushClip { .. }
-                | DisplayItem::PushMask { .. }
-                | DisplayItem::PushMaskLayers { .. }
-                | DisplayItem::PushTextMask { .. }
-                | DisplayItem::PushFilter { .. }
-                | DisplayItem::PushClipPolygon { .. }
-        ) {
+        if item.opens() {
             // `Table::matches` checked that every recorded push is a push
             // item and the signature pins the item kinds, so they align.
             while let Some(&(i, k)) = self.old_pushes.peek() {
@@ -803,17 +822,12 @@ impl<'l> Splice<'_, 'l> {
         let Some((item, key)) = self.next_old() else {
             return;
         };
-        match item {
-            DisplayItem::PushClip { .. }
-            | DisplayItem::PushMask { .. }
-            | DisplayItem::PushMaskLayers { .. }
-            | DisplayItem::PushTextMask { .. }
-            | DisplayItem::PushFilter { .. }
-            | DisplayItem::PushClipPolygon { .. } => {
+        match &*item {
+            open if open.opens() => {
                 let id = self.node(key);
                 self.b.active.push(id);
                 self.b.pushes.push((self.b.list.items.len() as u32, key));
-                self.old_stack.push((key, item.clone()));
+                self.old_stack.push((key, open.clone()));
             }
             DisplayItem::PopClip => {
                 self.b.active.pop();
@@ -821,21 +835,16 @@ impl<'l> Splice<'_, 'l> {
             }
             _ => {}
         }
-        self.b.list.items.push(item.clone());
+        self.b.list.items.push(item.into_owned());
     }
 
     fn skip_old(&mut self) {
         let Some((item, key)) = self.next_old() else {
             return;
         };
-        match item {
-            DisplayItem::PushClip { .. }
-            | DisplayItem::PushMask { .. }
-            | DisplayItem::PushMaskLayers { .. }
-            | DisplayItem::PushTextMask { .. }
-            | DisplayItem::PushFilter { .. }
-            | DisplayItem::PushClipPolygon { .. } => {
-                self.old_stack.push((key, item.clone()));
+        match &*item {
+            open if open.opens() => {
+                self.old_stack.push((key, open.clone()));
             }
             DisplayItem::PopClip => {
                 self.old_stack.pop();
@@ -883,6 +892,7 @@ impl<'l> Splice<'_, 'l> {
             }
             Op::Deco(c) => b.paint_control_deco(*c),
             Op::Content(c) => b.paint_control_content(*c),
+            Op::Picture(i) => b.paint_image(*i),
             Op::Own(i) => match b.frag(*i).kind {
                 FragmentKind::Text(_) => b.paint_text(*i),
                 _ => b.paint_box_decorations(*i),
@@ -897,6 +907,7 @@ fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &DisplayList) -> (Displ
         regions,
         ranges,
         own,
+        layers,
     } = plan;
     let total = list.items.len();
     let nodes = b
@@ -915,6 +926,7 @@ fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &DisplayList) -> (Displ
         src: list.items.iter().peekable(),
         pos: 0,
         old_pushes: pushes.into_iter().peekable(),
+        layers: layers.into_iter().peekable(),
         nodes,
         old_stack: Vec::new(),
         regions,
@@ -940,16 +952,7 @@ fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &DisplayList) -> (Displ
             (r.end, ne)
         } else {
             while s.src.peek().is_some_and(|i| {
-                matches!(
-                    i,
-                    DisplayItem::PushClip { .. }
-                        | DisplayItem::PushMask { .. }
-                        | DisplayItem::PushMaskLayers { .. }
-                        | DisplayItem::PushTextMask { .. }
-                        | DisplayItem::PushFilter { .. }
-                        | DisplayItem::PushClipPolygon { .. }
-                        | DisplayItem::PopClip
-                )
+                i.opens() || matches!(i, DisplayItem::PopClip)
             }) {
                 s.skip_old();
             }
@@ -1006,7 +1009,7 @@ fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &DisplayList) -> (Displ
         let Some(frag) = map_frag(&s.regions, u.frag) else {
             continue;
         };
-        if u.kind == UnitKind::Own && own.contains(&u.frag) {
+        if matches!(u.kind, UnitKind::Own | UnitKind::Picture) && own.contains(&u.frag) {
             continue;
         }
         let start = map_pos(u.start, &|sm| u.seq < sm.seq_lo);

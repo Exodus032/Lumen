@@ -316,6 +316,8 @@ enum UnitKind {
     /// What a watched fragment itself paints: a box's background, border
     /// and outline, or a text run (see [`patch::watched`]).
     Own,
+    /// The picture of a watched image.
+    Picture,
 }
 
 /// Where one painting call put its items: `start..end` in the list, for
@@ -1317,18 +1319,18 @@ impl<'a> Builder<'a> {
     }
 
     fn paint_box_decorations(&mut self, i: u32) {
-        self.recorded(i, Self::paint_box_decorations_now);
+        self.recorded(i, UnitKind::Own, Self::paint_box_decorations_now);
     }
 
     /// Paint with `f` and record it if fragment `i` is watched.
-    fn recorded(&mut self, i: u32, f: impl Fn(&mut Self, u32)) {
+    fn recorded(&mut self, i: u32, kind: UnitKind, f: impl Fn(&mut Self, u32)) {
         if self.watched.is_empty() || !self.frag(i).node.is_some_and(|n| self.watched.contains(&n))
         {
             return f(self, i);
         }
         let start = self.begin();
         f(self, i);
-        self.record(i, UnitKind::Own, start);
+        self.record(i, kind, start);
     }
 
     /// The border box of the legend in the border of the fieldset `i`.
@@ -1921,6 +1923,10 @@ impl<'a> Builder<'a> {
     }
 
     fn paint_image(&mut self, i: u32) {
+        self.recorded(i, UnitKind::Picture, Self::paint_image_now);
+    }
+
+    fn paint_image_now(&mut self, i: u32) {
         self.enter(i);
         let Some(opacity) = self.visible_opacity(i) else {
             return;
@@ -2130,7 +2136,7 @@ impl<'a> Builder<'a> {
     }
 
     fn paint_text(&mut self, i: u32) {
-        self.recorded(i, Self::paint_text_now);
+        self.recorded(i, UnitKind::Own, Self::paint_text_now);
     }
 
     fn paint_text_now(&mut self, i: u32) {

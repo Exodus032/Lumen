@@ -29,7 +29,7 @@ use std::hash::BuildHasherDefault;
 use lumen_common::dom::{
     ChangeLog, Document, DomChange, ElementData, ElementState, Namespace, NodeId,
 };
-use lumen_common::style::PseudoElement;
+use lumen_common::style::{PseudoElement, StyleMap};
 
 use crate::grid::{GridLineSpec, TrackList};
 use crate::hints::{HINT_ATTRS, SVG_HINT_ATTRS, TABLE_CELL_HINT_ATTRS};
@@ -150,7 +150,9 @@ impl Changed {
                     all.attrs.insert(name.into());
                 }
                 DomChange::State { changed, .. } => all.states = all.states | *changed,
-                DomChange::Children { .. } | DomChange::Text { .. } => all.content = true,
+                DomChange::Children { .. }
+                | DomChange::Texts { .. }
+                | DomChange::Text { .. } => all.content = true,
                 _ => {}
             }
         }
@@ -1631,7 +1633,12 @@ impl<'a> Marker<'a> {
 
 /// Elements invalidated by `changes` under `sheets` (all sheets, whatever
 /// their media: conservative).
-pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog) -> Invalidated {
+pub(crate) fn invalidate(
+    doc: &Document,
+    styles: &StyleMap,
+    sheets: &[&Sheet],
+    changes: &ChangeLog,
+) -> Invalidated {
     let mut head = false;
     if changes.overflowed {
         return Invalidated {
@@ -1769,6 +1776,13 @@ pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog)
                 }
                 m.dir_auto_ancestors(p, dir_pseudo);
             }
+            DomChange::Texts { parent } => {
+                let p = *parent;
+                if empty && emptied.insert(p) {
+                    m.emptied(p);
+                }
+                m.dir_auto_ancestors(p, dir_pseudo);
+            }
             DomChange::Inserted { node } => {
                 // `<base>`/`<meta>` outside the head (rare) count as well.
                 head |= doc
@@ -1827,7 +1841,7 @@ pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog)
                     return full(head);
                 }
             }
-            DomChange::Recycled { .. } => sweep = true,
+            DomChange::Recycled { node } => sweep |= styles.get(*node).is_some(),
         }
     }
     m.mark_below();

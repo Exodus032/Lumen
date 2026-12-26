@@ -247,7 +247,7 @@ impl DocState {
         self.layout.scroll = session.screen_scroll;
         // The display-list builder's patch memory now describes the print
         // list: the next frame builds afresh.
-        self.patch_roots = None;
+        self.rebuild_list();
         self.highlights_key = None;
         self.paint_dirty = true;
         self.geometry_changed();

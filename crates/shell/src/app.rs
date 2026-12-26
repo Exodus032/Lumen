@@ -5428,14 +5428,6 @@ mod tests {
         );
     }
 
-    fn rect_item(x: f32, y: f32, w: f32, h: f32) -> DisplayItem {
-        DisplayItem::Rect {
-            rect: Rect::new(x, y, w, h),
-            color: Color::rgb(1, 2, 3),
-            radii: lumen_common::display::CornerRadii::ZERO,
-        }
-    }
-
     fn list(items: Vec<DisplayItem>) -> DisplayList {
         DisplayList {
             items,

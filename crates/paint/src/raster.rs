@@ -908,27 +908,13 @@ struct Ctx<'a> {
     text: &'a dyn TextSystem,
 }
 
-/// Whether everything up to a `PopClip` is drawn through `item`.
-fn opens_scope(item: &DisplayItem) -> bool {
-    matches!(
-        item,
-        DisplayItem::PushClip { .. }
-            | DisplayItem::PushMask { .. }
-            | DisplayItem::PushMaskLayers { .. }
-            | DisplayItem::PushGradientMask { .. }
-            | DisplayItem::PushTextMask { .. }
-            | DisplayItem::PushFilter { .. }
-            | DisplayItem::PushClipPolygon { .. }
-    )
-}
-
 /// The index of the `PopClip` closing the scope `items[start]` opens (the
 /// end of the list when none does).
 fn scope_end(items: &[DisplayItem], start: usize) -> usize {
     let mut depth = 0usize;
     for (i, item) in items.iter().enumerate().skip(start) {
         match item {
-            item if opens_scope(item) => depth += 1,
+            item if item.opens() => depth += 1,
             DisplayItem::PopClip => {
                 depth -= 1;
                 if depth == 0 {
@@ -1036,7 +1022,7 @@ impl Ctx<'_> {
                     | DisplayItem::PopClip
                     | DisplayItem::PushFixed
                     | DisplayItem::PopFixed => {}
-                    item if opens_scope(item) => {
+                    item if item.opens() => {
                         done = scope_end(items, i) + 1;
                         continue;
                     }
@@ -1185,7 +1171,7 @@ impl Ctx<'_> {
                     open = open.saturating_sub(1);
                     cut = cut.filter(|&c| c < open);
                 }
-                item if opens_scope(item) => {
+                item if item.opens() => {
                     let whole = matches!(item, DisplayItem::PushClip { rect, radii } if cut.is_none() && fills(rect, radii));
                     if !whole {
                         cut = cut.or(Some(open));
@@ -1395,6 +1381,25 @@ impl Ctx<'_> {
         let stride = self.pixmap.width() as usize * 4;
         let x0 = region.x0 as usize * 4;
         let data = self.pixmap.data_mut();
+        // Only blended or made transparent: row by row, in place.
+        let opacity = match &ops[..] {
+            [] | [FilterOp::Blend(_)] => Some(255),
+            &[FilterOp::Opacity(a)] | &[FilterOp::Opacity(a), FilterOp::Blend(_)] => {
+                Some((a.clamp(0.0, 1.0) * 255.0).round() as u32)
+            }
+            _ => None,
+        };
+        if let Some(opacity) = opacity {
+            let mode = match ops.last() {
+                Some(&FilterOp::Blend(mode)) => mode,
+                _ => BlendMode::Normal,
+            };
+            for (back, y) in saved.chunks_exact(w * 4).zip(region.y0 as usize..) {
+                let row = &mut data[y * stride + x0..y * stride + x0 + w * 4];
+                composite_row(row, back, opacity, mode);
+            }
+            return;
+        }
         let mut buf = Vec::with_capacity(w * h * 4);
         for y in region.y0 as usize..region.y1 as usize {
             buf.extend_from_slice(&data[y * stride + x0..y * stride + x0 + w * 4]);
@@ -2113,7 +2118,21 @@ impl Ctx<'_> {
         let Some(rect) = area.to_rect() else {
             return;
         };
-        self.fill_rect(clip, area, rect, &solid_paint(color, false));
+        if color.a == 255 || self.shape_clipped(clip, area) {
+            self.fill_rect(clip, area, rect, &solid_paint(color, false));
+            return;
+        }
+        // (Overlays cover whole pages: tiny-skia's sums, a row at a time.)
+        let c = tiny_skia::Color::from_rgba8(color.r, color.g, color.b, color.a).premultiply();
+        let own = [c.red(), c.green(), c.blue(), c.alpha()].map(|v| (v * 255.0 + 0.5) as u16);
+        let rest = 255 - own[3];
+        let width = self.pixmap.width() as usize;
+        let (pixels, _) = self.pixmap.data_mut().as_chunks_mut::<4>();
+        for y in area.y0 as usize..area.y1 as usize {
+            for px in &mut pixels[y * width + area.x0 as usize..y * width + area.x1 as usize] {
+                *px = std::array::from_fn(|k| (own[k] + ((u16::from(px[k]) * rest + 255) >> 8)) as u8);
+            }
+        }
     }
 
     /// Anti-aliased path fill, clipped through the mask when it crosses the
@@ -4704,6 +4723,44 @@ pub(crate) fn apply_filters(
                     p[1] = out(m[1]);
                     p[2] = out(m[2]);
                 }
+            }
+        }
+    }
+}
+
+/// Composite the premultiplied `row`, made transparent by `opacity`, onto
+/// the backdrop `back` with `mode`: `row` becomes the result.
+fn composite_row(row: &mut [u8], back: &[u8], opacity: u32, mode: BlendMode) {
+    for (px, back) in row.chunks_exact_mut(4).zip(back.chunks_exact(4)) {
+        let px: &mut [u8; 4] = px.try_into().expect("four");
+        let back: [u8; 4] = back.try_into().expect("four");
+        if px[3] == 0 && *px == [0; 4] {
+            *px = back;
+            continue;
+        }
+        if opacity < 255 {
+            *px = px.map(|v| div255(u32::from(v) * opacity) as u8);
+        }
+        match mode {
+            BlendMode::PlusLighter => {
+                for (v, b) in px.iter_mut().zip(back) {
+                    *v = v.saturating_add(b);
+                }
+            }
+            BlendMode::Normal => {
+                if px[3] < 255 {
+                    let inv = 255 - u32::from(px[3]);
+                    for (v, b) in px.iter_mut().zip(back) {
+                        *v = (u32::from(*v) + div255(u32::from(b) * inv)).min(255) as u8;
+                    }
+                }
+            }
+            _ if back[3] == 0 => {}
+            _ if px[3] == 0 => *px = back,
+            _ => {
+                let mut out = back;
+                blend_pixel(mode, px, &mut out);
+                *px = out;
             }
         }
     }

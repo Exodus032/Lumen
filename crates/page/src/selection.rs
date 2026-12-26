@@ -822,7 +822,7 @@ impl DocState {
     pub(crate) fn highlights_changed(&mut self) {
         self.highlight_epoch += 1;
         self.paint_dirty = true;
-        self.patch_roots = None;
+        self.rebuild_list();
     }
 
     /// Replace the selection; `true` when it changed (repaint queued).

@@ -1609,6 +1609,8 @@ const windowFns = {
   reportError(e) { report(e); },
 };
 I.requestFrame = windowFns.requestAnimationFrame;
+I.later = windowFns.setTimeout;
+I.styleOf = windowFns.getComputedStyle;
 defineProps(G, windowFns);
 // Chrome's `length` of platform functions with optional arguments (a
 // top-level loop: nothing of it stays in the heap).

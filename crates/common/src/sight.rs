@@ -179,6 +179,11 @@ pub struct BoxIndex {
 }
 
 impl BoxIndex {
+    /// The nodes asked about in this layout.
+    pub fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.boxes.keys().copied()
+    }
+
     /// Get to know the boxes of `nodes` in the layout numbered `layout`.
     pub fn find(
         &mut self,

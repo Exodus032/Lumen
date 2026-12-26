@@ -2308,16 +2308,18 @@ impl Engine {
         drop(st);
         let observes = self.visible
             && self.observers_due(paints).is_some_and(|t| t <= Instant::now())
-            && self.observed_at.is_none_or(|t| t.elapsed() >= FRAME_INTERVAL)
             && (self.framed
-                || self
-                    .script_rc()
-                    .is_none_or(|s| !s.borrow().wants_animation_frame()));
+                || self.observed_at.is_none_or(|t| t.elapsed() >= FRAME_INTERVAL)
+                    && self
+                        .script_rc()
+                        .is_none_or(|s| !s.borrow().wants_animation_frame()));
         let mut st = state.borrow_mut();
         if !paints && !observes {
             return;
         }
+        // (Animation frame callbacks are part of the frame they ran for.)
         if !force
+            && !self.framed
             && self
                 .last_frame
                 .is_some_and(|t| t.elapsed() < FRAME_INTERVAL)
@@ -2356,7 +2358,7 @@ impl Engine {
         if st.highlights_key != Some(key) || !st.custom_highlights.is_empty() {
             let spans = st.highlight_spans();
             if st.layout.highlights != spans {
-                st.patch_roots = None;
+                st.rebuild_list();
                 st.layout.highlights = spans;
             }
             st.highlights_key = Some(key);
@@ -2368,7 +2370,7 @@ impl Engine {
             if st.paint_dirty || self.frame_dirty {
                 st.refresh_transition();
             }
-            st.patch_roots = None;
+            st.rebuild_list();
         }
         let shown = st.transition_list();
         let counted = lumen_common::tally::start();
@@ -2459,6 +2461,10 @@ impl Engine {
     ) -> Option<DisplayList> {
         let roots = roots?;
         if self.frame_dirty || (roots.is_empty() && repainted.is_empty()) {
+            let frame = self.frame_dirty;
+            lumen_common::tally::add(lumen_common::tally::start(), 1, || {
+                format!("new list (frame: {frame})")
+            });
             return None;
         }
         let previous = self.last_list.as_ref()?;

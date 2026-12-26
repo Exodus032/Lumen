@@ -197,6 +197,23 @@ pub enum DisplayItem {
     PopFixed,
 }
 
+impl DisplayItem {
+    /// It begins a clip, mask or layer, which a [`DisplayItem::PopClip`]
+    /// ends.
+    pub fn opens(&self) -> bool {
+        matches!(
+            self,
+            DisplayItem::PushClip { .. }
+                | DisplayItem::PushMask { .. }
+                | DisplayItem::PushMaskLayers { .. }
+                | DisplayItem::PushGradientMask { .. }
+                | DisplayItem::PushTextMask { .. }
+                | DisplayItem::PushFilter { .. }
+                | DisplayItem::PushClipPolygon { .. }
+        )
+    }
+}
+
 /// Which line a [`DecorationRun`] draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecorationLine {

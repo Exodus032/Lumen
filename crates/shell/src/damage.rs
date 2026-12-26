@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use lumen_common::display::{DisplayItem, DisplayList};
 use lumen_common::geom::{Point, Rect, Size};
+use lumen_common::style::FilterOp;
 
 use crate::caret::PxRect;
 
@@ -138,7 +139,7 @@ impl Scopes {
             DisplayItem::PopClip => {
                 self.open.pop();
             }
-            item if is_scope(item) => {
+            item if item.opens() => {
                 self.push(scope_area(item), matches!(item, DisplayItem::PushFilter { .. }));
             }
             _ => return false,
@@ -156,20 +157,6 @@ impl Scopes {
         };
         Some((rect?, self.fixed > 0))
     }
-}
-
-/// Clips, masks and layers: until a `PopClip`.
-fn is_scope(item: &DisplayItem) -> bool {
-    matches!(
-        item,
-        DisplayItem::PushClip { .. }
-            | DisplayItem::PushMask { .. }
-            | DisplayItem::PushMaskLayers { .. }
-            | DisplayItem::PushGradientMask { .. }
-            | DisplayItem::PushTextMask { .. }
-            | DisplayItem::PushFilter { .. }
-            | DisplayItem::PushClipPolygon { .. }
-    )
 }
 
 /// `a == b`, at once for the text two lists share.
@@ -207,25 +194,53 @@ pub(crate) fn list_damage(old: &DisplayList, new: &DisplayList) -> Damage {
 /// So many items are looked through for where two lists go on alike.
 const RESYNC: usize = 160;
 
-/// How many items of `a` and `b` to leave out until both go on alike (for
-/// two items, so that one common spacer is no match).
+/// How many items of `a` and `b` to leave out until both go on alike: for
+/// two items (one common spacer is no match), or for one if that comes much
+/// earlier (where a clip begins or ends only if as many are left out of both).
 fn resync(a: &[DisplayItem], b: &[DisplayItem]) -> Option<(usize, usize)> {
-    let alike = |i: usize, j: usize| match (a.get(i), b.get(j)) {
-        (Some(x), Some(y)) => {
-            same(x, y)
-                && match (a.get(i + 1), b.get(j + 1)) {
-                    (Some(x), Some(y)) => same(x, y),
-                    (None, None) => true,
-                    _ => false,
-                }
-        }
-        (None, None) => true,
-        _ => false,
+    let shape = |i: &DisplayItem| {
+        !i.opens()
+            && !matches!(
+                i,
+                DisplayItem::PopClip | DisplayItem::PushFixed | DisplayItem::PopFixed
+            )
     };
-    (1..=RESYNC).find_map(|d| {
-        let from = d.saturating_sub(b.len());
-        (from..=d.min(a.len())).find_map(|i| alike(i, d - i).then_some((i, d - i)))
-    })
+    let mut single: Option<(usize, usize)> = None;
+    for d in 1..=RESYNC {
+        if let Some((i, j)) = single.filter(|(i, j)| d >= 2 * (i + j)) {
+            return Some((i, j));
+        }
+        for i in d.saturating_sub(b.len())..=d.min(a.len()) {
+            let j = d - i;
+            match (a.get(i), b.get(j)) {
+                (None, None) => return Some((i, j)),
+                (Some(x), Some(y)) if same(x, y) => {
+                    match (a.get(i + 1), b.get(j + 1)) {
+                        (None, None) => return Some((i, j)),
+                        (Some(x), Some(y)) if same(x, y) => return Some((i, j)),
+                        _ => {}
+                    }
+                    if single.is_none() && (i == j || shape(x)) {
+                        single = Some((i, j));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    single
+}
+
+/// Whether layers `a` and `b` only differ in what they reach: they put the
+/// pixels painted in them onto the page alike, each by itself.
+fn same_group(a: &DisplayItem, b: &DisplayItem) -> bool {
+    match (a, b) {
+        (DisplayItem::PushFilter { ops: a, .. }, DisplayItem::PushFilter { ops: b, .. }) => {
+            let alone = |op: &FilterOp| matches!(op, FilterOp::Opacity(_) | FilterOp::Blend(_));
+            a == b && a.iter().all(alone)
+        }
+        _ => false,
+    }
 }
 
 /// [`list_damage`] change by change, when each is small and opens and closes
@@ -239,14 +254,16 @@ fn item_damage(old: &[DisplayItem], new: &[DisplayItem]) -> Option<Damage> {
             let alike = same(x, y);
             if alike {
                 scopes.step(y);
-            } else if is_scope(x) && is_scope(y) {
+            } else if x.opens() && y.opens() {
                 // What is inside may be clipped or filtered differently.
                 let area = scope_area(x).union(&scope_area(y));
-                damage.add(scopes.area(area));
+                if !same_group(x, y) {
+                    damage.add(scopes.area(area));
+                }
                 let layer = |i: &DisplayItem| matches!(i, DisplayItem::PushFilter { .. });
                 scopes.push(area, layer(x) || layer(y));
             }
-            if alike || is_scope(x) && is_scope(y) {
+            if alike || x.opens() && y.opens() {
                 (a, b) = (&a[1..], &b[1..]);
                 continue;
             }
@@ -284,7 +301,7 @@ fn range_damage(a: &[DisplayItem], b: &[DisplayItem]) -> Damage {
     let mut prefix = 0;
     while prefix < n && same(&a[prefix], &b[prefix]) {
         match &a[prefix] {
-            item if is_scope(item) => {
+            item if item.opens() => {
                 if matches!(item, DisplayItem::PushFilter { .. }) {
                     layers.push((open.len(), scope_area(item)));
                 }
@@ -312,7 +329,7 @@ fn range_damage(a: &[DisplayItem], b: &[DisplayItem]) -> Damage {
         let mut stack = open.clone();
         for item in middle {
             let r = match item {
-                item if is_scope(item) => {
+                item if item.opens() => {
                     let r = scope_area(item);
                     stack.push(r);
                     Some(r)
@@ -813,7 +830,7 @@ mod tests {
         let mut inserted = base.clone();
         inserted.insert(2, rect_item(300.0, 300.0, 10.0, 10.0));
         assert_eq!(
-            list_damage(&old, &list(inserted)),
+            list_damage(&old, &list(inserted.clone())),
             at(&[Rect::new(300.0, 300.0, 10.0, 10.0)])
         );
         let clip = DisplayItem::PushClip {

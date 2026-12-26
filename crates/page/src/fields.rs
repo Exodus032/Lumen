@@ -189,7 +189,7 @@ fn form_context(doc: &Document, node: NodeId) -> bool {
 /// geometry reads must not rescan every control on each read.
 fn form_relevant(doc: &Document, changes: &[DomChange], i: usize) -> bool {
     match &changes[i] {
-        DomChange::Children { parent } => {
+        DomChange::Children { parent } | DomChange::Texts { parent } => {
             form_context(doc, *parent)
                 || changes[i + 1..]
                     .iter()

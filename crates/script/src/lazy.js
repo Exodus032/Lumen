@@ -6071,7 +6071,7 @@ const textSelection = p => {
       const id = this[ID];
       if (F.sel(id) === null) return;
       F.setSel(id, 0, 0xffffffff, false);
-      G.setTimeout(() => fire(this, 'select', true, false), 0);
+      I.later(() => fire(this, 'select', true, false), 0);
     },
     setSelectionRange(start, end, dir) { setSel(this, Number(start) >>> 0, Number(end) >>> 0, dir === undefined ? 'none' : String(dir), "execute 'setSelectionRange' on"); },
     setRangeText(repl, start, end, mode) { rangeText(this, arguments.length, String(repl), start, end, mode === undefined ? 'preserve' : String(mode)); },
@@ -6691,7 +6691,7 @@ defineProps(SpeechSynthesis.prototype, {
   getVoices() { return []; },
   speak(u) {
     if (!(u instanceof SpeechSynthesisUtterance)) throw new TypeError("Failed to execute 'speak' on 'SpeechSynthesis': parameter 1 is not of type 'SpeechSynthesisUtterance'.");
-    G.setTimeout(() => dispatch(u, new SpeechSynthesisErrorEvent('error', { utterance: u, error: 'synthesis-unavailable' })), 0);
+    I.later(() => dispatch(u, new SpeechSynthesisErrorEvent('error', { utterance: u, error: 'synthesis-unavailable' })), 0);
   },
   cancel() {}, pause() {}, resume() {},
 });
@@ -6857,7 +6857,7 @@ defineProps(CredentialsContainer.prototype, {
 const legacyMedia = (got, name, c, ok, err) => {
   needArgs(got, 3, name, 'Navigator');
   for (const [i, f] of [[2, ok], [3, err]]) if (typeof f !== 'function') throw new TypeError(`Failed to execute '${name}' on 'Navigator': parameter ${i} is not of type 'Function'.`);
-  if (!G.isSecureContext) { G.setTimeout(() => err(domErr('NotSupportedError', 'Only secure origins are allowed (see: https://goo.gl/Y0ZkNV).')), 0); return; }
+  if (!G.isSecureContext) { I.later(() => err(domErr('NotSupportedError', 'Only secure origins are allowed (see: https://goo.gl/Y0ZkNV).')), 0); return; }
   permChunk();
   I.loadChunk('mstream');
   I.mstream.getUserMedia(c, 'Navigator').then(s => ok(s), e => err(e));
@@ -7001,7 +7001,7 @@ const cookieWrite = (name, value, o) => {
   G.document.cookie = s;
 };
 const cookieChanged = (changed, deleted) => {
-  G.setTimeout(() => cookieStore.dispatchEvent(new CookieChangeEvent('change', { changed, deleted })), 0);
+  I.later(() => cookieStore.dispatchEvent(new CookieChangeEvent('change', { changed, deleted })), 0);
 };
 defineProps(CookieStore.prototype, {
   get(arg) {
@@ -8180,8 +8180,8 @@ const storageManager = Object.create(StorageManager.prototype);
 // `queryUsageAndQuota`; a normal profile reports the `estimate()` quota).
 const storageQuota = quota => {
   const o = {
-    queryUsageAndQuota(ok, err) { G.setTimeout(() => { if (typeof ok === 'function') ok(0, quota); }, 0); },
-    requestQuota(size, ok, err) { G.setTimeout(() => { if (typeof ok === 'function') ok(Math.min(Number(size) || 0, quota)); }, 0); },
+    queryUsageAndQuota(ok, err) { I.later(() => { if (typeof ok === 'function') ok(0, quota); }, 0); },
+    requestQuota(size, ok, err) { I.later(() => { if (typeof ok === 'function') ok(Math.min(Number(size) || 0, quota)); }, 0); },
   };
   Object.defineProperty(o, Symbol.toStringTag, { value: 'DeprecatedStorageQuota', configurable: true });
   return o;
@@ -8620,7 +8620,7 @@ I.assign(I, { console: consoleObj, navigator: navigatorObj, performance: perform
 I.assign(I, { SnapEvent, AnimationEvent, TransitionEvent, checkMediaLists, printNow, structuredCloneLite, inspect, formatArgs, historyState, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DragEvent,
   FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, FormDataEvent });
 Object.setPrototypeOf(MediaQueryList.prototype, I.handlerProxy);
-const webkitFrames = { webkitRequestAnimationFrame(callback) { return G.requestAnimationFrame(callback); }, webkitCancelAnimationFrame(id) { G.cancelAnimationFrame(id); } };
+const webkitFrames = { webkitRequestAnimationFrame(callback) { return I.requestFrame(callback); }, webkitCancelAnimationFrame(id) { G.cancelAnimationFrame(id); } };
 ({ CompositionEvent, DragEvent, IdleDeadline, DOMStringList, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, PerformanceTiming, ...webkitFrames, BeforeUnloadEvent, FormDataEvent, MediaQueryListEvent, SecurityPolicyViolationEvent, VisualViewport, visualViewport, Navigator, PluginArray, MimeTypeArray, Plugin, MimeType, NavigatorUAData, Screen, Crypto, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformancePaintTiming,
   SnapEvent, EventCounts, PerformanceServerTiming, PerformanceElementTiming, InputDeviceCapabilities, TextEvent, Storage, MediaQueryList, screen, crypto, CryptoKey, SubtleCrypto, CSS, Location, History, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DataTransfer,
   AnimationEvent, TransitionEvent, FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, CookieStore, CookieChangeEvent, cookieStore,
@@ -8651,11 +8651,11 @@ const ask = names => new Promise(resolve => {
   const id = P.request(names.join(','));
   // Answers without a prompt still arrive as a task (Chrome: a browser
   // round trip). No one to ask (a host without prompts): dismissed.
-  if (id === 0 || id === -2) { const s = id ? 'dismissed' : stateOf(names); return G.setTimeout(() => resolve(s), 0); }
+  if (id === 0 || id === -2) { const s = id ? 'dismissed' : stateOf(names); return I.later(() => resolve(s), 0); }
   if (id === -1) {
     // Incognito: Chrome denies notification requests after a random delay.
     pending.set(--incognitoSeq, { names, resolve });
-    G.setTimeout(() => P.incognitoDeny(), 1000 + Math.random() * 2000);
+    I.later(() => P.incognitoDeny(), 1000 + Math.random() * 2000);
     return;
   }
   pending.set(id, { names, resolve });
@@ -8717,7 +8717,7 @@ class Notification extends EventTarget {
     k.id = P.notify(k.title, k.body, k.icon, k.tag, (k.silent ? 1 : 0) | (k.requireInteraction ? 2 : 0));
     if (k.id) notes.set(k.id, this);
     // Without permission the notification fails to show (Chrome: `error`).
-    G.setTimeout(() => dispatch(this, new Event(k.id ? 'show' : 'error')), 0);
+    I.later(() => dispatch(this, new Event(k.id ? 'show' : 'error')), 0);
   }
   static get permission() { const s = P.state('notifications'); return s === 'prompt' ? 'default' : s; }
   static get maxActions() { return 2; }
@@ -8734,7 +8734,7 @@ I.noteMembers(Notification, n => {
   const id = n[KEY].id;
   if (!notes.delete(id)) return;
   P.closeNotification(id);
-  G.setTimeout(() => dispatch(n, new Event('close')), 0);
+  I.later(() => dispatch(n, new Event('close')), 0);
 });
 I.notificationEvent = (id, click) => {
   const n = notes.get(id);
@@ -8777,7 +8777,7 @@ let watchSeq = 0;
 // for the permission when nobody decided yet.
 const acquire = w => {
   const fail = (code, m) => { if (w.live() && typeof w.err === 'function') w.err(geoError(code, m)); w.again(); };
-  if (!G.isSecureContext) return G.setTimeout(() => fail(1, 'Only secure origins are allowed (see: https://goo.gl/Y0ZkNV).'), 0);
+  if (!G.isSecureContext) return I.later(() => fail(1, 'Only secure origins are allowed (see: https://goo.gl/Y0ZkNV).'), 0);
   ask(['geolocation']).then(s => {
     if (!w.live()) return;
     if (s !== 'granted') return fail(1, DENIED);
@@ -8785,7 +8785,7 @@ const acquire = w => {
     if (lastFix && maxAge > 0 && Date.now() - lastFix.timestamp <= maxAge) return w.ok(position(lastFix)), w.again();
     if (timeout === 0) return fail(3, 'Timeout expired');
     let done = false, timer = 0;
-    if (Number.isFinite(timeout)) timer = G.setTimeout(() => { if (!done) { done = true; fail(3, 'Timeout expired'); } }, timeout);
+    if (Number.isFinite(timeout)) timer = I.later(() => { if (!done) { done = true; fail(3, 'Timeout expired'); } }, timeout);
     const started = platform(id => P.locate(id, high, Number.isFinite(timeout) ? timeout : null), v => {
       if (done || !w.live()) return;
       done = true;
@@ -8817,7 +8817,7 @@ defineProps(Geolocation.prototype, {
     callbackArgs(ok, err, 'watchPosition');
     const id = ++watchSeq;
     const w = { ok, err, opts: options(opts), live: () => watches.has(id), last: null, timer: 0 };
-    w.again = () => { if (w.live()) w.timer = G.setTimeout(() => acquire(w), WATCH_POLL); };
+    w.again = () => { if (w.live()) w.timer = I.later(() => acquire(w), WATCH_POLL); };
     watches.set(id, w);
     acquire(w);
     return id;
@@ -9884,7 +9884,7 @@ function animationSet(el) {
   }
   return set;
 }
-const getComputedStyle = G.getComputedStyle;
+const getComputedStyle = I.styleOf;
 let animSeq = 0;
 const lateTimer = (f, ms) => I.addTimer(f, ms, [], false);
 class AnimationTimeline {
@@ -12220,7 +12220,7 @@ function collapseTo(node, offset) {
 // `range.expand(unit)`: to the word, sentence, block or document around it.
 const blockAround = n => {
   let b = n.nodeType === 1 ? n : n.parentNode;
-  while (b && b.nodeType === 1 && b.parentNode && b.parentNode.nodeType === 1 && /^(inline|contents|none)/.test(b.isConnected ? G.getComputedStyle(b).display : '')) b = b.parentNode;
+  while (b && b.nodeType === 1 && b.parentNode && b.parentNode.nodeType === 1 && /^(inline|contents|none)/.test(b.isConnected ? I.styleOf(b).display : '')) b = b.parentNode;
   return b || n;
 };
 defineProps(Range.prototype, { expand(unit = '') {
@@ -15767,7 +15767,7 @@ function hostOf(node) {
 // Detached nodes (extracted fragments) have no style: their tag decides.
 const BLOCK_TAGS = /^(ADDRESS|ARTICLE|ASIDE|BLOCKQUOTE|DD|DETAILS|DIV|DL|DT|FIELDSET|FIGCAPTION|FIGURE|FOOTER|FORM|H[1-6]|HEADER|HR|LI|MAIN|NAV|OL|P|PRE|SECTION|TABLE|TD|TH|TR|UL)$/;
 const isBlock = n => n.nodeType === 1 && (n.isConnected
-  ? !/^(inline|inline-block|inline-flex|inline-grid|contents|none)$/.test(G.getComputedStyle(n).display)
+  ? !/^(inline|inline-block|inline-flex|inline-grid|contents|none)$/.test(I.styleOf(n).display)
   : BLOCK_TAGS.test(n.nodeName));
 const blockOf = (n, host) => { for (let e = n; e && e !== host; e = e.parentNode) if (isBlock(e)) return e; return host; };
 function caret(node, offset) { sel().collapse(node, offset); }
@@ -16362,10 +16362,10 @@ I.execCommand = (cmd, value) => {
 I.queryCommandSupported = cmd => { const name = String(cmd).toLowerCase(); return Object.hasOwn(EXEC, name) || Object.hasOwn(RICH, name); };
 // What `queryCommandEnabled` & co. say of `cmd`: states are those of all the
 // text selected in an editing host, `mixed` when only some of it has one.
-const lineOf = (n, line) => { for (let e = n; e && e.nodeType === 1; e = e.parentNode) if (G.getComputedStyle(e).textDecorationLine.includes(line)) return true; return false; };
+const lineOf = (n, line) => { for (let e = n; e && e.nodeType === 1; e = e.parentNode) if (I.styleOf(e).textDecorationLine.includes(line)) return true; return false; };
 const STYLED = {
-  bold: e => +G.getComputedStyle(e).fontWeight >= 600,
-  italic: e => G.getComputedStyle(e).fontStyle !== 'normal',
+  bold: e => +I.styleOf(e).fontWeight >= 600,
+  italic: e => I.styleOf(e).fontStyle !== 'normal',
   underline: e => lineOf(e, 'underline'),
   strikethrough: e => lineOf(e, 'line-through'),
 };

@@ -5,7 +5,7 @@
 //! - Loops whose canvases are all out of view (or in a hidden tab) get one
 //!   frame per second.
 //! - Loops with expensive frames get about half a core while the user does
-//!   nothing.
+//!   nothing, and a quarter once that has been so for a while.
 //!
 //! Everything else runs at full speed. Callbacks that draw no WebGL are
 //! never held back, and the time callbacks see is the real one.
@@ -22,6 +22,8 @@ use super::tabs::Tab;
 const CHEAP: Duration = Duration::from_millis(8);
 /// The user counts as interacting for this long after an input event.
 const ACTIVE: Duration = Duration::from_secs(2);
+/// Without input for this long, nobody seems to be looking closely.
+const AWAY: Duration = Duration::from_secs(30);
 /// Time between frames nobody sees, and the longest pause after any frame.
 const SLOW: Duration = Duration::from_secs(1);
 
@@ -105,6 +107,8 @@ impl Facts {
 pub(crate) struct Loops {
     /// Known once the realm has a context.
     tab: Option<Arc<Tab>>,
+    /// Since when.
+    joined: Option<Instant>,
     /// Makes what wakes the realm from another thread.
     notice: Option<Box<dyn Fn() -> Notify>>,
     /// [`Facts::asleep`] has the realm's notice.
@@ -135,6 +139,7 @@ pub(crate) type Pace = Rc<RefCell<Loops>>;
 impl Loops {
     pub fn join(&mut self, tab: &Arc<Tab>, notice: Box<dyn Fn() -> Notify>) {
         self.tab = Some(tab.clone());
+        self.joined.get_or_insert_with(Instant::now);
         self.notice = Some(notice);
     }
 
@@ -202,6 +207,7 @@ impl Loops {
         let mut facts = self.tab.as_ref()?.watch.facts();
         let held = !facts.held.is_empty();
         let active = held || facts.input.is_some_and(|t| now < t + ACTIVE);
+        let away = facts.input.max(self.joined).is_some_and(|t| now > t + AWAY);
         let seen = |surface: &u32| {
             held || facts.views.get(surface) != Some(&false)
                 || self.read.get(surface).is_some_and(|t| now < *t + SLOW)
@@ -211,6 +217,8 @@ impl Loops {
                 frame.start + SLOW
             } else if active {
                 frame.start
+            } else if away {
+                frame.start + ((frame.paid - frame.start) * 2).min(SLOW)
             } else {
                 frame.paid
             }
@@ -315,6 +323,13 @@ mod tests {
         assert_eq!(t.rate(1, 100 * MS), 5);
         // However expensive, some frames come.
         assert_eq!(t.rate(1, 3 * SLOW), 1);
+        // Later they get less of it, until somebody comes back.
+        t.now += AWAY;
+        assert_eq!(t.rate(1, 8 * MS), 63);
+        assert_eq!(t.rate(1, 30 * MS), 8);
+        t.tab.watch.input(t.now);
+        t.now += ACTIVE;
+        assert_eq!(t.rate(1, 30 * MS), 16);
         // One expensive frame does not hold the next one back.
         let id = t.frame(0, 1, 5 * MS);
         t.frame(id, 1, 900 * MS);

@@ -1057,7 +1057,7 @@ class DataTransferItem {
     const { dt, kind, type } = this[KEY];
     if (kind !== 'string') return;
     const text = dt.getData(type);
-    G.setTimeout(() => callback(text), 0);
+    I.later(() => callback(text), 0);
   }
   getAsFile() { const { dt, file } = this[KEY]; return file && dt[KEY].mode !== 'protected' ? file : null; }
 }
