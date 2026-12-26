@@ -179,14 +179,13 @@ const checks = {
     await gesture();
     const w = await v.requestPictureInPicture();
     expect(w.width > 100 && document.pictureInPictureElement === v, 'no window');
-    const at = v.currentTime;
+    const at = v.currentTime, size = `${w.width}x${w.height}`;
     await wait(600);
     expect(v.currentTime !== at, 'it stood still');
     const left = once(v, 'leavepictureinpicture');
     await document.exitPictureInPicture();
     await left;
     expect(!v.paused, 'it paused');
-    const size = `${w.width}`;
     await gesture();
     const small = await documentPictureInPicture.requestWindow({ width: 300, height: 200 });
     small.document.body.append(v);

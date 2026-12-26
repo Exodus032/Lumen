@@ -11,6 +11,8 @@ and full screen. The playing ones run again without the graphics card and
 without helper processes. `--sites` adds a look at real sites; those depend on
 the network and on what the sites do that day.
 
+Take a release build: a debug one is too slow for the large file.
+
 The exit code is the number of faults (at most 100).
 """
 
