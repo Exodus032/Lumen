@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use lumen_common::dom::NodeId;
 use lumen_common::msg::{ConsoleLevel, Key, KeyEvent, MouseButton, NamedKey};
 use lumen_common::net::POLICY_REFUSAL;
+use lumen_common::patience;
 use lumen_common::script::{
     ChildRealms, DomEvent, EventDetail, EventTarget, InputKind, Leave, MediaControl, NavigateEvent,
     NavigateResult, NavigationType, PostedMessage, ResourceTiming, ScriptContext, ScriptHost,
@@ -37,6 +38,12 @@ pub(crate) static LAZY_GLOBALS: LazyLock<std::collections::HashMap<&str, &str>> 
     LazyLock::new(|| natives::lazy_globals(PRELUDE));
 /// Compiled `<input pattern>` regexps kept per context (LRU).
 const PATTERN_CACHE: usize = 16;
+
+/// A script goes on for this long after the user went elsewhere.
+const PATIENCE: Duration = Duration::from_secs(2);
+
+/// From then on that is looked at this often.
+const PATIENCE_STEP: Duration = Duration::from_millis(250);
 
 /// A collection of a heap shared by same-origin frames serves every realm
 /// for this long (each costs up to hundreds of milliseconds).
@@ -363,12 +370,35 @@ impl JsContext {
         if !has_shared_runtime {
             let deadline = shared.deadline.clone();
             let interrupted = shared.interrupted.clone();
-            runtime.set_interrupt_handler(Some(Box::new(move || match deadline.get() {
-                Some(d) if Instant::now() >= d => {
-                    interrupted.set(true);
-                    true
+            let limit = shared.limits.entry_timeout;
+            // (The deadline looked at last, and when to ask next whether the
+            // page is to go.)
+            let asked = Cell::new((None, Instant::now()));
+            runtime.set_interrupt_handler(Some(Box::new(move || {
+                let Some(due) = deadline.get() else {
+                    return false;
+                };
+                if interrupted.get() {
+                    return true;
                 }
-                _ => false,
+                let now = Instant::now();
+                if asked.get().0 != Some(due) {
+                    asked.set((Some(due), now + PATIENCE));
+                }
+                let over = if now >= due {
+                    let on = patience::go_on();
+                    deadline.set(Some(if on { now + limit } else { due }));
+                    !on
+                } else if now >= asked.get().1 {
+                    asked.set((Some(due), now + PATIENCE_STEP));
+                    patience::leaving()
+                } else {
+                    false
+                };
+                if over {
+                    interrupted.set(true);
+                }
+                over
             })));
         }
         if !has_shared_runtime {
@@ -543,6 +573,7 @@ impl JsContext {
         if !nested {
             s.deadline.set(None);
             s.interrupted.set(false);
+            patience::done();
         }
         out
     }
@@ -1520,7 +1551,9 @@ fn detail_object<'js>(
                 InputKind::InsertFromPaste | InputKind::InsertFromDrop => {
                     s.host.borrow().clipboard_text()
                 }
-                InputKind::InsertCompositionText => s.host.borrow().event_text(),
+                InputKind::InsertCompositionText | InputKind::InsertReplacementText => {
+                    s.host.borrow().event_text()
+                }
                 InputKind::InsertText if data.is_none() => s.host.borrow().event_text(),
                 _ => data.map(String::from),
             };
@@ -2162,6 +2195,13 @@ impl ScriptContext for JsContext {
             EventTarget::Node(NodeId::ROOT),
             &DomEvent::simple("visibilitychange", true, false),
         );
+    }
+
+    fn set_muted(&mut self, muted: bool) {
+        crate::media::set_muted(&self.shared, muted);
+        if let Some(audio) = &*self.shared.audio.borrow() {
+            audio.set_muted(muted);
+        }
     }
 
     fn before_unload(&mut self, reload: bool, show: bool) -> Leave {

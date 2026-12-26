@@ -4512,6 +4512,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
                 filename,
                 mime: None,
                 body: None,
+                stream: None,
                 client,
                 gesture,
             }));

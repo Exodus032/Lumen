@@ -787,6 +787,7 @@ impl Engine {
             let mut st = state.borrow_mut();
             st.update_style();
             st.flush_layout();
+            let misspelled = st.misspelled_at(self.pointer.pos);
             let doc = &st.doc;
             let image = doc
                 .element(target)
@@ -796,7 +797,10 @@ impl Engine {
             let control = std::iter::once(target)
                 .chain(doc.ancestors(target))
                 .find(|&n| crate::forms::is_text_control(doc, n));
-            let editable = control.is_some_and(|c| st.is_editable_text(c));
+            let rich = st
+                .editing_host()
+                .is_some_and(|host| target == host || doc.ancestors(target).any(|a| a == host));
+            let editable = rich || control.is_some_and(|c| st.is_editable_text(c));
             let selection = match control {
                 Some(c) if doc.focused() == Some(c) => {
                     let (value, sel) = st.text_state(c);
@@ -819,6 +823,7 @@ impl Engine {
                 image,
                 selection,
                 editable,
+                misspelled,
                 initiator,
                 sandbox: doc
                     .security
@@ -901,6 +906,7 @@ impl Engine {
                     filename,
                     mime: None,
                     body: None,
+                    stream: None,
                     client: Some(Box::new(client)),
                     gesture: true,
                 }));

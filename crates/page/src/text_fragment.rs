@@ -139,7 +139,7 @@ impl DocState {
         if self.text_directives.is_empty() {
             return false;
         }
-        let hay = Haystack::new(self, fold);
+        let hay = Haystack::new(self, fold, false);
         let found: Vec<(Boundary, Boundary)> = self
             .text_directives
             .iter()

@@ -94,6 +94,8 @@ pub enum FrameEvent {
     Press(CaptionButton),
     /// A non-client click (press and release) on a caption button.
     Click(CaptionButton),
+    /// The user signs out or shuts the computer down.
+    SessionEnding,
 }
 
 /// Pointer state of the non-client maximize button (`HTMAXBUTTON`), kept by

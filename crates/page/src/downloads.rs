@@ -2,9 +2,12 @@
 //! types no document displays) and `<a download>` links: the suggested file
 //! name and the decision.
 
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex, PoisonError};
+
 use lumen_common::Url;
-use lumen_common::msg::{ConsoleLevel, ConsoleMessage, DownloadRequest, EngineEvent};
-use lumen_common::net::Response;
+use lumen_common::msg::{BodyStream, ConsoleLevel, ConsoleMessage, DownloadRequest, EngineEvent};
+use lumen_common::net::{Divert, ResponseHead};
 use lumen_common::security::{DOWNLOAD_SANDBOXED, Sandbox};
 
 /// MIME types a navigation displays as a document (HTML, text, images,
@@ -24,18 +27,77 @@ pub(crate) fn displayable(mime: Option<&str>) -> bool {
 }
 
 /// The response is to be saved, not displayed: the suggested file name.
-pub(crate) fn download_name(response: &Response, url: &Url) -> Option<String> {
-    let disposition = response.header("content-disposition");
-    let attachment = disposition.is_some_and(|d| {
-        d.split(';')
-            .next()
-            .is_some_and(|t| t.trim().eq_ignore_ascii_case("attachment"))
-    });
-    if !attachment && displayable(response.mime_type().as_deref()) {
+pub(crate) fn download_name(
+    disposition: Option<&str>,
+    mime: Option<&str>,
+    url: &Url,
+) -> Option<String> {
+    if !attached(disposition) && displayable(mime) {
         return None;
     }
     let named = disposition.and_then(disposition_filename);
     Some(sanitize(&named.unwrap_or_else(|| url_filename(url))))
+}
+
+/// What became of a response whose body no document reads.
+pub(crate) enum Diverted {
+    File(Box<DownloadRequest>),
+    /// The document's player fetches it itself.
+    Media(ResponseHead),
+}
+
+/// Bodies this much longer than what is kept of a document are saved, not
+/// shown (a PDF; the net package's limit).
+const MAX_SHOWN: u64 = 32 << 20;
+
+/// Takes the body of a navigation's response that becomes a file straight
+/// away, so that it is neither kept in memory nor bounded, into `slot`.
+/// `pdfs`: the viewer shows them. `again`: the address brings it again.
+pub(crate) fn divert(slot: Arc<Mutex<Option<Diverted>>>, pdfs: bool, again: bool) -> Divert {
+    let keep = move |what| {
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(what);
+    };
+    Divert(Arc::new(move |head: &ResponseHead| {
+        // (No type: that is told from the body.)
+        let mime = head.mime_type()?;
+        if matches!(head.status, 204 | 205 | 304) {
+            return None;
+        }
+        let disposition = head.header("content-disposition");
+        let pdf = matches!(mime.as_str(), "application/pdf" | "application/x-pdf");
+        if pdf && pdfs && !attached(disposition) && head.length().is_none_or(|n| n <= MAX_SHOWN) {
+            return None;
+        }
+        if head.length() == Some(0) && head.status >= 400 {
+            return None;
+        }
+        let Some(filename) = download_name(disposition, Some(&mime), &head.url) else {
+            if head.status < 400 && (mime.starts_with("video/") || mime.starts_with("audio/")) {
+                keep(Diverted::Media(head.clone()));
+                return Some(sync_channel(0).0);
+            }
+            return None;
+        };
+        let (sender, parts) = sync_channel(4);
+        keep(Diverted::File(Box::new(DownloadRequest {
+            url: head.url.clone(),
+            filename,
+            mime: Some(mime),
+            body: None,
+            stream: Some(BodyStream::new(parts, head, again)),
+            client: None,
+            gesture: false,
+        })));
+        Some(sender)
+    }))
+}
+
+fn attached(disposition: Option<&str>) -> bool {
+    disposition.is_some_and(|d| {
+        d.split(';')
+            .next()
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("attachment"))
+    })
 }
 
 /// `filename*=UTF-8''…` (preferred) or `filename=…` of a
@@ -91,43 +153,22 @@ pub(crate) fn sanitize(name: &str) -> String {
 mod tests {
     use super::*;
 
-    fn response(headers: &[(&str, &str)]) -> Response {
-        Response {
-            url: Url::parse("https://example.com/files/report%20v2.pdf").unwrap(),
-            status: 200,
-            headers: headers
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect(),
-            body: Vec::new(),
-            tainting: Default::default(),
-        }
-    }
-
     #[test]
     fn decides_and_names_downloads() {
         let url = Url::parse("https://example.com/files/report%20v2.pdf").unwrap();
         // Displayable types stay documents.
-        assert_eq!(
-            download_name(&response(&[("Content-Type", "text/html")]), &url),
-            None
-        );
-        assert_eq!(
-            download_name(&response(&[("Content-Type", "video/mp4")]), &url),
-            None
-        );
+        assert_eq!(download_name(None, Some("text/html"), &url), None);
+        assert_eq!(download_name(None, Some("video/mp4"), &url), None);
         // Other types save under the URL's name.
         assert_eq!(
-            download_name(&response(&[("Content-Type", "application/pdf")]), &url).as_deref(),
+            download_name(None, Some("application/pdf"), &url).as_deref(),
             Some("report v2.pdf")
         );
         // Attachments always save, under their own name.
         assert_eq!(
             download_name(
-                &response(&[
-                    ("Content-Type", "text/plain"),
-                    ("Content-Disposition", "attachment; filename=\"a:b.txt\"")
-                ]),
+                Some("attachment; filename=\"a:b.txt\""),
+                Some("text/plain"),
                 &url
             )
             .as_deref(),
@@ -140,5 +181,9 @@ mod tests {
         );
         assert_eq!(sanitize("../..\\evil.exe "), "evil.exe");
         assert_eq!(sanitize(" .. "), "download");
+        assert_eq!(sanitize("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize("photo\u{202e}gpj.exe"), "photo_gpj.exe");
+        let long = sanitize(&format!("{}.tar", "x".repeat(400)));
+        assert!(long.len() < 200 && long.ends_with("x.tar"));
     }
 }

@@ -14,6 +14,7 @@ use std::time::Duration;
 use lumen_common::net::{
     CacheMode, Client, Destination, FetchStream, Fetcher, Method, Request, ResponseHead,
 };
+use lumen_common::net_error::NetCode;
 use lumen_common::{Error, Url};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
@@ -559,11 +560,22 @@ fn serve_h1(shared: &Arc<Shared>, index: usize, tls: rustls::ServerConnection, s
             priority: None,
         };
         shared.log.lock().unwrap().seen.push(seen.clone());
-        let Action::Reply { status, body, .. } = (shared.handler)(&seen) else {
+        let action = (shared.handler)(&seen);
+        let Action::Reply {
+            status,
+            headers,
+            body,
+            ..
+        } = action
+        else {
             return;
         };
+        let headers: String = headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}\r\n"))
+            .collect();
         let reply = format!(
-            "HTTP/1.1 {status} OK\r\ncontent-length: {}\r\n\r\n",
+            "HTTP/1.1 {status} OK\r\n{headers}content-length: {}\r\n\r\n",
             body.len()
         );
         if stream.write_all(reply.as_bytes()).is_err() || stream.write_all(&body).is_err() {
@@ -1031,4 +1043,49 @@ fn credentials_omit_uses_its_own_connection() {
     anonymous.credentials = lumen_common::net::Credentials::Omit;
     assert_eq!(fetcher.fetch(&anonymous).unwrap().body, b"none");
     assert_eq!(server.accepted(), 2, "a separate partition");
+}
+
+#[test]
+fn a_certificate_nobody_vouches_for_needs_the_users_word() {
+    let server = Server::start(b"http/1.1", None, |_| ok("in"));
+    let fetcher = NetFetcher::new();
+    let refused = fetcher.fetch(&get(server.url("/")));
+    let Err(Error::Certificate(bad)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(bad.code, NetCode::CertAuthorityInvalid);
+    assert_eq!((&*bad.host, bad.port), ("127.0.0.1", server.port));
+    fetcher.allow_certificate(&bad.host, [0; 32]);
+    assert!(fetcher.fetch(&get(server.url("/"))).is_err(), "another one");
+    fetcher.allow_certificate(&bad.host, bad.fingerprint);
+    assert_eq!(fetcher.fetch(&get(server.url("/"))).unwrap().body, b"in");
+    let shown = fetcher.certificate("127.0.0.1").unwrap();
+    assert_eq!(shown.problem, Some(NetCode::CertAuthorityInvalid));
+    assert_eq!(shown.chain[0], LEAF);
+    // The word was given until the browser closes or forgets.
+    fetcher.clear_cookies();
+    assert!(fetcher.fetch(&get(server.url("/"))).is_err());
+}
+
+#[test]
+fn a_site_that_asks_for_https_gets_it() {
+    let server = Server::start(b"http/1.1", None, |_| Action::Reply {
+        status: 200,
+        headers: vec![("Strict-Transport-Security".into(), "max-age=1000".into())],
+        body: b"in".to_vec(),
+        delay: Duration::ZERO,
+    });
+    let at =
+        |scheme: &str| get(Url::parse(&format!("{scheme}://localhost:{}/", server.port)).unwrap());
+    let trusting = fetcher();
+    assert!(trusting.fetch(&at("http")).is_err(), "not known yet");
+    assert!(trusting.fetch(&at("https")).is_ok());
+    let response = trusting.fetch(&at("http")).unwrap();
+    assert_eq!(response.url.scheme(), "https");
+    // Only documents: which sites are known is nobody's business.
+    let mut image = at("http");
+    image.destination = Destination::Image;
+    assert!(trusting.fetch(&image).is_err());
+    trusting.clear_cookies();
+    assert!(trusting.fetch(&at("http")).is_err(), "forgotten");
 }

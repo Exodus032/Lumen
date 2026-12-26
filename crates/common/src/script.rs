@@ -1365,8 +1365,8 @@ pub trait ScriptHost {
     }
 
     /// The text of the IME event being dispatched: `CompositionEvent.data`,
-    /// `InputEvent.data` of `insertCompositionText` and of a multi-character
-    /// `insertText` commit; `None` otherwise (`data` is then `null`, or
+    /// `InputEvent.data` of `insertCompositionText`, `insertReplacementText`
+    /// and a multi-character `insertText` commit; `None` otherwise (`data` is then `null`, or
     /// `""` for composition events).
     fn event_text(&self) -> Option<String> {
         None
@@ -1585,6 +1585,8 @@ pub enum InputKind {
     InsertLineBreak,
     InsertFromPaste,
     InsertFromDrop,
+    /// A misspelled word gives way to a suggestion.
+    InsertReplacementText,
     DeleteContentBackward,
     DeleteContentForward,
     DeleteWordBackward,
@@ -1605,6 +1607,7 @@ impl InputKind {
             InputKind::InsertLineBreak => "insertLineBreak",
             InputKind::InsertFromPaste => "insertFromPaste",
             InputKind::InsertFromDrop => "insertFromDrop",
+            InputKind::InsertReplacementText => "insertReplacementText",
             InputKind::DeleteContentBackward => "deleteContentBackward",
             InputKind::DeleteContentForward => "deleteContentForward",
             InputKind::DeleteWordBackward => "deleteWordBackward",
@@ -1914,6 +1917,9 @@ pub trait ScriptContext {
     /// Tab visibility changed: fire `visibilitychange` and throttle (hidden:
     /// timers ≥ 1 s apart) or unthrottle timers.
     fn set_visible(&mut self, visible: bool);
+
+    /// Nothing the document plays is heard, whatever it does.
+    fn set_muted(&mut self, _muted: bool) {}
 
     /// Fire `beforeunload` in the document and those of its frames in this
     /// runtime (the others: [`ScriptHost::ask_frames`]). A document that

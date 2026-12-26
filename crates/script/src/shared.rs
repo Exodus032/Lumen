@@ -542,6 +542,9 @@ pub(crate) struct MediaSlot {
     pub surface: VideoSurfaceRef,
     /// The element is in the viewport (as far as known).
     pub seen: bool,
+    /// As the page set them.
+    pub volume: f64,
+    pub muted: bool,
 }
 
 /// Media players of one context, by id handed to script (`M.create`).
@@ -551,6 +554,8 @@ pub(crate) struct MediaState {
     pub next_id: u32,
     /// Last `AudioPlaying` value reported to the shell.
     pub audible: bool,
+    /// The user muted the page.
+    pub muted: bool,
     /// The keys of `MediaKeys` objects (`eme.rs`), by id.
     pub keys: HashMap<u32, Arc<ContentKeys>>,
     pub last_keys: u32,

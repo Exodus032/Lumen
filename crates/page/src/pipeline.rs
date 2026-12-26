@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use encoding_rs::{Encoding, UTF_8};
@@ -31,6 +31,7 @@ use lumen_common::{Error, Origin, Url, external};
 
 use crate::css::{self, SheetDecl};
 use crate::docs;
+use crate::downloads::Diverted;
 use crate::engine::{Content, Engine};
 use crate::forms;
 use crate::frames::FrameMessage;
@@ -62,6 +63,8 @@ pub(crate) struct Navigation {
     kind: LoadKind,
     /// Where it came from, and how much of that its document learns.
     referrer: Option<(Url, ReferrerPolicy)>,
+    /// The response became a file.
+    diverted: Arc<Mutex<Option<Diverted>>>,
 }
 
 /// A document request of a frame that was answered, on its way to the engine
@@ -493,6 +496,7 @@ impl Engine {
             redirect,
             kind,
             referrer: (request.referrer.clone()).map(|url| (url, request.referrer_policy)),
+            diverted: Arc::default(),
         };
         if nav.url.scheme() == "about"
             && matches!(nav.url.path(), "srcdoc" | "blank")
@@ -517,9 +521,31 @@ impl Engine {
             self.document_arrived(nav, (Ok(response), Instant::now(), None));
             return;
         }
+        if nav.view_source.is_none() {
+            request.divert = Some(crate::downloads::divert(
+                nav.diverted.clone(),
+                !self.services.prefs.get().download_pdfs,
+                post.is_none(),
+            ));
+        }
         let fetcher = self.services.fetcher.clone();
+        let diverted = nav.diverted.clone();
         let jobs = Jobs::new(self.wake.clone(), move |()| {
-            let response = fetcher.fetch(&request);
+            let mut response = fetcher.fetch(&request);
+            if response == Err(Error::Diverted) {
+                let mut slot = diverted.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(Diverted::Media(head)) =
+                    slot.take_if(|d| matches!(d, Diverted::Media(_)))
+                {
+                    response = Ok(Response {
+                        url: head.url,
+                        status: head.status,
+                        headers: head.headers,
+                        body: Vec::new(),
+                        tainting: head.tainting,
+                    });
+                }
+            }
             (response, Instant::now(), fetcher.timing(&request))
         });
         jobs.push(0, ());
@@ -587,6 +613,13 @@ impl Engine {
             self.abort_load();
             return;
         }
+        let diverted = (nav.diverted.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(Diverted::File(file)) = diverted {
+            self.save_instead(nav.url, &nav.initiator, *file);
+            return;
+        }
         let (there, origin) = match self.seat(&fetched.0, &nav.initiator) {
             Seat::Here => return self.commit_response(nav, fetched),
             Seat::Nested => (None, None),
@@ -622,6 +655,7 @@ impl Engine {
             redirect: _,
             kind,
             referrer,
+            diverted: _,
         } = nav;
         let timing = NavigationTiming {
             kind,
@@ -712,30 +746,23 @@ impl Engine {
         // current document (the load ends as if stopped).
         if let Some(filename) = pdf
             .is_none()
-            .then(|| crate::downloads::download_name(&response, &response.url))
+            .then(|| {
+                let disposition = response.header("content-disposition");
+                let mime = response.mime_type();
+                crate::downloads::download_name(disposition, mime.as_deref(), &response.url)
+            })
             .flatten()
         {
-            self.loading = None;
-            self.awaiting_images = false;
-            self.frames_deadline = None;
-            let asked = match &initiator {
-                Initiator::Origin(source) => source.sandbox,
-                _ => Sandbox::NONE,
+            let file = DownloadRequest {
+                url: response.url.clone(),
+                filename,
+                mime: response.mime_type(),
+                body: Some(Arc::new(response.body)),
+                stream: None,
+                client: None,
+                gesture: false,
             };
-            if self.download_allowed(self.document_sandbox() | asked) {
-                self.emit(EngineEvent::Download(DownloadRequest {
-                    url: response.url.clone(),
-                    filename,
-                    mime: response.mime_type(),
-                    body: Some(Arc::new(response.body)),
-                    client: None,
-                    gesture: false,
-                }));
-            }
-            self.emit(EngineEvent::LoadFailed {
-                url,
-                error: Error::Cancelled,
-            });
+            self.save_instead(url, &initiator, file);
             return;
         }
 
@@ -1151,8 +1178,27 @@ impl Engine {
         self.reset_pointer();
     }
 
+    /// The navigation to `url` brought `file`, which is saved; the document
+    /// stays (the load ends as if stopped).
+    fn save_instead(&mut self, url: Url, initiator: &Initiator, file: DownloadRequest) {
+        self.loading = None;
+        self.awaiting_images = false;
+        self.frames_deadline = None;
+        let asked = match initiator {
+            Initiator::Origin(source) => source.sandbox,
+            _ => Sandbox::NONE,
+        };
+        if self.download_allowed(self.document_sandbox() | asked) {
+            self.emit(EngineEvent::Download(file));
+        }
+        self.emit(EngineEvent::LoadFailed {
+            url,
+            error: Error::Cancelled,
+        });
+    }
+
     /// `LoadFailed`, then an error page (and its title) in place of the
-    /// document. Its "Try again" link repeats the request of `initiator`.
+    /// document. Its "Reload" link repeats the request of `initiator`.
     fn fail(&mut self, url: Url, error: Error, initiator: Initiator) {
         if let Error::External(to) = &error
             && let Ok(to) = Url::parse(to)
@@ -1176,7 +1222,7 @@ impl Engine {
             error: error.clone(),
         });
         self.reset_pointer();
-        let mut doc = docs::error_document(&url, &error);
+        let (mut doc, viewer) = crate::error_page::document(&url, &error);
         doc.security = Some(Box::new(DocSecurity {
             policy: PermissionsPolicy::top_level(&origin, None),
             sandbox: Sandbox::NONE,
@@ -1194,22 +1240,27 @@ impl Engine {
         }
         let media = self.media();
         let no_sizes = HashMap::new();
+        let mut cx = self.fetch_cx(&doc, CacheMode::Default);
+        cx.client.initiator = initiator;
+        let (sources, _) = stylesheets(&doc, &cx);
+        let sheets: Vec<_> = sources.iter().flat_map(|s| s.sheets.clone()).collect();
         let styles = self.services.style.compute_styles(&StyleInput {
             document: &doc,
-            author_sheets: &[],
+            author_sheets: &sheets,
             scoped_sheets: &[],
             container_sizes: &no_sizes,
             media: &media,
             text: self.services.text.as_ref(),
         });
         let marks = Arc::new(Mutex::new(FragmentMarks::default()));
-        let mut cx = self.fetch_cx(&doc, CacheMode::Default);
-        cx.client.initiator = initiator;
         let parts = self.doc_parts(cx, marks.clone(), UTF_8, true, false, title);
         self.install(
-            DocState::new(doc, Vec::new(), styles, media, ImageMap::new(), parts),
+            DocState::new(doc, sources, styles, media, ImageMap::new(), parts),
             marks,
         );
+        if let (Some(viewer), Some(st)) = (viewer, self.state()) {
+            st.borrow_mut().viewer = Some(Box::new(viewer));
+        }
         self.frame_dirty = true;
         self.render(true);
     }

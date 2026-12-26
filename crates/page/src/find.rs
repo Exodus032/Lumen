@@ -3,15 +3,18 @@
 //! highlighted, one active and scrolled into view; closing the bar selects
 //! the active match.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use lumen_common::dom::{Document, NodeId};
+use lumen_common::forms::InputType;
 use lumen_common::layout::FragmentKind;
 use lumen_common::msg::EngineEvent;
 use lumen_common::script::ScrollAlignment;
 use lumen_common::style::{Color, Display};
 
 use crate::engine::Engine;
+use crate::forms::{self, Kind};
 use crate::selection::{Boundary, PageSelection, utf16_offset};
 use crate::state::DocState;
 
@@ -57,7 +60,13 @@ pub(crate) struct Haystack {
 }
 
 impl Haystack {
-    pub(crate) fn new<I: Iterator<Item = char>>(st: &DocState, fold: impl Fn(char) -> I) -> Self {
+    /// `all`: what is typed in fields too, and what a closed `<details>` or
+    /// `hidden=until-found` shows once somebody looks for it.
+    pub(crate) fn new<I: Iterator<Item = char>>(
+        st: &DocState,
+        fold: impl Fn(char) -> I,
+        all: bool,
+    ) -> Self {
         let rendered: HashSet<NodeId> = st
             .layout
             .fragments
@@ -65,46 +74,74 @@ impl Haystack {
             .filter(|f| matches!(f.kind, FragmentKind::Text(_)))
             .filter_map(|f| f.node)
             .collect();
-        let mut hay = String::new();
-        let mut map: Vec<(usize, NodeId, usize, usize)> = Vec::new();
+        let mut hay = Haystack {
+            text: String::new(),
+            map: Vec::new(),
+        };
         let mut last_block: Option<Option<NodeId>> = None;
         let doc = &st.doc;
         for node in doc.descendants(NodeId::ROOT) {
-            if !rendered.contains(&node) {
+            let Some(text) = doc.text(node) else {
+                if all
+                    && rendered.contains(&node)
+                    && let Some(value) = shown_value(doc, node)
+                {
+                    hay.text.push('\u{0}');
+                    hay.push(node, &value, false, &fold);
+                    // (Whatever follows is apart.)
+                    last_block = Some(Some(node));
+                }
+                continue;
+            };
+            let shown = rendered.contains(&node);
+            if !shown && (!all || !findable(doc, node)) {
                 continue;
             }
-            let Some(text) = doc.text(node) else { continue };
-            let block = doc.ancestors(node).find(|&a| {
-                st.styles
-                    .get(a)
-                    .is_some_and(|s| !s.display.is_inline_level() && s.display != Display::Contents)
-            });
+            let block = if shown {
+                doc.ancestors(node).find(|&a| {
+                    st.styles.get(a).is_some_and(|s| {
+                        !s.display.is_inline_level() && s.display != Display::Contents
+                    })
+                })
+            } else {
+                doc.ancestors(node).find(|&a| !is_phrase(doc, a))
+            };
             if last_block.is_some_and(|b| b != block) {
                 // Matches never cross block boundaries.
-                hay.push('\u{0}');
+                hay.text.push('\u{0}');
             }
             last_block = Some(block);
             let collapse = st
                 .styles
                 .style_for(doc, node)
                 .is_none_or(|s| s.white_space.collapses_spaces());
-            for (b, c) in text.char_indices() {
-                let end = b + c.len_utf8();
-                if c.is_whitespace() {
-                    if collapse && hay.ends_with(' ') {
-                        continue;
-                    }
-                    map.push((hay.len(), node, b, end));
-                    hay.push(' ');
-                } else {
-                    for l in fold(c) {
-                        map.push((hay.len(), node, b, end));
-                        hay.push(l);
-                    }
+            hay.push(node, text, collapse, &fold);
+        }
+        hay
+    }
+
+    fn push<I: Iterator<Item = char>>(
+        &mut self,
+        node: NodeId,
+        text: &str,
+        collapse: bool,
+        fold: impl Fn(char) -> I,
+    ) {
+        for (b, c) in text.char_indices() {
+            let end = b + c.len_utf8();
+            if c.is_whitespace() {
+                if collapse && self.text.ends_with(' ') {
+                    continue;
+                }
+                self.map.push((self.text.len(), node, b, end));
+                self.text.push(' ');
+            } else {
+                for l in fold(c) {
+                    self.map.push((self.text.len(), node, b, end));
+                    self.text.push(l);
                 }
             }
         }
-        Haystack { text: hay, map }
     }
 
     /// The range of the document that bytes `from..to` of the text are.
@@ -117,17 +154,86 @@ impl Haystack {
         let at = |hb: usize| self.map[self.map.partition_point(|m| m.0 <= hb).saturating_sub(1)];
         let (_, sn, sb, _) = at(from);
         let (_, en, _, eb) = at(to - 1);
-        Some((
-            Boundary {
-                node: sn,
-                offset: utf16_offset(doc.text(sn)?, sb),
-            },
-            Boundary {
-                node: en,
-                offset: utf16_offset(doc.text(en)?, eb),
-            },
-        ))
+        let boundary = |node, byte| {
+            let offset = match doc.text(node) {
+                Some(text) => utf16_offset(text, byte),
+                None => utf16_offset(&shown_value(doc, node)?, byte),
+            };
+            Some(Boundary { node, offset })
+        };
+        Some((boundary(sn, sb)?, boundary(en, eb)?))
     }
+}
+
+/// What is typed in the text field `node`, if everybody may see it.
+pub(crate) fn shown_value(doc: &Document, node: NodeId) -> Option<Cow<'_, str>> {
+    match forms::kind(doc, node)? {
+        Kind::Input(InputType::Password) => return None,
+        Kind::Input(t) if !t.is_text_entry() => return None,
+        Kind::Input(_) | Kind::Textarea => {}
+        _ => return None,
+    }
+    Some(forms::raw_value(doc, node)).filter(|v| !v.is_empty())
+}
+
+/// Text that is not shown only because nobody has looked for it: in a closed
+/// `<details>` or `hidden=until-found`.
+fn findable(doc: &Document, text: NodeId) -> bool {
+    let mut waits = false;
+    let mut inside = text;
+    for a in doc.ancestors(text) {
+        let Some(e) = doc.element(a) else { continue };
+        let hidden = e.attr("hidden");
+        if hidden.is_some_and(|h| h.eq_ignore_ascii_case("until-found")) {
+            waits = true;
+        } else if hidden.is_some()
+            || matches!(
+                e.name.as_str(),
+                "script" | "style" | "template" | "noscript" | "textarea" | "select" | "title"
+            )
+        {
+            return false;
+        } else if e.is("details") && !e.has_attr("open") {
+            waits |= !doc.element(inside).is_some_and(|e| e.is("summary"));
+        }
+        inside = a;
+    }
+    waits
+}
+
+/// An element whose text goes on that around it (where styles do not tell).
+fn is_phrase(doc: &Document, node: NodeId) -> bool {
+    doc.element(node).is_some_and(|e| {
+        matches!(
+            e.name.as_str(),
+            "a" | "abbr"
+                | "b"
+                | "bdi"
+                | "bdo"
+                | "cite"
+                | "code"
+                | "del"
+                | "dfn"
+                | "em"
+                | "font"
+                | "i"
+                | "ins"
+                | "kbd"
+                | "label"
+                | "mark"
+                | "q"
+                | "s"
+                | "samp"
+                | "small"
+                | "span"
+                | "strong"
+                | "sub"
+                | "sup"
+                | "time"
+                | "u"
+                | "var"
+        )
+    })
 }
 
 impl DocState {
@@ -137,7 +243,7 @@ impl DocState {
         let Some(needle) = normalize_query(query) else {
             return Vec::new();
         };
-        let hay = Haystack::new(self, char::to_lowercase);
+        let hay = Haystack::new(self, char::to_lowercase, true);
         hay.text
             .match_indices(needle.as_str())
             .filter_map(|(at, m)| hay.range(&self.doc, at, at + m.len()))
@@ -189,6 +295,24 @@ impl Engine {
                     }
                 });
             }
+            // (What the match is hidden in opens; where it is then is another
+            // question.)
+            let hidden = st.find.as_ref().and_then(|f| {
+                let node = f.matches[f.active?].0.node;
+                st.raw_rect(node).is_none().then_some(node)
+            });
+            if let Some(node) = hidden {
+                st.reveal(node);
+                st.update_style();
+                st.flush_layout();
+                let query = st.find.as_ref().map_or(String::new(), |f| f.query.clone());
+                let matches = st.find_matches(&query);
+                if let Some(f) = st.find.as_mut() {
+                    let last = matches.len().checked_sub(1);
+                    f.active = f.active.and_then(|a| Some(a.min(last?)));
+                    f.matches = matches;
+                }
+            }
             st.highlights_changed();
             let f = st.find.as_ref();
             let reply = (
@@ -228,10 +352,11 @@ impl Engine {
             let mut st = state.borrow_mut();
             let Some(f) = st.find.take() else { return };
             st.highlights_changed();
-            f.active.map(|a| PageSelection {
-                anchor: f.matches[a].0,
-                focus: f.matches[a].1,
-            })
+            // (In a field nothing of the page is selected.)
+            let found = f.active.map(|a| f.matches[a]);
+            found
+                .filter(|m| st.doc.text(m.0.node).is_some())
+                .map(|(anchor, focus)| PageSelection { anchor, focus })
         };
         if selected.is_some() {
             self.apply_user_selection(selected);
