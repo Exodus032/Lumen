@@ -111,7 +111,7 @@ pub(crate) fn parse_gradient(name: &str, input: &mut Parser<'_>) -> PResult<Grad
         stops,
         repeating,
         hints,
-        interpolation: interpolation.filter(|i| !i.is_default()),
+        interpolation,
     })
 }
 
@@ -400,16 +400,22 @@ fn parse_stops(input: &mut Parser<'_>, conic: bool) -> PResult<Stops> {
             hints.extend(pos.pop().map(|p| (at, p)));
             continue;
         };
-        if pos.is_empty() {
+        // Two positions are two stops.
+        let second = if pos.len() > 1 { pos.pop() } else { None };
+        let first = pos.pop();
+        if second.is_some() {
             stops.push(StopSpec {
-                color,
-                position: None,
+                color: color.clone(),
+                position: first,
             });
-        }
-        for p in pos {
             stops.push(StopSpec {
                 color,
-                position: Some(p),
+                position: second,
+            });
+        } else {
+            stops.push(StopSpec {
+                color,
+                position: first,
             });
         }
     }

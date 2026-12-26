@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use lumen_common::dom::{Document, NodeId};
 use lumen_common::matrix::Mat4;
 use lumen_common::style::{
-    AnimationDirection, AnimationFillMode, AnimationRun, BoxShadow, CalcLength, Color,
+    AnimationDirection, AnimationFillMode, AnimationRun, BoxShadow, CalcLength, Color, ColorOrigin,
     ComputedStyle, Display, FilterOp, LengthPercentage, LengthPercentageAuto, LineHeight,
     MotionChange, MotionControl, MotionEvent, MotionTarget, PseudoElement, StyleMap,
     TimingFunction, TransformOp, TransformOrigin, TransformReach, TransitionItem, Visibility,
@@ -90,7 +90,8 @@ impl MOp {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum MotionValue {
     Opacity(f32),
-    Color(Color),
+    /// With what it was in a space other than `rgb()`.
+    Color(Color, Option<ColorOrigin>),
     Transform(Vec<MOp>),
     Length(LengthPercentage),
     LengthAuto(LengthPercentageAuto),
@@ -117,7 +118,7 @@ impl MotionValue {
             | (MotionValue::Filters(_), _)
             | (MotionValue::LineHeight(_), _) => self.interpolate(to, 0.5).is_some(),
             (MotionValue::Text(name, a), MotionValue::Text(_, b)) => {
-                mix_named(name, a.as_deref(), b.as_deref(), 0.5).is_some()
+                mix_named(name, a.as_deref(), b.as_deref(), 0.5.into()).is_some()
             }
             (MotionValue::Display(_), _) => false,
             _ => true,
@@ -138,6 +139,35 @@ impl MotionValue {
             }
             (MotionValue::LengthAuto(a), MotionValue::LengthAuto(b)) => {
                 MotionValue::LengthAuto(lin_to_lpa(lpa_to_lin(a)?.add(lpa_to_lin(b)?)))
+            }
+            (MotionValue::Number(a), MotionValue::Number(b)) => MotionValue::Number(a + b),
+            (MotionValue::Pair(ax, ay), MotionValue::Pair(bx, by)) => {
+                let sum = |a, b| lin_to_lp(lp_to_lin(a).add(lp_to_lin(b)));
+                MotionValue::Pair(sum(ax, bx), sum(ay, by))
+            }
+            (MotionValue::Color(a, oa), MotionValue::Color(b, ob)) => {
+                let (color, origin) = mix_colors((a, oa), (b, ob), Share::SUM);
+                MotionValue::Color(color, origin)
+            }
+            (MotionValue::Shadows(a), MotionValue::Shadows(b)) => {
+                MotionValue::Shadows(a.iter().chain(&*b).copied().collect())
+            }
+            (MotionValue::Filters(a), MotionValue::Filters(b)) => {
+                MotionValue::Filters(a.iter().chain(&*b).cloned().collect())
+            }
+            (
+                MotionValue::LineHeight(LineHeight::Number(a)),
+                MotionValue::LineHeight(LineHeight::Number(b)),
+            ) => MotionValue::LineHeight(LineHeight::Number(a + b)),
+            (
+                MotionValue::LineHeight(LineHeight::Px(a)),
+                MotionValue::LineHeight(LineHeight::Px(b)),
+            ) => MotionValue::LineHeight(LineHeight::Px(a + b)),
+            (MotionValue::Text(name, a), MotionValue::Text(_, b)) => {
+                match mix_named(name, a.as_deref(), b.as_deref(), Share::SUM) {
+                    Some(sum) => MotionValue::Text(name, Some(sum.into())),
+                    None => MotionValue::Text(name, b),
+                }
             }
             (_, v) => v,
         })
@@ -162,8 +192,9 @@ impl MotionValue {
             (MotionValue::Opacity(a), MotionValue::Opacity(b)) => {
                 MotionValue::Opacity(lerp(*a, *b, t))
             }
-            (MotionValue::Color(a), MotionValue::Color(b)) => {
-                MotionValue::Color(lerp_color(*a, *b, t))
+            (MotionValue::Color(a, oa), MotionValue::Color(b, ob)) => {
+                let (color, origin) = mix_colors((*a, *oa), (*b, *ob), t.into());
+                MotionValue::Color(color, origin)
             }
             (MotionValue::Transform(a), MotionValue::Transform(b)) => {
                 MotionValue::Transform(lerp_ops(a, b, t))
@@ -206,7 +237,7 @@ impl MotionValue {
                 })
             }
             (MotionValue::Text(name, a), MotionValue::Text(_, b)) => {
-                if let Some(v) = mix_named(name, a.as_deref(), b.as_deref(), t) {
+                if let Some(v) = mix_named(name, a.as_deref(), b.as_deref(), t.into()) {
                     return Some(MotionValue::Text(name, Some(v.into())));
                 }
                 let shown = match *name {
@@ -253,7 +284,20 @@ impl MotionValue {
     }
 }
 
-fn mix_named(name: &str, a: Option<&str>, b: Option<&str>, t: f32) -> Option<String> {
+/// Two colors mixed: as browsers do since ever where both are `rgb()`, else
+/// in oklab.
+pub(crate) fn mix_colors(
+    a: (Color, Option<ColorOrigin>),
+    b: (Color, Option<ColorOrigin>),
+    t: Share,
+) -> (Color, Option<ColorOrigin>) {
+    match (a.1, b.1) {
+        (None, None) => (lerp_color(a.0, b.0, t), None),
+        _ => crate::color_fns::mix_oklab(a, b, t.from, t.to),
+    }
+}
+
+fn mix_named(name: &str, a: Option<&str>, b: Option<&str>, t: Share) -> Option<String> {
     if name.starts_with("--") {
         return crate::mix::mix_numbers(a?, b?, t);
     }
@@ -1554,8 +1598,34 @@ impl Motion {
     }
 }
 
-pub(crate) fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
+/// How much of two values makes the mixed one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Share {
+    pub from: f32,
+    pub to: f32,
+}
+
+impl Share {
+    /// The one on top of the other (`composite: add`).
+    pub const SUM: Share = Share { from: 1.0, to: 1.0 };
+}
+
+impl From<f32> for Share {
+    /// `t` of the way (easings may leave `0..=1`).
+    fn from(t: f32) -> Share {
+        Share {
+            from: 1.0 - t,
+            to: t,
+        }
+    }
+}
+
+pub(crate) fn lerp(a: f32, b: f32, t: impl Into<Share>) -> f32 {
+    let share = t.into();
+    if a == b && share.from + share.to == 1.0 {
+        return a;
+    }
+    a * share.from + b * share.to
 }
 
 /// Shadow lists mix layer by layer; missing layers are transparent.
@@ -1608,7 +1678,7 @@ pub(crate) fn idle_filter(op: &FilterOp) -> Option<FilterOp> {
 }
 
 /// One filter function between two of the same kind.
-pub(crate) fn lerp_filter(a: &FilterOp, b: &FilterOp, t: f32) -> Option<FilterOp> {
+pub(crate) fn lerp_filter(a: &FilterOp, b: &FilterOp, t: Share) -> Option<FilterOp> {
     use FilterOp as F;
     let mix = |a: &f32, b: &f32| lerp(*a, *b, t).max(0.0);
     let part = |a: &f32, b: &f32| lerp(*a, *b, t).clamp(0.0, 1.0);
@@ -1648,26 +1718,29 @@ fn lerp_filters(a: &[FilterOp], b: &[FilterOp], t: f32) -> Option<Arc<[FilterOp]
             let idle = |l: &[FilterOp]| l.get(i).and_then(idle_filter);
             let x = a.get(i).cloned().or_else(|| idle(b))?;
             let y = b.get(i).cloned().or_else(|| idle(a))?;
-            lerp_filter(&x, &y, t)
+            lerp_filter(&x, &y, t.into())
         })
         .collect()
 }
 
 /// Interpolate colors in premultiplied sRGB (as browsers do for
 /// transitions from/to transparency).
-pub(crate) fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+pub(crate) fn lerp_color(a: Color, b: Color, t: impl Into<Share>) -> Color {
+    let t = t.into();
     let (aa, ba) = (a.a as f32 / 255.0, b.a as f32 / 255.0);
-    let alpha = lerp(aa, ba, t);
+    let alpha = lerp(aa, ba, t).min(1.0);
     if alpha <= 0.0 {
         return Color::TRANSPARENT;
     }
     let ch = |x: u8, y: u8, ax: f32, ay: f32| {
-        ((x as f32 * ax) * (1.0 - t) + (y as f32 * ay) * t) / alpha
+        let v = (x as f32 * ax * t.from + y as f32 * ay * t.to) / alpha;
+        // (178.49999 is a half that lost its last bit.)
+        (v + 1e-3).round().clamp(0.0, 255.0) as u8
     };
     Color {
-        r: ch(a.r, b.r, aa, ba).round().clamp(0.0, 255.0) as u8,
-        g: ch(a.g, b.g, aa, ba).round().clamp(0.0, 255.0) as u8,
-        b: ch(a.b, b.b, aa, ba).round().clamp(0.0, 255.0) as u8,
+        r: ch(a.r, b.r, aa, ba),
+        g: ch(a.g, b.g, aa, ba),
+        b: ch(a.b, b.b, aa, ba),
         a: (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
     }
 }

@@ -1976,6 +1976,7 @@ Object.assign(I, {
   dirty() { sweepDirty = true; },
   handlerProxy, elementProto, NODE_TRAPS, Comment,
   loadChunk, lazyLayer, lateOwn, addTimer, addTask, interested,
+  onAttr: type => { const k = 'on' + type; return Object.getOwnPropertyDescriptor({ get [k]() { return getHandler(this, type); }, set [k](f) { setHandler(this, type, f); } }, k); },
   listNames: list => (loadChunk('dom'), I.namesOf(list[LIVE]())),
   watch(p) { p.then(null, report); },
 });

@@ -119,12 +119,25 @@ fn y_of(item: &Item) -> Option<PosSpec> {
 
 /// `<position>` (1–4 values) → (x, y).
 pub(crate) fn position(input: &mut Parser<'_>) -> PResult<(PosSpec, PosSpec)> {
+    position_of(input, false)
+}
+
+/// `<bg-position>`: a `<position>`, or one with three values (`right 4px
+/// top`).
+pub(crate) fn bg_position(input: &mut Parser<'_>) -> PResult<(PosSpec, PosSpec)> {
+    position_of(input, true)
+}
+
+fn position_of(input: &mut Parser<'_>, three: bool) -> PResult<(PosSpec, PosSpec)> {
     let mut items: Vec<Item> = Vec::with_capacity(4);
     while items.len() < 4 {
         match input.try_parse(item) {
             Ok(it) => items.push(it),
             Err(_) => break,
         }
+    }
+    if items.len() == 3 && !three {
+        return fail();
     }
     interpret(&items).map_or_else(fail, Ok)
 }
@@ -252,7 +265,7 @@ pub(crate) fn repeat(input: &mut Parser<'_>) -> PResult<(bool, bool)> {
 
 /// `<position> [ / <bg-size> ]?` inside a shorthand layer.
 fn position_and_size(input: &mut Parser<'_>) -> PResult<(PosSpec, PosSpec, Option<SizeSpec>)> {
-    let (x, y) = position(input)?;
+    let (x, y) = bg_position(input)?;
     let size = input
         .try_parse(|i| -> PResult<SizeSpec> {
             i.expect_delim('/')?;

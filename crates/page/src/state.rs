@@ -3493,19 +3493,21 @@ impl DocState {
             return None;
         }
         let content = f.content_box();
-        let chain = vector.hit_test(
+        let hits = vector.hit_test(
             content.width,
             content.height,
             hit.local.x - content.x,
             hit.local.y - content.y,
         );
-        let target = crate::svg::hit_target(&self.doc, hit.node, &chain)?;
-        // `pointer-events: none` on the shape (e.g. `svg * { … }`) leaves
-        // the hit on the `<svg>`.
-        let ignored = self.styles.get(target).is_some_and(|s| {
-            s.pointer_events != lumen_common::style::PointerEvents::Auto || s.inert
-        });
-        (!ignored).then_some(target)
+        // The first that takes the pointer; with none it is the `<svg>`'s.
+        hits.iter().find_map(|h| {
+            let (shape, target) = crate::svg::hit_target(&self.doc, hit.node, &h.ids)?;
+            let taken = self
+                .styles
+                .get(shape)
+                .is_none_or(|s| crate::svg::takes_pointer(s, h));
+            taken.then_some(target)
+        })
     }
 
     /// The viewport's used overflow (CSS Overflow 3 §3.3): the root

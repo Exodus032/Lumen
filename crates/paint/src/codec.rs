@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lumen_common::image::{
-    AnimatedImage, AnimationFrame, DecodedImage, FrameDisposal, MAX_ANIMATION_BYTES, VectorImage,
+    AnimatedImage, AnimationFrame, DecodedImage, FrameDisposal, MAX_ANIMATION_BYTES, ShapeHit,
+    VectorImage,
 };
 use lumen_common::{Error, Result};
 use zune_jpeg::zune_core::bytestream::ZCursor;
@@ -397,16 +398,16 @@ impl VectorImage for Svg {
         self.source_len
     }
 
-    fn hit_test(&self, width: f32, height: f32, x: f32, y: f32) -> Vec<String> {
+    fn hit_test(&self, width: f32, height: f32, x: f32, y: f32) -> Vec<ShapeHit> {
         let Some(inverse) = self.viewport_transform(width, height).invert() else {
             return Vec::new();
         };
         let mut p = tiny_skia::Point::from_xy(x, y);
         inverse.map_points(std::slice::from_mut(&mut p));
-        let mut chain = Vec::new();
-        let mut hit = None;
-        svg_hit_group(self.tree.root(), p, &mut chain, &mut hit);
-        hit.unwrap_or_default()
+        let mut hits = Vec::new();
+        svg_hit_group(self.tree.root(), p, &mut Vec::new(), &mut hits);
+        hits.reverse();
+        hits
     }
 }
 
@@ -451,14 +452,13 @@ impl Svg {
     }
 }
 
-/// Hit test `group`'s children at tree point `p` in paint order (a later
-/// hit is painted above an earlier one): `out` ends up with the topmost
-/// hit's id chain, innermost first. `chain` holds the ancestor group ids.
+/// The hits on `group`'s children at tree point `p`, in paint order.
+/// `chain` holds the ancestor group ids.
 fn svg_hit_group<'a>(
     group: &'a resvg::usvg::Group,
     p: tiny_skia::Point,
     chain: &mut Vec<&'a str>,
-    out: &mut Option<Vec<String>>,
+    out: &mut Vec<ShapeHit>,
 ) {
     use resvg::usvg::Node;
     chain.push(group.id());
@@ -466,33 +466,40 @@ fn svg_hit_group<'a>(
         p.x >= r.left() && p.x <= r.right() && p.y >= r.top() && p.y <= r.bottom()
     };
     for child in group.children() {
-        let own = match child {
+        let mut hit = ShapeHit::default();
+        let id = match child {
             Node::Group(g) => {
                 svg_hit_group(g, p, chain, out);
                 continue;
             }
-            Node::Path(path) => svg_path_hit(path, p).then(|| path.id()),
-            Node::Image(image) => {
-                (image.is_visible() && rect_hit(image.abs_bounding_box())).then(|| image.id())
+            Node::Path(path) => {
+                (hit.fill, hit.stroke) = svg_path_hit(path, p);
+                path.id()
             }
-            Node::Text(text) => rect_hit(text.abs_bounding_box()).then(|| text.id()),
+            Node::Image(image) => {
+                hit.fill = rect_hit(image.abs_bounding_box());
+                hit.image = true;
+                image.id()
+            }
+            Node::Text(text) => {
+                hit.fill = rect_hit(text.abs_bounding_box());
+                text.id()
+            }
         };
-        if let Some(id) = own {
-            let mut ids = vec![id.to_owned()];
-            ids.extend(chain.iter().rev().map(|s| (*s).to_owned()));
-            *out = Some(ids);
+        if hit.fill || hit.stroke {
+            hit.ids.push(id.to_owned());
+            let groups = chain.iter().rev().map(|s| (*s).to_owned());
+            hit.ids.extend(groups);
+            out.push(hit);
         }
     }
     chain.pop();
 }
 
-/// Whether the painted fill or stroke of `path` covers tree point `p`.
-fn svg_path_hit(path: &resvg::usvg::Path, p: tiny_skia::Point) -> bool {
-    if !path.is_visible() {
-        return false;
-    }
+/// Whether tree point `p` is in the area of `path`, on its stroke.
+fn svg_path_hit(path: &resvg::usvg::Path, p: tiny_skia::Point) -> (bool, bool) {
     let Some(inverse) = path.abs_transform().invert() else {
-        return false;
+        return (false, false);
     };
     let mut local = p;
     inverse.map_points(std::slice::from_mut(&mut local));
@@ -506,30 +513,25 @@ fn svg_path_hit(path: &resvg::usvg::Path, p: tiny_skia::Point) -> bool {
             .chain(closing.map(|[a, b]| (a, b)))
             .collect::<Vec<_>>()
     };
-    if let Some(fill) = path.fill() {
-        let mut winding = 0i32;
-        for (line, _) in &polylines {
-            for (a, b) in edges(line, true) {
-                winding += crossing(a, b, local);
-            }
-        }
-        let inside = match fill.rule() {
-            resvg::usvg::FillRule::NonZero => winding != 0,
-            resvg::usvg::FillRule::EvenOdd => winding % 2 != 0,
-        };
-        if inside {
-            return true;
+    let mut winding = 0i32;
+    for (line, _) in &polylines {
+        for (a, b) in edges(line, true) {
+            winding += crossing(a, b, local);
         }
     }
-    if let Some(stroke) = path.stroke() {
+    let inside = match path.fill().map(|f| f.rule()) {
+        Some(resvg::usvg::FillRule::EvenOdd) => winding % 2 != 0,
+        _ => winding != 0,
+    };
+    let on_stroke = path.stroke().is_some_and(|stroke| {
         let half = stroke.width().get() / 2.0;
-        return polylines.iter().any(|(line, closed)| {
+        polylines.iter().any(|(line, closed)| {
             edges(line, *closed)
                 .into_iter()
                 .any(|(a, b)| segment_distance(a, b, local) <= half)
-        });
-    }
-    false
+        })
+    });
+    (inside, on_stroke)
 }
 
 /// `path`'s subpaths as polylines (curves subdivided), each with whether

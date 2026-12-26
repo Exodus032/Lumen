@@ -774,6 +774,19 @@ impl AnimatedImage {
     }
 }
 
+/// A shape of a [`VectorImage`] under a point.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShapeHit {
+    /// The `id`s of the shape and its ancestor groups (`<g>`, `<use>`),
+    /// innermost first, empty for unnamed ones.
+    pub ids: Vec<String>,
+    /// The point is in its area, on its outline; painted or not.
+    pub fill: bool,
+    pub stroke: bool,
+    /// An image: there is no paint to ask about.
+    pub image: bool,
+}
+
 /// A resolution-independent image, rendered on demand by the rasterizer
 /// (which caches renders within a fixed byte budget).
 pub trait VectorImage: Send + Sync {
@@ -802,12 +815,9 @@ pub trait VectorImage: Send + Sync {
         None
     }
 
-    /// The `id`s of the topmost painted element under `(x, y)` when drawn
-    /// into a `width × height` viewport (same mapping as [`Self::render`]),
-    /// innermost first: the shape's own, then its ancestor groups' (`<g>`,
-    /// `<use>`), empty strings for unnamed ones. Empty when nothing is
-    /// painted there (SVG `pointer-events: visiblePainted`).
-    fn hit_test(&self, width: f32, height: f32, x: f32, y: f32) -> Vec<String> {
+    /// The shapes under `(x, y)` when drawn into a `width × height` viewport
+    /// (same mapping as [`Self::render`]), the topmost first, visible or not.
+    fn hit_test(&self, width: f32, height: f32, x: f32, y: f32) -> Vec<ShapeHit> {
         let _ = (width, height, x, y);
         Vec::new()
     }

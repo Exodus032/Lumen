@@ -633,8 +633,12 @@ pub(crate) fn value(doc: &Document, id: NodeId) -> Option<String> {
 /// Store a dirty value and put the caret at its end (a date/time editor
 /// follows the new value again).
 fn store_value(doc: &mut Document, id: NodeId, value: String) {
+    // (The caret stays where the value does.)
+    let same = raw_value(doc, id) == value;
     let state = doc.control_mut(id);
-    state.selection = TextSelection::caret(editing::to_u32(value.len()));
+    if !same {
+        state.selection = TextSelection::caret(editing::to_u32(value.len()));
+    }
     state.value = Some(value);
     state.dirty_value = true;
     if let Some(e) = &mut state.date_edit {

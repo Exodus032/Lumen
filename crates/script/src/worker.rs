@@ -1927,6 +1927,7 @@ pub(crate) fn fetch_module(
                 redirect: Redirect::Follow,
                 integrity: String::new(),
                 referrer_policy: None,
+                referrer: None,
                 keepalive: false,
             };
             let plan = net::plan(&shared.client, &shared.url, request)?;

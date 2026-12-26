@@ -35,6 +35,8 @@ pub(crate) struct ScriptRequest {
     pub integrity: String,
     /// The request's own referrer policy.
     pub referrer_policy: Option<lumen_common::net::ReferrerPolicy>,
+    /// The referrer it names instead of the page (empty: none).
+    pub referrer: Option<String>,
     /// It outlives the document.
     pub keepalive: bool,
 }
@@ -112,19 +114,6 @@ fn forbidden_header(name: &str) -> bool {
     FORBIDDEN_HEADERS.contains(&n.as_str()) || n.starts_with("proxy-") || n.starts_with("sec-")
 }
 
-fn parse_method(m: &str) -> Option<Method> {
-    Some(match m.to_ascii_uppercase().as_str() {
-        "GET" => Method::Get,
-        "HEAD" => Method::Head,
-        "POST" => Method::Post,
-        "PUT" => Method::Put,
-        "DELETE" => Method::Delete,
-        "PATCH" => Method::Patch,
-        "OPTIONS" => Method::Options,
-        _ => return None,
-    })
-}
-
 /// `Response.type`.
 pub(crate) fn type_name(tainting: Tainting) -> &'static str {
     match tainting {
@@ -168,7 +157,7 @@ pub(crate) fn plan(client: &Client, base: &Url, req: ScriptRequest) -> Result<Re
         ));
     }
     let method =
-        parse_method(&req.method).ok_or_else(|| format!("unsupported method '{}'", req.method))?;
+        Method::named(&req.method).ok_or_else(|| format!("unsupported method '{}'", req.method))?;
     let no_cors = req.mode == Mode::NoCors;
     if no_cors && !matches!(method, Method::Get | Method::Head | Method::Post) {
         return Err(format!(
@@ -193,6 +182,16 @@ pub(crate) fn plan(client: &Client, base: &Url, req: ScriptRequest) -> Result<Re
     request.keepalive = req.keepalive;
     if let Some(policy) = req.referrer_policy {
         request.referrer_policy = policy;
+    }
+    match req.referrer.as_deref() {
+        Some("") => request.referrer = None,
+        Some(other) => {
+            // (Another page of its origin.)
+            let own = Url::parse(other).ok();
+            let same = |u: &Url| u.origin() == client.url.origin();
+            request.referrer = own.filter(same).or(request.referrer);
+        }
+        None => {}
     }
     if let (Some(integrity), _) = Integrity::parse(&req.integrity) {
         request.set_integrity(integrity.into());
@@ -331,6 +330,7 @@ mod tests {
             redirect: Redirect::Follow,
             integrity: String::new(),
             referrer_policy: None,
+            referrer: None,
             keepalive: false,
         }
     }

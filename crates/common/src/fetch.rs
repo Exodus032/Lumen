@@ -525,6 +525,7 @@ pub fn method_name(method: Method) -> &'static str {
         Method::Delete => "DELETE",
         Method::Patch => "PATCH",
         Method::Options => "OPTIONS",
+        Method::Other(name) => name,
     }
 }
 
@@ -615,6 +616,10 @@ pub fn visible_headers(
     let mut shown = shown.into_iter();
     let mut headers = headers;
     headers.retain(|_| shown.next().unwrap_or(false));
+    // (Script sees the bytes of a value, each as a character.)
+    for (_, value) in headers.iter_mut().filter(|(_, v)| !v.is_ascii()) {
+        *value = value.bytes().map(char::from).collect();
+    }
     headers
 }
 

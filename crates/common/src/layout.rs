@@ -1121,7 +1121,7 @@ impl LayoutTree {
         let f = &self.fragments[i];
         if f.node.is_none()
             || f.style.visibility != Visibility::Visible
-            || f.style.pointer_events != PointerEvents::Auto
+            || f.style.pointer_events == PointerEvents::None
             || f.style.inert
         {
             return None;

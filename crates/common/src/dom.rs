@@ -2093,14 +2093,14 @@ impl Document {
     pub fn resolve_url(&self, href: &str) -> Option<Url> {
         let base = self.base_url();
         if self.encoding == crate::charset::UTF_8 {
-            return base.join(href.trim()).ok();
+            return base.join(href).ok();
         }
         Url::options()
             .base_url(Some(&base))
             .encoding_override(Some(&|query| {
                 crate::charset::encode_query(self.encoding, query)
             }))
-            .parse(href.trim())
+            .parse(href)
             .ok()
     }
 

@@ -431,6 +431,10 @@ impl StyleEngine for CssEngine {
         Ok(media::parse_media_str(query).matches(media))
     }
 
+    fn source_size(&self, sizes: &str, media: &MediaContext) -> Option<f32> {
+        media::source_size(sizes, media)
+    }
+
     fn supports(&self, condition: &str) -> Option<bool> {
         Some(media::supports_str(condition))
     }
@@ -442,7 +446,7 @@ impl StyleEngine for CssEngine {
     fn parse_color(&self, text: &str, current: Color) -> Option<(Color, Option<ColorOrigin>)> {
         let spec = Parser::new(text).parse_entirely(values::parse_color).ok()?;
         // (It is for properties of elements only.)
-        if matches!(spec, values::ColorSpec::LightDark(..)) {
+        if spec.is_light_dark() {
             return None;
         }
         Some(spec.resolve_full(current, None, ColorScheme::Light))

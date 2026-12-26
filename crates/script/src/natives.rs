@@ -1338,6 +1338,7 @@ pub(crate) fn script_request(desc: &Object<'_>, destination: Destination) -> Res
         referrer_policy: desc
             .get::<_, Option<String>>("referrerPolicy")?
             .and_then(|p| ReferrerPolicy::parse(&p)),
+        referrer: desc.get("referrer")?,
     })
 }
 
@@ -3732,8 +3733,16 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     def!("origin", |sh| sh.origin().ascii_serialization());
     def!("baseUrl", |sh| sh
         .with_doc(|d| d.base_url().as_str().to_owned()));
-    def!("resolve", |sh, href: String| Nullable(
-        sh.with_doc(|d| d.resolve_url(&href).map(String::from))
+    // (`utf8`: whatever encoding the document is in.)
+    def!("resolve", |sh, href: String, utf8: Opt<bool>| Nullable(
+        sh.with_doc(|d| {
+            if utf8.0 == Some(true) {
+                d.base_url().join(&href).ok()
+            } else {
+                d.resolve_url(&href)
+            }
+            .map(String::from)
+        })
     ));
     def!("quirks", |sh| sh.with_doc(
         |d| d.quirks_mode == lumen_common::dom::QuirksMode::Quirks
@@ -4443,7 +4452,7 @@ pub(crate) fn install_net<'js, R: NetRealm>(
         let body = sh.bodies().borrow_mut().remove(&id).unwrap_or_default();
         match String::from_utf8(body) {
             Ok(s) => s.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(s),
-            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+            Err(e) => encoding_rs::UTF_8.decode(e.as_bytes()).0.into_owned(),
         }
     });
     def!("bodyBytes", |sh,

@@ -215,7 +215,7 @@ impl CanvasBackend {
             return Ok(None);
         };
         let shown = match origin {
-            Some(origin) => css::color_origin(origin),
+            Some(origin) => origin.css_text(),
             None if c.a == 255 => format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b),
             None => css::color(c),
         };
@@ -268,7 +268,7 @@ impl CanvasBackend {
             Some("small-caps") => "small-caps",
             _ => "normal",
         };
-        let size = css::cnum(style.font_size);
+        let size = lumen_common::style::color_number(style.font_size);
         Some(vec![
             format!("{slanted}{bold}"),
             format!("{size}px {families}"),
@@ -374,7 +374,10 @@ fn length(text: &str) -> Option<String> {
     }
     let value = number.parse::<f32>().ok().filter(|v| v.is_finite())?;
     let unit = if known { &*unit } else { "px" };
-    Some(format!("{}{unit}", css::cnum(value)))
+    Some(format!(
+        "{}{unit}",
+        lumen_common::style::color_number(value)
+    ))
 }
 
 /// Build `C` for a document realm.

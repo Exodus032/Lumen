@@ -106,7 +106,11 @@ class Lumen(popups.Lumen):
         super().__init__(exe, work)
         self.shot = work / "shot.png"
         popups.SIZE = VIEW
-        super().open(BASE + "/common/blank.html")
+        try:
+            super().open(BASE + "/common/blank.html")
+        except BaseException:
+            self.quit()
+            raise
         self.top = None
 
     def ask(self, cmd, prefix):
