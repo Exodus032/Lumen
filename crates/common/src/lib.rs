@@ -79,6 +79,7 @@ pub mod hash;
 pub mod image;
 pub mod integrity;
 pub mod layout;
+pub mod lookup;
 pub mod mathfont;
 pub mod matrix;
 pub mod media;

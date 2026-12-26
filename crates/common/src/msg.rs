@@ -1124,6 +1124,9 @@ pub enum EngineEvent {
     /// Whether the document or one in it listens to `beforeunload`. Sent only
     /// on change; a new document starts without.
     Guarded(bool),
+    /// The user typed or chose something in the document or one in it, which
+    /// a reload would lose. Sent once per document.
+    Entered,
     /// The tab opened by the event after this one starts with this
     /// `sessionStorage`, a copy of the opener's.
     CopiedSession(SessionStorage),

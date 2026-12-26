@@ -1157,6 +1157,7 @@ impl Engine {
             EngineEvent::CopiedSession(_)
             | EngineEvent::NextWindow { .. }
             | EngineEvent::OpenPopup { .. } => self.emit(event),
+            EngineEvent::Entered => self.note_entry(),
             // Only of windows.
             EngineEvent::CloseWindow
             | EngineEvent::FocusWindow

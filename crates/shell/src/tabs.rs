@@ -270,6 +270,8 @@ pub struct Tab {
     sleeping: Option<SleepingWindow>,
     /// The page wants to be asked before it is left.
     guarded: bool,
+    /// The user entered something there ([`EngineEvent::Entered`]).
+    entered: bool,
     before: Option<Box<Before>>,
     closing: Option<Closing>,
     /// The page let its tab go, as the whole window closes.
@@ -340,6 +342,7 @@ impl Tab {
             next_window: None,
             sleeping: None,
             guarded: false,
+            entered: false,
             before: None,
             closing: None,
             let_go: false,
@@ -460,6 +463,7 @@ impl Tab {
         self.pending = Pending::None;
         self.internal = false;
         self.guarded = false;
+        self.entered = false;
         self.before = None;
         self.closing = None;
     }
@@ -2332,7 +2336,7 @@ impl TabManager {
                 } else {
                     t.hidden_since
                 },
-                audible: t.audible || capture_use::of(t.id).any() || rtc::in_use(t.id),
+                needed: t.audible || t.entered || capture_use::of(t.id).any() || rtc::in_use(t.id),
                 family: t.family,
             })
             .collect()
@@ -2398,6 +2402,10 @@ impl TabManager {
             }
             EngineEvent::Guarded(guarded) => {
                 t.guarded = guarded;
+                return false;
+            }
+            EngineEvent::Entered => {
+                t.entered = true;
                 return false;
             }
             EngineEvent::CopiedSession(storage) => {
@@ -2494,6 +2502,7 @@ impl TabManager {
             EngineEvent::LoadStarted { .. }
             | EngineEvent::Stayed
             | EngineEvent::Guarded(_)
+            | EngineEvent::Entered
             | EngineEvent::CopiedSession(_)
             | EngineEvent::NextWindow { .. }
             | EngineEvent::CloseAnswer(_) => unreachable!("handled above"),
@@ -2546,6 +2555,7 @@ impl TabManager {
                     t.icon = None;
                     t.icon_wanted = None;
                     t.guarded = false;
+                    t.entered = false;
                 }
                 t.pending_visit = Some(url);
                 true
@@ -4260,6 +4270,15 @@ mod tests {
         h.open("https://bg.test/", OpenMode::Background);
         assert!(!h.mgr.tabs()[5].is_live());
         assert_eq!(h.spawner.spawns.load(Ordering::SeqCst), 6);
+
+        // What the user entered keeps its tab, until it shows another page.
+        page_event(&mut h, 0, EngineEvent::Entered);
+        for i in [3, 4, 2] {
+            h.activate(i);
+            h.loaded();
+        }
+        let live: Vec<bool> = h.mgr.tabs()[..5].iter().map(Tab::is_live).collect();
+        assert_eq!(live, [true, false, true, false, true]);
     }
 
     #[test]
