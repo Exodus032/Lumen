@@ -12,6 +12,8 @@ use lumen_common::autofill::{
     AutofillCommand, AutofillEvent, AutofillQuery, DatalistOption, Fill, LoginRole,
     SubmittedCredential, SubmittedForm, Trigger,
 };
+use lumen_common::csp::{Csp, CspText, Digest, Directive, FetchCheck, PolicyText, ViolationText};
+use lumen_common::dom::NodeId;
 use lumen_common::forms::{FileData, InputType, SelectedFile};
 use lumen_common::geom::{EdgeSizes, Point, Rect, Size};
 use lumen_common::msg::*;
@@ -703,3 +705,275 @@ choice!(a11y::Action {
     3 => ScrollIntoView,
     4 => Select(a, b),
 });
+
+// --- who asks, and with what policies ----------------------------------------
+
+record!(PolicyText {
+    text,
+    url,
+    report_only,
+    meta,
+    since
+});
+record!(CspText {
+    policies,
+    from_header,
+    status
+});
+record!(ViolationText {
+    policy,
+    directive,
+    blocked,
+    sample,
+    source,
+    element,
+    message
+});
+
+/// The policies travel as text; the violations come back apart
+/// ([`ViolationText`]).
+impl Wire for Csp {
+    fn put(&self, to: &mut Put<'_>) {
+        self.to_text().put(to);
+    }
+    fn get(from: &mut Get<'_>) -> Result<Csp> {
+        Csp::from_text(&Wire::get(from)?).ok_or(Malformed)
+    }
+}
+
+record!(Source {
+    origin,
+    csp,
+    form,
+    referrer,
+    sandbox,
+    gesture
+});
+choice!(Initiator { 0 => Browser, 1 => LocalFile, 2 => Origin(a) });
+record!(Client {
+    url,
+    initiator,
+    top_level,
+    cross_site_ancestor,
+    csp,
+    parser,
+    referrer_policy,
+});
+record!(FramePoint {
+    url,
+    entry,
+    initiator,
+    srcdoc
+});
+
+plain!(Directive {
+    BaseUri,
+    ChildSrc,
+    ConnectSrc,
+    DefaultSrc,
+    FontSrc,
+    FormAction,
+    FrameAncestors,
+    FrameSrc,
+    ImgSrc,
+    ManifestSrc,
+    MediaSrc,
+    ObjectSrc,
+    ScriptSrc,
+    ScriptSrcAttr,
+    ScriptSrcElem,
+    StyleSrc,
+    StyleSrcAttr,
+    StyleSrcElem,
+    WorkerSrc,
+});
+
+impl Wire for Digest {
+    fn put(&self, to: &mut Put<'_>) {
+        to.out.str(&format!("sha{}-{}", self.bits(), self.base64()));
+    }
+    fn get(from: &mut Get<'_>) -> Result<Digest> {
+        Digest::parse(from.from.str()?).ok_or(Malformed)
+    }
+}
+
+impl Wire for FetchCheck {
+    fn put(&self, to: &mut Put<'_>) {
+        self.csp.put(to);
+        self.directive.put(to);
+        self.nonce.put(to);
+        self.integrity.put(to);
+        self.parser_inserted.put(to);
+        self.node.map(|n| n.index() as u32).put(to);
+        self.parser_position().put(to);
+        self.source.put(to);
+    }
+    fn get(from: &mut Get<'_>) -> Result<FetchCheck> {
+        let mut check = FetchCheck::new(Wire::get(from)?, Wire::get(from)?);
+        check.nonce = Wire::get(from)?;
+        check.integrity = Wire::get(from)?;
+        check.parser_inserted = Wire::get(from)?;
+        let node: Option<u32> = Wire::get(from)?;
+        check.node = node.map(|n| NodeId::from_index(n as usize));
+        let parser = Wire::get(from)?;
+        check.source = Wire::get(from)?;
+        Ok(check.at_position(parser))
+    }
+}
+
+/// A request as an engine makes it. Its `integrity` and `divert` stay there:
+/// the engine asks those itself.
+impl Wire for Request {
+    fn put(&self, to: &mut Put<'_>) {
+        // (Without `..`: a new field has to be thought about.)
+        let Request {
+            url,
+            method,
+            headers,
+            body,
+            destination,
+            referrer,
+            referrer_policy,
+            cache,
+            mode,
+            credentials,
+            initiator,
+            unsafe_request,
+            redirect,
+            top_level,
+            cross_site_ancestor,
+            sandboxed,
+            checks,
+            integrity: _,
+            keepalive,
+            to_file,
+            divert: _,
+        } = self;
+        url.put(to);
+        method.put(to);
+        headers.put(to);
+        to.out.bool(body.is_some());
+        if let Some(body) = body {
+            put_bytes(body, to);
+        }
+        destination.put(to);
+        referrer.put(to);
+        referrer_policy.put(to);
+        cache.put(to);
+        mode.put(to);
+        credentials.put(to);
+        initiator.put(to);
+        unsafe_request.put(to);
+        redirect.put(to);
+        top_level.put(to);
+        cross_site_ancestor.put(to);
+        sandboxed.put(to);
+        checks.put(to);
+        keepalive.put(to);
+        to_file.put(to);
+    }
+    fn get(from: &mut Get<'_>) -> Result<Request> {
+        let mut request = Request::get(Wire::get(from)?, Destination::Other);
+        request.method = Wire::get(from)?;
+        request.headers = Wire::get(from)?;
+        request.body = match from.from.bool()? {
+            true => Some(get_bytes(from)?),
+            false => None,
+        };
+        request.destination = Wire::get(from)?;
+        request.referrer = Wire::get(from)?;
+        request.referrer_policy = Wire::get(from)?;
+        request.cache = Wire::get(from)?;
+        request.mode = Wire::get(from)?;
+        request.credentials = Wire::get(from)?;
+        request.initiator = Wire::get(from)?;
+        request.unsafe_request = Wire::get(from)?;
+        request.redirect = Wire::get(from)?;
+        request.top_level = Wire::get(from)?;
+        request.cross_site_ancestor = Wire::get(from)?;
+        request.sandboxed = Wire::get(from)?;
+        request.checks = Wire::get(from)?;
+        request.keepalive = Wire::get(from)?;
+        request.to_file = Wire::get(from)?;
+        Ok(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use lumen_common::Url;
+
+    use super::*;
+    use crate::wire::{Origins, decode, encode};
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn requests_keep_who_asks_and_what_is_allowed() {
+        let origins = (Origins::new(false), Origins::new(true));
+        let page = url("https://a.test/page");
+        let headers = [(
+            "content-security-policy".to_owned(),
+            "img-src https://img.test; sandbox allow-scripts".to_owned(),
+        )];
+        let csp = Arc::new(Csp::of_response(&headers, &page, 200).unwrap());
+        let mut client = Client::top(page.clone());
+        client.set_policies(Some(csp.clone()));
+        let mut request =
+            Request::from_client(url("https://img.test/a.png"), Destination::Image, &client);
+        request.body = Some(vec![1, 2, 3]);
+        request.headers.push(("x".into(), "y".into()));
+        let there: Request = decode(&encode(&request, &origins.0), &origins.1).unwrap();
+        assert_eq!(there.url, request.url);
+        assert_eq!(there.body, request.body);
+        assert_eq!(there.headers, request.headers);
+        assert_eq!(there.top_level, request.top_level);
+        assert_eq!(there.checks.len(), request.checks.len());
+        assert!(!there.checks.is_empty());
+        // The copy decides as the original does, and tells what it refused.
+        let check = &there.checks[0];
+        assert!(check.allows(&url("https://img.test/b.png"), None));
+        assert!(!check.allows(&url("https://evil.test/b.png"), None));
+        assert_eq!(check.csp.sandbox(), csp.sandbox());
+        let found = check.csp.take_text();
+        assert_eq!(found.len(), 1);
+        let found: Vec<ViolationText> = decode(&encode(&found, &origins.1), &origins.0).unwrap();
+        csp.violated(found);
+        let (_, violations) = csp.take();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].blocked, "https://evil.test/b.png");
+    }
+
+    #[test]
+    fn input_and_history_arrive_as_they_are() {
+        let origins = Origins::new(true);
+        let events = vec![
+            InputEvent::MouseDown {
+                pos: Point::new(1.5, 2.0),
+                button: MouseButton::Right,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    ..Modifiers::default()
+                },
+            },
+            InputEvent::KeyDown(KeyEvent {
+                key: Key::Named(NamedKey::F(5)),
+                modifiers: Modifiers::default(),
+                repeat: true,
+            }),
+            InputEvent::Text('\u{1F600}'),
+        ];
+        let there: Vec<InputEvent> = decode(&encode(&events, &origins), &origins).unwrap();
+        assert_eq!(there, events);
+        let icon = SiteIcon::new(2, 1, vec![9; 8]).unwrap();
+        let mut bytes = encode(&icon, &origins);
+        assert_eq!(decode::<SiteIcon>(&bytes, &origins), Ok(icon));
+        // A size that its pixels do not have.
+        bytes[0] = 3;
+        assert!(decode::<SiteIcon>(&bytes, &origins).is_err());
+    }
+}

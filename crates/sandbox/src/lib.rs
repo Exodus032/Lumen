@@ -7,6 +7,8 @@
 //!   The helper is this program again, started with [`HELPER_ARG`]; what it
 //!   does is up to the crates that own the decoders (`remote` modules of
 //!   lumen-paint, lumen-text and lumen-media).
+//! - [`partner`]: a process with the same few rights that talks on its own
+//!   account (page engines, lumen-site).
 //! - [`channel`]: how both sides talk: length-checked frames over pipes, and
 //!   one block of shared memory for pixels.
 //! - [`wire`]: typed, bounds-checked fields inside a frame.
@@ -26,6 +28,8 @@ pub mod channel;
 #[cfg(windows)]
 pub mod harden;
 #[cfg(windows)]
+pub mod partner;
+#[cfg(windows)]
 #[allow(unsafe_code)]
 mod sys;
 
@@ -43,10 +47,19 @@ pub enum Role {
     Video,
     /// Windows' PDF renderer.
     Pdf,
+    /// The page engines of one site (lumen-site). Every site has a process of
+    /// its own.
+    Site,
 }
 
 impl Role {
-    pub const ALL: [Role; 4] = [Role::Pictures, Role::Media, Role::Video, Role::Pdf];
+    pub const ALL: [Role; 5] = [
+        Role::Pictures,
+        Role::Media,
+        Role::Video,
+        Role::Pdf,
+        Role::Site,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -54,6 +67,7 @@ impl Role {
             Role::Media => "media",
             Role::Video => "video",
             Role::Pdf => "pdf",
+            Role::Site => "site",
         }
     }
 

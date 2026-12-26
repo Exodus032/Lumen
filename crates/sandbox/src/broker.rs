@@ -73,8 +73,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// One running helper process.
-struct Helper {
-    process: Contained,
+pub(crate) struct Helper {
+    pub(crate) process: Contained,
     control: Mutex<File>,
     /// The questions under way, and at which look they were asked.
     asked: Mutex<Vec<(u64, u64)>>,
@@ -85,7 +85,7 @@ struct Helper {
 }
 
 impl Helper {
-    fn start(program: &Path, role: Role) -> io::Result<Helper> {
+    pub(crate) fn start(program: &Path, role: Role) -> io::Result<Helper> {
         static COUNT: AtomicU64 = AtomicU64::new(0);
         let (theirs, ours) = sys::pipe()?;
         // One container per process: they have nothing in common.
@@ -120,6 +120,12 @@ impl Helper {
 
     /// Start a thread over there that answers.
     fn converse(&self) -> io::Result<Asker> {
+        let (rx, tx) = self.pipes()?;
+        Ok(Asker::new(rx, tx))
+    }
+
+    /// Start a thread over there with the other ends of these.
+    pub(crate) fn pipes(&self) -> io::Result<(File, File)> {
         let (their_rx, tx) = sys::pipe()?;
         let (rx, their_tx) = sys::pipe()?;
         let mut order = [0; 16];
@@ -127,7 +133,7 @@ impl Helper {
         order[..8].copy_from_slice(&sys::give_pipe(their_rx, process)?.to_le_bytes());
         order[8..].copy_from_slice(&sys::give_pipe(their_tx, process)?.to_le_bytes());
         lock(&self.control).write_all(&order)?;
-        Ok(Asker::new(rx, tx))
+        Ok((rx, tx))
     }
 }
 
