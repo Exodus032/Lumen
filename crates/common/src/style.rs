@@ -1989,6 +1989,13 @@ pub enum ColorSpace {
     Srgb,
     SrgbLinear,
     DisplayP3,
+    DisplayP3Linear,
+    A98Rgb,
+    ProphotoRgb,
+    Rec2020,
+    /// Only with a missing channel (`none`); without one it is `Srgb`.
+    Hsl,
+    Hwb,
     Lab,
     Lch,
     Oklab,
@@ -1999,12 +2006,99 @@ pub enum ColorSpace {
 
 /// A computed color in its own color space (channels as that space's CSS
 /// convention: `lab`/`lch` L 0–100, `oklab`/`oklch` L 0–1, others 0–1;
-/// hues in degrees).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// hues in degrees). A missing channel (`none`) is NaN.
+#[derive(Clone, Copy, Debug)]
 pub struct ColorOrigin {
     pub space: ColorSpace,
     pub channels: [f32; 3],
     pub alpha: f32,
+}
+
+/// (By bits: a missing channel equals a missing one.)
+impl PartialEq for ColorOrigin {
+    fn eq(&self, other: &ColorOrigin) -> bool {
+        self.space == other.space
+            && self.alpha.to_bits() == other.alpha.to_bits()
+            && self.channels.map(f32::to_bits) == other.channels.map(f32::to_bits)
+    }
+}
+
+impl ColorOrigin {
+    /// The color as CSS text, in its own space.
+    pub fn css_text(&self) -> String {
+        let start = match self.space {
+            ColorSpace::Srgb => "color(srgb ",
+            ColorSpace::SrgbLinear => "color(srgb-linear ",
+            ColorSpace::DisplayP3 => "color(display-p3 ",
+            ColorSpace::DisplayP3Linear => "color(display-p3-linear ",
+            ColorSpace::A98Rgb => "color(a98-rgb ",
+            ColorSpace::ProphotoRgb => "color(prophoto-rgb ",
+            ColorSpace::Rec2020 => "color(rec2020 ",
+            ColorSpace::XyzD50 => "color(xyz-d50 ",
+            ColorSpace::XyzD65 => "color(xyz-d65 ",
+            ColorSpace::Hsl => "hsl(",
+            ColorSpace::Hwb => "hwb(",
+            ColorSpace::Lab => "lab(",
+            ColorSpace::Lch => "lch(",
+            ColorSpace::Oklab => "oklab(",
+            ColorSpace::Oklch => "oklch(",
+        };
+        let percent = matches!(self.space, ColorSpace::Hsl | ColorSpace::Hwb);
+        let mut s = String::with_capacity(40);
+        s.push_str(start);
+        for (i, &c) in self.channels.iter().enumerate() {
+            if i > 0 {
+                s.push(' ');
+            }
+            if c.is_nan() {
+                s.push_str("none");
+            } else {
+                s.push_str(&color_number(c));
+                if percent && i > 0 {
+                    s.push('%');
+                }
+            }
+        }
+        if self.alpha.is_nan() {
+            s.push_str(" / none");
+        } else if self.alpha != 1.0 {
+            s.push_str(" / ");
+            s.push_str(&color_number(self.alpha));
+        }
+        s.push(')');
+        s
+    }
+}
+
+/// Number formatting for color channels, like Blink: six significant
+/// digits, fixed notation for decimal exponents −6…5, scientific with five
+/// decimals otherwise (`1.00000e-7`, `1.23457e+6`).
+pub fn color_number(v: f32) -> String {
+    if !v.is_finite() || v == 0.0 {
+        return "0".into();
+    }
+    let exp = v.abs().log10().floor() as i32;
+    if (-6..=5).contains(&exp) {
+        let decimals = (5 - exp).max(0) as usize;
+        let s = format!("{v:.decimals$}");
+        if let Some((int, frac)) = s.split_once('.') {
+            let frac = frac.trim_end_matches('0');
+            return if frac.is_empty() {
+                int.to_owned()
+            } else {
+                format!("{int}.{frac}")
+            };
+        }
+        return s;
+    }
+    let s = format!("{v:.5e}");
+    match s.split_once('e') {
+        Some((mantissa, e)) => {
+            let e: i32 = e.parse().unwrap_or(0);
+            format!("{mantissa}e{e:+}")
+        }
+        None => s,
+    }
 }
 
 /// Which computed color property a [`ColorOrigin`] belongs to.
@@ -2110,8 +2204,8 @@ pub enum UserSelect {
     None,
 }
 
-/// `pointer-events`. Every value but `none` (including the SVG keywords)
-/// is `Auto`. `None` elements are skipped by hit testing, so the pointer
+/// `pointer-events`. The SVG keywords are `Auto` for boxes; for shapes they
+/// say which parts count, painted or not. `None` elements are skipped by hit testing, so the pointer
 /// reaches what is painted below them; their descendants are hit when
 /// they set `auto` again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -2119,6 +2213,15 @@ pub enum PointerEvents {
     #[default]
     Auto,
     None,
+    VisiblePainted,
+    VisibleFill,
+    VisibleStroke,
+    Visible,
+    Painted,
+    Fill,
+    Stroke,
+    /// `all` and `bounding-box`.
+    All,
 }
 
 /// `appearance` (also `-webkit-appearance`; phase 3). Initial `None`; the UA
@@ -2320,9 +2423,13 @@ pub enum RadialSize {
 /// colors: `steps − 1` automatic stops after each specified one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GradientInterpolation {
-    /// `in <space> [<method> hue]?` as serialized.
+    /// `in <space> [<method> hue]?` as serialized; empty for the space such
+    /// stops mix in anyway.
     pub text: Arc<str>,
+    /// The painted stops from one declared stop to the next.
     pub steps: u8,
+    /// What the declared stops were unless that is `rgb()`.
+    pub origins: Arc<[Option<ColorOrigin>]>,
 }
 
 /// Geometry of a [`Gradient`].
@@ -4407,6 +4514,13 @@ pub trait StyleEngine: Send + Sync {
         Err(Error::Other(
             "media queries are not supported by this style engine".to_owned(),
         ))
+    }
+
+    /// The width in px a `sizes` attribute states; `None` when no entry of it
+    /// applies.
+    fn source_size(&self, sizes: &str, media: &MediaContext) -> Option<f32> {
+        let _ = (sizes, media);
+        None
     }
 
     /// `CSS.supports(condition)`, evaluated as the engine evaluates

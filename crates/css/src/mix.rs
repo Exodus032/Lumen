@@ -13,10 +13,10 @@ use lumen_common::style::{Color, ColorScheme, TimingFunction};
 
 use crate::keyframes::Keyframe;
 use crate::layers::{PosSpec, SizeSpec};
-use crate::motion::{idle_filter, lerp, lerp_color, lerp_filter};
+use crate::motion::{Share, idle_filter, lerp, lerp_filter, mix_colors};
 use crate::properties::{
-    ClipPathSpec, FilterSpec, LineHeightSpec, PaintSpec, Prop, RadiusSpec, ShadowSpec, Value,
-    WeightSpec,
+    ClipPathSpec, FilterSpec, LineHeightSpec, PaintSpec, Prop, PropName, RadiusSpec, ShadowSpec,
+    Value, ValueCtx, WeightSpec, parse_value_text,
 };
 use crate::sheet::{DeclBlock, OtherTarget};
 use crate::values::{Calc, ColorSpec, Len, LenSpec, Unit};
@@ -126,25 +126,28 @@ pub(crate) fn declared_others(frames: &[Keyframe]) -> Vec<u8> {
     all
 }
 
-/// The value `t` of the way from `a` to `b`; `None` when there is none
-/// between them. `current` stands for `currentColor`.
+/// `a` and `b` mixed by `t`; `None` when there is nothing between them. `current` stands for `currentColor`.
 pub(crate) fn mix(
     a: &Value,
     b: &Value,
-    t: f32,
+    t: Share,
     current: Color,
     scheme: ColorScheme,
 ) -> Option<Value> {
     use Value as V;
+    let sum = t.from + t.to != 1.0;
     let len = |a: &LenSpec, b: &LenSpec| mix_len(a, b, t);
     let num = |a: f32, b: f32| lerp(a, b, t);
     let pos = |a: &PosSpec, b: &PosSpec| mix_pos(a, b, t);
     let color = |a: &ColorSpec, b: &ColorSpec| {
-        let (a, b) = (a.resolve(current, scheme), b.resolve(current, scheme));
-        ColorSpec::Rgba(lerp_color(a, b, t))
+        let of = |c: &ColorSpec| c.resolve_full(current, None, scheme);
+        match mix_colors(of(a), of(b), t) {
+            (c, None) => ColorSpec::Rgba(c),
+            (c, Some(origin)) => ColorSpec::Modern(origin, c),
+        }
     };
     let shadow = |a: &ShadowSpec, b: &ShadowSpec| -> Option<ShadowSpec> {
-        let of = |s: &ShadowSpec| s.color.unwrap_or(ColorSpec::CurrentColor);
+        let of = |s: &ShadowSpec| s.color.clone().unwrap_or(ColorSpec::CurrentColor);
         (a.inset == b.inset).then_some(())?;
         Some(ShadowSpec {
             inset: a.inset,
@@ -174,7 +177,7 @@ pub(crate) fn mix(
     Some(match (a, b) {
         (V::WithText(a, _), b) => return mix(a, b, t, current, scheme),
         (a, V::WithText(b, _)) => return mix(a, b, t, current, scheme),
-        (a, b) if a == b => a.clone(),
+        (a, b) if a == b && !sum => a.clone(),
         (V::Length(a), V::Length(b)) => V::Length(len(a, b)?),
         (V::Number(a), V::Number(b)) => V::Number(num(*a, *b)),
         (V::Integer(a), V::Integer(b)) => V::Integer(num(*a as f32, *b as f32).round() as i32),
@@ -216,6 +219,13 @@ pub(crate) fn mix(
         (V::LineHeight(LineHeightSpec::Len(a)), V::LineHeight(LineHeightSpec::Len(b))) => {
             V::LineHeight(LineHeightSpec::Len(len(a, b)?))
         }
+        (V::Shadows(a), V::Shadows(b)) if sum => {
+            V::Shadows(a.iter().chain(b.iter()).cloned().collect())
+        }
+        (V::Filter(a), V::Filter(b)) if sum => {
+            V::Filter(a.iter().chain(b.iter()).cloned().collect())
+        }
+        (V::AspectRatio(_), V::AspectRatio(_)) if sum => return None,
         (V::Shadows(a), V::Shadows(b)) => V::Shadows(
             (0..a.len().max(b.len()))
                 .map(|i| {
@@ -287,9 +297,26 @@ pub(crate) fn mix(
     })
 }
 
+/// The initial value of `prop` if something mixes with it.
+pub(crate) fn initial(prop: Prop) -> Option<Value> {
+    use Prop as P;
+    let text = match prop {
+        P::BackgroundPositionX | P::BackgroundPositionY => "0%",
+        P::FontWeight => "400",
+        P::TransformOrigin => "50% 50% 0",
+        P::BorderSpacing => "0px",
+        P::ColumnRuleColor => "currentcolor",
+        P::ColumnRuleWidth => "3px",
+        _ => return None,
+    };
+    let ctx = ValueCtx { base: None };
+    let values = parse_value_text(PropName::Long(prop), text, &ctx).ok()?;
+    values.into_iter().find(|(p, _)| *p == prop).map(|(_, v)| v)
+}
+
 /// `None` next to keywords.
-fn mix_len(a: &LenSpec, b: &LenSpec, t: f32) -> Option<LenSpec> {
-    if a == b {
+fn mix_len(a: &LenSpec, b: &LenSpec, t: Share) -> Option<LenSpec> {
+    if a == b && t.from + t.to == 1.0 {
         return Some(a.clone());
     }
     // (Zero is zero in every unit.)
@@ -316,12 +343,12 @@ fn mix_len(a: &LenSpec, b: &LenSpec, t: f32) -> Option<LenSpec> {
         Some(Box::new(Calc::Mul(Box::new(l), Box::new(Calc::Num(share)))))
     };
     Some(LenSpec::Calc(Arc::new(Calc::Add(
-        term(a, 1.0 - t)?,
-        term(b, t)?,
+        term(a, t.from)?,
+        term(b, t.to)?,
     ))))
 }
 
-fn mix_pos(a: &PosSpec, b: &PosSpec, t: f32) -> Option<PosSpec> {
+fn mix_pos(a: &PosSpec, b: &PosSpec, t: Share) -> Option<PosSpec> {
     (a.from_end == b.from_end).then_some(())?;
     Some(PosSpec {
         from_end: a.from_end,
@@ -331,7 +358,7 @@ fn mix_pos(a: &PosSpec, b: &PosSpec, t: f32) -> Option<PosSpec> {
 
 /// Computed `texts` of property `name`: numbers with the same unit and
 /// colors mix when all the rest is the same (`None`: the initial value).
-pub(crate) fn mix_texts(name: &str, a: Option<&str>, b: Option<&str>, t: f32) -> Option<String> {
+pub(crate) fn mix_texts(name: &str, a: Option<&str>, b: Option<&str>, t: Share) -> Option<String> {
     let i = crate::other::find(name)?;
     if !crate::other::OTHERS[usize::from(i)].has_numbers() {
         return None;
@@ -345,6 +372,8 @@ pub(crate) fn mix_texts(name: &str, a: Option<&str>, b: Option<&str>, t: f32) ->
             | "flood-opacity"
             | "shape-image-threshold" => "1",
             "offset-distance" => "0px",
+            "perspective-origin" => "50% 50%",
+            "tab-size" => "8",
             _ if name.starts_with("scroll-margin-") => "0px",
             _ => return None,
         })
@@ -353,7 +382,7 @@ pub(crate) fn mix_texts(name: &str, a: Option<&str>, b: Option<&str>, t: f32) ->
 }
 
 /// [`mix_texts`] of two computed values.
-pub(crate) fn mix_numbers(a: &str, b: &str, t: f32) -> Option<String> {
+pub(crate) fn mix_numbers(a: &str, b: &str, t: Share) -> Option<String> {
     let mut out = String::with_capacity(a.len().max(b.len()));
     let (mut x, mut y) = (a, b);
     loop {
@@ -373,7 +402,7 @@ pub(crate) fn mix_numbers(a: &str, b: &str, t: f32) -> Option<String> {
             () if v == 0.0 && unit != "%" => unit2,
             () => return None,
         };
-        let at = v + (w - v) * f64::from(t);
+        let at = v * f64::from(t.from) + w * f64::from(t.to);
         // (The channels of a color are whole.)
         let whole = out.rfind('(').is_some_and(|k| {
             let name = out[..k].rsplit(|c: char| !c.is_ascii_alphabetic()).next();

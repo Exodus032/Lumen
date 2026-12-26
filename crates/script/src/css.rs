@@ -5,11 +5,11 @@ use lumen_common::envelope::Envelope;
 use lumen_common::geom::Rect;
 use lumen_common::style::{
     BorderImage, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow, ClipPath, Color,
-    ColorOrigin, ColorSlot, ColorSpace, ComputedStyle, Content, ContentDistribution, ContentItem,
-    CornerRadius, CounterChange, DecorationThickness, Display, FilterOp, FontFamily, GridAutoFlow,
-    GridLine, ItemAlignment, LayerGeometry, LayerSize, LengthPercentage, LengthPercentageAuto,
-    LineHeight, MaskImage, ShapeRadius, SvgPaint, TimingFunction, TrackSize, TransformOrigin,
-    VerticalAlign, transform_mat4,
+    ColorOrigin, ColorSlot, ComputedStyle, Content, ContentDistribution, ContentItem, CornerRadius,
+    CounterChange, DecorationThickness, Display, FilterOp, FontFamily, GridAutoFlow, GridLine,
+    ItemAlignment, LayerGeometry, LayerSize, LengthPercentage, LengthPercentageAuto, LineHeight,
+    MaskImage, ShapeRadius, SvgPaint, TimingFunction, TrackSize, TransformOrigin, VerticalAlign,
+    transform_mat4,
 };
 
 pub(crate) use crate::css_defaults::COMPUTED;
@@ -126,74 +126,9 @@ pub(crate) fn color(c: Color) -> String {
 /// keeps `color(srgb 0.5 0 0.5)`, `oklch(…)`, …), else legacy `rgb()`.
 fn color_value(c: Color, origin: Option<ColorOrigin>) -> String {
     match origin {
-        Some(o) => color_origin(o),
+        Some(o) => o.css_text(),
         None => color(c),
     }
-}
-
-/// Number formatting for color channels, like Blink: six significant
-/// digits, fixed notation for decimal exponents −6…5, scientific with five
-/// decimals otherwise (`1.00000e-7`, `1.23457e+6`).
-pub(crate) fn cnum(v: f32) -> String {
-    if !v.is_finite() || v == 0.0 {
-        return "0".into();
-    }
-    let exp = v.abs().log10().floor() as i32;
-    if (-6..=5).contains(&exp) {
-        let decimals = (5 - exp).max(0) as usize;
-        let s = format!("{v:.decimals$}");
-        if let Some((int, frac)) = s.split_once('.') {
-            let frac = frac.trim_end_matches('0');
-            return if frac.is_empty() {
-                int.to_owned()
-            } else {
-                format!("{int}.{frac}")
-            };
-        }
-        return s;
-    }
-    let s = format!("{v:.5e}");
-    match s.split_once('e') {
-        Some((mantissa, e)) => {
-            let e: i32 = e.parse().unwrap_or(0);
-            format!("{mantissa}e{e:+}")
-        }
-        None => s,
-    }
-}
-
-/// The CSS text of a computed color in its own color space.
-pub(crate) fn color_origin(o: ColorOrigin) -> String {
-    let (function, space) = match o.space {
-        ColorSpace::Srgb => ("color", Some("srgb")),
-        ColorSpace::SrgbLinear => ("color", Some("srgb-linear")),
-        ColorSpace::DisplayP3 => ("color", Some("display-p3")),
-        ColorSpace::XyzD50 => ("color", Some("xyz-d50")),
-        ColorSpace::XyzD65 => ("color", Some("xyz-d65")),
-        ColorSpace::Lab => ("lab", None),
-        ColorSpace::Lch => ("lch", None),
-        ColorSpace::Oklab => ("oklab", None),
-        ColorSpace::Oklch => ("oklch", None),
-    };
-    let mut s = String::with_capacity(40);
-    s.push_str(function);
-    s.push('(');
-    if let Some(space) = space {
-        s.push_str(space);
-        s.push(' ');
-    }
-    for (i, c) in o.channels.iter().enumerate() {
-        if i > 0 {
-            s.push(' ');
-        }
-        s.push_str(&cnum(*c));
-    }
-    if o.alpha != 1.0 {
-        s.push_str(" / ");
-        s.push_str(&cnum(o.alpha));
-    }
-    s.push(')');
-    s
 }
 
 /// One color property (with its own color space, if any).
@@ -2331,7 +2266,8 @@ fn gradient(g: &lumen_common::style::Gradient) -> String {
         } => {
             out.push_str("radial-gradient(");
             let mut shape_size = Vec::new();
-            if shape == RadialShape::Circle {
+            // (One length says so.)
+            if shape == RadialShape::Circle && !matches!(size, RadialSize::Explicit(..)) {
                 shape_size.push("circle".to_owned());
             }
             match size {
@@ -2353,7 +2289,7 @@ fn gradient(g: &lumen_common::style::Gradient) -> String {
             }
         }
     }
-    if let Some(i) = &g.interpolation {
+    if let Some(i) = g.interpolation.as_ref().filter(|i| !i.text.is_empty()) {
         match head.first_mut() {
             Some(h) => *h = format!("{h} {}", i.text),
             None => head.push(i.text.to_string()),
@@ -2367,12 +2303,20 @@ fn gradient(g: &lumen_common::style::Gradient) -> String {
     let steps = g.interpolation.as_ref().map_or(1, |i| usize::from(i.steps));
     let mut hints = g.hints.iter().peekable();
     for (i, stop) in g.stops.iter().step_by(steps).enumerate() {
+        let mixed = g.interpolation.as_ref();
+        let color = color_value(stop.color, mixed.and_then(|m| m.origins[i]));
         head.push(match stop.position {
-            Some(p) => format!("{} {}", color(stop.color), at(p)),
-            None => color(stop.color),
+            Some(p) => format!("{color} {}", at(p)),
+            None => color,
         });
         if let Some((_, p)) = hints.next_if(|h| h.0 == i) {
             head.push(at(*p));
+        }
+        // (With steps between the stops, a hint is the place of the middle one.)
+        if steps > 1
+            && let Some(p) = g.stops.get(i * steps + steps / 2).and_then(|s| s.position)
+        {
+            head.push(at(p));
         }
     }
     out.push_str(&head.join(", "));
@@ -2624,12 +2568,14 @@ mod tests {
             channels,
             alpha,
         };
+        use lumen_common::style::{ColorSpace, color_number};
+        let text = |o: ColorOrigin| o.css_text();
         assert_eq!(
-            color_origin(origin(ColorSpace::Srgb, [0.5, 0.0, 0.5], 1.0)),
+            text(origin(ColorSpace::Srgb, [0.5, 0.0, 0.5], 1.0)),
             "color(srgb 0.5 0 0.5)"
         );
         assert_eq!(
-            color_origin(origin(
+            text(origin(
                 ColorSpace::Oklch,
                 [0.627966, 0.257704, 29.2346],
                 1.0
@@ -2637,24 +2583,24 @@ mod tests {
             "oklch(0.627966 0.257704 29.2346)"
         );
         assert_eq!(
-            color_origin(origin(ColorSpace::DisplayP3, [1.0, 0.0, 0.0], 1.0)),
+            text(origin(ColorSpace::DisplayP3, [1.0, 0.0, 0.0], 1.0)),
             "color(display-p3 1 0 0)"
         );
         assert_eq!(
-            color_origin(origin(ColorSpace::Lab, [50.0, 40.0, 30.0], 0.5)),
+            text(origin(ColorSpace::Lab, [50.0, 40.0, 30.0], 0.5)),
             "lab(50 40 30 / 0.5)"
         );
         assert_eq!(
-            color_origin(origin(ColorSpace::Srgb, [1.0, 0.0, 0.0], 0.75)),
+            text(origin(ColorSpace::Srgb, [1.0, 0.0, 0.0], 0.75)),
             "color(srgb 1 0 0 / 0.75)"
         );
         // Blink channel number formatting.
-        assert_eq!(cnum(1e-7), "1.00000e-7");
-        assert_eq!(cnum(-6.85395e-9), "-6.85395e-9");
-        assert_eq!(cnum(1234567.0), "1.23457e+6");
-        assert_eq!(cnum(0.123_456_79), "0.123457");
-        assert_eq!(cnum(0.000001), "0.000001");
-        assert_eq!(cnum(0.0), "0");
+        assert_eq!(color_number(1e-7), "1.00000e-7");
+        assert_eq!(color_number(-6.85395e-9), "-6.85395e-9");
+        assert_eq!(color_number(1234567.0), "1.23457e+6");
+        assert_eq!(color_number(0.123_456_79), "0.123457");
+        assert_eq!(color_number(0.000001), "0.000001");
+        assert_eq!(color_number(0.0), "0");
 
         // The computed value at the property level.
         let mut s = ComputedStyle {

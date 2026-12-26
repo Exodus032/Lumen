@@ -438,7 +438,7 @@ fn object_fit_text_overflow_and_svg_paint() {
     let s = style(
         doc,
         &[
-            ".cover { object-fit: cover; object-position: right 4px top }
+            ".cover { object-fit: cover; object-position: right 4px top 0% }
            .clip { text-overflow: ellipsis } .icon { fill: currentColor; stroke: url(#g) red }",
         ],
     );

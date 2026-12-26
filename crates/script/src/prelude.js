@@ -268,6 +268,8 @@ I.collect = () => { sweepDirty = sweepAll = true; I.sweep(); };
 // Mutation observers (script-originated mutations).
 // ---------------------------------------------------------------------------
 const observers = I.observers = []; // {mo, target, opts}
+// Observers of subtrees that nodes left, until their callbacks run.
+const left = I.left = new Map(); // node -> [{mo, opts}]
 function interested(type, id, attr) {
   let out = null;
   let anc = null;
@@ -283,9 +285,12 @@ function interested(type, id, attr) {
     }
     (out || (out = [])).push(r);
   }
-  return out;
+  return left.size ? I.interestedStill(type, id, attr, out) : out;
 }
+// The record that a removal and an insertion make together.
+let merged = null;
 function childListRecord(parentId, added, removed, prev, next) {
+  if (merged && merged.id === parentId) { merged.added.push(...added); merged.removed.push(...removed); return; }
   const regs = interested('childList', parentId);
   if (!regs) return;
   I.notify(regs, { type: 'childList', target: wrap(parentId), addedNodes: staticList(added.map(wrap)), removedNodes: staticList(removed.map(wrap)), previousSibling: wrap(prev), nextSibling: wrap(next) });
@@ -313,18 +318,29 @@ function insertNode(parent, node, ref) {
   epoch++;
   sweepDirty = true;
   const from = I.ceDocument && I.ceDocument(nid);
-  const added = N.insert(pid, nid, rid, fragment, report, frameLoaded);
+  // (Ranges follow what they are in; `I.ranges` while there are any.)
+  const ranges = I.ranges;
+  if (ranges) { N.checkInsert(pid, nid, rid); ranges.left(nid, fragment); }
+  const added = N.insert(pid, nid, rid, fragment, report, frameLoaded, observed || ranges ? added => {
+    if (ranges) ranges.entered(pid, added);
+    if (!observed) return;
+    if (moved) childListRecord(nid, [], moved, null, null);
+    else if (oldParent != null) { I.keepWatching(oldParent, [nid]); childListRecord(oldParent, [], [nid], prevSib, nextSib); }
+    childListRecord(pid, added, [], N.prev(added[0]), N.next(added[added.length - 1]));
+  } : null);
   if (weakIds.size) {
     if (N.kept(pid)) promote(tree ? Array.from(tree, w => w[ID]) : [nid]);
     else if (tree || !fragment) joinTrees(parent, node);
   }
   if (I.ceIns && added.length) I.ceIns(pid, added, movedCE, from);
-  if (observed && added.length) {
-    if (moved) childListRecord(nid, [], moved, null, null);
-    else if (oldParent != null) childListRecord(oldParent, [], [nid], prevSib, nextSib);
-    childListRecord(pid, added, [], N.prev(added[0]), N.next(added[added.length - 1]));
-  }
   return node;
+}
+// What `f` does to the children of `id` is one record.
+function together(id, prev, next, f) {
+  if (!observers.length || merged) return f();
+  const m = merged = { id, added: [], removed: [] };
+  try { f(); } finally { merged = null; }
+  if (m.added.length || m.removed.length) childListRecord(id, m.added, m.removed, prev, next);
 }
 function removeNode(node) {
   const id = node[ID];
@@ -332,10 +348,13 @@ function removeNode(node) {
   if (p == null) return;
   let prev = null, next = null;
   if (observers.length) { prev = N.prev(id); next = N.next(id); }
-  const post = I.ceRem ? I.ceRem(p, [id]) : null;
+  const post = I.ceRem ? I.ceRem(p, [id]) : null, doc = I.owners && node.ownerDocument;
+  if (observers.length) I.keepWatching(p, [id]);
+  if (I.ranges) I.ranges.left(id);
   if (node[TREE]) splitTrees.add(node[TREE]);
   if (N.focused() != null) { loadChunk('dom'); I.blurRemoved(id, false); }
   N.remove(id);
+  if (doc) I.own(doc, node);
   if (post) post();
   epoch++;
   sweepDirty = true;
@@ -344,17 +363,18 @@ function removeNode(node) {
 // Replace all children of `id` via native `op` (setText / setInnerHTML …).
 function replaceChildrenWith(id, op) {
   let old = null;
-  if (observers.length) { old = N.childIds(id); old.forEach(wrap); }
+  if (observers.length) { old = N.childIds(id); old.forEach(wrap); I.keepWatching(id, old); }
   const post = I.ceRem ? I.ceRem(id, N.childIds(id)) : null;
   if (N.focused() != null) { loadChunk('dom'); I.blurRemoved(id, true); }
   splitTree(id);
+  if (I.ranges) I.ranges.left(id, true);
   op();
   if (post) post();
   epoch++;
   sweepDirty = true;
   if (I.ceUpgrade) I.ceUpgrade(id);
   if (I.ceIns) { const now = N.childIds(id); if (now.length) I.ceIns(id, now); }
-  if (old) childListRecord(id, N.childIds(id), old, null, null);
+  if (old) { const now = N.childIds(id); if (old.length || now.length) childListRecord(id, now, old, null, null); }
 }
 // Disconnected <img>s whose source changed (`new Image()` preloads) are
 // held until the page dispatches the one `load`/`error` it answers each
@@ -365,38 +385,32 @@ function keepLoading(id) {
   const w = e && (e.s || e.r.deref());
   if (w) loadingImgs.set(id, w);
 }
-function setAttr(id, name, value, cssom = false) {
+function setAttr(id, name, value, cssom = false, ns = '') {
   value = String(value);
-  if (observers.length) {
-    const regs = interested('attributes', id, String(name).toLowerCase());
-    if (regs) I.notify(regs, { type: 'attributes', target: wrap(id), attributeName: String(name).toLowerCase(), oldValue: N.getAttr(id, String(name)) });
-  }
+  if (observers.length) I.attributeRecord(id, String(name), ns);
   const ce = I.ceAttr && I.ceAttr(id, String(name).toLowerCase());
   const media = I.mediaAttr && I.mediaAttr(id, String(name).toLowerCase());
   if (N.setAttr(id, String(name), value, cssom)) keepLoading(id);
-  if (ce) ce(value);
+  if (ce) ce(value, ns);
   if (media) media(value);
   epoch++; labels++;
 }
-function removeAttr(id, name) {
-  if (observers.length) {
-    const old = N.getAttr(id, String(name));
-    const regs = old !== null && interested('attributes', id, String(name).toLowerCase());
-    if (regs) I.notify(regs, { type: 'attributes', target: wrap(id), attributeName: String(name).toLowerCase(), oldValue: old });
-  }
+function removeAttr(id, name, ns = '') {
+  if (observers.length && N.getAttr(id, String(name)) !== null) I.attributeRecord(id, String(name), ns);
   const ce = I.ceAttr && I.ceAttr(id, String(name).toLowerCase());
   const media = I.mediaAttr && I.mediaAttr(id, String(name).toLowerCase());
   if (N.removeAttr(id, String(name))) keepLoading(id);
-  if (ce) ce(null);
+  if (ce) ce(null, ns);
   if (media) media(null);
   epoch++; labels++;
 }
-function setData(id, value) {
+function setData(id, value, at = 0, gone = Infinity, put = 0) {
   if (observers.length) {
     const regs = interested('characterData', id);
     if (regs) I.notify(regs, { type: 'characterData', target: wrap(id), oldValue: N.data(id) });
   }
   N.setData(id, String(value));
+  if (I.ranges) I.ranges.data(id, at, gone, put);
   epoch++; labels++;
 }
 
@@ -413,14 +427,14 @@ const liveHandler = {
     if (typeof k === 'string' && t.namedItem && !(k in t)) { const n = r.namedItem(k); if (n) return n; }
     return readFrom(t, k, r);
   },
-  has(t, k) { const i = toIndex(k); return i >= 0 ? i < t[LIVE]().length : k in t; },
-  ownKeys(t) { return t[LIVE]().map((_, i) => String(i)).concat(Reflect.ownKeys(t)); },
+  has(t, k) { const i = toIndex(k); return i >= 0 ? i < t[LIVE]().length : k in t || (typeof k === 'string' && !!t.namedItem && I.listNames(t).includes(k)); },
+  ownKeys(t) { return t[LIVE]().map((_, i) => String(i)).concat(t.namedItem ? I.listNames(t) : [], Reflect.ownKeys(t)); },
   getOwnPropertyDescriptor(t, k) {
     const i = toIndex(k);
     if (i >= 0) { const ids = t[LIVE](); return i < ids.length ? { value: wrap(ids[i]), enumerable: true, configurable: true, writable: false } : undefined; }
-    return describe(t, k);
+    return describe(t, k) || (typeof k === 'string' && t.namedItem && I.listNames(t).includes(k) ? { value: this.get(t, k, t), enumerable: false, configurable: true, writable: false } : undefined);
   },
-  set(t, k, v) { if (toIndex(k) < 0) t[k] = v; else if (I.setAt) I.setAt(t, k, v); return true; },
+  set(t, k, v) { if (toIndex(k) < 0) t[k] = v; else if (I.setAt) I.setAt(t, k, v); else return false; return true; },
 };
 // `tree`: the list depends on which nodes there are, not on attributes.
 function liveList(proto, query, tree) {
@@ -863,7 +877,18 @@ I.leaving = (type, bubbles, cancelable) => {
   const page = type === 'visibilitychange';
   return (I.listens(G, type) || (page && I.listens(document, type))) && I.dispatchTrusted(page ? 0 : -1, type, bubbles, cancelable, 'plain', {});
 };
+// Elements whose `load` handlers run: what those write into the frame and
+// close is no further load.
+const inLoad = [];
 I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
+  if (type === 'load' && targetId > 0) {
+    if (inLoad.includes(targetId)) return false;
+    inLoad.push(targetId);
+    try { return sendTrusted(targetId, type, bubbles, cancelable, kind, d); } finally { inLoad.pop(); }
+  }
+  return sendTrusted(targetId, type, bubbles, cancelable, kind, d);
+};
+const sendTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
   const target = targetId < 0 ? G : wrap(targetId);
   if (!target) return false;
   let C = Event, init = {};
@@ -982,9 +1007,10 @@ const nid = n => {
 };
 // Convert `append(...nodes)` arguments into one node.
 function convertNodes(nodes) {
-  if (nodes.length === 1 && typeof nodes[0] === 'object' && nodes[0] !== null) return nodes[0];
+  nodes = nodes.map(n => (typeof n === 'object' && n !== null && ID in n ? n : document.createTextNode(String(n))));
+  if (nodes.length === 1) return nodes[0];
   const frag = document.createDocumentFragment();
-  for (const n of nodes) insertNode(frag, typeof n === 'object' && n !== null ? n : document.createTextNode(String(n)), null);
+  for (const n of nodes) insertNode(frag, n, null);
   return frag;
 }
 const isData = k => k === 3 || k === 4 || k === 7 || k === 8;
@@ -1027,7 +1053,7 @@ getters(Node.prototype, {
   previousSibling() { return wrap(N.prev(nid(this))); },
   nextSibling() { return wrap(N.next(nid(this))); },
   isConnected() { return N.connected(nid(this)); },
-  baseURI() { return N.baseUrl(); },
+  baseURI() { return I.owners ? I.baseOf(this) : N.baseUrl(); },
 });
 defineProps(Node.prototype, {
   hasChildNodes() { return N.first(nid(this)) != null; },
@@ -1046,17 +1072,15 @@ defineProps(Node.prototype, {
     return child;
   },
   replaceChild(node, child) {
-    idOf(node);
-    const cid = idOf(child, 2);
-    if (N.parent(cid) !== nid(this)) throw domErr('NotFoundError', 'The node to be replaced is not a child of this node.');
-    if (node === child) return child;
-    const next = N.next(cid);
-    N.checkInsert(this[ID], idOf(node), cid);
-    removeNode(child);
-    insertNode(this, node, next == null ? null : wrap(next));
+    const id = nid(this), cid = idOf(child, 2);
+    node = I.adoptForeign(node);
+    N.checkInsert(id, idOf(node), cid, true);
+    if (node !== child && N.parent(node[ID]) != null) removeNode(node);
+    const next = wrap(N.next(cid));
+    together(id, N.prev(cid), next && next[ID], () => { removeNode(child); insertNode(this, node, next); });
     return child;
   },
-  cloneNode(deep) { const id = nid(this), c = wrap(N.clone(id, !!deep)); I.mediaCloned(c[ID]); if (I.ceUpgrade) I.ceUpgrade(c[ID], id); if (I.owners) I.own(this.ownerDocument, c); return c; },
+  cloneNode(deep) { const id = nid(this); if (N.kind(id) === 9) { loadChunk('dom'); return I.cloneDocument(this, !!deep); } const c = wrap(N.clone(id, !!deep)); I.mediaCloned(c[ID]); if (I.ceUpgrade) I.ceUpgrade(c[ID], id); if (I.owners) I.own(this.ownerDocument, c); return c; },
   // (A node of another document, e.g. a frame's, is never contained:
   // Airbnb asks its font-size probe frame's head about a parent node.)
   contains(other) { return other != null && idOf(other) !== undefined && other[OWNER] === DOCID && N.contains(nid(this), other[ID]); },
@@ -1069,8 +1093,12 @@ const parentNodeMixin = {
     const node = nodes.length ? convertNodes(nodes) : null;
     const id = nid(this);
     if (node) N.checkInsert(id, node[ID], null);
-    replaceChildrenWith(id, () => N.setText(id, ''));
-    if (node) insertNode(this, node, null);
+    const from = node && N.parent(node[ID]);
+    if (from != null && from !== id) removeNode(node);
+    together(id, null, null, () => {
+      replaceChildrenWith(id, () => N.setText(id, ''));
+      if (node) insertNode(this, node, null);
+    });
   },
   querySelector(sel) { const r = N.select(nid(this), String(sel), true); return r.length ? wrap(r[0]) : null; },
   querySelectorAll(sel) { return staticList(wrapAll(N.select(nid(this), String(sel), false))); },
@@ -1084,16 +1112,25 @@ const parentNodeGetters = {
   firstElementChild() { const c = N.elementChildIds(nid(this)); return c.length ? wrap(c[0]) : null; },
   lastElementChild() { const c = N.elementChildIds(nid(this)); return c.length ? wrap(c[c.length - 1]) : null; },
 };
+// The first sibling in a direction that does not move itself.
+const besides = (n, k, nodes) => { do n = n[k]; while (n && nodes.includes(n)); return n; };
 const childNodeMixin = {
-  before(...nodes) { const p = this.parentNode; if (p && nodes.length) insertNode(p, convertNodes(nodes), this); },
-  after(...nodes) { const p = this.parentNode; if (p && nodes.length) insertNode(p, convertNodes(nodes), this.nextSibling); },
+  before(...nodes) {
+    const p = this.parentNode;
+    if (!p || !nodes.length) return;
+    const at = besides(this, 'previousSibling', nodes), node = convertNodes(nodes);
+    insertNode(p, node, at ? at.nextSibling : p.firstChild);
+  },
+  after(...nodes) {
+    const p = this.parentNode;
+    if (p && nodes.length) { const at = besides(this, 'nextSibling', nodes); insertNode(p, convertNodes(nodes), at); }
+  },
   replaceWith(...nodes) {
     const p = this.parentNode;
     if (!p) return;
-    const next = this.nextSibling;
-    const node = nodes.length ? convertNodes(nodes) : null;
-    removeNode(this);
-    if (node) insertNode(p, node, next && next.parentNode === p ? next : null);
+    if (!nodes.length) return removeNode(this);
+    const next = besides(this, 'nextSibling', nodes), node = convertNodes(nodes);
+    if (this.parentNode === p) p.replaceChild(node, this); else insertNode(p, node, next);
   },
   remove() { removeNode(this); },
 };
@@ -1104,7 +1141,7 @@ const siblingGetters = {
 
 class CharacterData extends Node {}
 getters(CharacterData.prototype, Object.assign({
-  data: [function () { return N.data(nid(this)); }, function (v) { setData(nid(this), nstr(v)); }],
+  data: [function () { return N.data(nid(this)); }, function (v) { setData(nid(this), v === null ? '' : v); }],
   length() { return N.data(nid(this)).length; },
 }, siblingGetters));
 defineProps(CharacterData.prototype, Object.assign({
@@ -1182,18 +1219,19 @@ defineProps(Element.prototype, Object.assign({
     const id = nid(this);
     ns = nstr(ns);
     n = String(n);
-    if (ns !== 'http://www.w3.org/1999/xlink' && (ns && !NS.includes(ns) || n.includes(':'))) { loadChunk('xml'); I.checkAttrNS(ns, n); }
+    if (ns !== 'http://www.w3.org/1999/xlink' || n.slice(0, 6) !== 'xlink:') { loadChunk('xml'); I.checkAttrNS(ns, n); }
     const old = N.attrNS(id, ns, n.slice(n.indexOf(':') + 1));
-    setAttr(id, old || n, v);
+    setAttr(id, old || n, v, false, ns);
     if (ns && !old) N.setAttrNS(id, n, ns);
   },
   removeAttribute(n) { removeAttr(nid(this), n); },
-  removeAttributeNS(ns, n) { n = N.attrNS(nid(this), nstr(ns), String(n)); if (n) removeAttr(this[ID], n); },
+  removeAttributeNS(ns, n) { ns = nstr(ns); n = N.attrNS(nid(this), ns, String(n)); if (n) removeAttr(this[ID], n, ns); },
   hasAttribute(n) { return N.getAttr(nid(this), String(n)) !== null; },
   hasAttributeNS(ns, n) { return N.attrNS(nid(this), nstr(ns), String(n)) !== null; },
   hasAttributes() { return N.attrs(nid(this)).length > 0; },
   getAttributeNames() { return N.attrs(nid(this)).filter((_, i) => i % 2 === 0); },
   toggleAttribute(n, force) {
+    N.checkAttrName(n = String(n));
     const has = this.hasAttribute(n);
     if (has && force !== true) { this.removeAttribute(n); return false; }
     if (!has && force !== false) { this.setAttribute(n, ''); return true; }
@@ -1339,18 +1377,13 @@ getters(Document.prototype, Object.assign({
   currentScript() { return wrap(N.currentScript()); },
   defaultView() { return this === document && !frameGone() ? G : null; },
 }, parentNodeGetters));
-const elemName = n => {
-  n = String(n);
-  if (!/^[A-Za-z_:][^\s<>/"'=]*$/.test(n) && !/^[A-Za-z][^\s<>/"'=]*$/.test(n)) throw domErr('InvalidCharacterError', `The tag name provided ('${n}') is not a valid name.`);
-  return n;
-};
 defineProps(Document.prototype, Object.assign({
-  createElement(name) { return wrap(N.createElement(elemName(name), 0)); },
+  createElement(name) { return wrap(N.createElement(String(name), 0)); },
   createElementNS(ns, qname) {
     const k = NS.indexOf(ns);
     qname = String(qname);
     if (k < 0 || qname.includes(':') || (!k && qname !== qname.toLowerCase())) { loadChunk('xml'); return I.createNS(ns, qname); }
-    return wrap(N.createElement(elemName(qname), k));
+    return wrap(N.createElement(qname, k));
   },
   createTextNode(s) { return wrap(N.createText(String(s))); },
   createComment(s) { return wrap(N.createComment(String(s))); },
@@ -1962,7 +1995,9 @@ Object.assign(I, {
   RE: RegExp, reExec: RegExp.prototype.exec,
   dirty(id) { sweepDirty = true; if (id !== undefined) held.push(id); },
   handlerProxy, elementProto, NODE_TRAPS, Comment,
-  loadChunk, lazyLayer, lateOwn, addTimer, addTask,
+  loadChunk, lazyLayer, lateOwn, addTimer, addTask, interested,
+  onAttr: type => { const k = 'on' + type; return Object.getOwnPropertyDescriptor({ get [k]() { return getHandler(this, type); }, set [k](f) { setHandler(this, type, f); } }, k); },
+  listNames: list => (loadChunk('dom'), I.namesOf(list[LIVE]())),
   watch(p) { p.then(null, report); },
 });
 // Media element state lives in the `media` chunk: these stubs load it on the

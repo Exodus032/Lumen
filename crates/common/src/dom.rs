@@ -671,6 +671,8 @@ pub struct Document {
     /// The HTTP status of its response (0: none).
     pub status: u16,
     pub quirks_mode: QuirksMode,
+    /// What its source was in; its links and forms write queries in it.
+    pub encoding: &'static crate::charset::Encoding,
     /// Parsed with scripting on: `<noscript>` is not rendered.
     pub scripting: bool,
     /// `document.contentType`; `None`: `text/html`.
@@ -791,6 +793,7 @@ impl Document {
             referrer_policy: Default::default(),
             status: 0,
             quirks_mode: QuirksMode::NoQuirks,
+            encoding: crate::charset::UTF_8,
             scripting: false,
             content_type: None,
             font_scope: crate::text::FontScope::NONE,
@@ -2273,7 +2276,17 @@ impl Document {
 
     /// Resolve an attribute value such as `href`/`src` against [`Self::base_url`].
     pub fn resolve_url(&self, href: &str) -> Option<Url> {
-        self.base_url().join(href.trim()).ok()
+        let base = self.base_url();
+        if self.encoding == crate::charset::UTF_8 {
+            return base.join(href).ok();
+        }
+        Url::options()
+            .base_url(Some(&base))
+            .encoding_override(Some(&|query| {
+                crate::charset::encode_query(self.encoding, query)
+            }))
+            .parse(href)
+            .ok()
     }
 
     // --- template contents -------------------------------------------------------

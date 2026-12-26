@@ -155,7 +155,7 @@ fn byte_stream_byob_reader() {
            pull(c) {
              if (c.byobRequest) {
                if (served++ < 1) { const v = c.byobRequest.view; const n = Math.min(v.byteLength, 3); v.set([1, 2, 3].slice(0, n)); c.byobRequest.respond(n); }
-               else c.close();
+               else { c.close(); c.byobRequest.respond(0); }
              }
            } });
          const r = rs.getReader({ mode: 'byob' });

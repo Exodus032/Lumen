@@ -729,7 +729,16 @@ fn svg_hit_test_finds_the_topmost_painted_shape() {
     let img = decode(svg).unwrap();
     let v = img.vector.as_ref().unwrap();
     // Drawn at 40×20: twice the viewBox.
-    let hit = |x: f32, y: f32| v.hit_test(40.0, 20.0, x, y);
+    // (Which of fill and stroke is painted is for the page to say.)
+    let hit = |x: f32, y: f32| -> Vec<String> {
+        let shapes = v.hit_test(40.0, 20.0, x, y).into_iter();
+        let mut painted = shapes.filter(|s| match &*s.ids[0] {
+            "ghost" => false,
+            "line" => s.stroke,
+            _ => s.fill,
+        });
+        painted.next().map(|s| s.ids).unwrap_or_default()
+    };
     assert_eq!(hit(10.0, 10.0)[..2], ["dot", "grp"]);
     // Next to the circle: the background rect.
     assert_eq!(hit(16.0, 2.0)[0], "back");

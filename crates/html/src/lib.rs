@@ -73,6 +73,7 @@ impl HtmlParser for Html5everParser {
             rest.any(|p| p.starts_with(tag))
         };
         sink.instructions = scripting && has(b"?") && !has(b"!--?");
+        sink.set_encoding(encoding);
         let mut parser = parse_document(sink, opts);
 
         let mut decoder = encoding.new_decoder_without_bom_handling();

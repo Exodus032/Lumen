@@ -52,8 +52,11 @@ use lumen_common::style::{FontFamily, TextAlign};
 use lumen_common::text::{FontDescriptor, TextSystem};
 
 use crate::keyframes::{ANIMATION_LONGHANDS, Keyframe, TRANSITION_LONGHANDS};
-use crate::motion::{Effect, End, MOp, Motion, MotionProp, MotionValue, Subject, transform_reach};
+use crate::motion::{
+    Effect, End, MOp, Motion, MotionProp, MotionValue, Share, Subject, transform_reach,
+};
 
+use crate::color_fns::Interpolation;
 use crate::customs::{CustomMap, NameSet};
 use crate::deps::{D_SELF, D_SUBTREE, HasAnswers, Invalidation, invalidate};
 use crate::gradient::{KindSpec, RadialSizeSpec};
@@ -2146,7 +2149,7 @@ fn custom_starts(
         let Some(item) = transition_item(items, &p.name) else {
             continue;
         };
-        if crate::mix::mix_numbers(a, b, 0.5).is_none() && !item.discrete {
+        if crate::mix::mix_numbers(a, b, 0.5.into()).is_none() && !item.discrete {
             continue;
         }
         let name = custom_name(&p.name);
@@ -2312,18 +2315,19 @@ fn motion_prop_for(prop: Prop) -> Option<MotionProp> {
 /// The computed value of `prop` in `style`, for transitions and implicit
 /// keyframes.
 fn computed_motion_value(style: &ComputedStyle, prop: MotionProp) -> Option<MotionValue> {
+    let color = |c: Color, slot: ColorSlot| MotionValue::Color(c, style.color_origin(slot));
     Some(match prop {
         MotionProp::Opacity => MotionValue::Opacity(style.opacity),
         MotionProp::Visibility => MotionValue::Visibility(style.visibility),
         MotionProp::Transform => MotionValue::Transform(transform_ops_from_style(style)),
         // (Only known composed; [`Builder::own_motion_value`].)
         MotionProp::Translate | MotionProp::Rotate | MotionProp::Scale => return None,
-        MotionProp::Color => MotionValue::Color(style.color),
-        MotionProp::BackgroundColor => MotionValue::Color(style.background_color),
-        MotionProp::BorderTopColor => MotionValue::Color(style.border_color.top),
-        MotionProp::BorderRightColor => MotionValue::Color(style.border_color.right),
-        MotionProp::BorderBottomColor => MotionValue::Color(style.border_color.bottom),
-        MotionProp::BorderLeftColor => MotionValue::Color(style.border_color.left),
+        MotionProp::Color => color(style.color, ColorSlot::Color),
+        MotionProp::BackgroundColor => color(style.background_color, ColorSlot::BackgroundColor),
+        MotionProp::BorderTopColor => color(style.border_color.top, ColorSlot::BorderTop),
+        MotionProp::BorderRightColor => color(style.border_color.right, ColorSlot::BorderRight),
+        MotionProp::BorderBottomColor => color(style.border_color.bottom, ColorSlot::BorderBottom),
+        MotionProp::BorderLeftColor => color(style.border_color.left, ColorSlot::BorderLeft),
         MotionProp::Width => MotionValue::LengthAuto(style.width),
         MotionProp::Height => MotionValue::LengthAuto(style.height),
         MotionProp::Top => MotionValue::LengthAuto(style.inset.top),
@@ -2364,11 +2368,12 @@ fn computed_motion_value(style: &ComputedStyle, prop: MotionProp) -> Option<Moti
             } else {
                 style.stroke
             };
-            MotionValue::Color(match paint {
+            let c = match paint {
                 SvgPaint::Color(c) => c,
                 SvgPaint::CurrentColor => style.color,
                 SvgPaint::None | SvgPaint::Url => return None,
-            })
+            };
+            MotionValue::Color(c, None)
         }
         MotionProp::StrokeWidth => MotionValue::Number(style.stroke_width.unwrap_or(1.0)),
         MotionProp::Display => MotionValue::Display(style.display),
@@ -2376,8 +2381,10 @@ fn computed_motion_value(style: &ComputedStyle, prop: MotionProp) -> Option<Moti
         MotionProp::WordSpacing => MotionValue::Number(style.word_spacing),
         MotionProp::TextIndent => MotionValue::Length(style.text_indent),
         MotionProp::TextShadow => MotionValue::Shadows(style.text_shadow.clone()),
-        MotionProp::TextDecorationColor => MotionValue::Color(style.text_decoration_color),
-        MotionProp::OutlineColor => MotionValue::Color(style.outline_color),
+        MotionProp::TextDecorationColor => {
+            color(style.text_decoration_color, ColorSlot::TextDecorationColor)
+        }
+        MotionProp::OutlineColor => color(style.outline_color, ColorSlot::OutlineColor),
         MotionProp::OutlineWidth => MotionValue::Number(style.outline_width),
         MotionProp::OutlineOffset => MotionValue::Number(style.outline_offset),
         MotionProp::ObjectPosition => {
@@ -3910,7 +3917,7 @@ impl<'a> Ctx<'a> {
         };
         let between = |name: &str, a: &str, b: &str, t: f32| -> Arc<str> {
             let ends = typed(name, a).zip(typed(name, b));
-            match ends.and_then(|(a, b)| crate::mix::mix_numbers(&a, &b, t)) {
+            match ends.and_then(|(a, b)| crate::mix::mix_numbers(&a, &b, t.into())) {
                 Some(v) => v.into(),
                 None => if t < 0.5 { a } else { b }.into(),
             }
@@ -4426,6 +4433,7 @@ fn compute_typed(
                     f64::from(c.b),
                     f64::from(c.a) / 255.0,
                 ),
+                ColorSpec::Modern(o, _) => o.css_text(),
                 _ => value.trim().to_owned(),
             })
         }
@@ -5691,20 +5699,27 @@ impl<'b, 'a> Builder<'b, 'a> {
             let Some(step) = crate::mix::step(&playing.frames, prop, p, playing.easing, css) else {
                 continue;
             };
-            let own = || {
-                let (value, ..) = w[prop as usize]?;
-                self.specified(prop, value)
+            let own = || match w[prop as usize] {
+                Some((value, ..)) => self.specified(prop, value),
+                None => self.specified(prop, &Value::Wide(Wide::Unset)),
             };
+            let (current, scheme) = (self.parent.color, self.parent.color_scheme);
             let at = |v: Option<(&Value, bool)>| match v {
-                Some((v, _)) => self.specified(prop, v),
+                Some((v, add)) => {
+                    let v = self.specified(prop, v)?;
+                    if !add {
+                        return Some(v);
+                    }
+                    let under = own();
+                    under
+                        .and_then(|u| crate::mix::mix(&u, &v, Share::SUM, current, scheme))
+                        .or(Some(v))
+                }
                 None => own(),
             };
             let (from, to) = (at(step.from), at(step.to));
-            let current = self.parent.color;
             let mixed = match (&from, &to) {
-                (Some(a), Some(b)) => {
-                    crate::mix::mix(a, b, step.t, current, self.parent.color_scheme)
-                }
+                (Some(a), Some(b)) => crate::mix::mix(a, b, step.t.into(), current, scheme),
                 _ => None,
             };
             let hidden = |v: &Option<Value>| matches!(v, Some(Value::Display(Display::None, _)));
@@ -5728,20 +5743,52 @@ impl<'b, 'a> Builder<'b, 'a> {
                 continue;
             };
             let own = || other_winner(matched, i).map(|d| &d.value);
-            let from = step.from.map_or_else(own, |v| Some(v.0));
-            let to = step.to.map_or_else(own, |v| Some(v.0));
+            let inherited = crate::other::OTHERS[usize::from(i)].inherited;
             let text = |v: Option<&OtherValue>| match v {
                 Some(OtherValue::Text(t, _)) => Ok(Some(t.clone())),
+                Some(OtherValue::Wide(w)) => {
+                    let inherit = *w == Wide::Inherit || *w != Wide::Initial && inherited;
+                    let parent = inherit.then(|| self.parent.property_text(name).cloned());
+                    Ok(parent.flatten())
+                }
                 None => Ok(None),
                 _ => Err(()),
             };
-            let mixed = match (text(from), text(to)) {
-                (Ok(a), Ok(b)) => crate::mix::mix_texts(name, a.as_deref(), b.as_deref(), step.t),
+            // A keyframe's value as declared, and as text if it is known.
+            let end = |v: Option<(&OtherValue, bool)>| match v {
+                None => (own().cloned(), text(own())),
+                Some((v, false)) => (Some(v.clone()), text(Some(v))),
+                Some((v, true)) => {
+                    let sum = text(own()).and_then(|a| {
+                        let b = text(Some(v))?;
+                        crate::mix::mix_texts(name, a.as_deref(), b.as_deref(), Share::SUM)
+                            .ok_or(())
+                    });
+                    match sum {
+                        Ok(sum) => {
+                            let sum: Arc<str> = sum.into();
+                            (Some(OtherValue::Text(sum.clone(), None)), Ok(Some(sum)))
+                        }
+                        Err(()) => (Some(v.clone()), text(Some(v))),
+                    }
+                }
+            };
+            let ((from, a), (to, b)) = (end(step.from), end(step.to));
+            let mixed = match (a, b) {
+                (Ok(a), Ok(b)) => {
+                    crate::mix::mix_texts(name, a.as_deref(), b.as_deref(), step.t.into())
+                }
                 _ => None,
             };
             let value = match mixed {
                 Some(t) => Some(OtherValue::Text(t.into(), None)),
-                None => if step.t < 0.5 { from } else { to }.cloned(),
+                None => {
+                    if step.t < 0.5 {
+                        from
+                    } else {
+                        to
+                    }
+                }
             };
             block.others.push(OtherDecl {
                 target: OtherTarget::One(i),
@@ -5752,14 +5799,28 @@ impl<'b, 'a> Builder<'b, 'a> {
         (!block.is_empty()).then_some(block)
     }
 
-    /// `value` with its `var()`s replaced; `None`: a CSS-wide keyword or
-    /// invalid.
+    /// `value` with its `var()`s and CSS-wide keywords replaced (as far as
+    /// something mixes with them); `None`: invalid.
     fn specified(&self, prop: Prop, value: &Value) -> Option<Value> {
         let value = match value {
             Value::Unparsed(u) => self.resolve_unparsed(prop, u, &mut Vec::new())?,
             value => value.clone(),
         };
-        (!matches!(value, Value::Wide(_))).then_some(value)
+        let Value::Wide(w) = value else {
+            return Some(value);
+        };
+        let inherit = w == Wide::Inherit || w != Wide::Initial && prop.inherited();
+        let known = if inherit {
+            match prop {
+                Prop::FontWeight => Some(Value::FontWeight(WeightSpec::Abs(
+                    self.parent.font_weight.0,
+                ))),
+                _ => None,
+            }
+        } else {
+            crate::mix::initial(prop)
+        };
+        Some(known.unwrap_or(Value::Wide(w)))
     }
 
     /// What drives the animations with an `animation-timeline`.
@@ -6412,7 +6473,12 @@ impl<'b, 'a> Builder<'b, 'a> {
                 return self.motion_keyframe_value(prop, mprop, &self.specified(prop, v)?);
             }
             Value::Number(n) if prop == Prop::Opacity => MotionValue::Opacity(n.clamp(0.0, 1.0)),
-            Value::Color(c) => MotionValue::Color(c.resolve(self.s.color, self.s.color_scheme)),
+            Value::Color(c) => {
+                let own = self.s.color_origin(ColorSlot::Color);
+                let (c, origin) = c.resolve_full(self.s.color, own, self.s.color_scheme);
+                MotionValue::Color(c, origin)
+            }
+            Value::Wide(w) => return self.wide_motion_value(prop, mprop, *w),
             Value::Transform(t) => {
                 MotionValue::Transform(self.transform_fn_ops(t.as_deref().unwrap_or(&[])))
             }
@@ -6426,6 +6492,29 @@ impl<'b, 'a> Builder<'b, 'a> {
             },
             _ => return None,
         })
+    }
+
+    /// What a CSS-wide keyword in a keyframe stands for.
+    fn wide_motion_value(&self, prop: Prop, mprop: MotionProp, w: Wide) -> Option<MotionValue> {
+        let inherit = w == Wide::Inherit || w != Wide::Initial && prop.inherited();
+        if mprop.transform_part().is_some_and(|_| !inherit) {
+            return Some(MotionValue::Transform(Vec::new()));
+        }
+        // (Their initial value is `currentcolor`.)
+        let current = matches!(
+            mprop,
+            MotionProp::BorderTopColor
+                | MotionProp::BorderRightColor
+                | MotionProp::BorderBottomColor
+                | MotionProp::BorderLeftColor
+                | MotionProp::OutlineColor
+                | MotionProp::TextDecorationColor
+        );
+        match inherit {
+            true => computed_motion_value(self.parent, mprop),
+            false if current => computed_motion_value(&self.s, MotionProp::Color),
+            false => computed_motion_value(initial_style(), mprop),
+        }
     }
 
     /// A specified transform list as interpolable functions.
@@ -6467,15 +6556,15 @@ impl<'b, 'a> Builder<'b, 'a> {
         match (prop, value) {
             (MotionProp::Opacity, MotionValue::Opacity(v)) => self.s.opacity = v.clamp(0.0, 1.0),
             (MotionProp::Visibility, MotionValue::Visibility(v)) => self.s.visibility = v,
-            (MotionProp::Color, MotionValue::Color(c)) => {
+            (MotionProp::Color, MotionValue::Color(c, origin)) => {
                 self.s.color = c;
-                self.s.set_color_origin(ColorSlot::Color, None);
+                self.s.set_color_origin(ColorSlot::Color, origin);
             }
-            (MotionProp::BackgroundColor, MotionValue::Color(c)) => {
+            (MotionProp::BackgroundColor, MotionValue::Color(c, origin)) => {
                 self.s.background_color = c;
-                self.s.set_color_origin(ColorSlot::BackgroundColor, None);
+                self.s.set_color_origin(ColorSlot::BackgroundColor, origin);
             }
-            (prop, MotionValue::Color(c))
+            (prop, MotionValue::Color(c, origin))
                 if matches!(
                     prop,
                     MotionProp::BorderTopColor
@@ -6491,7 +6580,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                     _ => 3,
                 };
                 *edge(&mut self.s.border_color, i) = c;
-                self.s.set_color_origin(ColorSlot::border(i), None);
+                self.s.set_color_origin(ColorSlot::border(i), origin);
                 self.f.border_color_current[i] = false;
             }
             (MotionProp::Transform, MotionValue::Transform(ops)) => {
@@ -6520,8 +6609,8 @@ impl<'b, 'a> Builder<'b, 'a> {
             (MotionProp::FlexGrow, MotionValue::Number(v)) => self.s.flex_grow = v.max(0.0),
             (MotionProp::RowGap, MotionValue::Length(v)) => self.s.row_gap = length(v),
             (MotionProp::ColumnGap, MotionValue::Length(v)) => self.s.column_gap = length(v),
-            (MotionProp::Fill, MotionValue::Color(c)) => self.s.fill = SvgPaint::Color(c),
-            (MotionProp::Stroke, MotionValue::Color(c)) => self.s.stroke = SvgPaint::Color(c),
+            (MotionProp::Fill, MotionValue::Color(c, _)) => self.s.fill = SvgPaint::Color(c),
+            (MotionProp::Stroke, MotionValue::Color(c, _)) => self.s.stroke = SvgPaint::Color(c),
             (MotionProp::StrokeWidth, MotionValue::Number(v)) => {
                 self.s.stroke_width = Some(v.max(0.0));
             }
@@ -6530,14 +6619,14 @@ impl<'b, 'a> Builder<'b, 'a> {
             (MotionProp::WordSpacing, MotionValue::Number(v)) => self.s.word_spacing = v,
             (MotionProp::TextIndent, MotionValue::Length(v)) => self.s.text_indent = v,
             (MotionProp::TextShadow, MotionValue::Shadows(v)) => self.s.text_shadow = v,
-            (MotionProp::TextDecorationColor, MotionValue::Color(c)) => {
+            (MotionProp::TextDecorationColor, MotionValue::Color(c, origin)) => {
                 self.s.text_decoration_color = c;
                 self.s
-                    .set_color_origin(ColorSlot::TextDecorationColor, None);
+                    .set_color_origin(ColorSlot::TextDecorationColor, origin);
             }
-            (MotionProp::OutlineColor, MotionValue::Color(c)) => {
+            (MotionProp::OutlineColor, MotionValue::Color(c, origin)) => {
                 self.s.outline_color = c;
-                self.s.set_color_origin(ColorSlot::OutlineColor, None);
+                self.s.set_color_origin(ColorSlot::OutlineColor, origin);
             }
             (MotionProp::OutlineWidth, MotionValue::Number(v)) => {
                 self.s.outline_width = v.max(0.0);
@@ -6791,7 +6880,7 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// `-webkit-text-fill-color`) and records its color space.
     fn auto_color(
         &mut self,
-        spec: Option<ColorSpec>,
+        spec: Option<&ColorSpec>,
         slot: ColorSlot,
         scheme: ColorScheme,
     ) -> Option<Color> {
@@ -7462,15 +7551,15 @@ impl<'b, 'a> Builder<'b, 'a> {
             (P::UserSelect, V::UserSelect(u)) => self.s.user_select = *u,
             (P::Appearance, V::Appearance(a)) => self.s.appearance = *a,
             (P::AccentColor, V::AutoColor(c)) => {
-                let resolved = self.auto_color(*c, ColorSlot::AccentColor, scheme);
+                let resolved = self.auto_color(c.as_ref(), ColorSlot::AccentColor, scheme);
                 self.s.accent_color = resolved;
             }
             (P::CaretColor, V::AutoColor(c)) => {
-                let resolved = self.auto_color(*c, ColorSlot::CaretColor, scheme);
+                let resolved = self.auto_color(c.as_ref(), ColorSlot::CaretColor, scheme);
                 self.s.caret_color = resolved;
             }
             (P::TextFillColor, V::AutoColor(c)) => {
-                let resolved = self.auto_color(*c, ColorSlot::TextFillColor, scheme);
+                let resolved = self.auto_color(c.as_ref(), ColorSlot::TextFillColor, scheme);
                 self.s.text_fill_color = resolved;
             }
             (P::ObjectFit, V::ObjectFit(f)) => self.s.object_fit = *f,
@@ -7644,37 +7733,60 @@ impl<'b, 'a> Builder<'b, 'a> {
                 position_y: pos(y),
             },
         };
+        let mut origins = Vec::new();
         let mut stops: Vec<ColorStop> = g
             .stops
             .iter()
-            .map(|s| ColorStop {
-                color: s.color.resolve(self.s.color, scheme),
-                position: s.position.as_ref().map(|p| self.lp(p)),
+            .map(|s| {
+                let own = self.s.color_origin(ColorSlot::Color);
+                let (color, origin) = s.color.resolve_full(self.s.color, own, scheme);
+                origins.push(origin);
+                ColorStop {
+                    color,
+                    position: s.position.as_ref().map(|p| self.lp(p)),
+                }
             })
             .collect();
         let mut hints: Vec<(usize, LengthPercentage)> =
             g.hints.iter().map(|(i, p)| (*i, self.lp(p))).collect();
-        let interpolation = g.interpolation.map(|space| {
+        // `rgb()` colors mix in sRGB, any others in oklab.
+        let modern = origins.iter().any(Option::is_some);
+        let space = match g.interpolation {
+            Some(space) if space.is_srgb() && !modern => None,
+            None if modern => Some(Interpolation::OKLAB),
+            space => space,
+        };
+        let interpolation = space.map(|space| {
             // Mix in `space` at evenly spread automatic stops; the painter
             // interpolates between them in sRGB.
             const STEPS: usize = 16;
-            let mut out = Vec::with_capacity((stops.len() - 1) * STEPS + 1);
-            for w in stops.windows(2) {
-                out.push(w[0]);
-                out.extend((1..STEPS).map(|k| ColorStop {
-                    color: space.mix(w[0].color, w[1].color, k as f32 / STEPS as f32),
-                    position: None,
-                }));
+            let mut steps = 1;
+            if !space.is_srgb() {
+                steps = STEPS;
+                let mut out = Vec::with_capacity((stops.len() - 1) * STEPS + 1);
+                for (w, o) in stops.windows(2).zip(origins.windows(2)) {
+                    let (a, b) = ((w[0].color, o[0]), (w[1].color, o[1]));
+                    out.push(w[0]);
+                    out.extend((1..STEPS).map(|k| ColorStop {
+                        color: space.mix(a, b, k as f32 / STEPS as f32),
+                        position: None,
+                    }));
+                }
+                out.extend(stops.last().copied());
+                // A hint pins the even mix of its pair.
+                for (i, at) in hints.drain(..) {
+                    out[i * STEPS + STEPS / 2].position = Some(at);
+                }
+                stops = out;
             }
-            out.extend(stops.last().copied());
-            // A hint pins the even mix of its pair.
-            for (i, at) in hints.drain(..) {
-                out[i * STEPS + STEPS / 2].position = Some(at);
-            }
-            stops = out;
             GradientInterpolation {
-                text: space.text().into(),
-                steps: STEPS as u8,
+                text: if modern && space == Interpolation::OKLAB {
+                    "".into()
+                } else {
+                    space.text().into()
+                },
+                steps: steps as u8,
+                origins: origins.into(),
             }
         });
         Gradient {

@@ -83,8 +83,8 @@ mod gradient;
 mod grid;
 mod hints;
 mod index;
-mod known;
 mod keyframes;
+mod known;
 mod layers;
 mod media;
 mod mix;
@@ -111,7 +111,7 @@ use lumen_common::{Error, Result, Url};
 
 use lumen_common::lookup::ElementKey;
 
-use crate::selectors::{BucketKey, MatchCtx, Selector, parse_selector_list};
+use crate::selectors::{BucketKey, MatchCtx, Selector, parse_script_selector_list};
 use crate::sheet::{Sheet, parse_sheet};
 
 /// The UA stylesheet source (HTML rendering section subset).
@@ -146,7 +146,7 @@ impl SelectorCache {
             return Ok(list.clone());
         }
         let list: Arc<[Selector]> = Parser::new(text)
-            .parse_entirely(parse_selector_list)
+            .parse_entirely(parse_script_selector_list)
             .map_err(|_| Error::Syntax(format!("'{text}' is not a valid selector")))?
             .into();
         let size = entry_bytes(text);
@@ -444,6 +444,10 @@ impl StyleEngine for CssEngine {
         Ok(media::parse_media_str(query).matches(media))
     }
 
+    fn source_size(&self, sizes: &str, media: &MediaContext) -> Option<f32> {
+        media::source_size(sizes, media)
+    }
+
     fn supports(&self, condition: &str) -> Option<bool> {
         Some(media::supports_str(condition))
     }
@@ -455,7 +459,7 @@ impl StyleEngine for CssEngine {
     fn parse_color(&self, text: &str, current: Color) -> Option<(Color, Option<ColorOrigin>)> {
         let spec = Parser::new(text).parse_entirely(values::parse_color).ok()?;
         // (It is for properties of elements only.)
-        if matches!(spec, values::ColorSpec::LightDark(..)) {
+        if spec.is_light_dark() {
             return None;
         }
         Some(spec.resolve_full(current, None, ColorScheme::Light))

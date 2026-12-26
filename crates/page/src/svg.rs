@@ -19,11 +19,11 @@ use std::sync::Arc;
 
 use lumen_common::dom::{Document, ElementData, Namespace, NodeData, NodeId};
 use lumen_common::geom::{Affine, Rect};
-use lumen_common::image::DecodedImage;
+use lumen_common::image::{DecodedImage, ShapeHit};
 use lumen_common::layout::ImageMap;
 use lumen_common::style::{
-    Color, ComputedStyle, Display, FontFamily, FontStyle, StyleMap, SvgPaint, Visibility,
-    transform_mat4,
+    Color, ComputedStyle, Display, FontFamily, FontStyle, PointerEvents, StyleMap, SvgPaint,
+    Visibility, transform_mat4,
 };
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
@@ -48,9 +48,13 @@ fn numbered(doc: &Document, svg: NodeId) -> impl Iterator<Item = NodeId> + '_ {
 
 /// The element of the inline `<svg>` `svg` a vector hit test named
 /// (`chain`: ids of the hit shape and its ancestor groups, innermost
-/// first; see `VectorImage::hit_test`). Content a `<use>` clones is hit as
+/// first; see `ShapeHit`). Content a `<use>` clones is hit as
 /// that `<use>` (its shadow tree retargets to it), as in Chrome.
-pub(crate) fn hit_target(doc: &Document, svg: NodeId, chain: &[String]) -> Option<NodeId> {
+pub(crate) fn hit_target(
+    doc: &Document,
+    svg: NodeId,
+    chain: &[String],
+) -> Option<(NodeId, NodeId)> {
     if chain.is_empty() {
         return None;
     }
@@ -71,12 +75,34 @@ pub(crate) fn hit_target(doc: &Document, svg: NodeId, chain: &[String]) -> Optio
             .find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some(id))
     };
     let nodes: Vec<NodeId> = chain.iter().filter_map(|id| resolve(id)).collect();
-    nodes
+    let shape = nodes.first().copied()?;
+    let used = nodes
         .iter()
         .rev()
         .copied()
-        .find(|&n| doc.element(n).is_some_and(|e| e.name == "use"))
-        .or_else(|| nodes.first().copied())
+        .find(|&n| doc.element(n).is_some_and(|e| e.name == "use"));
+    Some((shape, used.unwrap_or(shape)))
+}
+
+/// Whether a shape of style `s` is the pointer's target where `hit` is
+/// (`pointer-events`).
+pub(crate) fn takes_pointer(s: &ComputedStyle, hit: &ShapeHit) -> bool {
+    let visible = s.visibility == Visibility::Visible;
+    let painted = hit.image
+        || (hit.fill && s.fill != SvgPaint::None)
+        || (hit.stroke && s.stroke != SvgPaint::None);
+    let taken = match s.pointer_events {
+        PointerEvents::None => false,
+        PointerEvents::Auto | PointerEvents::VisiblePainted => visible && painted,
+        PointerEvents::VisibleFill => visible && hit.fill,
+        PointerEvents::VisibleStroke => visible && hit.stroke,
+        PointerEvents::Visible => visible,
+        PointerEvents::Painted => painted,
+        PointerEvents::Fill => hit.fill,
+        PointerEvents::Stroke => hit.stroke,
+        PointerEvents::All => true,
+    };
+    taken && !s.inert
 }
 
 /// An outermost `<svg>` element: SVG namespace, parent not an SVG element.
@@ -715,6 +741,19 @@ fn presentation(
             put(name, &v);
         }
     }
+    // (A shape that is not painted but takes the pointer has to be there.)
+    if matches!((s.fill, s.stroke), (SvgPaint::None, SvgPaint::None))
+        && !matches!(
+            s.pointer_events,
+            PointerEvents::Auto
+                | PointerEvents::None
+                | PointerEvents::VisiblePainted
+                | PointerEvents::Painted
+        )
+    {
+        put("fill", &"#000");
+        put("fill-opacity", &"0");
+    }
     if let Some(w) = s.stroke_width
         && (s.stroke_width != from.stroke_width || said("stroke-width"))
     {
@@ -1244,12 +1283,12 @@ mod tests {
         let ids = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         assert_eq!(
             hit_target(&doc, svg, &ids(&["lumen-hit-1", "lumen-hit-0"])),
-            Some(circle)
+            Some((circle, circle))
         );
         // A path inside the `<use>` group (the copied symbol keeps its id).
         assert_eq!(
             hit_target(&doc, svg, &ids(&["", "i", "lumen-hit-2", "lumen-hit-0"])),
-            Some(use_el)
+            Some((use_el, use_el))
         );
         assert_eq!(hit_target(&doc, svg, &[]), None);
         assert_eq!(hit_target(&doc, svg, &ids(&["lumen-hit-99"])), None);
