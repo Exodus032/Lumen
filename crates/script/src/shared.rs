@@ -814,6 +814,9 @@ pub(crate) struct Shared {
     pub deadline: Rc<Cell<Option<Instant>>>,
     /// The interrupt handler fired during the running entry.
     pub interrupted: Rc<Cell<bool>>,
+    /// Asks both whether the running script has to end; who is not QuickJS
+    /// (wasm) asks it too.
+    pub over: Rc<dyn Fn() -> bool>,
     /// The page's clock during `run_pending` (fake clocks in tests).
     pub clock: Cell<Option<Instant>>,
     /// When `run_pending` last ran: polled helpers (active media players,
@@ -1119,6 +1122,7 @@ impl Shared {
             wrapped: RefCell::new(HashSet::new()),
             deadline: Rc::new(Cell::new(None)),
             interrupted: Rc::new(Cell::new(false)),
+            over: Rc::new(|| false),
             clock: Cell::new(None),
             last_pending: Cell::new(None),
             time_origin,
