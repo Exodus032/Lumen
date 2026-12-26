@@ -504,3 +504,32 @@ fn recordings_play_and_seek_and_learn_their_duration() {
     player.play();
     events_until(&mut player, |event| *event == PlayerEvent::Ended);
 }
+
+/// Fragments played as an ordinary file say how long they are before they
+/// play: by the index at the end, or because there are few.
+#[test]
+fn files_of_fragments_have_a_duration() {
+    let whole = fixture("tiny-frag-av.mp4");
+    let index = whole.windows(4).rposition(|w| w == b"mfra").unwrap() - 4;
+    for data in [whole.clone(), whole[..index].to_vec()] {
+        let fetcher = Arc::new(FixtureFetcher {
+            data,
+            calls: Mutex::new(0),
+        });
+        let url = lumen_common::Url::parse("http://127.0.0.1:8137/a.mp4").expect("url");
+        let mut request = Request::get(url, Destination::Other);
+        request.cache = CacheMode::NoStore;
+        let mut player = Player::open(request, fetcher, true, None);
+        let ready = |event: &PlayerEvent| matches!(event, PlayerEvent::Duration(_));
+        let events = events_until(&mut player, ready);
+        let durations = events.iter().filter_map(|event| match event {
+            PlayerEvent::Duration(seconds) => Some(*seconds),
+            _ => None,
+        });
+        let durations: Vec<f64> = durations.collect();
+        assert!(
+            durations.iter().all(|d| (1.9..2.1).contains(d)),
+            "{durations:?}"
+        );
+    }
+}

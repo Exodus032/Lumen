@@ -38,11 +38,13 @@ use lumen_common::layout::PositionedGlyph;
 use lumen_common::matrix::Projective;
 use lumen_common::media::{ControlsBar, ControlsState, MediaPart, VideoSurfaceRef};
 use lumen_common::style::{
-    BlendMode, BorderStyle, Color, FilterOp, Gradient, GradientKind, GradientLayer, LayerSize,
-    LengthPercentage, LengthPercentageAuto, LinearDirection, ObjectFit, RadialShape, RadialSize,
-    TextDecorationStyle, UnderlinePosition,
+    BlendMode, BorderStyle, Color, FilterOp, FontFamily, FontStyle, FontWeight, Gradient,
+    GradientKind, GradientLayer, LayerSize, LengthPercentage, LengthPercentageAuto,
+    LinearDirection, ObjectFit, RadialShape, RadialSize, TextDecorationStyle, UnderlinePosition,
 };
-use lumen_common::text::{GlyphFormat, GlyphImage, GlyphKey, TextSystem};
+use lumen_common::text::{
+    FontDescriptor, FontScope, GlyphFormat, GlyphImage, GlyphKey, TextSystem,
+};
 use tiny_skia::{
     FillRule, FilterQuality, GradientStop, IntSize, LineCap, LineJoin, LinearGradient, Mask, Paint,
     Path, PathBuilder, Pattern, PixmapMut, PixmapRef, RadialGradient, SpreadMode, Stroke,
@@ -3266,6 +3268,37 @@ impl Ctx<'_> {
         }
     }
 
+    /// `label` in the middle of `rect`.
+    fn bar_label(&mut self, clip: Clip, rect: &Rect, label: &str, ink: Color) {
+        let size = lumen_common::media::CONTROLS_FONT;
+        let font = FontDescriptor {
+            families: [FontFamily::SystemUi, FontFamily::SansSerif].into(),
+            size,
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+            scope: FontScope::NONE,
+            script: Default::default(),
+            settings: None,
+            spaced: false,
+        };
+        let shaped = self.text.shape(label, &font);
+        let mut x = rect.x + (rect.width - shaped.width) * 0.5;
+        // (Digits stand between the baseline and about 0.7 em.)
+        let y = rect.y + rect.height * 0.5 + size * 0.35;
+        let mut glyphs = Vec::with_capacity(shaped.glyphs.len());
+        for g in &shaped.glyphs {
+            glyphs.push(PositionedGlyph {
+                font: g.font,
+                glyph_id: g.glyph_id,
+                cluster: g.cluster as u16,
+                x: x + g.x_offset,
+                y: y + g.y_offset,
+            });
+            x += g.x_advance;
+        }
+        self.glyphs(clip, ink, size, &glyphs);
+    }
+
     /// The native controls bar of a media element: a translucent bar with a
     /// play/pause button, the progress track, a volume slider, a mute and a
     /// fullscreen button (geometry from
@@ -3278,7 +3311,7 @@ impl Ctx<'_> {
         state: &ControlsState,
         opacity: f32,
     ) {
-        let l = lumen_common::media::controls_layout(*content, bar);
+        let l = lumen_common::media::controls_layout(*content, bar, state.duration);
         if l.bar.is_empty() {
             return;
         }
@@ -3322,6 +3355,12 @@ impl Ctx<'_> {
             }
             let knob = Rect::new(track.x + track.width * fraction - 3.0, cy - 3.0, 6.0, 6.0);
             self.rect(clip, &knob, white, &CornerRadii::uniform(3.0));
+        }
+        if !l.time.is_empty() {
+            self.bar_label(clip, &l.time, &state.time(), white);
+        }
+        if !l.speed.is_empty() {
+            self.bar_label(clip, &l.speed, &state.speed(), white);
         }
         // Fullscreen glyph: the four corners of a frame.
         if !l.fullscreen.is_empty() {

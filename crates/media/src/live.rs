@@ -193,6 +193,7 @@ impl Shared {
             position: state.time(),
             duration: f64::INFINITY,
             volume: f64::from(state.volume),
+            rate: 1.0,
             captions: false,
             focused: None,
         };

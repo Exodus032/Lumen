@@ -6,11 +6,14 @@
 #   powershell -ExecutionPolicy Bypass -File tests\media\make-media.ps1 -Fixtures
 #       -> crates/media/tests/data/ (committed, < 150 KB total): tiny clips
 #          used by the unit and decode tests.
+#   powershell -ExecutionPolicy Bypass -File tests\media\make-media.ps1 -Smoke
+#       -> tests/media/smoke/ (committed, 1.2 MB): the streams of smoke.py.
 #
 # Needs ffmpeg (9.x with libx264 + aac) on PATH.
 
 param(
     [switch]$Fixtures,
+    [switch]$Smoke,
     [string]$Out = ""
 )
 
@@ -25,14 +28,28 @@ if ($Fixtures) {
     $dir = Join-Path $PSScriptRoot "out"
 }
 New-Item -ItemType Directory -Force $dir | Out-Null
-if (-not $Fixtures) { New-Item -ItemType Directory -Force (Join-Path $dir "dash") | Out-Null }
+if (-not ($Fixtures -or $Smoke)) { New-Item -ItemType Directory -Force (Join-Path $dir "dash") | Out-Null }
 
 function Invoke-Ffmpeg([string[]]$FfmpegArgs) {
     & $ffmpeg -y -hide_banner -loglevel error @FfmpegArgs
     if ($LASTEXITCODE -ne 0) { throw "ffmpeg failed: $($FfmpegArgs -join ' ')" }
 }
 
-if ($Fixtures) {
+if ($Smoke) {
+    $dir = Join-Path $PSScriptRoot "smoke"
+    New-Item -ItemType Directory -Force (Join-Path $dir "hls") | Out-Null
+    $av = @('-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30:duration=6', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=6')
+    $aac = @('-c:a', 'aac', '-b:a', '32k', '-ac', '1')
+    $x264 = @('-c:v', 'libx264', '-preset', 'veryslow', '-crf', '34', '-pix_fmt', 'yuv420p', '-g', '30', '-keyint_min', '30', '-sc_threshold', '0') + $aac
+    $fragments = @('-movflags', '+frag_keyframe+empty_moov+default_base_moof')
+    $cenc = @('-encryption_scheme', 'cenc-aes-ctr', '-encryption_key', '000102030405060708090a0b0c0d0e0f', '-encryption_kid', '101112131415161718191a1b1c1d1e1f')
+    Invoke-Ffmpeg ($av + $x264 + $fragments + @("$dir/avc.mp4"))
+    Invoke-Ffmpeg ($av + $x264 + $fragments + $cenc + @("$dir/clearkey.mp4"))
+    Invoke-Ffmpeg ($av + @('-c:v', 'libvpx-vp9', '-crf', '45', '-b:v', '0', '-g', '30', '-c:a', 'libopus', '-b:a', '32k', "$dir/vp9.webm"))
+    Invoke-Ffmpeg ($av + @('-c:v', 'libsvtav1', '-crf', '50', '-g', '30', '-pix_fmt', 'yuv420p') + $aac + $fragments + @("$dir/av1.mp4"))
+    Invoke-Ffmpeg ($av + $x264 + @('-f', 'hls', '-hls_time', '2', '-hls_playlist_type', 'vod', '-hls_segment_filename', "$dir/hls/s%d.ts", "$dir/hls/index.m3u8"))
+    Invoke-Ffmpeg (@('-f', 'lavfi', '-i', 'testsrc2=size=2560x1440:rate=30:duration=4', '-c:v', 'libx264', '-preset', 'veryslow', '-crf', '42', '-pix_fmt', 'yuv420p', '-g', '30', '-movflags', '+faststart', "$dir/large.mp4"))
+} elseif ($Fixtures) {
     $src = @('-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=30')
     $sine = @('-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000')
     $x264 = @('-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-g', '30', '-keyint_min', '30', '-sc_threshold', '0')

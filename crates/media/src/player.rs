@@ -408,8 +408,13 @@ impl Shared {
             paused: !self.playing() || self.ended.load(Ordering::Acquire),
             muted: self.muted.load(Ordering::Acquire),
             position: self.clock(),
-            duration: self.duration(),
+            duration: match self.duration_opt() {
+                // (It has begun without one: it is live.)
+                None if self.metadata_ready.load(Ordering::Acquire) => f64::INFINITY,
+                known => known.unwrap_or(f64::NAN),
+            },
             volume: f64::from(self.volume()),
+            rate: self.rate(),
             captions: false,
             focused: None,
         }
@@ -979,6 +984,7 @@ impl MediaPlayer for Player {
         self.shared
             .rate
             .store((rate as f32).to_bits(), Ordering::Release);
+        self.shared.sync_controls();
         self.signal.notify();
     }
 
@@ -2950,10 +2956,15 @@ fn fetch_loop(
         shared.audio_done.store(false, Ordering::Release);
     }
     let fragmented = movie.fragmented && movie.tracks.iter().all(|t| t.samples.is_empty());
-    let duration = if fragmented && movie.duration <= 0.0 {
-        f64::INFINITY
-    } else {
-        movie.duration
+    let moov = fragmented.then(|| {
+        let size = (moov_len as u32 + 8).to_be_bytes();
+        [&size[..], b"moov", &moov_bytes].concat()
+    });
+    let duration = match &moov {
+        Some(moov) if movie.duration <= 0.0 => {
+            fragments_end(&mut loader, moov, moov_offset + moov_len)?.unwrap_or(f64::INFINITY)
+        }
+        _ => movie.duration,
     };
     shared.set_duration(duration);
     shared.push_event(PlayerEvent::Duration(duration));
@@ -2995,9 +3006,7 @@ fn fetch_loop(
     if !has_audio {
         shared.audio_done.store(true, Ordering::Release);
     }
-    if fragmented {
-        let size = (moov_len as u32 + 8).to_be_bytes();
-        let moov = [&size[..], b"moov", &moov_bytes].concat();
+    if let Some(moov) = moov {
         let first = moov_offset + moov_len;
         return fetch_fragments(shared, tracks, signal, loader, &moov, first, &ids);
     }
@@ -3187,6 +3196,47 @@ fn sample_crypt(
         } => with_aux(protection, &loader.read(at, len)?).map_err(bad)?,
     };
     Ok(Some(Arc::new(crypt)))
+}
+
+/// A file of fragments that does not say how long it is, but has an index at
+/// its end or is no longer than this (bytes), is looked at for that.
+const LOOK_THROUGH: u64 = 8 << 20;
+
+/// Where the fragments from `first` on end (seconds), as Chromium finds out
+/// before it plays.
+fn fragments_end(
+    loader: &mut RangeLoader,
+    moov: &[u8],
+    first: u64,
+) -> lumen_common::Result<Option<f64>> {
+    let init = mp4::SegmentParser::new().append(moov).ok();
+    let (Some(init), Some(total)) = (init.and_then(|a| a.init), loader.total()?) else {
+        return Ok(None);
+    };
+    // The last box says how long the index is.
+    let tail = loader.read(total.saturating_sub(16).max(first), 16)?;
+    let mut place = None;
+    if let Some(size) = tail.strip_prefix(b"\0\0\0\x10mfro\0\0\0\0")
+        && let Ok(size) = size.try_into().map(u32::from_be_bytes)
+        && u64::from(size) <= MAX_MOOV.min(total - first)
+    {
+        let index = loader.read(total - u64::from(size), size as usize)?;
+        place = mp4::fragment::last_indexed(&index).filter(|at| (first..total).contains(at));
+    }
+    let Some(mut place) = place.or((total <= LOOK_THROUGH).then_some(first)) else {
+        return Ok(None);
+    };
+    let mut next = std::collections::HashMap::new();
+    let mut end = None::<f64>;
+    while let Some(header) = mp4::boxes::read_header(&loader.read(place, 16)?, 0) {
+        if &header.kind == b"moof" && header.size <= MAX_MOOV {
+            let moof = loader.read(place, header.size as usize)?;
+            let ends = mp4::fragment::end_time(&moof, &init, &mut next);
+            end = end.into_iter().chain(ends).reduce(f64::max);
+        }
+        place = place.saturating_add(header.size);
+    }
+    Ok(end.filter(|&end| end > 0.0))
 }
 
 /// Progressive fragmented MP4: stream the `moof`/`mdat` pairs behind the

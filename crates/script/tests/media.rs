@@ -10,7 +10,7 @@ use lumen_common::dom::NodeId;
 use lumen_common::geom::Point;
 use lumen_common::media::{MediaErrorCode, PlayerEvent, ReadyState};
 use lumen_common::msg::{EngineEvent, Modifiers, MouseButton, PictureInPictureNews};
-use lumen_common::script::{DomEvent, EventDetail, EventTarget, MouseDetail};
+use lumen_common::script::{DomEvent, EventDetail, EventTarget, MediaControl, MouseDetail};
 use support::*;
 
 fn click() -> DomEvent {
@@ -1368,4 +1368,24 @@ fn picture_in_picture_ends_with_the_attribute() {
     assert_eq!(f.eval("told()"), "leave true true true 0 false");
     assert_eq!(f.host.borrow().pictures.last(), Some(&None));
     assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// The speed button of the controls goes through Chrome's speeds.
+#[test]
+fn the_speed_button_takes_the_next_speed() {
+    let media = FakeMedia::new();
+    loaded(&media);
+    let mut f = media_fixture(media.clone());
+    listen(&mut f);
+    start(&mut f);
+    let v = vnode(&f);
+    let mut seen = Vec::new();
+    for _ in 0..6 {
+        f.ctx.media_control(v, MediaControl::NextSpeed);
+        seen.push(f.eval("v.playbackRate"));
+    }
+    assert_eq!(seen, ["1.25", "1.5", "1.75", "2", "0.25", "0.5"]);
+    f.run("v.playbackRate = 3");
+    f.ctx.media_control(v, MediaControl::NextSpeed);
+    assert_eq!(f.eval("v.playbackRate"), "0.25");
 }

@@ -32,7 +32,7 @@ use lumen_common::farewell;
 use lumen_common::geom::Point;
 use lumen_common::msg::{
     EngineCommand, EngineEvent, PictureInPicture, PictureInPictureNews, PopupShape, TabId,
-    TabSpawner,
+    TabSpawner, WindowPlace,
 };
 use lumen_common::net::Initiator;
 use lumen_common::prefs::EnginePrefs;
@@ -652,6 +652,14 @@ impl Browser {
         let cascade = (f64::from(CASCADE) * scale).round() as i32;
         let wanted = app_small::place(shape, from, opener.page_viewport(), (scale, zoom), cascade);
         let area = sys::work_area(from);
+        let wanted = match area {
+            Some([x, y, w, h]) if shape.on_top => WindowPlace {
+                x: x + w - wanted.width - cascade / 2,
+                y: y + h - wanted.height - cascade / 2,
+                ..wanted
+            },
+            _ => wanted,
+        };
         let place = match area {
             Some(area) => app_small::fit(wanted, area, app_small::smallest(scale)),
             None => wanted,
@@ -668,7 +676,11 @@ impl Browser {
             false => Some(self.normal.clone()),
         };
         if let Some(profile) = profile {
+            let had = self.windows.len();
             self.show(event_loop, profile, options, WindowInit::Small(tab));
+            if shape.on_top && self.windows.len() > had {
+                self.windows[had].keep_on_top();
+            }
         }
     }
 

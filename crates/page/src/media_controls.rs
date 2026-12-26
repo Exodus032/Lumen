@@ -30,12 +30,10 @@ impl DocState {
         self.update_style();
         self.flush_layout();
         let content = self.layout.first_fragment_for(element)?.content_box();
-        let bar = if self.doc.element(element)?.is("video") {
-            ControlsBar::of_video(&self.doc, element)
-        } else {
-            ControlsBar::Audio
-        };
-        Some(controls_layout(content, bar))
+        let bar = ControlsBar::of(&self.doc, element);
+        let surface = self.videos.get(&element);
+        let duration = surface.map_or(0.0, |s| s.controls().duration);
+        Some(controls_layout(content, bar, duration))
     }
 
     /// Move the keyboard focus inside the focused media element (`None`: to
@@ -141,6 +139,7 @@ impl Engine {
         let action = match part {
             MediaPart::Play => MediaControl::TogglePlay,
             MediaPart::Mute => MediaControl::ToggleMute,
+            MediaPart::Speed => MediaControl::NextSpeed,
             MediaPart::Captions => MediaControl::NextCaptions,
             MediaPart::Picture => MediaControl::TogglePicture,
             MediaPart::Fullscreen => MediaControl::ToggleFullscreen,

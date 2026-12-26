@@ -900,6 +900,7 @@ fn popup_shape(asked: Vec<f64>) -> PopupShape {
         y: get(1),
         width: get(2),
         height: get(3),
+        on_top: asked.get(4) == Some(&1.0),
     }
 }
 
