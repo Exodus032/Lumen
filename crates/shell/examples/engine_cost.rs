@@ -115,7 +115,8 @@ mod contained {
             let (mut title, mut items, mut size) = (String::new(), 0, 0);
             let end = Instant::now() + Duration::from_secs(5);
             let mut loaded = None;
-            while let Ok((_, event)) = rx.recv_timeout(end.saturating_duration_since(Instant::now()))
+            while let Ok((_, event)) =
+                rx.recv_timeout(end.saturating_duration_since(Instant::now()))
             {
                 match event {
                     EngineEvent::TitleChanged(new) => title = new,
@@ -149,7 +150,10 @@ mod contained {
                 Ok(said) => println!("{}", String::from_utf8_lossy(&said.body)),
                 Err(e) => println!("{e}"),
             }
-            println!("  (asked for {:?}, of which 5 s are waiting)", start.elapsed());
+            println!(
+                "  (asked for {:?}, of which 5 s are waiting)",
+                start.elapsed()
+            );
         }
     }
 }
