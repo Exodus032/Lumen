@@ -1,0 +1,99 @@
+//! Frames of another origin that nobody can see get no rendering updates;
+//! their timers go on. Lazy frames load within Chromium's distance.
+
+mod support;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use lumen_common::Point;
+use lumen_common::fakes::MapFetcher;
+use lumen_common::msg::EngineCommand;
+use support::Page;
+
+/// Counts its animation frames and timers, and tells on request.
+const CHILD: &str = "<script>let frames = 0, timers = 0;\
+    (function f() { frames++; requestAnimationFrame(f); })();\
+    setInterval(() => timers++, 10);\
+    addEventListener('message', () => parent.postMessage([name, frames, timers], '*'));\
+    </script>";
+
+fn web(body: &str) -> Arc<MapFetcher> {
+    let ask = "<script>const told = {};\
+        addEventListener('message', e => told[e.data[0]] = e.data);\
+        const ask = async () => { for (const k in told) delete told[k];\
+          for (const f of document.querySelectorAll('iframe')) f.contentWindow.postMessage(0, '*');\
+          while (Object.keys(told).length < document.querySelectorAll('iframe').length)\
+            await new Promise(r => setTimeout(r, 5)); return structuredClone(told); };\
+        const moved = async () => { const a = await ask(); await new Promise(r => setTimeout(r, 400));\
+          const b = await ask(); return Object.keys(b).sort().map(k =>\
+            k + (b[k][1] > a[k][1] ? ' draws' : ' still') + (b[k][2] > a[k][2] ? ' ticks' : ' stopped')).join(); };\
+        </script>";
+    Arc::new(
+        MapFetcher::new()
+            .with(
+                "https://a.test/",
+                "text/html",
+                format!("<!doctype html><body style='margin:0;height:9000px'>{ask}{body}"),
+            )
+            .with("https://a.test/child", "text/html", CHILD)
+            .with("https://b.test/child", "text/html", CHILD),
+    )
+}
+
+#[test]
+fn unseen_frames_of_other_origins_draw_nothing() {
+    let at = |name: &str, origin: &str, css: &str| {
+        format!(
+            "<iframe name={name} src='https://{origin}/child' style='position:absolute;{css}'></iframe>"
+        )
+    };
+    let body = [
+        at("far", "b.test", "top:5000px"),
+        at("none", "b.test", "display:none"),
+        at("own", "a.test", "top:5000px"),
+        at("seen", "b.test", "top:0"),
+        at("zero", "b.test", "top:0;width:0;height:0;border:0"),
+    ]
+    .concat();
+    let page = Page::visit(web(&body), "https://a.test/");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        page.run("return moved()"),
+        "far still ticks,none still ticks,own draws ticks,seen draws ticks,zero draws ticks"
+    );
+    page.send(EngineCommand::ScrollPosition(Point::new(0.0, 4800.0)));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        page.run("return moved()"),
+        "far draws ticks,none still ticks,own draws ticks,seen still ticks,zero draws ticks"
+    );
+    page.close();
+}
+
+#[test]
+fn lazy_frames_load_within_2500_px() {
+    // (The viewport is 1280 × 724.)
+    let at = |name: &str, css: &str| {
+        format!(
+            "<iframe loading=lazy name={name} src=/child style='position:absolute;width:50px;\
+             height:50px;{css}'></iframe>"
+        )
+    };
+    let body = [
+        at("below", "top:3200px"),
+        at("farbelow", "top:3250px"),
+        at("right", "left:3750px;top:0"),
+        at("farright", "left:3810px;top:0"),
+        at("nobox", "display:none"),
+    ]
+    .concat();
+    let page = Page::visit(web(&body), "https://a.test/");
+    let loaded = page.run(
+        "await new Promise(r => setTimeout(r, 500));\
+         return [...document.querySelectorAll('iframe')]\
+           .filter(f => f.contentDocument.scripts.length).map(f => f.name).join();",
+    );
+    assert_eq!(loaded, "below,right");
+    page.close();
+}

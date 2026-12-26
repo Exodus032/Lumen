@@ -95,7 +95,7 @@ impl H264Decoder {
             info,
             geometry,
             headers: sequence,
-            nal_len: nal_len.clamp(1, 4),
+            nal_len: nal_len.min(4),
             pending: None,
             output: OutputBuffer::default(),
             started: false,
@@ -124,7 +124,8 @@ impl H264Decoder {
         Ok(())
     }
 
-    /// Feed one coded frame (length-prefixed NAL units as stored in MP4).
+    /// Feed one coded frame: length-prefixed NAL units as stored in MP4, or
+    /// with start codes if the prefix has no length.
     pub fn push(&mut self, data: &[u8], pts: f64, dur: f64, keyframe: bool) -> Result<(), Error> {
         self.begin_streaming()?;
         self.drained = false;
@@ -207,7 +208,7 @@ impl H264Decoder {
                 if e.code() == MF_E_TRANSFORM_STREAM_CHANGE
                     || e.code() == MF_E_TRANSFORM_TYPE_NOT_SET =>
             {
-                let (geometry, info) = select_output(&self.transform, "H.264")?;
+                let (geometry, info) = select_output(&self.transform, "H.264", false)?;
                 self.geometry = geometry;
                 self.info = info;
                 return Ok(None);
@@ -224,8 +225,7 @@ impl H264Decoder {
         let dur = unsafe { sample.GetSampleDuration() }
             .map(|t| t as f64 / 10_000_000.0)
             .unwrap_or(0.0);
-        read_frame(&mut self.output, &sample, &self.geometry, pts, dur)
-            .map(|frame| Some(Some(frame)))
+        read_frame(&sample, &self.geometry, pts, dur).map(|frame| Some(Some(frame)))
     }
 
     /// A frame the caller is done with: its memory serves the next one.

@@ -504,6 +504,12 @@ pub(crate) struct Engine {
     pub(crate) last_frame: Option<Instant>,
     /// Item count of the last page display list: the next one's capacity.
     last_list_len: usize,
+    /// The last look at which pictures need their pixels.
+    pub(crate) pictures: crate::pictures::Review,
+    /// Of a frame: whether it can be seen.
+    pub(crate) in_view: crate::frames::InView,
+    /// What the frames' visibility was last worked out from.
+    pub(crate) frames_seen: Option<(u64, Point, Size, bool)>,
     /// The last emitted display list (shared with the shell's frame), the
     /// base for `DisplayListBuilder::patch`; dropped while hidden.
     pub(crate) last_list: Option<Arc<DisplayList>>,
@@ -535,6 +541,8 @@ pub(crate) struct Engine {
     pub(crate) document_initiator: Option<Initiator>,
     /// Console errors about subresources (`FetchCx::notes`).
     pub(crate) resource_notes: Arc<Mutex<Vec<String>>>,
+    /// How much of `lumen_common::trouble` is in this document's console.
+    pub(crate) troubles_told: usize,
     /// When the navigation to the document loading or shown started.
     pub(crate) navigation_start: Instant,
     /// Requests the script realm finished (autofill's script sign-ins).
@@ -549,6 +557,8 @@ pub(crate) struct Engine {
     pub(crate) snapping: Vec<crate::snap::Snapping>,
     /// `pagereveal` fired for this document.
     pub(crate) revealed: bool,
+    /// What the URL of the document to come names behind `:~:`.
+    pub(crate) text_directives: Vec<crate::text_fragment::TextDirective>,
     /// What the last document left for a view transition to this one.
     pub(crate) handover: Option<crate::transition::Handover>,
     pub(crate) painted_contentful: bool,
@@ -639,6 +649,9 @@ pub(crate) struct Engine {
     pub(crate) guarded: bool,
     /// The frame whose document asks the user whether to leave.
     pub(crate) asking_frame: Option<NodeId>,
+    /// The frame's next document went to its parent, for another engine, and
+    /// what came for that one since.
+    pub(crate) handed_on: Option<Vec<EngineCommand>>,
     /// The next turn without a command ([`Engine::wanted`]).
     turn_at: Option<Instant>,
 }
@@ -708,6 +721,9 @@ impl Engine {
             generation: 0,
             last_frame: None,
             last_list_len: 0,
+            pictures: crate::pictures::Review::default(),
+            in_view: crate::frames::InView::SHOWN,
+            frames_seen: None,
             last_list: None,
             last_doc_size: Size::ZERO,
             gc_at: None,
@@ -720,6 +736,7 @@ impl Engine {
             time_origin: Instant::now(),
             resource_timings: Arc::new(Mutex::new(Vec::new())),
             resource_notes: Arc::default(),
+            troubles_told: 0,
             document_initiator: None,
             navigation_start: Instant::now(),
             net_done: Arc::default(),
@@ -728,6 +745,7 @@ impl Engine {
             painted: false,
             snapping: Vec::new(),
             revealed: false,
+            text_directives: Vec::new(),
             handover: None,
             painted_contentful: false,
             loading: None,
@@ -765,6 +783,7 @@ impl Engine {
             initial: false,
             guarded: false,
             asking_frame: None,
+            handed_on: None,
             turn_at: None,
         }
     }
@@ -868,7 +887,7 @@ impl Engine {
         let raf_at = self.last_raf.map_or(now, |t| t + FRAME_INTERVAL);
         // While a load holds frames back, the load itself brings the next
         // turn: `load_ready`, or the fetch it waits for wakes the engine.
-        let animates = self.visible && !self.render_blocked();
+        let animates = self.renders() && !self.render_blocked();
         if self.load_ready() || self.next_step != 0 {
             at(now);
         }
@@ -917,6 +936,7 @@ impl Engine {
                     && (self.scroll_pending
                         || !st.scroll_events.is_empty()
                         || !st.scroll_ended.is_empty()
+                        || !st.snap_events.is_empty()
                         || (st.selection_drag.is_some() && self.pointer_outside_page()))
                 {
                     at(raf_at);
@@ -935,6 +955,9 @@ impl Engine {
                     }
                 }
             }
+        }
+        if let Some(t) = self.pictures_due() {
+            at(t);
         }
         // A drag goes on while the pointer rests.
         if let Some(drag) = &self.pointer.drag {
@@ -1041,13 +1064,18 @@ impl Engine {
     }
 
     /// Handle the command, if there is one, and take a turn.
-    fn act(&mut self, queued: Option<EngineCommand>) -> bool {
-        if let Some(cmd) = queued {
+    /// What a command behind it ends takes no turn any more: that one is next.
+    fn act(&mut self, mut queued: Option<EngineCommand>) -> bool {
+        while let Some(cmd) = queued.take() {
             if matches!(cmd, EngineCommand::Shutdown | EngineCommand::Discard) {
                 return false;
             }
             let cmd = self.cmds.latest_resize(cmd);
             self.guarded(|e| e.handle(cmd));
+            self.cmds.receive_all();
+            if self.cmds.cancel_pending() {
+                queued = self.cmds.pop();
+            }
         }
         if self.cmds.disconnected.get() {
             return false;
@@ -1079,7 +1107,43 @@ impl Engine {
         }
     }
 
+    /// `cmd` is for the engine that takes the frame over, not for this one.
+    fn is_for_next(&self, cmd: &EngineCommand) -> bool {
+        match cmd {
+            EngineCommand::Navigate { .. }
+            | EngineCommand::Revisit(_)
+            | EngineCommand::ReplaceEntry => true,
+            // (As long as there is a document, it is meant.)
+            EngineCommand::ContextMessage { .. } => matches!(self.content, Content::Blank),
+            _ => false,
+        }
+    }
+
+    /// Another engine has the frame: it gets what this one was sent for it.
+    pub(crate) fn pass_on(&mut self) {
+        let Some(mut waiting) = self.handed_on.take() else {
+            return;
+        };
+        if !self.place.left() {
+            return;
+        }
+        waiting.splice(0..0, self.held.drain(..));
+        while let Some(cmd) = self.ready_command() {
+            waiting.push(cmd);
+        }
+        let to = self.place.id();
+        for cmd in waiting {
+            if self.is_for_next(&cmd) || matches!(cmd, EngineCommand::ContextMessage { .. }) {
+                self.place.send(to, cmd);
+            }
+        }
+    }
+
     pub(crate) fn handle(&mut self, cmd: EngineCommand) {
+        if self.handed_on.is_some() && self.is_for_next(&cmd) {
+            self.handed_on.get_or_insert_default().push(cmd);
+            return;
+        }
         if self.holds(&cmd) {
             self.held.push(cmd);
             return;
@@ -1087,6 +1151,7 @@ impl Engine {
         match cmd {
             EngineCommand::SetSessionEntry(entry) => self.next_entry = Some(entry),
             EngineCommand::ReplaceEntry => self.replaces = true,
+            EngineCommand::SetWindowPlace(place) => self.place.set_window(place),
             EngineCommand::FramePushed { frame, from, to } => self.frame_pushed(frame, *from, *to),
             EngineCommand::Navigate {
                 url,
@@ -1513,6 +1578,9 @@ impl Engine {
         for note in notes {
             self.console_error(note);
         }
+        for trouble in lumen_common::trouble::news(&mut self.troubles_told) {
+            self.console_error(trouble);
+        }
         let Content::Page(page) = &self.content else {
             return;
         };
@@ -1556,6 +1624,14 @@ impl Engine {
             let origin = st.doc.origin();
             drop(st);
             self.activate_frames(&origin);
+            for id in self.place.beyond_foreign(&origin) {
+                let there = self.host.engine(id);
+                if let Some(Ok(frame)) = there.as_ref().map(|e| e.try_borrow())
+                    && let Some(state) = frame.state()
+                {
+                    state.borrow_mut().activated_at = Some(Instant::now());
+                }
+            }
         }
         if self.services.script.is_none() {
             return false;
@@ -1719,6 +1795,7 @@ impl Engine {
                     self.render(false);
                 }
                 self.wake_lazy_images();
+                self.review_pictures(now);
                 self.watch_canvases();
             }
             _ => {
@@ -1906,7 +1983,7 @@ impl Engine {
     /// `scrollend` and `requestAnimationFrame` callbacks, at most every 16 ms
     /// and only while visible.
     fn animation_frame(&mut self, now: Instant) {
-        if !self.visible
+        if !self.renders()
             || self.render_blocked()
             || self.last_raf.is_some_and(|t| now < t + FRAME_INTERVAL)
         {
@@ -1937,6 +2014,7 @@ impl Engine {
             && pending.is_empty()
             && ended.is_empty()
             && autoscroll.is_none()
+            && state.borrow().snap_events.is_empty()
         {
             return;
         }
@@ -1949,6 +2027,19 @@ impl Engine {
         if self.scroll_pending || !pending.is_empty() {
             self.hover_after_scroll();
         }
+        let root = state.borrow().doc.document_element();
+        for node in pending
+            .iter()
+            .copied()
+            .chain(root.filter(|_| self.scroll_pending))
+        {
+            state.borrow_mut().note_snap(node, false);
+        }
+        self.snap_news(true);
+        for node in ended.iter().filter(|n| !pending.contains(n)) {
+            state.borrow_mut().note_snap(*node, true);
+        }
+        self.snap_news(false);
         // `scrollend` follows the last frame an element scrolled in.
         for node in ended.iter().filter(|n| !pending.contains(n)) {
             self.dispatch(
@@ -1988,6 +2079,43 @@ impl Engine {
         }
     }
 
+    /// Fire the snap events due: all, or those of a change to come only.
+    fn snap_news(&mut self, changing: bool) {
+        let Some(state) = self.state() else { return };
+        let due: Vec<crate::snap::SnapNews> = {
+            let mut st = state.borrow_mut();
+            let all = std::mem::take(&mut st.snap_events);
+            let (now, later) = all.into_iter().partition(|n| n.changing || !changing);
+            st.snap_events = later;
+            now
+        };
+        for news in due {
+            let (target, bubbles) = {
+                let st = state.borrow();
+                if !st.doc.is_connected(news.scroller) {
+                    continue;
+                }
+                let root = st.doc.document_element() == Some(news.scroller);
+                (if root { NodeId::ROOT } else { news.scroller }, root)
+            };
+            let kind = if news.changing {
+                "scrollsnapchanging"
+            } else {
+                "scrollsnapchange"
+            };
+            self.dispatch(
+                EventTarget::Node(target),
+                DomEvent {
+                    detail: lumen_common::script::EventDetail::Snap {
+                        block: news.to.0,
+                        inline: news.to.1,
+                    },
+                    ..DomEvent::simple(kind, bubbles, false)
+                },
+            );
+        }
+    }
+
     /// The rendering update: apply DOM changes and media to styles (and their
     /// side effects), then — when visible and something changed — lay out
     /// and emit one frame. Unless `force`d, frames are at least 16 ms apart
@@ -2005,6 +2133,9 @@ impl Engine {
                 .last_frame
                 .is_some_and(|t| t.elapsed() < FRAME_INTERVAL)
         {
+            return;
+        }
+        if !force && self.in_view.throttled && self.painted {
             return;
         }
         let state = match &self.content {

@@ -890,6 +890,14 @@ impl JsContext {
             HubEvent::Track { id } => {
                 self.call::<_, ()>(ctx, i, "trackChanged", (id,));
             }
+            HubEvent::Codec { id, event } => {
+                if let Err(e) = crate::codecs::deliver(ctx, i, id, &event) {
+                    self.report_error(ctx, i, e);
+                }
+            }
+            HubEvent::TrackData { id } => {
+                self.call::<_, ()>(ctx, i, "trackData", (id,));
+            }
             HubEvent::MediaDevices => {
                 self.call::<_, ()>(ctx, i, "devicesChanged", ());
             }
@@ -1385,6 +1393,19 @@ pub(crate) fn key_info(k: &KeyEvent) -> (String, String, u32) {
     }
 }
 
+/// Where on the screen the pointer is: `clientX` and `clientY` (whole ones of
+/// a page that does not move its window), from the corner of the window.
+fn on_screen(d: &Object<'_>, s: &Shared, pos: lumen_common::Point) -> rquickjs::Result<()> {
+    let host = s.host.borrow();
+    let (view, place) = (host.viewport(), host.window_place());
+    let css = |v: i32| (v as f32 / view.device_pixel_ratio.max(0.1)).round();
+    d.set("sx", f64::from(pos.x - view.scroll.x + css(place.x)))?;
+    d.set(
+        "sy",
+        f64::from(pos.y - view.scroll.y + css(place.y + place.top)),
+    )
+}
+
 /// The payload object for `I.dispatchTrusted` (and its kind tag).
 fn detail_object<'js>(
     ctx: &Ctx<'js>,
@@ -1407,9 +1428,15 @@ fn detail_object<'js>(
             d.set("traversal", traversal)?;
             "plain"
         }
+        EventDetail::Snap { block, inline } => {
+            d.set("block", related(block))?;
+            d.set("inline", related(inline))?;
+            "snap"
+        }
         EventDetail::Mouse(m) | EventDetail::Drag { mouse: m, .. } => {
             d.set("x", m.pos.x as f64)?;
             d.set("y", m.pos.y as f64)?;
+            on_screen(&d, s, m.pos)?;
             d.set("button", mouse_button(m.button))?;
             d.set("buttons", m.buttons)?;
             d.set("shift", m.modifiers.shift)?;
@@ -1483,6 +1510,7 @@ fn detail_object<'js>(
         EventDetail::Wheel { mouse: m, dx, dy } => {
             d.set("x", m.pos.x as f64)?;
             d.set("y", m.pos.y as f64)?;
+            on_screen(&d, s, m.pos)?;
             d.set("button", 0)?;
             d.set("buttons", m.buttons)?;
             d.set("shift", m.modifiers.shift)?;
@@ -2000,17 +2028,38 @@ impl ScriptContext for JsContext {
         });
     }
 
-    fn page_event(&mut self, swap: bool, types: Option<&[Box<str>]>) -> bool {
+    fn page_event(
+        &mut self,
+        swap: bool,
+        types: Option<&[Box<str>]>,
+        next: Option<&lumen_common::script::NextEntry>,
+    ) -> bool {
         let types: Option<Vec<String>> = types.map(|t| t.iter().map(|t| t.to_string()).collect());
         let mut goes_on = false;
         self.run(|ctx, i| {
             let name = if swap { "pageswap" } else { "pagereveal" };
+            // [kind, key, id, URL, index, state]
+            let next = next.map(|n| {
+                let (key, id) = (
+                    crate::natives::nav_name(n.key),
+                    crate::natives::nav_name(n.id),
+                );
+                let state = n.state.clone().unwrap_or_default();
+                vec![
+                    n.kind.to_owned(),
+                    key,
+                    id,
+                    n.url.clone(),
+                    n.index.to_string(),
+                    state,
+                ]
+            });
             if types.is_none() && self.call::<_, bool>(ctx, i, "hears", (name,)) != Some(true) {
                 return;
             }
             self.call::<_, ()>(ctx, i, "loadChunk", ("transition",));
             goes_on = self
-                .call::<_, bool>(ctx, i, "pageMoment", (name, types))
+                .call::<_, bool>(ctx, i, "pageMoment", (name, types, next))
                 .unwrap_or(false);
         });
         goes_on

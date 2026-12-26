@@ -63,7 +63,6 @@ pub(crate) const SETTINGS_MAX_HEADER_LIST_SIZE: u16 = 0x6;
 
 pub(crate) const NO_ERROR: u32 = 0x0;
 pub(crate) const PROTOCOL_ERROR: u32 = 0x1;
-#[cfg(test)]
 pub(crate) const INTERNAL_ERROR: u32 = 0x2;
 pub(crate) const FLOW_CONTROL_ERROR: u32 = 0x3;
 const STREAM_CLOSED: u32 = 0x5;
@@ -1161,7 +1160,17 @@ struct Reader {
     pending: Option<(u32, bool, Vec<u8>)>,
 }
 
-fn run_reader(inner: &Inner, mut sock: TcpStream) {
+fn run_reader(inner: &Inner, sock: TcpStream) {
+    // A panic must not leave the connection in the pool: its requests, and
+    // all later ones to this server, would wait for nobody.
+    let read = std::panic::AssertUnwindSafe(|| read_frames(inner, &sock));
+    let stop = std::panic::catch_unwind(read)
+        .unwrap_or(Stop::Protocol(INTERNAL_ERROR, "the reader failed"));
+    finish(inner, stop);
+    let _ = sock.shutdown(Shutdown::Both);
+}
+
+fn read_frames(inner: &Inner, mut sock: &TcpStream) -> Stop {
     let mut raw = vec![0u8; 32 * 1024];
     let mut plain = Vec::with_capacity(32 * 1024);
     let mut reader = Reader {
@@ -1169,7 +1178,7 @@ fn run_reader(inner: &Inner, mut sock: TcpStream) {
         pending: None,
     };
     let mut fresh = 0;
-    let stop = 'conn: loop {
+    'conn: loop {
         // Feed the TLS session (the first pass drains records rustls read
         // during the handshake), then parse every complete frame.
         let peer_closed = match feed_tls(inner, &raw[..fresh], &mut plain) {
@@ -1241,9 +1250,7 @@ fn run_reader(inner: &Inner, mut sock: TcpStream) {
                 Err(e) => break 'conn Stop::Io(e),
             }
         };
-    };
-    finish(inner, stop);
-    let _ = sock.shutdown(Shutdown::Both);
+    }
 }
 
 /// Decrypt `data` into `plain`; `Ok(true)` once the peer sent close_notify

@@ -152,10 +152,7 @@ impl AudioParam {
     /// following ramp starts.
     pub fn set_value(&mut self, value: f64, clock: Clock) {
         self.init_value(value);
-        self.insert(
-            Event::new(clock.time(), self.value, Kind::SetValue),
-            clock,
-        );
+        self.insert(Event::new(clock.time(), self.value, Kind::SetValue), clock);
     }
 
     pub fn schedule(&mut self, event: AudioParamEvent, clock: Clock) {
@@ -200,7 +197,10 @@ impl AudioParam {
                     end_value,
                 };
                 if self.insert(Event::new(time, 0.0, kind), clock) {
-                    self.insert(Event::new(time + duration, end_value, Kind::CurveEnd), clock);
+                    self.insert(
+                        Event::new(time + duration, end_value, Kind::CurveEnd),
+                        clock,
+                    );
                 }
             }
             AudioParamEvent::Cancel { time } => {
@@ -444,9 +444,7 @@ impl AudioParam {
             let to = (until.saturating_sub(start) as usize).clamp(at, out.len());
             let span = &mut out[at..to];
             if let Some(ramp) = ramp {
-                value = fill_ramp(
-                    ramp, span, frame, rate, value, value1, time1, value2, time2,
-                );
+                value = fill_ramp(ramp, span, frame, rate, value, value1, time1, value2, time2);
                 frame += (to - at) as u64;
             } else {
                 match &event.kind {
@@ -465,7 +463,8 @@ impl AudioParam {
                         {
                             let cancel = time1 * rate;
                             if cancel <= frame as f64 && (frame as f64) < cancel + 1.0 {
-                                value = approach(value, *target, step(*time_constant, control_rate));
+                                value =
+                                    approach(value, *target, step(*time_constant, control_rate));
                             }
                         }
                         span.fill(value);
@@ -759,12 +758,7 @@ fn fill_target(
     }
     // Groups of four in `f32` like Chrome's SIMD loop.
     let c0 = step as f32;
-    let c = [
-        0.0,
-        c0,
-        c0 * (2.0 - c0),
-        c0 * ((c0 - 3.0) * c0 + 3.0),
-    ];
+    let c = [0.0, c0, c0 * (2.0 - c0), c0 * ((c0 - 3.0) * c0 + 3.0)];
     let c4 = c0 * (c0 * ((4.0 - c0) * c0 - 6.0) + 4.0);
     let (fours, rest) = out.as_chunks_mut::<4>();
     for four in fours {
@@ -817,17 +811,36 @@ mod tests {
     #[track_caller]
     fn assert_value(samples: &[f32], time: f64, want: f64) {
         let got = samples[(time * RATE).round() as usize];
-        assert!((got as f64 - want).abs() < 1e-3, "at {time}: {got}, want {want}");
+        assert!(
+            (got as f64 - want).abs() < 1e-3,
+            "at {time}: {got}, want {want}"
+        );
     }
 
     #[test]
     fn set_value_holds_until_the_next_event() {
-        let mut p = param(0.2, vec![
-            AudioParamEvent::SetValue { time: 0.05, value: 0.5 },
-            AudioParamEvent::SetValue { time: 0.10, value: -0.5 },
-        ]);
+        let mut p = param(
+            0.2,
+            vec![
+                AudioParamEvent::SetValue {
+                    time: 0.05,
+                    value: 0.5,
+                },
+                AudioParamEvent::SetValue {
+                    time: 0.10,
+                    value: -0.5,
+                },
+            ],
+        );
         let s = render(&mut p, 20);
-        for (t, want) in [(0.0, 0.2), (0.049, 0.2), (0.05, 0.5), (0.099, 0.5), (0.1, -0.5), (0.19, -0.5)] {
+        for (t, want) in [
+            (0.0, 0.2),
+            (0.049, 0.2),
+            (0.05, 0.5),
+            (0.099, 0.5),
+            (0.1, -0.5),
+            (0.19, -0.5),
+        ] {
             assert_value(&s, t, want);
         }
         assert_eq!(p.value(), -0.5);
@@ -835,13 +848,33 @@ mod tests {
 
     #[test]
     fn ramps_start_at_the_previous_event() {
-        let mut p = param(1.0, vec![
-            AudioParamEvent::SetValue { time: 0.02, value: 0.0 },
-            AudioParamEvent::LinearRamp { time: 0.12, value: 1.0 },
-            AudioParamEvent::ExponentialRamp { time: 0.18, value: 4.0 },
-        ]);
+        let mut p = param(
+            1.0,
+            vec![
+                AudioParamEvent::SetValue {
+                    time: 0.02,
+                    value: 0.0,
+                },
+                AudioParamEvent::LinearRamp {
+                    time: 0.12,
+                    value: 1.0,
+                },
+                AudioParamEvent::ExponentialRamp {
+                    time: 0.18,
+                    value: 4.0,
+                },
+            ],
+        );
         let s = render(&mut p, 20);
-        for (t, want) in [(0.01, 1.0), (0.02, 0.0), (0.07, 0.5), (0.12, 1.0), (0.15, 2.0), (0.18, 4.0), (0.19, 4.0)] {
+        for (t, want) in [
+            (0.01, 1.0),
+            (0.02, 0.0),
+            (0.07, 0.5),
+            (0.12, 1.0),
+            (0.15, 2.0),
+            (0.18, 4.0),
+            (0.19, 4.0),
+        ] {
             assert_value(&s, t, want);
         }
     }
@@ -852,7 +885,13 @@ mod tests {
     fn a_ramp_without_predecessor_starts_at_the_call() {
         let mut p = param(0.5, Vec::new());
         render(&mut p, 5);
-        p.schedule(AudioParamEvent::LinearRamp { time: 0.15, value: 1.5 }, at(5));
+        p.schedule(
+            AudioParamEvent::LinearRamp {
+                time: 0.15,
+                value: 1.5,
+            },
+            at(5),
+        );
         let mut block = [0.0; QUANTUM];
         p.frame_values(at(5), &mut block);
         assert!((block[0] - 0.5).abs() < 1e-6);
@@ -865,7 +904,13 @@ mod tests {
         let mut p = param(0.0, Vec::new());
         p.set_value(1.0, at(0));
         render(&mut p, 5);
-        p.schedule(AudioParamEvent::LinearRamp { time: 0.1, value: 0.0 }, at(5));
+        p.schedule(
+            AudioParamEvent::LinearRamp {
+                time: 0.1,
+                value: 0.0,
+            },
+            at(5),
+        );
         let mut block = [0.0; QUANTUM];
         p.frame_values(at(5), &mut block);
         assert!((block[0] - 0.5).abs() < 1e-5, "{}", block[0]);
@@ -873,10 +918,19 @@ mod tests {
 
     #[test]
     fn exponential_ramps_cannot_cross_zero() {
-        let mut p = param(0.0, vec![
-            AudioParamEvent::SetValue { time: 0.0, value: -1.0 },
-            AudioParamEvent::ExponentialRamp { time: 0.05, value: 1.0 },
-        ]);
+        let mut p = param(
+            0.0,
+            vec![
+                AudioParamEvent::SetValue {
+                    time: 0.0,
+                    value: -1.0,
+                },
+                AudioParamEvent::ExponentialRamp {
+                    time: 0.05,
+                    value: 1.0,
+                },
+            ],
+        );
         let s = render(&mut p, 10);
         assert_value(&s, 0.04, -1.0);
         assert_value(&s, 0.06, 1.0);
@@ -884,19 +938,32 @@ mod tests {
 
     #[test]
     fn target_decays_and_a_ramp_continues_from_it() {
-        let mut p = param(1.0, vec![
-            AudioParamEvent::SetTarget { time: 0.05, target: 0.0, time_constant: 0.05 },
-            AudioParamEvent::LinearRamp { time: 0.15, value: 1.0 },
-        ]);
+        let mut p = param(
+            1.0,
+            vec![
+                AudioParamEvent::SetTarget {
+                    time: 0.05,
+                    target: 0.0,
+                    time_constant: 0.05,
+                },
+                AudioParamEvent::LinearRamp {
+                    time: 0.15,
+                    value: 1.0,
+                },
+            ],
+        );
         let s = render(&mut p, 20);
         assert_value(&s, 0.04, 1.0);
         // The ramp takes over at the target's start.
         assert_value(&s, 0.10, 1.0);
-        let mut q = param(1.0, vec![AudioParamEvent::SetTarget {
-            time: 0.05,
-            target: 0.0,
-            time_constant: 0.05,
-        }]);
+        let mut q = param(
+            1.0,
+            vec![AudioParamEvent::SetTarget {
+                time: 0.05,
+                target: 0.0,
+                time_constant: 0.05,
+            }],
+        );
         let s = render(&mut q, 20);
         assert_value(&s, 0.10, (-1.0f64).exp());
         assert_value(&s, 0.15, (-2.0f64).exp());
@@ -905,42 +972,89 @@ mod tests {
     #[test]
     fn curves_interpolate_and_hold_their_end() {
         let curve = vec![0.0, 1.0, -1.0];
-        let mut p = param(0.3, vec![AudioParamEvent::ValueCurve { time: 0.02, duration: 0.1, curve }]);
+        let mut p = param(
+            0.3,
+            vec![AudioParamEvent::ValueCurve {
+                time: 0.02,
+                duration: 0.1,
+                curve,
+            }],
+        );
         let s = render(&mut p, 20);
-        for (t, want) in [(0.01, 0.3), (0.045, 0.5), (0.07, 1.0), (0.095, 0.0), (0.12, -1.0), (0.19, -1.0)] {
+        for (t, want) in [
+            (0.01, 0.3),
+            (0.045, 0.5),
+            (0.07, 1.0),
+            (0.095, 0.0),
+            (0.12, -1.0),
+            (0.19, -1.0),
+        ] {
             assert_value(&s, t, want);
         }
         // Nothing can be scheduled inside a curve.
         let before = p.events.len();
-        p.schedule(AudioParamEvent::ValueCurve { time: 0.5, duration: 0.1, curve: vec![0.0, 1.0] }, at(20));
+        p.schedule(
+            AudioParamEvent::ValueCurve {
+                time: 0.5,
+                duration: 0.1,
+                curve: vec![0.0, 1.0],
+            },
+            at(20),
+        );
         let with_curve = p.events.len();
         assert_eq!(with_curve, before.min(1) + 2);
-        p.schedule(AudioParamEvent::SetValue { time: 0.55, value: 1.0 }, at(20));
+        p.schedule(
+            AudioParamEvent::SetValue {
+                time: 0.55,
+                value: 1.0,
+            },
+            at(20),
+        );
         assert_eq!(p.events.len(), with_curve);
     }
 
     #[test]
     fn cancel_and_hold_freezes_ramps_targets_and_curves() {
         let hold = AudioParamEvent::CancelAndHold { time: 0.05 };
-        let ramp = AudioParamEvent::LinearRamp { time: 0.1, value: 1.0 };
+        let ramp = AudioParamEvent::LinearRamp {
+            time: 0.1,
+            value: 1.0,
+        };
         let s = render(&mut param(0.0, vec![ramp, hold.clone()]), 15);
         assert_value(&s, 0.025, 0.25);
         assert_value(&s, 0.12, 0.5);
-        let target = AudioParamEvent::SetTarget { time: 0.0, target: 0.0, time_constant: 0.05 };
+        let target = AudioParamEvent::SetTarget {
+            time: 0.0,
+            target: 0.0,
+            time_constant: 0.05,
+        };
         let s = render(&mut param(1.0, vec![target, hold.clone()]), 15);
         assert_value(&s, 0.12, (-1.0f64).exp());
-        let curve = AudioParamEvent::ValueCurve { time: 0.0, duration: 0.1, curve: vec![0.0, 2.0] };
+        let curve = AudioParamEvent::ValueCurve {
+            time: 0.0,
+            duration: 0.1,
+            curve: vec![0.0, 2.0],
+        };
         let s = render(&mut param(0.0, vec![curve, hold]), 15);
         assert_value(&s, 0.12, 1.0);
     }
 
     #[test]
     fn cancel_removes_later_events() {
-        let mut p = param(0.0, vec![
-            AudioParamEvent::SetValue { time: 0.05, value: 1.0 },
-            AudioParamEvent::SetValue { time: 0.1, value: 2.0 },
-            AudioParamEvent::Cancel { time: 0.07 },
-        ]);
+        let mut p = param(
+            0.0,
+            vec![
+                AudioParamEvent::SetValue {
+                    time: 0.05,
+                    value: 1.0,
+                },
+                AudioParamEvent::SetValue {
+                    time: 0.1,
+                    value: 2.0,
+                },
+                AudioParamEvent::Cancel { time: 0.07 },
+            ],
+        );
         let s = render(&mut p, 15);
         assert_value(&s, 0.06, 1.0);
         assert_value(&s, 0.14, 1.0);
@@ -948,7 +1062,10 @@ mod tests {
 
     #[test]
     fn k_rate_values_step_once_per_quantum() {
-        let ramp = AudioParamEvent::LinearRamp { time: 0.1, value: 1.0 };
+        let ramp = AudioParamEvent::LinearRamp {
+            time: 0.1,
+            value: 1.0,
+        };
         let mut p = param(0.0, vec![ramp]);
         for q in 0..12 {
             let want = (q as f32 * 0.1).min(1.0);
@@ -961,7 +1078,13 @@ mod tests {
     fn past_events_are_dropped() {
         let mut p = param(0.0, Vec::new());
         for q in 0..200 {
-            p.schedule(AudioParamEvent::SetValue { time: at(q).time(), value: q as f64 / 200.0 }, at(q));
+            p.schedule(
+                AudioParamEvent::SetValue {
+                    time: at(q).time(),
+                    value: q as f64 / 200.0,
+                },
+                at(q),
+            );
             p.frame_values(at(q), &mut [0.0; QUANTUM]);
         }
         assert!(p.events.len() < 4, "{} events", p.events.len());

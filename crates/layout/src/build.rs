@@ -2249,7 +2249,7 @@ impl<'a> Builder<'a> {
                         .shape(&pair, &FontDescriptor::from_style(style))
                         .breaks
                         .iter()
-                        .any(|at| at.offset as usize == a.len_utf8())
+                        .any(|at| at.offset == a.len_utf8())
                 }
                 _ => true,
             };
@@ -2525,7 +2525,46 @@ impl<'a> Builder<'a> {
         );
         self.flush_item_run(style, &mut items, &mut run, &mut anon);
         items.sort_by_key(|&(order, _)| order);
+        if matches!(style.display, Display::Flex | Display::InlineFlex) {
+            for &(_, item) in &items {
+                self.calculated_basis(item, style);
+            }
+        }
         items.into_iter().map(|(_, n)| n).collect()
+    }
+
+    /// `flex-basis: calc-size()`: the main size of `item` is that (its own
+    /// `width` or `height` does not count then), where the flex layout asks
+    /// for the size of its contents.
+    fn calculated_basis(&mut self, item: NodeId, parent: &ComputedStyle) {
+        let node = self.tree.node_mut(item);
+        let basis = node.style.flex_basis;
+        if !matches!(basis, LengthPercentageAuto::Size(..)) {
+            return;
+        }
+        let row = matches!(
+            parent.flex_direction,
+            lumen_common::style::FlexDirection::Row
+                | lumen_common::style::FlexDirection::RowReverse
+        );
+        let mut style = (*node.style).clone();
+        // (Chrome: the function of an automatic basis does not count.)
+        if matches!(
+            basis,
+            LengthPercentageAuto::Size(lumen_common::style::SizeBasis::Auto, _)
+        ) {
+            node.taffy.flex_basis = taffy::Dimension::auto();
+            return;
+        }
+        if row != parent.writing_mode.is_vertical() {
+            style.width = basis;
+            node.taffy.size.width = taffy::Dimension::auto();
+        } else {
+            style.height = basis;
+            node.taffy.size.height = taffy::Dimension::auto();
+        }
+        node.style = Arc::new(style);
+        node.taffy.flex_basis = taffy::Dimension::auto();
     }
 
     fn pseudo_item(

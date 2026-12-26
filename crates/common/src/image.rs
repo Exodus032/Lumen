@@ -1,10 +1,11 @@
 //! Decoded image contract. Decoder implemented by `lumen-paint` (`ImageCodec`).
 
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::Result;
+use crate::stored::StoredImage;
 
 /// Largest amount of memory one animated raster image may hold for playback:
 /// its frame pixels plus the composite buffers. A decoder that would need
@@ -39,15 +40,18 @@ pub fn type_supported(mime: &str) -> bool {
 /// **premultiplied** alpha, row-major, no padding (`pixels.len() == width *
 /// height * 4`). Vector images (SVG) carry an empty `pixels` and a
 /// [`VectorImage`] that the rasterizer renders at the size it is drawn, so
-/// a large SVG shown as a 10 px icon never costs more than the icon.
+/// a large SVG shown as a 10 px icon never costs more than the icon. Still
+/// images from the network are the same: `pixels` is empty and a
+/// [`StoredImage`] decodes them for the size drawn.
 #[derive(Clone)]
 pub struct DecodedImage {
     /// Intrinsic size in CSS px (the bitmap size for raster images).
     pub width: u32,
     pub height: u32,
-    /// The bitmap; empty when `vector` is set.
+    /// The bitmap; empty when `vector` or `stored` is set.
     pub pixels: Vec<u8>,
     pub vector: Option<Arc<dyn VectorImage>>,
+    pub stored: Option<Arc<StoredImage>>,
     /// `width`/`height` are a natural size; false for an SVG with only a
     /// `viewBox` (its size there is just a ratio: an `<img>` showing it
     /// fills the available width, as in browsers).
@@ -76,6 +80,67 @@ pub struct DecodedImage {
 pub struct Turned {
     orientation: u8,
     stored: OnceLock<Arc<DecodedImage>>,
+}
+
+impl Turned {
+    fn by(orientation: u8) -> Option<Arc<Turned>> {
+        (2..=8).contains(&orientation).then(|| {
+            Arc::new(Turned {
+                orientation,
+                stored: OnceLock::new(),
+            })
+        })
+    }
+}
+
+/// `Orientation` (1 to 8) of the TIFF structure of an Exif segment; 1 when
+/// it says nothing.
+pub fn orientation(exif: &[u8]) -> u8 {
+    let exif = exif.strip_prefix(b"Exif\0\0").unwrap_or(exif);
+    let read = || {
+        let little = match exif.first_chunk::<4>()? {
+            b"II*\0" => true,
+            b"MM\0*" => false,
+            _ => return None,
+        };
+        let short = |at: usize| {
+            let bytes = *exif.get(at..)?.first_chunk()?;
+            Some(if little {
+                u16::from_le_bytes(bytes)
+            } else {
+                u16::from_be_bytes(bytes)
+            })
+        };
+        let long = |at: usize| {
+            let (a, b) = (u32::from(short(at)?), u32::from(short(at + 2)?));
+            Some(if little { b << 16 | a } else { a << 16 | b })
+        };
+        let directory = long(4)? as usize;
+        let count = usize::from(short(directory)?);
+        let entry = (0..count)
+            .map(|i| directory + 2 + 12 * i)
+            .find(|&at| short(at) == Some(0x112))?;
+        // One SHORT.
+        (short(entry + 2)? == 3 && long(entry + 4)? == 1).then(|| short(entry + 8))?
+    };
+    read().filter(|v| (1..=8).contains(v)).unwrap_or(1) as u8
+}
+
+/// The orientation of a JPEG or PNG file. A camera states it at the start,
+/// so this looks for it there, without a decoder (files are decoded in
+/// another process).
+fn file_orientation(file: &[u8]) -> u8 {
+    let head = &file[..file.len().min(4096)];
+    let tag: &[u8] = if head.starts_with(b"\xFF\xD8") {
+        b"Exif\0\0"
+    } else if head.starts_with(b"\x89PNG") {
+        b"eXIf"
+    } else {
+        return 1;
+    };
+    head.windows(tag.len())
+        .position(|w| w == tag)
+        .map_or(1, |at| orientation(&file[at + tag.len()..]))
 }
 
 /// RGBA pixels turned by the Exif orientation `to`, and their size.
@@ -115,12 +180,7 @@ impl DecodedImage {
     pub fn upright(width: u32, height: u32, pixels: Vec<u8>, orientation: u8) -> DecodedImage {
         let (pixels, width, height) = turn(pixels, width, height, orientation);
         let mut image = DecodedImage::raster(width, height, pixels);
-        image.turned = (2..=8).contains(&orientation).then(|| {
-            Arc::new(Turned {
-                orientation,
-                stored: OnceLock::new(),
-            })
-        });
+        image.turned = Turned::by(orientation);
         image
     }
 
@@ -135,8 +195,11 @@ impl DecodedImage {
             same => same,
         };
         let make = || {
-            let (pixels, width, height) =
-                turn(image.pixels.clone(), image.width, image.height, back);
+            let upright = image.bitmap().unwrap_or_default();
+            if upright.len() != image.width as usize * image.height as usize * 4 {
+                return image.clone();
+            }
+            let (pixels, width, height) = turn(upright, image.width, image.height, back);
             Arc::new(DecodedImage {
                 origin_clean: image.origin_clean,
                 partial: image.partial,
@@ -153,6 +216,7 @@ impl DecodedImage {
             height,
             pixels,
             vector: None,
+            stored: None,
             natural_size: true,
             inner: None,
             animation: None,
@@ -162,18 +226,61 @@ impl DecodedImage {
         }
     }
 
+    /// The picture in `file`, decoded no further than it has to be: a still
+    /// raster image when it is drawn, an animation anew after a rest.
+    pub fn open(
+        file: Vec<u8>,
+        content_type: Option<&str>,
+        decoder: &Arc<dyn ImageDecoder>,
+    ) -> Result<DecodedImage> {
+        let turned = Turned::by(file_orientation(&file));
+        let file = match StoredImage::open(file, decoder) {
+            Ok(stored) => {
+                let (width, height) = stored.size();
+                let mut image = DecodedImage::raster(width, height, Vec::new());
+                image.stored = Some(Arc::new(stored));
+                image.turned = turned;
+                return Ok(image);
+            }
+            Err(file) => file,
+        };
+        let mut image = decoder.decode(&file, content_type)?;
+        if let Some(animation) = &image.animation {
+            animation.keep_file(file, decoder);
+            image.pixels = Vec::new();
+        } else if image.vector.is_none() {
+            let pixels = std::mem::take(&mut image.pixels);
+            let stored = StoredImage::decoded(file, (image.width, image.height), pixels, decoder);
+            image.stored = Some(Arc::new(stored));
+        }
+        Ok(image)
+    }
+
+    /// The whole bitmap of a raster image; an animation's current frame.
+    pub fn bitmap(&self) -> Option<Vec<u8>> {
+        if let Some(stored) = &self.stored {
+            return stored.pixels(0).map(|mip| mip.pixels.to_vec());
+        }
+        Some(match &self.animation {
+            Some(animation) => animation.frame_pixels_at(Instant::now()).to_vec(),
+            None => self.pixels.clone(),
+        })
+    }
+
     /// The frame this image shows at `now` when it animates (otherwise the
     /// caller draws `pixels`). The animation clock starts at the first call.
     pub fn frame_at(&self, now: Instant) -> Option<Arc<Vec<u8>>> {
         self.animation.as_ref().map(|a| a.frame_pixels_at(now))
     }
 
-    /// Bytes held (for memory accounting): the bitmap, the animation's
-    /// frames, or the vector source's estimate.
+    /// Bytes held (for memory accounting): the bitmap, the file and what is
+    /// decoded of it, the animation's frames, or the vector source's
+    /// estimate.
     pub fn byte_size(&self) -> usize {
         self.pixels.len()
             + self.animation.as_ref().map_or(0, |a| a.byte_size())
             + self.vector.as_ref().map_or(0, |v| v.byte_size())
+            + self.stored.as_ref().map_or(0, |s| s.byte_size())
     }
 }
 
@@ -183,6 +290,11 @@ impl PartialEq for DecodedImage {
             && self.height == other.height
             && self.origin_clean == other.origin_clean
             && self.pixels == other.pixels
+            && match (&self.stored, &other.stored) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
             && match (&self.vector, &other.vector) {
                 (None, None) => true,
                 (Some(a), Some(b)) => std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)),
@@ -291,16 +403,25 @@ impl AnimationFrame {
     }
 }
 
+/// The file of an animation and what decodes it.
+type AnimationFile = (Box<[u8]>, Arc<dyn ImageDecoder>);
+
 /// Playback state of an animated raster image: the frames, their delays,
 /// disposal and loop count. Frames are composited lazily into one canvas
 /// (kept between frames), so memory stays bounded by the frame storage plus
 /// two canvases (see [`MAX_ANIMATION_BYTES`]). The clock starts lazily at
 /// the first time query, so an image that is decoded but never shown does
-/// not run.
+/// not run. One nobody sees may [`rest`](Self::rest): the clock goes on, the
+/// frames are decoded again when they are drawn.
 pub struct AnimatedImage {
     width: u32,
     height: u32,
-    frames: Vec<AnimationFrame>,
+    /// `None` while it rests.
+    frames: Mutex<Option<Arc<Vec<AnimationFrame>>>>,
+    /// Bytes of `frames` when they are there.
+    frame_bytes: usize,
+    /// The file the frames are from.
+    source: OnceLock<AnimationFile>,
     /// Times to play through; 0 = forever.
     plays: u32,
     /// Start time of each frame within one play, in milliseconds.
@@ -322,6 +443,25 @@ struct Composite {
     saved: Option<Arc<Vec<u8>>>,
     /// The last frame returned from [`AnimatedImage::frame_pixels_at`].
     frame: Option<(usize, Arc<Vec<u8>>)>,
+    /// When a frame was last asked for.
+    used: Option<Instant>,
+}
+
+impl Composite {
+    /// No frame yet, on a canvas of `len` bytes.
+    fn blank(len: usize) -> Composite {
+        Composite {
+            index: None,
+            canvas: Arc::new(vec![0; len]),
+            saved: None,
+            frame: None,
+            used: None,
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl AnimatedImage {
@@ -369,23 +509,15 @@ impl AnimatedImage {
         Some(AnimatedImage {
             width,
             height,
-            frames,
+            frames: Mutex::new(Some(Arc::new(frames))),
+            frame_bytes: bytes,
+            source: OnceLock::new(),
             plays,
             starts,
             total_ms,
             start: Mutex::new(None),
-            composite: Mutex::new(Composite {
-                index: None,
-                canvas: Arc::new(vec![0; canvas]),
-                saved: None,
-                frame: None,
-            }),
+            composite: Mutex::new(Composite::blank(0)),
         })
-    }
-
-    /// The frames as decoded, in order.
-    pub fn frames(&self) -> &[AnimationFrame] {
-        &self.frames
     }
 
     /// Times to play through; 0 = forever.
@@ -395,7 +527,66 @@ impl AnimatedImage {
 
     /// Number of frames in one play.
     pub fn frame_count(&self) -> usize {
-        self.frames.len()
+        self.starts.len()
+    }
+
+    /// The frames were decoded from `file`, and can be again.
+    pub fn keep_file(&self, file: Vec<u8>, decoder: &Arc<dyn ImageDecoder>) {
+        if file.len() < self.frame_bytes / 2 {
+            let _ = self
+                .source
+                .set((file.into_boxed_slice(), Arc::clone(decoder)));
+        }
+    }
+
+    /// Nobody sees it: keep only the file, unless a frame was asked for
+    /// within the last `rest`; then when that will be over.
+    pub fn rest(&self, now: Instant, rest: Duration) -> Option<Instant> {
+        self.source.get()?;
+        let mut composite = lock(&self.composite);
+        if let Some(due) = composite.used.map(|used| used + rest)
+            && due > now
+        {
+            return Some(due);
+        }
+        *lock(&self.frames) = None;
+        *composite = Composite::blank(0);
+        None
+    }
+
+    pub fn resting(&self) -> bool {
+        lock(&self.frames).is_none()
+    }
+
+    /// The frames, decoded again after a rest (none if that fails).
+    pub fn wake(&self) -> Arc<Vec<AnimationFrame>> {
+        let mut frames = lock(&self.frames);
+        if let Some(frames) = &*frames {
+            return Arc::clone(frames);
+        }
+        let again = self
+            .source
+            .get()
+            .and_then(|(file, decoder)| decoder.decode(file, None).ok())
+            .and_then(|image| image.animation)
+            .and_then(|animation| lock(&animation.frames).take())
+            .filter(|again| again.len() == self.starts.len())
+            .unwrap_or_default();
+        *frames = Some(Arc::clone(&again));
+        again
+    }
+
+    /// Frame `index` whatever the time is: its pixels as
+    /// [`Self::frame_pixels_at`] gives them, when it starts and how long it
+    /// stays.
+    pub fn frame(&self, index: usize) -> Option<(Arc<Vec<u8>>, Duration, Duration)> {
+        let start = *self.starts.get(index)?;
+        let end = self.starts.get(index + 1).unwrap_or(&self.total_ms);
+        let delay = Duration::from_millis(end - start);
+        let mut composite = lock(&self.composite);
+        self.composite_to(&mut composite, index);
+        let pixels = Arc::clone(&composite.frame.as_ref()?.1);
+        Some((pixels, Duration::from_millis(start), delay))
     }
 
     /// Index of the frame shown at `now` (the last frame once a finite
@@ -410,7 +601,8 @@ impl AnimatedImage {
     /// (the composited bitmap is shared), one composite step per new frame.
     pub fn frame_pixels_at(&self, now: Instant) -> Arc<Vec<u8>> {
         let index = self.frame_index_at(now);
-        let mut composite = self.composite.lock().unwrap_or_else(|e| e.into_inner());
+        let mut composite = lock(&self.composite);
+        composite.used = Some(now);
         if let Some((shown, pixels)) = &composite.frame
             && *shown == index
         {
@@ -433,7 +625,7 @@ impl AnimatedImage {
             return None;
         }
         let (index, play) = self.index_at(elapsed);
-        let (next_play, next_offset) = if index + 1 < self.frames.len() {
+        let (next_play, next_offset) = if index + 1 < self.starts.len() {
             (play, self.starts[index + 1])
         } else {
             (play + 1, 0)
@@ -447,17 +639,21 @@ impl AnimatedImage {
         self.start(now).checked_add(Duration::from_millis(ms))
     }
 
-    /// Bytes held: the frame pixels plus the two composite canvases.
+    /// Bytes held: the frame pixels plus the two composite canvases, and
+    /// the file.
     pub fn byte_size(&self) -> usize {
+        let file = self.source.get().map_or(0, |(file, _)| file.len());
+        if self.resting() {
+            return file;
+        }
         let canvas = self.width as usize * self.height as usize * 4;
-        let frames: usize = self.frames.iter().map(|f| f.pixels.len() + 64).sum();
-        frames.saturating_add(canvas.saturating_mul(2))
+        file + self.frame_bytes.saturating_add(canvas.saturating_mul(2))
     }
 
     /// The animation clock, started at the first query so an image is never
     /// mid-animation when it first becomes visible.
     fn start(&self, now: Instant) -> Instant {
-        let mut start = self.start.lock().unwrap_or_else(|e| e.into_inner());
+        let mut start = lock(&self.start);
         *start.get_or_insert(now)
     }
 
@@ -473,7 +669,7 @@ impl AnimatedImage {
             let total = self.total_ms.saturating_mul(u64::from(self.plays));
             if elapsed >= total {
                 return (
-                    self.frames.len() - 1,
+                    self.starts.len() - 1,
                     u64::from(self.plays).saturating_sub(1),
                 );
             }
@@ -484,19 +680,20 @@ impl AnimatedImage {
             .starts
             .partition_point(|start| *start <= offset)
             .saturating_sub(1);
-        (index.min(self.frames.len() - 1), play)
+        (index.min(self.starts.len() - 1), play)
     }
 
     /// Advance the canvas to `target`, applying the previous frame's
     /// disposal first; restart from a blank canvas backwards.
     fn composite_to(&self, composite: &mut Composite, target: usize) {
-        if composite.canvas.len() != self.width as usize * self.height as usize * 4 {
-            *composite = Composite {
-                index: None,
-                canvas: Arc::new(vec![0; self.width as usize * self.height as usize * 4]),
-                saved: None,
-                frame: None,
-            };
+        let frames = self.wake();
+        let canvas = self.width as usize * self.height as usize * 4;
+        if composite.canvas.len() != canvas {
+            *composite = Composite::blank(canvas);
+        }
+        if frames.is_empty() {
+            composite.frame = Some((target, Arc::clone(&composite.canvas)));
+            return;
         }
         if composite.index.is_none_or(|index| index > target) {
             composite.canvas = Arc::new(vec![0; composite.canvas.len()]);
@@ -505,20 +702,19 @@ impl AnimatedImage {
             composite.frame = None;
         }
         if composite.index.is_none() {
-            self.paint_frame(composite, 0);
+            self.paint_frame(composite, &frames[0]);
             composite.index = Some(0);
         }
         while let Some(index) = composite.index.filter(|index| *index < target) {
-            self.dispose_frame(composite, index);
-            self.paint_frame(composite, index + 1);
+            self.dispose_frame(composite, &frames[index]);
+            self.paint_frame(composite, &frames[index + 1]);
             composite.index = Some(index + 1);
         }
         composite.frame = Some((target, Arc::clone(&composite.canvas)));
     }
 
-    fn paint_frame(&self, composite: &mut Composite, index: usize) {
+    fn paint_frame(&self, composite: &mut Composite, frame: &AnimationFrame) {
         composite.frame = None;
-        let frame = &self.frames[index];
         if frame.dispose == FrameDisposal::Previous && composite.saved.is_none() {
             composite.saved = Some(Arc::clone(&composite.canvas));
         }
@@ -553,12 +749,11 @@ impl AnimatedImage {
         }
     }
 
-    fn dispose_frame(&self, composite: &mut Composite, index: usize) {
+    fn dispose_frame(&self, composite: &mut Composite, frame: &AnimationFrame) {
         composite.frame = None;
-        match self.frames[index].dispose {
+        match frame.dispose {
             FrameDisposal::Keep => {}
             FrameDisposal::Background => {
-                let frame = &self.frames[index];
                 let w = frame.width.min(self.width.saturating_sub(frame.left)) as usize * 4;
                 let canvas = Arc::make_mut(&mut composite.canvas);
                 for row in 0..frame.height.min(self.height.saturating_sub(frame.top)) {
@@ -634,11 +829,48 @@ pub trait ImageDecoder: Send + Sync {
     /// above the pixel limit (PLAN.md: 32 Mpx) → [`crate::Error::TooLarge`];
     /// garbage → [`crate::Error::Decode`].
     fn decode(&self, bytes: &[u8], content_type: Option<&str>) -> Result<DecodedImage>;
+
+    /// The size of the still raster image in `bytes`, read from its header:
+    /// it can be decoded later. `None`: decode it now, to see what it is
+    /// (animations, SVG, icon files, damaged ones).
+    fn still_size(&self, bytes: &[u8]) -> Option<(u32, u32)> {
+        let _ = bytes;
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_byte_orders_are_read() {
+        let little = b"Exif\0\0II*\0\x08\0\0\0\x02\0\0\x01\x03\0\x01\0\0\0\x09\0\0\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0";
+        let big = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x03\0\0";
+        assert_eq!(orientation(little), 6);
+        assert_eq!(orientation(big), 3);
+        for len in 0..little.len() - 4 {
+            assert_eq!(orientation(&little[..len]), 1);
+        }
+    }
+
+    #[test]
+    fn pictures_are_shown_as_stored() {
+        let exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0";
+        assert_eq!(
+            file_orientation(&[b"\xFF\xD8\xFF\xE1\0\0".as_slice(), exif].concat()),
+            6
+        );
+        assert_eq!(file_orientation(&[b"RIFF".as_slice(), exif].concat()), 1);
+        assert_eq!(file_orientation(b"\xFF\xD8Exif\0\0"), 1);
+        let stored: Vec<u8> = b"abcdef".iter().flat_map(|&c| [c; 4]).collect();
+        for to in 1..=8 {
+            let upright = Arc::new(DecodedImage::upright(2, 3, stored.clone(), to));
+            let back = DecodedImage::as_stored(&upright);
+            assert_eq!((back.width, back.height), (2, 3));
+            assert_eq!(back.pixels, stored, "{to}");
+        }
+    }
 
     #[test]
     fn every_orientation_turns_its_own_way() {

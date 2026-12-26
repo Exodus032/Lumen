@@ -29,7 +29,7 @@ use lumen_common::Url;
 use lumen_common::capture_use;
 use lumen_common::display::Rasterizer;
 use lumen_common::farewell;
-use lumen_common::msg::{EngineEvent, TabId, TabSpawner};
+use lumen_common::msg::{EngineEvent, PopupShape, TabId, TabSpawner};
 use lumen_common::net::Initiator;
 use lumen_common::prefs::EnginePrefs;
 use lumen_common::security::Sandbox;
@@ -41,7 +41,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::WindowId;
 
 use super::app_share::{self, ShareEvent};
-use super::{App, Compaction, Options, ServiceWorkerRequest, UserEvent, automation_enabled};
+use super::{
+    App, Compaction, Options, ServiceWorkerRequest, UserEvent, app_small, automation_enabled,
+};
 use crate::ShellDeps;
 use crate::automation::Command;
 use crate::downloads::{DownloadEvent, Downloads};
@@ -154,6 +156,8 @@ pub(super) enum WindowInit {
     NewTab,
     /// A tab dragged out of another window (engine and history kept).
     Adopt(Box<Tab>),
+    /// The page of a small window (`app_small`).
+    Small(Box<Tab>),
     /// "Open link in new window".
     Link {
         url: Url,
@@ -184,6 +188,10 @@ pub(super) enum WindowRequest {
         tab: Box<Tab>,
         at: Option<(i32, i32)>,
     },
+    /// A small window a page opened.
+    Small { tab: Box<Tab>, shape: PopupShape },
+    /// A tab for an ordinary window.
+    Tab(Box<Tab>),
 }
 
 /// Every browser window, and the profiles behind them.
@@ -328,6 +336,13 @@ impl Browser {
                 let _ = p.send_event(UserEvent::Capture(tab));
             }
         });
+        let trouble_proxy = Arc::clone(&proxy);
+        lumen_common::trouble::listen(move |message| {
+            eprintln!("lumen: {message}");
+            if let Ok(p) = trouble_proxy.lock() {
+                let _ = p.send_event(UserEvent::Trouble(message.to_owned()));
+            }
+        });
         let common = Common {
             text: Arc::clone(&deps.services.text),
             rasterizer: deps.rasterizer,
@@ -425,6 +440,62 @@ impl Browser {
                 Vec::new()
             },
         };
+        self.show(event_loop, profile, options, init);
+    }
+
+    /// The window with the page in `tab`, which one in window `idx` opened.
+    fn open_small(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        idx: usize,
+        tab: Box<Tab>,
+        shape: PopupShape,
+    ) {
+        let opener = &self.windows[idx];
+        let (scale, zoom) = (opener.scale, opener.page_zoom);
+        let from = opener.window_place();
+        let cascade = (f64::from(CASCADE) * scale).round() as i32;
+        let wanted = app_small::place(shape, from, opener.page_viewport(), (scale, zoom), cascade);
+        let area = sys::work_area(from.x, from.y);
+        let place = match area {
+            Some(area) => app_small::fit(wanted, area, app_small::smallest(scale)),
+            None => wanted,
+        };
+        let css = |v: i32| (f64::from(v) / scale).round() as u32;
+        let options = Options {
+            size: Some((css(place.width), css(place.height))),
+            position: Some((place.x, place.y)),
+            headless: self.options.headless,
+            urls: Vec::new(),
+        };
+        let profile = match opener.incognito {
+            true => self.incognito.clone(),
+            false => Some(self.normal.clone()),
+        };
+        if let Some(profile) = profile {
+            self.show(event_loop, profile, options, WindowInit::Small(tab));
+        }
+    }
+
+    /// `tab` goes to the last ordinary window, or a new one.
+    fn open_as_tab(&mut self, event_loop: &ActiveEventLoop, incognito: bool, tab: Box<Tab>) {
+        let fits = |w: &App| !w.small && w.incognito == incognito;
+        let Some(idx) = self.windows.iter().rposition(fits) else {
+            self.open_window(event_loop, incognito, WindowInit::Adopt(tab), None);
+            return;
+        };
+        let id = tab.id();
+        self.windows[idx].tabs.adopt_tab(*tab, Instant::now());
+        self.focus_tab(id);
+    }
+
+    fn show(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        profile: Profile,
+        options: Options,
+        init: WindowInit,
+    ) {
         let mut app = App::new(&self.common, profile, self.settings.clone(), options, init);
         match app.start(event_loop) {
             Ok(()) => {
@@ -453,7 +524,7 @@ impl Browser {
             return;
         }
         let mut app = self.windows.remove(idx);
-        if !app.incognito && self.windows.iter().all(|w| w.incognito) {
+        if !app.incognito && !app.small && self.windows.iter().all(|w| w.incognito || w.small) {
             self.session_storages = app.save_state();
             app.fetcher.save_cookies();
         }
@@ -525,6 +596,7 @@ impl Browser {
         let Some(app) = self.windows.get_mut(idx) else {
             return;
         };
+        app.hand_over();
         let requests = std::mem::take(&mut app.requests);
         let bookmarks = std::mem::take(&mut app.bookmarks_changed);
         let sessions_cleared = std::mem::take(&mut app.sessions_cleared);
@@ -573,6 +645,10 @@ impl Browser {
                 WindowRequest::TearOff { tab, at } => {
                     self.open_window(event_loop, incognito, WindowInit::Adopt(tab), at);
                 }
+                WindowRequest::Small { tab, shape } => {
+                    self.open_small(event_loop, idx, tab, shape);
+                }
+                WindowRequest::Tab(tab) => self.open_as_tab(event_loop, incognito, tab),
                 WindowRequest::Close => close = true,
                 WindowRequest::ShareTabs => self.offer_tabs(idx),
             }
@@ -632,12 +708,24 @@ impl ApplicationHandler<UserEvent> for Browser {
                 let Some(idx) = self.windows.iter().position(|w| w.tabs.has_tab(tab)) else {
                     return;
                 };
+                let to_front = matches!(event, EngineEvent::FocusWindow);
                 self.windows[idx].engine_event(tab, epoch, event);
+                if to_front && self.windows[idx].tabs.has_tab(tab) {
+                    self.focus_tab(tab);
+                }
                 idx
             }
             UserEvent::Capture(tab) => {
                 if let Some(w) = self.windows.iter().find(|w| w.tabs.has_tab(tab)) {
                     w.request_redraw();
+                }
+                return;
+            }
+            UserEvent::Trouble(message) => {
+                // (The reason is in the consoles.)
+                let what = message.split(": ").next().unwrap_or_default();
+                for w in &mut self.windows {
+                    w.show_message(what);
                 }
                 return;
             }
@@ -751,10 +839,23 @@ impl ApplicationHandler<UserEvent> for Browser {
         self.common.shares.borrow().end_lost(exists);
         let mut deadline = None;
         let (mut live, mut live_web) = (0, 0);
+        // (Pages in several windows can be connected.)
+        if let [only] = &mut self.windows[..] {
+            only.tabs.set_kin(Vec::new());
+        } else {
+            for i in 0..self.windows.len() {
+                let others = self.windows.iter().enumerate().filter(|(j, _)| *j != i);
+                let kin = others.flat_map(|(_, w)| w.tabs.families()).collect();
+                self.windows[i].tabs.set_kin(kin);
+            }
+        }
         for w in &mut self.windows {
             deadline = [deadline, w.about_to_wait(now)].into_iter().flatten().min();
             live += w.tabs.live_count();
             live_web += w.tabs.live_web_count();
+            if let Some(at) = w.tabs.take_freed() {
+                self.compaction.follow(at);
+            }
         }
         // (The last page did not answer in time.)
         if let Some(idx) = self.windows.iter().position(|w| w.tabs.window_let_go()) {
@@ -765,7 +866,8 @@ impl ApplicationHandler<UserEvent> for Browser {
                 // Every handle trims the one process-wide shape cache.
                 lumen_text::LumenTextSystem::new().trim_caches();
             }
-            sys::compact_heaps();
+            // (It goes through all the heaps: not on this thread.)
+            std::thread::spawn(sys::compact_heaps);
         }
         match [deadline, self.compaction.deadline()]
             .into_iter()

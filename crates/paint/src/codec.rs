@@ -16,6 +16,9 @@ use lumen_common::image::{
     AnimatedImage, AnimationFrame, DecodedImage, FrameDisposal, MAX_ANIMATION_BYTES, VectorImage,
 };
 use lumen_common::{Error, Result};
+use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
 
 use colour::{Colours, Icc, ToSrgb};
 
@@ -110,6 +113,41 @@ pub(crate) fn decode(bytes: &[u8], content_type: Option<&str>) -> Result<Decoded
     }
 }
 
+/// The size of a still raster image from its header ([`ImageDecoder::still_size`]).
+///
+/// [`ImageDecoder::still_size`]: lumen_common::image::ImageDecoder::still_size
+pub(crate) fn still_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let (width, height) = match sniff(bytes)? {
+        Format::Png => {
+            let reader = png::Decoder::new(Cursor::new(bytes)).read_info().ok()?;
+            let info = reader.info();
+            if info.animation_control().is_some_and(|a| a.num_frames > 1) {
+                return None;
+            }
+            let exif = info.exif_metadata.as_deref();
+            exif::turned(info.size(), exif.map_or(1, exif::orientation))
+        }
+        Format::Jpeg => {
+            let mut decoder = jpeg_decoder(bytes);
+            decoder.decode_headers().ok()?;
+            let info = decoder.info()?;
+            let size = (u32::from(info.width), u32::from(info.height));
+            exif::turned(size, decoder.exif().map_or(1, |e| exif::orientation(e)))
+        }
+        Format::WebP => {
+            let decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
+            if decoder.is_animated() && decoder.num_frames() > 1 {
+                return None;
+            }
+            decoder.dimensions()
+        }
+        Format::Avif => avif::still_size(bytes)?,
+        Format::Gif | Format::Bmp | Format::Ico => return None,
+    };
+    check_dimensions(width, height).ok()?;
+    Some((width, height))
+}
+
 /// Parse an SVG once into a [`VectorImage`] with its intrinsic size; the
 /// rasterizer renders it at the size it is drawn. Embedded (`data:`)
 /// raster images are decoded by resvg; external references are never
@@ -158,6 +196,7 @@ fn decode_svg(bytes: &[u8]) -> Result<DecodedImage> {
         partial: false,
         turned: None,
         inner: None,
+        stored: None,
         vector: Some(Arc::new(Svg {
             tree,
             fit,
@@ -839,17 +878,20 @@ fn without_inks([a, b, c, k]: [u8; 4], ycc: bool) -> [u8; 4] {
     [r, g, b, 255]
 }
 
-fn decode_jpeg(bytes: &[u8]) -> Result<DecodedImage> {
-    use zune_jpeg::zune_core::bytestream::ZCursor;
-    use zune_jpeg::zune_core::colorspace::ColorSpace;
-    use zune_jpeg::zune_core::options::DecoderOptions;
-
-    // Let the dimension check below (not zune's own 16 Ki default) decide.
-    let options = DecoderOptions::default()
+fn jpeg_options(to: ColorSpace) -> DecoderOptions {
+    // The callers' dimension check (not zune's own 16 Ki default) decides.
+    DecoderOptions::default()
         .set_max_width(usize::from(u16::MAX))
         .set_max_height(usize::from(u16::MAX))
-        .jpeg_set_out_colorspace(ColorSpace::RGBA);
-    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+        .jpeg_set_out_colorspace(to)
+}
+
+fn jpeg_decoder(bytes: &[u8]) -> zune_jpeg::JpegDecoder<ZCursor<&[u8]>> {
+    zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), jpeg_options(ColorSpace::RGBA))
+}
+
+fn decode_jpeg(bytes: &[u8]) -> Result<DecodedImage> {
+    let mut decoder = jpeg_decoder(bytes);
     decoder
         .decode_headers()
         .map_err(|e| decode_err("JPEG", e))?;
@@ -863,7 +905,7 @@ fn decode_jpeg(bytes: &[u8]) -> Result<DecodedImage> {
     if let Some(input) = print {
         // The four inks as they are: zune-jpeg 0.5 mixes up the channels
         // when it converts them.
-        decoder.set_options(options.jpeg_set_out_colorspace(input));
+        decoder.set_options(jpeg_options(input));
     }
     let channels = decoder
         .output_colorspace()
@@ -993,6 +1035,7 @@ fn decode_gif_animation(bytes: &[u8]) -> Result<Option<DecodedImage>> {
         width,
         height,
         pixels: first_pixels,
+        stored: None,
         vector: None,
         natural_size: true,
         inner: None,
@@ -1275,6 +1318,7 @@ fn decode_webp_animation(
         width,
         height,
         pixels: first_pixels,
+        stored: None,
         vector: None,
         natural_size: true,
         inner: None,
@@ -1297,6 +1341,38 @@ mod tests {
         assert_eq!(sniff(b"RIFF\0\0\0\0WEBPVP8 "), Some(Format::WebP));
         assert_eq!(sniff(b"RIFF\0\0\0\0WAVE"), None);
         assert_eq!(sniff(b""), None);
+    }
+
+    /// Pictures are laid out by the size in their header long before they are
+    /// decoded; what moves has to be decoded as a whole.
+    #[test]
+    fn the_header_has_the_decoded_size() {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        let mut turned = Vec::new();
+        for file in std::fs::read_dir(folder).unwrap() {
+            let path = file.unwrap().path();
+            let bytes = std::fs::read(&path).unwrap();
+            let Some(size) = still_size(&bytes) else {
+                continue;
+            };
+            let image = decode(&bytes, None).unwrap();
+            assert_eq!((image.width, image.height), size, "{path:?}");
+            assert!(image.animation.is_none(), "{path:?}");
+            turned.push(size);
+        }
+        assert!(turned.len() >= 6, "{turned:?}");
+
+        let mut moving = Vec::new();
+        let mut encoder = png::Encoder::new(&mut moving, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_animated(2, 0).unwrap();
+        encoder.set_frame_delay(1, 5).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[255, 0, 0, 255]).unwrap();
+        writer.write_image_data(&[0, 0, 255, 255]).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(still_size(&moving), None);
+        assert!(decode(&moving, None).unwrap().animation.is_some());
     }
 
     #[test]

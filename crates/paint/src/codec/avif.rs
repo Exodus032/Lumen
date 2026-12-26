@@ -52,6 +52,18 @@ pub(super) fn decode_avif(bytes: &[u8]) -> Result<DecodedImage> {
     Ok(DecodedImage::raster(width, height, pixels))
 }
 
+/// The size a still image will have; `None` for sequences and damaged files.
+pub(super) fn still_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if boxes::brands(bytes)?.next() == Some(b"avis") {
+        return None;
+    }
+    let file = File::parse(bytes).ok()?;
+    let item = file.primary().ok()?;
+    let (width, height) = file.size(item).ok()?;
+    check_dimensions(width, height).ok()?;
+    Some(Placement::of(&file, item).ok()?.size())
+}
+
 /// An image item: one picture, or a grid of them.
 fn decode_item(file: &File<'_>, item: &Item) -> Result<Planes> {
     let grid = file.grid(item).map_err(|e| decode_err("AVIF", e))?;

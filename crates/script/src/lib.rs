@@ -118,6 +118,7 @@ mod cache_store;
 mod canvas;
 mod code_cache;
 mod codec;
+mod codecs;
 mod context;
 mod csp;
 mod css;

@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use lumen_common::Origin;
 use lumen_common::farewell::Hold;
-use lumen_common::msg::EngineEvent;
+use lumen_common::msg::{EngineEvent, SleepingWindow};
 use lumen_common::script::ChildRealms;
 
 use crate::engine::{Content, End, Engine};
@@ -266,13 +266,14 @@ impl Host {
     fn finish(&self, engine: &Rc<RefCell<Engine>>, end: End, hold: Hold) {
         let last = {
             let engine = engine.borrow();
-            let state = engine.state().filter(|_| engine.place.left());
+            let state = engine.state();
             state.map(|s| (s.borrow().doc.origin(), engine.place.id()))
         };
         finish(engine, end, hold);
         // (Script here that has the window sees that its document is one
         // elsewhere now.)
         if let Some((origin, id)) = last
+            && engine.borrow().place.left()
             && !self.engine(id).is_some_and(|e| !Rc::ptr_eq(&e, engine))
         {
             self.left(&origin, id);
@@ -286,10 +287,17 @@ fn finish(engine: &Rc<RefCell<Engine>>, end: End, hold: Hold) {
     match end {
         // (Another engine goes on with the window and its next document.)
         End::Moved => return,
-        End::Discarded => engine.discard_frames(),
+        End::Discarded => {
+            engine.discard_frames();
+            if let Some(sleeper) = engine.place.sleep() {
+                let window = SleepingWindow(Arc::new(sleeper));
+                engine.emit(EngineEvent::Asleep(window));
+            }
+        }
         // (A crash here changes nothing any more.)
         End::Dropped | End::Closed => {
             let _ = panic::catch_unwind(AssertUnwindSafe(|| engine.leave()));
+            engine.pass_on();
         }
     }
     drop(hold);

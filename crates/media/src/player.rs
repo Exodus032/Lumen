@@ -18,26 +18,29 @@ use lumen_common::media::{
 use lumen_common::net::{Fetcher, Request};
 use lumen_common::tracks::{PixelFormat, TrackSource, VideoFrame, now_us};
 
-use crate::convert::{self, Nv12Frame};
+use crate::convert::{self, Converter, Nv12Frame, Turn};
 use crate::crypt::{CryptError, Decryptor};
 use crate::decode::video_available;
 use crate::frame_queue::{Decoded, FrameQueue};
 use crate::idle::{Idle, Use};
 use crate::mime;
-use crate::mp4::{self, Codec, Colour, Kind};
+use crate::mp4::{self, Append, Codec, Colour, FragTrack, Kind};
 use crate::remote::Loss;
 use crate::segment::SegmentParser;
 use crate::source::RangeLoader;
 use crate::source_track::{Buffer, SourceTrack};
 use crate::surface::Surface;
-use crate::track_buffer::{AUDIO_QUOTA, TrackBuffer, VIDEO_QUOTA};
+use crate::track_buffer::{AUDIO_QUOTA, Sample, TrackBuffer, VIDEO_QUOTA};
 use crate::track_out::TrackOut;
+use crate::turns::Permit;
 
 /// How far ahead of the clock the decoder is allowed to run (seconds).
 const DECODE_AHEAD: f64 = 2.0;
 /// How often a player looks whether it needs a decoder again, or has the key
 /// it waits for.
 const RESTING_WAIT: Duration = Duration::from_millis(50);
+/// Between two tries to get a decoder.
+const TURN_WAIT: Duration = Duration::from_millis(20);
 /// A thread with nothing to do until the next call sleeps this long.
 const IDLE_WAIT: Duration = Duration::from_millis(500);
 /// Largest `moov` box read into memory.
@@ -541,6 +544,8 @@ impl Shared {
 struct TrackSlot {
     kind: Kind,
     codec: Option<Arc<Codec>>,
+    /// From the stored pictures to the shown ones.
+    turn: Turn,
     buffer: Buffer,
 }
 
@@ -552,7 +557,8 @@ fn find_slot(tracks: &mut [TrackSlot], kind: Kind) -> Option<&mut TrackSlot> {
 
 /// What every track has (`HTMLMediaElement.buffered`). At the end of the
 /// stream a shorter track does not count.
-fn common_ranges(tracks: &[TrackSlot]) -> Vec<(f64, f64)> {
+fn common_ranges<'a>(tracks: impl Iterator<Item = &'a TrackSlot>) -> Vec<(f64, f64)> {
+    let tracks: Vec<&TrackSlot> = tracks.collect();
     let ended = !tracks.is_empty() && tracks.iter().all(|slot| slot.buffer.eos());
     let ends = tracks.iter().filter_map(|slot| slot.buffer.end_time());
     let end = ends.fold(0.0, f64::max);
@@ -574,7 +580,8 @@ fn common_ranges(tracks: &[TrackSlot]) -> Vec<(f64, f64)> {
 
 struct SourceBufferState {
     id: SourceBufferId,
-    kind: Kind,
+    /// The tracks it fills: pictures, sound or both.
+    kinds: Vec<Kind>,
     parser: SegmentParser,
 }
 
@@ -593,6 +600,107 @@ pub struct Player {
     /// Web Audio tap (`createMediaElementSource`): decoded PCM goes here
     /// instead of the speakers.
     audio_tap: Arc<Mutex<Option<Arc<AudioTap>>>>,
+}
+
+impl Player {
+    /// What source buffer `index` got: its tracks and samples.
+    fn store(&self, index: usize, parsed: Append) -> Result<AppendResult, AppendError> {
+        for (kind, data) in parsed.init_data {
+            self.shared.push_event(PlayerEvent::Encrypted(kind, data));
+        }
+        let SourceBufferState { kinds, parser, .. } = &self.source_buffers[index];
+        let (timestamp_offset, in_segment) = (parser.timestamp_offset(), parser.in_segment());
+        let init_segment = parsed.init.is_some();
+        let duration = parsed.init.as_ref().and_then(|init| init.duration);
+        if let Some(init) = &parsed.init {
+            let track = |kind| init.tracks.iter().find(|t| t.kind == kind);
+            // (Playback would wait for its samples for ever.)
+            if kinds.len() > 1 && kinds.iter().any(|&kind| track(kind).is_none()) {
+                return Err(AppendError::Decode(
+                    "Initialization segment misses an expected track.".to_owned(),
+                ));
+            }
+            if kinds
+                .iter()
+                .any(|&kind| track(kind).is_some_and(|t| t.encrypted))
+            {
+                self.shared.encrypted.store(true, Ordering::Release);
+            }
+            if let Some(track) = track(Kind::Video).filter(|_| kinds.contains(&Kind::Video)) {
+                if track.codec.as_ref().is_some_and(|c| !video_available(c)) {
+                    return Err(AppendError::Decode(NO_DECODER.to_owned()));
+                }
+                let size = (track.width, track.height);
+                if size.0 > 0 && size.1 > 0 && self.shared.video_size() != Some(size) {
+                    self.shared.set_video_size(size.0, size.1);
+                    self.shared
+                        .push_event(PlayerEvent::VideoSize(size.0, size.1));
+                }
+            }
+            if self
+                .source_buffers
+                .iter()
+                .all(|s| s.parser.init().is_some())
+            {
+                self.shared.metadata_ready.store(true, Ordering::Release);
+                let generation = self.shared.seek_generation();
+                self.shared
+                    .advance_ready(ReadyState::HaveMetadata, generation);
+            }
+        }
+        // The configuration these samples decode with (the latest init): of
+        // each kind the first track.
+        let known = parser.init().map_or(&[][..], |init| &init.tracks);
+        type Part<'a> = (&'a FragTrack, Option<Arc<Codec>>, Vec<Sample>);
+        let mut parts: Vec<Part> = kinds
+            .iter()
+            .filter_map(|&kind| known.iter().find(|t| t.kind == kind))
+            .map(|track| (track, track.codec.clone().map(Arc::new), Vec::new()))
+            .collect();
+        for sample in parsed.samples {
+            let part = parts.iter_mut().find(|(t, ..)| t.id == sample.track_id);
+            if let Some((_, codec, samples)) = part {
+                samples.push(Sample {
+                    dts: sample.dts,
+                    pts: sample.pts,
+                    dur: sample.dur,
+                    keyframe: sample.keyframe,
+                    data: sample.data,
+                    codec: codec.clone(),
+                    span: None,
+                    crypt: sample.crypt,
+                });
+            }
+        }
+        let buffered = {
+            let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
+            for (track, codec, samples) in parts {
+                let slot = find_slot(&mut tracks, track.kind)
+                    .ok_or_else(|| AppendError::Decode("SourceBuffer track missing".to_owned()))?;
+                if init_segment && codec.is_some() {
+                    slot.codec = codec;
+                    slot.turn = track.turn;
+                }
+                if let Some(track) = slot.buffer.script() {
+                    // Appending to an ended source opens it again.
+                    track.eos = false;
+                    if init_segment {
+                        track.discontinue();
+                    }
+                    track.append(samples);
+                }
+            }
+            common_ranges(tracks.iter().filter(|slot| kinds.contains(&slot.kind)))
+        };
+        self.signal.notify();
+        Ok(AppendResult {
+            init_segment,
+            duration,
+            buffered,
+            timestamp_offset,
+            in_segment,
+        })
+    }
 }
 
 impl std::fmt::Debug for Player {
@@ -617,6 +725,8 @@ impl Player {
         let shared = Arc::new(Shared::new(surface.clone(), waker));
         let tracks: Tracks = Arc::new(Mutex::new(Vec::new()));
         let signal = Arc::new(Signal::default());
+        let decoder = signal.clone();
+        surface.0.set_waker(move || decoder.notify());
         let mut player = Player {
             shared: shared.clone(),
             video_surface: VideoSurfaceRef(Arc::new(surface.clone())),
@@ -658,6 +768,8 @@ impl Player {
         let shared = Arc::new(Shared::new(surface.clone(), waker));
         let tracks: Tracks = Arc::new(Mutex::new(Vec::new()));
         let signal = Arc::new(Signal::default());
+        let decoder = signal.clone();
+        surface.0.set_waker(move || decoder.notify());
         let mut player = Player {
             shared: shared.clone(),
             video_surface: VideoSurfaceRef(Arc::new(surface.clone())),
@@ -693,6 +805,11 @@ impl Player {
     /// Whether the player let its decoder and its decoded frames go.
     pub fn resting(&self) -> bool {
         self.shared.resting.load(Ordering::Acquire)
+    }
+
+    /// Whether it let its picture go too.
+    pub fn picture_gone(&self) -> bool {
+        self.shared.surface.0.gone()
     }
 
     pub fn video_size(&self) -> Option<(u32, u32)> {
@@ -862,7 +979,7 @@ impl MediaPlayer for Player {
         let buffered = {
             let tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
             if self.media_source {
-                common_ranges(&tracks)
+                common_ranges(tracks.iter())
             } else {
                 let video = tracks.iter().find(|s| s.kind == Kind::Video);
                 let slot = video.or_else(|| tracks.first());
@@ -912,41 +1029,44 @@ impl MediaPlayer for Player {
         if !self.media_source {
             return None;
         }
-        let kind = match mime::source_buffer_kind(mime)? {
-            mime::Kind::Video => Kind::Video,
-            mime::Kind::Audio => Kind::Audio,
-        };
+        let kinds: Vec<Kind> = mime::source_buffer_kinds(mime)?;
+        let container = mime::container(mime)?;
         let id = self.next_source_buffer;
         self.next_source_buffer += 1;
-        let quota = if kind == Kind::Video {
-            VIDEO_QUOTA
-        } else {
-            AUDIO_QUOTA
-        };
         {
             let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
-            if find_slot(&mut tracks, kind).is_some() {
-                // One SourceBuffer per track kind (as in the MSE model).
+            if tracks.iter().any(|slot| kinds.contains(&slot.kind)) {
+                // One track per kind.
                 return None;
             }
-            tracks.push(TrackSlot {
-                kind,
-                codec: None,
-                buffer: Buffer::Script(SourceTrack::new(kind, quota)),
-            });
+            tracks.extend(kinds.iter().map(|&kind| {
+                let quota = if kind == Kind::Video {
+                    VIDEO_QUOTA
+                } else {
+                    AUDIO_QUOTA
+                };
+                TrackSlot {
+                    kind,
+                    codec: None,
+                    turn: Turn::default(),
+                    buffer: Buffer::Script(SourceTrack::new(kind, quota)),
+                }
+            }));
+        }
+        for kind in &kinds {
+            match kind {
+                Kind::Video => self.shared.has_video.store(true, Ordering::Release),
+                Kind::Audio => {
+                    self.shared.has_audio.store(true, Ordering::Release);
+                    self.shared.audio_done.store(false, Ordering::Release);
+                }
+            }
         }
         self.source_buffers.push(SourceBufferState {
             id,
-            kind,
-            parser: SegmentParser::new(mime::container(mime)?),
+            kinds,
+            parser: SegmentParser::new(container),
         });
-        match kind {
-            Kind::Video => self.shared.has_video.store(true, Ordering::Release),
-            Kind::Audio => {
-                self.shared.has_audio.store(true, Ordering::Release);
-                self.shared.audio_done.store(false, Ordering::Release);
-            }
-        }
         Some(id)
     }
 
@@ -954,13 +1074,15 @@ impl MediaPlayer for Player {
         let Some(index) = self.source_buffers.iter().position(|s| s.id == sb) else {
             return;
         };
-        let kind = self.source_buffers.remove(index).kind;
+        let kinds = self.source_buffers.remove(index).kinds;
         let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
-        tracks.retain(|slot| slot.kind != kind);
+        tracks.retain(|slot| !kinds.contains(&slot.kind));
         drop(tracks);
-        match kind {
-            Kind::Video => self.shared.has_video.store(false, Ordering::Release),
-            Kind::Audio => self.shared.has_audio.store(false, Ordering::Release),
+        for kind in kinds {
+            match kind {
+                Kind::Video => self.shared.has_video.store(false, Ordering::Release),
+                Kind::Audio => self.shared.has_audio.store(false, Ordering::Release),
+            }
         }
         self.signal.notify();
     }
@@ -969,140 +1091,57 @@ impl MediaPlayer for Player {
         let Some(index) = self.source_buffers.iter().position(|s| s.id == sb) else {
             return Err(AppendError::Decode("unknown SourceBuffer".to_owned()));
         };
-        let kind = self.source_buffers[index].kind;
         {
             // Before the parser sees them: script appends them again.
             let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
-            let track = find_slot(&mut tracks, kind).and_then(|slot| slot.buffer.script());
-            if track.is_some_and(|t| !t.make_room(self.shared.clock(), bytes.len())) {
-                return Err(AppendError::QuotaExceeded);
+            let kinds = &self.source_buffers[index].kinds;
+            let clock = self.shared.clock();
+            for &kind in kinds {
+                // (With pictures in the same bytes, few of them are sound.)
+                let added = if kind == Kind::Audio && kinds.len() > 1 {
+                    0
+                } else {
+                    bytes.len()
+                };
+                let track = find_slot(&mut tracks, kind).and_then(|slot| slot.buffer.script());
+                if track.is_some_and(|t| !t.make_room(clock, added)) {
+                    return Err(AppendError::QuotaExceeded);
+                }
             }
         }
         let parser = &mut self.source_buffers[index].parser;
         let parsed = parser.append(bytes).map_err(AppendError::Decode)?;
-        let (timestamp_offset, in_segment) = (parser.timestamp_offset(), parser.in_segment());
-        for (kind, data) in parsed.init_data {
-            self.shared.push_event(PlayerEvent::Encrypted(kind, data));
-        }
-        let init_segment = parsed.init.is_some();
-        let duration = parsed.init.as_ref().and_then(|init| init.duration);
-        let mut codec = None;
-        if let Some(init) = &parsed.init {
-            let track = init.tracks.iter().find(|t| t.kind == kind);
-            if let Some(track) = track {
-                codec = track.codec.clone();
-                if track.encrypted {
-                    self.shared.encrypted.store(true, Ordering::Release);
-                }
-                if kind == Kind::Video {
-                    if codec.as_ref().is_some_and(|c| !video_available(c)) {
-                        return Err(AppendError::Decode(NO_DECODER.to_owned()));
-                    }
-                    let size = (track.width, track.height);
-                    if size.0 > 0 && size.1 > 0 && self.shared.video_size() != Some(size) {
-                        self.shared.set_video_size(size.0, size.1);
-                        self.shared
-                            .push_event(PlayerEvent::VideoSize(size.0, size.1));
-                    }
-                }
-            }
-            if self
-                .source_buffers
-                .iter()
-                .all(|s| s.parser.init().is_some())
-            {
-                self.shared.metadata_ready.store(true, Ordering::Release);
-                let generation = self.shared.seek_generation();
-                self.shared
-                    .advance_ready(ReadyState::HaveMetadata, generation);
-            }
-        }
-        let track_kinds: Vec<(u32, Kind)> = self.source_buffers[index]
-            .parser
-            .init()
-            .map(|init| init.tracks.iter().map(|t| (t.id, t.kind)).collect())
-            .unwrap_or_default();
-        // The configuration these samples decode with (the latest init).
-        let sample_codec: Option<std::sync::Arc<Codec>> = self.source_buffers[index]
-            .parser
-            .init()
-            .and_then(|init| init.tracks.iter().find(|t| t.kind == kind))
-            .and_then(|t| t.codec.clone())
-            .map(std::sync::Arc::new);
-        let samples: Vec<crate::track_buffer::Sample> = parsed
-            .samples
-            .into_iter()
-            .filter_map(|sample| {
-                let tracked = track_kinds
-                    .iter()
-                    .find(|(id, _)| *id == sample.track_id)
-                    .map(|(_, track_kind)| *track_kind == kind)?;
-                if tracked {
-                    Some(crate::track_buffer::Sample {
-                        dts: sample.dts,
-                        pts: sample.pts,
-                        dur: sample.dur,
-                        keyframe: sample.keyframe,
-                        data: sample.data,
-                        codec: sample_codec.clone(),
-                        span: None,
-                        crypt: sample.crypt,
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let buffered = {
-            let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
-            let slot = find_slot(&mut tracks, kind)
-                .ok_or_else(|| AppendError::Decode("SourceBuffer track missing".to_owned()))?;
-            if codec.is_some() {
-                slot.codec = codec.map(Arc::new);
-            }
-            if let Some(track) = slot.buffer.script() {
-                // Appending to an ended source opens it again.
-                track.eos = false;
-                if init_segment {
-                    track.discontinue();
-                }
-                track.append(samples);
-            }
-            slot.buffer.buffered()
-        };
-        self.signal.notify();
-        Ok(AppendResult {
-            init_segment,
-            duration,
-            buffered,
-            timestamp_offset,
-            in_segment,
-        })
+        self.store(index, parsed)
     }
 
     fn remove(&mut self, sb: SourceBufferId, start: f64, end: f64) -> Vec<(f64, f64)> {
         let Some(state) = self.source_buffers.iter().find(|s| s.id == sb) else {
             return Vec::new();
         };
-        let kind = state.kind;
         let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(slot) = find_slot(&mut tracks, kind) else {
-            return Vec::new();
-        };
-        if let Some(track) = slot.buffer.script() {
-            track.remove(start, end);
+        for &kind in &state.kinds {
+            let slot = find_slot(&mut tracks, kind);
+            if let Some(track) = slot.and_then(|slot| slot.buffer.script()) {
+                track.remove(start, end);
+            }
         }
         self.signal.notify();
-        slot.buffer.buffered()
+        common_ranges(
+            tracks
+                .iter()
+                .filter(|slot| state.kinds.contains(&slot.kind)),
+        )
     }
 
     fn reset_parser(&mut self, sb: SourceBufferId) {
         if let Some(state) = self.source_buffers.iter_mut().find(|s| s.id == sb) {
             state.parser.reset();
             let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
-            let slot = find_slot(&mut tracks, state.kind);
-            if let Some(track) = slot.and_then(|slot| slot.buffer.script()) {
-                track.discontinue();
+            for &kind in &state.kinds {
+                let slot = find_slot(&mut tracks, kind);
+                if let Some(track) = slot.and_then(|slot| slot.buffer.script()) {
+                    track.discontinue();
+                }
             }
         }
     }
@@ -1129,14 +1168,7 @@ impl MediaPlayer for Player {
         let Some(state) = self.source_buffers.iter_mut().find(|s| s.id == sb) else {
             return false;
         };
-        let Some(kind) = mime::source_buffer_kind(mime) else {
-            return false;
-        };
-        let kind = match kind {
-            mime::Kind::Video => Kind::Video,
-            mime::Kind::Audio => Kind::Audio,
-        };
-        if kind != state.kind {
+        if mime::source_buffer_kinds(mime).is_none_or(|kinds| kinds != state.kinds) {
             return false;
         }
         let Some(container) = mime::container(mime) else {
@@ -1150,13 +1182,12 @@ impl MediaPlayer for Player {
         let Some(state) = self.source_buffers.iter().find(|s| s.id == sb) else {
             return Vec::new();
         };
-        let kind = state.kind;
         let tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
-        tracks
-            .iter()
-            .find(|s| s.kind == kind)
-            .map(|s| s.buffer.buffered())
-            .unwrap_or_default()
+        common_ranges(
+            tracks
+                .iter()
+                .filter(|slot| state.kinds.contains(&slot.kind)),
+        )
     }
 
     fn set_duration(&mut self, seconds: f64) {
@@ -1166,6 +1197,13 @@ impl MediaPlayer for Player {
     }
 
     fn end_of_stream(&mut self) {
+        for index in 0..self.source_buffers.len() {
+            // (An unfinished end that makes no sense adds nothing.)
+            let rest = self.source_buffers[index].parser.finish();
+            if let Some(rest) = rest.ok().filter(|rest| !rest.samples.is_empty()) {
+                let _ = self.store(index, rest);
+            }
+        }
         {
             let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
             for slot in tracks.iter_mut() {
@@ -1213,47 +1251,58 @@ impl MediaPlayer for Player {
 // ---------------------------------------------------------------------------
 
 /// What the container or the stream's headers state about the colours.
-fn stated_colour(codec: &Codec) -> Colour {
+pub(crate) fn stated_colour(codec: &Codec) -> Colour {
     match codec {
         Codec::Avc { sps, .. } => {
-            sps.first()
-                .and_then(|sps| mp4::sps::parse_sps(sps))
-                .map_or(Colour::default(), |info| Colour {
-                    matrix: info.matrix,
-                    range: info.range,
+            let info = sps.first().and_then(|sps| mp4::sps::parse_sps(sps));
+            let mut colour = info.map(|info| info.colour).unwrap_or_default();
+            // Chromium shows small H.264 without a description as SMPTE 170M,
+            // primaries included. (Not so the other codecs.)
+            if colour.matrix.is_none()
+                && colour.primaries.is_none()
+                && info.is_some_and(|i| {
+                    convert::Options::matrix_for_height(i.height) == mp4::Matrix::Bt601
                 })
+            {
+                colour.matrix = Some(mp4::Matrix::Bt601);
+            }
+            colour
         }
-        // WebM carries the colour description inline.
-        Codec::Vp8 { matrix, range, .. } | Codec::Vp9 { matrix, range, .. } => Colour {
-            matrix: Some(*matrix),
-            range: Some(*range),
-        },
-        Codec::Hevc { colour, .. } | Codec::Av1 { colour, .. } => *colour,
+        Codec::Vp8 { colour, .. }
+        | Codec::Vp9 { colour, .. }
+        | Codec::Hevc { colour, .. }
+        | Codec::Av1 { colour, .. } => *colour,
         _ => Colour::default(),
     }
 }
 
 /// Queue a frame that the decoder finished.
-fn decoded(shared: &Shared, queue: &mut FrameQueue, frame: Nv12Frame, colour: Colour) {
+fn decoded(shared: &Shared, queue: &mut FrameQueue, frame: Nv12Frame, colour: Colour, turn: Turn) {
     shared.frames_decoded.fetch_add(1, Ordering::AcqRel);
-    let opts = convert::Options {
-        matrix: colour
-            .matrix
-            .unwrap_or_else(|| convert::Options::matrix_for_height(frame.crop.height)),
-        range: colour.range.unwrap_or_default(),
-        ..convert::Options::default()
-    };
+    let opts = convert::Options::new(colour, frame.crop.height, turn);
     queue.push(frame, opts);
 }
 
-/// The displayed part of a decoded frame. (A full-range or BT.2020 one is
-/// handed on as RGBA: tracks have neither.)
-fn captured_frame(frame: &Nv12Frame, opts: convert::Options) -> VideoFrame {
+/// The displayed part of a decoded frame. (One that tracks have no words for
+/// is handed on as RGBA.)
+fn captured_frame(
+    converter: &mut Converter,
+    frame: &Nv12Frame,
+    opts: &convert::Options,
+) -> VideoFrame {
     let timestamp_us = now_us();
     let bt709 = opts.matrix == mp4::Matrix::Bt709;
-    if opts.range == mp4::SampleRange::Full || opts.matrix == mp4::Matrix::Bt2020 {
+    let mut plain = convert::Options {
+        matrix: opts.matrix,
+        ..convert::Options::default()
+    };
+    if opts.matrix == mp4::Matrix::Bt601 && opts.look.is_bt601() {
+        plain.look = opts.look;
+    }
+    let other_matrix = !matches!(opts.matrix, mp4::Matrix::Bt601 | mp4::Matrix::Bt709);
+    if frame.deep || other_matrix || *opts != plain {
         let mut data = Vec::new();
-        let (width, height) = convert::convert(frame, opts, &mut data);
+        let (width, height) = converter.convert(frame, opts, 1, &mut data);
         return VideoFrame {
             width,
             height,
@@ -1295,28 +1344,36 @@ fn captured_frame(frame: &Nv12Frame, opts: convert::Options) -> VideoFrame {
     }
 }
 
-fn present(shared: &Shared, frame: &Nv12Frame, opts: convert::Options) {
-    let (width, height) = frame.display_size(opts.max);
-    if width == 0 || height == 0 {
-        return;
+/// Show a frame. Returns one whose memory the decoder may use again.
+fn present(shared: &Shared, converter: &mut Converter, picture: Decoded) -> Option<Decoded> {
+    let crop = picture.frame.crop;
+    if crop.width == 0 || crop.height == 0 {
+        return Some(picture);
     }
     shared.frames_presented.fetch_add(1, Ordering::AcqRel);
     if let Some(source) = shared.captured(|c| &c.video) {
-        source.push_video(Arc::new(captured_frame(frame, opts)));
+        source.push_video(Arc::new(captured_frame(
+            converter,
+            &picture.frame,
+            &picture.opts,
+        )));
     }
+    let surface = &shared.surface.0;
     // A paused video shows few frames, and script may draw one much later.
-    let visible = shared.surface.0.read_recently(HIDDEN_AFTER_MS)
-        || !shared.surface.0.has_presented()
+    let visible = surface.read_recently(HIDDEN_AFTER_MS)
+        || !surface.has_presented()
+        || surface.gone()
         || !shared.playing();
-    if visible {
-        shared.surface.0.present_with(width, height, |pixels| {
-            convert::convert(frame, opts, pixels);
-        });
-        if shared.video_size().is_none() {
-            shared.set_video_size(frame.crop.width, frame.crop.height);
-        }
-        shared.wake();
+    if !visible {
+        return surface.present_unseen(picture);
     }
+    if shared.video_size().is_none() {
+        let (width, height) = picture.opts.turn.size((crop.width, crop.height));
+        shared.set_video_size(width, height);
+    }
+    let free = surface.present(picture);
+    shared.wake();
+    free
 }
 
 /// A picture was looked at this recently: it is on screen.
@@ -1362,11 +1419,16 @@ fn run_decode(
     let mut decoder: Option<crate::decode::VideoDecoder> = None;
     let mut decoder_codec: Option<Codec> = None;
     let mut stated = Colour::default();
+    let mut turn = Turn::default();
+    let mut converter = Converter::default();
     let mut queue = FrameQueue::default();
     let mut idle = Idle::default();
     let mut losses = Losses::default();
     // No decoder and no frames: nobody looks.
     let mut resting = false;
+    // From opening a decoder to its first picture.
+    let mut permit: Option<Permit> = None;
+    let mut waits = false;
     let mut clock = shared.clock();
     let mut anchor_clock = clock;
     let mut anchor_wall = Instant::now();
@@ -1561,15 +1623,18 @@ fn run_decode(
         }
 
         if has_video {
-            let rests = idle.rests(
-                now,
-                Use {
-                    playing,
-                    visible: shared.visible.load(Ordering::Acquire),
-                    read: shared.surface.0.read_recently(READ_MS)
-                        || shared.captured(|c| &c.video).is_some(),
-                },
-            );
+            let missed = shared.surface.0.missed();
+            let rests = !missed
+                && idle.rests(
+                    now,
+                    Use {
+                        playing,
+                        wanted: Permit::wanted(now),
+                        visible: shared.visible.load(Ordering::Acquire),
+                        read: shared.surface.0.read_recently(READ_MS)
+                            || shared.captured(|c| &c.video).is_some(),
+                    },
+                );
             if resting != rests && (resting || (started && drop_until == 0.0)) {
                 let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
                 let slot = tracks.iter_mut().find(|s| s.kind == Kind::Video);
@@ -1593,6 +1658,10 @@ fn run_decode(
             }
         }
 
+        if resting {
+            permit = None;
+            shared.surface.0.let_go();
+        }
         if has_video && resting {
             // The clock runs on alone; what it passes is not needed again.
             let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
@@ -1605,9 +1674,12 @@ fn run_decode(
                 video_done = slot.buffer.eos() && clock + 0.05 >= end;
             }
         } else if has_video {
+            let track_turn;
             let (track_codec, finished, buffered_end, full) = {
                 let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
-                match tracks.iter_mut().find(|s| s.kind == Kind::Video) {
+                let slot = tracks.iter_mut().find(|s| s.kind == Kind::Video);
+                track_turn = slot.as_ref().map_or(turn, |slot| slot.turn);
+                match slot {
                     Some(slot) if slot.buffer.stale(generation) => {
                         (decoder_codec.clone(), false, clock, false)
                     }
@@ -1649,12 +1721,19 @@ fn run_decode(
             };
             let buffered_ahead = (buffered_end - clock).max(0.0);
 
+            waits = false;
+            if decoder.is_none() && permit.is_none() && track_codec.is_some() {
+                permit = Permit::take(now);
+                waits = permit.is_none();
+            }
             if decoder.is_none()
+                && permit.is_some()
                 && let Some(codec) = &track_codec
             {
                 match crate::decode::VideoDecoder::new(codec) {
                     Ok(created) => {
                         stated = stated_colour(codec);
+                        turn = track_turn;
                         decoder = Some(created);
                         decoder_codec = Some(codec.clone());
                     }
@@ -1670,7 +1749,7 @@ fn run_decode(
                 if let Some(mut old) = decoder.take() {
                     let _ = old.signal_eos();
                     while let Ok(Some(frame)) = old.pull() {
-                        decoded(&shared, &mut queue, frame, stated.or(old.colour()));
+                        decoded(&shared, &mut queue, frame, stated.or(old.colour()), turn);
                     }
                 }
                 decoder_codec = None;
@@ -1681,7 +1760,13 @@ fn run_decode(
                 while !queue.full() {
                     match decoder.pull() {
                         Ok(Some(frame)) => {
-                            decoded(&shared, &mut queue, frame, stated.or(decoder.colour()));
+                            decoded(
+                                &shared,
+                                &mut queue,
+                                frame,
+                                stated.or(decoder.colour()),
+                                turn,
+                            );
                         }
                         Ok(None) => break,
                         Err(_) if decoder.lost().is_some() => break,
@@ -1740,7 +1825,13 @@ fn run_decode(
                     while !queue.full() {
                         match decoder.pull() {
                             Ok(Some(frame)) => {
-                                decoded(&shared, &mut queue, frame, stated.or(decoder.colour()));
+                                decoded(
+                                    &shared,
+                                    &mut queue,
+                                    frame,
+                                    stated.or(decoder.colour()),
+                                    turn,
+                                );
                             }
                             Ok(None) => break,
                             Err(_) if decoder.lost().is_some() => break,
@@ -1754,7 +1845,7 @@ fn run_decode(
             }
 
             // End of stream, then drain the reorder buffer.
-            if finished && !eos_sent {
+            if finished && !eos_sent && !waits {
                 if let Some(decoder) = decoder.as_mut() {
                     let _ = decoder.signal_eos();
                 }
@@ -1770,7 +1861,13 @@ fn run_decode(
                     }
                     match decoder.pull() {
                         Ok(Some(frame)) => {
-                            decoded(&shared, &mut queue, frame, stated.or(decoder.colour()));
+                            decoded(
+                                &shared,
+                                &mut queue,
+                                frame,
+                                stated.or(decoder.colour()),
+                                turn,
+                            );
                         }
                         Ok(None) => {
                             drained = true;
@@ -1818,10 +1915,17 @@ fn run_decode(
                         anchor_clock = clock;
                         anchor_wall = Instant::now();
                     }
-                    present(&shared, &frame.frame, frame.opts);
-                    reuse(&mut decoder, Some(frame));
+                    reuse(&mut decoder, present(&shared, &mut converter, frame));
                     drop_until = 0.0;
                 }
+            }
+            // The first picture is there; what shows or plays goes on, the
+            // others hold their permit until they rest.
+            if drop_until == 0.0
+                && shared.started.load(Ordering::Acquire)
+                && (playing || shared.visible.load(Ordering::Acquire))
+            {
+                permit = None;
             }
 
             if (!queue.is_empty() || (eos_sent && drained))
@@ -1831,8 +1935,7 @@ fn run_decode(
                 shared.started.store(true, Ordering::Release);
                 anchor_clock = clock;
                 anchor_wall = Instant::now();
-                present(&shared, &frame.frame, frame.opts);
-                reuse(&mut decoder, Some(frame));
+                reuse(&mut decoder, present(&shared, &mut converter, frame));
                 drop_until = 0.0;
             }
 
@@ -1850,8 +1953,12 @@ fn run_decode(
                 .is_some_and(|duration| clock + buffered_ahead + 0.1 >= duration);
             // (A short film may be all in the decoder.)
             let taken = eos_sent;
+            // (Script may draw the picture as soon as it hears of this.)
+            let shown = shared.started.load(Ordering::Acquire) || video_done;
             if in_order
+                && shown
                 && !held
+                && !waits
                 && (taken
                     || (buffered_ahead > 0.0
                         && (to_the_end || full || buffered_ahead >= ENOUGH_SECONDS)))
@@ -1953,6 +2060,8 @@ fn run_decode(
             IDLE_WAIT
         } else if resting || held {
             RESTING_WAIT
+        } else if waits {
+            TURN_WAIT
         } else {
             Duration::from_millis(5)
         };
@@ -2703,6 +2812,7 @@ fn fetch_loop(
             slots.push(TrackSlot {
                 kind: track.kind,
                 codec: track.codec.clone().map(Arc::new),
+                turn: track.turn,
                 buffer: buffer.into(),
             });
             cursors.push(Cursor { track, next: 0 });
@@ -3184,6 +3294,7 @@ fn fetch_webm(
             slots.push(TrackSlot {
                 kind: track.kind,
                 codec: track.codec().map(Arc::new),
+                turn: track.turn,
                 buffer: buffer.into(),
             });
         }
@@ -3418,6 +3529,7 @@ fn fetch_audio(
         .push(TrackSlot {
             kind: Kind::Audio,
             codec: Some(file.codec()),
+            turn: Turn::default(),
             buffer: Buffer::File(TrackBuffer {
                 generation: Some(0),
                 ..TrackBuffer::new(Kind::Audio, AUDIO_QUOTA)

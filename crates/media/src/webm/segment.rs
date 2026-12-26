@@ -304,6 +304,7 @@ fn init_from(header: &Header) -> Init {
                 codec: Some(codec),
                 width,
                 height,
+                turn: track.turn,
                 trex: Trex::default(),
                 crypt: None,
                 encrypted: track.key_id.is_some(),

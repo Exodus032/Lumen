@@ -69,7 +69,7 @@ fn legacy_color(s: &str) -> Option<Color> {
             None => digits.extend(std::iter::repeat_n(0, c.len_utf16())),
         }
     }
-    while digits.is_empty() || digits.len() % 3 != 0 {
+    while digits.is_empty() || !digits.len().is_multiple_of(3) {
         digits.push(0);
     }
     let len = digits.len() / 3;

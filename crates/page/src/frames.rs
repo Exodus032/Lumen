@@ -51,9 +51,10 @@ use crate::group::Place;
 use crate::host::{Host, HostLink, Reservation};
 use crate::pipeline::Arrival;
 
-/// How far beyond the viewport a `loading=lazy` frame may sit before it is
-/// allowed to load (the browser's lazy-load margin).
-pub(crate) const LAZY_MARGIN: f32 = 3000.0;
+/// How far beyond the viewport a `loading=lazy` frame may sit, along either
+/// axis, before it is allowed to load: Chrome's distance on a fast
+/// connection.
+const LAZY_MARGIN: f32 = 2500.0;
 
 /// A frame's current request, as read from its `<iframe>` element.
 #[derive(Clone, Debug)]
@@ -240,12 +241,32 @@ pub(crate) enum FrameMessage {
         srcdoc: Option<Arc<str>>,
         container: Box<FrameContainer>,
     },
+    /// Parent → child: whether anyone can see the frame.
+    InView(InView),
     /// Child → parent: the frame shows a document at `url` of `origin` now.
     Committed { url: Url, origin: Origin },
     /// The document the frame navigated to is here, and it belongs in
     /// another engine. Child → parent: the parent gives the frame that one;
     /// parent → child: this is its document.
     Arrived(Box<Arrival>),
+}
+
+/// Whether anyone can see a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InView {
+    /// Its box is in the viewport, and so are the frames around it.
+    pub shown: bool,
+    /// It is not, and its document is of another origin than the one around
+    /// it: as in Chromium it gets no rendering updates (animation frames,
+    /// style, layout, paint). Its timers and messages go on.
+    pub throttled: bool,
+}
+
+impl InView {
+    pub const SHOWN: InView = InView {
+        shown: true,
+        throttled: false,
+    };
 }
 
 /// The parent side of a child realm: send messages up to the parent window.
@@ -377,8 +398,14 @@ pub(crate) struct FrameSlot {
     loaded: bool,
     /// It shows a document, and its element asks for another.
     renewed: bool,
+    /// The next document takes the entry of the one there.
+    replaces: bool,
     /// Leaving its document asks it first.
     pub(crate) guarded: bool,
+    /// What the child knows of its visibility.
+    in_view: InView,
+    /// Its place was looked at.
+    watched: bool,
     /// Last memory report of an isolated child engine.
     pub memory: lumen_common::msg::TabMemory,
 }
@@ -425,6 +452,7 @@ impl FrameRuntime {
     fn close(self) {
         if let Some(Ok(mut engine)) = self.local.as_ref().map(|e| e.try_borrow_mut()) {
             engine.leave();
+            engine.pass_on();
         }
     }
 }
@@ -495,6 +523,7 @@ impl Engine {
         // (An element inserted again has a new frame.)
         let moved = std::mem::take(&mut state.borrow_mut().moved_frames);
         let discarded = std::mem::take(&mut state.borrow_mut().discarded_frames);
+        let sent = std::mem::take(&mut state.borrow_mut().sent_frames);
         let (mut old, gone): (Vec<FrameSlot>, Vec<FrameSlot>) = std::mem::take(&mut self.frames)
             .into_iter()
             .partition(|s| !moved.contains(&s.element));
@@ -515,6 +544,15 @@ impl Engine {
                 Some(pos) => {
                     let mut slot = old.swap_remove(pos);
                     slot.spec.allow.clone_from(&spec.allow);
+                    // Setting `src` navigates, wherever it was before.
+                    if slot.requested
+                        && slot.spec.srcdoc.is_none()
+                        && !slot.spec.src.is_empty()
+                        && sent.contains(&element)
+                    {
+                        slot.requested = false;
+                        slot.renewed = true;
+                    }
                     if slot.spec.name != spec.name {
                         slot.spec.name = spec.name.clone();
                         if let Some(rt) = &slot.runtime {
@@ -572,15 +610,23 @@ impl Engine {
                         lazy: spec.loading == "lazy",
                         doc_size: Size::ZERO,
                         renewed: false,
+                        replaces: false,
                         guarded: false,
+                        in_view: InView::SHOWN,
+                        watched: false,
                         memory: lumen_common::msg::TabMemory::default(),
                     }
                 }
             };
             slot.rect = rect;
+            // (A lazy frame without a box is nowhere near.)
+            let displayed = has_box(&state.borrow(), element);
             let near = !slot.lazy
                 || (slot.rect.y <= scroll.y + viewport.height + LAZY_MARGIN
-                    && slot.rect.max_y() >= scroll.y - LAZY_MARGIN);
+                    && slot.rect.max_y() >= scroll.y - LAZY_MARGIN
+                    && slot.rect.x <= scroll.x + viewport.width + LAZY_MARGIN
+                    && slot.rect.max_x() >= scroll.x - LAZY_MARGIN
+                    && displayed);
             // (Without script nothing could fill a blank one.)
             if !slot.requested && near && (!slot.spec.about_blank() || scripted) {
                 if slot.runtime.is_none() {
@@ -608,6 +654,9 @@ impl Engine {
                     let mut initiator = client.initiator.clone();
                     if let Some(policy) = slot.spec.referrer {
                         initiator.refer_with(policy);
+                    }
+                    if std::mem::take(&mut slot.replaces) {
+                        let _ = rt.commands.send(EngineCommand::ReplaceEntry);
                     }
                     let _ = rt.commands.send(EngineCommand::Navigate {
                         url: url.clone(),
@@ -673,6 +722,59 @@ impl Engine {
         if map_changed {
             self.frame_dirty = self.frame_dirty || false;
         }
+        self.watch_frames();
+    }
+
+    /// Tell the frames whether they can be seen.
+    fn watch_frames(&mut self) {
+        let Some(state) = self.state().filter(|_| !self.frames.is_empty()) else {
+            return;
+        };
+        let key = (
+            self.generation,
+            self.scroll,
+            self.viewport,
+            self.in_view.shown,
+        );
+        let moved = self.frames_seen.replace(key) != Some(key);
+        let mut st = state.borrow_mut();
+        // (Nothing has a place before the first layout.)
+        if !self.painted || st.needs_update() {
+            self.frames_seen = None;
+            return;
+        }
+        let view = Rect::new(
+            self.scroll.x,
+            self.scroll.y,
+            self.viewport.width,
+            self.viewport.height,
+        );
+        let own = st.doc.origin();
+        for slot in &mut self.frames {
+            let Some(rt) = &slot.runtime else { continue };
+            let foreign = rt.local.is_none() && slot.origin != own;
+            let shown = if moved || !slot.watched {
+                slot.watched = true;
+                self.in_view.shown && st.frame_shows(slot.element, view)
+            } else {
+                slot.in_view.shown
+            };
+            let in_view = InView {
+                shown,
+                throttled: !shown && (foreign || self.in_view.throttled),
+            };
+            if slot.in_view != in_view {
+                slot.in_view = in_view;
+                let _ = rt.messages.send(FrameMessage::InView(in_view));
+                let _ = rt.commands.send(EngineCommand::Wake);
+            }
+        }
+    }
+
+    /// Whether the document gets rendering updates.
+    pub(crate) fn renders(&self) -> bool {
+        // (The first one has to be there when it scrolls into view.)
+        self.visible && !(self.in_view.throttled && self.painted)
     }
 
     /// Take in what the parent sent; some of it does not wait for anything.
@@ -699,6 +801,8 @@ impl Engine {
                         parent.container = *container;
                     }
                 }
+                // (The turn that follows brings what it missed.)
+                FrameMessage::InView(in_view) => self.in_view = in_view,
                 message => self.frame_early.push_back(message),
             }
         }
@@ -711,7 +815,9 @@ impl Engine {
             match message {
                 FrameMessage::Arrived(arrival) => self.continue_load(*arrival),
                 // (Dealt with on receipt.)
-                FrameMessage::Ask { .. } | FrameMessage::Renewed { .. } => {}
+                FrameMessage::Ask { .. }
+                | FrameMessage::Renewed { .. }
+                | FrameMessage::InView(_) => {}
                 // Only ever sent child → parent.
                 FrameMessage::Committed { .. } => {}
             }
@@ -808,7 +914,9 @@ impl Engine {
                 }
                 FrameMessage::Arrived(arrival) => self.move_frame(element, *arrival),
                 // Only ever sent parent → child.
-                FrameMessage::Ask { .. } | FrameMessage::Renewed { .. } => {}
+                FrameMessage::Ask { .. }
+                | FrameMessage::Renewed { .. }
+                | FrameMessage::InView(_) => {}
             }
         }
         for (element, event) in events {
@@ -897,6 +1005,23 @@ impl Engine {
             .collect()
     }
 
+    /// The page's `load` handler for the frame `element` ran: a document it
+    /// asks for there takes the place of the one that has just loaded.
+    fn note_sent_on(&mut self, element: NodeId) {
+        let (Some(state), Some(slot)) = (
+            self.state(),
+            self.frames.iter_mut().find(|s| s.element == element),
+        ) else {
+            return;
+        };
+        let mut st = state.borrow_mut();
+        let st = &mut *st;
+        st.frame_specs.update(&st.doc);
+        let asked = st.frame_specs.list.iter().find(|(id, _)| *id == element);
+        slot.replaces =
+            st.sent_frames.contains(&element) || asked.is_some_and(|(_, spec)| *spec != slot.spec);
+    }
+
     fn handle_frame_event(&mut self, element: NodeId, event: EngineEvent) {
         let index = |engine: &Self| engine.frames.iter().position(|s| s.element == element);
         match event {
@@ -918,6 +1043,7 @@ impl Engine {
                     EventTarget::Node(element),
                     DomEvent::simple("load", false, false),
                 );
+                self.note_sent_on(element);
                 self.repaint_existing_frame();
             }
             EngineEvent::LoadFailed { error, .. } => {
@@ -998,9 +1124,15 @@ impl Engine {
                 self.emit(EngineEvent::External { url, initiator });
             }
             // (The frame has seen to its restrictions.)
-            EngineEvent::CopiedSession(_) | EngineEvent::OpenPopup { .. } => self.emit(event),
+            EngineEvent::CopiedSession(_)
+            | EngineEvent::NextWindow { .. }
+            | EngineEvent::OpenPopup { .. } => self.emit(event),
             // Only of windows.
-            EngineEvent::CloseWindow | EngineEvent::FocusWindow | EngineEvent::WindowsCut => {}
+            EngineEvent::CloseWindow
+            | EngineEvent::FocusWindow
+            | EngineEvent::WindowsCut
+            | EngineEvent::PlaceWindow(_)
+            | EngineEvent::Asleep(_) => {}
             EngineEvent::LinkHovered(link) => self.emit(EngineEvent::LinkHovered(link)),
             EngineEvent::CursorChanged(cursor) => self.emit(EngineEvent::CursorChanged(cursor)),
             // (See `FrameSink`.)
@@ -1691,6 +1823,12 @@ pub(crate) fn frame_box(st: &crate::state::DocState, element: NodeId) -> Option<
         .iter()
         .find(|f| f.node == Some(element) && !f.rect.is_empty())
         .map(|f| f.content_box())
+}
+
+/// Whether the last layout gave `element` a box, of whatever size.
+fn has_box(st: &crate::state::DocState, element: NodeId) -> bool {
+    let mut fragments = st.layout.fragments.iter();
+    fragments.any(|f| f.node == Some(element))
 }
 
 /// What makes an engine one its parent runs.

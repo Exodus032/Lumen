@@ -30,7 +30,7 @@ use lumen_common::media::{
     PlayerSource, PlayerState, VideoSurfaceRef,
 };
 use lumen_common::msg::{
-    ConsoleLevel, DialogReply, DialogRequest, EngineEvent, SessionEntry, TabId,
+    ConsoleLevel, DialogReply, DialogRequest, EngineEvent, PopupShape, SessionEntry, TabId,
 };
 use lumen_common::net::{Fetcher, Request, Response};
 use lumen_common::script::{
@@ -107,6 +107,8 @@ pub struct TestHost {
     pub contexts: HashMap<u32, ContextInfo>,
     pub closed: HashSet<u32>,
     pub window_calls: Vec<String>,
+    /// Of the windows it opened.
+    pub shapes: Vec<Option<PopupShape>>,
     /// Pseudo-element computed styles and border boxes (for
     /// `getComputedStyle(el, '::before')` tests).
     pub pseudo_styles: HashMap<(NodeId, PseudoElement), Arc<ComputedStyle>>,
@@ -234,6 +236,7 @@ impl TestHost {
             contexts: HashMap::new(),
             closed: HashSet::new(),
             window_calls: Vec::new(),
+            shapes: Vec::new(),
             pseudo_styles: HashMap::new(),
             pseudo_rects: HashMap::new(),
             canvas: None,
@@ -300,10 +303,17 @@ impl ScriptHost for TestHost {
         self.closed.contains(&id)
     }
 
-    fn open_window(&mut self, url: Option<Url>, name: &str) -> Option<u32> {
+    fn open_window(
+        &mut self,
+        url: Option<Url>,
+        name: &str,
+        shape: Option<PopupShape>,
+        _: Option<Url>,
+    ) -> Option<u32> {
         let id = 1000 + self.contexts.len() as u32;
         let url = url.map_or_else(|| "blank".to_owned(), |u| u.to_string());
         self.window_calls.push(format!("open {url} {name:?}"));
+        self.shapes.push(shape);
         let info = ContextInfo {
             top: id,
             opener: Some(self.context),

@@ -39,6 +39,17 @@ pub fn isolate(media: Arc<Broker>, pdf: Arc<Broker>) {
     let _ = PROCESSES.set(Processes { media, pdf });
 }
 
+/// Where sound and video are decoded, unless that is here.
+fn media() -> Option<&'static Arc<Broker>> {
+    let broker = &PROCESSES.get()?.media;
+    (!broker.given_up()).then_some(broker)
+}
+
+/// `result`, or `None` when its failure showed that there are no helpers.
+fn unless_given_up<T, E>(broker: &Broker, result: Result<T, E>) -> Option<Result<T, E>> {
+    (result.is_ok() || !broker.given_up()).then_some(result)
+}
+
 // Questions. The first one of a conversation decides what it is about.
 const PROBE: u8 = 1;
 const SOUND_FILE: u8 = 2;
@@ -105,9 +116,9 @@ const PROBES: [Probe; 6] = [
 /// Whether the codec works where it would run; `None` when that is here.
 pub(crate) fn probe(probe: Probe) -> Option<bool> {
     static KNOWN: [OnceLock<bool>; PROBES.len()] = [const { OnceLock::new() }; PROBES.len()];
-    let processes = PROCESSES.get()?;
+    let broker = media()?;
     let ask = || {
-        let answer = processes.media.ask(|session| {
+        let answer = broker.ask(|session| {
             let answer = session.ask(PROBE, &[probe as u8], &[])?;
             match (answer.tag, &answer.body[..], answer.pixels) {
                 (DONE, [found @ 0..=1], 0) => Ok(*found == 1),
@@ -116,7 +127,11 @@ pub(crate) fn probe(probe: Probe) -> Option<bool> {
         });
         answer.unwrap_or(false)
     };
-    Some(*KNOWN[probe as usize].get_or_init(ask))
+    if let Some(known) = KNOWN[probe as usize].get() {
+        return Some(*known);
+    }
+    let found = ask();
+    (!broker.given_up()).then(|| *KNOWN[probe as usize].get_or_init(|| found))
 }
 
 fn answer_probe(body: &[u8]) -> bool {
@@ -138,6 +153,7 @@ fn write_matrix(w: &mut Writer, matrix: Matrix) {
         Matrix::Bt601 => 0,
         Matrix::Bt709 => 1,
         Matrix::Bt2020 => 2,
+        Matrix::Smpte240 => 3,
     });
 }
 
@@ -146,6 +162,7 @@ fn read_matrix(r: &mut Reader<'_>) -> WireResult<Matrix> {
         0 => Ok(Matrix::Bt601),
         1 => Ok(Matrix::Bt709),
         2 => Ok(Matrix::Bt2020),
+        3 => Ok(Matrix::Smpte240),
         _ => Err(Malformed),
     }
 }
@@ -155,19 +172,31 @@ fn write_colour(w: &mut Writer, colour: Colour) {
     write_matrix(w, colour.matrix.unwrap_or_default());
     w.bool(colour.range.is_some());
     w.bool(colour.range == Some(SampleRange::Full));
+    for code in [colour.primaries, colour.transfer] {
+        w.bool(code.is_some()).u8(code.unwrap_or(0));
+    }
+    w.bool(colour.peak.is_some());
+    w.u16(colour.peak.unwrap_or(0));
 }
 
 fn read_colour(r: &mut Reader<'_>) -> WireResult<Colour> {
     let (stated, matrix) = (r.bool()?, read_matrix(r)?);
     let matrix = stated.then_some(matrix);
     let (stated, full) = (r.bool()?, r.bool()?);
+    let range = stated.then(|| SampleRange::from_flag(full));
+    let mut code = || Ok(Some((r.bool()?, r.u8()?)).filter(|c| c.0).map(|c| c.1));
+    let (primaries, transfer) = (code()?, code()?);
+    let (stated, peak) = (r.bool()?, r.u16()?);
     Ok(Colour {
         matrix,
-        range: stated.then(|| SampleRange::from_flag(full)),
+        range,
+        primaries,
+        transfer,
+        peak: stated.then_some(peak),
     })
 }
 
-const PCM_FORMATS: [PcmFormat; 8] = [
+const PCM_FORMATS: [PcmFormat; 10] = [
     PcmFormat::U8,
     PcmFormat::S16,
     PcmFormat::S24,
@@ -176,6 +205,8 @@ const PCM_FORMATS: [PcmFormat; 8] = [
     PcmFormat::F64,
     PcmFormat::ALaw,
     PcmFormat::MuLaw,
+    PcmFormat::S16Be,
+    PcmFormat::S24Be,
 ];
 
 fn write_codec(codec: &Codec) -> Vec<u8> {
@@ -224,14 +255,12 @@ fn write_codec(codec: &Codec) -> Vec<u8> {
         Codec::Vp8 {
             width,
             height,
-            matrix,
-            range,
+            colour,
         }
         | Codec::Vp9 {
             width,
             height,
-            matrix,
-            range,
+            colour,
         } => {
             w.u8(if matches!(codec, Codec::Vp8 { .. }) {
                 4
@@ -239,8 +268,7 @@ fn write_codec(codec: &Codec) -> Vec<u8> {
                 5
             });
             w.u32(*width).u32(*height);
-            write_matrix(&mut w, *matrix);
-            w.bool(*range == SampleRange::Full);
+            write_colour(&mut w, *colour);
         }
         Codec::Opus {
             codec_private,
@@ -324,21 +352,18 @@ fn read_codec(body: &[u8]) -> WireResult<Codec> {
         },
         kind @ (4 | 5) => {
             let (width, height) = (r.u32()?, r.u32()?);
-            let matrix = read_matrix(&mut r)?;
-            let range = SampleRange::from_flag(r.bool()?);
+            let colour = read_colour(&mut r)?;
             if kind == 4 {
                 Codec::Vp8 {
                     width,
                     height,
-                    matrix,
-                    range,
+                    colour,
                 }
             } else {
                 Codec::Vp9 {
                     width,
                     height,
-                    matrix,
-                    range,
+                    colour,
                 }
             }
         }
@@ -421,7 +446,7 @@ fn video_state(decoder: &VideoDecoder) -> Writer {
 impl RemoteVideo {
     /// `None`: decode in this process.
     pub(crate) fn open(codec: &Codec) -> Option<Result<RemoteVideo, Error>> {
-        let broker = &PROCESSES.get()?.media;
+        let broker = media()?;
         let open = || {
             // (A process that ends right now is no fault of this video.)
             for _ in 0..2 {
@@ -440,7 +465,7 @@ impl RemoteVideo {
             }
             Err(stopped(Failure::Lost))
         };
-        Some(open())
+        unless_given_up(broker, open())
     }
 
     fn ask(&mut self, tag: u8, fields: &[u8], data: &[u8]) -> Result<Answer, Error> {
@@ -552,7 +577,7 @@ fn write_frame(w: &mut Writer, frame: &Nv12Frame) {
         height,
     } = frame.crop;
     w.u32(x).u32(y).u32(width).u32(height);
-    w.f64(frame.pts).f64(frame.dur);
+    w.f64(frame.pts).f64(frame.dur).bool(frame.deep);
 }
 
 /// A frame without its pixels; whatever comes out here can be converted.
@@ -564,13 +589,15 @@ fn read_frame(mut r: Reader<'_>) -> WireResult<Nv12Frame> {
         width: r.u32()?,
         height: r.u32()?,
     };
-    let (pts, dur) = (r.f64()?, r.f64()?);
+    let (pts, dur, deep) = (r.f64()?, r.f64()?, r.bool()?);
     r.end()?;
     let inside = |at: u32, len: u32, all: u32| at.checked_add(len).is_some_and(|e| e <= all);
     let sane = (1..=MAX_SIDE).contains(&width)
         && (1..=MAX_SIDE).contains(&height)
         // (The last pair of chroma samples of an odd width.)
-        && (width.next_multiple_of(2)..=MAX_STRIDE).contains(&stride)
+        && (width.next_multiple_of(2) << u32::from(deep)..=MAX_STRIDE).contains(&stride)
+        // (Whole samples.)
+        && !(deep && stride % 2 == 1)
         && inside(crop.x, crop.width, width)
         && inside(crop.y, crop.height, height)
         && pts.is_finite()
@@ -583,6 +610,7 @@ fn read_frame(mut r: Reader<'_>) -> WireResult<Nv12Frame> {
         height,
         stride: stride as usize,
         crop,
+        deep,
         data: FrameData::default(),
         pts,
         dur,
@@ -683,7 +711,7 @@ impl RemoteAudio {
         if matches!(codec, Codec::Pcm { .. }) {
             return None;
         }
-        let broker = &PROCESSES.get()?.media;
+        let broker = media()?;
         let open = || {
             for _ in 0..2 {
                 let mut remote = RemoteAudio {
@@ -700,7 +728,7 @@ impl RemoteAudio {
             }
             Err(stopped(Failure::Lost))
         };
-        Some(open())
+        unless_given_up(broker, open())
     }
 
     fn ask(&mut self, tag: u8, fields: &[u8], data: &[u8]) -> Result<(), Error> {
@@ -801,7 +829,7 @@ fn serve_audio(body: &[u8], to: &mut Answerer) -> io::Result<()> {
 
 /// `decodeAudioData`; `None`: decode in this process.
 pub(crate) fn sound_file(bytes: &[u8], rate: f64) -> Option<Result<AudioBufferData, String>> {
-    let broker = &PROCESSES.get()?.media;
+    let broker = media()?;
     let result = broker.ask(|session| {
         let mut w = Writer::new();
         w.f64(rate);
@@ -841,6 +869,7 @@ pub(crate) fn sound_file(bytes: &[u8], rate: f64) -> Option<Result<AudioBufferDa
             _ => Err(session.distrust()),
         }
     });
+    let result = unless_given_up(broker, result)?;
     Some(result.unwrap_or_else(|e| Err(e.to_string())))
 }
 
@@ -930,7 +959,8 @@ impl RemotePdf {
             };
             Ok((pdf, sizes))
         };
-        Some(open())
+        let result = open();
+        unless_given_up(&PROCESSES.get()?.pdf, result)
     }
 
     /// The caller has checked the size of the request.
@@ -1049,9 +1079,16 @@ mod tests {
         let colour = Colour {
             matrix: Some(Matrix::Bt2020),
             range: None,
+            primaries: Some(9),
+            transfer: Some(16),
+            peak: Some(1000),
+        };
+        let other = Colour {
+            matrix: Some(Matrix::Smpte240),
+            range: Some(SampleRange::Full),
+            ..Colour::default()
         };
         let (width, height) = (1920, 1080);
-        let (matrix, range) = (Matrix::Bt709, SampleRange::Full);
         let (rate, channels) = (48_000, 6);
         let codec_private = vec![1, 2, 3];
         let codecs = [
@@ -1085,14 +1122,12 @@ mod tests {
             Codec::Vp8 {
                 width,
                 height,
-                matrix,
-                range,
+                colour,
             },
             Codec::Vp9 {
                 width,
                 height,
-                matrix,
-                range,
+                colour: other,
             },
             Codec::Opus {
                 codec_private: codec_private.clone(),
@@ -1148,6 +1183,15 @@ mod tests {
         let frame = read(good()).unwrap();
         assert_eq!((frame.crop, frame.pts), (good().crop, 1.5));
         assert_eq!(frame_len(&frame), Some(64 * 72));
+        let deep = |stride| {
+            read(Nv12Frame {
+                deep: true,
+                stride,
+                ..good()
+            })
+        };
+        assert!(deep(128).unwrap().deep);
+        assert!(deep(126).is_err() && deep(129).is_err());
         let bad: [fn(&mut Nv12Frame); 8] = [
             |f| f.width = 0,
             |f| f.height = MAX_SIDE + 1,

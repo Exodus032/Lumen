@@ -3514,6 +3514,14 @@ pub enum PseudoElement {
     /// (`::-webkit-meter-suboptimum-value`), and even less.
     BarFair,
     BarPoor,
+    /// `::file-selector-button` of `<input type=file>` (where author rules
+    /// match; layout knows the look of others).
+    FileButton,
+    /// `::target-text`: the text a URL names (`#:~:text=`).
+    TargetText,
+    /// `::spelling-error`, `::grammar-error`, `::search-text`: valid, but
+    /// nothing here is ever drawn with them; never in a [`StyleMap`].
+    Unseen,
     /// `::highlight(name)`: a custom highlight ([`Self::highlight`]).
     Highlight(u16),
 }
@@ -3564,7 +3572,7 @@ impl PseudoElement {
     }
 
     /// Every pseudo-element a [`StyleMap`] may hold a style of.
-    pub const ALL: [PseudoElement; 16] = [
+    pub const ALL: [PseudoElement; 18] = [
         PseudoElement::Before,
         PseudoElement::After,
         PseudoElement::Marker,
@@ -3581,6 +3589,8 @@ impl PseudoElement {
         PseudoElement::BarValue,
         PseudoElement::BarFair,
         PseudoElement::BarPoor,
+        PseudoElement::FileButton,
+        PseudoElement::TargetText,
     ];
 }
 

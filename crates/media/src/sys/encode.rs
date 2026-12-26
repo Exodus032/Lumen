@@ -196,7 +196,7 @@ pub struct H264Config {
     pub bt709: bool,
     /// `profile_idc`: 66 (baseline), 77 (main) or 100 (high).
     pub profile: u8,
-    /// For a call: an even bit rate instead of an even quality.
+    /// For a call, or when script asks: an even bit rate instead of an even quality.
     pub live: bool,
 }
 
@@ -331,12 +331,13 @@ fn video_type(subtype: &GUID, config: &H264Config) -> windows::core::Result<IMFM
 /// The bit rates (bits per second) the AAC encoder has.
 const AAC_RATES: [u32; 4] = [96_000, 128_000, 160_000, 192_000];
 
-/// AAC-LC at 48 kHz, raw frames of 1024 samples.
+/// AAC-LC, raw frames of 1024 samples.
 pub struct AacEncoder {
     inner: Transform,
     /// AudioSpecificConfig.
     pub config: Vec<u8>,
     channels: u16,
+    rate: u32,
     pcm: Vec<u8>,
     _com: ComGuard,
 }
@@ -344,6 +345,9 @@ pub struct AacEncoder {
 impl AacEncoder {
     pub const RATE: u32 = 48_000;
     pub const FRAME: usize = 1024;
+
+    /// What it can be set to, in bits per second.
+    pub const BITRATES: [u32; 4] = AAC_RATES;
 
     /// The offered bit rate nearest to `wanted`.
     pub fn bitrate(wanted: u32) -> u32 {
@@ -355,7 +359,8 @@ impl AacEncoder {
             .unwrap_or(128_000)
     }
 
-    pub fn new(channels: u16, bitrate: u32) -> Result<AacEncoder, Error> {
+    /// `rate`: 44,100 or 48,000 Hz.
+    pub fn new(rate: u32, channels: u16, bitrate: u32) -> Result<AacEncoder, Error> {
         super::mf_startup().map_err(wrap("Media Foundation"))?;
         let com = ComGuard::new();
         // SAFETY: COM factory call with a static CLSID.
@@ -370,7 +375,7 @@ impl AacEncoder {
                 t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
                 t.SetGUID(&MF_MT_SUBTYPE, subtype)?;
                 t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-                t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, Self::RATE)?;
+                t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
                 t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, count)?;
                 Ok(t)
             }
@@ -380,7 +385,7 @@ impl AacEncoder {
             unsafe {
                 let input = audio_type(&MFAudioFormat_PCM)?;
                 input.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, count * 2)?;
-                input.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, Self::RATE * count * 2)?;
+                input.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * count * 2)?;
                 transform.SetInputType(0, &input, 0)?;
                 let output = audio_type(&MFAudioFormat_AAC)?;
                 let bytes = Self::bitrate(bitrate) / 8;
@@ -400,6 +405,7 @@ impl AacEncoder {
             inner: Transform::start(transform).map_err(wrap("AAC encoder start"))?,
             config,
             channels,
+            rate,
             pcm: Vec::new(),
             _com: com,
         })
@@ -422,7 +428,7 @@ impl AacEncoder {
                 .flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes()),
         );
         let frames = samples.len() / usize::from(self.channels);
-        let duration = frames as i64 * 1_000_000 / i64::from(Self::RATE);
+        let duration = frames as i64 * 1_000_000 / i64::from(self.rate);
         self.inner
             .push(&self.pcm, timestamp_us, duration, out)
             .map_err(wrap("AAC encoder"))
@@ -513,7 +519,7 @@ mod tests {
     fn aac_round_trip_keeps_the_tone() {
         assert_eq!(AacEncoder::bitrate(64_000), 96_000);
         assert_eq!(AacEncoder::bitrate(150_000), 160_000);
-        let mut encoder = AacEncoder::new(2, 128_000).expect("encoder");
+        let mut encoder = AacEncoder::new(48_000, 2, 128_000).expect("encoder");
         let tone = |i: usize| (i as f32 * 1000.0 / 48_000.0 * std::f32::consts::TAU).sin() * 0.5;
         let samples: Vec<f32> = (0..48_000).flat_map(|i| [tone(i), 0.0]).collect();
         let mut packets = Vec::new();

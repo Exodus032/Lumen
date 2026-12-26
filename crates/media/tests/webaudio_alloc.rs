@@ -54,7 +54,10 @@ fn freeing_nodes_does_not_touch_the_heap() {
     let (mut g, reports) = Graph::reporting(48_000.0);
     for i in 0..500 {
         let (source, gain) = (2 * i + 1, 2 * i + 2);
-        for (node, kind) in [(source, AudioNodeKind::ConstantSource), (gain, AudioNodeKind::Gain)] {
+        for (node, kind) in [
+            (source, AudioNodeKind::ConstantSource),
+            (gain, AudioNodeKind::Gain),
+        ] {
             g.apply(AudioCommand::CreateNode {
                 node,
                 kind,
@@ -100,8 +103,19 @@ fn rendering_does_not_touch_the_heap() {
     let mut g = Graph::new(RATE);
     // Every node type in one chain, with automation and modulation running.
     let chain = [
-        BufferSource, Gain, Biquad, Delay, StereoPanner, Panner, WaveShaper, Convolver,
-        Compressor, IIRFilter, Splitter, Merger, Analyser,
+        BufferSource,
+        Gain,
+        Biquad,
+        Delay,
+        StereoPanner,
+        Panner,
+        WaveShaper,
+        Convolver,
+        Compressor,
+        IIRFilter,
+        Splitter,
+        Merger,
+        Analyser,
     ];
     for (i, kind) in chain.into_iter().enumerate() {
         g.apply(AudioCommand::CreateNode {
@@ -147,7 +161,10 @@ fn rendering_does_not_touch_the_heap() {
         value: 2.0,
     });
     let response = vec![vec![0.1; 3000]; 4];
-    g.install(8, Prepared::Reverb(Reverb::new(&response, RATE, true).map(Box::new)));
+    g.install(
+        8,
+        Prepared::Reverb(Reverb::new(&response, RATE, true).map(Box::new)),
+    );
     for (node, target) in [(4, 0.02), (5, 0.7), (6, 3.0)] {
         g.apply(AudioCommand::Schedule {
             node,

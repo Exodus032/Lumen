@@ -13,7 +13,9 @@ use ureq::unversioned::transport::{
 
 use crate::cookie::Jar;
 use crate::h2::{self, Frame};
-use crate::{alt_svc, cache, content_decoder, h3, hpack, huffman, known_coding, local, quic, socket};
+use crate::{
+    alt_svc, cache, content_decoder, h3, hpack, huffman, known_coding, local, quic, socket,
+};
 
 #[global_allocator]
 static METER: Meter = Meter;
@@ -230,7 +232,8 @@ impl Transport for CannedTransport {
 
 const ANSWER: &str = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
 Transfer-Encoding: chunked\r\nSet-Cookie: a=b\r\nX: \t y \r\n\r\n5;ext=1\r\nhello\r\n1a\r\nabcdefghijklmnopqrstuvwxyz\r\n0\r\nT: 1\r\n\r\n";
-const PLAIN_ANSWER: &str = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world";
+const PLAIN_ANSWER: &str =
+    "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world";
 
 fn read_h1(bytes: &[u8]) -> Option<Vec<u8>> {
     let config = ureq::Agent::config_builder()
@@ -270,7 +273,10 @@ fn read_headers(text: &str) {
             status: 200,
             headers: vec![
                 (name.to_owned(), text.to_owned()),
-                ("date".to_owned(), "Sun, 06 Nov 1994 08:49:37 GMT".to_owned()),
+                (
+                    "date".to_owned(),
+                    "Sun, 06 Nov 1994 08:49:37 GMT".to_owned(),
+                ),
             ],
             body: Vec::new(),
             tainting: Tainting::Basic,
@@ -290,9 +296,15 @@ fn the_samples_are_read() {
     }
     assert_eq!((frames, rest.len()), (9, 0));
     let mut decoder = hpack::Decoder::new(65_536);
-    assert_eq!(decoder.decode(&header_block(), 1 << 18).expect("a block").0, fields());
+    assert_eq!(
+        decoder.decode(&header_block(), 1 << 18).expect("a block").0,
+        fields()
+    );
     assert_eq!(read_h1(ANSWER.as_bytes()).expect("a body").len(), 31);
-    assert_eq!(read_h1(PLAIN_ANSWER.as_bytes()).expect("a body"), b"hello world");
+    assert_eq!(
+        read_h1(PLAIN_ANSWER.as_bytes()).expect("a body"),
+        b"hello world"
+    );
     let page = PAGE.repeat(3);
     for (coding, bytes) in [
         ("gzip", &gzipped(page.as_bytes())[..]),
@@ -407,4 +419,3 @@ lumen_damage::checks! {
             }
         });
 }
-

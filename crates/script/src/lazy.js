@@ -2429,6 +2429,17 @@ async function scrollApply(el, args, relative, method) {
   const to = (v, at) => (v === undefined ? at : (Number.isFinite(v = Number(v)) ? v : 0) + (relative ? at : 0));
   return { interrupted: await scrollBox(box, to(a, cur[0]), to(b, cur[1]), behavior, relative) };
 }
+// `getComputedStyle()`.
+I.computedStyle = (el, pseudo) => {
+  // An element of another same-origin realm's document (a frame's
+  // `frameElement`) is styled by its own window.
+  if (el !== null && typeof el === 'object' && el[I.OWNER] != null && el[I.OWNER] !== I.DOCID) { const w = el.ownerDocument.defaultView; if (w && w !== G) return w.getComputedStyle(el, pseudo); }
+  if (el === null || typeof el !== 'object' || !(ID in el) || N.kind(el[ID]) !== 1) throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.");
+  const id = el[ID];
+  let p = pseudo == null ? null : String(pseudo).replace(/^:+/, '');
+  if (p === '') p = null;
+  return I.styleDecl(id, true, p);
+};
 I.scrollWindow = (args, relative, method) => scrollApply(null, args, relative, method);
 function px(v) { return parseFloat(v) || 0; }
 // Entry `at` of `N.offsets` without the borders; Chrome's `client*` of a table
@@ -3691,6 +3702,9 @@ defineProps(Document.prototype, {
   // (The chunk with the animations puts its own here.)
   getAnimations() { wc(); return this.getAnimations(); },
 });
+// What script learns of text fragments: that there are any.
+const fragmentDirectives = new WeakMap();
+getters(Document.prototype, { fragmentDirective() { let d = fragmentDirectives.get(this); if (!d) fragmentDirectives.set(this, d = Object.create(G.FragmentDirective.prototype)); return d; } });
 getters(Document.prototype, {
   // (An `about:blank` document has its creator's.)
   // Setting it changes nothing: documents share a realm by origin only
@@ -4198,6 +4212,31 @@ const double = (v, what) => {
 const setting = (name, owner = 'HTMLMediaElement') => `Failed to set the '${name}' property on '${owner}': `;
 
 function isVideoNode(node) { return N.name(node) === 'video'; }
+// `:muted`, `:seeking`, `:buffering` and `:stalled` look at custom states
+// with names of ours. (`muted: null`: the selector looks at the attribute.)
+const MEDIA_STATES = ['muted', 'seeking', 'networkState', 'readyState'];
+function tellStates(s) {
+  const names = [], waits = !s.paused && s.networkState === NET_LOADING && s.readyState <= HAVE_CURRENT_DATA;
+  if (s.muted !== null) names.push(s.muted ? '-lumen-muted' : '-lumen-unmuted');
+  if (s.seeking) names.push('-lumen-seeking');
+  if (waits) names.push('-lumen-buffering');
+  else s.stalled = false;
+  if (s.stalled) names.push('-lumen-stalled');
+  if (waits && !s.stalled && !s.stallTimer) watchStall(s);
+  const told = names.join();
+  if (told !== (s.states ?? '')) M.states(s.node, names);
+  s.states = told;
+}
+// Nothing came for three seconds: `stalled`.
+function watchStall(s) {
+  const at = s.arrived = performance.now();
+  s.stallTimer = setTimeout(() => {
+    s.stallTimer = 0;
+    const el = busy.get(s.node);
+    if (s.arrived === at && !s.ms && el && !s.paused && s.networkState === NET_LOADING) { s.stalled = s.readyState <= HAVE_CURRENT_DATA; fire(el, 'stalled'); }
+    tellStates(s);
+  }, 3000);
+}
 function stateOf(el) {
   const node = nid(el);
   let s = states.get(node);
@@ -4224,7 +4263,8 @@ function stateOf(el) {
       // Played by `autoplay`, so only on screen; script or the user decided.
       auto: false, decided: false };
     let paused = true;
-    Object.defineProperty(s, 'paused', { get: () => paused, set(v) { if (v !== paused) M.playing(node, !(paused = v)); } });
+    Object.defineProperty(s, 'paused', { get: () => paused, set(v) { if (v !== paused) { M.playing(node, !(paused = v)); tellStates(s); } } });
+    for (const k of MEDIA_STATES) { let value = s[k]; Object.defineProperty(s, k, { get: () => value, set(v) { if (v !== value) { value = v; tellStates(s); } } }); }
     states.set(node, s);
   }
   return s;
@@ -4703,7 +4743,7 @@ function onPlayerEvents(el, s, events) {
       if (s.player) M.attachElement(s.player, s.node);
       if (s.readyState < HAVE_METADATA) s.sized = true;
       else fire(el, 'resize');
-    } else if (tag === 'progress') fire(el, 'progress');
+    } else if (tag === 'progress') { s.arrived = performance.now(); if (s.stalled) { s.stalled = false; tellStates(s); } fire(el, 'progress'); }
     else if (tag === 'loaded') { s.networkState = NET_IDLE; fire(el, 'suspend'); }
     else if (tag === 'seeked') {
       s.seeking = false;
@@ -4851,6 +4891,7 @@ class MediaSource extends EventTarget {
     if (!mime) throw new TypeError(what + 'The type provided is empty');
     if (!M.isTypeSupported(mime)) throw domErr('NotSupportedError', "Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('" + mime + "') is unsupported.");
     if (k.readyState !== 'open') throw domErr('InvalidStateError', "Failed to execute 'addSourceBuffer' on 'MediaSource': The MediaSource's readyState is not 'open'.");
+    if (/^\s*video\/mp2t\s*(;|$)/i.test(mime) && !/;\s*codecs\s*=/i.test(mime)) throw domErr('NotSupportedError', `${what}The type provided ('${mime}') is not supported for SourceBuffer creation.`);
     const id = M.addSb(k.player, mime);
     if (id == null) throw domErr('QuotaExceededError', "Failed to execute 'addSourceBuffer' on 'MediaSource': This MediaSource has reached the limit of SourceBuffer objects it can handle. No additional SourceBuffer objects may be added.");
     const sb = new SourceBuffer(this, id, mime);
@@ -4887,9 +4928,15 @@ class MediaSource extends EventTarget {
       if (k.el) fail(wrap(k.el), states.get(k.el), error === 'network' ? 2 : 3, 'MediaSource ended with a ' + error + ' error.');
       return;
     }
-    // The media is as long as what was appended.
-    changeDuration(this, k.buffers.reduce((end, b) => Math.max(end, M.sbBuffered(k.player, b[KEY].id).at(-1) || 0), 0));
+    // The media is as long as what was appended. (Its last samples may only
+    // come now.)
     M.eos(k.player);
+    if (k.el && !k.buffers.some(b => b[KEY].inited)) {
+      fail(wrap(k.el), states.get(k.el), 4, 'PipelineStatus::DEMUXER_ERROR_COULD_NOT_OPEN: MediaSource endOfStream before demuxer initialization completes (before HAVE_METADATA) is treated as an error. This may also occur as consequence of other MediaSource errors before HAVE_METADATA.');
+      return;
+    }
+    // (In whole microseconds.)
+    changeDuration(this, Math.floor(k.buffers.reduce((end, b) => Math.max(end, M.sbBuffered(k.player, b[KEY].id).at(-1) || 0), 0) * 1e6 + 1e-3) / 1e6);
   }
   setLiveSeekableRange(start, end) {
     const what = "Failed to execute 'setLiveSeekableRange' on 'MediaSource': ";
@@ -5004,6 +5051,7 @@ class SourceBuffer extends EventTarget {
     if (res.error === 1) throw domErr('QuotaExceededError', "Failed to execute 'appendBuffer' on 'SourceBuffer': The SourceBuffer is full, and cannot free space to append additional buffers.");
     if (!res.error) { k.offset = res.offset; k.inside = res.inside; }
     if (res.init) {
+      k.inited = true;
       // (Before any other source says something: for ever.)
       if (isNaN(k.ms.duration)) changeDuration(k.ms, res.duration ?? Infinity);
       activate(this);
@@ -6451,8 +6499,9 @@ const WheelEvent = evClass(MouseEvent, 'WheelEvent', { deltaX: 0, deltaY: 0, del
 // `wheelDelta` is -120 per 100px notch like Chrome's).
 I.wheelInit = (d, sp) => {
   const legacy = v => Math.round(-v * 1.2) || 0;
-  return { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.x - sp[0], screenY: d.y - sp[1], buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, deltaX: d.dx, deltaY: d.dy, deltaMode: 0, wheelDelta: legacy(d.dy), wheelDeltaX: legacy(d.dx), wheelDeltaY: legacy(d.dy) };
+  return { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.sx, screenY: d.sy, buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, deltaX: d.dx, deltaY: d.dy, deltaMode: 0, wheelDelta: legacy(d.dy), wheelDeltaX: legacy(d.dx), wheelDeltaY: legacy(d.dy) };
 };
+const SnapEvent = evClass(Event, 'SnapEvent', { snapTargetBlock: null, snapTargetInline: null });
 const PageTransitionEvent = evClass(Event, 'PageTransitionEvent', { persisted: false });
 const ProgressEvent = evClass(Event, 'ProgressEvent', { lengthComputable: false, loaded: 0, total: 0 });
 const MessageEvent = evClass(Event, 'MessageEvent', { data: null, origin: '', lastEventId: '', source: null, ports: [] });
@@ -6720,7 +6769,7 @@ class External { constructor() { illegal(); } }
 defineProps(External.prototype, { AddSearchProvider() {}, IsSearchProviderInstalled() {} });
 const external = Object.create(External.prototype);
 class BarProp { constructor() { illegal(); } }
-getters(BarProp.prototype, { visible() { return true; } });
+getters(BarProp.prototype, { visible() { return !N.windowPlace()[4]; } });
 const barProp = Object.create(BarProp.prototype);
 for (const C of [ScreenOrientation, SpeechSynthesis, SpeechSynthesisUtterance, External, BarProp, VisualViewport]) {
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
@@ -6896,6 +6945,8 @@ const capabilityInfo = ([source, parts, access]) => {
     if (p.hdrMetadataType !== undefined || ['pq', 'hlg'].includes(p.transferFunction)) return false;
     // (Files play in any size, scaled down.)
     if (source === 'file') return I.M.canPlayType(p.contentType) !== '';
+    // (Transport streams play, but nobody says so here.)
+    if (/^\s*video\/mp2t/i.test(p.contentType)) return false;
     return I.M.isTypeSupported(p.kind === 'video' ? `${p.contentType}; width=${p.width}; height=${p.height}; framerate=${p.framerate}` : p.contentType);
   };
   const supported = access !== null && parts.every(p => (source === 'webrtc' ? received(p.kind, p.contentType) : names(p.kind, p.contentType) && plays(p)));
@@ -7602,26 +7653,65 @@ getters(G, {
 // A `message` event delivered from another realm (frame `postMessage`).
 // `window.open`: the browsing context `target` names, or a new tab with a
 // WindowProxy unless `noopener`/`noreferrer`.
+// `location = …`, a followed link (`anchor`).
+I.navigateTo = (url, replace, anchor) => {
+  url = String(url);
+  if (/^\s*javascript:/i.test(url)) {
+    let code = url.replace(/^\s*javascript:/i, '');
+    try { code = decodeURIComponent(code); } catch (_) {}
+    if (!N.cspUrl(code) || (I.trustedCode && (code = I.trustedCode(code)) === null)) return;
+    I.addTimer(() => { N.evalPass(); I.evaluate(code); }, 0, [], false);
+    return;
+  }
+  if (I.navigateHook && !I.navigateHook(url, !!replace)) return;
+  if (N.navigate(url, !!replace, !!anchor)) { I.loadChunk('dom'); I.fragmentNavigated(replace); }
+};
+// `features` as Chromium reads them: whether the window is on its own, without
+// a referrer, and for a small window what is said of its place (else `null`).
+function windowFeatures(features) {
+  const f = { __proto__: null };
+  let ui = false;
+  for (const [, k, v] of String(features ?? '').toLowerCase().matchAll(/([^\s=,]+)(?:\s*=[\s=]*([^\s=,]*))?/g)) {
+    f[k] = !v || v === 'yes' || v === 'true' ? 1 : parseInt(v, 10) || 0;
+    if (k !== 'noopener' && k !== 'noreferrer') ui = true;
+  }
+  const small = f.popup === undefined ? ui && !((f.location || f.toolbar) && f.menubar && f.scrollbars && f.status && f.resizable !== 0) : f.popup;
+  return [f.noopener || f.noreferrer, f.noreferrer, small ? [f.left ?? f.screenx, f.top ?? f.screeny, (f.width ?? f.innerwidth) || NaN, (f.height ?? f.innerheight) || NaN].map(Number) : null];
+}
+// `N.windowPlace`, or a guess.
+I.windowPlace = () => {
+  const p = N.windowPlace();
+  if (p[2]) return p;
+  const v = N.viewport(), o = N.frameParent();
+  return o ? [0, 0, o.outerWidth, o.outerHeight] : [0, 0, v[0], v[1] + 76];
+};
+// `moveTo`, `moveBy`, `resizeTo`, `resizeBy`.
+I.moveWindow = (how, a, b) => {
+  const p = N.windowPlace(), by = how & 1 ? 1 : 0, i = how & 2;
+  if (!p[4] || N.frameIsFrame()) return;
+  p[i] = p[i] * by + (a | 0); p[i + 1] = p[i + 1] * by + (b | 0);
+  N.placeWindow(p[0], p[1], p[2], p[3]);
+};
 I.winOpen = (url, target, features) => {
   const given = url !== undefined && url !== '';
-  const u = given ? N.resolve(String(url)) : 'about:blank';
+  const u = given ? N.callerUrl(String(url)) : 'about:blank';
   if (u == null) throw domErr('SyntaxError', `Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '${url}'.`);
   const t = target === undefined ? '_blank' : String(target);
-  const alone = /(^|[\s,])(noopener|noreferrer)\s*(=\s*(yes|true|0*[1-9]\d*)?\s*)?([\s,]|$)/i.test(String(features ?? ''));
-  if (t !== '' && !/^_blank$/i.test(t)) {
+  const [alone, quiet, shape] = windowFeatures(features);
+  const name = t === '' || /^_blank$/i.test(t) ? '' : t;
+  if (name) {
     const found = N.openTarget(given ? u : null, t);
     if (found === 0) { if (given) navigate(u, false); return alone ? null : G; }
     if (found === -1 || (alone && found !== -2)) return null;
     if (found !== -2) { I.loadChunk('wc'); return found > 0 ? I.windowOf(found) : I.namedWindow(t); }
   }
   if (alone) {
-    const quiet = /(^|[\s,])noreferrer([\s,=]|$)/i.test(String(features));
     if (quiet) N.referWith('no-referrer');
-    N.openWindow(u);
+    N.openWindow(u, name, shape);
     if (quiet) N.referWith('');
     return null;
   }
-  const context = N.openPopup(given && !/^about:blank$/i.test(u) ? u : null, t === '' || /^_blank$/i.test(t) ? '' : t);
+  const context = N.openPopup(given && !/^about:blank$/i.test(u) ? u : null, name, shape);
   if (!context) return null;
   I.loadChunk('wc');
   return I.windowOf(context);
@@ -7630,8 +7720,9 @@ I.winOpen = (url, target, features) => {
 // `dispatchTrusted`) other than mouse/key.
 I.trustedInit = (kind, type, d, targetId, sp) => {
   if (kind === 'wheel') return [I.WheelEvent, I.wheelInit(d, sp)];
+  if (kind === 'snap') return [SnapEvent, { snapTargetBlock: d.block == null ? null : I.wrap(d.block), snapTargetInline: d.inline == null ? null : I.wrap(d.inline) }];
   if (kind === 'drag' && (type === 'dragend' || type === 'drop')) I.dragOp(d.operation);
-  if (kind === 'drag') return [I.DragEvent, { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.x - sp[0], screenY: d.y - sp[1], button: 0, buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, detail: 0, which: 1, dataTransfer: I.dragData(type, targetId, d.fileDrag) }];
+  if (kind === 'drag') return [I.DragEvent, { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.sx, screenY: d.sy, button: 0, buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, detail: 0, which: 1, dataTransfer: I.dragData(type, targetId, d.fileDrag) }];
   if (kind === 'focus') return [I.FocusEvent, { relatedTarget: I.wrap(d.related) }];
   if (kind === 'input') return [I.InputEvent, { data: d.data ?? null, inputType: d.inputType, isComposing: d.composing }];
   if (kind === 'composition') return [CompositionEvent, { data: d.data }];
@@ -8553,12 +8644,12 @@ toProto(crypto, Crypto.prototype);
 toProto(history, History.prototype);
 I.assign(I, { console: consoleObj, navigator: navigatorObj, performance: performanceObj });
 
-I.assign(I, { AnimationEvent, TransitionEvent, checkMediaLists, printNow, structuredCloneLite, inspect, formatArgs, historyState, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DragEvent,
+I.assign(I, { SnapEvent, AnimationEvent, TransitionEvent, checkMediaLists, printNow, structuredCloneLite, inspect, formatArgs, historyState, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DragEvent,
   FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, FormDataEvent });
 Object.setPrototypeOf(MediaQueryList.prototype, I.handlerProxy);
 const webkitFrames = { webkitRequestAnimationFrame(callback) { return G.requestAnimationFrame(callback); }, webkitCancelAnimationFrame(id) { G.cancelAnimationFrame(id); } };
 ({ CompositionEvent, DragEvent, IdleDeadline, DOMStringList, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, PerformanceTiming, ...webkitFrames, BeforeUnloadEvent, FormDataEvent, MediaQueryListEvent, SecurityPolicyViolationEvent, VisualViewport, visualViewport, Navigator, PluginArray, MimeTypeArray, Plugin, MimeType, NavigatorUAData, Screen, Crypto, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformancePaintTiming,
-  EventCounts, PerformanceServerTiming, PerformanceElementTiming, InputDeviceCapabilities, TextEvent, Storage, MediaQueryList, screen, crypto, CryptoKey, SubtleCrypto, CSS, Location, History, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DataTransfer,
+  SnapEvent, EventCounts, PerformanceServerTiming, PerformanceElementTiming, InputDeviceCapabilities, TextEvent, Storage, MediaQueryList, screen, crypto, CryptoKey, SubtleCrypto, CSS, Location, History, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DataTransfer,
   AnimationEvent, TransitionEvent, FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, CookieStore, CookieChangeEvent, cookieStore,
   ScreenOrientation, SpeechSynthesis, SpeechSynthesisUtterance, speechSynthesis, External, external, BarProp, locationbar: barProp, menubar: barProp, personalbar: barProp, scrollbars: barProp, statusbar: barProp, toolbar: barProp, Clipboard, StorageManager, PerformanceNavigation,
   NetworkInformation, MediaMetadata, MediaSession, Lock, LockManager, UserActivation, BatteryManager, CredentialsContainer, MediaCapabilities, WakeLock, Scheduling });
@@ -15605,7 +15696,8 @@ WebGL2RenderingContext=makeXRCompatible ViewTransition=finished,ready,updateCall
 Response=arrayBuffer,blob,formData,json,text,bytes Request=arrayBuffer,blob,formData,json,text,bytes ReadableStreamDefaultReader=closed,cancel,read
 ReadableStreamBYOBReader=closed,cancel,read ReadableStream=cancel,pipeTo RTCRtpSender=getStats,replaceTrack RTCRtpReceiver=getStats
 RTCPeerConnection=addIceCandidate,createAnswer,createOffer,getStats,setLocalDescription,setRemoteDescription,.generateCertificate Permissions=query
-OffscreenCanvas=convertToBlob OfflineAudioContext=resume,startRendering,suspend Observable=every,find,first,forEach,last,reduce,some,toArray
+OffscreenCanvas=convertToBlob VideoDecoder=flush,.isConfigSupported VideoEncoder=flush,.isConfigSupported AudioDecoder=flush,.isConfigSupported
+AudioEncoder=flush,.isConfigSupported ImageDecoder=completed,decode,.isTypeSupported ImageTrackList=ready OfflineAudioContext=resume,startRendering,suspend Observable=every,find,first,forEach,last,reduce,some,toArray
 Navigator=share,getBattery NavigationTransition=committed,finished MediaStreamTrack=applyConstraints MediaCapabilities=decodingInfo
 HTMLMediaElement=play HTMLImageElement=decode GamepadHapticActuator=playEffect,reset FontFaceSet=ready FontFace=loaded,load Element=requestFullscreen,requestPointerLock
 Document=exitFullscreen,hasStorageAccess,requestStorageAccess,hasUnpartitionedCookieAccess CustomElementRegistry=whenDefined CSSStyleSheet=replace Blob=arrayBuffer,text,bytes BaseAudioContext=decodeAudioData

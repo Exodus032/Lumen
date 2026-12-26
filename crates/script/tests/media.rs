@@ -320,7 +320,7 @@ fn mse_blob_url_sourcebuffer_lifecycle() {
          try {
            window.sb = ms.addSourceBuffer('video/mp4; codecs=\"avc1.64001f\"');
            for (const t of ['updatestart','update','updateend','error']) sb.addEventListener(t, () => sbLog.push(t));
-           sb.appendBuffer(new Uint8Array([1, 2, 3, 4]));
+           sb.appendBuffer(new TextEncoder().encode('init'));
            window.updatingDuring = sb.updating;
            window.bufferedLen = sb.buffered.length;
            window.bufferedNow = sb.buffered.length + ':' + sb.buffered.start(0) + '-' + sb.buffered.end(0);
@@ -723,6 +723,8 @@ fn an_ended_source_opens_again() {
     let media = FakeMedia::new();
     let mut f = source(&media);
     media.player(0).buffered.lock().unwrap().push((0.0, 7.5));
+    f.run("sb.appendBuffer(new TextEncoder().encode('init'))");
+    f.ctx.run_pending(Instant::now());
     f.run("ms.duration = 8; ms.endOfStream();");
     assert_eq!(f.eval("v.duration"), "NaN", "not before the metadata");
     let metadata = PlayerEvent::ReadyState(ReadyState::HaveMetadata);
@@ -990,6 +992,18 @@ fn decoding_info_agrees_with_the_other_answers() {
     assert_eq!(f.eval("out.join()"), "true,false,false,true,false,false");
 }
 
+/// A stream that ends before anything was known about it is an error, as in
+/// Chromium.
+#[test]
+fn a_source_without_an_initialization_segment_fails_at_its_end() {
+    let mut f = source(&FakeMedia::new());
+    f.run("sb.appendBuffer(new Uint8Array(4));");
+    f.ctx.run_pending(Instant::now());
+    f.run("ms.endOfStream();");
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("v.error.code + ' ' + ms.readyState"), "4 closed");
+}
+
 #[test]
 fn media_source_objects_have_handler_attributes() {
     let mut f = source(&FakeMedia::new());
@@ -997,7 +1011,7 @@ fn media_source_objects_have_handler_attributes() {
         "var got = [];
          ms.onsourceended = () => got.push('ended');
          sb.onupdatestart = sb.onupdateend = e => got.push(e.type);
-         sb.appendBuffer(new Uint8Array(4)); 0",
+         sb.appendBuffer(new TextEncoder().encode('init')); 0",
     );
     f.ctx.run_pending(Instant::now());
     f.run("ms.endOfStream(); 0");

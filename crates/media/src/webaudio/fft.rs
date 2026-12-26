@@ -22,7 +22,13 @@ impl Fft {
             cos: (0..size / 2).map(|k| twiddle(k).cos() as f32).collect(),
             sin: (0..size / 2).map(|k| -twiddle(k).sin() as f32).collect(),
             reversed: (0..size as u32)
-                .map(|i| if bits == 0 { 0 } else { i.reverse_bits() >> (32 - bits) })
+                .map(|i| {
+                    if bits == 0 {
+                        0
+                    } else {
+                        i.reverse_bits() >> (32 - bits)
+                    }
+                })
                 .collect(),
         }
     }
@@ -42,7 +48,10 @@ impl Fft {
         let mut half = 1;
         while half < size {
             let stride = size / (2 * half);
-            for (re, im) in re.chunks_exact_mut(2 * half).zip(im.chunks_exact_mut(2 * half)) {
+            for (re, im) in re
+                .chunks_exact_mut(2 * half)
+                .zip(im.chunks_exact_mut(2 * half))
+            {
                 let (re0, re1) = re.split_at_mut(half);
                 let (im0, im1) = im.split_at_mut(half);
                 for k in 0..half {
@@ -211,7 +220,9 @@ mod tests {
     #[test]
     fn real_fft_matches_the_transform_and_inverts() {
         for n in [2usize, 8, 256, 4096] {
-            let x: Vec<f32> = (0..n).map(|i| ((i * 7919) % 101) as f32 / 50.0 - 1.0).collect();
+            let x: Vec<f32> = (0..n)
+                .map(|i| ((i * 7919) % 101) as f32 / 50.0 - 1.0)
+                .collect();
             let fft = RealFft::new(n);
             let (mut re, mut im) = (vec![0.0; n / 2 + 1], vec![0.0; n / 2 + 1]);
             let mut scratch = vec![0.0; n];
@@ -224,8 +235,16 @@ mod tests {
                     wi -= v as f64 * a.sin();
                 }
                 let tolerance = 1e-6 * n as f64;
-                assert!((re[k] as f64 - wr).abs() < tolerance, "{n}/{k}: {} {wr}", re[k]);
-                assert!((im[k] as f64 - wi).abs() < tolerance, "{n}/{k}: {} {wi}", im[k]);
+                assert!(
+                    (re[k] as f64 - wr).abs() < tolerance,
+                    "{n}/{k}: {} {wr}",
+                    re[k]
+                );
+                assert!(
+                    (im[k] as f64 - wi).abs() < tolerance,
+                    "{n}/{k}: {} {wi}",
+                    im[k]
+                );
             }
             let mut back = vec![0.0; n];
             fft.inverse(&re, &im, &mut back, &mut scratch);

@@ -110,6 +110,13 @@ pub(crate) enum HubEvent {
     WebGlPace,
     /// Media track `id` was muted, unmuted or ended by its source.
     Track { id: u32 },
+    /// What codec `id` reports.
+    Codec {
+        id: u32,
+        event: crate::codecs::Delivery,
+    },
+    /// Reader `id` of a media track has something, or the track is over.
+    TrackData { id: u32 },
     /// The media devices changed.
     MediaDevices,
     /// What recording `id` reports.

@@ -17,8 +17,9 @@
 //! - [`source`]: bounded `Range` progressive loading
 //! - [`track_buffer`]: coded-frame buffers of files
 //! - [`source_track`]: coded frames of a `SourceBuffer`
+//! - [`convert`]: NV12 and P010 → RGBA (matrix, crop, turning, shrinking)
+//! - [`colour`]: other primaries, transfer curves and high dynamic range → sRGB
 //! - [`crypt`]: Common Encryption and WebM encryption
-//! - [`convert`]: NV12 → RGBA (BT.601/709, crop, 2:1 downscale)
 //! - [`surface`]: the shared, double-buffered video surface
 //! - `capture`: cameras and microphones, real and fake
 //! - `call`: H.264 and VP9 of calls
@@ -27,6 +28,7 @@
 //! - [`yuv`]: pixel formats of live tracks
 //! - `encode`: H.264 and AAC encoders
 //! - `player`: decode/present, audio and fetch threads
+//! - `webcodecs`: codec sessions for script
 //! - [`webaudio`]: Web Audio render graph, AudioParam automation, offline
 //!   rendering, `decodeAudioData` and the process-wide audio thread
 //! - [`remote`]: the decoders in processes without rights
@@ -41,6 +43,7 @@ pub mod av1;
 #[cfg(windows)]
 pub mod call;
 pub mod capture;
+pub mod colour;
 pub mod convert;
 pub mod crypt;
 pub mod decode;
@@ -66,7 +69,11 @@ pub mod source_track;
 pub mod surface;
 pub mod track_buffer;
 mod track_out;
+mod ts;
+mod turns;
 pub mod webaudio;
+#[cfg(windows)]
+mod webcodecs;
 pub mod webm;
 pub mod yuv;
 
@@ -165,6 +172,12 @@ impl MediaService for MediaEngine {
 
     fn power_efficient(&self, mime: &str) -> bool {
         crate::mime::power_efficient(mime)
+    }
+
+    #[cfg(windows)]
+    fn codecs(&self) -> Option<&dyn lumen_common::codecs::CodecService> {
+        self.media_foundation_available()
+            .then_some(&webcodecs::Codecs)
     }
 
     #[cfg(windows)]

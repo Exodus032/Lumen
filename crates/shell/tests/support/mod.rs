@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+use lumen_common::media::MediaService;
 use lumen_common::msg::{
     EngineCommand, EngineEvent, InputEvent, Key, KeyEvent, LoadKind, Modifiers, NamedKey, TabId,
     TabSpawner,
@@ -27,7 +28,10 @@ pub struct Page {
 
 impl Page {
     pub fn open(html: &str) -> Page {
-        let page = Page::start(Arc::new(lumen_net::NetFetcher::new()));
+        let page = Page::start(
+            Arc::new(lumen_net::NetFetcher::new()),
+            Arc::new(lumen_common::fakes::NoMedia),
+        );
         let encoded: String = html
             .chars()
             .map(|c| match c {
@@ -44,12 +48,19 @@ impl Page {
 
     /// The document at `url` of an in-process web.
     pub fn visit(web: Arc<dyn Fetcher>, url: &str) -> Page {
-        let page = Page::start(web);
+        let page = Page::start(web, Arc::new(lumen_common::fakes::NoMedia));
         page.load(url);
         page
     }
 
-    fn start(fetcher: Arc<dyn Fetcher>) -> Page {
+    /// [`Self::visit`] with codecs.
+    pub fn watch(web: Arc<dyn Fetcher>, media: Arc<dyn MediaService>, url: &str) -> Page {
+        let page = Page::start(web, media);
+        page.load(url);
+        page
+    }
+
+    fn start(fetcher: Arc<dyn Fetcher>, media: Arc<dyn MediaService>) -> Page {
         let services = EngineServices {
             fetcher,
             html: Arc::new(lumen_html::Html5everParser::new()),
@@ -59,7 +70,7 @@ impl Page {
             display: Arc::new(lumen_paint::Painter::new()),
             images: lumen_shell::isolate::images(env!("CARGO_BIN_EXE_lumen")),
             script: Some(Arc::new(lumen_script::ScriptEngine::new())),
-            media: Arc::new(lumen_common::fakes::NoMedia),
+            media,
             canvas: Arc::new(lumen_paint::PaintCanvas::new()),
             visited: Arc::new(Never),
             prefs: Arc::default(),

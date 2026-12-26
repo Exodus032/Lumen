@@ -115,6 +115,7 @@ mod media_controls;
 mod memory;
 mod motion;
 mod pdf;
+mod pictures;
 mod pipeline;
 mod policy;
 mod print;
@@ -128,6 +129,7 @@ mod snap;
 mod state;
 mod svg;
 mod targets;
+mod text_fragment;
 mod timelines;
 mod transition;
 mod view_source;
@@ -140,7 +142,7 @@ use std::sync::mpsc::Sender;
 
 use lumen_common::EngineServices;
 use lumen_common::farewell::Hold;
-use lumen_common::msg::{EngineCommand, EventSink, TabId, TabSpawner};
+use lumen_common::msg::{EngineCommand, EventSink, SleepingWindow, TabId, TabSpawner};
 
 /// Stack reserved for the thread of a tab or frame. Layout and painting
 /// recurse over the boxes, as deep as styles go (`MAX_DEPTH` in lumen-css; up
@@ -169,6 +171,26 @@ impl TabSpawner for PageSpawner {
     /// [`lumen_common::msg::EngineEvent::Exited`] to `Shutdown`, or silently
     /// when the returned sender is dropped.
     fn spawn(&self, tab: TabId, sink: Arc<dyn EventSink>) -> Sender<EngineCommand> {
+        self.start(tab, sink, None)
+    }
+
+    fn wake(
+        &self,
+        window: &SleepingWindow,
+        tab: TabId,
+        sink: Arc<dyn EventSink>,
+    ) -> Sender<EngineCommand> {
+        self.start(tab, sink, Some(window.clone()))
+    }
+}
+
+impl PageSpawner {
+    fn start(
+        &self,
+        tab: TabId,
+        sink: Arc<dyn EventSink>,
+        window: Option<SleepingWindow>,
+    ) -> Sender<EngineCommand> {
         let name = format!("tab-{}", tab.0);
         let thread = host::HostLink::fresh();
         let (tx, port) = engine::command_channel(&name, thread.link().clone());
@@ -178,7 +200,14 @@ impl TabSpawner for PageSpawner {
         thread.take(&name, move |host| {
             let own = std::rc::Rc::clone(host);
             let engine = engine::Engine::new(services, tab, sink, port, own, |out, wake, host| {
-                group::Place::of_tab(out.clone(), wake.clone(), host.link().clone())
+                let link = host.link().clone();
+                let sleeper = window
+                    .as_ref()
+                    .and_then(|w| w.0.downcast_ref::<group::Sleeper>());
+                match sleeper {
+                    Some(sleeper) => sleeper.wake(out.clone(), wake.clone(), link),
+                    None => group::Place::of_tab(out.clone(), wake.clone(), link),
+                }
             });
             (engine, hold)
         });

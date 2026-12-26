@@ -23,8 +23,8 @@ use lumen_common::fetch::check_local;
 use lumen_common::image::ImageRef;
 use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DialogKind, DialogReply, Disposition, EngineCommand, EngineEvent,
-    EventSink, Frame, InputEvent, KeyEvent, LoadKind, OpenedWindow, PostData, SessionEntry, TabId,
-    TabMemory, TabSpawner, TextInputState,
+    EventSink, Frame, InputEvent, KeyEvent, LoadKind, OpenedWindow, PopupShape, PostData,
+    SessionEntry, SleepingWindow, TabId, TabMemory, TabSpawner, TextInputState, WindowPlace,
 };
 use lumen_common::net::{Destination, Initiator, is_internal_page};
 use lumen_common::rtc;
@@ -45,6 +45,11 @@ use crate::omnibox::NEW_TAB_URL;
 use crate::popup::Popup;
 use crate::session::SessionHistory;
 use crate::settings::{SavedSession, SavedTab};
+
+/// From the end of a load to when its garbage was collected and pictures out
+/// of sight let go of their pixels; the same for a tab that was hidden.
+const FREED_AFTER_LOAD: Duration = Duration::from_secs(5);
+const FREED_AFTER_HIDING: Duration = Duration::from_secs(7);
 
 /// Delivers an engine event tagged with the tab and the engine *epoch* (one
 /// per spawn), so events from a discarded engine can be told apart from its
@@ -241,6 +246,10 @@ pub struct Tab {
     /// What the tab the page opens next starts with
     /// ([`EngineEvent::CopiedSession`]).
     copied_session: Option<SessionStorage>,
+    /// The name and shape of the window its page opens next.
+    next_window: Option<(String, Option<PopupShape>)>,
+    /// The page was discarded, but its window is known to others.
+    sleeping: Option<SleepingWindow>,
     /// The page wants to be asked before it is left.
     guarded: bool,
     before: Option<Box<Before>>,
@@ -303,6 +312,8 @@ impl Tab {
             pdf_viewer: false,
             session_storage: SessionStorage::default(),
             copied_session: None,
+            next_window: None,
+            sleeping: None,
             guarded: false,
             before: None,
             closing: None,
@@ -537,6 +548,8 @@ pub struct TabManager {
     history: SharedHistory,
     max_live: usize,
     hidden_timeout: Duration,
+    /// When pages will have let go of much memory ([`Self::take_freed`]).
+    freed: Option<Instant>,
     /// The window's page area has keyboard focus (window focused, omnibox not).
     page_focus: bool,
     /// OS light/dark preference, sent to every engine.
@@ -547,6 +560,14 @@ pub struct TabManager {
     closed: Vec<ClosedTab>,
     /// The window closes once every page has let its tab go.
     closing_window: bool,
+    /// A page's small window: it has one tab and closes with it.
+    small: bool,
+    /// Where the window is, for the pages.
+    place: WindowPlace,
+    /// Small windows its pages opened, for the browser to make.
+    outgoing: Vec<(Tab, PopupShape)>,
+    /// [`Tab::family`] of the pages in the other windows.
+    kin: Vec<u64>,
     launcher: Launcher,
     /// Hands the history to `about:history` and `about:newtab` right before
     /// such a page loads
@@ -590,11 +611,16 @@ impl TabManager {
             history,
             max_live: MAX_LIVE,
             hidden_timeout: HIDDEN_TIMEOUT,
+            freed: None,
             page_focus: false,
             color_scheme: ColorScheme::Light,
             clipboard,
             closed: Vec::new(),
             closing_window: false,
+            small: false,
+            place: WindowPlace::default(),
+            outgoing: Vec::new(),
+            kin: Vec::new(),
             launcher: report,
             history_sink: None,
         }
@@ -639,6 +665,12 @@ impl TabManager {
 
     pub fn live_count(&self) -> usize {
         self.tabs.iter().filter(|t| t.is_live()).count()
+    }
+
+    /// When the memory that finished loads and hidden tabs free is worth
+    /// giving back to Windows, once.
+    pub fn take_freed(&mut self) -> Option<Instant> {
+        self.freed.take()
     }
 
     /// Live engines showing web content (not an `about:` page such as the
@@ -897,6 +929,9 @@ impl TabManager {
     pub fn adopt_tab(&mut self, mut tab: Tab, now: Instant) -> usize {
         tab.hidden_since.get_or_insert(now);
         tab.sent_focus = None;
+        if self.place != WindowPlace::default() {
+            tab.send(EngineCommand::SetWindowPlace(self.place));
+        }
         let idx = self.tabs.len();
         self.insert_tab(tab, OpenMode::Foreground, Some(idx), now)
     }
@@ -933,6 +968,7 @@ impl TabManager {
         }
         t.hovered_link = None;
         t.hidden_since = Some(now);
+        self.freed = Some(now + FREED_AFTER_HIDING);
     }
 
     fn show(&mut self, idx: usize, now: Instant) {
@@ -1380,6 +1416,11 @@ impl TabManager {
                 index: idx,
             });
         }
+        if self.tabs.is_empty() && self.small {
+            self.active = 0;
+            self.closing_window = true;
+            return;
+        }
         if self.tabs.is_empty() {
             self.active = 0;
             let url = Url::parse(NEW_TAB_URL).expect("static URL");
@@ -1395,12 +1436,57 @@ impl TabManager {
         self.enforce(now);
     }
 
-    /// The page in tab `at` opened `window`: a foreground tab after it, which
-    /// goes to `url`.
+    /// The window belongs to one page ([`PopupShape`]).
+    pub fn set_small(&mut self) {
+        self.small = true;
+    }
+
+    /// The small windows pages opened since: a tab each, for a window of its
+    /// own.
+    pub fn take_outgoing(&mut self) -> Vec<(Tab, PopupShape)> {
+        std::mem::take(&mut self.outgoing)
+    }
+
+    /// Tabs a small window has no room for.
+    pub fn take_extra(&mut self, now: Instant) -> Option<Tab> {
+        if !self.small || self.tabs.len() < 2 {
+            return None;
+        }
+        self.detach_tab(self.tabs.len() - 1, now)
+    }
+
+    /// Where the window is.
+    pub fn set_place(&mut self, place: WindowPlace) {
+        if std::mem::replace(&mut self.place, place) != place {
+            for t in &mut self.tabs {
+                t.send(EngineCommand::SetWindowPlace(place));
+            }
+        }
+    }
+
+    /// The pages are to hear of it again.
+    pub fn forget_place(&mut self) {
+        self.place = WindowPlace::default();
+    }
+
+    /// Which pages the live ones here are connected with.
+    pub fn families(&self) -> impl Iterator<Item = u64> + '_ {
+        self.tabs.iter().filter(|t| t.is_live()).map(|t| t.family)
+    }
+
+    /// Those of the other windows, which keep theirs here from being
+    /// discarded.
+    pub fn set_kin(&mut self, kin: Vec<u64>) {
+        self.kin = kin;
+    }
+
+    /// The page in tab `at` opened `window`: a foreground tab after it, or a
+    /// small window of the given `shape`, which goes to `url`.
     #[allow(clippy::too_many_arguments)]
     fn adopt_window(
         &mut self,
         window: &OpenedWindow,
+        shape: Option<PopupShape>,
         url: Option<Url>,
         post: Option<Arc<PostData>>,
         at: usize,
@@ -1408,7 +1494,10 @@ impl TabManager {
         sandbox: Sandbox,
         now: Instant,
     ) {
-        let idx = (at + 1).min(self.tabs.len());
+        let idx = match shape {
+            Some(_) => self.tabs.len(),
+            None => (at + 1).min(self.tabs.len()),
+        };
         if idx <= self.active {
             self.active += 1;
         }
@@ -1431,8 +1520,15 @@ impl TabManager {
         tab.nav_target = Some(tab.session.current().url.clone());
         tab.awaiting_first_frame = true;
         self.tabs.insert(idx, tab);
+        let viewport = self.viewport;
+        if let Some(shape) = shape {
+            self.viewport = shape.page(viewport);
+        }
         self.start_engine(idx, Some(window));
-        self.activate(idx, now);
+        self.viewport = viewport;
+        if shape.is_none() {
+            self.activate(idx, now);
+        }
         if url.is_some() {
             self.load_current(idx, LoadKind::Normal, None, post);
         } else {
@@ -1442,6 +1538,46 @@ impl TabManager {
         }
         if let Some(script) = script {
             self.tabs[idx].send(script);
+        }
+        if let Some(shape) = shape {
+            self.send_out(idx, shape);
+        }
+    }
+
+    /// Tab `idx`, the last one, gets a window of its own.
+    fn send_out(&mut self, idx: usize, shape: PopupShape) {
+        let tab = self.tabs.remove(idx);
+        self.outgoing.push((tab, shape));
+    }
+
+    /// Open a tab for a page of tab `at` that will not know it.
+    #[allow(clippy::too_many_arguments)]
+    fn open_apart(
+        &mut self,
+        at: usize,
+        url: Url,
+        mode: OpenMode,
+        post: Option<Arc<PostData>>,
+        initiator: Initiator,
+        sandbox: Sandbox,
+        now: Instant,
+    ) {
+        let copy = self.tabs[at].copied_session.take();
+        let (name, shape) = self.tabs[at].next_window.take().unwrap_or_default();
+        let (mode, place) = match shape {
+            Some(_) => (OpenMode::Background, self.tabs.len()),
+            None => (mode, at + 1),
+        };
+        let idx = self.open_tab_with(url, mode, Some(place), now, post, initiator, sandbox, copy);
+        if !self.tabs[idx].is_live() && shape.is_some() {
+            let post = self.tabs[idx].deferred_post.take();
+            self.load_current(idx, LoadKind::Normal, None, post);
+        }
+        if !name.is_empty() {
+            self.tabs[idx].send(EngineCommand::SetWindowName(name));
+        }
+        if let Some(shape) = shape {
+            self.send_out(idx, shape);
         }
     }
 
@@ -1715,7 +1851,10 @@ impl TabManager {
         });
         t.engine = Some(match window {
             Some(window) => window.attach(sink),
-            None => self.spawner.spawn(t.id, sink),
+            None => match t.sleeping.take() {
+                Some(window) => self.spawner.wake(&window, t.id, sink),
+                None => self.spawner.spawn(t.id, sink),
+            },
         });
         t.document = 0;
         t.forget_document();
@@ -1734,6 +1873,9 @@ impl TabManager {
             t.send(EngineCommand::SetSandbox(t.sandbox));
         }
         t.send(EngineCommand::SetColorScheme(self.color_scheme));
+        if self.place != WindowPlace::default() && window.is_none() {
+            t.send(EngineCommand::SetWindowPlace(self.place));
+        }
         if !visible && !t.watched {
             t.send(EngineCommand::SetVisible(false));
         }
@@ -1953,9 +2095,9 @@ impl TabManager {
             .map(|(i, t)| TabActivity {
                 id: t.id,
                 live: t.is_live(),
-                visible: i == self.active,
+                visible: i == self.active || self.kin.contains(&t.family),
                 last_used: t.last_used,
-                hidden_since: if i == self.active {
+                hidden_since: if i == self.active || self.kin.contains(&t.family) {
                     None
                 } else {
                     t.hidden_since
@@ -1991,8 +2133,25 @@ impl TabManager {
         let visible = idx == self.active;
         let viewport = self.viewport;
         let t = &mut self.tabs[idx];
-        if t.epoch != epoch || !t.is_live() {
+        if t.epoch != epoch {
             return false; // from a discarded engine
+        }
+        if !t.is_live() {
+            // (Other pages may still know the window of a discarded one.)
+            match event {
+                EngineEvent::Asleep(window) if t.discarded => {
+                    t.sleeping = Some(window);
+                    return false;
+                }
+                EngineEvent::OpenUrl {
+                    disposition: Disposition::CurrentTab | Disposition::CurrentTabReplace,
+                    ..
+                }
+                | EngineEvent::FocusWindow
+                | EngineEvent::CloseWindow
+                    if t.sleeping.is_some() => {}
+                _ => return false,
+            }
         }
         match event {
             EngineEvent::LoadStarted { url } => {
@@ -2013,6 +2172,10 @@ impl TabManager {
             }
             EngineEvent::CopiedSession(storage) => {
                 t.copied_session = Some(storage);
+                return false;
+            }
+            EngineEvent::NextWindow { name, shape } => {
+                t.next_window = Some((name, shape));
                 return false;
             }
             EngineEvent::CloseAnswer(go) => {
@@ -2102,7 +2265,10 @@ impl TabManager {
             | EngineEvent::Stayed
             | EngineEvent::Guarded(_)
             | EngineEvent::CopiedSession(_)
+            | EngineEvent::NextWindow { .. }
             | EngineEvent::CloseAnswer(_) => unreachable!("handled above"),
+            // (The window's business; and of a live tab nothing sleeps.)
+            EngineEvent::PlaceWindow(_) | EngineEvent::Asleep(_) => false,
             EngineEvent::NavigationCommitted { url } => {
                 self.flush_visit(idx);
                 let t = &mut self.tabs[idx];
@@ -2191,6 +2357,7 @@ impl TabManager {
                 visible
             }
             EngineEvent::LoadFinished => {
+                self.freed = Some(Instant::now() + FREED_AFTER_LOAD);
                 let id = t.id;
                 t.loading = false;
                 t.pending_scroll = None;
@@ -2273,17 +2440,7 @@ impl TabManager {
                     Disposition::NewForegroundTab => OpenMode::Foreground,
                 };
                 let sandbox = t.sandbox;
-                let copy = t.copied_session.take();
-                self.open_tab_with(
-                    url,
-                    mode,
-                    Some(idx + 1),
-                    now,
-                    post,
-                    initiator,
-                    sandbox,
-                    copy,
-                );
+                self.open_apart(idx, url, mode, post, initiator, sandbox, now);
                 true
             }
             EngineEvent::External { url, initiator } => self.ask_launch(idx, &url, &initiator),
@@ -2306,21 +2463,12 @@ impl TabManager {
                     _ => OpenMode::Foreground,
                 };
                 let sandbox = sandbox | t.sandbox;
-                let copy = t.copied_session.take();
-                self.open_tab_with(
-                    url,
-                    mode,
-                    Some(idx + 1),
-                    now,
-                    post,
-                    initiator,
-                    sandbox,
-                    copy,
-                );
+                self.open_apart(idx, url, mode, post, initiator, sandbox, now);
                 true
             }
             EngineEvent::OpenPopup {
                 window,
+                shape,
                 url,
                 post,
                 initiator,
@@ -2331,7 +2479,7 @@ impl TabManager {
                     t.copied_session = None;
                     return false;
                 }
-                self.adopt_window(&window, url, post, idx, initiator, sandbox, now);
+                self.adopt_window(&window, shape, url, post, idx, initiator, sandbox, now);
                 true
             }
             EngineEvent::CloseWindow => {
@@ -2845,6 +2993,7 @@ mod tests {
             std::thread::spawn(move || rx.into_iter().all(|cmd| engine.send(cmd).is_ok()));
             let event = EngineEvent::OpenPopup {
                 window,
+                shape: None,
                 url: url.map(u),
                 post: None,
                 initiator,

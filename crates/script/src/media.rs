@@ -130,6 +130,18 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             Ok(())
         })
     });
+    // The states of a media element that selectors ask for.
+    def!("states", |sh,
+                    ctx: Ctx<'js>,
+                    raw: u32,
+                    names: Vec<String>|
+     -> Result<()> {
+        sh.with_doc_mut(|d| {
+            let id = crate::natives::node(&ctx, d, raw)?;
+            d.set_custom_states(id, names.into_iter().map(Into::into).collect());
+            Ok(())
+        })
+    });
     def!("activated", |sh| -> bool {
         sh.may_play_sound() || crate::mstream::capturing(&sh)
     });

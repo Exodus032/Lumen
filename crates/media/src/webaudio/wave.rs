@@ -287,9 +287,8 @@ impl Oscillator {
                         let b = culled[i] + t * (culled[j] - culled[i]);
                         a + weight * (b - a)
                     };
-                    let mut lanes: [f32; 4] = std::array::from_fn(|m| {
-                        wrap((position + (m as f32 * step) as f64) as f32)
-                    });
+                    let mut lanes: [f32; 4] =
+                        std::array::from_fn(|m| wrap((position + (m as f32 * step) as f64) as f32));
                     position = wave.wrap(position + frames as f64 * step as f64);
                     let last = frames / 4 * 4;
                     let (vector, rest) = out.split_at_mut(last);
@@ -336,7 +335,14 @@ mod tests {
         let mut out = Vec::new();
         for _ in 0..quanta {
             let mut block = [0.0; QUANTUM];
-            osc.render(Pitch::Constant(frequency), 24_000.0, 0.0, &mut block, 0, QUANTUM);
+            osc.render(
+                Pitch::Constant(frequency),
+                24_000.0,
+                0.0,
+                &mut block,
+                0,
+                QUANTUM,
+            );
             out.extend_from_slice(&block);
         }
         out

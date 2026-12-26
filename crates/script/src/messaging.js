@@ -94,6 +94,8 @@ I.offer = q => {
     if (copy) I.bitmapCopy(item, t);
     return { wire: `["IB","${t}",${s.width},${s.height},${s.straight ? 1 : 0}]`, move: () => I.bitmapTransfer(item, t) };
   }
+  const media = I.codecsOffer && I.codecsOffer(q);
+  if (media) return media;
   if (at < 0) return undefined;
   if (I.ocState && I.ocState(item)) {
     const s = I.ocState(item);
@@ -123,7 +125,7 @@ I.offer = q => {
 };
 // Also asks the other realms of this runtime (same-origin frames) about the
 // objects they made.
-const OFFERED = { __proto__: null, ImageBitmap: 1, OffscreenCanvas: 1, ReadableStream: 1, WritableStream: 1, TransformStream: 1 };
+const OFFERED = { __proto__: null, ImageBitmap: 1, OffscreenCanvas: 1, VideoFrame: 1, AudioData: 1, EncodedVideoChunk: 1, EncodedAudioChunk: 1, ReadableStream: 1, WritableStream: 1, TransformStream: 1 };
 const offerOf = q => I.offer(q) || (N.askRealms && OFFERED[tagOf(q.item)] ? N.askRealms(q) : undefined);
 
 // Clone `value` for another realm. `where` names the API in errors ("'x' on
@@ -343,6 +345,7 @@ function deserialize(text, ports) {
       // The receiving realm binds an OffscreenCanvas to the same bitmap
       // (the canvas store is process-wide).
       case 'oc': if (!I.ocFromTransfer) I.loadChunk('canvas'); return put(I.ocFromTransfer(w[1], w[2], w[3], w[4] !== 0));
+      case 'VF': case 'AU': case 'EC': I.loadChunk('codecs'); return put(I.codecsFrom(w[0], w[1], w[2]));
       case 'd': return new P.Date(w[1]);
       case 'r': return new P.RegExp(w[1], w[2]);
       case 'b': return W.fromBase64(w[1]);

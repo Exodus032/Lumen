@@ -11,6 +11,7 @@ use std::sync::Arc;
 use super::boxes::{self, Reader};
 use super::crypt::{self, CryptTable, Look, SampleInfo, TrackCrypt};
 use super::moov::{self, Codec, Kind, Trex};
+use crate::convert::Turn;
 use crate::crypt::Crypt;
 
 /// Samples accepted from the `moof`s of one append: hours of audio.
@@ -26,6 +27,8 @@ pub struct FragTrack {
     pub codec: Option<Codec>,
     pub width: u32,
     pub height: u32,
+    /// From the stored picture to the shown one.
+    pub turn: Turn,
     pub trex: Trex,
     /// Its encryption (MP4).
     pub crypt: Option<Arc<TrackCrypt>>,
@@ -212,6 +215,7 @@ impl SegmentParser {
                                 codec: t.codec.clone(),
                                 width,
                                 height,
+                                turn: t.turn,
                                 trex: t.trex,
                                 encrypted: t.crypt.as_ref().is_some_and(TrackCrypt::encrypted),
                                 crypt: t.crypt.clone().map(Arc::new),

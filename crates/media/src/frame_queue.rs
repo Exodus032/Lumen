@@ -9,6 +9,7 @@ use crate::convert::{Nv12Frame, Options};
 const DECODED_SECONDS: f64 = 0.05;
 const MAX_DECODED: usize = 3;
 /// A decoded frame.
+#[derive(Debug)]
 pub struct Decoded {
     pub frame: Nv12Frame,
     /// How to convert it: of its own quality.

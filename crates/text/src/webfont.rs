@@ -33,9 +33,11 @@ pub(crate) fn decode(data: Vec<u8>) -> Result<Vec<u8>, String> {
     if let Some(broker) = ISOLATED.get()
         && data.starts_with(b"wOF")
     {
-        return broker
-            .ask(|session| ask(session, &data))
-            .map_err(|e| e.to_string())?;
+        match broker.ask(|session| ask(session, &data)) {
+            Ok(font) => return font,
+            Err(_) if broker.given_up() => {}
+            Err(e) => return Err(e.to_string()),
+        }
     }
     unpack(data)
 }
@@ -88,7 +90,9 @@ fn unpack(data: Vec<u8>) -> Result<Vec<u8>, String> {
 /// allocates what each entry of the directory states.
 fn tables_fit(data: &[u8]) -> bool {
     const HEADER: usize = 44;
-    let count = data.get(12..14).map_or(0, |n| u16::from_be_bytes([n[0], n[1]]));
+    let count = data
+        .get(12..14)
+        .map_or(0, |n| u16::from_be_bytes([n[0], n[1]]));
     let entries = data.get(HEADER..).unwrap_or_default().as_chunks::<20>().0;
     let sizes = entries.iter().take(count.into()).map(|entry| {
         // Tag and offset, then the size in the file and the real one.

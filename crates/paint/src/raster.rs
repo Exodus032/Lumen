@@ -24,7 +24,7 @@
 
 use lumen_common::display::{
     CornerRadii, DecorationLine, DecorationRun, DisplayItem, DisplayList, FrameBufferMut, GlyphRun,
-    Icon, ImageTiling, RasterParams,
+    Icon, ImageTiling, RasterParams, object_fit_rect,
 };
 use lumen_common::display::{MaskPaint, MaskSource};
 use lumen_common::geom::{AxisTransform, EdgeSizes, Edges, Point, Rect};
@@ -167,8 +167,8 @@ impl VectorCache {
     }
 }
 
-/// Pixels to draw an image with: a raster image's own bitmap, an animated
-/// image's current frame, or a render of a vector image at the drawn device
+/// Pixels to draw an image with: a raster image's own bitmap or the mip
+/// level of a stored one, an animated image's current frame, or a render of a vector image at the drawn device
 /// size.
 struct ImagePixels {
     data: PixelData,
@@ -218,6 +218,15 @@ impl ImagePixels {
                         data: PixelData::Frame(frame),
                         width: image.width,
                         height: image.height,
+                        part: None,
+                    });
+                }
+                if let Some(stored) = &image.stored {
+                    let mip = stored.pixels(stored.level_for(device_w, device_h))?;
+                    return Some(ImagePixels {
+                        data: PixelData::Frame(mip.pixels),
+                        width: mip.width,
+                        height: mip.height,
                         part: None,
                     });
                 }
@@ -3183,20 +3192,29 @@ impl Ctx<'_> {
         if rect.is_empty() || !opacity.is_finite() || opacity <= 0.0 {
             return;
         }
-        let frame = match poster {
-            Some(poster) if surface.untouched() => Some(ImageRef::clone(poster)),
-            _ => surface.current_frame().or_else(|| poster.cloned()),
+        let fitted = |(width, height): (u32, u32)| {
+            object_fit_rect(*rect, (width as f32, height as f32), fit, position)
         };
-        if let Some(image) = frame
+        let still = poster.filter(|_| surface.untouched());
+        let frame = match still {
+            Some(poster) => Some(ImageRef::clone(poster)),
+            None => {
+                if let Some(size) = surface.video_size() {
+                    let shown = self.map(&fitted(size));
+                    surface.shown_at(shown.width().ceil() as u32, shown.height().ceil() as u32);
+                }
+                surface.current_frame()
+            }
+        };
+        // (A frame may have fewer pixels than the video, or not square ones.)
+        let natural = surface
+            .video_size()
+            .filter(|_| still.is_none() && frame.is_some());
+        if let Some(image) = frame.or_else(|| poster.cloned())
             && image.width > 0
             && image.height > 0
         {
-            let tile = object_fit_rect(
-                *rect,
-                (image.width as f32, image.height as f32),
-                fit,
-                position,
-            );
+            let tile = fitted(natural.unwrap_or((image.width, image.height)));
             let tiling = ImageTiling {
                 area: *rect,
                 tile,
@@ -3966,37 +3984,6 @@ fn full_turn(stops: Vec<Stop>, repeating: bool) -> Vec<Stop> {
         })
         .collect();
     window(&all, 0.0, 1.0, 1.0)
-}
-
-/// Where an image of `natural` size is drawn inside `content` under
-/// `object-fit`/`object-position` (CSS Images 3 §4). `Fill` stretches; the
-/// other modes keep the ratio and place the box by `position` in the free
-/// space (which is negative for `cover`).
-pub(crate) fn object_fit_rect(
-    content: Rect,
-    natural: (f32, f32),
-    fit: ObjectFit,
-    position: (LengthPercentage, LengthPercentage),
-) -> Rect {
-    let (bw, bh) = (content.width, content.height);
-    let (iw, ih) = natural;
-    if !(iw > 0.0 && ih > 0.0 && bw > 0.0 && bh > 0.0) {
-        return content;
-    }
-    let scale = match fit {
-        ObjectFit::Fill => None,
-        ObjectFit::Contain => Some((bw / iw).min(bh / ih)),
-        ObjectFit::Cover => Some((bw / iw).max(bh / ih)),
-        ObjectFit::None => Some(1.0),
-        ObjectFit::ScaleDown => Some((bw / iw).min(bh / ih).min(1.0)),
-    };
-    let (w, h) = match scale {
-        None => (bw, bh),
-        Some(s) => (iw * s, ih * s),
-    };
-    let x = content.x + position.0.resolve(bw - w);
-    let y = content.y + position.1.resolve(bh - h);
-    Rect::new(x, y, w, h)
 }
 
 /// Direction of a linear gradient as CSS degrees (0 = to top, 90 = to right,
@@ -5423,6 +5410,7 @@ mod tests {
                         width: w as u32,
                         height: h as u32,
                         pixels: Vec::new(),
+                        stored: None,
                         vector: Some(source.clone()),
                         natural_size: true,
                         inner: None,
@@ -5466,6 +5454,7 @@ mod tests {
             width: 595,
             height: 945,
             pixels: Vec::new(),
+            stored: None,
             vector: Some(vector),
             natural_size: true,
             inner: None,

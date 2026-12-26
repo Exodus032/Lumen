@@ -252,7 +252,18 @@ input[type="file" i] {
   border: none; padding: 0; background-color: transparent; color: inherit; text-align: start;
   cursor: default;
 }
-input[type="image" i] { border: none; padding: 0; background-color: transparent; cursor: pointer; }
+input[type="file" i]:disabled { background-color: transparent; }
+input[type="file" i]::file-selector-button {
+  display: inline-block; box-sizing: border-box; border: 2px outset ButtonBorder; padding: 1px 6px;
+  margin-inline-end: 4px; background-color: ButtonFace; color: ButtonText; text-align: center;
+  white-space: nowrap; cursor: default;
+}
+input[type="file" i]:disabled::file-selector-button {
+  color: light-dark(rgba(16, 16, 16, 0.3), rgba(255, 255, 255, 0.3));
+  background-color: light-dark(rgba(239, 239, 239, 0.3), rgba(19, 1, 1, 0.3));
+  border-color: light-dark(rgba(118, 118, 118, 0.3), rgba(195, 195, 195, 0.3));
+}
+input[type="image" i] { border: none; padding: 0; background-color: transparent; cursor: default; }
 /* Date/time inputs: Chrome's monospace segmented editor (layout builds the fields and the
    picker indicator). The indicator's UA background marks Chrome's native icon: author rules
    replacing `background-image` hide it, as in Chrome. */

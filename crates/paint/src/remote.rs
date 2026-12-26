@@ -15,7 +15,7 @@ use lumen_common::{Error, Result};
 use lumen_sandbox::Failure;
 use lumen_sandbox::broker::{Broker, Session};
 use lumen_sandbox::channel::Answerer;
-use lumen_sandbox::question::PICTURE;
+use lumen_sandbox::question::{PICTURE, PICTURE_SIZE};
 use lumen_sandbox::wire::{Malformed, Reader, Result as WireResult, Writer};
 
 use crate::codec::{self, MAX_IMAGE_PIXELS};
@@ -42,9 +42,51 @@ impl ImageDecoder for IsolatedImages {
         if !codec::is_raster(bytes) {
             return codec::decode(bytes, content_type);
         }
-        self.broker
-            .ask(|session| ask(session, bytes))
-            .map_err(|e| Error::Decode(e.to_string()))?
+        match self.broker.ask(|session| ask(session, bytes)) {
+            Ok(image) => image,
+            Err(_) if self.broker.given_up() => codec::decode(bytes, content_type),
+            Err(e) => Err(Error::Decode(e.to_string())),
+        }
+    }
+
+    fn still_size(&self, bytes: &[u8]) -> Option<(u32, u32)> {
+        if !codec::is_raster(bytes) {
+            return None;
+        }
+        match self.broker.ask(|session| ask_size(session, bytes)) {
+            Ok(size) => size,
+            Err(_) if self.broker.given_up() => codec::still_size(bytes),
+            Err(_) => None,
+        }
+    }
+}
+
+fn ask_size(session: &mut Session, bytes: &[u8]) -> Result<Option<(u32, u32)>, Failure> {
+    let answer = session.ask(PICTURE_SIZE, &[], bytes)?;
+    match (answer.tag, answer.pixels) {
+        // (A still picture's plan: the size, no frames.)
+        (DECODED, 0) => match Plan::read(&answer.body) {
+            Ok(plan) if plan.frames.is_empty() => Ok(Some((plan.width, plan.height))),
+            _ => Err(session.distrust()),
+        },
+        (REFUSED, 0) => Ok(None),
+        _ => Err(session.distrust()),
+    }
+}
+
+/// The helper's side of [`PICTURE_SIZE`].
+pub fn answer_size(bytes: &[u8], to: &mut Answerer) -> io::Result<()> {
+    match codec::still_size(bytes) {
+        Some((width, height)) => {
+            let plan = Plan {
+                width,
+                height,
+                plays: 0,
+                frames: Vec::new(),
+            };
+            to.answer(DECODED, plan.write(), &[])
+        }
+        None => to.answer(REFUSED, Vec::new(), &[]),
     }
 }
 
@@ -83,10 +125,9 @@ pub fn answer(bytes: &[u8], to: &mut Answerer) -> io::Result<()> {
         Ok(image) => {
             let plan = Plan::of(&image);
             let mut pixels = vec![&image.pixels[..plan.len()]];
-            if let Some(animation) = &image.animation {
-                for (frame, place) in animation.frames().iter().zip(&plan.frames) {
-                    pixels.push(&frame.pixels[..plan.frame_len(place)]);
-                }
+            let frames = image.animation.as_ref().map(|a| a.wake());
+            for (frame, place) in frames.iter().flat_map(|f| f.iter()).zip(&plan.frames) {
+                pixels.push(&frame.pixels[..plan.frame_len(place)]);
             }
             to.answer(DECODED, plan.write(), &pixels)
         }
@@ -132,7 +173,7 @@ impl Plan {
             width: image.width,
             height: image.height,
             plays: animation.map_or(0, AnimatedImage::plays),
-            frames: animation.map_or_else(Vec::new, |a| a.frames().iter().map(place).collect()),
+            frames: animation.map_or_else(Vec::new, |a| a.wake().iter().map(place).collect()),
         }
     }
 
@@ -273,7 +314,7 @@ mod tests {
         assert_eq!(plan, Plan::of(&image));
         assert_eq!(plan.bytes(), Some(24 + 4 + 24 + 4));
         let mut left: Vec<u8> = image.pixels.clone();
-        for frame in image.animation.as_ref().unwrap().frames() {
+        for frame in image.animation.as_ref().unwrap().wake().iter() {
             left.extend(&frame.pixels);
         }
         let back = plan
@@ -284,7 +325,7 @@ mod tests {
         assert_eq!(back.pixels, image.pixels);
         let (a, b) = (back.animation.unwrap(), image.animation.unwrap());
         assert_eq!(a.plays(), b.plays());
-        for (a, b) in a.frames().iter().zip(b.frames()) {
+        for (a, b) in a.wake().iter().zip(b.wake().iter()) {
             assert_eq!(
                 (a.left, a.top, a.width, a.height),
                 (b.left, b.top, b.width, b.height)

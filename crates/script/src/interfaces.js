@@ -1344,7 +1344,7 @@ const PageSwapEvent = evClass(Event, 'PageSwapEvent', { activation: null, viewTr
 const PageRevealEvent = evClass(Event, 'PageRevealEvent', { viewTransition: null });
 // `pageswap` and `pagereveal`, with the types of the view transition between
 // the documents (null: none). Whether that goes on.
-I.pageMoment = (type, types) => {
+I.pageMoment = (type, types, next) => {
   const swap = type === 'pageswap', t = types && make(null, types), s = t && t[KEY];
   if (t) {
     s.called = true;
@@ -1352,14 +1352,15 @@ I.pageMoment = (type, types) => {
     s.phase = swap ? 'swap' : 'capture';
     if (!swap) begin(t);
   }
-  const init = swap ? { activation: null, viewTransition: t } : { viewTransition: t };
+  const init = swap ? { activation: next ? (I.loadChunk('navigation'), I.activationTo(next)) : null, viewTransition: t } : { viewTransition: t };
   I.dispatch(G, I.trusted(swap ? PageSwapEvent : PageRevealEvent, type, false, false, init));
   if (!t || s.phase === 'done') return false;
   if (!swap) activate(t);
   return true;
 };
-for (const C of [ViewTransition, ViewTransitionTypeSet]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
-({ ViewTransition, ViewTransitionTypeSet, PageSwapEvent, PageRevealEvent });
+class FragmentDirective { constructor() { throw new TypeError("Failed to construct 'FragmentDirective': Illegal constructor"); } }
+for (const C of [ViewTransition, ViewTransitionTypeSet, FragmentDirective]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+({ FragmentDirective, ViewTransition, ViewTransitionTypeSet, PageSwapEvent, PageRevealEvent });
 }
 //# chunk svgmore
 'use strict';

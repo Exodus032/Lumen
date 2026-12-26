@@ -76,6 +76,8 @@ mod app_picker;
 mod app_settings;
 #[path = "app_share.rs"]
 mod app_share;
+#[path = "app_small.rs"]
+mod app_small;
 #[path = "app_suggest.rs"]
 mod app_suggest;
 #[path = "app_windows.rs"]
@@ -143,6 +145,9 @@ struct PointerLock {
 
 /// How long the zoom bubble stays after a zoom change (longer while hovered).
 const ZOOM_BUBBLE_TIME: Duration = Duration::from_secs(2);
+
+/// How long [`App::show_message`] shows a message.
+const MESSAGE_TIME: Duration = Duration::from_secs(15);
 /// How long the downloads bubble opened by a new download stays.
 const DOWNLOADS_BUBBLE_TIME: Duration = Duration::from_secs(5);
 /// Interactive resizing: the viewport request to the tab engine is coalesced
@@ -179,6 +184,8 @@ pub enum UserEvent {
     /// A tab started or stopped using a camera or microphone
     /// (`capture_use`).
     Capture(TabId),
+    /// Something outside of any page does not work (`lumen_common::trouble`).
+    Trouble(String),
     /// Screen sharing: from its worker threads and sources (`app_share.rs`).
     Share(app_share::ShareEvent),
     /// One line of the test-only stdin automation channel
@@ -414,6 +421,8 @@ struct App {
     zoom_map: Rc<RefCell<ZoomMap>>,
     /// The zoom bubble is shown until this time (extended while hovered).
     zoom_bubble: Option<Instant>,
+    /// A message in the place of the status bubble, until then.
+    message: Option<(String, Instant)>,
     /// The pointer is on the zoom bubble's `Reset` button.
     zoom_reset_hover: bool,
     /// A press on the zoom bubble: swallow its release.
@@ -435,6 +444,8 @@ struct App {
     autofill_stores: Arc<crate::autofill::Stores>,
     /// F11 borderless fullscreen.
     fullscreen: bool,
+    /// A page's small window (`app_small`).
+    small: bool,
     /// This session's downloads (every window's).
     downloads: Rc<RefCell<Downloads>>,
     /// The downloads bubble is open.
@@ -512,6 +523,7 @@ impl App {
         };
         profile.pages.set_theme(theme.clone());
         let (w, h) = options.size.unwrap_or(DEFAULT_SIZE);
+        let small = matches!(init, WindowInit::Small(_));
         // Until the window exists: the chrome as laid out at this width
         // (bookmarks bar included), page zoom applied.
         let chrome_h = ChromeLayout::new(
@@ -524,6 +536,7 @@ impl App {
                 shares: common.shares.borrow().count(),
                 tab_scroll: 0.0,
                 offers: 0,
+                small,
             },
         )
         .height;
@@ -539,6 +552,9 @@ impl App {
         );
         if !options.headless && !automation_enabled() {
             tabs.set_launcher(crate::sys::launch);
+        }
+        if small {
+            tabs.set_small();
         }
         let pages = Arc::clone(&profile.pages);
         let incognito = profile.incognito;
@@ -611,6 +627,7 @@ impl App {
             find_pressed: None,
             zoom_map: Rc::clone(&common.zoom_map),
             zoom_bubble: None,
+            message: None,
             zoom_reset_hover: false,
             zoom_pressed: false,
             zoom_wheel: 0.0,
@@ -622,6 +639,7 @@ impl App {
             suggest: app_suggest::SuggestUi::default(),
             autofill_stores: profile.autofill,
             fullscreen: false,
+            small,
             downloads: Rc::clone(&common.downloads),
             downloads_open: false,
             downloads_close_at: None,
@@ -714,6 +732,24 @@ impl App {
         }
         self.zoom_pressed = true;
         true
+    }
+
+    /// Say `text` at the bottom of the window for a while, after what is said
+    /// there already.
+    pub(crate) fn show_message(&mut self, text: &str) {
+        let text = match self.message.take() {
+            Some((before, _)) => format!("{before}; {text}"),
+            None => text.to_owned(),
+        };
+        self.message = Some((text, Instant::now() + MESSAGE_TIME));
+        self.request_redraw();
+    }
+
+    fn expire_message(&mut self, now: Instant) {
+        if self.message.as_ref().is_some_and(|(_, end)| *end <= now) {
+            self.message = None;
+            self.request_redraw();
+        }
     }
 
     /// Hide the zoom bubble once its time is up (kept while hovered).
@@ -1247,6 +1283,7 @@ impl App {
         self.viewport_sent_at = Some(now);
         self.tabs
             .set_viewport(self.page_viewport(), self.page_scale());
+        self.tabs.set_place(self.window_place());
     }
 
     /// When a throttled viewport request becomes due.
@@ -1464,6 +1501,7 @@ impl App {
             tab_scroll: self.tab_scroll,
             offers: usize::from(self.shown_bubble().is_some())
                 + usize::from(self.shown_address().is_some()),
+            small: self.small,
         };
         ChromeLayout::new(
             (w as f64 / self.scale) as f32,
@@ -1492,7 +1530,10 @@ impl App {
     fn url_text(&self) -> String {
         self.tabs
             .active()
-            .map(|t| omnibox::display_text(t.url()))
+            .map(|t| match self.small {
+                true => app_small::address(t.url()),
+                false => omnibox::display_text(t.url()),
+            })
             .unwrap_or_default()
     }
 
@@ -1511,6 +1552,9 @@ impl App {
     }
 
     fn focus_omnibox(&mut self) {
+        if self.small {
+            return;
+        }
         self.find_focus = false;
         let text = self.url_text();
         self.omnibox.focus(&text);
@@ -1852,6 +1896,7 @@ impl App {
         self.apply_theme();
         self.tabs
             .set_viewport(self.page_viewport(), self.page_scale());
+        self.tabs.set_place(self.window_place());
 
         let now = Instant::now();
         match self.init.take() {
@@ -1875,7 +1920,7 @@ impl App {
                     }
                 }
             }
-            Some(WindowInit::Adopt(tab)) => {
+            Some(WindowInit::Adopt(tab) | WindowInit::Small(tab)) => {
                 self.tabs.adopt_tab(*tab, now);
             }
             Some(WindowInit::Link {
@@ -3654,6 +3699,9 @@ impl App {
 
     fn run_action(&mut self, action: Action) {
         self.close_context_menu();
+        if self.too_small_for(&action) {
+            return;
+        }
         match action {
             Action::NewTab => self.new_tab(),
             Action::CloseTab => self.close_tab(self.tabs.active_index()),
@@ -4417,13 +4465,16 @@ impl App {
                     && tab.frame().is_some_and(rendered_nothing)
                     && self.tabs.text_input().is_none()
             });
-            let link = active.and_then(|t| t.hovered_link());
+            let status = active
+                .and_then(|t| t.hovered_link())
+                .map(|link| link.as_str())
+                .or(self.message.as_ref().map(|(text, _)| text.as_str()));
             let shown = PageShown {
                 scroll,
                 scale: page_scale,
                 dest,
                 overlays: notice.is_some()
-                    || link.is_some()
+                    || status.is_some()
                     || bubble.is_some()
                     || popup.is_some()
                     || picker.is_some()
@@ -4504,9 +4555,9 @@ impl App {
             }
 
             // Status bubble.
-            if let Some(link) = link {
+            if let Some(status) = status {
                 let (list, rect) = chrome::build_status_bubble(
-                    link.as_str(),
+                    status,
                     page_rect,
                     &*self.text,
                     &self.theme,
@@ -4620,6 +4671,9 @@ impl App {
                 self.run_action(action);
                 return;
             }
+        }
+        if self.page_places(tab, epoch, &event) {
+            return;
         }
         let memory_view = self.settings_engine_event(&event);
         if let EngineEvent::OpenUrl { url, post, .. } = &event
@@ -4815,6 +4869,7 @@ impl App {
                 self.viewport_dirty = true;
                 self.request_redraw();
             }
+            WindowEvent::Moved(_) => self.viewport_dirty = true,
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => self.set_scale(scale_factor),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::CursorMoved { position, .. } if self.pointer_lock.is_some() => {
@@ -4883,6 +4938,7 @@ impl App {
         self.sync_zoom();
         self.send_viewport(now);
         self.expire_zoom_bubble(now);
+        self.expire_message(now);
         self.expire_downloads(now);
         self.sweep_prompts();
         self.sync_shares(now);
@@ -4914,6 +4970,7 @@ impl App {
             self.caret.next_toggle(now),
             self.tabs.bubble().map(|b| b.deadline()),
             self.zoom_bubble,
+            self.message.as_ref().map(|(_, end)| *end),
             self.printing.deadline(),
             self.downloads_close_at,
             drag,
@@ -5061,6 +5118,9 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::NavigationState { .. }
         | EngineEvent::Guarded(_)
         | EngineEvent::CopiedSession(_)
+        | EngineEvent::NextWindow { .. }
+        | EngineEvent::PlaceWindow(_)
+        | EngineEvent::Asleep(_)
         | EngineEvent::EvalResult(_) => Redraw::None,
         // The tab-strip speaker: chrome changes only when the state flips,
         // which `TabManager` reports via `handled`.
@@ -5196,7 +5256,8 @@ impl FrameTrace {
 /// Giving memory back after engines shut down: a closed or discarded tab's
 /// engine frees its document on its own thread, and the allocator keeps much
 /// of it committed until compacted (PLAN.md §10.8 P4-Shell (c)). When the
-/// live-engine count drops, a cleanup runs `COMPACT_DELAY` later.
+/// live-engine count drops, a cleanup runs `COMPACT_DELAY` later; also after
+/// loads and hidden tabs ([`TabManager::take_freed`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Compaction {
     /// Live engines at the last poll.
@@ -5233,6 +5294,11 @@ impl Compaction {
     /// When `poll` must run next for a pending cleanup.
     fn deadline(&self) -> Option<Instant> {
         self.at
+    }
+
+    /// Pages let go of memory until `at`; a cleanup after that.
+    fn follow(&mut self, at: Instant) {
+        self.at = Some(self.at.map_or(at, |t| t.max(at)));
     }
 }
 
@@ -6340,6 +6406,16 @@ mod tests {
             c.poll(t1 + COMPACT_DELAY * 3, 1, 1),
             Some(Cleanup { trim_text: false })
         );
+        // A page finished loading, another one a second later: once.
+        let t2 = t1 + COMPACT_DELAY * 4;
+        c.follow(t2);
+        c.follow(t2 + Duration::from_secs(1));
+        assert_eq!(c.poll(t2, 1, 1), None);
+        assert_eq!(
+            c.poll(t2 + Duration::from_secs(1), 1, 1),
+            Some(Cleanup { trim_text: false })
+        );
+        assert_eq!(c.deadline(), None);
     }
 
     fn video_item(rect: Rect, surface: lumen_common::media::VideoSurfaceRef) -> DisplayItem {
@@ -6382,6 +6458,7 @@ mod tests {
             height: 1,
             pixels: vec![0, 0, 0, 255],
             vector: None,
+            stored: None,
             natural_size: true,
             inner: None,
             animation: Some(Arc::new(animation)),

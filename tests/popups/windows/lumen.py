@@ -10,6 +10,7 @@ import difflib
 import os
 import pathlib
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -20,7 +21,11 @@ import serve
 
 PORT = 8790
 # Those whose clicks go to the page or to the window just opened.
-PLAIN = ["blank", "same", "cross", "crossScripts", "disown", "noopener", "nested", "openerLeaves", "frames", "siblings", "history", "coopSame"]
+PLAIN = ["blank", "same", "cross", "crossScripts", "disown", "noopener", "nested", "openerLeaves", "frames", "siblings", "history", "coopSame", "features", "geometry", "elsewhere"]
+
+
+class Six(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
 
 
 def main():
@@ -34,6 +39,9 @@ def main():
     server = ThreadingHTTPServer(("127.0.0.1", PORT), serve.Page)
     server.handle_error = lambda *_: None  # (The browser ends with connections open.)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    six = Six(("::1", PORT), serve.Page)  # (`localhost` is this address first.)
+    six.handle_error = lambda *_: None
+    threading.Thread(target=six.serve_forever, daemon=True).start()
     work = pathlib.Path(args.work).resolve()
     env = dict(os.environ, LUMEN_AUTOMATION="1", APPDATA=str(work / "roaming"), LOCALAPPDATA=str(work / "local"))
     failed = []
@@ -57,6 +65,7 @@ def main():
                         need = serve.NEED.pop(0)
                         time.sleep(0.3)
                         if need >= 0:
+                            do("window 0")
                             do(f"key Ctrl+{need + 1}")
                             time.sleep(0.2)
                         do("click 400 300")

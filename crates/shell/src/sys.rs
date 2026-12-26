@@ -56,19 +56,32 @@ pub fn unprotect_data(_blob: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Return free committed heap memory to the OS (`HeapCompact` on every
-/// process heap; ≈ 0.4 ms). Called a moment after a tab's engine shut down.
+/// process heap, then the caches in front of them). Called a moment after a
+/// tab's engine shut down or a page finished loading.
 #[cfg(windows)]
 pub fn compact_heaps() {
-    use windows_sys::Win32::System::Memory::{GetProcessHeaps, HeapCompact};
+    use windows_sys::Win32::System::Memory::{
+        GetProcessHeaps, HeapCompact, HeapOptimizeResources, HeapSetInformation,
+    };
     let mut heaps = [std::ptr::null_mut(); 64];
     // SAFETY: `GetProcessHeaps` writes at most `heaps.len()` handles into the
     // live array and returns the total count (clamped below); `HeapCompact`
-    // only coalesces free blocks of a valid heap handle of this process.
+    // only coalesces free blocks of a valid heap handle of this process;
+    // `HeapSetInformation` reads the live 8 bytes it is given.
     unsafe {
         let n = (GetProcessHeaps(heaps.len() as u32, heaps.as_mut_ptr()) as usize).min(heaps.len());
         for &heap in &heaps[..n] {
             HeapCompact(heap, 0);
         }
+        // `HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version: 1, Flags: 0 }`,
+        // for all heaps of the process.
+        let info = [1u32, 0];
+        HeapSetInformation(
+            std::ptr::null_mut(),
+            HeapOptimizeResources,
+            info.as_ptr().cast(),
+            size_of_val(&info),
+        );
     }
 }
 
@@ -160,7 +173,7 @@ pub fn local_utc_offset() -> i64 {
 #[cfg(windows)]
 pub use win::{
     cloak, cursor_position, install, post_close, resize_border, set_dark_mode, set_inner_size,
-    set_regions, window_handle,
+    set_regions, window_handle, work_area,
 };
 
 /// The native "Open" dialog (`IFileOpenDialog`) owned by window `owner`
@@ -653,7 +666,9 @@ mod win {
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
     };
-    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ScreenToClient,
+    };
     use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
@@ -860,6 +875,25 @@ mod win {
                 size_of::<i32>() as u32,
             );
         }
+    }
+
+    /// The part of the screen nearest to a point that windows may cover (no
+    /// taskbar): `[x, y, width, height]`, device px.
+    pub fn work_area(x: i32, y: i32) -> Option<[i32; 4]> {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            rcMonitor: empty_rect(),
+            rcWork: empty_rect(),
+            dwFlags: 0,
+        };
+        // SAFETY: plain queries; the second fills the live local, whose size
+        // `cbSize` gives.
+        let known = unsafe {
+            let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+            GetMonitorInfoW(monitor, &raw mut info) != 0
+        };
+        let r = info.rcWork;
+        known.then_some([r.left, r.top, r.right - r.left, r.bottom - r.top])
     }
 
     /// Cloak the window (`--headless`): DWM never shows it, but it keeps
@@ -1091,6 +1125,11 @@ pub fn set_regions(_window: &Window, _regions: HitRegions) {}
 pub fn set_dark_mode(_window: &Window, _dark: bool) {}
 
 #[cfg(not(windows))]
+pub fn work_area(_x: i32, _y: i32) -> Option<[i32; 4]> {
+    None
+}
+
+#[cfg(not(windows))]
 pub fn cloak(_window: &Window) -> bool {
     false
 }
@@ -1256,10 +1295,12 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn text_goes_through_the_clipboard() {
+        use std::ptr::null;
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError};
+        use windows_sys::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
         use windows_sys::Win32::System::StationsAndDesktops::{
             CreateDesktopW, CreateWindowStationW, SetProcessWindowStation, SetThreadDesktop,
         };
-        use std::ptr::null;
         const NAME: &str = "sys::tests::text_goes_through_the_clipboard";
         const INSIDE: &str = "LUMEN_TEST_STATION";
         if std::env::var_os(INSIDE).is_none() {
@@ -1278,6 +1319,12 @@ mod tests {
             let name = windows_sys::w!("test");
             let desktop = CreateDesktopW(name, null(), null(), 0, ALL, null());
             assert!(!desktop.is_null() && SetThreadDesktop(desktop) != 0);
+            // Windows opens no clipboard at all while the lock screen shows.
+            if OpenClipboard(std::ptr::null_mut()) == 0 && GetLastError() == ERROR_ACCESS_DENIED {
+                eprintln!("skipping: the computer is locked");
+                return;
+            }
+            CloseClipboard();
         }
         // (An earlier run may have left something: such stations share a name.)
         for text in ["a\r\nb\n\n", " \u{1F600} ä", "x"] {

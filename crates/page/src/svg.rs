@@ -846,7 +846,10 @@ fn data_url(image: &DecodedImage) -> String {
             rendered = vector.render(w, h).unwrap_or_default();
             &rendered
         }
-        None => &image.pixels,
+        None => {
+            rendered = image.bitmap().unwrap_or_default();
+            &rendered
+        }
     };
     // Every `step`th pixel of a picture that is too large.
     let step = ((w as f32 * h as f32 / MAX_INLINE_PIXELS).sqrt().ceil() as u32).max(1);
