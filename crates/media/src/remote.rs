@@ -706,8 +706,7 @@ fn serve_video(body: &[u8], card: bool, to: &mut Answerer) -> io::Result<()> {
         .map_err(|e| Error::Decode(e.to_string()))
         .and_then(|codec| {
             if card {
-                let why = || Error::Decode("not on this graphics card".to_owned());
-                VideoDecoder::on_card_here(&codec).ok_or_else(why)
+                VideoDecoder::on_card_here(&codec)
             } else {
                 VideoDecoder::new(&codec)
             }

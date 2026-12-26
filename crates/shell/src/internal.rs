@@ -1562,6 +1562,14 @@ fn performance_section(html: &mut String, s: &Settings, rev: u64) {
         "Throttle background tabs",
         "Timers of hidden tabs run at most once a second.",
     );
+    checkbox(
+        html,
+        "hardware_video",
+        s.hardware_video,
+        "Use hardware acceleration for video",
+        "The graphics card decodes large videos, which takes far less of the processor. Without \
+         one, or while a game has the whole screen, the processor does it.",
+    );
     form_end(html);
 }
 

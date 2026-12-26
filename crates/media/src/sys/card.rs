@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use lumen_common::Error;
 use windows::Win32::Foundation::{E_FAIL, HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -39,8 +40,11 @@ const AHEAD: usize = 3;
 const KEPT: usize = 5;
 /// Pictures this side holds in the decoder's memory.
 const HELD: u32 = (AHEAD + KEPT) as u32;
-/// A card that takes longer hangs. (Windows resets one after two seconds.)
-const PATIENCE: Duration = Duration::from_secs(1);
+/// A card that takes longer for a copy hangs, or is too busy for video. (4 to
+/// 33 ms are usual; Windows resets a card after two seconds.)
+const PATIENCE: Duration = Duration::from_millis(250);
+/// The same for a decoder, which takes its time to begin.
+const DECODER_PATIENCE: Duration = Duration::from_secs(1);
 
 /// What tests let go wrong, one of [`fault`].
 #[doc(hidden)]
@@ -168,7 +172,7 @@ impl Card {
         }
     }
 
-    fn shared() -> Option<Arc<Card>> {
+    fn shared() -> Result<Arc<Card>> {
         static SHARED: Mutex<Weak<Card>> = Mutex::new(Weak::new());
         let mut shared = lock(&SHARED);
         // (A device that was lost stays with the videos that lost it.)
@@ -176,11 +180,11 @@ impl Card {
             // SAFETY: plain call.
             && unsafe { card.device.GetDeviceRemovedReason() }.is_ok()
         {
-            return Some(card);
+            return Ok(card);
         }
-        let card = Arc::new(Card::new().ok()?);
+        let card = Arc::new(Card::new()?);
         *shared = Arc::downgrade(&card);
-        Some(card)
+        Ok(card)
     }
 
     fn decodes(&self, profile: Profile, (width, height): (u32, u32)) -> bool {
@@ -221,17 +225,21 @@ pub struct Reader {
 }
 
 impl Reader {
-    /// `None`: decode without the card.
-    pub fn open(profile: Profile, size: (u32, u32)) -> Option<Arc<Reader>> {
-        let card = Card::shared()?;
-        card.decodes(profile, size).then(|| {
-            Arc::new(Reader {
-                card,
-                failed: AtomicBool::new(false),
-                spare: Mutex::default(),
-                scaler: Mutex::default(),
-            })
-        })
+    /// An error: decode without the card.
+    pub fn open(profile: Profile, size: (u32, u32)) -> std::result::Result<Arc<Reader>, Error> {
+        let card =
+            Card::shared().map_err(|e| Error::Decode(format!("no graphics card for video: {e}")))?;
+        if !card.decodes(profile, size) {
+            let (width, height) = size;
+            let what = format!("the graphics card takes no {profile:?} of {width}x{height}");
+            return Err(Error::Decode(what));
+        }
+        Ok(Arc::new(Reader {
+            card,
+            failed: AtomicBool::new(false),
+            spare: Mutex::default(),
+            scaler: Mutex::default(),
+        }))
     }
 
     /// Have `transform`, which has no types yet, decode on the card.
@@ -571,7 +579,7 @@ impl Pipe {
         const MOST: u32 = 24;
         let (since, count) = self.fed.get_or_insert((Instant::now(), 0));
         *count += 1;
-        if *count > MOST && since.elapsed() > PATIENCE {
+        if *count > MOST && since.elapsed() > DECODER_PATIENCE {
             self.fail();
         }
     }

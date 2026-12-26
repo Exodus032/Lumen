@@ -135,6 +135,17 @@ pub fn claim(size: (u32, u32)) -> Option<Claim> {
     allowed().then(|| places.claim(pixels(size))).flatten()
 }
 
+/// Videos on the card now.
+pub fn videos() -> usize {
+    let places = PLACES.lock().unwrap_or_else(|e| e.into_inner());
+    places.0.iter().filter(|e| e.strong_count() > 0).count()
+}
+
+/// For tests: what goes wrong on the card of this process from now on.
+#[cfg(windows)]
+#[doc(hidden)]
+pub use crate::sys::card::{FAULT, fault};
+
 #[cfg(test)]
 mod tests {
     use super::*;

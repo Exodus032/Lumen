@@ -8,6 +8,10 @@ use crate::convert::{Nv12Frame, Options};
 /// three (3.1 MB each at 1080p).
 const DECODED_SECONDS: f64 = 0.05;
 const MAX_DECODED: usize = 3;
+/// The same before a change of decoders, which takes a tenth of a second (a
+/// process and a driver may have to start).
+const BRIDGED_SECONDS: f64 = 0.25;
+const MAX_BRIDGED: usize = 12;
 /// A decoded frame.
 #[derive(Debug)]
 pub struct Decoded {
@@ -20,6 +24,8 @@ pub struct Decoded {
 #[derive(Default)]
 pub struct FrameQueue {
     frames: VecDeque<Decoded>,
+    /// Another decoder follows soon.
+    pub bridges: bool,
 }
 
 impl FrameQueue {
@@ -30,7 +36,12 @@ impl FrameQueue {
         let count = self.frames.len();
         // From one picture to the last one's end.
         let between = (last.frame.pts - first.frame.pts) / (count - 1).max(1) as f64;
-        count >= MAX_DECODED || (count >= 2 && between * count as f64 >= DECODED_SECONDS)
+        let (most, seconds) = if self.bridges {
+            (MAX_BRIDGED, BRIDGED_SECONDS)
+        } else {
+            (MAX_DECODED, DECODED_SECONDS)
+        };
+        count >= most || (count >= 2 && between * count as f64 >= seconds)
     }
 
     pub fn push(&mut self, frame: Nv12Frame, opts: Options) {

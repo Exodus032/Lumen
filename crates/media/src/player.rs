@@ -1495,6 +1495,8 @@ fn run_decode(
     let mut card = Card::default();
     // Samples are of no use before the next keyframe.
     let mut until_key = false;
+    // The video moves between card and processor, and let a keyframe pass.
+    let mut passed_key = false;
     // No decoder and no frames: nobody looks.
     let mut resting = false;
     // From opening a decoder to its first picture.
@@ -1835,13 +1837,19 @@ fn run_decode(
                     }
                 }
             }
-            let moves = next_is_key
-                && !eos_sent
+            let moves = !eos_sent
                 && decoder
                     .as_ref()
                     .zip(track_codec.as_ref())
                     .is_some_and(|(decoder, codec)| card.moves(&shared, decoder, codec));
-            if moves || decoder_codec.as_ref() != track_codec.as_ref() {
+            queue.bridges = moves;
+            passed_key &= moves;
+            // Too few pictures to bridge the change: at the next keyframe,
+            // then in any case.
+            let mut passes_key =
+                moves && next_is_key && playing && !queue.full() && !passed_key;
+            passed_key |= passes_key;
+            if (moves && next_is_key && !passes_key) || decoder_codec.as_ref() != track_codec.as_ref() {
                 // `changeType` or another quality: the next samples need a new
                 // decoder. So do they when the video comes to the graphics
                 // card or leaves it. The frames the old one still has come
@@ -1917,6 +1925,8 @@ fn run_decode(
                             .find(|s| s.kind == Kind::Video && !s.buffer.stale(generation));
                         match slot {
                             Some(slot) => match slot.buffer.peek() {
+                                // (The next decoder's.)
+                                Some(sample) if moves && sample.keyframe && !passes_key => None,
                                 Some(sample) if sample.dts <= horizon && keys.open(sample) => {
                                     slot.buffer.take(clock)
                                 }
@@ -1929,6 +1939,7 @@ fn run_decode(
                         break;
                     };
                     fed += 1;
+                    passes_key &= !sample.keyframe;
                     if until_key && !sample.keyframe {
                         continue;
                     }

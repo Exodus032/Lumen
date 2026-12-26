@@ -432,6 +432,7 @@ impl Browser {
             )),
         };
         set_spelling(deps.settings.check_spelling);
+        lumen_media::accel::enable(deps.settings.hardware_video);
         Browser {
             windows: Vec::new(),
             current: 0,

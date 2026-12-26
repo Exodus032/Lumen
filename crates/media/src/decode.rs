@@ -249,17 +249,17 @@ impl VideoDecoder {
     pub fn on_card(codec: &Codec, claim: Claim) -> Option<VideoDecoder> {
         let mut decoder = match RemoteVideo::open_on_card(codec) {
             Some(remote) => VideoDecoder::with(codec, Engine::Remote(remote.ok()?), None),
-            None => VideoDecoder::on_card_here(codec)?,
+            None => VideoDecoder::on_card_here(codec).ok()?,
         };
         decoder.claim = Some(claim);
         Some(decoder)
     }
 
     /// [`Self::on_card`] in this process.
-    pub(crate) fn on_card_here(codec: &Codec) -> Option<VideoDecoder> {
+    pub(crate) fn on_card_here(codec: &Codec) -> Result<VideoDecoder, Error> {
         let reader = reader(codec)?;
-        let engine = Engine::on_card(codec, Arc::clone(&reader)).ok()?;
-        Some(VideoDecoder::with(codec, engine, Some(Pipe::new(reader))))
+        let engine = Engine::on_card(codec, Arc::clone(&reader))?;
+        Ok(VideoDecoder::with(codec, engine, Some(Pipe::new(reader))))
     }
 
     fn with(codec: &Codec, engine: Engine, pipe: Option<Pipe>) -> VideoDecoder {
@@ -508,41 +508,23 @@ impl Engine {
 
 /// The way to the graphics card for a video it decodes.
 #[cfg(windows)]
-fn reader(codec: &Codec) -> Option<Arc<Reader>> {
-    let (profile, size) = match codec {
-        Codec::Avc { sps, .. } => {
-            let info = crate::mp4::sps::parse_sps(sps.first()?)?;
-            (Profile::H264, (info.width, info.height))
-        }
-        Codec::Hevc {
-            depth,
-            width,
-            height,
-            ..
-        } => {
-            let profile = if *depth > 8 {
-                Profile::Hevc10
-            } else {
-                Profile::Hevc
-            };
-            (profile, (*width, *height))
-        }
-        Codec::Vp9 { width, height, .. } => (Profile::Vp9, (*width, *height)),
+fn reader(codec: &Codec) -> Result<Arc<Reader>, Error> {
+    let none = || Error::Decode("no decoder for the card".to_owned());
+    let size = codec.size().ok_or_else(none)?;
+    let profile = match codec {
+        Codec::Avc { .. } => Profile::H264,
+        Codec::Hevc { depth: ..=8, .. } => Profile::Hevc,
+        Codec::Hevc { .. } => Profile::Hevc10,
+        Codec::Vp9 { .. } => Profile::Vp9,
+        // (Its decoder in Windows comes from the store; `Av1Decoder` does
+        // not know the card.)
         Codec::Av1 {
-            profile: 0,
-            depth,
-            width,
-            height,
-            ..
-        } if av1_in_windows(*depth) => {
-            let profile = if *depth > 8 {
-                Profile::Av1Deep
-            } else {
-                Profile::Av1
-            };
-            (profile, (*width, *height))
-        }
-        _ => return None,
+            profile: 0, depth, ..
+        } if av1_in_windows(*depth) => match depth {
+            ..=8 => Profile::Av1,
+            _ => Profile::Av1Deep,
+        },
+        _ => return Err(none()),
     };
     Reader::open(profile, size)
 }
