@@ -75,6 +75,7 @@ pub mod passwords_csv;
 mod pdf_out;
 pub mod permissions;
 mod picker;
+mod picture;
 mod popup;
 mod preview;
 mod print;

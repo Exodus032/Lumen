@@ -71,6 +71,8 @@ use app_downloads::shown_downloads;
 mod app_a11y;
 #[path = "app_frame.rs"]
 mod app_frame;
+#[path = "app_full.rs"]
+mod app_full;
 #[path = "app_menus.rs"]
 mod app_menus;
 #[path = "app_permissions.rs"]
@@ -371,6 +373,7 @@ struct App {
     cursor_icon: CursorIcon,
     /// The tab whose page holds the pointer.
     pointer_lock: Option<PointerLock>,
+    page_full: Option<app_full::PageFull>,
     /// Until when pages may not have it again: the user just took it back.
     pointer_lock_barred: Option<Instant>,
     /// The page hides the pointer (`cursor: none`).
@@ -632,6 +635,7 @@ impl App {
             omnibox_drag: false,
             cursor_icon: CursorIcon::Default,
             pointer_lock: None,
+            page_full: None,
             pointer_lock_barred: None,
             cursor_hidden: false,
             window_title: String::new(),
@@ -783,8 +787,8 @@ impl App {
     /// there already.
     pub(crate) fn show_message(&mut self, text: &str) {
         let text = match self.message.take() {
-            Some((before, _)) => format!("{before}; {text}"),
-            None => text.to_owned(),
+            Some((before, _)) if before != text => format!("{before}; {text}"),
+            _ => text.to_owned(),
         };
         self.message = Some((text, Instant::now() + MESSAGE_TIME));
         self.request_redraw();
@@ -1288,6 +1292,9 @@ impl App {
             small: self.small,
             pinned: self.tabs.pins(),
         };
+        if self.page_full() {
+            return ChromeLayout::none((w as f64 / self.scale) as f32);
+        }
         ChromeLayout::new(
             (w as f64 / self.scale) as f32,
             self.tabs.tabs().len(),
@@ -2116,6 +2123,9 @@ impl App {
             {
                 self.take_pointer_back();
             }
+            Command::Key(msg::Key::Named(msg::NamedKey::Escape), _) if self.page_full() => {
+                self.end_page_full();
+            }
             Command::Key(key, held) => {
                 self.sync_focus();
                 let mut modifiers = self.modifiers();
@@ -2344,6 +2354,8 @@ impl App {
             Command::Permission(answer) => self.automation_permission(answer),
             Command::Share(what) => self.automation_share(&what),
             Command::Suggest(pick) => self.automation_suggest(pick),
+            // (`Browser` has it.)
+            Command::Pip(_) => {}
             Command::SuggestDelete(row) => self.automation_suggest_delete(row),
             Command::Address(answer) => self.automation_address(answer),
             Command::AddressField(token, text) => self.automation_address_field(&token, &text),
@@ -3507,6 +3519,12 @@ impl App {
             && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
         {
             self.take_pointer_back();
+            return;
+        }
+        if self.page_full()
+            && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
+        {
+            self.end_page_full();
             return;
         }
         let ctx = self.key_context();
@@ -4715,6 +4733,10 @@ impl App {
             EngineEvent::PointerLock(wanted) if self.tabs.is_live(tab, epoch) => Some(wanted),
             _ => None,
         };
+        let full = match event {
+            EngineEvent::Fullscreen(wanted) if self.tabs.is_live(tab, epoch) => Some(wanted),
+            _ => None,
+        };
         // (A new document has not asked for it.)
         let gone = matches!(event, EngineEvent::LoadStarted { .. })
             && self.pointer_lock.as_ref().is_some_and(|l| l.tab == tab);
@@ -4732,6 +4754,8 @@ impl App {
         }
         if let Some(wanted) = pointer {
             self.ask_pointer_lock(tab, wanted);
+        } else if let Some(wanted) = full {
+            self.ask_page_full(tab, wanted);
         } else if gone {
             self.end_pointer_lock();
         }
@@ -4871,6 +4895,7 @@ impl App {
         // latest size; the deadline below schedules the trailing edge when
         // throttled.
         self.check_pointer_lock();
+        self.check_page_full();
         self.sync_zoom();
         self.send_viewport(now);
         self.expire_zoom_bubble(now);
@@ -4964,7 +4989,7 @@ enum Redraw {
 
 /// Write the softbuffer framebuffer (`0x00RRGGBB`) as an RGB PNG (test
 /// automation `capture`; the harness otherwise uses PrintWindow).
-fn write_png(pixels: &[u32], w: u32, h: u32, path: &str) {
+pub(crate) fn write_png(pixels: &[u32], w: u32, h: u32, path: &str) {
     let file = match std::fs::File::create(path) {
         Ok(f) => f,
         Err(e) => {
@@ -5057,7 +5082,9 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         // The tab-strip speaker: chrome changes only when the state flips,
         // which `TabManager` reports via `handled`.
         EngineEvent::AudioPlaying(_) => Redraw::Full,
-        EngineEvent::PointerLock(_) => Redraw::None,
+        EngineEvent::PointerLock(_)
+        | EngineEvent::Fullscreen(_)
+        | EngineEvent::PictureInPicture(_) => Redraw::None,
         EngineEvent::LoadStarted { .. }
         | EngineEvent::NavigationCommitted { .. }
         | EngineEvent::TitleChanged(_)

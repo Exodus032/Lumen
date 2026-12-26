@@ -1357,6 +1357,8 @@ impl Engine {
             EngineCommand::ScrollPosition(pos) => self.set_scroll(pos),
             EngineCommand::SetFocus(focused) => self.set_page_focus(focused),
             EngineCommand::PointerLock(locked) => self.pointer_lock(locked),
+            EngineCommand::Fullscreen(on) => self.fullscreen_told(on),
+            EngineCommand::PictureInPicture(news) => self.picture_in_picture(news),
             EngineCommand::FocusEdge { forward } => self.focus_edge(forward),
             EngineCommand::SetColorScheme(scheme) => {
                 self.color_scheme = scheme;
