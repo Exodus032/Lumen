@@ -1827,7 +1827,9 @@ fn run_decode(
 
             waits = false;
             if decoder.is_none() && permit.is_none() && track_codec.is_some() {
-                permit = Permit::take(now);
+                let (width, height) = shared.video_size().unwrap_or_default();
+                let pixels = u64::from(width) * u64::from(height);
+                permit = Permit::take(now, pixels, shared.surface.shared().awaited());
                 waits = permit.is_none();
             }
             if decoder.is_none()
@@ -2073,11 +2075,11 @@ fn run_decode(
                     drop_until = 0.0;
                 }
             }
-            // The first picture is there; what shows or plays goes on, the
-            // others hold their permit until they rest.
+            // The first picture is there; what is on the screen goes on, the
+            // others hold their permit until they rest, playing or not.
             if drop_until == 0.0
                 && shared.started.load(Ordering::Acquire)
-                && (playing || shared.visible.load(Ordering::Acquire))
+                && shared.surface.0.awaited()
             {
                 permit = None;
             }
