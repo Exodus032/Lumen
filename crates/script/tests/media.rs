@@ -259,12 +259,23 @@ fn seeking_seeked_ended_and_loop() {
         "timeupdate,seeked,canplay,canplaythrough"
     );
 
-    // `ended` stops the element; `loop` restarts from zero.
+    // A paused element that was moved to its end has ended without an event
+    // (as in Chrome).
     player.push(PlayerEvent::Ended);
     f.ctx.run_pending(Instant::now());
-    assert_eq!(f.eval("v.ended"), "true");
-    assert_eq!(f.eval("log.includes('ended')"), "true");
-    f.run("v.loop = true");
+    assert_eq!(
+        f.eval("v.ended + ' ' + log.includes('ended')"),
+        "true false"
+    );
+    // `ended` stops one that plays; `loop` restarts from zero.
+    f.run("v.muted = true; v.play()");
+    player.push(PlayerEvent::Ended);
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(
+        f.eval("[v.ended, v.paused, log.includes('ended')].join()"),
+        "true,true,true"
+    );
+    f.run("v.loop = true; v.play()");
     player.push(PlayerEvent::Ended);
     f.ctx.run_pending(Instant::now());
     assert_eq!(f.eval("v.ended"), "false");

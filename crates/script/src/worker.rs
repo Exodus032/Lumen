@@ -988,8 +988,13 @@ pub(crate) fn worker_main_with(
             n.set("markLink", natives::mark_link(&ctx)?)?;
             ctx.globals().set("__lumenWorker", n)?;
             let source = WORKER_PRELUDE_MIN.as_str();
-            let i = crate::code::run_own(&ctx, None, "worker", source, true, None)?;
-            let i = Object::from_value(i)?;
+            let prelude = crate::code::OwnFile {
+                name: "worker",
+                id: crate::code::id_of(source),
+                text: &|| source.into(),
+                strict: true,
+            };
+            let i = Object::from_value(prelude.run(&ctx, None, None)?)?;
             // (The prelude reads the Trusted Types directives itself.)
             shared.gate.set_policies(&ctx, shared.client.csp.clone());
             Ok::<_, rquickjs::Error>(Persistent::save(&ctx, i))
@@ -2361,7 +2366,13 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
                     "'use strict';{{const {{I,N}}=this;const G=globalThis,{{KEY,EventTarget,Event,domErr,getters,defineProps,illegal,dispatch,needArgs}}=I;\n{before}\n{}\n{after}\n}}",
                     minify(part)
                 );
-                natives::eval_private(&ctx, None, &name, &source, internals, natives)
+                let part = crate::code::OwnFile {
+                    name: &name,
+                    id: crate::code::id_of(&source),
+                    text: &|| source.as_str().into(),
+                    strict: false,
+                };
+                natives::run_private(&ctx, None, &part, internals, natives)
             },
         )?,
     )?;

@@ -16,10 +16,14 @@ fn main() {
     println!("mitigations: ok");
     browser::the_end_of_a_helper();
     println!("the end of a helper: ok");
+    browser::a_question_outlives_its_helper();
+    println!("a question outlives its helper: ok");
     browser::only_the_cause_of_a_crash_fails();
     println!("only the cause of a crash fails: ok");
     browser::lies_end_the_helper();
     println!("lies end the helper: ok");
+    browser::an_update_changes_nothing();
+    println!("an update changes nothing: ok");
     browser::no_helper_at_all();
     println!("no helper at all: ok");
 }
@@ -220,6 +224,24 @@ mod browser {
         assert!(!next.guilty() || other.guilty());
     }
 
+    /// Whatever ended it, and at whatever moment: a process is not gone at
+    /// once, and what is asked meanwhile must not go to it.
+    pub fn a_question_outlives_its_helper() {
+        let broker = broker(Role::Pictures);
+        let data = vec![7; 300_000];
+        for round in 0..40 {
+            assert_eq!(broker.ask(|s| echo(s, &data)).unwrap(), data);
+            // SAFETY: a process this test started.
+            unsafe {
+                let process = OpenProcess(PROCESS_TERMINATE, 0, broker.process_id().unwrap());
+                assert!(!process.is_null() && TerminateProcess(process, 1) != 0);
+                CloseHandle(process);
+            }
+            let answer = broker.ask(|s| echo(s, &data));
+            assert_eq!(answer.map(|a| a == data), Ok(true), "round {round}");
+        }
+    }
+
     pub fn only_the_cause_of_a_crash_fails() {
         let broker = broker(Role::Pictures);
         let over = AtomicBool::new(false);
@@ -246,6 +268,19 @@ mod browser {
         });
         // (Those that met others were tried once more, alone.)
         assert!(broker.starts() >= 5, "{} starts", broker.starts());
+    }
+
+    /// The program was moved away for a new one since it started: the helpers
+    /// are of the old one.
+    pub fn an_update_changes_nothing() {
+        let own = std::env::current_exe().unwrap();
+        let away = own.with_extension("old");
+        std::fs::rename(&own, &away).unwrap();
+        std::fs::write(&own, b"the next version").unwrap();
+        let answer = broker(Role::Pictures).ask(|s| echo(s, b"still here"));
+        std::fs::remove_file(&own).unwrap();
+        std::fs::rename(&away, &own).unwrap();
+        assert_eq!(answer, Ok(b"still here".to_vec()));
     }
 
     /// The role, and whether the browser decodes instead.

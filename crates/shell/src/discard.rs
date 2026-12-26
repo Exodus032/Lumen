@@ -21,10 +21,10 @@ pub struct TabActivity {
     pub last_used: Instant,
     /// When the tab was last hidden (`None` while visible).
     pub hidden_since: Option<Instant>,
-    /// Playing audio, using a camera or microphone or connected to a WebRTC
-    /// peer: never discarded (a page would stop making sound, a call would
-    /// end).
-    pub audible: bool,
+    /// Playing audio, using a camera or microphone, connected to a WebRTC
+    /// peer, or with something the user entered: never discarded (a page would
+    /// stop making sound, a call would end, a half-written text be gone).
+    pub needed: bool,
     /// The tabs with this number hold on to each other (a page and the
     /// windows it opened): they stay, or go, together.
     pub family: u64,
@@ -43,7 +43,7 @@ pub fn tabs_to_discard(
     let mut keep: Vec<&TabActivity> = Vec::new();
     for t in tabs.iter().filter(|t| t.live) {
         let expired = !t.visible
-            && !t.audible
+            && !t.needed
             && t.hidden_since
                 .is_some_and(|h| now.saturating_duration_since(h) >= timeout);
         if expired {
@@ -57,13 +57,13 @@ pub fn tabs_to_discard(
         keep.sort_by(|a, b| {
             b.visible
                 .cmp(&a.visible)
-                .then(b.audible.cmp(&a.audible))
+                .then(b.needed.cmp(&a.needed))
                 .then(b.last_used.cmp(&a.last_used))
         });
         let (stay, go) = keep.split_at(max_live.max(1));
         discard.extend(
             go.iter()
-                .filter(|t| !t.visible && !t.audible)
+                .filter(|t| !t.visible && !t.needed)
                 .filter(|t| stay.iter().all(|s| s.family != t.family))
                 .map(|t| t.id),
         );
@@ -77,7 +77,7 @@ fn together(tabs: &[TabActivity]) -> Vec<TabActivity> {
         let family = || tabs.iter().filter(|o| o.live && o.family == t.family);
         TabActivity {
             visible: family().any(|o| o.visible),
-            audible: family().any(|o| o.audible),
+            needed: family().any(|o| o.needed),
             last_used: family().map(|o| o.last_used).max().unwrap_or(t.last_used),
             hidden_since: match family().any(|o| o.hidden_since.is_none()) {
                 true => None,
@@ -94,7 +94,7 @@ fn together(tabs: &[TabActivity]) -> Vec<TabActivity> {
 pub fn next_deadline(tabs: &[TabActivity], timeout: Duration) -> Option<Instant> {
     together(tabs)
         .iter()
-        .filter(|t| t.live && !t.visible && !t.audible)
+        .filter(|t| t.live && !t.visible && !t.needed)
         .filter_map(|t| t.hidden_since)
         .min()
         .and_then(|h| h.checked_add(timeout))
@@ -118,7 +118,7 @@ mod tests {
             visible,
             last_used: now - Duration::from_secs(used_ago),
             hidden_since: hidden_ago.map(|s| now - Duration::from_secs(s)),
-            audible: false,
+            needed: false,
             family: id,
         }
     }
@@ -148,10 +148,10 @@ mod tests {
     }
 
     #[test]
-    fn audible_tabs_are_never_discarded() {
+    fn needed_tabs_are_never_discarded() {
         let now = Instant::now() + Duration::from_secs(86_400);
         let mut playing = tab(1, true, false, 5000, Some(5000), now);
-        playing.audible = true;
+        playing.needed = true;
         let tabs = [
             playing,
             tab(2, true, true, 0, None, now),

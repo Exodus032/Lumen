@@ -31,8 +31,11 @@ use crate::worker::{FromWorker, PageEvent};
 /// The DOM/window prelude (see `prelude.js`).
 const PRELUDE: &str = include_str!("prelude.js");
 /// The prelude without comments and indentation, built once per process.
-static PRELUDE_MIN: LazyLock<String> =
-    LazyLock::new(|| natives::minify(&natives::without_lazy_globals(PRELUDE)));
+static PRELUDE_MIN: LazyLock<(String, (usize, u64))> = LazyLock::new(|| {
+    let text = natives::minify(&natives::without_lazy_globals(PRELUDE));
+    let id = crate::code::id_of(&text);
+    (text, id)
+});
 /// The chunk defining each lazy global of the window.
 pub(crate) static LAZY_GLOBALS: LazyLock<std::collections::HashMap<&str, &str>> =
     LazyLock::new(|| natives::lazy_globals(PRELUDE));
@@ -477,14 +480,13 @@ impl JsContext {
                 let code = crate::code::cache(&shared);
                 n.set("primordials", natives::primordials(&ctx, code)?)?;
                 ctx.globals().set("__lumenNatives", n)?;
-                let i = Object::from_value(crate::code::run_own(
-                    &ctx,
-                    code,
-                    "prelude",
-                    PRELUDE_MIN.as_str(),
-                    true,
-                    None,
-                )?)?;
+                let prelude = crate::code::OwnFile {
+                    name: "prelude",
+                    id: PRELUDE_MIN.1,
+                    text: &|| PRELUDE_MIN.0.as_str().into(),
+                    strict: true,
+                };
+                let i = Object::from_value(prelude.run(&ctx, code, None)?)?;
                 natives::sync_policies(&ctx, &shared);
                 let enforced = shared.with_doc(|d| shared.trusted.of(d).required_by.is_some());
                 if enforced {
@@ -1287,7 +1289,10 @@ fn eval_stripped<'js>(
 /// owned by the caller (consumed by [`run_bytecode`]); on failure the
 /// exception is pending in `ctx`.
 #[allow(unsafe_code)]
-fn read_bytecode(ctx: &Ctx<'_>, bytes: &[u8]) -> rquickjs::Result<rquickjs::qjs::JSValue> {
+pub(crate) fn read_bytecode(
+    ctx: &Ctx<'_>,
+    bytes: &[u8],
+) -> rquickjs::Result<rquickjs::qjs::JSValue> {
     use rquickjs::qjs;
     // SAFETY: `ctx` is live and its runtime lock held (inside
     // `Context::with`). `bytes` is bytecode QuickJS wrote: in this runtime,

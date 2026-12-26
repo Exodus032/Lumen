@@ -202,7 +202,7 @@ impl Changed {
         s.compounds = sel
             .compounds
             .iter()
-            .map(|c| c.iter().filter(|x| !self.tested_by(x)).cloned().collect())
+            .map(|c| without(c, &|x| self.tested_by(x)).into())
             .collect();
         s
     }
@@ -247,6 +247,36 @@ fn structural(s: &Simple) -> bool {
     }
 }
 
+/// `compound` without its [`structural`] simple selectors: what it matched
+/// before a child list change and what it matches after also matches this.
+fn settled(compound: &[Simple]) -> Vec<Simple> {
+    without(compound, &structural)
+}
+
+/// `compound` without the simple selectors that `may_change`: what it matched
+/// before a change and what it matches after also matches this. Of an `:is()`
+/// that has one inside, the subjects of its selectors stay (GitHub's
+/// `:is(.a .b > .c:has(.d))::after` would else be about every element).
+fn without(compound: &[Simple], may_change: &dyn Fn(&Simple) -> bool) -> Vec<Simple> {
+    let relaxed = |s: &Simple| match s {
+        s if !may_change(s) => Some(s.clone()),
+        Simple::Is(list) => {
+            let list: Vec<Selector> = list
+                .iter()
+                .map(|sel| Selector {
+                    compounds: Box::new([without(&sel.compounds[0], may_change).into()]),
+                    combinators: Box::default(),
+                    ..sel.clone()
+                })
+                .collect();
+            let any = list.iter().any(|sel| sel.compounds[0].is_empty());
+            (!any).then(|| Simple::Is(list.into()))
+        }
+        _ => None,
+    };
+    compound.iter().filter_map(relaxed).collect()
+}
+
 /// `sel` without its [`structural`] (`:first-child`, …) simple selectors and
 /// without the siblings it asks for (`.x > .a + .b .c` → `.x > .b .c`): a
 /// child list change only moves siblings, so everything else of `sel`
@@ -262,7 +292,7 @@ fn relax_structural(sel: &Selector) -> Selector {
             continue;
         }
         combinators.extend(link);
-        compounds.push(c.iter().filter(|x| !structural(x)).cloned().collect());
+        compounds.push(settled(c).into());
     }
     Selector {
         compounds: compounds.into(),
@@ -392,6 +422,10 @@ struct Subject<'s> {
     /// The selector being walked is the outermost one itself, not one
     /// inside its `:is()`, `:not()`, ….
     outermost: bool,
+    /// The compound of the outermost selector whose element the subject of
+    /// the one being walked is (`.b:not(:has(.c))` in `.a > .b:not(…) > p`);
+    /// [`SelRef::ANY`]: another element.
+    same: u32,
     /// The compound holding the `:has()` this subject is inside of (a
     /// dependency of its inner selector), if any.
     anc: Option<u32>,
@@ -748,6 +782,7 @@ impl Deps {
                     sel: si as u32,
                     exact: checkable(s),
                     outermost: true,
+                    same: SelRef::ANY,
                     anc: None,
                     anc_sibling: false,
                 };
@@ -774,6 +809,7 @@ impl Deps {
                                     sel: 0,
                                     exact: false,
                                     outermost: true,
+                                    same: SelRef::ANY,
                                     anc: None,
                                     anc_sibling: false,
                                 },
@@ -991,9 +1027,16 @@ impl Deps {
         entry: Entry<'_>,
     ) {
         let outer = subject;
+        // The compound of the outermost selector with the same element.
+        let same = match ci {
+            _ if outer.outermost => ci,
+            0 => outer.same,
+            _ => SelRef::ANY,
+        };
         // Of the selectors inside `s`.
         let subject = Subject {
             outermost: false,
+            same: SelRef::ANY,
             ..outer
         };
         match s {
@@ -1059,7 +1102,7 @@ impl Deps {
             }
             Simple::Not(list) | Simple::Is(list) => {
                 for s in list.iter() {
-                    self.walk(s, p, subject, entry);
+                    self.walk(s, p, Subject { same, ..subject }, entry);
                 }
             }
             // Matched against the host's tree.
@@ -1084,11 +1127,10 @@ impl Deps {
                     // `:has()` in an ancestor/sibling compound: a change
                     // inside it can turn the match on or off for the
                     // anchor's subjects (see `Marker::mark_has_anc`).
-                    let compound = if outer.outermost { ci } else { SelRef::ANY };
                     for s in list.iter() {
                         let lead = s.compounds.len().saturating_sub(2);
                         let sub = Subject {
-                            anc: Some(compound),
+                            anc: Some(same),
                             anc_sibling: s.combinators.get(lead).is_some_and(|c| c.is_sibling()),
                             ..subject
                         };
@@ -1100,7 +1142,7 @@ impl Deps {
                                 rule: subject.rule,
                                 sel: subject.sel,
                                 exact: false,
-                                compound,
+                                compound: same,
                                 sibling: sub.anc_sibling,
                                 struct_check: false,
                             },
@@ -1497,11 +1539,7 @@ impl<'a> Marker<'a> {
         );
         if !self.has_ancs.contains_key(&key) {
             let sel = cache.relaxed(h.sheet, r, false, &self.changed);
-            // The tree may have changed as well.
-            let settled = |compound: &[Simple]| -> Vec<Simple> {
-                let kept = compound.iter().filter(|s| !structural(s));
-                kept.cloned().collect()
-            };
+            // (The tree may have changed as well: `settled`.)
             // Selectors are right-to-left: `compounds[0]` is the subject and
             // `combinators[ci - 1]` connects the anchor to its right.
             let ci = r.compound as usize;

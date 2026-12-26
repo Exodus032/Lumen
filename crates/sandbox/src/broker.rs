@@ -22,14 +22,23 @@ use crate::{Failure, HELPER_ARG, Role};
 /// An idle helper stays this long.
 const IDLE: Duration = Duration::from_secs(20);
 
-/// A question without an answer after this long: the helper hangs.
-const PATIENCE: Duration = Duration::from_secs(60);
+/// A question without an answer after [`keep`] looked this often (a minute):
+/// the helper hangs. Not a time: the computer may have slept meanwhile.
+const PATIENCE: u64 = 30;
 
 /// How often [`keep`] looks.
 const LOOK: Duration = Duration::from_secs(2);
 
-/// Idle conversations kept for the next picture.
-const KEPT_SESSIONS: usize = 2;
+/// Idle conversations kept for the next pictures: as many as are decoded at
+/// a time.
+const KEPT_SESSIONS: usize = 8;
+
+/// The shared memory they may hold together. (New memory costs more than the
+/// picture's way through it.)
+const KEPT_MEMORY: usize = 32 << 20;
+
+/// They stay only this long.
+const KEPT_FOR: Duration = Duration::from_secs(3);
 
 /// Every helper starts with these: `PROCESS_CREATION_MITIGATION_POLICY_*`,
 /// `..._ALWAYS_ON` each.
@@ -67,8 +76,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Helper {
     process: Contained,
     control: Mutex<File>,
-    /// When the questions under way were asked.
-    asked: Mutex<Vec<(u64, Instant)>>,
+    /// The questions under way, and at which look they were asked.
+    asked: Mutex<Vec<(u64, u64)>>,
+    looks: AtomicU64,
+    /// A conversation broke off. The process may take a moment to end after
+    /// that; nobody starts something new with it meanwhile.
+    broken: AtomicBool,
 }
 
 impl Helper {
@@ -96,7 +109,13 @@ impl Helper {
             process,
             control: Mutex::new(ours),
             asked: Mutex::default(),
+            looks: AtomicU64::new(0),
+            broken: AtomicBool::new(false),
         })
+    }
+
+    fn is_usable(&self) -> bool {
+        !self.broken.load(Ordering::Acquire) && !self.process.ended()
     }
 
     /// Start a thread over there that answers.
@@ -128,11 +147,12 @@ impl Session {
         if self.helper.process.ended() {
             return Err(Failure::Lost);
         }
-        lock(&self.helper.asked).push((self.id, Instant::now()));
+        lock(&self.helper.asked).push((self.id, self.helper.looks.load(Ordering::Relaxed)));
         let result = run(&mut self.asker, &self.helper);
         lock(&self.helper.asked).retain(|(id, _)| *id != self.id);
         result.map_err(|e| {
             self.guilty = true;
+            self.helper.broken.store(true, Ordering::Release);
             if e.kind() == io::ErrorKind::InvalidData {
                 self.helper.process.end();
             }
@@ -145,7 +165,11 @@ impl Session {
         if fields.len().saturating_add(data.len()) > MAX_QUESTION {
             return Err(Failure::Unavailable);
         }
-        self.timed(|asker, _| asker.ask(tag, fields, data))
+        self.timed(|asker, helper| {
+            asker.ask(tag, fields, data, |section| {
+                section.give(Some(&helper.process.process))
+            })
+        })
     }
 
     /// The next `len` bytes of the last answer's pixels, into `out`. All of
@@ -179,6 +203,13 @@ struct State {
     idle: Vec<Session>,
     /// When the helper was last found in use.
     used: Option<Instant>,
+}
+
+impl State {
+    /// Shared memory of the idle conversations.
+    fn memory(&self) -> usize {
+        self.idle.iter().map(|s| s.asker.window_len()).sum()
+    }
 }
 
 /// What to do when the first helper of a role does not start.
@@ -242,15 +273,16 @@ impl Broker {
         // (Twice: the helper may have ended a moment ago.)
         for _ in 0..2 {
             let helper = match &state.helper {
-                Some(helper) if !helper.process.ended() => helper.clone(),
+                Some(helper) if helper.is_usable() => helper.clone(),
                 _ => {
                     state.idle.clear();
-                    let helper = Helper::start(&self.program, self.role).map_err(|e| {
-                        let here = self.fallback == Fallback::Here && self.starts() == 0;
-                        self.given_up.store(here, Ordering::Release);
-                        (self.on_failure)(self.role, here, &e);
-                        Failure::Unavailable
-                    })?;
+                    let helper =
+                        Helper::start(&sys::where_now(&self.program), self.role).map_err(|e| {
+                            let here = self.fallback == Fallback::Here && self.starts() == 0;
+                            self.given_up.store(here, Ordering::Release);
+                            (self.on_failure)(self.role, here, &e);
+                            Failure::Unavailable
+                        })?;
                     let helper = Arc::new(helper);
                     self.starts.fetch_add(1, Ordering::Relaxed);
                     if state.helper.replace(helper.clone()).is_none() {
@@ -279,13 +311,14 @@ impl Broker {
     ) -> Result<T, Failure> {
         let kept = lock(&self.state).idle.pop();
         let mut session = match kept {
-            Some(session) if !session.helper.process.ended() => session,
+            Some(session) if session.helper.is_usable() => session,
             _ => self.session()?,
         };
         let result = run(&mut session)?;
         let mut state = lock(&self.state);
         state.used = Some(Instant::now());
         if state.idle.len() < KEPT_SESSIONS
+            && state.memory() + session.asker.window_len() <= KEPT_MEMORY
             && state
                 .helper
                 .as_ref()
@@ -337,9 +370,10 @@ impl Broker {
         let Some(helper) = &state.helper else {
             return false;
         };
+        let look = helper.looks.fetch_add(1, Ordering::Relaxed) + 1;
         let hangs = lock(&helper.asked)
             .iter()
-            .any(|(_, asked)| asked.elapsed() > PATIENCE);
+            .any(|(_, asked)| look - asked > PATIENCE);
         if hangs {
             helper.process.end();
         }
@@ -348,7 +382,11 @@ impl Broker {
         if busy {
             state.used = Some(Instant::now());
         }
-        if state.used.is_none_or(|used| used.elapsed() > IDLE) {
+        let unused = state.used.map_or(IDLE, |used| used.elapsed());
+        if unused >= KEPT_FOR {
+            state.idle.clear();
+        }
+        if unused >= IDLE {
             *state = State::default();
         }
         state.helper.is_some()
