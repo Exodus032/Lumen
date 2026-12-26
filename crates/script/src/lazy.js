@@ -8375,7 +8375,9 @@ for (const part of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'p
     get() { const u = N.urlParse(N.docUrl(), null); return u ? u[URLI[part]] : ''; },
     set: part === 'origin' ? undefined : function (v) {
       if (part === 'href') { navigate(N.resolve(String(v)) ?? String(v), false); return; }
-      const h = N.urlSet(N.docUrl(), part, String(v));
+      let h = N.urlSet(N.docUrl(), part, String(v));
+      // (No fragment would be a reload; an empty one stays in the document.)
+      if (part === 'hash' && h && !h.includes('#')) { if (!N.urlParse(N.docUrl(), null)[10]) return; h += '#'; }
       // (Setting the current hash does nothing, not even scroll.)
       if (h && (part !== 'hash' || h !== N.docUrl())) navigate(h, false);
     },

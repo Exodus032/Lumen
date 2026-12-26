@@ -28,6 +28,7 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import unquote
 
 import numpy as np
 from PIL import Image
@@ -179,6 +180,12 @@ def act(browser, steps):
     return ""
 
 
+def same_page(at, url):
+    """Whether `at` is the test `url` (which may give itself a query)."""
+    (path, _, query), (want, _, wanted) = at.partition("?"), url.split("#")[0].partition("?")
+    return unquote(path) == unquote(want) and (not wanted or unquote(query) == unquote(wanted))
+
+
 def harness(browser, test):
     browser.open(BASE + test["url"])
     end = time.monotonic() + (60 if test.get("long") else 10) + 6
@@ -187,6 +194,9 @@ def harness(browser, test):
         got = browser.poll("window.__left?0:window.__wpt||(window.__td&&__td.list.length?__td.take():0)")
         if isinstance(got, str) and got.startswith("{"):
             r = json.loads(got)
+            if not same_page(r["u"], test["url"]):  # still the one before
+                time.sleep(pause)
+                continue
             return {"s": r["s"], "m": r["m"], "t": r["t"]}
         if isinstance(got, str) and got.startswith("["):
             for number, steps in json.loads(got):
@@ -203,7 +213,8 @@ def picture(browser, url, seen):
         return seen[url]
     browser.open(BASE + url if url.startswith("/") else url)
     end = time.monotonic() + 12
-    while browser.poll(READY) != 1:
+    here = f"location.pathname===new URL({json.dumps(url)},location).pathname?{READY}:0" if url.startswith("/") else READY
+    while browser.poll(here) != 1:
         if time.monotonic() > end:
             return None
         time.sleep(0.01)
