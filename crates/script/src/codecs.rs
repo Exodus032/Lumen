@@ -157,24 +157,15 @@ struct Open {
 /// How many stamps are kept: more than a reader's queue holds.
 const MAX_STAMPS: usize = 64;
 
-/// The sound a reader got from a track that script feeds: its timestamps
-/// count from there.
+/// The frames of sound a reader got from a track that script feeds: its
+/// timestamps count from there.
 #[derive(Default)]
-struct Heard {
-    channels: u16,
-    frames: u64,
-}
+struct Heard(u64);
 
 impl Heard {
     fn next(&mut self, block: &AudioBlock) -> i64 {
-        if self.channels != block.channels {
-            *self = Heard {
-                channels: block.channels,
-                frames: 0,
-            };
-        }
-        let at = self.frames * 1_000_000 / u64::from(lumen_common::tracks::AUDIO_RATE);
-        self.frames += block.frames() as u64;
+        let at = self.0 * 1_000_000 / u64::from(lumen_common::tracks::AUDIO_RATE);
+        self.0 += block.frames() as u64;
         at as i64
     }
 }
