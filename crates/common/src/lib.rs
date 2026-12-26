@@ -81,6 +81,7 @@ pub mod media;
 pub mod msg;
 pub mod net;
 pub mod net_error;
+pub mod patience;
 pub mod permissions;
 pub mod planes;
 pub mod prefs;

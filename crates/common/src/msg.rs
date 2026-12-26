@@ -660,6 +660,9 @@ pub struct ValidationMessage {
 /// Shell → engine.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCommand {
+    /// The user does not wait for the script any longer
+    /// ([`EngineEvent::Unresponsive`]).
+    GiveUp,
     /// Fetch the icon of the last [`SiteIconEvent::Wanted`].
     FetchIcon,
     /// The page holds the pointer from now on (`true`), or no more or not:
@@ -1078,6 +1081,9 @@ pub enum EngineEvent {
     },
     /// The user does not.
     BackToSafety,
+    /// A script has been running for long and still does (`true`, repeatedly),
+    /// or is through at last. ([`EngineCommand::GiveUp`] ends it.)
+    Unresponsive(bool),
     /// The icon of a loaded top-level document, again whenever it changes.
     SiteIcon(SiteIconEvent),
     FrameReady(Frame),

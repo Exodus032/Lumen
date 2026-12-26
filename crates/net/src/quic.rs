@@ -744,7 +744,8 @@ pub(crate) fn tls_config(certs: Arc<crate::certs::Verifier>) -> rustls::ClientCo
     config
 }
 
-fn random_bytes<const N: usize>() -> [u8; N] {
+/// From the system's generator.
+pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
     let provider = rustls::crypto::ring::default_provider();
     provider.secure_random.fill(&mut out).expect("system RNG");

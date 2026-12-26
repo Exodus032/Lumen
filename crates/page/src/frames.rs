@@ -1240,6 +1240,8 @@ impl Engine {
             EngineEvent::PdfViewer => {}
             // The warning is answered where its address is in sight.
             EngineEvent::AllowCertificate { .. } | EngineEvent::BackToSafety => {}
+            // (Only a tab's own engine asks.)
+            EngineEvent::Unresponsive(_) => {}
             // Frames do not print on their own (`print_begin` refuses).
             EngineEvent::PrintRequest | EngineEvent::PrintJob(_) => {}
             EngineEvent::Download(request) => self.emit(EngineEvent::Download(request)),

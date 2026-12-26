@@ -94,6 +94,7 @@ pub use crate::certs::Shown as ShownCertificate;
 pub use crate::cookie::CookieIn;
 use crate::cookie::Jar;
 use crate::hsts::Hsts;
+pub use crate::quic::random_bytes;
 
 /// Maximum (decoded) body size of any response: 32 MiB.
 pub const BODY_LIMIT: usize = 32 * 1024 * 1024;
@@ -346,7 +347,10 @@ impl NetFetcher {
                 _ => None,
             };
             let (same_site, created) = match same_site {
-                [same_site, created, ..] => (&[*same_site][..], created.parse().unwrap_or(0)),
+                [same_site, created] => match created.parse::<u64>() {
+                    Ok(created) => (&[*same_site][..], created),
+                    Err(_) => continue,
+                },
                 other => (other, 0),
             };
             let same_site = match same_site {

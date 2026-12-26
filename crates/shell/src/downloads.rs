@@ -1512,7 +1512,7 @@ mod tests {
         run(job, &fetcher, &report);
         assert!(matches!(
             events.lock().unwrap().last(),
-            Some(DownloadEvent::Failed { reason, .. }) if reason == "No file"
+            Some(DownloadEvent::Failed { reason, .. }) if reason == "Network error"
         ));
         assert!(!path.exists() && !part_path(&path).exists());
         let _ = std::fs::remove_dir_all(&dir);

@@ -90,6 +90,8 @@ enum Question {
     Traverse(i32),
     /// "Open <program>?": the address, and when the dialog appeared.
     Launch(String, Instant),
+    /// "Page unresponsive".
+    Unresponsive,
 }
 
 /// The navigation in flight: sent to the engine, not committed yet.
@@ -131,6 +133,9 @@ const TOO_SOON: Duration = Duration::from_millis(500);
 
 /// How long a page may take to say whether its tab may close.
 const CLOSE_WAIT: Duration = Duration::from_millis(1500);
+
+/// Input this recent waits for a script that has run for long.
+const SLOW_INPUT: Duration = Duration::from_secs(20);
 
 /// One tab. While live it owns an engine command channel; the rest is the
 /// snapshot that survives discarding.
@@ -203,6 +208,10 @@ pub struct Tab {
     committed_url: Option<Url>,
     /// That is an error page.
     failed: bool,
+    /// A script of its page runs and runs: whether to ask the user about it.
+    slow: Option<bool>,
+    /// The last click or key for the page.
+    last_input: Option<Instant>,
     /// That document's origin: who the tab is for messages, dialogs and
     /// windows it opens (opaque without a document and for error pages).
     origin: Origin,
@@ -299,6 +308,8 @@ impl Tab {
             committed: false,
             committed_url: None,
             failed: false,
+            slow: None,
+            last_input: None,
             origin: Origin::new_opaque(),
             pending: Pending::None,
             sandbox: Sandbox::NONE,
@@ -432,6 +443,7 @@ impl Tab {
     fn forget_document(&mut self) {
         self.committed_url = None;
         self.failed = false;
+        self.slow = None;
         self.origin = Origin::new_opaque();
         self.pending = Pending::None;
         self.internal = false;
@@ -531,6 +543,17 @@ impl Tab {
             index: popup.moved_to(),
             click: false,
         });
+        true
+    }
+
+    /// "Page unresponsive", if it is and nobody asked yet; whether it asks.
+    fn ask_unresponsive(&mut self) -> bool {
+        if self.slow != Some(true) || self.dialog.is_some() {
+            return false;
+        }
+        self.slow = Some(false);
+        self.dialog = Some(Dialog::unresponsive());
+        self.question = Some(Question::Unresponsive);
         true
     }
 
@@ -1203,6 +1226,8 @@ impl TabManager {
         }
         match t.question.take() {
             None => t.send(EngineCommand::DialogReply(reply)),
+            Some(Question::Unresponsive) if reply.accepted => t.slow = Some(false),
+            Some(Question::Unresponsive) => t.send(EngineCommand::GiveUp),
             Some(_) if !reply.accepted => {}
             Some(Question::Reload(kind)) => {
                 t.remember();
@@ -2093,6 +2118,8 @@ impl TabManager {
                 t.auto_download = false;
                 t.asked_program = false;
                 t.used = true;
+                t.last_input = Some(Instant::now());
+                t.ask_unresponsive();
             }
             t.send(EngineCommand::Input(event));
         }
@@ -2413,6 +2440,21 @@ impl TabManager {
                 t.session.current_mut().nav.origin = Some(origin.clone());
                 t.origin = origin;
                 false
+            }
+            EngineEvent::Unresponsive(true) => {
+                // Asked when the user does something with it.
+                t.slow = Some(true);
+                let waits = t.last_input.is_some_and(|at| now - at < SLOW_INPUT);
+                visible && waits && t.ask_unresponsive()
+            }
+            EngineEvent::Unresponsive(false) => {
+                t.slow = None;
+                let asked = matches!(t.question, Some(Question::Unresponsive));
+                if asked {
+                    t.dialog = None;
+                    t.question = None;
+                }
+                asked
             }
             // (The window's.)
             EngineEvent::AllowCertificate { .. } | EngineEvent::BackToSafety => false,

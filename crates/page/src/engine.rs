@@ -20,6 +20,7 @@ use lumen_common::msg::{
     PrintSettings, SessionEntry, TabId, TabMemory,
 };
 use lumen_common::net::Initiator;
+use lumen_common::patience::{self, Patience};
 use lumen_common::script::{
     DomEvent, EventTarget, Leave, ResourceTiming, ScriptContext, ScriptHost, ViewportInfo, Vital,
 };
@@ -306,6 +307,14 @@ impl Commands {
         let port = CommandPort::on(host, self.line.clone()?);
         self.receive_all();
         Some((port, self.backlog.take().into()))
+    }
+
+    /// Whether the user gave up on the script that runs.
+    fn given_up(&self) -> bool {
+        let mut backlog = self.backlog.borrow_mut();
+        let before = backlog.len();
+        backlog.retain(|cmd| *cmd != EngineCommand::GiveUp);
+        backlog.len() < before
     }
 
     fn pop(&self) -> Option<EngineCommand> {
@@ -654,6 +663,37 @@ pub(crate) struct Engine {
     pub(crate) handed_on: Option<Vec<EngineCommand>>,
     /// The next turn without a command ([`Engine::wanted`]).
     turn_at: Option<Instant>,
+    patience: Option<Rc<dyn Patience>>,
+}
+
+/// Lets the user decide how long a page's script may run.
+struct AskUser {
+    cmds: Rc<Commands>,
+    out: Outbox,
+    prefs: Arc<lumen_common::prefs::EnginePrefs>,
+    asked: Cell<bool>,
+}
+
+impl Patience for AskUser {
+    fn leaving(&self) -> bool {
+        self.cmds.receive_all();
+        self.cmds.superseded() || self.cmds.given_up()
+    }
+
+    fn go_on(&self) -> bool {
+        if !self.prefs.get().ask_when_slow || self.leaving() {
+            return false;
+        }
+        self.asked.set(true);
+        self.out.emit(EngineEvent::Unresponsive(true));
+        true
+    }
+
+    fn done(&self) {
+        if self.asked.replace(false) {
+            self.out.emit(EngineEvent::Unresponsive(false));
+        }
+    }
 }
 
 /// How an engine that stands on its own ended.
@@ -785,7 +825,24 @@ impl Engine {
             asking_frame: None,
             handed_on: None,
             turn_at: None,
+            patience: None,
         }
+    }
+
+    /// [`Self::round`], with whoever decides about its scripts in charge.
+    pub(crate) fn visit(&mut self) -> Option<End> {
+        if self.patience.is_none() && self.frame_parent.is_none() {
+            self.patience = Some(Rc::new(AskUser {
+                cmds: self.cmds.clone(),
+                out: self.out.clone(),
+                prefs: self.services.prefs.clone(),
+                asked: Cell::new(false),
+            }));
+        }
+        let before = patience::set(self.patience.clone());
+        let end = self.round();
+        patience::set(before);
+        end
     }
 
     /// One round of the event loop, if there is something to do: the commands
@@ -793,7 +850,7 @@ impl Engine {
     /// task must not wait another turn per event), then due fetch completions,
     /// tasks, timers, animation frame and the rendering update. Gives how it
     /// ends when the tab is shut down or abandoned.
-    pub(crate) fn visit(&mut self) -> Option<End> {
+    fn round(&mut self) -> Option<End> {
         if self.moved {
             return Some(End::Moved);
         }
@@ -1173,6 +1230,8 @@ impl Engine {
                 }
                 self.abort_load()
             }
+            // (The script is through.)
+            EngineCommand::GiveUp => {}
             // Handled by `serve`.
             EngineCommand::Shutdown | EngineCommand::Discard => {}
             EngineCommand::SetSessionStorage(storage) => self.place.set_session_storage(storage),
@@ -2515,6 +2574,7 @@ impl TurnTrace {
 /// A short name for an engine command (trace output).
 fn command_name(cmd: &EngineCommand) -> &'static str {
     match cmd {
+        EngineCommand::GiveUp => "give-up",
         EngineCommand::Navigate { .. } => "navigate",
         EngineCommand::Input(InputEvent::MouseMove { .. }) => "mousemove",
         EngineCommand::Input(InputEvent::MouseDown { .. }) => "mousedown",

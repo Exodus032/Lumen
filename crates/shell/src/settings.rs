@@ -398,6 +398,7 @@ impl Settings {
             global_privacy_control: self.global_privacy_control,
             throttle_background: self.throttle_background,
             download_pdfs: self.download_pdfs,
+            ask_when_slow: true,
         }
     }
 
@@ -1038,7 +1039,11 @@ mod tests {
     #[test]
     fn defaults_match_phase_3_behaviour() {
         let s = Settings::default();
-        assert_eq!(s.engine_prefs(), Prefs::default());
+        let engine = Prefs {
+            ask_when_slow: true,
+            ..Prefs::default()
+        };
+        assert_eq!(s.engine_prefs(), engine);
         assert_eq!(
             s.discard_policy(),
             (crate::discard::MAX_LIVE, crate::discard::HIDDEN_TIMEOUT)

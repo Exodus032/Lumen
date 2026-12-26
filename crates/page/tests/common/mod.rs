@@ -919,6 +919,7 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::PdfViewer => "PdfViewer",
             EngineEvent::AllowCertificate { .. } => "AllowCertificate",
             EngineEvent::BackToSafety => "BackToSafety",
+            EngineEvent::Unresponsive(_) => "Unresponsive",
             EngineEvent::EvalResult(_) => "EvalResult",
         })
         .collect()

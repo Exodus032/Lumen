@@ -4903,6 +4903,7 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::PdfViewer
         | EngineEvent::AllowCertificate { .. }
         | EngineEvent::BackToSafety
+        | EngineEvent::Unresponsive(_)
         | EngineEvent::Autofill(_)
         // (Handled before: `App::icon_event`.)
         | EngineEvent::SiteIcon(_)

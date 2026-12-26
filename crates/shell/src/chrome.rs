@@ -1512,7 +1512,8 @@ pub fn build_dialog(
             styles: Edges::all(BorderStyle::Solid),
             radii: CornerRadii::uniform(4.0),
         });
-        push_centered(&mut list, text, "Cancel", &fonts.omnibox, c, theme.accent);
+        let label = dialog.decline_label();
+        push_centered(&mut list, text, label, &fonts.omnibox, c, theme.accent);
     }
     list
 }
