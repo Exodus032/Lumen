@@ -519,7 +519,7 @@ impl LayoutTree {
 
     /// Every fragment's parent in painting (index = fragment): top-layer
     /// roots are independent of their DOM ancestors.
-    fn paint_parents(&self, parent: &mut Vec<u32>) {
+    pub fn paint_parents(&self, parent: &mut Vec<u32>) {
         let n = self.fragments.len();
         parent.clear();
         parent.resize(n, NO_PARENT);
@@ -672,7 +672,7 @@ impl LayoutTree {
 
     /// The bounds of `rect`, in fragment `i`'s layout coordinates, as
     /// painted.
-    fn painted_in(&self, i: usize, rect: &Rect, geometry: &GeometryTables) -> Rect {
+    pub fn painted_in(&self, i: usize, rect: &Rect, geometry: &GeometryTables) -> Rect {
         let (axis, planes) = geometry.maps(self);
         let shifts = geometry.shifts.get_or_init(|| self.scroll_shifts());
         let rect = match axis {
@@ -921,8 +921,23 @@ impl LayoutTree {
         style: Option<&Arc<ComputedStyle>>,
         geometry: &GeometryTables,
     ) -> Option<(EdgeSizes, EdgeSizes)> {
-        use crate::style::{LengthPercentage as Lp, LengthPercentageAuto as Lpa};
         let i = self.own_fragment(node, style, geometry)?;
+        let id = FragmentId(i as u32);
+        let parent = || {
+            self.fragments[..i]
+                .iter()
+                .rposition(|a| a.children.contains(&id))
+        };
+        let p = &self.fragments[i].style.padding;
+        let px = |v| matches!(v, crate::style::LengthPercentage::Px(_));
+        let relative = ![p.top, p.right, p.bottom, p.left].into_iter().all(px);
+        Some(self.used_edges_in(i, relative.then(parent).flatten()))
+    }
+
+    /// [`Self::used_edges`] of fragment `i`; `parent` holds it, needed for
+    /// relative paddings.
+    pub(crate) fn used_edges_in(&self, i: usize, parent: Option<usize>) -> (EdgeSizes, EdgeSizes) {
+        use crate::style::{LengthPercentage as Lp, LengthPercentageAuto as Lpa};
         let f = &self.fragments[i];
         let m = &f.style.margin;
         let margin = |spec: Lpa, used: f32| match spec {
@@ -936,20 +951,10 @@ impl LayoutTree {
             margin(m.left, f.margin.left),
         );
         let p = &f.style.padding;
-        let relative = |v: Lp| !matches!(v, Lp::Px(_));
-        let basis = [p.top, p.right, p.bottom, p.left]
-            .into_iter()
-            .any(relative)
-            .then(|| {
-                self.fragments[..i]
-                    .iter()
-                    .rposition(|a| a.children.iter().any(|c| c.index() == i))
-            })
-            .flatten()
-            .map(|a| {
-                let a = &self.fragments[a];
-                a.exact_rect().width - a.border.horizontal() - a.padding.horizontal()
-            });
+        let basis = parent.map(|a| {
+            let a = &self.fragments[a];
+            a.exact_rect().width - a.border.horizontal() - a.padding.horizontal()
+        });
         // The fragment's padding is snapped; the value it came from is
         // within a pixel (a table cell's or a control's own is not).
         let padding = |spec: Lp, used: f32| {
@@ -958,7 +963,8 @@ impl LayoutTree {
                 (v, Some(b)) => layout_unit(v.resolve(b)),
                 _ => return used,
             };
-            if (exact - used).abs() < 1.01 {
+            // (A cell's box moves its contents down with more of it.)
+            if (exact - used).abs() < 1.01 || f.style.display == Display::TableCell {
                 exact
             } else {
                 used
@@ -970,7 +976,7 @@ impl LayoutTree {
             padding(p.bottom, f.padding.bottom),
             padding(p.left, f.padding.left),
         );
-        Some((margin, padding))
+        (margin, padding)
     }
 
     /// The map from the layout coordinates of `node`'s first fragment to
@@ -1793,7 +1799,7 @@ pub struct ScrollScratch {
 }
 
 /// Sentinel parent index for the root and for top-layer roots.
-const NO_PARENT: u32 = u32::MAX;
+pub(crate) const NO_PARENT: u32 = u32::MAX;
 
 /// Reused buffers for [`LayoutTree::hit_test_at`]'s paint-order walk: parent
 /// links, the painting order, the per-fragment inner-scroll shifts and a
@@ -2236,7 +2242,7 @@ pub fn inner_radii(
 /// Which clip chain a fragment's ancestors use (paint's `child_clip` /
 /// `abs_clip` / `fixed_clip`).
 #[derive(Clone, Copy)]
-enum ClipRoute {
+pub(crate) enum ClipRoute {
     /// `position: static`/`relative`/`sticky`: every clipping ancestor.
     Normal,
     /// `position: absolute`: only ancestors at or above the containing
@@ -2247,7 +2253,7 @@ enum ClipRoute {
 }
 
 impl ClipRoute {
-    fn of(style: &ComputedStyle) -> ClipRoute {
+    pub(crate) fn of(style: &ComputedStyle) -> ClipRoute {
         match style.position {
             Position::Fixed => ClipRoute::Fixed,
             Position::Absolute => ClipRoute::Absolute,
@@ -2257,7 +2263,7 @@ impl ClipRoute {
 
     /// The route from the ancestor with `style` on: that ancestor's own, once
     /// it is (or contains) the fragment's containing block.
-    fn above(self, style: &ComputedStyle) -> ClipRoute {
+    pub(crate) fn above(self, style: &ComputedStyle) -> ClipRoute {
         match self.clips(style) {
             true => ClipRoute::of(style),
             false => self,
@@ -2265,7 +2271,7 @@ impl ClipRoute {
     }
 
     /// Whether this ancestor's `overflow` clip applies to the fragment.
-    fn clips(self, style: &ComputedStyle) -> bool {
+    pub(crate) fn clips(self, style: &ComputedStyle) -> bool {
         match self {
             ClipRoute::Normal => true,
             ClipRoute::Absolute => {
@@ -2640,6 +2646,15 @@ impl GeometryTables {
             (axis, planes)
         });
         (axis.as_deref(), planes.as_ref())
+    }
+
+    /// What stays known when only values of `transform` change.
+    pub fn transformed(self) -> GeometryTables {
+        GeometryTables {
+            shifts: self.shifts,
+            fixed: self.fixed,
+            ..GeometryTables::default()
+        }
     }
 
     /// [`Self::planes`], kept.

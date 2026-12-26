@@ -484,6 +484,8 @@ pub(crate) struct Anim {
     pub scripted: bool,
     /// What its keyframes animate (`None`: not looked at yet).
     pub effect: Option<Effect>,
+    /// There are no keyframes of its name: nothing to show.
+    pub empty: bool,
     /// Driven by scrolling: `position` replaces the clock.
     pub drive: Option<Arc<Drive>>,
     /// How far along the range of its timeline (0 to 1 inside it).
@@ -580,6 +582,7 @@ impl Anim {
             paused: run.paused.then_some(0.0),
             scripted: false,
             effect: None,
+            empty: false,
             drive: run.drive.clone(),
             position: None,
         }
@@ -1168,15 +1171,6 @@ impl Motion {
                 layout: true,
                 transform: None,
             });
-            let effect = match node.pseudo {
-                None => effect,
-                // (The page looks where the element is, not its
-                // pseudo-element: one that moves may show anywhere.)
-                Some(_) => Effect {
-                    layout: true,
-                    ..effect
-                },
-            };
             match out.iter_mut().rev().find(|t| t.node == node.node) {
                 Some(t) => {
                     let mut all = Effect {
@@ -1184,6 +1178,7 @@ impl Motion {
                         transform: t.transform,
                     };
                     all.add(effect);
+                    t.pseudo &= node.pseudo.is_some();
                     (t.layout, t.transform) = (all.layout, all.transform);
                     t.from = t.from.min(span.0);
                     t.fresh |= fresh;
@@ -1194,6 +1189,7 @@ impl Motion {
                 }
                 None => out.push(MotionTarget {
                     node: node.node,
+                    pseudo: node.pseudo.is_some(),
                     layout: effect.layout,
                     transform: effect.transform,
                     from: span.0,
@@ -1212,7 +1208,7 @@ impl Motion {
         nodes.dedup();
         for node in nodes {
             let runs = self.anims.get(&node).into_iter().flatten();
-            for a in runs.filter(|a| a.drive.is_none() && a.paused.is_none()) {
+            for a in runs.filter(|a| a.drive.is_none() && a.paused.is_none() && !a.empty) {
                 add(node, a.effect, a.span(), false);
             }
             let list = self.trans.get(&node).into_iter().flatten();
@@ -1232,6 +1228,22 @@ impl Motion {
     pub(crate) fn forget_effects(&mut self) {
         for a in self.anims.values_mut().flatten() {
             a.effect = None;
+            a.empty = false;
+        }
+    }
+
+    /// Whether the node has an animation not looked at yet that `is` one
+    /// without keyframes, by name.
+    pub(crate) fn has_empty(&self, node: Subject, is: &impl Fn(&str) -> bool) -> bool {
+        let runs = self.anims.get(&node).into_iter().flatten();
+        runs.into_iter()
+            .any(|a| a.effect.is_none() && !a.empty && is(&a.name))
+    }
+
+    /// Remember which.
+    pub(crate) fn set_empty(&mut self, node: Subject, is: &impl Fn(&str) -> bool) {
+        for a in self.anims.get_mut(&node).into_iter().flatten() {
+            a.empty = is(&a.name);
         }
     }
 
@@ -1917,6 +1929,7 @@ mod tests {
             paused: None,
             scripted: false,
             effect: None,
+            empty: false,
             drive: None,
             position: None,
         }

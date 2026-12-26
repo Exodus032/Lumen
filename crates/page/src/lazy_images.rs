@@ -31,6 +31,10 @@ impl LazyImages {
         self.seen = None;
     }
 
+    pub(crate) fn waits_for(&self, any: impl Fn(NodeId) -> bool) -> bool {
+        self.waiting.iter().any(|&img| any(img))
+    }
+
     pub(crate) fn forget(&mut self, node: NodeId) {
         self.waiting.remove(&node);
         self.near.remove(&node);
