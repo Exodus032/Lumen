@@ -129,6 +129,19 @@ fn page(html: &str) {
     }
 }
 
+/// Each level more than doubled the work.
+#[test]
+fn grids_in_subgrids_in_grids_are_quick() {
+    let style = "<style>.g { display: grid } .s { grid-column: 2 / span 3; display: grid; \
+                 grid-template-columns: subgrid }</style>";
+    let start = std::time::Instant::now();
+    page(&format!(
+        "{style}{}",
+        "<div class=g><div class=s>x".repeat(24)
+    ));
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
 lumen_damage::checks! {
     pages => Check::texts(&[PAGE])
         .words(WORDS)

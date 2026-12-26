@@ -105,6 +105,15 @@ pub(crate) struct RubyColumn {
     pub break_after: bool,
 }
 
+/// What a box is asked for while a grid sizes its tracks with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sizing {
+    /// How wide it wants to be; heights do not matter.
+    Columns,
+    /// How large it gets, but not where its contents go.
+    Rows,
+}
+
 #[derive(Debug)]
 pub(crate) struct BoxNode {
     pub kind: BoxKind,
@@ -136,6 +145,8 @@ pub(crate) struct BoxNode {
     /// Some computation returned out-of-flow descendants it does not
     /// contain: never recorded.
     pub escapes: bool,
+    /// The tracks of a grid are being sized with it ([`crate::subgrid`]).
+    pub sizing: Option<Sizing>,
     /// A ruby column: the annotation is its first child, or its last one
     /// under the base.
     pub ruby: Option<RubyColumn>,
@@ -168,6 +179,7 @@ impl BoxNode {
             calls: (NO_CALL, NO_CALL),
             in_context: false,
             escapes: false,
+            sizing: None,
             ruby: None,
             counters_cross: false,
         }
@@ -377,6 +389,14 @@ impl BoxTree {
             if inputs.run_mode == RunMode::ComputeSize {
                 return LayoutOutput::from_outer_size(own.size);
             }
+        }
+        match node.sizing {
+            Some(Sizing::Columns) if let Some(width) = inputs.known_dimensions.width => {
+                let height = inputs.known_dimensions.height.unwrap_or(0.0);
+                return LayoutOutput::from_outer_size(taffy::Size { width, height });
+            }
+            Some(_) => inputs.run_mode = RunMode::ComputeSize,
+            None => {}
         }
         let in_context = ctx.is_some();
         compute_cached_layout(self, id, inputs, |tree, id, inputs| {
