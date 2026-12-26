@@ -4119,6 +4119,39 @@ fn sort_matches(buf: &mut Vec<(u32, u32)>, rules: &Rules<'_>) {
 // Custom properties and var() substitution
 // ---------------------------------------------------------------------------
 
+/// The last declaration of each custom property, in order of the first ones.
+#[derive(Default)]
+struct CustomWinners<'a> {
+    list: Vec<&'a CustomDecl>,
+    /// Name → place in `list`, once that is long: a design system's root has
+    /// a thousand.
+    places: HashMap<&'a str, usize>,
+}
+
+impl<'a> CustomWinners<'a> {
+    fn put(&mut self, d: &'a CustomDecl) {
+        const SHORT: usize = 12;
+        let found = if self.list.len() < SHORT {
+            self.list.iter().position(|w| w.name == d.name)
+        } else {
+            if self.places.is_empty() {
+                let places = self.list.iter().enumerate();
+                self.places.extend(places.map(|(i, w)| (&*w.name, i)));
+            }
+            self.places.get(&*d.name).copied()
+        };
+        match found {
+            Some(i) => self.list[i] = d,
+            None => {
+                if !self.places.is_empty() {
+                    self.places.insert(&d.name, self.list.len());
+                }
+                self.list.push(d);
+            }
+        }
+    }
+}
+
 fn compute_customs(
     parent: &Arc<CustomMap>,
     matched: &[Matched<'_>],
@@ -4127,13 +4160,10 @@ fn compute_customs(
 ) -> Arc<CustomMap> {
     // Cascade: normal declarations in order, then important ones in reverse
     // (origin and layer order reversed, so UA/layer winners come last).
-    let mut winners: Vec<&CustomDecl> = Vec::new();
+    let mut winners = CustomWinners::default();
     for m in matched {
         for d in m.block.customs.iter().filter(|d| !d.important) {
-            match winners.iter_mut().find(|w| w.name == d.name) {
-                Some(w) => *w = d,
-                None => winners.push(d),
-            }
+            winners.put(d);
         }
     }
     // Important: reverse origin order, unlayered before layers (loses), the
@@ -4141,10 +4171,7 @@ fn compute_customs(
     for origin in (0..=2u8).rev() {
         for m in important_order(matched, origin) {
             for d in m.block.customs.iter().filter(|d| d.important) {
-                match winners.iter_mut().find(|w| w.name == d.name) {
-                    Some(w) => *w = d,
-                    None => winners.push(d),
-                }
+                winners.put(d);
             }
         }
     }
@@ -4152,6 +4179,7 @@ fn compute_customs(
     let resets = reset
         .iter()
         .any(|(name, init)| parent.get(name) != init.as_ref());
+    let winners = winners.list;
     if winners.is_empty() && !resets {
         return parent.clone();
     }
@@ -8313,7 +8341,8 @@ mod tests {
         let base = Url::parse("https://example.com/").unwrap();
         let sheets = vec![engine.parse_stylesheet(
             ":is(.a .b > .c:has(.d)) { padding-left: 5px } \
-             :is(.a .b > .c:has(.d))::after { content: 'x' }",
+             :is(.a .b > .c:has(.d))::after { content: 'x' } \
+             :is(.p:not(:has(.x > .e)) > .c) { margin-left: 7px }",
             &base,
             &[],
         )];
@@ -8365,6 +8394,21 @@ mod tests {
         put(&mut doc, &mut map, c, "d");
         assert_eq!(map.get(c).unwrap().padding.left, LengthPercentage::Px(5.0));
         assert!(map.pseudo(c, PseudoElement::After).is_some());
+        // So is a class of what the `:has()` looks for.
+        let mut class = |element: NodeId, class: &str| {
+            doc.set_attribute(element, "class", class);
+            styled();
+            let changes = doc.take_changes();
+            engine.restyle(&input(&doc, &sheets, &media), &mut map, &changes);
+            assert!(styled() < 10, "no whole-document restyle");
+            map.get(c).unwrap().margin.left.clone()
+        };
+        let none = class(others[50], "x");
+        let set = class(b, "b p");
+        assert_ne!(none, set);
+        assert_eq!(class(others[50], "x other"), set);
+        let inside = others[51];
+        assert_eq!(class(inside, "e"), set);
     }
 
     #[test]

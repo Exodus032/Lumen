@@ -264,9 +264,7 @@ impl Camera<'_> {
                 image: Arc::new(image),
             });
         }
-        let i = self
-            .layout
-            .own_fragment(node, Some(style), &self.geometry)?;
+        let i = self.layout.own_fragment(node, Some(style), self.geometry)?;
         let rect = self.layout.fragments[i].rect;
         let exact = self.layout.element_rect(i);
         let size = exact.size();

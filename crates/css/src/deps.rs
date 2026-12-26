@@ -198,7 +198,7 @@ impl Changed {
         s.compounds = sel
             .compounds
             .iter()
-            .map(|c| c.iter().filter(|x| !self.tested_by(x)).cloned().collect())
+            .map(|c| without(c, &|x| self.tested_by(x)).into())
             .collect();
         s
     }
@@ -244,17 +244,23 @@ fn structural(s: &Simple) -> bool {
 }
 
 /// `compound` without its [`structural`] simple selectors: what it matched
-/// before a child list change and what it matches after also matches this. Of
-/// an `:is()` that has one inside, the subjects of its selectors stay (GitHub's
-/// `:is(.a .b > .c:has(.d))::after` would else be about every element).
+/// before a child list change and what it matches after also matches this.
 fn settled(compound: &[Simple]) -> Vec<Simple> {
+    without(compound, &structural)
+}
+
+/// `compound` without the simple selectors that `may_change`: what it matched
+/// before a change and what it matches after also matches this. Of an `:is()`
+/// that has one inside, the subjects of its selectors stay (GitHub's
+/// `:is(.a .b > .c:has(.d))::after` would else be about every element).
+fn without(compound: &[Simple], may_change: &dyn Fn(&Simple) -> bool) -> Vec<Simple> {
     let relaxed = |s: &Simple| match s {
-        s if !structural(s) => Some(s.clone()),
+        s if !may_change(s) => Some(s.clone()),
         Simple::Is(list) => {
             let list: Vec<Selector> = list
                 .iter()
                 .map(|sel| Selector {
-                    compounds: Box::new([settled(&sel.compounds[0]).into()]),
+                    compounds: Box::new([without(&sel.compounds[0], may_change).into()]),
                     combinators: Box::default(),
                     ..sel.clone()
                 })

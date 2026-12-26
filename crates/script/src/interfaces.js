@@ -1576,7 +1576,7 @@ function reown(w, newId) {
   registry.register(w, t);
   N.wrap(newId);
   table.set(newId, { s: w, r: new WeakRef(w), t });
-  I.dirty();
+  I.dirty(newId);
   if (w[LS]) listenerIds.add(newId);
   N.markAdopted(w);
 }

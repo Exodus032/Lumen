@@ -243,6 +243,8 @@ pub(crate) struct DocState {
     /// Derived geometry of `layout` for script queries; reset whenever its
     /// fragments or scroll state change ([`Self::geometry_changed`]).
     pub(crate) geometry: GeometryTables,
+    /// See [`Self::snap_areas`]; of the same layout and styles.
+    pub(crate) snap_areas: std::cell::OnceCell<Vec<(u32, Option<NodeId>)>>,
     pub images: ImageMap,
     /// Media surfaces of this document's `<video>`/`<audio>` elements
     /// (attached and detached by script, fed to layout).
@@ -720,6 +722,7 @@ impl DocState {
             media,
             layout: LayoutTree::default(),
             geometry: GeometryTables::default(),
+            snap_areas: Default::default(),
             // Pre-decoded images (image documents) are kept as they are.
             image_srcs: HashMap::new(),
             images,
@@ -1168,6 +1171,7 @@ impl DocState {
     /// repaint for paint-only changes, move transformed boxes, relayout the
     /// changed subtrees otherwise.
     fn apply_style_damage(&mut self, damage: StyleDamage) {
+        self.snap_areas.take();
         let Some(mut changes) = self.styles.take_changes() else {
             // A style engine that does not say what changed.
             if damage != StyleDamage::None {
@@ -1494,6 +1498,7 @@ impl DocState {
     /// geometry is recomputed on the next query.
     pub(crate) fn geometry_changed(&mut self) {
         self.geometry = GeometryTables::default();
+        self.snap_areas.take();
         self.lazy_images.moved();
         self.motion_plan.stale = true;
     }
