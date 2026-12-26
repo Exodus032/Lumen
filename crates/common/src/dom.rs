@@ -497,6 +497,51 @@ pub enum QuirksMode {
     Quirks,
 }
 
+/// What selectors can name in some subtrees ([`name_key`]): tags, ids,
+/// classes and attributes; `None`: too many to tell.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Names(pub Option<Vec<u64>>);
+
+impl Names {
+    /// More different ones are not worth a look.
+    const MAX: usize = 256;
+
+    fn add(&mut self, key: u64) {
+        if let Some(all) = &mut self.0
+            && !all.contains(&key)
+        {
+            if all.len() == Self::MAX {
+                self.0 = None;
+            } else {
+                all.push(key);
+            }
+        }
+    }
+
+    fn add_all(&mut self, other: Names) {
+        match other.0 {
+            Some(all) => all.into_iter().for_each(|key| self.add(key)),
+            None => self.0 = None,
+        }
+    }
+}
+
+/// The kinds of names [`name_key`] knows.
+pub const NAME_TAG: u8 = b'<';
+pub const NAME_ID: u8 = b'#';
+pub const NAME_CLASS: u8 = b'.';
+pub const NAME_ATTRIBUTE: u8 = b'[';
+
+/// A hash of a name of an element (ASCII case-folded: a collision or a case
+/// mismatch only makes more elements look alike).
+pub fn name_key(kind: u8, name: &str) -> u64 {
+    // FNV-1a.
+    let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    hash ^ u64::from(kind).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
 /// One recorded mutation (see [`Document::set_change_tracking`]). Entries are
 /// coarse on purpose: consumers re-derive what they need from the current
 /// tree (the log never holds removed subtrees, and old values only of
@@ -509,9 +554,13 @@ pub enum DomChange {
     /// Children of `parent` were inserted, removed or reordered (includes
     /// text merged by [`Document::append_text`] into a new node).
     Children { parent: NodeId },
+    /// An element that left `parent`: recorded right after its `Children`
+    /// entry. (Several in a row share both entries.)
+    Removed { parent: NodeId, names: Names },
     /// Texts or comments among the children of `parent` were, and no
-    /// element: no selector but `:empty` tells the difference.
-    Texts { parent: NodeId },
+    /// element: no selector but `:empty` tells the difference. `was_empty`:
+    /// whether it matched `parent` before.
+    Texts { parent: NodeId, was_empty: bool },
     /// `node` (with its whole subtree) was just inserted into a connected
     /// parent by [`Document::append_child`] or [`Document::insert_before`];
     /// always recorded right after that parent's `Children` or `Texts` entry. Lets
@@ -528,7 +577,8 @@ pub enum DomChange {
         old: Option<Box<str>>,
     },
     /// The data of text node `node` changed.
-    Text { node: NodeId },
+    /// (`was_empty`: its parent matched `:empty` before).
+    Text { node: NodeId, was_empty: bool },
     /// State flags of `element` toggled; `changed` holds the flipped flags.
     State {
         element: NodeId,
@@ -1168,17 +1218,65 @@ impl Document {
         }
     }
 
-    /// Note that `child` came to or left the children of `parent`.
-    fn record_child(&mut self, parent: NodeId, child: NodeId) {
+    /// Note that `child` came to or left the children of `parent`, which
+    /// matched `:empty` before if `was_empty`.
+    fn record_child(&mut self, parent: NodeId, child: NodeId, was_empty: bool) {
         let text = matches!(
             self.nodes[child.index()].data,
             NodeData::Text(_) | NodeData::Comment(_)
         );
         self.record(if text {
-            DomChange::Texts { parent }
+            DomChange::Texts { parent, was_empty }
         } else {
             DomChange::Children { parent }
         });
+    }
+
+    /// Note that `child`, which has just been unlinked, left `parent`.
+    fn record_removal(&mut self, parent: NodeId, child: NodeId, was_empty: bool) {
+        if self.changes.is_none()
+            || !self.nodes[child.index()].is_element()
+            || !self.is_connected(parent)
+        {
+            self.record_child(parent, child, was_empty);
+            return;
+        }
+        let left = self.names_in(child);
+        if let Some(log) = &mut self.changes
+            && let Some(DomChange::Removed { parent: p, names }) = log.changes.last_mut()
+            && *p == parent
+        {
+            names.add_all(left);
+            self.tree_version += 1;
+            return;
+        }
+        self.record(DomChange::Children { parent });
+        self.record(DomChange::Removed {
+            parent,
+            names: left,
+        });
+    }
+
+    /// What selectors can name in the subtree of `root`.
+    pub fn names_in(&self, root: NodeId) -> Names {
+        let mut names = Names(Some(Vec::new()));
+        for id in std::iter::once(root).chain(self.descendants(root)) {
+            let Some(el) = self.element(id) else { continue };
+            names.add(name_key(NAME_TAG, &el.name));
+            for a in &el.attrs {
+                names.add(name_key(NAME_ATTRIBUTE, &a.name));
+            }
+            if let Some(id) = el.id() {
+                names.add(name_key(NAME_ID, id));
+            }
+            for class in el.classes() {
+                names.add(name_key(NAME_CLASS, class));
+            }
+            if names.0.is_none() {
+                break;
+            }
+        }
+        names
     }
 
     fn record(&mut self, change: DomChange) {
@@ -1192,11 +1290,13 @@ impl Document {
             return;
         }
         let subject = match &change {
-            DomChange::Children { parent } | DomChange::Texts { parent } => Some(*parent),
+            DomChange::Children { parent }
+            | DomChange::Removed { parent, .. }
+            | DomChange::Texts { parent, .. } => Some(*parent),
             DomChange::Attribute { element, .. } | DomChange::State { element, .. } => {
                 Some(*element)
             }
-            DomChange::Text { node } | DomChange::Inserted { node } => Some(*node),
+            DomChange::Text { node, .. } | DomChange::Inserted { node } => Some(*node),
             DomChange::Recycled { .. } => None,
         };
         if subject.is_some_and(|id| !self.is_connected(id)) {
@@ -1418,12 +1518,30 @@ impl Document {
         self.create_node(NodeData::Text(text.into()))
     }
 
+    /// Whether `id` matches `:empty`: it has neither elements nor text.
+    pub fn holds_nothing(&self, id: NodeId) -> bool {
+        self.nothing_but(id, NodeId::ROOT)
+    }
+
+    /// [`Self::holds_nothing`], but for its child `other`.
+    fn nothing_but(&self, id: NodeId, other: NodeId) -> bool {
+        self.children(id).all(|c| {
+            c == other
+                || match &self.nodes[c.index()].data {
+                    NodeData::Text(t) => t.is_empty(),
+                    NodeData::Element(_) => false,
+                    _ => true,
+                }
+        })
+    }
+
     /// Append `child` as last child of `parent`, detaching it first if needed.
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
         assert_ne!(parent, child, "cannot append a node to itself");
         self.revive(parent);
         self.revive(child);
         self.detach(child);
+        let was_empty = self.changes.is_some() && self.holds_nothing(parent);
         let last = self.nodes[parent.index()].last_child;
         {
             let c = &mut self.nodes[child.index()];
@@ -1436,7 +1554,7 @@ impl Document {
             None => self.nodes[parent.index()].first_child = Some(child),
         }
         self.nodes[parent.index()].last_child = Some(child);
-        self.record_child(parent, child);
+        self.record_child(parent, child, was_empty);
         self.record(DomChange::Inserted { node: child });
     }
 
@@ -1452,6 +1570,7 @@ impl Document {
         self.revive(parent);
         self.revive(child);
         self.detach(child);
+        let was_empty = self.changes.is_some() && self.holds_nothing(parent);
         let prev = self.nodes[reference.index()].prev_sibling;
         {
             let c = &mut self.nodes[child.index()];
@@ -1464,7 +1583,7 @@ impl Document {
             Some(p) => self.nodes[p.index()].next_sibling = Some(child),
             None => self.nodes[parent.index()].first_child = Some(child),
         }
-        self.record_child(parent, child);
+        self.record_child(parent, child, was_empty);
         self.record(DomChange::Inserted { node: child });
     }
 
@@ -1499,6 +1618,7 @@ impl Document {
             (n.parent, n.prev_sibling, n.next_sibling)
         };
         let Some(parent) = parent else { return };
+        let was_empty = self.changes.is_some() && self.holds_nothing(parent);
         match prev {
             Some(p) => self.nodes[p.index()].next_sibling = next,
             None => self.nodes[parent.index()].first_child = next,
@@ -1511,7 +1631,7 @@ impl Document {
         n.parent = None;
         n.prev_sibling = None;
         n.next_sibling = None;
-        self.record_child(parent, node);
+        self.record_removal(parent, node, was_empty);
     }
 
     /// Detach all children of `parent` (e.g. `textContent`/`innerHTML` setters).
@@ -1527,8 +1647,13 @@ impl Document {
         if let Some(last) = self.nodes[parent.index()].last_child
             && let NodeData::Text(t) = &mut self.nodes[last.index()].data
         {
+            let blank = t.is_empty();
             t.push_str(text);
-            self.record(DomChange::Text { node: last });
+            let was_empty = blank && self.nothing_but(parent, last);
+            self.record(DomChange::Text {
+                node: last,
+                was_empty,
+            });
             return last;
         }
         let id = self.create_text(text);
@@ -1539,8 +1664,14 @@ impl Document {
     /// Replace the data of text node `id` (no-op for other node kinds).
     pub fn set_text(&mut self, id: NodeId, text: impl Into<String>) {
         if let NodeData::Text(t) = &mut self.nodes[id.index()].data {
+            let blank = t.is_empty();
             *t = text.into();
-            self.record(DomChange::Text { node: id });
+            let parent = self.nodes[id.index()].parent;
+            let was_empty = blank && parent.is_some_and(|p| self.nothing_but(p, id));
+            self.record(DomChange::Text {
+                node: id,
+                was_empty,
+            });
         }
     }
 
@@ -2937,8 +3068,15 @@ mod tests {
                     name: "class".into(),
                     old: None,
                 },
-                DomChange::Text { node: t },
+                DomChange::Text {
+                    node: t,
+                    was_empty: false
+                },
                 DomChange::Children { parent: body },
+                DomChange::Removed {
+                    parent: body,
+                    names: d.names_in(c)
+                },
                 DomChange::Children { parent: body },
                 DomChange::Inserted { node: c },
             ]

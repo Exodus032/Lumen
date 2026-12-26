@@ -27,13 +27,15 @@ use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 
 use lumen_common::dom::{
-    ChangeLog, Document, DomChange, ElementData, ElementState, Namespace, NodeId,
+    ChangeLog, Document, DomChange, ElementData, ElementState, NAME_ATTRIBUTE as F_ATTR,
+    NAME_CLASS as F_CLASS, NAME_ID as F_ID, NAME_TAG as F_TAG, Names, Namespace, NodeId,
+    name_key as feature,
 };
 use lumen_common::style::{PseudoElement, StyleMap};
 
 use crate::grid::{GridLineSpec, TrackList};
 use crate::hints::{HINT_ATTRS, SVG_HINT_ATTRS, TABLE_CELL_HINT_ATTRS};
-use crate::index::{PreHashed, key};
+use crate::index::PreHashed;
 use crate::properties::Value;
 use crate::selectors::{AttrSel, Combinator, MatchCtx, Selector, Simple, attr_value_matches};
 use crate::sheet::{Sheet, StyleRule};
@@ -58,18 +60,6 @@ pub(crate) mod pos {
     /// All of `E`'s siblings themselves (`:nth-child(… of S)` in a subject
     /// compound: only the siblings' own matching changes).
     pub const ALLSIB_SELF: u8 = 1 << 6;
-}
-
-/// Feature kinds of [`feature`].
-const F_TAG: u8 = b'<';
-const F_ID: u8 = b'#';
-const F_CLASS: u8 = b'.';
-const F_ATTR: u8 = b'[';
-
-/// Hash of an element feature (ASCII case-folded: a collision or a case
-/// mismatch only checks more elements).
-fn feature(kind: u8, name: &str) -> u64 {
-    key(name, true) ^ u64::from(kind).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 /// Necessary features of a subject compound: an element it matches has at
@@ -718,6 +708,20 @@ pub(crate) struct Deps {
     /// Subjects of selectors with `:has()` in their subject compound (the
     /// possible anchors).
     pub has_subjects: Targets,
+    /// What an element has to have, one of these, for its coming or going
+    /// to matter to the `:has()`s of a selector (by rule and selector);
+    /// `None`: any may.
+    has_needs: HashMap<(u32, u32), Option<Vec<u64>>>,
+}
+
+/// What the subject of `sel`, an argument of `:has()`, has to have. Without
+/// sibling relations only what comes or goes itself can begin or cease to
+/// match: everything else keeps its ancestors.
+fn has_needs(sel: &Selector) -> Option<Vec<u64>> {
+    let siblings = sel.combinators.iter().any(|c| c.is_sibling())
+        || sel.compounds.iter().flatten().any(structural);
+    let features = subject_features(&sel.compounds[0]).filter(|_| !siblings)?;
+    Some(features.into_iter().map(|(f, _)| f).collect())
 }
 
 impl Deps {
@@ -791,7 +795,20 @@ impl Deps {
         self.structural_self_targets.finish();
         self.has_subjects.finish();
         self.structural_has_anc.shrink_to_fit();
+        self.has_needs.shrink_to_fit();
         self.attr_tests.shrink_to_fit();
+    }
+
+    /// Whether elements named so can matter to the `:has()`s of `r` when they
+    /// come or go.
+    fn has_minds(&self, r: &SelRef, names: Option<&Names>) -> bool {
+        let Some(Names(Some(names))) = names else {
+            return true;
+        };
+        match self.has_needs.get(&(r.rule, r.sel)) {
+            Some(Some(needs)) => needs.iter().any(|f| names.contains(f)),
+            _ => true,
+        }
     }
 
     /// Whether every attribute selector on `name` gives `el` the same
@@ -1038,6 +1055,16 @@ impl Deps {
             }
             Simple::Has(list) => {
                 self.has = true;
+                let needs = self
+                    .has_needs
+                    .entry((subject.rule, subject.sel))
+                    .or_insert_with(|| Some(Vec::new()));
+                for s in list.iter() {
+                    *needs = needs.take().and_then(|mut all| {
+                        all.extend(has_needs(s)?);
+                        Some(all)
+                    });
+                }
                 if p == pos::SELF {
                     self.has_subjects.add(subject, false, SelRef::ANY);
                     for s in list.iter() {
@@ -1222,12 +1249,24 @@ impl<'a> Marker<'a> {
     }
 
     /// Whether `hit` can affect element `n`.
-    fn hits(&self, n: NodeId, el: &ElementData, hit: &Hit<'_>, cache: &mut RelaxCache) -> bool {
+    /// `came`: only for the `:has()`s that mind that such elements came or
+    /// went.
+    fn hits(
+        &self,
+        n: NodeId,
+        el: &ElementData,
+        hit: &Hit<'_>,
+        came: Option<&Names>,
+        cache: &mut RelaxCache,
+    ) -> bool {
         for (ti, t) in hit.targets.iter().enumerate() {
             if hit.active.get(ti) == Some(&false) {
                 continue;
             }
             let mut check = |r: &SelRef| {
+                if came.is_some() && !t.sheet.deps.has_minds(r, came) {
+                    return false;
+                }
                 if r.struct_check {
                     let sel = cache.relaxed(t.sheet, r, true, &self.changed);
                     return sel.is_none_or(|sel| self.mctx.matches(sel, n));
@@ -1296,7 +1335,7 @@ impl<'a> Marker<'a> {
         for n in first.into_iter().chain(doc.descendants(root)) {
             if let Some(el) = doc.element(n)
                 && self.marks[n.index()] & D_SELF == 0
-                && self.hits(n, el, hit, cache)
+                && self.hits(n, el, hit, None, cache)
             {
                 self.marks[n.index()] |= D_SELF;
                 self.any = true;
@@ -1308,7 +1347,7 @@ impl<'a> Marker<'a> {
     fn mark_self_target(&mut self, n: NodeId, hit: &Hit<'_>, cache: &mut RelaxCache) {
         if let Some(el) = self.doc.element(n)
             && self.marks[n.index()] & D_SELF == 0
-            && self.hits(n, el, hit, cache)
+            && self.hits(n, el, hit, None, cache)
         {
             self.marks[n.index()] |= D_SELF;
             self.any = true;
@@ -1352,7 +1391,7 @@ impl<'a> Marker<'a> {
             }
         }
         if p & pos::HAS != 0 {
-            self.has_anchors(e);
+            self.has_anchors(e, None);
         }
         if p & pos::HASANC != 0 {
             for h in &hit.has_anc {
@@ -1525,14 +1564,14 @@ impl<'a> Marker<'a> {
 
     /// Possible `:has()` anchors of a change at `e`: its inclusive ancestors
     /// and their preceding siblings that have a feature of a `:has()`
-    /// subject.
-    fn has_anchors(&mut self, e: NodeId) {
+    /// subject. `came`: see [`Self::hits`].
+    fn has_anchors(&mut self, e: NodeId, came: Option<&Names>) {
         let doc = self.doc;
         let mut cache = RelaxCache::default();
         let mut anchor = |m: &mut Self, a: NodeId| {
             if let Some(el) = doc.element(a)
                 && m.marks[a.index()] & D_SELF == 0
-                && (m.anchors.all || m.hits(a, el, &m.anchors, &mut cache))
+                && (m.anchors.all || m.hits(a, el, &m.anchors, came, &mut cache))
             {
                 m.marks[a.index()] |= D_SELF;
                 m.any = true;
@@ -1631,6 +1670,27 @@ impl<'a> Marker<'a> {
     }
 }
 
+/// Whether everything whose attributes or state changed is where it was: the
+/// names of what left the document are those it was styled by.
+fn steady(doc: &Document, changes: &ChangeLog) -> bool {
+    let came: HashSet<NodeId> = (changes.changes.iter())
+        .filter_map(|c| match c {
+            DomChange::Inserted { node } => Some(*node),
+            _ => None,
+        })
+        .collect();
+    changes.changes.iter().all(|c| match c {
+        DomChange::Attribute { element, .. } | DomChange::State { element, .. } => {
+            doc.is_connected(*element)
+                && (came.is_empty()
+                    || !std::iter::once(*element)
+                        .chain(doc.ancestors(*element))
+                        .any(|a| came.contains(&a)))
+        }
+        _ => true,
+    })
+}
+
 /// Elements invalidated by `changes` under `sheets` (all sheets, whatever
 /// their media: conservative).
 pub(crate) fn invalidate(
@@ -1702,11 +1762,18 @@ pub(crate) fn invalidate(
     let mut emptied: HashSet<NodeId> = HashSet::new();
     // The tree shape changed: removed or recycled nodes must be swept.
     let mut sweep = false;
-    for change in &changes.changes {
+    let steady = steady(doc, changes);
+    for (i, change) in changes.changes.iter().enumerate() {
         match change {
             DomChange::Children { parent } => {
                 sweep = true;
                 let p = *parent;
+                // What came or went, as far as that is known.
+                let came = match changes.changes.get(i + 1) {
+                    Some(DomChange::Inserted { node }) => Some(doc.names_in(*node)),
+                    Some(DomChange::Removed { names, .. }) if steady => Some(names.clone()),
+                    _ => None,
+                };
                 // The document's own children (comments, the doctype, the
                 // root element) restyle like any parent's; a shadow root's
                 // restyle everything.
@@ -1720,7 +1787,7 @@ pub(crate) fn invalidate(
                     m.emptied(p);
                 }
                 if has {
-                    m.has_anchors(p);
+                    m.has_anchors(p, came.as_ref());
                 }
                 if parents_done.insert(p)
                     && (!sibling_self.targets.is_empty() || !sibling_desc.targets.is_empty())
@@ -1768,7 +1835,8 @@ pub(crate) fn invalidate(
                         .unwrap_or(p);
                     let mut cache = std::mem::take(&mut m.cache);
                     for h in &has_anc_struct {
-                        for r in h.refs {
+                        let minds = |r: &&SelRef| h.sheet.deps.has_minds(r, came.as_ref());
+                        for r in h.refs.iter().filter(minds) {
                             m.mark_has_anc(last, h, r, &mut cache);
                         }
                     }
@@ -1776,9 +1844,9 @@ pub(crate) fn invalidate(
                 }
                 m.dir_auto_ancestors(p, dir_pseudo);
             }
-            DomChange::Texts { parent } => {
+            DomChange::Texts { parent, was_empty } => {
                 let p = *parent;
-                if empty && emptied.insert(p) {
+                if empty && emptied.insert(p) && doc.holds_nothing(p) != *was_empty {
                     m.emptied(p);
                 }
                 m.dir_auto_ancestors(p, dir_pseudo);
@@ -1790,9 +1858,9 @@ pub(crate) fn invalidate(
                     .is_some_and(|e| e.is("base") || e.is("meta"));
                 m.mark(*node, D_SUBTREE);
             }
-            DomChange::Text { node } => {
+            DomChange::Text { node, was_empty } => {
                 if let Some(p) = doc.node(*node).parent() {
-                    if empty && emptied.insert(p) {
+                    if empty && emptied.insert(p) && doc.holds_nothing(p) != *was_empty {
                         m.emptied(p);
                     }
                     m.dir_auto_ancestors(p, dir_pseudo);
@@ -1841,6 +1909,7 @@ pub(crate) fn invalidate(
                     return full(head);
                 }
             }
+            DomChange::Removed { .. } => {}
             DomChange::Recycled { node } => sweep |= styles.get(*node).is_some(),
         }
     }

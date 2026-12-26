@@ -189,7 +189,7 @@ fn form_context(doc: &Document, node: NodeId) -> bool {
 /// geometry reads must not rescan every control on each read.
 fn form_relevant(doc: &Document, changes: &[DomChange], i: usize) -> bool {
     match &changes[i] {
-        DomChange::Children { parent } | DomChange::Texts { parent } => {
+        DomChange::Children { parent } | DomChange::Texts { parent, .. } => {
             form_context(doc, *parent)
                 || changes[i + 1..]
                     .iter()
@@ -203,7 +203,7 @@ fn form_relevant(doc: &Document, changes: &[DomChange], i: usize) -> bool {
                             .any(|d| forms::kind(doc, d).is_some())
                     })
         }
-        DomChange::Text { node } => doc.node(*node).parent().is_some_and(|p| {
+        DomChange::Text { node, .. } => doc.node(*node).parent().is_some_and(|p| {
             std::iter::once(p).chain(doc.ancestors(p)).any(|a| {
                 doc.element(a)
                     .is_some_and(|e| e.is("textarea") || e.is("option"))
@@ -213,7 +213,9 @@ fn form_relevant(doc: &Document, changes: &[DomChange], i: usize) -> bool {
             &**name == "contenteditable"
                 || (FORM_ATTRS.contains(&&**name) && forms::kind(doc, *element).is_some())
         }
-        DomChange::State { .. } | DomChange::Recycled { .. } | DomChange::Inserted { .. } => false,
+        DomChange::State { .. } | DomChange::Recycled { .. }
+        | DomChange::Inserted { .. }
+        | DomChange::Removed { .. } => false,
     }
 }
 

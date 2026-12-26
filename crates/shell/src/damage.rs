@@ -106,7 +106,7 @@ impl Damage {
 #[derive(Default)]
 struct Scopes {
     /// Around everything inside; the outermost layer drawn as one piece
-    /// (`filter`, whose blur and shadows reach past what changed).
+    /// ([`spreads`]).
     open: Vec<(Option<Rect>, Option<Rect>)>,
     fixed: u32,
 }
@@ -140,7 +140,7 @@ impl Scopes {
                 self.open.pop();
             }
             item if item.opens() => {
-                self.push(scope_area(item), matches!(item, DisplayItem::PushFilter { .. }));
+                self.push(scope_area(item), spreads(item));
             }
             _ => return false,
         }
@@ -235,9 +235,20 @@ fn resync(a: &[DisplayItem], b: &[DisplayItem]) -> Option<(usize, usize)> {
 /// pixels painted in them onto the page alike, each by itself.
 fn same_group(a: &DisplayItem, b: &DisplayItem) -> bool {
     match (a, b) {
-        (DisplayItem::PushFilter { ops: a, .. }, DisplayItem::PushFilter { ops: b, .. }) => {
+        (DisplayItem::PushFilter { ops, .. }, DisplayItem::PushFilter { ops: others, .. }) => {
+            ops == others && !spreads(a)
+        }
+        _ => false,
+    }
+}
+
+/// Whether what is painted in `item` can show in other places of it (blurs,
+/// shadows, 3D planes), not just mix differently with what is below.
+fn spreads(item: &DisplayItem) -> bool {
+    match item {
+        DisplayItem::PushFilter { ops, .. } => {
             let alone = |op: &FilterOp| matches!(op, FilterOp::Opacity(_) | FilterOp::Blend(_));
-            a == b && a.iter().all(alone)
+            !ops.iter().all(alone)
         }
         _ => false,
     }
@@ -260,8 +271,7 @@ fn item_damage(old: &[DisplayItem], new: &[DisplayItem]) -> Option<Damage> {
                 if !same_group(x, y) {
                     damage.add(scopes.area(area));
                 }
-                let layer = |i: &DisplayItem| matches!(i, DisplayItem::PushFilter { .. });
-                scopes.push(area, layer(x) || layer(y));
+                scopes.push(area, spreads(x) || spreads(y));
             }
             if alike || x.opens() && y.opens() {
                 (a, b) = (&a[1..], &b[1..]);
@@ -302,7 +312,7 @@ fn range_damage(a: &[DisplayItem], b: &[DisplayItem]) -> Damage {
     while prefix < n && same(&a[prefix], &b[prefix]) {
         match &a[prefix] {
             item if item.opens() => {
-                if matches!(item, DisplayItem::PushFilter { .. }) {
+                if spreads(item) {
                     layers.push((open.len(), scope_area(item)));
                 }
                 open.push(scope_area(item));

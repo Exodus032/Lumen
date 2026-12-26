@@ -465,6 +465,8 @@ pub(crate) struct DocState {
     pub(crate) snapping: HashMap<NodeId, crate::snap::Snapped>,
     /// Where scripts are scrolling scrollers that snap.
     pub(crate) snap_goals: HashMap<NodeId, Point>,
+    /// What [`Self::snap_after_layout`] last looked at.
+    pub(crate) snap_settled: Option<crate::snap::Settled>,
     /// The events of that to come.
     pub(crate) snap_events: Vec<crate::snap::SnapNews>,
     pub highlights_key: Option<(u64, u64)>,
@@ -772,6 +774,7 @@ impl DocState {
             snapped: HashMap::new(),
             snapping: HashMap::new(),
             snap_goals: HashMap::new(),
+            snap_settled: None,
             snap_events: Vec::new(),
             highlights_key: None,
             marks: parts.marks,
@@ -949,9 +952,6 @@ impl DocState {
             why
         });
         let counted = lumen_common::tally::start();
-        if counted.is_some() {
-            self.tally_changes();
-        }
         self.restyle_inner(asked);
         for _ in 0..4 {
             // Pseudo-elements that are nodes come and go with the styles.
@@ -976,21 +976,20 @@ impl DocState {
     }
 
     /// Count what the next style update is for (`LUMEN_TRACE_IDLE`).
-    fn tally_changes(&mut self) {
+    fn tally_changes(&self) {
         use lumen_common::dom::DomChange as C;
-        self.collect_changes();
         let name = |n: NodeId| self.name_of(n);
         for change in &self.pending.changes {
             let what = match change {
-                C::Children { parent } | C::Texts { parent } => format!("children of {}", name(*parent)),
+                C::Children { parent } | C::Texts { parent, .. } => format!("children of {}", name(*parent)),
                 C::Inserted { node } => format!("insertion of {}", name(*node)),
                 C::Attribute { element, name: a, .. } => format!("{a} of {}", name(*element)),
-                C::Text { node } => {
+                C::Text { node, .. } => {
                     let parent = self.doc.node(*node).parent();
                     format!("text in {}", parent.map_or(String::new(), name))
                 }
                 C::State { element, changed } => format!("{changed:?} of {}", name(*element)),
-                C::Recycled { .. } => continue,
+                C::Recycled { .. } | C::Removed { .. } => continue,
             };
             lumen_common::tally::add(lumen_common::tally::start(), 1, || format!("change: {what}"));
         }
@@ -1065,6 +1064,15 @@ impl DocState {
             self.motion_plan.stale = true;
             self.queue_unloaded_images();
         } else if sheets_changed || containers_changed || !self.pending.is_empty() {
+            if lumen_common::tally::start().is_some() {
+                self.tally_changes();
+                lumen_common::tally::add(lumen_common::tally::start(), 1, || {
+                    format!(
+                        "change: sheets {sheets_changed}, containers {containers_changed}, others {}",
+                        !self.pending.is_empty()
+                    )
+                });
+            }
             let input = StyleInput {
                 document: &self.doc,
                 author_sheets: &self.sheets,
@@ -1217,7 +1225,7 @@ impl DocState {
             self.services
                 .layout
                 .refresh_scroll_overflow(&mut self.layout, self.media.viewport);
-            self.clamp_scroll();
+            let scrolled = self.clamp_scroll();
             // Only what is inside them is anywhere else now: observers look
             // again if that is a box of theirs, and animations if one runs
             // there.
@@ -1234,11 +1242,16 @@ impl DocState {
             let seen = self.observed.nodes().any(inside);
             let replan = (self.motion_plan.nodes())
                 .any(|n| self.doc.flat_parent(n).is_some_and(inside));
-            self.geometry = GeometryTables::default();
-            self.geometry_epoch += u64::from(seen);
-            self.motion_plan.stale |= replan;
             if self.lazy_images.waits_for(inside) {
                 self.lazy_images.moved();
+            }
+            self.geometry = std::mem::take(&mut self.geometry).transformed();
+            self.geometry_epoch += u64::from(seen);
+            if replan {
+                self.motion_plan.moved();
+            }
+            if scrolled {
+                self.geometry_changed();
             }
             // Timelines follow boxes where they are painted.
             self.layout_ran = true;
@@ -1553,7 +1566,8 @@ impl DocState {
 
     /// Clamp the inner scroll offsets to the fresh layout's ranges and forget
     /// the ones whose element is gone or no longer scrolls.
-    fn clamp_scroll(&mut self) {
+    /// Whether any moved.
+    fn clamp_scroll(&mut self) -> bool {
         let stale: Vec<NodeId> = self
             .layout
             .scroll
@@ -1569,16 +1583,19 @@ impl DocState {
             .keys()
             .filter_map(|&n| self.layout.scroll_range(n).map(|r| (n, r)))
             .collect();
+        let mut moved = !stale.is_empty();
         let scroll = Arc::make_mut(&mut self.layout.scroll);
         for n in stale {
             scroll.offsets.remove(&n);
         }
         for (n, range) in ranges {
             if let Some(offset) = scroll.offsets.get_mut(&n) {
-                offset.x = offset.x.clamp(0.0, range.x);
-                offset.y = offset.y.clamp(0.0, range.y);
+                let to = Point::new(offset.x.clamp(0.0, range.x), offset.y.clamp(0.0, range.y));
+                moved |= to != *offset;
+                *offset = to;
             }
         }
+        moved
     }
 
     /// Mark the fragments of `<iframe>` elements that have a frame runtime
@@ -1769,10 +1786,10 @@ impl DocState {
         for (i, change) in log.changes.iter().enumerate() {
             match change {
                 DomChange::Children { parent: node }
-                | DomChange::Texts { parent: node }
+                | DomChange::Texts { parent: node, .. }
                 | DomChange::Attribute { element: node, .. }
                     if self.in_transition(*node) => {}
-                DomChange::Children { parent } | DomChange::Texts { parent } => {
+                DomChange::Children { parent } | DomChange::Texts { parent, .. } => {
                     // An element inserted (by itself) into `parent`: whether
                     // that changes layout depends on its style.
                     match log.changes.get(i + 1) {
@@ -1788,7 +1805,7 @@ impl DocState {
                     self.svg_changed(*parent);
                     self.fonts_scan |= self.fonts_skipped;
                 }
-                DomChange::Text { node } => {
+                DomChange::Text { node, .. } => {
                     if let Some(parent) = self.doc.node(*node).parent() {
                         self.invalidate_subtree(parent);
                         self.content_changed(parent);
@@ -1823,7 +1840,7 @@ impl DocState {
                 }
                 DomChange::Recycled { node } => self.purge(*node),
                 // Covered by the parent's `Children` entry recorded just before.
-                DomChange::Inserted { .. } => {}
+                DomChange::Inserted { .. } | DomChange::Removed { .. } => {}
             }
         }
         if roots.is_empty() {

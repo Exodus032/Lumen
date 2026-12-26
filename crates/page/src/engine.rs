@@ -729,6 +729,33 @@ impl Drop for Engine {
     }
 }
 
+/// The earliest of several moments, and which line of code wants it (for
+/// `LUMEN_TRACE_IDLE`).
+#[derive(Default)]
+struct Soonest {
+    time: Option<Instant>,
+    by: Option<&'static std::panic::Location<'static>>,
+}
+
+impl Soonest {
+    #[track_caller]
+    fn at(&mut self, t: Instant) {
+        if self.time.is_none_or(|n| t < n) {
+            self.time = Some(t);
+            self.by = Some(std::panic::Location::caller());
+        }
+    }
+
+    fn tell(&self, now: Instant) {
+        if let (Some(t), Some(by)) = (self.time, self.by) {
+            lumen_common::tally::add(lumen_common::tally::start(), 1, || {
+                let soon = if t <= now { "at once" } else { "later" };
+                format!("wake {soon} for {}:{}", by.file(), by.line())
+            });
+        }
+    }
+}
+
 impl Engine {
     pub fn new(
         services: EngineServices,
@@ -892,6 +919,9 @@ impl Engine {
             }
             let mut trace = TurnTrace::start();
             let name = trace.on().then(|| command_name(&cmd));
+            lumen_common::tally::add(lumen_common::tally::start(), 1, || {
+                format!("command {}", command_name(&cmd))
+            });
             let input = matches!(cmd, EngineCommand::Input(_));
             let began = Instant::now();
             self.new_task();
@@ -959,57 +989,56 @@ impl Engine {
     /// queued tasks.
     pub(crate) fn deadline(&self) -> Option<Instant> {
         let now = Instant::now();
-        let mut next: Option<Instant> = None;
-        let mut at = |t: Instant| next = Some(next.map_or(t, |n| n.min(t)));
+        let mut next = Soonest::default();
         let frame_at = self.last_frame.map_or(now, |t| t + FRAME_INTERVAL);
         let raf_at = self.last_raf.map_or(now, |t| t + FRAME_INTERVAL);
         // While a load holds frames back, the load itself brings the next
         // turn: `load_ready`, or the fetch it waits for wakes the engine.
         let animates = self.renders() && !self.render_blocked();
         if self.load_ready() || self.next_step != 0 {
-            at(now);
+            next.at(now);
         }
         if self.redirecting() {
-            return next;
+            return next.time;
         }
         match &self.content {
             Content::Blank => {}
             Content::Crashed(_) => {
                 if self.visible && self.frame_dirty {
-                    at(frame_at);
+                    next.at(frame_at);
                 }
             }
             Content::Page(page) => {
                 let st = page.state.borrow();
                 if !st.tasks.is_empty() {
-                    at(now);
+                    next.at(now);
                 }
                 if st.loader.busy() {
-                    at(now + POLL_INTERVAL);
+                    next.at(now + POLL_INTERVAL);
                 }
                 if !self.parser_blocked() && st.doc.csp.as_ref().is_some_and(|csp| csp.pending()) {
-                    at(now);
+                    next.at(now);
                 }
                 if animates && let Some(t) = self.snap_deadline() {
-                    at(t.max(frame_at));
+                    next.at(t.max(frame_at));
                 }
                 if animates {
                     if self.frame_dirty || st.needs_update() {
-                        at(frame_at);
+                        next.at(frame_at);
                     }
                     if let Some(t) = st.motion_plan.deadline() {
-                        at(t);
+                        next.at(t);
                     }
                 }
                 let paints = self.frame_dirty || st.needs_update();
                 if let Some(t) = st.refresh.as_ref().and_then(|r| r.at) {
-                    at(t);
+                    next.at(t);
                 }
                 if let Some(t) = st.forms.autofill.script_login_expiry() {
-                    at(t);
+                    next.at(t);
                 }
                 if let Some(t) = self.frames_deadline {
-                    at(t);
+                    next.at(t);
                 }
                 if animates
                     && (self.scroll_pending
@@ -1018,49 +1047,50 @@ impl Engine {
                         || !st.snap_events.is_empty()
                         || (st.selection_drag.is_some() && self.pointer_outside_page()))
                 {
-                    at(raf_at);
+                    next.at(raf_at);
                 }
                 drop(st);
                 if let Some(script) = &page.script {
                     let ctx = script.borrow();
                     if ctx.has_sights() {
-                        at(now);
+                        next.at(now);
                     }
                     if let Some(t) = self.gc_at {
-                        at(t);
+                        next.at(t);
                     }
                     if let Some(t) = ctx.next_wakeup() {
-                        at(t);
+                        next.at(t);
                     }
                     let frame = ctx.animation_frame_due().map(|due| raf_at.max(due));
                     if animates && let Some(t) = frame {
-                        at(t);
+                        next.at(t);
                     }
                     drop(ctx);
                     if self.visible
                         && self.painted
                         && let Some(due) = self.observers_due(paints)
                     {
-                        let next = self.observed_at.map_or(due, |t| t + FRAME_INTERVAL);
-                        let next = due.max(next).max(frame_at);
+                        let look = self.observed_at.map_or(due, |t| t + FRAME_INTERVAL);
+                        let look = due.max(look).max(frame_at);
                         // (With the callbacks, if any are to come.)
-                        at(frame.map_or(next, |t| next.max(t)));
+                        next.at(frame.map_or(look, |t| look.max(t)));
                     }
                 }
             }
         }
         if let Some(t) = self.pictures_due() {
-            at(t);
+            next.at(t);
         }
         // A drag goes on while the pointer rests.
         if let Some(drag) = &self.pointer.drag {
-            at(drag.next);
+            next.at(drag.next);
         }
         // Local child engines have no thread of their own.
         if let Some(t) = self.local_due {
-            at(t);
+            next.at(t);
         }
-        next
+        next.tell(now);
+        next.time
     }
 
     pub fn emit(&self, event: EngineEvent) {

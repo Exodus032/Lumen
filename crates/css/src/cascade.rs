@@ -1079,7 +1079,10 @@ fn mark_shadow(
                     mark(*node, D_SUBTREE);
                 }
             }
-            DomChange::Text { .. } | DomChange::Texts { .. } | DomChange::Recycled { .. } => {}
+            DomChange::Text { .. }
+            | DomChange::Texts { .. }
+            | DomChange::Removed { .. }
+            | DomChange::Recycled { .. } => {}
         }
     }
     any
@@ -1386,6 +1389,8 @@ impl<'a> Traversal<'a> {
             .collect();
         stack.reverse();
         let mut children = Vec::new();
+        let counted = lumen_common::tally::start();
+        let (mut styled, mut first) = (0, None);
         // The walk's current flat-tree path: each element with the ancestor
         // filter of its children (a superset of their DOM ancestors').
         let mut path: Vec<(NodeId, AncestorFilter)> = Vec::new();
@@ -1418,6 +1423,10 @@ impl<'a> Traversal<'a> {
                 (Some(_), None) => AncestorFilter::of(doc, id, self.ctx.quirks),
             };
             self.ctx.ancestors.set(Some((id, filter)));
+            if need {
+                styled += 1;
+                first.get_or_insert((id, mark, aux_dep));
+            }
             let mut changed = false;
             // Skipped: same aux as the parent, so what children see changed
             // with it.
@@ -1586,6 +1595,14 @@ impl<'a> Traversal<'a> {
                     }
                 }));
             }
+        }
+        if let Some((id, mark, vars)) = first.filter(|_| styled > 8) {
+            lumen_common::tally::add(counted, styled, || {
+                let el = doc.element(id);
+                let name = el.map_or("", |e| &*e.name);
+                let class = el.and_then(|e| e.attr("class")).unwrap_or("");
+                format!("elements styled from {name}.{class} (mark {mark}, variables {vars})")
+            });
         }
     }
 

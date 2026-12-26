@@ -1330,10 +1330,7 @@ impl<'a> MatchCtx<'a> {
                 Some(s) => s == id,
                 None => self.doc.node(id).parent() == Some(NodeId::ROOT),
             },
-            Simple::Empty => self.doc.children(id).all(|c| match self.doc.text(c) {
-                Some(t) => t.is_empty(),
-                None => !self.doc.node(c).is_element(),
-            }),
+            Simple::Empty => self.doc.holds_nothing(id),
             Simple::Link => {
                 is_link(el) && !(self.visited_mode && el.state.contains(ElementState::VISITED))
             }

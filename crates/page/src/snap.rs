@@ -100,6 +100,15 @@ fn choose(stops: &[Stop], now: f32, to: f32, port: (f32, f32), how: Strictness) 
 
 /// The elements a scroller is snapped to: in the block direction and in the
 /// inline one.
+/// What decides where scrollers have to rest.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Settled {
+    /// The layout, and where scrolling put it.
+    epochs: (u64, u64),
+    moving: usize,
+    waiting: usize,
+}
+
 pub(crate) type Snapped = (Option<NodeId>, Option<NodeId>);
 
 /// `scrollsnapchange` (`changing`: `scrollsnapchanging`) of `scroller`.
@@ -350,6 +359,14 @@ impl DocState {
     /// Scrollers whose content moved keep to their snap positions: those
     /// that must sit on one do so after a layout.
     pub(crate) fn snap_after_layout(&mut self) {
+        let settled = Settled {
+            epochs: (self.layout_epoch, self.geometry_epoch),
+            moving: self.gliding.len() + self.scroll_events.len(),
+            waiting: self.scroll_ended.len() + self.snap_goals.len(),
+        };
+        if self.snap_settled.replace(settled) == Some(settled) {
+            return;
+        }
         let scrollers: Vec<NodeId> = self
             .layout
             .scroll_overflow

@@ -35,6 +35,8 @@ const PER_SINGLE: usize = 16;
 /// How far outside the viewport an animation still runs, so that one
 /// scrolled into view shows no stale frame.
 const NEARBY: f32 = 200.0;
+/// How often animations that others move are looked at again.
+const REPLAN: Duration = Duration::from_millis(100);
 
 /// What an answer to script depends on.
 #[derive(Clone, Copy, PartialEq)]
@@ -63,6 +65,8 @@ pub(crate) struct MotionPlan {
     targets: Vec<Target>,
     /// Something changed that may move an element into or out of view.
     pub stale: bool,
+    /// The last look.
+    planned: Option<Instant>,
     /// When a frame last advanced animations, and when a question from
     /// script did on a page that is not visible.
     ticked: Option<Instant>,
@@ -181,6 +185,12 @@ impl MotionPlan {
             .any(|t| t.motion.fresh || t.motion.end.is_some_and(|e| e <= now));
     }
 
+    /// An animation moved another: whether that shows is looked at now and
+    /// then ([`NEARBY`] leaves time).
+    pub(crate) fn moved(&mut self) {
+        self.stale |= self.planned.is_none_or(|t| t.elapsed() >= REPLAN);
+    }
+
     /// The elements with something running.
     pub(crate) fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.targets.iter().map(|t| t.motion.node)
@@ -218,6 +228,7 @@ impl DocState {
             return;
         }
         self.motion_plan.stale = false;
+        self.motion_plan.planned = Some(Instant::now());
         let targets = self.services.style.motion_targets(&self.styles);
         self.motion_plan.targets = if targets.is_empty() {
             Vec::new()

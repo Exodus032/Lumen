@@ -2127,10 +2127,20 @@ impl Ctx<'_> {
         let own = [c.red(), c.green(), c.blue(), c.alpha()].map(|v| (v * 255.0 + 0.5) as u16);
         let rest = 255 - own[3];
         let width = self.pixmap.width() as usize;
-        let (pixels, _) = self.pixmap.data_mut().as_chunks_mut::<4>();
+        // Four pixels at a time, which compilers turn into wide additions.
+        let own: [u16; 16] = std::array::from_fn(|k| own[k % 4]);
+        let over = |d: &mut u8, c: u16| *d = (c + ((u16::from(*d) * rest + 255) >> 8)) as u8;
+        let data = self.pixmap.data_mut();
         for y in area.y0 as usize..area.y1 as usize {
-            for px in &mut pixels[y * width + area.x0 as usize..y * width + area.x1 as usize] {
-                *px = std::array::from_fn(|k| (own[k] + ((u16::from(px[k]) * rest + 255) >> 8)) as u8);
+            let row = &mut data[(y * width + area.x0 as usize) * 4..(y * width + area.x1 as usize) * 4];
+            let (wide, last) = row.as_chunks_mut::<16>();
+            for px in wide {
+                for (d, &c) in px.iter_mut().zip(&own) {
+                    over(d, c);
+                }
+            }
+            for (d, &c) in last.iter_mut().zip(&own) {
+                over(d, c);
             }
         }
     }

@@ -2562,6 +2562,15 @@ impl GeometryTables {
         (axis.as_deref(), planes.as_ref())
     }
 
+    /// What stays known when only values of `transform` change.
+    pub fn transformed(self) -> GeometryTables {
+        GeometryTables {
+            shifts: self.shifts,
+            fixed: self.fixed,
+            ..GeometryTables::default()
+        }
+    }
+
     /// [`Self::planes`], kept.
     pub fn into_planes(self, tree: &LayoutTree) -> Option<Planes> {
         self.maps(tree);
