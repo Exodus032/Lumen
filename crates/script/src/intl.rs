@@ -871,7 +871,7 @@ mod backend {
     /// wrappers close exactly what they open.
     #[allow(unsafe_code, clippy::too_many_arguments)]
     mod icu {
-        use std::ffi::c_void;
+        use std::ffi::{CStr, c_void};
         use std::os::raw::c_char;
 
         type UChar = u16;
@@ -1522,6 +1522,75 @@ mod backend {
             }
         }
 
+        /// The locale's pattern for the fields of `skeleton`.
+        fn best_pattern(locale: &CStr, skeleton: &str) -> Result<String, String> {
+            let mut e = U_ZERO_ERROR;
+            let pg = unsafe { udatpg_open(locale.as_ptr(), &mut e) };
+            if pg.is_null() || e > 0 {
+                return Err(format!(
+                    "cannot open date pattern generator: {}",
+                    err_name(e)
+                ));
+            }
+            let sk = utf16(skeleton);
+            let mut pat = Buf::new();
+            let n = unsafe {
+                udatpg_getBestPattern(
+                    pg,
+                    sk.as_ptr(),
+                    sk.len() as i32,
+                    pat.data.as_mut_ptr(),
+                    pat.data.len() as i32,
+                    &mut e,
+                )
+            };
+            unsafe { udatpg_close(pg) };
+            if e > 0 {
+                return Err(format!("cannot generate date pattern: {}", err_name(e)));
+            }
+            Ok(pat.string(n))
+        }
+
+        fn with_pattern(
+            locale: &CStr,
+            tz: Option<&[u16]>,
+            pattern: &str,
+        ) -> Result<*mut c_void, String> {
+            let pt = utf16(pattern);
+            let mut e = U_ZERO_ERROR;
+            let fmt = unsafe {
+                udat_open(
+                    -2,
+                    -2,
+                    locale.as_ptr(),
+                    tz.map_or(std::ptr::null(), |v| v.as_ptr()),
+                    tz.map_or(-1, |v| v.len() as i32),
+                    pt.as_ptr(),
+                    pt.len() as i32,
+                    &mut e,
+                )
+            };
+            if fmt.is_null() || e > 0 {
+                return Err(format!("cannot open date formatter: {}", err_name(e)));
+            }
+            Ok(fmt)
+        }
+
+        fn pattern_of(fmt: *mut c_void) -> String {
+            let mut buf = Buf::new();
+            let mut e = U_ZERO_ERROR;
+            let n = unsafe {
+                udat_toPattern(
+                    fmt,
+                    0,
+                    buf.data.as_mut_ptr(),
+                    buf.data.len() as i32,
+                    &mut e,
+                )
+            };
+            buf.string(n)
+        }
+
         impl DateFmt {
             pub(crate) fn open(locale: &str, opts: &str) -> Result<DateFmt, String> {
                 let composed = super::locale_with_ext(locale, opts);
@@ -1532,7 +1601,7 @@ mod backend {
                 let ts = super::opt(opts, "ts").and_then(style_code);
                 let hc = super::opt(opts, "hc");
                 let mut e = U_ZERO_ERROR;
-                let fmt;
+                let mut fmt;
                 if ds.is_some() || ts.is_some() {
                     fmt = unsafe {
                         udat_open(
@@ -1616,60 +1685,27 @@ mod backend {
                     if skel.is_empty() {
                         skel.push_str("yMd");
                     }
-                    let pg = unsafe { udatpg_open(cloc.as_ptr(), &mut e) };
-                    if pg.is_null() || e > 0 {
-                        return Err(format!(
-                            "cannot open date pattern generator: {}",
-                            err_name(e)
-                        ));
-                    }
-                    let sk = utf16(&skel);
-                    let mut pat = Buf::new();
-                    let n = unsafe {
-                        udatpg_getBestPattern(
-                            pg,
-                            sk.as_ptr(),
-                            sk.len() as i32,
-                            pat.data.as_mut_ptr(),
-                            pat.data.len() as i32,
-                            &mut e,
-                        )
-                    };
-                    unsafe { udatpg_close(pg) };
-                    if e > 0 {
-                        return Err(format!("cannot generate date pattern: {}", err_name(e)));
-                    }
-                    let pattern = pat.string(n);
-                    let pt = utf16(&pattern);
-                    e = U_ZERO_ERROR;
-                    fmt = unsafe {
-                        udat_open(
-                            -2,
-                            -2,
-                            cloc.as_ptr(),
-                            tzu.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-                            tzu.as_ref().map_or(-1, |v| v.len() as i32),
-                            pt.as_ptr(),
-                            pt.len() as i32,
-                            &mut e,
-                        )
-                    };
+                    fmt = with_pattern(&cloc, tzu.as_deref(), &best_pattern(&cloc, &skel)?)?;
                 }
                 if fmt.is_null() || e > 0 {
                     return Err(format!("cannot open date formatter: {}", err_name(e)));
                 }
-                let pattern = unsafe {
-                    let mut buf = Buf::new();
-                    let mut e = U_ZERO_ERROR;
-                    let n = udat_toPattern(
-                        fmt,
-                        0,
-                        buf.data.as_mut_ptr(),
-                        buf.data.len() as i32,
-                        &mut e,
-                    );
-                    buf.string(n)
-                };
+                let mut pattern = pattern_of(fmt);
+                // A time style in another hour cycle than the locale's own.
+                if ts.is_some()
+                    && let Some(asked) = hc
+                    && hour_cycle_of(&pattern).is_some_and(|own| own != asked)
+                    && let Some(time) = time_part(&pattern)
+                {
+                    let mut skel = String::from(hour_char(hc, false).0);
+                    skel.extend(pattern[time.clone()].chars().filter(|c| "msz".contains(*c)));
+                    let best = best_pattern(&cloc, &skel);
+                    if let Ok(new) = best {
+                        pattern.replace_range(time, &new);
+                        unsafe { udat_close(fmt) };
+                        fmt = with_pattern(&cloc, tzu.as_deref(), &pattern)?;
+                    }
+                }
                 let hour_cycle = hour_cycle_of(&pattern);
                 let cal = unsafe { udat_getCalendar(fmt) };
                 let calendar = unsafe {
@@ -1780,6 +1816,18 @@ mod backend {
                 }
                 v
             }
+        }
+
+        /// Where the time stands in a date pattern (day period included).
+        fn time_part(pattern: &str) -> Option<std::ops::Range<usize>> {
+            let mut quote = false;
+            let mut fields = pattern.char_indices().filter(|&(_, c)| {
+                quote ^= c == '\'';
+                !quote && "hHkKaBbmsSz".contains(c)
+            });
+            let start = fields.next()?.0;
+            // (Every one of these letters is one byte long.)
+            Some(start..fields.last()?.0 + 1)
         }
 
         fn hour_cycle_of(pattern: &str) -> Option<&'static str> {

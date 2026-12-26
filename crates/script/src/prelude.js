@@ -606,7 +606,7 @@ class EventTarget {
     if (ID in t) listenerIds.add(t[ID]);
     if (o.signal) {
       if (o.signal.aborted) { l.removed = true; list.splice(list.indexOf(l), 1); return; }
-      o.signal.addEventListener('abort', () => t.removeEventListener(type, cb, { capture }));
+      listen.call(o.signal, 'abort', () => unlisten.call(t, type, cb, { capture }));
     }
   }
   removeEventListener(type, cb, opts) {
@@ -625,6 +625,9 @@ class EventTarget {
     return dispatch(this == null ? G : this, ev);
   }
 }
+
+// (Pages replace the methods.)
+const { addEventListener: listen, removeEventListener: unlisten } = EventTarget.prototype;
 
 // Event handler content/IDL attributes (`onclick`, `window.onload`, …).
 // Space-delimited name lists (cheaper than Sets of strings).
@@ -654,7 +657,7 @@ function handlerEntry(t, type, create) {
     h.l = { cb(ev) { return callHandler(target, h, ev); }, capture: false, once: false, passive: false, removed: false, handler: true };
     hs.set(type, h);
     const event = type.startsWith('webkit') && LEGACY_EVENTS.find(e => e.toLowerCase() === type) || type;
-    EventTarget.prototype.addEventListener.call(t, event, h.l.cb);
+    listen.call(t, event, h.l.cb);
     const list = t[LS].get(event);
     list[list.length - 1] = h.l;
   }
@@ -723,6 +726,10 @@ function syncAttrHandler(t, type) {
 const handlerType = (k, t) => (typeof k === 'string' && k.startsWith('on') && !k.includes(' ') && HANDLER_EVENTS.includes(' ' + k.slice(2) + ' ') && !hasOwn(t, k) ? k.slice(2) : null);
 // (Not `instanceof`: an adopted node has another realm's prototypes.)
 const isElement = t => t !== G && ID in t && N.kind(t[ID]) === 1;
+// (Any realm's.)
+const isA = (v, type) => v !== null && typeof v === 'object' && ID in v && (!type || v.nodeType === type);
+// `select[0]`: no class of its own has it.
+const optionOf = (r, k) => typeof k === 'string' && k >= '0' && k < ':' && isA(r, 1) && r.localName === 'select' && toIndex(k) >= 0;
 function getHandler(t, type) {
   syncAttrHandler(t, type);
   const h = handlerEntry(t, type, false);
@@ -748,8 +755,8 @@ function setHandlerOf(type, v) { setHandler(this, type, v); }
 const NODE_TRAPS = { __proto__: null, formNamed, handlerOf, setHandlerOf };
 // (Script sees `EventTarget.prototype` in its place: `N.markLink`.)
 const handlerProxy = N.markLink(new Proxy(EventTarget.prototype, {
-  get(t, k, r) { const y = handlerType(k, t); return y ? handlerOf.call(r, y) : readFrom(t, k, r); },
-  set(t, k, v, r) { const y = handlerType(k, t); if (!y) return writeTo(t, k, v, r); setHandlerOf.call(r, y, v); return true; },
+  get(t, k, r) { const y = handlerType(k, t); return y ? handlerOf.call(r, y) : optionOf(r, k) ? r.options[k] : readFrom(t, k, r); },
+  set(t, k, v, r) { const y = handlerType(k, t); if (!y) { if (!optionOf(r, k)) return writeTo(t, k, v, r); r.options[k] = v; return true; } setHandlerOf.call(r, y, v); return true; },
   has(t, k) { return handlerType(k, t) !== null || hasMember(t, k); },
   // Accessor pairs as in Chrome (`win` chunk): code walks prototypes for the
   // own `onerror` and calls its getter.
@@ -1426,6 +1433,8 @@ const syncFrames = () => {
 // Window named properties (HTML §7.2.2.3): the frame, the element or the
 // elements called `k` now, found below `Window.prototype`.
 const windowNamed = I.windowNamed = k => {
+  // (A frame since the last sync.)
+  if (toIndex(k) >= 0) { syncFrames(); return hasOwn(G, k) ? G[k] : undefined; }
   const found = typeof k === 'string' && k !== '' ? N.windowNamed(k) : null;
   if (found === null) return undefined;
   if (found[0]) return frameWin({ element: found[1] });
@@ -1942,7 +1951,7 @@ Object.assign(I, {
   fixInterface, touched, arrayMethods,
   assign: Object.assign, addTimer, clearTimer, evaluate,
   wrap, idOf, ID, EV, KEY, ST, LS, dispatch, evs, report, domErr, staticList, document, navigate, defineProps, getters,
-  listen: EventTarget.prototype.addEventListener, unlisten: EventTarget.prototype.removeEventListener,
+  listen, unlisten, isA,
   Event, EventTarget, Node, mark() { epoch++; }, getHandler, setHandler, evClass,
   memo, illegal, nstr, toIndex, setAttr, removeAttr, nid, insertNode, removeNode, replaceChildrenWith, liveElements, pin,
   scrollPos, scrollToPoint, PointerEvent, ownState, HTMLElement, SVGElement, Element,

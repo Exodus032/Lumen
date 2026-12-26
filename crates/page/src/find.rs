@@ -80,7 +80,7 @@ impl Haystack {
         };
         let mut last_block: Option<Option<NodeId>> = None;
         let doc = &st.doc;
-        for node in doc.descendants(NodeId::ROOT) {
+        for node in crate::selection::shown_below(doc, NodeId::ROOT) {
             let Some(text) = doc.text(node) else {
                 if all
                     && rendered.contains(&node)
