@@ -478,9 +478,15 @@ impl Commands {
         .flatten()
     }
 
-    /// Block until the shell's print dialog for the job closed.
-    pub fn wait_print_done(&self) {
-        let _ = self.wait_for(|cmd| (*cmd == EngineCommand::PrintDone).then_some(()));
+    /// Block until the shell's print dialog for the job closed (`None`), or
+    /// wants the document with other settings.
+    pub fn wait_print_done(&self) -> Option<PrintSettings> {
+        self.wait_for(|cmd| match cmd {
+            EngineCommand::Print(settings) => Some(Some(*settings)),
+            EngineCommand::PrintDone => Some(None),
+            _ => None,
+        })
+        .flatten()
     }
 }
 
@@ -673,6 +679,7 @@ pub(crate) struct Engine {
     /// When a same-thread child frame next needs [`Engine::poll_frames`]
     /// (as of the end of the last turn).
     pub(crate) local_due: Option<Instant>,
+    pub(crate) a11y: crate::a11y::Listener,
     /// Creates the script realm for a same-origin child frame in this
     /// engine's QuickJS runtime (set on local child engines by the parent).
     pub(crate) context_factory: Option<crate::frames::ContextFactory>,
@@ -848,6 +855,7 @@ impl Engine {
             frame_inbox: None,
             frame_early: VecDeque::new(),
             local_due: None,
+            a11y: crate::a11y::Listener::default(),
             context_factory: None,
             dialogs: None,
             within: None,
@@ -1071,6 +1079,9 @@ impl Engine {
         }
         // Local child engines have no thread of their own.
         if let Some(t) = self.local_due {
+            at(t);
+        }
+        if let Some(t) = self.a11y.due {
             at(t);
         }
         next
@@ -1346,6 +1357,7 @@ impl Engine {
             EngineCommand::ScrollPosition(pos) => self.set_scroll(pos),
             EngineCommand::SetFocus(focused) => self.set_page_focus(focused),
             EngineCommand::PointerLock(locked) => self.pointer_lock(locked),
+            EngineCommand::Fullscreen(on) => self.fullscreen_told(on),
             EngineCommand::PictureInPicture(news) => self.picture_in_picture(news),
             EngineCommand::FocusEdge { forward } => self.focus_edge(forward),
             EngineCommand::SetColorScheme(scheme) => {
@@ -1401,6 +1413,10 @@ impl Engine {
                 }
             }
             EngineCommand::ReportMemory => self.report_memory(),
+            EngineCommand::Accessibility(on) => self.listen_a11y(on),
+            EngineCommand::AccessibilityAction { target, action } => {
+                self.a11y_action(target, action);
+            }
             EngineCommand::Eval { source } => {
                 // `@frame N <js>`: evaluate in the N-th child frame (test
                 // automation; the frame's `EvalResult` is forwarded).
@@ -1936,6 +1952,7 @@ impl Engine {
                 }
                 self.maybe_finish_load();
                 self.report_guard();
+                self.a11y_step(now);
                 self.local_due = self.frames_due();
             }
         }

@@ -106,7 +106,7 @@ mod cost {
             helpers.then(|| lumen_shell::isolate::start(std::env::current_exe().unwrap()));
         let brokers: Vec<_> = started
             .iter()
-            .flat_map(|d| [&d.pictures, &d.media])
+            .flat_map(|d| [&d.pictures, &d.media, &d.video])
             .collect();
         let Some(seconds) = seconds else {
             let images: Arc<dyn ImageDecoder> = match started {

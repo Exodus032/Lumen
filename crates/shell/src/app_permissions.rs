@@ -4,6 +4,8 @@
 //! notifications, and the automation commands. A child module of `app`, so
 //! it sees `App`'s fields; `app.rs` only calls the hooks below.
 
+use crate::a11y::{Part, Parts};
+use lumen_common::a11y::Role;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -243,6 +245,24 @@ impl App {
         {
             g.window.focus_window();
         }
+    }
+
+    /// The prompt for assistive technology.
+    pub(super) fn prompt_parts(&self, p: &mut Parts) {
+        let Some((l, q)) = self.prompt_layout() else {
+            return;
+        };
+        let title = permissions::title(&q.prompt.origin);
+        let at = p.dialog(Part::Prompt, &title, l.rect);
+        for (i, (name, rect)) in q.prompt.names.iter().zip(&l.lines).enumerate() {
+            let which = (Part::Prompt, 0x10 + i);
+            p.add(at, which, Role::Text, name.prompt_text(), *rect);
+        }
+        for (i, (answer, rect)) in l.buttons.iter().enumerate() {
+            let label = permissions::button_label(*answer, l.stacked);
+            p.button(at, (Part::Prompt, i + 1), label, *rect);
+        }
+        p.button(at, (Part::Prompt, 0x20), "Close", l.close);
     }
 }
 

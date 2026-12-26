@@ -2,6 +2,9 @@
 //! user names in the settings, or none. (`ALL_PROXY` and the like come before
 //! all of them.)
 
+use lumen_common::Url;
+use lumen_net::ProxyConfig;
+
 use crate::settings::{ProxyChoice, Settings};
 
 /// `server` as an address: `host:port` is an HTTP proxy.
@@ -40,26 +43,40 @@ fn of_windows(list: &str) -> Option<String> {
     entries().find(|e| !e.contains('=')).and_then(address)
 }
 
+/// The setup script at `address`: a web address, or a file.
+pub fn script_address(address: &str) -> Option<Url> {
+    let address = address.trim();
+    let url = match Url::parse(address) {
+        Ok(url) if url.scheme().len() > 1 => url,
+        // (`C:\proxy.pac`)
+        _ => Url::from_file_path(address).ok()?,
+    };
+    matches!(url.scheme(), "http" | "https" | "file").then_some(url)
+}
+
 /// Have the network use what `settings` say. (Before it is started.)
 pub fn apply(settings: &Settings) {
-    let (server, bypass) = match settings.proxy {
-        ProxyChoice::None => return,
-        ProxyChoice::Manual => (address(&settings.proxy_server), String::new()),
-        ProxyChoice::System => match crate::sys::system_proxy() {
-            Some((list, bypass)) => (of_windows(&list), bypass),
-            None => return,
-        },
+    let script = |address: &str| {
+        Some(ProxyConfig::Script {
+            address: script_address(address)?,
+            compile: lumen_script::proxy_script,
+        })
     };
-    let Some(server) = server else { return };
-    let mut direct: Vec<&str> = vec!["localhost", "127.0.0.1", "[::1]"];
-    direct.extend(
-        bypass
-            .split([';', ',', ' '])
-            .map(str::trim)
-            .filter(|b| !b.is_empty() && !b.starts_with('<')),
-    );
-    if let Err(e) = lumen_net::use_proxy(&server, &direct) {
-        eprintln!("lumen: proxy {server}: {e}");
+    let server = |server: Option<String>, bypass: String| {
+        server.map(|server| ProxyConfig::Server { server, bypass })
+    };
+    let config = match settings.proxy {
+        ProxyChoice::None => None,
+        ProxyChoice::Manual => server(address(&settings.proxy_server), String::new()),
+        ProxyChoice::Script => script(&settings.proxy_script),
+        // (As in Chrome: a script comes before the servers.)
+        ProxyChoice::System => crate::sys::system_proxy()
+            .and_then(|p| script(&p.script).or_else(|| server(of_windows(&p.servers), p.bypass))),
+    };
+    if let Some(config) = config
+        && let Err(e) = lumen_net::use_proxy(config)
+    {
+        eprintln!("lumen: proxy: {e}");
     }
 }
 
@@ -80,5 +97,11 @@ mod tests {
         assert_eq!(address("socks://x:1/").as_deref(), Some("socks5://x:1"));
         assert_eq!(address("ftp://x:1"), None);
         assert_eq!(address("two words"), None);
+        let script = |s: &str| script_address(s).map(String::from);
+        let there = Some("https://a.test/p.pac".to_owned());
+        assert_eq!(script(" https://a.test/p.pac"), there);
+        assert_eq!(script("proxy.pac"), None);
+        #[cfg(windows)]
+        assert_eq!(script(r"C:\p.pac"), Some("file:///C:/p.pac".to_owned()));
     }
 }

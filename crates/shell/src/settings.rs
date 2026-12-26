@@ -164,6 +164,12 @@ impl SearchEngine {
     }
 }
 
+/// `tag` looks like a language (`en`, `pt-BR`).
+fn is_language(tag: &str) -> bool {
+    let good = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    (2..=35).contains(&tag.len()) && tag.chars().all(good)
+}
+
 /// Which proxy the connections go through.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProxyChoice {
@@ -173,10 +179,17 @@ pub enum ProxyChoice {
     None,
     /// [`Settings::proxy_server`].
     Manual,
+    /// [`Settings::proxy_script`].
+    Script,
 }
 
 impl ProxyChoice {
-    pub const ALL: [ProxyChoice; 3] = [ProxyChoice::System, ProxyChoice::None, ProxyChoice::Manual];
+    pub const ALL: [ProxyChoice; 4] = [
+        ProxyChoice::System,
+        ProxyChoice::None,
+        ProxyChoice::Manual,
+        ProxyChoice::Script,
+    ];
 
     /// File / form value.
     pub fn as_str(self) -> &'static str {
@@ -184,6 +197,7 @@ impl ProxyChoice {
             ProxyChoice::System => "system",
             ProxyChoice::None => "none",
             ProxyChoice::Manual => "manual",
+            ProxyChoice::Script => "script",
         }
     }
 
@@ -197,6 +211,45 @@ impl ProxyChoice {
             ProxyChoice::System => "Use the proxy set up in Windows",
             ProxyChoice::None => "No proxy",
             ProxyChoice::Manual => "This proxy server:",
+            ProxyChoice::Script => "This setup script (PAC):",
+        }
+    }
+}
+
+/// Who looks up host names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DnsChoice {
+    /// Windows.
+    #[default]
+    System,
+    /// Windows' DNS server, but encrypted where it is known to offer that.
+    Automatic,
+    /// [`Settings::dns_server`], and nobody else.
+    Server,
+}
+
+impl DnsChoice {
+    pub const ALL: [DnsChoice; 3] = [DnsChoice::System, DnsChoice::Automatic, DnsChoice::Server];
+
+    /// File / form value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DnsChoice::System => "system",
+            DnsChoice::Automatic => "automatic",
+            DnsChoice::Server => "server",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<DnsChoice> {
+        DnsChoice::ALL.into_iter().find(|v| v.as_str() == s)
+    }
+
+    /// Text on the settings page.
+    pub fn label(self) -> &'static str {
+        match self {
+            DnsChoice::System => "Off: Windows looks up site names",
+            DnsChoice::Automatic => "With the DNS server Windows uses, if it offers that",
+            DnsChoice::Server => "Only with this server:",
         }
     }
 }
@@ -235,9 +288,15 @@ pub struct Settings {
     // Network (from the next start on).
     pub proxy: ProxyChoice,
     pub proxy_server: String,
+    pub proxy_script: String,
+    pub dns: DnsChoice,
+    /// Its address, perhaps with `{?dns}`.
+    pub dns_server: String,
 
     /// What the user writes is looked over for misspelled words.
     pub check_spelling: bool,
+    /// In these languages (tags); none: those set up in Windows.
+    pub spelling_languages: Vec<String>,
 
     // Autofill.
     /// Sign-ins are offered for saving.
@@ -279,7 +338,11 @@ impl Default for Settings {
             ask_download: false,
             proxy: ProxyChoice::System,
             proxy_server: String::new(),
+            proxy_script: String::new(),
+            dns: DnsChoice::System,
+            dns_server: String::new(),
             check_spelling: true,
+            spelling_languages: Vec::new(),
             save_passwords: true,
             save_addresses: true,
             max_live_tabs: crate::discard::MAX_LIVE as u8,
@@ -366,6 +429,13 @@ impl Settings {
                 }
                 "proxy" => s.proxy = ProxyChoice::parse(value).unwrap_or(defaults.proxy),
                 "proxy_server" => s.proxy_server = value.to_owned(),
+                "proxy_script" => s.proxy_script = value.to_owned(),
+                "dns" => s.dns = DnsChoice::parse(value).unwrap_or(defaults.dns),
+                "dns_server" => s.dns_server = value.to_owned(),
+                "spelling_languages" => {
+                    let tags = value.split(',').filter(|t| is_language(t));
+                    s.spelling_languages = tags.map(str::to_owned).collect();
+                }
                 "check_spelling" => {
                     s.check_spelling = parse_bool(value).unwrap_or(defaults.check_spelling);
                 }
@@ -429,7 +499,11 @@ impl Settings {
         put("ask_download", b(self.ask_download));
         put("proxy", self.proxy.as_str());
         put("proxy_server", &self.proxy_server);
+        put("proxy_script", &self.proxy_script);
+        put("dns", self.dns.as_str());
+        put("dns_server", &self.dns_server);
         put("check_spelling", b(self.check_spelling));
+        put("spelling_languages", &self.spelling_languages.join(","));
         put("save_passwords", b(self.save_passwords));
         put("save_addresses", b(self.save_addresses));
         put("max_live_tabs", &self.max_live_tabs.to_string());
@@ -574,18 +648,44 @@ impl Settings {
                 }
             }
             "network" => {
-                if let Some(server) = get("proxy_server")
-                    && (server.is_empty() || crate::proxy::address(server).is_some())
-                {
-                    server.clone_into(&mut self.proxy_server);
-                }
+                let take = |name, field: &mut String, good: &dyn Fn(&str) -> bool| {
+                    if let Some(value) = get(name)
+                        && (value.is_empty() || good(value))
+                    {
+                        value.clone_into(field);
+                    }
+                };
+                take("proxy_server", &mut self.proxy_server, &|v| {
+                    crate::proxy::address(v).is_some()
+                });
+                take("proxy_script", &mut self.proxy_script, &|v| {
+                    crate::proxy::script_address(v).is_some()
+                });
+                take("dns_server", &mut self.dns_server, &|v| {
+                    lumen_net::secure_dns_address(v).is_some()
+                });
+                // (A choice without what it needs is none.)
                 if let Some(proxy) = get("proxy").and_then(ProxyChoice::parse)
-                    && (proxy != ProxyChoice::Manual || !self.proxy_server.is_empty())
+                    && !match proxy {
+                        ProxyChoice::Manual => self.proxy_server.is_empty(),
+                        ProxyChoice::Script => self.proxy_script.is_empty(),
+                        _ => false,
+                    }
                 {
                     self.proxy = proxy;
                 }
+                if let Some(dns) = get("dns").and_then(DnsChoice::parse)
+                    && (dns != DnsChoice::Server || !self.dns_server.is_empty())
+                {
+                    self.dns = dns;
+                }
             }
-            "spelling" => self.check_spelling = checked("check_spelling"),
+            "spelling" => {
+                self.check_spelling = checked("check_spelling");
+                let chosen = pairs.iter().filter(|(k, _)| k == "spelling_language");
+                let chosen = chosen.map(|(_, v)| v.to_string());
+                self.spelling_languages = chosen.filter(|t| is_language(t)).collect();
+            }
             "passwords" => self.save_passwords = checked("save_passwords"),
             "addresses" => self.save_addresses = checked("save_addresses"),
             "javascript" => self.javascript = checked("javascript"),
@@ -656,6 +756,9 @@ pub enum Request {
     /// `action=password-remove&origin=…&username=…`: forget one saved
     /// password.
     PasswordRemove { origin: String, username: String },
+    /// `action=passwords-export` / `-import`: to or from a file still to be
+    /// chosen.
+    PasswordsFile { export: bool },
     /// `action=address-remove&id=…`: forget one saved address.
     AddressRemove(String),
     /// `action=address-save&id=…&name=…&address-line1=…`: a saved address with
@@ -718,6 +821,8 @@ impl Request {
                     },
                     None => Request::Invalid,
                 },
+                "passwords-export" => Request::PasswordsFile { export: true },
+                "passwords-import" => Request::PasswordsFile { export: false },
                 "address-remove" => match get("id").filter(|i| !i.is_empty()) {
                     Some(id) => Request::AddressRemove(id.to_owned()),
                     None => Request::Invalid,
@@ -1089,7 +1194,11 @@ mod tests {
             ask_download: true,
             proxy: ProxyChoice::Manual,
             proxy_server: "socks5://p.test:1080".into(),
+            proxy_script: "https://p.test/p.pac".into(),
+            dns: DnsChoice::Automatic,
+            dns_server: "https://d.test/q{?dns}".into(),
             check_spelling: false,
+            spelling_languages: vec!["de-DE".into(), "sv".into()],
             save_passwords: false,
             save_addresses: false,
             max_live_tabs: 7,

@@ -1821,8 +1821,9 @@ impl Document {
         }
     }
 
-    /// `showModal()` / `showPopover()` (`flag`: [`ElementState::MODAL`] or
-    /// [`ElementState::POPOVER_OPEN`]) opened or closed `node`. `invoker`:
+    /// `showModal()`, `showPopover()` or `requestFullscreen()` (`flag`:
+    /// [`ElementState::MODAL`], [`ElementState::POPOVER_OPEN`] or
+    /// [`ElementState::FULLSCREEN`]) opened or closed `node`. `invoker`:
     /// the button that opened a popover.
     pub fn set_top_layer(
         &mut self,
@@ -1838,6 +1839,9 @@ impl Document {
                 invoker,
                 leaves: false,
             });
+        } else if flag == ElementState::FULLSCREEN {
+            // (It is back in its place at once.)
+            self.top_layer.retain(|e| e.node != node);
         } else if let Some(e) = self.top_layer.iter_mut().find(|e| e.node == node) {
             e.leaves = true;
         }

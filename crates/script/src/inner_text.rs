@@ -31,9 +31,8 @@ pub(crate) fn inner_text(sh: &Shared, id: NodeId) -> String {
             .take_while(|&n| d.node(n).is_element())
             .collect()
     });
-    let unscripted = |n: NodeId| {
-        sh.with_doc(|d| d.scripting && d.element(n).is_some_and(|e| e.is("noscript")))
-    };
+    let unscripted =
+        |n: NodeId| sh.with_doc(|d| d.scripting && d.element(n).is_some_and(|e| e.is("noscript")));
     for &n in around.iter().rev() {
         if unscripted(n) || style(n).is_none_or(|s| s.display == Display::None) {
             return sh.with_doc(|d| d.text_content(id));

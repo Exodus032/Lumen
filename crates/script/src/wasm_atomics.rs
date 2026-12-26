@@ -211,7 +211,11 @@ pub(crate) fn lowered(module: &[u8]) -> Option<Vec<u8>> {
                 for &t in &found.helpers.types {
                     leb(&mut more, u64::from(found.types + t));
                 }
-                section(&mut out, id, &longer(body, found.helpers.types.len(), &more)?);
+                section(
+                    &mut out,
+                    id,
+                    &longer(body, found.helpers.types.len(), &more)?,
+                );
             }
             10 => {
                 let mut code = Vec::with_capacity(found.code.len() + found.helpers.bodies.len());
@@ -280,7 +284,11 @@ fn scan(module: &[u8]) -> Result<Option<Found>, BinaryReaderError> {
                     let at = operators.original_position();
                     if let Some(start) = atomic.take() {
                         // (After its prefix.)
-                        if found.helpers.lower(&module[start + 1..at], &mut out).is_none() {
+                        if found
+                            .helpers
+                            .lower(&module[start + 1..at], &mut out)
+                            .is_none()
+                        {
                             return Ok(None);
                         }
                         from = at;

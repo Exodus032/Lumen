@@ -14,6 +14,8 @@ pub enum NetCode {
     ConnectionClosed,
     AddressUnreachable,
     ProxyConnectionFailed,
+    /// The proxy does not let us through to the server.
+    TunnelConnectionFailed,
     SslProtocolError,
     /// The server closed the connection without an answer.
     EmptyResponse,
@@ -34,6 +36,7 @@ impl NetCode {
             NetCode::ConnectionClosed => "ERR_CONNECTION_CLOSED",
             NetCode::AddressUnreachable => "ERR_ADDRESS_UNREACHABLE",
             NetCode::ProxyConnectionFailed => "ERR_PROXY_CONNECTION_FAILED",
+            NetCode::TunnelConnectionFailed => "ERR_TUNNEL_CONNECTION_FAILED",
             NetCode::SslProtocolError => "ERR_SSL_PROTOCOL_ERROR",
             NetCode::EmptyResponse => "ERR_EMPTY_RESPONSE",
             NetCode::CertCommonNameInvalid => "ERR_CERT_COMMON_NAME_INVALID",

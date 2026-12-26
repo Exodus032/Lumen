@@ -50,6 +50,8 @@ pub(crate) struct Pointer {
     pub split: Option<(Border, Point)>,
     /// The frame whose document asked for the pointer (`requestPointerLock`).
     pub lock_frame: Option<NodeId>,
+    /// The frame with what has the whole screen.
+    pub full_frame: Option<NodeId>,
     /// The frame whose video has a window of its own.
     pub picture_frame: Option<NodeId>,
     /// Element and button of the last `MouseDown`.
@@ -82,6 +84,7 @@ impl Default for Pointer {
             buttons: 0,
             split: None,
             lock_frame: None,
+            full_frame: None,
             picture_frame: None,
             down: None,
             count: 0,
@@ -323,15 +326,18 @@ impl Engine {
             return false;
         }
         // Without a scroll container to target the shell scrolls the
-        // document.
-        let Some(target) = self.scroll_key_target() else {
+        // document, a frame its own.
+        let target = self.scroll_key_target();
+        let Some(state) = self.state() else {
             return false;
         };
+        if target.is_none() && !state.borrow().frame_bridge.is_frame() {
+            return false;
+        }
         // Chromium's `ScrollableArea::PageStep`: 87.5 % of the scroller's
         // visible height, truncated to whole pixels.
-        let visible = self
-            .state()
-            .and_then(|state| {
+        let visible = target
+            .and_then(|target| {
                 let st = state.borrow();
                 st.layout
                     .scroll_extent(target)
@@ -350,6 +356,19 @@ impl Engine {
             Key::Character(' ') => Some((0.0, if m.shift { -page } else { page })),
             _ => None,
         };
+        let far = if matches!(key.key, Key::Named(NamedKey::End)) {
+            1e9
+        } else {
+            -1e9
+        };
+        let Some(target) = target else {
+            let before = self.scroll;
+            let (dx, dy) = step.unwrap_or((0.0, far));
+            self.scroll_document_by(dx, dy);
+            // What the frame has no room for goes to the page around it, but
+            // for Space.
+            return self.scroll != before || key.key == Key::Character(' ');
+        };
         if let Some((dx, dy)) = step {
             let (rx, ry) = match self.state() {
                 Some(state) => state.borrow_mut().scroll_chain(target, dx, dy),
@@ -361,11 +380,6 @@ impl Engine {
             }
             return true;
         }
-        let far = if matches!(key.key, Key::Named(NamedKey::End)) {
-            1e9
-        } else {
-            -1e9
-        };
         // Home/End never chain into the document.
         let _ = self
             .state()
@@ -534,6 +548,41 @@ impl Engine {
             && let Some(script) = &page.script
         {
             script.borrow_mut().pointer_lock(locked);
+        }
+    }
+
+    /// The page has the whole screen, or no longer.
+    pub(crate) fn fullscreen_told(&mut self, on: bool) {
+        let frame = self.pointer.full_frame;
+        let own = self.state().and_then(|state| {
+            let mut st = state.borrow_mut();
+            let own = st.full.as_ref().map(|f| f.node);
+            if let Some(frame) = frame {
+                let on = on && own == Some(frame);
+                if st
+                    .doc
+                    .element_state(frame)
+                    .contains(ElementState::FULLSCREEN)
+                    != on
+                {
+                    st.doc
+                        .set_top_layer(frame, ElementState::FULLSCREEN, on, None);
+                }
+            }
+            if !on {
+                st.leave_screen();
+            }
+            own
+        });
+        // (The later one of the page and its frame has it.)
+        let shown = frame.filter(|_| own == frame);
+        self.with_script(|ctx| ctx.fullscreen(on, shown.filter(|_| on)));
+        if let Some(frame) = frame {
+            let on = on && shown.is_some();
+            if !on {
+                self.pointer.full_frame = None;
+            }
+            self.send_to_frame(frame, EngineCommand::Fullscreen(on));
         }
     }
 
@@ -1137,7 +1186,7 @@ impl Engine {
                             && keys.next().is_none()
                     })
             };
-            let target = st.doc.descendants(NodeId::ROOT).find(matches);
+            let target = (st.doc.shadow_including_descendants(NodeId::ROOT)).find(matches);
             target.map(|n| {
                 let field = crate::forms::is_text_control(&st.doc, n)
                     || st.doc.element(n).is_some_and(|e| e.is("select"));

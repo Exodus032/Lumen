@@ -48,6 +48,27 @@ const compiled = bytes => {
   return m;
 };
 
+// Large modules take a while: they are compiled aside.
+const ASIDE = 1 << 18;
+const { setTimeout } = G;
+const compiling = bytes => {
+  const data = bytesOf(bytes);
+  const job = data && data.byteLength >= ASIDE && setTimeout ? W.compileStart(data) : null;
+  if (job === null) return compiled(bytes);
+  return new Promise((done, failed) => {
+    const poll = () => {
+      try {
+        const id = W.compilePoll(job);
+        if (id === null) return void setTimeout(poll, 5);
+        const m = Object.create(Module.prototype);
+        m.__id = id;
+        done(m);
+      } catch (e) { failed(e); }
+    };
+    poll();
+  });
+};
+
 const buffers = new WeakMap();
 // Externs re-exported by a module must be the same JS object as the one that
 // was imported (or constructed), so wrappers are interned per handle.
@@ -154,21 +175,16 @@ const responseOf = async source => {
 };
 
 const WebAssembly = {
-  compile(bytes) { return later('compile', () => compiled(bytes)); },
+  compile(bytes) { return later('compile', () => compiling(bytes)); },
   validate(bytes) { try { return W.validate(bytesOf(bytes)); } catch (e) { return false; } },
   instantiate(source, imports) {
     if (source instanceof Module) return Promise.resolve().then(() => new Instance(source, imports));
-    return later('instantiate', () => {
-      const module = compiled(source);
-      return { module, instance: new Instance(module, imports) };
-    });
+    return later('instantiate', () => compiling(source)).then(module => ({ module, instance: new Instance(module, imports) }));
   },
-  compileStreaming(source) { return later('compileStreaming', () => responseOf(source)).then(compiled); },
+  compileStreaming(source) { return later('compileStreaming', () => responseOf(source)).then(compiling); },
   instantiateStreaming(source, imports) {
-    return later('instantiateStreaming', () => responseOf(source)).then(bytes => {
-      const module = compiled(bytes);
-      return { module, instance: new Instance(module, imports) };
-    });
+    return later('instantiateStreaming', () => responseOf(source)).then(compiling)
+      .then(module => ({ module, instance: new Instance(module, imports) }));
   },
   Module, Instance, Memory, Table, Global, CompileError, LinkError, RuntimeError,
 };

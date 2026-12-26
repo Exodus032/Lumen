@@ -837,6 +837,12 @@ pub trait ScriptHost {
     /// end. The answer is [`ScriptContext::pointer_lock`].
     fn lock_pointer(&mut self, _node: Option<NodeId>, _unadjusted: bool) {}
 
+    /// `requestFullscreen()` of `node`, or its end. `true`: the answer comes
+    /// with [`ScriptContext::fullscreen`]; else it just is so.
+    fn ask_fullscreen(&mut self, _node: Option<NodeId>) -> bool {
+        false
+    }
+
     /// `requestPictureInPicture()` of the video `node`, or its end. The
     /// answer is [`ScriptContext::picture_in_picture`]; `false`: there is no
     /// picture to show.
@@ -1871,6 +1877,10 @@ pub trait ScriptContext {
 
     /// The pointer is locked now, or no more or not.
     fn pointer_lock(&mut self, _locked: bool) {}
+
+    /// The page has the whole screen now, or no longer. `frame`: something in
+    /// this frame of it has.
+    fn fullscreen(&mut self, _on: bool, _frame: Option<NodeId>) {}
 
     /// News of the window with the video.
     fn picture_in_picture(&mut self, _news: crate::msg::PictureInPictureNews) {}

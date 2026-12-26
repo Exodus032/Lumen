@@ -451,6 +451,13 @@ browser's private symbols, so it is no platform object as an argument either.
 Pinned by `crates/script/tests/interfaces.rs` (`calls_are_checked_like_web_idl`,
 `members_come_in_chromes_order`).
 
+## Division after `of` and property names
+
+`js_parse_skip_parens_token()` looks ahead for arrow functions and guesses
+whether a slash starts a regular expression. It took one after a variable
+named `of` (`(a, of/s)`, common in minified code) and after a keyword that is
+a property name (`a.in / 2`), and the script did not parse (tldraw).
+
 ## Compiled code belongs to no realm
 
 `JSFunctionBytecode` had a pointer to the realm that compiled it, so every

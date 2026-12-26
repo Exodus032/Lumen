@@ -946,6 +946,12 @@ pub trait AudioContextHandle: Send + Sync {
     /// Queue a graph/state command (never blocks).
     fn send(&self, command: AudioCommand);
     fn state(&self) -> AudioContextState;
+    /// It has made a sound within the last second. `changed` is called on
+    /// another thread whenever that changes ([`Self::watch_sound`]).
+    fn audible(&self) -> bool {
+        false
+    }
+    fn watch_sound(&self, _changed: Arc<dyn Fn() + Send + Sync>) {}
     /// Output-clock time in seconds; frozen while suspended or closed.
     fn current_time(&self) -> f64;
     fn sample_rate(&self) -> f64;

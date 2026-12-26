@@ -1220,7 +1220,7 @@ class CloseWatcher extends EventTarget {
     const signal = options && options.signal;
     this[KEY] = { open: true, overlays: overlays() };
     if (signal && signal.aborted) { this[KEY].open = false; return; }
-    if (signal) signal.addEventListener('abort', () => this.destroy(), { once: true });
+    if (signal) I.listen.call(signal, 'abort', () => this.destroy(), { once: true });
     watchers.push(this);
   }
   requestClose() {
@@ -1395,7 +1395,7 @@ I.startViewTransition = (doc, options) => {
   else requestAnimationFrame(() => capture(t));
   return t;
 };
-document.addEventListener('visibilitychange', () => { if (document.hidden && current) skip(current, invalid()); });
+I.listen.call(document, 'visibilitychange', () => { if (document.hidden && current) skip(current, invalid()); });
 
 const PageSwapEvent = evClass(Event, 'PageSwapEvent', { activation: null, viewTransition: null });
 const PageRevealEvent = evClass(Event, 'PageRevealEvent', { viewTransition: null });

@@ -96,6 +96,8 @@ pub struct TestHost {
     /// `image_pixels` answers.
     pub images: HashMap<NodeId, CanvasImage>,
     /// `media_surface_changed` calls, in order.
+    /// Full screen is answered later.
+    pub fullscreen_waits: bool,
     /// `picture_in_picture` calls.
     pub pictures: Vec<Option<NodeId>>,
     pub detached_sources: Vec<NodeId>,
@@ -234,6 +236,7 @@ impl TestHost {
             images: HashMap::new(),
             media_changes: Vec::new(),
             pictures: Vec::new(),
+            fullscreen_waits: false,
             detached_sources: Vec::new(),
             cues: Vec::new(),
             frames: Vec::new(),
@@ -288,6 +291,10 @@ impl TestHost {
 }
 
 impl ScriptHost for TestHost {
+    fn ask_fullscreen(&mut self, _: Option<NodeId>) -> bool {
+        self.fullscreen_waits
+    }
+
     fn picture_in_picture(&mut self, video: Option<NodeId>) -> bool {
         self.pictures.push(video);
         true

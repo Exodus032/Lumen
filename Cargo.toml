@@ -112,7 +112,7 @@ flate2 = "1.1.11"
 # MVP+reference types+bulk memory) in lumen-script. Interpreter, no JIT/codegen;
 # no default features: no `wat` (JS only accepts bytes; tests add it as a
 # dev-dependency) and no `memory64`.
-wasmi = { version = "2.0.5", default-features = false, features = ["std", "validate", "simd"] }
+wasmi = { version = "2.0.5", default-features = false, features = ["std", "validate", "simd", "auto-dispatch"] }
 # Its own parser: `lumen-script` writes atomic instructions as plain ones
 # (`wasm_atomics.rs`), so +0 new crates.
 wasmparser = { version = "0.228.0", default-features = false, features = ["std", "validate", "simd"] }
@@ -133,7 +133,10 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinHttp",
+    "Win32_Networking_WinSock",
     "Win32_Graphics_Gdi",
     "Win32_Media",
     # Processes without rights and process protections (lumen-sandbox).
@@ -152,6 +155,7 @@ windows-sys = { version = "0.61.2", features = [
     # Printing (lumen-shell `sys::print_dialog`, `sys::PrinterJob`):
     # PrintDlgEx and the GDI print job (StartDoc/StartPage/EndDoc).
     "Win32_Storage_Xps",
+    "Win32_Graphics_Printing",
     "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
@@ -213,6 +217,8 @@ windows = { version = "0.101.0", default-features = false, features = [
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_WindowsAndMessaging",
+    # Assistive technology (lumen-shell `sys::uia`): UI Automation.
+    "Win32_UI_Accessibility",
 ] }
 # Web Audio 2026-12-17: Ogg/WebM Vorbis for `decodeAudioData` in lumen-media
 # (Media Foundation has no Vorbis decoder). Pure Rust, no unsafe; no default

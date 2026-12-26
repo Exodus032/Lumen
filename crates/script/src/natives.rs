@@ -2032,10 +2032,31 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             for (raw, on) in [(old, false), (new, true)] {
                 let Some(raw) = raw else { continue };
                 let id = node(&ctx, d, raw)?;
-                d.set_element_state(id, ElementState::FULLSCREEN, on);
+                if d.element_state(id).contains(ElementState::FULLSCREEN) != on {
+                    d.set_top_layer(id, ElementState::FULLSCREEN, on, None);
+                }
             }
             Ok(())
         })
+    });
+    // `requestFullscreen()` of a node, or its end; whether the answer comes
+    // later (`I.fullscreenTold`).
+    def!("askFullscreen", |sh,
+                           ctx: Ctx<'js>,
+                           raw: Option<u32>|
+     -> Result<bool> {
+        let id = raw
+            .map(|raw| sh.with_doc(|d| node(&ctx, d, raw)))
+            .transpose()?;
+        Ok(sh.host.borrow_mut().ask_fullscreen(id))
+    });
+    // Whether documents here may fill the screen at all.
+    def!("mayFill", |sh| -> bool {
+        let policy = sh.with_doc(|d| {
+            let policy = d.security.as_ref().map(|s| &s.policy);
+            policy.and_then(|p| p.allows_feature("fullscreen"))
+        });
+        policy.unwrap_or(true)
     });
     // `requestPointerLock()` of a node, or its end; `false` in a sandbox
     // that forbids it.
@@ -4641,7 +4662,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             return Err(dom_err(
                 &ctx,
                 "DataCloneError",
-                "The history state object is larger than 64 KiB.",
+                "The history state object is too large.",
             ));
         }
         let current = sh.doc_url();
@@ -4742,7 +4763,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             return Err(dom_err(
                 &ctx,
                 "DataCloneError",
-                "The navigation state object is larger than 64 KiB.",
+                "The navigation state object is too large.",
             ));
         }
         let state: Option<std::sync::Arc<str>> = json.map(Into::into);

@@ -916,12 +916,14 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::PrintJob(_) => "PrintJob",
             EngineEvent::AudioPlaying(_) => "AudioPlaying",
             EngineEvent::PointerLock(_) => "PointerLock",
+            EngineEvent::Fullscreen(_) => "Fullscreen",
             EngineEvent::Memory(_) => "Memory",
             EngineEvent::PdfViewer => "PdfViewer",
             EngineEvent::AllowCertificate { .. } => "AllowCertificate",
             EngineEvent::BackToSafety => "BackToSafety",
             EngineEvent::Unresponsive(_) => "Unresponsive",
             EngineEvent::EvalResult(_) => "EvalResult",
+            EngineEvent::Accessibility(_) => "Accessibility",
         })
         .collect()
 }

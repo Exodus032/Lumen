@@ -159,7 +159,11 @@ impl FrameSpec {
             srcdoc,
             name: el.attr("name").unwrap_or("").to_owned(),
             sandbox: attr("sandbox").map(Sandbox::parse).unwrap_or_default(),
-            allow: attr("allow").map(str::to_owned),
+            allow: match attr("allowfullscreen").or(attr("webkitallowfullscreen")) {
+                // (Listed last: `allow` knows better.)
+                Some(_) => Some(format!("{}; fullscreen *", attr("allow").unwrap_or(""))),
+                None => attr("allow").map(str::to_owned),
+            },
             referrer: attr("referrerpolicy").and_then(ReferrerPolicy::parse),
             loading: attr("loading").unwrap_or("").trim().to_ascii_lowercase(),
             plugin: false,
@@ -394,6 +398,8 @@ pub(crate) struct FrameSlot {
     requested: bool,
     /// The child's last document size (for scrollbars/metadata).
     pub doc_size: Size,
+    /// What assistive technology gets to know of it.
+    pub(crate) a11y: Option<Arc<lumen_common::a11y::Tree>>,
     /// The document it shows or was asked for has loaded, or failed to.
     loaded: bool,
     /// It shows a document, and its element asks for another.
@@ -437,11 +443,13 @@ pub(crate) struct FrameRuntime {
     from_child: Receiver<FrameMessage>,
     /// What it was last told ([`EngineCommand::Mute`]).
     muted: Cell<bool>,
+    /// … and [`EngineCommand::Accessibility`].
+    pub(crate) listened: Cell<bool>,
     /// Send the child the parent's current viewport size.
     viewport: Size,
     scale: f32,
     /// The child's scroll offset (the parent forwards `ScrollPosition`).
-    scroll: Point,
+    pub(crate) scroll: Point,
     /// The engine of a frame of this origin, which has its realm in this
     /// document's QuickJS runtime: this one steps it each turn. (Script may
     /// ask for its document meanwhile: [`install_frame_starter`].)
@@ -611,6 +619,7 @@ impl Engine {
                         origin: security.origin.clone(),
                         lazy: spec.loading == "lazy",
                         doc_size: Size::ZERO,
+                        a11y: None,
                         renewed: false,
                         replaces: false,
                         guarded: false,
@@ -969,6 +978,9 @@ impl Engine {
         let messages = runtime.messages.clone();
         let commands = runtime.commands.clone();
         slot.loaded = false;
+        // (The new one takes itself for seen until it is told.)
+        slot.in_view = InView::SHOWN;
+        slot.watched = false;
         let left = slot.runtime.replace(runtime);
         if was_local && let Some(realms) = realms {
             realms.leave(context);
@@ -1052,6 +1064,11 @@ impl Engine {
                 // The parent list itself is unchanged: re-emit it so the
                 // shell damages only the frame rect (serial compare).
                 self.repaint_existing_frame();
+            }
+            EngineEvent::Accessibility(tree) => {
+                if let Some(i) = index(self) {
+                    self.frames[i].a11y = Some(tree);
+                }
             }
             EngineEvent::LoadFinished => {
                 let Some(i) = index(self) else { return };
@@ -1160,6 +1177,18 @@ impl Engine {
                     self.pointer.lock_frame = Some(element);
                 }
                 self.emit(EngineEvent::PointerLock(wanted));
+            }
+            EngineEvent::Fullscreen(true) => {
+                self.pointer.full_frame = Some(element);
+                if let Some(state) = self.state() {
+                    state.borrow_mut().fill_screen(element);
+                }
+                self.emit(EngineEvent::Fullscreen(true));
+            }
+            EngineEvent::Fullscreen(false) => {
+                if self.pointer.full_frame == Some(element) {
+                    self.emit(EngineEvent::Fullscreen(false));
+                }
             }
             EngineEvent::PictureInPicture(wanted) => {
                 if wanted.is_some() {
@@ -1972,6 +2001,7 @@ impl FrameSetup {
             messages,
             from_child,
             muted: Cell::new(false),
+            listened: Cell::new(false),
             viewport,
             scale,
             scroll: Point::ZERO,

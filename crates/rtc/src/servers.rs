@@ -1,7 +1,7 @@
 //! STUN and TURN servers: their URLs, names and TCP/TLS connections.
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -77,10 +77,9 @@ impl ServerUrl {
     }
 
     pub fn resolve(&self) -> Vec<SocketAddr> {
-        (self.host.as_str(), self.port)
-            .to_socket_addrs()
-            .map(|a| a.take(4).collect())
-            .unwrap_or_default()
+        let mut all = lumen_common::dns::resolve(&self.host, self.port).unwrap_or_default();
+        all.truncate(4);
+        all
     }
 }
 

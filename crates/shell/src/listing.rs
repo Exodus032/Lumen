@@ -279,6 +279,16 @@ pub fn time_label(secs: u64, offset: i64) -> String {
     format!("{h12}:{min:02} {half}")
 }
 
+/// Local date and time of `secs`: `5/27/25, 3:41 PM`.
+pub fn short_date(secs: u64, offset: i64) -> String {
+    let (y, m, d) = civil(local_day(secs, offset));
+    format!(
+        "{m}/{d}/{:02}, {}",
+        y.rem_euclid(100),
+        time_label(secs, offset)
+    )
+}
+
 /// The body of `about:history?q=…` for `entries` (oldest first) at Unix
 /// time `now` in a zone `offset` seconds east of UTC.
 pub fn history_body(
