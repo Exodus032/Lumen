@@ -497,13 +497,14 @@ pub(crate) fn install_worker<'js>(
     services: &EngineServices,
     handles: Rc<RefCell<Handles>>,
     wake: Rc<dyn Fn()>,
+    fonts: Rc<dyn Fn() -> FontScope>,
 ) -> Result<Object<'js>> {
     let backend = CanvasBackend {
         services: services.clone(),
         handles,
         pixels: Rc::new(|_| None),
         paint: wake,
-        fonts: Rc::new(|| FontScope::NONE),
+        fonts,
         // (A worker has no viewport.)
         media: Rc::new(|| MediaContext {
             viewport: Size::default(),

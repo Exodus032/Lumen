@@ -271,7 +271,7 @@ function report(e) {
 class WorkerGlobalScope extends EventTarget { constructor() { illegal(); } }
 tag(WorkerGlobalScope, 'WorkerGlobalScope');
 const SCOPE = WorkerGlobalScope.prototype;
-const SCOPE_MEMBERS = new Set(['fetch', 'caches', 'scheduler', 'indexedDB', 'createImageBitmap', 'crypto', 'performance']);
+const SCOPE_MEMBERS = new Set(['fetch', 'caches', 'scheduler', 'indexedDB', 'createImageBitmap', 'crypto', 'performance', 'fonts']);
 const replaceable = (o, k, get) => Object.defineProperty(o, k, {
   get, set(value) { Object.defineProperty(G, k, { value, writable: true, enumerable: true, configurable: true }); },
   enumerable: true, configurable: true,
@@ -304,6 +304,12 @@ const WORKER_PARTS = {
   locks: ['', 'I.locks = Object.create(LockManager.prototype);\n({ Lock, LockManager });'],
   connection: ['', 'I.connection = Object.create(NetworkInformation.prototype);\n({ NetworkInformation });'],
   storage: ['const permChunk = () => ({ persisted: () => false });', 'delete StorageManager.prototype.persist;\nI.storageManager = storageManager;\n({ StorageManager });'],
+  fonts: [`const { getHandler, setHandler } = I, C = N.canvas();
+const fontParts = font => {
+  const p = C.font(font, null, null);
+  if (!p) throw domErr('SyntaxError', \`Could not resolve '\${font}' as a font.\`);
+  return [p[2], +p[4] || 400, p[5]];
+};`, '({ FontFace, FontFaceSet, fonts: fontFaceSet });'],
   violation: ['const { evClass } = I;', '({ SecurityPolicyViolationEvent });'],
   trustedtypes: ["const ID = I.ID, NS = ['http://www.w3.org/1999/xhtml', 'http://www.w3.org/2000/svg'];",
     `T.hook(required === null ? null : checkEval);
@@ -365,6 +371,7 @@ lazy('locks', 'Lock LockManager');
 lazy('connection', 'NetworkInformation');
 lazy('storage', 'StorageManager');
 lazy('uadata', 'NavigatorUAData');
+lazy('fonts', 'fonts FontFace FontFaceSet');
 lazy('violation', 'SecurityPolicyViolationEvent');
 lazy('trustedtypes', 'trustedTypes TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory');
 I.cspViolation = (_, init) => { loadChunk('violation'); I.violationEvent(G, init); };

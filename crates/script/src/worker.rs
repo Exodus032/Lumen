@@ -33,6 +33,7 @@ use lumen_common::csp::{Csp, Directive};
 use lumen_common::msg::TabId;
 use lumen_common::net::POLICY_REFUSAL;
 use lumen_common::net::{Client, Destination, Initiator, Mode, Redirect, Request};
+use lumen_common::text::FontScope;
 use rquickjs::allocator::RustAllocator;
 use rquickjs::context::EvalOptions;
 use rquickjs::function::{IntoArgs, Rest};
@@ -697,6 +698,8 @@ pub(crate) struct WorkerShared {
     /// (`OffscreenCanvas`, `ImageBitmap`; released when the worker stops) and
     /// transferred element placeholders, which belong to the page.
     canvas_handles: Rc<RefCell<crate::canvas::Handles>>,
+    /// Whose fonts `self.fonts` holds, once it has any.
+    fonts: Cell<FontScope>,
     deadline: Rc<Cell<Option<Instant>>>,
     interrupted: Rc<Cell<bool>>,
     /// See `Shared::over` of a document.
@@ -913,6 +916,7 @@ pub(crate) fn worker_main_with(
         bodies: RefCell::new(HashMap::new()),
         next_body: Cell::new(1),
         canvas_handles: Rc::default(),
+        fonts: Cell::new(FontScope::NONE),
         deadline,
         interrupted,
         over,
@@ -1407,6 +1411,10 @@ impl Drop for WorkerThread {
         // transferred element placeholders were disowned at transfer time.
         for handle in self.shared.canvas_handles.borrow_mut().take_owned() {
             self.shared.services.canvas.release(handle);
+        }
+        let fonts = self.shared.fonts.replace(FontScope::NONE);
+        if fonts != FontScope::NONE {
+            self.shared.services.text.drop_font_scope(fonts);
         }
         self.shared.gate.release_values();
         self.internals = None;
@@ -2115,15 +2123,44 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
         n.set(
             "canvas",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Object<'js>> {
-                let page = sh.clone();
+                let (page, worker) = (sh.clone(), sh.clone());
                 crate::canvas::install_worker(
                     &ctx,
                     &sh.services,
                     sh.canvas_handles.clone(),
                     Rc::new(move || page.wake_page()),
+                    Rc::new(move || worker.fonts.get()),
                 )
             })?,
         )?;
+    }
+    // `self.fonts`: as a document's, but without `@font-face` rules.
+    {
+        let sh = s.clone();
+        n.set(
+            "fontFaceUrls",
+            Function::new(ctx.clone(), move |body: String| {
+                natives::font_face_urls(&sh.services, &body, &sh.url)
+            })?,
+        )?;
+        let sh = s.clone();
+        n.set(
+            "addFontFace",
+            Function::new(ctx.clone(), move |body: String, data: Value<'js>| -> bool {
+                let face = sh.services.style.parse_font_face(&body, &sh.url);
+                let (Some(face), Some(data)) = (face, natives::js_bytes(data)) else {
+                    return false;
+                };
+                if sh.fonts.get() == FontScope::NONE {
+                    sh.fonts.set(FontScope::new_unique());
+                }
+                let text = &sh.services.text;
+                text.register_web_font(sh.fonts.get(), &face, data).is_ok()
+            })?,
+        )?;
+        for name in ["cssFontFaces", "matchFontFaces"] {
+            n.set(name, Function::new(ctx.clone(), Vec::<u32>::new)?)?;
+        }
     }
     // WebCodecs (the `codecs` chunk).
     {

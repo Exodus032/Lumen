@@ -5110,6 +5110,16 @@ impl ScriptHost for DocState {
         self.place.close(id, asked);
     }
 
+    fn focus_own_frame(&mut self) {
+        if self.frame_bridge.is_frame() {
+            self.out.emit(EngineEvent::FrameFocused);
+        }
+    }
+
+    fn unfocus_frame(&mut self, element: NodeId) {
+        self.frame_bridge.unfocus(element);
+    }
+
     fn focus_context(&mut self, id: u32) {
         self.place.focus(id, self.activation());
     }

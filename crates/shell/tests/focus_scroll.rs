@@ -190,3 +190,85 @@ fn visibility_transitions_change_at_their_ends() {
     assert_eq!(page.eval("ends.length"), "2");
     assert_eq!(page.eval(seen), "hidden visible");
 }
+
+/// A wheel over a frame scrolls the frame, at its end the page around it;
+/// `overscroll-behavior` keeps it in. (A `srcdoc` document is in no quirks
+/// mode: the margins of its text count.)
+#[test]
+fn wheels_leave_frames_at_their_end() {
+    use lumen_common::Point;
+    use lumen_common::msg::{EngineCommand, InputEvent};
+
+    let page = Page::open(
+        r#"<!doctype html><style>body{margin:0;height:4000px}iframe{position:absolute;top:0;border:0;width:200px;height:200px}</style>
+<iframe srcdoc="<p style='height:400px'>"></iframe>
+<iframe style="left:300px" srcdoc="<style>html{overscroll-behavior:contain}</style><p>short"></iframe>
+<script>
+const scrolled = async (own, top) => {
+  while (frames[0].scrollY !== own || scrollY !== top) await new Promise(r => setTimeout(r, 5));
+  return [frames[0].scrollY, scrollY].join();
+};
+</script>"#,
+    );
+    let ready = "while (frames.length < 2 || [frames[0], frames[1]].some(f => !f.document.querySelector('p'))) await new Promise(r => setTimeout(r, 5)); return 'ready'";
+    assert_eq!(page.run(ready), "ready");
+    let wheel = |x: f32| {
+        page.send(EngineCommand::Input(InputEvent::Wheel {
+            pos: Point::new(x, 100.0),
+            dx: 0.0,
+            dy: 300.0,
+        }));
+    };
+    wheel(100.0);
+    assert_eq!(page.run("return scrolled(232, 0)"), "232,0");
+    wheel(400.0);
+    wheel(100.0);
+    assert_eq!(page.run("return scrolled(232, 300)"), "232,300");
+    page.close();
+}
+
+/// Keys a frame has no room for are the page's around it, but for Space.
+#[test]
+fn space_stays_in_the_frame() {
+    use lumen_common::msg::{
+        EngineCommand, EngineEvent, InputEvent, Key, KeyEvent, Modifiers, NamedKey,
+    };
+
+    let page = Page::open(
+        "<!doctype html><body style='height:4000px'><iframe srcdoc='<p>short'></iframe>",
+    );
+    let ready = "while (!frames[0].document.querySelector('p')) await new Promise(r => setTimeout(r, 5)); frames[0].focus(); return document.activeElement.localName";
+    assert_eq!(page.run(ready), "iframe");
+    for key in [Key::Character(' '), Key::Named(NamedKey::ArrowDown)] {
+        page.send(EngineCommand::Input(InputEvent::KeyDown(KeyEvent {
+            key,
+            modifiers: Modifiers::default(),
+            repeat: false,
+        })));
+    }
+    let passed = page.until(|e| matches!(e, EngineEvent::KeyUnhandled(_)));
+    assert!(
+        matches!(&passed, EngineEvent::KeyUnhandled(k) if k.key == Key::Named(NamedKey::ArrowDown)),
+        "{passed:?}"
+    );
+    page.close();
+}
+
+/// Script that focuses a frame's window or something in it focuses the
+/// frame; what has the focus outside takes it from what is in the frame.
+#[test]
+fn focus_goes_into_frames_and_out_again() {
+    let page =
+        Page::open("<!doctype html><body><input id=i><iframe id=f srcdoc='<input id=j>'></iframe>");
+    page.send(lumen_common::msg::EngineCommand::SetFocus(true));
+    let got = page.run(
+        "while (!frames[0].document.getElementById('j')) await new Promise(r => setTimeout(r, 5));
+         const inner = frames[0].document, at = () => [document.activeElement.id, inner.activeElement.id, inner.hasFocus()].join();
+         const out = []; i.focus(); frames[0].focus(); out.push(at());
+         inner.getElementById('j').focus(); out.push(at());
+         i.focus(); while (inner.activeElement.id) await new Promise(r => setTimeout(r, 5)); out.push(at());
+         return out.join(' ');",
+    );
+    assert_eq!(got, "f,,true f,j,true i,,false");
+    page.close();
+}

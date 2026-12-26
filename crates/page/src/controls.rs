@@ -255,6 +255,7 @@ impl Engine {
     /// Fire the `change` owed after focus moved without the page (script
     /// `focus()`/`blur()`, node removal) and sync page-private state.
     pub(crate) fn reconcile_focus_events(&mut self) {
+        self.sync_focus_frame();
         self.check_composition_focus();
         self.date_focus_reconciled();
         let Some(state) = self.state() else { return };
