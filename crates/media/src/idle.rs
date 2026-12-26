@@ -48,6 +48,8 @@ impl Idle {
         }
         let start = match self.since {
             Some((start, playing)) if playing == use_.playing => start,
+            // (One that loops only comes by its end.)
+            Some((start, _)) if use_.ended && !use_.visible => start,
             _ => {
                 self.since = Some((now, use_.playing));
                 now

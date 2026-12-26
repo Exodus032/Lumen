@@ -1573,6 +1573,8 @@ fn run_decode(
         if generation != seen_seek {
             seen_seek = generation;
             let target = shared.seek_target();
+            // A loop that nobody sees starts again without a decoder.
+            let unseen = ended && !shared.visible.load(Ordering::Acquire);
             clock = target;
             anchor_clock = target;
             anchor_wall = Instant::now();
@@ -1584,9 +1586,11 @@ fn run_decode(
             }
             queue.clear();
             skipped = None;
-            resting = false;
-            idle = Idle::default();
-            shared.resting.store(false, Ordering::Release);
+            if !unseen {
+                resting = false;
+                idle = Idle::default();
+                shared.resting.store(false, Ordering::Release);
+            }
             drop_until = target;
             eos_sent = false;
             drained = false;
@@ -1793,13 +1797,32 @@ fn run_decode(
         if has_video && resting {
             // The clock runs on alone; what it passes is not needed again.
             let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slot) = tracks.iter_mut().find(|s| s.kind == Kind::Video) {
+            let slot = tracks.iter_mut().find(|s| s.kind == Kind::Video);
+            if let Some(slot) = slot.filter(|s| !s.buffer.stale(generation)) {
+                let mut full = false;
                 if let Buffer::File(buffer) = &mut slot.buffer {
                     buffer.playhead = clock;
+                    let end = buffer.end_time().unwrap_or(0.0);
+                    full = buffer.eos || shared.video_full(buffer, end);
                 }
                 slot.buffer.replay(clock);
                 let end = slot.buffer.end_time().unwrap_or(0.0);
                 video_done = slot.buffer.eos() && clock + 0.05 >= end;
+                // The new position is there as soon as its samples are.
+                if !started && !slot.buffer.is_empty() {
+                    shared.started.store(true, Ordering::Release);
+                    anchor_clock = clock;
+                    anchor_wall = now;
+                    drop_until = 0.0;
+                }
+                if in_order && !held && shared.started.load(Ordering::Acquire) {
+                    let ready = if full || end - clock >= ENOUGH_SECONDS {
+                        ReadyState::HaveEnoughData
+                    } else {
+                        ReadyState::HaveCurrentData
+                    };
+                    shared.advance_ready(ready, seen_seek);
+                }
             }
         } else if has_video {
             let track_turn;
