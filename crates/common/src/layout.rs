@@ -2486,7 +2486,8 @@ pub fn overflow_areas(
         // (A box without an area adds nothing itself, but for an inline one.)
         let empty = |r: &Rect| r.width <= 0.0 || r.height <= 0.0;
         let nothing = is_box && s.display != Display::Inline && empty(&f.rect);
-        let mut out = if nothing { f.rect } else { margin_box };
+        // (Margins only count inside scroll containers, `inflow`.)
+        let mut out = f.rect;
         if !clip_x {
             let x = out.x.min(area.x);
             out.width = out.max_x().max(area.max_x()) - x;

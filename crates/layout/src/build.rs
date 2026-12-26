@@ -2009,7 +2009,7 @@ impl<'a> Builder<'a> {
             BoxKind::Inline(Box::new(content)),
             None,
             anon,
-            convert::anonymous_block(),
+            convert::anonymous_lines(),
         );
         n.children = children;
         let id = self.tree.push(n);

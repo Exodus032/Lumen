@@ -274,3 +274,27 @@ fn positioned_inputs_with_a_ratio_take_their_size_from_their_insets() {
     assert_eq!(size("a"), (90.0, 160.0));
     assert_eq!(size("b"), (300.0, 150.0));
 }
+
+/// A box as wide as its content has room for the floats beside its text
+/// (the "[show]" of a table heading), a block below them does not add.
+#[test]
+fn floats_before_text_widen_a_box_that_fits_its_content() {
+    let float = "<span style='float: right; width: 50px; height: 9px'></span>";
+    let width = |html: &str| {
+        load(&format!(
+            "<!DOCTYPE html><div style='display: table'><b id=t style='display: block'>{html}</b></div>"
+        ))
+        .rect("t")
+        .width
+    };
+    let text = width("some words");
+    assert_eq!(width(&format!("{float}some words")), text + 50.0);
+    assert_eq!(width(&format!("some words{float}")), text + 50.0);
+    assert_eq!(
+        width(&format!(
+            "{float}<div style='overflow: hidden'>some words</div>"
+        )),
+        text + 50.0
+    );
+    assert_eq!(width(&format!("{float}<div>some words</div>")), text);
+}
