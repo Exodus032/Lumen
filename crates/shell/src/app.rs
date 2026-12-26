@@ -75,6 +75,8 @@ mod app_menus;
 mod app_permissions;
 #[path = "app_picker.rs"]
 mod app_picker;
+#[path = "app_print.rs"]
+mod app_print;
 #[path = "app_session.rs"]
 mod app_session;
 #[path = "app_settings.rs"]
@@ -183,6 +185,9 @@ pub enum UserEvent {
     Frame(WindowId, frame::FrameEvent),
     /// The Save As dialog of that window chose where to save a page.
     SavePage(WindowId, Box<msg::DownloadRequest>, std::path::PathBuf),
+    /// A file was chosen to export the passwords to (`true`) or to import
+    /// them from, for the settings page in the tab (with its epoch).
+    PasswordsFile(WindowId, (TabId, u64, bool), std::path::PathBuf),
     /// Where to save the page of a tab as a PDF.
     SavePdf(WindowId, TabId, std::path::PathBuf),
     /// A media surface presented a new frame or controls state (coalesced:
@@ -200,6 +205,8 @@ pub enum UserEvent {
     Automation(automation::Command),
     /// Progress or outcome of a download worker.
     Download(DownloadEvent),
+    /// A helper thread of that window's print preview.
+    Preview(WindowId, app_print::PreviewEvent),
     /// The print dialog or a print worker of that window reports.
     Print(WindowId, PrintEvent),
     /// A notification was clicked (which button: empty for none) or closed
@@ -474,6 +481,8 @@ struct App {
     downloads_pressed: Option<BubbleHit>,
     /// (Automation) what the Save As dialog would ask about.
     save_asked: Option<msg::DownloadRequest>,
+    /// Automation: a file for the passwords is asked for (tab, epoch, export).
+    passwords_asked: Option<(TabId, u64, bool)>,
     /// How far the tab strip is scrolled, and the tab and strip that was
     /// last brought into view ([`App::show_active_tab`]).
     tab_scroll: f32,
@@ -518,6 +527,7 @@ struct App {
     resize_drag: Option<ResizeDrag>,
     /// The file chooser (native dialog, or automation `choose-files`).
     file_chooser: FileChooser,
+    print_ui: app_print::PrintUi,
     /// The print job and the print status bubble.
     printing: Printing,
     /// Files dragged from the OS over the window.
@@ -668,6 +678,7 @@ impl App {
             downloads_hover: None,
             downloads_pressed: None,
             save_asked: None,
+            passwords_asked: None,
             tab_scroll: 0.0,
             tab_shown: (None, 0, 0.0),
             settings,
@@ -686,6 +697,7 @@ impl App {
             viewport_sent_at: None,
             resize_drag: None,
             file_chooser: FileChooser::default(),
+            print_ui: app_print::PrintUi::default(),
             printing: Printing::default(),
             os_drop: OsDrop::default(),
         }
@@ -1840,7 +1852,7 @@ impl App {
         if self.prompt_pointer(p) {
             return;
         }
-        if self.share_pointer(p) {
+        if self.share_pointer(p) || self.preview_pointer(p) {
             return;
         }
         if self.picker_pointer(p) {
@@ -2142,6 +2154,8 @@ impl App {
                 }
                 if self.picker_of_share() {
                     self.share_key(key, modifiers.shift);
+                } else if self.preview_key(key, modifiers, None) {
+                    // (It took it.)
                 } else if self.tabs.popup().is_some() {
                     self.popup_key(key, modifiers);
                     if self.tabs.popup().is_none() {
@@ -2198,7 +2212,7 @@ impl App {
                     self.find_insert(&text);
                     return;
                 }
-                if self.bubble_field_insert(&text) {
+                if self.bubble_field_insert(&text) || self.preview_text(&text) {
                     return;
                 }
                 for c in text.chars().filter(|c| !c.is_control()) {
@@ -2287,6 +2301,12 @@ impl App {
                 self.file_drag_at(p, msg::FileDragPhase::Over, files.clone());
                 self.file_drag_at(p, msg::FileDragPhase::Drop, files);
             }
+            Command::SavePage(path) if self.passwords_asked.is_some() => {
+                if let Some(asked) = self.passwords_asked.take() {
+                    self.passwords_file(asked, &path);
+                }
+            }
+            Command::SavePage(path) if self.answer_preview_path(&path) => {}
             Command::SavePage(path) => match self.save_asked.take() {
                 Some(req) => self.save_page_to(req, path),
                 None => self.save_page(Some(path)),
@@ -2350,10 +2370,8 @@ impl App {
     /// Print `tab`: Ctrl+P / the menu (`requested: false`) or its
     /// `window.print()` (`requested`: the engine waits for settings or a
     /// refusal). One job per window; a request during a job or from a
-    /// background tab is refused. Interactively the print dialog opens on a
-    /// helper thread and the chosen printer's paper sets the page size; in
-    /// automation runs (or with `pdf`) the pages go straight to a PDF file,
-    /// never through a dialog.
+    /// background tab is refused. The preview opens, unless the pages are to
+    /// go straight to the file `pdf`.
     fn start_print(&mut self, tab: TabId, requested: bool, pdf: Option<std::path::PathBuf>) {
         let Some((engine, active)) = self.tabs.engine_of(tab) else {
             return;
@@ -2367,7 +2385,7 @@ impl App {
         {
             self.printing.active = None;
         }
-        if self.printing.active.is_some() || (requested && !active) {
+        if self.printing.active.is_some() || self.preview_open() || (requested && !active) {
             if requested {
                 let _ = engine.send(msg::EngineCommand::PrintDone);
             }
@@ -2376,18 +2394,41 @@ impl App {
             }
             return;
         }
-        let pdf = pdf.or_else(|| {
-            automation_enabled()
-                .then(|| std::env::temp_dir().join(format!("lumen-print-{}.pdf", tab.0)))
+        let Some(path) = pdf else {
+            self.open_preview(tab, engine.clone());
+            return;
+        };
+        let engine = engine.clone();
+        self.printing.active = Some(ActiveJob {
+            tab,
+            engine: engine.clone(),
+            target: Some(Target::Pdf(path)),
         });
-        if let Some(path) = pdf {
-            self.printing.active = Some(ActiveJob {
-                tab,
-                engine: engine.clone(),
-                target: Some(Target::Pdf(path)),
-            });
-            self.set_print_status(Status::Printing { done: 0, total: 0 }, false);
-            let _ = engine.send(msg::EngineCommand::Print(printing::default_settings()));
+        self.set_print_status(Status::Printing { done: 0, total: 0 }, false);
+        let _ = engine.send(msg::EngineCommand::Print(printing::default_settings()));
+    }
+
+    /// What the print threads of this window report with.
+    fn print_reporter(&self) -> impl Fn(PrintEvent) + Send + use<> {
+        let (proxy, id) = (Arc::clone(&self.proxy), self.window_id());
+        move |event| {
+            if let Ok(p) = proxy.lock() {
+                let _ = p.send_event(UserEvent::Print(id, event));
+            }
+        }
+    }
+
+    /// Print `tab` with the print dialog of Windows, on a helper thread
+    /// (`requested`: the engine waits for the end of it).
+    fn system_print(
+        &mut self,
+        tab: TabId,
+        engine: std::sync::mpsc::Sender<msg::EngineCommand>,
+        requested: bool,
+    ) {
+        if automation_enabled() {
+            eprintln!("lumen-print: system dialog");
+            let _ = engine.send(msg::EngineCommand::PrintDone);
             return;
         }
         self.printing.active = Some(ActiveJob {
@@ -2399,13 +2440,7 @@ impl App {
             .gfx
             .as_ref()
             .map_or(0, |g| sys::window_handle(&g.window));
-        let proxy = Arc::clone(&self.proxy);
-        let id = self.window_id();
-        let report = move |event| {
-            if let Ok(p) = proxy.lock() {
-                let _ = p.send_event(UserEvent::Print(id, event));
-            }
-        };
+        let report = self.print_reporter();
         let (rasterizer, text) = (Arc::clone(&self.rasterizer), Arc::clone(&self.text));
         let spawned = std::thread::Builder::new()
             .name("lumen-print".into())
@@ -2437,39 +2472,7 @@ impl App {
                 }
             }
             Some(Target::Pdf(path)) => {
-                let proxy = Arc::clone(&self.proxy);
-                let id = self.window_id();
-                let report = move |event| {
-                    if let Ok(p) = proxy.lock() {
-                        let _ = p.send_event(UserEvent::Print(id, event));
-                    }
-                };
-                let (painter, text) = (Arc::clone(&self.painter), Arc::clone(&self.text));
-                let spawned = std::thread::Builder::new()
-                    .name("lumen-print-pdf".into())
-                    .spawn(move || {
-                        if job.pages.is_empty() {
-                            report(PrintEvent::Finished {
-                                pages: 0,
-                                path: Some(path),
-                            });
-                            return;
-                        }
-                        let progress = |done| report(PrintEvent::Progress { done, total });
-                        match printing::write_pdf(&job, &path, &*painter, &*text, progress) {
-                            Ok(pages) => report(PrintEvent::Finished {
-                                pages,
-                                path: Some(path),
-                            }),
-                            Err(e) => {
-                                report(PrintEvent::Failed(format!("{}: {e}", path.display())))
-                            }
-                        }
-                    });
-                if let Err(e) = spawned {
-                    self.print_event(PrintEvent::Failed(e.to_string()));
-                    return;
-                }
+                self.write_pdf(job, path);
             }
             None => {
                 self.printing.active = None;
@@ -2477,6 +2480,35 @@ impl App {
             }
         }
         self.set_print_status(Status::Printing { done: 0, total }, false);
+    }
+
+    /// Write `job`, the window's, to `path`.
+    fn write_pdf(&mut self, job: Box<msg::PrintJob>, path: std::path::PathBuf) {
+        let total = job.pages.len();
+        let report = self.print_reporter();
+        let (painter, text) = (Arc::clone(&self.painter), Arc::clone(&self.text));
+        let spawned = std::thread::Builder::new()
+            .name("lumen-print-pdf".into())
+            .spawn(move || {
+                if job.pages.is_empty() {
+                    report(PrintEvent::Finished {
+                        pages: 0,
+                        path: Some(path),
+                    });
+                    return;
+                }
+                let progress = |done| report(PrintEvent::Progress { done, total });
+                match printing::write_pdf(&job, &path, &*painter, &*text, progress) {
+                    Ok(pages) => report(PrintEvent::Finished {
+                        pages,
+                        path: Some(path),
+                    }),
+                    Err(e) => report(PrintEvent::Failed(format!("{}: {e}", path.display()))),
+                }
+            });
+        if let Err(e) = spawned {
+            self.print_event(PrintEvent::Failed(e.to_string()));
+        }
     }
 
     /// A print helper thread's report.
@@ -2887,6 +2919,7 @@ impl App {
             MenuAction::ViewSource => self.run_action(Action::ViewSource),
             MenuAction::Print => self.run_action(Action::Print),
             MenuAction::SavePdf => self.save_pdf(),
+            MenuAction::PrintOption(choice) => self.preview_choice(choice),
             MenuAction::Respell(word) => {
                 self.tabs
                     .send_active(msg::EngineCommand::Respell(Some(word)));
@@ -2941,6 +2974,7 @@ impl App {
             || self.downloads_button(state, button)
             || self.zoom_button(state, button)
             || self.share_button(state, button)
+            || self.preview_button(state, button)
             || self.picker_button(state, button)
             || self.popup_button(state, button)
             || self.find_button(state, button)
@@ -3242,7 +3276,7 @@ impl App {
         if self.tabs.dialog().is_some() {
             return; // modal
         }
-        if self.share_wheel(delta) {
+        if self.share_wheel(delta) || self.preview_wheel(delta) {
             return;
         }
         if self.modifiers.control_key() && self.pointer.is_some_and(|p| p.y >= self.page_top()) {
@@ -3404,7 +3438,8 @@ impl App {
             dialog_shown: self.tabs.dialog().is_some(),
             popup_shown: self.tabs.popup().is_some()
                 || self.context_menu.is_some()
-                || self.picker_of_share(),
+                || self.picker_of_share()
+                || self.preview_shown(),
             loading: self.tabs.active().is_some_and(|t| t.is_loading()),
             find_focused: self.find_focused(),
             fullscreen: self.fullscreen,
@@ -3487,7 +3522,7 @@ impl App {
                 if let Some(key) = keys::dom_key_or_text(&event.logical_key, text) {
                     if self.context_menu.is_some() {
                         self.menu_key(key);
-                    } else if !self.share_key(key, m.shift) {
+                    } else if !self.share_key(key, m.shift) && !self.preview_key(key, m, text) {
                         self.popup_key(key, m);
                         // The page sees the release of the key that closed it.
                         if self.tabs.popup().is_none()
@@ -4061,7 +4096,7 @@ impl App {
             });
         let zoom_bubble = zoom_bubble.or(print_bubble);
         let prompt = self.restore_overlay().or_else(|| self.prompt_overlay());
-        let share = self.share_overlay();
+        let share = self.share_overlay().or_else(|| self.preview_overlay());
         let autofill = self.autofill_overlays();
         let window_rect = self.window_rect();
         let menu = self.context_menu.as_ref().map(|m| {
@@ -4575,7 +4610,7 @@ impl App {
             self.open_context_menu(tab, req);
             return;
         }
-        if self.share_event(tab, &event) {
+        if self.share_event(tab, &event) || self.preview_engine_event(tab, &event) {
             return;
         }
         if self.permission_event(tab, &event) {
@@ -4685,8 +4720,8 @@ impl App {
             field.insert(text, None);
         } else if self.find_focused() {
             self.find_insert(text);
-        } else {
-            self.bubble_field_insert(text);
+        } else if !self.bubble_field_insert(text) {
+            self.preview_text(text);
         }
         self.request_redraw();
     }

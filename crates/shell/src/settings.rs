@@ -164,6 +164,12 @@ impl SearchEngine {
     }
 }
 
+/// `tag` looks like a language (`en`, `pt-BR`).
+fn is_language(tag: &str) -> bool {
+    let good = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    (2..=35).contains(&tag.len()) && tag.chars().all(good)
+}
+
 /// Which proxy the connections go through.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProxyChoice {
@@ -289,6 +295,8 @@ pub struct Settings {
 
     /// What the user writes is looked over for misspelled words.
     pub check_spelling: bool,
+    /// In these languages (tags); none: those set up in Windows.
+    pub spelling_languages: Vec<String>,
 
     // Autofill.
     /// Sign-ins are offered for saving.
@@ -332,6 +340,7 @@ impl Default for Settings {
             dns: DnsChoice::System,
             dns_server: String::new(),
             check_spelling: true,
+            spelling_languages: Vec::new(),
             save_passwords: true,
             save_addresses: true,
             max_live_tabs: crate::discard::MAX_LIVE as u8,
@@ -420,6 +429,10 @@ impl Settings {
                 "proxy_script" => s.proxy_script = value.to_owned(),
                 "dns" => s.dns = DnsChoice::parse(value).unwrap_or(defaults.dns),
                 "dns_server" => s.dns_server = value.to_owned(),
+                "spelling_languages" => {
+                    let tags = value.split(',').filter(|t| is_language(t));
+                    s.spelling_languages = tags.map(str::to_owned).collect();
+                }
                 "check_spelling" => {
                     s.check_spelling = parse_bool(value).unwrap_or(defaults.check_spelling);
                 }
@@ -484,6 +497,7 @@ impl Settings {
         put("dns", self.dns.as_str());
         put("dns_server", &self.dns_server);
         put("check_spelling", b(self.check_spelling));
+        put("spelling_languages", &self.spelling_languages.join(","));
         put("save_passwords", b(self.save_passwords));
         put("save_addresses", b(self.save_addresses));
         put("max_live_tabs", &self.max_live_tabs.to_string());
@@ -659,7 +673,12 @@ impl Settings {
                     self.dns = dns;
                 }
             }
-            "spelling" => self.check_spelling = checked("check_spelling"),
+            "spelling" => {
+                self.check_spelling = checked("check_spelling");
+                let chosen = pairs.iter().filter(|(k, _)| k == "spelling_language");
+                let chosen = chosen.map(|(_, v)| v.to_string());
+                self.spelling_languages = chosen.filter(|t| is_language(t)).collect();
+            }
             "passwords" => self.save_passwords = checked("save_passwords"),
             "addresses" => self.save_addresses = checked("save_addresses"),
             "javascript" => self.javascript = checked("javascript"),
@@ -729,6 +748,9 @@ pub enum Request {
     /// `action=password-remove&origin=…&username=…`: forget one saved
     /// password.
     PasswordRemove { origin: String, username: String },
+    /// `action=passwords-export` / `-import`: to or from a file still to be
+    /// chosen.
+    PasswordsFile { export: bool },
     /// `action=address-remove&id=…`: forget one saved address.
     AddressRemove(String),
     /// `action=address-save&id=…&name=…&address-line1=…`: a saved address with
@@ -791,6 +813,8 @@ impl Request {
                     },
                     None => Request::Invalid,
                 },
+                "passwords-export" => Request::PasswordsFile { export: true },
+                "passwords-import" => Request::PasswordsFile { export: false },
                 "address-remove" => match get("id").filter(|i| !i.is_empty()) {
                     Some(id) => Request::AddressRemove(id.to_owned()),
                     None => Request::Invalid,
@@ -1166,6 +1190,7 @@ mod tests {
             dns: DnsChoice::Automatic,
             dns_server: "https://d.test/q{?dns}".into(),
             check_spelling: false,
+            spelling_languages: vec!["de-DE".into(), "sv".into()],
             save_passwords: false,
             save_addresses: false,
             max_live_tabs: 7,

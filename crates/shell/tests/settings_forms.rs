@@ -116,6 +116,7 @@ fn custom() -> Settings {
         dns: DnsChoice::Server,
         dns_server: "https://d.test/q{?dns}".into(),
         check_spelling: false,
+        spelling_languages: vec!["de-DE".into(), "xx-made-up".into()],
         save_passwords: false,
         save_addresses: false,
         max_live_tabs: 9,
@@ -217,7 +218,10 @@ fn each_section_applies_only_its_fields() {
                 expected.dns = target.dns;
                 expected.dns_server = target.dns_server.clone();
             }
-            "spelling" => expected.check_spelling = target.check_spelling,
+            "spelling" => {
+                expected.check_spelling = target.check_spelling;
+                expected.spelling_languages = target.spelling_languages.clone();
+            }
             "passwords" => expected.save_passwords = target.save_passwords,
             "addresses" => expected.save_addresses = target.save_addresses,
             "javascript" => expected.javascript = target.javascript,

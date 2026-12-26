@@ -2608,6 +2608,12 @@ impl TabManager {
             EngineEvent::LoadFailed { url, error } => {
                 // An error page: shown for `url`, but nobody's document.
                 t.forget_document();
+                t.memory = None;
+                t.audible = false;
+                t.text_input = None;
+                t.popup = None;
+                t.bubble = None;
+                t.pdf_viewer = false;
                 t.committed_url = Some(url);
                 t.failed = !matches!(error, Error::Certificate(_));
                 t.pending_entry = false;
@@ -5295,6 +5301,16 @@ mod tests {
         assert!(h.mgr.bubble().is_none(), "navigation hides it");
         h.loaded();
         assert_eq!(h.mgr.text_input(), None, "a new document has no focus");
+        h.inject(EngineEvent::TextInput(Some(state)));
+        h.mgr.navigate(u("https://c.test/"));
+        h.inject(EngineEvent::LoadStarted {
+            url: u("https://c.test/"),
+        });
+        h.inject(EngineEvent::LoadFailed {
+            url: u("https://c.test/"),
+            error: Error::Timeout,
+        });
+        assert_eq!(h.mgr.text_input(), None, "nor has an error page");
     }
 
     #[test]

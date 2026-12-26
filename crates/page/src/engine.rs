@@ -456,9 +456,15 @@ impl Commands {
         .flatten()
     }
 
-    /// Block until the shell's print dialog for the job closed.
-    pub fn wait_print_done(&self) {
-        let _ = self.wait_for(|cmd| (*cmd == EngineCommand::PrintDone).then_some(()));
+    /// Block until the shell's print dialog for the job closed (`None`), or
+    /// wants the document with other settings.
+    pub fn wait_print_done(&self) -> Option<PrintSettings> {
+        self.wait_for(|cmd| match cmd {
+            EngineCommand::Print(settings) => Some(Some(*settings)),
+            EngineCommand::PrintDone => Some(None),
+            _ => None,
+        })
+        .flatten()
     }
 }
 

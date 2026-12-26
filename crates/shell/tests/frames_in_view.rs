@@ -57,17 +57,20 @@ fn unseen_frames_of_other_origins_draw_nothing() {
     ]
     .concat();
     let page = Page::visit(web(&body), "https://a.test/");
-    std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(
-        page.run("return moved()"),
-        "far still ticks,none still ticks,own draws ticks,seen draws ticks,zero draws ticks"
-    );
+    // (The first picture of a frame is made in any case; a busy computer takes
+    // its time for them.)
+    let settles = |expected: &str| {
+        let start = std::time::Instant::now();
+        loop {
+            let got = page.run("return moved()");
+            if got == expected || start.elapsed() > Duration::from_secs(20) {
+                return assert_eq!(got, expected);
+            }
+        }
+    };
+    settles("far still ticks,none still ticks,own draws ticks,seen draws ticks,zero draws ticks");
     page.send(EngineCommand::ScrollPosition(Point::new(0.0, 4800.0)));
-    std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(
-        page.run("return moved()"),
-        "far draws ticks,none still ticks,own draws ticks,seen still ticks,zero draws ticks"
-    );
+    settles("far draws ticks,none still ticks,own draws ticks,seen still ticks,zero draws ticks");
     page.close();
 }
 
