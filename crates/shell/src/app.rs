@@ -64,6 +64,9 @@ use crate::zoom::{ZoomMap, ZoomStep};
 mod app_address;
 #[path = "app_autofill.rs"]
 mod app_autofill;
+#[path = "app_downloads.rs"]
+mod app_downloads;
+use app_downloads::shown_downloads;
 #[path = "app_frame.rs"]
 mod app_frame;
 #[path = "app_menus.rs"]
@@ -72,6 +75,8 @@ mod app_menus;
 mod app_permissions;
 #[path = "app_picker.rs"]
 mod app_picker;
+#[path = "app_session.rs"]
+mod app_session;
 #[path = "app_settings.rs"]
 mod app_settings;
 #[path = "app_share.rs"]
@@ -178,6 +183,8 @@ pub enum UserEvent {
     Frame(WindowId, frame::FrameEvent),
     /// The Save As dialog of that window chose where to save a page.
     SavePage(WindowId, Box<msg::DownloadRequest>, std::path::PathBuf),
+    /// Where to save the page of a tab as a PDF.
+    SavePdf(WindowId, TabId, std::path::PathBuf),
     /// A media surface presented a new frame or controls state (coalesced:
     /// posted at most once per trailing edge of the flag).
     VideoFrame,
@@ -307,6 +314,8 @@ struct Gfx {
 struct App {
     text: Arc<dyn TextSystem>,
     rasterizer: Arc<dyn Rasterizer>,
+    /// Pictures for PDFs.
+    painter: Arc<dyn lumen_common::display::DisplayListBuilder>,
     pages: Arc<Pages>,
     /// The cookie jar behind `pages`, saved on exit.
     fetcher: Arc<lumen_net::NetFetcher>,
@@ -419,6 +428,8 @@ struct App {
     /// Per-host page zoom (percent; `Settings::page_zoom` elsewhere), shared
     /// by every window.
     zoom_map: Rc<RefCell<ZoomMap>>,
+    /// See [`app_windows::Common::closed_windows`].
+    closed_windows: Rc<RefCell<Vec<crate::tabs::ClosedWindow>>>,
     /// The zoom bubble is shown until this time (extended while hovered).
     zoom_bubble: Option<Instant>,
     /// A message in the place of the status bubble, until then.
@@ -431,6 +442,10 @@ struct App {
     zoom_wheel: f64,
     /// Site permission prompts of this window's tabs.
     prompts: app_permissions::PromptUi,
+    /// What was open when Lumen did not end properly, on offer.
+    restore: app_session::RestoreUi,
+    /// What was open the last time (the first window, until it opens).
+    last_windows: Option<crate::settings::SavedWindows>,
     /// Pickers for what pages may see, and everything they see now.
     sharing: app_share::ShareUi,
     shares: Rc<RefCell<app_share::Shares>>,
@@ -457,6 +472,8 @@ struct App {
     downloads_hover: Option<BubbleHit>,
     /// A press on this bubble part (its release acts when still over it).
     downloads_pressed: Option<BubbleHit>,
+    /// (Automation) what the Save As dialog would ask about.
+    save_asked: Option<msg::DownloadRequest>,
     /// How far the tab strip is scrolled, and the tab and strip that was
     /// last brought into view ([`App::show_active_tab`]).
     tab_scroll: f32,
@@ -537,6 +554,7 @@ impl App {
                 tab_scroll: 0.0,
                 offers: 0,
                 small,
+                pinned: 0,
             },
         )
         .height;
@@ -568,6 +586,7 @@ impl App {
         App {
             text: Arc::clone(&common.text),
             rasterizer: Arc::clone(&common.rasterizer),
+            painter: Arc::clone(&common.painter),
             pages: profile.pages,
             fetcher: profile.fetcher,
             script: profile.script,
@@ -625,13 +644,16 @@ impl App {
             find_focus: false,
             find_hover: None,
             find_pressed: None,
-            zoom_map: Rc::clone(&common.zoom_map),
+            zoom_map: Rc::clone(&profile.zoom_map),
+            closed_windows: Rc::clone(&common.closed_windows),
             zoom_bubble: None,
             message: None,
             zoom_reset_hover: false,
             zoom_pressed: false,
             zoom_wheel: 0.0,
             prompts: app_permissions::PromptUi::default(),
+            restore: app_session::RestoreUi::default(),
+            last_windows: None,
             sharing: app_share::ShareUi::default(),
             shares: Rc::clone(&common.shares),
             autofill: app_autofill::AutofillUi::default(),
@@ -645,6 +667,7 @@ impl App {
             downloads_close_at: None,
             downloads_hover: None,
             downloads_pressed: None,
+            save_asked: None,
             tab_scroll: 0.0,
             tab_shown: (None, 0, 0.0),
             settings,
@@ -771,103 +794,6 @@ impl App {
             self.zoom_reset_hover = false;
             self.request_redraw();
         }
-    }
-
-    /// Save `req` (any tab): a unique file in the download directory,
-    /// written (and fetched, without a body) on a worker thread through the
-    /// engines' fetcher; the bubble opens for a few seconds.
-    fn start_download(&mut self, req: &msg::DownloadRequest) {
-        let Some(dir) = downloads::download_dir(|k| std::env::var_os(k)) else {
-            eprintln!("lumen: download: no download directory");
-            return;
-        };
-        let job = self.downloads.borrow_mut().start(req, &dir);
-        self.run_download(job);
-    }
-
-    /// Run a download job on a worker thread (listed, bubble shown).
-    fn run_download(&mut self, job: downloads::Job) {
-        if automation_enabled() {
-            eprintln!("lumen-download: started {}", job.path.display());
-        }
-        self.update_downloads_page();
-        let fetcher: Arc<dyn lumen_common::net::Fetcher> = self.pages.clone();
-        let proxy = Arc::clone(&self.proxy);
-        let spawned = std::thread::Builder::new()
-            .name("lumen-download".into())
-            .spawn(move || {
-                let report = |event| {
-                    if let Ok(p) = proxy.lock() {
-                        let _ = p.send_event(UserEvent::Download(event));
-                    }
-                };
-                downloads::run(job, &*fetcher, &report);
-            });
-        if let Err(e) = spawned {
-            eprintln!("lumen: download: {e}");
-        }
-        self.downloads_open = true;
-        self.downloads_close_at = Some(Instant::now() + DOWNLOADS_BUBBLE_TIME);
-        self.request_redraw();
-    }
-
-    /// Ctrl+S: save the active page ("Webpage, HTML only"). `to`: the
-    /// automation path; otherwise the native Save As dialog asks on a helper
-    /// thread (its answer comes back as `UserEvent::SavePage`). Automation
-    /// runs never open the dialog.
-    fn save_page(&mut self, to: Option<std::path::PathBuf>) {
-        let Some(req) = self
-            .tabs
-            .active()
-            .filter(|t| t.url().as_str() != NEW_TAB_URL)
-            .map(|t| downloads::save_page_request(t.url(), t.display_title()))
-        else {
-            return;
-        };
-        if let Some(path) = to {
-            self.save_page_to(req, path);
-            return;
-        }
-        self.save_as(req, ("Webpage, HTML only", "*.html"));
-    }
-
-    /// Ask on a helper thread where to save `req` (`filter`: the kind of file
-    /// the dialog names).
-    fn save_as(&mut self, req: msg::DownloadRequest, filter: (&'static str, &'static str)) {
-        if automation_enabled() {
-            eprintln!("lumen-save-page: dialog {}", req.filename);
-            return;
-        }
-        let owner = self
-            .gfx
-            .as_ref()
-            .map_or(0, |g| sys::window_handle(&g.window));
-        let id = self.window_id();
-        let proxy = Arc::clone(&self.proxy);
-        let spawned = std::thread::Builder::new()
-            .name("lumen-save-as".into())
-            .spawn(move || {
-                let dir = downloads::download_dir(|k| std::env::var_os(k));
-                if let Some(path) =
-                    sys::pick_save_path(owner, dir.as_deref(), &req.filename, filter)
-                    && let Ok(p) = proxy.lock()
-                {
-                    let _ = p.send_event(UserEvent::SavePage(id, Box::new(req), path));
-                }
-            });
-        if let Err(e) = spawned {
-            eprintln!("lumen: save page: {e}");
-        }
-    }
-
-    /// Write the page of `req` to `path` (a download job: listed and shown
-    /// in the bubble like any download).
-    fn save_page_to(&mut self, req: msg::DownloadRequest, path: std::path::PathBuf) {
-        if automation_enabled() {
-            eprintln!("lumen-save-page: {}", path.display());
-        }
-        let job = self.downloads.borrow_mut().start_at(&req, path);
-        self.run_download(job);
     }
 
     /// This window's id (a dummy before it exists).
@@ -1031,14 +957,14 @@ impl App {
                 self.bookmarks_edited(tab);
                 Some(listing::bookmarks_url(&q))
             }
-            ListAction::ShowDownload(id) => {
-                if let Some(d) = self.downloads.borrow().items().iter().find(|d| d.id == id) {
-                    downloads::show_in_folder(&d.path);
-                }
+            ListAction::Download(id, action) => {
+                self.download_action(id, action);
                 None
             }
             ListAction::ClearDownloads => {
-                self.downloads.borrow_mut().clear_finished();
+                self.downloads
+                    .borrow_mut()
+                    .clear_finished(self.incognito, 0);
                 self.update_downloads_page();
                 None
             }
@@ -1062,170 +988,6 @@ impl App {
         }
         self.request_redraw();
         true
-    }
-
-    /// Hand the downloads to `about:downloads` and reload the tabs showing
-    /// it (after a download starts, ends or the list is cleared).
-    fn update_downloads_page(&mut self) {
-        let rows = self
-            .downloads
-            .borrow()
-            .items()
-            .iter()
-            .rev()
-            .map(|d| DownloadRow {
-                id: d.id,
-                name: d.name.clone(),
-                path: d.path.clone(),
-                status: d.status_text(),
-                complete: d.state == DownloadState::Complete,
-            })
-            .collect();
-        self.pages.set_downloads(rows);
-        self.tabs.reload_where(|t| {
-            t.is_live() && t.url().scheme() == "about" && t.url().path() == "downloads"
-        });
-    }
-
-    /// A worker's report: update the list (and the button's ring).
-    fn download_event(&mut self, event: &DownloadEvent) {
-        let mut list = self.downloads.borrow_mut();
-        let Some(d) = list.update(event) else {
-            return;
-        };
-        if automation_enabled() {
-            let path = d.path.display();
-            match event {
-                DownloadEvent::Complete { bytes, .. } => {
-                    eprintln!("lumen-download: complete {path} {bytes}");
-                }
-                DownloadEvent::Failed { reason, .. } => {
-                    eprintln!("lumen-download: failed {path} {reason}");
-                }
-                DownloadEvent::Canceled { .. } => {
-                    eprintln!("lumen-download: failed {path} Canceled");
-                }
-                DownloadEvent::Progress { .. } => {}
-            }
-        }
-        drop(list);
-        if !matches!(event, DownloadEvent::Progress { .. }) {
-            self.update_downloads_page();
-        }
-        self.request_redraw();
-    }
-
-    /// Where the downloads bubble is drawn, while open.
-    fn downloads_layout(&self) -> Option<BubbleLayout> {
-        if !self.downloads_open {
-            return None;
-        }
-        let layout = self.layout();
-        Some(BubbleLayout::new(
-            layout.downloads?,
-            layout.width,
-            self.downloads.borrow().items().len(),
-        ))
-    }
-
-    fn close_downloads(&mut self) {
-        if self.downloads_open {
-            self.downloads_open = false;
-            self.downloads_close_at = None;
-            self.downloads_hover = None;
-            self.request_redraw();
-        }
-    }
-
-    /// The toolbar button: open (until dismissed) or close the bubble.
-    fn toggle_downloads(&mut self) {
-        if self.downloads_open {
-            self.close_downloads();
-        } else {
-            self.downloads_open = true;
-            self.downloads_close_at = None;
-            self.request_redraw();
-        }
-    }
-
-    /// Close the bubble opened by a download once its time is up (kept
-    /// while hovered).
-    fn expire_downloads(&mut self, now: Instant) {
-        if self.downloads_close_at.is_none_or(|at| now < at) {
-            return;
-        }
-        let hovered = self
-            .downloads_layout()
-            .zip(self.pointer)
-            .is_some_and(|(l, p)| l.rect.contains(p));
-        if hovered {
-            self.downloads_close_at = Some(now + DOWNLOADS_BUBBLE_TIME);
-        } else {
-            self.close_downloads();
-        }
-    }
-
-    /// A mouse button with the downloads bubble open; returns whether it
-    /// was consumed. Presses on the bubble act on release over the same
-    /// part; a press elsewhere closes it (on the toolbar button that is the
-    /// toggle, so that press is consumed; elsewhere it reaches its target).
-    fn downloads_button(&mut self, state: ElementState, button: winit::event::MouseButton) -> bool {
-        if state == ElementState::Released {
-            let Some(pressed) = self.downloads_pressed.take() else {
-                return false;
-            };
-            let over = self
-                .downloads_layout()
-                .zip(self.pointer)
-                .and_then(|(l, p)| l.hit(p));
-            if button == winit::event::MouseButton::Left && over == Some(pressed) {
-                self.downloads_click(pressed);
-            }
-            return true;
-        }
-        let (Some(layout), Some(p)) = (self.downloads_layout(), self.pointer) else {
-            return false;
-        };
-        if let Some(hit) = layout.hit(p) {
-            self.downloads_pressed = Some(hit);
-            return true;
-        }
-        self.close_downloads();
-        if self.layout().hit(p, self.tabs.active_index()) == Hit::Downloads {
-            self.downloads_pressed = Some(BubbleHit::Bubble);
-            return true;
-        }
-        false
-    }
-
-    /// A click on the bubble: a finished row opens its file, the row
-    /// button shows it in its folder or cancels the download.
-    fn downloads_click(&mut self, hit: BubbleHit) {
-        let opened = {
-            let list = self.downloads.borrow();
-            let shown = shown_downloads(&list);
-            match hit {
-                BubbleHit::Row(i) => shown
-                    .get(i)
-                    .filter(|d| d.state == DownloadState::Complete)
-                    .map(|d| downloads::open_file(&d.path))
-                    .is_some(),
-                BubbleHit::Button(i) => {
-                    if let Some(d) = shown.get(i) {
-                        match d.state {
-                            DownloadState::Complete => downloads::show_in_folder(&d.path),
-                            DownloadState::InProgress => d.cancel(),
-                            DownloadState::Failed(_) | DownloadState::Canceled => {}
-                        }
-                    }
-                    false
-                }
-                BubbleHit::Bubble => false,
-            }
-        };
-        if opened {
-            self.close_downloads();
-        }
     }
 
     /// F11: toggle borderless fullscreen on the current monitor.
@@ -1495,13 +1257,14 @@ impl App {
                 .settings
                 .show_bookmarks_bar
                 .then_some(self.bar_items.len()),
-            downloads: !self.downloads.borrow().is_empty(),
+            downloads: !self.downloads.borrow().is_empty(self.incognito),
             incognito: self.incognito,
             shares: self.share_count(),
             tab_scroll: self.tab_scroll,
             offers: usize::from(self.shown_bubble().is_some())
                 + usize::from(self.shown_address().is_some()),
             small: self.small,
+            pinned: self.tabs.pins(),
         };
         ChromeLayout::new(
             (w as f64 / self.scale) as f32,
@@ -1901,6 +1664,7 @@ impl App {
         let now = Instant::now();
         match self.init.take() {
             Some(WindowInit::Startup) => {
+                self.read_last_session();
                 let urls: Vec<Url> = std::mem::take(&mut self.options.urls)
                     .iter()
                     .filter_map(|s| self.omnibox.classify(s))
@@ -1920,8 +1684,12 @@ impl App {
                     }
                 }
             }
+            Some(WindowInit::Restore { session, storages }) => {
+                self.open_session(session, storages, now);
+            }
+            Some(WindowInit::Reopen(window)) => self.tabs.reopen_window(window, now),
             Some(WindowInit::Adopt(tab) | WindowInit::Small(tab)) => {
-                self.tabs.adopt_tab(*tab, now);
+                self.tabs.adopt_tab(*tab, None, now);
             }
             Some(WindowInit::Link {
                 url,
@@ -1976,36 +1744,63 @@ impl App {
     }
 
     /// A dragged tab released at `p`: near the strip it stays where the drag
-    /// put it; further away (or outside the window) it moves into a new
-    /// window there, unless it is the window's only tab.
+    /// put it; dropped on the strip of another window it goes there; anywhere
+    /// else it moves into a new window, unless it is the window's only tab.
     fn drop_tab(&mut self, drag: TabDrag, p: Point) {
         let window = self.window_rect();
         let near = p.y > -TAB_DETACH
             && p.y < chrome::TAB_STRIP_H + TAB_DETACH
             && p.x >= window.x
             && p.x <= window.max_x();
-        if near {
+        if near && window.contains(p) {
             return;
         }
-        let Some(tab) = self.tabs.detach_tab(drag.index, Instant::now()) else {
-            return;
-        };
-        // The new window's tab strip lands under the pointer.
-        let at = self.gfx.as_ref().and_then(|g| {
+        let desktop = |dx: f32, dy: f32| {
+            let g = self.gfx.as_ref()?;
             let origin = g.window.inner_position().ok()?;
             let s = self.scale;
             Some((
-                origin.x + (f64::from(p.x - 48.0) * s) as i32,
-                origin.y + (f64::from(p.y - 16.0) * s) as i32,
+                origin.x + (f64::from(p.x - dx) * s) as i32,
+                origin.y + (f64::from(p.y - dy) * s) as i32,
             ))
-        });
-        self.omnibox.blur();
-        self.find_focus = false;
-        self.requests.push(WindowRequest::TearOff {
-            tab: Box::new(tab),
-            at,
+        };
+        self.requests.push(WindowRequest::DropTab {
+            index: drag.index,
+            stays: near,
+            // (Over this window's page there may be another one behind it.)
+            on: desktop(0.0, 0.0).filter(|_| !window.contains(p)),
+            // The new window's tab strip lands under the pointer.
+            at: desktop(48.0, 16.0),
         });
         self.request_redraw();
+    }
+
+    /// A tab went to another window.
+    fn tab_left(&mut self) {
+        self.omnibox.blur();
+        self.find_focus = false;
+        self.request_redraw();
+    }
+
+    /// Where a tab dropped at `at` (physical desktop px) goes in this strip.
+    fn place_in_strip(&self, at: (i32, i32)) -> Option<usize> {
+        if self.small {
+            return None;
+        }
+        let origin = self.gfx.as_ref()?.window.inner_position().ok()?;
+        let p = Point::new(
+            (f64::from(at.0 - origin.x) / self.scale) as f32,
+            (f64::from(at.1 - origin.y) / self.scale) as f32,
+        );
+        let inside = p.x >= 0.0
+            && p.x < self.window_rect().max_x()
+            && (0.0..chrome::TAB_STRIP_H).contains(&p.y);
+        inside.then(|| {
+            let layout = self.layout();
+            let middle = |r: &Rect| r.x + r.width / 2.0;
+            let after = layout.tabs.iter().position(|r| p.x < middle(r));
+            after.unwrap_or(layout.tabs.len())
+        })
     }
 
     fn on_pointer_move(&mut self, p: Point) {
@@ -2037,6 +1832,9 @@ impl App {
                 }
                 self.request_page_redraw();
             }
+            return;
+        }
+        if self.restore_pointer(p) {
             return;
         }
         if self.prompt_pointer(p) {
@@ -2489,7 +2287,10 @@ impl App {
                 self.file_drag_at(p, msg::FileDragPhase::Over, files.clone());
                 self.file_drag_at(p, msg::FileDragPhase::Drop, files);
             }
-            Command::SavePage(path) => self.save_page(Some(path)),
+            Command::SavePage(path) => match self.save_asked.take() {
+                Some(req) => self.save_page_to(req, path),
+                None => self.save_page(Some(path)),
+            },
             Command::Permission(answer) => self.automation_permission(answer),
             Command::Share(what) => self.automation_share(&what),
             Command::Suggest(pick) => self.automation_suggest(pick),
@@ -2509,6 +2310,20 @@ impl App {
             },
             // Window selection is the `Browser`'s.
             Command::Window(_) => {}
+            Command::Restore(yes) => self.answer_restore(yes),
+            Command::Download(action, index) => {
+                let id = {
+                    let list = self.downloads.borrow();
+                    let mut mine = list.items().iter().rev();
+                    mine.by_ref()
+                        .filter(|d| d.private == self.incognito)
+                        .nth(index)
+                        .map(|d| d.id)
+                };
+                if let Some(id) = id {
+                    self.download_action(id, action);
+                }
+            }
             Command::Quit => event_loop.exit(),
         }
     }
@@ -2629,7 +2444,7 @@ impl App {
                         let _ = p.send_event(UserEvent::Print(id, event));
                     }
                 };
-                let (rasterizer, text) = (Arc::clone(&self.rasterizer), Arc::clone(&self.text));
+                let (painter, text) = (Arc::clone(&self.painter), Arc::clone(&self.text));
                 let spawned = std::thread::Builder::new()
                     .name("lumen-print-pdf".into())
                     .spawn(move || {
@@ -2641,7 +2456,7 @@ impl App {
                             return;
                         }
                         let progress = |done| report(PrintEvent::Progress { done, total });
-                        match printing::write_pdf(&job, &path, &*rasterizer, &*text, progress) {
+                        match printing::write_pdf(&job, &path, &*painter, &*text, progress) {
                             Ok(pages) => report(PrintEvent::Finished {
                                 pages,
                                 path: Some(path),
@@ -3071,6 +2886,17 @@ impl App {
             MenuAction::Reload => self.run_action(Action::Reload),
             MenuAction::ViewSource => self.run_action(Action::ViewSource),
             MenuAction::Print => self.run_action(Action::Print),
+            MenuAction::SavePdf => self.save_pdf(),
+            MenuAction::Respell(word) => {
+                self.tabs
+                    .send_active(msg::EngineCommand::Respell(Some(word)));
+            }
+            MenuAction::Learn(word) => {
+                if let Some(who) = lumen_common::spelling::get() {
+                    who.learn(&word);
+                }
+                self.tabs.send_active(msg::EngineCommand::Respell(None));
+            }
             other => self.run_menu_action(other),
         }
         true
@@ -3109,6 +2935,7 @@ impl App {
 
     fn on_mouse_button(&mut self, state: ElementState, button: winit::event::MouseButton) {
         if self.menu_button(state, button)
+            || self.restore_button(state, button)
             || self.prompt_button(state, button)
             || self.autofill_button(state, button)
             || self.downloads_button(state, button)
@@ -3726,7 +3553,16 @@ impl App {
             Action::Find(FindKey::Step { forward }) => self.find_step(forward),
             Action::Zoom(step) => self.zoom(step),
             Action::ReopenTab => {
-                if self.tabs.reopen_closed(Instant::now()) {
+                // (Whatever was closed last.)
+                let window = {
+                    let mut closed = self.closed_windows.borrow_mut();
+                    let last = closed.last().map(|w| w.at);
+                    let later = last.is_some() && last > self.tabs.last_closed();
+                    (later && !self.incognito && !self.small).then(|| closed.pop())
+                };
+                if let Some(Some(window)) = window {
+                    self.requests.push(WindowRequest::Reopen(window));
+                } else if self.tabs.reopen_closed(Instant::now()) {
                     self.omnibox.blur();
                     self.find_focus = false;
                     self.zoom_bubble = None;
@@ -4186,7 +4022,7 @@ impl App {
             let downloads = self.downloads.borrow();
             let list = chrome::build_downloads_bubble(
                 &layout,
-                &shown_downloads(&downloads),
+                &shown_downloads(&downloads, self.incognito),
                 self.downloads_hover,
                 &*self.text,
                 &self.theme,
@@ -4224,7 +4060,7 @@ impl App {
                 )
             });
         let zoom_bubble = zoom_bubble.or(print_bubble);
-        let prompt = self.prompt_overlay();
+        let prompt = self.restore_overlay().or_else(|| self.prompt_overlay());
         let share = self.share_overlay();
         let autofill = self.autofill_overlays();
         let window_rect = self.window_rect();
@@ -4358,6 +4194,7 @@ impl App {
                         icon: Mark::of(t.url(), icon.as_ref()),
                         loading: t.is_loading(),
                         audible: t.audible(),
+                        muted: t.muted(),
                         capturing: used.camera || used.microphone,
                         sharing: used.display,
                     }
@@ -4372,7 +4209,7 @@ impl App {
                 omnibox: &self.omnibox,
                 url_text: &url_text,
                 connection: active.map_or(crate::menus::Connection::Browser, |t| {
-                    crate::menus::Connection::of(t.url())
+                    app_menus::connection(&self.fetcher, t)
                 }),
                 hover: self.hover,
                 theme: &self.theme,
@@ -4390,7 +4227,7 @@ impl App {
                 },
                 bookmarks: &self.bar_items,
                 bookmark_icons: &bookmark_icons,
-                download_progress: self.downloads.borrow().progress(),
+                download_progress: self.downloads.borrow().progress(self.incognito),
                 downloads_open: self.downloads_open,
                 bookmarked,
                 shares: share_lines,
@@ -4754,6 +4591,17 @@ impl App {
             self.open_file_chooser(tab, req);
             return;
         }
+        match &event {
+            EngineEvent::AllowCertificate { host, fingerprint } => {
+                self.certificate_answer(tab, Some((host, *fingerprint)));
+                return;
+            }
+            EngineEvent::BackToSafety => {
+                self.certificate_answer(tab, None);
+                return;
+            }
+            _ => {}
+        }
         if let EngineEvent::PrintRequest = &event {
             self.start_print(tab, true, None);
             return;
@@ -4984,15 +4832,6 @@ impl App {
     }
 }
 
-/// The downloads bubble's rows: the newest downloads first.
-fn shown_downloads(list: &Downloads) -> Vec<&Download> {
-    list.items()
-        .iter()
-        .rev()
-        .take(downloads::MAX_ROWS)
-        .collect()
-}
-
 /// A left press on tab `index` (moved along while dragging) at window
 /// point `start`; `dragging` once it moved past the threshold.
 #[derive(Clone, Copy, Debug)]
@@ -5108,6 +4947,9 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::PrintJob(_)
         | EngineEvent::Memory(_)
         | EngineEvent::PdfViewer
+        | EngineEvent::AllowCertificate { .. }
+        | EngineEvent::BackToSafety
+        | EngineEvent::Unresponsive(_)
         | EngineEvent::Autofill(_)
         // (Handled before: `App::icon_event`.)
         | EngineEvent::SiteIcon(_)

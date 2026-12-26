@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use lumen_common::EngineServices;
 use lumen_common::Url;
 use lumen_common::capture_use;
-use lumen_common::display::Rasterizer;
+use lumen_common::display::{DisplayListBuilder, Rasterizer};
 use lumen_common::farewell;
 use lumen_common::msg::{EngineEvent, PopupShape, TabId, TabSpawner};
 use lumen_common::net::Initiator;
@@ -47,12 +47,25 @@ use super::{
 use crate::ShellDeps;
 use crate::automation::Command;
 use crate::downloads::{DownloadEvent, Downloads};
+use crate::frame::FrameEvent;
 use crate::history::GlobalHistory;
 use crate::internal::Pages;
-use crate::settings::{SavedStorage, Settings};
+use crate::settings::{SavedSession, SavedStorage, SavedWindows, Settings, Startup};
 use crate::sys;
-use crate::tabs::{Deliver, OpenMode, SharedHistory, Tab};
+use crate::tabs::{ClosedWindow, Deliver, OpenMode, SharedHistory, Tab};
 use crate::zoom::ZoomMap;
+
+/// Have what the user writes looked over, or not.
+pub(super) fn set_spelling(on: bool) {
+    #[cfg(windows)]
+    lumen_common::spelling::install(on.then(|| {
+        let settings = Settings::default_path();
+        let file = settings.map(|p| p.with_file_name("dictionary.txt"));
+        Arc::new(sys::spelling::Speller::new(file)) as _
+    }));
+    #[cfg(not(windows))]
+    let _ = on;
+}
 
 /// Quitting waits at most this long for the pages.
 const FAREWELL_LIMIT: Duration = Duration::from_secs(2);
@@ -61,11 +74,18 @@ const FAREWELL_LIMIT: Duration = Duration::from_secs(2);
 /// `--position`, like a cascade.
 const CASCADE: i32 = 32;
 
+/// Closed windows remembered for Ctrl+Shift+T.
+const MAX_CLOSED_WINDOWS: usize = 5;
+
+/// From something happening to writing down what is open.
+const SESSION_INTERVAL: Duration = Duration::from_secs(3);
+
 /// What every window shares, whatever its profile.
 #[derive(Clone)]
 pub(super) struct Common {
     pub text: Arc<dyn TextSystem>,
     pub rasterizer: Arc<dyn Rasterizer>,
+    pub painter: Arc<dyn DisplayListBuilder>,
     pub proxy: Arc<Mutex<EventLoopProxy<UserEvent>>>,
     /// Engine events into the loop (`UserEvent::Engine`).
     pub deliver: Deliver,
@@ -76,7 +96,8 @@ pub(super) struct Common {
     pub downloads: Rc<RefCell<Downloads>>,
     /// What pages see of the screen, windows and tabs.
     pub shares: Rc<RefCell<app_share::Shares>>,
-    pub zoom_map: Rc<RefCell<ZoomMap>>,
+    /// The last windows closed (never incognito ones).
+    pub closed_windows: Rc<RefCell<Vec<ClosedWindow>>>,
     /// The normal profile's engine services, the template of the
     /// incognito profile's.
     services: EngineServices,
@@ -93,6 +114,7 @@ pub(super) struct Profile {
     pub script: Option<Arc<lumen_script::ScriptEngine>>,
     /// Autocomplete entries and saved passwords.
     pub autofill: Arc<crate::autofill::Stores>,
+    pub zoom_map: Rc<RefCell<ZoomMap>>,
 }
 
 impl Profile {
@@ -144,6 +166,7 @@ impl Profile {
             history: Rc::new(RefCell::new(history)),
             script,
             autofill,
+            zoom_map: Rc::new(RefCell::new(normal.zoom_map.borrow().incognito())),
         }
     }
 }
@@ -158,6 +181,13 @@ pub(super) enum WindowInit {
     Adopt(Box<Tab>),
     /// The page of a small window (`app_small`).
     Small(Box<Tab>),
+    /// Tabs of the last time.
+    Restore {
+        session: SavedSession,
+        storages: Vec<SessionStorage>,
+    },
+    /// Ctrl+Shift+T.
+    Reopen(ClosedWindow),
     /// "Open link in new window".
     Link {
         url: Url,
@@ -177,15 +207,26 @@ pub(super) enum WindowRequest {
         sandbox: Sandbox,
         incognito: bool,
     },
+    /// A window of the last time.
+    Restore {
+        session: SavedSession,
+        storages: Vec<SessionStorage>,
+    },
+    /// Ctrl+Shift+T after a window was closed.
+    Reopen(ClosedWindow),
     /// Ctrl+Shift+W.
     Close,
     /// A picker for what a page may see opened: it needs every tab of the
     /// profile.
     ShareTabs,
-    /// A tab dropped away from its strip: a new window of the same profile
-    /// with its outer top-left at `at` (physical desktop px).
-    TearOff {
-        tab: Box<Tab>,
+    /// Tab `index` was dropped away from its strip (`on` that point of the
+    /// desktop, in physical px): it goes to the window whose strip is there,
+    /// or into a new one with its outer top-left at `at`, unless it `stays`
+    /// then (it was dropped close to where it was).
+    DropTab {
+        index: usize,
+        stays: bool,
+        on: Option<(i32, i32)>,
         at: Option<(i32, i32)>,
     },
     /// A small window a page opened.
@@ -217,6 +258,10 @@ pub(super) struct Browser {
     compaction: Compaction,
     /// The `sessionStorage` to save for the next start.
     session_storages: Option<Vec<SessionStorage>>,
+    /// What is in the file of what is open.
+    saved: Option<SavedWindows>,
+    /// When to look whether that changed.
+    session_look: Option<Instant>,
 }
 
 /// The service workers of a profile reach the browser through its event loop.
@@ -346,14 +391,17 @@ impl Browser {
         let common = Common {
             text: Arc::clone(&deps.services.text),
             rasterizer: deps.rasterizer,
+            painter: Arc::clone(&deps.services.display),
             proxy,
             deliver,
             prefs: Arc::clone(&deps.services.prefs),
             js_enabled: deps.services.script.is_some(),
             video_frame,
-            downloads: Rc::default(),
+            downloads: Rc::new(RefCell::new(
+                Downloads::default_path().map_or_else(Downloads::default, Downloads::load),
+            )),
             shares: Rc::default(),
-            zoom_map: Rc::default(),
+            closed_windows: Rc::default(),
             services: deps.services,
         };
         let autofill = Arc::new(crate::autofill::Stores {
@@ -379,7 +427,11 @@ impl Browser {
             history: Rc::new(RefCell::new(deps.history)),
             script: deps.script,
             autofill,
+            zoom_map: Rc::new(RefCell::new(
+                ZoomMap::default_path().map_or_else(ZoomMap::default, ZoomMap::load),
+            )),
         };
+        set_spelling(deps.settings.check_spelling);
         Browser {
             windows: Vec::new(),
             current: 0,
@@ -392,6 +444,8 @@ impl Browser {
             settings: deps.settings,
             compaction: Compaction::default(),
             session_storages: None,
+            saved: None,
+            session_look: None,
         }
     }
 
@@ -485,7 +539,7 @@ impl Browser {
             return;
         };
         let id = tab.id();
-        self.windows[idx].tabs.adopt_tab(*tab, Instant::now());
+        self.windows[idx].tabs.adopt_tab(*tab, None, Instant::now());
         self.focus_tab(id);
     }
 
@@ -517,21 +571,70 @@ impl Browser {
     /// Close window `idx` with all its tabs, once their pages agree; the last
     /// window exits. The
     /// session (`Startup::Continue`) is the last normal window to close;
-    /// closing the last incognito window discards the incognito profile.
+    /// closing the last incognito window discards the incognito profile. An
+    /// ordinary one can be opened again.
     fn close_window(&mut self, event_loop: &ActiveEventLoop, idx: usize) {
         // (Its pages may have something to say first.)
         if idx >= self.windows.len() || !self.windows[idx].tabs.close_window(Instant::now()) {
             return;
         }
         let mut app = self.windows.remove(idx);
-        if !app.incognito && !app.small && self.windows.iter().all(|w| w.incognito || w.small) {
-            self.session_storages = app.save_state();
-            app.fetcher.save_cookies();
+        if !app.incognito && !app.small {
+            if self.windows.iter().all(|w| w.incognito || w.small) {
+                self.save_session(std::slice::from_ref(&app), false);
+                app.fetcher.save_cookies();
+            } else if let Some(window) = app.tabs.as_closed(Instant::now()) {
+                let mut closed = self.common.closed_windows.borrow_mut();
+                if closed.len() == MAX_CLOSED_WINDOWS {
+                    closed.remove(0);
+                }
+                closed.push(window);
+            }
         }
         app.tabs.shutdown_all();
         drop(app);
+        self.window_gone(event_loop, idx);
+    }
+
+    /// The other window of the profile of window `idx` whose tab strip is at
+    /// `on` of the desktop, and the place in it.
+    fn strip_at(&self, idx: usize, on: (i32, i32)) -> Option<(usize, usize)> {
+        let incognito = self.windows[idx].incognito;
+        let mut others = self.windows.iter().enumerate();
+        others.find_map(|(i, w)| {
+            let fits = i != idx && w.incognito == incognito;
+            let place = fits.then(|| w.place_in_strip(on)).flatten()?;
+            Some((i, place))
+        })
+    }
+
+    /// Tab `index` of window `idx` goes to window `to` at `position`. Whether
+    /// it was the last one.
+    fn give_tab(&mut self, idx: usize, index: usize, (to, position): (usize, usize)) -> bool {
+        let now = Instant::now();
+        self.windows[idx].tab_left();
+        let from = &mut self.windows[idx].tabs;
+        let tab = from.detach_tab(index, now);
+        let emptied = tab.is_none();
+        let Some(tab) = tab.or_else(|| from.take_only_tab(now)) else {
+            return false;
+        };
+        let id = tab.id();
+        self.windows[to].tabs.adopt_tab(tab, Some(position), now);
+        self.focus_tab(id);
+        emptied
+    }
+
+    /// Window `idx` has given its last tab away.
+    fn remove_window(&mut self, event_loop: &ActiveEventLoop, idx: usize) {
+        drop(self.windows.remove(idx));
+        self.window_gone(event_loop, idx);
+    }
+
+    fn window_gone(&mut self, event_loop: &ActiveEventLoop, idx: usize) {
         if self.incognito.is_some() && !self.windows.iter().any(|w| w.incognito) {
             self.incognito = None;
+            self.common.downloads.borrow_mut().forget_private();
         }
         self.report_windows();
         if self.windows.is_empty() {
@@ -542,6 +645,48 @@ impl Browser {
             self.current -= 1;
         }
         self.current = self.current.min(self.windows.len() - 1);
+    }
+
+    /// Write down what `windows` have open (`running`: Lumen goes on). At the
+    /// end their `sessionStorage` is kept for [`Self::exiting`] if the next
+    /// start wants it.
+    fn save_session(&mut self, windows: &[App], running: bool) {
+        let Some(path) = SavedSession::default_path() else {
+            return;
+        };
+        let normal = || windows.iter().filter(|w| !w.incognito && !w.small);
+        let saved = SavedWindows {
+            windows: normal().map(App::saved_session).collect(),
+            running,
+        };
+        // (Nothing to remember of the last window while others are open that
+        // nobody may know of.)
+        if saved.windows.is_empty() || self.saved.as_ref() == Some(&saved) {
+            return;
+        }
+        if let Err(e) = saved.save(&path) {
+            eprintln!("lumen: session: {e}");
+        } else if !running && self.settings.startup == Startup::Continue {
+            let storages = normal().flat_map(|w| w.tabs.session_storages());
+            self.session_storages = Some(storages.collect());
+        }
+        self.saved = Some(saved);
+    }
+
+    /// Keep the file of what is open up to date, for when Lumen does not end
+    /// properly: a while after something happened. When to look again.
+    fn note_session(&mut self, now: Instant) -> Option<Instant> {
+        match self.session_look {
+            None => self.session_look = Some(now + SESSION_INTERVAL),
+            Some(at) if at <= now => {
+                self.session_look = None;
+                let windows = std::mem::take(&mut self.windows);
+                self.save_session(&windows, true);
+                self.windows = windows;
+            }
+            Some(_) => {}
+        }
+        self.session_look
     }
 
     /// Automation: `lumen-windows: N` whenever the window count changes.
@@ -623,7 +768,7 @@ impl Browser {
                 w.tabs.clear_session_storage();
             }
         }
-        let mut close = false;
+        let (mut close, mut emptied) = (false, false);
         for request in requests {
             match request {
                 WindowRequest::Open { incognito } => {
@@ -642,9 +787,30 @@ impl Browser {
                     };
                     self.open_window(event_loop, incognito, init, None);
                 }
-                WindowRequest::TearOff { tab, at } => {
-                    self.open_window(event_loop, incognito, WindowInit::Adopt(tab), at);
+                WindowRequest::Restore { session, storages } => {
+                    let init = WindowInit::Restore { session, storages };
+                    self.open_window(event_loop, incognito, init, None);
                 }
+                WindowRequest::Reopen(window) => {
+                    self.open_window(event_loop, incognito, WindowInit::Reopen(window), None);
+                }
+                WindowRequest::DropTab {
+                    index,
+                    stays,
+                    on,
+                    at,
+                } => match on.and_then(|on| self.strip_at(idx, on)) {
+                    Some(to) => emptied |= self.give_tab(idx, index, to),
+                    None if stays => {}
+                    None => {
+                        self.windows[idx].tab_left();
+                        let tabs = &mut self.windows[idx].tabs;
+                        if let Some(tab) = tabs.detach_tab(index, Instant::now()) {
+                            let init = WindowInit::Adopt(Box::new(tab));
+                            self.open_window(event_loop, incognito, init, at);
+                        }
+                    }
+                },
                 WindowRequest::Small { tab, shape } => {
                     self.open_small(event_loop, idx, tab, shape);
                 }
@@ -653,7 +819,9 @@ impl Browser {
                 WindowRequest::ShareTabs => self.offer_tabs(idx),
             }
         }
-        if close {
+        if emptied {
+            self.remove_window(event_loop, idx);
+        } else if close {
             self.close_window(event_loop, idx);
         }
     }
@@ -663,6 +831,9 @@ impl ApplicationHandler<UserEvent> for Browser {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if !std::mem::replace(&mut self.started, true) {
             self.open_window(event_loop, false, WindowInit::Startup, None);
+            if !self.windows.is_empty() {
+                self.after(event_loop, 0);
+            }
         }
     }
 
@@ -773,6 +944,17 @@ impl ApplicationHandler<UserEvent> for Browser {
                 app.finish_import(*applied);
                 idx
             }
+            UserEvent::Frame(_, FrameEvent::SessionEnding) => {
+                // Windows ends Lumen without asking further.
+                let windows = std::mem::take(&mut self.windows);
+                self.save_session(&windows, false);
+                self.windows = windows;
+                self.normal.fetcher.save_cookies();
+                self.common.downloads.borrow().save();
+                // (Or not, if someone cancels it.)
+                self.session_look = Some(Instant::now() + Duration::from_secs(60));
+                return;
+            }
             UserEvent::Frame(id, event) => {
                 let Some(idx) = self.window_index(id) else {
                     return;
@@ -803,6 +985,13 @@ impl ApplicationHandler<UserEvent> for Browser {
                 let Some(idx) = self.service_worker_request(incognito, request) else {
                     return;
                 };
+                idx
+            }
+            UserEvent::SavePdf(id, tab, path) => {
+                let Some(idx) = self.window_index(id) else {
+                    return;
+                };
+                self.windows[idx].start_print(tab, false, Some(path));
                 idx
             }
             UserEvent::SavePage(id, req, path) => {
@@ -869,7 +1058,8 @@ impl ApplicationHandler<UserEvent> for Browser {
             // (It goes through all the heaps: not on this thread.)
             std::thread::spawn(sys::compact_heaps);
         }
-        match [deadline, self.compaction.deadline()]
+        let session = self.note_session(now);
+        match [deadline, self.compaction.deadline(), session]
             .into_iter()
             .flatten()
             .min()
@@ -880,10 +1070,14 @@ impl ApplicationHandler<UserEvent> for Browser {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        let windows = std::mem::take(&mut self.windows);
+        self.save_session(&windows, false);
+        self.windows = windows;
         for w in &mut self.windows {
             w.tabs.shutdown_all();
         }
         self.windows.clear();
+        self.common.downloads.borrow().stop_all();
         // The pages' last handlers and requests.
         farewell::wait(FAREWELL_LIMIT);
         self.normal.fetcher.save_cookies();

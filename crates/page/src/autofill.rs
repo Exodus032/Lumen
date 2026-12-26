@@ -1285,6 +1285,11 @@ impl DocState {
                 })
                 .filter_map(|(n, f)| Some((n, address::put(doc, n, f, &address)?)))
                 .collect(),
+            Fill::NewPassword => {
+                let form = login_form(doc, &scope_inputs(doc, el))?;
+                let new = form.new.into_iter();
+                new.map(|p| (p, Put::Text(value.clone()))).collect()
+            }
             Fill::Credential { password } => {
                 let form = login_form(doc, &scope_inputs(doc, el))?;
                 let mut out = Vec::new();

@@ -537,6 +537,7 @@ impl PdfView {
             scale: 1.0,
             pages,
             title: self.title.clone(),
+            links: Vec::new(),
         }
     }
 
@@ -985,6 +986,7 @@ impl Engine {
             filename,
             mime,
             body: Some(body),
+            stream: None,
             client: None,
             gesture: true,
         }));

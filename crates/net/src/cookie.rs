@@ -251,27 +251,29 @@ pub(crate) struct Jar {
 }
 
 impl Jar {
-    pub fn clear(&mut self) {
-        self.cookies.clear();
+    /// Forget the cookies made since `from` (Unix seconds; 0: all).
+    pub fn clear(&mut self, from: u64) {
+        self.cookies.retain(|c| c.created < from);
     }
 
     /// The cookies that survive a restart.
-    pub fn persistent(&self) -> impl Iterator<Item = &CookieIn> {
+    /// With when they were made (Unix seconds).
+    pub fn persistent(&self) -> impl Iterator<Item = (&CookieIn, u64)> {
         let now = unix_now();
         self.cookies
             .iter()
-            .map(|s| &s.cookie)
-            .filter(move |c| c.expires.is_some() && !c.expired(now))
+            .map(|s| (&s.cookie, s.created))
+            .filter(move |(c, _)| c.expires.is_some() && !c.expired(now))
     }
 
     /// Store an imported or restored cookie; `false` when it has expired,
     /// covers a public suffix or no server could have set it.
-    pub fn insert(&mut self, cookie: CookieIn) -> bool {
+    /// `created`: 0 if nothing vouches for its age (it is not a new one).
+    pub fn insert(&mut self, cookie: CookieIn, created: u64) -> bool {
         let allowed = cookie.valid()
             && is_host(&cookie.domain)
             && !(cookie.domain_suffixed && site::is_public_suffix(&cookie.domain));
-        // Nothing vouches for its age: it is not a new one.
-        allowed && self.put(cookie, 0)
+        allowed && self.put(cookie, created)
     }
 
     /// Apply a `Set-Cookie` value from a response to `url` whose request
@@ -487,10 +489,10 @@ mod tests {
         };
         let mut jar = Jar::default();
         for site in 0..500 {
-            assert!(jar.insert(cookie(format!("small{site}.com"), 0)));
+            assert!(jar.insert(cookie(format!("small{site}.com"), 0), 0));
         }
         for i in 0..4_000 {
-            assert!(jar.insert(cookie(format!("flood{}.com", i / 170), i)));
+            assert!(jar.insert(cookie(format!("flood{}.com", i / 170), i), 0));
             assert!(jar.cookies.len() <= JAR_LIMIT.max);
         }
         let small = |s: &&Stored| s.cookie.domain.starts_with("small");
@@ -564,9 +566,9 @@ mod tests {
             unix_now(),
         )
         .unwrap();
-        assert!(jar.insert(old.clone()));
+        assert!(jar.insert(old.clone(), 0));
         old.domain = "github.io".to_owned();
-        assert!(!jar.insert(old));
+        assert!(!jar.insert(old, 0));
     }
 
     #[test]
@@ -619,7 +621,7 @@ mod tests {
         jar.set("b=1", &page, SiteContext::Strict);
         jar.set("c=1; HttpOnly", &page, SiteContext::Strict);
         let names =
-            |jar: &Jar| -> Vec<String> { jar.persistent().map(|c| c.name.clone()).collect() };
+            |jar: &Jar| -> Vec<String> { jar.persistent().map(|(c, _)| c.name.clone()).collect() };
         assert_eq!(names(&jar), ["a"]);
         jar.set_from_script("c=2", &page, SiteContext::Strict);
         jar.set_from_script("d=1; HttpOnly", &page, SiteContext::Strict);

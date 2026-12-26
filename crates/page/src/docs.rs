@@ -3,13 +3,13 @@
 
 use std::sync::Arc;
 
+use lumen_common::Url;
 use lumen_common::display::{CornerRadii, DisplayItem, DisplayList};
 use lumen_common::dom::{Attribute, Document, NodeId};
 use lumen_common::geom::{Rect, Size};
 use lumen_common::layout::PositionedGlyph;
 use lumen_common::style::{Color, FontFamily, FontStyle, FontWeight};
 use lumen_common::text::{FontDescriptor, TextSystem};
-use lumen_common::{Error, Url};
 
 pub(crate) const CRASH_BACKGROUND: Color = Color::rgb(0xF5, 0xF5, 0xF5);
 const CRASH_ACCENT: Color = Color::rgb(0xC6, 0x28, 0x28);
@@ -20,7 +20,7 @@ const CRASH_MARGIN: f32 = 48.0;
 const CRASH_MESSAGE_MAX: usize = 160;
 
 /// Builds `<html><head>[<title>]</head><body …>` and returns the body.
-fn skeleton(url: &Url, title: Option<&str>, body_style: &str) -> (Document, NodeId) {
+pub(crate) fn skeleton(url: &Url, title: Option<&str>, body_style: &str) -> (Document, NodeId) {
     let mut doc = Document::new(url.clone());
     let html = doc.create_element("html", vec![]);
     doc.append_child(doc.root(), html);
@@ -41,7 +41,7 @@ fn skeleton(url: &Url, title: Option<&str>, body_style: &str) -> (Document, Node
 }
 
 /// Appends `<name style=…>text</name>` to `parent`.
-fn add(
+pub(crate) fn add(
     doc: &mut Document,
     parent: NodeId,
     name: &str,
@@ -151,63 +151,6 @@ pub(crate) fn image_title(url: &Url, width: u32, height: u32) -> String {
     format!("{name} ({width}×{height})")
 }
 
-/// The page shown when a load fails (network error, unsupported content).
-/// Its title is the failed URL's host (the URL itself without one), so the
-/// tab no longer shows the previous page's title.
-pub(crate) fn error_document(url: &Url, error: &Error) -> Document {
-    let heading = match error {
-        Error::Network(_) | Error::Timeout => "This site can't be reached",
-        Error::Status(_) => "This page isn't working",
-        Error::InvalidUrl(_) | Error::UnsupportedScheme(_) => "This address can't be opened",
-        _ => "This page can't be displayed",
-    };
-    let title = url.host_str().unwrap_or(url.as_str());
-    let (mut doc, body) = skeleton(
-        url,
-        Some(title),
-        "margin: 0; padding: 64px 48px; background-color: #ffffff; color: #202124; font-family: sans-serif",
-    );
-    add(
-        &mut doc,
-        body,
-        "h1",
-        vec![Attribute::new(
-            "style",
-            "font-size: 24px; margin: 0 0 16px 0",
-        )],
-        heading,
-    );
-    add(
-        &mut doc,
-        body,
-        "p",
-        vec![Attribute::new(
-            "style",
-            "color: #5f6368; overflow-wrap: anywhere; margin: 0 0 8px 0",
-        )],
-        url.as_str(),
-    );
-    add(
-        &mut doc,
-        body,
-        "p",
-        vec![Attribute::new(
-            "style",
-            "color: #5f6368; font-size: 14px; margin: 0 0 24px 0",
-        )],
-        &error.to_string(),
-    );
-    let p = add(&mut doc, body, "p", vec![], "");
-    add(
-        &mut doc,
-        p,
-        "a",
-        vec![Attribute::new("href", url.as_str())],
-        "Try again",
-    );
-    doc
-}
-
 /// Decorative bar of the crash page (needs no text system).
 pub(crate) fn crash_banner(list: &mut DisplayList, viewport: Size) {
     list.push(DisplayItem::Rect {
@@ -309,21 +252,6 @@ mod tests {
         assert_eq!(image_title(&u, 4, 3), "cat.png (4×3)");
         let u = Url::parse("https://example.com/").unwrap();
         assert_eq!(image_title(&u, 1, 2), "example.com (1×2)");
-    }
-
-    #[test]
-    fn error_document_has_retry_link() {
-        let u = Url::parse("https://example.com/x").unwrap();
-        let doc = error_document(&u, &Error::Network("refused".into()));
-        let a = doc.elements_by_tag("a").next().unwrap();
-        assert_eq!(
-            doc.element(a).unwrap().attr("href"),
-            Some("https://example.com/x")
-        );
-        assert!(
-            doc.text_content(doc.root())
-                .contains("network error: refused")
-        );
     }
 
     #[test]

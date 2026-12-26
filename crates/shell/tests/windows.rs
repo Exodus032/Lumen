@@ -245,7 +245,7 @@ impl Browser {
         self.tabs.handle_event(tab, epoch, event, Instant::now());
         // (There is one window here: small ones are tabs, too.)
         for (tab, _) in self.tabs.take_outgoing() {
-            self.tabs.adopt_tab(tab, Instant::now());
+            self.tabs.adopt_tab(tab, None, Instant::now());
         }
         self.order.retain(|&id| self.tabs.has_tab(id));
         for tab in self.tabs.tabs() {

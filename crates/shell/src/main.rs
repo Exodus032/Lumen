@@ -52,6 +52,7 @@ fn main() {
         }
     }
     let settings = Settings::load(Settings::default_path().as_deref());
+    lumen_shell::proxy::apply(&settings);
     let mut prefs = settings.engine_prefs();
     // `--disable-javascript` is authoritative: no script engine at all, so
     // the setting cannot turn JavaScript on. Otherwise lumen-page reads

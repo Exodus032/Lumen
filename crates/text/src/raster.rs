@@ -1068,12 +1068,21 @@ mod tests {
     fn lines_beside_the_canvas_count_at_its_edges() {
         // A square from far left to the middle, two pixels high.
         let (l, r) = (-1e9, 2.0);
-        let square = [[l, 1.0, l, 3.0], [l, 3.0, r, 3.0], [r, 3.0, r, 1.0], [r, 1.0, l, 1.0]];
+        let square = [
+            [l, 1.0, l, 3.0],
+            [l, 3.0, r, 3.0],
+            [r, 3.0, r, 1.0],
+            [r, 1.0, l, 1.0],
+        ];
         let mask = coverage(&within_columns(&square, 4.0), 4, 4);
         let row = [255, 255, 0, 0];
         assert_eq!(mask, [[0; 4], row, row, [0; 4]].concat());
         // A triangle that crosses both edges covers what it did.
-        let near = [[-2.0, 0.0, 6.0, 4.0], [6.0, 4.0, -2.0, 4.0], [-2.0, 4.0, -2.0, 0.0]];
+        let near = [
+            [-2.0, 0.0, 6.0, 4.0],
+            [6.0, 4.0, -2.0, 4.0],
+            [-2.0, 4.0, -2.0, 0.0],
+        ];
         let mask = coverage(&within_columns(&near, 4.0), 4, 4);
         assert_eq!(mask[4], 191, "half of its slope in the second row");
         assert_eq!(mask[15], 255, "all of the last one");

@@ -20,6 +20,7 @@ use lumen_common::msg::{
     PrintSettings, SessionEntry, TabId, TabMemory,
 };
 use lumen_common::net::Initiator;
+use lumen_common::patience::{self, Patience};
 use lumen_common::script::{
     DomEvent, EventTarget, Leave, ResourceTiming, ScriptContext, ScriptHost, ViewportInfo, Vital,
 };
@@ -321,6 +322,14 @@ impl Commands {
         Some((port, self.backlog.take().into()))
     }
 
+    /// Whether the user gave up on the script that runs.
+    fn given_up(&self) -> bool {
+        let mut backlog = self.backlog.borrow_mut();
+        let before = backlog.len();
+        backlog.retain(|cmd| *cmd != EngineCommand::GiveUp);
+        backlog.len() < before
+    }
+
     fn pop(&self) -> Option<EngineCommand> {
         self.backlog.borrow_mut().pop_front()
     }
@@ -507,6 +516,8 @@ pub(crate) struct Engine {
     pub visible: bool,
     /// A hidden tab sends a frame ([`EngineCommand::Glance`]).
     glancing: bool,
+    /// The user does not want to hear the page.
+    pub(crate) muted: bool,
     /// The page area has keyboard focus (`SetFocus`).
     pub focused: bool,
     /// Shell scroll offset (`ScrollPosition`).
@@ -667,6 +678,37 @@ pub(crate) struct Engine {
     pub(crate) handed_on: Option<Vec<EngineCommand>>,
     /// The next turn without a command ([`Engine::wanted`]).
     turn_at: Option<Instant>,
+    patience: Option<Rc<dyn Patience>>,
+}
+
+/// Lets the user decide how long a page's script may run.
+struct AskUser {
+    cmds: Rc<Commands>,
+    out: Outbox,
+    prefs: Arc<lumen_common::prefs::EnginePrefs>,
+    asked: Cell<bool>,
+}
+
+impl Patience for AskUser {
+    fn leaving(&self) -> bool {
+        self.cmds.receive_all();
+        self.cmds.superseded() || self.cmds.given_up()
+    }
+
+    fn go_on(&self) -> bool {
+        if !self.prefs.get().ask_when_slow || self.leaving() {
+            return false;
+        }
+        self.asked.set(true);
+        self.out.emit(EngineEvent::Unresponsive(true));
+        true
+    }
+
+    fn done(&self) {
+        if self.asked.replace(false) {
+            self.out.emit(EngineEvent::Unresponsive(false));
+        }
+    }
 }
 
 /// How an engine that stands on its own ended.
@@ -728,6 +770,7 @@ impl Engine {
             scale: 1.0,
             visible: true,
             glancing: false,
+            muted: false,
             focused: true,
             scroll: Point::ZERO,
             color_scheme: ColorScheme::Light,
@@ -798,7 +841,24 @@ impl Engine {
             asking_frame: None,
             handed_on: None,
             turn_at: None,
+            patience: None,
         }
+    }
+
+    /// [`Self::round`], with whoever decides about its scripts in charge.
+    pub(crate) fn visit(&mut self) -> Option<End> {
+        if self.patience.is_none() && self.frame_parent.is_none() {
+            self.patience = Some(Rc::new(AskUser {
+                cmds: self.cmds.clone(),
+                out: self.out.clone(),
+                prefs: self.services.prefs.clone(),
+                asked: Cell::new(false),
+            }));
+        }
+        let before = patience::set(self.patience.clone());
+        let end = self.round();
+        patience::set(before);
+        end
     }
 
     /// One round of the event loop, if there is something to do: the commands
@@ -806,7 +866,7 @@ impl Engine {
     /// task must not wait another turn per event), then due fetch completions,
     /// tasks, timers, animation frame and the rendering update. Gives how it
     /// ends when the tab is shut down or abandoned.
-    pub(crate) fn visit(&mut self) -> Option<End> {
+    fn round(&mut self) -> Option<End> {
         if self.moved {
             return Some(End::Moved);
         }
@@ -842,7 +902,19 @@ impl Engine {
             let input = matches!(cmd, EngineCommand::Input(_));
             let began = Instant::now();
             self.new_task();
+            let writes = matches!(
+                cmd,
+                EngineCommand::Input(
+                    InputEvent::KeyDown(_)
+                        | InputEvent::Text(_)
+                        | InputEvent::CompositionEnd { .. }
+                        | InputEvent::MouseDown { .. }
+                ) | EngineCommand::Paste(_)
+            );
             self.guarded(|e| e.handle(cmd));
+            if writes && let Some(state) = self.state() {
+                state.borrow_mut().check_spelling(false);
+            }
             if input {
                 self.long_task(began);
             }
@@ -1189,6 +1261,16 @@ impl Engine {
                 }
                 self.abort_load()
             }
+            // (The script is through.)
+            EngineCommand::GiveUp => {}
+            EngineCommand::Respell(_)
+                if self.focus_frame.is_some_and(|f| self.has_child_engine(f)) =>
+            {
+                if let Some(frame) = self.focus_frame {
+                    self.send_to_frame(frame, cmd);
+                }
+            }
+            EngineCommand::Respell(word) => self.respell(word),
             // Handled by `serve`.
             EngineCommand::Shutdown | EngineCommand::Discard => {}
             EngineCommand::SetSessionStorage(storage) => self.place.set_session_storage(storage),
@@ -1199,6 +1281,13 @@ impl Engine {
             EngineCommand::Resize { viewport, scale } => self.set_viewport(viewport, scale),
             EngineCommand::SetVisible(visible) => self.set_visible(visible),
             EngineCommand::Glance => self.glance(),
+            EngineCommand::Mute(muted) => {
+                self.muted = muted;
+                if let Some(script) = self.script_rc() {
+                    script.borrow_mut().set_muted(muted);
+                }
+                self.mute_frames();
+            }
             EngineCommand::SetWindowName(name) => self.set_script_window_name(name),
             EngineCommand::Input(event) => {
                 self.last_input = Some(Instant::now());
@@ -1564,6 +1653,9 @@ impl Engine {
         {
             let url = page.state.borrow().doc.url.clone();
             ctx.run_classic(&source, &url, None);
+        }
+        if self.muted {
+            ctx.set_muted(true);
         }
         page.script = Some(Rc::new(RefCell::new(ctx)));
         self.deliver_resource_timings();
@@ -2531,6 +2623,8 @@ impl TurnTrace {
 /// A short name for an engine command (trace output).
 fn command_name(cmd: &EngineCommand) -> &'static str {
     match cmd {
+        EngineCommand::GiveUp => "give-up",
+        EngineCommand::Respell(_) => "respell",
         EngineCommand::Navigate { .. } => "navigate",
         EngineCommand::Input(InputEvent::MouseMove { .. }) => "mousemove",
         EngineCommand::Input(InputEvent::MouseDown { .. }) => "mousedown",
