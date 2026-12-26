@@ -673,7 +673,9 @@ impl RealmRegistry {
                 || s.media.try_borrow().is_ok_and(|m| m.audible)
         };
         let contexts = self.contexts.borrow();
-        contexts.values().any(|s| s.upgrade().is_some_and(|s| lately(&s)))
+        contexts
+            .values()
+            .any(|s| s.upgrade().is_some_and(|s| lately(&s)))
     }
 
     fn new() -> RealmRegistry {
@@ -1145,7 +1147,7 @@ impl Shared {
         if self.visible.get() || !self.services.prefs.get().throttle_background {
             return Pace::Full;
         }
-        let calls = !self.sockets.borrow().rtc.peers.is_empty();
+        let calls = !self.sockets.borrow().rtc.is_empty();
         if calls || self.realms.sounds() {
             Pace::Hidden
         } else {
