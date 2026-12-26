@@ -63,6 +63,10 @@ const MITIGATIONS: u64 = 1 // data is not run
     | 1 << 56 // none written by low-integrity programs,
     | 1 << 60; // System32's first
 
+/// A site's process compiles WebAssembly: a thread there may let itself off
+/// the rule about code made at run time (`..._ALWAYS_ON_ALLOW_OPT_OUT`).
+const THREADS_MAY_MAKE_CODE: u64 = 3 << 36;
+
 /// `PROCESS_CREATION_MITIGATION_POLICY2_*`: shadow stacks, also for modules
 /// that do not say they are ready for them (as `lumen.exe`, whose linker
 /// cannot).
@@ -71,6 +75,9 @@ const MITIGATIONS_2: u64 = 3 << 28;
 /// Most memory (commit) a helper gets. The largest picture takes 128 MiB
 /// twice; the largest video frames 20 MB each.
 const MEMORY: usize = 3 << 30;
+
+/// … and all pages of a site together.
+const SITE_MEMORY: usize = 8 << 30;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -105,8 +112,14 @@ impl Helper {
             theirs,
             &container,
             &Limits {
-                mitigations: [MITIGATIONS, MITIGATIONS_2],
-                memory: MEMORY,
+                mitigations: match role {
+                    Role::Site => [MITIGATIONS | THREADS_MAY_MAKE_CODE, MITIGATIONS_2],
+                    _ => [MITIGATIONS, MITIGATIONS_2],
+                },
+                memory: match role {
+                    Role::Site => SITE_MEMORY,
+                    _ => MEMORY,
+                },
             },
         )?;
         Ok(Helper {

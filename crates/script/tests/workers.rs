@@ -363,6 +363,20 @@ fn worker_fetches_blob_urls_and_reports_unparsable_ones() {
     );
 }
 
+/// Emscripten's threads tell each other where things are that way.
+#[test]
+fn blob_urls_may_have_fragments() {
+    let mut f = fixture();
+    let out = outcome(
+        &mut f,
+        "const url = URL.createObjectURL(new Blob(['postMessage(location.hash + location.href.length)']));
+         new Worker(url + '#where').onmessage = e => console.log('done ' + e.data + ' ' + url.length);",
+    );
+    let (whole, plain) = out.split_once(' ').expect("two numbers");
+    let whole = whole.strip_prefix("#where").expect(&out);
+    assert_eq!(whole.parse(), plain.parse().map(|n: usize| n + 6), "{out}");
+}
+
 #[test]
 fn worker_scope_has_the_platform_apis() {
     let fetcher = MapFetcher::new().with(

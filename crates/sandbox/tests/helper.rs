@@ -198,7 +198,10 @@ mod browser {
             on(ProcessFontDisablePolicy, 1, "fonts");
             on(ProcessSignaturePolicy, 1, "signatures");
             on(ProcessChildProcessPolicy, 1, "child processes");
-            on(ProcessDynamicCodePolicy, 1, "code");
+            // (… and `AllowThreadOptOut` where WebAssembly runs.)
+            let code = policy(id, ProcessDynamicCodePolicy) & 0b11;
+            let expected = if role == Role::Site { 0b11 } else { 1 };
+            assert_eq!(code, expected, "{} code", role.name());
             on(ProcessUserShadowStackPolicy, 1, "shadow stacks");
             drop(session);
         }

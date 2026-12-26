@@ -345,7 +345,7 @@ function loadChunk(name) {
 const evaluate = eval;
 // (`lateHandlers`: only pages show their handler attributes to scripts that
 // inspect a prototype; here `handlerProxy` alone serves them.)
-const I = { __proto__: null, listen, unlisten: EventTarget.prototype.removeEventListener, lateHandlers() {}, onAttr: type => { const k = 'on' + type; return Object.getOwnPropertyDescriptor({ get [k]() { return getHandler(this, type); }, set [k](f) { setHandler(this, type, f); } }, k); }, NativeFunction: Function, assign: Object.assign, KEY, EV, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null };
+const I = { __proto__: null, listen, unlisten: EventTarget.prototype.removeEventListener, lateHandlers() {}, onAttr: type => { const k = 'on' + type; return Object.getOwnPropertyDescriptor({ get [k]() { return getHandler(this, type); }, set [k](f) { setHandler(this, type, f); } }, k); }, NativeFunction: Function, assign: Object.assign, KEY, EV, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null, isolated: W.meta()[9] };
 // Names a chunk defines on first use, so only workers that use them pay.
 const lazy = (chunk, names) => {
   for (const k of names.split(' ')) {
@@ -379,8 +379,8 @@ lazy('fonts', 'fonts FontFace FontFaceSet');
 lazy('violation', 'SecurityPolicyViolationEvent');
 lazy('trustedtypes', 'trustedTypes TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory');
 I.cspViolation = (_, init) => { loadChunk('violation'); I.violationEvent(G, init); };
-// (The engine's own versions would hide the scope's; without cross-origin
-// isolation there is no `SharedArrayBuffer`.)
+// (The engine's own versions would hide the scope's; `SharedArrayBuffer` comes back
+// where there is cross-origin isolation.)
 for (const k of ['performance', 'queueMicrotask', 'atob', 'btoa', 'navigator', 'SharedArrayBuffer']) delete G[k];
 // The page chunks the parts come from read the document's timings here.
 const timeOrigin = Date.now() - W.now();
@@ -560,7 +560,7 @@ getters(SCOPE, {
   location() { return location; },
   navigator() { return navigator; },
   isSecureContext() { return meta[7]; },
-  crossOriginIsolated() { return false; },
+  crossOriginIsolated() { return meta[9]; },
 });
 replaceable(SCOPE, 'origin', () => meta[1]);
 members(SCOPE, {

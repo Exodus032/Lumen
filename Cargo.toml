@@ -24,6 +24,7 @@ members = [
     "crates/sandbox",
     "crates/shell",
     "crates/site",
+    "crates/wasm",
 ]
 
 [workspace.package]
@@ -51,6 +52,7 @@ lumen-rtc = { path = "crates/rtc" }
 lumen-import = { path = "crates/import" }
 lumen-sandbox = { path = "crates/sandbox" }
 lumen-site = { path = "crates/site" }
+lumen-wasm = { path = "crates/wasm" }
 
 # --- third-party (the ONLY sanctioned versions; see PLAN.md §3) -------------
 url = "2.5.9"
@@ -110,14 +112,13 @@ ruzstd = { version = "0.7.3", default-features = false, features = ["std"] }
 # (gzip, deflate, deflate-raw) in lumen-script. Already linked through
 # ureq/wuff, so +0 new crates.
 flate2 = "1.1.11"
-# Web-platform wave 2026-12-11: WebAssembly (`WebAssembly` namespace, wasm 3.0
-# MVP+reference types+bulk memory) in lumen-script. Interpreter, no JIT/codegen;
-# no default features: no `wat` (JS only accepts bytes; tests add it as a
-# dev-dependency) and no `memory64`.
-wasmi = { version = "2.0.5", default-features = false, features = ["std", "validate", "simd", "auto-dispatch"] }
-# Its own parser: `lumen-script` writes atomic instructions as plain ones
-# (`wasm_atomics.rs`), so +0 new crates.
-wasmparser = { version = "0.228.0", default-features = false, features = ["std", "validate", "simd"] }
+# The WebAssembly engine (lumen-wasm): compiles to machine code. A release
+# with long-term support: security fixes come as patch versions.
+wasmtime = { version = "48.0.12", default-features = false, features = ["runtime", "std", "cranelift", "gc", "gc-copying", "threads", "parallel-compilation"] }
+# The versions wasmtime links (modules are read and rewritten with them).
+wasmparser = { version = "0.254.2", default-features = false, features = ["std", "validate", "features", "simd", "hash-collections"] }
+wasm-encoder = { version = "0.254.2", default-features = false, features = ["std", "wasmparser"] }
+rayon = "1.12.0"
 # Web-platform wave 2026-12-11: WebSocket handshake and framing (RFC 6455) in
 # lumen-net. TLS through the rustls 0.23 already linked by ureq (webpki roots,
 # ring provider); no native-tls, no second rustls major.
@@ -313,8 +314,23 @@ strip = "symbols"
 # Cold code (run once per page, connection or session) optimized for size:
 # SVG/XML parsing, TLS handshakes and HTTP plumbing, wasm validation, window
 # setup, settings/import parsing, Ogg decoding, IDNA/ICU tables.
+# The WebAssembly compiler: −3.2 MB; what it makes is as fast.
 [profile.release.package]
 wasmparser.opt-level = "s"
+cranelift-codegen.opt-level = "s"
+regalloc2.opt-level = "s"
+cranelift-frontend.opt-level = "s"
+wasmtime-environ.opt-level = "s"
+wasmtime-internal-cranelift.opt-level = "s"
+cranelift-assembler-x64.opt-level = "s"
+wasmprinter.opt-level = "s"
+gimli.opt-level = "s"
+object.opt-level = "s"
+serde.opt-level = "s"
+postcard.opt-level = "s"
+wasmtime.opt-level = "s"
+pulley-interpreter.opt-level = "s"
+wasm-encoder.opt-level = "s"
 usvg.opt-level = "s"
 roxmltree.opt-level = "s"
 svgtypes.opt-level = "s"
