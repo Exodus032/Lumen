@@ -128,6 +128,7 @@ fn keep(used: Arc<Compilers>) {
                 let done = last.take();
                 drop(last);
                 drop(done);
+                crate::heap::give_back();
                 return;
             }
         }

@@ -6,6 +6,8 @@
 
 mod body;
 mod engine;
+#[allow(unsafe_code)]
+mod heap;
 mod module;
 #[allow(unsafe_code)]
 pub mod park;

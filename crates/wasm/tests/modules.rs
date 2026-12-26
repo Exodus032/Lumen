@@ -387,7 +387,8 @@ fn waiting_threads_are_woken_or_end() {
         std::thread::spawn(move || {
             let mut store = store(true);
             store.data_mut().over = over;
-            let instance = module.instantiate(&mut store, &[memory.into()]).unwrap();
+            // (It may have to end before it begins.)
+            let instance = module.instantiate(&mut store, &[memory.into()])?;
             let args = [Val::I32(8), Val::I32(0), Val::I64(-1)];
             call(&mut store, &instance, "wait", &args).map(|v| v[0].unwrap_i32())
         })
