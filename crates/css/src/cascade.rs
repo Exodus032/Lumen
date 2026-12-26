@@ -8316,6 +8316,9 @@ mod tests {
             .a { --x: 1px } .b { --y: 2px; --z: var(--x) } .modal { --x: 3px } .a.b { display: contents }
             span { margin-left: var(--x, 0) } .c { margin-top: var(--y, 1px) }
             .c::before { content: 'x'; width: var(--z, 4px) }
+            :is(html, body, div):has(> div > span.a) { order: 6 } div:has(.b ~ .c, [class=a]) { order: 7 }
+            div:has(span:first-child) + div { bottom: 1px } :has(> :hover) { bottom: 2px }
+            body:has(div:not(:has(span))) { outline-offset: 3px }
             div:not(.a + div) > .c { z-index: 4 } :is(.b ~ div, .a) > span:only-child { flex-grow: 5 }";
         f.sheets = vec![f.engine.parse_stylesheet(css, &base, &[])];
         let mut map = f.compute();

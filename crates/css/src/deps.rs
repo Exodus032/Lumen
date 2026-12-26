@@ -63,14 +63,14 @@ pub(crate) mod pos {
 }
 
 /// Feature kinds of [`feature`].
-const F_TAG: u8 = b'<';
-const F_ID: u8 = b'#';
-const F_CLASS: u8 = b'.';
-const F_ATTR: u8 = b'[';
+pub(crate) const F_TAG: u8 = b'<';
+pub(crate) const F_ID: u8 = b'#';
+pub(crate) const F_CLASS: u8 = b'.';
+pub(crate) const F_ATTR: u8 = b'[';
 
 /// Hash of an element feature (ASCII case-folded: a collision or a case
 /// mismatch only checks more elements).
-fn feature(kind: u8, name: &str) -> u64 {
+pub(crate) fn feature(kind: u8, name: &str) -> u64 {
     key(name, true) ^ u64::from(kind).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
@@ -79,7 +79,7 @@ fn feature(kind: u8, name: &str) -> u64 {
 /// selective id, class, attribute or type selector outside `:not()`, else
 /// the union over an `:is()`'s alternatives (CSS nesting's `&`); `None`
 /// when there is none.
-fn subject_features(compound: &[Simple]) -> Option<Vec<(u64, bool)>> {
+pub(crate) fn subject_features(compound: &[Simple]) -> Option<Vec<(u64, bool)>> {
     let mut best: Option<(u8, u64)> = None;
     for s in compound {
         let cand = match s {
