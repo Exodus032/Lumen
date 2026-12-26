@@ -1420,6 +1420,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumen-site"
+version = "0.1.0"
+dependencies = [
+ "lumen-common",
+ "lumen-sandbox",
+]
+
+[[package]]
 name = "lumen-text"
 version = "0.1.0"
 dependencies = [
