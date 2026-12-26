@@ -79,8 +79,8 @@ impl Tab {
             prefs: Arc::default(),
         };
         let (sink, rx) = std::sync::mpsc::channel();
-        let tx =
-            lumen_page::PageSpawner::new(services).spawn(TabId(1), Arc::new(ChannelSink(sink)));
+        let tx = lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen"))
+            .spawn(TabId(1), Arc::new(ChannelSink(sink)));
         let tab = Tab {
             tx,
             rx,

@@ -41,7 +41,7 @@ fn inner_scroll_offsets_survive_a_full_restyle() {
         prefs: Arc::default(),
     };
     let (tx_sink, rx) = std::sync::mpsc::channel();
-    let tx = lumen_page::PageSpawner::new(services).spawn(
+    let tx = lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen")).spawn(
         TabId(1),
         Arc::new(lumen_common::fakes::ChannelSink(tx_sink)),
     );
@@ -110,7 +110,7 @@ fn document_scroll_repaints_sticky_boxes() {
         prefs: Arc::default(),
     };
     let (tx_sink, rx) = std::sync::mpsc::channel();
-    let tx = lumen_page::PageSpawner::new(services).spawn(
+    let tx = lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen")).spawn(
         TabId(2),
         Arc::new(lumen_common::fakes::ChannelSink(tx_sink)),
     );
@@ -181,7 +181,7 @@ fn scrolling_under_a_still_pointer_moves_the_hover() {
         prefs: Arc::default(),
     };
     let (tx_sink, rx) = std::sync::mpsc::channel();
-    let tx = lumen_page::PageSpawner::new(services).spawn(
+    let tx = lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen")).spawn(
         TabId(3),
         Arc::new(lumen_common::fakes::ChannelSink(tx_sink)),
     );
@@ -246,7 +246,7 @@ fn page_down_steps_by_the_scroll_containers_height() {
         prefs: Arc::default(),
     };
     let (tx_sink, rx) = std::sync::mpsc::channel();
-    let tx = lumen_page::PageSpawner::new(services).spawn(
+    let tx = lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen")).spawn(
         TabId(4),
         Arc::new(lumen_common::fakes::ChannelSink(tx_sink)),
     );

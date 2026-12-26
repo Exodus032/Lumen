@@ -34,7 +34,7 @@ fn render(url: &str) -> Option<lumen_common::msg::Frame> {
         prefs: Arc::default(),
     };
     let (tx_sink, rx) = std::sync::mpsc::channel();
-    let spawner = lumen_page::PageSpawner::new(services);
+    let spawner = lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen"));
     let tx = spawner.spawn(
         TabId(1),
         Arc::new(lumen_common::fakes::ChannelSink(tx_sink)),
@@ -146,7 +146,7 @@ fn settings_page_memory() {
         prefs: Arc::default(),
     };
     let (tx_sink, rx) = std::sync::mpsc::channel();
-    let spawner = lumen_page::PageSpawner::new(services);
+    let spawner = lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen"));
     let wait_loaded = |what: &str| {
         while let Ok((_, event)) = rx.recv_timeout(std::time::Duration::from_secs(30)) {
             match event {

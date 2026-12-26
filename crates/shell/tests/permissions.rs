@@ -105,7 +105,7 @@ impl Page {
             prefs: Arc::default(),
         };
         let (tx_sink, rx) = std::sync::mpsc::channel();
-        let tx = lumen_page::PageSpawner::new(services)
+        let tx = lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen"))
             .spawn(tab, Arc::new(lumen_common::fakes::ChannelSink(tx_sink)));
         tx.send(EngineCommand::Resize {
             viewport: Size::new(800.0, 600.0),

@@ -203,7 +203,10 @@ impl Tab {
     /// A new engine, as after the tab was discarded.
     fn start(&mut self) {
         let (sink, rx) = channel();
-        let spawner = lumen_page::PageSpawner::new(self.services.clone());
+        let spawner = lumen_shell::site_processes::engines(
+            self.services.clone(),
+            env!("CARGO_BIN_EXE_lumen"),
+        );
         self.tx = spawner.spawn(TabId(1), Arc::new(ChannelSink(sink)));
         self.rx = rx;
         self.send(EngineCommand::Resize {

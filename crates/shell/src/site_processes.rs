@@ -31,6 +31,17 @@ pub fn spawner(
     Arc::new(lumen_page::PageSpawner::new(services))
 }
 
+/// [`spawner`] for tests, whose site processes are `program`.
+pub fn engines(services: EngineServices, program: &str) -> Arc<dyn TabSpawner> {
+    #[cfg(windows)]
+    if wanted() {
+        let network = Arc::clone(&services.fetcher);
+        return sites(services, network, false, program.into());
+    }
+    let _ = program;
+    Arc::new(lumen_page::PageSpawner::new(services))
+}
+
 /// [`spawner`] with site processes, which are `program`.
 #[cfg(windows)]
 pub fn sites(

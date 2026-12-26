@@ -145,7 +145,8 @@ fn tab(web: &Arc<Web>, permissions: Option<Arc<PermissionStore>>) -> Tab {
         prefs: Arc::default(),
     };
     let (tx_sink, rx) = channel();
-    let tx = lumen_page::PageSpawner::new(services).spawn(TabId(1), Arc::new(ChannelSink(tx_sink)));
+    let tx = lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen"))
+        .spawn(TabId(1), Arc::new(ChannelSink(tx_sink)));
     tx.send(EngineCommand::Resize {
         viewport: Size::new(800.0, 600.0),
         scale: 1.0,

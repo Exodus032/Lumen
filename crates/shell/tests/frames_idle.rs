@@ -84,7 +84,7 @@ fn idle_same_origin_frames_do_not_spin() {
         prefs: Arc::default(),
     };
     let (tx_sink, rx) = std::sync::mpsc::channel();
-    let tx = lumen_page::PageSpawner::new(services).spawn(
+    let tx = lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen")).spawn(
         TabId(1),
         Arc::new(lumen_common::fakes::ChannelSink(tx_sink)),
     );

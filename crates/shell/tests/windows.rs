@@ -190,7 +190,7 @@ impl Browser {
             let _ = sink.lock().unwrap().send((tab, epoch, event));
         });
         let mut tabs = TabManager::new(
-            Arc::new(lumen_page::PageSpawner::new(services)),
+            lumen_shell::site_processes::engines(services, env!("CARGO_BIN_EXE_lumen")),
             deliver,
             Rc::new(RefCell::new(GlobalHistory::in_memory())),
             Arc::new(Never),
