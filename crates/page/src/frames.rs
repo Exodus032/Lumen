@@ -24,7 +24,7 @@
 //! frame navigation (link clicks, `location.href`, `src` changes) and
 //! teardown with the element/document.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -435,6 +435,8 @@ pub(crate) struct FrameRuntime {
     pub(crate) messages: Sender<FrameMessage>,
     /// Child → parent messages.
     from_child: Receiver<FrameMessage>,
+    /// What it was last told ([`EngineCommand::Mute`]).
+    muted: Cell<bool>,
     /// Send the child the parent's current viewport size.
     viewport: Size,
     scale: f32,
@@ -722,7 +724,17 @@ impl Engine {
         if map_changed {
             self.frame_dirty = self.frame_dirty || false;
         }
+        self.mute_frames();
         self.watch_frames();
+    }
+
+    /// Tell the frames whether they are heard.
+    pub(crate) fn mute_frames(&self) {
+        for rt in self.frames.iter().filter_map(|s| s.runtime.as_ref()) {
+            if rt.muted.replace(self.muted) != self.muted {
+                let _ = rt.commands.send(EngineCommand::Mute(self.muted));
+            }
+        }
     }
 
     /// Tell the frames whether they can be seen.
@@ -1238,6 +1250,10 @@ impl Engine {
             EngineEvent::FindReply { .. } => {}
             // Ctrl+wheel zooms the top-level viewer only.
             EngineEvent::PdfViewer => {}
+            // The warning is answered where its address is in sight.
+            EngineEvent::AllowCertificate { .. } | EngineEvent::BackToSafety => {}
+            // (Only a tab's own engine asks.)
+            EngineEvent::Unresponsive(_) => {}
             // Frames do not print on their own (`print_begin` refuses).
             EngineEvent::PrintRequest | EngineEvent::PrintJob(_) => {}
             EngineEvent::Download(request) => self.emit(EngineEvent::Download(request)),
@@ -1920,6 +1936,7 @@ impl FrameSetup {
             events: event_rx,
             messages,
             from_child,
+            muted: Cell::new(false),
             viewport,
             scale,
             scroll: Point::ZERO,

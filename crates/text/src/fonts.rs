@@ -14,8 +14,9 @@ use lumen_common::style::{
     Direction, FontFace, FontFamily, FontMetricOverrides, FontStyle, font_rank,
 };
 use lumen_common::text::{
-    ControlCharWidths, FontCaps, FontDescriptor, FontKey, FontMetrics, FontScope, FontScript,
-    FontSettings, GlyphImage, GlyphKey, GlyphOutline, OutlineVerb, ShapedGlyph, ShapedText,
+    ControlCharWidths, FaceGlyphs, FontCaps, FontDescriptor, FontKey, FontMetrics, FontScope,
+    FontScript, FontSettings, GlyphImage, GlyphKey, GlyphOutline, OutlineVerb, ShapedGlyph,
+    ShapedText,
 };
 use skrifa::font::glyph::outline::DrawOptions;
 use skrifa::font::variation::Variation;
@@ -1434,6 +1435,30 @@ impl FontState {
             verbs: pen.verbs,
             points: pen.points,
         })
+    }
+
+    /// The characters and widths of the glyphs of face `key`.
+    pub(crate) fn glyphs(&self, key: FontKey) -> Option<FaceGlyphs> {
+        let face = self.face(key)?;
+        let metrics = face.font.metrics();
+        let scale = face.overrides.size_adjust / f32::from(metrics.units_per_em.max(1));
+        let mut chars = HashMap::new();
+        for (c, glyph) in face.font.charmap().unicodes() {
+            let (Some(c), Ok(glyph)) = (char::from_u32(c), u16::try_from(glyph.to_u32())) else {
+                continue;
+            };
+            // (Of several the plainest: a hyphen, not the soft one.)
+            let plain = |c: char| c != '\u{ad}' && c != '\u{a0}';
+            let known = chars.entry(glyph).or_insert(c);
+            if !plain(*known) && plain(c) {
+                *known = c;
+            }
+        }
+        let widths = face.font.glyph_metrics();
+        let advances = (0..face.font.num_glyphs())
+            .map(|g| widths.h_advance(GlyphId::new(g)) * scale)
+            .collect();
+        Some(FaceGlyphs { chars, advances })
     }
 
     /// The hinted scaler of face `key` at `size` px (cached).

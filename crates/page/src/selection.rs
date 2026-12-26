@@ -910,6 +910,7 @@ impl DocState {
             background,
             color: color.unwrap_or_else(|| f.style.text_fill_color.unwrap_or(f.style.color)),
             underline: color.is_none(),
+            misspelled: false,
         })
     }
 
@@ -988,11 +989,13 @@ impl DocState {
             && self.ime.is_none()
             && self.custom_highlights.is_empty()
             && self.target_texts.is_empty()
+            && self.misspelled.is_none()
         {
             return None;
         }
         let frags = self.text_fragments();
         let mut spans = Vec::new();
+        self.misspelled_spans(&frags, &mut spans);
         // The IME composition's underline, under the other highlights.
         self.composition_spans(&frags, &mut spans);
         for highlight in &self.custom_highlights {
@@ -1020,7 +1023,17 @@ impl DocState {
                         .map_or(Color::rgb(0, 0, 0), |s| s.color);
                     (background, text)
                 };
-                self.range_spans(m.0, m.1, false, &frags, &color, &mut spans);
+                if self.doc.text(m.0.node).is_some() {
+                    self.range_spans(m.0, m.1, false, &frags, &color, &mut spans);
+                } else if let Some(value) = crate::find::shown_value(&self.doc, m.0.node) {
+                    // What is typed in a field.
+                    let bytes = byte_offset(&value, m.0.offset)..byte_offset(&value, m.1.offset);
+                    let (background, text) = color(m.0.node);
+                    let list = frags.get(&m.0.node).into_iter().flatten();
+                    spans.extend(list.filter_map(|&i| {
+                        self.fragment_span(i, bytes.clone(), background, Some(text))
+                    }));
+                }
             }
         }
         if let Some(sel) = selection {

@@ -3252,15 +3252,18 @@ impl Ctx<'_> {
             Color::rgba(0, 0, 0, alpha(150.0)),
             &CornerRadii::ZERO,
         );
-        let white = Color::rgba(255, 255, 255, alpha(235.0));
         let dim = Color::rgba(255, 255, 255, alpha(110.0));
+        let white = match state.idle {
+            true => dim,
+            false => Color::rgba(255, 255, 255, alpha(235.0)),
+        };
         // The progress and volume sliders, filled up to their value.
         let played = if state.duration.is_finite() && state.duration > 0.0 {
             (state.position / state.duration).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
-        let loud = if state.muted {
+        let loud = if state.muted || state.idle {
             0.0
         } else {
             state.volume.clamp(0.0, 1.0) as f32
@@ -3275,6 +3278,9 @@ impl Ctx<'_> {
             let filled = Rect::new(track.x, track.y, track.width * fraction, track.height);
             if filled.width > 0.0 {
                 self.rect(clip, &filled, white, &CornerRadii::ZERO);
+            }
+            if state.idle {
+                continue;
             }
             let knob = Rect::new(track.x + track.width * fraction - 3.0, cy - 3.0, 6.0, 6.0);
             self.rect(clip, &knob, white, &CornerRadii::uniform(3.0));
@@ -4977,7 +4983,7 @@ fn icon_path(icon: Icon, x0: f32, y0: f32, side: f32) -> Option<Path> {
             pb.push_rect(tiny_skia::Rect::from_ltrb(l, t, r, b)?);
             return pb.finish();
         }
-        Icon::Speaker => {
+        Icon::Speaker | Icon::SpeakerOff => {
             // Speaker body (a pentagon) plus two sound-wave arcs.
             let body = [
                 (0.12, 0.4),
@@ -4994,20 +5000,29 @@ fn icon_path(icon: Icon, x0: f32, y0: f32, side: f32) -> Option<Path> {
                 pb.line_to(x, y);
             }
             pb.close();
-            // Inner wave.
-            let (x, y) = at(0.68, 0.38);
-            pb.move_to(x, y);
-            let (x1, y1) = at(0.78, 0.4);
-            let (x2, y2) = at(0.78, 0.6);
-            let (x3, y3) = at(0.68, 0.62);
-            pb.cubic_to(x1, y1, x2, y2, x3, y3);
-            // Outer wave.
-            let (x, y) = at(0.74, 0.28);
-            pb.move_to(x, y);
-            let (x1, y1) = at(0.94, 0.35);
-            let (x2, y2) = at(0.94, 0.65);
-            let (x3, y3) = at(0.74, 0.72);
-            pb.cubic_to(x1, y1, x2, y2, x3, y3);
+            if icon == Icon::SpeakerOff {
+                for (from, to) in [((0.72, 0.38), (0.96, 0.62)), ((0.96, 0.38), (0.72, 0.62))] {
+                    let (x, y) = at(from.0, from.1);
+                    pb.move_to(x, y);
+                    let (x, y) = at(to.0, to.1);
+                    pb.line_to(x, y);
+                }
+            } else {
+                // Inner wave.
+                let (x, y) = at(0.68, 0.38);
+                pb.move_to(x, y);
+                let (x1, y1) = at(0.78, 0.4);
+                let (x2, y2) = at(0.78, 0.6);
+                let (x3, y3) = at(0.68, 0.62);
+                pb.cubic_to(x1, y1, x2, y2, x3, y3);
+                // Outer wave.
+                let (x, y) = at(0.74, 0.28);
+                pb.move_to(x, y);
+                let (x1, y1) = at(0.94, 0.35);
+                let (x2, y2) = at(0.94, 0.65);
+                let (x3, y3) = at(0.74, 0.72);
+                pb.cubic_to(x1, y1, x2, y2, x3, y3);
+            }
             let stroke = Stroke {
                 width: (1.0 / 12.0) * side,
                 line_cap: LineCap::Round,

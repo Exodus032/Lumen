@@ -17,15 +17,12 @@ use std::time::Instant;
 use lumen_common::Url;
 use lumen_common::msg::{Disposition, EngineEvent, TabId};
 use lumen_common::net::Initiator;
-use lumen_common::web_storage::SessionStorage;
 
 use super::App;
 use crate::downloads::Downloads;
 use crate::history::GlobalHistory;
 use crate::internal::{MemoryRow, SETTINGS_URL};
-use crate::settings::{
-    ClearData, Request, SavedSession, SavedStorage, SavedTab, Settings, Startup, is_stale_form,
-};
+use crate::settings::{ClearData, Request, Settings, is_stale_form};
 use crate::tabs::{Tab, TabManager};
 
 /// Shown on a settings page whose form was rejected as outdated.
@@ -122,30 +119,55 @@ fn memory_rows(tabs: &[Tab]) -> Vec<MemoryRow> {
 }
 
 /// "Clear browsing data" on one profile's stores: global history (and the
-/// `:visited` set), the cookie jar and its file, site storage (local
-/// storage, IndexedDB, Cache Storage) of every origin, the HTTP memory
-/// cache, the finished downloads (files stay).
+/// `:visited` set), the cookie jar and its file, what is known of servers
+/// (HTTPS only, HTTP/3), site storage (local storage, IndexedDB, Cache
+/// Storage) and service workers, the HTTP memory cache and compiled scripts, the finished downloads (files stay).
 pub(super) fn clear_browsing_data(
     what: ClearData,
     history: &mut GlobalHistory,
     fetcher: &lumen_net::NetFetcher,
     script: Option<&lumen_script::ScriptEngine>,
     downloads: &mut Downloads,
+    incognito: bool,
 ) {
-    if what.history {
-        history.clear();
-    }
+    let from = match u64::from(what.hours) {
+        0 => 0,
+        hours => crate::autofill::now_secs().saturating_sub(hours * 3600),
+    };
     if what.cookies {
-        fetcher.clear_cookies();
-        if let Some(script) = script {
-            script.clear_site_data();
+        if from == 0 {
+            fetcher.clear_cookies();
+        } else {
+            fetcher.clear_cookies_since(from);
+        }
+        match script {
+            Some(script) if from == 0 => script.clear_site_data(),
+            // (Whatever a site stored lately, it was open for that.)
+            Some(script) => {
+                let visited = history.entries().iter().filter(|e| e.last_visit >= from);
+                let origins = visited.filter_map(|e| Url::parse(&e.url).ok());
+                script.clear_site_data_of(
+                    &origins.map(|u| u.origin().ascii_serialization()).collect(),
+                );
+            }
+            None => {}
+        }
+    }
+    if what.history {
+        if from == 0 {
+            history.clear();
+        } else {
+            history.remove_since(from);
         }
     }
     if what.cache {
         fetcher.clear_cache();
+        if let Some(script) = script.filter(|_| !incognito) {
+            script.clear_code_cache();
+        }
     }
     if what.downloads {
-        downloads.clear_finished();
+        downloads.clear_finished(incognito, from);
     }
     if what.sites
         && let Some(script) = script
@@ -195,6 +217,9 @@ impl App {
         // No script engine (`--disable-javascript`): JavaScript stays off.
         prefs.javascript &= self.js_enabled;
         self.prefs.set(prefs);
+        if new.check_spelling != self.settings.check_spelling {
+            super::app_windows::set_spelling(new.check_spelling);
+        }
         let (max_live, timeout) = new.discard_policy();
         self.tabs.set_discard_policy(max_live, timeout);
         self.omnibox.set_search_template(new.search_template());
@@ -285,12 +310,18 @@ impl App {
                     &self.fetcher,
                     self.script.as_deref(),
                     &mut self.downloads.borrow_mut(),
+                    self.incognito,
                 );
                 if what.history {
+                    self.tabs.forget_closed();
+                    self.closed_windows.borrow_mut().clear();
                     self.sweep_icons();
                 }
                 if what.cookies {
                     self.sessions_cleared = true;
+                }
+                if what.sites {
+                    self.zoom_map.borrow_mut().clear();
                 }
                 if what.downloads {
                     self.update_downloads_page();
@@ -375,57 +406,6 @@ impl App {
     /// next render).
     pub(super) fn update_memory_view(&mut self) {
         self.pages.set_memory(memory_rows(self.tabs.tabs()));
-    }
-
-    /// Open the startup tabs when the command line names none
-    /// (`Settings::startup`); `false` = nothing opened (one new tab).
-    pub(super) fn open_startup_tabs(&mut self, now: Instant) -> bool {
-        let storages = SavedStorage::default_path().map(|p| SavedStorage::take(&p));
-        let mut storages = storages.unwrap_or_default();
-        if self.settings.startup != Startup::Continue {
-            storages.clear();
-        }
-        let session = match self.settings.startup {
-            Startup::NewTab => return false,
-            Startup::Pages => {
-                let pages = self.settings.startup_pages.iter();
-                let urls = pages.filter_map(|u| Url::parse(u).ok());
-                SavedSession {
-                    tabs: urls.map(SavedTab::of_user).collect(),
-                    active: 0,
-                }
-            }
-            Startup::Continue => SavedSession::default_path()
-                .map(|p| SavedSession::load(&p))
-                .unwrap_or_default(),
-        };
-        if session.tabs.is_empty() {
-            return false;
-        }
-        // Only the active tab loads now: with the live-engine cap at one,
-        // background tabs stay unloaded snapshots until activated.
-        let (max_live, timeout) = self.settings.discard_policy();
-        self.tabs.set_discard_policy(1, timeout);
-        self.tabs.open_session(session, storages, now);
-        self.tabs.set_discard_policy(max_live, timeout);
-        true
-    }
-
-    /// Called once when the browser exits (window closed): persist the
-    /// open tabs for `Startup::Continue` (`session.tsv`). Their
-    /// `sessionStorage` is saved once their pages are gone: it is returned if
-    /// the next start wants it.
-    pub(super) fn save_state(&mut self) -> Option<Vec<SessionStorage>> {
-        let path = SavedSession::default_path()?;
-        let session = SavedSession {
-            tabs: self.tabs.tabs().iter().map(Tab::saved).collect(),
-            active: self.tabs.active_index(),
-        };
-        if let Err(e) = session.save(&path) {
-            eprintln!("lumen: session: {e}");
-            return None;
-        }
-        (self.settings.startup == Startup::Continue).then(|| self.tabs.session_storages())
     }
 }
 
@@ -765,6 +745,7 @@ mod tests {
             filename: "a.zip".into(),
             mime: None,
             body: None,
+            stream: None,
             client: None,
             gesture: true,
         };
@@ -779,7 +760,14 @@ mod tests {
             cache: true,
             ..ClearData::default()
         };
-        clear_browsing_data(only_cache, &mut history, &fetcher, None, &mut downloads);
+        clear_browsing_data(
+            only_cache,
+            &mut history,
+            &fetcher,
+            None,
+            &mut downloads,
+            false,
+        );
         assert_eq!(
             fetcher.document_cookies(&Client::top(site.clone())),
             "cart=3"
@@ -795,7 +783,7 @@ mod tests {
             sites: true,
             ..ClearData::default()
         };
-        clear_browsing_data(all, &mut history, &fetcher, None, &mut downloads);
+        clear_browsing_data(all, &mut history, &fetcher, None, &mut downloads, false);
         assert_eq!(fetcher.document_cookies(&Client::top(site.clone())), "");
         assert!(history.entries().is_empty());
         assert!(history.visited().is_empty(), ":visited reset too");
@@ -827,6 +815,7 @@ mod tests {
                 sites: true,
                 passwords: true,
                 autofill: true,
+                hours: 0,
             }),
             "Cleared browsing history, cookies and site data, cached files, download history, \
              site settings, passwords and autofill form data and addresses."

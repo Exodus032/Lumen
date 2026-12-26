@@ -2,7 +2,7 @@
 //! `internal::Pages`):
 //! day grouping and labels, history search and its cap, the pages' HTML and
 //! their action URLs (`about:history?remove=…`, `?clear=all`,
-//! `about:downloads?show=…`, `?clear=all`), which the shell applies only
+//! `about:downloads?do=…&id=…`, `?clear=all`), which the shell applies only
 //! from internal documents, like settings forms.
 
 use std::fmt::Write as _;
@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use lumen_common::Url;
 use lumen_import::Bookmark;
 
+use crate::downloads::DownloadAction;
 use crate::history::HistoryEntry;
 use crate::icons::IconSheet;
 use crate::internal::{esc, pct_encode};
@@ -39,8 +40,8 @@ pub enum ListAction {
         to: String,
         q: String,
     },
-    /// "Show in folder" for download `id`.
-    ShowDownload(u64),
+    /// A button of download `id`.
+    Download(u64, DownloadAction),
     /// "Clear all": forget the finished downloads (the files stay).
     ClearDownloads,
 }
@@ -89,7 +90,8 @@ pub fn parse_action(url: &Url) -> Option<ListAction> {
             if get("clear").as_deref() == Some("all") {
                 return Some(ListAction::ClearDownloads);
             }
-            get("show")?.parse().ok().map(ListAction::ShowDownload)
+            let action = DownloadAction::parse(&get("do")?)?;
+            Some(ListAction::Download(get("id")?.parse().ok()?, action))
         }
         _ => None,
     }
@@ -360,8 +362,10 @@ pub struct DownloadRow {
     pub id: u64,
     pub name: String,
     pub path: PathBuf,
+    pub from: Url,
     pub status: String,
     pub complete: bool,
+    pub actions: &'static [DownloadAction],
 }
 
 /// The body of `about:downloads` (`rows` newest first).
@@ -379,19 +383,27 @@ pub fn downloads_body(rows: &[DownloadRow]) -> String {
             }
             _ => esc(&row.name),
         };
-        let show = if row.complete {
-            format!(
-                "<a class=\"btn\" href=\"{DOWNLOADS_URL}?show={}\">Show in folder</a>",
-                row.id
-            )
-        } else {
-            String::new()
+        let mut buttons = String::new();
+        for action in row.actions {
+            let _ = write!(
+                buttons,
+                "<a class=\"btn\" href=\"{DOWNLOADS_URL}?do={}&amp;id={}\">{}</a> ",
+                action.as_str(),
+                row.id,
+                action.label()
+            );
+        }
+        let from = match row.from.scheme() {
+            "http" | "https" => row.from.host_str().unwrap_or_default(),
+            _ => "",
         };
+        let dot = if from.is_empty() { "" } else { " \u{2022} " };
         let _ = write!(
             html,
-            "<tr><td>{name}<div class=\"muted small\">{}</div></td>\
-             <td class=\"num\">{show}</td></tr>",
-            esc(&row.status)
+            "<tr><td>{name}<div class=\"muted small\">{}{dot}{}</div></td>\
+             <td class=\"num\">{buttons}</td></tr>",
+            esc(&row.status),
+            esc(from)
         );
     }
     let _ = write!(
@@ -477,10 +489,10 @@ mod tests {
         );
         assert_eq!(parse_action(&u("about:history?clear=no")), None);
         assert_eq!(
-            parse_action(&u("about:downloads?show=7")),
-            Some(ListAction::ShowDownload(7))
+            parse_action(&u("about:downloads?do=show&id=7")),
+            Some(ListAction::Download(7, DownloadAction::ShowInFolder))
         );
-        assert_eq!(parse_action(&u("about:downloads?show=x")), None);
+        assert_eq!(parse_action(&u("about:downloads?do=show&id=x")), None);
         assert_eq!(
             parse_action(&u("about:downloads?clear=all")),
             Some(ListAction::ClearDownloads)

@@ -369,6 +369,15 @@ pub struct GlyphOutline {
     pub points: Vec<(f32, f32)>,
 }
 
+/// What the glyphs of a face are (for a PDF, whose text can be copied).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FaceGlyphs {
+    /// The character a glyph is for.
+    pub chars: std::collections::HashMap<u16, char>,
+    /// By glyph, in em.
+    pub advances: Vec<f32>,
+}
+
 /// Character widths text controls are sized with (Chrome's
 /// `LayoutTextControl`): `size`/`cols` × `avg`, and single-line fields add
 /// `max - avg` (the widest glyph's overhang).
@@ -509,6 +518,12 @@ pub trait TextSystem: Send + Sync {
     /// provide outlines.
     fn glyph_outline(&self, font: FontKey, glyph_id: u16) -> Option<GlyphOutline> {
         let _ = (font, glyph_id);
+        None
+    }
+
+    /// What the glyphs of face `font` stand for, and their widths.
+    fn face_glyphs(&self, font: FontKey) -> Option<FaceGlyphs> {
+        let _ = font;
         None
     }
 

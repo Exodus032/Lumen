@@ -514,7 +514,11 @@ fn unpremultiply_in_place(data: &mut [u8]) {
     }
 }
 
-/// PNG encoder producing straight-alpha RGBA8.
+/// Opaque RGBA pixels as a JPEG file.
+pub fn encode_jpeg(w: u32, h: u32, rgba: &[u8], quality: f32) -> Option<Vec<u8>> {
+    jpeg::encode(rgba, w as usize, h as usize, quality)
+}
+
 /// Chrome's qualities when none is given. (WebP is written without loss.)
 const JPEG_QUALITY: f32 = 0.92;
 

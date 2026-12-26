@@ -475,6 +475,9 @@ pub struct HighlightSpan {
     pub background: crate::style::Color,
     pub color: crate::style::Color,
     pub underline: bool,
+    /// Only a wavy red line under it (a misspelled word): the text and what
+    /// else is highlighted there stay as they are.
+    pub misspelled: bool,
 }
 
 impl LayoutTree {

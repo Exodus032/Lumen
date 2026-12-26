@@ -27,6 +27,7 @@ use ureq::unversioned::transport::{
     Transport,
 };
 
+use crate::certs::Verifier;
 use crate::h2;
 
 /// How long a handshaken HTTP/1.1 stream waits for ureq to pick it up.
@@ -94,7 +95,7 @@ struct Slot {
 
 /// Shared TCP/TLS state of a fetcher.
 pub(crate) struct Tcp {
-    roots: Arc<rustls::RootCertStore>,
+    certs: Arc<Verifier>,
     /// What every TCP session starts from ([`Sessions`] adds the tickets).
     config: rustls::ClientConfig,
     sessions: Mutex<Sessions>,
@@ -129,13 +130,14 @@ impl Tcp {
     }
 
     pub(crate) fn with_roots(roots: rustls::RootCertStore) -> Tcp {
-        let roots = Arc::new(roots);
+        let certs = Arc::new(Verifier::new(Arc::new(roots)));
         rustls::client::set_chrome_hello_hosts(lumen_common::net::is_chrome_ua_host);
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut config = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(rustls::ALL_VERSIONS)
             .expect("TLS 1.2 and 1.3")
-            .with_root_certificates(Arc::clone(&roots))
+            .dangerous()
+            .with_custom_certificate_verifier(certs.clone())
             .with_no_client_auth();
         config.cert_decompressors = cert_decompressors();
         let http2 = std::env::var_os("LUMEN_HTTP2").is_none_or(|v| v != "0");
@@ -145,7 +147,7 @@ impl Tcp {
             vec![b"http/1.1".to_vec()]
         };
         Tcp {
-            roots,
+            certs,
             config,
             sessions: Mutex::default(),
             pool: Mutex::default(),
@@ -173,7 +175,7 @@ impl Tcp {
     pub(crate) fn quic_config(&self, anonymous: bool) -> Arc<rustls::ClientConfig> {
         let i = usize::from(anonymous);
         Arc::clone(lock(&self.sessions).quic[i].get_or_insert_with(|| {
-            let mut config = crate::quic::tls_config(Arc::clone(&self.roots));
+            let mut config = crate::quic::tls_config(self.certs.clone());
             config.resumption = Resumption::in_memory_sessions(TICKET_HOSTS[i]);
             Arc::new(config)
         }))
@@ -193,7 +195,8 @@ impl Tcp {
         let mut config = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(rustls::ALL_VERSIONS)
             .expect("TLS 1.2 and 1.3")
-            .with_root_certificates(Arc::clone(&self.roots))
+            .dangerous()
+            .with_custom_certificate_verifier(self.certs.clone())
             .with_no_client_auth();
         config.resumption = Resumption::in_memory_sessions(1);
         Arc::new(config)
@@ -213,6 +216,10 @@ impl Tcp {
         }
         lock(&self.h1_only).clear();
         lock(&self.handoff).clear();
+    }
+
+    pub(crate) fn certs(&self) -> &Verifier {
+        &self.certs
     }
 
     fn is_h1(&self, host: &str, port: u16) -> bool {
