@@ -306,7 +306,8 @@ impl Run {
         self.report(done, start.elapsed(), endless);
     }
 
-    /// Reads each sample again and again for a second; the least work counts.
+    /// Reads each sample again and again for a second; the tenth of it with the
+    /// least work counts.
     /// It is measured in cycles of this thread, so other programs change
     /// little.
     fn speed(self: Arc<Run>) {
@@ -314,11 +315,16 @@ impl Run {
         let measure = move || {
             for (i, sample) in self.check.samples.iter().enumerate() {
                 let mut best = u64::MAX;
-                let start = Instant::now();
-                while start.elapsed() < Duration::from_secs(1) {
-                    let began = thread_cycles();
-                    (self.reader)(sample);
-                    best = best.min(thread_cycles() - began);
+                // (The count goes on in steps of a millisecond on some
+                // computers.)
+                for _ in 0..10 {
+                    let (start, began) = (Instant::now(), thread_cycles());
+                    let mut reads = 0;
+                    while start.elapsed() < Duration::from_millis(100) {
+                        (self.reader)(sample);
+                        reads += 1;
+                    }
+                    best = best.min((thread_cycles() - began) / reads);
                 }
                 let (name, bytes) = (self.name, sample.len());
                 println!("{name} {i}: {bytes} bytes, {best} cycles");
