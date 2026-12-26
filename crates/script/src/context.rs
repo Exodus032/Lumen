@@ -25,7 +25,7 @@ use crate::ScriptLimits;
 use crate::natives::{
     self, net_result, percent_decode, spawn_fetch, spawn_stream, stream_head_result,
 };
-use crate::shared::{MEDIA_POLL, NET_POLL, ReadyState, Shared, Window};
+use crate::shared::{MEDIA_POLL, NET_POLL, Pace, ReadyState, Shared, Window};
 use crate::worker::{FromWorker, PageEvent};
 
 /// The DOM/window prelude (see `prelude.js`).
@@ -872,6 +872,7 @@ impl JsContext {
         }
         let audible = crate::media::audible_now(s);
         if let Some(audible) = crate::media::audible_changed(s, audible) {
+            s.last_sound.set(Some(Instant::now()));
             s.host
                 .borrow_mut()
                 .emit(lumen_common::msg::EngineEvent::AudioPlaying(audible));
@@ -1073,21 +1074,21 @@ impl JsContext {
     fn run_timers<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, now: Instant, until: Instant) {
         let s = &self.shared;
         let limit = s.timers.borrow().seq();
-        let visible = s.timers_unthrottled();
+        let pace = s.timers_pace();
         let mut ran = false;
-        let mut throttled = false;
+        let mut deepest = 0;
         loop {
             // Due timers left after the budget run next turn, after input
             // and a rendering update (Chrome runs one task per loop turn).
             if s.interrupted.get() || (ran && Instant::now() >= until) {
                 break;
             }
-            let Some(timer) = s.timers.borrow_mut().pop_due(now, limit, visible) else {
+            let Some(timer) = s.timers.borrow_mut().pop_due(now, limit, pace) else {
                 break;
             };
             ran = true;
             // (Tasks have no level; background throttling is for timers.)
-            throttled |= timer.nesting > 0;
+            deepest = timer.nesting.max(deepest);
             {
                 let mut t = s.timers.borrow_mut();
                 t.current_nesting = timer.nesting;
@@ -1107,8 +1108,8 @@ impl JsContext {
             crate::profile::callback("timer", task.elapsed());
             lumen_common::tally::add(counted, 1, || "script: timer".to_owned());
         }
-        if throttled && !visible {
-            s.timers.borrow_mut().last_hidden_batch = Some(now);
+        if deepest > 0 && pace != Pace::Full {
+            s.timers.borrow_mut().ran_hidden(now, deepest, pace);
         }
     }
 }
@@ -1916,7 +1917,7 @@ impl ScriptContext for JsContext {
         if s.left.get() {
             return None;
         }
-        let timer = s.timers.borrow().next_due(s.timers_unthrottled());
+        let timer = s.timers.borrow().next_due(s.timers_pace());
         // Polls are due an interval after the last `run_pending` (relative
         // to `Instant::now()` they would never come due: a page with a
         // loading `<video>` and no timers never delivered its events).
@@ -2300,9 +2301,10 @@ impl ScriptContext for JsContext {
         if self.shared.left.get() || self.shared.visible.replace(visible) == visible {
             return;
         }
-        if visible {
-            self.shared.timers.borrow_mut().last_hidden_batch = None;
-        }
+        let loaded = self.shared.ready_state.get() == ReadyState::Complete;
+        let mut timers = self.shared.timers.borrow_mut();
+        timers.set_visible(visible, loaded, Instant::now());
+        drop(timers);
         for slot in self.shared.media.borrow_mut().players.values_mut() {
             slot.player.set_visible(visible && slot.seen);
         }

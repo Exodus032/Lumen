@@ -1565,10 +1565,22 @@ fn run_decode(
             }
             queue.clear();
             skipped = None;
-            resting = false;
-            idle = Idle::default();
-            shared.resting.store(false, Ordering::Release);
-            drop_until = target;
+            // A video that begins again where nobody looks (it loops in a
+            // hidden tab) goes on without pictures.
+            let unseen = resting
+                && shared.playing()
+                && !shared.visible.load(Ordering::Acquire)
+                && !shared.surface.0.missed()
+                && !shared.surface.0.read_recently(READ_MS)
+                && shared.captured(|c| &c.video).is_none();
+            resting = unseen;
+            if unseen {
+                shared.started.store(true, Ordering::Release);
+            } else {
+                idle = Idle::default();
+            }
+            shared.resting.store(resting, Ordering::Release);
+            drop_until = if unseen { 0.0 } else { target };
             eos_sent = false;
             drained = false;
             ended = false;

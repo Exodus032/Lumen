@@ -370,6 +370,28 @@ pub(crate) struct Timer {
     pub nesting: u32,
 }
 
+/// How often timers run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pace {
+    /// When they are due.
+    Full,
+    /// Of a hidden page: once a second.
+    Hidden,
+    /// Of one that is hidden for a while and silent, too, and those that
+    /// timers set again and again once a minute (as in Chrome).
+    Resting,
+}
+
+/// A page that had loaded when it was hidden rests after this long…
+const REST: Duration = Duration::from_secs(10);
+/// …and one that had not after this.
+const REST_UNLOADED: Duration = Duration::from_secs(5 * 60);
+/// Timers set by timers so many levels deep wait for the minute.
+const CHAINED: u32 = 5;
+const MINUTE: Duration = Duration::from_secs(60);
+/// Sound keeps a page from resting, for this long after it ended.
+const SILENT: Duration = Duration::from_secs(30);
+
 /// `setTimeout`/`setInterval` queue ordered by (due time, creation order).
 #[derive(Debug, Default)]
 pub(crate) struct Timers {
@@ -385,6 +407,10 @@ pub(crate) struct Timers {
     pub running: Option<(u32, bool)>,
     /// When the last timer batch ran while hidden (≥ 1 s apart).
     pub last_hidden_batch: Option<Instant>,
+    /// The page is hidden, and rests from then on.
+    rests_from: Option<Instant>,
+    /// When chained timers last ran while it rested.
+    last_chained: Option<Instant>,
 }
 
 impl Timers {
@@ -450,21 +476,58 @@ impl Timers {
         self.seq
     }
 
+    /// The page was hidden or shown.
+    pub fn set_visible(&mut self, visible: bool, loaded: bool, now: Instant) {
+        self.last_hidden_batch = None;
+        self.last_chained = None;
+        self.rests_from = (!visible).then(|| now + if loaded { REST } else { REST_UNLOADED });
+    }
+
+    /// When a timer due at `due` may run.
+    fn allowed(&self, due: Instant, nesting: u32, pace: Pace) -> Instant {
+        if pace == Pace::Full {
+            return due;
+        }
+        let batch = self.last_hidden_batch.map(|t| t + Duration::from_secs(1));
+        let at = batch.map_or(due, |t| due.max(t));
+        match self.last_chained {
+            Some(last) if self.chained(at, nesting, pace) => at.max(last + MINUTE),
+            _ => at,
+        }
+    }
+
+    fn chained(&self, at: Instant, nesting: u32, pace: Pace) -> bool {
+        pace == Pace::Resting && nesting >= CHAINED && self.rests_from.is_some_and(|t| at >= t)
+    }
+
+    /// The timers `deepest` levels deep, at most, ran at `now` in a hidden
+    /// page.
+    pub fn ran_hidden(&mut self, now: Instant, deepest: u32, pace: Pace) {
+        self.last_hidden_batch = Some(now);
+        if self.chained(now, deepest, pace) {
+            self.last_chained = Some(now);
+        }
+    }
+
     /// The earliest due time, adjusted for hidden-tab throttling.
-    pub fn next_due(&self, visible: bool) -> Option<Instant> {
+    pub fn next_due(&self, pace: Pace) -> Option<Instant> {
         if let Some(&(due, ..)) = self.tasks.front() {
             return Some(due);
         }
-        let (due, _) = *self.queue.keys().next()?;
-        Some(match (visible, self.last_hidden_batch) {
-            (false, Some(last)) => due.max(last + Duration::from_secs(1)),
-            _ => due,
-        })
+        let mut next: Option<Instant> = None;
+        for (&(due, _), timer) in &self.queue {
+            if next.is_some_and(|next| next <= due) {
+                break;
+            }
+            let at = self.allowed(due, timer.nesting, pace);
+            next = Some(next.map_or(at, |next| next.min(at)));
+        }
+        next
     }
 
     /// Remove and return the earliest timer due at `now` that existed when
     /// the batch started (`seq_limit`).
-    pub fn pop_due(&mut self, now: Instant, seq_limit: u64, visible: bool) -> Option<Timer> {
+    pub fn pop_due(&mut self, now: Instant, seq_limit: u64, pace: Pace) -> Option<Timer> {
         if self
             .tasks
             .front()
@@ -476,16 +539,12 @@ impl Timers {
                 nesting: 0,
             });
         }
-        if !visible
-            && let Some(last) = self.last_hidden_batch
-            && now < last + Duration::from_secs(1)
-        {
-            return None;
-        }
         let key = *self
             .queue
             .range(..=(now, u64::MAX))
-            .find(|((_, seq), _)| *seq <= seq_limit)?
+            .find(|((due, seq), timer)| {
+                *seq <= seq_limit && self.allowed(*due, timer.nesting, pace) <= now
+            })?
             .0;
         let timer = self.queue.remove(&key)?;
         self.index.remove(&timer.id);
@@ -607,6 +666,16 @@ pub(crate) struct Window {
 }
 
 impl RealmRegistry {
+    /// Whether one of the documents can be heard, or could a moment ago.
+    fn sounds(&self) -> bool {
+        let lately = |s: &Shared| {
+            s.last_sound.get().is_some_and(|t| t.elapsed() < SILENT)
+                || s.media.try_borrow().is_ok_and(|m| m.audible)
+        };
+        let contexts = self.contexts.borrow();
+        contexts.values().any(|s| s.upgrade().is_some_and(|s| lately(&s)))
+    }
+
     fn new() -> RealmRegistry {
         RealmRegistry {
             next: Cell::new(1),
@@ -833,6 +902,8 @@ pub(crate) struct Shared {
     pub fullscreen: Cell<bool>,
     pub observers: crate::observe::Observers,
     pub visible: Cell<bool>,
+    /// When the page was last heard to stop.
+    pub last_sound: Cell<Option<Instant>>,
     pub ready_state: Cell<ReadyState>,
     /// The names child frames had when script last asked for the list.
     pub frame_names: RefCell<HashSet<String>>,
@@ -1070,8 +1141,16 @@ impl Shared {
 
     /// Timers run at visible rates: the tab is visible, or the user turned
     /// background throttling off (`Prefs::throttle_background`, read live).
-    pub fn timers_unthrottled(&self) -> bool {
-        self.visible.get() || !self.services.prefs.get().throttle_background
+    pub fn timers_pace(&self) -> Pace {
+        if self.visible.get() || !self.services.prefs.get().throttle_background {
+            return Pace::Full;
+        }
+        let calls = !self.sockets.borrow().rtc.peers.is_empty();
+        if calls || self.realms.sounds() {
+            Pace::Hidden
+        } else {
+            Pace::Resting
+        }
     }
 
     pub fn new(
@@ -1085,6 +1164,10 @@ impl Shared {
     ) -> Shared {
         let visible = host.borrow().viewport().visible;
         let activated_at = host.borrow().activated_at();
+        let mut timers = Timers::default();
+        if !visible {
+            timers.set_visible(false, false, Instant::now());
+        }
         let realms = Rc::new(RealmRegistry::new());
         let doc_id = realms.register(&host);
         let context = match host.borrow().context() {
@@ -1106,7 +1189,7 @@ impl Shared {
             session_sub: Cell::new(None),
             perms,
             perm_sub: Cell::new(None),
-            timers: RefCell::new(Timers::default()),
+            timers: RefCell::new(timers),
             net: RefCell::new(NetState::new()),
             bodies: RefCell::new(HashMap::new()),
             canvas_handles: Rc::default(),
@@ -1133,6 +1216,7 @@ impl Shared {
             fullscreen: Cell::new(false),
             observers: Default::default(),
             visible: Cell::new(visible),
+            last_sound: Cell::new(None),
             ready_state: Cell::new(ReadyState::Loading),
             frame_names: RefCell::default(),
             last_named: RefCell::default(),
@@ -1659,19 +1743,55 @@ mod tests {
         let a = t.add(t0, 10.0, false);
         let b = t.add(t0, 0.0, false);
         let c = t.add(t0, 10.0, true);
-        assert_eq!(t.next_due(true), Some(t0));
+        assert_eq!(t.next_due(Pace::Full), Some(t0));
         let limit = t.seq();
         let now = t0 + Duration::from_millis(10);
-        let order: Vec<u32> = std::iter::from_fn(|| t.pop_due(now, limit, true))
+        let order: Vec<u32> = std::iter::from_fn(|| t.pop_due(now, limit, Pace::Full))
             .map(|x| x.id)
             .collect();
         assert_eq!(order, [b, a, c]);
         t.current_nesting = 6;
         let d = t.add(t0, 0.0, false);
         t.current_nesting = 0;
-        assert_eq!(t.next_due(true), Some(t0 + Duration::from_millis(4)));
+        assert_eq!(t.next_due(Pace::Full), Some(t0 + Duration::from_millis(4)));
         t.clear(d);
         assert!(t.is_empty());
         assert_eq!(truncate("héllo", 5), "h…");
+    }
+
+    /// In a page hidden for a while, timers that timers set wait for the
+    /// minute, others for the second.
+    #[test]
+    fn chained_timers_of_hidden_pages_run_once_a_minute() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        // How often a timer that sets itself again runs in 5 minutes.
+        let count = |loaded: bool, pace: Pace| {
+            let mut t = Timers::default();
+            t.set_visible(false, loaded, t0);
+            t.add(t0, 100.0, true);
+            let (mut now, mut runs) = (t0, 0);
+            loop {
+                now = t.next_due(pace).unwrap().max(now);
+                if now >= t0 + s(300) {
+                    return runs;
+                }
+                let timer = t.pop_due(now, u64::MAX, pace).unwrap();
+                t.ran_hidden(now, timer.nesting, pace);
+                t.rearm(now, timer);
+                runs += 1;
+            }
+        };
+        assert!((14..=17).contains(&count(true, Pace::Resting)));
+        assert!((298..=301).contains(&count(false, Pace::Resting)));
+        assert!((298..=301).contains(&count(true, Pace::Hidden)), "it plays");
+        // A new timer does not wait for the chained ones.
+        let mut t = Timers::default();
+        t.set_visible(false, true, t0);
+        t.ran_hidden(t0 + s(20), CHAINED, Pace::Resting);
+        t.add(t0 + s(20), 0.0, false);
+        assert_eq!(t.next_due(Pace::Resting), Some(t0 + s(21)));
+        t.set_visible(true, true, t0 + s(20));
+        assert_eq!(t.next_due(Pace::Full), Some(t0 + s(20)));
     }
 }
