@@ -117,6 +117,42 @@ impl App {
         self.save_as(req, ("Webpage, HTML only", "*.html"));
     }
 
+    /// "Save as PDF…": ask where, then write the pages of the active tab there.
+    pub(super) fn save_pdf(&mut self) {
+        let Some((tab, title)) = self.tabs.active().map(|t| (t.id(), t.display_title())) else {
+            return;
+        };
+        let name = msg::DownloadRequest::sanitize_name(&title.replace(['/', '\\'], "_"));
+        let name = format!("{name}.pdf");
+        if automation_enabled() {
+            eprintln!("lumen-save-page: dialog {name}");
+            self.start_print(tab, false, None);
+            return;
+        }
+        let owner = self
+            .gfx
+            .as_ref()
+            .map_or(0, |g| sys::window_handle(&g.window));
+        let (id, proxy, dir) = (
+            self.window_id(),
+            Arc::clone(&self.proxy),
+            self.download_dir(),
+        );
+        let spawned = std::thread::Builder::new()
+            .name("lumen-save-as".into())
+            .spawn(move || {
+                let filter = ("PDF", "*.pdf");
+                if let Some(path) = sys::pick_save_path(owner, dir.as_deref(), &name, filter)
+                    && let Ok(p) = proxy.lock()
+                {
+                    let _ = p.send_event(UserEvent::SavePdf(id, tab, path));
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("lumen: save as PDF: {e}");
+        }
+    }
+
     /// Ask on a helper thread where to save `req` (`filter`: the kind of file
     /// the dialog names).
     pub(super) fn save_as(

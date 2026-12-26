@@ -58,6 +58,8 @@ pub enum MenuAction {
     ViewSource,
     /// Print the page (Ctrl+P).
     Print,
+    /// The page as a PDF file.
+    SavePdf,
     /// Open in a window of its own, for the document it is in.
     OpenInWindow {
         url: Url,
@@ -285,6 +287,11 @@ pub fn build_items(
         "Print\u{2026}",
         Some("Ctrl+P"),
         MenuAction::Print,
+    ));
+    items.push(MenuEntry::item(
+        "Save as PDF\u{2026}",
+        None,
+        MenuAction::SavePdf,
     ));
     items.push(MenuEntry::item(
         "Select all",

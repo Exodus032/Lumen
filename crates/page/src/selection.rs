@@ -1020,7 +1020,17 @@ impl DocState {
                         .map_or(Color::rgb(0, 0, 0), |s| s.color);
                     (background, text)
                 };
-                self.range_spans(m.0, m.1, false, &frags, &color, &mut spans);
+                if self.doc.text(m.0.node).is_some() {
+                    self.range_spans(m.0, m.1, false, &frags, &color, &mut spans);
+                } else if let Some(value) = crate::find::shown_value(&self.doc, m.0.node) {
+                    // What is typed in a field.
+                    let bytes = byte_offset(&value, m.0.offset)..byte_offset(&value, m.1.offset);
+                    let (background, text) = color(m.0.node);
+                    let list = frags.get(&m.0.node).into_iter().flatten();
+                    spans.extend(list.filter_map(|&i| {
+                        self.fragment_span(i, bytes.clone(), background, Some(text))
+                    }));
+                }
             }
         }
         if let Some(sel) = selection {

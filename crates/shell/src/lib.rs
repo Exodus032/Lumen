@@ -68,6 +68,7 @@ mod listing;
 mod menus;
 mod newtab;
 mod omnibox;
+mod pdf_out;
 pub mod permissions;
 mod picker;
 mod popup;

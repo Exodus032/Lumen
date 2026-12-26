@@ -317,6 +317,9 @@ impl App {
                 if what.cookies {
                     self.sessions_cleared = true;
                 }
+                if what.sites {
+                    self.zoom_map.borrow_mut().clear();
+                }
                 if what.downloads {
                     self.update_downloads_page();
                 }

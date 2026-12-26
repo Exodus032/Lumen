@@ -183,6 +183,8 @@ pub enum UserEvent {
     Frame(WindowId, frame::FrameEvent),
     /// The Save As dialog of that window chose where to save a page.
     SavePage(WindowId, Box<msg::DownloadRequest>, std::path::PathBuf),
+    /// Where to save the page of a tab as a PDF.
+    SavePdf(WindowId, TabId, std::path::PathBuf),
     /// A media surface presented a new frame or controls state (coalesced:
     /// posted at most once per trailing edge of the flag).
     VideoFrame,
@@ -312,6 +314,8 @@ struct Gfx {
 struct App {
     text: Arc<dyn TextSystem>,
     rasterizer: Arc<dyn Rasterizer>,
+    /// Pictures for PDFs.
+    painter: Arc<dyn lumen_common::display::DisplayListBuilder>,
     pages: Arc<Pages>,
     /// The cookie jar behind `pages`, saved on exit.
     fetcher: Arc<lumen_net::NetFetcher>,
@@ -581,6 +585,7 @@ impl App {
         App {
             text: Arc::clone(&common.text),
             rasterizer: Arc::clone(&common.rasterizer),
+            painter: Arc::clone(&common.painter),
             pages: profile.pages,
             fetcher: profile.fetcher,
             script: profile.script,
@@ -638,7 +643,7 @@ impl App {
             find_focus: false,
             find_hover: None,
             find_pressed: None,
-            zoom_map: Rc::clone(&common.zoom_map),
+            zoom_map: Rc::clone(&profile.zoom_map),
             closed_windows: Rc::clone(&common.closed_windows),
             zoom_bubble: None,
             message: None,
@@ -2410,7 +2415,7 @@ impl App {
                         let _ = p.send_event(UserEvent::Print(id, event));
                     }
                 };
-                let (rasterizer, text) = (Arc::clone(&self.rasterizer), Arc::clone(&self.text));
+                let (painter, text) = (Arc::clone(&self.painter), Arc::clone(&self.text));
                 let spawned = std::thread::Builder::new()
                     .name("lumen-print-pdf".into())
                     .spawn(move || {
@@ -2422,7 +2427,7 @@ impl App {
                             return;
                         }
                         let progress = |done| report(PrintEvent::Progress { done, total });
-                        match printing::write_pdf(&job, &path, &*rasterizer, &*text, progress) {
+                        match printing::write_pdf(&job, &path, &*painter, &*text, progress) {
                             Ok(pages) => report(PrintEvent::Finished {
                                 pages,
                                 path: Some(path),
@@ -2852,6 +2857,7 @@ impl App {
             MenuAction::Reload => self.run_action(Action::Reload),
             MenuAction::ViewSource => self.run_action(Action::ViewSource),
             MenuAction::Print => self.run_action(Action::Print),
+            MenuAction::SavePdf => self.save_pdf(),
             other => self.run_menu_action(other),
         }
         true

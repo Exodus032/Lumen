@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use lumen_common::EngineServices;
 use lumen_common::Url;
 use lumen_common::capture_use;
-use lumen_common::display::Rasterizer;
+use lumen_common::display::{DisplayListBuilder, Rasterizer};
 use lumen_common::farewell;
 use lumen_common::msg::{EngineEvent, PopupShape, TabId, TabSpawner};
 use lumen_common::net::Initiator;
@@ -73,6 +73,7 @@ const SESSION_INTERVAL: Duration = Duration::from_secs(3);
 pub(super) struct Common {
     pub text: Arc<dyn TextSystem>,
     pub rasterizer: Arc<dyn Rasterizer>,
+    pub painter: Arc<dyn DisplayListBuilder>,
     pub proxy: Arc<Mutex<EventLoopProxy<UserEvent>>>,
     /// Engine events into the loop (`UserEvent::Engine`).
     pub deliver: Deliver,
@@ -83,7 +84,6 @@ pub(super) struct Common {
     pub downloads: Rc<RefCell<Downloads>>,
     /// What pages see of the screen, windows and tabs.
     pub shares: Rc<RefCell<app_share::Shares>>,
-    pub zoom_map: Rc<RefCell<ZoomMap>>,
     /// The last windows closed (never incognito ones).
     pub closed_windows: Rc<RefCell<Vec<ClosedWindow>>>,
     /// The normal profile's engine services, the template of the
@@ -102,6 +102,7 @@ pub(super) struct Profile {
     pub script: Option<Arc<lumen_script::ScriptEngine>>,
     /// Autocomplete entries and saved passwords.
     pub autofill: Arc<crate::autofill::Stores>,
+    pub zoom_map: Rc<RefCell<ZoomMap>>,
 }
 
 impl Profile {
@@ -153,6 +154,7 @@ impl Profile {
             history: Rc::new(RefCell::new(history)),
             script,
             autofill,
+            zoom_map: Rc::new(RefCell::new(normal.zoom_map.borrow().incognito())),
         }
     }
 }
@@ -373,6 +375,7 @@ impl Browser {
         let common = Common {
             text: Arc::clone(&deps.services.text),
             rasterizer: deps.rasterizer,
+            painter: Arc::clone(&deps.services.display),
             proxy,
             deliver,
             prefs: Arc::clone(&deps.services.prefs),
@@ -382,7 +385,6 @@ impl Browser {
                 Downloads::default_path().map_or_else(Downloads::default, Downloads::load),
             )),
             shares: Rc::default(),
-            zoom_map: Rc::default(),
             closed_windows: Rc::default(),
             services: deps.services,
         };
@@ -409,6 +411,9 @@ impl Browser {
             history: Rc::new(RefCell::new(deps.history)),
             script: deps.script,
             autofill,
+            zoom_map: Rc::new(RefCell::new(
+                ZoomMap::default_path().map_or_else(ZoomMap::default, ZoomMap::load),
+            )),
         };
         Browser {
             windows: Vec::new(),
@@ -908,6 +913,13 @@ impl ApplicationHandler<UserEvent> for Browser {
                 let Some(idx) = self.service_worker_request(incognito, request) else {
                     return;
                 };
+                idx
+            }
+            UserEvent::SavePdf(id, tab, path) => {
+                let Some(idx) = self.window_index(id) else {
+                    return;
+                };
+                self.windows[idx].start_print(tab, false, Some(path));
                 idx
             }
             UserEvent::SavePage(id, req, path) => {

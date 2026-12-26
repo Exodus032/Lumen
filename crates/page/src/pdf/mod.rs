@@ -537,6 +537,7 @@ impl PdfView {
             scale: 1.0,
             pages,
             title: self.title.clone(),
+            links: Vec::new(),
         }
     }
 

@@ -900,6 +900,8 @@ pub struct PrintJob {
     pub heads: Vec<Option<(f32, f32)>>,
     /// The document title (else its URL): the print job's name.
     pub title: String,
+    /// Where the document's links are (its px), and where they lead.
+    pub links: Vec<(Rect, String)>,
 }
 
 /// What an HTML drag carries (`DataTransfer` as `dragstart` left it).

@@ -36,6 +36,7 @@ pub fn app(web: bool, closed: bool) -> Vec<MenuEntry> {
         MenuEntry::Separator,
         run("Find\u{2026}", Some("Ctrl+F"), Action::Find(FindKey::Open)),
         run("Print\u{2026}", Some("Ctrl+P"), Action::Print),
+        MenuEntry::item("Save as PDF\u{2026}", None, MenuAction::SavePdf),
         run("Save page as\u{2026}", Some("Ctrl+S"), Action::SavePage).enabled(web),
         MenuEntry::Separator,
         run(
