@@ -10,8 +10,8 @@
 //!
 //! Not set, because the process needs it: starting other processes (opening
 //! downloads and links of other programs, the helpers) and code made at run
-//! time (Explorer extensions in file dialogs and printer drivers may; Lumen
-//! itself does not). Helpers have both forbidden ([`crate::broker`]).
+//! time (WebAssembly is compiled; Explorer extensions in file dialogs and
+//! printer drivers do it too). Helpers have both forbidden ([`crate::broker`]).
 
 use std::io;
 

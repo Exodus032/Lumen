@@ -584,7 +584,11 @@ impl NetFetcher {
             let exchange = Exchange {
                 url: &walk.url,
                 method: walk.method,
-                body: walk.body,
+                // (These say it when they have none.)
+                body: walk.body.or(match walk.method {
+                    Method::Post | Method::Put => Some(&[]),
+                    _ => None,
+                }),
                 headers,
                 destination: request.destination,
                 anonymous: !with_cookies,
@@ -721,7 +725,7 @@ impl NetFetcher {
                 .map(drop)
                 .map_err(ureq::http::Error::from)
                 .and_then(|()| {
-                    HeaderValue::from_bytes(value.as_bytes())
+                    HeaderValue::from_bytes(&wire(value))
                         .map(drop)
                         .map_err(ureq::http::Error::from)
                 })
@@ -880,13 +884,16 @@ impl NetFetcher {
             Method::Delete => ureq::http::Method::DELETE,
             Method::Patch => ureq::http::Method::PATCH,
             Method::Options => ureq::http::Method::OPTIONS,
+            Method::Other(name) => {
+                ureq::http::Method::from_bytes(name.as_bytes()).map_err(ureq::http::Error::from)?
+            }
         };
         if *LOG_REQUESTS {
             eprintln!("net {http_method} {uri}");
         }
         let mut builder = ureq::http::Request::builder().method(http_method).uri(uri);
         for (name, value) in &x.headers {
-            builder = builder.header(name, value);
+            builder = builder.header(name, &*wire(value));
         }
         let result = match x.body {
             Some(body) => run(agent, builder.body(body)?, by),
@@ -1492,6 +1499,7 @@ fn new_agent(tcp: &Arc<tcp::Tcp>, anonymous: bool) -> ureq::Agent {
         // (Each request says which.)
         .proxy(None)
         .http_status_as_error(false)
+        .allow_non_standard_methods(true)
         // Redirects are followed by `NetFetcher::follow`.
         .max_redirects(0)
         .timeout_resolve(Some(TIMEOUT))
@@ -1736,6 +1744,14 @@ fn request_headers(
 }
 
 /// Decompress an HTTP/3 response body like the other protocols' paths do.
+/// A header value as it is sent: script gives bytes, each as a character.
+fn wire(value: &str) -> std::borrow::Cow<'_, [u8]> {
+    if value.is_ascii() || value.chars().any(|c| u32::from(c) > 0xFF) {
+        return value.as_bytes().into();
+    }
+    value.chars().map(|c| c as u8).collect::<Vec<u8>>().into()
+}
+
 fn decompress(headers: &mut Vec<(String, String)>, body: Vec<u8>) -> Result<Vec<u8>> {
     let Some(index) = headers
         .iter()

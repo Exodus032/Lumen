@@ -41,7 +41,7 @@ use lumen_common::text::FontScope;
 use lumen_common::{EngineServices, Url, external};
 
 use crate::css::{self, SheetDecl};
-use crate::engine::{Commands, Outbox, layout_page};
+use crate::engine::{Commands, Laps, Outbox, layout_page};
 use crate::fields::FormUi;
 use crate::forms::{self, Kind};
 use crate::frames::FrameBridge;
@@ -962,11 +962,16 @@ impl DocState {
     /// style computation after sheet/media changes or log overflow), then
     /// image source selection and the title.
     pub fn update_style(&mut self) {
+        let mut laps = Laps::of("styles");
         self.restyle(None);
+        Laps::lap(&mut laps, "cascade");
         self.check_images();
         self.check_css_images();
+        Laps::lap(&mut laps, "images");
         self.check_svgs();
+        Laps::lap(&mut laps, "svg");
         self.check_fonts();
+        Laps::lap(&mut laps, "fonts");
         self.check_title();
         self.check_icons();
         self.sync_canvases();
@@ -3381,6 +3386,7 @@ impl DocState {
             let vars = |element: NodeId, name: &str| {
                 style_engine.custom_property(doc, styles, element, name)
             };
+            let mut laps = Laps::of("svg");
             let markup = svg::markup(
                 &self.doc,
                 svg,
@@ -3397,17 +3403,20 @@ impl DocState {
                 continue;
             }
             entry.key = Some(markup.key);
+            entry.sources.clone_from(&markup.sources);
+            Laps::lap(&mut laps, "markup");
             let decoder = &self.services.images;
             let image = self
                 .svg_cache
                 .entry(markup.key)
                 .or_insert_with(|| {
                     decoder
-                        .decode(markup.text.as_bytes(), Some("image/svg+xml"))
+                        .decode(markup.inlined().as_bytes(), Some("image/svg+xml"))
                         .ok()
                         .map(Arc::new)
                 })
                 .clone();
+            Laps::lap(&mut laps, "decoding");
             match image {
                 Some(image) => {
                     let size = |i: &DecodedImage| (i.width, i.height, i.natural_size);
@@ -3840,19 +3849,21 @@ impl DocState {
             return None;
         }
         let content = f.content_box();
-        let chain = vector.hit_test(
+        let hits = vector.hit_test(
             content.width,
             content.height,
             hit.local.x - content.x,
             hit.local.y - content.y,
         );
-        let target = crate::svg::hit_target(&self.doc, hit.node, &chain)?;
-        // `pointer-events: none` on the shape (e.g. `svg * { … }`) leaves
-        // the hit on the `<svg>`.
-        let ignored = self.styles.get(target).is_some_and(|s| {
-            s.pointer_events != lumen_common::style::PointerEvents::Auto || s.inert
-        });
-        (!ignored).then_some(target)
+        // The first that takes the pointer; with none it is the `<svg>`'s.
+        hits.iter().find_map(|h| {
+            let (shape, target) = crate::svg::hit_target(&self.doc, hit.node, &h.ids)?;
+            let taken = self
+                .styles
+                .get(shape)
+                .is_none_or(|s| crate::svg::takes_pointer(s, h));
+            taken.then_some(target)
+        })
     }
 
     /// The viewport's used overflow (CSS Overflow 3 §3.3): the root
@@ -5101,6 +5112,16 @@ impl ScriptHost for DocState {
         self.place.close(id, asked);
     }
 
+    fn focus_own_frame(&mut self) {
+        if self.frame_bridge.is_frame() {
+            self.out.emit(EngineEvent::FrameFocused);
+        }
+    }
+
+    fn unfocus_frame(&mut self, element: NodeId) {
+        self.frame_bridge.unfocus(element);
+    }
+
     fn focus_context(&mut self, id: u32) {
         self.place.focus(id, self.activation());
     }
@@ -5586,6 +5607,8 @@ struct SvgEntry {
     key: Option<u64>,
     /// It copies `<use>` targets from elsewhere in the document.
     external_refs: bool,
+    /// The images in it ([`svg::Markup::sources`]).
+    sources: Vec<lumen_common::image::ImageRef>,
 }
 
 /// Constructed-sheet id the script engine keeps `CSS.registerProperty`

@@ -199,6 +199,41 @@ pub enum Method {
     Patch,
     /// CORS preflights (sent by the fetcher) and `fetch()`/XHR.
     Options,
+    /// Any other, from [`Method::named`] (`PROPFIND`, `QUERY`).
+    Other(&'static str),
+}
+
+impl Method {
+    /// The method called `name`, exactly; `None` for one there cannot be, or
+    /// for yet another one when scripts have made up too many.
+    pub fn named(name: &str) -> Option<Method> {
+        static MADE_UP: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+        Some(match name {
+            "GET" => Method::Get,
+            "HEAD" => Method::Head,
+            "POST" => Method::Post,
+            "PUT" => Method::Put,
+            "DELETE" => Method::Delete,
+            "PATCH" => Method::Patch,
+            "OPTIONS" => Method::Options,
+            _ => {
+                let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+                let mut known = MADE_UP
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(same) = known.iter().find(|m| **m == name) {
+                    return Some(Method::Other(same));
+                }
+                if known.len() >= 64 || !(1..=64).contains(&name.len()) || !name.bytes().all(token)
+                {
+                    return None;
+                }
+                let kept: &'static str = Box::leak(name.into());
+                known.push(kept);
+                Method::Other(kept)
+            }
+        })
+    }
 }
 
 /// What the response will be used for (affects `Accept` header, size limits

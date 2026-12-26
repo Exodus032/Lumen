@@ -13,7 +13,7 @@ use lumen_common::csp::{Inline, is_handler_attribute};
 use lumen_common::dom::xml::{DOCUMENT, XML_DOCUMENT, XmlNode, split_name};
 use lumen_common::dom::xml_parse;
 use lumen_common::dom::{
-    Document, ElementData, ElementState, FRAGMENT, Namespace, NodeData, NodeId,
+    Attribute, Document, ElementData, ElementState, FRAGMENT, Namespace, NodeData, NodeId,
 };
 use lumen_common::geom::Point;
 use lumen_common::integrity::Integrity;
@@ -30,7 +30,7 @@ use lumen_common::security::{DOWNLOAD_SANDBOXED, Sandbox};
 use lumen_common::style::{Display, MediaContext, PseudoElement};
 use lumen_common::{Error, Url};
 use rquickjs::context::EvalOptions;
-use rquickjs::function::Opt;
+use rquickjs::function::{Opt, Rest};
 use rquickjs::{
     Array, ArrayBuffer, Ctx, Exception, Function, IntoJs, Object, Persistent, Result, TypedArray,
     Value,
@@ -85,27 +85,56 @@ const EME: &str = include_str!("eme.js");
 /// The rarer members of element interfaces.
 const ELEMENTS: &str = include_str!("elements.js");
 
-pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
-    let src = match name {
-        "streams" => STREAMS,
-        "canvas" => CANVAS,
-        "wasm" => WASM,
-        "ws" => WS,
-        "rtc" => RTC,
-        "mstream" | "recorder" => MSTREAM,
-        "webgl" => WEBGL,
-        "codecs" | "tracks" => CODECS,
-        "sw" | "swglobal" | "swmore" => SW,
-        "worker" => MESSAGING,
-        "xml" | "trusted" | "urlpattern" | "misc" | "transition" | "svgmore" | "realms" => {
-            INTERFACES
-        }
-        "elements" | "svgparts" | "internals" | "named" => ELEMENTS,
-        "navigation" | "vitals" | "highlight" | "typed" | "observable" | "reporting" => WEBAPIS,
-        "marquee" | "smil" => MOTION,
-        "eme" => EME,
-        _ => LAZY,
+/// The built-in script `file`, whose text is `built_in`. A debug build reads it
+/// from the folder `LUMEN_SCRIPT_SRC` if that is set: changes to the scripts
+/// can be tried without a build.
+pub(crate) fn own_script(file: &'static str, built_in: &'static str) -> &'static str {
+    use std::sync::{LazyLock, Mutex};
+    static FOLDER: LazyLock<Option<std::path::PathBuf>> = LazyLock::new(|| {
+        cfg!(debug_assertions)
+            .then(|| std::env::var_os("LUMEN_SCRIPT_SRC").map(Into::into))
+            .flatten()
+    });
+    static READ: Mutex<Vec<(&str, &str)>> = Mutex::new(Vec::new());
+    let Some(folder) = &*FOLDER else {
+        return built_in;
     };
+    let mut read = READ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, text)) = read.iter().find(|(name, _)| *name == file) {
+        return text;
+    }
+    let text = std::fs::read_to_string(folder.join(file))
+        .map_or(built_in, |t| Box::leak(t.into_boxed_str()));
+    read.push((file, text));
+    text
+}
+
+pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
+    let (file, text) = match name {
+        "streams" => ("streams.js", STREAMS),
+        "canvas" => ("canvas.js", CANVAS),
+        "wasm" => ("wasm.js", WASM),
+        "ws" => ("ws.js", WS),
+        "rtc" => ("rtc.js", RTC),
+        "mstream" | "recorder" => ("mstream.js", MSTREAM),
+        "webgl" => ("webgl.js", WEBGL),
+        "codecs" | "tracks" => ("codecs.js", CODECS),
+        "sw" | "swglobal" | "swmore" => ("sw.js", SW),
+        "worker" => ("messaging.js", MESSAGING),
+        "xml" | "trusted" | "urlpattern" | "misc" | "transition" | "svgmore" | "realms" => {
+            ("interfaces.js", INTERFACES)
+        }
+        "elements" | "svgparts" | "internals" | "named" => ("elements.js", ELEMENTS),
+        "navigation" | "vitals" | "highlight" | "typed" | "observable" | "reporting" => {
+            ("webapis.js", WEBAPIS)
+        }
+        "marquee" | "smil" => ("motion.js", MOTION),
+        "eme" => ("eme.js", EME),
+        _ => ("lazy.js", LAZY),
+    };
+    let src = own_script(file, text);
     // Tolerate CRLF: shared JS files are edited by several agents.
     let marker = format!("//# chunk {name}");
     let at = src.find(&marker)?;
@@ -389,11 +418,34 @@ fn report_sources(sh: &Shared, parent: NodeId, added: &[NodeId]) {
     }
 }
 
-fn valid_name(name: &str) -> bool {
+/// "Valid attribute local name" (DOM §1.4).
+pub(crate) fn valid_attribute_name(name: &str) -> bool {
     !name.is_empty()
         && !name
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '>' | '/' | '=' | '<' | '\0'))
+            .bytes()
+            .any(|c| is_space(c) || matches!(c, b'\0' | b'/' | b'=' | b'>'))
+}
+
+/// "Valid element local name": what the HTML parser can make, or a letter-like
+/// start followed by letters, digits and `-._:`.
+pub(crate) fn valid_element_name(name: &str) -> bool {
+    let Some(first) = name.bytes().next() else {
+        return false;
+    };
+    if first.is_ascii_alphabetic() {
+        return !name
+            .bytes()
+            .any(|c| is_space(c) || matches!(c, b'\0' | b'/' | b'>'));
+    }
+    (matches!(first, b':' | b'_') || first >= 0x80)
+        && name.bytes().all(|c| {
+            c.is_ascii_alphanumeric() || c >= 0x80 || matches!(c, b'-' | b'.' | b':' | b'_')
+        })
+}
+
+/// ASCII whitespace of the web, which has no vertical tab.
+fn is_space(c: u8) -> bool {
+    matches!(c, b'\t' | b'\n' | 0x0C | b'\r' | b' ')
 }
 
 /// Inclusive: `b` is `a` or inside it (in `a`'s tree: shadow trees of hosts
@@ -488,6 +540,25 @@ fn compare_position(doc: &Document, a: NodeId, b: NodeId) -> u16 {
     DISCONNECTED
 }
 
+/// Whether `other` has the attribute `at` of `id`: with its namespace, local
+/// name and value.
+fn same_attribute(
+    doc: &Document,
+    (id, at): (NodeId, &Attribute),
+    (other, e): (NodeId, &ElementData),
+) -> bool {
+    let uri = doc.attribute_namespace(id, &at.name);
+    if e.attr(&at.name) == Some(at.value.as_str()) {
+        return doc.attribute_namespace(other, &at.name) == uri;
+    }
+    !uri.is_empty()
+        && e.attrs.iter().any(|o| {
+            o.value == at.value
+                && split_name(&o.name).1 == split_name(&at.name).1
+                && doc.attribute_namespace(other, &o.name) == uri
+        })
+}
+
 fn nodes_equal(doc: &Document, a: NodeId, b: NodeId) -> bool {
     // (Explicit stacks here and in `clone_node`: the depth of a tree is the
     // page's choice.)
@@ -500,10 +571,12 @@ fn nodes_equal(doc: &Document, a: NodeId, b: NodeId) -> bool {
                     && x.attrs.len() == y.attrs.len()
                     && x.attrs
                         .iter()
-                        .all(|at| y.attr(&at.name) == Some(at.value.as_str()))
+                        .all(|at| same_attribute(doc, (a, at), (b, y)))
             }
             (x, y) => x == y,
         };
+        // (Prefix, a doctype's identifiers, an instruction's target.)
+        let same = same && doc.xml_node(a) == doc.xml_node(b);
         if !same || doc.children(a).count() != doc.children(b).count() {
             return false;
         }
@@ -530,6 +603,7 @@ fn check_insert(
     parent: NodeId,
     child: NodeId,
     reference: Option<NodeId>,
+    replace: bool,
 ) -> Result<()> {
     let hierarchy = |m: &str| Err(dom_err(ctx, "HierarchyRequestError", m));
     let pk = kind(doc, parent);
@@ -561,7 +635,11 @@ fn check_insert(
         return Err(dom_err(
             ctx,
             "NotFoundError",
-            "The node before which the new node is to be inserted is not a child of this node.",
+            if replace {
+                "The node to be replaced is not a child of this node."
+            } else {
+                "The node before which the new node is to be inserted is not a child of this node."
+            },
         ));
     }
     let ck = kind(doc, child);
@@ -574,21 +652,46 @@ fn check_insert(
         } else {
             vec![child]
         };
+        let is_doctype = |n: NodeId| kind(doc, n) == 10;
         let elements = incoming
             .iter()
             .filter(|&&n| doc.node(n).is_element())
             .count();
+        // The children that stay, in order; `at`: how many of them are
+        // before the new ones.
+        let gone = |n: NodeId| n == child || (replace && Some(n) == reference);
+        let before = |n: &NodeId| Some(*n) != reference;
+        let at = match reference {
+            Some(_) => doc
+                .children(parent)
+                .take_while(before)
+                .filter(|&n| !gone(n))
+                .count(),
+            None => usize::MAX,
+        };
+        let stay: Vec<NodeId> = doc.children(parent).filter(|&n| !gone(n)).collect();
+        let (left, right) = stay.split_at(at.min(stay.len()));
         if incoming.iter().any(|&n| doc.node(n).is_text()) {
             return hierarchy(
                 "Nodes of type '#text' may not be inserted inside nodes of type '#document'.",
             );
         }
-        let existing = doc
-            .children(parent)
-            .filter(|&n| n != child && doc.node(n).is_element())
-            .count();
-        if elements + existing > 1 {
-            return hierarchy("Only one element on document allowed.");
+        let existing = stay.iter().filter(|&&n| doc.node(n).is_element()).count();
+        if elements > 0 {
+            if elements + existing > 1 {
+                return hierarchy("Only one element on document allowed.");
+            }
+            if right.iter().any(|&n| is_doctype(n)) {
+                return hierarchy("Cannot insert an element before a doctype.");
+            }
+        }
+        if ck == 10 {
+            if stay.iter().any(|&n| is_doctype(n)) {
+                return hierarchy("Only one doctype on document allowed.");
+            }
+            if left.iter().any(|&n| doc.node(n).is_element()) {
+                return hierarchy("Cannot insert a doctype after an element.");
+            }
         }
     }
     Ok(())
@@ -1152,6 +1255,20 @@ fn report_entry(sh: &Shared, host: &mut dyn ScriptHost) {
     }
 }
 
+/// The addresses in the `src` of the `@font-face` block `body`.
+pub(crate) fn font_face_urls(
+    services: &lumen_common::EngineServices,
+    body: &str,
+    base: &Url,
+) -> Vec<String> {
+    let face = services.style.parse_font_face(body, base);
+    let sources = face.iter().flat_map(|f| f.sources.iter());
+    sources
+        .filter_map(|s| s.url())
+        .map(|u| u.to_string())
+        .collect()
+}
+
 /// Bytes of a JS BufferSource (`ArrayBuffer` or any typed-array view).
 #[allow(unsafe_code)]
 pub(crate) fn js_bytes(value: Value<'_>) -> Option<Vec<u8>> {
@@ -1246,6 +1363,7 @@ pub(crate) fn script_request(desc: &Object<'_>, destination: Destination) -> Res
         referrer_policy: desc
             .get::<_, Option<String>>("referrerPolicy")?
             .and_then(|p| ReferrerPolicy::parse(&p)),
+        referrer: desc.get("referrer")?,
     })
 }
 
@@ -2315,7 +2433,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                            name: String,
                            ns: u8|
      -> Result<u32> {
-        if !valid_name(&name) {
+        if !valid_element_name(&name) {
             return Err(dom_err(
                 &ctx,
                 "InvalidCharacterError",
@@ -2369,12 +2487,14 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                          ctx: Ctx<'js>,
                          parent: u32,
                          child: u32,
-                         reference: Option<u32>|
+                         reference: Option<u32>,
+                         replace: Opt<bool>|
      -> Result<()> {
         sh.with_doc(|d| {
             let (p, c) = (node(&ctx, d, parent)?, node(&ctx, d, child)?);
             let r = reference.map(|r| node(&ctx, d, r)).transpose()?;
-            check_insert(&ctx, d, p, c, r.filter(|&r| r != c))
+            let replace = replace.0 == Some(true);
+            check_insert(&ctx, d, p, c, r.filter(|&r| replace || r != c), replace)
         })
     });
     // Inline classic `<script>`s the insertion connected run before it
@@ -2387,19 +2507,21 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                     child: u32,
                     reference: Option<u32>,
                     move_children: bool,
-                    report: Opt<Function<'js>>,
-                    frame_loaded: Opt<Function<'js>>|
+                    hooks: Rest<Option<Function<'js>>>|
      -> Result<Vec<u32>> {
+        let mut hooks = hooks.0.into_iter();
+        let mut hook = || hooks.next().flatten();
+        let (report, frame_loaded, note) = (hook(), hook(), hook());
         // (What moves is removed first.)
         let moved = sh.with_doc(|d| node(&ctx, d, child))?;
         crate::leave::removing(&sh, &[moved]);
         let (added, steps) = sh.with_doc_mut(|d| {
             let (p, c) = (node(&ctx, d, parent)?, node(&ctx, d, child)?);
             let r = reference.map(|r| node(&ctx, d, r)).transpose()?;
-            check_insert(&ctx, d, p, c, r.filter(|&r| r != c))?;
+            check_insert(&ctx, d, p, c, r.filter(|&r| r != c), false)?;
             let added = insert(d, p, c, r, move_children && is_fragment(d, c));
             settle_policies(d, &added);
-            let steps = if report.0.is_some() {
+            let steps = if report.is_some() {
                 connected_steps(d, &added)
             } else {
                 Vec::new()
@@ -2407,18 +2529,24 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             Ok::<_, rquickjs::Error>((added, steps))
         })?;
         sync_policies(&ctx, &sh);
+        // (Observers know before anything of it runs.)
+        if let Some(note) = note
+            && !added.is_empty()
+        {
+            note.call::<_, ()>((ids(added.clone()),))?;
+        }
         let media = sh.with_doc(|d| node(&ctx, d, parent))?;
         report_sources(&sh, media, &added);
         // Post-connection steps in tree order: inline scripts of the
         // inserted subtrees run, `about:blank` iframes get their browsing
         // context and fire `load` (`frame_loaded`), as in browsers.
-        if let Some(report) = report.0 {
+        if let Some(report) = report {
             for id in steps {
                 let frame = sh.with_doc(|d| d.element(id).is_some_and(|e| e.is_frame()));
                 if !frame {
                     run_inserted_scripts(&ctx, &sh, &[id], &report)?;
                 } else if !start_frames(&sh, vec![id], true).is_empty()
-                    && let Some(loaded) = &frame_loaded.0
+                    && let Some(loaded) = &frame_loaded
                 {
                     loaded.call::<_, ()>((id.index() as u32,))?;
                 }
@@ -2475,7 +2603,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                      value: String,
                      cssom: Opt<bool>|
      -> Result<bool> {
-        if !valid_name(&name) {
+        if !valid_attribute_name(&name) {
             return Err(dom_err(
                 &ctx,
                 "InvalidCharacterError",
@@ -2526,6 +2654,20 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         Ok(changed.is_some())
     });
 
+    def!("checkAttrName", |_sh,
+                           ctx: Ctx<'js>,
+                           name: String|
+     -> Result<()> {
+        if valid_attribute_name(&name) {
+            return Ok(());
+        }
+        Err(dom_err(
+            &ctx,
+            "InvalidCharacterError",
+            &format!("'{name}' is not a valid attribute name."),
+        ))
+    });
+
     // --- queries -------------------------------------------------------------------
     doc_fn!("byIdIn", |ctx, d, scope, value: String| {
         opt((!value.is_empty())
@@ -2542,7 +2684,9 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             .flatten())
     });
     doc_fn!("byTag", |ctx, d, scope, name: String| {
+        // (Names with capitals are rare, so are trees that keep them.)
         let lower = name.to_ascii_lowercase();
+        let html = lower == name || !d.in_xml_tree(scope);
         let key = [ElementKey::Tag(&lower)];
         // (Of `svg:rect` it is the other half that is the tag.)
         let keys: &[_] = if name == "*" || name.contains(':') {
@@ -2552,13 +2696,16 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         };
         let mut found = Vec::new();
         d.find_elements(scope, keys, |n, e| {
+            let name = if html && e.namespace == Namespace::Html {
+                &lower
+            } else {
+                &name
+            };
             let is = name == "*"
-                || if e.namespace == Namespace::Html {
-                    e.name == lower
-                } else if name.contains(':') {
-                    d.qualified_name(n) == name
+                || if name.contains(':') {
+                    d.qualified_name(n) == *name
                 } else {
-                    e.name == name && d.prefix(n).is_none()
+                    e.name == *name && d.prefix(n).is_none()
                 };
             if is {
                 found.push(n);
@@ -2597,12 +2744,17 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         }))));
     doc_fn!("byClass", |ctx, d, scope, names: String| {
         let wanted: Vec<&str> = names.split_ascii_whitespace().collect();
+        let quirks = d.quirks_mode == lumen_common::dom::QuirksMode::Quirks;
         if wanted.is_empty() {
             Vec::new()
         } else {
             let mut found = Vec::new();
             d.find_elements(scope, &[ElementKey::Class(wanted[0])], |n, e| {
-                if wanted.iter().all(|w| e.has_class(w)) {
+                let has = |w: &&str| match quirks {
+                    true => e.classes().any(|c| c.eq_ignore_ascii_case(w)),
+                    false => e.has_class(w),
+                };
+                if wanted.iter().all(has) {
                     found.push(n);
                 }
                 true
@@ -3214,14 +3366,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     // registering loaded font data for the document.
     def!("fontFaceUrls", |sh, body: String| -> Vec<String> {
         let base = sh.with_doc(|d| d.url.clone());
-        sh.services
-            .style
-            .parse_font_face(&body, &base)
-            .map(|f| {
-                let urls = f.sources.iter().filter_map(|s| s.url());
-                urls.map(|u| u.to_string()).collect()
-            })
-            .unwrap_or_default()
+        font_face_urls(&sh.services, &body, &base)
     });
     def!("addFontFace", |sh,
                          body: String,
@@ -3686,12 +3831,22 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     def!("origin", |sh| sh.origin().ascii_serialization());
     def!("baseUrl", |sh| sh
         .with_doc(|d| d.base_url().as_str().to_owned()));
-    def!("resolve", |sh, href: String| Nullable(
-        sh.with_doc(|d| d.resolve_url(&href).map(String::from))
+    // (`utf8`: whatever encoding the document is in.)
+    def!("resolve", |sh, href: String, utf8: Opt<bool>| Nullable(
+        sh.with_doc(|d| {
+            if utf8.0 == Some(true) {
+                d.base_url().join(&href).ok()
+            } else {
+                d.resolve_url(&href)
+            }
+            .map(String::from)
+        })
     ));
     def!("quirks", |sh| sh.with_doc(
         |d| d.quirks_mode == lumen_common::dom::QuirksMode::Quirks
     ));
+    // `document.characterSet` of the page.
+    def!("charset", |sh| sh.with_doc(|d| d.encoding.name()));
     def!("contentType", |sh| sh.with_doc(|d| d
         .content_type
         .as_deref()
@@ -4270,6 +4425,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let _ = &sh;
         ArrayBuffer::new(ctx, text.into_bytes())
     });
+    crate::decoder::install(ctx, n)?;
     def!("utf8Decode", |sh,
                         bytes: String,
                         fatal: bool,
@@ -4472,7 +4628,7 @@ pub(crate) fn install_net<'js, R: NetRealm>(
         let body = sh.bodies().borrow_mut().remove(&id).unwrap_or_default();
         match String::from_utf8(body) {
             Ok(s) => s.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(s),
-            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+            Err(e) => encoding_rs::UTF_8.decode(e.as_bytes()).0.into_owned(),
         }
     });
     def!("bodyBytes", |sh,
@@ -5644,6 +5800,11 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     });
     def!("contextFocus", |sh, ctx: Ctx<'js>, id: u32| {
         calling(&ctx, &sh).host.borrow_mut().focus_context(id)
+    });
+    def!("focusOwnFrame", |sh| sh.host.borrow_mut().focus_own_frame());
+    def!("unfocusFrame", |sh, id: u32| {
+        let element = NodeId::from_index(id as usize);
+        sh.host.borrow_mut().unfocus_frame(element);
     });
     // `window.close()`. A document of this runtime is asked right here.
     def!("contextClose", |sh, ctx: Ctx<'js>, id: u32| {

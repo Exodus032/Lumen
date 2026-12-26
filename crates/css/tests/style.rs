@@ -722,7 +722,7 @@ fn whole_rule_dropped_on_invalid_selector() {
 // Inheritance and units
 // ---------------------------------------------------------------------------
 
-/// `pointer-events` parses `none`, maps the SVG keywords to `auto`,
+/// `pointer-events` parses `none`, the SVG keywords,
 /// inherits, and ignores unknown values.
 #[test]
 fn pointer_events_parse_and_inherit() {
@@ -734,7 +734,7 @@ fn pointer_events_parse_and_inherit() {
         &[],
         "#parent { pointer-events: none } #x { pointer-events: visiblePainted }",
     );
-    assert_eq!(s.get("x").pointer_events, PointerEvents::Auto);
+    assert_eq!(s.get("x").pointer_events, PointerEvents::VisiblePainted);
     let s = one(
         "span",
         &[],

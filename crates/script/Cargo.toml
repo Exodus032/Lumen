@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+encoding_rs.workspace = true
 lumen-common.workspace = true
 rquickjs.workspace = true
 flate2.workspace = true

@@ -182,3 +182,27 @@ fn names_of_time_zones_and_locales() {
     assert_eq!(f.eval("Intl.getCanonicalLocales('und').join()"), "und");
     assert_eq!(f.eval("(1.5).toLocaleString('und')"), "1.5");
 }
+
+/// Hours have the digits asked for, units the locale's names, dates what is
+/// newer than Windows' data.
+#[test]
+fn hours_units_and_dates_of_other_locales() {
+    let mut f = fixture();
+    f.run(
+        "const d = new Date(Date.UTC(2027, 0, 15, 9, 5)), z = { timeZone: 'UTC' };
+         const time = (l, hour, minute) => d.toLocaleTimeString(l, { ...z, hour, minute });
+         console.log(time('de', 'numeric', '2-digit'), time('de', 'numeric', 'numeric'), time('es', '2-digit', '2-digit'));
+         const unit = (l, unit, unitDisplay, n) => n.toLocaleString(l, { style: 'unit', unit, unitDisplay });
+         console.log(unit('nl', 'kilometer-per-hour', 'short', 5), unit('de', 'day', 'long', 1), unit('de', 'day', 'long', 1234.5));
+         console.log(d.toLocaleDateString('nl', { ...z, day: 'numeric', month: 'short' }), d.toLocaleDateString('en-GB', { ...z, weekday: 'short', day: 'numeric', month: 'short' }));",
+    );
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+    assert_eq!(
+        logs(&f),
+        [
+            "9:05 09:05 09:05",
+            "5 km/u 1 Tag 1.234,5 Tage",
+            "15 jan Fri 15 Jan"
+        ]
+    );
+}

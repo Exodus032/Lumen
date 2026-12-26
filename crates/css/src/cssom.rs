@@ -1658,6 +1658,10 @@ fn flex(c: &[Comp<'_>]) -> Option<Vec<Slot>> {
         }
     }
     let (mut grow, mut shrink, mut basis) = (None, None, None);
+    let is_number = |g: &str| {
+        let mut i = Parser::new(g);
+        is_number(g) || (crate::values::parse_number(&mut i).is_ok() && i.is_exhausted())
+    };
     for x in c {
         let g = x.g.as_str();
         if is_number(g) && shrink.is_none() && !(grow.is_some() && basis.is_some()) {

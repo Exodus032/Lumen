@@ -255,6 +255,7 @@ impl Engine {
     /// Fire the `change` owed after focus moved without the page (script
     /// `focus()`/`blur()`, node removal) and sync page-private state.
     pub(crate) fn reconcile_focus_events(&mut self) {
+        self.sync_focus_frame();
         self.check_composition_focus();
         self.date_focus_reconciled();
         let Some(state) = self.state() else { return };
@@ -1145,7 +1146,7 @@ impl Engine {
                 let next = {
                     let state = self.state()?;
                     let st = state.borrow();
-                    let group: Vec<NodeId> = forms::radio_group(&st.doc, el)
+                    let group: Vec<NodeId> = forms::radios_beside(&st.doc, el)
                         .into_iter()
                         .filter(|&r| r == el || !forms::is_disabled(&st.doc, r))
                         .collect();

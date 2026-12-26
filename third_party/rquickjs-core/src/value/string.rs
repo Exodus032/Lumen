@@ -1,4 +1,4 @@
-use crate::{qjs, util::Sealed, Ctx, Error, Result, StdString, Value};
+use crate::{Ctx, Error, Result, StdString, Value, qjs, util::Sealed};
 use core::{
     ffi::c_char,
     marker::PhantomData,
@@ -15,8 +15,26 @@ pub struct String<'js>(pub(crate) Value<'js>);
 impl<'js> String<'js> {
     /// Convert the JavaScript string to a Rust string.
     pub fn to_string(&self) -> Result<StdString> {
-        let string = self.clone().to_cstring()?.validate()?;
-        Ok(string.as_str().into())
+        let string = self.clone().to_cstring()?;
+        let bytes = string.as_bytes();
+        if let Ok(valid) = str::from_utf8(bytes) {
+            return Ok(valid.into());
+        }
+        // Lumen patch: what cannot be written in UTF-8 is a lone surrogate
+        // (`ED A0..BF xx`). It becomes one replacement character, as in a
+        // `USVString`, instead of an exception.
+        let mut out = alloc::vec::Vec::with_capacity(bytes.len());
+        let mut rest = bytes;
+        while let Some((&first, tail)) = rest.split_first() {
+            if first == 0xED && tail.len() >= 2 && tail[0] >= 0xA0 {
+                out.extend_from_slice("\u{FFFD}".as_bytes());
+                rest = &tail[2..];
+            } else {
+                out.push(first);
+                rest = tail;
+            }
+        }
+        Ok(StdString::from_utf8_lossy(&out).into_owned())
     }
 
     /// Convert the JavaScript string to a Rust string, replacing invalid UTF-8

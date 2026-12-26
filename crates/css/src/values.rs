@@ -10,7 +10,7 @@ use std::sync::Arc;
 use cssparser::{ParseError, Parser, Token};
 use lumen_common::style::{
     AnchorFn, AnchorLength, AnchorSide, AnchorSize, CalcLength, Color, ColorOrigin, ColorScheme,
-    ColorSpace, SizeBasis,
+    SizeBasis,
 };
 
 /// Parse result used throughout the crate (our errors carry no payload).
@@ -1356,7 +1356,7 @@ pub(crate) fn parse_number(input: &mut Parser<'_>) -> PResult<f32> {
 }
 
 /// Parse a `<percentage>` as a fraction.
-fn parse_percentage(input: &mut Parser<'_>) -> PResult<f32> {
+pub(crate) fn parse_percentage(input: &mut Parser<'_>) -> PResult<f32> {
     let spec = parse_length(input, LP)?;
     if !spec.is_percentage() {
         return fail();
@@ -1425,115 +1425,47 @@ pub(crate) fn parse_integer(input: &mut Parser<'_>) -> PResult<i32> {
 // ---------------------------------------------------------------------------
 
 /// A specified color.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ColorSpec {
     Rgba(Color),
     /// A color specified in a non-legacy space (`color()`, `lab()`, a
     /// relative color, `color-mix()`): the sRGB color for rendering plus
     /// the origin space for CSSOM serialization.
-    Modern(lumen_common::style::ColorOrigin, Color),
+    Modern(ColorOrigin, Color),
     CurrentColor,
     System(SystemColor),
-    /// `light-dark(light, dark)`.
-    LightDark(BaseColor, BaseColor),
-    /// `color-mix()` over `currentcolor`.
-    MixCurrent(crate::color_fns::CurrentMix),
-}
-
-/// A `light-dark()` argument.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum BaseColor {
-    Rgba(Color),
-    CurrentColor,
-    System(SystemColor),
-}
-
-impl BaseColor {
-    fn resolve(self, current: Color, scheme: ColorScheme) -> Color {
-        match self {
-            BaseColor::Rgba(c) => c,
-            BaseColor::CurrentColor => current,
-            BaseColor::System(s) => s.color(scheme),
-        }
-    }
+    /// `light-dark()` and what is computed from it or from `currentcolor`.
+    Deferred(std::sync::Arc<crate::color_fns::Expr>),
 }
 
 impl ColorSpec {
     /// Computed color for an element whose `currentColor` is `current` and
     /// whose used color scheme is `scheme`.
-    pub fn resolve(self, current: Color, scheme: ColorScheme) -> Color {
-        match self {
-            ColorSpec::Rgba(c) | ColorSpec::Modern(_, c) => c,
-            ColorSpec::CurrentColor => current,
-            ColorSpec::System(s) => s.color(scheme),
-            ColorSpec::LightDark(light, dark) => match scheme {
-                ColorScheme::Light => light.resolve(current, scheme),
-                ColorScheme::Dark => dark.resolve(current, scheme),
-            },
-            ColorSpec::MixCurrent(m) => m.resolve(current, scheme),
-        }
+    pub fn resolve(&self, current: Color, scheme: ColorScheme) -> Color {
+        self.resolve_full(current, None, scheme).0
     }
 
     /// The sRGB color for rendering plus (for non-legacy color spaces) the
     /// origin used by `getComputedStyle()`. `current_origin` is the origin
     /// of the element's `color` (used by `currentcolor`).
     pub fn resolve_full(
-        self,
+        &self,
         current: Color,
-        current_origin: Option<lumen_common::style::ColorOrigin>,
+        current_origin: Option<ColorOrigin>,
         scheme: ColorScheme,
-    ) -> (Color, Option<lumen_common::style::ColorOrigin>) {
+    ) -> (Color, Option<ColorOrigin>) {
         match self {
-            ColorSpec::Rgba(c) => (c, None),
-            ColorSpec::Modern(o, c) => (c, Some(o)),
+            ColorSpec::Rgba(c) => (*c, None),
+            ColorSpec::Modern(o, c) => (*c, Some(*o)),
             ColorSpec::CurrentColor => (current, current_origin),
             ColorSpec::System(s) => (s.color(scheme), None),
-            ColorSpec::LightDark(light, dark) => {
-                let c = match scheme {
-                    ColorScheme::Light => light.resolve(current, scheme),
-                    ColorScheme::Dark => dark.resolve(current, scheme),
-                };
-                (c, None)
-            }
-            ColorSpec::MixCurrent(m) => m.resolve_full(current, scheme),
+            ColorSpec::Deferred(e) => e.resolve(current, current_origin, scheme),
         }
-    }
-
-    fn base(self) -> Option<BaseColor> {
-        Some(match self {
-            ColorSpec::Rgba(c) | ColorSpec::Modern(_, c) => BaseColor::Rgba(c),
-            ColorSpec::CurrentColor => BaseColor::CurrentColor,
-            ColorSpec::System(s) => BaseColor::System(s),
-            ColorSpec::LightDark(..) | ColorSpec::MixCurrent(_) => return None,
-        })
     }
 }
 
 fn unit_to_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
-}
-
-fn rgba_f(r: f32, g: f32, b: f32, a: f32) -> Color {
-    Color::rgba(unit_to_u8(r), unit_to_u8(g), unit_to_u8(b), unit_to_u8(a))
-}
-
-/// A `lab()`/`lch()`/`oklab()`/`oklch()` color: its sRGB rendering value
-/// plus the channels in its own space (for CSSOM serialization).
-fn modern(
-    space: ColorSpace,
-    channels: [f32; 3],
-    alpha: f32,
-    rgb: (f32, f32, f32),
-) -> PResult<ColorSpec> {
-    let alpha = alpha.clamp(0.0, 1.0);
-    Ok(ColorSpec::Modern(
-        ColorOrigin {
-            space,
-            channels,
-            alpha,
-        },
-        rgba_f(rgb.0, rgb.1, rgb.2, alpha),
-    ))
 }
 
 /// CSS system colors (CSS Color 4 §6.2), resolved per used color scheme.
@@ -1662,284 +1594,7 @@ pub(crate) fn parse_color(input: &mut Parser<'_>) -> PResult<ColorSpec> {
         }
         Token::Function(name) => {
             let name = lower(&name).into_owned();
-            input.parse_nested_block(|i| parse_color_function(&name, i))
-        }
-        _ => fail(),
-    }
-}
-
-/// A color-function component: number, percentage (fraction) or `none`.
-#[derive(Clone, Copy)]
-enum Comp {
-    Num(f32),
-    Pct(f32),
-    None,
-}
-
-impl Comp {
-    /// Map to a value where `100%` corresponds to `pct_ref`.
-    fn val(self, pct_ref: f32) -> f32 {
-        match self {
-            Comp::Num(n) => n,
-            Comp::Pct(p) => p * pct_ref,
-            Comp::None => 0.0,
-        }
-    }
-}
-
-fn parse_comp(input: &mut Parser<'_>) -> PResult<Comp> {
-    let state = input.state();
-    match input.next()?.clone() {
-        Token::Number { value, .. } => Ok(Comp::Num(value)),
-        Token::Percentage { unit_value, .. } => Ok(Comp::Pct(unit_value)),
-        Token::Ident(id) if id.eq_ignore_ascii_case("none") => Ok(Comp::None),
-        Token::Function(_) => {
-            input.reset(&state);
-            input
-                .try_parse(parse_number)
-                .map(Comp::Num)
-                .or_else(|_| input.try_parse(parse_percentage).map(Comp::Pct))
-                .or_else(|_| parse_angle(input).map(Comp::Num))
-        }
-        _ => fail(),
-    }
-}
-
-/// Hue in degrees (number, angle or `none`).
-fn parse_hue(input: &mut Parser<'_>) -> PResult<f32> {
-    let state = input.state();
-    match input.next()?.clone() {
-        Token::Number { value, .. } => Ok(value),
-        Token::Dimension { value, unit, .. } => degrees(value, &unit).map_or_else(fail, Ok),
-        Token::Ident(id) if id.eq_ignore_ascii_case("none") => Ok(0.0),
-        Token::Function(_) => {
-            input.reset(&state);
-            input
-                .try_parse(parse_number)
-                .or_else(|_| parse_angle(input))
-        }
-        _ => fail(),
-    }
-}
-
-/// Parse `c1 c2 c3 [/ alpha]` or `c1, c2, c3[, alpha]` with custom first-component parser.
-fn parse_components(input: &mut Parser<'_>, hue_first: bool) -> PResult<([Comp; 3], f32)> {
-    let first = |i: &mut Parser<'_>| -> PResult<Comp> {
-        if hue_first {
-            Ok(Comp::Num(parse_hue(i)?))
-        } else {
-            parse_comp(i)
-        }
-    };
-    let c0 = first(input)?;
-    let legacy = input.try_parse(|i| i.expect_comma()).is_ok();
-    let c1 = parse_comp(input)?;
-    if legacy {
-        input.expect_comma()?;
-    }
-    let c2 = parse_comp(input)?;
-    let alpha_sep = if legacy {
-        input.try_parse(|i| i.expect_comma()).is_ok()
-    } else {
-        input.try_parse(|i| i.expect_delim('/')).is_ok()
-    };
-    let alpha = if alpha_sep {
-        match parse_comp(input)? {
-            Comp::Num(n) => n,
-            Comp::Pct(p) => p,
-            Comp::None => 0.0,
-        }
-    } else {
-        1.0
-    };
-    Ok(([c0, c1, c2], alpha.clamp(0.0, 1.0)))
-}
-
-fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
-    let h = h.rem_euclid(360.0);
-    let s = s.clamp(0.0, 1.0);
-    let l = l.clamp(0.0, 1.0);
-    let f = |n: f32| {
-        let k = (n + h / 30.0).rem_euclid(12.0);
-        let a = s * l.min(1.0 - l);
-        l - a * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0)
-    };
-    (f(0.0), f(8.0), f(4.0))
-}
-
-fn linear_to_srgb(c: f32) -> f32 {
-    if c <= 0.003_130_8 {
-        12.92 * c
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
-    }
-}
-
-fn oklab_to_rgb(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
-    let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b;
-    let m_ = l - 0.105_561_346 * a - 0.063_854_17 * b;
-    let s_ = l - 0.089_484_18 * a - 1.291_485_5 * b;
-    let (l3, m3, s3) = (l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_);
-    let r = 4.076_741_7 * l3 - 3.307_711_6 * m3 + 0.230_969_94 * s3;
-    let g = -1.268_438 * l3 + 2.609_757_4 * m3 - 0.341_319_38 * s3;
-    let bl = -0.004_196_086_3 * l3 - 0.703_418_6 * m3 + 1.707_614_7 * s3;
-    (linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(bl))
-}
-
-fn lab_to_rgb(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
-    const EPS: f32 = 216.0 / 24389.0;
-    const KAPPA: f32 = 24389.0 / 27.0;
-    let fy = (l + 16.0) / 116.0;
-    let fx = fy + a / 500.0;
-    let fz = fy - b / 200.0;
-    let x = if fx.powi(3) > EPS {
-        fx.powi(3)
-    } else {
-        (116.0 * fx - 16.0) / KAPPA
-    };
-    let y = if l > KAPPA * EPS {
-        fy.powi(3)
-    } else {
-        l / KAPPA
-    };
-    let z = if fz.powi(3) > EPS {
-        fz.powi(3)
-    } else {
-        (116.0 * fz - 16.0) / KAPPA
-    };
-    let (x, y, z) = (x * 0.964_22, y, z * 0.825_21);
-    // Bradford D50 → D65.
-    let x2 = 0.955_473_4 * x - 0.023_098_537 * y + 0.063_259_31 * z;
-    let y2 = -0.028_369_706 * x + 1.009_995_5 * y + 0.021_041_399 * z;
-    let z2 = 0.012_314_002 * x - 0.020_507_697 * y + 1.330_366 * z;
-    let r = 3.240_97 * x2 - 1.537_383_2 * y2 - 0.498_610_76 * z2;
-    let g = -0.969_243_6 * x2 + 1.875_967_5 * y2 + 0.041_555_06 * z2;
-    let bl = 0.055_630_08 * x2 - 0.203_976_96 * y2 + 1.056_971_5 * z2;
-    (linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(bl))
-}
-
-fn parse_color_function(name: &str, input: &mut Parser<'_>) -> PResult<ColorSpec> {
-    let rgb = |(r, g, b): (f32, f32, f32), a: f32| Ok(ColorSpec::Rgba(rgba_f(r, g, b, a)));
-    if matches!(
-        name,
-        "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "lab" | "lch" | "oklab" | "oklch"
-    ) && input.try_parse(|i| i.expect_ident_matching("from")).is_ok()
-    {
-        return crate::color_fns::relative(name, input);
-    }
-    match name {
-        "color-mix" => crate::color_fns::color_mix(input),
-        "color" => crate::color_fns::color_function(input),
-        "rgb" | "rgba" => {
-            let ([r, g, b], a) = parse_components(input, false)?;
-            let ch = |c: Comp| c.val(255.0) / 255.0;
-            rgb((ch(r), ch(g), ch(b)), a)
-        }
-        "hsl" | "hsla" => {
-            let ([h, s, l], a) = parse_components(input, true)?;
-            rgb(
-                hsl_to_rgb(h.val(0.0), s.val(100.0) / 100.0, l.val(100.0) / 100.0),
-                a,
-            )
-        }
-        "hwb" => {
-            let ([h, w, bk], a) = parse_components(input, true)?;
-            let (mut w, mut bk) = (w.val(100.0) / 100.0, bk.val(100.0) / 100.0);
-            if w + bk >= 1.0 {
-                let g = w / (w + bk);
-                return rgb((g, g, g), a);
-            }
-            w = w.max(0.0);
-            bk = bk.max(0.0);
-            let (r, g, b) = hsl_to_rgb(h.val(0.0), 1.0, 0.5);
-            let f = |c: f32| c * (1.0 - w - bk) + w;
-            rgb((f(r), f(g), f(b)), a)
-        }
-        "lab" => {
-            let ([l, aa, bb], a) = parse_components(input, false)?;
-            let channels = [l.val(100.0), aa.val(125.0), bb.val(125.0)];
-            modern(
-                ColorSpace::Lab,
-                channels,
-                a,
-                lab_to_rgb(channels[0], channels[1], channels[2]),
-            )
-        }
-        "lch" => {
-            let ([l, c, h], a) = parse_components(input, false)?;
-            let channels = [l.val(100.0), c.val(150.0), h.val(0.0)];
-            let h = channels[2].to_radians();
-            let c = channels[1];
-            modern(
-                ColorSpace::Lch,
-                channels,
-                a,
-                lab_to_rgb(channels[0], c * h.cos(), c * h.sin()),
-            )
-        }
-        "oklab" => {
-            let ([l, aa, bb], a) = parse_components(input, false)?;
-            let channels = [l.val(1.0), aa.val(0.4), bb.val(0.4)];
-            modern(
-                ColorSpace::Oklab,
-                channels,
-                a,
-                oklab_to_rgb(channels[0], channels[1], channels[2]),
-            )
-        }
-        "oklch" => {
-            let ([l, c, h], a) = parse_components(input, false)?;
-            let channels = [l.val(1.0), c.val(0.4), h.val(0.0)];
-            let h = channels[2].to_radians();
-            let c = channels[1];
-            modern(
-                ColorSpace::Oklch,
-                channels,
-                a,
-                oklab_to_rgb(channels[0], c * h.cos(), c * h.sin()),
-            )
-        }
-        // The one of black and white that differs most.
-        "contrast-color" => {
-            let c = parse_color(input)?;
-            input.expect_exhausted()?;
-            let c = match c {
-                ColorSpec::Rgba(c) | ColorSpec::Modern(_, c) => c,
-                ColorSpec::System(s) => s.color(ColorScheme::Light),
-                _ => return fail(),
-            };
-            let linear = |v: u8| {
-                let v = f32::from(v) / 255.0;
-                if v <= 0.040_45 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            let y = 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b);
-            let white = 1.05 / (y + 0.05) > (y + 0.05) / 0.05;
-            Ok(ColorSpec::Rgba(if white {
-                Color::WHITE
-            } else {
-                Color::BLACK
-            }))
-        }
-        // `color(from <color> srgb r g b / <alpha>)`.
-        "alpha" => {
-            input.expect_ident_matching("from")?;
-            let start = input.position();
-            while input.next().is_ok() {}
-            let text = input.slice_from(start);
-            let (color, alpha) = text.rsplit_once('/').map_or_else(fail, Ok)?;
-            let text = format!("color(from {color} srgb r g b / {alpha})");
-            let mut p = Parser::new(&text);
-            p.parse_entirely(parse_color).map_or_else(|_| fail(), Ok)
-        }
-        "light-dark" => {
-            let light = parse_color(input)?.base().map_or_else(fail, Ok)?;
-            input.expect_comma()?;
-            let dark = parse_color(input)?.base().map_or_else(fail, Ok)?;
-            Ok(ColorSpec::LightDark(light, dark))
+            input.parse_nested_block(|i| crate::color_fns::parse(&name, i))
         }
         _ => fail(),
     }
@@ -1962,7 +1617,7 @@ pub(crate) fn parse_color_str(s: &str) -> Option<Color> {
     match spec {
         ColorSpec::Rgba(c) | ColorSpec::Modern(_, c) => Some(c),
         ColorSpec::System(s) => Some(s.color(ColorScheme::Light)),
-        ColorSpec::CurrentColor | ColorSpec::LightDark(..) | ColorSpec::MixCurrent(_) => None,
+        ColorSpec::CurrentColor | ColorSpec::Deferred(_) => None,
     }
 }
 
@@ -2016,7 +1671,6 @@ mod tests {
             Color::rgb(255, 0, 0)
         );
         assert_eq!(ld.resolve(Color::BLACK, ColorScheme::Dark), Color::WHITE);
-        assert!(color("light-dark(red, light-dark(red, blue))").is_none());
     }
 
     fn len(s: &str) -> Option<LenSpec> {

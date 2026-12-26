@@ -885,6 +885,7 @@ pub(crate) fn fixed_color(part: &str) -> Option<String> {
             f64::from(c.b),
             f64::from(c.a) / 255.0,
         )),
+        ColorSpec::Modern(o, _) if i.is_exhausted() => Some(o.css_text()),
         _ => None,
     }
 }

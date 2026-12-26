@@ -104,7 +104,8 @@ impl MemorySlot {
 
 struct FuncSlot {
     func: Func,
-    ty: FuncType,
+    params: Rc<[ValType]>,
+    results: usize,
     wrapper: Persistent<Function<'static>>,
 }
 
@@ -1156,7 +1157,8 @@ fn func_to_js<'js>(
         .insert(wasm_abi::address(wrapper.as_value()), id);
     st.funcs.push(FuncSlot {
         func,
-        ty,
+        params: ty.params().collect(),
+        results: ty.results().len(),
         // (Kept for good: the address stands for the function.)
         wrapper: Persistent::save(ctx, wrapper.clone()),
     });
@@ -1377,7 +1379,7 @@ fn link<'js>(
                 st.callbacks.push(Persistent::save(ctx, function.clone()));
                 (st.callbacks.len() - 1) as u32
             };
-            let types = ty.clone();
+            let types: Vec<ValType> = ty.results().collect();
             let made = with_store(ctx, state, |cx| {
                 Func::new(cx, ty, move |caller, params, results| {
                     host_call(caller, params, results, callback, &types)
@@ -1528,27 +1530,32 @@ fn link<'js>(
 // --- calling functions -------------------------------------------------------
 
 fn invoke<'js>(ctx: &Ctx<'js>, state: &State, id: u32, args: &[Value<'js>]) -> Result<Value<'js>> {
-    let (func, ty) = {
+    let (func, params, count) = {
         let st = state.borrow();
         let slot = st.funcs.get(id as usize);
         let slot = slot.ok_or_else(|| type_error(ctx, "WebAssembly has ended"))?;
-        (slot.func, slot.ty.clone())
+        (slot.func, slot.params.clone(), slot.results)
     };
     let undefined = Value::new_undefined(ctx.clone());
-    let mut given = Vec::with_capacity(ty.params().len());
-    for (i, param) in ty.params().enumerate() {
-        given.push((
-            to_wasm(ctx, state, args.get(i).unwrap_or(&undefined), &param)?,
-            param,
-        ));
+    // (Numbers need no store.)
+    let mut given = Vec::with_capacity(params.len());
+    let mut references = Vec::new();
+    for (i, param) in params.iter().enumerate() {
+        let value = args.get(i).unwrap_or(&undefined);
+        given.push(match to_wasm(ctx, state, value, param)? {
+            Converted::Number(value) => value,
+            other => {
+                references.push((i, other));
+                Val::I32(0)
+            }
+        });
     }
-    let mut results = with_store(ctx, state, |cx| -> Result<Vec<Value<'js>>> {
-        let given = given
-            .into_iter()
-            .map(|(value, ty)| value.into_val(state, cx, &ty));
-        let given = given.collect::<Wasm<Vec<Val>>>();
-        let given = given.map_err(|_| type_error(ctx, INCOMPATIBLE))?;
-        let mut results = vec![Val::I32(0); ty.results().len()];
+    with_store(ctx, state, |cx| -> Result<Value<'js>> {
+        for (i, value) in references {
+            let value = value.into_val(state, cx, &params[i]);
+            given[i] = value.map_err(|_| type_error(ctx, INCOMPATIBLE))?;
+        }
+        let mut results = vec![Val::I32(0); count];
         let improved = improve(cx);
         improved.map_err(|e| type_error(ctx, &e.to_string()))?;
         let running = Running::new();
@@ -1558,20 +1565,18 @@ fn invoke<'js>(ctx: &Ctx<'js>, state: &State, id: u32, args: &[Value<'js>]) -> R
         // old aliases before returning to JavaScript.
         sync_memories(ctx, state, cx);
         outcome.map_err(|e| thrown(ctx, state, cx, e, None))?;
-        let results = results.into_iter().map(|v| to_js(ctx, state, cx, v));
-        results.collect()
-    })??;
-    match results.len() {
-        0 => Ok(undefined),
-        1 => Ok(results.remove(0)),
-        _ => {
-            let out = Array::new(ctx.clone())?;
-            for (i, value) in results.into_iter().enumerate() {
-                out.set(i, value)?;
+        match results[..] {
+            [] => Ok(undefined),
+            [value] => to_js(ctx, state, cx, value),
+            _ => {
+                let out = Array::new(ctx.clone())?;
+                for (i, value) in results.into_iter().enumerate() {
+                    out.set(i, to_js(ctx, state, cx, value)?)?;
+                }
+                Ok(out.into_value())
             }
-            Ok(out.into_value())
         }
-    }
+    })?
 }
 
 /// The JS function of an import, called from wasm.
@@ -1580,7 +1585,7 @@ fn host_call(
     params: &[Val],
     results: &mut [Val],
     callback: u32,
-    ty: &FuncType,
+    types: &[ValType],
 ) -> Wasm<()> {
     let gone = || lumen_wasm::wasmtime::Error::msg("WebAssembly has ended");
     let (ctx, active, state) = {
@@ -1614,7 +1619,6 @@ fn host_call(
     active.set(&mut caller as *mut Caller<'_, Host> as *mut ());
     let returned = func.call_arg(args).and_then(|value: Value<'static>| {
         // (Converting runs JS too: `valueOf`.)
-        let types: Vec<ValType> = ty.results().collect();
         match types.len() {
             0 => Ok(Vec::new()),
             1 => Ok(vec![(

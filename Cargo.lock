@@ -1581,6 +1581,7 @@ dependencies = [
 name = "lumen-common"
 version = "0.1.0"
 dependencies = [
+ "encoding_rs",
  "lumen-damage",
  "url",
 ]
@@ -1727,6 +1728,7 @@ dependencies = [
 name = "lumen-script"
 version = "0.1.0"
 dependencies = [
+ "encoding_rs",
  "flate2",
  "lumen-common",
  "lumen-css",

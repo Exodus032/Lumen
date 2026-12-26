@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -207,6 +207,8 @@ pub(crate) fn compiled(bytes: &[u8], how: How) -> wasmtime::Result<Vec<u8>> {
 }
 
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
+/// The clock stands still until somebody rings.
+static STILL: AtomicBool = AtomicBool::new(false);
 
 /// Code runs: the clock ticks.
 pub struct Running(());
@@ -228,9 +230,13 @@ impl Running {
                     loop {
                         {
                             let mut held = lock(gate);
+                            // (Said before it looks: who starts now sees it, or
+                            // is seen.)
+                            STILL.store(true, Ordering::SeqCst);
                             while RUNNING.load(Ordering::SeqCst) == 0 {
                                 held = bell.wait(held).unwrap_or_else(PoisonError::into_inner);
                             }
+                            STILL.store(false, Ordering::SeqCst);
                         }
                         std::thread::sleep(TICK);
                         engine().increment_epoch();
@@ -238,7 +244,7 @@ impl Running {
                 };
                 let small = std::thread::Builder::new().stack_size(64 << 10);
                 let _ = small.name("lumen-wasm-clock".into()).spawn(tick);
-            } else {
+            } else if STILL.load(Ordering::SeqCst) {
                 drop(lock(gate));
                 bell.notify_one();
             }

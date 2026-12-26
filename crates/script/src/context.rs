@@ -29,16 +29,18 @@ use crate::shared::{MEDIA_POLL, NET_POLL, Pace, ReadyState, Shared, Window};
 use crate::worker::{FromWorker, PageEvent};
 
 /// The DOM/window prelude (see `prelude.js`).
-const PRELUDE: &str = include_str!("prelude.js");
+fn prelude() -> &'static str {
+    natives::own_script("prelude.js", include_str!("prelude.js"))
+}
 /// The prelude without comments and indentation, built once per process.
 static PRELUDE_MIN: LazyLock<(String, (usize, u64))> = LazyLock::new(|| {
-    let text = natives::minify(&natives::without_lazy_globals(PRELUDE));
+    let text = natives::minify(&natives::without_lazy_globals(prelude()));
     let id = crate::code::id_of(&text);
     (text, id)
 });
 /// The chunk defining each lazy global of the window.
 pub(crate) static LAZY_GLOBALS: LazyLock<std::collections::HashMap<&str, &str>> =
-    LazyLock::new(|| natives::lazy_globals(PRELUDE));
+    LazyLock::new(|| natives::lazy_globals(prelude()));
 /// Compiled `<input pattern>` regexps kept per context (LRU).
 const PATTERN_CACHE: usize = 16;
 

@@ -100,3 +100,39 @@ fn lazy_frames_load_within_2500_px() {
     assert_eq!(loaded, "below,right");
     page.close();
 }
+
+/// The window a page got of a frame that had not started is the frame's
+/// later on (Quill's embeds keep it for their messages).
+#[test]
+fn windows_asked_for_early_reach_the_frame() {
+    let web = Arc::new(
+        MapFetcher::new()
+            .with("https://a.test/", "text/html", "<!doctype html><body>")
+            .with(
+                "https://b.test/child",
+                "text/html",
+                "<script>addEventListener('message', e => e.source.postMessage('got ' + e.data, '*'))</script>",
+            ),
+    );
+    let page = Page::visit(web, "https://a.test/");
+    let got = page.run(
+        "const f = document.createElement('iframe'); f.src = 'https://b.test/child'; document.body.append(f); \
+         const w = f.contentWindow; await new Promise(r => f.onload = r); \
+         return new Promise(r => { onmessage = e => r([e.data, e.source === w, w === f.contentWindow].join()); w.postMessage('hello', '*'); });",
+    );
+    assert_eq!(got, "got hello,true,true");
+    page.close();
+}
+
+/// Editors keep whole drafts in `history.state`.
+#[test]
+fn history_keeps_states_of_a_megabyte() {
+    let web = Arc::new(MapFetcher::new().with("https://a.test/", "text/html", "<!doctype html>"));
+    let page = Page::visit(web, "https://a.test/");
+    let got = page.run(
+        "history.replaceState('x'.repeat(1500000), ''); const kept = history.state.length; \
+         try { history.replaceState('x'.repeat(5000000), ''); } catch (e) { return [kept, e.name].join(); }",
+    );
+    assert_eq!(got, "1500000,DataCloneError");
+    page.close();
+}

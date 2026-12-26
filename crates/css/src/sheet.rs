@@ -19,6 +19,7 @@ use lumen_common::style::{
     Stylesheet,
 };
 
+use crate::customs::NameSet;
 use crate::deps::Deps;
 use crate::font_settings::FeatureValuesRule;
 use crate::media::{MediaList, parse_media_list, parse_media_str, parse_supports};
@@ -141,9 +142,9 @@ pub(crate) struct StyleRule {
     /// The block declares `content` (only such pseudo-element rules can
     /// generate `::before`/`::after` boxes).
     pub has_content: bool,
-    /// The block uses `var()` or named grid lines, i.e. depends on the
-    /// custom properties / grid line names the element inherits.
-    pub uses_aux: bool,
+    /// The inherited custom properties and grid line names the block's
+    /// values depend on.
+    pub reads: NameSet,
     /// Inside `@starting-style`: only for the style an element has before
     /// its first one.
     pub starting: bool,
@@ -335,7 +336,7 @@ impl Stylesheet for Sheet {
                 })),
                 container: r.container.clone(),
                 has_content: r.has_content,
-                uses_aux: r.uses_aux,
+                reads: r.reads,
                 starting: r.starting,
             })
             .collect();
@@ -385,7 +386,7 @@ impl Stylesheet for Sheet {
                 layer: r.layer.clone(),
                 container: r.container.clone(),
                 has_content: r.has_content,
-                uses_aux: r.uses_aux,
+                reads: r.reads,
                 starting: r.starting,
             })
             .collect();
@@ -2600,7 +2601,7 @@ impl NestedParser<'_, '_> {
                 layer: self.layer.clone(),
                 container: self.containers.clone(),
                 has_content: false,
-                uses_aux: false,
+                reads: NameSet::NONE,
                 starting: self.starting,
             });
         }
@@ -2612,16 +2613,22 @@ impl NestedParser<'_, '_> {
         block.others.shrink_to_fit();
         block.customs.shrink_to_fit();
         let has_content = block.decls.iter().any(|d| d.prop == Prop::Content);
-        let uses_aux = block.decls.iter().any(|d| {
-            matches!(
-                d.value,
-                Value::Unparsed(_) | Value::GridLine(crate::grid::GridLineSpec::Named { .. })
-            )
-        }) || self.containers.iter().any(|c| c.needs_style())
-            || block
-                .others
-                .iter()
-                .any(|d| matches!(d.value, OtherValue::Unparsed(..)));
+        let mut reads = NameSet::NONE;
+        for d in &block.decls {
+            match &d.value {
+                Value::Unparsed(u) => reads |= NameSet::in_text(&u.text) | NameSet::GRID,
+                Value::GridLine(crate::grid::GridLineSpec::Named { .. }) => reads |= NameSet::GRID,
+                _ => {}
+            }
+        }
+        for d in &block.others {
+            if let OtherValue::Unparsed(u, _) = &d.value {
+                reads |= NameSet::in_text(&u.text);
+            }
+        }
+        if self.containers.iter().any(|c| c.needs_style()) {
+            reads = NameSet::ALL;
+        }
         self.rules.push(StyleRule {
             selectors,
             block: Arc::new(block),
@@ -2629,7 +2636,7 @@ impl NestedParser<'_, '_> {
             layer: self.layer.clone(),
             container: self.containers.clone(),
             has_content,
-            uses_aux,
+            reads,
             starting: self.starting,
         });
     }

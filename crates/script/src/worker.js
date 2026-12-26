@@ -35,7 +35,7 @@ function evs(e) {
 const isTrusted = Object.getOwnPropertyDescriptor({ get isTrusted() { return evs(this).trusted; } }, 'isTrusted');
 isTrusted.configurable = false;
 class Event {
-  constructor(type, init) {
+  constructor(type, init = undefined) {
     if (arguments.length === 0) throw new TypeError("Failed to construct 'Event': 1 argument required");
     init = init || {};
     this[EV] = { type: String(type), bubbles: !!init.bubbles, cancelable: !!init.cancelable, composed: !!init.composed, target: null, current: null, phase: 0, stop: false, stopImm: false, canceled: false, passive: false, trusted: false, time: W.now(), dispatching: false };
@@ -60,7 +60,7 @@ class Event {
   stopPropagation() { evs(this).stop = true; }
   stopImmediatePropagation() { const s = evs(this); s.stop = s.stopImm = true; }
   preventDefault() { const s = evs(this); if (s.cancelable && !s.passive) s.canceled = true; }
-  initEvent(type, bubbles, cancelable) {
+  initEvent(type, bubbles = false, cancelable = false) {
     const s = evs(this);
     if (s.dispatching) return;
     s.type = String(type); s.bubbles = !!bubbles; s.cancelable = !!cancelable; s.canceled = false; s.stop = s.stopImm = false;
@@ -78,7 +78,7 @@ for (const [i, n] of ['NONE', 'CAPTURING_PHASE', 'AT_TARGET', 'BUBBLING_PHASE'].
 const evClass = (Base, name, fields) => {
   const keys = Object.keys(fields);
   const C = { [name]: class extends Base {
-    constructor(type, init) {
+    constructor(type, init = undefined) {
       super(type, init);
       init = init || {};
       const s = this[EV];
@@ -140,7 +140,7 @@ function dispatch(target, ev) {
   return !s.canceled;
 }
 class EventTarget {
-  addEventListener(type, cb, opts) {
+  addEventListener(type, cb, opts = undefined) {
     if (cb == null) return;
     const o = typeof opts === 'boolean' ? { capture: opts } : (opts || {});
     const t = this == null ? G : this;
@@ -161,7 +161,7 @@ class EventTarget {
       o.signal.addEventListener('abort', () => this.removeEventListener(type, cb, { capture }));
     }
   }
-  removeEventListener(type, cb, opts) {
+  removeEventListener(type, cb, opts = undefined) {
     const t = this == null ? G : this;
     const list = t[LS] && t[LS].get(String(type));
     if (!list) return;
@@ -271,7 +271,7 @@ function report(e) {
 class WorkerGlobalScope extends EventTarget { constructor() { illegal(); } }
 tag(WorkerGlobalScope, 'WorkerGlobalScope');
 const SCOPE = WorkerGlobalScope.prototype;
-const SCOPE_MEMBERS = new Set(['fetch', 'caches', 'scheduler', 'indexedDB', 'createImageBitmap', 'crypto', 'performance']);
+const SCOPE_MEMBERS = new Set(['fetch', 'caches', 'scheduler', 'indexedDB', 'createImageBitmap', 'crypto', 'performance', 'fonts']);
 const replaceable = (o, k, get) => Object.defineProperty(o, k, {
   get, set(value) { Object.defineProperty(G, k, { value, writable: true, enumerable: true, configurable: true }); },
   enumerable: true, configurable: true,
@@ -304,6 +304,12 @@ const WORKER_PARTS = {
   locks: ['', 'I.locks = Object.create(LockManager.prototype);\n({ Lock, LockManager });'],
   connection: ['', 'I.connection = Object.create(NetworkInformation.prototype);\n({ NetworkInformation });'],
   storage: ['const permChunk = () => ({ persisted: () => false });', 'delete StorageManager.prototype.persist;\nI.storageManager = storageManager;\n({ StorageManager });'],
+  fonts: [`const { getHandler, setHandler } = I, C = N.canvas();
+const fontParts = font => {
+  const p = C.font(font, null, null);
+  if (!p) throw domErr('SyntaxError', \`Could not resolve '\${font}' as a font.\`);
+  return [p[2], +p[4] || 400, p[5]];
+};`, '({ FontFace, FontFaceSet, fonts: fontFaceSet });'],
   violation: ['const { evClass } = I;', '({ SecurityPolicyViolationEvent });'],
   trustedtypes: ["const ID = I.ID, NS = ['http://www.w3.org/1999/xhtml', 'http://www.w3.org/2000/svg'];",
     `T.hook(required === null ? null : checkEval);
@@ -315,13 +321,8 @@ if (required !== null) I.sink = {
 ({ TrustedHTML, TrustedScript, TrustedScriptURL, TrustedTypePolicy, TrustedTypePolicyFactory, trustedTypes });`],
   uadata: ["const CHROME_MAJOR = (/ Chrome\\/(\\d+)/.exec(N.meta()[3]) || [])[1];", '}\nI.uaData = uaData;\n({ NavigatorUAData });'],
 };
-function loadChunk(name) {
-  const part = WORKER_PARTS[name];
-  if ((!part && !WORKER_CHUNKS.has(name)) || loadedChunks.has(name)) return;
-  loadedChunks.add(name);
-  const exports = part ? W.part(name, part[0], part[1], I, W) : W.chunk(name, I, W);
-  // (A worker's 2D contexts are always an OffscreenCanvas's.)
-  if (name === 'canvas') delete exports.CanvasRenderingContext2D;
+// Interfaces look like the browser's own: members, tags, arities.
+function shape(exports, name) {
   for (const k of Object.keys(exports)) {
     const C = exports[k], proto = typeof C === 'function' && /^[A-Z]/.test(k) ? C.prototype : null;
     if (!proto) continue;
@@ -330,12 +331,21 @@ function loadChunk(name) {
     W.fixInterface(proto, false);
     if (!Object.prototype.hasOwnProperty.call(proto, Symbol.toStringTag)) tag(C, C.name);
   }
+}
+function loadChunk(name) {
+  const part = WORKER_PARTS[name];
+  if ((!part && !WORKER_CHUNKS.has(name)) || loadedChunks.has(name)) return;
+  loadedChunks.add(name);
+  const exports = part ? W.part(name, part[0], part[1], I, W) : W.chunk(name, I, W);
+  // (A worker's 2D contexts are always an OffscreenCanvas's.)
+  if (name === 'canvas') delete exports.CanvasRenderingContext2D;
+  shape(exports, name);
   expose(exports);
 }
 const evaluate = eval;
 // (`lateHandlers`: only pages show their handler attributes to scripts that
 // inspect a prototype; here `handlerProxy` alone serves them.)
-const I = { __proto__: null, listen, unlisten: EventTarget.prototype.removeEventListener, lateHandlers() {}, NativeFunction: Function, assign: Object.assign, KEY, EV, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null, isolated: W.meta()[9] };
+const I = { __proto__: null, listen, unlisten: EventTarget.prototype.removeEventListener, lateHandlers() {}, onAttr: type => { const k = 'on' + type; return Object.getOwnPropertyDescriptor({ get [k]() { return getHandler(this, type); }, set [k](f) { setHandler(this, type, f); } }, k); }, NativeFunction: Function, assign: Object.assign, KEY, EV, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null, isolated: W.meta()[9] };
 // Names a chunk defines on first use, so only workers that use them pay.
 const lazy = (chunk, names) => {
   for (const k of names.split(' ')) {
@@ -365,6 +375,7 @@ lazy('locks', 'Lock LockManager');
 lazy('connection', 'NetworkInformation');
 lazy('storage', 'StorageManager');
 lazy('uadata', 'NavigatorUAData');
+lazy('fonts', 'fonts FontFace FontFaceSet');
 lazy('violation', 'SecurityPolicyViolationEvent');
 lazy('trustedtypes', 'trustedTypes TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory');
 I.cspViolation = (_, init) => { loadChunk('violation'); I.violationEvent(G, init); };
@@ -448,6 +459,7 @@ for (const name of ['url', 'net', 'streams', 'worker']) {
     const kind = W.meta()[6];
     if (name === 'worker' && kind !== 'dedicated') delete exports.Worker;
     if (name === 'net' && kind === 'service') for (const k of ['XMLHttpRequest', 'XMLHttpRequestEventTarget', 'XMLHttpRequestUpload']) delete exports[k];
+    shape(exports, name);
     expose(exports);
   } catch (e) {
     throw new Error(`loading chunk ${name}: ${e}`);
@@ -520,7 +532,7 @@ function importScripts(...urls) {
   for (const u of urls) W.importScript(I.sink ? I.sink.url(u, 'WorkerGlobalScope', 'importScripts') : String(u));
 }
 const needArgs = (n, name) => { if (!n) throw new TypeError(`Failed to execute '${name}' on 'WorkerGlobalScope': 1 argument required, but only 0 present.`); };
-function structuredClone(value, options) {
+function structuredClone(value, options = undefined) {
   needArgs(arguments.length, 'structuredClone');
   return I.structuredClone(value, options, "'structuredClone' on 'WorkerGlobalScope'");
 }
@@ -559,6 +571,7 @@ const handlers = (o, types) => getters(o, Object.fromEntries(types.map(type => [
   () => getHandler(G, type), v => setHandler(G, type, v),
 ]])));
 handlers(SCOPE, ['error', 'languagechange', 'rejectionhandled', 'unhandledrejection']);
+shape({ EventTarget, Event, MessageEvent, ErrorEvent, ProgressEvent, CustomEvent, PromiseRejectionEvent, WorkerGlobalScope, WorkerLocation, WorkerNavigator, MediaCapabilities, FileReaderSync }, '');
 defineProps(G, {
   EventTarget, Event, MessageEvent, ErrorEvent, ProgressEvent, CustomEvent, PromiseRejectionEvent,
   WorkerGlobalScope, WorkerLocation, WorkerNavigator, MediaCapabilities, FileReaderSync, console,
