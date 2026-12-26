@@ -3395,7 +3395,8 @@ fn fixed_scroll_container_sees_its_descendants_overflow() {
 
 /// A scroll container's extent covers boxes below static wrappers, not just
 /// its direct children (YouTube's consent dialog: `#content` > `.body` >
-/// `.eom-buttons`; the rows must enlarge `scrollHeight`).
+/// `.eom-buttons`; the rows must enlarge `scrollHeight`). Only the margins of
+/// its own children add to it, as in Chromium.
 #[test]
 fn scroll_container_overflow_reaches_through_static_wrappers() {
     let doc = doc_of(|b| {
@@ -3425,9 +3426,9 @@ fn scroll_container_overflow_reaches_through_static_wrappers() {
     let sc = el(&doc, "sc");
     let (scroll, client) = tree.scroll_extent(sc).expect("extent");
     assert_near(client.height, 100.0);
-    assert_near(scroll.height, 420.0);
+    assert_near(scroll.height, 400.0);
     let range = tree.scroll_range(sc).expect("range");
-    assert_near(range.y, 320.0);
+    assert_near(range.y, 300.0);
 }
 
 #[test]

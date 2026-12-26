@@ -385,7 +385,6 @@ fn auto_columns(tree: &mut BoxTree, data: &TableData) -> Columns {
     for (c, w) in data.col_widths.iter().enumerate().take(n) {
         match *w {
             LengthPercentageAuto::Px(px) => {
-                cols.min[c] = cols.min[c].max(px);
                 cols.max[c] = cols.max[c].max(px);
                 cols.fixed[c] = true;
             }
@@ -393,17 +392,19 @@ fn auto_columns(tree: &mut BoxTree, data: &TableData) -> Columns {
             _ => {}
         }
     }
-    let mut spanning: Vec<(usize, f32, f32)> = Vec::new();
+    let mut spanning: Vec<(usize, f32, f32, Option<f32>)> = Vec::new();
     for (i, cell) in data.cells.iter().enumerate() {
         let mut min = intrinsic_width(tree, cell.node, AvailableSpace::MinContent);
+        if let LengthPercentageAuto::Px(px) = tree.node(cell.node).style.min_width {
+            min = min.max(outer_width(tree, cell.node, px, None));
+        }
         let mut max = intrinsic_width(tree, cell.node, AvailableSpace::MaxContent).max(min);
         let mut fixed = false;
         let mut pct = None;
         match cell.width {
             LengthPercentageAuto::Px(px) => {
-                let bb = outer_width(tree, cell.node, px, None);
-                min = min.max(bb);
-                max = min.max(bb);
+                // (The column may get less, down to what the content needs.)
+                max = min.max(outer_width(tree, cell.node, px, None));
                 fixed = true;
             }
             LengthPercentageAuto::Percent(p) => pct = Some(p),
@@ -418,25 +419,43 @@ fn auto_columns(tree: &mut BoxTree, data: &TableData) -> Columns {
                 cols.pct[c] = Some(cols.pct[c].map_or(p, |q| q.max(p)));
             }
         } else {
-            spanning.push((i, min, max));
+            spanning.push((i, min, max, pct));
         }
     }
     for c in 0..n {
         cols.max[c] = cols.max[c].max(cols.min[c]);
     }
-    spanning.sort_by_key(|&(i, _, _)| data.cells[i].colspan);
-    for (i, min, max) in spanning {
+    spanning.sort_by_key(|&(i, ..)| data.cells[i].colspan);
+    for (i, min, max, pct) in spanning {
         let cell = &data.cells[i];
         let range: Vec<usize> = (cell.col as usize..(cell.col + cell.colspan) as usize)
             .filter(|&c| c < n)
             .collect();
         let gaps = data.hspacing * (range.len().saturating_sub(1)) as f32;
-        let have_min: f32 = range.iter().map(|&c| cols.min[c]).sum::<f32>() + gaps;
-        let weights = cols.max.clone();
-        spread(&mut cols.min, &range, &weights, min - have_min);
-        let have_max: f32 = range.iter().map(|&c| cols.max[c]).sum::<f32>() + gaps;
-        let weights = cols.max.clone();
-        spread(&mut cols.max, &range, &weights, max - have_max);
+        // The rest of its percentage goes to the columns without one.
+        let free = |cols: &Columns| -> Vec<usize> {
+            let none = |c: &usize| cols.pct[*c].is_none();
+            range.iter().copied().filter(none).collect()
+        };
+        if let Some(p) = pct {
+            let had: f32 = range.iter().filter_map(|&c| cols.pct[c]).sum();
+            let (to, mut shares) = (free(&cols), vec![0.0; n]);
+            if p > had && !to.is_empty() {
+                spread(&mut shares, &to, &cols.max, p - had);
+                for &c in &to {
+                    cols.pct[c] = Some(shares[c]);
+                }
+            }
+        }
+        let widths = distribute(&cols, &range, min - gaps, true);
+        for (&c, w) in range.iter().zip(widths) {
+            cols.min[c] = cols.min[c].max(w);
+        }
+        let own = matches!(cell.width, LengthPercentageAuto::Px(_));
+        let widths = distribute(&cols, &range, max - gaps, own);
+        for (&c, w) in range.iter().zip(widths) {
+            cols.max[c] = cols.max[c].max(w);
+        }
         for &c in &range {
             cols.max[c] = cols.max[c].max(cols.min[c]);
         }
@@ -444,46 +463,57 @@ fn auto_columns(tree: &mut BoxTree, data: &TableData) -> Columns {
     cols
 }
 
-/// Auto-layout column widths for `avail` px of column space.
-fn distribute(cols: &Columns, avail: f32) -> Vec<f32> {
-    let n = cols.min.len();
-    let mut w = cols.min.clone();
+/// Auto-layout widths of the columns `range` for `avail` px of column space
+/// (CSS Tables 3 §3.9.3.1): their minima, then what percentages ask, then
+/// specified widths, then max-content widths, each as far as the space goes;
+/// the rest to the columns without a specified width, or the others if
+/// `grow_fixed`.
+fn distribute(cols: &Columns, range: &[usize], avail: f32, grow_fixed: bool) -> Vec<f32> {
+    let mut w: Vec<f32> = range.iter().map(|&c| cols.min[c]).collect();
     let mut remaining = avail - w.iter().sum::<f32>();
+    let wants: [&dyn Fn(usize) -> Option<f32>; 3] = [
+        &|c| cols.pct[c].map(|p| p * avail),
+        &|c| (cols.pct[c].is_none() && cols.fixed[c]).then_some(cols.max[c]),
+        &|c| (cols.pct[c].is_none() && !cols.fixed[c]).then_some(cols.max[c]),
+    ];
+    for want in wants {
+        if remaining <= 0.0 {
+            return w;
+        }
+        let more: Vec<f32> = (range.iter().zip(&w))
+            .map(|(&c, w)| want(c).map_or(0.0, |x| (x - w).max(0.0)))
+            .collect();
+        let grow: f32 = more.iter().sum();
+        let part = if grow > remaining {
+            remaining / grow
+        } else {
+            1.0
+        };
+        for (w, more) in w.iter_mut().zip(&more) {
+            *w += more * part;
+        }
+        remaining -= grow;
+    }
     if remaining <= 0.0 {
         return w;
     }
-    // Percentage columns first.
-    for (c, wc) in w.iter_mut().enumerate() {
-        if let Some(p) = cols.pct[c] {
-            let want = (p * avail).max(cols.min[c]) - *wc;
-            let give = want.min(remaining).max(0.0);
-            *wc += give;
-            remaining -= give;
-        }
-    }
-    let others: Vec<usize> = (0..n).filter(|&c| cols.pct[c].is_none()).collect();
-    let grow: f32 = others.iter().map(|&c| cols.max[c] - cols.min[c]).sum();
-    if remaining <= grow {
-        if grow > 0.0 {
-            for &c in &others {
-                w[c] += (cols.max[c] - cols.min[c]) * remaining / grow;
-            }
-        }
-        return w;
-    }
-    for &c in &others {
-        w[c] = cols.max[c];
-    }
-    remaining -= grow;
-    let auto: Vec<usize> = others.iter().copied().filter(|&c| !cols.fixed[c]).collect();
-    let targets = if !auto.is_empty() {
-        auto
-    } else if !others.is_empty() {
-        others
-    } else {
-        (0..n).collect()
+    let all = |f: &dyn Fn(usize) -> bool| -> Vec<usize> {
+        (0..range.len()).filter(|&i| f(range[i])).collect()
     };
-    spread(&mut w, &targets, &cols.max, remaining);
+    let auto = all(&|c| cols.pct[c].is_none() && !cols.fixed[c]);
+    let fixed = all(&|c| cols.pct[c].is_none());
+    let weights =
+        |of: &dyn Fn(usize) -> f32| -> Vec<f32> { range.iter().map(|&c| of(c)).collect() };
+    if !auto.is_empty() {
+        spread(&mut w, &auto, &weights(&|c| cols.max[c]), remaining);
+    } else if !grow_fixed {
+        // (A cell across columns of specified widths does not widen them.)
+    } else if !fixed.is_empty() {
+        spread(&mut w, &fixed, &weights(&|c| cols.max[c]), remaining);
+    } else {
+        let share = weights(&|c| cols.pct[c].unwrap_or(0.0));
+        spread(&mut w, &all(&|_| true), &share, remaining);
+    }
     w
 }
 
@@ -598,7 +628,10 @@ fn table_inner(
     }
     let content = (width - pb.width).max(0.0);
     let col_w = match &auto {
-        Some(c) => distribute(c, (content - spacing_w).max(0.0)),
+        Some(c) => {
+            let all: Vec<usize> = (0..n).collect();
+            distribute(c, &all, (content - spacing_w).max(0.0), true)
+        }
         None => fixed_columns(tree, data, content).0,
     };
     let perform = inputs.run_mode == RunMode::PerformLayout;
@@ -1281,9 +1314,9 @@ mod tests {
             fixed: vec![false, false],
         };
         // 30 px above the minimum, 60 px of growth: half of each range.
-        assert_eq!(distribute(&cols, 60.0), vec![20.0, 40.0]);
+        assert_eq!(distribute(&cols, &[0, 1], 60.0, true), vec![20.0, 40.0]);
         // Beyond the maximum: extra proportional to max widths.
-        assert_eq!(distribute(&cols, 120.0), vec![40.0, 80.0]);
+        assert_eq!(distribute(&cols, &[0, 1], 120.0, true), vec![40.0, 80.0]);
     }
 
     #[test]

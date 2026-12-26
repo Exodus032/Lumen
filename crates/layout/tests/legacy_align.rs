@@ -298,3 +298,26 @@ fn floats_before_text_widen_a_box_that_fits_its_content() {
     );
     assert_eq!(width(&format!("{float}<div>some words</div>")), text);
 }
+
+/// Cells ask for a width; a table that is narrower gives them less, down to
+/// their content or `min-width`.
+#[test]
+fn a_table_is_as_wide_as_it_says_whatever_its_cells_ask() {
+    let widths = |cells: &[&str]| {
+        let cells: String = cells
+            .iter()
+            .enumerate()
+            .map(|(i, style)| format!("<td id=c{i} style='padding: 0; {style}'>a"))
+            .collect();
+        let page = load(&format!(
+            "<!DOCTYPE html><table id=t cellspacing=0 style='width: 200px'><tr>{cells}</table>"
+        ));
+        let mut out = vec![page.rect("t").width];
+        out.extend((0..3).map(|i| page.rect(&format!("c{i}")).width));
+        out
+    };
+    let w = "width: 150px";
+    assert_eq!(widths(&["width: 50%", w, w]), [200.0, 100.0, 50.0, 50.0]);
+    let min = "min-width: 80px";
+    assert_eq!(widths(&[min, min, w])[..3], [200.0, 80.0, 80.0]);
+}
