@@ -1,19 +1,24 @@
 //! The life of a site's process: engines for its tabs, a painter, and the
 //! browser for everything else.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use lumen_common::EngineServices;
+use lumen_common::disk::{self, Stores};
 use lumen_common::display::{GapSheet, Rasterizer};
 use lumen_common::msg::*;
-use lumen_common::net::Fetcher;
+use lumen_common::net::{Destination, Fetcher, Request};
 use lumen_common::prefs::EnginePrefs;
 use lumen_common::text::TextSystem;
+use lumen_common::web_storage::SessionStorage;
+use lumen_common::{EngineServices, Url};
 use lumen_page::abroad::{self, Abroad, Word};
 use lumen_sandbox::partner::{Inbox, Outbox};
 
 use crate::fetch::{RemoteFetcher, Send};
+use crate::frames::NUMBERS;
+use crate::keep::{self, Remote};
 use crate::message::{FromSite, Opened, Settings, ToSite, crosses};
 use crate::paint::Painter;
 use crate::wire::{Origins, decode, encode};
@@ -28,6 +33,10 @@ pub struct Crew {
     pub on_video: Box<dyn FnOnce(Arc<dyn Fn() + std::marker::Send + Sync>)>,
     /// For the engines of frames of pages elsewhere.
     pub services: EngineServices,
+    /// Forget what these origins stored (`None`: all).
+    pub clear: Box<dyn Fn(Option<HashSet<String>>)>,
+    /// Write what is still to be stored.
+    pub finish: Box<dyn Fn()>,
 }
 
 /// The way to the windows and frames of other processes.
@@ -57,6 +66,17 @@ struct Sink {
     send: Send<FromSite>,
     painter: Painter,
     engines: Engines,
+}
+
+impl Sink {
+    /// The browser hears what pages store for the session of `tab`.
+    fn follow(&self, tab: u64, storage: &SessionStorage) {
+        let send = Arc::clone(&self.send);
+        storage.watch(Box::new(move |key, steps| {
+            let key = key.to_owned();
+            send(FromSite::Session { tab, key, steps });
+        }));
+    }
 }
 
 impl EventSink for Sink {
@@ -93,6 +113,19 @@ impl EventSink for Sink {
                 let commands = window.attach(sink);
                 lock(&self.engines).insert(opened.0, commands);
             }
+            // (No window of another process shows its video yet.)
+            EngineEvent::PictureInPicture(Some(_)) => {
+                let engine = lock(&self.engines).get(&tab.0).cloned();
+                if let Some(engine) = engine {
+                    let news = PictureInPictureNews::Refused;
+                    let _ = engine.send(EngineCommand::PictureInPicture(news));
+                }
+            }
+            EngineEvent::CopiedSession(storage) => {
+                self.follow(tab.0, &storage);
+                let event = EngineEvent::CopiedSession(storage);
+                send(FromSite::Event { tab: tab.0, event });
+            }
             event if crosses(&event) => {
                 if matches!(event, EngineEvent::Exited) {
                     lock(&self.engines).remove(&tab.0);
@@ -117,12 +150,15 @@ impl EventSink for Sink {
 /// `make` builds the engines.
 pub fn run(
     outbox: Outbox,
-    mut inbox: Inbox,
+    inbox: Inbox,
     local: Arc<dyn Fetcher>,
-    make: impl FnOnce(&Settings, Arc<dyn Fetcher>) -> Crew,
+    make: impl FnOnce(&Settings, Arc<dyn Fetcher>, Stores) -> Crew,
 ) {
     let origins = Arc::new(Origins::new(false));
-    let mut next = || -> Option<ToSite> { decode(&inbox.next().ok()?, &origins).ok() };
+    let mut next = {
+        let (origins, mut inbox) = (Arc::clone(&origins), inbox);
+        move || -> Option<ToSite> { decode(&inbox.next().ok()?, &origins).ok() }
+    };
     let Some(ToSite::Start(settings)) = next() else {
         return;
     };
@@ -140,7 +176,46 @@ pub fn run(
         sheet: Arc::clone(&sheet),
     };
     abroad::install(Arc::new(way), settings.first);
-    let crew = make(&settings, Arc::clone(&fetcher) as _);
+    // Answers are read here, whatever the engines and the thread that serves
+    // them wait for.
+    let (to, messages) = channel();
+    {
+        let fetcher = Arc::clone(&fetcher);
+        let reading = std::thread::Builder::new()
+            .name("lumen-site-in".to_owned())
+            .stack_size(512 << 10)
+            .spawn(move || {
+                while let Some(message) = next() {
+                    match message {
+                        ToSite::Net(tell) => fetcher.told(tell),
+                        message => {
+                            if to.send(message).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                fetcher.over();
+            });
+        if reading.is_err() {
+            return;
+        }
+    }
+    let remote = Arc::new(Remote(Arc::clone(&fetcher)));
+    disk::install(Arc::clone(&remote) as _);
+    {
+        let fetcher = Arc::clone(&fetcher);
+        lumen_common::forms::set_lender(Box::new(move |name| {
+            let url = Url::parse(name).map_err(std::io::Error::other)?;
+            let request = Request::get(url, Destination::Other);
+            let file = fetcher.fetch(&request).map_err(std::io::Error::other)?;
+            Ok(file.body)
+        }));
+    }
+    lumen_common::permissions::number_from(u64::from(settings.first >> NUMBERS) << 32);
+    let stores = keep::stores(remote, settings.incognito, settings.kept);
+    let permissions = Arc::clone(&stores.permissions);
+    let crew = make(&settings, Arc::clone(&fetcher) as _, stores);
     let painter = {
         let send = Arc::clone(&send);
         let news = Arc::new(move |news| send(FromSite::Paint(news)));
@@ -157,9 +232,10 @@ pub fn run(
         painter: painter.clone(),
         engines: Arc::clone(&engines),
     });
-    while let Some(message) = next() {
+    for message in messages {
         match message {
-            ToSite::Start(_) => return,
+            // (Read above.)
+            ToSite::Start(_) | ToSite::Net(_) => return,
             ToSite::Prefs(prefs) => crew.prefs.set(prefs),
             ToSite::Open { tab } => {
                 let commands = crew.spawner.spawn(TabId(tab), Arc::clone(&sink) as _);
@@ -175,6 +251,7 @@ pub fn run(
                     EngineCommand::SetVisible(visible) => {
                         painter.set_visible(TabId(tab), *visible);
                     }
+                    EngineCommand::SetSessionStorage(storage) => sink.follow(tab, storage),
                     _ => {}
                 }
                 let engine = lock(&engines).get(&tab).cloned();
@@ -183,7 +260,6 @@ pub fn run(
                 }
             }
             ToSite::Forget { tab } => painter.gone(TabId(tab)),
-            ToSite::Net(tell) => fetcher.told(tell),
             ToSite::Paint(paint) => painter.paint(paint),
             ToSite::Frame { tab, start } => {
                 let services = crew.services.clone();
@@ -191,6 +267,12 @@ pub fn run(
                 lock(&engines).insert(tab, commands);
             }
             ToSite::Word(word) => abroad::hear(word),
+            ToSite::Site(event) => permissions.tell(&event),
+            ToSite::Clear(origins) => (crew.clear)(origins.map(|o| o.into_iter().collect())),
+            ToSite::Finish => {
+                (crew.finish)();
+                (sink.send)(FromSite::Finished);
+            }
         }
     }
 }

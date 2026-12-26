@@ -1391,6 +1391,7 @@ dependencies = [
  "lumen-text",
  "rquickjs",
  "wasmi",
+ "wasmparser 0.228.0",
  "wat",
  "windows-sys 0.61.2",
 ]

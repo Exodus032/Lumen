@@ -496,7 +496,7 @@ const changed = s => {
   for (const f of listeners.get(s) || []) f();
   if (active === k.active) return;
   k.active = active;
-  G.setTimeout(() => fire(s, active ? 'active' : 'inactive'), 0);
+  I.later(() => fire(s, active ? 'active' : 'inactive'), 0);
 };
 // Tracks a stream gets from its producer come with events.
 const deliver = (s, t, add) => {
@@ -668,7 +668,7 @@ const getDisplayMedia = async options => {
   });
   // The page has the task in which it gets the stream to say what comes to
   // the front.
-  G.setTimeout(() => {
+  I.later(() => {
     const k = controller?.[KEY];
     if (k) k.over = true;
     T.focusDisplay(!k || k.focus === null || k.focus === 'focus-captured-surface');
@@ -811,7 +811,7 @@ class MediaRecorder extends EventTarget {
       if (now.length !== all.length || now.some(t => !all.includes(t))) {
         const added = now.some(t => !all.includes(t));
         k.unwatch();
-        G.setTimeout(() => { if (k.state !== 'inactive') { k.error = domErr('InvalidModificationError', `Tracks in MediaStream were ${added ? 'added' : 'removed'}.`); finish(k); } }, 0);
+        I.later(() => { if (k.state !== 'inactive') { k.error = domErr('InvalidModificationError', `Tracks in MediaStream were ${added ? 'added' : 'removed'}.`); finish(k); } }, 0);
       }
     });
   }
@@ -827,7 +827,7 @@ const change = (r, m, state, what) => {
   if (k.state === state) return;
   k.state = state;
   T.recorderDo(k.id, what);
-  G.setTimeout(() => dispatch(r, new Event(m)), 0);
+  I.later(() => dispatch(r, new Event(m)), 0);
 };
 const finish = k => {
   k.state = 'inactive';

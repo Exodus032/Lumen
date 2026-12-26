@@ -46,6 +46,8 @@ use lumen_common::net::{
 };
 use rquickjs::{Array, ArrayBuffer, Ctx, Exception, Function, Object, Result, Value};
 
+use lumen_common::disk::disk;
+
 use crate::hub::{OriginKey, Parcel};
 use crate::natives::{Nullable, js_bytes};
 use crate::shared::Shared;
@@ -595,7 +597,7 @@ impl ServiceWorkers {
         let Some(path) = path else {
             return;
         };
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Some(text) = (disk().read(&path).ok()).and_then(|b| String::from_utf8(b).ok()) else {
             return;
         };
         let mut state = self.inner.lock().unwrap();
@@ -660,6 +662,14 @@ impl ServiceWorkers {
         self.services.lock().unwrap().clone()
     }
 
+    /// Another process has the workers of its site now: this one forgets its
+    /// own. Where they are listed.
+    pub(crate) fn hand_over(&self) -> Option<PathBuf> {
+        let path = self.persist.lock().unwrap().take();
+        self.inner.lock().unwrap().regs.clear();
+        path
+    }
+
     fn persist_path(&self) -> Option<PathBuf> {
         self.persist.lock().unwrap().clone()
     }
@@ -668,9 +678,6 @@ impl ServiceWorkers {
         let Some(path) = self.persist_path() else {
             return;
         };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
         let text: String = state
             .regs
             .iter()
@@ -687,7 +694,7 @@ impl ServiceWorkers {
                 )
             })
             .collect();
-        let _ = std::fs::write(path, text);
+        let _ = disk().write(&path, text.as_bytes());
     }
 
     // --- registrations ---------------------------------------------------

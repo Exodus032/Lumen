@@ -1,438 +1,353 @@
-//! What a list painted on the screen shows by now, and where another one
-//! differs from it: whoever paints a page needs to paint only that.
+//! What of a page has to be drawn again: where two display lists of it differ,
+//! and which videos, frames and moving pictures of a list show something else
+//! than when it was drawn. Changes far from each other stay apart: two
+//! blinking dots do not redraw everything between them.
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::display::{DisplayItem, DisplayList, ListDamage};
-use crate::geom::Rect;
+use crate::display::{DisplayItem, DisplayList};
+use crate::geom::{Point, Rect, Size};
+use crate::style::FilterOp;
 
-/// A video item as last rasterized: its document rect, whether it sits in
-/// fixed content, and its surface serial.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct VideoShown {
-    pub rect: Rect,
-    pub fixed: bool,
-    pub serial: u64,
+/// Where pixels may differ.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Damage {
+    /// Unknown: everywhere.
+    pub all: bool,
+    /// In px of the document or, with `true` (fixed content, which the
+    /// scroll offset does not move), of the viewport.
+    pub rects: Vec<(Rect, bool)>,
 }
 
-/// The video items of `list`, in item order, with their current serials.
-pub fn video_serials(list: &DisplayList) -> Vec<VideoShown> {
+impl Damage {
+    pub const ALL: Damage = Damage {
+        all: true,
+        rects: Vec::new(),
+    };
+
+    fn add(&mut self, area: Option<(Rect, bool)>) {
+        if let Some((rect, _)) = area
+            && !self.all
+            && !rect.is_empty()
+        {
+            self.rects.extend(area);
+        }
+    }
+
+    pub fn and(mut self, other: Damage) -> Damage {
+        if self.all || other.all {
+            return Damage::ALL;
+        }
+        self.rects.extend(other.rects);
+        self
+    }
+
+    /// The areas in px of the viewport, which shows from `scroll` on, of a
+    /// page with these `backdrops` ([`backdrops`]); `None`: everywhere.
+    pub fn settle(&self, backdrops: &[(Rect, bool)], scroll: Point) -> Option<Vec<Rect>> {
+        if self.all {
+            return None;
+        }
+        let place = |&(r, fixed): &(Rect, bool)| match fixed {
+            true => r,
+            false => r.translate(-scroll.x, -scroll.y),
+        };
+        let mut rects: Vec<Rect> = self.rects.iter().map(place).collect();
+        if rects.is_empty() {
+            return Some(rects);
+        }
+        let backdrops: Vec<Rect> = backdrops.iter().map(place).collect();
+        let mut grown = !backdrops.is_empty();
+        while std::mem::take(&mut grown) {
+            for r in &mut rects {
+                for b in &backdrops {
+                    let all = r.union(b);
+                    if r.intersects(b) && all != *r {
+                        *r = all;
+                        grown = true;
+                    }
+                }
+            }
+        }
+        Some(rects)
+    }
+}
+
+/// The boxes of `list` with a `backdrop-filter`, which reads what is painted
+/// under it: a change there repaints the whole box. (As in [`Damage`].)
+pub fn backdrops(list: &DisplayList) -> Vec<(Rect, bool)> {
     if let Some(page) = &list.remote {
-        return vec![VideoShown {
-            rect: Rect::new(0.0, 0.0, list.size.width, list.size.height),
-            fixed: false,
-            serial: page.serial(),
-        }];
+        return page.backdrops();
     }
     let mut out = Vec::new();
-    let mut fixed_depth = 0u32;
+    let mut fixed = 0u32;
     for item in &list.items {
         match item {
-            DisplayItem::PushFixed => fixed_depth += 1,
-            DisplayItem::PopFixed => fixed_depth = fixed_depth.saturating_sub(1),
-            DisplayItem::Video { rect, surface, .. } => out.push(VideoShown {
-                rect: *rect,
-                fixed: fixed_depth > 0,
-                serial: surface.serial(),
-            }),
+            DisplayItem::PushFixed => fixed += 1,
+            DisplayItem::PopFixed => fixed = fixed.saturating_sub(1),
+            DisplayItem::BackdropFilter { rect, .. } => out.push((*rect, fixed > 0)),
             _ => {}
         }
     }
     out
 }
 
-/// The area of `list`'s video items whose surface serial differs from what
-/// was last rasterized (`shown`, in item order). A frame change needs no
-/// new display list, so [`list_damage`] sees nothing.
-pub fn video_damage(shown: &[VideoShown], list: &DisplayList) -> ListDamage {
-    if let Some(page) = &list.remote {
-        return shown
-            .first()
-            .map_or(ListDamage::None, |s| page.damage_since(s.serial));
-    }
-    let mut damage = ListDamage::None;
-    let mut i = 0;
-    let mut fixed_depth = 0u32;
-    for item in &list.items {
-        match item {
-            DisplayItem::PushFixed => fixed_depth += 1,
-            DisplayItem::PopFixed => fixed_depth = fixed_depth.saturating_sub(1),
-            DisplayItem::Video { rect, surface, .. } => {
-                if let Some(old) = shown.get(i)
-                    && old.serial != surface.serial()
-                {
-                    let d = if fixed_depth > 0 {
-                        ListDamage::Fixed(*rect)
-                    } else {
-                        ListDamage::Rect(*rect)
-                    };
-                    damage = union_damage(damage, d);
-                }
-                i += 1;
-            }
-            _ => {}
-        }
-    }
-    damage
+/// The scopes around the items of a list, walked in order.
+#[derive(Default)]
+struct Scopes {
+    /// Around everything inside; the outermost layer drawn as one piece
+    /// ([`spreads`]).
+    open: Vec<(Option<Rect>, Option<Rect>)>,
+    fixed: u32,
 }
 
-/// Whether a video of `list` has another picture than was last rasterized;
-/// `false` as long as nothing of it was.
-pub fn video_changed(shown: &[VideoShown], list: &DisplayList) -> bool {
-    if let Some(page) = &list.remote {
-        return shown.first().is_some_and(|s| s.serial != page.serial());
+impl Scopes {
+    fn inner(&self) -> (Option<Rect>, Option<Rect>) {
+        self.open.last().copied().unwrap_or((None, None))
     }
-    let surfaces = list.items.iter().filter_map(|item| match item {
-        DisplayItem::Video { surface, .. } => Some(surface),
-        _ => None,
-    });
-    for (i, surface) in surfaces.enumerate() {
-        match shown.get(i) {
-            Some(shown) if shown.serial == surface.serial() => {}
-            Some(_) => return true,
-            // Not rasterized yet: the pending frame redraw covers it.
-            None => return false,
-        }
+
+    fn push(&mut self, area: Rect, layer: bool) {
+        let (limit, outer) = self.inner();
+        let limit = limit.map_or(area, |l| l.intersection(&area).unwrap_or(Rect::ZERO));
+        self.open
+            .push((Some(limit), outer.or(layer.then_some(area))));
     }
-    false
-}
 
-/// An animated image item as last rasterized: the rect to repaint when its
-/// frame changes, whether it sits in fixed content, which image, and the frame
-/// index drawn then.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ImageShown {
-    pub rect: Rect,
-    pub fixed: bool,
-    pub id: usize,
-    pub frame: usize,
-}
-
-/// The rect an `Image`/`TiledImage` item paints (its content or background
-/// area) and its pixels.
-pub fn animated_image_item(item: &DisplayItem) -> Option<(Rect, &crate::image::ImageRef)> {
-    match item {
-        DisplayItem::Image { rect, image, .. } => Some((*rect, image)),
-        DisplayItem::TiledImage { image, tiling, .. } => Some((tiling.area, image)),
-        _ => None,
-    }
-}
-
-/// Visit every animated image in `list`, including images of embedded frames
-/// (in display-list order, so callers can match entries by index).
-///
-/// `viewport` is the visible region of `list`'s document (document coords);
-/// `visible_parent` whether the frame containing `list` is on screen;
-/// `damage` the rect a change inside `list` must repaint (the outermost
-/// frame's rect; `None` for a top-level item repainting itself); `fixed`
-/// whether `list` is inside viewport-fixed content.
-pub fn walk_animated_images(
-    list: &DisplayList,
-    viewport: Option<Rect>,
-    visible_parent: bool,
-    damage: Option<Rect>,
-    fixed: bool,
-    visit: &mut dyn FnMut(Rect, bool, bool, usize, &crate::image::AnimatedImage),
-) {
-    let mut depth = 0u32;
-    for item in &list.items {
+    /// Step over `item`; `false`: it draws, and opens or closes nothing.
+    fn step(&mut self, item: &DisplayItem) -> bool {
         match item {
             DisplayItem::PushFixed => {
-                depth += 1;
-                continue;
+                self.fixed += 1;
+                // (Other coordinates inside.)
+                let (_, layer) = self.inner();
+                self.open.push((None, layer));
             }
             DisplayItem::PopFixed => {
-                depth = depth.saturating_sub(1);
-                continue;
+                self.fixed = self.fixed.saturating_sub(1);
+                self.open.pop();
             }
-            _ => {}
+            DisplayItem::PopClip => {
+                self.open.pop();
+            }
+            item if item.opens() => {
+                self.push(scope_area(item), spreads(item));
+            }
+            _ => return false,
         }
-        let fixed_here = fixed || depth > 0;
-        let frame = match item {
-            DisplayItem::Frame { rect, content } => Some((*rect, content)),
-            _ => None,
+        true
+    }
+
+    /// What drawing something else in `rect` here can change.
+    fn area(&self, rect: Rect) -> Option<(Rect, bool)> {
+        let (limit, layer) = self.inner();
+        let rect = match (layer, limit) {
+            (Some(layer), _) => Some(layer),
+            (None, Some(limit)) => rect.intersection(&limit),
+            (None, None) => Some(rect),
         };
-        let item_rect = animated_image_item(item).map(|(rect, _)| rect);
-        let item_rect = frame.map(|(rect, _)| rect).or(item_rect);
-        let on_screen = visible_parent
-            && (fixed_here
-                || match (viewport, item_rect) {
-                    (Some(viewport), Some(rect)) => rect.intersects(&viewport),
-                    _ => true,
-                });
-        if let Some((rect, image)) = animated_image_item(item) {
-            if let Some(animation) = &image.animation {
-                visit(
-                    damage.unwrap_or(rect),
-                    fixed_here,
-                    on_screen,
-                    Arc::as_ptr(image) as usize,
-                    animation,
-                );
-            }
-            continue;
-        }
-        if let Some((rect, content)) = frame {
-            let (child, scroll, size) = content.snapshot();
-            let Some(child) = child else { continue };
-            // An image inside the frame repaints the frame (the outermost
-            // one: nested frame rects are in their own document's space).
-            let area = Some(damage.unwrap_or(rect));
-            let inner_viewport = Rect::new(scroll.x, scroll.y, size.width, size.height);
-            walk_animated_images(
-                &child,
-                Some(inner_viewport),
-                on_screen,
-                area,
-                fixed_here,
-                visit,
-            );
-        }
+        Some((rect?, self.fixed > 0))
     }
 }
 
-/// The animated-image items of `list`, in item order, with the frame they
-/// show at `now` (starts each animation's clock: a decoded image nobody has
-/// shown does not run).
-pub fn image_serials(list: &DisplayList, now: Instant) -> Vec<ImageShown> {
-    let mut out = Vec::new();
-    walk_animated_images(
-        list,
-        None,
-        true,
-        None,
-        false,
-        &mut |rect, fixed, _, id, animation| {
-            out.push(ImageShown {
-                rect,
-                fixed,
-                id,
-                frame: animation.frame_index_at(now),
-            });
-        },
-    );
-    out
-}
-
-/// The area of `list`'s animated images whose frame at `now` differs from
-/// what was rasterized (`shown`, in item order). A frame change needs no new
-/// display list, so [`list_damage`] sees nothing.
-pub fn image_damage(shown: &[ImageShown], list: &DisplayList, now: Instant) -> ListDamage {
-    let mut damage = ListDamage::None;
-    let mut i = 0;
-    walk_animated_images(
-        list,
-        None,
-        true,
-        None,
-        false,
-        &mut |rect, fixed, _, id, animation| {
-            if let Some(old) = shown.get(i)
-                && (old.id != id || old.frame != animation.frame_index_at(now))
-            {
-                let d = if fixed {
-                    ListDamage::Fixed(rect)
-                } else {
-                    ListDamage::Rect(rect)
-                };
-                damage = union_damage(damage, d);
-            }
-            i += 1;
-        },
-    );
-    damage
-}
-
-/// The next time an animated image visible in `viewport` (document space)
-/// changes frame, and whether one is already due: the shell repaints only
-/// then, so off-screen and finished animations cost nothing. `shown` holds
-/// what was rasterized last frame.
-pub fn image_animation_deadline(
-    list: &DisplayList,
-    shown: &[ImageShown],
-    viewport: Rect,
-    now: Instant,
-) -> (bool, Option<Instant>) {
-    let mut due = false;
-    let mut next: Option<Instant> = None;
-    let mut i = 0;
-    walk_animated_images(
-        list,
-        Some(viewport),
-        true,
-        None,
-        false,
-        &mut |_, _, visible, id, animation| {
-            let index = i;
-            i += 1;
-            if !visible {
-                return;
-            }
-            let frame = animation.frame_index_at(now);
-            if let Some(old) = shown.get(index)
-                && (old.id != id || old.frame != frame)
-            {
-                due = true;
-            }
-            if let Some(change) = animation.next_change(now) {
-                next = Some(next.map_or(change, |n| n.min(change)));
-            }
-        },
-    );
-    (due, next)
-}
-
-/// A frame item as last rasterized: its document rect, whether it sits in
-/// fixed content, and its live content serial.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FrameShown {
-    pub rect: Rect,
-    pub fixed: bool,
-    pub serial: u64,
-}
-
-/// The frame items of `list`, in item order, with their current serials.
-pub fn frame_serials(list: &DisplayList) -> Vec<FrameShown> {
-    let mut out = Vec::new();
-    let mut fixed_depth = 0u32;
-    for item in &list.items {
-        match item {
-            DisplayItem::PushFixed => fixed_depth += 1,
-            DisplayItem::PopFixed => fixed_depth = fixed_depth.saturating_sub(1),
-            DisplayItem::Frame { rect, content } => out.push(FrameShown {
-                rect: *rect,
-                fixed: fixed_depth > 0,
-                serial: content.serial(),
-            }),
-            _ => {}
-        }
-    }
-    out
-}
-
-/// The area of `list`'s frame items whose live content serial differs from
-/// what was last rasterized (a child repaint; the parent list `Arc` is the
-/// same, so [`list_damage`] sees nothing).
-pub fn frame_damage(shown: &[FrameShown], list: &DisplayList) -> ListDamage {
-    let mut damage = ListDamage::None;
-    let mut i = 0;
-    let mut fixed_depth = 0u32;
-    for item in &list.items {
-        match item {
-            DisplayItem::PushFixed => fixed_depth += 1,
-            DisplayItem::PopFixed => fixed_depth = fixed_depth.saturating_sub(1),
-            DisplayItem::Frame { rect, content } => {
-                if let Some(old) = shown.get(i)
-                    && old.serial != content.serial()
-                {
-                    let d = if fixed_depth > 0 {
-                        ListDamage::Fixed(*rect)
-                    } else {
-                        ListDamage::Rect(*rect)
-                    };
-                    damage = union_damage(damage, d);
-                }
-                i += 1;
-            }
-            _ => {}
-        }
-    }
-    damage
-}
-
-/// The union of two damages; mixed fixed/document rects redraw everything
-/// (their coordinate spaces differ).
-pub fn union_damage(a: ListDamage, b: ListDamage) -> ListDamage {
+/// `a == b`, at once for the text two lists share.
+fn same(a: &DisplayItem, b: &DisplayItem) -> bool {
     match (a, b) {
-        (ListDamage::All, _) | (_, ListDamage::All) => ListDamage::All,
-        (ListDamage::None, d) | (d, ListDamage::None) => d,
-        (ListDamage::Rect(x), ListDamage::Rect(y)) => ListDamage::Rect(x.union(&y)),
-        (ListDamage::Fixed(x), ListDamage::Fixed(y)) => ListDamage::Fixed(x.union(&y)),
-        (ListDamage::Rect(_), ListDamage::Fixed(_))
-        | (ListDamage::Fixed(_), ListDamage::Rect(_)) => ListDamage::All,
+        (
+            DisplayItem::Glyphs {
+                color,
+                font_size,
+                glyphs,
+            },
+            DisplayItem::Glyphs {
+                color: c,
+                font_size: s,
+                glyphs: g,
+            },
+        ) => color == c && font_size == s && (Arc::ptr_eq(glyphs, g) || glyphs == g),
+        _ => a == b,
     }
 }
 
-/// Where `new` may draw differently from `old`: the items between their
-/// common prefix and common suffix, in both lists, bounded. Clip/mask
-/// scopes opened or closed in that range add their area (the unchanged
-/// items inside them may be clipped differently). O(items), no allocation
-/// beyond the clip stack.
-pub fn list_damage(old: &DisplayList, new: &DisplayList) -> ListDamage {
+/// Where `new` may draw differently from `old`. O(items).
+pub fn list_damage(old: &DisplayList, new: &DisplayList) -> Damage {
     match (&old.remote, &new.remote) {
         (None, None) => {}
-        // ([`video_damage`] knows what changed in it.)
-        (Some(old), Some(new)) if old.page() == new.page() => return ListDamage::None,
-        _ => return ListDamage::All,
+        // (What has changed since it was drawn, [`Live`] knows.)
+        (Some(old), Some(new)) if old.page() == new.page() => return Damage::default(),
+        _ => return Damage::ALL,
     }
     if old.background != new.background {
-        return ListDamage::All;
+        return Damage::ALL;
     }
-    let (a, b) = (&old.items, &new.items);
+    let counted = crate::tally::start();
+    let small = item_damage(&old.items, &new.items);
+    crate::tally::add(counted, 1, || {
+        format!("compare lists (change by change: {})", small.is_some())
+    });
+    small.unwrap_or_else(|| range_damage(&old.items, &new.items))
+}
+
+/// So many items are looked through for where two lists go on alike.
+const RESYNC: usize = 160;
+
+/// How many items of `a` and `b` to leave out until both go on alike: for
+/// two items (one common spacer is no match), or for one if that comes much
+/// earlier (where a clip begins or ends only if as many are left out of both).
+fn resync(a: &[DisplayItem], b: &[DisplayItem]) -> Option<(usize, usize)> {
+    let shape = |i: &DisplayItem| {
+        !i.opens()
+            && !matches!(
+                i,
+                DisplayItem::PopClip | DisplayItem::PushFixed | DisplayItem::PopFixed
+            )
+    };
+    let mut single: Option<(usize, usize)> = None;
+    for d in 1..=RESYNC {
+        if let Some((i, j)) = single.filter(|(i, j)| d >= 2 * (i + j)) {
+            return Some((i, j));
+        }
+        for i in d.saturating_sub(b.len())..=d.min(a.len()) {
+            let j = d - i;
+            match (a.get(i), b.get(j)) {
+                (None, None) => return Some((i, j)),
+                (Some(x), Some(y)) if same(x, y) => {
+                    match (a.get(i + 1), b.get(j + 1)) {
+                        (None, None) => return Some((i, j)),
+                        (Some(x), Some(y)) if same(x, y) => return Some((i, j)),
+                        _ => {}
+                    }
+                    if single.is_none() && (i == j || shape(x)) {
+                        single = Some((i, j));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    single
+}
+
+/// Whether layers `a` and `b` only differ in what they reach: they put the
+/// pixels painted in them onto the page alike, each by itself.
+fn same_group(a: &DisplayItem, b: &DisplayItem) -> bool {
+    match (a, b) {
+        (DisplayItem::PushFilter { ops, .. }, DisplayItem::PushFilter { ops: others, .. }) => {
+            ops == others && !spreads(a)
+        }
+        _ => false,
+    }
+}
+
+/// Whether what is painted in `item` can show in other places of it (blurs,
+/// shadows, 3D planes), not just mix differently with what is below.
+fn spreads(item: &DisplayItem) -> bool {
+    match item {
+        DisplayItem::PushFilter { ops, .. } => {
+            let alone = |op: &FilterOp| matches!(op, FilterOp::Opacity(_) | FilterOp::Blend(_));
+            !ops.iter().all(alone)
+        }
+        _ => false,
+    }
+}
+
+/// [`list_damage`] change by change, when each is small and opens and closes
+/// the same scopes.
+fn item_damage(old: &[DisplayItem], new: &[DisplayItem]) -> Option<Damage> {
+    let mut damage = Damage::default();
+    let mut scopes = Scopes::default();
+    let (mut a, mut b) = (old, new);
+    while !(a.is_empty() && b.is_empty()) {
+        if let ([x, ..], [y, ..]) = (a, b) {
+            let alike = same(x, y);
+            if alike {
+                scopes.step(y);
+            } else if x.opens() && y.opens() {
+                // What is inside may be clipped or filtered differently.
+                let area = scope_area(x).union(&scope_area(y));
+                if !same_group(x, y) {
+                    damage.add(scopes.area(area));
+                }
+                scopes.push(area, spreads(x) || spreads(y));
+            }
+            if alike || x.opens() && y.opens() {
+                (a, b) = (&a[1..], &b[1..]);
+                continue;
+            }
+        }
+        let (i, j) = resync(a, b)?;
+        for changed in [&a[..i], &b[..j]] {
+            let depth = scopes.open.len();
+            for item in changed {
+                if !scopes.step(item) {
+                    damage.add(item_bounds(item).and_then(|r| scopes.area(r)));
+                } else if scopes.open.len() < depth {
+                    return None;
+                }
+            }
+            if scopes.open.len() != depth {
+                return None;
+            }
+        }
+        (a, b) = (&a[i..], &b[j..]);
+    }
+    Some(damage)
+}
+
+/// [`list_damage`] as one area: the items between the common prefix and the
+/// common suffix, in both lists, bounded. Scopes opened or closed in that
+/// range add their area (the unchanged items inside them may be clipped
+/// differently).
+fn range_damage(a: &[DisplayItem], b: &[DisplayItem]) -> Damage {
     let n = a.len().min(b.len());
-    // Areas of the clip/mask scopes open after the common prefix.
+    // The areas of the scopes open after the common prefix, and of the
+    // layers among them, which repaint as a whole.
     let mut open: Vec<Rect> = Vec::new();
-    // Areas of the filter layers among them: a change inside one repaints
-    // the whole layer (blur and shadows reach past the changed items, and
-    // the filter needs all of its content).
-    let mut filters: Vec<(usize, Rect)> = Vec::new();
-    let mut fixed_depth = 0u32;
+    let mut layers: Vec<(usize, Rect)> = Vec::new();
+    let mut fixed = 0u32;
     let mut prefix = 0;
-    while prefix < n && a[prefix] == b[prefix] {
+    while prefix < n && same(&a[prefix], &b[prefix]) {
         match &a[prefix] {
-            item @ (DisplayItem::PushClip { .. }
-            | DisplayItem::PushMask { .. }
-            | DisplayItem::PushMaskLayers { .. }
-            | DisplayItem::PushGradientMask { .. }
-            | DisplayItem::PushTextMask { .. }
-            | DisplayItem::PushFilter { .. }
-            | DisplayItem::PushClipPolygon { .. }) => {
-                if matches!(item, DisplayItem::PushFilter { .. }) {
-                    filters.push((open.len(), scope_area(item)));
+            item if item.opens() => {
+                if spreads(item) {
+                    layers.push((open.len(), scope_area(item)));
                 }
                 open.push(scope_area(item));
             }
             DisplayItem::PopClip => {
                 open.pop();
-                filters.retain(|&(depth, _)| depth < open.len());
+                layers.retain(|&(depth, _)| depth < open.len());
             }
-            DisplayItem::PushFixed => fixed_depth += 1,
-            DisplayItem::PopFixed => fixed_depth = fixed_depth.saturating_sub(1),
+            DisplayItem::PushFixed => fixed += 1,
+            DisplayItem::PopFixed => fixed = fixed.saturating_sub(1),
             _ => {}
         }
         prefix += 1;
     }
     if prefix == a.len() && prefix == b.len() {
-        return ListDamage::None;
+        return Damage::default();
     }
     let mut suffix = 0;
-    while suffix < n - prefix && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
+    while suffix < n - prefix && same(&a[a.len() - 1 - suffix], &b[b.len() - 1 - suffix]) {
         suffix += 1;
     }
-    let mut damage: Option<Rect> = filters.iter().map(|&(_, r)| r).reduce(|a, b| a.union(&b));
+    let mut damage: Option<Rect> = layers.iter().map(|&(_, r)| r).reduce(|a, b| a.union(&b));
     for middle in [&a[prefix..a.len() - suffix], &b[prefix..b.len() - suffix]] {
         let mut stack = open.clone();
         for item in middle {
             let r = match item {
-                item @ (DisplayItem::PushClip { .. }
-                | DisplayItem::PushMask { .. }
-                | DisplayItem::PushMaskLayers { .. }
-                | DisplayItem::PushGradientMask { .. }
-                | DisplayItem::PushTextMask { .. }
-                | DisplayItem::PushFilter { .. }
-                | DisplayItem::PushClipPolygon { .. }) => {
+                item if item.opens() => {
                     let r = scope_area(item);
                     stack.push(r);
                     Some(r)
                 }
                 DisplayItem::PopClip => match stack.pop() {
                     Some(r) => Some(r),
-                    None => return ListDamage::All,
+                    None => return Damage::ALL,
                 },
                 // Fixed items paint at the viewport; their document bounds
                 // do not map through the scroll offset.
-                DisplayItem::PushFixed | DisplayItem::PopFixed => return ListDamage::All,
+                DisplayItem::PushFixed | DisplayItem::PopFixed => return Damage::ALL,
                 item => item_bounds(item),
             };
             if let Some(r) = r {
@@ -440,39 +355,266 @@ pub fn list_damage(old: &DisplayList, new: &DisplayList) -> ListDamage {
             }
         }
     }
-    // A `backdrop-filter` reads what is painted under it: a change there
-    // repaints the whole filtered box.
-    if let Some(d) = damage {
-        let mut grown = d;
-        let mut depth = 0u32;
-        for item in &new.items {
+    Damage {
+        all: false,
+        rects: damage.map(|r| (r, fixed > 0)).into_iter().collect(),
+    }
+}
+
+/// What the items of a list showed that change without a new list, in item
+/// order.
+#[derive(Default)]
+pub struct Live {
+    /// Which surface, and its serial.
+    videos: Vec<(usize, u64)>,
+    /// Which animated image, and the frame of it.
+    images: Vec<(usize, usize)>,
+    frames: Vec<FrameLive>,
+    /// The page of another process, and its serial.
+    page: Option<(u64, u64)>,
+}
+
+struct FrameLive {
+    serial: u64,
+    list: Option<Arc<DisplayList>>,
+    scroll: Point,
+    live: Live,
+}
+
+fn surface_id(surface: &crate::media::VideoSurfaceRef) -> usize {
+    Arc::as_ptr(&surface.0).cast::<()>() as usize
+}
+
+/// The area an `Image`/`TiledImage` item paints (its content or background
+/// area) and its animation.
+fn animated(item: &DisplayItem) -> Option<(Rect, usize, &crate::image::AnimatedImage)> {
+    let (rect, image) = match item {
+        DisplayItem::Image { rect, image, .. } => (*rect, image),
+        DisplayItem::TiledImage { image, tiling, .. } => (tiling.area, image),
+        _ => return None,
+    };
+    let animation = image.animation.as_deref()?;
+    Some((rect, Arc::as_ptr(image) as usize, animation))
+}
+
+impl Live {
+    /// `list` as drawn at `now` (starts each animation's clock: a decoded
+    /// image nobody has shown does not run).
+    pub fn of(list: &DisplayList, now: Instant) -> Live {
+        let page = list.remote.as_ref().map(|p| (p.page(), p.serial()));
+        let mut live = Live {
+            page,
+            ..Live::default()
+        };
+        for item in &list.items {
             match item {
-                DisplayItem::PushFixed => depth += 1,
-                DisplayItem::PopFixed => depth = depth.saturating_sub(1),
-                DisplayItem::BackdropFilter { rect, .. } => {
-                    if (depth > 0) != (fixed_depth > 0) {
-                        // Different coordinate spaces: be safe.
-                        return ListDamage::All;
+                DisplayItem::Video { surface, .. } => {
+                    live.videos.push((surface_id(surface), surface.serial()));
+                }
+                DisplayItem::Frame { content, .. } => {
+                    let serial = content.serial();
+                    let (list, scroll, _) = content.snapshot();
+                    live.frames.push(FrameLive {
+                        serial,
+                        live: list
+                            .as_deref()
+                            .map(|l| Live::of(l, now))
+                            .unwrap_or_default(),
+                        list,
+                        scroll,
+                    });
+                }
+                item => {
+                    if let Some((_, id, animation)) = animated(item) {
+                        live.images.push((id, animation.frame_index_at(now)));
                     }
-                    if rect.intersects(&grown) {
-                        grown = grown.union(rect);
+                }
+            }
+        }
+        live
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.videos.is_empty()
+            && self.images.is_empty()
+            && self.frames.is_empty()
+            && self.page.is_none()
+    }
+
+    /// Where `list` shows something else now. (Items it did not have when it
+    /// was drawn differ in [`list_damage`].)
+    pub fn damage(&self, list: &DisplayList, now: Instant) -> Damage {
+        let mut damage = Damage::default();
+        if self.is_empty() {
+            return damage;
+        }
+        if let (Some((page, serial)), Some(now)) = (self.page, &list.remote) {
+            return match page == now.page() {
+                true => now.damage_since(serial),
+                false => Damage::ALL,
+            };
+        }
+        let mut scopes = Scopes::default();
+        let (mut videos, mut images) = (self.videos.iter(), self.images.iter());
+        let mut frames = self.frames.iter();
+        for item in &list.items {
+            match item {
+                DisplayItem::Video { rect, surface, .. } => {
+                    if let Some(old) = videos.next()
+                        && *old != (surface_id(surface), surface.serial())
+                    {
+                        damage.add(scopes.area(*rect));
+                    }
+                }
+                DisplayItem::Frame { rect, content } => {
+                    let Some(old) = frames.next() else { continue };
+                    for r in old.damage(rect, content, now) {
+                        damage.add(scopes.area(r));
+                    }
+                }
+                item if scopes.step(item) => {}
+                item => {
+                    if let Some((rect, id, animation)) = animated(item)
+                        && let Some(old) = images.next()
+                        && *old != (id, animation.frame_index_at(now))
+                    {
+                        damage.add(scopes.area(rect));
+                    }
+                }
+            }
+        }
+        damage
+    }
+
+    /// Whether a video in view shows another picture now, or the content of
+    /// a frame in view does.
+    pub fn moved(&self, list: &DisplayList, view: Rect) -> bool {
+        if let (Some(page), Some(now)) = (self.page, &list.remote) {
+            return page != (now.page(), now.serial());
+        }
+        let mut fixed = 0u32;
+        let (mut videos, mut frames) = (self.videos.iter(), self.frames.iter());
+        for item in &list.items {
+            match item {
+                DisplayItem::PushFixed => fixed += 1,
+                DisplayItem::PopFixed => fixed = fixed.saturating_sub(1),
+                DisplayItem::Video { rect, surface, .. } => {
+                    // (Not drawn yet: a redraw is coming.)
+                    let Some(old) = videos.next() else {
+                        return false;
+                    };
+                    if *old != (surface_id(surface), surface.serial())
+                        && (fixed > 0 || rect.intersects(&view))
+                    {
+                        return true;
+                    }
+                }
+                DisplayItem::Frame { rect, content } => {
+                    let Some(old) = frames.next() else {
+                        return false;
+                    };
+                    if (fixed > 0 || rect.intersects(&view))
+                        && let (Some(list), scroll, _) = content.snapshot()
+                        && old.live.moved(&list, seen_in(rect, scroll))
+                    {
+                        return true;
                     }
                 }
                 _ => {}
             }
         }
-        damage = Some(grown);
+        false
     }
-    match damage {
-        None => ListDamage::None,
-        // The changed items lie in fixed content: viewport coordinates.
-        Some(r) if fixed_depth > 0 => ListDamage::Fixed(r),
-        Some(r) => ListDamage::Rect(r),
+
+    /// When an animated image in `view` (document px) changes next, and
+    /// whether one already did: the shell repaints only then, so finished
+    /// animations and those out of view cost nothing.
+    pub fn images_due(
+        &self,
+        list: &DisplayList,
+        view: Rect,
+        now: Instant,
+    ) -> (bool, Option<Instant>) {
+        let (mut due, mut next) = (false, None::<Instant>);
+        if self.images.is_empty() && self.frames.is_empty() {
+            return (due, next);
+        }
+        let mut sooner = |t: Option<Instant>| {
+            if let Some(t) = t {
+                next = Some(next.map_or(t, |n| n.min(t)));
+            }
+        };
+        let mut fixed = 0u32;
+        let (mut images, mut frames) = (self.images.iter(), self.frames.iter());
+        for item in &list.items {
+            match item {
+                DisplayItem::PushFixed => fixed += 1,
+                DisplayItem::PopFixed => fixed = fixed.saturating_sub(1),
+                DisplayItem::Frame { rect, content } => {
+                    let Some(old) = frames.next() else { continue };
+                    if (fixed > 0 || rect.intersects(&view))
+                        && let (Some(list), scroll, _) = content.snapshot()
+                    {
+                        let (d, n) = old.live.images_due(&list, seen_in(rect, scroll), now);
+                        due |= d;
+                        sooner(n);
+                    }
+                }
+                item => {
+                    let Some((rect, id, animation)) = animated(item) else {
+                        continue;
+                    };
+                    let old = images.next();
+                    if fixed > 0 || rect.intersects(&view) {
+                        let shows = (id, animation.frame_index_at(now));
+                        due |= old.is_some_and(|old| *old != shows);
+                        sooner(animation.next_change(now));
+                    }
+                }
+            }
+        }
+        (due, next)
+    }
+}
+
+/// The part of a frame's document in its box `rect`.
+fn seen_in(rect: &Rect, scroll: Point) -> Rect {
+    Rect::from_origin_size(scroll, Size::new(rect.width, rect.height))
+}
+
+impl FrameLive {
+    /// Where the frame in the box `rect` shows something else now.
+    fn damage(
+        &self,
+        rect: &Rect,
+        content: &crate::display::FrameContentRef,
+        now: Instant,
+    ) -> Vec<Rect> {
+        let serial = content.serial();
+        let (list, scroll, _) = content.snapshot();
+        let changed = serial != self.serial;
+        let (Some(old), Some(new)) = (&self.list, &list) else {
+            return changed.then_some(*rect).into_iter().collect();
+        };
+        if scroll != self.scroll {
+            return vec![*rect];
+        }
+        let mut damage = self.live.damage(new, now);
+        if changed && !Arc::ptr_eq(old, new) {
+            damage = damage.and(list_damage(old, new));
+        }
+        match damage.settle(&backdrops(new), scroll) {
+            None => vec![*rect],
+            Some(rects) => rects
+                .iter()
+                .filter_map(|r| r.translate(rect.x, rect.y).intersection(rect))
+                .collect(),
+        }
     }
 }
 
 /// Ink bounds of a glyph run (an em around the pen positions).
-pub fn glyph_bounds(font_size: f32, glyphs: &[crate::layout::PositionedGlyph]) -> Option<Rect> {
+fn glyph_bounds(font_size: f32, glyphs: &[crate::layout::PositionedGlyph]) -> Option<Rect> {
     let first = glyphs.first()?;
     let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x, first.y);
     for g in glyphs {
@@ -491,7 +633,7 @@ pub fn glyph_bounds(font_size: f32, glyphs: &[crate::layout::PositionedGlyph]) -
 }
 
 /// The area a clip, mask or filter scope can paint in.
-pub fn scope_area(item: &DisplayItem) -> Rect {
+fn scope_area(item: &DisplayItem) -> Rect {
     match item {
         DisplayItem::PushClip { rect, .. } => *rect,
         DisplayItem::PushMask { tiling, .. } | DisplayItem::PushGradientMask { tiling, .. } => {
@@ -524,7 +666,7 @@ pub fn scope_area(item: &DisplayItem) -> Rect {
 /// Document-space bounds of a drawing item (generous for glyphs, whose
 /// outlines are not known here: one em left, two right, 1.5 em above and
 /// one below the baselines).
-pub fn item_bounds(item: &DisplayItem) -> Option<Rect> {
+fn item_bounds(item: &DisplayItem) -> Option<Rect> {
     match item {
         DisplayItem::Rect { rect, .. }
         | DisplayItem::BackdropFilter { rect, .. }

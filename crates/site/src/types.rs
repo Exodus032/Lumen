@@ -343,7 +343,8 @@ record!(PopupShape {
     x,
     y,
     width,
-    height
+    height,
+    on_top
 });
 record!(WindowPlace {
     x,

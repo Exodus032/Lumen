@@ -125,6 +125,9 @@ pub struct PopupShape {
     pub y: Option<i32>,
     pub width: Option<i32>,
     pub height: Option<i32>,
+    /// Above all other windows, in the lower right corner (Document
+    /// Picture-in-Picture).
+    pub on_top: bool,
 }
 
 impl PopupShape {
@@ -657,6 +660,27 @@ pub struct ValidationMessage {
     pub text: String,
 }
 
+/// The video for a window of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PictureInPicture {
+    pub surface: crate::media::VideoSurfaceRef,
+    /// Of the video, in CSS px.
+    pub size: (u32, u32),
+}
+
+/// What happens to such a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureInPictureNews {
+    /// It is there, or has another size now (CSS px).
+    Shown { width: u32, height: u32 },
+    /// There is none.
+    Refused,
+    /// The user closed it. `pause`: and is done with the video.
+    Closed { pause: bool },
+    /// The user pressed its play button.
+    TogglePlay,
+}
+
 /// Shell → engine.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCommand {
@@ -671,6 +695,11 @@ pub enum EngineCommand {
     /// The page holds the pointer from now on (`true`), or no more or not:
     /// the user pressed Escape, went elsewhere, or it cannot be had.
     PointerLock(bool),
+    /// The page has the whole screen now, or no longer (or not).
+    Fullscreen(bool),
+    /// What became of the window the page asked for with
+    /// [`EngineEvent::PictureInPicture`].
+    PictureInPicture(PictureInPictureNews),
     /// The session-history entry the next `Navigate` commits to (sent right
     /// before it; without one, the document is alone in its history).
     SetSessionEntry(SessionEntry),
@@ -1124,6 +1153,9 @@ pub enum EngineEvent {
     /// Whether the document or one in it listens to `beforeunload`. Sent only
     /// on change; a new document starts without.
     Guarded(bool),
+    /// The user typed or chose something in the document or one in it, which
+    /// a reload would lose. Sent once per document.
+    Entered,
     /// The tab opened by the event after this one starts with this
     /// `sessionStorage`, a copy of the opener's.
     CopiedSession(SessionStorage),
@@ -1280,6 +1312,13 @@ pub enum EngineEvent {
     /// `requestPointerLock()` (`Some`: with `unadjustedMovement`?) or its end
     /// (`None`). The shell answers with [`EngineCommand::PointerLock`].
     PointerLock(Option<bool>),
+    /// `requestFullscreen()` or its end. The shell answers with
+    /// [`EngineCommand::Fullscreen`].
+    Fullscreen(bool),
+    /// A video wants a small window of its own that stays on top
+    /// (`requestPictureInPicture()`), or no more (`None`). The shell answers
+    /// with [`EngineCommand::PictureInPicture`].
+    PictureInPicture(Option<PictureInPicture>),
     /// Save `url` as a file instead of displaying it: a navigation answered
     /// with `Content-Disposition: attachment` or a type no document shows
     /// (its body comes along), or an `<a download>` activation (the shell
@@ -1491,6 +1530,13 @@ pub trait TabSpawner: Send + Sync {
     /// viewport until `Resize`) and return its command channel. Dropping the
     /// sender also ends the engine (like `Shutdown`, without `Exited`).
     fn spawn(&self, tab: TabId, sink: Arc<dyn EventSink>) -> Sender<EngineCommand>;
+
+    /// The user clears what these origins stored (`None`: all). (Engines of
+    /// this process are the caller's to see to.)
+    fn clear_storage(&self, _origins: Option<&std::collections::HashSet<String>>) {}
+
+    /// The browser ends: other processes store what is left to store.
+    fn finish(&self) {}
 
     /// The user's settings ([`crate::prefs::EnginePrefs`]) have changed.
     fn prefs_changed(&self) {}

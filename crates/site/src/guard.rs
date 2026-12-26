@@ -66,7 +66,7 @@ pub fn client_is(site: &Site, client: &Client, tops: impl Fn(&Url) -> bool) -> b
 }
 
 /// Whether an origin that the process names is one of its own.
-fn speaks_for(site: &Site, origin: &str) -> bool {
+pub(crate) fn speaks_for(site: &Site, origin: &str) -> bool {
     origin == "null" || Url::parse(origin).is_ok_and(|url| site.has(&url))
 }
 
@@ -96,7 +96,8 @@ pub fn may_say(site: &Site, event: &EngineEvent) -> bool {
         | EngineEvent::External { initiator, .. }
         | EngineEvent::OpenSandboxed { initiator, .. } => initiates(site, initiator),
         EngineEvent::ContextMenu(request) => initiates(site, &request.initiator),
-        EngineEvent::PermissionPrompt(prompt) => speaks_for(site, &prompt.origin),
+        // (In whose name a frame asks, only its tab knows: `Tenant::speaks_as`.)
+        EngineEvent::PermissionPrompt(_) => true,
         EngineEvent::Notification(NotificationAction::Show(request)) => {
             speaks_for(site, &request.origin)
         }

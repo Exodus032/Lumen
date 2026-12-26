@@ -8,7 +8,7 @@ const { I, N } = this;
 const G = globalThis;
 const { KEY, Event, EventTarget, dispatch, domErr, getHandler, setHandler, getters } = I;
 const Q = I.Q || (I.Q = N.codecs());
-const later = G.setTimeout;
+const { later } = I;
 const secure = G.isSecureContext;
 const isObject = v => (typeof v === 'object' && v !== null) || typeof v === 'function';
 const execute = (m, iface) => `Failed to execute '${m}' on '${iface}': `;

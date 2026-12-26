@@ -1057,7 +1057,7 @@ class DataTransferItem {
     const { dt, kind, type } = this[KEY];
     if (kind !== 'string') return;
     const text = dt.getData(type);
-    G.setTimeout(() => callback(text), 0);
+    I.later(() => callback(text), 0);
   }
   getAsFile() { const { dt, file } = this[KEY]; return file && dt[KEY].mode !== 'protected' ? file : null; }
 }
@@ -1633,7 +1633,7 @@ function reown(w, newId) {
   registry.register(w, t);
   N.wrap(newId);
   table.set(newId, { s: w, r: new WeakRef(w), t });
-  I.dirty();
+  I.dirty(newId);
   if (w[LS]) listenerIds.add(newId);
   N.markAdopted(w);
 }
@@ -1657,6 +1657,7 @@ function handOver(ids) {
     I.leaveTree(w);
     // Objects made for the old id (`childNodes`, `style`, …).
     delete w[CACHE];
+    I.moveWatched?.(w, id);
     return w;
   });
 }

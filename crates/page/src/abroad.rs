@@ -14,6 +14,7 @@ use lumen_common::display::GapSheet;
 use lumen_common::msg::{EngineCommand, EngineEvent, EventSink, TabId};
 use lumen_common::net::Initiator;
 use lumen_common::security::FrameContainer;
+use lumen_common::sight::FrameSight;
 use lumen_common::style::ColorScheme;
 use lumen_common::{EngineServices, Origin, Point, Size, Url};
 
@@ -21,6 +22,7 @@ use crate::engine::{Outbox, Waker, command_channel};
 use crate::frames::{FrameMessage, FrameParent, InView};
 use crate::group::Place;
 use crate::host::HostLink;
+use crate::observe::FramePlace;
 
 /// The browser answers the request for a frame's document with this scheme if
 /// the document is of a site with another process; the rest of the address is
@@ -92,6 +94,16 @@ pub enum Word {
         to: u32,
         container: Box<FrameContainer>,
     },
+    /// Where the frame is in the tab ([`crate::observe`]).
+    Placed {
+        to: u32,
+        sight: Option<FrameSight>,
+    },
+    /// How much of that it wants to know.
+    Wants {
+        frame: u32,
+        wanted: u8,
+    },
     /// Of a frame, to the page around it.
     Event {
         frame: u32,
@@ -139,6 +151,7 @@ struct Parent {
     events: Sender<EngineEvent>,
     up: Sender<FrameMessage>,
     wake: Waker,
+    place: Arc<FramePlace>,
 }
 
 #[derive(Default)]
@@ -146,7 +159,7 @@ struct Frames {
     /// Frames of documents here that run elsewhere.
     out: HashMap<u32, Parent>,
     /// Frames that run here of documents elsewhere.
-    here: HashMap<u32, Sender<FrameMessage>>,
+    here: HashMap<u32, (Sender<FrameMessage>, Arc<FramePlace>)>,
 }
 
 fn frames() -> MutexGuard<'static, Frames> {
@@ -179,6 +192,18 @@ pub fn hear(word: Word) {
                 parent.wake.wake();
             }
         }
+        Word::Placed { to, sight } => {
+            if let Some((_, place)) = frames().here.get(&to) {
+                place.is_told(sight);
+            }
+            crate::group::deliver(to, EngineCommand::Wake);
+        }
+        Word::Wants { frame, wanted } => {
+            if let Some(parent) = frames().out.get(&frame) {
+                parent.place.is_asked(wanted);
+                parent.wake.wake();
+            }
+        }
         Word::Committed { frame, url, origin } => {
             tell_parent(frame, FrameMessage::Committed { url, origin });
         }
@@ -191,7 +216,7 @@ pub fn hear(word: Word) {
 }
 
 fn tell_frame(to: u32, message: FrameMessage) {
-    if let Some(inbox) = frames().here.get(&to) {
+    if let Some((inbox, _)) = frames().here.get(&to) {
         let _ = inbox.send(message);
     }
     crate::group::deliver(to, EngineCommand::Wake);
@@ -211,6 +236,7 @@ pub(crate) struct Relay {
     pub events: Receiver<EngineEvent>,
     pub from_child: Receiver<FrameMessage>,
     pub sheet: Arc<GapSheet>,
+    pub place: Arc<FramePlace>,
 }
 
 /// The frame `start` goes to the process that has its document `ticket`;
@@ -222,7 +248,14 @@ pub(crate) fn send_away(ticket: u64, start: FrameStart, wake: Waker) -> Option<R
     let (up, from_child) = channel();
     let (commands, to_go) = channel::<EngineCommand>();
     let (messages, inbox) = channel::<FrameMessage>();
-    frames().out.insert(frame, Parent { events, up, wake });
+    let place = Arc::new(FramePlace::abroad(frame));
+    let parent = Parent {
+        events,
+        up,
+        wake,
+        place: Arc::clone(&place),
+    };
+    frames().out.insert(frame, parent);
     say(Word::Start(ticket, Box::new(start)));
     let relay = |run: Box<dyn FnOnce() + Send>| {
         std::thread::Builder::new()
@@ -268,6 +301,7 @@ pub(crate) fn send_away(ticket: u64, start: FrameStart, wake: Waker) -> Option<R
         events: event_rx,
         from_child,
         sheet,
+        place,
     })
 }
 
@@ -299,7 +333,8 @@ pub fn open(
     let place = Place::from_abroad(&start.windows, frame, port.wake.clone(), link);
     let (messages, inbox) = channel();
     let (parent, up) = channel::<FrameMessage>();
-    frames().here.insert(frame, messages);
+    let placed = Arc::new(FramePlace::abroad(frame));
+    frames().here.insert(frame, (messages, Arc::clone(&placed)));
     let told = std::thread::Builder::new()
         .name("lumen-abroad".to_owned())
         .stack_size(128 << 10)
@@ -329,6 +364,7 @@ pub fn open(
             container: start.container,
             creator: start.creator,
             scripted: false,
+            place: placed,
         });
         engine.frame_inbox = Some(inbox);
         engine.from_abroad = true;

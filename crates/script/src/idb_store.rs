@@ -27,8 +27,10 @@
 //! reloads it before its next transaction.
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+use lumen_common::disk::disk;
 
 use crate::storage::{fnv64, origin_key, persistent, remove_file, write_atomic};
 
@@ -222,7 +224,7 @@ impl IdbFiles {
         let hash = fnv64(name.as_bytes());
         let mut path = dir.join(format!("{hash:016x}.idb"));
         let mut next = 1;
-        while let Ok(mut file) = std::fs::File::open(&path)
+        while let Ok(mut file) = disk().open(&path)
             && Header::read(&mut file).is_some_and(|h| h.name != name || !h.is_of(origin))
         {
             path = dir.join(format!("{hash:016x}-{next}.idb"));
@@ -262,7 +264,7 @@ impl IdbFiles {
                 ..Loaded::default()
             };
         };
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(bytes) = disk().read(&path) else {
             return Loaded {
                 generation,
                 ..Loaded::default()
@@ -292,9 +294,7 @@ impl IdbFiles {
         }
         if torn {
             // A torn tail: cut it so later appends follow valid frames.
-            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) {
-                let _ = f.set_len(parsed.valid as u64);
-            }
+            let _ = disk().cut(&path, parsed.valid as u64);
         }
         let meta = self.meta(origin, name);
         meta.snapshot = parsed.snapshot;
@@ -322,19 +322,7 @@ impl IdbFiles {
         };
         let stale = self.generation(origin, name) != generation;
         let bytes = frame(KIND_OPS, version, text.as_bytes());
-        let written = (|| -> std::io::Result<()> {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)?;
-            if f.metadata()?.len() == 0 {
-                f.write_all(&header(origin, name))?;
-            }
-            f.write_all(&bytes)
-        })();
+        let written = disk().append(&path, &header(origin, name), &bytes);
         if let Err(e) = written {
             eprintln!("lumen: indexedDB: cannot write {}: {e}", path.display());
         }
@@ -388,13 +376,9 @@ impl IdbFiles {
         let Some(dir) = self.origin_dir(origin) else {
             return Vec::new();
         };
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return Vec::new();
-        };
-        let mut out: Vec<(String, u64)> = entries
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "idb"))
-            .filter_map(|e| list_one(&e.path(), origin))
+        let mut out: Vec<(String, u64)> = (disk().list(&dir).into_iter().flatten())
+            .filter(|f| f.name.ends_with(".idb"))
+            .filter_map(|f| list_one(&dir.join(f.name), f.len, origin))
             .collect();
         out.sort();
         out
@@ -405,17 +389,13 @@ impl IdbFiles {
         let Some(dir) = self.origin_dir(origin) else {
             return 0;
         };
-        std::fs::read_dir(dir)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter_map(|e| std::fs::File::open(e.path()).ok())
-                    .filter(|f| Header::read(&mut &*f).is_some_and(|h| h.is_of(origin)))
-                    .filter_map(|f| f.metadata().ok())
-                    .map(|m| m.len())
-                    .sum()
+        (disk().list(&dir).into_iter().flatten())
+            .filter(|f| {
+                let file = disk().open(&dir.join(&f.name));
+                file.is_ok_and(|mut f| Header::read(&mut f).is_some_and(|h| h.is_of(origin)))
             })
-            .unwrap_or(0)
+            .map(|f| f.len)
+            .sum()
     }
 
     /// Clear browsing data (the caller removes the directory): every known
@@ -433,10 +413,9 @@ impl IdbFiles {
 
 /// Name and version of one database file of `origin`, walking frame heads
 /// only.
-fn list_one(path: &Path, origin: &str) -> Option<(String, u64)> {
-    let mut f = std::fs::File::open(path).ok()?;
+fn list_one(path: &Path, total: u64, origin: &str) -> Option<(String, u64)> {
+    let mut f = disk().open(path).ok()?;
     let head = Header::read(&mut f).filter(|h| h.is_of(origin))?;
-    let total = f.metadata().ok()?.len();
     let mut pos = head.len;
     let mut version = None;
     let mut fh = [0u8; FRAME_HEADER];

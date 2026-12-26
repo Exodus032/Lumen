@@ -48,6 +48,9 @@ const PATIENCE: Duration = Duration::from_millis(match cfg!(debug_assertions) {
 /// So many changes of a page are remembered one by one.
 const CHANGES: usize = 64;
 
+/// … and so many places of each.
+const RECTS: usize = 256;
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -58,7 +61,9 @@ pub struct Look {
     /// Counts the changes; the first is 1.
     pub serial: u64,
     /// What this change changed.
-    pub damage: ListDamage,
+    pub damage: Damage,
+    /// [`backdrops`] of the page.
+    pub backdrops: Vec<(Rect, bool)>,
     pub size: Size,
     pub background: Color,
     pub empty: bool,
@@ -69,12 +74,13 @@ pub struct Look {
 record!(Look {
     serial,
     damage,
+    backdrops,
     size,
     background,
     empty,
     mixed
 });
-choice!(ListDamage { 0 => None, 1 => Rect(a), 2 => Fixed(a), 3 => All });
+record!(Damage { all, rects });
 
 /// Memory for pixels: its name in the page's process, and its size in bytes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -483,7 +489,7 @@ impl Opening {
 
 struct Changes {
     /// The serial of a change and what it changed, in order.
-    list: VecDeque<(u64, ListDamage)>,
+    list: VecDeque<(u64, Damage)>,
     look: Look,
 }
 
@@ -517,7 +523,8 @@ impl View {
                 list: VecDeque::new(),
                 look: Look {
                     serial: 0,
-                    damage: ListDamage::All,
+                    damage: Damage::ALL,
+                    backdrops: Vec::new(),
                     size: Size::ZERO,
                     background: Color::WHITE,
                     empty: true,
@@ -532,20 +539,17 @@ impl View {
 
     /// `part` of the viewport of `frame` (all of it: `None`) looks different:
     /// the frame for the window, if that shows it.
-    pub fn frame_changed(self: &Arc<View>, frame: u32, part: Option<Rect>) -> Option<Frame> {
+    pub fn frame_changed(self: &Arc<View>, frame: u32, parts: Option<&[Rect]>) -> Option<Frame> {
         let (seen, begin, fixed) = *lock(&self.gaps).get(&frame)?;
-        let changed = match part {
-            None => seen,
-            Some(part) => {
-                let part = Rect::new(begin.x + part.x, begin.y + part.y, part.width, part.height);
-                part.intersection(&seen)?
-            }
+        let part = |part: &Rect| part.translate(begin.x, begin.y).intersection(&seen);
+        let rects = match parts {
+            None => vec![(seen, fixed)],
+            Some(parts) => (parts.iter().filter_map(part))
+                .map(|part| (part, fixed))
+                .collect(),
         };
         let look = lock(&self.changes).look.clone();
-        let damage = match fixed {
-            true => ListDamage::Fixed(changed),
-            false => ListDamage::Rect(changed),
-        };
+        let damage = Damage { all: false, rects };
         Some(self.changed(Look { damage, ..look }))
     }
 
@@ -656,7 +660,12 @@ impl View {
         let mut changes = lock(&self.changes);
         // (Counted here: nobody can make it run backwards.)
         look.serial = changes.look.serial + 1;
-        changes.list.push_back((look.serial, look.damage));
+        if look.damage.rects.len() > RECTS || look.backdrops.len() > RECTS {
+            look.damage = Damage::ALL;
+        }
+        look.backdrops.truncate(RECTS);
+        let damage = std::mem::take(&mut look.damage);
+        changes.list.push_back((look.serial, damage));
         if changes.list.len() > CHANGES {
             changes.list.pop_front();
         }
@@ -678,7 +687,7 @@ impl View {
     pub fn again(self: &Arc<View>) -> Frame {
         let look = lock(&self.changes).look.clone();
         self.changed(Look {
-            damage: ListDamage::All,
+            damage: Damage::ALL,
             ..look
         })
     }
@@ -699,15 +708,19 @@ impl RemotePage for Shot {
         self.serial
     }
 
-    fn damage_since(&self, serial: u64) -> ListDamage {
+    fn backdrops(&self) -> Vec<(Rect, bool)> {
+        lock(&self.view.changes).look.backdrops.clone()
+    }
+
+    fn damage_since(&self, serial: u64) -> Damage {
         let changes = lock(&self.view.changes);
         let since = changes.list.iter().filter(|(s, _)| *s > serial);
         let known = changes.list.front().is_some_and(|(s, _)| *s <= serial + 1);
         if serial < changes.look.serial && !known {
-            return ListDamage::All;
+            return Damage::ALL;
         }
-        since.fold(ListDamage::None, |all, (_, damage)| {
-            union_damage(all, *damage)
+        since.fold(Damage::default(), |all, (_, damage)| {
+            all.and(damage.clone())
         })
     }
 
@@ -758,31 +771,11 @@ pub struct Painter(Sender<Job>);
 
 struct Page {
     list: Arc<DisplayList>,
-    videos: Vec<VideoShown>,
-    images: Vec<ImageShown>,
-    frames: Vec<FrameShown>,
+    live: Live,
     visible: bool,
     serial: u64,
     /// The part of it that the window shows.
     viewport: Rect,
-}
-
-impl Page {
-    /// From now on the browser knows `list` as it is at `now`.
-    fn told(&mut self, now: Instant) {
-        self.videos = video_serials(&self.list);
-        self.images = image_serials(&self.list, now);
-        self.frames = frame_serials(&self.list);
-    }
-
-    /// What has changed within the list since then.
-    fn moved(&self, list: &DisplayList, now: Instant) -> ListDamage {
-        let damage = union_damage(
-            video_damage(&self.videos, list),
-            image_damage(&self.images, list, now),
-        );
-        union_damage(damage, frame_damage(&self.frames, list))
-    }
 }
 
 fn is_mixed(list: &DisplayList) -> bool {
@@ -927,8 +920,8 @@ impl Workshop {
             Job::Moved => {
                 let now = Instant::now();
                 for (tab, page) in &mut self.pages {
-                    if page.visible && video_changed(&page.videos, &page.list) {
-                        let damage = page.moved(&page.list, now);
+                    if page.visible && page.live.moved(&page.list, page.viewport) {
+                        let damage = page.live.damage(&page.list, now);
                         look(&self.send, *tab, page, damage, now);
                     }
                 }
@@ -939,9 +932,7 @@ impl Workshop {
     fn page(&mut self, tab: TabId) -> &mut Page {
         self.pages.entry(tab).or_insert_with(|| Page {
             list: Arc::default(),
-            videos: Vec::new(),
-            images: Vec::new(),
-            frames: Vec::new(),
+            live: Live::default(),
             visible: true,
             serial: 0,
             viewport: Rect::ZERO,
@@ -953,9 +944,9 @@ impl Workshop {
         let send = Arc::clone(&self.send);
         let page = self.page(tab);
         let damage = if page.serial == 0 {
-            ListDamage::All
+            Damage::ALL
         } else {
-            union_damage(list_damage(&page.list, &list), page.moved(&list, now))
+            list_damage(&page.list, &list).and(page.live.damage(&list, now))
         };
         page.list = list;
         look(&send, tab, page, damage, now);
@@ -965,13 +956,12 @@ impl Workshop {
     fn animate(&mut self, now: Instant) -> Option<Instant> {
         let mut next = None;
         for (tab, page) in &mut self.pages {
-            if !page.visible || page.images.is_empty() {
+            if !page.visible || page.live.is_empty() {
                 continue;
             }
-            let (due, then) =
-                image_animation_deadline(&page.list, &page.images, page.viewport, now);
+            let (due, then) = page.live.images_due(&page.list, page.viewport, now);
             if due {
-                let damage = image_damage(&page.images, &page.list, now);
+                let damage = page.live.damage(&page.list, now);
                 look(&self.send, *tab, page, damage, now);
             }
             next = match (next, then) {
@@ -1038,14 +1028,15 @@ impl Workshop {
 }
 
 /// Tell the browser that `page` looks different.
-fn look(send: &Send<News>, tab: TabId, page: &mut Page, damage: ListDamage, now: Instant) {
-    page.told(now);
+fn look(send: &Send<News>, tab: TabId, page: &mut Page, damage: Damage, now: Instant) {
+    page.live = Live::of(&page.list, now);
     page.serial += 1;
     send(News::Look {
         tab: tab.0,
         look: Look {
             serial: page.serial,
             damage,
+            backdrops: backdrops(&page.list),
             size: page.list.size,
             background: page.list.background,
             empty: nothing_on(&page.list),
@@ -1191,10 +1182,11 @@ mod tests {
         (table, easel)
     }
 
-    fn look_at(damage: ListDamage) -> Look {
+    fn look_at(damage: Damage) -> Look {
         Look {
             serial: 99,
             damage,
+            backdrops: Vec::new(),
             size: Size::new(900.0, 5000.0),
             background: Color::WHITE,
             empty: false,
@@ -1211,7 +1203,7 @@ mod tests {
             Box::new(|| panic!("in time")),
             Arc::new(NoFrames),
         );
-        let frame = view.changed(look_at(ListDamage::All));
+        let frame = view.changed(look_at(Damage::ALL));
         // Larger than the shared memory, somewhere in the window, scrolled.
         let (w, h) = (1500u32, 1300u32);
         for (dest, scale) in [
@@ -1257,7 +1249,7 @@ mod tests {
             }),
             Arc::new(NoFrames),
         );
-        let frame = view.changed(look_at(ListDamage::All));
+        let frame = view.changed(look_at(Damage::ALL));
         let mut pixels = vec![5u32; 100];
         let mut target = FrameBufferMut {
             width: 10,
@@ -1272,7 +1264,7 @@ mod tests {
         };
         let start = Instant::now();
         Flat.rasterize(&frame.display_list, &FixedWidthText, &mut target, &params);
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < PATIENCE * 2);
         assert!(pixels.iter().all(|p| *p == 5));
         assert_eq!(asked.load(Ordering::Relaxed), 1);
         // Gone altogether: nobody waits for it at all.
@@ -1291,25 +1283,30 @@ mod tests {
     fn a_window_repaints_only_what_changed() {
         let (_table, easel) = table(false);
         let view = View::new(TabId(1), easel, Box::new(|| {}), Arc::new(NoFrames));
-        let first = view.changed(look_at(ListDamage::All)).display_list;
-        let shown = video_serials(&first);
-        assert_eq!(video_damage(&shown, &first), ListDamage::None);
+        let first = view.changed(look_at(Damage::ALL)).display_list;
+        let shown = Live::of(&first, Instant::now());
+        let changed = |list: &DisplayList| shown.damage(list, Instant::now());
+        assert_eq!(changed(&first), Damage::default());
+        let at = |rects: &[Rect]| Damage {
+            all: false,
+            rects: rects.iter().map(|r| (*r, false)).collect(),
+        };
         let (a, b) = (
             Rect::new(0.0, 0.0, 10.0, 10.0),
             Rect::new(50.0, 50.0, 10.0, 10.0),
         );
-        view.changed(look_at(ListDamage::Rect(a)));
-        let now = view.changed(look_at(ListDamage::Rect(b))).display_list;
-        assert_eq!(list_damage(&first, &now), ListDamage::None);
-        assert_eq!(video_damage(&shown, &now), ListDamage::Rect(a.union(&b)));
-        assert!(video_changed(&shown, &now));
+        view.changed(look_at(at(&[a])));
+        let now = view.changed(look_at(at(&[b]))).display_list;
+        assert_eq!(list_damage(&first, &now), Damage::default());
+        assert_eq!(changed(&now), at(&[a, b]));
+        assert!(shown.moved(&now, Rect::ZERO));
         // Too long ago to say, and another page.
         for _ in 0..CHANGES {
-            view.changed(look_at(ListDamage::Rect(a)));
+            view.changed(look_at(at(&[a])));
         }
-        let late = view.changed(look_at(ListDamage::None)).display_list;
-        assert_eq!(video_damage(&shown, &late), ListDamage::All);
+        let late = view.changed(look_at(Damage::default())).display_list;
+        assert_eq!(changed(&late), Damage::ALL);
         let here = DisplayList::new(Size::ZERO, Color::WHITE);
-        assert_eq!(list_damage(&here, &late), ListDamage::All);
+        assert_eq!(list_damage(&here, &late), Damage::ALL);
     }
 }

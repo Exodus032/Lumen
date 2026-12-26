@@ -1,19 +1,23 @@
 //! A site's process, as the browser sees it.
 
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use lumen_common::Url;
+use lumen_common::disk::Stores;
+use lumen_common::forms::{LENT, SelectedFile};
 use lumen_common::msg::{EngineCommand, EngineEvent};
-use lumen_common::net::{Destination, Fetcher, Request, Response, Tainting};
+use lumen_common::net::{Destination, Fetcher, Initiator, Request, Response, Tainting};
+use lumen_common::permissions::{PermissionName, PermissionPrompt};
 use lumen_page::abroad::{ELSEWHERE, FrameStart};
 use lumen_sandbox::partner::{Inbox, Outbox, Partner};
 
-use crate::fetch::{Ask, Network};
+use crate::fetch::{Ask, Network, Tell};
 use crate::frames::{self, Nest};
 use crate::guard::{self, Site};
+use crate::keep::Keeper;
 use crate::message::{FromSite, Opened, Settings, ToSite};
 use crate::paint::{Easel, Memory, News, Pixels, Studio};
 use crate::sites::{Document, Route, Sites};
@@ -37,6 +41,10 @@ pub trait Tenant: Send + Sync {
     fn lost(&self, from: &Arc<Process>, engine: u64);
     /// The address of the page the engine shows.
     fn address(&self) -> Option<Url>;
+    /// In whose name its documents use the permission, if they have it.
+    fn speaks_as(&self, _: PermissionName) -> Option<String> {
+        None
+    }
     /// The tab it is.
     fn route(&self) -> Option<Arc<Route>> {
         None
@@ -58,6 +66,11 @@ pub struct Process {
     origins: Arc<Origins>,
     pub easel: Arc<Easel>,
     network: OnceLock<Network>,
+    keeper: OnceLock<Keeper>,
+    /// Files its pages were given, by the number in their name.
+    lent: Mutex<Vec<PathBuf>>,
+    /// It has stored everything ([`ToSite::Finish`]).
+    finished: (Mutex<bool>, Condvar),
     tenants: Mutex<Tenants>,
 }
 
@@ -95,6 +108,7 @@ impl Process {
         site: Site,
         settings: Settings,
         fetcher: Arc<dyn Fetcher>,
+        stores: Option<Stores>,
         sites: Weak<Sites>,
     ) -> std::io::Result<Arc<Process>> {
         let (partner, outbox, inbox) = Partner::start(program)?;
@@ -107,6 +121,9 @@ impl Process {
             origins: Arc::new(Origins::new(true)),
             easel: Easel::new(Box::new(Bench(own.clone()))),
             network: OnceLock::new(),
+            keeper: OnceLock::new(),
+            lent: Mutex::default(),
+            finished: Default::default(),
             tenants: Mutex::new(Tenants {
                 of: HashMap::new(),
                 empty: Some(Instant::now()),
@@ -124,6 +141,22 @@ impl Process {
         let own = Arc::downgrade(&process);
         let send = Arc::new(move |tell| own.upgrade().is_some_and(|p| p.tell(&ToSite::Net(tell))));
         let _ = (process.network).set(Network::new(site, tops, fetcher, send));
+        let own = Arc::downgrade(&process);
+        let speakers = Arc::new(move |name| {
+            let Some(process) = own.upgrade() else {
+                return Vec::new();
+            };
+            let all = process.all();
+            all.iter().filter_map(|(_, t)| t.speaks_as(name)).collect()
+        });
+        let own = Arc::downgrade(&process);
+        let answer = Arc::new(move |id, got| {
+            if let Some(process) = own.upgrade() {
+                process.tell(&ToSite::Net(Tell::Got { id, got }));
+            }
+        });
+        let keeper = Keeper::new(process.site.clone(), stores, speakers, answer);
+        let _ = process.keeper.set(keeper);
         process.tell(&ToSite::Start(settings));
         let own = Arc::downgrade(&process);
         std::thread::Builder::new()
@@ -180,9 +213,82 @@ impl Process {
         lock(&self.tenants).of.insert(engine, tenant);
     }
 
-    pub fn command(&self, engine: u64, command: EngineCommand) -> bool {
+    pub fn command(&self, engine: u64, mut command: EngineCommand) -> bool {
         let tab = engine;
+        match &mut command {
+            EngineCommand::FilesChosen(_, files)
+            | EngineCommand::FileDrag { files, .. }
+            | EngineCommand::FrameDrag { files, .. } => self.lend(files),
+            EngineCommand::SetSessionStorage(storage) => {
+                *storage = storage.part(|key| self.stores(key));
+            }
+            _ => {}
+        }
         self.tell(&ToSite::Command { tab, command })
+    }
+
+    /// Whether the area `key` of a tab's `sessionStorage` is its site's.
+    pub fn stores(&self, key: &str) -> bool {
+        // (The origin, and maybe where its frame is.)
+        let origin = key.split(' ').next().unwrap_or_default();
+        origin != "null" && guard::speaks_for(&self.site, origin)
+    }
+
+    /// The process gets names for these files instead of their paths.
+    fn lend(&self, files: &mut [SelectedFile]) {
+        let mut lent = lock(&self.lent);
+        for file in files.iter_mut().filter(|f| f.data.is_none()) {
+            if file.path.as_os_str().is_empty() || file.is_lent() {
+                continue;
+            }
+            let known = lent.iter().position(|path| *path == file.path);
+            let number = known.unwrap_or_else(|| {
+                lent.push(file.path.clone());
+                lent.len() - 1
+            });
+            file.path = PathBuf::from(format!("{LENT}{number}"));
+        }
+    }
+
+    /// The file with this name.
+    fn lent(&self, name: &Url) -> Option<PathBuf> {
+        let number: usize = name.as_str().strip_prefix(LENT)?.parse().ok()?;
+        lock(&self.lent).get(number).cloned()
+    }
+
+    /// A document of `origin` is or may be there.
+    pub fn knows(&self, origin: &str) -> bool {
+        guard::speaks_for(&self.site, origin)
+            || (self.all().iter())
+                .filter_map(|(_, t)| t.address())
+                .any(|url| url.origin().ascii_serialization() == origin)
+    }
+
+    /// Whether a document of its may ask this, in the name of `origin`.
+    pub fn asks(&self, prompt: &PermissionPrompt, origin: Option<&String>) -> bool {
+        prompt.id >> 32 == u64::from(self.number)
+            && origin == Some(&prompt.origin)
+            && self.knows(&prompt.origin)
+    }
+
+    /// Have it store everything; [`Self::has_finished`] waits for that.
+    pub fn finish(&self) {
+        *lock(&self.finished.0) = false;
+        self.tell(&ToSite::Finish);
+    }
+
+    pub fn has_finished(&self, until: Instant) -> bool {
+        let mut done = lock(&self.finished.0);
+        while !*done {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.is_over() {
+                return false;
+            }
+            let left = left.min(Duration::from_millis(100));
+            let waited = self.finished.1.wait_timeout(done, left);
+            done = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+        true
     }
 
     /// The engine's tab goes on elsewhere, or not at all.
@@ -211,9 +317,28 @@ impl Process {
     fn heard(self: &Arc<Process>, message: FromSite) -> bool {
         match message {
             FromSite::Event { tab, event } => {
-                if !guard::may_say(&self.site, &event) {
-                    return false;
-                }
+                let event = match event {
+                    // (Nobody but the user can have dropped it there.)
+                    EngineEvent::OpenUrl {
+                        url,
+                        disposition,
+                        initiator: Initiator::Browser,
+                        ..
+                    } if url.as_str().starts_with(LENT) => {
+                        let path = self.lent(&url);
+                        let Some(url) = path.and_then(|p| Url::from_file_path(p).ok()) else {
+                            return false;
+                        };
+                        EngineEvent::OpenUrl {
+                            url,
+                            disposition,
+                            post: None,
+                            initiator: Initiator::Browser,
+                        }
+                    }
+                    event if !guard::may_say(&self.site, &event) => return false,
+                    event => event,
+                };
                 if let Some(tenant) = self.tenant(tab) {
                     tenant.event(self, tab, event);
                 }
@@ -230,6 +355,19 @@ impl Process {
                 }
             }
             FromSite::Net(ask) => self.asked(ask),
+            FromSite::Session { tab, key, steps } => {
+                if !self.stores(&key) {
+                    return false;
+                }
+                let route = self.tenant(tab).and_then(|t| t.route());
+                if let Some(route) = route {
+                    route.stored(&key, steps);
+                }
+            }
+            FromSite::Finished => {
+                *lock(&self.finished.0) = true;
+                self.finished.1.notify_all();
+            }
             FromSite::Word(word) => {
                 let Some(sites) = self.sites.upgrade() else {
                     return false;
@@ -253,6 +391,17 @@ impl Process {
         let Some(network) = self.network.get() else {
             return;
         };
+        if let Ask::Want { id, want } = ask {
+            if let Some(keeper) = self.keeper.get() {
+                keeper.wanted(id, want);
+            }
+            return;
+        }
+        if let Ask::Fetch { id, request } = &ask
+            && request.url.scheme() == "lumen-file"
+        {
+            return self.read_lent(network, *id, &request.url);
+        }
         if let Ask::Fetch { id, request } = &ask
             && request.destination == Destination::Document
         {
@@ -276,6 +425,30 @@ impl Process {
         let tenants = lock(&self.tenants);
         let all = tenants.of.iter();
         all.map(|(e, t)| (*e, Arc::clone(t))).collect()
+    }
+
+    fn read_lent(self: &Arc<Process>, network: &Network, id: u64, name: &Url) {
+        let refused = || lumen_common::Error::Blocked(guard::REFUSED.to_owned());
+        let Some(path) = self.lent(name) else {
+            return network.answer(id, Err(refused()), None);
+        };
+        let (own, url) = (Arc::downgrade(self), name.clone());
+        let _ = std::thread::Builder::new()
+            .name("lumen-lend".to_owned())
+            .stack_size(256 << 10)
+            .spawn(move || {
+                let file = std::fs::read(path).map(|body| Response {
+                    url,
+                    status: 200,
+                    headers: Vec::new(),
+                    body,
+                    tainting: Tainting::Basic,
+                });
+                let file = file.map_err(|e| lumen_common::Error::Other(e.kind().to_string()));
+                if let Some(network) = own.upgrade().as_ref().and_then(|p| p.network()) {
+                    network.answer(id, file, None);
+                }
+            });
     }
 
     /// Whether the document at `url` is here, or somebody fetches it, for the

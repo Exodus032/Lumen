@@ -398,6 +398,8 @@ pub(crate) fn install_with<'js>(
                 };
                 let engine = state.borrow().engine.clone();
                 Module::validate(&engine, &bytes).is_ok()
+                    || crate::wasm_atomics::lowered(&bytes)
+                        .is_some_and(|plain| Module::validate(&engine, &plain).is_ok())
             })?,
         )?;
     }
@@ -780,10 +782,19 @@ pub(crate) fn install_with<'js>(
 
 // --- handles -----------------------------------------------------------------
 
+fn new_module(engine: &Engine, bytes: &[u8]) -> std::result::Result<Module, String> {
+    Module::new(engine, bytes)
+        .or_else(|e| match crate::wasm_atomics::lowered(bytes) {
+            Some(plain) => Module::new(engine, &plain),
+            None => Err(e),
+        })
+        .map_err(|e| e.to_string())
+}
+
 fn compile(engine: &Engine, bytes: Vec<u8>) -> Outcome {
     let compiled = match start_as_export(&bytes) {
         Some((bytes, name)) => {
-            let module = Module::new(engine, &bytes).map_err(|e| e.to_string())?;
+            let module = new_module(engine, &bytes)?;
             match module.get_export(&name) {
                 Some(ExternType::Func(ty)) if ty.params().is_empty() && ty.results().is_empty() => {
                 }
@@ -791,10 +802,7 @@ fn compile(engine: &Engine, bytes: Vec<u8>) -> Outcome {
             }
             (module, Some(name))
         }
-        None => (
-            Module::new(engine, &bytes).map_err(|e| e.to_string())?,
-            None,
-        ),
+        None => (new_module(engine, &bytes)?, None),
     };
     Ok(compiled)
 }

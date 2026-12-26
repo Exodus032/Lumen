@@ -184,6 +184,46 @@ fn a_player_nobody_sees_rests_and_goes_on() {
     }
 }
 
+/// A loop nobody sees needs no decoder, however short it is; seen again it
+/// goes on.
+#[test]
+fn an_unseen_loop_rests_from_lap_to_lap() {
+    for name in ["tiny.mp4", "tiny-vp9-opus.webm"] {
+        let mut player = load(name);
+        player.set_volume(0.0, true);
+        player.set_visible(false);
+        player.play();
+        let mut progress = Progress::new();
+        let (mut laps, mut decoded, mut rested) = (0, 0, 0);
+        while rested < 3 {
+            progress.check(&player);
+            let events = player.take_events();
+            if events.contains(&PlayerEvent::Ended) {
+                laps += 1;
+                assert!(laps < 30, "{name} never rests");
+                let now = player.state().frames_decoded;
+                rested += u32::from(laps > 1 && now == decoded);
+                decoded = now;
+                player.seek(0.0);
+                player.play();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        player.set_visible(true);
+        let before = player.state().frames_presented;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while player.state().frames_presented < before + 2 {
+            assert!(Instant::now() < deadline, "{name} stays asleep");
+            let _ = player.surface().current_frame();
+            if player.take_events().contains(&PlayerEvent::Ended) {
+                player.seek(0.0);
+                player.play();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 /// Far from the viewport a video that rests keeps no picture; who asks for it
 /// gets it back.
 #[test]
@@ -451,4 +491,85 @@ fn undecodable_video_fails_and_unknown_video_is_ignored() {
     // Nothing but the sound is asked for.
     let mut player = open("hevc-422-aac.mp4", false);
     events_until(&mut player, |e| *e == PlayerEvent::Ended);
+}
+
+/// What `MediaRecorder` writes: clusters of unknown size, no duration, no
+/// index. Chromium knows how long such a file is once it has read all of it
+/// to play or to seek, and at once if that is under five seconds.
+#[test]
+fn recordings_play_and_seek_and_learn_their_duration() {
+    let _ = lumen_media::MediaEngine::new().media_foundation_available();
+    let whole = fixture("recorded.webm");
+    let open = |data: Vec<u8>| {
+        let fetcher = Arc::new(FixtureFetcher {
+            data,
+            calls: Mutex::new(0),
+        });
+        let url = lumen_common::Url::parse("http://127.0.0.1:8137/recorded.webm").expect("url");
+        let mut request = Request::get(url, Destination::Other);
+        request.cache = CacheMode::NoStore;
+        Player::open(request, fetcher, true, None)
+    };
+    let durations = |events: &[PlayerEvent]| -> Vec<f64> {
+        let durations = events.iter().filter_map(|event| match event {
+            PlayerEvent::Duration(seconds) => Some(*seconds),
+            _ => None,
+        });
+        durations.collect()
+    };
+    let seeked = |event: &PlayerEvent| *event == PlayerEvent::Seeked;
+
+    let mut player = open(whole.clone());
+    let ready = |event: &PlayerEvent| matches!(event, PlayerEvent::Duration(_));
+    let events = events_until(&mut player, ready);
+    assert_eq!(durations(&events), [f64::INFINITY]);
+    // Into the middle of the only cluster, there and back.
+    for target in [4.0, 1.0, 5.0] {
+        player.seek(target);
+        let events = events_until(&mut player, seeked);
+        assert_eq!(player.current_time(), target);
+        assert!(player.surface().current_frame().is_some());
+        for duration in durations(&events) {
+            assert!((5.9..6.1).contains(&duration), "{duration}");
+        }
+    }
+    assert!((5.9..6.1).contains(&player.state().duration));
+
+    // Half of it, as if the connection had ended.
+    let mut player = open(whole[..whole.len() / 2].to_vec());
+    let events = events_until(&mut player, ready);
+    let first = durations(&events)[0];
+    assert!((1.0..5.0).contains(&first), "{first}");
+    player.set_volume(0.0, true);
+    player.play();
+    events_until(&mut player, |event| *event == PlayerEvent::Ended);
+}
+
+/// Fragments played as an ordinary file say how long they are before they
+/// play: by the index at the end, or because there are few.
+#[test]
+fn files_of_fragments_have_a_duration() {
+    let whole = fixture("tiny-frag-av.mp4");
+    let index = whole.windows(4).rposition(|w| w == b"mfra").unwrap() - 4;
+    for data in [whole.clone(), whole[..index].to_vec()] {
+        let fetcher = Arc::new(FixtureFetcher {
+            data,
+            calls: Mutex::new(0),
+        });
+        let url = lumen_common::Url::parse("http://127.0.0.1:8137/a.mp4").expect("url");
+        let mut request = Request::get(url, Destination::Other);
+        request.cache = CacheMode::NoStore;
+        let mut player = Player::open(request, fetcher, true, None);
+        let ready = |event: &PlayerEvent| matches!(event, PlayerEvent::Duration(_));
+        let events = events_until(&mut player, ready);
+        let durations = events.iter().filter_map(|event| match event {
+            PlayerEvent::Duration(seconds) => Some(*seconds),
+            _ => None,
+        });
+        let durations: Vec<f64> = durations.collect();
+        assert!(
+            durations.iter().all(|d| (1.9..2.1).contains(d)),
+            "{durations:?}"
+        );
+    }
 }

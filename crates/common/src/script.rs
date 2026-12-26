@@ -247,6 +247,12 @@ pub trait ScriptService: Send + Sync {
         let _ = origin;
         false
     }
+
+    /// Where the profile keeps what its sites store, for their own processes:
+    /// this one leaves it to them from now on (`None`: nothing is kept).
+    fn hand_over(&self) -> Option<crate::disk::Stores> {
+        None
+    }
 }
 
 /// One child browsing context as script sees it (`window.frames`, named
@@ -389,6 +395,10 @@ pub enum MediaControl {
     ToggleFullscreen,
     /// Show the next caption track; none after the last.
     NextCaptions,
+    /// The next of the usual speeds; the slowest after the fastest.
+    NextSpeed,
+    /// Into a window of its own, or back.
+    TogglePicture,
 }
 
 /// A `postMessage` to another window: its data as the script engine wrote
@@ -532,6 +542,23 @@ pub trait ScriptHost {
     fn overflow_size(&mut self, node: NodeId) -> Option<Size> {
         let _ = node;
         None
+    }
+
+    /// The sizes of the boxes of `nodes`, laid out now, for resize observers.
+    fn box_sizes(&mut self, nodes: &[NodeId]) -> Vec<crate::sight::BoxSizes> {
+        vec![Default::default(); nodes.len()]
+    }
+
+    /// How the targets of `query` show in the layout there is, for
+    /// intersection observers.
+    fn sights(&mut self, query: &crate::sight::SightQuery<'_>) -> Vec<crate::sight::Sight> {
+        vec![Default::default(); query.targets.len()]
+    }
+
+    /// Numbers that change with every layout, and whenever a box may show
+    /// elsewhere (layout, scrolling, transforms, clips, the frame's place).
+    fn geometry_epochs(&self) -> (u64, u64) {
+        (0, 0)
     }
 
     /// `Element.animate()`: run or change an animation.
@@ -835,6 +862,19 @@ pub trait ScriptHost {
     /// end. The answer is [`ScriptContext::pointer_lock`].
     fn lock_pointer(&mut self, _node: Option<NodeId>, _unadjusted: bool) {}
 
+    /// `requestFullscreen()` of `node`, or its end. `true`: the answer comes
+    /// with [`ScriptContext::fullscreen`]; else it just is so.
+    fn ask_fullscreen(&mut self, _node: Option<NodeId>) -> bool {
+        false
+    }
+
+    /// `requestPictureInPicture()` of the video `node`, or its end. The
+    /// answer is [`ScriptContext::picture_in_picture`]; `false`: there is no
+    /// picture to show.
+    fn picture_in_picture(&mut self, _node: Option<NodeId>) -> bool {
+        false
+    }
+
     /// First paints of elements with `elementtiming` are wanted from now on
     /// (those until the first input always).
     fn observe_element_paints(&mut self) {}
@@ -1078,6 +1118,13 @@ pub trait ScriptHost {
     /// source and later dispatches `load`/`error` to `element` like for a
     /// connected image. Default: images are not loaded (test hosts).
     fn detached_image_changed(&mut self, element: NodeId) {
+        let _ = element;
+    }
+
+    /// The disconnected `<video>` or `<audio>` `element` got `<source>`
+    /// children, which the change log does not report either: the host calls
+    /// [`ScriptContext::media_inserted`] as for a connected one.
+    fn detached_sources(&mut self, element: NodeId) {
         let _ = element;
     }
 
@@ -1845,16 +1892,52 @@ pub trait ScriptContext {
         let _ = selection;
     }
 
-    /// A layout pass changed box geometry: resize/intersection observers
-    /// check their targets in the next animation frame (sizes also change
-    /// without script, e.g. when a stylesheet or font arrives).
+    /// A layout pass changed box geometry (also without script, e.g. when a
+    /// stylesheet or font arrives).
     fn layout_changed(&mut self) {}
+
+    /// When resize observers (if `sizes`) and intersection observers (if
+    /// `sights`) have to look at their targets (`None`: nothing they see
+    /// changed). `paints`: a frame is coming.
+    fn observers_due(&self, paints: bool, sizes: bool, sights: bool) -> Option<Instant> {
+        let _ = (paints, sizes, sights);
+        None
+    }
+
+    /// Whether intersection observers have targets, and whether what covers
+    /// them matters.
+    fn watches_places(&self) -> (bool, bool) {
+        (false, false)
+    }
+
+    /// Between layout and paint: tell resize observers, in rounds of deeper
+    /// and deeper targets as their callbacks change the layout.
+    fn observe_sizes(&mut self) {}
+
+    /// Look at the targets of intersection observers in the final layout of
+    /// a frame ([`Self::deliver_sights`] tells them).
+    fn observe_sights(&mut self) {}
+
+    /// They saw something they have to be told, in a task of its own.
+    fn has_sights(&self) -> bool {
+        false
+    }
+
+    /// Run the callbacks of intersection observers.
+    fn deliver_sights(&mut self) {}
 
     /// The document changed and may have SVG animations.
     fn smil_changed(&mut self) {}
 
     /// The pointer is locked now, or no more or not.
     fn pointer_lock(&mut self, _locked: bool) {}
+
+    /// The page has the whole screen now, or no longer. `frame`: something in
+    /// this frame of it has.
+    fn fullscreen(&mut self, _on: bool, _frame: Option<NodeId>) {}
+
+    /// News of the window with the video.
+    fn picture_in_picture(&mut self, _news: crate::msg::PictureInPictureNews) {}
 
     /// Entries for performance observers (the host is not borrowed).
     fn vitals(&mut self, entries: Vec<Vital>) {

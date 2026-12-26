@@ -143,6 +143,7 @@ mod mstream;
 mod muted;
 mod natives;
 mod net;
+mod observe;
 mod offsets;
 mod pac;
 mod permissions;
@@ -164,6 +165,7 @@ mod vitals;
 mod wasm;
 #[allow(unsafe_code)]
 mod wasm_abi;
+mod wasm_atomics;
 mod wc;
 /// Windows CNG backend (`bcrypt.dll`): the crate's crypto `unsafe` island.
 #[allow(unsafe_code)]
@@ -324,6 +326,12 @@ impl ScriptEngine {
         }
     }
 
+    /// The build compiled scripts are of, for a process that cannot see it.
+    pub fn with_build(self, build: u64) -> ScriptEngine {
+        code_cache::set_build(build);
+        self
+    }
+
     /// Delete the compiled scripts kept on disk.
     pub fn clear_code_cache(&self) {
         code_cache::clear();
@@ -382,6 +390,17 @@ impl ScriptEngine {
 }
 
 impl ScriptService for ScriptEngine {
+    fn hand_over(&self) -> Option<lumen_common::disk::Stores> {
+        Some(lumen_common::disk::Stores {
+            permissions: self.permissions(),
+            devices: self.perms.devices.clone(),
+            storage: self.storage.dir(),
+            workers: self.service_workers.hand_over(),
+            code: code_cache::folder(),
+            build: code_cache::build(),
+        })
+    }
+
     fn create_context(
         &self,
         host: Rc<RefCell<dyn ScriptHost>>,

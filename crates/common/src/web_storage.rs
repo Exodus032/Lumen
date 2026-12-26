@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// What an origin may store in one area, in UTF-16 units of its keys and
 /// values (Chrome's 10 MiB).
@@ -39,6 +39,8 @@ pub struct Area {
     items: BTreeMap<String, String>,
     bytes: usize,
     units: usize,
+    /// The changes, while somebody wants to hear of them.
+    journal: Option<Vec<Step>>,
 }
 
 impl Area {
@@ -71,6 +73,12 @@ impl Area {
         self.items.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 
+    fn note(&mut self, step: Step) {
+        if let Some(journal) = &mut self.journal {
+            journal.push(step);
+        }
+    }
+
     pub fn set(&mut self, key: &str, value: &str) -> Result<Change, QuotaExceeded> {
         let old = self.items.get(key);
         if old.is_some_and(|old| old == value) {
@@ -86,6 +94,7 @@ impl Area {
         }
         self.units = total;
         self.bytes = self.bytes - old_bytes + key.len() + value.len();
+        self.note(Step::Set(key.to_owned(), value.to_owned()));
         let previous = self.items.insert(key.to_owned(), value.to_owned());
         Ok(Change::Changed(previous))
     }
@@ -95,13 +104,21 @@ impl Area {
         let value = self.items.remove(key)?;
         self.bytes -= key.len() + value.len();
         self.units -= units(key) + units(&value);
+        self.note(Step::Remove(key.to_owned()));
         Some(value)
     }
 
     /// Whether there was anything to clear.
     pub fn clear(&mut self) -> bool {
         let had = !self.is_empty();
-        *self = Area::default();
+        let journal = self.journal.take();
+        *self = Area {
+            journal,
+            ..Area::default()
+        };
+        if had {
+            self.note(Step::Clear);
+        }
         had
     }
 }
@@ -116,7 +133,19 @@ struct Inner {
     /// By [`SessionStorage`]'s keys: the origin and, in a third-party frame,
     /// where it is. Never an opaque origin's.
     areas: Mutex<HashMap<String, Arc<Area>>>,
+    watcher: OnceLock<Watcher>,
 }
+
+/// One change of an area.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    Set(String, String),
+    Remove(String),
+    Clear,
+}
+
+/// Hears which area changed and how.
+pub type Watcher = Box<dyn Fn(&str, Vec<Step>) + Send + Sync>;
 
 impl Default for SessionStorage {
     fn default() -> SessionStorage {
@@ -142,6 +171,7 @@ impl SessionStorage {
         SessionStorage(Arc::new(Inner {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             areas: Mutex::new(areas),
+            watcher: OnceLock::new(),
         }))
     }
 
@@ -181,7 +211,42 @@ impl SessionStorage {
             areas.insert(key.to_owned(), Arc::default());
         }
         let area = Arc::make_mut(areas.get_mut(key).expect("inserted above"));
-        f(area)
+        let watcher = self.0.watcher.get();
+        area.journal = watcher.map(|_| Vec::new());
+        let out = f(area);
+        if let (Some(watcher), Some(steps)) = (watcher, area.journal.take())
+            && !steps.is_empty()
+        {
+            // (With the lock: the changes are told in their order.)
+            watcher(key, steps);
+        }
+        out
+    }
+
+    /// Hear of every later change (only the first who asks). `watcher` must
+    /// not look into the storage.
+    pub fn watch(&self, watcher: Watcher) {
+        let _ = self.0.watcher.set(watcher);
+    }
+
+    /// Repeat the changes that were made to a copy elsewhere.
+    pub fn follow(&self, key: &str, steps: Vec<Step>) {
+        self.write(key, |area| {
+            for step in steps {
+                match step {
+                    Step::Set(key, value) => drop(area.set(&key, &value)),
+                    Step::Remove(key) => drop(area.remove(&key)),
+                    Step::Clear => drop(area.clear()),
+                }
+            }
+        });
+    }
+
+    /// Another one with the areas that `keep` chooses by their keys.
+    pub fn part(&self, keep: impl Fn(&str) -> bool) -> SessionStorage {
+        let areas = self.lock();
+        let part = areas.iter().filter(|(key, _)| keep(key));
+        SessionStorage::with(part.map(|(k, a)| (k.clone(), Arc::clone(a))).collect())
     }
 
     /// Append the areas to `out`, for [`SessionStorage::decode`].

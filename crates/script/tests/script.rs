@@ -69,20 +69,44 @@ fn document_all_is_an_htmldda_object() {
 #[test]
 fn fullscreen_api_tracks_the_element_and_fires_changes() {
     let mut f = fixture();
-    f.run("window.__fs = 0; document.addEventListener('fullscreenchange', () => window.__fs++);");
+    f.run(
+        "window.said = []; const a = document.getElementById('a');
+         for (const type of ['fullscreenchange', 'fullscreenerror'])
+           document.addEventListener(type, e => said.push([type, e.target.id, e.isTrusted, document.fullscreenElement?.id].join(' ')));
+         window.ask = () => a.requestFullscreen().then(() => said.push('resolved'), e => said.push(e.name + ': ' + e.message));
+         window.told = () => said.splice(0).join();",
+    );
     assert_eq!(f.eval("document.fullscreenEnabled"), "true");
-    assert_eq!(f.eval("document.fullscreenElement"), "null");
+    f.run("ask()");
+    f.ctx.run_pending(Instant::now());
+    f.ctx.run_pending(Instant::now());
     assert_eq!(
-        f.eval("(document.getElementById('a').requestFullscreen(), document.fullscreenElement.id)"),
-        "a"
+        f.eval("told()"),
+        "TypeError: Permissions check failed,fullscreenerror a true "
     );
-    assert_eq!(
-        f.eval("document.getElementById('a').requestFullscreen() instanceof Promise"),
-        "true"
-    );
-    f.eval("document.exitFullscreen()");
-    assert_eq!(f.eval("document.fullscreenElement"), "null");
-    assert_eq!(f.eval("window.__fs"), "2");
+    let a = f.host.borrow().doc.element_by_id("a").expect("a");
+    let press = DomEvent {
+        event_type: "mousedown",
+        ..click(a)
+    };
+    f.ctx.dispatch_event(EventTarget::Node(a), &press);
+    // The page waits for the browser.
+    f.host.borrow_mut().fullscreen_waits = true;
+    f.run("ask()");
+    assert_eq!(f.eval("told() + document.fullscreenElement"), "null");
+    f.ctx.fullscreen(true, None);
+    assert_eq!(f.eval("told()"), "fullscreenchange a true a,resolved");
+    f.run("document.exitFullscreen().then(() => said.push('left'))");
+    assert_eq!(f.eval("told()"), "");
+    f.ctx.fullscreen(false, None);
+    assert_eq!(f.eval("told()"), "fullscreenchange a true ,left");
+    // Something in a frame has it.
+    f.ctx.fullscreen(true, Some(a));
+    assert_eq!(f.eval("told()"), "fullscreenchange a true a");
+    f.ctx.fullscreen(false, None);
+    f.run("told(); ask()");
+    f.ctx.fullscreen(false, None);
+    assert_eq!(f.eval("told()"), "TypeError: Permissions check failed");
 }
 
 #[test]
@@ -1274,72 +1298,6 @@ fn stripped_function_source_is_fetched_again_and_verified() {
         f.eval("answer.toString()");
         assert_eq!(urls().len(), fetches, "{body:?}");
     }
-}
-
-/// Intersection observers report every target in the first rendering update
-/// after `observe`, then only changes: here after scrolling.
-#[test]
-fn intersection_observer_entries_for_visible_offscreen_and_scrolled_targets() {
-    let mut f = fixture();
-    f.run(
-        "var log = [];\n\
-         for (var i = 0; i < 40; i++) document.body.appendChild(document.createElement('p'));\n\
-         var far = document.body.appendChild(document.createElement('div')); far.id = 'far';\n\
-         var io = new IntersectionObserver(function (entries, o) {\n\
-           if (o !== io || this !== io) throw new Error('observer');\n\
-           for (var e of entries) log.push(e.target.id + ' ' + e.isIntersecting + ' ' + e.intersectionRatio + ' ' + e.boundingClientRect.top + ' ' + e.rootBounds.height);\n\
-         }, { threshold: [0, 0.5] });\n\
-         io.observe(document.getElementById('a')); io.observe(far); io.observe(far);",
-    );
-    assert!(f.errors().is_empty(), "{:?}", f.errors());
-    assert_eq!(f.eval("log.length"), "0");
-    assert!(f.ctx.wants_animation_frame());
-    f.ctx.run_animation_frame(16.0);
-    let far_top = f.eval("far.getBoundingClientRect().top");
-    assert_eq!(
-        f.eval("log.join('|')"),
-        format!("a true 1 80 600|far false 0 {far_top} 600")
-    );
-    // Nothing changed: no new entries, and no more frames wanted.
-    assert!(!f.ctx.wants_animation_frame());
-    f.ctx.run_animation_frame(32.0);
-    assert_eq!(f.eval("log.length"), "2");
-    // Scroll the far target to the viewport's top half.
-    let y: f32 = far_top.parse().unwrap();
-    f.host.borrow_mut().viewport.scroll = Point::new(0.0, y - 100.0);
-    f.ctx.dispatch_event(
-        EventTarget::Node(NodeId::ROOT),
-        &DomEvent::simple("scroll", true, false),
-    );
-    assert!(f.ctx.wants_animation_frame());
-    f.ctx.run_animation_frame(48.0);
-    assert_eq!(
-        f.eval("log.slice(2).join('|')"),
-        format!("a false 0 {} 600|far true 1 100 600", 80.0 - (y - 100.0))
-    );
-    assert_eq!(
-        f.eval("io.thresholds + ' ' + io.rootMargin + ' ' + io.root + ' ' + (log.length, io.takeRecords().length)"),
-        "0,0.5 0px 0px 0px 0px null 0"
-    );
-    f.run("io.disconnect(); new IntersectionObserver(() => {}, { rootMargin: '10px 5%' }).rootMargin === '10px 5% 10px 5%' || console.error('margin');");
-    f.run("try { new IntersectionObserver(() => {}, { threshold: 2 }); } catch (e) { console.log(e.name); }");
-    assert_eq!(f.host.borrow().logs().last().unwrap(), "RangeError");
-    assert!(f.errors().is_empty(), "{:?}", f.errors());
-}
-
-/// An observer rooted at a shadow host sees the targets in its shadow tree
-/// (reddit's scrollbox hides its scroll shadows this way).
-#[test]
-fn intersection_observer_root_contains_its_shadow_tree() {
-    let mut f = fixture();
-    f.run(
-        "var log = []; var host = document.getElementById('a');\n\
-         var t = host.attachShadow({ mode: 'open' }).appendChild(document.createElement('div')); t.id = 't';\n\
-         new IntersectionObserver(es => { for (const e of es) log.push(e.target.id + ' ' + e.isIntersecting); }, { root: host, rootMargin: '2000px' }).observe(t);",
-    );
-    assert!(f.errors().is_empty(), "{:?}", f.errors());
-    f.ctx.run_animation_frame(16.0);
-    assert_eq!(f.eval("log.join('|')"), "t true");
 }
 
 /// A handler accessor copied onto the window (Fox News' scripts) does not

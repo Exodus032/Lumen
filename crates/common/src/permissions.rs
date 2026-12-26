@@ -244,9 +244,15 @@ pub enum SiteEvent {
     },
 }
 
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+/// The numbers of [`next_id`] begin at `first` in this process.
+pub fn number_from(first: u64) {
+    NEXT.store(first.max(1), Ordering::Relaxed);
+}
+
 /// A process-unique id for prompts and notifications.
 pub fn next_id() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -319,6 +325,15 @@ pub struct PermissionStore {
     listeners: Mutex<Vec<Listener>>,
     /// Unix seconds for tests (0 = the real clock).
     now_override: AtomicU64,
+    /// Another process decides, for an incognito profile or not.
+    elsewhere: Option<(Arc<dyn Decisions>, bool)>,
+}
+
+/// Permission decisions made in another process.
+pub trait Decisions: Send + Sync {
+    fn state(&self, origin: &str, name: PermissionName) -> PermissionState;
+    /// See [`PermissionStore::answer`].
+    fn answer(&self, origin: &str, names: &[PermissionName], answer: Answer);
 }
 
 impl std::fmt::Debug for PermissionStore {
@@ -335,6 +350,7 @@ impl Default for PermissionStore {
             parent: None,
             listeners: Mutex::default(),
             now_override: AtomicU64::new(0),
+            elsewhere: None,
         }
     }
 }
@@ -400,10 +416,23 @@ impl PermissionStore {
         })
     }
 
+    /// Of a process that does not decide itself. What changes, it learns by
+    /// [`Self::tell`].
+    pub fn elsewhere(decisions: Arc<dyn Decisions>, incognito: bool) -> Arc<PermissionStore> {
+        Arc::new(PermissionStore {
+            elsewhere: Some((decisions, incognito)),
+            ..PermissionStore::default()
+        })
+    }
+
+    pub fn tell(&self, event: &SiteEvent) {
+        self.notify(event);
+    }
+
     /// An incognito profile's store (notification requests are denied
     /// there without a prompt, as in Chrome).
     pub fn is_incognito(&self) -> bool {
-        self.parent.is_some()
+        self.parent.is_some() || self.elsewhere.as_ref().is_some_and(|(_, private)| *private)
     }
 
     /// Pin the clock (unix seconds) for embargo tests.
@@ -454,6 +483,9 @@ impl PermissionStore {
 
     /// The current state of `name` for `origin`.
     pub fn state(&self, origin: &str, name: PermissionName) -> PermissionState {
+        if let Some((decisions, _)) = &self.elsewhere {
+            return decisions.state(origin, name);
+        }
         let now = self.now();
         {
             let inner = self.lock();
@@ -488,6 +520,9 @@ impl PermissionStore {
     /// Record the answer to prompt `request` for `names` of `origin` and
     /// tell every document of the origin.
     pub fn answer(&self, origin: &str, names: &[PermissionName], answer: Answer, request: u64) {
+        if let Some((decisions, _)) = &self.elsewhere {
+            return decisions.answer(origin, names, answer);
+        }
         let now = self.now();
         let mut dismissed = None;
         {

@@ -12,9 +12,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use lumen_common::autofill::AutofillEvent;
-use lumen_common::display::{FrameBufferMut, ListDamage, RasterParams};
+use lumen_common::display::{FrameBufferMut, RasterParams};
 use lumen_common::geom::{Point, Rect};
 use lumen_common::msg::*;
+use lumen_common::permissions::PermissionName;
 use lumen_common::security::Sandbox;
 use lumen_common::style::Color;
 use lumen_common::{Error, Origin, Url};
@@ -258,6 +259,25 @@ pub fn said(sites: &Arc<Sites>, from: &Arc<Process>, word: Word) -> bool {
                 nest.told(word);
             }
         }
+        Word::Placed { to, sight } => {
+            let nest = lock(&sites.windows).nests.get(&to).cloned();
+            if let Some(nest) = nest.filter(|n| n.is_in(from)) {
+                let sight = sight.map(|sight| lumen_common::sight::FrameSight {
+                    // (The document around it is of another site.)
+                    same_origin: false,
+                    ..sight
+                });
+                nest.say(&Word::Placed { to, sight });
+            }
+        }
+        Word::Wants { frame, .. } => {
+            let nest = lock(&sites.windows).nests.get(&frame).cloned();
+            if let Some(nest) = nest.filter(|n| n.runs_on(from))
+                && let Some(around) = nest.around.upgrade()
+            {
+                say(&around, &word);
+            }
+        }
         Word::Committed { frame, url, origin } => {
             let nest = lock(&sites.windows).nests.get(&frame).cloned();
             if let Some(nest) = nest.filter(|n| n.runs_on(from)) {
@@ -377,6 +397,7 @@ fn begin(sites: &Arc<Sites>, from: &Arc<Process>, number: u64, mut start: FrameS
             document: None,
             going: None,
             url: None,
+            origin: None,
             scroll: Point::ZERO,
             view: None,
             choosers: Vec::new(),
@@ -398,6 +419,8 @@ struct State {
     /// Where the frame has sent itself.
     going: Option<Url>,
     url: Option<Url>,
+    /// … and origin of the document it shows.
+    origin: Option<Origin>,
     scroll: Point,
     view: Option<Arc<View>>,
     /// Open file choosers of this frame.
@@ -463,6 +486,9 @@ impl Nest {
         state.scroll = Point::ZERO;
         for command in state.standing.clone() {
             process.command(engine, command);
+        }
+        if let Some(storage) = self.route.upgrade().and_then(|r| r.storage()) {
+            process.command(engine, EngineCommand::SetSessionStorage(storage));
         }
         process.command(
             engine,
@@ -569,6 +595,7 @@ impl Nest {
             | EngineCommand::Wake
             | EngineCommand::WindowLeft
             | EngineCommand::PointerLock(_)
+            | EngineCommand::Fullscreen(_)
             | EngineCommand::FocusEdge { .. }
             | EngineCommand::StopFind => {}
             EngineCommand::ContextMessage {
@@ -641,6 +668,16 @@ impl Nest {
         state.choosers.len() < before
     }
 
+    /// Whether the document has the feature `name` by the policies around it.
+    fn has(&self, name: &str) -> bool {
+        let state = lock(&self.state);
+        let (Some(origin), Some(url)) = (&state.origin, &state.url) else {
+            return false;
+        };
+        let policy = state.start.container.policy(origin, url, None);
+        policy.allows_feature(name) == Some(true)
+    }
+
     fn say(&self, word: &Word) {
         let seat = lock(&self.state).seat.clone();
         if let Some((process, _)) = seat {
@@ -675,7 +712,11 @@ impl Nest {
             true => Url::parse(&origin.ascii_serialization()).ok(),
             false => None,
         };
-        lock(&self.state).url = Some(url);
+        {
+            let mut state = lock(&self.state);
+            state.url = Some(url);
+            state.origin = Some(origin.clone());
+        }
         if let Some(around) = self.around.upgrade() {
             let word = Word::Committed {
                 frame: self.frame,
@@ -760,15 +801,15 @@ impl Nest {
         view.draw(target, &params, under)
     }
 
-    /// `part` of what the frame shows is different.
-    fn repaint(&self, part: Option<Rect>) {
+    /// `parts` of what the frame shows is different.
+    fn repaint(&self, parts: Option<&[Rect]>) {
         let Some(route) = self.route.upgrade() else {
             return;
         };
         let Some(sites) = self.sites.upgrade() else {
             return;
         };
-        if route.repaint(self.frame, part) {
+        if route.repaint(self.frame, parts) {
             return;
         }
         // In a frame of another process itself.
@@ -777,7 +818,7 @@ impl Nest {
             let view = lock(&nest.state).view.clone();
             if nest.route.ptr_eq(&self.route)
                 && !std::ptr::eq(Arc::as_ptr(&nest), self)
-                && view.is_some_and(|v| v.frame_changed(self.frame, part).is_some())
+                && view.is_some_and(|v| v.frame_changed(self.frame, parts).is_some())
             {
                 return nest.repaint(None);
             }
@@ -866,8 +907,22 @@ impl Tenant for Nest {
                 }
             }
             EngineEvent::HistoryUpdate { url, .. } => lock(&self.state).url = Some(url),
+            // (The page around it gives it the room.)
+            EngineEvent::Fullscreen(on) => {
+                if !on || self.has("fullscreen") {
+                    self.to_parent(event);
+                }
+            }
+            EngineEvent::PermissionPrompt(prompt) => {
+                let own = |name| self.speaks_as(name).as_ref() == Some(&prompt.origin);
+                let may = prompt.names.iter().all(|name| own(*name));
+                if may && from.asks(&prompt, Some(&prompt.origin)) {
+                    route.emit(EngineEvent::PermissionPrompt(prompt));
+                }
+            }
             EngineEvent::LoadFinished
             | EngineEvent::Stayed
+            | EngineEvent::Entered
             | EngineEvent::Guarded(_)
             | EngineEvent::AudioPlaying(_)
             | EngineEvent::DragOperation(_) => self.to_parent(event),
@@ -957,7 +1012,6 @@ impl Tenant for Nest {
             | EngineEvent::SetClipboard(_)
             | EngineEvent::ContextMenu(_)
             | EngineEvent::Download(_)
-            | EngineEvent::PermissionPrompt(_)
             | EngineEvent::Notification(_)
             | EngineEvent::HistoryTraverse(_)
             | EngineEvent::EvalResult(_) => route.emit(event),
@@ -995,7 +1049,8 @@ impl Tenant for Nest {
             let easel = Arc::clone(&from.easel);
             state.view = Some(View::new(TabId(engine), easel, Box::new(late), frames));
         }
-        let damage = look.damage;
+        // What of it can be seen, in px of the frame's viewport.
+        let parts = look.damage.settle(&look.backdrops, scroll);
         let seen = state.start.viewport;
         if let Some(view) = &state.view {
             view.changed(look);
@@ -1004,25 +1059,14 @@ impl Tenant for Nest {
             forget(before);
         }
         drop(state);
-        let part = match damage {
-            ListDamage::None => return,
-            ListDamage::Rect(rect) if !first => {
-                let rect = Rect::new(
-                    rect.x - scroll.x,
-                    rect.y - scroll.y,
-                    rect.width,
-                    rect.height,
-                );
-                let all = Rect::new(0.0, 0.0, seen.width, seen.height);
-                match rect.intersection(&all) {
-                    Some(part) => Some(part),
-                    None => return,
-                }
-            }
-            ListDamage::Fixed(rect) if !first => Some(rect),
-            _ => None,
+        let Some(mut parts) = parts.filter(|_| !first) else {
+            return self.repaint(None);
         };
-        self.repaint(part);
+        let all = Rect::new(0.0, 0.0, seen.width, seen.height);
+        parts.retain(|part| part.intersects(&all));
+        if !parts.is_empty() {
+            self.repaint(Some(&parts));
+        }
     }
 
     fn wants(&self, from: &Arc<Process>, engine: u64, url: &Url, id: u64) -> bool {
@@ -1062,6 +1106,13 @@ impl Tenant for Nest {
 
     fn address(&self) -> Option<Url> {
         Some(lock(&self.state).start.top.clone())
+    }
+
+    /// In the name of the page it is in, if that passed the permission on.
+    fn speaks_as(&self, name: PermissionName) -> Option<String> {
+        let top = lock(&self.state).start.top.clone();
+        let own = self.has(name.as_str());
+        lumen_common::permissions::origin_key(&top).filter(|_| own)
     }
 
     fn route(&self) -> Option<Arc<Route>> {

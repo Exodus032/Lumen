@@ -9,11 +9,16 @@ use lumen_common::net::Initiator;
 use lumen_common::prefs::Prefs;
 use lumen_common::script::{DragOperation, PostedMessage};
 use lumen_common::security::Sandbox;
+use lumen_common::sight::FrameSight;
 use lumen_common::style::Cursor;
 use lumen_common::{Url, a11y, display_capture};
 use lumen_page::abroad::{FrameStart, Window, Word};
 
+use lumen_common::permissions::SiteEvent;
+use lumen_common::web_storage::Step;
+
 use crate::fetch::{Ask, Tell};
+use crate::keep::Kept;
 use crate::paint::{News, Paint};
 use crate::wire::{Get, Malformed, Put, Result, Wire};
 use crate::{choice, plain, record};
@@ -45,6 +50,12 @@ pub enum ToSite {
     },
     /// From another process.
     Word(Word),
+    /// The user decided something about a site, or used a notification.
+    Site(SiteEvent),
+    /// The user clears what these origins stored (`None`: all).
+    Clear(Option<Vec<String>>),
+    /// Write everything that is still to be stored, and say so.
+    Finish,
 }
 choice!(ToSite {
     0 => Start(a),
@@ -56,6 +67,9 @@ choice!(ToSite {
     6 => Paint(a),
     7 => Frame { tab, start },
     8 => Word(a),
+    9 => Site(a),
+    10 => Clear(a),
+    11 => Finish,
 });
 
 /// A site's process → the browser.
@@ -70,6 +84,14 @@ pub enum FromSite {
     Opened(Box<Opened>),
     /// For another process.
     Word(Word),
+    /// The area `key` of the tab's `sessionStorage` has changed.
+    Session {
+        tab: u64,
+        key: String,
+        steps: Vec<Step>,
+    },
+    /// See [`ToSite::Finish`].
+    Finished,
 }
 choice!(FromSite {
     0 => Event { tab, event },
@@ -77,7 +99,10 @@ choice!(FromSite {
     2 => Paint(a),
     3 => Opened(a),
     4 => Word(a),
+    5 => Session { tab, key, steps },
+    6 => Finished,
 });
+choice!(Step { 0 => Set(a, b), 1 => Remove(a), 2 => Clear });
 
 record!(Window {
     id,
@@ -107,6 +132,14 @@ record!(FrameStart {
     creator,
     windows
 });
+record!(FrameSight {
+    scale,
+    offset,
+    clip,
+    tab,
+    same_origin,
+    clear
+});
 choice!(Word {
     0 => Start(a, b),
     1 => Command { to, command },
@@ -118,6 +151,8 @@ choice!(Word {
     7 => Home { frame, url },
     8 => Put(a),
     9 => Gone(a),
+    10 => Placed { to, sight },
+    11 => Wants { frame, wanted },
 });
 
 /// [`EngineEvent::OpenPopup`] with a number for its engine, one of this
@@ -150,12 +185,15 @@ pub struct Settings {
     pub incognito: bool,
     /// Its windows and frames are numbered from here on.
     pub first: u32,
+    /// What the browser keeps for it.
+    pub kept: Kept,
 }
 record!(Settings {
     prefs,
     scripts,
     incognito,
-    first
+    first,
+    kept
 });
 record!(Prefs {
     javascript,
@@ -186,6 +224,7 @@ stays!(
     Frame,
     SleepingWindow,
     OpenedWindow,
+    PictureInPicture,
     display_capture::Request,
     DisplayList,
     BodyStream
@@ -198,12 +237,19 @@ pub fn crosses(event: &EngineEvent) -> bool {
         | EngineEvent::Asleep(_)
         | EngineEvent::OpenPopup { .. }
         | EngineEvent::DisplayCapture(_)
+        | EngineEvent::PictureInPicture(Some(_))
         | EngineEvent::PrintJob(_) => false,
         EngineEvent::Download(file) => file.stream.is_none(),
         _ => true,
     }
 }
 
+choice!(PictureInPictureNews {
+    0 => Shown { width, height },
+    1 => Refused,
+    2 => Closed { pause },
+    3 => TogglePlay,
+});
 plain!(DragOperation {
     None,
     Copy,
@@ -337,6 +383,8 @@ choice!(EngineCommand {
     43 => PrintDone,
     44 => Shutdown,
     45 => Discard,
+    46 => Fullscreen(a),
+    47 => PictureInPicture(a),
 });
 
 choice!(EngineEvent {
@@ -400,6 +448,9 @@ choice!(EngineEvent {
     57 => PdfViewer,
     58 => EvalResult(a),
     59 => Exited,
+    60 => Entered,
+    61 => Fullscreen(a),
+    62 => PictureInPicture(a),
 });
 
 // --- accessibility -----------------------------------------------------------

@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use lumen_common::dom::NodeId;
-use lumen_common::msg::{ConsoleLevel, Key, KeyEvent, MouseButton, NamedKey};
+use lumen_common::msg::{ConsoleLevel, Key, KeyEvent, MouseButton, NamedKey, PictureInPictureNews};
 use lumen_common::net::POLICY_REFUSAL;
 use lumen_common::patience;
 use lumen_common::script::{
@@ -25,14 +25,17 @@ use crate::ScriptLimits;
 use crate::natives::{
     self, net_result, percent_decode, spawn_fetch, spawn_stream, stream_head_result,
 };
-use crate::shared::{MEDIA_POLL, NET_POLL, ReadyState, Shared, Window};
+use crate::shared::{MEDIA_POLL, NET_POLL, Pace, ReadyState, Shared, Window};
 use crate::worker::{FromWorker, PageEvent};
 
 /// The DOM/window prelude (see `prelude.js`).
 const PRELUDE: &str = include_str!("prelude.js");
 /// The prelude without comments and indentation, built once per process.
-static PRELUDE_MIN: LazyLock<String> =
-    LazyLock::new(|| natives::minify(&natives::without_lazy_globals(PRELUDE)));
+static PRELUDE_MIN: LazyLock<(String, (usize, u64))> = LazyLock::new(|| {
+    let text = natives::minify(&natives::without_lazy_globals(PRELUDE));
+    let id = crate::code::id_of(&text);
+    (text, id)
+});
 /// The chunk defining each lazy global of the window.
 pub(crate) static LAZY_GLOBALS: LazyLock<std::collections::HashMap<&str, &str>> =
     LazyLock::new(|| natives::lazy_globals(PRELUDE));
@@ -477,14 +480,13 @@ impl JsContext {
                 let code = crate::code::cache(&shared);
                 n.set("primordials", natives::primordials(&ctx, code)?)?;
                 ctx.globals().set("__lumenNatives", n)?;
-                let i = Object::from_value(crate::code::run_own(
-                    &ctx,
-                    code,
-                    "prelude",
-                    PRELUDE_MIN.as_str(),
-                    true,
-                    None,
-                )?)?;
+                let prelude = crate::code::OwnFile {
+                    name: "prelude",
+                    id: PRELUDE_MIN.1,
+                    text: &|| PRELUDE_MIN.0.as_str().into(),
+                    strict: true,
+                };
+                let i = Object::from_value(prelude.run(&ctx, code, None)?)?;
                 natives::sync_policies(&ctx, &shared);
                 let enforced = shared.with_doc(|d| shared.trusted.of(d).required_by.is_some());
                 if enforced {
@@ -600,6 +602,19 @@ impl JsContext {
                 None
             }
         }
+    }
+
+    /// Observers know of the targets that left the document.
+    fn release_targets(&self) {
+        if self.shared.observers.looked() {
+            self.run(|ctx, i| self.call::<_, ()>(ctx, i, "looked", ()));
+        }
+    }
+
+    /// Where the shape `node` inside an `<svg>` is ([`crate::observe::Shapes`]).
+    fn shape_box<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, node: NodeId) -> Vec<f64> {
+        self.call(ctx, i, "shapeBox", (node.index() as u32,))
+            .unwrap_or_default()
     }
 
     fn report_error<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, e: rquickjs::Error) {
@@ -857,6 +872,7 @@ impl JsContext {
         }
         let audible = crate::media::audible_now(s);
         if let Some(audible) = crate::media::audible_changed(s, audible) {
+            s.last_sound.set(Some(Instant::now()));
             s.host
                 .borrow_mut()
                 .emit(lumen_common::msg::EngineEvent::AudioPlaying(audible));
@@ -1058,27 +1074,27 @@ impl JsContext {
     fn run_timers<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, now: Instant, until: Instant) {
         let s = &self.shared;
         let limit = s.timers.borrow().seq();
-        let visible = s.timers_unthrottled();
+        let pace = s.timers_pace();
         let mut ran = false;
-        let mut throttled = false;
+        let mut deepest = 0;
         loop {
             // Due timers left after the budget run next turn, after input
             // and a rendering update (Chrome runs one task per loop turn).
             if s.interrupted.get() || (ran && Instant::now() >= until) {
                 break;
             }
-            let Some(timer) = s.timers.borrow_mut().pop_due(now, limit, visible) else {
+            let Some(timer) = s.timers.borrow_mut().pop_due(now, limit, pace) else {
                 break;
             };
             ran = true;
             // (Tasks have no level; background throttling is for timers.)
-            throttled |= timer.nesting > 0;
+            deepest = timer.nesting.max(deepest);
             {
                 let mut t = s.timers.borrow_mut();
                 t.current_nesting = timer.nesting;
                 t.running = Some((timer.id, false));
             }
-            let task = Instant::now();
+            let (task, counted) = (Instant::now(), lumen_common::tally::start());
             self.call::<_, ()>(ctx, i, "runTimer", (timer.id,));
             let cleared = {
                 let mut t = s.timers.borrow_mut();
@@ -1090,9 +1106,10 @@ impl JsContext {
             }
             self.drain(ctx, i);
             crate::profile::callback("timer", task.elapsed());
+            lumen_common::tally::add(counted, 1, || "script: timer".to_owned());
         }
-        if throttled && !visible {
-            s.timers.borrow_mut().last_hidden_batch = Some(now);
+        if deepest > 0 && pace != Pace::Full {
+            s.timers.borrow_mut().ran_hidden(now, deepest, pace);
         }
     }
 }
@@ -1287,7 +1304,10 @@ fn eval_stripped<'js>(
 /// owned by the caller (consumed by [`run_bytecode`]); on failure the
 /// exception is pending in `ctx`.
 #[allow(unsafe_code)]
-fn read_bytecode(ctx: &Ctx<'_>, bytes: &[u8]) -> rquickjs::Result<rquickjs::qjs::JSValue> {
+pub(crate) fn read_bytecode(
+    ctx: &Ctx<'_>,
+    bytes: &[u8],
+) -> rquickjs::Result<rquickjs::qjs::JSValue> {
     use rquickjs::qjs;
     // SAFETY: `ctx` is live and its runtime lock held (inside
     // `Context::with`). `bytes` is bytecode QuickJS wrote: in this runtime,
@@ -1897,7 +1917,7 @@ impl ScriptContext for JsContext {
         if s.left.get() {
             return None;
         }
-        let timer = s.timers.borrow().next_due(s.timers_unthrottled());
+        let timer = s.timers.borrow().next_due(s.timers_pace());
         // Polls are due an interval after the last `run_pending` (relative
         // to `Instant::now()` they would never come due: a page with a
         // loading `<video>` and no timers never delivered its events).
@@ -1985,10 +2005,27 @@ impl ScriptContext for JsContext {
         });
     }
 
+    fn fullscreen(&mut self, on: bool, frame: Option<NodeId>) {
+        self.run(|ctx, i| {
+            let frame = frame.map(|n| n.index() as u32);
+            let answer: Vec<u32> = [u32::from(on)].into_iter().chain(frame).collect();
+            self.call::<_, ()>(ctx, i, "late", ("dom", "fullscreenTold", answer));
+        });
+    }
+
+    fn picture_in_picture(&mut self, news: PictureInPictureNews) {
+        let news: Vec<u32> = match news {
+            PictureInPictureNews::Shown { width, height } => vec![0, width, height],
+            PictureInPictureNews::Refused => vec![1],
+            PictureInPictureNews::Closed { pause } => vec![2, pause.into()],
+            PictureInPictureNews::TogglePlay => vec![3],
+        };
+        self.run(|ctx, i| {
+            self.call::<_, ()>(ctx, i, "late", ("media", "pictureNews", news));
+        });
+    }
+
     fn layout_changed(&mut self) {
-        if self.shared.observers_active.get() {
-            self.shared.raf_wanted.set(true);
-        }
         let marquees = self.shared.host.borrow().document().has_marquee();
         if marquees {
             self.run(|ctx, i| {
@@ -2000,6 +2037,77 @@ impl ScriptContext for JsContext {
                 self.call::<_, ()>(ctx, i, "timelinesMoved", ());
             });
         }
+    }
+
+    fn observers_due(&self, paints: bool, sizes: bool, sights: bool) -> Option<Instant> {
+        let s = &self.shared;
+        if !s.visible.get() || s.left.get() {
+            return None;
+        }
+        let epochs = s.host.borrow().geometry_epochs();
+        s.observers.due(epochs, paints, sizes, sights)
+    }
+
+    fn watches_places(&self) -> (bool, bool) {
+        self.shared.observers.watches()
+    }
+
+    fn observe_sizes(&mut self) {
+        if !self.shared.observers.has_sizes() {
+            return;
+        }
+        let mut depth = 0;
+        loop {
+            let mut step = None;
+            self.run(|ctx, i| {
+                let shapes = |n: NodeId| self.shape_box(ctx, i, n);
+                let told = crate::observe::resized(&self.shared, depth, &shapes);
+                step = (!told.rows.is_empty()).then_some(told.depth);
+                if step.is_some() {
+                    self.call::<_, ()>(ctx, i, "resized", (told.rows,));
+                } else if told.skipped {
+                    self.call::<_, ()>(ctx, i, "resizeLoop", ());
+                }
+            });
+            match step {
+                Some(next) => depth = next,
+                None => return,
+            }
+        }
+    }
+
+    fn observe_sights(&mut self) {
+        let s = &self.shared;
+        if !s.observers.watches().0 {
+            self.release_targets();
+            return;
+        }
+        let now = s.since_origin(Instant::now());
+        let mut rows = Vec::new();
+        if s.observers.has_shapes() {
+            self.run(|ctx, i| {
+                let shapes = |n: NodeId| self.shape_box(ctx, i, n);
+                rows = crate::observe::seen(&self.shared, &shapes);
+            });
+        } else {
+            rows = crate::observe::seen(s, &|_| Vec::new());
+        }
+        s.observers.set_news(now, rows);
+        if !s.observers.has_news() {
+            self.release_targets();
+        }
+    }
+
+    fn has_sights(&self) -> bool {
+        self.shared.observers.has_news()
+    }
+
+    fn deliver_sights(&mut self) {
+        let observers = &self.shared.observers;
+        observers.told();
+        let (at, rows) = observers.take_news();
+        self.run(|ctx, i| self.call::<_, ()>(ctx, i, "sighted", (at, rows)));
+        self.release_targets();
     }
 
     fn navigate_event(&mut self, nav: &NavigateEvent<'_>) -> NavigateResult {
@@ -2181,9 +2289,11 @@ impl ScriptContext for JsContext {
     fn run_animation_frame(&mut self, timestamp_ms: f64) {
         crate::profile::reset();
         let started = Instant::now();
+        let counted = lumen_common::tally::start();
         self.run(|ctx, i| {
             self.call::<_, ()>(ctx, i, "runFrame", (timestamp_ms,));
         });
+        lumen_common::tally::add(counted, 1, || "script: animation frame".to_owned());
         crate::profile::report("animation frame", started.elapsed());
     }
 
@@ -2191,9 +2301,10 @@ impl ScriptContext for JsContext {
         if self.shared.left.get() || self.shared.visible.replace(visible) == visible {
             return;
         }
-        if visible {
-            self.shared.timers.borrow_mut().last_hidden_batch = None;
-        }
+        let loaded = self.shared.ready_state.get() == ReadyState::Complete;
+        let mut timers = self.shared.timers.borrow_mut();
+        timers.set_visible(visible, loaded, Instant::now());
+        drop(timers);
         for slot in self.shared.media.borrow_mut().players.values_mut() {
             slot.player.set_visible(visible && slot.seen);
         }
@@ -2325,6 +2436,8 @@ impl ScriptContext for JsContext {
             MediaControl::VolumeBy(change) => (5u8, change),
             MediaControl::ToggleFullscreen => (6u8, 0.0),
             MediaControl::NextCaptions => (7u8, 0.0),
+            MediaControl::TogglePicture => (8u8, 0.0),
+            MediaControl::NextSpeed => (9u8, 0.0),
         };
         let raw = element.index() as u32;
         self.run(|ctx, i| {

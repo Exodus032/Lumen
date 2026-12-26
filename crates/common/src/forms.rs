@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
+use crate::Url;
 use crate::dom::{ElementData, Namespace, NodeId};
 use crate::geom::Point;
 
@@ -333,12 +334,41 @@ pub struct SelectedFile {
     pub relative_path: String,
 }
 
+/// How the names of files begin that a process without a disk was lent.
+pub const LENT: &str = "lumen-file:";
+
+type Lender = Box<dyn Fn(&str) -> std::io::Result<Vec<u8>> + Send + Sync>;
+
+static LENDER: std::sync::OnceLock<Lender> = std::sync::OnceLock::new();
+
+/// `lender` reads the files named with [`LENT`] for this process.
+pub fn set_lender(lender: Lender) {
+    let _ = LENDER.set(lender);
+}
+
 impl SelectedFile {
     /// The contents, read from disk now for a file there.
     pub fn read(&self) -> std::io::Result<Vec<u8>> {
         match &self.data {
             Some(data) => Ok(data.0.to_vec()),
-            None => std::fs::read(&self.path),
+            None => match (self.is_lent(), LENDER.get()) {
+                (true, Some(lender)) => lender(&self.path.to_string_lossy()),
+                _ => std::fs::read(&self.path),
+            },
+        }
+    }
+
+    /// Its path is a name only the browser process understands
+    /// ([`set_lender`]).
+    pub fn is_lent(&self) -> bool {
+        self.path.to_string_lossy().starts_with(LENT)
+    }
+
+    /// The address of a file on disk.
+    pub fn address(&self) -> Option<Url> {
+        match self.is_lent() {
+            true => Url::parse(&self.path.to_string_lossy()).ok(),
+            false => Url::from_file_path(&self.path).ok(),
         }
     }
 

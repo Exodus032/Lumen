@@ -970,8 +970,9 @@ fn parse_pseudo(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Pseudo> {
                 "user-invalid" => state(ElementState::USER_INVALID),
                 "playing" => state(ElementState::PLAYING),
                 "paused" => Simple::Paused,
-                // (No timed text cues are elements, no video leaves the page.)
-                "picture-in-picture" | "volume-locked" | "past" | "future" | "current" => {
+                "picture-in-picture" => Simple::CustomState("-lumen-picture".into()),
+                // (No timed text cues are elements.)
+                "volume-locked" | "past" | "future" | "current" => {
                     Simple::Is(Box::new([]))
                 }
                 // (Script keeps these with the custom states: `MEDIA_STATES`
@@ -1332,10 +1333,7 @@ impl<'a> MatchCtx<'a> {
                 Some(s) => s == id,
                 None => self.doc.node(id).parent() == Some(NodeId::ROOT),
             },
-            Simple::Empty => self.doc.children(id).all(|c| match self.doc.text(c) {
-                Some(t) => t.is_empty(),
-                None => !self.doc.node(c).is_element(),
-            }),
+            Simple::Empty => self.doc.holds_nothing(id),
             Simple::Link => {
                 is_link(el) && !(self.visited_mode && el.state.contains(ElementState::VISITED))
             }

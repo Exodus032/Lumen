@@ -8,30 +8,36 @@
 //! that is left never learns where its tab went; the process that shows the
 //! new one gets the answer to its own request for it ([`Route::wants`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use lumen_common::disk::Stores;
 use lumen_common::geom::{Point, Rect};
 use lumen_common::msg::*;
 use lumen_common::net::*;
+use lumen_common::permissions::{PermissionName, SiteEvent};
 use lumen_common::prefs::EnginePrefs;
 use lumen_common::security::{DOWNLOAD_SANDBOXED, Sandbox};
-use lumen_common::web_storage::SessionStorage;
+use lumen_common::web_storage::{SessionStorage, Step};
 use lumen_common::{Error, Result, Url};
 use lumen_page::elsewhere::{Arrived, DocumentRequest};
 
 use crate::frames::{self, Inlays, NUMBERS, Nest, Windows};
 use crate::guard::Site;
+use crate::keep::{self, Kept};
 use crate::message::{Opened, Settings, ToSite};
 use crate::paint::{Look, View};
 use crate::process::{Process, Tenant};
 
 /// A process without a tab stays this long: going back to its site is common.
 const LINGER: Duration = Duration::from_secs(10);
+
+/// A process has this long to store what is left.
+const PATIENCE: Duration = Duration::from_secs(1);
 
 /// Keys wait this long at most for the press before them.
 const HELD: Duration = Duration::from_millis(500);
@@ -149,6 +155,7 @@ pub struct Parts {
     pub prefs: Arc<EnginePrefs>,
     pub scripts: bool,
     pub incognito: bool,
+    pub stores: Option<Stores>,
 }
 
 /// All site processes of a profile.
@@ -158,18 +165,48 @@ pub struct Sites {
     /// Counts them.
     started: AtomicU32,
     pub(crate) windows: Mutex<Windows>,
+    /// What the profile keeps for its sites.
+    stores: Option<Stores>,
     own: Weak<Sites>,
 }
 
 impl Sites {
     pub fn new(parts: Parts) -> Arc<Sites> {
-        Arc::new_cyclic(|own| Sites {
+        let stores = parts.stores.clone();
+        let sites = Arc::new_cyclic(|own| Sites {
+            stores,
             parts,
             processes: Mutex::default(),
             started: AtomicU32::new(0),
             windows: Mutex::default(),
             own: Weak::clone(own),
-        })
+        });
+        if let Some(stores) = &sites.stores {
+            let own = Arc::downgrade(&sites);
+            (stores.permissions).subscribe(move |event| {
+                if let Some(sites) = own.upgrade() {
+                    sites.decided(event);
+                }
+            });
+        }
+        sites
+    }
+
+    fn all(&self) -> Vec<Arc<Process>> {
+        lock(&self.processes).values().cloned().collect()
+    }
+
+    /// The processes hear of decisions about origins they know.
+    fn decided(&self, event: &SiteEvent) {
+        for process in self.all() {
+            let theirs = match event {
+                SiteEvent::Changed { origin, .. } => process.knows(origin),
+                SiteEvent::Notification { id, .. } => *id >> 32 == u64::from(process.number),
+            };
+            if theirs {
+                process.tell(&ToSite::Site(event.clone()));
+            }
+        }
     }
 
     fn settings(&self) -> Settings {
@@ -177,6 +214,7 @@ impl Sites {
             prefs: self.parts.prefs.get(),
             scripts: self.parts.scripts,
             incognito: self.parts.incognito,
+            kept: Kept::of(self.stores.as_ref()),
             first: {
                 let turn = self.started.fetch_add(1, Ordering::Relaxed);
                 (1 + turn % ((1 << (32 - NUMBERS)) - 1)) << NUMBERS
@@ -197,6 +235,7 @@ impl Sites {
             site.clone(),
             self.settings(),
             Arc::clone(&self.parts.fetcher),
+            self.stores.clone(),
             Weak::clone(&self.own),
         )?;
         let first = processes.is_empty();
@@ -225,8 +264,21 @@ fn sweep(sites: Weak<Sites>) {
                 std::thread::sleep(Duration::from_secs(2));
                 let Some(sites) = sites.upgrade() else { return };
                 let mut processes = lock(&sites.processes);
-                processes.retain(|_, p| !p.is_over() && p.idle().is_none_or(|idle| idle < LINGER));
-                if processes.is_empty() {
+                let mut old = Vec::new();
+                processes.retain(|_, p| {
+                    let stays = !p.is_over() && p.idle().is_none_or(|idle| idle < LINGER);
+                    if !stays {
+                        old.push(Arc::clone(p));
+                    }
+                    stays
+                });
+                let last = processes.is_empty();
+                drop(processes);
+                for process in old {
+                    process.finish();
+                    process.has_finished(Instant::now() + PATIENCE);
+                }
+                if last && lock(&sites.processes).is_empty() {
                     return;
                 }
             }
@@ -234,6 +286,29 @@ fn sweep(sites: Weak<Sites>) {
 }
 
 impl TabSpawner for Sites {
+    fn clear_storage(&self, origins: Option<&HashSet<String>>) {
+        let list = self.stores.as_ref().and_then(|s| s.workers.as_ref());
+        if let Some(list) = list {
+            keep::forget_workers(list, origins);
+        }
+        let origins: Option<Vec<String>> = origins.map(|o| o.iter().cloned().collect());
+        for process in self.all() {
+            process.tell(&ToSite::Clear(origins.clone()));
+        }
+        self.finish();
+    }
+
+    fn finish(&self) {
+        let all = self.all();
+        for process in &all {
+            process.finish();
+        }
+        let until = Instant::now() + PATIENCE;
+        for process in all {
+            process.has_finished(until);
+        }
+    }
+
     fn prefs_changed(&self) {
         let prefs = self.parts.prefs.get();
         for process in lock(&self.processes).values() {
@@ -352,6 +427,8 @@ impl Route {
             state: Mutex::new(state),
             own: Weak::clone(own),
         });
+        // (What its pages store for the session outlives their processes.)
+        (lock(&route.state).storage).get_or_insert_with(SessionStorage::default);
         let own = Arc::clone(&route);
         let _ = std::thread::Builder::new()
             .name(format!("route-{}", tab.0))
@@ -877,6 +954,11 @@ impl Route {
 
 impl Tenant for Route {
     fn event(&self, from: &Arc<Process>, engine: u64, event: EngineEvent) {
+        if let EngineEvent::PermissionPrompt(prompt) = &event
+            && !from.asks(prompt, Some(&prompt.origin))
+        {
+            return;
+        }
         if self.has(from, engine) {
             Route::event(self, event);
         }
@@ -998,6 +1080,10 @@ impl Tenant for Route {
         lock(&self.state).address.clone()
     }
 
+    fn speaks_as(&self, _: PermissionName) -> Option<String> {
+        lumen_common::permissions::origin_key(lock(&self.state).address.as_ref()?)
+    }
+
     fn route(&self) -> Option<Arc<Route>> {
         self.own.upgrade()
     }
@@ -1005,6 +1091,16 @@ impl Tenant for Route {
 
 /// For the frames of other processes in its page.
 impl Route {
+    /// Its page stored something for the session.
+    pub(crate) fn stored(&self, key: &str, steps: Vec<Step>) {
+        let storage = lock(&self.state).storage.clone();
+        storage.unwrap_or_default().follow(key, steps);
+    }
+
+    pub(crate) fn storage(&self) -> Option<SessionStorage> {
+        lock(&self.state).storage.clone()
+    }
+
     /// As much of the page's address as another site may know.
     pub(crate) fn site_address(&self) -> Url {
         let address = lock(&self.state).address.clone();
@@ -1060,11 +1156,11 @@ impl Route {
         lock(&self.state).focus == Some(frame)
     }
 
-    /// `part` of the frame looks different; `false`: this page did not show
+    /// `parts` of the frame looks different; `false`: this page did not show
     /// it yet.
-    pub(crate) fn repaint(&self, frame: u32, part: Option<Rect>) -> bool {
+    pub(crate) fn repaint(&self, frame: u32, parts: Option<&[Rect]>) -> bool {
         let view = lock(&self.state).view.clone();
-        let changed = view.and_then(|view| view.frame_changed(frame, part));
+        let changed = view.and_then(|view| view.frame_changed(frame, parts));
         let shown = changed.is_some();
         if let Some(frame) = changed {
             self.emit(EngineEvent::FrameReady(frame));

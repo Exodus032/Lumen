@@ -14,6 +14,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use lumen_common::disk::disk;
+
 use crate::storage::{Reader, Writer, checked, origin_key, persistent, remove_file, write_atomic};
 
 /// CacheStorage budget of the loaded origins and per stored response.
@@ -423,7 +425,7 @@ impl CacheStore {
 pub(crate) fn read_body(entry: StoredResponse, dir: Option<&Path>) -> Option<Matched> {
     let body = match entry.body {
         Body::Memory(bytes) => bytes,
-        Body::Disk { id, .. } => std::fs::read(body_path(dir?, id)).ok()?,
+        Body::Disk { id, .. } => disk().read(&body_path(dir?, id)).ok()?,
     };
     Some(Matched {
         url: entry.url,
@@ -437,12 +439,12 @@ pub(crate) fn read_body(entry: StoredResponse, dir: Option<&Path>) -> Option<Mat
 /// Load an origin's index; drops entries without a body file and removes
 /// body files no entry names.
 fn load_origin(dir: &Path, origin: &str) -> OriginCaches {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(files) = disk().list(dir) else {
         return OriginCaches::default();
     };
     let mut bodies: HashMap<u64, PathBuf> = HashMap::new();
-    for e in entries.flatten() {
-        let path = e.path();
+    for file in files {
+        let path = dir.join(file.name);
         let is_body = path.extension().is_some_and(|x| x == "body");
         let id = path
             .file_stem()
@@ -457,7 +459,8 @@ fn load_origin(dir: &Path, origin: &str) -> OriginCaches {
             _ => {}
         }
     }
-    let mut caches = std::fs::read(dir.join("index"))
+    let mut caches = disk()
+        .read(&dir.join("index"))
         .ok()
         .and_then(|b| OriginCaches::decode(&b, origin))
         .unwrap_or_default();

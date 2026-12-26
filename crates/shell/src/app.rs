@@ -16,12 +16,10 @@ use lumen_common::capture_use;
 use lumen_common::forms::SelectedFile;
 use lumen_common::prefs::EnginePrefs;
 
-use lumen_common::display::{
-    DisplayItem, DisplayList, FrameBufferMut, ListDamage, RasterParams, Rasterizer,
-};
+use lumen_common::display::{DisplayItem, DisplayList, FrameBufferMut, RasterParams, Rasterizer};
 use lumen_common::msg::{self, EngineEvent, InputEvent, Modifiers, MouseButton, TabId};
 use lumen_common::net::Initiator;
-use lumen_common::shown::*;
+use lumen_common::shown::{Live, list_damage};
 use lumen_common::style::{Color, ColorScheme, Cursor};
 use lumen_common::text::TextSystem;
 use lumen_common::{Error, Point, Rect, Size, Url};
@@ -41,6 +39,7 @@ use crate::chrome::{
 };
 use crate::clipboard::{self, SystemClipboard};
 use crate::context_menu::{self, ContextMenu, MenuAction};
+use crate::damage::{PageShown, page_regions};
 use crate::dialog::{Dialog, DialogInput};
 use crate::downloads::{
     self, BubbleHit, BubbleLayout, Download, DownloadEvent, DownloadState, Downloads,
@@ -74,6 +73,8 @@ use app_downloads::shown_downloads;
 mod app_a11y;
 #[path = "app_frame.rs"]
 mod app_frame;
+#[path = "app_full.rs"]
+mod app_full;
 #[path = "app_menus.rs"]
 mod app_menus;
 #[path = "app_permissions.rs"]
@@ -377,6 +378,7 @@ struct App {
     cursor_icon: CursorIcon,
     /// The tab whose page holds the pointer.
     pointer_lock: Option<PointerLock>,
+    page_full: Option<app_full::PageFull>,
     /// Until when pages may not have it again: the user just took it back.
     pointer_lock_barred: Option<Instant>,
     /// The page hides the pointer (`cursor: none`).
@@ -401,15 +403,10 @@ struct App {
     /// The active page's display list as last rasterized into the buffer
     /// (shares the tab's `Arc`), and how: the base for page-only damage.
     page_shown: Option<(Arc<DisplayList>, PageShown)>,
-    /// Serials of the video items in the last rasterized list, in item
-    /// order, and their rects: a frame change damages only those rects.
-    video_shown: Vec<VideoShown>,
-    /// Frame indices of the animated images in the last rasterized list, in
-    /// item order: the next frame damages only those rects.
-    image_shown: Vec<ImageShown>,
-    /// Serials and rects of the embedded frames in the last rasterized list:
-    /// a child repaint damages only its iframe content box.
-    frame_shown: Vec<FrameShown>,
+    /// Whose page that is.
+    page_of: Option<TabId>,
+    /// What its videos, animated images and frames showed then.
+    live_shown: Live,
     /// `LUMEN_TRACE_FRAMES`: per-key latency report on stderr.
     trace: Option<FrameTrace>,
     /// Blink state of the active tab's caret.
@@ -636,6 +633,7 @@ impl App {
             omnibox_drag: false,
             cursor_icon: CursorIcon::Default,
             pointer_lock: None,
+            page_full: None,
             pointer_lock_barred: None,
             cursor_hidden: false,
             window_title: String::new(),
@@ -648,9 +646,8 @@ impl App {
             redraw: Cell::new(Redraw::None),
             overlay_on_chrome: false,
             page_shown: None,
-            video_shown: Vec::new(),
-            image_shown: Vec::new(),
-            frame_shown: Vec::new(),
+            page_of: None,
+            live_shown: Live::default(),
             trace: std::env::var_os("LUMEN_TRACE_FRAMES").map(|_| FrameTrace::default()),
             caret: Caret::default(),
             overlay: Overlay::default(),
@@ -786,8 +783,8 @@ impl App {
     /// there already.
     pub(crate) fn show_message(&mut self, text: &str) {
         let text = match self.message.take() {
-            Some((before, _)) => format!("{before}; {text}"),
-            None => text.to_owned(),
+            Some((before, _)) if before != text => format!("{before}; {text}"),
+            _ => text.to_owned(),
         };
         self.message = Some((text, Instant::now() + MESSAGE_TIME));
         self.request_redraw();
@@ -1196,9 +1193,6 @@ impl App {
     /// nothing in the active tab animates in the viewport: the event loop
     /// then stays idle.
     fn image_animation(&self, now: Instant) -> (bool, Option<Instant>) {
-        if self.image_shown.is_empty() {
-            return (false, None);
-        }
         let Some((list, scroll)) = self
             .tabs
             .active()
@@ -1208,22 +1202,19 @@ impl App {
         };
         let size = self.page_viewport();
         let viewport = Rect::new(scroll.x, scroll.y, size.width, size.height);
-        image_animation_deadline(list, &self.image_shown, viewport, now)
+        self.live_shown.images_due(list, viewport, now)
     }
 
-    /// Whether the active tab's displayed list has a video item whose
-    /// surface serial differs from what was last rasterized (a new frame or
-    /// controls state), so a page redraw is worthwhile.
+    /// Whether a video in view shows another picture than the one last
+    /// rasterized, so a page redraw is worthwhile.
     fn video_needs_redraw(&self) -> bool {
-        let Some(list) = self
-            .tabs
-            .active()
-            .and_then(|t| t.frame())
-            .map(|f| &*f.display_list)
-        else {
+        let Some(tab) = self.tabs.active() else {
             return false;
         };
-        video_changed(&self.video_shown, list)
+        let (size, scroll) = (self.page_viewport(), tab.scroll());
+        let view = Rect::from_origin_size(scroll, size);
+        tab.frame()
+            .is_some_and(|f| self.live_shown.moved(&f.display_list, view))
     }
 
     /// Height of the chrome in device px (integral, so page pixels align).
@@ -1279,6 +1270,9 @@ impl App {
             small: self.small,
             pinned: self.tabs.pins(),
         };
+        if self.page_full() {
+            return ChromeLayout::none((w as f64 / self.scale) as f32);
+        }
         ChromeLayout::new(
             (w as f64 / self.scale) as f32,
             self.tabs.tabs().len(),
@@ -2107,6 +2101,9 @@ impl App {
             {
                 self.take_pointer_back();
             }
+            Command::Key(msg::Key::Named(msg::NamedKey::Escape), _) if self.page_full() => {
+                self.end_page_full();
+            }
             Command::Key(key, held) => {
                 self.sync_focus();
                 let mut modifiers = self.modifiers();
@@ -2297,6 +2294,17 @@ impl App {
             },
             Command::PickerPick(value) => self.automation_picker_pick(&value),
             Command::PickerClose => self.automation_picker_close(),
+            Command::Memory => {
+                let used = crate::sys::memory_use();
+                let mb = |bytes: u64| bytes >> 20;
+                eprintln!(
+                    "lumen-memory: browser {} helpers {} shared {} sum {}",
+                    mb(used.browser),
+                    mb(used.helpers),
+                    mb(used.shared),
+                    mb(used.sum())
+                );
+            }
             Command::OmniboxList => {
                 eprintln!("lumen-omnibox-list: {}", self.describe_suggestions());
             }
@@ -2324,6 +2332,8 @@ impl App {
             Command::Permission(answer) => self.automation_permission(answer),
             Command::Share(what) => self.automation_share(&what),
             Command::Suggest(pick) => self.automation_suggest(pick),
+            // (`Browser` has it.)
+            Command::Pip(_) => {}
             Command::SuggestDelete(row) => self.automation_suggest_delete(row),
             Command::Address(answer) => self.automation_address(answer),
             Command::AddressField(token, text) => self.automation_address_field(&token, &text),
@@ -3489,6 +3499,12 @@ impl App {
             self.take_pointer_back();
             return;
         }
+        if self.page_full()
+            && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
+        {
+            self.end_page_full();
+            return;
+        }
         let ctx = self.key_context();
         let text = event.text.as_deref();
         if self.downloads_open
@@ -4159,6 +4175,23 @@ impl App {
         let (w, h) = (w.get(), h.get());
         let old_size = self.resize_from.take();
         let size_changed = old_size.is_some() || gfx.size != (w, h);
+        // A tab was left: the buffer still shows its page.
+        if let Some((tab, picture)) = self.tabs.take_leaving()
+            && self.page_of == Some(tab)
+            && let Some((_, shown)) = &self.page_shown
+            && !shown.overlays
+            && !size_changed
+            && !self.resize_stretched
+            && self.surface_ready
+            && let Ok(buffer) = gfx.surface.buffer_mut()
+            && buffer.age() == 1
+        {
+            let (w, dest) = (w as usize, shown.dest);
+            let rows = dest.y as usize * w..(dest.y + dest.h) as usize * w;
+            if let Some(page) = buffer.get(rows) {
+                picture.keep(page.to_vec(), w, shown.scale, shown.scroll);
+            }
+        }
         if size_changed && !self.resize_stretched && self.surface_ready {
             // The buffer still holds the last presented frame (age 1): keep
             // its pixels before the surface is reallocated, so intermediate
@@ -4215,9 +4248,7 @@ impl App {
             blit_stretched(cache, &mut buffer, w, h);
             self.overlay.forget();
             self.page_shown = None;
-            self.video_shown.clear();
-            self.image_shown.clear();
-            self.frame_shown.clear();
+            self.live_shown = Live::default();
             self.resize_stretched = true;
         }
         self.overlay_on_chrome = overlay_on_chrome;
@@ -4371,25 +4402,20 @@ impl App {
                     || preedit.is_some()
                     || dialog_layout.is_some(),
             };
-            let region = match (&self.page_shown, frame) {
+            let now = Instant::now();
+            let regions = match (&self.page_shown, frame) {
                 (Some((old_list, old)), Some((new_list, _)))
                     if plan == Redraw::Page && *old == shown && !shown.overlays =>
                 {
-                    let damage = union_damage(
-                        union_damage(
-                            list_damage(old_list, new_list),
-                            video_damage(&self.video_shown, list),
-                        ),
-                        image_damage(&self.image_shown, list, Instant::now()),
-                    );
-                    page_region(
-                        union_damage(damage, frame_damage(&self.frame_shown, list)),
-                        &shown,
-                    )
+                    let mut changed = self.live_shown.damage(list, now);
+                    if !Arc::ptr_eq(old_list, new_list) {
+                        changed = changed.and(list_damage(old_list, new_list));
+                    }
+                    page_regions(&changed, list, &shown)
                 }
-                _ => Some(dest),
+                _ => vec![dest],
             };
-            if region == Some(dest) {
+            if regions == [dest] {
                 self.overlay.forget();
             } else {
                 // The rest of the page stays: restore what the caret hid.
@@ -4400,7 +4426,7 @@ impl App {
                 height: h,
                 pixels: &mut buffer,
             };
-            if let Some(r) = region {
+            for r in regions {
                 let params = RasterParams {
                     dest: Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32),
                     scroll: Point::new(
@@ -4413,14 +4439,17 @@ impl App {
                         (r.y - dest.y) as f32 / page_scale,
                     ),
                 };
+                let counted = lumen_common::tally::start();
                 self.rasterizer
                     .rasterize(list, &*self.text, &mut target, &params);
+                lumen_common::tally::add(counted, 1, || {
+                    format!("raster {}x{} at {},{}", r.w, r.h, r.x, r.y)
+                });
                 damage.push(r);
             }
             self.page_shown = frame.map(|(l, _)| (Arc::clone(l), shown));
-            self.video_shown = video_serials(list);
-            self.image_shown = image_serials(list, Instant::now());
-            self.frame_shown = frame_serials(list);
+            self.page_of = active.map(|t| t.id());
+            self.live_shown = Live::of(list, now);
             let raster = |target: &mut FrameBufferMut<'_>, list: &DisplayList, rect: Rect| {
                 draw_at(&*self.rasterizer, &*self.text, target, list, rect, scale);
             };
@@ -4481,9 +4510,7 @@ impl App {
         } else {
             self.overlay.forget();
             self.page_shown = None;
-            self.video_shown.clear();
-            self.image_shown.clear();
-            self.frame_shown.clear();
+            self.live_shown = Live::default();
         }
         // The caret last, over everything (it is only shown when no dialog,
         // list or composition covers the page), with the pixels it hides
@@ -4677,6 +4704,10 @@ impl App {
             EngineEvent::PointerLock(wanted) if self.tabs.is_live(tab, epoch) => Some(wanted),
             _ => None,
         };
+        let full = match event {
+            EngineEvent::Fullscreen(wanted) if self.tabs.is_live(tab, epoch) => Some(wanted),
+            _ => None,
+        };
         // (A new document has not asked for it.)
         let gone = matches!(event, EngineEvent::LoadStarted { .. })
             && self.pointer_lock.as_ref().is_some_and(|l| l.tab == tab);
@@ -4694,6 +4725,8 @@ impl App {
         }
         if let Some(wanted) = pointer {
             self.ask_pointer_lock(tab, wanted);
+        } else if let Some(wanted) = full {
+            self.ask_page_full(tab, wanted);
         } else if gone {
             self.end_pointer_lock();
         }
@@ -4833,6 +4866,7 @@ impl App {
         // latest size; the deadline below schedules the trailing edge when
         // throttled.
         self.check_pointer_lock();
+        self.check_page_full();
         self.sync_zoom();
         self.send_viewport(now);
         self.expire_zoom_bubble(now);
@@ -4926,7 +4960,7 @@ enum Redraw {
 
 /// Write the softbuffer framebuffer (`0x00RRGGBB`) as an RGB PNG (test
 /// automation `capture`; the harness otherwise uses PrintWindow).
-fn write_png(pixels: &[u32], w: u32, h: u32, path: &str) {
+pub(crate) fn write_png(pixels: &[u32], w: u32, h: u32, path: &str) {
     let file = match std::fs::File::create(path) {
         Ok(f) => f,
         Err(e) => {
@@ -5010,6 +5044,7 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::NavigationEntry { .. }
         | EngineEvent::NavigationState { .. }
         | EngineEvent::Guarded(_)
+        | EngineEvent::Entered
         | EngineEvent::CopiedSession(_)
         | EngineEvent::NextWindow { .. }
         | EngineEvent::PlaceWindow(_)
@@ -5018,7 +5053,9 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         // The tab-strip speaker: chrome changes only when the state flips,
         // which `TabManager` reports via `handled`.
         EngineEvent::AudioPlaying(_) => Redraw::Full,
-        EngineEvent::PointerLock(_) => Redraw::None,
+        EngineEvent::PointerLock(_)
+        | EngineEvent::Fullscreen(_)
+        | EngineEvent::PictureInPicture(_) => Redraw::None,
         EngineEvent::LoadStarted { .. }
         | EngineEvent::NavigationCommitted { .. }
         | EngineEvent::TitleChanged(_)
@@ -5322,46 +5359,6 @@ fn viewport_send_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|last| now >= last + VIEWPORT_INTERVAL)
 }
 
-/// How the page area was last rasterized; page-only damage needs the same.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct PageShown {
-    scroll: Point,
-    /// Device px per document px.
-    scale: f32,
-    /// The page area in device px.
-    dest: PxRect,
-    /// Notices, bubbles, select list, IME composition or a dialog were
-    /// drawn over the page.
-    overlays: bool,
-}
-
-/// The device rect of the page area to redraw for `damage` (document px)
-/// on a page shown as `shown`: rounded outwards plus 2 px for antialiasing,
-/// clipped to the page area. `None` = nothing to redraw.
-fn page_region(damage: ListDamage, shown: &PageShown) -> Option<PxRect> {
-    let (r, scroll) = match damage {
-        ListDamage::None => return None,
-        ListDamage::All => return Some(shown.dest),
-        ListDamage::Rect(r) => (r, shown.scroll),
-        ListDamage::Fixed(r) => (r, Point::ZERO),
-    };
-    let (s, d) = (shown.scale, shown.dest);
-    let x0 = ((r.x - scroll.x) * s).floor() - 2.0 + d.x as f32;
-    let y0 = ((r.y - scroll.y) * s).floor() - 2.0 + d.y as f32;
-    let x1 = ((r.max_x() - scroll.x) * s).ceil() + 2.0 + d.x as f32;
-    let y1 = ((r.max_y() - scroll.y) * s).ceil() + 2.0 + d.y as f32;
-    let x0 = x0.max(d.x as f32);
-    let y0 = y0.max(d.y as f32);
-    let x1 = x1.min((d.x + d.w) as f32);
-    let y1 = y1.min((d.y + d.h) as f32);
-    (x1 > x0 && y1 > y0).then_some(PxRect {
-        x: x0 as u32,
-        y: y0 as u32,
-        w: (x1 - x0) as u32,
-        h: (y1 - y0) as u32,
-    })
-}
-
 /// A device rect as softbuffer damage (`None` if empty).
 fn sb_rect(r: PxRect) -> Option<softbuffer::Rect> {
     Some(softbuffer::Rect {
@@ -5374,8 +5371,6 @@ fn sb_rect(r: PxRect) -> Option<softbuffer::Rect> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
-
     use super::*;
 
     #[test]
@@ -5554,14 +5549,6 @@ mod tests {
         );
     }
 
-    fn rect_item(x: f32, y: f32, w: f32, h: f32) -> DisplayItem {
-        DisplayItem::Rect {
-            rect: Rect::new(x, y, w, h),
-            color: Color::rgb(1, 2, 3),
-            radii: lumen_common::display::CornerRadii::ZERO,
-        }
-    }
-
     fn list(items: Vec<DisplayItem>) -> DisplayList {
         DisplayList {
             remote: None,
@@ -5570,157 +5557,6 @@ mod tests {
             size: Size::new(800.0, 2000.0),
             background: Color::WHITE,
         }
-    }
-
-    #[test]
-    fn list_damage_bounds_the_changed_items() {
-        let base = vec![
-            rect_item(0.0, 0.0, 800.0, 50.0),
-            rect_item(10.0, 100.0, 20.0, 20.0),
-            rect_item(0.0, 1000.0, 800.0, 50.0),
-        ];
-        let old = list(base.clone());
-        assert_eq!(list_damage(&old, &old.clone()), ListDamage::None);
-        // One item changed in place: old ∪ new bounds.
-        let mut changed = base.clone();
-        changed[1] = rect_item(40.0, 100.0, 20.0, 30.0);
-        assert_eq!(
-            list_damage(&old, &list(changed)),
-            ListDamage::Rect(Rect::new(10.0, 100.0, 50.0, 30.0))
-        );
-        // An insertion does not damage the shifted unchanged items.
-        let mut inserted = base.clone();
-        inserted.insert(2, rect_item(300.0, 300.0, 10.0, 10.0));
-        assert_eq!(
-            list_damage(&old, &list(inserted)),
-            ListDamage::Rect(Rect::new(300.0, 300.0, 10.0, 10.0))
-        );
-        // A new background repaints everything.
-        let mut dark = old.clone();
-        dark.background = Color::rgb(0, 0, 0);
-        assert_eq!(list_damage(&old, &dark), ListDamage::All);
-    }
-
-    #[test]
-    fn list_damage_repaints_a_whole_filter_layer() {
-        let filter = DisplayItem::PushFilter {
-            ops: vec![lumen_common::style::FilterOp::Blur(4.0)].into(),
-            bounds: Rect::new(0.0, 0.0, 200.0, 100.0),
-        };
-        let old = list(vec![
-            filter.clone(),
-            rect_item(10.0, 10.0, 20.0, 20.0),
-            DisplayItem::PopClip,
-            rect_item(0.0, 500.0, 10.0, 10.0),
-        ]);
-        let mut items = old.items.clone();
-        items[1] = rect_item(10.0, 10.0, 20.0, 30.0);
-        assert_eq!(
-            list_damage(&old, &list(items)),
-            ListDamage::Rect(Rect::new(0.0, 0.0, 200.0, 100.0))
-        );
-        // A change after the layer closed is not widened.
-        let mut items = old.items.clone();
-        items[3] = rect_item(0.0, 500.0, 10.0, 20.0);
-        assert_eq!(
-            list_damage(&old, &list(items)),
-            ListDamage::Rect(Rect::new(0.0, 500.0, 10.0, 20.0))
-        );
-    }
-
-    #[test]
-    fn list_damage_marks_fixed_content_as_a_viewport_rect() {
-        let old = list(vec![
-            rect_item(0.0, 0.0, 800.0, 50.0),
-            DisplayItem::PushFixed,
-            rect_item(10.0, 10.0, 100.0, 20.0),
-            DisplayItem::PopFixed,
-            rect_item(0.0, 1000.0, 800.0, 50.0),
-        ]);
-        let mut items = old.items.clone();
-        items[2] = rect_item(10.0, 10.0, 100.0, 30.0);
-        assert_eq!(
-            list_damage(&old, &list(items)),
-            ListDamage::Fixed(Rect::new(10.0, 10.0, 100.0, 30.0)),
-            "fixed content is not mapped through the scroll offset"
-        );
-    }
-
-    #[test]
-    fn list_damage_covers_changed_clip_scopes() {
-        let clip = |x: f32| DisplayItem::PushClip {
-            rect: Rect::new(x, 0.0, 100.0, 100.0),
-            radii: lumen_common::display::CornerRadii::ZERO,
-        };
-        let inner = rect_item(500.0, 500.0, 10.0, 10.0);
-        // The clip moved: the unchanged item inside may be clipped
-        // differently, within the old and new clip areas.
-        let old = list(vec![clip(0.0), inner.clone(), DisplayItem::PopClip]);
-        let new = list(vec![clip(50.0), inner.clone(), DisplayItem::PopClip]);
-        assert_eq!(
-            list_damage(&old, &new),
-            ListDamage::Rect(Rect::new(0.0, 0.0, 150.0, 100.0))
-        );
-        // A scope from the common prefix closed earlier: its area counts.
-        let a = rect_item(20.0, 20.0, 5.0, 5.0);
-        let old = list(vec![
-            clip(0.0),
-            a.clone(),
-            inner.clone(),
-            DisplayItem::PopClip,
-        ]);
-        let new = list(vec![
-            clip(0.0),
-            a.clone(),
-            DisplayItem::PopClip,
-            inner.clone(),
-        ]);
-        match list_damage(&old, &new) {
-            ListDamage::Rect(r) => {
-                assert!(r.contains(Point::new(0.0, 0.0)) && r.contains(Point::new(505.0, 505.0)));
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn page_region_maps_document_damage_to_device_px() {
-        let shown = PageShown {
-            scroll: Point::new(0.0, 100.0),
-            scale: 2.0,
-            dest: PxRect {
-                x: 0,
-                y: 152,
-                w: 1600,
-                h: 900,
-            },
-            overlays: false,
-        };
-        assert_eq!(page_region(ListDamage::None, &shown), None);
-        assert_eq!(page_region(ListDamage::All, &shown), Some(shown.dest));
-        // (10, 110) document → (20, 152 + 20) device, 2 px margin.
-        assert_eq!(
-            page_region(ListDamage::Rect(Rect::new(10.0, 110.0, 5.0, 5.0)), &shown),
-            Some(PxRect {
-                x: 18,
-                y: 170,
-                w: 14,
-                h: 14
-            })
-        );
-        // Scrolled out of view: nothing to draw; clipped to the page area.
-        assert_eq!(
-            page_region(ListDamage::Rect(Rect::new(0.0, 0.0, 10.0, 10.0)), &shown),
-            None
-        );
-        assert_eq!(
-            page_region(
-                ListDamage::Rect(Rect::new(-50.0, 95.0, 100.0, 10.0)),
-                &shown
-            )
-            .map(|r| (r.x, r.y)),
-            Some((0, 152))
-        );
     }
 
     #[test]
@@ -5777,139 +5613,6 @@ mod tests {
             opacity: 1.0,
             controls: lumen_common::media::ControlsBar::None,
         }
-    }
-
-    /// A 1×1 animated image with one solid frame per delay (`plays` 0 =
-    /// endless).
-    fn animated_test_image(delays_ms: &[u64], plays: u32) -> lumen_common::image::ImageRef {
-        use lumen_common::image::{AnimatedImage, AnimationFrame, DecodedImage, FrameDisposal};
-        let frames = delays_ms
-            .iter()
-            .enumerate()
-            .map(|(i, ms)| {
-                AnimationFrame::new(
-                    0,
-                    0,
-                    1,
-                    1,
-                    vec![i as u8, 0, 0, 255],
-                    Duration::from_millis(*ms),
-                    FrameDisposal::Keep,
-                )
-            })
-            .collect();
-        let animation = AnimatedImage::new(1, 1, frames, plays).expect("animation");
-        Arc::new(DecodedImage {
-            width: 1,
-            height: 1,
-            pixels: vec![0, 0, 0, 255],
-            vector: None,
-            stored: None,
-            natural_size: true,
-            inner: None,
-            animation: Some(Arc::new(animation)),
-            origin_clean: true,
-            partial: false,
-            turned: None,
-        })
-    }
-
-    #[test]
-    fn animated_images_repaint_only_visible_frame_changes() {
-        let image = animated_test_image(&[100, 100], 0);
-        let rect = Rect::new(10.0, 100.0, 20.0, 20.0);
-        let items = vec![DisplayItem::Image {
-            rect,
-            image: image.clone(),
-            fit: lumen_common::style::ObjectFit::Fill,
-            position: (Default::default(), Default::default()),
-            opacity: 1.0,
-        }];
-        let list = list(items);
-        let t0 = Instant::now();
-        let shown = image_serials(&list, t0);
-        assert_eq!(shown.len(), 1);
-        let visible = Rect::new(0.0, 0.0, 800.0, 600.0);
-        assert_eq!(
-            image_animation_deadline(&list, &shown, visible, t0),
-            (false, Some(t0 + Duration::from_millis(100))),
-            "frame 0 is current; the next change is in 100 ms"
-        );
-        assert_eq!(
-            image_animation_deadline(&list, &shown, Rect::new(0.0, 1000.0, 800.0, 600.0), t0),
-            (false, None),
-            "an off-screen animation schedules nothing"
-        );
-        let later = t0 + Duration::from_millis(100);
-        assert_eq!(
-            image_animation_deadline(&list, &shown, visible, later),
-            (true, Some(later + Duration::from_millis(100))),
-            "the second frame is due"
-        );
-        assert_eq!(image_damage(&shown, &list, later), ListDamage::Rect(rect));
-        assert_eq!(image_damage(&shown, &list, t0), ListDamage::None);
-    }
-
-    #[test]
-    fn finished_animations_stop_requesting_repaints() {
-        let image = animated_test_image(&[100, 100], 1);
-        let list = list(vec![DisplayItem::TiledImage {
-            image: image.clone(),
-            tiling: lumen_common::display::ImageTiling {
-                area: Rect::new(0.0, 0.0, 10.0, 10.0),
-                tile: Rect::new(0.0, 0.0, 10.0, 10.0),
-                repeat_x: false,
-                repeat_y: false,
-            },
-            opacity: 1.0,
-        }]);
-        let visible = Rect::new(0.0, 0.0, 800.0, 600.0);
-        let t0 = Instant::now();
-        let shown = image_serials(&list, t0);
-        let end = t0 + Duration::from_millis(200);
-        assert_eq!(
-            image_animation_deadline(&list, &shown, visible, end),
-            (true, None),
-            "the last frame is due once, and no further change follows"
-        );
-        let shown = image_serials(&list, end);
-        assert_eq!(
-            image_animation_deadline(&list, &shown, visible, end + Duration::from_secs(5)),
-            (false, None)
-        );
-    }
-
-    #[test]
-    fn video_serial_change_damages_only_the_video_rect() {
-        let still = Arc::new(lumen_common::fakes::StillSurface::new(None, Some((2, 1))));
-        let surface = lumen_common::media::VideoSurfaceRef(still.clone());
-        let rect = Rect::new(10.0, 20.0, 320.0, 180.0);
-        let video = video_item(rect, surface);
-        let shown_list = list(vec![rect_item(0.0, 0.0, 800.0, 50.0), video.clone()]);
-        let shown = video_serials(&shown_list);
-        assert_eq!(video_damage(&shown, &shown_list), ListDamage::None);
-
-        still.serial.store(1, Ordering::Relaxed);
-        assert_eq!(video_damage(&shown, &shown_list), ListDamage::Rect(rect));
-        // The same list `Arc`: `list_damage` alone sees nothing, and the
-        // combined damage is exactly the video rect.
-        assert_eq!(
-            union_damage(
-                list_damage(&shown_list, &shown_list),
-                video_damage(&shown, &shown_list)
-            ),
-            ListDamage::Rect(rect)
-        );
-
-        // Inside `position: fixed`: the damage is in viewport coordinates.
-        let fixed = list(vec![
-            DisplayItem::PushFixed,
-            video.clone(),
-            DisplayItem::PopFixed,
-        ]);
-        let shown = video_serials(&fixed);
-        still.serial.store(2, Ordering::Relaxed);
-        assert_eq!(video_damage(&shown, &fixed), ListDamage::Fixed(rect));
     }
 
     #[test]

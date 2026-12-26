@@ -197,6 +197,23 @@ pub enum DisplayItem {
     PopFixed,
 }
 
+impl DisplayItem {
+    /// It begins a clip, mask or layer, which a [`DisplayItem::PopClip`]
+    /// ends.
+    pub fn opens(&self) -> bool {
+        matches!(
+            self,
+            DisplayItem::PushClip { .. }
+                | DisplayItem::PushMask { .. }
+                | DisplayItem::PushMaskLayers { .. }
+                | DisplayItem::PushGradientMask { .. }
+                | DisplayItem::PushTextMask { .. }
+                | DisplayItem::PushFilter { .. }
+                | DisplayItem::PushClipPolygon { .. }
+        )
+    }
+}
+
 /// Which line a [`DecorationRun`] draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecorationLine {
@@ -355,6 +372,11 @@ pub enum Icon {
     Speaker,
     /// The same crossed out (the tab is muted).
     SpeakerOff,
+    /// Triangle and two bars, filled: play and pause.
+    Play,
+    Pause,
+    /// Arrow into the upper left corner: back to where it came from.
+    Return,
 }
 
 /// One layer of [`DisplayItem::PushMaskLayers`].
@@ -473,20 +495,6 @@ impl DisplayList {
     }
 }
 
-/// What differs between two display lists of a page.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ListDamage {
-    /// Pixel-identical.
-    None,
-    /// Only pixels inside this document rect may differ (scrolled content).
-    Rect(Rect),
-    /// Only pixels inside this **viewport** rect may differ (fixed content;
-    /// the scroll offset does not move it).
-    Fixed(Rect),
-    /// Unknown: redraw everything.
-    All,
-}
-
 /// A page that lives and is painted in another process.
 pub trait RemotePage: Send + Sync {
     /// Which page this is: two lists of one page differ only by what
@@ -497,7 +505,10 @@ pub trait RemotePage: Send + Sync {
     fn serial(&self) -> u64;
 
     /// What has changed since it was at `serial`.
-    fn damage_since(&self, serial: u64) -> ListDamage;
+    fn damage_since(&self, serial: u64) -> crate::shown::Damage;
+
+    /// See [`crate::shown::backdrops`].
+    fn backdrops(&self) -> Vec<(Rect, bool)>;
 
     /// Nothing is on it: no text, no picture, no control.
     fn is_empty(&self) -> bool;

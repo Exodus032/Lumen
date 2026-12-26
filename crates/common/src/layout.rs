@@ -80,6 +80,23 @@ pub struct TextFragment {
     /// (vertical text): glyphs, baseline and `rect` are those of the text
     /// lying horizontally.
     pub turn: i8,
+    /// How far the baseline as laid out is from [`Self::baseline`], in
+    /// 1/64 px ([`Fragment::sub`]).
+    pub sub: i8,
+}
+
+impl TextFragment {
+    /// Move the glyphs and the baseline.
+    pub fn shift(&mut self, dx: f32, dy: f32) {
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        self.baseline += dy;
+        for g in &mut self.glyphs {
+            g.x += dx;
+            g.y += dy;
+        }
+    }
 }
 
 /// What a fragment is.
@@ -519,7 +536,7 @@ impl LayoutTree {
 
     /// Every fragment's parent in painting (index = fragment): top-layer
     /// roots are independent of their DOM ancestors.
-    fn paint_parents(&self, parent: &mut Vec<u32>) {
+    pub fn paint_parents(&self, parent: &mut Vec<u32>) {
         let n = self.fragments.len();
         parent.clear();
         parent.resize(n, NO_PARENT);
@@ -642,16 +659,16 @@ impl LayoutTree {
         style: &Arc<ComputedStyle>,
         geometry: &GeometryTables,
     ) -> Vec<Rect> {
-        let own = |f: &&Fragment| f.node == Some(node) && Arc::ptr_eq(&f.style, style);
-        let is_text = |f: &Fragment| matches!(f.kind, FragmentKind::Text(_));
+        let mut own = geometry
+            .fragments_of(self, node)
+            .filter(|&i| Arc::ptr_eq(&self.fragments[i].style, style))
+            .peekable();
+        let is_text = |i: usize| matches!(self.fragments[i].kind, FragmentKind::Text(_));
         // The text of a list item's marker carries the item's node and
         // style, but is no box of it.
-        let boxes = self.fragments.iter().find(own).is_some_and(|f| !is_text(f));
-        self.fragments
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| own(f) && !(boxes && is_text(f)))
-            .map(|(i, _)| self.painted_in(i, &self.element_rect(i), geometry))
+        let boxes = own.peek().is_some_and(|&i| !is_text(i));
+        own.filter(|&i| !(boxes && is_text(i)))
+            .map(|i| self.painted_in(i, &self.element_rect(i), geometry))
             .collect()
     }
 
@@ -672,7 +689,7 @@ impl LayoutTree {
 
     /// The bounds of `rect`, in fragment `i`'s layout coordinates, as
     /// painted.
-    fn painted_in(&self, i: usize, rect: &Rect, geometry: &GeometryTables) -> Rect {
+    pub fn painted_in(&self, i: usize, rect: &Rect, geometry: &GeometryTables) -> Rect {
         let (axis, planes) = geometry.maps(self);
         let shifts = geometry.shifts.get_or_init(|| self.scroll_shifts());
         let rect = match axis {
@@ -813,12 +830,15 @@ impl LayoutTree {
     /// style (an inline element's absolutely positioned `::before` comes before
     /// the element's box). Without such a box (or `style`) the first one
     /// positioned alike.
-    pub fn own_fragment(&self, node: NodeId, style: Option<&Arc<ComputedStyle>>) -> Option<usize> {
+    pub fn own_fragment(
+        &self,
+        node: NodeId,
+        style: Option<&Arc<ComputedStyle>>,
+        geometry: &GeometryTables,
+    ) -> Option<usize> {
         let mut first = None;
-        for (i, f) in self.fragments.iter().enumerate() {
-            if f.node != Some(node) {
-                continue;
-            }
+        for i in geometry.fragments_of(self, node) {
+            let f = &self.fragments[i];
             match style {
                 Some(style) if !Arc::ptr_eq(&f.style, style) => {
                     // (A table's grid box is not positioned: its wrapper is.)
@@ -844,7 +864,7 @@ impl LayoutTree {
     ) -> Vec<Rect> {
         // The boxes of the element's pseudo-elements are not part of its
         // client rects.
-        let Some(own) = self.own_fragment(node, style) else {
+        let Some(own) = self.own_fragment(node, style, geometry) else {
             return Vec::new();
         };
         let mut rects = self.visual_rects_in(node, &self.fragments[own].style, geometry);
@@ -881,7 +901,7 @@ impl LayoutTree {
         if scroll == Point::ZERO || rects.is_empty() {
             return;
         }
-        let Some(i) = self.fragments.iter().position(|f| f.node == Some(node)) else {
+        let Some(i) = geometry.fragments_of(self, node).next() else {
             return;
         };
         let fixed = geometry.fixed.get_or_init(|| self.viewport_fixed());
@@ -916,9 +936,25 @@ impl LayoutTree {
         &self,
         node: NodeId,
         style: Option<&Arc<ComputedStyle>>,
+        geometry: &GeometryTables,
     ) -> Option<(EdgeSizes, EdgeSizes)> {
+        let i = self.own_fragment(node, style, geometry)?;
+        let id = FragmentId(i as u32);
+        let parent = || {
+            self.fragments[..i]
+                .iter()
+                .rposition(|a| a.children.contains(&id))
+        };
+        let p = &self.fragments[i].style.padding;
+        let px = |v| matches!(v, crate::style::LengthPercentage::Px(_));
+        let relative = ![p.top, p.right, p.bottom, p.left].into_iter().all(px);
+        Some(self.used_edges_in(i, relative.then(parent).flatten()))
+    }
+
+    /// [`Self::used_edges`] of fragment `i`; `parent` holds it, needed for
+    /// relative paddings.
+    pub(crate) fn used_edges_in(&self, i: usize, parent: Option<usize>) -> (EdgeSizes, EdgeSizes) {
         use crate::style::{LengthPercentage as Lp, LengthPercentageAuto as Lpa};
-        let i = self.own_fragment(node, style)?;
         let f = &self.fragments[i];
         let m = &f.style.margin;
         let margin = |spec: Lpa, used: f32| match spec {
@@ -932,20 +968,10 @@ impl LayoutTree {
             margin(m.left, f.margin.left),
         );
         let p = &f.style.padding;
-        let relative = |v: Lp| !matches!(v, Lp::Px(_));
-        let basis = [p.top, p.right, p.bottom, p.left]
-            .into_iter()
-            .any(relative)
-            .then(|| {
-                self.fragments[..i]
-                    .iter()
-                    .rposition(|a| a.children.iter().any(|c| c.index() == i))
-            })
-            .flatten()
-            .map(|a| {
-                let a = &self.fragments[a];
-                a.exact_rect().width - a.border.horizontal() - a.padding.horizontal()
-            });
+        let basis = parent.map(|a| {
+            let a = &self.fragments[a];
+            a.exact_rect().width - a.border.horizontal() - a.padding.horizontal()
+        });
         // The fragment's padding is snapped; the value it came from is
         // within a pixel (a table cell's or a control's own is not).
         let padding = |spec: Lp, used: f32| {
@@ -954,7 +980,8 @@ impl LayoutTree {
                 (v, Some(b)) => layout_unit(v.resolve(b)),
                 _ => return used,
             };
-            if (exact - used).abs() < 1.01 {
+            // (A cell's box moves its contents down with more of it.)
+            if (exact - used).abs() < 1.01 || f.style.display == Display::TableCell {
                 exact
             } else {
                 used
@@ -966,7 +993,7 @@ impl LayoutTree {
             padding(p.bottom, f.padding.bottom),
             padding(p.left, f.padding.left),
         );
-        Some((margin, padding))
+        (margin, padding)
     }
 
     /// The map from the layout coordinates of `node`'s first fragment to
@@ -1422,11 +1449,19 @@ impl LayoutTree {
     /// `node`, in CSS px: `scrollWidth`/`scrollHeight` and
     /// `clientWidth`/`clientHeight`. `None` for non-containers.
     pub fn scroll_extent(&self, node: NodeId) -> Option<(Size, Size)> {
+        self.scroll_extent_in(node, &GeometryTables::default())
+    }
+
+    /// [`Self::scroll_extent`] with derived tables computed for this tree.
+    pub fn scroll_extent_in(
+        &self,
+        node: NodeId,
+        geometry: &GeometryTables,
+    ) -> Option<(Size, Size)> {
         let overflow = *self.scroll_overflow.get(&node)?;
-        let i = self
-            .fragments
-            .iter()
-            .position(|f| f.node == Some(node) && matches!(f.kind, FragmentKind::Box))?;
+        let i = geometry
+            .fragments_of(self, node)
+            .find(|&i| matches!(self.fragments[i].kind, FragmentKind::Box))?;
         let client_rect = self.scroll_client_rect(i)?;
         let client = client_rect.size();
         // Overflow measured from the padding-box origin, never below the
@@ -1781,7 +1816,7 @@ pub struct ScrollScratch {
 }
 
 /// Sentinel parent index for the root and for top-layer roots.
-const NO_PARENT: u32 = u32::MAX;
+pub(crate) const NO_PARENT: u32 = u32::MAX;
 
 /// Reused buffers for [`LayoutTree::hit_test_at`]'s paint-order walk: parent
 /// links, the painting order, the per-fragment inner-scroll shifts and a
@@ -2224,7 +2259,7 @@ pub fn inner_radii(
 /// Which clip chain a fragment's ancestors use (paint's `child_clip` /
 /// `abs_clip` / `fixed_clip`).
 #[derive(Clone, Copy)]
-enum ClipRoute {
+pub(crate) enum ClipRoute {
     /// `position: static`/`relative`/`sticky`: every clipping ancestor.
     Normal,
     /// `position: absolute`: only ancestors at or above the containing
@@ -2235,7 +2270,7 @@ enum ClipRoute {
 }
 
 impl ClipRoute {
-    fn of(style: &ComputedStyle) -> ClipRoute {
+    pub(crate) fn of(style: &ComputedStyle) -> ClipRoute {
         match style.position {
             Position::Fixed => ClipRoute::Fixed,
             Position::Absolute => ClipRoute::Absolute,
@@ -2245,7 +2280,7 @@ impl ClipRoute {
 
     /// The route from the ancestor with `style` on: that ancestor's own, once
     /// it is (or contains) the fragment's containing block.
-    fn above(self, style: &ComputedStyle) -> ClipRoute {
+    pub(crate) fn above(self, style: &ComputedStyle) -> ClipRoute {
         match self.clips(style) {
             true => ClipRoute::of(style),
             false => self,
@@ -2253,7 +2288,7 @@ impl ClipRoute {
     }
 
     /// Whether this ancestor's `overflow` clip applies to the fragment.
-    fn clips(self, style: &ComputedStyle) -> bool {
+    pub(crate) fn clips(self, style: &ComputedStyle) -> bool {
         match self {
             ClipRoute::Normal => true,
             ClipRoute::Absolute => {
@@ -2424,13 +2459,55 @@ pub fn overflow_areas(
     fixed: Option<&[bool]>,
     root: Option<FragmentId>,
 ) -> Vec<Rect> {
+    let mut areas = vec![Rect::ZERO; frags.len()];
+    each_overflow_area(frags, fixed, root, |i, area| areas[i] = area);
+    areas
+}
+
+/// What belongs to a fragment whose own turn is still to come, and which of
+/// it is its in-flow content.
+struct Inside {
+    of: usize,
+    below: Option<Rect>,
+    inflow: Option<Rect>,
+}
+
+/// The entry of fragment `of` among `open` (ascending: it is near the end).
+fn inside_of(open: &mut Vec<Inside>, of: usize) -> &mut Inside {
+    let mut at = open.len();
+    while at > 0 && open[at - 1].of > of {
+        at -= 1;
+    }
+    if at == 0 || open[at - 1].of != of {
+        open.insert(
+            at,
+            Inside {
+                of,
+                below: None,
+                inflow: None,
+            },
+        );
+        at += 1;
+    }
+    &mut open[at - 1]
+}
+
+/// [`overflow_areas`], one by one from the last.
+pub fn each_overflow_area(
+    frags: &[Fragment],
+    fixed: Option<&[bool]>,
+    root: Option<FragmentId>,
+    mut area_of: impl FnMut(usize, Rect),
+) {
+    const NONE: u32 = u32::MAX;
     let n = frags.len();
-    let mut parent = vec![usize::MAX; n];
+    let mut parent = vec![NONE; n];
     for (i, f) in frags.iter().enumerate() {
         for c in f.children.iter().filter(|c| c.index() > i && c.index() < n) {
-            parent[c.index()] = i;
+            parent[c.index()] = i as u32;
         }
     }
+    let parent = |i: usize| Some(parent[i]).filter(|&p| p != NONE).map(|p| p as usize);
     let root = root.map(FragmentId::index);
     // The body's overflow is the viewport's unless the root has its own.
     let propagates = root.and_then(|r| frags.get(r)).is_some_and(|f| {
@@ -2453,15 +2530,28 @@ pub fn overflow_areas(
     let grow = |slot: &mut Option<Rect>, r: Rect| {
         *slot = Some(slot.map_or(r, |s| s.union(&r)));
     };
-    // What belongs to each fragment, and which of it is its in-flow content;
-    // in pre-order children come later, so a reverse walk sees them first.
-    let mut below: Vec<Option<Rect>> = vec![None; n];
-    let mut inflow: Vec<Option<Rect>> = vec![None; n];
-    let mut areas = vec![Rect::ZERO; n];
+    // In pre-order children come later, so a reverse walk sees them first.
+    let mut open: Vec<Inside> = Vec::new();
     for (i, f) in frags.iter().enumerate().rev() {
+        if matches!(f.kind, FragmentKind::Text(_)) && f.children.is_empty() {
+            // Most fragments: text in the flow of the box it is in.
+            area_of(i, f.rect);
+            if let Some(p) = parent(i)
+                && (!is_fixed(i) || is_fixed(p))
+            {
+                let out = f.rect.inflate(&f.margin);
+                let around = inside_of(&mut open, p);
+                grow(&mut around.below, out);
+                // (Its style is that of the element it is in.)
+                if f.style.float == Float::None {
+                    grow(&mut around.inflow, out);
+                }
+            }
+            continue;
+        }
         let s = &f.style;
         let is_box = matches!(f.kind, FragmentKind::Box);
-        let viewport = Some(i) == root || (propagates && root == Some(parent[i]));
+        let viewport = Some(i) == root || (propagates && parent(i) == root);
         let scrolls =
             |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
         let container = is_box && !viewport && (scrolls(s.overflow_x) || scrolls(s.overflow_y));
@@ -2472,10 +2562,12 @@ pub fn overflow_areas(
         let clip_y = all || (is_box && !viewport && s.overflow_y == Overflow::Clip);
 
         let mut area = if is_box { f.padding_box() } else { f.rect };
-        if let Some(inner) = below[i] {
+        let inside = open.pop_if(|o| o.of == i);
+        let (below, inflow) = inside.map_or((None, None), |o| (o.below, o.inflow));
+        if let Some(inner) = below {
             area = area.union(&inner);
         }
-        if container && let Some(inner) = inflow[i] {
+        if container && let Some(inner) = inflow {
             area = area.union(&Rect::new(
                 inner.x,
                 inner.y,
@@ -2483,7 +2575,7 @@ pub fn overflow_areas(
                 inner.height + f.padding.bottom,
             ));
         }
-        areas[i] = area;
+        area_of(i, area);
 
         let margin_box = f.rect.inflate(&f.margin);
         let mut out = margin_box;
@@ -2501,7 +2593,7 @@ pub fn overflow_areas(
         if let Some(m) = &transform {
             out = m.apply_bounds(&out);
         }
-        let Some(direct) = Some(parent[i]).filter(|&p| p != usize::MAX) else {
+        let Some(direct) = parent(i) else {
             continue;
         };
         let out_of_flow = !matches!(f.kind, FragmentKind::Text(_))
@@ -2514,13 +2606,11 @@ pub fn overflow_areas(
         if out_of_flow && s.position == Position::Absolute {
             loop {
                 let a = &frags[to].style;
-                if a.position != Position::Static
-                    || a.contains_out_of_flow()
-                    || parent[to] == usize::MAX
-                {
+                if a.position != Position::Static || a.contains_out_of_flow() {
                     break;
                 }
-                to = parent[to];
+                let Some(p) = parent(to) else { break };
+                to = p;
             }
         }
         // Inside a viewport-fixed box (a dialog, a popup menu) everything
@@ -2528,12 +2618,12 @@ pub fn overflow_areas(
         if is_fixed(i) && !is_fixed(to) {
             continue;
         }
-        grow(&mut below[to], out);
+        let around = inside_of(&mut open, to);
+        grow(&mut around.below, out);
         if !out_of_flow && s.float == Float::None && transform.is_none() {
-            grow(&mut inflow[to], margin_box);
+            grow(&mut around.inflow, margin_box);
         }
     }
-    areas
 }
 
 /// Per-fragment geometry derived from a [`LayoutTree`] and its scroll state
@@ -2544,13 +2634,76 @@ pub fn overflow_areas(
 /// keeps one instead of redoing passes over every fragment per call.
 #[derive(Default)]
 pub struct GeometryTables {
+    by_node: std::cell::OnceCell<ByNode>,
+    /// Somebody asked for the fragments of a node: the next one gets a table.
+    asked: std::cell::Cell<bool>,
     maps: std::cell::OnceCell<(Option<Vec<AxisTransform>>, Option<Planes>)>,
     shifts: std::cell::OnceCell<Option<Vec<Point>>>,
     fixed: std::cell::OnceCell<Option<Vec<bool>>>,
     overflow: std::cell::OnceCell<Vec<Rect>>,
 }
 
+/// The fragments of each node, ascending.
+struct ByNode {
+    /// Node `n` has `list[start[n]..start[n + 1]]`.
+    start: Vec<u32>,
+    list: Vec<u32>,
+}
+
+impl ByNode {
+    fn new(fragments: &[Fragment]) -> ByNode {
+        let nodes = || fragments.iter().map(|f| f.node.map(NodeId::index));
+        let count = nodes().flatten().max().map_or(0, |n| n + 1);
+        // Counts, then where each node's end is; filled from behind.
+        let mut start = vec![0u32; count + 1];
+        for n in nodes().flatten() {
+            start[n] += 1;
+        }
+        let mut sum = 0;
+        for s in &mut start {
+            sum += *s;
+            *s = sum;
+        }
+        let mut list = vec![0; sum as usize];
+        for (i, n) in nodes().enumerate().rev() {
+            if let Some(n) = n {
+                start[n] -= 1;
+                list[start[n] as usize] = i as u32;
+            }
+        }
+        ByNode { start, list }
+    }
+
+    fn of(&self, node: NodeId) -> &[u32] {
+        let n = node.index();
+        match (self.start.get(n), self.start.get(n + 1)) {
+            (Some(&from), Some(&to)) => &self.list[from as usize..to as usize],
+            _ => &[],
+        }
+    }
+}
+
 impl GeometryTables {
+    /// The fragments of `tree` that `node` generated, ascending.
+    fn fragments_of<'a>(
+        &'a self,
+        tree: &'a LayoutTree,
+        node: NodeId,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let known = self.by_node.get().is_some() || self.asked.replace(true);
+        let table = known.then(|| self.by_node.get_or_init(|| ByNode::new(&tree.fragments)));
+        let search = table.is_none().then(|| {
+            let all = tree.fragments.iter().enumerate();
+            all.filter(move |(_, f)| f.node == Some(node))
+                .map(|(i, _)| i)
+        });
+        let listed = table.map_or(&[][..], |t| t.of(node));
+        listed
+            .iter()
+            .map(|&i| i as usize)
+            .chain(search.into_iter().flatten())
+    }
+
     /// [`LayoutTree::plane_transforms`] and the planes of `tree`.
     fn maps(&self, tree: &LayoutTree) -> (Option<&[AxisTransform]>, Option<&Planes>) {
         let (axis, planes) = self.maps.get_or_init(|| {
@@ -2565,6 +2718,15 @@ impl GeometryTables {
             (axis, planes)
         });
         (axis.as_deref(), planes.as_ref())
+    }
+
+    /// What stays known when only values of `transform` change.
+    pub fn transformed(self) -> GeometryTables {
+        GeometryTables {
+            shifts: self.shifts,
+            fixed: self.fixed,
+            ..GeometryTables::default()
+        }
     }
 
     /// [`Self::planes`], kept.
@@ -2617,6 +2779,31 @@ pub struct LayoutInput<'a> {
     pub videos: &'a VideoMap,
 }
 
+/// What changed since the last layout
+/// ([`LayoutEngine::relayout_subtrees`]).
+#[derive(Clone, Copy, Debug)]
+pub struct LayoutDirty<'a> {
+    /// Elements everything that changed lies in.
+    pub roots: &'a [NodeId],
+    /// The changed elements themselves: with another box, other text or
+    /// other children (the parent of what was inserted or removed), or
+    /// other pseudo-elements. `None`: anything in the roots may be.
+    pub touched: Option<&'a [NodeId]>,
+}
+
+/// What [`LayoutEngine::relayout_subtrees`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Relayout {
+    /// Nothing: a full layout is needed.
+    Refused,
+    /// Laid out these elements again; everything outside their boxes is as
+    /// it was.
+    Within(Vec<NodeId>),
+    /// Boxes anywhere may have moved.
+    Moved,
+}
+
 /// Layout contract. Implemented by `lumen-layout`.
 pub trait LayoutEngine: Send + Sync {
     /// Full (non-incremental) layout of the document.
@@ -2655,21 +2842,20 @@ pub trait LayoutEngine: Send + Sync {
     }
 
     /// Incremental relayout after changes confined to the descendants of
-    /// the `roots` elements: their children, text, attributes, state and
-    /// computed styles (and the roots' pseudo-element styles) may have
+    /// the [`LayoutDirty::roots`]: their children, text, attributes, state
+    /// and computed styles (and the roots' pseudo-element styles) may have
     /// changed; the roots' own attributes, state and styles and everything
     /// outside their subtrees did not. `tree` is the previous result for the
-    /// same document and viewport. Returns `true` when `tree` was patched to
-    /// equal what [`Self::layout`] would return now; `false` (tree
-    /// untouched) when that is not possible — the caller then lays out
-    /// fully. The default never patches.
+    /// same document and viewport. Unless [`Relayout::Refused`] (tree
+    /// untouched; the caller then lays out fully), `tree` equals what
+    /// [`Self::layout`] would return now. The default never patches.
     fn relayout_subtrees(
         &self,
         input: &LayoutInput<'_>,
         tree: &mut LayoutTree,
-        roots: &[NodeId],
-    ) -> bool {
-        let _ = (input, tree, roots);
-        false
+        dirty: LayoutDirty<'_>,
+    ) -> Relayout {
+        let _ = (input, tree, dirty);
+        Relayout::Refused
     }
 }

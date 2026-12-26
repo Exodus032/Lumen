@@ -53,6 +53,7 @@ pub fn sites(
     use lumen_site::sites::{Parked, Parts, Sites};
     let parked = Parked::new(Arc::clone(&services.fetcher));
     let (prefs, scripts) = (Arc::clone(&services.prefs), services.script.is_some());
+    let stores = services.script.as_ref().and_then(|s| s.hand_over());
     let local = EngineServices {
         fetcher: Arc::clone(&parked) as _,
         ..services
@@ -65,6 +66,7 @@ pub fn sites(
         prefs,
         scripts,
         incognito,
+        stores,
     })
 }
 
@@ -87,14 +89,21 @@ pub fn serve(to: lumen_sandbox::channel::Answerer) {
         return;
     };
     let local = Arc::new(lumen_net::NetFetcher::new());
-    run(outbox, inbox, local, |settings, fetcher| {
+    run(outbox, inbox, local, |settings, fetcher, stores| {
         let painter = Arc::new(lumen_paint::Painter::new());
         let text = Arc::new(lumen_text::LumenTextSystem::new());
         let media = Arc::new(lumen_media::MediaEngine::new());
         let prefs = Arc::new(EnginePrefs::new(settings.prefs));
-        let script = settings
-            .scripts
-            .then(|| Arc::new(lumen_script::ScriptEngine::new()));
+        let script = settings.scripts.then(|| {
+            let engine = lumen_script::ScriptEngine::new()
+                .with_build(stores.build)
+                .with_service_worker_file(stores.workers)
+                .with_code_cache_dir(stores.code)
+                .with_storage_dir(stores.storage)
+                .with_permissions(stores.permissions)
+                .with_devices(stores.devices);
+            Arc::new(engine)
+        });
         let fetcher = match &script {
             Some(engine) => Arc::new(lumen_script::ServiceWorkerFetcher::new(
                 fetcher,
@@ -111,13 +120,24 @@ pub fn serve(to: lumen_sandbox::channel::Answerer) {
             display: painter.clone(),
             // (This process has as few rights as the decoders' own.)
             images: Arc::new(lumen_paint::ImageCodec::new()),
-            script: script.map(|e| e as _),
+            script: script.clone().map(|e| e as _),
             media: media.clone(),
             canvas: Arc::new(lumen_paint::PaintCanvas::new()),
             visited: Arc::new(Unknown),
             prefs: Arc::clone(&prefs),
         };
+        let (clearing, finishing) = (script.clone(), script);
         Crew {
+            clear: Box::new(move |origins| match (&clearing, origins) {
+                (Some(script), Some(origins)) => script.clear_site_data_of(&origins),
+                (Some(script), None) => script.clear_site_data(),
+                (None, _) => {}
+            }),
+            finish: Box::new(move || {
+                if let Some(script) = &finishing {
+                    script.flush_storage();
+                }
+            }),
             spawner: Arc::new(lumen_page::PageSpawner::new(services.clone())),
             services,
             rasterizer: painter,

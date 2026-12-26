@@ -4,19 +4,16 @@
 /// Larger floats are whole numbers.
 const WHOLE: f32 = 8_388_608.0;
 
-/// `v.round()` without a call: the targets' baseline has no instruction for
-/// it, and layout rounds every edge of every box.
+/// `v` to the nearest whole number, a half up (also below zero, as Chrome:
+/// a box moved by whole pixels has the same edges). Without a call: the
+/// targets' baseline has no instruction for it, and layout rounds every edge
+/// of every box.
 #[inline]
 pub fn round(v: f32) -> f32 {
-    if v.abs() < WHOLE {
-        // (Just under one half: the largest float below 0.5 stays 0.)
-        (v + 0.499_999_97_f32.copysign(v)) as i32 as f32
-    } else {
-        v
-    }
+    floor(v + 0.5)
 }
 
-/// `v.floor()`, see [`round`].
+/// `v.floor()` without a call.
 #[inline]
 pub fn floor(v: f32) -> f32 {
     if v.abs() < WHOLE {
@@ -369,8 +366,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn halves_round_away_from_zero() {
-        let around = [
+    fn halves_round_up() {
+        let values = [
             0.0f32,
             0.5,
             1.5,
@@ -381,15 +378,10 @@ mod tests {
             8_388_607.5,
             9e9,
         ];
-        for v in around {
+        for v in values.into_iter().flat_map(|v| [v, -v]) {
+            assert_eq!(f64::from(round(v)), (f64::from(v) + 0.5).floor(), "{v:?}");
             for v in [v, v.next_down(), v.next_up()] {
-                for v in [v, -v] {
-                    // (MinGW's `roundf` makes 1 of the float below 0.5.)
-                    let exact = f64::from(v);
-                    let whole = (exact.abs() + 0.5).floor().copysign(exact);
-                    assert_eq!(round(v), whole as f32, "{v:?}");
-                    assert_eq!(floor(v), v.floor(), "{v:?}");
-                }
+                assert_eq!(floor(v), v.floor(), "{v:?}");
             }
         }
         assert!(round(f32::NAN).is_nan());

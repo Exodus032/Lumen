@@ -16,8 +16,8 @@ use crate::Role;
 use crate::broker::Helper;
 use crate::sys::{self, Section};
 
-/// The longest message. Larger things go in parts.
-pub const MAX_MESSAGE: usize = 64 << 20;
+/// The longest message (a form with files in it).
+pub const MAX_MESSAGE: usize = 256 << 20;
 
 /// Most bytes that wait to be written before the other side counts as lost.
 const MOST_WAITING: usize = 512 << 20;

@@ -16,6 +16,7 @@ use lumen_common::{Error, Result, Url};
 
 use crate::choice;
 use crate::guard::{self, Site};
+use crate::keep::{Got, Want};
 use crate::wire::{self, Get, Put, Wire, get_bytes, put_bytes};
 
 /// Most of a body that is on its way.
@@ -93,6 +94,11 @@ pub enum Ask {
         with_credentials: bool,
         client: Client,
     },
+    /// See [`crate::keep`].
+    Want {
+        id: u64,
+        want: Want,
+    },
 }
 choice!(Ask {
     0 => Fetch { id, request },
@@ -103,6 +109,7 @@ choice!(Ask {
     5 => Socket { id, url, protocols, client },
     6 => SocketSay { id, command },
     7 => Events { id, url, with_credentials, client },
+    8 => Want { id, want },
 });
 
 /// The browser → a site's process.
@@ -135,6 +142,10 @@ pub enum Tell {
         id: u64,
         event: EventSourceEvent,
     },
+    Got {
+        id: u64,
+        got: Got,
+    },
     /// The connection is over; nothing more comes.
     Closed {
         id: u64,
@@ -148,6 +159,7 @@ choice!(Tell {
     4 => SocketEvent { id, event },
     5 => ServerEvent { id, event },
     6 => Closed { id },
+    7 => Got { id, got },
 });
 
 /// Sends to the other process; `false` when it is gone.
@@ -160,6 +172,7 @@ type Waker = Option<Arc<dyn Fn() + std::marker::Send + Sync>>;
 enum Waiting {
     Fetch(Sender<Tell>),
     Cookies(Sender<String>),
+    Want(Box<dyn FnOnce(Got) + std::marker::Send>),
     Socket(lumen_common::queue::Sender<WebSocketEvent>, Waker),
     Events(lumen_common::queue::Sender<EventSourceEvent>, Waker),
 }
@@ -204,7 +217,18 @@ impl RemoteFetcher {
             | Tell::Cookies { id, .. }
             | Tell::SocketEvent { id, .. }
             | Tell::ServerEvent { id, .. }
+            | Tell::Got { id, .. }
             | Tell::Closed { id } => *id,
+        };
+        let tell = match tell {
+            Tell::Got { got, .. } => {
+                let then = lock(&self.waiting).remove(&id);
+                if let Some(Waiting::Want(then)) = then {
+                    then(got);
+                }
+                return;
+            }
+            tell => tell,
         };
         let mut waiting = lock(&self.waiting);
         let over = matches!(
@@ -246,6 +270,34 @@ impl RemoteFetcher {
         if let Some(wake) = wake {
             wake();
         }
+    }
+
+    /// `then` gets the answer, or [`Got::Nothing`] if there is none; it must
+    /// not wait.
+    pub fn want(&self, want: Want, then: Box<dyn FnOnce(Got) + std::marker::Send>) {
+        let id = next_id();
+        lock(&self.waiting).insert(id, Waiting::Want(then));
+        if !(self.send)(Ask::Want { id, want })
+            && let Some(Waiting::Want(then)) = lock(&self.waiting).remove(&id)
+        {
+            then(Got::Nothing);
+        }
+    }
+
+    /// Ask and wait.
+    pub fn get(&self, want: Want) -> Got {
+        let (to, got) = channel();
+        let then = move |got| {
+            let _ = to.send(got);
+        };
+        self.want(want, Box::new(then));
+        got.recv().unwrap_or(Got::Nothing)
+    }
+
+    /// The browser is gone: nobody waits any longer.
+    pub fn over(&self) {
+        let waiting = std::mem::take(&mut *lock(&self.waiting));
+        drop(waiting);
     }
 
     /// Ask for `request` and hand the head and the parts to `head` and
@@ -321,7 +373,7 @@ impl RemoteFetcher {
     }
 
     fn is_local(url: &Url) -> bool {
-        !matches!(url.scheme(), "http" | "https" | "file")
+        !matches!(url.scheme(), "http" | "https" | "file" | "lumen-file")
     }
 }
 
@@ -658,6 +710,8 @@ impl Network {
                 with_credentials,
                 client,
             } => self.events(id, url, with_credentials, client),
+            // (For the keeper: `Process::asked`.)
+            Ask::Want { .. } => {}
         }
     }
 
