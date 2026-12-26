@@ -28,8 +28,16 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// How often [`keep`] looks.
 const LOOK: Duration = Duration::from_secs(2);
 
-/// Idle conversations kept for the next picture.
-const KEPT_SESSIONS: usize = 2;
+/// Idle conversations kept for the next pictures: as many as are decoded at
+/// a time.
+const KEPT_SESSIONS: usize = 8;
+
+/// The shared memory they may hold together. (New memory costs more than the
+/// picture's way through it.)
+const KEPT_MEMORY: usize = 32 << 20;
+
+/// They stay only this long.
+const KEPT_FOR: Duration = Duration::from_secs(3);
 
 /// Every helper starts with these: `PROCESS_CREATION_MITIGATION_POLICY_*`,
 /// `..._ALWAYS_ON` each.
@@ -145,7 +153,11 @@ impl Session {
         if fields.len().saturating_add(data.len()) > MAX_QUESTION {
             return Err(Failure::Unavailable);
         }
-        self.timed(|asker, _| asker.ask(tag, fields, data))
+        self.timed(|asker, helper| {
+            asker.ask(tag, fields, data, |section| {
+                section.give(Some(&helper.process.process))
+            })
+        })
     }
 
     /// The next `len` bytes of the last answer's pixels, into `out`. All of
@@ -179,6 +191,13 @@ struct State {
     idle: Vec<Session>,
     /// When the helper was last found in use.
     used: Option<Instant>,
+}
+
+impl State {
+    /// Shared memory of the idle conversations.
+    fn memory(&self) -> usize {
+        self.idle.iter().map(|s| s.asker.window_len()).sum()
+    }
 }
 
 /// What to do when the first helper of a role does not start.
@@ -286,6 +305,7 @@ impl Broker {
         let mut state = lock(&self.state);
         state.used = Some(Instant::now());
         if state.idle.len() < KEPT_SESSIONS
+            && state.memory() + session.asker.window_len() <= KEPT_MEMORY
             && state
                 .helper
                 .as_ref()
@@ -348,7 +368,11 @@ impl Broker {
         if busy {
             state.used = Some(Instant::now());
         }
-        if state.used.is_none_or(|used| used.elapsed() > IDLE) {
+        let unused = state.used.map_or(IDLE, |used| used.elapsed());
+        if unused >= KEPT_FOR {
+            state.idle.clear();
+        }
+        if unused >= IDLE {
             *state = State::default();
         }
         state.helper.is_some()

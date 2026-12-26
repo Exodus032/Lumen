@@ -109,6 +109,13 @@ impl Section {
         give(&self.handle, process, Some(FILE_MAP_READ | FILE_MAP_WRITE))
     }
 
+    /// The bytes (only for a section from [`given_section`]).
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `given_section` mapped `self.len` bytes for writing, and in
+        // this process nothing else refers to them. The browser never writes.
+        unsafe { std::slice::from_raw_parts_mut(self.view, self.len) }
+    }
+
     /// Append the bytes of `part` to `out`.
     pub fn append_to(&self, part: Range<usize>, out: &mut Vec<u8>) {
         assert!(part.start <= part.end && part.end <= self.len);

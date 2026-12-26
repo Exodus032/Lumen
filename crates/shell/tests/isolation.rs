@@ -51,6 +51,15 @@ fn png() -> Vec<u8> {
     out
 }
 
+/// `jpeg` with the Exif orientation `to`.
+fn turned(jpeg: &[u8], to: u8) -> Vec<u8> {
+    let mut out = jpeg[..2].to_vec();
+    out.extend(b"\xFF\xE1\0\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0");
+    out.extend([to, 0, 0, 0, 0, 0, 0, 0]);
+    out.extend(&jpeg[2..]);
+    out
+}
+
 #[test]
 fn pictures_are_the_same() {
     let here = lumen_paint::ImageCodec::new();
@@ -58,6 +67,7 @@ fn pictures_are_the_same() {
     let files = [
         png(),
         fixture("paint/tests/fixtures/red_8x8.jpg"),
+        turned(&fixture("paint/tests/fixtures/red_8x8.jpg"), 6),
         fixture("paint/tests/fixtures/alpha_4x2_lossless.webp"),
         fixture("paint/tests/fixtures/green_8x8_lossy.webp"),
         fixture("paint/tests/fixtures/gradient-444-10.avif"),
@@ -77,6 +87,8 @@ fn pictures_are_the_same() {
         let (a, b) = (a.unwrap(), b.unwrap());
         assert_eq!((a.width, a.height), (b.width, b.height), "file {index}");
         assert!(a.pixels == b.pixels, "file {index}");
+        assert_eq!(a.turned.is_some(), index == 2, "file {index}");
+        assert_eq!(a.turned.is_some(), b.turned.is_some(), "file {index}");
         assert!(frames(&a) == frames(&b), "file {index}");
         // Damaged ones: the same answer, and the helper goes on.
         for cut in [file.len() / 3, file.len() - 2] {
@@ -85,7 +97,10 @@ fn pictures_are_the_same() {
                 there.decode(&file[..cut], None),
             );
             match (a, b) {
-                (Ok(a), Ok(b)) => assert!(a.pixels == b.pixels, "file {index} to {cut}"),
+                (Ok(a), Ok(b)) => {
+                    assert!(a.pixels == b.pixels, "file {index} to {cut}");
+                    assert_eq!(a.partial, b.partial, "file {index} to {cut}");
+                }
                 (a, b) => assert_eq!(a.err(), b.err(), "file {index} to {cut}"),
             }
         }

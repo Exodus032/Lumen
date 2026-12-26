@@ -4,10 +4,10 @@
 //! What a page sends is taken apart by a lot of code: Windows' decoders for
 //! H.264, HEVC, VP9, AAC and Opus, its PDF renderer, the AV1 decoder with its
 //! assembly. A fault there would otherwise be a fault in the process that has
-//! the user's cookies and files. With `LUMEN_ISOLATE=1` that code (and the
-//! raster picture and web font decoders) runs in helper processes, one each
-//! for pictures and fonts, for sound and video, and for PDF, which start when
-//! first needed and end when idle.
+//! the user's cookies and files. So that code (and the raster picture and web
+//! font decoders) runs in helper processes, one each for pictures and fonts,
+//! for sound and video, and for PDF, which start when first needed and end
+//! when idle.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,13 +23,13 @@ use lumen_sandbox::{
     question,
 };
 
-/// Turns the helper processes on: `1`, or `force` to decode nothing where no
-/// helper starts. (With `1` that is done in the browser process then, as
-/// without the switch, and Lumen says so.)
+/// `0` decodes everything in the browser process, `force` nothing where no
+/// helper starts. (Otherwise that is done in the browser process then, and
+/// Lumen says so.)
 pub const SWITCH: &str = "LUMEN_ISOLATE";
 
 pub fn wanted() -> bool {
-    std::env::var_os(SWITCH).is_some_and(|v| v == "1") || forced()
+    std::env::var_os(SWITCH).is_none_or(|v| v != "0")
 }
 
 fn forced() -> bool {

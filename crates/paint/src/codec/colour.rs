@@ -72,6 +72,10 @@ impl Colours {
 
     /// `None` when the values are sRGB already.
     pub fn to_srgb(&self, cicp: &Cicp) -> Option<ToSrgb> {
+        // Most pictures: not worth making tables to find that out.
+        if self.icc.is_none() && (cicp.primaries, cicp.transfer) == (1, 13) {
+            return None;
+        }
         let to = match &self.icc {
             Some(icc) => ToSrgb::new(&icc.curves, icc.to_xyz, icc.from_xyz),
             None => {

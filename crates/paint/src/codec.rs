@@ -93,24 +93,80 @@ fn is_svg(bytes: &[u8], content_type: Option<&str>) -> bool {
     head.windows(4).any(|w| w == b"<svg")
 }
 
+/// Memory for the pixels of a still picture.
+pub(crate) trait Room {
+    /// `len` zeroed bytes.
+    fn room(&mut self, len: usize) -> Result<&mut [u8]>;
+}
+
+impl Room for Vec<u8> {
+    fn room(&mut self, len: usize) -> Result<&mut [u8]> {
+        *self = vec![0; len];
+        Ok(self)
+    }
+}
+
+/// A still picture whose pixels are in a [`Room`], as they are stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Still {
+    pub width: u32,
+    pub height: u32,
+    /// Exif's (1: as stored).
+    pub orientation: u8,
+    /// The file ends early or is damaged.
+    pub partial: bool,
+}
+
+impl Still {
+    pub fn into_image(self, pixels: Vec<u8>) -> DecodedImage {
+        let mut image = DecodedImage::upright(self.width, self.height, pixels, self.orientation);
+        image.partial = self.partial;
+        image
+    }
+}
+
+pub(crate) enum Decoded {
+    InRoom(Still),
+    Whole(DecodedImage),
+}
+
 /// Decode `bytes` (raster formats sniffed from magic bytes, SVG by
 /// [`is_svg`]; `content_type` otherwise only improves the error message)
 /// into premultiplied RGBA8.
 pub(crate) fn decode(bytes: &[u8], content_type: Option<&str>) -> Result<DecodedImage> {
+    if is_raster(bytes) {
+        return in_vec(|pixels| decode_raster(bytes, pixels));
+    }
+    if is_svg(bytes, content_type) {
+        return decode_svg(bytes);
+    }
+    Err(Error::Decode(match content_type {
+        Some(ct) => format!("unrecognized image data (declared as {ct})"),
+        None => "unrecognized image data".to_owned(),
+    }))
+}
+
+fn in_vec(decode: impl FnOnce(&mut Vec<u8>) -> Result<Decoded>) -> Result<DecodedImage> {
+    let mut pixels = Vec::new();
+    Ok(match decode(&mut pixels)? {
+        Decoded::InRoom(still) => still.into_image(pixels),
+        Decoded::Whole(image) => image,
+    })
+}
+
+/// As [`decode`], of a raster format, the usual still pictures into `room`.
+pub(crate) fn decode_raster(bytes: &[u8], room: &mut dyn Room) -> Result<Decoded> {
     match sniff(bytes) {
-        Some(Format::Png) => decode_png(bytes),
-        Some(Format::Jpeg) => decode_jpeg(bytes),
+        Some(Format::Png) => return decode_png(bytes, room),
+        Some(Format::Jpeg) => return decode_jpeg(bytes, room),
+        Some(Format::WebP) => return decode_webp(bytes, room),
         Some(Format::Gif) => decode_gif(bytes),
-        Some(Format::WebP) => decode_webp(bytes),
         Some(Format::Avif) => avif::decode_avif(bytes),
         Some(Format::Bmp) => bmp::decode_bmp(bytes),
         Some(Format::Ico) => ico::decode_ico(bytes),
-        None if is_svg(bytes, content_type) => decode_svg(bytes),
-        None => Err(Error::Decode(match content_type {
-            Some(ct) => format!("unrecognized image data (declared as {ct})"),
-            None => "unrecognized image data".to_owned(),
-        })),
+        None => Err(Error::Decode("not a raster picture".to_owned())),
     }
+    .map(Decoded::Whole)
 }
 
 /// The size of a still raster image from its header ([`ImageDecoder::still_size`]).
@@ -552,30 +608,55 @@ fn decode_err(format: &str, e: impl std::fmt::Display) -> Error {
 }
 
 /// `channels` bytes each (1 = grey, 2 = grey+alpha, 3 = RGB, 4 = RGBA, all
-/// straight alpha) as RGBA, in place.
+/// straight alpha) as RGBA.
 fn into_rgba(mut buf: Vec<u8>, channels: usize, width: u32, height: u32) -> Result<Vec<u8>> {
     let pixel_count = width as usize * height as usize;
-    if !(1..=4).contains(&channels) || buf.len() < pixel_count * channels {
-        return Err(Error::Decode(
-            "decoder produced a short pixel buffer".to_owned(),
-        ));
+    if buf.len() < pixel_count * channels {
+        return Err(short());
     }
-    buf.truncate(pixel_count * channels);
-    if channels != 4 {
-        buf.resize(pixel_count * 4, 0);
-        // Walk backwards: pixel i's source bytes [i*c, i*c+c) lie at or before its
-        // destination [i*4, i*4+4) and are never overwritten by pixels > i.
-        for i in (0..pixel_count).rev() {
-            let s = i * channels;
-            let px = match channels {
-                1 => [buf[s], buf[s], buf[s], 255],
-                2 => [buf[s], buf[s], buf[s], buf[s + 1]],
-                _ => [buf[s], buf[s + 1], buf[s + 2], 255],
-            };
-            buf[i * 4..i * 4 + 4].copy_from_slice(&px);
-        }
-    }
+    buf.resize(pixel_count * 4, 0);
+    spread(&mut buf, channels)?;
     Ok(buf)
+}
+
+fn short() -> Error {
+    Error::Decode("decoder produced a short pixel buffer".to_owned())
+}
+
+/// As [`into_rgba`], of the pixels packed at the start of `buf`, which has
+/// room for RGBA.
+fn spread(buf: &mut [u8], channels: usize) -> Result<()> {
+    if !(1..=4).contains(&channels) {
+        return Err(short());
+    }
+    if channels == 4 {
+        return Ok(());
+    }
+    // Walk backwards: pixel i's source bytes [i*c, i*c+c) lie at or before its
+    // destination [i*4, i*4+4) and are never overwritten by pixels > i.
+    for i in (0..buf.len() / 4).rev() {
+        let s = i * channels;
+        let px = match channels {
+            1 => [buf[s], buf[s], buf[s], 255],
+            2 => [buf[s], buf[s], buf[s], buf[s + 1]],
+            _ => [buf[s], buf[s + 1], buf[s + 2], 255],
+        };
+        buf[i * 4..i * 4 + 4].copy_from_slice(&px);
+    }
+    Ok(())
+}
+
+/// Bytes of RGBA.
+fn rgba_len(width: u32, height: u32) -> usize {
+    width as usize * height as usize * 4
+}
+
+/// Straight RGBA as a [`DecodedImage`] has it.
+fn finish(rgba: &mut [u8], colours: &Colours) {
+    if let Some(to) = colours.conversion() {
+        convert(rgba, &to);
+    }
+    premultiply(rgba);
 }
 
 /// Decoded RGBA with straight alpha, on its way to a [`DecodedImage`].
@@ -583,8 +664,6 @@ struct Straight {
     pixels: Vec<u8>,
     width: u32,
     height: u32,
-    /// Exif's (1: as stored).
-    orientation: u8,
     /// The file ends early or is damaged.
     partial: bool,
 }
@@ -595,26 +674,13 @@ impl Straight {
             pixels,
             width,
             height,
-            orientation: 1,
             partial: false,
         }
     }
 
-    /// Nothing but the size is known of a damaged file: browsers show an
-    /// empty picture.
-    fn empty(width: u32, height: u32) -> Straight {
-        let mut out = Straight::new(vec![0; width as usize * height as usize * 4], width, height);
-        out.partial = true;
-        out
-    }
-
     fn finish(mut self, colours: &Colours) -> Result<DecodedImage> {
-        if let Some(to) = colours.conversion() {
-            convert(&mut self.pixels, &to);
-        }
-        premultiply(&mut self.pixels);
-        let mut image =
-            DecodedImage::upright(self.width, self.height, self.pixels, self.orientation);
+        finish(&mut self.pixels, colours);
+        let mut image = DecodedImage::raster(self.width, self.height, self.pixels);
         image.partial = self.partial;
         Ok(image)
     }
@@ -712,7 +778,7 @@ fn png_colours(info: &png::Info<'_>) -> Colours {
     Colours::stated(gamma.into_value(), points)
 }
 
-fn decode_png(bytes: &[u8]) -> Result<DecodedImage> {
+fn decode_png(bytes: &[u8], room: &mut dyn Room) -> Result<Decoded> {
     let mut reader = open_png(bytes)?;
     let channels = png_channels(&reader)?;
     let info = reader.info();
@@ -722,43 +788,48 @@ fn decode_png(bytes: &[u8]) -> Result<DecodedImage> {
     if info.animation_control().is_some_and(|a| a.num_frames > 1)
         && let Some(image) = decode_png_animation(bytes, &colours)?
     {
-        return Ok(image);
+        return Ok(Decoded::Whole(image));
     }
     let size = reader.output_buffer_size().ok_or(Error::TooLarge)?;
-    let mut buf = vec![0; size];
-    let mut out = match reader.next_frame(&mut buf) {
-        Ok(_) => Straight::new(into_rgba(buf, channels, width, height)?, width, height),
+    let rgba = room.room(rgba_len(width, height).max(size))?;
+    let mut partial = false;
+    match reader.next_frame(rgba) {
+        Ok(_) => spread(rgba, channels)?,
         Err(png::DecodingError::LimitsExceeded) => return Err(Error::TooLarge),
-        Err(_) if interlaced => {
-            // (Passes that are missing are black, the pixels are there.)
-            let mut out = Straight::new(into_rgba(buf, channels, width, height)?, width, height);
-            out.partial = true;
-            out
+        Err(_) => {
+            partial = true;
+            if interlaced {
+                // (Passes that are missing are black, the pixels are there.)
+                spread(rgba, channels)?;
+            } else {
+                rgba.fill(0);
+                png_rows(bytes, channels, rgba)?;
+            }
         }
-        Err(_) => png_rows(bytes, channels)?,
-    };
+    }
+    finish(rgba, &colours);
     // (`eXIf` can be behind the pixels, but is not then.)
-    let info = reader.info();
-    out.orientation = info
-        .exif_metadata
-        .as_ref()
-        .map_or(1, |e| exif::orientation(e));
-    out.finish(&colours)
+    let exif = reader.info().exif_metadata.as_ref();
+    Ok(Decoded::InRoom(Still {
+        width,
+        height,
+        orientation: exif.map_or(1, |e| exif::orientation(e)),
+        partial,
+    }))
 }
 
 /// The rows of a damaged file up to the damage.
-fn png_rows(bytes: &[u8], channels: usize) -> Result<Straight> {
+fn png_rows(bytes: &[u8], channels: usize, rgba: &mut [u8]) -> Result<()> {
     let mut reader = open_png(bytes)?;
-    let (width, height) = (reader.info().width, reader.info().height);
-    let mut out = Straight::empty(width, height);
-    for to in out.pixels.chunks_exact_mut(width as usize * 4) {
+    let width = reader.info().width;
+    for to in rgba.chunks_exact_mut(width as usize * 4) {
         let Ok(Some(row)) = reader.next_row() else {
             break;
         };
         let row = into_rgba(row.data().to_vec(), channels, width, 1)?;
         to.copy_from_slice(&row);
     }
-    Ok(out)
+    Ok(())
 }
 
 /// An animated PNG, its frames put together (within
@@ -890,7 +961,7 @@ fn jpeg_decoder(bytes: &[u8]) -> zune_jpeg::JpegDecoder<ZCursor<&[u8]>> {
     zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), jpeg_options(ColorSpace::RGBA))
 }
 
-fn decode_jpeg(bytes: &[u8]) -> Result<DecodedImage> {
+fn decode_jpeg(bytes: &[u8], room: &mut dyn Room) -> Result<Decoded> {
     let mut decoder = jpeg_decoder(bytes);
     decoder
         .decode_headers()
@@ -916,20 +987,28 @@ fn decode_jpeg(bytes: &[u8]) -> Result<DecodedImage> {
         print.is_none() && (colours.is_gray() != Some(true) || input == Some(ColorSpace::Luma));
     let colours = if fits { colours } else { Colours::default() };
     let orientation = decoder.exif().map_or(1, |e| exif::orientation(e));
-    let mut out = match decoder.decode() {
-        Ok(pixels) => {
-            let mut pixels = into_rgba(pixels, channels, width, height)?;
-            if let Some(input) = print {
-                for pixel in pixels.as_chunks_mut::<4>().0 {
-                    *pixel = without_inks(*pixel, input == ColorSpace::YCCK);
-                }
+    let size = decoder.output_buffer_size().ok_or(Error::TooLarge)?;
+    let rgba = room.room(rgba_len(width, height).max(size))?;
+    let decoded = decoder.decode_into(rgba);
+    let partial = decoded.is_err();
+    if partial {
+        // Nothing but the size is known: browsers show an empty picture.
+        rgba.fill(0);
+    } else {
+        spread(rgba, channels)?;
+        if let Some(input) = print {
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                *pixel = without_inks(*pixel, input == ColorSpace::YCCK);
             }
-            Straight::new(pixels, width, height)
         }
-        Err(_) => Straight::empty(width, height),
-    };
-    out.orientation = orientation;
-    out.finish(&colours)
+        finish(rgba, &colours);
+    }
+    Ok(Decoded::InRoom(Still {
+        width,
+        height,
+        orientation,
+        partial,
+    }))
 }
 
 fn decode_gif(bytes: &[u8]) -> Result<DecodedImage> {
@@ -1233,7 +1312,7 @@ impl FrameGeom {
     }
 }
 
-fn decode_webp(bytes: &[u8]) -> Result<DecodedImage> {
+fn decode_webp(bytes: &[u8], room: &mut dyn Room) -> Result<Decoded> {
     let map = |e: image_webp::DecodingError| match e {
         image_webp::DecodingError::ImageTooLarge => Error::TooLarge,
         e => decode_err("WebP", e),
@@ -1248,20 +1327,32 @@ fn decode_webp(bytes: &[u8]) -> Result<DecodedImage> {
         let to = colours.conversion();
         let animation = decode_webp_animation(&mut decoder, width, height, to.as_ref());
         if let Ok(Some(image)) = animation {
-            return Ok(image);
+            return Ok(Decoded::Whole(image));
         }
         decoder.reset_animation();
     }
     let size = decoder.output_buffer_size().ok_or(Error::TooLarge)?;
     let channels = if decoder.has_alpha() { 4 } else { 3 };
-    let mut buf = vec![0; size];
-    // (Its Exif orientation is not followed, in Chromium neither.)
-    match decoder.read_image(&mut buf) {
-        Ok(()) => Straight::new(into_rgba(buf, channels, width, height)?, width, height),
+    let rgba = room.room(rgba_len(width, height).max(size))?;
+    let partial = match decoder.read_image(&mut rgba[..size]) {
+        Ok(()) => {
+            spread(rgba, channels)?;
+            finish(rgba, &colours);
+            false
+        }
         Err(image_webp::DecodingError::ImageTooLarge) => return Err(Error::TooLarge),
-        Err(_) => Straight::empty(width, height),
-    }
-    .finish(&colours)
+        Err(_) => {
+            rgba.fill(0);
+            true
+        }
+    };
+    Ok(Decoded::InRoom(Still {
+        width,
+        height,
+        // (Its Exif orientation is not followed, in Chromium neither.)
+        orientation: 1,
+        partial,
+    }))
 }
 
 /// Animated WebP playback: the decoder composites each frame into the full
@@ -1418,7 +1509,7 @@ mod tests {
         writer.write_image_data(&[0, 0, 255, 128]).unwrap();
         writer.finish().unwrap();
 
-        let image = decode_png(&file).unwrap();
+        let image = decode(&file, None).unwrap();
         assert_eq!(image.pixels, [255, 0, 0, 255].repeat(2));
         let animation = image.animation.expect("plays");
         assert_eq!(animation.frame_count(), 3);
@@ -1441,8 +1532,8 @@ mod tests {
         let mut writer = encoder.write_header().unwrap();
         writer.write_image_data(&[200; 64 * 64 * 3]).unwrap();
         writer.finish().unwrap();
-        assert!(!decode_png(&file).unwrap().partial);
-        let image = decode_png(&file[..file.len() / 2]).unwrap();
+        assert!(!decode(&file, None).unwrap().partial);
+        let image = decode(&file[..file.len() / 2], None).unwrap();
         assert!(image.partial);
         assert_eq!((image.width, image.height), (64, 64));
         assert_eq!(image.pixels[..4], [200, 200, 200, 255]);
