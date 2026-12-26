@@ -26,7 +26,8 @@ use wasm_encoder::reencode::{Reencode, RoundtripReencoder};
 use wasm_encoder::{
     CodeSection, ConstExpr, ElementSection, Elements, Encode, EntityType, ExportKind,
     ExportSection, Function, FunctionSection, GlobalSection, GlobalType, HeapType, ImportSection,
-    Instruction, Module, RawSection, RefType, SectionId, TableSection, TableType, TypeSection,
+    Instruction, Module, RawSection, RefType, SectionId, StartSection, TableSection, TableType,
+    TypeSection,
 };
 use wasmparser::{
     BinaryReader, BlockType, ElementItems, ElementKind, ElementSectionReader, GlobalSectionReader,
@@ -247,6 +248,19 @@ fn stub(scan: &Scan, ty: u32, table: u32, ask: impl Fn(&mut Function)) -> Functi
     f
 }
 
+/// Puts all `count` functions of a passive segment into `table`. (For an
+/// active one the engine makes code entry by entry.)
+fn put_segment(f: &mut Function, table: u32, segment: u32, at: u32, count: u32) {
+    f.instruction(&Instruction::I32Const(at as i32));
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::I32Const(count as i32));
+    f.instruction(&Instruction::TableInit {
+        elem_index: segment,
+        table,
+    });
+    f.instruction(&Instruction::ElemDrop(segment));
+}
+
 /// The door of function `own`: it calls on through the `board`.
 fn door(scan: &Scan, own: u32, board: u32, want: u32) -> Function {
     let ty = scan.functions[(own + scan.imported_functions) as usize];
@@ -327,10 +341,12 @@ pub fn doors(scan: &Scan) -> &[u32] {
 /// functions, `need`, `fill` and, if it waits, `wait` (see [`helper_body`]).
 /// It exports, in this order: the doors, one function for each of
 /// [`Scan::segments`], all tables and then the board, memories, globals,
-/// tags, `want`, the stubs in lazy tables.
+/// tags, `want`, what fills the board and the lazy tables (to be called
+/// first), the stubs in lazy tables.
 pub fn core(scan: &Scan) -> Result<Vec<u8>, Error> {
     let mut extra = ExtraTypes::new(scan);
     let need_type = extra.index(&[ValType::I32], &[]);
+    let setup_type = extra.index(&[], &[]);
     let fill_type = extra.index(&[ValType::I32, ValType::I32], &[]);
     let (i, l) = (ValType::I32, ValType::I64);
     let wait_type = extra.index(&[i, i, l, l, l, l], &[i]);
@@ -398,6 +414,7 @@ pub fn core(scan: &Scan) -> Result<Vec<u8>, Error> {
             }));
         }
     }
+    functions.function(setup_type);
     let first_entry = stubs + waiting.len() as u32;
     let ends = first_entry + entries.len() as u32;
 
@@ -420,6 +437,7 @@ pub fn core(scan: &Scan) -> Result<Vec<u8>, Error> {
     (0..scan.globals.len() as u32).for_each(|i| export(ExportKind::Global, i));
     (0..scan.tags.len() as u32).for_each(|i| export(ExportKind::Tag, i));
     export(ExportKind::Global, want);
+    export(ExportKind::Func, ends);
     (first_entry..ends).for_each(|i| export(ExportKind::Func, i));
 
     let mut module = Module::new();
@@ -442,6 +460,7 @@ pub fn core(scan: &Scan) -> Result<Vec<u8>, Error> {
     globals.global(WANT, &ConstExpr::i32_const(0));
     module.section(&globals);
     module.section(&exports);
+    let mut setup = Function::new([]);
     let mut elements = ElementSection::new();
     if !scan.sections.elements.is_empty() {
         let r = ElementSectionReader::new(reader(scan, &scan.sections.elements))?;
@@ -473,19 +492,28 @@ pub fn core(scan: &Scan) -> Result<Vec<u8>, Error> {
                 let at = place(&entries, &entry).map_or(stubs, |i| first_entry + i);
                 list.push(at);
             }
-            let offset = re.const_expr(offset_expr.clone())?;
-            elements.active(Some(table), &offset, Elements::Functions(list.into()));
+            let mut offset = offset_expr.get_operators_reader();
+            let Operator::I32Const { value } = offset.read()? else {
+                return Err(Error::InvalidConstExpr);
+            };
+            put_segment(
+                &mut setup,
+                table,
+                elements.len(),
+                value as u32,
+                list.len() as u32,
+            );
+            elements.passive(Elements::Functions(list.into()));
         }
     }
     let mut start = Vec::with_capacity(scan.bodies.len());
     for f in own {
         start.push(stubs + place(&waiting, &scan.functions[f as usize])?);
     }
-    elements.active(
-        Some(board),
-        &ConstExpr::i32_const(0),
-        Elements::Functions(start.into()),
-    );
+    put_segment(&mut setup, board, elements.len(), 0, start.len() as u32);
+    elements.passive(Elements::Functions(start.into()));
+    setup.instruction(&Instruction::End);
+    code.function(&setup);
     module.section(&elements);
     copied(
         &mut module,
@@ -915,6 +943,7 @@ pub fn late_doors(scan: &Scan, table: u32, slots: &[Slot]) -> Result<Vec<u8>, Er
     imports.import("", "", EntityType::Table(ty));
     imports.import("", "", EntityType::Table(board_type(scan)));
     imports.import("", "", EntityType::Global(WANT));
+    let mut start = Function::new([]);
     let mut elements = ElementSection::new();
     for run in slots.chunk_by(|a, b| a.at + 1 == b.at) {
         let mut doors = Vec::with_capacity(run.len());
@@ -922,13 +951,21 @@ pub fn late_doors(scan: &Scan, table: u32, slots: &[Slot]) -> Result<Vec<u8>, Er
             doors.push(place(&list, &slot.function)?);
         }
         // (No table without 64-bit addresses is longer.)
-        let at = ConstExpr::i32_const(run[0].at as u32 as i32);
-        elements.active(Some(0), &at, Elements::Functions(doors.into()));
+        let at = run[0].at as u32;
+        put_segment(&mut start, 0, elements.len(), at, doors.len() as u32);
+        elements.passive(Elements::Functions(doors.into()));
     }
+    start.instruction(&Instruction::End);
+    let mut extra = ExtraTypes::new(scan);
+    functions.function(extra.index(&[], &[]));
+    code.function(&start);
     let mut module = Module::new();
-    module.section(&types(scan, Some(&used), &[])?);
+    module.section(&types(scan, Some(&used), extra.list())?);
     module.section(&imports);
     module.section(&functions);
+    module.section(&StartSection {
+        function_index: list.len() as u32,
+    });
     module.section(&elements);
     module.section(&code);
     Ok(module.finish())

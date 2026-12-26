@@ -18,7 +18,7 @@ use crate::split::{self, Division, Needs};
 /// Modules with less code are compiled in one piece.
 const WHOLE: usize = 32 << 10;
 /// Code in one part.
-const PART: usize = 16 << 10;
+const PART: usize = 4 << 10;
 /// A part in which the clock finds a thread so often gets better code.
 const HOT: u32 = 2;
 
@@ -318,8 +318,11 @@ impl Compiled {
             + scan.globals.len()
             + scan.tags.len()
             + 2;
-        let stubs = own.drain(shared..).filter_map(Extern::into_func);
-        let stubs = stubs.map(|f| f.to_raw(&mut store) as usize).collect();
+        let mut others = own.drain(shared..).filter_map(Extern::into_func);
+        if let Some(setup) = others.next() {
+            setup.call(&mut store, &[], &mut [])?;
+        }
+        let stubs = others.map(|f| f.to_raw(&mut store) as usize).collect();
         let links = Links {
             functions: functions.cloned().collect(),
             own,
