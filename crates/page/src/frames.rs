@@ -1464,6 +1464,7 @@ impl Engine {
                 let Some(rt) = slot.runtime.as_ref() else {
                     return false;
                 };
+                self.tell_corner(slot, rt);
                 let element = slot.element;
                 let _ = rt
                     .commands
@@ -1494,6 +1495,7 @@ impl Engine {
                 let slot = &self.frames[index];
                 let local = self.frame_local_point(slot, pos);
                 if let Some(rt) = &slot.runtime {
+                    self.tell_corner(slot, rt);
                     let _ = rt.commands.send(EngineCommand::Input(InputEvent::Wheel {
                         pos: local,
                         dx,
@@ -1566,6 +1568,13 @@ impl Engine {
         self.frames
             .iter()
             .position(|s| s.element == target && s.runtime.is_some())
+    }
+
+    /// The frame's document is about to say where on the screen a pointer is.
+    fn tell_corner(&self, slot: &FrameSlot, rt: &FrameRuntime) {
+        let (at, scroll) = (slot.rect, self.scroll);
+        let corner = Point::new(at.x - scroll.x, at.y - scroll.y);
+        self.place.set_corner(rt.context, corner);
     }
 
     fn frame_local_point(&self, slot: &FrameSlot, pos: Point) -> Point {
@@ -1683,6 +1692,13 @@ impl Engine {
             rect.width,
             rect.height,
         )
+    }
+
+    pub(crate) fn tell_corner_of(&self, element: NodeId) {
+        let slot = self.frames.iter().find(|s| s.element == element);
+        if let Some((slot, rt)) = slot.and_then(|s| Some((s, s.runtime.as_ref()?))) {
+            self.tell_corner(slot, rt);
+        }
     }
 
     /// `pos` of this document in the space of the frame's.

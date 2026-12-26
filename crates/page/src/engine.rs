@@ -90,6 +90,11 @@ const TURN_STEPS: [&str; 9] = [
 /// collects (again every this long while input continues).
 const INPUT_GC_DELAY: Duration = Duration::from_secs(1);
 
+/// A window's document leaves a realm of about a megabyte to the pages that
+/// share its heap; an idle one of them would keep it. Several windows that
+/// close together are one collection.
+const WINDOW_GC_DELAY: Duration = Duration::from_secs(1);
+
 /// The input-burst collection waits at least this long after the latest
 /// input, so it runs between keystrokes rather than delaying one.
 const INPUT_GC_PAUSE: Duration = Duration::from_millis(150);
@@ -287,6 +292,14 @@ impl Commands {
         let ends =
             |cmd: &EngineCommand| matches!(cmd, EngineCommand::Shutdown | EngineCommand::Discard);
         self.disconnected.get() || self.backlog.borrow().iter().any(ends)
+    }
+
+    /// The owner is gone without a word: what it had to say about the end
+    /// comes first (it lets go right after `Shutdown`).
+    fn dropped(&self) -> bool {
+        let ends =
+            |cmd: &EngineCommand| matches!(cmd, EngineCommand::Shutdown | EngineCommand::Discard);
+        self.disconnected.get() && !self.backlog.borrow().iter().any(ends)
     }
 
     /// What is being done is over: the document is about to go elsewhere, or
@@ -798,7 +811,7 @@ impl Engine {
             return Some(End::Moved);
         }
         let mut pending = self.ready_command();
-        if self.cmds.disconnected.get() {
+        if pending.is_none() && self.cmds.dropped() {
             return Some(End::Dropped);
         }
         let started = Instant::now();
@@ -858,7 +871,7 @@ impl Engine {
         if self.moved {
             Some(End::Moved)
         } else {
-            self.cmds.disconnected.get().then_some(End::Dropped)
+            self.cmds.dropped().then_some(End::Dropped)
         }
     }
 
@@ -1159,6 +1172,9 @@ impl Engine {
                 post,
                 initiator,
             } => self.navigate(url, kind, post, initiator),
+            EngineCommand::WindowLeft => {
+                self.gc_at.get_or_insert(Instant::now() + WINDOW_GC_DELAY);
+            }
             EngineCommand::Revisit(point) => {
                 if point.url.scheme() == "about" {
                     self.frame_srcdoc = point.srcdoc;

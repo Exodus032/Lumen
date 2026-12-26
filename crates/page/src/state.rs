@@ -4509,6 +4509,10 @@ impl ScriptHost for DocState {
         self.place.window()
     }
 
+    fn corner(&self) -> Point {
+        self.place.corner()
+    }
+
     fn place_window(&mut self, place: WindowPlace) {
         self.place.set_window(place);
         self.out.emit(EngineEvent::PlaceWindow(place));

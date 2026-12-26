@@ -1518,7 +1518,7 @@ I.frameKept = id => N.connected(id);
 I.frameShown = id => N.connected(id) && N.rects(id).length > 0;
 const windowAt = i => { loadChunk('win'); return I.windowPlace()[i]; };
 const moveWindow = (how, a, b) => { loadChunk('win'); I.moveWindow(how, a, b); };
-const frameGone = () => (N.frameIsFrame() && N.fromParent('frameKept') === false) || N.contextClosed(N.context());
+const frameGone = () => (N.frameIsFrame() && N.fromParent('frameKept') === false) || (N.contextClosed(N.context()) && N.contextLink(N.context(), 1) < 0);
 // A frame without a box has no viewport.
 // (Asked with every size of the window; a document stays a frame's or not.)
 let framed;
@@ -1530,7 +1530,7 @@ getters(G, {
   opener: [function () { loadChunk('win'); return I.openerGet(); }, function (v) { loadChunk('win'); I.openerSet(v); }],
   frameElement() { return frameGone() ? null : N.frameElement(); },
   name: [function () { return N.frameName(); }, function (v) { N.setFrameName(String(v)); }],
-  closed: frameGone,
+  closed() { return frameGone() || N.contextClosed(N.context()); },
   document() { return document; },
 });
 // [Replaceable] attributes: an accessor pair each from the first use on
