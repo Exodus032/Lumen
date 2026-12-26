@@ -1,9 +1,13 @@
 #!/bin/bash
-# cmpb.sh <filter> <runs> <turns> [exe...]: alternating, minimum of all.
-E=C:/Users/lukab/brwoser-rebuild/target/agent-CssNew; H=C:/Users/lukab/brwoser-rebuild/target/sites/html
+# cmpb.sh <filter> <runs> <turns> [old new...]: the builds of hb.sh in turn,
+# the smallest of all runs side by side. PAGES: saved pages for the tasks that
+# need one (SITES: where they are, target/sites/html).
+HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../.." && pwd)
+E=${PERF_DIR:-$ROOT/target/perf}; mkdir -p "$E/tmp"
+H=${SITES:-$ROOT/target/sites/html}
 f=$1 r=$2 t=$3; shift 3; X=${*:-old new}
 cd $E/tmp; for x in $X; do : > hb.$x.txt; done
-for i in $(seq $t); do for x in $X; do $E/hb-$x.exe "$f" $r $H/github.L.html $H/bbc-news.L.html $H/wikipedia-rust.L.html $H/amazon.L.html >> hb.$x.txt 2>/dev/null; done; done
+for i in $(seq $t); do for x in $X; do $E/hb-$x.exe "$f" $r ${PAGES:-$H/github.L.html $H/bbc-news.L.html $H/wikipedia-rust.L.html} >> hb.$x.txt 2>/dev/null; done; done
 python - $X <<'P'
 import sys,re
 D={}

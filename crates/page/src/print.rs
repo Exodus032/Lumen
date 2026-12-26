@@ -710,6 +710,7 @@ mod tests {
             text_range: 0..0,
             bidi_level: 0,
             turn: 0,
+            sub: 0,
         })
     }
 

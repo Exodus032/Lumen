@@ -8,7 +8,7 @@ use lumen_common::dom::NodeId as DomId;
 use lumen_common::geom::{EdgeSizes, Edges, Point, Rect, Size, round};
 use lumen_common::layout::{
     Backdrop, Fragment, FragmentId, FragmentKind, GridTracks, LayoutTree, PositionedGlyph,
-    TextControlGeometry, TextFragment, VideoFragment, layout_unit, overflow_areas,
+    TextControlGeometry, TextFragment, VideoFragment, each_overflow_area, layout_unit,
 };
 use lumen_common::style::{
     BorderStyle, Color, ColorScheme, ComputedStyle, ContainerSize, ContainerType, CornerRadius,
@@ -18,7 +18,9 @@ use taffy::NodeId;
 
 use crate::columns::{ColumnData, ColumnMap};
 use crate::control::{self, CARET_WIDTH, ControlBox, ListBox};
+use crate::frags::Frags;
 use crate::inline::{InlineContent, InlineResult, PieceKind};
+use crate::keep::{Keeper, Source, Sources};
 use crate::subtree::{self, Boundaries, Frame};
 use crate::tree::{BoxKind, BoxTree, Marker, is_out_of_flow};
 
@@ -54,6 +56,59 @@ pub(crate) fn edges(r: taffy::Rect<f32>) -> EdgeSizes {
     }
 }
 
+/// `l` on the 1/64 px grid (Chrome's `LayoutUnit`). Every position is a sum
+/// of whole 1/64 px, which `f32` adds exactly: a box that is laid out
+/// elsewhere has the same geometry, moved ([`crate::keep`]).
+pub(crate) fn unit_layout(l: &taffy::Layout) -> taffy::Layout {
+    let edges = |r: taffy::Rect<f32>| taffy::Rect {
+        left: layout_unit(r.left),
+        right: layout_unit(r.right),
+        top: layout_unit(r.top),
+        bottom: layout_unit(r.bottom),
+    };
+    taffy::Layout {
+        location: l.location.map(layout_unit),
+        size: l.size.map(layout_unit),
+        border: edges(l.border),
+        padding: edges(l.padding),
+        margin: edges(l.margin),
+        ..*l
+    }
+}
+
+/// Glyph positions are on a grid of their own, finer than any raster.
+fn glyph_unit(v: f32) -> f32 {
+    round(v * 256.0) / 256.0
+}
+
+/// Move `f`, whose geometry is relative to `at`, there: onto the 1/64 px
+/// grid like the boxes.
+fn place(f: &mut Fragment, at: Point) {
+    f.rect = Rect::new(
+        at.x + layout_unit(f.rect.x),
+        at.y + layout_unit(f.rect.y),
+        layout_unit(f.rect.width),
+        layout_unit(f.rect.height),
+    );
+    if let FragmentKind::Text(t) = &mut f.kind {
+        let from = t.baseline;
+        t.baseline = at.y + layout_unit(from);
+        for g in &mut t.glyphs {
+            g.x = at.x + glyph_unit(g.x);
+            g.y = t.baseline + glyph_unit(g.y - from);
+        }
+    } else {
+        let edges = |e: EdgeSizes| EdgeSizes {
+            top: layout_unit(e.top),
+            right: layout_unit(e.right),
+            bottom: layout_unit(e.bottom),
+            left: layout_unit(e.left),
+        };
+        f.border = edges(f.border);
+        f.padding = edges(f.padding);
+    }
+}
+
 /// Absolute border-box origins of every box below `root`, which is placed
 /// at `origin` (out-of-flow boxes are placed relative to the containing
 /// block that hoisted them).
@@ -77,8 +132,8 @@ pub(crate) fn absolute_positions(
         for (c, shift) in in_flow.map(|c| (c, shift)).chain(hoisted) {
             let loc = tree.node(c).layout.location;
             pos[usize::from(c)] = taffy::Point {
-                x: origin.x + loc.x,
-                y: origin.y + loc.y + shift,
+                x: origin.x + layout_unit(loc.x),
+                y: origin.y + layout_unit(loc.y) + shift,
             };
             stack.push(c);
         }
@@ -96,7 +151,7 @@ pub(crate) fn content_shift(tree: &BoxTree, id: NodeId) -> f32 {
         _ => 0.0,
     };
     if !node.center_content {
-        return -trim;
+        return layout_unit(-trim);
     }
     let l = &node.layout;
     let top = l.border.top + l.padding.top;
@@ -115,49 +170,42 @@ pub(crate) fn content_shift(tree: &BoxTree, id: NodeId) -> f32 {
             .map(|c| c.layout.location.y + c.layout.size.height + c.layout.margin.bottom - top)
             .fold(0.0, f32::max),
     };
-    ((avail - used) / 2.0).max(0.0) - trim
+    layout_unit(((avail - used) / 2.0).max(0.0) - trim)
 }
 
-/// Fragments under construction, in fixed-size chunks: growing one big
-/// `Vec` would hold the old and the doubled buffer at once (and keep up to
-/// half of it as slack). [`Frags::into_vec`] moves them into an exact-size
-/// `Vec`, freeing each chunk as it goes.
-#[derive(Default)]
-struct Frags {
-    chunks: Vec<Vec<Fragment>>,
-    len: usize,
+/// What a box tree becomes.
+pub(crate) struct Emitted {
+    pub frags: Frags,
+    pub text_control: Option<Box<TextControlGeometry>>,
+    pub top_layer: Vec<FragmentId>,
+    pub backdrops: Vec<Backdrop>,
+    pub grid_tracks: HashMap<DomId, GridTracks>,
+    /// The records of layout boundaries in it, laid out on their own.
+    pub records: crate::memo::Records,
 }
 
-impl Frags {
-    const CHUNK: usize = 1024;
-
-    fn push(&mut self, fragment: Fragment) -> FragmentId {
-        let id = FragmentId(u32::try_from(self.len).expect("too many fragments"));
-        match self.chunks.last_mut() {
-            Some(c) if c.len() < Self::CHUNK => c.push(fragment),
-            _ => {
-                let mut c = Vec::with_capacity(if self.len == 0 { 16 } else { Self::CHUNK });
-                c.push(fragment);
-                self.chunks.push(c);
-            }
+impl Emitted {
+    /// The root fragment covers the viewport.
+    pub fn cover(&mut self, root: FragmentId, viewport: Size) {
+        for b in &self.backdrops {
+            self.frags.get_mut(b.fragment).rect =
+                Rect::new(0.0, 0.0, viewport.width, viewport.height);
         }
-        self.len += 1;
-        id
+        let f = self.frags.get_mut(root);
+        f.rect.width = f.rect.width.max(viewport.width - f.rect.x);
+        f.rect.height = f.rect.height.max(viewport.height - f.rect.y);
     }
+}
 
-    fn get_mut(&mut self, id: FragmentId) -> &mut Fragment {
-        let i = id.index();
-        // The first chunk grows from 16 up to CHUNK, the others start full size.
-        &mut self.chunks[i / Self::CHUNK][i % Self::CHUNK]
-    }
-
-    fn into_vec(self) -> Vec<Fragment> {
-        let mut out = Vec::with_capacity(self.len);
-        for chunk in self.chunks {
-            out.extend(chunk);
-        }
-        out
-    }
+/// Measure what `tree`'s fragments scroll: `document_size` covers the
+/// viewport and all fragments except control content (clipped to its
+/// control). And their transforms and the query containers.
+pub(crate) fn measure(tree: &mut LayoutTree, viewport: Size) {
+    let fixed = tree.viewport_fixed();
+    (tree.document_size, tree.scroll_overflow) =
+        scroll_overflow(&tree.fragments, fixed.as_deref(), tree.root, viewport);
+    tree.resolve_transforms();
+    tree.container_sizes = container_sizes(&tree.fragments);
 }
 
 /// Turns the laid-out box tree into fragments. It owns the box tree and
@@ -171,6 +219,9 @@ pub(crate) struct Emitter<'a> {
     text_control: Option<Box<TextControlGeometry>>,
     /// Glyphs of the text fragment being extended (see [`Self::end_text`]).
     glyphs: Vec<PositionedGlyph>,
+    /// The text and inline box fragments of the line being emitted, still
+    /// relative to their inline formatting context.
+    line_frags: Vec<FragmentId>,
     /// Full layout: layout boundaries are emitted from their own subtree
     /// layout ([`subtree::layout_boundary`]) instead of the main tree.
     boundaries: Option<&'a Boundaries<'a>>,
@@ -188,6 +239,11 @@ pub(crate) struct Emitter<'a> {
     /// Track lists of grid containers in boundary subtrees laid out on
     /// their own (they win over the main tree's).
     grid_tracks: HashMap<DomId, GridTracks>,
+    /// Where the fragments of kept boxes come from, by box.
+    sources: Sources,
+    keeper: Option<&'a Keeper<'a>>,
+    /// The fragments of the layout before.
+    old: &'a [Fragment],
 }
 
 /// One open inline box fragment on the current line.
@@ -309,6 +365,7 @@ impl<'a> Emitter<'a> {
             frags: Frags::default(),
             text_control: None,
             glyphs: Vec::new(),
+            line_frags: Vec::new(),
             boundaries,
             symbol_style: None,
             top_layer: Vec::new(),
@@ -316,7 +373,58 @@ impl<'a> Emitter<'a> {
             colmap: None,
             records: crate::memo::Records::default(),
             grid_tracks: HashMap::new(),
+            sources: Sources::default(),
+            keeper: None,
+            old: &[],
         }
+    }
+
+    /// The tree has kept boxes: their fragments come from `sources`, out of
+    /// `old`.
+    pub fn keep(&mut self, sources: Sources, keeper: Option<&'a Keeper<'a>>, old: &'a [Fragment]) {
+        self.sources = sources;
+        self.keeper = keeper;
+        self.old = old;
+    }
+
+    /// Emit the kept box `id`.
+    fn emit_kept(&mut self, id: NodeId, parent: Option<FragmentId>) -> FragmentId {
+        let source = self.sources.take(usize::from(id));
+        let margin = edges(unit_layout(&self.tree.node(id).layout).margin);
+        match source.expect("kept boxes have a source") {
+            Source::Fresh(laid) => {
+                let out = laid.emit(self.boundaries, self.keeper, self.old);
+                let at = self.append(parent, out);
+                self.frags.get_mut(at).margin = margin;
+                at
+            }
+            Source::Move { from, by } => {
+                let at = self.frags.push_moved(from, by, margin);
+                if let Some(p) = parent {
+                    self.frags.get_mut(p).children.push(at);
+                }
+                at
+            }
+        }
+    }
+
+    /// Add a fragment of the line being emitted, relative to its inline
+    /// formatting context until the line is complete.
+    fn push_inline(&mut self, parent: FragmentId, fragment: Fragment) -> FragmentId {
+        let id = self.push(Some(parent), fragment);
+        self.line_frags.push(id);
+        id
+    }
+
+    /// Add a fragment whose geometry is relative to `at`.
+    pub(crate) fn push_at(
+        &mut self,
+        parent: FragmentId,
+        at: Point,
+        mut fragment: Fragment,
+    ) -> FragmentId {
+        place(&mut fragment, at);
+        self.push(Some(parent), fragment)
     }
 
     pub(crate) fn push(&mut self, parent: Option<FragmentId>, fragment: Fragment) -> FragmentId {
@@ -342,7 +450,10 @@ impl<'a> Emitter<'a> {
     /// emitted once; its content is dropped afterwards.
     pub fn emit_box(&mut self, id: NodeId, parent: Option<FragmentId>) -> FragmentId {
         let idx = usize::from(id);
-        let layout = self.tree.nodes[idx].layout;
+        if matches!(self.tree.nodes[idx].kind, BoxKind::Kept(_)) {
+            return self.emit_kept(id, parent);
+        }
+        let layout = unit_layout(&self.tree.nodes[idx].layout);
         let mut origin = self.pos[idx];
         let mut rect = Rect::new(origin.x, origin.y, layout.size.width, layout.size.height);
         if let Some(map) = &self.colmap {
@@ -395,13 +506,17 @@ impl<'a> Emitter<'a> {
         if let Some(bx) = self.boundaries
             && !node.top_layer
             && let Some(el) = node.dom
+            && !node.counters_cross
             && subtree::is_boundary_kind(&node.kind)
             && let Some(fixed_height) = bx.boundary(el)
         {
             // Content-independent geometry: the snapped box full layout
             // would emit, and its height only if that is fixed too.
             let frame = Frame::new(&fragment, &node.style, fixed_height);
-            if let Some(out) = subtree::layout_boundary(bx.input(), el, &frame) {
+            if let Some(out) =
+                subtree::layout_boundary(bx.input(), el, &frame, self.keeper, self.old)
+            {
+                self.records.boundaries.push(el);
                 return self.append(parent, out);
             }
         }
@@ -442,7 +557,7 @@ impl<'a> Emitter<'a> {
         let cy = origin.y + layout.border.top + layout.padding.top + content_shift(&self.tree, id);
         let content_w = layout.content_box_width();
         if has_marker {
-            self.emit_marker(id, frag, cx, cy, content_w);
+            self.emit_marker(id, frag, cx, cy, cy - origin.y, content_w);
         }
         let node = &mut self.tree.nodes[idx];
         let kind = std::mem::replace(&mut node.kind, BoxKind::Block);
@@ -454,7 +569,8 @@ impl<'a> Emitter<'a> {
                 // (On its own line it is in the middle.)
                 let block = self.tree.nodes[idx].style.display == Display::Block;
                 let room = if block { content_w - math.width } else { 0.0 };
-                self.emit_math(math, frag, cx + (room / 2.0).max(0.0), cy + math.ascent);
+                let at = Point::new(cx, cy);
+                self.emit_math(math, frag, at, (room / 2.0).max(0.0), math.ascent);
             }
             BoxKind::Columns(cd) if self.colmap.is_none() => {
                 self.emit_columns(cd, frag, origin, &layout, &children);
@@ -560,7 +676,7 @@ impl<'a> Emitter<'a> {
                     style.border_style.left = rule.style;
                     style.border_color.left = rule.color;
                     (
-                        Rect::new(origin.x + start, origin.y + from, rule.width, to - from),
+                        Rect::new(start, from, rule.width, to - from),
                         EdgeSizes::new(0.0, 0.0, 0.0, rule.width),
                     )
                 } else {
@@ -568,12 +684,13 @@ impl<'a> Emitter<'a> {
                     style.border_style.top = rule.style;
                     style.border_color.top = rule.color;
                     (
-                        Rect::new(origin.x + from, origin.y + start, to - from, rule.width),
+                        Rect::new(from, start, to - from, rule.width),
                         EdgeSizes::new(rule.width, 0.0, 0.0, 0.0),
                     )
                 };
-                self.push(
-                    Some(frag),
+                self.push_at(
+                    frag,
+                    Point::new(origin.x, origin.y),
                     Fragment {
                         node: None,
                         style: Arc::new(style),
@@ -603,13 +720,11 @@ impl<'a> Emitter<'a> {
         crate::control::layout_inner(&mut tree, &pos);
         let mut inner = Emitter::new(tree, pos, None);
         inner.emit_box(turned.root, None);
-        let mut out = inner.into_tree();
+        let mut out = inner.done();
         // Carets are only placed in horizontal fields.
         out.text_control = None;
-        turned.place(&mut out.fragments, &rect);
-        if let Some(first) = out.fragments.first_mut() {
-            first.margin = edges(self.tree.node(id).layout.margin);
-        }
+        turned.place(out.frags.iter_mut(), &rect);
+        out.frags.get_mut(FragmentId(0)).margin = edges(self.tree.node(id).layout.margin);
         let at = self.append(parent, out);
         if top_layer {
             self.top_layer.push(at);
@@ -636,7 +751,7 @@ impl<'a> Emitter<'a> {
                 continue;
             };
             let wpos = self.pos[usize::from(child)];
-            let wlayout = self.tree.nodes[usize::from(child)].layout;
+            let wlayout = unit_layout(&self.tree.nodes[usize::from(child)].layout);
             let gx = wpos.x + wlayout.border.left + wlayout.padding.left;
             let gy = wpos.y + wlayout.border.top + wlayout.padding.top;
             let gw = wlayout.content_box_width();
@@ -647,9 +762,9 @@ impl<'a> Emitter<'a> {
                 for i in 1..g.breaks.len() {
                     let step = i as f32 * (cw + gap);
                     let x = if cd.rtl {
-                        content_left + content_width - step + gap / 2.0 - rule.width / 2.0
+                        content_width - step + gap / 2.0 - rule.width / 2.0
                     } else {
-                        content_left + step - gap / 2.0 - rule.width / 2.0
+                        step - gap / 2.0 - rule.width / 2.0
                     };
                     // A box whose left border is the rule: paint draws its
                     // style (dashed, dotted, double, …) like a border.
@@ -660,12 +775,13 @@ impl<'a> Emitter<'a> {
                     style.border_width.left = rule.width;
                     style.border_style.left = rule.style;
                     style.border_color.left = rule.color;
-                    self.push(
-                        Some(frag),
+                    self.push_at(
+                        frag,
+                        Point::new(content_left, gy),
                         Fragment {
                             node: None,
                             style: Arc::new(style),
-                            rect: Rect::new(x, gy, rule.width, g.height),
+                            rect: Rect::new(x, 0.0, rule.width, g.height),
                             border: EdgeSizes::new(0.0, 0.0, 0.0, rule.width),
                             padding: EdgeSizes::ZERO,
                             kind: FragmentKind::Box,
@@ -705,7 +821,10 @@ impl<'a> Emitter<'a> {
         let children = std::mem::take(&mut node.children);
         match kind {
             BoxKind::Inline(ic) => {
-                let trim = ic.result.as_ref().map_or(0.0, |r| r.trim_start);
+                let trim = ic
+                    .result
+                    .as_ref()
+                    .map_or(0.0, |r| layout_unit(r.trim_start));
                 self.emit_lines_mapped(&ic, frag, cx, cy - trim, content_w);
             }
             _ => {
@@ -731,7 +850,7 @@ impl<'a> Emitter<'a> {
             .clone()
             .expect("split emission needs a column map");
         let idx = usize::from(id);
-        let layout = self.tree.nodes[idx].layout;
+        let layout = unit_layout(&self.tree.nodes[idx].layout);
         let origin = self.pos[idx];
         let rect = Rect::new(origin.x, origin.y, layout.size.width, layout.size.height);
         let node = &mut self.tree.nodes[idx];
@@ -834,13 +953,17 @@ impl<'a> Emitter<'a> {
         let first = segs[0].3;
         if has_marker {
             let cx = origin.x + layout.border.left + layout.padding.left + map.x_shift(c0);
-            let cy = origin.y + layout.border.top + layout.padding.top + map.y_shift(c0);
+            let top = layout.border.top + layout.padding.top;
+            let cy = origin.y + top + map.y_shift(c0);
             let content_w = layout.content_box_width();
-            self.emit_marker(id, first, cx, cy, content_w);
+            self.emit_marker(id, first, cx, cy, top, content_w);
         }
         match &mut kind {
             BoxKind::Inline(ic) => {
-                let trim = ic.result.as_ref().map_or(0.0, |r| r.trim_start);
+                let trim = ic
+                    .result
+                    .as_ref()
+                    .map_or(0.0, |r| layout_unit(r.trim_start));
                 let base_y = origin.y + layout.border.top + layout.padding.top - trim;
                 let base_x = origin.x + layout.border.left + layout.padding.left;
                 let content_w = layout.content_box_width();
@@ -852,7 +975,7 @@ impl<'a> Emitter<'a> {
                             .iter()
                             .enumerate()
                             .filter(|(_, l)| {
-                                let top = base_y + l.top;
+                                let top = base_y + layout_unit(l.top);
                                 top >= start - 0.01 - trim && top < end - 0.01
                             })
                             .map(|(i, _)| i)
@@ -891,24 +1014,15 @@ impl<'a> Emitter<'a> {
         first
     }
 
-    /// Append a separately laid-out subtree (`out.fragments[0]` is its
-    /// root, local ids) as a child of `parent`.
-    fn append(&mut self, parent: Option<FragmentId>, mut out: LayoutTree) -> FragmentId {
-        if let Some(r) = out.memo.take::<crate::memo::Records>() {
-            self.records.absorb(r);
-        }
-        self.grid_tracks
-            .extend(std::mem::take(&mut out.grid_tracks));
-        let offset = self.frags.len as u32;
-        for (k, mut f) in out.fragments.into_iter().enumerate() {
-            for c in &mut f.children {
-                c.0 += offset;
-            }
-            if k == 0 {
-                self.push(parent, f);
-            } else {
-                self.frags.push(f);
-            }
+    /// Append a separately laid-out subtree (fragment 0 is its root,
+    /// local ids) as a child of `parent`.
+    fn append(&mut self, parent: Option<FragmentId>, out: Emitted) -> FragmentId {
+        self.records.absorb(out.records);
+        self.grid_tracks.extend(out.grid_tracks);
+        let offset = self.frags.len() as u32;
+        self.frags.append(out.frags);
+        if let Some(p) = parent {
+            self.frags.get_mut(p).children.push(FragmentId(offset));
         }
         if out.text_control.is_some() {
             self.text_control = out.text_control;
@@ -996,7 +1110,7 @@ impl<'a> Emitter<'a> {
             };
         let Some(edit) = cb.text.as_deref() else {
             if let Some(ic) = ic {
-                self.emit_lines(ic, frag, ox, oy, w);
+                self.emit_lines(ic, frag, layout_unit(ox), layout_unit(oy), w);
             }
             return;
         };
@@ -1105,16 +1219,18 @@ impl<'a> Emitter<'a> {
         let sy = scroll_y.clamp(0.0, (total - h).max(0.0)).round();
         let first = (sy / rh).floor() as usize;
         for (i, row) in list.rows.iter().enumerate().skip(first) {
-            let top = cy + i as f32 * rh - sy;
-            if top >= cy + h {
+            let top = i as f32 * rh - sy;
+            if top >= h {
                 break;
             }
-            let f = self.push(
-                Some(parent),
+            let at = Point::new(cx, cy);
+            let f = self.push_at(
+                parent,
+                at,
                 Fragment {
                     node: Some(row.dom),
                     style: row.style.clone(),
-                    rect: Rect::new(cx, top, w, rh),
+                    rect: Rect::new(0.0, top, w, rh),
                     border: EdgeSizes::ZERO,
                     padding: EdgeSizes::ZERO,
                     kind: FragmentKind::Box,
@@ -1130,9 +1246,9 @@ impl<'a> Emitter<'a> {
             let baseline = top + (rh - (m.ascent + m.descent)) / 2.0 + m.ascent;
             let rtl = row.style.direction == Direction::Rtl;
             let x0 = if rtl {
-                cx + w - row.indent - row.shaped.width
+                w - row.indent - row.shaped.width
             } else {
-                cx + row.indent
+                row.indent
             };
             let mut pen = x0;
             let glyphs = row
@@ -1151,8 +1267,9 @@ impl<'a> Emitter<'a> {
                     pg
                 })
                 .collect();
-            self.push(
-                Some(f),
+            self.push_at(
+                f,
+                at,
                 Fragment {
                     node: Some(row.dom),
                     style: row.style.clone(),
@@ -1167,6 +1284,7 @@ impl<'a> Emitter<'a> {
                         text_range: 0..0,
                         bidi_level: u8::from(rtl),
                         turn: 0,
+                        sub: 0,
                     }),
                     margin: EdgeSizes::ZERO,
                     sub: [0; 4],
@@ -1176,33 +1294,44 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn emit_marker(&mut self, id: NodeId, parent: FragmentId, cx: f32, cy: f32, content_w: f32) {
+    /// The marker of list item `id`, whose content box is at `(cx, cy)`,
+    /// `top` below its border box.
+    fn emit_marker(
+        &mut self,
+        id: NodeId,
+        parent: FragmentId,
+        cx: f32,
+        cy: f32,
+        top: f32,
+        content_w: f32,
+    ) {
         let Some(marker) = self.tree.node_mut(id).marker.take() else {
             return;
         };
         let node = self.tree.node(id);
         let m = marker.shaped.metrics;
         let half = ((marker.line_height - (m.ascent + m.descent)) / 2.0).floor();
-        let origin = self.pos[usize::from(id)];
+        // (All relative to the content box.)
         let baseline = match &node.kind {
             BoxKind::Inline(ic) => ic
                 .result
                 .as_ref()
                 .and_then(|r| r.lines.iter().find(|l| l.height > 0.0))
-                .map(|l| cy + l.baseline),
-            _ => node.first_baseline.map(|b| origin.y + b),
+                .map(|l| l.baseline),
+            _ => node.first_baseline.map(|b| b - top),
         }
-        .unwrap_or(cy + half + m.ascent);
+        .unwrap_or(half + m.ascent);
         let dom = node.dom;
+        let at = Point::new(cx, cy);
         if let Some(symbol) = marker.symbol {
-            self.emit_symbol_marker(&marker, symbol, parent, dom, baseline, cx, content_w);
+            self.emit_symbol_marker(&marker, symbol, parent, dom, baseline, at, content_w);
             return;
         }
         // Outside markers sit before the start edge of the content box.
         let x0 = if marker.style.direction == Direction::Rtl {
-            cx + content_w
+            content_w
         } else {
-            cx - marker.shaped.width
+            -marker.shaped.width
         };
         let mut pen = x0;
         let glyphs = marker
@@ -1221,8 +1350,9 @@ impl<'a> Emitter<'a> {
                 pg
             })
             .collect();
-        self.push(
-            Some(parent),
+        self.push_at(
+            parent,
+            at,
             Fragment {
                 node: dom,
                 style: marker.style.clone(),
@@ -1242,6 +1372,7 @@ impl<'a> Emitter<'a> {
                     text_range: 0..0,
                     bidi_level: u8::from(marker.style.direction == Direction::Rtl),
                     turn: 0,
+                    sub: 0,
                 }),
                 margin: EdgeSizes::ZERO,
                 sub: [0; 4],
@@ -1263,7 +1394,7 @@ impl<'a> Emitter<'a> {
         parent: FragmentId,
         dom: Option<DomId>,
         baseline: f32,
-        cx: f32,
+        at: Point,
         content_w: f32,
     ) {
         let a = marker.shaped.metrics.ascent.round().min(1e7) as i32;
@@ -1271,11 +1402,12 @@ impl<'a> Emitter<'a> {
         let size = ((offset + 1) / 2) as f32;
         let gap = (offset + 7) as f32;
         let x = if marker.style.direction == Direction::Rtl {
-            cx + content_w + gap - size
+            content_w + gap - size
         } else {
-            cx - gap
+            -gap
         };
-        let y = (baseline - a as f32).floor() + (3 * (a - offset) / 2) as f32;
+        // (Half a pixel up, rounding to whole pixels cuts off the fraction.)
+        let y = baseline - a as f32 - 0.5 + (3 * (a - offset) / 2) as f32;
         let style = match &self.symbol_style {
             Some((src, kind, out)) if *kind == symbol && Arc::ptr_eq(src, &marker.style) => {
                 out.clone()
@@ -1288,14 +1420,15 @@ impl<'a> Emitter<'a> {
         };
         let (rect, border) = if symbol == ListStyleType::Circle {
             (
-                Rect::new(x - 0.5, y - 0.5, size + 1.0, size + 1.0),
+                Rect::new(x - 0.5, y, size + 1.0, size + 1.0),
                 EdgeSizes::all(1.0),
             )
         } else {
             (Rect::new(x, y, size, size), EdgeSizes::ZERO)
         };
-        self.push(
-            Some(parent),
+        self.push_at(
+            parent,
+            at,
             Fragment {
                 node: dom,
                 style,
@@ -1326,8 +1459,8 @@ impl<'a> Emitter<'a> {
             0.0,
             bx.font.ascent + bx.font.descent + pt + pb + s.border_width.top + s.border_width.bottom,
         );
-        let frag = self.push(
-            Some(parent),
+        let frag = self.push_inline(
+            parent,
             Fragment {
                 node: Some(bx.dom),
                 style: s.clone(),
@@ -1423,7 +1556,7 @@ impl<'a> Emitter<'a> {
         ic: &InlineContent,
         ifc: FragmentId,
         base_x: f32,
-        cy: f32,
+        base_y: f32,
         content_w: f32,
         start: usize,
         end: usize,
@@ -1443,17 +1576,21 @@ impl<'a> Emitter<'a> {
             stack: Vec::new(),
         };
         let mut chain: Vec<u32> = Vec::new();
+        let at = Point::new(base_x, base_y);
+        // (Lines around an inline block are open while its own are emitted.)
+        let open_line = self.line_frags.len();
         for (li, line) in res.lines.iter().enumerate().take(end).skip(start) {
             let texts = ic.texts_for(li);
-            let mut cx = base_x;
+            // Relative to `at` until the line is complete.
+            let mut cx = 0.0;
             let mut yshift = y_shift;
             if mapped && let Some(map) = &self.colmap {
-                let c = map.column_of(cy + line.top + yshift);
+                let c = map.column_of(base_y + layout_unit(line.top) + yshift);
                 cx += map.x_shift(c);
                 yshift += map.y_shift(c);
             }
-            let line_top = cy + line.top + yshift;
-            let baseline = cy + line.baseline + yshift;
+            let line_top = layout_unit(line.top) + yshift;
+            let baseline = layout_unit(line.baseline) + yshift;
             le.baseline = baseline;
             le.line = li;
             let mut last_x = cx;
@@ -1611,8 +1748,8 @@ impl<'a> Emitter<'a> {
                             }
                             _ => {
                                 // Glyphs are set by `end_text`.
-                                let f = self.push(
-                                    Some(parent),
+                                let f = self.push_inline(
+                                    parent,
                                     Fragment {
                                         node: Some(r.dom),
                                         style: r.style.clone(),
@@ -1627,6 +1764,7 @@ impl<'a> Emitter<'a> {
                                             text_range: range,
                                             bidi_level: r.level,
                                             turn: 0,
+                                            sub: 0,
                                         }),
                                         margin: EdgeSizes::ZERO,
                                         sub: [0; 4],
@@ -1703,8 +1841,8 @@ impl<'a> Emitter<'a> {
                     x += g.x_advance;
                 }
                 let font_size = style.font_size;
-                self.push(
-                    Some(last_text_parent),
+                self.push_inline(
+                    last_text_parent,
                     Fragment {
                         node,
                         style,
@@ -1719,12 +1857,16 @@ impl<'a> Emitter<'a> {
                             text_range: 0..0,
                             bidi_level: 0,
                             turn: 0,
+                            sub: 0,
                         }),
                         margin: EdgeSizes::ZERO,
                         sub: [0; 4],
                         children: Vec::new(),
                     },
                 );
+            }
+            for f in self.line_frags.drain(open_line..) {
+                place(self.frags.get_mut(f), at);
             }
         }
     }
@@ -1801,8 +1943,8 @@ impl<'a> Emitter<'a> {
                     at
                 })
                 .collect();
-            self.push(
-                Some(parent),
+            self.push_inline(
+                parent,
                 Fragment {
                     node: Some(r.dom),
                     style: r.style.clone(),
@@ -1817,6 +1959,7 @@ impl<'a> Emitter<'a> {
                         text_range: base..r.source_offset(after),
                         bidi_level: r.level,
                         turn: if up { -1 } else { 0 },
+                        sub: 0,
                     }),
                     margin: EdgeSizes::ZERO,
                     sub: [0; 4],
@@ -1828,11 +1971,15 @@ impl<'a> Emitter<'a> {
         pen
     }
 
-    /// The fragments in an exact-size arena (unsnapped) and the text
-    /// control geometry; the records of boundary subtrees laid out on their
-    /// own in `memo` ([`crate::memo::Records`]). The box tree is freed
-    /// first.
-    pub fn into_tree(self) -> LayoutTree {
+    /// What was emitted, in whole px. The box tree is freed first.
+    pub fn snapped(self) -> Emitted {
+        let mut out = self.done();
+        out.frags.snap();
+        out
+    }
+
+    /// [`Self::snapped`] before snapping.
+    pub fn done(self) -> Emitted {
         let Emitter {
             tree,
             pos,
@@ -1857,41 +2004,14 @@ impl<'a> Emitter<'a> {
             }
         }
         drop((tree, pos));
-        LayoutTree {
-            fragments: frags.into_vec(),
+        Emitted {
+            frags,
             text_control,
             top_layer,
             backdrops,
             grid_tracks,
-            memo: records.into_memo(),
-            ..LayoutTree::default()
+            records,
         }
-    }
-
-    /// Finish: the root fragment covers the viewport, every fragment is
-    /// snapped to whole CSS px, `document_size` covers the viewport and all
-    /// fragments except control content (clipped to its control).
-    pub fn finish(self, root: Option<FragmentId>, viewport: Size) -> LayoutTree {
-        let mut out = self.into_tree();
-        for b in &out.backdrops {
-            out.fragments[b.fragment.index()].rect =
-                Rect::new(0.0, 0.0, viewport.width, viewport.height);
-        }
-        if let Some(r) = root {
-            let f = &mut out.fragments[r.index()];
-            f.rect.width = f.rect.width.max(viewport.width - f.rect.x);
-            f.rect.height = f.rect.height.max(viewport.height - f.rect.y);
-        }
-        for f in &mut out.fragments {
-            snap(f);
-        }
-        out.root = root;
-        let fixed = out.viewport_fixed();
-        (out.document_size, out.scroll_overflow) =
-            scroll_overflow(&out.fragments, fixed.as_deref(), root, viewport);
-        out.resolve_transforms();
-        out.container_sizes = container_sizes(&out.fragments);
-        out
     }
 }
 
@@ -1920,31 +2040,30 @@ pub(crate) fn container_sizes(frags: &[Fragment]) -> HashMap<DomId, ContainerSiz
 
 /// The document's scrollable size (at least the viewport) and the
 /// scrollable overflow rect of every inner scroll container
-/// ([`overflow_areas`]).
+/// ([`each_overflow_area`]).
 pub(crate) fn scroll_overflow(
     frags: &[Fragment],
     fixed: Option<&[bool]>,
     root: Option<FragmentId>,
     viewport: Size,
 ) -> (Size, HashMap<DomId, Rect>) {
-    let areas = overflow_areas(frags, fixed, root);
     let scrolls = |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
-    let containers = frags
-        .iter()
-        .enumerate()
-        .filter(|&(i, f)| {
-            matches!(f.kind, FragmentKind::Box)
-                && root != Some(FragmentId(i as u32))
-                && (scrolls(f.style.overflow_x) || scrolls(f.style.overflow_y))
-        })
-        .filter_map(|(i, f)| Some((f.node?, areas[i])))
-        .collect();
-    let document = root.map_or(viewport, |r| {
-        let a = areas[r.index()];
-        Size::new(
-            viewport.width.max(a.max_x()),
-            viewport.height.max(a.max_y()),
-        )
+    let mut containers = HashMap::new();
+    let mut document = viewport;
+    each_overflow_area(frags, fixed, root, |i, area| {
+        let f = &frags[i];
+        if root == Some(FragmentId(i as u32)) {
+            document = Size::new(
+                viewport.width.max(area.max_x()),
+                viewport.height.max(area.max_y()),
+            );
+        } else if matches!(f.kind, FragmentKind::Box)
+            && (scrolls(f.style.overflow_x) || scrolls(f.style.overflow_y))
+            && let Some(n) = f.node
+        {
+            // (Of several fragments the last one counts.)
+            containers.entry(n).or_insert(area);
+        }
     });
     (document, containers)
 }
@@ -1966,11 +2085,7 @@ pub(crate) fn snap(f: &mut Fragment) {
         let dx = f.rect.x + w / 2.0 - cx;
         let dy = f.rect.y + h / 2.0 - cy;
         let baseline = round(t.baseline + dy);
-        for g in &mut t.glyphs {
-            g.x += dx;
-            g.y += baseline - t.baseline;
-        }
-        t.baseline = baseline;
+        t.shift(dx, baseline - t.baseline);
         f.sub = sub_pixels(&exact, &f.rect);
         return;
     }
@@ -1979,13 +2094,10 @@ pub(crate) fn snap(f: &mut Fragment) {
     f.sub = sub_pixels(&exact, &f.rect);
     if let FragmentKind::Text(t) = &mut f.kind {
         let dx = f.rect.x - r.x;
+        let exact = t.baseline + f32::from(t.sub) / 64.0;
         let baseline = round(t.baseline);
-        let dy = baseline - t.baseline;
-        t.baseline = baseline;
-        for g in &mut t.glyphs {
-            g.x += dx;
-            g.y += dy;
-        }
+        t.sub = round((exact - baseline) * 64.0) as i8;
+        t.shift(dx, baseline - t.baseline);
     }
 }
 
@@ -2039,10 +2151,23 @@ pub(crate) fn snap_width(w: f32) -> f32 {
 /// these (not in the unsnapped boxes), so an incremental relayout that only
 /// knows the control's fragment reproduces it exactly.
 pub(crate) fn snapped_boxes(origin: taffy::Point<f32>, layout: &taffy::Layout) -> (Rect, Rect) {
+    let layout = unit_layout(layout);
     let r = Rect::new(origin.x, origin.y, layout.size.width, layout.size.height);
     let (r, b, p) = snap_box(r, edges(layout.border), edges(layout.padding));
     let pad = r.deflate(&b);
     (pad, pad.deflate(&p))
+}
+
+/// [`subtree_end`] of a box with columns in it: the last part of a box cut
+/// at column breaks need not have its last child.
+pub(crate) fn spread_end(fragments: &[Fragment], i: usize) -> usize {
+    let (mut at, mut end) = (i, i + 1);
+    while at < end {
+        let last = fragments[at].children.iter().map(|c| c.index() + 1).max();
+        end = end.max(last.unwrap_or(0));
+        at += 1;
+    }
+    end
 }
 
 /// One past the last fragment of `i`'s subtree (subtrees are contiguous in

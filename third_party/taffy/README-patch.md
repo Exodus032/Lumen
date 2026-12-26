@@ -74,3 +74,6 @@ All changes are in `src/compute/flexbox.rs`, `src/compute/mod.rs`,
   grid items (shopify.com's `<img width>` in a shrinking `<picture>`).
 - `src/compute/flexbox.rs`: a maximum cross size limits the main size through
   `aspect-ratio` beside a maximum main size too (trello.com's logos).
+- `src/compute/block.rs` (`generate_item_list`): the list of children has its
+  size from the start (long lists of large items were copied again and again
+  while they grew).

@@ -14,6 +14,7 @@
 //! * Tables: wrapper + grid boxes with anonymous table objects, the slot
 //!   grid (`colspan`/`rowspan`) and collapsed borders (`table`).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::turn::{Turned, TurnedStyles};
@@ -41,11 +42,12 @@ use crate::convert::{self, Conv, Inner, Role};
 use crate::fallback::{self, Fallback};
 use crate::generated::{Generated, marker_text};
 use crate::inline_build::{RunBuilder, first_letter_range};
+use crate::keep::{Keeper, Kept, flags};
 use crate::subtree;
 use crate::table::{self, CellInfo, RowInfo, TableData};
 use lumen_common::media::ControlsBar;
 
-use crate::tree::{BoxKind, BoxNode, BoxTree, Marker, Replaced};
+use crate::tree::{BoxKind, BoxNode, BoxStyle, BoxTree, Marker, Replaced};
 
 /// How the parent lays out the box being built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +66,12 @@ struct Pending {
     element: DomId,
     style: Arc<ComputedStyle>,
 }
+
+/// A computed style, what it was converted for and what came of it.
+type Converted = (Arc<ComputedStyle>, (Inner, bool, bool), BoxStyle);
+
+/// How many converted styles a [`Builder`] remembers.
+const RECENT: usize = 61;
 
 pub(crate) struct Builder<'a> {
     doc: &'a Document,
@@ -93,6 +101,17 @@ pub(crate) struct Builder<'a> {
     /// the root box, not of their parent's (CSS Positioned Layout 4 §3), so
     /// positioned, transformed or clipping ancestors do not affect them.
     hoisted: Vec<DomId>,
+    /// The boxes of the layout before that can stay ([`crate::keep`]).
+    keep: Option<&'a Keeper<'a>>,
+    /// The element whose box is wanted: built in any case.
+    wanted: Option<DomId>,
+    /// The last converted styles, by address.
+    recent: Vec<Option<Converted>>,
+    /// Quotes start again in the box being built.
+    quotes_restart: bool,
+    /// Elements whose place among others decides margins in them
+    /// ([`Self::quirky_margin`]).
+    edged: HashSet<DomId>,
 }
 
 /// Children being collected for a block container.
@@ -375,6 +394,85 @@ impl<'a> Builder<'a> {
             physical: styles,
             viewport,
             hoisted: Vec::new(),
+            keep: None,
+            wanted: None,
+            recent: Vec::new(),
+            quotes_restart: false,
+            edged: HashSet::new(),
+        }
+    }
+
+    /// Keep the boxes `keeper` has instead of building them.
+    pub fn keep_with(&mut self, keeper: Option<&'a Keeper<'a>>) {
+        self.keep = keeper;
+        self.tree.recorded = keeper.map(|k| k.memo.calls.clone());
+    }
+
+    /// The box of `id` is the one of the layout before: a leaf in its
+    /// place, with the style `ts` its parent lays it out by.
+    fn keep_box(
+        &mut self,
+        id: DomId,
+        style: &Arc<ComputedStyle>,
+        parent: ParentKind,
+        ordinal: Option<i32>,
+        ts: &BoxStyle,
+    ) -> Option<NodeId> {
+        let record = self.keep?.record(id)?;
+        let mut like = if parent == ParentKind::Item {
+            flags::ITEM
+        } else {
+            0
+        };
+        if self.quotes_restart {
+            like |= flags::CANDIDATE;
+        }
+        if record.flags & (flags::ITEM | flags::CANDIDATE) != like
+            || ordinal != Some(record.ordinal)
+            || self.wanted == Some(id)
+            || self.first_line.is_some()
+            || self.first_letter.is_some()
+        {
+            return None;
+        }
+        self.counters.skip_content(record.ends);
+        Some(self.tree.push(BoxNode::new(
+            BoxKind::Kept(Kept {
+                el: id,
+                first: record.first,
+                flags: record.flags,
+                outside: record.outside,
+            }),
+            Some(id),
+            style.clone(),
+            ts.clone(),
+        )))
+    }
+
+    /// The number the marker of list item `id` shows (0: none does); `None`
+    /// when it depends on more than that.
+    fn ordinal(&mut self, id: DomId, style: &ComputedStyle) -> Option<i32> {
+        if style.display != Display::ListItem && !style.inline_list_item {
+            return Some(0);
+        }
+        let pseudo = self.pseudo(id, PseudoElement::Marker);
+        let ms = pseudo.as_deref().unwrap_or(style);
+        match pseudo.as_ref().map(|p| &p.content) {
+            Some(Content::None) => Some(0),
+            Some(Content::Items(_)) => None,
+            _ if matches!(
+                ms.list_style_type,
+                ListStyleType::None
+                    | ListStyleType::Disc
+                    | ListStyleType::Circle
+                    | ListStyleType::Square
+                    | ListStyleType::DisclosureOpen
+                    | ListStyleType::DisclosureClosed
+            ) =>
+            {
+                Some(0)
+            }
+            _ => Some(self.counters.list_item()),
         }
     }
 
@@ -475,6 +573,7 @@ impl<'a> Builder<'a> {
     /// layout builds for it when no counter is in scope at `el` and no
     /// quote is used (see [`crate::subtree`]).
     pub fn build_subtree(&mut self, el: DomId, style: &Arc<ComputedStyle>) -> NodeId {
+        self.wanted = Some(el);
         self.build_box(el, style, ParentKind::Flow)
     }
 
@@ -491,6 +590,7 @@ impl<'a> Builder<'a> {
         style: &Arc<ComputedStyle>,
         item_of: Option<&ComputedStyle>,
     ) -> NodeId {
+        self.wanted = Some(el);
         match item_of {
             None => self.build_box(el, style, ParentKind::Flow),
             Some(_) => self.build_box(el, style, ParentKind::Item),
@@ -527,8 +627,31 @@ impl<'a> Builder<'a> {
         self.styles.pseudo(id, which).cloned()
     }
 
-    fn taffy_style(&mut self, style: &ComputedStyle, inner: Inner, role: Role) -> taffy::Style {
-        convert::taffy_style(style, inner, role, &mut self.tree.calcs)
+    fn taffy_style(&mut self, style: &ComputedStyle, inner: Inner, role: Role) -> BoxStyle {
+        convert::taffy_style(style, inner, role, &mut self.tree.calcs).into()
+    }
+
+    /// [`Self::taffy_style`] of a style that others may have too.
+    fn shared_taffy_style(
+        &mut self,
+        style: &Arc<ComputedStyle>,
+        inner: Inner,
+        role: Role,
+    ) -> BoxStyle {
+        let slot = (Arc::as_ptr(style) as usize >> 4) % RECENT;
+        let kind = (inner, role.in_flow_parent, role.replaced);
+        if let Some(Some((of, k, ts))) = self.recent.get(slot)
+            && *k == kind
+            && Arc::ptr_eq(of, style)
+        {
+            return ts.clone();
+        }
+        let ts = self.taffy_style(style, inner, role);
+        if self.recent.is_empty() {
+            self.recent.resize_with(RECENT, || None);
+        }
+        self.recent[slot] = Some((style.clone(), kind, ts.clone()));
+        ts
     }
 
     /// `font-size` of `id` and of the root element (for `em`/`rem` in SVG
@@ -1041,7 +1164,13 @@ impl<'a> Builder<'a> {
                 st.named.len() - 1
             })
         });
+        self.quotes_restart = quotes.is_some();
+        let keep = self.keep;
+        if keep.is_some_and(|k| k.is_cold(id)) {
+            self.keep = None;
+        }
         let node = self.build_box_inner(id, e, style, parent);
+        self.keep = keep;
         if (e.is("frame") || e.is("frameset"))
             && let Some(cell) = lumen_common::frameset::place(doc, id, self.viewport)
         {
@@ -1073,7 +1202,19 @@ impl<'a> Builder<'a> {
             self.first_letter = fle;
         }
         self.counters.leave(id);
-        self.tree.node_mut(node).counters_cross = self.counters.close_box();
+        let crossing = self.counters.close_box();
+        let n = self.tree.node_mut(node);
+        n.counters_cross = crossing.any || crossing.missed;
+        n.ends = crossing.ends;
+        if parent == ParentKind::Item {
+            n.flags |= flags::ITEM;
+        }
+        if quotes.is_some() {
+            n.flags |= flags::CANDIDATE;
+        }
+        if crossing.inside || self.edged.remove(&id) {
+            n.flags |= flags::TIED;
+        }
         node
     }
 
@@ -1252,7 +1393,7 @@ impl<'a> Builder<'a> {
                 avg: &mut self.avg,
                 tree: &mut self.tree,
             };
-            return control::build(&mut cx, id, e, style, kind, ts);
+            return control::build(&mut cx, id, e, style, kind, (*ts).clone());
         }
         if crate::math::is_math(e) {
             self.first_line = None;
@@ -1348,6 +1489,7 @@ impl<'a> Builder<'a> {
         if inner == Inner::Table {
             self.first_line = None;
             self.first_letter = None;
+            self.counters.enter_content();
             let children: Vec<DomId> = self.doc.layout_children(id).collect();
             return self.build_table(Some(id), style, parent, &children);
         }
@@ -1355,7 +1497,7 @@ impl<'a> Builder<'a> {
             in_flow_parent: parent == ParentKind::Flow,
             replaced: false,
         };
-        let mut ts = self.taffy_style(style, inner, role);
+        let mut ts = self.shared_taffy_style(style, inner, role);
         if self.doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks {
             if self.quirky_margin(id, style, true) {
                 ts.margin.top = taffy::LengthPercentageAuto::length(0.0);
@@ -1399,9 +1541,19 @@ impl<'a> Builder<'a> {
             // `display: block; margin: 30px auto` buttons are centred pills).
             ts.size.width = taffy::Dimension::fit_content();
         }
+        let ordinal = self.ordinal(id, style);
+        self.counters.enter_content();
+        if let Some(kept) = self.keep_box(id, style, parent, ordinal, &ts) {
+            return kept;
+        }
         let node = self
             .tree
             .push(BoxNode::new(BoxKind::Block, Some(id), style.clone(), ts));
+        let n = self.tree.node_mut(node);
+        match ordinal {
+            Some(v) => n.ordinal = v,
+            None => n.flags |= flags::STUCK,
+        }
         if inner == Inner::Flow && button {
             self.tree.node_mut(node).center_content = true;
         }
@@ -1427,6 +1579,7 @@ impl<'a> Builder<'a> {
         let mut inside_marker = None;
         if style.display == Display::ListItem || style.inline_list_item {
             inside_marker = self.marker(id, node, style);
+            self.counters.enter_content();
         }
 
         match inner {
@@ -1452,7 +1605,10 @@ impl<'a> Builder<'a> {
                     });
                 }
                 if crate::columns::is_multicol(style) {
+                    // (The fragments in columns are cut and moved around.)
+                    let keep = self.keep.take();
                     self.build_columns_children(node, id, style, inside_marker);
+                    self.keep = keep;
                 } else {
                     self.build_flow_children(node, id, style, inside_marker);
                 }
@@ -1462,8 +1618,10 @@ impl<'a> Builder<'a> {
                         LengthPercentage::Px(v) => v,
                         _ => 0.0,
                     };
-                    self.tree.node_mut(node).taffy.padding.top =
-                        taffy::LengthPercentage::length(above + raised);
+                    let n = self.tree.node_mut(node);
+                    n.taffy.padding.top = taffy::LengthPercentage::length(above + raised);
+                    // (Its content decides how its parent sees it.)
+                    n.flags |= flags::STUCK;
                 }
                 let trim = style.text_box_trim;
                 if trim != TextBoxTrim::None {
@@ -1515,6 +1673,11 @@ impl<'a> Builder<'a> {
                         break;
                     }
                     BoxKind::Block | BoxKind::Columns(_) => {}
+                    BoxKind::Kept(k) => {
+                        let el = k.el;
+                        self.tree.faults.push(el);
+                        break;
+                    }
                     _ => break,
                 }
                 let in_flow = |c: &&NodeId| !is_out_of_flow(&self.tree.node(**c).style);
@@ -1566,7 +1729,7 @@ impl<'a> Builder<'a> {
     /// paragraphs, lists and headings is none at the top of the page and of a
     /// table cell, nor (`start` false) that of a paragraph at the bottom of a
     /// cell.
-    fn quirky_margin(&self, id: DomId, style: &ComputedStyle, start: bool) -> bool {
+    fn quirky_margin(&mut self, id: DomId, style: &ComputedStyle, start: bool) -> bool {
         let html = |id| {
             self.doc
                 .element(id)
@@ -1628,6 +1791,8 @@ impl<'a> Builder<'a> {
             if !through || border != 0.0 || padding.resolve(1.0) != 0.0 {
                 return false;
             }
+            // (What is in `up` depends on what is around it.)
+            self.edged.insert(up);
             at = up;
         }
     }
@@ -2902,6 +3067,11 @@ impl<'a> Builder<'a> {
         wts.size.height = taffy::Dimension::auto();
         wts.min_size.height = taffy::LengthPercentageAuto::auto();
         wts.max_size.height = taffy::LengthPercentageAuto::auto();
+        if let Some(id) = dom
+            && let Some(kept) = self.keep_box(id, style, parent, Some(0), &wts)
+        {
+            return kept;
+        }
         let mut ws = (**style).clone();
         ws.background_color = Color::TRANSPARENT;
         ws.background_image = None;
@@ -2915,6 +3085,7 @@ impl<'a> Builder<'a> {
         let wrapper = self
             .tree
             .push(BoxNode::new(BoxKind::TableWrapper, None, Arc::new(ws), wts));
+        self.tree.node_mut(wrapper).table = dom;
 
         // Grid: borders, padding, background; the table's `height` is its minimum.
         let mut gs = (**style).clone();

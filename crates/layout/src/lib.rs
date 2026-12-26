@@ -74,10 +74,12 @@ mod control;
 mod convert;
 mod emit;
 mod fallback;
+mod frags;
 mod generated;
 mod incremental;
 mod inline;
 mod inline_build;
+mod keep;
 mod math;
 mod mathops;
 mod memo;
@@ -89,7 +91,9 @@ mod turn;
 
 use lumen_common::dom::NodeId;
 use lumen_common::geom::Size;
-use lumen_common::layout::{LayoutEngine, LayoutInput, LayoutTree};
+use lumen_common::layout::{
+    LayoutDirty, LayoutEngine, LayoutInput, LayoutMemo, LayoutTree, Relayout,
+};
 
 /// Stateless layout engine (taffy for block/flex/grid, own inline and table layout).
 #[derive(Clone, Copy, Debug, Default)]
@@ -103,70 +107,17 @@ impl TaffyLayout {
 
 impl LayoutEngine for TaffyLayout {
     fn layout(&self, input: &LayoutInput<'_>) -> LayoutTree {
-        let mut builder = build::Builder::new(
-            input.document,
-            input.styles,
-            input.text,
-            input.images,
-            input.css_images,
-            input.videos,
-            input.viewport,
-        );
-        let Some(root) = builder.build_root() else {
-            return LayoutTree {
-                fragments: Vec::new(),
-                root: None,
-                document_size: input.viewport,
-                ..LayoutTree::default()
-            };
+        // (Nothing is kept, so nothing can be missing.)
+        let page = keep::page(input, None, &[]).ok().flatten();
+        let mut out = LayoutTree {
+            document_size: input.viewport,
+            ..LayoutTree::default()
         };
-        let mut tree = builder.tree;
-        taffy::compute_root_layout(
-            &mut tree,
-            root,
-            taffy::Size {
-                width: taffy::AvailableSpace::Definite(input.viewport.width),
-                height: taffy::AvailableSpace::Definite(input.viewport.height),
-            },
-        );
-        let reach = memo::Reach::of(&tree, input.document);
-        let anchored: Vec<(NodeId, NodeId)> = tree.anchors.as_ref().map_or_else(Vec::new, |st| {
-            st.links()
-                .filter_map(|(b, a)| Some((tree.node(b).dom?, a)))
-                .collect()
-        });
-        // `position-visibility: no-overflow`.
-        let overflowing: Vec<NodeId> = anchor::Anchors::overflowing(&tree)
-            .filter(|&n| {
-                let style = input.styles.get(n);
-                style
-                    .and_then(|s| s.property_text("position-visibility"))
-                    .is_some_and(|t| &**t == "no-overflow")
-            })
-            .collect();
-        let pos = emit::absolute_positions(&tree, root, tree.node(root).layout.location);
-        let position_areas: Vec<(NodeId, lumen_common::geom::Rect)> =
-            tree.anchors.as_ref().map_or_else(Vec::new, |st| {
-                st.areas()
-                    .filter_map(|(b, owner, [x, y, w, h])| {
-                        let o = pos[usize::from(owner)];
-                        Some((
-                            tree.node(b).dom?,
-                            lumen_common::geom::Rect::new(o.x + x, o.y + y, w, h),
-                        ))
-                    })
-                    .collect()
-            });
-        let records = memo::collect(&mut tree, &pos, input.styles, None).unwrap_or_default();
-        control::layout_inner(&mut tree, &pos);
-        let boundaries = subtree::Boundaries::new(input);
-        let mut emitter = emit::Emitter::new(tree, pos, Some(&boundaries));
-        let root_fragment = emitter.emit_box(root, None);
-        let mut out = emitter.finish(Some(root_fragment), input.viewport);
-        out.anchored = anchored;
-        out.unfit = overflowing;
-        out.position_areas = position_areas;
-        memo::Memo::attach(&mut out, records, reach);
+        if let Some(mut page) = page {
+            let reach = std::mem::take(&mut page.reach);
+            let (records, _) = page.install(&mut out, input.viewport);
+            out.memo = LayoutMemo::new(memo::Memo::new(records, reach));
+        }
         out
     }
 
@@ -192,11 +143,31 @@ impl LayoutEngine for TaffyLayout {
                 height: taffy::AvailableSpace::Definite(input.viewport.height),
             },
         );
-        let pos = emit::absolute_positions(&tree, root, tree.node(root).layout.location);
+        let pos = emit::absolute_positions(
+            &tree,
+            root,
+            tree.node(root)
+                .layout
+                .location
+                .map(lumen_common::layout::layout_unit),
+        );
         control::layout_inner(&mut tree, &pos);
         let mut emitter = emit::Emitter::new(tree, pos, None);
         let root = emitter.emit_box(root, None);
-        emitter.finish(Some(root), input.viewport)
+        let mut out = emitter.done();
+        out.cover(root, input.viewport);
+        out.frags.snap();
+        let mut tree = LayoutTree {
+            fragments: out.frags.into_vec(),
+            root: Some(root),
+            text_control: out.text_control,
+            top_layer: out.top_layer,
+            backdrops: out.backdrops,
+            grid_tracks: out.grid_tracks,
+            ..LayoutTree::default()
+        };
+        emit::measure(&mut tree, input.viewport);
+        tree
     }
 
     fn relayout_controls(
@@ -218,9 +189,9 @@ impl LayoutEngine for TaffyLayout {
         &self,
         input: &LayoutInput<'_>,
         tree: &mut LayoutTree,
-        roots: &[NodeId],
-    ) -> bool {
-        subtree::relayout_subtrees(input, tree, roots)
+        dirty: LayoutDirty<'_>,
+    ) -> Relayout {
+        subtree::relayout_subtrees(input, tree, dirty)
     }
 }
 

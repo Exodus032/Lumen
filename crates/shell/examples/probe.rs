@@ -18,7 +18,7 @@ use lumen_common::display::{
     DisplayList, DisplayListBuilder, FrameBufferMut, RasterParams, Rasterizer,
 };
 use lumen_common::dom::{ChangeLog, Document, NodeId};
-use lumen_common::layout::{LayoutEngine, LayoutInput, LayoutTree};
+use lumen_common::layout::{LayoutDirty, LayoutEngine, LayoutInput, LayoutTree, Relayout};
 use lumen_common::msg::*;
 use lumen_common::net::{
     Destination, EventSourceConn, EventSourceRequest, Fetcher, Request, Response, WebSocketConn,
@@ -179,11 +179,16 @@ impl LayoutEngine for TLayout {
         );
         r
     }
-    fn relayout_subtrees(&self, i: &LayoutInput<'_>, tr: &mut LayoutTree, c: &[NodeId]) -> bool {
+    fn relayout_subtrees(
+        &self,
+        i: &LayoutInput<'_>,
+        tr: &mut LayoutTree,
+        c: LayoutDirty<'_>,
+    ) -> Relayout {
         let t = Instant::now();
         let r = self.0.relayout_subtrees(i, tr, c);
         self.1.add(
-            if r {
+            if r != Relayout::Refused {
                 "relayout_sub"
             } else {
                 "relayout_sub_miss"

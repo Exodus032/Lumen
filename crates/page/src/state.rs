@@ -17,7 +17,8 @@ use lumen_common::forms::{InputType, TextSelection, Validity};
 use lumen_common::geom::{EdgeSizes, Point, Rect, Size};
 use lumen_common::image::DecodedImage;
 use lumen_common::layout::{
-    CssImageMap, FragmentHit, FragmentKind, GeometryTables, ImageMap, LayoutInput, LayoutTree,
+    CssImageMap, FragmentHit, FragmentKind, GeometryTables, ImageMap, LayoutDirty, LayoutInput,
+    LayoutTree, Relayout,
 };
 use lumen_common::media::{VideoMap, VideoSurfaceRef};
 use lumen_common::msg::FramePoint;
@@ -85,9 +86,9 @@ const LAYOUT_STATES: ElementState = ElementState::CHECKED
     .union(ElementState::FOCUS_VISIBLE)
     .union(ElementState::PLACEHOLDER_SHOWN);
 
-/// More changed subtrees than this between two layouts: lay out fully
-/// (scattered changes rarely sit inside layout boundaries).
-const MAX_DIRTY_SUBTREES: usize = 16;
+/// More changed subtrees than this between two layouts count as one: the
+/// whole document's.
+const MAX_DIRTY_SUBTREES: usize = 128;
 
 const PSEUDOS: [PseudoElement; 6] = [
     PseudoElement::Before,
@@ -345,6 +346,8 @@ pub(crate) struct DocState {
     /// Elements whose descendants changed (children, text, attributes,
     /// styles), for `relayout_subtrees`.
     dirty_subtrees: Vec<NodeId>,
+    /// The changed elements in them ([`LayoutDirty::touched`]).
+    touched: Vec<NodeId>,
     /// Elements just inserted (alone) into a connected parent: once styled,
     /// an undisplayed one (`<script>`, a hidden container) changes no
     /// layout; a displayed one makes its parent a dirty subtree.
@@ -782,6 +785,7 @@ impl DocState {
             full_layout: true,
             full_layout_at: None,
             dirty_subtrees: Vec::new(),
+            touched: Vec::new(),
             inserted_elements: Vec::new(),
             dirty_controls: Vec::new(),
             paint_dirty: true,
@@ -1292,7 +1296,10 @@ impl DocState {
             return;
         }
         if damage == StyleDamage::Relayout {
-            self.queue_unloaded_images();
+            // Images that were not displayed before may be now.
+            let own = changes.iter().filter(|c| c.pseudo.is_none());
+            let unloaded: Vec<NodeId> = own.map(|c| c.node).filter(|&n| self.unloaded(n)).collect();
+            self.image_checks.extend(unloaded);
         }
         if self.needs_full_layout() {
             return;
@@ -1350,9 +1357,13 @@ impl DocState {
             self.layout_ran = true;
         }
         if damage == StyleDamage::Relayout {
-            match style_roots(&self.doc, &changes, &self.styles) {
-                Some(roots) => roots.into_iter().for_each(|r| self.invalidate_subtree(r)),
-                None => self.invalidate_layout(),
+            let (roots, changed) = style_roots(&self.doc, &changes, &self.styles);
+            if changed.len() > 64.max(self.layout.fragments.len() / 2) {
+                // Next to nothing stays.
+                self.invalidate_layout();
+            } else {
+                self.touched.extend(changed);
+                roots.into_iter().for_each(|r| self.invalidate_subtree(r));
             }
         }
     }
@@ -1406,10 +1417,13 @@ impl DocState {
     /// Refresh the fragments of styles that changed without moving their
     /// boxes and note what paints differently.
     fn refresh_fragments(&mut self, changes: &[StyleChange]) {
-        let (painted, everywhere) =
+        let (painted, everywhere, derived) =
             refresh_fragments(&mut self.layout, &self.doc, changes, &self.styles);
         if everywhere {
             self.repaint_all();
+        }
+        for el in derived {
+            self.invalidate_box(el);
         }
         self.repaint(painted);
     }
@@ -1569,6 +1583,7 @@ impl DocState {
         // (Detached videos keep their surface until script drops the player:
         // canvases draw them, and they may be inserted again.)
         let subtrees = std::mem::take(&mut self.dirty_subtrees);
+        let touched = std::mem::take(&mut self.touched);
         let mut controls = std::mem::take(&mut self.dirty_controls);
         let input = LayoutInput {
             document: &self.doc,
@@ -1580,9 +1595,20 @@ impl DocState {
             videos: &self.videos,
         };
         let layout = &self.services.layout;
+        let mut done = Relayout::Refused;
         let patched = !std::mem::take(&mut self.full_layout)
-            && (subtrees.is_empty()
-                || layout.relayout_subtrees(&input, &mut self.layout, &subtrees))
+            && {
+                done = if subtrees.is_empty() {
+                    Relayout::Within(Vec::new())
+                } else {
+                    let dirty = LayoutDirty {
+                        roots: &subtrees,
+                        touched: Some(&touched),
+                    };
+                    layout.relayout_subtrees(&input, &mut self.layout, dirty)
+                };
+                done != Relayout::Refused
+            }
             && (controls.is_empty() || {
                 // Focus moves relayout both ends, even if one was not logged.
                 let focused = self
@@ -1598,14 +1624,22 @@ impl DocState {
                 layout.relayout_controls(&input, &mut self.layout, &controls)
             });
         if patched {
-            // Fragments were patched in place: refresh the scrollable-overflow
-            // rects the page clamps inner offsets against.
-            self.services
-                .layout
-                .refresh_scroll_overflow(&mut self.layout, self.media.viewport);
-            if let Some(roots) = &mut self.patch_roots {
-                roots.extend(subtrees);
-                roots.extend(controls);
+            if !controls.is_empty() {
+                // Their fragments were patched in place: refresh the
+                // scrollable-overflow rects the page clamps inner offsets
+                // against.
+                self.services
+                    .layout
+                    .refresh_scroll_overflow(&mut self.layout, self.media.viewport);
+            }
+            #[cfg(debug_assertions)]
+            self.check_layout(&touched);
+            match (done, &mut self.patch_roots) {
+                (Relayout::Within(boxes), Some(roots)) => {
+                    roots.extend(boxes);
+                    roots.extend(controls);
+                }
+                _ => self.rebuild_list(),
             }
             // Splicing a grown subtree in doubles the fragment vector (a
             // Wikipedia-sized tree: +3 MB for a suggestion menu); keep at
@@ -1647,6 +1681,65 @@ impl DocState {
         self.store_used_scroll();
         self.geometry_changed();
         patched
+    }
+
+    /// With `LUMEN_CHECK_LAYOUT` set, an incremental layout must be the one a
+    /// full layout gives (whatever the page's script did in between).
+    #[cfg(debug_assertions)]
+    fn check_layout(&self, touched: &[NodeId]) {
+        static CHECK: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("LUMEN_CHECK_LAYOUT").is_some());
+        if !*CHECK {
+            return;
+        }
+        let full = layout_page(
+            &self.services,
+            &self.doc,
+            &self.styles,
+            &self.images,
+            &self.css_images,
+            &self.videos,
+            self.media.viewport,
+        );
+        let same = |a: &lumen_common::layout::Fragment, b: &lumen_common::layout::Fragment| {
+            // (The page says which boxes are frames, later.)
+            let mut a = a.clone();
+            // (A control tells the states it had when it was laid out:
+            // those it shows lay it out again.)
+            let control = |k: &FragmentKind| match k {
+                FragmentKind::Control(w, _) => Some(*w),
+                _ => None,
+            };
+            if matches!(a.kind, FragmentKind::Frame(_))
+                || control(&a.kind).is_some() && control(&a.kind) == control(&b.kind)
+            {
+                a.kind = b.kind.clone();
+            }
+            // (Anonymous boxes paint nothing: their inherited colors may be
+            // old ones, see `refresh_fragments`.)
+            if a.node.is_none() && matches!(a.kind, FragmentKind::Box) {
+                a.style = b.style.clone();
+            }
+            a == *b
+        };
+        let (a, b) = (&self.layout.fragments, &full.fragments);
+        let differs = (0..a.len().max(b.len())).find(|&i| match (a.get(i), b.get(i)) {
+            (Some(a), Some(b)) => !same(a, b),
+            _ => true,
+        });
+        if let Some((Some(a), Some(b))) = differs.map(|i| (a.get(i), b.get(i))) {
+            let (x, y) = (format!("{a:#?}"), format!("{b:#?}"));
+            eprintln!("CHECK {:.300}", format!("{:?}", b.kind));
+            for (x, y) in x.lines().zip(y.lines()).filter(|(x, y)| x != y).take(6) {
+                eprintln!("CHECK {x}  <>  {y}");
+            }
+        }
+        assert!(
+            differs.is_none() && self.layout.document_size == full.document_size,
+            "incremental layout differs at {differs:?} (touched {touched:?}):\n {:?}\n {:?}",
+            differs.and_then(|i| Some((a.get(i)?.node, a.get(i)?.rect, a.get(i)?.sub, a.len()))),
+            differs.and_then(|i| Some((b.get(i)?.node, b.get(i)?.rect, b.get(i)?.sub, b.len()))),
+        );
     }
 
     /// The layout tree's fragments or scroll state changed: derived
@@ -1698,7 +1791,11 @@ impl DocState {
     /// restore ones whose frame went away. Called after every layout and by
     /// the engine when the frame set changes without a relayout.
     pub fn apply_frame_fragments(&mut self) {
+        let none = self.frame_contents.is_empty();
         for fragment in &mut self.layout.fragments {
+            if none && !matches!(fragment.kind, FragmentKind::Frame(_)) {
+                continue;
+            }
             let Some(node) = fragment.node else { continue };
             let is_frame = self.doc.element(node).is_some_and(|e| {
                 e.namespace == Namespace::Html
@@ -1731,6 +1828,7 @@ impl DocState {
         self.layout_dirty = true;
         self.full_layout = true;
         self.dirty_subtrees.clear();
+        self.touched.clear();
         self.dirty_controls.clear();
         self.inserted_elements.clear();
     }
@@ -1745,6 +1843,7 @@ impl DocState {
         }
         // A shadow tree's content is its host's (flat-tree) content.
         let element = self.doc.shadow_host(element).unwrap_or(element);
+        self.touched.push(element);
         if self.doc.element(element).is_none() {
             self.invalidate_layout();
             return;
@@ -1755,16 +1854,21 @@ impl DocState {
             return;
         }
         self.dirty_subtrees.retain(|&r| !inside(r, element));
-        if self.dirty_subtrees.len() == MAX_DIRTY_SUBTREES {
-            self.invalidate_layout();
+        let element = if self.dirty_subtrees.len() == MAX_DIRTY_SUBTREES {
+            self.dirty_subtrees.clear();
+            self.doc.document_element().unwrap_or(element)
         } else {
-            self.layout_dirty = true;
-            self.dirty_subtrees.push(element);
-        }
+            element
+        };
+        self.layout_dirty = true;
+        self.dirty_subtrees.push(element);
     }
 
     /// The size or content of `element`'s own box may have changed.
     fn invalidate_box(&mut self, element: NodeId) {
+        if !self.needs_full_layout() {
+            self.touched.push(element);
+        }
         match self.doc.node(element).parent() {
             Some(parent) => self.invalidate_subtree(parent),
             None => self.invalidate_layout(),
@@ -1939,7 +2043,13 @@ impl DocState {
                         self.invalidate_layout();
                     }
                 }
-                DomChange::Recycled { node } => self.purge(*node),
+                DomChange::Recycled { node } => {
+                    // (The next element with its id is another one.)
+                    if !self.needs_full_layout() {
+                        self.touched.push(*node);
+                    }
+                    self.purge(*node);
+                }
                 // Covered by the parent's `Children` entry recorded just before.
                 DomChange::Inserted { .. } | DomChange::Removed { .. } => {}
             }
@@ -2145,8 +2255,8 @@ impl DocState {
         if name == "rows" || name == "cols" {
             self.doc.drag_frames(element, None);
         }
-        if relayout && let Some(parent) = self.doc.node(element).parent() {
-            self.invalidate_subtree(parent);
+        if relayout && self.doc.node(element).parent().is_some() {
+            self.invalidate_box(element);
         }
         let Some(el) = self.doc.element(element) else {
             return;
@@ -2827,13 +2937,16 @@ impl DocState {
     /// After a relayout-level restyle: `<img>`s and posters that were not
     /// displayed before may be now.
     fn queue_unloaded_images(&mut self) {
-        let srcs = &self.image_srcs;
-        let images = &self.images;
-        let unloaded: Vec<NodeId> = self
-            .image_elements()
-            .filter(|id| !srcs.contains_key(id) && !images.contains_key(id))
-            .collect();
+        let all = self.image_elements();
+        let unloaded: Vec<NodeId> = all.filter(|&id| self.unloaded(id)).collect();
         self.image_checks.extend(unloaded);
+    }
+
+    /// `id` is an image element without a source or picture yet.
+    fn unloaded(&self, id: NodeId) -> bool {
+        self.doc.element(id).is_some_and(images::is_image_element)
+            && !self.image_srcs.contains_key(&id)
+            && !self.images.contains_key(&id)
     }
 
     /// (Re)select the source of queued `<img>`s (`srcset`, `<picture>`) and
@@ -3148,6 +3261,7 @@ impl DocState {
         let styles = &self.styles;
         let mut used: HashSet<&Url> = HashSet::new();
         let mut content_urls: HashSet<Url> = HashSet::new();
+        let mut resized = false;
         for id in self.doc.shadow_including_descendants(NodeId::ROOT) {
             if !self.doc.node(id).is_element() {
                 continue;
@@ -3178,9 +3292,7 @@ impl DocState {
                             Some(i) => {
                                 let (ImageSource { url, .. }, image) =
                                     self.preloaded.swap_remove(i);
-                                if content_urls.contains(&url) {
-                                    self.layout_dirty = true;
-                                }
+                                resized |= content_urls.contains(&url);
                                 Arc::make_mut(&mut self.css_images).insert(url, image);
                                 self.patch_roots = None;
                                 self.paint_dirty = true;
@@ -3198,6 +3310,9 @@ impl DocState {
         self.css_requested.retain(|url| used.contains(url));
         if self.css_images.keys().any(|url| !used.contains(url)) {
             Arc::make_mut(&mut self.css_images).retain(|url, _| used.contains(url));
+        }
+        if resized {
+            self.invalidate_layout();
         }
     }
 
@@ -3312,10 +3427,7 @@ impl DocState {
                     self.images.remove(&svg);
                 }
             }
-            match self.doc.node(svg).parent() {
-                Some(parent) => self.invalidate_subtree(parent),
-                None => self.invalidate_layout(),
-            }
+            self.invalidate_box(svg);
             self.rebuild_list();
         }
         let used: HashSet<u64> = self.svgs.values().filter_map(|e| e.key).collect();
@@ -5618,13 +5730,15 @@ fn merge_log(into: &mut ChangeLog, log: ChangeLog) {
 /// moving their boxes, and note what paints differently. Text fragments
 /// share their parent's `Arc`, so they follow too. Anonymous boxes keep
 /// their (inherited, unpainted) style. Returns the nodes that paint
-/// differently, and whether something else must be painted afresh too.
+/// differently, whether something else must be painted afresh too, and the
+/// elements whose box has a style that layout made from theirs (tables):
+/// they are laid out again.
 fn refresh_fragments(
     layout: &mut LayoutTree,
     doc: &Document,
     changes: &[StyleChange],
     styles: &StyleMap,
-) -> (Vec<Repaint>, bool) {
+) -> (Vec<Repaint>, bool, Vec<NodeId>) {
     // Keyed by `(element, old style pointer)`: many elements share one
     // computed style `Arc` (identical list items), and a restyle changes
     // only some of them (`:hover`).
@@ -5670,10 +5784,31 @@ fn refresh_fragments(
         );
         owners[c.node.index() / 64] |= 1 << (c.node.index() % 64);
     }
+    // The symbols of list markers are boxes in the color of the marker's
+    // style: `(old, new)`, by list item.
+    let mut symbols: HashMap<NodeId, (Color, Color)> = HashMap::new();
+    for c in changes {
+        let (new, marker) = match c.pseudo {
+            None => (styles.get(c.node), false),
+            Some(PseudoElement::Marker) => (styles.pseudo(c.node, PseudoElement::Marker), true),
+            _ => continue,
+        };
+        let (Some(old), Some(new)) = (&c.old, new) else {
+            continue;
+        };
+        let item = marker
+            || new.display == Display::ListItem
+                && styles.pseudo(c.node, PseudoElement::Marker).is_none();
+        if item && c.damage != StyleDamage::Relayout && old.color != new.color {
+            symbols.insert(c.node, (old.color, new.color));
+        }
+    }
     let mut painted: Vec<Repaint> = Vec::new();
     if remap.is_empty() {
-        return (painted, everywhere);
+        return (painted, everywhere, Vec::new());
     }
+    let mut matched: HashSet<NodeId> = HashSet::new();
+    let mut derived: Vec<NodeId> = Vec::new();
     for fragment in &mut layout.fragments {
         // A fragment's style is its element's; a text fragment's is its
         // parent element's. Generated content and list rows carry the
@@ -5693,6 +5828,7 @@ fn refresh_fragments(
         }
         if let Some((style, paint)) = remap.get(&(id, Arc::as_ptr(&fragment.style) as usize)) {
             fragment.style = style.clone();
+            matched.insert(id);
             if let Some((restacked, own)) = *paint {
                 let text = matches!(fragment.kind, FragmentKind::Text(_));
                 painted.push(Repaint {
@@ -5701,9 +5837,37 @@ fn refresh_fragments(
                     own,
                 });
             }
+        } else if let Some(&(old, new)) = symbols.get(&id)
+            && matches!(fragment.kind, FragmentKind::Box)
+            && ![PseudoElement::Before, PseudoElement::After]
+                .into_iter()
+                .filter_map(|p| styles.pseudo(id, p))
+                .any(|s| Arc::ptr_eq(s, &fragment.style))
+        {
+            let mut style = (*fragment.style).clone();
+            if style.background_color == old {
+                style.background_color = new;
+            }
+            style.border_color = style.border_color.map(|c| if c == old { new } else { c });
+            style.color = new;
+            fragment.style = Arc::new(style);
+            painted.push(Repaint {
+                node,
+                restacked: false,
+                own: false,
+            });
+        } else if node == id && !matched.contains(&id) && matches!(fragment.kind, FragmentKind::Box)
+        {
+            derived.push(id);
         }
     }
-    (painted, everywhere)
+    let changed = |id: &NodeId| {
+        let own = changes.iter().find(|c| c.node == *id && c.pseudo.is_none());
+        own.is_some_and(|c| !matches!(c.damage, StyleDamage::None | StyleDamage::Relayout))
+    };
+    derived.retain(|id| !matched.contains(id) && changed(id));
+    derived.dedup();
+    (painted, everywhere, derived)
 }
 
 /// `node` is a form control whose text or parts layout makes from its
@@ -5785,14 +5949,26 @@ fn css_images_differ(old: Option<&ComputedStyle>, new: Option<&ComputedStyle>) -
 /// After a restyle: the `relayout_subtrees` roots covering every connected
 /// element whose computed style changed in a way layout depends on (its
 /// parent: the element's own box may change) or whose pseudo-element styles
-/// did (the element). `None` when the document element changed or the change
-/// is too scattered to be worth it. Removed nodes are not looked at: the
-/// removal itself invalidated their parent.
-fn style_roots(doc: &Document, changes: &[StyleChange], new: &StyleMap) -> Option<Vec<NodeId>> {
+/// did (the element); and the changed elements themselves. Removed nodes are
+/// not looked at: the removal itself invalidated their parent.
+fn style_roots(
+    doc: &Document,
+    changes: &[StyleChange],
+    new: &StyleMap,
+) -> (Vec<NodeId>, Vec<NodeId>) {
     let mut changed: HashSet<NodeId> = HashSet::new();
+    let mut touched = Vec::new();
     for c in changes {
         let id = c.node;
-        if c.damage != StyleDamage::Relayout || doc.element(id).is_none() {
+        if doc.element(id).is_none() {
+            continue;
+        }
+        if c.pseudo.is_none() && c.old.is_none() {
+            // Hidden and shown again since the last layout, it may have
+            // another style than its fragments.
+            touched.push(id);
+        }
+        if c.damage != StyleDamage::Relayout {
             continue;
         }
         let own = c.pseudo.is_none();
@@ -5818,13 +5994,10 @@ fn style_roots(doc: &Document, changes: &[StyleChange], new: &StyleMap) -> Optio
         {
             continue;
         }
-        changed.insert(if own {
-            doc.node(id)
-                .parent()
-                .filter(|&p| doc.element(p).is_some())?
-        } else {
-            id
-        });
+        touched.push(id);
+        let around = doc.node(id).parent().filter(|_| own);
+        let around = around.map(|p| doc.shadow_host(p).unwrap_or(p));
+        changed.insert(around.filter(|&p| doc.element(p).is_some()).unwrap_or(id));
     }
     // A re-rendered subtree changes many nested elements: keep the outermost.
     let mut roots: Vec<NodeId> = changed
@@ -5832,8 +6005,11 @@ fn style_roots(doc: &Document, changes: &[StyleChange], new: &StyleMap) -> Optio
         .copied()
         .filter(|&r| !doc.ancestors(r).any(|a| changed.contains(&a)))
         .collect();
+    if roots.len() > MAX_DIRTY_SUBTREES {
+        roots = doc.document_element().into_iter().collect();
+    }
     roots.sort();
-    (roots.len() <= MAX_DIRTY_SUBTREES).then_some(roots)
+    (roots, touched)
 }
 
 #[cfg(test)]
@@ -5955,7 +6131,7 @@ mod tests {
                 .push(frag(doc.children(a).next().unwrap(), &shared));
             layout.fragments.push(frag(a, &pshared));
         }
-        let (painted, everywhere) = refresh_fragments(&mut layout, &doc, &changes, &new);
+        let (painted, everywhere, _) = refresh_fragments(&mut layout, &doc, &changes, &new);
         let text = doc.children(a2).next();
         assert!(!everywhere);
         assert!(painted.iter().all(|p| p.node == a2 || Some(p.node) == text));
