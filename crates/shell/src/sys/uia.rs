@@ -6,6 +6,9 @@
 //! these only read the snapshot of [`show`]; what a client does goes to the
 //! window's thread as a message.
 
+// (The names of the system.)
+#![allow(non_upper_case_globals)]
+
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ops::Range;
@@ -210,7 +213,7 @@ impl Window {
     }
 
     /// A point of the screen in physical px of the window.
-    fn from_screen(&self, x: f64, y: f64) -> Point {
+    fn in_window(&self, x: f64, y: f64) -> Point {
         let mut at = POINT {
             x: x as i32,
             y: y as i32,
@@ -742,7 +745,6 @@ fn property(shown: &Shown, node: &Node, id: UIA_PROPERTY_ID) -> Option<VARIANT> 
             true => Assertive.0.into(),
             false => Polite.0.into(),
         },
-        UIA_OrientationPropertyId => return None,
         _ => return None,
     })
 }
@@ -821,7 +823,7 @@ provider!(ElementImpl);
 
 impl IRawElementProviderFragmentRoot_Impl for RootImpl {
     fn ElementProviderFromPoint(&self, x: f64, y: f64) -> Result<IRawElementProviderFragment> {
-        let at = self.0.from_screen(x, y);
+        let at = self.0.in_window(x, y);
         Ok(fragment(&self.0, self.0.shown().at(at)))
     }
 
@@ -1026,7 +1028,7 @@ impl ITextProvider_Impl for ElementImpl {
     }
 
     fn RangeFromPoint(&self, point: &UiaPoint) -> Result<ITextRangeProvider> {
-        let p = self.window.from_screen(point.x, point.y);
+        let p = self.window.in_window(point.x, point.y);
         let at = self.node(|shown, tree, node| {
             let p = match shown.is_page(node.id) {
                 true => shown.in_page(p),

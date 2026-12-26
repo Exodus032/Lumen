@@ -756,8 +756,8 @@ pub fn open_printer(
                 false => DMORIENT_PORTRAIT as i16,
             };
             (*mode).dmColor = match color {
-                true => DMCOLOR_COLOR as i16,
-                false => DMCOLOR_MONOCHROME as i16,
+                true => DMCOLOR_COLOR,
+                false => DMCOLOR_MONOCHROME,
             };
             (*mode).dmFields |= DM_PAPERSIZE | DM_ORIENTATION | DM_COLOR;
             ask(mode, mode, DM_IN_BUFFER | DM_OUT_BUFFER);

@@ -454,11 +454,6 @@ impl Preview {
         }
     }
 
-    /// The control with the keys.
-    pub fn focused(&self) -> Option<Control> {
-        self.focus
-    }
-
     pub fn focus(&mut self, control: Option<Control>) {
         self.focus = control;
         let text = control.and_then(|c| self.field(c).cloned());
@@ -1224,7 +1219,7 @@ mod tests {
         p.choose(Choice::Margins(Margins::None));
         assert!(p.ready() && !p.controls().contains(&Control::Headers));
         // The field with the keys is gone.
-        assert_eq!(p.focused(), None);
+        assert_eq!(p.focus, None);
     }
 
     #[test]
@@ -1249,7 +1244,7 @@ mod tests {
         for expected in p.controls() {
             let layout = p.layout(page());
             assert_eq!(p.key(tab, false, &layout), Outcome::Changed);
-            assert_eq!(p.focused(), Some(expected));
+            assert_eq!(p.focus, Some(expected));
         }
         let layout = p.layout(page());
         p.focus(Some(Control::Layout));

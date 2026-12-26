@@ -43,7 +43,7 @@ enum Bridge {
     /// current values instead of writing the old ones back.
     Stale,
     /// Consumed: apply this request.
-    Apply(Request),
+    Apply(Box<Request>),
 }
 
 /// The bridge decision for an `OpenUrl` to `url` (`post`: it carries a
@@ -70,7 +70,7 @@ fn bridge(url: &Url, post: bool, internal: bool, current: &Settings, revision: u
         None => Bridge::Pass,
         Some(_) if !internal => Bridge::Drop,
         Some(_) if is_stale_form(url, revision) => Bridge::Stale,
-        Some(request) => Bridge::Apply(request),
+        Some(request) => Bridge::Apply(Box::new(request)),
     }
 }
 
@@ -310,11 +310,11 @@ impl App {
                 rerender_settings(&mut self.tabs, tab, epoch, url, false)
             }
             Bridge::Apply(request) => {
-                if let Request::PasswordsFile { export } = request {
+                if let Request::PasswordsFile { export } = *request {
                     self.ask_passwords_file(tab, epoch, export);
                     return true;
                 }
-                let url = match self.apply_request(request) {
+                let url = match self.apply_request(*request) {
                     Some(notice) => self.pages.notice_url(notice),
                     None => Url::parse(SETTINGS_URL).expect("static URL"),
                 };
@@ -638,11 +638,13 @@ mod tests {
         let internal = mgr.is_internal(settings_tab, settings_epoch);
         assert!(internal);
         match b(&dark, false, internal) {
-            Bridge::Apply(Request::Update(s)) => assert_eq!(s.theme, ThemeId::Dark),
+            Bridge::Apply(r) => {
+                assert!(matches!(*r, Request::Update(s) if s.theme == ThemeId::Dark));
+            }
             other => panic!("{other:?}"),
         }
         match b(&form, false, internal) {
-            Bridge::Apply(Request::Update(s)) => assert!(!s.javascript),
+            Bridge::Apply(r) => assert!(matches!(*r, Request::Update(s) if !s.javascript)),
             other => panic!("{other:?}"),
         }
 
@@ -728,7 +730,7 @@ mod tests {
         assert_eq!(bridge(&from_b, false, true, &current, 2), Bridge::Stale);
         assert!(matches!(
             bridge(&from_b, false, true, &current, 1),
-            Bridge::Apply(Request::Update(_))
+            Bridge::Apply(r) if matches!(*r, Request::Update(_))
         ));
         // Still dropped, not re-rendered, from web pages.
         assert_eq!(bridge(&from_b, false, false, &current, 2), Bridge::Drop);

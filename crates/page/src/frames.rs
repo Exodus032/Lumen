@@ -974,6 +974,9 @@ impl Engine {
         let messages = runtime.messages.clone();
         let commands = runtime.commands.clone();
         slot.loaded = false;
+        // (The new one takes itself for seen until it is told.)
+        slot.in_view = InView::SHOWN;
+        slot.watched = false;
         let left = slot.runtime.replace(runtime);
         if was_local && let Some(realms) = realms {
             realms.leave(context);
