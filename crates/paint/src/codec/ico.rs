@@ -58,7 +58,7 @@ pub(super) fn decode_ico(bytes: &[u8]) -> Result<DecodedImage> {
     }
     let (_, _, data) = best.ok_or_else(|| err("no valid entry"))?;
     if data.starts_with(PNG_SIG) {
-        decode_png(data)
+        super::in_vec(|pixels| decode_png(data, pixels))
     } else {
         decode_dib(data)
     }
