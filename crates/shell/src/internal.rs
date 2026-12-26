@@ -36,8 +36,8 @@ use crate::history::HistoryEntry;
 use crate::icons::{IconSheet, Icons};
 use crate::listing::{self, DownloadRow};
 use crate::settings::{
-    LIVE_TABS_MAX, LIVE_TABS_MIN, MAX_STARTUP_PAGES, ProxyChoice, REVISION_FIELD, SearchEngine,
-    Settings, Startup, ZOOM_LEVELS,
+    DnsChoice, LIVE_TABS_MAX, LIVE_TABS_MIN, MAX_STARTUP_PAGES, ProxyChoice, REVISION_FIELD,
+    SearchEngine, Settings, Startup, ZOOM_LEVELS,
 };
 use crate::theme::{Theme, ThemeId};
 
@@ -1376,21 +1376,64 @@ fn search_section(html: &mut String, s: &Settings, rev: u64) {
 fn network_section(html: &mut String, s: &Settings, rev: u64) {
     html.push_str("<section id=\"network\"><h2>Network</h2>");
     form_start(html, "network", rev);
+    html.push_str("<p class=\"label\">Proxy</p>");
+    let field = |html: &mut String, name, label, value: &str, hint, more: &str| {
+        let _ = write!(
+            html,
+            "<p class=\"row\"><input class=\"wide\" type=\"text\" name=\"{name}\" \
+             aria-label=\"{label}\" value=\"{}\" placeholder=\"{hint}\"{more}></p>",
+            esc(value)
+        );
+    };
     for choice in ProxyChoice::ALL {
+        let on = choice == s.proxy;
+        radio(html, "proxy", choice.as_str(), on, choice.label());
+        match choice {
+            ProxyChoice::Manual => {
+                let hint = "proxy.example:8080";
+                field(
+                    html,
+                    "proxy_server",
+                    "Proxy server",
+                    &s.proxy_server,
+                    hint,
+                    "",
+                );
+            }
+            ProxyChoice::Script => {
+                let hint = "https://proxy.example/proxy.pac";
+                field(
+                    html,
+                    "proxy_script",
+                    "Setup script",
+                    &s.proxy_script,
+                    hint,
+                    "",
+                );
+            }
+            _ => {}
+        }
+    }
+    html.push_str("<p class=\"label\">Secure DNS</p>");
+    for choice in DnsChoice::ALL {
         radio(
             html,
-            "proxy",
+            "dns",
             choice.as_str(),
-            choice == s.proxy,
+            choice == s.dns,
             choice.label(),
         );
     }
-    let _ = write!(
-        html,
-        "<p class=\"row\"><input class=\"wide\" type=\"text\" name=\"proxy_server\" \
-         aria-label=\"Proxy server\" value=\"{}\" placeholder=\"proxy.example:8080\"><br>\
-         <span class=\"muted small\">Takes effect the next time Lumen starts.</span></p>",
-        esc(&s.proxy_server)
+    let hint = "https://dns.example/dns-query";
+    let list = " list=\"dns-servers\"";
+    field(html, "dns_server", "DNS server", &s.dns_server, hint, list);
+    html.push_str("<datalist id=\"dns-servers\">");
+    for (name, address) in crate::secure_dns::PROVIDERS {
+        let _ = write!(html, "<option value=\"{address}\">{}</option>", esc(name));
+    }
+    html.push_str(
+        "</datalist><p class=\"muted small\">Encrypts which sites you look up. Changes here take \
+         effect the next time Lumen starts.</p>",
     );
     form_end(html);
 }

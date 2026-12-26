@@ -7,11 +7,13 @@ use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Instant;
 
+use lumen_common::Url;
 use lumen_rtc::Connection;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 use ureq::{Proxy, ProxyProtocol};
 
+use crate::route::Routes;
 use crate::{TIMEOUT, tcp};
 
 /// Longest response head of a proxy.
@@ -119,10 +121,15 @@ pub(crate) fn connect(
     }
 }
 
-/// The way of WebRTC through `proxy`.
-pub(crate) fn tunnel(proxy: Proxy, tcp: Arc<tcp::Tcp>) -> lumen_rtc::Tunnel {
+/// The way of WebRTC where proxies are in use.
+pub(crate) fn tunnel(routes: Arc<Routes>, tcp: Arc<tcp::Tcp>) -> lumen_rtc::Tunnel {
     Arc::new(move |host, port| {
-        Ok(match connect(Some(&proxy), &tcp, host, port)? {
+        let server = match host.contains(':') {
+            true => format!("https://[{host}]:{port}/"),
+            false => format!("https://{host}:{port}/"),
+        };
+        let proxy = Url::parse(&server).ok().and_then(|s| routes.first(&s));
+        Ok(match connect(proxy.as_ref(), &tcp, host, port)? {
             Stream::Tcp(socket) => Connection { socket, tls: None },
             Stream::Tls(stream) => Connection {
                 socket: stream.sock,
@@ -134,6 +141,78 @@ pub(crate) fn tunnel(proxy: Proxy, tcp: Arc<tcp::Tcp>) -> lumen_rtc::Tunnel {
 
 fn refused(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionRefused, format!("proxy: {why}"))
+}
+
+/// The header that tells `proxy` who we are, if it wants to know.
+fn login(proxy: &Proxy) -> String {
+    if proxy.username().is_none() && proxy.password().is_none() {
+        return String::new();
+    }
+    let pair = format!(
+        "{}:{}",
+        proxy.username().unwrap_or_default(),
+        proxy.password().unwrap_or_default()
+    );
+    format!("Proxy-Authorization: Basic {}\r\n", base64(pair.as_bytes()))
+}
+
+/// Requests for an `http` server go to an HTTP proxy with the whole address
+/// (RFC 9112 §3.2.2).
+pub(crate) struct AbsoluteForm {
+    /// `http://host:port`
+    server: String,
+    /// See [`login`].
+    login: String,
+    /// The next bytes start a request.
+    at_start: bool,
+}
+
+impl AbsoluteForm {
+    pub(crate) fn new(proxy: &Proxy, authority: &str) -> AbsoluteForm {
+        AbsoluteForm {
+            server: format!("http://{authority}"),
+            login: login(proxy),
+            at_start: true,
+        }
+    }
+
+    /// Something came back: the request is over.
+    pub(crate) fn answered(&mut self) {
+        self.at_start = true;
+    }
+
+    /// `output` as the proxy wants it; `None`: as it is.
+    pub(crate) fn rewrite(&mut self, output: &[u8]) -> Option<Vec<u8>> {
+        if !std::mem::take(&mut self.at_start) {
+            return None;
+        }
+        let target = output.iter().position(|&b| b == b' ')? + 1;
+        let mut out = Vec::with_capacity(output.len() + self.server.len() + self.login.len());
+        out.extend_from_slice(&output[..target]);
+        out.extend_from_slice(self.server.as_bytes());
+        let rest = &output[target..];
+        match rest.windows(2).position(|w| w == b"\r\n") {
+            Some(end) => {
+                out.extend_from_slice(&rest[..end + 2]);
+                out.extend_from_slice(self.login.as_bytes());
+                out.extend_from_slice(&rest[end + 2..]);
+            }
+            None => out.extend_from_slice(rest),
+        }
+        Some(out)
+    }
+}
+
+/// A connection to `proxy` for [`AbsoluteForm`] requests.
+pub(crate) fn connect_plain(proxy: &Proxy, tcp: &tcp::Tcp) -> io::Result<Stream> {
+    let host = proxy.host().trim_matches(['[', ']']);
+    let sock = dial(host, proxy.port())?;
+    if proxy.protocol() != ProxyProtocol::Https {
+        return Ok(Stream::Tcp(sock));
+    }
+    let name = ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
+    let tls = ClientConnection::new(tcp.proxy_config(), name).map_err(io::Error::other)?;
+    Ok(Stream::Tls(Box::new(StreamOwned::new(tls, sock))))
 }
 
 /// `CONNECT` (RFC 9110 §9.3.6).
@@ -149,16 +228,7 @@ fn connect_http(
         None => format!("{host}:{port}"),
     };
     let mut head = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
-    if proxy.username().is_some() || proxy.password().is_some() {
-        let pair = format!(
-            "{}:{}",
-            proxy.username().unwrap_or_default(),
-            proxy.password().unwrap_or_default()
-        );
-        head.push_str("Proxy-Authorization: Basic ");
-        head.push_str(&base64(pair.as_bytes()));
-        head.push_str("\r\n");
-    }
+    head.push_str(&login(proxy));
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
     stream.flush()?;
@@ -497,5 +567,108 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("403"), "{error}");
+    }
+
+    /// An HTTP proxy that answers each request with its head (as the body);
+    /// how many connections it had.
+    fn echo() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut sock = sock.unwrap();
+                    loop {
+                        let mut head = Vec::new();
+                        let mut byte = [0];
+                        while !head.ends_with(b"\r\n\r\n") {
+                            if sock.read_exact(&mut byte).is_err() {
+                                return;
+                            }
+                            head.push(byte[0]);
+                        }
+                        let text = String::from_utf8(head).unwrap();
+                        let length = text.lines().find_map(|l| {
+                            let (name, value) = l.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        });
+                        let mut body = vec![0; length.unwrap_or(0)];
+                        sock.read_exact(&mut body).unwrap();
+                        let answer = text + &String::from_utf8(body).unwrap();
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n",
+                            answer.len()
+                        );
+                        sock.write_all((head + &answer).as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+        (port, count)
+    }
+
+    fn get(fetcher: &crate::NetFetcher, url: &str) -> lumen_common::Result<String> {
+        use lumen_common::net::{Destination, Fetcher, Request};
+        let request = Request::from_browser(Url::parse(url).unwrap(), Destination::Document);
+        fetcher
+            .fetch(&request)
+            .map(|r| String::from_utf8(r.body).unwrap())
+    }
+
+    #[test]
+    fn plain_requests_go_to_the_proxy_with_the_whole_address() {
+        let (port, connections) = echo();
+        let routes = Routes::fixed(&format!("http://u:p@127.0.0.1:{port}"), "").unwrap();
+        let fetcher = crate::NetFetcher::with_tcp(Arc::new(tcp::Tcp::new()), routes);
+        for path in ["/x?y=1", "/second"] {
+            let got = get(&fetcher, &format!("http://a.invalid{path}")).unwrap();
+            let expected = format!(
+                "GET http://a.invalid{path} HTTP/1.1\r\nProxy-Authorization: Basic dTpw\r\n"
+            );
+            assert!(got.starts_with(&expected), "{got}");
+            assert!(got.to_ascii_lowercase().contains("\r\nhost: a.invalid\r\n"));
+        }
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_setup_script_names_proxies_and_dead_ones_are_passed_over() {
+        use lumen_common::proxy_script::ProxyScript;
+        struct Fixed(String);
+        impl ProxyScript for Fixed {
+            fn find(&self, _: &str, host: &str) -> Option<String> {
+                Some(self.0.replace("HOST", host))
+            }
+        }
+        let (port, _) = echo();
+        let dead = {
+            let free = TcpListener::bind("127.0.0.1:0").unwrap();
+            free.local_addr().unwrap().port()
+        };
+        let file = std::env::temp_dir().join(format!("lumen-pac-{}.pac", std::process::id()));
+        std::fs::write(
+            &file,
+            format!("PROXY 127.0.0.1:{dead}; PROXY 127.0.0.1:{port}"),
+        )
+        .unwrap();
+        let routes = Routes::script(Url::from_file_path(&file).unwrap(), |source| {
+            Some(Arc::new(Fixed(source.to_owned())))
+        });
+        let fetcher = crate::NetFetcher::with_tcp(Arc::new(tcp::Tcp::new()), routes);
+        assert!(
+            get(&fetcher, "http://b.invalid/z")
+                .unwrap()
+                .starts_with("GET http://b.invalid/z HTTP/1.1\r\n")
+        );
+        // The dead one is tried last from now on.
+        let first = fetcher
+            .routes
+            .first(&Url::parse("http://c.invalid/").unwrap());
+        assert_eq!(first.unwrap().port(), port);
+        let _ = std::fs::remove_file(&file);
     }
 }

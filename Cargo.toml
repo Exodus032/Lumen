@@ -130,7 +130,10 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinHttp",
+    "Win32_Networking_WinSock",
     "Win32_Graphics_Gdi",
     "Win32_Media",
     # Processes without rights and process protections (lumen-sandbox).

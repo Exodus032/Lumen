@@ -359,10 +359,17 @@ pub fn pick_files(
     Vec::new()
 }
 
-/// The proxy set up in Windows for the user: its servers and the hosts that
-/// are reached directly, both as Windows writes them.
+/// The proxy set up in Windows for the user, as Windows writes it down.
+pub struct SystemProxy {
+    /// Address of a setup script.
+    pub script: String,
+    pub servers: String,
+    /// Hosts reached directly.
+    pub bypass: String,
+}
+
 #[cfg(windows)]
-pub fn system_proxy() -> Option<(String, String)> {
+pub fn system_proxy() -> Option<SystemProxy> {
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::Networking::WinHttp::{
         WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WinHttpGetIEProxyConfigForCurrentUser,
@@ -385,17 +392,88 @@ pub fn system_proxy() -> Option<(String, String)> {
             copy
         }
     };
-    let script = take(config.lpszAutoConfigUrl);
-    let (servers, bypass) = (take(config.lpszProxy), take(config.lpszProxyBypass));
-    if servers.is_empty() && !script.is_empty() {
-        eprintln!("lumen: proxy: setup scripts are not supported ({script})");
-    }
-    (!servers.is_empty()).then_some((servers, bypass))
+    let found = SystemProxy {
+        script: take(config.lpszAutoConfigUrl),
+        servers: take(config.lpszProxy),
+        bypass: take(config.lpszProxyBypass),
+    };
+    (!found.script.is_empty() || !found.servers.is_empty()).then_some(found)
 }
 
 #[cfg(not(windows))]
-pub fn system_proxy() -> Option<(String, String)> {
+pub fn system_proxy() -> Option<SystemProxy> {
     None
+}
+
+/// The DNS servers Windows asks, those of the connected adapters.
+#[cfg(windows)]
+pub fn dns_servers() -> Vec<std::net::IpAddr> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+    };
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_FRIENDLY_NAME;
+    // (Aligned for the list; the size Microsoft recommends to start with.)
+    let mut buffer = vec![0u64; 2 << 10];
+    for _ in 0..3 {
+        let mut size = (buffer.len() * 8) as u32;
+        // SAFETY: the call writes at most `size` bytes into the live buffer.
+        let result = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC.into(),
+                flags,
+                std::ptr::null(),
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        const TOO_SMALL: u32 = windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+        match result {
+            0 => break,
+            TOO_SMALL => buffer = vec![0u64; size as usize / 8 + 1],
+            _ => return Vec::new(),
+        }
+    }
+    let mut out = Vec::new();
+    let mut adapter: *const IP_ADAPTER_ADDRESSES_LH = buffer.as_ptr().cast();
+    // SAFETY: the call above (or the zeroed buffer) left a list whose links
+    // and addresses all lie in the buffer, which is alive and not written to;
+    // each address is as its family says.
+    unsafe {
+        while let Some(a) = adapter.as_ref() {
+            let mut server = a.FirstDnsServerAddress;
+            while let Some(s) = server.as_ref()
+                && a.OperStatus == IfOperStatusUp
+            {
+                if let Some(address) = s.Address.lpSockaddr.as_ref() {
+                    match address.sa_family {
+                        AF_INET => {
+                            let v4 = &*s.Address.lpSockaddr.cast::<SOCKADDR_IN>();
+                            let bits = u32::from_be(v4.sin_addr.S_un.S_addr);
+                            out.push(std::net::Ipv4Addr::from_bits(bits).into());
+                        }
+                        AF_INET6 => {
+                            let v6 = &*s.Address.lpSockaddr.cast::<SOCKADDR_IN6>();
+                            out.push(std::net::Ipv6Addr::from(v6.sin6_addr.u.Byte).into());
+                        }
+                        _ => {}
+                    }
+                }
+                server = s.Next;
+            }
+            adapter = a.Next;
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn dns_servers() -> Vec<std::net::IpAddr> {
+    Vec::new()
 }
 
 /// The user's regional settings print on US Letter (`LOCALE_IPAPERSIZE`

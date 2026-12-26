@@ -1124,10 +1124,9 @@ pub(crate) mod tests {
     }
 
     fn pair(now: Instant) -> (Dtls, Dtls) {
-        static KEYS: std::sync::LazyLock<[Arc<Certificate>; 2]> =
-            std::sync::LazyLock::new(|| {
-                [(); 2].map(|()| Arc::new(Certificate::generate(DEFAULT_LIFETIME)))
-            });
+        static KEYS: std::sync::LazyLock<[Arc<Certificate>; 2]> = std::sync::LazyLock::new(|| {
+            [(); 2].map(|()| Arc::new(Certificate::generate(DEFAULT_LIFETIME)))
+        });
         let [a, b] = KEYS.clone();
         let (fa, fb) = (finger(&a), finger(&b));
         (

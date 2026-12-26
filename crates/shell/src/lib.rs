@@ -74,6 +74,7 @@ mod picker;
 mod popup;
 mod print;
 pub mod proxy;
+pub mod secure_dns;
 mod session;
 pub mod settings;
 mod share;
