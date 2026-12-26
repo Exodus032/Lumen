@@ -780,3 +780,23 @@ fn long_runs_go_on_while_the_user_waits() {
     assert_eq!(f.host.borrow().logs().len(), 4);
     assert_eq!(f.eval("e.count(5) > 5"), "true", "the instance is whole");
 }
+
+/// Large modules are compiled aside, and come when they are done.
+#[test]
+fn large_modules_compile_aside() {
+    let bytes = wasm_js(r#"(module (func (export "answer") (result i32) i32.const 42))"#);
+    let mut f = fixture();
+    f.run(&format!(
+        // With a custom section of 300000 bytes, called "a".
+        "const small = {bytes}, big = new Uint8Array(small.length + 300004);
+         big.set(small); big.set([0, 0xe0, 0xa7, 0x12, 1, 97], small.length);
+         WebAssembly.instantiate(big).then(r => console.log('answer ' + r.instance.exports.answer()), e => console.log(String(e)));
+         WebAssembly.compile(big.fill(255, 8)).then(() => console.log('compiled'), e => console.log(e.name));"
+    ));
+    f.pump_until(std::time::Duration::from_secs(60), |f| {
+        f.host.borrow().logs().len() == 2
+    });
+    let mut logs = f.host.borrow().logs();
+    logs.sort();
+    assert_eq!(logs, ["CompileError", "answer 42"]);
+}
