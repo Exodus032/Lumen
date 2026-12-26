@@ -85,6 +85,8 @@ pub(crate) struct Arrival {
     /// goes (`None`: the parent runs it).
     pub(crate) place: crate::group::Place,
     pub(crate) there: Option<Reservation>,
+    /// … or which document of another process it shows.
+    pub(crate) abroad: Option<u64>,
 }
 
 /// The answer to a document request, when it was here, and how it came.
@@ -624,10 +626,15 @@ impl Engine {
             self.save_instead(nav.url, &nav.initiator, *file);
             return;
         }
+        let mut abroad = None;
         let (there, origin) = match self.seat(&fetched.0, &nav.initiator) {
             Seat::Here => return self.commit_response(nav, fetched),
             Seat::Nested => (None, None),
             Seat::There(there, origin) => (Some(there), Some(origin)),
+            Seat::Abroad(document) => {
+                abroad = Some(document);
+                (None, None)
+            }
         };
         let mut arrival = Arrival {
             nav,
@@ -637,8 +644,9 @@ impl Engine {
             push_from: self.push_from.take(),
             place: self.place.clone(),
             there,
+            abroad,
         };
-        if let Some(parent) = &self.frame_parent {
+        if let Some(parent) = self.frame_parent.as_ref().filter(|_| !self.from_abroad) {
             self.handed_on = Some(Vec::new());
             parent.send(FrameMessage::Arrived(Box::new(arrival)));
         } else if let (Some(there), Some(origin)) = (arrival.there.take(), origin) {

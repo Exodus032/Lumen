@@ -70,7 +70,7 @@ fn speaks_for(site: &Site, origin: &str) -> bool {
     origin == "null" || Url::parse(origin).is_ok_and(|url| site.has(&url))
 }
 
-fn initiates(site: &Site, initiator: &Initiator) -> bool {
+pub(crate) fn initiates(site: &Site, initiator: &Initiator) -> bool {
     match initiator {
         Initiator::Origin(source) => !source.origin.is_tuple() || site.has_origin(source),
         Initiator::LocalFile => *site == Site::Files,

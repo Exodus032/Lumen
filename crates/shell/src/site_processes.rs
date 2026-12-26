@@ -107,7 +107,8 @@ pub fn serve(to: lumen_sandbox::channel::Answerer) {
             prefs: Arc::clone(&prefs),
         };
         Crew {
-            spawner: Arc::new(lumen_page::PageSpawner::new(services)),
+            spawner: Arc::new(lumen_page::PageSpawner::new(services.clone())),
+            services,
             rasterizer: painter,
             text,
             prefs,

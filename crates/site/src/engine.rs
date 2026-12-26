@@ -4,11 +4,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use lumen_common::display::Rasterizer;
+use lumen_common::EngineServices;
+use lumen_common::display::{GapSheet, Rasterizer};
 use lumen_common::msg::*;
 use lumen_common::net::Fetcher;
 use lumen_common::prefs::EnginePrefs;
 use lumen_common::text::TextSystem;
+use lumen_page::abroad::{self, Abroad, Word};
 use lumen_sandbox::partner::{Inbox, Outbox};
 
 use crate::fetch::{RemoteFetcher, Send};
@@ -24,6 +26,24 @@ pub struct Crew {
     pub prefs: Arc<EnginePrefs>,
     /// Has the painter told when a video has a new picture.
     pub on_video: Box<dyn FnOnce(Arc<dyn Fn() + std::marker::Send + Sync>)>,
+    /// For the engines of frames of pages elsewhere.
+    pub services: EngineServices,
+}
+
+/// The way to the windows and frames of other processes.
+struct Way {
+    send: Send<FromSite>,
+    sheet: Arc<GapSheet>,
+}
+
+impl Abroad for Way {
+    fn say(&self, word: Word) {
+        (self.send)(FromSite::Word(word));
+    }
+
+    fn sheet(&self) -> Arc<GapSheet> {
+        Arc::clone(&self.sheet)
+    }
 }
 
 type Engines = Arc<Mutex<HashMap<u64, std::sync::mpsc::Sender<EngineCommand>>>>;
@@ -114,11 +134,17 @@ pub fn run(
         let send = Arc::clone(&send);
         RemoteFetcher::new(local, Arc::new(move |ask| send(FromSite::Net(ask))))
     };
+    let sheet = Arc::<GapSheet>::default();
+    let way = Way {
+        send: Arc::clone(&send),
+        sheet: Arc::clone(&sheet),
+    };
+    abroad::install(Arc::new(way), settings.first);
     let crew = make(&settings, Arc::clone(&fetcher) as _);
     let painter = {
         let send = Arc::clone(&send);
         let news = Arc::new(move |news| send(FromSite::Paint(news)));
-        match Painter::start(crew.rasterizer, crew.text, news) {
+        match Painter::start(crew.rasterizer, crew.text, news, Arc::clone(&sheet)) {
             Ok(painter) => painter,
             Err(_) => return,
         }
@@ -159,6 +185,12 @@ pub fn run(
             ToSite::Forget { tab } => painter.gone(TabId(tab)),
             ToSite::Net(tell) => fetcher.told(tell),
             ToSite::Paint(paint) => painter.paint(paint),
+            ToSite::Frame { tab, start } => {
+                let services = crew.services.clone();
+                let commands = abroad::open(services, *start, TabId(tab), Arc::clone(&sink) as _);
+                lock(&engines).insert(tab, commands);
+            }
+            ToSite::Word(word) => abroad::hear(word),
         }
     }
 }

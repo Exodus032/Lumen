@@ -20,6 +20,7 @@
 
 pub mod engine;
 pub mod fetch;
+pub mod frames;
 pub mod guard;
 pub mod message;
 pub mod paint;

@@ -10,10 +10,12 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
+use lumen_common::geom::{Point, Rect};
 use lumen_common::msg::*;
 use lumen_common::net::*;
 use lumen_common::prefs::EnginePrefs;
@@ -22,6 +24,7 @@ use lumen_common::web_storage::SessionStorage;
 use lumen_common::{Error, Result, Url};
 use lumen_page::elsewhere::{Arrived, DocumentRequest};
 
+use crate::frames::{self, Inlays, NUMBERS, Nest, Windows};
 use crate::guard::Site;
 use crate::message::{Opened, Settings, ToSite};
 use crate::paint::{Look, View};
@@ -30,11 +33,31 @@ use crate::process::{Process, Tenant};
 /// A process without a tab stays this long: going back to its site is common.
 const LINGER: Duration = Duration::from_secs(10);
 
+/// Keys wait this long at most for the press before them.
+const HELD: Duration = Duration::from_millis(500);
+
+/// See [`Route::pointer_passes`].
+const PASSES: u8 = 64;
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn without_fragment(url: &Url) -> Url {
+/// Do it in a moment, on a thread of its own.
+pub(crate) fn later(what: impl FnOnce() + std::marker::Send + 'static) {
+    after(Duration::from_millis(50), what);
+}
+
+fn after(time: Duration, what: impl FnOnce() + std::marker::Send + 'static) {
+    let _ = std::thread::Builder::new()
+        .stack_size(64 << 10)
+        .spawn(move || {
+            std::thread::sleep(time);
+            what();
+        });
+}
+
+pub(crate) fn without_fragment(url: &Url) -> Url {
     let mut url = url.clone();
     url.set_fragment(None);
     url
@@ -49,9 +72,9 @@ pub struct Parked {
 
 /// The answer to a request for a document.
 #[derive(Clone)]
-struct Document {
-    response: Result<Response>,
-    timing: Option<FetchTiming>,
+pub(crate) struct Document {
+    pub response: Result<Response>,
+    pub timing: Option<FetchTiming>,
 }
 
 impl Parked {
@@ -132,6 +155,9 @@ pub struct Parts {
 pub struct Sites {
     parts: Parts,
     processes: Mutex<HashMap<Site, Arc<Process>>>,
+    /// Counts them.
+    started: AtomicU32,
+    pub(crate) windows: Mutex<Windows>,
     own: Weak<Sites>,
 }
 
@@ -140,6 +166,8 @@ impl Sites {
         Arc::new_cyclic(|own| Sites {
             parts,
             processes: Mutex::default(),
+            started: AtomicU32::new(0),
+            windows: Mutex::default(),
             own: Weak::clone(own),
         })
     }
@@ -149,11 +177,15 @@ impl Sites {
             prefs: self.parts.prefs.get(),
             scripts: self.parts.scripts,
             incognito: self.parts.incognito,
+            first: {
+                let turn = self.started.fetch_add(1, Ordering::Relaxed);
+                (1 + turn % ((1 << (32 - NUMBERS)) - 1)) << NUMBERS
+            },
         }
     }
 
     /// The process for `site`, a new one if there is none.
-    fn process(&self, site: &Site) -> std::io::Result<Arc<Process>> {
+    pub(crate) fn process(&self, site: &Site) -> std::io::Result<Arc<Process>> {
         let mut processes = lock(&self.processes);
         if let Some(process) = processes.get(site)
             && !process.is_over()
@@ -165,6 +197,7 @@ impl Sites {
             site.clone(),
             self.settings(),
             Arc::clone(&self.parts.fetcher),
+            Weak::clone(&self.own),
         )?;
         let first = processes.is_empty();
         processes.insert(site.clone(), Arc::clone(&process));
@@ -277,6 +310,17 @@ struct State {
     /// The address of the page that is shown.
     address: Option<Url>,
     view: Option<Arc<View>>,
+    /// The frame of another process that has the keyboard.
+    focus: Option<u32>,
+    /// So often may the page pass the last thing the pointer did on to such
+    /// a frame.
+    passes: u8,
+    /// How far the page is scrolled.
+    scroll: Point,
+    /// The page has not said yet where the last press went, …
+    pressed: bool,
+    /// … and these keys came after it.
+    held: Vec<EngineCommand>,
     /// Its picture is still on the screen.
     before: Option<(Arc<Process>, u64)>,
     over: bool,
@@ -323,12 +367,53 @@ impl Route {
         route
     }
 
-    fn emit(&self, event: EngineEvent) {
+    pub(crate) fn emit(&self, event: EngineEvent) {
         self.sink.send(self.tab, event);
+    }
+
+    /// What only the frame with the keyboard gets, or the one that asked.
+    fn for_frame(&self, command: &EngineCommand) -> Option<Arc<Nest>> {
+        match command {
+            EngineCommand::Input(event) if frames::is_typed(event) => {
+                let frame = lock(&self.state).focus?;
+                frames::nest(&self.sites, frame)
+            }
+            EngineCommand::Paste(_)
+            | EngineCommand::SelectPopupReply { .. }
+            | EngineCommand::PickerReply { .. }
+            | EngineCommand::Autofill(_) => {
+                let frame = lock(&self.state).focus?;
+                frames::nest(&self.sites, frame)
+            }
+            EngineCommand::FilesChosen(id, _) => frames::chooser(&self.sites, *id),
+            _ => None,
+        }
     }
 
     /// The window wants something. `false`: the tab is over.
     fn command(self: &Arc<Route>, command: EngineCommand) -> bool {
+        if let EngineCommand::Input(event) = &command
+            && frames::is_typed(event)
+        {
+            let mut state = lock(&self.state);
+            if state.pressed && state.focus.is_some() {
+                state.held.push(command);
+                if state.held.len() == 1 {
+                    let own = Arc::downgrade(self);
+                    drop(state);
+                    after(HELD, move || {
+                        if let Some(route) = own.upgrade() {
+                            route.pressed();
+                        }
+                    });
+                }
+                return true;
+            }
+        }
+        if let Some(nest) = self.for_frame(&command) {
+            nest.command(command);
+            return true;
+        }
         match command {
             EngineCommand::Navigate {
                 url,
@@ -367,6 +452,17 @@ impl Route {
             }
             command => {
                 let mut state = lock(&self.state);
+                if matches!(command, EngineCommand::Input(_)) {
+                    // (To the frame it is over, and the one it has left.
+                    // The page may be some events behind.)
+                    state.passes = state.passes.saturating_add(2).min(PASSES);
+                }
+                if let EngineCommand::Input(InputEvent::MouseDown { .. }) = &command {
+                    state.pressed = state.focus.is_some();
+                }
+                if let EngineCommand::ScrollPosition(to) = &command {
+                    state.scroll = *to;
+                }
                 if let EngineCommand::SetSandbox(sandbox) = &command {
                     state.sandbox = *sandbox;
                 }
@@ -624,6 +720,8 @@ impl Route {
             }
         }
         state.view = None;
+        state.focus = None;
+        state.scroll = Point::ZERO;
         for command in &state.standing {
             state.seat.command(command.clone());
         }
@@ -711,7 +809,7 @@ fn no_content(url: &Url) -> Response {
 }
 
 /// Every engine of a tab has to know the last of these.
-fn stands(command: &EngineCommand) -> bool {
+pub(crate) fn stands(command: &EngineCommand) -> bool {
     matches!(
         command,
         EngineCommand::Resize { .. }
@@ -798,7 +896,11 @@ impl Tenant for Route {
                     route.again();
                 }
             };
-            View::new(TabId(engine), easel, Box::new(again))
+            let frames = Arc::new(Inlays {
+                sites: Arc::downgrade(&self.sites),
+                route: Weak::clone(&self.own),
+            });
+            View::new(TabId(engine), easel, Box::new(again), frames)
         });
         let frame = view.changed(look);
         drop(state);
@@ -895,21 +997,92 @@ impl Tenant for Route {
     fn address(&self) -> Option<Url> {
         lock(&self.state).address.clone()
     }
+
+    fn route(&self) -> Option<Arc<Route>> {
+        self.own.upgrade()
+    }
+}
+
+/// For the frames of other processes in its page.
+impl Route {
+    /// As much of the page's address as another site may know.
+    pub(crate) fn site_address(&self) -> Url {
+        let address = lock(&self.state).address.clone();
+        let origin = address.map(|url| url.origin().ascii_serialization());
+        (origin.and_then(|origin| Url::parse(&origin).ok()))
+            .unwrap_or_else(|| Url::parse("about:blank").expect("valid URL"))
+    }
+
+    pub(crate) fn pointer_passes(&self) -> bool {
+        let passes = &mut lock(&self.state).passes;
+        let may = *passes > 0;
+        *passes = passes.saturating_sub(1);
+        may
+    }
+
+    pub(crate) fn scrolled(&self) -> Point {
+        lock(&self.state).scroll
+    }
+
+    pub(crate) fn focus(&self, frame: u32) {
+        lock(&self.state).focus = Some(frame);
+    }
+
+    pub(crate) fn unfocus(&self, frame: u32) {
+        {
+            let focus = &mut lock(&self.state).focus;
+            if *focus != Some(frame) {
+                return;
+            }
+            *focus = None;
+        }
+        self.pressed();
+    }
+
+    /// The last press has arrived: the keys after it follow.
+    pub(crate) fn pressed(&self) {
+        let (held, focus, seat) = {
+            let mut state = lock(&self.state);
+            state.pressed = false;
+            let held = std::mem::take(&mut state.held);
+            (held, state.focus, state.seat.clone())
+        };
+        let nest = focus.and_then(|frame| frames::nest(&self.sites, frame));
+        for key in held {
+            match &nest {
+                Some(nest) => nest.command(key),
+                None => seat.command(key),
+            }
+        }
+    }
+
+    pub(crate) fn has_focus(&self, frame: u32) -> bool {
+        lock(&self.state).focus == Some(frame)
+    }
+
+    /// `part` of the frame looks different; `false`: this page did not show
+    /// it yet.
+    pub(crate) fn repaint(&self, frame: u32, part: Option<Rect>) -> bool {
+        let view = lock(&self.state).view.clone();
+        let changed = view.and_then(|view| view.frame_changed(frame, part));
+        let shown = changed.is_some();
+        if let Some(frame) = changed {
+            self.emit(EngineEvent::FrameReady(frame));
+        }
+        shown
+    }
 }
 
 impl Route {
     /// The window paints the page once more, a moment later.
     fn again(self: &Arc<Route>) {
         let own = Arc::downgrade(self);
-        let _ = std::thread::Builder::new()
-            .stack_size(64 << 10)
-            .spawn(move || {
-                std::thread::sleep(Duration::from_millis(50));
-                let Some(route) = own.upgrade() else { return };
-                let frame = lock(&route.state).view.as_ref().map(|view| view.again());
-                if let Some(frame) = frame {
-                    route.emit(EngineEvent::FrameReady(frame));
-                }
-            });
+        later(move || {
+            let Some(route) = own.upgrade() else { return };
+            let frame = lock(&route.state).view.as_ref().map(|view| view.again());
+            if let Some(frame) = frame {
+                route.emit(EngineEvent::FrameReady(frame));
+            }
+        });
     }
 }

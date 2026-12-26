@@ -5565,6 +5565,7 @@ mod tests {
     fn list(items: Vec<DisplayItem>) -> DisplayList {
         DisplayList {
             remote: None,
+            gap: None,
             items,
             size: Size::new(800.0, 2000.0),
             background: Color::WHITE,

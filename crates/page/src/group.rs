@@ -4,8 +4,8 @@
 //! target names, who may navigate whom (Blink's `Frame::CanNavigate`) and which
 //! thread has the documents of an origin.
 
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
 use lumen_common::msg::{
@@ -17,6 +17,7 @@ use lumen_common::security::Sandbox;
 use lumen_common::web_storage::SessionStorage;
 use lumen_common::{Origin, Point, Url, site};
 
+use crate::abroad::{self, Window, Word};
 use crate::engine::{Outbox, Waker};
 use crate::host::{HostLink, Reservation};
 
@@ -31,6 +32,14 @@ pub(crate) enum OpenerPolicy {
     AllowPopups,
     NoopenerAllowPopups,
 }
+
+const POLICIES: [OpenerPolicy; 5] = [
+    OpenerPolicy::UnsafeNone,
+    OpenerPolicy::SameOrigin,
+    OpenerPolicy::SameOriginIsolated,
+    OpenerPolicy::AllowPopups,
+    OpenerPolicy::NoopenerAllowPopups,
+];
 
 impl OpenerPolicy {
     /// Of the document `response` becomes in a tab.
@@ -147,14 +156,143 @@ struct Node {
 
 type Nodes = Vec<Node>;
 
-/// The list.
+/// The list, and whether other processes have it too ([`crate::abroad`]).
 #[derive(Default)]
-struct Group(Mutex<Nodes>);
+struct Group(Mutex<Nodes>, AtomicBool);
 
 impl Group {
     fn lock(&self) -> MutexGuard<'_, Nodes> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// The other processes learn what `id` of `nodes` is now. (With the list
+    /// locked: they hear of changes in their order.)
+    fn tell(&self, nodes: &Nodes, id: u32) {
+        if self.1.load(Ordering::Relaxed) {
+            abroad::say(match node(nodes, id) {
+                Some(node) => Word::Put(outline(node)),
+                None => Word::Gone(id),
+            });
+        }
+    }
+}
+
+/// The groups that other processes know too.
+fn shared() -> MutexGuard<'static, Vec<Weak<Group>>> {
+    static SHARED: Mutex<Vec<Weak<Group>>> = Mutex::new(Vec::new());
+    SHARED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The shared group with one of `ids`.
+fn shared_with(ids: &[u32]) -> Option<Arc<Group>> {
+    let groups: Vec<_> = shared().iter().filter_map(Weak::upgrade).collect();
+    groups
+        .into_iter()
+        .find(|g| g.lock().iter().any(|n| ids.contains(&n.id)))
+}
+
+fn share(group: &Arc<Group>) {
+    if !group.1.swap(true, Ordering::Relaxed) {
+        let mut groups = shared();
+        groups.retain(|g| g.strong_count() > 0);
+        groups.push(Arc::downgrade(group));
+    }
+}
+
+fn outline(n: &Node) -> Window {
+    Window {
+        id: n.id,
+        tab: n.tab.out.tab_id().0,
+        parent: n.parent,
+        opener: n.opener,
+        opened: n.opened,
+        closed: n.closed,
+        name: n.name.clone(),
+        origin: n.origin.clone(),
+        policy: POLICIES.iter().position(|p| *p == n.policy).unwrap_or(0) as u8,
+        corner: n.corner,
+        history: n.tab.length.load(Ordering::Relaxed),
+    }
+}
+
+/// A command from another process for the engine of `to`.
+pub(crate) fn deliver(to: u32, command: EngineCommand) {
+    if let Some(group) = shared_with(&[to])
+        && let Some(node) = node(&group.lock(), to)
+        && !node.engine.is_abroad()
+    {
+        node.engine.send(command);
+    }
+}
+
+/// Another process has this window or frame, or has changed it.
+pub(crate) fn put(window: Window) {
+    let around = [Some(window.id), window.parent, window.opener];
+    let around: Vec<u32> = around.into_iter().flatten().collect();
+    if let Some(group) = shared_with(&around) {
+        enter(&mut group.lock(), window);
+    }
+}
+
+pub(crate) fn gone(id: u32) {
+    if let Some(group) = shared_with(&[id]) {
+        group.lock().retain(|n| n.id != id || !n.engine.is_abroad());
+    }
+}
+
+fn enter(nodes: &mut Nodes, window: Window) {
+    let address = |origin: &Origin| match origin.is_tuple() {
+        true => Url::parse(&origin.ascii_serialization()).unwrap_or_else(|_| blank()),
+        false => blank(),
+    };
+    let policy = POLICIES
+        .get(usize::from(window.policy))
+        .copied()
+        .unwrap_or_default();
+    if let Some(node) = nodes.iter_mut().find(|n| n.id == window.id) {
+        // (What runs here is known better here.)
+        if node.engine.is_abroad() {
+            node.url = address(&window.origin);
+            node.origin = window.origin;
+            node.name = window.name;
+            node.policy = policy;
+            node.opener = window.opener;
+            if node.parent.is_none() {
+                node.tab.length.store(window.history, Ordering::Relaxed);
+            }
+        }
+        node.closed = window.closed;
+        node.corner = window.corner;
+        return;
+    }
+    let around = window.parent.and_then(|id| node(nodes, id));
+    let tab = match around {
+        Some(parent) => Arc::clone(&parent.tab),
+        None => Arc::new(Tab {
+            out: abroad::far(window.id),
+            length: AtomicU32::new(window.history),
+            session_storage: Mutex::default(),
+            window: Mutex::default(),
+            gesture_used: Mutex::default(),
+        }),
+    };
+    nodes.push(Node {
+        id: window.id,
+        seat: 0,
+        parent: window.parent,
+        opener: window.opener,
+        opened: window.opened,
+        closed: window.closed,
+        tab,
+        name: window.name,
+        url: address(&window.origin),
+        origin: window.origin,
+        policy,
+        engine: Waker::abroad(window.id),
+        host: HostLink::nowhere(),
+        corner: window.corner,
+        seated: None,
+    });
 }
 
 /// An engine's place among them.
@@ -179,9 +317,15 @@ fn blank() -> Url {
     Url::parse("about:blank").expect("valid URL")
 }
 
+static NEXT: AtomicU32 = AtomicU32::new(1);
+
 fn next_id() -> u32 {
-    static NEXT: AtomicU32 = AtomicU32::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Numbers begin at `first` in this process.
+pub(crate) fn number_from(first: u32) {
+    NEXT.store(first.max(1), Ordering::Relaxed);
 }
 
 fn node(nodes: &[Node], id: u32) -> Option<&Node> {
@@ -209,7 +353,11 @@ fn closed(nodes: &[Node], id: u32) -> bool {
 impl Place {
     fn new(tab: Arc<Tab>, node: Node, group: Arc<Group>) -> Place {
         let (id, seat) = (node.id, node.seat);
-        group.lock().push(node);
+        {
+            let mut nodes = group.lock();
+            nodes.push(node);
+            group.tell(&nodes, id);
+        }
         Place {
             group,
             tab,
@@ -313,6 +461,54 @@ impl Place {
         Place::new(Arc::clone(&self.tab), node, Arc::clone(&self.group))
     }
 
+    /// Of the frame `frame` of a document in another process: the group is
+    /// `windows`.
+    pub fn from_abroad(windows: &[Window], frame: u32, engine: Waker, host: HostLink) -> Place {
+        let ids: Vec<u32> = windows.iter().map(|w| w.id).collect();
+        let group = shared_with(&ids).unwrap_or_default();
+        let tab = {
+            let mut nodes = group.lock();
+            for window in windows {
+                enter(&mut nodes, window.clone());
+            }
+            node(&nodes, frame).map(|n| Arc::clone(&n.tab))
+        };
+        share(&group);
+        let place = Place {
+            tab: tab.unwrap_or_else(|| {
+                Arc::new(Tab {
+                    out: abroad::far(frame),
+                    length: AtomicU32::new(1),
+                    session_storage: Mutex::default(),
+                    window: Mutex::default(),
+                    gesture_used: Mutex::default(),
+                })
+            }),
+            group,
+            id: frame,
+            seat: 0,
+        };
+        place.succeed(engine, host)
+    }
+
+    /// The place of the frame `id` of this document.
+    pub fn of(&self, id: u32) -> Option<Place> {
+        let nodes = self.group.lock();
+        let node = node(&nodes, id)?;
+        Some(Place {
+            group: Arc::clone(&self.group),
+            tab: Arc::clone(&node.tab),
+            id,
+            seat: node.seat,
+        })
+    }
+
+    /// The whole group, for a process that gets a part of it.
+    pub fn outlines(&self) -> Vec<Window> {
+        share(&self.group);
+        self.group.lock().iter().map(outline).collect()
+    }
+
     /// Another engine for this browsing context: it takes over.
     pub fn succeed(&self, engine: Waker, host: HostLink) -> Place {
         let seat = self.seat + 1;
@@ -333,7 +529,9 @@ impl Place {
 
     fn update<R>(&self, change: impl FnOnce(&mut Node) -> R) -> Option<R> {
         let mut nodes = self.group.lock();
-        nodes.iter_mut().find(|n| n.id == self.id).map(change)
+        let changed = nodes.iter_mut().find(|n| n.id == self.id).map(change);
+        self.group.tell(&nodes, self.id);
+        changed
     }
 
     fn read<R>(&self, read: impl FnOnce(&Node) -> R) -> Option<R> {
@@ -401,6 +599,7 @@ impl Place {
             return None;
         }
         let mut node = nodes.remove(at);
+        self.group.tell(&nodes, self.id);
         drop(nodes);
         node.opener = None;
         node.seated = None;
@@ -503,8 +702,11 @@ impl Place {
     /// The frame `id` is at `corner` of this viewport.
     pub fn set_corner(&self, id: u32, corner: Point) {
         let mut nodes = self.group.lock();
-        if let Some(n) = nodes.iter_mut().find(|n| n.id == id) {
+        if let Some(n) = nodes.iter_mut().find(|n| n.id == id)
+            && n.corner != corner
+        {
             n.corner = corner;
+            self.group.tell(&nodes, id);
         }
     }
 
@@ -522,7 +724,11 @@ impl Place {
         let window = {
             let mut nodes = self.group.lock();
             let window = nodes.iter().any(|n| own(n) && n.parent.is_none());
+            let before = nodes.len();
             nodes.retain(|n| !own(n));
+            if nodes.len() < before {
+                self.group.tell(&nodes, self.id);
+            }
             window
         };
         if window {
@@ -570,6 +776,7 @@ impl Place {
 
     pub fn set_history_length(&self, length: u32) {
         self.tab.length.store(length, Ordering::Relaxed);
+        self.update(|_| ());
     }
 
     /// This frame went on `from` one place `to` another.
@@ -649,8 +856,10 @@ impl Place {
 
     /// The frame `id` has left its document.
     pub fn detach(&self, id: u32) {
-        if let Some(node) = self.group.lock().iter_mut().find(|n| n.id == id) {
+        let mut nodes = self.group.lock();
+        if let Some(node) = nodes.iter_mut().find(|n| n.id == id) {
             node.closed = true;
+            self.group.tell(&nodes, id);
         }
     }
 
@@ -682,7 +891,9 @@ impl Place {
                 return;
             };
             node.closed = true;
-            (Arc::clone(&node.tab), node.engine.clone())
+            let window = (Arc::clone(&node.tab), node.engine.clone());
+            self.group.tell(&nodes, id);
+            window
         };
         if asked {
             window.0.out.emit(EngineEvent::CloseWindow);

@@ -82,6 +82,7 @@
 #![forbid(unsafe_code)]
 
 mod a11y;
+pub mod abroad;
 mod address;
 mod autofill;
 mod boxes;

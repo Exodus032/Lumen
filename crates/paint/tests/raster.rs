@@ -26,6 +26,7 @@ const SENTINEL: u32 = 0x12_34_56;
 fn list(items: Vec<DisplayItem>) -> DisplayList {
     DisplayList {
         remote: None,
+        gap: None,
         items,
         size: Size::new(100.0, 100.0),
         background: Color::WHITE,
@@ -1407,6 +1408,7 @@ fn bench_full_hd_text_page() {
     }
     let l = DisplayList {
         remote: None,
+        gap: None,
         items,
         size: Size::new(w as f32, 5000.0),
         background: Color::WHITE,
@@ -1782,6 +1784,7 @@ fn damage_redraw_matches_full_redraw_exactly() {
     ];
     let list = DisplayList {
         remote: None,
+        gap: None,
         items,
         size: Size::new(120.0, 100.0),
         background: Color::WHITE,

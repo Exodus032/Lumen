@@ -11,6 +11,7 @@ use lumen_common::script::{DragOperation, PostedMessage};
 use lumen_common::security::Sandbox;
 use lumen_common::style::Cursor;
 use lumen_common::{Url, a11y, display_capture};
+use lumen_page::abroad::{FrameStart, Window, Word};
 
 use crate::fetch::{Ask, Tell};
 use crate::paint::{News, Paint};
@@ -37,6 +38,13 @@ pub enum ToSite {
     },
     Net(Tell),
     Paint(Paint),
+    /// A new engine for a frame of a page elsewhere.
+    Frame {
+        tab: u64,
+        start: Box<FrameStart>,
+    },
+    /// From another process.
+    Word(Word),
 }
 choice!(ToSite {
     0 => Start(a),
@@ -46,6 +54,8 @@ choice!(ToSite {
     4 => Forget { tab },
     5 => Net(a),
     6 => Paint(a),
+    7 => Frame { tab, start },
+    8 => Word(a),
 });
 
 /// A site's process → the browser.
@@ -58,8 +68,57 @@ pub enum FromSite {
     Paint(News),
     /// A page opened a window, whose engine runs here already.
     Opened(Box<Opened>),
+    /// For another process.
+    Word(Word),
 }
-choice!(FromSite { 0 => Event { tab, event }, 1 => Net(a), 2 => Paint(a), 3 => Opened(a) });
+choice!(FromSite {
+    0 => Event { tab, event },
+    1 => Net(a),
+    2 => Paint(a),
+    3 => Opened(a),
+    4 => Word(a),
+});
+
+record!(Window {
+    id,
+    tab,
+    parent,
+    opener,
+    opened,
+    closed,
+    name,
+    origin,
+    policy,
+    corner,
+    history
+});
+record!(FrameStart {
+    frame,
+    name,
+    top,
+    referrer,
+    ancestors,
+    scripting,
+    viewport,
+    scale,
+    visible,
+    color_scheme,
+    container,
+    creator,
+    windows
+});
+choice!(Word {
+    0 => Start(a, b),
+    1 => Command { to, command },
+    2 => Window { to, event },
+    3 => InView { to, shown, throttled },
+    4 => Renewed { to, container },
+    5 => Event { frame, event },
+    6 => Committed { frame, url, origin },
+    7 => Home { frame, url },
+    8 => Put(a),
+    9 => Gone(a),
+});
 
 /// [`EngineEvent::OpenPopup`] with a number for its engine, one of this
 /// process's.
@@ -89,11 +148,14 @@ pub struct Settings {
     pub prefs: Prefs,
     pub scripts: bool,
     pub incognito: bool,
+    /// Its windows and frames are numbered from here on.
+    pub first: u32,
 }
 record!(Settings {
     prefs,
     scripts,
-    incognito
+    incognito,
+    first
 });
 record!(Prefs {
     javascript,

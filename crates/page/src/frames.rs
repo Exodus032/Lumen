@@ -31,7 +31,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use lumen_common::csp::{Csp, Directive};
-use lumen_common::display::FrameContentRef;
+use lumen_common::display::{DisplayList, FrameContentRef, Gap};
 use lumen_common::dom::NodeId;
 use lumen_common::embed::Embedded;
 use lumen_common::farewell::Hold;
@@ -44,8 +44,10 @@ use lumen_common::script::{
     ChildRealms, DomEvent, EventDetail, EventTarget, Leave, ScriptHost as _,
 };
 use lumen_common::security::{DocSecurity, FrameContainer, Sandbox, parse_origin};
+use lumen_common::style::Color;
 use lumen_common::{Origin, Url};
 
+use crate::abroad::FrameStart;
 use crate::engine::{CommandPort, Commands, Content, Engine, Outbox, Waker};
 use crate::group::Place;
 use crate::host::{Host, HostLink, Reservation};
@@ -249,6 +251,9 @@ pub(crate) enum FrameMessage {
     /// another engine. Child → parent: the parent gives the frame that one;
     /// parent → child: this is its document.
     Arrived(Box<Arrival>),
+    /// Child → parent: a frame that ran in another process goes on here, at
+    /// this address.
+    Home(Url),
 }
 
 /// Whether anyone can see a frame.
@@ -841,7 +846,7 @@ impl Engine {
                 | FrameMessage::Renewed { .. }
                 | FrameMessage::InView(_) => {}
                 // Only ever sent child → parent.
-                FrameMessage::Committed { .. } => {}
+                FrameMessage::Committed { .. } | FrameMessage::Home(_) => {}
             }
         }
     }
@@ -934,7 +939,8 @@ impl Engine {
                     }
                     self.update_frame_entries();
                 }
-                FrameMessage::Arrived(arrival) => self.move_frame(element, *arrival),
+                FrameMessage::Arrived(arrival) => self.move_frame(element, Some(*arrival), None),
+                FrameMessage::Home(url) => self.move_frame(element, None, Some(url)),
                 // Only ever sent parent → child.
                 FrameMessage::Ask { .. }
                 | FrameMessage::Renewed { .. }
@@ -948,7 +954,8 @@ impl Engine {
 
     /// The document that arrived for the frame `element` does not belong in
     /// the frame's engine: another one takes over with it.
-    fn move_frame(&mut self, element: NodeId, mut arrival: Arrival) {
+    /// (`home`: it comes from another process, for the document there.)
+    fn move_frame(&mut self, element: NodeId, mut arrival: Option<Arrival>, home: Option<Url>) {
         let Some(state) = self.state() else { return };
         let Some(i) = self.frames.iter().position(|s| s.element == element) else {
             return;
@@ -956,17 +963,45 @@ impl Engine {
         let env = StartEnv::of(self);
         let slot = &mut self.frames[i];
         let was_local = slot.runtime.as_ref().is_some_and(|r| r.local.is_some());
+        let place = match &arrival {
+            Some(arrival) => arrival.place.clone(),
+            None => {
+                let context = slot.runtime.as_ref().map(|r| r.context);
+                match context.and_then(|id| self.place.of(id)) {
+                    Some(place) => place,
+                    None => return,
+                }
+            }
+        };
+        let abroad = arrival.as_mut().and_then(|a| a.abroad.take());
         let (setup, seat, realms) = {
             let st = state.borrow();
-            let local = || env.local(&state, element, &slot.spec).map(Seat::Here);
-            let there = arrival.there.take().map(Seat::On).or_else(local);
+            let local = || {
+                let here = home.is_none() && abroad.is_none();
+                here.then(|| env.local(&state, element, &slot.spec))?
+                    .map(Seat::Here)
+            };
+            let there = arrival.as_mut().and_then(|a| a.there.take());
             (
                 env.setup(&st, &slot.spec, slot.rect.size()),
-                there.unwrap_or_else(|| Seat::On(HostLink::fresh())),
+                (there.map(Seat::On).or_else(local)).unwrap_or_else(|| Seat::On(HostLink::fresh())),
                 st.child_realms.clone(),
             )
         };
-        let runtime = setup.start(seat, Some(&arrival.place));
+        let creator = setup.creator.clone();
+        let runtime = match abroad {
+            None => setup.start(seat, Some(&place)),
+            Some(document) => match setup.send_away(document, &place) {
+                Some((runtime, page)) => {
+                    // (What it shows is not this process's to know.)
+                    arrival = None;
+                    slot.content.set(Some(page), Point::ZERO, slot.rect.size());
+                    slot.a11y = None;
+                    runtime
+                }
+                None => return,
+            },
+        };
         let context = runtime.context;
         let focused = self.focused && self.focus_frame == Some(element);
         let _ = runtime.commands.send(EngineCommand::SetFocus(focused));
@@ -985,12 +1020,21 @@ impl Engine {
             left.close();
         }
         self.update_frame_entries();
-        match engine {
-            Some(engine) => engine.borrow_mut().continue_load(arrival),
-            None => {
+        match (engine, arrival) {
+            (Some(engine), Some(arrival)) => engine.borrow_mut().continue_load(arrival),
+            (None, Some(arrival)) => {
                 let _ = messages.send(FrameMessage::Arrived(Box::new(arrival)));
                 let _ = commands.send(EngineCommand::Wake);
             }
+            (_, None) => {}
+        }
+        if let Some(url) = home {
+            let _ = commands.send(EngineCommand::Navigate {
+                url,
+                kind: LoadKind::Normal,
+                post: None,
+                initiator: creator,
+            });
         }
         self.wake.wake();
     }
@@ -1913,6 +1957,49 @@ struct FrameSetup {
 }
 
 impl FrameSetup {
+    /// The frame at `last` goes to the process that has `document`: the way
+    /// to it, and what is painted here in its place.
+    fn send_away(self, document: u64, last: &Place) -> Option<(FrameRuntime, Arc<DisplayList>)> {
+        let context = last.id();
+        let start = FrameStart {
+            frame: context,
+            name: self.name,
+            top: self.top,
+            referrer: self.referrer,
+            ancestors: self.ancestors,
+            scripting: self.scripting,
+            viewport: self.viewport,
+            scale: self.scale,
+            visible: self.visible,
+            color_scheme: self.color_scheme,
+            container: self.container,
+            creator: self.creator,
+            windows: last.outlines(),
+        };
+        let relay = crate::abroad::send_away(document, start, self.wake)?;
+        // (The browser knows the frame by now.)
+        last.succeed(Waker::abroad(context), HostLink::nowhere());
+        let mut page = DisplayList::new(self.viewport, Color::WHITE);
+        page.gap = Some(Gap {
+            frame: context,
+            sheet: relay.sheet,
+        });
+        let runtime = FrameRuntime {
+            context,
+            commands: relay.commands,
+            events: relay.events,
+            messages: relay.messages,
+            from_child: relay.from_child,
+            muted: Cell::new(false),
+            listened: Cell::new(false),
+            viewport: self.viewport,
+            scale: self.scale,
+            scroll: Point::ZERO,
+            local: None,
+        };
+        Some((runtime, Arc::new(page)))
+    }
+
     /// `last`: the place of the engine that had the frame before.
     fn start(self, seat: Seat, last: Option<&Place>) -> FrameRuntime {
         let (viewport, scale) = (self.viewport, self.scale);

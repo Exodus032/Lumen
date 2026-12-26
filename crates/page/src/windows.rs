@@ -18,6 +18,7 @@ use lumen_common::security::Sandbox;
 use lumen_common::{EngineServices, Origin, Url, external, site};
 
 use crate::engine::{CommandPort, Content, Engine, Outbox, command_channel};
+use crate::frames::{FrameMessage, FrameParent};
 use crate::framing;
 use crate::group::{OpenerPolicy, Place};
 use crate::host::{Host, Reservation};
@@ -53,6 +54,8 @@ pub(crate) enum Seat {
     Nested,
     /// In one of its own, there.
     There(Reservation, Origin),
+    /// In another process, which has the document with this number.
+    Abroad(u64),
 }
 
 impl DocState {
@@ -242,7 +245,19 @@ struct Successor {
     generation: u64,
     sandbox: Sandbox,
     activated_before: bool,
+    /// It has a frame of a document in another process.
+    frame: Option<FrameRole>,
     arrival: Arrival,
+}
+
+/// What an engine knows of the document around its frame.
+struct FrameRole {
+    top: Option<Url>,
+    referrer: Option<Url>,
+    ancestors: Vec<Origin>,
+    scripting: Option<bool>,
+    parent: Option<FrameParent>,
+    inbox: Option<std::sync::mpsc::Receiver<FrameMessage>>,
 }
 
 impl Successor {
@@ -267,6 +282,15 @@ impl Successor {
         engine.generation = self.generation;
         engine.sandbox = self.sandbox;
         engine.activated_before = self.activated_before;
+        if let Some(frame) = self.frame {
+            engine.frame_top = frame.top;
+            engine.frame_referrer = frame.referrer;
+            engine.frame_ancestors = frame.ancestors;
+            engine.frame_scripting = frame.scripting;
+            engine.frame_parent = frame.parent;
+            engine.frame_inbox = frame.inbox;
+            engine.from_abroad = true;
+        }
         engine.continue_load(self.arrival);
         engine
     }
@@ -315,6 +339,11 @@ impl Engine {
         response: &lumen_common::Result<Response>,
         initiator: &Initiator,
     ) -> Seat {
+        if let Ok(response) = response
+            && response.url.scheme() == crate::abroad::ELSEWHERE
+        {
+            return Seat::Abroad(response.url.path().parse().unwrap_or(0));
+        }
         let Some(origin) = self.arriving(response, initiator) else {
             return Seat::Here;
         };
@@ -402,6 +431,14 @@ impl Engine {
             generation: self.generation,
             sandbox: self.sandbox,
             activated_before: self.activated_before,
+            frame: self.from_abroad.then(|| FrameRole {
+                top: self.frame_top.clone(),
+                referrer: self.frame_referrer.clone(),
+                ancestors: self.frame_ancestors.clone(),
+                scripting: self.frame_scripting,
+                parent: self.frame_parent.clone(),
+                inbox: self.frame_inbox.take(),
+            }),
             arrival,
         };
         self.load = None;

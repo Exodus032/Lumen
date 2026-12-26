@@ -21,19 +21,29 @@ use lumen_common::text::TextSystem;
 use lumen_sandbox::partner::Given;
 
 use crate::fetch::Send;
-use crate::{choice, record};
+use crate::{choice, plain, record};
 
 /// The shared memory of a process. More is painted in bands, but not in more
 /// than [`BANDS`].
 const WINDOW: usize = 1 << 20;
 const BANDS: usize = 4;
 
+/// So much around a part of a page is painted along, CSS px, if
+/// [`Look::mixed`].
+const AROUND: f32 = 64.0;
+
+/// Frames of other processes in one band of a page.
+const GAPS: usize = 64;
+
 /// The longest side of what is painted.
 const MAX_SIDE: u32 = 16_384;
 
 /// A window waits this long for a page's pixels; what it does not get by then
 /// it keeps as it was, and asks again when they are there.
-const PATIENCE: Duration = Duration::from_millis(250);
+const PATIENCE: Duration = Duration::from_millis(match cfg!(debug_assertions) {
+    true => 2500,
+    false => 250,
+});
 
 /// So many changes of a page are remembered one by one.
 const CHANGES: usize = 64;
@@ -52,13 +62,17 @@ pub struct Look {
     pub size: Size,
     pub background: Color,
     pub empty: bool,
+    /// Something on it takes in what is around it (a blur of what lies
+    /// behind): no part of it can be painted quite alone.
+    pub mixed: bool,
 }
 record!(Look {
     serial,
     damage,
     size,
     background,
-    empty
+    empty,
+    mixed
 });
 choice!(ListDamage { 0 => None, 1 => Rect(a), 2 => Fixed(a), 3 => All });
 
@@ -83,6 +97,10 @@ pub struct Paint {
     pub scroll: Point,
     pub scale: f32,
     pub fixed_offset: Point,
+    /// In place of the frames of other processes.
+    pub gaps: GapFill,
+    /// What a transparent page lies on.
+    pub under: Color,
 }
 record!(Paint {
     tab,
@@ -92,7 +110,24 @@ record!(Paint {
     height,
     scroll,
     scale,
-    fixed_offset
+    fixed_offset,
+    gaps,
+    under
+});
+plain!(GapFill {
+    Black,
+    White,
+    Nothing
+});
+record!(GapSeen {
+    frame,
+    x,
+    y,
+    width,
+    height,
+    left,
+    top,
+    fixed
 });
 
 // --- the browser process -----------------------------------------------------
@@ -120,8 +155,50 @@ pub struct Easel {
     studio: Box<dyn Studio>,
     /// One order at a time.
     canvas: Mutex<Canvas>,
-    done: Mutex<u64>,
+    done: Mutex<Done>,
     ready: Condvar,
+}
+
+#[derive(Default)]
+struct Done {
+    order: u64,
+    /// The gaps in what the latest order painted.
+    gaps: Vec<GapSeen>,
+}
+
+/// A gap for the page of a frame, with how the page around it covers it.
+struct Opening {
+    gap: GapSeen,
+    /// Per pixel and channel: how much of the frame is seen, 0 to 255.
+    clear: Vec<u32>,
+    /// What shines through a transparent frame, as much as is seen of it.
+    under: Option<Vec<u32>>,
+    /// What the window had there.
+    before: Vec<u32>,
+}
+
+/// The page of a frame in a gap.
+pub trait Inlay: std::marker::Send + Sync {
+    /// The page there lies on nothing: one sees through it.
+    fn is_transparent(&self, frame: u32) -> bool;
+
+    /// The page of `frame` goes into `target` as `params` say, on `under` if
+    /// it is transparent. `false`: not all of it.
+    fn draw(
+        &self,
+        frame: u32,
+        target: &mut FrameBufferMut<'_>,
+        params: &InlayParams,
+        under: Color,
+    ) -> bool;
+}
+
+/// Where a frame is seen: its viewport begins at `left`, `top` of the target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InlayParams {
+    pub left: f32,
+    pub top: f32,
+    pub scale: f32,
 }
 
 #[derive(Default)]
@@ -142,13 +219,14 @@ impl Easel {
 
     /// The process has painted the order `order` (0: it is gone, and so is
     /// everything asked of it).
-    pub fn painted(&self, order: u64) {
+    pub fn painted(&self, order: u64, gaps: Vec<GapSeen>) {
         let mut done = lock(&self.done);
-        *done = match order {
+        done.order = match order {
             0 => u64::MAX,
             // (No order was made that high.)
-            order => order.min(u64::MAX - 1).max(*done),
+            order => order.min(u64::MAX - 1).max(done.order),
         };
+        done.gaps = gaps;
         self.ready.notify_all();
     }
 
@@ -157,8 +235,18 @@ impl Easel {
         lock(&self.canvas).pixels = None;
     }
 
-    /// Draw the page of `tab`; `false`: not all of it came in time.
-    fn draw(&self, tab: u64, target: &mut FrameBufferMut<'_>, params: &RasterParams) -> bool {
+    /// Draw the page of `tab`; `false`: not all of it came in time. What it
+    /// leaves to the pages of frames goes to `openings`.
+    fn draw(
+        &self,
+        tab: u64,
+        target: &mut FrameBufferMut<'_>,
+        params: &RasterParams,
+        page_under: Color,
+        mixed: bool,
+        transparent: &dyn Fn(u32) -> bool,
+        openings: &mut Vec<Opening>,
+    ) -> bool {
         let stride = target.width as usize;
         let side = |v: f32, most: u32| (v.round().max(0.0) as u32).min(most).min(MAX_SIDE);
         let (left, top) = (
@@ -171,10 +259,16 @@ impl Easel {
             return true;
         }
         let mut canvas = lock(&self.canvas);
-        let row = width as usize * 4;
-        let all = row * height as usize;
+        let around = match mixed {
+            true => (AROUND * params.scale).ceil() as u32,
+            false => 0,
+        };
+        let (wide, high) = (width + 2 * around, height + 2 * around);
+        let row = wide as usize * 4;
+        let all = row * high as usize;
         // Whole rows, in few bands.
-        let len = WINDOW.max(all.div_ceil(BANDS)).max(row);
+        let bands = if mixed { 1 } else { BANDS };
+        let len = WINDOW.max(all.div_ceil(bands)).max(row);
         let mut memory = None;
         if canvas.pixels.as_ref().is_none_or(|(_, have)| *have < len) {
             canvas.pixels = None;
@@ -191,49 +285,199 @@ impl Easel {
         let rows = (have / row) as u32;
         let end = Instant::now() + PATIENCE;
         let mut y = 0;
-        while y < height {
-            let band = rows.min(height - y);
+        while y < high {
+            let band = rows.min(high - y);
             canvas.order += 1;
             let order = canvas.order;
-            let down = y as f32 / params.scale;
-            let ordered = self.studio.order(Paint {
+            let (left_out, down) = (
+                -(around as f32) / params.scale,
+                (y as f32 - around as f32) / params.scale,
+            );
+            let paint = Paint {
                 tab,
                 order,
                 memory: memory.take(),
-                width,
+                width: wide,
                 height: band,
-                scroll: Point::new(params.scroll.x, params.scroll.y + down),
+                scroll: Point::new(params.scroll.x + left_out, params.scroll.y + down),
                 scale: params.scale,
-                fixed_offset: Point::new(params.fixed_offset.x, params.fixed_offset.y + down),
-            });
-            if !ordered || !self.wait(order, end) {
+                fixed_offset: Point::new(
+                    params.fixed_offset.x + left_out,
+                    params.fixed_offset.y + down,
+                ),
+                gaps: GapFill::Black,
+                under: page_under,
+            };
+            let ordered = self.studio.order(paint.clone());
+            let Some(gaps) = ordered.then(|| self.wait(order, end)).flatten() else {
                 // (It may still paint: that memory is not ours any more.)
                 canvas.pixels = None;
                 return false;
-            }
-            if let Some((pixels, _)) = &canvas.pixels {
-                for line in 0..band {
-                    let to = (top + y + line) as usize * stride + left as usize;
-                    let out = &mut target.pixels[to..to + width as usize];
-                    pixels.copy(line as usize * width as usize, out);
+            };
+            // Until the frames are in it, what was there is not lost.
+            let first = around.max(y);
+            let last = (y + band).min(high - around);
+            let inner = first..last.max(first);
+            let at = |line: u32| (top + line - around) as usize * stride + left as usize;
+            let before: Vec<u32> = match gaps.is_empty() {
+                true => Vec::new(),
+                false => (inner.clone())
+                    .flat_map(|line| &target.pixels[at(line)..][..width as usize])
+                    .copied()
+                    .collect(),
+            };
+            let restore = |target: &mut FrameBufferMut<'_>| {
+                let rows = before.chunks_exact(width as usize);
+                for (line, before) in inner.clone().zip(rows) {
+                    target.pixels[at(line)..][..width as usize].copy_from_slice(before);
                 }
+            };
+            let done = openings.len();
+            if let Some((pixels, _)) = &canvas.pixels {
+                for line in inner.clone() {
+                    let out = &mut target.pixels[at(line)..][..width as usize];
+                    pixels.copy(((line - y) * wide + around) as usize, out);
+                }
+            }
+            for gap in gaps.into_iter().take(GAPS) {
+                let inside = |at: u32, len: u32, all: u32| len > 0 && at < all && len <= all - at;
+                if !inside(gap.x, gap.width, wide) || !inside(gap.y, gap.height, band) {
+                    continue;
+                }
+                // The part of it that is wanted, from there on.
+                let cut = |at: u32, len: u32, all: u32| {
+                    let (from, to) = (at.max(around), (at + len).min(all - around));
+                    (to > from).then(|| (from - around, to - from))
+                };
+                let (Some((x, w)), Some((v, h))) =
+                    (cut(gap.x, gap.width, wide), cut(gap.y, gap.height, band))
+                else {
+                    continue;
+                };
+                let gap = GapSeen {
+                    x,
+                    y: v,
+                    width: w,
+                    height: h,
+                    left: gap.left - around as f32,
+                    top: gap.top - around as f32,
+                    ..gap
+                };
+                let off = |px: u32| (px + around) as f32 / params.scale;
+                let (dx, dy) = (off(gap.x), off(gap.y));
+                // How much more there is with these gaps than with black ones.
+                let mut more = |fill: GapFill| {
+                    canvas.order += 1;
+                    let order = canvas.order;
+                    let ordered = self.studio.order(Paint {
+                        order,
+                        width: gap.width,
+                        height: gap.height,
+                        scroll: Point::new(paint.scroll.x + dx, paint.scroll.y + dy),
+                        fixed_offset: Point::new(
+                            paint.fixed_offset.x + dx,
+                            paint.fixed_offset.y + dy,
+                        ),
+                        gaps: fill,
+                        memory: None,
+                        ..paint.clone()
+                    });
+                    if !ordered || self.wait(order, end).is_none() {
+                        canvas.pixels = None;
+                        return None;
+                    }
+                    let (pixels, _) = canvas.pixels.as_ref()?;
+                    let mut more = vec![0; gap.width as usize * gap.height as usize];
+                    pixels.copy(0, &mut more);
+                    for (line, more) in more.chunks_exact_mut(gap.width as usize).enumerate() {
+                        let from = (top + y + gap.y) as usize + line;
+                        let from = from * stride + (left + gap.x) as usize;
+                        for (more, black) in more.iter_mut().zip(&target.pixels[from..]) {
+                            *more = each(*more, *black, u32::saturating_sub);
+                        }
+                    }
+                    Some(more)
+                };
+                let clear = more(GapFill::White);
+                let see_through = clear.is_some() && transparent(gap.frame);
+                let under = see_through.then(|| more(GapFill::Nothing));
+                let (Some(clear), false) = (clear, matches!(under, Some(None))) else {
+                    openings.truncate(done);
+                    restore(target);
+                    return false;
+                };
+                let under = under.flatten();
+                let before = {
+                    let rows = before.chunks_exact(width as usize);
+                    let rows = rows.skip((y + gap.y - inner.start) as usize);
+                    let part = gap.x as usize..(gap.x + gap.width) as usize;
+                    rows.take(gap.height as usize)
+                        .flat_map(|row| &row[part.clone()])
+                        .copied()
+                        .collect()
+                };
+                let gap = GapSeen {
+                    x: left + gap.x,
+                    y: top + y + gap.y,
+                    left: left as f32 + gap.left,
+                    top: (top + y) as f32 + gap.top,
+                    ..gap
+                };
+                openings.push(Opening {
+                    gap,
+                    clear,
+                    under,
+                    before,
+                });
             }
             y += band;
         }
         true
     }
 
-    fn wait(&self, order: u64, end: Instant) -> bool {
+    fn wait(&self, order: u64, end: Instant) -> Option<Vec<GapSeen>> {
         let mut done = lock(&self.done);
-        while *done < order {
+        while done.order < order {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return false;
+                return None;
             }
             (done, _) =
                 (self.ready.wait_timeout(done, left)).unwrap_or_else(PoisonError::into_inner);
         }
-        *done != u64::MAX
+        (done.order != u64::MAX).then(|| std::mem::take(&mut done.gaps))
+    }
+}
+
+/// `f` of every channel of two pixels.
+fn each(a: u32, b: u32, f: impl Fn(u32, u32) -> u32) -> u32 {
+    let channel = |shift: u32| f(a >> shift & 0xFF, b >> shift & 0xFF).min(0xFF) << shift;
+    channel(0) | channel(8) | channel(16) | channel(24)
+}
+
+impl Opening {
+    /// The frame did not paint in time: as it was.
+    fn undo(&self, target: &mut FrameBufferMut<'_>) {
+        let width = self.gap.width as usize;
+        for (line, before) in self.before.chunks_exact(width).enumerate() {
+            let from = (self.gap.y as usize + line) * target.width as usize + self.gap.x as usize;
+            target.pixels[from..from + width].copy_from_slice(before);
+        }
+    }
+
+    /// Put more in, under what the page has over it: `pixels`, as much of
+    /// each as `share` says.
+    fn fill(&self, target: &mut FrameBufferMut<'_>, share: &[u32], pixels: &[u32]) {
+        let width = self.gap.width as usize;
+        let rows = share.chunks_exact(width);
+        for (line, (share, pixels)) in rows.zip(pixels.chunks_exact(width)).enumerate() {
+            let from = (self.gap.y as usize + line) * target.width as usize + self.gap.x as usize;
+            let out = &mut target.pixels[from..from + width];
+            for ((out, share), pixel) in out.iter_mut().zip(share).zip(pixels) {
+                let seen = each(*share, *pixel, |share, pixel| (share * pixel + 127) / 255);
+                *out = each(*out, seen, |over, under| over + under);
+            }
+        }
     }
 }
 
@@ -251,6 +495,10 @@ pub struct View {
     changes: Mutex<Changes>,
     /// Called when a page that did not paint in time may be asked again.
     late: Box<dyn Fn() + std::marker::Send + Sync>,
+    frames: Arc<dyn Inlay>,
+    /// Where the frames of other processes were seen last, in the page (or
+    /// the window, if they stay where they are).
+    gaps: Mutex<HashMap<u32, (Rect, Point, bool)>>,
 }
 
 impl View {
@@ -258,6 +506,7 @@ impl View {
         tab: TabId,
         easel: Arc<Easel>,
         late: Box<dyn Fn() + std::marker::Send + Sync>,
+        frames: Arc<dyn Inlay>,
     ) -> Arc<View> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Arc::new(View {
@@ -272,10 +521,132 @@ impl View {
                     size: Size::ZERO,
                     background: Color::WHITE,
                     empty: true,
+                    mixed: false,
                 },
             }),
             late,
+            frames,
+            gaps: Mutex::default(),
         })
+    }
+
+    /// `part` of the viewport of `frame` (all of it: `None`) looks different:
+    /// the frame for the window, if that shows it.
+    pub fn frame_changed(self: &Arc<View>, frame: u32, part: Option<Rect>) -> Option<Frame> {
+        let (seen, begin, fixed) = *lock(&self.gaps).get(&frame)?;
+        let changed = match part {
+            None => seen,
+            Some(part) => {
+                let part = Rect::new(begin.x + part.x, begin.y + part.y, part.width, part.height);
+                part.intersection(&seen)?
+            }
+        };
+        let look = lock(&self.changes).look.clone();
+        let damage = match fixed {
+            true => ListDamage::Fixed(changed),
+            false => ListDamage::Rect(changed),
+        };
+        Some(self.changed(Look { damage, ..look }))
+    }
+
+    /// Draw the page and the frames in it; `false`: not all of it.
+    pub fn draw(
+        &self,
+        target: &mut FrameBufferMut<'_>,
+        params: &RasterParams,
+        under: Color,
+    ) -> bool {
+        let mut openings = Vec::new();
+        let transparent = |frame| self.frames.is_transparent(frame);
+        let easel = &self.easel;
+        let mixed = lock(&self.changes).look.mixed;
+        let all = easel.draw(
+            self.tab,
+            target,
+            params,
+            under,
+            mixed,
+            &transparent,
+            &mut openings,
+        );
+        // (With nothing locked: a frame may have one of this process in it.)
+        let mut whole = all;
+        for opening in &openings {
+            let gap = &opening.gap;
+            let place = |x: f32, y: f32| {
+                let shift = match gap.fixed {
+                    true => params.fixed_offset,
+                    false => params.scroll,
+                };
+                Point::new(
+                    (x - params.dest.x) / params.scale + shift.x,
+                    (y - params.dest.y) / params.scale + shift.y,
+                )
+            };
+            let at = place(gap.x as f32, gap.y as f32);
+            let size = |px: u32| px as f32 / params.scale;
+            let seen = Rect::new(at.x, at.y, size(gap.width), size(gap.height));
+            let begin = place(gap.left, gap.top);
+            {
+                let mut gaps = lock(&self.gaps);
+                let known = gaps.get(&gap.frame).copied();
+                // (A window that draws a part of it sees that part.)
+                let seen = match known {
+                    Some((before, there, fixed)) if there == begin && fixed == gap.fixed => {
+                        before.union(&seen)
+                    }
+                    _ => seen,
+                };
+                gaps.insert(gap.frame, (seen, begin, gap.fixed));
+            }
+            let there = InlayParams {
+                left: gap.left - gap.x as f32,
+                top: gap.top - gap.y as f32,
+                scale: params.scale,
+            };
+            let mut came = true;
+            let mut draw = |under: Color| {
+                let mut pixels = vec![0x00FF_FFFF; gap.width as usize * gap.height as usize];
+                let mut inlay = FrameBufferMut {
+                    width: gap.width,
+                    height: gap.height,
+                    pixels: &mut pixels,
+                };
+                came &= self.frames.draw(gap.frame, &mut inlay, &there, under);
+                pixels
+            };
+            let first = draw(match opening.under {
+                Some(_) => Color::rgb(0, 0, 0),
+                None => Color::WHITE,
+            });
+            let through = opening.under.as_ref().map(|under| {
+                let mut through = draw(Color::WHITE);
+                for (white, black) in through.iter_mut().zip(&first) {
+                    // (What of it is not the frame's own.)
+                    *white = each(*white, *black, u32::saturating_sub);
+                }
+                (under, through)
+            });
+            if !came {
+                whole = false;
+                opening.undo(target);
+                continue;
+            }
+            opening.fill(target, &opening.clear, &first);
+            if let Some((under, through)) = &through {
+                opening.fill(target, under, through);
+            }
+        }
+        whole
+    }
+
+    pub fn is_of(&self, engine: u64) -> bool {
+        self.tab == engine
+    }
+
+    /// One sees through the page.
+    pub fn is_transparent(&self) -> bool {
+        lock(&self.changes).look.background.a < 255
     }
 
     /// It looks like this now: the frame for the window.
@@ -345,7 +716,7 @@ impl RemotePage for Shot {
     }
 
     fn paint(&self, target: &mut FrameBufferMut<'_>, params: &RasterParams) {
-        if !self.view.easel.draw(self.view.tab, target, params) {
+        if !self.view.draw(target, params, Color::WHITE) {
             (self.view.late)();
         }
     }
@@ -356,10 +727,17 @@ impl RemotePage for Shot {
 /// Tells the browser process.
 #[derive(Clone, Debug, PartialEq)]
 pub enum News {
-    Look { tab: u64, look: Look },
-    Painted { order: u64 },
+    Look {
+        tab: u64,
+        look: Look,
+    },
+    /// The order is done, with these gaps in it.
+    Painted {
+        order: u64,
+        gaps: Vec<GapSeen>,
+    },
 }
-choice!(News { 0 => Look { tab, look }, 1 => Painted { order } });
+choice!(News { 0 => Look { tab, look }, 1 => Painted { order, gaps } });
 
 enum Job {
     /// The page of this tab looks like this now.
@@ -407,6 +785,18 @@ impl Page {
     }
 }
 
+fn is_mixed(list: &DisplayList) -> bool {
+    list.items.iter().any(|item| match item {
+        DisplayItem::BackdropFilter { .. }
+        | DisplayItem::PushFilter { .. }
+        | DisplayItem::TextShadow { .. } => true,
+        DisplayItem::Frame { content, .. } => {
+            content.snapshot().0.is_some_and(|list| is_mixed(&list))
+        }
+        _ => false,
+    })
+}
+
 fn nothing_on(list: &DisplayList) -> bool {
     !list.items.iter().any(|item| match item {
         DisplayItem::Glyphs { glyphs, .. } => !glyphs.is_empty(),
@@ -429,6 +819,7 @@ impl Painter {
         rasterizer: Arc<dyn Rasterizer>,
         text: Arc<dyn TextSystem>,
         send: Send<News>,
+        sheet: Arc<GapSheet>,
     ) -> std::io::Result<Painter> {
         let (jobs, next) = channel();
         let mut studio = Workshop {
@@ -437,6 +828,7 @@ impl Painter {
             send,
             pages: HashMap::new(),
             memory: None,
+            sheet,
         };
         std::thread::Builder::new()
             .name("lumen-paint".to_owned())
@@ -485,6 +877,7 @@ struct Workshop {
     send: Send<News>,
     pages: HashMap<TabId, Page>,
     memory: Option<Given>,
+    sheet: Arc<GapSheet>,
 }
 
 impl Workshop {
@@ -509,8 +902,10 @@ impl Workshop {
             Job::Show(tab, frame) => self.show(tab, frame.display_list),
             Job::Paint(paint) => {
                 let order = paint.order;
+                self.sheet.begin(paint.gaps);
                 self.paint(paint);
-                (self.send)(News::Painted { order });
+                let gaps = self.sheet.seen();
+                (self.send)(News::Painted { order, gaps });
             }
             Job::Visible(tab, visible) => {
                 self.page(tab).visible = visible;
@@ -612,7 +1007,33 @@ impl Workshop {
             scale: paint.scale,
             fixed_offset: paint.fixed_offset,
         };
-        (self.rasterizer).rasterize(&page.list, &*self.text, &mut target, &params);
+        let list = &page.list;
+        if list.background.a == 255 {
+            (self.rasterizer).rasterize(list, &*self.text, &mut target, &params);
+            return;
+        }
+        // Transparent, as pages of frames may be: a frame on what is under it.
+        let size = Size::new(width / paint.scale, height / paint.scale);
+        let mut table = DisplayList::new(size, paint.under);
+        let content = FrameContentRef::new();
+        let shift = paint.fixed_offset;
+        let scroll = Point::new(paint.scroll.x - shift.x, paint.scroll.y - shift.y);
+        content.set(Some(Arc::clone(list)), scroll, list.size);
+        table.push(DisplayItem::Frame {
+            rect: Rect::new(
+                -shift.x,
+                -shift.y,
+                size.width + shift.x,
+                size.height + shift.y,
+            ),
+            content,
+        });
+        let params = RasterParams {
+            scroll: Point::ZERO,
+            fixed_offset: Point::ZERO,
+            ..params
+        };
+        (self.rasterizer).rasterize(&table, &*self.text, &mut target, &params);
     }
 }
 
@@ -628,6 +1049,7 @@ fn look(send: &Send<News>, tab: TabId, page: &mut Page, damage: ListDamage, now:
             size: page.list.size,
             background: page.list.background,
             empty: nothing_on(&page.list),
+            mixed: is_mixed(&page.list),
         },
     });
 }
@@ -688,6 +1110,19 @@ mod tests {
         list: Mutex<Arc<DisplayList>>,
         pixels: Arc<Mutex<Vec<u32>>>,
         dead: bool,
+        sheet: Arc<GapSheet>,
+    }
+
+    struct NoFrames;
+
+    impl Inlay for NoFrames {
+        fn is_transparent(&self, _: u32) -> bool {
+            false
+        }
+
+        fn draw(&self, _: u32, _: &mut FrameBufferMut<'_>, _: &InlayParams, _: Color) -> bool {
+            panic!("no frame here")
+        }
     }
 
     struct Held(Arc<Mutex<Vec<u32>>>);
@@ -710,6 +1145,7 @@ mod tests {
             if self.dead {
                 return true;
             }
+            self.sheet.begin(paint.gaps);
             let mut pixels = lock(&self.pixels);
             let len = (paint.width * paint.height) as usize;
             let mut target = FrameBufferMut {
@@ -725,7 +1161,10 @@ mod tests {
             };
             Flat.rasterize(&lock(&self.list), &FixedWidthText, &mut target, &params);
             drop(pixels);
-            self.easel.get().unwrap().painted(paint.order);
+            self.easel
+                .get()
+                .unwrap()
+                .painted(paint.order, self.sheet.seen());
             true
         }
     }
@@ -745,6 +1184,7 @@ mod tests {
             list: Mutex::new(Arc::new(list)),
             pixels: Arc::default(),
             dead,
+            sheet: Arc::default(),
         });
         let easel = Easel::new(Box::new(Arc::clone(&table)));
         assert!(table.easel.set(Arc::clone(&easel)).is_ok());
@@ -758,13 +1198,19 @@ mod tests {
             size: Size::new(900.0, 5000.0),
             background: Color::WHITE,
             empty: false,
+            mixed: false,
         }
     }
 
     #[test]
     fn a_page_painted_elsewhere_has_the_same_pixels() {
         let (table, easel) = table(false);
-        let view = View::new(TabId(3), easel, Box::new(|| panic!("in time")));
+        let view = View::new(
+            TabId(3),
+            easel,
+            Box::new(|| panic!("in time")),
+            Arc::new(NoFrames),
+        );
         let frame = view.changed(look_at(ListDamage::All));
         // Larger than the shared memory, somewhere in the window, scrolled.
         let (w, h) = (1500u32, 1300u32);
@@ -809,6 +1255,7 @@ mod tests {
             Box::new(move || {
                 again.fetch_add(1, Ordering::Relaxed);
             }),
+            Arc::new(NoFrames),
         );
         let frame = view.changed(look_at(ListDamage::All));
         let mut pixels = vec![5u32; 100];
@@ -829,7 +1276,7 @@ mod tests {
         assert!(pixels.iter().all(|p| *p == 5));
         assert_eq!(asked.load(Ordering::Relaxed), 1);
         // Gone altogether: nobody waits for it at all.
-        easel.painted(0);
+        easel.painted(0, Vec::new());
         let mut target = FrameBufferMut {
             width: 10,
             height: 10,
@@ -843,7 +1290,7 @@ mod tests {
     #[test]
     fn a_window_repaints_only_what_changed() {
         let (_table, easel) = table(false);
-        let view = View::new(TabId(1), easel, Box::new(|| {}));
+        let view = View::new(TabId(1), easel, Box::new(|| {}), Arc::new(NoFrames));
         let first = view.changed(look_at(ListDamage::All)).display_list;
         let shown = video_serials(&first);
         assert_eq!(video_damage(&shown, &first), ListDamage::None);

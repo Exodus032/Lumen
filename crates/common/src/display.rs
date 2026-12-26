@@ -449,6 +449,9 @@ pub struct DisplayList {
     pub size: Size,
     /// The page is painted by another process: `items` is empty.
     pub remote: Option<RemotePageRef>,
+    /// The page of a frame that another process paints: nothing is here but
+    /// its place.
+    pub gap: Option<Gap>,
     /// Canvas background (propagated from root/body per CSS); fills the
     /// whole target before items are drawn.
     pub background: Color,
@@ -460,6 +463,7 @@ impl DisplayList {
             items: Vec::new(),
             size,
             remote: None,
+            gap: None,
             background,
         }
     }
@@ -501,6 +505,83 @@ pub trait RemotePage: Send + Sync {
     /// As [`Rasterizer::rasterize`]. What the other process does not paint in
     /// time stays as it is in `target`.
     fn paint(&self, target: &mut FrameBufferMut<'_>, params: &RasterParams);
+}
+
+/// What is painted in the place of a frame of another process.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GapFill {
+    #[default]
+    Black,
+    White,
+    /// What lies under the frame.
+    Nothing,
+}
+
+/// What a page looks like where the frames of other processes are, for
+/// whoever puts those in: once painted with black and once with white gaps,
+/// the difference says how much of each pixel is the frame's.
+#[derive(Debug, Default)]
+pub struct GapSheet {
+    fill: std::sync::Mutex<GapFill>,
+    seen: std::sync::Mutex<Vec<GapSeen>>,
+}
+
+/// A gap in what was painted, in pixels of the target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GapSeen {
+    pub frame: u32,
+    /// The part of it to be seen.
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Where the frame's viewport begins, seen or not.
+    pub left: f32,
+    pub top: f32,
+    /// It stays where it is when the page scrolls.
+    pub fixed: bool,
+}
+
+impl GapSheet {
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<GapSeen>> {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Before the page is painted.
+    pub fn begin(&self, fill: GapFill) {
+        *self.fill.lock().unwrap_or_else(|e| e.into_inner()) = fill;
+        self.list().clear();
+    }
+
+    pub fn filling(&self) -> Option<Color> {
+        match *self.fill.lock().unwrap_or_else(|e| e.into_inner()) {
+            GapFill::Black => Some(Color::rgb(0, 0, 0)),
+            GapFill::White => Some(Color::WHITE),
+            GapFill::Nothing => None,
+        }
+    }
+
+    pub fn saw(&self, gap: GapSeen) {
+        self.list().push(gap);
+    }
+
+    /// The gaps of what was painted since [`Self::begin`].
+    pub fn seen(&self) -> Vec<GapSeen> {
+        std::mem::take(&mut *self.list())
+    }
+}
+
+/// The place of the frame `frame`, a number of the browser's.
+#[derive(Clone, Debug)]
+pub struct Gap {
+    pub frame: u32,
+    pub sheet: Arc<GapSheet>,
+}
+
+impl PartialEq for Gap {
+    fn eq(&self, other: &Gap) -> bool {
+        self.frame == other.frame && Arc::ptr_eq(&self.sheet, &other.sheet)
+    }
 }
 
 #[derive(Clone)]

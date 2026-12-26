@@ -22,7 +22,7 @@ use lumen_common::net_error::{BadCertificate, NetCode};
 use lumen_common::permissions::{
     NotificationAction, NotificationRequest, PermissionName, PermissionPrompt,
 };
-use lumen_common::security::Sandbox;
+use lumen_common::security::{Allowlist, DocSecurity, FrameContainer, PermissionsPolicy, Sandbox};
 use lumen_common::style::{Color, ColorScheme};
 use lumen_common::web_storage::SessionStorage;
 use lumen_common::{Error, a11y};
@@ -758,6 +758,29 @@ record!(Client {
     csp,
     parser,
     referrer_policy,
+});
+record!(Allowlist { any, origins });
+impl Wire for PermissionsPolicy {
+    fn put(&self, to: &mut Put<'_>) {
+        self.parts().put(to);
+    }
+    fn get(from: &mut Get<'_>) -> Result<PermissionsPolicy> {
+        let (enabled, declared, top) = Wire::get(from)?;
+        PermissionsPolicy::from_parts(enabled, declared, top).ok_or(Malformed)
+    }
+}
+record!(DocSecurity {
+    origin,
+    sandbox,
+    policy
+});
+record!(FrameContainer {
+    parent,
+    sandbox,
+    allow,
+    csp,
+    directive,
+    src
 });
 record!(FramePoint {
     url,

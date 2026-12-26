@@ -7,13 +7,16 @@ use std::time::{Duration, Instant};
 
 use lumen_common::Url;
 use lumen_common::msg::{EngineCommand, EngineEvent};
-use lumen_common::net::{Destination, Fetcher, Request};
+use lumen_common::net::{Destination, Fetcher, Request, Response, Tainting};
+use lumen_page::abroad::{ELSEWHERE, FrameStart};
 use lumen_sandbox::partner::{Inbox, Outbox, Partner};
 
 use crate::fetch::{Ask, Network};
+use crate::frames::{self, Nest};
 use crate::guard::{self, Site};
 use crate::message::{FromSite, Opened, Settings, ToSite};
 use crate::paint::{Easel, Memory, News, Pixels, Studio};
+use crate::sites::{Document, Route, Sites};
 use crate::wire::{Origins, decode, encode};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -34,10 +37,22 @@ pub trait Tenant: Send + Sync {
     fn lost(&self, from: &Arc<Process>, engine: u64);
     /// The address of the page the engine shows.
     fn address(&self) -> Option<Url>;
+    /// The tab it is.
+    fn route(&self) -> Option<Arc<Route>> {
+        None
+    }
+    /// The frame that has sent itself to `url`, if it is one that runs apart
+    /// from the page around it.
+    fn frame(&self, _: &Arc<Process>, _: &Url) -> Option<Arc<Nest>> {
+        None
+    }
 }
 
 pub struct Process {
     pub site: Site,
+    /// Its windows and frames have numbers that begin with this one.
+    pub number: u32,
+    sites: Weak<Sites>,
     partner: Partner,
     outbox: Outbox,
     origins: Arc<Origins>,
@@ -57,9 +72,6 @@ struct Tenants {
 /// The numbers a process gives to the engines of windows its pages open begin
 /// at 1, the browser's here.
 const OURS: u64 = 1 << 32;
-
-/// Said in place of a frame's document of another site.
-const ELSEWHERE: &str = "This frame's site has a process of its own.";
 
 struct Bench(Weak<Process>);
 
@@ -83,10 +95,13 @@ impl Process {
         site: Site,
         settings: Settings,
         fetcher: Arc<dyn Fetcher>,
+        sites: Weak<Sites>,
     ) -> std::io::Result<Arc<Process>> {
         let (partner, outbox, inbox) = Partner::start(program)?;
         let process = Arc::new_cyclic(|own: &Weak<Process>| Process {
             site: site.clone(),
+            number: settings.first >> frames::NUMBERS,
+            sites,
             partner,
             outbox,
             origins: Arc::new(Origins::new(true)),
@@ -137,6 +152,18 @@ impl Process {
 
     /// A new engine there, for `tenant`; `None`: the process is over.
     pub fn open(&self, tenant: Arc<dyn Tenant>) -> Option<u64> {
+        let engine = self.enter(tenant)?;
+        self.tell(&ToSite::Open { tab: engine }).then_some(engine)
+    }
+
+    /// … for a frame of a page elsewhere.
+    pub fn open_frame(&self, tenant: Arc<dyn Tenant>, start: FrameStart) -> Option<u64> {
+        let tab = self.enter(tenant)?;
+        let start = Box::new(start);
+        self.tell(&ToSite::Frame { tab, start }).then_some(tab)
+    }
+
+    fn enter(&self, tenant: Arc<dyn Tenant>) -> Option<u64> {
         let mut tenants = lock(&self.tenants);
         if tenants.over {
             return None;
@@ -145,8 +172,7 @@ impl Process {
         tenants.next += 1;
         tenants.of.insert(engine, tenant);
         tenants.empty = None;
-        drop(tenants);
-        self.tell(&ToSite::Open { tab: engine }).then_some(engine)
+        Some(engine)
     }
 
     /// `tenant` has the engine that a page opened there.
@@ -177,7 +203,7 @@ impl Process {
         self.network.get()
     }
 
-    fn tenant(&self, engine: u64) -> Option<Arc<dyn Tenant>> {
+    pub fn tenant(&self, engine: u64) -> Option<Arc<dyn Tenant>> {
         lock(&self.tenants).of.get(&engine).cloned()
     }
 
@@ -197,13 +223,19 @@ impl Process {
                     tenant.look(self, tab, look);
                 }
             }
-            FromSite::Paint(News::Painted { order }) => {
+            FromSite::Paint(News::Painted { order, gaps }) => {
                 // (0 is the browser's own word for "gone".)
                 if order != 0 {
-                    self.easel.painted(order);
+                    self.easel.painted(order, gaps);
                 }
             }
             FromSite::Net(ask) => self.asked(ask),
+            FromSite::Word(word) => {
+                let Some(sites) = self.sites.upgrade() else {
+                    return false;
+                };
+                return frames::said(&sites, self, word);
+            }
             FromSite::Opened(opened) => {
                 let known = opened.tab < OURS && self.tenant(opened.tab).is_none();
                 if !known {
@@ -225,18 +257,7 @@ impl Process {
             && request.destination == Destination::Document
         {
             // One of the tabs here is on its way to it: the window said so.
-            let tenants: Vec<_> = {
-                let tenants = lock(&self.tenants);
-                tenants
-                    .of
-                    .iter()
-                    .map(|(e, t)| (*e, Arc::clone(t)))
-                    .collect()
-            };
-            let taken = tenants
-                .iter()
-                .any(|(engine, tenant)| tenant.wants(self, *engine, &request.url, *id));
-            if !taken {
+            if !self.wanted(&request.url, *id) {
                 let refused = lumen_common::Error::Blocked(guard::REFUSED.to_owned());
                 network.answer(*id, Err(refused), None);
             }
@@ -251,9 +272,31 @@ impl Process {
         network.asked(ask);
     }
 
+    fn all(&self) -> Vec<(u64, Arc<dyn Tenant>)> {
+        let tenants = lock(&self.tenants);
+        let all = tenants.of.iter();
+        all.map(|(e, t)| (*e, Arc::clone(t))).collect()
+    }
+
+    /// Whether the document at `url` is here, or somebody fetches it, for the
+    /// request `id`.
+    fn wanted(self: &Arc<Process>, url: &Url, id: u64) -> bool {
+        self.all()
+            .iter()
+            .any(|(engine, tenant)| tenant.wants(self, *engine, url, id))
+    }
+
     /// The document of a frame. The process learns of one of another site
     /// only that it is not here.
     fn frame(self: &Arc<Process>, network: &Network, id: u64, mut request: Request) {
+        let sites = self.sites.upgrade();
+        let home = sites.and_then(|sites| frames::brought_home(&sites, self, &request.url));
+        if let Some(document) = home {
+            return network.answer(id, document.response, document.timing);
+        }
+        if self.wanted(&request.url, id) {
+            return;
+        }
         if !network.admits_frame(&mut request) {
             let refused = lumen_common::Error::Blocked(guard::REFUSED.to_owned());
             return network.answer(id, Err(refused), None);
@@ -263,24 +306,53 @@ impl Process {
             .name("lumen-document".to_owned())
             .stack_size(1 << 20)
             .spawn(move || {
-                let mut response = fetcher.fetch(&request);
+                let response = fetcher.fetch(&request);
                 let timing = fetcher.timing(&request);
                 let Some(process) = own.upgrade() else { return };
-                if let Ok(document) = &response
-                    && !guard::keeps_frame(&process.site, &document.url)
-                {
-                    response = Err(lumen_common::Error::Blocked(ELSEWHERE.to_owned()));
-                }
-                if let Some(network) = process.network() {
-                    network.answer(id, response, timing);
+                let Some(network) = process.network() else {
+                    return;
+                };
+                let last = response.as_ref().ok().map(|r| r.url.clone());
+                match last.filter(|url| !guard::keeps_frame(&process.site, url)) {
+                    None => network.answer(id, response, timing),
+                    Some(last) => {
+                        let document = Document { response, timing };
+                        network.answer(id, process.send_away(&request.url, last, document), None);
+                    }
                 }
             });
+    }
+
+    /// The document of a frame is of another site: what its process gets
+    /// instead.
+    fn send_away(
+        self: &Arc<Process>,
+        asked: &Url,
+        last: Url,
+        document: Document,
+    ) -> lumen_common::Result<Response> {
+        let moving = self.all().iter().find_map(|(_, t)| t.frame(self, asked));
+        if let Some(nest) = moving {
+            nest.goes_on(last, document);
+            return Err(lumen_common::Error::Cancelled);
+        }
+        let number = (self.sites.upgrade())
+            .and_then(|sites| frames::keep(&sites, self, last, document))
+            .and_then(|n| Url::parse(&format!("{ELSEWHERE}:{n}")).ok());
+        let refused = || lumen_common::Error::Blocked(guard::REFUSED.to_owned());
+        Ok(Response {
+            url: number.ok_or_else(refused)?,
+            status: 200,
+            headers: Vec::new(),
+            body: Vec::new(),
+            tainting: Tainting::Basic,
+        })
     }
 
     fn lost(self: &Arc<Process>) {
         self.partner.end();
         // (Whoever waits for its pixels waits no longer.)
-        self.easel.painted(0);
+        self.easel.painted(0, Vec::new());
         let tenants: Vec<_> = {
             let mut tenants = lock(&self.tenants);
             tenants.over = true;
@@ -288,6 +360,9 @@ impl Process {
         };
         for (engine, tenant) in tenants {
             tenant.lost(self, engine);
+        }
+        if let Some(sites) = self.sites.upgrade() {
+            frames::lost(&sites, self);
         }
     }
 }
@@ -298,10 +373,20 @@ fn listen(process: &Weak<Process>, mut inbox: Inbox) {
         let Some(process) = process.upgrade() else {
             return;
         };
-        let heard = message.ok().and_then(|m| decode(&m, &process.origins).ok());
-        if !heard.is_some_and(|message| process.heard(message)) {
-            process.lost();
-            return;
+        if let Ok(message) = message {
+            let heard = decode(&message, &process.origins);
+            if heard.is_ok_and(|message| process.heard(message)) {
+                continue;
+            }
+            // (Nobody in its place says that: something else runs there now,
+            // or a message is not written as it is read.)
+            let kind = message.get(..2).unwrap_or_default();
+            eprintln!(
+                "lumen: the process of {:?} is ended for what it said {kind:?}",
+                process.site
+            );
         }
+        process.lost();
+        return;
     }
 }

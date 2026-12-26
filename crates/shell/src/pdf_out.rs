@@ -455,6 +455,7 @@ impl<'a, W: Write> Pdf<'a, W> {
         }
         let list = DisplayList {
             remote: None,
+            gap: None,
             items: items.to_vec(),
             size: Size::new(area.max_x(), area.max_y()),
             background: Color::TRANSPARENT,

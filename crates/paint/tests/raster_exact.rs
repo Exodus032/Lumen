@@ -347,6 +347,7 @@ fn kitchen_sink() -> DisplayList {
     ];
     DisplayList {
         remote: None,
+        gap: None,
         items,
         size: Size::new(400.0, 300.0),
         background: Color::rgba(250, 248, 240, 230),
@@ -357,6 +358,7 @@ fn kitchen_sink() -> DisplayList {
 fn overlay() -> DisplayList {
     DisplayList {
         remote: None,
+        gap: None,
         items: vec![
             rrect(
                 0.0,
