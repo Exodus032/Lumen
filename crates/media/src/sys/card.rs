@@ -637,12 +637,12 @@ impl Pipe {
             match self.finish(copy) {
                 Ok(frame) => return Some(frame),
                 Err(Some(copy)) if wait => {
-                    self.copies.push_front(copy);
+                    self.copies.push_front(*copy);
                     std::thread::sleep(Duration::from_micros(500));
                 }
                 Err(copy) => {
                     if let Some(copy) = copy {
-                        self.copies.push_front(copy);
+                        self.copies.push_front(*copy);
                     }
                     return None;
                 }
@@ -651,7 +651,7 @@ impl Pipe {
     }
 
     /// `Err`: not yet, or never (`None`).
-    fn finish(&self, copy: Copy) -> std::result::Result<Nv12Frame, Option<Copy>> {
+    fn finish(&self, copy: Copy) -> std::result::Result<Nv12Frame, Option<Box<Copy>>> {
         let Copy {
             staging,
             frame,
@@ -663,11 +663,11 @@ impl Pipe {
                 data: FrameData::Mapped(mapped),
                 ..frame
             }),
-            Ok(Err(staging)) if since.elapsed() < PATIENCE => Err(Some(Copy {
+            Ok(Err(staging)) if since.elapsed() < PATIENCE => Err(Some(Box::new(Copy {
                 staging,
                 frame,
                 since,
-            })),
+            }))),
             _ => {
                 self.fail();
                 Err(None)
@@ -689,7 +689,7 @@ impl Pipe {
         loop {
             match self.finish(copy) {
                 Ok(frame) => return Some(frame),
-                Err(again) => copy = again?,
+                Err(again) => copy = *again?,
             }
             std::thread::sleep(Duration::from_micros(500));
         }

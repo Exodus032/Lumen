@@ -43,18 +43,16 @@ struct Meter(std::process::Child, BufReader<std::process::ChildStdout>);
 
 impl Meter {
     fn new() -> Meter {
-        let script = format!(
-            "Add-Type -Name K -Namespace W -MemberDefinition '[DllImport(\"kernel32\")] \
+        let script = "Add-Type -Name K -Namespace W -MemberDefinition '[DllImport(\"kernel32\")] \
              public static extern bool QueryProcessCycleTime(IntPtr h, out ulong c);'; \
-             while (($l = [Console]::ReadLine()) -ne $null) {{ $m = 0; $s = [uint64]0; $g = 0; \
-             foreach ($i in $l.Split(' ')) {{ $p = Get-Process -Id $i; $c = [uint64]0; \
+             while (($l = [Console]::ReadLine()) -ne $null) { $m = 0; $s = [uint64]0; $g = 0; \
+             foreach ($i in $l.Split(' ')) { $p = Get-Process -Id $i; $c = [uint64]0; \
              [void][W.K]::QueryProcessCycleTime($p.Handle, [ref]$c); $s += $c; \
              $m += $p.PrivateMemorySize64; \
-             $g += @($p.Modules.ModuleName -match '^(nvwgf2um|atidxx|amdxx|igd10um|igd11)').Count }}; \
-             \"$m $s $g\" }}"
-        );
+             $g += @($p.Modules.ModuleName -match '^(nvwgf2um|atidxx|amdxx|igd10um|igd11)').Count }; \
+             \"$m $s $g\" }";
         let mut child = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
+            .args(["-NoProfile", "-Command", script])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -174,4 +172,9 @@ fn main() {
         now.2,
         if last.2 { ", graphics driver" } else { "" }
     );
+    // (The meter itself can take seconds on a busy machine.)
+    let over = |p: &Player| p.state().current_time + 0.05 >= p.state().duration;
+    if players.iter().any(over) {
+        println!("NOT VALID: the film was over");
+    }
 }
