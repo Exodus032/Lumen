@@ -699,6 +699,8 @@ pub(crate) struct WorkerShared {
     canvas_handles: Rc<RefCell<crate::canvas::Handles>>,
     deadline: Rc<Cell<Option<Instant>>>,
     interrupted: Rc<Cell<bool>>,
+    /// See `Shared::over` of a document.
+    over: Rc<dyn Fn() -> bool>,
     time_origin: Instant,
     close_requested: Cell<bool>,
     /// A module of the worker's own graph could not be fetched.
@@ -720,6 +722,14 @@ pub(crate) struct WorkerShared {
 }
 
 impl WorkerShared {
+    /// When a script that starts now has to have ended. A page's workers may
+    /// compute for as long as they like (nobody waits for them, and they end
+    /// with the page).
+    fn due(&self) -> Option<Instant> {
+        let limited = self.sw.is_some() || self.worklet.is_some();
+        limited.then(|| Instant::now() + self.limits.entry_timeout)
+    }
+
     fn trusted_policy(&self) -> crate::trusted::Policy {
         crate::trusted::Policy::of_csp(self.client.csp.as_deref())
     }
@@ -863,6 +873,22 @@ pub(crate) fn worker_main_with(
     }
     let mut client = worker_client(&options.url, options.client.clone());
     client.set_policies(csp);
+    let deadline: Rc<Cell<Option<Instant>>> = Rc::default();
+    let interrupted: Rc<Cell<bool>> = Rc::default();
+    let over = {
+        let (deadline, interrupted) = (deadline.clone(), interrupted.clone());
+        let terminate = terminate.clone();
+        Rc::new(move || {
+            if terminate.load(Ordering::Relaxed) {
+                return true;
+            }
+            let over = deadline.get().is_some_and(|due| Instant::now() >= due);
+            if over {
+                interrupted.set(true);
+            }
+            over
+        })
+    };
     let shared = Rc::new(WorkerShared {
         user_agent: options.user_agent.clone(),
         caches: options.caches.clone(),
@@ -887,8 +913,9 @@ pub(crate) fn worker_main_with(
         bodies: RefCell::new(HashMap::new()),
         next_body: Cell::new(1),
         canvas_handles: Rc::default(),
-        deadline: Rc::new(Cell::new(None)),
-        interrupted: Rc::new(Cell::new(false)),
+        deadline,
+        interrupted,
+        over,
         time_origin: Instant::now(),
         close_requested: Cell::new(false),
         load_failed: RefCell::new(None),
@@ -918,21 +945,8 @@ pub(crate) fn worker_main_with(
     runtime.set_gc_threshold(shared.limits.gc_threshold);
     runtime.set_max_stack_size(shared.limits.max_stack);
     {
-        let deadline = shared.deadline.clone();
-        let interrupted = shared.interrupted.clone();
-        let terminate = terminate.clone();
-        runtime.set_interrupt_handler(Some(Box::new(move || {
-            if terminate.load(Ordering::Relaxed) {
-                return true;
-            }
-            match deadline.get() {
-                Some(d) if Instant::now() >= d => {
-                    interrupted.set(true);
-                    true
-                }
-                _ => false,
-            }
-        })));
+        let over = shared.over.clone();
+        runtime.set_interrupt_handler(Some(Box::new(move || over())));
     }
     {
         let rejections = shared.rejections.clone();
@@ -1404,8 +1418,7 @@ impl WorkerThread {
             return None;
         }
         let s = &self.shared;
-        s.deadline
-            .set(Some(Instant::now() + s.limits.entry_timeout));
+        s.deadline.set(s.due());
         s.interrupted.set(false);
         self.timeout_reported.set(false);
         let out = self.context.with(|ctx| {
@@ -1549,8 +1562,7 @@ impl WorkerThread {
         self.drain(ctx, i);
         if s.interrupted.get() {
             s.interrupted.set(false);
-            s.deadline
-                .set(Some(Instant::now() + s.limits.entry_timeout));
+            s.deadline.set(s.due());
         }
         for _ in 0..8 {
             let list = std::mem::take(&mut *s.rejections.borrow_mut());
@@ -1996,8 +2008,7 @@ impl NetRealm for WorkerShared {
         let armed = self.deadline.take();
         let out = f();
         if armed.is_some() {
-            self.deadline
-                .set(Some(Instant::now() + self.limits.entry_timeout));
+            self.deadline.set(self.due());
         }
         out
     }
@@ -2080,14 +2091,13 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
             stack,
         });
     });
-    // WebAssembly in the worker realm: same wasmi natives as the document,
-    // sharing only this worker's entry deadline.
+    // WebAssembly in the worker realm: same wasmi natives as the document.
     {
         let sh = s.clone();
         n.set(
             "wasm",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Object<'js>> {
-                crate::wasm::install_with_deadline(&ctx, sh.deadline.clone()).map(|(n, _)| n)
+                crate::wasm::install_with(&ctx, sh.over.clone()).map(|(n, _)| n)
             })?,
         )?;
     }

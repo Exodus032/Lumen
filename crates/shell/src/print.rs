@@ -4,13 +4,12 @@
 //! at a time). PDFs are written by `pdf_out`.
 //!
 //! Interactive flow: Ctrl+P, the context menu's "Print…" or a page's
-//! `window.print()` (`EngineEvent::PrintRequest`) open the Windows print
-//! dialog on a helper thread first; its printer's paper becomes the page
-//! size of `EngineCommand::Print`, and the job's pages go to that printer
-//! through GDI (`sys::print_dialog`, `sys::PrinterJob`). "Microsoft Print
-//! to PDF" is one of those printers; the menu's "Save as PDF…" writes a better
-//! one itself. Test automation never opens a dialog: `print <path.pdf>` (and
-//! any print it triggers) writes a PDF.
+//! `window.print()` (`EngineEvent::PrintRequest`) open the preview
+//! (`preview.rs`). From there, "Print using system dialog" opens the Windows
+//! print dialog on a helper thread; its printer's paper becomes the page size
+//! of `EngineCommand::Print`, and the job's pages go to that printer through
+//! GDI (`sys::print_dialog`, `sys::PrinterJob`). Test automation never opens a
+//! system dialog; its `print <path.pdf>` writes a PDF at once.
 
 use std::io;
 use std::path::PathBuf;
@@ -45,11 +44,12 @@ pub struct PageImage {
 }
 
 /// Page `index` of `job` on white paper at `scale` device px per CSS px:
-/// the page's document slice drawn into the page area.
+/// the page's document slice drawn into the page area; `gray`: without color.
 pub fn raster_page(
     job: &PrintJob,
     index: usize,
     scale: f32,
+    gray: bool,
     rasterizer: &dyn Rasterizer,
     text: &dyn TextSystem,
 ) -> PageImage {
@@ -57,6 +57,21 @@ pub fn raster_page(
     let height = (job.paper.height * scale).round().max(1.0) as u32;
     let mut pixels = vec![0x00FF_FFFF; width as usize * height as usize];
     if let Some(&(top, bottom)) = job.pages.get(index) {
+        // (First: a list covers all of where it is drawn.)
+        if let Some(marks) = job.marks.get(index) {
+            let params = RasterParams {
+                dest: Rect::new(0.0, 0.0, width as f32, height as f32),
+                scroll: Point::ZERO,
+                scale,
+                fixed_offset: Point::ZERO,
+            };
+            let mut target = FrameBufferMut {
+                width,
+                height,
+                pixels: &mut pixels,
+            };
+            rasterizer.rasterize(marks, text, &mut target, &params);
+        }
         let head = job.heads.get(index).copied().flatten();
         let mut y = job.area.y;
         for (top, bottom) in head.into_iter().chain([(top, bottom)]) {
@@ -80,6 +95,13 @@ pub fn raster_page(
             };
             rasterizer.rasterize(&job.list, text, &mut target, &params);
             y += slice;
+        }
+    }
+    if gray {
+        for p in &mut pixels {
+            let [_, r, g, b] = p.to_be_bytes().map(u32::from);
+            // (Rec. 601, as printers do it.)
+            *p = (299 * r + 587 * g + 114 * b).div_ceil(1000).min(255) * 0x01_0101;
         }
     }
     PageImage {
@@ -148,7 +170,7 @@ pub fn run_printer(
         report(PrintEvent::Canceled);
         return;
     };
-    let (paper, device_scale) = printer.paper();
+    let (paper, _) = printer.paper();
     let mut settings = default_settings();
     if paper.width > 0.0 && paper.height > 0.0 {
         settings.paper = paper;
@@ -174,11 +196,26 @@ pub fn run_printer(
         });
         return;
     }
-    let scale = device_scale.clamp(1.0, MAX_PRINTER_SCALE);
+    send_pages(&printer, &job, &order, false, &*rasterizer, &*text, &report);
+}
+
+/// Print the pages `order` of `job`, at the printer's resolution but at most
+/// 300 dpi.
+#[cfg(windows)]
+pub fn send_pages(
+    printer: &crate::sys::PrinterJob,
+    job: &PrintJob,
+    order: &[usize],
+    gray: bool,
+    rasterizer: &dyn Rasterizer,
+    text: &dyn TextSystem,
+    report: &dyn Fn(PrintEvent),
+) {
+    let scale = printer.paper().1.clamp(1.0, MAX_PRINTER_SCALE);
     let total = order.len();
     let mut pages = order.iter().enumerate().map(|(done, &index)| {
         report(PrintEvent::Progress { done, total });
-        raster_page(&job, index, scale, &*rasterizer, &*text)
+        raster_page(job, index, scale, gray, rasterizer, text)
     });
     report(match printer.print(&job.title, &mut pages) {
         Ok(true) => PrintEvent::Finished {

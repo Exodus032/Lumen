@@ -12,18 +12,20 @@
 //!
 //! Owner: P4-Settings.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use lumen_common::Url;
 use lumen_common::msg::{Disposition, EngineEvent, TabId};
 use lumen_common::net::Initiator;
 
-use super::App;
+use super::{App, UserEvent, automation_enabled};
 use crate::downloads::Downloads;
 use crate::history::GlobalHistory;
 use crate::internal::{MemoryRow, SETTINGS_URL};
 use crate::settings::{ClearData, Request, Settings, is_stale_form};
 use crate::tabs::{Tab, TabManager};
+use crate::{passwords_csv, sys};
 
 /// Shown on a settings page whose form was rejected as outdated.
 const STALE_NOTICE: &str = "Not saved: the settings were changed in another tab. \
@@ -41,7 +43,7 @@ enum Bridge {
     /// current values instead of writing the old ones back.
     Stale,
     /// Consumed: apply this request.
-    Apply(Request),
+    Apply(Box<Request>),
 }
 
 /// The bridge decision for an `OpenUrl` to `url` (`post`: it carries a
@@ -68,7 +70,7 @@ fn bridge(url: &Url, post: bool, internal: bool, current: &Settings, revision: u
         None => Bridge::Pass,
         Some(_) if !internal => Bridge::Drop,
         Some(_) if is_stale_form(url, revision) => Bridge::Stale,
-        Some(request) => Bridge::Apply(request),
+        Some(request) => Bridge::Apply(Box::new(request)),
     }
 }
 
@@ -176,6 +178,36 @@ pub(super) fn clear_browsing_data(
     }
 }
 
+fn counted(n: usize, what: &str) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    format!("{n} {what}{s}")
+}
+
+/// Save the passwords in the CSV file at `path`; what to tell the user.
+fn import_passwords(
+    store: &crate::autofill::PasswordStore,
+    path: &std::path::Path,
+) -> Result<String, String> {
+    let problem = |e: &dyn std::fmt::Display| format!("Nothing imported: {e}.");
+    let size = std::fs::metadata(path).map_err(|e| problem(&e))?.len();
+    if size > passwords_csv::MAX_FILE {
+        return Err(problem(&"the file is too large"));
+    }
+    let text = std::fs::read(path).map_err(|e| problem(&e))?;
+    let (entries, skipped) = passwords_csv::read(&String::from_utf8_lossy(&text))
+        .map_err(|e| format!("Nothing imported. {e}."))?;
+    store.save_all(&entries, crate::autofill::now_secs());
+    let mut said = format!("Imported {}.", counted(entries.len(), "password"));
+    if skipped > 0 {
+        said += &format!(
+            " {} without a web address or password left out.",
+            counted(skipped, "line")
+        );
+    }
+    said += " Delete the file now: anyone who opens it can read the passwords.";
+    Ok(said)
+}
+
 /// Text shown on the settings page after "Clear browsing data".
 fn cleared_notice(what: ClearData) -> String {
     let mut parts = Vec::new();
@@ -217,8 +249,10 @@ impl App {
         // No script engine (`--disable-javascript`): JavaScript stays off.
         prefs.javascript &= self.js_enabled;
         self.prefs.set(prefs);
-        if new.check_spelling != self.settings.check_spelling {
-            super::app_windows::set_spelling(new.check_spelling);
+        if new.check_spelling != self.settings.check_spelling
+            || new.spelling_languages != self.settings.spelling_languages
+        {
+            super::app_windows::set_spelling(&new);
         }
         lumen_media::accel::enable(new.hardware_video);
         let (max_live, timeout) = new.discard_policy();
@@ -277,7 +311,11 @@ impl App {
                 rerender_settings(&mut self.tabs, tab, epoch, url, false)
             }
             Bridge::Apply(request) => {
-                let url = match self.apply_request(request) {
+                if let Request::PasswordsFile { export } = *request {
+                    self.ask_passwords_file(tab, epoch, export);
+                    return true;
+                }
+                let url = match self.apply_request(*request) {
                     Some(notice) => self.pages.notice_url(notice),
                     None => Url::parse(SETTINGS_URL).expect("static URL"),
                 };
@@ -382,7 +420,65 @@ impl App {
                 self.autofill_stores.passwords.remove_never(&origin);
                 None
             }
-            Request::Invalid => None,
+            // (Goes on when a file is chosen.)
+            Request::PasswordsFile { .. } | Request::Invalid => None,
+        }
+    }
+
+    /// Ask on a helper thread for the file the passwords go to or come from.
+    fn ask_passwords_file(&mut self, tab: TabId, epoch: u64, export: bool) {
+        if automation_enabled() {
+            eprintln!("lumen-passwords-file: export {export}");
+            self.passwords_asked = Some((tab, epoch, export));
+            return;
+        }
+        let owner = self
+            .gfx
+            .as_ref()
+            .map_or(0, |g| sys::window_handle(&g.window));
+        let (id, proxy) = (self.window_id(), Arc::clone(&self.proxy));
+        let spawned = std::thread::Builder::new()
+            .name("lumen-passwords-file".into())
+            .spawn(move || {
+                let path = if export {
+                    let filter = ("Comma-separated values", "*.csv");
+                    sys::pick_save_path(owner, None, "Lumen passwords.csv", filter)
+                } else {
+                    let filter = ("Comma-separated values".to_owned(), "*.csv".to_owned());
+                    let picked = sys::pick_files(owner, false, false, Some(filter));
+                    picked.into_iter().next()
+                };
+                if let Some(path) = path
+                    && let Ok(p) = proxy.lock()
+                {
+                    let _ = p.send_event(UserEvent::PasswordsFile(id, (tab, epoch, export), path));
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("lumen: passwords: {e}");
+        }
+    }
+
+    /// The file is chosen: write or read it, and say so on the settings page.
+    pub(super) fn passwords_file(
+        &mut self,
+        (tab, epoch, export): (TabId, u64, bool),
+        path: &std::path::Path,
+    ) {
+        let store = &self.autofill_stores.passwords;
+        let done = if export {
+            let all = store.all();
+            let rows = all.iter().map(|c| (&*c.origin, &*c.username, &*c.password));
+            std::fs::write(path, passwords_csv::write(rows))
+                .map(|()| format!("Exported {}.", counted(all.len(), "password")))
+                .map_err(|e| format!("Nothing exported: {e}."))
+        } else {
+            import_passwords(store, path)
+        };
+        let notice = done.unwrap_or_else(|problem| problem);
+        let url = self.pages.notice_url(notice);
+        if rerender_settings(&mut self.tabs, tab, epoch, url, true) {
+            self.request_redraw();
         }
     }
 
@@ -543,11 +639,13 @@ mod tests {
         let internal = mgr.is_internal(settings_tab, settings_epoch);
         assert!(internal);
         match b(&dark, false, internal) {
-            Bridge::Apply(Request::Update(s)) => assert_eq!(s.theme, ThemeId::Dark),
+            Bridge::Apply(r) => {
+                assert!(matches!(*r, Request::Update(s) if s.theme == ThemeId::Dark));
+            }
             other => panic!("{other:?}"),
         }
         match b(&form, false, internal) {
-            Bridge::Apply(Request::Update(s)) => assert!(!s.javascript),
+            Bridge::Apply(r) => assert!(matches!(*r, Request::Update(s) if !s.javascript)),
             other => panic!("{other:?}"),
         }
 
@@ -633,7 +731,7 @@ mod tests {
         assert_eq!(bridge(&from_b, false, true, &current, 2), Bridge::Stale);
         assert!(matches!(
             bridge(&from_b, false, true, &current, 1),
-            Bridge::Apply(Request::Update(_))
+            Bridge::Apply(r) if matches!(*r, Request::Update(_))
         ));
         // Still dropped, not re-rendered, from web pages.
         assert_eq!(bridge(&from_b, false, false, &current, 2), Bridge::Drop);
