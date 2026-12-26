@@ -9,4 +9,5 @@ publish.workspace = true
 
 [dependencies]
 lumen-common.workspace = true
+lumen-page.workspace = true
 lumen-sandbox.workspace = true

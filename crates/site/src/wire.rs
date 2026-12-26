@@ -293,6 +293,22 @@ impl<T: Wire> Wire for Option<T> {
     }
 }
 
+impl<T: Wire, E: Wire> Wire for std::result::Result<T, E> {
+    fn put(&self, to: &mut Put<'_>) {
+        to.out.bool(self.is_ok());
+        match self {
+            Ok(value) => value.put(to),
+            Err(e) => e.put(to),
+        }
+    }
+    fn get(from: &mut Get<'_>) -> Result<std::result::Result<T, E>> {
+        Ok(match from.from.bool()? {
+            true => Ok(T::get(from)?),
+            false => Err(E::get(from)?),
+        })
+    }
+}
+
 impl<T: Wire> Wire for Box<T> {
     fn put(&self, to: &mut Put<'_>) {
         (**self).put(to);

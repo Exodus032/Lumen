@@ -1,0 +1,413 @@
+//! What the browser and a site's process say to each other.
+
+use std::any::Any;
+use std::sync::Arc;
+
+use lumen_common::display::DisplayList;
+use lumen_common::msg::*;
+use lumen_common::prefs::Prefs;
+use lumen_common::script::{DragOperation, PostedMessage};
+use lumen_common::style::Cursor;
+use lumen_common::{a11y, display_capture};
+
+use crate::fetch::{Ask, Tell};
+use crate::paint::{News, Paint};
+use crate::wire::{Get, Malformed, Put, Result, Wire};
+use crate::{choice, plain, record};
+
+/// The browser → a site's process.
+pub enum ToSite {
+    /// The first message.
+    Start(Settings),
+    /// The user's settings have changed.
+    Prefs(Prefs),
+    /// A new engine for this tab.
+    Open {
+        tab: u64,
+    },
+    Command {
+        tab: u64,
+        command: EngineCommand,
+    },
+    /// The window does not show this tab's page any more.
+    Forget {
+        tab: u64,
+    },
+    Net(Tell),
+    Paint(Paint),
+}
+choice!(ToSite {
+    0 => Start(a),
+    1 => Prefs(a),
+    2 => Open { tab },
+    3 => Command { tab, command },
+    4 => Forget { tab },
+    5 => Net(a),
+    6 => Paint(a),
+});
+
+/// A site's process → the browser.
+pub enum FromSite {
+    Event { tab: u64, event: EngineEvent },
+    Net(Ask),
+    Paint(News),
+}
+choice!(FromSite { 0 => Event { tab, event }, 1 => Net(a), 2 => Paint(a) });
+
+/// What every engine of a process needs to know.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub prefs: Prefs,
+    pub scripts: bool,
+    pub incognito: bool,
+}
+record!(Settings {
+    prefs,
+    scripts,
+    incognito
+});
+record!(Prefs {
+    javascript,
+    block_third_party_cookies,
+    do_not_track,
+    global_privacy_control,
+    throttle_background,
+    download_pdfs,
+    ask_when_slow,
+});
+
+/// Something that lives in one process. It has a message of its own, or no
+/// way across: whoever sends the event around it takes care of that first
+/// ([`crosses`]), and nobody can make one up.
+macro_rules! stays {
+    ($($t:ty),*) => {$(
+        impl Wire for $t {
+            fn put(&self, _: &mut Put<'_>) {
+                debug_assert!(false, "{} stays in its process", stringify!($t));
+            }
+            fn get(_: &mut Get<'_>) -> Result<$t> {
+                Err(Malformed)
+            }
+        }
+    )*};
+}
+stays!(
+    Frame,
+    SleepingWindow,
+    OpenedWindow,
+    display_capture::Request,
+    DisplayList,
+    BodyStream
+);
+
+/// Whether an event goes to the browser as it is.
+pub fn crosses(event: &EngineEvent) -> bool {
+    match event {
+        EngineEvent::FrameReady(_)
+        | EngineEvent::Asleep(_)
+        | EngineEvent::OpenPopup { .. }
+        | EngineEvent::DisplayCapture(_)
+        | EngineEvent::PrintJob(_) => false,
+        EngineEvent::Download(file) => file.stream.is_none(),
+        _ => true,
+    }
+}
+
+plain!(DragOperation {
+    None,
+    Copy,
+    Link,
+    Move
+});
+plain!(Cursor {
+    Auto,
+    Default,
+    Pointer,
+    Text,
+    Wait,
+    Progress,
+    Move,
+    NotAllowed,
+    Crosshair,
+    Help,
+    None,
+    ContextMenu,
+    Alias,
+    Copy,
+    NoDrop,
+    Cell,
+    VerticalText,
+    AllScroll,
+    ZoomIn,
+    ZoomOut,
+    Grab,
+    Grabbing,
+    ColResize,
+    RowResize,
+    NResize,
+    EResize,
+    SResize,
+    WResize,
+    NeResize,
+    NwResize,
+    SeResize,
+    SwResize,
+    EwResize,
+    NsResize,
+    NeswResize,
+    NwseResize,
+});
+
+/// (What else a message carries stays with documents of the same process.)
+impl Wire for PostedMessage {
+    fn put(&self, to: &mut Put<'_>) {
+        to.out.str(self.json());
+    }
+    fn get(from: &mut Get<'_>) -> Result<PostedMessage> {
+        let none: Option<Arc<dyn Any + Send + Sync>> = None;
+        Ok(PostedMessage::new(Wire::get(from)?, none))
+    }
+}
+
+record!(DownloadRequest {
+    url,
+    filename,
+    mime,
+    body,
+    stream,
+    client,
+    gesture
+});
+record!(ContextMenuRequest {
+    link,
+    image,
+    selection,
+    editable,
+    misspelled,
+    initiator,
+    sandbox
+});
+record!(PrintJob {
+    list,
+    paper,
+    area,
+    scale,
+    pages,
+    heads,
+    marks,
+    title,
+    links
+});
+
+choice!(EngineCommand {
+    0 => GiveUp,
+    1 => Respell(a),
+    2 => FetchIcon,
+    3 => PointerLock(a),
+    4 => SetSessionEntry(a),
+    5 => ReplaceEntry,
+    6 => FramePushed { frame, from, to },
+    7 => Revisit(a),
+    8 => SetWindowPlace(a),
+    9 => WindowLeft,
+    10 => Navigate { url, kind, post, initiator },
+    11 => SetSessionStorage(a),
+    12 => AskClose,
+    13 => Stop,
+    14 => Resize { viewport, scale },
+    15 => Input(a),
+    16 => SetVisible(a),
+    17 => Glance,
+    18 => Mute(a),
+    19 => ScrollPosition(a),
+    20 => SetFocus(a),
+    21 => SetWindowName(a),
+    22 => SetColorScheme(a),
+    23 => DialogReply(a),
+    24 => Paste(a),
+    25 => FilesChosen(a, b),
+    26 => FileDrag { phase, pos, files },
+    27 => FrameDrag { phase, pos, data, files },
+    28 => Find { query, forward, next },
+    29 => StopFind,
+    30 => PickerReply { value, close },
+    31 => FocusEdge { forward },
+    32 => SelectPopupReply { index, click },
+    33 => Autofill(a),
+    34 => Wake,
+    35 => ReportMemory,
+    36 => Accessibility(a),
+    37 => AccessibilityAction { target, action },
+    38 => Eval { source },
+    39 => ContextMessage { message, origin, from, target },
+    40 => SetSandbox(a),
+    41 => CloseWindow,
+    42 => Print(a),
+    43 => PrintDone,
+    44 => Shutdown,
+    45 => Discard,
+});
+
+choice!(EngineEvent {
+    0 => LoadStarted { url },
+    1 => NavigationCommitted { url },
+    2 => TitleChanged(a),
+    3 => AllowCertificate { host, fingerprint },
+    4 => BackToSafety,
+    5 => Unresponsive(a),
+    6 => SiteIcon(a),
+    7 => FrameReady(a),
+    8 => LoadFinished,
+    9 => LoadFailed { url, error },
+    10 => Stayed,
+    11 => CloseAnswer(a),
+    12 => Guarded(a),
+    13 => CopiedSession(a),
+    14 => NextWindow { name, shape },
+    15 => PlaceWindow(a),
+    16 => Asleep(a),
+    17 => LinkHovered(a),
+    18 => CursorChanged(a),
+    19 => OpenUrl { url, disposition, post, initiator },
+    20 => External { url, initiator },
+    21 => OpenSandboxed { url, disposition, post, initiator, sandbox },
+    22 => DocumentOrigin(a),
+    23 => OpenPopup { window, shape, url, post, initiator, sandbox },
+    24 => CloseWindow,
+    25 => FocusWindow,
+    26 => WindowsCut,
+    27 => ScrollTo(a),
+    28 => HistoryUpdate { url, replace, state },
+    29 => ScrollRestoration(a),
+    30 => NavigationEntry { index, key, id, state },
+    31 => NavigationState { url, state },
+    32 => HistoryTraverse(a),
+    33 => KeyUnhandled(a),
+    34 => DragOperation(a),
+    35 => Console(a),
+    36 => Dialog(a),
+    37 => TextInput(a),
+    38 => SelectPopup(a),
+    39 => Picker(a),
+    40 => Autofill(a),
+    41 => ValidationMessage(a),
+    42 => SetClipboard(a),
+    43 => RequestPaste,
+    44 => FileChooser(a),
+    45 => PermissionPrompt(a),
+    46 => DisplayCapture(a),
+    47 => Notification(a),
+    48 => AudioPlaying(a),
+    49 => PointerLock(a),
+    50 => Download(a),
+    51 => FindReply { matches, active },
+    52 => ContextMenu(a),
+    53 => Accessibility(a),
+    54 => PrintRequest,
+    55 => PrintJob(a),
+    56 => Memory(a),
+    57 => PdfViewer,
+    58 => EvalResult(a),
+    59 => Exited,
+});
+
+// --- accessibility -----------------------------------------------------------
+
+plain!(a11y::Landmark {
+    Banner,
+    Complementary,
+    ContentInfo,
+    Form,
+    Main,
+    Navigation,
+    Region,
+    Search,
+});
+choice!(a11y::Role {
+    0 => Group,
+    1 => Window,
+    2 => Document,
+    3 => Text,
+    4 => Heading,
+    5 => Paragraph,
+    6 => Link,
+    7 => Button,
+    8 => CheckBox,
+    9 => Switch,
+    10 => RadioButton,
+    11 => Edit,
+    12 => ComboBox,
+    13 => ListBox,
+    14 => Option,
+    15 => List,
+    16 => ListItem,
+    17 => Image,
+    18 => Table,
+    19 => Row,
+    20 => Cell,
+    21 => ColumnHeader,
+    22 => RowHeader,
+    23 => TabList,
+    24 => Tab,
+    25 => TabPanel,
+    26 => Menu,
+    27 => MenuBar,
+    28 => MenuItem,
+    29 => Tree,
+    30 => TreeItem,
+    31 => Slider,
+    32 => Spinner,
+    33 => ProgressBar,
+    34 => ScrollBar,
+    35 => Separator,
+    36 => ToolBar,
+    37 => ToolTip,
+    38 => Dialog,
+    39 => Alert,
+    40 => Status,
+    41 => Landmark(a),
+});
+record!(a11y::Meter { min, max, now });
+record!(a11y::Run { text, rect });
+record!(a11y::Node {
+    id,
+    role,
+    name,
+    value,
+    description,
+    shortcut,
+    states,
+    level,
+    place,
+    meter,
+    rect,
+    text,
+    children,
+    parent,
+});
+
+impl Wire for a11y::States {
+    fn put(&self, to: &mut Put<'_>) {
+        to.out.u32(self.bits());
+    }
+    fn get(from: &mut Get<'_>) -> Result<a11y::States> {
+        from.from.u32().map(a11y::States::from_bits)
+    }
+}
+
+impl Wire for a11y::Tree {
+    fn put(&self, to: &mut Put<'_>) {
+        self.nodes.put(to);
+        self.focus.put(to);
+        self.text.put(to);
+        self.runs.put(to);
+        self.selection.put(to);
+    }
+    fn get(from: &mut Get<'_>) -> Result<a11y::Tree> {
+        let nodes = Wire::get(from)?;
+        let focus = Wire::get(from)?;
+        let text = Wire::get(from)?;
+        let runs = Wire::get(from)?;
+        a11y::Tree::from_parts(nodes, focus, text, runs, Wire::get(from)?).ok_or(Malformed)
+    }
+}

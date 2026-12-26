@@ -150,26 +150,6 @@ choice!(Tell {
     6 => Closed { id },
 });
 
-impl Wire for std::result::Result<u8, Error> {
-    fn put(&self, to: &mut Put<'_>) {
-        match self {
-            Ok(value) => {
-                to.out.bool(true).u8(*value);
-            }
-            Err(e) => {
-                to.out.bool(false);
-                e.put(to);
-            }
-        }
-    }
-    fn get(from: &mut Get<'_>) -> wire::Result<std::result::Result<u8, Error>> {
-        Ok(match from.from.bool()? {
-            true => Ok(from.from.u8()?),
-            false => Err(Wire::get(from)?),
-        })
-    }
-}
-
 /// Sends to the other process; `false` when it is gone.
 pub type Send<T> = Arc<dyn Fn(T) -> bool + std::marker::Send + Sync>;
 

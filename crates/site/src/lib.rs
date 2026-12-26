@@ -15,6 +15,7 @@
 
 pub mod fetch;
 pub mod guard;
+pub mod message;
 pub mod paint;
 pub mod types;
 pub mod wire;

@@ -94,6 +94,7 @@ mod dnd;
 mod docs;
 mod downloads;
 mod editing;
+pub mod elsewhere;
 mod engine;
 mod error_page;
 mod fields;
