@@ -1431,7 +1431,9 @@ fn collect_flex_lines<'a>(
                             // So first item in the line does not contribute a gap to the line length
                             let gap_contribution = if idx == 0 { 0.0 } else { main_axis_gap };
                             line_length += child.hypothetical_outer_size.main(constants.dir) + gap_contribution;
-                            line_length > main_axis_available_space && idx != 0
+                            // (Lumen patch: sums of widths that were measured are off by less than
+                            // a layout unit, 1/64 px.)
+                            line_length > main_axis_available_space + 1.0 / 64.0 && idx != 0
                         })
                         .map(|(idx, _)| idx)
                         .unwrap_or(flex_items.len());

@@ -321,3 +321,32 @@ fn a_table_is_as_wide_as_it_says_whatever_its_cells_ask() {
     let min = "min-width: 80px";
     assert_eq!(widths(&[min, min, w])[..3], [200.0, 80.0, 80.0]);
 }
+
+/// Widths that were measured add up to the box made for them: the last item
+/// does not wrap.
+#[test]
+fn a_flex_row_as_wide_as_its_items_is_one_line() {
+    for size in [15, 17, 19] {
+        let page = load(&format!(
+            "<!DOCTYPE html><div style='display: inline-flex'><div id=u style='display: flex; flex-wrap: wrap; \
+             column-gap: 1.3em; font-size: {size}px'><b>About</b><b>Academics</b><b id=l>Research & Medicine</b></div></div>"
+        ));
+        assert_eq!(page.rect("l").y, page.rect("u").y, "{size}px");
+    }
+}
+
+#[test]
+fn grid_lines_and_repeats_take_calc() {
+    let page = load(
+        "<!DOCTYPE html><div style='display: grid; width: 400px; grid-template-columns: repeat(calc(2 * 2), 1fr)'>\
+         <p id=a style='grid-column: 1 / span calc(1 + 2)'></p></div>",
+    );
+    assert_eq!(page.rect("a").width, 300.0);
+}
+
+/// The first cell of a right-to-left row is its rightmost one.
+#[test]
+fn cells_go_from_right_to_left() {
+    let page = load("<!DOCTYPE html><table dir=rtl cellspacing=0><tr><td id=a>a<td id=b>b</table>");
+    assert!(page.rect("a").x > page.rect("b").x);
+}

@@ -616,7 +616,7 @@ fn keys_route_to_script_and_unconsumed_ones_return() {
     h.navigate(HOME);
     h.until_loaded();
     h.input(InputEvent::KeyDown(key(Key::Character('x'))));
-    h.input(InputEvent::KeyDown(key(Key::Named(NamedKey::ArrowDown))));
+    h.input(InputEvent::KeyDown(key(Key::Character('y'))));
     let tab = key(Key::Named(NamedKey::Tab));
     h.input(InputEvent::KeyDown(tab));
     h.input(InputEvent::KeyDown(tab));
@@ -630,7 +630,7 @@ fn keys_route_to_script_and_unconsumed_ones_return() {
     assert_eq!(
         unhandled,
         [
-            &EngineEvent::KeyUnhandled(key(Key::Named(NamedKey::ArrowDown))),
+            &EngineEvent::KeyUnhandled(key(Key::Character('y'))),
             &EngineEvent::KeyUnhandled(tab)
         ],
         "prevented keys, focus moves and Enter on a link are consumed; Tab off the end is not"
