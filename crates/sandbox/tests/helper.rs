@@ -16,6 +16,8 @@ fn main() {
     println!("mitigations: ok");
     browser::the_end_of_a_helper();
     println!("the end of a helper: ok");
+    browser::a_question_outlives_its_helper();
+    println!("a question outlives its helper: ok");
     browser::only_the_cause_of_a_crash_fails();
     println!("only the cause of a crash fails: ok");
     browser::lies_end_the_helper();
@@ -220,6 +222,24 @@ mod browser {
         assert!(other.ask(CRASH, &[], &[]).is_err());
         while echo(&mut next, b"four").is_ok() {}
         assert!(!next.guilty() || other.guilty());
+    }
+
+    /// Whatever ended it, and at whatever moment: a process is not gone at
+    /// once, and what is asked meanwhile must not go to it.
+    pub fn a_question_outlives_its_helper() {
+        let broker = broker(Role::Pictures);
+        let data = vec![7; 300_000];
+        for round in 0..40 {
+            assert_eq!(broker.ask(|s| echo(s, &data)).unwrap(), data);
+            // SAFETY: a process this test started.
+            unsafe {
+                let process = OpenProcess(PROCESS_TERMINATE, 0, broker.process_id().unwrap());
+                assert!(!process.is_null() && TerminateProcess(process, 1) != 0);
+                CloseHandle(process);
+            }
+            let answer = broker.ask(|s| echo(s, &data));
+            assert_eq!(answer.map(|a| a == data), Ok(true), "round {round}");
+        }
     }
 
     pub fn only_the_cause_of_a_crash_fails() {

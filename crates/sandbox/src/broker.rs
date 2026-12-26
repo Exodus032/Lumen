@@ -77,6 +77,9 @@ struct Helper {
     control: Mutex<File>,
     /// When the questions under way were asked.
     asked: Mutex<Vec<(u64, Instant)>>,
+    /// A conversation broke off. The process may take a moment to end after
+    /// that; nobody starts something new with it meanwhile.
+    broken: AtomicBool,
 }
 
 impl Helper {
@@ -104,7 +107,12 @@ impl Helper {
             process,
             control: Mutex::new(ours),
             asked: Mutex::default(),
+            broken: AtomicBool::new(false),
         })
+    }
+
+    fn is_usable(&self) -> bool {
+        !self.broken.load(Ordering::Acquire) && !self.process.ended()
     }
 
     /// Start a thread over there that answers.
@@ -141,6 +149,7 @@ impl Session {
         lock(&self.helper.asked).retain(|(id, _)| *id != self.id);
         result.map_err(|e| {
             self.guilty = true;
+            self.helper.broken.store(true, Ordering::Release);
             if e.kind() == io::ErrorKind::InvalidData {
                 self.helper.process.end();
             }
@@ -261,7 +270,7 @@ impl Broker {
         // (Twice: the helper may have ended a moment ago.)
         for _ in 0..2 {
             let helper = match &state.helper {
-                Some(helper) if !helper.process.ended() => helper.clone(),
+                Some(helper) if helper.is_usable() => helper.clone(),
                 _ => {
                     state.idle.clear();
                     let helper =
@@ -299,7 +308,7 @@ impl Broker {
     ) -> Result<T, Failure> {
         let kept = lock(&self.state).idle.pop();
         let mut session = match kept {
-            Some(session) if !session.helper.process.ended() => session,
+            Some(session) if session.helper.is_usable() => session,
             _ => self.session()?,
         };
         let result = run(&mut session)?;
