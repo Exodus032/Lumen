@@ -302,6 +302,9 @@ overflow-checks = false
 # panic stays "unwind": a panicking tab thread must not take the browser down.
 # Fat: −1.37 MB against "thin" (20.59 → 19.22 MB), same JS/layout speed;
 # a release relink takes longer.
+# Both are needed, not only smaller: every WebAssembly instruction ends in a call
+# to the next one (wasmi), which has to become a jump. With `lto = "off"` and
+# 16 units some stayed calls, and a long loop overflowed the stack.
 lto = "fat"
 codegen-units = 1
 debug = false
