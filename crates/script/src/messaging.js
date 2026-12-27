@@ -225,7 +225,18 @@ function clone(value, transfer, where, source, many) {
       const name = apply(P.viewName, v, []) || 'DataView', parts = name === 'DataView' ? P.dataParts : P.typedParts;
       return `["V","${name}",${ser(apply(parts[0], v, []))},${apply(parts[1], v, [])},${apply(parts[2], v, [])}]`;
     }
+    if (I.wasmWire) {
+      const module = I.wasmWire(v, many ? null : ticket, fail);
+      if (module) return module;
+      if (module === false) cannot(`#<${classOf(v)}>`);
+    }
     const tag = tagOf(v);
+    if (tag === 'SharedArrayBuffer') {
+      if (!I.isolated) fail('SharedArrayBuffer transfer requires self.crossOriginIsolated.');
+      if (many) cannot('#<SharedArrayBuffer>');
+      const t = ticket();
+      if (W.sharedSend(v, t, v.growable ? v.maxByteLength : 0)) return `["SB","${t}"]`;
+    }
     if (tag in UNCLONEABLE) cannot(`#<${tag}>`);
     if (!(tag in brands) || !brand(brands[tag], v)) return null;
     switch (tag) {
@@ -333,6 +344,10 @@ function deserialize(text, ports) {
         o[KEY] = w[1] === 'DOMQuad' ? list(w[2], p => { const n = numbers(p); return new I.geometry.DOMPoint(n[0], n[1], n[2], n[3]); }) : numbers(w[2]);
         return o;
       }
+      case 'SB': return put(W.sharedTake(w[1]));
+      case 'WM': case 'WX':
+        if (!I.wasmFrom) I.loadChunk('wasm');
+        return put(I.wasmFrom(w));
       case 'CK': return late(() => {
         const o = create(cryptoKey().prototype);
         o[KEY] = { key: N.keySeal(w[1], !!w[2], N.atob(w[5] ?? w[6]), w[3], w[4]), algorithm: null };

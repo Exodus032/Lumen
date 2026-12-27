@@ -1500,6 +1500,11 @@ impl Shared {
         initiator
     }
 
+    /// `crossOriginIsolated`.
+    pub fn isolated(&self) -> bool {
+        self.with_doc(|d| d.security.as_ref().is_some_and(|s| s.isolated))
+    }
+
     /// Whether the document's frame is sandboxed without
     /// `allow-same-origin`: its URL says nothing about its origin.
     pub fn sandboxed_origin(&self) -> bool {

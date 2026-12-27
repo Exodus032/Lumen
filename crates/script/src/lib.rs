@@ -160,13 +160,12 @@ mod socket;
 mod storage;
 mod sw;
 mod trusted;
-// WebAssembly's only unsafe island: an ArrayBuffer aliasing wasmi linear
+// WebAssembly's only unsafe island: an ArrayBuffer aliasing linear
 // memory and re-entry from a host callback (PLAN.md §5).
 mod vitals;
 mod wasm;
 #[allow(unsafe_code)]
 mod wasm_abi;
-mod wasm_atomics;
 mod wc;
 /// Windows CNG backend (`bcrypt.dll`): the crate's crypto `unsafe` island.
 #[allow(unsafe_code)]

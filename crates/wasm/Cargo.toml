@@ -1,0 +1,17 @@
+[package]
+name = "lumen-wasm"
+description = "WebAssembly: modules compiled to machine code part by part, as they are used."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wasmtime.workspace = true
+wasmparser.workspace = true
+wasm-encoder.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+wat = "1.264.0"

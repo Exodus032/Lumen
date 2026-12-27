@@ -440,7 +440,7 @@ fn module_introspection() {
     let logs = f.host.borrow().logs();
     assert!(
         logs.iter()
-            .any(|l| l == "exports g:function,g0:global,memory:memory"),
+            .any(|l| l == "exports g:function,memory:memory,g0:global"),
         "{logs:?}"
     );
     assert!(
@@ -508,8 +508,8 @@ fn conversions_may_reenter() {
             "8",
         ),
         (
-            "(t => { t.set(0, new Proxy(i.exports.id, { get(o, k) { i.exports.id(1); return Reflect.get(o, k); } })); return t.get(0) === i.exports.id; })(new WebAssembly.Table({ element: 'anyfunc', initial: 1 }))",
-            "true",
+            "(t => { t.set(0, new Proxy(i.exports.id, { get(o, k) { i.exports.id(1); return Reflect.get(o, k); } })); })(new WebAssembly.Table({ element: 'anyfunc', initial: 1 }))",
+            "TypeError: WebAssembly.Table.set(): Argument 1 is invalid for table: function-typed object must be null (if nullable) or a Wasm function object",
         ),
         // Setters on prototypes see nothing of the results.
         (
@@ -519,7 +519,7 @@ fn conversions_may_reenter() {
     ]);
 }
 
-/// The messages are Chromium's, but for the last three.
+/// The messages are Chromium's, but for the last two.
 #[test]
 fn sizes_and_depths_are_limited() {
     check_hostile(&[
@@ -555,7 +555,7 @@ fn sizes_and_depths_are_limited() {
         ),
         (
             "(deep = null, i.exports.r(1000000))",
-            "RuntimeError: call stack exhausted",
+            "RangeError: Maximum call stack size exceeded",
         ),
         ("(ret = 2, i.exports.g(1))", "2"),
     ]);
@@ -753,12 +753,12 @@ fn long_runs_go_on_while_the_user_waits() {
          const e = new WebAssembly.Instance(m, {{ e: {{ tick(n) {{ console.log('tick ' + n); }} }} }}).exports;
          console.log(Object.keys(e) + ' ' + WebAssembly.Module.exports(m).length);
          const t = performance.now();
-         console.log(e.count(80000000));
+         console.log(e.count(1000000000));
          console.log(performance.now() - t > 60);"
     ));
     assert_eq!(
         f.host.borrow().logs(),
-        ["tick 3", "count 1", "80000000", "true"],
+        ["tick 3", "count 1", "1000000000", "true"],
         "{:?}",
         f.errors()
     );
@@ -781,6 +781,98 @@ fn long_runs_go_on_while_the_user_waits() {
     patience::set(None);
     assert_eq!(f.host.borrow().logs().len(), 4);
     assert_eq!(f.eval("e.count(5) > 5"), "true", "the instance is whole");
+}
+
+/// Threads as Emscripten makes them: the module and a shared memory go to
+/// workers. (Expected values: Chromium 159.)
+#[test]
+fn workers_share_memory() {
+    let bytes = wasm_js(
+        r#"(module (import "m" "mem" (memory 1 4 shared))
+          (func (export "add") (param $n i32)
+            (loop $l (drop (i32.atomic.rmw.add (i32.const 0) (i32.const 1)))
+              (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1))))))
+          (func (export "wait") (param i32) (result i32)
+            (memory.atomic.wait32 (local.get 0) (i32.const 0) (i64.const -1))))"#,
+    );
+    let mut doc = doc();
+    let mut security = lumen_common::security::DocSecurity::of_url(&doc.url);
+    security.isolated = true;
+    doc.security = Some(Box::new(security));
+    let mut f = fixture_with(
+        &lumen_script::ScriptEngine::new(),
+        doc,
+        lumen_common::fakes::MapFetcher::new(),
+    );
+    f.run(&format!(
+        r#"const log = (...a) => console.log(a.join(' '));
+        const mem = new WebAssembly.Memory({{ initial: 1, maximum: 4, shared: true }});
+        const module = new WebAssembly.Module({bytes}), words = new Int32Array(mem.buffer);
+        log(crossOriginIsolated, mem.buffer instanceof SharedArrayBuffer, Object.isFrozen(mem.buffer));
+        const x = new WebAssembly.Instance(module, {{ m: {{ mem }} }}).exports;
+        try {{ x.wait(8); }} catch (e) {{ log(e); }}
+        try {{ Atomics.wait(words, 2, 0); }} catch (e) {{ log(e); }}
+        const url = URL.createObjectURL(new Blob([`onmessage = ({{ data: [module, mem, plain] }}) => {{
+          const x = new WebAssembly.Instance(module, {{ m: {{ mem }} }}).exports, words = new Int32Array(mem.buffer);
+          x.add(50000);
+          Atomics.add(structuredClone(plain), 0, 1);
+          postMessage('waits');
+          const woken = [x.wait(8), Atomics.wait(words, 4, 0)];
+          postMessage(woken + ' ' + mem.buffer.byteLength + ' ' + self.crossOriginIsolated);
+        }};`], {{ type: 'text/javascript' }}));
+        const plain = new Int32Array(new SharedArrayBuffer(4)), lines = [];
+        let left = 3;
+        const wake = place => {{ if (Atomics.notify(words, place) + left > 0) setTimeout(wake, 5, place); }};
+        for (let i = 0; i < 3; i++) {{
+          const w = new Worker(url);
+          w.onmessage = e => {{
+            if (e.data !== 'waits') {{ lines.push(e.data); left--; }}
+            if (!left) log('done', words[0], plain[0], lines);
+          }};
+          w.postMessage([module, mem, plain]);
+        }}
+        mem.grow(1);
+        wake(2); wake(4);"#
+    ));
+    let done = |f: &Fixture| f.host.borrow().logs().iter().any(|l| l.starts_with("done"));
+    f.pump_until(std::time::Duration::from_secs(30), done);
+    assert_eq!(
+        f.host.borrow().logs(),
+        [
+            "true true true",
+            "RuntimeError: Atomics.wait cannot be called in this context",
+            "TypeError: Atomics.wait cannot be called in this context",
+            "done 150000 3 0,ok 131072 true,0,ok 131072 true,0,ok 131072 true",
+        ],
+        "{:?}",
+        f.errors()
+    );
+}
+
+/// Without isolation nothing shared leaves the page; a module does.
+#[test]
+fn modules_go_where_memories_do_not() {
+    let bytes = wasm_js(r#"(module (func (export "f") (result i32) (i32.const 6)))"#);
+    let mut f = fixture();
+    f.run(&format!(
+        r#"const attempt = f => {{ try {{ return f(); }} catch (e) {{ return e.name + ': ' + e.message.split(': ')[1]; }} }};
+        const m = new WebAssembly.Module({bytes}), c = structuredClone({{ m, again: m }});
+        console.log(typeof SharedArrayBuffer, crossOriginIsolated);
+        console.log(c.m === c.again, c.m !== m, new WebAssembly.Instance(c.m).exports.f());
+        console.log(attempt(() => structuredClone(new WebAssembly.Memory({{ initial: 1 }}))));
+        console.log(attempt(() => structuredClone(new WebAssembly.Memory({{ initial: 1, maximum: 1, shared: true }}))));"#
+    ));
+    assert_eq!(
+        f.host.borrow().logs(),
+        [
+            "undefined false",
+            "true true 6",
+            "DataCloneError: #<Memory> could not be cloned.",
+            "DataCloneError: SharedArrayBuffer transfer requires self.crossOriginIsolated.",
+        ],
+        "{:?}",
+        f.errors()
+    );
 }
 
 /// Large modules are compiled aside, and come when they are done.

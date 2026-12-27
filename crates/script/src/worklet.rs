@@ -322,6 +322,7 @@ impl PageWorklet {
             client: s.client(),
             origin: s.origin_key(),
             secure: crate::worker::is_secure(&s.client().url),
+            isolated: s.isolated(),
             user_agent: s.user_agent().to_owned(),
             caches: None,
             limits: s.limits,

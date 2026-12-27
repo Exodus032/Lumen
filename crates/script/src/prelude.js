@@ -1609,7 +1609,7 @@ const REPLACED = {
 getters(G, {
   // (Documents of one origin share a realm, those of a site do not.)
   originAgentCluster() { return G.isSecureContext && N.origin() !== 'null'; },
-  crossOriginIsolated() { return false; },
+  crossOriginIsolated() { return I.isolated === true; },
   isSecureContext() { return /^(https:|file:|about:|data:)/.test(N.docUrl()) || /^http:\/\/(localhost|127\.0\.0\.1)[:/]/.test(N.docUrl()); },
   status: [function () { return ''; }, function () {}],
   event: [function () { return winEvent; }, function (v) { winEvent = v; }],

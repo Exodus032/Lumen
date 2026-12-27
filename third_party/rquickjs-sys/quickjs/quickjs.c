@@ -64873,6 +64873,23 @@ bool JS_IsPinnedArrayBuffer(JSValueConst obj)
     return abuf && abuf->pinned;
 }
 
+/* Lumen patch: the bytes a pinned buffer shows moved or became more; it is
+   resizable up to 'max_len' for script. */
+static void js_array_buffer_update_typed_arrays(JSArrayBuffer *abuf);
+JS_EXTERN void JS_SetArrayBufferBytes(JSValueConst obj, uint8_t *data,
+                                      int len, int max_len);
+void JS_SetArrayBufferBytes(JSValueConst obj, uint8_t *data, int len,
+                            int max_len)
+{
+    JSArrayBuffer *abuf = JS_GetOpaque(obj, JS_CLASS_ARRAY_BUFFER);
+    if (!abuf || abuf->detached || !abuf->pinned)
+        return;
+    abuf->data = data;
+    abuf->byte_length = len;
+    abuf->max_byte_length = max_len;
+    js_array_buffer_update_typed_arrays(abuf);
+}
+
 /* get an ArrayBuffer or SharedArrayBuffer */
 static JSArrayBuffer *js_get_array_buffer(JSContext *ctx, JSValueConst obj)
 {
@@ -68106,6 +68123,34 @@ typedef struct JSAtomicsWaiter {
     int32_t *ptr;
 } JSAtomicsWaiter;
 
+/* Lumen patch: who waits is kept by the embedder, together with the threads
+   that wait in WebAssembly. 'wait' ('timeout' in ms, < 0: none) returns 0
+   when notified, 1 if there was another value, 2 when timed out, 3 when
+   interrupted; 'notify' how many it woke. */
+static int (*lumen_atomics_wait)(JSContext *ctx, const void *ptr, bool wide,
+                                 int64_t value, int64_t timeout);
+static int (*lumen_atomics_notify)(const void *ptr, int count);
+
+JS_EXTERN void JS_SetAtomicsHooks(int (*wait)(JSContext *, const void *, bool,
+                                              int64_t, int64_t),
+                                  int (*notify)(const void *, int));
+void JS_SetAtomicsHooks(int (*wait)(JSContext *, const void *, bool, int64_t,
+                                    int64_t),
+                        int (*notify)(const void *, int))
+{
+    lumen_atomics_wait = wait;
+    lumen_atomics_notify = notify;
+}
+
+/* Lumen patch: whether the interrupt handler wants script to end. */
+JS_EXTERN bool JS_IsInterrupted(JSContext *ctx);
+bool JS_IsInterrupted(JSContext *ctx)
+{
+    JSRuntime *rt = ctx->rt;
+    return rt->interrupt_handler &&
+        rt->interrupt_handler(ctx, rt->interrupt_opaque);
+}
+
 static js_once_t js_atomics_once = JS_ONCE_INIT;
 static js_mutex_t js_atomics_mutex;
 static struct list_head js_atomics_waiter_list =
@@ -68172,13 +68217,23 @@ static JSValue js_atomics_wait(JSContext *ctx,
     else
         timeout = (int64_t)d;
     if (!ctx->rt->can_block)
-        return JS_ThrowTypeError(ctx, "cannot block in this thread");
+        return JS_ThrowTypeError(ctx, "Atomics.wait cannot be called in this context");
 
     /* check if an evil .valueOf has resized or detached the array */
     if (idx >= p->u.array.count)
         return js_throw_msg(ctx, JS_RANGE_ERROR, "Invalid atomic access index: %V", argv[1]);
 
     ptr = p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2);
+
+    if (lumen_atomics_wait) {
+        res = lumen_atomics_wait(ctx, ptr, size_log2 == 3, v,
+                                 timeout == INT64_MAX ? -1 : timeout);
+        if (res == 3 && __js_poll_interrupts(ctx))
+            return JS_EXCEPTION;
+        return JS_AtomToString(ctx, res == 0 ? JS_ATOM_ok :
+                               res == 1 ? JS_ATOM_not_equal :
+                               JS_ATOM_timed_out);
+    }
 
     /* XXX: inefficient if large number of waiters, should hash on
        'ptr' value */
@@ -68249,6 +68304,8 @@ static JSValue js_atomics_notify(JSContext *ctx,
     n = 0;
     if (abuf->shared && count > 0) {
         ptr = p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2);
+        if (lumen_atomics_notify)
+            return js_int32(lumen_atomics_notify(ptr, count));
 
         js_mutex_lock(&js_atomics_mutex);
         init_list_head(&waiter_list);
