@@ -1178,13 +1178,7 @@ impl Csp {
             "ws" => "wss",
             _ => return None,
         };
-        let loopback = match url.host() {
-            Some(url::Host::Domain(d)) => d == "localhost" || d.ends_with(".localhost"),
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            None => false,
-        };
-        if loopback
+        if crate::net::on_this_computer(url)
             || !self
                 .policies()
                 .iter()
