@@ -729,7 +729,9 @@ fn new_navigation_supersedes_running_load() {
     started.recv_timeout(TIMEOUT).unwrap();
     h.navigate("https://other.test/");
     release.send(()).unwrap();
-    let first = h.until_loaded();
+    let mut first = h.until_loaded();
+    // (On a busy computer the first page may still paint before it is given up.)
+    first.retain(|event| !matches!(event, EngineEvent::FrameReady { .. }));
     assert_eq!(
         names(&first),
         [

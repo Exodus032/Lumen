@@ -288,8 +288,8 @@ pub(crate) struct InlineContent {
     pub ellipsis: Option<ShapedText>,
     /// `-webkit-line-clamp` of the container (0 = none).
     pub line_clamp: u16,
-    /// The document is in quirks mode: the line height calculation quirk
-    /// (Quirks Mode §3.3) applies, so `<td><img height=5></td>` is 5px tall.
+    /// The document is in quirks or limited quirks mode: the line height
+    /// calculation quirk (Quirks Mode §3.3) applies, so `<td><img height=5></td>` is 5px tall.
     pub quirks: bool,
     /// The block is a list item, whose own line height always counts.
     pub list_item: bool,
@@ -683,10 +683,13 @@ fn measure_atom(tree: &mut BoxTree, node: NodeId, parent: Option<u32>, sizing: S
         None,
     );
     let n = tree.node(node);
-    // (Not `taffy.overflow`, which also stands for other independent
-    // formatting contexts.)
+    // An inline block that clips sits on its bottom edge; other atoms and
+    // buttons keep their baseline. (Not `taffy.overflow`, which also stands
+    // for other independent formatting contexts.)
     let scrolls = |o: Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);
-    let clips = scrolls(n.style.overflow_x) || scrolls(n.style.overflow_y);
+    let clips = n.style.display == lumen_common::style::Display::InlineBlock
+        && !n.center_content
+        && (scrolls(n.style.overflow_x) || scrolls(n.style.overflow_y));
     let annotation = match n.ruby {
         Some(r) if !r.under => n
             .children
@@ -699,6 +702,7 @@ fn measure_atom(tree: &mut BoxTree, node: NodeId, parent: Option<u32>, sizing: S
         BoxKind::Replaced(_) => None,
         BoxKind::Control(_) => out.baselines.first,
         _ if clips => None,
+        _ if n.center_content => out.baselines.last.or(out.baselines.first),
         BoxKind::Inline(_) | BoxKind::Block => out.baselines.last,
         BoxKind::Kept(k) if k.outside == Outside::Block => out.baselines.last,
         _ => out.baselines.first,
