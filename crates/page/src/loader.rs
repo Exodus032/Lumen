@@ -113,6 +113,10 @@ impl Asker {
         asker
     }
 
+    pub fn nonce(&self) -> &str {
+        &self.nonce
+    }
+
     pub fn set_integrity(&mut self, attr: &str) {
         let (integrity, notes) = Integrity::parse(attr);
         self.integrity = integrity.map(Arc::new);

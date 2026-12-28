@@ -25,10 +25,14 @@ struct Gates {
     inner: MapFetcher,
     closed: Mutex<HashSet<String>>,
     opened: Condvar,
+    /// The paths requested so far, answered or not.
+    asked: Mutex<Vec<String>>,
 }
 
 impl Fetcher for Gates {
     fn fetch(&self, request: &Request) -> lumen_common::Result<Response> {
+        let path = request.url.path().to_owned();
+        self.asked.lock().unwrap().push(path);
         let closed = self.closed.lock().unwrap();
         let wait = Duration::from_secs(30);
         let is_closed = |c: &mut HashSet<String>| c.contains(request.url.as_str());
@@ -63,6 +67,7 @@ impl Tab {
             inner,
             closed: Mutex::new(closed.iter().map(|p| format!("{HOME}{p}")).collect()),
             opened: Condvar::new(),
+            asked: Mutex::default(),
         });
         let services = EngineServices {
             fetcher: gates.clone(),
@@ -112,6 +117,16 @@ impl Tab {
         let mut closed = self.gates.closed.lock().unwrap();
         closed.remove(&format!("{HOME}{path}"));
         self.gates.opened.notify_all();
+    }
+
+    /// Wait for a request for `path`.
+    fn until_asked(&self, path: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !self.gates.asked.lock().unwrap().iter().any(|p| p == path) {
+            let asked = self.gates.asked.lock().unwrap().clone();
+            assert!(Instant::now() < deadline, "no {path} in {asked:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn click(&self) {
@@ -583,6 +598,64 @@ fn a_module_runs_once() {
 
 /// A script may insert another one while the next frame has to wait (here:
 /// the window is being resized): `load` waits for that one, too.
+/// While one module waits for what it imports, the imports of the others are
+/// on their way, also of those that arrive only then.
+#[test]
+fn modules_fetch_their_imports_side_by_side() {
+    let js = "text/javascript";
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<script type=module src=a.js></script><script type=module src=b.js></script>
+                 <script type=module>import './c1.js'; console.log('c')</script>",
+            ),
+            ("a.js", js, "import './a1.js'; console.log('a')"),
+            ("b.js", js, "import './b1.js'; console.log('b')"),
+            ("a1.js", js, "console.log('a1')"),
+            ("b1.js", js, "import './b2.js'; console.log('b1')"),
+            ("b2.js", js, "console.log('b2')"),
+            ("c1.js", js, "console.log('c1')"),
+        ],
+        &["a1.js", "b.js"],
+    );
+    tab.until_asked("/a1.js");
+    tab.until_asked("/c1.js");
+    tab.answer("b.js");
+    tab.until_asked("/b2.js");
+    tab.answer("a1.js");
+    tab.until("c");
+    let said: Vec<&str> = (tab.log.iter().map(String::as_str))
+        .filter(|l| l.len() <= 2)
+        .collect();
+    assert_eq!(said, ["a1", "a", "b2", "b1", "b", "c1", "c"]);
+    let asked = tab.gates.asked.lock().unwrap();
+    assert_eq!(asked.len(), 7, "each once: {asked:?}");
+}
+
+/// What is fetched ahead still has to be what the import map says.
+#[test]
+fn imports_fetched_ahead_obey_the_import_map() {
+    let js = "text/javascript";
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<script type=importmap>{\"integrity\": {\"/dep.js\": \"sha256-AAAA\"}}</script>
+                 <script type=module src=m.js></script>
+                 <script type=module>console.log('end')</script>",
+            ),
+            ("m.js", js, "import './dep.js'; console.log('ran')"),
+            ("dep.js", js, "console.log('dep')"),
+        ],
+        &[],
+    );
+    tab.until("end");
+    assert!(!tab.log.iter().any(|l| l == "dep" || l == "ran"), "{:?}", tab.log);
+}
+
 #[test]
 fn load_waits_for_scripts_that_scripts_insert() {
     let mut tab = Tab::open(

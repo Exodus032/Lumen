@@ -48,6 +48,8 @@ struct State {
     /// URLs and the nonce of whoever imports them.
     queue: VecDeque<(String, String)>,
     workers: usize,
+    /// How many of them are fetching.
+    busy: usize,
 }
 
 #[derive(Default)]
@@ -84,7 +86,9 @@ impl ModulePrefetch {
             state.entries.insert(dep.clone(), Entry::Queued);
             state.queue.push_back((dep, nonce.to_owned()));
         }
-        while state.workers < MAX_PARALLEL_FETCHES && state.workers < state.queue.len() {
+        while state.workers < MAX_PARALLEL_FETCHES
+            && state.workers - state.busy < state.queue.len()
+        {
             state.workers += 1;
             let this = Arc::clone(self);
             let cx = cx.clone();
@@ -142,6 +146,7 @@ impl ModulePrefetch {
                     return;
                 };
                 state.entries.insert(url.clone(), Entry::Running);
+                state.busy += 1;
                 (url, nonce)
             };
             let result = fetch(cx, &url, &nonce);
@@ -150,6 +155,7 @@ impl ModulePrefetch {
             }
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.entries.insert(url, Entry::Done(result));
+            state.busy -= 1;
             self.done.notify_all();
         }
     }

@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::iter;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use encoding_rs::Encoding;
@@ -17,7 +17,7 @@ use lumen_common::Url;
 use lumen_common::csp::Inline;
 use lumen_common::dom::{Document, ElementData, HtmlParser, NodeId};
 use lumen_common::net::{Credentials, Destination, Mode};
-use lumen_common::script::{DomEvent, EventTarget, ScriptContext};
+use lumen_common::script::{DomEvent, EventTarget, ImportFetcher, ScriptContext};
 
 use crate::engine::Engine;
 use crate::load::{FIRST_FRAME_DELAY, Jobs, Load, SCRIPT_BUDGET};
@@ -469,6 +469,10 @@ pub(crate) struct ParserRun {
     /// The blocking script of the document that ran last.
     reached: Option<NodeId>,
     jobs: Jobs<ScriptJob, Option<ScriptSource>>,
+    /// Fetches the imports of the module scripts that arrive, also while the
+    /// tab thread waits for those of another. Import maps say where imports
+    /// are and what they have to be, so it is there only after them.
+    imports: Arc<OnceLock<ImportFetcher>>,
     /// The document has a script context for them.
     runs: bool,
     /// The document's resource hints got their `load` events.
@@ -525,11 +529,24 @@ impl ParserRun {
             }
             script.source = source;
             script.fetched = true;
+            // (The helper may have been done before `imports` was there;
+            // asking twice does nothing.)
+            if script.kind == ScriptKind::Module
+                && let (Some(imports), Some(source), Some(Some(url))) =
+                    (self.imports.get(), &script.source, &script.src)
+            {
+                imports(&source.text, url, script.fetch.asker.nonce());
+            }
             if script.runs_async() {
                 self.awaited -= 1;
                 self.arrived.push_back(index);
             }
         }
+    }
+
+    /// Whether an import map has to run yet.
+    fn awaits_map(&self) -> bool {
+        (self.order.iter()).any(|&i| self.scripts[i].kind == ScriptKind::ImportMap)
     }
 
     /// The place in `arrived` of the `async` script to run now, before the
@@ -599,6 +616,8 @@ impl Engine {
     ) -> ParserRun {
         let service = cx.script.clone();
         let doc_url = doc.url.clone();
+        let imports: Arc<OnceLock<ImportFetcher>> = Arc::default();
+        let fetcher = imports.clone();
         let mut run = ParserRun {
             scripts: Vec::new(),
             order: VecDeque::new(),
@@ -616,6 +635,9 @@ impl Engine {
                     if classic && let (Some(source), Some(service)) = (&source, &service) {
                         service.precompile_classic(&source.text, &url, true, false);
                     }
+                    if !classic && let (Some(source), Some(imports)) = (&source, fetcher.get()) {
+                        imports(&source.text, &url, fetch.asker.nonce());
+                    }
                     source
                 }
                 ScriptJob::Compile(text) => {
@@ -625,6 +647,7 @@ impl Engine {
                     None
                 }
             }),
+            imports,
             runs: false,
             hinted: false,
             awaits_sheet: false,
@@ -734,6 +757,9 @@ impl Engine {
         let turn = Instant::now();
         loop {
             run.collect();
+            if run.runs && run.imports.get().is_none() && !run.awaits_map() {
+                self.fetch_imports(&run);
+            }
             self.new_task();
             if run.runs && !run.content_loaded && !run.blocked() {
                 run.awaits_sheet = self.hinted_sheets_load(&mut run);
@@ -783,6 +809,26 @@ impl Engine {
         }
         self.load = Some(Load::Scripts(run));
         false
+    }
+
+    /// Fetch what the module scripts of `run` import while others run: one
+    /// after the other, each would wait for its own.
+    fn fetch_imports(&mut self, run: &ParserRun) {
+        let Some(state) = self.state() else { return };
+        let Some(imports) = self.with_script(|ctx| ctx.import_fetcher()).flatten() else {
+            return;
+        };
+        let imports = run.imports.get_or_init(|| imports);
+        let document = state.borrow().doc.url.clone();
+        for script in &run.scripts {
+            if script.kind == ScriptKind::Module
+                && let Some(source) = &script.source
+            {
+                let url = script.src.as_ref().and_then(Option::as_ref);
+                let nonce = script.fetch.asker.nonce();
+                imports(&source.text, url.unwrap_or(&document), nonce);
+            }
+        }
     }
 
     /// The blocking scripts ran. Resource hints are loaded by now: those
