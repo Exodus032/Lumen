@@ -615,4 +615,51 @@ pub trait Rasterizer: Send + Sync {
         target: &mut FrameBufferMut<'_>,
         params: &RasterParams,
     );
+
+    /// Draw the parts `regions` (device pixels) of the page that `page` puts
+    /// into the window, one frame of many in which `moving` changes: what
+    /// stands still between may be kept as pictures. The pixels are those of
+    /// [`Self::rasterize`], but for rounding.
+    fn rasterize_moving(
+        &self,
+        list: &DisplayList,
+        text: &dyn TextSystem,
+        target: &mut FrameBufferMut<'_>,
+        page: &RasterParams,
+        regions: &[Rect],
+        moving: &Moving<'_>,
+    ) {
+        let _ = moving;
+        for &dest in regions {
+            let by = |p: Point| {
+                Point::new(
+                    p.x + (dest.x - page.dest.x) / page.scale,
+                    p.y + (dest.y - page.dest.y) / page.scale,
+                )
+            };
+            let params = RasterParams {
+                dest,
+                scroll: by(page.scroll),
+                fixed_offset: by(page.fixed_offset),
+                scale: page.scale,
+            };
+            self.rasterize(list, text, target, &params);
+        }
+    }
+
+    /// No page moves any more: let the pictures kept for that go.
+    fn rest(&self) {}
+}
+
+/// Which items of a display list change from frame to frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Moving<'a> {
+    /// Another number for every page, and when anything but `items` of its
+    /// list changed.
+    pub page: u64,
+    /// The numbers of the items that change now and then, ascending. All
+    /// others are what they were at the last call with this `page`.
+    pub items: &'a [u32],
+    /// Those of them that are others than at the last call.
+    pub now: &'a [u32],
 }

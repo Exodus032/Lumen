@@ -4,9 +4,9 @@
 //! apart: two blinking dots do not redraw everything between them.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use lumen_common::display::{DisplayItem, DisplayList};
+use lumen_common::display::{DisplayItem, DisplayList, Moving};
 use lumen_common::geom::{Point, Rect, Size};
 use lumen_common::style::FilterOp;
 
@@ -178,13 +178,28 @@ fn same(a: &DisplayItem, b: &DisplayItem) -> bool {
     }
 }
 
+/// Which items of the new list are others than in the old one.
+#[derive(Debug, Default)]
+pub(crate) struct Changed {
+    items: Vec<u32>,
+    /// More than single items: numbers mean something else now.
+    moved_on: bool,
+}
+
 /// Where `new` may draw differently from `old`. O(items).
 pub(crate) fn list_damage(old: &DisplayList, new: &DisplayList) -> Damage {
+    changes(old, new, &mut Changed::default())
+}
+
+/// [`list_damage`], and which items changed.
+pub(crate) fn changes(old: &DisplayList, new: &DisplayList, changed: &mut Changed) -> Damage {
     if old.background != new.background {
+        changed.moved_on = true;
         return Damage::ALL;
     }
     let counted = lumen_common::tally::start();
-    let small = item_damage(&old.items, &new.items);
+    let small = item_damage(&old.items, &new.items, changed);
+    changed.moved_on |= small.is_none();
     lumen_common::tally::add(counted, 1, || {
         format!("compare lists (change by change: {})", small.is_some())
     });
@@ -194,17 +209,19 @@ pub(crate) fn list_damage(old: &DisplayList, new: &DisplayList) -> Damage {
 /// So many items are looked through for where two lists go on alike.
 const RESYNC: usize = 160;
 
+/// Where a scope ends, or fixed content begins or ends (which end alike).
+fn closes(item: &DisplayItem) -> bool {
+    matches!(
+        item,
+        DisplayItem::PopClip | DisplayItem::PushFixed | DisplayItem::PopFixed
+    )
+}
+
 /// How many items of `a` and `b` to leave out until both go on alike: for
 /// two items (one common spacer is no match), or for one if that comes much
 /// earlier (where a clip begins or ends only if as many are left out of both).
 fn resync(a: &[DisplayItem], b: &[DisplayItem]) -> Option<(usize, usize)> {
-    let shape = |i: &DisplayItem| {
-        !i.opens()
-            && !matches!(
-                i,
-                DisplayItem::PopClip | DisplayItem::PushFixed | DisplayItem::PopFixed
-            )
-    };
+    let shape = |i: &DisplayItem| !i.opens() && !closes(i);
     let mut single: Option<(usize, usize)> = None;
     for d in 1..=RESYNC {
         if let Some((i, j)) = single.filter(|(i, j)| d >= 2 * (i + j)) {
@@ -256,7 +273,7 @@ fn spreads(item: &DisplayItem) -> bool {
 
 /// [`list_damage`] change by change, when each is small and opens and closes
 /// the same scopes.
-fn item_damage(old: &[DisplayItem], new: &[DisplayItem]) -> Option<Damage> {
+fn item_damage(old: &[DisplayItem], new: &[DisplayItem], marks: &mut Changed) -> Option<Damage> {
     let mut damage = Damage::default();
     let mut scopes = Scopes::default();
     let (mut a, mut b) = (old, new);
@@ -272,6 +289,7 @@ fn item_damage(old: &[DisplayItem], new: &[DisplayItem]) -> Option<Damage> {
                     damage.add(scopes.area(area));
                 }
                 scopes.push(area, spreads(x) || spreads(y));
+                marks.items.push((new.len() - b.len()) as u32);
             }
             if alike || x.opens() && y.opens() {
                 (a, b) = (&a[1..], &b[1..]);
@@ -279,6 +297,12 @@ fn item_damage(old: &[DisplayItem], new: &[DisplayItem]) -> Option<Damage> {
             }
         }
         let (i, j) = resync(a, b)?;
+        let kind = |i: &DisplayItem| (i.opens(), closes(i));
+        let first = new.len() - b.len();
+        let pairs = a[..i].iter().zip(&b[..j]);
+        marks.moved_on |= i != j || pairs.clone().any(|(x, y)| kind(x) != kind(y));
+        let others = pairs.enumerate().filter(|(_, (x, y))| !same(x, y));
+        marks.items.extend(others.map(|(n, _)| (first + n) as u32));
         for changed in [&a[..i], &b[..j]] {
             let depth = scopes.open.len();
             for item in changed {
@@ -364,6 +388,66 @@ fn range_damage(a: &[DisplayItem], b: &[DisplayItem]) -> Damage {
     }
 }
 
+/// What keeps changing in the page shown, for
+/// [`Rasterizer::rasterize_moving`](lumen_common::display::Rasterizer::rasterize_moving).
+#[derive(Default)]
+pub(crate) struct Movers {
+    page: u64,
+    /// The items that changed lately, ascending, and when they last did.
+    items: Vec<u32>,
+    seen: Vec<Instant>,
+    now: Vec<u32>,
+}
+
+impl Movers {
+    /// What has not changed for so long stands still.
+    const STILL: Duration = Duration::from_secs(3);
+
+    /// The list drawn at `now` differs so from the last one.
+    pub fn step(&mut self, changed: Changed, now: Instant) -> Moving<'_> {
+        if changed.moved_on {
+            self.items.clear();
+            self.seen.clear();
+            self.page += 1;
+        }
+        let last = |t: &Instant| now.duration_since(*t) < Self::STILL;
+        if !self.seen.iter().all(last) {
+            let mut seen = self.seen.iter();
+            self.items.retain(|_| seen.next().is_some_and(last));
+            self.seen.retain(last);
+        }
+        self.now = changed.items;
+        self.now.sort_unstable();
+        self.now.dedup();
+        for &item in &self.now {
+            match self.items.binary_search(&item) {
+                Ok(i) => self.seen[i] = now,
+                Err(i) => {
+                    self.items.insert(i, item);
+                    self.seen.insert(i, now);
+                }
+            }
+        }
+        Moving {
+            page: self.page,
+            items: &self.items,
+            now: &self.now,
+        }
+    }
+
+    /// When nothing moves any more, if something did.
+    pub fn until(&self) -> Option<Instant> {
+        self.seen.iter().max().map(|t| *t + Self::STILL)
+    }
+
+    /// Another page is shown, or this one in another way.
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.seen.clear();
+        self.page += 1;
+    }
+}
+
 /// What the items of a list showed that change without a new list, in item
 /// order.
 #[derive(Default)]
@@ -437,7 +521,7 @@ impl Live {
 
     /// Where `list` shows something else now. (Items it did not have when it
     /// was drawn differ in [`list_damage`].)
-    pub fn damage(&self, list: &DisplayList, now: Instant) -> Damage {
+    pub fn damage(&self, list: &DisplayList, now: Instant, changed: &mut Changed) -> Damage {
         let mut damage = Damage::default();
         if self.is_empty() {
             return damage;
@@ -445,18 +529,23 @@ impl Live {
         let mut scopes = Scopes::default();
         let (mut videos, mut images) = (self.videos.iter(), self.images.iter());
         let mut frames = self.frames.iter();
-        for item in &list.items {
+        for (n, item) in list.items.iter().enumerate() {
             match item {
                 DisplayItem::Video { rect, surface, .. } => {
                     if let Some(old) = videos.next()
                         && *old != (surface_id(surface), surface.serial())
                     {
                         damage.add(scopes.area(*rect));
+                        changed.items.push(n as u32);
                     }
                 }
                 DisplayItem::Frame { rect, content } => {
                     let Some(old) = frames.next() else { continue };
-                    for r in old.damage(rect, content, now) {
+                    let parts = old.damage(rect, content, now);
+                    if !parts.is_empty() {
+                        changed.items.push(n as u32);
+                    }
+                    for r in parts {
                         damage.add(scopes.area(r));
                     }
                 }
@@ -467,6 +556,7 @@ impl Live {
                         && *old != (id, animation.frame_index_at(now))
                     {
                         damage.add(scopes.area(rect));
+                        changed.items.push(n as u32);
                     }
                 }
             }
@@ -584,9 +674,10 @@ impl FrameLive {
         if scroll != self.scroll {
             return vec![*rect];
         }
-        let mut damage = self.live.damage(new, now);
+        let mut inside = Changed::default();
+        let mut damage = self.live.damage(new, now, &mut inside);
         if changed && !Arc::ptr_eq(old, new) {
-            damage = damage.and(list_damage(old, new));
+            damage = damage.and(changes(old, new, &mut inside));
         }
         match damage.settle(new, scroll) {
             None => vec![*rect],

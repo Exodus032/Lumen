@@ -51,6 +51,10 @@ use tiny_skia::{
     SweepGradient, Transform,
 };
 
+mod kept;
+
+pub(crate) use kept::rasterize_moving;
+
 /// A clip mask (1 byte per pixel of a band of full-width rows) larger than
 /// this is freed after the frame instead of kept for the next one.
 const MASK_KEEP_BYTES: usize = 256 * 1024;
@@ -79,6 +83,7 @@ pub(crate) struct Scratch {
     clips: Vec<Clip>,
     shapes: Vec<ClipShape>,
     vectors: VectorCache,
+    kept: kept::Kept,
 }
 
 /// Renders of vector images at device sizes, least recently used evicted
@@ -688,9 +693,14 @@ pub(crate) fn rasterize(
     target: &mut FrameBufferMut<'_>,
     params: &RasterParams,
 ) {
+    draw(scratch, list, text, target, params, params, None);
+}
+
+/// The pixels of `target` that `params` draws to, and the whole window.
+fn destination(target: &FrameBufferMut<'_>, params: &RasterParams) -> Option<(IRect, IRect)> {
     let tw = target.width as usize;
     if tw == 0 {
-        return;
+        return None;
     }
     let th = (target.height as usize).min(target.pixels.len() / tw);
     let dx0 = (params.dest.x.round().max(0.0) as usize).min(tw);
@@ -698,21 +708,40 @@ pub(crate) fn rasterize(
     let dx1 = (params.dest.max_x().round().max(0.0) as usize).clamp(dx0, tw);
     let dy1 = (params.dest.max_y().round().max(0.0) as usize).clamp(dy0, th);
     if dx1 == dx0 || dy1 == dy0 || !params.scale.is_finite() || params.scale <= 0.0 {
-        return;
+        return None;
     }
+    let rect = |x0: usize, y0: usize, x1: usize, y1: usize| IRect {
+        x0: x0 as i32,
+        y0: y0 as i32,
+        x1: x1 as i32,
+        y1: y1 as i32,
+    };
+    Some((rect(dx0, dy0, dx1, dy1), rect(0, 0, tw, th)))
+}
 
-    let Scratch {
-        mask,
-        clips,
-        shapes,
-        vectors,
-    } = scratch;
-    vectors.release_unused();
+/// Draw `params.dest` of the page laid out in the window as `page` says, with
+/// the pictures `kept` of it.
+fn draw(
+    scratch: &mut Scratch,
+    list: &DisplayList,
+    text: &dyn TextSystem,
+    target: &mut FrameBufferMut<'_>,
+    params: &RasterParams,
+    page: &RasterParams,
+    kept: Option<&kept::Kept>,
+) {
+    let Some((full, window)) = destination(target, params) else {
+        return;
+    };
+    scratch.vectors.release_unused();
+    let tw = window.x1 as usize;
+    let (dx0, dx1) = (full.x0 as usize, full.x1 as usize);
+    let (dy0, dy1) = (full.y0 as usize, full.y1 as usize);
 
     // The whole window as RGBA bytes; only the destination pixels are
     // touched. Every drawn pixel is opaque (opaque background, source-over),
     // so premultiplied RGB equals straight RGB.
-    let band: &mut [u8] = bytemuck::cast_slice_mut(&mut target.pixels[..th * tw]);
+    let band: &mut [u8] = bytemuck::cast_slice_mut(&mut target.pixels[..window.y1 as usize * tw]);
     let bg = opaque_over_white(list.background);
     let bg = [bg.r, bg.g, bg.b, 255];
     for row in band[dy0 * tw * 4..dy1 * tw * 4].chunks_exact_mut(tw * 4) {
@@ -720,72 +749,93 @@ pub(crate) fn rasterize(
             px.copy_from_slice(&bg);
         }
     }
-    let Some(pixmap) = PixmapMut::from_bytes(band, tw as u32, th as u32) else {
+    let Some(pixmap) = PixmapMut::from_bytes(band, tw as u32, window.y1 as u32) else {
         return;
     };
-
-    let full = IRect {
-        x0: dx0 as i32,
-        y0: dy0 as i32,
-        x1: dx1 as i32,
-        y1: dy1 as i32,
+    let origin = |p: Point| {
+        (
+            device_origin(page.dest.x, p.x, page.scale),
+            device_origin(page.dest.y, p.y, page.scale),
+        )
     };
-    let window = IRect {
-        x0: 0,
-        y0: 0,
-        x1: tw as i32,
-        y1: th as i32,
-    };
-    clips.clear();
-    clips.push(Clip {
-        rect: full,
-        geo: window,
-        shapes: 0,
-        id: 0,
-    });
-    shapes.clear();
-    let base_ox = device_origin(params.dest.x, params.scroll.x, params.scale);
-    let base_oy = device_origin(params.dest.y, params.scroll.y, params.scale);
-    let mut ctx = Ctx {
-        pixmap,
-        layers: Vec::new(),
-        mask_buf: mask,
-        mask: None,
-        mask_key: None,
-        mask_y0: 0,
-        clips,
-        shapes,
-        vectors,
-        next_id: 1,
-        full,
-        window,
-        scale: params.scale,
-        ox: base_ox,
-        oy: base_oy,
-        base: (base_ox, base_oy),
-        fixed_origin: (
-            device_origin(params.dest.x, params.fixed_offset.x, params.scale),
-            device_origin(params.dest.y, params.fixed_offset.y, params.scale),
-        ),
-        fixed_depth: 0,
-        text,
-    };
-    ctx.draw_items(&list.items);
-    // Release the mask images' references until the next call.
-    ctx.shapes.clear();
-    if let Some(m) = ctx.mask.take() {
-        *ctx.mask_buf = m.take();
+    let (base, fixed) = (origin(page.scroll), origin(page.fixed_offset));
+    let mut ctx = scratch.context(pixmap, full, window, page.scale, base, fixed, text);
+    match kept {
+        None => ctx.draw_items(&list.items),
+        Some(kept) => {
+            let hidden = ctx.hidden_items(&list.items);
+            ctx.draw_steps(&list.items, kept, hidden);
+        }
     }
-    if ctx.mask_buf.capacity() > MASK_KEEP_BYTES {
-        *ctx.mask_buf = Vec::new();
-    }
-    drop(ctx);
+    let mask = ctx.finish();
+    scratch.keep_mask(mask);
 
     // RGBA bytes → `0x00RRGGBB`, over the destination pixels only.
     for row in target.pixels[dy0 * tw..dy1 * tw].chunks_exact_mut(tw) {
         for px in &mut row[dx0..dx1] {
             *px = u32::from_be_bytes(px.to_ne_bytes()) >> 8;
         }
+    }
+}
+
+impl Scratch {
+    /// A drawing of `full`, a part of the pixmap `window`, with the origins
+    /// of scrolled and of viewport-fixed content there.
+    #[allow(clippy::too_many_arguments)]
+    fn context<'a>(
+        &'a mut self,
+        pixmap: PixmapMut<'a>,
+        full: IRect,
+        window: IRect,
+        scale: f32,
+        base: (f32, f32),
+        fixed: (f32, f32),
+        text: &'a dyn TextSystem,
+    ) -> Ctx<'a> {
+        self.clips.clear();
+        self.clips.push(Clip {
+            rect: full,
+            geo: window,
+            shapes: 0,
+            id: 0,
+        });
+        self.shapes.clear();
+        Ctx {
+            pixmap,
+            layers: Vec::new(),
+            mask_buf: &mut self.mask,
+            mask: None,
+            mask_key: None,
+            mask_y0: 0,
+            clips: &mut self.clips,
+            shapes: &mut self.shapes,
+            vectors: &mut self.vectors,
+            next_id: 1,
+            full,
+            window,
+            scale,
+            ox: base.0,
+            oy: base.1,
+            base,
+            fixed_origin: fixed,
+            fixed_depth: 0,
+            text,
+        }
+    }
+
+    /// `mask`: what [`Ctx::finish`] gave.
+    fn keep_mask(&mut self, mask: Option<Mask>) {
+        if let Some(m) = mask {
+            self.mask = m.take();
+        }
+        if self.mask.capacity() > MASK_KEEP_BYTES {
+            self.mask = Vec::new();
+        }
+    }
+
+    /// Nothing is drawn for a while.
+    pub(crate) fn rest(&mut self) {
+        self.kept.clear();
     }
 }
 
@@ -815,33 +865,7 @@ pub(crate) fn picture(
         y1: h as i32,
     };
     let mut scratch = Scratch::default();
-    scratch.clips.push(Clip {
-        rect: full,
-        geo: full,
-        shapes: 0,
-        id: 0,
-    });
-    let mut ctx = Ctx {
-        pixmap,
-        layers: Vec::new(),
-        mask_buf: &mut scratch.mask,
-        mask: None,
-        mask_key: None,
-        mask_y0: 0,
-        clips: &mut scratch.clips,
-        shapes: &mut scratch.shapes,
-        vectors: &mut scratch.vectors,
-        next_id: 1,
-        full,
-        window: full,
-        scale,
-        ox: origin.0,
-        oy: origin.1,
-        base: origin,
-        fixed_origin: fixed,
-        fixed_depth: 0,
-        text,
-    };
+    let mut ctx = scratch.context(pixmap, full, full, scale, origin, fixed, text);
     ctx.draw_items(&list.items);
     drop(ctx);
     Some(buf)
@@ -1010,10 +1034,21 @@ impl Ctx<'_> {
     }
 
     fn draw_items(&mut self, items: &[DisplayItem]) {
+        self.draw_from(items, self.hidden_items(items));
+    }
+
+    /// The end of the drawing: the clip mask, to be used again.
+    fn finish(self) -> Option<Mask> {
+        // (Releases the mask images' references until the next call.)
+        self.shapes.clear();
+        self.mask
+    }
+
+    /// Draw `items`. Nothing drawn by those before `hidden` would show; only
+    /// what is open there matters.
+    fn draw_from(&mut self, items: &[DisplayItem], hidden: usize) {
         // Items up to here belong to a layer already drawn through its map.
         let mut done = 0;
-        // Up to here nothing drawn would show; only what is open matters.
-        let hidden = self.hidden_items(items);
         for (i, item) in items.iter().enumerate() {
             if i < done {
                 continue;
