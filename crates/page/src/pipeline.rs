@@ -221,7 +221,7 @@ impl Engine {
             && match kind {
                 LoadKind::Normal => self.navigate_fragment(&url, &entry),
                 LoadKind::Traverse => self.traverse(&url, &entry),
-                LoadKind::Reload | LoadKind::ScriptReload => false,
+                LoadKind::Reload | LoadKind::HardReload | LoadKind::ScriptReload => false,
             };
         if same_document {
             if let Some(state) = self.state() {
@@ -444,14 +444,15 @@ impl Engine {
         // URL's fragment.
         let restored = match kind {
             LoadKind::Normal => false,
-            LoadKind::Reload | LoadKind::ScriptReload => !entry.manual_scroll,
+            LoadKind::Reload | LoadKind::HardReload | LoadKind::ScriptReload => !entry.manual_scroll,
             LoadKind::Traverse => true,
         };
-        // Documents of a reload come from the server; `cache` is for the
-        // subresources.
-        let cache = match kind {
-            LoadKind::Reload => CacheMode::Reload,
-            LoadKind::Normal | LoadKind::ScriptReload | LoadKind::Traverse => CacheMode::Default,
+        // `cache` is for the subresources.
+        let (document_cache, cache) = match kind {
+            LoadKind::Normal => (CacheMode::Default, CacheMode::Default),
+            LoadKind::Traverse => (CacheMode::Stored, CacheMode::Default),
+            LoadKind::Reload | LoadKind::ScriptReload => (CacheMode::Validate, CacheMode::Default),
+            LoadKind::HardReload => (CacheMode::Reload, CacheMode::Reload),
         };
         // `view-source:<url>` fetches `<url>` and shows its source.
         let view_source = (url.scheme() == "view-source")
@@ -471,11 +472,7 @@ impl Engine {
         let mut request = Request::get(without_fragment(&fetch_url), self.destination());
         request.initiator = initiator.clone();
         request.checks = checks;
-        request.cache = if kind.is_reload() {
-            CacheMode::Reload
-        } else {
-            CacheMode::Default
-        };
+        request.cache = document_cache;
         // A top-level navigation is first-party to the site it loads (no
         // `top_level`); a frame document request keeps the top-level URL
         // and the parent as its referrer.

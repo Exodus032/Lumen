@@ -1663,3 +1663,42 @@ fn responses_leave_their_timing() {
     fetcher.fetch(&own).unwrap();
     assert!(fetcher.timing(&own).expect("just fetched").allowed);
 }
+
+/// A stale response with a validator is asked about, and used when it did not
+/// change; so is what script reads as a stream.
+#[test]
+fn stale_responses_are_validated() {
+    let server = Server::start(|req| {
+        let tag = req.headers.iter().find(|(k, _)| k == "if-none-match");
+        match tag.map(|(_, v)| v.as_str()) {
+            Some("\"1\"") => reply(304, &[("ETag", "\"1\""), ("X-New", "yes")], b""),
+            _ => reply(
+                200,
+                &[
+                    ("Cache-Control", "no-cache"),
+                    ("ETag", "\"1\""),
+                    ("Content-Type", "text/plain"),
+                ],
+                b"body",
+            ),
+        }
+    });
+    let fetcher = NetFetcher::new();
+    let first = fetcher.fetch(&get(server.url("/a"))).unwrap();
+    let second = fetcher.fetch(&get(server.url("/a"))).unwrap();
+    assert_eq!(server.hits("/a"), 2);
+    assert_eq!((second.status, &second.body), (200, &first.body));
+    assert_eq!(second.header("x-new"), Some("yes"));
+    assert_eq!(second.header("content-type"), Some("text/plain"));
+    // Going back does not ask.
+    let back = Request {
+        cache: CacheMode::Stored,
+        ..get(server.url("/a"))
+    };
+    assert_eq!(fetcher.fetch(&back).unwrap().body, b"body");
+    assert_eq!(server.hits("/a"), 2);
+    // Script that asks itself gets the server's answer.
+    let mut own = get(server.url("/a"));
+    own.headers.push(("If-None-Match".into(), "\"1\"".into()));
+    assert_eq!(fetcher.fetch(&own).unwrap().status, 304);
+}

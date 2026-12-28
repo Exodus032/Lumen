@@ -4,9 +4,9 @@
 //! (unidirectional stream type 2) is decoded into a per-connection table, and
 //! field sections may reference dynamic entries. A field section that
 //! references entries not yet inserted is reported as blocked and retried
-//! once the encoder stream catches up. We never insert into the peer's table
-//! and send no encoder instructions, so no section acknowledgements are
-//! needed for the one-request connections this client opens. Huffman-coded
+//! once the encoder stream catches up; whoever decodes one that references
+//! entries has to acknowledge it ([`FieldSection::referenced`]). We never
+//! insert into the peer's table and send no encoder instructions. Huffman-coded
 //! strings are decoded with [`crate::huffman`].
 
 use crate::huffman;
@@ -16,6 +16,7 @@ use crate::quic::write_varint;
 pub(crate) const FRAME_DATA: u64 = 0x00;
 pub(crate) const FRAME_HEADERS: u64 = 0x01;
 pub(crate) const FRAME_SETTINGS: u64 = 0x04;
+pub(crate) const FRAME_GOAWAY: u64 = 0x07;
 
 /// SETTINGS identifiers (RFC 9114 §7.2.4, RFC 9204 §5).
 pub(crate) const SETTINGS_QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
@@ -169,6 +170,8 @@ pub(crate) fn settings_payload() -> Vec<u8> {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct FieldSection {
     pub fields: Vec<(String, String)>,
+    /// It used the dynamic table.
+    pub referenced: bool,
 }
 
 impl FieldSection {
@@ -370,7 +373,10 @@ impl QpackDecoder {
                 fields.push((name.to_owned(), value));
             }
         }
-        Ok(Section::Decoded(FieldSection { fields }))
+        Ok(Section::Decoded(FieldSection {
+            fields,
+            referenced: required > 0,
+        }))
     }
 
     /// Consume complete encoder-stream instructions from `buffer` (partial

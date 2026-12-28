@@ -1421,7 +1421,7 @@ impl App {
         if self.tabs.active().is_some_and(|t| t.is_loading()) {
             self.tabs.stop();
         } else {
-            self.tabs.reload();
+            self.tabs.reload(LoadKind::Reload);
         }
         self.request_redraw();
     }
@@ -3590,7 +3590,8 @@ impl App {
             Action::NewTab => self.new_tab(),
             Action::CloseTab => self.close_tab(self.tabs.active_index()),
             Action::FocusOmnibox => self.focus_omnibox(),
-            Action::Reload => self.reload(),
+            Action::Reload => self.reload(LoadKind::Reload),
+            Action::HardReload => self.reload(LoadKind::HardReload),
             Action::ActivateTab(i) => self.activate(i),
             Action::ActivateLastTab => self.activate(self.tabs.tabs().len().saturating_sub(1)),
             Action::CycleTab { forward } => self.cycle_tab(forward),
@@ -3674,8 +3675,8 @@ impl App {
         }
     }
 
-    fn reload(&mut self) {
-        self.tabs.reload();
+    fn reload(&mut self, kind: LoadKind) {
+        self.tabs.reload(kind);
         self.request_redraw();
     }
 

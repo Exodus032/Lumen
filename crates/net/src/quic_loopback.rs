@@ -16,7 +16,7 @@ use rustls::{HandshakeKind, Side};
 use crate::h2_loopback::{fetcher, finishes, server_config};
 use crate::h3;
 use crate::quic::{
-    AckFrame, Connection, Frame, H3Request, QUIC_VERSION, Reasm, fetch, quic_suite, read_varint,
+    AckFrame, Connection, Frame, H3Request, Pool, QUIC_VERSION, Reasm, quic_suite, read_varint,
     retry_tag, write_varint,
 };
 
@@ -40,6 +40,7 @@ struct Behaviour {
 struct Log {
     datagrams: usize,
     retries: usize,
+    connections: usize,
     /// The handshake kind of each connection that sent a request, and
     /// whether the request had cookies.
     requests: Vec<(HandshakeKind, bool)>,
@@ -58,8 +59,9 @@ struct ServerConn {
     crypto_in: [Reasm; 3],
     crypto_out: [u64; 3],
     level: usize,
-    request: Reasm,
-    answered: bool,
+    /// By stream; `None` once answered.
+    requests: HashMap<u64, Option<Reasm>>,
+    encoded: bool,
     client: Vec<u8>,
     peer: SocketAddr,
 }
@@ -171,10 +173,11 @@ impl Server {
             method: "GET".into(),
             path: "/".into(),
             headers: Vec::new(),
+            anonymous: false,
             deadline: Instant::now() + Duration::from_secs(100),
             tls: fetcher().tcp.quic_config(false),
         };
-        finishes(move || fetch(request))
+        finishes(move || Pool::default().fetch(&request))
     }
 }
 
@@ -219,6 +222,7 @@ fn serve(sock: &UdpSocket, behaviour: Behaviour, log: &Mutex<Log>) {
                     let config = Arc::clone(&config);
                     let tls = ServerConnection::new(config, quic::Version::V1, params).unwrap();
                     let keys = quic_suite().keys(&dcid, Side::Server, quic::Version::V1);
+                    log.lock().unwrap().connections += 1;
                     conns.insert(
                         scid.clone(),
                         ServerConn {
@@ -229,8 +233,8 @@ fn serve(sock: &UdpSocket, behaviour: Behaviour, log: &Mutex<Log>) {
                             crypto_in: Default::default(),
                             crypto_out: [0; 3],
                             level: 0,
-                            request: Reasm::default(),
-                            answered: false,
+                            requests: HashMap::new(),
+                            encoded: false,
                             client: scid.clone(),
                             peer,
                         },
@@ -283,7 +287,7 @@ fn on_packet(
 ) {
     let mut at = 0;
     let mut eliciting = false;
-    let mut fin = false;
+    let mut done = Vec::new();
     while at < plain.len() {
         let frame = Frame::decode(plain, &mut at).unwrap();
         eliciting |= frame.is_ack_eliciting();
@@ -295,13 +299,20 @@ fn on_packet(
                 }
             }
             Frame::Stream {
-                id: 0,
+                id,
                 offset,
                 data,
-                fin: last,
-            } => {
-                conn.request.insert(offset, &data);
-                fin |= last;
+                fin,
+            } if id & 3 == 0 => {
+                let request = conn.requests.entry(id).or_insert_with(|| Some(Default::default()));
+                if let Some(reasm) = request {
+                    reasm.insert(offset, &data);
+                    // (Nothing is lost here.)
+                    if fin && reasm.next == offset + data.len() as u64 {
+                        done.push((id, reasm.next));
+                        *request = None;
+                    }
+                }
             }
             _ => {}
         }
@@ -315,10 +326,19 @@ fn on_packet(
         conn.send(sock, level, &[Frame::Ack(ack)]);
     }
     conn.flush_tls(sock);
-    if !fin || conn.answered {
-        return;
+    for (id, size) in done {
+        answer(sock, behaviour, log, conn, id, size);
     }
-    conn.answered = true;
+}
+
+fn answer(
+    sock: &UdpSocket,
+    behaviour: Behaviour,
+    log: &Mutex<Log>,
+    conn: &mut ServerConn,
+    id: u64,
+    size: u64,
+) {
     let kind = conn.tls.handshake_kind().unwrap();
     conn.send(sock, 2, &[Frame::HandshakeDone]);
     let stream = |id, data: Vec<u8>, fin| Frame::Stream {
@@ -332,7 +352,7 @@ fn on_packet(
     log.lock()
         .unwrap()
         .requests
-        .push((kind, conn.request.next > 1000));
+        .push((kind, size > 1000));
     let mut response = Vec::new();
     // `:status 200` and `x-a: 1`, from the dynamic table if it is late.
     let mut section = vec![0x00, 0x00, 0xd9];
@@ -346,8 +366,8 @@ fn on_packet(
     // Trailers: a literal `x-t: 1`.
     let trailers = [0x00, 0x00, 0x23, b'x', b'-', b't', 1, b'1'];
     h3::write_frame(h3::FRAME_HEADERS, &trailers, &mut response);
-    conn.send(sock, 2, &[stream(0, response, true)]);
-    if behaviour.blocked_headers {
+    conn.send(sock, 2, &[stream(id, response, true)]);
+    if behaviour.blocked_headers && !std::mem::replace(&mut conn.encoded, true) {
         // Encoder stream: Set Capacity 220, insert `x-a: 1`.
         let encoder = vec![0x02, 0x3f, 0xbd, 0x01, 0x43, b'x', b'-', b'a', 1, b'1'];
         conn.send(sock, 2, &[stream(3, encoder, false)]);
@@ -430,6 +450,7 @@ fn session_tickets_identify_nobody_else() {
     };
     let ask = |fetcher: &crate::NetFetcher, request: &Request| {
         assert_eq!(fetcher.fetch(request).unwrap().body, b"over h3");
+        fetcher.tcp.quic.clear();
     };
     let with_cookies = get(url.clone());
     let profile = new_profile();
@@ -495,4 +516,42 @@ fn a_proxy_rules_out_http3() {
     fetcher.learn_alt_svc(&site, &url, [("alt-svc", &*header)]);
     assert!(fetcher.fetch(&get(url)).is_err());
     assert_eq!(server.log.lock().unwrap().datagrams, 0);
+}
+
+/// Requests to one server share a connection, also those made before it is
+/// there; with and without credentials apart.
+#[test]
+fn requests_share_a_connection() {
+    let server = Server::start(Behaviour {
+        blocked_headers: true,
+        ..Behaviour::default()
+    });
+    let url = server.url("/");
+    let mut fetcher = fetcher();
+    fetcher.h3_timeout = Duration::from_secs(100);
+    let site = lumen_common::site::site_key(&url.origin());
+    let header = format!("h3=\":{}\"; ma=600", server.port);
+    fetcher.learn_alt_svc(&site, &url, [("alt-svc", &*header)]);
+    let ask = || assert_eq!(fetcher.fetch(&get(url.clone())).unwrap().body, b"over h3");
+    std::thread::scope(|scope| {
+        for _ in 0..5 {
+            scope.spawn(ask);
+        }
+    });
+    ask();
+    assert_eq!(server.requests().len(), 6);
+    let connections = |server: &Server| server.log.lock().unwrap().connections;
+    assert_eq!(connections(&server), 1);
+    // The server allows eight on a connection.
+    ask();
+    ask();
+    assert_eq!(connections(&server), 1);
+    ask();
+    assert_eq!(connections(&server), 2);
+    let anonymous = Request {
+        credentials: lumen_common::net::Credentials::Omit,
+        ..get(url.clone())
+    };
+    fetcher.fetch(&anonymous).unwrap();
+    assert_eq!(connections(&server), 3);
 }

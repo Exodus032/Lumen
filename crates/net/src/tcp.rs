@@ -104,6 +104,8 @@ pub(crate) struct Tcp {
     /// One slot per key; its mutex is held while connecting so concurrent
     /// requests to a new origin share one connection.
     pool: Mutex<HashMap<PoolKey, Arc<Mutex<Slot>>>>,
+    /// The HTTP/3 connections.
+    pub(crate) quic: crate::quic::Pool,
     /// Origins whose server selected HTTP/1.1, until when.
     h1_only: Mutex<HashMap<(String, u16), Instant>>,
     handoff: Mutex<Vec<(PoolKey, Instant, TlsStream)>>,
@@ -153,6 +155,7 @@ impl Tcp {
             config,
             sessions: Mutex::default(),
             pool: Mutex::default(),
+            quic: Default::default(),
             h1_only: Mutex::default(),
             handoff: Mutex::default(),
             http2,
@@ -216,6 +219,7 @@ impl Tcp {
                 conn.retire();
             }
         }
+        self.quic.clear();
         lock(&self.h1_only).clear();
         lock(&self.handoff).clear();
     }

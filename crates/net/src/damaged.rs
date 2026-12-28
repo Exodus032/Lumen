@@ -281,7 +281,7 @@ fn read_headers(text: &str) {
             body: Vec::new(),
             tainting: Tainting::Basic,
         };
-        cache::remaining_freshness(&response, SystemTime::now());
+        cache::HttpCache::default().store("k", &response, &[], SystemTime::now());
     }
 }
 

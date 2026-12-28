@@ -432,7 +432,7 @@ fn reload_bypasses_cache_and_refetches() {
     h.until_loaded();
     h.send(EngineCommand::Navigate {
         url: url_of("https://example.com/#sec"),
-        kind: LoadKind::Reload,
+        kind: LoadKind::HardReload,
         post: None,
         initiator: lumen_common::net::Initiator::Browser,
     });
