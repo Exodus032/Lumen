@@ -396,6 +396,13 @@ struct BlockItem {
     /// Whether the child is an anonymous box of line content
     is_inline_content: bool,
 
+    /// [`BlockItemStyle::static_align`]
+    static_align: Option<f32>,
+
+    /// Its width, a limit of it or its padding is a percentage of the container's width, which
+    /// was not known when the item was generated.
+    percentages_wait: bool,
+
     #[cfg(feature = "float_layout")]
     /// The `float` style of the node
     float: Float,
@@ -821,6 +828,20 @@ fn compute_inner(
         });
     }
 
+    // Lumen patch: with the width found from the contents their percentages have a basis.
+    if known_dimensions.width.is_none() && items.iter().any(|item| item.percentages_wait) {
+        let inner_width =
+            (container_outer_width - content_box_inset.horizontal_axis_sum()).max(0.0);
+        items = generate_item_list(
+            tree,
+            node_id,
+            Size {
+                width: Some(inner_width),
+                height: container_content_box_size.height,
+            },
+        );
+    }
+
     // Under `SizingMode::ContentSize` the container's own `height`/`min-height` are ignored,
     // so they cannot serve as the percentage basis for children either
     // (https://drafts.csswg.org/css-flexbox/#min-size-auto: the content size suggestion
@@ -1043,10 +1064,15 @@ fn compute_inner(
             // child's hypothetical position in the block axis. The child's self-alignment
             // properties determine how it is aligned within that rectangle.
             // <https://www.w3.org/TR/css-position-3/#staticpos-rect>
-            let inline_area = Line {
+            let mut inline_area = Line {
                 start: resolved_content_box_inset.left,
                 end: container_outer_width - resolved_content_box_inset.right,
             };
+            // Lumen patch: an inline-level box is on an (empty) line, which `text-align` places.
+            if let Some(part) = item.static_align {
+                let x = inline_area.start + (inline_area.end - inline_area.start) * part;
+                inline_area = Line { start: x, end: x };
+            }
             let block_area = Line {
                 start: item.static_position.y,
                 end: item.static_position.y,
@@ -1232,6 +1258,21 @@ fn generate_item_list(
                 min_content_width_cap,
                 is_in_same_bfc,
                 is_inline_content,
+                static_align: child_style.static_align(),
+                percentages_wait: node_inner_size.width.is_none() && {
+                    let Rect { left, right, top, bottom } = child_style.padding();
+                    [
+                        child_style.size().width.into_raw(),
+                        child_style.min_size().width.into_raw(),
+                        child_style.max_size().width.into_raw(),
+                        left.into_raw(),
+                        right.into_raw(),
+                        top.into_raw(),
+                        bottom.into_raw(),
+                    ]
+                    .iter()
+                    .any(|length| length.uses_percentage())
+                },
                 #[cfg(feature = "float_layout")]
                 float,
                 #[cfg(feature = "float_layout")]

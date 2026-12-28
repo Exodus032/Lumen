@@ -1232,9 +1232,9 @@ defineProps(Element.prototype, Object.assign({
   getAttributeNames() { return N.attrs(nid(this)).filter((_, i) => i % 2 === 0); },
   toggleAttribute(n, force) {
     N.checkAttrName(n = String(n));
-    const has = this.hasAttribute(n);
-    if (has && force !== true) { this.removeAttribute(n); return false; }
-    if (!has && force !== false) { this.setAttribute(n, ''); return true; }
+    const id = nid(this), has = N.getAttr(id, n) !== null;
+    if (has && force !== true) { removeAttr(id, n); return false; }
+    if (!has && force !== false) { setAttr(id, n, ''); return true; }
     return has;
   },
   matches(sel) { return N.matches(nid(this), String(sel)); },

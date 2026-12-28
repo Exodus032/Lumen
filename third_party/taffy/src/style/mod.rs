@@ -722,6 +722,9 @@ pub struct Style<S: CheapCloneStr = DefaultCheapStr> {
     pub item_is_table: bool,
     /// Whether it is an anonymous box of line content (Lumen patch)
     pub item_is_inline_content: bool,
+    /// Lumen patch: an absolutely positioned box that would have been on a line of its own: where
+    /// `text-align` puts the start of that empty line, as a part of the container's width.
+    pub item_static_align: Option<f32>,
     /// Is it a replaced element like an image or video? Implies `is_compressible_replaced`.
     /// <https://html.spec.whatwg.org/multipage/rendering.html#replaced-elements>
     pub item_is_replaced: bool,
@@ -889,6 +892,7 @@ impl<S: CheapCloneStr> Style<S> {
         display: Display::DEFAULT,
         item_is_table: false,
         item_is_inline_content: false,
+        item_static_align: None,
         item_is_replaced: false,
         item_fills_available: false,
         item_is_compressible_replaced: false,
@@ -1238,6 +1242,10 @@ impl<S: CheapCloneStr> BlockItemStyle for Style<S> {
     fn is_inline_content(&self) -> bool {
         self.item_is_inline_content
     }
+    #[inline(always)]
+    fn static_align(&self) -> Option<f32> {
+        self.item_static_align
+    }
 
     #[inline(always)]
     fn align_self(&self) -> Option<AlignSelf> {
@@ -1277,6 +1285,10 @@ impl<T: BlockItemStyle> BlockItemStyle for &'_ T {
     #[inline(always)]
     fn is_inline_content(&self) -> bool {
         (*self).is_inline_content()
+    }
+    #[inline(always)]
+    fn static_align(&self) -> Option<f32> {
+        (*self).static_align()
     }
 
     #[inline(always)]
@@ -1668,6 +1680,7 @@ mod tests {
             display: Default::default(),
             item_is_table: false,
             item_is_inline_content: false,
+            item_static_align: None,
             item_is_replaced: false,
             item_fills_available: false,
             item_is_compressible_replaced: false,

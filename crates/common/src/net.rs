@@ -678,8 +678,9 @@ pub struct Request {
     pub integrity: Option<Arc<Integrity>>,
     /// The request outlives the document (`sendBeacon`, `keepalive`).
     pub keepalive: bool,
-    /// The body goes to a file: it may be of any size, and is never cached.
-    pub to_file: bool,
+    /// The body is taken as it arrives (a download, a film): it may be of any
+    /// size, and is never cached.
+    pub unbounded: bool,
     /// Takes the bodies no document shows.
     pub divert: Option<Divert>,
 }
@@ -741,7 +742,7 @@ impl Request {
             checks: Vec::new(),
             integrity: None,
             keepalive: false,
-            to_file: false,
+            unbounded: false,
             divert: None,
         }
     }

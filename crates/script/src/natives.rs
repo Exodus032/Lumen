@@ -2344,6 +2344,15 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         .filter(|&c| d.node(c).is_element())));
     doc_fn!("connected", |ctx, d, id| d.is_connected(id));
     doc_fn!("kept", |ctx, d, id| is_kept(d, id));
+    // Whether the `async` property of a `<script>` has been set (`set`: it is
+    // now): it no longer runs as soon as it is there by default.
+    def!("scriptInOrder", |sh, id: u32, set: bool| -> bool {
+        let id = NodeId::from_index(id as usize);
+        if set {
+            sh.with_doc_mut(|d| d.put_script_in_order(id));
+        }
+        sh.with_doc(|d| d.script_in_order(id))
+    });
     // In a document without a browsing context (template contents, script-
     // created documents): custom elements stay as they are.
     doc_fn!("inert", |ctx, d, id| {
